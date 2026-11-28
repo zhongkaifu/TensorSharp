@@ -26,6 +26,8 @@ using TensorSharp.Cuda;
 using TensorSharp.GGML;
 using TensorSharp.MLX;
 
+using TensorSharp.Models.Backends;
+
 namespace TensorSharp.Models
 {
 
@@ -47,6 +49,18 @@ namespace TensorSharp.Models
         // outlives this model; the owner releases the context's pool when it is disposed.
         private readonly bool _ownsGgmlContext;
         protected IAllocator _allocator;
+
+        /// <summary>The backend session this model runs on (D05): its allocator, device group and native context, shared with any
+        /// other model constructed on it and retired by its last owner.</summary>
+        private readonly BackendSession _backendSession;
+
+        /// <summary>The backend session this model runs on.</summary>
+        public BackendSession BackendSession => _backendSession;
+
+        /// <summary>The session <see cref="Create(string, BackendSession, ModelPlacementOptions, string)"/> is constructing a model
+        /// on (its constructor takes a reference instead of making one).</summary>
+        [ThreadStatic] private static BackendSession t_creatingSession;
+
         /// <summary>The allocator this model's tensors are on, for the GPU memory gauges
         /// (<see cref="Telemetry.GpuMemoryTelemetry"/>), which pick their device query by its
         /// type. Null on a model built without its constructor (a test fake).</summary>
@@ -472,69 +486,22 @@ namespace TensorSharp.Models
 
             if (tpGroup != null && LayerSplitGroup == null)
                 _tpGroup = tpGroup;
-            else if (tpDegree > 1 && backend == BackendType.Cuda)
-                _tpGroup = new Cuda.TensorParallelGroup(tpDegree);
 
-            switch (backend)
+            // The backend resources come from the backend's provider as a session (D05: the model no longer builds
+            // allocators, GGML contexts or device groups): a fresh one, or a reference to the session the caller created this
+            // model on (a second model on the same devices), which its last owner retires.
+            BackendSession session = t_creatingSession?.Retain() ?? Backends.BackendSessions.Create(new BackendSessionRequest(
+                backend, tpDegree, LayerSplitDegree, _tpGroup, LayerSplitGroup, Placement, CpuRetainedBytes));
+            if (session.Backend != backend)
             {
-                case BackendType.GgmlCpu:
-                    _ggmlContext = new GgmlContext(new[] { 0 }, GgmlBackendType.Cpu);
-                    _ownsGgmlContext = true;
-                    _allocator = new GgmlAllocator(_ggmlContext, 0);
-                    break;
-                case BackendType.GgmlMetal:
-                    _ggmlContext = new GgmlContext(new[] { 0 }, GgmlBackendType.Metal);
-                    _ownsGgmlContext = true;
-                    _allocator = new GgmlAllocator(_ggmlContext, 0);
-                    break;
-                case BackendType.GgmlCuda:
-                case BackendType.GgmlVulkan:
-                {
-                    var ggmlType = backend == BackendType.GgmlCuda ? GgmlBackendType.Cuda : GgmlBackendType.Vulkan;
-                    // A caller-supplied group (multi-node) already owns the
-                    // multi-GPU context; reuse it rather than initializing the
-                    // devices a second time.
-                    if (LayerSplitDegree > 1 || LayerSplitGroup != null)
-                    {
-                        // LAYER SPLIT: one backend per GPU, NO tensor-parallel group.
-                        // _tpGroup must stay null - IsTensorParallel gates the weight
-                        // sharding and AllReduce machinery, none of which applies here,
-                        // and leaving it set would also make the startup banner claim a
-                        // transport that is never used.
-                        var shared = FindGgmlContext(LayerSplitGroup);
-                        _ggmlContext = shared ?? CreateGgmlContext(ggmlType, LayerSplitDegree, enableCollectives: false, Placement);
-                        _ownsGgmlContext = shared == null;
-                        _allocator = LayerSplitGroup?.GetAllocator(0) ?? new GgmlAllocator(_ggmlContext, 0);
-                    }
-                    else
-                    {
-                        // A caller-supplied group (multi-node) already owns the
-                        // multi-GPU context; reuse it rather than initializing the
-                        // devices a second time.
-                        GgmlContext shared = FindGgmlContext(_tpGroup);
-                        _ggmlContext = shared ?? CreateGgmlContext(ggmlType, tpDegree, placement: Placement);
-                        _ownsGgmlContext = shared == null;
-                        _tpGroup ??= CreateGgmlTpGroup(_ggmlContext);
-                        _allocator = _tpGroup != null ? _tpGroup.GetAllocator(0) : new GgmlAllocator(_ggmlContext, 0);
-                    }
-                    break;
-                }
-                case BackendType.Cuda:
-                    _allocator = DistributedControlGroup?.GetAllocator(0) ?? new CudaAllocator(0);
-                    break;
-                case BackendType.Mlx:
-                    MlxBackend.Register();
-                    _allocator = new MlxAllocator(0);
-                    break;
-                case BackendType.Cpu:
-                    // A step frees and allocates the same large intermediates every run: recycled, they are written in place
-                    // rather than mapped, faulted in and unmapped again (a DiffusionGemma canvas step's five vocabulary-wide
-                    // logits buffers, 268 MB each, cost it ~280 ms in munmap alone on the A40 VM's host).
-                    _allocator = new RecyclingCpuAllocator(BlasEnum.DotNet, CpuRetainedBytes);
-                    break;
-                default:
-                    throw new ArgumentException($"Unsupported backend: {backend}");
+                session.Release();
+                throw new ArgumentException($"A {backend} model cannot run on a {session.Backend} backend session.", nameof(backend));
             }
+            _backendSession = session;
+            _allocator = session.Allocator;
+            _ggmlContext = session.NativeContext as GgmlContext;
+            _ownsGgmlContext = session.OwnsNativeContext;
+            if (LayerSplitGroup == null) _tpGroup = session.TensorParallelGroup ?? _tpGroup;
             Console.WriteLine($"Backend: {backend}");
             if (IsGgmlBackend) EnterLiveGgmlModels();
             ApplyNvfp4PromptActivations(_allocator);
@@ -572,7 +539,7 @@ namespace TensorSharp.Models
         /// TENSORSHARP_TP_DEVICES (e.g. "0,2") to pick specific GPUs, which is how
         /// you avoid a display-attached or otherwise busy card.
         /// </summary>
-        private static GgmlContext CreateGgmlContext(GgmlBackendType backendType, int tpDegree,
+        internal static GgmlContext CreateGgmlContext(GgmlBackendType backendType, int tpDegree,
             bool enableCollectives = true, ModelPlacementOptions placement = null)
         {
             if (tpDegree <= 1)
@@ -596,10 +563,10 @@ namespace TensorSharp.Models
         internal static int[] ParseDeviceIds(int tpDegree, string variable)
             => ModelPlacementOptions.ParseDeviceIds(tpDegree, Environment.GetEnvironmentVariable(variable), variable);
 
-        private static ITensorParallelGroup CreateGgmlTpGroup(GgmlContext context)
+        internal static ITensorParallelGroup CreateGgmlTpGroup(GgmlContext context)
             => context.Degree > 1 ? new GgmlTensorParallelGroup(context) : null;
 
-        private static GgmlContext FindGgmlContext(ITensorParallelGroup group)
+        internal static GgmlContext FindGgmlContext(ITensorParallelGroup group)
         {
             if (group is INestedTensorParallelGroup nested)
                 group = nested.LocalGroup;
@@ -3772,7 +3739,7 @@ namespace TensorSharp.Models
         void IGgmlHostMemoryOwner.CollectHostMemory(List<(IntPtr Base, long Length)> ranges, List<IntPtr> keys)
         {
             GgmlOwnerRelease.AddMappings(ranges, _gguf);
-            if (_ownsGgmlContext && _ggmlContext != null)
+            if (_ownsGgmlContext && _ggmlContext != null && _backendSession?.IsLastReference != false)
                 ranges.AddRange(_ggmlContext.PoolRanges());
             foreach (Tensor t in _weights.Values)
                 if (t != null) keys.Add(GetStoragePtr(t));
@@ -3922,16 +3889,10 @@ namespace TensorSharp.Models
             if (OwnsTensorParallelGroup)
                 DistributedControlGroup?.Dispose();
 
-            if (_allocator is IDisposable allocatorDisposable)
-                allocatorDisposable.Dispose();
-
-            // Last, after every tensor of this model went back to its pool and the host
-            // buffer cache dropped the Metal wrappers around those blocks: give the pool's
-            // blocks back. Nothing else can reach this pool once the model is gone, so
-            // without this each unload kept whatever it held for the life of the process
-            // (see GgmlMemoryPool.Close).
-            if (_ownsGgmlContext)
-                _ggmlContext?.ReleasePoolForDisposal();
+            // Last, after every tensor of this model went back to its pool and the host buffer cache dropped the Metal
+            // wrappers around those blocks: give the session back. Its last owner disposes the allocator and returns the
+            // pool's blocks (see GgmlMemoryPool.Close); a session another model still runs on keeps them.
+            _backendSession?.Release();
         }
 
         /// <summary>
@@ -4019,6 +3980,34 @@ namespace TensorSharp.Models
             finally
             {
                 t_creatingPlacement = previous;
+            }
+        }
+
+        /// <summary>
+        /// Loads a model on an existing backend session (D05): the model takes a reference to <paramref name="session"/>'s
+        /// allocator, device group and native context instead of making its own, so a draft model, a media companion or a second
+        /// model shares one device group; the session is retired when its last model is disposed and the caller gave its own
+        /// reference back. The placement defaults to the session's.
+        /// </summary>
+        public static ModelBase Create(string ggufPath, BackendSession session, ModelPlacementOptions placement = null, string draftModelPath = null)
+        {
+            ArgumentNullException.ThrowIfNull(session);
+            if (session.IsRetired) throw new ObjectDisposedException(nameof(BackendSession), "The backend session was retired.");
+            BackendSession previous = t_creatingSession;
+            t_creatingSession = session;
+            try
+            {
+                return Create(ggufPath, session.Backend,
+                    (placement ?? session.Request.Placement) with
+                    {
+                        TpDegree = session.Request.TpDegree,
+                        LayerSplitDegree = session.Request.LayerSplitDegree,
+                    },
+                    session.Request.TensorParallelGroup ?? session.Request.LayerSplitGroup, draftModelPath);
+            }
+            finally
+            {
+                t_creatingSession = previous;
             }
         }
 
