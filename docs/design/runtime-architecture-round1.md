@@ -1,4 +1,4 @@
-# 统一运行时与 Tensor Executors 架构改进：首轮实施记录
+# 统一运行时与 Tensor Executors 架构改进：实施记录（第一轮、第二轮）
 
 **日期：** 2026-11-28
 **基线：** `main` @ `75e17d9`（含 2026-11-28 合并的多 GPU layer split / TP 更新）
@@ -6,7 +6,7 @@
 **对应计划：** 《TensorSharp 统一运行时与 Tensor Executors 架构改进设计及实施计划》（2026-11-28），D01–D09
 
 本文记录该计划首轮的实际实施内容、每项设计（D01–D09）的结论（完成 / 部分完成 / 延期）与理由，以及验证覆盖范围和限制。
-计划第八节建议的首轮交付是 D01、D03、D04；本轮完成了这三项，并完成了 D02 的资源所有者层及其首批迁移。其余各项给出延期理由和后续入口。
+计划第八节建议的首轮交付是 D01、D03、D04；第一轮完成了这三项，并完成了 D02 的资源所有者层及其首批迁移。第二轮（第 6 节）实现了第一轮延期的 D05–D09 的首个切片，并逐项写明未做的部分及其原因。
 
 ---
 
@@ -22,7 +22,7 @@
 | D06 共享 decoder 组件化 / 权重描述 | P1 | **部分完成（权重描述）** | `WeightShardSpec`/`WeightShardPlan`：角色、层、切分轴、存储形式、融合分段、复制规则；`ShardForMesh` 先描述再执行；Gemma 4 与 Qwen 3.5 dense/MoE 验证。decoder 内部状态的组件拆分未做 |
 | D07 数学语义与后端策略分离 | P1 | **部分完成** | `ResolvedLoadPlan`：一次加载一个决策（placement 模式、度数、expert offload active/inert/off）及按来源区分的证据；`GraphRunContext`（不可变 run context）。`GraphWideTokenRoutes` 的迁移未做 |
 | D08 TP×PP 原生子通信组 | P1 | **部分完成（direct CUDA）** | `ISubgroupCapableGroup`；direct CUDA 的 stage 子通信组（P2P communicator 子集）；`DeviceMesh` 记录每个 stage 的规约路径与计数器。GGML native 子通信组未做；多 GPU 未实测 |
-| D09 多模态扩展边界 | P1/P2 | **见第 6 节** | — |
+| D09 多模态扩展边界 | P1/P2 | **完成（首个切片）** | `IMultimodalPromptContext`：家族通过公共上下文展开 prompt；9 个家族的展开代码移入各自目录；`ModelMultimodalInjector` 不再引用任何家族类型（2283 → 997 行），由编译产物级的边界测试保证 |
 
 ---
 
@@ -139,12 +139,25 @@
 
 ---
 
+### 6.5 D09：多模态扩展边界（首个切片完成）
+
+- [`IMultimodalPromptContext`](../../TensorSharp.Models/Architecture/MultimodalPromptContext.cs)（公共）：家族展开 prompt 时可用的通用操作——按类型（image / video frame / audio）取得或创建缓存的 embedding、成对视频帧的缓存（两文件版本、竞争条目检查）、只查不触碰的查找、`Retain`（触碰并固定）、存入、添加 vision/audio span、设置 M-RoPE 位置表。注入器显式实现该接口，每个成员转发到原来的私有操作，缓存 key、过期检查、固定、竞争处理、LRU 与预算不变。`IMultimodalPromptExpander.ExpandMultimodalPrompt` 改为接收该上下文。新的公共接缝类型只有 `MediaCacheKind`、`EncodedMedia`、`IMediaEmbedding`、`MediaPairSource`。
+- 家族代码迁移：Gemma 4（含 DiffusionGemma 复用）、Muse-Glimmer（含 Muse Spark）、Qwen-VL（Qwen 3.5 / Qwen3-VL）、Mistral 3、Nemotron、GLM-5.3-Flash、DeepSeek V4.1、MiniMax-M3.1、LFM3 的展开方法分别移入各自目录下的 `*MultimodalPrompt.cs`；LFM3 原来的 partial 文件持有家族状态（视频索引），现在由每个模型实例持有。注入器到家族的唯一路径是 `IMultimodalPromptExpander`；M-RoPE delta 直接由位置表计算，不再调用 Qwen 的类型。
+- 边界测试 `MultimodalInjectorFamilyBoundaryTests`：扫描注入器及其嵌套类型、编译器生成的闭包的基类、接口、字段、签名、局部变量、catch 子句以及所有 IL 操作数，来自 TensorSharp.Models / Runtime 程序集的类型必须在 18 个通用接缝类型的白名单内；源码中不出现 `TensorSharp.Models/Models/` 下声明的类型名；接缝类型均为公共且只暴露公共类型。人为在注入器中加入对 `Qwen35RopePositions` 的调用后，测试会失败并指出该类型（已回退）。
+- 验证：多模态相关的 5340 个测试（ggml-cpu）0 失败、4598 通过、742 跳过（GPU、Metal、MLX、真实权重）；A40 上的真实模型对比见第 8 节。
+- **未做 / 保留**：`DiffusionGemmaModel` 仍把注入器转换为 `ModelMultimodalInjector`（家族依赖通用注入器，边界允许）；部分注入器注释仍以 Gemma 4、LFM3-Omni 为例。成对编码器返回数量不符时现在明确抛出异常（原先是越界错误）。
+
+---
+
 ## 7. 模块化指标（计划 7.3）
 
 | 指标 | 本轮状态 |
 |---|---|
 | 新统一执行路径依赖旧接口 | 已消除；旧路径由 `LegacyHolderBinding` 承接 |
-| 同一执行事实的权威来源 | 准入路由：`PlanAdmission`；op 协议：`graph-ops.json`；可服务性：`EngineServability` |
+| 同一执行事实的权威来源 | 准入路由：`PlanAdmission`；op 协议：`graph-ops.json`；可服务性：`EngineServability`；加载决策：`ResolvedLoadPlan`；TP 权重布局：`WeightShardPlan` |
+| 模型层的 backend 创建分支 | `ModelBase` 构造中已消除，由 `BackendSessions` 的 provider 承担 |
+| 通用多模态注入器中的家族方法 | 0（边界测试保证）；`ModelMultimodalInjector` 2283 → 997 行 |
+| hybrid stage 规约路径 | 每个 stage 记录路径（子组 / host 回退）与计数器 |
 | 模型中的手工设备缓存失效 | 已迁移的家族由 `DeviceResidency` 收拢；其余待迁移 |
 | Graph 协议维护源 | 一份 schema |
 | step 配置读取 | 同一步一份快照（`ExecutionOptionsSource`） |
@@ -173,7 +186,7 @@
 
 单次 1024-token prefill 约 120–280 ms，轮间波动可达 15%（Qwen3.5 基线第二轮 3642、分支第一轮 3319/3002/3843，分支第二轮 4316/4308/4360，基线最好 4301），因此第一轮 prefill 均值的差异属于噪声范围；第二轮增加到每轮 5 次。
 
-### 8.3 第二轮 A/B（分支 = 最终提交：D01–D04 + D02 + D07）
+### 8.3 第一轮第二次 A/B（分支 = 第一轮最终提交：D01–D04 + D02 + D07 的 run context，代码提交 `1bbee6c`）
 
 每次 CLI benchmark 5 轮；其余同第一轮。另加 `--n-cpu-moe 20`（Qwen3.6-35B-A3B 前 20 层的 routed experts 留在 host 内存、在图中暂停时由 host 计算），覆盖 `MoeHostExperts` op 的 schema 边界与模型级 MoE 快照。
 
