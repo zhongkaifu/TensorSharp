@@ -4018,31 +4018,23 @@ namespace TensorSharp.Models
         private static ModelBase CreateCore(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
             string draftModelPath, int layerSplitDegree)
         {
-
             // A safetensors model file (a diffusion family's denoiser in its original tensor names, such as
-            // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it, through the
-            // same multi-GPU gate as any GGUF family.
-            if (ModelArchitectureRegistry.ResolveSafetensors(ggufPath) is { } safetensorsArchitecture)
-            {
-                tpDegree = ResolveTensorParallelSupport(safetensorsArchitecture, backend, tpDegree, ref tpGroup,
-                    out int safetensorsLayerSplit, layerSplitDegree);
-                using var header = new SafetensorsFile(ggufPath);
-                var safetensorsContext = new ModelCreateContext(ggufPath, backend, null, tpDegree, tpGroup, draftModelPath,
-                    safetensorsLayerSplit) { SafetensorsProbe = header };
-                safetensorsArchitecture.ApplyNativeTunables?.Invoke(safetensorsContext);
-                return safetensorsArchitecture.Factory(safetensorsContext);
-            }
-
-            using var probe = new GgufFile(ggufPath);
-            var architecture = ModelArchitectureRegistry.Resolve(probe.GetString("general.architecture"), probe);
+            // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it from the header
+            // alone. Either file is loaded under the same one decision below.
+            ModelArchitectureDescriptor architecture = ModelArchitectureRegistry.ResolveSafetensors(ggufPath);
+            using SafetensorsFile header = architecture != null ? new SafetensorsFile(ggufPath) : null;
+            using GgufFile probe = architecture == null ? new GgufFile(ggufPath) : null;
+            architecture ??= ModelArchitectureRegistry.Resolve(probe.GetString("general.architecture"), probe);
 
             // One decision for the load (D07): placement and expert offload, refused here or printed and kept on the model.
-            ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree, probe);
+            ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree,
+                probe != null ? probe.Tensors.Keys : header.Tensors.Keys);
             foreach (string note in plan.Notes) Console.WriteLine(note);
             if (plan.ExpertOffloadNote != null) Console.Error.WriteLine(plan.ExpertOffloadNote);
             // Direct executors enumerate physical shards themselves and need the
             // canonical first path just as the metadata probe does.
-            var context = new ModelCreateContext(probe.FilePaths[0], backend, probe, plan.TpDegree, tpGroup, draftModelPath, plan.LayerSplitDegree);
+            var context = new ModelCreateContext(probe?.FilePaths[0] ?? ggufPath, backend, probe, plan.TpDegree, tpGroup, draftModelPath,
+                plan.LayerSplitDegree) { SafetensorsProbe = header };
             architecture.ApplyNativeTunables?.Invoke(context);
             ModelBase model = architecture.Factory(context);
             model.LoadPlan = plan.Placement == LoadPlacementMode.SingleDevice ? plan : plan.WithEvidence(model.DeviceEvidence(plan));
@@ -4246,19 +4238,19 @@ namespace TensorSharp.Models
         internal static void ValidateExpertOffloadRequest(ModelArchitectureDescriptor architecture, BackendType backend,
             int tpDegree, GgufFile checkpoint = null)
         {
-            (ExpertOffloadDecision _, string note) = ResolveExpertOffload(architecture, backend, tpDegree, checkpoint, null);
+            (ExpertOffloadDecision _, string note) = ResolveExpertOffload(architecture, backend, tpDegree, checkpoint?.Tensors.Keys, null);
             if (note != null) Console.Error.WriteLine(note);
         }
 
         /// <summary>The expert-offload half of <see cref="ResolveLoadPlan"/>: off, active, or inert with the notice the load
         /// prints; throws the refusal of a request the family cannot honour.</summary>
         private static (ExpertOffloadDecision Decision, string Note) ResolveExpertOffload(ModelArchitectureDescriptor architecture,
-            BackendType backend, int tpDegree, GgufFile checkpoint, List<LoadEvidence> evidence)
+            BackendType backend, int tpDegree, IEnumerable<string> checkpointTensors, List<LoadEvidence> evidence)
         {
             if (!MoeCpuOffloadConfig.Current.IsEnabled) return (ExpertOffloadDecision.Off, null);
             string inert = architecture.Serving.ExpertOffload.Kind == SupportKind.NotApplicable
                 ? architecture.Serving.ExpertOffload.Reason
-                : checkpoint != null && !checkpoint.Tensors.Keys.Any(MoeCpuOffloadConfig.IsRoutedExpertWeightName)
+                : checkpointTensors != null && !checkpointTensors.Any(MoeCpuOffloadConfig.IsRoutedExpertWeightName)
                     ? "this checkpoint is dense (no routed-expert tensors)"
                     : ServingContract.HostBackends.Contains(backend) && !architecture.Serving.ExpertOffload.IsSupportedOn(backend)
                         ? $"--backend {BackendOptionName(backend)} already keeps every expert in host memory"
@@ -4273,16 +4265,19 @@ namespace TensorSharp.Models
         /// The resolved load plan (D07): the one decision a load is made under - its placement mode and degrees from the
         /// architecture's serving contract, and whether expert offload is active, inert or off - with the notes the load
         /// prints and the evidence each check rested on. A combination the contract cannot honour is refused here, with the
-        /// first failing check's reason, before any native setting is applied or any weight is read.
+        /// first failing check's reason, before any native setting is applied or any weight is read. GGUF and safetensors
+        /// model files are planned alike.
         /// </summary>
+        /// <param name="checkpointTensors">The model file's tensor names (a dense checkpoint makes an expert-offload request
+        /// inert), or null where they are not known.</param>
         internal static ResolvedLoadPlan ResolveLoadPlan(ModelArchitectureDescriptor architecture, BackendType backend, int tpDegree,
-            ITensorParallelGroup tpGroup, int requestedLayerSplitDegree, GgufFile checkpoint)
+            ITensorParallelGroup tpGroup, int requestedLayerSplitDegree, IEnumerable<string> checkpointTensors)
         {
             var notes = new List<string>();
             var evidence = new List<LoadEvidence>();
             ResolvedLoadPlan placement = ResolvePlacement(architecture, backend, tpDegree, tpGroup, requestedLayerSplitDegree, notes, evidence);
             (ExpertOffloadDecision offload, string note) = ResolveExpertOffload(architecture, backend, tpGroup?.Degree ?? placement.TpDegree,
-                checkpoint, evidence);
+                checkpointTensors, evidence);
             return placement with { ExpertOffload = offload, ExpertOffloadNote = note };
         }
 

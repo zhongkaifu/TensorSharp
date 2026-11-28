@@ -10,6 +10,7 @@ using System.Linq;
 using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Models.Architecture;
+using TensorSharp.Models.MiniMaxH3Image;
 
 namespace InferenceWeb.Tests;
 
@@ -110,5 +111,76 @@ public sealed class ResolvedLoadPlanTests
             ResolvedLoadPlan plan = ModelBase.ResolveLoadPlan(architecture, loopback, 2, null, 1, null);
             Assert.All(plan.Evidence, e => Assert.Equal(LoadEvidenceSource.FixtureLoopback, e.Source));
         }
+    }
+
+    /// <summary>A safetensors model file (MiniMax-H3-Image's release) is loaded under the same one decision as a GGUF of the
+    /// same denoiser: the plan is made and kept on the model, and it is the GGUF's plan, an expert-offload request included
+    /// (inert on both, with the same notice).</summary>
+    [PinnedGgmlServesFact(MiniMaxH3ImageFamily.ArchitectureId)]
+    public void ASafetensorsLoadKeepsThePlanAGgufLoadKeeps()
+    {
+        using var safetensors = new MiniMaxH3ImageFixture(MiniMaxH3ImageFixture.BF16, safetensors: true);
+        using var gguf = new MiniMaxH3ImageFixture(MiniMaxH3ImageFixture.BF16);
+        using var vae = new MiniMaxH3ImageVaeFixture(2);
+        MiniMaxH3ImageSwitchTests.Companions(safetensors.Dir, vae);
+        MiniMaxH3ImageSwitchTests.Companions(gguf.Dir, vae);
+        Assert.NotNull(ModelArchitectureRegistry.ResolveSafetensors(safetensors.DitPath));
+        Assert.Null(ModelArchitectureRegistry.ResolveSafetensors(gguf.DitPath));
+        BackendType backend = TestGates.PinnedGgmlBackend;
+
+        ResolvedLoadPlan Load(string path)
+        {
+            using ModelBase model = ModelBase.Create(path, backend, ModelPlacementOptions.Default);
+            Assert.IsType<MiniMaxH3ImageDiffusionModel>(model);
+            return model.LoadPlan;
+        }
+
+        foreach (bool cpuMoe in new[] { false, true })
+        {
+            using IDisposable flow = cpuMoe ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            ResolvedLoadPlan fromSafetensors = Load(safetensors.DitPath), fromGguf = Load(gguf.DitPath);
+            Assert.NotNull(fromSafetensors);
+            Assert.NotNull(fromGguf);
+            Assert.Equal(MiniMaxH3ImageFamily.ArchitectureId, fromSafetensors.Architecture);
+            Assert.Equal(LoadPlacementMode.SingleDevice, fromSafetensors.Placement);
+            Assert.Equal((1, 1), (fromSafetensors.TpDegree, fromSafetensors.LayerSplitDegree));
+            Assert.Equal(fromGguf.Describe(), fromSafetensors.Describe());
+            Assert.Equal(fromGguf.Notes, fromSafetensors.Notes);
+            Assert.Equal(fromGguf.Evidence, fromSafetensors.Evidence);
+            Assert.Equal(fromGguf.ExpertOffloadNote, fromSafetensors.ExpertOffloadNote);
+            Assert.Equal(cpuMoe ? ExpertOffloadDecision.Inert : ExpertOffloadDecision.Off, fromSafetensors.ExpertOffload);
+            if (cpuMoe) Assert.Contains($"has no effect on '{MiniMaxH3ImageFamily.ArchitectureId}'", fromSafetensors.ExpertOffloadNote);
+        }
+    }
+
+    /// <summary>A placement the plan refuses is refused for the safetensors release exactly as for a GGUF of the same denoiser,
+    /// before anything loads (no companions exist: the factory is never reached).</summary>
+    [Fact]
+    public void ASafetensorsLoadRefusesWhatThePlanRefuses()
+    {
+        using var safetensors = new MiniMaxH3ImageFixture(MiniMaxH3ImageFixture.BF16, safetensors: true);
+        using var gguf = new MiniMaxH3ImageFixture(MiniMaxH3ImageFixture.BF16);
+        ModelArchitectureDescriptor architecture = ModelArchitectureRegistry.ResolveSafetensors(safetensors.DitPath);
+        Assert.Equal(MiniMaxH3ImageFamily.ArchitectureId, architecture?.Id);
+        int refused = 0;
+        foreach ((BackendType backend, int tp, int split) in new[]
+        {
+            (BackendType.GgmlCuda, 2, 1), (BackendType.Cuda, 2, 2), (BackendType.GgmlCpu, 1, 2), (BackendType.GgmlCpu, 2, 1),
+            (BackendType.GgmlMetal, 2, 1), (BackendType.GgmlCuda, 2, 2),
+        })
+        {
+            Exception planned = Catch(() => ModelBase.ResolveLoadPlan(architecture, backend, tp, null, split, null));
+            Assert.True(planned != null, $"{backend}, tp {tp}, split {split}: the plan accepted");
+            var placement = ModelPlacementOptions.Default with { TpDegree = tp, LayerSplitDegree = split };
+            foreach (string path in new[] { safetensors.DitPath, gguf.DitPath })
+            {
+                Exception loaded = Catch(() => ModelBase.Create(path, backend, placement)?.Dispose());
+                Assert.True(loaded != null, $"{Path.GetFileName(path)} on {backend}, tp {tp}, split {split}: loaded");
+                Assert.Equal(planned.GetType(), loaded.GetType());
+                Assert.Equal(planned.Message, loaded.Message);
+            }
+            refused++;
+        }
+        Assert.Equal(6, refused);
     }
 }
