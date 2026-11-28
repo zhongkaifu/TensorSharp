@@ -12,6 +12,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using TensorSharp.Cuda;
+using TensorSharp.Graph;
 using TensorSharp.MLX;
 using TensorSharp.Models.Media;
 using TensorSharp.Models.SharedDiffusion;
@@ -253,19 +254,25 @@ public sealed class Ltx25Model : ModelBase, IVideoGenerationModel
         }
     }
 
-    /// <summary>Return the free buffers of the model's devices to them (CUDA's pools trimmed after a sync, MLX's cache cleared):
-    /// the first device's, and under a split every stage device's too, whose pools hold the denoiser's freed working buffers
-    /// (under tensor parallelism every rank device's).</summary>
+    /// <summary>Return the free buffers of the model's devices to them (DeviceResidency: a pool trimmed after a sync on direct
+    /// CUDA, the backend's process-wide cache cleared on MLX): the first device's, and under a split every stage device's
+    /// too, whose pools hold the denoiser's freed working buffers (under tensor parallelism every rank device's).</summary>
     internal void TrimDevicePools()
     {
-        if (_allocator is CudaAllocator cuda) { cuda.Synchronize(); cuda.TrimPool(); }
-        else if (_allocator is MlxAllocator) MlxBackend.ClearCache();
+        TrimDevice(_allocator);
+        DeviceResidency.ClearSharedCache(_allocator);
         if (IsTensorParallel)
             for (int r = 1; r < _tpGroup.Degree; r++)
-                if (_tpGroup.GetAllocator(r) is CudaAllocator rank && !ReferenceEquals(rank, _allocator)) { rank.Synchronize(); rank.TrimPool(); }
+                if (_tpGroup.GetAllocator(r) is IAllocator rank && !ReferenceEquals(rank, _allocator)) TrimDevice(rank);
         if (_denoiserDevices == null) return;
         foreach (IAllocator device in _denoiserDevices)
-            if (!ReferenceEquals(device, _allocator) && device is CudaAllocator stage) { stage.Synchronize(); stage.TrimPool(); }
+            if (!ReferenceEquals(device, _allocator)) TrimDevice(device);
+
+        static void TrimDevice(IAllocator device)
+        {
+            DeviceResidency.Synchronize(device);
+            DeviceResidency.TrimPool(device);
+        }
     }
 
     /// <summary>The denoiser (made with the pipeline's first clip) shards its blocks over the model's tensor-parallel group.</summary>

@@ -25,7 +25,30 @@ namespace TensorSharp.GGML
 
         [ModuleInitializer]
         internal static void Register()
-            => GraphExecutors.Register(typeof(GgmlAllocator), allocator => For(((GgmlAllocator)allocator).Context.BackendType));
+        {
+            GraphExecutors.Register(typeof(GgmlAllocator), allocator => For(((GgmlAllocator)allocator).Context.BackendType));
+            // The GGML backends keep device copies of host bytes by address, process-wide and on every rank (one host buffer
+            // cache), and share the graph scratch between models: their owners hand them back through DeviceResidency (D02).
+            DeviceResidency.RegisterHostCopyInvalidator(typeof(GgmlAllocator), (_, data) => GgmlBasicOps.InvalidateHostBuffer(data));
+            DeviceResidency.RegisterHostRangeReleaser(typeof(GgmlAllocator), (_, ranges, keys) =>
+            {
+                int dropped = GgmlBasicOps.ReleaseHostRanges(ranges, keys);
+                GgmlBasicOps.ResetSharedGraphCaches();
+                return dropped;
+            });
+            DeviceResidency.RegisterScratchReleaser(typeof(GgmlAllocator), _ => GgmlBasicOps.ReleaseReuseComputeBuffers());
+            // One executor serves every device of the context: a rank's copy goes with that rank active.
+            DeviceResidency.RegisterRankInvalidator(typeof(GgmlGraphExecutor), (executor, rank, data) =>
+            {
+                int previous = GgmlBasicOps.GetActiveRank();
+                try
+                {
+                    GgmlBasicOps.SetActiveRank(rank);
+                    executor.Invalidate(data);
+                }
+                finally { GgmlBasicOps.SetActiveRank(previous); }
+            });
+        }
 
         /// <summary>Whether this backend runs a flash attention of queries [<paramref name="headDim"/>, <paramref name="qRows"/>,
         /// <paramref name="heads"/>] F32 over keys and values [<paramref name="headDim"/>, <paramref name="kvRows"/>, heads] of

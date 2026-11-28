@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using TensorSharp.Cuda;
+using TensorSharp.Graph;
 using TensorSharp.Models.Direct;
 using TensorSharp.MLX;
 using TensorSharp.Runtime;
@@ -89,7 +90,9 @@ internal sealed class Ltx25MappedLinear : IDisposable
 
     public void Dispose()
     {
-        if (_context.IsCuda) CudaQuantizedOps.ReleaseQuantizedWeight(_context.CudaAllocator, _pointer);
+        // The CUDA route of Forward keeps the mapped projection resident under its pointer (the others keep no copy of it):
+        // its owner drops it through DeviceResidency.
+        if (_context.IsCuda) DeviceResidency.ReleaseResidentWeight(_context.Allocator, _pointer);
         _bias?.Dispose();
     }
 }

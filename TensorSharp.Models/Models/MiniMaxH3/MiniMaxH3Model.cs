@@ -86,6 +86,14 @@ namespace TensorSharp.Models.MiniMaxH3
         /// backend), for the GPU memory gauges (<see cref="Telemetry.GpuMemoryTelemetry"/>).</summary>
         internal IAllocator DirectAllocator => _allocator;
 
+        /// <summary>The graph scratch this device's backend shares between its models (GGML: the reuse allocator and the
+        /// persistent graphs' compute buffers) goes, while no other model runs a step (DeviceResidency).</summary>
+        internal void ReleaseSharedComputeScratch()
+        {
+            IAllocator device = _allocator;
+            RunWhileOtherGgmlModelsAreIdle(() => TensorSharp.Graph.DeviceResidency.ReleaseComputeScratch(device));
+        }
+
         public MiniMaxH3Config DitConfig { get; }
         public MiniMaxH3Partition Partition { get; }
 
@@ -489,7 +497,7 @@ namespace TensorSharp.Models.MiniMaxH3
                 }, p.CancellationToken);
                 // The decoders' reuse gallocr and scratch are of no use to the next request, which starts with the largest upload.
                 if (Backend == BackendType.GgmlCuda)
-                    RunWhileOtherGgmlModelsAreIdle(TensorSharp.GGML.GgmlBasicOps.ReleaseReuseComputeBuffers);
+                    ReleaseSharedComputeScratch();
                 Report(p, new DiffusionVideoProgress(DiffusionPhase.Composite, result.Job.Steps, result.Job.Steps), clock);
                 return new GeneratedVideo
                 {

@@ -26,6 +26,14 @@ namespace TensorSharp.Cuda
             // The resident quantized weights live under their cache keys: their owners drop them through DeviceResidency (D02).
             DeviceResidency.RegisterWeightReleaser(typeof(CudaAllocator),
                 (allocator, cacheKey) => CudaQuantizedOps.ReleaseQuantizedWeight((CudaAllocator)allocator, cacheKey));
+            // What a stage hand-over returns to the device: the device's resident weights (and their arena), the pool's free
+            // blocks (TrimPool waits for the stream first), the direct DiT routes' workspaces; and the stream's wait itself.
+            DeviceResidency.RegisterWeightCacheClearer(typeof(CudaAllocator),
+                allocator => CudaQuantizedOps.ClearDeviceCache((CudaAllocator)allocator));
+            DeviceResidency.RegisterPoolTrimmer(typeof(CudaAllocator), allocator => ((CudaAllocator)allocator).TrimPool());
+            DeviceResidency.RegisterSynchronizer(typeof(CudaAllocator), allocator => ((CudaAllocator)allocator).Synchronize());
+            DeviceResidency.RegisterWorkspaceReleaser(typeof(CudaGraphExecutor),
+                executor => ((CudaGraphExecutor)executor).ReleaseDirectWorkspaces());
         }
 
         public CudaGraphExecutor(IAllocator allocator) : base(allocator) { }

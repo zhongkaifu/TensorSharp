@@ -17,7 +17,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
-using TensorSharp.GGML;
 using TensorSharp.Models.QwenImage;
 using TensorSharp.Models.SharedDiffusion;
 using TensorSharp.Models.Video;
@@ -542,7 +541,7 @@ namespace TensorSharp.Models.MiniMaxH3
             // The denoise loop's reuse gallocr and the CUDA attention/projection scratch are of no use to the decode or to the
             // next clip's 17 GB text encoder.
             if (Backend == BackendType.GgmlCuda)
-                _model.RunWhileOtherGgmlModelsAreIdle(GgmlBasicOps.ReleaseReuseComputeBuffers);
+                _model.ReleaseSharedComputeScratch();
             var codec = (MiniMaxH3VideoCodec)videoCodec;
             Report(j, DiffusionPhase.Decode, "vae-open",
                 attributes: new Dictionary<string, object> { [TensorSharp.Runtime.Telemetry.TelemetryAttributes.VideoCached] = codec.Made });

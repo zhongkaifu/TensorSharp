@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.Intrinsics;
 using TensorSharp.GGML;
+using TensorSharp.Graph;
 
 namespace TensorSharp.Models
 {
@@ -82,8 +83,10 @@ namespace TensorSharp.Models
                 values[i] = (float)(0.5 * values[i] * (1.0 + erf));
             });
             tensor.SetElementsAsFloat(values);
+            // The host rewrote the bytes: a backend that keeps a copy of them by address (the native attention's GGML
+            // backends) drops it (DeviceResidency).
             if (_useNativeAttention)
-                GgmlBasicOps.InvalidateHostBuffer(TensorComputePrimitives.GetStoragePointer(tensor));
+                DeviceResidency.InvalidateHostCopy(_allocator, TensorComputePrimitives.GetStoragePointer(tensor));
         }
 
         /// <summary>

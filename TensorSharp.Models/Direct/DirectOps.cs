@@ -25,6 +25,7 @@ using System.Threading.Tasks;
 using TensorSharp;
 using TensorSharp.Cpu;
 using TensorSharp.Cuda;
+using TensorSharp.Graph;
 using TensorSharp.MLX;
 using TensorSharp.Runtime;
 
@@ -156,13 +157,8 @@ namespace TensorSharp.Models.Direct
                     : new ResidentWeightLease(context, new Key(context.CudaAllocator,
                         context.IsMlx ? context.MlxAllocator.DeviceId : -1, host));
 
-            private void Evict()
-            {
-                if (_context.IsCuda)
-                    CudaQuantizedOps.ReleaseQuantizedWeight(_context.CudaAllocator, _key.Host);
-                else
-                    MlxQuantizedOps.ReleaseQuantizedWeight(_context.MlxAllocator, _key.Host);
-            }
+            // The backend's resident copy under the host pointer (CUDA's by allocator, MLX's by device: DeviceResidency).
+            private void Evict() => DeviceResidency.ReleaseResidentWeight(_context.Allocator, _key.Host);
 
             public void Release()
             {

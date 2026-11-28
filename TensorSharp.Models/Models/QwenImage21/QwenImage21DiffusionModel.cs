@@ -21,7 +21,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using TensorSharp.Core;
-using TensorSharp.GGML;
+using TensorSharp.Graph;
 using TensorSharp.Models.QwenImage;
 using TensorSharp.Models.SharedDiffusion;
 using TensorSharp.Runtime;
@@ -491,17 +491,19 @@ namespace TensorSharp.Models.QwenImage21
 
         // ---- memory
 
-        /// <summary>Releases the GGML scratch and this model's device memory (and <paramref name="extra"/> owners'), while no
-        /// other model runs a step. The pure-C# cpu backend has neither and never calls the native library.</summary>
+        /// <summary>Releases the backend's shared graph scratch and this model's device memory (and <paramref name="extra"/>
+        /// owners'), while no other model runs a step, through its device's backend (DeviceResidency: the GGML backends
+        /// register both). The pure-C# cpu backend keeps neither and never calls the native library.</summary>
         internal void ReleaseComputeBuffers(params IGgmlHostMemoryOwner[] extra)
         {
-            if (!UsesGgml) return;
+            IAllocator device = _allocator;
+            if (!DeviceResidency.ReleasesHostRanges(device)) return;
             var owners = new List<IGgmlHostMemoryOwner> { this };
             if (extra != null) owners.AddRange(extra.Where(o => o != null));
             RunWhileOtherGgmlModelsAreIdle(() =>
             {
-                GgmlBasicOps.ReleaseReuseComputeBuffers();
-                GgmlOwnerRelease.Release(owners.ToArray());
+                DeviceResidency.ReleaseComputeScratch(device);
+                GgmlOwnerRelease.Release(device, owners.ToArray());
             });
         }
 
