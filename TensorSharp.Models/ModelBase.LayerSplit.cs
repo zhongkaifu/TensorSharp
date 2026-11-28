@@ -100,18 +100,12 @@ public abstract partial class ModelBase
                 "(CUDA_VISIBLE_DEVICES and TENSORSHARP_LAYER_SPLIT_DEVICES choose them).");
     }
 
-    /// <summary>The allocator for local device <paramref name="rank"/> of a whole-layer split:
-    /// the GGML context's rank, a direct-CUDA device (TENSORSHARP_LAYER_SPLIT_DEVICES picks
-    /// which), or, on the managed cpu backend, a separate host "device" (functional placement
-    /// for tests; never a performance mode).</summary>
-    private IAllocator CreateLayerDeviceAllocator(int rank) => _backend switch
-    {
-        BackendType.Cpu => rank == 0 ? _allocator : new TensorSharp.Cpu.CpuAllocator(BlasEnum.DotNet),
-        BackendType.Cuda => rank == 0 ? _allocator
-            : new TensorSharp.Cuda.CudaAllocator(Placement.DeviceIds(LayerSplitDegree, collectives: false)[rank]),
-        BackendType.Mlx => throw new NotSupportedException("The mlx backend exposes one device; whole-layer placement needs several."),
-        _ => new GgmlAllocator(_ggmlContext, rank),
-    };
+    /// <summary>The allocator for local device <paramref name="rank"/> of a whole-layer split, from the model's backend session
+    /// (D05: its provider makes it, and the session owns and retires what it made): the GGML context's rank, a direct-CUDA
+    /// device (TENSORSHARP_LAYER_SPLIT_DEVICES picks which, from this model's placement), or, on the managed cpu backend, a
+    /// separate host "device" (functional placement for tests; never a performance mode).</summary>
+    private IAllocator CreateLayerDeviceAllocator(int rank)
+        => _backendSession.StageAllocator(new Backends.StageAllocatorRequest(rank, LayerSplitDegree, Placement));
 
     /// <summary>The allocator of local layer-split device <paramref name="rank"/> (rank 0 when unsplit).</summary>
     protected IAllocator LayerDeviceAllocator(int rank) => _layerAllocators == null ? _allocator : _layerAllocators[rank];
@@ -120,8 +114,9 @@ public abstract partial class ModelBase
     /// The local devices of <c>--layer-split N</c> for a family that places its own blocks (a diffusion denoiser's whole-block
     /// stages, <see cref="SharedDiffusion.DenoiserStages"/>) and has no decoder layer plan: one allocator a stage, the same
     /// devices <see cref="ConfigureLayerPlacement"/> gives a decoder (the GGML context's ranks, the direct-CUDA devices
-    /// TENSORSHARP_LAYER_SPLIT_DEVICES names). Null without a split. A multi-node pipeline is refused: its stage protocol
-    /// carries a decoder's activations.
+    /// TENSORSHARP_LAYER_SPLIT_DEVICES names), made by the backend session's provider and retired with the session (the
+    /// family never disposes them). Null without a split. A multi-node pipeline is refused: its stage protocol carries a
+    /// decoder's activations.
     /// </summary>
     protected IReadOnlyList<IAllocator> StageDeviceAllocators()
     {

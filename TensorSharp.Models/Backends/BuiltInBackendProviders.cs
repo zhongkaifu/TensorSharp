@@ -67,6 +67,11 @@ namespace TensorSharp.Models.Backends
                 if (owns) context.ReleasePoolForDisposal();
             });
         }
+
+        /// <summary>A stage is a rank of the session's GGML context (one backend a GPU, the placement's devices): a new
+        /// allocator of that rank, rank 0 included; it holds nothing to dispose.</summary>
+        public IAllocator CreateStageAllocator(BackendSession session, StageAllocatorRequest stage)
+            => new GgmlAllocator((session.NativeContext as GgmlContext)!, stage.Rank);
     }
 
     /// <summary>The direct CUDA backend: a CUDA allocator (the supplied group's rank 0, or device 0), and the tensor-parallel
@@ -83,6 +88,13 @@ namespace TensorSharp.Models.Backends
             IAllocator allocator = control?.GetAllocator(0) ?? new CudaAllocator(0);
             return new BackendSession(request, allocator, group, null, false, () => (allocator as IDisposable)?.Dispose());
         }
+
+        /// <summary>Stage 0 is the session's allocator; stage r a CUDA allocator of its own on the r-th of the placement's
+        /// layer-split devices (TENSORSHARP_LAYER_SPLIT_DEVICES, else 0..N-1), which the session owns and disposes when it is
+        /// retired.</summary>
+        public IAllocator CreateStageAllocator(BackendSession session, StageAllocatorRequest stage)
+            => stage.Rank == 0 ? session.Allocator
+                : session.Own(new CudaAllocator(stage.Placement.DeviceIds(stage.Degree, collectives: false)[stage.Rank]));
     }
 
     /// <summary>The MLX backend: one MLX allocator.</summary>
@@ -94,6 +106,9 @@ namespace TensorSharp.Models.Backends
             var allocator = new MlxAllocator(0);
             return new BackendSession(request, allocator, request.TensorParallelGroup, null, false, allocator.Dispose);
         }
+
+        public IAllocator CreateStageAllocator(BackendSession session, StageAllocatorRequest stage)
+            => throw new NotSupportedException("The mlx backend exposes one device; whole-layer placement needs several.");
     }
 
     /// <summary>The managed CPU backend: a recycling allocator. A step frees and allocates the same large intermediates every
@@ -106,5 +121,10 @@ namespace TensorSharp.Models.Backends
             return new BackendSession(request, allocator, request.TensorParallelGroup, null, false,
                 () => (allocator as IDisposable)?.Dispose());
         }
+
+        /// <summary>Stage 0 is the session's allocator; a later stage a separate host "device" (functional placement for tests,
+        /// never a performance mode), which holds nothing to dispose.</summary>
+        public IAllocator CreateStageAllocator(BackendSession session, StageAllocatorRequest stage)
+            => stage.Rank == 0 ? session.Allocator : new CpuAllocator(BlasEnum.DotNet);
     }
 }
