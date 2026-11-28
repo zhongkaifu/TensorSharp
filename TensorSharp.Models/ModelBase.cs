@@ -190,6 +190,10 @@ namespace TensorSharp.Models
         /// resolved, never read from the environment after construction.</summary>
         public ModelPlacementOptions Placement { get; }
 
+        /// <summary>The resolved load plan this model was made under (D07), or null for a model constructed without
+        /// <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string)"/>.</summary>
+        public ResolvedLoadPlan LoadPlan { get; private set; }
+
         /// <summary>The placement <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string)"/>
         /// is constructing a model with (its factory's constructor takes it as its snapshot).</summary>
         [ThreadStatic] private static ModelPlacementOptions t_creatingPlacement;
@@ -4032,14 +4036,16 @@ namespace TensorSharp.Models
             using var probe = new GgufFile(ggufPath);
             var architecture = ModelArchitectureRegistry.Resolve(probe.GetString("general.architecture"), probe);
 
-            tpDegree = ResolveTensorParallelSupport(architecture, backend, tpDegree, ref tpGroup,
-                out int layerSplit, layerSplitDegree);
-            ValidateExpertOffloadRequest(architecture, backend, tpGroup?.Degree ?? tpDegree, probe);
+            // One decision for the load (D07): placement and expert offload, refused here or printed and kept on the model.
+            ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree, probe);
+            foreach (string note in plan.Notes) Console.WriteLine(note);
+            if (plan.ExpertOffloadNote != null) Console.Error.WriteLine(plan.ExpertOffloadNote);
             // Direct executors enumerate physical shards themselves and need the
             // canonical first path just as the metadata probe does.
-            var context = new ModelCreateContext(probe.FilePaths[0], backend, probe, tpDegree, tpGroup, draftModelPath, layerSplit);
+            var context = new ModelCreateContext(probe.FilePaths[0], backend, probe, plan.TpDegree, tpGroup, draftModelPath, plan.LayerSplitDegree);
             architecture.ApplyNativeTunables?.Invoke(context);
             ModelBase model = architecture.Factory(context);
+            model.LoadPlan = plan.Placement == LoadPlacementMode.SingleDevice ? plan : plan.WithEvidence(model.DeviceEvidence(plan));
             model.VerifyTensorParallelShardedWeights(architecture.Id);
             return model;
         }
@@ -4114,7 +4120,22 @@ namespace TensorSharp.Models
             BackendType backend, int tpDegree, ref ITensorParallelGroup tpGroup, out int layerSplitDegree,
             int requestedLayerSplitDegree = 1)
         {
+            ResolvedLoadPlan plan = ResolvePlacement(architecture, backend, tpDegree, tpGroup, requestedLayerSplitDegree,
+                new List<string>(), new List<LoadEvidence>());
+            foreach (string note in plan.Notes) Console.WriteLine(note);
+            layerSplitDegree = plan.LayerSplitDegree;
+            return plan.TpDegree;
+        }
+
+        /// <summary>The placement half of <see cref="ResolveLoadPlan"/>: the mode and degrees, with the notes the load prints
+        /// and the evidence each check rested on. Throws the refusal the first failing check gives.</summary>
+        private static ResolvedLoadPlan ResolvePlacement(ModelArchitectureDescriptor architecture,
+            BackendType backend, int tpDegree, ITensorParallelGroup tpGroup, int requestedLayerSplitDegree,
+            List<string> notes, List<LoadEvidence> evidence)
+        {
             ArgumentNullException.ThrowIfNull(architecture);
+            ResolvedLoadPlan Plan(LoadPlacementMode mode, int tp, int split) => new(architecture.Id, backend, mode, tp, split,
+                ExpertOffloadDecision.Off, null, notes, evidence);
 
             if (tpDegree < 1) throw new ArgumentOutOfRangeException(nameof(tpDegree));
             if (requestedLayerSplitDegree < 1) throw new ArgumentOutOfRangeException(nameof(requestedLayerSplitDegree));
@@ -4126,18 +4147,16 @@ namespace TensorSharp.Models
                 ValidateDistributedLayerSplit(architecture, backend);
                 if (stageTp > 1)
                     RequireMechanism(architecture, ServingMechanism.HybridParallel, backend, stageTp,
-                        flag: $"--tp {stageTp} with a multi-node --layer-split");
+                        flag: $"--tp {stageTp} with a multi-node --layer-split", evidence: evidence);
                 if (requestedLayerSplitDegree > 1 && requestedLayerSplitDegree != layers.LocalStages)
                     throw new ArgumentException("The layer-split degree must match the local device group.");
-                layerSplitDegree = layers.LocalStages;
-                Console.WriteLine(layers.Topology is { HasUniformShape: false } || stageTp > 1
+                notes.Add(layers.Topology is { HasUniformShape: false } || stageTp > 1
                     ? $"  Distributed layer split: {layers.NodeCount} nodes; this node runs {layers.LocalStages} stage(s) of {stageTp} GPU(s); whole-layer stage transfers."
                     : $"  Distributed layer split: {layers.NodeCount} nodes, {layers.Degree} GPUs per node, whole-layer stage transfers.");
-                return 1;
+                return Plan(LoadPlacementMode.DistributedLayerSplit, 1, layers.LocalStages);
             }
             if (tpGroup?.NodeCount > 1)
                 ValidateDistributedTensorParallelism(architecture, backend);
-            layerSplitDegree = requestedLayerSplitDegree;
             bool wantsTp = tpDegree > 1 || tpGroup != null;
             bool wantsLayerSplit = requestedLayerSplitDegree > 1;
             int localTp = tpGroup?.Degree ?? tpDegree;
@@ -4148,27 +4167,28 @@ namespace TensorSharp.Models
                     throw new NotSupportedException(
                         "--tp with --layer-split builds its own per-stage device groups in one process; it cannot use a supplied or distributed group.");
                 RequireMechanism(architecture, ServingMechanism.HybridParallel, backend, tpDegree,
-                    flag: $"--tp {tpDegree} with --layer-split {requestedLayerSplitDegree}");
-                Console.WriteLine($"  Hybrid placement: {requestedLayerSplitDegree} whole-layer stages x tensor parallel {tpDegree} " +
+                    flag: $"--tp {tpDegree} with --layer-split {requestedLayerSplitDegree}", evidence: evidence);
+                notes.Add($"  Hybrid placement: {requestedLayerSplitDegree} whole-layer stages x tensor parallel {tpDegree} " +
                     $"= {requestedLayerSplitDegree * tpDegree} GPUs; each stage reduces within its own {tpDegree} GPUs.");
-                return tpDegree;
+                return Plan(LoadPlacementMode.Hybrid, tpDegree, requestedLayerSplitDegree);
             }
             if (wantsLayerSplit)
             {
                 if (tpGroup != null)
                     throw new NotSupportedException("--layer-split requires a layer-split group; a tensor-parallel group cannot execute whole-layer stages.");
                 RequireMechanism(architecture, ServingMechanism.LayerSplit, backend, requestedLayerSplitDegree,
-                    flag: $"--layer-split {requestedLayerSplitDegree}");
-                Console.WriteLine(architecture.DescribeMultiGpuPlacement?.Invoke(requestedLayerSplitDegree) ??
+                    flag: $"--layer-split {requestedLayerSplitDegree}", evidence: evidence);
+                notes.Add(architecture.DescribeMultiGpuPlacement?.Invoke(requestedLayerSplitDegree) ??
                     $"  Layer split: {requestedLayerSplitDegree} GPUs hold contiguous runs of whole layers; no tensor-parallel collectives.");
-                return 1;
+                return Plan(LoadPlacementMode.LayerSplit, 1, requestedLayerSplitDegree);
             }
-            if (!wantsTp) return tpDegree;
+            if (!wantsTp) return Plan(LoadPlacementMode.SingleDevice, tpDegree, requestedLayerSplitDegree);
             // Preconditions see the devices THIS process drives (an executor's per-process
             // limit); the message names the degree the operator asked for.
             RequireMechanism(architecture, ServingMechanism.TensorParallel, backend, localTp,
-                distributed: tpGroup != null, flag: $"--tp {tpGroup?.GlobalDegree ?? tpDegree}");
-            return tpDegree;
+                distributed: tpGroup != null, flag: $"--tp {tpGroup?.GlobalDegree ?? tpDegree}", evidence: evidence);
+            return Plan(tpGroup?.NodeCount > 1 ? LoadPlacementMode.DistributedTensorParallel : LoadPlacementMode.TensorParallel,
+                tpDegree, requestedLayerSplitDegree);
         }
 
         /// <summary>The operator flag that requests <paramref name="mechanism"/>, for refusals.</summary>
@@ -4187,7 +4207,7 @@ namespace TensorSharp.Models
         /// is refused for every family alike (unless the family declares it as its fixture loopback).
         /// </summary>
         internal static void RequireMechanism(ModelArchitectureDescriptor architecture, ServingMechanism mechanism,
-            BackendType backend, int degree, bool distributed = false, string flag = null)
+            BackendType backend, int degree, bool distributed = false, string flag = null, List<LoadEvidence> evidence = null)
         {
             MechanismSupport support = architecture.Serving[mechanism];
             flag ??= FlagFor(mechanism);
@@ -4207,6 +4227,14 @@ namespace TensorSharp.Models
             string refusal = support.Precondition?.Invoke(degree, backend);
             if (refusal != null)
                 throw new NotSupportedException(refusal);
+            // What the decision rested on (D07): the contract's static declaration (or its fixture loopback, never evidence of
+            // multi-device execution), kept apart from device availability (recorded once the backend made the devices) and
+            // from validation (the conformance tests and the records of the combinations actually run).
+            evidence?.Add(support.Backends.Contains(backend)
+                ? new LoadEvidence(mechanism, backend, LoadEvidenceSource.StaticDeclaration,
+                    $"declared on {support}; {degree} device(s) pass the family's checks")
+                : new LoadEvidence(mechanism, backend, LoadEvidenceSource.FixtureLoopback,
+                    $"fixture loopback over {degree} virtual rank(s) on one device"));
         }
 
         /// <summary>
@@ -4218,7 +4246,16 @@ namespace TensorSharp.Models
         internal static void ValidateExpertOffloadRequest(ModelArchitectureDescriptor architecture, BackendType backend,
             int tpDegree, GgufFile checkpoint = null)
         {
-            if (!MoeCpuOffloadConfig.Current.IsEnabled) return;
+            (ExpertOffloadDecision _, string note) = ResolveExpertOffload(architecture, backend, tpDegree, checkpoint, null);
+            if (note != null) Console.Error.WriteLine(note);
+        }
+
+        /// <summary>The expert-offload half of <see cref="ResolveLoadPlan"/>: off, active, or inert with the notice the load
+        /// prints; throws the refusal of a request the family cannot honour.</summary>
+        private static (ExpertOffloadDecision Decision, string Note) ResolveExpertOffload(ModelArchitectureDescriptor architecture,
+            BackendType backend, int tpDegree, GgufFile checkpoint, List<LoadEvidence> evidence)
+        {
+            if (!MoeCpuOffloadConfig.Current.IsEnabled) return (ExpertOffloadDecision.Off, null);
             string inert = architecture.Serving.ExpertOffload.Kind == SupportKind.NotApplicable
                 ? architecture.Serving.ExpertOffload.Reason
                 : checkpoint != null && !checkpoint.Tensors.Keys.Any(MoeCpuOffloadConfig.IsRoutedExpertWeightName)
@@ -4227,11 +4264,26 @@ namespace TensorSharp.Models
                         ? $"--backend {BackendOptionName(backend)} already keeps every expert in host memory"
                         : null;
             if (inert != null)
-            {
-                Console.Error.WriteLine($"Note: {FlagFor(ServingMechanism.ExpertOffload)} has no effect on '{architecture.Id}': {inert}.");
-                return;
-            }
-            RequireMechanism(architecture, ServingMechanism.ExpertOffload, backend, tpDegree);
+                return (ExpertOffloadDecision.Inert, $"Note: {FlagFor(ServingMechanism.ExpertOffload)} has no effect on '{architecture.Id}': {inert}.");
+            RequireMechanism(architecture, ServingMechanism.ExpertOffload, backend, tpDegree, evidence: evidence);
+            return (ExpertOffloadDecision.Active, null);
+        }
+
+        /// <summary>
+        /// The resolved load plan (D07): the one decision a load is made under - its placement mode and degrees from the
+        /// architecture's serving contract, and whether expert offload is active, inert or off - with the notes the load
+        /// prints and the evidence each check rested on. A combination the contract cannot honour is refused here, with the
+        /// first failing check's reason, before any native setting is applied or any weight is read.
+        /// </summary>
+        internal static ResolvedLoadPlan ResolveLoadPlan(ModelArchitectureDescriptor architecture, BackendType backend, int tpDegree,
+            ITensorParallelGroup tpGroup, int requestedLayerSplitDegree, GgufFile checkpoint)
+        {
+            var notes = new List<string>();
+            var evidence = new List<LoadEvidence>();
+            ResolvedLoadPlan placement = ResolvePlacement(architecture, backend, tpDegree, tpGroup, requestedLayerSplitDegree, notes, evidence);
+            (ExpertOffloadDecision offload, string note) = ResolveExpertOffload(architecture, backend, tpGroup?.Degree ?? placement.TpDegree,
+                checkpoint, evidence);
+            return placement with { ExpertOffload = offload, ExpertOffloadNote = note };
         }
 
         /// <summary>
