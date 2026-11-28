@@ -194,7 +194,7 @@ public sealed class NemotronAudioRefusalTests : IDisposable
         var history = new List<ChatMessage> { new() { Role = "user", AudioPaths = new() { "clip.wav" } } };
 
         NotSupportedException error = Assert.Throws<NotSupportedException>(() =>
-            injector.ProcessNemotronHistory(owner.Model, history, new List<int> { 1, 27, 2 }));
+            NemotronMultimodalPrompt.ProcessNemotronHistory(injector, owner.Model, history, new List<int> { 1, 27, 2 }));
 
         Assert.Equal(NemotronRuntimeModel.AudioInputUnsupportedMessage, error.Message);
     }

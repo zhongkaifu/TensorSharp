@@ -50,8 +50,8 @@ public sealed class Lfm3OmniFactAttribute : FactAttribute, ITraitAttribute
 }
 
 /// <summary>
-/// LFM3-Omni media input end to end on the model (<see cref="Lfm3RuntimeModel"/> + the injector's
-/// <c>ProcessLfm3History</c>), real weights: the template's spans filled with the towers' rows, a video file laid out
+/// LFM3-Omni media input end to end on the model (<see cref="Lfm3RuntimeModel"/> + the family's
+/// <c>Lfm3MultimodalPrompt.ProcessLfm3History</c> on the injector), real weights: the template's spans filled with the towers' rows, a video file laid out
 /// exactly as llama.cpp's mtmd lays it out (Fixtures/Lfm3Vision, the synthetic clip), a soundtrack's rows after each
 /// frame pair, host-sampled frames paired by their times, media identity for the prefix cache (a follow-up question
 /// about the same image reuses the KV through it, a different image stops at it) and two long clips encoded

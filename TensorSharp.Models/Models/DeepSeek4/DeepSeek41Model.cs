@@ -154,9 +154,9 @@ namespace TensorSharp.Models
             lock (NativeSync) { _visionQueue.Clear(); base.ResetKVCacheCore(); }
         }
 
-        List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(ModelMultimodalInjector injector,
+        List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(IMultimodalPromptContext context,
             List<ChatMessage> history, List<int> inputTokens)
-            => injector.ProcessDeepSeek41History(this, history, inputTokens);
+            => DeepSeek41MultimodalPrompt.ProcessDeepSeek41History(context, this, history, inputTokens);
 
         public override void Dispose()
         {
@@ -175,7 +175,7 @@ namespace TensorSharp.Models
 
     // Compact rows avoid an allocation proportional to text prompt length * hidden size.
     // The queue is consumed by exactly the next Forward call, including partial-image
-    // prefill chunks supplied by ModelMultimodalInjector.
+    // prefill chunks supplied by the multimodal injector.
     internal sealed class DeepSeek41VisionQueue
     {
         private readonly List<(float[] Values, int Rows, int Start)> _spans = new();

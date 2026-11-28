@@ -18,9 +18,9 @@ namespace TensorSharp.Models
     /// <summary>
     /// Nemotron-H's image and audio input on the shared runtime. The towers are the family's: the RADIO / v2_vl vision tower
     /// (<see cref="NemotronVisionEncoder"/>, from the Omni / Super VL / Bolt mmproj) and the Parakeet audio tower
-    /// (<see cref="NemotronAudioEncoder"/>, from a companion GGUF no public repository ships). The injector expands each
+    /// (<see cref="NemotronAudioEncoder"/>, from a companion GGUF no public repository ships). The family's expansion turns each
     /// <c>&lt;image&gt;</c> into <c>&lt;img&gt;</c> + rows + <c>&lt;/img&gt;</c> and each <c>&lt;so_embedding&gt;</c> into
-    /// <c>&lt;so_start&gt;</c> + rows + <c>&lt;so_end&gt;</c> (<see cref="ModelMultimodalInjector.ProcessNemotronHistory"/>), and
+    /// <c>&lt;so_start&gt;</c> + rows + <c>&lt;so_end&gt;</c> (<see cref="NemotronMultimodalPrompt.ProcessNemotronHistory"/>), and
     /// the rows enter the forward through <see cref="StandardDecoderModel.QueueMedia"/>, written over their placeholder rows;
     /// they attend causally, as text does.
     /// </summary>
@@ -108,8 +108,8 @@ namespace TensorSharp.Models
         public void SetAudioEmbeddings(Tensor embeddings, int insertPosition) => QueueMedia(embeddings, insertPosition);
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> inputTokens)
-            => injector.ProcessNemotronHistory(this, history, inputTokens);
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
+            => NemotronMultimodalPrompt.ProcessNemotronHistory(context, this, history, inputTokens);
 
         private void DisposeMultimodal()
         {

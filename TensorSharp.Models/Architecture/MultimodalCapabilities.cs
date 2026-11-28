@@ -13,7 +13,7 @@ namespace TensorSharp.Models.Architecture
     /// <summary>
     /// A model that can consume image embeddings produced by an mmproj tower.
     ///
-    /// This is the seam that keeps <see cref="ModelMultimodalInjector"/> free of model
+    /// This is the seam that keeps the multimodal injector free of model
     /// types. The injector owns everything that is the same for every architecture -
     /// per-request embedding buckets, span bookkeeping, prefix clamping, trimming and
     /// slicing - and calls through this interface for the two things that are not:
@@ -85,15 +85,19 @@ namespace TensorSharp.Models.Architecture
     /// <c>&lt;|image|&gt;</c>), so each family names its own
     /// expansion here instead of being named in a dispatch chain inside the injector.
     /// The expansion itself runs on the injector's shared machinery - media caching,
-    /// span registration, token splicing - which is why the injector is the argument.
+    /// span registration, the position table - which it reaches only through
+    /// <see cref="IMultimodalPromptContext"/>, so the injector names no family and a
+    /// new one is added by implementing this, without editing the injector.
     ///
-    /// Internal: this is an extension point inside TensorSharp.Models, not part of the
-    /// public model surface. Hosts ask about capability through
-    /// <see cref="IVisionCapableModel"/>.
+    /// Public, with the context, so a model outside TensorSharp.Models can carry its own
+    /// expansion. Hosts ask about capability through <see cref="IVisionCapableModel"/>.
     /// </summary>
-    internal interface IMultimodalPromptExpander
+    public interface IMultimodalPromptExpander
     {
-        List<int> ExpandMultimodalPrompt(ModelMultimodalInjector injector,
+        /// <summary>Expand the media placeholders of <paramref name="inputTokens"/> (the rendered
+        /// <paramref name="history"/>) and register their rows' spans through <paramref name="context"/>;
+        /// returns the expanded prompt. Called once per preparation, on the preparing request's flow.</summary>
+        List<int> ExpandMultimodalPrompt(IMultimodalPromptContext context,
             List<ChatMessage> history, List<int> inputTokens);
     }
 }

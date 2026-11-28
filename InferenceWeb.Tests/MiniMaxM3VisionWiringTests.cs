@@ -58,9 +58,9 @@ namespace InferenceWeb.Tests
                     var types = (SyntheticGguf.I32Arr)kv.Single(k => k.Key == "tokenizer.ggml.token_type");
                     var names = tokens.V.ToList();
                     var kinds = types.V.ToArray();
-                    names[ImageId] = ModelMultimodalInjector.MiniMaxM3ImageToken;
-                    names[StartId] = ModelMultimodalInjector.MiniMaxM3ImageStartToken;
-                    names[EndId] = ModelMultimodalInjector.MiniMaxM3ImageEndToken;
+                    names[ImageId] = MiniMaxM3MultimodalPrompt.MiniMaxM3ImageToken;
+                    names[StartId] = MiniMaxM3MultimodalPrompt.MiniMaxM3ImageStartToken;
+                    names[EndId] = MiniMaxM3MultimodalPrompt.MiniMaxM3ImageEndToken;
                     kinds[ImageId] = kinds[StartId] = kinds[EndId] = 3;   // CONTROL
                     tokens.V = names;
                     types.V = kinds;

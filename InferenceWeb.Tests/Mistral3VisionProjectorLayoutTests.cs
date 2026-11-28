@@ -207,7 +207,7 @@ public class Mistral3VisionProjectorLayoutTests : IDisposable
         using var markers = new Tensor(_allocator, DType.Float32, 2, dim);
         markers.SetElementsAsFloat(new[] { -1f, -1.5f, -2f, -2.5f }); // [IMG_BREAK], [IMG_END]
 
-        using var laid = ModelMultimodalInjector.LayOutMistral3ImageRows(patches, markers, rows, cols);
+        using var laid = Mistral3MultimodalPrompt.LayOutMistral3ImageRows(patches, markers, rows, cols);
 
         Assert.Equal(new long[] { rows * (cols + 1), dim }, laid.Sizes);
         Assert.Equal(new float[]

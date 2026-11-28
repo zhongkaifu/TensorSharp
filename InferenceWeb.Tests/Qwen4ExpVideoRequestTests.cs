@@ -280,10 +280,10 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
         var tokens = new List<int> { 7, 8, 7, videoPad, 9, 8, 7, videoPad, 9, 9, 5 };
         var spans = new[]
         {
-            new ModelMultimodalInjector.QwenVLVisionSpan(videoPad, 6, 2, 3),
-            new ModelMultimodalInjector.QwenVLVisionSpan(videoPad, 6, 2, 3),
+            new QwenVLMultimodalPrompt.QwenVLVisionSpan(videoPad, 6, 2, 3),
+            new QwenVLMultimodalPrompt.QwenVLVisionSpan(videoPad, 6, 2, 3),
         };
-        var (expanded, positions, starts) = ModelMultimodalInjector.LayoutQwenVLPrompt(tokens, spans, pads);
+        var (expanded, positions, starts) = QwenVLMultimodalPrompt.LayoutQwenVLPrompt(tokens, spans, pads);
 
         Assert.Equal(new[] { 7, 8, 7, videoPad, videoPad, videoPad, videoPad, videoPad, videoPad, 9, 8, 7,
             videoPad, videoPad, videoPad, videoPad, videoPad, videoPad, 9, 9, 5 }, expanded);
@@ -317,10 +317,10 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
         var tokens = new List<int> { imagePad, 1, videoPad, 2 };
         var spans = new[]
         {
-            new ModelMultimodalInjector.QwenVLVisionSpan(imagePad, 4, 2, 2),
-            new ModelMultimodalInjector.QwenVLVisionSpan(videoPad, 1, 1, 1),
+            new QwenVLMultimodalPrompt.QwenVLVisionSpan(imagePad, 4, 2, 2),
+            new QwenVLMultimodalPrompt.QwenVLVisionSpan(videoPad, 1, 1, 1),
         };
-        var (expanded, positions, starts) = ModelMultimodalInjector.LayoutQwenVLPrompt(tokens, spans, pads);
+        var (expanded, positions, starts) = QwenVLMultimodalPrompt.LayoutQwenVLPrompt(tokens, spans, pads);
         Assert.Equal(new[] { imagePad, imagePad, imagePad, imagePad, 1, videoPad, 2 }, expanded);
         Assert.Equal(new[] { 0, 5 }, starts);
         Assert.Equal(new[] { 0,0,0, 0,0,1, 0,1,0, 0,1,1, 2,2,2, 3,3,3, 4,4,4 }, positions);
@@ -331,11 +331,11 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
     {
         const int imagePad = 100, videoPad = 101;
         var pads = new HashSet<int> { imagePad, videoPad };
-        var video = new[] { new ModelMultimodalInjector.QwenVLVisionSpan(videoPad, 1, 1, 1) };
+        var video = new[] { new QwenVLMultimodalPrompt.QwenVLVisionSpan(videoPad, 1, 1, 1) };
         Assert.Throws<InvalidOperationException>(() =>
-            ModelMultimodalInjector.LayoutQwenVLPrompt(new List<int> { imagePad }, video, pads));
+            QwenVLMultimodalPrompt.LayoutQwenVLPrompt(new List<int> { imagePad }, video, pads));
 
-        var (expanded, positions, starts) = ModelMultimodalInjector.LayoutQwenVLPrompt(new List<int> { 5, 6 }, video, pads);
+        var (expanded, positions, starts) = QwenVLMultimodalPrompt.LayoutQwenVLPrompt(new List<int> { 5, 6 }, video, pads);
         Assert.Equal(new[] { 5, 6 }, expanded);
         Assert.Equal(new[] { -1 }, starts);
         Assert.Equal(new[] { 0,0,0, 1,1,1 }, positions);
