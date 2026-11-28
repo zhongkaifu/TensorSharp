@@ -487,7 +487,7 @@ silently unreduced output.
 | Continuous batching | Every request owns a **slot**: its attention cache rows on each (layer, rank) device, in the configured KV dtype, plus its recurrent states (6.5). The bound slot is the model's active cache, so a lone request runs the single-sequence kernels; binding another request swaps references. A batched step packs every scheduled row of every slot into one activation; only attention (and a recurrent mixer) runs per sequence, on that sequence's slot. `TryExtractKVBlock`/`TryInjectKVBlock`, retention and donation to the prefix cache are implemented once. |
 | Tensor parallelism | Weights are sharded by role at load (column: output rows; row: input blocks; KV-group aware; fused QKV/gate-up sharded per segment, then fused per rank). Each branch body runs once per rank (`RunPerRank`, concurrent on GGML); the runtime all-reduces the partials. |
 | Layer split | The runtime assigns layers to stages, loads only owned weights on each stage's devices, allocates that layer's KV there, and copies the activation at stage boundaries. |
-| Hybrid TP × PP | Stage `s` runs its layers with the TP sub-group of its devices; boundaries move the replicated activation from one sub-group to the next. |
+| Hybrid TP × PP | Stage `s` runs its layers with the TP sub-group of its devices; boundaries move the replicated activation from one sub-group to the next. A device group that can reduce part of its devices (`ISubgroupCapableGroup`: direct CUDA's `TensorParallelGroup`, `SimulatedDeviceGroup`) gives each stage a subgroup over its devices. Any other group (ggml's, whose native TP state is process-global) leaves the stage on the explicit host-staged fallback. `DeviceMesh.CollectivePath` records each stage's path, and `StageCollectives` counts its reductions, host bytes and device waits (`CollectiveCounters`). |
 | MoE and expert offload | A layer with `ffn_gate_inp` + stacked `ffn_{gate,up,down}_exps` (and optionally `ffn_*_shexp`) is a routed-expert layer: softmax top-K routing (renormalized by `{arch}.expert_weights_norm`), the shared expert on the device. `--n-cpu-moe N` / `--cpu-moe` layers keep their experts in the GGUF mapping and run them on the host - ggml's CPU backend on GGML backends, the managed quantized kernels elsewhere - while router, shared expert, attention and norms stay on the device. Under TP the experts are distributed whole (expert parallelism: rank r owns a contiguous expert range and computes it for every token), so expert memory is spread without slicing weights. |
 
 ### 6.3 Performance and correctness on Metal
@@ -1208,7 +1208,9 @@ MoE checkpoints, a node with several tensor-parallel stages (covered only by the
 ### 9.4 Not validated
 
 * Hybrid placement on GPUs (it needs four devices) and anything on `ggml_vulkan`: proven only on
-  simulated devices. Hybrid stages reduce through the host (no native sub-group collective yet).
+  simulated devices. On direct CUDA, hybrid stages reduce through device subgroups (a peer communicator over
+  the stage's GPUs), and `CudaStageSubgroupTests` checks them on 2 to 4 GPUs, which have not been run yet. On
+  ggml they still reduce through the host (no native sub-group collective yet).
 * Tensor-parallel decode on `ggml_cuda` is 6-10% below the old Mistral 3 TP path, and Ministral
   on `cuda --layer-split 2` decodes 32% below one GPU while Hunyuan Dense does not; both are
   open.
@@ -1395,7 +1397,9 @@ out-of-memory; Qwen3.5-9B on one GPU (225) and `--tp 2` (231) and gemma-4-E4B `-
 * A clone of the shared-prefix checkpoint still copies through the host on one GPU and on a layer split (~75 ms for the
   3.4K-token prefix); per-rank TP clones stay on the devices.
 * The hybrid's stage groups reduce through host staging on `ggml_cuda` (a sub-group collective per stage is the
-  follow-up) and through `StageGroup.AllReduce` on direct CUDA; neither has run on four GPUs.
+  follow-up: ggml_ops keeps one communicator over every device of the process). On direct CUDA they reduce through
+  `TensorParallelGroup` subgroups, each a `CudaP2PCommunicator` over its stage's GPUs with the parent's verified peer
+  table. Neither has run on four GPUs.
 * Raon now runs whole-layer stages (`--layer-split N`, its per-layer embeddings as the stage carry, three lines of family
   declaration; simulated devices only). Its tensor parallelism, and every placement of Inkling 2, stay gaps: their
   lowerings trace no rank's shard (`RanksLower`), and Inkling 2's loop reads one stored layer from several runs of the

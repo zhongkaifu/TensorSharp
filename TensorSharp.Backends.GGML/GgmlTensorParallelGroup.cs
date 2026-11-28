@@ -33,6 +33,22 @@ namespace TensorSharp.GGML
     ///    GGML ops submit and synchronize in one call, so a sequential rank loop
     ///    would run the GPUs one after another and make TP slower than a single
     ///    device; the fan-out is what actually overlaps them.
+    ///
+    /// This group deliberately does not implement <see cref="ISubgroupCapableGroup"/>.
+    /// A hybrid placement's stages therefore reduce through the mesh's explicit
+    /// host-staged fallback on the per-op path, and through the native driver's own
+    /// host staging (tsg::tp_reduce_segment) on the per-rank graph path. The native
+    /// tensor-parallel state in ggml_ops is process-global. There is one device table
+    /// (tsg::g_device_states, which the active rank indexes), one communicator built
+    /// over every initialized backend (g_tp_comm, from ggml_backend_comm_init over all
+    /// g_device_count devices), one device-collective probe verdict, and one set of
+    /// per-rank all-reduce scratch buffers. TSGgml_TensorParallelAllReduceDevice
+    /// refuses any rank count other than the initialized device count. A subgroup
+    /// would need a second communicator over a subset of those backends, with its
+    /// own scratch buffers and probe, that lives beside the first. That is native work
+    /// in TensorSharp-owned code (not in ggml), and it has to be validated on at
+    /// least four GPUs. Until then, a managed subgroup here would only re-label the
+    /// host sum.
     /// </summary>
     public sealed class GgmlTensorParallelGroup : ITensorParallelGroup
     {
