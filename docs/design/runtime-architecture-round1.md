@@ -18,11 +18,11 @@
 | D02 资源生命周期由所有者管理 | P0/P1 | **部分完成** | `DeviceResidency` / `ResidentTensorLease`；CUDA/MLX 注册常驻权重释放器；`NetworkWeights`、LFM3（depthformer、codec decoder、audio encoder）、LTX 2.5、MiniMax-H3 的释放迁移 |
 | D03 Graph 协议单一来源 | P0 | **完成** | `graph-ops.json` + `eng/graph-schema` 生成器；C#/C++ 三份定义生成；建图期结构校验；ABI hash 握手；slot 常量与 typed emitter |
 | D04 配置作用域与生效时机 | P0 | **完成（核心路径）** | step 级 `ExecutionOptionsSource`；模型级 `MoeCpuOffloadPolicy`、`ModelPlacementOptions`、holder pool 快照；进程级 `ProcessSettings` 冲突报告；CLI/Server 不再通过环境变量传递 TP/layer split |
-| D05 BackendSession | P1 | 延期 | 进程级约束已由 `ProcessSettings` 显式化（GGML backend 类型、MLX TF32） |
-| D06 共享 decoder 组件化 / 权重描述 | P1 | 延期 | — |
-| D07 数学语义与后端策略分离 | P1 | 延期 | — |
-| D08 TP×PP 原生子通信组 | P1 | 延期 | — |
-| D09 多模态扩展边界 | P1/P2 | 延期 | — |
+| D05 BackendSession | P1 | **部分完成（managed 层）** | `BackendSession`（引用计数，最后一个所有者退役）+ `IBackendSessionProvider` 注册表；`ModelBase` 构造不再按后端分支创建 allocator/context/TP group；`ModelBase.Create(path, session)` 让多个模型共享一个 session。native 全局状态未改为 session handle |
+| D06 共享 decoder 组件化 / 权重描述 | P1 | **部分完成（权重描述）** | `WeightShardSpec`/`WeightShardPlan`：角色、层、切分轴、存储形式、融合分段、复制规则；`ShardForMesh` 先描述再执行；Gemma 4 与 Qwen 3.5 dense/MoE 验证。decoder 内部状态的组件拆分未做 |
+| D07 数学语义与后端策略分离 | P1 | **部分完成** | `ResolvedLoadPlan`：一次加载一个决策（placement 模式、度数、expert offload active/inert/off）及按来源区分的证据；`GraphRunContext`（不可变 run context）。`GraphWideTokenRoutes` 的迁移未做 |
+| D08 TP×PP 原生子通信组 | P1 | **部分完成（direct CUDA）** | `ISubgroupCapableGroup`；direct CUDA 的 stage 子通信组（P2P communicator 子集）；`DeviceMesh` 记录每个 stage 的规约路径与计数器。GGML native 子通信组未做；多 GPU 未实测 |
+| D09 多模态扩展边界 | P1/P2 | **见第 6 节** | — |
 
 ---
 
@@ -104,15 +104,38 @@
 
 ---
 
-## 6. 延期项与理由
+## 6. 第二轮：D05–D09
 
-| 设计 | 理由 | 后续入口 |
-|---|---|---|
-| D05 BackendSession | 需要改造 native bridge 的全局状态（`g_backend_type`、`g_device_states`、异步状态）为 session handle，并移动 `ModelBase` 构造中的后端创建；影响所有家族和三种 GGML 设备，需在多 GPU、Metal、Vulkan 上验证，本环境只有单 A40 | `ProcessSettings` 已把“一进程一种 GGML backend”显式化；`ModelPlacementOptions` 已把设备选择从 `ModelBase` 的环境读取中移出 |
-| D06 decoder 组件化 / 权重描述 | `StandardDecoderModel`（31 个文件、约 2 万行）的状态拆分需要逐组件迁移并在 Gemma 4、Qwen 3.5 dense/MoE 上做数值验证，一轮内无法安全完成 | D01 的 `ISequenceStateStore` 是 sequence state store 组件的外部边界 |
-| D07 语义与策略分离 | 需要先定义 shape-aware capability 查询与 resolved execution plan，并迁移 `GraphWideTokenRoutes` 等调优路线；与 D06 的权重描述相互依赖 | D03 的 schema 已把参数语义与 executor 解释分开 |
-| D08 原生子通信组 | 需要 NCCL/ggml 子组通信与多 GPU 验证；本环境单 GPU，无法验证正确性和性能 | — |
-| D09 多模态扩展边界 | 需要把家族方法移出 `ModelMultimodalInjector` 并为每个多模态家族做 span/position/prefix identity 验证 | — |
+### 6.1 D05：BackendSession 与 backend provider（managed 层完成，native session 未做）
+
+- [`BackendSession`](../../TensorSharp.Models/Backends/BackendSession.cs)：一个执行上下文所用的后端资源——rank 0 allocator、TP device group、native context（GGML 上是带内存池的 `GgmlContext`）及其是否由本 session 创建。引用计数：模型构造时取得引用、`Dispose` 时归还；最后一个所有者退役 session 拥有的资源（先 allocator，再 native context 的内存池），因此 draft 模型、媒体组件或共享同一 device group 的第二个模型不会释放别人仍在用的资源。host 内存统计只在最后一个所有者处计入内存池。
+- [`IBackendSessionProvider` / `BackendSessions`](../../TensorSharp.Models/Backends/BuiltInBackendProviders.cs)：GGML（cpu/metal/cuda/vulkan，含 layer split 与 TP 的 context/group 复用）、direct CUDA、MLX、managed CPU 四个内置 provider 在注册表中组合；宿主可以替换某个后端的 provider（测试替身、带计量的 provider）。`ModelBase` 构造函数不再按后端分支创建 allocator、context 和 TP group。
+- `ModelBase.Create(path, session, placement?, draft?)`：在已有 session 上加载模型。
+- **未做**：ggml_ops 的进程级状态（`g_backend_type`、`g_device_states`、`g_tp_comm`、异步状态）仍是一进程一份；文档写明两个不同 GGML 后端类型或两个多 GPU GGML session 不能共存于一个进程（由 `ProcessSettings` 报告）。把它们改为 native session handle 需要修改 TensorSharp 自有的 native bridge，并在多 GPU、Metal、Vulkan 上验证。
+- 验证：`BackendSessionTests`——模型自建并退役 session；两个模型共享一个 session，logits 与单独加载的模型逐位相同，释放第一个模型不退役 session，调用方归还最后一个引用后退役，在已退役 session 上加载被拒绝；provider 注册表被 loader 使用（计数 provider）。另跑了加载/卸载/TP/layer split/host memory 相关的 851 个测试（755 通过，0 失败，96 个 GPU 相关跳过）。
+
+### 6.2 D06：标准化权重描述（权重描述完成，decoder 组件拆分未做）
+
+- [`WeightShardSpec` / `WeightShardPlan`](../../TensorSharp.Models/SharedDecoder/WeightShardSpec.cs)：每个权重的数学角色（Q/K/V、融合 QKV、output、per-head、sinks、gate/up/融合 gate-up/down、routed 与 shared expert、expert bias、recurrent mixer）、层号、切分轴（输出行 / 输入列 / 家族自定义）、存储形式（矩阵、向量、expert stack、expert member、expert bias、家族自有）、融合输出的逻辑分段（`[q | k | v]` 每段各自切分）以及融合 `[gate | up]` 的两半。没有被描述的权重是复制的（norm、embedding、router）。
+- `ShardForMesh` 先对每个 stage 生成描述（`DescribeStageWeights`），再由既有的切分 helper 执行（`ApplyShardSpecs`），执行顺序与原实现相同；模型保留其切分所依据的计划（`StandardDecoderModel.WeightShardPlan`）。层布局只在描述中表达一次，不再散落在切分分支里。
+- 验证：Gemma 4（dense、MoE）与 Qwen 3.5（dense、MoE）在 `--tp 2` 下——描述中、且 checkpoint 中存在的每个权重都按 rank 持有、不再保留整份；分段能被 mesh 整除；名字唯一。数值由既有的 placement 与单设备对比测试覆盖（Gemma 4 / Qwen 3.5 的 `PlacementMatchesOneDevice`、`SlotBatchesMatchEachSequenceAlone`、`RoutedExpertsUnderTensorParallelismMatchOneDevice` 等）。TP/placement/各家族相关的 1868 个测试：1490 通过，0 失败，378 个 GPU 相关跳过。
+- **未做**：`StandardDecoderModel` 内部状态（KV、recurrent state、holder pool 等）的组件拆分；描述目前只覆盖 TP 切分，residency 与 layer split 的 stage 归属仍按名字判断。
+
+### 6.3 D07：resolved load plan（加载决策完成，调优路线迁移未做）
+
+- [`ResolvedLoadPlan`](../../TensorSharp.Models/ModelBase.LoadPlan.cs)：一次加载只有一个决策——placement 模式（单设备、TP、跨节点 TP、layer split、hybrid、跨节点 layer split）、本进程的度数、expert offload（active / inert / off，inert 带提示），以及加载要打印的说明。决策在应用任何 native 调优、读取任何权重之前做出，拒绝信息与原先各 gate 的完全相同；计划保存在 `ModelBase.LoadPlan`。
+- 证据按来源分开记录：serving contract 的静态声明、家族的 fixture loopback（不作为多设备证据）、session 实际创建的设备组（device availability）。哪些组合真正跑通仍由 conformance 测试与验证记录给出，不从计划推断。
+- `ResolveTensorParallelSupport` 与 `ValidateExpertOffloadRequest` 保留为计划的薄封装。`ResolvedLoadPlanTests` 遍历所有已注册家族 × 所有后端 × 6 种度数组合，检查计划的分类，并检查拒绝之处与 gate 相同。
+- 第一轮已加入 `GraphRunContext`（[`IGraphExecutor.cs`](../../TensorSharp.Core/Graph/IGraphExecutor.cs)）：`Drafting`、`StepSequences` 这类单次运行属性合成一个不可变值，用 `executor.EnterRun(context)` 进入、作用域结束（包括抛出异常）时恢复先前的值；共享 decoder 的 draft 与 pipelined prompt 路径已改用它（`GraphRunContextTests`）。
+- **未做**：`GraphWideTokenRoutes`（Q6K、cuBLAS 起始行数等 ggml_cuda 调优）仍在 Core IR 中，迁出需要改变 program 签名并在 DiT（Qwen-Image）上做 GPU 验证，本环境没有该模型；“数值精度约束不能被普通调优覆盖”尚未有机制保证。
+
+### 6.4 D08：TP×PP 的 stage 子通信组（direct CUDA 完成；GGML native 未做；多 GPU 未实测）
+
+- [`ISubgroupCapableGroup`](../../TensorSharp.Core/ISubgroupCapableGroup.cs)：device group 在自己的一段连续 rank 上创建子通信组；子组 rank r 是父组 rank `firstRank + r`，共享父组的 allocator，从不释放父组设备；父组释放时先释放存活的子组。
+- direct CUDA `TensorParallelGroup`：真正的设备子组，`CudaP2PCommunicator.CreateSubset` 复制父组已自检的 peer 表并拥有自己的 event 和 scratch，流水线并行的各 stage 不共享状态；顺带修复了 host-staged 回退按设备序号（只在从设备 0 开始时正确）而非按 rank 查找 context 的问题。`SimulatedDeviceGroup` 用相同的精确 host 循环实现，使 CPU 测试覆盖子组路径。
+- `DeviceMesh`：父组提供该能力时每个 stage 使用子组，否则保留 host-staged `StageGroup` 作为显式回退；记录每个 stage 的路径与原因（`CollectivePath`、`DescribeCollectives`，hybrid 加载时打印），并通过 `CollectiveCounters` 统计 all-reduce 次数、设备上/经 host、payload/host 字节和设备等待次数。单 stage 或单设备 stage 的 mesh 行为不变。
+- **未做**：GGML 的 native 子通信组。ggml_ops 的 TP 状态是进程级的（`g_device_states`、覆盖全部设备的一个 `g_tp_comm`、一次性的可用性判断与 scratch），需要在 TensorSharp 自有 native 代码中为每个子组维护 communicator 与 scratch，并至少在 4 GPU 上验证。
+- 验证：`StageCollectiveSubgroupTests`、`HybridStageCollectiveTests`（2×2 Qwen 3.5 hybrid 在模拟设备上走子组路径，与 host 回退逐位相同、规约次数与 payload 相同，与单设备 relL2 ≤ 1e-4）。`CudaStageSubgroupTests` 需要 2–4 块 GPU，本环境（本地无 GPU、pod 单 A40）全部跳过，**不计为通过**；direct CUDA hybrid 现在在 stage 的 GPU 上规约而不再经 host，这一行为变化尚未在多 GPU 上测量。
 
 ---
 
