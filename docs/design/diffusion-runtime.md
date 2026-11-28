@@ -432,6 +432,19 @@ class, and the decision is visible in telemetry.
   (decision D15).
 * The server's `lock (_imageEditLock)` and the per-route `Task.Run` become `Submit` on the
   queue. Progress and previews (`OnStep`) and cancellation keep their observable behaviour.
+* (As built, D09.) The queue is the server's one image queue (process-wide, `_imageEditLock` as its
+  `ComputeLock`), not one per model; clips keep their own driver, one at a time under the video lock.
+  What a picture and a clip share is `TensorSharp.Chat/MediaJobs.cs`: `MediaJobs` counts a job from
+  acceptance until its worker leaves the model (`IsGeneratingMedia`, the media gauge), and each job's
+  model work runs in a `MediaJobTurn`, entered once its driver lets it run. The turn refuses a job whose
+  model was switched while it waited, or is being unloaded (`ModelBase.TryEnterUse`, `IsRetiring`), and
+  otherwise holds a use of the model and its `GpuComputeLock` until the job leaves it, so an unload
+  (`ModelLifecycleService`: retire, wait for uses, dispose under the GPU lock) waits for a running
+  picture exactly as for a clip, and a picture queued behind it is refused (503 on the image routes,
+  the video routes' `InvalidOperationException` messages for clips). Its cancellation is the job's (the
+  queue job's token for a picture, linked to the request's; the request's for a clip), handed to the
+  model through `QwenImageParams.CancellationToken` / `VideoGenerationParams.CancellationToken`, and
+  its `Checkpoint` (the queue job's for a picture) is what the step callbacks call.
 
 ### 3.6 Multi-GPU: tensor parallelism
 
@@ -480,7 +493,11 @@ Elsewhere the region's ops run (shrink, expand and an add per slot).
 ### 3.8 Cancellation, progress and previews
 
 The `CancellationToken` is checked between phases, between steps and between VAE tile rows. A
-cancelled job releases its activations and leaves weights resident. Progress is
+cancelled job releases its activations and leaves weights resident. (As built, D09: Qwen-Image-2.1 and
+MiniMax-H3-Image take it from `QwenImageParams.CancellationToken` and MiniMax-H3 video from
+`VideoGenerationParams.CancellationToken`, as LTX 2.5 already did; before, they passed none, and a
+picture stopped only where a host's step callback threw. The CLI hands them a token its first Ctrl+C
+cancels, exit code 130.) Progress is
 `(phase, step, total, preview?)`. Previews decode the current x0 estimate (`x - sigma * v` for
 flow models) at a reduced size through `IVaeCodec.Preview`, with masked previews composited
 (Qwen's `PreviewCount` semantics). The server's SSE frames (`imageGenerate`/`imageEdit` with
