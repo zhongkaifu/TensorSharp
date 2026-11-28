@@ -45,24 +45,13 @@ namespace TensorSharp.Cuda
         public TensorParallelGroup(int degree)
             : this(degree < 1
                 ? throw new ArgumentOutOfRangeException(nameof(degree), "TP degree must be >= 1.")
-                : System.Linq.Enumerable.Range(0, degree).ToArray(), allowSharedDevices: false)
+                : System.Linq.Enumerable.Range(0, degree).ToArray())
         {
         }
 
         /// <summary>A group whose rank r runs on GPU <paramref name="deviceOrdinals"/>[r] (the placement's <c>--tp</c> device
         /// list); the ordinals must be distinct.</summary>
         public TensorParallelGroup(IReadOnlyList<int> deviceOrdinals)
-            : this(deviceOrdinals, allowSharedDevices: false)
-        {
-        }
-
-        /// <summary>
-        /// The group over <paramref name="deviceOrdinals"/>. With <paramref name="allowSharedDevices"/> several ranks may share
-        /// a GPU (each its own allocator and stream on the device's primary context): a test's way to run a mesh of more
-        /// ranks than the machine has GPUs, so rank and device ordinal differ. Ranks on one GPU reach each other's memory
-        /// directly, as peers; that is never evidence of a cross-GPU link.
-        /// </summary>
-        internal TensorParallelGroup(IReadOnlyList<int> deviceOrdinals, bool allowSharedDevices)
         {
             ArgumentNullException.ThrowIfNull(deviceOrdinals);
             int degree = deviceOrdinals.Count;
@@ -74,10 +63,10 @@ namespace TensorSharp.Cuda
             {
                 int ordinal = deviceOrdinals[r];
                 if (ordinal < 0 || ordinal >= deviceCount)
-                    throw new InvalidOperationException(deviceCount < degree && !allowSharedDevices
+                    throw new InvalidOperationException(deviceCount < degree
                         ? $"Requested TP degree {degree} but only {deviceCount} CUDA device(s) available."
                         : $"TP rank {r} asks for CUDA device {ordinal}, but only {deviceCount} CUDA device(s) are available.");
-                for (int q = 0; q < r && !allowSharedDevices; q++)
+                for (int q = 0; q < r; q++)
                     if (deviceOrdinals[q] == ordinal)
                         throw new ArgumentException($"TP ranks {q} and {r} both list CUDA device {ordinal}.", nameof(deviceOrdinals));
             }
