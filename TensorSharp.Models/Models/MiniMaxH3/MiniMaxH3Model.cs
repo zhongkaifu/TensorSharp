@@ -486,7 +486,7 @@ namespace TensorSharp.Models.MiniMaxH3
                     DecodeAudio = p.GenerateAudio,
                     FamilyRequest = p,
                     Progress = progress => Report(p, progress, clock),
-                });
+                }, p.CancellationToken);
                 // The decoders' reuse gallocr and scratch are of no use to the next request, which starts with the largest upload.
                 if (Backend == BackendType.GgmlCuda)
                     RunWhileOtherGgmlModelsAreIdle(TensorSharp.GGML.GgmlBasicOps.ReleaseReuseComputeBuffers);

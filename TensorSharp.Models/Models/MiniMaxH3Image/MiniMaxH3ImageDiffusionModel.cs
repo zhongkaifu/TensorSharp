@@ -25,7 +25,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Threading;
 using TensorSharp.Models.MiniMaxH3;
 using TensorSharp.Models.QwenImage;
 using TensorSharp.Models.SharedDiffusion;
@@ -254,7 +253,8 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 if (_disposed) throw new ObjectDisposedException(nameof(MiniMaxH3ImageDiffusionModel));
                 long tilesBefore = _family.Vae?.EncodedTiles ?? 0;
                 // The plug-ins in force now (SetLoras swaps them under this lock).
-                DiffusionResult result = _pipeline.Run(request.WithAdapters(_adapters), CancellationToken.None);
+                // The request's cancellation reaches the runtime, which stops at the next phase, step or VAE tile row.
+                DiffusionResult result = _pipeline.Run(request.WithAdapters(_adapters), p.CancellationToken);
                 LastEncodeTiles = (int)((_family.Vae?.EncodedTiles ?? 0) - tilesBefore);
                 DiffusionTimings t = result.Timings;
                 int steps = result.Recipe.Steps;

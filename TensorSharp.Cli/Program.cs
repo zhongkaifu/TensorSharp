@@ -2563,6 +2563,9 @@ namespace TensorSharp.Cli
                     model.ModelFilePaths is { Count: > 0 } files ? files[0] : null),
                 CliTelemetry.BackendOf(model), generate: inputs.Count == 0);
             image.SetRequest(prompt, p, inputs.Count);
+            // Ctrl+C stops the picture at its next phase, step or VAE tile row; a second one quits at once.
+            using var interrupt = new CliMediaInterrupt();
+            p.CancellationToken = interrupt.Token;
             p.OnStep = (_, total, _) => image.RecordStep(total);
             var sw = Stopwatch.StartNew();
             TensorSharp.Models.QwenImage.RgbImage output;
@@ -2571,6 +2574,13 @@ namespace TensorSharp.Cli
                 output = inputs.Count == 0 ? imageModel.GenerateImage(prompt, p) : imageModel.EditImage(prompt, inputs, p);
                 sw.Stop();
                 TensorSharp.Models.QwenImage.ImageIO.SavePng(outputPath, output);
+            }
+            catch (OperationCanceledException) when (interrupt.Interrupted)
+            {
+                image.MarkCancelled();
+                Console.Error.WriteLine($"Cancelled after {sw.Elapsed.TotalSeconds:F1}s; nothing was saved.");
+                Environment.ExitCode = HostExitCodes.Interrupted;
+                return;
             }
             catch (RequestRefusedException ex)
             {
@@ -2684,9 +2694,27 @@ namespace TensorSharp.Cli
                 TensorSharp.Runtime.Telemetry.GenAiRequestTelemetry.ModelNameFromPath(
                     model is ModelBase loaded && loaded.ModelFilePaths is { Count: > 0 } files ? files[0] : null),
                 CliTelemetry.BackendOf(model), p, prompt);
+            // Ctrl+C stops the clip at its next phase or step (LTX 2.5 and MiniMax-H3 take the token; every model's step
+            // report checks it); a second one quits at once.
+            using var interrupt = new CliMediaInterrupt();
+            p.CancellationToken = interrupt.Token;
+            p.OnStep = (_, _) => interrupt.Token.ThrowIfCancellationRequested();
             var sw = Stopwatch.StartNew();
-            var video = TensorSharp.Models.Video.VideoGenerationTelemetry.Generate(model, prompt, p, clip,
-                TensorSharp.Runtime.Telemetry.TensorSharpTelemetry.LogsExported ? _log : null);
+            TensorSharp.Models.WanVideo.GeneratedVideo video;
+            try
+            {
+                // The helper records the cancellation on the clip.
+                video = TensorSharp.Models.Video.VideoGenerationTelemetry.Generate(model, prompt, p, clip,
+                    TensorSharp.Runtime.Telemetry.TensorSharpTelemetry.LogsExported ? _log : null);
+            }
+            catch (OperationCanceledException) when (interrupt.Interrupted)
+            {
+                Console.Error.WriteLine($"Cancelled after {sw.Elapsed.TotalSeconds:F1}s; nothing was saved.");
+                Environment.ExitCode = HostExitCodes.Interrupted;
+                return;
+            }
+            // The export has no step to stop at: Ctrl+C ends the process during it, as it always did.
+            interrupt.Dispose();
             // Ends when this method returns, once the frames and the WAV sidecar are written.
             using var export = CliVideoExport.Start(clip, outputPath, video.Frames?.Length ?? 0);
             sw.Stop();

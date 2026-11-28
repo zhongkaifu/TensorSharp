@@ -19,7 +19,9 @@ namespace TensorSharp.Models.Video
     public class VideoGenerationParams
     {
         /// <summary>Cooperative cancellation for models that support it. Passed to
-        /// encoder/decoder work so cancellation follows a dedicated backend worker.</summary>
+        /// encoder/decoder work so cancellation follows a dedicated backend worker. LTX 2.5 and
+        /// MiniMax-H3 hand it to the diffusion runtime, which stops at its next phase or step; a
+        /// model that does not take it stops where <see cref="OnStep"/> throws.</summary>
         [System.Text.Json.Serialization.JsonIgnore]
         public System.Threading.CancellationToken CancellationToken { get; set; }
 

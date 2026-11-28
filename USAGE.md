@@ -2611,6 +2611,7 @@ load here" from "this is a bug":
 | `0` | Success: the run finished, `--help` / `--list-skills` printed, or the server shut down cleanly. | — |
 | `1` | Configuration error: a removed flag, an unknown flag on the server (the CLI ignores flags it does not know), a bad value, a switch given a value (`--think=on`) or a value option with nothing after it, an unreadable `--config` file. On the CLI also a prompt that leaves no room for a reply in the model's context window (`MAX_CONTEXT`), including one an Agent Skills round grew past it; a reply that merely runs into the window ends there instead, as a length stop. | `Configuration error: <what is wrong>` |
 | `2` | Model load refused; on the CLI also a one-shot request the loaded model refused before running it (an image whose phases need more device memory than the device has free). | Exactly one line, the last one: `error: model load refused: <reason>`, or `error: request refused: <reason>` for a request |
+| `130` | CLI only: Ctrl+C stopped the run's one picture or clip at its next phase, denoising step or VAE tile row, and nothing was saved. A second Ctrl+C ends the process at once, as Ctrl+C does elsewhere. | `Cancelled after <seconds>s; nothing was saved.` |
 | anything else | Not a refusal: a bug or a crash. An unhandled .NET exception prints its stack trace and, on Linux and macOS, exits `134` (SIGABRT); a process the OS killed reports its signal (`137` for an out-of-memory kill). | The stack trace. Report it. |
 
 **What counts as a refused load** (code `2`) is a decision the loader made on

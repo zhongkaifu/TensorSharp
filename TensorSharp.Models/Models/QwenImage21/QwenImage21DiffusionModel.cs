@@ -380,7 +380,8 @@ namespace TensorSharp.Models.QwenImage21
                 if (inputs.Length > 0 && !followReferences)
                     Console.WriteLine($"  [qwen21] {QwenImage21Noise.EditNoiseVariable}=seed: this edit starts from the seed's text-to-image " +
                         "noise (stable-diffusion.cpp parity); an edit of a picture drawn at this seed and size may retrace it.");
-                DiffusionResult result = _pipeline.Run(request.WithAdapters(_adapters), CancellationToken.None);
+                // The request's cancellation reaches the runtime, which stops at the next phase, step or VAE tile row.
+                DiffusionResult result = _pipeline.Run(request.WithAdapters(_adapters), p.CancellationToken);
                 LastResult = result;
                 if (_family.LastStream != 0)
                     Console.WriteLine($"  [qwen21] edit noise stream {_family.LastStream:x16}");
