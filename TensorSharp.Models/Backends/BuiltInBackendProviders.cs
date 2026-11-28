@@ -70,13 +70,15 @@ namespace TensorSharp.Models.Backends
     }
 
     /// <summary>The direct CUDA backend: a CUDA allocator (the supplied group's rank 0, or device 0), and the tensor-parallel
-    /// group it makes for a local <c>--tp</c>.</summary>
+    /// group it makes for a local <c>--tp</c>, on the placement's TP device list (0..tp-1 unless one is configured).</summary>
     internal sealed class CudaBackendSessionProvider : IBackendSessionProvider
     {
         public BackendSession Create(BackendSessionRequest request)
         {
             ITensorParallelGroup? group = request.TensorParallelGroup
-                ?? (request.TpDegree > 1 && request.LayerSplitGroup == null ? new TensorSharp.Cuda.TensorParallelGroup(request.TpDegree) : null);
+                ?? (request.TpDegree > 1 && request.LayerSplitGroup == null
+                    ? new TensorSharp.Cuda.TensorParallelGroup((request.Placement ?? ModelPlacementOptions.Default).DeviceIds(request.TpDegree, collectives: true))
+                    : null);
             ITensorParallelGroup? control = (ITensorParallelGroup?)request.LayerSplitGroup ?? group;
             IAllocator allocator = control?.GetAllocator(0) ?? new CudaAllocator(0);
             return new BackendSession(request, allocator, group, null, false, () => (allocator as IDisposable)?.Dispose());

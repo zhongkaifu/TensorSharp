@@ -41,15 +41,46 @@ namespace TensorSharp.Cuda
         private static readonly bool _forceHostAllReduce =
             string.Equals(Environment.GetEnvironmentVariable("TENSORSHARP_TP_HOST_ALLREDUCE"), "1", StringComparison.Ordinal);
 
+        /// <summary>A group of <paramref name="degree"/> ranks on GPUs 0..degree-1.</summary>
         public TensorParallelGroup(int degree)
+            : this(degree < 1
+                ? throw new ArgumentOutOfRangeException(nameof(degree), "TP degree must be >= 1.")
+                : System.Linq.Enumerable.Range(0, degree).ToArray(), allowSharedDevices: false)
         {
+        }
+
+        /// <summary>A group whose rank r runs on GPU <paramref name="deviceOrdinals"/>[r] (the placement's <c>--tp</c> device
+        /// list); the ordinals must be distinct.</summary>
+        public TensorParallelGroup(IReadOnlyList<int> deviceOrdinals)
+            : this(deviceOrdinals, allowSharedDevices: false)
+        {
+        }
+
+        /// <summary>
+        /// The group over <paramref name="deviceOrdinals"/>. With <paramref name="allowSharedDevices"/> several ranks may share
+        /// a GPU (each its own allocator and stream on the device's primary context): a test's way to run a mesh of more
+        /// ranks than the machine has GPUs, so rank and device ordinal differ. Ranks on one GPU reach each other's memory
+        /// directly, as peers; that is never evidence of a cross-GPU link.
+        /// </summary>
+        internal TensorParallelGroup(IReadOnlyList<int> deviceOrdinals, bool allowSharedDevices)
+        {
+            ArgumentNullException.ThrowIfNull(deviceOrdinals);
+            int degree = deviceOrdinals.Count;
             if (degree < 1)
-                throw new ArgumentOutOfRangeException(nameof(degree), "TP degree must be >= 1.");
+                throw new ArgumentOutOfRangeException(nameof(deviceOrdinals), "TP degree must be >= 1.");
 
             int deviceCount = CudaDevice.GetDeviceCount();
-            if (degree > deviceCount)
-                throw new InvalidOperationException(
-                    $"Requested TP degree {degree} but only {deviceCount} CUDA device(s) available.");
+            for (int r = 0; r < degree; r++)
+            {
+                int ordinal = deviceOrdinals[r];
+                if (ordinal < 0 || ordinal >= deviceCount)
+                    throw new InvalidOperationException(deviceCount < degree && !allowSharedDevices
+                        ? $"Requested TP degree {degree} but only {deviceCount} CUDA device(s) available."
+                        : $"TP rank {r} asks for CUDA device {ordinal}, but only {deviceCount} CUDA device(s) are available.");
+                for (int q = 0; q < r && !allowSharedDevices; q++)
+                    if (deviceOrdinals[q] == ordinal)
+                        throw new ArgumentException($"TP ranks {q} and {r} both list CUDA device {ordinal}.", nameof(deviceOrdinals));
+            }
 
             Degree = degree;
             _allocators = new CudaAllocator[degree];
@@ -57,7 +88,7 @@ namespace TensorSharp.Cuda
             try
             {
                 for (int i = 0; i < degree; i++)
-                    _allocators[i] = new CudaAllocator(i);
+                    _allocators[i] = new CudaAllocator(deviceOrdinals[i]);
 
                 if (degree > 1)
                     _communicator = new CudaP2PCommunicator(_allocators, Collectives);
@@ -70,7 +101,7 @@ namespace TensorSharp.Cuda
             }
 
             Console.WriteLine($"Tensor parallelism: {degree} GPUs " +
-                $"({string.Join(", ", System.Linq.Enumerable.Range(0, degree).Select(i => CudaDevice.GetDevice(i).Name))})");
+                $"({string.Join(", ", System.Linq.Enumerable.Range(0, degree).Select(i => $"{deviceOrdinals[i]}: {CudaDevice.GetDevice(deviceOrdinals[i]).Name}"))})");
         }
 
         /// <summary>

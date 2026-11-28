@@ -109,6 +109,55 @@ public sealed class CudaStageSubgroupTests
     public void ASubgroupAwayFromDeviceZeroReducesOnItsDevices()
     {
         using var group = new TensorParallelGroup(3);
+        SubgroupAwayFromRankZeroReducesOnItsDevices(group);
+    }
+
+    /// <summary>A direct-CUDA group follows the placement's <c>--tp</c> device list: rank 0 on GPU 1 and rank 1 on GPU 0,
+    /// and its reduction sums in rank order there. A list naming one GPU twice is refused outside tests.</summary>
+    [MultiCudaFact(2)]
+    public void AGroupRunsOnThePlacementsDeviceList()
+    {
+        Assert.Throws<ArgumentException>(() => new TensorParallelGroup(new[] { 0, 0 }));
+        var placement = ModelPlacementOptions.Default with { TpDegree = 2, TpDevices = "1,0" };
+        TensorSharp.Models.Backends.BackendSession session = TensorSharp.Models.Backends.BackendSessions.Create(
+            new TensorSharp.Models.Backends.BackendSessionRequest(BackendType.Cuda, 2, 1, null, null, placement));
+        try
+        {
+            var group = Assert.IsType<TensorParallelGroup>(session.TensorParallelGroup);
+            Assert.Equal(1, ((CudaAllocator)group.GetAllocator(0)).DeviceId);
+            Assert.Equal(0, ((CudaAllocator)group.GetAllocator(1)).DeviceId);
+            const int n = 4096 * 5;
+            Tensor[] tensors = Partials(group.GetAllocator, 2, n, seed: 41, out float[][] values);
+            try
+            {
+                group.AllReduce(tensors);
+                AssertSums(tensors, RankOrderSum(values), "ranks on GPUs [1, 0]");
+            }
+            finally
+            {
+                foreach (Tensor t in tensors) t.Dispose();
+            }
+        }
+        finally
+        {
+            session.TensorParallelGroup?.Dispose();   // the communicator first, then (idempotently) the session's rank-0 allocator
+            session.Release();
+        }
+    }
+
+    /// <summary>The same on two GPUs, three ranks on devices [0, 1, 0] (rank 2 shares GPU 0 with rank 0, each its own
+    /// allocator and stream): the subgroup's ranks [1, 3) sit on devices 1 and 0, so rank and device ordinal differ and a
+    /// lookup by ordinal would take rank 0's context. Rank 0's tensor, on the same GPU as the subgroup's rank 1, must stay
+    /// untouched. Coverage of the rank mapping, not of a three-GPU link.</summary>
+    [MultiCudaFact(2)]
+    public void ASubgroupAwayFromRankZeroReducesOnItsDevicesWithRanksSharingGpus()
+    {
+        using var group = new TensorParallelGroup(new[] { 0, 1, 0 }, allowSharedDevices: true);
+        SubgroupAwayFromRankZeroReducesOnItsDevices(group);
+    }
+
+    private static void SubgroupAwayFromRankZeroReducesOnItsDevices(TensorParallelGroup group)
+    {
         Assert.True(group.TryCreateSubgroup(1, 2, out ITensorParallelGroup split));
         using var subgroup = (TensorParallelGroup)split;
         Assert.Equal(1, subgroup.FirstRank);
@@ -149,6 +198,20 @@ public sealed class CudaStageSubgroupTests
     public void HybridStagesReduceOverTheirOwnGpus()
     {
         using var group = new TensorParallelGroup(4);
+        HybridStagesReduceOverTheirOwnRanks(group);
+    }
+
+    /// <summary>The same 2 x 2 mesh on two GPUs, ranks on devices [0, 1, 0, 1]: stage 1's ranks 2 and 3 are devices 0 and 1,
+    /// so its subgroup's contexts must be found by rank. Coverage of the stage mapping and isolation, not of four GPUs.</summary>
+    [MultiCudaFact(2)]
+    public void HybridStagesReduceOverTheirOwnRanksWithRanksSharingGpus()
+    {
+        using var group = new TensorParallelGroup(new[] { 0, 1, 0, 1 }, allowSharedDevices: true);
+        HybridStagesReduceOverTheirOwnRanks(group);
+    }
+
+    private static void HybridStagesReduceOverTheirOwnRanks(TensorParallelGroup group)
+    {
         var mesh = new DeviceMesh(2, 2, d => group.GetAllocator(d), group, new LayerSplitPlan(4, 2));
         const int n = 2048 * 3;
         var tensors = new Tensor[2][];

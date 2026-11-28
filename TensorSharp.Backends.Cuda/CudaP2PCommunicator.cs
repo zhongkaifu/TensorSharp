@@ -139,6 +139,13 @@ namespace TensorSharp.Cuda
                 for (int j = 0; j < n; j++)
                 {
                     if (i == j) continue;
+                    // Two ranks on one GPU (a test mesh of more ranks than GPUs) share the device's primary context: each
+                    // reads the other's memory directly, and peer access to one's own device is not a thing to enable.
+                    if (allocators[i].DeviceId == allocators[j].DeviceId)
+                    {
+                        enabled[i * n + j] = true;
+                        continue;
+                    }
 
                     allocators[i].Context.MakeCurrent();
                     CudaDriverApi.cuDeviceCanAccessPeer(out int canAccess,
