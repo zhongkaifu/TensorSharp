@@ -20,7 +20,7 @@
 | D04 配置作用域与生效时机 | P0 | **完成（核心路径）** | step 级 `ExecutionOptionsSource`；模型级 `MoeCpuOffloadPolicy`、`ModelPlacementOptions`、holder pool 快照；进程级 `ProcessSettings` 冲突报告；CLI/Server 不再通过环境变量传递 TP/layer split |
 | D05 BackendSession | P1 | **部分完成（managed 层）** | `BackendSession`（引用计数，最后一个所有者退役）+ `IBackendSessionProvider` 注册表；`ModelBase` 构造不再按后端分支创建 allocator/context/TP group；`ModelBase.Create(path, session)` 让多个模型共享一个 session。native 全局状态未改为 session handle |
 | D06 共享 decoder 组件化 / 权重描述 | P1 | **部分完成（权重描述）** | `WeightShardSpec`/`WeightShardPlan`：角色、层、切分轴、存储形式、融合分段、复制规则；`ShardForMesh` 先描述再执行；Gemma 4 与 Qwen 3.5 dense/MoE 验证。decoder 内部状态的组件拆分未做 |
-| D07 数学语义与后端策略分离 | P1 | **部分完成** | `ResolvedLoadPlan`：一次加载一个决策（placement 模式、度数、expert offload active/inert/off）及按来源区分的证据；`GraphRunContext`（不可变 run context）。`GraphWideTokenRoutes` 的迁移未做 |
+| D07 数学语义与后端策略分离 | P1 | **部分完成** | `ResolvedLoadPlan`：一次加载一个决策（placement 模式、度数、expert offload active/inert/off）及按来源区分的证据；`GraphRunContext`（不可变 run context）；diffusion 的 wide-token 调优迁出 Core IR（IR 只携带 `GraphWideTokenProfile` 键，GGML 后端的 `GgmlWideTokenLowering` 负责映射到原生路由）；safetensors 加载与 GGUF 同走 resolved load plan。精度约束机制未做，Qwen-Image 的 GPU 复验待做 |
 | D08 TP×PP 原生子通信组 | P1 | **部分完成（direct CUDA）** | `ISubgroupCapableGroup`；direct CUDA 的 stage 子通信组（P2P communicator 子集）；`DeviceMesh` 记录每个 stage 的规约路径与计数器。GGML native 子通信组未做；多 GPU 未实测 |
 | D09 多模态扩展边界 | P1/P2 | **完成（首个切片）** | `IMultimodalPromptContext`：家族通过公共上下文展开 prompt；9 个家族的展开代码移入各自目录；`ModelMultimodalInjector` 不再引用任何家族类型（2283 → 997 行），由编译产物级的边界测试保证 |
 
@@ -121,13 +121,15 @@
 - 验证：Gemma 4（dense、MoE）与 Qwen 3.5（dense、MoE）在 `--tp 2` 下——描述中、且 checkpoint 中存在的每个权重都按 rank 持有、不再保留整份；分段能被 mesh 整除；名字唯一。数值由既有的 placement 与单设备对比测试覆盖（Gemma 4 / Qwen 3.5 的 `PlacementMatchesOneDevice`、`SlotBatchesMatchEachSequenceAlone`、`RoutedExpertsUnderTensorParallelismMatchOneDevice` 等）。TP/placement/各家族相关的 1868 个测试：1490 通过，0 失败，378 个 GPU 相关跳过。
 - **未做**：`StandardDecoderModel` 内部状态（KV、recurrent state、holder pool 等）的组件拆分；描述目前只覆盖 TP 切分，residency 与 layer split 的 stage 归属仍按名字判断。
 
-### 6.3 D07：resolved load plan（加载决策完成，调优路线迁移未做）
+### 6.3 D07：resolved load plan 与 wide-token 调优（加载决策、调优路线迁移完成；精度约束机制未做）
 
 - [`ResolvedLoadPlan`](../../TensorSharp.Models/ModelBase.LoadPlan.cs)：一次加载只有一个决策——placement 模式（单设备、TP、跨节点 TP、layer split、hybrid、跨节点 layer split）、本进程的度数、expert offload（active / inert / off，inert 带提示），以及加载要打印的说明。决策在应用任何 native 调优、读取任何权重之前做出，拒绝信息与原先各 gate 的完全相同；计划保存在 `ModelBase.LoadPlan`。
 - 证据按来源分开记录：serving contract 的静态声明、家族的 fixture loopback（不作为多设备证据）、session 实际创建的设备组（device availability）。哪些组合真正跑通仍由 conformance 测试与验证记录给出，不从计划推断。
 - `ResolveTensorParallelSupport` 与 `ValidateExpertOffloadRequest` 保留为计划的薄封装。`ResolvedLoadPlanTests` 遍历所有已注册家族 × 所有后端 × 6 种度数组合，检查计划的分类，并检查拒绝之处与 gate 相同。
 - 第一轮已加入 `GraphRunContext`（[`IGraphExecutor.cs`](../../TensorSharp.Core/Graph/IGraphExecutor.cs)）：`Drafting`、`StepSequences` 这类单次运行属性合成一个不可变值，用 `executor.EnterRun(context)` 进入、作用域结束（包括抛出异常）时恢复先前的值；共享 decoder 的 draft 与 pipelined prompt 路径已改用它（`GraphRunContextTests`）。
-- **未做**：`GraphWideTokenRoutes`（Q6K、cuBLAS 起始行数等 ggml_cuda 调优）仍在 Core IR 中，迁出需要改变 program 签名并在 DiT（Qwen-Image）上做 GPU 验证，本环境没有该模型；“数值精度约束不能被普通调优覆盖”尚未有机制保证。
+- safetensors 模型文件（MiniMax-H3-Image 的 release）不再绕过计划：`CreateCore` 先由 safetensors 检测器或 GGUF 头确定架构，两种文件随后走同一个 `ResolveLoadPlan`（expert offload 的 dense 判断改为读取文件的张量名）、同一次 `LoadPlan` 赋值与 `VerifyTensorParallelShardedWeights`。拒绝信息不变；`--n-cpu-moe` / `--cpu-moe` 对 safetensors 文件现在与 GGUF 一样打印 inert 提示（`ResolvedLoadPlanTests.ASafetensorsLoad*`）。
+- wide-token 调优迁出 Core IR：原先的 `GraphWideTokenRoutes(MinRows, Q6K, StridedAttention, FloatWeightsOnGgml)` 是 Core 类型并进入签名。现在 IR 只携带家族所测调优的名字 [`GraphWideTokenProfile`](../../TensorSharp.Core/Graph/GraphProgram.cs)（键为名字的 FNV-1a，跨进程稳定，进入签名）；[`GgmlWideTokenLowering`](../../TensorSharp.Backends.GGML/GgmlWideTokenLowering.cs) 是 GGML 后端的 lowering 策略，把 profile 映射到 `GgmlWideTokenRoutes` 并在编译时交给 `TSGgml_GraphWideTokenRoutes`。家族在创建 profile 的静态初始化中经 GGML 后端登记路由（`QwenImage21Tuning`），因此不存在先携带 profile、后登记路由的程序。一个 profile 在进程内只能有一种 lowering（重复登记不同路由、登记已按默认 lower 过的 profile、键冲突都被拒绝），所以签名相同的程序 lowering 相同，按签名缓存的 plan 与新编译的一致。Qwen-Image 交给原生的参数与迁移前逐字相同（MinRows 256，flags 7），在所有 GGML 后端都如此（原生只在 ggml_cuda 读取）；MiniMax-H3、MiniMax-H3-Image、LTX-2.5 不带 profile，仍只标记 wide、走 offload 默认值；tensor executor 只读 `WideTokenProducts`，不变。原生代码只改了注释，ggml 未改。验证：`GraphProgramWideTokenProfileTests`（键的确定性、签名区分、标记规则）、`GgmlWideTokenLoweringTests`（策略的登记与拒绝、执行器交给原生图的路由、Qwen-Image 与 MiniMax-H3-Image 的实际 step 在 ggml_cpu 上记录的路由）。
+- **未做**：Qwen-Image 在 ggml_cuda 上的实模型复验（与迁移前逐位相同的图像）尚待在 GPU 上进行，本环境没有 GPU 与该模型。“数值精度约束不能被普通调优覆盖”没有加入新机制：现有路由都满足程序声明的累加精度（`MulMat` / `FlashAttnExt` 的 `AccPrecision` 槽：cuBLAS BF16 GEMM 以 F32 计算，cuDNN SDPA 以 F32 累加 P·V，int8 以 int32 精确求和），对它的检查不会触发；路由真正改变的是激活的舍入（cuBLAS 路由为 BF16，ggml MMQ 为 q8_1），而 IR 中唯一声明激活精度的 `FloatProducts` 在 GGML 上任何路由都不遵守，要让它在 GGML 上成为约束需要 ggml_cuda 中块格式乘积的 F32 路径，属于数值变更，需 GPU 验证。lowering 策略的输入只有 profile，看不到也不改写程序的 op 条目，`AccPrecision` 按程序所写到达原生 builder。
 
 ### 6.4 D08：TP×PP 的 stage 子通信组（direct CUDA 完成；GGML native 未做；多 GPU 未实测）
 
