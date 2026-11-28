@@ -42,10 +42,6 @@ namespace TensorSharp.Models.QwenImage21
     {
         private const long PrecisionF32 = 10;   // ggml's GGML_PREC_F32
 
-        /// <summary>The retired graph's ggml_cuda offload (its TS_QWEN21_CUBLAS_MATMUL / _MIN_ROWS defaults): Q4_K and Q6_K
-        /// products of 256 rows or more on cuBLAS BF16 (int8 or FP8 where --diffusion-products asks), every unmasked attention
-        /// on cuDNN whatever its query's strides, BF16 weights on ggml's own products.</summary>
-        internal static readonly GraphWideTokenRoutes CudaRoutes = new(MinRows: 256, Q6K: true, StridedAttention: true, FloatWeightsOnGgml: true);
         private const int GgmlF16 = 1;
 
         /// <summary>What one step's program reads.</summary>
@@ -97,9 +93,10 @@ namespace TensorSharp.Models.QwenImage21
             int prefix = cached ? 0 : layout.Prefix;
             IReadOnlyList<QwenImage21Segment> segments = cached ? new[] { targetSegment } : layout.Segments;
             QwenImage21LoraSet lora = s.Lora;
-            // Every product of a step has an image's rows (the time MLP's two aside): ggml_cuda's wide routes as the retired
-            // graph took them, the managed executor's full worker width.
-            e.MarkWideTokenProducts(CudaRoutes);
+            // Every product of a step has an image's rows (the time MLP's two aside): the managed executor's full worker width,
+            // and on each backend the routes its policy gives the family's profile (ggml_cuda: the retired graph's,
+            // QwenImage21Tuning).
+            e.MarkWideTokenProducts(QwenImage21Tuning.WideTokenProfile);
             // A plan binds one LoRA set's factors: another set compiles its own even where it reuses the addresses.
             if (lora != null) e.Mix(lora.Generation);
             e.Mix((long)s.Mode);

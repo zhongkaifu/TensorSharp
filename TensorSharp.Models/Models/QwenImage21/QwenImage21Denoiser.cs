@@ -261,6 +261,9 @@ namespace TensorSharp.Models.QwenImage21
         /// what one device does, once a program).</summary>
         internal int StageCompiles(int stage) => _stageCompiles?[stage] ?? (stage == 0 ? Compiles : 0);
 
+        /// <summary>The plans the steps keep across steps (each stage's; rank 0's under tensor parallelism), for diagnostics.</summary>
+        internal IReadOnlyList<IGraphPlan> RetainedStepPlans => _plans.ConvertAll(p => p.Plan);
+
         /// <summary>The whole-block stages, or null for one device (a test seam).</summary>
         internal DenoiserStages Stages => _stages;
 

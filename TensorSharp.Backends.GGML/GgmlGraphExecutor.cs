@@ -134,7 +134,8 @@ namespace TensorSharp.GGML
             int served = 0, lowered = 0;
             try
             {
-                if (program.WideTokenRoutes != null) g.MarkWideTokenRoutes(program.WideTokenRoutes);
+                // The program's width is its own; the routes at that width are this backend's policy for its profile (D07).
+                if (GgmlWideTokenLowering.Lower(program) is { } routes) g.MarkWideTokenRoutes(routes);
                 else if (program.WideTokenProducts) g.MarkWideTokenProducts();
                 if (program.Q8Nvfp4Activations) g.MarkQ8Nvfp4Activations();
                 if (program.BackendFusions) g.MarkBackendFusions();
@@ -234,6 +235,14 @@ namespace TensorSharp.GGML
         /// their ops (GraphFusion.DitAttention: MiniMax-H3's attention nodes; a region nested in a served one is part of it).</summary>
         public static int LoweredRegions(IGraphPlan plan)
             => plan is Plan p ? p.LoweredRegions : throw new ArgumentException("not a ggml graph plan", nameof(plan));
+
+        /// <summary>How <paramref name="plan"/>'s program was marked for its width when compiled: wide or not, and the routes
+        /// handed to the native graph (<c>TSGgml_GraphWideTokenRoutes</c>; null where it was marked wide alone, with the
+        /// offload's defaults, or not at all). The same on every GGML backend; ggml_cuda is the one that reads the routes.</summary>
+        public static (bool Wide, GgmlWideTokenRoutes Routes) WideTokenLowering(IGraphPlan plan)
+            => plan is Plan p
+                ? (p.Graph.WideTokenProducts, p.Graph.WideTokenRoutes)
+                : throw new ArgumentException("not a ggml graph plan", nameof(plan));
 
         /// <summary>Makes <paramref name="weights"/> resident on the device through MiniMax-H3's weight uploader (direct reads
         /// from a registered file mapping, else prefaulted parallel copies: ggml_h3_upload.h), into the device copies a weight

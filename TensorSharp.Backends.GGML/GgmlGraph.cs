@@ -58,17 +58,27 @@ namespace TensorSharp.GGML
         {
             if (GgmlNative.TSGgml_GraphWideTokenProducts(Handle, 1) == 0)
                 throw new InvalidOperationException("ggml graph WideTokenProducts failed: " + GgmlBasicOps.LastNativeError());
+            WideTokenProducts = true;
         }
 
-        /// <summary>The wide routes of a wide-token program (<see cref="TensorSharp.Graph.GraphProgram.WideTokenRoutes"/>), marking
-        /// it wide as well. Before the first node.</summary>
-        public void MarkWideTokenRoutes(TensorSharp.Graph.GraphWideTokenRoutes routes)
+        /// <summary>The wide routes of a wide-token program (its profile's, <see cref="GgmlWideTokenLowering"/>), marking it wide
+        /// as well. Before the first node.</summary>
+        public void MarkWideTokenRoutes(GgmlWideTokenRoutes routes)
         {
             ArgumentNullException.ThrowIfNull(routes);
-            int flags = (routes.Q6K ? 1 : 0) | (routes.StridedAttention ? 2 : 0) | (routes.FloatWeightsOnGgml ? 4 : 0);
-            if (GgmlNative.TSGgml_GraphWideTokenRoutes(Handle, routes.MinRows, flags) == 0)
+            if (GgmlNative.TSGgml_GraphWideTokenRoutes(Handle, routes.MinRows, routes.Flags) == 0)
                 throw new InvalidOperationException("ggml graph WideTokenRoutes failed: " + GgmlBasicOps.LastNativeError());
+            WideTokenProducts = true;
+            WideTokenRoutes = routes;
         }
+
+        /// <summary>The native graph was marked wide (<see cref="MarkWideTokenProducts"/> or <see cref="MarkWideTokenRoutes"/>).</summary>
+        public bool WideTokenProducts { get; private set; }
+
+        /// <summary>The routes handed to the native graph (<c>TSGgml_GraphWideTokenRoutes</c> takes their
+        /// <see cref="GgmlWideTokenRoutes.MinRows"/> and <see cref="GgmlWideTokenRoutes.Flags"/>), or null where it was marked
+        /// wide alone or not at all.</summary>
+        public GgmlWideTokenRoutes WideTokenRoutes { get; private set; }
 
         /// <summary>The program's NVFP4 products quantize their activation rows to 8 bits
         /// (<see cref="TensorSharp.Graph.GraphProgram.Q8Nvfp4Activations"/>): every such product asks ggml for q8 activations.

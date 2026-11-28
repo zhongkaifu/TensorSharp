@@ -513,10 +513,14 @@ Runtime pieces added for it, all family-neutral: `SamplingRecipe` dynamic-shift 
 sigmas (`SigmasFor(steps, tokens)`), per-request noise (`IDiffusionFamily.Noise(request)`), `IDenoiser.FinishRequest`,
 canvas-aware reference policies, `IResidentComponent.ReleaseAfterPhase`, `SharedDiffusion/PhiloxNoise` (also LTX-2.5's and
 MiniMax-H3's draws), `GraphFusion.PairRotary` (served by the managed executor), `GraphOp.Gelu` and `GraphOp.Pad` on the
-tensor executors, a recycling CPU allocator for the managed executor's step buffers, and per-program wide-token routes
-(`GraphWideTokenRoutes` → `TSGgml_GraphWideTokenRoutes`): the CUDA offload's choices that were the native graph's (Q4_K and
-Q6_K products on cuBLAS from 256 rows, strided-Q cuDNN attention, BF16 products on float weights) are a program's
-declaration, not a family check in native code. ggml stays unpatched.
+tensor executors, a recycling CPU allocator for the managed executor's step buffers, and per-program wide-token tuning: the
+CUDA offload's choices that were the native graph's (Q4_K and Q6_K products on cuBLAS from 256 rows, strided-Q cuDNN
+attention, BF16 products on float weights) are neither a family check in native code nor part of the IR. A program names
+its family's measured tuning as a key only (`GraphWideTokenProfile`, part of its signature); the GGML backend owns what the
+key means (`GgmlWideTokenLowering`, which the family registers its `GgmlWideTokenRoutes` with when the profile is made,
+`QwenImage21Tuning`) and hands the routes to the native graph (`TSGgml_GraphWideTokenRoutes`) at compile. A profile lowers
+one way for the life of the process, so programs that share a signature lower alike. Programs without a profile (MiniMax-H3,
+MiniMax-H3-Image, LTX-2.5) are marked wide alone and take the offload's defaults. ggml stays unpatched.
 
 Evidence (Linux x64, 4-core Xeon, ggml `d9fe7bff` unchanged): on ggml_cpu the programs give the retired native forward's
 bytes on synthetic fixtures (with and without LoRA, through extract and cached steps) and on the real Q4_K_M transformer;

@@ -324,8 +324,8 @@ namespace
         // The program's products have thousands of rows (GraphProgram.WideTokenProducts): on ggml_cuda its run takes the DiT
         // offload's wide routes and it may serve the DiT regions in the graph. Set before the first node.
         bool wide_token_products = false;
-        // The routes the program's family measured for its wide products and attentions (GraphProgram.WideTokenRoutes);
-        // min_rows 0: MiniMax-H3's.
+        // The routes the program's family measured for its wide products and attentions (the GGML backend's lowering of
+        // the program's GraphProgram.WideTokenProfile, GgmlWideTokenLowering); min_rows 0: MiniMax-H3's.
         tsg::DitWideRoutes wide_routes;
         // The program's NVFP4 products quantize their activations to 8 bits (GraphProgram.Q8Nvfp4Activations): build()
         // requests GGML_PREC_Q8 for src1 of every MUL_MAT and MUL_MAT_ID on an NVFP4 matrix. Set before the first node.
@@ -2799,7 +2799,7 @@ TSG_EXPORT int TSGgml_GraphWideTokenProducts(void* handle, int on)
     return 1;
 }
 
-// The wide routes of a WideTokenProducts program (GraphProgram.WideTokenRoutes), set with it before its first node: products
+// The wide routes of a WideTokenProducts program (GgmlWideTokenRoutes, its profile's), set with it before its first node: products
 // take cuBLAS BF16 from `min_rows` rows; `flags` bit 0: Q6_K weights too, bit 1: cuDNN takes strided queries, bit 2: BF16
 // weights keep ggml's products. Without it a program takes MiniMax-H3's routes.
 TSG_EXPORT int TSGgml_GraphWideTokenRoutes(void* handle, std::int64_t min_rows, int flags)

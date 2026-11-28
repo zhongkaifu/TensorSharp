@@ -10,16 +10,39 @@ using System.Collections.Generic;
 namespace TensorSharp.Graph
 {
     /// <summary>
-    /// Which wide routes a <see cref="GraphProgram.WideTokenProducts"/> program takes on ggml_cuda (the DiT offload,
-    /// ggml_ops_dit_offload.cpp), as the family that emits it measured them. Without one a program takes MiniMax-H3's: Q4_K and
-    /// BF16 weights' products of at least TS_H3_CUBLAS_MIN_ROWS (1024) rows on cuBLAS BF16 and cuDNN for attentions whose
-    /// queries are contiguous.
+    /// The tuning a family measured for its <see cref="GraphProgram.WideTokenProducts"/> programs, by name and nothing else:
+    /// no row thresholds, weight formats, libraries or kernels (D07). The IR states what a program computes; how a backend
+    /// serves it at that width is the backend's lowering policy, which maps the profile to the backend's own routes where
+    /// the family registered them with it (the GGML backend's <c>GgmlWideTokenLowering</c>). A backend with no policy for
+    /// the profile, and a program without one, take the backend's defaults.
     /// </summary>
-    /// <param name="MinRows">A product takes the cuBLAS BF16 route from this many rows.</param>
-    /// <param name="Q6K">Q6_K weights take it as well as Q4_K.</param>
-    /// <param name="StridedAttention">cuDNN's attention also takes queries that are a strided view (a permutation of [D, H, S]).</param>
-    /// <param name="FloatWeightsOnGgml">BF16 weights keep ggml's own products.</param>
-    public sealed record GraphWideTokenRoutes(long MinRows, bool Q6K, bool StridedAttention, bool FloatWeightsOnGgml);
+    public sealed record GraphWideTokenProfile
+    {
+        public GraphWideTokenProfile(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("A wide-token profile has a name.", nameof(name));
+            Name = name;
+            Key = StableKey(name);
+        }
+
+        /// <summary>The profile's name, as the family and a backend's policy know it.</summary>
+        public string Name { get; }
+
+        /// <summary>The profile's part of a program's signature: FNV-1a over the name's UTF-16 code units, the same in every
+        /// process and run (unlike <see cref="string.GetHashCode()"/>), so a signature stays deterministic.</summary>
+        public long Key { get; }
+
+        private static long StableKey(string name)
+        {
+            ulong h = 14695981039346656037UL;
+            foreach (char c in name)
+            {
+                h ^= c;
+                h *= 1099511628211UL;
+            }
+            return unchecked((long)h);
+        }
+    }
 
     /// <summary>
     /// A tensor-parallel group's sum for the tensor executors, whose ranks' plans run in lockstep on one thread
@@ -475,8 +498,8 @@ namespace TensorSharp.Graph
         /// executor may run its weight products on wide-GEMM routes it keeps for that, serve regions it fuses only at that
         /// width, and drop a power-of-two scale pair around a product such a route takes, which keeps F32's exponent range
         /// (<see cref="GraphProgramBuilder.MarkWideTokenProducts"/>). The GGML executor's on ggml_cuda: cuBLAS BF16 or int8
-        /// products, cuDNN attention, and the diffusion-transformer regions as its fused nodes; elsewhere it changes
-        /// nothing.</summary>
+        /// products, cuDNN attention, and the diffusion-transformer regions as its fused nodes, on the routes its policy
+        /// gives the program's <see cref="WideTokenProfile"/> (or its defaults); elsewhere it changes nothing.</summary>
         public bool WideTokenProducts { get; }
         /// <summary>The program's NVFP4 products quantize their activation rows to 8 bits, prompt rows included (the model's
         /// <see cref="Nvfp4PromptActivations.Q8"/>; <see cref="GraphProgramBuilder.MarkQ8Nvfp4Activations"/>). The GGML
@@ -492,9 +515,10 @@ namespace TensorSharp.Graph
         /// moe_weighted_reduction) runs as one kernel at every width. A family opts in where it measured it.</summary>
         public bool BackendFusions { get; }
 
-        /// <summary>The routes a <see cref="WideTokenProducts"/> program's products and attentions take on ggml_cuda, where the
-        /// family that emits it says (null: MiniMax-H3's, the routes the offload was tuned on).</summary>
-        public GraphWideTokenRoutes? WideTokenRoutes { get; init; }
+        /// <summary>The tuning a <see cref="WideTokenProducts"/> program's family measured for it, as a backend-neutral key
+        /// (<see cref="GraphWideTokenProfile"/>; part of the signature), or null: each backend's defaults. What it means on a
+        /// backend is that backend's lowering policy, not the IR's.</summary>
+        public GraphWideTokenProfile? WideTokenProfile { get; init; }
     }
 
     /// <summary>
@@ -526,19 +550,23 @@ namespace TensorSharp.Graph
             Mix(9);
         }
 
-        /// <summary><see cref="MarkWideTokenProducts"/> with the routes a family's products and attentions take
-        /// (<see cref="GraphProgram.WideTokenRoutes"/>), part of the signature.</summary>
-        public void MarkWideTokenProducts(GraphWideTokenRoutes routes)
+        /// <summary><see cref="MarkWideTokenProducts"/> with the family's measured tuning (<see cref="GraphProgram.WideTokenProfile"/>):
+        /// its key is part of the signature (also of a hash-only trace), so programs whose profiles a backend lowers differently
+        /// never share a cached plan.</summary>
+        public void MarkWideTokenProducts(GraphWideTokenProfile profile)
         {
-            ArgumentNullException.ThrowIfNull(routes);
+            ArgumentNullException.ThrowIfNull(profile);
             MarkWideTokenProducts();
-            if (_routes != null) throw new InvalidOperationException("A program's wide routes are marked once.");
-            _routes = routes;
-            Mix(routes.MinRows);
-            Mix((routes.Q6K ? 1 : 0) | (routes.StridedAttention ? 2 : 0) | (routes.FloatWeightsOnGgml ? 4 : 0));
+            if (_profile != null) throw new InvalidOperationException("A program's wide-token profile is marked once.");
+            _profile = profile;
+            Mix(12);
+            Mix(profile.Key);
         }
 
-        private GraphWideTokenRoutes? _routes;
+        private GraphWideTokenProfile? _profile;
+
+        /// <summary>The profile <see cref="MarkWideTokenProducts(GraphWideTokenProfile)"/> marked, or null.</summary>
+        public GraphWideTokenProfile? WideTokenProfile => _profile;
 
         /// <summary>Whether <see cref="MarkWideTokenProducts"/> was called.</summary>
         public bool WideTokenProducts => _wideTokenProducts;
@@ -716,7 +744,7 @@ namespace TensorSharp.Graph
                 floatProducts: _floatProducts, wideTokenProducts: _wideTokenProducts, q8Nvfp4Activations: _q8Nvfp4Activations,
                 backendFusions: _backendFusions)
             {
-                WideTokenRoutes = _routes,
+                WideTokenProfile = _profile,
             };
         }
     }

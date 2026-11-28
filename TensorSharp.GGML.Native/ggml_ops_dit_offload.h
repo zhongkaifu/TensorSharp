@@ -123,8 +123,9 @@ bool h3_lora_kcat_takes(const ggml_tensor* w, const ggml_tensor* x);
 std::unordered_set<const ggml_tensor*> h3_deferrable(ggml_cgraph* graph);
 #endif
 
-// The wide routes a program's family measured (GraphProgram.WideTokenRoutes); a program without them takes MiniMax-H3's:
-// Q4_K and BF16 products of at least h3_cublas_min_rows() rows on cuBLAS BF16, cuDNN for contiguous queries.
+// The wide routes a program's family measured (GgmlWideTokenRoutes, registered for its profile); a program without them
+// takes MiniMax-H3's: Q4_K and BF16 products of at least h3_cublas_min_rows() rows on cuBLAS BF16, cuDNN for contiguous
+// queries.
 struct DitWideRoutes
 {
     std::int64_t min_rows = 0;      // products take cuBLAS BF16 from this many rows (0: h3_cublas_min_rows())
