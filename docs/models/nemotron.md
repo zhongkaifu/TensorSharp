@@ -398,8 +398,9 @@ Mirrors NVIDIA's RADIO / CLIP-style ViT used by the v2_vl projector:
 5. Optional thumbnail tile when more than one tile was produced.
 6. Normalize each tile with the CLIP mean/std loaded from the mmproj.
 
-The multimodal injector (`ProcessNemotronHistory` in
-`ModelMultimodalInjector.cs`) tokenizes each image into one
+The family's prompt expansion (`ProcessNemotronHistory` in
+`Models/Nemotron/NemotronMultimodalPrompt.cs`, run on the multimodal injector's
+shared caches and spans) tokenizes each image into one
 `<image>` placeholder, expands it into `<img>` + N tokens + `</img>`, runs
 the vision encoder on every tile, concatenates the per-tile embeddings, and
 queues a `PreparedEmbeddingSpan` so the model splices the embeddings into the
@@ -447,7 +448,7 @@ through the registry so every alias (`nemotron_h`, `nemotron_h_moe`,
 - The CLI refuses `--audio` once the model is loaded, before the clip is
   decoded or a turn is generated, and `/audio` in the REPL declines to attach
   the file.
-- `ModelMultimodalInjector.ProcessNemotronHistory` throws
+- `NemotronMultimodalPrompt.ProcessNemotronHistory` throws
   `NotSupportedException` with the same message for any caller that bypasses
   those gates.
 

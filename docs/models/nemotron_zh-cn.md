@@ -325,7 +325,7 @@ Dense FFN 单次 `ffn_up` matmul 后接 ReLU²（`x ← max(0, x)²`）与 `ffn_
 5. 多于 1 个 tile 时附加可选缩略 tile。
 6. 用 mmproj 中的 CLIP mean/std 归一化每个 tile。
 
-多模态注入器（`ModelMultimodalInjector.cs` 中的 `ProcessNemotronHistory`）把每张图分词为一个 `<image>` 占位符，展开成 `<img>` + N 个 token + `</img>`，对每个 tile 跑视觉编码器，拼接 per-tile embedding，并入队 `PreparedEmbeddingSpan`，让模型在 `Forward()` 之前把 embedding 拼回正确位置。
+家族的提示展开（`Models/Nemotron/NemotronMultimodalPrompt.cs` 中的 `ProcessNemotronHistory`，运行在多模态注入器共享的缓存与 span 之上）把每张图分词为一个 `<image>` 占位符，展开成 `<img>` + N 个 token + `</img>`，对每个 tile 跑视觉编码器，拼接 per-tile embedding，并入队 `PreparedEmbeddingSpan`，让模型在 `Forward()` 之前把 embedding 拼回正确位置。
 
 ### 4.6 音频前端（`NemotronAudioPreprocessor`）
 
@@ -344,7 +344,7 @@ Parakeet 风格 log-mel 频谱提取（镜像 ollama 的 `process_audio.go`）�
 - `/v1/chat/completions` 与 `/v1/responses` 在写入任何上传之前扫描整个请求，对任何 `input_audio` / `audio_url` 部分（包括畸形的、以及排在图像之后的）返回 **400** `invalid_request_error`，消息为 `NemotronRuntimeModel.AudioInputUnsupportedMessage`；只有图像的请求仍正常解析。
 - Web UI 在打开流之前以同一消息返回 400。
 - CLI 在模型加载完成后、解码音频或生成任何一轮之前拒绝 `--audio`，REPL 的 `/audio` 拒绝挂载该文件。
-- `ModelMultimodalInjector.ProcessNemotronHistory` 对绕过上述关卡的调用者抛出带同一消息的 `NotSupportedException`。
+- `NemotronMultimodalPrompt.ProcessNemotronHistory` 对绕过上述关卡的调用者抛出带同一消息的 `NotSupportedException`。
 
 `NemotronAudioRefusalTests` 覆盖这些关卡（有无已加载的音频塔两种情况），`NemotronOmniMmprojContractTests`（由 `TS_TEST_NEMOTRON_MMPROJ` 门控）钉住公开 mmproj 只含视觉塔的布局；如果将来某个发行版在该文件里带上了音频塔，它会最先失败。
 
