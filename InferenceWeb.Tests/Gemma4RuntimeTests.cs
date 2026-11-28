@@ -260,6 +260,20 @@ public sealed class Gemma4RuntimeTests : IDisposable
         }
     }
 
+    /// <summary>D06: the tensor-parallel shards are the ones the load's weight descriptor states (column-parallel Q/K/V and
+    /// gate/up, row-parallel output and down; the MoE file's routed experts and fused [gate | up] stacks).</summary>
+    [Theory]
+    [InlineData("dense")]
+    [InlineData("moe-kv2")]
+    public void TensorParallelShardsFollowTheWeightDescriptor(string name)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using var placed = Create(Fixture(name), BackendType.Cpu, 2, 1);
+        WeightShardPlanAssertions.AssertApplied(placed, WeightRole.AttentionQuery, WeightRole.AttentionOutput, WeightRole.FeedForwardDown);
+        using var single = Create(Fixture(name));
+        Assert.Null(single.WeightShardPlan);
+    }
+
     /// <summary>The stage planner starts no stage between a KV-shared layer and the layer whose cache it reads: the dense
     /// file's layers 6 and 7 read layers 4 and 5, so its last stage holds layers 4 to 7 however many stages there are.</summary>
     [Theory]

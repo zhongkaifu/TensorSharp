@@ -320,6 +320,19 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [MemberData(nameof(Placements))]
     public void PlacementMatchesOneDevice(int tp, int stages) => AssertPlacementMatchesOneDevice("dense", tp, stages);
 
+    /// <summary>D06: the tensor-parallel shards are the ones the load's weight descriptor states: the recurrent mixers'
+    /// family-owned layout, the attention layers' projections, and the MoE file's routed and shared experts.</summary>
+    [Theory]
+    [InlineData("dense", false)]
+    [InlineData("moe-tp", true)]
+    public void TensorParallelShardsFollowTheWeightDescriptor(string variant, bool experts)
+    {
+        using var placed = Create(Fixture(variant), tp: 2);
+        var roles = new List<WeightRole> { WeightRole.RecurrentMixer, WeightRole.AttentionOutput, WeightRole.FeedForwardDown };
+        if (experts) roles.AddRange(new[] { WeightRole.ExpertDown, WeightRole.SharedExpertDown });
+        WeightShardPlanAssertions.AssertApplied(placed, roles.ToArray());
+    }
+
     /// <summary>On per-rank graphs an untied head is split by vocabulary (each rank scores its rows, the host joins
     /// them), and the logits are one device's; a head tied to the embedding stays whole on rank 0.</summary>
     [Fact]
