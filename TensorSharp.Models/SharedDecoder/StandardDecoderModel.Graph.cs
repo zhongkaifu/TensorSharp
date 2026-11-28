@@ -3754,6 +3754,7 @@ namespace TensorSharp.Models
                 Starts = starts;
                 IsDecode = decode;
                 MediaRows = model.MediaRowsOfStep(rows, slots.Length);
+                InjectedRows = model.InjectedRowsOfStep(rows, slots.Length);
                 BlockRows = model._blockRowsStep;
             }
 
@@ -3764,6 +3765,10 @@ namespace TensorSharp.Models
             /// <summary>The step's media rows that attend each other in both directions (MediaAttendsBidirectionally), one
             /// sequence's, or null.</summary>
             internal bool[] MediaRows { get; }
+
+            /// <summary>The step's media rows for the family's stream input (StreamInputReadsMediaRows), one sequence's, or
+            /// null.</summary>
+            internal bool[] InjectedRows { get; }
 
             /// <summary>Open, in a mask of sequence <paramref name="sequence"/>'s rows [<paramref name="width"/>, count], the cells
             /// between two media rows of this step (<see cref="MediaRows"/>); <paramref name="column"/> maps a key position to its

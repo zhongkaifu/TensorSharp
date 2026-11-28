@@ -155,8 +155,23 @@ namespace TensorSharp.Models
         protected override int EmitStreamInput(GraphStep step, int embedded)
         {
             // The normed embedding is the current stream and B_0 (layer 0's block start pushes it); the other slots are written
-            // before any block reads them.
+            // before any block reads them. An image's rows go in as the tower made them: llama.cpp norms a batch of tokens and
+            // never one of embeddings (inkling2.cpp's build_inp), so each row is the norm's or the row's own by a 0/1 column.
             int x = step.RmsNorm(embedded, "token_embd_norm.weight");
+            if (step.InjectedRows is { } media)
+            {
+                int rows = step.Rows;
+                var text = new float[rows];
+                var image = new float[rows];
+                for (int i = 0; i < rows; i++)
+                {
+                    text[i] = media[i] ? 0f : 1f;
+                    image[i] = media[i] ? 1f : 0f;
+                }
+                x = step.Op(GraphOp.Add,
+                    step.Op(GraphOp.Mul, x, step.ConstantInputF32(text, 1, rows)),
+                    step.Op(GraphOp.Mul, embedded, step.ConstantInputF32(image, 1, rows)));
+            }
             var values = new int[_streamSlots];
             Array.Fill(values, x);
             return Assemble(step, values);
