@@ -261,7 +261,7 @@ internal sealed class Ltx25Family : IVideoDiffusionFamily
                 ct.ThrowIfCancellationRequested();
                 if (frame < files.Count)
                 {
-                    RgbImage decoded = ImageIO.Load(files[frame]);
+                    RgbImage decoded = QwenImage.ImageIO.Load(files[frame]);
                     last = Ltx25ImagePreprocessing.ResizeAndCenterCrop(decoded, settings.Width, settings.Height);
                 }
                 int offset = checked(frame * settings.Height * settings.Width * 3);
