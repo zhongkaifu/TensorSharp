@@ -217,18 +217,18 @@ Qwen3.5 本轮各项略低，逐次数据显示为单次运行的波动：同一
 
 所有差异都在单次运行波动范围内：例如 `--n-cpu-moe 20` 的 decode 基线两次为 43.6 / 47.0、分支为 44.2 / 43.9；Qwen3.5 引擎 N=4 的差距来自基线一次偏低的运行。N=1 时三个模型在两棵树上都与单独运行完全一致。
 
-服务端端到端（同 8.4）：两棵树、两个模型均 **14/14 通过**。首个请求（`chat_exact`，服务启动后的冷请求）的 TTFT 在本轮为基线 1.33 s / 分支 2.46 s（Qwen3.5）、1.40 s / 2.07 s（Gemma 4），而第一轮同一场景为基线 2.89 s / 分支 2.57 s、2.34 s / 2.04 s——同一基线二进制在两轮之间相差一倍，因此在第 8.7 节用冷启动 ABBA 单独复测。
+服务端端到端（同 8.4）：两棵树、两个模型均 **14/14 通过**。首个请求（`chat_exact`，服务启动后的冷请求）的 TTFT 在本轮为基线 1.33 s / 分支 2.46 s（Qwen3.5）、1.40 s / 2.07 s（Gemma 4），而第一轮同一场景为基线 2.89 s / 分支 2.57 s、2.34 s / 2.04 s——同一基线二进制在两轮之间相差一倍。原因已查明：Server.Host 默认把共享前缀 checkpoint 持久化到二进制目录下的 `prefix-cache/`，基线目录里已有前几轮留下的 460 MB checkpoint，首个请求的日志为 “Restored the 3454-token public prefix checkpoint from disk”；而分支二进制每轮都重新构建（目录被清空，日志为 “0 bytes already there”），首个请求必须重新 prefill 这 3454 个 token。这是测量设置造成的不对称，不是回归；两棵树缓存都已填充后的冷启动 ABBA 见第 8.7 节。第二轮（D09 头，`8f3cdda`）同样 14/14 通过，cached token 数与第一轮、与基线逐轮完全相同（Qwen3.5 multi-turn 0 / 3522 / 3550 / 3580 / 3613，agent loop 0 / 460 / 519 / 626；Gemma 4 multi-turn 7 / 3284 / 3308 / 3334 / 3355，agent loop 5 / 201 / 249 / 299 / 380 / 447）。
 
 ### 8.6 多模态（D09；`--mmproj`，greedy，`ggml_cuda`）
 
 模型：`gemma-4-E4B-it-Q8_0` + `mmproj-gemma-4-E4B-it-Q8_0`（ggml-org），`Qwen3.5-9B-Q4_K_M` + `mmproj-F16`（unsloth）。输入：仓库中的测试图片 `InferenceWeb.Tests/Fixtures/MuseSpark/vision-chart-a.png`（单图）、再加 `DeepSeek41Vision/non_square.png`（双图）、`JevAttachments/ticket.wav`（Gemma 4 音频，147 个音频 token 经编码后注入）。比较基线与分支生成的完整文本。
 
-| 用例 | D01–D04 头（第一轮二进制） | D01–D08（`7efa0b8`） |
-|---|---|---|
-| Gemma 4 单图（128 token） | 完全相同 | 完全相同 |
-| Gemma 4 双图（96 token） | 完全相同 | 完全相同 |
-| Gemma 4 音频（96 token） | 完全相同 | 完全相同 |
-| Qwen 3.5 单图（128 token） | 完全相同 | 完全相同 |
-| Qwen 3.5 双图（96 token） | 完全相同 | 完全相同 |
+| 用例 | D01–D04 头（第一轮二进制） | D01–D08（`7efa0b8`） | D01–D09（`8f3cdda`） |
+|---|---|---|---|
+| Gemma 4 单图（128 token） | 完全相同 | 完全相同 | 完全相同 |
+| Gemma 4 双图（96 token） | 完全相同 | 完全相同 | 完全相同 |
+| Gemma 4 音频（96 token） | 完全相同 | 完全相同 | 完全相同 |
+| Qwen 3.5 单图（128 token） | 完全相同 | 完全相同 | 完全相同 |
+| Qwen 3.5 双图（96 token） | 完全相同 | 完全相同 | 完全相同 |
 
 两个模型对图表的描述均正确（标题 “CODE: 7319”、三根柱 A/B/C）。音频用例中模型的回答本身是“无法转写”，但音频编码与注入路径确实执行，两棵树输出一致，因此只作为回归对照。
