@@ -128,4 +128,43 @@ public sealed class WanDenoiserTests : IDisposable
         using var cuda = new CudaAllocator();
         Check(caseName, BackendType.Cuda, cuda);
     }
+
+    /// <summary>
+    /// Later predictions of a geometry rerun the plan (on the tensor executors, the trace that ran it, the step's values
+    /// written into the arrays it binds): another step's tokens, conditioning and timestep on the same plan give a fresh
+    /// denoiser's bytes for them, and the first step's again give its bytes.
+    /// </summary>
+    private void RerunWritesTheNewValues(BackendType backend, IAllocator allocator)
+    {
+        WanDenoiserGoldens.StepCase c = WanDenoiserGoldens.Cases.Single(x => x.Name == "ti2v-q8_0-seq0-t625");
+        using var gguf = new GgufFile(FixturePath(c.FixtureName));
+        var rope = WanRope.Build(WanDenoiserGoldens.StepCase.LatentFrames, WanDenoiserGoldens.StepCase.HLen, WanDenoiserGoldens.StepCase.WLen);
+        int seq = WanDenoiserGoldens.StepCase.Seq;
+        float[] tokens = c.Tokens.Select(v => v * -0.5f + 0.1f).ToArray();
+        float[] context = c.Context.Select(v => v * 0.75f).ToArray();
+        float[] fresh;
+        using (var other = new WanTransformer(gguf, backend, allocator, null))
+            fresh = other.Predict(tokens, context, 400f, rope, seq, c.Seq0, 37f, null);
+        using var dit = new WanTransformer(gguf, backend, allocator, null);
+        float[] first = dit.Predict(c.Tokens, c.Context, c.Timestep, rope, seq, c.Seq0, c.Timestep0, null);
+        float[] other2 = dit.Predict(tokens, context, 400f, rope, seq, c.Seq0, 37f, null);
+        float[] again = dit.Predict(c.Tokens, c.Context, c.Timestep, rope, seq, c.Seq0, c.Timestep0, null);
+        Assert.Equal(1, dit.Compiles);
+        Assert.NotEqual(first.Select(BitConverter.SingleToInt32Bits), other2.Select(BitConverter.SingleToInt32Bits));
+        Assert.Equal(fresh.Select(BitConverter.SingleToInt32Bits), other2.Select(BitConverter.SingleToInt32Bits));
+        Assert.Equal(first.Select(BitConverter.SingleToInt32Bits), again.Select(BitConverter.SingleToInt32Bits));
+    }
+
+    [Fact]
+    public void GgmlRerunsWriteTheNewStepsValues() => RerunWritesTheNewValues(TestGates.PinnedGgmlBackend, null);
+
+    [Fact]
+    public void ManagedRerunsWriteTheNewStepsValues() => RerunWritesTheNewValues(BackendType.Cpu, new CpuAllocator(BlasEnum.DotNet));
+
+    [CudaFact]
+    public void CudaRerunsWriteTheNewStepsValues()
+    {
+        using var cuda = new CudaAllocator();
+        RerunWritesTheNewValues(BackendType.Cuda, cuda);
+    }
 }

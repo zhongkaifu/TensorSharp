@@ -352,45 +352,71 @@ namespace TensorSharp.Models.WanVideo
                 tsin0 = new float[WanLayout.FreqDim];
                 WanLayout.FillSinusoid(tsin0, timestep0);
             }
-            var s = new StepValues
-            {
-                Tokens = tokens, Context = context, TSin = tsin, TSin0 = tsin0, Cos = rope.Cos, Sin = rope.Sin, Seq = seq, Seq0 = s0,
-                Lora = lora,
-            };
             Preload();
-            // With a cached plan, the program's signature first (a hash-only trace that runs it); another geometry records the
-            // program and compiles it, the old plan's memory released first: one emission, not two.
-            GraphEmitter runner = null;
-            try
+            if (_live != null && _live.Matches(rope, seq, s0, lora))
             {
-                if (_plan != null)
+                // The tensor executors' later predictions of a geometry rerun the trace that ran its first one: the same program
+                // (the geometry, rotary tables and LoRA binding are its shape), only the step's values written again into the
+                // arrays the trace binds - as LTX's denoiser reruns its step. A trace a pass costs host time the device waits for.
+                _live.Write(tokens, context, tsin, tsin0);
+                if (!_live.Emitter.Run(_plan))
                 {
-                    var trace = new GraphEmitter(_executor, record: false);
-                    Emit(trace, s);
-                    if (_planSignature == trace.Signature) runner = trace;
-                    else trace.Dispose();
+                    string error = _plan.LastError;
+                    DropPlan();
+                    throw new InvalidOperationException("Wan denoiser step failed: " + error);
                 }
-                if (runner == null)
-                {
-                    _plan?.Dispose();
-                    _plan = null;
-                    var clock = Stopwatch.StartNew();
-                    var recorded = new GraphEmitter(_executor, record: true);
-                    runner = recorded;
-                    Emit(recorded, s);
-                    double emitted = clock.Elapsed.TotalSeconds;
-                    _plan = recorded.Compile(replayable: true);
-                    _planSignature = recorded.Signature;
-                    Compiles++;
-                    Console.WriteLine($"  [wan] step program for {seq} tokens{(s0 > 0 ? $" ({s0} at t0)" : "")}: emitted in {emitted:F2}s, " +
-                                      $"compiled in {clock.Elapsed.TotalSeconds - emitted:F2}s");
-                }
-                if (!runner.Run(_plan))
-                    throw new InvalidOperationException("Wan denoiser step failed: " + _plan.LastError);
             }
-            finally
+            else
             {
-                runner?.Dispose();
+                // The trace binds arrays of its own on the tensor executors (a later prediction writes its values there); the
+                // GGML executor binds the caller's (it traces every prediction).
+                bool keep = _tensorAllocator != null;
+                _live?.Dispose();
+                _live = null;
+                var s = new StepValues
+                {
+                    Tokens = keep ? (float[])tokens.Clone() : tokens, Context = keep ? (float[])context.Clone() : context,
+                    TSin = tsin, TSin0 = tsin0, Cos = rope.Cos, Sin = rope.Sin, Seq = seq, Seq0 = s0, Lora = lora,
+                };
+                // With a cached plan, the program's signature first (a hash-only trace that runs it); another geometry records the
+                // program and compiles it, the old plan's memory released first: one emission, not two.
+                GraphEmitter runner = null;
+                try
+                {
+                    if (_plan != null)
+                    {
+                        var trace = new GraphEmitter(_executor, record: false);
+                        Emit(trace, s);
+                        if (_planSignature == trace.Signature) runner = trace;
+                        else trace.Dispose();
+                    }
+                    if (runner == null)
+                    {
+                        _plan?.Dispose();
+                        _plan = null;
+                        var clock = Stopwatch.StartNew();
+                        var recorded = new GraphEmitter(_executor, record: true);
+                        runner = recorded;
+                        Emit(recorded, s);
+                        double emitted = clock.Elapsed.TotalSeconds;
+                        _plan = recorded.Compile(replayable: true);
+                        _planSignature = recorded.Signature;
+                        Compiles++;
+                        Console.WriteLine($"  [wan] step program for {seq} tokens{(s0 > 0 ? $" ({s0} at t0)" : "")}: emitted in {emitted:F2}s, " +
+                                          $"compiled in {clock.Elapsed.TotalSeconds - emitted:F2}s");
+                    }
+                    if (!runner.Run(_plan))
+                        throw new InvalidOperationException("Wan denoiser step failed: " + _plan.LastError);
+                    if (keep)
+                    {
+                        _live = new LiveStep(runner, s, rope);
+                        runner = null;
+                    }
+                }
+                finally
+                {
+                    runner?.Dispose();
+                }
             }
             var v = new float[(long)_w.OutTok * seq];
             WanLayout.ReorderHeadOutput(_plan.Outputs[0], v, seq, _w.OutDim);
@@ -436,8 +462,43 @@ namespace TensorSharp.Models.WanVideo
 
         private void DropPlan()
         {
+            _live?.Dispose();
+            _live = null;
             _plan?.Dispose();
             _plan = null;
+        }
+
+        /// <summary>The trace that ran the cached plan last on a tensor executor (its inputs bound to arrays of its own), and what
+        /// shaped it: a prediction with the same rotary tables, geometry and LoRA binding writes its values there and reruns it.</summary>
+        private LiveStep _live;
+
+        private sealed class LiveStep : IDisposable
+        {
+            private readonly StepValues _values;
+            private readonly WanRope _rope;
+
+            public LiveStep(GraphEmitter emitter, StepValues values, WanRope rope)
+            {
+                Emitter = emitter;
+                _values = values;
+                _rope = rope;
+            }
+
+            public GraphEmitter Emitter { get; }
+
+            public bool Matches(WanRope rope, int seq, int seq0, WanLoraSet.Bound lora) =>
+                ReferenceEquals(rope, _rope) && seq == _values.Seq && seq0 == _values.Seq0 && ReferenceEquals(lora, _values.Lora);
+
+            /// <summary>The prediction's tokens, conditioning and timestep features, into the arrays the trace binds.</summary>
+            public void Write(float[] tokens, float[] context, float[] tsin, float[] tsin0)
+            {
+                Array.Copy(tokens, _values.Tokens, _values.Tokens.Length);
+                Array.Copy(context, _values.Context, _values.Context.Length);
+                Array.Copy(tsin, _values.TSin, _values.TSin.Length);
+                if (_values.TSin0 != null) Array.Copy(tsin0, _values.TSin0, _values.TSin0.Length);
+            }
+
+            public void Dispose() => Emitter.Dispose();
         }
 
         /// <summary>Drop the device copy of the host bytes at <paramref name="data"/>: the GGML executor's by those bytes, a tensor
