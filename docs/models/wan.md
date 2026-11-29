@@ -268,7 +268,9 @@ TensorSharp.Cli --model models/HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf -
   with their ranks stacked.
 
 The merged GGUFs above are the same distillations at full rank. They run without
-the LoRA's extra products, so they are slightly faster per step when one exists.
+the LoRA's extra products, so they are faster per step when one exists: the
+unmerged rank-64 products cost 6–13% a step on the A40 (see
+[validation](#validation-of-the-runtime-migration)).
 
 ### Getting good quality
 
@@ -494,6 +496,7 @@ used the unchanged ggml `bb877c0`, and the earlier bespoke pipeline was built fr
 | TI2V-5B Q8_0 t2v 640×384×17, Euler 10, cfg-cache 2 | `cuda` | identical | 1.002× | 1.014× | 10.9 GB = |
 | Wan 2.1 1.3B F16 t2v 832×480×17 / 480×320×9 | `cuda` | identical | 1.001× / 1.003× | 1.009× / 0.964× | 9.9 GB = |
 | A14B lightx2v Q4_K_M i2v 640×384×17, 4 steps | `cuda` | identical | 1.005× | 1.005× | 12.0 → 12.6 GB¹ |
+| TI2V-5B Turbo Q8_0 t2v / i2v 1280×704×49, 4 steps | `cuda` | identical | 1.002× / 1.000× | 1.028× / 0.964× | 13.4 GB ≈ 13.3–13.6 GB |
 
 The A14B rows compare warm runs: the first run of a group reads the GGUFs from
 disk.
@@ -509,8 +512,9 @@ disk.
   varies by several seconds from run to run. Pooled over three rounds, the decode
   times differ by −0.6% to +0.4%.
 
-¹ nvidia-smi also counts the CUDA pool's cached free blocks. Whether the 0.57 GB is live memory or cached blocks is measured
-separately with the allocator's live bytes.
+¹ nvidia-smi also counts the CUDA pool's cached free blocks. By the allocator's own live bytes, the runtime's peak is
+59 MiB lower (9,595 against 9,654 MiB; TI2V-5B: 9,596 against 9,613). The rest is freed blocks the pool keeps, which
+it returns before an allocation would fail.
 
 The first runtime build's direct `cuda` steps ran 1.3–3.5% slower. nsys traced it
 to three causes the earlier direct DiT never had:
@@ -521,6 +525,26 @@ to three causes the earlier direct DiT never had:
 
 The tensor executors now work in place on an operand nothing reads afterwards,
 rerun a geometry's step trace, and bind the large inputs as device tensors.
+
+**LoRA plug-ins** (new with the migration), on the same A40:
+
+- **Unmerged matches merged.** On a synthetic checkpoint, a rank-4 plug-in at strength 0.75 moves the velocity by 52%.
+  Running it unmerged instead of merged into the weights changes the result by a relative L2 of 2.6e-7 on `cuda`,
+  1.9e-7 on `cpu`, 8.3e-7 on `ggml_cpu`, and 1.2e-4 on `ggml_cuda` (F16 factors).
+- **TI2V-5B Turbo.** On TI2V-5B Q8_0 at 1280×704×49 with 4 steps and guidance off (its config's recipe), the clips are
+  20.6 / 23.8 dB (t2v / i2v) from the merged Turbo checkpoint's frames on `ggml_cuda`, and 20.7 / 23.5 dB on `cuda`. The
+  base checkpoint at the same 4 steps without the plug-in is 16.6 / 14.3 dB from them. The plug-in is a rank-64 extraction
+  of the Turbo finetune, so it comes close to the merged checkpoint without equaling it. Its frames show the same scene
+  and sharpness, where the control is blurred.
+- **A14B Lightning.** On A14B Q4_K_M with each half on its own expert, the 640×384×17 i2v clip is clean and differs from
+  the no-plug-in control in 98% of its values (23.6 dB on `ggml_cuda`, 25.4 dB on `cuda`). jayn7's merged lightx2v GGUFs
+  are a different distillation, so they are no reference for this plug-in.
+- **A bare file.** Wan 2.1 1.3B with a bare lightx2v self-forcing DMD `.safetensors` (rank 32, ComfyUI keys) loads and
+  runs on both GPU backends.
+- **Cost.** The unmerged products cost 13% a step on `ggml_cuda` at rank 64 (17.5% at rank 32 on Wan 2.1, where the
+  projections are narrower), and 6.4–9.4% on `cuda`, against the same checkpoint without the plug-in. A merged GGUF,
+  where one exists, has no such cost. Binding a set's factors (folding the strengths in and narrowing to F16 on
+  the GGML GPU backends) happens at an expert's first prediction.
 
 Not validated: Metal, Vulkan, and the A14B T2V and Wan 2.1 14B checkpoints.
 
