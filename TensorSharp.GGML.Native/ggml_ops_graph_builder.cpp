@@ -425,10 +425,11 @@ namespace
     /// Flash's span-graph rule (ggml_ops_precision_policy.h); the price is reading each float matrix once a row and the
     /// experts' launches a row: Qwen3.8 Flash Next's four-request decode on an A40 ran at 111 tok/s against 139 with its
     /// BF16 hyper-connection matrices, 130 against 143 with their Q8_0 copies (one request 61.9 against 62.6), so it is off
-    /// unless asked for. Quantized dense matrices keep ggml's product: mul_mat_vec_q computes 1-4 columns with one warp
-    /// layout on NVIDIA, but a one-column launch over a row its block covers in one pass takes its small-K layout (K < 128
-    /// vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0). The mode also runs a decode-size graph (1 to
-    /// TSG_PRECISION_DECODE_COLUMNS rows, the one-row step too) without ggml-cuda's fusions (see build()).
+    /// unless asked for. Quantized dense matrices keep ggml's mat-vec, past its one-layout width in products of that width
+    /// (mat_vec_columns); a one-column launch over a row its block covers in one pass takes mul_mat_vec_q's small-K layout
+    /// (K < 128 vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0), whose rows Flash Next's measured
+    /// products matched. The mode also runs a decode-size graph (1 to TSG_PRECISION_DECODE_COLUMNS rows, the one-row step
+    /// too) without ggml-cuda's fusions (see build()).
     /// Running a one-row product beside a zero row puts it on the 2-4 column layout, but cost one request 13% (Flash Next,
     /// Q8_0 hyper-connections) and changed none of its measured rows, so it is not done.
     std::atomic<int> g_row_invariant_decode{0};
@@ -438,6 +439,25 @@ namespace
     bool decode_size(std::int64_t rows) { return rows >= 2 && rows <= TSG_PRECISION_DECODE_COLUMNS; }
 
     ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
+
+    /// The most decode rows of quantized matrix <paramref name="w"/> ggml-cuda computes with mul_mat_vec_q's one-column warp
+    /// layout: four (calc_nwarps at bb877c0: four warps for one to four columns, two for five to eight), fewer for the types
+    /// it gives to its few-row MMQ from three or four columns over rows of 2048 values or more (ggml_cuda_mmq_few_min_ncols
+    /// on Ampere and newer: Q3_K and Q5_K from 3, Q4_K, Q6_K and IQ4_NL from 4; Q8_0 and IQ3_S from 5, IQ4_XS from 6),
+    /// whose tensor-core tiles round a row unlike the mat-vec. Qwen3.8 Flash Next's row beside three other sequences parted
+    /// first at its layer-0 Q4_K gate product this way (A40), where its IQ4_XS products, and every product beside one
+    /// sequence, were bit for bit.
+    std::int64_t mat_vec_columns(const ggml_tensor* w)
+    {
+        if (w->ne[0] >= 8 * 256)
+            switch (w->type)
+            {
+            case GGML_TYPE_Q3_K: case GGML_TYPE_Q5_K: return 2;
+            case GGML_TYPE_Q4_K: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ4_NL: return 3;
+            default: break;
+            }
+        return 4;
+    }
 
     /// w · x. A weight leaf (or a row block of one) whose host bytes carry a Bonsai2 PRISM transform
     /// (TSGgml_BonsaiRegisterWeight, keyed by those bytes) reads x rotated, as Qwen35Model's graphs do
@@ -454,6 +474,22 @@ namespace
             ggml_tensor* r = ggml_mul_mat(g->ctx, w, ggml_reshape_3d(g->ctx, xc, x->ne[0], 1, x->ne[1]));
             if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
             return ggml_reshape_2d(g->ctx, r, r->ne[0], x->ne[1]);
+        }
+        // Decode rows of a quantized matrix past its mat-vec width (mat_vec_columns) in products of at most that many.
+        if (row_invariant_decode() && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1
+            && ggml_is_quantized(w->type) && x->ne[1] > mat_vec_columns(w) && !tsg::bonsai_any_transform())
+        {
+            const std::int64_t width = mat_vec_columns(w);
+            ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x);
+            ggml_tensor* out = nullptr;
+            for (std::int64_t c = 0; c < x->ne[1]; c += width)
+            {
+                const std::int64_t n = std::min(width, x->ne[1] - c);
+                ggml_tensor* part = ggml_mul_mat(g->ctx, w, ggml_view_2d(g->ctx, xc, x->ne[0], n, xc->nb[1], static_cast<std::size_t>(c) * xc->nb[1]));
+                if (prec != 0) ggml_prec_set_acc(part, static_cast<ggml_prec>(prec));
+                out = out == nullptr ? part : ggml_concat(g->ctx, out, part, 1);
+            }
+            return out;
         }
         ggml_tensor* r = weight_product_as_ggml(g, w, x);
         if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
