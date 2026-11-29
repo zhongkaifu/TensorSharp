@@ -1742,6 +1742,11 @@ namespace TensorSharp.Models
         /// <summary>The last single-device step's product taps, by weight name (see <see cref="_productTaps"/>).</summary>
         internal Dictionary<string, float[]> ProductCapturesForTests { get; private set; }
 
+        /// <summary>Tests: the names <see cref="_productTaps"/> takes, by prefix (null: every one; empty: none). A tap reads an
+        /// intermediate, so it keeps a backend from fusing that node with the next: tapping a part of a step narrows down
+        /// which fusion parts a row.</summary>
+        internal string[] ProductTapPrefixesForTests { get; set; }
+
         private void TapProductForTests(GraphStep step, string weight, int y)
         {
             if (_productTaps == null) return;
@@ -1754,6 +1759,7 @@ namespace TensorSharp.Models
         private void TapNodeForTests(GraphStep step, string name, int node, long rowFloats)
         {
             if (_productTaps == null || step.InFusedRegion || rowFloats <= 0 || _productTaps.ContainsKey(name)) return;
+            if (ProductTapPrefixesForTests is { } prefixes && !Array.Exists(prefixes, f => name.StartsWith(f, StringComparison.Ordinal))) return;
             _productTaps[name] = step.Output(step.Cont(step.View2(node, rowFloats, 1, rowFloats * sizeof(float), 0)), rowFloats);
         }
 

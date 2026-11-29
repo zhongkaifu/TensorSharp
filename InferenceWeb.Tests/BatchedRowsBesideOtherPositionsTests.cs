@@ -195,6 +195,10 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         int layers = model.Config.NumLayers, hidden = model.Config.HiddenSize;
         runtime.CaptureLayersForTests = Enumerable.Range(0, layers).ToArray();
         runtime.DecodeAdvanceDisabled = true;   // every step traced, so each carries its product taps
+        // TS_TEST_TAP_FILTER: the product taps to take, by name prefix (comma-separated; "none" for the layers' rows alone).
+        // A tap keeps the backend from fusing the node it reads, so a filter narrows down which fusion parts a row.
+        if (Environment.GetEnvironmentVariable("TS_TEST_TAP_FILTER") is { Length: > 0 } filter)
+            runtime.ProductTapPrefixesForTests = filter == "none" ? Array.Empty<string>() : filter.Split(',', StringSplitOptions.RemoveEmptyEntries);
         var products = new Dictionary<string, Dictionary<string, float[]>>();
         float[][] FirstDecode(int other, string tag)
         {
@@ -221,6 +225,7 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         }
         float[][] alone = FirstDecode(0, "x"), again = FirstDecode(0, "y"), beside = FirstDecode(256, "z");
         runtime.CaptureLayersForTests = null;
+        runtime.ProductTapPrefixesForTests = null;
         runtime.DecodeAdvanceDisabled = false;
         string Report(float[][] x, float[][] y)
         {
