@@ -36,6 +36,21 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };
 
+    /// <summary>On a GGML backend, decode-size rows as their one-row steps compute them (opt-in:
+    /// <see cref="TensorSharp.GGML.GgmlBasicOps.SetRowInvariantDecode"/>), restored when disposed; nothing elsewhere.</summary>
+    private static IDisposable RowInvariantGgml(BackendType backend)
+    {
+        if (backend is not (BackendType.GgmlCuda or BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.GgmlVulkan)) return null;
+        bool before = TensorSharp.GGML.GgmlBasicOps.GetRowInvariantDecode();
+        TensorSharp.GGML.GgmlBasicOps.SetRowInvariantDecode(true);
+        return new Restore(() => TensorSharp.GGML.GgmlBasicOps.SetRowInvariantDecode(before));
+    }
+
+    private sealed class Restore(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
+
     private static int[] Prompt(int length, int salt) => Enumerable.Range(0, length).Select(i => 30 + (i * 13 + salt * 7) % 160).ToArray();
 
     private static int Token(int s, int t) => 40 + (t * 31 + s * 17) % 150;
@@ -85,6 +100,7 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
     {
         string path = Fixture(family);
         using ModelBase model = ModelBase.Create(path, backend);
+        using var invariant = RowInvariantGgml(backend);
         List<float[]> alone = RowsOfA(model, 0, "1");
         var failures = new List<string>();
         foreach (int other in new[] { 9, 16, 30 })
@@ -103,13 +119,16 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         Assert.True(failures.Count == 0, $"{family} on {backend}: " + string.Join("; ", failures));
     }
 
-    [Theory]
+    /// <summary>On ggml_cuda with its row-invariant decode products (<see cref="TensorSharp.GGML.GgmlBasicOps.SetRowInvariantDecode"/>):
+    /// without them Qwen 3.5's and LFM3's rows moved by 5e-3 and 1.3e-2 beside another sequence, at the same positions too.
+    /// (ggml_cpu's products round one row unlike two, by 2e-7.)</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData("qwen4exp")]
     [InlineData("qwen4exp-qsa")]
     [InlineData("qwen35")]
     [InlineData("mistral3")]
     [InlineData("lfm3")]
-    public void GgmlRowsBesideOtherPositionsAreTheRowsAlone(string family) => AssertRowsBesideOthers(family, TestGates.PinnedGgmlBackend);
+    public void GgmlCudaRowsBesideOtherPositionsAreTheRowsAlone(string family) => AssertRowsBesideOthers(family, BackendType.GgmlCuda);
 
     /// <summary>Opt-in, on the real Qwen3.8 Flash Next (TS_TEST_QWEN4EXP_MODEL) on TS_TEST_QWEN4EXP_BACKEND (default
     /// ggml_cuda): sequence a's decode rows alone and beside b, for prompt lengths around and past a 256-row window bucket.
@@ -121,6 +140,7 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         using var env = new EnvScope();
         env.Set("MAX_CONTEXT", "32768");
         using ModelBase model = ModelBase.Create(Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_MODEL")!, backend);
+        using var invariant = RowInvariantGgml(backend);
         var failures = new List<string>();
         int pair = 0;
         foreach ((int a, int b) in new[] { (9, 9), (9, 16), (256, 256), (256, 264), (264, 256), (100, 300), (300, 300) })

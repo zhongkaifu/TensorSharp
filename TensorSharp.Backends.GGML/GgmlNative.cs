@@ -4022,6 +4022,26 @@ internal enum GgmlIndexReductionOp
             TSGgml_SetHostMoeThreads(threads);
         }
 
+        /// <summary>
+        /// Decode-size steps (2-8 rows) on ggml-cuda compute every row as its one-row step does: float matrices with each row
+        /// on the broadcast axis, products of experts one row at a time (the shared runtime's graph builder). A batched
+        /// greedy request then decodes what it decodes alone, at the price of reading float matrices once a row: Qwen3.8 Flash
+        /// Next's four-request decode on an A40 ran at 111 tok/s against 139 (BF16 hyper-connection matrices), 130 against 143
+        /// (their Q8_0 copies). Off by default; <c>TS_GGML_ROW_INVARIANT_DECODE=1</c> turns it on at context creation.
+        /// </summary>
+        public static void SetRowInvariantDecode(bool enabled) => TSGgml_SetRowInvariantDecode(enabled ? 1 : 0);
+
+        /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on.</summary>
+        public static bool GetRowInvariantDecode() => TSGgml_GetRowInvariantDecode() != 0;
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial void TSGgml_SetRowInvariantDecode(int enabled);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_GetRowInvariantDecode();
+
         /// <summary>True if async compute is currently enabled on the GGML backend.</summary>
         public static bool GetAsyncCompute()
         {

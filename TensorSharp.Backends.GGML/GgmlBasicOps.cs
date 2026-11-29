@@ -1774,6 +1774,13 @@ namespace TensorSharp.GGML
         private static readonly IntPtr ZeroCopySource = Marshal.AllocHGlobal(1);
         public static long CachedBufferBytes(IntPtr key) => GgmlNative.CachedBufferBytes(key);
         public static void SetAsyncCompute(bool enabled) => GgmlNative.SetAsyncCompute(enabled);
+
+        /// <summary>Decode-size ggml-cuda steps compute every row as its one-row step does (opt-in, it costs throughput:
+        /// <see cref="GgmlNative.SetRowInvariantDecode"/>).</summary>
+        public static void SetRowInvariantDecode(bool enabled) => GgmlNative.SetRowInvariantDecode(enabled);
+
+        /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on.</summary>
+        public static bool GetRowInvariantDecode() => GgmlNative.GetRowInvariantDecode();
         public static bool GetAsyncCompute() => GgmlNative.GetAsyncCompute();
 
         /// <summary>
