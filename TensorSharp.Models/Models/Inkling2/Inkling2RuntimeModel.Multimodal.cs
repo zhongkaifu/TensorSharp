@@ -18,7 +18,7 @@ namespace TensorSharp.Models
     /// this model's executor), loaded from the mmproj (projector type <c>inkling2v</c>). The chat template gives each image its
     /// own message block, <c>&lt;|message_user|&gt;&lt;|content_image|&gt;&lt;|unused_200054|&gt;&lt;|end_message|&gt;</c>
     /// (<see cref="ChatTemplate.RenderInkling2"/>), and the injector widens its one image token into the image's rows
-    /// (<see cref="ModelMultimodalInjector.ProcessInkling2History"/>: llama.cpp's mtmd layout, which opens the block with
+    /// (<see cref="Inkling2MultimodalPrompt.ProcessInkling2History"/>: llama.cpp's mtmd layout, which opens the block with
     /// <c>&lt;|content_image|&gt;</c> and writes the rows after it). The rows enter the forward through
     /// <see cref="StandardDecoderModel.QueueMedia"/> and, unlike the token rows, skip <c>token_embd_norm</c>
     /// (<see cref="EmitStreamInput"/>; llama.cpp norms only a batch of tokens, never one of embeddings). They attend causally,
@@ -58,8 +58,8 @@ namespace TensorSharp.Models
         protected override bool StreamInputReadsMediaRows => true;
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> inputTokens)
-            => injector.ProcessInkling2History(VisionTower, history, inputTokens);
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
+            => Inkling2MultimodalPrompt.ProcessInkling2History(context, this, history, inputTokens);
 
         private void DisposeVisionTower()
         {

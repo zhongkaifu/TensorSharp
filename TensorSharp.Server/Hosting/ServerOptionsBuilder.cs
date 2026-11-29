@@ -793,14 +793,19 @@ public static class ServerOptionsBuilder
 
     /// <summary>
     /// Translate <c>--diffusion-products &lt;bf16|int8|int8-all&gt;</c> into <c>TS_DIFFUSION_PRODUCTS</c>, which the native CUDA
-    /// products read (<see cref="TensorSharp.Graph.DiffusionProductsConfig"/>). The flag wins over the variable; a variable
-    /// already set to an unknown value is refused here, before a model loads. Returns true when the flag was present.
+    /// products read (<see cref="TensorSharp.Graph.DiffusionProductsConfig"/>), and claim it for the process
+    /// (<see cref="TensorSharp.Graph.DiffusionProductsConfig.Claim"/>: the native library takes it once). The flag wins over the
+    /// variable; a variable already set to an unknown value is refused here, before a model loads. Returns true when the flag
+    /// was present.
     /// </summary>
     public static bool ApplyDiffusionProductsCliFlag(string[] args)
     {
         TensorSharp.Graph.DiffusionProductsPath? chosen = ReadDiffusionProductsCliFlag(args,
             Environment.GetEnvironmentVariable(TensorSharp.Graph.DiffusionProductsConfig.EnvironmentVariable));
         if (chosen is not { } path) return false;
+        // A process-scope setting (D04): the native products latch it at their first product, so it is claimed for the process
+        // and a load that finds another value says who chose this one.
+        TensorSharp.Graph.DiffusionProductsConfig.Claim(path, "TensorSharp.Server's " + TensorSharp.Graph.DiffusionProductsConfig.Flag);
         // The native products read it with getenv: publish it in the C runtime's table too (NativeEnvironment), which
         // Environment.SetEnvironmentVariable does not reach on Unix.
         TensorSharp.Runtime.NativeEnvironment.Set(TensorSharp.Graph.DiffusionProductsConfig.EnvironmentVariable,
@@ -829,8 +834,14 @@ public static class ServerOptionsBuilder
         return chosen;
     }
 
-    /// <summary>Apply the shared, validated tensor-parallel or layer-split configuration.</summary>
-    public static bool ApplyTensorParallelCliFlags(string[] args)
+    /// <summary>Apply the shared, validated tensor-parallel or layer-split configuration by publishing it into the process
+    /// environment. Kept for integrations that read the variables; the server resolves the options
+    /// (<see cref="ResolveModelParallelism"/>) and hands them to its model service instead.</summary>
+    public static bool ApplyTensorParallelCliFlags(string[] args) => ResolveModelParallelism(args).ApplyEnvironment();
+
+    /// <summary>The validated tensor-parallel, layer-split and multi-node placement of <paramref name="args"/>, each value
+    /// from its flag, else the environment, else the default (D04: resolved once by the host, then passed on).</summary>
+    public static TensorSharp.Distributed.ModelParallelismOptions ResolveModelParallelism(string[] args)
     {
         var parallelismArgs = new List<string>();
         // Use the host's existing operand consumption rather than scanning values
@@ -838,7 +849,7 @@ public static class ServerOptionsBuilder
         ParseArgs(args ?? Array.Empty<string>(), out _, out _, out _, out _, out _, out _, out _,
             out _, out _, out _, out _, out _, out _, out _, out _, out _,
             parallelismArgs, ignoreUnknownOptions: true);
-        return TensorSharp.Distributed.ModelParallelismOptions.Parse(parallelismArgs.ToArray()).ApplyEnvironment();
+        return TensorSharp.Distributed.ModelParallelismOptions.Parse(parallelismArgs.ToArray());
     }
 
     /// <summary>
@@ -901,38 +912,23 @@ public static class ServerOptionsBuilder
     }
 
     /// <summary>
-    /// Translate the Qwen-Image-2.1 companion flags
-    /// (<c>--qwen-image-vae</c> / <c>--qwen-image-vl</c> /
-    /// <c>--qwen-image-mmproj</c>) into the env vars that
-    /// <c>QwenImage21DiffusionModel</c> reads (<c>TS_QWEN_IMAGE_VAE</c> /
-    /// <c>TS_QWEN_IMAGE_TE</c> / <c>TS_QWEN_IMAGE_MMPROJ</c>), the checkpoint
-    /// declaration (<c>--qwen-image-variant</c>, <c>TS_QWEN_IMAGE_VARIANT</c>) and the LoRA plug-ins
-    /// (<c>--lora</c> / <c>--lora-scale</c> / <c>--lora-config</c>, published as
-    /// <c>TS_LORAS</c>) — the existing
-    /// override mechanism for the three networks the qwen_image DiT GGUF does
-    /// not itself contain — plus the output-size defaults and the video
-    /// companions, which use the same env-var mechanism. Each path is validated
-    /// here so a typo fails fast at startup instead of silently falling back to
-    /// the same-directory scan. Must run before the startup model is loaded.
-    /// Returns true when at least one flag was applied so the caller can emit a
-    /// startup-log line.
+    /// Publish the diffusion load options' flags into the process environment: the Qwen-Image-2.1 companion flags
+    /// (<c>--qwen-image-vae</c> / <c>--qwen-image-vl</c> / <c>--qwen-image-mmproj</c> as <c>TS_QWEN_IMAGE_VAE</c> /
+    /// <c>TS_QWEN_IMAGE_TE</c> / <c>TS_QWEN_IMAGE_MMPROJ</c>), the checkpoint declaration (<c>--qwen-image-variant</c>,
+    /// <c>TS_QWEN_IMAGE_VARIANT</c>), the LoRA plug-ins (<c>--lora</c> / <c>--lora-scale</c> / <c>--lora-config</c>, as
+    /// <c>TS_LORAS</c>), the output-size defaults and the video companions, each validated as
+    /// <see cref="ResolveDiffusionLoadOptions(string[], int, string?, ICollection{string}?)"/> validates it. Kept for
+    /// integrations that read the variables; the server resolves the options and hands them to its model service instead
+    /// (D04), as it does the placement. Returns true when at least one flag was applied.
     /// </summary>
     public static bool ApplyQwenImageCompanionCliFlags(string[] args) =>
         ApplyQwenImageCompanionCliFlags(args, defaultVideoSteps: 0, startupModelPath: null, envWarnings: null);
 
     /// <summary>
     /// <see cref="ApplyQwenImageCompanionCliFlags(string[])"/> with the LoRA preflight the
-    /// CLI runs too (<see cref="TensorSharp.Models.LoraHostPreflight"/>), before any plug-in is
-    /// resolved or downloaded: the command line's <c>--lora</c> specs (or, when it names none,
-    /// the inherited <c>TS_LORAS</c>) against the family of the startup model, and a MiniMax-H3
-    /// plug-in's locked step count against <paramref name="defaultVideoSteps"/>
-    /// (<c>--video-steps</c>; 0 when not given). Requests name their own flow shift, guidance
-    /// and sampler, which the model checks per request.
+    /// CLI runs too (<see cref="TensorSharp.Models.LoraHostPreflight"/>), as
+    /// <see cref="ResolveDiffusionLoadOptions(string[], int, string?, ICollection{string}?)"/> runs it.
     /// </summary>
-    /// <param name="startupModelPath">The model the server hosts, or null when none is known
-    /// (only the MiniMax-H3 plug-ins' own checks then run).</param>
-    /// <param name="envWarnings">Receives the warnings for inherited plug-ins the model will
-    /// skip, or null to drop them: the server's model lifecycle says them when it loads.</param>
     /// <exception cref="ArgumentException">A malformed value, or a plug-in the preflight refuses.</exception>
     /// <exception cref="IOException">A missing file, or a plug-in download that failed.</exception>
     public static bool ApplyQwenImageCompanionCliFlags(string[] args, int defaultVideoSteps, string? startupModelPath,
@@ -940,48 +936,86 @@ public static class ServerOptionsBuilder
     {
         if (args == null || args.Length == 0)
             return false;
+        ResolveDiffusionLoadOptions(args, defaultVideoSteps, startupModelPath, envWarnings, out var fromFlags);
+        foreach ((string variable, string value) in fromFlags)
+            Environment.SetEnvironmentVariable(variable, value);
+        return fromFlags.Count > 0;
+    }
 
-        bool changed = false;
-        for (int i = 0; i < args.Length; i++)
+    /// <summary>
+    /// What a diffusion model is loaded with besides its weights and placement (D04: model-instance scope), resolved once
+    /// from <paramref name="args"/>: each flag, else its environment variable, else the default
+    /// (<see cref="TensorSharp.Models.DiffusionLoadOptions.FromEnvironment"/>). The flags are the Qwen-Image-2.1 companions
+    /// (<c>--qwen-image-vae</c> / <c>--qwen-image-vl</c> / <c>--qwen-image-mmproj</c>), the checkpoint declaration
+    /// (<c>--qwen-image-variant</c>), the video companions (<c>--video-vae</c>, <c>--video-text-encoder</c>,
+    /// <c>--video-dit2</c>, <c>--audio-vae</c>, <c>--video-upscaler</c>, <c>--video-diffusion-vae</c>), the image default
+    /// size (<c>--width</c> / <c>--height</c>) and the LoRA plug-ins (<c>--lora</c> / <c>--lora-scale</c> /
+    /// <c>--lora-config</c>). Each path is validated here so a typo fails fast at startup instead of silently falling back to
+    /// the same-directory scan, and the LoRA preflight the CLI runs too (<see cref="TensorSharp.Models.LoraHostPreflight"/>)
+    /// runs before any plug-in is resolved or downloaded: the command line's <c>--lora</c> specs (or, when it names none,
+    /// the inherited <c>TS_LORAS</c>) against the family of the startup model, and a MiniMax-H3 plug-in's locked step count
+    /// against <paramref name="defaultVideoSteps"/> (<c>--video-steps</c>; 0 when not given). Requests name their own flow
+    /// shift, guidance and sampler, which the model checks per request. Nothing is written to the environment: the server
+    /// hands the result to its model service (<c>ModelService.Diffusion</c>), which gives it to every load.
+    /// </summary>
+    /// <param name="startupModelPath">The model the server hosts, or null when none is known
+    /// (only the MiniMax-H3 plug-ins' own checks then run).</param>
+    /// <param name="envWarnings">Receives the warnings for inherited plug-ins the model will
+    /// skip, or null to drop them: the server's model lifecycle says them when it loads.</param>
+    /// <exception cref="ArgumentException">A malformed value, or a plug-in the preflight refuses.</exception>
+    /// <exception cref="IOException">A missing file, or a plug-in download that failed.</exception>
+    public static TensorSharp.Models.DiffusionLoadOptions ResolveDiffusionLoadOptions(string[] args, int defaultVideoSteps,
+        string? startupModelPath, ICollection<string>? envWarnings) =>
+        ResolveDiffusionLoadOptions(args, defaultVideoSteps, startupModelPath, envWarnings, out _);
+
+    /// <summary><see cref="ResolveDiffusionLoadOptions(string[], int, string?, ICollection{string}?)"/>, with the variables the
+    /// flags stand for and their values (<paramref name="fromFlags"/>, in the order first given; empty when no flag was).</summary>
+    public static TensorSharp.Models.DiffusionLoadOptions ResolveDiffusionLoadOptions(string[]? args, int defaultVideoSteps,
+        string? startupModelPath, ICollection<string>? envWarnings, out IReadOnlyList<(string Variable, string Value)> fromFlags)
+    {
+        var options = TensorSharp.Models.DiffusionLoadOptions.FromEnvironment();
+        // Last one wins for each variable.
+        var flags = new List<(string Variable, string Value)>();
+        void Take(string variable, string value)
+        {
+            int at = flags.FindIndex(f => f.Variable == variable);
+            if (at >= 0) flags[at] = (variable, value);
+            else flags.Add((variable, value));
+        }
+        for (int i = 0; args != null && i < args.Length; i++)
         {
             if (TryReadOption(args, ref i, "--qwen-image-vae", out string? vaeOpt))
             {
-                SetQwenImageCompanionEnv("--qwen-image-vae", "TS_QWEN_IMAGE_VAE", vaeOpt);
-                changed = true;
+                Take(TensorSharp.Models.DiffusionLoadOptions.QwenImageVaeVariable, CompanionPath("--qwen-image-vae", vaeOpt));
                 continue;
             }
             if (TryReadOption(args, ref i, "--qwen-image-vl", out string? vlOpt))
             {
-                SetQwenImageCompanionEnv("--qwen-image-vl", "TS_QWEN_IMAGE_TE", vlOpt);
-                changed = true;
+                Take(TensorSharp.Models.DiffusionLoadOptions.QwenImageTextEncoderVariable, CompanionPath("--qwen-image-vl", vlOpt));
                 continue;
             }
             if (TryReadOption(args, ref i, "--qwen-image-mmproj", out string? mmprojOpt))
             {
-                SetQwenImageCompanionEnv("--qwen-image-mmproj", "TS_QWEN_IMAGE_MMPROJ", mmprojOpt);
-                changed = true;
+                Take(TensorSharp.Models.DiffusionLoadOptions.QwenImageMmprojVariable, CompanionPath("--qwen-image-mmproj", mmprojOpt));
                 continue;
             }
             // Which 2.1 checkpoint the DiT GGUF holds (base / turbo): the files carry no
             // metadata, and Turbo samples its own 8-step schedule. Last one wins.
             if (TryReadOption(args, ref i, QwenImageVariantFlag.Flag, out string? variantOpt))
             {
-                Environment.SetEnvironmentVariable(QwenImageVariantFlag.EnvironmentVariable,
+                Take(QwenImageVariantFlag.EnvironmentVariable,
                     QwenImageVariantFlag.Name(QwenImageVariantFlag.Parse(variantOpt, QwenImageVariantFlag.Flag)));
-                changed = true;
                 continue;
             }
-            // Video-generation companions (same env-var override mechanism).
+            // Video-generation companions.
             if (TryReadOption(args, ref i, "--video-vae", out string? videoVaeOpt))
             {
-                SetQwenImageCompanionEnv("--video-vae", "TS_VIDEO_VAE", videoVaeOpt);
-                changed = true;
+                Take(TensorSharp.Models.DiffusionLoadOptions.VideoVaeVariable, CompanionPath("--video-vae", videoVaeOpt));
                 continue;
             }
             if (TryReadOption(args, ref i, "--video-text-encoder", out string? videoTeOpt))
             {
-                SetQwenImageCompanionEnv("--video-text-encoder", "TS_VIDEO_TEXT_ENCODER", videoTeOpt);
-                changed = true;
+                Take(TensorSharp.Models.DiffusionLoadOptions.VideoTextEncoderVariable, CompanionPath("--video-text-encoder", videoTeOpt));
                 continue;
             }
             // Dual-expert models (Wan 2.2 A14B) ship as a PAIR of GGUFs and need both.
@@ -990,63 +1024,58 @@ public static class ServerOptionsBuilder
             // its auto-download entry can exist at all.
             if (TryReadOption(args, ref i, "--video-dit2", out string? videoDit2Opt))
             {
-                SetQwenImageCompanionEnv("--video-dit2", "TS_VIDEO_DIT2", videoDit2Opt);
-                changed = true;
+                Take(TensorSharp.Models.DiffusionLoadOptions.VideoDit2Variable, CompanionPath("--video-dit2", videoDit2Opt));
                 continue;
             }
             // Audio VAE for models that generate an audio track jointly with the video.
             if (TryReadOption(args, ref i, "--audio-vae", out string? audioVaeOpt))
             {
-                SetQwenImageCompanionEnv("--audio-vae", "TS_VIDEO_AUDIO_VAE", audioVaeOpt);
-                changed = true;
+                Take(TensorSharp.Models.DiffusionLoadOptions.VideoAudioVaeVariable, CompanionPath("--audio-vae", audioVaeOpt));
                 continue;
             }
             // x2 latent upscaler for two-stage video models (LTX 2.5).
             if (TryReadOption(args, ref i, "--video-upscaler", out string? videoUpscalerOpt))
             {
-                SetQwenImageCompanionEnv("--video-upscaler", "TS_VIDEO_UPSCALER", videoUpscalerOpt);
-                changed = true;
+                Take(TensorSharp.Models.DiffusionLoadOptions.VideoUpscalerVariable, CompanionPath("--video-upscaler", videoUpscalerOpt));
                 continue;
             }
             // Opt-in LTX 2.5 diffusion video decoder (MLX and CPU; CUDA refuses it).
             if (TryReadOption(args, ref i, "--video-diffusion-vae", out string? videoDiffusionVaeOpt))
             {
-                SetQwenImageCompanionEnv("--video-diffusion-vae", "TS_VIDEO_DIFFUSION_VAE", videoDiffusionVaeOpt);
-                changed = true;
+                Take(TensorSharp.Models.DiffusionLoadOptions.VideoDiffusionVaeVariable,
+                    CompanionPath("--video-diffusion-vae", videoDiffusionVaeOpt));
                 continue;
             }
             // Default output size for image requests that name neither a size nor a
-            // target area of their own. Read by QwenImage21Canvas.ResolveDimensions as
-            // TS_QWEN_IMAGE_WIDTH/HEIGHT, which needs both (a half-set or unparsable pair is
-            // ignored with a warning) and snaps an off-grid side down to a multiple of 32,
-            // never below 32, warning once. Per-request sizes and areas from the Web UI /
-            // API still override this default. Neither half is refused here: --width/--height
-            // are also the video size aliases (ParseArgs), and video rounds to its own grid
-            // and takes a missing side from the conditioning image. What the image default
-            // makes of an incomplete or off-grid pair is said once at startup instead
-            // (DescribeQwenImageSizeDefaultWarnings).
+            // target area of their own (QwenImage21Canvas, from the model's load options),
+            // which needs both (a half-set or unparsable pair is ignored with a warning) and
+            // snaps an off-grid side down to a multiple of 32, never below 32, warning once.
+            // Per-request sizes and areas from the Web UI / API still override this default.
+            // Neither half is refused here: --width/--height are also the video size aliases
+            // (ParseArgs), and video rounds to its own grid and takes a missing side from the
+            // conditioning image. What the image default makes of an incomplete or off-grid
+            // pair is said once at startup instead (DescribeQwenImageSizeDefaultWarnings).
             if (TryReadOption(args, ref i, "--width", out string? widthOpt))
             {
-                SetQwenImageSizeEnv("--width", QwenImageWidthEnvVar, widthOpt);
-                changed = true;
+                Take(QwenImageWidthEnvVar, ImageSizeValue("--width", widthOpt));
                 continue;
             }
             if (TryReadOption(args, ref i, "--height", out string? heightOpt))
             {
-                SetQwenImageSizeEnv("--height", QwenImageHeightEnvVar, heightOpt);
-                changed = true;
+                Take(QwenImageHeightEnvVar, ImageSizeValue("--height", heightOpt));
                 continue;
             }
         }
+        foreach ((string variable, string value) in flags)
+            options = options.With(variable, value);
+
         // LoRA plug-ins for the Qwen-Image-2.1 and MiniMax-H3 transformers, in one ordered
         // pass of their own: --lora-scale and --lora-config bind to the --lora before them.
         // The files are checked now, so a typo fails at startup rather than on the first
         // request, and the preflight runs before Resolve, so a plug-in the hosted model
         // refuses (or one whose recipe --video-steps contradicts) is never downloaded.
-        var flagLoras = LoraCliFlags.Parse(args);
-        var inheritedLoras = flagLoras.Count == 0
-            ? LoraCliFlags.FromJson(Environment.GetEnvironmentVariable(LoraCliFlags.EnvironmentVariable))
-            : new List<LoraSpec>();
+        var flagLoras = LoraCliFlags.Parse(args ?? Array.Empty<string>());
+        IReadOnlyList<LoraSpec> inheritedLoras = flagLoras.Count == 0 ? options.ReadLoras() : new List<LoraSpec>();
         if (flagLoras.Count > 0 || inheritedLoras.Count > 0)
         {
             var verdict = TensorSharp.Models.LoraHostPreflight.Check(new TensorSharp.Models.LoraHostRequest(
@@ -1061,26 +1090,39 @@ public static class ServerOptionsBuilder
         var loras = LoraCliFlags.Resolve(flagLoras);
         if (loras.Count > 0)
         {
-            Environment.SetEnvironmentVariable(LoraCliFlags.EnvironmentVariable, LoraCliFlags.ToJson(loras));
-            changed = true;
+            options = options.WithLoras(loras);
+            Take(LoraCliFlags.EnvironmentVariable, LoraCliFlags.ToJson(loras));
         }
-        return changed;
+        fromFlags = flags;
+        return options;
     }
 
-    private static void SetQwenImageSizeEnv(string flag, string envVar, string value)
+    /// <summary>The full path of the companion file <paramref name="flag"/> names; refuses a missing value or file.</summary>
+    private static string CompanionPath(string flag, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ArgumentException($"Missing value for option '{flag}'.");
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"{flag} file not found: {path}", path);
+        return Path.GetFullPath(path);
+    }
+
+    /// <summary>A default image side <paramref name="flag"/> gives, as the canvas reads it; refuses a value that is not a
+    /// positive pixel count.</summary>
+    private static string ImageSizeValue(string flag, string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
             throw new ArgumentException($"Missing value for option '{flag}'.");
         if (!int.TryParse(value, CultureInfo.InvariantCulture, out int px) || px <= 0)
             throw new ArgumentException($"Option '{flag}' needs a positive integer (pixels), got '{value}'.");
-        Environment.SetEnvironmentVariable(envVar, px.ToString(CultureInfo.InvariantCulture));
+        return px.ToString(CultureInfo.InvariantCulture);
     }
 
-    /// <summary>The Qwen-Image-2.1 default-size variables <c>--width</c> / <c>--height</c> publish.</summary>
-    internal const string QwenImageWidthEnvVar = "TS_QWEN_IMAGE_WIDTH";
+    /// <summary>The Qwen-Image-2.1 default-size variables <c>--width</c> / <c>--height</c> stand for.</summary>
+    internal const string QwenImageWidthEnvVar = TensorSharp.Models.DiffusionLoadOptions.DefaultImageWidthVariable;
 
     /// <inheritdoc cref="QwenImageWidthEnvVar"/>
-    internal const string QwenImageHeightEnvVar = "TS_QWEN_IMAGE_HEIGHT";
+    internal const string QwenImageHeightEnvVar = TensorSharp.Models.DiffusionLoadOptions.DefaultImageHeightVariable;
 
     /// <summary>
     /// What <c>--width</c> / <c>--height</c> will NOT do as the Qwen-Image-2.1 default image
@@ -1102,7 +1144,7 @@ public static class ServerOptionsBuilder
         if (args == null || args.Length == 0)
             return warnings;
 
-        // Last one wins, as in ApplyQwenImageCompanionCliFlags, which already validated
+        // Last one wins, as in ResolveDiffusionLoadOptions, which already validated
         // each value as a positive integer.
         string? widthFlag = null;
         string? heightFlag = null;
@@ -1156,15 +1198,6 @@ public static class ServerOptionsBuilder
             int.TryParse(value?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) && parsed > 0
                 ? parsed
                 : null;
-    }
-
-    private static void SetQwenImageCompanionEnv(string flag, string envVar, string path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-            throw new ArgumentException($"Missing value for option '{flag}'.");
-        if (!File.Exists(path))
-            throw new FileNotFoundException($"{flag} file not found: {path}", path);
-        Environment.SetEnvironmentVariable(envVar, Path.GetFullPath(path));
     }
 
     /// <summary>

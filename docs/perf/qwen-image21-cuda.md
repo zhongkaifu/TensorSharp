@@ -9,11 +9,12 @@
 > runtime, where the transformer runs as graph programs
 > ([Implementation and validation](../models/qwenimage21.md#implementation-and-validation)).
 > Their measurements are kept as history. On `ggml_cuda` the runtime reproduces the
-> retired graph's routing per program: each program asks for it with
-> `GraphWideTokenRoutes` (native `TSGgml_GraphWideTokenRoutes` in
-> `ggml_ops_graph_builder.cpp`, served by the DiT offload in `ggml_ops_dit_offload.cpp`):
-> Q4_K and Q6_K products of 256 rows or more on cuBLAS BF16, unmasked attention on
-> cuDNN, BF16 weights on ggml's own products. The runtime keeps two compiled plans a
+> retired graph's routing per program: each program carries the family's wide-token
+> profile (`GraphWideTokenProfile`), and the GGML backend lowers it to the routes the
+> family registered (`GgmlWideTokenLowering` / `QwenImage21Tuning`, native
+> `TSGgml_GraphWideTokenRoutes` in `ggml_ops_graph_builder.cpp`, served by the DiT
+> offload in `ggml_ops_dit_offload.cpp`): Q4_K and Q6_K products of 256 rows or more
+> on cuBLAS BF16, unmasked attention on cuDNN, BF16 weights on ggml's own products. The runtime keeps two compiled plans a
 > device across steps. On an RTX 4000 Ada (CUDA 13.2, sm_89, ggml `d9fe7bff`) its
 > whole requests gave the retired pipeline's PNGs byte for byte, in the retired
 > pipeline's time or less
@@ -144,10 +145,11 @@ ggml's kernel.
 
 The retired graph turned these routes on with `TS_QWEN21_CUBLAS_MATMUL`,
 `TS_QWEN21_CUBLAS_MIN_ROWS` (256 rows) and `TS_QWEN21_CUDNN_ATTENTION`, all removed.
-The runtime's programs ask for the same routes themselves: `GraphWideTokenRoutes` with
-256 rows, Q6_K included, strided queries on cuDNN and BF16 weights on ggml's products,
-run through `dit_offload_compute` (`ggml_ops_dit_offload.cpp`). `--diffusion-products`
-still selects int8 products there.
+The runtime's programs get the same routes: each carries the family's wide-token
+profile, which the GGML backend lowers to the `GgmlWideTokenRoutes` the family
+registered (`QwenImage21Tuning`): 256 rows, Q6_K included, strided queries on cuDNN and
+BF16 weights on ggml's products, run through `dit_offload_compute`
+(`ggml_ops_dit_offload.cpp`). `--diffusion-products` still selects int8 products there.
 
 Measured with the retired graph on an A100 80 GB (Linux, sm_80 build),
 `qwen_image_2.1_Q4_K_M.gguf`, 1344x768, 25 steps, warm server, the same prompt and

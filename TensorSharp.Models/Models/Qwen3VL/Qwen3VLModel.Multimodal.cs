@@ -14,8 +14,8 @@ namespace TensorSharp.Models
 {
     /// <summary>
     /// Qwen3-VL's multimodal contract on the runtime: the Qwen-VL tower (with its DeepStack mergers),
-    /// the injector's image and video pad expansion, and the (T, H, W) position tables the runtime
-    /// rotates with the family's interleaved M-RoPE sections.
+    /// the family's image and video pad expansion (<see cref="QwenVLMultimodalPrompt"/>), and the
+    /// (T, H, W) position tables the runtime rotates with the family's interleaved M-RoPE sections.
     /// </summary>
     public sealed partial class Qwen3VLModel : IVisionCapableModel, IMRoPEPositionSink, IMultimodalPromptExpander
     {
@@ -91,8 +91,8 @@ namespace TensorSharp.Models
         void IMRoPEPositionSink.SetMRoPEPositions(int[] flatThw) => StagePositionTable(flatThw);
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> inputTokens)
-            => injector.ProcessQwenVLHistory(VisionEncoder, history, inputTokens);
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
+            => QwenVLMultimodalPrompt.ProcessQwenVLHistory(context, this, VisionEncoder, history, inputTokens);
 
         public override void Dispose()
         {

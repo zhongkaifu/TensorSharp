@@ -22,7 +22,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
             Aliases = new[] { MiniMaxH3ImageFamily.ArchitectureId, "minimax_h3_image" },
             // --tp shards the denoiser (heads and MLP columns per GPU, direct CUDA); --layer-split splits its blocks over the
             // GPUs as whole-block stages. Either way the text encoder and the VAE stay on the first GPU.
-            Factory = c => new MiniMaxH3ImageDiffusionModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree),
+            Factory = c => new MiniMaxH3ImageDiffusionModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.Diffusion),
             // Style adapters (any number, bare weights too) and one speed adapter (config/lora/minimax-h3-image-*.json).
             LoraPluginType = Runtime.LoraCliFlags.MiniMaxH3ImagePluginType,
             DetectFromTensors = LooksLikeDenoiser,

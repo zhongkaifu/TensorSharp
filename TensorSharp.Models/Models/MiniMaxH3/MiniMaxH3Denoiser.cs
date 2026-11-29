@@ -668,14 +668,8 @@ namespace TensorSharp.Models.MiniMaxH3
         }
 
         private static void ReleaseCopy(IntPtr data, IAllocator tensorAllocator, IGraphExecutor executor)
-        {
-            switch (tensorAllocator)
-            {
-                case TensorSharp.Cuda.CudaAllocator cuda: TensorSharp.Cuda.CudaQuantizedOps.ReleaseQuantizedWeight(cuda, data); break;
-                case TensorSharp.MLX.MlxAllocator mlx: TensorSharp.MLX.MlxQuantizedOps.ReleaseQuantizedWeight(mlx, data); break;
-                default: executor.Invalidate(data); break;
-            }
-        }
+            // The backend's resident weight by the address where it keeps one, else the executor's copy (DeviceResidency).
+            => DeviceResidency.ReleaseWeightCopies(tensorAllocator, data, data, executor);
 
         /// <summary>Where the tensor executors keep what the steps allocate: the one device's allocator, each stage's, or each
         /// rank's (null on GGML).</summary>
@@ -691,7 +685,7 @@ namespace TensorSharp.Models.MiniMaxH3
         /// <summary>The managed executor's kept intermediates back to the system, on every device that keeps them.</summary>
         private void TrimRecycled()
         {
-            foreach (IAllocator a in TensorAllocators()) (a as RecyclingCpuAllocator)?.Trim();
+            foreach (IAllocator a in TensorAllocators()) DeviceResidency.TrimRecycledHostMemory(a);
         }
 
         /// <summary>The cached step plan, or every stage's or rank's.</summary>
@@ -1367,19 +1361,21 @@ namespace TensorSharp.Models.MiniMaxH3
 
         /// <summary>A clip's denoise ended: on the GGML GPU backends the step's compute buffer goes before the decode (the
         /// retired pipeline released the denoise loop's reuse gallocr there: several GB at 20K tokens, of no use to the VAE or
-        /// the next clip's 17 GB text encoder); the next clip compiles its step again. On direct CUDA the plans go too and the
-        /// step's intermediates the allocator pooled return to the driver (<see cref="TensorSharp.Cuda.CudaAllocator.TrimPool"/>,
-        /// as the Wan pipeline hands its denoise over to the VAE): their shapes are of no use to the decode, beside which the
-        /// retired pipeline kept them. The managed executor's kept intermediates go back as well. The weights stay. Under a
-        /// split, every stage's plan and every stage device's pool.</summary>
+        /// the next clip's 17 GB text encoder); the next clip compiles its step again. On a device whose allocator pools freed
+        /// blocks (direct CUDA: <see cref="DeviceResidency.PoolsDeviceBlocks"/>) the plans go too and the step's intermediates
+        /// the allocator pooled return to the driver (<see cref="DeviceResidency.TrimPool"/>, as the Wan pipeline hands its
+        /// denoise over to the VAE; MLX's process-wide cache is not cleared here): their shapes are of no use to the decode,
+        /// beside which the retired pipeline kept them. The managed executor's kept intermediates go back as well. The weights
+        /// stay. Under a split, every stage's plan and every stage device's pool.</summary>
         public void FinishRequest()
         {
-            if (Backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan || _tensorAllocator is TensorSharp.Cuda.CudaAllocator)
+            bool pooled = DeviceResidency.PoolsDeviceBlocks(_tensorAllocator);
+            if (Backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan || pooled)
                 ReleaseWorkspace();
             else lock (_gate) TrimRecycled();
-            if (_tensorAllocator is TensorSharp.Cuda.CudaAllocator)
+            if (pooled)
                 lock (_gate)
-                    foreach (IAllocator a in TensorAllocators()) (a as TensorSharp.Cuda.CudaAllocator)?.TrimPool();
+                    foreach (IAllocator a in TensorAllocators()) DeviceResidency.TrimPool(a);
         }
 
         public void ReleaseWorkspace()

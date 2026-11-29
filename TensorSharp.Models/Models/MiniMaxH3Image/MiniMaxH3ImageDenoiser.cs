@@ -1028,17 +1028,18 @@ namespace TensorSharp.Models.MiniMaxH3Image
             lock (_gate) DropPlans();
         }
 
-        /// <summary>A request's denoise ended. On direct CUDA the plans go and the step's intermediates the allocators pooled
-        /// return to the driver (<see cref="TensorSharp.Cuda.CudaAllocator.TrimPool"/>), as MiniMax-H3 video's denoiser hands
-        /// its device over to the VAE: their shapes are of no use to the decode. The weights stay. Elsewhere nothing changes.</summary>
+        /// <summary>A request's denoise ended. On a device whose allocator pools freed blocks (direct CUDA,
+        /// <see cref="DeviceResidency.PoolsDeviceBlocks"/>) the plans go and the step's intermediates the allocators pooled
+        /// return to the driver (<see cref="DeviceResidency.TrimPool"/>), as MiniMax-H3 video's denoiser hands its device over
+        /// to the VAE: their shapes are of no use to the decode. The weights stay. Elsewhere nothing changes.</summary>
         public void FinishRequest()
         {
-            if (_tensorAllocator is not TensorSharp.Cuda.CudaAllocator) return;
+            if (!DeviceResidency.PoolsDeviceBlocks(_tensorAllocator)) return;
             lock (_gate)
             {
                 if (_disposed) return;
                 DropPlans();
-                foreach (IAllocator a in TensorAllocators()) (a as TensorSharp.Cuda.CudaAllocator)?.TrimPool();
+                foreach (IAllocator a in TensorAllocators()) DeviceResidency.TrimPool(a);
             }
         }
 
@@ -1092,10 +1093,8 @@ namespace TensorSharp.Models.MiniMaxH3Image
         }
 
         private static void ReleaseCopy(IntPtr data, IAllocator allocator, IGraphExecutor executor)
-        {
-            if (allocator is TensorSharp.Cuda.CudaAllocator cuda) TensorSharp.Cuda.CudaQuantizedOps.ReleaseQuantizedWeight(cuda, data);
-            else executor.Invalidate(data);
-        }
+            // The backend's resident weight by the address where it keeps one, else the executor's copy (DeviceResidency).
+            => DeviceResidency.ReleaseWeightCopies(allocator, data, data, executor);
 
         /// <summary>Every weight leaf a device may hold a copy of: the file's and, under tensor parallelism, the ranks' shards.</summary>
         private IEnumerable<MiniMaxH3ImageWeight> BoundWeights()

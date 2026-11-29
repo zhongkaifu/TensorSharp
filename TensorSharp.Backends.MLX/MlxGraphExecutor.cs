@@ -20,7 +20,17 @@ namespace TensorSharp.MLX
     {
         [ModuleInitializer]
         internal static void Register()
-            => GraphExecutors.Register(typeof(MlxAllocator), allocator => new MlxGraphExecutor(allocator));
+        {
+            GraphExecutors.Register(typeof(MlxAllocator), allocator => new MlxGraphExecutor(allocator));
+            // The resident quantized weights live under their cache keys: their owners drop them through DeviceResidency (D02).
+            DeviceResidency.RegisterWeightReleaser(typeof(MlxAllocator),
+                (allocator, cacheKey) => MlxQuantizedOps.ReleaseQuantizedWeight((MlxAllocator)allocator, cacheKey));
+            // The device's resident weights (MLX caches them by device id), and MLX's buffer cache, which is the process's
+            // (MlxBackend.ClearCache), not one allocator's pool.
+            DeviceResidency.RegisterWeightCacheClearer(typeof(MlxAllocator),
+                allocator => MlxQuantizedOps.ClearDeviceCache(((MlxAllocator)allocator).DeviceId));
+            DeviceResidency.RegisterSharedCacheClearer(typeof(MlxAllocator), _ => MlxBackend.ClearCache());
+        }
 
         public MlxGraphExecutor(IAllocator allocator) : base(allocator) { }
 

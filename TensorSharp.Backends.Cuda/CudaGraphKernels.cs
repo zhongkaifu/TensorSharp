@@ -810,7 +810,8 @@ namespace TensorSharp.Cuda
 
         /// <summary>A layer's routes split between the device (its tier: <paramref name="onDevice"/>[e] == 1, and up to
         /// <paramref name="gpuMisses"/> distinct experts the host holds where the device can read them: onDevice[e] == 2) and the host
-        /// (less those at <paramref name="tailRank"/> or lower that no row routes higher: the route-tail skip, 0 off), for
+        /// (less each route at <paramref name="tailRank"/> or lower to an expert the device tier does not hold, staged or not:
+        /// the route-tail skip, decided for each route alone, 0 off), for
         /// <paramref name="rows"/> rows of <paramref name="perRow"/> routes, each counted in <paramref name="counts"/> (per expert):
         /// the device's into <paramref name="devSel"/> (-1 for a host route); when any route is the host's, the input and
         /// routes published to <paramref name="box"/> and its counter advanced (<paramref name="missDev"/> says which).</summary>

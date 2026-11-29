@@ -878,15 +878,13 @@ extern "C" __global__ void ts_graph_f32_to_f16(const float* __restrict__ x, __ha
 // and advances the counter; ts_graph_moe_wait_add then waits for the host's flag and adds its sum. Both read the counter
 // from memory, so a replayed graph carries no stale value; an all-device layer rings nothing (missDev = 0).
 // hdr: [0] layer, [1] slots, [2] 1 (routes published). Launch route_split <<<1, 1024>>>.
-// The route-tail skip: host route i (rank i % perRow) at tailRank or lower is left out when no row routes its expert
-// higher (0: off).
-__device__ __forceinline__ bool ts_graph_tail_dropped(const int* __restrict__ sel, int slots, int perRow, int i, int tailRank)
+// The route-tail skip: route i (rank i % perRow) at tailRank or lower to an expert the device tier does not hold is left
+// out (0: off), staged or not. It is decided for each route alone, as the managed host experts and GGML's tiers decide it:
+// keeping a host expert's tail route when another row routes it higher, or a staged one's, made a row's sum depend on the
+// rows beside it.
+__device__ __forceinline__ bool ts_graph_tail_dropped(const unsigned char* __restrict__ onDevice, int e, int perRow, int i, int tailRank)
 {
-    if (tailRank <= 0 || i % perRow < tailRank) return false;
-    const int e = sel[i];
-    for (int j = 0; j < slots; j++)
-        if (sel[j] == e && j % perRow < tailRank) return false;
-    return true;
+    return tailRank > 0 && e >= 0 && i % perRow >= tailRank && onDevice[e] != 1;
 }
 
 // onDevice[e]: 1 the device tier holds expert e, 2 the host does but its bytes are mapped into the device's address space,
@@ -915,7 +913,7 @@ extern "C" __global__ void ts_graph_moe_route_split(
         for (int i = 0; i < slots && c < cap; i++)
         {
             const int e = sel[i];
-            if (e < 0 || onDevice[e] != 2 || ts_graph_tail_dropped(sel, slots, perRow, i, tailRank)) continue;
+            if (e < 0 || onDevice[e] != 2 || ts_graph_tail_dropped(onDevice, e, perRow, i, tailRank)) continue;
             bool seen = false;
             for (int j = 0; j < c; j++) seen |= taken[j] == e;
             if (!seen) taken[c++] = e;
@@ -938,11 +936,12 @@ extern "C" __global__ void ts_graph_moe_route_split(
     {
         const int e = sel[i];
         if (e >= 0 && counts != nullptr) atomicAdd(&counts[e], 1u);
+        const bool dropped = ts_graph_tail_dropped(onDevice, e, perRow, i, tailRank);
         bool device = e >= 0 && onDevice[e] == 1;
-        if (e >= 0 && !device && onDevice[e] == 2)
+        if (e >= 0 && !device && !dropped && onDevice[e] == 2)
             for (int j = 0; j < takenCount; j++) device |= taken[j] == e;
         devSel[i] = device ? e : -1;
-        if (e >= 0 && !device && !ts_graph_tail_dropped(sel, slots, perRow, i, tailRank))
+        if (e >= 0 && !device && !dropped)
             miss = 1;
     }
     miss = __syncthreads_or(miss);
@@ -955,7 +954,7 @@ extern "C" __global__ void ts_graph_moe_route_split(
     for (int i = threadIdx.x; i < slots; i += blockDim.x)
     {
         const int e = sel[i];
-        idsOut[i] = e >= 0 && (devSel[i] >= 0 || ts_graph_tail_dropped(sel, slots, perRow, i, tailRank)) ? -(e + 2) : e;
+        idsOut[i] = e >= 0 && (devSel[i] >= 0 || ts_graph_tail_dropped(onDevice, e, perRow, i, tailRank)) ? -(e + 2) : e;
         wOut[i] = selW[i];
     }
     for (int i = threadIdx.x; i < rows * n; i += blockDim.x)

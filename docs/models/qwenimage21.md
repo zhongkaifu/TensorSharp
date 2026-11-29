@@ -1416,10 +1416,12 @@ The family's code is in `TensorSharp.Models/Models/QwenImage21/`:
   them on the pure-C# `cpu` backend. It holds the prefix KV cache (extract, then
   cached; the whole sequence when a cache is declined), applies LoRA plug-ins
   unmerged, shards the blocks under `--tp`, and keeps its compiled plans across
-  steps. The programs choose their kernels per backend. On `ggml_cuda` each program
-  asks, through `GraphWideTokenRoutes` (native `TSGgml_GraphWideTokenRoutes`), for
-  the retired graph's routing: Q4_K and Q6_K products of 256 rows or more on
-  cuBLAS, unmasked attention on cuDNN.
+  steps. The programs choose their kernels per backend. Each program carries the
+  family's wide-token profile (`GraphWideTokenProfile`), a key with no thresholds in
+  it; `QwenImage21Tuning` registers what the key means on the GGML backends
+  (`GgmlWideTokenLowering`, native `TSGgml_GraphWideTokenRoutes`): on `ggml_cuda` the
+  retired graph's routing, Q4_K and Q6_K products of 256 rows or more on cuBLAS,
+  unmasked attention on cuDNN.
 - `QwenImage21Canvas` resolves the geometry: explicit sizes, the default size from
   `TS_QWEN_IMAGE_WIDTH` / `TS_QWEN_IMAGE_HEIGHT`, the automatic area (2048×2048, or
   1024×1024 on `cpu`), keep-source-size and reference sizing. `QwenImage21Noise`

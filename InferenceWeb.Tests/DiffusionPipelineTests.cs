@@ -9,7 +9,11 @@
 // The diffusion runtime's pipeline on a fake family (no weights, no native code): the phases and their order, the
 // request's noise stream and its order of draws, the Euler loop, guidance, the sampling contract, masked edits,
 // previews, cancellation and residency. The fake's arithmetic is simple enough to redo here independently.
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using TensorSharp.Models.MiniMaxH3Image;
 using TensorSharp.Models.QwenImage;
+using TensorSharp.Models.QwenImage21;
 using TensorSharp.Models.SharedDiffusion;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling.Diffusion;
@@ -609,6 +613,64 @@ public sealed class DiffusionPipelineTests
         Assert.ThrowsAny<OperationCanceledException>(() => pipeline.Run(new DiffusionRequest(), new CancellationToken(canceled: true)));
         Assert.DoesNotContain(family.Events, e => e.StartsWith("condition") || e.StartsWith("noise"));
     }
+
+    // ---- cancellation through the image models: a request's token (QwenImageParams.CancellationToken) reaches the runtime
+
+    /// <summary>
+    /// Qwen-Image-2.1 (no constructor ran, its pipeline the fake family's): a token cancelled during step 1 stops the picture
+    /// before step 2, from the token alone (the step callback does not throw), and the phase workspaces are released.
+    /// </summary>
+    [Fact]
+    public void AQwenImagePictureCancelledDuringAStepStopsBeforeTheNextAndReleasesTheWorkspaces()
+    {
+        var family = new FakeFamily();
+        QwenImage21DiffusionModel model = QwenImage21TurboTests.ModelOf(QwenImageVariant.Base, backend: BackendType.GgmlMetal);
+        SetField(typeof(QwenImage21DiffusionModel), model, "_pipeline", Pipeline(family));
+        ACancelDuringStepOneStopsBeforeStepTwo(family, p => model.GenerateImage("a cat", p));
+    }
+
+    /// <summary>MiniMax-H3-Image, the same: the token reaches its pipeline.</summary>
+    [Fact]
+    public void AMiniMaxH3ImagePictureCancelledDuringAStepStopsBeforeTheNextAndReleasesTheWorkspaces()
+    {
+        var family = new FakeFamily();
+        var model = (MiniMaxH3ImageDiffusionModel)RuntimeHelpers.GetUninitializedObject(typeof(MiniMaxH3ImageDiffusionModel));
+        // What the constructor would have set; the pipeline runs the fake family.
+        SetField(typeof(MiniMaxH3ImageDiffusionModel), model, "_family", new MiniMaxH3ImageFamily(MiniMaxH3ImageSampling.ReleaseSigmas));
+        SetField(typeof(MiniMaxH3ImageDiffusionModel), model, "_generationLock", new object());
+        SetField(typeof(MiniMaxH3ImageDiffusionModel), model, "_adapters", AdapterSet.Empty);
+        SetField(typeof(MiniMaxH3ImageDiffusionModel), model, "_pipeline", Pipeline(family));
+        ACancelDuringStepOneStopsBeforeStepTwo(family, p => model.GenerateImage("a cat", p));
+    }
+
+    private static void ACancelDuringStepOneStopsBeforeStepTwo(FakeFamily family, Func<QwenImageParams, RgbImage> run)
+    {
+        using var cancel = new CancellationTokenSource();
+        var steps = new List<int>();
+        var p = new QwenImageParams
+        {
+            CancellationToken = cancel.Token,
+            // Only cancels: a host's step callback used to have to throw to stop a picture.
+            OnStep = (step, _, _) => { steps.Add(step); if (step == 1) cancel.Cancel(); },
+        };
+        Assert.ThrowsAny<OperationCanceledException>(() => run(p));
+        Assert.Equal(new[] { 1 }, steps);
+        Assert.Equal(new[] { "step 0" }, family.Events.Where(e => e.StartsWith("step")).ToArray());
+        Assert.DoesNotContain("decode", family.Events);
+        Assert.Contains("release denoiser workspace", family.Events);
+        Assert.Contains("release conditioner workspace", family.Events);
+        // The weights stay resident, and the model goes on serving.
+        Assert.DoesNotContain("release denoiser", family.Events);
+        family.Events.Clear();
+        RgbImage next = run(new QwenImageParams());
+        Assert.Equal(3, family.Events.Count(e => e.StartsWith("step")));
+        Assert.Contains("decode", family.Events);
+        Assert.Equal((32, 16), (next.Width, next.Height));
+    }
+
+    private static void SetField(Type owner, object target, string field, object value) =>
+        (owner.GetField(field, BindingFlags.Instance | BindingFlags.NonPublic) ?? throw new MissingFieldException(owner.Name, field))
+            .SetValue(target, value);
 
     // ---- residency
 

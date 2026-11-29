@@ -87,8 +87,8 @@ namespace TensorSharp.Models
         /// <summary>True while the model's own image spans are installed.</summary>
         public bool HasPendingVisionEmbeddings => _ownVision.Spans.Count > 0;
 
-        List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(ModelMultimodalInjector injector, List<ChatMessage> history, List<int> inputTokens)
-            => injector.ProcessGemma4VisionHistory(_visionEncoder, history, inputTokens);
+        List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
+            => Gemma4MultimodalPrompt.ProcessGemma4VisionHistory(context, this, _visionEncoder, history, inputTokens);
 
         /// <param name="projectorPath">An mmproj GGUF, or a HuggingFace <c>.safetensors</c> shard with the
         /// <c>model.encoder.vision_tower.*</c> tower (the published DiffusionGemma GGUFs carry no vision tensors).</param>

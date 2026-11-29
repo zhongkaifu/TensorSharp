@@ -14,14 +14,14 @@
 //   TensorSharp.Cli --config config/qwen-image-2.1.json --image a.png --prompt "..." --output edit.png
 //
 // The companions sit beside the transformer GGUF or are named by the hosts (--qwen-image-vae, --qwen-image-vl,
-// --qwen-image-mmproj, published as TS_QWEN_IMAGE_VAE / TS_QWEN_IMAGE_TE / TS_QWEN_IMAGE_MMPROJ).
+// --qwen-image-mmproj, or TS_QWEN_IMAGE_VAE / TS_QWEN_IMAGE_TE / TS_QWEN_IMAGE_MMPROJ), in the load's DiffusionLoadOptions.
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using TensorSharp.Core;
-using TensorSharp.GGML;
+using TensorSharp.Graph;
 using TensorSharp.Models.QwenImage;
 using TensorSharp.Models.SharedDiffusion;
 using TensorSharp.Runtime;
@@ -49,10 +49,13 @@ namespace TensorSharp.Models.QwenImage21
         /// <param name="layerSplitDegree">GPUs the transformer's blocks are split over as whole-block stages (--layer-split N;
         /// ggml_cuda): each holds its share of the weights and the prefix cache of its own layers; the text encoder, vision
         /// encoder and VAE run on the first.</param>
+        /// <param name="options">The companions, checkpoint declaration, LoRA plug-ins and request defaults the host resolved
+        /// (the model's snapshot, <see cref="ModelBase.DiffusionOptions"/>); null reads the environment once, now.</param>
         public QwenImage21DiffusionModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1)
+            int layerSplitDegree = 1, DiffusionLoadOptions options = null)
             : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree: layerSplitDegree)
         {
+            DiffusionOptions = options ??= DiffusionLoadOptions.FromEnvironment();
             try
             {
                 _ditPath = ggufPath;
@@ -88,11 +91,11 @@ namespace TensorSharp.Models.QwenImage21
                 };
 
                 string dir = Path.GetDirectoryName(Path.GetFullPath(ggufPath)) ?? ".";
-                _vaePath = ResolveCompanion("TS_QWEN_IMAGE_VAE", dir,
+                _vaePath = ResolveCompanion(DiffusionLoadOptions.QwenImageVaeVariable, options.QwenImageVae, dir,
                     n => n.Contains("qwen_image_2.1_vae") && n.EndsWith(".safetensors"));
-                _tePath = ResolveCompanion("TS_QWEN_IMAGE_TE", dir,
+                _tePath = ResolveCompanion(DiffusionLoadOptions.QwenImageTextEncoderVariable, options.QwenImageTextEncoder, dir,
                     n => (n.Contains("qwen3vl-8b") || n.Contains("qwen3-vl-8b")) && !n.Contains("mmproj") && n.EndsWith(".gguf"));
-                _mmprojPath = ResolveCompanion("TS_QWEN_IMAGE_MMPROJ", dir,
+                _mmprojPath = ResolveCompanion(DiffusionLoadOptions.QwenImageMmprojVariable, options.QwenImageMmproj, dir,
                     n => n.Contains("mmproj") && (n.Contains("qwen3vl-8b") || n.Contains("qwen3-vl-8b")) && n.EndsWith(".gguf"));
 
                 // Turbo and the base checkpoint share every tensor name and shape, and the GGUFs name at most their
@@ -100,14 +103,13 @@ namespace TensorSharp.Models.QwenImage21
                 string variantNote;
                 try
                 {
-                    Variant = QwenImage21Turbo.Resolve(Environment.GetEnvironmentVariable(QwenImageVariantFlag.EnvironmentVariable),
-                        ggufPath, out variantNote);
+                    Variant = QwenImage21Turbo.Resolve(options.QwenImageVariant, ggufPath, out variantNote);
                 }
                 catch (ArgumentException e)
                 {
                     throw new ModelLoadRefusedException(e.Message, e);
                 }
-                _variantDeclared = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(QwenImageVariantFlag.EnvironmentVariable));
+                _variantDeclared = !string.IsNullOrWhiteSpace(options.QwenImageVariant);
 
                 Console.WriteLine($"Qwen-Image-2.1: DiT={Path.GetFileName(ggufPath)} (diffusion runtime)");
                 Console.WriteLine($"  variant      = {variantNote}");
@@ -131,6 +133,8 @@ namespace TensorSharp.Models.QwenImage21
 
                 _family = new QwenImage21Family(backend, Variant)
                 {
+                    // The default size for requests that name none (the server's --width/--height), parsed once for the load.
+                    DefaultSize = QwenImage21Canvas.DefaultSize(options.DefaultImageWidth, options.DefaultImageHeight),
                     ConditionerFactory = load => new QwenImage21ConditionerComponent(_tePath, _mmprojPath, backend, () => ReleaseComputeBuffers()),
                     DenoiserFactory = load => _denoiser = CreateDenoiser(load),
                     VaeFactory = load => _vae = new QwenImage21VaeCodec(() => VaeWeightSource, backend, FileLength(_vaePath),
@@ -155,16 +159,15 @@ namespace TensorSharp.Models.QwenImage21
 
                 // LoRA plug-ins from the host (--lora / TS_LORAS), loaded and checked against the transformer now, so a bad
                 // adapter fails before any request. Their configuration mistakes are refusals (one line, exit 2), not crashes.
-                if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TS_QWEN_IMAGE_LORA")))
+                if (!string.IsNullOrWhiteSpace(options.RetiredQwenImageLora))
                     throw new ModelLoadRefusedException(
                         "TS_QWEN_IMAGE_LORA belonged to the retired Qwen-Image-Edit-2511 pipeline. Pass Qwen-Image-2.1 LoRA plug-ins " +
-                        $"with --lora (the hosts publish them as {LoraCliFlags.EnvironmentVariable}) and unset TS_QWEN_IMAGE_LORA.");
+                        $"with --lora (or {LoraCliFlags.EnvironmentVariable}) and unset TS_QWEN_IMAGE_LORA.");
                 try
                 {
                     // TS_LORAS can also carry another family's plug-ins (a MiniMax-H3 config inherited by this process); the
                     // host names what it skips, and this model applies only the ones it accepts.
-                    var specs = LoraCliFlags.FromJson(Environment.GetEnvironmentVariable(LoraCliFlags.EnvironmentVariable))
-                        .Where(AcceptsLora).ToList();
+                    var specs = options.ReadLoras().Where(AcceptsLora).ToList();
                     if (specs.Count > 0) SetLoras(specs);
                 }
                 catch (Exception e) when (e is ArgumentException or System.Text.Json.JsonException or FormatException or
@@ -172,6 +175,9 @@ namespace TensorSharp.Models.QwenImage21
                 {
                     throw new ModelLoadRefusedException("LoRA plug-in refused: " + e.Message, e);
                 }
+                // The products choice is the process's (the native library latches it at its first product): claimed once the
+                // load stands, a conflict reported.
+                DiffusionProductsClaim.ForLoad(backend, "Qwen-Image-2.1");
             }
             catch { Dispose(); throw; }
         }
@@ -196,9 +202,10 @@ namespace TensorSharp.Models.QwenImage21
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return 0; }
         }
 
-        private static string ResolveCompanion(string envVar, string dir, Func<string, bool> match)
+        /// <summary>The companion <paramref name="explicitPath"/> names (refused when it does not exist; the message names its
+        /// <paramref name="envVar"/>), else the largest file beside the transformer that <paramref name="match"/> accepts.</summary>
+        private static string ResolveCompanion(string envVar, string explicitPath, string dir, Func<string, bool> match)
         {
-            string explicitPath = Environment.GetEnvironmentVariable(envVar);
             if (!string.IsNullOrWhiteSpace(explicitPath))
             {
                 if (!File.Exists(explicitPath))
@@ -208,6 +215,9 @@ namespace TensorSharp.Models.QwenImage21
             return Directory.EnumerateFiles(dir).Where(f => match(Path.GetFileName(f).ToLowerInvariant()))
                 .OrderByDescending(f => new FileInfo(f).Length).ThenBy(f => f, StringComparer.Ordinal).FirstOrDefault();
         }
+
+        /// <summary>The load's snapshot (<see cref="ModelBase.DiffusionOptions"/>).</summary>
+        private DiffusionLoadOptions Options => DiffusionOptions ?? DiffusionLoadOptions.Default;
 
         internal static bool IsSafetensorsPath(string p) =>
             p != null && (p.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".index.json", StringComparison.OrdinalIgnoreCase));
@@ -355,8 +365,7 @@ namespace TensorSharp.Models.QwenImage21
             ArgumentNullException.ThrowIfNull(prompt);
             foreach (var input in inputs) ArgumentNullException.ThrowIfNull(input);
             // Parse first: a misspelled setting fails before any work, text to image included.
-            bool followReferences = QwenImage21Noise.EditNoiseFollowsReferences(
-                Environment.GetEnvironmentVariable(QwenImage21Noise.EditNoiseVariable));
+            bool followReferences = QwenImage21Noise.EditNoiseFollowsReferences(Options.EditNoise);
             // An edit needs the vision projector, except one whose selection is empty: the runtime returns its source unchanged.
             if (inputs.Length > 0 && _mmprojPath == null && (p.Mask == null || QwenImageEditMask.Create(p, inputs[0])?.IsEmpty != true))
                 throw new InvalidOperationException("Qwen-Image-2.1 editing requires the Qwen3-VL-8B vision projector; set --qwen-image-mmproj or TS_QWEN_IMAGE_MMPROJ.");
@@ -373,14 +382,15 @@ namespace TensorSharp.Models.QwenImage21
                 _family.FollowReferences = followReferences;
                 // Refuse a size this machine cannot hold before any encoder, transformer or VAE work.
                 if (_backend == BackendType.Cpu) CheckCpuMemory(request);
-                if (!p.KeepSourceSize && QwenImage21Canvas.UsesHostCpuAutomaticSize(request, _backend))
+                if (!p.KeepSourceSize && QwenImage21Canvas.UsesHostCpuAutomaticSize(request, _backend, _family.DefaultSize))
                     Console.WriteLine($"  automatic size on the cpu backend: about {QwenImage21Canvas.HostCpuAutomaticArea / (1024 * 1024)} MP. " +
                         "The native 2048x2048 area has four times the tokens and takes about 5x longer per step on a CPU; " +
                         "pass --width/--height (width/height in an API request) for another size.");
                 if (inputs.Length > 0 && !followReferences)
                     Console.WriteLine($"  [qwen21] {QwenImage21Noise.EditNoiseVariable}=seed: this edit starts from the seed's text-to-image " +
                         "noise (stable-diffusion.cpp parity); an edit of a picture drawn at this seed and size may retrace it.");
-                DiffusionResult result = _pipeline.Run(request.WithAdapters(_adapters), CancellationToken.None);
+                // The request's cancellation reaches the runtime, which stops at the next phase, step or VAE tile row.
+                DiffusionResult result = _pipeline.Run(request.WithAdapters(_adapters), p.CancellationToken);
                 LastResult = result;
                 if (_family.LastStream != 0)
                     Console.WriteLine($"  [qwen21] edit noise stream {_family.LastStream:x16}");
@@ -424,7 +434,7 @@ namespace TensorSharp.Models.QwenImage21
             }
             int prefixTokens = (int)Math.Min(int.MaxValue, prefix);
             long transformerBytes = FileLength(DitPath);
-            if (Environment.GetEnvironmentVariable(QwenImage21CpuMemory.CheckVariable) != "0" &&
+            if (Options.CpuMemoryCheck &&
                 QwenImage21CpuMemory.Refusal(width, height, prefixTokens, transformerBytes, QwenImage21CpuMemory.TotalMemoryBytes()) is string refusal)
                 throw new ArgumentException(refusal);
             long needed = QwenImage21CpuMemory.EstimatePeakBytes(width, height, prefixTokens, transformerBytes);
@@ -490,17 +500,19 @@ namespace TensorSharp.Models.QwenImage21
 
         // ---- memory
 
-        /// <summary>Releases the GGML scratch and this model's device memory (and <paramref name="extra"/> owners'), while no
-        /// other model runs a step. The pure-C# cpu backend has neither and never calls the native library.</summary>
+        /// <summary>Releases the backend's shared graph scratch and this model's device memory (and <paramref name="extra"/>
+        /// owners'), while no other model runs a step, through its device's backend (DeviceResidency: the GGML backends
+        /// register both). The pure-C# cpu backend keeps neither and never calls the native library.</summary>
         internal void ReleaseComputeBuffers(params IGgmlHostMemoryOwner[] extra)
         {
-            if (!UsesGgml) return;
+            IAllocator device = _allocator;
+            if (!DeviceResidency.ReleasesHostRanges(device)) return;
             var owners = new List<IGgmlHostMemoryOwner> { this };
             if (extra != null) owners.AddRange(extra.Where(o => o != null));
             RunWhileOtherGgmlModelsAreIdle(() =>
             {
-                GgmlBasicOps.ReleaseReuseComputeBuffers();
-                GgmlOwnerRelease.Release(owners.ToArray());
+                DeviceResidency.ReleaseComputeScratch(device);
+                GgmlOwnerRelease.Release(device, owners.ToArray());
             });
         }
 

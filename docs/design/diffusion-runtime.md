@@ -124,7 +124,7 @@ the unfused graph that the same builder emits.
 | Name | Where read | Image-only? |
 |---|---|---|
 | `TS_H3_IMAGE_VAE_BATCH` (tiles a decode call takes, default 64) | `MiniMaxH3ImageVae` | yes |
-| `TS_VIDEO_TEXT_ENCODER`, `TS_VIDEO_VAE` / `--video-text-encoder`, `--video-vae` | `MiniMaxH3Model.ResolveCompanion` | no (H3 video) |
+| `TS_VIDEO_TEXT_ENCODER`, `TS_VIDEO_VAE` / `--video-text-encoder`, `--video-vae` | `MiniMaxH3Model.ResolveCompanion`, from the load's `DiffusionLoadOptions` (§3.13) | no (H3 video) |
 | `TS_H3_INT8_MATMUL` (int8 tensor-core products; BF16 for the image DiT, Q4_K for video) | native offload | no |
 | `TS_H3_CUBLAS_MATMUL`, `TS_H3_CUBLAS_MIN_ROWS` | native offload | no |
 | `TS_H3_CUDNN_ATTENTION`, `TS_H3_CUDNN_ATTENTION_VERBOSE`, `TS_H3_NO_FLASH`, `TS_H3_FLASH_ATTENTION`, `TS_H3_CUDA_BATCHED_ATTENTION` | native attention | no |
@@ -432,6 +432,19 @@ class, and the decision is visible in telemetry.
   (decision D15).
 * The server's `lock (_imageEditLock)` and the per-route `Task.Run` become `Submit` on the
   queue. Progress and previews (`OnStep`) and cancellation keep their observable behaviour.
+* (As built, D09.) The queue is the server's one image queue (process-wide, `_imageEditLock` as its
+  `ComputeLock`), not one per model; clips keep their own driver, one at a time under the video lock.
+  What a picture and a clip share is `TensorSharp.Chat/MediaJobs.cs`: `MediaJobs` counts a job from
+  acceptance until its worker leaves the model (`IsGeneratingMedia`, the media gauge), and each job's
+  model work runs in a `MediaJobTurn`, entered once its driver lets it run. The turn refuses a job whose
+  model was switched while it waited, or is being unloaded (`ModelBase.TryEnterUse`, `IsRetiring`), and
+  otherwise holds a use of the model and its `GpuComputeLock` until the job leaves it, so an unload
+  (`ModelLifecycleService`: retire, wait for uses, dispose under the GPU lock) waits for a running
+  picture exactly as for a clip, and a picture queued behind it is refused (503 on the image routes,
+  the video routes' `InvalidOperationException` messages for clips). Its cancellation is the job's (the
+  queue job's token for a picture, linked to the request's; the request's for a clip), handed to the
+  model through `QwenImageParams.CancellationToken` / `VideoGenerationParams.CancellationToken`, and
+  its `Checkpoint` (the queue job's for a picture) is what the step callbacks call.
 
 ### 3.6 Multi-GPU: tensor parallelism
 
@@ -480,7 +493,11 @@ Elsewhere the region's ops run (shrink, expand and an add per slot).
 ### 3.8 Cancellation, progress and previews
 
 The `CancellationToken` is checked between phases, between steps and between VAE tile rows. A
-cancelled job releases its activations and leaves weights resident. Progress is
+cancelled job releases its activations and leaves weights resident. (As built, D09: Qwen-Image-2.1 and
+MiniMax-H3-Image take it from `QwenImageParams.CancellationToken` and MiniMax-H3 video from
+`VideoGenerationParams.CancellationToken`, as LTX 2.5 already did; before, they passed none, and a
+picture stopped only where a host's step callback threw. The CLI hands them a token its first Ctrl+C
+cancels, exit code 130.) Progress is
 `(phase, step, total, preview?)`. Previews decode the current x0 estimate (`x - sigma * v` for
 flow models) at a reduced size through `IVaeCodec.Preview`, with masked previews composited
 (Qwen's `PreviewCount` semantics). The server's SSE frames (`imageGenerate`/`imageEdit` with
@@ -513,10 +530,14 @@ Runtime pieces added for it, all family-neutral: `SamplingRecipe` dynamic-shift 
 sigmas (`SigmasFor(steps, tokens)`), per-request noise (`IDiffusionFamily.Noise(request)`), `IDenoiser.FinishRequest`,
 canvas-aware reference policies, `IResidentComponent.ReleaseAfterPhase`, `SharedDiffusion/PhiloxNoise` (also LTX-2.5's and
 MiniMax-H3's draws), `GraphFusion.PairRotary` (served by the managed executor), `GraphOp.Gelu` and `GraphOp.Pad` on the
-tensor executors, a recycling CPU allocator for the managed executor's step buffers, and per-program wide-token routes
-(`GraphWideTokenRoutes` → `TSGgml_GraphWideTokenRoutes`): the CUDA offload's choices that were the native graph's (Q4_K and
-Q6_K products on cuBLAS from 256 rows, strided-Q cuDNN attention, BF16 products on float weights) are a program's
-declaration, not a family check in native code. ggml stays unpatched.
+tensor executors, a recycling CPU allocator for the managed executor's step buffers, and per-program wide-token tuning: the
+CUDA offload's choices that were the native graph's (Q4_K and Q6_K products on cuBLAS from 256 rows, strided-Q cuDNN
+attention, BF16 products on float weights) are neither a family check in native code nor part of the IR. A program names
+its family's measured tuning as a key only (`GraphWideTokenProfile`, part of its signature); the GGML backend owns what the
+key means (`GgmlWideTokenLowering`, which the family registers its `GgmlWideTokenRoutes` with when the profile is made,
+`QwenImage21Tuning`) and hands the routes to the native graph (`TSGgml_GraphWideTokenRoutes`) at compile. A profile lowers
+one way for the life of the process, so programs that share a signature lower alike. Programs without a profile (MiniMax-H3,
+MiniMax-H3-Image, LTX-2.5) are marked wide alone and take the offload's defaults. ggml stays unpatched.
 
 Evidence (Linux x64, 4-core Xeon, ggml `d9fe7bff` unchanged): on ggml_cpu the programs give the retired native forward's
 bytes on synthetic fixtures (with and without LoRA, through extract and cached steps) and on the real Q4_K_M transformer;
@@ -619,6 +640,91 @@ device memory is 0.3-0.5 GB lower, while the pool caches 0.3-0.4 GB more freed b
 allocation would fail). Three changes made that so: the first step's uploads at first product, parallel host draws, and
 the Ingredients update added in place (without them the runtime ran up to 1.8% slower and an Ingredients pass held 2.4 GB
 more). The model card has the tables. Not validated on Metal or MLX hardware, nor with the gated adapter itself.
+
+### 3.13 Load options and configuration scope (D04, as built)
+
+What a diffusion model is loaded with besides its weights and placement is one immutable snapshot,
+`DiffusionLoadOptions` (`TensorSharp.Models/DiffusionLoadOptions.cs`), with the scope and effective time D04 gives the
+LLM side's placement (`docs/design/runtime-architecture-round1.md` section 4):
+
+* **Created** by a host from its input channels, once: each flag, else its environment variable, else the default. The
+  CLI builds it from `DiffusionLoadOptions.FromEnvironment()` and its flags (`--qwen-image-*`, `--qwen-image-variant`,
+  `--video-*`, `--audio-vae`, `--lora*`); the server resolves it in `ServerOptionsBuilder.ResolveDiffusionLoadOptions`
+  (the same flags plus `--width`/`--height`, with the LoRA preflight) and sets `ModelService.Diffusion`.
+* **Carried** like the placement: `ModelBase.Create(path, backend, placement, tpGroup, draft, diffusion)` (and the
+  `BackendSession` overload) puts it on `ModelCreateContext.Diffusion`; each family's factory passes it to its constructor
+  (`options`), which keeps it as `ModelBase.DiffusionOptions`. `ModelLifecycleService` takes the host's options (or the
+  environment, once, as a load begins) and its post-load warnings about skipped plug-ins and a stray checkpoint
+  declaration read the same snapshot. The CLI's interactive reload passes the session's.
+* **Read** only from the snapshot afterwards. A direct constructor call or the compatibility `ModelBase.Create(path,
+  backend, int tp, ...)` overload passes none; the model then reads the environment once, as it is constructed. Changing a
+  variable after a load changes the next load only.
+
+| Setting (variable, flag) | Field | Read by | Effective |
+|---|---|---|---|
+| `TS_QWEN_IMAGE_VAE`, `TS_QWEN_IMAGE_TE`, `TS_QWEN_IMAGE_MMPROJ` (`--qwen-image-vae/-vl/-mmproj`) | `QwenImageVae`, `QwenImageTextEncoder`, `QwenImageMmproj` | Qwen-Image-2.1 constructor | load |
+| `TS_QWEN_IMAGE_VARIANT` (`--qwen-image-variant`) | `QwenImageVariant` | Qwen-Image-2.1 constructor (`QwenImage21Turbo.Resolve`); the server's stray-declaration warning | load |
+| `TS_QWEN_IMAGE_LORA` (retired, refused by name) | `RetiredQwenImageLora` | Qwen-Image-2.1 constructor | load |
+| `TS_LORAS` (`--lora`, `--lora-scale`, `--lora-config`) | `Loras` (an unreadable list is kept as its error and refused by a family that takes plug-ins, `ReadLoras`) | Qwen-Image-2.1, MiniMax-H3, MiniMax-H3-Image constructors; the server's skipped-plug-in warning | load (`SetLoras` still swaps at run time) |
+| `TS_VIDEO_TEXT_ENCODER`, `TS_VIDEO_VAE` (`--video-text-encoder`, `--video-vae`) | `VideoTextEncoder`, `VideoVae` | MiniMax-H3, MiniMax-H3-Image, LTX 2.5, Wan constructors | load |
+| `TS_VIDEO_AUDIO_VAE` (`--audio-vae`), `TS_VIDEO_UPSCALER` (`--video-upscaler`), `TS_VIDEO_DIFFUSION_VAE` (`--video-diffusion-vae`) | `VideoAudioVae`, `VideoUpscaler`, `VideoDiffusionVae` | MiniMax-H3 / LTX 2.5 constructors | load |
+| `TS_VIDEO_DIT2` (`--video-dit2`) | `VideoDit2` | Wan constructor | load |
+| `TS_VIDEO_TOKENIZER` | `VideoTokenizer` | MiniMax-H3(-Image) conditioners, each time they open the text encoder | load (was: each encoder open) |
+| `TS_LTX25_INGREDIENTS_LORA` | `Ltx25IngredientsLora` | LTX 2.5 constructor and `TryLoadIngredientsAdapterIfPresent` | load (was: also each reattach) |
+| `TS_QWEN_IMAGE_WIDTH`/`HEIGHT` (server `--width`/`--height`) | `DefaultImageWidth`/`Height`, parsed once into `QwenImage21Family.DefaultSize` | the family's canvas | load (was: every request) |
+| `TS_QWEN21_EDIT_NOISE` | `EditNoise` (checked per request, as before) | Qwen-Image-2.1 request | load (was: every request) |
+| `TS_QWEN_IMAGE_CPU_MEMORY_CHECK` | `CpuMemoryCheck` | Qwen-Image-2.1 request on `cpu` | load (was: every request) |
+
+`QwenImage21Canvas` takes the default size as an argument and reads no environment (`DefaultSize()` remains as the
+environment channel's parse, for tools and tests). The hosts no longer publish these values: the CLI publishes none of
+them, and the server's `ApplyQwenImageCompanionCliFlags` (which publishes exactly what the flags give) is kept only for
+integrations that still read the variables, as `ApplyTensorParallelCliFlags` is. TensorAgent still publishes the companion
+variables per catalog entry (`DiffusionCompanions.Publish`) and loads through a model service without explicit options,
+so its loads read them once each, as before.
+
+**Process scope.** `TS_DIFFUSION_PRODUCTS` is latched by the native products (`int8_use`, a function-local static read with
+`getenv` at the first wide product), so it is a `ProcessSettings` claim (`DiffusionProductsConfig.Claim/TryClaim`,
+setting `TS_DIFFUSION_PRODUCTS`): the CLI and the server claim their `--diffusion-products` value when they publish it
+(the variable is still published, through `NativeEnvironment`, because the native library reads it), and every Qwen-Image-2.1,
+MiniMax-H3 and MiniMax-H3-Image load on `ggml_cuda` claims the value the native library will run
+(`DiffusionProductsConfig.NativeChoice`: `int8`/`int8-all` spelled exactly in any case, else `bf16`) once the load has
+succeeded and before any of its products runs (`DiffusionProductsClaim.ForLoad`; a refused load claims nothing). The first value wins, as it always did; a later load that finds another value
+runs the first and prints the conflict with the first claimant's name instead of passing it off as its own choice.
+
+**Not a process setting.** `VaeReferenceMath.UseGpuConv` and `UseFusedGraph21` were process statics each Qwen-Image VAE
+overwrote from its backend when it was made, so a VAE on the pure-C# `cpu` backend and one on a GGML backend in one
+process (a second GGML backend type is refused, `cpu` is not) ran each other's choice. They are managed switches, not a
+native latch, so they became the VAE's own: `QwenImage21Vae` applies its `Switches` for the length of each encode and
+decode (`VaeReferenceMath.Use`, an async-local scope the work it starts inherits); outside one, the settable process
+defaults apply (the oracle tests and benchmarks set them).
+
+**Left as environment diagnostics** (read where they are used, not model-instance settings): `TS_H3_*` (dumps, stop
+layers, `TS_H3_TE_GROUP`, `TS_H3_TEXT_PREFAULT`, `TS_H3_CUDA_MAPPED_VAE_WEIGHTS`), `TS_VRAM_HEADROOM_MB`,
+`TS_VIDEO_READAHEAD`/`_WORKERS`, `TS_WAN_VAE_TILE`, `TS_WAN_VAE_GEMM_MAX_MB`, `TS_WAN_HEARTBEAT_S`, `TS_WAN_DEBUG_DUMP`,
+`TS_WAN_DIRECT_TIMING`, `TS_WAN_METAL_TENSOR_API`, `TS_ACESTEP_CODES`, `TS_ACESTEP_DUMP`, the managed CPU GEMM's
+`TS_CPU_GEMM_KC`/`_NT`/`_THREADS` (read once into statics) and `MLX_ENABLE_TF32` (a process claim already,
+`Ltx25Architecture`).
+
+**Behaviour.** A single load with the same inputs picks the same files, canvas and noise. What changed: a variable changed
+after a load (`TS_QWEN_IMAGE_WIDTH`, `TS_QWEN21_EDIT_NOISE`, `TS_QWEN_IMAGE_CPU_MEMORY_CHECK`, `TS_VIDEO_TOKENIZER`,
+`TS_LTX25_INGREDIENTS_LORA`) no longer reaches the loaded model; an off-grid or half-set default size is warned about when
+the model loads instead of at its first request; a conflicting products value is reported. On the server, whose options
+are resolved once at startup, a variable changed while it runs no longer reaches a later model switch (as for the
+placement); a host that loads without explicit options (TensorAgent) reads the environment at each load, as before.
+
+**Validation** (cloud container, 4 cores, ggml `v1.1.1` `bb877c0` unchanged, ggml-cpu only): `DiffusionConfigurationScopeTests`
+(12 tests: the snapshot read once and every variable a field, an unreadable plug-in list refused only by a family that
+takes plug-ins, MiniMax-H3's companions and plug-ins fixed at load with the next load taking the change, explicit options
+winning through `ModelBase.Create` and through the server's model service, the server's flags resolved first and not
+written back, Qwen-Image's declaration and named companion from its options, its canvas and edit noise from its
+snapshot, Wan's companions from its options, the LTX reattach not reading the environment, the products claim and its
+conflict, the VAE switch scope). The QwenImage, MiniMaxH3, Ltx25, Wan, Diffusion, ConfigurationScope, ServerOptions, Cli,
+ModelService, Lifecycle, Lora, Canvas and Products filter: 3702 tests at `817a02d` (3470 passed, 0 failed, 232 skipped),
+3714 after (3482 passed, 0 failed, 232 skipped: the 12 new). The whole `InferenceWeb.Tests` suite after: 15602 (14137
+passed, 0 failed, 1465 skipped; not run at the base). `TensorAgent.Tests`: 1840 before and after (1668 passed, 0 failed,
+172 skipped; its three source-text guards now read the variable names from `DiffusionLoadOptions`). Skipped tests (CUDA,
+Metal, MLX, real weights) are not counted as passing: the `ggml_cuda` products claim, the GGML-GPU VAE switches and every
+real-checkpoint load were compiled and covered by the synthetic fixtures only, not run on a GPU.
 
 ---
 

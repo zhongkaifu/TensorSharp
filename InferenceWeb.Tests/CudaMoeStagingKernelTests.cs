@@ -142,6 +142,76 @@ public sealed unsafe class CudaMoeStagingKernelTests
         }
     }
 
+    /// <summary>The route-tail skip decides each route alone (ts_graph_tail_dropped): a route at the rank or lower to an expert
+    /// the device tier does not hold is left out, staged or not, so a row's device routes and published routes are the same
+    /// whatever the row beside it routes. Row 0 routes mapped expert 3 at ranks 0 and 2 (3 staged: its rank-2 route is still
+    /// left out) and 9 at rank 3; the second selection's row 1 routes 9 above the tail, which kept row 0's route to 9 when the
+    /// skip was decided per expert across the rows.</summary>
+    [CudaFact]
+    public void TheRouteTailSkipDecidesEachRouteAlone()
+    {
+        const int tailRank = 2, capacity = 1;
+        using var allocator = new CudaAllocator();
+        allocator.Context.MakeCurrent();
+        Assert.True(CudaGraphKernels.TryCreate(out CudaGraphKernels kernels, out string reason), reason);
+        using (kernels)
+        using (var box = new CudaHostExpertMailbox(Rows, Hidden, PerRow))
+        {
+            var onDevice = new byte[Experts];
+            onDevice[1] = onDevice[5] = 1;
+            foreach (int e in new[] { 3, 7, 9, 12 }) onDevice[e] = 2;
+            IntPtr P(Tensor t) => ((CudaStorage)t.Storage).DevicePtrAtElement(t.StorageOffset);
+            (int[] DevSel, int[] Ids, int Miss, int[] Staged) Split(int[] sel)
+            {
+                using Tensor gate = Tensor.FromArray(allocator, new int[2 * Experts]), up = Tensor.FromArray(allocator, new int[2 * Experts]);
+                using Tensor down = Tensor.FromArray(allocator, new int[2 * Experts]);
+                using var mask = new Tensor(allocator, DType.UInt8, Experts);
+                using var selT = Tensor.FromArray(allocator, sel);
+                using var x = Tensor.FromArray(allocator, Enumerable.Range(0, Rows * Hidden).Select(i => (float)i).ToArray());
+                using var w = Tensor.FromArray(allocator, Enumerable.Repeat(0.25f, Rows * PerRow).ToArray());
+                using var devSel = new Tensor(allocator, DType.Int32, Rows * PerRow);
+                using var plan = Tensor.FromArray(allocator, new int[32]);
+                using var missDev = Tensor.FromArray(allocator, new int[1]);
+                using var slots = new Tensor(allocator, DType.UInt8, capacity * 2048L);
+                foreach (Tensor t in new[] { gate, up, down, mask, selT, x, w, devSel, plan, missDev, slots })
+                    ((CudaStorage)t.Storage).EnsureDeviceCurrent();
+                fixed (byte* m = onDevice)
+                    Assert.Equal(0, CudaDriverApi.cuMemcpyHtoD(P(mask), (IntPtr)m, new UIntPtr(Experts)));
+                var staging = new CudaGraphKernels.MoeStaging
+                {
+                    Capacity = capacity, Gate = P(gate), Up = P(up), Down = P(down), SrcGate = P(gate), SrcUp = P(up), SrcDown = P(down),
+                    Slots = P(slots), Stride = 2048, OffUp = 256, OffDown = 768, BytesGate = MatrixBytes[0], BytesUp = MatrixBytes[1],
+                    BytesDown = MatrixBytes[2], List = P(plan), Count = P(plan) + 16 * sizeof(int),
+                };
+                kernels.LaunchMoeRouteSplit(P(x), P(selT), P(w), P(mask), Hidden, Rows, PerRow, 3, tailRank, P(devSel), IntPtr.Zero, box,
+                    P(missDev), allocator.Stream.Handle, staging);
+                allocator.Stream.Synchronize();
+                foreach (Tensor t in new[] { devSel, plan, missDev }) ((CudaStorage)t.Storage).MarkDeviceModified();
+                int[] planInts = plan.GetElementsAsInt(32);
+                return (devSel.GetElementsAsInt(sel.Length), Enumerable.Range(0, sel.Length).Select(i => box.Ids[i]).ToArray(),
+                    missDev.GetElementsAsInt(1)[0], planInts.Take(planInts[16]).ToArray());
+            }
+
+            var a = Split(new[] { 3, 7, 3, 9, 1, 7, 12, 5 });
+            var b = Split(new[] { 3, 7, 3, 9, 9, 7, 12, 5 });
+            // Row 0: 3 staged (rank 0 on the device, its rank-2 route left out), 7 the host's, 9 at rank 3 left out.
+            int[] rowDevSel = { 3, -1, -1, -1 }, rowIds = { -5, 7, -5, -11 };
+            Assert.Equal(new[] { 3 }, a.Staged);
+            Assert.Equal(new[] { 3 }, b.Staged);
+            Assert.Equal(1, a.Miss);
+            Assert.Equal(1, b.Miss);
+            Assert.Equal(rowDevSel, a.DevSel.Take(PerRow));
+            Assert.Equal(rowDevSel, b.DevSel.Take(PerRow));
+            Assert.Equal(rowIds, a.Ids.Take(PerRow));
+            Assert.Equal(rowIds, b.Ids.Take(PerRow));
+            // Row 1: device experts 1 and 5 on the device, 12's tail route left out; in b, 9 at rank 0 the host's.
+            Assert.Equal(new[] { 1, -1, -1, 5 }, a.DevSel.Skip(PerRow));
+            Assert.Equal(new[] { -3, 7, -14, -7 }, a.Ids.Skip(PerRow));
+            Assert.Equal(new[] { -1, -1, -1, 5 }, b.DevSel.Skip(PerRow));
+            Assert.Equal(new[] { 9, 7, -14, -7 }, b.Ids.Skip(PerRow));
+        }
+    }
+
     private static long[] Words(Tensor table)
     {
         int[] ints = table.GetElementsAsInt((int)table.ElementCount());

@@ -643,9 +643,11 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
 
     /// <summary>A host-only table copied into process memory (on Linux, where the process can hold it beside 6 GB more:
     /// Flash Next's PLE n-gram table) holds the mapping's bytes, owned and no longer file-backed, at the address readers
-    /// switch to.</summary>
-    [Fact]
-    public void HostOnlyTableCopiedIntoProcessMemoryKeepsItsBytes()
+    /// switch to: read from the model file (the load's path) or, given no file, copied through the mapping.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HostOnlyTableCopiedIntoProcessMemoryKeepsItsBytes(bool readFile)
     {
         using var file = new GgufFile(Fixture(false));
         var info = file.Tensors["per_layer_token_embd.weight"];
@@ -655,7 +657,7 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         Assert.True(table.IsFileBacked);
         var before = new byte[bytes];
         System.Runtime.InteropServices.Marshal.Copy(pointer, before, 0, (int)bytes);
-        StandardDecoderModel.CopyTableToProcessMemory(table, System.Threading.CancellationToken.None);
+        StandardDecoderModel.CopyTableToProcessMemory(table, System.Threading.CancellationToken.None, readFile ? file : null);
         Assert.False(table.IsFileBacked);
         Assert.NotEqual(pointer, table.Data);
         var after = new byte[bytes];

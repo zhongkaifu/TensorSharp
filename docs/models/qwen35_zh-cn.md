@@ -272,7 +272,7 @@ NeoX 风格旋转嵌入，作用于每个头的前 `rope.dimension_count` 个通
 #### 图片之后的位置：M-RoPE 偏移（delta）
 
 合并网格为 H x W 的图片占用 KV cache 的 H*W 行，却只占 max(H, W) 个旋转位置。注入器按 HF 与
-SGLang `get_rope_index` 的方式排布提示（`ModelMultimodalInjector.LayoutQwenVLPrompt`）：区间内
+SGLang `get_rope_index` 的方式排布提示（`QwenVLMultimodalPrompt.LayoutQwenVLPrompt`）：区间内
 token 位于 `(base, base + h, base + w)`，其后的文本从 `base + max(H, W)` 继续。位置表之外的每个
 token 都位于
 

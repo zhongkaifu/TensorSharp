@@ -228,7 +228,8 @@ When you add a new model:
    to extend: `ModelBase.Create()` resolves through `ModelArchitectureRegistry`.
 6. If the model is multimodal, implement the capability interfaces on it:
    `IVisionCapableModel` (load the tower, receive an embedding span) and
-   `IMultimodalPromptExpander` (expand your own placeholders), plus
+   `IMultimodalPromptExpander` (expand your own placeholders, through the
+   injector's `IMultimodalPromptContext`), plus
    `IAudioCapableModel` / `IAudioEncoderLoader` / `IMRoPEPositionSink` as
    applicable. `ModelMultimodalInjector` owns all the generic bookkeeping and
    names no model types, so nothing there needs editing.

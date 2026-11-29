@@ -31,19 +31,50 @@ namespace TensorSharp.Server
         /// <c>--tp</c>), as the CLI passes its <c>--layer-split</c>: the GPU count refused a node of one two-GPU stage
         /// ("the layer-split degree must match the local device group").</remarks>
         public ModelLifecycleService(ILogger logger)
-            : this(logger, static (path, backend, tpGroup, draftPath) =>
-                ModelBase.Create(path, backend, tpDegree: tpGroup is ILayerSplitGroup ? 1 : tpGroup?.Degree ?? 1,
-                    tpGroup: tpGroup, draftModelPath: draftPath,
-                    layerSplitDegree: tpGroup is ILayerSplitGroup layers ? layers.LocalStages : 1))
+            : this(logger, null)
         {
         }
 
         /// <summary>Test seam: <paramref name="createModel"/> stands in for
-        /// <see cref="ModelBase.Create(string, BackendType, int, ITensorParallelGroup, string, int)"/>.</summary>
+        /// <see cref="ModelBase.Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>.</summary>
         internal ModelLifecycleService(ILogger logger, Func<string, BackendType, ITensorParallelGroup, string, ModelBase> createModel)
         {
             _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
-            _createModel = createModel;
+            _createModel = createModel ?? CreateWithPlacement;
+        }
+
+        /// <summary>
+        /// The model placement the host resolved from its flags and environment (D04: model-instance scope), handed to every
+        /// load; null reads the environment's placement at each load (a host that resolved none). The distributed checks
+        /// read it too, instead of the environment the host used to write its flags into.
+        /// </summary>
+        public ModelPlacementOptions Placement { get; set; }
+
+        private ModelPlacementOptions ResolvedPlacement => Placement ?? ModelPlacementOptions.FromEnvironment();
+
+        /// <summary>
+        /// The diffusion load options the host resolved from its flags and environment (D04: model-instance scope), handed to
+        /// every load, where a diffusion model keeps them as its snapshot; null reads the environment once at each load. The
+        /// load's warnings about plug-ins and a checkpoint declaration the model does not take read the same options.
+        /// </summary>
+        public TensorSharp.Models.DiffusionLoadOptions Diffusion { get; set; }
+
+        /// <summary>The options the load in progress was given (<see cref="Diffusion"/>, or the environment read once as it began).</summary>
+        private TensorSharp.Models.DiffusionLoadOptions _loadDiffusion;
+
+        /// <remarks>A node of a multi-node layer split runs its group's local stages (its GPUs over its stages' <c>--tp</c>),
+        /// as the CLI passes its <c>--layer-split</c>.</remarks>
+        private ModelBase CreateWithPlacement(string path, BackendType backend, ITensorParallelGroup tpGroup, string draftPath)
+        {
+            ModelPlacementOptions placement = ResolvedPlacement;
+            if (tpGroup != null)
+                placement = placement with
+                {
+                    TpDegree = tpGroup is ILayerSplitGroup ? 1 : tpGroup.Degree,
+                    LayerSplitDegree = tpGroup is ILayerSplitGroup layers ? layers.LocalStages : 1,
+                };
+            return ModelBase.Create(path, backend, placement, tpGroup, draftPath,
+                _loadDiffusion ?? Diffusion ?? TensorSharp.Models.DiffusionLoadOptions.FromEnvironment());
         }
 
         public bool IsLoaded => _model != null;
@@ -173,9 +204,7 @@ namespace TensorSharp.Server
         /// weights, so it must be refused before disposing the serving model.</summary>
         internal bool ShouldLoadDistributedModel(string modelPath, string mmProjPath, string backendStr, bool startupLoad)
         {
-            bool distributed = TensorParallelGroupFactory != null &&
-                (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TENSORSHARP_TP_NODE_ID")) ||
-                 !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TENSORSHARP_TP_PEERS")));
+            bool distributed = TensorParallelGroupFactory != null && ResolvedPlacement.NamesDistributedGroup;
             if (!distributed) return true;
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             bool SamePath(string left, string right) => string.IsNullOrEmpty(left) || string.IsNullOrEmpty(right)
@@ -375,13 +404,12 @@ namespace TensorSharp.Server
         /// unavailable backend or a load creates its GPU group and connects to peers.</summary>
         internal void ValidateDistributedModelSupport(string modelPath, string backendStr)
         {
-            if (TensorParallelGroupFactory == null ||
-                string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TENSORSHARP_TP_NODE_ID")) ||
-                string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TENSORSHARP_TP_PEERS")))
+            ModelPlacementOptions placement = ResolvedPlacement;
+            if (TensorParallelGroupFactory == null || !placement.IsDistributed)
                 return;
 
             // Across nodes an explicit --layer-split selects the node pipeline (each node's stages may be --tp groups).
-            bool layerSelected = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TENSORSHARP_LAYER_SPLIT_DEGREE"));
+            bool layerSelected = placement.LayerSplitRequested;
             BackendType backend = ResolveBackend(backendStr);
             if (layerSelected) ModelBase.ValidateDistributedLayerSplit(modelPath, backend);
             else ModelBase.ValidateDistributedTensorParallelism(modelPath, backend);
@@ -408,6 +436,8 @@ namespace TensorSharp.Server
                 // afterwards like Gemma 4's draft head: their weights have to be
                 // counted by the layer split and uploaded with the trunk.
                 string blockDraftPath = SpeculativeDraftHeadLoader.ConfiguredDraftHeadPath();
+                // The load's diffusion options, taken once: the model keeps them, and the warnings below read them.
+                _loadDiffusion = Diffusion ?? TensorSharp.Models.DiffusionLoadOptions.FromEnvironment();
                 _model = _createModel(modelPath, _backend, tpGroup, blockDraftPath);
                 ApplyChatTemplateOverride(modelPath);
 
@@ -454,13 +484,14 @@ namespace TensorSharp.Server
 
                 // --lora plug-ins (TS_LORAS) apply to the models that take them, each model only
                 // its own family's (Qwen-Image-2.1, MiniMax-H3), and it loads without the rest;
-                // say so instead of letting the adapter vanish silently.
-                WarnAboutSkippedLoras(TensorSharp.Runtime.LoraCliFlags.FromJson(Environment.GetEnvironmentVariable(
-                    TensorSharp.Runtime.LoraCliFlags.EnvironmentVariable)));
+                // say so instead of letting the adapter vanish silently. The list is the load's
+                // options' (what the model was given), not the environment as it is now.
+                TensorSharp.Models.DiffusionLoadOptions loaded = _model.DiffusionOptions ?? _loadDiffusion;
+                WarnAboutSkippedLoras(loaded.ReadLoras());
                 // So does the checkpoint declaration (--qwen-image-variant), which the CLI refuses
                 // for another model outright.
                 if (_model is not TensorSharp.Models.QwenImage21.QwenImage21DiffusionModel &&
-                    Environment.GetEnvironmentVariable(TensorSharp.Runtime.QwenImageVariantFlag.EnvironmentVariable) is { } variant &&
+                    loaded.QwenImageVariant is { } variant &&
                     !string.IsNullOrWhiteSpace(variant))
                 {
                     _logger.LogWarning(

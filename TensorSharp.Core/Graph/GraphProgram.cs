@@ -10,100 +10,39 @@ using System.Collections.Generic;
 namespace TensorSharp.Graph
 {
     /// <summary>
-    /// The operations of a backend-neutral graph program. Each backend's executor plugin lowers
-    /// them (see <see cref="IGraphExecutor"/>); the parameters follow ggml's semantics, which the
-    /// models were written against (extents innermost first, byte strides, NeoX / multi-axis
-    /// rotary modes).
+    /// The tuning a family measured for its <see cref="GraphProgram.WideTokenProducts"/> programs, by name and nothing else:
+    /// no row thresholds, weight formats, libraries or kernels (D07). The IR states what a program computes; how a backend
+    /// serves it at that width is the backend's lowering policy, which maps the profile to the backend's own routes where
+    /// the family registered them with it (the GGML backend's <c>GgmlWideTokenLowering</c>). A backend with no policy for
+    /// the profile, and a program without one, take the backend's defaults.
     /// </summary>
-    public enum GraphOp
+    public sealed record GraphWideTokenProfile
     {
-        GetRows = 1, Add = 2, Sub = 3, Mul = 4, Div = 5, Scale = 6, ScaleBias = 7,
-        RmsNorm = 8, Norm = 9, L2Norm = 10, GroupNorm = 11, MulMat = 12, MulMatId = 13,
-        Silu = 14, Gelu = 15, GeluQuick = 16, Sigmoid = 17, Softplus = 18, Exp = 19, Neg = 20,
-        Tanh = 21, Relu = 22, Sqr = 23, Sqrt = 24, SwigluSplit = 25, GegluSplit = 26,
-        Reshape = 27, View = 28, Permute = 29, Transpose = 30, Cont = 31, Cast = 32, Cpy = 33,
-        SetRows = 34, RopeExt = 35, FlashAttnExt = 36, SoftMaxExt = 37, Argsort = 38, TopK = 39,
-        SumRows = 40, SsmConv = 41, GatedDeltaNet = 42, Concat = 43, Clamp = 44, Repeat = 45,
-        Pad = 46, Mean = 47, AddId = 48, Argmax = 49, KvWindow = 50, Swiglu = 51, Geglu = 52, RopeMulti = 53,
-        /// <summary>Routed SwiGLU experts whose weights stay in host memory: srcs x [n, rows], ids (I32 [k, rows]),
-        /// route weights ([k, rows]), then the stacked gate, up and down experts, and optionally the next offloaded
-        /// layer's router and gate stack (a hint: an executor may read that layer's predicted experts ahead); Ip: the
-        /// layer, the activation (0 SwiGLU, 1 GPT-OSS's clamped SwiGLU at Fp alpha and limit, 2 GeGLU, 3 relu(up)^2), a fused
-        /// gate|up stack, per-route up scales (srcs[6]), the experts' biases (Ip[4] = 1: srcs[6..8] the gate, up and down
-        /// stacks' F32 [n_ff, E], [n_ff, E], [n, E]). Result
-        /// [n, rows] = sum over k of w * down(silu(gate x) * up x) for each row's experts. An executor with
-        /// <see cref="GraphCapabilities.HostExperts"/> pauses the program there (an accelerator tier registered
-        /// for the gate stack runs the routes it holds); the others do not take it.</summary>
-        MoeHostExperts = 54,
-        /// <summary>A lightning indexer's scores (ggml_lightning_indexer): srcs q [d, heads, rows], keys [d, 1, n],
-        /// the heads' weights [heads, rows] and a mask [n, rows] (F16). Result [n, rows] = sum over heads of
-        /// weight * relu(q_head . key) plus the mask.</summary>
-        LightningIndexer = 55,
-        /// <summary>A top-k selection's attention mask (ggml_top_k_mask): srcs mask [n_kv, rows], picks [n_top, rows]
-        /// (I32), then, where Ip[0..2] are set, each pick's score [n_pick, rows] (a pick lives while its score is
-        /// above -inf), the cells of each pick [n_cells, n_pick] (I32; else a pick is a cell) and cells every row keeps
-        /// [n_extra, rows] (I32). Result [n_kv, rows]: the mask's value at a kept cell, -inf elsewhere; cells out of
-        /// range are skipped.</summary>
-        TopKMask = 56,
-        /// <summary>This rank's partial [n, rows] summed over its tensor-parallel group (every rank gets the total): srcs the
-        /// partial, which no other node reads. The ranks' programs run in lockstep (see <see cref="IGraphCollective"/>), so
-        /// every rank reaches its reduce before any rank reads the total.</summary>
-        AllReduce = 57,
-        /// <summary>A 2-D convolution with zero padding (ggml_conv_2d): srcs the kernel [KW, KH, IC, OC] (F32 or F16) and x
-        /// [W, H, IC, N] (F32). Ip: stride0, stride1, padding0, padding1, dilation0, dilation1 (axis 0 is the width). Result
-        /// [OW, OH, OC, N] (F32), OW = (W + 2 p0 - d0 (KW - 1) - 1) / s0 + 1 (OH alike). With an F16 kernel x is read at F16
-        /// (ggml's im2col columns for it), with an F32 kernel at F32.</summary>
-        Conv2d = 58,
-        /// <summary>Reflect padding along ne0 (ggml_pad_reflect_1d): srcs x (F32, contiguous). Ip: p0 (before), p1 (after),
-        /// each less than ne0. Result [p0 + ne0 + p1, ne1, ne2, ne3]: column p0 + i is x's column i, column p0 - j (1 &lt;= j &lt;=
-        /// p0) is x's column j and column p0 + ne0 - 1 + j (1 &lt;= j &lt;= p1) is x's column ne0 - 1 - j (the edge not
-        /// repeated). Padding of two axes is two passes, the second over a transpose.</summary>
-        PadReflect1d = 59,
-        /// <summary>A depthwise 2-D convolution over rows of channels (ggml_conv_2d_dw_direct's arithmetic, in the layout the
-        /// IR's token rows already have): srcs x [C, W, H, N] (channels innermost) and the kernel [KW, KH, 1, C] (ggml's
-        /// depthwise kernel layout, F32). Ip: stride0, stride1, pad0, pad1, dilation0, dilation1 (index 0 along W, 1 along H;
-        /// zero padding on both sides). Result [C, OW, OH, N] with OW = (W + 2 pad0 - dilation0 (KW - 1) - 1) / stride0 + 1
-        /// (OH likewise): output (c, ow, oh, n) is the sum over the kernel taps, ky outer and kx inner, of
-        /// kernel[kx, ky, 0, c] * x[c, ow stride0 + kx dilation0 - pad0, oh stride1 + ky dilation1 - pad1, n], taps that fall
-        /// outside x contributing nothing.</summary>
-        DepthwiseConv2d = 70,
-        /// <summary>GELU in its exact form, 0.5 x (1 + erf(x / sqrt 2)) (ggml_gelu_erf; <see cref="Gelu"/> is ggml_gelu's tanh
-        /// approximation). Executors without an erf kernel evaluate erf with Abramowitz and Stegun's 7.1.26 (|error| below
-        /// 1.5e-7), as ggml-metal does.</summary>
-        GeluErf = 71,
-        /// <summary>The natural logarithm (ggml_log).</summary>
-        Log = 72,
-        /// <summary>The running sum along ne0 (ggml_cumsum): y[i] = x[0] + ... + x[i] in each row.</summary>
-        CumSum = 73,
-        /// <summary>
-        /// Mamba-2's selective scan (ggml_ssm_scan with a scalar decay per head): srcs the states s [d_state, head_dim, n_head,
-        /// n_seqs], x [head_dim, n_head, n_t, n_seqs], dt [n_head, n_t, n_seqs] (before its softplus), A [1, n_head], B and C
-        /// [d_state, n_group, n_t, n_seqs] (head h reads group h / (n_head / n_group)) and ids (I32 [n_seqs]: the state slot
-        /// each sequence starts from). Ip[0]: K, the states kept (1 or more). Per head and token: dt' = softplus(dt),
-        /// state = state * exp(dt' A) + B (x dt'), y = state . C. Result, F32 and one-dimensional: y [head_dim, n_head, n_t,
-        /// n_seqs], then K state slots [d_state, head_dim, n_head, n_seqs] each: slot 0 the state after the last token, slot j
-        /// the state j tokens before it (a slot older than the tokens is left as it was). The D skip and the gate are the
-        /// family's ops.
-        /// </summary>
-        SsmScan = 74,
-        /// <summary>
-        /// GPT-OSS's clamped SwiGLU (ggml_swiglu_oai): srcs gate and up, of one shape. Fp: alpha, limit. With
-        /// g = min(gate, limit) and u = clamp(up, -limit, limit), the result is g * sigmoid(alpha * g) * (u + 1).
-        /// </summary>
-        SwigluOai = 75,
-    }
+        public GraphWideTokenProfile(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("A wide-token profile has a name.", nameof(name));
+            Name = name;
+            Key = StableKey(name);
+        }
 
-    /// <summary>
-    /// Which wide routes a <see cref="GraphProgram.WideTokenProducts"/> program takes on ggml_cuda (the DiT offload,
-    /// ggml_ops_dit_offload.cpp), as the family that emits it measured them. Without one a program takes MiniMax-H3's: Q4_K and
-    /// BF16 weights' products of at least TS_H3_CUBLAS_MIN_ROWS (1024) rows on cuBLAS BF16 and cuDNN for attentions whose
-    /// queries are contiguous.
-    /// </summary>
-    /// <param name="MinRows">A product takes the cuBLAS BF16 route from this many rows.</param>
-    /// <param name="Q6K">Q6_K weights take it as well as Q4_K.</param>
-    /// <param name="StridedAttention">cuDNN's attention also takes queries that are a strided view (a permutation of [D, H, S]).</param>
-    /// <param name="FloatWeightsOnGgml">BF16 weights keep ggml's own products.</param>
-    public sealed record GraphWideTokenRoutes(long MinRows, bool Q6K, bool StridedAttention, bool FloatWeightsOnGgml);
+        /// <summary>The profile's name, as the family and a backend's policy know it.</summary>
+        public string Name { get; }
+
+        /// <summary>The profile's part of a program's signature: FNV-1a over the name's UTF-16 code units, the same in every
+        /// process and run (unlike <see cref="string.GetHashCode()"/>), so a signature stays deterministic.</summary>
+        public long Key { get; }
+
+        private static long StableKey(string name)
+        {
+            ulong h = 14695981039346656037UL;
+            foreach (char c in name)
+            {
+                h ^= c;
+                h *= 1099511628211UL;
+            }
+            return unchecked((long)h);
+        }
+    }
 
     /// <summary>
     /// A tensor-parallel group's sum for the tensor executors, whose ranks' plans run in lockstep on one thread
@@ -559,8 +498,8 @@ namespace TensorSharp.Graph
         /// executor may run its weight products on wide-GEMM routes it keeps for that, serve regions it fuses only at that
         /// width, and drop a power-of-two scale pair around a product such a route takes, which keeps F32's exponent range
         /// (<see cref="GraphProgramBuilder.MarkWideTokenProducts"/>). The GGML executor's on ggml_cuda: cuBLAS BF16 or int8
-        /// products, cuDNN attention, and the diffusion-transformer regions as its fused nodes; elsewhere it changes
-        /// nothing.</summary>
+        /// products, cuDNN attention, and the diffusion-transformer regions as its fused nodes, on the routes its policy
+        /// gives the program's <see cref="WideTokenProfile"/> (or its defaults); elsewhere it changes nothing.</summary>
         public bool WideTokenProducts { get; }
         /// <summary>The program's NVFP4 products quantize their activation rows to 8 bits, prompt rows included (the model's
         /// <see cref="Nvfp4PromptActivations.Q8"/>; <see cref="GraphProgramBuilder.MarkQ8Nvfp4Activations"/>). The GGML
@@ -576,16 +515,17 @@ namespace TensorSharp.Graph
         /// moe_weighted_reduction) runs as one kernel at every width. A family opts in where it measured it.</summary>
         public bool BackendFusions { get; }
 
-        /// <summary>The routes a <see cref="WideTokenProducts"/> program's products and attentions take on ggml_cuda, where the
-        /// family that emits it says (null: MiniMax-H3's, the routes the offload was tuned on).</summary>
-        public GraphWideTokenRoutes? WideTokenRoutes { get; init; }
+        /// <summary>The tuning a <see cref="WideTokenProducts"/> program's family measured for it, as a backend-neutral key
+        /// (<see cref="GraphWideTokenProfile"/>; part of the signature), or null: each backend's defaults. What it means on a
+        /// backend is that backend's lowering policy, not the IR's.</summary>
+        public GraphWideTokenProfile? WideTokenProfile { get; init; }
     }
 
     /// <summary>
     /// Records a <see cref="GraphProgram"/>. In hash-only mode nothing is kept but the signature, so
     /// a caller can look up a compiled plan for a step before recording it.
     /// </summary>
-    public sealed class GraphProgramBuilder
+    public sealed class GraphProgramBuilder : IGraphOpEmitter
     {
         private readonly List<GraphNode>? _entries;
         private readonly List<long> _outputs = new();
@@ -610,19 +550,23 @@ namespace TensorSharp.Graph
             Mix(9);
         }
 
-        /// <summary><see cref="MarkWideTokenProducts"/> with the routes a family's products and attentions take
-        /// (<see cref="GraphProgram.WideTokenRoutes"/>), part of the signature.</summary>
-        public void MarkWideTokenProducts(GraphWideTokenRoutes routes)
+        /// <summary><see cref="MarkWideTokenProducts"/> with the family's measured tuning (<see cref="GraphProgram.WideTokenProfile"/>):
+        /// its key is part of the signature (also of a hash-only trace), so programs whose profiles a backend lowers differently
+        /// never share a cached plan.</summary>
+        public void MarkWideTokenProducts(GraphWideTokenProfile profile)
         {
-            ArgumentNullException.ThrowIfNull(routes);
+            ArgumentNullException.ThrowIfNull(profile);
             MarkWideTokenProducts();
-            if (_routes != null) throw new InvalidOperationException("A program's wide routes are marked once.");
-            _routes = routes;
-            Mix(routes.MinRows);
-            Mix((routes.Q6K ? 1 : 0) | (routes.StridedAttention ? 2 : 0) | (routes.FloatWeightsOnGgml ? 4 : 0));
+            if (_profile != null) throw new InvalidOperationException("A program's wide-token profile is marked once.");
+            _profile = profile;
+            Mix(12);
+            Mix(profile.Key);
         }
 
-        private GraphWideTokenRoutes? _routes;
+        private GraphWideTokenProfile? _profile;
+
+        /// <summary>The profile <see cref="MarkWideTokenProducts(GraphWideTokenProfile)"/> marked, or null.</summary>
+        public GraphWideTokenProfile? WideTokenProfile => _profile;
 
         /// <summary>Whether <see cref="MarkWideTokenProducts"/> was called.</summary>
         public bool WideTokenProducts => _wideTokenProducts;
@@ -709,8 +653,12 @@ namespace TensorSharp.Graph
 
         public int Op(GraphOp op, int a, int b) => Op(op, stackalloc[] { a, b });
 
+        /// <summary>Records <paramref name="op"/>. Its operand and parameter counts are checked against the graph schema
+        /// (<see cref="GraphOpSchema"/>) here, in recording and hash-only mode alike, so a malformed op is refused while the
+        /// program is built rather than when an executor reads past its arrays.</summary>
         public int Op(GraphOp op, ReadOnlySpan<int> srcs, ReadOnlySpan<long> ip = default, ReadOnlySpan<float> fp = default)
         {
+            if (GraphOpSchema.Check(op, srcs.Length, ip.Length, fp.Length) is { } malformed) throw new ArgumentException(malformed);
             foreach (int src in srcs)
                 if (src < 0 || src >= NodeCount) throw new ArgumentOutOfRangeException(nameof(srcs), $"{op}: source node {src} does not exist");
             Mix(2); Mix((int)op); Mix(srcs); Mix(ip); Mix(fp);
@@ -796,7 +744,7 @@ namespace TensorSharp.Graph
                 floatProducts: _floatProducts, wideTokenProducts: _wideTokenProducts, q8Nvfp4Activations: _q8Nvfp4Activations,
                 backendFusions: _backendFusions)
             {
-                WideTokenRoutes = _routes,
+                WideTokenProfile = _profile,
             };
         }
     }

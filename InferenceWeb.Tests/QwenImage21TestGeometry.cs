@@ -10,7 +10,9 @@ namespace InferenceWeb.Tests;
 /// <summary>
 /// Qwen-Image-2.1's geometry and sampling as a host's parameters reach them: each <see cref="QwenImageParams"/> becomes the
 /// model's own runtime request (<see cref="QwenImage21DiffusionModel.RequestOf"/>), resolved by the family's canvas
-/// (<see cref="QwenImage21Canvas"/>) and recipe, and the decoded image finished as the pipeline finishes it.
+/// (<see cref="QwenImage21Canvas"/>) and recipe, and the decoded image finished as the pipeline finishes it. The default size
+/// is the one a model loaded from the process environment takes (TS_QWEN_IMAGE_WIDTH/HEIGHT, read at each call here as a
+/// fresh load would read them).
 /// </summary>
 internal static class QwenImage21TestGeometry
 {
@@ -20,12 +22,12 @@ internal static class QwenImage21TestGeometry
         QwenImage21DiffusionModel.RequestOf("", p, reference == null ? Array.Empty<RgbImage>() : new[] { reference });
 
     internal static (int Width, int Height) ResolveDimensions(QwenImageParams p, RgbImage reference, BackendType? backend = null) =>
-        QwenImage21Canvas.ResolveDimensions(Request(p, reference), reference, backend);
+        QwenImage21Canvas.ResolveDimensions(Request(p, reference), reference, backend, QwenImage21Canvas.DefaultSize());
 
     internal static ((int Width, int Height) Sampling, (int Width, int Height) Output) ResolveGeometry(
         QwenImageParams p, RgbImage reference, EditMask mask, BackendType? backend = null)
     {
-        DiffusionCanvas canvas = QwenImage21Canvas.Resolve(Request(p, reference), reference, mask, backend);
+        DiffusionCanvas canvas = QwenImage21Canvas.Resolve(Request(p, reference), reference, mask, backend, QwenImage21Canvas.DefaultSize());
         return (canvas.Sampling, canvas.Output);
     }
 
@@ -33,7 +35,7 @@ internal static class QwenImage21TestGeometry
         QwenImage21Canvas.ReferenceDimensions(image, outputWidth, outputHeight);
 
     internal static bool UsesHostCpuAutomaticSize(QwenImageParams p, BackendType backend) =>
-        QwenImage21Canvas.UsesHostCpuAutomaticSize(Request(p, null), backend);
+        QwenImage21Canvas.UsesHostCpuAutomaticSize(Request(p, null), backend, QwenImage21Canvas.DefaultSize());
 
     private static readonly IDiffusionFamily Family = new QwenImage21Family(BackendType.GgmlCpu, QwenImageVariant.Base);
 

@@ -17,7 +17,7 @@ namespace TensorSharp.Models
     /// LFM3-Omni's media input on the shared runtime: the vision tower (<c>lfm3vl</c>) and the audio tower (<c>lfm3a</c>)
     /// load from the ONE Omni mmproj (the injector hands the same path to both loaders; the speech heads in that file are
     /// the speech output's), their rows enter the forward through <see cref="StandardDecoderModel.QueueMedia"/>, and the
-    /// injector lays the prompt out (<see cref="ModelMultimodalInjector.ProcessLfm3History"/>, llama.cpp's mtmd layout).
+    /// family's expansion lays the prompt out (<see cref="Lfm3MultimodalPrompt.ProcessLfm3History"/>, llama.cpp's mtmd layout).
     /// LFM3-1.7B, or Omni without its mmproj, has neither tower: an image, a video or an audio clip is refused with a
     /// message naming the projector, never answered without.
     /// <para>Encoding keeps the model's GPU lock only for device work: decoding a file, resizing frames and computing
@@ -115,9 +115,12 @@ namespace TensorSharp.Models
 
         public void SetAudioEmbeddings(Tensor embeddings, int insertPosition) => QueueMedia(embeddings, insertPosition);
 
+        /// <summary>The family's prompt expansion and its index of encoded videos (created on first use).</summary>
+        private Lfm3MultimodalPrompt _mediaPrompt;
+
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> inputTokens)
-            => injector.ProcessLfm3History(this, history, inputTokens);
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
+            => (_mediaPrompt ??= new Lfm3MultimodalPrompt()).ProcessLfm3History(context, this, history, inputTokens);
 
         private void DisposeMediaTowers()
         {

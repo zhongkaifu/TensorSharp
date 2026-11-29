@@ -15,7 +15,13 @@ using TensorSharp.Runtime;
 
 namespace TensorSharp.Models
 {
-    internal sealed partial class ModelMultimodalInjector
+    /// <summary>
+    /// LFM3 / LFM3-Omni's prompt expansion over the injector's shared machinery (<see cref="IMultimodalPromptContext"/>).
+    /// One per model (<see cref="Lfm3RuntimeModel"/>): besides the injector's caches it keeps an index of the videos it
+    /// encoded, which only says which cache entries make up a video and is rebuilt from a fresh encode whenever an entry
+    /// it names is gone.
+    /// </summary>
+    internal sealed class Lfm3MultimodalPrompt
     {
         /// <summary>
         /// Encoded LFM3 videos by identity. A video's rows are cache entries of their own - one per frame pair in the
@@ -43,7 +49,8 @@ namespace TensorSharp.Models
         /// its bytes, a frame pair by its video's bytes (or its frames') and its index, a soundtrack piece by its video and
         /// rows. Media without the tower it needs is refused here, the last line behind the request gates.
         /// </summary>
-        internal List<int> ProcessLfm3History(Lfm3RuntimeModel model, List<ChatMessage> history, List<int> inputTokens)
+        internal List<int> ProcessLfm3History(IMultimodalPromptContext context, Lfm3RuntimeModel model,
+            List<ChatMessage> history, List<int> inputTokens)
         {
             var items = new List<(ChatMessage Message, Lfm3MediaItem Item)>();
             if (history != null)
@@ -51,7 +58,7 @@ namespace TensorSharp.Models
                     foreach (Lfm3MediaItem item in Lfm3MediaLayout.Items(message))
                         items.Add((message, item));
             if (items.Count == 0)
-                return PlaceLfm3SpeechRows(model, history, inputTokens);
+                return PlaceLfm3SpeechRows(context, model, history, inputTokens);
 
             if (model.VisionEncoder == null && items.Exists(i => i.Item.Kind != Lfm3MediaKind.Audio))
                 throw new NotSupportedException(Lfm3RuntimeModel.VisionInputUnsupportedMessage);
@@ -74,28 +81,28 @@ namespace TensorSharp.Models
                     {
                         string path = message.ImagePaths[item.Index];
                         WarmContentId(model, path);
-                        CachedEmbedding image = GetOrCreateCachedEmbedding(_visionCache, path,
-                            fullPath => CreateCachedEmbedding(fullPath, model.EncodeImageFile(fullPath)));
-                        AppendLfm3Rows(output, image, Lfm3VisionEncoder.ImageToken, audio: false, marked: true);
+                        IMediaEmbedding image = context.GetOrCreateEmbedding(MediaCacheKind.Image, path,
+                            fullPath => new EncodedMedia(model.EncodeImageFile(fullPath)));
+                        AppendLfm3Rows(context, output, image, Lfm3VisionEncoder.ImageToken, audio: false, marked: true);
                         break;
                     }
                     case Lfm3MediaKind.Audio:
                     {
                         string path = message.AudioPaths[item.Index];
                         WarmContentId(model, path);
-                        CachedEmbedding clip = GetOrCreateCachedEmbedding(_audioCache, path,
-                            fullPath => CreateCachedEmbedding(fullPath, model.EncodeAudioFile(fullPath)));
-                        AppendLfm3Rows(output, clip, Lfm3AudioToken, audio: true, marked: true);
+                        IMediaEmbedding clip = context.GetOrCreateEmbedding(MediaCacheKind.Audio, path,
+                            fullPath => new EncodedMedia(model.EncodeAudioFile(fullPath)));
+                        AppendLfm3Rows(context, output, clip, Lfm3AudioToken, audio: true, marked: true);
                         break;
                     }
                     default:
-                        AppendLfm3Video(model, message, item, output);
+                        AppendLfm3Video(context, model, message, item, output);
                         break;
                 }
             }
             for (int i = copied; i < inputTokens.Count; i++)
                 output.Add(inputTokens[i]);
-            return PlaceLfm3SpeechRows(model, history, output);
+            return PlaceLfm3SpeechRows(context, model, history, output);
         }
 
         /// <summary>
@@ -106,7 +113,8 @@ namespace TensorSharp.Models
         /// run of placeholders is one span whose content identity is its codes, for prompt reuse. A prompt whose placeholders
         /// and frames disagree is refused rather than given rows of the wrong frames.
         /// </summary>
-        private List<int> PlaceLfm3SpeechRows(Lfm3RuntimeModel model, List<ChatMessage> history, List<int> tokens)
+        private static List<int> PlaceLfm3SpeechRows(IMultimodalPromptContext context, Lfm3RuntimeModel model,
+            List<ChatMessage> history, List<int> tokens)
         {
             var frames = new List<int[]>();
             if (history != null)
@@ -133,8 +141,8 @@ namespace TensorSharp.Models
                 if (tokens[i] != audioOut) { i++; continue; }
                 int start = i;
                 while (i < tokens.Count && tokens[i] == audioOut) i++;
-                CachedEmbedding rows = GetOrCreateLfm3SpeechRows(model, speech, frames, next, i - start);
-                _preparedAudioEmbeddings.Add(new PreparedEmbeddingSpan(rows, start, start, i));
+                IMediaEmbedding rows = GetOrCreateLfm3SpeechRows(context, model, speech, frames, next, i - start);
+                context.AddAudioSpan(rows, start, start, i);
                 next += i - start;
             }
             return tokens;
@@ -142,14 +150,15 @@ namespace TensorSharp.Models
 
         /// <summary>Feedback rows of frames [<paramref name="first"/>, + <paramref name="count"/>) as a cached embedding keyed by
         /// their codes.</summary>
-        private CachedEmbedding GetOrCreateLfm3SpeechRows(Lfm3RuntimeModel model, Lfm3SpeechOutput speech, List<int[]> frames,
-            int first, int count)
+        private static IMediaEmbedding GetOrCreateLfm3SpeechRows(IMultimodalPromptContext context, Lfm3RuntimeModel model,
+            Lfm3SpeechOutput speech, List<int[]> frames, int first, int count)
         {
             // The reply driver names the rows it decoded by the same id (Lfm3SpeechDriver.SpanContentId).
             string key = Lfm3SpeechOutput.FramesContentId(frames, first, count);
-            if (_audioCache.TryGetValue(key, out CachedEmbedding cached))
+            IMediaEmbedding cached = context.FindEmbedding(MediaCacheKind.Audio, key);
+            if (cached != null)
             {
-                TouchAndPin(cached);
+                context.Retain(cached);
                 return cached;
             }
             int width = speech.Config.HiddenSize;
@@ -158,7 +167,7 @@ namespace TensorSharp.Models
                 speech.FeedbackRow(frames[first + f], values.AsSpan(f * width, width));
             var t = new Tensor(model.MediaAllocator, DType.Float32, count, width);
             t.SetElementsAsFloat(values);
-            return StoreLfm3Entry(_audioCache, key, key, t);
+            return context.StoreEmbedding(MediaCacheKind.Audio, key, key, t);
         }
 
         /// <summary><c>&lt;|audio|&gt;</c>: the template's placeholder of an audio part, and the slot token of audio rows.</summary>
@@ -217,46 +226,50 @@ namespace TensorSharp.Models
         /// <paramref name="marked"/> block sits between <c>&lt;|vision_start|&gt;</c> (already written) and
         /// <c>&lt;|vision_end|&gt;</c> (written next), and its prompt extent covers both, so a trim or a reuse boundary
         /// never keeps one marker without its rows; a bare block (a soundtrack piece) covers its rows.</summary>
-        private void AppendLfm3Rows(List<int> output, CachedEmbedding rows, int slotToken, bool audio, bool marked)
+        private static void AppendLfm3Rows(IMultimodalPromptContext context, List<int> output, IMediaEmbedding rows,
+            int slotToken, bool audio, bool marked)
         {
             int insert = output.Count;
             for (int r = 0; r < rows.TokenCount; r++)
                 output.Add(slotToken);
-            var span = marked
-                ? new PreparedEmbeddingSpan(rows, insert, insert - 1, insert + rows.TokenCount + 1)
-                : new PreparedEmbeddingSpan(rows, insert, insert, insert + rows.TokenCount);
-            (audio ? _preparedAudioEmbeddings : _preparedVisionEmbeddings).Add(span);
+            int start = marked ? insert - 1 : insert;
+            int end = marked ? insert + rows.TokenCount + 1 : insert + rows.TokenCount;
+            if (audio)
+                context.AddAudioSpan(rows, insert, start, end);
+            else
+                context.AddVisionSpan(rows, insert, start, end);
         }
 
         /// <summary>One video's inner layout in place of its <c>&lt;|video|&gt;</c>: per pair the label, the marked rows, then
         /// the soundtrack piece that follows it.</summary>
-        private void AppendLfm3Video(Lfm3RuntimeModel model, ChatMessage message, Lfm3MediaItem item, List<int> output)
+        private void AppendLfm3Video(IMultimodalPromptContext context, Lfm3RuntimeModel model, ChatMessage message,
+            Lfm3MediaItem item, List<int> output)
         {
-            (string[] labels, CachedEmbedding[] groups, CachedEmbedding[] pieces) = item.VideoFile != null
-                ? GetOrCreateLfm3FileVideo(model, item.VideoFile)
-                : GetOrCreateLfm3FrameVideo(model, message, item);
+            (string[] labels, IMediaEmbedding[] groups, IMediaEmbedding[] pieces) = item.VideoFile != null
+                ? GetOrCreateLfm3FileVideo(context, model, item.VideoFile)
+                : GetOrCreateLfm3FrameVideo(context, model, message, item);
             for (int g = 0; g < groups.Length; g++)
             {
-                output.AddRange(_model.Tokenizer.Encode(labels[g], addSpecial: false));
+                output.AddRange(model.Tokenizer.Encode(labels[g], addSpecial: false));
                 output.Add(Lfm3VisionEncoder.VisionStartToken);
-                AppendLfm3Rows(output, groups[g], Lfm3VisionEncoder.ImageToken, audio: false, marked: true);
+                AppendLfm3Rows(context, output, groups[g], Lfm3VisionEncoder.ImageToken, audio: false, marked: true);
                 output.Add(Lfm3VisionEncoder.VisionEndToken);
                 if (pieces[g] != null)
-                    AppendLfm3Rows(output, pieces[g], Lfm3AudioToken, audio: true, marked: false);
+                    AppendLfm3Rows(context, output, pieces[g], Lfm3AudioToken, audio: true, marked: false);
             }
         }
 
         /// <summary>A video file's pairs and soundtrack pieces, cached by the file's bytes and the frame cap (the sampling
         /// follows from them) and whether the soundtrack is heard.</summary>
-        private (string[] Labels, CachedEmbedding[] Groups, CachedEmbedding[] Pieces) GetOrCreateLfm3FileVideo(
-            Lfm3RuntimeModel model, string videoPath)
+        private (string[] Labels, IMediaEmbedding[] Groups, IMediaEmbedding[] Pieces) GetOrCreateLfm3FileVideo(
+            IMultimodalPromptContext context, Lfm3RuntimeModel model, string videoPath)
         {
-            string fullPath = NormalizePath(videoPath);
+            string fullPath = MediaPrompt.NormalizePath(videoPath);
             string hash = model.RunOutsideGpuComputeLock(() => MediaContentId.OfFile(fullPath))
                 ?? throw new System.IO.FileNotFoundException($"lfm3 video: cannot read '{videoPath}'", videoPath);
             string id = string.Create(CultureInfo.InvariantCulture,
                 $"lfm3v:{hash}:{model.VisionEncoder.MaxVideoFrames}:{(model.AudioEncoder != null ? "a" : "-")}");
-            if (TryGetLfm3Video(id, out var cached))
+            if (TryGetLfm3Video(context, id, out var cached))
                 return cached;
 
             Lfm3EncodedVideo encoded = model.EncodeVideoFile(fullPath);
@@ -266,19 +279,19 @@ namespace TensorSharp.Models
             foreach (Lfm3AudioPrompt.SoundtrackPiece piece in encoded.Pieces)
                 if (piece.Rows > 0 && piece.Group < n)
                     pieceRows[piece.Group] = (piece.RowStart, piece.RowEnd);
-            return StoreLfm3Video(model.MediaAllocator, id, fullPath, video, g => pieceRows[g].End > pieceRows[g].Start
+            return StoreLfm3Video(context, model.MediaAllocator, id, fullPath, video, g => pieceRows[g].End > pieceRows[g].Start
                 ? SliceRows(model.MediaAllocator, encoded.SoundtrackRows, encoded.RowWidth, pieceRows[g].Start, pieceRows[g].End)
                 : null);
         }
 
         /// <summary>A video of host-sampled frames, cached by the frames' bytes and times.</summary>
-        private (string[] Labels, CachedEmbedding[] Groups, CachedEmbedding[] Pieces) GetOrCreateLfm3FrameVideo(
-            Lfm3RuntimeModel model, ChatMessage message, Lfm3MediaItem item)
+        private (string[] Labels, IMediaEmbedding[] Groups, IMediaEmbedding[] Pieces) GetOrCreateLfm3FrameVideo(
+            IMultimodalPromptContext context, Lfm3RuntimeModel model, ChatMessage message, Lfm3MediaItem item)
         {
             IReadOnlyList<int> frames = item.Frames;
             var paths = new string[frames.Count];
             for (int i = 0; i < paths.Length; i++)
-                paths[i] = NormalizePath(message.ImagePaths[frames[i]]);
+                paths[i] = MediaPrompt.NormalizePath(message.ImagePaths[frames[i]]);
             IReadOnlyList<double> seconds = item.FrameSeconds ?? UntimedFrameSeconds(paths.Length);
             string id = model.RunOutsideGpuComputeLock(() =>
             {
@@ -288,11 +301,11 @@ namespace TensorSharp.Models
                       .Append('@').Append(seconds[i].ToString("R", CultureInfo.InvariantCulture));
                 return "lfm3vf:" + MediaContentId.OfBytes(Encoding.UTF8.GetBytes(sb.ToString()));
             });
-            if (TryGetLfm3Video(id, out var cached))
+            if (TryGetLfm3Video(context, id, out var cached))
                 return cached;
 
             Lfm3VideoEncoding video = model.EncodeVideoFrames(paths, seconds);
-            return StoreLfm3Video(model.MediaAllocator, id, paths[0], video, _ => null);
+            return StoreLfm3Video(context, model.MediaAllocator, id, paths[0], video, _ => null);
         }
 
         /// <summary>
@@ -311,21 +324,23 @@ namespace TensorSharp.Models
 
         /// <summary>A cached video whose every entry is still in the caches (each touched and pinned for this
         /// preparation), or false.</summary>
-        private bool TryGetLfm3Video(string id, out (string[] Labels, CachedEmbedding[] Groups, CachedEmbedding[] Pieces) video)
+        private bool TryGetLfm3Video(IMultimodalPromptContext context, string id,
+            out (string[] Labels, IMediaEmbedding[] Groups, IMediaEmbedding[] Pieces) video)
         {
             video = default;
             if (!_lfm3Videos.TryGetValue(id, out Lfm3VideoRecord record))
                 return false;
-            var groups = new CachedEmbedding[record.GroupKeys.Length];
-            var pieces = new CachedEmbedding[record.GroupKeys.Length];
+            var groups = new IMediaEmbedding[record.GroupKeys.Length];
+            var pieces = new IMediaEmbedding[record.GroupKeys.Length];
             for (int g = 0; g < groups.Length; g++)
             {
-                if (!_videoFrameCache.TryGetValue(record.GroupKeys[g], out groups[g]))
+                if ((groups[g] = context.FindEmbedding(MediaCacheKind.VideoFrame, record.GroupKeys[g])) == null)
                 {
                     _lfm3Videos.Remove(id);
                     return false;
                 }
-                if (record.PieceKeys[g] != null && !_audioCache.TryGetValue(record.PieceKeys[g], out pieces[g]))
+                if (record.PieceKeys[g] != null
+                    && (pieces[g] = context.FindEmbedding(MediaCacheKind.Audio, record.PieceKeys[g])) == null)
                 {
                     _lfm3Videos.Remove(id);
                     return false;
@@ -333,8 +348,8 @@ namespace TensorSharp.Models
             }
             for (int g = 0; g < groups.Length; g++)
             {
-                TouchAndPin(groups[g]);
-                if (pieces[g] != null) TouchAndPin(pieces[g]);
+                context.Retain(groups[g]);
+                if (pieces[g] != null) context.Retain(pieces[g]);
             }
             video = (record.Labels, groups, pieces);
             return true;
@@ -343,13 +358,14 @@ namespace TensorSharp.Models
         /// <summary>Cache a freshly encoded video under <paramref name="id"/>: a pair's rows under <c>id:g</c>, the piece of
         /// soundtrack after pair g (<paramref name="pieceAfter"/>, null for none) under <c>id:s:g</c>. A video another
         /// preparation cached while this one encoded (the encoder yields the GPU lock) wins, as for single media.</summary>
-        private (string[] Labels, CachedEmbedding[] Groups, CachedEmbedding[] Pieces) StoreLfm3Video(
-            IAllocator allocator, string id, string fullPath, Lfm3VideoEncoding video, Func<int, Tensor> pieceAfter)
+        private (string[] Labels, IMediaEmbedding[] Groups, IMediaEmbedding[] Pieces) StoreLfm3Video(
+            IMultimodalPromptContext context, IAllocator allocator, string id, string fullPath, Lfm3VideoEncoding video,
+            Func<int, Tensor> pieceAfter)
         {
             int n = video.Groups.Count;
             var labels = new string[n];
-            var groups = new CachedEmbedding[n];
-            var pieces = new CachedEmbedding[n];
+            var groups = new IMediaEmbedding[n];
+            var pieces = new IMediaEmbedding[n];
             var tensors = new Tensor[n];
             var pieceTensors = new Tensor[n];
             try
@@ -368,7 +384,7 @@ namespace TensorSharp.Models
                 throw;
             }
 
-            if (TryGetLfm3Video(id, out var raced))
+            if (TryGetLfm3Video(context, id, out var raced))
             {
                 foreach (Tensor t in tensors) t?.Dispose();
                 foreach (Tensor t in pieceTensors) t?.Dispose();
@@ -380,23 +396,15 @@ namespace TensorSharp.Models
             for (int g = 0; g < n; g++)
             {
                 groupKeys[g] = id + ":" + g.ToString(CultureInfo.InvariantCulture);
-                groups[g] = StoreLfm3Entry(_videoFrameCache, groupKeys[g], fullPath, tensors[g]);
+                groups[g] = context.StoreEmbedding(MediaCacheKind.VideoFrame, groupKeys[g], fullPath, tensors[g]);
                 if (pieceTensors[g] != null)
                 {
                     pieceKeys[g] = id + ":s:" + g.ToString(CultureInfo.InvariantCulture);
-                    pieces[g] = StoreLfm3Entry(_audioCache, pieceKeys[g], fullPath, pieceTensors[g]);
+                    pieces[g] = context.StoreEmbedding(MediaCacheKind.Audio, pieceKeys[g], fullPath, pieceTensors[g]);
                 }
             }
             _lfm3Videos[id] = new Lfm3VideoRecord(labels, groupKeys, pieceKeys);
             return (labels, groups, pieces);
-        }
-
-        private CachedEmbedding StoreLfm3Entry(Dictionary<string, CachedEmbedding> cache, string key, string fullPath, Tensor rows)
-        {
-            CachedEmbedding entry = CreateCachedEmbedding(fullPath, rows);
-            entry.ContentId = key;
-            AddCachedEmbedding(cache, key, entry);
-            return entry;
         }
 
         /// <summary>Rows [<paramref name="start"/>, <paramref name="end"/>) of a row-major [rows][<paramref name="width"/>]

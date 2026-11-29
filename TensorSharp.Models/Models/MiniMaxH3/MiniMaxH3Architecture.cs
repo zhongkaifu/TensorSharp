@@ -16,7 +16,7 @@ namespace TensorSharp.Models.MiniMaxH3
             Id = MiniMaxH3Model.ArchitectureId,
             DisplayName = "MiniMax-H3",
             Aliases = new[] { MiniMaxH3Model.ArchitectureId, "minimax_h3" },
-            Factory = c => new MiniMaxH3Model(c.GgufPath, c.Backend, c.LayerSplitDegree, c.TpDegree, c.TpGroup),
+            Factory = c => new MiniMaxH3Model(c.GgufPath, c.Backend, c.LayerSplitDegree, c.TpDegree, c.TpGroup, c.Diffusion),
 
             // MiniMax-H3's published GGUFs carry ZERO metadata - no architecture string at
             // all - so they have to be recognised by their tensors. Without this detector,

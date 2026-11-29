@@ -19,6 +19,7 @@
 using System;
 using System.Diagnostics;
 using TensorSharp.GGML;
+using TensorSharp.Graph;
 using TensorSharp.Models.QwenImage;
 using TensorSharp.Models.Video;
 using TensorSharp.Runtime;
@@ -99,22 +100,25 @@ namespace TensorSharp.Models.WanVideo
                 // graph all resident on a 16 GB card.
                 // This model's and its stages' device memory, not the process's: another model of the process keeps its
                 // own (this had been the whole-process wipe). The shared scratch and graph caches go while no other model
-                // runs a step.
+                // runs a step. Both through the device's backend (DeviceResidency).
+                IAllocator device = _model.DirectAllocator;
                 _model.RunWhileOtherGgmlModelsAreIdle(() =>
                 {
-                    GgmlBasicOps.ReleaseReuseComputeBuffers();
-                    GgmlOwnerRelease.Release(_model, _te as IGgmlHostMemoryOwner, _dit as IGgmlHostMemoryOwner,
+                    DeviceResidency.ReleaseComputeScratch(device);
+                    GgmlOwnerRelease.Release(device, _model, _te as IGgmlHostMemoryOwner, _dit as IGgmlHostMemoryOwner,
                         _ditLow as IGgmlHostMemoryOwner, _vae as IGgmlHostMemoryOwner);
                 });
             }
-            else if (_model.Backend is BackendType.Cuda && _dctx != null)
+            else if (_dctx != null)
             {
                 // Evict the resident quantized weights of the finished stage (the
                 // UMT5's ~6 GB, the DiT's blocks) and hand the pool's cached
                 // transients back — the next stage's tensor shapes are disjoint
-                // (denoise [seq, dim] rows vs VAE [T, H, W, C] planes).
-                TensorSharp.Cuda.CudaQuantizedOps.ClearDeviceCache(_dctx.CudaAllocator);
-                _dctx.CudaAllocator.TrimPool();
+                // (denoise [seq, dim] rows vs VAE [T, H, W, C] planes). Through the
+                // device's backend (DeviceResidency): direct CUDA keeps both; the
+                // managed cpu backend neither.
+                DeviceResidency.ClearResidentWeights(_dctx.Allocator);
+                DeviceResidency.TrimPool(_dctx.Allocator);
             }
         }
 

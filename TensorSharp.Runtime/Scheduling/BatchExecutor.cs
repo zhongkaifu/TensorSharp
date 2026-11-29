@@ -32,7 +32,7 @@ namespace TensorSharp.Runtime.Scheduling
     /// share the model's KV tensors via a slot mapping and block table tensor;
     /// see <see cref="IBatchedPagedModel"/> for the opt-in interface.
     /// </summary>
-    public sealed class BatchExecutor
+    public sealed partial class BatchExecutor
     {
         private readonly IModelArchitecture _model;
         private readonly BlockPool _pool;
@@ -222,6 +222,25 @@ namespace TensorSharp.Runtime.Scheduling
             _logger = logger ?? NullLogger.Instance;
         }
 
+        /// <summary>The engine's execution options and their effective time (D04): one snapshot a step, read by the
+        /// admission of the step's requests, its plan, this executor and the prefix cache alike. Follows the environment's
+        /// TS_* overrides at step boundaries unless the host gave explicit options (<see cref="ExecutionOptionsSource.Fixed"/>).
+        /// Set before the prefix cache is initialized.</summary>
+        internal ExecutionOptionsSource OptionsSource { get; set; } = ExecutionOptionsSource.FollowEnvironment();
+
+        private bool _stepBegun;
+
+        /// <summary>A step boundary (the engine's, before it schedules): the options snapshot every reader of the step
+        /// reads. <see cref="ExecuteStep"/> begins one itself when its caller did not.</summary>
+        internal ExecutionOptions BeginStep()
+        {
+            _stepBegun = true;
+            return OptionsSource.BeginStep();
+        }
+
+        /// <summary>The current step's options snapshot.</summary>
+        internal ExecutionOptions StepOptions => OptionsSource.Current;
+
         public IModelArchitecture Model => _model;
         public SequenceState? CurrentOwner => _currentOwner;
         internal PrefixCacheCoordinator? RadixCache { get; private set; }
@@ -232,7 +251,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (!configuration.EnablePrefixCaching || _model is not IPrefixCacheModel prefixModel) return;
             PrefixCacheCapabilities capabilities = prefixModel.GetPrefixCacheCapabilities();
             RadixCache = new PrefixCacheCoordinator(_model, _pool, _scheduler, capabilities, _logger,
-                configuration.PromptTailCheckpointMinTokens);
+                configuration.PromptTailCheckpointMinTokens, () => OptionsSource.Current);
             _scheduler.AttachRadixCacheContinuation(RadixCache, ComputeFusedContinuationLcp, TryAdoptFusedContinuation);
         }
 
@@ -262,6 +281,10 @@ namespace TensorSharp.Runtime.Scheduling
             // ggml_metal_synchronize aborts the process. A request already
             // waiting for the lock goes first (see GpuLockWaiters).
             GpuLockWaiters.YieldToWaiters(_model.GpuComputeLock, MaxYieldToPreparation);
+            // The step's options snapshot: the engine began it before scheduling (so admission read it too); a caller that
+            // drives the executor directly gets one here.
+            ExecutionOptions options = _stepBegun ? StepOptions : OptionsSource.BeginStep();
+            _stepBegun = false;
             lock (_model.GpuComputeLock)
             {
                 // A request adapter (text LoRA) is selected on the model for exactly this
@@ -308,10 +331,10 @@ namespace TensorSharp.Runtime.Scheduling
                     // what this step's requests need (ExecutionStepFeatures), then
                     // ask the planner for the candidate chain. All the "which
                     // path?" logic lives in ExecutionPlanner.PlanStep; this method
-                    // only executes the plan. Options/capabilities are snapshotted
-                    // per step because several are env-var backed and tests toggle
-                    // them at runtime.
-                    var options = ExecutionOptions.FromEnvironment();
+                    // only executes the plan. The options are the step's snapshot
+                    // (OptionsSource: one version per step, changed only at step
+                    // boundaries); capabilities are read per step because a model's
+                    // can change between steps (pending media, a retiring load).
                     var caps = ExecutionCapabilities.FromModel(_model);
                     var features = ComputeStepFeatures(output, caps);
                     var plan = ExecutionPlanner.PlanStep(caps, options, PlanConfig, features);
@@ -2069,7 +2092,7 @@ namespace TensorSharp.Runtime.Scheduling
         {
             var results = new List<SequenceStepResult>(output.ScheduledWork.Count);
             var prepared = new List<ScheduledSequenceWork>(output.ScheduledWork.Count);
-            int kvReserveMax = ExecutionOptions.FromEnvironment().KvGenerationReserveMax;
+            int kvReserveMax = StepOptions.KvGenerationReserveMax;
             // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream.
             int verifySlack = SpeculationEnabledThisStep && _model is IBatchedSpeculativeTarget verifier ? verifier.BatchedSpecWindow(1) : 0;
             foreach (var work in output.ScheduledWork)
@@ -2081,17 +2104,9 @@ namespace TensorSharp.Runtime.Scheduling
                     // continued the others) continues its conversation's drafter context before its slot asks the device for
                     // room, which gives back the kept contexts no request holds.
                     if (SpeculationEnabledThisStep) EnsureDraftContinuation(seq);
-                    // A slot adopted past this prompt rewinds, a revoked live-cache claim is dropped and a reused
-                    // prefix is injected the way a per-request holder binds (BindFusedHolder).
-                    if (_model is IBatchedPagedModel holders
-                        && (_pendingRetainedFusedTruncations.ContainsKey(seq.RequestId)
-                            || (!holders.HasFusedSequenceCache(seq.RequestId) && (seq.NumComputedTokens > 0 || seq.UsesLiveCacheContinuation))))
-                    {
-                        bool bound;
-                        try { bound = BindFusedHolder(holders, seq, results); }
-                        finally { holders.RestorePrimaryCache(); }
-                        if (!bound) continue;
-                    }
+                    // A state adopted past this prompt rewinds and a revoked live-cache claim is dropped, through the model's
+                    // state store (or, for a model on the legacy holder protocol, its adapter: UnifiedStateBinding).
+                    if (!UnifiedState.Prepare(model, seq, results)) continue;
                     int reserve = ResolvePrefillReservation(seq.PromptTokens.Count, seq.MaxNewTokens, _model.MaxContextLength, kvReserveMax);
                     reserve = (int)Math.Min(_model.MaxContextLength, (long)reserve + verifySlack);
                     // What this step needs: the prompt and its first token (a request too long for the device is refused before
@@ -2099,9 +2114,7 @@ namespace TensorSharp.Runtime.Scheduling
                     long needed = Math.Max((long)seq.PromptTokens.Count + 1, (long)seq.NumComputedTokens + work.NumScheduledTokens) + verifySlack;
                     int required = (int)Math.Min(reserve, Math.Min(_model.MaxContextLength, needed));
                     int held = model.EnsureSequenceSlot(seq.RequestId, reserve, required);
-                    if (held != seq.NumComputedTokens)
-                        throw new InvalidOperationException(
-                            $"{seq.RequestId}: its slot holds {held} tokens, the sequence {seq.NumComputedTokens}.");
+                    UnifiedState.Reconcile(model, seq, held);
                     prepared.Add(work);
                 }
                 catch (SequenceSlotUnavailableException ex) when (seq.NumComputedTokens == 0)
@@ -2128,7 +2141,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // prompt step took 58 ms (an RTX PRO 6000 slice). Every request's step is its own: the order changes none
                 // of their results, and the speculating requests' tokens are published with the step's results as before.
                 var speculatingIds = new HashSet<string>(speculating.ConvertAll(work => work.Sequence.RequestId), StringComparer.Ordinal);
-                ForwardUnifiedWork(model, prepared, speculatingIds, results);
+                ForwardUnifiedApart(model, prepared, speculatingIds, results);
                 foreach (var result in results)
                     if (result.IsPrefill && result.Error == null && result.Sequence != null) PromptFinished(result.Sequence);
                 TryRunBatchedSpeculativeSubset(speculating, results, ref handled);
@@ -2145,9 +2158,87 @@ namespace TensorSharp.Runtime.Scheduling
             }
             if (speculating != null)
                 TryRunBatchedSpeculativeSubset(speculating, results, ref handled);
-            ForwardUnifiedWork(model, prepared, handled, results);
+            ForwardUnifiedApart(model, prepared, handled, results);
             return results;
         }
+
+        /// <summary>Forwards of the prepared requests not in <paramref name="skip"/>: with
+        /// <see cref="ExecutionOptions.UnifiedSplitsMixedSteps"/>, prompt chunks and plain decode tokens in forwards of their
+        /// own, the prompts first (their first tokens published in between, as the speculating step publishes them), so a
+        /// decode row is computed as in a step without prompts; otherwise all in one forward. With
+        /// <see cref="ExecutionOptions.UnifiedPromptsApart"/>, each prompt chunk in a forward of its own.</summary>
+        private void ForwardUnifiedApart(IUnifiedBatchModel model, List<ScheduledSequenceWork> prepared, HashSet<string>? skip,
+            List<SequenceStepResult> results)
+        {
+            int prompts = 0;
+            bool decodes = false;
+            foreach (var work in prepared)
+            {
+                if (skip != null && skip.Contains(work.Sequence.RequestId)) continue;
+                if (work.IsPrefill) prompts++;
+                else decodes = true;
+            }
+            bool promptsApart = prompts > 1 && StepOptions.UnifiedPromptsApart;
+            if (!promptsApart && !(prompts > 0 && decodes && StepOptions.UnifiedSplitsMixedSteps))
+            {
+                ForwardUnifiedWork(model, prepared, skip, results);
+                return;
+            }
+            if (promptsApart)
+            {
+                // Each prompt alone, then the decode rows (in one forward with them only when the mixed split is off).
+                bool decodesWithLastPrompt = decodes && !StepOptions.UnifiedSplitsMixedSteps;
+                var promptIds = new List<string>(prompts);
+                foreach (var work in prepared)
+                    if (work.IsPrefill && (skip == null || !skip.Contains(work.Sequence.RequestId))) promptIds.Add(work.Sequence.RequestId);
+                for (int p = 0; p < promptIds.Count; p++)
+                {
+                    bool last = p == promptIds.Count - 1;
+                    var others = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var work in prepared)
+                    {
+                        string id = work.Sequence.RequestId;
+                        bool keep = id == promptIds[p] || (last && decodesWithLastPrompt && !work.IsPrefill);
+                        if (!keep || (skip != null && skip.Contains(id))) others.Add(id);
+                    }
+                    int first = results.Count;
+                    ForwardUnifiedWork(model, prepared, others, results);
+                    if (PromptFinished != null && (!last || decodes))
+                        for (int i = first; i < results.Count; i++)
+                            if (results[i].IsPrefill && results[i].Error == null && results[i].Sequence != null) PromptFinished(results[i].Sequence);
+                }
+                PromptsRunApartForTests++;
+                if (!decodes || decodesWithLastPrompt) return;
+                var promptsDone = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var work in prepared)
+                    if (work.IsPrefill || (skip != null && skip.Contains(work.Sequence.RequestId))) promptsDone.Add(work.Sequence.RequestId);
+                ForwardUnifiedWork(model, prepared, promptsDone, results);
+                MixedStepsSplitForTests++;
+                return;
+            }
+            var withoutDecodes = new HashSet<string>(StringComparer.Ordinal);
+            var withoutPrompts = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var work in prepared)
+            {
+                string id = work.Sequence.RequestId;
+                bool skipped = skip != null && skip.Contains(id);
+                if (skipped || !work.IsPrefill) withoutDecodes.Add(id);
+                if (skipped || work.IsPrefill) withoutPrompts.Add(id);
+            }
+            int before = results.Count;
+            ForwardUnifiedWork(model, prepared, withoutDecodes, results);
+            if (PromptFinished != null)
+                for (int i = before; i < results.Count; i++)
+                    if (results[i].IsPrefill && results[i].Error == null && results[i].Sequence != null) PromptFinished(results[i].Sequence);
+            ForwardUnifiedWork(model, prepared, withoutPrompts, results);
+            MixedStepsSplitForTests++;
+        }
+
+        /// <summary>Unified steps whose prompt chunks and decode tokens ran as forwards of their own (tests).</summary>
+        internal long MixedStepsSplitForTests { get; private set; }
+
+        /// <summary>Unified steps whose prompt chunks ran in a forward each (<see cref="ExecutionOptions.UnifiedPromptsApart"/>; tests).</summary>
+        internal long PromptsRunApartForTests { get; private set; }
 
         /// <summary>
         /// Invoked on the engine's thread, inside a step, for each request whose prompt a unified step has just finished while
@@ -3956,7 +4047,7 @@ namespace TensorSharp.Runtime.Scheduling
         /// byte snapshots are deliberately not cross-request reusable, but its full
         /// request-owned attention + recurrent-state holder is.</summary>
         private bool ModelUsesRetainableFusedCache()
-            => ExecutionOptions.FromEnvironment().RetainedFusedCacheBudget != 0
+            => StepOptions.RetainedFusedCacheBudget != 0
             && _model is IBatchedPagedModel f
             && f.SupportsPerSequenceFusedForward
             && f.SupportsRetainedFusedCache;
@@ -4263,7 +4354,7 @@ namespace TensorSharp.Runtime.Scheduling
                     seq.PromptTokens.Count,
                     seq.MaxNewTokens,
                     _model.MaxContextLength,
-                    ExecutionOptions.FromEnvironment().KvGenerationReserveMax));
+                    StepOptions.KvGenerationReserveMax));
             }
 
             int[] chunk = PrefillTokens(seq, work);

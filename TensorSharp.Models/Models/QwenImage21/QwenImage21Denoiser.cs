@@ -261,6 +261,9 @@ namespace TensorSharp.Models.QwenImage21
         /// what one device does, once a program).</summary>
         internal int StageCompiles(int stage) => _stageCompiles?[stage] ?? (stage == 0 ? Compiles : 0);
 
+        /// <summary>The plans the steps keep across steps (each stage's; rank 0's under tensor parallelism), for diagnostics.</summary>
+        internal IReadOnlyList<IGraphPlan> RetainedStepPlans => _plans.ConvertAll(p => p.Plan);
+
         /// <summary>The whole-block stages, or null for one device (a test seam).</summary>
         internal DenoiserStages Stages => _stages;
 
@@ -912,7 +915,8 @@ namespace TensorSharp.Models.QwenImage21
             cache.KeyTensors = cache.ValueTensors = null;
         }
 
-        /// <summary>Drop rank <paramref name="rank"/>'s device copy of <paramref name="data"/> (the active rank's, one device).</summary>
+        /// <summary>Drop rank <paramref name="rank"/>'s device copy of <paramref name="data"/> (the active rank's, one device):
+        /// under tensor parallelism with that rank's device active (DeviceResidency, which the ranked executor registers).</summary>
         private void InvalidateOnRank(int rank, IntPtr data)
         {
             if (_ranks == 1)
@@ -920,13 +924,7 @@ namespace TensorSharp.Models.QwenImage21
                 _executor.Invalidate(data);
                 return;
             }
-            int previous = GgmlBasicOps.GetActiveRank();
-            try
-            {
-                GgmlBasicOps.SetActiveRank(rank);
-                _executor.Invalidate(data);
-            }
-            finally { GgmlBasicOps.SetActiveRank(previous); }
+            DeviceResidency.InvalidateOnRank(_executor, rank, data);
         }
 
         /// <summary>Drop the device copy of layer <paramref name="layer"/>'s stored keys or values at <paramref name="data"/>:
@@ -958,9 +956,9 @@ namespace TensorSharp.Models.QwenImage21
         /// <summary>The managed executor's kept intermediates go back: every stage's allocator's under a split.</summary>
         private void TrimHostMemory()
         {
-            (_tensorAllocator as RecyclingCpuAllocator)?.Trim();
+            DeviceResidency.TrimRecycledHostMemory(_tensorAllocator);
             if (_stages == null) return;
-            for (int st = 1; st < _stages.Count; st++) (_stages.TensorAllocator(st) as RecyclingCpuAllocator)?.Trim();
+            for (int st = 1; st < _stages.Count; st++) DeviceResidency.TrimRecycledHostMemory(_stages.TensorAllocator(st));
         }
 
         private void ReleaseCaches()

@@ -122,6 +122,10 @@ namespace TensorSharp.GGML
             bool enableAsync = backendType == GgmlBackendType.Metal &&
                                !string.Equals(disableAsync, "0", StringComparison.Ordinal);
             GgmlNative.SetAsyncCompute(enableAsync);
+            // Batched decode rows as their one-row steps compute them (GgmlNative.SetRowInvariantDecode): opt-in, it costs
+            // throughput. Set only when asked, so a test that turned it on keeps it.
+            if (Environment.GetEnvironmentVariable("TS_GGML_ROW_INVARIANT_DECODE") is "1" or "true")
+                GgmlNative.SetRowInvariantDecode(true);
         }
 
         /// <summary>Physical device index backing rank 0.</summary>

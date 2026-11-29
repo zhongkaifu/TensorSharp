@@ -113,8 +113,11 @@ namespace TensorSharp.Models.WanVideo
             return marker ? 4 : 0;
         }
 
-        public WanVideoModel(string ggufPath, BackendType backend) : base(ggufPath, backend)
+        /// <param name="options">The companions and second expert the host resolved (the model's snapshot,
+        /// <see cref="ModelBase.DiffusionOptions"/>); null reads the environment once, now.</param>
+        public WanVideoModel(string ggufPath, BackendType backend, DiffusionLoadOptions options = null) : base(ggufPath, backend)
         {
+            DiffusionOptions = options ??= DiffusionLoadOptions.FromEnvironment();
             if (backend is not (BackendType.GgmlCuda or BackendType.GgmlCpu or BackendType.GgmlMetal
                 or BackendType.GgmlVulkan or BackendType.Cuda or BackendType.Cpu))
                 throw new NotSupportedException(
@@ -148,7 +151,7 @@ namespace TensorSharp.Models.WanVideo
                 case 16:
                     LatentChannels = 16;
                     VaeSpatialScale = 8;
-                    _dit2Path = ResolveSecondExpert(ggufPath, dir);
+                    _dit2Path = ResolveSecondExpert(ggufPath, dir, options.VideoDit2);
                     Variant = _dit2Path != null || InputChannels == 36 ? WanVariant.A14B : WanVariant.T2V;
                     break;
                 default:
@@ -172,13 +175,13 @@ namespace TensorSharp.Models.WanVideo
             }
 
             bool wan22Vae = Variant == WanVariant.TI2V;
-            _vaePath = ResolveCompanion("TS_VIDEO_VAE", dir,
+            _vaePath = ResolveCompanion(options.VideoVae, dir,
                 wan22Vae
                     ? new[] { "Wan2.2_VAE.safetensors", "wan2.2_vae.safetensors", Path.Combine("VAE", "Wan2.2_VAE.safetensors") }
                     : new[] { "wan_2.1_vae.safetensors", "wan2.1_vae.safetensors", Path.Combine("VAE", "wan_2.1_vae.safetensors") },
                 n => n.Contains("vae") && n.EndsWith(".safetensors")
                      && n.Contains("2.2") == wan22Vae);
-            _tePath = ResolveCompanion("TS_VIDEO_TEXT_ENCODER", dir,
+            _tePath = ResolveCompanion(options.VideoTextEncoder, dir,
                 new[] { "umt5-xxl-encoder-Q8_0.gguf" },
                 n => (n.Contains("umt5") || n.Contains("t5xxl") || n.Contains("t5-xxl")) && n.EndsWith(".gguf"));
 
@@ -215,10 +218,9 @@ namespace TensorSharp.Models.WanVideo
         // Wan 2.2 A14B ships as two expert GGUFs. Given one, find the other: the same
         // file name with HighNoise <-> LowNoise swapped, searched in the same directory
         // and in sibling HighNoise/ / LowNoise/ directories (the QuantStack repo layout).
-        private static string ResolveSecondExpert(string ggufPath, string dir)
+        private static string ResolveSecondExpert(string ggufPath, string dir, string configured)
         {
-            string env = Environment.GetEnvironmentVariable("TS_VIDEO_DIT2");
-            if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
+            if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured)) return configured;
 
             string name = Path.GetFileName(ggufPath);
             bool isHigh = IsHighNoiseName(name);
@@ -264,10 +266,12 @@ namespace TensorSharp.Models.WanVideo
             return null;
         }
 
-        private static string ResolveCompanion(string envVar, string dir, string[] preferred, Func<string, bool> match)
+        /// <summary>The companion <paramref name="configured"/> names when that file exists (the load's options), else the
+        /// first <paramref name="preferred"/> name beside the DiT or in its parent, else the shortest path there that
+        /// <paramref name="match"/> accepts; null when there is none.</summary>
+        private static string ResolveCompanion(string configured, string dir, string[] preferred, Func<string, bool> match)
         {
-            string env = Environment.GetEnvironmentVariable(envVar);
-            if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
+            if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured)) return configured;
             // Search the DiT's directory, then its parent (the A14B experts commonly sit
             // in HighNoise/ + LowNoise/ subdirectories next to the VAE and text encoder).
             string parent = Path.GetDirectoryName(dir);

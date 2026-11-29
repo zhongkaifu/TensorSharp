@@ -25,7 +25,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Threading;
 using TensorSharp.Models.MiniMaxH3;
 using TensorSharp.Models.QwenImage;
 using TensorSharp.Models.SharedDiffusion;
@@ -55,10 +54,13 @@ namespace TensorSharp.Models.MiniMaxH3Image
         /// <param name="tpGroup">A caller's tensor-parallel group (null: the model makes direct CUDA's for --tp N).</param>
         /// <param name="layerSplitDegree">Devices the denoiser's blocks are split over as whole-block stages (--layer-split N;
         /// ggml_cuda and cuda): each holds its share of the weights, the text encoder and the VAE run on the first.</param>
+        /// <param name="options">The companions, tokenizer and LoRA plug-ins the host resolved (the model's snapshot,
+        /// <see cref="ModelBase.DiffusionOptions"/>); null reads the environment once, now.</param>
         public MiniMaxH3ImageDiffusionModel(string ditPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1)
+            int layerSplitDegree = 1, DiffusionLoadOptions options = null)
             : base(ditPath, backend, tpDegree, tpGroup, layerSplitDegree: layerSplitDegree, openGguf: false)
         {
+            DiffusionOptions = options ?? DiffusionLoadOptions.FromEnvironment();
             try
             {
                 if (backend is not (BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlCpu or BackendType.Cuda))
@@ -86,10 +88,17 @@ namespace TensorSharp.Models.MiniMaxH3Image
                     grid = MiniMaxH3ImageSampling.GridFrom(probe.SafetensorsMetadata, DitConfig.PddSteps);
                 }
                 // Direct CUDA's components run on the model's first GPU (the tensor-parallel group's rank 0 under --tp).
-                _family = new MiniMaxH3ImageFamily(grid) { DeviceAllocator = backend == BackendType.Cuda ? _allocator : null };
+                _family = new MiniMaxH3ImageFamily(grid)
+                {
+                    DeviceAllocator = backend == BackendType.Cuda ? _allocator : null,
+                    Tokenizer = DiffusionOptions.VideoTokenizer,
+                };
                 Config = new ModelConfig { Architecture = ArchitectureId, VocabSize = 0 };
                 _pipeline = CreatePipeline(ditPath, backend, grid);
                 ApplyInheritedLoras();
+                // The products choice is the process's (the native library latches it at its first product): claimed once the
+                // load stands, a conflict reported.
+                DiffusionProductsClaim.ForLoad(backend, "MiniMax-H3-Image");
             }
             catch
             {
@@ -103,10 +112,10 @@ namespace TensorSharp.Models.MiniMaxH3Image
         private DiffusionPipeline CreatePipeline(string ditPath, BackendType backend, float[] grid)
         {
             string dir = Path.GetDirectoryName(Path.GetFullPath(ditPath));
-            string tePath = MiniMaxH3Model.ResolveCompanion("TS_VIDEO_TEXT_ENCODER", dir,
+            string tePath = MiniMaxH3Model.ResolveCompanion(DiffusionOptions.VideoTextEncoder, dir,
                 new[] { "qwen3vl_32b_minimax_h3-Q4_K_M.gguf" },
                 n => n.Contains("qwen3vl") && n.EndsWith(".gguf"));
-            string vaePath = MiniMaxH3Model.ResolveCompanion("TS_VIDEO_VAE", dir,
+            string vaePath = MiniMaxH3Model.ResolveCompanion(DiffusionOptions.VideoVae, dir,
                 new[] { "minimax_h3_image_vae_fp16.safetensors" },
                 n => n.Contains("h3_image_vae") && n.EndsWith(".safetensors"));
 
@@ -254,7 +263,8 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 if (_disposed) throw new ObjectDisposedException(nameof(MiniMaxH3ImageDiffusionModel));
                 long tilesBefore = _family.Vae?.EncodedTiles ?? 0;
                 // The plug-ins in force now (SetLoras swaps them under this lock).
-                DiffusionResult result = _pipeline.Run(request.WithAdapters(_adapters), CancellationToken.None);
+                // The request's cancellation reaches the runtime, which stops at the next phase, step or VAE tile row.
+                DiffusionResult result = _pipeline.Run(request.WithAdapters(_adapters), p.CancellationToken);
                 LastEncodeTiles = (int)((_family.Vae?.EncodedTiles ?? 0) - tilesBefore);
                 DiffusionTimings t = result.Timings;
                 int steps = result.Recipe.Steps;

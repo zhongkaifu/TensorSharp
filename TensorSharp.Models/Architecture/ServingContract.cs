@@ -314,7 +314,9 @@ namespace TensorSharp.Models.Architecture
 
         /// <summary>
         /// The contract of a family built on the shared diffusion runtime: continuous batching does not apply (a job
-        /// is one image or clip, run by the model's DiffusionJobQueue); tensor parallelism is supported on
+        /// is one image or clip, run one at a time: a server's pictures first in, first out on its image DiffusionJobQueue,
+        /// its clips under its video lock, each holding a use of the model and its compute lock while it runs, as the chat
+        /// service's MediaJobTurn takes them); tensor parallelism is supported on
         /// <paramref name="tensorParallelBackends"/>, where the family's denoiser declares shardable blocks, and a gap
         /// (<paramref name="tensorParallelGap"/>) on its other multi-device backends; layer split on
         /// <paramref name="layerSplitBackends"/>, where the denoiser runs whole-block stages (DenoiserStages), and a gap

@@ -119,6 +119,27 @@ namespace TensorSharp.Runtime.Scheduling
         /// waits. Env: <c>TS_KV_HOLDER_POOL_MAX</c> (default 64).</summary>
         public int KvHolderPoolMax { get; init; } = 64;
 
+        /// <summary>A unified step (the shared runtime's) that carries prompt chunks beside plain decode tokens runs them as
+        /// two forwards, the prompts first: a decode row is then computed in a forward of decode rows only, as in a step
+        /// without prompts, so a request's tokens do not depend on when another request's prompt arrived. GPU kernels are
+        /// picked by a forward's row count (ggml_cuda's per-column MMVQ up to 8 columns and its tiled MMQ past them; the CUDA
+        /// executor's row-invariant decode kernels up to 32 rows): in one forward beside a 256-token prompt chunk, Qwen3.8
+        /// Flash Next's decode rows on ggml_cuda rounded apart from their decode-only steps, and one of four concurrent
+        /// greedy requests stopped at 55 tokens where it decoded 96 alone (ConcurrentDecodeBench, A40). The price is the
+        /// decode forward's own pass over the weights in a step that admits a prompt. Env: <c>TS_UNIFIED_MIXED_FORWARD</c>
+        /// (default 0); 1 runs both in one forward, as before.</summary>
+        public bool UnifiedSplitsMixedSteps { get; init; } = true;
+
+        /// <summary>A unified step that carries several requests' prompt chunks runs each in a forward of its own, so a prompt
+        /// is prefilled as it is alone: a prompt forward's products and experts take their kernels and tiles by the forward's
+        /// rows, and Qwen3.8 Flash Next's first decode row after a prompt of 256 tokens prefilled in one forward with three
+        /// others (264, 272, 280) parted from the row after that prompt alone by 2.0 logits on direct CUDA and 0.97 on
+        /// ggml_cuda (A40); four concurrent greedy requests then took another token than alone where the solo run was a
+        /// near-tie. A request's tokens are then those alone when its chunks are too: the scheduler cuts a prompt by the
+        /// step's token budget, so a budget too small for every waiting prompt whole cuts it otherwise. The price is a weight
+        /// pass per prompt in a step that admits several. Env: <c>TS_UNIFIED_PROMPTS_APART</c> (default 0).</summary>
+        public bool UnifiedPromptsApart { get; init; }
+
         /// <summary>All defaults — the configuration used when no TS_* override
         /// is set. Handy for tests.</summary>
         public static ExecutionOptions Default { get; } = new();
@@ -135,6 +156,8 @@ namespace TensorSharp.Runtime.Scheduling
             KvInitialTokens = ReadNonNegativeInt("TS_KV_INITIAL_TOKENS", 0),
             KvGenerationReserveMax = ReadNonNegativeInt("TS_KV_GENERATION_RESERVE_MAX", 0),
             KvHolderPoolMax = ReadNonNegativeInt("TS_KV_HOLDER_POOL_MAX", 64),
+            UnifiedSplitsMixedSteps = !ReadFlag("TS_UNIFIED_MIXED_FORWARD", false),
+            UnifiedPromptsApart = ReadFlag("TS_UNIFIED_PROMPTS_APART", false),
         };
 
         /// <summary>One-line summary of the non-default overrides in effect
@@ -152,6 +175,8 @@ namespace TensorSharp.Runtime.Scheduling
             if (KvInitialTokens != 0) parts.Add($"TS_KV_INITIAL_TOKENS={KvInitialTokens}");
             if (KvGenerationReserveMax != 0) parts.Add($"TS_KV_GENERATION_RESERVE_MAX={KvGenerationReserveMax}");
             if (KvHolderPoolMax != 64) parts.Add($"TS_KV_HOLDER_POOL_MAX={KvHolderPoolMax}");
+            if (!UnifiedSplitsMixedSteps) parts.Add("TS_UNIFIED_MIXED_FORWARD=1");
+            if (UnifiedPromptsApart) parts.Add("TS_UNIFIED_PROMPTS_APART=1");
             return string.Join(", ", parts);
         }
 

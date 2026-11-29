@@ -700,11 +700,12 @@ public sealed class Ltx25Denoiser : IDenoiser
         for (int s = 0; s < _stages.Count; s++) yield return (_stages.TensorAllocator(s), _stageExecutors[s]);
     }
 
-    /// <summary>The direct kernels' scratch of every CUDA executor the steps run on goes back to its device.</summary>
+    /// <summary>The direct kernels' scratch of every executor the steps run on goes back to its device (DeviceResidency: the
+    /// CUDA executor's direct DiT workspaces; the others keep none).</summary>
     private void ReleaseDirectWorkspaces()
     {
         foreach (var (_, executor) in Lanes())
-            if (executor is CudaGraphExecutor cuda) cuda.ReleaseDirectWorkspaces();
+            DeviceResidency.ReleaseWorkspaces(executor);
     }
 
     /// <summary>Bind <paramref name="lora"/> for the step: another set than the one bound before drops the old set's device
@@ -810,13 +811,10 @@ public sealed class Ltx25Denoiser : IDenoiser
     private void ReleaseCopy(IntPtr data)
     {
         if (data == IntPtr.Zero) return;
+        // Each lane's backend drops what it keeps (DeviceResidency): the CUDA and MLX resident weights by the address; MLX's
+        // executor's F32 copy and a GGML executor's pointer cache by the same address.
         foreach (var (device, executor) in Lanes())
-            switch (device)
-            {
-                case CudaAllocator cuda: CudaQuantizedOps.ReleaseQuantizedWeight(cuda, data); break;
-                case MlxAllocator mlx: MlxQuantizedOps.ReleaseQuantizedWeight(mlx, data); executor.Invalidate(data); break;
-                default: executor.Invalidate(data); break;
-            }
+            DeviceResidency.ReleaseWeightCopies(device, data, data, executor);
     }
 
     /// <summary>Drop the device copies of <paramref name="set"/>'s factors; under tensor parallelism also those of the ranks'

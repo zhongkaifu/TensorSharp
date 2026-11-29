@@ -314,13 +314,14 @@ namespace TensorSharp.Models
         {
             bool dflash = HasBlockFeatures;
             int feat0 = SpecFeatureSize;
+            int[] taps = CaptureLayersForTests;
             // One sequence: the graph returns only the rows its drafter needs (features[0] holds that many).
-            int tail = slots.Length == 1 && dflash && features[0] != null ? (int)Math.Min(counts[0], features[0].LongLength / feat0) : 0;
+            int tail = taps == null && slots.Length == 1 && dflash && features?[0] != null ? (int)Math.Min(counts[0], features[0].LongLength / feat0) : 0;
             var request = new GraphRequest
             {
                 LastRowLogits = true,
-                CaptureLayers = dflash ? BlockFeatureLayers : Array.Empty<int>(),
-                CaptureFinal = !dflash,
+                CaptureLayers = taps ?? (dflash ? BlockFeatureLayers : Array.Empty<int>()),
+                CaptureFinal = taps == null && !dflash,
                 CaptureTail = tail,
                 // A unified step: prompt chunks and decode tokens, as the plain unified step marks them.
                 PromptChunks = MarksPromptChunks(true, counts),
@@ -328,6 +329,7 @@ namespace TensorSharp.Models
             if (!TryRunGraphStep(hidden, slots, first, counts, (int[])starts.Clone(), request, out GraphResult result))
                 return false;
             int n = slots.Length, vocab = Config.VocabSize, hiddenSize = Config.HiddenSize, feat = SpecFeatureSize;
+            if (taps != null) LayerCapturesForTests = result.Captures;
             for (int s = 0; s < n; s++)
             {
                 if (n == 1)
@@ -339,6 +341,7 @@ namespace TensorSharp.Models
                     outLogits[s] = new float[vocab];
                     Array.Copy(result.Logits, (long)s * vocab, outLogits[s], 0, vocab);
                 }
+                if (taps != null || features == null) continue;
                 float[] rows = features[s];
                 if (rows == null) continue;
                 // The sequence's last `wanted` rows (the rows the drafter's context needs).
@@ -357,6 +360,14 @@ namespace TensorSharp.Models
             }
             return true;
         }
+
+        /// <summary>Tests: every unified slot step also returns these layers' rows (<see cref="LayerCapturesForTests"/>: one
+        /// [rows, hidden] capture a layer, the rows in the step's order), to find the layer where a sequence's row first
+        /// parts from the same row in another step.</summary>
+        internal int[] CaptureLayersForTests { get; set; }
+
+        /// <summary>The last unified slot step's captures of <see cref="CaptureLayersForTests"/>.</summary>
+        internal float[][] LayerCapturesForTests { get; private set; }
 
         /// <summary>Each sequence keeps <c>kept[i]</c> rows of its window: its slot's length, and on a hybrid stack the
         /// recurrent state after those rows.</summary>

@@ -716,6 +716,8 @@ namespace TensorSharp.Models
                 StartHostWarm();
                 PreReplicateNormWeights();
                 Console.WriteLine($"  Placement: {_mesh.Describe()} (shared decoder runtime).");
+                if (_mesh.Stages > 1 && _mesh.TensorParallel > 1)
+                    Console.WriteLine($"  Stage collectives: {_mesh.DescribeCollectives()}.");
             }
             catch
             {
@@ -2025,6 +2027,9 @@ namespace TensorSharp.Models
             ReleaseExpertTiers();
             // The host experts' packed copies once nothing reads them (the executors' tables and doorbells are gone).
             FreeHostExpertCopies();
+            // The stage subgroups' events and scratch buffers once no executor or recording can reduce through them, and
+            // before base.Dispose releases the device group whose contexts they live in. The device group stays the model's.
+            _mesh?.Dispose();
         }
     }
 }

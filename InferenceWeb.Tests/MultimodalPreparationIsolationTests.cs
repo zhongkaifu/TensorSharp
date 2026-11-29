@@ -105,8 +105,8 @@ public class MultimodalPreparationIsolationTests
         public void LoadVisionEncoder(string path) => throw new NotSupportedException();
         public void SetVisionEmbeddings(Tensor embeddings, int position) => SetAudioEmbeddings(embeddings, position);
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> tokens)
-            => Expand(injector, history, tokens);
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> tokens)
+            => Expand((ModelMultimodalInjector)context, history, tokens);
         public void SetAudioEmbeddings(Tensor embeddings, int position)
         {
             using (embeddings)

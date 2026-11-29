@@ -13,7 +13,8 @@ namespace TensorSharp.Models.QwenImage
     /// drive it: a prompt and <see cref="QwenImageParams"/> in, an <see cref="RgbImage"/> out.
     /// Qwen-Image-2.1 (<c>QwenImage21DiffusionModel</c>) and MiniMax-H3-Image
     /// (<c>MiniMaxH3ImageDiffusionModel</c>), both on the shared diffusion runtime, implement it; settings a model does not take (a negative
-    /// prompt, CFG above 1, a mask) are refused by that model rather than ignored.
+    /// prompt, CFG above 1, a mask) are refused by that model rather than ignored. A picture is cancelled through
+    /// <see cref="QwenImageParams.CancellationToken"/>: it stops at the runtime's next phase, step or VAE tile row.
     /// </summary>
     public interface IImageGenerationModel
     {

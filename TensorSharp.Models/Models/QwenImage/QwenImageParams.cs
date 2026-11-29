@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Threading;
 
 namespace TensorSharp.Models.QwenImage
 {
@@ -115,5 +116,15 @@ namespace TensorSharp.Models.QwenImage
         /// Masked previews are composited back to the original canvas with exact protected pixels.
         /// </summary>
         public int PreviewCount { get; set; } = 0;
+
+        /// <summary>
+        /// Cooperative cancellation, as <c>VideoGenerationParams.CancellationToken</c> is for a clip. The diffusion runtime
+        /// checks it between phases, between denoising steps and between VAE tile rows: a cancelled picture stops at the
+        /// next of those (<see cref="OperationCanceledException"/>), releasing its activations and keeping its weights. A
+        /// host passes its request's token (the server: its image queue job's, which the request's own cancels). The
+        /// default never cancels.
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public CancellationToken CancellationToken { get; set; }
     }
 }

@@ -1006,9 +1006,10 @@ Qwen-Image-2.1 与 Qwen-Image-2.1-Turbo 是共享扩散运行时（`TensorSharp.
 - `QwenImage21Denoiser`（及 `QwenImage21Denoiser.Emit.cs`）把 Transformer 生成为 `GraphProgram`：GGML 图执行器
   在 `ggml_cpu`、`ggml_metal`、`ggml_cuda` 与 `ggml_vulkan` 上运行它们，托管张量执行器在纯 C# 的 `cpu` 后端
   上运行它们。它持有前缀 KV 缓存（先 extract 再 cached；缓存被拒绝时运行整序列），以不合并的方式应用
-  LoRA 插件，在 `--tp` 下切分各块，并在各步之间保留编译好的执行计划。程序按后端选择内核：在
-  `ggml_cuda` 上，每个程序都请求已退役计算图的路由（`GraphWideTokenRoutes`，原生侧为
-  `TSGgml_GraphWideTokenRoutes`）：256 行及以上的 Q4_K 与 Q6_K 乘积走 cuBLAS，无掩码注意力走 cuDNN。
+  LoRA 插件，在 `--tp` 下切分各块，并在各步之间保留编译好的执行计划。程序按后端选择内核：每个程序只携带
+  该模型族的 wide-token profile（`GraphWideTokenProfile`，一个不含阈值的键）；`QwenImage21Tuning` 在 GGML
+  后端登记该键的含义（`GgmlWideTokenLowering`，原生侧为 `TSGgml_GraphWideTokenRoutes`）：在 `ggml_cuda` 上
+  即已退役计算图的路由，256 行及以上的 Q4_K 与 Q6_K 乘积走 cuBLAS，无掩码注意力走 cuDNN。
 - `QwenImage21Canvas` 解析几何：显式尺寸、`TS_QWEN_IMAGE_WIDTH` / `TS_QWEN_IMAGE_HEIGHT` 给出的默认尺寸、
   自动面积（2048×2048，`cpu` 上为 1024×1024）、保留源图尺寸以及参考图尺寸。`QwenImage21Noise` 生成
   Philox 噪声与编辑噪声流（共享的 Philox 采样位于 `SharedDiffusion/PhiloxNoise.cs`），`QwenImage21Layout`

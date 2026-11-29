@@ -144,6 +144,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GetLastError" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetMuseSparkCpuMoeScratchState" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetMuseSparkKv2DUploadPairs" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GetRowInvariantDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetRowsQuantF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetTensorParallelDegree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetVulkanDeviceCount" SymbolType="Function" />
@@ -186,6 +187,8 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphLeaf" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLeafIsResident" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphOp" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphSchemaHash" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphSchemaVersion" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphOutput" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphOverlapSteps" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphPreloadWeights" SymbolType="Function" />
@@ -338,6 +341,7 @@
     <ReferenceNativeSymbol Include="TSGgml_SetHostMoeThreads" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SetNativeEnvironmentVariable" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SetOffloadableBudget" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_SetRowInvariantDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SetVulkanDeviceIndex" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Shutdown" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SoftmaxF32" SymbolType="Function" />

@@ -11,6 +11,11 @@
 //   TS_CONC_REPEATS   timed/correctness runs per concurrency level (default 1)
 //   TS_NEW            decode tokens per request (default 96)
 //   TS_PREFILL        prompt tokens (default 48)
+//   TS_CONC_STAGGER   1: submit a run's requests to the running engine loop (the last may miss the first step);
+//                     default: they are admitted in one step
+//   TS_CONC_TRACE     1: each request's first/last token time, count and finish reason
+//   TS_CONC_LATE_MS   the last request of a run arrives this many ms after the others (its prompt beside their decodes)
+//   TS_CONC_PREFILL_SKEW  request i's prompt has TS_PREFILL + i * skew tokens (its rows decode at other positions)
 using System.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
@@ -50,6 +55,8 @@ using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
 // column-index bugs in batched decode: all columns must then be identical).
 int Salt(int id, int n) => Environment.GetEnvironmentVariable("TS_CONC_SAME_PROMPT") == "1" ? 1000 : 1000 + id*131;
 
+static int EnvSkew(){ var s=Environment.GetEnvironmentVariable("TS_CONC_PREFILL_SKEW"); return !string.IsNullOrEmpty(s)&&int.TryParse(s,out int v)&&v>=0?v:0; }
+
 int requestSerial = 0;
 async Task<(int count, double firstMs, double lastMs, List<int> toks)> RunOne(int id, int salt, Stopwatch wall)
 {
@@ -57,7 +64,8 @@ async Task<(int count, double firstMs, double lastMs, List<int> toks)> RunOne(in
     // solo-reference and concurrent phases can re-adopt a retained fused cache
     // and turns this into a cache-lifecycle test instead of a batching test.
     string requestId = $"r{id}-run{Interlocked.Increment(ref requestSerial)}";
-    var seq = new SequenceState(requestId, MakePrompt(prefill, salt), newTok, blockSize, SamplingConfig.Greedy);
+    // TS_CONC_PREFILL_SKEW: request i's prompt is prefill + i * skew tokens, so the sequences decode at different positions.
+    var seq = new SequenceState(requestId, MakePrompt(prefill + id * EnvSkew(), salt), newTok, blockSize, SamplingConfig.Greedy);
     var handle = engine.SubmitRequest(seq);
     int count=0; double first=-1, last=0; var toks=new List<int>();
     await foreach (var tk in handle.Tokens.ReadAllAsync())
@@ -67,6 +75,10 @@ async Task<(int count, double firstMs, double lastMs, List<int> toks)> RunOne(in
         last=t; count++; toks.Add(tk);
     }
     try { await handle.Completion; } catch {}
+    // TS_CONC_TRACE=1: each request's first/last token time, count and why it finished (to tell an early stop from a
+    // late start when a run's aggregate drops).
+    if (Environment.GetEnvironmentVariable("TS_CONC_TRACE") == "1")
+        Console.WriteLine($"      [trace] {requestId}: first={first:F0} ms last={last:F0} ms tokens={count} finish={seq.FinishReason ?? "?"} lastToken={(toks.Count > 0 ? toks[^1] : -1)}");
     return (count, first, last, toks);
 }
 
@@ -74,7 +86,28 @@ async Task<(double perReq, double agg, List<List<int>> outs)> RunConc(int n, str
 {
     var wall = Stopwatch.StartNew();
     var tasks = new List<Task<(int,double,double,List<int>)>>();
-    for (int i=0;i<n;i++) tasks.Add(RunOne(i, Salt(i,n), wall));
+    // The N requests are admitted in one step ("at once"): the engine's loop waits at a closed compute gate while they are
+    // submitted. Submitted to a running loop, the last could miss the step that admitted the others: one run in six on an
+    // A40 (Qwen3.8 Flash Next, N=4) started r3 230 ms late, its window then stretched and its prompt shared a step with the
+    // others' decodes. TS_CONC_STAGGER=1 submits to the running loop as before.
+    // TS_CONC_LATE_MS: the last request arrives that long after the others (admitted with them), so its prompt lands in a
+    // step beside their decodes: their streams must still match solo.
+    int lateMs = n > 1 ? EnvInt("TS_CONC_LATE_MS", 0) : 0;
+    ComputeGate gate = n > 1 && Environment.GetEnvironmentVariable("TS_CONC_STAGGER") != "1" ? new ComputeGate() : null;
+    if (gate != null) { gate.Close(); engine.ComputeGate = gate; }
+    try
+    {
+        for (int i=0;i<(lateMs > 0 ? n - 1 : n);i++) tasks.Add(RunOne(i, Salt(i,n), wall));
+    }
+    finally
+    {
+        if (gate != null) { gate.Open(); engine.ComputeGate = null; }
+    }
+    if (lateMs > 0)
+    {
+        await Task.Delay(lateMs);
+        tasks.Add(RunOne(n - 1, Salt(n - 1, n), wall));
+    }
     var res = await Task.WhenAll(tasks);
     wall.Stop();
     int total=0; double minFirst=double.MaxValue, maxLast=0; double perReqSum=0;

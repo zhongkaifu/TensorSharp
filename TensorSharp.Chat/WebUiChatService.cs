@@ -182,7 +182,7 @@ namespace TensorSharp.Chat
             // Read only when metrics are collected, so a request pays nothing for them. A server
             // has one service; a later instance (a test) takes the owner name over, and the
             // registrations last as long as the process.
-            TensorSharpMetrics.RegisterMediaGenerationCounter(MediaMetricsOwner, () => Volatile.Read(ref _mediaJobs));
+            TensorSharpMetrics.RegisterMediaGenerationCounter(MediaMetricsOwner, () => _media.Active);
             TensorSharpMetrics.RegisterVideoQueueCounter(MediaMetricsOwner, () => Volatile.Read(ref _videoGenWaiting));
         }
 
@@ -1426,9 +1426,11 @@ namespace TensorSharp.Chat
         /// can switch models has to ask this as well. A job counts from the moment it is
         /// accepted, while it waits behind another, until its worker has left the model.</para>
         /// </summary>
-        public bool IsGeneratingMedia => Volatile.Read(ref _mediaJobs) > 0;
+        public bool IsGeneratingMedia => _media.Active > 0;
 
-        private int _mediaJobs;
+        // The picture and clip jobs: counted from acceptance until their worker leaves the model, each run in a
+        // MediaJobTurn (a use of the model and its GPU lock), whichever driver orders them (MediaJobs.cs).
+        private readonly MediaJobs _media = new();
 
         /// <summary>
         /// Ask the loaded image model's own Qwen3-VL-8B which of <paramref name="options"/> fits
@@ -1457,7 +1459,7 @@ namespace TensorSharp.Chat
             TensorSharp.Models.QwenImage.ImageIntentChoice? choice;
             long elapsedMs;
             bool retired;
-            Interlocked.Increment(ref _mediaJobs);
+            MediaJobs.Ticket job = _media.Accept();
             try
             {
                 if (_svc.Model is not TensorSharp.Models.QwenImage21.QwenImage21DiffusionModel model)
@@ -1498,7 +1500,7 @@ namespace TensorSharp.Chat
             {
                 // The awaited worker has left the model (a cancelled request that never started
                 // one has nothing to wait for), so the job is over either way.
-                Interlocked.Decrement(ref _mediaJobs);
+                job.Dispose();
             }
             if (choice == null)
             {
@@ -1841,6 +1843,17 @@ namespace TensorSharp.Chat
                 throw new LoraApplyException($"{model.ImageModelFamily} takes no LoRA plug-ins.", null);
         }
 
+        /// <summary>
+        /// A picture's turn on <paramref name="model"/> (<see cref="MediaJobTurn"/>), entered on the image queue's thread
+        /// once <paramref name="job"/> runs, as a clip's is under the video lock: refused when the request's model was
+        /// switched, or is being unloaded, while it waited; otherwise held, a use of the model and its GPU lock, until the
+        /// picture is saved, so an unload waits for it. Its checkpoint is the queue job's.
+        /// </summary>
+        private MediaJobTurn EnterImageTurn(TensorSharp.Models.QwenImage.IImageGenerationModel model,
+            TensorSharp.Runtime.Scheduling.Diffusion.DiffusionJobContext job, TensorSharp.Models.QwenImage.ImageGenerationTelemetry telemetry) =>
+            MediaJobTurn.Enter((ModelBase)model, MediaJobKind.Image, () => ReferenceEquals(model, _svc.Model), job.Cancellation,
+                refused: telemetry.MarkRefused, cancelled: telemetry.MarkCancelled, checkpoint: job.Checkpoint);
+
         private async Task<ImageRequestResult> RunImageEditAsync(
             TensorSharp.Models.QwenImage.IImageGenerationModel model,
             string prompt, TensorSharp.Models.QwenImage.QwenImageParams p, List<byte[]> imageBytesList, ILogger logger,
@@ -1856,18 +1869,24 @@ namespace TensorSharp.Chat
             telemetry.SetRequest(prompt, p, imageBytesList.Count);
             var sw = Stopwatch.StartNew();
             int w, h;
-            Interlocked.Increment(ref _mediaJobs);
+            MediaJobs.Ticket accepted = _media.Accept();
             try
             {
                 (w, h) = await _imageQueue.Submit(job =>
                 {
+                    // The model this request found, alive and held (as a clip holds its model) until the PNG is saved.
+                    using MediaJobTurn turn = EnterImageTurn(model, job, telemetry);
                     var inputs = imageBytesList.ConvertAll(bytes => DecodeRequestImage(bytes, "image"));
                     ValidateImageMaskGeometry(p, inputs);
                     ApplyImageLoras(model, loras, logger);
+                    turn.ThrowIfRetiring();
+                    // The job's cancellation (the request's, or the queue's) reaches the runtime, which stops at the next
+                    // phase, step or VAE tile row.
+                    p.CancellationToken = turn.Cancellation;
                     p.OnStep = (_, total, _) =>
                     {
                         // Between steps: the request's cancellation, and a turn for compute work waiting on the model.
-                        job.Checkpoint();
+                        turn.Checkpoint();
                         telemetry.RecordStep(total);
                     };
                     var output = generate ? model.GenerateImage(prompt, p) : model.EditImage(prompt, inputs, p);
@@ -1875,6 +1894,13 @@ namespace TensorSharp.Chat
                     telemetry.SetResult(output.Width, output.Height);
                     return (output.Width, output.Height);
                 }, null, cancellationToken).Completion;
+            }
+            catch (MediaModelUnavailableException ex)
+            {
+                // Switched or being unloaded while the request waited its turn: nothing ran. 503, the server's to fix by
+                // loading a model; a client retries once one is.
+                logger.LogWarning(LogEventIds.UploadReceived, "Image request refused: {Reason}", ex.Message);
+                throw new WebUiRequestRejectedException(503, new { error = ex.Message });
             }
             catch (ArgumentException ex) when (ex is not ArgumentNullException)
             {
@@ -1900,7 +1926,7 @@ namespace TensorSharp.Chat
             {
                 // The awaited worker has left the model (a cancelled request that never
                 // started one has nothing to wait for), so the job is over either way.
-                Interlocked.Decrement(ref _mediaJobs);
+                accepted.Dispose();
             }
             sw.Stop();
             _uploads.RecordFile(outPath);
@@ -2131,7 +2157,7 @@ namespace TensorSharp.Chat
             // disabled previews entirely for auto-step requests (the Web UI default).
             int previewCount = p.Steps > 0 ? Math.Clamp(p.Steps - 1, 0, 8) : 8;
 
-            Interlocked.Increment(ref _mediaJobs);
+            MediaJobs.Ticket accepted = _media.Accept();
             var editTask = Task.Run(async () =>
             {
                 var sw = Stopwatch.StartNew();
@@ -2140,14 +2166,18 @@ namespace TensorSharp.Chat
                     // The model is not thread-safe: the request waits its turn in the image queue (shared with ImageEditAsync).
                     await _imageQueue.Submit(job =>
                     {
+                        // The model this request found, alive and held until the PNG is saved (as in RunImageEditAsync).
+                        using MediaJobTurn turn = EnterImageTurn(editModel, job, imageTelemetry);
                         var inputs = imageBytesList.ConvertAll(bytes => DecodeRequestImage(bytes, "image"));
                         job.Cancellation.ThrowIfCancellationRequested();
                         ValidateImageMaskGeometry(p, inputs);
                         ApplyImageLoras(editModel, loras, logger);
+                        turn.ThrowIfRetiring();
                         p.PreviewCount = previewCount;
+                        p.CancellationToken = turn.Cancellation;
                         p.OnStep = (step, total, preview) =>
                             {
-                                job.Checkpoint();
+                                turn.Checkpoint();
                                 imageTelemetry.RecordStep(total);
                                 // Preview encoding is best-effort: a failure here must degrade to a
                                 // plain progress tick (like the pipeline's own preview-decode guard),
@@ -2181,6 +2211,12 @@ namespace TensorSharp.Chat
                     imageTelemetry.MarkCancelled();
                     channel.Writer.TryWrite(new EditFrame { Final = true, Error = "cancelled" });
                 }
+                catch (MediaModelUnavailableException ex)
+                {
+                    // Switched or being unloaded while the request waited: refused (and marked so) before anything ran.
+                    logger.LogWarning(LogEventIds.UploadReceived, "Image edit (stream) refused: {Reason}", ex.Message);
+                    channel.Writer.TryWrite(new EditFrame { Final = true, Error = ex.Message });
+                }
                 catch (Exception ex)
                 {
                     MarkImageEnded(imageTelemetry, ex);
@@ -2189,7 +2225,7 @@ namespace TensorSharp.Chat
                 }
                 finally
                 {
-                    Interlocked.Decrement(ref _mediaJobs);
+                    accepted.Dispose();
                     imageTelemetry.Dispose();
                     channel.Writer.Complete();
                 }
@@ -2428,19 +2464,22 @@ namespace TensorSharp.Chat
         /// <summary>
         /// Run <paramref name="generate"/> on <paramref name="videoModel"/> under the guard every
         /// clip takes, the plain and the streamed path alike. Generations are serialised
-        /// (<see cref="_videoGenLock"/>); a request that waited behind another must still find
-        /// its model loaded, so a model switched or unloaded meanwhile is refused rather than
-        /// used. The clip holds a use of the model (<see cref="ModelBase.TryEnterUse"/>), which
-        /// an unload waits for, and its <see cref="ModelBase.GpuComputeLock"/>, which the unload
-        /// takes to dispose: the plug-ins, the recipe check, the generation and the save all run
-        /// with the model alive. An unload that began while the plug-ins were being applied (a
-        /// MiniMax-H3 adapter takes seconds to pack) is checked for again before the clip, so it
-        /// is not kept waiting for a whole generation.
+        /// (<see cref="_videoGenLock"/>, the video path's own driver); inside it the clip runs in
+        /// the turn every media job takes (<see cref="MediaJobTurn"/>, shared with the pictures):
+        /// a request that waited behind another must still find its model loaded, so a model
+        /// switched or unloaded meanwhile is refused rather than used, and the clip holds a use of
+        /// the model (<see cref="ModelBase.TryEnterUse"/>), which an unload waits for, and its
+        /// <see cref="ModelBase.GpuComputeLock"/>, which the unload takes to dispose: the plug-ins,
+        /// the recipe check, the generation and the save all run with the model alive. An unload
+        /// that began while the plug-ins were being applied (a MiniMax-H3 adapter takes seconds to
+        /// pack) is checked for again before the clip, so it is not kept waiting for a whole
+        /// generation. <paramref name="generate"/> gets the turn: its cancellation for the model,
+        /// and its checkpoint for the step reports.
         /// </summary>
         private T RunVideoGeneration<T>(
             TensorSharp.Models.Video.IVideoGenerationModel videoModel, IReadOnlyList<LoraSpec> loras,
             string expectedSamplingRecipe, ILogger logger, TensorSharp.Models.Video.VideoClipTelemetry clip,
-            CancellationToken cancellationToken, Func<T> generate)
+            CancellationToken cancellationToken, Func<MediaJobTurn, T> generate)
         {
             // The wait for the lock is the clip's video.queue span, built once the lock is held
             // (nothing runs during a Monitor wait to record it), and the queue gauge. The wait
@@ -2451,53 +2490,25 @@ namespace TensorSharp.Chat
             {
                 Interlocked.Decrement(ref _videoGenWaiting);
                 clip?.AddChild(VideoQueueSpanName, queuedUtc, DateTime.UtcNow);
-                // A request stopped while it waited behind another must not start.
-                if (cancellationToken.IsCancellationRequested)
-                    clip?.MarkCancelled();
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!ReferenceEquals(videoModel, _svc.Model))
-                {
-                    clip?.MarkRefused(VideoRefusedModelChanged);
-                    throw new InvalidOperationException("The selected video model changed while generation was queued.");
-                }
-                var owner = (ModelBase)videoModel;
-                if (!owner.TryEnterUse())
-                {
-                    clip?.MarkRefused(VideoRefusedModelUnloading);
-                    throw new InvalidOperationException("The video model is being unloaded; retry after loading it.");
-                }
+                // A request stopped while it waited behind another does not start; one whose model
+                // was switched or is being unloaded meanwhile is refused.
+                using MediaJobTurn turn = MediaJobTurn.Enter((ModelBase)videoModel, MediaJobKind.Video,
+                    () => ReferenceEquals(videoModel, _svc.Model), cancellationToken,
+                    refused: code => clip?.MarkRefused(code), cancelled: () => clip?.MarkCancelled());
+                ApplyVideoLorasTraced(videoModel, loras, logger, clip);
+                turn.ThrowIfRetiring();
+                CheckSamplingRecipe(videoModel, expectedSamplingRecipe, clip);
                 try
                 {
-                    // Disposal uses the same lock after retiring the model. Keep it
-                    // alive through the entire native call, even beyond the drain timeout.
-                    lock (owner.GpuComputeLock)
-                    {
-                        if (owner.IsRetiring)
-                        {
-                            clip?.MarkRefused(VideoRefusedModelUnloading);
-                            throw new InvalidOperationException("The selected video model is being unloaded.");
-                        }
-                        ApplyVideoLorasTraced(videoModel, loras, logger, clip);
-                        if (owner.IsRetiring)
-                        {
-                            clip?.MarkRefused(VideoRefusedModelUnloading);
-                            throw new InvalidOperationException("The selected video model is being unloaded.");
-                        }
-                        CheckSamplingRecipe(videoModel, expectedSamplingRecipe, clip);
-                        try
-                        {
-                            return generate();
-                        }
-                        catch (Exception ex)
-                        {
-                            // The generation helper marks the model's own failure; this also
-                            // covers the export, the last frame and a stop after the model returned.
-                            clip?.MarkFailed(ex);
-                            throw;
-                        }
-                    }
+                    return generate(turn);
                 }
-                finally { owner.ExitUse(); }
+                catch (Exception ex)
+                {
+                    // The generation helper marks the model's own failure; this also
+                    // covers the export, the last frame and a stop after the model returned.
+                    clip?.MarkFailed(ex);
+                    throw;
+                }
             }
         }
 
@@ -2514,13 +2525,14 @@ namespace TensorSharp.Chat
             // never in the caller's flow; everything under it takes it as an explicit parent.
             var clip = StartVideoClip(p, prompt);
             var sw = Stopwatch.StartNew();
-            Interlocked.Increment(ref _mediaJobs);
+            MediaJobs.Ticket accepted = _media.Accept();
             (TensorSharp.Models.WanVideo.GeneratedVideo video, string codec, bool audioMuxed) result;
             try
             {
                 result = await Task.Run(() => RunVideoGeneration(
-                    videoModel, loras, expectedSamplingRecipe, logger, clip, p.CancellationToken, () =>
+                    videoModel, loras, expectedSamplingRecipe, logger, clip, p.CancellationToken, _ =>
                     {
+                        // The caller's token (a Studio job's, a host's request's) is the turn's: the model has it already.
                         var video = TensorSharp.Models.Video.VideoGenerationTelemetry.Generate(videoModel, prompt, p, clip, logger);
                         p.CancellationToken.ThrowIfCancellationRequested();
                         string codec = SaveVideoMp4(clip, outPath, video, out bool audioMuxed);
@@ -2534,7 +2546,7 @@ namespace TensorSharp.Chat
             }
             finally
             {
-                Interlocked.Decrement(ref _mediaJobs);
+                accepted.Dispose();
                 clip.Dispose();
             }
             sw.Stop();
@@ -2675,7 +2687,7 @@ namespace TensorSharp.Chat
             // ended by the worker: a consumer that stops reading disposes this iterator without
             // waiting for the clip, which runs on until it sees the cancellation.
             var clip = StartVideoClip(p, prompt);
-            Interlocked.Increment(ref _mediaJobs);
+            MediaJobs.Ticket accepted = _media.Accept();
             var genTask = Task.Run(() =>
             {
                 var sw = Stopwatch.StartNew();
@@ -2683,13 +2695,15 @@ namespace TensorSharp.Chat
                 {
                     // The same guard as the plain path: the model this request found, alive and
                     // held for the whole clip, with the request's plug-ins applied.
-                    RunVideoGeneration(videoModel, loras, expectedSamplingRecipe: null, logger, clip, ct, () =>
+                    RunVideoGeneration(videoModel, loras, expectedSamplingRecipe: null, logger, clip, ct, turn =>
                     {
-                        p.CancellationToken = ct;
+                        // The request's cancellation reaches the model (LTX and MiniMax-H3 hand it to the runtime, which
+                        // stops at its next phase or step), and every step report is a place to stop as well.
+                        p.CancellationToken = turn.Cancellation;
                         int generatingThread = Environment.CurrentManagedThreadId;
                         p.OnStep = (step, total) =>
                         {
-                            if (ct.IsCancellationRequested) throw new OperationCanceledException(ct);
+                            turn.Checkpoint();
                             channel.Writer.TryWrite(new VideoFrame { Step = step, Total = total });
                         };
                         // Heartbeats and phase transitions. A phase report made on the
@@ -2700,8 +2714,8 @@ namespace TensorSharp.Chat
                         // down, so those only report and OnStep owns the rest.
                         p.OnProgress = prog =>
                         {
-                            if (ct.IsCancellationRequested && Environment.CurrentManagedThreadId == generatingThread)
-                                throw new OperationCanceledException(ct);
+                            if (Environment.CurrentManagedThreadId == generatingThread)
+                                turn.Checkpoint();
                             channel.Writer.TryWrite(new VideoFrame
                             {
                                 Step = prog.Step, Total = prog.TotalSteps, Phase = prog.Phase,
@@ -2736,7 +2750,7 @@ namespace TensorSharp.Chat
                 {
                     // How the clip ended was marked inside RunVideoGeneration, which can tell a
                     // refusal from a failure; the catches above leave it as it was marked.
-                    Interlocked.Decrement(ref _mediaJobs);
+                    accepted.Dispose();
                     clip.Dispose();
                     channel.Writer.Complete();
                 }
@@ -2801,8 +2815,8 @@ namespace TensorSharp.Chat
         private const string MediaRefusedPayloadTooLarge = "payload_too_large";
         private const string ImageRefusedNotImageModel = "not_an_image_model";
         private const string VideoRefusedNotVideoModel = "not_a_video_model";
-        private const string VideoRefusedModelChanged = "model_changed";
-        private const string VideoRefusedModelUnloading = "model_unloading";
+        // A picture's or clip's model switched or unloading under it: MediaJobTurn's codes, shared by both.
+        private const string VideoRefusedModelChanged = MediaJobTurn.RefusedModelChanged;
         private const string VideoRefusedSamplingRecipe = "sampling_recipe_mismatch";
         private const string VideoRefusedExportUnavailable = "video_export_unavailable";
 

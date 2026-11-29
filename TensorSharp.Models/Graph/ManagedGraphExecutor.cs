@@ -24,6 +24,8 @@ namespace TensorSharp.Models.Graph
         internal static unsafe void Register()
         {
             GraphExecutors.Register(typeof(CpuAllocator), allocator => new ManagedGraphExecutor(allocator));
+            // The managed executor's kept intermediates (a recycling allocator's buffers) go back through DeviceResidency (D02).
+            DeviceResidency.RegisterRecycledHostTrimmer(typeof(RecyclingCpuAllocator), allocator => ((RecyclingCpuAllocator)allocator).Trim());
             // Backends without a kernel for a weight's format run it on the host (their per-op paths do).
             HostQuantizedProduct = (weight, x, rows, y) =>
             {

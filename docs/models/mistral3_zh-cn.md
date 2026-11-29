@@ -244,7 +244,7 @@ hidden ─► narrow(seq_len-1) if prefill
 3. Pad 到 `patch_size` 的整数倍。
 4. 使用 CLIP 默认 mean / std 归一化。
 
-多模态注入器（`ModelMultimodalInjector.cs` 中的 `ProcessMistral3History`）走聊天历史，每张唯一图像跑一次 encoder，并把 `PreparedEmbeddingSpan` 入队，让 embedding 在 `Forward()` 之前落到 prompt 中正确位置。
+家族的提示展开（`Models/Mistral3/Mistral3MultimodalPrompt.cs` 中的 `ProcessMistral3History`，运行在多模态注入器共享的缓存与 span 之上）走聊天历史，每张唯一图像跑一次 encoder，并把 `PreparedEmbeddingSpan` 入队，让 embedding 在 `Forward()` 之前落到 prompt 中正确位置。
 
 ## 5. 参数与配置
 

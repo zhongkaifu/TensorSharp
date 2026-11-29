@@ -1774,6 +1774,13 @@ namespace TensorSharp.GGML
         private static readonly IntPtr ZeroCopySource = Marshal.AllocHGlobal(1);
         public static long CachedBufferBytes(IntPtr key) => GgmlNative.CachedBufferBytes(key);
         public static void SetAsyncCompute(bool enabled) => GgmlNative.SetAsyncCompute(enabled);
+
+        /// <summary>Decode-size ggml-cuda steps compute every row as its one-row step does (opt-in, it costs throughput:
+        /// <see cref="GgmlNative.SetRowInvariantDecode"/>).</summary>
+        public static void SetRowInvariantDecode(bool enabled) => GgmlNative.SetRowInvariantDecode(enabled);
+
+        /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on.</summary>
+        public static bool GetRowInvariantDecode() => GgmlNative.GetRowInvariantDecode();
         public static bool GetAsyncCompute() => GgmlNative.GetAsyncCompute();
 
         /// <summary>
@@ -1788,6 +1795,14 @@ namespace TensorSharp.GGML
 
         public static void HostReadBarrier() => GgmlNative.HostReadBarrier();
         public static bool CanInitializeBackend(GgmlBackendType backendType) => GgmlNative.CanInitialize(backendType);
+
+        /// <summary>The graph op schema the native bridge was built from (TSGgml_GraphSchemaHash / Version): it must equal
+        /// TensorSharp.Graph.GraphOpSchema's, which <see cref="EnsureBackendAvailable"/> checks.</summary>
+        public static (string Hash, int Version) NativeGraphSchema() => GgmlNative.NativeGraphSchema();
+
+        /// <summary>Applies the process-scope native tunables a tensor-parallel load of <paramref name="tpDegree"/> ranks
+        /// needs before its backend initializes (TS_GGML_TP_CUDA_GRAPHS=0: ggml-cuda's graph capture off).</summary>
+        public static void ApplyTensorParallelProcessTunables(int tpDegree) => GgmlNative.ApplyTensorParallelCudaGraphTunable(tpDegree);
         public static void EnsureBackendAvailable(GgmlBackendType backendType) => GgmlNative.EnsureAvailable(backendType);
 
         /// <summary>Env var (read at Vulkan backend init) selecting the Vulkan device index.</summary>

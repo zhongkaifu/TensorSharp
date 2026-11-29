@@ -36,7 +36,7 @@ public sealed class MiniMaxH3ImageSwitchTests : IDisposable
 
     /// <summary>The companions the model resolves beside its denoiser: a text encoder file (only its name is read at load)
     /// and the tiny VAE.</summary>
-    private static void Companions(string dir, MiniMaxH3ImageVaeFixture vae)
+    internal static void Companions(string dir, MiniMaxH3ImageVaeFixture vae)
     {
         File.WriteAllBytes(Path.Combine(dir, "qwen3vl_32b_minimax_h3-Q4_K_M.gguf"), new byte[16]);
         File.Copy(vae.VaePath, Path.Combine(dir, "minimax_h3_image_vae_fp16.safetensors"));

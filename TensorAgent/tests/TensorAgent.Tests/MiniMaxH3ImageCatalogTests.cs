@@ -122,15 +122,23 @@ public sealed class MiniMaxH3ImageCatalogTests
         Assert.Equal(Entry(id).Files.Count, downloads.Count);
     }
 
-    /// <summary>The variables the engine resolves the companions from, as the model reads them.</summary>
+    /// <summary>The variables the engine resolves the companions from, as the model reads them: the load options' variables
+    /// (DiffusionLoadOptions), which the model takes its companions from.</summary>
     [Fact]
     public void TheNamesAndVariablesThisCatalogReliesOnAreTheOnesTheEngineUses()
     {
         string model = ReadSource("TensorSharp.Models/Models/MiniMaxH3Image/MiniMaxH3ImageDiffusionModel.cs");
+        string options = ReadSource("TensorSharp.Models/DiffusionLoadOptions.cs");
+        foreach (string literal in new[]
+                 {
+                     "VideoTextEncoderVariable = \"TS_VIDEO_TEXT_ENCODER\"", "VideoVaeVariable = \"TS_VIDEO_VAE\"",
+                     "VideoTextEncoder = Read(VideoTextEncoderVariable)", "VideoVae = Read(VideoVaeVariable)",
+                 })
+            Assert.Contains(literal, options, StringComparison.Ordinal);
         CatalogModel entry = Entry(Ids[0]);
         foreach (string literal in new[]
                  {
-                     "\"TS_VIDEO_TEXT_ENCODER\"", "\"TS_VIDEO_VAE\"",
+                     "DiffusionOptions.VideoTextEncoder", "DiffusionOptions.VideoVae",
                      $"\"{entry.Files.Single(f => f.Role == CatalogFileRole.TextEncoder).FileName}\"",
                      $"\"{entry.Files.Single(f => f.Role == CatalogFileRole.Vae).FileName}\"",
                  })

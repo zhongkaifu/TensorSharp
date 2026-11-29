@@ -18,12 +18,13 @@ namespace TensorSharp.Models.QwenImage21
     /// edit that keeps its source size samples near its source's own area and returns the source's exact size; a masked edit
     /// returns its source canvas and samples its selection at that size's density, never above the selection's own resolution
     /// (<see cref="EditMask.SamplingDimensions"/>). References are conditioned at about 1 MP (or the sampled area if
-    /// smaller).
+    /// smaller). The default size is the model's (<see cref="QwenImage21Family.DefaultSize"/>, parsed from its load options
+    /// once): the canvas reads no environment.
     /// </summary>
     public static class QwenImage21Canvas
     {
-        public const string DefaultWidthVariable = "TS_QWEN_IMAGE_WIDTH";
-        public const string DefaultHeightVariable = "TS_QWEN_IMAGE_HEIGHT";
+        public const string DefaultWidthVariable = DiffusionLoadOptions.DefaultImageWidthVariable;
+        public const string DefaultHeightVariable = DiffusionLoadOptions.DefaultImageHeightVariable;
 
         /// <summary>The area a request that names none samples at.</summary>
         public const long AutomaticTargetArea = 2048L * 2048;
@@ -48,8 +49,10 @@ namespace TensorSharp.Models.QwenImage21
         private static long AutomaticArea(DiffusionRequest r, BackendType? backend) =>
             !AreaRequested(r) && backend is { } b && IsHostCpu(b) ? HostCpuAutomaticArea : ResolveTargetArea(r);
 
-        /// <summary>Output geometry. <paramref name="backend"/> selects the automatic area (null keeps the native one).</summary>
-        public static (int Width, int Height) ResolveDimensions(DiffusionRequest r, RgbImage reference, BackendType? backend = null)
+        /// <summary>Output geometry. <paramref name="backend"/> selects the automatic area (null keeps the native one);
+        /// <paramref name="defaultSize"/> is the operator's default size (<see cref="DefaultSize(string, string)"/>), or null.</summary>
+        public static (int Width, int Height) ResolveDimensions(DiffusionRequest r, RgbImage reference, BackendType? backend = null,
+            (int Width, int Height)? defaultSize = null)
         {
             int width = r.Width, height = r.Height;
             if (width != 0 || height != 0)
@@ -60,23 +63,24 @@ namespace TensorSharp.Models.QwenImage21
             }
             // The server's default size (--width/--height) stands in only for a request that named neither a size nor an
             // area; an explicit area keeps its own geometry.
-            if (!AreaRequested(r) && DefaultSize() is { } size)
+            if (!AreaRequested(r) && defaultSize is { } size)
                 return size;
             return DimensionsForArea(reference?.Width ?? 1, reference?.Height ?? 1, AutomaticArea(r, backend));
         }
 
         /// <summary>Where a request samples and the size it returns (<see cref="DiffusionCanvas"/>).</summary>
-        public static DiffusionCanvas Resolve(DiffusionRequest r, RgbImage reference, EditMask mask, BackendType? backend = null)
+        public static DiffusionCanvas Resolve(DiffusionRequest r, RgbImage reference, EditMask mask, BackendType? backend = null,
+            (int Width, int Height)? defaultSize = null)
         {
             var kept = KeptSourceSize(r, reference);
             if (mask != null)
             {
-                var (width, height) = ResolveDimensions(r, reference, backend);
+                var (width, height) = ResolveDimensions(r, reference, backend, defaultSize);
                 return new DiffusionCanvas(mask.SamplingDimensions(width, height), (mask.Source.Width, mask.Source.Height));
             }
             if (kept is { } size)
-                return new DiffusionCanvas(KeptSourceSampling(r, reference, backend), size);
-            var sampling = ResolveDimensions(r, reference, backend);
+                return new DiffusionCanvas(KeptSourceSampling(r, reference, backend, defaultSize), size);
+            var sampling = ResolveDimensions(r, reference, backend, defaultSize);
             return new DiffusionCanvas(sampling, sampling);
         }
 
@@ -97,9 +101,10 @@ namespace TensorSharp.Models.QwenImage21
         /// would otherwise sample at, and at about the source's own area between <see cref="KeptSourceSamplingFloor"/> and
         /// that budget.
         /// </summary>
-        public static (int Width, int Height) KeptSourceSampling(DiffusionRequest r, RgbImage source, BackendType? backend = null)
+        public static (int Width, int Height) KeptSourceSampling(DiffusionRequest r, RgbImage source, BackendType? backend = null,
+            (int Width, int Height)? defaultSize = null)
         {
-            long budget = !AreaRequested(r) && DefaultSize() is { } size
+            long budget = !AreaRequested(r) && defaultSize is { } size
                 ? (long)size.Width * size.Height
                 : AutomaticArea(r, backend);
             long own = checked((long)source.Width * source.Height);
@@ -107,19 +112,25 @@ namespace TensorSharp.Models.QwenImage21
         }
 
         /// <summary>Whether <see cref="ResolveDimensions"/> picks <see cref="HostCpuAutomaticArea"/>.</summary>
-        public static bool UsesHostCpuAutomaticSize(DiffusionRequest r, BackendType backend) =>
-            IsHostCpu(backend) && r.Width == 0 && r.Height == 0 && !AreaRequested(r) && DefaultSize() == null;
+        public static bool UsesHostCpuAutomaticSize(DiffusionRequest r, BackendType backend, (int Width, int Height)? defaultSize = null) =>
+            IsHostCpu(backend) && r.Width == 0 && r.Height == 0 && !AreaRequested(r) && defaultSize == null;
 
         // The default-size configuration last warned about, so each one is reported once.
         private static string _defaultSizeWarnedFor;
 
-        /// <summary>The operator's default output size (TS_QWEN_IMAGE_WIDTH/HEIGHT, which the server's --width/--height set), or
-        /// null when there is none usable. Sides that are not multiples of 32 snap down (minimum 32), and a half-configured or
-        /// unparsable pair is ignored; either is reported once per configuration.</summary>
-        public static (int Width, int Height)? DefaultSize()
+        /// <summary><see cref="DefaultSize(string, string)"/> of the process environment's TS_QWEN_IMAGE_WIDTH/HEIGHT (what a
+        /// model loaded without explicit options takes, <see cref="DiffusionLoadOptions.FromEnvironment"/>).</summary>
+        public static (int Width, int Height)? DefaultSize() =>
+            DefaultSize(Environment.GetEnvironmentVariable(DefaultWidthVariable), Environment.GetEnvironmentVariable(DefaultHeightVariable));
+
+        /// <summary>The operator's default output size (<see cref="DiffusionLoadOptions.DefaultImageWidth"/> / height: the
+        /// server's --width/--height, or TS_QWEN_IMAGE_WIDTH/HEIGHT), or null when there is none usable. Sides that are not
+        /// multiples of 32 snap down (minimum 32), and a half-configured or unparsable pair is ignored; either is reported once
+        /// per configuration.</summary>
+        public static (int Width, int Height)? DefaultSize(string configuredWidth, string configuredHeight)
         {
-            string rawWidth = Environment.GetEnvironmentVariable(DefaultWidthVariable)?.Trim();
-            string rawHeight = Environment.GetEnvironmentVariable(DefaultHeightVariable)?.Trim();
+            string rawWidth = configuredWidth?.Trim();
+            string rawHeight = configuredHeight?.Trim();
             bool hasWidth = !string.IsNullOrEmpty(rawWidth), hasHeight = !string.IsNullOrEmpty(rawHeight);
             if (!hasWidth && !hasHeight)
                 return null;

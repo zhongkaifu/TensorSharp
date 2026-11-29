@@ -79,7 +79,7 @@ Per token:
 | prefix reuse across turns (a past turn re-renders as generated) | renderer: raw-token splice, tool rounds from fields | M1 |
 | checkpoints: clone, file, device copies (conv windows with the attention rows) | runtime checkpoints | M1 |
 | the DSpark drafter | runtime | later |
-| vision tower, image preprocessing, image blocks in the template, image rows past the embedding norm | `Inkling2VisionTower`, `Inkling2ImageProcessor`, `ChatTemplate.Inkling2.cs`, `ModelMultimodalInjector`, `StreamInputReadsMediaRows` | section 4 |
+| vision tower, image preprocessing, image blocks in the template, image rows past the embedding norm | `Inkling2VisionTower`, `Inkling2ImageProcessor`, `ChatTemplate.Inkling2.cs`, `Inkling2MultimodalPrompt` (over `IMultimodalPromptContext`), `StreamInputReadsMediaRows` | section 4 |
 | fused kernels (attention with the bias on the fly, depth mixes, controllers, convolutions), NVFP4 experts | TensorSharp-owned kernels | later |
 
 Milestone 1 is the graph path (`RequiresGraphs`) on one device: managed CPU and ggml_cpu against a double-precision

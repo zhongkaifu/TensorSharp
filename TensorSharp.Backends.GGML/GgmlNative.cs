@@ -907,16 +907,21 @@ internal enum GgmlIndexReductionOp
 
         private static void ApplyTensorParallelCudaGraphTunable()
         {
-            if (!string.Equals(Environment.GetEnvironmentVariable("TS_GGML_TP_CUDA_GRAPHS"), "0",
+            string degreeText = Environment.GetEnvironmentVariable("TENSORSHARP_TP_DEGREE");
+            if (int.TryParse(degreeText, System.Globalization.NumberStyles.Integer,
+                              System.Globalization.CultureInfo.InvariantCulture, out int degree))
+                ApplyTensorParallelCudaGraphTunable(degree);
+        }
+
+        /// <summary>The opt-out TS_GGML_TP_CUDA_GRAPHS=0 for a load of <paramref name="tpDegree"/> tensor-parallel ranks:
+        /// GGML_CUDA_DISABLE_GRAPHS for ggml-cuda, which latches it when its backend initializes (a process-scope setting).
+        /// The loader calls it with the placement it resolved (ModelBase.Create), before any backend comes up; the static
+        /// initializer still honours a degree set in the environment.</summary>
+        internal static void ApplyTensorParallelCudaGraphTunable(int tpDegree)
+        {
+            if (tpDegree <= 1 || !string.Equals(Environment.GetEnvironmentVariable("TS_GGML_TP_CUDA_GRAPHS"), "0",
                                StringComparison.Ordinal))
                 return;
-
-            string degreeText = Environment.GetEnvironmentVariable("TENSORSHARP_TP_DEGREE");
-            if (!int.TryParse(degreeText, System.Globalization.NumberStyles.Integer,
-                              System.Globalization.CultureInfo.InvariantCulture, out int degree)
-                || degree <= 1)
-                return;
-
             SetNativeEnvironmentVariable("GGML_CUDA_DISABLE_GRAPHS", "1", overwrite: false);
         }
 
@@ -1029,6 +1034,51 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_IsBackendAvailable(int backendType);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial IntPtr TSGgml_GraphSchemaHash();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_GraphSchemaVersion();
+
+        private static volatile bool s_graphSchemaChecked;
+
+        internal static (string Hash, int Version) NativeGraphSchema()
+            => (Marshal.PtrToStringAnsi(TSGgml_GraphSchemaHash()) ?? string.Empty, TSGgml_GraphSchemaVersion());
+
+        /// <summary>
+        /// The graph op schema the native bridge was built from must be the managed side's (both are generated from
+        /// TensorSharp.Core/Graph/Schema/graph-ops.json): a library built from another schema would read op codes, operands or
+        /// parameter slots differently. Checked once, when a GGML backend initializes; a mismatch, or a library that predates
+        /// the handshake, is refused with what to rebuild.
+        /// </summary>
+        public static void EnsureGraphSchema()
+        {
+            if (s_graphSchemaChecked) return;
+            string native;
+            int version;
+            try
+            {
+                native = Marshal.PtrToStringAnsi(TSGgml_GraphSchemaHash()) ?? string.Empty;
+                version = TSGgml_GraphSchemaVersion();
+            }
+            catch (EntryPointNotFoundException ex)
+            {
+                throw new InvalidOperationException(
+                    "The native GGML bridge predates the graph op schema handshake (no TSGgml_GraphSchemaHash). Rebuild "
+                    + "`TensorSharp.GGML.Native` from this checkout.", ex);
+            }
+            const string managed = global::TensorSharp.Graph.GraphOpSchema.Hash;
+            const int managedVersion = global::TensorSharp.Graph.GraphOpSchema.Version;
+            if (!string.Equals(native, managed, StringComparison.Ordinal) || version != managedVersion)
+                throw new InvalidOperationException(
+                    $"The native GGML bridge was built from graph op schema v{version} ({native}); the managed code is v"
+                    + $"{managedVersion} ({managed}). Rebuild `TensorSharp.GGML.Native` from this checkout "
+                    + "(and regenerate with `dotnet run --project eng/graph-schema` after editing the schema).");
+            s_graphSchemaChecked = true;
+        }
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -2738,8 +2788,16 @@ internal enum GgmlIndexReductionOp
                 ApplyVulkanDeviceFromEnvironment();
             }
 
+            // ggml keeps one backend type per process (ggml_ops_core.cpp's ensure_backend): a process-scope setting, claimed
+            // once (D04). A second type is refused here with who took the first, before the native call fails without saying.
+            const string BackendSetting = "ggml.backend";
+            if (ProcessSettings.TryGet(BackendSetting, out string heldBackend, out string heldOwner)
+                && !string.Equals(heldBackend, backendType.ToString(), StringComparison.Ordinal))
+                throw new ProcessSettingConflictException(BackendSetting, heldBackend, heldOwner, backendType.ToString(),
+                    $"the GGML {backendType} backend");
             try
             {
+                EnsureGraphSchema();
                 if (TSGgml_IsBackendAvailable((int)backendType) == 0)
                 {
                     string backendName = backendType switch
@@ -2751,6 +2809,7 @@ internal enum GgmlIndexReductionOp
                     };
                     throw new InvalidOperationException($"Failed to initialize {backendName}. {GetBackendAvailabilityHint(backendType)}");
                 }
+                ProcessSettings.Claim(BackendSetting, backendType.ToString(), $"the GGML {backendType} backend");
             }
             catch (DllNotFoundException ex)
             {
@@ -3962,6 +4021,29 @@ internal enum GgmlIndexReductionOp
         {
             TSGgml_SetHostMoeThreads(threads);
         }
+
+        /// <summary>
+        /// Decode-size steps (2-8 rows) on ggml-cuda compute every row as its one-row step does: float matrices with each row
+        /// on the broadcast axis, products of experts one row at a time (the shared runtime's graph builder). A batched
+        /// greedy request then decodes what it decodes in these steps alone, at the price of reading float matrices once a row:
+        /// Qwen3.8 Flash Next's four-request decode on an A40 ran at 111 tok/s against 139 (BF16 hyper-connection matrices), 130
+        /// against 143 (their Q8_0 copies), one request at 61.9 against 62.6. Quantized matrices keep ggml's products, and a
+        /// family's other kernels theirs: Flash Next's logits still part from the one-row step's beside another sequence, though
+        /// its four greedy requests decoded their solo streams. Off by default; <c>TS_GGML_ROW_INVARIANT_DECODE=1</c> turns it on
+        /// at context creation.
+        /// </summary>
+        public static void SetRowInvariantDecode(bool enabled) => TSGgml_SetRowInvariantDecode(enabled ? 1 : 0);
+
+        /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on.</summary>
+        public static bool GetRowInvariantDecode() => TSGgml_GetRowInvariantDecode() != 0;
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial void TSGgml_SetRowInvariantDecode(int enabled);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_GetRowInvariantDecode();
 
         /// <summary>True if async compute is currently enabled on the GGML backend.</summary>
         public static bool GetAsyncCompute()

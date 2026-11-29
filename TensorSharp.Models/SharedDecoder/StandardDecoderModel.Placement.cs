@@ -132,7 +132,7 @@ namespace TensorSharp.Models
         /// the host, and the group is this process's own devices (a distributed group's ranks of other nodes run the per-op
         /// path's collectives); the executor runs ranks of <paramref name="tp"/> devices over the mesh's stages.</summary>
         private bool RankGraphsServe(int tp)
-            => GraphLoweringEnabled && AttentionLowers && RanksLower && !MoeCpuOffloadConfig.IsEnabled
+            => GraphLoweringEnabled && AttentionLowers && RanksLower && !MoeOffload.IsEnabled
                && StepAdapter == null && GlobalTpDegree == _mesh.DeviceCount && TpRankOffset == 0
                && ExecutorFor(_mesh.Allocator(0, 0)) switch
                {
@@ -280,111 +280,180 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- sharding
 
+        /// <summary>The weight layout this load sharded under (D06), or null without tensor parallelism.</summary>
+        public WeightShardPlan WeightShardPlan { get; private set; }
+
         /// <summary>
-        /// Shard every layer's projections for its stage's tensor-parallel group, with the
-        /// existing (tested) sharding helpers bound to that group in turn: column-parallel
-        /// Q/K/V and gate/up (segment-aware when fused), row-parallel attention output and down.
+        /// Shard every layer's projections for its stage's tensor-parallel group (D06): the stage's layout is first stated as
+        /// <see cref="WeightShardSpec"/>s (<see cref="DescribeStageWeights"/>: column-parallel Q/K/V and gate/up, segment-aware
+        /// when fused, row-parallel attention output and down, routed and shared experts, the vectors that follow a
+        /// column-parallel output), then applied by the existing (tested) sharding helpers bound to that group in turn.
         /// </summary>
         private void ShardForMesh()
         {
+            var plan = new WeightShardPlan();
             for (int stage = 0; stage < _mesh.Stages; stage++)
             {
                 using IDisposable bound = BindTensorParallelGroup(_mesh.Group(stage));
-                var columns = new List<string>();
-                var rows = new List<string>();
-                for (int l = 0; l < Config.NumLayers; l++)
-                {
-                    if (!OwnsLayer(l) || _mesh.StageOf(l) != stage) continue;
-                    string p = $"blk.{l}.";
-                    int qRows = Config.NumHeads * KeyDimOf(l) * (GatedAttentionOutput ? 2 : 1);
-                    if (!HasMixer(l)) { }   // a feed-forward layer (LayerHasMixer)
-                    else if (_recurrentLayer[l])
-                        ShardRecurrentLayer(l);
-                    else if (_qkvFused[l])
-                    {
-                        ShardConcatenatedColumnParallel(p + "attn_qkv.weight",
-                            qRows, KvHeadsOf(l) * KeyDimOf(l), KvHeadsOf(l) * ValueDimOf(l));
-                        // The fused [q | k | v] bias (FuseProjectionBiases): each rank's blocks of the three, as its product's rows.
-                        if (AttentionProjectionsHaveBiases)
-                            ShardVectorSegments(p + "attn_qkv.bias", qRows, KvHeadsOf(l) * KeyDimOf(l), KvHeadsOf(l) * ValueDimOf(l));
-                    }
-                    else if (SharesKv(l))
-                    {
-                        columns.Add(p + "attn_q.weight");   // a KV-shared layer projects its queries only
-                        if (AttentionProjectionsHaveBiases) ShardVectorSegments(p + "attn_q.bias", qRows);
-                    }
-                    else
-                    {
-                        columns.AddRange(new[] { p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight" });
-                        if (AttentionProjectionsHaveBiases)
-                        {
-                            ShardVectorSegments(p + "attn_q.bias", qRows);
-                            ShardVectorSegments(p + "attn_k.bias", KvHeadsOf(l) * KeyDimOf(l));
-                            ShardVectorSegments(p + "attn_v.bias", KvHeadsOf(l) * ValueDimOf(l));
-                        }
-                    }
-                    if (IsAttentionLayer(l))
-                        columns.AddRange(HeadParallelLayerWeights(l));   // per-head rows, in the query's head blocks
-                    // Per-head attention sinks: a rank's own heads, as its queries.
-                    if (IsAttentionLayer(l) && AttentionSinksWeight(l) is { } sinks)
-                        ShardVectorSegments(sinks, Config.NumHeads);
-                    if (IsAttentionLayer(l))
-                        rows.Add(p + "attn_output.weight");
-                    if (!HasFeedForward(l)) continue;   // a mixer layer (LayerHasFeedForward)
-                    if (_gateUpFused[l])
-                        ShardFusedGateUpColumnParallel(p + "ffn_gate_up.weight");
-                    else
-                        columns.AddRange(new[] { p + "ffn_gate.weight", p + "ffn_up.weight" });
-                    rows.Add(p + "ffn_down.weight");
-                    if (_rankGraphs && _moeLayer[l])
-                    {
-                        // Each routed expert and the shared expert split by their width, like a dense feed-forward:
-                        // every rank runs every selected expert's slice. GGML's mul_mat_id reads one stacked tensor, so
-                        // there each rank gets its own stack; other executors take the members one at a time.
-                        // A fused [gate | up] stack (Gemma 4's ffn_gate_up_exps) splits each half by the ranks, so a rank's
-                        // slice of an expert is [gate_r | up_r].
-                        bool fusedExperts = _stackedExpertWeights.ContainsKey(p + "ffn_gate_up_exps.weight");
-                        if (IsGgmlBackend)
-                        {
-                            if (fusedExperts)
-                                ShardStackedExperts(p + "ffn_gate_up_exps.weight", columns: true, stage, halves: true);
-                            else
-                            {
-                                // Experts without a gate (Nemotron-H's ReLU^2 experts) split their up stack alone.
-                                if (_stackedExpertWeights.ContainsKey(p + "ffn_gate_exps.weight"))
-                                    ShardStackedExperts(p + "ffn_gate_exps.weight", columns: true, stage);
-                                ShardStackedExperts(p + "ffn_up_exps.weight", columns: true, stage);
-                            }
-                            ShardStackedExperts(p + "ffn_down_exps.weight", columns: false, stage);
-                        }
-                        else
-                        {
-                            if (fusedExperts)
-                            {
-                                foreach (string member in _stackedExpertMemberNames.Where(n => n.StartsWith(p + "ffn_gate_up_exps.", StringComparison.Ordinal)).ToArray())
-                                    ShardFusedGateUpColumnParallel(member);
-                                // The members by name: the prefix would take the per-expert output scales (ffn_down_exps.scale), read whole.
-                                rows.AddRange(_stackedExpertMemberNames.Where(n => n.StartsWith(p + "ffn_down_exps.", StringComparison.Ordinal)));
-                            }
-                            else
-                            {
-                                // The members by name: the prefixes would take the per-expert scales (ffn_up_exps.scale) too.
-                                columns.AddRange(_stackedExpertMemberNames.Where(n => n.StartsWith(p + "ffn_gate_exps.", StringComparison.Ordinal)
-                                    || n.StartsWith(p + "ffn_up_exps.", StringComparison.Ordinal)));
-                                rows.AddRange(_stackedExpertMemberNames.Where(n => n.StartsWith(p + "ffn_down_exps.", StringComparison.Ordinal)));
-                            }
-                        }
-                        columns.AddRange(new[] { p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight" });
-                        rows.Add(p + "ffn_down_shexp.weight");
-                        // Per-expert biases of the gate and up rows (GPT-OSS's ffn_{gate,up}_exps.bias, [E, ff]): each rank's slice
-                        // of every expert's width, as its stacks'. The down bias stays whole: a family adds it on rank 0 only.
-                        ShardExpertBiasColumns(p + "ffn_gate_exps.bias");
-                        ShardExpertBiasColumns(p + "ffn_up_exps.bias");
-                    }
-                }
-                ShardWeightsForTensorParallelism(columns, rows);
+                List<WeightShardSpec> specs = DescribeStageWeights(stage);
+                ApplyShardSpecs(specs, stage);
+                foreach (WeightShardSpec spec in specs) plan.Add(spec);
                 if (stage == _mesh.Stages - 1) ShardHeadByVocab();
             }
+            WeightShardPlan = plan;
+        }
+
+        /// <summary>Where a weight ended up after sharding, for the descriptor tests: per rank, whole, or not loaded.</summary>
+        internal (bool Sharded, bool Whole) WeightResidencyForTests(string name)
+            => (_tpWeights.ContainsKey(name) || _tpQuantWeights.ContainsKey(name), _weights.ContainsKey(name) || _quantWeights.ContainsKey(name));
+
+        /// <summary>The tensor-parallel layout of the layers <paramref name="stage"/> owns, in the order it is applied.</summary>
+        internal List<WeightShardSpec> DescribeStageWeights(int stage)
+        {
+            var specs = new List<WeightShardSpec>();
+            void Matrix(string name, WeightRole role, int layer, WeightShardAxis axis, bool pattern = false)
+                => specs.Add(new WeightShardSpec(name, role, layer, axis, WeightStorage.Matrix, IsPattern: pattern));
+            void Vector(string name, WeightRole role, int layer, params int[] segments)
+                => specs.Add(new WeightShardSpec(name, role, layer, WeightShardAxis.OutputRows, WeightStorage.Vector, segments));
+            for (int l = 0; l < Config.NumLayers; l++)
+            {
+                if (!OwnsLayer(l) || _mesh.StageOf(l) != stage) continue;
+                string p = $"blk.{l}.";
+                int qRows = Config.NumHeads * KeyDimOf(l) * (GatedAttentionOutput ? 2 : 1);
+                int kRows = KvHeadsOf(l) * KeyDimOf(l), vRows = KvHeadsOf(l) * ValueDimOf(l);
+                if (!HasMixer(l)) { }   // a feed-forward layer (LayerHasMixer)
+                else if (_recurrentLayer[l])
+                    specs.Add(new WeightShardSpec(p + "*", WeightRole.RecurrentMixer, l, WeightShardAxis.FamilyDefined, WeightStorage.FamilyOwned));
+                else if (_qkvFused[l])
+                {
+                    specs.Add(new WeightShardSpec(p + "attn_qkv.weight", WeightRole.AttentionQkv, l, WeightShardAxis.OutputRows,
+                        WeightStorage.Matrix, new[] { qRows, kRows, vRows }));
+                    // The fused [q | k | v] bias (FuseProjectionBiases): each rank's blocks of the three, as its product's rows.
+                    if (AttentionProjectionsHaveBiases) Vector(p + "attn_qkv.bias", WeightRole.AttentionQkv, l, qRows, kRows, vRows);
+                }
+                else if (SharesKv(l))
+                {
+                    Matrix(p + "attn_q.weight", WeightRole.AttentionQuery, l, WeightShardAxis.OutputRows);   // a KV-shared layer projects its queries only
+                    if (AttentionProjectionsHaveBiases) Vector(p + "attn_q.bias", WeightRole.AttentionQuery, l, qRows);
+                }
+                else
+                {
+                    Matrix(p + "attn_q.weight", WeightRole.AttentionQuery, l, WeightShardAxis.OutputRows);
+                    Matrix(p + "attn_k.weight", WeightRole.AttentionKey, l, WeightShardAxis.OutputRows);
+                    Matrix(p + "attn_v.weight", WeightRole.AttentionValue, l, WeightShardAxis.OutputRows);
+                    if (AttentionProjectionsHaveBiases)
+                    {
+                        Vector(p + "attn_q.bias", WeightRole.AttentionQuery, l, qRows);
+                        Vector(p + "attn_k.bias", WeightRole.AttentionKey, l, kRows);
+                        Vector(p + "attn_v.bias", WeightRole.AttentionValue, l, vRows);
+                    }
+                }
+                if (IsAttentionLayer(l))
+                {
+                    foreach (string perHead in HeadParallelLayerWeights(l))   // per-head rows, in the query's head blocks
+                        Matrix(perHead, WeightRole.AttentionPerHead, l, WeightShardAxis.OutputRows, pattern: true);
+                    // Per-head attention sinks: a rank's own heads, as its queries.
+                    if (AttentionSinksWeight(l) is { } sinks) Vector(sinks, WeightRole.AttentionSinks, l, Config.NumHeads);
+                    Matrix(p + "attn_output.weight", WeightRole.AttentionOutput, l, WeightShardAxis.InputColumns);
+                }
+                if (!HasFeedForward(l)) continue;   // a mixer layer (LayerHasFeedForward)
+                if (_gateUpFused[l])
+                    specs.Add(new WeightShardSpec(p + "ffn_gate_up.weight", WeightRole.FeedForwardGateUp, l, WeightShardAxis.OutputRows,
+                        WeightStorage.Matrix, Halves: true));
+                else
+                {
+                    Matrix(p + "ffn_gate.weight", WeightRole.FeedForwardGate, l, WeightShardAxis.OutputRows);
+                    Matrix(p + "ffn_up.weight", WeightRole.FeedForwardUp, l, WeightShardAxis.OutputRows);
+                }
+                Matrix(p + "ffn_down.weight", WeightRole.FeedForwardDown, l, WeightShardAxis.InputColumns);
+                if (!(_rankGraphs && _moeLayer[l])) continue;
+                // Each routed expert and the shared expert split by their width, like a dense feed-forward: every rank runs
+                // every selected expert's slice. GGML's mul_mat_id reads one stacked tensor, so there each rank gets its own
+                // stack; other executors take the members one at a time. A fused [gate | up] stack (Gemma 4's
+                // ffn_gate_up_exps) splits each half by the ranks, so a rank's slice of an expert is [gate_r | up_r].
+                bool fusedExperts = _stackedExpertWeights.ContainsKey(p + "ffn_gate_up_exps.weight");
+                void Stack(string name, WeightRole role, WeightShardAxis axis, bool halves = false)
+                    => specs.Add(new WeightShardSpec(name, role, l, axis, WeightStorage.ExpertStack, Halves: halves));
+                void Members(string prefix, WeightRole role, WeightShardAxis axis, bool halves = false)
+                {
+                    // The members by name: the prefix would take the per-expert scales (ffn_up_exps.scale), read whole.
+                    foreach (string member in _stackedExpertMemberNames.Where(n => n.StartsWith(prefix, StringComparison.Ordinal)))
+                        specs.Add(new WeightShardSpec(member, role, l, axis, WeightStorage.ExpertMember, Halves: halves));
+                }
+                if (IsGgmlBackend)
+                {
+                    if (fusedExperts)
+                        Stack(p + "ffn_gate_up_exps.weight", WeightRole.ExpertGateUp, WeightShardAxis.OutputRows, halves: true);
+                    else
+                    {
+                        // Experts without a gate (Nemotron-H's ReLU^2 experts) split their up stack alone.
+                        if (_stackedExpertWeights.ContainsKey(p + "ffn_gate_exps.weight"))
+                            Stack(p + "ffn_gate_exps.weight", WeightRole.ExpertGate, WeightShardAxis.OutputRows);
+                        Stack(p + "ffn_up_exps.weight", WeightRole.ExpertUp, WeightShardAxis.OutputRows);
+                    }
+                    Stack(p + "ffn_down_exps.weight", WeightRole.ExpertDown, WeightShardAxis.InputColumns);
+                }
+                else if (fusedExperts)
+                {
+                    Members(p + "ffn_gate_up_exps.", WeightRole.ExpertGateUp, WeightShardAxis.OutputRows, halves: true);
+                    Members(p + "ffn_down_exps.", WeightRole.ExpertDown, WeightShardAxis.InputColumns);
+                }
+                else
+                {
+                    // Gate and up members in the order the loader recorded them (one pass over both prefixes).
+                    foreach (string member in _stackedExpertMemberNames.Where(n => n.StartsWith(p + "ffn_gate_exps.", StringComparison.Ordinal)
+                        || n.StartsWith(p + "ffn_up_exps.", StringComparison.Ordinal)))
+                        specs.Add(new WeightShardSpec(member, member.StartsWith(p + "ffn_gate_exps.", StringComparison.Ordinal)
+                            ? WeightRole.ExpertGate : WeightRole.ExpertUp, l, WeightShardAxis.OutputRows, WeightStorage.ExpertMember));
+                    Members(p + "ffn_down_exps.", WeightRole.ExpertDown, WeightShardAxis.InputColumns);
+                }
+                Matrix(p + "ffn_gate_shexp.weight", WeightRole.SharedExpertGate, l, WeightShardAxis.OutputRows);
+                Matrix(p + "ffn_up_shexp.weight", WeightRole.SharedExpertUp, l, WeightShardAxis.OutputRows);
+                Matrix(p + "ffn_down_shexp.weight", WeightRole.SharedExpertDown, l, WeightShardAxis.InputColumns);
+                // Per-expert biases of the gate and up rows (GPT-OSS's ffn_{gate,up}_exps.bias, [E, ff]): each rank's slice of
+                // every expert's width, as its stacks'. The down bias stays whole: a family adds it on rank 0 only.
+                specs.Add(new WeightShardSpec(p + "ffn_gate_exps.bias", WeightRole.ExpertBias, l, WeightShardAxis.OutputRows, WeightStorage.ExpertBias));
+                specs.Add(new WeightShardSpec(p + "ffn_up_exps.bias", WeightRole.ExpertBias, l, WeightShardAxis.OutputRows, WeightStorage.ExpertBias));
+            }
+            return specs;
+        }
+
+        /// <summary>
+        /// Shards <paramref name="specs"/> with the helper each storage and axis takes: the vectors, fused projections, expert
+        /// stacks and family-owned layouts as they come, the plain column- and row-parallel matrices together at the end.
+        /// </summary>
+        private void ApplyShardSpecs(IReadOnlyList<WeightShardSpec> specs, int stage)
+        {
+            var columns = new List<string>();
+            var rows = new List<string>();
+            foreach (WeightShardSpec spec in specs)
+            {
+                switch (spec.Storage)
+                {
+                    case WeightStorage.FamilyOwned:
+                        ShardRecurrentLayer(spec.Layer);
+                        break;
+                    case WeightStorage.Vector:
+                        ShardVectorSegments(spec.Name, spec.Segments.ToArray());
+                        break;
+                    case WeightStorage.ExpertStack:
+                        ShardStackedExperts(spec.Name, columns: spec.Axis == WeightShardAxis.OutputRows, stage, halves: spec.Halves);
+                        break;
+                    case WeightStorage.ExpertBias:
+                        ShardExpertBiasColumns(spec.Name);
+                        break;
+                    case WeightStorage.Matrix or WeightStorage.ExpertMember when spec.Segments != null:
+                        ShardConcatenatedColumnParallel(spec.Name, spec.Segments.ToArray());
+                        break;
+                    case WeightStorage.Matrix or WeightStorage.ExpertMember when spec.Halves:
+                        ShardFusedGateUpColumnParallel(spec.Name);
+                        break;
+                    case WeightStorage.Matrix or WeightStorage.ExpertMember:
+                        (spec.Axis == WeightShardAxis.OutputRows ? columns : rows).Add(spec.Name);
+                        break;
+                }
+            }
+            ShardWeightsForTensorParallelism(columns, rows);
         }
 
         /// <summary>

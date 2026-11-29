@@ -324,7 +324,7 @@ multi-modal RoPE; when absent, plain NeoX RoPE is used.
 
 An image whose merged grid is H x W takes H*W rows of the KV cache but only
 max(H, W) rotary positions. The injector lays the prompt out the way HF and
-SGLang `get_rope_index` do (`ModelMultimodalInjector.LayoutQwenVLPrompt`):
+SGLang `get_rope_index` do (`QwenVLMultimodalPrompt.LayoutQwenVLPrompt`):
 the tokens of the span sit at `(base, base + h, base + w)`, and the text after
 it resumes at `base + max(H, W)`. Every token past that position table sits at
 

@@ -67,11 +67,11 @@ public sealed class NemotronAudioInputTests
             new() { Role = "user", AudioPaths = new() { "audio3" } },
         };
         var tokens = new List<int> { 1, 27, 2, 18, 3, 27, 4, 27 };
-        var plan = ModelMultimodalInjector.PlanNemotronMedia(history, tokens, 18, 27);
+        var plan = NemotronMultimodalPrompt.PlanNemotronMedia(history, tokens, 18, 27);
         Assert.Equal(new[] { (1, true, "audio1"), (3, false, "image1"), (5, true, "audio2"), (7, true, "audio3") }, plan);
         Assert.Equal(new[] { 1, 27, 2, 18, 3, 27, 4, 27 }, tokens);
-        Assert.Throws<InvalidOperationException>(() => ModelMultimodalInjector.PlanNemotronMedia(history, new List<int> { 18, 27 }, 18, 27));
-        Assert.Throws<InvalidOperationException>(() => ModelMultimodalInjector.PlanNemotronMedia(history, tokens, 18, -1));
+        Assert.Throws<InvalidOperationException>(() => NemotronMultimodalPrompt.PlanNemotronMedia(history, new List<int> { 18, 27 }, 18, 27));
+        Assert.Throws<InvalidOperationException>(() => NemotronMultimodalPrompt.PlanNemotronMedia(history, tokens, 18, -1));
     }
 
     [Fact]

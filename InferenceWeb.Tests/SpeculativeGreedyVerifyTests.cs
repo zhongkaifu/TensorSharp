@@ -305,8 +305,9 @@ public partial class SpeculativeExecutionTests
             using (embeddings) Assert.Equal(new[] { 11f, 12f }, embeddings.GetElementsAsFloat(2));
             Delivered++;
         }
-        List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(ModelMultimodalInjector injector, List<ChatMessage> history, List<int> tokens)
+        List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(IMultimodalPromptContext context, List<ChatMessage> history, List<int> tokens)
         {
+            var injector = (ModelMultimodalInjector)context;
             int index = 0;
             foreach (var message in history)
             {

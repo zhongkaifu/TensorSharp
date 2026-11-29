@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using TensorSharp.GGML;
+using TensorSharp.Graph;
 using TensorSharp.Runtime;
 
 namespace TensorSharp.Models
@@ -38,14 +39,30 @@ namespace TensorSharp.Models
         /// copies went.</summary>
         public static int Release(params IGgmlHostMemoryOwner[] owners)
         {
+            var (ranges, keys) = Collect(owners);
+            int dropped = GgmlBasicOps.ReleaseHostRanges(ranges, keys);
+            GgmlBasicOps.ResetSharedGraphCaches();
+            return dropped;
+        }
+
+        /// <summary>The same release through <paramref name="allocator"/>'s backend (D02: <see cref="DeviceResidency.ReleaseHostRanges"/>,
+        /// which the GGML backends register as the release above): for a family that holds an allocator rather than knowing
+        /// its backend. A backend that keeps no copies by host range releases nothing, and the owners are not asked.</summary>
+        public static int Release(IAllocator allocator, params IGgmlHostMemoryOwner[] owners)
+        {
+            if (!DeviceResidency.ReleasesHostRanges(allocator)) return 0;
+            var (ranges, keys) = Collect(owners);
+            return DeviceResidency.ReleaseHostRanges(allocator, ranges, keys);
+        }
+
+        private static (List<(IntPtr Base, long Length)> Ranges, List<IntPtr> Keys) Collect(IGgmlHostMemoryOwner[] owners)
+        {
             var ranges = new List<(IntPtr Base, long Length)>();
             var keys = new List<IntPtr>();
             foreach (IGgmlHostMemoryOwner owner in owners)
                 owner?.CollectHostMemory(ranges, keys);
             keys.RemoveAll(k => k == IntPtr.Zero);
-            int dropped = GgmlBasicOps.ReleaseHostRanges(ranges, keys);
-            GgmlBasicOps.ResetSharedGraphCaches();
-            return dropped;
+            return (ranges, keys);
         }
 
         /// <summary>The ranges a GGUF file has mapped (also those it has unmapped since), without mapping anything.</summary>

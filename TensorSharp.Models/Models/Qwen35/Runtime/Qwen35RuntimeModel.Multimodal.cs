@@ -12,9 +12,10 @@ using TensorSharp.Runtime;
 namespace TensorSharp.Models
 {
     /// <summary>
-    /// Qwen 3.5's multimodal contract on the runtime: the Qwen-VL tower, the injector's image-pad
-    /// expansion, and its (T, H, W) position tables, which the runtime rotates with the family's
-    /// interleaved M-RoPE sections (images and their media rows are the runtime's generic path).
+    /// Qwen 3.5's multimodal contract on the runtime: the Qwen-VL tower, the family's image-pad
+    /// expansion (<see cref="QwenVLMultimodalPrompt"/>), and its (T, H, W) position tables, which
+    /// the runtime rotates with the family's interleaved M-RoPE sections (images and their media
+    /// rows are the runtime's generic path).
     /// </summary>
     public partial class Qwen35RuntimeModel : IVisionCapableModel, IMRoPEPositionSink, IMultimodalPromptExpander
     {
@@ -39,8 +40,8 @@ namespace TensorSharp.Models
         void IMRoPEPositionSink.SetMRoPEPositions(int[] flatThw) => StagePositionTable(flatThw);
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> inputTokens)
-            => injector.ProcessQwenVLHistory(VisionEncoder, history, inputTokens);
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
+            => QwenVLMultimodalPrompt.ProcessQwenVLHistory(context, this, VisionEncoder, history, inputTokens);
 
         public override void Dispose()
         {

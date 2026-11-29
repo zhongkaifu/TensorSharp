@@ -132,7 +132,7 @@ DeepSeek V4 把一个**块级**草稿器接入了同一套核心：它的 DSpark
 3. 自回归模型实现 `Forward(int[] tokens) → float[]`：embedding → 可选多模态注入 → transformer 层 → final norm → LM head → logits 拷贝。扩散模型需要明确记录替代 sampler 入口，并让不支持的自回归路径显式失败。
 4. 实现 `ResetKVCache()` 与 `Dispose()`；如支持 KV 缓存复用则实现 `TruncateKVCache()`。
 5. 在 `TensorSharp.Models/Models/<Name>/<Name>Architecture.cs` 中声明架构插件——一个 `ModelArchitectureDescriptor`，写明 GGUF `general.architecture` 别名、工厂方法，以及所有非默认项（多卡模式及其原因、mmproj 伴随文件名提示、面向无元数据 GGUF 的张量检测器、进程级原生调优开关）——然后在 `TensorSharp.Models/Architecture/BuiltInArchitectures.cs` 里为它加**一行**。不再有需要扩展的 switch：`ModelBase.Create()` 通过 `ModelArchitectureRegistry` 解析。
-6. 如果模型是多模态的，在模型上实现能力接口：`IVisionCapableModel`（加载视觉塔、接收一段 embedding）与 `IMultimodalPromptExpander`（展开自己的占位符），并按需实现 `IAudioCapableModel` / `IAudioEncoderLoader` / `IMRoPEPositionSink`。`ModelMultimodalInjector` 拥有全部通用记账逻辑且不出现任何模型类型名，因此那里无需改动。
+6. 如果模型是多模态的，在模型上实现能力接口：`IVisionCapableModel`（加载视觉塔、接收一段 embedding）与 `IMultimodalPromptExpander`（通过注入器的 `IMultimodalPromptContext` 展开自己的占位符），并按需实现 `IAudioCapableModel` / `IAudioEncoderLoader` / `IMRoPEPositionSink`。`ModelMultimodalInjector` 拥有全部通用记账逻辑且不出现任何模型类型名，因此那里无需改动。
 7. 如果模型有自己的对话格式，在 `TensorSharp.Runtime/ChatProtocolRegistry.cs` 里加**一条** `ChatProtocol` 记录。这一条记录同时承载：渲染器、是否绕过 GGUF 自带的 Jinja 模板、媒体占位符 token、`IOutputParser`（实现放在 `TensorSharp.Runtime/OutputParser.cs`）、该解析器是否必须运行、结构化输出语法从何处开始生效、保证多轮前缀复用的 KV cache 生成后缀，以及视频抽帧上限。
 8. 在 `docs/models/<name>.md`（与 `<name>_zh-cn.md` 如果你打算双语覆盖）下新增卡片，更新本 README 的实现矩阵，并从项目根 README 链入卡片。
 9. 如果模型涉及新的模态、思维链或工具能力，更新 `TensorSharp.Server.Host/testdata/test_multiturn.py` 中 `_detect_capabilities` 的能力门控。

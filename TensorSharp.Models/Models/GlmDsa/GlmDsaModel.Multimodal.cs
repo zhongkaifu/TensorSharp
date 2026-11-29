@@ -18,7 +18,7 @@ namespace TensorSharp.Models
         bool IVisionCapableModel.IsVisionEncoderLoaded => VisionEncoder != null;
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> inputTokens)
-            => injector.ProcessGlmNextHistory(this, history, inputTokens);
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
+            => GlmNextMultimodalPrompt.ProcessGlmNextHistory(context, this, history, inputTokens);
     }
 }

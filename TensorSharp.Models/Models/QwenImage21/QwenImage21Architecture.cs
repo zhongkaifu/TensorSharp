@@ -20,7 +20,7 @@ namespace TensorSharp.Models.QwenImage21
             Aliases = new[] { "qwen_image", "qwen-image" },
             // --tp shards the diffusion transformer (heads and MLP columns per GPU); --layer-split splits its blocks over the
             // GPUs as whole-block stages (DenoiserStages). Either way the text encoder and VAE stay on the first GPU.
-            Factory = c => new QwenImage21DiffusionModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree),
+            Factory = c => new QwenImage21DiffusionModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.Diffusion),
             // Layer split is declared where the stages are tested against one device on two GPUs (ggml_cuda,
             // QwenImage21DenoiserTests.WholeBlockStagesOnTwoGpusMatchOneGpu); ggml_vulkan runs the same programs but no test
             // covers it there, so it stays a gap, as does the hybrid (tensor-parallel stages).

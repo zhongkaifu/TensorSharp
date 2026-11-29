@@ -68,9 +68,9 @@ public class Qwen35MRopeReferencePositionTests
     private static (List<int> Tokens, int[] Positions) Layout(int[] expandedTokens, Span[] spans)
     {
         var pads = PadIds();
-        var (tokens, positions, _) = ModelMultimodalInjector.LayoutQwenVLPrompt(
+        var (tokens, positions, _) = QwenVLMultimodalPrompt.LayoutQwenVLPrompt(
             Collapse(expandedTokens, pads),
-            spans.Select(s => new ModelMultimodalInjector.QwenVLVisionSpan(s.PadTokenId, s.TokenCount, s.MergedHeight, s.MergedWidth)).ToList(),
+            spans.Select(s => new QwenVLMultimodalPrompt.QwenVLVisionSpan(s.PadTokenId, s.TokenCount, s.MergedHeight, s.MergedWidth)).ToList(),
             pads);
         return (tokens, positions);
     }

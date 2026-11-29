@@ -7,12 +7,12 @@
 //
 // MiniMax-M3.1's multimodal contract. The managed MiniMaxM3VisionEncoder (mmproj
 // clip.projector_type = minimax_m3) turns each image into [N, hidden] rows; the
-// injector expands every rendered ]<]image[>[ into ]<]start of image[>[ + N x
-// ]<]image[>[ + ]<]end of image[>[ and hands the span here. The text tower uses
-// plain 1-D positions, so the rows replace the placeholder embeddings at ordinary
-// sequential cache positions: they are queued at their ABSOLUTE positions and the
-// native executor takes them from the forward call that covers them, which lets a
-// large image span survive prefill chunking.
+// family's expansion (MiniMaxM3MultimodalPrompt) expands every rendered ]<]image[>[
+// into ]<]start of image[>[ + N x ]<]image[>[ + ]<]end of image[>[ and hands the
+// span here. The text tower uses plain 1-D positions, so the rows replace the
+// placeholder embeddings at ordinary sequential cache positions: they are queued at
+// their ABSOLUTE positions and the native executor takes them from the forward call
+// that covers them, which lets a large image span survive prefill chunking.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -96,8 +96,8 @@ public partial class MiniMaxM3Model : IVisionCapableModel, IMultimodalPromptExpa
     }
 
     List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-        ModelMultimodalInjector injector, List<ChatMessage> history, List<int> inputTokens)
-        => injector.ProcessMiniMaxM3History(VisionEncoder, history, inputTokens);
+        IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
+        => MiniMaxM3MultimodalPrompt.ProcessMiniMaxM3History(context, this, VisionEncoder, history, inputTokens);
 
     /// <summary>Release the tower (called from <see cref="Dispose"/>).</summary>
     private void DisposeVisionEncoder()
