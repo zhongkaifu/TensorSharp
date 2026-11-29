@@ -406,33 +406,48 @@ namespace TensorSharp.Models.WanVideo
                 Set = set;
                 Generation = generation;
                 _blocks = new Factors[w.Blocks.Length * ProjectionCount];
-                var modules = new SortedSet<string>(plugins.SelectMany(p => p.Modules.Keys), StringComparer.Ordinal);
+                var modules = new SortedSet<string>(plugins.SelectMany(p => p.Modules.Keys), StringComparer.Ordinal).ToArray();
                 try
                 {
-                    foreach (string module in modules)
+                    // Each module's factors on their own: stacked, scaled and narrowed in parallel (an A14B expert's 400
+                    // projections at rank 64 are 300M values), then stored in module order.
+                    var made = new (Factors Factors, WanWeight Vector, IntPtr VectorOf)[modules.Length];
+                    System.Threading.Tasks.Parallel.For(0, modules.Length, i =>
                     {
+                        string module = modules[i];
                         var updates = plugins.Where(p => p.Modules.TryGetValue(module, out Term t) && t.Updates.Count > 0)
                             .SelectMany(p => p.Modules[module].Updates).ToList();
                         var differences = plugins.Where(p => p.Modules.TryGetValue(module, out Term t) && t.Difference != null)
                             .Select(p => p.Modules[module].Difference).ToList();
-                        if (updates.Count > 0)
-                        {
-                            Factors f = Stack(updates, f16);
-                            var block = Regex.Match(module, @"^blocks\.(\d+)\.(.+)$");
-                            if (block.Success)
-                                _blocks[int.Parse(block.Groups[1].Value) * ProjectionCount + Array.IndexOf(ProjectionNames, block.Groups[2].Value)] = f;
-                            else _global[module] = f;
-                        }
+                        if (updates.Count > 0) made[i].Factors = Stack(updates, f16);
                         if (differences.Count > 0)
                         {
                             WanWeight baseVector = w.TryGetVector(module, out WanWeight v) ? v
                                 : throw new InvalidDataException($"Wan LoRA: the checkpoint has no vector {module}.");
                             float[] values = w.VectorValues(baseVector);
                             foreach (float[] d in differences)
-                                for (long i = 0; i < values.LongLength; i++) values[i] += d[i];
-                            _vectors[baseVector.Data] = new WanWeight(GraphFormat.F32, values.LongLength, 1, Copy(values), values.LongLength * sizeof(float), Vector: true);
+                                for (long j = 0; j < values.LongLength; j++) values[j] += d[j];
+                            made[i].Vector = new WanWeight(GraphFormat.F32, values.LongLength, 1, Copy(values), values.LongLength * sizeof(float), Vector: true);
+                            made[i].VectorOf = baseVector.Data;
                         }
+                    });
+                    for (int i = 0; i < modules.Length; i++)
+                    {
+                        if (made[i].Factors is { } f)
+                        {
+                            var block = Regex.Match(modules[i], @"^blocks\.(\d+)\.(.+)$");
+                            if (block.Success)
+                                _blocks[int.Parse(block.Groups[1].Value) * ProjectionCount + Array.IndexOf(ProjectionNames, block.Groups[2].Value)] = f;
+                            else _global[modules[i]] = f;
+                        }
+                        if (made[i].Vector is { } vector) _vectors[made[i].VectorOf] = vector;
                     }
+                }
+                catch (AggregateException e) when (e.InnerExceptions.Count == 1)
+                {
+                    Free();
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.InnerExceptions[0]).Throw();
+                    throw;
                 }
                 catch
                 {
@@ -482,38 +497,49 @@ namespace TensorSharp.Models.WanVideo
                 };
             }
 
+            /// <summary>Every value narrows to a finite half: none is NaN and none rounds past half's largest (65504; 65520 and
+            /// above round to infinity).</summary>
             private static bool Fits(float[] values)
             {
-                foreach (float v in values) if (!float.IsFinite((float)(System.Half)v)) return false;
-                return true;
+                if (values.Length == 0) return true;
+                float most = System.Numerics.Tensors.TensorPrimitives.MaxMagnitude(values);
+                return !float.IsNaN(most) && Math.Abs(most) < 65520f;
             }
 
             private WanWeight Factor(float[] values, long ne0, long ne1, bool half)
             {
                 if (!half) return new WanWeight(GraphFormat.F32, ne0, ne1, Copy(values), values.LongLength * sizeof(float));
-                var bits = new ushort[values.LongLength];
-                for (long i = 0; i < bits.LongLength; i++) bits[i] = BitConverter.HalfToUInt16Bits((System.Half)values[i]);
-                IntPtr p = Marshal.AllocHGlobal((IntPtr)(bits.LongLength * 2));
+                // The vectorized IEEE narrowing (round to nearest even), straight into the factor's own memory.
+                IntPtr p = Own(values.LongLength * 2);
                 unsafe
                 {
-                    fixed (ushort* src = bits) Buffer.MemoryCopy(src, (void*)p, bits.LongLength * 2, bits.LongLength * 2);
+                    System.Numerics.Tensors.TensorPrimitives.ConvertToHalf(values, new Span<System.Half>((void*)p, values.Length));
                 }
-                _owned.Add(p);
-                return new WanWeight(GraphFormat.F16, ne0, ne1, p, bits.LongLength * 2);
+                return new WanWeight(GraphFormat.F16, ne0, ne1, p, values.LongLength * 2);
             }
 
             private IntPtr Copy(float[] values)
             {
-                IntPtr p = Marshal.AllocHGlobal((IntPtr)(values.LongLength * sizeof(float)));
+                IntPtr p = Own(values.LongLength * sizeof(float));
                 Marshal.Copy(values, 0, p, values.Length);
-                _owned.Add(p);
+                return p;
+            }
+
+            /// <summary>Unmanaged memory the binding owns (several modules are made at once).</summary>
+            private IntPtr Own(long bytes)
+            {
+                IntPtr p = Marshal.AllocHGlobal((IntPtr)bytes);
+                lock (_owned) _owned.Add(p);
                 return p;
             }
 
             internal void Free()
             {
-                foreach (IntPtr p in _owned) Marshal.FreeHGlobal(p);
-                _owned.Clear();
+                lock (_owned)
+                {
+                    foreach (IntPtr p in _owned) Marshal.FreeHGlobal(p);
+                    _owned.Clear();
+                }
                 _vectors.Clear();
             }
         }

@@ -217,6 +217,33 @@ public sealed class WanLoraSetTests : IDisposable
         UnmergedEqualsMerged(BackendType.Cuda, cuda, 1e-4);
     }
 
+    /// <summary>
+    /// The F16 factors (the GGML GPU backends') are narrowed by the vectorized IEEE conversion, which gives the scalar cast's
+    /// bits (round to nearest even, subnormals and the ties at half's limit included), and a factor is kept F32 exactly where
+    /// a value would narrow to an infinity or a NaN.
+    /// </summary>
+    [Fact]
+    public void HalfFactorsNarrowAsTheScalarConversion()
+    {
+        var random = new Random(7);
+        var values = new List<float> { 0f, -0f, 1e-8f, -6.1e-5f, 5.96e-8f, 2.98e-8f, 65504f, 65519.99f, -65519.99f, 1.00048828f, 2049f, 2051f };
+        for (int i = 0; i < 20000; i++) values.Add((float)((random.NextDouble() - 0.5) * Math.Pow(2, random.Next(-30, 17))));
+        float[] a = values.ToArray();
+        var vectorized = new System.Half[a.Length];
+        System.Numerics.Tensors.TensorPrimitives.ConvertToHalf(a, vectorized.AsSpan());
+        for (int i = 0; i < a.Length; i++)
+            Assert.True(BitConverter.HalfToUInt16Bits((System.Half)a[i]) == BitConverter.HalfToUInt16Bits(vectorized[i]), $"{a[i]:R}");
+
+        static bool ScalarFits(float[] v) => v.All(x => float.IsFinite((float)(System.Half)x));
+        static bool Fits(float[] v)
+        {
+            float most = System.Numerics.Tensors.TensorPrimitives.MaxMagnitude(v);
+            return !float.IsNaN(most) && Math.Abs(most) < 65520f;
+        }
+        foreach (float[] v in new[] { a, new[] { 1f, 65520f }, new[] { -65520f }, new[] { 1f, float.NaN }, new[] { float.PositiveInfinity }, new[] { 65519.996f } })
+            Assert.Equal(ScalarFits(v), Fits(v));
+    }
+
     [Fact]
     public void APluginForAnotherCheckpointIsRefused()
     {
