@@ -267,6 +267,10 @@ Qwen3.5 本轮各项略低，逐次数据显示为单次运行的波动：同一
 | 本地定向：多模态（D09，子任务工作树，基于 `75e17d9`） | `bc5d9e4` | 4598 | 0 | 742 | |
 | **本地全量（ggml-cpu 固定）** | **`ef99ef5`（D01–D09）** | **14094** | **0** | **1463** | 24 分；共 15557 个 |
 | **A40 全量（`TS_TEST_GGML_BACKEND=cuda`）** | **`8f3cdda`（D01–D09，代码同 `ef99ef5`）** | **15610** | **0** | **955** | 46 分 54 秒；共 16565 个 |
+| 本地全量（ggml-cpu 固定，第一次合并 main 后） | `b384ab8` | 14135 | 0 | 1469 | |
+| 2×A40 全量（`TS_TEST_GGML_BACKEND=cuda`） | `13a5c51` | 15781 | 4 | 905 | 见 9.4；第 4 个为 `qwen3vl` TP rank-graph 近似平局（3.8% 差距），单独运行 4/4 通过 |
+| **本地全量（ggml-cpu 固定，最终头）** | **`4ded960`（第二次合并 main 后）** | **14168** | **0** | **1469** | 共 15637 个 |
+| **`TensorAgent.Tests`（最终头）** | **`4ded960`** | **1668** | **0** | **172** | 修复了一个早于本分支的源码规则失败（LTX 2.5 的 `ImageIO` 未带命名空间） |
 
 A40 全量中与第二轮直接相关、实际在 GPU 上运行并通过的测试：`Qwen35RuntimeTests.DirectCudaRankGraphsMatchOneDevice`（4 个用例，一块 A40 上两个 rank、各自 allocator 与 stream，覆盖 D06 按描述切分后的 direct CUDA 数值）、`BackendSessionTests`（含 `ggml_cuda` 上两个模型共享一个 session）、`DeviceResidencyTests`、`ResolvedLoadPlanTests`、`StageCollectiveSubgroupTests`、`MultimodalInjectorFamilyBoundaryTests`。`CudaStageSubgroupTests`（3 个）与 `GgmlCudaRankGraphsMatchOneDevice` 需要多块 GPU，在 A40 上同样被跳过，**D08 的真实多 GPU 子通信组没有在任何硬件上运行过**。
 
