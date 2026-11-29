@@ -509,7 +509,7 @@ flow models) at a reduced size through `IVaeCodec.Preview`, with masked previews
 |---|---|---|
 | MiniMax-H3 video (`MiniMaxH3Pipeline`) | two streams (video, audio) with different shifts and a velocity scale (`ShiftSlope`); keyframes and Ref2VA references; audio VAE; video preview | `StepOutput` with several named outputs; a recipe with per-stream sigmas; `IVaeCodec` per modality; the same layout and segment machinery (H3-Image's layout is a subset) |
 | Qwen-Image-2.1 (migrated: §3.10) | CFG (two branches); a prefix K/V cache (text and reference rows are modulated at t = 0 and do not attend to the target, so their K/V are fixed across steps); Philox noise; DiT TP; PDD LoRA heads (Fun-Acc: per-step heads replacing `proj_out`) | `DiffusionGuidance.Cfg`, batched as two sequences; `DenoiserCaps.PrefixCacheable` (State leaves for the cached K/V); `INoiseSource`; §3.6; the "heads by step" policy (§5.4), the same idea as H3's PDD |
-| Wan 2.x (`WanVideoModel`) | T5 conditioner; UniPC multistep (sampler state); CFG; causal 3-D VAE in temporal chunks; A14B's two experts switched by sigma | stateful `ISampler`; a recipe with `DenoiserStage[]` selected by sigma range |
+| Wan 2.x (migrated: §3.14) | T5 conditioner; UniPC multistep (sampler state); CFG; causal 3-D VAE in temporal chunks; A14B's two experts switched by sigma | stateful `ISampler`; a recipe with `DenoiserStage[]` selected by sigma range |
 | LTX 2.5 (migrated: §3.12) | Gemma prompt encoder plus connector; audio and video; two passes (half size, then the x2 latent upsampler, then refinement at full size); ancestral Euler with per-token guide masks; the Ingredients IC-LoRA for identity references | `DiffusionVideoJob.Stages` with `IVideoDiffusionFamily.NextStage` between passes; `IConditionedSampler` (`SamplerInputs`: noise, denoise mask, clean latents); the Ingredients set as an `AdapterSet` |
 
 ### 3.10 Qwen-Image-2.1 on the runtime (as built)
@@ -700,8 +700,8 @@ defaults apply (the oracle tests and benchmarks set them).
 
 **Left as environment diagnostics** (read where they are used, not model-instance settings): `TS_H3_*` (dumps, stop
 layers, `TS_H3_TE_GROUP`, `TS_H3_TEXT_PREFAULT`, `TS_H3_CUDA_MAPPED_VAE_WEIGHTS`), `TS_VRAM_HEADROOM_MB`,
-`TS_VIDEO_READAHEAD`/`_WORKERS`, `TS_WAN_VAE_TILE`, `TS_WAN_VAE_GEMM_MAX_MB`, `TS_WAN_HEARTBEAT_S`, `TS_WAN_DEBUG_DUMP`,
-`TS_WAN_DIRECT_TIMING`, `TS_WAN_METAL_TENSOR_API`, `TS_ACESTEP_CODES`, `TS_ACESTEP_DUMP`, the managed CPU GEMM's
+`TS_VIDEO_READAHEAD`/`_WORKERS`, `TS_WAN_VAE_TILE`, `TS_WAN_VAE_GEMM_MAX_MB`, `TS_WAN_HEARTBEAT_S`,
+`TS_WAN_METAL_TENSOR_API` (`TS_WAN_DEBUG_DUMP` and `TS_WAN_DIRECT_TIMING` went with the bespoke Wan DiT, §3.14), `TS_ACESTEP_CODES`, `TS_ACESTEP_DUMP`, the managed CPU GEMM's
 `TS_CPU_GEMM_KC`/`_NT`/`_THREADS` (read once into statics) and `MLX_ENABLE_TF32` (a process claim already,
 `Ltx25Architecture`).
 
