@@ -15,6 +15,7 @@
 //                     default: they are admitted in one step
 //   TS_CONC_TRACE     1: each request's first/last token time, count and finish reason
 //   TS_CONC_LATE_MS   the last request of a run arrives this many ms after the others (its prompt beside their decodes)
+//   TS_CONC_PREFILL_SKEW  request i's prompt has TS_PREFILL + i * skew tokens (its rows decode at other positions)
 using System.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
@@ -54,6 +55,8 @@ using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
 // column-index bugs in batched decode: all columns must then be identical).
 int Salt(int id, int n) => Environment.GetEnvironmentVariable("TS_CONC_SAME_PROMPT") == "1" ? 1000 : 1000 + id*131;
 
+static int EnvSkew(){ var s=Environment.GetEnvironmentVariable("TS_CONC_PREFILL_SKEW"); return !string.IsNullOrEmpty(s)&&int.TryParse(s,out int v)&&v>=0?v:0; }
+
 int requestSerial = 0;
 async Task<(int count, double firstMs, double lastMs, List<int> toks)> RunOne(int id, int salt, Stopwatch wall)
 {
@@ -61,7 +64,8 @@ async Task<(int count, double firstMs, double lastMs, List<int> toks)> RunOne(in
     // solo-reference and concurrent phases can re-adopt a retained fused cache
     // and turns this into a cache-lifecycle test instead of a batching test.
     string requestId = $"r{id}-run{Interlocked.Increment(ref requestSerial)}";
-    var seq = new SequenceState(requestId, MakePrompt(prefill, salt), newTok, blockSize, SamplingConfig.Greedy);
+    // TS_CONC_PREFILL_SKEW: request i's prompt is prefill + i * skew tokens, so the sequences decode at different positions.
+    var seq = new SequenceState(requestId, MakePrompt(prefill + id * EnvSkew(), salt), newTok, blockSize, SamplingConfig.Greedy);
     var handle = engine.SubmitRequest(seq);
     int count=0; double first=-1, last=0; var toks=new List<int>();
     await foreach (var tk in handle.Tokens.ReadAllAsync())
