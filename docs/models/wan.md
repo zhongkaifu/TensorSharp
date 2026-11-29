@@ -458,6 +458,72 @@ do instead: `TS_WAN_DIT_CAPTURE`, `TS_WAN_DIT_FLASH`, `TS_WAN_DIT_KV_F16`,
 attention over F16 keys and values, 256 MB feed-forward chunks, resident weights,
 and the direct backends' attention routing.
 
+### Validation of the runtime migration
+
+Measured on an NVIDIA A40 (48 GB) host with an Intel Xeon Gold 6342. Both trees
+used the unchanged ggml `bb877c0`, and the earlier bespoke pipeline was built from
+`db1c686`.
+
+- **Steps.** The earlier DiT's per-step velocities were frozen on synthetic
+  checkpoints, in five cases covering:
+  - 16, 36 and 48 input channels;
+  - F32, F16, Q8_0 and Q4_K matrices;
+  - TI2V's two-segment modulation.
+
+  The runtime reproduces those bytes exactly on every lane (`ggml_cuda`, `cuda`
+  and `cpu` on the A40 host, `ggml_cpu` and `cpu` on a Xeon 2.10 GHz). It does so
+  again after rerunning the plan with another step's values
+  (`InferenceWeb.Tests/WanDenoiserTests.cs`).
+- **Clips.** Each group ran in alternating order (earlier, runtime, runtime,
+  earlier) with prebuilt binaries, a 20 s idle gap and the GPU's memory sampled.
+  "Frames" compares the decoded frames' SHA-256 over their F32 bits. "Steady step"
+  is the mean step time after the first. Every clip in every round gave the
+  earlier pipeline's frames byte for byte.
+
+| Clip | Backend | Frames | Steady step | Wall | Peak GPU memory |
+|---|---|---|---|---|---|
+| TI2V-5B Q8_0 t2v 832×480×25, UniPC 8, CFG 5 | `ggml_cuda` | identical | 1.004× | 0.944× | 12.7 GB = |
+| TI2V-5B Q8_0 i2v 832×480×25, UniPC 8, CFG 5 | `ggml_cuda` | identical | 1.000× | 0.984× | 12.7 GB = |
+| TI2V-5B Q8_0 t2v 640×384×17, Euler 10, cfg-cache 2 | `ggml_cuda` | identical | 0.994× | 1.004× | 12.7 GB = |
+| Wan 2.1 1.3B F16 t2v 832×480×17, UniPC 10, CFG 6 | `ggml_cuda` | identical | 1.000× | 0.985× | 13.6 GB = |
+| Wan 2.1 1.3B F16 t2v 480×320×9, Euler 6 | `ggml_cuda` | identical | 1.003× | 0.993× | 13.6 GB = |
+| TI2V-5B Turbo Q8_0 t2v / i2v 1280×704×49, 4 steps | `ggml_cuda` | identical | 1.000× / 1.000× | 0.983× / 1.000× | 28.3 GB = |
+| A14B lightx2v Q4_K_M i2v 640×384×17, 4 steps | `ggml_cuda` | identical | 0.959× | 0.988× | 15.0 → **10.9 GB** |
+| A14B base Q4_K_M i2v 480×480×9, UniPC 6, CFG 3.5 | `ggml_cuda` | identical | 0.971× | 0.972× | 13.2 → **10.7 GB** |
+| TI2V-5B Q8_0 t2v / i2v 832×480×25, UniPC 8, CFG 5 | `cuda` | identical | 1.000× / 1.001× | 1.016× / 1.010× | 10.9 GB = |
+| TI2V-5B Q8_0 t2v 640×384×17, Euler 10, cfg-cache 2 | `cuda` | identical | 1.002× | 1.014× | 10.9 GB = |
+| Wan 2.1 1.3B F16 t2v 832×480×17 / 480×320×9 | `cuda` | identical | 1.001× / 1.003× | 1.009× / 0.964× | 9.9 GB = |
+| A14B lightx2v Q4_K_M i2v 640×384×17, 4 steps | `cuda` | identical | 1.005× | 1.005× | 12.0 → 12.6 GB¹ |
+
+The A14B rows compare warm runs: the first run of a group reads the GGUFs from
+disk.
+
+- **A14B on `ggml_cuda`** steps and peaks lower. The earlier persistent graph held
+  the DiT's weights in its own allocation, beside its intermediates. The runtime
+  binds them to the resident device cache and uploads them in bulk.
+- **A14B on `cuda`.** Its steady steps include the expert switch. The other steps
+  run at 1.000×, and the switch costs about 0.05 s more, because the runtime
+  emits and compiles the low-noise expert's step program there, once a request.
+- **Wall times on `cuda`.** These follow the VAE decode, whose code is the same in
+  both trees. Its copy falls back to the CPU on CUDA, so it is host-bound and
+  varies by several seconds from run to run. Pooled over three rounds, the decode
+  times differ by −0.6% to +0.4%.
+
+¹ nvidia-smi also counts the CUDA pool's cached free blocks. Whether the 0.57 GB is live memory or cached blocks is measured
+separately with the allocator's live bytes.
+
+The first runtime build's direct `cuda` steps ran 1.3–3.5% slower. nsys traced it
+to three causes the earlier direct DiT never had:
+- copies of q and k before the rotary, and of the residual stream in every gated
+  residual;
+- bias adds on a generic broadcast kernel;
+- about 13 MB of host copies of a step's inputs every pass, with the GPU idle.
+
+The tensor executors now work in place on an operand nothing reads afterwards,
+rerun a geometry's step trace, and bind the large inputs as device tensors.
+
+Not validated: Metal, Vulkan, and the A14B T2V and Wan 2.1 14B checkpoints.
+
 ## Performance
 
 **The headline: use a step-distilled checkpoint.** Every other lever on this
