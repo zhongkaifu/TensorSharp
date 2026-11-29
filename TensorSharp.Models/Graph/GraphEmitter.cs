@@ -95,9 +95,21 @@ namespace TensorSharp.Models.Graph
         /// <summary>The ops up to <see cref="EndFused"/> are a region of <paramref name="kind"/> (see
         /// <see cref="GraphFusion"/>): an executor with its kernel computes the results in one dispatch.</summary>
         public void BeginFused(GraphFusion kind, ReadOnlySpan<int> inputs, ReadOnlySpan<long> ip = default, ReadOnlySpan<float> fp = default)
-            => _b.BeginFused(kind, inputs, ip, fp);
+        {
+            _openRegions++;
+            _b.BeginFused(kind, inputs, ip, fp);
+        }
 
-        public void EndFused(ReadOnlySpan<int> results) => _b.EndFused(results);
+        private int _openRegions;
+
+        /// <summary>Whether a region (<see cref="BeginFused"/>) is open: its ops' results are not read after it.</summary>
+        public bool InFusedRegion => _openRegions > 0;
+
+        public void EndFused(ReadOnlySpan<int> results)
+        {
+            _openRegions--;
+            _b.EndFused(results);
+        }
 
         /// <summary>Write <paramref name="node"/>'s result in place inside the state leaf
         /// <paramref name="baseLeaf"/> at <paramref name="offset"/> bytes; where the base is not

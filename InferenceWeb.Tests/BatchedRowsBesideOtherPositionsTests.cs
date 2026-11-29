@@ -191,6 +191,8 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         var runtime = Assert.IsAssignableFrom<StandardDecoderModel>(model);
         int layers = model.Config.NumLayers, hidden = model.Config.HiddenSize;
         runtime.CaptureLayersForTests = Enumerable.Range(0, layers).ToArray();
+        runtime.DecodeAdvanceDisabled = true;   // every step traced, so each carries its product taps
+        var products = new Dictionary<string, Dictionary<string, float[]>>();
         float[][] FirstDecode(int other, string tag)
         {
             var unified = Assert.IsAssignableFrom<IUnifiedBatchModel>(model);
@@ -209,12 +211,14 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
             var logits = new float[ids.Length][];
             Assert.True(unified.TryForwardUnified(ids, tokens, at, logits));
             float[][] rows = runtime.LayerCapturesForTests.Select(c => c.AsSpan(0, hidden).ToArray()).ToArray();
+            products[tag] = runtime.ProductCapturesForTests;
             runtime.OnSequenceReleased(a);
             if (other > 0) runtime.OnSequenceReleased(b);
             return rows.Append(logits[0]).ToArray();
         }
         float[][] alone = FirstDecode(0, "x"), again = FirstDecode(0, "y"), beside = FirstDecode(256, "z");
         runtime.CaptureLayersForTests = null;
+        runtime.DecodeAdvanceDisabled = false;
         string Report(float[][] x, float[][] y)
         {
             var parts = new List<string>();
@@ -229,6 +233,19 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         }
         string control = Report(alone, again), apart = Report(alone, beside);
         _output.WriteLine($"Flash Next on {backend}: alone twice: {control}; alone against beside: {apart}");
+        // The weight products whose first row parts (in emission order), with their largest difference.
+        var partedProducts = new List<string>();
+        if (products.TryGetValue("x", out var px) && products.TryGetValue("z", out var pz) && px != null && pz != null)
+            foreach (var (name, x) in px)
+            {
+                if (!pz.TryGetValue(name, out float[] z) || x.AsSpan().SequenceEqual(z)) continue;
+                double worst = 0;
+                for (int i = 0; i < x.Length; i++) worst = Math.Max(worst, Math.Abs(x[i] - z[i]));
+                partedProducts.Add($"{name} {worst:E2}");
+                if (partedProducts.Count == 8) break;
+            }
+        _output.WriteLine($"Flash Next on {backend}: {px?.Count ?? 0} products tapped; first parting: " +
+            (partedProducts.Count == 0 ? "none" : string.Join(", ", partedProducts)));
         Assert.Equal("bit for bit", control);
         Assert.Equal("bit for bit", apart);
     }

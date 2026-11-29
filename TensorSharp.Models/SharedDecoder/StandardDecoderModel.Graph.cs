@@ -1343,6 +1343,12 @@ namespace TensorSharp.Models
             if (graph == null) return false;
             CountDeviceRoutes(graph, outputs);
             HandOverDeviceRoutes(graph, outputs, starts, counts);
+            if (_productTaps != null)
+            {
+                var products = new Dictionary<string, float[]>(StringComparer.Ordinal);
+                foreach (var (name, at) in _productTaps) products[name] = (float[])graph.Outputs[at].Clone();
+                ProductCapturesForTests = products;
+            }
             // A replayed graph's buffers are rewritten by its next run (the model-owned buffer
             // contract); a one-shot graph's arrays are the caller's.
             result = new GraphResult
@@ -1728,10 +1734,27 @@ namespace TensorSharp.Models
         private StepOutputs EmitStep(GraphStep step, Tensor hidden, GraphRequest request)
             => EmitStep(step, hidden, request, 0, Config.NumLayers, head: true);
 
+        /// <summary>Tests (with <see cref="CaptureLayersForTests"/> set): the first row of every weight product the step's
+        /// emission names (<see cref="GraphStep.MatMul"/>; the first product of each weight), read back after a single-device
+        /// run into <see cref="ProductCapturesForTests"/>. Not inside a fused region, whose ops' results are not read.</summary>
+        private Dictionary<string, int> _productTaps;
+
+        /// <summary>The last single-device step's product taps, by weight name (see <see cref="_productTaps"/>).</summary>
+        internal Dictionary<string, float[]> ProductCapturesForTests { get; private set; }
+
+        private void TapProductForTests(GraphStep step, string weight, int y)
+        {
+            if (_productTaps == null || step.InFusedRegion || _productTaps.ContainsKey(weight)) return;
+            long outDim = _quantWeights.TryGetValue(weight, out QuantizedWeight q) ? q.Ne1 : _weights.TryGetValue(weight, out Tensor t) ? t.Sizes[0] : 0;
+            if (outDim <= 0) return;
+            _productTaps[weight] = step.Output(step.Cont(step.View2(y, outDim, 1, outDim * sizeof(float), 0)), outDim);
+        }
+
         /// <summary>Trace layers [<paramref name="from"/>, <paramref name="to"/>) (one pipeline stage), then
         /// the head when <paramref name="head"/>, else the stage's output rows for the next stage.</summary>
         private StepOutputs EmitStep(GraphStep step, Tensor hidden, GraphRequest request, int from, int to, bool head, Tensor carry = null)
         {
+            _productTaps = CaptureLayersForTests != null ? new Dictionary<string, int>(StringComparer.Ordinal) : null;
             step.PromptChunks = request.PromptChunks;
             int n = step.Sequences, rows = step.Rows, hiddenSize = Config.HiddenSize, width = StreamWidth;
             var outputs = new StepOutputs { Logits = -1, Final = -1, Hidden = -1 };
@@ -4537,6 +4560,7 @@ namespace TensorSharp.Models
                     int b = Cont(Transpose(TensorWeight(lora.BT, lora.BT.Sizes[1], lora.BT.Sizes[0])));   // [rank, out]
                     y = Op(GraphOp.Add, y, Op(GraphOp.MulMat, b, Op(GraphOp.MulMat, a, x)));
                 }
+                _m.TapProductForTests(this, weight, y);
                 return y;
             }
 
