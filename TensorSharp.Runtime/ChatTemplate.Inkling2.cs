@@ -21,6 +21,11 @@ namespace TensorSharp.Runtime
         internal const string Inkling2ContentText = "<|content_text|>";
         internal const string Inkling2ContentThinking = "<|content_thinking|>";
         internal const string Inkling2ContentToolJson = "<|content_invoke_tool_json|>";
+        internal const string Inkling2ContentImage = "<|content_image|>";
+
+        /// <summary>The image token of the published template and processor (<c>processor_config.json</c>'s
+        /// <c>image_token</c>): one per image, widened by the multimodal injector into the image's rows.</summary>
+        public const string Inkling2ImageToken = "<|unused_200054|>";
 
         /// <summary>The published template's <c>effort_map</c>: a named <c>reasoning_effort</c> as the
         /// <c>Thinking effort level</c> it renders.</summary>
@@ -40,6 +45,12 @@ namespace TensorSharp.Runtime
         /// assistant turn renders its reasoning, text and tool calls (<c>{"name":..,"args":{..}}</c>, the arguments'
         /// keys sorted) and closes with <c>&lt;|content_model_end_sampling|&gt;</c>, and a tool result is addressed to
         /// its call's function. There is no generation prompt: the model opens its own message.
+        /// <para>
+        /// A message's images (<see cref="ChatMessage.ImagePaths"/>) come before its text, each its own block,
+        /// <c>&lt;|message_ROLE|&gt;&lt;|content_image|&gt;&lt;|unused_200054|&gt;&lt;|end_message|&gt;</c>, as the template
+        /// renders an image content part; an image with a source time (<see cref="ChatMessage.ImageTimestamps"/>: a sampled
+        /// frame) follows a text block of its time, <c>4.5 s</c>. A message of images alone has no text block.
+        /// </para>
         /// <para>
         /// Rendered here rather than through the lightweight Jinja engine: the template builds each turn in a
         /// <c>{% set %}</c> block inside <c>{% generation %}</c>, and its JSON depends on <c>tojson</c>'s
@@ -91,9 +102,19 @@ namespace TensorSharp.Runtime
                 }
                 bool calls = assistant && message.ToolCalls is { Count: > 0 };
                 bool reasoning = assistant && !string.IsNullOrEmpty(message.Thinking);
+                bool images = message.ImagePaths is { Count: > 0 };
+                if (images)
+                {
+                    for (int k = 0; k < message.ImagePaths!.Count; k++)
+                    {
+                        if (message.ImageTimestamps is { } times && k < times.Count && times[k] is double time)
+                            sb.Append(header).Append(Inkling2ContentText).Append(Inkling2FrameTime(time)).Append(Inkling2EndMessage);
+                        sb.Append(header).Append(Inkling2ContentImage).Append(Inkling2ImageToken).Append(Inkling2EndMessage);
+                    }
+                }
                 if (reasoning)
                     sb.Append(header).Append(Inkling2ContentThinking).Append(message.Thinking).Append(Inkling2EndMessage);
-                if (message.Content != null && (message.Content.Length > 0 || !(assistant && (calls || reasoning))))
+                if (message.Content != null && (message.Content.Length > 0 || !(assistant && (calls || reasoning) || images)))
                     sb.Append(header).Append(Inkling2ContentText).Append(message.Content).Append(Inkling2EndMessage);
                 if (calls)
                 {
@@ -107,6 +128,10 @@ namespace TensorSharp.Runtime
                 AppendInkling2Effort(sb, reasoningEffort);
             return sb.ToString();
         }
+
+        /// <summary>A sampled frame's source time as the text block before it: seconds with one decimal, <c>4.5 s</c>.</summary>
+        internal static string Inkling2FrameTime(double seconds)
+            => seconds.ToString("0.0", CultureInfo.InvariantCulture) + " s";
 
         /// <summary>True when <paramref name="content"/> is one of <see cref="KVCachePromptRenderer.MakePlaceholder"/>'s
         /// raw-token placeholders and nothing else.</summary>

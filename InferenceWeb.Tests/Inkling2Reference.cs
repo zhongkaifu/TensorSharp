@@ -339,8 +339,10 @@ internal sealed class Inkling2Reference
         return rows.ToArray();
     }
 
-    /// <summary>One chunk at the state's position; advances the state.</summary>
-    public double[][] Forward(State state, int[] tokens, Counters counters = null)
+    /// <summary>One chunk at the state's position; advances the state. <paramref name="media"/> maps a chunk row to an
+    /// embedding row that stands in for its token (an image's row), taken as it is: llama.cpp's <c>build_inp</c> norms a
+    /// batch of tokens and never one of embeddings.</summary>
+    public double[][] Forward(State state, int[] tokens, Counters counters = null, IReadOnlyDictionary<int, float[]> media = null)
     {
         var c = Cfg;
         counters ??= new Counters();
@@ -349,6 +351,12 @@ internal sealed class Inkling2Reference
         var cur = new double[T][];
         for (int t = 0; t < T; t++)
         {
+            if (media != null && media.TryGetValue(t, out float[] given))
+            {
+                if (given.Length != c.Hidden) throw new ArgumentException($"media row {t} has {given.Length} values, not {c.Hidden}");
+                cur[t] = Array.ConvertAll(given, v => (double)v);
+                continue;
+            }
             if (tokens[t] < 0 || tokens[t] >= c.VocabPadded) throw new ArgumentOutOfRangeException(nameof(tokens));
             var row = new double[c.Hidden];
             for (int i = 0; i < c.Hidden; i++) row[i] = embd[tokens[t] * c.Hidden + i];

@@ -395,6 +395,7 @@ namespace TensorSharp.Models
 
         public override void Dispose()
         {
+            DisposeVisionTower();
             FamilyDrafter?.Dispose();
             FamilyDrafter = null;
             if (_relTables != null)

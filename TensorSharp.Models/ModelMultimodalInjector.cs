@@ -660,6 +660,70 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
+        /// Inkling 2's template renders an image as its own message block,
+        /// <c>&lt;|message_user|&gt;&lt;|content_image|&gt;&lt;|unused_200054|&gt;&lt;|end_message|&gt;</c>. Each image token
+        /// is widened in place to the image's N filler rows, which the tower's rows overwrite before the first layer: the
+        /// block then holds <c>&lt;|content_image|&gt;</c>, the rows and <c>&lt;|end_message|&gt;</c>, llama.cpp's mtmd layout
+        /// for PROJECTOR_TYPE_INKLING2V (img_beg <c>&lt;|content_image|&gt;</c>, no img_end). The images are taken in the
+        /// order the template renders them, message by message.
+        /// </summary>
+        internal List<int> ProcessInkling2History(Inkling2VisionTower tower, List<ChatMessage> history, List<int> inputTokens)
+        {
+            if (tower == null || history == null)
+                return inputTokens;
+
+            int imageId = _model.Tokenizer.LookupToken(ChatTemplate.Inkling2ImageToken);
+            if (imageId < 0)
+                return inputTokens;
+
+            int searchFrom = 0;
+            foreach (var message in history)
+            {
+                if (message?.ImagePaths == null)
+                    continue;
+
+                foreach (var imagePath in message.ImagePaths)
+                {
+                    CachedEmbedding cached = GetOrCreateInkling2VisionEmbedding(tower, imagePath);
+                    int tokenPosition = FindTokenPosition(inputTokens, imageId, searchFrom);
+                    if (tokenPosition < 0)
+                        continue;
+
+                    int count = cached.TokenCount;
+                    var expanded = new List<int>(inputTokens.Count + count - 1);
+                    for (int i = 0; i < tokenPosition; i++)
+                        expanded.Add(inputTokens[i]);
+                    for (int i = 0; i < count; i++)
+                        expanded.Add(0);
+                    for (int i = tokenPosition + 1; i < inputTokens.Count; i++)
+                        expanded.Add(inputTokens[i]);
+                    inputTokens = expanded;
+                    _preparedVisionEmbeddings.Add(new PreparedEmbeddingSpan(
+                        cached,
+                        tokenPosition,
+                        tokenPosition,
+                        tokenPosition + count));
+                    searchFrom = tokenPosition + count;
+                }
+            }
+
+            return inputTokens;
+        }
+
+        /// <summary>An image's rows: decoded and padded off the model's GPU lock (host work), encoded under it with the lock
+        /// yielded between the tower's parts.</summary>
+        private CachedEmbedding GetOrCreateInkling2VisionEmbedding(Inkling2VisionTower tower, string imagePath)
+        {
+            return GetOrCreateCachedEmbedding(_visionCache, imagePath, fullPath =>
+            {
+                Inkling2ImageProcessor processor = tower.ImageProcessor;
+                var (pixels, imageWidth, imageHeight) = _model.RunOutsideGpuComputeLock(() => processor.ProcessImage(fullPath));
+                Tensor embeddings = tower.Encode(pixels, imageWidth, imageHeight, _model.YieldGpuComputeLock);
+                return CreateCachedEmbedding(fullPath, embeddings);
+            });
+        }
+
+        /// <summary>
         /// Shared Qwen-VL-family prompt processing: Qwen3.5-VL and Qwen3.8-Flash-Next
         /// use the same qwen3vl_merger tower, image-pad expansion and (T,H,W) IMRoPE
         /// position assignment.

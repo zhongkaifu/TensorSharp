@@ -79,6 +79,22 @@ namespace TensorSharp.Models
         /// embeds), for <see cref="MediaAttendsBidirectionally"/>: row i of the forward is a media row; null without media.</summary>
         private bool[] _mediaRows;
 
+        /// <summary>
+        /// Whether the family's stream input (<see cref="EmitStreamInput"/>) tells a forward's media rows from its token rows,
+        /// through <see cref="GraphStep.InjectedRows"/>, whatever their attention: Inkling 2 norms its token embeddings and
+        /// takes an image's rows as the tower made them. Default: no.
+        /// </summary>
+        protected virtual bool StreamInputReadsMediaRows => false;
+
+        /// <summary>The media rows of the forward being run, for <see cref="StreamInputReadsMediaRows"/> (as
+        /// <see cref="_mediaRows"/>), or null.</summary>
+        private bool[] _injectedRows;
+
+        /// <summary>The media rows of a step of <paramref name="rows"/> rows of <paramref name="sequences"/> sequences for its
+        /// stream input (<see cref="StreamInputReadsMediaRows"/>), or null.</summary>
+        private bool[] InjectedRowsOfStep(int rows, int sequences)
+            => _injectedRows != null && sequences == 1 && _injectedRows.Length == rows ? _injectedRows : null;
+
         /// <summary>The media rows a step of <paramref name="rows"/> rows of <paramref name="sequences"/> sequences opens its masks
         /// for (<see cref="MediaAttendsBidirectionally"/>), or null.</summary>
         private bool[] MediaRowsOfStep(int rows, int sequences)
@@ -89,11 +105,13 @@ namespace TensorSharp.Models
             if (_pendingMedia.Count == 0) return;
             OnMediaInjected(absoluteStart);
             int dim = Config.HiddenSize, rows = (int)hidden.Sizes[0];
-            if (MediaAttendsBidirectionally)
+            if (MediaAttendsBidirectionally || StreamInputReadsMediaRows)
             {
-                _mediaRows = new bool[rows];
+                var mediaRows = new bool[rows];
                 foreach (var (media, offset) in _pendingMedia)
-                    for (int i = 0; i < media.Sizes[0] && offset + i < rows; i++) _mediaRows[offset + i] = true;
+                    for (int i = 0; i < media.Sizes[0] && offset + i < rows; i++) mediaRows[offset + i] = true;
+                if (MediaAttendsBidirectionally) _mediaRows = mediaRows;
+                if (StreamInputReadsMediaRows) _injectedRows = mediaRows;
             }
             float* destination = GetFloatPtr(hidden);
             try
