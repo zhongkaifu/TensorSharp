@@ -281,6 +281,7 @@ namespace
         bool replayable = false;   // owns its allocator (else it may run once)
         bool reorder = false;      // let the backend reorder for concurrency (Metal), opted in per family
         bool backend_fusions = false;   // ggml-cuda's fusion allocation dependencies (GraphProgram.BackendFusions)
+        std::int64_t product_rows = 0;  // the widest weight or expert product's activation rows (row_invariant_decode)
         int runs = 0;
         std::vector<ggml_tensor*> nodes;
         std::vector<Leaf> leaves;
@@ -426,8 +427,8 @@ namespace
     /// BF16 hyper-connection matrices, 130 against 143 with their Q8_0 copies (one request 61.9 against 62.6), so it is off
     /// unless asked for. Quantized dense matrices keep ggml's product: mul_mat_vec_q computes 1-4 columns with one warp
     /// layout on NVIDIA, but a one-column launch over a row its block covers in one pass takes its small-K layout (K < 128
-    /// vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0) and may fuse a gate and up product with its GLU,
-    /// which the mode stops at every width (glu_up).
+    /// vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0). The mode also runs a decode-size graph (1 to
+    /// TSG_PRECISION_DECODE_COLUMNS rows, the one-row step too) without ggml-cuda's fusions (see build()).
     /// Running a one-row product beside a zero row puts it on the 2-4 column layout, but cost one request 13% (Flash Next,
     /// Q8_0 hyper-connections) and changed none of its measured rows, so it is not done.
     std::atomic<int> g_row_invariant_decode{0};
@@ -445,6 +446,7 @@ namespace
     /// the accumulation precision the op asked for (0: ggml's default), set on the product itself.
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0)
     {
+        g->product_rows = std::max(g->product_rows, x->ne[1] * x->ne[2] * x->ne[3]);
         if (row_invariant_decode() && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1
             && (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && !tsg::bonsai_any_transform())
         {
@@ -456,23 +458,6 @@ namespace
         ggml_tensor* r = weight_product_as_ggml(g, w, x);
         if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
         return r;
-    }
-
-    bool one_row_product(const ggml_tensor* t)
-    {
-        return (t->op == GGML_OP_MUL_MAT && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1)
-            || (t->op == GGML_OP_MUL_MAT_ID && t->ne[2] == 1 && t->ne[3] == 1);
-    }
-
-    /// The up input of a GLU over gate and up. Under row_invariant_decode a GLU whose gate and up are both one-row
-    /// products reads a copy of up: ggml-cuda fuses the two products with their GLU (and a routed GLU with the shared
-    /// expert's) only for one column (ggml_cuda_should_fuse_mul_mat_vec_q/_f: dst->ne[1] == 1, a MUL_MAT_ID of one row at
-    /// bb877c0), so a sequence's one-row step ran fused and the same row beside others ran the products and the GLU apart,
-    /// which parted Qwen3.8 Flash Next's rows (A40, every fusion off: bit for bit). The copy breaks the adjacency the fusion
-    /// needs, so every width runs them apart; a batch's GLU reads an N-column product or a per-row concat already.
-    ggml_tensor* glu_up(ggml_context* ctx, const ggml_tensor* gate, ggml_tensor* up)
-    {
-        return row_invariant_decode() && one_row_product(gate) && one_row_product(up) ? ggml_cont(ctx, up) : up;
     }
 
     ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
@@ -526,6 +511,7 @@ namespace
     {
         ggml_context* ctx = g->ctx;
         const std::int64_t routes = ids->ne[0], rows = ids->ne[1];
+        g->product_rows = std::max(g->product_rows, rows * ids->ne[2] * ids->ne[3]);
         // Decode-size rows on ggml-cuda one at a time: each row's product is its one-row step's (row_invariant_decode).
         if (row_invariant_decode() && decode_size(rows) && (b->ne[1] == 1 || b->ne[1] == routes) && b->ne[2] == rows && b->ne[3] == 1
             && ids->ne[2] == 1 && ids->ne[3] == 1)
@@ -986,8 +972,8 @@ namespace
         case OP_RELU: need(1); return ggml_relu(ctx, src(0));
         case OP_SQR: need(1); return ggml_sqr(ctx, src(0));
         case OP_SQRT: need(1); return ggml_sqrt(ctx, src(0));
-        case OP_SWIGLU_SPLIT: need(2); return ggml_swiglu_split(ctx, src(0), glu_up(ctx, src(0), src(1)));
-        case OP_GEGLU_SPLIT: need(2); return ggml_geglu_split(ctx, src(0), glu_up(ctx, src(0), src(1)));
+        case OP_SWIGLU_SPLIT: need(2); return ggml_swiglu_split(ctx, src(0), src(1));
+        case OP_GEGLU_SPLIT: need(2); return ggml_geglu_split(ctx, src(0), src(1));
         case OP_RESHAPE:
         {
             need(1);
@@ -1165,7 +1151,7 @@ namespace
         case OP_GELU_ERF: need(1); return ggml_gelu_erf(ctx, src(0));
         case OP_LOG: need(1); return ggml_log(ctx, src(0));
         case OP_CUMSUM: need(1); return ggml_cumsum(ctx, src(0));
-        case OP_SWIGLU_OAI: need(2); return ggml_swiglu_oai(ctx, src(0), glu_up(ctx, src(0), src(1)), fpar(0, 1.702f), fpar(1, 7.0f));
+        case OP_SWIGLU_OAI: need(2); return ggml_swiglu_oai(ctx, src(0), src(1), fpar(0, 1.702f), fpar(1, 7.0f));
         case OP_SSM_SCAN:
         {
             // ggml_ssm_scan reads x, B and C with contiguous rows and s, dt and A whole: an operand laid out otherwise is
@@ -2534,6 +2520,20 @@ namespace
                 if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0] != nullptr
                     && node->src[0]->type == GGML_TYPE_NVFP4 && !ggml_prec_set_src(node, GGML_PREC_Q8, 1))
                     throw std::runtime_error("graph builder: an NVFP4 product refused the q8 activation precision");
+            }
+        // Row-invariant decode: a decode-size graph runs no ggml-cuda fusion. Whether ggml-cuda fuses a chain depends on
+        // the graph around it, not on the row: its mat-vec fusions (a gate and up product with their GLU, a product with
+        // its bias) take one column only, and every fusion declines when the allocator placed its output over one of its
+        // inputs (ggml_cuda_check_fusion_memory_ranges), which the rest of the graph decides. Qwen3.8 Flash Next's layer-15
+        // attention parted a row beside another sequence from the row alone this way (A40), and an output read elsewhere
+        // in the step moved it. A node flagged as an output is fused with nothing (ggml_can_fuse_ext /
+        // ggml_can_fuse_subgraph_ext at bb877c0) and keeps its own memory, so a decode-size step of one row and one of
+        // several run the same kernels on each row. The price is the fusions' launches and a compute buffer without reuse.
+        if (row_invariant_decode() && g->product_rows > 0 && g->product_rows <= TSG_PRECISION_DECODE_COLUMNS)
+            for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
+            {
+                ggml_tensor* node = ggml_graph_node(g->graph, i);
+                if (node->view_src == nullptr && node->op != GGML_OP_NONE) ggml_set_output(node);
             }
         // Before allocation: reordering after lifetime planning would invalidate the alias plan (and a
         // reorder would move nodes across a pause).

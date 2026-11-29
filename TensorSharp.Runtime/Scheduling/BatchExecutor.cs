@@ -2165,20 +2165,55 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Forwards of the prepared requests not in <paramref name="skip"/>: with
         /// <see cref="ExecutionOptions.UnifiedSplitsMixedSteps"/>, prompt chunks and plain decode tokens in forwards of their
         /// own, the prompts first (their first tokens published in between, as the speculating step publishes them), so a
-        /// decode row is computed as in a step without prompts; otherwise all in one forward.</summary>
+        /// decode row is computed as in a step without prompts; otherwise all in one forward. With
+        /// <see cref="ExecutionOptions.UnifiedPromptsApart"/>, each prompt chunk in a forward of its own.</summary>
         private void ForwardUnifiedApart(IUnifiedBatchModel model, List<ScheduledSequenceWork> prepared, HashSet<string>? skip,
             List<SequenceStepResult> results)
         {
-            bool prompts = false, decodes = false;
+            int prompts = 0;
+            bool decodes = false;
             foreach (var work in prepared)
             {
                 if (skip != null && skip.Contains(work.Sequence.RequestId)) continue;
-                if (work.IsPrefill) prompts = true;
+                if (work.IsPrefill) prompts++;
                 else decodes = true;
             }
-            if (!(prompts && decodes && StepOptions.UnifiedSplitsMixedSteps))
+            bool promptsApart = prompts > 1 && StepOptions.UnifiedPromptsApart;
+            if (!promptsApart && !(prompts > 0 && decodes && StepOptions.UnifiedSplitsMixedSteps))
             {
                 ForwardUnifiedWork(model, prepared, skip, results);
+                return;
+            }
+            if (promptsApart)
+            {
+                // Each prompt alone, then the decode rows (in one forward with them only when the mixed split is off).
+                bool decodesWithLastPrompt = decodes && !StepOptions.UnifiedSplitsMixedSteps;
+                var promptIds = new List<string>(prompts);
+                foreach (var work in prepared)
+                    if (work.IsPrefill && (skip == null || !skip.Contains(work.Sequence.RequestId))) promptIds.Add(work.Sequence.RequestId);
+                for (int p = 0; p < promptIds.Count; p++)
+                {
+                    bool last = p == promptIds.Count - 1;
+                    var others = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var work in prepared)
+                    {
+                        string id = work.Sequence.RequestId;
+                        bool keep = id == promptIds[p] || (last && decodesWithLastPrompt && !work.IsPrefill);
+                        if (!keep || (skip != null && skip.Contains(id))) others.Add(id);
+                    }
+                    int first = results.Count;
+                    ForwardUnifiedWork(model, prepared, others, results);
+                    if (PromptFinished != null && (!last || decodes))
+                        for (int i = first; i < results.Count; i++)
+                            if (results[i].IsPrefill && results[i].Error == null && results[i].Sequence != null) PromptFinished(results[i].Sequence);
+                }
+                PromptsRunApartForTests++;
+                if (!decodes || decodesWithLastPrompt) return;
+                var promptsDone = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var work in prepared)
+                    if (work.IsPrefill || (skip != null && skip.Contains(work.Sequence.RequestId))) promptsDone.Add(work.Sequence.RequestId);
+                ForwardUnifiedWork(model, prepared, promptsDone, results);
+                MixedStepsSplitForTests++;
                 return;
             }
             var withoutDecodes = new HashSet<string>(StringComparer.Ordinal);
@@ -2201,6 +2236,9 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>Unified steps whose prompt chunks and decode tokens ran as forwards of their own (tests).</summary>
         internal long MixedStepsSplitForTests { get; private set; }
+
+        /// <summary>Unified steps whose prompt chunks ran in a forward each (<see cref="ExecutionOptions.UnifiedPromptsApart"/>; tests).</summary>
+        internal long PromptsRunApartForTests { get; private set; }
 
         /// <summary>
         /// Invoked on the engine's thread, inside a step, for each request whose prompt a unified step has just finished while

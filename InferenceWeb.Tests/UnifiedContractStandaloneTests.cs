@@ -172,6 +172,54 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
         Assert.Empty(model.LiveSlots);
     }
 
+    /// <summary>Prompts admitted in one step: with <see cref="ExecutionOptions.UnifiedPromptsApart"/> each runs in a forward of
+    /// its own (a prompt prefilled as it is alone: a forward's kernels follow its rows), the requests then decoding together;
+    /// off, the prompts share one forward. Both serve every request exactly.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PromptsAdmittedTogetherForwardApartWhenAsked(bool apart)
+    {
+        var model = new UnifiedOnlyOracle();
+        SchedulerConfig baseline = Configuration(prefixCache: false);
+        var cfg = new SchedulerConfig
+        {
+            BlockSize = baseline.BlockSize, NumBlocks = baseline.NumBlocks, MaxNumBatchedTokens = baseline.MaxNumBatchedTokens,
+            MaxNumRunningSequences = baseline.MaxNumRunningSequences, MaxPrefillChunkSize = baseline.MaxPrefillChunkSize,
+            SoloPrefillChunkSize = baseline.SoloPrefillChunkSize, EnablePrefixCaching = false, StopRepetition = false,
+            ExecutionOptions = ExecutionOptions.Default with { UnifiedPromptsApart = apart },
+        };
+        using var engine = new InferenceEngine(model, cfg);
+        // Held until all three are submitted, so one step admits them (each prompt one chunk: at most 16 tokens).
+        var gate = new ComputeGate();
+        gate.Close();
+        engine.ComputeGate = gate;
+        var forwards = new List<string[]>();
+        model.BeforeForward = ids => forwards.Add(ids.ToArray());
+        var requests = Enumerable.Range(0, 3).Select(i => Request("p" + i, Tokens(8 + 2 * i, 1 + 17 * i), maxNew: 5)).ToArray();
+        var handles = requests.Select(r => engine.SubmitRequest(r)).ToArray();
+        gate.Open();
+        await Task.WhenAll(handles.Select(h => h.Completion)).WaitAsync(TimeSpan.FromSeconds(20));
+        await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        foreach (var r in requests)
+            Assert.Equal(Expected(r.PromptTokens, 5), r.OutputTokens);
+        string trace = string.Join(" | ", forwards.Select(f => string.Join(",", f)));
+        if (apart)
+        {
+            Assert.True(forwards.Count >= 4, trace);
+            Assert.All(forwards.Take(3), f => Assert.Single(f));
+            Assert.Equal(new[] { "p0", "p1", "p2" }, forwards.Take(3).Select(f => f[0]).OrderBy(id => id, StringComparer.Ordinal));
+            Assert.Contains(forwards.Skip(3), f => f.Length == 3);   // then they decode in one forward
+            Assert.True(engine.ExecutorForTests.PromptsRunApartForTests >= 1, trace);
+        }
+        else
+        {
+            Assert.Equal(3, forwards[0].Length);
+            Assert.Equal(0, engine.ExecutorForTests.PromptsRunApartForTests);
+        }
+        Assert.Empty(model.LiveSlots);
+    }
+
     [Fact]
     public async Task AFinishedRequestsStateIsReusedExactly()
     {

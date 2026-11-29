@@ -130,6 +130,16 @@ namespace TensorSharp.Runtime.Scheduling
         /// (default 0); 1 runs both in one forward, as before.</summary>
         public bool UnifiedSplitsMixedSteps { get; init; } = true;
 
+        /// <summary>A unified step that carries several requests' prompt chunks runs each in a forward of its own, so a prompt
+        /// is prefilled as it is alone: a prompt forward's products and experts take their kernels and tiles by the forward's
+        /// rows, and Qwen3.8 Flash Next's first decode row after a prompt of 256 tokens prefilled in one forward with three
+        /// others (264, 272, 280) parted from the row after that prompt alone by 2.0 logits on direct CUDA and 0.97 on
+        /// ggml_cuda (A40); four concurrent greedy requests then took another token than alone where the solo run was a
+        /// near-tie. A request's tokens are then those alone when its chunks are too: the scheduler cuts a prompt by the
+        /// step's token budget, so a budget too small for every waiting prompt whole cuts it otherwise. The price is a weight
+        /// pass per prompt in a step that admits several. Env: <c>TS_UNIFIED_PROMPTS_APART</c> (default 0).</summary>
+        public bool UnifiedPromptsApart { get; init; }
+
         /// <summary>All defaults — the configuration used when no TS_* override
         /// is set. Handy for tests.</summary>
         public static ExecutionOptions Default { get; } = new();
@@ -147,6 +157,7 @@ namespace TensorSharp.Runtime.Scheduling
             KvGenerationReserveMax = ReadNonNegativeInt("TS_KV_GENERATION_RESERVE_MAX", 0),
             KvHolderPoolMax = ReadNonNegativeInt("TS_KV_HOLDER_POOL_MAX", 64),
             UnifiedSplitsMixedSteps = !ReadFlag("TS_UNIFIED_MIXED_FORWARD", false),
+            UnifiedPromptsApart = ReadFlag("TS_UNIFIED_PROMPTS_APART", false),
         };
 
         /// <summary>One-line summary of the non-default overrides in effect
@@ -165,6 +176,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (KvGenerationReserveMax != 0) parts.Add($"TS_KV_GENERATION_RESERVE_MAX={KvGenerationReserveMax}");
             if (KvHolderPoolMax != 64) parts.Add($"TS_KV_HOLDER_POOL_MAX={KvHolderPoolMax}");
             if (!UnifiedSplitsMixedSteps) parts.Add("TS_UNIFIED_MIXED_FORWARD=1");
+            if (UnifiedPromptsApart) parts.Add("TS_UNIFIED_PROMPTS_APART=1");
             return string.Join(", ", parts);
         }
 
