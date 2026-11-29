@@ -14,6 +14,7 @@
 //   TS_CONC_STAGGER   1: submit a run's requests to the running engine loop (the last may miss the first step);
 //                     default: they are admitted in one step
 //   TS_CONC_TRACE     1: each request's first/last token time, count and finish reason
+//   TS_CONC_LATE_MS   the last request of a run arrives this many ms after the others (its prompt beside their decodes)
 using System.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
@@ -85,15 +86,23 @@ async Task<(double perReq, double agg, List<List<int>> outs)> RunConc(int n, str
     // submitted. Submitted to a running loop, the last could miss the step that admitted the others: one run in six on an
     // A40 (Qwen3.8 Flash Next, N=4) started r3 230 ms late, its window then stretched and its prompt shared a step with the
     // others' decodes. TS_CONC_STAGGER=1 submits to the running loop as before.
+    // TS_CONC_LATE_MS: the last request arrives that long after the others (admitted with them), so its prompt lands in a
+    // step beside their decodes: their streams must still match solo.
+    int lateMs = n > 1 ? EnvInt("TS_CONC_LATE_MS", 0) : 0;
     ComputeGate gate = n > 1 && Environment.GetEnvironmentVariable("TS_CONC_STAGGER") != "1" ? new ComputeGate() : null;
     if (gate != null) { gate.Close(); engine.ComputeGate = gate; }
     try
     {
-        for (int i=0;i<n;i++) tasks.Add(RunOne(i, Salt(i,n), wall));
+        for (int i=0;i<(lateMs > 0 ? n - 1 : n);i++) tasks.Add(RunOne(i, Salt(i,n), wall));
     }
     finally
     {
         if (gate != null) { gate.Open(); engine.ComputeGate = null; }
+    }
+    if (lateMs > 0)
+    {
+        await Task.Delay(lateMs);
+        tasks.Add(RunOne(n - 1, Salt(n - 1, n), wall));
     }
     var res = await Task.WhenAll(tasks);
     wall.Stop();
