@@ -576,6 +576,9 @@ namespace TensorSharp.Models.Direct
             CpuAddBiasRows(t, bias);
         }
 
+        /// <summary>t[r, c] += bias[c] in place over a contiguous host F32 [rows, cols] (the managed graph executor's bias rows).</summary>
+        internal static void AddRowsOnHost(Tensor t, Tensor bias) => CpuAddBiasRows(t, bias);
+
         private static unsafe void CpuAddBiasRows(Tensor t, Tensor bias)
         {
             long rows = t.Sizes[0], cols = t.Sizes[1];

@@ -75,13 +75,17 @@ namespace TensorSharp.Cuda
         /// </summary>
         public bool ResidentDirectProducts { get; init; }
 
-        /// <summary><see cref="GraphFusion.PairRotaryAttention"/>s this executor served (tests).</summary>
+        /// <summary><see cref="GraphFusion.PairRotaryAttention"/>s this executor served, and those whose q and k it rotated in
+        /// place (tests).</summary>
         internal long PairRotaryAttentionsServedForTests;
+        internal long RotariesInPlaceForTests;
 
         /// <summary>
-        /// <see cref="GraphFusion.PairRotaryAttention"/> as the retired direct Wan DiT attended: copies of q and k rotated pair by
-        /// pair in place (ts_wan_rope_f32, the tables [rows, d] read as they lie), then the direct engines' attention routing
-        /// (<see cref="CudaWanOps.Attention"/>). False (the region's ops run) for a layout it does not take.
+        /// <see cref="GraphFusion.PairRotaryAttention"/> as the retired direct Wan DiT attended: q and k rotated pair by pair in
+        /// place (ts_wan_rope_f32, the tables [rows, d] read as they lie) - themselves where the step reads them nowhere after
+        /// (<see cref="TensorGraphExecutor.RegionInputDonated"/>: the q/k norms' outputs, as the retired DiT rotated them), else
+        /// copies - then the direct engines' attention routing (<see cref="CudaWanOps.Attention"/>). False (the region's ops
+        /// run) for a layout it does not take.
         /// </summary>
         private bool TryPairRotaryAttention(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
         {
@@ -104,10 +108,14 @@ namespace TensorSharp.Cuda
                 {
                     using Tensor cos = Rows2(inputs[3], d), sin = Rows2(inputs[4], d);
                     if (cos == null || sin == null || cos.Sizes[0] != sq || sk != sq) return false;
-                    qr = Ops.NewContiguous(q);
-                    kr = Ops.NewContiguous(k);
-                    if (!CudaWanOps.TryRopeInterleaved(qr, cos, sin, heads, sq, d) || !CudaWanOps.TryRopeInterleaved(kr, cos, sin, heads, sk, d))
-                        return false;
+                    bool inPlace = RegionInputDonated(0) && RegionInputDonated(1);
+                    qr = inPlace ? q.CopyRef() : Ops.NewContiguous(q);
+                    kr = inPlace ? k.CopyRef() : Ops.NewContiguous(k);
+                    if (!CudaWanOps.TryRopeInterleaved(qr, cos, sin, heads, sq, d)) return false;
+                    // A refused launch writes nothing; k's after q's in place cannot fall back to the ops (q is rotated).
+                    if (!CudaWanOps.TryRopeInterleaved(kr, cos, sin, heads, sk, d))
+                        return inPlace ? throw new InvalidOperationException("The pair rotary was refused after it began in place.") : false;
+                    if (inPlace) RotariesInPlaceForTests++;
                 }
                 output = new Tensor(Allocator, DType.Float32, sq, width);
                 CudaWanOps.Attention(output, qr ?? q, kr ?? k, v, null, heads, sq, sk, d, fp[0]);

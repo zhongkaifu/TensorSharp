@@ -317,6 +317,9 @@ namespace TensorSharp.Models.WanVideo
         /// executors, whose products keep them exact).</summary>
         internal bool F16Factors => _executor is GgmlGraphExecutor { Backend: not GgmlBackendType.Cpu };
 
+        /// <summary>The executor the steps run on (tests).</summary>
+        internal IGraphExecutor Executor => _executor;
+
         internal int Compiles { get; private set; }
 
         /// <summary>The plan the last prediction ran (a test seam).</summary>

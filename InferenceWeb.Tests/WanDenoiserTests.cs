@@ -73,6 +73,21 @@ public sealed class WanDenoiserTests : IDisposable
         float[] again = dit.Predict(c.Tokens, c.Context, c.Timestep, rope, WanDenoiserGoldens.StepCase.Seq, c.Seq0, c.Timestep0, null);
         Assert.Equal(1, dit.Compiles);
         Assert.Equal(v.Select(BitConverter.SingleToInt32Bits), again.Select(BitConverter.SingleToInt32Bits));
+        // The tensor executors work in place where the retired direct DiT did: each linear's bias added on its product, q and
+        // k rotated where their norms wrote them, and (CUDA) the residual stream gated in place.
+        if (dit.Executor is TensorSharp.Graph.TensorGraphExecutor tensors)
+        {
+            Assert.True(tensors.RowAddsInPlace > 0, $"{caseName}: no bias row was added in place");
+            Assert.True(tensors.RegionInputsDonated > 0, $"{caseName}: no region input was donated");
+            if (tensors is TensorSharp.Models.Graph.ManagedGraphExecutor managed)
+                Assert.True(managed.RotariesInPlaceForTests > 0, $"{caseName}: q and k were copied to rotate");
+            if (tensors is CudaGraphExecutor cudaExecutor)
+            {
+                Assert.True(cudaExecutor.RotariesInPlaceForTests > 0, $"{caseName}: q and k were copied to rotate");
+                Assert.True(cudaExecutor.ResidualsInPlaceForTests > 0, $"{caseName}: the residual stream was copied");
+            }
+            _output.WriteLine($"{caseName}: {tensors.RowAddsInPlace} bias rows added and {tensors.RegionInputsDonated} region inputs donated in place");
+        }
         bool exact = false;
         foreach (WanDenoiserGoldens.Case f in frozen)
         {

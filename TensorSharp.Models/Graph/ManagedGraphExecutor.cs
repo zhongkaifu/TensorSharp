@@ -203,9 +203,9 @@ namespace TensorSharp.Models.Graph
             || (kind == GraphFusion.PairRotaryAttention && ServesDitAttention);
 
         /// <summary>
-        /// <see cref="GraphFusion.PairRotaryAttention"/> as the retired direct CPU Wan DiT attended: copies of q and k rotated pair
-        /// by pair (DirectOps' host loop), then its attention (the blocked host attention, DirectOps.HostAttention). False (the
-        /// region's ops run) for a layout it does not take.
+        /// <see cref="GraphFusion.PairRotaryAttention"/> as the retired direct CPU Wan DiT attended: q and k rotated pair by pair
+        /// (DirectOps' host loop; in place where they are donated, else copies), then its attention (the blocked host attention,
+        /// DirectOps.HostAttention). False (the region's ops run) for a layout it does not take.
         /// </summary>
         private bool TryPairRotaryAttention(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
         {
@@ -227,10 +227,14 @@ namespace TensorSharp.Models.Graph
                 {
                     using Tensor cos = Rows2(inputs[3], d), sin = Rows2(inputs[4], d);
                     if (cos == null || sin == null || cos.Sizes[0] != sq || sk != sq) return false;
-                    qr = Ops.NewContiguous(q);
-                    kr = Ops.NewContiguous(k);
+                    // q and k themselves where the step reads them nowhere after (the norms' outputs, as the retired DiT
+                    // rotated them), else copies.
+                    bool inPlace = RegionInputDonated(0) && RegionInputDonated(1);
+                    qr = inPlace ? q.CopyRef() : Ops.NewContiguous(q);
+                    kr = inPlace ? k.CopyRef() : Ops.NewContiguous(k);
                     TensorSharp.Models.Direct.DirectOps.RopeInterleavedOnHost(qr, cos, sin, heads, d);
                     TensorSharp.Models.Direct.DirectOps.RopeInterleavedOnHost(kr, cos, sin, heads, d);
+                    if (inPlace) RotariesInPlaceForTests++;
                 }
                 output = new Tensor(Allocator, DType.Float32, sq, width);
                 TensorSharp.Models.Direct.DirectOps.HostAttention(Allocator, output, qr ?? q, kr ?? k, v, null, heads, sq, sk, d, fp[0]);
@@ -410,6 +414,23 @@ namespace TensorSharp.Models.Graph
         /// The recurrent mixer's regions as single host passes (their semantics are MlxNative.GraphKernels'): a decode step's
         /// dozen small ops per Gated DeltaNet layer, each a few microseconds of dispatch on the host, become two loops.
         /// </summary>
+        /// <summary>A donated operand plus a bias row, in place in one host pass per row (DirectOps' bias rows, as the direct
+        /// engines added biases).</summary>
+        protected override bool TryAddRowsInPlace(Tensor a, Tensor row)
+        {
+            if (a.Storage is not CpuStorage || row.Storage is not CpuStorage || a.DimensionCount != 2 || row.ElementCount() != a.Sizes[1])
+                return false;
+            TensorSharp.Models.Direct.DirectOps.AddRowsOnHost(a, row);
+            return true;
+        }
+
+        /// <summary>The pair-rotary attention rotates donated q and k in place (the gated residual already writes its sum in
+        /// one pass to a new tensor).</summary>
+        protected override bool TakesDonatedInputs(GraphFusion kind) => kind == GraphFusion.PairRotaryAttention;
+
+        /// <summary><see cref="GraphFusion.PairRotaryAttention"/>s whose q and k were rotated in place (tests).</summary>
+        internal long RotariesInPlaceForTests { get; private set; }
+
         protected override unsafe bool TryFused(GraphFusion kind, Tensor[] inputs, IGraphWeight[] weights, long[] ip, float[] fp, Tensor[] results)
         {
             // A diffusion transformer's unmerged LoRA (its weights are leaves of their own, not tensors).
