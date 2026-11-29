@@ -28,7 +28,7 @@ sections below and listed in Appendix A.
 | Server host | [`Program.cs`](../../TensorSharp.Server.Host/Program.cs), [`ServerTelemetry`](../../TensorSharp.Server.Host/Hosting/ServerTelemetry.cs), [`ServerUsage`](../../TensorSharp.Server.Host/Hosting/ServerUsage.cs) | Wiring and startup order; the HTTP span filter and capability-path enrichment; usage text. |
 | Server library | [`ServerSpan`](../../TensorSharp.Server/Logging/ServerSpan.cs), [`RequestLoggingMiddleware`](../../TensorSharp.Server/Logging/RequestLoggingMiddleware.cs), [`CapabilityPaths`](../../TensorSharp.Server/Logging/CapabilityPaths.cs), [`UploadStaticFiles`](../../TensorSharp.Server/Hosting/UploadStaticFiles.cs), [`ServerOptionsBuilder`](../../TensorSharp.Server/Hosting/ServerOptionsBuilder.cs), [`EmbeddingAdapter`](../../TensorSharp.Server/ProtocolAdapters/EmbeddingAdapter.cs), the OpenAI, Ollama and Web UI adapters, [`HealthEndpoints`](../../TensorSharp.Server/Endpoints/HealthEndpoints.cs), [`WebUiEndpoints`](../../TensorSharp.Server/Endpoints/WebUiEndpoints.cs) | Server span tags, request context, capability-path masking (uploads, code artifacts, stored responses), the embeddings span, response ids, polled routes kept out of HTTP metrics. |
 | Chat | [`ChatGenerationPipeline`](../../TensorSharp.Chat/ChatGenerationPipeline.cs), [`InferenceTelemetry`](../../TensorSharp.Chat/InferenceTelemetry.cs) (also `TelemetryContextScope`, `ModelLoadTelemetry`), `ModelService(.Jev, .Agents)`, `ModelLifecycleService`, [`SkillChatLoop`](../../TensorSharp.Chat/Skills/SkillChatLoop.cs), [`WebUiChatService`](../../TensorSharp.Chat/WebUiChatService.cs), `DiffusionBatchScheduler`, `Knowledge/*`, `Jev/JevInference` | Chat, DiffusionGemma and Jev spans; model load; tool calls; images and video on the server. |
-| Engine | [`InferenceEngine`](../../TensorSharp.Runtime/Scheduling/InferenceEngine.cs), `ContinuousBatchScheduler`, `SequenceState`, `InferenceRequestHandle`, `Speculative/SpeculativeExecution` | Step metrics, optional step spans, preemption bookkeeping, the engine's finish time, speculation counters. |
+| Engine | [`InferenceEngine`](../../TensorSharp.Runtime/Scheduling/InferenceEngine.cs), `ContinuousBatchScheduler`, `SequenceState`, [`ReasoningPhase`](../../TensorSharp.Runtime/Scheduling/ReasoningPhase.cs), `InferenceRequestHandle`, `Speculative/SpeculativeExecution` | Step metrics, optional step spans, preemption bookkeeping, the engine's finish time, speculation counters, where a reply's reasoning began and closed and what closed it (§5.12). |
 | Video | [`VideoGenerationTelemetry`](../../TensorSharp.Models/Models/Video/VideoGenerationTelemetry.cs) (`VideoClipTelemetry` and the helper), [`VideoGenerationProgress`](../../TensorSharp.Models/Models/Video/VideoGenerationProgress.cs), `MiniMaxH3Pipeline`, `Ltx25Family` (on `DiffusionVideoPipeline`) | The clip span, its phase and stage spans, and the video metrics (§8). |
 | GPU memory | [`GpuMemoryTelemetry`](../../TensorSharp.Models/Telemetry/GpuMemoryTelemetry.cs), `ModelBase.DirectAllocatorForTelemetry`, `ModelLifecycleService` | Snapshot-based device memory gauges (§6.3). |
 | MLX worker | [`MlxWorker`](../../TensorSharp.Backends.MLX/MlxWorker.cs) | Clears the `Activity.Current` and `TelemetryContext` its thread inherited. |
@@ -116,7 +116,7 @@ phase and per stage, and a span **event** per finished denoising step (§8).
 
 | Source or meter | Declared in | Spans or instruments |
 |---|---|---|
-| `TensorSharp.Inference` | Runtime | `chat <model>`, `text_completion <model>`, `embeddings <model>`, `prompt.render`, `prompt.media`, `inference.queue`, `inference.prefill`, `inference.decode`, `inference.speculation`, `diffusion.denoise`, `inference.step` |
+| `TensorSharp.Inference` | Runtime | `chat <model>`, `text_completion <model>`, `embeddings <model>`, `prompt.render`, `prompt.media`, `inference.queue`, `inference.prefill`, `inference.decode`, `inference.reasoning`, `inference.answer`, `inference.speculation`, `diffusion.denoise`, `inference.step` |
 | `TensorSharp.Models` | Runtime | `model.load`, `model.unload` |
 | `TensorSharp.Media` | Runtime | `generate_video <model>` and its children, `generate_image <model>` |
 | `TensorSharp.Agent` | Runtime | `execute_tool <name>`, `codeexec.run` |
@@ -355,6 +355,8 @@ POST /v1/chat/completions          ASP.NET Core server span (SERVER)     -> App 
    ├─ inference.queue              SubmittedAt -> FirstScheduledAt          ┐ built when the request
    ├─ inference.prefill            FirstScheduledAt -> FirstTokenAt         │ finishes, from the
    ├─ inference.decode             FirstTokenAt -> FinishedAt               ┘ scheduler's timestamps
+   │  ├─ inference.reasoning       reasoning's first token -> its close      ┐ a reply that reasoned
+   │  └─ inference.answer          the close -> FinishedAt                   ┘ (§5.12)
    └─ inference.speculation        FirstTokenAt -> the engine finishing it  (speculation on; §5.2)
 ```
 
@@ -508,6 +510,9 @@ GenAI semantic conventions, development status:
 | `tensorsharp.backend` | the loaded backend |
 | `tensorsharp.round`, `tensorsharp.origin`, `tensorsharp.internal` | §5.7 |
 | `tensorsharp.ttft_ms` | time to first token, for percentiles in Application Insights (§10.7) |
+| `tensorsharp.reasoning.requested` | every chat span: the request asked for reasoning (thinking on) (§5.12) |
+| `gen_ai.usage.reasoning.output_tokens` | a reply that reasoned: its reasoning tokens, a subset of `gen_ai.usage.output_tokens` (§5.12) |
+| `tensorsharp.reasoning.closed_by`, `tensorsharp.reasoning.token_limit`, `tensorsharp.reasoning.duration_ms`, `tensorsharp.time_to_answer_ms` | a reply that reasoned: what closed the reasoning, the budget's cap, how long it ran, and the time from the request's start to the answer (§5.12) |
 | `tensorsharp.preemptions` | §5.3 |
 | `tensorsharp.outcome`, `error.type` | `completed`, `cancelled`, `refused` or `failed`; a refusal code or the exception's full type name, never a message. Only `failed` sets the span status to Error. |
 
@@ -602,6 +607,57 @@ step that ran:
 
 The listener check comes first, because `TraceSteps` can read the environment.
 
+### 5.12 Reasoning
+
+A reply that reasons can spend most of its decode thinking: Qwen3.8-27B describing a video clip thought for 2,000 to
+6,000 tokens before an answer of 300 to 700. The GenAI conventions give that one attribute,
+`gen_ai.usage.reasoning.output_tokens`. TensorSharp also records where the reasoning ran and what ended it.
+
+- **Engine.** `SequenceState.Reasoning` (a `ReasoningPhase`) exists for a request whose sampling follows a reasoning
+  channel: `SamplingConfig.ThinkingBudget`, or `MessageThinkingBudget` for the families whose reasoning is a message
+  of its own. The engine passes it every committed token the reply keeps, in the step that commits it, with that
+  step's time. The channel's first token (or its open token, for a model that opens its own channel) is its start,
+  and its end token the close. Where the engine logs a close it asks the sampler for, it notes the cause: a stop
+  drawn inside the reasoning (`stop`), the repetition guard (`repetition`), or a templated loop (`loop`).
+- **What closed it.** `tensorsharp.reasoning.closed_by` is one of:
+  - `model`: the model closed it.
+  - `budget`: the thinking budget forced the close.
+  - `stop`, `repetition`, `loop`: the engine asked for the close, as above.
+  - `unclosed`: the request ended with the reasoning still open.
+
+  A forced close writes the protocol's hand-over text (`ThinkingTokenBudget.ClosingTokenIds`) before the end token.
+  The budget's close is the one whose text starts where the channel reaches `TokenLimit`; a close with the text
+  before that is the engine's request. A model can write the same text itself, since Qwen's thinking-budget recipe
+  is in its training. With no request and short of the budget, that is `model`. Only the first channel is followed;
+  a model that opens another later in the reply (Gemma 4 can) has it in the answer phase. A protocol whose reasoning
+  is a message of its own (GPT-OSS, Muse) is followed through the sampler's message tracker. The reasoning starts
+  once the header the model writes for it is complete, and closes on the transition's first token. The close is the
+  budget's (or the engine's request) when the sampler began that transition, and `model` when the model turned to
+  its answer itself.
+- **Spans.**
+  - `inference.reasoning` runs from the reasoning's start to its close, or to the request's end when it stayed open.
+    It carries `gen_ai.usage.reasoning.output_tokens`, `tensorsharp.reasoning.closed_by` and
+    `tensorsharp.reasoning.token_limit`.
+  - `inference.answer` runs from the close to the end, with `tensorsharp.answer.output_tokens`.
+
+  Both are children of `inference.decode`, which covers the two. Reasoning the prompt left open starts at
+  `FirstTokenAt`, as decode does. The times are the steps' commit times, so a speculative step that commits a close
+  and the answer's first tokens together puts them at one time.
+- **Chat span.** Every chat span has `tensorsharp.reasoning.requested`. A reply that reasoned also has:
+  - its reasoning tokens, the same `ReasoningTokenCount` the OpenAI usage reports;
+  - what closed it, and the cap;
+  - `tensorsharp.reasoning.duration_ms`;
+  - `tensorsharp.time_to_answer_ms`, from the request's start to the close (`tensorsharp.ttft_ms` counts reasoning
+    tokens too).
+
+  A family that reasons with thinking off (Nemotron-H Reasoning-128K, LFM3) has `requested=false` and still reports
+  its reasoning tokens.
+- **Metrics.** `tensorsharp.tokens.reasoning`, and, by what closed it, `tensorsharp.reasoning.requests` and
+  `tensorsharp.reasoning.duration` (§6.1).
+- **Log.** `chat.complete` and `chat.cancelled` carry `reasoningTokens` and `reasoningClosedBy` (`none` for a reply
+  that did not reason).
+- **Content.** The reasoning is a `reasoning` part of `gen_ai.output.messages` (§7.7).
+
 ---
 
 ## 6. Metrics
@@ -619,6 +675,9 @@ latency in one bucket.
 | `gen_ai.server.time_per_output_token` | histogram, s (0.01 … 2.5) | the same without outcome and `error.type` |
 | `tensorsharp.tokens` | counter, `{token}` | base attributes + `tensorsharp.token.type` = `input` \| `output` |
 | `tensorsharp.tokens.cache_read` | counter, `{token}` | base attributes; prompt tokens served from the prefix cache, a subset of input |
+| `tensorsharp.tokens.reasoning` | counter, `{token}` | base attributes; output tokens spent reasoning, a subset of output (§5.12) |
+| `tensorsharp.reasoning.requests` | counter, `{request}` | base attributes + `tensorsharp.reasoning.closed_by`; requests whose reasoning the engine followed (§5.12) |
+| `tensorsharp.reasoning.duration` | histogram, s (0.1 … 1200) | base attributes + `tensorsharp.reasoning.closed_by`; from the reasoning's first token to its close (§5.12) |
 
 - `request.duration` is recorded on **every** exit, once, in `GenAiRequestTelemetry.Dispose`, from the start of the
   generation (before the prompt is rendered) to the end of the stream as the consumer read it.
@@ -938,9 +997,13 @@ With it on:
   `gen_ai.output.messages`, as JSON strings (the JSON-string form the v1.41.0 conventions allow on spans) in the shape
   of the conventions' message schemas, `[{"role":…,"parts":[{"type":"text","content":…}]}]`: an assistant message's
   tool calls are `tool_call` parts (`id`, `name`, `arguments`) and a `tool` message is a `tool_call_response` part
-  (`id`, `response`). GenAI viewers read the text from `parts`; the Application Insights agent view, for one, shows
+  (`id`, `response`). The reply in `gen_ai.output.messages` is the turn as its output parser separated it: its
+  reasoning is a `reasoning` part (the conventions' `ReasoningPart`, `{"type":"reasoning","content":…}`) before its
+  `text` part and `tool_call` parts. Until then it was the raw text in one `text` part, so a reasoning model's
+  thinking, its close and the answer read as one answer. GenAI viewers read the text from `parts`; the Application Insights agent view, for one, shows
   an empty Input + Output tab for the flat `{"role":…,"content":…}` form TensorSharp wrote before. Each is cut to
-  64K characters per attribute: a history keeps its newest messages, an answer its beginning.
+  64K characters per attribute: a history keeps its newest messages, an answer its beginning, and a reply's
+  reasoning what its answer leaves of the 64K.
   The JSON is built only when the span is recorded, and a failure returns nothing rather than throw. The 64K counts
   message text, before the JSON adds quotes and escapes. The Azure Monitor exporter lets these two attributes through
   up to 262,144 characters (exporter 1.10.0's `GenAi_Properties_MaxValueLength`, not the 8,192 of other attributes),
@@ -1404,12 +1467,17 @@ process-wide switches or the environment share a non-parallel collection.
 | [`TelemetryShutdownTests.cs`](../../InferenceWeb.Tests/Telemetry/TelemetryShutdownTests.cs) | `TelemetryShutdownTests` | The server's stop flush: stopping the host exports the gauges before the services they read are disposed; without the stop flush the gauge of a disposed engine is never exported (a control that reproduces the bug); a flush with nothing to flush returns at once; a stalled exporter does not hold the stop flush past its deadline. |
 | [`CliTelemetryTests.cs`](../../InferenceWeb.Tests/Telemetry/CliTelemetryTests.cs) | `CliTelemetryTests` | The CLI's chat span: a stop the CLI makes itself (its `onToken` ends the generation) is recorded as `stop_sequence` with a completed outcome, not the engine's `aborted`; a run to its limit keeps the engine's finish reason. |
 | [`ServerTelemetryTests.cs`](../../InferenceWeb.Tests/Telemetry/ServerTelemetryTests.cs) | `RequestLoggingTelemetryTests`, `ServerTelemetryContentSwitchTests`, `ServerOtelEndpointFlagTests` | `ClassifyClient`; request-id truncation (whole in the header, bounded for telemetry, no split surrogate pair); a capability path logged as content, an ordinary route as plain text, also on failure; an exported request log carries neither the upload name nor the scope that holds it, and the local `Operation` scope is unchanged; `ServerTelemetry.Enrich` masks each capability path with capture off and keeps it with capture on; the server's `--otel-endpoint` handling, typo hint and usage entry. |
-| [`GenAiRequestTelemetryTests.cs`](../../InferenceWeb.Tests/Telemetry/GenAiRequestTelemetryTests.cs) | `GenAiRequestTelemetryTests`, `GenAiRequestTelemetryWithoutListenerTests` | A completed chat's span, phases, usage and metrics; a preempted sequence never gets a negative prefill; a phase never starts before its parent; a request aborted before scheduling has only a queue span; a failure records the type, never the message, and timing only for success; cancellation is not a failure; the duration is recorded once; content reaches the span only with capture on; internal calls and rounds are marked; model names never carry a path; nothing is recorded without a listener. |
+| [`GenAiRequestTelemetryTests.cs`](../../InferenceWeb.Tests/Telemetry/GenAiRequestTelemetryTests.cs) | `GenAiRequestTelemetryTests`, `GenAiRequestTelemetryWithoutListenerTests` | A completed chat's span, phases, usage and metrics; a preempted sequence never gets a negative prefill; a phase never starts before its parent; a request aborted before scheduling has only a queue span; a failure records the type, never the message, and timing only for success; cancellation is not a failure; the duration is recorded once; content reaches the span only with capture on; internal calls and rounds are marked; model names never carry a path; nothing is recorded without a listener; a reply that reasoned has its reasoning and answer phases under decode, with its reasoning attributes and metrics; reasoning still open at the end runs to the end with no answer phase; a reply that did not reason records only whether reasoning was asked for. |
+| [`CapturedMessagesTests.cs`](../../InferenceWeb.Tests/Telemetry/CapturedMessagesTests.cs) | `CapturedMessagesTests` | Input and output messages in the conventions' parts shape; tool calls and results as tool parts; an empty message keeps its text part; a long history keeps its newest messages and a long answer its beginning; a reply's reasoning is a `reasoning` part before its text; a reply without reasoning is its text and tool calls; the answer keeps its text and the reasoning what is left of the 64K. |
 | [`EngineTelemetryTests.cs`](../../InferenceWeb.Tests/Telemetry/EngineTelemetryTests.cs) | `EngineTelemetryTests`, `EngineStepObserverTests` | The engine's finish time on completed and aborted requests; slot and block preemptions counted with the first admission kept; engine counters monotonic across a rebuild; step duration and batch size per step; the step observer at most four times a second, exceptions swallowed, run by the worker between steps; step spans as roots linked to their requests. |
 | [`VideoTelemetryTests.cs`](../../InferenceWeb.Tests/Telemetry/VideoTelemetryTests.cs) | `VideoTelemetryTests` | The video helper over recorded progress sequences: an H3 clip's phase and stage spans, steps and metrics; DiT loads by reuse; LTX passes and upscale as stages, with and without heartbeats; step timing after another stage; callback exceptions propagate and fail the clip; caller cancellation; a model failure marks its stage and phase; no spans without a clip; the prompt only with capture on; phase lines only when logs are exported; refused clips; effective values; child nesting; mode normalization. |
 | [`TelemetryResourceTests.cs`](../../InferenceWeb.Tests/Telemetry/TelemetryResourceTests.cs) | `TelemetryResourceTests`, `ServerTelemetryFilterTests` | Default service name, version and `machine:pid` instance; `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` win; `/health` and low-noise paths are not traced and everything else is. |
 | [`StudioTelemetryTests.cs`](../../TensorSharp.Studio.Tests/Telemetry/StudioTelemetryTests.cs) | `StudioTelemetryTests`, `StudioTelemetryWithoutListenerTests` | Jobs that never ran; fixed span names; the stored link and `job.json` compatibility; queue and stage spans from recorded times; failure codes without messages; a job found unfinished at startup; the duration metric; the content switch's spellings; nothing kept or started without a listener. |
 
+[`ReasoningStopAndLoopClosureTests.cs`](../../InferenceWeb.Tests/ReasoningStopAndLoopClosureTests.cs) drives a real
+`InferenceEngine` and checks what `ReasoningPhase` records: the model's own close (where and when), a stop turned into
+a close, the budget's close, the hand-over text written by the model itself (still `model`), a templated loop's close,
+an exact repeat's close, reasoning still open at a length stop (`unclosed`), and no tracker without a reasoning policy.
 [`ConfigFileArgsTests.cs`](../../InferenceWeb.Tests/ConfigFileArgsTests.cs) has `otel-endpoint` in its recognised
 keys. Existing tests that assert rendered log text (for example the "Radix prompt reuse" lines in
 `DeepSeek41ThinkingTurnReuseTests`) are unaffected by the placeholder renames, which change no rendered text.

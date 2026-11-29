@@ -1198,6 +1198,7 @@ namespace TensorSharp.Runtime.Scheduling
                     if (stepSampler.StopsClosedInThinking > seq.LoggedStopClosures)
                     {
                         seq.LoggedStopClosures = stepSampler.StopsClosedInThinking;
+                        seq.Reasoning?.NoteCloseRequested(Telemetry.TelemetryAttributes.ReasoningClosedByStop);
                         _logger.LogWarning(
                             "Request {EngineRequestId} drew a stop token inside its reasoning after {Emitted} tokens; " +
                             "closing the reasoning so the model answers",
@@ -1214,6 +1215,10 @@ namespace TensorSharp.Runtime.Scheduling
                         reasoningLoops.Reset();
                         reasoningLoops = null;
                     }
+
+                    // The time this step committed its tokens, for where the reasoning starts and closes.
+                    var reasoning = seq.Reasoning;
+                    DateTime committedAt = reasoning != null ? DateTime.UtcNow : default;
 
                     bool finished = false;
                     for (int t = 0; t < totalNew && !finished; t++)
@@ -1240,6 +1245,9 @@ namespace TensorSharp.Runtime.Scheduling
                             finished = true;
                             break;
                         }
+
+                        // Every token the reply keeps (a stop is not one) goes past the reasoning tracker.
+                        reasoning?.Observe(seq.OutputTokens, emittedCount - 1, token, committedAt, stepSampler);
 
                         if (t == 0 && baseCount == 0 && seq.EarlyFirstTokenPublished)
                         {
@@ -1299,6 +1307,7 @@ namespace TensorSharp.Runtime.Scheduling
                             if (emittedCount == seq.OutputTokens.Count &&
                                 seq.GetOrCreateSampler().TryRequestThinkingClosure(seq.OutputTokens))
                             {
+                                reasoning?.NoteCloseRequested(Telemetry.TelemetryAttributes.ReasoningClosedByRepetition);
                                 _logger.LogWarning(
                                     "Request {EngineRequestId} closing looping reasoning after {Emitted} tokens (period {Period})",
                                     seq.RequestId, emittedCount, period);
@@ -1332,12 +1341,15 @@ namespace TensorSharp.Runtime.Scheduling
                             if (loops.Looping && emittedCount == seq.OutputTokens.Count)
                             {
                                 if (stepSampler.TryRequestThinkingClosure(seq.OutputTokens))
+                                {
+                                    reasoning?.NoteCloseRequested(Telemetry.TelemetryAttributes.ReasoningClosedByLoop);
                                     _logger.LogWarning(
                                         "Request {EngineRequestId} closing reasoning that repeated a templated line {Lines} times " +
                                         "after {Emitted} tokens: {Line}",
                                         seq.RequestId, loops.RunLines, emittedCount,
                                         // The repeated line, decoded: content, kept out of exported logs.
                                         LogContent.Of(loops.LastLine ?? string.Empty));
+                                }
                                 loops.Reset();
                             }
                         }

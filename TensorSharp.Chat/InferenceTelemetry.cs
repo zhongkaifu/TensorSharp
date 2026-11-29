@@ -150,23 +150,28 @@ namespace TensorSharp.Server
             double elapsedMs,
             double tokensPerSecond,
             string finishReason,
-            string assistantText)
+            string assistantText,
+            int reasoningTokens = 0,
+            string reasoningClosedBy = null)
         {
             LogContent assistantContent = LogContent.Of(LoggingExtensions.SanitizeForLogFull(assistantText));
+            // How many of the tokens were reasoning and what ended it (model, budget, stop, repetition, loop,
+            // unclosed); "none" for a reply that did not reason.
+            string closedBy = reasoningClosedBy ?? (reasoningTokens > 0 ? "unknown" : "none");
 
             if (wasCancelled)
             {
                 _logger.LogWarning(LogEventIds.ChatAborted,
-                    "chat.cancelled tokens={Tokens} promptTokens={PromptTokens} kvReused={KvReusedTokens} kvReusePercent={KvReusePercent:F1} ttftMs={TimeToFirstTokenMs} elapsedMs={ElapsedMs:F1} assistantOutput=\"{AssistantContent}\"",
+                    "chat.cancelled tokens={Tokens} promptTokens={PromptTokens} kvReused={KvReusedTokens} kvReusePercent={KvReusePercent:F1} ttftMs={TimeToFirstTokenMs} elapsedMs={ElapsedMs:F1} reasoningTokens={ReasoningTokens} reasoningClosedBy={ReasoningClosedBy} assistantOutput=\"{AssistantContent}\"",
                     generatedTokenCount, promptTokenCount, kvCacheReusedTokens, kvCacheReusePercent,
-                    timeToFirstTokenMs, elapsedMs, assistantContent);
+                    timeToFirstTokenMs, elapsedMs, reasoningTokens, closedBy, assistantContent);
             }
             else
             {
                 _logger.LogInformation(LogEventIds.ChatCompleted,
-                    "chat.complete tokens={Tokens}{Origin} promptTokens={PromptTokens} kvReused={KvReusedTokens} kvReusePercent={KvReusePercent:F1} ttftMs={TimeToFirstTokenMs} elapsedMs={ElapsedMs:F1} tokensPerSec={TokensPerSec:F2} finishReason={FinishReason} assistantOutput=\"{AssistantContent}\"",
+                    "chat.complete tokens={Tokens}{Origin} promptTokens={PromptTokens} kvReused={KvReusedTokens} kvReusePercent={KvReusePercent:F1} ttftMs={TimeToFirstTokenMs} elapsedMs={ElapsedMs:F1} tokensPerSec={TokensPerSec:F2} finishReason={FinishReason} reasoningTokens={ReasoningTokens} reasoningClosedBy={ReasoningClosedBy} assistantOutput=\"{AssistantContent}\"",
                     generatedTokenCount, RequestOrigin(), promptTokenCount, kvCacheReusedTokens, kvCacheReusePercent,
-                    timeToFirstTokenMs, elapsedMs, tokensPerSecond, finishReason, assistantContent);
+                    timeToFirstTokenMs, elapsedMs, tokensPerSecond, finishReason, reasoningTokens, closedBy, assistantContent);
             }
         }
 

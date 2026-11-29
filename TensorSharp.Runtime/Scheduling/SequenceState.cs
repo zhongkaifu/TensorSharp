@@ -76,6 +76,7 @@ namespace TensorSharp.Runtime.Scheduling
             OutputTokens = new List<int>(capacity: Math.Min(maxNewTokens, 256));
             MaxNewTokens = maxNewTokens;
             SamplingConfig = samplingConfig ?? SamplingConfig.Default;
+            Reasoning = ReasoningPhase.For(SamplingConfig);
             Status = SequenceStatus.Waiting;
             SubmittedAt = DateTime.UtcNow;
             // TS_DUMP_LOGITS: a request created inside FirstTokenLogitsDump.Suppress() (a warm-up)
@@ -193,6 +194,11 @@ namespace TensorSharp.Runtime.Scheduling
         public List<int> OutputTokens { get; }
         public int MaxNewTokens { get; }
         public SamplingConfig SamplingConfig { get; }
+
+        /// <summary>Where this request's reasoning began and ended in its output, and what ended it, for its
+        /// telemetry; null when its sampling follows no reasoning channel (<see cref="ReasoningPhase.For"/>).
+        /// The engine feeds it committed tokens only; read it once the request has finished.</summary>
+        public ReasoningPhase? Reasoning { get; }
 
         /// <summary>Cached sampler instance for this sequence. Avoids per-token
         /// <c>new TokenSampler()</c> allocations (~3 MB LOH at 262K vocab).

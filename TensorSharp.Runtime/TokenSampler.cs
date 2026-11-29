@@ -42,6 +42,9 @@ namespace TensorSharp.Runtime
         private int _channelStart;
         private MessageThinkingTokenBudget.Tracker? _messageThinkingTracker;
         internal bool MessageThinkingBudgetExhausted => _messageThinkingTracker?.Exhausted == true;
+        /// <summary>A protocol whose reasoning is a message of its own: this sampler has begun or finished a
+        /// transition to the answer (<see cref="MessageThinkingTokenBudget"/>), rather than the model turning to it.</summary>
+        internal bool ReasoningTransitionForced => _messageThinkingTracker?.TransitionForced == true;
         internal bool MessageThinkingBudgetExhaustedAt(int observedOutputCount) =>
             _messageThinkingTracker?.ExhaustedAt(observedOutputCount) == true;
 

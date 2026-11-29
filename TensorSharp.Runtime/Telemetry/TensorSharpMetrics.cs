@@ -41,6 +41,9 @@ namespace TensorSharp.Runtime.Telemetry
         // Video clips run from seconds (a distilled 9-frame test) to the better part of an hour.
         private static readonly double[] s_longBuckets =
             { 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200 };
+        // Reasoning runs from a few tokens to many minutes (a 6,144-token budget at 40 tokens/s is 2.5).
+        private static readonly double[] s_reasoningBuckets =
+            { 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200 };
 
         private static Meter M => TensorSharpTelemetry.Meter;
 
@@ -68,6 +71,19 @@ namespace TensorSharp.Runtime.Telemetry
         public static readonly Counter<long> TokensCacheRead = M.CreateCounter<long>(
             "tensorsharp.tokens.cache_read", "{token}",
             "Prompt tokens served from the prefix cache; a subset of input tokens.");
+
+        public static readonly Counter<long> TokensReasoning = M.CreateCounter<long>(
+            "tensorsharp.tokens.reasoning", "{token}",
+            "Output tokens the model spent reasoning; a subset of output tokens.");
+
+        public static readonly Counter<long> ReasoningRequests = M.CreateCounter<long>(
+            "tensorsharp.reasoning.requests", "{request}",
+            "Requests that reasoned, by what ended the reasoning (tensorsharp.reasoning.closed_by: model, budget, stop, repetition, loop, unclosed).");
+
+        public static readonly Histogram<double> ReasoningDuration = M.CreateHistogram(
+            "tensorsharp.reasoning.duration", "s",
+            "Wall time from the reasoning's first token to its close, by tensorsharp.reasoning.closed_by.",
+            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = s_reasoningBuckets });
 
         // Engine ------------------------------------------------------------------------
 

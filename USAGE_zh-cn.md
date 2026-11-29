@@ -2488,6 +2488,9 @@ POST /v1/chat/completions      HTTP 服务端 span：tensorsharp.request_id、te
    ├─ inference.queue          等待调度器
    ├─ inference.prefill        直到生成第一个 token；tensorsharp.compute.prefill_ms
    ├─ inference.decode         其余部分；tensorsharp.compute.decode_ms
+   │  ├─ inference.reasoning   进行了推理的回复：直到推理结束；gen_ai.usage.reasoning.output_tokens、
+   │  │                        tensorsharp.reasoning.closed_by、tensorsharp.reasoning.token_limit
+   │  └─ inference.answer      推理结束之后；tensorsharp.answer.output_tokens
    └─ inference.speculation    投机解码开启时与 decode 并列：tensorsharp.speculative.*
 ```
 
@@ -2502,6 +2505,22 @@ POST /v1/chat/completions      HTTP 服务端 span：tensorsharp.request_id、te
   `tensorsharp.prefill.tokens_per_second` 是它除以从请求首次被调度到第一个 token 的时间，
   `tensorsharp.decode.tokens_per_second` 是第一个 token 之后的 token 数除以之后的时间：即本请求实际得到的速度，
   便于按提示词长度或同时运行的请求数拆分。区间为空的速率不记录。
+- 每个 chat span 都有 `tensorsharp.reasoning.requested`（是否开启思考）。进行了推理的回复还记录推理 token 数
+  （`gen_ai.usage.reasoning.output_tokens`，与 OpenAI usage 报告的数相同）、推理由什么结束
+  （`tensorsharp.reasoning.closed_by`）、思考预算的上限（`tensorsharp.reasoning.token_limit`）、推理用时
+  （`tensorsharp.reasoning.duration_ms`），以及从请求开始到答案开始的时间（`tensorsharp.time_to_answer_ms`）。
+  推理由以下之一结束：
+  - `model`：模型自己结束。
+  - `budget`：思考预算（`TS_THINKING_BUDGET`）强制结束。
+  - `stop`：推理中抽到的停止 token 被改为结束推理。
+  - `repetition`：重复检测结束了推理。
+  - `loop`：推理反复写同一模板行，被结束。
+  - `unclosed`：请求结束时推理仍未结束。
+
+  `inference.reasoning` 与 `inference.answer` 在推理结束处把 `inference.decode` 分为两段。关闭思考时仍会推理的
+  模型系列（Nemotron-H Reasoning-128K、LFM3）记录 `requested=false` 及其推理 token 数。`chat.complete` 日志行
+  带有 `reasoningTokens` 和 `reasoningClosedBy`；开启内容捕获时，回复的推理是 `gen_ai.output.messages` 中独立于
+  正文的 `reasoning` 部分。
 - 走了投机解码（MTP/NextN、DFlash 草稿模型、n-gram）的请求还有一个 `inference.speculation`，时间范围与
   `inference.decode` 相同。它记录草稿器（`tensorsharp.speculative.speculator`：`draft-head`、`block` 或
   `ngram`）及其窗口（`.draft_window`）；起草与接受的 token（`.tokens.drafted`、`.tokens.accepted`、
@@ -2612,6 +2631,9 @@ meter 为 `TensorSharp` 和 `TensorSharp.Studio`，另有 .NET 的 `System.Runti
 | `gen_ai.server.time_per_output_token` | histogram，`s` | 同首 token 时间；只统计至少输出两个 token 的成功请求 |
 | `tensorsharp.tokens` | counter，`{token}` | 同首 token 时间，另加 `tensorsharp.token.type`（`input`、`output`） |
 | `tensorsharp.tokens.cache_read` | counter，`{token}` | 同首 token 时间。由前缀缓存提供的提示 token，是 `input` 的子集 |
+| `tensorsharp.tokens.reasoning` | counter，`{token}` | 同首 token 时间。用于推理的输出 token，是 `output` 的子集 |
+| `tensorsharp.reasoning.requests` | counter，`{request}` | 同首 token 时间，另加 `tensorsharp.reasoning.closed_by`。进行了推理的请求，按推理由什么结束分 |
+| `tensorsharp.reasoning.duration` | histogram，`s` | 同 `tensorsharp.reasoning.requests`。从推理的第一个 token 到推理结束 |
 | `tensorsharp.engine.step.duration` | histogram，`s` | `tensorsharp.model.architecture`、`tensorsharp.engine.step_kind` |
 | `tensorsharp.engine.batch.size` | histogram，`{sequence}` | `tensorsharp.model.architecture`、`tensorsharp.engine.step_kind` |
 | `tensorsharp.engine.step.prefill_tokens` | histogram，`{token}` | `tensorsharp.model.architecture`、`tensorsharp.engine.step_kind`。一步前向的提示词 token 数 |

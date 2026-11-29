@@ -129,6 +129,48 @@ public class CapturedMessagesTests
         Assert.Equal(64 * 1024 + 1, text.Length);
     }
 
+    [Fact]
+    public void AReplysReasoningIsAReasoningPartBeforeItsText()
+    {
+        JsonElement root = Parse(ChatGenerationPipeline.CapturedOutputJson("{\"ok\":true}", "Weigh it.", null));
+
+        JsonElement message = Assert.Single(root.EnumerateArray());
+        Assert.Equal("assistant", message.GetProperty("role").GetString());
+        JsonElement[] parts = message.GetProperty("parts").EnumerateArray().ToArray();
+        Assert.Equal(new[] { "reasoning", "text" }, parts.Select(p => p.GetProperty("type").GetString()));
+        Assert.Equal("Weigh it.", parts[0].GetProperty("content").GetString());
+        Assert.Equal("{\"ok\":true}", parts[1].GetProperty("content").GetString());
+    }
+
+    [Fact]
+    public void AReplyWithoutReasoningIsItsTextAndToolCalls()
+    {
+        var call = new ToolCall { Id = "call_1", Name = "probe", Arguments = new Dictionary<string, object?> { ["n"] = 1 } };
+
+        JsonElement root = Parse(ChatGenerationPipeline.CapturedOutputJson("", null, new[] { call }));
+
+        JsonElement[] parts = Assert.Single(root.EnumerateArray()).GetProperty("parts").EnumerateArray().ToArray();
+        JsonElement toolCall = Assert.Single(parts);
+        Assert.Equal("tool_call", toolCall.GetProperty("type").GetString());
+        Assert.Equal("probe", toolCall.GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public void TheAnswerKeepsItsTextAndTheReasoningTheRest()
+    {
+        string reasoning = "THINK" + new string('r', 70 * 1024);
+        string answer = "ANSWER" + new string('a', 60 * 1024);
+
+        JsonElement root = Parse(ChatGenerationPipeline.CapturedOutputJson(answer, reasoning, null));
+
+        JsonElement[] parts = Assert.Single(root.EnumerateArray()).GetProperty("parts").EnumerateArray().ToArray();
+        string kept = parts[0].GetProperty("content").GetString()!;
+        Assert.Equal(answer, parts[1].GetProperty("content").GetString());
+        Assert.StartsWith("THINK", kept);
+        Assert.EndsWith("…", kept);
+        Assert.Equal(64 * 1024 - answer.Length + 1, kept.Length);
+    }
+
     private static JsonElement Parse(string? json)
     {
         Assert.NotNull(json);

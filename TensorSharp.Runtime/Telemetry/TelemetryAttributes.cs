@@ -70,6 +70,38 @@ namespace TensorSharp.Runtime.Telemetry
         /// <summary>Time to first token in milliseconds, on the chat span, for percentiles in Application Insights.</summary>
         public const string TimeToFirstTokenMs = "tensorsharp.ttft_ms";
 
+        // Reasoning ----------------------------------------------------------------------
+        /// <summary>Output tokens the model spent reasoning, a subset of <c>gen_ai.usage.output_tokens</c>
+        /// (GenAI semconv span attribute), on the chat span and <c>inference.reasoning</c>.</summary>
+        public const string GenAiUsageReasoningOutputTokens = "gen_ai.usage.reasoning.output_tokens";
+        /// <summary>Chat span: the request asked for reasoning (thinking on). A family that reasons with
+        /// thinking off still reports its reasoning tokens.</summary>
+        public const string ReasoningRequested = "tensorsharp.reasoning.requested";
+        /// <summary>What ended the reasoning (the <c>ReasoningClosedBy*</c> values), on the chat span,
+        /// <c>inference.reasoning</c> and the reasoning metrics.</summary>
+        public const string ReasoningClosedBy = "tensorsharp.reasoning.closed_by";
+        /// <summary>Reasoning tokens the thinking budget allowed, when it had a cap.</summary>
+        public const string ReasoningTokenLimit = "tensorsharp.reasoning.token_limit";
+        /// <summary>Chat span: wall time from the reasoning's first token to its close, in milliseconds.</summary>
+        public const string ReasoningDurationMs = "tensorsharp.reasoning.duration_ms";
+        /// <summary>Chat span: from the request's start to the reasoning's close (where the answer begins), in
+        /// milliseconds; time to first token counts reasoning tokens too.</summary>
+        public const string TimeToAnswerMs = "tensorsharp.time_to_answer_ms";
+        /// <summary><c>inference.answer</c>: output tokens after the reasoning closed.</summary>
+        public const string AnswerOutputTokens = "tensorsharp.answer.output_tokens";
+        /// <summary>The model closed its reasoning itself.</summary>
+        public const string ReasoningClosedByModel = "model";
+        /// <summary>The thinking budget forced the close.</summary>
+        public const string ReasoningClosedByBudget = "budget";
+        /// <summary>A stop token drawn inside the reasoning became a close.</summary>
+        public const string ReasoningClosedByStop = "stop";
+        /// <summary>The repetition guard saw the reasoning repeat itself exactly, and closed it.</summary>
+        public const string ReasoningClosedByRepetition = "repetition";
+        /// <summary>The reasoning settled into a templated loop, and was closed.</summary>
+        public const string ReasoningClosedByLoop = "loop";
+        /// <summary>The request ended with its reasoning open.</summary>
+        public const string ReasoningClosedByUnclosed = "unclosed";
+
         // TensorSharp ------------------------------------------------------------------
         public const string RequestId = "tensorsharp.request_id";
         /// <summary><c>openai</c>, <c>ollama</c> or <c>webui</c>, as the request logger classifies the path.</summary>

@@ -2835,6 +2835,9 @@ POST /v1/chat/completions      HTTP server span: tensorsharp.request_id, tensors
    ├─ inference.queue          waiting for the scheduler
    ├─ inference.prefill        until the first token; tensorsharp.compute.prefill_ms
    ├─ inference.decode         the rest; tensorsharp.compute.decode_ms
+   │  ├─ inference.reasoning   a reply that reasoned: until its reasoning closed; gen_ai.usage.reasoning.output_tokens,
+   │  │                        tensorsharp.reasoning.closed_by, tensorsharp.reasoning.token_limit
+   │  └─ inference.answer      after the close; tensorsharp.answer.output_tokens
    └─ inference.speculation    beside decode while speculation is on: tensorsharp.speculative.*
 ```
 
@@ -2852,6 +2855,24 @@ POST /v1/chat/completions      HTTP server span: tensorsharp.request_id, tensors
   admission to its first token, and `tensorsharp.decode.tokens_per_second` is the tokens after the
   first over the time after it: the speeds this request saw, so a query can split them by prompt
   size or by how many requests ran beside it. A rate whose interval is empty is left out.
+- Every chat span has `tensorsharp.reasoning.requested` (thinking on or off). A reply that reasoned
+  also has its reasoning tokens (`gen_ai.usage.reasoning.output_tokens`, the count the OpenAI usage
+  reports), what closed the reasoning (`tensorsharp.reasoning.closed_by`), the budget's cap
+  (`tensorsharp.reasoning.token_limit`), how long it ran (`tensorsharp.reasoning.duration_ms`) and the
+  time from the request's start to the answer (`tensorsharp.time_to_answer_ms`). The reasoning is
+  closed by one of:
+  - `model`: the model closed it itself.
+  - `budget`: the thinking budget (`TS_THINKING_BUDGET`) forced the close.
+  - `stop`: a stop token drawn inside the reasoning became a close.
+  - `repetition`: the repetition guard closed it.
+  - `loop`: it was closed for repeating a templated line.
+  - `unclosed`: the request ended with the reasoning still open.
+
+  `inference.reasoning` and `inference.answer` divide `inference.decode` at the close. A family that
+  reasons with thinking off (Nemotron-H Reasoning-128K, LFM3) has `requested=false` and its reasoning
+  tokens. The `chat.complete` log line carries `reasoningTokens` and `reasoningClosedBy`, and with
+  content capture on the reply's reasoning is a `reasoning` part of `gen_ai.output.messages`, apart
+  from its text.
 - A request that decoded speculatively (MTP/NextN, a DFlash drafter, n-gram) also has
   `inference.speculation`, over the same time as `inference.decode`. It carries the drafter
   (`tensorsharp.speculative.speculator`: `draft-head`, `block` or `ngram`) and its window
@@ -2979,6 +3000,9 @@ semantic conventions, which are still in development and may change.
 | `gen_ai.server.time_per_output_token` | histogram, `s` | as time to first token; completed requests with at least two output tokens |
 | `tensorsharp.tokens` | counter, `{token}` | as time to first token, plus `tensorsharp.token.type` (`input`, `output`) |
 | `tensorsharp.tokens.cache_read` | counter, `{token}` | as time to first token. Prompt tokens served from the prefix cache, a subset of `input` |
+| `tensorsharp.tokens.reasoning` | counter, `{token}` | as time to first token. Output tokens spent reasoning, a subset of `output` |
+| `tensorsharp.reasoning.requests` | counter, `{request}` | as time to first token, plus `tensorsharp.reasoning.closed_by`. Requests that reasoned, by what closed the reasoning |
+| `tensorsharp.reasoning.duration` | histogram, `s` | as `tensorsharp.reasoning.requests`. From the reasoning's first token to its close |
 | `tensorsharp.engine.step.duration` | histogram, `s` | `tensorsharp.model.architecture`, `tensorsharp.engine.step_kind` |
 | `tensorsharp.engine.batch.size` | histogram, `{sequence}` | `tensorsharp.model.architecture`, `tensorsharp.engine.step_kind` |
 | `tensorsharp.engine.step.prefill_tokens` | histogram, `{token}` | `tensorsharp.model.architecture`, `tensorsharp.engine.step_kind`. Prompt tokens one step forwarded |

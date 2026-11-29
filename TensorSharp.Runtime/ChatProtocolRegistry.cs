@@ -194,6 +194,12 @@ namespace TensorSharp.Runtime
                 // generated reasoning + call tokens so an agent round extends the live
                 // cache instead of re-prefilling the conversation.
                 ToolCallRawSplicing = ToolCallRawSplicing.Always,
+                // The thinking-on prompt ends inside the open block, so the answer starts
+                // after the model's `</think>` and a structured-output grammar arms there.
+                // Armed from the first token, it made the model write its JSON inside the
+                // thinking block (with no answer), and the server refused
+                // response_format + think=true for this family.
+                ThinkingGrammarActivationTrigger = "</think>",
                 // `</think>` is one trained token (248069 in the 3.5/3.6/3.8 vocabularies)
                 // and the thinking-on prompt opens the block, so the budget closes it and
                 // the answer follows inside max_tokens. Without it the host's hard stop

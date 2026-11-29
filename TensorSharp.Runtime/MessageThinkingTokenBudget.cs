@@ -46,6 +46,9 @@ public sealed class MessageThinkingTokenBudget
         private int _scanned, _lastToken = -1, _thinkingTokens, _transitionFrom = -1, _transitions;
         private volatile int _exhaustedAt = -1;
         internal bool Exhausted => _exhaustedAt >= 0;
+        /// <summary>The sampler has begun (or finished) writing a transition: the budget's, or a requested close.
+        /// A reasoning message that ends with this false ended because the model turned to its answer itself.</summary>
+        internal bool TransitionForced => _transitionFrom >= 0 || _transitions > 0;
         internal bool ExhaustedAt(int observedOutputCount)
         {
             int exhaustedAt = _exhaustedAt;

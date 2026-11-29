@@ -41,6 +41,34 @@ public sealed class MuseThinkingTransitionTests
         Assert.Equal("{\"ok\":true}", visible.ToString());
     }
 
+    [Fact]
+    public async Task TheBudgetsTransition_IsRecordedAsTheBudgetClosingTheReasoning()
+    {
+        using var model = new ReasoningModel();
+        using var engine = Engine(model);
+        var sequence = new SequenceState("muse-budget-close", new[] { Start, Assistant }, 32, 8, Config(model.Tokenizer, 2));
+        await Collect(engine.SubmitRequest(sequence));
+        ReasoningPhase reasoning = sequence.Reasoning!;
+        Assert.Equal("budget", reasoning.ClosedBy);
+        Assert.Equal(2, reasoning.TokenLimit);
+        // The reasoning message closes on the transition's first token, <|eom|>, after the two thoughts.
+        Assert.Equal(4, reasoning.EndIndex);
+        Assert.True(reasoning.EndedAt >= reasoning.StartedAt);
+    }
+
+    [Fact]
+    public async Task AnAnswerTheModelTurnsToItself_IsTheModelClosingTheReasoning()
+    {
+        using var model = new ReasoningModel { AnswerAfterThoughts = 3 };
+        using var engine = Engine(model);
+        var sequence = new SequenceState("muse-own-close", new[] { Start, Assistant }, 32, 8, Config(model.Tokenizer, 16));
+        int[] output = await Collect(engine.SubmitRequest(sequence));
+        int[] transition = model.Tokenizer.Encode(Transition, false).ToArray();
+        Assert.Equal(new[] { Self, Message, Thought, Thought, Thought }.Concat(transition).Append(Answer), output);
+        Assert.Equal("model", sequence.Reasoning!.ClosedBy);
+        Assert.Equal(5, sequence.Reasoning.EndIndex);
+    }
+
     [Theory]
     [InlineData(User)]
     [InlineData(Tool)]
@@ -391,6 +419,8 @@ public sealed class MuseThinkingTransitionTests
         private readonly List<int> _state = new();
         public List<int> Forwarded { get; } = new();
         public Action? OnClosingForward { get; init; }
+        /// <summary>Turns to the answer itself, with the same transition the budget writes, after this many thoughts.</summary>
+        public int AnswerAfterThoughts { get; init; } = int.MaxValue;
         public ModelConfig Config { get; } = new() { Architecture = "muse-glimmer", VocabSize = 11 };
         public ITokenizer Tokenizer { get; } = new PieceTokenizer();
         public IMultimodalInjector MultimodalInjector => null!;
@@ -403,7 +433,11 @@ public sealed class MuseThinkingTransitionTests
             _state.AddRange(tokens);
             Forwarded.AddRange(tokens);
             if (tokens.Contains(Eom)) OnClosingForward?.Invoke();
-            int next = _state.Contains(User) ? (_state[^1] == Answer ? Eot : Answer)
+            int thoughts = _state.Count(t => t == Thought);
+            int[] transition = Tokenizer.Encode(Transition, false).ToArray();
+            int written = _state.Count - (_state.LastIndexOf(Thought) + 1);
+            int next = thoughts >= AnswerAfterThoughts && written < transition.Length ? transition[written]
+                : _state.Contains(User) ? (_state[^1] == Answer ? Eot : Answer)
                 : _state[^1] == Assistant ? Self : _state[^1] == Self ? Message : Thought;
             var logits = new float[Config.VocabSize];
             logits[next] = 20;

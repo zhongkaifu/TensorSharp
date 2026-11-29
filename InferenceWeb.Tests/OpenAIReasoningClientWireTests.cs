@@ -186,7 +186,7 @@ public sealed class OpenAIReasoningClientWireTests : IDisposable
         context.Request.ContentType = "application/json";
         context.Response.Body = new MemoryStream();
         var options = ServerOptionsBuilder.Build(new[] { "--model", Path.Combine(_root, "hosted.gguf"), "--no-skills" }, _root);
-        using (var service = new UnloadedService("qwen35"))
+        using (var service = new UnloadedService("unknown-test-architecture"))
         {
             await new OpenAIChatAdapter(service, options, Uploads(), Registry(), null, Workspaces(),
                 NullLoggerFactory.Instance).ChatCompletionsAsync(context);
