@@ -413,3 +413,17 @@ Flash Next 在 `ggml_cuda` 上的 N=4 第一次测得分支 128.6 / 129.5（7/8�
 ### 9.8 第二次与 main 合并（`4ded960`）
 
 main 又合入 #432（Qwen 3.5 / 3.6 / 3.8 在 `</think>` 之后启用结构化输出语法）与 #433（推理阶段的遥测）。两者与分支无冲突；新代码不从环境变量读取配置，也不绕过统一执行契约（只在引擎中增加了推理阶段的遥测钩子），无需改写。合并后本地定向测试（Qwen35Thinking、Reasoning、Telemetry、OpenAI、ProtocolAdapter、ChatGeneration、InferenceEngine、UnifiedContract、AdmissionPlan、MultimodalInjector、ConfigurationScope）997 通过、0 失败。2×A40 复查：Qwen3.8-27B（`ggml_cuda`）与 Flash Next（`cuda`）的 greedy 文本与合并前的分支逐字节相同（41.2 / 67.4 tok/s）；Qwen3.8-27B + DFlash2 的服务端端到端 13/14（`json_object`、`json_schema` 通过；`agent_loop` 与基线相同地未通过），cached token 数不变。
+
+### 9.9 Flash Next：MTP verify 变慢与 N=4 提前结束的修复
+
+**MTP verify 变慢：页缓存冷启动时 PLE 表的后台复制。** 9.7 中“机器状态”的推测在本轮得到复现与定位：用 `posix_fadvise(DONTNEED)` 逐出两个分片的页缓存后运行 CLI（Flash Next，`cuda` + 共享 MTP，greedy 192 token），verify 每步 124–184 ms（热缓存 22.6 ms），prefill 4.2–7.6 s（热缓存 1.5 s），decode 26.6–51.5 tok/s（热缓存 78.6），文本也随之变化（governor 依据步时选择推测与否）。原因在代码里：加载时运行时把 28.8 GB 的 PLE n-gram 表在后台复制进进程内存（Linux 上内存足够时），复制方式是通过映射 `memcpy`；而同一模型的构造函数随后对该表的映射设置了随机访问建议（`MADV_RANDOM`），于是复制剩余部分的每次缺页只读 4 KB，在冷缓存下一次 CLI 运行结束时复制仍未完成；同时复制占用的是线程池线程，decode / verify 步内并行读取 PLE 行的 `Parallel.For` 得不到工作线程，只能在步自己的线程上逐个缺页，排在复制的 I/O 之后。（`TS_HOST_WARM_WAIT=1` 时复制在设置建议之前完成，2.5 s，因而不受影响。）
+
+修复（`9ab6da9`）：`GgufFile.TryCopyMapped` 用文件句柄池以 8 MB 显式并行读取把表直接读入进程内存（不经过映射，不受页建议影响）；读取线程是专用线程（`GgufFile.RunReaders`），不再占用线程池；主机预热（`WarmFileRanges`）与 DeepSeek V4 Engram 表预热（`MappedTableWarm`）同样改用专用线程。无法解析到映射或读取失败时退回原来的映射复制。
+
+冷页缓存下的 ABBA（每次运行前逐出分片的页缓存，new / fix / fix / new）与热缓存下的 ABBA：
+
+| 运行 | 表复制 | prefill（2207 token） | decode | verify 每步 | 文本 |
+|---|---|---|---|---|---|
+| 冷，修复前 `bin-new`（2 次） | 运行结束时未完成 | 4067 / 6628 ms | 27.1 / 40.1 tok/s | 181 / 156 ms | 冷缓存变体 `a661d28e` |
+| 冷，修复后 `bin-fix`（2 次） | 4.8 / 3.5 s | 1324 / 1347 ms | 81.0 / 81.9 tok/s | 21.9 / 21.2 ms | 与热缓存相同 `7715c19a` |
+| 热，修复前 / 修复后 | — / 2.7 s | 1386 / 1316 ms | 82.2 / 79.9 tok/s | 20.8 / 22.4 ms | 均为 `7715c19a` |
