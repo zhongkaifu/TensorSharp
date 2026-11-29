@@ -344,3 +344,19 @@ CLI，固定 seed；图像比较 ffmpeg 解码后的像素，视频比较解码�
 main 在 `75e17d9` 之后合入 Inkling 2 的视觉输入（`d2f467c`），其 prompt 展开写成 `ModelMultimodalInjector` 的方法，与 D09（注入器不引用家族、由边界测试保证）冲突。解决方式：注入器保持分支版本，Inkling 2 的展开移入 `Models/Inkling2/Inkling2MultimodalPrompt.cs`，经 `IMultimodalPromptContext` 完成，逻辑不变（同一 image token、同样就地展开为图像行、同一缓存与 vision span）；`Inkling2RuntimeModel` 的 expander 改接上下文。main 对共享 decoder（`StreamInputReadsMediaRows`）、模板与 vision tower 的其余修改自动合并。合并提交 `b384ab8`。
 
 合并后本地全量（ggml-cpu）：**14135 通过，0 失败**，1469 跳过；`TensorAgent.Tests`：1668 通过，0 失败，172 跳过。
+
+### 9.6 合并后的复验（分支头 = D04 diffusion + main 合并之后）
+
+**Diffusion A/B 第二次**（基线 `75e17d9` → 分支 `13a5c51` 之后的文档提交，代码同 `13a5c51`）：9.3 的 16 个用例全部再次逐像素 / 逐帧 / 逐样本相同，全部退出码 0；每个用例两棵树加载的伴随文件完全相同（比较 CLI 日志中出现的全部模型文件路径），说明 D04 的 `DiffusionLoadOptions` 与原来的环境变量通道选中同样的文件。
+
+**服务端画布默认值（D04）**：`Server.Host --config config/qwen-image-2.1.json --width 1536 --height 1024`，请求不带尺寸：基线与分支都生成 1536×1024，PNG 字节相同（sha256 前缀 `1964025e7d88e212`）。
+
+**服务端图像取消（D09）**：Qwen-Image 2.1，`/v1/images/generations`，1024²，20 步，seed 42：客户端在 8.0 s 断开（日志：请求在 8103 ms 处以 `TaskCanceledException` 结束），随后的同一请求 24.0 s 完成（不需要等前一个完整跑完），其 PNG 与一次未被取消的同参数请求逐字节相同（`ffd1ed08d79d05b4`）。
+
+**DiffusionGemma（文本 diffusion）**：`config/diffusiongemma-26b-a4b-q4.json`，`ggml_cuda`：基线与分支生成的文本逐字节相同（1071 字节，217 token，29 个 canvas 步，3.5 s）。
+
+**Inkling 2 视觉（main 新增功能，在合并后的分支上）**：
+- 真实权重测试（`TS_TEST_GGML_BACKEND=cuda`）：77 通过，含 `RealTowerGivesTheRowsLlamaCppPrinted`（真实 mmproj 与 llama.cpp 打印的行对比）与 `TowerOnGgmlCudaGivesTheReferenceRows`；3 个跳过（ggml_cpu/Metal/Vulkan 通道）；`Inkling2CheckpointTests.TracksTheVllmReference` 与 `Inkling2TokenizerTests.TokenizesAndRendersAsVllmDoes` 另需 `INKLING2_VLLM_REFERENCE`（未公开的 vLLM 参考 JSON），本次未提供，记为未运行。
+- CLI 对比 main（`d2f467c`）→ 分支：单图描述逐字节相同（547 字符）；双图与纯文本有差异。复测表明 Inkling 2 在 `ggml_cuda` 上本身不是逐次确定的：同一 main 二进制两次运行在第 497 个字符处分叉，同一分支二进制两次运行在第 538 个字符处分叉，而 main 的一次运行与分支的一次运行逐字节相同。差异属于 main 已有的运行间不确定性，不由合并引入。
+
+**2×A40 全量测试（合并后 `b384ab8`）**：15770 通过，3 失败，905 跳过（共 16678，比合并前多 46 个，来自 main 的 Inkling 2 测试）；3 个失败与 9.4 相同且原因相同。
