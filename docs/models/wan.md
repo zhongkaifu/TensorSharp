@@ -526,6 +526,14 @@ to three causes the earlier direct DiT never had:
 The tensor executors now work in place on an operand nothing reads afterwards,
 rerun a geometry's step trace, and bind the large inputs as device tensors.
 
+**CPU backends.** On the same host (a 7.65-core CPU quota), the clip was Wan 2.1 1.3B F16 t2v at 480×320×9 with
+Euler, 6 steps and CFG 6. It ran in three alternating rounds per backend, the last two also recording each process's CPU
+seconds. All 12 runs per backend gave the earlier pipeline's frames byte for byte.
+- `ggml_cpu`: wall time 1.001× and CPU time 0.997× over the last two rounds. The first round read 1.02×, inside the
+  193–204 s spread of single runs.
+- `cpu`: steady steps 0.973×, wall time 0.987× and CPU time 0.987×.
+- The VAE decode, the same code in both trees, varies by about ±2% from run to run on these backends.
+
 **LoRA plug-ins** (new with the migration), on the same A40:
 
 - **Unmerged matches merged.** On a synthetic checkpoint, a rank-4 plug-in at strength 0.75 moves the velocity by 52%.

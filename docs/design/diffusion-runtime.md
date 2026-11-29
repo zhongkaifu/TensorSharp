@@ -802,6 +802,10 @@ ggml):
   0.57 GB more (12.6 against 12.0 GB). That is the pool's cached free blocks: the allocator's live bytes peak 59 MiB
   lower (9,595 against 9,654 MiB; TI2V-5B 9,596 against 9,613), and the pool returns cached blocks before an
   allocation would fail.
+- **CPU.** Wan 2.1 1.3B F16 at 480x320x9 (Euler 6 steps, CFG 6) ran three alternating rounds per backend on the
+  host's 7.65-core quota, the last two also recording each process's CPU seconds. Every run gave the retired frames
+  byte for byte. On `ggml_cpu` the last two rounds were 1.001x wall and 0.997x CPU time; the first read 1.02x, inside
+  the 193-204 s spread of single runs. On `cpu`, steady steps were 0.973x, wall 0.987x and CPU 0.987x.
 - **LoRA.**
   - Unmerged against merged weights (synthetic, a rank-4 plug-in moving the velocity by 52%): relative L2 2.6e-7 on
     `cuda`, 1.9e-7 on `cpu`, 8.3e-7 on `ggml_cpu`, 1.2e-4 on `ggml_cuda` (F16 factors).
