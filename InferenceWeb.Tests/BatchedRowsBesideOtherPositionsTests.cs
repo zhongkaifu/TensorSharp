@@ -62,37 +62,35 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
     private static List<float[]> RowsOfA(ModelBase model, int otherPrompt, string tag) => RowsOfA(model, 9, otherPrompt, tag);
 
     private static List<float[]> RowsOfA(ModelBase model, int promptLength, int otherPrompt, string tag)
+        => RowsOfA(model, promptLength, otherPrompt > 0 ? new[] { otherPrompt } : Array.Empty<int>(), tag);
+
+    /// <summary>Sequence a's decode rows with a sequence beside it for each of <paramref name="otherPrompts"/> (that many prompt
+    /// tokens, each prefilled on its own first): a step of 1 + that many rows.</summary>
+    private static List<float[]> RowsOfA(ModelBase model, int promptLength, int[] otherPrompts, string tag)
     {
         var unified = Assert.IsAssignableFrom<IUnifiedBatchModel>(model);
         var runtime = Assert.IsAssignableFrom<StandardDecoderModel>(model);
-        string a = "a" + tag, b = "b" + tag;
-        int[] promptA = Prompt(promptLength, 0);
+        int n = 1 + otherPrompts.Length;
+        string[] ids = Enumerable.Range(0, n).Select(s => (s == 0 ? "a" : "b" + s) + tag).ToArray();
+        int[] at = new int[n];
         var rows = new List<float[]>();
-        unified.EnsureSequenceSlot(a, 256);
         var one = new float[1][];
-        Assert.True(unified.TryForwardUnified(new[] { a }, new[] { promptA }, new[] { 0 }, one));
-        int startA = promptA.Length, startB = 0;
-        bool pair = otherPrompt > 0;
-        if (pair)
+        for (int s = 0; s < n; s++)
         {
-            int[] promptB = Prompt(otherPrompt, 1);
-            unified.EnsureSequenceSlot(b, 256);
-            Assert.True(unified.TryForwardUnified(new[] { b }, new[] { promptB }, new[] { 0 }, one));
-            startB = promptB.Length;
+            int[] prompt = s == 0 ? Prompt(promptLength, 0) : Prompt(otherPrompts[s - 1], s);
+            unified.EnsureSequenceSlot(ids[s], 512);
+            Assert.True(unified.TryForwardUnified(new[] { ids[s] }, new[] { prompt }, new[] { 0 }, one));
+            at[s] = prompt.Length;
         }
         for (int t = 0; t < Steps; t++)
         {
-            string[] ids = pair ? new[] { a, b } : new[] { a };
-            int[][] tokens = pair ? new[] { new[] { Token(0, t) }, new[] { Token(1, t) } } : new[] { new[] { Token(0, t) } };
-            int[] at = pair ? new[] { startA, startB } : new[] { startA };
-            var logits = new float[ids.Length][];
-            Assert.True(unified.TryForwardUnified(ids, tokens, at, logits));
+            int[][] tokens = Enumerable.Range(0, n).Select(s => new[] { Token(s, t) }).ToArray();
+            var logits = new float[n][];
+            Assert.True(unified.TryForwardUnified(ids, tokens, (int[])at.Clone(), logits));
             rows.Add((float[])logits[0].Clone());
-            startA++;
-            startB++;
+            for (int s = 0; s < n; s++) at[s]++;
         }
-        runtime.OnSequenceReleased(a);
-        if (pair) runtime.OnSequenceReleased(b);
+        foreach (string id in ids) runtime.OnSequenceReleased(id);
         return rows;
     }
 
@@ -103,15 +101,16 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         using var invariant = RowInvariantGgml(backend);
         List<float[]> alone = RowsOfA(model, 0, "1");
         var failures = new List<string>();
-        foreach (int other in new[] { 9, 16, 30 })
+        // One sequence beside a, then three (a step of four rows, as a four-request decode).
+        foreach (int[] others in new[] { new[] { 9 }, new[] { 16 }, new[] { 30 }, new[] { 16, 30, 9 } })
         {
-            List<float[]> beside = RowsOfA(model, other, "o" + other);
+            List<float[]> beside = RowsOfA(model, 9, others, "o" + string.Join("-", others));
             for (int i = 0; i < Steps; i++)
             {
                 if (alone[i].AsSpan().SequenceEqual(beside[i])) continue;
                 double worst = 0;
                 for (int v = 0; v < alone[i].Length; v++) worst = Math.Max(worst, Math.Abs(alone[i][v] - beside[i][v]));
-                failures.Add($"b's prompt {other} (a's 9): a's decode row {i} differs (largest {worst:E2})");
+                failures.Add($"others' prompts {string.Join("/", others)} (a's 9): a's decode row {i} differs (largest {worst:E2})");
                 break;
             }
         }
@@ -156,9 +155,14 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         _output.WriteLine($"Flash Next on {backend}, a's rows alone twice: {(control ? "bit for bit" : "DIFFERENT")}");
         if (!control) failures.Add("the control (a alone twice) differs");
         int pair = 0;
-        foreach ((int a, int b) in new[] { (9, 9), (9, 16), (256, 256), (256, 264), (264, 256), (100, 300), (300, 300) })
+        // One sequence beside a, then three (the four-request decode of a prompt-skewed bench: 256, 264, 272, 280).
+        foreach ((int a, int[] b) in new[]
+                 {
+                     (9, new[] { 9 }), (9, new[] { 16 }), (256, new[] { 256 }), (256, new[] { 264 }), (264, new[] { 256 }),
+                     (100, new[] { 300 }), (300, new[] { 300 }), (256, new[] { 264, 272, 280 }), (9, new[] { 16, 30, 9 }),
+                 })
         {
-            List<float[]> alone = RowsOfA(model, a, 0, "x" + pair);
+            List<float[]> alone = RowsOfA(model, a, Array.Empty<int>(), "x" + pair);
             List<float[]> beside = RowsOfA(model, a, b, "y" + pair);
             pair++;
             string verdict = "bit for bit";
@@ -168,10 +172,10 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
                 double worst = 0;
                 for (int v = 0; v < alone[i].Length; v++) worst = Math.Max(worst, Math.Abs(alone[i][v] - beside[i][v]));
                 verdict = $"row {i} differs (largest {worst:E2})";
-                failures.Add($"a {a} / b {b}: {verdict}");
+                failures.Add($"a {a} / others {string.Join("/", b)}: {verdict}");
                 break;
             }
-            _output.WriteLine($"Flash Next on {backend}, a's prompt {a}, b's {b}: {verdict}");
+            _output.WriteLine($"Flash Next on {backend}, a's prompt {a}, others' {string.Join("/", b)}: {verdict}");
         }
         Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
