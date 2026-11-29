@@ -360,3 +360,33 @@ main 在 `75e17d9` 之后合入 Inkling 2 的视觉输入（`d2f467c`），其 p
 - CLI 对比 main（`d2f467c`）→ 分支：单图描述逐字节相同（547 字符）；双图与纯文本有差异。复测表明 Inkling 2 在 `ggml_cuda` 上本身不是逐次确定的：同一 main 二进制两次运行在第 497 个字符处分叉，同一分支二进制两次运行在第 538 个字符处分叉，而 main 的一次运行与分支的一次运行逐字节相同。差异属于 main 已有的运行间不确定性，不由合并引入。
 
 **2×A40 全量测试（合并后 `b384ab8`）**：15770 通过，3 失败，905 跳过（共 16678，比合并前多 46 个，来自 main 的 Inkling 2 测试）；3 个失败与 9.4 相同且原因相同。
+
+### 9.7 Qwen3.8-27B 与 Qwen3.8 Flash Next（基线 `75e17d9` → 分支头 `13a5c51`，2×A40）
+
+模型与配置均取自仓库的固定配置（SHA-256 校验）：Qwen3.8-27B UD-IQ3_XXS（内置 NextN/MTP 头；`qwen3.8-27b-cuda-dflash2.json` 另带 DFlash2 草稿模型与 mmproj）；Qwen3.8 Flash Next GSQ-RCO Q2_0（两个分片 66.4 GB，其中 28.8 GB 的 PLE n-gram 表按需从映射读取；共享 MTP 头与 DFlash2 草稿模型；mmproj）。CLI greedy 192 token（`--temperature 0 --repeat-penalty 1`），每个用例按 base/new/new/base 各运行 4 次，比较完整文本与 decode 速度。
+
+| 用例 | 文本（4 次运行） | decode tok/s 基线→分支 | 草稿接受率 |
+|---|---|---|---|
+| 27B，`ggml_cuda` | 完全相同 | 41.2 → 41.1 | — |
+| 27B，`ggml_cuda` + 内置 MTP（`--spec`） | 完全相同 | 57.0 → 57.5 | 53% |
+| 27B，`ggml_cuda` + DFlash2 | 完全相同 | 48.9 → 48.5 | 26% |
+| 27B，`cuda` | 完全相同 | 30.9 → 30.9 | — |
+| 27B，`cuda` + 内置 MTP | 完全相同 | 37.4 → 37.5 | 47% |
+| 27B，`ggml_cuda --tp 2` | 完全相同 | 54.7 → 55.3 | — |
+| 27B，`ggml_cuda --layer-split 2` | 完全相同 | 41.7 → 41.5 | — |
+| 27B，`cuda --tp 2`（本机 host 规约） | 完全相同 | 25.8 → 25.6 | — |
+| 27B，`cuda --layer-split 2` | 完全相同 | 31.8 → 31.7 | — |
+| 27B，图像输入（mmproj） | 完全相同 | 41.1 → 41.0 | — |
+| Flash Next，`cuda` | 完全相同 | 69.8 → 69.7 | — |
+| Flash Next，`cuda` + 共享 MTP | 4 次中 3 次相同（另 1 次为基线的一次运行，见下） | 75.1 → 76.3 | 57% |
+| Flash Next，`ggml_cuda` | 完全相同 | 63.7 → 63.8 | — |
+| Flash Next，`ggml_cuda` + DFlash2 | 完全相同 | 54.1 → 55.8 | 52% |
+| Flash Next，`cuda --layer-split 2` | 完全相同 | 66.7 → 67.8 | — |
+| Flash Next，`ggml_cuda --layer-split 2` | 完全相同 | 63.8 → 62.8 | — |
+| Flash Next，`cuda --tp 2`（本机 host 规约） | 完全相同 | 29.5 → 29.9 | — |
+| Flash Next，`ggml_cuda --tp 2` | 完全相同 | 55.3 → 55.0 | — |
+| Flash Next，图像输入（mmproj，`ggml_cuda`） | 完全相同 | 62.3 → 62.7 | — |
+
+推测解码的输出与不推测时的 greedy 文本不同（例如 27B `ggml_cuda` 980 / 878 / 944 字符），两棵树相同：多行 verify 的数值与单行 decode 略有差异，接近平局的 token 会翻转。Flash Next 的 MTP 由自适应 governor 依据实测步时决定何时推测，步时变化会改变 verify 与普通步的组合，从而改变文本；这是基线已有的行为。
+
+**一次性能异常的排查。** 第一轮运行中 Flash Next + MTP 的两次分支运行 verify 每步 74–98 ms（基线 23–26 ms）、prefill 7.1 s（基线 1.4–2.4 s）。为此逐提交二分：在同一台机器上依次构建并运行 `75e17d9`、D03、D01、D04、D02、D07 首个切片、D05、D08、D09、diffusion 的 D09、main 合并以及分支头，全部为 22–25 ms/步、prefill 1.4–1.6 s；main（`d2f467c`）亦同。随后在确认 GPU 空闲的条件下对同一个 `bin-new` 二进制做 6 次交替复测：基线 23.0–24.5 ms/步、分支 21.6–23.0 ms/步，6 次运行文本逐字节相同。结论：代码没有回归；那两次慢运行是当时机器状态造成的测量异常（期间没有我的其他任务在运行；可能是 28.8 GB n-gram 表被页缓存逐出后按需重新读盘），异常也是第一轮 MTP 文本不一致的原因。
