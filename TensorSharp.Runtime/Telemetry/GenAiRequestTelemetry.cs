@@ -207,7 +207,7 @@ namespace TensorSharp.Runtime.Telemetry
                 if (firstTokenAtUtc is { } firstToken && firstToken >= scheduled)
                 {
                     AddPhase("inference.prefill", scheduled, firstToken, TelemetryAttributes.ComputePrefillMs, prefillTicks);
-                    AddPhase("inference.decode", firstToken, endUtc, TelemetryAttributes.ComputeDecodeMs, decodeTicks);
+                    _decode = AddPhase("inference.decode", firstToken, endUtc, TelemetryAttributes.ComputeDecodeMs, decodeTicks);
                 }
                 else if (firstTokenAtUtc is null)
                 {
@@ -220,22 +220,99 @@ namespace TensorSharp.Runtime.Telemetry
             }
         }
 
-        private void AddPhase(string name, DateTime startUtc, DateTime endUtc, string? computeKey, long computeTicks)
+        /// <summary>The <c>inference.decode</c> span and where it starts and ends, for the reasoning's spans.</summary>
+        private (ActivityContext Context, DateTime StartUtc, DateTime EndUtc)? _decode;
+
+        private (ActivityContext, DateTime, DateTime)? AddPhase(string name, DateTime startUtc, DateTime endUtc, string? computeKey, long computeTicks)
         {
             // A child never starts before its parent: a caller that built its sequence (which
             // stamps SubmittedAt) a moment before starting this request's span would otherwise
             // draw the queue phase a few microseconds outside the chat span.
-            DateTime parentStart = _activity!.StartTimeUtc;
-            if (startUtc < parentStart) startUtc = parentStart;
-            if (endUtc < startUtc) endUtc = startUtc;
-            var phase = TensorSharpTelemetry.Inference.StartActivity(
-                name, ActivityKind.Internal, _activity!.Context,
-                startTime: TensorSharpTelemetry.ToUtcOffset(startUtc));
-            if (phase is null) return;
+            var phase = StartPhase(name, _activity!.Context, _activity.StartTimeUtc, ref startUtc, ref endUtc);
+            if (phase is null) return null;
             if (computeKey != null && computeTicks > 0 && phase.IsAllDataRequested)
                 phase.SetTag(computeKey, Math.Round(computeTicks * 1000.0 / Stopwatch.Frequency, 3));
-            phase.SetEndTime(TensorSharpTelemetry.ToUtcOffset(endUtc).UtcDateTime);
             phase.Stop();
+            return (phase.Context, startUtc, endUtc);
+        }
+
+        /// <summary>A phase span under <paramref name="parent"/> from <paramref name="startUtc"/> to
+        /// <paramref name="endUtc"/>, both moved inside the parent's start; the caller tags and stops it.</summary>
+        private static Activity? StartPhase(string name, ActivityContext parent, DateTime parentStartUtc,
+            ref DateTime startUtc, ref DateTime endUtc)
+        {
+            if (startUtc < parentStartUtc) startUtc = parentStartUtc;
+            if (endUtc < startUtc) endUtc = startUtc;
+            var phase = TensorSharpTelemetry.Inference.StartActivity(
+                name, ActivityKind.Internal, parent,
+                startTime: TensorSharpTelemetry.ToUtcOffset(startUtc));
+            phase?.SetEndTime(TensorSharpTelemetry.ToUtcOffset(endUtc).UtcDateTime);
+            return phase;
+        }
+
+        /// <summary>
+        /// The request's reasoning, after <see cref="RecordEnginePhases"/>. On the chat span: whether reasoning was
+        /// asked for (<paramref name="requested"/>, always), and for a reply that reasoned, its tokens
+        /// (<c>gen_ai.usage.reasoning.output_tokens</c>), what closed it (<paramref name="closedBy"/>, a
+        /// <c>ReasoningClosedBy*</c> value), the budget's <paramref name="tokenLimit"/>, how long it ran and the time
+        /// to the answer. Spans: <c>inference.reasoning</c> from <paramref name="startUtc"/> to
+        /// <paramref name="endUtc"/> (to the request's end while it was still open), then <c>inference.answer</c> to
+        /// <paramref name="requestEndUtc"/>, both under <c>inference.decode</c>. Metrics:
+        /// <c>tensorsharp.tokens.reasoning</c>, and by what closed it, <c>tensorsharp.reasoning.requests</c> and
+        /// <c>tensorsharp.reasoning.duration</c>. A reply that did not reason records only
+        /// <c>tensorsharp.reasoning.requested</c>.
+        /// </summary>
+        public void RecordReasoning(bool requested, int reasoningTokens, int outputTokens, string? closedBy, int? tokenLimit,
+            DateTime? startUtc, DateTime? endUtc, DateTime requestEndUtc)
+        {
+            SetTag(TelemetryAttributes.ReasoningRequested, requested);
+            if (reasoningTokens <= 0 && startUtc is null)
+                return;
+
+            TagList tags = MetricTags(includeOutcome: false);
+            if (reasoningTokens > 0)
+                TensorSharpMetrics.TokensReasoning.Add(reasoningTokens, tags);
+            TimeSpan? duration = startUtc is { } s && endUtc is { } e && e >= s ? e - s : null;
+            if (closedBy != null)
+            {
+                TagList byCause = tags;
+                byCause.Add(TelemetryAttributes.ReasoningClosedBy, closedBy);
+                TensorSharpMetrics.ReasoningRequests.Add(1, byCause);
+                if (duration is { } d)
+                    TensorSharpMetrics.ReasoningDuration.Record(d.TotalSeconds, byCause);
+            }
+
+            if (_activity is not { IsAllDataRequested: true })
+                return;
+            if (reasoningTokens > 0) _activity.SetTag(TelemetryAttributes.GenAiUsageReasoningOutputTokens, reasoningTokens);
+            if (closedBy != null) _activity.SetTag(TelemetryAttributes.ReasoningClosedBy, closedBy);
+            if (tokenLimit is { } limit) _activity.SetTag(TelemetryAttributes.ReasoningTokenLimit, limit);
+            if (duration is { } ran) _activity.SetTag(TelemetryAttributes.ReasoningDurationMs, Math.Round(ran.TotalMilliseconds, 1));
+            if (endUtc is { } answerAt && answerAt >= _startUtc)
+                _activity.SetTag(TelemetryAttributes.TimeToAnswerMs, Math.Round((answerAt - _startUtc).TotalMilliseconds, 1));
+
+            if (startUtc is not { } start)
+                return;
+            // Under the decode phase, which holds both; under the chat span when there was none.
+            (ActivityContext parent, DateTime parentStart) = _decode is { } decode
+                ? (decode.Context, decode.StartUtc)
+                : (_activity.Context, _activity.StartTimeUtc);
+            DateTime reasoningEnd = endUtc ?? requestEndUtc;
+            using (var span = StartPhase("inference.reasoning", parent, parentStart, ref start, ref reasoningEnd))
+            {
+                if (span is { IsAllDataRequested: true })
+                {
+                    if (reasoningTokens > 0) span.SetTag(TelemetryAttributes.GenAiUsageReasoningOutputTokens, reasoningTokens);
+                    if (closedBy != null) span.SetTag(TelemetryAttributes.ReasoningClosedBy, closedBy);
+                    if (tokenLimit is { } cap) span.SetTag(TelemetryAttributes.ReasoningTokenLimit, cap);
+                }
+            }
+            if (endUtc is null)
+                return;
+            DateTime answerEnd = requestEndUtc;
+            using var answer = StartPhase("inference.answer", parent, parentStart, ref reasoningEnd, ref answerEnd);
+            if (answer is { IsAllDataRequested: true })
+                answer.SetTag(TelemetryAttributes.AnswerOutputTokens, Math.Max(0, outputTokens - reasoningTokens));
         }
 
         private TimeSpan? _timeToFirstToken;

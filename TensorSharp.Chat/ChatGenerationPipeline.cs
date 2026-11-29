@@ -576,6 +576,8 @@ namespace TensorSharp.Server
             // when the engine failed or the consumer stopped reading first. The end of decode
             // the finally reports is the completion's FinishedAt; this is only its fallback.
             DateTime? generationEndUtc = null;
+            // The reply's reasoning tokens (ReasoningTokenCount), once its turn is parsed; 0 before then.
+            int reasoningTokens = 0;
             try
             {
 
@@ -1128,8 +1130,6 @@ namespace TensorSharp.Server
                 ? stopSequences.SentText
                 : Encoding.UTF8.GetString(rawBytes.ToArray());
             totalSw.Stop();
-            if (CapturesContent(requestTelemetry))
-                CaptureOutputMessage(requestTelemetry, assistantText);
 
             EmittedAssistantTurn emittedTurn = BuildEmittedTurn(arch, assistantText, enableThinking, tools,
                 // Parsers are primed with the prompt's tail exactly when this
@@ -1137,6 +1137,9 @@ namespace TensorSharp.Server
                 // would differ from what the adapters parsed.
                 announceSuffix ? recordedSuffix : null,
                 wasCancelled);
+            // The reasoning, the answer and its tool calls as their own parts, as the client got them apart.
+            if (CapturesContent(requestTelemetry))
+                CaptureOutputMessage(requestTelemetry, emittedTurn.Content, emittedTurn.Thinking, emittedTurn.ToolCalls);
 
             // A turn the model ended itself with reasoning and nothing else is not a
             // finished answer: Qwen3.8-27B NVFP4 ended 3 of 53 Aider turns on a stop token
@@ -1153,6 +1156,13 @@ namespace TensorSharp.Server
                     session?.Id ?? "(none)", generatedTokens.Count);
                 finishReason = "thinking_budget";
             }
+
+            // Read only when the reply reasoned at all: most replies pay nothing for it. A
+            // reply cut short is counted as a whole API reply of it reads (ChatStreamCollector.ParseWhole).
+            reasoningTokens = speechDriver != null || string.IsNullOrEmpty(emittedTurn.Thinking) ? 0
+                : ReasoningTokenCount.Count(arch, model.Tokenizer, generatedTokens, enableThinking, tools,
+                    announceSuffix ? recordedSuffix : null,
+                    replyWasCut: ProtocolAdapters.FinishReasonMapper.IsTruncated(finishReason));
 
             // Record this turn for the next request of the same conversation: the raw
             // tokens the cache holds, and what the client was sent for them - the next
@@ -1178,7 +1188,8 @@ namespace TensorSharp.Server
                 _telemetry.LogChatFinished(
                     true, generatedTokens.Count, promptTokenCount, kvCacheReusedTokens,
                     promptTokenCount > 0 ? 100.0 * kvCacheReusedTokens / promptTokenCount : 0.0,
-                    timeToFirstTokenMs, totalSw.Elapsed.TotalMilliseconds, 0, finishReason, assistantText);
+                    timeToFirstTokenMs, totalSw.Elapsed.TotalMilliseconds, 0, finishReason, assistantText,
+                    reasoningTokens, seq.Reasoning?.ClosedBy);
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(stopped).Throw();
             }
 
@@ -1195,7 +1206,7 @@ namespace TensorSharp.Server
             _telemetry.LogChatFinished(
                 wasCancelled, generatedTokens.Count, promptTokenCount, kvCacheReusedTokens,
                 kvCacheReusePercent, timeToFirstTokenMs, totalSw.Elapsed.TotalMilliseconds,
-                tokensPerSecond, finishReason, assistantText);
+                tokensPerSecond, finishReason, assistantText, reasoningTokens, seq.Reasoning?.ClosedBy);
 
             long totalNs = InferenceTelemetry.ToNanos(totalSw.ElapsedTicks);
             yield return new ChatStreamUpdate("", true, promptTokenCount, generatedTokens.Count,
@@ -1204,12 +1215,7 @@ namespace TensorSharp.Server
                 // Carried so the skills loop can splice this round back verbatim on its
                 // next render instead of re-tokenizing it. See RawOutputTokens.
                 RawOutputTokens = speechDriver != null ? null : generatedTokens,
-                // Read only when the reply reasoned at all: most replies pay nothing for it. A
-                // reply cut short is counted as a whole API reply of it reads (ChatStreamCollector.ParseWhole).
-                ReasoningTokens = speechDriver != null || string.IsNullOrEmpty(emittedTurn.Thinking) ? 0
-                    : ReasoningTokenCount.Count(arch, model.Tokenizer, generatedTokens, enableThinking, tools,
-                        announceSuffix ? recordedSuffix : null,
-                        replyWasCut: ProtocolAdapters.FinishReasonMapper.IsTruncated(finishReason)),
+                ReasoningTokens = reasoningTokens,
                 RawPromptTrailingWhitespace = generationPromptTrailingWhitespace,
                 RawGenerationSuffix = recordedSuffix,
                 SpeechFrames = speechDriver?.FrameCodes,
@@ -1254,6 +1260,14 @@ namespace TensorSharp.Server
                         generationEndUtc.HasValue ? finishReason : null, seq.FirstTokenAt, endUtc);
                     requestTelemetry.RecordThroughput(promptTokenCount, kvCacheReusedTokens, generatedTokens?.Count ?? 0,
                         seq.FirstScheduledAt, seq.FirstTokenAt, endUtc);
+                    // Reasoning the prompt left open starts with the reply's first token, which the engine
+                    // stamps when it streams it, a step before it commits it.
+                    ReasoningPhase reasoning = seq.Reasoning;
+                    DateTime? reasoningStart = reasoning?.OpenAtStart == true && reasoning.StartedAt != null
+                        ? seq.FirstTokenAt ?? reasoning.StartedAt
+                        : reasoning?.StartedAt;
+                    requestTelemetry.RecordReasoning(enableThinking, reasoningTokens, generatedTokens?.Count ?? 0,
+                        reasoning?.ClosedBy, reasoning?.TokenLimit, reasoningStart, reasoning?.EndedAt, endUtc);
                 }
                 if (wasCancelled)
                     requestTelemetry.MarkCancelled();
@@ -1587,8 +1601,43 @@ namespace TensorSharp.Server
         private static void CaptureInputMessages(GenAiRequestTelemetry requestTelemetry, List<ChatMessage> messages) =>
             requestTelemetry.SetInputMessages(() => CapturedMessagesJson(messages, null));
 
-        private static void CaptureOutputMessage(GenAiRequestTelemetry requestTelemetry, string text) =>
-            requestTelemetry.SetOutputMessages(() => CapturedMessagesJson(null, text));
+        private static void CaptureOutputMessage(GenAiRequestTelemetry requestTelemetry, string content,
+            string reasoning, IReadOnlyList<ToolCall> toolCalls = null) =>
+            requestTelemetry.SetOutputMessages(() => CapturedOutputJson(content, reasoning, toolCalls));
+
+        /// <summary>
+        /// <c>gen_ai.output.messages</c> for a reply as its output parser separated it: one assistant message
+        /// whose parts are the reasoning (a <c>reasoning</c> part, the conventions' <c>ReasoningPart</c>), the
+        /// answer's text and its tool calls, in that order. It used to be the raw text in one <c>text</c> part,
+        /// so a reasoning model's thinking, its close and the answer read as one answer. The answer keeps up to
+        /// <see cref="MaxCapturedContentChars"/> characters and the reasoning what is left of them, each cut at
+        /// its end; null when it cannot be built.
+        /// </summary>
+        internal static string? CapturedOutputJson(string? content, string? reasoning, IReadOnlyList<ToolCall>? toolCalls)
+        {
+            try
+            {
+                content ??= string.Empty;
+                if (content.Length > MaxCapturedContentChars)
+                    content = HeadOf(content, MaxCapturedContentChars) + "…";
+                int left = Math.Max(0, MaxCapturedContentChars - content.Length);
+                if (reasoning is { Length: > 0 } && reasoning.Length > left)
+                    reasoning = left > 0 ? HeadOf(reasoning, left) + "…" : "…";
+                var buffer = new ArrayBufferWriter<byte>();
+                using (var writer = new Utf8JsonWriter(buffer,
+                    new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+                {
+                    writer.WriteStartArray();
+                    WriteCapturedMessage(writer, "assistant", content, toolCalls, null, reasoning);
+                    writer.WriteEndArray();
+                }
+                return Encoding.UTF8.GetString(buffer.WrittenSpan);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
 
         /// <summary>
         /// <c>gen_ai.input.messages</c> (<paramref name="messages"/>) or <c>gen_ai.output.messages</c>
@@ -1646,11 +1695,18 @@ namespace TensorSharp.Server
         }
 
         private static void WriteCapturedMessage(Utf8JsonWriter writer, string role, string content,
-            IReadOnlyList<ToolCall>? toolCalls, string? toolCallId)
+            IReadOnlyList<ToolCall>? toolCalls, string? toolCallId, string? reasoning = null)
         {
             writer.WriteStartObject();
             writer.WriteString("role", role ?? string.Empty);
             writer.WriteStartArray("parts");
+            if (!string.IsNullOrEmpty(reasoning))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("type", "reasoning");
+                writer.WriteString("content", reasoning);
+                writer.WriteEndObject();
+            }
             if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
             {
                 writer.WriteStartObject();
@@ -1937,7 +1993,7 @@ namespace TensorSharp.Server
                     SeparateDiffusionChannels(arch, finalText, enableThinking, generationSuffix);
                 finishReason = cancellationToken.IsCancellationRequested ? "cancelled" : "stop";
                 if (CapturesContent(requestTelemetry))
-                    CaptureOutputMessage(requestTelemetry, finalText);
+                    CaptureOutputMessage(requestTelemetry, finalContent, finalThinking);
 
                 RecordGeneratedTurn(session, preparedHistory, cacheScope: null,
                     new ChatMessage
