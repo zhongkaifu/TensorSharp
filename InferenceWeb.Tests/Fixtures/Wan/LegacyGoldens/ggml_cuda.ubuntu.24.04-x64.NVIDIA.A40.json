@@ -4,7 +4,7 @@
   "cases": {
     "t2v-f32-t937": {
       "fixtureSha256": "18e5c938ce65ac0597ce7c2c7c78c18ce51dffcfb7c0d4eac606b2e32d4bee03",
-      "runtimeBitExact": false,
+      "runtimeBitExact": true,
       "velocity": {
         "sha256": "702ea75476d72dd633385847178e2eda440ba6f7dfb80d4d69e92dac51d45333",
         "count": 2048,
@@ -145,7 +145,7 @@
     },
     "t2v-f16-t500": {
       "fixtureSha256": "bf71e9d695456b9b4054b397802ee837730dd2f9e83a290d6496556852fdfcac",
-      "runtimeBitExact": false,
+      "runtimeBitExact": true,
       "velocity": {
         "sha256": "863bf317d088de04277cbfc622343f834c85155e2de2d1c1904e85ed94e86690",
         "count": 2048,
@@ -286,7 +286,7 @@
     },
     "ti2v-q8_0-t999": {
       "fixtureSha256": "f033d88a87d7bbedd75005037856168b649f7128a0b1d763f8a2019450532514",
-      "runtimeBitExact": false,
+      "runtimeBitExact": true,
       "velocity": {
         "sha256": "0cd0a3fb5a410e15de7e3b9df8f5320a591dd3479b66839010d0d889f69f50fa",
         "count": 6144,
@@ -427,7 +427,7 @@
     },
     "ti2v-q8_0-seq0-t625": {
       "fixtureSha256": "f033d88a87d7bbedd75005037856168b649f7128a0b1d763f8a2019450532514",
-      "runtimeBitExact": false,
+      "runtimeBitExact": true,
       "velocity": {
         "sha256": "36be2276c3aebe94071a94c136fc6d0039159942f24745615d930b79601e8106",
         "count": 6144,
@@ -568,7 +568,7 @@
     },
     "i2v-q4_k-t875": {
       "fixtureSha256": "4245a180eb2814f37c297beb53ee4f68e1da9ea9ea79dc3f83098a749407634c",
-      "runtimeBitExact": false,
+      "runtimeBitExact": true,
       "velocity": {
         "sha256": "ad681dfb775ea5cb048dbcc97bf8b23961d1e79106901af6c0049ba5209185eb",
         "count": 2048,

@@ -78,6 +78,8 @@ public sealed class WanDenoiserTests : IDisposable
         {
             if (f.Lane == lane)
             {
+                // Every frozen lane is marked bit-exact (the runtime gave its bytes there when it was validated).
+                Assert.True(f.RuntimeBitExact, $"{caseName} on {lane} is frozen without the runtime's bytes");
                 Assert.Equal(f.Velocity.Sha256, MiniMaxH3ImageGoldens.Sha(v));
                 exact = true;
                 _output.WriteLine($"{caseName} on {lane}: the legacy bytes");
