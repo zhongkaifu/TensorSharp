@@ -173,6 +173,66 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
 
+    /// <summary>Opt-in, on the real Qwen3.8 Flash Next: the first layer whose row of sequence a parts between a's first
+    /// decode step alone and beside b (both prompts 256 tokens; the expert tiers' shortcuts off), from every layer's
+    /// captured row (<see cref="StandardDecoderModel.CaptureLayersForTests"/>). Reports the layer, its largest difference,
+    /// and the next few layers'; holds the rows to be the same.</summary>
+    [ModelFact("TS_TEST_QWEN4EXP_MODEL")]
+    public void RealFlashNextFirstLayerApart()
+    {
+        BackendType backend = Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_BACKEND") == "cuda" ? BackendType.Cuda : BackendType.GgmlCuda;
+        using var env = new EnvScope();
+        env.Set("MAX_CONTEXT", "32768");
+        using var native = new NativeEnvScope();
+        native.Set("TS_MOE_ROUTE_TAIL_SKIP", "0");
+        native.Set("TS_MOE_TIER_ADAPT", "0");
+        using ModelBase model = ModelBase.Create(Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_MODEL")!, backend);
+        using var invariant = RowInvariantGgml(backend);
+        var runtime = Assert.IsAssignableFrom<StandardDecoderModel>(model);
+        int layers = model.Config.NumLayers, hidden = model.Config.HiddenSize;
+        runtime.CaptureLayersForTests = Enumerable.Range(0, layers).ToArray();
+        float[][] FirstDecode(int other, string tag)
+        {
+            var unified = Assert.IsAssignableFrom<IUnifiedBatchModel>(model);
+            string a = "a" + tag, b = "b" + tag;
+            var one = new float[1][];
+            unified.EnsureSequenceSlot(a, 512);
+            Assert.True(unified.TryForwardUnified(new[] { a }, new[] { Prompt(256, 0) }, new[] { 0 }, one));
+            if (other > 0)
+            {
+                unified.EnsureSequenceSlot(b, 512);
+                Assert.True(unified.TryForwardUnified(new[] { b }, new[] { Prompt(other, 1) }, new[] { 0 }, one));
+            }
+            string[] ids = other > 0 ? new[] { a, b } : new[] { a };
+            int[][] tokens = other > 0 ? new[] { new[] { Token(0, 0) }, new[] { Token(1, 0) } } : new[] { new[] { Token(0, 0) } };
+            int[] at = other > 0 ? new[] { 256, other } : new[] { 256 };
+            var logits = new float[ids.Length][];
+            Assert.True(unified.TryForwardUnified(ids, tokens, at, logits));
+            float[][] rows = runtime.LayerCapturesForTests.Select(c => c.AsSpan(0, hidden).ToArray()).ToArray();
+            runtime.OnSequenceReleased(a);
+            if (other > 0) runtime.OnSequenceReleased(b);
+            return rows.Append(logits[0]).ToArray();
+        }
+        float[][] alone = FirstDecode(0, "x"), again = FirstDecode(0, "y"), beside = FirstDecode(256, "z");
+        runtime.CaptureLayersForTests = null;
+        string Report(float[][] x, float[][] y)
+        {
+            var parts = new List<string>();
+            for (int l = 0; l <= layers && parts.Count < 6; l++)
+            {
+                if (x[l].AsSpan().SequenceEqual(y[l])) continue;
+                double worst = 0;
+                for (int i = 0; i < x[l].Length; i++) worst = Math.Max(worst, Math.Abs(x[l][i] - y[l][i]));
+                parts.Add($"{(l == layers ? "logits" : "layer " + l)} {worst:E2}");
+            }
+            return parts.Count == 0 ? "bit for bit" : string.Join(", ", parts);
+        }
+        string control = Report(alone, again), apart = Report(alone, beside);
+        _output.WriteLine($"Flash Next on {backend}: alone twice: {control}; alone against beside: {apart}");
+        Assert.Equal("bit for bit", control);
+        Assert.Equal("bit for bit", apart);
+    }
+
     [CudaTheory]
     [InlineData("qwen4exp")]
     [InlineData("qwen4exp-qsa")]

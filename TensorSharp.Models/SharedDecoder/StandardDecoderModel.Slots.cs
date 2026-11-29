@@ -1528,7 +1528,7 @@ namespace TensorSharp.Models
             {
                 embedded = EmbedStep(flatTokens);
                 InjectRows(embedded, rowIO, lastRows);
-                bool capture = rowIO == null && features != null && Array.Exists(features, f => f != null);
+                bool capture = rowIO == null && ((features != null && Array.Exists(features, f => f != null)) || CaptureLayersForTests != null);
                 // A lone speculating request's prompt chunk hands the draft layer its rows, and every speculating request's
                 // chunk its DFlash ring's (FollowPlainPrompt); a request that does not speculate, its ring's where one is free
                 // (FollowUnspeculatedPrompt).
