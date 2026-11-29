@@ -413,10 +413,51 @@ namespace
         return nullptr;
     }
 
+    /// Decode-size steps on ggml-cuda compute every row as its one-row step does (TS_GGML_ROW_INVARIANT_DECODE=0: as ggml
+    /// picks). ggml-cuda chooses a product's kernel by its activation columns: one column on mul_mat_vec_f, a few on
+    /// tensor-core or cuBLAS paths whose sums differ and which round a BF16 matrix's activations to half; a product of
+    /// experts of several tokens takes its multi-token kernels. A decode step of several sequences then computed each
+    /// sequence's row unlike the same row alone: Qwen3.8 Flash Next's logits moved by 0.24-1.35 beside another sequence (A40),
+    /// and of four greedy requests whose prompts differed in length one stopped at 55 tokens where it decoded 96 alone.
+    /// Up to TSG_PRECISION_DECODE_COLUMNS rows (decode steps of up to that many sequences, short verify windows), float
+    /// matrices take each row on the broadcast axis (one mul_mat_vec_f column a row) and experts one row at a time, GLM 5.3
+    /// Flash's span-graph rule (ggml_ops_precision_policy.h); the price is reading each float matrix once a row. Quantized
+    /// dense matrices keep ggml's product: mul_mat_vec_q computes 1-4 columns with one warp layout on NVIDIA.
+    bool row_invariant_decode()
+    {
+        static const bool on = []()
+        {
+            const char* e = std::getenv("TS_GGML_ROW_INVARIANT_DECODE");
+            return e == nullptr || std::strcmp(e, "0") != 0;
+        }();
+        return on && g_backend_type == BACKEND_TYPE_CUDA;
+    }
+
+    bool decode_size(std::int64_t rows) { return rows >= 2 && rows <= TSG_PRECISION_DECODE_COLUMNS; }
+
+    ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
+
     /// w · x. A weight leaf (or a row block of one) whose host bytes carry a Bonsai2 PRISM transform
     /// (TSGgml_BonsaiRegisterWeight, keyed by those bytes) reads x rotated, as Qwen35Model's graphs do
-    /// (tsg::bonsai_mul_mat); every product of one input under one transform shares the rotation.
-    ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
+    /// (tsg::bonsai_mul_mat); every product of one input under one transform shares the rotation. A decode-size product of
+    /// a float matrix on ggml-cuda runs each row as a one-column product (row_invariant_decode). <paramref name="prec"/>:
+    /// the accumulation precision the op asked for (0: ggml's default), set on the product itself.
+    ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0)
+    {
+        if (row_invariant_decode() && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1
+            && (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && !tsg::bonsai_any_transform())
+        {
+            ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x);
+            ggml_tensor* r = ggml_mul_mat(g->ctx, w, ggml_reshape_3d(g->ctx, xc, x->ne[0], 1, x->ne[1]));
+            if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
+            return ggml_reshape_2d(g->ctx, r, r->ne[0], x->ne[1]);
+        }
+        ggml_tensor* r = weight_product_as_ggml(g, w, x);
+        if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
+        return r;
+    }
+
+    ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
     {
         if (tsg::bonsai_any_transform())
         {
@@ -467,6 +508,20 @@ namespace
     {
         ggml_context* ctx = g->ctx;
         const std::int64_t routes = ids->ne[0], rows = ids->ne[1];
+        // Decode-size rows on ggml-cuda one at a time: each row's product is its one-row step's (row_invariant_decode).
+        if (row_invariant_decode() && decode_size(rows) && (b->ne[1] == 1 || b->ne[1] == routes) && b->ne[2] == rows && b->ne[3] == 1
+            && ids->ne[2] == 1 && ids->ne[3] == 1)
+        {
+            ggml_tensor* out = nullptr;
+            for (std::int64_t r = 0; r < rows; ++r)
+            {
+                ggml_tensor* ids_r = ggml_view_2d(ctx, ids, routes, 1, ids->nb[1], static_cast<std::size_t>(r) * ids->nb[1]);
+                ggml_tensor* b_r = ggml_view_3d(ctx, b, b->ne[0], b->ne[1], 1, b->nb[1], b->nb[2], static_cast<std::size_t>(r) * b->nb[2]);
+                ggml_tensor* y = ggml_mul_mat_id(ctx, as, b_r, ids_r);
+                out = out == nullptr ? y : ggml_concat(ctx, out, y, 2);
+            }
+            return out;
+        }
         if (g_backend_type != BACKEND_TYPE_METAL || metal_mul_mm_id_routes(routes) || !metal_mul_mm_id_path(as, ids)
             || (b->ne[1] != 1 && b->ne[1] != routes))
             return ggml_mul_mat_id(ctx, as, b, ids);
@@ -899,9 +954,7 @@ namespace
         case OP_MUL_MAT:
         {
             need(2);
-            ggml_tensor* r = weight_product(g, src(0), src(1));
-            if (ipar(0, 0) != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(ipar(0, 0)));
-            return r;
+            return weight_product(g, src(0), src(1), static_cast<int>(ipar(0, 0)));
         }
         case OP_MUL_MAT_ID: need(3); return experts_product(g, src(0), src(1), src(2));
         case OP_SILU: need(1); return ggml_silu(ctx, src(0));
