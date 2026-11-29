@@ -426,7 +426,8 @@ namespace
     /// BF16 hyper-connection matrices, 130 against 143 with their Q8_0 copies (one request 61.9 against 62.6), so it is off
     /// unless asked for. Quantized dense matrices keep ggml's product: mul_mat_vec_q computes 1-4 columns with one warp
     /// layout on NVIDIA, but a one-column launch over a row its block covers in one pass takes its small-K layout (K < 128
-    /// vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0) and may fuse a gate and up product with its GLU.
+    /// vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0) and may fuse a gate and up product with its GLU,
+    /// which the mode stops at every width (glu_up).
     /// Running a one-row product beside a zero row puts it on the 2-4 column layout, but cost one request 13% (Flash Next,
     /// Q8_0 hyper-connections) and changed none of its measured rows, so it is not done.
     std::atomic<int> g_row_invariant_decode{0};
@@ -455,6 +456,23 @@ namespace
         ggml_tensor* r = weight_product_as_ggml(g, w, x);
         if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
         return r;
+    }
+
+    bool one_row_product(const ggml_tensor* t)
+    {
+        return (t->op == GGML_OP_MUL_MAT && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1)
+            || (t->op == GGML_OP_MUL_MAT_ID && t->ne[2] == 1 && t->ne[3] == 1);
+    }
+
+    /// The up input of a GLU over gate and up. Under row_invariant_decode a GLU whose gate and up are both one-row
+    /// products reads a copy of up: ggml-cuda fuses the two products with their GLU (and a routed GLU with the shared
+    /// expert's) only for one column (ggml_cuda_should_fuse_mul_mat_vec_q/_f: dst->ne[1] == 1, a MUL_MAT_ID of one row at
+    /// bb877c0), so a sequence's one-row step ran fused and the same row beside others ran the products and the GLU apart,
+    /// which parted Qwen3.8 Flash Next's rows (A40, every fusion off: bit for bit). The copy breaks the adjacency the fusion
+    /// needs, so every width runs them apart; a batch's GLU reads an N-column product or a per-row concat already.
+    ggml_tensor* glu_up(ggml_context* ctx, const ggml_tensor* gate, ggml_tensor* up)
+    {
+        return row_invariant_decode() && one_row_product(gate) && one_row_product(up) ? ggml_cont(ctx, up) : up;
     }
 
     ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
@@ -968,8 +986,8 @@ namespace
         case OP_RELU: need(1); return ggml_relu(ctx, src(0));
         case OP_SQR: need(1); return ggml_sqr(ctx, src(0));
         case OP_SQRT: need(1); return ggml_sqrt(ctx, src(0));
-        case OP_SWIGLU_SPLIT: need(2); return ggml_swiglu_split(ctx, src(0), src(1));
-        case OP_GEGLU_SPLIT: need(2); return ggml_geglu_split(ctx, src(0), src(1));
+        case OP_SWIGLU_SPLIT: need(2); return ggml_swiglu_split(ctx, src(0), glu_up(ctx, src(0), src(1)));
+        case OP_GEGLU_SPLIT: need(2); return ggml_geglu_split(ctx, src(0), glu_up(ctx, src(0), src(1)));
         case OP_RESHAPE:
         {
             need(1);
@@ -1147,7 +1165,7 @@ namespace
         case OP_GELU_ERF: need(1); return ggml_gelu_erf(ctx, src(0));
         case OP_LOG: need(1); return ggml_log(ctx, src(0));
         case OP_CUMSUM: need(1); return ggml_cumsum(ctx, src(0));
-        case OP_SWIGLU_OAI: need(2); return ggml_swiglu_oai(ctx, src(0), src(1), fpar(0, 1.702f), fpar(1, 7.0f));
+        case OP_SWIGLU_OAI: need(2); return ggml_swiglu_oai(ctx, src(0), glu_up(ctx, src(0), src(1)), fpar(0, 1.702f), fpar(1, 7.0f));
         case OP_SSM_SCAN:
         {
             // ggml_ssm_scan reads x, B and C with contiguous rows and s, dt and A whole: an operand laid out otherwise is
