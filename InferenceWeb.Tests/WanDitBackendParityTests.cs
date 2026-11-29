@@ -63,30 +63,36 @@ public class WanDitBackendParityTests
         int T = ReadPositiveInt("TS_WAN_PARITY_T", 2);
         int Hh = ReadPositiveInt("TS_WAN_PARITY_HH", 8);
         int Ww = ReadPositiveInt("TS_WAN_PARITY_WW", 8);
-        if (Hh % WanDiT.PatchH != 0 || Ww % WanDiT.PatchW != 0)
+        if (Hh % WanLayout.PatchH != 0 || Ww % WanLayout.PatchW != 0)
             throw new InvalidOperationException(
                 $"TS_WAN_PARITY_HH/WW must be divisible by the Wan patch grid " +
-                $"{WanDiT.PatchH}x{WanDiT.PatchW}; got {Hh}x{Ww}.");
-        int hLen = Hh / WanDiT.PatchH, wLen = Ww / WanDiT.PatchW;
+                $"{WanLayout.PatchH}x{WanLayout.PatchW}; got {Hh}x{Ww}.");
+        int hLen = Hh / WanLayout.PatchH, wLen = Ww / WanLayout.PatchW;
         int seq = checked(T * hLen * wLen);
 
         using var gguf = new GgufFile(model);
-        using var dit = new WanDiT(gguf);
-        _output.WriteLine($"[wan-parity] backend={backend} inDim={dit.InDim} inTok={dit.InTok} " +
-                          $"outTok={dit.OutTok} latent={T}x{Hh}x{Ww} seq={seq}");
+        BackendType runtime = backend switch
+        {
+            GgmlBackendType.Metal => BackendType.GgmlMetal,
+            GgmlBackendType.Cuda => BackendType.GgmlCuda,
+            _ => BackendType.GgmlCpu,
+        };
+        using var dit = new WanTransformer(gguf, runtime, null, null);
+        _output.WriteLine($"[wan-parity] backend={backend} inDim={dit.Weights.InDim} inTok={dit.Weights.InTok} " +
+                          $"outTok={dit.Weights.OutTok} latent={T}x{Hh}x{Ww} seq={seq}");
 
-        var x = new float[(long)dit.InTok * seq];
+        var x = new float[(long)dit.Weights.InTok * seq];
         Fill(x, 0x5EEDu);
         // Context is the zero-padded UMT5 conditioning the DiT expects:
         // [TextDim * 512]. Filling it deterministically exercises cross-attention
         // without standing up the text encoder.
-        var ctx = new float[(long)WanDiT.TextDim * 512];
+        var ctx = new float[(long)WanLayout.TextDim * 512];
         Fill(ctx, 0xC0FFEEu);
 
         var rope = WanRope.Build(T, hLen, wLen);
-        float[] v = dit.Predict(x, ctx, 500f, rope, seq);
+        float[] v = dit.Predict(x, ctx, 500f, rope, seq, 0, 0f, null);
 
-        Assert.Equal((long)dit.OutTok * seq, v.LongLength);
+        Assert.Equal((long)dit.Weights.OutTok * seq, v.LongLength);
         double sumAbs = 0;
         bool anyNonFinite = false;
         foreach (float f in v)

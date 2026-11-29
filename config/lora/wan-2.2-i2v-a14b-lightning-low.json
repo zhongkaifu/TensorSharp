@@ -1,0 +1,27 @@
+{
+  // Wan2.2-Lightning for I2V-A14B, the low-noise expert's half (lightx2v/Wan2.2-Lightning,
+  // Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1, rank 64, F32 factors with alpha): the 4-step distillation of the base
+  // Wan2.2-I2V-A14B experts, applied unmerged. Pass both halves; each adapts its own expert.
+  //
+  //   TensorSharp.Cli --model Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf --image first.png \
+  //       --lora config/lora/wan-2.2-i2v-a14b-lightning-high.json --lora config/lora/wan-2.2-i2v-a14b-lightning-low.json \
+  //       --prompt "..." --output clip.mp4
+  //
+  // Sampling: 4 steps with guidance off on both experts (--diffusion-steps and --cfg / --cfg2 still override). The
+  // pre-merged GGUFs (config/wan-video-i2v-a14b.json) are the same distillation and run without the LoRA's extra products.
+  "type": "wan-lora",
+  "name": "Wan2.2-Lightning I2V-A14B (4-step, low-noise expert)",
+  "variables": {
+    "root": "${TENSORSHARP_MODELS:-../../models}/wan/loras/Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1"
+  },
+  "weights": {
+    "path": "${root}/low_noise_model.safetensors",
+    "urls": [
+      "https://huggingface.co/lightx2v/Wan2.2-Lightning/resolve/18bccf8884ec0a078eed79785eb4ef13ea16ce1e/Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1/low_noise_model.safetensors"
+    ],
+    "sha256": "024f21de095bc8fad9809ded3e9e49a2e170dcf27075da8145ba7d60d8aab7f9"
+  },
+  "scale": 1.0,
+  "expert": "low",
+  "sampling": { "steps": 4 }
+}

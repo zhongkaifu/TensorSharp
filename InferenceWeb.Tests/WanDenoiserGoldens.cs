@@ -34,8 +34,9 @@ internal static class WanDenoiserGoldens
     {
         internal const int Dim = 256, Ff = 512, Layers = 2, TextDim = 4096, FreqDim = 256, TextRows = 512;
 
-        /// <summary>The GGUF the case runs on, written deterministically from the tensors' names.</summary>
-        internal void Write(string path)
+        /// <summary>The GGUF the case runs on, written deterministically from the tensors' names. <paramref name="adjust"/>
+        /// (tests) changes a generated tensor's values before it is written: (name, values) to the values written.</summary>
+        internal void Write(string path, Func<string, float[], float[]> adjust = null)
         {
             var tensors = new List<SyntheticGguf.Tensor>();
             void Matrix(string name, int ne0, int ne1, float scale)
@@ -84,6 +85,9 @@ internal static class WanDenoiserGoldens
                 Matrix(p + "ffn.2.weight", Ff, Dim, .04f);
                 Vector(p + "ffn.2.bias", 0f, .02f, Dim);
             }
+            if (adjust != null)
+                foreach (SyntheticGguf.Tensor t in tensors)
+                    if (t.Data != null) t.Data = adjust(t.Name, t.Data);
             SyntheticGguf.Write(path, new List<SyntheticGguf.Kv> { new SyntheticGguf.Str { Key = "general.architecture", V = "wan" } }, tensors);
         }
 

@@ -1425,12 +1425,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     )
     target_link_libraries(GgmlOpsAddmmVectorTest PRIVATE GgmlOps)
 
-    add_executable(GgmlOpsWanDitResidentCacheTest tests/wan_dit_resident_cache_test.cpp)
-    target_include_directories(GgmlOpsWanDitResidentCacheTest PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include"
-    )
-    target_link_libraries(GgmlOpsWanDitResidentCacheTest PRIVATE GgmlOps)
-
     add_executable(GgmlOpsQwenImage21VaeShortcutTest tests/qwen_image21_vae_shortcut_test.cpp)
     target_link_libraries(GgmlOpsQwenImage21VaeShortcutTest PRIVATE GgmlOps)
     add_test(NAME qwen-image21-vae-shortcuts-cpu COMMAND GgmlOpsQwenImage21VaeShortcutTest cpu)

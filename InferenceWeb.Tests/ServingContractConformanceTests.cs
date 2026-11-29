@@ -29,7 +29,6 @@ public sealed class ServingContractConformanceTests
     {
         "muse-spark",
         "deepseek4", "deepseek41", "glm-dsa", "glm5next", "minimax-m3",
-        "wan",
         // Audio pipelines (speech recognition, speech synthesis, music): like the image and video
         // families they generate media rather than decode steps, so the decoder runtime does not apply.
         "whisper", "kokoro", "ace-step-1.5",
@@ -116,10 +115,14 @@ public sealed class ServingContractConformanceTests
         "raon1nano: HybridParallel@ggml_vulkan",
         "raon1nano: TensorParallel@ggml_cuda",
         "raon1nano: TensorParallel@ggml_vulkan",
+        // Wan's direct cuda backend ran before it moved to the diffusion runtime; its descriptor now declares it.
+        "wan: HybridParallel@cuda",
         "wan: HybridParallel@ggml_cuda",
         "wan: HybridParallel@ggml_vulkan",
+        "wan: LayerSplit@cuda",
         "wan: LayerSplit@ggml_cuda",
         "wan: LayerSplit@ggml_vulkan",
+        "wan: TensorParallel@cuda",
         "wan: TensorParallel@ggml_cuda",
         "wan: TensorParallel@ggml_vulkan",
         "whisper: HybridParallel@cuda",
@@ -188,7 +191,7 @@ public sealed class ServingContractConformanceTests
     /// against the unchanged official LTX and the retired direct denoiser's frozen steps, Ltx25LegacyGoldenTests). A family
     /// moved there leaves <see cref="LegacyBespokeFamilies"/> and joins this list.
     /// </summary>
-    internal static readonly HashSet<string> DiffusionRuntimeFamilies = new(StringComparer.Ordinal) { "minimax-h3", "minimax-h3-image", "qwen_image", "ltx-2.5" };
+    internal static readonly HashSet<string> DiffusionRuntimeFamilies = new(StringComparer.Ordinal) { "minimax-h3", "minimax-h3-image", "qwen_image", "ltx-2.5", "wan" };
 
     [Fact]
     public void TheDiffusionRuntimeFamiliesAreExactlyTheKnownOnes()

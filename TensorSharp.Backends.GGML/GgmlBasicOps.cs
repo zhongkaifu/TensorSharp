@@ -1952,13 +1952,6 @@ namespace TensorSharp.GGML
             return GgmlNative.TryWanT5Encode(in args);
         }
 
-        /// <summary>Whole Wan DiT forward (one denoising-step velocity prediction) in ONE
-        /// resident-weight ggml graph; persistent + CUDA-graph-captured per shape on CUDA.</summary>
-        public static bool TryWanDitForward(in WanDitForwardArgs args)
-        {
-            return GgmlNative.TryWanDitForward(in args);
-        }
-
         /// <summary>Whole Wan causal 3D video-VAE decode in ONE ggml graph (temporal chunks
         /// iterated in-graph with the causal feature cache carried between them).</summary>
         public static bool TryWanVaeDecode(in WanVaeDecodeArgs args)

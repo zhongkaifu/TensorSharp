@@ -1692,15 +1692,19 @@ namespace TensorSharp.Graph
         {
             if (inputs.Length < 1 || ip == null || ip.Length < 2 || fp == null || fp.Length < 1 || results.Length < 1) return false;
             Tensor x = inputs[0];
-            bool weighted = ip[1] == 1;
-            if (x == null || x.ElementType != DType.Float32 || !x.IsContiguous() || x.DimensionCount < 1 || (weighted && inputs.Length < 2))
+            bool weighted = ip[1] == 1, biased = ip.Length > 2 && ip[2] == 1;
+            if (x == null || x.ElementType != DType.Float32 || !x.IsContiguous() || x.DimensionCount < 1 || (weighted && inputs.Length < 2)
+                || (biased && (!weighted || inputs.Length < 3 || ip[0] != 1)))
                 return false;
             long n = x.Sizes[^1];
-            Tensor w = weighted ? inputs[1] : null;
-            if (n <= 0 || (w != null && (w.ElementType != DType.Float32 || !w.IsContiguous() || w.ElementCount() != n))) return false;
+            Tensor w = weighted ? inputs[1] : null, bias = biased ? inputs[2] : null;
+            if (n <= 0 || (w != null && (w.ElementType != DType.Float32 || !w.IsContiguous() || w.ElementCount() != n))
+                || (bias != null && (bias.ElementType != DType.Float32 || !bias.IsContiguous() || bias.ElementCount() != n))) return false;
             using Tensor rows = x.View(x.ElementCount() / n, n);
             using Tensor gain = w != null ? w.View(n) : OnesOf(n).CopyRef();
-            Tensor y = ip[0] == 1 ? Ops.LayerNorm(null, rows, gain, null, fp[0]) : Ops.RMSNorm(null, rows, gain, null, fp[0]);
+            // The bias form is an affine layer norm in one pass (the direct engines' norm with gamma and beta).
+            using Tensor beta = bias?.View(n);
+            Tensor y = ip[0] == 1 ? Ops.LayerNorm(null, rows, gain, beta, fp[0]) : Ops.RMSNorm(null, rows, gain, null, fp[0]);
             try
             {
                 results[0] = y.View(x.Sizes);
@@ -1735,7 +1739,7 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>A weight of ones of <paramref name="n"/> values on this executor's allocator, made once a width.</summary>
-        private Tensor OnesOf(long n)
+        protected Tensor OnesOf(long n)
         {
             lock (_onesByWidth)
             {

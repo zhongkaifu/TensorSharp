@@ -433,6 +433,15 @@ namespace TensorSharp.Graph
         /// (F32) [ff, E], [ff, E], [n, E]. Ip: K, whether the down bias is added (0 on a tensor-parallel rank past the first, whose
         /// partial the all-reduce sums). Fp: alpha, limit. Result: [n, rows].</summary>
         OaiRoutedExperts = 48,
+        /// <summary>A diffusion transformer's unmasked attention over q, k and v [D * heads, rows] (contiguous projections; k and
+        /// v may have other rows than q: a cross-attention's text), with (Ip[0] = 1) q and k first rotated pair by pair: each
+        /// head's pairs (2j, 2j + 1) by the row's angle, from cos and sin [D, rows] that repeat each pair's value (cos[2j] =
+        /// cos[2j + 1]). Inputs: q, k, v, then with rotation cos and sin. Ip: rotate, heads. Fp: scale. Result: [D * heads, rows].
+        /// The ops (<see cref="GraphDitRegions.PairRotaryAttention"/>) are Wan's native graph: the rotated q and k written half
+        /// against half (the even results, then the odd: a permutation of each head's dims both share, so their products are
+        /// the same), K and V cast to F16, an F32-accumulated flash attention. A tensor executor serves it as the retired direct
+        /// Wan DiT ran it: q and k rotated in place, then its attention (a streaming kernel, or chunked GEMMs past 100 GFLOP).</summary>
+        PairRotaryAttention = 49,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

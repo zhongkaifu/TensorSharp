@@ -1,0 +1,114 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using TensorSharp;
+using TensorSharp.Cpu;
+using TensorSharp.Cuda;
+using TensorSharp.Models.WanVideo;
+using TensorSharp.Runtime;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// Wan's denoiser on the diffusion runtime against the retired DiT's steps, frozen before it was deleted
+/// (<see cref="WanDenoiserGoldens"/>): on a lane a case was frozen on, the runtime's prediction is the legacy bytes (the GGML
+/// lanes' programs are the native graph node for node; the tensor executors' serve the retired direct DiT's kernels); against
+/// every other frozen lane (another backend or device, whose kernels round otherwise) it stays within a bound.
+/// </summary>
+public sealed class WanDenoiserTests : IDisposable
+{
+    private readonly ITestOutputHelper _output;
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "tensorsharp-wan-denoiser-" + Guid.NewGuid().ToString("N"));
+
+    public WanDenoiserTests(ITestOutputHelper output)
+    {
+        _output = output;
+        Directory.CreateDirectory(_dir);
+    }
+
+    public void Dispose() => Directory.Delete(_dir, recursive: true);
+
+    private string FixturePath(string name)
+    {
+        string path = Path.Combine(_dir, name + ".gguf");
+        if (!File.Exists(path)) WanDenoiserGoldens.Fixtures.Single(f => f.Name == name).Write(path);
+        return path;
+    }
+
+    public static TheoryData<string> CaseNames()
+    {
+        var data = new TheoryData<string>();
+        foreach (WanDenoiserGoldens.StepCase c in WanDenoiserGoldens.Cases) data.Add(c.Name);
+        return data;
+    }
+
+    /// <summary>Cross-lane bound, a sanity check beside the same-lane bytes: the largest sampled difference over the output's
+    /// largest magnitude. The retired lanes differ from each other by up to 1.35e-2 of it on the Q4_K fixture (ggml-cuda and
+    /// ggml-cpu quantize a product's activations, the direct engines keep them F32 or round them otherwise), 3.2e-3 on the Q8_0
+    /// one and 2.6e-5 on the F32 and F16 ones.</summary>
+    private const double CrossLaneBound = 5e-2;
+
+    private void Check(string caseName, BackendType backend, IAllocator allocator)
+    {
+        WanDenoiserGoldens.StepCase c = WanDenoiserGoldens.Cases.Single(x => x.Name == caseName);
+        string path = FixturePath(c.FixtureName);
+        string sha = MiniMaxH3ImageGoldens.FileSha(path);
+        var frozen = WanDenoiserGoldens.Everywhere(caseName, sha).ToList();
+        Assert.NotEmpty(frozen);
+        string lane = WanDenoiserGoldens.LaneKey(backend);
+        using var gguf = new GgufFile(path);
+        using var dit = new WanTransformer(gguf, backend, allocator, null);
+        var rope = WanRope.Build(WanDenoiserGoldens.StepCase.LatentFrames, WanDenoiserGoldens.StepCase.HLen, WanDenoiserGoldens.StepCase.WLen);
+        float[] v = dit.Predict(c.Tokens, c.Context, c.Timestep, rope, WanDenoiserGoldens.StepCase.Seq, c.Seq0, c.Timestep0, null);
+        // A second prediction replays the plan: the same bytes.
+        float[] again = dit.Predict(c.Tokens, c.Context, c.Timestep, rope, WanDenoiserGoldens.StepCase.Seq, c.Seq0, c.Timestep0, null);
+        Assert.Equal(1, dit.Compiles);
+        Assert.Equal(v.Select(BitConverter.SingleToInt32Bits), again.Select(BitConverter.SingleToInt32Bits));
+        bool exact = false;
+        foreach (WanDenoiserGoldens.Case f in frozen)
+        {
+            if (f.Lane == lane)
+            {
+                Assert.Equal(f.Velocity.Sha256, MiniMaxH3ImageGoldens.Sha(v));
+                exact = true;
+                _output.WriteLine($"{caseName} on {lane}: the legacy bytes");
+            }
+            else
+            {
+                double d = WanDenoiserGoldens.SampledRelative(f.Velocity, v);
+                _output.WriteLine($"{caseName} against {f.Lane}: sampled max diff / max |v| = {d:E3}");
+                Assert.True(d < CrossLaneBound, $"{caseName}: {d:E3} from the legacy {f.Lane}");
+            }
+        }
+        if (WanDenoiserGoldens.Lanes.Contains(lane)) Assert.True(exact, $"{caseName} was not frozen on {lane}");
+    }
+
+    [Theory]
+    [MemberData(nameof(CaseNames))]
+    public void GgmlStepsGiveTheRetiredNativeGraphsBytes(string caseName) => Check(caseName, TestGates.PinnedGgmlBackend, null);
+
+    [Theory]
+    [MemberData(nameof(CaseNames))]
+    public void ManagedStepsGiveTheRetiredDirectDitsBytes(string caseName)
+    {
+        var cpu = new CpuAllocator(BlasEnum.DotNet);
+        Check(caseName, BackendType.Cpu, cpu);
+    }
+
+    [CudaTheory]
+    [MemberData(nameof(CaseNames))]
+    public void CudaStepsGiveTheRetiredDirectDitsBytes(string caseName)
+    {
+        using var cuda = new CudaAllocator();
+        Check(caseName, BackendType.Cuda, cuda);
+    }
+}

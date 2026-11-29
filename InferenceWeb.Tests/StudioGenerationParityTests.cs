@@ -91,7 +91,7 @@ public sealed class StudioGenerationParityTests : IDisposable
             Assert.Equal(MiniMaxH3Geometry.AlignSpatial(canvas.Width), capability.DefaultWidth);
             Assert.Equal(MiniMaxH3Geometry.AlignSpatial(canvas.Height), capability.DefaultHeight);
         }
-        if (family == "wan") Assert.Equal(WanVideoPipeline.SnapDim(height, capability.SpatialMultiple), capability.DefaultHeight);
+        if (family == "wan") Assert.Equal(WanLayout.SnapDim(height, capability.SpatialMultiple), capability.DefaultHeight);
         if (family == "ltx") Assert.Throws<ArgumentException>(() => Ltx25GenerationSettings.Resolve(new() { Width = capability.DefaultWidth, Height = capability.DefaultHeight }));
     }
 
@@ -263,12 +263,12 @@ public sealed class StudioGenerationParityTests : IDisposable
     {
         var wan = Wan(variant, inputChannels);
         Assert.DoesNotContain("fl2v", NativeStudioGenerationAdapter.CreateCapability(wan, "wan", new()).Modes);
-        var error = Assert.Throws<NotSupportedException>(() => WanVideoPipeline.ValidateConditioning(
+        var error = Assert.Throws<NotSupportedException>(() => WanLayout.ValidateConditioning(
             new() { EndImagePath = "last.png" }, hasImage: false, wan.SupportsImage, wan.RequiresImage));
         Assert.Contains("cannot pin the last frame", error.Message);
-        Assert.Throws<NotSupportedException>(() => WanVideoPipeline.ValidateConditioning(
+        Assert.Throws<NotSupportedException>(() => WanLayout.ValidateConditioning(
             new() { ImagePath = "first.png", EndImagePath = "last.png" }, hasImage: true, wan.SupportsImage, wan.RequiresImage));
-        WanVideoPipeline.ValidateConditioning(new() { ImagePath = "first.png" }, hasImage: true, wan.SupportsImage, wan.RequiresImage);
+        WanLayout.ValidateConditioning(new() { ImagePath = "first.png" }, hasImage: true, wan.SupportsImage, wan.RequiresImage);
         // A text-to-video-only checkpoint must not invite a photo it then refuses.
         Assert.False(((IVideoGenerationModel)Wan(WanVariant.T2V, 16)).SupportsImageConditioning);
         Assert.True(((IVideoGenerationModel)wan).SupportsImageConditioning);

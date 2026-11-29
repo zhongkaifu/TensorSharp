@@ -40,7 +40,7 @@ var report = new Dictionary<string, object?>
     ["warmup"] = warmup, ["repeats"] = repeats,
     ["schedule"] = schedule,
     ["timing_kind"] = "synchronized_output_readbacks",
-    ["environment"] = new[] { "MLX_ENABLE_TF32", "TS_WAN_DIRECT_FUSED_ATTN", "TS_CUDA_QMM_F16GEMM_MIN_ROWS", "TS_MLX_Q5K_REPACK" }
+    ["environment"] = new[] { "MLX_ENABLE_TF32", "TS_CUDA_QMM_F16GEMM_MIN_ROWS", "TS_MLX_Q5K_REPACK" }
         .ToDictionary(name => name, Environment.GetEnvironmentVariable),
     ["scope"] = schedule == "forward"
         ? "AV denoiser Forward with deterministic synthetic projected contexts/latents, synchronized by both output readbacks. Excludes tokenizer, Gemma4, connectors, sampler, VAEs, codecs, HTTP and TensorAgent. This is not end-to-end generation or a quality proof."

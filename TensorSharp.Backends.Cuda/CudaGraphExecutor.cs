@@ -2188,6 +2188,7 @@ namespace TensorSharp.Cuda
             GraphFusion.TableRopeQkNorm => ServesDitAttention,
             GraphFusion.AdaLnModulate or GraphFusion.GatedResidual => ServesDitModulation,
             GraphFusion.FullAttention or GraphFusion.HeadRotary => ((CudaAllocator)Allocator).Kernels != null,
+            GraphFusion.PairRotaryAttention => ServesDitAttention,
             _ => false,
         };
 
@@ -2220,6 +2221,7 @@ namespace TensorSharp.Cuda
             if (kind == GraphFusion.GatedResidual) return TryGatedResidual(inputs, ip, results);
             if (kind == GraphFusion.FullAttention) return TryFullAttention(inputs, fp, results);
             if (kind == GraphFusion.HeadRotary) return TryHeadRotary(inputs, ip, fp, results);
+            if (kind == GraphFusion.PairRotaryAttention) return TryPairRotaryAttention(inputs, ip, fp, results);
             CudaGraphKernels kernels = Kernels;
             if (kernels == null || Array.Exists(inputs, t => t == null || t.Storage is not CudaStorage || t.ElementType != DType.Float32))
                 return false;
@@ -3266,6 +3268,7 @@ namespace TensorSharp.Cuda
         /// </summary>
         private bool TryAdaLnModulate(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
         {
+            if (ip is { Length: > 2 } && ip[2] == 1) return TryLayerNormModulate(inputs, ip, fp, results);
             if (inputs.Length != 4 || ip == null || ip.Length < 2 || fp == null || fp.Length < 1 || results.Length < 1) return false;
             Tensor w = inputs[1];
             if (w == null || inputs[2] == null || w.ElementCount() == 0) return false;
@@ -3278,6 +3281,35 @@ namespace TensorSharp.Cuda
             try
             {
                 if (!CudaKernelOps.TryRMSNorm(y, x, w, null, fp[0])) { y.Dispose(); return false; }
+                foreach (var (start, count, column) in segments)
+                {
+                    using Tensor shift = mods.Narrow(0, column + ip[0], 1), scale = mods.Narrow(0, column + ip[1], 1);
+                    if (!CudaWanOps.TryModulateRows(y, y, shift, scale, start, count)) { y.Dispose(); return false; }
+                }
+            }
+            catch { y.Dispose(); throw; }
+            results[0] = y;
+            DitModulationsServedForTests++;
+            return true;
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.AdaLnModulate"/>'s layer-norm form (Ip[2] = 1: inputs x, mods and the segment table) as the
+        /// retired direct Wan DiT ran it: the layer norm over the rows with a gain of ones (DirectOps.LayerNorm), then each
+        /// segment's rows x (1 + scale) + shift in place (ts_wan_modulate_rows).
+        /// </summary>
+        private bool TryLayerNormModulate(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
+        {
+            if (inputs.Length != 3 || ip.Length < 3 || fp == null || fp.Length < 1 || results.Length < 1 || inputs[0] == null) return false;
+            long hidden = inputs[0].Sizes[^1];
+            using Tensor x = Rows2(inputs[0], hidden), mods = Rows2(inputs[1], hidden);
+            if (x == null || mods == null || x.ElementType != DType.Float32 || mods.ElementType != DType.Float32) return false;
+            long rows = x.Sizes[0];
+            if (!TryRegionSegments(2, rows, mods.Sizes[0], Math.Max(ip[0], ip[1]), out var segments)) return false;
+            var y = new Tensor(Allocator, DType.Float32, rows, hidden);
+            try
+            {
+                Ops.LayerNorm(y, x, OnesOf(hidden), null, fp[0]);
                 foreach (var (start, count, column) in segments)
                 {
                     using Tensor shift = mods.Narrow(0, column + ip[0], 1), scale = mods.Narrow(0, column + ip[1], 1);

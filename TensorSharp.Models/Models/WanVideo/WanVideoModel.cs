@@ -5,11 +5,17 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using TensorSharp;
 using TensorSharp.Core;
+using TensorSharp.Models.Lora;
+using TensorSharp.Models.SharedDiffusion;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling.Diffusion;
+using TensorSharp.Graph;
 using TensorSharp.Models.Video;
 
 namespace TensorSharp.Models.WanVideo
@@ -28,7 +34,8 @@ namespace TensorSharp.Models.WanVideo
     }
 
     /// <summary>
-    /// Wan 2.1 / 2.2 video-generation model. Orchestrates networks that the DiT GGUF
+    /// Wan 2.1 / 2.2 video-generation model on the diffusion runtime's video pipeline (<see cref="DiffusionVideoPipeline"/> with
+    /// <see cref="WanFamily"/>: the DiT's predictions are graph programs, <see cref="WanDenoiser"/>). It orchestrates networks that the DiT GGUF
     /// (<c>general.architecture = wan</c>) does <b>not</b> itself contain:
     /// <list type="bullet">
     ///   <item>the Wan DiT diffusion transformer (the loaded <c>_gguf</c>; Wan 2.2 A14B
@@ -42,9 +49,10 @@ namespace TensorSharp.Models.WanVideo
     /// <c>--video-vae</c> / <c>--video-text-encoder</c> / <c>--video-dit2</c> set). Not an autoregressive
     /// text model; generation is driven through <see cref="GenerateVideo"/>.
     /// Text-to-video works on every variant; supplying <see cref="VideoGenerationParams.Image"/>
-    /// generates image-to-video on the Wan 2.2 models (TI2V-5B / I2V-A14B).
+    /// generates image-to-video on the Wan 2.2 models (TI2V-5B / I2V-A14B). LoRA plug-ins (<c>--lora</c>, <c>TS_LORAS</c>) are
+    /// applied unmerged (<see cref="WanLoraSet"/>).
     /// </summary>
-    public sealed class WanVideoModel : ModelBase, IVideoGenerationModel
+    public sealed class WanVideoModel : ModelBase, IVideoGenerationModel, ILoraPluginHost
     {
         private readonly string _ditPath;
         private readonly string _vaePath;
@@ -53,6 +61,15 @@ namespace TensorSharp.Models.WanVideo
         private GgufFile _gguf2;
 
         internal GgufFile DitGguf => _gguf;
+        internal string DitPath => _ditPath;
+
+        /// <summary>The DiT's width (1536 for the 1.3B model: the flow-shift recipe reads it).</summary>
+        internal int DitDim { get; }
+
+        // One clip at a time, and never across a LoRA swap or an unload.
+        private readonly object _generationLock = new();
+        private DiffusionVideoPipeline _pipeline;
+        private bool _disposed;
 
         /// <summary>The second expert's GGUF mapping (the A14B low- or high-noise transformer's).</summary>
         protected override void AddOwnedHostMemory(System.Collections.Generic.List<(IntPtr Base, long Length)> ranges,
@@ -186,6 +203,7 @@ namespace TensorSharp.Models.WanVideo
                 n => (n.Contains("umt5") || n.Contains("t5xxl") || n.Contains("t5-xxl")) && n.EndsWith(".gguf"));
 
             DistilledSteps = ParseDistilledSteps(Path.GetFileName(ggufPath));
+            DitDim = _gguf.Tensors.TryGetValue("blocks.0.self_attn.q.weight", out var q0) ? (int)q0.Shape[0] : 0;
 
             Console.WriteLine($"Wan video ({Variant}): DiT={Path.GetFileName(ggufPath)}");
             if (DistilledSteps > 0)
@@ -201,6 +219,18 @@ namespace TensorSharp.Models.WanVideo
                     "Wan video generation needs companion models next to the DiT GGUF (or via --video-vae / --video-text-encoder): " +
                     (wan22Vae ? "Wan2.2_VAE.safetensors (Wan2.2 TI2V VAE)" : "wan_2.1_vae.safetensors (Comfy-Org/Wan_2.1_ComfyUI_repackaged)") +
                     " and a umt5-xxl encoder GGUF (city96/umt5-xxl-encoder-gguf).");
+
+            // LoRA plug-ins from the host (--lora / TS_LORAS, in the load's options), loaded and checked against the DiT now: a
+            // plug-in for another model is a load refusal, not a failed clip. TS_LORAS may also carry another family's plug-ins.
+            try
+            {
+                var specs = options.ReadLoras().Where(AcceptsLora).ToList();
+                if (specs.Count > 0) SetLoras(specs);
+            }
+            catch (Exception e) when (e is ArgumentException or InvalidDataException or FileNotFoundException)
+            {
+                throw new ModelLoadRefusedException("LoRA plug-in refused: " + e.Message, e);
+            }
         }
 
         private static bool IsHighNoiseName(string name)
@@ -295,16 +325,175 @@ namespace TensorSharp.Models.WanVideo
             return null;
         }
 
-        /// <summary>Generate a video from a text prompt (plus an optional conditioning image
-        /// via <see cref="VideoGenerationParams.Image"/> on the Wan 2.2 models).</summary>
+        /// <summary>Generate a video from a text prompt (plus an optional conditioning image via
+        /// <see cref="VideoGenerationParams.Image"/> on the Wan 2.2 models).</summary>
         public GeneratedVideo GenerateVideo(string prompt, VideoGenerationParams p = null)
         {
-            var pipeline = GetPipeline();
-            return pipeline.Generate(prompt, p ?? new VideoGenerationParams());
+            ArgumentNullException.ThrowIfNull(prompt);
+            lock (_generationLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                p ??= new VideoGenerationParams();
+                if (Backend is not (BackendType.Cuda or BackendType.Cpu))
+                    TensorSharp.GGML.GgmlBasicOps.EnsureBackendAvailable(Backend switch
+                    {
+                        BackendType.GgmlCuda => TensorSharp.GGML.GgmlBackendType.Cuda,
+                        BackendType.GgmlMetal => TensorSharp.GGML.GgmlBackendType.Metal,
+                        BackendType.GgmlVulkan => TensorSharp.GGML.GgmlBackendType.Vulkan,
+                        _ => TensorSharp.GGML.GgmlBackendType.Cpu,
+                    });
+                _pipeline ??= new DiffusionVideoPipeline(new WanFamily(this), Load());
+                var total = Stopwatch.StartNew();
+                // One DiT pass over a 720p/121-frame latent is minutes of device work: without a heartbeat the console and the
+                // Web UI go silent for that whole time.
+                using var beat = new WanHeartbeat(p, total);
+                _beat = beat;
+                try
+                {
+                    DiffusionVideoResult result = _pipeline.Run(new DiffusionVideoRequest
+                    {
+                        Prompt = prompt,
+                        Seed = p.Seed,
+                        Adapters = Loras?.AdapterSet ?? AdapterSet.Empty,
+                        DecodeAudio = false,
+                        FamilyRequest = p,
+                        Progress = progress => Report(p, progress),
+                    }, p.CancellationToken);
+                    var job = (WanJob)result.Job;
+                    beat.Report("done", job.Steps, job.Steps, "complete", 0, heartbeat: false);
+                    Console.WriteLine($"  [wan-timing] total: {total.Elapsed.TotalSeconds:F1}s");
+                    return new GeneratedVideo { Frames = result.Frames, Fps = job.Fps, Seed = job.Seed };
+                }
+                finally
+                {
+                    _beat = null;
+                    TrimDevicePools();
+                }
+            }
         }
 
-        private WanVideoPipeline _pipeline;
-        private WanVideoPipeline GetPipeline() => _pipeline ??= new WanVideoPipeline(this);
+        /// <summary>The runtime's load: the DiT, the text encoder and the VAE this model resolved.</summary>
+        private DiffusionLoad Load() => new()
+        {
+            Backend = Backend,
+            Files = new Dictionary<string, string>
+            {
+                [DiffusionLoad.Denoiser] = _ditPath,
+                [DiffusionLoad.TextEncoder] = _tePath,
+                [DiffusionLoad.Vae] = _vaePath,
+            },
+        };
+
+        /// <summary>Return the direct backend's free pool buffers to the device after a clip (the GGML backends' memory goes with
+        /// each component after its phase).</summary>
+        private void TrimDevicePools()
+        {
+            if (Backend is not (BackendType.Cuda or BackendType.Cpu)) return;
+            DeviceResidency.Synchronize(_allocator);
+            DeviceResidency.TrimPool(_allocator);
+        }
+
+        /// <summary>The pipeline's denoiser, or null before the first clip (a test seam).</summary>
+        internal WanDenoiser LoadedDenoiser => _pipeline?.LoadedDenoiser as WanDenoiser;
+
+        // ---- progress, as the hosts have always read Wan's: text-encode, image-encode, denoise (cond / uncond passes, each step
+        // done with an ETA), vae-decode (its bands), done; and heartbeat ticks while a pass or band runs.
+
+        private WanHeartbeat _beat;
+        private readonly Stopwatch _stepClock = new();
+
+        /// <summary>A family report: a phase entered or a pass begun.</summary>
+        internal void Report(VideoGenerationParams p, string phase, int step, int total, string detail)
+        {
+            p.CancellationToken.ThrowIfCancellationRequested();
+            _beat?.Set(phase, step, total, detail);
+        }
+
+        private void Report(VideoGenerationParams p, DiffusionVideoProgress progress)
+        {
+            if (progress.Phase == DiffusionPhase.Denoise && progress.Step == 0) _stepClock.Restart();
+            if (!progress.IsStep) return;
+            int step = progress.Step, steps = progress.Total;
+            p.OnStep?.Invoke(step, steps);
+            WanDenoiser denoiser = LoadedDenoiser;
+            var (cond, uncond) = denoiser?.LastPassSeconds ?? (0, 0);
+            var (passCount, passSeconds) = denoiser?.PassTotals ?? (0, 0);
+            int passes = _lastJobPasses > 0 ? _lastJobPasses : steps;
+            // ETA from the mean pass so far (the first carries the weights' upload and the compile, and over-estimates).
+            double eta = passCount > 0 ? passSeconds / passCount * (passes - passCount) : -1;
+            Console.WriteLine($"  step {step}/{steps} ({_stepClock.Elapsed.TotalSeconds:F1}s" +
+                              (uncond > 0 ? $": cond {cond:F1}s + uncond {uncond:F1}s" : "") +
+                              $") — {WanLayout.FormatEta(eta)} left");
+            _beat?.Report("denoise", step, steps, "step done", eta, heartbeat: false);
+            if (step == steps && passCount > 0)
+            {
+                int served = _lastJobGuided ? 2 * steps - passCount : 0;
+                Console.WriteLine($"  [wan] denoise: {passCount} DiT passes, {passSeconds / passCount:F1}s mean" +
+                                  (served > 0 ? $" ({served} unconditional passes served from the guidance cache)" : ""));
+            }
+            _stepClock.Restart();
+        }
+
+        private int _lastJobPasses;
+        private bool _lastJobGuided;
+
+        /// <summary>The family's resolved clip: its pass count and guidance, for the ETA and the summary.</summary>
+        internal void JobResolved(int passes, bool guided) => (_lastJobPasses, _lastJobGuided) = (passes, guided);
+
+        // ---- LoRA plug-ins (ILoraPluginHost)
+
+        public string LoraPluginType => LoraCliFlags.WanPluginType;
+
+        /// <summary>The plug-ins in use, as <see cref="LoraCliFlags.Resolve"/> expands them (empty when none).</summary>
+        public IReadOnlyList<LoraSpec> LoraSpecs => Loras?.Specs ?? Array.Empty<LoraSpec>();
+
+        /// <summary>Bare LoRA weights (.safetensors) or a <c>wan-lora</c> plug-in config.</summary>
+        public bool AcceptsLora(LoraSpec spec)
+        {
+            string declared = LoraCliFlags.DeclaredPluginType(spec);
+            return declared == null || declared == LoraCliFlags.WanPluginType;
+        }
+
+        /// <summary>The loaded plug-ins, or null.</summary>
+        internal WanLoraSet Loras { get; private set; }
+
+        /// <summary>
+        /// Replace the LoRA plug-ins applied to every later clip (an empty list removes them). Each is checked against the
+        /// checkpoint's modules and shapes as it loads; a failure leaves the previous set in place. An A14B plug-in whose file or
+        /// folder says high_noise or low_noise adapts that expert alone.
+        /// </summary>
+        public void SetLoras(IReadOnlyList<LoraSpec> specs)
+        {
+            ArgumentNullException.ThrowIfNull(specs);
+            lock (_generationLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                WanLoraSet loaded = null;
+                if (specs.Count > 0)
+                {
+                    List<LoraSpec> resolved = LoraCliFlags.Resolve(specs);
+                    var experts = new List<WanDenoiserWeights>();
+                    try
+                    {
+                        foreach (GgufFile g in HighNoiseGguf != null && LowNoiseGguf != null ? new[] { HighNoiseGguf, LowNoiseGguf } : new[] { _gguf })
+                            experts.Add(new WanDenoiserWeights(g));
+                        loaded = WanLoraSet.Load(resolved, experts);
+                    }
+                    finally
+                    {
+                        foreach (WanDenoiserWeights w in experts) w.Dispose();
+                    }
+                    Console.WriteLine($"Wan LoRA: {LoraCliFlags.Describe(resolved)} applied unmerged" +
+                                      (loaded.DistilledSteps > 0 ? $" (step-distilled: {loaded.DistilledSteps} steps, guidance off by default)" : ""));
+                }
+                else if (Loras != null)
+                    Console.WriteLine("Wan LoRA: plug-ins removed.");
+                WanLoraSet previous = Loras;
+                if (previous != null) LoadedDenoiser?.ReleaseLora(previous);
+                Loras = loaded;
+                previous?.Dispose();
+            }
+        }
 
         // ---- IVideoGenerationModel capabilities ----
         // Wan is video-only and takes at most a first-frame image; the reference-conditioning
@@ -335,10 +524,89 @@ namespace TensorSharp.Models.WanVideo
 
         public override void Dispose()
         {
-            _pipeline?.Dispose();
-            _gguf2?.Dispose();
-            _gguf2 = null;
-            base.Dispose();
+            lock (_generationLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _pipeline?.Dispose();
+                _pipeline = null;
+                Loras?.Dispose();
+                Loras = null;
+                _gguf2?.Dispose();
+                _gguf2 = null;
+                base.Dispose();
+            }
         }
+    }
+
+    /// <summary>
+    /// Periodic "still working" ticks for the phases that spend minutes inside one device call (a DiT pass, a VAE band). Ticks
+    /// go to the console and, where the caller gave one, to <see cref="VideoGenerationParams.OnProgress"/>: the Web UI turns them
+    /// into a live status line. TS_WAN_HEARTBEAT_S sets the interval (default 30; 0 silences the ticks, the phase reports still
+    /// fire).
+    /// </summary>
+    internal sealed class WanHeartbeat : IDisposable
+    {
+        private readonly VideoGenerationParams _p;
+        private readonly Stopwatch _total;
+        private readonly System.Threading.Timer _timer;
+        private readonly object _lock = new();
+        private string _phase = "starting", _detail = "";
+        private int _step, _totalSteps;
+        private double _eta = -1;
+        private Stopwatch _since = Stopwatch.StartNew();
+
+        public WanHeartbeat(VideoGenerationParams p, Stopwatch total)
+        {
+            _p = p;
+            _total = total;
+            int seconds = 30;
+            string env = Environment.GetEnvironmentVariable("TS_WAN_HEARTBEAT_S");
+            if (!string.IsNullOrEmpty(env) && int.TryParse(env, out int v)) seconds = v;
+            if (seconds <= 0) return;
+            var period = TimeSpan.FromSeconds(seconds);
+            _timer = new System.Threading.Timer(_ => Tick(), null, period, period);
+        }
+
+        /// <summary>Enter a phase and report it at once; the next ticks describe it.</summary>
+        public void Set(string phase, int step, int totalSteps, string detail)
+        {
+            double eta;
+            lock (_lock)
+            {
+                _phase = phase; _step = step; _totalSteps = totalSteps; _detail = detail;
+                _since = Stopwatch.StartNew();
+                eta = _eta;
+            }
+            Report(phase, step, totalSteps, detail, eta, heartbeat: false);
+        }
+
+        public void Report(string phase, int step, int totalSteps, string detail, double eta, bool heartbeat)
+        {
+            lock (_lock) { _eta = eta; }
+            _p?.OnProgress?.Invoke(new VideoGenerationProgress
+            {
+                Phase = phase, Step = step, TotalSteps = totalSteps, Detail = detail,
+                ElapsedSeconds = _total.Elapsed.TotalSeconds, EtaSeconds = eta, Heartbeat = heartbeat,
+            });
+        }
+
+        private void Tick()
+        {
+            string phase, detail; int step, totalSteps; double inPhase, eta;
+            lock (_lock)
+            {
+                phase = _phase; detail = _detail; step = _step; totalSteps = _totalSteps;
+                inPhase = _since.Elapsed.TotalSeconds; eta = _eta;
+            }
+            Console.WriteLine($"  [wan] …{phase}" +
+                              (totalSteps > 0 && phase == "denoise" ? $" step {step}/{totalSteps}" : "") +
+                              $" ({detail}) {inPhase:F0}s in this pass, " +
+                              $"{_total.Elapsed.TotalSeconds:F0}s total" +
+                              (eta > 0 ? $", {WanLayout.FormatEta(eta)} left" : ""));
+            Report(phase, step, totalSteps, detail, eta, heartbeat: true);
+        }
+
+        public void Dispose() => _timer?.Dispose();
     }
 }
