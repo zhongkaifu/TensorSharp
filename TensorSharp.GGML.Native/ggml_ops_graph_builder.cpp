@@ -281,7 +281,7 @@ namespace
         bool replayable = false;   // owns its allocator (else it may run once)
         bool reorder = false;      // let the backend reorder for concurrency (Metal), opted in per family
         bool backend_fusions = false;   // ggml-cuda's fusion allocation dependencies (GraphProgram.BackendFusions)
-        std::int64_t widest_product_rows = 0;  // the widest weight or expert product's rows as built (row_invariant_decode)
+        std::int64_t widest_product_rows = 0;  // the widest weight-leaf or expert product's rows as built (row_invariant_decode)
         int runs = 0;
         std::vector<ggml_tensor*> nodes;
         std::vector<Leaf> leaves;
@@ -466,7 +466,15 @@ namespace
     /// the accumulation precision the op asked for (0: ggml's default), set on the product itself.
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0)
     {
-        g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1] * x->ne[2] * x->ne[3]);
+        // The step's rows, as its weight products read them (a product of two activations, as Qwen4Exp's hyper-connection
+        // outer product of [1, n, rows] by [1, hc, rows], reads hc columns a row).
+        if (row_invariant_decode())
+        {
+            const ggml_tensor* base = w;
+            while (base->view_src != nullptr) base = base->view_src;
+            if (Leaf* leaf = leaf_of(g, base); leaf != nullptr && leaf->role == LEAF_WEIGHT)
+                g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1] * x->ne[2] * x->ne[3]);
+        }
         if (row_invariant_decode() && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1
             && (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && !tsg::bonsai_any_transform())
         {
@@ -2565,6 +2573,7 @@ namespace
         // in the step moved it. A node flagged as an output is fused with nothing (ggml_can_fuse_ext /
         // ggml_can_fuse_subgraph_ext at bb877c0) and keeps its own memory, so a decode-size step of one row and one of
         // several run the same kernels on each row. The price is the fusions' launches and a compute buffer without reuse.
+        // (A four-row step's hyper-connection outer products read 16 columns: counted as rows, they had kept its fusions.)
         if (row_invariant_decode() && g->widest_product_rows > 0 && g->widest_product_rows <= TSG_PRECISION_DECODE_COLUMNS)
             for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
             {
