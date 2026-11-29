@@ -44,12 +44,14 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
 
     /// <summary>Sequence a's decode rows (its prompt, then <see cref="Steps"/> teacher-forced tokens), alone or with b beside it
     /// from its first decode step (b's prompt <paramref name="otherPrompt"/> tokens long, prefilled on its own first).</summary>
-    private static List<float[]> RowsOfA(ModelBase model, int otherPrompt, string tag)
+    private static List<float[]> RowsOfA(ModelBase model, int otherPrompt, string tag) => RowsOfA(model, 9, otherPrompt, tag);
+
+    private static List<float[]> RowsOfA(ModelBase model, int promptLength, int otherPrompt, string tag)
     {
         var unified = Assert.IsAssignableFrom<IUnifiedBatchModel>(model);
         var runtime = Assert.IsAssignableFrom<StandardDecoderModel>(model);
         string a = "a" + tag, b = "b" + tag;
-        int[] promptA = Prompt(9, 0);
+        int[] promptA = Prompt(promptLength, 0);
         var rows = new List<float[]>();
         unified.EnsureSequenceSlot(a, 256);
         var one = new float[1][];
@@ -108,6 +110,38 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
     [InlineData("mistral3")]
     [InlineData("lfm3")]
     public void GgmlRowsBesideOtherPositionsAreTheRowsAlone(string family) => AssertRowsBesideOthers(family, TestGates.PinnedGgmlBackend);
+
+    /// <summary>Opt-in, on the real Qwen3.8 Flash Next (TS_TEST_QWEN4EXP_MODEL) on TS_TEST_QWEN4EXP_BACKEND (default
+    /// ggml_cuda): sequence a's decode rows alone and beside b, for prompt lengths around and past a 256-row window bucket.
+    /// Reports each pair's first differing row and its largest difference; holds every pair to the rows alone.</summary>
+    [ModelFact("TS_TEST_QWEN4EXP_MODEL")]
+    public void RealFlashNextRowsBesideOtherPositions()
+    {
+        BackendType backend = Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_BACKEND") == "cuda" ? BackendType.Cuda : BackendType.GgmlCuda;
+        using var env = new EnvScope();
+        env.Set("MAX_CONTEXT", "32768");
+        using ModelBase model = ModelBase.Create(Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_MODEL")!, backend);
+        var failures = new List<string>();
+        int pair = 0;
+        foreach ((int a, int b) in new[] { (9, 9), (9, 16), (256, 256), (256, 264), (264, 256), (100, 300), (300, 300) })
+        {
+            List<float[]> alone = RowsOfA(model, a, 0, "x" + pair);
+            List<float[]> beside = RowsOfA(model, a, b, "y" + pair);
+            pair++;
+            string verdict = "bit for bit";
+            for (int i = 0; i < Steps; i++)
+            {
+                if (alone[i].AsSpan().SequenceEqual(beside[i])) continue;
+                double worst = 0;
+                for (int v = 0; v < alone[i].Length; v++) worst = Math.Max(worst, Math.Abs(alone[i][v] - beside[i][v]));
+                verdict = $"row {i} differs (largest {worst:E2})";
+                failures.Add($"a {a} / b {b}: {verdict}");
+                break;
+            }
+            _output.WriteLine($"Flash Next on {backend}, a's prompt {a}, b's {b}: {verdict}");
+        }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+    }
 
     [CudaTheory]
     [InlineData("qwen4exp")]
