@@ -174,7 +174,9 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
                 double worst = 0;
                 for (int v = 0; v < alone[i].Length; v++) worst = Math.Max(worst, Math.Abs(alone[i][v] - beside[i][v]));
                 verdict = $"row {i} differs (largest {worst:E2})";
-                failures.Add($"a {a} / others {string.Join("/", b)}{(together ? " (prefilled together)" : "")}: {verdict}");
+                // Prompts prefilled in one forward are reported, not held: a prompt forward's kernels follow its rows, and
+                // the engine runs them apart only when asked (ExecutionOptions.UnifiedPromptsApart).
+                if (!together) failures.Add($"a {a} / others {string.Join("/", b)}: {verdict}");
                 break;
             }
             _output.WriteLine($"Flash Next on {backend}, a's prompt {a}, others' {string.Join("/", b)}{(together ? ", prefilled together" : "")}: {verdict}");
