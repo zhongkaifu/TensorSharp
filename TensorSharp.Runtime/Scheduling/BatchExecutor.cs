@@ -2141,7 +2141,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // prompt step took 58 ms (an RTX PRO 6000 slice). Every request's step is its own: the order changes none
                 // of their results, and the speculating requests' tokens are published with the step's results as before.
                 var speculatingIds = new HashSet<string>(speculating.ConvertAll(work => work.Sequence.RequestId), StringComparer.Ordinal);
-                ForwardUnifiedWork(model, prepared, speculatingIds, results);
+                ForwardUnifiedApart(model, prepared, speculatingIds, results);
                 foreach (var result in results)
                     if (result.IsPrefill && result.Error == null && result.Sequence != null) PromptFinished(result.Sequence);
                 TryRunBatchedSpeculativeSubset(speculating, results, ref handled);
@@ -2158,9 +2158,49 @@ namespace TensorSharp.Runtime.Scheduling
             }
             if (speculating != null)
                 TryRunBatchedSpeculativeSubset(speculating, results, ref handled);
-            ForwardUnifiedWork(model, prepared, handled, results);
+            ForwardUnifiedApart(model, prepared, handled, results);
             return results;
         }
+
+        /// <summary>Forwards of the prepared requests not in <paramref name="skip"/>: with
+        /// <see cref="ExecutionOptions.UnifiedSplitsMixedSteps"/>, prompt chunks and plain decode tokens in forwards of their
+        /// own, the prompts first (their first tokens published in between, as the speculating step publishes them), so a
+        /// decode row is computed as in a step without prompts; otherwise all in one forward.</summary>
+        private void ForwardUnifiedApart(IUnifiedBatchModel model, List<ScheduledSequenceWork> prepared, HashSet<string>? skip,
+            List<SequenceStepResult> results)
+        {
+            bool prompts = false, decodes = false;
+            foreach (var work in prepared)
+            {
+                if (skip != null && skip.Contains(work.Sequence.RequestId)) continue;
+                if (work.IsPrefill) prompts = true;
+                else decodes = true;
+            }
+            if (!(prompts && decodes && StepOptions.UnifiedSplitsMixedSteps))
+            {
+                ForwardUnifiedWork(model, prepared, skip, results);
+                return;
+            }
+            var withoutDecodes = new HashSet<string>(StringComparer.Ordinal);
+            var withoutPrompts = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var work in prepared)
+            {
+                string id = work.Sequence.RequestId;
+                bool skipped = skip != null && skip.Contains(id);
+                if (skipped || !work.IsPrefill) withoutDecodes.Add(id);
+                if (skipped || work.IsPrefill) withoutPrompts.Add(id);
+            }
+            int before = results.Count;
+            ForwardUnifiedWork(model, prepared, withoutDecodes, results);
+            if (PromptFinished != null)
+                for (int i = before; i < results.Count; i++)
+                    if (results[i].IsPrefill && results[i].Error == null && results[i].Sequence != null) PromptFinished(results[i].Sequence);
+            ForwardUnifiedWork(model, prepared, withoutPrompts, results);
+            MixedStepsSplitForTests++;
+        }
+
+        /// <summary>Unified steps whose prompt chunks and decode tokens ran as forwards of their own (tests).</summary>
+        internal long MixedStepsSplitForTests { get; private set; }
 
         /// <summary>
         /// Invoked on the engine's thread, inside a step, for each request whose prompt a unified step has just finished while

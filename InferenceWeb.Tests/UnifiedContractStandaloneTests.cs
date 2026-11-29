@@ -116,6 +116,62 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
         Assert.Empty(model.LiveSlots);
     }
 
+    /// <summary>A prompt admitted while another request decodes forwards apart from that request's decode token, the prompt
+    /// first: the decode row is computed in a forward of decode rows only, as in a step without prompts (a GPU kernel chosen
+    /// by the forward's row count then rounds it as it rounds every other decode step). With the option off
+    /// (TS_UNIFIED_MIXED_FORWARD=1) they share one forward, as before. Both serve every request exactly.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task APromptAdmittedBesideADecodeForwardsApartFromIt(bool split)
+    {
+        var model = new UnifiedOnlyOracle();
+        SchedulerConfig baseline = Configuration(prefixCache: false);
+        var cfg = new SchedulerConfig
+        {
+            BlockSize = baseline.BlockSize, NumBlocks = baseline.NumBlocks, MaxNumBatchedTokens = baseline.MaxNumBatchedTokens,
+            MaxNumRunningSequences = baseline.MaxNumRunningSequences, MaxPrefillChunkSize = baseline.MaxPrefillChunkSize,
+            SoloPrefillChunkSize = baseline.SoloPrefillChunkSize, EnablePrefixCaching = false, StopRepetition = false,
+            ExecutionOptions = ExecutionOptions.Default with { UnifiedSplitsMixedSteps = split },
+        };
+        using var engine = new InferenceEngine(model, cfg);
+        var decoding = Request("decoding", Tokens(20), maxNew: 24);
+        var newcomer = Request("newcomer", Tokens(30, 101), maxNew: 4);
+        var forwards = new List<string[]>();
+        InferenceRequestHandle? late = null;
+        // The newcomer is submitted from the decoding request's third forward (on the engine's thread): it is admitted at the
+        // next step, beside that request's decode token, and its 30-token prompt takes two 16-token chunks.
+        model.BeforeForward = ids =>
+        {
+            forwards.Add(ids.ToArray());
+            if (late == null && forwards.Count(f => f.Contains("decoding")) == 3)
+                late = engine.SubmitRequest(newcomer);
+        };
+        await Run(engine, decoding);
+        Assert.NotNull(late);
+        await late!.Completion.WaitAsync(TimeSpan.FromSeconds(20));
+        await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal(Expected(decoding.PromptTokens, 24), decoding.OutputTokens);
+        Assert.Equal(Expected(newcomer.PromptTokens, 4), newcomer.OutputTokens);
+        // The newcomer's prompt forwards: its first two (two chunks); the decoding request was still decoding then.
+        int[] prompt = forwards.Select((f, i) => (f, i)).Where(x => x.f.Contains("newcomer")).Take(2).Select(x => x.i).ToArray();
+        Assert.Equal(2, prompt.Length);
+        bool shared = prompt.Any(i => forwards[i].Contains("decoding"));
+        if (split)
+        {
+            Assert.False(shared, "a prompt chunk shared a forward with a decode token: " + string.Join(" | ", forwards.Select(f => string.Join(",", f))));
+            // The decode token of each of those steps ran in the forward right after the chunk's.
+            Assert.All(prompt, i => Assert.Equal(new[] { "decoding" }, forwards[i + 1]));
+            Assert.True(engine.ExecutorForTests.MixedStepsSplitForTests >= 2);
+        }
+        else
+        {
+            Assert.True(shared, "the steps never mixed: the test did not exercise a mixed step");
+            Assert.Equal(0, engine.ExecutorForTests.MixedStepsSplitForTests);
+        }
+        Assert.Empty(model.LiveSlots);
+    }
+
     [Fact]
     public async Task AFinishedRequestsStateIsReusedExactly()
     {

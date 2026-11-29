@@ -119,6 +119,17 @@ namespace TensorSharp.Runtime.Scheduling
         /// waits. Env: <c>TS_KV_HOLDER_POOL_MAX</c> (default 64).</summary>
         public int KvHolderPoolMax { get; init; } = 64;
 
+        /// <summary>A unified step (the shared runtime's) that carries prompt chunks beside plain decode tokens runs them as
+        /// two forwards, the prompts first: a decode row is then computed in a forward of decode rows only, as in a step
+        /// without prompts, so a request's tokens do not depend on when another request's prompt arrived. GPU kernels are
+        /// picked by a forward's row count (ggml_cuda's per-column MMVQ up to 8 columns and its tiled MMQ past them; the CUDA
+        /// executor's row-invariant decode kernels up to 32 rows): in one forward beside a 256-token prompt chunk, Qwen3.8
+        /// Flash Next's decode rows on ggml_cuda rounded apart from their decode-only steps, and one of four concurrent
+        /// greedy requests stopped at 55 tokens where it decoded 96 alone (ConcurrentDecodeBench, A40). The price is the
+        /// decode forward's own pass over the weights in a step that admits a prompt. Env: <c>TS_UNIFIED_MIXED_FORWARD</c>
+        /// (default 0); 1 runs both in one forward, as before.</summary>
+        public bool UnifiedSplitsMixedSteps { get; init; } = true;
+
         /// <summary>All defaults — the configuration used when no TS_* override
         /// is set. Handy for tests.</summary>
         public static ExecutionOptions Default { get; } = new();
@@ -135,6 +146,7 @@ namespace TensorSharp.Runtime.Scheduling
             KvInitialTokens = ReadNonNegativeInt("TS_KV_INITIAL_TOKENS", 0),
             KvGenerationReserveMax = ReadNonNegativeInt("TS_KV_GENERATION_RESERVE_MAX", 0),
             KvHolderPoolMax = ReadNonNegativeInt("TS_KV_HOLDER_POOL_MAX", 64),
+            UnifiedSplitsMixedSteps = !ReadFlag("TS_UNIFIED_MIXED_FORWARD", false),
         };
 
         /// <summary>One-line summary of the non-default overrides in effect
@@ -152,6 +164,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (KvInitialTokens != 0) parts.Add($"TS_KV_INITIAL_TOKENS={KvInitialTokens}");
             if (KvGenerationReserveMax != 0) parts.Add($"TS_KV_GENERATION_RESERVE_MAX={KvGenerationReserveMax}");
             if (KvHolderPoolMax != 64) parts.Add($"TS_KV_HOLDER_POOL_MAX={KvHolderPoolMax}");
+            if (!UnifiedSplitsMixedSteps) parts.Add("TS_UNIFIED_MIXED_FORWARD=1");
             return string.Join(", ", parts);
         }
 

@@ -11,6 +11,9 @@
 //   TS_CONC_REPEATS   timed/correctness runs per concurrency level (default 1)
 //   TS_NEW            decode tokens per request (default 96)
 //   TS_PREFILL        prompt tokens (default 48)
+//   TS_CONC_STAGGER   1: submit a run's requests to the running engine loop (the last may miss the first step);
+//                     default: they are admitted in one step
+//   TS_CONC_TRACE     1: each request's first/last token time, count and finish reason
 using System.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
@@ -78,7 +81,20 @@ async Task<(double perReq, double agg, List<List<int>> outs)> RunConc(int n, str
 {
     var wall = Stopwatch.StartNew();
     var tasks = new List<Task<(int,double,double,List<int>)>>();
-    for (int i=0;i<n;i++) tasks.Add(RunOne(i, Salt(i,n), wall));
+    // The N requests are admitted in one step ("at once"): the engine's loop waits at a closed compute gate while they are
+    // submitted. Submitted to a running loop, the last could miss the step that admitted the others: one run in six on an
+    // A40 (Qwen3.8 Flash Next, N=4) started r3 230 ms late, its window then stretched and its prompt shared a step with the
+    // others' decodes. TS_CONC_STAGGER=1 submits to the running loop as before.
+    ComputeGate gate = n > 1 && Environment.GetEnvironmentVariable("TS_CONC_STAGGER") != "1" ? new ComputeGate() : null;
+    if (gate != null) { gate.Close(); engine.ComputeGate = gate; }
+    try
+    {
+        for (int i=0;i<n;i++) tasks.Add(RunOne(i, Salt(i,n), wall));
+    }
+    finally
+    {
+        if (gate != null) { gate.Open(); engine.ComputeGate = null; }
+    }
     var res = await Task.WhenAll(tasks);
     wall.Stop();
     int total=0; double minFirst=double.MaxValue, maxLast=0; double perReqSum=0;
