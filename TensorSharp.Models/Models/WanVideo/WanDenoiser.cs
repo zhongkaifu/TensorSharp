@@ -368,16 +368,24 @@ namespace TensorSharp.Models.WanVideo
             }
             else
             {
-                // The trace binds arrays of its own on the tensor executors (a later prediction writes its values there); the
-                // GGML executor binds the caller's (it traces every prediction).
+                // On the tensor executors the trace binds device tensors of its own (a later prediction uploads its tokens and
+                // conditioning there; the rotary tables stay for the request) and arrays of its own for the timestep features;
+                // the GGML executor binds the caller's arrays (it traces every prediction).
                 bool keep = _tensorAllocator != null;
                 _live?.Dispose();
                 _live = null;
                 var s = new StepValues
                 {
-                    Tokens = keep ? (float[])tokens.Clone() : tokens, Context = keep ? (float[])context.Clone() : context,
-                    TSin = tsin, TSin0 = tsin0, Cos = rope.Cos, Sin = rope.Sin, Seq = seq, Seq0 = s0, Lora = lora,
+                    Tokens = tokens, Context = context, TSin = tsin, TSin0 = tsin0, Cos = rope.Cos, Sin = rope.Sin, Seq = seq, Seq0 = s0,
+                    Lora = lora,
                 };
+                if (keep)
+                {
+                    s.TokensT = Upload(tokens, seq, _w.InTok);
+                    s.ContextT = Upload(context, WanLayout.TextLen, WanLayout.TextDim);
+                    s.CosT = Upload(rope.Cos, seq, WanLayout.HeadDim);
+                    s.SinT = Upload(rope.Sin, seq, WanLayout.HeadDim);
+                }
                 // With a cached plan, the program's signature first (a hash-only trace that runs it); another geometry records the
                 // program and compiles it, the old plan's memory released first: one emission, not two.
                 GraphEmitter runner = null;
@@ -416,6 +424,7 @@ namespace TensorSharp.Models.WanVideo
                 finally
                 {
                     runner?.Dispose();
+                    if (keep && _live == null) LiveStep.DisposeTensors(s);
                 }
             }
             var v = new float[(long)_w.OutTok * seq];
@@ -489,16 +498,39 @@ namespace TensorSharp.Models.WanVideo
             public bool Matches(WanRope rope, int seq, int seq0, WanLoraSet.Bound lora) =>
                 ReferenceEquals(rope, _rope) && seq == _values.Seq && seq0 == _values.Seq0 && ReferenceEquals(lora, _values.Lora);
 
-            /// <summary>The prediction's tokens, conditioning and timestep features, into the arrays the trace binds.</summary>
+            /// <summary>The prediction's tokens and conditioning, uploaded into the device tensors the trace binds, and its timestep
+            /// features into the arrays it binds.</summary>
             public void Write(float[] tokens, float[] context, float[] tsin, float[] tsin0)
             {
-                Array.Copy(tokens, _values.Tokens, _values.Tokens.Length);
-                Array.Copy(context, _values.Context, _values.Context.Length);
+                _values.TokensT.SetElementsAsFloat(tokens);
+                _values.ContextT.SetElementsAsFloat(context);
                 Array.Copy(tsin, _values.TSin, _values.TSin.Length);
                 if (_values.TSin0 != null) Array.Copy(tsin0, _values.TSin0, _values.TSin0.Length);
             }
 
-            public void Dispose() => Emitter.Dispose();
+            public void Dispose()
+            {
+                Emitter.Dispose();
+                DisposeTensors(_values);
+            }
+
+            public static void DisposeTensors(StepValues values)
+            {
+                values.TokensT?.Dispose();
+                values.ContextT?.Dispose();
+                values.CosT?.Dispose();
+                values.SinT?.Dispose();
+                (values.TokensT, values.ContextT, values.CosT, values.SinT) = (null, null, null, null);
+            }
+        }
+
+        /// <summary>A device tensor [rows, cols] of the tensor executor holding <paramref name="values"/>.</summary>
+        private Tensor Upload(float[] values, long rows, long cols)
+        {
+            var t = new Tensor(_tensorAllocator, DType.Float32, rows, cols);
+            try { t.SetElementsAsFloat(values); }
+            catch { t.Dispose(); throw; }
+            return t;
         }
 
         /// <summary>Drop the device copy of the host bytes at <paramref name="data"/>: the GGML executor's by those bytes, a tensor

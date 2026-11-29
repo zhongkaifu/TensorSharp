@@ -28,6 +28,10 @@ namespace TensorSharp.Models.WanVideo
             public float[] Cos, Sin;  // [128, Seq]
             public int Seq, Seq0;
             public WanLoraSet.Bound Lora;
+            // On the tensor executors, the large inputs as device tensors the transformer owns (bound as they are, not copied
+            // through the session's host arrays every run): the tokens and conditioning written each prediction, the rotary
+            // tables once a request - as the retired direct DiT uploaded them. Null on GGML (it binds the host arrays).
+            public Tensor TokensT, ContextT, CosT, SinT;
         }
 
         /// <summary>The program of one prediction, in the executor's style.</summary>
@@ -326,12 +330,12 @@ namespace TensorSharp.Models.WanVideo
             WanLoraSet.Factors In(int block, WanLoraSet.Projection p) => lora?.Block(block, p);
 
             // ---- inputs
-            int xIn = e.InputF32(s.Tokens, w.InTok, seq);
-            int ctxIn = e.InputF32(s.Context, WanLayout.TextDim, cl);
+            int xIn = s.TokensT != null ? e.Input(s.TokensT, w.InTok, seq) : e.InputF32(s.Tokens, w.InTok, seq);
+            int ctxIn = s.ContextT != null ? e.Input(s.ContextT, WanLayout.TextDim, cl) : e.InputF32(s.Context, WanLayout.TextDim, cl);
             int tsinIn = e.InputF32(s.TSin, WanLayout.FreqDim, 1);
             int tsin0In = s0 > 0 ? e.InputF32(s.TSin0, WanLayout.FreqDim, 1) : -1;
-            int cosIn = e.InputF32(s.Cos, hd, seq);
-            int sinIn = e.InputF32(s.Sin, hd, seq);
+            int cosIn = s.CosT != null ? e.Input(s.CosT, hd, seq) : e.InputF32(s.Cos, hd, seq);
+            int sinIn = s.SinT != null ? e.Input(s.SinT, hd, seq) : e.InputF32(s.Sin, hd, seq);
             // The segments the modulation reads: one timestep, or the first frame's tokens at the second one, whose columns come
             // first in the modulation (columns 0-5 of a block's, 0-1 of the head's) and the rest's after them.
             GraphSegment[] segments = s0 > 0
