@@ -10,7 +10,8 @@
 // cases.json: [{ "name": "t2v", "prompt": "...", "width": 832, "height": 480, "frames": 33, "seed": 7, "steps": 4,
 //               "cfg": 0, "cfg2": 0, "shift": 0, "sampler": null, "image": null, "negativePrompt": null,
 //               "cfgCacheStride": 0 }]
-// LoRA plug-ins come from TS_LORAS (the environment channel every host uses).
+// LoRA plug-ins come from TS_LORAS (the environment channel every host uses). On CUDA each case also records the device
+// allocator's peak live bytes (peak_live_mib: allocated, not the pool's cached free blocks nvidia-smi also counts).
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -48,6 +49,10 @@ using ModelBase loaded = ModelBase.Create(model, backend);
 double factoryMs = clock.Elapsed.TotalMilliseconds;
 if (loaded is not IVideoGenerationModel video) throw new InvalidOperationException("Not a video model: " + loaded.GetType().Name);
 Console.WriteLine($"[ab] {label}: {loaded.GetType().FullName} on {backend}, factory {factoryMs:F0} ms");
+// The model's device allocator (ModelBase's own field, read by reflection so the probe builds against any tree): on CUDA its live
+// bytes (allocated, not the pool's cached free blocks, which nvidia-smi counts too) are sampled while each case runs.
+object allocator = typeof(ModelBase).GetField("_allocator", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.GetValue(loaded);
+var liveBytes = allocator?.GetType().GetProperty("LiveBytes");
 var report = new JsonObject
 {
     ["label"] = label, ["model"] = model, ["backend"] = backend.ToString(), ["factory_ms"] = factoryMs,
@@ -71,6 +76,21 @@ foreach (JsonNode? node in cases)
     };
     var events = new JsonArray();
     var phaseStart = new Dictionary<string, double>(StringComparer.Ordinal);
+    long peakLive = 0;
+    using var sampling = new CancellationTokenSource();
+    Thread sampler = null;
+    if (liveBytes != null)
+    {
+        sampler = new Thread(() =>
+        {
+            while (!sampling.IsCancellationRequested)
+            {
+                try { peakLive = Math.Max(peakLive, (long)liveBytes.GetValue(allocator)!); } catch { }
+                Thread.Sleep(10);
+            }
+        }) { IsBackground = true };
+        sampler.Start();
+    }
     var run = Stopwatch.StartNew();
     double firstStep = -1, lastStep = -1;
     p.OnStep = (step, total) =>
@@ -88,6 +108,8 @@ foreach (JsonNode? node in cases)
     };
     Console.WriteLine($"[ab] {label} {name} (repeat {repeat + 1}/{repeats})");
     var result = video.GenerateVideo(Str(c["prompt"]) ?? "", p);
+    sampling.Cancel();
+    sampler?.Join();
     double wall = run.Elapsed.TotalSeconds;
     using var sha = SHA256.Create();
     long values = 0;
@@ -114,7 +136,7 @@ foreach (JsonNode? node in cases)
         ["first_step_at_s"] = firstStep, ["last_step_at_s"] = lastStep, ["decode_at_s"] = Phase("vae-decode"),
         ["denoise_s"] = lastStep >= 0 && firstStep >= 0 ? lastStep - Math.Max(Phase("image-encode"), Phase("text-encode")) : -1,
         ["decode_s"] = Phase("vae-decode") >= 0 ? wall - Phase("vae-decode") : -1,
-        ["raw"] = dump ? rawPath : null, ["events"] = events,
+        ["raw"] = dump ? rawPath : null, ["peak_live_mib"] = liveBytes != null ? peakLive >> 20 : null, ["events"] = events,
     };
     report["runs"]!.AsArray().Add(entry);
     Save();

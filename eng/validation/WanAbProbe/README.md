@@ -6,7 +6,9 @@ the retired bespoke Wan pipeline with the diffusion runtime, and it works for an
 
 - `run --model <dit.gguf> --backend <backend> --cases <cases.json> --output <dir> [--label <name>] [--repeats N] [--only a,b] [--dump 1]`
   generates every case and writes `<label>.json`: per case the decoded frames' SHA-256 over their F32 bits
-  (frame-major), the phase start times, the denoise and decode seconds, and the wall time. `--dump 1` also writes
+  (frame-major), the phase start times, the denoise and decode seconds, the wall time and, on CUDA, the device
+  allocator's peak live bytes (`peak_live_mib`: allocated memory, without the pool's cached free blocks that
+  nvidia-smi also counts). `--dump 1` also writes
   each clip's F32 RGB frames (`<label>.<case>.r<repeat>.f32`).
 - `compare --a <x.f32> --b <y.f32>` prints the PSNR over [0, 1]-clamped values, the count of differing values and the
   largest absolute difference.
