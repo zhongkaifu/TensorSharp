@@ -25,6 +25,7 @@ namespace TensorSharp.Models.MiniMaxH3
     internal sealed class MiniMaxH3Conditioner : IConditioner
     {
         private readonly string _path;
+        private readonly string _tokenizer;
         private readonly BackendType _backend;
         private readonly IAllocator _allocator;
         private readonly object _gate = new();
@@ -32,9 +33,12 @@ namespace TensorSharp.Models.MiniMaxH3
         private MiniMaxH3TextEncoderConfig _config;
         private bool _disposed;
 
-        public MiniMaxH3Conditioner(string path, BackendType backend, IAllocator allocator)
+        /// <param name="tokenizer">The tokenizer folder the model's load options name (<see cref="DiffusionLoadOptions.VideoTokenizer"/>),
+        /// or null: beside the encoder GGUF.</param>
+        public MiniMaxH3Conditioner(string path, BackendType backend, IAllocator allocator, string tokenizer = null)
         {
             _path = path ?? throw new ArgumentNullException(nameof(path));
+            _tokenizer = tokenizer;
             _backend = backend;
             _allocator = allocator;
         }
@@ -58,7 +62,7 @@ namespace TensorSharp.Models.MiniMaxH3
                         return _encoder;
                     }
                     var clock = System.Diagnostics.Stopwatch.StartNew();
-                    _encoder = new MiniMaxH3TextEncoder(_path, null, _backend, _allocator);
+                    _encoder = new MiniMaxH3TextEncoder(_path, null, _backend, _allocator, _tokenizer);
                     LastOpenSeconds = clock.Elapsed.TotalSeconds;
                     return _encoder;
                 }

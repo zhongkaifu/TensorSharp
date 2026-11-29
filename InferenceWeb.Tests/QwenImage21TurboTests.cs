@@ -212,6 +212,8 @@ public sealed class QwenImage21TurboTests : IDisposable
         // What the constructor's field initializers and family would have set, so SetLoras and Run reach their own checks
         // (and a server's picture job can take the model's compute lock, as it does a loaded model's).
         Set(typeof(ModelBase), model, $"<{nameof(ModelBase.GpuComputeLock)}>k__BackingField", new object());
+        // The load options a constructor takes from the environment (its snapshot: edit noise, memory check).
+        Set(typeof(ModelBase), model, $"<{nameof(ModelBase.DiffusionOptions)}>k__BackingField", DiffusionLoadOptions.FromEnvironment());
         Set(typeof(QwenImage21DiffusionModel), model, "_generationLock", new object());
         Set(typeof(QwenImage21DiffusionModel), model, "_adapters", AdapterSet.Empty);
         var family = new QwenImage21Family(backend, variant);

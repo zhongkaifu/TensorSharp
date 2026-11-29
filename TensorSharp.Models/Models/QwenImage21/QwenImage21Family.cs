@@ -133,7 +133,7 @@ namespace TensorSharp.Models.QwenImage21
 
         public INoiseSource Noise(long seed) => new QwenImage21Noise(seed, 0);
 
-        /// <summary>Whether an edit's noise follows its pictures (<see cref="QwenImage21Noise.EditNoiseVariable"/>), read when the
+        /// <summary>Whether an edit's noise follows its pictures (<see cref="DiffusionLoadOptions.EditNoise"/>), checked when the
         /// model takes a request so a misspelled setting fails before any work.</summary>
         internal bool FollowReferences { get; set; } = true;
 
@@ -151,12 +151,16 @@ namespace TensorSharp.Models.QwenImage21
         /// <summary>The stream the last request drew from (0: text to image or seed noise), for its log line.</summary>
         internal ulong LastStream { get; private set; }
 
+        /// <summary>The size a request that names neither a size nor an area samples at (the operator's default, from the
+        /// model's load options), or null for the automatic size.</summary>
+        public (int Width, int Height)? DefaultSize { get; init; }
+
         public DiffusionCanvas ResolveCanvas(DiffusionRequest request, EditMask mask)
         {
             ArgumentNullException.ThrowIfNull(request);
             RgbImage first = request.References is { Count: > 0 } ? request.References[0].Image : null;
             if (mask != null && first == null) throw new ArgumentException("A mask requires a first reference image to edit.");
-            return QwenImage21Canvas.Resolve(request, first, mask, _backend);
+            return QwenImage21Canvas.Resolve(request, first, mask, _backend, DefaultSize);
         }
 
         public DiffusionLayout Pack(ConditioningSet text, IReadOnlyList<LatentRef> references, LatentShape target, StepState step)

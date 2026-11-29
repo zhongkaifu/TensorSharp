@@ -104,10 +104,15 @@ namespace TensorSharp.Models.MiniMaxH3Image
         /// encoder's, the VAE's and a one-device denoiser's); null on the GGML backends, whose executors bind host pointers.</summary>
         internal IAllocator DeviceAllocator { get; init; }
 
+        /// <summary>The text encoder's tokenizer folder from the model's load options (<see cref="DiffusionLoadOptions.VideoTokenizer"/>),
+        /// or null: beside the encoder GGUF.</summary>
+        internal string Tokenizer { get; init; }
+
         public IConditioner CreateConditioner(DiffusionLoad load)
         {
             ArgumentNullException.ThrowIfNull(load);
-            return Conditioner = new MiniMaxH3ImageConditioner(load.File(DiffusionLoad.TextEncoder), load.Backend, DeviceAllocator);
+            return Conditioner = new MiniMaxH3ImageConditioner(load.File(DiffusionLoad.TextEncoder), load.Backend, DeviceAllocator,
+                Tokenizer);
         }
 
         /// <summary>The denoiser on one device, split over the load's <see cref="DiffusionLoad.DenoiserDevices"/> as whole-block

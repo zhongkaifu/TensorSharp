@@ -242,10 +242,20 @@ public sealed class DiffusionCatalogTests
         // to catch the rename this file exists to prevent, and the alternative — making
         // the resolvers public on a shared assembly so a phone test can call them — is
         // a worse trade.
+        // The variables are the load options' (DiffusionLoadOptions), which the model takes its companions from.
+        string options = ReadSource("TensorSharp.Models/DiffusionLoadOptions.cs");
+        foreach (string literal in new[]
+                 {
+                     "QwenImageVaeVariable = \"TS_QWEN_IMAGE_VAE\"", "QwenImageTextEncoderVariable = \"TS_QWEN_IMAGE_TE\"",
+                     "QwenImageMmprojVariable = \"TS_QWEN_IMAGE_MMPROJ\"",
+                     "QwenImageVae = Read(QwenImageVaeVariable)", "QwenImageTextEncoder = Read(QwenImageTextEncoderVariable)",
+                     "QwenImageMmproj = Read(QwenImageMmprojVariable)",
+                 })
+            Assert.Contains(literal, options, StringComparison.Ordinal);
         string model = ReadSource("TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs");
         foreach (string literal in new[]
                  {
-                     "\"TS_QWEN_IMAGE_VAE\"", "\"TS_QWEN_IMAGE_TE\"", "\"TS_QWEN_IMAGE_MMPROJ\"",
+                     "options.QwenImageVae", "options.QwenImageTextEncoder", "options.QwenImageMmproj",
                      "n.Contains(\"qwen_image_2.1_vae\") && n.EndsWith(\".safetensors\")",
                      "(n.Contains(\"qwen3vl-8b\") || n.Contains(\"qwen3-vl-8b\")) && !n.Contains(\"mmproj\") && n.EndsWith(\".gguf\")",
                      "n.Contains(\"mmproj\") && (n.Contains(\"qwen3vl-8b\") || n.Contains(\"qwen3-vl-8b\")) && n.EndsWith(\".gguf\")",

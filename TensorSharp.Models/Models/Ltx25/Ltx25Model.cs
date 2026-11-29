@@ -67,9 +67,13 @@ public sealed class Ltx25Model : ModelBase, IVideoGenerationModel
     /// upscaler run on the first. A degree the 32 heads or the checkpoint's quant blocks do not divide is refused at load.</param>
     /// <param name="tpGroup">A tensor-parallel group the caller made (its first device is the model's); null makes one of
     /// <paramref name="tpDegree"/> CUDA devices.</param>
-    public Ltx25Model(string checkpoint, BackendType backend, int layerSplitDegree = 1, int tpDegree = 1, ITensorParallelGroup tpGroup = null)
+    /// <param name="options">The companions and Ingredients adapter the host resolved (the model's snapshot,
+    /// <see cref="ModelBase.DiffusionOptions"/>); null reads the environment once, now.</param>
+    public Ltx25Model(string checkpoint, BackendType backend, int layerSplitDegree = 1, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
+        DiffusionLoadOptions options = null)
         : base(checkpoint, DirectBackend(backend), tpDegree, tpGroup, layerSplitDegree: layerSplitDegree)
     {
+        DiffusionOptions = options ??= DiffusionLoadOptions.FromEnvironment();
         try
         {
             var geometry = Ltx25Config.FromGguf(_gguf);
@@ -99,11 +103,15 @@ public sealed class Ltx25Model : ModelBase, IVideoGenerationModel
                     "distilled/ltx-2.5-22b-distilled-UD-Q4_K_XL.gguf from unsloth/LTX-2.5-GGUF.");
             CheckpointPath = Path.GetFullPath(checkpoint);
             string directory = Path.GetDirectoryName(CheckpointPath);
-            TextEncoderPath = Companion(directory, "TS_VIDEO_TEXT_ENCODER", "text_encoders", "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors");
-            VideoVaePath = Companion(directory, "TS_VIDEO_VAE", "vae", "ltx-2.5-video-vae-conv-bf16.safetensors");
-            AudioVaePath = Companion(directory, "TS_VIDEO_AUDIO_VAE", "vae", "ltx-2.5-audio-vae-bf16.safetensors");
-            LatentUpscalerPath = Companion(directory, "TS_VIDEO_UPSCALER", "latent_upscale_models", LatentUpscalerFileName);
-            DiffusionVaePath = ResolveDiffusionVae(VideoVaePath, _allocator is CudaAllocator);
+            TextEncoderPath = Companion(directory, DiffusionLoadOptions.VideoTextEncoderVariable, options.VideoTextEncoder,
+                "text_encoders", "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors");
+            VideoVaePath = Companion(directory, DiffusionLoadOptions.VideoVaeVariable, options.VideoVae,
+                "vae", "ltx-2.5-video-vae-conv-bf16.safetensors");
+            AudioVaePath = Companion(directory, DiffusionLoadOptions.VideoAudioVaeVariable, options.VideoAudioVae,
+                "vae", "ltx-2.5-audio-vae-bf16.safetensors");
+            LatentUpscalerPath = Companion(directory, DiffusionLoadOptions.VideoUpscalerVariable, options.VideoUpscaler,
+                "latent_upscale_models", LatentUpscalerFileName);
+            DiffusionVaePath = ResolveDiffusionVae(VideoVaePath, options.VideoDiffusionVae, _allocator is CudaAllocator);
             Console.WriteLine($"  [ltx25] video decoder: {(UsesDiffusionDecoder ? "diffusion" : "convolutional")} " +
                 $"({Path.GetFileName(DiffusionVaePath ?? VideoVaePath)})");
             if (_denoiserDevices != null)
@@ -112,7 +120,7 @@ public sealed class Ltx25Model : ModelBase, IVideoGenerationModel
             if (IsTensorParallel)
                 Console.WriteLine($"  placement    = denoiser blocks sharded over {TpDegree} GPUs ({geometry.VideoHeads / TpDegree} heads " +
                     $"of every attention and 1/{TpDegree} of every feed-forward a GPU; the text encoder, VAEs and upscaler on the first)");
-            string configuredReference = Environment.GetEnvironmentVariable("TS_LTX25_INGREDIENTS_LORA");
+            string configuredReference = options.Ltx25IngredientsLora;
             string reference = null;
             if (!string.IsNullOrWhiteSpace(configuredReference))
             {
@@ -154,19 +162,18 @@ public sealed class Ltx25Model : ModelBase, IVideoGenerationModel
                && name.IndexOf("distill", StringComparison.OrdinalIgnoreCase) < 0;
     }
 
-    /// <summary>The diffusion VAE when explicitly selected: TS_VIDEO_DIFFUSION_VAE, or
-    /// the video VAE itself when that is the diffusion checkpoint. It is never picked up
-    /// beside the denoiser: it renders cleaner but softer frames than the convolutional
-    /// default, so it is a choice, not an upgrade. CUDA has no neighborhood-attention
-    /// kernel and refuses it.</summary>
-    private static string ResolveDiffusionVae(string videoVae, bool cuda)
+    /// <summary>The diffusion VAE when explicitly selected: <paramref name="configured"/> (the load's
+    /// --video-diffusion-vae or TS_VIDEO_DIFFUSION_VAE), or the video VAE itself when that is the diffusion
+    /// checkpoint. It is never picked up beside the denoiser: it renders cleaner but softer frames than the
+    /// convolutional default, so it is a choice, not an upgrade. CUDA has no neighborhood-attention kernel and
+    /// refuses it.</summary>
+    private static string ResolveDiffusionVae(string videoVae, string configured, bool cuda)
     {
         bool IsDiffusion(string path)
         {
             using var file = new SafetensorsFile(path);
             return Ltx25DiffusionVaeConfig.IsDiffusionVae(file.Metadata);
         }
-        string configured = Environment.GetEnvironmentVariable("TS_VIDEO_DIFFUSION_VAE");
         string path;
         if (IsDiffusion(videoVae)) path = videoVae;
         else if (string.IsNullOrWhiteSpace(configured)) return null;
@@ -192,9 +199,11 @@ public sealed class Ltx25Model : ModelBase, IVideoGenerationModel
         _ => throw new NotSupportedException("LTX 2.5 supports CUDA, MLX and CPU execution; Vulkan is not implemented."),
     };
 
-    private static string Companion(string directory, string variable, string subdirectory, string filename)
+    /// <summary>The companion <paramref name="configured"/> names (refused when it does not exist; the message names its
+    /// <paramref name="variable"/>), else <paramref name="filename"/> in <paramref name="subdirectory"/> beside the checkpoint
+    /// or beside it directly.</summary>
+    private static string Companion(string directory, string variable, string configured, string subdirectory, string filename)
     {
-        string configured = Environment.GetEnvironmentVariable(variable);
         if (!string.IsNullOrWhiteSpace(configured))
         {
             if (File.Exists(configured)) return Path.GetFullPath(configured);
@@ -436,10 +445,11 @@ public sealed class Ltx25Model : ModelBase, IVideoGenerationModel
         finally { Monitor.Exit(_generationLock); }
     }
 
-    /// <summary>Attach a configured or conventional sibling adapter when it has appeared after model load.</summary>
+    /// <summary>Attach the adapter the load's options name (<see cref="DiffusionLoadOptions.Ltx25IngredientsLora"/>), or the
+    /// conventional sibling, when it has appeared after model load.</summary>
     public bool TryLoadIngredientsAdapterIfPresent()
     {
-        string configured = Environment.GetEnvironmentVariable("TS_LTX25_INGREDIENTS_LORA");
+        string configured = DiffusionOptions?.Ltx25IngredientsLora;
         string path = !string.IsNullOrWhiteSpace(configured)
             ? configured
             : Path.Combine(Path.GetDirectoryName(CheckpointPath)!, "loras", IngredientsFileName);

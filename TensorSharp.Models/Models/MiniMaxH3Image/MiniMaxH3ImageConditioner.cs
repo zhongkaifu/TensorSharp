@@ -38,6 +38,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
     public sealed class MiniMaxH3ImageConditioner : IConditioner
     {
         private readonly string _path;
+        private readonly string _tokenizer;       // the model's tokenizer folder (DiffusionLoadOptions.VideoTokenizer), or null
         private readonly IAllocator _allocator;   // direct CUDA's device; null on GGML
         private MiniMaxH3TextEncoder _encoder;     // on direct CUDA opened on first use since the last release
         private MiniMaxH3TextEncoderConfig _config;
@@ -47,7 +48,9 @@ namespace TensorSharp.Models.MiniMaxH3Image
         /// <param name="path">The encoder GGUF (unsloth/MiniMax-H3-GGUF qwen3vl_32b_minimax_h3-*.gguf) with vocab.json,
         /// merges.txt and tokenizer_config.json beside it.</param>
         /// <param name="allocator">The device on <see cref="BackendType.Cuda"/> (a <see cref="TensorSharp.Cuda.CudaAllocator"/>).</param>
-        public MiniMaxH3ImageConditioner(string path, BackendType backend, IAllocator allocator = null)
+        /// <param name="tokenizer">The tokenizer folder the model's load options name (<see cref="DiffusionLoadOptions.VideoTokenizer"/>),
+        /// or null: beside the encoder GGUF.</param>
+        public MiniMaxH3ImageConditioner(string path, BackendType backend, IAllocator allocator = null, string tokenizer = null)
         {
             ArgumentNullException.ThrowIfNull(path);
             if (backend is not (BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlCpu or BackendType.Cuda))
@@ -56,10 +59,11 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 throw new ArgumentException("MiniMax-H3-Image's text encoder on --backend cuda runs on a CUDA device's allocator.", nameof(allocator));
             Backend = backend;
             _path = path;
+            _tokenizer = tokenizer;
             _allocator = backend == BackendType.Cuda ? allocator : null;
             if (_allocator == null)
             {
-                _encoder = new MiniMaxH3TextEncoder(path, null, backend, null);
+                _encoder = new MiniMaxH3TextEncoder(path, null, backend, null, tokenizer);
                 _config = _encoder.Config;
             }
             else
@@ -75,7 +79,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
         private bool Direct => _allocator != null;
 
         /// <summary>The encoder, opened on direct CUDA at its first use since the last release.</summary>
-        private MiniMaxH3TextEncoder Encoder => _encoder ??= new MiniMaxH3TextEncoder(_path, null, Backend, _allocator);
+        private MiniMaxH3TextEncoder Encoder => _encoder ??= new MiniMaxH3TextEncoder(_path, null, Backend, _allocator, _tokenizer);
 
         /// <summary>The hidden width of a conditioning row.</summary>
         public int Width => _config.Hidden;

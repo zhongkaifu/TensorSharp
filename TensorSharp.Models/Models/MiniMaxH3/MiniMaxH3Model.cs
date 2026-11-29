@@ -8,9 +8,9 @@
 // MiniMax-H3: joint video + 32 kHz stereo audio generation.
 //
 // Loaded from the denoiser GGUF; the Qwen3-VL text encoder, video VAE and audio VAE
-// are resolved beside it or through TS_VIDEO_TEXT_ENCODER / TS_VIDEO_VAE /
-// TS_VIDEO_AUDIO_VAE. Not an autoregressive text model — generation goes through
-// GenerateVideo().
+// are resolved beside it or named by the load's DiffusionLoadOptions (--video-text-encoder /
+// --video-vae / --audio-vae, or TS_VIDEO_TEXT_ENCODER / TS_VIDEO_VAE / TS_VIDEO_AUDIO_VAE).
+// Not an autoregressive text model — generation goes through GenerateVideo().
 //
 // Note the checkpoints carry NO GGUF metadata, so this model is identified by the
 // joint presence of video_patch_proj and audio_patch_proj rather than by an
@@ -104,10 +104,13 @@ namespace TensorSharp.Models.MiniMaxH3
         /// FFN columns of every block, the text encoder, vision tower and both VAEs run on the first. A degree the checkpoint's
         /// heads, FFN width or quant blocks do not divide is refused here, before anything is loaded.</param>
         /// <param name="tpGroup">The group the loader made for the degree, or null (ModelBase makes the direct CUDA backend's).</param>
+        /// <param name="options">The companions, tokenizer and LoRA plug-ins the host resolved (the model's snapshot,
+        /// <see cref="ModelBase.DiffusionOptions"/>); null reads the environment once, now.</param>
         public MiniMaxH3Model(string ggufPath, BackendType backend, int layerSplitDegree = 1, int tpDegree = 1,
-            ITensorParallelGroup tpGroup = null)
+            ITensorParallelGroup tpGroup = null, DiffusionLoadOptions options = null)
             : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree: layerSplitDegree)
         {
+            DiffusionOptions = options ??= DiffusionLoadOptions.FromEnvironment();
             _ditPath = ggufPath;
             string dir = Path.GetDirectoryName(Path.GetFullPath(ggufPath));
 
@@ -150,13 +153,13 @@ namespace TensorSharp.Models.MiniMaxH3
             _referenceDitPath = Partition == MiniMaxH3Partition.Reference ? ggufPath : alternatePath;
             Config = new ModelConfig { Architecture = ArchitectureId, VocabSize = 0 };
 
-            _tePath = ResolveCompanion("TS_VIDEO_TEXT_ENCODER", dir,
+            _tePath = ResolveCompanion(options.VideoTextEncoder, dir,
                 new[] { "qwen3vl_32b_minimax_h3-Q4_K_M.gguf" },
                 n => n.Contains("qwen3vl") && n.EndsWith(".gguf"));
-            _vaePath = ResolveCompanion("TS_VIDEO_VAE", dir,
+            _vaePath = ResolveCompanion(options.VideoVae, dir,
                 new[] { "minimax_h3_video_vae_fp16.safetensors" },
                 n => n.Contains("video_vae") && n.EndsWith(".safetensors"));
-            _audioVaePath = ResolveCompanion("TS_VIDEO_AUDIO_VAE", dir,
+            _audioVaePath = ResolveCompanion(options.VideoAudioVae, dir,
                 new[] { "minimax_h3_audio_vae_fp32.safetensors" },
                 n => n.Contains("audio_vae") && n.EndsWith(".safetensors"));
 
@@ -186,7 +189,7 @@ namespace TensorSharp.Models.MiniMaxH3
                                   $"heads and {DitConfig.FfnHiddenSize / TpDegree} FFN columns each; the text encoder, vision tower " +
                                   "and VAEs on the first)");
 
-            // LoRA plug-ins from the host (--lora / TS_LORAS). They are loaded and checked
+            // LoRA plug-ins from the host (--lora / TS_LORAS, in the load's options). They are loaded and checked
             // against the transformer now, so a bad adapter or a contradicted recipe fails
             // before any request, and their configuration mistakes are refusals (one line,
             // exit 2), not crashes. TS_LORAS can also carry another family's plug-ins (a
@@ -194,8 +197,7 @@ namespace TensorSharp.Models.MiniMaxH3
             // and this model applies only the ones it accepts.
             try
             {
-                var specs = LoraCliFlags.FromJson(Environment.GetEnvironmentVariable(LoraCliFlags.EnvironmentVariable))
-                    .Where(AcceptsLora).ToList();
+                var specs = options.ReadLoras().Where(AcceptsLora).ToList();
                 if (specs.Count > 0) SetLoras(specs);
             }
             catch (Exception e) when (e is ArgumentException or InvalidDataException or JsonException or FormatException or
@@ -209,6 +211,9 @@ namespace TensorSharp.Models.MiniMaxH3
                 Dispose();
                 throw;
             }
+            // The products choice is the process's (the native library latches it at its first product): claimed once the load
+            // stands, a conflict reported.
+            DiffusionProductsClaim.ForLoad(backend, "MiniMax-H3");
         }
 
         private static string ResolveAlternateDenoiser(string primaryPath, MiniMaxH3Partition primaryPartition)
@@ -370,11 +375,13 @@ namespace TensorSharp.Models.MiniMaxH3
         public static bool LooksLikeMiniMaxH3(GgufFile gguf) =>
             gguf != null && MiniMaxH3Config.IsMiniMaxH3(gguf.Tensors);
 
-        internal static string ResolveCompanion(string envVar, string dir,
+        /// <summary>The companion <paramref name="configured"/> names when that file exists (the load's options), else the
+        /// first <paramref name="preferred"/> name beside the denoiser or in its parent, else the shortest path there that
+        /// <paramref name="match"/> accepts; null when there is none.</summary>
+        internal static string ResolveCompanion(string configured, string dir,
                                                string[] preferred, Func<string, bool> match)
         {
-            string env = Environment.GetEnvironmentVariable(envVar);
-            if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
+            if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured)) return configured;
             string parent = Path.GetDirectoryName(dir);
             foreach (var d in new[] { dir, parent })
             {
@@ -469,6 +476,8 @@ namespace TensorSharp.Models.MiniMaxH3
                 or BackendType.GgmlMetal or BackendType.GgmlVulkan);
 
         internal string AudioVaePath => _audioVaePath;
+        internal string TextEncoderPath => _tePath;
+        internal string VaePath => _vaePath;
 
         /// <summary>Generate a clip with guidance 1.0. Base MiniMax-H3 defaults to
         /// 20 steps; reduced-step runs need their own quality validation. With a LoRA

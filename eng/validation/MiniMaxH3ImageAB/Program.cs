@@ -315,7 +315,8 @@ if (Value("--parity-dump") is { } dumpDir)
 if (dumpCond != null)
 {
     Directory.CreateDirectory(dumpCond);
-    using var encoder = new MiniMaxH3ImageConditioner(te, backend);
+    using var encoder = new MiniMaxH3ImageConditioner(te, backend,
+        tokenizer: Environment.GetEnvironmentVariable(TensorSharp.Models.DiffusionLoadOptions.VideoTokenizerVariable));
     foreach (string id in jobs)
     {
         JsonNode p = prompts.FirstOrDefault(x => (string?)x!["id"] == id) ?? throw new ArgumentException($"no prompt '{id}'");

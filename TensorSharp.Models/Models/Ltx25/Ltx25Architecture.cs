@@ -12,7 +12,8 @@ internal static class Ltx25Architecture
         Id = Ltx25Model.ArchitectureId,
         DisplayName = "LTX 2.5 Distilled",
         Aliases = new[] { Ltx25Model.ArchitectureId, "ltx", "ltxv", "ltx2", "ltx-2", "ltx_2_5" },
-        Factory = context => new Ltx25Model(context.GgufPath, context.Backend, context.LayerSplitDegree, context.TpDegree, context.TpGroup),
+        Factory = context => new Ltx25Model(context.GgufPath, context.Backend, context.LayerSplitDegree, context.TpDegree, context.TpGroup,
+            context.Diffusion),
         ApplyNativeTunables = ConfigurePrecision,
         DetectFromTensors = file => file.Tensors.ContainsKey("patchify_proj.weight") &&
             file.Tensors.ContainsKey("audio_patchify_proj.weight") &&

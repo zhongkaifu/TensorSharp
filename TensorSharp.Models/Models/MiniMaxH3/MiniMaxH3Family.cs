@@ -81,7 +81,8 @@ namespace TensorSharp.Models.MiniMaxH3
         // ---- components
 
         public IConditioner CreateConditioner(DiffusionLoad load) =>
-            new MiniMaxH3Conditioner(load.File(DiffusionLoad.TextEncoder), load.Backend, _model.DirectAllocator);
+            new MiniMaxH3Conditioner(load.File(DiffusionLoad.TextEncoder), load.Backend, _model.DirectAllocator,
+                _model.DiffusionOptions?.VideoTokenizer);
 
         /// <summary>The denoiser of <paramref name="file"/>: on one device, over the load's devices as whole-block stages
         /// (<see cref="DiffusionLoad.DenoiserDevices"/>, <c>--layer-split N</c>), the first of which is the model's own, or

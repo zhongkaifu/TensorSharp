@@ -19,6 +19,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using System.Threading;
 using TensorSharp.GGML;
 
 namespace TensorSharp.Models.QwenImage
@@ -42,13 +43,52 @@ namespace TensorSharp.Models.QwenImage
 
     internal static unsafe partial class VaeReferenceMath
     {
-        // Set by QwenImage21Vae on a GGML backend: the conv stack runs on the device via
-        // TSGgml_Conv2dF32 instead of the pure-C# loops. Every device conv is F32 end to
-        // end: the Qwen-Image-2.1 VAE reaches finite activations above 65504 before its
-        // final norm. Where QwenImage21Vae enables it, the fused whole-VAE graph
-        // (TSGgml_QwenVaeRun) runs the entire encode/decode as one device-resident ggml
-        // graph instead, falling back to the per-conv path when the backend can't run it.
-        internal static bool UseGpuConv = true;
+        // On a GGML backend the conv stack runs on the device via TSGgml_Conv2dF32 instead of
+        // the pure-C# loops. Every device conv is F32 end to end: the Qwen-Image-2.1 VAE reaches
+        // finite activations above 65504 before its final norm. Where it is enabled, the fused
+        // whole-VAE graph (TSGgml_QwenVaeRun) runs the entire encode/decode as one
+        // device-resident ggml graph instead, falling back to the per-conv path when the
+        // backend can't run it.
+        //
+        // Both switches belong to the VAE that runs (D04: model-instance scope, not process
+        // scope): a QwenImage21Vae takes them from its backend and applies them for the length
+        // of each encode or decode (Use), so a model on the pure-C# cpu backend and one on a
+        // GGML backend in one process no longer overwrite each other's choice. Outside such a
+        // call (the oracle tests, the benchmarks) the process defaults below apply.
+        internal readonly record struct Switches(bool GpuConv, bool FusedGraph);
+
+        private static readonly AsyncLocal<Switches?> s_running = new();
+        private static bool s_defaultGpuConv = true;
+        private static bool s_defaultFusedGraph21;
+
+        /// <summary>Applies <paramref name="switches"/> to this call (and the work it starts) until the scope is disposed.</summary>
+        internal static SwitchScope Use(Switches switches)
+        {
+            Switches? previous = s_running.Value;
+            s_running.Value = switches;
+            return new SwitchScope(previous);
+        }
+
+        internal readonly struct SwitchScope : IDisposable
+        {
+            private readonly Switches? _previous;
+            internal SwitchScope(Switches? previous) => _previous = previous;
+            public void Dispose() => s_running.Value = _previous;
+        }
+
+        /// <summary>Device convolutions: the running VAE's switch, else the process default (true).</summary>
+        internal static bool UseGpuConv
+        {
+            get => s_running.Value is { } running ? running.GpuConv : s_defaultGpuConv;
+            set => s_defaultGpuConv = value;
+        }
+
+        /// <summary>The fused whole-VAE graph: the running VAE's switch, else the process default (false).</summary>
+        internal static bool UseFusedGraph21
+        {
+            get => s_running.Value is { } running ? running.FusedGraph : s_defaultFusedGraph21;
+            set => s_defaultFusedGraph21 = value;
+        }
 
         // ---- primitive ops ----------------------------------------------------
 

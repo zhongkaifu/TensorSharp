@@ -32,6 +32,11 @@ namespace TensorSharp.Graph
     /// (tsg_cuda_q4k_gemm.cu); the flag wins over an inherited value. It replaces <c>TS_H3_INT8_MATMUL</c> (<c>1</c> is
     /// <c>int8</c>, <c>all</c> is <c>int8-all</c>), which is refused by name (RemovedCliFlags). The int8 routes are CUDA's
     /// only: elsewhere the products run as stored, as the earlier variable's did, and the hosts say so once.
+    /// <para>It is a process-scope setting (D04, <see cref="ProcessSettings"/>): the native library reads the variable once,
+    /// at its first wide product, and keeps that value for the process. A host that publishes its flag claims it
+    /// (<see cref="Claim"/>), and every diffusion load on ggml_cuda claims the value the native library will run
+    /// (<see cref="NativeChoice"/>), so a later load that finds another value is told who took the first one instead of
+    /// silently running it.</para>
     /// </summary>
     public static class DiffusionProductsConfig
     {
@@ -82,6 +87,30 @@ namespace TensorSharp.Graph
                 throw new ArgumentException(InvalidValueMessage(EnvironmentVariable, value));
             return path;
         }
+
+        /// <summary>The <see cref="ProcessSettings"/> name of the choice (the variable the native library latches).</summary>
+        public const string ProcessSetting = EnvironmentVariable;
+
+        /// <summary>The products the native library runs for <paramref name="value"/> (the variable as its C runtime sees it):
+        /// <c>int8</c> and <c>int8-all</c> spelled exactly, in any letter case; anything else (unset included) is bf16.</summary>
+        public static DiffusionProductsPath NativeChoice(string value)
+        {
+            if (string.Equals(value, Values[(int)DiffusionProductsPath.Int8], StringComparison.OrdinalIgnoreCase))
+                return DiffusionProductsPath.Int8;
+            if (string.Equals(value, Values[(int)DiffusionProductsPath.Int8All], StringComparison.OrdinalIgnoreCase))
+                return DiffusionProductsPath.Int8All;
+            return DiffusionProductsPath.Bf16;
+        }
+
+        /// <summary>Claims <paramref name="path"/> (null: <see cref="Default"/>) for the process on behalf of
+        /// <paramref name="owner"/>; throws <see cref="ProcessSettingConflictException"/>, naming the first owner, when the
+        /// process already took another value.</summary>
+        public static void Claim(DiffusionProductsPath? path, string owner) =>
+            ProcessSettings.Claim(ProcessSetting, Name(path ?? Default), owner);
+
+        /// <summary><see cref="Claim"/> that returns the conflict (the first value stays in force) instead of throwing it.</summary>
+        public static bool TryClaim(DiffusionProductsPath? path, string owner, out ProcessSettingConflictException conflict) =>
+            ProcessSettings.TryClaim(ProcessSetting, Name(path ?? Default), owner, out conflict);
 
         /// <summary>The line a host prints when an int8 route was chosen for a backend that has none (null when it applies):
         /// the products then run as stored, as they did with <c>TS_H3_INT8_MATMUL</c>.</summary>

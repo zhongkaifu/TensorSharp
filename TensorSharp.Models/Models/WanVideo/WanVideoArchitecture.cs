@@ -18,7 +18,7 @@ namespace TensorSharp.Models.WanVideo
             Id = "wan",
             DisplayName = "Wan video",
             Aliases = new[] { "wan", "wan2.1", "wan2.2" },
-            Factory = c => new WanVideoModel(c.GgufPath, c.Backend),
+            Factory = c => new WanVideoModel(c.GgufPath, c.Backend, c.Diffusion),
             ApplyNativeTunables = ApplyMetalTunables,
             // The factory never passes the degree or group on, so without this
             // declaration --tp N was dropped in silence and a distributed group

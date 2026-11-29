@@ -80,10 +80,21 @@ public sealed class MiniMaxH3CatalogTests
     [Fact]
     public void TheNamesAndVariablesThisCatalogReliesOnAreTheOnesTheEngineUses()
     {
+        // The variables are the load options' (DiffusionLoadOptions), which the model takes its companions from.
+        string options = ReadSource("TensorSharp.Models/DiffusionLoadOptions.cs");
+        foreach (string literal in new[]
+                 {
+                     "VideoTextEncoderVariable = \"TS_VIDEO_TEXT_ENCODER\"", "VideoVaeVariable = \"TS_VIDEO_VAE\"",
+                     "VideoAudioVaeVariable = \"TS_VIDEO_AUDIO_VAE\"", "VideoTokenizerVariable = \"TS_VIDEO_TOKENIZER\"",
+                     "VideoTextEncoder = Read(VideoTextEncoderVariable)", "VideoVae = Read(VideoVaeVariable)",
+                     "VideoAudioVae = Read(VideoAudioVaeVariable)", "VideoTokenizer = Read(VideoTokenizerVariable)",
+                 })
+            Assert.Contains(literal, options, StringComparison.Ordinal);
+
         string model = ReadSource("TensorSharp.Models/Models/MiniMaxH3/MiniMaxH3Model.cs");
         foreach (string literal in new[]
                  {
-                     "\"TS_VIDEO_TEXT_ENCODER\"", "\"TS_VIDEO_VAE\"", "\"TS_VIDEO_AUDIO_VAE\"",
+                     "options.VideoTextEncoder", "options.VideoVae", "options.VideoAudioVae",
                      $"\"{Model.Files.Single(f => f.Role == CatalogFileRole.TextEncoder).FileName}\"",
                      $"\"{Model.Files.Single(f => f.Role == CatalogFileRole.Vae).FileName}\"",
                      $"\"{Model.Files.Single(f => f.Role == CatalogFileRole.AudioVae).FileName}\"",
@@ -91,7 +102,10 @@ public sealed class MiniMaxH3CatalogTests
             Assert.Contains(literal, model, StringComparison.Ordinal);
 
         string encoder = ReadSource("TensorSharp.Models/Models/MiniMaxH3/MiniMaxH3TextEncoder.cs");
-        foreach (string literal in new[] { "\"TS_VIDEO_TOKENIZER\"", "\"vocab.json\"", "\"merges.txt\"", "\"tokenizer_config.json\"" })
+        foreach (string literal in new[]
+                 {
+                     "DiffusionLoadOptions.VideoTokenizerVariable", "\"vocab.json\"", "\"merges.txt\"", "\"tokenizer_config.json\"",
+                 })
             Assert.Contains(literal, encoder, StringComparison.Ordinal);
     }
 

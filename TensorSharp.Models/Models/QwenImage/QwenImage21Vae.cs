@@ -10,6 +10,8 @@ namespace TensorSharp.Models.QwenImage
     internal sealed class QwenImage21Vae : IDisposable, IGgmlHostMemoryOwner
     {
         private VaeWeights _weights;
+        private readonly VaeReferenceMath.Switches _switches;
+
         public QwenImage21Vae(IFloatTensorStore source, BackendType backend)
         {
             QwenImage21CompanionValidation.ValidateVae(source);
@@ -18,7 +20,7 @@ namespace TensorSharp.Models.QwenImage
             // rescales inputs past the F16 range that Vulkan's matrix units accept.
             bool ggml = backend is BackendType.GgmlCpu or BackendType.GgmlCuda or BackendType.GgmlMetal
                 or BackendType.GgmlVulkan;
-            VaeReferenceMath.UseGpuConv = ggml;
+            // This VAE's own switches, applied while it encodes or decodes (VaeReferenceMath.Use).
             // The whole-VAE graph on CUDA and Metal. On an M5 Pro at 2048x2048 it decodes in
             // 25 s instead of 85 s with a 45 GB instead of 64 GB peak footprint, at 97-100 dB
             // PSNR to the per-op path (1024x1024: 5 s instead of 13-15 s, where
@@ -26,7 +28,7 @@ namespace TensorSharp.Models.QwenImage
             // NVIDIA Vulkan multiplies through F16 cooperative-matrix operands and only the
             // per-convolution path rescales for that (the fused graph turns the decoder's
             // >65504 activations into NaN there).
-            VaeReferenceMath.UseFusedGraph21 = backend is BackendType.GgmlCuda or BackendType.GgmlMetal;
+            _switches = new VaeReferenceMath.Switches(ggml, FusedGraph: backend is BackendType.GgmlCuda or BackendType.GgmlMetal);
             if (ggml) GgmlBasicOps.EnsureBackendAvailable(backend switch
             {
                 BackendType.GgmlCuda => GgmlBackendType.Cuda,
@@ -35,8 +37,17 @@ namespace TensorSharp.Models.QwenImage
                 _ => GgmlBackendType.Cpu,
             });
         }
-        public VaeLatent Encode(RgbImage image) => VaeReferenceMath.Encode21(_weights, image);
-        public RgbImage Decode(VaeLatent latent) => VaeReferenceMath.Decode21(_weights, latent);
+        public VaeLatent Encode(RgbImage image)
+        {
+            using var _ = VaeReferenceMath.Use(_switches);
+            return VaeReferenceMath.Encode21(_weights, image);
+        }
+
+        public RgbImage Decode(VaeLatent latent)
+        {
+            using var _ = VaeReferenceMath.Use(_switches);
+            return VaeReferenceMath.Decode21(_weights, latent);
+        }
         public void Dispose() { _weights?.FusedGraph?.Dispose(); _weights = null; }
 
         /// <summary>The fused graph's weight copies (the decoder's GGUF mapping is the model's).</summary>
@@ -46,8 +57,6 @@ namespace TensorSharp.Models.QwenImage
 
     internal static partial class VaeReferenceMath
     {
-        internal static bool UseFusedGraph21;
-
         private static QwenImageVaeGraph FusedGraph21(VaeWeights weights)
         {
             if (!UseGpuConv || !UseFusedGraph21 || weights.FusedGraphBuildFailed) return null;

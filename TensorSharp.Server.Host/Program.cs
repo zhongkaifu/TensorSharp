@@ -214,6 +214,7 @@ bool redisFlagsApplied, continuousBatchingFlagApplied, specFlagsApplied, qwenIma
     kvCacheDtypeFlagApplied, moeCpuOffloadFlagsApplied, gpuDeviceFlagApplied, tensorParallelFlagsApplied,
     promptAttentionFlagApplied, diffusionProductsFlagApplied;
 TensorSharp.Distributed.ModelParallelismOptions parallelism;
+TensorSharp.Models.DiffusionLoadOptions diffusionOptions;
 try
 {
     ServerOptionsBuilder.ApplyPrefixCacheCliFlag(args);
@@ -227,15 +228,15 @@ try
     // Translate --spec / --spec-draft / --spec-pmin / --draft-model into the env vars
     // read by SchedulerConfig.FromEnvironment when the engine is constructed.
     specFlagsApplied = ServerOptionsBuilder.ApplySpeculativeCliFlags(args);
-    // Translate --qwen-image-vae / --qwen-image-vl / --qwen-image-mmproj into the
-    // TS_QWEN_IMAGE_* env vars QwenImage21DiffusionModel reads to locate the Qwen-Image-2.1 VAE,
-    // Qwen3-VL-8B text encoder and mmproj, --qwen-image-variant into TS_QWEN_IMAGE_VARIANT,
-    // and --lora / --lora-scale / --lora-config into TS_LORAS, after the LoRA preflight has
-    // checked them against the startup model and --video-steps. Must run before the startup
-    // model is loaded. The preflight's warnings about inherited plug-ins are dropped: the
-    // model lifecycle says them when it loads.
-    qwenImageFlagsApplied = ServerOptionsBuilder.ApplyQwenImageCompanionCliFlags(args,
-        hostingOptions.DefaultVideoSteps, hostingOptions.StartupModelPath, envWarnings: null);
+    // Resolve the diffusion load options once (D04: model-instance scope, like the placement below): the Qwen-Image-2.1
+    // companions (--qwen-image-vae / --qwen-image-vl / --qwen-image-mmproj), --qwen-image-variant, the video companions,
+    // the image default size (--width / --height) and --lora / --lora-scale / --lora-config, after the LoRA preflight has
+    // checked them against the startup model and --video-steps; each flag, else its variable, else the default. The model
+    // service hands them to every load; nothing is published into the environment for a model to read back. The
+    // preflight's warnings about inherited plug-ins are dropped: the model lifecycle says them when it loads.
+    diffusionOptions = ServerOptionsBuilder.ResolveDiffusionLoadOptions(args,
+        hostingOptions.DefaultVideoSteps, hostingOptions.StartupModelPath, envWarnings: null, out var diffusionFlags);
+    qwenImageFlagsApplied = diffusionFlags.Count > 0;
     // Translate --kv-cache-dtype into the process-wide KvCacheDtypeConfig (or honor
     // the KV_CACHE_DTYPE env var) so block-quantized / half-precision KV caches are
     // selectable on the server, mirroring the CLI. The fused native decode path used
@@ -257,7 +258,8 @@ try
     // Translate --prompt-attention into TS_PROMPT_ATTENTION, which the CUDA executor reads when the model loads
     // (and refuse an unknown inherited value now, before a model loads).
     promptAttentionFlagApplied = ServerOptionsBuilder.ApplyPromptAttentionCliFlag(args);
-    // Translate --diffusion-products into TS_DIFFUSION_PRODUCTS, which the native CUDA products read.
+    // Translate --diffusion-products into TS_DIFFUSION_PRODUCTS, which the native CUDA products read (still published: the
+    // native library reads the variable), and claim it for the process (D04: process scope).
     diffusionProductsFlagApplied = ServerOptionsBuilder.ApplyDiffusionProductsCliFlag(args);
     // Resolve --tp / --layer-split and the distributed options once (flags, then the environment, then the
     // defaults: D04). The model service hands the placement to every load and the distributed group factory
@@ -398,6 +400,8 @@ builder.Services.AddSingleton<ICodeRunner>(sp => codeExecOptions.Enabled
 builder.Services.AddSingleton(sp => new ModelService(sp.GetRequiredService<ILogger<ModelService>>())
 {
     Placement = parallelism.Placement,
+    // The diffusion load options resolved above, handed to every load (the model's snapshot).
+    Diffusion = diffusionOptions,
     TensorParallelGroupFactory = backend => DistributedTensorParallel.CreateGroup(backend, parallelism),
     // Inline Jev image input lands in the same governed upload directory as chat
     // attachments, so --upload-max-mb, --upload-quota-mb and --upload-ttl-hours cover it.
@@ -607,11 +611,11 @@ if (qwenImageFlagsApplied)
 {
     startupLogger.LogInformation(LogEventIds.HostConfiguration,
         "Qwen-Image companions configured via CLI: vae={Vae} vl={Vl} mmproj={Mmproj} variant={Variant}",
-        Environment.GetEnvironmentVariable("TS_QWEN_IMAGE_VAE") ?? "(scan)",
-        Environment.GetEnvironmentVariable("TS_QWEN_IMAGE_TE") ?? "(scan)",
-        Environment.GetEnvironmentVariable("TS_QWEN_IMAGE_MMPROJ") ?? "(scan)",
-        Environment.GetEnvironmentVariable(TensorSharp.Runtime.QwenImageVariantFlag.EnvironmentVariable) ?? "(file name)");
-    var loras = TensorSharp.Runtime.LoraCliFlags.FromJson(Environment.GetEnvironmentVariable(TensorSharp.Runtime.LoraCliFlags.EnvironmentVariable));
+        diffusionOptions.QwenImageVae ?? "(scan)",
+        diffusionOptions.QwenImageTextEncoder ?? "(scan)",
+        diffusionOptions.QwenImageMmproj ?? "(scan)",
+        diffusionOptions.QwenImageVariant ?? "(file name)");
+    var loras = diffusionOptions.ReadLoras();
     if (loras.Count > 0)
         startupLogger.LogInformation(LogEventIds.HostConfiguration,
             "LoRA plug-ins (Qwen-Image-2.1 / MiniMax-H3): {Loras}", TensorSharp.Runtime.LoraCliFlags.Describe(loras));

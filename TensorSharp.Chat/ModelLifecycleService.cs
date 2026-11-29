@@ -36,7 +36,7 @@ namespace TensorSharp.Server
         }
 
         /// <summary>Test seam: <paramref name="createModel"/> stands in for
-        /// <see cref="ModelBase.Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string)"/>.</summary>
+        /// <see cref="ModelBase.Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>.</summary>
         internal ModelLifecycleService(ILogger logger, Func<string, BackendType, ITensorParallelGroup, string, ModelBase> createModel)
         {
             _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
@@ -52,6 +52,16 @@ namespace TensorSharp.Server
 
         private ModelPlacementOptions ResolvedPlacement => Placement ?? ModelPlacementOptions.FromEnvironment();
 
+        /// <summary>
+        /// The diffusion load options the host resolved from its flags and environment (D04: model-instance scope), handed to
+        /// every load, where a diffusion model keeps them as its snapshot; null reads the environment once at each load. The
+        /// load's warnings about plug-ins and a checkpoint declaration the model does not take read the same options.
+        /// </summary>
+        public TensorSharp.Models.DiffusionLoadOptions Diffusion { get; set; }
+
+        /// <summary>The options the load in progress was given (<see cref="Diffusion"/>, or the environment read once as it began).</summary>
+        private TensorSharp.Models.DiffusionLoadOptions _loadDiffusion;
+
         /// <remarks>A node of a multi-node layer split runs its group's local stages (its GPUs over its stages' <c>--tp</c>),
         /// as the CLI passes its <c>--layer-split</c>.</remarks>
         private ModelBase CreateWithPlacement(string path, BackendType backend, ITensorParallelGroup tpGroup, string draftPath)
@@ -63,7 +73,8 @@ namespace TensorSharp.Server
                     TpDegree = tpGroup is ILayerSplitGroup ? 1 : tpGroup.Degree,
                     LayerSplitDegree = tpGroup is ILayerSplitGroup layers ? layers.LocalStages : 1,
                 };
-            return ModelBase.Create(path, backend, placement, tpGroup, draftPath);
+            return ModelBase.Create(path, backend, placement, tpGroup, draftPath,
+                _loadDiffusion ?? Diffusion ?? TensorSharp.Models.DiffusionLoadOptions.FromEnvironment());
         }
 
         public bool IsLoaded => _model != null;
@@ -425,6 +436,8 @@ namespace TensorSharp.Server
                 // afterwards like Gemma 4's draft head: their weights have to be
                 // counted by the layer split and uploaded with the trunk.
                 string blockDraftPath = SpeculativeDraftHeadLoader.ConfiguredDraftHeadPath();
+                // The load's diffusion options, taken once: the model keeps them, and the warnings below read them.
+                _loadDiffusion = Diffusion ?? TensorSharp.Models.DiffusionLoadOptions.FromEnvironment();
                 _model = _createModel(modelPath, _backend, tpGroup, blockDraftPath);
                 ApplyChatTemplateOverride(modelPath);
 
@@ -471,13 +484,14 @@ namespace TensorSharp.Server
 
                 // --lora plug-ins (TS_LORAS) apply to the models that take them, each model only
                 // its own family's (Qwen-Image-2.1, MiniMax-H3), and it loads without the rest;
-                // say so instead of letting the adapter vanish silently.
-                WarnAboutSkippedLoras(TensorSharp.Runtime.LoraCliFlags.FromJson(Environment.GetEnvironmentVariable(
-                    TensorSharp.Runtime.LoraCliFlags.EnvironmentVariable)));
+                // say so instead of letting the adapter vanish silently. The list is the load's
+                // options' (what the model was given), not the environment as it is now.
+                TensorSharp.Models.DiffusionLoadOptions loaded = _model.DiffusionOptions ?? _loadDiffusion;
+                WarnAboutSkippedLoras(loaded.ReadLoras());
                 // So does the checkpoint declaration (--qwen-image-variant), which the CLI refuses
                 // for another model outright.
                 if (_model is not TensorSharp.Models.QwenImage21.QwenImage21DiffusionModel &&
-                    Environment.GetEnvironmentVariable(TensorSharp.Runtime.QwenImageVariantFlag.EnvironmentVariable) is { } variant &&
+                    loaded.QwenImageVariant is { } variant &&
                     !string.IsNullOrWhiteSpace(variant))
                 {
                     _logger.LogWarning(

@@ -31,7 +31,7 @@ namespace TensorSharp.Models.QwenImage
     {
         /// <summary>TS_QWEN_IMAGE_CPU_MEMORY_CHECK=0 skips the refusal (a machine with a large
         /// page file that is willing to page).</summary>
-        internal const string CheckVariable = "TS_QWEN_IMAGE_CPU_MEMORY_CHECK";
+        internal const string CheckVariable = DiffusionLoadOptions.CpuMemoryCheckVariable;
 
         /// <summary>Largest live set of decoder feature maps per output pixel (see remarks).</summary>
         internal const long DecodeFeatureBytesPerPixel = (288 + 144 + 144) * sizeof(float);

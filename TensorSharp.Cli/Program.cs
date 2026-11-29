@@ -507,6 +507,8 @@ namespace TensorSharp.Cli
             string qwenImageVaePath = null;
             string qwenImageVlPath = null;
             string qwenImageMmprojPath = null;
+            // --diffusion-products, the last one given: claimed for the process once the arguments are read.
+            TensorSharp.Graph.DiffusionProductsPath? diffusionProductsFlag = null;
             // Wan text-to-video knobs.
             int videoFrames = 0;       // 0 = model default (33)
             int videoFps = 0;          // 0 = model default (16)
@@ -699,6 +701,7 @@ namespace TensorSharp.Cli
                                     TensorSharp.Graph.DiffusionProductsConfig.Flag, productsStr));
                             TensorSharp.Runtime.NativeEnvironment.Set(TensorSharp.Graph.DiffusionProductsConfig.EnvironmentVariable,
                                 TensorSharp.Graph.DiffusionProductsConfig.Name(products));
+                            diffusionProductsFlag = products;
                             break;
                         }
                     case Nvfp4PromptActivationsConfig.OptionName:
@@ -787,14 +790,19 @@ namespace TensorSharp.Cli
                 Environment.ExitCode = HostExitCodes.ConfigurationError;
                 return;
             }
-            // Likewise TS_DIFFUSION_PRODUCTS (--diffusion-products), and an int8 route asked of a backend without one.
+            // Likewise TS_DIFFUSION_PRODUCTS (--diffusion-products), and an int8 route asked of a backend without one. The
+            // flag's choice is the process's (the native products latch it at their first product, D04): claimed here, so a
+            // load that finds another value says who chose this one.
             try
             {
+                if (diffusionProductsFlag is { } claimedProducts)
+                    TensorSharp.Graph.DiffusionProductsConfig.Claim(claimedProducts, "TensorSharp.Cli's " +
+                        TensorSharp.Graph.DiffusionProductsConfig.Flag);
                 string ignored = TensorSharp.Graph.DiffusionProductsConfig.IgnoredOn(
                     TensorSharp.Graph.DiffusionProductsConfig.FromEnvironment(), backendStr);
                 if (ignored != null) Console.Error.WriteLine(ignored);
             }
-            catch (ArgumentException ex)
+            catch (Exception ex) when (ex is ArgumentException or ProcessSettingConflictException)
             {
                 Console.Error.WriteLine("Configuration error: " + ex.Message);
                 Environment.ExitCode = HostExitCodes.ConfigurationError;
@@ -1008,30 +1016,31 @@ namespace TensorSharp.Cli
                 }
             }
 
-            // Qwen-Image-2.1: let the operator override the companion files that
-            // QwenImage21DiffusionModel otherwise resolves from a same-directory scan. These
-            // are translated into the env vars QwenImage21DiffusionModel reads (the existing
-            // override mechanism) and validated here so a typo fails fast instead
-            // of silently falling back to the directory scan.
-            ApplyQwenImageCompanionOverride("--qwen-image-vae", "TS_QWEN_IMAGE_VAE", qwenImageVaePath);
-            ApplyQwenImageCompanionOverride("--qwen-image-vl", "TS_QWEN_IMAGE_TE", qwenImageVlPath);
-            ApplyQwenImageCompanionOverride("--qwen-image-mmproj", "TS_QWEN_IMAGE_MMPROJ", qwenImageMmprojPath);
-
-            // Video generation: companion overrides. Each path is published under both the
-            // generic TS_VIDEO_* name and the historical TS_WAN_* one, so WanVideoModel keeps
-            // reading exactly what it always did while new models read the generic names.
-            ApplyVideoCompanionOverride("--video-vae", videoVaePath, "TS_VIDEO_VAE");
-            ApplyVideoCompanionOverride("--video-text-encoder", videoTextEncoderPath, "TS_VIDEO_TEXT_ENCODER");
-            ApplyVideoCompanionOverride("--video-dit2", videoDit2Path, "TS_VIDEO_DIT2");
-            ApplyVideoCompanionOverride("--audio-vae", videoAudioVaePath, "TS_VIDEO_AUDIO_VAE");
-            ApplyVideoCompanionOverride("--video-upscaler", videoUpscalerPath, "TS_VIDEO_UPSCALER");
-            ApplyVideoCompanionOverride("--video-diffusion-vae", videoDiffusionVaePath, "TS_VIDEO_DIFFUSION_VAE");
+            // What a diffusion model is loaded with besides its weights and placement (D04: model-instance scope), resolved
+            // once like the placement: each flag, else its variable, else the default. It is handed to the loader, not
+            // published into the environment for the model to read back.
+            TensorSharp.Models.DiffusionLoadOptions diffusionOptions = TensorSharp.Models.DiffusionLoadOptions.FromEnvironment();
+            // Qwen-Image-2.1: the operator can name the companion files that QwenImage21DiffusionModel otherwise resolves
+            // from a same-directory scan, validated here so a typo fails fast instead of silently falling back to the scan.
+            // Video generation: the same for the video models' companions.
+            diffusionOptions = diffusionOptions with
+            {
+                QwenImageVae = QwenImageCompanionOverride("--qwen-image-vae", qwenImageVaePath) ?? diffusionOptions.QwenImageVae,
+                QwenImageTextEncoder = QwenImageCompanionOverride("--qwen-image-vl", qwenImageVlPath) ?? diffusionOptions.QwenImageTextEncoder,
+                QwenImageMmproj = QwenImageCompanionOverride("--qwen-image-mmproj", qwenImageMmprojPath) ?? diffusionOptions.QwenImageMmproj,
+                VideoVae = VideoCompanionOverride("--video-vae", videoVaePath) ?? diffusionOptions.VideoVae,
+                VideoTextEncoder = VideoCompanionOverride("--video-text-encoder", videoTextEncoderPath) ?? diffusionOptions.VideoTextEncoder,
+                VideoDit2 = VideoCompanionOverride("--video-dit2", videoDit2Path) ?? diffusionOptions.VideoDit2,
+                VideoAudioVae = VideoCompanionOverride("--audio-vae", videoAudioVaePath) ?? diffusionOptions.VideoAudioVae,
+                VideoUpscaler = VideoCompanionOverride("--video-upscaler", videoUpscalerPath) ?? diffusionOptions.VideoUpscaler,
+                VideoDiffusionVae = VideoCompanionOverride("--video-diffusion-vae", videoDiffusionVaePath) ?? diffusionOptions.VideoDiffusionVae,
+            };
 
             // --qwen-image-variant declares which Qwen-Image-2.1 checkpoint the GGUF holds
-            // (Turbo samples its own 8-step schedule); QwenImage21DiffusionModel reads it at load.
+            // (Turbo samples its own 8-step schedule); QwenImage21DiffusionModel takes it at load.
             if (qwenImageVariant is { } variant)
             {
-                Environment.SetEnvironmentVariable(QwenImageVariantFlag.EnvironmentVariable, QwenImageVariantFlag.Name(variant));
+                diffusionOptions = diffusionOptions with { QwenImageVariant = QwenImageVariantFlag.Name(variant) };
                 _log.LogInformation(LogEventIds.HostConfiguration, "Qwen-Image-2.1 variant declared: {Variant}",
                     QwenImageVariantFlag.Name(variant));
             }
@@ -1041,10 +1050,10 @@ namespace TensorSharp.Cli
             // architecture first, so a text model, a foreign plug-in or a sampling flag a
             // MiniMax-H3 plug-in's recipe contradicts is refused before a plug-in downloads
             // its weights or the model loads, and nothing is applied silently. TS_LORAS counts
-            // only when the command line names no plug-in (it is replaced below); its entries
-            // the model will skip are named in a warning. The variant declaration is checked
-            // against the same probe: it means nothing to another model.
-            string declaredVariant = Environment.GetEnvironmentVariable(QwenImageVariantFlag.EnvironmentVariable);
+            // only when the command line names no plug-in (the load options' list is replaced
+            // below); its entries the model will skip are named in a warning. The variant
+            // declaration is checked against the same probe: it means nothing to another model.
+            string declaredVariant = diffusionOptions.QwenImageVariant;
             string inheritedLoras = Environment.GetEnvironmentVariable(LoraCliFlags.EnvironmentVariable);
             if (loraSpecs.Count > 0 || !string.IsNullOrWhiteSpace(declaredVariant) || !string.IsNullOrWhiteSpace(inheritedLoras))
             {
@@ -1095,7 +1104,7 @@ namespace TensorSharp.Cli
                         Environment.ExitCode = HostExitCodes.ConfigurationError;
                         return;
                     }
-                    Environment.SetEnvironmentVariable(LoraCliFlags.EnvironmentVariable, LoraCliFlags.ToJson(loraSpecs));
+                    diffusionOptions = diffusionOptions.WithLoras(loraSpecs);
                     _log.LogInformation(LogEventIds.HostConfiguration, "LoRA plug-ins: {Loras}", LoraCliFlags.Describe(loraSpecs));
                 }
             }
@@ -1151,7 +1160,7 @@ namespace TensorSharp.Cli
 
                 createdModel = ModelBase.Create(modelPath, backend,
                     parallelism.Placement with { TpDegree = tpDegree, LayerSplitDegree = parallelism.LayerSplitDegree },
-                    tpGroup, draftModelPath);
+                    tpGroup, draftModelPath, diffusionOptions);
             }
             catch (Exception ex) when (ModelLoadRefusal.TryDescribe(ex, out string loadRefusal))
             {
@@ -1452,7 +1461,10 @@ namespace TensorSharp.Cli
                     skillOptions,
                     selectedSkills,
                     codeRunner,
-                    codeWorkspace);
+                    codeWorkspace)
+                {
+                    DiffusionOptions = diffusionOptions,
+                };
                 if (!string.IsNullOrEmpty(systemPrompt))
                     session.SetInitialSystemPrompt(systemPrompt);
                 session.PrefixCacheEnabled = !noPrefixCache;
@@ -4247,37 +4259,36 @@ namespace TensorSharp.Cli
             Console.WriteLine("Select one with: --backend ggml_vulkan --gpu-device <index>");
         }
 
-        // Publish a companion-network path under every env var that consumes it. Video
-        // models read a generic TS_VIDEO_* name; Wan predates that and reads TS_WAN_*, so
-        // both are set and neither model needs to know about the other's naming.
-        static void ApplyVideoCompanionOverride(string flag, string path, string envVar)
+        /// <summary>
+        /// The full path a video companion-network flag names (for the load options, <see cref="TensorSharp.Models.DiffusionLoadOptions"/>),
+        /// or null when the flag was not given. Validates the path exists so a typo fails fast at startup.
+        /// </summary>
+        static string VideoCompanionOverride(string flag, string path)
         {
             if (string.IsNullOrWhiteSpace(path))
-                return;
+                return null;
             if (!File.Exists(path))
                 throw new FileNotFoundException($"{flag} file not found: {path}", path);
             string full = Path.GetFullPath(path);
-            Environment.SetEnvironmentVariable(envVar, full);
             _log.LogInformation(LogEventIds.HostConfiguration,
                 "Video companion override {Flag} -> {Path}", flag, full);
+            return full;
         }
 
         /// <summary>
-        /// Translate a Qwen-Image-2.1 companion-file CLI flag into the env var
-        /// QwenImage21DiffusionModel reads (its existing override mechanism). Validates the
-        /// path exists so a typo fails fast at startup rather than silently
-        /// falling back to the same-directory scan and surfacing as a confusing
-        /// "companion not found" later.
+        /// The full path a Qwen-Image-2.1 companion-file flag names (for the load options), or null when the flag was not
+        /// given. Validates the path exists so a typo fails fast at startup rather than silently falling back to the
+        /// same-directory scan and surfacing as a confusing "companion not found" later.
         /// </summary>
-        static void ApplyQwenImageCompanionOverride(string flag, string envVar, string path)
+        static string QwenImageCompanionOverride(string flag, string path)
         {
             if (string.IsNullOrWhiteSpace(path))
-                return;
+                return null;
             if (!File.Exists(path))
                 throw new FileNotFoundException($"{flag} file not found: {path}", path);
-            Environment.SetEnvironmentVariable(envVar, Path.GetFullPath(path));
             _log.LogInformation(LogEventIds.HostConfiguration,
                 "Qwen-Image companion override {Flag} -> {Path}", flag, Path.GetFullPath(path));
+            return Path.GetFullPath(path);
         }
 
         private static double Median(double[] values)

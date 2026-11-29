@@ -24,7 +24,7 @@ namespace TensorSharp.Models.QwenImage21
     {
         /// <summary><c>references</c> (the default): an edit's noise also depends on its reference pictures. <c>seed</c>: an edit
         /// starts from the seed's text-to-image noise, as stable-diffusion.cpp and diffusers do, for matched-noise A/B runs.</summary>
-        public const string EditNoiseVariable = "TS_QWEN21_EDIT_NOISE";
+        public const string EditNoiseVariable = DiffusionLoadOptions.EditNoiseVariable;
 
         private readonly long _seed;
         private readonly ulong _stream;

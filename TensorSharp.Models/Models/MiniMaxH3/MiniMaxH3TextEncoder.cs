@@ -85,8 +85,18 @@ namespace TensorSharp.Models.MiniMaxH3
         public MiniMaxH3TextEncoder(string ggufPath, string tokenizerDir = null)
             : this(ggufPath, tokenizerDir, BackendType.GgmlCuda, null) { }
 
+        /// <summary>The encoder with the tokenizer the process environment names (<see cref="DiffusionLoadOptions.VideoTokenizerVariable"/>),
+        /// for a caller without a model's load options.</summary>
         public MiniMaxH3TextEncoder(string ggufPath, string tokenizerDir,
                                     BackendType backend, IAllocator allocator)
+            : this(ggufPath, tokenizerDir, backend, allocator,
+                Environment.GetEnvironmentVariable(DiffusionLoadOptions.VideoTokenizerVariable)) { }
+
+        /// <param name="tokenizerOverride">The tokenizer folder (or a file in it) the model's load options name
+        /// (<see cref="DiffusionLoadOptions.VideoTokenizer"/>), which wins over <paramref name="tokenizerDir"/>; null or blank
+        /// for none.</param>
+        internal MiniMaxH3TextEncoder(string ggufPath, string tokenizerDir,
+                                    BackendType backend, IAllocator allocator, string tokenizerOverride)
         {
             _gguf = new GgufFile(ggufPath);
             try { _trunkBytes = new FileInfo(ggufPath).Length; } catch (IOException) { }
@@ -128,7 +138,7 @@ namespace TensorSharp.Models.MiniMaxH3
                     or BackendType.GgmlMetal or BackendType.GgmlVulkan))
                 _direct = new MiniMaxH3DirectTextEncoder(_gguf, Config, allocator);
 
-            Tokenizer = LoadTokenizer(tokenizerDir ?? Path.GetDirectoryName(Path.GetFullPath(ggufPath)));
+            Tokenizer = LoadTokenizer(tokenizerDir ?? Path.GetDirectoryName(Path.GetFullPath(ggufPath)), tokenizerOverride);
             _directRead = MiniMaxH3DirectRead.Register(_gguf, backend);
         }
 
@@ -261,9 +271,13 @@ namespace TensorSharp.Models.MiniMaxH3
         /// tokenizer, so vocab.json + merges.txt must sit next to it (or be pointed
         /// at by TS_VIDEO_TOKENIZER), with tokenizer_config.json beside them for a
         /// photo or a reference: it alone defines the vision markers.</summary>
-        public static BpeTokenizer LoadTokenizer(string dir)
+        public static BpeTokenizer LoadTokenizer(string dir) =>
+            LoadTokenizer(dir, Environment.GetEnvironmentVariable(DiffusionLoadOptions.VideoTokenizerVariable));
+
+        /// <summary><see cref="LoadTokenizer(string)"/> with <paramref name="overrideDir"/> (a model's
+        /// <see cref="DiffusionLoadOptions.VideoTokenizer"/>) in place of the environment's override.</summary>
+        internal static BpeTokenizer LoadTokenizer(string dir, string overrideDir)
         {
-            string overrideDir = Environment.GetEnvironmentVariable("TS_VIDEO_TOKENIZER");
             if (!string.IsNullOrWhiteSpace(overrideDir))
                 dir = Directory.Exists(overrideDir) ? overrideDir : Path.GetDirectoryName(overrideDir);
 

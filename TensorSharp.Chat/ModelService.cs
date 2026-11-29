@@ -346,6 +346,18 @@ namespace TensorSharp.Server
         }
 
         /// <summary>
+        /// The diffusion load options the host resolved (companions, checkpoint declaration, LoRA plug-ins and image request
+        /// defaults, from its flags, then the environment): handed to every load
+        /// (<see cref="ModelLifecycleService.Diffusion"/>), where the model keeps them as its snapshot. Null reads the
+        /// environment at each load. Set it before <see cref="LoadModel"/>.
+        /// </summary>
+        public TensorSharp.Models.DiffusionLoadOptions? Diffusion
+        {
+            get => _lifecycle.Diffusion;
+            set => _lifecycle.Diffusion = value;
+        }
+
+        /// <summary>
         /// The operator's <c>--chat-template-file</c> and the model it applies to (the
         /// host's <c>--model</c>); see <see cref="ModelLifecycleService.ChatTemplateOverride"/>.
         /// Read at load time: set it before <see cref="LoadModel"/>.

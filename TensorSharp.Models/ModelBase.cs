@@ -186,15 +186,22 @@ namespace TensorSharp.Models
         protected int _maxContextLength;
 
         /// <summary>This model's placement (D04: model-instance scope, fixed at load): its degrees and the GPUs each rank and
-        /// stage uses. Taken from what <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string)"/>
+        /// stage uses. Taken from what <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>
         /// resolved, never read from the environment after construction.</summary>
         public ModelPlacementOptions Placement { get; }
 
+        /// <summary>What this diffusion model was loaded with besides its weights and placement (D04: model-instance scope, fixed
+        /// at load): its companions, LoRA plug-ins and request defaults, as the host resolved them
+        /// (<see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>)
+        /// or, for a model constructed without them, as the environment said when it was constructed. Null for a family that
+        /// takes none.</summary>
+        public DiffusionLoadOptions DiffusionOptions { get; protected init; }
+
         /// <summary>The resolved load plan this model was made under (D07), or null for a model constructed without
-        /// <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string)"/>.</summary>
+        /// <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>.</summary>
         public ResolvedLoadPlan LoadPlan { get; private set; }
 
-        /// <summary>The placement <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string)"/>
+        /// <summary>The placement <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>
         /// is constructing a model with (its factory's constructor takes it as its snapshot).</summary>
         [ThreadStatic] private static ModelPlacementOptions t_creatingPlacement;
 
@@ -3961,10 +3968,11 @@ namespace TensorSharp.Models
         /// Loads a model with the placement its host resolved (D04): <paramref name="placement"/> is authoritative - its
         /// degrees and device lists are the model's snapshot (<see cref="Placement"/>) and nothing of it is read from the
         /// environment. <paramref name="tpGroup"/>, when given, is the group the placement's ranks run in (a multi-node
-        /// group, or a local one the host built).
+        /// group, or a local one the host built). <paramref name="diffusion"/> is what a diffusion family is loaded with
+        /// (<see cref="DiffusionOptions"/>); null: the environment, read once by the model as it is constructed.
         /// </summary>
         public static ModelBase Create(string ggufPath, BackendType backend, ModelPlacementOptions placement, ITensorParallelGroup tpGroup = null,
-            string draftModelPath = null)
+            string draftModelPath = null, DiffusionLoadOptions diffusion = null)
         {
             ArgumentNullException.ThrowIfNull(placement);
             int tpDegree = placement.TpDegree, layerSplitDegree = placement.LayerSplitDegree;
@@ -3979,7 +3987,7 @@ namespace TensorSharp.Models
             t_creatingPlacement = placement;
             try
             {
-                return CreateCore(ggufPath, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree);
+                return CreateCore(ggufPath, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion);
             }
             finally
             {
@@ -3993,7 +4001,8 @@ namespace TensorSharp.Models
         /// model shares one device group; the session is retired when its last model is disposed and the caller gave its own
         /// reference back. The placement defaults to the session's.
         /// </summary>
-        public static ModelBase Create(string ggufPath, BackendSession session, ModelPlacementOptions placement = null, string draftModelPath = null)
+        public static ModelBase Create(string ggufPath, BackendSession session, ModelPlacementOptions placement = null, string draftModelPath = null,
+            DiffusionLoadOptions diffusion = null)
         {
             ArgumentNullException.ThrowIfNull(session);
             if (session.IsRetired) throw new ObjectDisposedException(nameof(BackendSession), "The backend session was retired.");
@@ -4007,7 +4016,7 @@ namespace TensorSharp.Models
                         TpDegree = session.Request.TpDegree,
                         LayerSplitDegree = session.Request.LayerSplitDegree,
                     },
-                    session.Request.TensorParallelGroup ?? session.Request.LayerSplitGroup, draftModelPath);
+                    session.Request.TensorParallelGroup ?? session.Request.LayerSplitGroup, draftModelPath, diffusion);
             }
             finally
             {
@@ -4016,7 +4025,7 @@ namespace TensorSharp.Models
         }
 
         private static ModelBase CreateCore(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
-            string draftModelPath, int layerSplitDegree)
+            string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
         {
             // A safetensors model file (a diffusion family's denoiser in its original tensor names, such as
             // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it from the header
@@ -4034,7 +4043,7 @@ namespace TensorSharp.Models
             // Direct executors enumerate physical shards themselves and need the
             // canonical first path just as the metadata probe does.
             var context = new ModelCreateContext(probe?.FilePaths[0] ?? ggufPath, backend, probe, plan.TpDegree, tpGroup, draftModelPath,
-                plan.LayerSplitDegree) { SafetensorsProbe = header };
+                plan.LayerSplitDegree) { SafetensorsProbe = header, Diffusion = diffusion };
             architecture.ApplyNativeTunables?.Invoke(context);
             ModelBase model = architecture.Factory(context);
             model.LoadPlan = plan.Placement == LoadPlacementMode.SingleDevice ? plan : plan.WithEvidence(model.DeviceEvidence(plan));
