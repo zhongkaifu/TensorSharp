@@ -423,9 +423,10 @@ namespace
     /// Up to TSG_PRECISION_DECODE_COLUMNS rows (decode steps of up to that many sequences, short verify windows), float
     /// matrices take each row on the broadcast axis (one mul_mat_vec_f column a row) and experts one row at a time, GLM 5.3
     /// Flash's span-graph rule (ggml_ops_precision_policy.h); the price is reading each float matrix once a row and the
-    /// experts' launches a row: Qwen3.8 Flash Next's four-request decode on an A40 ran at 111 tok/s against 139 with its
-    /// BF16 hyper-connection matrices, 130 against 143 with their Q8_0 copies (one request 61.9 against 62.6), so it is off
-    /// unless asked for. Quantized dense matrices keep ggml's mat-vec, past its one-layout width in products of that width
+    /// experts' launches a row. With the fusions off and the grouped quantized products below, Qwen3.8 Flash Next's row
+    /// beside one or three other sequences is its row alone (A40), and its four-request decode ran at 113.6 tok/s against
+    /// 143.3 without the mode (Q8_0 hyper-connection matrices; one request 61.7 against 67.4), so it is off unless asked
+    /// for. Quantized dense matrices keep ggml's mat-vec, past its one-layout width in products of that width
     /// (mat_vec_columns); a one-column launch over a row its block covers in one pass takes mul_mat_vec_q's small-K layout
     /// (K < 128 vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0), whose rows Flash Next's measured
     /// products matched. The mode also runs a decode-size graph (1 to TSG_PRECISION_DECODE_COLUMNS rows, the one-row step

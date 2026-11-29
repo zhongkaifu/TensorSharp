@@ -456,4 +456,59 @@ main 又合入 #432（Qwen 3.5 / 3.6 / 3.8 在 `</think>` 之后启用结构化�
 | N=1 tok/s（BF16 / Q8_0） | 62.6 / 67.4 | 61.9 / 67.0 |
 
   关闭 MoE 的近似捷径（`TS_MOE_ROUTE_TAIL_SKIP=0 TS_MOE_TIER_ADAPT=0`）而不开启该模式时仍为 12/16，说明这里的提前结束来自 `ggml_cuda` 的按列数选择 kernel，而不是 MoE 捷径。代价主要是浮点矩阵按行重复读取（BF16 hyper-connection 矩阵每 token 1.27 GB）与逐行的专家乘积，因此默认关闭，与 vLLM 的 batch-invariant 模式同为按需开启。量化矩阵保留 ggml 的乘积：曾尝试让单行乘积与一个全零行一起运行以避开 `mul_mat_vec_q` 单列的 small-K 布局（K < 128·vdr·qk/qi，Q2_K / Q3_K / IQ4_XS / Q2_0 为 4096），单请求慢 13%（Q8_0 hyper-connection）而测得的行没有变化，已撤回并在代码中记录。
-- 仍然存在的差异（如实记录）：Flash Next 的专家放在分层的 tier 里（A40 放不下全部专家），一条路由的数值取决于它的专家在本步是在设备槽里（加速器 kernel）还是由主机计算；route-tail skip（默认开启，近似）按一步中所有行的路由决定跳过哪些未命中的专家；自适应 tier 会随生成过程交换专家。这几项都使批量 decode 的结果与同批的其他请求、与历史有关，按设计如此（Strata 的近似，约 98% top-1 一致）。在真实权重上关闭两项捷径后做逐位比较（`RealFlashNextRowsBesideOtherPositions`，对照组“a 单独运行两次”在两个后端都逐位相同）：a 在另一序列旁边的第一行 decode 仍相差 0.2–0.57（直接 `cuda`）与 0.24–1.15（`ggml_cuda`，行不变模式开启），说明剩余差异来自分层专家本身随批次变化的路径（例如直接 `cuda` 的分层 MoE 一行时走 decode kernel、多行时走 prefill kernel，每步窗口槽位的分配也取决于同批的路由）。这是本轮未解决的部分：N=4 的 greedy 流与单独运行一致只在上表的条件下成立；要让分层专家的模型逐位与批次无关，需要让分层 MoE 的小批路径逐行按单行 kernel 计算，留作后续工作。
+- 仍然存在的差异：见 9.10。这里先前把剩余差异归于分层专家，那是错的——A40 上 Flash Next 的专家全部常驻；9.10 给出逐层定位后的真实原因与修复。
+
+### 9.10 批量 decode 与单独运行逐位相同：剩余差异的定位与修复
+
+9.9 末尾记录的“仍然存在的差异”（a 在另一序列旁边的第一行 decode 相差 0.2–0.57 / 0.24–1.15）不是分层专家造成的：A40 上 Flash Next 的专家全部常驻（两个后端都没有 tier），两项 MoE 捷径在测试中也已关闭。本轮用真实权重逐层、逐个乘积地定位（ggml `bb877c0` 未修改，2×A40；`RealFlashNextRowsBesideOtherPositions`、`RealFlashNextFirstLayerApart`，序列 a 单独 decode 与在 1 个或 3 个序列旁边 decode 比较 logits，对照组“a 单独运行两次”在每次运行中都逐位相同）。
+
+**定位方法。** `CaptureLayersForTests` 取每层的行（层 L 的捕获在第 L 层开始处，即第 L−1 层的输出）；`ProductTapPrefixesForTests`（测试中 `TS_TEST_TAP_FILTER`）按名字前缀取每个权重乘积与层边界节点的第一行；`TS_TEST_APART_OTHERS` 设置 a 旁边的序列。注意：抽头是额外的图输出，会阻止 ggml-cuda 融合它所读的节点，并改变分配器的内存复用，因而本身会改变 ggml 上的结果（只抽前 15 层就让第 15 层的差异消失）——在下文的“无融合、无复用”模式之前，ggml 上的抽头结果只能用来缩小范围，不能直接当作观测。
+
+**直接 `cuda`（Flash Next 在 NVIDIA 上的预设后端）。** 第一个分开的是第 0 层（共享专家的 Q5_0 down），第 2 层的 Q4_0 down 也一样：`CudaGraphExecutor.DenseRows` 不接 Q4_0 / Q5_0，它们的 decode 行走通用的常驻乘积，其 kernel 随行数变化。改为走 `DenseQ81Rows`（多行 kernel 每行与单行逐位相同；`Dsv4DenseRowInvarianceTests` 新增 Q2_0 / Q4_0 / Q5_0 用例，2..16 行逐位相同）。之后在 1 个与 3 个序列旁边（含 256 / 264 / 272 / 280 这一组）、BF16 与 Q8_0 hyper-connection 矩阵下都逐位相同，581 个节点逐个比较无差异。性能（四次运行中位数，交替运行）：单请求 77.3 / 77.4 对 76.6 / 76.7 tok/s，四请求合计 173.0 对 172.0 / 172.6 tok/s，没有代价。
+
+**`ggml_cuda`（行不变模式，`TS_GGML_ROW_INVARIANT_DECODE=1`）。** 关闭 ggml-cuda 的全部融合（`GGML_CUDA_DISABLE_FUSION=1`，一个进程级、只读一次的开关）后逐位相同，因此差异来自融合的选择，而它取决于整张图，不取决于行：
+- 乘积的融合（gate、up 与 GLU；乘积与 bias）只对单列（`dst->ne[1] == 1`）做，单独运行的步融合，批量的步不融合；
+- 每个融合在分配器把输出放在某个输入之上时放弃（`ggml_cuda_check_fusion_memory_ranges`），而这由图的其余部分决定：第 15 层的注意力因此在 1 行与 2 行的图中走了不同的 kernel，误差 5.3e-5 并逐层放大；
+- 从 3–4 列起 ggml-cuda 把 K-quant 与 IQ4_NL（行长 ≥ 2048）交给 few-row MMQ（tensor core 分块，舍入与 mat-vec 不同；Q3_K / Q5_K 从 3 列、Q4_K / Q6_K / IQ4_NL 从 4 列、Q8_0 从 5 列、IQ4_XS 从 6 列），mat-vec 在 5 列时改变 warp 布局：3 个序列旁边时第一个分开的是第 0 层的 Q4_K gate 乘积，而它的 IQ4_XS 乘积与 1 个序列旁边时的所有乘积都相同。
+
+修复（只在行不变模式下，TensorSharp 自有的 `ggml_ops_graph_builder.cpp`）：
+1. 1–8 行的 decode 图（含单行的步）把所有计算节点标为图输出：ggml 的融合匹配（`ggml_can_fuse_ext` / `ggml_can_fuse_subgraph_ext`）不会跨过一个输出节点融合，输出节点也各有自己的内存，于是单行与多行的步对每一行运行相同的 kernel。步的行数按权重叶子（及其视图）与专家的乘积计算——Qwen4Exp hyper-connection 的外积是两个激活的乘积，按列数算会把 4 行的步算成 16 行而保留融合。
+2. 量化矩阵的 decode 行超过它保持单列布局的宽度时，按该宽度分组计算（Q3_K / Q5_K 每组 2 列，Q4_K / Q6_K / IQ4_NL 3 列，其余 4 列）。曾尝试所有量化矩阵都按 2 列分组：四请求慢 22%（102.2 / 102.3 对 130.4 tok/s），而且仍不相同（原因是上一条的行数统计），已撤回。
+3. 原先只拆 GLU 融合的做法（复制 up 输入）被第 1 条取代并移除：它让单请求慢 4%，而注意力的差异仍在。
+
+结果（真实权重，`TS_MOE_ROUTE_TAIL_SKIP=0 TS_MOE_TIER_ADAPT=0`，对照组逐位相同）：`ggml_cuda` 行不变模式下 a 在 1 个与 3 个序列旁边（提示 9–300，含 256 / 264 / 272 / 280、256 ×3、16 / 30 / 9）的每一行 decode 都与单独运行逐位相同，BF16 与 Q8_0 hyper-connection 矩阵下皆然；`RealFlashNextFirstLayerApart` 不加抽头时 48 层与 logits 逐位相同。代价（`ConcurrentDecodeBench`，Q8_0 hyper-connection，prompt 256 / 264 / 272 / 280，生成 96，每组四次，交替运行）：
+
+| `ggml_cuda`，A40 | 默认 | 9.9 的行不变模式 | 本轮的行不变模式 |
+|---|---|---|---|
+| a 在 1 个 / 3 个序列旁边的 decode 行与单独运行逐位相同 | 否 | 否（相差 0.24–1.9） | 是 |
+| 单请求 tok/s | 67.4 | 67.0 | 61.7 / 61.9 |
+| 四请求合计 tok/s | 143.3 | 130.2 / 130.5 | 113.6 / 113.7 |
+| 四请求与单独运行一致 | 16/16 | 16/16 | 16/16 |
+
+  单请求的 8% 来自单行步不再融合；四请求的 13%（相对 9.9 的模式）来自 4 行的图不再融合（此前行数统计把它算成 16 行而保留了融合）与 K-quant 乘积的分组。“四请求与单独运行一致”这一列在默认与 9.9 的模式下本轮也是 16/16：它只检验 greedy 流，近似平局处翻转与否取决于扰动的具体数值，逐位检验才说明行是否与批次无关。BF16 hyper-connection 矩阵下的代价本轮未测。
+
+**同一次前向 prefill 的提示。** 引擎同一步接纳几个请求时，它们的 prompt 在一次前向中 prefill：前向的乘积与专家按总行数选择 kernel 与分块，a 的提示与另外三个（264 / 272 / 280）一起 prefill 后，a 的第一行 decode 与 a 单独 prefill 后相差 2.0（直接 `cuda`）与 0.97（`ggml_cuda`），与等长的提示一起也相差 1.66 / 1.15。这就是直接 `cuda` 上四请求 greedy 仍有 12/16 不一致的原因（r0 前 55 个 token 相同，单独运行在第 56 个 token 处 EOS，批量运行没有停）。新增 `ExecutionOptions.UnifiedPromptsApart`（`TS_UNIFIED_PROMPTS_APART=1`，默认关闭）：统一步中每个请求的 prompt 块各自一次前向，然后再一起 decode。它只在提示的分块也与单独运行相同时成立——调度器按步的 token 预算切分提示，预算放不下所有等待的提示时会切得不同。`ConcurrentDecodeBench`（prompt 256 / 264 / 272 / 280，生成 96，每组四次）：
+
+| 后端 | 默认 | `TS_UNIFIED_PROMPTS_APART=1` |
+|---|---|---|
+| 直接 `cuda`，四请求与单独运行一致 | 12/16（每次都是 r0） | 16/16、16/16 |
+| 直接 `cuda`，四请求统计窗口 | 2.17–2.24 s（384 token，r0 没停） | 2.69–2.83 s（343 token） |
+| `ggml_cuda` 行不变，四请求与单独运行一致 | 16/16 | 16/16 |
+| `ggml_cuda` 行不变（9.9 的模式），四请求统计窗口 | 2.60–2.74 s | 3.21–3.33 s |
+| `ggml_cuda` 行不变（本轮），四请求与单独运行一致 | 16/16 | 16/16（统计窗口口径 93.9 tok/s，不分开时 113.6） |
+
+  窗口从最早的首 token 到最后一个 token：分开 prefill 时第一个请求的首 token 在它自己的前向之后就发布，其余三个提示的 prefill 落在窗口内，所以“合计 tok/s”按这个口径下降（直接 `cuda` 123.6 / 123.5，`ggml_cuda` 105.4），decode 本身并没有变慢；真正的代价是同时到达的请求中后几个的首 token 晚约 0.5–0.6 s。
+
+**route-tail skip 按路由决定。** 托管的 host experts（`TensorGraphExecutor`）、GGML 的 tier（`ggml_ops_moe_hot_tier.cpp`）与直接 CUDA 的路由拆分 kernel（`ts_graph_moe_route_split`）都改为按每条路由自己决定是否跳过：一条在 tail rank 或更低、其专家不在设备 tier 中（无论是否被 staging）的路由被跳过。此前若另一行把同一专家路由得更高，这一行的 tail 路由会被保留（staging 的专家总被保留），使一行的和取决于同批的其他行。新增 `CudaMoeStagingKernelTests.TheRouteTailSkipDecidesEachRouteAlone`（同一行在旁边一行改变路由时，设备路由与发布给主机的路由表都不变）。committed PTX 用与基线相同的 nvcc 13.0.88（`eng/install-cuda-redist.py` 并行安装）重新生成：8 个 kernel 文件中只有 `tensorsharp_graph_kernels.ptx` 变化，且只在这个函数内。
+
+**仍未覆盖（如实记录）。**
+- 分层专家（显存放不下全部专家时）：staging 只取一步中前若干个不同的未命中专家（按槽位顺序），同一专家在一步中由设备 kernel 计算、在另一步中由主机计算，数值不同；自适应 tier（`TS_MOE_TIER_ADAPT`）随历史交换专家。A40 上 Flash Next 没有 tier，这些在本轮没有可测的场景。
+- DeepSeek V4 / Strata 的 doorbell（`ts_moe_doorbell_publish_tail`，及其主机端的同一规则）仍按“每一行都把它路由在 tail 时才跳过”的专家级规则，与本轮无关，未改动。
+- 同一提示被切成不同分块时（见上），prefill 的结果不同；行不变只覆盖 decode 与短 verify 窗口（≤ 8 行）。
+- 默认行为不变：行不变模式与分开 prefill 都需要显式开启。
+
+**验证**（2×A40，ggml `v1.1.1` `bb877c0` 未修改；直接 CUDA kernels 由 VM 上的 nvcc 13.2 编译，committed PTX 由 nvcc 13.0.88 生成）：
+- 真实权重（Qwen3.8 Flash Next GSQ-RCO Q2_0）：`RealFlashNextRowsBesideOtherPositions` 在直接 `cuda` 与 `ggml_cuda`（行不变模式）上、BF16 与 Q8_0 hyper-connection 下通过：每个 decode 用例逐位相同；两个“一起 prefill”的用例按设计只报告（直接 `cuda` 1.66 / 2.02，`ggml_cuda` 0.85–1.38），不计入断言。`RealFlashNextFirstLayerApart`（`ggml_cuda`，旁边 256 / 264,272,280 / 256,256,256 / 16,30,9，无抽头）通过。
+- 合成模型与 kernel：`BatchedRowsBesideOtherPositionsTests`（qwen35、qwen4exp、qwen4exp-qsa 在两个后端，mistral3、lfm3 在 `ggml_cuda`；1 个与 3 个序列旁边）、`BatchedJoinBitwiseTests`、`UnifiedContractStandaloneTests`（含新的 `PromptsAdmittedTogetherForwardApartWhenAsked`）、`CudaMoeStagingKernelTests`（含新的 `TheRouteTailSkipDecidesEachRouteAlone`）共 39 个通过；`Dsv4DenseRowInvarianceTests` 33 个通过。
+- 本地（云端容器，ggml-cpu）：Unified / BatchExecutor / InferenceEngine / Scheduler / ExecutionOptions / Batched 过滤 349 个：279 通过、0 失败、70 跳过（GPU 测试，不计为通过）。
+- 本轮没有重跑 A40 上的全量 CUDA 套件，也没有在 Metal、MLX、Vulkan 上运行；分层专家没有可测的场景（见上）。
