@@ -544,7 +544,9 @@ rerun a geometry's step trace, and bind the large inputs as device tensors.
 - **Cost.** The unmerged products cost 13% a step on `ggml_cuda` at rank 64 (17.5% at rank 32 on Wan 2.1, where the
   projections are narrower), and 6.4–9.4% on `cuda`, against the same checkpoint without the plug-in. A merged GGUF,
   where one exists, has no such cost. Binding a set's factors (folding the strengths in and narrowing to F16 on
-  the GGML GPU backends) happens at an expert's first prediction.
+  the GGML GPU backends) happens at an expert's first prediction, in parallel. It costs about 1 s on TI2V-5B's
+  and on A14B's first expert, and about 2.5 s at A14B's switch, on `ggml_cuda`. Done one value at a time it took 4–7 s;
+  the factors and the frames are the same bits either way.
 
 Not validated: Metal, Vulkan, and the A14B T2V and Wan 2.1 14B checkpoints.
 

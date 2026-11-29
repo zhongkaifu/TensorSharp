@@ -799,8 +799,20 @@ ggml):
   TI2V, Wan 2.1 and A14B. A14B's remaining 0.5% is its second expert's program, emitted and compiled at the switch (about
   0.05 s, once a request). Wall times sit within the VAE decode's run-to-run spread (its CPU-fallback copy makes it
   host-bound; the same code in both trees). Peak GPU memory is equal or lower, except A14B, where nvidia-smi shows
-  0.57 GB more (12.6 against 12.0 GB). nvidia-smi counts the pool's cached free blocks, so the allocator's live bytes are
-  compared separately.
+  0.57 GB more (12.6 against 12.0 GB). That is the pool's cached free blocks: the allocator's live bytes peak 59 MiB
+  lower (9,595 against 9,654 MiB; TI2V-5B 9,596 against 9,613), and the pool returns cached blocks before an
+  allocation would fail.
+- **LoRA.**
+  - Unmerged against merged weights (synthetic, a rank-4 plug-in moving the velocity by 52%): relative L2 2.6e-7 on
+    `cuda`, 1.9e-7 on `cpu`, 8.3e-7 on `ggml_cpu`, 1.2e-4 on `ggml_cuda` (F16 factors).
+  - TI2V-5B Q8_0 with the Turbo plug-in at 1280x704x49 and 4 steps: 20.6 / 23.8 dB from the merged Turbo checkpoint's
+    frames, against 16.6 / 14.3 dB for the same 4 steps without it. The frames show the merged checkpoint's scene and
+    sharpness; the plug-in is a rank-64 extraction.
+  - The A14B Lightning pair, each half on its expert, and a bare Wan 2.1 DMD file (ComfyUI keys) ran on both GPU
+    backends.
+  - The unmerged products cost 13% a step on `ggml_cuda` and 6-9% on `cuda`.
+  - Binding a set at an expert's first prediction is parallel: about 1 s, or 2.5 s at A14B's switch, on `ggml_cuda`. Done one value at
+    a time it took 4-7 s, and both give the same bits.
 
 Not validated on Metal, Vulkan or MLX hardware (Wan does not run on MLX), nor with A14B T2V or Wan 2.1 14B checkpoints.
 
