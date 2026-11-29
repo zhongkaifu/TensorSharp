@@ -281,7 +281,7 @@ namespace
         bool replayable = false;   // owns its allocator (else it may run once)
         bool reorder = false;      // let the backend reorder for concurrency (Metal), opted in per family
         bool backend_fusions = false;   // ggml-cuda's fusion allocation dependencies (GraphProgram.BackendFusions)
-        std::int64_t product_rows = 0;  // the widest weight or expert product's activation rows (row_invariant_decode)
+        std::int64_t widest_product_rows = 0;  // the widest weight or expert product's rows as built (row_invariant_decode)
         int runs = 0;
         std::vector<ggml_tensor*> nodes;
         std::vector<Leaf> leaves;
@@ -446,7 +446,7 @@ namespace
     /// the accumulation precision the op asked for (0: ggml's default), set on the product itself.
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0)
     {
-        g->product_rows = std::max(g->product_rows, x->ne[1] * x->ne[2] * x->ne[3]);
+        g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1] * x->ne[2] * x->ne[3]);
         if (row_invariant_decode() && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1
             && (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && !tsg::bonsai_any_transform())
         {
@@ -511,7 +511,7 @@ namespace
     {
         ggml_context* ctx = g->ctx;
         const std::int64_t routes = ids->ne[0], rows = ids->ne[1];
-        g->product_rows = std::max(g->product_rows, rows * ids->ne[2] * ids->ne[3]);
+        g->widest_product_rows = std::max(g->widest_product_rows, rows * ids->ne[2] * ids->ne[3]);
         // Decode-size rows on ggml-cuda one at a time: each row's product is its one-row step's (row_invariant_decode).
         if (row_invariant_decode() && decode_size(rows) && (b->ne[1] == 1 || b->ne[1] == routes) && b->ne[2] == rows && b->ne[3] == 1
             && ids->ne[2] == 1 && ids->ne[3] == 1)
@@ -2529,7 +2529,7 @@ namespace
         // in the step moved it. A node flagged as an output is fused with nothing (ggml_can_fuse_ext /
         // ggml_can_fuse_subgraph_ext at bb877c0) and keeps its own memory, so a decode-size step of one row and one of
         // several run the same kernels on each row. The price is the fusions' launches and a compute buffer without reuse.
-        if (row_invariant_decode() && g->product_rows > 0 && g->product_rows <= TSG_PRECISION_DECODE_COLUMNS)
+        if (row_invariant_decode() && g->widest_product_rows > 0 && g->widest_product_rows <= TSG_PRECISION_DECODE_COLUMNS)
             for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
             {
                 ggml_tensor* node = ggml_graph_node(g->graph, i);
