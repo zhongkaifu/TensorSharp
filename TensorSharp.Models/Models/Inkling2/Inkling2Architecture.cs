@@ -35,6 +35,8 @@ namespace TensorSharp.Models
             Factory = c => Array.IndexOf(GraphBackends, c.Backend) < 0
                 ? throw new NotSupportedException(BackendRefusal)
                 : new Inkling2RuntimeModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath),
+            // The vision tower (projector type inkling2v): ggml-org's mmproj-Inkling-2-Mini-BF16.gguf.
+            ProjectorFileHints = new[] { "*mmproj*Inkling*.gguf" },
             // On the shared runtime, with the mechanisms it does not run yet declared as gaps (ServingContractConformanceTests
             // .KnownGaps); Inkling2RuntimeTests proves the rest.
             Serving = new ServingContract

@@ -10,6 +10,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
+using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
@@ -326,6 +327,54 @@ public sealed class Inkling2RuntimeTests : IDisposable
     private string ScriptFixture(bool looped)
         => new Inkling2SyntheticModelBuilder { Looped = looped, Vocab = 125, VocabPadded = 128, ConvTaps = 7 }
             .Write(Path.Combine(_dir, $"inkling2-script-{looped}.gguf"));
+
+    /// <summary>
+    /// An image's rows (media queued as the multimodal injector queues them) enter the stream as the tower made them, the
+    /// tokens around them through <c>token_embd_norm</c>: the reference with those rows taken as they are. The rows are
+    /// several times the normed rows' size, so a forward that normed them too is far off (checked).
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MediaRowsSkipTheEmbeddingNorm(bool looped)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var builder = new Inkling2SyntheticModelBuilder { Looped = looped };
+        string path = builder.Write(Path.Combine(_dir, $"inkling2-media-{looped}.gguf"));
+        var reference = Inkling2Reference.Load(path);
+        int[] prompt = Enumerable.Range(0, 17).Select(i => 3 + (i * 7) % 55).ToArray();
+        const int at = 5, count = 4;
+        var random = new Random(11);
+        var rows = new Dictionary<int, float[]>();
+        var values = new float[count * builder.Hidden];
+        for (int i = 0; i < values.Length; i++) values[i] = (float)((random.NextDouble() - 0.5) * 6);
+        for (int r = 0; r < count; r++) rows[at + r] = values[(r * builder.Hidden)..((r + 1) * builder.Hidden)];
+
+        using var model = Create(path);
+        var media = new Tensor(model.DirectAllocatorForTelemetry, DType.Float32, count, builder.Hidden);
+        media.SetElementsAsFloat(values);
+        model.QueueMediaForTests(media, at);
+        float[] logits = (float[])model.ForwardRefill(prompt).Clone();
+        Assert.True(model.GraphRuns > 0, "no graph runs");
+        double[] expected = reference.Forward(reference.NewState(), prompt, media: rows)[^1];
+        double rel = RelL2(logits, expected);
+        _output.WriteLine($"looped={looped}: media rows unnormed, relL2 {rel:E2}");
+        Assert.True(rel <= (looped ? 5e-5 : 2e-5), $"relL2 {rel:E2}");
+
+        // The same rows normed like tokens give other logits: the check above tells the two apart.
+        var normed = new Dictionary<int, float[]>();
+        float[] norm = reference.Weight("token_embd_norm.weight");
+        foreach ((int row, float[] v) in rows)
+        {
+            double ms = 0;
+            foreach (float x in v) ms += (double)x * x;
+            double inv = 1 / Math.Sqrt(ms / v.Length + reference.Cfg.Eps);
+            normed[row] = v.Select((x, i) => (float)(x * inv * norm[i])).ToArray();
+        }
+        double apart = RelL2(logits, reference.Forward(reference.NewState(), prompt, media: normed)[^1]);
+        _output.WriteLine($"looped={looped}: against the rows normed, relL2 {apart:E2}");
+        Assert.True(apart > 100 * rel && apart > 1e-3, $"normed rows are only relL2 {apart:E2} away");
+    }
 
     private static Inkling2RuntimeModel Create(string path, BackendType backend = BackendType.Cpu)
     {

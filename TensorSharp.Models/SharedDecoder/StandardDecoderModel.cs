@@ -765,6 +765,7 @@ namespace TensorSharp.Models
         {
             StepTokens = tokens;
             _mediaRows = null;   // the media rows a forward opens its masks for are its own (InjectMedia)
+            _injectedRows = null;
             return Embedding(tokens);
         }
 

@@ -1,6 +1,7 @@
 # Inkling 2 (`inkling2`, `inkling2_loop`) on the shared decoder runtime
 
-Status (2026-11-21): milestone 1 (graph path, one device, text); section 3 has the validation.
+Status (2026-11-21): milestone 1 (graph path, one device, text); section 3 has the validation. 2026-11-28: images
+(section 4).
 
 Thinking Machines' Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`, Apache-2.0) is a looped mixture of experts:
 24 stored layers, of which layers 6-17 run three passes, so a token sees 48 layer applications; 26.4B parameters, 3.4B
@@ -78,7 +79,7 @@ Per token:
 | prefix reuse across turns (a past turn re-renders as generated) | renderer: raw-token splice, tool rounds from fields | M1 |
 | checkpoints: clone, file, device copies (conv windows with the attention rows) | runtime checkpoints | M1 |
 | the DSpark drafter | runtime | later |
-| vision tower | multimodal | later |
+| vision tower, image preprocessing, image blocks in the template, image rows past the embedding norm | `Inkling2VisionTower`, `Inkling2ImageProcessor`, `ChatTemplate.Inkling2.cs`, `Inkling2MultimodalPrompt` (over `IMultimodalPromptContext`), `StreamInputReadsMediaRows` | section 4 |
 | fused kernels (attention with the bias on the fly, depth mixes, controllers, convolutions), NVFP4 experts | TensorSharp-owned kernels | later |
 
 Milestone 1 is the graph path (`RequiresGraphs`) on one device: managed CPU and ggml_cpu against a double-precision
@@ -184,4 +185,50 @@ Open after milestone 1:
   per-step distance index, which grows with the context), the depth mixes, the loop controllers and the convolutions;
   a decode step is ~12K ggml nodes, most of them small. The 4-bit experts of ggml-org's IQ4_NL GGUF already run.
 - **Runtime contract:** the per-op path, tensor parallelism, layer split, expert offload, and the DSpark drafter.
-- **Vision.**
+
+## 4. Images
+
+Inkling 2 reads still images through its own vision tower, published as ggml-org's
+`mmproj-Inkling-2-Mini-BF16.gguf` (projector type `inkling2v`, 318M parameters; `--mmproj`, or found beside the model
+by `*mmproj*Inkling*.gguf`). The references are llama.cpp's `tools/mtmd/models/inkling2v.cpp`, its preprocessor
+`mtmd_image_preprocessor_inkling2v` and its converter (`conversion/inkling2.py`, `Inkling2VisionModel`).
+
+- **The tower** (`Inkling2VisionTower`, graph programs on the model's executor, built like `MuseGlimmerVisionTower`):
+  - 20-pixel patches (host im2col, then one product with `v.patch_embd`, no bias);
+  - the learned 32 x 32 position grid resampled to the image's patch grid with ggml's flagless bilinear interpolate
+    (half-pixel centres, not transposed: unlike Muse-Glimmer's);
+  - a CLS row, `v.class_embd + v.class_position_embd`, in front of the patches, then `v.pre_ln`;
+  - 23 pre-LN layers of width 1024 and 16 heads, full attention over all rows, the 2-D NORM rotary of base 10000
+    (each head's first half by the 1-indexed column, the second by the row, the CLS row at 0), per-layer scales
+    `ls1` and `ls2` on the attention and MLP outputs, an erf-GELU MLP; no post-norm;
+  - the CLS row dropped and each 2 x 2 block's four patch rows concatenated patch-outer (llama.cpp's
+    `build_patch_merge_permute`: `out[s * 1024 + c]`, `s = dy * 2 + dx`), then the adapter `mm.1`, erf-GELU, `mm.2`,
+    to rows of the model's 2304.
+- **Preprocessing** (`Inkling2ImageProcessor`): the image keeps its size and is padded on the right and the bottom to
+  multiples of 40 with -1 before the 0.5 / 0.5 normalization, as llama.cpp does; only an image above 4096 blocks once
+  padded is scaled down, keeping its aspect. A 760 x 440 frame is 19 x 11 = 209 rows.
+- **The prompt:** the published template gives each image part a message block of its own,
+  `<|message_user|><|content_image|><|unused_200054|><|end_message|>`, and `RenderInkling2` renders a message's images
+  that way before its text. A sampled frame (`ImageTimestamps`) follows a text block of its time (`4.5 s`). The
+  injector widens each `<|unused_200054|>` (a control token) into the image's rows, so the block holds
+  `<|content_image|>`, the rows and `<|end_message|>`: llama.cpp's mtmd layout, which opens the block with
+  `<|content_image|>` and has no closing marker. The rows attend causally, as llama.cpp decodes them.
+- **The rows skip `token_embd_norm`.** llama.cpp norms a batch of tokens and never a batch of embeddings
+  (`inkling2.cpp`: "do not normalize raw embeddings input"). The shared runtime now tells a family's stream input
+  which rows of a forward are media rows whatever their attention (`StreamInputReadsMediaRows`,
+  `GraphStep.InjectedRows`); Inkling 2's `EmitStreamInput` takes the norm's row or the row itself by a 0/1 column.
+
+Validation (`Inkling2VisionTests`, `Inkling2RuntimeTests.MediaRowsSkipTheEmbeddingNorm`):
+
+- On a synthetic mmproj (width 32, 3 layers, 4 x 4 position grid, 4-pixel patches) against an independent
+  double-precision forward written from llama.cpp's graph, over five patch grids (one block, the grid's own side,
+  wider, taller, both resampled): relative L2 at most 4.1e-7 on the managed backend, 1.2e-4 on ggml_cpu and 1.2e-3
+  on ggml_cuda (its flash attention reads F16 keys and values, as llama.cpp's). A tower split into programs over
+  layer ranges gives the one program's rows.
+- The real mmproj on llama-mtmd-debug's "rainbow" input, 160 x 160 (the grid resampled to 8 x 8) and 200 x 120
+  (10 x 6 patches, which a transposed grid gets wrong), against the rows llama.cpp `8e23278` printed on the CPU:
+  every printed value within 1e-2 (most within 3e-3), sums -56.764 and -56.038 against llama.cpp's -56.786 and
+  -55.741 (its CPU products round their activations to BF16). An F32 PyTorch forward of the same graph gives
+  -56.764 and -56.038.
+- Synthetic Inkling 2 decoders, plain and looped, with four queued media rows: against the reference with those rows
+  taken unnormed, relative L2 9.1e-7 and 1.1e-5; against it with the rows normed like tokens, 0.32 and 0.54.

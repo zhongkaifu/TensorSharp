@@ -74,6 +74,7 @@ namespace TensorSharp.Models
             EnterStage(0);
             // The media rows a forward opens its masks for are its own: a prompt forward's never reach block rows.
             _mediaRows = null;
+            _injectedRows = null;
             _blockRowsStep = true;
             try
             {
