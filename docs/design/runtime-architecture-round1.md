@@ -446,3 +446,14 @@ main 又合入 #432（Qwen 3.5 / 3.6 / 3.8 在 `</think>` 之后启用结构化�
 **修复。**
 - `ConcurrentDecodeBench` 默认用 `ComputeGate` 让一次运行的所有请求在同一步被接纳（`TS_CONC_STAGGER=1` 恢复旧行为），消除测量中的“慢重复”（原因是第 4 个请求错过第一步、窗口被拉长）：N=4 合计 146.8–149.2 tok/s，24/24 与单独运行一致。新增 `TS_CONC_LATE_MS`、`TS_CONC_PREFILL_SKEW`、`TS_CONC_TRACE` 用于复现。
 - 统一 step 中同时包含 prompt 块与普通 decode token 时，分为两次前向（先 prompt，其首 token 立即发布，再 decode）：decode 行只与 decode 行同批，按 decode kernels 计算（`TS_UNIFIED_MIXED_FORWARD=1` 恢复一次前向）。它不是本次提前结束的原因，但在直接 `cuda` 上保证了 decode 行与无 prompt 的步逐位相同（prompt 块超过 32 行时整批会走 GEMM 路径）；代价很小（晚到请求的那次接纳，非提前结束重复的均值 130.8 对 131.7 tok/s）。服务端 `concurrency_mixed` 重复 5 次：旧二进制、修复后、修复后一次前向均 5/5。
+- `ggml_cuda` 的行不变 decode（`TS_GGML_ROW_INVARIANT_DECODE=1`，默认关闭；`GgmlBasicOps.SetRowInvariantDecode`）：共享运行时的 GGML 图构建器（`ggml_ops_graph_builder.cpp`，TensorSharp 自有代码，ggml 未改动）在 2–8 行的 decode 步中，把浮点（F32 / F16 / BF16）矩阵的乘积放到 broadcast 轴上（每行一次单列 `mul_mat_vec_f`），专家乘积逐行运行（GLM 5.3 span graph 的做法，`ggml_ops_precision_policy.h`）。合成模型在 `ggml_cuda` 上：Qwen3.5、LFM3 从相差 5e-3 / 1.3e-2 变为与单独运行逐位相同，`BatchedJoinBitwiseTests` 不变。Flash Next 的 N=4（prompt 长度 256 / 264 / 272 / 280，此前每次都在第 55 个 token 提前结束）：
+
+| `ggml_cuda`，A40 | 关闭（默认） | 开启 |
+|---|---|---|
+| N=4 与单独运行一致（BF16 hyper-connection 矩阵） | 18/24、12/16 | 24/24、16/16 |
+| N=4 合计 tok/s（BF16 hyper-connection） | 138.7–139.6 | 111.1–111.2 |
+| N=4 合计 tok/s（`TS_Q4E_HC_Q8=1`） | 142.8–143.2 | 130.1–130.3 |
+| N=1 tok/s（BF16 / Q8_0） | 62.6 / 67.4 | 61.9 / 67.0 |
+
+  关闭 MoE 的近似捷径（`TS_MOE_ROUTE_TAIL_SKIP=0 TS_MOE_TIER_ADAPT=0`）而不开启该模式时仍为 12/16，说明这里的提前结束来自 `ggml_cuda` 的按列数选择 kernel，而不是 MoE 捷径。代价主要是浮点矩阵按行重复读取（BF16 hyper-connection 矩阵每 token 1.27 GB）与逐行的专家乘积，因此默认关闭，与 vLLM 的 batch-invariant 模式同为按需开启。量化矩阵保留 ggml 的乘积：曾尝试让单行乘积与一个全零行一起运行以避开 `mul_mat_vec_q` 单列的 small-K 布局（K < 128·vdr·qk/qi，Q2_K / Q3_K / IQ4_XS / Q2_0 为 4096），单请求慢 13%（Q8_0 hyper-connection）而测得的行没有变化，已撤回并在代码中记录。
+- 仍然存在的差异（如实记录）：Flash Next 的专家放在分层的 tier 里（A40 放不下全部专家），一条路由的数值取决于它的专家在本步是在设备槽里（加速器 kernel）还是由主机计算；route-tail skip（默认开启，近似）按一步中所有行的路由决定跳过哪些未命中的专家；自适应 tier 会随生成过程交换专家。这几项都使批量 decode 的结果与同批的其他请求、与历史有关，按设计如此（Strata 的近似，约 98% top-1 一致）。所以在真实权重上，`RealFlashNextRowsBesideOtherPositions`（逐位比较）在两个后端都不能通过；N=4 的 greedy 流与单独运行一致只在上表的条件下成立。
