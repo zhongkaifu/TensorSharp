@@ -425,11 +425,10 @@ namespace
     /// Flash's span-graph rule (ggml_ops_precision_policy.h); the price is reading each float matrix once a row and the
     /// experts' launches a row: Qwen3.8 Flash Next's four-request decode on an A40 ran at 111 tok/s against 139 with its
     /// BF16 hyper-connection matrices, 130 against 143 with their Q8_0 copies (one request 61.9 against 62.6), so it is off
-    /// unless asked for. Quantized dense matrices keep ggml's mat-vec, in products of at most two columns from three rows on
-    /// (weight_product): a one-column launch over a row its block covers in one pass takes mul_mat_vec_q's small-K layout
-    /// (K < 128 vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0), whose rows Flash Next's measured
-    /// products matched. The mode also runs a decode-size graph (1 to TSG_PRECISION_DECODE_COLUMNS rows, the one-row step
-    /// too) without ggml-cuda's fusions (see build()).
+    /// unless asked for. Quantized dense matrices keep ggml's product: mul_mat_vec_q computes 1-4 columns with one warp
+    /// layout on NVIDIA, but a one-column launch over a row its block covers in one pass takes its small-K layout (K < 128
+    /// vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0). The mode also runs a decode-size graph (1 to
+    /// TSG_PRECISION_DECODE_COLUMNS rows, the one-row step too) without ggml-cuda's fusions (see build()).
     /// Running a one-row product beside a zero row puts it on the 2-4 column layout, but cost one request 13% (Flash Next,
     /// Q8_0 hyper-connections) and changed none of its measured rows, so it is not done.
     std::atomic<int> g_row_invariant_decode{0};
@@ -455,26 +454,6 @@ namespace
             ggml_tensor* r = ggml_mul_mat(g->ctx, w, ggml_reshape_3d(g->ctx, xc, x->ne[0], 1, x->ne[1]));
             if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
             return ggml_reshape_2d(g->ctx, r, r->ne[0], x->ne[1]);
-        }
-        // Three to eight decode rows of a quantized matrix in products of at most two columns: mul_mat_vec_q computes a row
-        // of one to four columns with one warp layout and of five to eight with another (calc_nwarps at bb877c0), and from
-        // three columns on ggml-cuda gives K-quants and the IQ4 types with rows of 2048 values or more to its few-row MMQ
-        // (ggml_cuda_mmq_few_min_ncols on Ampere and newer: Q3_K and Q5_K from 3, Q4_K, Q6_K and IQ4_NL from 4, Q8_0 from 5,
-        // IQ4_XS from 6), whose tensor-core tiles round a row unlike the mat-vec. Qwen3.8 Flash Next's row beside three other
-        // sequences parted from the row alone by 0.27-1.9 logits this way (A40), where beside one it was bit for bit.
-        if (row_invariant_decode() && x->ne[1] > 2 && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1
-            && w->ne[3] == 1 && ggml_is_quantized(w->type) && !tsg::bonsai_any_transform())
-        {
-            ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x);
-            ggml_tensor* out = nullptr;
-            for (std::int64_t c = 0; c < x->ne[1]; c += 2)
-            {
-                const std::int64_t n = std::min<std::int64_t>(2, x->ne[1] - c);
-                ggml_tensor* part = ggml_mul_mat(g->ctx, w, ggml_view_2d(g->ctx, xc, x->ne[0], n, xc->nb[1], static_cast<std::size_t>(c) * xc->nb[1]));
-                if (prec != 0) ggml_prec_set_acc(part, static_cast<ggml_prec>(prec));
-                out = out == nullptr ? part : ggml_concat(g->ctx, out, part, 1);
-            }
-            return out;
         }
         ggml_tensor* r = weight_product_as_ggml(g, w, x);
         if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
