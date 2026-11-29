@@ -5306,14 +5306,18 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>The dense row kernels over q8_1 rows for a decode-size product of the IQ2 formats: IQ2_XXS and IQ2_XS
-        /// (Dsv4Kernels.DenseQ81RowsSupports), and IQ2_S where the module decodes the low-bit IQ formats. Null otherwise, for
+        /// (Dsv4Kernels.DenseQ81RowsSupports), and IQ2_S where the module decodes the low-bit IQ formats; and of Q4_0 and Q5_0,
+        /// whose rows are each the one-row call's there (Dsv4DenseRowInvarianceTests). Null otherwise, for
         /// any format DecodeOnce takes, and in a program whose products keep their activations in F32 (FloatProducts): these
         /// kernels read q8_1 rows, and such a program keeps the F32 route it had. The IQ3 formats take
         /// <see cref="DenseF32Rows"/>.</summary>
         private Dsv4Kernels DenseRows(int type, long inDim, IGraphWeight weight)
         {
             if (FloatProducts) return null;
-            if (type is not (16 or 17 or 22) || weight.Ne2 > 1 || weight.Bytes % weight.Ne1 != 0 || inDim > int.MaxValue) return null;
+            // Q4_0 and Q5_0 too (ISTA's Flash Next keeps shared-expert down projections in both): they had taken the general
+            // resident product, whose kernel is chosen by the rows, so a batched decode step computed a sequence's row unlike the
+            // same row alone (from Flash Next's first layer on, beside another sequence on an A40).
+            if (type is not (2 or 6 or 16 or 17 or 22) || weight.Ne2 > 1 || weight.Bytes % weight.Ne1 != 0 || inDim > int.MaxValue) return null;
             if (_moeKernels == null && (_moeKernelsMissing || CudaGraphCapture.IsCapturing((CudaAllocator)Allocator))) return null;
             Dsv4Kernels dk = MoeKernels;
             if (dk == null) return null;
