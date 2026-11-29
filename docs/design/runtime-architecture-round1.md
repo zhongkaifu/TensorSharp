@@ -427,3 +427,22 @@ main 又合入 #432（Qwen 3.5 / 3.6 / 3.8 在 `</think>` 之后启用结构化�
 | 冷，修复前 `bin-new`（2 次） | 运行结束时未完成 | 4067 / 6628 ms | 27.1 / 40.1 tok/s | 181 / 156 ms | 冷缓存变体 `a661d28e` |
 | 冷，修复后 `bin-fix`（2 次） | 4.8 / 3.5 s | 1324 / 1347 ms | 81.0 / 81.9 tok/s | 21.9 / 21.2 ms | 与热缓存相同 `7715c19a` |
 | 热，修复前 / 修复后 | — / 2.7 s | 1386 / 1316 ms | 82.2 / 79.9 tok/s | 20.8 / 22.4 ms | 均为 `7715c19a` |
+
+**MTP 文本与普通 greedy 的关系（真实权重探针 `Qwen4ExpMtpVerifyRowsRealTests`）。** 在 `cuda` 上用共享 MTP 头、关闭 governor（每步都推测，结果与机器时序无关）服务 3 个 prompt，再把 MTP 流逐 token 喂给普通单行 decode 比较：每个 MTP token 都等于抽出它的 verify 行的 argmax（159/159、159/159、143/143，greedy 无损）；单行 decode 与 MTP 流在 157/160、160/160、142/144 个位置一致（≥ 97% 标准），不一致处都是近似平局（0.006–0.16 nat）；同一 MTP 运行两次逐 token 相同。说明真实模型的 verify 行与单行 decode 只在末位舍入上不同，没有状态错误；生产中 MTP 文本的运行间差异来自 governor 按实测步时决定推测与否，冷缓存时步时剧烈波动（已由上面的修复消除）。另测：hyper-connection 矩阵取 BF16（`TS_Q4E_HC_Q8=0`）或关闭 decode-once kernels（`TS_DENSE_FAST=0`）都不能使 MTP 与普通 greedy 在 2207 token 的 prompt 上相同，因而不是这两条路径的问题。服务端 `stream_identity`（同一 greedy 请求两次文本相同）在修复前后都未通过，原因仍是 governor 的时序依赖。
+
+**N=4 提前结束的根因。** 先排除了几个假设（均在 2×A40 上用 `ConcurrentDecodeBench` 的新开关复现）：
+
+| 实验（Flash Next，`ggml_cuda`，prompt 256，生成 96） | N 与单独运行一致 |
+|---|---|
+| 4 个请求同一步接纳（`ComputeGate` 门控，本轮默认） | 24/24 |
+| N=2 / N=3 同一步接纳 | 8/8、12/12 |
+| 第 4 个请求晚到 700 ms（`TS_CONC_LATE_MS`），混合步拆分 | 22/24（r0 在第 55 个 token 提前结束 2/6） |
+| 同上，混合步为一次前向（`TS_UNIFIED_MIXED_FORWARD=1`） | 22/24（2/6） |
+| N=2，第 2 个请求晚到 700 ms | 10/12（2/6） |
+| 4 个请求同一步接纳，但 prompt 长度为 256 / 264 / 272 / 280（`TS_CONC_PREFILL_SKEW=8`） | 18/24（r0 每次都在第 55 个 token 结束，6/6） |
+
+即与“prompt 与 decode 混在同一次前向”无关，也与 decode 行数无关。用合成模型与真实权重做逐位比较（`BatchedRowsBesideOtherPositionsTests`：序列 a 单独 decode 与在另一序列旁边 decode，teacher-forced，比较 logits）：直接 `cuda` 上 Qwen3.5、Qwen4Exp（含/不含 QSA）逐位相同；`ggml_cuda` 上 Mistral3 与 Qwen4Exp 合成模型逐位相同，Qwen3.5、LFM3 合成模型即使两序列位置相同也相差 5e-3 / 1.3e-2；真实 Flash Next 在 `ggml_cuda` 上 a 的第一行 decode 就相差 0.24–1.35（logit），与另一序列的位置无关（`TS_Q4E_HC_Q8=1` 时 0.24–0.63）。所以根因是：**`ggml_cuda` 按激活列数选择 kernel，几个序列同一步 decode 时每一行的数值与该行单独运行时不同**（浮点矩阵从 2–3 列起走 tensor core / cuBLAS 路径并把 BF16 矩阵的激活舍入为半精度，专家乘积走多 token kernel），r0 第 55 个 token 处 EOS 与继续之间是近似平局，扰动方式不同时就会翻转；4 个等长 prompt 时扰动恰好没有翻转它。直接 `cuda`（NVIDIA 上 Flash Next 的预设后端）的 decode kernels 按设计与行数无关，N=4 全部一致。
+
+**修复。**
+- `ConcurrentDecodeBench` 默认用 `ComputeGate` 让一次运行的所有请求在同一步被接纳（`TS_CONC_STAGGER=1` 恢复旧行为），消除测量中的“慢重复”（原因是第 4 个请求错过第一步、窗口被拉长）：N=4 合计 146.8–149.2 tok/s，24/24 与单独运行一致。新增 `TS_CONC_LATE_MS`、`TS_CONC_PREFILL_SKEW`、`TS_CONC_TRACE` 用于复现。
+- 统一 step 中同时包含 prompt 块与普通 decode token 时，分为两次前向（先 prompt，其首 token 立即发布，再 decode）：decode 行只与 decode 行同批，按 decode kernels 计算（`TS_UNIFIED_MIXED_FORWARD=1` 恢复一次前向）。它不是本次提前结束的原因，但在直接 `cuda` 上保证了 decode 行与无 prompt 的步逐位相同（prompt 块超过 32 行时整批会走 GEMM 路径）；代价很小（晚到请求的那次接纳，非提前结束重复的均值 130.8 对 131.7 tok/s）。服务端 `concurrency_mixed` 重复 5 次：旧二进制、修复后、修复后一次前向均 5/5。
