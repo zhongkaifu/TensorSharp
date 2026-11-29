@@ -91,7 +91,9 @@
 
 **行为变化。** MoE offload 与 holder pool 上限在模型加载后不再跟随进程默认值变化（`MiniMaxM3ModelTests.ShouldPrefaultSkipsOnlyOffloadedExperts` 已改为在加载前配置，并断言加载后的修改不影响已加载模型）。
 
-**未迁移（列入后续）。** Server 其余以环境变量为通道的 CLI applier（`--gpu-device`→`TS_GGML_VULKAN_DEVICE`、`--prompt-attention`、`--diffusion-products`、`--kv-cache-dtype`、`--spec*`、`TS_SCHED_*` 等）、native 侧直接 `getenv` 的调优项（如 `TS_CPU_MOE_THREADS`）以及 `LayerSplitPlan` 的 driver stage 仍按原方式工作；它们按同一模式迁移即可。
+**扩散家族。** Qwen-Image-2.1、MiniMax-H3、MiniMax-H3-Image、LTX 2.5、Wan 的加载期配置是一份不可变快照 `DiffusionLoadOptions`（伴随文件：VAE、text encoder、mmproj、视频 text encoder/VAE/audio VAE/upscaler/diffusion VAE、第二个 DiT、tokenizer 目录、LTX Ingredients LoRA；checkpoint 声明；LoRA 列表；请求默认值：Qwen-Image 默认画布尺寸、edit noise、CPU 内存检查）。宿主一次解析（参数 > 环境变量 > 默认值）：CLI 由 `DiffusionLoadOptions.FromEnvironment()` 加参数得到，Server 由 `ServerOptionsBuilder.ResolveDiffusionLoadOptions` 得到并交给 `ModelService.Diffusion`；与 placement 同路传递（`ModelBase.Create(..., diffusion)` → `ModelCreateContext.Diffusion` → 家族构造函数 → `ModelBase.DiffusionOptions`），模型此后只读快照。未给出时（直接构造、旧 `Create` 重载、无显式选项的 model service）在构造时读一次环境变量。原先每个请求读取的 `TS_QWEN_IMAGE_WIDTH/HEIGHT`、`TS_QWEN21_EDIT_NOISE`、`TS_QWEN_IMAGE_CPU_MEMORY_CHECK`，以及每次打开 text encoder 读取的 `TS_VIDEO_TOKENIZER`、重新挂载时读取的 `TS_LTX25_INGREDIENTS_LORA`，现在加载后修改只影响下一次加载。CLI 与 Server 不再发布这些变量（`ApplyQwenImageCompanionCliFlags` 为仍读变量的集成保留；TensorAgent 仍按目录项发布伴随文件变量，其每次加载读一次）。进程级：native 产品在首个宽乘积时锁定 `TS_DIFFUSION_PRODUCTS`，现为 `ProcessSettings` 声明（宿主发布 `--diffusion-products` 时声明；`ggml_cuda` 上每次扩散加载成功后、首个乘积之前声明 native 实际会运行的值，被拒绝的加载不声明），首个值生效，不同的后续值打印冲突并指明先声明者；变量仍经 `NativeEnvironment` 发布，因为 native 库读取它。`VaeReferenceMath.UseGpuConv/UseFusedGraph21` 原为每个 VAE 构造时覆写的进程静态量（纯 C# `cpu` 与 GGML 后端可在同一进程共存，二者会互相覆盖），改为每个 VAE 在其 encode/decode 期间生效的作用域开关，不是进程设置。详见 `docs/design/diffusion-runtime.md` 3.13 节；测试 `DiffusionConfigurationScopeTests`。
+
+**未迁移（列入后续）。** Server 其余以环境变量为通道的 CLI applier（`--gpu-device`→`TS_GGML_VULKAN_DEVICE`、`--prompt-attention`、`--kv-cache-dtype`、`--spec*`、`TS_SCHED_*` 等）、native 侧直接 `getenv` 的调优项（如 `TS_CPU_MOE_THREADS`）、扩散家族的诊断与调优开关（`TS_H3_*`、`TS_WAN_*`、`TS_VIDEO_READAHEAD` 等）以及 `LayerSplitPlan` 的 driver stage 仍按原方式工作；它们按同一模式迁移即可。
 
 ---
 
