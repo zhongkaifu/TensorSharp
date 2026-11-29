@@ -67,6 +67,10 @@ async Task<(int count, double firstMs, double lastMs, List<int> toks)> RunOne(in
         last=t; count++; toks.Add(tk);
     }
     try { await handle.Completion; } catch {}
+    // TS_CONC_TRACE=1: each request's first/last token time, count and why it finished (to tell an early stop from a
+    // late start when a run's aggregate drops).
+    if (Environment.GetEnvironmentVariable("TS_CONC_TRACE") == "1")
+        Console.WriteLine($"      [trace] {requestId}: first={first:F0} ms last={last:F0} ms tokens={count} finish={seq.FinishReason ?? "?"} lastToken={(toks.Count > 0 ? toks[^1] : -1)}");
     return (count, first, last, toks);
 }
 
