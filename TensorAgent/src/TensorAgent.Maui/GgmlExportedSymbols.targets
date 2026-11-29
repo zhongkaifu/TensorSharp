@@ -366,8 +366,6 @@
     <ReferenceNativeSymbol Include="TSGgml_UnregisterPinnedHostBuffer" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_UploadHostBufferRanges" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_UploadToDeviceCopyRanges" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_WanDitForward" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_WanResetForwardCache" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_WanT5Encode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_WanVaeDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_WanVaeEncode" SymbolType="Function" />
