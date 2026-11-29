@@ -17,12 +17,12 @@
 | D01 统一执行契约独立成立 | P0 | **完成** | `ISequenceStateStore`；`EngineServability`；统一 step 的状态绑定（契约绑定 + 旧接口适配器）；按契约释放；V4.1 native slot 由声明决定；`ExecutionPlanner.PlanAdmission` |
 | D02 资源生命周期由所有者管理 | P0/P1 | **部分完成** | `DeviceResidency` / `ResidentTensorLease`；CUDA/MLX 注册常驻权重释放器；`NetworkWeights`、LFM3（depthformer、codec decoder、audio encoder）、LTX 2.5、MiniMax-H3 的释放迁移；扩散家族的阶段交接操作（池 trim、scratch、host range、按 rank 失效、workspace）由 backend 注册，Qwen-Image、MiniMax-H3(-Image)、LTX 2.5、Wan、direct 层迁移 |
 | D03 Graph 协议单一来源 | P0 | **完成** | `graph-ops.json` + `eng/graph-schema` 生成器；C#/C++ 三份定义生成；建图期结构校验；ABI hash 握手；slot 常量与 typed emitter |
-| D04 配置作用域与生效时机 | P0 | **完成（核心路径）** | step 级 `ExecutionOptionsSource`；模型级 `MoeCpuOffloadPolicy`、`ModelPlacementOptions`、holder pool 快照；进程级 `ProcessSettings` 冲突报告；CLI/Server 不再通过环境变量传递 TP/layer split |
+| D04 配置作用域与生效时机 | P0 | **完成（核心路径）** | step 级 `ExecutionOptionsSource`；模型级 `MoeCpuOffloadPolicy`、`ModelPlacementOptions`、holder pool 快照，以及 diffusion 家族的 `DiffusionLoadOptions`（伴随文件、LoRA、画布与 edit noise 默认值）；进程级 `ProcessSettings` 冲突报告（含 `TS_DIFFUSION_PRODUCTS`）；CLI/Server 不再通过环境变量传递 TP/layer split 与 diffusion 伴随文件 |
 | D05 BackendSession | P1 | **部分完成（managed 层）** | `BackendSession`（引用计数，最后一个所有者退役）+ `IBackendSessionProvider` 注册表；`ModelBase` 构造不再按后端分支创建 allocator/context/TP group；`ModelBase.Create(path, session)` 让多个模型共享一个 session；layer-split 的 stage allocator 由 provider 创建、随 session 退役。native 全局状态未改为 session handle |
 | D06 共享 decoder 组件化 / 权重描述 | P1 | **部分完成（权重描述）** | `WeightShardSpec`/`WeightShardPlan`：角色、层、切分轴、存储形式、融合分段、复制规则；`ShardForMesh` 先描述再执行；Gemma 4 与 Qwen 3.5 dense/MoE 验证。decoder 内部状态的组件拆分未做 |
-| D07 数学语义与后端策略分离 | P1 | **部分完成** | `ResolvedLoadPlan`：一次加载一个决策（placement 模式、度数、expert offload active/inert/off）及按来源区分的证据；`GraphRunContext`（不可变 run context）；diffusion 的 wide-token 调优迁出 Core IR（IR 只携带 `GraphWideTokenProfile` 键，GGML 后端的 `GgmlWideTokenLowering` 负责映射到原生路由）；safetensors 加载与 GGUF 同走 resolved load plan。精度约束机制未做，Qwen-Image 的 GPU 复验待做 |
-| D08 TP×PP 原生子通信组 | P1 | **部分完成（direct CUDA）** | `ISubgroupCapableGroup`；direct CUDA 的 stage 子通信组（P2P communicator 子集）；`DeviceMesh` 记录每个 stage 的规约路径与计数器。GGML native 子通信组未做；多 GPU 未实测 |
-| D09 多模态扩展边界 | P1/P2 | **完成（首个切片）** | `IMultimodalPromptContext`：家族通过公共上下文展开 prompt；9 个家族的展开代码移入各自目录；`ModelMultimodalInjector` 不再引用任何家族类型（2283 → 997 行），由编译产物级的边界测试保证 |
+| D07 数学语义与后端策略分离 | P1 | **部分完成** | `ResolvedLoadPlan`：一次加载一个决策（placement 模式、度数、expert offload active/inert/off）及按来源区分的证据；`GraphRunContext`（不可变 run context）；diffusion 的 wide-token 调优迁出 Core IR（IR 只携带 `GraphWideTokenProfile` 键，GGML 后端的 `GgmlWideTokenLowering` 负责映射到原生路由）；safetensors 加载与 GGUF 同走 resolved load plan。Qwen-Image 在 `ggml_cuda` 上与基线逐像素相同（第 9 节）。精度约束机制未做 |
+| D08 TP×PP 原生子通信组 | P1 | **部分完成（direct CUDA）** | `ISubgroupCapableGroup`；direct CUDA 的 stage 子通信组（P2P communicator 子集）；`DeviceMesh` 记录每个 stage 的规约路径与计数器；direct CUDA TP 组按 placement 的设备列表建立。2 GPU 的子组测试在 2×A40 上通过；3/4 GPU 的子组与 2×2 hybrid 仍未在硬件上运行；GGML native 子通信组未做 |
+| D09 多模态扩展边界与 workload 基础设施 | P1/P2 | **完成（首个切片）** | `IMultimodalPromptContext`：家族通过公共上下文展开 prompt；10 个家族（含 main 新增的 Inkling 2）的展开代码在各自目录；`ModelMultimodalInjector` 不再引用任何家族类型，由编译产物级的边界测试保证；图像与视频 job 共用 `MediaJobTurn`（取消到达 pipeline、图像 job 参与退役与 GPU 锁） |
 
 ---
 
@@ -271,3 +271,76 @@ Qwen3.5 本轮各项略低，逐次数据显示为单次运行的波动：同一
 A40 全量中与第二轮直接相关、实际在 GPU 上运行并通过的测试：`Qwen35RuntimeTests.DirectCudaRankGraphsMatchOneDevice`（4 个用例，一块 A40 上两个 rank、各自 allocator 与 stream，覆盖 D06 按描述切分后的 direct CUDA 数值）、`BackendSessionTests`（含 `ggml_cuda` 上两个模型共享一个 session）、`DeviceResidencyTests`、`ResolvedLoadPlanTests`、`StageCollectiveSubgroupTests`、`MultimodalInjectorFamilyBoundaryTests`。`CudaStageSubgroupTests`（3 个）与 `GgmlCudaRankGraphsMatchOneDevice` 需要多块 GPU，在 A40 上同样被跳过，**D08 的真实多 GPU 子通信组没有在任何硬件上运行过**。
 
 跳过的测试（GPU、Metal、MLX、Vulkan、多 GPU、需要真实权重）不计为通过。
+
+## 9. 第三轮：2×A40 多 GPU、diffusion 家族迁移与 main 合并
+
+### 9.1 环境
+
+RunPod，2× NVIDIA A40 48 GB（驱动 595.112.07 / CUDA 13.2），两块卡分属两个 NUMA 节点（`nvidia-smi topo`：SYS），cgroup 16 核，503 GB 内存。同一 ggml `v1.1.1`（`bb877c0`，未修改），`build-linux.sh --cuda --no-vulkan --cuda-arch=86-real`。基线 `75e17d9` 与分支各自构建 Release 二进制，预构建后交替运行。
+
+**本机的点对点 DMA 不可用。** `nvidia-smi topo -p2p r` 报告 OK，但 direct CUDA TP 组的自检每次都报告 “P2P DMA self-test FAILED for GPU 0 → GPU 1 (cuDeviceCanAccessPeer=1 but data is corrupt)”，随后对该 GPU 对使用 host-staged 传输（基线与分支相同）。因此本机上 direct CUDA 的 `--tp 2` 规约全部经过 host：其 prefill 只有约 400–570 tok/s（`ggml_cuda --tp 2` 为 4400–6500），且依赖设备上规约的 CUDA graph 录制无法进行。这些是硬件条件，不是本次修改的结果；direct CUDA 设备上规约路径（含 D08 的设备子组路径）在本机无法测量。
+
+### 9.2 LLM 多 GPU A/B（基线 `75e17d9` → 分支 `817a02d`）
+
+CLI greedy 160 token（文本比较）；`--benchmark --bench-prefill 1024 --bench-decode 128 --bench-runs 3`，ABBA。
+
+| 模型 / 后端 / 放置 | greedy 文本 | prefill tok/s 基线→分支 | decode tok/s 基线→分支 |
+|---|---|---|---|
+| gemma-4-E4B Q8_0 / ggml_cuda / `--tp 2` | 完全相同 | 6539 → 6450 | 105.3 → 105.7 |
+| gemma-4-E4B Q8_0 / ggml_cuda / `--layer-split 2` | 完全相同 | 5732 → 5769 | 85.7 → 85.5 |
+| gemma-4-E4B Q8_0 / cuda / `--tp 2` | 完全相同 | 441 → 463 | 42.5 → 40.5 |
+| gemma-4-E4B Q8_0 / cuda / `--layer-split 2` | 完全相同 | 3817 → 3971 | 74.7 → 75.0 |
+| Qwen3.5-9B Q4_K_M / ggml_cuda / `--tp 2` | 完全相同 | 4412 → 4563 | 122.4 → 121.7 |
+| Qwen3.5-9B Q4_K_M / ggml_cuda / `--layer-split 2` | 完全相同 | 4044 → 4132 | 89.8 → 88.0 |
+| Qwen3.5-9B Q4_K_M / cuda / `--tp 2` | 完全相同 | 418 → 404 | 59.4 → 60.0 |
+| Qwen3.5-9B Q4_K_M / cuda / `--layer-split 2` | 完全相同 | 3524 → 3537 | 91.9 → 91.8 |
+| Qwen3.6-35B-A3B Q4_K_M / ggml_cuda / `--tp 2` | 完全相同 | 4829 → 4879 | 112.5 → 113.3 |
+| Qwen3.6-35B-A3B Q4_K_M / ggml_cuda / `--layer-split 2` | 完全相同 | 4783 → 4762 | 110.1 → 109.7 |
+| Qwen3.6-35B-A3B Q4_K_M / cuda / `--tp 2` | 完全相同 | 571 → 573 | 50.2 → 48.3 |
+| Qwen3.6-35B-A3B Q4_K_M / cuda / `--layer-split 2` | 完全相同 | 4831 → 4777 | 129.7 → 129.7 |
+
+引擎路径（`ConcurrentDecodeBench`，`ggml_cuda --tp 2`，N=1/N=4 各 2 次重复）：N=1 与 N=4 吞吐在两棵树上相同（Gemma 4 N=4 合计 274–278 → 271–273，Qwen3.5 287–293 → 280–288，Qwen3.6 231–244 → 248–249）；Gemma 4 与 Qwen3.5 的 N=4 请求全部与单独运行一致（8/8）；Qwen3.6 MoE 的 N=4 在基线为 6/8、4/8，分支为 4/8、4/8——与单卡时相同的、基线既有的 batched MoE 行为（8.2）。
+
+### 9.3 Diffusion A/B（基线 `75e17d9` → 分支 `817a02d`，即 D02/D05/D07/D09 的 diffusion 迁移之后）
+
+CLI，固定 seed；图像比较 ffmpeg 解码后的像素，视频比较解码后的全部帧，音频比较 WAV 样本。
+
+| 用例 | 设置 | 输出 | 时间 s 基线→分支（含加载） |
+|---|---|---|---|
+| Qwen-Image 2.1 Q4_K_M，t2i | ggml_cuda，1024²，20 步 | 逐像素相同 | 27.6 → 26.3 |
+| 同上，`--tp 2` | ggml_cuda | 逐像素相同 | 36.9 → 36.3 |
+| 同上，`--layer-split 2` | ggml_cuda | 逐像素相同（且与单卡相同） | 26.5 → 27.0 |
+| Qwen-Image 2.1 Turbo Q5_K_S | ggml_cuda，1024² | 逐像素相同 | 15.5 → 15.2 |
+| Qwen-Image 2.1 edit（参考图 + 指令） | ggml_cuda，20 步，`TS_QWEN21_EDIT_NOISE=seed` | 逐像素相同 | 118.6 → 118.8 |
+| MiniMax-H3-Image Q4_K_M | cuda，1024² | 逐像素相同 | 30.9 → 26.4 |
+| 同上 | ggml_cuda | 逐像素相同 | 12.4 → 11.5 |
+| 同上，`--tp 2` | cuda | 逐像素相同 | 54.0 → 54.5 |
+| 同上，`--layer-split 2` | cuda | 逐像素相同 | 26.4 → 27.2 |
+| LTX 2.5 distilled，512×320×33 | cuda | 帧与音频均相同 | 25.8 → 24.7 |
+| 同上，`--tp 2` | cuda | 帧与音频均相同 | 55.4 → 52.1 |
+| 同上，`--layer-split 2` | cuda | 帧与音频均相同 | 25.3 → 24.8 |
+| Wan 2.2 TI2V-5B Turbo，640×352×33 | ggml_cuda | 帧相同 | 18.9 → 15.5 |
+| MiniMax-H3 视频（fl2va），384×224×13，4 步 | cuda | 帧与音频均相同 | 30.4 → 27.0 |
+| 同上，`--tp 2` | cuda | 帧与音频均相同 | 44.5 → 40.4 |
+| 同上，`--layer-split 2` | cuda | 帧与音频均相同 | 27.7 → 27.7 |
+
+32 次运行全部退出码 0。抽查输出：Qwen-Image 与 MiniMax-H3-Image 均生成雪地中的狐狸；Qwen-Image edit 把柱子改为绿色并在右上角加了太阳，与指令一致。
+
+### 9.4 测试套件（2×A40，`TS_TEST_GGML_BACKEND=cuda`）
+
+| 运行 | 提交 | 通过 | 失败 | 跳过 |
+|---|---|---|---|---|
+| 全量 | `408c7a0` | 15728 | 3 | 901 |
+
+单卡 A40 上跳过 955 个；双卡上多出的约 50 个多 GPU 测试运行。3 个失败均已查明，均不是本分支引入：
+
+- `Qwen35RuntimeTests.DirectCudaTensorParallelDecodeReplaysItsRecording(dense)`：本机 P2P DMA 自检失败，规约走 host，无法录制 CUDA graph；基线在本机上同样失败（同一输出 “0 recordings … its recording failed”）。
+- `PendingDeviceCopyTests.AFailedPreloadLeavesNoUnwrittenDeviceCopy` 与 `DeviceResidencyTests.AReleasedAddressBindsTheNewBytesOnTheDevice`：单独运行时通过；在全量中，此前某个 2 GPU 的 GGML 测试在进程内留下多设备 native 状态（`g_device_count > 1`），`TSGgml_DownloadDeviceCopyRanges` 在该状态下返回 -1——这一拒绝在基线的 native 代码中已存在，是 D05 所述“一进程一份 GGML TP 设备状态”的表现。
+
+同一轮中真实运行并通过的 2 GPU 测试包括 D08 的 `ASubgroupSharesTheParentsDevicesAndRefusesOtherDevicesPartials` 和新增的 `AGroupRunsOnThePlacementsDeviceList`（rank 0 在 GPU 1、rank 1 在 GPU 0 时按 rank 顺序求和正确）。为在 2 GPU 上运行 3/4-rank 子组测试而尝试的“多个 rank 共用一块 GPU”测试模式在 hybrid 测试中触发 CUDA 700 非法访问并污染进程，已删除（`408c7a0`）；3/4 GPU 子组仍需相应硬件。
+
+### 9.5 与 main 的合并
+
+main 在 `75e17d9` 之后合入 Inkling 2 的视觉输入（`d2f467c`），其 prompt 展开写成 `ModelMultimodalInjector` 的方法，与 D09（注入器不引用家族、由边界测试保证）冲突。解决方式：注入器保持分支版本，Inkling 2 的展开移入 `Models/Inkling2/Inkling2MultimodalPrompt.cs`，经 `IMultimodalPromptContext` 完成，逻辑不变（同一 image token、同样就地展开为图像行、同一缓存与 vision span）；`Inkling2RuntimeModel` 的 expander 改接上下文。main 对共享 decoder（`StreamInputReadsMediaRows`）、模板与 vision tower 的其余修改自动合并。合并提交 `b384ab8`。
+
+合并后本地全量（ggml-cpu）：**14135 通过，0 失败**，1469 跳过；`TensorAgent.Tests`：1668 通过，0 失败，172 跳过。
