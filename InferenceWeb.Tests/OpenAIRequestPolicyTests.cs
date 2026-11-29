@@ -151,12 +151,17 @@ public sealed class OpenAIRequestPolicyTests : IDisposable
     // template) primes <think>\n and the model closes it with </think>.
     // Muse-Glimmer was refused the same way on its --thinking re-run; its answer message
     // always opened with "<|start|>assistant to=user<|message|>".
+    // Qwen 3.5 / 3.6 / 3.8 was refused too: its thinking-on prompt ends in an open <think>\n
+    // block, which the model closes with </think>.
     [Theory]
     [InlineData("gemma4", "<channel|>")]
     [InlineData("nemotron_h", "</think>")]
     [InlineData("nemotron_h_moe", "</think>")]
     [InlineData("nemotron_h_omni", "</think>")]
     [InlineData("muse-glimmer", "to=user<|message|>")]
+    [InlineData("qwen35", "</think>")]
+    [InlineData("qwen35moe", "</think>")]
+    [InlineData("qwen3next", "</think>")]
     public async Task ReasoningFamilies_AcceptResponseFormatWithThinking(string architecture, string trigger)
     {
         Assert.Equal(trigger, OutputParserFactory.GrammarActivationTrigger(architecture, enableThinking: true));

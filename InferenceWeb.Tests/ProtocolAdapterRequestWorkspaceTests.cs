@@ -131,7 +131,7 @@ public sealed class ProtocolAdapterRequestWorkspaceTests : IDisposable
     [InlineData("deepseek41", "json_object", 404)]
     [InlineData("deepseek41", "json_schema", 404)]
     [InlineData("deepseek4", "json_object", 400)]
-    [InlineData("qwen35", "json_schema", 400)]
+    [InlineData("qwen35", "json_schema", 404)]
     public async Task ThinkingJson_RequiresProtocolWithDelayedGrammar(string architecture, string format, int status)
     {
         string responseFormat = format == "json_object" ? "{\"type\":\"json_object\"}"
