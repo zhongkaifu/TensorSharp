@@ -6,7 +6,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
-using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace TensorSharp.Runtime;
@@ -143,7 +142,7 @@ public partial class GgufFile
         int workers = (int)Math.Clamp((total + Chunk - 1) / Chunk, 1, Math.Max(1, threads));
         long share = (total + workers - 1) / workers;
         long read = 0;
-        Parallel.For(0, workers, new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = cancel }, worker =>
+        RunReaders(workers, worker =>
         {
             long begin = worker * share, end = Math.Min(total, begin + share), position = 0, local = 0;
             byte[] buffer = ArrayPool<byte>.Shared.Rent(Chunk);
@@ -173,7 +172,80 @@ public partial class GgufFile
                 Interlocked.Add(ref read, local);
             }
         });
+        cancel.ThrowIfCancellationRequested();
         return read;
+    }
+
+    /// <summary>
+    /// Copy the mapped bytes at <paramref name="pointer"/> (inside one of this checkpoint's views) to
+    /// <paramref name="destination"/> with explicit parallel reads of the file, or return false when the
+    /// pointer is in no view. A copy through the mapping faults under the view's page advice: a table
+    /// advised for random access reads 4 KB a fault, and Flash Next's 28.8 GB PLE table had not finished
+    /// copying 15 s into a run on an A40 VM's NVMe with a cold page cache, while the first answer's rows
+    /// queued behind it (a 4-row verify 124-184 ms instead of 23). These reads ignore that advice and run
+    /// on threads of their own (<see cref="RunReaders"/>). Throws <see cref="OperationCanceledException"/>
+    /// when <paramref name="cancel"/> fires, and the read's exception when one fails (the destination is
+    /// then partly written).
+    /// </summary>
+    public unsafe bool TryCopyMapped(IntPtr pointer, long bytes, IntPtr destination, int threads,
+        CancellationToken cancel = default)
+    {
+        if (bytes <= 0 || destination == IntPtr.Zero || !TryResolveMapped(pointer, bytes, out GgufFile file, out long offset))
+            return false;
+        const int Chunk = 8 << 20;
+        long pieces = (bytes + Chunk - 1) / Chunk, next = -1;
+        SafeFileHandle[] handles = file.ReadHandles();
+        RunReaders((int)Math.Clamp(pieces, 1, Math.Max(1, threads)), worker =>
+        {
+            SafeFileHandle handle = handles[worker % ReadHandlePoolSize];
+            for (long piece; (piece = Interlocked.Increment(ref next)) < pieces && !cancel.IsCancellationRequested;)
+            {
+                long at = piece * Chunk, end = Math.Min(bytes, at + Chunk);
+                while (at < end)
+                {
+                    int got = RandomAccess.Read(handle, new Span<byte>((void*)(destination + (nint)at), (int)(end - at)), offset + at);
+                    if (got <= 0)
+                        throw new EndOfStreamException($"{file._path}: {end - at} bytes short at offset {offset + at}.");
+                    at += got;
+                }
+            }
+        });
+        cancel.ThrowIfCancellationRequested();
+        return true;
+    }
+
+    /// <summary>
+    /// Run <paramref name="body"/> for workers 0..<paramref name="workers"/>-1 on threads of their own (the
+    /// caller runs worker 0) and return when all have; the first failure is rethrown. Storage readers block
+    /// for most of their time: run as thread-pool work they hold the pool's threads, and a decode step's
+    /// parallel row reads (Qwen3.8 Flash Next's PLE rows) then ran on the step's own thread, one fault
+    /// after another, behind them.
+    /// </summary>
+    public static void RunReaders(int workers, Action<int> body)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        if (workers <= 1)
+        {
+            body(0);
+            return;
+        }
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
+        void Run(int worker)
+        {
+            try { body(worker); }
+            catch (Exception e) { Interlocked.CompareExchange(ref failure, System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e), null); }
+        }
+        var threads = new Thread[workers - 1];
+        for (int i = 0; i < threads.Length; i++)
+        {
+            int worker = i + 1;
+            threads[i] = new Thread(() => Run(worker), 256 * 1024) { IsBackground = true, Name = "gguf-reader" };
+            threads[i].Start();
+        }
+        Run(0);
+        foreach (Thread thread in threads)
+            thread.Join();
+        failure?.Throw();
     }
 
     /// <summary>Default reader count for warming: one per pooled handle. The readers mostly wait on

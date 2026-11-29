@@ -71,6 +71,10 @@ public sealed class Dsv4DenseRowInvarianceTests
     // whole super-blocks.
     [InlineData(IQ4_NL, 640, 2560)]
     [InlineData(Q8_0, 640, 2560)]
+    // Flash Next's hyper-connection mixers as Q8_0 copies (TS_Q4E_HC_Q8=1, the CUDA preset): the 4 x 2560 streams down to
+    // the 320-wide bottleneck and back up.
+    [InlineData(Q8_0, 10240, 320)]
+    [InlineData(Q8_0, 320, 10240)]
     [InlineData(IQ4_XS, 5120, 512)]
     [InlineData(MXFP4, 5120, 512)]
     public void EveryRowOfABatchedCall_IsTheOneRowCallBitForBit(int ggmlType, int inDim, int outDim)
