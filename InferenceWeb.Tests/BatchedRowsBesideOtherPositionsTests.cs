@@ -208,30 +208,32 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         if (Environment.GetEnvironmentVariable("TS_TEST_TAP_FILTER") is { Length: > 0 } filter)
             runtime.ProductTapPrefixesForTests = filter == "none" ? Array.Empty<string>() : filter.Split(',', StringSplitOptions.RemoveEmptyEntries);
         var products = new Dictionary<string, Dictionary<string, float[]>>();
-        float[][] FirstDecode(int other, string tag)
+        // TS_TEST_APART_OTHERS: the other sequences' prompt lengths (comma-separated; default one of 256 tokens).
+        int[] others = (Environment.GetEnvironmentVariable("TS_TEST_APART_OTHERS") is { Length: > 0 } list
+            ? list.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse) : new[] { 256 }).ToArray();
+        float[][] FirstDecode(int[] besides, string tag)
         {
             var unified = Assert.IsAssignableFrom<IUnifiedBatchModel>(model);
-            string a = "a" + tag, b = "b" + tag;
+            int n = 1 + besides.Length;
+            string[] ids = Enumerable.Range(0, n).Select(s => (s == 0 ? "a" : "b" + s) + tag).ToArray();
+            int[] at = new int[n];
             var one = new float[1][];
-            unified.EnsureSequenceSlot(a, 512);
-            Assert.True(unified.TryForwardUnified(new[] { a }, new[] { Prompt(256, 0) }, new[] { 0 }, one));
-            if (other > 0)
+            for (int s = 0; s < n; s++)
             {
-                unified.EnsureSequenceSlot(b, 512);
-                Assert.True(unified.TryForwardUnified(new[] { b }, new[] { Prompt(other, 1) }, new[] { 0 }, one));
+                int length = s == 0 ? 256 : besides[s - 1];
+                unified.EnsureSequenceSlot(ids[s], 512);
+                Assert.True(unified.TryForwardUnified(new[] { ids[s] }, new[] { Prompt(length, s) }, new[] { 0 }, one));
+                at[s] = length;
             }
-            string[] ids = other > 0 ? new[] { a, b } : new[] { a };
-            int[][] tokens = other > 0 ? new[] { new[] { Token(0, 0) }, new[] { Token(1, 0) } } : new[] { new[] { Token(0, 0) } };
-            int[] at = other > 0 ? new[] { 256, other } : new[] { 256 };
-            var logits = new float[ids.Length][];
+            int[][] tokens = Enumerable.Range(0, n).Select(s => new[] { Token(s, 0) }).ToArray();
+            var logits = new float[n][];
             Assert.True(unified.TryForwardUnified(ids, tokens, at, logits));
             float[][] rows = runtime.LayerCapturesForTests.Select(c => c.AsSpan(0, hidden).ToArray()).ToArray();
             products[tag] = runtime.ProductCapturesForTests;
-            runtime.OnSequenceReleased(a);
-            if (other > 0) runtime.OnSequenceReleased(b);
+            foreach (string id in ids) runtime.OnSequenceReleased(id);
             return rows.Append(logits[0]).ToArray();
         }
-        float[][] alone = FirstDecode(0, "x"), again = FirstDecode(0, "y"), beside = FirstDecode(256, "z");
+        float[][] alone = FirstDecode(Array.Empty<int>(), "x"), again = FirstDecode(Array.Empty<int>(), "y"), beside = FirstDecode(others, "z");
         runtime.CaptureLayersForTests = null;
         runtime.ProductTapPrefixesForTests = null;
         runtime.DecodeAdvanceDisabled = false;
@@ -248,7 +250,7 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
             return parts.Count == 0 ? "bit for bit" : string.Join(", ", parts);
         }
         string control = Report(alone, again), apart = Report(alone, beside);
-        _output.WriteLine($"Flash Next on {backend}: alone twice: {control}; alone against beside: {apart}");
+        _output.WriteLine($"Flash Next on {backend}: alone twice: {control}; alone against beside {string.Join("/", others)}: {apart}");
         // The weight products whose first row parts (in emission order), with their largest difference.
         var partedProducts = new List<string>();
         if (products.TryGetValue("x", out var px) && products.TryGetValue("z", out var pz) && px != null && pz != null)
