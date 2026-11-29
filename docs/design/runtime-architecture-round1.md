@@ -405,3 +405,7 @@ Flash Next 在 `ggml_cuda` 上的 N=4 第一次测得分支 128.6 / 129.5（7/8�
 **服务端端到端（`eng/serving-e2e.py`）**：
 - `qwen3.8-27b-cuda-dflash2.json`（`ggml_cuda` + DFlash2）：两棵树均 13/14，`agent_loop` 在两棵树上都未通过（模型给出的修复不含期望的 `return a + b`，属于该量化模型的回答）；cached token 数逐轮相同；时延在波动范围内。
 - `qwen3.8-flash-next-cuda.json`（`cuda` + 共享 MTP）：两棵树均 13/14，`stream_identity` 在两棵树上都未通过（同一 greedy 请求两次结果不同，即上文 MTP governor 的时序敏感性）；cached token 数逐轮相同（agent loop 0 / 459 / 504 / 560 / 667，multi-turn 0 / 3554 / 3577 / 3601 / 3622）；首个冷请求 TTFT 3.9 → 7.8 s 来自 8.7 节所述的持久化前缀缓存不对称（`bin-new` 新构建、缓存目录为空），其余场景时延相同或更低。
+
+### 9.8 第二次与 main 合并（`4ded960`）
+
+main 又合入 #432（Qwen 3.5 / 3.6 / 3.8 在 `</think>` 之后启用结构化输出语法）与 #433（推理阶段的遥测）。两者与分支无冲突；新代码不从环境变量读取配置，也不绕过统一执行契约（只在引擎中增加了推理阶段的遥测钩子），无需改写。合并后本地定向测试（Qwen35Thinking、Reasoning、Telemetry、OpenAI、ProtocolAdapter、ChatGeneration、InferenceEngine、UnifiedContract、AdmissionPlan、MultimodalInjector、ConfigurationScope）997 通过、0 失败。2×A40 复查：Qwen3.8-27B（`ggml_cuda`）与 Flash Next（`cuda`）的 greedy 文本与合并前的分支逐字节相同（41.2 / 67.4 tok/s）；Qwen3.8-27B + DFlash2 的服务端端到端 13/14（`json_object`、`json_schema` 通过；`agent_loop` 与基线相同地未通过），cached token 数不变。
