@@ -1744,10 +1744,17 @@ namespace TensorSharp.Models
 
         private void TapProductForTests(GraphStep step, string weight, int y)
         {
-            if (_productTaps == null || step.InFusedRegion || _productTaps.ContainsKey(weight)) return;
+            if (_productTaps == null) return;
             long outDim = _quantWeights.TryGetValue(weight, out QuantizedWeight q) ? q.Ne1 : _weights.TryGetValue(weight, out Tensor t) ? t.Sizes[0] : 0;
-            if (outDim <= 0) return;
-            _productTaps[weight] = step.Output(step.Cont(step.View2(y, outDim, 1, outDim * sizeof(float), 0)), outDim);
+            TapNodeForTests(step, weight, y, outDim);
+        }
+
+        /// <summary>Tests: the first <paramref name="rowFloats"/> values (the step's first row) of <paramref name="node"/> under
+        /// <paramref name="name"/> in <see cref="ProductCapturesForTests"/> (the first tap of a name; not in a fused region).</summary>
+        private void TapNodeForTests(GraphStep step, string name, int node, long rowFloats)
+        {
+            if (_productTaps == null || step.InFusedRegion || rowFloats <= 0 || _productTaps.ContainsKey(name)) return;
+            _productTaps[name] = step.Output(step.Cont(step.View2(node, rowFloats, 1, rowFloats * sizeof(float), 0)), rowFloats);
         }
 
         /// <summary>Trace layers [<paramref name="from"/>, <paramref name="to"/>) (one pipeline stage), then
@@ -1804,8 +1811,11 @@ namespace TensorSharp.Models
                 if (_hasMixer[layer])
                 {
                     int normed = EmitBlockInput(step, layer, h, BlockSite.Mixer, out int mixContext);
+                    TapNodeForTests(step, $"L{layer}.mixer.in", normed, hiddenSize);
                     int mix = _recurrentLayer[layer] ? EmitRecurrentMixer(step, layer, normed) : EmitAttention(step, layer, normed);
+                    TapNodeForTests(step, $"L{layer}.mixer.out", mix, hiddenSize);
                     h = EmitBlockOutput(step, layer, h, BlockSite.Mixer, mixContext, mix);
+                    TapNodeForTests(step, $"L{layer}.stream.mixer", h, width);
                 }
                 // The last layer's feed-forward over the rows the head reads only (PrunesLastLayerRows).
                 if (prune && layer == Config.NumLayers - 1)
@@ -1816,8 +1826,11 @@ namespace TensorSharp.Models
                 if (_hasFfn[layer])
                 {
                     int ffnIn = EmitBlockInput(step, layer, h, BlockSite.Ffn, out int ffnContext);
+                    TapNodeForTests(step, $"L{layer}.ffn.in", ffnIn, hiddenSize);
                     int ffn = EmitFeedForward(step, layer, ffnIn, ffnContext);
+                    TapNodeForTests(step, $"L{layer}.ffn.out", ffn, hiddenSize);
                     h = EmitBlockOutput(step, layer, h, BlockSite.Ffn, ffnContext, ffn);
+                    TapNodeForTests(step, $"L{layer}.stream.ffn", h, width);
                 }
                 step.Boundary(h);
             }

@@ -316,10 +316,12 @@ namespace tsg
     }
 
     // Strata's route tail skip (STRATA_ROUTE_TAIL_SKIP, on by default there since 0.1.42; on by default here by the
-    // user's decision of 2026-11-08): a missed expert - one the tier does not hold at the start of a decode or verify
-    // step - that every row of the step routes at rank TS_MOE_ROUTE_TAIL_SKIP or lower (0-based, the router's
-    // descending top-k; default 7, the 8th to 10th of 10) is neither read nor computed, and its routes contribute
-    // nothing (no renormalization, as Strata). Answers become approximate (Strata: KL 0.003-0.006 against the exact
+    // user's decision of 2026-11-08): a row's route to a missed expert - one the tier does not hold at the start of a
+    // decode or verify step - at rank TS_MOE_ROUTE_TAIL_SKIP or lower (0-based, the router's descending top-k; default
+    // 7, the 8th to 10th of 10) contributes nothing (no renormalization, as Strata), decided for each row alone: a row's
+    // sum does not depend on what its batchmates route (it had been decided by every row of the step, so a row's tail
+    // route counted beside a row that routed the same expert higher). A missed expert no row routes higher is neither
+    // read nor computed. Answers become approximate (Strata: KL 0.003-0.006 against the exact
     // run, ~98% top-1 agreement on 2-3-bit packs). Not applied at prompt widths, when the tier holds every expert, or
     // when it holds TS_MOE_TAIL_SKIP_MAX_CACHED percent of them or more (default 90). Read per step: a test toggles it.
     namespace
@@ -483,31 +485,33 @@ namespace tsg
         // Between segments: nothing the accelerator still runs reads the slots.
         if (tier_adapt_enabled()) tier_adapt(tier, ids, routes);
 
-        // The tail skip: the missed experts this step routes only at a low rank, decided against the slots as the step
-        // starts (before the window reads below).
-        static thread_local std::vector<std::int32_t> s_skip;   // skipped experts (a step routes a few dozen)
+        // The tail skip, decided against the slots as the step starts (before the window reads below): each route of a
+        // missed expert at a low rank (s_skip_route), and the missed experts every route of which is one (s_skip: not read).
+        static thread_local std::vector<std::int32_t> s_skip;        // skipped experts (a step routes a few dozen)
+        static thread_local std::vector<std::uint8_t> s_skip_route;  // 1: the route contributes nothing
         s_skip.clear();
+        s_skip_route.assign(routes, 0);
         if (const int skip_rank = route_tail_skip_rank(tier, T, n_used); skip_rank > 0)
         {
             for (std::size_t i = 0; i < routes; ++i)
+                if (tier.slot_of[ids[i]] < 0 && static_cast<int>(i % n_used) >= skip_rank) s_skip_route[i] = 1;
+            for (std::size_t i = 0; i < routes; ++i)
             {
                 const int e = ids[i];
-                if (tier.slot_of[e] >= 0 || static_cast<int>(i % n_used) < skip_rank) continue;
-                if (std::find(s_skip.begin(), s_skip.end(), e) != s_skip.end()) continue;
+                if (!s_skip_route[i] || std::find(s_skip.begin(), s_skip.end(), e) != s_skip.end()) continue;
                 bool tail_only = true;
                 for (std::size_t j = 0; j < routes && tail_only; ++j)
-                    if (ids[j] == e && static_cast<int>(j % n_used) < skip_rank) tail_only = false;
+                    if (ids[j] == e && !s_skip_route[j]) tail_only = false;
                 if (tail_only) s_skip.push_back(e);
             }
         }
         auto skipped = [&](int e) {
             return !s_skip.empty() && std::find(s_skip.begin(), s_skip.end(), e) != s_skip.end();
         };
-        if (!s_skip.empty())
         {
             long long n = 0;
-            for (std::size_t i = 0; i < routes; ++i) n += skipped(ids[i]) ? 1 : 0;
-            g_tail_skipped.fetch_add(n, std::memory_order_relaxed);
+            for (std::size_t i = 0; i < routes; ++i) n += s_skip_route[i];
+            if (n > 0) g_tail_skipped.fetch_add(n, std::memory_order_relaxed);
         }
 
         // Window: give every routed expert that has no slot one, evicting the
@@ -626,11 +630,12 @@ namespace tsg
             {
                 const std::size_t i = static_cast<std::size_t>(r) * n_used + k;
                 const int slot = tier.slot_of[row[k]];
-                if (slot >= 0 && !is_deferred(slot)) { row_slots[k] = slot; s_hot_w[i] = weights[i]; continue; }
+                // A skipped route whose expert another row reads: its own slot, weight 0 (0 x a whole slot adds nothing).
+                if (slot >= 0 && !is_deferred(slot)) { row_slots[k] = slot; s_hot_w[i] = s_skip_route[i] ? 0.0f : weights[i]; continue; }
                 if (slot >= 0)
                 {
                     row_b[nb] = slot;
-                    s_hot_w_b[static_cast<std::size_t>(r) * hm.hot_b + nb] = weights[i];
+                    s_hot_w_b[static_cast<std::size_t>(r) * hm.hot_b + nb] = s_skip_route[i] ? 0.0f : weights[i];
                     ++nb;
                 }
                 for (;;)
@@ -648,7 +653,7 @@ namespace tsg
                 }
                 row_slots[k] = next_free++;
                 if (slot >= 0) continue;          // deferred: computed in the second group
-                if (skipped(row[k])) continue;    // the tail skip: weight 0, nothing to compute
+                if (s_skip_route[i]) continue;    // the tail skip: weight 0, nothing to compute
                 ++s_cold_count[r];
                 if (first_cold < 0) first_cold = row[k];
             }
@@ -713,7 +718,7 @@ namespace tsg
             for (int k = 0; k < n_used; ++k)
             {
                 const int e = row[k];
-                if (tier.slot_of[e] >= 0 || skipped(e)) continue;
+                if (tier.slot_of[e] >= 0 || s_skip_route[static_cast<std::size_t>(r) * n_used + k]) continue;
                 if (n == 0) pad = e;
                 cold_ids[static_cast<std::size_t>(r) * cold_used + n] = e;
                 cold_weights[static_cast<std::size_t>(r) * cold_used + n] = weights[static_cast<std::size_t>(r) * n_used + k];

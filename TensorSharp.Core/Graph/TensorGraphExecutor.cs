@@ -2929,7 +2929,8 @@ namespace TensorSharp.Graph
                 here[i] = stream || host.IsResident(layer, ids[i]) ? (byte)1 : (byte)0;
                 anyDevice |= here[i] != 0;
             }
-            // The host's routes, less those the route-tail skip leaves out (an expert every row routes at the rank or lower):
+            // The host's routes, less those the route-tail skip leaves out (a row's route at the rank or lower, decided for each
+            // row alone, so a row's sum never depends on what the other rows route; an expert no row routes higher is not read):
             // decode steps and verify windows only (TailSkipMaxRows, as GGML's tiers apply it; never a prompt chunk), and
             // not the one-projection relu(up)^2 experts (Nemotron-H's): GGML keeps no tier for them, so it computes every
             // route, and Strata's rank 7 of 10 was measured on the gated models' top 8 to 10 (of Super VL's 22 routes a
@@ -2938,12 +2939,7 @@ namespace TensorSharp.Graph
             int tail = stream || rows > TailSkipMaxRows || activation == 3 ? 0 : host.TailSkipRank(layer);
             if (tail > 0)
                 for (int i = 0; i < routes; i++)
-                {
-                    if (skip[i] != 0 || ids[i] < 0) continue;
-                    bool high = false;
-                    for (int j = 0; j < routes && !high; j++) high = ids[j] == ids[i] && j % k < tail;
-                    if (!high) skip[i] = 1;
-                }
+                    if (skip[i] == 0 && ids[i] >= 0 && i % k >= tail) skip[i] = 1;
             bool anyHost = false;
             for (int i = 0; i < routes; i++) anyHost |= skip[i] == 0 && ids[i] >= 0;
 

@@ -147,6 +147,9 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
         native.Set("TS_MOE_TIER_ADAPT", "0");
         using ModelBase model = ModelBase.Create(Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_MODEL")!, backend);
         using var invariant = RowInvariantGgml(backend);
+        // TS_TEST_TRACE_EVERY_STEP=1: no decode step runs as a kept step advanced to its positions.
+        if (Environment.GetEnvironmentVariable("TS_TEST_TRACE_EVERY_STEP") == "1")
+            Assert.IsAssignableFrom<StandardDecoderModel>(model).DecodeAdvanceDisabled = true;
         var failures = new List<string>();
         List<float[]> first = RowsOfA(model, 256, 0, "c0"), again = RowsOfA(model, 256, 0, "c1");
         bool control = Enumerable.Range(0, Steps).All(i => first[i].AsSpan().SequenceEqual(again[i]));
@@ -242,9 +245,9 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
                 double worst = 0;
                 for (int i = 0; i < x.Length; i++) worst = Math.Max(worst, Math.Abs(x[i] - z[i]));
                 partedProducts.Add($"{name} {worst:E2}");
-                if (partedProducts.Count == 8) break;
+                if (partedProducts.Count == 12) break;
             }
-        _output.WriteLine($"Flash Next on {backend}: {px?.Count ?? 0} products tapped; first parting: " +
+        _output.WriteLine($"Flash Next on {backend}: {px?.Count ?? 0} nodes tapped; first parting: " +
             (partedProducts.Count == 0 ? "none" : string.Join(", ", partedProducts)));
         Assert.Equal("bit for bit", control);
         Assert.Equal("bit for bit", apart);
