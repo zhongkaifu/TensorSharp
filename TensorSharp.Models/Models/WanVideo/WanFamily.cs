@@ -246,7 +246,7 @@ namespace TensorSharp.Models.WanVideo
             var vae = (WanVideoCodec)videoCodec;
             _model.Report(j.Request, "image-encode", 0, j.Steps, "VAE encode");
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            RgbImage resized = ImageIO.Resize(j.Image, j.Width, j.Height);
+            RgbImage resized = QwenImage.ImageIO.Resize(j.Image, j.Width, j.Height);
             int zc = j.LatentChannels, hw = (j.Lh / 2) * (j.Lw / 2);
             if (j.Ti2v)
             {

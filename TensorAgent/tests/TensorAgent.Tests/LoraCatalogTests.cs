@@ -110,6 +110,14 @@ public sealed class LoraCatalogTests : IDisposable
             "mesh pattern, and the app's speed plug-in is linoyts' (minimax-h3-image-pdmd-2step); kept for ComfyUI parity on the CLI and server",
         ["minimax-h3-image-seedreamstyle"] =
             "a style adapter the CLI and server validated (row parity, a perf arm) but D7 leaves out of the app, which offers pDMD only",
+        ["wan-2.2-ti2v-5b-turbo"] =
+            "the app offers the same 4-step distillation merged into its own checkpoint (wan2.2-ti2v-5b-turbo-q8), which runs " +
+            "without the plug-in's extra products; the plug-in is for the CLI and server, on the base TI2V-5B checkpoint",
+        ["wan-2.2-i2v-a14b-lightning-high"] =
+            "the app offers a 4-step distilled A14B checkpoint pair (wan2.2-i2v-a14b-lightx2v-q4km); the Lightning pair is for " +
+            "the CLI and server, on the base A14B experts",
+        ["wan-2.2-i2v-a14b-lightning-low"] =
+            "the low-noise half of the Lightning pair above, for the CLI and server",
     };
 
     [Fact]
