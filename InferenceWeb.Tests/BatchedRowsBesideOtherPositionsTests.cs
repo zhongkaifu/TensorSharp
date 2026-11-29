@@ -132,16 +132,26 @@ public sealed class BatchedRowsBesideOtherPositionsTests : IDisposable
 
     /// <summary>Opt-in, on the real Qwen3.8 Flash Next (TS_TEST_QWEN4EXP_MODEL) on TS_TEST_QWEN4EXP_BACKEND (default
     /// ggml_cuda): sequence a's decode rows alone and beside b, for prompt lengths around and past a 256-row window bucket.
-    /// Reports each pair's first differing row and its largest difference; holds every pair to the rows alone.</summary>
+    /// Reports each pair's first differing row and its largest difference; holds every pair to the rows alone. The expert
+    /// tiers' history- and batch-dependent shortcuts are off (the route-tail skip decides per step over every row's routes,
+    /// adaptive tiers move experts between kernels as the routes go), as they would part the rows by design; a's rows alone
+    /// twice are the control.</summary>
     [ModelFact("TS_TEST_QWEN4EXP_MODEL")]
     public void RealFlashNextRowsBesideOtherPositions()
     {
         BackendType backend = Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_BACKEND") == "cuda" ? BackendType.Cuda : BackendType.GgmlCuda;
         using var env = new EnvScope();
         env.Set("MAX_CONTEXT", "32768");
+        using var native = new NativeEnvScope();
+        native.Set("TS_MOE_ROUTE_TAIL_SKIP", "0");
+        native.Set("TS_MOE_TIER_ADAPT", "0");
         using ModelBase model = ModelBase.Create(Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_MODEL")!, backend);
         using var invariant = RowInvariantGgml(backend);
         var failures = new List<string>();
+        List<float[]> first = RowsOfA(model, 256, 0, "c0"), again = RowsOfA(model, 256, 0, "c1");
+        bool control = Enumerable.Range(0, Steps).All(i => first[i].AsSpan().SequenceEqual(again[i]));
+        _output.WriteLine($"Flash Next on {backend}, a's rows alone twice: {(control ? "bit for bit" : "DIFFERENT")}");
+        if (!control) failures.Add("the control (a alone twice) differs");
         int pair = 0;
         foreach ((int a, int b) in new[] { (9, 9), (9, 16), (256, 256), (256, 264), (264, 256), (100, 300), (300, 300) })
         {
