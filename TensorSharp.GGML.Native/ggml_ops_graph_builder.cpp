@@ -296,9 +296,6 @@ namespace
         std::vector<BufferHandle> ephemeral;
         struct Alias { ggml_tensor* node; ggml_tensor* base; std::size_t offset; ggml_tensor* fallback; };
         std::vector<Alias> aliases;
-        // Row-invariant decode (row_invariant_decode): a one-row input with a zero row beside it, by the input, for every
-        // quantized product that reads it.
-        std::unordered_map<const ggml_tensor*, ggml_tensor*> padded_rows;
         // Host-expert pauses (OP_MOE_HOST, tsg::HostMoeSegment) and the node each segment ends after.
         std::vector<tsg::HostMoeSegment> host_moe;
         // Per pause, nodes expanded after its route weights and before its ids: views that keep a fused router
@@ -426,42 +423,17 @@ namespace
     /// matrices take each row on the broadcast axis (one mul_mat_vec_f column a row) and experts one row at a time, GLM 5.3
     /// Flash's span-graph rule (ggml_ops_precision_policy.h); the price is reading each float matrix once a row and the
     /// experts' launches a row: Qwen3.8 Flash Next's four-request decode on an A40 ran at 111 tok/s against 139 with its
-    /// BF16 hyper-connection matrices, 130 against 143 with their Q8_0 copies, so it is off unless asked for. Quantized
-    /// dense matrices keep ggml's product (mul_mat_vec_q computes 1-4 columns with one warp layout on NVIDIA, but a short
-    /// row's one-column launch takes its small-K layout, and a one-column gate and up product may fuse its GLU).
+    /// BF16 hyper-connection matrices, 130 against 143 with their Q8_0 copies (one request 61.9 against 62.6), so it is off
+    /// unless asked for. Quantized dense matrices keep ggml's product: mul_mat_vec_q computes 1-4 columns with one warp
+    /// layout on NVIDIA, but a one-column launch over a row its block covers in one pass takes its small-K layout (K < 128
+    /// vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0) and may fuse a gate and up product with its GLU.
+    /// Running a one-row product beside a zero row puts it on the 2-4 column layout, but cost one request 13% (Flash Next,
+    /// Q8_0 hyper-connections) and changed none of its measured rows, so it is not done.
     std::atomic<int> g_row_invariant_decode{0};
 
     bool row_invariant_decode() { return g_row_invariant_decode.load(std::memory_order_relaxed) != 0 && g_backend_type == BACKEND_TYPE_CUDA; }
 
     bool decode_size(std::int64_t rows) { return rows >= 2 && rows <= TSG_PRECISION_DECODE_COLUMNS; }
-
-    /// A quantized matrix's decode-size product (1-8 rows) with every row on mul_mat_vec_q's layout of 2-4 columns. Up to 4
-    /// columns share one warp count and K split, but a one-column launch whose K one block pass covers takes its small-K
-    /// layout instead (a warp a row: K < 128 vdr qk / qi, 4096 values for Q2_K, Q3_K, IQ4_XS and Q2_0, 2048 for Q4_0 / Q4_K,
-    /// at bb877c0), and may fuse a gate and up product with its GLU; 5-8 columns take two warps. So one row runs with a zero
-    /// row beside it (one input copy for every product that reads it) and 5-8 rows as a 4-row product and the rest: each
-    /// row's sums are those of every other width, and the matrix is still read once a product.
-    ggml_tensor* quantized_decode_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
-    {
-        ggml_context* ctx = g->ctx;
-        auto product = [&](ggml_tensor* part) -> ggml_tensor*
-        {
-            if (part->ne[1] != 1) return ggml_mul_mat(ctx, w, ggml_is_contiguous(part) ? part : ggml_cont(ctx, part));
-            ggml_tensor*& padded = g->padded_rows[part];
-            if (padded == nullptr)
-            {
-                ggml_tensor* row = ggml_is_contiguous(part) ? part : ggml_cont(ctx, part);
-                padded = ggml_concat(ctx, row, ggml_scale(ctx, row, 0.0f), 1);
-            }
-            ggml_tensor* r = ggml_mul_mat(ctx, w, padded);
-            return ggml_view_2d(ctx, r, r->ne[0], 1, r->nb[1], 0);
-        };
-        const std::int64_t rows = x->ne[1];
-        if (rows <= 4) return product(x);
-        ggml_tensor* head = ggml_view_2d(ctx, x, x->ne[0], 4, x->nb[1], 0);
-        ggml_tensor* tail = ggml_view_2d(ctx, x, x->ne[0], rows - 4, x->nb[1], 4 * x->nb[1]);
-        return ggml_concat(ctx, product(head), ggml_cont(ctx, product(tail)), 1);
-    }
 
     ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
 
@@ -480,9 +452,6 @@ namespace
             if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
             return ggml_reshape_2d(g->ctx, r, r->ne[0], x->ne[1]);
         }
-        if (row_invariant_decode() && x->ne[1] >= 1 && x->ne[1] <= TSG_PRECISION_DECODE_COLUMNS && x->ne[2] == 1 && x->ne[3] == 1
-            && w->ne[2] == 1 && w->ne[3] == 1 && x->type == GGML_TYPE_F32 && ggml_is_quantized(w->type) && !tsg::bonsai_any_transform())
-            return quantized_decode_product(g, w, x);
         ggml_tensor* r = weight_product_as_ggml(g, w, x);
         if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
         return r;

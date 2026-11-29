@@ -4025,9 +4025,12 @@ internal enum GgmlIndexReductionOp
         /// <summary>
         /// Decode-size steps (2-8 rows) on ggml-cuda compute every row as its one-row step does: float matrices with each row
         /// on the broadcast axis, products of experts one row at a time (the shared runtime's graph builder). A batched
-        /// greedy request then decodes what it decodes alone, at the price of reading float matrices once a row: Qwen3.8 Flash
-        /// Next's four-request decode on an A40 ran at 111 tok/s against 139 (BF16 hyper-connection matrices), 130 against 143
-        /// (their Q8_0 copies). Off by default; <c>TS_GGML_ROW_INVARIANT_DECODE=1</c> turns it on at context creation.
+        /// greedy request then decodes what it decodes in these steps alone, at the price of reading float matrices once a row:
+        /// Qwen3.8 Flash Next's four-request decode on an A40 ran at 111 tok/s against 139 (BF16 hyper-connection matrices), 130
+        /// against 143 (their Q8_0 copies), one request at 61.9 against 62.6. Quantized matrices keep ggml's products, and a
+        /// family's other kernels theirs: Flash Next's logits still part from the one-row step's beside another sequence, though
+        /// its four greedy requests decoded their solo streams. Off by default; <c>TS_GGML_ROW_INVARIANT_DECODE=1</c> turns it on
+        /// at context creation.
         /// </summary>
         public static void SetRowInvariantDecode(bool enabled) => TSGgml_SetRowInvariantDecode(enabled ? 1 : 0);
 
