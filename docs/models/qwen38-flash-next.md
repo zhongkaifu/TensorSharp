@@ -111,6 +111,31 @@ Further notes:
 - `Qwen4ExpModel`'s goldens on the synthetic fixtures (`InferenceWeb.Tests/Fixtures/Qwen4ExpLegacy`) hold the runtime
   to its numerics.
 
+### On the runtime on an M5 Pro, 2026-11-30
+
+The Apple Silicon preset (`config/qwen3.8-flash-next.json`: GSQ-RCO `Q2_0` and the DFlash2 drafter on `ggml_metal`),
+48 GB M5 Pro, ggml `bb877c0c`:
+
+- **Quality.** A six-prompt greedy batch (fact, arithmetic, Chinese, code, an ordered list, a 3K-token needle) answers
+  all six, its text byte-identical on `main` and this branch. Through the server (`eng/qwen38-engine-bench.py`): short
+  chat, JSON object and schema, single and parallel tool calls, multi-turn (2.8-3.0K cached tokens a turn, follow-up
+  TTFT 0.42-0.66 s), long generation and 2 / 4 concurrent requests pass; one of two runs of the image case read 7319 as
+  7219; `quality_tasks` fails, the 2-bit model's known sums.
+- **Speed through the server**, the expert tier pinned at 22.4 GB (`TS_MOE_HOT_TIER_GB`, 93% of the profiled routes):
+  long-generation decode 55-67 tok/s on code, 36-41 on prose, 26-30 copying a passage; a 4.86K-token prompt's first
+  token 5.4-5.7 s; two requests at once 36-39 tok/s in all, four 43-47 (the removed engine measured 55-56 on 2026-11-09).
+  `main` measures the same.
+- **The tier follows the memory macOS can give at load.** With 24.4 GB of it (other work left 7 GB compressed) the
+  planner kept 11.2 GB of experts, 74% of the routes, and four requests ran 34-38 tok/s.
+- **`--benchmark`** (512-token prompt, 128 fixed tokens, no drafter): 794 / 38.4 tok/s. llama.cpp master `77783978`
+  on the same files, `llama-bench --n-cpu-moe 32` (random tokens, so other routes): 318 / 26.8.
+- **A model reached through symbolic links** (a Hugging Face snapshot, a folder of links) was sized by its links:
+  the routing profile's identity read 262 bytes for the two shards, so the load ran window-only expert slots (decode
+  29 against 33 tok/s, the needle's prompt 4.8 against 3.2 s). Model files are now sized through their links
+  (`ModelFileLength`).
+- `--backend mlx` stays refused: 66 GB of files on a 48 GB Mac, and no MLX kernels for the indexer, the
+  hyper-connections or the n-gram table.
+
 > **Historical sections.** The dated sections below that describe the GGML backends record `Qwen4ExpModel`, which was
 > removed on 2026-11-13. That covers its token span, arenas, retained holders, one-token verify-row kernels and expert
 > cache. Its GGML-only switches went with it (the verify-row kernels and commit, the arena decode, the QSA pool cache

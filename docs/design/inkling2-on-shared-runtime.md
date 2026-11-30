@@ -184,6 +184,7 @@ Open after milestone 1:
 - **Speed:** fused kernels for the attention (the relative bias computed on the fly instead of gathered from a
   per-step distance index, which grows with the context), the depth mixes, the loop controllers and the convolutions;
   a decode step is ~12K ggml nodes, most of them small. The 4-bit experts of ggml-org's IQ4_NL GGUF already run.
+  ggml_cuda has the fused kernels since; `ggml_metal` runs the graph with fewer ops (section 5).
 - **Runtime contract:** the per-op path, tensor parallelism, layer split, expert offload, and the DSpark drafter.
 
 ## 4. Images
@@ -232,3 +233,57 @@ Validation (`Inkling2VisionTests`, `Inkling2RuntimeTests.MediaRowsSkipTheEmbeddi
   -56.764 and -56.038.
 - Synthetic Inkling 2 decoders, plain and looped, with four queued media rows: against the reference with those rows
   taken unnormed, relative L2 9.1e-7 and 1.1e-5; against it with the rows normed like tokens, 0.32 and 0.54.
+
+## 5. Apple silicon (`ggml_metal`), 2026-11-30
+
+ggml-metal hosts no TensorSharp kernels inside a graph, so on the Mac Inkling 2 runs the region ops, not the fused nodes
+of `ggml_cuda`. The ops changed to what llama.cpp's graph does (master `77783978`, `src/models/inkling2.cpp`):
+
+- **Attention** (`EmitAttentionCore`): one `SoftMaxExt` takes the scale, the relative bias plus the mask as its mask (one
+  plane per head) and the zero sink as `sinks` (ggml_soft_max_add_sinks; the schema's new optional operand, served by
+  ggml-cpu, -metal, -cuda and -vulkan and by the managed executor). The scale, two sums, a zero column joined to the
+  scores and the probabilities copied back out were five ops, two of them score-sized copies in a prompt chunk.
+- **The values** of a decode-wide step (up to 8 rows) transpose as the cache holds them (F16), where they widened to F32
+  and transposed that: 14 bytes moved a value, 48 times a token, over a window that grows with the context. Prompt
+  chunks and block-quantized caches keep the F32 operands.
+- **The clip** is `L2Norm` and `Scale` (x min(1, t / |x|) = t x / max(|x|, t)), where it was nine ops. The managed
+  executor's `L2Norm` now computes the schema's x / max(|x|, eps); it computed x / sqrt(|x|^2 + eps^2), equal only for a
+  negligible eps, and no model used it before.
+- **The loop controller** norms x and the message as two rows of one RMS norm; **the messages** of a looped run are
+  mixed once (the attention's three and the FFN's one read the same bank); **the depth mixes** norm the stream's slots
+  where they are on backends whose norms read strided rows.
+
+Apple M5 Pro 48 GB, ggml `bb877c0c`, `--benchmark --bench-prefill N --bench-decode 128 --bench-runs 3
+--bench-fixed-tokens`, against llama.cpp master `77783978` (`llama-bench -fa 0`, its fastest; `-fa 1` decodes 22.1
+tok/s, 12.5 at a 4K depth: ggml-metal's flash attention with a mask per head):
+
+| tok/s | before | after | llama.cpp |
+|---|---|---|---|
+| IQ4_NL, prompt 512 | 463 | 531 | 576 |
+| IQ4_NL, decode | 23.7 | 28.5 | 37.6 |
+| IQ4_NL, prompt 4096 / decode there | 347 / 15.7 | 435 / 21.3 | 434 (pp512 at depth 4096) / 34.6 |
+| Q8_0, prompt 512 / decode | 467 / 21.4 | 531 / 25.3 | 577 / 32.4 |
+| Q8_0, prompt 4096 / decode there | 348 / 14.6 | 435 / 19.5 | |
+
+- **Quality:** a six-prompt greedy batch at the template's default effort (0.9; fact, arithmetic, Chinese, code, an
+  ordered list, a 3K-token needle) answers all six on both quants, before and after. The text differs from before past
+  the changed rounding; one needle's reasoning ran 120 tokens longer and needed a 900-token budget.
+- **The synthetic checkpoints** match the double-precision reference as before: `Inkling2RuntimeTests` relL2 a row
+  1.1e-3..5.2e-2 on ggml_metal, 4.7e-7..2.9e-5 on ggml_cpu, 7e-7..3.7e-5 on the managed executor.
+- **The server** (`eng/inkling2/server_e2e.py`, IQ4_NL with the DSpark drafter): the six checks pass (the answer and
+  the reasoning apart, whole and streamed; a tool call and its answer; the follow-up reuses 94 of 106 prompt tokens).
+  Four concurrent requests (`eng/concurrent-parity.py`) 47.5 tok/s in all against 43.6 before (lone 30.6 against 27.2),
+  51.6 with the drafter; two of four match their lone text, as before (batched products round differently).
+- **The DSpark drafter on Metal** (the checkpoint's `mtp.safetensors` through `eng/inkling2/dspark_to_gguf.py`; the
+  converter reads only `model.llm.unembed.weight` of the target): a 512-token essay 31.1 -> 32.3 tok/s (acceptance 52%),
+  a code answer 31.8 -> 48.6 tok/s (68%, the same text as plain greedy). Windows of 3 and 7 drafts measure the same.
+
+Left on the Mac:
+
+- **Decode is 76% of llama.cpp's, and falls with the context.** The values' product reads the window transposed, and
+  the cache holds it the other way, so every decode step transposes each run's window (40 sliding runs of up to 1,536
+  cells, 8 global runs of the whole context). llama.cpp's non-flash cache keeps V transposed (`v_trans`). A transposed
+  value cache in the shared runtime touches its ring writes, slot copies and prefix snapshots; not done here.
+- **`--backend mlx` stays refused.** With the refusal lifted the shared runtime's MLX executor answers the six prompts
+  correctly (IQ4_NL, 31 GB wired at most) but decodes 8.4 tok/s and prefills ~27 tok/s: its experts and attention need
+  MLX work first.

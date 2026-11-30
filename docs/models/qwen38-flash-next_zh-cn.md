@@ -93,6 +93,17 @@ erf 选项已随旧实现移除。见[图像验证指南](../../eng/validation/q
   约早 60 ms 完成，但 decode 速率为 54.4 对 57.1 tok/s（尚未解决）。
 - `Qwen4ExpModel` 在合成 fixture 上的 golden（`InferenceWeb.Tests/Fixtures/Qwen4ExpLegacy`）约束运行时的数值结果。
 
+### 运行时在 M5 Pro 上的验证，2026-11-30
+
+Apple Silicon 预设（`config/qwen3.8-flash-next.json`：GSQ-RCO `Q2_0` 加 DFlash2 草稿模型，`ggml_metal`），48 GB M5 Pro，ggml `bb877c0c`：
+
+- **质量。** 六个贪心提示（事实、算术、中文、代码、有序列表、3K token 的大海捞针）全部答对，`main` 与本分支输出逐字节相同。经服务端（`eng/qwen38-engine-bench.py`）：短对话、JSON object 与 schema、单个与并行工具调用、多轮（每轮缓存 2.8-3.0K token，后续轮 TTFT 0.42-0.66 s）、长生成以及 2 / 4 路并发均通过；图像用例两次中有一次把 7319 读成 7219；`quality_tasks` 失败，即 2-bit 模型已知的求和错误。
+- **服务端速度**，专家层固定为 22.4 GB（`TS_MOE_HOT_TIER_GB`，覆盖 93% 的已记录路由）：长生成 decode 代码 55-67 tok/s、散文 36-41、复述段落 26-30；4.86K token 提示的首 token 5.4-5.7 s；2 路并发合计 36-39 tok/s，4 路 43-47（已移除的引擎 2026-11-09 测得 55-56）。`main` 测得相同结果。
+- **专家层大小取决于加载时 macOS 能给出的内存。** 只有 24.4 GB 时（其他工作留下 7 GB 压缩内存），规划器保留 11.2 GB 专家、覆盖 74% 路由，4 路并发为 34-38 tok/s。
+- **`--benchmark`**（512 token 提示，128 个固定 token，无草稿模型）：794 / 38.4 tok/s。llama.cpp master `77783978` 在相同文件上 `llama-bench --n-cpu-moe 32`（随机 token，路由不同）：318 / 26.8。
+- **经符号链接访问的模型**（Hugging Face 快照、由链接组成的目录）曾按链接本身计算大小：路由档案的标识把两个分片记为 262 字节，加载因而只用窗口专家槽（decode 29 对 33 tok/s，needle 提示 4.8 对 3.2 s）。模型文件现在穿过链接计算大小（`ModelFileLength`）。
+- `--backend mlx` 仍然拒绝：66 GB 文件放在 48 GB 的 Mac 上，且索引器、超连接与 n-gram 表都没有 MLX kernel。
+
 > **历史章节。** 下文描述 GGML 后端的带日期章节记录的是 `Qwen4ExpModel`，它已于 2026-11-13 移除，包括其 token span、arena、保留 holder、单 token verify 行 kernel 与专家缓存。其 GGML 专属开关随之移除（verify 行 kernel 与行提交、arena decode、QSA 池缓存与稀疏注意力、显式按层切分、PLE 预取、Metal 融合、erf 视觉 merger 与保留缓存预算），专家缓存的 `TS_HOST_MOE_EXPERT_CACHE_*` 以及调试 dump 也一并移除；下文按作用描述这些开关。现在设置这些开关会让服务端或 CLI 在启动时报错退出并给出移除说明。`--backend cuda` 过去加载的直连 CUDA 引擎（`Qwen4ExpCudaModel`，即 Q4e kernel）随后也已移除；下文关于它的章节同样是历史记录，其开关现在会让服务端或 CLI 在启动时报错退出（见[单卡放不下专家时的直接 CUDA 引擎](#单卡放不下专家时的直接-cuda-引擎2026-11-07)）。
 > 不带日期的章节描述运行时的行为；其中引用的 2026-11-13 之前的数据测于已移除的实现。
 
