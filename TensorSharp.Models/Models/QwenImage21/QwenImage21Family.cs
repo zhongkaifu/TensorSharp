@@ -237,7 +237,7 @@ namespace TensorSharp.Models.QwenImage21
             ArgumentNullException.ThrowIfNull(image);
             if (ReferenceEquals(_last.Source, image) && _last.Canvas == canvas) return _last.Copy;
             var (w, h) = QwenImage21Canvas.ReferenceDimensions(image, canvas.Sampling.Width, canvas.Sampling.Height);
-            RgbImage copy = ImageIO.Resize(image, w, h);
+            RgbImage copy = QwenImage.ImageIO.Resize(image, w, h);
             _last = (image, canvas, copy);
             return copy;
         }
