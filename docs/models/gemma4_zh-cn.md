@@ -403,6 +403,12 @@ prompt 分块与 decode 行是同一个计算图程序的不同宽度。同一�
 在直连 CUDA 上，decode 行的路由专家作为一个融合区域运行（`GraphFusion.GegluRoutedExperts`：融合 stack 的 MoE decode kernel，dp4a），
 在 A40 上把 26B-A4B 的 decode 从 34 提高到 80 tok/s。
 
+只读取各序列最后一行的 prompt 步，只在这些行上运行 E 系列的 KV 共享尾部层，与 llama.cpp 计算图从 `n_layer_kv_from_start` 起的做法相同（`StandardDecoderModel.PrunesKvSharedRows`）：E2B 35 层中的后 20 层、E4B 42 层中的后 18 层只读取更早层的缓存、不写入缓存，其余行在这些层上的计算没有任何读者。尾部之前，残差流、per-layer embedding 与位置都裁到最后一行，每个共享层读取其源层掩码的最后一行。在 M5 Pro（`ggml_metal`）上，E2B Q8_0 的 pp512 从 4,439 提高到 10,529 tok/s（llama.cpp 9,867），E4B IQ4_XS 从 2,231 提高到 3,662（llama.cpp 3,660），所有检查提示的贪心输出逐字节不变；3.3K token 提示的首 token 时间 E2B 771 -> 319 ms，E4B 1,449 -> 927 ms。decode 步、验证窗口、起草步以及读取每一行 logits 的步保留全部行。
+
+单设备上，MoE 层对 dense 与路由两路输出分别做 norm 后相加，与 llama.cpp 计算图一致；张量并行的各 rank 仍保留 `[dense | routed]`，以便只做一次 all-reduce（此前单设备也先拼接，再把两半各复制出来）。26B-A4B `ggml_metal` 的 pp512 从 2,088 提高到 2,228 tok/s（llama.cpp 2,218），贪心输出不变。
+
+在 MLX 上，属于 MLX 自有布局的路由专家（26B-A4B 的 QAT Q4_0、Q4_K、Q8_0 等）从每个 stack 的**一份**设备副本运行，由加载器代替各成员的副本创建：decode 行的 top K 及其权重留在设备上，专家以 gather 乘积运行（`MlxGraphExecutor.TryGegluRoutedExperts`，MLX 的 `gather_qmm`，激活为 F16，避免每次调用都把整个 stack 的 F16 scale 扩宽），prompt 的专家乘积则使用 stack 的切片。26B-A4B 的 decode 从 31.2 提高到 73.5 tok/s（`ggml_metal` 80.3），峰值 wired 内存不变（22 GB）。在 MLX 上 per-layer token 表保留为文件中的块，在主机上精确 gather（少用 2.3-2.8 GB MLX 内存）；主机块已释放的表从执行器的副本 gather（`MlxGraphExecutor.QuantizedRows`），此前第一步就会失败。
+
 ## 9. 内存与 KV cache
 
 KV 共享层没有自己的缓存。运行时支持的所有缓存类型都可用，包括块量化类型（`q8_0`、`q4_0`；旧模型会拒绝它们并回退到 `f16`）：
@@ -493,6 +499,17 @@ assistant 是一个逐 token 的家族草稿器（[`Gemma4RuntimeModel.Assistant
 | 12B UD-Q4_K_XL，ggml_cuda | 65-72 | 1.5-2.3 倍 | 52-86 % | 0.7-1.4 倍 |
 | 26B-A4B UD-Q4_K_XL，ggml_cuda | 114-141 | 0.9-1.4 倍 | 44-89 % | 0.6-0.9 倍 |
 
+在 Apple silicon（M5 Pro；贪心，400 token 的散文与代码模块）上，草稿头的默认草稿窗口为 `ggml_metal` 3、MLX 5（`Gemma4RuntimeModel.SpecPreferredDraftWindow`）。投机器默认的 8 个草稿会产生 9 行验证，恰好超出 ggml-metal 少行乘积核（`mul_mv_ext`，2-8 行；IQ4_XS 没有）一行，每次验证花费 2.2-2.9 个普通步，草稿头反而变慢：
+
+| 模型 | `ggml_metal` 3 个草稿（8） | MLX 5 个草稿（8） |
+|---|---|---|
+| E2B Q8_0 | 1.25 / 1.98 倍（0.91 / 1.72） | 0.92 / 1.59 倍（0.89 / 1.34） |
+| E4B IQ4_XS | 1.14 / 1.83 倍（0.91 / 1.33） | 0.92 / 1.46 倍（0.92 / 1.15） |
+| 12B UD-Q4_K_XL | 1.68 / 2.32 倍（1.01 / 2.02） | 1.57 / 2.70 倍（1.28 / 2.47） |
+| 26B-A4B UD-Q4_K_XL | 1.25 / 1.64 倍（散文 0.90） | 0.93 / 1.26 倍（0.80 / 0.87） |
+
+（散文 / 代码，相对普通贪心的解码速度；除近似平局外输出与普通贪心一致。）MLX 上 26B-A4B 的验证窗口以及并发请求的 decode 行在设备上路由专家（`MlxGraphExecutor.TryDeviceRoutedExperts`，最多 16 行）；此前每层都把路由读回主机（任何窗口都只有 0.85-0.92 倍，4 个并发请求合计 63 tok/s，而单个请求为 68，现在为 120）。
+
 启用方式就是 `--draft-model` 文件本身；关闭（`--no-spec`）与调参（`--spec-draft` / `--spec-pmin`）使用共享标志，`TensorSharp.Cli`
 与 `TensorSharp.Server` 都由同一个 [`SpeculativeCliFlags`](../../TensorSharp.Runtime/Speculative/SpeculativeCliFlags.cs) 解析；其他算法见
 [投机解码](../../FEATURES_zh-cn.md#投机解码)（`--spec-type ngram` 完全不需要草稿 GGUF）。
@@ -550,4 +567,4 @@ E4B 在该边界上的行为（2026-09-16 验证活动，B10）改为在采样�
   注意力的分段 flash kernel 及其逐层的 mask cells（每个局部层比旧模型的 partition kernel 多约 5 us）。其他检查点与后端都快于旧模型。
 - 新进程中 12B / 26B-A4B 在 `ggml_cuda` 上的第一次长 prefill 需要为其步骤形状编译计算图（以及惰性上传专家）；预热后的 prefill 是
   旧模型的 1.5-2.4 倍。
-- 本次迁移没有在 Metal、Vulkan、MLX 与多 GPU 放置的真实硬件上运行。
+- 本次迁移没有在 Vulkan 与多 GPU 放置的真实硬件上运行。之后在 M5 Pro（48 GB，ggml `bb877c0c` / v1.1.1）上运行了 Apple silicon（`ggml_metal`、`mlx`）：E2B Q8_0、E4B IQ4_XS、12B UD-Q4_K_XL 与 26B-A4B UD-Q4_K_XL 在两个后端上都正确回答 6 个贪心提示（事实、算术、中文、代码、列表、2.5K 词的 needle），MLX 的输出与 Metal 相同；在第 8、9 节的修复之前，E2B 与 E4B 在 MLX 上第一步就失败。MTP 起草、图片与音频未在该机器上重跑。

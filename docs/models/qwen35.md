@@ -683,6 +683,12 @@ Measured on an M5 Pro (48 GB), Qwen3.8-27B GGUF with the DFlash2 Q4_K_M drafter 
 a 2.3K-token prompt and 512-token answers; speculative numbers are the second request of one
 process (kernels compiled).
 
+- **Routed experts of the UD IQ2_XXS MoE quants.** Qwen3.6-35B-A3B UD-IQ2_XXS keeps its gate/up experts in IQ2_XXS and
+  its down experts in IQ2_S (37 layers) and IQ3_S (3), and MLX had a batched routed-expert kernel for IQ2_XXS only: every
+  decode layer read its router logits back to route on the host and ran its 8 down products one at a time. The batched
+  kernels now cover all three formats (`MlxNative.IQuantMoeMatmulBatched`, the per-weight kernel's dot at the chosen
+  expert's offset: each route's bits are its expert's own product), and the IQ2_XXS gate/up product fuses the SiLU on the
+  same layout: decode 38.1 -> 86.0 tok/s (ggml_metal 86.9, llama.cpp 85.5), the 6-prompt quality set unchanged.
 - **Low-bit types on the device.** Unsloth's UD-IQ3_XXS keeps 1.2 GB of its 10.9 GB in Q2_K, Q3_K,
   IQ2_XS, IQ1_S and IQ1_M, which had no MLX kernels and ran on the CPU managed-dequant path. They
   now have device kernels (`MlxLowBitQuantKernels.cs`, the dequant arithmetic of
