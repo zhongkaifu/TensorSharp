@@ -562,6 +562,10 @@ seconds. All 12 runs per backend gave the earlier pipeline's frames byte for byt
   and on A14B's first expert, and about 2.5 s at A14B's switch, on `ggml_cuda`. Done one value at a time it took 4–7 s;
   the factors and the frames are the same bits either way.
 
+- **The TensorAgent app's form.** The app hands the engine each plug-in's weights from its own store with the config
+  beside them (Lightning as two such specs), planned by `LoraSelection.Plan`. On `ggml_cuda` and `cuda` those specs give
+  the same frames, bit for bit, as the configs passed as `--lora`, for the TI2V-5B Turbo and A14B Lightning cases above.
+
 Not validated: Metal, Vulkan, and the A14B T2V and Wan 2.1 14B checkpoints.
 
 ## Performance

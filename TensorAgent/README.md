@@ -610,7 +610,12 @@ and **I2V A14B LightX2V** entries need no plug-in and are faster, so the sheet o
 none. A choice made for another Wan entry sits out the clip and says why ("Turbo 4-Step sits
 out: Wan 2.2 TI2V 5B Turbo is step-distilled already"; "Lightning 4-Step sits out: made for
 Wan 2.2 I2V A14B"). Turbo and Lightning never share a model, so both can be on, each applying
-to its own model's clips.
+to its own model's clips. On an A40 (ggml `bb877c0`), the specs the app's own planner
+(`LoraSelection.Plan`) hands the engine from its store make the same frames, bit for bit, as
+the CLI's config spelling, on `ggml_cuda` and `cuda`. That covers TI2V 5B Q8_0 with Turbo at
+1280×704×49 (t2v and i2v) and I2V A14B Q4_K_M with Lightning at 640×384×17 (i2v), each in 4
+steps. They are the frames the engine's LoRA validation measured. No run in the app's own
+window (iPhone, iPad, Mac or Windows) is recorded, and Metal is not validated.
 
 **LTX 2.5.** The experimental **LTX 2.5 Distilled** entry uses the same composer,
 saved chat and inline video/audio result. Its default preview is 17 frames at 24 fps,

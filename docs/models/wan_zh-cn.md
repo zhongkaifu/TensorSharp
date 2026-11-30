@@ -485,6 +485,10 @@ A14B 各行比较的是预热后的运行：每组的第一次运行要从磁盘
   第一次预测时并行完成：在 `ggml_cuda` 上 TI2V-5B 与 A14B 第一个专家约 1 秒，A14B 切换处约
   2.5 秒。逐值处理时需要 4–7 秒；两种方式得到的因子与帧逐位相同。
 
+- **TensorAgent 应用的形式。** 应用把每个插件的权重从自己的存储目录交给引擎，配置放在权重旁边（Lightning 为两个这样的
+  spec），由 `LoraSelection.Plan` 规划。在 `ggml_cuda` 与 `cuda` 上，这些 spec 与把配置作为 `--lora` 传入时生成的
+  帧逐位相同，覆盖上面的 TI2V-5B Turbo 与 A14B Lightning 用例。
+
 未验证：Metal、Vulkan，以及 A14B T2V 与 Wan 2.1 14B 检查点。
 
 ## 性能
