@@ -47,6 +47,8 @@ printf '%s\n' "${cuda_version}"
 CHECK_GB10_CUDA
 
 # Keep the unmodified upstream pin on the precision-aware MMQ API used by our Q8 kernels.
+# ggml v1.1.1 (bb877c0c), the release the other release builds fetch by default;
+# the native sources need its ggml_top_k_mask.
 ENV DOTNET_ROOT=/usr/share/dotnet \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_NOLOGO=1 \
@@ -56,7 +58,7 @@ ENV DOTNET_ROOT=/usr/share/dotnet \
     TENSORSHARP_GGML_NATIVE_CUDA_ARCHITECTURES=121a-real \
     TENSORSHARP_CUDA_ARCH=compute_121 \
     TENSORSHARP_CUDNN=OFF \
-    TENSORSHARP_GGML_GIT_REF=da8e2a54b919557b816b1c2beb432ccb766f7ce0 \
+    TENSORSHARP_GGML_GIT_REF=bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4 \
     TENSORSHARP_GGML_NO_UPDATE=1
 
 ARG GGML_BUILD_JOBS=2

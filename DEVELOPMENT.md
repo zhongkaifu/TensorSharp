@@ -270,9 +270,10 @@ The macOS 27 SDK compiles Metal shaders as Metal 4.1 by default, and its address
 
 `eng/Dockerfile.gb10` builds this checkout's main solution and native GGML/CUDA
 code on a **native Linux ARM64 Docker builder**. It pins CUDA 13.4.3 components, .NET SDK
-10.0.401 and unmodified GGML revision `da8e2a54b919557b816b1c2beb432ccb766f7ce0`.
-This revision provides the CUDA MMQ precision configuration API used by
-TensorSharp's Q8 activation kernels; keep the fetched upstream checkout unchanged.
+10.0.401 and unmodified GGML revision `bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`
+(ggml v1.1.1, the release the other release builds fetch by default). This revision
+provides the CUDA MMQ precision configuration API used by TensorSharp's Q8 activation
+kernels and the `ggml_top_k_mask` op; keep the fetched upstream checkout unchanged.
 Precision kernels remain in TensorSharp-owned code; the build checks that the
 fetched ggml working tree is unchanged.
 The SDK and clean Ubuntu images are pinned by digest; NVIDIA's signed repository
