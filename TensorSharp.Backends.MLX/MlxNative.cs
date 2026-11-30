@@ -3898,6 +3898,19 @@ if (simd_id == 0) {
             });
         }
 
+        /// <summary>mlx.core.take_along_axis: per row of <paramref name="indices"/> the elements of <paramref name="input"/> it names
+        /// along <paramref name="axis"/> (a router's top K logits of each row).</summary>
+        internal static MlxArray TakeAlongAxis(MlxArray input, MlxArray indices, int axis)
+        {
+            if (!input.IsValid || !indices.IsValid)
+                throw new ArgumentException("MLX take_along_axis inputs must be valid arrays.");
+            return MlxWorker.Shared.Invoke(() =>
+            {
+                Check(mlx_take_along_axis(out MlxArray result, input, indices, axis, DefaultStream()), "running MLX take_along_axis");
+                return result;
+            });
+        }
+
         internal static MlxArray TakeAxis(MlxArray input, MlxArray indices, int axis)
         {
             if (!input.IsValid || !indices.IsValid)
@@ -4311,6 +4324,26 @@ if (simd_id == 0) {
                     MlxOptionalInt.Some(bits),
                     modePtr,
                     DefaultStream()), "running MLX quantized matmul");
+                return result;
+            });
+        }
+
+        /// <summary>
+        /// MLX's gathered quantized product (mlx.core.gather_qmm): for each route r, x[lhsIndices[r]] ([.., M, K]) times the
+        /// expert matrix w[rhsIndices[r]] (w [E, N, K packed], transposed), [routes, M, N]. A null <paramref name="lhsIndices"/>
+        /// broadcasts x over the routes. The routed experts of one or a few rows run as one dispatch, their ids read on the
+        /// device.
+        /// </summary>
+        internal static MlxArray GatherQuantizedMatmul(MlxArray x, MlxArray weight, MlxArray scales, MlxArray biases, MlxArray lhsIndices,
+            MlxArray rhsIndices, int groupSize, int bits, string mode, bool sortedIndices)
+        {
+            if (!x.IsValid || !weight.IsValid || !scales.IsValid || !rhsIndices.IsValid)
+                throw new ArgumentException("MLX gather_qmm inputs must be valid arrays.");
+            IntPtr modePtr = GetModePtr(mode);
+            return MlxWorker.Shared.Invoke(() =>
+            {
+                Check(mlx_gather_qmm(out MlxArray result, x, weight, scales, biases, lhsIndices, rhsIndices, true,
+                    MlxOptionalInt.Some(groupSize), MlxOptionalInt.Some(bits), modePtr, sortedIndices, DefaultStream()), "running MLX gather_qmm");
                 return result;
             });
         }
@@ -8591,6 +8624,10 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_fast_rope_dynamic(out MlxArray result, MlxArray input, int dims, [MarshalAs(UnmanagedType.I1)] bool traditional, MlxOptionalFloat baseValue, float scale, MlxArray offsets, MlxArray freqs, MlxStream stream);
 
+        [LibraryImport(LibraryName, EntryPoint = "mlx_take_along_axis")]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int mlx_take_along_axis(out MlxArray result, MlxArray input, MlxArray indices, int axis, MlxStream stream);
+
         [LibraryImport(LibraryName, EntryPoint = "mlx_take_axis")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_take_axis(out MlxArray result, MlxArray input, MlxArray indices, int axis, MlxStream stream);
@@ -8614,6 +8651,12 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
         [LibraryImport(LibraryName, EntryPoint = "mlx_quantized_matmul")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_quantized_matmul(out MlxArray result, MlxArray input, MlxArray weight, MlxArray scales, MlxArray biases, [MarshalAs(UnmanagedType.I1)] bool transpose, MlxOptionalInt groupSize, MlxOptionalInt bits, IntPtr mode, MlxStream stream);
+
+        [LibraryImport(LibraryName, EntryPoint = "mlx_gather_qmm")]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int mlx_gather_qmm(out MlxArray result, MlxArray x, MlxArray weight, MlxArray scales, MlxArray biases,
+            MlxArray lhsIndices, MlxArray rhsIndices, [MarshalAs(UnmanagedType.I1)] bool transpose, MlxOptionalInt groupSize,
+            MlxOptionalInt bits, IntPtr mode, [MarshalAs(UnmanagedType.I1)] bool sortedIndices, MlxStream stream);
 
         [LibraryImport(LibraryName, EntryPoint = "mlx_dequantize")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

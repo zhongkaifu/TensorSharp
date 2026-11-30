@@ -110,6 +110,71 @@ public sealed class MlxMoeBatchedKernelTests
         }
     }
 
+    /// <summary>
+    /// Experts in MLX's own layouts (Q4_0, Q8_0, Q4_K repacked to affine groups) run from ONE device copy of their stack: a
+    /// decode row's routes as one gather_qmm (F16 activations, so the stack's F16 scales are not widened at every call), a
+    /// prompt's expert products as slices of the stack. The stack is used only once the loader made it resident; each route of
+    /// the gathered product is its expert's slice product within the F16 activations' rounding, for the shared input row and
+    /// for a row a route.
+    /// </summary>
+    [MlxTheory]
+    [InlineData(2)]
+    [InlineData(8)]
+    [InlineData(12)]
+    public void GatheredExpertsAreEachExpertsSliceOfTheOneStackCopy(int ggmlType)
+    {
+        const int experts = 6, inDim = 512, outDim = 48;
+        int[] chosen = { 5, 2, 0, 2 };
+        int k = chosen.Length;
+        var random = new Random(ggmlType * 101);
+        byte[] stack = RandomStack(ggmlType, experts, outDim, inDim, random);
+        var x = new float[k * inDim];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(random.NextDouble() * 2 - 1);
+
+        using var allocator = new MlxAllocator();
+        using var blocks = new Blocks(allocator, stack);
+        IntPtr key = blocks.At(0);
+        Assert.True(MlxQuantizedOps.IsStackedExpertFormat(ggmlType));
+        Assert.False(MlxQuantizedOps.HasResidentExpertStack(allocator, key, ggmlType, inDim, outDim, experts));
+        using var ids = new Tensor(allocator, DType.Int32, k);
+        ids.SetElementsAsInt(chosen);
+        using var shared = new Tensor(allocator, DType.Float32, 1, inDim);
+        shared.SetElementsAsFloat(x.AsSpan(0, inDim).ToArray());
+        using (var notYet = new Tensor(allocator, DType.Float32, k, outDim))
+            Assert.False(MlxQuantizedOps.TryGatherExpertMatmul(notYet, shared, null, ids, key, blocks.Data, ggmlType, inDim, outDim, experts, blocks.Bytes));
+
+        MlxQuantizedOps.PreloadQuantizedWeight(allocator, key, blocks.Data, ggmlType, inDim, (long)experts * outDim, blocks.Bytes);
+        Assert.True(MlxQuantizedOps.HasResidentExpertStack(allocator, key, ggmlType, inDim, outDim, experts));
+        using var rows = new Tensor(allocator, DType.Float32, k, inDim);
+        rows.SetElementsAsFloat(x);
+        using var routeRows = new Tensor(allocator, DType.Int32, k);
+        routeRows.SetElementsAsInt(new[] { 0, 1, 2, 3 });
+        foreach (bool rowed in new[] { false, true })
+        {
+            using var gathered = new Tensor(allocator, DType.Float32, k, outDim);
+            Assert.True(MlxQuantizedOps.TryGatherExpertMatmul(gathered, rowed ? rows : shared, rowed ? routeRows : null, ids, key, blocks.Data,
+                ggmlType, inDim, outDim, experts, blocks.Bytes));
+            float[] actual = gathered.GetElementsAsFloat(k * outDim);
+            for (int j = 0; j < k; j++)
+            {
+                using var row = new Tensor(allocator, DType.Float32, 1, inDim);
+                row.SetElementsAsFloat(x.AsSpan((rowed ? j : 0) * inDim, inDim).ToArray());
+                using var single = new Tensor(allocator, DType.Float32, 1, outDim);
+                Assert.True(MlxQuantizedOps.TryAddmmStackedExpert(single, row, key, blocks.Data, ggmlType, inDim, outDim, experts,
+                    blocks.Bytes, chosen[j]));
+                float[] expected = single.GetElementsAsFloat(outDim);
+                double norm = 0, diff = 0;
+                for (int c = 0; c < outDim; c++)
+                {
+                    norm += expected[c] * (double)expected[c];
+                    diff += (actual[j * outDim + c] - expected[c]) * (double)(actual[j * outDim + c] - expected[c]);
+                }
+                double rel = Math.Sqrt(diff / Math.Max(norm, 1e-30));
+                Assert.True(rel <= 2e-3, $"type {ggmlType} rowed {rowed}: route {j} (expert {chosen[j]}) relL2 {rel:E3} against its slice product");
+            }
+        }
+    }
+
     [MlxTheory]
     [InlineData(16)]
     [InlineData(22)]

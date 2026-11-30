@@ -593,6 +593,8 @@ internal static class Dsv41SyntheticModelBuilder
             IQ1_S => (50, true),
             IQ2_S => (82, true),
             21 => (110, true),   // IQ3_S (the down experts of the UD IQ2_XXS quants)
+            2 => (144, false),   // Q4_0 (MLX's stacked-expert tests)
+            12 => (144, false),  // Q4_K
             _ => throw new ArgumentOutOfRangeException(nameof(ggmlType), $"no fixture encoder for ggml type {ggmlType}"),
         };
         if (rowWidth % 256 != 0 || data.Length % rowWidth != 0)

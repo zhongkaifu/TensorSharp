@@ -72,7 +72,7 @@ namespace TensorSharp.MLX
 
         protected override bool Fuses(GraphFusion kind)
             => kind is GraphFusion.DeltaNetPrep or GraphFusion.GatedRmsNorm or GraphFusion.SwigluFfn or GraphFusion.RoutedExperts
-                or GraphFusion.FullAttention or GraphFusion.HeadRotary;
+                or GraphFusion.GegluRoutedExperts or GraphFusion.FullAttention or GraphFusion.HeadRotary;
 
         /// <summary>The delta rule's prep and the gated norm after it as one Metal kernel each
         /// (MlxNative.GraphKernels).</summary>
@@ -80,6 +80,7 @@ namespace TensorSharp.MLX
         {
             if (kind == GraphFusion.SwigluFfn) return TrySwigluFfn(inputs[0], weights, ip, results);
             if (kind == GraphFusion.RoutedExperts) return TryRoutedExperts(inputs[0], inputs[1], weights, ip, results);
+            if (kind == GraphFusion.GegluRoutedExperts) return TryGegluRoutedExperts(inputs, weights, ip, results);
             if (kind == GraphFusion.FullAttention) return TryFullAttention(inputs, fp, results);
             if (kind == GraphFusion.HeadRotary) return TryHeadRotary(inputs, ip, fp, results);
             foreach (Tensor t in inputs)
@@ -189,9 +190,16 @@ namespace TensorSharp.MLX
             if (rows < 1 || x.Sizes[^1] != hidden || logits.ElementCount() != rows * experts || k <= 0 || k >= experts
                 || up.Ne0 != hidden || up.Ne1 != ff || down.Ne0 != ff || down.Ne1 != hidden || up.Ne2 != experts || down.Ne2 != experts)
                 return false;
+            // A few rows (concurrent decode rows, a verify window) route on the device where every stack runs there.
+            if (rows > 1 && rows <= MaxDeviceRouteRows && OnDeviceExperts(gate) && OnDeviceExperts(up) && OnDeviceExperts(down)
+                && TryDeviceRoutedExperts(x, logits, gate, up, down, null, k, gelu: false, gateUpFused: false, results))
+                return true;
             if (rows > 1) return TryRoutedExpertRows(x, logits, gate, up, down, k, (int)rows, results);
             bool batchedGateUp = MlxQuantizedOps.SupportsBatchedMoeMatmul(gate.Format) && up.Format == gate.Format;
             bool batchedDown = MlxQuantizedOps.SupportsBatchedMoeMatmul(down.Format);
+            // Experts in MLX's own layouts (Q4_0, Q4_K, Q8_0, ...): every product one gather_qmm over the stack, the routes on the device.
+            if (!(batchedGateUp && batchedDown) && OnDeviceExperts(gate) && OnDeviceExperts(up) && OnDeviceExperts(down))
+                return TryDeviceRoutedExperts(x, logits, gate, up, down, null, k, gelu: false, gateUpFused: false, results);
 
             Tensor x2 = null, ids = null, routeWeights = null, act = null, upOut = null, downOut = null, output = null;
             try
@@ -243,8 +251,8 @@ namespace TensorSharp.MLX
                         if (top == null) return false;
                         for (int j = 0; j < k; j++)
                         {
-                            CopyRow(act, j, QuantizedMatMul(gate.Expert(top[j]), x2));
-                            CopyRow(upOut, j, QuantizedMatMul(up.Expert(top[j]), x2));
+                            CopyRow(act, j, ExpertMatMul(gate, top[j], x2));
+                            CopyRow(upOut, j, ExpertMatMul(up, top[j], x2));
                         }
                     }
                     Ops.SiLUMul(act, act, upOut);
@@ -262,7 +270,7 @@ namespace TensorSharp.MLX
                     for (int j = 0; j < k; j++)
                     {
                         using Tensor row = act.Narrow(0, j, 1);
-                        CopyRow(downOut, j, QuantizedMatMul(down.Expert(top[j]), row));
+                        CopyRow(downOut, j, ExpertMatMul(down, top[j], row));
                     }
                 }
                 output = new Tensor(Allocator, DType.Float32, 1, hidden);
@@ -289,6 +297,216 @@ namespace TensorSharp.MLX
                 using (Tensor dst = target.Narrow(0, row, 1))
                     Ops.Copy(dst, value);
             }
+        }
+
+        /// <summary>A routed-expert stack this executor runs on the device with the routes' ids there: an IQ format with a
+        /// batched kernel, or one of MLX's own quantized layouts (one device copy of the stack, <see cref="MlxQuantizedOps.IsStackedExpertFormat"/>).</summary>
+        private bool OnDeviceExperts(IGraphExpertWeights set)
+            => set.Data != IntPtr.Zero && (MlxQuantizedOps.SupportsBatchedMoeMatmul(set.Format) || ResidentStack(set));
+
+        /// <summary>A stack in one of MLX's own layouts whose one device copy the loader made.</summary>
+        private bool ResidentStack(IGraphExpertWeights set)
+            => MlxQuantizedOps.IsStackedExpertFormat(set.Format)
+               && MlxQuantizedOps.HasResidentExpertStack((MlxAllocator)Allocator, set.CacheKey, set.Format, set.Ne0, set.Ne1, (int)set.Ne2);
+
+        /// <summary>One expert's product: for a stack in one of MLX's own layouts, a slice of the stack's one device copy (the
+        /// members never get copies of their own beside the one the decode rows' gathered products read).</summary>
+        protected override Tensor ExpertMatMul(IGraphExpertWeights weights, int expert, Tensor x)
+        {
+            if (!DirectProducts && weights.Data != IntPtr.Zero && ResidentStack(weights)
+                && x.Storage is MlxStorage && x.ElementType == DType.Float32 && x.DimensionCount == 2)
+            {
+                // The members have no copies (nor host blocks) of their own: the product must take the stack's slice.
+                using Tensor packed = x.IsContiguous() ? null : Ops.NewContiguous(x);
+                var result = new Tensor(Allocator, DType.Float32, x.Sizes[0], weights.Ne1);
+                if (MlxQuantizedOps.TryAddmmStackedExpert(result, packed ?? x, weights.CacheKey, weights.Data, weights.Format, weights.Ne0,
+                        weights.Ne1, (int)weights.Ne2, weights.Bytes, expert))
+                    return result;
+                result.Dispose();
+                throw new InvalidOperationException($"expert {expert} of a resident {weights.Ne2}-expert stack: its slice product failed");
+            }
+            return base.ExpertMatMul(weights, expert, x);
+        }
+
+        /// <summary>Rows a step may route on the device (decode rows of concurrent requests, a verify window): their routes run as
+        /// gathered products, one each, which read an expert's matrix once a route. A prompt chunk's many routes take the host's
+        /// grouping instead (<see cref="TryRoutedExpertRows"/>: each expert once over its rows).</summary>
+        private const int MaxDeviceRouteRows = 16;
+
+        /// <summary>
+        /// The routes' products of one stack on the device: row r of the result [routes, set.Ne1] is expert ids[r]'s product with
+        /// input row <paramref name="routeRows"/>[r] (null: the one input row, for every route). An IQ stack takes its batched
+        /// kernel (input rows gathered per route where they are not one a route already), one of MLX's own layouts a
+        /// gather_qmm; null where neither applies.
+        /// </summary>
+        private Tensor DeviceExpertProducts(IGraphExpertWeights set, Tensor input, Tensor ids, Tensor routeRows, bool rowPerRoute)
+        {
+            int routes = (int)ids.ElementCount();
+            var result = new Tensor(Allocator, DType.Float32, routes, set.Ne1);
+            Tensor gathered = null;
+            try
+            {
+                bool done;
+                if (MlxQuantizedOps.SupportsBatchedMoeMatmul(set.Format))
+                {
+                    Tensor rows = input;
+                    if (routeRows != null && !rowPerRoute) rows = gathered = Ops.IndexSelect(null, input, routeRows);
+                    done = MlxQuantizedOps.TryMoeMatmulBatched(result, rows, ids, set.CacheKey, set.Data, set.Format, set.Ne0, set.Ne1,
+                        (int)set.Ne2, set.Bytes, sharedInput: routeRows == null);
+                }
+                else
+                    done = MlxQuantizedOps.TryGatherExpertMatmul(result, input, routeRows, ids, set.CacheKey, set.Data, set.Format,
+                        set.Ne0, set.Ne1, (int)set.Ne2, set.Bytes);
+                if (done) return result;
+                result.Dispose();
+                return null;
+            }
+            finally
+            {
+                gathered?.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// A few rows' routed experts with nothing read back (<see cref="MaxDeviceRouteRows"/> at most): each row's top K and
+        /// their softmax on the device (the renormalized softmax of the K, which is what the full softmax's top K divided by their
+        /// sum is), times the experts' own output scales where the family has them (<paramref name="scale"/>, Gemma 4), then the
+        /// experts' products (<see cref="DeviceExpertProducts"/>): SwiGLU over separate gate and up stacks, or GeGLU over a fused
+        /// gate|up stack (<paramref name="gelu"/>: gelu of the first half times the second, as GraphOp.Geglu), and each row's
+        /// weighted sum. Several rows had read their routes back every layer and run one product a chosen expert (Gemma 4
+        /// 26B-A4B on MLX: four concurrent requests 63 tok/s in all against one alone's 68).
+        /// </summary>
+        private bool TryDeviceRoutedExperts(Tensor x, Tensor logits, IGraphExpertWeights gate, IGraphExpertWeights up,
+            IGraphExpertWeights down, Tensor scale, int k, bool gelu, bool gateUpFused, Tensor[] results)
+        {
+            int hidden = (int)down.Ne1, experts = (int)down.Ne2;
+            int inDim = (int)gate.Ne0;
+            int rows = checked((int)(x.ElementCount() / inDim)), routes = rows * k;
+            if (rows < 1 || rows > MaxDeviceRouteRows || x.ElementCount() != (long)rows * inDim || logits.ElementCount() != (long)rows * experts)
+                return false;
+            var temps = new List<Tensor>();
+            Tensor output = null;
+            try
+            {
+                Tensor x2 = Temp(x.View(rows, inDim));
+                Tensor ids = Temp(new Tensor(Allocator, DType.Int32, routes));
+                Tensor routeWeights = Temp(new Tensor(Allocator, DType.Float32, rows, k));
+                using (Tensor logits2 = logits.View(rows, experts))
+                    if (!MlxFusedOps.TryMoeRouterTopKSoftmax(logits2, ids, routeWeights)) return false;
+                if (scale != null)
+                {
+                    using Tensor table = scale.View(experts, 1);
+                    Tensor picked = Temp(Ops.IndexSelect(null, table, ids));                   // [routes, 1]
+                    using Tensor pickedRows = picked.View(rows, k);
+                    Ops.Mul(routeWeights, routeWeights, pickedRows);
+                }
+                // Route r reads input row r / k (one shared row for a lone decode row); the down products take route r's own row.
+                Tensor inputRows = null, ownRows = null;
+                if (rows > 1)
+                {
+                    var rowOf = new int[routes];
+                    for (int r = 0; r < routes; r++) rowOf[r] = r / k;
+                    inputRows = Temp(new Tensor(Allocator, DType.Int32, routes));
+                    inputRows.SetElementsAsInt(rowOf);
+                }
+                if (rows > 1 || !MlxQuantizedOps.SupportsBatchedMoeMatmul(down.Format))
+                {
+                    var order = new int[routes];
+                    for (int r = 0; r < routes; r++) order[r] = r;
+                    ownRows = Temp(new Tensor(Allocator, DType.Int32, routes));
+                    ownRows.SetElementsAsInt(order);
+                }
+                Tensor act;
+                if (gateUpFused)
+                {
+                    Tensor gateUp = DeviceExpertProducts(gate, x2, ids, inputRows, rowPerRoute: false);
+                    if (gateUp == null) return false;
+                    Temp(gateUp);
+                    long ff = gate.Ne1 / 2;
+                    using Tensor g = gateUp.Narrow(1, 0, ff);
+                    using Tensor u = gateUp.Narrow(1, ff, ff);
+                    act = Temp(gelu ? Ops.GELUMul(null, g, u) : Ops.SiLUMul(null, g, u));
+                }
+                else
+                {
+                    Tensor g = DeviceExpertProducts(gate, x2, ids, inputRows, rowPerRoute: false);
+                    if (g == null) return false;
+                    Temp(g);
+                    Tensor u = DeviceExpertProducts(up, x2, ids, inputRows, rowPerRoute: false);
+                    if (u == null) return false;
+                    Temp(u);
+                    act = Temp(gelu ? Ops.GELUMul(null, g, u) : Ops.SiLUMul(null, g, u));
+                }
+                if (!act.IsContiguous()) act = Temp(Ops.NewContiguous(act));
+                Tensor downOut = DeviceExpertProducts(down, act, ids, ownRows ?? Temp(OwnRowsOne()), rowPerRoute: true);
+                if (downOut == null) return false;
+                Temp(downOut);
+                if (rows == 1)
+                {
+                    output = new Tensor(Allocator, DType.Float32, 1, hidden);
+                    Ops.Fill(output, 0f);
+                    Ops.Addmm(output, 1.0f, output, 1.0f, routeWeights, downOut);
+                    results[0] = output;
+                }
+                else
+                {
+                    using Tensor perRow = downOut.View(rows, k, hidden);
+                    using Tensor weights3 = routeWeights.View(rows, 1, k);
+                    output = new Tensor(Allocator, DType.Float32, rows, 1, hidden);
+                    Ops.Fill(output, 0f);
+                    Ops.AddmmBatch(output, 1.0f, output, 1.0f, weights3, perRow);
+                    results[0] = output.View(rows, hidden);
+                    output.Dispose();
+                }
+                output = null;
+                return true;
+            }
+            finally
+            {
+                output?.Dispose();
+                foreach (Tensor t in temps) t.Dispose();
+            }
+
+            Tensor OwnRowsOne()
+            {
+                // A lone decode row's down products over an IQ stack: its batched kernel reads input row j for route j.
+                var order = new int[routes];
+                for (int r = 0; r < routes; r++) order[r] = r;
+                var t = new Tensor(Allocator, DType.Int32, routes);
+                t.SetElementsAsInt(order);
+                return t;
+            }
+
+            Tensor Temp(Tensor t)
+            {
+                temps.Add(t);
+                return t;
+            }
+        }
+
+        /// <summary>
+        /// Gemma 4's routed experts (<see cref="GraphFusion.GegluRoutedExperts"/>: the router's softmax, the top K renormalized
+        /// and times the per-expert output scale, GeGLU over the fused gate|up stack, the down products' weighted sum) for decode
+        /// rows and verify windows on the device (<see cref="TryDeviceRoutedExperts"/>). The region's ops had read the routes
+        /// back every layer and run each chosen expert as products of its own (Gemma 4 26B-A4B on MLX: 31 tok/s against
+        /// ggml_metal's 79). A prompt chunk runs the region's ops, whose products take the stack's slices (<see cref="ExpertMatMul"/>).
+        /// </summary>
+        private bool TryGegluRoutedExperts(Tensor[] inputs, IGraphWeight[] weights, long[] ip, Tensor[] results)
+        {
+            if (ip == null || ip.Length < 2) return false;
+            if (weights[2] is not IGraphExpertWeights gateUp || weights[3] is not IGraphExpertWeights down) return false;
+            Tensor x = inputs[0], logits = inputs[1], scale = ip[1] != 0 && inputs.Length > 4 ? inputs[4] : null;
+            if (x?.Storage is not MlxStorage || logits?.Storage is not MlxStorage || x.ElementType != DType.Float32
+                || logits.ElementType != DType.Float32 || !x.IsContiguous() || !logits.IsContiguous()
+                || (ip[1] != 0 && (scale?.Storage is not MlxStorage || scale.ElementType != DType.Float32 || !scale.IsContiguous())))
+                return false;
+            int k = (int)ip[0], hidden = (int)gateUp.Ne0, experts = (int)gateUp.Ne2;
+            long ff = gateUp.Ne1 / 2, rows = x.ElementCount() / hidden;
+            if (rows < 1 || rows > MaxDeviceRouteRows || x.ElementCount() != rows * hidden || logits.ElementCount() != rows * experts
+                || k <= 0 || k >= experts || gateUp.Ne1 != 2 * ff || down.Ne0 != ff || down.Ne1 != hidden || down.Ne2 != experts
+                || (scale != null && scale.ElementCount() < experts) || !OnDeviceExperts(gateUp) || !OnDeviceExperts(down))
+                return false;
+            return TryDeviceRoutedExperts(x, logits, gateUp, gateUp, down, scale, k, gelu: true, gateUpFused: true, results);
         }
 
         /// <summary>
@@ -344,10 +562,10 @@ namespace TensorSharp.MLX
                     Tensor idx = Temp(new Tensor(Allocator, DType.Int32, sourceRows.Length));
                     idx.SetElementsAsInt(sourceRows);
                     Tensor xs = Temp(Ops.IndexSelect(null, x2, idx));
-                    Tensor g = Temp(QuantizedMatMul(gate.Expert(e), xs));
-                    Tensor u = Temp(QuantizedMatMul(up.Expert(e), xs));
+                    Tensor g = Temp(ExpertMatMul(gate, e, xs));
+                    Tensor u = Temp(ExpertMatMul(up, e, xs));
                     Ops.SiLUMul(g, g, u);
-                    pieces.Add(Temp(QuantizedMatMul(down.Expert(e), g)));
+                    pieces.Add(Temp(ExpertMatMul(down, e, g)));
                     foreach (int slot in slots) inverse[slot] = at++;
                 }
                 sorted = pieces.Count == 1 ? pieces[0] : Temp(Ops.Concat(null, 0, pieces.ToArray()));
