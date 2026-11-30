@@ -465,6 +465,50 @@ namespace TensorSharp.MLX
             return HostProduct(weight, x);
         }
 
+        /// <summary>
+        /// Rows of a quantized table by ids (a block drafter's selector codebooks, a per-layer token table): the host's exact
+        /// dequantization where the weight keeps its host blocks, else MLX's resident copy of it. The loader releases the host
+        /// blocks of every format MLX repacks (Q8_0, Q4_K, ...), so the default host gather had nothing to read and the step
+        /// failed; the repacked copy's rows are its affine values (Q8_0: within the F16 bias's rounding of the blocks').
+        /// </summary>
+        protected override Tensor QuantizedRows(IGraphWeight weight, long firstRow, Value ids, RunState run)
+        {
+            if (weight.Data == IntPtr.Zero && firstRow == 0 && weight.Ne2 <= 1 && MlxQuantizedOps.CanPreloadQuantizedType(weight.Format))
+            {
+                Tensor index = ids.Tensor is { Storage: MlxStorage } t && t.ElementType == DType.Int32 && t.IsContiguous() ? t : null;
+                Tensor owned = null;
+                if (index == null)
+                {
+                    int[] host = Ints(ids);
+                    foreach (int id in host)
+                        if (id < 0 || id >= weight.Ne1)
+                            throw new InvalidOperationException($"get_rows index {id} outside the weight's {weight.Ne1} rows");
+                    owned = index = new Tensor(Allocator, DType.Int32, host.Length);
+                    index.SetElementsAsInt(host);
+                }
+                Tensor flat = null, result = null;
+                try
+                {
+                    flat = index.DimensionCount == 1 ? null : index.View(index.ElementCount());
+                    result = new Tensor(Allocator, DType.Float32, index.ElementCount(), weight.Ne0);
+                    if (MlxQuantizedOps.TryGetRowsQuantizedToFloat32(result, weight.CacheKey, weight.Data, weight.Format,
+                            weight.Ne0, weight.Ne1, weight.Bytes, flat ?? index))
+                    {
+                        Tensor done = result;
+                        result = null;
+                        return done;
+                    }
+                }
+                finally
+                {
+                    result?.Dispose();
+                    flat?.Dispose();
+                    owned?.Dispose();
+                }
+            }
+            return base.QuantizedRows(weight, firstRow, ids, run);
+        }
+
         // The F32 weights of direct products (DirectLinear's own MLX copies), by host address; Invalidate drops one.
         private readonly Dictionary<IntPtr, Tensor> _directF32 = new();
 

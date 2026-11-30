@@ -24,6 +24,13 @@ namespace TensorSharp.Models
 
         protected override bool DecodeStepsAdvance => true;
 
+        /// <summary>The per-layer token table is only ever gathered (a step's tokens' rows, never a product): MLX keeps it as its
+        /// file's blocks, gathered exactly on the host, instead of a repacked device copy (2.3 GB on E2B, 2.8 GB on E4B), as
+        /// llama.cpp keeps it in host memory.</summary>
+        protected override bool ShouldPreloadMlxQuantWeightToDevice(string weightName, QuantizedWeight weight)
+            => !string.Equals(weightName, "per_layer_token_embd.weight", StringComparison.Ordinal)
+               && base.ShouldPreloadMlxQuantWeightToDevice(weightName, weight);
+
         // ---------------------------------------------------------------- stream input
 
         /// <summary>The embedded rows times sqrt(n_embd) (media rows as the encoder made them: legacy scaled the embedding before
@@ -75,7 +82,9 @@ namespace TensorSharp.Models
             if (stepTokens.Length != rows)
                 throw new InvalidOperationException($"{Config.Architecture}: {stepTokens.Length} tokens for a step of {rows} rows.");
             const string table = "per_layer_token_embd.weight";
-            if (_quantWeights.TryGetValue(table, out QuantizedWeight q) && !GathersOnDevice(q.GgmlType))
+            // A table whose host blocks were released after upload (MLX repacks Q8_0, Q5_K, ... into its own copy) is gathered
+            // in the graph, from the executor's resident copy.
+            if (_quantWeights.TryGetValue(table, out QuantizedWeight q) && q.HasHostData && !GathersOnDevice(q.GgmlType))
             {
                 float[] gathered = GatherPleRows(q, stepTokens, width);
                 int input = step.InputF32(gathered, width, rows);
@@ -109,9 +118,16 @@ namespace TensorSharp.Models
             long rowBytes = NativeDequant.RowSize(table.GgmlType, table.Ne0);
             fixed (float* dst = rows)
             {
-                byte* basePtr = (byte*)table.Data.ToPointer();
-                for (int i = 0; i < tokens.Length; i++)
-                    ManagedQuantizedOps.DequantizeRowToFloat32(table.GgmlType, (IntPtr)(basePtr + tokens[i] * rowBytes), dst + i * width, (int)width);
+                nint basePtr = table.Data, rowsPtr = (nint)dst;
+                int type = table.GgmlType;
+                // A prompt's rows in parallel (each its own dequantization: the same values either way).
+                if (tokens.Length >= 64)
+                    System.Threading.Tasks.Parallel.For(0, tokens.Length, i => Row(i));
+                else
+                    for (int i = 0; i < tokens.Length; i++) Row(i);
+
+                void Row(int i) => ManagedQuantizedOps.DequantizeRowToFloat32(type, (IntPtr)((byte*)basePtr + tokens[i] * rowBytes),
+                    (float*)rowsPtr + i * width, (int)width);
             }
             return rows;
         }

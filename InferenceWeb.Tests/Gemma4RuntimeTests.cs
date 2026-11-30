@@ -128,6 +128,34 @@ public sealed class Gemma4RuntimeTests : IDisposable
         }
     }
 
+    /// <summary>MLX's rows are the managed backend's, with the E-series per-layer token table as Q8_0 (E2B's file) and Q5_K
+    /// (E4B's unsloth IQ4_XS file). MLX had repacked the table into its own copy and released its host blocks, so the first
+    /// step failed for want of them (Q8_0: the graph's quantized row gather; Q5_K: the family's host gather); the table now
+    /// stays as its file's blocks on MLX and is gathered exactly on the host.</summary>
+    [MlxTheory]
+    [InlineData("dense", 8)]
+    [InlineData("dense", 13)]
+    [InlineData("dense-long", 13)]
+    [InlineData("moe", 8)]
+    public void MlxMatchesTheManagedBackend(string name, int pleTableType)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        Gemma4LegacySynthetic.Case c = Gemma4LegacySynthetic.Get(name);
+        string path = name.StartsWith("dense", StringComparison.Ordinal)
+            ? new Gemma4DenseSyntheticModelBuilder { PleTableType = pleTableType }.Write(Path.Combine(_dir, $"{name}-ple{pleTableType}.gguf"))
+            : Fixture(name);
+        List<float[]> managed, mlx;
+        using (var model = Create(path)) managed = Gemma4LegacySynthetic.Run(model, c);
+        using (var model = Create(path, BackendType.Mlx)) mlx = Gemma4LegacySynthetic.Run(model, c);
+        Assert.Equal(managed.Count, mlx.Count);
+        for (int i = 0; i < managed.Count; i++)
+        {
+            double rel = RelL2(mlx[i], managed[i]);
+            _output.WriteLine($"{name} PLE type {pleTableType} mlx row {i}: relL2 {rel:E3}");
+            Assert.True(rel <= 2 * NoiseTolerance, $"{name} PLE type {pleTableType} mlx row {i}: relL2 {rel:E3} > {2 * NoiseTolerance:E1}");
+        }
+    }
+
     /// <summary>The direct CUDA executor (recorded decode steps, the routed experts' fused region on the MoE file) against the
     /// managed backend, and its runs reproduce bit for bit (a recorded step replays what it recorded).</summary>
     [CudaTheory]
