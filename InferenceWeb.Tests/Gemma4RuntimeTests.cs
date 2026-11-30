@@ -156,6 +156,71 @@ public sealed class Gemma4RuntimeTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// A prompt step that reads its sequences' last rows runs the KV-shared tail (the dense file's layers 6 and 7, which attend
+    /// layers 4 and 5's caches) on those rows alone, as llama.cpp's graph does (PrunesKvSharedRows): its logits are the
+    /// unpruned step's (the kept rows' products take fewer rows), lone prompts and three in one batched step (each its own
+    /// last row, mask and per-layer embeddings), past the 208-token window, and the decode rows after it read the same caches.
+    /// </summary>
+    [Theory]
+    [InlineData("managed")]
+    [InlineData("ggml")]
+    public void PrunedKvSharedTailMatchesEveryRow(string executor)
+        => AssertPrunedKvSharedTail(executor == "ggml" ? TestGates.PinnedGgmlBackend : BackendType.Cpu);
+
+    [MlxFact]
+    public void PrunedKvSharedTailMatchesEveryRowOnMlx() => AssertPrunedKvSharedTail(BackendType.Mlx);
+
+    private void AssertPrunedKvSharedTail(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture("dense");
+        int[][] prompts =
+        {
+            Enumerable.Range(0, 23).Select(i => 3 + (i * 7) % 250).ToArray(),
+            Enumerable.Range(0, 230).Select(i => 5 + (i * 13) % 240).ToArray(),
+            Enumerable.Range(0, 41).Select(i => 9 + (i * 3) % 200).ToArray(),
+        };
+        int[] decode = { 11, 12, 13 };
+        List<float[]> Run(bool prune, out int prunedSteps)
+        {
+            using var model = Create(path, backend);
+            model.KvSharedTailPruningDisabledForTests = !prune;
+            var rows = new List<float[]>();
+            foreach (int[] prompt in prompts)
+            {
+                model.ResetKVCache();
+                rows.Add((float[])model.ForwardRefill(prompt).Clone());
+                foreach (int t in decode) rows.Add((float[])model.Forward(new[] { t }).Clone());
+            }
+            var slots = Assert.IsAssignableFrom<IBatchedPagedModel>(model);
+            string[] ids = { "a", "b", "c" };
+            foreach (string id in ids) Assert.True(slots.BindSequenceCache(id), "a new request gets a fresh slot");
+            var logits = new float[ids.Length][];
+            Assert.True(slots.TryForwardBatchedFusedPrefill(ids, prompts, new int[ids.Length], logits));
+            rows.AddRange(logits.Select(l => (float[])l.Clone()));
+            prunedSteps = model.KvSharedTailPrunedSteps;
+            return rows;
+        }
+        List<float[]> every = Run(prune: false, out int none);
+        List<float[]> pruned = Run(prune: true, out int steps);
+        Assert.Equal(0, none);
+        Assert.True(steps >= prompts.Length + 1, $"{backend}: {steps} steps pruned their KV-shared tail");
+        // A pruned row's products and attention take the executor's one-row kernels. Measured on these prompts: ggml_cpu
+        // bit-identical, MLX up to 3.2e-4, the managed executor up to 2.7e-3 on some prompts (no farther from ggml_cpu than
+        // its unpruned row: 9.6e-3 against 9.4e-3); the decode rows after, which read the caches, are bit-identical. A wrong
+        // tail (a mask, a position, a per-layer row) moves these logits by 0.1 to 1.
+        const double tolerance = 1e-2;
+        Assert.Equal(every.Count, pruned.Count);
+        for (int i = 0; i < every.Count; i++)
+        {
+            double rel = RelL2(pruned[i], every[i]);
+            _output.WriteLine($"{backend} row {i}: relL2 {rel:E3}");
+            Assert.True(rel <= tolerance, $"{backend} row {i}: KV-shared tail over the last rows vs every row, relL2 {rel:E3} > {tolerance:E1}");
+            if (Margin(every[i]) > 0.5f) Assert.Equal(Argmax(every[i]), Argmax(pruned[i]));
+        }
+    }
+
     /// <summary>The direct CUDA executor (recorded decode steps, the routed experts' fused region on the MoE file) against the
     /// managed backend, and its runs reproduce bit for bit (a recorded step replays what it recorded).</summary>
     [CudaTheory]

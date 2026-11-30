@@ -24,12 +24,25 @@ namespace TensorSharp.Models
 
         protected override bool DecodeStepsAdvance => true;
 
+        /// <summary>The E-series KV-shared tail (E2B's last 20 of 35 layers, E4B's 18 of 42) runs a prompt step's last rows only,
+        /// as llama.cpp's graph does from n_layer_kv_from_start.</summary>
+        protected override bool PrunesKvSharedRows => true;
+
         /// <summary>The per-layer token table is only ever gathered (a step's tokens' rows, never a product): MLX keeps it as its
         /// file's blocks, gathered exactly on the host, instead of a repacked device copy (2.3 GB on E2B, 2.8 GB on E4B), as
         /// llama.cpp keeps it in host memory.</summary>
         protected override bool ShouldPreloadMlxQuantWeightToDevice(string weightName, QuantizedWeight weight)
             => !string.Equals(weightName, "per_layer_token_embd.weight", StringComparison.Ordinal)
                && base.ShouldPreloadMlxQuantWeightToDevice(weightName, weight);
+
+        /// <summary>The step's per-layer embeddings [ple, layers, rows] follow its rows to each sequence's last one.</summary>
+        protected override void PruneStepRows(GraphStep step)
+        {
+            if (_pleDim <= 0 || !_stepPle.TryGetValue(step, out StrongBox<int> ple)) return;
+            long width = (long)_pleDim * Config.NumLayers;
+            int last = EmitLastRows(step, step.Reshape(ple.Value, width, step.Rows), (int)width);
+            ple.Value = step.Reshape(step.Cont(last), _pleDim, Config.NumLayers, step.Sequences);
+        }
 
         // ---------------------------------------------------------------- stream input
 

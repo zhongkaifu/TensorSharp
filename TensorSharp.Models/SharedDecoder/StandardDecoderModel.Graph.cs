@@ -109,6 +109,37 @@ namespace TensorSharp.Models
         protected virtual bool PrunesLastLayerRows => false;
 
         /// <summary>
+        /// Whether a prompt step that reads only each sequence's last row runs the model's KV-shared tail (the layers from
+        /// <see cref="KvSharedTailStart"/> on, each attending an earlier layer's cache and writing none) on those rows alone, as
+        /// llama.cpp's Gemma 4 graphs do from n_layer_kv_from_start: the stream is cut to the sequences' last rows before the
+        /// tail, and the other rows' work there, which no cache and no output reads, is not done (20 of Gemma 4 E2B's 35 layers,
+        /// 18 of E4B's 42). The kept rows take products of fewer rows, so their logits round apart from the unpruned step's: a
+        /// family opts in where it measures faster and its parity holds. The steps <see cref="PrunesLastLayer"/> refuses, decode
+        /// steps (their inputs advance in place) and multi-axis rotary steps are never pruned.
+        /// </summary>
+        protected virtual bool PrunesKvSharedRows => false;
+
+        /// <summary>The first layer of the model's KV-shared tail: every layer from it on shares an earlier layer's cache
+        /// (<see cref="KvSourceLayer"/>) and keeps no recurrent state; -1 without one.</summary>
+        private int KvSharedTailStart
+        {
+            get
+            {
+                if (_kvSharedTailStart != int.MinValue) return _kvSharedTailStart;
+                int start = Config.NumLayers;
+                while (start > 0 && SharesKv(start - 1) && IsAttentionLayer(start - 1)) start--;
+                return _kvSharedTailStart = start < Config.NumLayers ? start : -1;
+            }
+        }
+
+        private int _kvSharedTailStart = int.MinValue;
+
+        /// <summary>A family's step state that holds a value per row of the step (Gemma 4's per-layer embeddings), cut to each
+        /// sequence's last row before the step's rows are (<see cref="PrunesKvSharedRows"/>; <see cref="EmitLastRows"/> while the
+        /// step still has its rows). Default: nothing.</summary>
+        protected virtual void PruneStepRows(GraphStep step) { }
+
+        /// <summary>
         /// Whether a prompt chunk on ggml-vulkan writes its K/V rows by index and attends the padded F16 cache window, as decode
         /// rows do (and every chunk does on ggml-metal and ggml-cuda, GraphCapabilities.PaddedCacheAttention), instead of F32
         /// copies of the whole cached prefix concatenated with its own rows (a cast and a concat a layer, then flash attention
@@ -1804,10 +1835,20 @@ namespace TensorSharp.Models
                 taps = new int[targets.Length];
                 Array.Fill(taps, -1);
             }
-            bool prune = head && PrunesLastLayer(step, request, from, to);
+            // The KV-shared tail over each sequence's last row (PrunesKvSharedRows), else the last layer's feed-forward
+            // (PrunesLastLayerRows).
+            int tail = head && PrunesKvSharedTail(step, request, from, to) ? KvSharedTailStart : -1;
+            bool prune = tail < 0 && head && PrunesLastLayer(step, request, from, to);
             if (prune) LastLayerPrunedSteps++;
+            if (tail >= 0) KvSharedTailPrunedSteps++;
             for (int layer = from; layer < to; layer++)
             {
+                if (layer == tail)
+                {
+                    PruneStepRows(step);
+                    h = EmitLastRows(step, h, width);
+                    step.PruneToLastRows();
+                }
                 for (int c = 0; c < request.CaptureLayers.Length; c++)
                     if (request.CaptureLayers[c] == layer)
                         outputs.Captures[c] = EmitCaptureOutput(step, h, request, layer);
@@ -1851,9 +1892,29 @@ namespace TensorSharp.Models
             // A target past the stack taps the stream leaving it.
             if (TapDFlashFollow(step, h, Config.NumLayers, targets, taps))
                 EmitDFlashFollow(step, taps, dflash);
-            EmitHead(step, h, request, ref outputs, embedded, lastRowsOnly: prune);
+            EmitHead(step, h, request, ref outputs, embedded, lastRowsOnly: prune || tail >= 0);
             return outputs;
         }
+
+        /// <summary>Whether this step runs the KV-shared tail on each sequence's last row only (<see cref="PrunesKvSharedRows"/>):
+        /// the family opts in, the model has the tail and the step holds all of it, it is a prompt step with more rows than
+        /// sequences on the plain positions, and the head reads nothing but those rows (as <see cref="PrunesLastLayer"/>, and no
+        /// capture inside the tail).</summary>
+        private bool PrunesKvSharedTail(GraphStep step, GraphRequest request, int from, int to)
+        {
+            int tail = PrunesKvSharedRows && !KvSharedTailPruningDisabledForTests ? KvSharedTailStart : -1;
+            return tail >= 0 && from <= tail && to == Config.NumLayers && step.Rows > step.Sequences && !step.IsDecode
+                && step.PositionTable < 0 && request.PositionTable == null && !step.BlockRows
+                && (request.LastRowLogits || request.LastRowHidden) && !request.AllRowLogits && !request.CaptureFinal
+                && request.FollowDraft == DraftFollow.None && request.FollowDFlash == null
+                && !Array.Exists(request.CaptureLayers, c => c >= tail);
+        }
+
+        /// <summary>Tests: every step runs the KV-shared tail over every row (<see cref="PrunesKvSharedRows"/> off).</summary>
+        internal bool KvSharedTailPruningDisabledForTests { get; set; }
+
+        /// <summary>Steps traced with their KV-shared tail over the sequences' last rows only (tests).</summary>
+        internal int KvSharedTailPrunedSteps { get; private set; }
 
         /// <summary>Whether this step runs its last layer's feed-forward on each sequence's last row only
         /// (<see cref="PrunesLastLayerRows"/>): the family opts in, the step holds the last layer and more rows than sequences, the
@@ -1876,7 +1937,7 @@ namespace TensorSharp.Models
 
         /// <summary>Each sequence's last row of the stream <paramref name="x"/> [<paramref name="width"/>, rows], in sequence
         /// order: [width, sequences].</summary>
-        private static int EmitLastRows(GraphStep step, int x, int width)
+        private protected static int EmitLastRows(GraphStep step, int x, int width)
         {
             int n = step.Sequences, rows = step.Rows;
             if (n == 1) return step.View2(x, width, 1, width * 4L, (rows - 1) * (long)width * 4);
@@ -3374,7 +3435,9 @@ namespace TensorSharp.Models
                     ?? throw new InvalidOperationException($"{Config.Architecture} layer {layer}: its source layer {src} kept no operands for sequence {s}.");
                 int qs = n == 1 ? q : step.View3(q, d, heads, count, d * f, d * heads * f, firstRow * d * heads * f);
                 int qPerm = step.Permute(qs, 0, 2, 1, 3);
-                int m = EmitAttentionMask(step, layer, x, s, kv.Mask, kv.Keys);
+                // A pruned step's row (PrunesKvSharedRows) reads the last row of the mask its source made for every row.
+                int sourceMask = step.RowsPruned ? step.LastMaskRow(kv.Mask, kv.Keys, step.UnprunedCounts[s], s) : kv.Mask;
+                int m = EmitAttentionMask(step, layer, x, s, sourceMask, kv.Keys);
                 int fa = EmitAttentionCore(step, layer, x, s, qPerm, kv.K, kv.V, m, kv.Keys, kv.Layout, scale);
                 if (fa < 0)
                     fa = step.FlashAttention(qPerm, kv.K, kv.V, m, scale, AttentionKvMax(step, layer, s), promptChunk, kv.DeviceBand, sinks);
@@ -3794,12 +3857,12 @@ namespace TensorSharp.Models
             internal bool BlockRows { get; }
 
             /// <summary>The step's media rows that attend each other in both directions (MediaAttendsBidirectionally), one
-            /// sequence's, or null.</summary>
-            internal bool[] MediaRows { get; }
+            /// sequence's, or null (also once the rows are pruned, <see cref="PruneToLastRows"/>).</summary>
+            internal bool[] MediaRows { get; private set; }
 
             /// <summary>The step's media rows for the family's stream input (StreamInputReadsMediaRows), one sequence's, or
             /// null.</summary>
-            internal bool[] InjectedRows { get; }
+            internal bool[] InjectedRows { get; private set; }
 
             /// <summary>Open, in a mask of sequence <paramref name="sequence"/>'s rows [<paramref name="width"/>, count], the cells
             /// between two media rows of this step (<see cref="MediaRows"/>); <paramref name="column"/> maps a key position to its
@@ -3867,11 +3930,93 @@ namespace TensorSharp.Models
             /// <summary>Ranks the step's heads and widths are split over (1 without a rank).</summary>
             public int Degree => Rank < 0 ? 1 : _m._mesh.TensorParallel;
 
-            public int Rows { get; }
+            public int Rows { get; private set; }
             public int Sequences => Slots.Length;
-            public int[] First { get; }
-            public int[] Counts { get; }
+            public int[] First { get; private set; }
+            public int[] Counts { get; private set; }
             public int[] Starts { get; private set; }
+
+            /// <summary>Whether the layers traced from here on run each sequence's last row only (<see cref="PruneToLastRows"/>).</summary>
+            internal bool RowsPruned { get; private set; }
+
+            /// <summary>Each sequence's rows before <see cref="PruneToLastRows"/> (the rows of the masks and operands kept from the
+            /// layers before it); the step's <see cref="Counts"/> until then.</summary>
+            internal int[] UnprunedCounts { get; private set; }
+
+            /// <summary>
+            /// From here on the step traces each sequence's last row only (<see cref="PrunesKvSharedRows"/>): one row a sequence,
+            /// at its last position. The stream must be cut to those rows first (<see cref="EmitLastRows"/>), and a layer that reads
+            /// a mask or operands kept from before takes their last rows (<see cref="LastMaskRow"/>). Prompt steps only: a decode
+            /// step's inputs advance in place.
+            /// </summary>
+            internal void PruneToLastRows()
+            {
+                if (RowsPruned) throw new InvalidOperationException("The step's rows are pruned already.");
+                if (IsDecode) throw new InvalidOperationException("A decode step's rows advance in place and are not pruned.");
+                int n = Sequences;
+                var first = new int[n];
+                var counts = new int[n];
+                var starts = new int[n];
+                var positions = new int[n];
+                for (int s = 0; s < n; s++)
+                {
+                    int last = First[s] + Counts[s] - 1;
+                    first[s] = s;
+                    counts[s] = 1;
+                    starts[s] = Starts[s] + Counts[s] - 1;
+                    positions[s] = PositionValues[last];
+                }
+                UnprunedCounts = Counts;
+                Rows = n;
+                First = first;
+                Counts = counts;
+                Starts = starts;
+                MediaRows = null;
+                InjectedRows = null;
+                SetPositions(positions);
+                RowsPruned = true;
+            }
+
+            /// <summary>Structural causal masks (no host values) of this step and their geometry, for <see cref="LastMaskRow"/>.</summary>
+            private Dictionary<int, (int Window, int Start, int Count, int Sequence)> _structuralMasks;
+
+            /// <summary>The host values of this step's mask inputs, for <see cref="LastMaskRow"/>.</summary>
+            private Dictionary<int, ushort[]> _maskValues;
+
+            /// <summary>The last-row masks <see cref="LastMaskRow"/> made, by the mask they were cut from.</summary>
+            private Dictionary<int, int> _lastRowMasks;
+
+            private int KeepMaskValues(int node, ushort[] values)
+            {
+                (_maskValues ??= new())[node] = values;
+                return node;
+            }
+
+            /// <summary>
+            /// The last query row [<paramref name="keys"/>, 1] of <paramref name="mask"/> ([keys, <paramref name="count"/>] F16, a mask
+            /// of sequence <paramref name="sequence"/> made before <see cref="PruneToLastRows"/>), as an input of its own: the mask's
+            /// last row of values (every cell a media or block row opened in it included), or for a structural causal mask (no host
+            /// values) its last row's own mask. Not a view: the tensor executors hold F16 masks as F32, which a view's F16 offsets
+            /// would not address.
+            /// </summary>
+            internal int LastMaskRow(int mask, int keys, int count, int sequence)
+            {
+                if (mask < 0 || count <= 1) return mask;
+                if (_lastRowMasks != null && _lastRowMasks.TryGetValue(mask, out int made)) return made;
+                if (_structuralMasks != null && _structuralMasks.TryGetValue(mask, out var m))
+                    made = ChunkMask(m.Window, m.Start + m.Count - 1, 1, m.Sequence);
+                else if (_maskValues != null && _maskValues.TryGetValue(mask, out ushort[] values) && values.LongLength >= (long)keys * count)
+                {
+                    var row = new ushort[keys];
+                    Array.Copy(values, (long)(count - 1) * keys, row, 0, keys);
+                    made = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { keys, 1 }, IntPtr.Zero, 0);
+                    AddInput(made, Pin(row), row.LongLength * sizeof(ushort));
+                }
+                else
+                    throw new InvalidOperationException($"No values of the {keys} x {count} mask {mask} to take its last row from.");
+                (_lastRowMasks ??= new())[mask] = made;
+                return made;
+            }
 
             /// <summary>A kept decode step gets its own positions (the caller's array is the step's it ran for; stages
             /// share it), which <see cref="TryAdvance"/> moves on.</summary>
@@ -4148,6 +4293,7 @@ namespace TensorSharp.Models
                 if (count > SmallChunkRows && _m.GraphExecutor?.Capabilities.StructuralCausalMasks == true && !OpensCells)
                 {
                     AddInput(node, IntPtr.Zero, pattern.Values * sizeof(ushort), handle: pattern);
+                    (_structuralMasks ??= new())[node] = (window, start, count, sequence);
                     return CacheMask(_chunkMasks, key, node);
                 }
                 var mask = GC.AllocateUninitializedArray<ushort>(checked((int)pattern.Values));   // the fill writes every cell
@@ -4155,7 +4301,7 @@ namespace TensorSharp.Models
                 OpenMediaCells(mask, window, start, count, sequence, p => p, fullAttention: true);
                 AddInput(node, Pin(mask), mask.LongLength * sizeof(ushort), kind: InputKind.DecodeMask, values: mask,
                     window: window, start: start, count: count, sequence: sequence);
-                return CacheMask(_chunkMasks, key, node);
+                return CacheMask(_chunkMasks, key, KeepMaskValues(node, mask));
             }
 
             /// <summary>Sliding-window masks of this step by (window, offset, start, count, sequence, band): every layer of one
@@ -4181,7 +4327,7 @@ namespace TensorSharp.Models
                 AddInput(node, Pin(mask), mask.LongLength * sizeof(ushort), kind: InputKind.DecodeMask, values: mask,
                     window: window, start: start, count: count, sequence: sequence, offset: offset, band: band);
                 (_bandMasks ??= new())[key] = node;
-                return node;
+                return KeepMaskValues(node, mask);
             }
 
             /// <summary>A sliding-window F16 mask [start + count - offset, count] for a prompt chunk of sequence
@@ -4199,7 +4345,7 @@ namespace TensorSharp.Models
                 int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { kv, count }, IntPtr.Zero, 0);
                 AddInput(node, Pin(mask), mask.LongLength * sizeof(ushort));
                 (_bandMasks ??= new())[key] = node;
-                return node;
+                return KeepMaskValues(node, mask);
             }
 
             /// <summary>Ring band masks of this step by (ring, start, count, sequence, band): every ring layer of one geometry reads
@@ -4226,7 +4372,7 @@ namespace TensorSharp.Models
                 AddInput(node, Pin(mask), mask.LongLength * sizeof(ushort), kind: InputKind.DecodeMask, values: mask,
                     window: ring, start: start, count: count, sequence: sequence, band: band, ring: ring);
                 (_ringMasks ??= new())[key] = node;
-                return node;
+                return KeepMaskValues(node, mask);
             }
 
             /// <summary>A ring band mask (<see cref="RingBandMask"/>): each row zero over the cells of its window's positions,
@@ -4276,7 +4422,7 @@ namespace TensorSharp.Models
                 OpenMediaCells(mask, kv, start, count, sequence < 0 ? 0 : sequence, p => p, fullAttention: true);
                 int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { kv, count }, IntPtr.Zero, 0);
                 AddInput(node, Pin(mask), mask.LongLength * sizeof(ushort));
-                return CacheMask(_causalMasks, key, node);
+                return CacheMask(_causalMasks, key, KeepMaskValues(node, mask));
             }
 
             /// <summary>Keep a new mask input for every later reader of its key (with
