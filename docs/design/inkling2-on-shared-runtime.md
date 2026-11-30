@@ -234,7 +234,7 @@ Validation (`Inkling2VisionTests`, `Inkling2RuntimeTests.MediaRowsSkipTheEmbeddi
 - Synthetic Inkling 2 decoders, plain and looped, with four queued media rows: against the reference with those rows
   taken unnormed, relative L2 9.1e-7 and 1.1e-5; against it with the rows normed like tokens, 0.32 and 0.54.
 
-## 5. Apple silicon (`ggml_metal`), 2026-11-30
+## 5. Apple silicon (`ggml_metal`, `mlx`) and an A40, 2026-11-30
 
 ggml-metal hosts no TensorSharp kernels inside a graph, so on the Mac Inkling 2 runs the region ops, not the fused nodes
 of `ggml_cuda`. The ops changed to what llama.cpp's graph does (master `77783978`, `src/models/inkling2.cpp`):
@@ -257,13 +257,24 @@ Apple M5 Pro 48 GB, ggml `bb877c0c`, `--benchmark --bench-prefill N --bench-deco
 --bench-fixed-tokens`, against llama.cpp master `77783978` (`llama-bench -fa 0`, its fastest; `-fa 1` decodes 22.1
 tok/s, 12.5 at a 4K depth: ggml-metal's flash attention with a mask per head):
 
-| tok/s | before | after | llama.cpp |
-|---|---|---|---|
-| IQ4_NL, prompt 512 | 463 | 531 | 576 |
-| IQ4_NL, decode | 23.7 | 28.5 | 37.6 |
-| IQ4_NL, prompt 4096 / decode there | 347 / 15.7 | 435 / 21.3 | 434 (pp512 at depth 4096) / 34.6 |
-| Q8_0, prompt 512 / decode | 467 / 21.4 | 531 / 25.3 | 577 / 32.4 |
-| Q8_0, prompt 4096 / decode there | 348 / 14.6 | 435 / 19.5 | |
+| tok/s | before | the ops above | and the round below | llama.cpp |
+|---|---|---|---|---|
+| IQ4_NL, prompt 512 | 463 | 531 | 579 | 576 |
+| IQ4_NL, decode | 23.7 | 28.5 | 34.0 | 37.6 |
+| IQ4_NL, prompt 4096 / decode there | 347 / 15.7 | 435 / 21.3 | 472 / 29.4 | 434 (pp512 at depth 4096) / 34.6 |
+| Q8_0, prompt 512 / decode | 467 / 21.4 | 531 / 25.3 | 575 / 29.4 | 577 / 32.4 |
+| Q8_0, prompt 4096 / decode there | 348 / 14.6 | 435 / 19.5 | 467 / 25.8 | |
+
+A second round closed most of the decode gap:
+
+- **The values' transpose is a product.** On `ggml_metal` the window is multiplied by an F32 identity of the value width
+  (`mul_mat(V, I)` is exactly Vᵀ, the identity bound as a weight once), which runs as one of ggml-metal's matrix
+  kernels where the strided transposed copy did not; prompt chunks included.
+- **ggml-metal's fusions and concurrency.** Its fusion table matches nodes in the order they are built, so the router's
+  weights and the experts' sum are built in that order (`step.Effect`), and Inkling opts into the concurrency reorder
+  (`GraphConcurrencyReorder`): a decode step's kernels that run concurrently rose from 666 to 1,507 (llama.cpp 1,546)
+  for 5,490 dispatches (5,561).
+- **The SwiGLU halves** are read as views where the backend's norms read strided rows.
 
 - **Quality:** a six-prompt greedy batch at the template's default effort (0.9; fact, arithmetic, Chinese, code, an
   ordered list, a 3K-token needle) answers all six on both quants, before and after. The text differs from before past
@@ -278,12 +289,26 @@ tok/s, 12.5 at a 4K depth: ggml-metal's flash attention with a mask per head):
   converter reads only `model.llm.unembed.weight` of the target): a 512-token essay 31.1 -> 32.3 tok/s (acceptance 52%),
   a code answer 31.8 -> 48.6 tok/s (68%, the same text as plain greedy). Windows of 3 and 7 drafts measure the same.
 
-Left on the Mac:
+`--backend mlx` (enabled 2026-11-30): the shared runtime's MLX executor runs Inkling 2 with the routes, the norms and
+the expert products on the device. `SumRows`, `L2Norm` and `TopK` (argpartition, then a sort of the k) no longer fall
+back to the CPU; up to 16 rows choose and multiply their experts without reading the routes back (`MatMulId` on the
+device); IQ4_NL experts run a new kernel (two simdgroups of four columns, the lanes over 32-value blocks) and from 8
+rows a dequantize-then-GEMM path. The forced run before measured 8.4 tok/s decode and ~27 prefill.
 
-- **Decode is 76% of llama.cpp's, and falls with the context.** The values' product reads the window transposed, and
-  the cache holds it the other way, so every decode step transposes each run's window (40 sliding runs of up to 1,536
-  cells, 8 global runs of the whole context). llama.cpp's non-flash cache keeps V transposed (`v_trans`). A transposed
-  value cache in the shared runtime touches its ring writes, slot copies and prefix snapshots; not done here.
-- **`--backend mlx` stays refused.** With the refusal lifted the shared runtime's MLX executor answers the six prompts
-  correctly (IQ4_NL, 31 GB wired at most) but decodes 8.4 tok/s and prefills ~27 tok/s: its experts and attention need
-  MLX work first.
+| MLX, M5 Pro, tok/s | prompt 512 / decode | prompt 4096 / decode there | peak wired |
+|---|---|---|---|
+| IQ4_NL | 344 / 17.6 | 263 / 13.2 | 30 GB |
+| Q8_0 | 412 / 16.3 | 297 / 12.4 | 37 GB |
+
+The six prompts answer correctly, the server checks pass and four requests decode 29.6 tok/s in all. The reference
+forward matches within 3e-2 relL2 looped (the M5 rounds MLX products through TF32). MLX is half of Metal's decode:
+its per-op cost, and a short prompt's first token waits 0.5-0.7 s while steps over 16 rows still read their routes back.
+
+`ggml_cuda`, one A40 (sm_86, CUDA 13.2), IQ4_NL, `--benchmark`: prompt 512 2,758 tok/s and decode 77.7; prompt 4096
+2,676 and 77.4 after it. llama.cpp master `77783978` (`llama-bench -fa 1`, its faster setting there): 2,264 / 69.6,
+1,862 and 67.6 at a 4096 depth. The six prompts answer correctly, the server checks pass with and without the DSpark
+drafter, and four requests decode 109 tok/s in all (119 with the drafter; lone 75). Their text matches the lone
+requests' for 0 of 4: the batched products round differently and the replies part at a near tie within the first
+dozen tokens into other correct wordings.
+
+Left: Metal decode is 90% of llama.cpp's short and 85% at a 4K depth; MLX decode is half of Metal's.
