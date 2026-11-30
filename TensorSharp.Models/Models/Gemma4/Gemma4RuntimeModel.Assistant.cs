@@ -27,6 +27,28 @@ namespace TensorSharp.Models
         /// <summary>A draft head is attached (the gemma4-assistant head, or a DFlash drafter).</summary>
         public bool HasDraftHead => DraftHeadKind != TensorSharp.Runtime.Speculative.DraftHeadKind.None;
 
+        /// <summary>
+        /// The assistant head's default draft window, by the trunk's verify economics. Measured on an M5 Pro (E2B Q8_0, E4B IQ4_XS,
+        /// 12B and 26B-A4B UD-Q4_K_XL with their assistant GGUFs; greedy, 400 tokens of an essay and of a code module):
+        /// <list type="bullet">
+        /// <item>ggml_metal: 3 drafts. The speculator's 8 make 9-row verifies, one row past ggml-metal's few-row products
+        /// (mul_mv_ext, 2-8 rows; none for IQ4_XS), and the matrix kernel's verify cost 2.2-2.9 plain steps: essay / code 1.68 /
+        /// 2.32x plain on 12B (8 drafts 1.01 / 2.02), E2B 1.25 / 1.98 (0.91 / 1.72), E4B 1.14 / 1.83 (0.91 / 1.33), 26B-A4B 1.25 /
+        /// 1.64 (0.90 on the essay); 5 drafts the same on average (1.57x against 1.59x) but 1.05x at worst.</item>
+        /// <item>MLX: 5 drafts, 1.42x on average over the dense checkpoints (3: 1.36x, 8: 1.26x); 12B 1.57 / 2.70, E2B 0.92 / 1.59,
+        /// E4B 0.92 / 1.46, 26B-A4B 0.93 / 1.26 (its verify windows route their experts on the device; 3 drafts 1.03 / 1.34).</item>
+        /// </list>
+        /// Elsewhere, and for a DFlash drafter, the speculator's default.
+        /// </summary>
+        public override int SpecPreferredDraftWindow => DraftHeadKind != TensorSharp.Runtime.Speculative.DraftHeadKind.PerToken
+            ? base.SpecPreferredDraftWindow
+            : _backend switch
+            {
+                BackendType.GgmlMetal => 3,
+                BackendType.Mlx => 5,
+                _ => base.SpecPreferredDraftWindow,
+            };
+
         /// <summary>Load a gemma4-assistant GGUF (either converter's spelling) and attach it as the per-token drafter.</summary>
         public void LoadMtpDraftWeights(string draftGgufPath)
         {

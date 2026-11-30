@@ -548,6 +548,25 @@ public sealed class Gemma4RuntimeTests : IDisposable
             tieTolerance: backend == BackendType.Cpu ? 0 : 1e-2, reference: () => Create(path, backend));
     }
 
+    /// <summary>The assistant head's default draft window follows the trunk's verify economics: 3 drafts on ggml_metal (a 4-row
+    /// verify; the speculator's 8 make 9-row verifies, past ggml-metal's few-row products), 5 on MLX, the speculator's default
+    /// elsewhere and without the head.</summary>
+    [Theory]
+    [InlineData("managed")]
+    [InlineData("ggml")]
+    [InlineData("mlx")]
+    public void AssistantHeadPrefersTheBackendsDraftWindow(string executor)
+    {
+        BackendType backend = executor switch { "ggml" => TestGates.PinnedGgmlBackend, "mlx" => BackendType.Mlx, _ => BackendType.Cpu };
+        if (backend == BackendType.Mlx && TestGates.MlxSkip != null) return;
+        string path = Fixture("dense");
+        using (var plain = Create(path, backend)) Assert.Equal(0, plain.SpecPreferredDraftWindow);
+        using var model = Create(path, backend);
+        model.LoadMtpDraftWeights(Assistant());
+        int expected = backend switch { BackendType.GgmlMetal => 3, BackendType.Mlx => 5, _ => 0 };
+        Assert.Equal(expected, model.SpecPreferredDraftWindow);
+    }
+
     /// <summary>The head's step reads only the trunk's caches and the row it is handed: the same token and row at the same
     /// trunk length draft the same logits however often they are asked (a replayed step), and a step after more trunk rows
     /// reads them.</summary>
