@@ -17,6 +17,7 @@ fi
 CHECK_GB10_PLATFORM
 
 # CUDA 13.4.3 compiler/runtime components, without profilers, NCCL or unused math libraries.
+# cuda-nvml-dev is only nvml.h for ggml-cuda, which loads NVML from the driver at run time.
 ADD --checksum=sha256:6ea7d2737648936820e85677177957a0f6521b840d98eb0bbae0a4f003fa7249 \
     https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb /tmp/cuda-keyring.deb
 RUN dpkg -i /tmp/cuda-keyring.deb \
@@ -27,6 +28,7 @@ RUN dpkg -i /tmp/cuda-keyring.deb \
         cuda-crt-13-4=13.4.92-1 libnvptxcompiler-13-4=13.4.92-1 \
         cuda-cudart-13-4=13.4.92-1 cuda-cudart-dev-13-4=13.4.92-1 \
         cuda-driver-dev-13-4=13.4.92-1 cccl-13-4=13.3.4.3.1-1 \
+        cuda-nvml-dev-13-4=13.4.92-1 \
         cuda-culibos-dev-13-4=13.4.92-1 cuda-cuobjdump-13-4=13.4.92-1 \
         cuda-toolkit-13-4-config-common=13.4.92-1 cuda-toolkit-13-config-common=13.4.92-1 \
         cuda-toolkit-config-common=13.4.92-1 \
