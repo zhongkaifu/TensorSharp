@@ -116,9 +116,10 @@ namespace TensorSharp.Models.WanVideo
         /// <summary>
         /// Steps a distilled Wan checkpoint/LoRA advertises in its file name.
         /// "…-4steps-…" / "…8step…" wins; otherwise a distillation marker implies the
-        /// 4 steps every published Wan 2.2 distillation recommends.
+        /// 4 steps every published Wan 2.2 distillation recommends. 0 for a base checkpoint. Public so a host can tell, as
+        /// the model will, that a checkpoint is step-distilled already (TensorAgent's catalog checks its distilled entries).
         /// </summary>
-        internal static int ParseDistilledSteps(string fileName)
+        public static int ParseDistilledSteps(string fileName)
         {
             if (string.IsNullOrEmpty(fileName)) return 0;
             string n = Path.GetFileNameWithoutExtension(fileName).ToLowerInvariant();
@@ -456,6 +457,33 @@ namespace TensorSharp.Models.WanVideo
 
         /// <summary>The loaded plug-ins, or null.</summary>
         internal WanLoraSet Loras { get; private set; }
+
+        /// <summary>
+        /// The steps a clip that names none samples with, guidance then off, once <paramref name="specs"/> are the plug-ins in
+        /// use (null: the loaded ones): the checkpoint's own distillation, else the plug-ins' (a <c>wan-lora</c> config's
+        /// <c>sampling.steps</c>, else a distillation a file or folder name advertises), else 0 for the base recipe. Read from
+        /// the configs and names alone, nothing loaded or downloaded, so a host plans a clip (Studio's default steps and
+        /// guidance) as it will run. A request's own steps and guidance still win, as on a distilled checkpoint.
+        /// </summary>
+        /// <exception cref="ArgumentException">A plug-in of another family, or a malformed <c>wan-lora</c> config.</exception>
+        /// <exception cref="FileNotFoundException">A named weights or config file is missing.</exception>
+        public int DistilledStepsWith(IReadOnlyList<LoraSpec> specs)
+        {
+            if (specs == null) return DistilledSteps > 0 ? DistilledSteps : Loras?.DistilledSteps ?? 0;
+            int steps = 0;
+            foreach (LoraSpec spec in specs)
+            {
+                string declared = LoraCliFlags.DeclaredPluginType(spec);
+                if (declared != null && declared != LoraCliFlags.WanPluginType)
+                    throw new ArgumentException($"{LoraCliFlags.LoraFlag} {Path.GetFileName(spec.Path)} is a {declared} plug-in; " +
+                                                $"Wan ({LoraCliFlags.WanPluginType}) takes {LoraCliFlags.WanPluginType} plug-ins or bare .safetensors weights only.");
+                // A config named as --lora is the plug-in itself; otherwise the one beside the weights, if any.
+                WanLoraConfig config = declared != null && spec.Path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                    ? WanLoraConfig.Load(spec.Path) : WanLoraConfig.Of(spec);
+                steps = Math.Max(steps, WanLoraSet.StepsOf(spec, config));
+            }
+            return DistilledSteps > 0 ? DistilledSteps : steps;
+        }
 
         /// <summary>
         /// Replace the LoRA plug-ins applied to every later clip (an empty list removes them). Each is checked against the

@@ -106,13 +106,17 @@ namespace TensorSharp.Models.WanVideo
                 int? expert = experts.Count == 2 ? config?.Expert ?? ExpertOf(spec.Path) : null;
                 if (config?.Expert != null && experts.Count != 2)
                     throw new ArgumentException($"LoRA {System.IO.Path.GetFileName(spec.Path)} adapts an A14B expert; this Wan checkpoint has one DiT.");
-                int steps = config is { Steps: > 0 } ? config.Steps
-                    : WanVideoModel.ParseDistilledSteps(System.IO.Path.GetFileName(spec.Path)) is int named and > 0
-                        ? named : WanVideoModel.ParseDistilledSteps(System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(spec.Path) ?? ""));
-                plugins.Add(new Plugin(spec.Path, strength, expert, Read(spec.Path, strength, experts, expert), steps));
+                plugins.Add(new Plugin(spec.Path, strength, expert, Read(spec.Path, strength, experts, expert), StepsOf(spec, config)));
             }
             return new WanLoraSet(specs, plugins);
         }
+
+        /// <summary>The steps a step-distillation plug-in samples with by default: its <c>wan-lora</c> config's
+        /// <c>sampling.steps</c>, else a distillation its file or folder name advertises; 0 for any other plug-in.</summary>
+        internal static int StepsOf(LoraSpec spec, WanLoraConfig config) =>
+            config is { Steps: > 0 } ? config.Steps
+            : WanVideoModel.ParseDistilledSteps(System.IO.Path.GetFileName(spec.Path)) is int named and > 0
+                ? named : WanVideoModel.ParseDistilledSteps(System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(spec.Path) ?? ""));
 
         /// <summary>The expert an A14B plug-in adapts by its file or folder name (0 high noise, 1 low noise), or null for both.</summary>
         internal static int? ExpertOf(string path)

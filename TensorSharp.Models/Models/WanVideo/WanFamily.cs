@@ -135,7 +135,7 @@ namespace TensorSharp.Models.WanVideo
             }
             int frames = p.Frames > 0 ? WanLayout.SnapFrames(p.Frames) : (ti2v ? 49 : 33);
             // A step-distilled checkpoint (or LoRA) replaces the whole recipe: a handful of steps and no guidance.
-            int distilled = m.DistilledSteps > 0 ? m.DistilledSteps : m.Loras?.DistilledSteps ?? 0;
+            int distilled = m.DistilledStepsWith(null);
             int steps = p.Steps > 0 ? p.Steps : distilled > 0 ? distilled : ti2v ? 50 : a14b ? 40 : 30;
             float cfg = p.CfgScale > 0 ? p.CfgScale
                 : distilled > 0 ? 1.0f
