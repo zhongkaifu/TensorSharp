@@ -210,15 +210,23 @@ namespace TensorSharp.Models
             return normed;
         }
 
-        /// <summary>The dense GeGLU feed-forward; a MoE layer's output is [dense | routed] along ne0 (two partials the runtime
-        /// reduces as one), which <see cref="EmitBlockOutput"/> norms apart.</summary>
+        /// <summary>The dense GeGLU feed-forward. A MoE layer's output on one device is post_ffw_norm_1(dense) +
+        /// post_ffw_norm_2(routed), as llama.cpp's graph adds them; across tensor-parallel ranks it is [dense | routed] along ne0
+        /// (two partials the runtime reduces as one), which <see cref="EmitBlockOutput"/> norms apart once they are summed. (One
+        /// device had taken the concatenation too, and two copies back out of it: three kernels a MoE layer every decode token.)</summary>
         protected override int EmitFeedForward(GraphStep step, int layer, int x, int context)
         {
             int dense = EmitGegluFfn(step, layer, x);
             if (!IsMoeLayer(layer)) return dense;
             int routed = EmitRoutedExperts(step, layer, context);
+            if (!ReducesFeedForward(step))
+                return step.Op(GraphOp.Add, step.RmsNorm(dense, FirstWeight(layer, "post_ffw_norm_1.weight", "ffn_post_norm_1.weight")),
+                    step.RmsNorm(routed, FirstWeight(layer, "post_ffw_norm_2.weight", "ffn_post_norm_2.weight")));
             return step.Op(GraphOp.Concat, stackalloc[] { dense, routed }, stackalloc long[] { 0 });
         }
+
+        /// <summary>Whether the runtime all-reduces this step's feed-forward output (a tensor-parallel rank's partials).</summary>
+        private static bool ReducesFeedForward(GraphStep step) => step.Degree > 1;
 
         protected override int EmitFeedForward(GraphStep step, int layer, int x) => EmitFeedForward(step, layer, x, -1);
 
@@ -326,7 +334,7 @@ namespace TensorSharp.Models
             if (site == BlockSite.Mixer) return base.EmitBlockOutput(step, layer, stream, site, context, output);
             int rows = step.Rows, hidden = Config.HiddenSize;
             int ffn = output;
-            if (IsMoeLayer(layer))
+            if (IsMoeLayer(layer) && ReducesFeedForward(step))
             {
                 int dense = step.Cont(step.View2(output, hidden, rows, 2L * hidden * F, 0));
                 int routed = step.Cont(step.View2(output, hidden, rows, 2L * hidden * F, hidden * F));
