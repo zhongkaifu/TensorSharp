@@ -2371,11 +2371,18 @@ namespace TensorSharp.Graph
                 case GraphOp.DepthwiseConv2d: return V(DepthwiseConv2dNode(T(0), T(1), n, run));
                 case GraphOp.L2Norm:
                 {
-                    // x / max(|x|, eps) as an unweighted RMS norm: 1 / sqrt(sum / n + eps^2 / n) / sqrt(n).
-                    Tensor x = T(0);
+                    // x / max(|x|, eps), as ggml_l2_norm computes it. An unweighted RMS norm with eps^2 / n gave
+                    // x / sqrt(|x|^2 + eps^2), the same only where eps is negligible: Inkling 2's clip runs it with eps = 22.6.
+                    Tensor x = Contig(T(0), run);
                     long cols = x.Sizes[^1];
-                    Tensor r = run.Keep(RowNorm(x, Fp(0, 1e-6f) * Fp(0, 1e-6f) / cols, run));
-                    return V(Ops.Mul(null, r, 1f / MathF.Sqrt(cols)));
+                    using Tensor rows = x.View(x.ElementCount() / cols, cols);
+                    using Tensor squares = Ops.Mul(null, rows, rows);
+                    using Tensor norm = Ops.Sum(null, squares, 1);                                                  // [rows, 1]
+                    Ops.Pow(norm, norm, 0.5f);
+                    Ops.Clamp(norm, norm, Fp(0, 1e-6f), float.MaxValue);
+                    using Tensor spread = norm.Expand(rows.Sizes);
+                    using Tensor y = Ops.Div(null, rows, spread);
+                    return V(y.View(x.Sizes));
                 }
                 case GraphOp.MulMat:
                 {
@@ -2527,12 +2534,15 @@ namespace TensorSharp.Graph
                     Tensor s = scale == 1f ? Ops.NewContiguous(x) : Ops.Mul(null, x, scale);
                     if (n.Srcs.Length > 1)
                     {
-                        Tensor m = Mask(T(1), Ne(x)[1], run);
+                        Tensor m = Ne(T(1))[2] > 1 ? PlaneMask(T(1), Ne(x), run) : Mask(T(1), Ne(x)[1], run);
                         Tensor sum = Binary(s, m, run, (r, a, b) => Ops.Add(r, a, b), GraphOp.Add);
                         s.Dispose();
                         s = sum;
                     }
-                    Ops.Softmax(s, s);
+                    if (n.Srcs.Length > 2)
+                        SoftmaxWithSinks(s, T(2), run);
+                    else
+                        Ops.Softmax(s, s);
                     return V(s);
                 }
                 case GraphOp.TopK: return TopK(Contig(T(0), run), (int)Ip(0, 1), run);
@@ -3351,6 +3361,44 @@ namespace TensorSharp.Graph
             Tensor t4 = As4(t, run);
             if (t4.Sizes[0] != 1) throw new NotSupportedException("batched flash attention operands");
             return run.Keep(t4.Select(0, 0));
+        }
+
+        /// <summary>A softmax mask with one plane per x plane (ne2, x's planes a whole number of its), its rows cut to x's:
+        /// [ne2, rows, ne0], added to x [.., ne2, rows, ne0] as ggml_soft_max_ext reads it.</summary>
+        private static Tensor PlaneMask(Tensor mask, long[] xNe, RunState run)
+        {
+            long[] ne = Ne(mask);
+            if (ne[3] != 1 || xNe[2] % ne[2] != 0)
+                throw new NotSupportedException($"soft_max_ext mask planes [{ne[2]}, {ne[3]}] over x planes [{xNe[2]}, {xNe[3]}]");
+            using Tensor m4 = mask.View(Sizes4(ne));
+            using Tensor m3 = m4.Select(0, 0);
+            return run.KeepLasting(ne[1] == xNe[1] ? m3.View(m3.Sizes) : m3.Narrow(1, 0, xNe[1]));
+        }
+
+        /// <summary>
+        /// Softmax of each row of <paramref name="s"/> [planes, rows, n] (in place) with one more logit, its plane's sink
+        /// (ggml_soft_max_add_sinks: neither scaled nor masked): exp(s - m) / (sum exp(s - m) + exp(sink - m)).
+        /// </summary>
+        private void SoftmaxWithSinks(Tensor s, Tensor sinks, RunState run)
+        {
+            long[] ne = Ne(s);
+            long planes = ne[2] * ne[3], rows = ne[1], width = ne[0];
+            Tensor sink = Contig(F32(sinks, run.Owned), run);
+            if (sink.ElementCount() != ne[2] || ne[3] != 1)
+                throw new NotSupportedException($"soft_max_ext sinks of {sink.ElementCount()} values over [{ne[2]}, {ne[3]}] planes");
+            using var joined = new Tensor(Allocator, DType.Float32, planes, rows, width + 1);
+            using (Tensor view = s.View(planes, rows, width))
+            {
+                using (Tensor head = joined.Narrow(2, 0, width))
+                    Ops.Copy(head, view);
+                using (Tensor s3 = sink.View(planes, 1, 1))
+                using (Tensor spread = s3.Expand(planes, rows, 1))
+                using (Tensor tail = joined.Narrow(2, width, 1))
+                    Ops.Copy(tail, spread);
+                Ops.Softmax(joined, joined);
+                using (Tensor head = joined.Narrow(2, 0, width))
+                    Ops.Copy(view, head);
+            }
         }
 
         /// <summary>A mask [nkv, nq_pad(, 1, 1)] narrowed to <paramref name="rows"/> query rows: [rows, nkv].</summary>

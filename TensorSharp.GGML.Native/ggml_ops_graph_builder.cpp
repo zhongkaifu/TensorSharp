@@ -1112,7 +1112,15 @@ namespace
                 ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<std::int32_t>(width));
             return fa;
         }
-        case OP_SOFT_MAX_EXT: need(1); return ggml_soft_max_ext(ctx, src(0), src(1), fpar(0, 1.0f), fpar(1, 0.0f));
+        case OP_SOFT_MAX_EXT:
+        {
+            need(1);
+            ggml_tensor* t = ggml_soft_max_ext(ctx, src(0), src(1), fpar(0, 1.0f), fpar(1, 0.0f));
+            // Per-plane sinks: one more logit in every row's softmax (Inkling 2's zero sink, as ggml-metal, -cpu, -cuda and
+            // -vulkan take it on soft_max: no column joined to the scores and copied back out).
+            if (ggml_tensor* sinks = src(slots::soft_max_ext::SRC_SINKS)) ggml_soft_max_add_sinks(t, sinks);
+            return t;
+        }
         case OP_ARGSORT: need(1); return ggml_argsort(ctx, src(0), ipar(0, 0) == 0 ? GGML_SORT_ORDER_ASC : GGML_SORT_ORDER_DESC);
         // Descending, as the IR defines it (ggml_top_k's are in no particular order): a route's position is its rank
         // to the host seams' route-tail skip, and argsort + view is the chain ggml-metal's top-k MoE fusion matches.

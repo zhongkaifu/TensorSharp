@@ -202,7 +202,9 @@ namespace TensorSharp.Models
             int h = Config.HiddenSize;
             float scale = 1.0f / MathF.Sqrt(h);
             step.BeginFused(GraphFusion.InklingMix, stackalloc[] { states, query }, default, stackalloc[] { MixEps, scale });
-            int s = RmsNoWeight(step, step.Cont(states), MixEps);                                   // [h, n, rows]
+            // The states are slots of the stream (rows of [hidden] at the stream's stride): a backend whose norms read such
+            // views norms them where they are.
+            int s = RmsNoWeight(step, step.StridedInputs ? states : step.Cont(states), MixEps);   // [h, n, rows]
             int scores = step.Op(GraphOp.MulMat, query, s);                                      // [queries, n, rows]
             scores = step.Cont(step.Permute(scores, 1, 0, 2, 3));                                    // [n, queries, rows]
             int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { scores }, default, stackalloc[] { scale, 0f });
@@ -222,9 +224,21 @@ namespace TensorSharp.Models
             return step.Cont(step.View2(mix, h, step.Rows, queries * h * f, j * h * f));
         }
 
-        /// <summary>The previous pass's messages for a later pass's run of a core layer: [hidden, 4, rows] (q, k, v, ffn).</summary>
+        private GraphStep _messageStep;
+        private int _messageLayer = -1, _messages = -1;
+
+        /// <summary>The previous pass's messages for a later pass's run of a core layer: [hidden, 4, rows] (q, k, v, ffn), mixed
+        /// once a run: the bank they read changes only where a pass starts, so the attention's three and the FFN's one come
+        /// from the same mix (it ran twice a run, 24 runs a token).</summary>
         private int Messages(GraphStep step, int layer, int stream)
-            => Mix(step, Slots(step, stream, BankSlot(0), _bankBlocks + 1), QueryWeight(step, LayerName(layer, "loop_msg_query.weight"), 4), 4);
+        {
+            if (ReferenceEquals(step, _messageStep) && layer == _messageLayer)
+                return _messages;
+            _messages = Mix(step, Slots(step, stream, BankSlot(0), _bankBlocks + 1), QueryWeight(step, LayerName(layer, "loop_msg_query.weight"), 4), 4);
+            _messageStep = step;
+            _messageLayer = layer;
+            return _messages;
+        }
 
         /// <summary><c>x - tanh(W_forget g) x + tanh(W_gain g) m</c>, <c>g = W_down [rms(x); rms(m)]</c>.</summary>
         private int Control(GraphStep step, int layer, int x, int message, string controller)
@@ -235,7 +249,10 @@ namespace TensorSharp.Models
             message = step.Cont(message);
             step.BeginFused(GraphFusion.InklingControl, stackalloc[] { x, message, step.Weight(down), step.Weight(gainW), step.Weight(forgetW) },
                 default, stackalloc[] { MixEps });
-            int g = step.Op(GraphOp.Concat, stackalloc[] { RmsNoWeight(step, x, MixEps), RmsNoWeight(step, message, MixEps) }, stackalloc long[] { 0 });
+            // [rms(x); rms(m)] as one norm over the two stacked [hidden] rows of each row (llama.cpp's control()).
+            int h = Config.HiddenSize, rows = step.Rows;
+            int pair = step.Op(GraphOp.Concat, stackalloc[] { step.Reshape(x, h, 1, rows), step.Reshape(message, h, 1, rows) }, stackalloc long[] { 1 });
+            int g = step.Reshape(RmsNoWeight(step, pair, MixEps), 2L * h, rows);
             g = step.MatMul(down, g);
             int gain = step.Op(GraphOp.Tanh, step.MatMul(gainW, g));
             int forget = step.Op(GraphOp.Tanh, step.MatMul(forgetW, g));
@@ -492,12 +509,11 @@ namespace TensorSharp.Models
         private int ClipOps(GraphStep step, int x, string scale, float threshold)
         {
             if (scale != null) x = step.Op(GraphOp.Mul, x, step.Weight(scale));
-            int norm = step.Op(GraphOp.Sqrt, step.Op(GraphOp.SumRows, step.Op(GraphOp.Sqr, x)));                 // [1, heads, rows]
-            int biased = step.Op(GraphOp.ScaleBias, stackalloc[] { norm }, default, stackalloc[] { 1f, 1e-6f });
-            int ones = step.Op(GraphOp.ScaleBias, stackalloc[] { norm }, default, stackalloc[] { 0f, 1f });
-            int factor = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Div, ones, biased) }, default, stackalloc[] { threshold });
-            factor = step.Op(GraphOp.Clamp, stackalloc[] { factor }, default, stackalloc[] { 0f, 1f });
-            return step.Op(GraphOp.Mul, x, factor);
+            // x min(1, t / |x|) = t x / max(|x|, t), and l2_norm(x, eps) = x / max(|x|, eps): two ops a row set, as llama.cpp's
+            // clip(), where the norm, its bias, the ratio and its clamp were seven (the reference's 1e-6 next to |x| moves
+            // the factor by under 1e-7 at the threshold).
+            int unit = step.Op(GraphOp.L2Norm, stackalloc[] { x }, default, stackalloc[] { threshold });
+            return step.Op(GraphOp.Scale, stackalloc[] { unit }, default, stackalloc[] { threshold });
         }
 
         /// <summary>The full layers' log-scaled positions [1, 1, rows]: 1 + alpha log(max(1, (pos + 1) / floor)), read from the
@@ -747,11 +763,15 @@ namespace TensorSharp.Models
         /// bounds them: a long prompt's chunk attends in row slices.</summary>
         private const long ScoreBudgetBytes = 256L << 20;
 
+        /// <summary>Rows a step's attention products run as matrix-vector products at (ggml's mul_mv and mul_mv_ext kernels).</summary>
+        private const int DecodeWideRows = 8;
+
         /// <summary>
-        /// One sequence's attention in F32 (ggml's flash attention takes an F16 mask only and has no kernel for a mask per head):
-        /// scores q·k * scale, plus each key's relative bias (B r - t)[distance] (distances outside [0, extent) take the zero
-        /// row) and the plain mask, a zero sink logit closing every row's softmax, then the values. q [d, rows, heads], k
-        /// [d, keys, kvHeads], v [dv, keys, kvHeads], mask [keys, rows] (F16); returns [dv, heads, rows].
+        /// One sequence's attention in F32, as llama.cpp's non-flash path computes it: softmax(q·k * scale + each key's relative
+        /// bias (B r - t)[distance] (distances outside [0, extent) take the zero row) + the plain mask) closed by a zero sink
+        /// logit, then the values. ggml-metal's flash attention reads a mask per head, but with one it ran Inkling 2 Mini's
+        /// decode at 22 tok/s against 37.6 for this form (llama.cpp 77783978, M5 Pro; 12.5 at a 4K context). q [d, rows,
+        /// heads], k [d, keys, kvHeads], v [dv, keys, kvHeads], mask [keys, rows] (F16); returns [dv, heads, rows].
         /// </summary>
         protected override int EmitAttentionCore(GraphStep step, int layer, int x, int s, int q, int k, int v, int mask, int keys,
             in AttentionKeys layout, float scale)
@@ -764,10 +784,16 @@ namespace TensorSharp.Models
             if (_fusedTable >= 0)
                 return FusedAttentionCore(step, layer, s, q, k, v, layout, scale, count, extent);
             int qc = step.Cont(q);                                                                                    // [d, count, heads]
-            // A cache window may hold F16 or block-quantized rows, which do not transpose: the values widen first.
-            int v32 = step.Op(GraphOp.Cast, stackalloc[] { v }, stackalloc long[] { GraphFormat.F32 });
-            int vT = step.Cont(step.Transpose(v32));                                                                  // [keys, dv, kvHeads]
+            // The values' product reduces over the keys, so it reads the window transposed [keys, dv, kvHeads]. Block-quantized
+            // rows do not transpose and widen first. An F16 or F32 window transposes as it is where the step is decode-wide
+            // (the product is a matrix-vector one, accumulated in F32 either way): widening first and transposing the F32
+            // copy moved 14 bytes a value, 48 times a token, over a window that grows with the context (Metal M5 Pro, Inkling
+            // 2 Mini IQ4_NL at a 4K context: decode 15.6 tok/s, llama.cpp 34.6). Prompt chunks keep the F32 operands.
+            int vT = count <= DecodeWideRows && KvCacheGraphType is GraphFormat.F16 or GraphFormat.F32
+                ? step.Cont(step.Transpose(v))
+                : step.Cont(step.Transpose(step.Op(GraphOp.Cast, stackalloc[] { v }, stackalloc long[] { GraphFormat.F32 })));
             int plain = step.Op(GraphOp.Cast, stackalloc[] { mask }, stackalloc long[] { GraphFormat.F32 });       // [keys, count]
+            int sinks = ZeroSinks(step);
             int slice = (int)Math.Clamp(ScoreBudgetBytes / Math.Max(1L, (long)keys * heads * f), 1, count);
             int output = -1;
             for (int c0 = 0; c0 < count; c0 += slice)
@@ -775,16 +801,11 @@ namespace TensorSharp.Models
                 int len = Math.Min(slice, count - c0);
                 int qs = len == count ? qc : step.View3(qc, d, len, heads, d * f, d * count * f, c0 * d * f);
                 int scores = step.Op(GraphOp.MulMat, k, step.Cont(qs));                                               // [keys, len, heads]
-                scores = step.Op(GraphOp.Scale, stackalloc[] { scores }, default, stackalloc[] { scale });
                 int rowsMask = len == count ? plain : step.Cont(step.View2(plain, keys, len, keys * f, c0 * keys * f));
-                scores = step.Op(GraphOp.Add, scores, step.Op(GraphOp.Add, Bias(step, s, c0, len, keys, extent, layout), step.Reshape(rowsMask, keys, len, 1)));
-                // The zero sink: one more logit a row, with no value (zeros made from the queries, which are finite: a masked
-                // score is -inf, and -inf * 0 is NaN).
-                int zero = step.Op(GraphOp.Scale, stackalloc[] { step.Cont(step.View3(qc, 1, len, heads, d * f, d * count * f, c0 * d * f)) },
-                    default, stackalloc[] { 0f });
-                int withSink = step.Op(GraphOp.Concat, stackalloc[] { scores, zero }, stackalloc long[] { 0 });       // [keys + 1, len, heads]
-                int probs = step.Op(GraphOp.SoftMaxExt, withSink);
-                probs = step.Cont(step.View3(probs, keys, len, heads, (keys + 1) * f, (keys + 1) * len * f, 0));
+                int biasMask = step.Op(GraphOp.Add, Bias(step, s, c0, len, keys, extent, layout), step.Reshape(rowsMask, keys, len, 1));
+                // softmax(scores * scale + bias + mask) with the zero sink as one more logit a row (no value): one kernel, where
+                // the scale, the sum, a zero column joined to the scores and the probabilities copied back out were five.
+                int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { scores, biasMask, sinks }, default, stackalloc[] { scale });
                 int part = step.Op(GraphOp.MulMat, vT, probs);                                                         // [dv, len, heads]
                 output = output < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { output, part }, stackalloc long[] { 1 });
             }
@@ -813,6 +834,20 @@ namespace TensorSharp.Models
             int placeholder = step.Op(GraphOp.Scale, stackalloc[] { step.Cont(step.Permute(qc, 0, 2, 1, 3)) }, default, stackalloc[] { 0f });
             step.EndFused(stackalloc[] { placeholder });
             return placeholder;                                                                                       // [dv, heads, count]
+        }
+
+        private GraphStep _sinkStep;
+        private int _zeroSinks = -1;
+
+        /// <summary>The zero sink of every head (F32 [heads]), once a step: the logit each row's softmax closes with.</summary>
+        private int ZeroSinks(GraphStep step)
+        {
+            if (!ReferenceEquals(step, _sinkStep))
+            {
+                _sinkStep = step;
+                _zeroSinks = step.ConstantInputF32(new float[Config.NumHeads], Config.NumHeads);
+            }
+            return _zeroSinks;
         }
 
         /// <summary>Rows [first, first + len) of sequence <paramref name="s"/>: each key's relative bias [keys, len, heads].</summary>
