@@ -1,0 +1,150 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using TensorSharp;
+using TensorSharp.MLX;
+using Xunit;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// MLX's batched routed-expert products over IQ2_XXS, IQ2_S and IQ3_S stacks (the gate/up and down experts of unsloth's UD
+/// IQ2_XXS quants; IQ2_S and IQ3_S had no batched kernel, so each decode layer routed on the host and ran its K down products
+/// one at a time). Each row of the batched product is the chosen expert's own matrix-vector product, bit for bit: the same dot
+/// helper and the same lane order and simdgroup sum as the per-weight kernel, at the expert's offset in the stack; the fused
+/// gate/up kernel is silu(gate) * up of those products.
+/// </summary>
+public sealed class MlxMoeBatchedKernelTests
+{
+    /// <summary>Quantized blocks in page-aligned native memory (MLX may wrap them without a copy), whose cached MLX copies
+    /// are released with the buffer: the cache is keyed by address.</summary>
+    private sealed unsafe class Blocks : IDisposable
+    {
+        private readonly MlxAllocator _allocator;
+        private readonly List<IntPtr> _keys = new();
+        public IntPtr Data { get; }
+        public long Bytes { get; }
+
+        public Blocks(MlxAllocator allocator, byte[] bytes)
+        {
+            _allocator = allocator;
+            Bytes = bytes.LongLength;
+            Data = (IntPtr)NativeMemory.AlignedAlloc((nuint)bytes.Length, 16384);
+            Marshal.Copy(bytes, 0, Data, bytes.Length);
+        }
+
+        /// <summary>The address <paramref name="offset"/> bytes in, as a cache key released on dispose.</summary>
+        public IntPtr At(long offset)
+        {
+            IntPtr key = Data + (nint)offset;
+            _keys.Add(key);
+            return key;
+        }
+
+        public void Dispose()
+        {
+            foreach (IntPtr key in _keys) MlxQuantizedOps.ReleaseQuantizedWeight(_allocator, key);
+            NativeMemory.AlignedFree((void*)Data);
+        }
+    }
+
+    private static byte[] RandomStack(int ggmlType, int experts, int outDim, int inDim, Random random)
+    {
+        var values = new float[experts * outDim * inDim];
+        for (int i = 0; i < values.Length; i++) values[i] = (float)(random.NextDouble() * 2 - 1);
+        return Dsv41SyntheticModelBuilder.Encode(ggmlType, values, inDim);
+    }
+
+    [MlxTheory]
+    [InlineData(16, false)]   // IQ2_XXS (the UD quants' gate / up experts), one input row shared by the experts
+    [InlineData(16, true)]    // input row k for expert k (down)
+    [InlineData(22, false)]   // IQ2_S
+    [InlineData(22, true)]
+    [InlineData(21, false)]   // IQ3_S
+    [InlineData(21, true)]
+    public void BatchedExpertsAreEachExpertsOwnProduct(int ggmlType, bool rowed)
+    {
+        const int experts = 5, inDim = 512, outDim = 72;
+        int[] chosen = { 3, 1, 4, 3 };
+        int k = chosen.Length;
+        var random = new Random(ggmlType * 31 + (rowed ? 1 : 0));
+        byte[] stack = RandomStack(ggmlType, experts, outDim, inDim, random);
+        long expertBytes = stack.LongLength / experts;
+        var x = new float[(rowed ? k : 1) * inDim];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(random.NextDouble() * 4 - 2);
+
+        using var allocator = new MlxAllocator();
+        using var blocks = new Blocks(allocator, stack);
+        Assert.True(MlxQuantizedOps.SupportsBatchedMoeMatmul(ggmlType));
+        using var input = new Tensor(allocator, DType.Float32, rowed ? k : 1, inDim);
+        input.SetElementsAsFloat(x);
+        using var ids = new Tensor(allocator, DType.Int32, k);
+        ids.SetElementsAsInt(chosen);
+        using var batched = new Tensor(allocator, DType.Float32, k, outDim);
+        IntPtr stackKey = blocks.At(0);
+        Assert.True(MlxQuantizedOps.TryMoeMatmulBatched(batched, input, ids, stackKey, blocks.Data, ggmlType, inDim, outDim, experts,
+            blocks.Bytes, sharedInput: !rowed));
+        float[] actual = batched.GetElementsAsFloat(k * outDim);
+
+        for (int j = 0; j < k; j++)
+        {
+            // Expert 0 is not chosen: its address is the stack's key, cached with the stack's extent.
+            IntPtr expert = blocks.At(chosen[j] * expertBytes);
+            var row = new Tensor(allocator, DType.Float32, 1, inDim);
+            row.SetElementsAsFloat(x.AsSpan((rowed ? j : 0) * inDim, inDim).ToArray());
+            using (row)
+            using (var single = new Tensor(allocator, DType.Float32, 1, outDim))
+            {
+                Assert.True(MlxQuantizedOps.TryAddmmQuantizedToFloat32(single, row, expert, expert, ggmlType, inDim, outDim, expertBytes));
+                float[] expected = single.GetElementsAsFloat(outDim);
+                for (int c = 0; c < outDim; c++)
+                    Assert.True(BitConverter.SingleToInt32Bits(expected[c]) == BitConverter.SingleToInt32Bits(actual[j * outDim + c]),
+                        $"type {ggmlType} rowed {rowed}: row {j} (expert {chosen[j]}) column {c}: batched {actual[j * outDim + c]:R} vs {expected[c]:R}");
+            }
+        }
+    }
+
+    [MlxTheory]
+    [InlineData(16)]
+    [InlineData(22)]
+    [InlineData(21)]
+    public void FusedGateUpIsSiluOfTheGateTimesTheUp(int ggmlType)
+    {
+        const int experts = 4, inDim = 512, outDim = 40;
+        int[] chosen = { 1, 3, 1 };
+        int k = chosen.Length;
+        var random = new Random(ggmlType * 17);
+        byte[] gateBytes = RandomStack(ggmlType, experts, outDim, inDim, random), upBytes = RandomStack(ggmlType, experts, outDim, inDim, random);
+        var x = new float[inDim];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(random.NextDouble() * 2 - 1);
+
+        using var allocator = new MlxAllocator();
+        using var gate = new Blocks(allocator, gateBytes);
+        using var up = new Blocks(allocator, upBytes);
+        IntPtr g = gate.At(0), u = up.At(0);
+        using var input = new Tensor(allocator, DType.Float32, 1, inDim);
+        input.SetElementsAsFloat(x);
+        using var ids = new Tensor(allocator, DType.Int32, k);
+        ids.SetElementsAsInt(chosen);
+        using var fused = new Tensor(allocator, DType.Float32, k, outDim);
+        Assert.True(MlxQuantizedOps.TryMoeFusedGateUpSilu(fused, input, ids, g, gate.Data, gate.Bytes, u, up.Data, up.Bytes, ggmlType,
+            inDim, outDim, experts));
+        using var gates = new Tensor(allocator, DType.Float32, k, outDim);
+        using var ups = new Tensor(allocator, DType.Float32, k, outDim);
+        Assert.True(MlxQuantizedOps.TryMoeMatmulBatched(gates, input, ids, g, gate.Data, ggmlType, inDim, outDim, experts, gate.Bytes, sharedInput: true));
+        Assert.True(MlxQuantizedOps.TryMoeMatmulBatched(ups, input, ids, u, up.Data, ggmlType, inDim, outDim, experts, up.Bytes, sharedInput: true));
+        float[] a = fused.GetElementsAsFloat(k * outDim), gv = gates.GetElementsAsFloat(k * outDim), uv = ups.GetElementsAsFloat(k * outDim);
+        for (int i = 0; i < a.Length; i++)
+        {
+            double expected = gv[i] / (1.0 + Math.Exp(-gv[i])) * uv[i];
+            Assert.True(Math.Abs(a[i] - expected) <= 1e-5 * Math.Max(1.0, Math.Abs(expected)),
+                $"type {ggmlType} value {i}: fused {a[i]:R} vs silu(gate) * up {expected:R}");
+        }
+    }
+}

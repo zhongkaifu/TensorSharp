@@ -249,7 +249,8 @@ namespace TensorSharp.MLX
         // bounds check or is rewritten to match the actual GGUF layout.
         public static bool SupportsBatchedMoeMatmul(int ggmlType)
         {
-            return ggmlType == (int)GgmlTensorType.IQ2_XXS;
+            // IQ2_XXS, and IQ2_S / IQ3_S: the down experts of the UD IQ2_XXS quants (MlxNative.IQuantMoeMatmulBatched).
+            return MlxNative.SupportsIQuantMoeMatmulBatched(ggmlType);
         }
 
         // Batched IQ2_XXS MoE matmul. Replaces K separate per-expert
@@ -286,8 +287,7 @@ namespace TensorSharp.MLX
             long perExpertNe1,
             int numExperts)
         {
-            // Only IQ2_XXS implemented for now.
-            if (ggmlType != (int)GgmlTensorType.IQ2_XXS) return false;
+            if (!MlxNative.SupportsIQuantMoeMatmulBatched(ggmlType)) return false;
             if (result == null || input == null || expertIndices == null) return false;
             if (result.Storage is not MlxStorage resultStorage) return false;
             if (input.Storage is not MlxStorage inputStorage) return false;
@@ -328,8 +328,7 @@ namespace TensorSharp.MLX
             {
                 inputView = inputStorage.CreateArrayView(input);
                 indicesView = indicesStorage.CreateArrayView(expertIndices);
-                output = MlxNative.Iq2XxsMoeMatmulBatchedFusedGateUpSilu(
-                    inputView, gate.Weight, up.Weight, indicesView, K, inDim, outDim);
+                output = MlxNative.IQuantMoeGateUpSilu(inputView, gate.Weight, up.Weight, indicesView, ggmlType, K, inDim, outDim);
                 SetDeviceResult(result, output);
                 output = default;
                 return true;
@@ -410,9 +409,7 @@ namespace TensorSharp.MLX
                 }
                 else
                 {
-                    output = sharedInput
-                        ? MlxNative.Iq2XxsMoeMatmulBatched(inputView, weight.Weight, indicesView, K, inDim, outDim)
-                        : MlxNative.Iq2XxsMoeMatmulBatchedRowed(inputView, weight.Weight, indicesView, K, inDim, outDim);
+                    output = MlxNative.IQuantMoeMatmulBatched(inputView, weight.Weight, indicesView, ggmlType, K, inDim, outDim, rowed: !sharedInput);
                 }
                 SetDeviceResult(result, output);
                 output = default;
