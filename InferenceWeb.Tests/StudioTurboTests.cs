@@ -193,6 +193,67 @@ public sealed class StudioTurboTests : IDisposable
         Assert.Equal(409, StudioHostBoundary.Status(new StudioException("sampling_recipe_conflict", "")));
     }
 
+    private static string WanConfig(string name) => Path.Combine(FindRepoRoot(), "config", "lora", name + ".json");
+
+    private static WanVideoModel WanCheckpoint(WanVariant variant, int inputChannels) => WithProperty(WithProperty(
+        (WanVideoModel)RuntimeHelpers.GetUninitializedObject(typeof(WanVideoModel)), nameof(WanVideoModel.Variant), variant),
+        nameof(WanVideoModel.InputChannels), inputChannels);
+
+    /// <summary>
+    /// Wan's plug-ins as a per-clip host chooses them (the TensorAgent app hands weights with the config beside them):
+    /// a step-distillation one makes the clip's default its steps with guidance off, as a distilled checkpoint does, and
+    /// binds no contract (a request's own steps still win, as in chat and on the CLI). Bare weights that advertise no
+    /// distillation keep the base recipe; another family's plug-in leaves the model unavailable with the reason.
+    /// </summary>
+    [Fact]
+    public void AWanStepDistillationPlugInSetsTheClipsDefaultStepsAndGuidance()
+    {
+        // A folder whose name says nothing: this class's own says turbo, which a plug-in's folder may advertise.
+        string plugins = Path.Combine(_dir, "plugins");
+        Directory.CreateDirectory(plugins);
+        string weights = Path.Combine(plugins, "adapter.safetensors");
+        File.WriteAllBytes(weights, []); // Planning reads the configs and names alone.
+        string Beside(string name)
+        {
+            string path = Path.Combine(plugins, name + ".json");
+            File.Copy(WanConfig(name), path, overwrite: true);
+            return path;
+        }
+        WanVideoModel ti2v = WanCheckpoint(WanVariant.TI2V, 48), a14b = WanCheckpoint(WanVariant.A14B, 36);
+        StudioModelCapability Planned(WanVideoModel wan, IReadOnlyList<LoraSpec> specs) =>
+            NativeStudioGenerationAdapter.CreateCapability(wan, "wan", new(), NativeStudioGenerationAdapter.PlannedContract(wan, specs), specs);
+
+        LoraSpec[] turbo = [new LoraSpec(weights, 1f, Beside("wan-2.2-ti2v-5b-turbo"))];
+        LoraSpec[] lightning = [new LoraSpec(weights, 1f, Beside("wan-2.2-i2v-a14b-lightning-high")),
+                                new LoraSpec(weights, 1f, Beside("wan-2.2-i2v-a14b-lightning-low"))];
+        foreach ((WanVideoModel wan, LoraSpec[] specs, int baseSteps) in new[] { (ti2v, turbo, 50), (a14b, lightning, 40) })
+        {
+            Assert.Null(NativeStudioGenerationAdapter.PlannedContract(wan, specs));
+            StudioModelCapability distilled = Planned(wan, specs);
+            Assert.True(distilled.Available, distilled.UnavailableReason);
+            Assert.Equal((4, 1f, (int?)null, (float?)null), (distilled.DefaultSteps, distilled.DefaultCfgScale, distilled.FixedSteps, distilled.FixedCfgScale));
+            Assert.Equal("native", distilled.SamplingRecipe);
+            Assert.Equal(4, wan.DistilledStepsWith(specs));
+            // No plug-in (an empty choice) or bare weights that say nothing: the base recipe.
+            Assert.Equal((baseSteps, 5f), (Planned(wan, []).DefaultSteps, Planned(wan, []).DefaultCfgScale));
+            Assert.Equal(baseSteps, Planned(wan, [new LoraSpec(weights)]).DefaultSteps);
+            // The model's own plug-ins (none here) when the host chooses none per clip.
+            Assert.Equal(baseSteps, NativeStudioGenerationAdapter.CreateCapability(wan, "wan", new()).DefaultSteps);
+            // A host that pins its steps keeps them, as on a distilled checkpoint.
+            Assert.Equal(8, NativeStudioGenerationAdapter.CreateCapability(wan, "wan", new() { Steps = 8 }, null, specs).DefaultSteps);
+        }
+        // A file name that advertises the distillation counts, as the load reads it.
+        string named = Path.Combine(plugins, "Wan22_TI2V_5B_Turbo_lora_rank_64_fp16.safetensors");
+        File.WriteAllBytes(named, []);
+        Assert.Equal(4, ti2v.DistilledStepsWith([new LoraSpec(named)]));
+
+        LoraSpec[] foreign = [new LoraSpec(ShippedConfig(8))];
+        var refused = Assert.Throws<ArgumentException>(() => ti2v.DistilledStepsWith(foreign));
+        Assert.Equal("--lora minimax-h3-fl2v-turbo-8step.json is a minimax-h3-lora plug-in; " +
+                     "Wan (wan-lora) takes wan-lora plug-ins or bare .safetensors weights only.", refused.Message);
+        Assert.Throws<ArgumentException>(() => Planned(ti2v, foreign));
+    }
+
     // ---- provenance --------------------------------------------------------------------------
 
     private static string Grid(float[] sigmas) => string.Join(", ", sigmas.Select(s => s.ToString("0.#####", System.Globalization.CultureInfo.InvariantCulture)));

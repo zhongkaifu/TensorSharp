@@ -1,0 +1,26 @@
+{
+  // Wan 2.2 TI2V-5B Turbo as a LoRA (Kijai/WanVideo_comfy, LoRAs/Wan22-Turbo, rank 64, F16, ComfyUI keys with bias and
+  // norm differences): the step distillation of hum-ma's Wan2.2-TI2V-5B-Turbo checkpoint, extracted against the base
+  // checkpoint, applied unmerged on the base Wan2.2-TI2V-5B GGUF.
+  //
+  //   TensorSharp.Cli --config config/wan-video-ti2v-5b.json \
+  //       --lora config/lora/wan-2.2-ti2v-5b-turbo.json --prompt "..." --output clip.mp4
+  //
+  // Sampling: 4 steps with guidance off (the distilled recipe; --diffusion-steps and --cfg still override, as for a
+  // distilled checkpoint). The merged Turbo GGUF (config/wan-video-ti2v-5b-turbo.json) is the same distillation at full
+  // rank and runs without the LoRA's extra products.
+  "type": "wan-lora",
+  "name": "Wan 2.2 TI2V-5B Turbo (4-step LoRA)",
+  "variables": {
+    "root": "${TENSORSHARP_MODELS:-../../models}/wan/loras"
+  },
+  "weights": {
+    "path": "${root}/Wan22_TI2V_5B_Turbo_lora_rank_64_fp16.safetensors",
+    "urls": [
+      "https://huggingface.co/Kijai/WanVideo_comfy/resolve/8260d429d19fd7a72304cad059160b95d843913f/LoRAs/Wan22-Turbo/Wan22_TI2V_5B_Turbo_lora_rank_64_fp16.safetensors"
+    ],
+    "sha256": "0ace5244e3d1256f884662c261b017249796cf5b95f05d5ed93cc02a478967b8"
+  },
+  "scale": 1.0,
+  "sampling": { "steps": 4 }
+}

@@ -69,6 +69,9 @@ namespace TensorSharp.Models.SharedDiffusion
         /// <summary>Ancestral Euler (eta 1) with a per-token denoise mask, renoised from the family's step noise
         /// (<see cref="EulerAncestralSampler"/>).</summary>
         EulerAncestral,
+
+        /// <summary>UniPC multistep for flow matching, order 2 with the bh2 corrector (<see cref="UniPCFlowSampler"/>).</summary>
+        UniPCFlow,
     }
 
     /// <summary>
@@ -216,6 +219,7 @@ namespace TensorSharp.Models.SharedDiffusion
             DiffusionSamplerKind.EulerFlow => new EulerFlowSampler(),
             DiffusionSamplerKind.EulerDenoised => new EulerDenoisedSampler(),
             DiffusionSamplerKind.EulerAncestral => new EulerAncestralSampler(),
+            DiffusionSamplerKind.UniPCFlow => new UniPCFlowSampler(),
             _ => throw new NotSupportedException($"Sampler {Sampler} is not implemented."),
         };
 

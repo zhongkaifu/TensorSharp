@@ -15,6 +15,7 @@ using TensorAgent.Core.Catalog;
 using TensorAgent.Core.Downloads;
 using TensorAgent.Core.Settings;
 using TensorSharp.Models.MiniMaxH3;
+using TensorSharp.Models.WanVideo;
 using TensorSharp.Runtime;
 
 namespace TensorAgent.Tests;
@@ -54,8 +55,8 @@ public sealed class LoraCatalogTests : IDisposable
             Assert.True(ids.Add(lora.Id), $"duplicate id {lora.Id}");
             Assert.Matches("^[a-z0-9.-]+$", lora.Id);
             CatalogModel? model = ModelCatalog.Find(lora.BaseModelId);
-            Assert.True(model is { Family: CatalogFamily.QwenImage or CatalogFamily.MiniMaxH3 or CatalogFamily.MiniMaxH3Image },
-                $"{lora.Id}: the base model must be a Qwen-Image, MiniMax-H3 or MiniMax-H3-Image entry");
+            Assert.True(model is { Family: CatalogFamily.QwenImage or CatalogFamily.MiniMaxH3 or CatalogFamily.MiniMaxH3Image or CatalogFamily.Wan },
+                $"{lora.Id}: the base model must be a Qwen-Image, MiniMax-H3, MiniMax-H3-Image or Wan entry");
             Assert.NotEmpty(lora.DisplayName);
             Assert.NotEmpty(lora.Purpose);
             Assert.NotEmpty(lora.License);
@@ -90,14 +91,40 @@ public sealed class LoraCatalogTests : IDisposable
                 Assert.Contains(lora.Files, f => f.FileName == config);
             if (lora.RecipeConfig is not null)
                 Assert.Contains("\"sampling\"", LoraCatalog.RecipeText(lora));
+            // An entry with the distillation merged in is another of the same model's, distilled as the engine reads it.
+            Assert.True(lora.Kind == LoraKind.Speed || lora.DistilledInto.Count == 0, $"{lora.Id}: only a speed plug-in is distilled into an entry");
+            foreach (string id in lora.DistilledInto)
+            {
+                CatalogModel distilled = ModelCatalog.Find(id)!;
+                Assert.Equal(model!.Family, distilled.Family);
+                Assert.NotEqual(lora.BaseModelId, id);
+                Assert.False(lora.AppliesTo(id), $"{lora.Id} is distilled into {id} already");
+                if (distilled.Family == CatalogFamily.Wan)
+                    Assert.Equal(lora.Steps, WanVideoModel.ParseDistilledSteps(distilled.Weights.FileName));
+            }
+            // Another adapter of the same plug-in: weights of its own among the files, and an embedded config of its own.
+            Assert.Equal(lora.ExtraParts.Count, lora.ExtraParts.Select(p => p.WeightsFile).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+            foreach (LoraPart part in lora.ExtraParts)
+            {
+                Assert.Contains(lora.Files, f => f.FileName == part.WeightsFile);
+                Assert.NotEqual(lora.Weights.FileName, part.WeightsFile);
+                Assert.EndsWith(".safetensors", part.WeightsFile);
+                Assert.NotEqual(lora.RecipeConfig, part.RecipeConfig);
+                Assert.NotEmpty(LoraCatalog.RecipeText(part.RecipeConfig));
+            }
         }
     }
 
-    /// <summary>
-    /// The app offers exactly the plug-ins the engine ships configs for, at the same files:
-    /// the CLI and server read <c>config/lora/</c>, and a plug-in that answered differently in
-    /// the app would be a second, unvalidated recipe. Both directions are checked.
-    /// </summary>
+    /// <summary>The adapters the engine is handed for a plug-in, each with the stem of its config in <c>config/lora/</c>:
+    /// the first (its <see cref="CatalogLora.Weights"/>, under <see cref="CatalogLora.RecipeConfig"/> or, without one, its
+    /// id), then each of its <see cref="CatalogLora.ExtraParts"/>.</summary>
+    private static IEnumerable<(LoraFile Weights, string Config)> PartsOf(CatalogLora lora)
+    {
+        yield return (lora.Weights, lora.RecipeConfig is { } recipe ? Path.GetFileNameWithoutExtension(recipe) : lora.Id);
+        foreach (LoraPart part in lora.ExtraParts)
+            yield return (lora.Files.Single(f => f.FileName == part.WeightsFile), Path.GetFileNameWithoutExtension(part.RecipeConfig));
+    }
+
     /// <summary>
     /// The engine's plug-in configs the app deliberately does not offer, and why. Every other config in
     /// <c>config/lora/</c> is a catalog entry; a new config has to be added to one list or the other.
@@ -112,6 +139,12 @@ public sealed class LoraCatalogTests : IDisposable
             "a style adapter the CLI and server validated (row parity, a perf arm) but D7 leaves out of the app, which offers pDMD only",
     };
 
+    /// <summary>
+    /// The app offers exactly the plug-ins the engine ships configs for, at the same files:
+    /// the CLI and server read <c>config/lora/</c>, and a plug-in that answered differently in
+    /// the app would be a second, unvalidated recipe. Both directions are checked, for every
+    /// adapter of a plug-in the engine takes as several (Wan 2.2 A14B's Lightning pair).
+    /// </summary>
     [Fact]
     public void EachPlugInIsTheEnginesOwnConfigAndEveryConfigIsOfferedOrListedAsNot()
     {
@@ -123,46 +156,59 @@ public sealed class LoraCatalogTests : IDisposable
             Assert.Null(LoraCatalog.Find(p.Key));
             Assert.False(string.IsNullOrWhiteSpace(p.Value));
         });
-        Assert.Equal(configs.Except(ConfigsTheAppDoesNotOffer.Keys), LoraCatalog.BuiltIn.Select(l => l.Id).OrderBy(id => id, StringComparer.Ordinal));
+        Assert.Equal(configs.Except(ConfigsTheAppDoesNotOffer.Keys),
+            LoraCatalog.BuiltIn.SelectMany(PartsOf).Select(p => p.Config).OrderBy(id => id, StringComparer.Ordinal));
 
         foreach (CatalogLora lora in LoraCatalog.BuiltIn)
         {
-            using JsonDocument document = JsonDocument.Parse(File.ReadAllText(EngineConfigPath(lora.Id)), Jsonc);
-            JsonElement root = document.RootElement;
-            Assert.Equal(ModelCatalog.Find(lora.BaseModelId)!.Family switch
+            var parts = PartsOf(lora).ToList();
+            // The id is the config's stem; a plug-in of several adapters names each config after itself.
+            if (parts.Count == 1)
+                Assert.Equal(lora.Id, parts[0].Config);
+            else
+                Assert.All(parts, p => Assert.StartsWith(lora.Id + "-", p.Config));
+            for (int i = 0; i < parts.Count; i++)
+            {
+                (LoraFile file, string stem) = parts[i];
+                using JsonDocument document = JsonDocument.Parse(File.ReadAllText(EngineConfigPath(stem)), Jsonc);
+                JsonElement root = document.RootElement;
+                Assert.Equal(ModelCatalog.Find(lora.BaseModelId)!.Family switch
+                    {
+                        CatalogFamily.MiniMaxH3 => LoraCliFlags.MiniMaxH3PluginType,
+                        CatalogFamily.MiniMaxH3Image => LoraCliFlags.MiniMaxH3ImagePluginType,
+                        CatalogFamily.Wan => LoraCliFlags.WanPluginType,
+                        _ => LoraCliFlags.QwenImagePluginType,
+                    },
+                    root.GetProperty("type").GetString());
+
+                JsonElement weights = root.GetProperty("weights");
+                Assert.Equal(file.Url, weights.GetProperty("urls")[0].GetString());
+                Assert.Equal(file.Sha256, weights.GetProperty("sha256").GetString());
+                Assert.EndsWith("/" + file.FileName, weights.GetProperty("path").GetString());
+
+                float scale = root.TryGetProperty("scale", out JsonElement s) ? s.GetSingle() : 1f;
+                Assert.Equal(scale, lora.DefaultStrength);
+
+                bool forwards = root.TryGetProperty("config", out JsonElement forwarded);
+                bool samples = root.TryGetProperty("sampling", out JsonElement sampling);
+                Assert.Equal(forwards || samples, lora.Kind == LoraKind.Speed);
+                if (samples)
                 {
-                    CatalogFamily.MiniMaxH3 => LoraCliFlags.MiniMaxH3PluginType,
-                    CatalogFamily.MiniMaxH3Image => LoraCliFlags.MiniMaxH3ImagePluginType,
-                    _ => LoraCliFlags.QwenImagePluginType,
-                },
-                root.GetProperty("type").GetString());
-
-            JsonElement weights = root.GetProperty("weights");
-            Assert.Equal(lora.Weights.Url, weights.GetProperty("urls")[0].GetString());
-            Assert.Equal(lora.Weights.Sha256, weights.GetProperty("sha256").GetString());
-            Assert.EndsWith("/" + lora.Weights.FileName, weights.GetProperty("path").GetString());
-
-            float scale = root.TryGetProperty("scale", out JsonElement s) ? s.GetSingle() : 1f;
-            Assert.Equal(scale, lora.DefaultStrength);
-
-            bool forwards = root.TryGetProperty("config", out JsonElement forwarded);
-            bool samples = root.TryGetProperty("sampling", out JsonElement sampling);
-            Assert.Equal(forwards || samples, lora.Kind == LoraKind.Speed);
-            if (samples)
-            {
-                Assert.Equal(lora.Id + ".json", lora.RecipeConfig);
-                Assert.Equal(sampling.GetProperty("steps").GetInt32(), lora.Steps);
-                // A floor of its own is the config's, the same number.
-                Assert.Equal(sampling.TryGetProperty("min_generation_area", out JsonElement floor) ? floor.GetInt64() : null,
-                    lora.MinGenerationArea);
-                // What the engine is handed is the repository's file itself, byte for byte.
-                Assert.Equal(File.ReadAllText(EngineConfigPath(lora.Id)), LoraCatalog.RecipeText(lora));
-            }
-            if (forwards)
-            {
-                LoraFile config = Assert.Single(lora.Files, f => f.FileName == lora.ConfigFile);
-                Assert.Equal(config.Url, forwarded.GetProperty("urls")[0].GetString());
-                Assert.Equal(config.Sha256, forwarded.GetProperty("sha256").GetString());
+                    Assert.Equal(stem + ".json", i == 0 ? lora.RecipeConfig : lora.ExtraParts[i - 1].RecipeConfig);
+                    Assert.Equal(sampling.GetProperty("steps").GetInt32(), lora.Steps);
+                    // A floor of its own is the config's, the same number.
+                    Assert.Equal(sampling.TryGetProperty("min_generation_area", out JsonElement floor) ? floor.GetInt64() : null,
+                        lora.MinGenerationArea);
+                    // What the engine is handed is the repository's file itself, byte for byte.
+                    Assert.Equal(File.ReadAllText(EngineConfigPath(stem)), LoraCatalog.RecipeText(stem + ".json"));
+                }
+                if (forwards)
+                {
+                    Assert.Equal(0, i);
+                    LoraFile config = Assert.Single(lora.Files, f => f.FileName == lora.ConfigFile);
+                    Assert.Equal(config.Url, forwarded.GetProperty("urls")[0].GetString());
+                    Assert.Equal(config.Sha256, forwarded.GetProperty("sha256").GetString());
+                }
             }
         }
     }
@@ -170,13 +216,14 @@ public sealed class LoraCatalogTests : IDisposable
     [Fact]
     public void ThePlugInsAreOfferedOnlyWhereTheirModelIs()
     {
-        Assert.All(LoraCatalog.BuiltIn, l => Assert.Contains(l.BaseModelId,
-            new[] { LoraCatalog.QwenImage, LoraCatalog.MiniMaxH3Keyframes, LoraCatalog.MiniMaxH3Image }));
+        string[] bases = { LoraCatalog.QwenImage, LoraCatalog.MiniMaxH3Keyframes, LoraCatalog.MiniMaxH3Image, LoraCatalog.WanTi2v, LoraCatalog.WanI2vA14b };
+        Assert.All(LoraCatalog.BuiltIn, l => Assert.Contains(l.BaseModelId, bases));
         Assert.Equal(14, LoraCatalog.For(LoraCatalog.QwenImage).Count);
         Assert.Equal(new[] { H3Turbo8, H3Turbo4 }, LoraCatalog.For(LoraCatalog.MiniMaxH3Keyframes).Select(l => l.Id));
         Assert.Equal(new[] { Pdmd }, LoraCatalog.For(LoraCatalog.MiniMaxH3Image).Select(l => l.Id));
-        Assert.Equal(LoraCatalog.BuiltIn.Count, LoraCatalog.For(LoraCatalog.QwenImage).Count
-            + LoraCatalog.For(LoraCatalog.MiniMaxH3Keyframes).Count + LoraCatalog.For(LoraCatalog.MiniMaxH3Image).Count);
+        Assert.Equal(new[] { WanTurbo }, LoraCatalog.For(LoraCatalog.WanTi2v).Select(l => l.Id));
+        Assert.Equal(new[] { WanLightning }, LoraCatalog.For(LoraCatalog.WanI2vA14b).Select(l => l.Id));
+        Assert.Equal(LoraCatalog.BuiltIn.Count, bases.Sum(id => LoraCatalog.For(id).Count));
         Assert.Empty(LoraCatalog.For("gemma-4-e2b-q8"));
         // No phone or tablet reaches the image or video models' tiers, so none is offered a plug-in.
         Assert.DoesNotContain(ModelCatalog.ForDevice(16), m => m.Id == LoraCatalog.QwenImage);
@@ -478,6 +525,87 @@ public sealed class LoraCatalogTests : IDisposable
         Assert.Null(LoraSelection.Plan(new[] { new ImageLoraChoice(H3Turbo4, 1f) },
             LoraCatalog.MiniMaxH3Keyframes, store, editing: false, out error));
         Assert.Equal("LightX2V Turbo 4-Step is turned on but its files are missing. Download it again under LoRAs, or turn it off.", error);
+    }
+
+    private const string WanTurbo = "wan-2.2-ti2v-5b-turbo";
+    private const string WanLightning = "wan-2.2-i2v-a14b-lightning";
+
+    /// <summary>
+    /// Wan 2.2's speed plug-ins: Turbo on the base TI2V 5B checkpoint and Lightning on the base I2V A14B pair, offered only
+    /// there (the step-distilled entries and the other Wan checkpoints take none). Lightning is one choice the engine is
+    /// handed as two adapters, the high-noise expert's then the low-noise one's, each with the config that names its
+    /// expert; both carry the 4-step recipe. The two never share a model, so both can be on.
+    /// </summary>
+    [Fact]
+    public void TheWanSpeedPlugInsAreOfferedOnTheBaseCheckpointsAndLightningIsHandedAsBothExperts()
+    {
+        Assert.Equal(new[] { WanTurbo }, LoraCatalog.Offered(ModelCatalog.Find(LoraCatalog.WanTi2v), ModelCatalog.BuiltIn).Select(l => l.Id));
+        Assert.Equal(new[] { WanLightning }, LoraCatalog.Offered(ModelCatalog.Find(LoraCatalog.WanI2vA14b), ModelCatalog.BuiltIn).Select(l => l.Id));
+        foreach (CatalogModel wan in ModelCatalog.BuiltIn.Where(m => m.Family == CatalogFamily.Wan
+                     && m.Id is not (LoraCatalog.WanTi2v or LoraCatalog.WanI2vA14b)))
+            Assert.Empty(LoraCatalog.Offered(wan, ModelCatalog.BuiltIn));
+        Assert.Equal(4, WanVideoModel.ParseDistilledSteps(ModelCatalog.Find("wan2.2-ti2v-5b-turbo-q8")!.Weights.FileName));
+        Assert.Equal(4, WanVideoModel.ParseDistilledSteps(ModelCatalog.Find("wan2.2-i2v-a14b-lightx2v-q4km")!.Weights.FileName));
+        Assert.Equal(0, WanVideoModel.ParseDistilledSteps(ModelCatalog.Find(LoraCatalog.WanTi2v)!.Weights.FileName));
+        Assert.Equal(0, WanVideoModel.ParseDistilledSteps(ModelCatalog.Find(LoraCatalog.WanI2vA14b)!.Weights.FileName));
+
+        LoraStore store = StoreWith(WanTurbo, WanLightning, Viggle);
+        var choices = new[] { new ImageLoraChoice(WanTurbo, 0.3f), new ImageLoraChoice(WanLightning, 0.6f), new ImageLoraChoice(Viggle, 1f) };
+        Assert.Equal(choices.Select(c => new ImageLoraChoice(c.Id, 1f)),
+            LoraSelection.Validate(choices, Array.Empty<ImageLoraChoice>(), store, out string? error));
+        Assert.Null(error);
+        Assert.False(LoraSelection.ShareAModel(LoraCatalog.Find(WanTurbo)!, LoraCatalog.Find(WanLightning)!));
+
+        LoraPlan ti2v = LoraSelection.Plan(choices, LoraCatalog.WanTi2v, store, editing: false, out error)!;
+        Assert.Null(error);
+        Assert.Equal(new[] { "Turbo 4-Step" }, ti2v.Names);
+        Assert.Equal("Lightning 4-Step sits out: made for Wan 2.2 I2V A14B", ti2v.SatOut);
+        LoraSpec turbo = Assert.Single(ti2v.Specs);
+        CatalogLora turboLora = LoraCatalog.Find(WanTurbo)!;
+        Assert.Equal(store.PathFor(turboLora, turboLora.Weights), turbo.Path);
+        Assert.Equal(1f, turbo.Scale);
+        Assert.Equal(LoraCatalog.RecipeText(turboLora), File.ReadAllText(turbo.ConfigPath!));
+        Assert.Equal(new WanLoraConfig(turboLora.Weights.FileName, 4, null, 1f), WanLoraConfig.Load(turbo.ConfigPath!));
+
+        LoraPlan a14b = LoraSelection.Plan(choices, LoraCatalog.WanI2vA14b, store, editing: false, out error)!;
+        Assert.Null(error);
+        Assert.Equal(new[] { "Lightning 4-Step" }, a14b.Names);
+        Assert.Equal("Turbo 4-Step sits out: made for Wan 2.2 TI2V 5B", a14b.SatOut);
+        CatalogLora lightning = LoraCatalog.Find(WanLightning)!;
+        Assert.Equal(new[] { "high_noise_model.safetensors", "low_noise_model.safetensors" }, lightning.Files.Select(f => f.FileName));
+        Assert.Equal(2, a14b.Specs.Count);
+        for (int expert = 0; expert < 2; expert++)
+        {
+            LoraSpec half = a14b.Specs[expert];
+            Assert.Equal(store.PathFor(lightning, lightning.Files[expert]), half.Path);
+            Assert.Equal(1f, half.Scale);
+            Assert.Equal(LoraCliFlags.WanPluginType, LoraCliFlags.DeclaredPluginType(half));
+            // The engine reads each half's expert and recipe from the config beside it.
+            Assert.Equal(new WanLoraConfig(lightning.Files[expert].FileName, 4, expert, 1f), WanLoraConfig.Load(half.ConfigPath!));
+        }
+        Assert.NotEqual(a14b.Specs[0].ConfigPath, a14b.Specs[1].ConfigPath);
+        // The form the engine is handed is one it takes as it is: absolute paths, nothing to expand.
+        Assert.Equal(a14b.Specs, LoraCliFlags.Resolve(a14b.Specs));
+
+        // A step-distilled entry has nothing for a speed plug-in to add; the other Wan plug-in was made for another model.
+        LoraPlan turboEntry = LoraSelection.Plan(choices, "wan2.2-ti2v-5b-turbo-q8", store, editing: false, out error)!;
+        Assert.Null(error);
+        Assert.Empty(turboEntry.Specs);
+        Assert.Equal("Turbo 4-Step sits out: Wan 2.2 TI2V 5B Turbo is step-distilled already; "
+            + "Lightning 4-Step sits out: made for Wan 2.2 I2V A14B", turboEntry.SatOut);
+        Assert.Equal("Turbo 4-Step sits out: made for Wan 2.2 TI2V 5B; "
+            + "Lightning 4-Step sits out: Wan 2.2 I2V A14B LightX2V is step-distilled already",
+            LoraSelection.Plan(choices, "wan2.2-i2v-a14b-lightx2v-q4km", store, editing: false, out _)!.SatOut);
+        Assert.Equal("Turbo 4-Step sits out: made for Wan 2.2 TI2V 5B; Lightning 4-Step sits out: made for Wan 2.2 I2V A14B",
+            LoraSelection.Plan(choices, "wan2.2-t2v-a14b-q4km", store, editing: false, out _)!.SatOut);
+        // Qwen-Image never names a Wan plug-in.
+        Assert.Equal(new[] { "Viggle Turbo" }, LoraSelection.Plan(choices, LoraCatalog.QwenImage, store, editing: false, out _)!.Names);
+        Assert.Null(LoraSelection.Plan(choices, LoraCatalog.QwenImage, store, editing: false, out _)!.SatOut);
+
+        // Both halves are the plug-in: one gone refuses the clip.
+        File.Delete(store.PathFor(lightning, lightning.Files[1]));
+        Assert.Null(LoraSelection.Plan(choices, LoraCatalog.WanI2vA14b, store, editing: false, out error));
+        Assert.Equal("Lightning 4-Step is turned on but its files are missing. Download it again under LoRAs, or turn it off.", error);
     }
 
     // ---- the store ---------------------------------------------------------------------

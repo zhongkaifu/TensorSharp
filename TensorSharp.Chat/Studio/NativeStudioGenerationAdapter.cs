@@ -49,15 +49,19 @@ public sealed class NativeStudioGenerationAdapter : IStudioGenerationAdapter
         }
         // The contract the next clip would sample with: the host's plug-in choice, read from the plug-in configs alone,
         // else the model's own. A choice the model would refuse leaves nothing to offer, so it is the unavailable reason.
-        VideoSamplingContract contract;
-        try { contract = PlannedContract(video, _videoLoras?.Invoke(false)); }
+        StudioModelCapability capability;
+        try
+        {
+            IReadOnlyList<LoraSpec> planned = _videoLoras?.Invoke(false);
+            VideoSamplingContract contract = PlannedContract(video, planned);
+            capability = CreateCapability(video, _models.LoadedModelName, _chat.VideoDefaults, contract, planned);
+        }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             var refused = CreateCapability(video, _models.LoadedModelName, _chat.VideoDefaults, null);
             refused.Available = false; refused.UnavailableReason = e.Message;
             return Task.FromResult<IReadOnlyList<StudioModelCapability>>(new[] { refused });
         }
-        StudioModelCapability capability = CreateCapability(video, _models.LoadedModelName, _chat.VideoDefaults, contract);
         if (ingredientsError != null && video is Ltx25Model)
             capability.UnavailableModes[StudioGenerationModes.Reference] = ingredientsError;
         return Task.FromResult<IReadOnlyList<StudioModelCapability>>(new[] { capability });
@@ -67,9 +71,12 @@ public sealed class NativeStudioGenerationAdapter : IStudioGenerationAdapter
     /// configs alone (never a download); null specs keep the model's own plug-ins. Null for the model's own schedule.</summary>
     /// <exception cref="ArgumentException">The model refuses the plug-ins, with its canonical text.</exception>
     /// <exception cref="InvalidOperationException">Plug-ins for a model that takes none.</exception>
+    /// <remarks>Wan's plug-ins bind no contract: a step-distillation one sets the clip's default steps and guidance
+    /// (<see cref="WanVideoModel.DistilledStepsWith"/>, which the capability reads), as a distilled checkpoint does.</remarks>
     internal static VideoSamplingContract PlannedContract(IVideoGenerationModel video, IReadOnlyList<LoraSpec> specs) =>
         specs == null ? video.SamplingContract
         : video is MiniMaxH3Model h3 ? h3.ContractFor(specs)
+        : video is WanVideoModel ? video.SamplingContract
         : specs.Count > 0 ? throw new InvalidOperationException($"{video.VideoModelFamily} takes no LoRA plug-ins.")
         : video.SamplingContract;
 
@@ -79,8 +86,11 @@ public sealed class NativeStudioGenerationAdapter : IStudioGenerationAdapter
     /// <summary>The Studio capability of <paramref name="video"/> sampling under <paramref name="contract"/> (null: its own
     /// schedule). A contract fixes the steps and guidance, names the recipe a job is bound to, and leaves the model
     /// unavailable on a host whose <c>--video-steps</c> contradicts it.</summary>
+    /// <param name="plannedLoras">The plug-ins the clip will run with, for a host that chooses them per clip; null for the
+    /// model's loaded ones. Wan's default steps and guidance follow a step-distillation plug-in among them.</param>
+    /// <exception cref="ArgumentException">Wan refuses a planned plug-in, with its canonical text.</exception>
     internal static StudioModelCapability CreateCapability(IVideoGenerationModel video, string modelId, VideoGenerationParams defaults,
-                                                           VideoSamplingContract contract)
+                                                           VideoSamplingContract contract, IReadOnlyList<LoraSpec> plannedLoras = null)
     {
         var capability = new StudioModelCapability
         {
@@ -156,8 +166,10 @@ public sealed class NativeStudioGenerationAdapter : IStudioGenerationAdapter
                 capability.DefaultHeight = wan.Variant == WanVariant.TI2V ? 704 : 480;
                 capability.DefaultFps = wan.Variant == WanVariant.TI2V ? 24 : 16;
                 capability.ImageConditioning = wan.SupportsImage; capability.TextToVideo = !wan.RequiresImage;
-                capability.DefaultSteps = wan.DistilledSteps > 0 ? wan.DistilledSteps : wan.Variant == WanVariant.TI2V ? 50 : wan.Variant == WanVariant.A14B ? 40 : 30;
-                capability.DefaultCfgScale = wan.DistilledSteps > 0 ? 1 : 5;
+                // A step-distilled checkpoint, or a step-distillation plug-in, replaces the recipe: its steps, guidance off.
+                int distilled = wan.DistilledStepsWith(plannedLoras);
+                capability.DefaultSteps = distilled > 0 ? distilled : wan.Variant == WanVariant.TI2V ? 50 : wan.Variant == WanVariant.A14B ? 40 : 30;
+                capability.DefaultCfgScale = distilled > 0 ? 1 : 5;
                 if (wan.RequiresImage) capability.UnavailableModes[StudioGenerationModes.TextToVideo] = "This Wan2.2 image-to-video checkpoint always animates a first-frame image.";
                 if (!wan.SupportsImage) capability.UnavailableModes[StudioGenerationModes.ImageToVideo] = "This Wan checkpoint is text-to-video only. Wan2.2-TI2V-5B or Wan2.2-I2V-A14B animates a first frame.";
                 capability.UnavailableModes[StudioGenerationModes.FirstLastFrame] = "Wan takes at most a first-frame image; it cannot pin a last frame, alone or with a first. " +

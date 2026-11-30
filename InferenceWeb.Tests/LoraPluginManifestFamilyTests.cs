@@ -22,6 +22,7 @@ public sealed class LoraPluginManifestFamilyTests
         ("qwen-image-2.1-", LoraCliFlags.QwenImagePluginType),
         ("minimax-h3-", LoraCliFlags.MiniMaxH3PluginType),
         ("minimax-h3-image-", LoraCliFlags.MiniMaxH3ImagePluginType),
+        ("wan-", LoraCliFlags.WanPluginType),
     };
 
     /// <summary>The family whose prefix is the longest one the file name starts with (minimax-h3-image- before minimax-h3-).</summary>
@@ -85,6 +86,11 @@ public sealed class LoraPluginManifestFamilyTests
             {
                 Assert.Equal("TensorSharp LoRA config", QwenImage21LoraConfig.Load(file).Format);
             }
+            else if (type == LoraCliFlags.WanPluginType)
+            {
+                var config = TensorSharp.Models.WanVideo.WanLoraConfig.Load(file);
+                Assert.EndsWith(".safetensors", config.WeightsFileName, StringComparison.Ordinal);
+            }
             else if (type == LoraCliFlags.MiniMaxH3ImagePluginType)
             {
                 var config = MiniMaxH3ImageLoraConfig.Load(file);
@@ -112,5 +118,6 @@ public sealed class LoraPluginManifestFamilyTests
             ModelArchitectureRegistry.All.Single(a => a.Id == MiniMaxH3Model.ArchitectureId).LoraPluginType);
         Assert.Equal(LoraCliFlags.MiniMaxH3ImagePluginType,
             ModelArchitectureRegistry.All.Single(a => a.Id == MiniMaxH3ImageFamily.ArchitectureId).LoraPluginType);
+        Assert.Equal(LoraCliFlags.WanPluginType, ModelArchitectureRegistry.All.Single(a => a.Id == "wan").LoraPluginType);
     }
 }

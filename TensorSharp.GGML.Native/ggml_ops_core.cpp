@@ -3377,17 +3377,12 @@ TSG_EXPORT void TSGgml_AlignedFree(void* ptr)
 #endif
 }
 
-// Defined in ggml_ops_wan.cpp; drops the persistent Wan DiT graphs whose resident
-// weights live in the caches cleared below.
-extern "C" void TSGgml_WanResetForwardCache();
-
 // Tensor-parallel graphs held across calls, defined in their own kernels.
 // TSGgml_Shutdown releases them while the backends are still alive.
 extern "C" void TSGgml_GraphReleaseDeviceIo();
 extern "C" void TSGgml_Qwen35GdnDropTpGraphs();
 extern "C" void TSGgml_ReleaseFusedFfnTpGraphs();
 extern "C" void TSGgml_DFlashResetCaches();
-extern "C" void TSGgml_WanResetForwardCache();
 
 // The graph caches every family keeps by shape or by host address (persistent decode and draft graphs, prefill and
 // paged-attention sessions, per-rank graphs, vendor library workspaces, the Q4_K GEMM's derived weights): dropped when a
@@ -3396,11 +3391,9 @@ extern "C" void TSGgml_WanResetForwardCache();
 TSG_EXPORT void TSGgml_ResetSharedGraphCaches()
 {
     host_read_barrier();
-    // Drop any persistent whole-model graphs first: they bind weights resident by
-    // GGUF pointer (shared via these caches), so freeing the caches below would leave
-    // their captured graphs pointing at freed device memory.
-    TSGgml_WanResetForwardCache();
-    // The same holds for the persistent graphs TSGgml_InvalidateHostBuffer drops when
+    // Drop the persistent graphs first: they bind weights resident by host pointer (shared via
+    // these caches), so freeing the caches below would leave them pointing at freed device
+    // memory. The persistent graphs TSGgml_InvalidateHostBuffer drops when
     // it frees ONE device copy; this wipe frees all of them. They used to survive a
     // model unload until TSGgml_Shutdown. Their keys are raw host addresses (DFlash:
     // drafter weight + ring row, Gemma 4: norm weight + KV), so a model
@@ -3548,7 +3541,6 @@ TSG_EXPORT void TSGgml_Shutdown()
     // The whole-model graph caches: each parks a ggml context + backend buffer that must be released before the
     // backend is.
     TSGgml_DFlashResetCaches();
-    TSGgml_WanResetForwardCache();
 #if defined(TSG_GGML_USE_METAL)
     // MPS owns a separate command queue, staging buffers and compiled graphs.
     // Its release function waits for its mutex-protected synchronous invocation

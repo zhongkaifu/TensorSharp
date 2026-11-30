@@ -16,8 +16,9 @@ namespace TensorAgent.Core.Catalog;
 
 /// <summary>The engine's specs for the plug-ins in use, with their names for the page.</summary>
 /// <param name="Specs">What the image or video service is handed for the picture or clip: the
-/// speed plug-in first, then the others in the order they were turned on.</param>
-/// <param name="Names">Their display names, in the same order.</param>
+/// speed plug-in first, then the others in the order they were turned on; a plug-in of several
+/// adapters (<see cref="CatalogLora.ExtraParts"/>) gives each of them, in its order.</param>
+/// <param name="Names">The plug-ins' display names, one each, in the same order.</param>
 /// <param name="SatOut">Why chosen plug-ins are not applied to this picture or clip, or null.</param>
 /// <param name="MinGenerationArea">The applied speed plug-in's own generation floor
 /// (<see cref="CatalogLora.MinGenerationArea"/>), or null for the model's.</param>
@@ -115,9 +116,11 @@ public static class LoraSelection
     /// same family sits out this one's work and the plan says so (<see cref="LoraPlan.SatOut"/>):
     /// a speed plug-in on a Qwen-Image 2.1 Turbo entry, which is step-distilled already, any
     /// plug-in not validated on a Qwen-Image entry, which <see cref="CatalogLora.AlsoFor"/> lists,
-    /// and a MiniMax-H3 Turbo plug-in during reference mode, where the active Ref2VA denoiser
-    /// ignores FL2VA-only adapters. Another family's plug-ins are not named: they were never meant for this
-    /// model. A known plug-in that is no longer installed, or a hand-edited choice with two speed
+    /// a MiniMax-H3 Turbo plug-in during reference mode, where the active Ref2VA denoiser
+    /// ignores FL2VA-only adapters, and a Wan plug-in on another Wan checkpoint (whose modules or
+    /// shapes it does not fit), a speed one on an entry with its distillation merged in
+    /// (<see cref="CatalogLora.DistilledInto"/>) as such. Another family's
+    /// plug-ins are not named: they were never meant for this model. A known plug-in that is no longer installed, or a hand-edited choice with two speed
     /// plug-ins for the model, is an error rather than a silent omission: the user would
     /// otherwise get a picture or clip without the plug-in they turned on, with nothing to say so.
     /// </summary>
@@ -146,8 +149,11 @@ public static class LoraSelection
                     && ModelCatalog.Find(lora.BaseModelId)?.Family == model.Family)
                     satOut.Add(model.Family == CatalogFamily.MiniMaxH3
                         ? $"{lora.DisplayName} sits out: made for MiniMax-H3's keyframes checkpoint"
-                        : lora.Kind == LoraKind.Speed && model.ImageVariant == QwenImageVariant.Turbo
+                        : lora.Kind == LoraKind.Speed
+                          && (model.ImageVariant == QwenImageVariant.Turbo || lora.DistilledInto.Contains(model.Id, StringComparer.OrdinalIgnoreCase))
                         ? $"{lora.DisplayName} sits out: {model.DisplayName} is step-distilled already"
+                        : model.Family == CatalogFamily.Wan
+                        ? $"{lora.DisplayName} sits out: made for {ModelCatalog.Find(lora.BaseModelId)!.DisplayName}"
                         : $"{lora.DisplayName} sits out: not validated on {model.DisplayName}");
                 continue;
             }
@@ -183,7 +189,7 @@ public static class LoraSelection
             ? Math.Clamp(c.Strength, LoraCatalog.MinStrength, LoraCatalog.MaxStrength)
             : c.Lora.DefaultStrength;
         return new LoraPlan(
-            ordered.Select(c => store.SpecFor(c.Lora, StrengthOf(c))).ToArray(),
+            ordered.SelectMany(c => store.SpecsFor(c.Lora, StrengthOf(c))).ToArray(),
             ordered.Select(c => c.Lora.DisplayName).ToArray(),
             why,
             ordered.FirstOrDefault(c => c.Lora.Kind == LoraKind.Speed).Lora?.MinGenerationArea);

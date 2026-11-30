@@ -51,6 +51,8 @@
   "catalog.lora.minimaxH3Turbo8Step.purpose": "按蒸馏时的调度，用 8 步代替 20 步生成视频。在 768p 下为首尾帧检查点训练。",
   "catalog.lora.minimaxH3Turbo4Step.purpose": "用 4 步代替 20 步生成视频。在 768p 下为首尾帧检查点训练。其调度为推断值：发布者未说明此版本的调度。",
   "catalog.lora.minimaxH3ImagePdmd2Step.purpose": "用 2 步代替 6 步生成和编辑图片，按其蒸馏时的调度，约 1 MP（即请求的尺寸；不用此插件时模型至少按 2048 x 2048 生成）。提示词越长越详细，效果越好。与模型一样受 MiniMax-H3-Image 许可约束。",
+  "catalog.lora.wanTi2vTurbo.purpose": "关闭引导，用 4 步代替 50 步生成视频：把 Turbo 步数蒸馏作为插件应用在基础检查点上。Wan 2.2 TI2V 5B Turbo 条目已内置这一蒸馏，速度稍快。",
+  "catalog.lora.wanA14bLightning.purpose": "关闭引导，用 4 步代替 40 步生成视频：lightx2v 的 Lightning 步数蒸馏，模型的两个专家各有一个适配器，一起下载、一起应用。Wan 2.2 I2V A14B LightX2V 条目已内置步数蒸馏，速度稍快。",
   "catalog.extended.gemmaLarge.notes": "视觉组件及匹配的 MTP 草稿头可选下载。暂不支持 Gemma 的 DSpark/DFlash 草稿模型。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.extended.qwen35Large.notes": "混合架构的专家模型，视觉投影器可选下载。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.extended.qwen36Large.notes": "视觉组件可选下载。内置 NextN 头无需额外下载；应用默认采用 n-gram 推测解码。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",

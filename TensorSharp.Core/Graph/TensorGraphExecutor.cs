@@ -989,9 +989,11 @@ namespace TensorSharp.Graph
                 }
                 var outs = new Tensor[results.Length];
                 bool fused;
-                (_x._regionInputInts, _x._regionInputFloats) = (hostInts, hostFloats);
+                // The inputs the region's kernel may overwrite: those the step reads nowhere after it.
+                bool[] donated = _freeing && _x.TakesDonatedInputs((GraphFusion)region.Node) ? RegionDonations(region, inputs) : null;
+                (_x._regionInputInts, _x._regionInputFloats, _x._regionDonated) = (hostInts, hostFloats, donated);
                 try { fused = _x.TryServeRegion((GraphFusion)region.Node, inputs, weights, region.Ip, region.Fp, outs); }
-                finally { (_x._regionInputInts, _x._regionInputFloats) = (null, null); }
+                finally { (_x._regionInputInts, _x._regionInputFloats, _x._regionDonated) = (null, null, null); }
                 if (fused)
                 {
                     for (int i = 0; i < results.Length; i++)
@@ -1269,9 +1271,17 @@ namespace TensorSharp.Graph
                     && _live.Aliases.TryGetValue(node, out target)
                     && target.Leaf < node && _state[target.Leaf] == Done && _values[target.Leaf].Tensor != null;
                 if (aliased) _x._aliasTarget = (Get(target.Leaf), target.Offset);
+                // An add's first operand may take the result in place where the step reads it nowhere else (a product's
+                // output and its bias row).
+                bool donates = !aliased && n.Op == GraphOp.Add && n.Srcs.Length == 2 && n.Srcs[0] != n.Srcs[1] && Donatable(n.Srcs[0], 1);
+                _x._donatesFirst = donates;
                 Value v;
                 try { v = _x.Eval(n, _values, Run); }
-                finally { if (aliased) _x._aliasTarget = default; }
+                finally
+                {
+                    if (aliased) _x._aliasTarget = default;
+                    _x._donatesFirst = false;
+                }
                 bool fresh = n.Op switch
                 {
                     GraphOp.View or GraphOp.Reshape or GraphOp.Permute or GraphOp.Transpose or GraphOp.KvWindow => _fresh[n.Srcs[0]],
@@ -1279,6 +1289,45 @@ namespace TensorSharp.Graph
                     _ => true,
                 };
                 Set(node, v, fresh);
+            }
+
+            /// <summary>
+            /// Whether the reader about to run may overwrite <paramref name="node"/>'s value in place: the step reads it nowhere
+            /// else (<paramref name="reads"/> are this reader's reads of it, all the template's liveness has left), it is an op's
+            /// value (not a leaf, an input or a weight) that its node owns, nothing pins it to the end, and no other tensor shares
+            /// its storage (a view of it, a product cache's block). It is the tensor the session would release right after this
+            /// reader.
+            /// </summary>
+            private bool Donatable(int node, int reads)
+            {
+                if (!_freeing || node < 0 || node >= _count || _nodes[node].Kind != GraphNodeKind.Op || _live.Pins(node)) return false;
+                if (_uses[node] != reads) return false;
+                Tensor t = _values[node].Tensor;
+                return t != null && _values[node].Weight == null && ReferenceEquals(_own[node], t) && t.IsOwnerExclusive();
+            }
+
+            /// <summary>The inputs of <paramref name="region"/> (served by its kernel) that it may overwrite in place: each read by
+            /// the region alone (its one input slot and its deferred ops, none of which ran) and otherwise <see cref="Donatable"/>.</summary>
+            private bool[] RegionDonations(in GraphNode region, Tensor[] inputs)
+            {
+                bool[] donated = null;
+                for (int i = 0; i < inputs.Length; i++)
+                {
+                    int src = region.Srcs[i];
+                    if (src < 0 || inputs[i] == null || !ReferenceEquals(inputs[i], _values[src].Tensor)) continue;
+                    int slots = 0, reads = 0;
+                    foreach (int s in region.Srcs) if (s == src) slots++;
+                    if (slots != 1) continue;
+                    foreach (int op in _regionOps)
+                    {
+                        if (_state[op] != Lazy) continue;
+                        foreach (int s in _nodes[op].Srcs) if (s == src) reads++;
+                    }
+                    if (!Donatable(src, slots + reads)) continue;
+                    (donated ??= new bool[inputs.Length])[i] = true;
+                    _x.RegionInputsDonated++;
+                }
+                return donated;
             }
 
             private bool IsWeightVector(int node)
@@ -1638,6 +1687,31 @@ namespace TensorSharp.Graph
         internal long AliasesInPlace { get; private set; }
         internal long AliasCopies { get; private set; }
 
+        // Donated operands: while an op or a region runs, the inputs it may overwrite in place. A session donates an input when
+        // the step has no other reader of it left (the template's liveness counts its reads: this op's, or this region's and its
+        // deferred ops'), it is an op's value the node owns, no output pins it and no other tensor shares its storage - the
+        // tensor the session would release right after this reader. The op's result may then hold that storage (by a reference
+        // of its own: the session's release of the input leaves it to the result). The arithmetic is the same either way.
+        private bool _donatesFirst;
+        private bool[] _regionDonated;
+
+        /// <summary>While <see cref="TryFused"/> serves a region <see cref="TakesDonatedInputs"/> names: whether it may overwrite its
+        /// input <paramref name="input"/> in place (and hand that storage on as a result, by a reference of its own).</summary>
+        protected bool RegionInputDonated(int input) => _regionDonated is { } d && (uint)input < (uint)d.Length && d[input];
+
+        /// <summary>The regions whose kernels can work in place on their inputs (<see cref="RegionInputDonated"/>); a session
+        /// works out donations for these only.</summary>
+        protected virtual bool TakesDonatedInputs(GraphFusion kind) => false;
+
+        /// <summary>a += row, the row repeated over a's rows, in place: a contiguous F32 [rows, cols] and a contiguous F32 row of
+        /// cols; false where the backend has no such kernel (the add then writes a new tensor). The add of a donated operand and
+        /// a bias row (a linear's bias after its product), as the direct engines added biases.</summary>
+        protected virtual bool TryAddRowsInPlace(Tensor a, Tensor row) => false;
+
+        /// <summary>Region inputs donated, and row adds that ran in place on a donated operand (tests).</summary>
+        internal long RegionInputsDonated { get; private set; }
+        internal long RowAddsInPlace { get; private set; }
+
         /// <summary>Attention ops run whose rows their program marks as a prompt chunk (<see cref="GraphAttentionRows.PromptChunk"/>),
         /// and the other attention ops of more than one query row (tests).</summary>
         internal long PromptChunkAttentions { get; private set; }
@@ -1692,15 +1766,19 @@ namespace TensorSharp.Graph
         {
             if (inputs.Length < 1 || ip == null || ip.Length < 2 || fp == null || fp.Length < 1 || results.Length < 1) return false;
             Tensor x = inputs[0];
-            bool weighted = ip[1] == 1;
-            if (x == null || x.ElementType != DType.Float32 || !x.IsContiguous() || x.DimensionCount < 1 || (weighted && inputs.Length < 2))
+            bool weighted = ip[1] == 1, biased = ip.Length > 2 && ip[2] == 1;
+            if (x == null || x.ElementType != DType.Float32 || !x.IsContiguous() || x.DimensionCount < 1 || (weighted && inputs.Length < 2)
+                || (biased && (!weighted || inputs.Length < 3 || ip[0] != 1)))
                 return false;
             long n = x.Sizes[^1];
-            Tensor w = weighted ? inputs[1] : null;
-            if (n <= 0 || (w != null && (w.ElementType != DType.Float32 || !w.IsContiguous() || w.ElementCount() != n))) return false;
+            Tensor w = weighted ? inputs[1] : null, bias = biased ? inputs[2] : null;
+            if (n <= 0 || (w != null && (w.ElementType != DType.Float32 || !w.IsContiguous() || w.ElementCount() != n))
+                || (bias != null && (bias.ElementType != DType.Float32 || !bias.IsContiguous() || bias.ElementCount() != n))) return false;
             using Tensor rows = x.View(x.ElementCount() / n, n);
             using Tensor gain = w != null ? w.View(n) : OnesOf(n).CopyRef();
-            Tensor y = ip[0] == 1 ? Ops.LayerNorm(null, rows, gain, null, fp[0]) : Ops.RMSNorm(null, rows, gain, null, fp[0]);
+            // The bias form is an affine layer norm in one pass (the direct engines' norm with gamma and beta).
+            using Tensor beta = bias?.View(n);
+            Tensor y = ip[0] == 1 ? Ops.LayerNorm(null, rows, gain, beta, fp[0]) : Ops.RMSNorm(null, rows, gain, null, fp[0]);
             try
             {
                 results[0] = y.View(x.Sizes);
@@ -1735,7 +1813,7 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>A weight of ones of <paramref name="n"/> values on this executor's allocator, made once a width.</summary>
-        private Tensor OnesOf(long n)
+        protected Tensor OnesOf(long n)
         {
             lock (_onesByWidth)
             {
@@ -2494,6 +2572,19 @@ namespace TensorSharp.Graph
         private Tensor Binary(Tensor a, Tensor b, RunState run, Action<Tensor, Tensor, Tensor> op, GraphOp kind)
         {
             long[] na = Ne(a), nb = Ne(b);
+            // A donated first operand plus a row repeated over its rows (a linear's bias after its product): added in place, as
+            // the direct engines added biases. The same IEEE sums as the add into a new tensor.
+            if (kind == GraphOp.Add && _donatesFirst && nb[0] == na[0] && nb[1] == 1 && nb[2] == 1 && nb[3] == 1
+                && a.ElementType == DType.Float32 && b.ElementType == DType.Float32 && a.IsContiguous() && b.IsContiguous())
+            {
+                using Tensor rows = a.View(na[1] * na[2] * na[3], na[0]);
+                using Tensor row = b.View(na[0]);
+                if (TryAddRowsInPlace(rows, row))
+                {
+                    RowAddsInPlace++;
+                    return a.CopyRef();
+                }
+            }
             Tensor ac = In(a, run);
             var result = new Tensor(Allocator, DType.Float32, ac.Sizes);
             using Tensor r4 = result.View(Sizes4(na));

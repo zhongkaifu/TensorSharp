@@ -83,12 +83,12 @@ macOS 上都能直接使用，无需修改。
 
 | `--backend` | 路径 | 说明 |
 |---|---|---|
-| `ggml_cuda` | GGML 整图内核 | 最快；常驻 DiT 图 + CUDA graph 捕获 |
-| `ggml_metal` | GGML 整图内核 | Apple Silicon；VAE 卷积走 MPSGraph |
-| `ggml_vulkan` | GGML 整图内核 | 通过 Vulkan 支持 AMD/Intel/NVIDIA；VAE 保持分带卷积路径（Vulkan 驱动拒绝多 GB 显存竞技场） |
-| `ggml_cpu` | GGML 整图内核 | 纯 CPU 机器；慢但精确 |
-| `cuda` | 直连 CUDA（`WanDirect*`） | 不依赖 ggml：量化权重常驻，走 TensorSharp 自有的 MMQ/dp4a/cuBLAS 路由、流式 online-softmax 注意力内核、channels-last im2col VAE |
-| `cpu` | 直连纯 C#（`WanDirect*`） | 除托管运行时外无任何原生依赖；并行 SIMD GEMM/注意力内核 |
+| `ggml_cuda` | GGML 图执行器 | 最快；每种形状一张常驻 DiT 图，每步重放（ggml-cuda 的 CUDA graph 捕获） |
+| `ggml_metal` | GGML 图执行器 | Apple Silicon；VAE 卷积走 MPSGraph |
+| `ggml_vulkan` | GGML 图执行器 | 通过 Vulkan 支持 AMD/Intel/NVIDIA；VAE 保持分带卷积路径（Vulkan 驱动拒绝多 GB 显存竞技场） |
+| `ggml_cpu` | GGML 图执行器 | 纯 CPU 机器；慢但精确 |
+| `cuda` | CUDA 张量执行器（`CudaGraphExecutor`；`WanDirectT5` / `WanDirectVae`） | 不依赖 ggml：量化权重常驻，走 TensorSharp 自有的 MMQ/dp4a/cuBLAS 路由、流式 online-softmax 注意力内核、channels-last im2col VAE |
+| `cpu` | 托管张量执行器（`ManagedGraphExecutor`；`WanDirectT5` / `WanDirectVae`） | 除托管运行时外无任何原生依赖；并行 SIMD GEMM/注意力内核 |
 
 所有后端产生数值等价的视频（互相之间以及与 diffusers 参考实现在相同种子/嵌入下
 交叉验证 —— 后端之间最终潜变量余弦相似度 ≥ 0.999，量化检查点相对 bf16 diffusers
@@ -100,7 +100,11 @@ macOS 上都能直接使用，无需修改。
 （625 s）、直连 `cuda` 19.3 s/步（700 s）。在较短序列上直连后端与 `ggml_cuda`
 持平（TI2V-5B 480×480×9 帧：两者均为 1.1 s/步）；到 14k token 的配方时，它的
 F32 注意力路径落后于 ggml 的 F16 flash attention。长序列注意力会自动走分块
-cuBLAS GEMM+softmax（`TS_WAN_DIRECT_FUSED_ATTN=0` 可强制全程使用）。
+cuBLAS GEMM+softmax。
+
+所有后端都在共享的扩散运行时（`DiffusionVideoPipeline`）上生成视频：去噪器每步是一个
+`GraphProgram`，由 GGML 后端的图执行器以及 `cuda`、`cpu` 张量执行器运行
+（见[实现说明](#实现说明)）。
 
 ## CLI
 
@@ -193,13 +197,63 @@ hf download QuantStack/Wan2.2-I2V-A14B-GGUF VAE/Wan2.1_VAE.safetensors --local-d
 [hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF](https://huggingface.co/hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF)
 还提供 Q6_K（4.22 GB）直到 Q2_K（1.86 GB）；
 [jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF](https://huggingface.co/jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF)
-已把 Lightning 蒸馏合并进两个专家，提供 Q8_0（每专家 15.4 GB）直到 Q2_K（5.31 GB）。
+已把 lightx2v 的 4 步蒸馏合并进两个专家，提供 Q8_0（每专家 15.4 GB）直到 Q2_K（5.31 GB）。
 [Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF](https://huggingface.co/Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF)
-是 TI2V-5B 的另一个选择。注意
-[lightx2v/Wan2.2-Lightning](https://huggingface.co/lightx2v/Wan2.2-Lightning)
-只发布 LoRA `.safetensors`，而 TensorSharp 没有 Wan LoRA 选项 —— 请使用上面这些
-已经合并好的 GGUF。（`--lora` 只作用于 Qwen-Image-2.1：CLI 遇到 Wan 模型会拒绝它，
-服务端则记录一条警告，并在不带它的情况下加载模型。）
+是 TI2V-5B 的另一个选择。步数蒸馏也以 LoRA 形式提供给基础检查点使用：TI2V-5B 用
+Turbo 的，A14B 用 lightx2v 的 Lightning 插件对，它与合并好的 A14B GGUF 是不同的蒸馏；见
+[LoRA 插件](#lora-插件)。
+
+### LoRA 插件
+
+`--lora` 在所有后端上为 Wan DiT 加载 LoRA，以**不合并**的方式应用：每个被适配的
+投影在量化权重之上计算 `W x + b + up(down x)`，强度 × alpha / rank 预先乘进 `up`。
+在 GGML GPU 后端上因子为 F16，在 `ggml_cpu`、`cuda` 与 `cpu` 上为 F32。`--lora`
+可以是裸 `.safetensors` 文件，也可以是 `wan-lora` 插件配置。[`config/lora/`](../../config/lora/)
+附带三个配置，各自按提交与 SHA-256 固定到已发布的文件，首次使用时下载：
+
+| 插件 | 基础检查点 | 作用 |
+|---|---|---|
+| `wan-2.2-ti2v-5b-turbo.json` | Wan2.2-TI2V-5B | [Kijai 提取的 rank-64 LoRA](https://huggingface.co/Kijai/WanVideo_comfy/tree/main/LoRAs/Wan22-Turbo)，即 TI2V-5B Turbo 的蒸馏：4 步，关闭引导 |
+| `wan-2.2-i2v-a14b-lightning-high.json` + `-low.json` | Wan2.2-I2V-A14B 两个专家 | [lightx2v 的 4 步 Lightning LoRA 对](https://huggingface.co/lightx2v/Wan2.2-Lightning)（Seko-V1，rank 64）：各自适配自己的专家（`"expert": "high"` / `"low"`），4 步，关闭引导 |
+
+```bash
+# TI2V-5B 基础检查点 + Turbo LoRA：4 步，关闭引导
+TensorSharp.Cli --model models/Wan2.2-TI2V-5B-Q8_0.gguf --backend ggml_cuda \
+  --lora config/lora/wan-2.2-ti2v-5b-turbo.json \
+  --prompt "the cat runs toward the camera, cinematic" --image first_frame.png \
+  --output cat.mp4
+
+# A14B 基础专家 + Lightning LoRA 对，每个专家一个插件
+TensorSharp.Cli --model models/HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf --backend ggml_cuda \
+  --lora config/lora/wan-2.2-i2v-a14b-lightning-high.json \
+  --lora config/lora/wan-2.2-i2v-a14b-lightning-low.json \
+  --prompt "..." --image first_frame.png --output clip.mp4
+```
+
+- **键名写法。** 支持 ComfyUI（`diffusion_model.blocks.0.self_attn.q.lora_down.weight`
+  / `lora_up`，可选 `.alpha`）、PEFT（`lora_A` / `lora_B`）、kohya
+  （`lora_unet_blocks_0_self_attn_q`）以及 diffusers 模块名（`blocks.0.attn1.to_q`、
+  `ffn.net.0.proj`、`condition_embedder.*`、`proj_out`）。偏置与归一化差值（`.diff_b`，
+  以及向量上的 `.diff`）精确加到检查点的 F32 向量上。矩阵上的整权重 `.diff` 与卷积
+  LoRA 会被拒绝。
+- **加载时检查。** 模型加载时逐个对照检查点的模块与形状检查插件。为其他检查点准备的
+  插件（例如把 1.3B 的 LoRA 用在 TI2V-5B 上）会在加载时被拒绝，并指出出错的模块，
+  而不是生成失败。
+- **A14B 专家。** 以配置中的 `"expert"` 为准。裸文件的文件名或所在文件夹名包含
+  `high_noise` / `low_noise`（或 `HIGH` / `LOW`）时只适配对应专家，否则适配两个专家。
+- **步数蒸馏 LoRA。** 配置中的 `"sampling": {"steps": N}`，或文件名中的步数或蒸馏
+  字样，会把默认值切换为 N 步并关闭引导，与蒸馏检查点相同；`--diffusion-steps` 与
+  `--cfg` 仍可覆盖。`--lora-scale` 设置强度。
+- **叠加。** 重复 `--lora` 即可。作用在同一投影上的多个插件会合成一个更新，各自的
+  rank 堆叠在一起。
+- **Studio 与 TensorAgent 应用。** Studio（服务器与应用中的）把片段的默认步数和引导设为
+  步数蒸馏插件的配方，与蒸馏检查点相同；请求自带的值仍然优先。TensorAgent 应用把上面
+  两个插件作为 Turbo 4-Step（用于基础 TI2V 5B 条目）和 Lightning 4-Step（用于基础 I2V
+  A14B 条目，两半由一个开关控制）提供，见
+  [TensorAgent README](../../TensorAgent/README.md#what-it-does)（“Wan 2.2 speed plug-ins”）。
+
+上面合并好的 TI2V-5B Turbo GGUF 是全 rank 的同一蒸馏；合并好的 A14B GGUF 是另一种 4 步
+蒸馏。两者都不需要 LoRA 的额外乘法，所以每步更快：在 A40 上，不合并的 rank-64 乘法每步多 6–13%（见[验证](#运行时迁移的验证)）。
 
 ### 获得好画质
 
@@ -267,15 +321,35 @@ curl http://localhost:5000/v1/videos/generations -H "Content-Type: application/j
 
 ## 实现说明
 
-每个网络每次调用都作为**一张**权重常驻的 ggml 图运行
-（`TensorSharp.GGML.Native/ggml_ops_wan.cpp`）：
+视频在共享扩散运行时的视频流水线（`SharedDiffusion/DiffusionVideoPipeline`，与
+MiniMax-H3 和 LTX 2.5 使用的是同一条）上生成。各阶段依次为提示词编码、首帧编码
+（图生视频）、去噪与解码。每个网络在自己的阶段结束后释放显存，与之前的专用流水线一致：
+
+- `WanFamily` 解析请求：对齐后的尺寸与帧数、步数与引导（包括蒸馏检查点或 LoRA 的配方）、
+  UniPC 或 Euler 调度、带种子的噪声、TI2V 的首帧替换与 A14B 的 36 通道条件，以及在
+  边界处切换专家。`UniPCFlowSampler`（2 阶、`bh2`、最后一步降阶）与 `EulerFlowSampler`
+  负责推进潜变量。
+- `WanDenoiser` 预测速度：条件与无条件两次前向、CFG 组合，以及 `--cfg-cache-stride`
+  缓存的引导方向。对于 A14B，它持有两个专家，并在切换时释放高噪声专家。
+  `WanTransformer` 每步把 DiT 发射为一个 `GraphProgram`。第一步按形状编译一个可重放
+  的计划，后续各步直接重放。
+  - 在 GGML 后端（`GgmlGraphExecutor`）上，该程序与之前的原生 DiT 图逐节点一致：
+    3D-RoPE 自注意力上基于 F16 K/V 的 flash attention、按 token 以 256 MB 分块的前馈，
+    以及 TI2V-5B 图生视频在两个不同时间步上调制的两段 token（条件帧的 token 位于
+    t=0，即 diffusers 的 `expand_timesteps` 语义，注意力仍在完整的联合序列上进行）。
+    执行器保留图及其内存，因此 ggml-cuda 的 CUDA graph 捕获依然有效。
+  - 在 `cuda` 与 `cpu` 上（`CudaGraphExecutor`、`ManagedGraphExecutor`），程序中的区域
+    （`LayerNormModulate`、`RowNorm`、`PairRotaryAttention`、`GatedResidual`、
+    `LoraLinear`）由直连引擎的内核执行，也就是之前直连 DiT 使用的同一批内核：常驻的
+    量化乘法、超过 100 GFLOP 时改走分块 GEMM 的 F32 注意力，以及交错式旋转位置编码。
+- LoRA 插件是一个 `AdapterSet`（`WanLoraSet`）。更新以不合并的乘法出现在程序中，
+  按专家与因子格式各绑定一次，替换插件集时释放。
+
+在 GGML 后端上，文本编码器与 VAE 是原生整图（`TensorSharp.GGML.Native/ggml_ops_wan.cpp`）；
+在 `cuda` 与 `cpu` 上则是直连的 `WanDirectT5` / `WanDirectVae`：
 
 - `TSGgml_WanT5Encode` —— 24 层 UMT5 编码器，带逐层相对注意力偏置；输入 token，
   输出隐藏状态（条件按 Wan 的语义零填充到 512 token）。
-- `TSGgml_WanDitForward` —— 一步去噪的速度预测；在 CUDA 上按形状常驻，使 ggml 的
-  CUDA graph 捕获可以消除启动开销；3D-RoPE 自注意力走 flash attention。对
-  TI2V-5B 的图生视频，该图会在两个不同时间步上调制两段 token（条件帧的 token 位于
-  t=0，即 diffusers 的 `expand_timesteps` 语义）—— 注意力仍在完整的联合序列上进行。
 - `TSGgml_WanVaeDecode` —— 因果 3D 视频 VAE 解码器（两代通用），在图内按时间分块
   迭代，因果特征缓存在块之间传递；卷积在一个显存预算下以分带 im2col+GEMM 执行，
   使峰值显存有界（`TS_WAN_VAE_GEMM_MAX_MB`；CUDA 上为 384 MB —— 按可用显存推算
@@ -311,11 +385,8 @@ curl http://localhost:5000/v1/videos/generations -H "Content-Type: application/j
 Wan 2.2 VAE 解码 > 35 dB PSNR（Wan 2.1 解码：59.9 dB）；分词器在英文与中日韩
 提示词上与 HuggingFace T5 的 id 完全一致。
 
-环境变量开关：`TS_WAN_DIT_CAPTURE=0`（关闭常驻捕获的 DiT 图）、
-`TS_WAN_DIT_FLASH=0`（改用材料化注意力）、`TS_WAN_DIT_KV_F16=0`（注意力 K/V 用
-F32 —— 旧的、约慢 2 倍的默认值）、`TS_WAN_HEARTBEAT_S`（进度心跳间隔，默认 30，
-`0` 关闭）、`TS_WAN_VAE_GEMM_MAX_MB`（im2col 预算）、`TS_WAN_DIT_FFN_CHUNK_MB`
-（DiT 前馈按 token 分块的预算，默认 256 MB；`0` 关闭分块）、`TS_WAN_VAE_TAP_SHARE=0`
+环境变量开关：`TS_WAN_HEARTBEAT_S`（进度心跳间隔，默认 30，
+`0` 关闭）、`TS_WAN_VAE_GEMM_MAX_MB`（im2col 预算）、`TS_WAN_VAE_TAP_SHARE=0`
 （每个时间抽头各做一次 im2col，而不是共用一次 —— 仅用于 A/B；共用的下降逐位一致）、
 `TS_VAE_CUDNN_CONV=1`（在 CUDA 上为 VAE 卷积启用 cuDNN；默认关闭，因为它在短片段上快
 约 1.2 倍、在 121 帧片段上慢约 4.5 倍 —— 每个卷积都在图外运行，主机往返次数随时间分块数
@@ -324,7 +395,102 @@ F32 —— 旧的、约慢 2 倍的默认值）、`TS_WAN_HEARTBEAT_S`（进度�
 `TS_WAN_METAL_TENSOR_API=1|0`（强制开/关 Metal 4 tensor API；14B 级 DiT 默认开启，
 更小的模型默认关闭 —— 见[下文](#metal-4-tensor-api以及不该怎么测它)）、
 `TS_VIDEO_VAE`/`TS_VIDEO_TEXT_ENCODER`/`TS_VIDEO_DIT2`（配套文件路径）、`TS_FFMPEG`（MP4 导出用的
-ffmpeg 路径）、`TS_WAN_DIT_TRACE=<file>`（逐阶段激活统计，用于调试）。
+ffmpeg 路径）。
+
+之前 DiT 的开关已随之移除，启动时会被拒绝并给出替代做法：`TS_WAN_DIT_CAPTURE`、
+`TS_WAN_DIT_FLASH`、`TS_WAN_DIT_KV_F16`、`TS_WAN_DIT_FFN_CHUNK_MB`、`TS_WAN_DIT_TRACE`、
+`TS_WAN_DIT_MAX_LAYERS`、`TS_WAN_NO_RESIDENT`、`TS_WAN_DIRECT_FUSED_ATTN`、
+`TS_WAN_DIRECT_TIMING` 与 `TS_WAN_DEBUG_DUMP`。它们的默认行为都保留了：常驻图、基于
+F16 K/V 的 flash attention、256 MB 的前馈分块、常驻权重，以及直连后端的注意力路由。
+
+### 运行时迁移的验证
+
+测试环境为 NVIDIA A40（48 GB）主机，CPU 为 Intel Xeon Gold 6342。两棵树都使用未修改的
+ggml `bb877c0`，之前的专用流水线构建自 `db1c686`。
+
+- **单步。** 之前 DiT 的逐步速度在合成检查点上冻结为五个用例，覆盖：
+  - 16、36 与 48 个输入通道；
+  - F32、F16、Q8_0 与 Q4_K 矩阵；
+  - TI2V 的两段调制。
+
+  运行时在每个通道上都逐字节复现这些结果（A40 主机上的 `ggml_cuda`、`cuda` 与 `cpu`，
+  以及 Xeon 2.10 GHz 上的 `ggml_cpu` 与 `cpu`）；在用另一步的数值重跑计划之后同样如此
+  （`InferenceWeb.Tests/WanDenoiserTests.cs`）。
+- **整段视频。** 每组按交替顺序运行（之前、运行时、运行时、之前），使用预先构建的二进制，
+  运行间空闲 20 秒，并采样 GPU 显存。“帧”比较的是解码帧 F32 位的 SHA-256；“稳态步”为
+  第一步之后的平均每步耗时。每一轮中的每段视频都与之前流水线的帧逐字节一致。
+
+| 视频 | 后端 | 帧 | 稳态步 | 总耗时 | GPU 显存峰值 |
+|---|---|---|---|---|---|
+| TI2V-5B Q8_0 t2v 832×480×25，UniPC 8，CFG 5 | `ggml_cuda` | 一致 | 1.004× | 0.944× | 12.7 GB = |
+| TI2V-5B Q8_0 i2v 832×480×25，UniPC 8，CFG 5 | `ggml_cuda` | 一致 | 1.000× | 0.984× | 12.7 GB = |
+| TI2V-5B Q8_0 t2v 640×384×17，Euler 10，cfg-cache 2 | `ggml_cuda` | 一致 | 0.994× | 1.004× | 12.7 GB = |
+| Wan 2.1 1.3B F16 t2v 832×480×17，UniPC 10，CFG 6 | `ggml_cuda` | 一致 | 1.000× | 0.985× | 13.6 GB = |
+| Wan 2.1 1.3B F16 t2v 480×320×9，Euler 6 | `ggml_cuda` | 一致 | 1.003× | 0.993× | 13.6 GB = |
+| TI2V-5B Turbo Q8_0 t2v / i2v 1280×704×49，4 步 | `ggml_cuda` | 一致 | 1.000× / 1.000× | 0.983× / 1.000× | 28.3 GB = |
+| A14B lightx2v Q4_K_M i2v 640×384×17，4 步 | `ggml_cuda` | 一致 | 0.959× | 0.988× | 15.0 → **10.9 GB** |
+| A14B 基础 Q4_K_M i2v 480×480×9，UniPC 6，CFG 3.5 | `ggml_cuda` | 一致 | 0.971× | 0.972× | 13.2 → **10.7 GB** |
+| TI2V-5B Q8_0 t2v / i2v 832×480×25，UniPC 8，CFG 5 | `cuda` | 一致 | 1.000× / 1.001× | 1.016× / 1.010× | 10.9 GB = |
+| TI2V-5B Q8_0 t2v 640×384×17，Euler 10，cfg-cache 2 | `cuda` | 一致 | 1.002× | 1.014× | 10.9 GB = |
+| Wan 2.1 1.3B F16 t2v 832×480×17 / 480×320×9 | `cuda` | 一致 | 1.001× / 1.003× | 1.009× / 0.964× | 9.9 GB = |
+| A14B lightx2v Q4_K_M i2v 640×384×17，4 步 | `cuda` | 一致 | 1.005× | 1.005× | 12.0 → 12.6 GB¹ |
+| TI2V-5B Turbo Q8_0 t2v / i2v 1280×704×49，4 步 | `cuda` | 一致 | 1.002× / 1.000× | 1.028× / 0.964× | 13.4 GB ≈ 13.3–13.6 GB |
+
+A14B 各行比较的是预热后的运行：每组的第一次运行要从磁盘读取 GGUF。
+
+- **`ggml_cuda` 上的 A14B** 每步更快、峰值更低。之前的常驻图把 DiT 权重放在自己的分配
+  中，与中间结果并存；运行时把它们绑定到常驻的设备缓存并批量上传。
+- **`cuda` 上的 A14B。** 它的稳态步包含专家切换。其余各步为 1.000×，切换处多出约 0.05 秒：
+  运行时在那里发射并编译低噪声专家的单步程序，每个请求一次。
+- **`cuda` 上的总耗时。** 总耗时随 VAE 解码波动，而两棵树中的解码代码相同。解码中的复制
+  在 CUDA 上回退到 CPU，因此受主机限制，每次运行相差数秒。把三轮合并后，解码耗时相差
+  −0.6% 到 +0.4%。
+
+¹ nvidia-smi 也会计入 CUDA 内存池缓存的空闲块。按分配器自身的在用字节计算，运行时的峰值低
+59 MiB（9,595 对 9,654 MiB；TI2V-5B 为 9,596 对 9,613 MiB）。其余部分是内存池保留的
+已释放块，在分配失败之前会归还。
+
+第一个运行时版本的直连 `cuda` 每步慢 1.3–3.5%。nsys 追踪到三个之前的直连 DiT 没有的原因：
+- 旋转前复制 q 与 k，以及在每个门控残差中复制残差流；
+- 偏置加法走通用广播内核；
+- 每次前向在主机上复制约 13 MB 的输入，期间 GPU 空闲。
+
+现在张量执行器会在之后不再被读取的操作数上原地计算，重跑同一几何形状的单步追踪，并把大的
+输入绑定为设备张量。
+
+**CPU 后端。** 在同一台主机上（CPU 配额 7.65 核），视频为 Wan 2.1 1.3B F16 t2v，480×320×9，Euler
+6 步，CFG 6。每个后端按交替顺序运行三轮，后两轮还记录每个进程的 CPU 秒数。每个后端的 12 次运行都与之前
+流水线的帧逐字节一致。
+- `ggml_cpu`：后两轮总耗时 1.001×，CPU 时间 0.997×。第一轮为 1.02×，落在单次运行 193–204 秒的波动
+  范围内。
+- `cpu`：稳态步 0.973×，总耗时 0.987×，CPU 时间 0.987×。
+- 两棵树中代码相同的 VAE 解码在这些后端上每次运行相差约 ±2%。
+
+**LoRA 插件**（随迁移新增），同一台 A40 上：
+
+- **不合并与合并一致。** 在合成检查点上，rank-4 插件以强度 0.75 使速度改变 52%。不合并运行
+  与合并进权重相比，相对 L2 差为：`cuda` 2.6e-7、`cpu` 1.9e-7、`ggml_cpu` 8.3e-7、
+  `ggml_cuda` 1.2e-4（F16 因子）。
+- **TI2V-5B Turbo。** 在 TI2V-5B Q8_0 上以 1280×704×49、4 步、关闭引导（其配置的配方）运行，
+  t2v / i2v 视频与合并好的 Turbo 检查点的帧相差 20.6 / 23.8 dB（`ggml_cuda`），`cuda` 上为
+  20.7 / 23.5 dB；不加插件、同样 4 步的基础检查点与之相差 16.6 / 14.3 dB。该插件是 Turbo 微调的
+  rank-64 提取，因此接近合并检查点但不完全相同；其帧呈现相同的画面与清晰度，而对照组模糊。
+- **A14B Lightning。** 在 A14B Q4_K_M 上，两半各自作用于自己的专家，640×384×17 的 i2v 视频
+  干净，与不加插件的对照组相比 98% 的数值不同（`ggml_cuda` 23.6 dB，`cuda` 25.4 dB）。jayn7
+  合并好的 lightx2v GGUF 是另一种蒸馏，不能作为该插件的参照。
+- **裸文件。** Wan 2.1 1.3B 加上裸的 lightx2v self-forcing DMD `.safetensors`（rank 32，ComfyUI
+  键名）可以在两个 GPU 后端上加载并运行。
+- **开销。** 与不加插件的同一检查点相比，不合并的乘法在 `ggml_cuda` 上 rank 64 时每步多 13%
+  （Wan 2.1 上 rank 32 为 17.5%，其投影更窄），在 `cuda` 上多 6.4–9.4%。有合并 GGUF 时，
+  合并版本没有这项开销。绑定插件集的因子（并入强度，在 GGML GPU 后端上转为 F16）在专家的
+  第一次预测时并行完成：在 `ggml_cuda` 上 TI2V-5B 与 A14B 第一个专家约 1 秒，A14B 切换处约
+  2.5 秒。逐值处理时需要 4–7 秒；两种方式得到的因子与帧逐位相同。
+
+- **TensorAgent 应用的形式。** 应用把每个插件的权重从自己的存储目录交给引擎，配置放在权重旁边（Lightning 为两个这样的
+  spec），由 `LoraSelection.Plan` 规划。在 `ggml_cuda` 与 `cuda` 上，这些 spec 与把配置作为 `--lora` 传入时生成的
+  帧逐位相同，覆盖上面的 TI2V-5B Turbo 与 A14B Lightning 用例。
+
+未验证：Metal、Vulkan，以及 A14B T2V 与 Wan 2.1 14B 检查点。
 
 ## 性能
 
@@ -345,7 +511,7 @@ RTX 3080 Laptop 16 GB（Windows/WDDM），ggml_cuda：
 
 那一行 720p/121 帧在 2026-08 这轮优化之前是 **1 143 s**：DiT 图在 27 404 token 下需要
 11.4 GiB，而这张卡只有 16 GB，整个去噪都跑在装不下的工作集上。对前馈按 token 分块
-（`TS_WAN_DIT_FFN_CHUNK_MB`）把 1.5 GiB 的中间结果移出峰值，每次前向从 110.4 s 降到
+（256 MB 分块）把 1.5 GiB 的中间结果移出峰值，每次前向从 110.4 s 降到
 26.1 s；限制 VAE 的 im2col scratch 并在因果抽头之间共用一次下降，把解码从 712 s 降到
 305 s。两者都是精确的：DiT 与 diffusers 的余弦仍为 0.99997，解码仍为 80.2 dB PSNR，
 与之前相同。
@@ -427,7 +593,7 @@ M5 Pro（20 核 GPU，48 GB 统一内存），`ggml_metal`，Wan2.2-TI2V-5B Q8_0
 `simdgroup_half8x8`；在一个每 8 个 query 线程组就要重新流式读一遍 K 和 V 的
 内核里，F32 分块还要付双倍带宽。转成 flash attention 布局的 permute 与降精度
 合并在一次 `ggml_cpy` 中完成，所以 F16 路径写出的字节数也只有旧的 `ggml_cont`
-的一半。`TS_WAN_DIT_KV_F16=0` 可恢复 F32。
+的一半。
 
 **VAE 解码的分带布局。** 分块现在从显存预算推出条带的*数量*再均分平面，而不是
 按固定条带高度往下走、让最后一条落在步长决定的任意位置。52 个潜变量行原来是

@@ -190,7 +190,8 @@ public sealed class LoraCliFlagsTests : IDisposable
         Assert.Equal("qwen-image-2.1-lora", LoraCliFlags.QwenImagePluginType);
         Assert.Equal("minimax-h3-lora", LoraCliFlags.MiniMaxH3PluginType);
         Assert.Equal("minimax-h3-image-lora", LoraCliFlags.MiniMaxH3ImagePluginType);
-        Assert.Equal(new[] { "qwen-image-2.1-lora", "minimax-h3-lora", "minimax-h3-image-lora" }, LoraCliFlags.PluginTypes);
+        Assert.Equal("wan-lora", LoraCliFlags.WanPluginType);
+        Assert.Equal(new[] { "qwen-image-2.1-lora", "minimax-h3-lora", "minimax-h3-image-lora", "wan-lora" }, LoraCliFlags.PluginTypes);
     }
 
     // ---- the TS_LORAS environment channel ------------------------------------------------

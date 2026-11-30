@@ -13,7 +13,7 @@
 //       frames are a real picture (the Metal tensor-API mul_mm bug decodes to a
 //       flat/NaN plane, which this catches).
 //   dit <dit.gguf> [t] [hLen] [wLen] [backend] [passes]
-//       Time DiT forwards at a given token grid.
+//       Time DiT forwards at a given token grid (the runtime's denoiser, WanTransformer, on the GGML graph executor).
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -49,7 +49,6 @@ internal static class Program
                   defaults = 27404 tokens).
 
             Knobs (read at backend init, so set them in the environment):
-              TS_WAN_DIT_KV_F16=0        F32 attention keys/values
               TS_WAN_VAE_GEMM_MAX_MB=<n> VAE conv im2col budget
               TS_WAN_VAE_TILE=0          disable VAE band tiling
               GGML_METAL_TENSOR_ENABLE / GGML_METAL_TENSOR_DISABLE
@@ -69,7 +68,6 @@ internal static class Program
         => a.Length > i && int.TryParse(a[i], out int v) && v > 0 ? v : fallback;
 
     private static string Knobs() =>
-        $"kv_f16={Environment.GetEnvironmentVariable("TS_WAN_DIT_KV_F16") ?? "1"} " +
         $"gemm_mb={Environment.GetEnvironmentVariable("TS_WAN_VAE_GEMM_MAX_MB") ?? "auto"} " +
         $"tile={Environment.GetEnvironmentVariable("TS_WAN_VAE_TILE") ?? "1"} " +
         $"tensor={(Environment.GetEnvironmentVariable("GGML_METAL_TENSOR_DISABLE") != null ? "off" : Environment.GetEnvironmentVariable("GGML_METAL_TENSOR_ENABLE") != null ? "on" : "auto")}";
@@ -172,20 +170,20 @@ internal static class Program
         GgmlBasicOps.ReleaseReuseComputeBuffers();
         GgmlBasicOps.ClearHostBufferCache();
         using (var gguf = new GgufFile(args[1]))
-        using (var dit = new WanDiT(gguf))
+        using (var dit = new WanTransformer(gguf, BackendType.GgmlMetal, null, null))
         {
             int seq = ditT * hLen * wLen;
-            var x = new float[(long)dit.InTok * seq];
+            var x = new float[(long)dit.Weights.InTok * seq];
             var rng = new Random(7);
             for (long i = 0; i < x.LongLength; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
-            var ctx = new float[WanDiT.TextDim * WanTextEncoder.TextLen];
+            var ctx = new float[WanLayout.TextDim * WanTextEncoder.TextLen];
             for (long i = 0; i < ctx.LongLength; i++) ctx[i] = (float)(rng.NextDouble() * 0.2 - 0.1);
-            float[] v = dit.Predict(x, ctx, 999f, WanRope.Build(ditT, hLen, wLen), seq);
+            float[] v = dit.Predict(x, ctx, 999f, WanRope.Build(ditT, hLen, wLen), seq, 0, 0f, null);
             long nan = 0;
             foreach (float f in v) if (float.IsNaN(f) || float.IsInfinity(f)) nan++;
             Console.WriteLine($"[pipeline] DiT {ditT}x{hLen}x{wLen} = {seq} tokens: {sw.Elapsed.TotalSeconds:F1}s, nan={nan}");
         }
-        // Exactly what WanVideoPipeline does between stages.
+        // What the pipeline's components release between stages.
         GgmlBasicOps.ReleaseReuseComputeBuffers();
         GgmlBasicOps.ClearHostBufferCache();
 
@@ -204,24 +202,31 @@ internal static class Program
         }
         int t = Arg(args, 2, 31), hLen = Arg(args, 3, 26), wLen = Arg(args, 4, 34);
         int passes = Arg(args, 6, 2);
-        GgmlBasicOps.EnsureBackendAvailable(Backend(args.Length > 5 ? args[5] : null));
+        GgmlBackendType type = Backend(args.Length > 5 ? args[5] : null);
+        GgmlBasicOps.EnsureBackendAvailable(type);
 
         using var gguf = new GgufFile(args[1]);
-        using var dit = new WanDiT(gguf);
+        using var dit = new WanTransformer(gguf, type switch
+        {
+            GgmlBackendType.Metal => BackendType.GgmlMetal,
+            GgmlBackendType.Cuda => BackendType.GgmlCuda,
+            GgmlBackendType.Vulkan => BackendType.GgmlVulkan,
+            _ => BackendType.GgmlCpu,
+        }, null, null);
         int seq = t * hLen * wLen;
-        var x = new float[(long)dit.InTok * seq];
+        var x = new float[(long)dit.Weights.InTok * seq];
         var rng = new Random(7);
         for (long i = 0; i < x.LongLength; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
-        var ctx = new float[WanDiT.TextDim * WanTextEncoder.TextLen];
+        var ctx = new float[WanLayout.TextDim * WanTextEncoder.TextLen];
         for (long i = 0; i < ctx.LongLength; i++) ctx[i] = (float)(rng.NextDouble() * 0.2 - 0.1);
         var rope = WanRope.Build(t, hLen, wLen);
 
-        Console.WriteLine($"[dit] {t}x{hLen}x{wLen} = {seq} tokens, {dit.Layers} blocks, dim={dit.Dim} | {Knobs()}");
+        Console.WriteLine($"[dit] {t}x{hLen}x{wLen} = {seq} tokens, {dit.Weights.Layers} blocks, dim={dit.Weights.Dim} | {Knobs()}");
         double best = double.MaxValue, total = 0;
         for (int i = 0; i < passes; i++)
         {
             var sw = Stopwatch.StartNew();
-            float[] v = dit.Predict(x, ctx, 999f, rope, seq);
+            float[] v = dit.Predict(x, ctx, 999f, rope, seq, 0, 0f, null);
             sw.Stop();
             double s = sw.Elapsed.TotalSeconds;
             best = Math.Min(best, s);

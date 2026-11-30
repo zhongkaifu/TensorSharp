@@ -2082,6 +2082,17 @@ namespace TensorSharp.Cuda
             return true;
         }
 
+        /// <summary>A donated operand plus a bias row, in place on the row kernel the direct engines added biases with
+        /// (ts_add_bias_rows_f32): the generic broadcast kernel indexes in 64-bit divisions and ran Wan's direct-CUDA bias adds
+        /// well below the device's bandwidth.</summary>
+        protected override bool TryAddRowsInPlace(Tensor a, Tensor row) =>
+            a.Storage is CudaStorage && row.Storage is CudaStorage && CudaFusedOps.TryAddBiasRows(a, row);
+
+        /// <summary>The DiT regions that work in place on donated inputs: the gated residual (the residual stream) and the
+        /// pair-rotary attention (its q and k).</summary>
+        protected override bool TakesDonatedInputs(GraphFusion kind) =>
+            kind is GraphFusion.GatedResidual or GraphFusion.PairRotaryAttention;
+
         /// <summary>ggml_sum_rows as one kernel (the CUDA reductions run on the host).</summary>
         protected override Tensor SumRows(Tensor x)
         {
@@ -2188,6 +2199,7 @@ namespace TensorSharp.Cuda
             GraphFusion.TableRopeQkNorm => ServesDitAttention,
             GraphFusion.AdaLnModulate or GraphFusion.GatedResidual => ServesDitModulation,
             GraphFusion.FullAttention or GraphFusion.HeadRotary => ((CudaAllocator)Allocator).Kernels != null,
+            GraphFusion.PairRotaryAttention => ServesDitAttention,
             _ => false,
         };
 
@@ -2220,6 +2232,7 @@ namespace TensorSharp.Cuda
             if (kind == GraphFusion.GatedResidual) return TryGatedResidual(inputs, ip, results);
             if (kind == GraphFusion.FullAttention) return TryFullAttention(inputs, fp, results);
             if (kind == GraphFusion.HeadRotary) return TryHeadRotary(inputs, ip, fp, results);
+            if (kind == GraphFusion.PairRotaryAttention) return TryPairRotaryAttention(inputs, ip, fp, results);
             CudaGraphKernels kernels = Kernels;
             if (kernels == null || Array.Exists(inputs, t => t == null || t.Storage is not CudaStorage || t.ElementType != DType.Float32))
                 return false;
@@ -3266,6 +3279,7 @@ namespace TensorSharp.Cuda
         /// </summary>
         private bool TryAdaLnModulate(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
         {
+            if (ip is { Length: > 2 } && ip[2] == 1) return TryLayerNormModulate(inputs, ip, fp, results);
             if (inputs.Length != 4 || ip == null || ip.Length < 2 || fp == null || fp.Length < 1 || results.Length < 1) return false;
             Tensor w = inputs[1];
             if (w == null || inputs[2] == null || w.ElementCount() == 0) return false;
@@ -3291,9 +3305,40 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>
+        /// <see cref="GraphFusion.AdaLnModulate"/>'s layer-norm form (Ip[2] = 1: inputs x, mods and the segment table) as the
+        /// retired direct Wan DiT ran it: the layer norm over the rows with a gain of ones (DirectOps.LayerNorm), then each
+        /// segment's rows x (1 + scale) + shift in place (ts_wan_modulate_rows).
+        /// </summary>
+        private bool TryLayerNormModulate(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
+        {
+            if (inputs.Length != 3 || ip.Length < 3 || fp == null || fp.Length < 1 || results.Length < 1 || inputs[0] == null) return false;
+            long hidden = inputs[0].Sizes[^1];
+            using Tensor x = Rows2(inputs[0], hidden), mods = Rows2(inputs[1], hidden);
+            if (x == null || mods == null || x.ElementType != DType.Float32 || mods.ElementType != DType.Float32) return false;
+            long rows = x.Sizes[0];
+            if (!TryRegionSegments(2, rows, mods.Sizes[0], Math.Max(ip[0], ip[1]), out var segments)) return false;
+            var y = new Tensor(Allocator, DType.Float32, rows, hidden);
+            try
+            {
+                Ops.LayerNorm(y, x, OnesOf(hidden), null, fp[0]);
+                foreach (var (start, count, column) in segments)
+                {
+                    using Tensor shift = mods.Narrow(0, column + ip[0], 1), scale = mods.Narrow(0, column + ip[1], 1);
+                    if (!CudaWanOps.TryModulateRows(y, y, shift, scale, start, count)) { y.Dispose(); return false; }
+                }
+            }
+            catch { y.Dispose(); throw; }
+            results[0] = y;
+            DitModulationsServedForTests++;
+            return true;
+        }
+
+        /// <summary>
         /// <see cref="GraphFusion.GatedResidual"/> without a bias or a delta where the executor serves it
-        /// (<see cref="TensorGraphExecutor.ServesDitModulation"/>), as the retired direct CUDA DiT ran it: the residual copied,
-        /// then each segment's rows += mm * gate in place (ts_wan_gate_add_f32). False (the region's ops run) for any other form.
+        /// (<see cref="TensorGraphExecutor.ServesDitModulation"/>), as the retired direct CUDA DiTs ran it: each segment's rows
+        /// += mm * gate in place (ts_wan_gate_add_f32), on the residual stream itself where the step reads it nowhere after
+        /// (<see cref="TensorGraphExecutor.RegionInputDonated"/>: the retired Wan DiT's in-place residual), else on a copy of
+        /// it. False (the region's ops run) for any other form.
         /// </summary>
         private bool TryGatedResidual(Tensor[] inputs, long[] ip, Tensor[] results)
         {
@@ -3305,20 +3350,33 @@ namespace TensorSharp.Cuda
             if (residual == null || mm == null || mods == null || mm.Sizes[0] != residual.Sizes[0]) return false;
             long rows = residual.Sizes[0];
             if (!TryRegionSegments(3, rows, mods.Sizes[0], ip[0], out var segments)) return false;
-            Tensor y = Ops.NewContiguous(residual);
+            bool inPlace = RegionInputDonated(0);
+            Tensor y = inPlace ? residual.CopyRef() : Ops.NewContiguous(residual);
             try
             {
+                bool first = true;
                 foreach (var (start, count, column) in segments)
                 {
                     using Tensor gate = mods.Narrow(0, column + ip[0], 1);
-                    if (!CudaWanOps.TryGateAddRows(y, mm, gate, start, count)) { y.Dispose(); return false; }
+                    if (!CudaWanOps.TryGateAddRows(y, mm, gate, start, count))
+                    {
+                        // A refused launch writes nothing; one after another segment's in place cannot fall back to the ops.
+                        if (inPlace && !first) throw new InvalidOperationException("The gated residual was refused after it began in place.");
+                        y.Dispose();
+                        return false;
+                    }
+                    first = false;
                 }
             }
             catch { y.Dispose(); throw; }
             results[0] = y;
             DitModulationsServedForTests++;
+            if (inPlace) ResidualsInPlaceForTests++;
             return true;
         }
+
+        /// <summary>Gated residuals added on the residual stream itself (tests).</summary>
+        internal long ResidualsInPlaceForTests { get; private set; }
 
         /// <summary>Score elements a chunk of query rows holds, over a group of heads, in <see cref="TryDitAttention"/> (256 MB of
         /// F32: the retired direct DiT's per-head chunk).</summary>

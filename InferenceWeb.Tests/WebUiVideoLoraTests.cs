@@ -223,8 +223,8 @@ public sealed class WebUiVideoLoraTests : IDisposable
         var ex = await Assert.ThrowsAsync<WebUiRequestRejectedException>(
             () => _chat.VideoGenerateAsync(Body(), Plugin8, CancellationToken.None).WaitAsync(TestTimeout));
         Assert.Equal(500, ex.StatusCode);
-        Assert.Equal("wan takes no LoRA plug-ins.", Error(ex.Payload));
-        Assert.Equal("wan takes no LoRA plug-ins.", FinalError(await Stream(Body(), Plugin8)));
+        Assert.Equal("plain-video takes no LoRA plug-ins.", Error(ex.Payload));
+        Assert.Equal("plain-video takes no LoRA plug-ins.", FinalError(await Stream(Body(), Plugin8)));
         Assert.Equal(0, model.GenerateCalls);
 
         Assert.Equal(TurboStandIn.Reached, FinalError(await Stream(Body(), Array.Empty<LoraSpec>())));
@@ -670,13 +670,13 @@ public sealed class WebUiVideoLoraTests : IDisposable
         public void Dispose() => Interlocked.Increment(ref DisposeCount);
     }
 
-    /// <summary>A video model that takes no LoRA plug-ins.</summary>
+    /// <summary>A video model that takes no LoRA plug-ins (Wan takes them now; this family is the test's own).</summary>
     internal sealed class PlainVideoStandIn : ModelBase, IVideoGenerationModel
     {
         internal PlainVideoStandIn(string path) : base(path, BackendType.Cpu) => Config = new ModelConfig { Architecture = "wan" };
 
         internal int GenerateCalls;
-        public string VideoModelFamily => "wan";
+        public string VideoModelFamily => "plain-video";
         public bool SupportsAudio => false;
         public bool SupportsImageConditioning => true;
         public bool SupportsEndImageConditioning => false;

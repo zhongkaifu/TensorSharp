@@ -102,16 +102,6 @@ namespace TensorSharp.Models.WanVideo
             int[] tokens = PrepareTokens(text, out int realLen);
             int n = TextLen;
 
-            string dumpDir = Environment.GetEnvironmentVariable("TS_WAN_DEBUG_DUMP");
-            if (!string.IsNullOrEmpty(dumpDir))
-            {
-                Directory.CreateDirectory(dumpDir);
-                var bytes = new byte[tokens.Length * 4];
-                Buffer.BlockCopy(tokens, 0, bytes, 0, bytes.Length);
-                File.WriteAllBytes(Path.Combine(dumpDir, $"tokens_{realLen}.bin"), bytes);
-                Console.WriteLine($"  [wan-debug] tokens ({realLen} real): {string.Join(",", tokens.AsSpan(0, Math.Min(realLen, 32)).ToArray())}");
-            }
-
             int[] buckets = ComputeRelativeBuckets(n);
             var mask = new float[n];
             for (int i = realLen; i < n; i++) mask[i] = float.NegativeInfinity;

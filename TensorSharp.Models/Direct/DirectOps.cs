@@ -6,7 +6,8 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
 // Direct-backend (BackendType.Cuda / BackendType.Cpu) execution primitives for
-// the Wan video networks (WanDirectT5 / WanDirectDiT / WanDirectVae). The same
+// the Wan video networks (WanDirectT5 / WanDirectVae, and the kernels the tensor
+// executors serve the Wan denoiser's regions with) and other direct models. The same
 // model code runs on both allocators:
 //   - Linear layers keep their GGUF quantization on CUDA (resident device
 //     weights through CudaQuantizedOps' MMQ/dp4a/cuBLAS routing) and run as
@@ -272,7 +273,7 @@ namespace TensorSharp.Models.Direct
         }
 
         /// <summary>Load the 5D patch-embedding conv as the flattened
-        /// [ic*kh*kw, oc] matmul weight (same bytes; see WanDiT.PatchW5D).</summary>
+        /// [ic*kh*kw, oc] matmul weight (the same bytes, read in place).</summary>
         public static DirectLinear FromGgufPatch(DirectContext ctx, GgufFile gguf, string weightName, string biasName)
         {
             var info = gguf.Tensors[weightName];
@@ -575,6 +576,9 @@ namespace TensorSharp.Models.Direct
             CpuAddBiasRows(t, bias);
         }
 
+        /// <summary>t[r, c] += bias[c] in place over a contiguous host F32 [rows, cols] (the managed graph executor's bias rows).</summary>
+        internal static void AddRowsOnHost(Tensor t, Tensor bias) => CpuAddBiasRows(t, bias);
+
         private static unsafe void CpuAddBiasRows(Tensor t, Tensor bias)
         {
             long rows = t.Sizes[0], cols = t.Sizes[1];
@@ -791,6 +795,14 @@ namespace TensorSharp.Models.Direct
                     throw new InvalidOperationException("CUDA RoPE kernel unavailable (stale PTX?).");
                 return;
             }
+            RopeInterleavedOnHost(x, cos, sin, heads, headDim);
+        }
+
+        /// <summary><see cref="RopeInterleaved"/> on host tensors: x [seq, heads * headDim] rotated in place by the pair-duplicated
+        /// tables [seq, headDim].</summary>
+        internal static void RopeInterleavedOnHost(Tensor x, Tensor cos, Tensor sin, int heads, int headDim)
+        {
+            int seq = checked((int)x.Sizes[0]);
             unsafe
             {
                 float* px = (float*)CpuNativeHelpers.GetBufferStart(x);
@@ -844,53 +856,34 @@ namespace TensorSharp.Models.Direct
                 catch { outT.Dispose(); throw; }
             }
 
-            bool trace = Environment.GetEnvironmentVariable("TS_WAN_DIRECT_TIMING") == "1";
-            bool fused = Environment.GetEnvironmentVariable("TS_WAN_DIRECT_FUSED_ATTN") != "0";
-            // The streaming F32 kernel is launch-lean but scalar (~1.3 TFLOPS); the
-            // chunked cuBLAS GEMM+softmax path reaches ~4.7 TFLOPS but pays copies
-            // and scratch. Route big unbiased attentions (long-sequence self-attn:
-            // 832x480x33f is 14k tokens) to the GEMM path — measured crossover is a
-            // total workload of roughly 100 GFLOP.
-            long attnFlop = 4L * sq * sk * heads * headDim;
-            bool preferGemm = ctx.IsCuda && bias == null && attnFlop > 100_000_000_000L;
-            if (!preferGemm && fused &&
-                ctx.IsCuda && CudaWanOps.TryAttention(outT, q, k, v, bias, heads, sq, sk, headDim, scale))
-                return outT;
-            if (!preferGemm && fused && ctx.IsCuda && bias == null && sq == sk &&
-                CudaFusedOps.TryVisionAttention(outT, q, k, v, heads, sq, headDim, scale))
+            if (ctx.IsCuda)
             {
-                if (trace) Console.WriteLine($"  [wan-attn] vision-kernel path sq={sq} sk={sk}");
+                try { CudaWanOps.Attention(outT, q, k, v, bias, heads, sq, sk, headDim, scale); }
+                catch { outT.Dispose(); throw; }
                 return outT;
             }
-
-            if (trace) Console.WriteLine($"  [wan-attn] GENERIC path sq={sq} sk={sk} cuda={ctx.IsCuda}");
-            GenericAttention(ctx, outT, q, k, v, bias, heads, sq, sk, headDim, scale, halfOperands: preferGemm);
+            HostAttention(ctx.Allocator, outT, q, k, v, bias, heads, sq, sk, headDim, scale);
             return outT;
         }
 
-        // Chunked per-head GEMM+softmax path (cuBLAS on CUDA, the parallel SIMD
-        // kernels on CPU). Bigger chunks on CUDA: fewer launches, and the pool
-        // absorbs the score scratch. halfOperands (the long-sequence route, chosen
-        // for speed over the exact streaming kernel) runs both GEMMs on IEEE-half
-        // operands by name (HalfOperandGemm), as they ran under the old cuBLAS
-        // handle; scores, softmax and output stay F32, like ggml's F16 flash
-        // attention. Exact F32 costs 1.8-2.0x on these GEMMs (Wan2.1-1.3B at
-        // 832x480x33f: +2.2 s per forward) and TF32 still 2x.
-        private static void GenericAttention(DirectContext ctx, Tensor outT, Tensor q, Tensor k, Tensor v,
-                                             Tensor bias, int heads, int sq, int sk, int headDim, float scale,
-                                             bool halfOperands = false)
+        /// <summary>
+        /// Attention on host tensors as the direct engines run it on the CPU: the blocked attention on the packed SGEMM
+        /// (<see cref="TryCpuBlockedAttention"/>), else the chunked per-head GEMM + softmax path. q [sq, heads * hd], k and v
+        /// [sk, heads * hd], bias [heads, sq, sk] or null; the result is written into <paramref name="outT"/> [sq, heads * hd].
+        /// </summary>
+        internal static void HostAttention(IAllocator allocator, Tensor outT, Tensor q, Tensor k, Tensor v, Tensor bias,
+                                           int heads, int sq, int sk, int headDim, float scale)
         {
-            if (!ctx.IsCuda && TryCpuBlockedAttention(outT, q, k, v, bias, heads, sq, sk, headDim, scale))
+            if (TryCpuBlockedAttention(outT, q, k, v, bias, heads, sq, sk, headDim, scale))
                 return;
 
-            long budget = ctx.IsCuda ? 64L << 20 : 16L << 20;   // score elements per chunk
+            long budget = 16L << 20;   // score elements per chunk
             int qChunk = (int)Math.Max(1, Math.Min(sq, budget / Math.Max(1, sk)));
 
             for (int h = 0; h < heads; h++)
             {
                 using var kNv = k.Narrow(1, (long)h * headDim, headDim);
                 using var kh = Ops.NewContiguous(kNv);                 // [sk, hd]
-                using var khT = kh.Transpose();                        // [hd, sk] column-major view (BLAS trans)
                 using var vNv = v.Narrow(1, (long)h * headDim, headDim);
                 using var vh = Ops.NewContiguous(vNv);                 // [sk, hd]
                 for (int q0 = 0; q0 < sq; q0 += qChunk)
@@ -899,10 +892,8 @@ namespace TensorSharp.Models.Direct
                     using var qRows = q.Narrow(0, q0, qn);
                     using var qNv = qRows.Narrow(1, (long)h * headDim, headDim);
                     using var qh = Ops.NewContiguous(qNv);             // [qn, hd]
-                    using var scores = ctx.NewF32(qn, sk);
-                    if (ctx.IsCuda && halfOperands) HalfOperandGemm.Addmm(scores, 0f, scores, scale, qh, khT);
-                    else if (ctx.IsCuda) Ops.Addmm(scores, 0f, scores, scale, qh, khT);
-                    else CpuGemmABt(qh, kh, scores, scale, 0f);
+                    using var scores = new Tensor(allocator, DType.Float32, qn, sk);
+                    CpuGemmABt(qh, kh, scores, scale, 0f);
                     if (bias != null)
                     {
                         using var bSel = bias.Select(0, h);            // [sq, sk] contiguous
@@ -910,10 +901,8 @@ namespace TensorSharp.Models.Direct
                         Ops.Add(scores, scores, bh);
                     }
                     Ops.Softmax(scores, scores);
-                    using var oh = ctx.NewF32(qn, headDim);
-                    if (ctx.IsCuda && halfOperands) HalfOperandGemm.Addmm(oh, 0f, oh, 1f, scores, vh);
-                    else if (ctx.IsCuda) Ops.Addmm(oh, 0f, oh, 1f, scores, vh);
-                    else CpuGemmAB(scores, vh, oh, 1f, 0f);
+                    using var oh = new Tensor(allocator, DType.Float32, qn, headDim);
+                    CpuGemmAB(scores, vh, oh, 1f, 0f);
                     using var oRows = outT.Narrow(0, q0, qn);
                     using var dst = oRows.Narrow(1, (long)h * headDim, headDim);
                     Ops.Copy(dst, oh);

@@ -263,44 +263,6 @@ public struct WanT5EncodeArgs
     public int StructBytes;
 }
 
-// One Wan DiT block. MUST match native TSGWanDitBlockW.
-[StructLayout(LayoutKind.Sequential)]
-public struct WanDitBlockW
-{
-    public IntPtr Modulation;        // [6*dim] F32
-    public WanW SQ, SK, SV, SO;      // self-attention (+bias)
-    public IntPtr SNormQ, SNormK;    // [dim] F32 full-dim RMS gains
-    public IntPtr Norm3W, Norm3B;    // [dim] F32 cross-attn LayerNorm affine
-    public WanW XQ, XK, XV, XO;      // cross-attention (+bias)
-    public IntPtr XNormQ, XNormK;    // [dim] F32
-    public WanW Ffn0, Ffn2;          // FFN (+bias)
-}
-
-// One Wan DiT denoising-step forward (TSGgml_WanDitForward). MUST match native
-// TSGgmlWanDitDesc.
-[StructLayout(LayoutKind.Sequential)]
-public struct WanDitForwardArgs
-{
-    public IntPtr X;                 // F32 [in_tok, Seq] patchified tokens (in)
-    public IntPtr Out;               // F32 [out_tok, Seq] velocity tokens (out)
-    public IntPtr Context;           // F32 [TextDim, CtxLen]
-    public IntPtr TSin;              // F32 [FreqDim] sinusoidal timestep embedding
-    public IntPtr TSin0;             // F32 [FreqDim] sinusoid for tokens [0, Seq0) or zero
-    public IntPtr CosF, SinF;        // F32 [HeadDim, Seq] pair-duplicated RoPE tables
-    public WanW Patch;               // [in_tok, dim] (+bias)
-    public WanW Text0, Text2;
-    public WanW Time0, Time2;
-    public WanW TProj;
-    public WanW Head;
-    public IntPtr HeadMod;           // [2*dim] F32
-    public IntPtr Blocks;            // -> WanDitBlockW[NumLayers]
-    // Seq0 > 0: tokens [0, Seq0) are AdaLN-modulated with TSin0's timestep (Wan 2.2
-    // TI2V i2v conditions the first latent frame at timestep 0). 0 = uniform.
-    public int NumLayers, Dim, Ff, Heads, HeadDim, Seq, CtxLen, FreqDim, TextDim, Seq0;
-    public float Eps;
-    public int StructBytes;
-}
-
 // One causal conv3d of the Wan VAE, pre-sliced by temporal tap on the managed side.
 // MUST match native TSGWanVaeConv.
 [StructLayout(LayoutKind.Sequential)]
@@ -2074,20 +2036,6 @@ internal enum GgmlIndexReductionOp
             int r = TSGgml_WanT5Encode(in desc);
             if (r == 0)
                 Console.Error.WriteLine($"[wan-t5 FAIL] {GetLastErrorMessage("(no native error)")}");
-            return r != 0;
-        }
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_WanDitForward(in WanDitForwardArgs desc);
-
-        // Whole Wan DiT forward (one denoising-step velocity prediction) in one
-        // resident-weight graph; persistent + CUDA-graph-captured per shape on CUDA.
-        public static bool TryWanDitForward(in WanDitForwardArgs desc)
-        {
-            int r = TSGgml_WanDitForward(in desc);
-            if (r == 0)
-                Console.Error.WriteLine($"[wan-dit FAIL] {GetLastErrorMessage("(no native error)")}");
             return r != 0;
         }
 

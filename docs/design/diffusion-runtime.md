@@ -509,7 +509,7 @@ flow models) at a reduced size through `IVaeCodec.Preview`, with masked previews
 |---|---|---|
 | MiniMax-H3 video (`MiniMaxH3Pipeline`) | two streams (video, audio) with different shifts and a velocity scale (`ShiftSlope`); keyframes and Ref2VA references; audio VAE; video preview | `StepOutput` with several named outputs; a recipe with per-stream sigmas; `IVaeCodec` per modality; the same layout and segment machinery (H3-Image's layout is a subset) |
 | Qwen-Image-2.1 (migrated: §3.10) | CFG (two branches); a prefix K/V cache (text and reference rows are modulated at t = 0 and do not attend to the target, so their K/V are fixed across steps); Philox noise; DiT TP; PDD LoRA heads (Fun-Acc: per-step heads replacing `proj_out`) | `DiffusionGuidance.Cfg`, batched as two sequences; `DenoiserCaps.PrefixCacheable` (State leaves for the cached K/V); `INoiseSource`; §3.6; the "heads by step" policy (§5.4), the same idea as H3's PDD |
-| Wan 2.x (`WanVideoModel`) | T5 conditioner; UniPC multistep (sampler state); CFG; causal 3-D VAE in temporal chunks; A14B's two experts switched by sigma | stateful `ISampler`; a recipe with `DenoiserStage[]` selected by sigma range |
+| Wan 2.x (migrated: §3.14) | T5 conditioner; UniPC multistep (sampler state); CFG; causal 3-D VAE in temporal chunks; A14B's two experts switched by sigma | stateful `ISampler`; a recipe with `DenoiserStage[]` selected by sigma range |
 | LTX 2.5 (migrated: §3.12) | Gemma prompt encoder plus connector; audio and video; two passes (half size, then the x2 latent upsampler, then refinement at full size); ancestral Euler with per-token guide masks; the Ingredients IC-LoRA for identity references | `DiffusionVideoJob.Stages` with `IVideoDiffusionFamily.NextStage` between passes; `IConditionedSampler` (`SamplerInputs`: noise, denoise mask, clean latents); the Ingredients set as an `AdapterSet` |
 
 ### 3.10 Qwen-Image-2.1 on the runtime (as built)
@@ -700,8 +700,8 @@ defaults apply (the oracle tests and benchmarks set them).
 
 **Left as environment diagnostics** (read where they are used, not model-instance settings): `TS_H3_*` (dumps, stop
 layers, `TS_H3_TE_GROUP`, `TS_H3_TEXT_PREFAULT`, `TS_H3_CUDA_MAPPED_VAE_WEIGHTS`), `TS_VRAM_HEADROOM_MB`,
-`TS_VIDEO_READAHEAD`/`_WORKERS`, `TS_WAN_VAE_TILE`, `TS_WAN_VAE_GEMM_MAX_MB`, `TS_WAN_HEARTBEAT_S`, `TS_WAN_DEBUG_DUMP`,
-`TS_WAN_DIRECT_TIMING`, `TS_WAN_METAL_TENSOR_API`, `TS_ACESTEP_CODES`, `TS_ACESTEP_DUMP`, the managed CPU GEMM's
+`TS_VIDEO_READAHEAD`/`_WORKERS`, `TS_WAN_VAE_TILE`, `TS_WAN_VAE_GEMM_MAX_MB`, `TS_WAN_HEARTBEAT_S`,
+`TS_WAN_METAL_TENSOR_API` (`TS_WAN_DEBUG_DUMP` and `TS_WAN_DIRECT_TIMING` went with the bespoke Wan DiT, §3.14), `TS_ACESTEP_CODES`, `TS_ACESTEP_DUMP`, the managed CPU GEMM's
 `TS_CPU_GEMM_KC`/`_NT`/`_THREADS` (read once into statics) and `MLX_ENABLE_TF32` (a process claim already,
 `Ltx25Architecture`).
 
@@ -725,6 +725,100 @@ passed, 0 failed, 1465 skipped; not run at the base). `TensorAgent.Tests`: 1840 
 172 skipped; its three source-text guards now read the variable names from `DiffusionLoadOptions`). Skipped tests (CUDA,
 Metal, MLX, real weights) are not counted as passing: the `ggml_cuda` products claim, the GGML-GPU VAE switches and every
 real-checkpoint load were compiled and covered by the synthetic fixtures only, not run on a GPU.
+
+### 3.14 Wan on the runtime (as built)
+
+Wan (2.1 T2V, 2.2 TI2V-5B, and A14B with its two experts; base and step-distilled checkpoints) runs only on the
+diffusion runtime's video pipeline. The bespoke `WanVideoPipeline`, its schedulers (`WanScheduler`,
+`WanUniPCScheduler`), the native whole-graph DiT (`WanDiT`, `TSGgml_WanDitForward` with its persistent graph cache and
+`TSGgml_WanResetForwardCache` in `ggml_ops_wan.cpp`) and the direct DiT (`WanDirectDiT`) were deleted once their steps
+were frozen. The text encoder and the VAE keep their networks, now as runtime components: the native whole graphs on the
+GGML backends, and `WanDirectT5` / `WanDirectVae` on `cuda` and `cpu`.
+
+| Piece | On the runtime |
+|---|---|
+| Pipeline | `DiffusionVideoPipeline` with the phases Condition, EncodeReferences (the first frame, image-to-video only), Denoise and Decode. Every component releases its device memory after its phase (`ReleaseAfterPhase`), as the retired pipeline released each network before the next one ran. The progress lines, the ETA and the heartbeat (`TS_WAN_HEARTBEAT_S`) print as before |
+| Family | `WanFamily` (`IVideoDiffusionFamily`) holds the retired pipeline's request resolution: size and frame snapping, each variant's recipe, a distilled checkpoint's or LoRA's step count with guidance off, and the cfg-cache stride. It also holds the schedules (`WanSchedule.UniPC` / `Euler`, the retired schedulers' sigmas and timesteps) and `WanNoise` (the retired seeded Box-Muller stream). TI2V image-to-video replaces the first latent frame before every step and runs its tokens at t = 0. A14B gets its 36-channel condition (mask plus the VAE-encoded clip) and picks the expert by `t < boundary` |
+| Samplers | `UniPCFlowSampler` (new: the retired UniPC multistep, order 2, `bh2`, lower order on the final step) and `EulerFlowSampler` |
+| Denoiser | `WanDenoiser` runs the conditional and unconditional passes per step, the CFG combine in the retired arithmetic, and the cfg-cache stride's cached direction. For A14B it holds both experts and releases the first at the switch. `WanTransformer` emits the DiT as one replayable `GraphProgram` per geometry. On the GGML executor the program is the retired native graph node for node, with no regions (`EmitGgml`): F16 K/V flash attention where ggml supports the shape (materialized attention otherwise), FFN token chunks of 256 MB, and TI2V's two modulation segments as views. On the tensor executors (`EmitDirect`) the program has wide-token regions, which the retired direct DiT's kernels serve: `LayerNormModulate` (the layer-norm form of `AdaLnModulate`: a plain layer norm, then each segment's `n + n * scale + shift` from the table), `RowNorm` (the q/k RMS norms and norm3's affine), `PairRotaryAttention` (new: Wan's pair-interleaved RoPE, then F32 attention with the retired routing; on CUDA the fused kernel, or chunked GEMMs with half operands past 100 GFLOP), `GatedResidual` and `LoraLinear`. Products go through `DirectProducts`, resident and quantized on CUDA (`CudaGraphExecutor.ResidentDirectProducts`). On the tensor executors a geometry's later predictions rerun the trace that ran its first one, writing only the new values (as LTX's denoiser does). That trace binds the tokens and conditioning as device tensors the transformer owns, uploaded from the caller's arrays each prediction, and the rotary tables once a request. The session's host copy of every F32 input, about 13 MB a pass at 2,730 tokens, had held the device idle between passes |
+| LoRA | new: `WanLoraSet` as an `AdapterSet`, applied unmerged as `y = W x + b + up(down x)` with strength x alpha / rank folded into `up`. It reads the ComfyUI, PEFT, kohya and diffusers key spellings, and adds `.diff_b` and vector `.diff` terms exactly into the F32 vectors. An A14B plug-in adapts one expert when its config or name says which. The step count comes from the config or the name. Factors are F16 on the GGML GPU backends and F32 elsewhere, bound once per expert and factor format, and released when the set is replaced. The `wan-lora` plug-in type ships with three configs (TI2V-5B Turbo, A14B Lightning high and low) |
+| Components | `WanConditioner` (UMT5-XXL) and `WanVideoCodec` (the VAE's first-frame encode and banded decode) |
+| Placement | one device (`ServingContract.SharedDiffusionRuntime` over `cpu`, `cuda`, `ggml_cpu`, `ggml_metal`, `ggml_cuda` and `ggml_vulkan`); layer split, tensor parallelism and the hybrid are declared gaps |
+
+Runtime pieces added for it, all family-neutral:
+- `UniPCFlowSampler` (`DiffusionSamplerKind.UniPCFlow`);
+- `GraphFusion.PairRotaryAttention` with its reference ops;
+- the layer-norm form of the `AdaLnModulate` region and the `RowNorm` bias form;
+- the direct engines' attention routing, shared with the executors (`CudaWanOps.Attention`, `DirectOps.HostAttention`,
+  `DirectOps.RopeInterleavedOnHost`);
+- operand donation in `TensorGraphExecutor`.
+
+Donation works like this. A session hands an op or a region the operand it reads last, the tensor it would release right
+after that reader. The operand must be an op's value, owned by its node, pinned by nothing, and with no other tensor
+sharing its storage. The executors then work in place where the retired direct DiT did:
+- the bias row after a product, on the direct engines' row kernels;
+- CUDA's gated residual on the residual stream;
+- both tensor executors' pair rotary on q and k.
+
+ggml stays unpatched.
+
+The retired DiT's switches went with it (`TS_WAN_DIT_CAPTURE`, `TS_WAN_DIT_FLASH`, `TS_WAN_DIT_KV_F16`,
+`TS_WAN_DIT_FFN_CHUNK_MB`, `TS_WAN_DIT_TRACE`, `TS_WAN_DIT_MAX_LAYERS`, `TS_WAN_NO_RESIDENT`, `TS_WAN_DIRECT_FUSED_ATTN`,
+`TS_WAN_DIRECT_TIMING`, `TS_WAN_DEBUG_DUMP`), each keeping its default. `RemovedCliFlags` refuses each at startup with what
+to do instead.
+
+Evidence (NVIDIA A40, Intel Xeon Gold 6342, ggml `bb877c0` unchanged; the retired path built from `db1c686` with the same
+ggml):
+
+- **Frozen steps.** The retired DiT's steps on four synthetic checkpoints (16, 36 and 48 input channels; F32, F16, Q8_0
+  and Q4_K matrices with F16 or F32 vectors) cover five cases, including TI2V's two-segment modulation. They are frozen per
+  lane in `InferenceWeb.Tests/Fixtures/Wan/LegacyGoldens/`, and `WanDenoiserTests` holds the runtime to them. The runtime
+  gives their bytes on every lane: `ggml_cuda`, `cuda` and `cpu` on the A40 host; `ggml_cpu` and `cpu` on a Xeon 2.10 GHz.
+  It also gives them after a rerun with another step's values in between. 94 of 94 Wan tests pass with the GGML backend
+  pinned to CUDA, none skipped.
+- **Whole clips.** Each clip ran in alternating order (legacy, runtime, runtime, legacy) with prebuilt binaries and a
+  20 s idle gap, sampling the decoded frames' SHA-256 over their F32 bits. Every clip gave the retired pipeline's frames
+  byte for byte, in every round, on both GPU backends:
+  - TI2V-5B Q8_0: t2v and i2v at 832x480x25 (UniPC 8 steps, CFG 5), and t2v at 640x384x17 (Euler 10 steps,
+    cfg-cache stride 2);
+  - Wan 2.1 1.3B F16: 832x480x17 (UniPC 10 steps, CFG 6) and 480x320x9 (Euler 6 steps);
+  - TI2V-5B Turbo Q8_0: t2v and i2v at 1280x704x49, 4 steps;
+  - A14B lightx2v Q4_K_M: i2v at 640x384x17, 4 steps;
+  - A14B base Q4_K_M: i2v at 480x480x9 (UniPC 6 steps, CFG 3.5; `ggml_cuda` only).
+- **Timing, `ggml_cuda`.** Steady-state steps (mean step time after the first) ran at 0.994x-1.004x the retired
+  pipeline's. Wall time was 0.983x-1.004x, and A14B was faster: warm 0.988x lightx2v, 0.972x base.
+- **Memory, `ggml_cuda`.** Peak GPU memory was the same on the single-checkpoint models. On A14B it was 4.1 GB lower
+  (15.0 to 10.9 GB) with lightx2v and 2.5 GB lower (13.2 to 10.7 GB) on the base experts. The retired persistent graph had
+  the DiT's weights as leaves of its own allocator; the GGML executor binds them to the resident device cache.
+- **Timing, direct `cuda`.** The first runtime build's steps ran 1.3-3.5% slower. Three causes, each confirmed with nsys:
+  - copies (q and k before the rotary, the residual in every gated residual);
+  - bias adds on a generic broadcast kernel;
+  - about 13 MB of host copies of the step's inputs a pass, with the device idle.
+
+  Donation, the rerun trace and the device inputs removed them. With those, steady steps run at 1.000x-1.005x across
+  TI2V, Wan 2.1 and A14B. A14B's remaining 0.5% is its second expert's program, emitted and compiled at the switch (about
+  0.05 s, once a request). Wall times sit within the VAE decode's run-to-run spread (its CPU-fallback copy makes it
+  host-bound; the same code in both trees). Peak GPU memory is equal or lower, except A14B, where nvidia-smi shows
+  0.57 GB more (12.6 against 12.0 GB). That is the pool's cached free blocks: the allocator's live bytes peak 59 MiB
+  lower (9,595 against 9,654 MiB; TI2V-5B 9,596 against 9,613), and the pool returns cached blocks before an
+  allocation would fail.
+- **CPU.** Wan 2.1 1.3B F16 at 480x320x9 (Euler 6 steps, CFG 6) ran three alternating rounds per backend on the
+  host's 7.65-core quota, the last two also recording each process's CPU seconds. Every run gave the retired frames
+  byte for byte. On `ggml_cpu` the last two rounds were 1.001x wall and 0.997x CPU time; the first read 1.02x, inside
+  the 193-204 s spread of single runs. On `cpu`, steady steps were 0.973x, wall 0.987x and CPU 0.987x.
+- **LoRA.**
+  - Unmerged against merged weights (synthetic, a rank-4 plug-in moving the velocity by 52%): relative L2 2.6e-7 on
+    `cuda`, 1.9e-7 on `cpu`, 8.3e-7 on `ggml_cpu`, 1.2e-4 on `ggml_cuda` (F16 factors).
+  - TI2V-5B Q8_0 with the Turbo plug-in at 1280x704x49 and 4 steps: 20.6 / 23.8 dB from the merged Turbo checkpoint's
+    frames, against 16.6 / 14.3 dB for the same 4 steps without it. The frames show the merged checkpoint's scene and
+    sharpness; the plug-in is a rank-64 extraction.
+  - The A14B Lightning pair, each half on its expert, and a bare Wan 2.1 DMD file (ComfyUI keys) ran on both GPU
+    backends.
+  - The unmerged products cost 13% a step on `ggml_cuda` and 6-9% on `cuda`.
+  - Binding a set at an expert's first prediction is parallel: about 1 s, or 2.5 s at A14B's switch, on `ggml_cuda`. Done one value at
+    a time it took 4-7 s, and both give the same bits.
+
+Not validated on Metal, Vulkan or MLX hardware (Wan does not run on MLX), nor with A14B T2V or Wan 2.1 14B checkpoints.
 
 ---
 

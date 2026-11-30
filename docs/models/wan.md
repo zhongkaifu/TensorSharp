@@ -87,12 +87,12 @@ is rejected at load):
 
 | `--backend` | Path | Notes |
 |---|---|---|
-| `ggml_cuda` | GGML whole-graph kernels | fastest; persistent DiT graph + CUDA-graph capture |
-| `ggml_metal` | GGML whole-graph kernels | Apple Silicon; the VAE convolutions go through MPSGraph |
-| `ggml_vulkan` | GGML whole-graph kernels | AMD/Intel/NVIDIA via Vulkan; the VAE stays on the banded conv path (Vulkan drivers reject multi-GB arenas) |
-| `ggml_cpu` | GGML whole-graph kernels | CPU-only machines; slow but exact |
-| `cuda` | direct CUDA (`WanDirect*`) | ggml-independent: quantized weights resident via TensorSharp's own MMQ/dp4a/cuBLAS routing, streaming online-softmax attention kernels, channels-last im2col VAE |
-| `cpu` | direct pure-C# (`WanDirect*`) | no native dependencies beyond the managed runtime; parallel SIMD GEMM/attention kernels |
+| `ggml_cuda` | GGML graph executor | fastest; one resident DiT graph per shape, replayed every step (ggml-cuda's CUDA-graph capture) |
+| `ggml_metal` | GGML graph executor | Apple Silicon; the VAE convolutions go through MPSGraph |
+| `ggml_vulkan` | GGML graph executor | AMD/Intel/NVIDIA via Vulkan; the VAE stays on the banded conv path (Vulkan drivers reject multi-GB arenas) |
+| `ggml_cpu` | GGML graph executor | CPU-only machines; slow but exact |
+| `cuda` | CUDA tensor executor (`CudaGraphExecutor`; `WanDirectT5` / `WanDirectVae`) | ggml-independent: quantized weights resident via TensorSharp's own MMQ/dp4a/cuBLAS routing, streaming online-softmax attention kernels, channels-last im2col VAE |
+| `cpu` | managed tensor executor (`ManagedGraphExecutor`; `WanDirectT5` / `WanDirectVae`) | no native dependencies beyond the managed runtime; parallel SIMD GEMM/attention kernels |
 
 All backends produce numerically equivalent videos (verified against each other
 and against diffusers' reference implementation on identical seeds/embeddings —
@@ -107,8 +107,12 @@ total), `ggml_vulkan` 17.2 s/step (625 s), direct `cuda` 19.3 s/step (700 s).
 On shorter sequences the direct backend matches `ggml_cuda` (TI2V-5B
 480×480×9f: 1.1 s/step on both); at the 14k-token recipe its F32 attention
 path trails ggml's F16 flash attention. Long-sequence attention routes through
-chunked cuBLAS GEMM+softmax automatically (`TS_WAN_DIRECT_FUSED_ATTN=0` forces
-it everywhere).
+chunked cuBLAS GEMM+softmax automatically.
+
+Every backend runs the clip on the shared diffusion runtime
+(`DiffusionVideoPipeline`): the denoiser is one `GraphProgram` a step, which the
+GGML backends' graph executor and the `cuda` and `cpu` tensor executors run (see
+[Implementation notes](#implementation-notes)).
 
 ## CLI
 
@@ -208,15 +212,73 @@ hf download QuantStack/Wan2.2-I2V-A14B-GGUF VAE/Wan2.1_VAE.safetensors --local-d
 [hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF](https://huggingface.co/hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF)
 also offers Q6_K (4.22 GB) through Q2_K (1.86 GB);
 [jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF](https://huggingface.co/jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF)
-carries the Lightning distillation already merged into both experts, Q8_0
+carries lightx2v's 4-step distillation already merged into both experts, Q8_0
 (15.4 GB/expert) through Q2_K (5.31 GB).
 [Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF](https://huggingface.co/Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF)
-is a second TI2V-5B option. Note that
-[lightx2v/Wan2.2-Lightning](https://huggingface.co/lightx2v/Wan2.2-Lightning)
-publishes LoRA `.safetensors` only, and TensorSharp has no Wan LoRA option — use
-the pre-merged GGUFs above. (`--lora` applies to Qwen-Image-2.1 only: the CLI
-refuses it with a Wan model, and the server logs a warning and loads the model
-without it.)
+is a second TI2V-5B option. Step distillations also come as LoRAs for the base
+checkpoints: Turbo's for TI2V-5B, and for A14B lightx2v's Lightning pair, a different
+distillation from the merged A14B GGUFs; see [LoRA plug-ins](#lora-plug-ins).
+
+### LoRA plug-ins
+
+`--lora` adds LoRAs to the Wan DiT on every backend, applied **unmerged**:
+each adapted projection runs `W x + b + up(down x)` on top of the quantized
+weights, with the strength × alpha / rank folded into `up`. The factors are
+F16 on the GGML GPU backends and F32 on `ggml_cpu`, `cuda` and `cpu`. A
+`--lora` is a bare `.safetensors` file or a `wan-lora` plug-in config. Three
+configs ship in [`config/lora/`](../../config/lora/), each pinned to a
+published file by commit and SHA-256 and downloaded on first use:
+
+| Plug-in | Base checkpoint | What it does |
+|---|---|---|
+| `wan-2.2-ti2v-5b-turbo.json` | Wan2.2-TI2V-5B | [Kijai's rank-64 extraction](https://huggingface.co/Kijai/WanVideo_comfy/tree/main/LoRAs/Wan22-Turbo) of the TI2V-5B Turbo distillation: 4 steps, guidance off |
+| `wan-2.2-i2v-a14b-lightning-high.json` + `-low.json` | Wan2.2-I2V-A14B, both experts | [lightx2v's 4-step Lightning pair](https://huggingface.co/lightx2v/Wan2.2-Lightning) (Seko-V1, rank 64): each adapts its own expert (`"expert": "high"` / `"low"`), 4 steps, guidance off |
+
+```bash
+# TI2V-5B base checkpoint plus the Turbo LoRA: 4 steps, guidance off
+TensorSharp.Cli --model models/Wan2.2-TI2V-5B-Q8_0.gguf --backend ggml_cuda \
+  --lora config/lora/wan-2.2-ti2v-5b-turbo.json \
+  --prompt "the cat runs toward the camera, cinematic" --image first_frame.png \
+  --output cat.mp4
+
+# A14B base experts plus the Lightning pair, one plug-in per expert
+TensorSharp.Cli --model models/HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf --backend ggml_cuda \
+  --lora config/lora/wan-2.2-i2v-a14b-lightning-high.json \
+  --lora config/lora/wan-2.2-i2v-a14b-lightning-low.json \
+  --prompt "..." --image first_frame.png --output clip.mp4
+```
+
+- **Key spellings.** ComfyUI (`diffusion_model.blocks.0.self_attn.q.lora_down.weight`
+  / `lora_up`, with an optional `.alpha`), PEFT (`lora_A` / `lora_B`), kohya
+  (`lora_unet_blocks_0_self_attn_q`) and diffusers module names
+  (`blocks.0.attn1.to_q`, `ffn.net.0.proj`, `condition_embedder.*`, `proj_out`).
+  Bias and norm differences (`.diff_b`, and `.diff` on a vector) are added to the
+  checkpoint's F32 vectors exactly. A full-weight `.diff` on a matrix and a
+  convolution LoRA are refused.
+- **Checks at load.** Every plug-in is checked against the checkpoint's modules
+  and shapes when the model loads. A plug-in for another checkpoint (for example a
+  1.3B LoRA on TI2V-5B) is a load refusal naming the module, not a failed clip.
+- **A14B experts.** A config's `"expert"` wins. A bare file adapts one expert when
+  its file or folder name says `high_noise` / `low_noise` (or `HIGH` / `LOW`);
+  otherwise it adapts both experts.
+- **Step-distilled LoRAs.** A config's `"sampling": {"steps": N}`, or a step count
+  or distillation word in the file name, switches the defaults to N steps with
+  guidance off, the same as a distilled checkpoint. `--diffusion-steps` and
+  `--cfg` still override. `--lora-scale` sets the strength.
+- **Stacking.** Repeat `--lora`. Plug-ins on the same projection become one update
+  with their ranks stacked.
+- **In Studio and the TensorAgent app.** Studio (the server's and the app's) defaults a
+  clip's steps and guidance to a step-distillation plug-in's recipe, as it does for a
+  distilled checkpoint; a request's own values still win. The TensorAgent app offers the
+  two plug-ins above as Turbo 4-Step (on its base TI2V 5B entry) and Lightning 4-Step (on
+  its base I2V A14B entry, both halves under one switch); see the
+  [TensorAgent README](../../TensorAgent/README.md#what-it-does) ("Wan 2.2 speed plug-ins").
+
+The merged TI2V-5B Turbo GGUF is the same distillation at full rank; the merged
+A14B GGUFs are a different 4-step distillation. Both run without the LoRA's extra
+products, so they are faster per step: the
+unmerged rank-64 products cost 6–13% a step on the A40 (see
+[validation](#validation-of-the-runtime-migration)).
 
 ### Getting good quality
 
@@ -294,18 +356,47 @@ curl http://localhost:5000/v1/videos/generations -H "Content-Type: application/j
 
 ## Implementation notes
 
-The networks each run as ONE resident-weight ggml graph per invocation
-(`TensorSharp.GGML.Native/ggml_ops_wan.cpp`):
+A clip runs on the shared diffusion runtime's video pipeline
+(`SharedDiffusion/DiffusionVideoPipeline`, the same one MiniMax-H3 and LTX 2.5
+use). Its phases are the prompt encode, the first-frame encode (image-to-video),
+the denoise and the decode. Each network releases its device memory after its
+phase, as the earlier bespoke pipeline did:
+
+- `WanFamily` resolves the request: the snapped size and frame count, the step
+  count and guidance (including a distilled checkpoint's or LoRA's recipe), the
+  UniPC or Euler schedule, the seeded noise, the TI2V first-frame replacement and
+  A14B's 36-channel condition, and the expert switch at the boundary.
+  `UniPCFlowSampler` (order 2, `bh2`, lower order on the final step) and
+  `EulerFlowSampler` step the latent.
+- `WanDenoiser` predicts the velocity: the conditional and unconditional passes,
+  the CFG combine and `--cfg-cache-stride`'s cached guidance direction. For A14B it
+  holds both experts and releases the high-noise one at the switch.
+  `WanTransformer` emits the DiT as one `GraphProgram` a step. A replayable plan per
+  shape is compiled on the first step and replayed on the later ones.
+  - On the GGML backends (`GgmlGraphExecutor`) the program is the earlier native
+    DiT graph node for node. That covers flash attention over F16 keys and values
+    on the 3D-RoPE self-attention, feed-forward chunks of 256 MB over tokens, and
+    two token segments at different timesteps for TI2V-5B image-to-video (the
+    conditioning frame's tokens at t=0, diffusers `expand_timesteps` semantics,
+    with attention still over the full joint sequence). The executor keeps the
+    graph and its memory, so ggml-cuda's CUDA-graph capture applies.
+  - On `cuda` and `cpu` (`CudaGraphExecutor`, `ManagedGraphExecutor`) the program's
+    regions (`LayerNormModulate`, `RowNorm`, `PairRotaryAttention`,
+    `GatedResidual`, `LoraLinear`) are served by the direct engines' kernels. These
+    are the same kernels the earlier direct DiT ran: resident quantized products,
+    F32 attention with the chunked GEMM route past 100 GFLOP, and the interleaved
+    rotary embedding.
+- LoRA plug-ins are an `AdapterSet` (`WanLoraSet`). The updates are unmerged
+  products in the program, bound once per expert and factor format, and released
+  when the set is replaced.
+
+The text encoder and VAE are native whole graphs on the GGML backends
+(`TensorSharp.GGML.Native/ggml_ops_wan.cpp`) and the direct `WanDirectT5` /
+`WanDirectVae` on `cuda` and `cpu`:
 
 - `TSGgml_WanT5Encode` — 24-layer UMT5 encoder with per-layer relative attention
   bias; tokens in, hidden states out (conditioning is zero-padded to 512 tokens,
   Wan semantics).
-- `TSGgml_WanDitForward` — one denoising-step velocity prediction; persistent
-  per shape on CUDA so ggml's CUDA-graph capture removes the launch overhead;
-  flash attention over the 3D-RoPE self-attention. For TI2V-5B image-to-video
-  the graph modulates two token segments at different timesteps (the
-  conditioning frame's tokens at t=0, diffusers `expand_timesteps` semantics)
-  — attention still runs over the full joint sequence.
 - `TSGgml_WanVaeDecode` — the causal 3D video VAE decoder (both generations),
   iterating temporal chunks in-graph with the causal feature cache carried
   between chunks; convs run as banded im2col+GEMM under a scratch budget so
@@ -352,12 +443,9 @@ encoders match `AutoencoderKLWan` at cosine > 0.999, the Wan 2.2 VAE decode at
 > 35 dB PSNR (Wan 2.1 decode: 59.9 dB), and the tokenizer reproduces the
 HuggingFace T5 ids exactly on English and CJK prompts.
 
-Environment knobs: `TS_WAN_DIT_CAPTURE=0` (disable the persistent captured DiT
-graph), `TS_WAN_DIT_FLASH=0` (materialized attention), `TS_WAN_DIT_KV_F16=0`
-(F32 attention keys/values — the old, ~2x slower default), `TS_WAN_HEARTBEAT_S`
+Environment knobs: `TS_WAN_HEARTBEAT_S`
 (progress tick interval, default 30; `0` silences the ticks),
-`TS_WAN_VAE_GEMM_MAX_MB` (im2col budget), `TS_WAN_DIT_FFN_CHUNK_MB` (DiT
-feed-forward token-chunk budget, default 256 MB; `0` disables chunking),
+`TS_WAN_VAE_GEMM_MAX_MB` (im2col budget),
 `TS_WAN_VAE_TAP_SHARE=0` (one im2col per temporal tap instead of one shared
 across them — A/B only; the shared lowering is bit-identical),
 `TS_VAE_CUDNN_CONV=1` (opt in to cuDNN for the VAE convolutions on CUDA; OFF by
@@ -370,8 +458,117 @@ the temporal chunk count), `TS_CUDNN_DIR` (cuDNN install to use),
 for 14B-class DiTs, off for smaller ones — see
 [below](#the-metal-4-tensor-api-and-how-not-to-test-it)),
 `TS_VIDEO_VAE`/`TS_VIDEO_TEXT_ENCODER`/`TS_VIDEO_DIT2` (companion paths), `TS_FFMPEG` (ffmpeg
-path for MP4 export), `TS_WAN_DIT_TRACE=<file>` (per-stage activation stats for
-debugging).
+path for MP4 export).
+
+The earlier DiT's switches went with it and are refused at startup with what to
+do instead: `TS_WAN_DIT_CAPTURE`, `TS_WAN_DIT_FLASH`, `TS_WAN_DIT_KV_F16`,
+`TS_WAN_DIT_FFN_CHUNK_MB`, `TS_WAN_DIT_TRACE`, `TS_WAN_DIT_MAX_LAYERS`,
+`TS_WAN_NO_RESIDENT`, `TS_WAN_DIRECT_FUSED_ATTN`, `TS_WAN_DIRECT_TIMING` and
+`TS_WAN_DEBUG_DUMP`. Each one's default is kept: the persistent graph, flash
+attention over F16 keys and values, 256 MB feed-forward chunks, resident weights,
+and the direct backends' attention routing.
+
+### Validation of the runtime migration
+
+Measured on an NVIDIA A40 (48 GB) host with an Intel Xeon Gold 6342. Both trees
+used the unchanged ggml `bb877c0`, and the earlier bespoke pipeline was built from
+`db1c686`.
+
+- **Steps.** The earlier DiT's per-step velocities were frozen on synthetic
+  checkpoints, in five cases covering:
+  - 16, 36 and 48 input channels;
+  - F32, F16, Q8_0 and Q4_K matrices;
+  - TI2V's two-segment modulation.
+
+  The runtime reproduces those bytes exactly on every lane (`ggml_cuda`, `cuda`
+  and `cpu` on the A40 host, `ggml_cpu` and `cpu` on a Xeon 2.10 GHz). It does so
+  again after rerunning the plan with another step's values
+  (`InferenceWeb.Tests/WanDenoiserTests.cs`).
+- **Clips.** Each group ran in alternating order (earlier, runtime, runtime,
+  earlier) with prebuilt binaries, a 20 s idle gap and the GPU's memory sampled.
+  "Frames" compares the decoded frames' SHA-256 over their F32 bits. "Steady step"
+  is the mean step time after the first. Every clip in every round gave the
+  earlier pipeline's frames byte for byte.
+
+| Clip | Backend | Frames | Steady step | Wall | Peak GPU memory |
+|---|---|---|---|---|---|
+| TI2V-5B Q8_0 t2v 832×480×25, UniPC 8, CFG 5 | `ggml_cuda` | identical | 1.004× | 0.944× | 12.7 GB = |
+| TI2V-5B Q8_0 i2v 832×480×25, UniPC 8, CFG 5 | `ggml_cuda` | identical | 1.000× | 0.984× | 12.7 GB = |
+| TI2V-5B Q8_0 t2v 640×384×17, Euler 10, cfg-cache 2 | `ggml_cuda` | identical | 0.994× | 1.004× | 12.7 GB = |
+| Wan 2.1 1.3B F16 t2v 832×480×17, UniPC 10, CFG 6 | `ggml_cuda` | identical | 1.000× | 0.985× | 13.6 GB = |
+| Wan 2.1 1.3B F16 t2v 480×320×9, Euler 6 | `ggml_cuda` | identical | 1.003× | 0.993× | 13.6 GB = |
+| TI2V-5B Turbo Q8_0 t2v / i2v 1280×704×49, 4 steps | `ggml_cuda` | identical | 1.000× / 1.000× | 0.983× / 1.000× | 28.3 GB = |
+| A14B lightx2v Q4_K_M i2v 640×384×17, 4 steps | `ggml_cuda` | identical | 0.959× | 0.988× | 15.0 → **10.9 GB** |
+| A14B base Q4_K_M i2v 480×480×9, UniPC 6, CFG 3.5 | `ggml_cuda` | identical | 0.971× | 0.972× | 13.2 → **10.7 GB** |
+| TI2V-5B Q8_0 t2v / i2v 832×480×25, UniPC 8, CFG 5 | `cuda` | identical | 1.000× / 1.001× | 1.016× / 1.010× | 10.9 GB = |
+| TI2V-5B Q8_0 t2v 640×384×17, Euler 10, cfg-cache 2 | `cuda` | identical | 1.002× | 1.014× | 10.9 GB = |
+| Wan 2.1 1.3B F16 t2v 832×480×17 / 480×320×9 | `cuda` | identical | 1.001× / 1.003× | 1.009× / 0.964× | 9.9 GB = |
+| A14B lightx2v Q4_K_M i2v 640×384×17, 4 steps | `cuda` | identical | 1.005× | 1.005× | 12.0 → 12.6 GB¹ |
+| TI2V-5B Turbo Q8_0 t2v / i2v 1280×704×49, 4 steps | `cuda` | identical | 1.002× / 1.000× | 1.028× / 0.964× | 13.4 GB ≈ 13.3–13.6 GB |
+
+The A14B rows compare warm runs: the first run of a group reads the GGUFs from
+disk.
+
+- **A14B on `ggml_cuda`** steps and peaks lower. The earlier persistent graph held
+  the DiT's weights in its own allocation, beside its intermediates. The runtime
+  binds them to the resident device cache and uploads them in bulk.
+- **A14B on `cuda`.** Its steady steps include the expert switch. The other steps
+  run at 1.000×, and the switch costs about 0.05 s more, because the runtime
+  emits and compiles the low-noise expert's step program there, once a request.
+- **Wall times on `cuda`.** These follow the VAE decode, whose code is the same in
+  both trees. Its copy falls back to the CPU on CUDA, so it is host-bound and
+  varies by several seconds from run to run. Pooled over three rounds, the decode
+  times differ by −0.6% to +0.4%.
+
+¹ nvidia-smi also counts the CUDA pool's cached free blocks. By the allocator's own live bytes, the runtime's peak is
+59 MiB lower (9,595 against 9,654 MiB; TI2V-5B: 9,596 against 9,613). The rest is freed blocks the pool keeps, which
+it returns before an allocation would fail.
+
+The first runtime build's direct `cuda` steps ran 1.3–3.5% slower. nsys traced it
+to three causes the earlier direct DiT never had:
+- copies of q and k before the rotary, and of the residual stream in every gated
+  residual;
+- bias adds on a generic broadcast kernel;
+- about 13 MB of host copies of a step's inputs every pass, with the GPU idle.
+
+The tensor executors now work in place on an operand nothing reads afterwards,
+rerun a geometry's step trace, and bind the large inputs as device tensors.
+
+**CPU backends.** On the same host (a 7.65-core CPU quota), the clip was Wan 2.1 1.3B F16 t2v at 480×320×9 with
+Euler, 6 steps and CFG 6. It ran in three alternating rounds per backend, the last two also recording each process's CPU
+seconds. All 12 runs per backend gave the earlier pipeline's frames byte for byte.
+- `ggml_cpu`: wall time 1.001× and CPU time 0.997× over the last two rounds. The first round read 1.02×, inside the
+  193–204 s spread of single runs.
+- `cpu`: steady steps 0.973×, wall time 0.987× and CPU time 0.987×.
+- The VAE decode, the same code in both trees, varies by about ±2% from run to run on these backends.
+
+**LoRA plug-ins** (new with the migration), on the same A40:
+
+- **Unmerged matches merged.** On a synthetic checkpoint, a rank-4 plug-in at strength 0.75 moves the velocity by 52%.
+  Running it unmerged instead of merged into the weights changes the result by a relative L2 of 2.6e-7 on `cuda`,
+  1.9e-7 on `cpu`, 8.3e-7 on `ggml_cpu`, and 1.2e-4 on `ggml_cuda` (F16 factors).
+- **TI2V-5B Turbo.** On TI2V-5B Q8_0 at 1280×704×49 with 4 steps and guidance off (its config's recipe), the clips are
+  20.6 / 23.8 dB (t2v / i2v) from the merged Turbo checkpoint's frames on `ggml_cuda`, and 20.7 / 23.5 dB on `cuda`. The
+  base checkpoint at the same 4 steps without the plug-in is 16.6 / 14.3 dB from them. The plug-in is a rank-64 extraction
+  of the Turbo finetune, so it comes close to the merged checkpoint without equaling it. Its frames show the same scene
+  and sharpness, where the control is blurred.
+- **A14B Lightning.** On A14B Q4_K_M with each half on its own expert, the 640×384×17 i2v clip is clean and differs from
+  the no-plug-in control in 98% of its values (23.6 dB on `ggml_cuda`, 25.4 dB on `cuda`). jayn7's merged lightx2v GGUFs
+  are a different distillation, so they are no reference for this plug-in.
+- **A bare file.** Wan 2.1 1.3B with a bare lightx2v self-forcing DMD `.safetensors` (rank 32, ComfyUI keys) loads and
+  runs on both GPU backends.
+- **Cost.** The unmerged products cost 13% a step on `ggml_cuda` at rank 64 (17.5% at rank 32 on Wan 2.1, where the
+  projections are narrower), and 6.4–9.4% on `cuda`, against the same checkpoint without the plug-in. A merged GGUF,
+  where one exists, has no such cost. Binding a set's factors (folding the strengths in and narrowing to F16 on
+  the GGML GPU backends) happens at an expert's first prediction, in parallel. It costs about 1 s on TI2V-5B's
+  and on A14B's first expert, and about 2.5 s at A14B's switch, on `ggml_cuda`. Done one value at a time it took 4–7 s;
+  the factors and the frames are the same bits either way.
+
+- **The TensorAgent app's form.** The app hands the engine each plug-in's weights from its own store with the config
+  beside them (Lightning as two such specs), planned by `LoraSelection.Plan`. On `ggml_cuda` and `cuda` those specs give
+  the same frames, bit for bit, as the configs passed as `--lora`, for the TI2V-5B Turbo and A14B Lightning cases above.
+
+Not validated: Metal, Vulkan, and the A14B T2V and Wan 2.1 14B checkpoints.
 
 ## Performance
 
@@ -395,7 +592,7 @@ RTX 3080 Laptop 16 GB (Windows/WDDM), ggml_cuda:
 That 720p/121-frame row was **1 143 s** before the 2026-08 pass: the DiT graph
 needed 11.4 GiB at 27 404 tokens and the card has 16 GB, so the whole denoise ran
 against a working set that did not fit. Chunking the feed-forward over tokens
-(`TS_WAN_DIT_FFN_CHUNK_MB`) took the 1.5 GiB intermediate out of the peak and the
+(256 MB chunks) took the 1.5 GiB intermediate out of the peak and the
 per-pass time went 110.4 s -> 26.1 s; capping the VAE im2col scratch and sharing
 one lowering across the causal taps took the decode 712 s -> 305 s. Both are
 exact: the DiT still matches diffusers at cosine 0.99997 and the decode at
@@ -484,7 +681,7 @@ built around an F16 KV cache: ggml-metal instantiates the F32 variant with
 and the F32 tiles also cost twice the bandwidth in a kernel that re-streams K
 and V once per 8-query threadgroup. The permute into flash-attention layout and
 the narrowing happen in one `ggml_cpy`, so the F16 path also writes half the
-bytes the old `ggml_cont` did. `TS_WAN_DIT_KV_F16=0` restores F32.
+bytes the old `ggml_cont` did.
 
 **VAE decode band layout.** Tiling picks the band *count* from the memory budget
 and then splits the plane evenly, instead of walking a fixed band height and

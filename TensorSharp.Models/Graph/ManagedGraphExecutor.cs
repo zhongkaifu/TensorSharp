@@ -199,7 +199,56 @@ namespace TensorSharp.Models.Graph
         protected override bool Fuses(GraphFusion kind) => kind is GraphFusion.DeltaNetPrep or GraphFusion.GatedRmsNorm or GraphFusion.PairRotary
             or GraphFusion.FullAttention
             || (kind == GraphFusion.LoraLinear && ServesLoraLinearInPlace) || (kind == GraphFusion.DitAttention && ServesDitAttention)
-            || (kind is GraphFusion.AdaLnModulate or GraphFusion.GatedResidual && ServesDitModulation);
+            || (kind is GraphFusion.AdaLnModulate or GraphFusion.GatedResidual && ServesDitModulation)
+            || (kind == GraphFusion.PairRotaryAttention && ServesDitAttention);
+
+        /// <summary>
+        /// <see cref="GraphFusion.PairRotaryAttention"/> as the retired direct CPU Wan DiT attended: q and k rotated pair by pair
+        /// (DirectOps' host loop; in place where they are donated, else copies), then its attention (the blocked host attention,
+        /// DirectOps.HostAttention). False (the region's ops run) for a layout it does not take.
+        /// </summary>
+        private bool TryPairRotaryAttention(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
+        {
+            if (ip == null || ip.Length < 2 || fp == null || fp.Length < 1 || results.Length < 1) return false;
+            bool rotate = ip[0] == 1;
+            if (inputs.Length != (rotate ? 5 : 3) || Array.Exists(inputs, t => t == null || t.ElementType != DType.Float32 || !t.IsContiguous()))
+                return false;
+            int heads = checked((int)ip[1]);
+            long width = inputs[0].Sizes[^1];
+            if (heads <= 0 || width % heads != 0 || inputs[1].Sizes[^1] != width || inputs[2].Sizes[^1] != width) return false;
+            int d = (int)(width / heads);
+            using Tensor q = Rows2(inputs[0], width), k = Rows2(inputs[1], width), v = Rows2(inputs[2], width);
+            if (q == null || k == null || v == null || k.Sizes[0] != v.Sizes[0]) return false;
+            int sq = checked((int)q.Sizes[0]), sk = checked((int)k.Sizes[0]);
+            Tensor qr = null, kr = null, output = null;
+            try
+            {
+                if (rotate)
+                {
+                    using Tensor cos = Rows2(inputs[3], d), sin = Rows2(inputs[4], d);
+                    if (cos == null || sin == null || cos.Sizes[0] != sq || sk != sq) return false;
+                    // q and k themselves where the step reads them nowhere after (the norms' outputs, as the retired DiT
+                    // rotated them), else copies.
+                    bool inPlace = RegionInputDonated(0) && RegionInputDonated(1);
+                    qr = inPlace ? q.CopyRef() : Ops.NewContiguous(q);
+                    kr = inPlace ? k.CopyRef() : Ops.NewContiguous(k);
+                    TensorSharp.Models.Direct.DirectOps.RopeInterleavedOnHost(qr, cos, sin, heads, d);
+                    TensorSharp.Models.Direct.DirectOps.RopeInterleavedOnHost(kr, cos, sin, heads, d);
+                    if (inPlace) RotariesInPlaceForTests++;
+                }
+                output = new Tensor(Allocator, DType.Float32, sq, width);
+                TensorSharp.Models.Direct.DirectOps.HostAttention(Allocator, output, qr ?? q, kr ?? k, v, null, heads, sq, sk, d, fp[0]);
+                results[0] = output;
+                output = null;
+                return true;
+            }
+            finally
+            {
+                qr?.Dispose();
+                kr?.Dispose();
+                output?.Dispose();
+            }
+        }
 
         /// <summary>
         /// <see cref="GraphFusion.AdaLnModulate"/> where the executor serves it (<see cref="TensorGraphExecutor.ServesDitModulation"/>)
@@ -208,6 +257,7 @@ namespace TensorSharp.Models.Graph
         /// </summary>
         private bool TryAdaLnModulate(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
         {
+            if (ip is { Length: > 2 } && ip[2] == 1) return TryLayerNormModulate(inputs, ip, fp, results);
             if (inputs.Length != 4 || ip == null || ip.Length < 2 || fp == null || fp.Length < 1 || results.Length < 1) return false;
             Tensor w = inputs[1];
             if (w == null || inputs[2] == null || w.ElementCount() == 0 || !w.IsContiguous()) return false;
@@ -220,6 +270,35 @@ namespace TensorSharp.Models.Graph
             try
             {
                 Ops.RMSNorm(y, x, w, null, fp[0]);
+                foreach (var (start, count, column) in segments)
+                {
+                    using Tensor shift = mods.Narrow(0, column + ip[0], 1), scale = mods.Narrow(0, column + ip[1], 1);
+                    TensorSharp.Models.Direct.DirectOps.ModulateRowsOnHost(y, y, shift, scale, start, count);
+                }
+            }
+            catch { y.Dispose(); throw; }
+            results[0] = y;
+            DitModulationsServedForTests++;
+            return true;
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.AdaLnModulate"/>'s layer-norm form (Ip[2] = 1: inputs x, mods and the segment table) as the
+        /// retired direct CPU Wan DiT ran it: the layer norm with a gain of ones (DirectOps.LayerNorm), then each segment's rows
+        /// x (1 + scale) + shift in place (DirectOps' row loop).
+        /// </summary>
+        private bool TryLayerNormModulate(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
+        {
+            if (inputs.Length != 3 || ip.Length < 3 || fp == null || fp.Length < 1 || results.Length < 1 || inputs[0] == null) return false;
+            long hidden = inputs[0].Sizes[^1];
+            using Tensor x = Rows2(inputs[0], hidden), mods = Rows2(inputs[1], hidden);
+            if (x == null || mods == null || x.ElementType != DType.Float32 || mods.ElementType != DType.Float32) return false;
+            long rows = x.Sizes[0];
+            if (!TryRegionSegments(2, rows, mods.Sizes[0], Math.Max(ip[0], ip[1]), out var segments)) return false;
+            var y = new Tensor(Allocator, DType.Float32, rows, hidden);
+            try
+            {
+                Ops.LayerNorm(y, x, OnesOf(hidden), null, fp[0]);
                 foreach (var (start, count, column) in segments)
                 {
                     using Tensor shift = mods.Narrow(0, column + ip[0], 1), scale = mods.Narrow(0, column + ip[1], 1);
@@ -335,6 +414,23 @@ namespace TensorSharp.Models.Graph
         /// The recurrent mixer's regions as single host passes (their semantics are MlxNative.GraphKernels'): a decode step's
         /// dozen small ops per Gated DeltaNet layer, each a few microseconds of dispatch on the host, become two loops.
         /// </summary>
+        /// <summary>A donated operand plus a bias row, in place in one host pass per row (DirectOps' bias rows, as the direct
+        /// engines added biases).</summary>
+        protected override bool TryAddRowsInPlace(Tensor a, Tensor row)
+        {
+            if (a.Storage is not CpuStorage || row.Storage is not CpuStorage || a.DimensionCount != 2 || row.ElementCount() != a.Sizes[1])
+                return false;
+            TensorSharp.Models.Direct.DirectOps.AddRowsOnHost(a, row);
+            return true;
+        }
+
+        /// <summary>The pair-rotary attention rotates donated q and k in place (the gated residual already writes its sum in
+        /// one pass to a new tensor).</summary>
+        protected override bool TakesDonatedInputs(GraphFusion kind) => kind == GraphFusion.PairRotaryAttention;
+
+        /// <summary><see cref="GraphFusion.PairRotaryAttention"/>s whose q and k were rotated in place (tests).</summary>
+        internal long RotariesInPlaceForTests { get; private set; }
+
         protected override unsafe bool TryFused(GraphFusion kind, Tensor[] inputs, IGraphWeight[] weights, long[] ip, float[] fp, Tensor[] results)
         {
             // A diffusion transformer's unmerged LoRA (its weights are leaves of their own, not tensors).
@@ -343,6 +439,7 @@ namespace TensorSharp.Models.Graph
             if (kind == GraphFusion.FullAttention) return TryFullAttention(inputs, fp, results);
             if (kind == GraphFusion.AdaLnModulate) return TryAdaLnModulate(inputs, ip, fp, results);
             if (kind == GraphFusion.GatedResidual) return TryGatedResidual(inputs, ip, results);
+            if (kind == GraphFusion.PairRotaryAttention) return TryPairRotaryAttention(inputs, ip, fp, results);
             foreach (Tensor t in inputs)
                 if (t == null || t.ElementType != DType.Float32) return false;
             float eps = fp != null && fp.Length > 0 ? fp[0] : 1e-6f;

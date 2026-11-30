@@ -6,19 +6,14 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
 // ============================================================================
-// Wan 2.1 text-to-video native kernels. Three whole-graph entry points drive
-// the WanVideo pipeline (TensorSharp.Models/Models/WanVideo):
+// Wan 2.1 / 2.2 native kernels. Three whole-graph entry points serve the Wan
+// family's text encoder and VAE (TensorSharp.Models/Models/WanVideo); its DiT runs
+// as graph programs on the diffusion runtime (WanDenoiser):
 //
 //   TSGgml_WanT5Encode   – the UMT5-XXL text encoder (24 layers, per-layer
 //                          relative-attention bias) as ONE graph: token ids in,
 //                          final hidden states out. Weights resident-cached by
 //                          their GGUF mmap pointer.
-//   TSGgml_WanDitForward – one denoising-step velocity prediction of the Wan
-//                          DiT (patch embedding, time/text conditioning, N
-//                          single-stream blocks with self-attn + cross-attn,
-//                          head) as ONE resident-weight graph. On CUDA the
-//                          graph is kept persistent per shape so ggml-cuda's
-//                          CUDA-graph capture engages.
 //   TSGgml_WanVaeDecode  – the Wan causal 3D video VAE decoder: latent
 //                          [w,h,t,zc] -> pixels as one graph that iterates the
 //                          temporal chunks internally with the causal feature
@@ -33,9 +28,9 @@
 //                          Image-to-video conditioning is built on this.
 //
 // The graph topology mirrors stable-diffusion.cpp's verified Wan implementation
-// (src/model/diffusion/wan.hpp, src/model/vae/wan_vae.hpp, src/model/te/t5.hpp);
-// the managed side supplies pre-flattened weights where that removes graph work
-// (patch embedding as a matmul, causal conv3d as per-temporal-tap 2D kernels).
+// (src/model/vae/wan_vae.hpp, src/model/te/t5.hpp); the managed side supplies
+// pre-flattened weights where that removes graph work (causal conv3d as
+// per-temporal-tap 2D kernels).
 // ============================================================================
 #include "ggml_ops_internal.h"
 #include "ggml-impl.h"   // ggml_graph_view, for the segmented MPS conv runner
@@ -87,47 +82,6 @@ struct TSGgmlWanT5Desc
     void* final_norm;                 // [dim] F32 RMS gain
     float* out;                       // [dim * n_tokens] written
     std::int32_t n_tokens, num_layers, dim, ff, heads, head_dim;
-    float eps;
-    std::int32_t struct_bytes;
-};
-
-// ---- Wan DiT ---------------------------------------------------------------
-
-struct TSGWanDitBlockW
-{
-    void* modulation;           // [6*dim] F32 (per-block learned AdaLN bias)
-    TSGWanW sq, sk, sv, so;     // self-attention (+F32 bias each)
-    void* s_norm_q;             // [dim] F32 full-dim RMS gain
-    void* s_norm_k;             // [dim] F32
-    void* norm3_w;              // [dim] F32 (cross-attn LayerNorm affine)
-    void* norm3_b;              // [dim] F32
-    TSGWanW xq, xk, xv, xo;     // cross-attention (+bias)
-    void* x_norm_q;             // [dim] F32
-    void* x_norm_k;             // [dim] F32
-    TSGWanW ffn0, ffn2;         // FFN (+bias)
-};
-
-struct TSGgmlWanDitDesc
-{
-    float* x;                   // [in_dim*pt*ph*pw, seq] patchified latent tokens (in)
-    float* out;                 // [out_dim*pt*ph*pw, seq] velocity tokens (out)
-    float* context;             // [text_dim, ctx_len] UMT5 states (zero-padded)
-    float* tsin;                // [freq_dim] sinusoidal timestep embedding
-    float* tsin0;               // [freq_dim] sinusoid for tokens [0, seq0) or null
-    float* cosf;                // [head_dim, seq] RoPE cos (pair-duplicated)
-    float* sinf;                // [head_dim, seq] RoPE sin
-    TSGWanW patch;              // [in_dim*pt*ph*pw, dim] F32 (pre-flattened conv) + bias
-    TSGWanW text0, text2;       // text_embedding.0 / .2 (+bias)
-    TSGWanW time0, time2;       // time_embedding.0 / .2 (+bias)
-    TSGWanW tproj;              // time_projection.1 (+bias) -> [6*dim]
-    TSGWanW head;               // head.head (+bias) -> [out_dim*pt*ph*pw]
-    void* head_mod;             // [2*dim] F32 head modulation
-    const TSGWanDitBlockW* blocks;
-    // seq0 > 0 splits the AdaLN modulation into two token segments: tokens
-    // [0, seq0) are modulated with tsin0's timestep, the rest with tsin's
-    // (Wan 2.2 TI2V image-to-video: the first latent frame is the clean image
-    // conditioned at timestep 0). 0 = uniform timestep over all tokens.
-    std::int32_t num_layers, dim, ff, heads, head_dim, seq, ctx_len, freq_dim, text_dim, seq0;
     float eps;
     std::int32_t struct_bytes;
 };
@@ -245,12 +199,7 @@ struct WanBind
     void bind(ggml_tensor* tt, void* dd, std::size_t bytes)
     {
         if (tt == nullptr || dd == nullptr) return;
-        // Read per call, not cached in a static: wan_dit_resident_cache_test
-        // toggles this between its reference and its poisoning phase, and a
-        // getenv per weight bind is nothing next to the device allocation it guards.
-        const char* noResidentEnv = std::getenv("TS_WAN_NO_RESIDENT");
-        const bool noResident = noResidentEnv != nullptr && noResidentEnv[0] == '1';
-        if (bytes >= 4096 && !noResident)
+        if (bytes >= 4096)
         {
             ggml_backend_buffer_t buf = nullptr; void* addr = nullptr; bool needs = false;
             if (try_get_cacheable_tensor_buffer(g_backend, dev, tt, dd, bytes, buf, addr, needs)
@@ -259,15 +208,12 @@ struct WanBind
                 // A cache MISS just allocated a device buffer that nothing else will
                 // ever fill, and the entry is already published in the process-wide
                 // resident cache. Fill it HERE rather than deferring to the caller's
-                // upload loop: every path that abandons a built graph before reaching
-                // that loop — wan_dit_build_persist's VRAM spill guard, a gallocr
-                // failure, ggml_new_graph_custom returning null — would otherwise
-                // leave the cache holding uninitialised device memory, and the NEXT
-                // build would hit that entry with needs == false and silently compute
-                // with whatever the driver handed back. Freshly mapped VRAM reads as
-                // zeros, so the symptom is a whole model of zero weights: a finite,
-                // NaN-free, token-CONSTANT output that no assert catches. This cost
-                // the 1088x832x121f Wan request its entire video.
+                // upload loop: a path that abandons a built graph before reaching that
+                // loop (a gallocr failure, ggml_new_graph_custom returning null) would
+                // otherwise leave the cache holding uninitialised device memory, and the
+                // NEXT build would hit that entry with needs == false and compute with
+                // whatever the driver handed back (freshly mapped VRAM reads as zeros:
+                // finite, NaN-free output that no assert catches).
                 if (needs)
                 {
                     if (!barriered) { host_read_barrier(); barriered = true; }
@@ -356,197 +302,16 @@ ggml_tensor* wan_concat_all(ggml_context* ctx, std::vector<ggml_tensor*>& parts,
     return parts[0];
 }
 
-// Token budget for one FFN chunk (see wan_ffn). TS_WAN_DIT_FFN_CHUNK_MB pins the
-// intermediate's size; 0 disables chunking.
-inline long long wan_ffn_chunk_bytes()
-{
-    static const long long mb = []() -> long long {
-        const char* e = std::getenv("TS_WAN_DIT_FFN_CHUNK_MB");
-        return e != nullptr ? std::strtoll(e, nullptr, 10) : 256;
-    }();
-    return mb << 20;
-}
-
-// Rows of `x` one FFN chunk covers; `seq` (i.e. unchunked) when chunking is off or
-// the whole intermediate already fits. wan_ffn and the graph's node budget must
-// agree on this, so both go through here.
-inline long long wan_ffn_chunk_rows(int ff, int seq)
-{
-    const long long budget = wan_ffn_chunk_bytes();
-    if (budget <= 0) return seq;
-    const long long perTok = static_cast<long long>(ff) * static_cast<long long>(sizeof(float));
-    const long long rows = budget / std::max<long long>(1, perTok);
-    return (rows <= 0 || rows >= seq) ? seq : rows;
-}
-
-inline int wan_ffn_chunk_count(int ff, int seq)
-{
-    const long long rows = wan_ffn_chunk_rows(ff, seq);
-    return rows >= seq ? 1 : static_cast<int>((seq + rows - 1) / rows);
-}
-
-// Nodes one DiT block costs, including the extra matmul/gelu/join nodes chunking
-// adds. A block is ~130 nodes with the TI2V two-segment modulation active; each
-// extra FFN chunk adds 5 compute nodes plus one tree-join node. ggml ASSERTS on
-// graph overflow (ggml.c:7175), so this is sized generously — the only cost of
-// slack is graph metadata, a few hundred KB.
-inline std::size_t wan_dit_nodes(int num_layers, int ff, int seq)
-{
-    const std::size_t perChunk = 8;
-    const std::size_t perBlock = 160 + perChunk * static_cast<std::size_t>(wan_ffn_chunk_count(ff, seq));
-    return static_cast<std::size_t>(num_layers) * perBlock + 2048;
-}
-
-// The DiT feed-forward, evaluated in TOKEN CHUNKS.
-//
-// The intermediate is [ff, seq] — at Wan 2.2 TI2V's ff = 14336 and the 121-frame
-// seq = 27404 that is 1.5 GiB in one tensor, the single largest allocation in the
-// graph. It has no cross-token dependencies (both linears and the GELU are
-// per-token), so slicing the tokens and joining the results is EXACT: each chunk
-// runs the identical arithmetic on a contiguous row range, and a row range of a
-// contiguous [dim, seq] tensor is itself contiguous, so the matmuls see exactly
-// the operands they saw before.
-//
-// This is the memory-for-nothing trade diffusers exposes as enable_forward_chunking
-// (src/diffusers/models/attention.py _chunked_feed_forward) and FastVideo as
-// _chunked_feed_forward. It matters here because the whole 27404-token graph
-// measured 11.4 GiB on a 16 GB card, leaving 359 MiB free — under the spill guard,
-// so the persistent/CUDA-graph path stayed off and every pass ran against a
-// device whose working set did not fit.
-ggml_tensor* wan_ffn(ggml_context* ctx, ggml_tensor* w0, ggml_tensor* b0,
-                     ggml_tensor* w2, ggml_tensor* b2, ggml_tensor* x,
-                     int dim, int ff, int seq)
-{
-    auto once = [&](ggml_tensor* xs) {
-        return wan_lin(ctx, w2, ggml_gelu(ctx, wan_lin(ctx, w0, xs, b0)), b2);
-    };
-
-    // Rows per chunk that keep the intermediate under the budget. ggml_gelu can be
-    // aliased onto its parent by gallocr, so the intermediate counts once.
-    const long long chunk = wan_ffn_chunk_rows(ff, seq);
-    if (chunk >= seq || !ggml_is_contiguous(x))
-        return once(x);
-
-    // Keep the chunk count modest: each chunk adds two matmul launches per block,
-    // and the join costs one copy of the [dim, seq] result per tree level.
-    const int nChunks = static_cast<int>((seq + chunk - 1) / chunk);
-    std::vector<ggml_tensor*> parts;
-    parts.reserve(static_cast<std::size_t>(nChunks));
-    for (long long t0 = 0; t0 < seq; t0 += chunk)
-    {
-        const long long rows = std::min<long long>(chunk, seq - t0);
-        ggml_tensor* xs = ggml_view_2d(ctx, x, dim, rows, x->nb[1],
-                                       static_cast<std::size_t>(t0) * x->nb[1]);
-        parts.push_back(once(xs));
-    }
-    return wan_concat_all(ctx, parts, 1);
-}
-
 // RMS norm over ne0 then * gain.
 ggml_tensor* wan_rms(ggml_context* ctx, ggml_tensor* x, ggml_tensor* w, float eps)
 {
     return ggml_mul(ctx, ggml_rms_norm(ctx, x, eps), w);
 }
 
-// Interleaved RoPE with pair-duplicated cos/sin tables [head_dim, seq]; the
-// output uses the half-split channel layout, which is dot-product-invariant when
-// applied to both q and k. The half-split form needs only a 3-D dim0 concat
-// (one kernel launch); the interleaved concat of 4-D pair views launches one
-// kernel per ne3 slice on ggml-cuda.
-ggml_tensor* wan_rope(ggml_context* ctx, ggml_tensor* x, ggml_tensor* cosf, ggml_tensor* sinf,
-                      int head_dim, int heads, int seq)
-{
-    const int half = head_dim / 2;
-    ggml_tensor* x4 = ggml_reshape_4d(ctx, x, 2, half, heads, seq);
-    ggml_tensor* even = ggml_view_4d(ctx, x4, 1, half, heads, seq, x4->nb[1], x4->nb[2], x4->nb[3], 0);
-    ggml_tensor* odd  = ggml_view_4d(ctx, x4, 1, half, heads, seq, x4->nb[1], x4->nb[2], x4->nb[3], x4->nb[0]);
-    ggml_tensor* cosh = ggml_view_4d(ctx, cosf, 1, half, 1, seq, 2 * cosf->nb[0], cosf->nb[1], cosf->nb[1], 0);
-    ggml_tensor* sinh = ggml_view_4d(ctx, sinf, 1, half, 1, seq, 2 * sinf->nb[0], sinf->nb[1], sinf->nb[1], 0);
-    ggml_tensor* ep = ggml_sub(ctx, ggml_mul(ctx, even, cosh), ggml_mul(ctx, odd, sinh));
-    ggml_tensor* op = ggml_add(ctx, ggml_mul(ctx, odd, cosh), ggml_mul(ctx, even, sinh));
-    ggml_tensor* ep3 = ggml_reshape_3d(ctx, ep, half, heads, seq);
-    ggml_tensor* op3 = ggml_reshape_3d(ctx, op, half, heads, seq);
-    return ggml_concat(ctx, ep3, op3, 0);
-}
-
-inline bool wan_flash_enabled()
-{
-    static const bool on = []{ const char* e = std::getenv("TS_WAN_DIT_FLASH"); return e == nullptr || e[0] != '0'; }();
-    return on;
-}
-
-// Keys/values are handed to attention as F16. Every backend's flash-attention
-// kernel is built around an F16 KV cache: ggml-metal instantiates the F32-KV
-// kernel with simdgroup_float8x8 accumulators (FA_TYPES_F32) where the F16 one
-// uses simdgroup_half8x8, and the F32 tiles also cost twice the bandwidth in a
-// kernel that re-streams K and V once per 8-query threadgroup. Measured on an
-// M5 Pro at the Wan 2.2 TI2V 720p/121-frame shape (seq 27404, 24 heads, head
-// dim 128), one self-attention: 4872 ms F32 KV vs 2439 ms F16 KV — 2.0x, and
-// 30 blocks of it is the bulk of a denoising step. Q stays F32 (the Metal
-// kernel asserts it), and F16 K/V is what every reference implementation feeds
-// its attention (PyTorch/diffusers run the whole DiT in bf16/fp16;
-// stable-diffusion.cpp casts K/V to F16 before ggml_flash_attn_ext), so this
-// costs no accuracy the reference pipelines do not already spend.
-// TS_WAN_DIT_KV_F16=0 restores F32 keys/values.
-inline bool wan_kv_f16_enabled()
-{
-    static const bool on = []{ const char* e = std::getenv("TS_WAN_DIT_KV_F16"); return e == nullptr || e[0] != '0'; }();
-    return on;
-}
-
-// Attention over q [hd, n_q, heads], k/v [hd, n_kv, heads]. Wan DiT
-// self-attention is fully bidirectional, so its flash path must be unmasked.
-// ggml-cuda handles a non-aligned KV tail directly; padding it to 256 used to
-// require a dense [seq_pad, seq_pad] F16 mask, which is quadratic (about 18 GiB
-// for a 245-frame 480p request) and contains no useful model information.
-// Falls back to materialized scores+softmax on backends without flash support.
-// Returns [hd*heads, n_q].
-ggml_tensor* wan_attention(ggml_context* ctx, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
-                           ggml_tensor* mask, int dim, int n_q, float scale)
-{
-    if (wan_flash_enabled())
-    {
-        ggml_tensor* fa = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0f, 0.0f);
-        ggml_prec_set_acc(fa, GGML_PREC_F32);
-        if (backend_supports_op(fa))
-            return ggml_reshape_2d(ctx, fa, dim, n_q);
-    }
-    // Materialized reference path (backends without flash support; O(n_kv * n_q)
-    // scores). The caller's k/v are already padded when a mask is given, and
-    // soft_max_ext folds the scale and the (F16) additive mask in one op.
-    // k/v arrive F16 here (wan_heads_seq_kv); ggml_mul_mat takes an F16 src0
-    // against an F32 src1, so this path needs no change for that.
-    ggml_tensor* kq = ggml_mul_mat(ctx, k, q);                       // [n_kv, n_q, heads]
-    ggml_tensor* m = mask != nullptr
-        ? ggml_view_2d(ctx, mask, k->ne[1], n_q, mask->nb[1], 0)
-        : nullptr;
-    kq = ggml_soft_max_ext(ctx, kq, m, scale, 0.0f);
-    ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 0, 2, 3));  // [n_kv, hd, heads]
-    ggml_tensor* kqv = ggml_mul_mat(ctx, vt, kq);                        // [hd, n_q, heads]
-    ggml_tensor* merged = ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3)); // [hd, heads, n_q]
-    return ggml_reshape_2d(ctx, merged, dim, n_q);
-}
-
 // [hd, heads, seq] -> [hd, seq, heads] (flash-attn layout)
 ggml_tensor* wan_heads_seq(ggml_context* ctx, ggml_tensor* x)
 {
     return ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
-}
-
-// Same reshape for a key/value projection, landing in F16 when the KV cast is
-// enabled. ggml_cpy into a pre-typed destination does the permute and the
-// narrowing in ONE pass, so the F16 path also writes half the bytes the plain
-// ggml_cont did — it is strictly cheaper than the F32 layout change it replaces.
-ggml_tensor* wan_heads_seq_kv(ggml_context* ctx, ggml_tensor* x)
-{
-    if (!wan_kv_f16_enabled()) return wan_heads_seq(ctx, x);
-    ggml_tensor* p = ggml_permute(ctx, x, 0, 2, 1, 3);            // [hd, seq, heads]
-    ggml_tensor* dst = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, p->ne[0], p->ne[1], p->ne[2]);
-    ggml_tensor* cast = ggml_cpy(ctx, p, dst);
-    // A strided F32 -> F16 copy is supported on ggml-cpu / -metal / -cuda; keep the
-    // F32 layout change for any backend whose dup kernel rejects this combination
-    // rather than failing the whole graph.
-    return backend_supports_op(cast) ? cast : wan_heads_seq(ctx, x);
 }
 
 // ---------------------------------------------------------------------------
@@ -649,443 +414,6 @@ bool wan_t5_build_and_run(const TSGgmlWanT5Desc* d)
     tsg::sync_backend(g_backend);
     ggml_backend_tensor_get(outT, d->out, 0, static_cast<std::size_t>(dim) * n * sizeof(float));
     return true;
-}
-
-// ---------------------------------------------------------------------------
-// Wan DiT graph
-// ---------------------------------------------------------------------------
-
-struct WanDitGraph
-{
-    ggml_cgraph* graph = nullptr;
-    ggml_tensor *xIn = nullptr, *ctxIn = nullptr, *tsinIn = nullptr, *tsin0In = nullptr;
-    ggml_tensor *cosIn = nullptr, *sinIn = nullptr, *outT = nullptr;
-    std::vector<WanUpload> uploads;
-    // TS_WAN_DIT_TRACE: named intermediates flagged as graph outputs (so gallocr
-    // cannot alias their buffers) whose stats are printed after compute.
-    std::vector<std::pair<std::string, ggml_tensor*>> taps;
-};
-
-// Per-block device-side weight leaves.
-struct WanDitBlockT
-{
-    ggml_tensor *mod;
-    ggml_tensor *sqw, *sqb, *skw, *skb, *svw, *svb, *sow, *sob;
-    ggml_tensor *snq, *snk;
-    ggml_tensor *n3w, *n3b;
-    ggml_tensor *xqw, *xqb, *xkw, *xkb, *xvw, *xvb, *xow, *xob;
-    ggml_tensor *xnq, *xnk;
-    ggml_tensor *f0w, *f0b, *f2w, *f2b;
-};
-
-bool wan_dit_build_graph(ggml_context* ctx, const TSGgmlWanDitDesc* d, WanDitGraph& g)
-{
-    // TS_WAN_DIT_MAX_LAYERS=k: build only the first k blocks (debug bisect aid).
-    static const int maxLayers = []() {
-        const char* e = std::getenv("TS_WAN_DIT_MAX_LAYERS");
-        return e != nullptr ? std::atoi(e) : -1;
-    }();
-    const int dim = d->dim, heads = d->heads, hd = d->head_dim, seq = d->seq, cl = d->ctx_len;
-    const int nl = maxLayers >= 0 && maxLayers < d->num_layers ? maxLayers : d->num_layers;
-    const float eps = d->eps;
-    const int in_tok = static_cast<int>(d->patch.ne0);
-    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-
-    WanBind wb; wb.ctx = ctx; wb.dev = ggml_backend_get_device(g_backend);
-    const bool traceOn = std::getenv("TS_WAN_DIT_TRACE") != nullptr;
-    auto tap = [&](const char* name, ggml_tensor* t) {
-        if (!traceOn || t == nullptr) return;
-        ggml_set_output(t);
-        g.taps.emplace_back(name, t);
-    };
-
-    // seq0 > 0: the first seq0 tokens (the conditioning image's latent frame in
-    // Wan 2.2 TI2V i2v) are AdaLN-modulated with tsin0's timestep instead of
-    // tsin's. Attention and every matmul still run over the full joint sequence.
-    const int s0 = (d->seq0 > 0 && d->tsin0 != nullptr && d->seq0 < seq) ? d->seq0 : 0;
-
-    g.xIn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, in_tok, seq);
-    g.ctxIn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d->text_dim, cl);
-    g.tsinIn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d->freq_dim);
-    g.tsin0In = s0 > 0 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d->freq_dim) : nullptr;
-    g.cosIn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, seq);
-    g.sinIn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, seq);
-    g.outT = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, static_cast<int>(d->head.ne1), seq);
-
-    // ---- prelude weights ----
-    ggml_tensor *patchB, *t0B, *t2B, *ti0B, *ti2B, *tpB, *headB;
-    ggml_tensor* patchW = wb.w2d(d->patch, &patchB);
-    ggml_tensor* text0W = wb.w2d(d->text0, &t0B);
-    ggml_tensor* text2W = wb.w2d(d->text2, &t2B);
-    ggml_tensor* time0W = wb.w2d(d->time0, &ti0B);
-    ggml_tensor* time2W = wb.w2d(d->time2, &ti2B);
-    ggml_tensor* tprojW = wb.w2d(d->tproj, &tpB);
-    ggml_tensor* headW = wb.w2d(d->head, &headB);
-    ggml_tensor* headMod = wb.f32v(d->head_mod, 2LL * dim);
-
-    // ---- per-block weights ----
-    std::vector<WanDitBlockT> bt(nl);
-    for (int l = 0; l < nl; l++)
-    {
-        const TSGWanDitBlockW& s = d->blocks[l];
-        WanDitBlockT& b = bt[l];
-        b.mod = wb.f32v(s.modulation, 6LL * dim);
-        b.sqw = wb.w2d(s.sq, &b.sqb); b.skw = wb.w2d(s.sk, &b.skb);
-        b.svw = wb.w2d(s.sv, &b.svb); b.sow = wb.w2d(s.so, &b.sob);
-        b.snq = wb.f32v(s.s_norm_q, dim); b.snk = wb.f32v(s.s_norm_k, dim);
-        b.n3w = wb.f32v(s.norm3_w, dim); b.n3b = wb.f32v(s.norm3_b, dim);
-        b.xqw = wb.w2d(s.xq, &b.xqb); b.xkw = wb.w2d(s.xk, &b.xkb);
-        b.xvw = wb.w2d(s.xv, &b.xvb); b.xow = wb.w2d(s.xo, &b.xob);
-        b.xnq = wb.f32v(s.x_norm_q, dim); b.xnk = wb.f32v(s.x_norm_k, dim);
-        b.f0w = wb.w2d(s.ffn0, &b.f0b); b.f2w = wb.w2d(s.ffn2, &b.f2b);
-    }
-
-    // ---- prelude ----
-    // patch embedding (pre-flattened conv3d): [in_tok, seq] -> [dim, seq]
-    ggml_tensor* x = wan_lin(ctx, patchW, g.xIn, patchB);
-    tap("patch_embed", x);
-
-    // time embedding: sinusoid [freq_dim] -> [dim]; e0 = time_projection(silu(e)) -> [6*dim]
-    auto timeEmbed = [&](ggml_tensor* tsin, ggml_tensor** e2dOut) -> ggml_tensor*
-    {
-        ggml_tensor* e = wan_lin(ctx, time0W, tsin, ti0B);
-        e = ggml_silu(ctx, e);
-        e = wan_lin(ctx, time2W, e, ti2B);                            // [dim]
-        ggml_tensor* e2d = ggml_reshape_2d(ctx, e, dim, 1);
-        *e2dOut = e2d;
-        return wan_lin(ctx, tprojW, ggml_silu(ctx, e2d), tpB);        // [6*dim, 1]
-    };
-    ggml_tensor* e2d = nullptr;
-    ggml_tensor* e0 = timeEmbed(g.tsinIn, &e2d);
-    tap("time_e", e2d); tap("time_e0", e0);
-    ggml_tensor* e2dB = nullptr;
-    ggml_tensor* e0B = s0 > 0 ? timeEmbed(g.tsin0In, &e2dB) : nullptr;
-
-    // Apply f per token segment: rows [0, s0) with the B (tsin0) parameters, rows
-    // [s0, seq) with the A (tsin) parameters; concat restores [dim', seq]. The row
-    // ranges of a contiguous [dim', seq] tensor are themselves contiguous views.
-    auto segRows = [&](ggml_tensor* x, std::int64_t from, std::int64_t count) {
-        return ggml_view_2d(ctx, x, x->ne[0], count, x->nb[1],
-                            static_cast<std::size_t>(from) * x->nb[1]);
-    };
-    auto segModulate = [&](ggml_tensor* n, ggml_tensor* shiftA, ggml_tensor* scaleA,
-                           ggml_tensor* shiftB, ggml_tensor* scaleB) -> ggml_tensor*
-    {
-        if (s0 == 0)
-            return ggml_add(ctx, ggml_add(ctx, n, ggml_mul(ctx, n, scaleA)), shiftA);
-        ggml_tensor* nB = segRows(n, 0, s0);
-        ggml_tensor* nA = segRows(n, s0, seq - s0);
-        ggml_tensor* yB = ggml_add(ctx, ggml_add(ctx, nB, ggml_mul(ctx, nB, scaleB)), shiftB);
-        ggml_tensor* yA = ggml_add(ctx, ggml_add(ctx, nA, ggml_mul(ctx, nA, scaleA)), shiftA);
-        return ggml_concat(ctx, yB, yA, 1);
-    };
-    auto segGate = [&](ggml_tensor* v, ggml_tensor* gateA, ggml_tensor* gateB) -> ggml_tensor*
-    {
-        if (s0 == 0)
-            return ggml_mul(ctx, v, gateA);
-        ggml_tensor* vB = segRows(v, 0, s0);
-        ggml_tensor* vA = segRows(v, s0, seq - s0);
-        return ggml_concat(ctx, ggml_mul(ctx, vB, gateB), ggml_mul(ctx, vA, gateA), 1);
-    };
-
-    // text embedding: [text_dim, cl] -> [dim, cl] (GELU-tanh between the linears)
-    ggml_tensor* txt = wan_lin(ctx, text0W, g.ctxIn, t0B);
-    txt = ggml_gelu(ctx, txt);
-    txt = wan_lin(ctx, text2W, txt, t2B);                             // [dim, cl]
-    tap("text_embed", txt);
-
-    // ---- blocks ----
-    for (int l = 0; l < nl; l++)
-    {
-        const WanDitBlockT& b = bt[l];
-
-        // e_b = e0 + per-block modulation -> six [dim, 1] chunks (per timestep segment)
-        ggml_tensor* mod2d = ggml_reshape_2d(ctx, b.mod, 6LL * dim, 1);
-        ggml_tensor* eb = ggml_add(ctx, e0, mod2d);
-        ggml_tensor* ebB = s0 > 0 ? ggml_add(ctx, e0B, mod2d) : nullptr;
-        auto chunk = [&](ggml_tensor* e6, int k) -> ggml_tensor* {
-            if (e6 == nullptr) return nullptr;
-            return ggml_view_2d(ctx, e6, dim, 1, e6->nb[1], static_cast<std::size_t>(k) * dim * sizeof(float));
-        };
-        ggml_tensor* eShiftA = chunk(eb, 0); ggml_tensor* eScaleA = chunk(eb, 1); ggml_tensor* eGateA = chunk(eb, 2);
-        ggml_tensor* eShiftM = chunk(eb, 3); ggml_tensor* eScaleM = chunk(eb, 4); ggml_tensor* eGateM = chunk(eb, 5);
-        ggml_tensor* eShiftAB = chunk(ebB, 0); ggml_tensor* eScaleAB = chunk(ebB, 1); ggml_tensor* eGateAB = chunk(ebB, 2);
-        ggml_tensor* eShiftMB = chunk(ebB, 3); ggml_tensor* eScaleMB = chunk(ebB, 4); ggml_tensor* eGateMB = chunk(ebB, 5);
-
-        // --- self-attention sub-layer ---
-        ggml_tensor* n1 = ggml_norm(ctx, x, eps);                    // LayerNorm, no affine
-        ggml_tensor* y = segModulate(n1, eShiftA, eScaleA, eShiftAB, eScaleAB);
-
-        ggml_tensor* q = wan_rms(ctx, wan_lin(ctx, b.sqw, y, b.sqb), b.snq, eps);
-        ggml_tensor* k = wan_rms(ctx, wan_lin(ctx, b.skw, y, b.skb), b.snk, eps);
-        ggml_tensor* v = wan_lin(ctx, b.svw, y, b.svb);
-
-        ggml_tensor* q3 = ggml_reshape_3d(ctx, q, hd, heads, seq);
-        ggml_tensor* k3 = ggml_reshape_3d(ctx, k, hd, heads, seq);
-        q3 = wan_rope(ctx, q3, g.cosIn, g.sinIn, hd, heads, seq);
-        k3 = wan_rope(ctx, k3, g.cosIn, g.sinIn, hd, heads, seq);
-
-        ggml_tensor* qa = wan_heads_seq(ctx, q3);                    // [hd, seq, heads]
-        ggml_tensor* ka = wan_heads_seq_kv(ctx, k3);                 // F16 (see wan_kv_f16_enabled)
-        ggml_tensor* va = wan_heads_seq_kv(ctx, ggml_reshape_3d(ctx, v, hd, heads, seq));
-        ggml_tensor* attn = wan_attention(ctx, qa, ka, va, nullptr, dim, seq, scale);
-        attn = wan_lin(ctx, b.sow, attn, b.sob);
-        x = ggml_add(ctx, x, segGate(attn, eGateA, eGateAB));
-
-        // --- cross-attention sub-layer (affine LayerNorm, no gating) ---
-        ggml_tensor* n3 = ggml_norm(ctx, x, eps);
-        n3 = ggml_add(ctx, ggml_mul(ctx, n3, b.n3w), b.n3b);
-        ggml_tensor* xq = wan_rms(ctx, wan_lin(ctx, b.xqw, n3, b.xqb), b.xnq, eps);
-        ggml_tensor* xk = wan_rms(ctx, wan_lin(ctx, b.xkw, txt, b.xkb), b.xnk, eps);
-        ggml_tensor* xv = wan_lin(ctx, b.xvw, txt, b.xvb);
-        ggml_tensor* xqa = wan_heads_seq(ctx, ggml_reshape_3d(ctx, xq, hd, heads, seq));
-        ggml_tensor* xka = wan_heads_seq_kv(ctx, ggml_reshape_3d(ctx, xk, hd, heads, cl));
-        ggml_tensor* xva = wan_heads_seq_kv(ctx, ggml_reshape_3d(ctx, xv, hd, heads, cl));
-        // ctx_len is a multiple of the KV stride (512), so flash needs no mask here.
-        ggml_tensor* xattn = wan_attention(ctx, xqa, xka, xva, nullptr, dim, seq, scale);
-        x = ggml_add(ctx, x, wan_lin(ctx, b.xow, xattn, b.xob));
-
-        // --- FFN sub-layer ---
-        ggml_tensor* n2 = ggml_norm(ctx, x, eps);
-        ggml_tensor* ym = segModulate(n2, eShiftM, eScaleM, eShiftMB, eScaleMB);
-        ggml_tensor* mlp = wan_ffn(ctx, b.f0w, b.f0b, b.f2w, b.f2b, ym, dim, d->ff, seq);
-        x = ggml_add(ctx, x, segGate(mlp, eGateM, eGateMB));
-        if (l == 0 || l == nl - 1)
-        {
-            tap((std::string("block") + std::to_string(l) + "_out").c_str(), x);
-        }
-    }
-
-    // ---- head: modulated norm + projection ----
-    // es = head_mod([2, dim]) + e; x = norm(x) * (1 + es[1]) + es[0]
-    ggml_tensor* hm = ggml_reshape_2d(ctx, headMod, dim, 2);
-    auto headChunks = [&](ggml_tensor* eSeg, ggml_tensor** shift, ggml_tensor** scaleT)
-    {
-        ggml_tensor* he = ggml_add(ctx, hm, eSeg);                   // broadcast e over the 2 rows
-        *shift = ggml_view_2d(ctx, he, dim, 1, he->nb[1], 0);
-        *scaleT = ggml_view_2d(ctx, he, dim, 1, he->nb[1], he->nb[1]);
-    };
-    ggml_tensor *hShift, *hScale, *hShiftB = nullptr, *hScaleB = nullptr;
-    headChunks(e2d, &hShift, &hScale);
-    if (s0 > 0) headChunks(e2dB, &hShiftB, &hScaleB);
-    ggml_tensor* hn = ggml_norm(ctx, x, eps);
-    hn = segModulate(hn, hShift, hScale, hShiftB, hScaleB);
-    tap("head_norm", hn);
-    ggml_tensor* outv = wan_lin(ctx, headW, hn, headB);              // [out_tok, seq]
-
-    ggml_tensor* outc = ggml_cpy(ctx, outv, g.outT);
-    ggml_set_output(outc);
-
-    const std::size_t nodes = wan_dit_nodes(nl, d->ff, d->seq);
-    g.graph = ggml_new_graph_custom(ctx, nodes, false);
-    if (g.graph == nullptr) return false;
-    ggml_build_forward_expand(g.graph, outc);
-    for (auto& [tname, tt] : g.taps) ggml_build_forward_expand(g.graph, tt);
-
-    ggml_set_input(g.xIn); ggml_set_input(g.ctxIn); ggml_set_input(g.tsinIn);
-    if (g.tsin0In != nullptr) ggml_set_input(g.tsin0In);
-    ggml_set_input(g.cosIn); ggml_set_input(g.sinIn);
-
-    g.uploads = std::move(wb.uploads);
-    return true;
-}
-
-// Persistent per-shape entry (CUDA-graph capture; same pattern as QiForwardPersist).
-struct WanDitPersist
-{
-    bool valid = false;
-    ggml_context* ctx = nullptr;
-    ggml_gallocr_t galloc = nullptr;
-    WanDitGraph g{};
-    int seq = 0, cl = 0, nl = 0;
-    const void* wkey = nullptr;
-
-    int seq0 = 0;
-
-    bool matches(const TSGgmlWanDitDesc* d) const
-    {
-        return valid && seq == d->seq && cl == d->ctx_len && nl == d->num_layers &&
-               seq0 == d->seq0 && wkey == d->blocks[0].sq.w;
-    }
-    void reset()
-    {
-        if (galloc) { ggml_gallocr_free(galloc); galloc = nullptr; }
-        if (ctx) { ggml_free(ctx); ctx = nullptr; }
-        g = WanDitGraph{}; valid = false;
-        seq = cl = nl = seq0 = 0; wkey = nullptr;
-    }
-};
-
-constexpr int kWanDitCacheMax = 2;
-WanDitPersist g_wanDit[kWanDitCacheMax];
-int g_wanDitRR = 0;
-
-// Shapes whose persistent graph does not fit in device memory. Building one costs
-// a full 30-block graph construction plus a multi-GB gallocr allocation that is
-// then thrown away; without this memo a 121-frame request pays that on EVERY
-// denoise pass and reprints the fallback notice each time.
-struct WanDitTooBig { int seq, cl, nl, seq0; const void* wkey; };
-std::vector<WanDitTooBig> g_wanDitTooBig;
-
-bool wan_dit_too_big(const TSGgmlWanDitDesc* d)
-{
-    for (const auto& t : g_wanDitTooBig)
-        if (t.seq == d->seq && t.cl == d->ctx_len && t.nl == d->num_layers
-            && t.seq0 == d->seq0 && t.wkey == d->blocks[0].sq.w)
-            return true;
-    return false;
-}
-
-void wan_dit_mark_too_big(const TSGgmlWanDitDesc* d)
-{
-    if (!wan_dit_too_big(d))
-        g_wanDitTooBig.push_back({ d->seq, d->ctx_len, d->num_layers, d->seq0, d->blocks[0].sq.w });
-}
-
-bool wan_dit_capture_enabled()
-{
-    // Read per call (once per forward): wan_dit_resident_cache_test needs to
-    // disable and re-enable the persistent builder inside one process.
-    const char* e = std::getenv("TS_WAN_DIT_CAPTURE");
-    const int s = (e && e[0] == '0') ? 0 : 1;
-    if (s == 0 || g_backend == nullptr) return false;
-    const char* name = ggml_backend_name(g_backend);
-    return name != nullptr && std::strncmp(name, "CUDA", 4) == 0;
-}
-
-void wan_dit_upload_inputs(const WanDitGraph& g, const TSGgmlWanDitDesc* d)
-{
-    if (g.xIn != nullptr && g.xIn->buffer != nullptr)
-        ggml_backend_tensor_set(g.xIn, d->x, 0, static_cast<std::size_t>(d->patch.ne0) * d->seq * sizeof(float));
-    if (g.ctxIn != nullptr && g.ctxIn->buffer != nullptr)
-        ggml_backend_tensor_set(g.ctxIn, d->context, 0, static_cast<std::size_t>(d->text_dim) * d->ctx_len * sizeof(float));
-    if (g.tsinIn != nullptr && g.tsinIn->buffer != nullptr)
-        ggml_backend_tensor_set(g.tsinIn, d->tsin, 0, static_cast<std::size_t>(d->freq_dim) * sizeof(float));
-    if (g.tsin0In != nullptr && g.tsin0In->buffer != nullptr && d->tsin0 != nullptr)
-        ggml_backend_tensor_set(g.tsin0In, d->tsin0, 0, static_cast<std::size_t>(d->freq_dim) * sizeof(float));
-    if (g.cosIn != nullptr && g.cosIn->buffer != nullptr)
-        ggml_backend_tensor_set(g.cosIn, d->cosf, 0, static_cast<std::size_t>(d->head_dim) * d->seq * sizeof(float));
-    if (g.sinIn != nullptr && g.sinIn->buffer != nullptr)
-        ggml_backend_tensor_set(g.sinIn, d->sinf, 0, static_cast<std::size_t>(d->head_dim) * d->seq * sizeof(float));
-}
-
-// TS_WAN_DIT_TRACE=1: after compute, scan the graph nodes for the first one whose
-// (possibly reused) buffer holds NaN and print its neighborhood. Debug aid only —
-// gallocr reuses buffers, so downstream reads can alias, but the NaN onset node
-// in execution order is reliable because NaN propagates forward.
-void wan_dit_trace_taps(const WanDitGraph& g)
-{
-    const char* path = std::getenv("TS_WAN_DIT_TRACE");
-    if (path == nullptr || g.taps.empty()) return;
-    std::FILE* out = std::fopen(path, "a");
-    if (out == nullptr) return;
-    for (const auto& [name, t] : g.taps)
-    {
-        if (t->buffer == nullptr) { std::fprintf(out, "[wan-trace] %s: NO BUFFER\n", name.c_str()); continue; }
-        const std::int64_t nel = ggml_nelements(t);
-        std::vector<float> host(static_cast<std::size_t>(nel));
-        ggml_backend_tensor_get(t, host.data(), 0, static_cast<std::size_t>(nel) * sizeof(float));
-        double mn = 1e300, mx = -1e300, sum = 0; std::int64_t nan = 0;
-        for (std::int64_t j = 0; j < nel; j++)
-        {
-            float v = host[static_cast<std::size_t>(j)];
-            if (std::isnan(v) || std::isinf(v)) { nan++; continue; }
-            mn = std::min<double>(mn, v); mx = std::max<double>(mx, v); sum += v;
-        }
-        std::fprintf(out, "[wan-trace] %-14s ne=[%lld,%lld] nan=%lld/%lld min=%g max=%g mean=%g\n",
-                     name.c_str(), (long long)t->ne[0], (long long)t->ne[1],
-                     (long long)nan, (long long)nel, mn, mx, sum / std::max<std::int64_t>(1, nel - nan));
-    }
-    std::fclose(out);
-}
-
-int wan_dit_run_persist(WanDitPersist* e, const TSGgmlWanDitDesc* d)
-{
-    WanDitGraph& g = e->g;
-    if (e->galloc != nullptr && !ggml_gallocr_alloc_graph(e->galloc, g.graph))
-    {
-        e->reset();
-        set_last_error("WanDitForward: gallocr realloc failed.");
-        return 0;
-    }
-    // Re-upload the input-slot leaves living in the gallocr buffer: the buffer is not
-    // cleared here because this graph never reads an intermediate before writing it,
-    // but input-slot weights must be refreshed after a re-plan.
-    host_read_barrier();
-    if (g.outT != nullptr && g.outT->buffer != nullptr)
-    {
-        ggml_backend_buffer_t gb = g.outT->buffer;
-        for (auto& u : g.uploads)
-            if (u.t->buffer == gb) ggml_backend_tensor_set(u.t, u.d, 0, u.b);
-    }
-    wan_dit_upload_inputs(g, d);
-    if (tsg::compute_graph(g_backend, g.graph) != GGML_STATUS_SUCCESS)
-    { set_last_error("WanDitForward: graph compute failed."); return 0; }
-    tsg::sync_backend(g_backend);
-    ggml_backend_tensor_get(g.outT, d->out, 0, static_cast<std::size_t>(d->head.ne1) * d->seq * sizeof(float));
-    clear_last_error();
-    return 1;
-}
-
-WanDitPersist* wan_dit_build_persist(const TSGgmlWanDitDesc* d)
-{
-    const int nl = d->num_layers;
-    const std::size_t nodes = wan_dit_nodes(nl, d->ff, d->seq);
-    const std::size_t meta = ggml_tensor_overhead() * (nodes + 1024)
-                             + ggml_graph_overhead_custom(nodes, false) + (8u << 20);
-    ggml_init_params ip{ meta, nullptr, true };
-    ggml_context* ctx = ggml_init(ip);
-    if (ctx == nullptr) return nullptr;
-
-    WanDitGraph g;
-    if (!wan_dit_build_graph(ctx, d, g)) { ggml_free(ctx); return nullptr; }
-
-    // TS_WAN_DIT_CAPTURE=abandon: fault injection for wan_dit_resident_cache_test.
-    // Drops the graph at the same point the VRAM spill guard below does — after
-    // every weight has been bound (and, since the fix, filled) — so the test can
-    // reproduce the 16 GB/27404-token path deterministically without needing a
-    // card that is actually out of memory. Read per call, not cached in a static,
-    // so a test can toggle it between phases.
-    {
-        const char* e = std::getenv("TS_WAN_DIT_CAPTURE");
-        if (e != nullptr && std::strcmp(e, "abandon") == 0) { ggml_free(ctx); return nullptr; }
-    }
-
-    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_backend));
-    if (galloc == nullptr) { ggml_free(ctx); return nullptr; }
-    if (!ggml_gallocr_alloc_graph(galloc, g.graph)) { ggml_gallocr_free(galloc); ggml_free(ctx); return nullptr; }
-
-    // VRAM spill guard: refuse the persistent graph when its allocation left the
-    // device nearly full (the per-call path runs instead).
-    {
-        ggml_backend_dev_t mdev = ggml_backend_get_device(g_backend);
-        std::size_t freeb = 0, totalb = 0;
-        if (mdev) ggml_backend_dev_memory(mdev, &freeb, &totalb);
-        if (totalb > 0 && freeb < static_cast<std::size_t>(384) * 1024 * 1024)
-        {
-            std::fprintf(stderr,
-                "[wan] dit capture: free VRAM %zu MiB after alloc -> non-persistent fallback for %d tokens "
-                "(this shape won't be retried; fewer frames or a smaller frame area keeps the graph resident)\n",
-                freeb >> 20, d->seq);
-            wan_dit_mark_too_big(d);   // skip the (multi-GB, discarded) capture attempt from now on
-            ggml_gallocr_free(galloc); ggml_free(ctx); return nullptr;
-        }
-    }
-
-    host_read_barrier();
-    // Debug layer truncation can leave declared prelude weights unreachable
-    // from the final graph. Gallocr intentionally does not allocate those
-    // unused leaves, so do not try to upload them.
-    for (auto& u : g.uploads)
-        if (u.t->buffer != nullptr) ggml_backend_tensor_set(u.t, u.d, 0, u.b);
-
-    WanDitPersist* e = nullptr;
-    for (auto& c : g_wanDit) if (!c.valid) { e = &c; break; }
-    if (e == nullptr) { e = &g_wanDit[g_wanDitRR]; g_wanDitRR = (g_wanDitRR + 1) % kWanDitCacheMax; e->reset(); }
-    e->ctx = ctx; e->galloc = galloc; e->g = g;
-    e->seq = d->seq; e->cl = d->ctx_len; e->nl = nl; e->seq0 = d->seq0; e->wkey = d->blocks[0].sq.w;
-    e->valid = true;
-    return e;
 }
 
 // ---------------------------------------------------------------------------
@@ -2215,16 +1543,6 @@ bool wan_vae_decode(const TSGgmlWanVaeDecodeDesc* d)
 
 extern "C" {
 
-TSG_EXPORT void TSGgml_WanResetForwardCache()
-{
-    for (auto& e : g_wanDit) e.reset();
-    g_wanDitRR = 0;
-    // The "too big to keep resident" verdicts were measured against the VRAM the
-    // previous stage had committed. A reset means that residency is being handed
-    // back (stage boundary, model reload), so re-probe rather than inherit them.
-    g_wanDitTooBig.clear();
-}
-
 TSG_EXPORT int TSGgml_WanT5Encode(const TSGgmlWanT5Desc* d)
 {
     try
@@ -2238,78 +1556,6 @@ TSG_EXPORT int TSGgml_WanT5Encode(const TSGgmlWanT5Desc* d)
     }
     catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
     catch (...) { set_last_error("WanT5Encode: unknown error."); return 0; }
-}
-
-TSG_EXPORT int TSGgml_WanDitForward(const TSGgmlWanDitDesc* d)
-{
-    try
-    {
-        if (d == nullptr || d->struct_bytes != static_cast<std::int32_t>(sizeof(TSGgmlWanDitDesc)))
-        { set_last_error("WanDitForward: bad descriptor."); return 0; }
-        if (!ensure_backend()) return 0;
-
-        if (wan_dit_capture_enabled())
-        {
-            WanDitPersist* e = nullptr;
-            for (auto& c : g_wanDit) if (c.matches(d)) { e = &c; break; }
-            if (e == nullptr && !wan_dit_too_big(d)) e = wan_dit_build_persist(d);
-            if (e != nullptr) return wan_dit_run_persist(e, d);
-            // build failed (VRAM?): fall through to the rebuild-per-forward path
-        }
-
-        const std::size_t nodes = wan_dit_nodes(d->num_layers, d->ff, d->seq);
-        const std::size_t meta = ggml_tensor_overhead() * (nodes + 1024)
-                                 + ggml_graph_overhead_custom(nodes, false) + (8u << 20);
-        ggml_init_params ip{ meta, nullptr, true };
-        ContextHandle context(ggml_init(ip));
-        if (context.value == nullptr) { set_last_error("WanDitForward: ctx alloc failed."); return 0; }
-
-        WanDitGraph g;
-        if (!wan_dit_build_graph(context.value, d, g))
-        { set_last_error("WanDitForward: graph build failed."); return 0; }
-
-        // A whole-DiT context contains every intermediate from every block.
-        // It must always use the graph allocator so mutually exclusive tensor
-        // lifetimes share storage. Falling back to alloc_ctx_tensors after a
-        // gallocr OOM sums all block temporaries (several TiB at long video
-        // lengths) and can never improve on the lifetime-packed allocation.
-        ggml_gallocr_t localGalloc = nullptr;
-        struct LocalGallocGuard
-        {
-            ggml_gallocr_t& value;
-            ~LocalGallocGuard() { if (value != nullptr) ggml_gallocr_free(value); }
-        } localGallocGuard{localGalloc};
-        if (!alloc_graph_reuse_gallocr(g.graph))
-        {
-            // The shared allocator can be disabled for diagnostics, so retain a
-            // dedicated gallocr fallback. If the shared attempt really was an
-            // OOM this may fail too, but it remains lifetime-packed and reports
-            // the real requirement instead of attempting a context-wide buffer.
-            localGalloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_backend));
-            if (localGalloc == nullptr || !ggml_gallocr_alloc_graph(localGalloc, g.graph))
-            {
-                set_last_error(
-                    "WanDitForward: lifetime-packed graph buffer allocation failed. "
-                    "Reduce video frames/resolution or free device memory.");
-                return 0;
-            }
-        }
-
-        host_read_barrier();
-        for (auto& u : g.uploads)
-            if (u.t->buffer != nullptr) ggml_backend_tensor_set(u.t, u.d, 0, u.b);
-        wan_dit_upload_inputs(g, d);
-
-        if (tsg::compute_graph(g_backend, g.graph) != GGML_STATUS_SUCCESS)
-        { set_last_error("WanDitForward: graph compute failed."); return 0; }
-        tsg::sync_backend(g_backend);
-        wan_dit_trace_taps(g);
-        ggml_backend_tensor_get(g.outT, d->out, 0, static_cast<std::size_t>(d->head.ne1) * d->seq * sizeof(float));
-        clear_last_error();
-        return 1;
-    }
-    catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
-    catch (...) { set_last_error("WanDitForward: unknown error."); return 0; }
 }
 
 TSG_EXPORT int TSGgml_WanVaeDecode(const TSGgmlWanVaeDecodeDesc* d)

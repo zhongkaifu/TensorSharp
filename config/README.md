@@ -260,6 +260,7 @@ be reported separately from the ordinary text/image-to-video path.
 | [`lora/qwen-image-2.1-*.json`](lora/) | Fourteen Qwen-Image-2.1 LoRA plug-ins (each downloads its weights; Fun-Acc also its `pdd_config.json`) | `--lora` plug-ins for Qwen-Image-2.1; Film Stills, Grainscape, Casual Phone Photo and Voxel Style also work with the official 8-step Turbo checkpoint; see [below](#qwen-image-21-lora-plug-ins-lora) |
 | [`lora/minimax-h3-fl2v-turbo-*.json`](lora/) | Two MiniMax-H3 FL2VA LoRA plug-ins (each downloads its 1.38 GB of weights) | `--lora` step-distillation plug-ins for the FL2VA checkpoint: LightX2V Turbo, 8 or 4 steps on a locked recipe; see [below](#minimax-h3-turbo-plug-ins) |
 | [`lora/minimax-h3-image-*.json`](lora/) | Three MiniMax-H3-Image LoRA plug-ins: two pDMD 2-step speed adapters, one style adapter | `--lora` plug-ins for `minimax-h3-image.json`; see [below](#minimax-h3-image-lora-plug-ins) |
+| [`lora/wan-*.json`](lora/) | Three Wan LoRA plug-ins: the TI2V-5B Turbo distillation and the A14B Lightning pair (one per expert) | `--lora` step-distillation plug-ins for `wan-video-ti2v-5b.json` and the base Wan2.2-I2V-A14B experts (`wan-video-i2v-a14b.json` loads a distilled pair already); see [below](#wan-lora-plug-ins) |
 | [`minimax-h3-fl2va.json`](minimax-h3-fl2va.json) | MiniMax-H3 FL2VA + Ref2VA denoisers, shared Qwen3-VL-32B + video/audio VAEs and tokenizer (~46 GB) | **Video and 32 kHz stereo audio in one packed latent**; text-to-video, first/last frame and reference mode |
 | [`minimax-h3-image.json`](minimax-h3-image.json), [`-q8`](minimax-h3-image-q8.json), [`-q5km`](minimax-h3-image-q5km.json), [`-q4km`](minimax-h3-image-q4km.json) | MiniMax-H3-Image: the bf16 (40.2 GB), Q8_0 (22.0 GB), Q5_K_M (14.6 GB) or Q4_K_M (12.7 GB) DiT + MiniMax-H3's Qwen3-VL-32B and tokenizer + the image VAE (one copy for all four and for `minimax-h3-fl2va.json`'s encoder) | Text to image up to ~16 MP and editing with up to 16 pictures in 6 steps; bf16 for 46 GB and up, Q8_0 for 46-48 GB GPUs and 48 GB Macs, Q5_K_M for 20-24 GB GPUs, Q4_K_M for 20 GB at 16-20 MP and 32 GB Macs; see [below](#image-generation-minimax-h3-image) |
 | [`wan-video-ti2v-5b-turbo.json`](wan-video-ti2v-5b-turbo.json) | Wan 2.2 TI2V-5B Turbo: DiT + video VAE + UMT5 (~12.9 GB) | Video only, 4-step distilled, text- **and** image-to-video |
@@ -460,7 +461,8 @@ The files in [`lora/`](lora/) are **not** host configs: they are LoRA plug-ins t
 you add to a run with `--lora`, on either host. The fourteen `qwen-image-2.1-*` files
 are for Qwen-Image-2.1, the two `minimax-h3-fl2v-turbo-*` files are for the
 MiniMax-H3 FL2VA checkpoint ([below](#minimax-h3-turbo-plug-ins)), and the three
-`minimax-h3-image-*` files for MiniMax-H3-Image ([below](#minimax-h3-image-lora-plug-ins)). A plug-in the
+`minimax-h3-image-*` files for MiniMax-H3-Image ([below](#minimax-h3-image-lora-plug-ins)), and the three
+`wan-*` files for Wan ([below](#wan-lora-plug-ins)). A plug-in the
 startup model does not take is refused at startup, before the plug-in downloads; a model
 a `--config` still has to download is checked for its family right after that download.
 
@@ -589,6 +591,26 @@ style adapter. See [the MiniMax-H3-Image card](../docs/models/minimax-h3-image.m
   in `config/`. Pass `--lora` on the command line, as above, or write the entry as an
   object, `"lora": { "path": "lora/minimax-h3-fl2v-turbo-8step.json" }`, which resolves
   against the preset's folder. This holds for every plug-in in `lora/`.
+
+### Wan LoRA plug-ins
+
+The three `wan-*` files (`"type": "wan-lora"`) download their weights on first use,
+pinned and SHA-256-checked, to `$TENSORSHARP_MODELS/wan/loras`. Each one is applied
+unmerged on top of a base checkpoint and switches the defaults to 4 steps with
+guidance off (`--diffusion-steps` and `--cfg` still override):
+
+| File | Plug-in |
+|------|---------|
+| [`wan-2.2-ti2v-5b-turbo.json`](lora/wan-2.2-ti2v-5b-turbo.json) | TI2V-5B Turbo (Kijai/WanVideo_comfy @8260d429, ComfyUI names, rank 64, with bias and norm differences), for `wan-video-ti2v-5b.json` |
+| [`wan-2.2-i2v-a14b-lightning-high.json`](lora/wan-2.2-i2v-a14b-lightning-high.json) | I2V-A14B Lightning, high-noise expert (lightx2v/Wan2.2-Lightning @18bccf88, Seko-V1, rank 64), for the base Wan2.2-I2V-A14B experts (QuantStack Q4_K_M); `wan-video-i2v-a14b.json` loads jayn7's merged lightx2v pair, a different distillation that takes no plug-in |
+| [`wan-2.2-i2v-a14b-lightning-low.json`](lora/wan-2.2-i2v-a14b-lightning-low.json) | The same pair's low-noise expert; pass both, each with its own `--lora` |
+
+The keys are `type`, `name`, `variables`, `weights` (`path`, `urls`, `sha256`), `scale`,
+`sampling` (`steps`) and, for A14B, `expert` (`high` or `low`). A bare `.safetensors`
+works too: it adapts the expert its file or folder name says (`high_noise`,
+`low_noise`), or both experts. See [the Wan card](../docs/models/wan.md#lora-plug-ins).
+The TensorAgent app embeds these three files and offers them as two plug-ins, Turbo 4-Step
+and Lightning 4-Step (the pair under one switch), at the same pinned weights.
 
 ## Image generation (MiniMax-H3-Image)
 

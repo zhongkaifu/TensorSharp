@@ -247,6 +247,24 @@ namespace TensorSharp.Runtime
             ("TS_LTX25_MLX_BF16_GEMM",
                 "LTX 2.5's prompt encoder accumulates every MLX projection in F32 through its bias; the BF16 candidate was "
                 + "removed."),
+            ("TS_WAN_DIT_CAPTURE",
+                "Wan's DiT runs as the diffusion runtime's step programs, which every step of a geometry replays (both guidance "
+                + "passes on one plan); the retired native graph's persistent-capture switch was removed."),
+            ("TS_WAN_DIT_FLASH", WanKernelSwitchRemoved),
+            ("TS_WAN_DIT_KV_F16", WanKernelSwitchRemoved),
+            ("TS_WAN_DIT_FFN_CHUNK_MB",
+                "Wan's DiT step program runs its feed-forward in token chunks of at most 256 MB of intermediate (the retired "
+                + "graph's default) on the GGML backends; the switch was removed."),
+            ("TS_WAN_DIT_TRACE", WanDebugSwitchRemoved),
+            ("TS_WAN_DIT_MAX_LAYERS", WanDebugSwitchRemoved),
+            ("TS_WAN_DEBUG_DUMP", WanDebugSwitchRemoved),
+            ("TS_WAN_NO_RESIDENT", WanDebugSwitchRemoved),
+            ("TS_WAN_DIRECT_TIMING",
+                "Wan on the diffusion runtime logs every phase's and step's time ([diffusion], [wan-timing] and step lines) "
+                + "without a switch; the synchronized per-phase timing of the retired direct DiT was removed."),
+            ("TS_WAN_DIRECT_FUSED_ATTN",
+                "Wan's direct cuda attention routes by work as it always did by default (the streaming kernel below 100 GFLOP, "
+                + "chunked half-operand GEMMs above); the switch that forced the GEMMs everywhere was removed."),
             ("DIFFUSION_CPU_LEGACY", DiffusionCpuLegacyRemoved),
             ("DIFFUSION_CPU_LEGACY_MOE", DiffusionCpuLegacyRemoved),
             ("DIFFUSION_CPU_LEGACY_PROJ", DiffusionCpuLegacyRemoved),
@@ -746,6 +764,14 @@ namespace TensorSharp.Runtime
 
         private const string CpuPreviousKernelsRemoved =
             "the pure-C# cpu backend always runs its current kernels; the switch back to the previous ones was removed.";
+
+        private const string WanKernelSwitchRemoved =
+            "Wan's DiT runs as the diffusion runtime's step programs, which take the kernels the retired native graph defaulted to "
+            + "(flash attention where the backend runs it, with F16 keys and values); the switch between kernels was removed.";
+
+        private const string WanDebugSwitchRemoved =
+            "Wan's DiT runs as the diffusion runtime's step programs; the retired native graph's debugging switches (traces, layer "
+            + "truncation, dumps, the resident-cache test seam) were removed with it.";
 
         private const string Ltx25KernelSwitchRemoved =
             "LTX 2.5's denoiser runs on the diffusion runtime's step programs, whose CUDA executor takes the kernels the retired "

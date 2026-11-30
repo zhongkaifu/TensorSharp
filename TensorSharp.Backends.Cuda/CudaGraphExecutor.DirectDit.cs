@@ -46,7 +46,10 @@ namespace TensorSharp.Cuda
             var result = new Tensor(Allocator, DType.Float32, x.Sizes[0], weight.Ne1);
             try
             {
-                bool done = weight.ExactProducts
+                bool done = ResidentDirectProducts && !weight.ExactProducts
+                    ? CudaQuantizedOps.TryAddmmQuantizedToFloat32(result, x, weight.CacheKey, weight.Data, weight.Format,
+                        weight.Ne0, weight.Ne1, weight.Bytes)
+                    : weight.ExactProducts
                     ? weight.Format == GraphFormat.F32 && CudaLtx25LoraOps.TryLinear(result, x, weight.Data, weight.Ne0, weight.Ne1, weight.Bytes)
                     : DirectProjections.TryPrefillLinear(result, x, weight.Data, weight.Format, weight.Ne0, weight.Ne1, weight.Bytes)
                       || DirectProjections.TryLinear(result, x, weight.Data, weight.Format, weight.Ne0, weight.Ne1, weight.Bytes)
@@ -62,6 +65,70 @@ namespace TensorSharp.Cuda
             {
                 result.Dispose();
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// The direct products take the resident product alone (<see cref="CudaQuantizedOps.TryAddmmQuantizedToFloat32"/>, every
+        /// format at every row count), as a plain DirectLinear ran them (the Wan DiT's projections), not the K-quant F16 and
+        /// small-row tile routes of LTX 2.5's projection module. A weight marked exact keeps the pedantic F32 GEMM.
+        /// </summary>
+        public bool ResidentDirectProducts { get; init; }
+
+        /// <summary><see cref="GraphFusion.PairRotaryAttention"/>s this executor served, and those whose q and k it rotated in
+        /// place (tests).</summary>
+        internal long PairRotaryAttentionsServedForTests;
+        internal long RotariesInPlaceForTests;
+
+        /// <summary>
+        /// <see cref="GraphFusion.PairRotaryAttention"/> as the retired direct Wan DiT attended: q and k rotated pair by pair in
+        /// place (ts_wan_rope_f32, the tables [rows, d] read as they lie) - themselves where the step reads them nowhere after
+        /// (<see cref="TensorGraphExecutor.RegionInputDonated"/>: the q/k norms' outputs, as the retired DiT rotated them), else
+        /// copies - then the direct engines' attention routing (<see cref="CudaWanOps.Attention"/>). False (the region's ops
+        /// run) for a layout it does not take.
+        /// </summary>
+        private bool TryPairRotaryAttention(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
+        {
+            if (ip == null || ip.Length < 2 || fp == null || fp.Length < 1 || results.Length < 1) return false;
+            bool rotate = ip[0] == 1;
+            if (inputs.Length != (rotate ? 5 : 3) || Array.Exists(inputs, t => t == null || t.Storage is not CudaStorage
+                || t.ElementType != DType.Float32 || !t.IsContiguous()))
+                return false;
+            int heads = checked((int)ip[1]);
+            long width = inputs[0].Sizes[^1];
+            if (heads <= 0 || width % heads != 0 || inputs[1].Sizes[^1] != width || inputs[2].Sizes[^1] != width) return false;
+            int d = (int)(width / heads);
+            using Tensor q = Rows2(inputs[0], width), k = Rows2(inputs[1], width), v = Rows2(inputs[2], width);
+            if (q == null || k == null || v == null || k.Sizes[0] != v.Sizes[0]) return false;
+            int sq = checked((int)q.Sizes[0]), sk = checked((int)k.Sizes[0]);
+            Tensor qr = null, kr = null, output = null;
+            try
+            {
+                if (rotate)
+                {
+                    using Tensor cos = Rows2(inputs[3], d), sin = Rows2(inputs[4], d);
+                    if (cos == null || sin == null || cos.Sizes[0] != sq || sk != sq) return false;
+                    bool inPlace = RegionInputDonated(0) && RegionInputDonated(1);
+                    qr = inPlace ? q.CopyRef() : Ops.NewContiguous(q);
+                    kr = inPlace ? k.CopyRef() : Ops.NewContiguous(k);
+                    if (!CudaWanOps.TryRopeInterleaved(qr, cos, sin, heads, sq, d)) return false;
+                    // A refused launch writes nothing; k's after q's in place cannot fall back to the ops (q is rotated).
+                    if (!CudaWanOps.TryRopeInterleaved(kr, cos, sin, heads, sk, d))
+                        return inPlace ? throw new InvalidOperationException("The pair rotary was refused after it began in place.") : false;
+                    if (inPlace) RotariesInPlaceForTests++;
+                }
+                output = new Tensor(Allocator, DType.Float32, sq, width);
+                CudaWanOps.Attention(output, qr ?? q, kr ?? k, v, null, heads, sq, sk, d, fp[0]);
+                results[0] = output;
+                output = null;
+                PairRotaryAttentionsServedForTests++;
+                return true;
+            }
+            finally
+            {
+                qr?.Dispose();
+                kr?.Dispose();
+                output?.Dispose();
             }
         }
 
