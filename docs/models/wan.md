@@ -212,11 +212,12 @@ hf download QuantStack/Wan2.2-I2V-A14B-GGUF VAE/Wan2.1_VAE.safetensors --local-d
 [hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF](https://huggingface.co/hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF)
 also offers Q6_K (4.22 GB) through Q2_K (1.86 GB);
 [jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF](https://huggingface.co/jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF)
-carries the Lightning distillation already merged into both experts, Q8_0
+carries lightx2v's 4-step distillation already merged into both experts, Q8_0
 (15.4 GB/expert) through Q2_K (5.31 GB).
 [Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF](https://huggingface.co/Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF)
-is a second TI2V-5B option. The same distillations also come as LoRAs for the
-base checkpoints; see [LoRA plug-ins](#lora-plug-ins).
+is a second TI2V-5B option. Step distillations also come as LoRAs for the base
+checkpoints: Turbo's for TI2V-5B, and for A14B lightx2v's Lightning pair, a different
+distillation from the merged A14B GGUFs; see [LoRA plug-ins](#lora-plug-ins).
 
 ### LoRA plug-ins
 
@@ -273,8 +274,9 @@ TensorSharp.Cli --model models/HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf -
   its base I2V A14B entry, both halves under one switch); see the
   [TensorAgent README](../../TensorAgent/README.md#what-it-does) ("Wan 2.2 speed plug-ins").
 
-The merged GGUFs above are the same distillations at full rank. They run without
-the LoRA's extra products, so they are faster per step when one exists: the
+The merged TI2V-5B Turbo GGUF is the same distillation at full rank; the merged
+A14B GGUFs are a different 4-step distillation. Both run without the LoRA's extra
+products, so they are faster per step: the
 unmerged rank-64 products cost 6–13% a step on the A40 (see
 [validation](#validation-of-the-runtime-migration)).
 

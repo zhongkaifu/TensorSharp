@@ -197,10 +197,11 @@ hf download QuantStack/Wan2.2-I2V-A14B-GGUF VAE/Wan2.1_VAE.safetensors --local-d
 [hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF](https://huggingface.co/hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF)
 还提供 Q6_K（4.22 GB）直到 Q2_K（1.86 GB）；
 [jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF](https://huggingface.co/jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF)
-已把 Lightning 蒸馏合并进两个专家，提供 Q8_0（每专家 15.4 GB）直到 Q2_K（5.31 GB）。
+已把 lightx2v 的 4 步蒸馏合并进两个专家，提供 Q8_0（每专家 15.4 GB）直到 Q2_K（5.31 GB）。
 [Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF](https://huggingface.co/Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF)
-是 TI2V-5B 的另一个选择。同样的蒸馏也以 LoRA 形式提供给基础检查点使用，
-见 [LoRA 插件](#lora-插件)。
+是 TI2V-5B 的另一个选择。步数蒸馏也以 LoRA 形式提供给基础检查点使用：TI2V-5B 用
+Turbo 的，A14B 用 lightx2v 的 Lightning 插件对，它与合并好的 A14B GGUF 是不同的蒸馏；见
+[LoRA 插件](#lora-插件)。
 
 ### LoRA 插件
 
@@ -251,8 +252,8 @@ TensorSharp.Cli --model models/HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf -
   A14B 条目，两半由一个开关控制）提供，见
   [TensorAgent README](../../TensorAgent/README.md#what-it-does)（“Wan 2.2 speed plug-ins”）。
 
-上面合并好的 GGUF 是全 rank 的同一蒸馏，不需要 LoRA 的额外乘法，所以在有现成合并
-版本时每步更快：在 A40 上，不合并的 rank-64 乘法每步多 6–13%（见[验证](#运行时迁移的验证)）。
+上面合并好的 TI2V-5B Turbo GGUF 是全 rank 的同一蒸馏；合并好的 A14B GGUF 是另一种 4 步
+蒸馏。两者都不需要 LoRA 的额外乘法，所以每步更快：在 A40 上，不合并的 rank-64 乘法每步多 6–13%（见[验证](#运行时迁移的验证)）。
 
 ### 获得好画质
 

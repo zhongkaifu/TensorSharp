@@ -99,10 +99,11 @@ namespace TensorSharp.Models.WanVideo
             var plugins = new List<Plugin>();
             foreach (LoraSpec spec in specs)
             {
-                float strength = spec.Scale ?? 1f;
-                if (!float.IsFinite(strength)) throw new ArgumentException($"LoRA {spec.Path}'s strength must be finite.");
-                // A wan-lora config's declarations win; bare weights are read by their file or folder name.
+                // A wan-lora config's declarations win; bare weights are read by their file or folder name. The strength is the
+                // spec's (--lora-scale), else the config's "scale", else 1, as for the other families' plug-ins.
                 WanLoraConfig config = WanLoraConfig.Of(spec);
+                float strength = spec.Scale ?? config?.Scale ?? 1f;
+                if (!float.IsFinite(strength)) throw new ArgumentException($"LoRA {spec.Path}'s strength must be finite.");
                 int? expert = experts.Count == 2 ? config?.Expert ?? ExpertOf(spec.Path) : null;
                 if (config?.Expert != null && experts.Count != 2)
                     throw new ArgumentException($"LoRA {System.IO.Path.GetFileName(spec.Path)} adapts an A14B expert; this Wan checkpoint has one DiT.");

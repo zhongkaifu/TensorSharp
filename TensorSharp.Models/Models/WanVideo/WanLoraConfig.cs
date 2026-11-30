@@ -13,10 +13,11 @@ namespace TensorSharp.Models.WanVideo
 {
     /// <summary>
     /// A <c>wan-lora</c> plug-in config (config/lora/wan-*.json): its weights, and what it may declare beside them - the step
-    /// count a step-distillation adapter samples with by default (<c>"sampling": { "steps": N }</c>, guidance then off) and the
-    /// A14B expert it adapts (<c>"expert": "high" | "low"</c>). Bare weights declare neither; their file or folder name may.
+    /// count a step-distillation adapter samples with by default (<c>"sampling": { "steps": N }</c>, guidance then off), the
+    /// A14B expert it adapts (<c>"expert": "high" | "low"</c>) and its strength (<c>"scale"</c>, which an explicit
+    /// <c>--lora-scale</c> overrides). Bare weights declare none of these; their file or folder name may say the first two.
     /// </summary>
-    public sealed record WanLoraConfig(string WeightsFileName, int Steps, int? Expert)
+    public sealed record WanLoraConfig(string WeightsFileName, int Steps, int? Expert, float? Scale = null)
     {
         private static readonly JsonDocumentOptions Options = new() { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
 
@@ -45,7 +46,14 @@ namespace TensorSharp.Models.WanVideo
                     "low" => 1,
                     _ => throw new ArgumentException($"{path}: \"expert\" is \"high\" or \"low\" (the A14B expert the plug-in adapts)."),
                 };
-            return new WanLoraConfig(Path.GetFileName(weights), steps, expert);
+            float? scale = null;
+            if (root.TryGetProperty("scale", out JsonElement sc))
+            {
+                if (sc.ValueKind != JsonValueKind.Number || !sc.TryGetSingle(out float value) || !float.IsFinite(value))
+                    throw new ArgumentException($"{path}: \"scale\" must be a finite number.");
+                scale = value;
+            }
+            return new WanLoraConfig(Path.GetFileName(weights), steps, expert, scale);
         }
 
         /// <summary>The config <paramref name="spec"/> resolved to (its <see cref="LoraSpec.ConfigPath"/>), or null for bare weights.</summary>

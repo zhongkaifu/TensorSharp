@@ -7,8 +7,9 @@
   //       --lora config/lora/wan-2.2-i2v-a14b-lightning-high.json --lora config/lora/wan-2.2-i2v-a14b-lightning-low.json \
   //       --prompt "..." --output clip.mp4
   //
-  // Sampling: 4 steps with guidance off on both experts (--diffusion-steps and --cfg / --cfg2 still override). The
-  // pre-merged GGUFs (config/wan-video-i2v-a14b.json) are the same distillation and run without the LoRA's extra products.
+  // Sampling: 4 steps with guidance off on both experts (--diffusion-steps and --cfg / --cfg2 still override).
+  // config/wan-video-i2v-a14b.json loads jayn7's merged lightx2v GGUFs instead: a different 4-step distillation, already
+  // in the weights, that takes no Lightning and runs without its extra products.
   "type": "wan-lora",
   "name": "Wan2.2-Lightning I2V-A14B (4-step, low-noise expert)",
   "variables": {

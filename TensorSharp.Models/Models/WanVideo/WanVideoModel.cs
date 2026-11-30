@@ -349,6 +349,7 @@ namespace TensorSharp.Models.WanVideo
                 // Web UI go silent for that whole time.
                 using var beat = new WanHeartbeat(p, total);
                 _beat = beat;
+                bool finished = false;
                 try
                 {
                     DiffusionVideoResult result = _pipeline.Run(new DiffusionVideoRequest
@@ -363,14 +364,28 @@ namespace TensorSharp.Models.WanVideo
                     var job = (WanJob)result.Job;
                     beat.Report("done", job.Steps, job.Steps, "complete", 0, heartbeat: false);
                     Console.WriteLine($"  [wan-timing] total: {total.Elapsed.TotalSeconds:F1}s");
+                    finished = true;
                     return new GeneratedVideo { Frames = result.Frames, Fps = job.Fps, Seed = job.Seed };
                 }
                 finally
                 {
                     _beat = null;
+                    // Every Wan network releases its device memory after its phase, as the retired pipeline released all of
+                    // it at a request's end. A cancelled clip never leaves the phase it stopped in (the runtime keeps a
+                    // cancelled phase's weights resident for the next clip), so a clip that did not finish hands that
+                    // memory back here: a cancelled DiT does not hold the GPU while the model waits loaded.
+                    if (!finished) ReleaseAfterAnUnfinishedClip();
                     TrimDevicePools();
                 }
             }
+        }
+
+        /// <summary>Release every network's device memory after a clip that was cancelled or failed; a failure here is logged,
+        /// so it never replaces the clip's own exception.</summary>
+        private void ReleaseAfterAnUnfinishedClip()
+        {
+            try { _pipeline?.ReleaseDevice(); }
+            catch (Exception e) { Console.WriteLine($"  [wan] releasing the device memory after an unfinished clip failed: {e.Message}"); }
         }
 
         /// <summary>The runtime's load: the DiT, the text encoder and the VAE this model resolved.</summary>

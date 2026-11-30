@@ -459,6 +459,9 @@
       ],
       "configuration_status": "configured",
       "presets": [
+        "lora-wan-2.2-i2v-a14b-lightning-high",
+        "lora-wan-2.2-i2v-a14b-lightning-low",
+        "lora-wan-2.2-ti2v-5b-turbo",
         "wan-video-i2v-a14b",
         "wan-video-ti2v-5b-turbo",
         "wan-video-ti2v-5b"
@@ -2746,6 +2749,99 @@
       "layout": "dense",
       "requires_configs": [
         "config/qwen-image-2.1.json"
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "lora-wan-2.2-i2v-a14b-lightning-high",
+      "config": "config/lora/wan-2.2-i2v-a14b-lightning-high.json",
+      "kind": "plugin",
+      "family": "wan",
+      "modalities": [
+        "adapter"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda"
+      ],
+      "scenarios": [
+        "lora"
+      ],
+      "source_evidence": [
+        "config/lora/wan-2.2-i2v-a14b-lightning-high.json",
+        "TensorSharp.Models/Models/WanVideo/WanLoraSet.cs",
+        "docs/models/wan.md",
+        "TensorAgent/src/TensorAgent.Core/Catalog/LoraCatalog.cs"
+      ],
+      "layout": "dense_or_two_expert",
+      "notes": [
+        "Adapts the base Wan2.2-I2V-A14B experts (QuantStack Q4_K_M HighNoise/LowNoise); pass both halves. config/wan-video-i2v-a14b.json loads jayn7's merged lightx2v pair, a different 4-step distillation, and takes no Lightning."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "lora-wan-2.2-i2v-a14b-lightning-low",
+      "config": "config/lora/wan-2.2-i2v-a14b-lightning-low.json",
+      "kind": "plugin",
+      "family": "wan",
+      "modalities": [
+        "adapter"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda"
+      ],
+      "scenarios": [
+        "lora"
+      ],
+      "source_evidence": [
+        "config/lora/wan-2.2-i2v-a14b-lightning-low.json",
+        "TensorSharp.Models/Models/WanVideo/WanLoraSet.cs",
+        "docs/models/wan.md",
+        "TensorAgent/src/TensorAgent.Core/Catalog/LoraCatalog.cs"
+      ],
+      "layout": "dense_or_two_expert",
+      "notes": [
+        "Adapts the base Wan2.2-I2V-A14B experts (QuantStack Q4_K_M HighNoise/LowNoise); pass both halves. config/wan-video-i2v-a14b.json loads jayn7's merged lightx2v pair, a different 4-step distillation, and takes no Lightning."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "lora-wan-2.2-ti2v-5b-turbo",
+      "config": "config/lora/wan-2.2-ti2v-5b-turbo.json",
+      "kind": "plugin",
+      "family": "wan",
+      "modalities": [
+        "adapter"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda"
+      ],
+      "scenarios": [
+        "lora"
+      ],
+      "source_evidence": [
+        "config/lora/wan-2.2-ti2v-5b-turbo.json",
+        "TensorSharp.Models/Models/WanVideo/WanLoraSet.cs",
+        "docs/models/wan.md",
+        "TensorAgent/src/TensorAgent.Core/Catalog/LoraCatalog.cs"
+      ],
+      "layout": "dense_or_two_expert",
+      "requires_configs": [
+        "config/wan-video-ti2v-5b.json"
       ],
       "status": "configured"
     },

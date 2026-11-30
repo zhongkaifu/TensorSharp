@@ -244,6 +244,42 @@ public sealed class WanLoraSetTests : IDisposable
             Assert.Equal(ScalarFits(v), Fits(v));
     }
 
+    /// <summary>
+    /// A plug-in's strength is the spec's (<c>--lora-scale</c>), else its <c>wan-lora</c> config's <c>"scale"</c>, else 1, as
+    /// the other families' plug-ins take it. A scale that is not a finite number is refused, naming the config.
+    /// </summary>
+    [Fact]
+    public void AConfigsScaleIsTheStrengthUnlessTheSpecNamesOne()
+    {
+        var f = WanDenoiserGoldens.Fixtures.Single(x => x.Name == "t2v-f32");
+        string fixture = Path.Combine(_dir, "base.gguf"), lora = Path.Combine(_dir, "plugin.safetensors");
+        f.Write(fixture);
+        using var gguf = new GgufFile(fixture);
+        using var shapes = new WanDenoiserWeights(gguf);
+        WriteSafetensors(lora, PluginTensors(shapes));
+        string Config(string scale)
+        {
+            string path = Path.Combine(_dir, $"plugin-{Guid.NewGuid():N}.json");
+            File.WriteAllText(path, "{ \"type\": \"wan-lora\", \"name\": \"test\", \"weights\": \"plugin.safetensors\"" +
+                                    (scale == null ? "" : ", \"scale\": " + scale) + " }");
+            return path;
+        }
+        float StrengthOf(LoraSpec spec)
+        {
+            using WanLoraSet set = WanLoraSet.Load(new[] { spec }, new[] { shapes });
+            return Assert.Single(set.AdapterSet.Adapters).Scale;
+        }
+        string half = Config("0.5");
+        Assert.Equal(0.5f, StrengthOf(new LoraSpec(lora, null, half)));
+        Assert.Equal(0.25f, StrengthOf(new LoraSpec(lora, 0.25f, half)));
+        Assert.Equal(1f, StrengthOf(new LoraSpec(lora, null, Config(null))));
+        Assert.Equal(1f, StrengthOf(new LoraSpec(lora)));
+        // The form a host resolves a config named as --lora into keeps the config's strength too.
+        Assert.Equal(0.5f, StrengthOf(Assert.Single(LoraCliFlags.Resolve(new[] { new LoraSpec(half) }))));
+        var refused = Assert.Throws<ArgumentException>(() => WanLoraConfig.Load(Config("\"loud\"")));
+        Assert.EndsWith("\"scale\" must be a finite number.", refused.Message);
+    }
+
     [Fact]
     public void APluginForAnotherCheckpointIsRefused()
     {

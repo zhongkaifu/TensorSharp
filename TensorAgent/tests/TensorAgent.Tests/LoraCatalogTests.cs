@@ -565,7 +565,7 @@ public sealed class LoraCatalogTests : IDisposable
         Assert.Equal(store.PathFor(turboLora, turboLora.Weights), turbo.Path);
         Assert.Equal(1f, turbo.Scale);
         Assert.Equal(LoraCatalog.RecipeText(turboLora), File.ReadAllText(turbo.ConfigPath!));
-        Assert.Equal(new WanLoraConfig(turboLora.Weights.FileName, 4, null), WanLoraConfig.Load(turbo.ConfigPath!));
+        Assert.Equal(new WanLoraConfig(turboLora.Weights.FileName, 4, null, 1f), WanLoraConfig.Load(turbo.ConfigPath!));
 
         LoraPlan a14b = LoraSelection.Plan(choices, LoraCatalog.WanI2vA14b, store, editing: false, out error)!;
         Assert.Null(error);
@@ -581,7 +581,7 @@ public sealed class LoraCatalogTests : IDisposable
             Assert.Equal(1f, half.Scale);
             Assert.Equal(LoraCliFlags.WanPluginType, LoraCliFlags.DeclaredPluginType(half));
             // The engine reads each half's expert and recipe from the config beside it.
-            Assert.Equal(new WanLoraConfig(lightning.Files[expert].FileName, 4, expert), WanLoraConfig.Load(half.ConfigPath!));
+            Assert.Equal(new WanLoraConfig(lightning.Files[expert].FileName, 4, expert, 1f), WanLoraConfig.Load(half.ConfigPath!));
         }
         Assert.NotEqual(a14b.Specs[0].ConfigPath, a14b.Specs[1].ConfigPath);
         // The form the engine is handed is one it takes as it is: absolute paths, nothing to expand.
