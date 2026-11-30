@@ -84,6 +84,7 @@ public sealed class ServingContractConformanceTests
         "inkling2: ExpertOffload@ggml_cuda",
         "inkling2: ExpertOffload@ggml_metal",
         "inkling2: ExpertOffload@ggml_vulkan",
+        "inkling2: ExpertOffload@mlx",
         "inkling2: HybridParallel@ggml_cuda",
         "inkling2: HybridParallel@ggml_vulkan",
         "inkling2: LayerSplit@ggml_cuda",

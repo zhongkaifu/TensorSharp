@@ -82,6 +82,17 @@ public sealed class Inkling2RuntimeTests : IDisposable
         => AssertMatchesReference(TestGates.PinnedGgmlBackend, looped,
             TestGates.PinnedGgmlBackend == BackendType.GgmlCpu ? 1e-4 : looped ? 0.3 : 1e-2);
 
+    /// <summary>
+    /// MLX (the tensor executor on MLX: the routers' top K on the device, MLX's own row sums and L2 norms, the softmax with
+    /// its zero sink), the reference run along the routes it picked. MLX's F32 products on an M5 truncate their operands to
+    /// TF32 toward zero (docs: the GPU GGML backends round theirs), which costs the plain stack more: relL2 up to 1.6e-2
+    /// against ggml_metal's 6.4e-3, the loop 0.14 against 0.055.
+    /// </summary>
+    [MlxTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MlxMatchesTheReferenceForward(bool looped) => AssertMatchesReference(BackendType.Mlx, looped, looped ? 0.3 : 3e-2);
+
     /// <summary>The route check of <see cref="AssertMatchesReference"/> fails on a routing bug: a device that reads exp_probs_b
     /// negated (the reference reads the file's own) scores and routes outside what rounding explains by more than 10x, from
     /// its first layer on (<see cref="SelectionScorePerturbation"/> measured RMS 8e-2..1.3e-1 at every layer run).</summary>

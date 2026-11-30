@@ -224,7 +224,8 @@
         "ggml_cpu",
         "ggml_cuda",
         "ggml_metal",
-        "ggml_vulkan"
+        "ggml_vulkan",
+        "mlx"
       ],
       "modalities": [
         "text"

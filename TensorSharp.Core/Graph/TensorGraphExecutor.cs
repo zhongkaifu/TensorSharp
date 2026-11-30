@@ -2369,21 +2369,7 @@ namespace TensorSharp.Graph
                 case GraphOp.Gelu: return V(Ops.GELU(null, In(T(0), run)));
                 case GraphOp.Pad: return V(PadNode(T(0), n, run));
                 case GraphOp.DepthwiseConv2d: return V(DepthwiseConv2dNode(T(0), T(1), n, run));
-                case GraphOp.L2Norm:
-                {
-                    // x / max(|x|, eps), as ggml_l2_norm computes it. An unweighted RMS norm with eps^2 / n gave
-                    // x / sqrt(|x|^2 + eps^2), the same only where eps is negligible: Inkling 2's clip runs it with eps = 22.6.
-                    Tensor x = Contig(T(0), run);
-                    long cols = x.Sizes[^1];
-                    using Tensor rows = x.View(x.ElementCount() / cols, cols);
-                    using Tensor squares = Ops.Mul(null, rows, rows);
-                    using Tensor norm = Ops.Sum(null, squares, 1);                                                  // [rows, 1]
-                    Ops.Pow(norm, norm, 0.5f);
-                    Ops.Clamp(norm, norm, Fp(0, 1e-6f), float.MaxValue);
-                    using Tensor spread = norm.Expand(rows.Sizes);
-                    using Tensor y = Ops.Div(null, rows, spread);
-                    return V(y.View(x.Sizes));
-                }
+                case GraphOp.L2Norm: return V(L2Norm(Contig(T(0), run), Fp(0, 1e-6f)));
                 case GraphOp.MulMat:
                 {
                     // ip [1] set: a row block of the weight read alone (GraphStep.MatMulRows), which need not be a shared product.
@@ -2622,6 +2608,24 @@ namespace TensorSharp.Graph
         /// <summary>ggml_sum_rows over a contiguous tensor: the sums of its innermost rows (executors with a kernel
         /// override it).</summary>
         protected virtual Tensor SumRows(Tensor x) => Ops.Sum(null, x, x.DimensionCount - 1);
+
+        /// <summary>
+        /// Each row of contiguous <paramref name="x"/> over max(|row|, eps), as ggml_l2_norm computes it. An unweighted RMS norm
+        /// with eps^2 / n gave x / sqrt(|x|^2 + eps^2), the same only where eps is negligible: Inkling 2's clip runs it with
+        /// eps = 22.6.
+        /// </summary>
+        protected virtual Tensor L2Norm(Tensor x, float eps)
+        {
+            long cols = x.Sizes[^1];
+            using Tensor rows = x.View(x.ElementCount() / cols, cols);
+            using Tensor squares = Ops.Mul(null, rows, rows);
+            using Tensor norm = Ops.Sum(null, squares, 1);                                                      // [rows, 1]
+            Ops.Pow(norm, norm, 0.5f);
+            Ops.Clamp(norm, norm, eps, float.MaxValue);
+            using Tensor spread = norm.Expand(rows.Sizes);
+            using Tensor y = Ops.Div(null, rows, spread);
+            return y.View(x.Sizes);
+        }
 
         /// <summary>
         /// <see cref="GraphOp.Conv2d"/> (ggml_conv_2d): <paramref name="kernel"/> ggml [KW, KH, IC, OC] (sizes [OC, IC, KH, KW], F32
@@ -2930,9 +2934,12 @@ namespace TensorSharp.Graph
         {
             if (experts.Weight is not IGraphExpertWeights set) throw new NotSupportedException("mul_mat_id over weights that are not stacked experts");
             long[] nb = Ne(b);
-            int[] selected = Ints(ids);
             long[] nid = Ids(ids);
             int k = (int)nid[0], rows = (int)nid[1];
+            // An executor that reads the routes on the device runs them there (nothing read back: the ids may be a device top-K).
+            if (ids.Ints == null && TryDeviceMatMulId(set, b, ids.Tensor, k, rows, run) is { } onDevice)
+                return onDevice;
+            int[] selected = Ints(ids);
             if (nb[2] != rows || (nb[1] != 1 && nb[1] != k)) throw new NotSupportedException("mul_mat_id input rows");
             Tensor bc = Contig(b, run);
             using Tensor b2 = bc.View(nb[1] * rows, nb[0]);
@@ -2961,6 +2968,13 @@ namespace TensorSharp.Graph
         }
 
         private static long[] Ids(Value v) => Ne(v.Tensor);
+
+        /// <summary>
+        /// A <see cref="GraphOp.MulMatId"/> with its routes read on the device: b [ne0, 1 or k, rows], ids [k, rows] (I32, the
+        /// routes' experts); returns [ne1, k, rows] (row r's route j: b's row r (column 0, or j) times expert ids[j, r]), or null
+        /// for the default, which reads the routes back, sorts them by expert and runs each expert's run of rows.
+        /// </summary>
+        protected virtual Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run) => null;
 
         /// <summary>
         /// The routed experts' products of a <see cref="GraphOp.MulMatId"/>: <paramref name="rows"/> [routes, Ne0] sorted by

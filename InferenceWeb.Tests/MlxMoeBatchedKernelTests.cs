@@ -212,4 +212,109 @@ public sealed class MlxMoeBatchedKernelTests
                 $"type {ggmlType} value {i}: fused {a[i]:R} vs silu(gate) * up {expected:R}");
         }
     }
+
+    private static readonly float[] Iq4NlValues = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+
+    /// <summary>Rows of <paramref name="inDim"/> random values as IQ4_NL blocks (a half scale and the nearest of the 16
+    /// codebook values for each of 32 values), with the values they decode to.</summary>
+    private static (byte[] Bytes, double[] Decoded) EncodeIq4Nl(int rows, int inDim, Random random)
+    {
+        int blocks = inDim / 32;
+        var bytes = new byte[(long)rows * blocks * 18];
+        var decoded = new double[(long)rows * inDim];
+        var x = new float[32];
+        for (int r = 0; r < rows; r++)
+            for (int b = 0; b < blocks; b++)
+            {
+                float amax = 0;
+                for (int j = 0; j < 32; j++) amax = Math.Max(amax, Math.Abs(x[j] = (float)(random.NextDouble() * 2 - 1)));
+                System.Half dh = (System.Half)(amax / 127f);
+                float d = (float)dh;
+                long at = ((long)r * blocks + b) * 18;
+                BitConverter.TryWriteBytes(bytes.AsSpan((int)at, 2), dh);
+                for (int j = 0; j < 32; j++)
+                {
+                    int best = 0;
+                    for (int q = 1; q < 16; q++)
+                        if (Math.Abs(x[j] - d * Iq4NlValues[q]) < Math.Abs(x[j] - d * Iq4NlValues[best])) best = q;
+                    int at2 = (int)at + 2 + (j & 15);
+                    bytes[at2] |= (byte)(j < 16 ? best : best << 4);
+                    decoded[(long)r * inDim + b * 32 + j] = (double)d * Iq4NlValues[best];
+                }
+            }
+        return (bytes, decoded);
+    }
+
+    /// <summary>
+    /// IQ4_NL experts (Inkling 2 Mini's routed experts): the batched kernel's row k is input row 0 (gate and up) or input
+    /// row k (down) times expert ids[k]'s decoded matrix, within F32 summation order, at a 2,304-wide input and at the down
+    /// projection's 1,152 (36 blocks a row, which the 256-value i-quant kernels do not take). And the plain product of a few
+    /// rows, and of a prompt's rows through the F16 dequantized GEMM.
+    /// </summary>
+    [MlxTheory]
+    [InlineData(false, 2304)]
+    [InlineData(true, 1152)]
+    public void Iq4NlBatchedExpertsAreTheirDecodedProducts(bool rowed, int inDim)
+    {
+        const int ggmlType = 20, experts = 5, outDim = 40;
+        int[] chosen = { 3, 1, 4, 3 };
+        int k = chosen.Length;
+        var random = new Random(inDim + (rowed ? 7 : 0));
+        (byte[] stack, double[] decoded) = EncodeIq4Nl(experts * outDim, inDim, random);
+        var x = new float[(rowed ? k : 1) * inDim];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(random.NextDouble() * 4 - 2);
+
+        using var allocator = new MlxAllocator();
+        using var blocks = new Blocks(allocator, stack);
+        Assert.True(MlxQuantizedOps.SupportsBatchedMoeMatmul(ggmlType));
+        using var input = new Tensor(allocator, DType.Float32, rowed ? k : 1, inDim);
+        input.SetElementsAsFloat(x);
+        using var ids = new Tensor(allocator, DType.Int32, k);
+        ids.SetElementsAsInt(chosen);
+        using var batched = new Tensor(allocator, DType.Float32, k, outDim);
+        Assert.True(MlxQuantizedOps.TryMoeMatmulBatched(batched, input, ids, blocks.At(0), blocks.Data, ggmlType, inDim, outDim, experts,
+            blocks.Bytes, sharedInput: !rowed));
+        float[] actual = batched.GetElementsAsFloat(k * outDim);
+        for (int j = 0; j < k; j++)
+            for (int c = 0; c < outDim; c++)
+            {
+                double want = 0, scale = 0;
+                for (int i = 0; i < inDim; i++)
+                {
+                    double term = decoded[((long)chosen[j] * outDim + c) * inDim + i] * x[(rowed ? j : 0) * inDim + i];
+                    want += term;
+                    scale += Math.Abs(term);
+                }
+                Assert.True(Math.Abs(actual[j * outDim + c] - want) <= 1e-5 * scale,
+                    $"rowed {rowed} in {inDim}: row {j} (expert {chosen[j]}) column {c}: {actual[j * outDim + c]:R} vs {want:R}");
+            }
+
+        // One expert's plain product: three rows on the per-value kernel, twelve through the F16 dequantized GEMM.
+        long expertBytes = stack.LongLength / experts;
+        IntPtr expert = blocks.At(2 * expertBytes);
+        foreach (int rows in new[] { 3, 12 })
+        {
+            var xs = new float[rows * inDim];
+            for (int i = 0; i < xs.Length; i++) xs[i] = (float)(random.NextDouble() * 4 - 2);
+            using var rowsIn = new Tensor(allocator, DType.Float32, rows, inDim);
+            rowsIn.SetElementsAsFloat(xs);
+            using var product = new Tensor(allocator, DType.Float32, rows, outDim);
+            Assert.True(MlxQuantizedOps.TryAddmmQuantizedToFloat32(product, rowsIn, expert, expert, ggmlType, inDim, outDim, expertBytes));
+            float[] got = product.GetElementsAsFloat(rows * outDim);
+            double tolerance = rows >= 8 ? 2e-3 : 1e-5;   // the GEMM takes F16 activations and weights
+            for (int r = 0; r < rows; r++)
+                for (int c = 0; c < outDim; c++)
+                {
+                    double want = 0, scale = 0;
+                    for (int i = 0; i < inDim; i++)
+                    {
+                        double term = decoded[((long)2 * outDim + c) * inDim + i] * xs[r * inDim + i];
+                        want += term;
+                        scale += Math.Abs(term);
+                    }
+                    Assert.True(Math.Abs(got[r * outDim + c] - want) <= tolerance * scale,
+                        $"{rows} rows in {inDim}: row {r} column {c}: {got[r * outDim + c]:R} vs {want:R}");
+                }
+        }
+    }
 }

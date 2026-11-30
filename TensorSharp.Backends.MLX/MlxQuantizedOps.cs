@@ -232,25 +232,13 @@ namespace TensorSharp.MLX
             EnsureWeight(allocator.DeviceId, cacheKey, hostData, ggmlType, ne0, ne1, rawBytes);
         }
 
-        // Returns true if a batched-MoE matmul kernel exists for this
-        // ggml type. Currently only IQ2_XXS — extend as more custom
-        // batched kernels are written.
-        //
-        // NOTE: An IQ4_NL batched-MoE kernel (`Iq4NlMoeMatmulBatched` /
-        // `Iq4NlMoeMatmulBatchedRowed` in MlxNative.cs) is written but
-        // currently SEGFAULTS Metal at runtime. The kernels assume a
-        // stacked weight layout of `[numExperts, outDim, blocksPerRow ×
-        // 18 bytes]` which matches what `_layerStackedUp[layer].Data`
-        // exposes for IQ2_XXS Qwen 3.5, but may not be how Nemotron-H
-        // stacks its `ffn_up_exps.weight` / `ffn_down_exps.weight` GGUF
-        // tensors. Left disabled here so the kernel code is preserved
-        // for future debugging — flip the IQ4_NL check on again once the
-        // stacked layout is verified and the kernel either passes the
-        // bounds check or is rewritten to match the actual GGUF layout.
+        // Whether a batched-MoE matmul kernel exists for this ggml type (the routes' products over the stack, the experts
+        // chosen on the device). IQ4_NL: Inkling 2 Mini's routed experts (MlxNative.Iq4NlMoeMatmulBatched, 32-value blocks, so a down projection
+        // 1,152 wide qualifies). The stack is a zero-copy wrap of the GGUF mapping, as its members' are, so it costs no memory.
         public static bool SupportsBatchedMoeMatmul(int ggmlType)
         {
-            // IQ2_XXS, and IQ2_S / IQ3_S: the down experts of the UD IQ2_XXS quants (MlxNative.IQuantMoeMatmulBatched).
-            return MlxNative.SupportsIQuantMoeMatmulBatched(ggmlType);
+            // IQ2_XXS, and IQ2_S / IQ3_S: the down experts of the UD IQ2_XXS quants (MlxNative.IQuantMoeMatmulBatched); IQ4_NL.
+            return MlxNative.SupportsIQuantMoeMatmulBatched(ggmlType) || ggmlType == (int)GgmlTensorType.IQ4_NL;
         }
 
         /// <summary>
