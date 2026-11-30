@@ -751,8 +751,16 @@ namespace
     // kCtlSplit-column split, x and m staged in 64-column chunks (zero past the rows), the weights read from global; writes
     // inkling_control_down_split's partials. inkling_control_blend_tc: a block 64 rows x 64 channels, g staged (zero past the
     // rows), the gain and forget weights from global, then the tanh blend.
+    // TF32 WMMA is an sm_80 feature. The release builds also target sm_75 (CUDA 13's oldest), whose device code has no TF32
+    // fragments: there the two kernels trap, and the host keeps such a device on the CUDA-core kernels (inkling_tf32_ok).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define TSG_INKLING_TF32_WMMA 0
+#else
+#define TSG_INKLING_TF32_WMMA 1
+#endif
     constexpr int kTcRows = 32, kTcChunk = 64;
 
+#if TSG_INKLING_TF32_WMMA
     // A loaded F32 fragment as its TF32 high part (in place) and the TF32 remainder (lo).
     template <typename Frag>
     __device__ __forceinline__ void tf32_split(Frag& hi, Frag& lo)
@@ -765,10 +773,14 @@ namespace
             lo.x[t] = nvcuda::wmma::__float_to_tf32(v - h);
         }
     }
+#endif
 
     __global__ void __launch_bounds__(128) inkling_control_down_tc(const float* __restrict__ x, const float* __restrict__ m,
         const float* __restrict__ down, float* __restrict__ part, int h, int rows)
     {
+#if !TSG_INKLING_TF32_WMMA
+        __trap();
+#else
         using namespace nvcuda;
         __shared__ __align__(32) float xs[kTcRows][kTcChunk + 8];
         __shared__ __align__(32) float ms[kTcRows][kTcChunk + 8];
@@ -843,6 +855,7 @@ namespace
             pr[kCtlRank + o] = outs[1][r][o];
             if (o < 2) pr[2 * kCtlRank + o] = sq[o][r];
         }
+#endif
     }
 
     constexpr int kTcBlendRows = 32, kTcBlendCh = 64;
@@ -851,6 +864,9 @@ namespace
         const float* __restrict__ gain, const float* __restrict__ forget, const float* __restrict__ g, float* __restrict__ y,
         int h, int rows)
     {
+#if !TSG_INKLING_TF32_WMMA
+        __trap();
+#else
         using namespace nvcuda;
         __shared__ __align__(32) float gs[kTcBlendRows][kCtlRank + 8];
         __shared__ __align__(32) float ga[kTcBlendRows][kTcBlendCh + 8];
@@ -905,6 +921,14 @@ namespace
             const float xv = x[row * h + c], mv = m[row * h + c];
             y[row * h + c] = __fadd_rn(__fsub_rn(xv, __fmul_rn(tanhf(fo[r][cl]), xv)), __fmul_rn(tanhf(ga[r][cl]), mv));
         }
+#endif
+    }
+
+    // Whether the device runs the TF32 kernels above (sm_80 and newer); their sm_75 code traps.
+    bool inkling_tf32_ok(int device)
+    {
+        const int cc = ggml_cuda_info().devices[device].cc;
+        return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
     }
 
     // ---- router: the top K of sigmoid(logits) + bias (a tie to the lower expert), in descending order
@@ -2487,7 +2511,7 @@ void tsg_inkling_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
                 const int splits = (h + kCtlSplit - 1) / kCtlSplit;
                 // TF32 tensor cores (TS_INKLING_CONTROL_TC=0: the CUDA-core kernels); their weight loads need 32-byte rows.
                 static const bool tc_off = []() { const char* e = std::getenv("TS_INKLING_CONTROL_TC"); return e != nullptr && e[0] == '0'; }();
-                const bool tc = !tc_off && h % kTcChunk == 0 && h % kTcBlendCh == 0 && (uintptr_t)down->data % 32 == 0
+                const bool tc = !tc_off && inkling_tf32_ok(context->device) && h % kTcChunk == 0 && h % kTcBlendCh == 0 && (uintptr_t)down->data % 32 == 0
                     && (uintptr_t)gain->data % 32 == 0 && (uintptr_t)forget->data % 32 == 0;
                 if (tc)
                     inkling_control_down_tc<<<dim3((rows + kTcRows - 1) / kTcRows, splits), 128, 0, stream>>>((const float *)x->data,

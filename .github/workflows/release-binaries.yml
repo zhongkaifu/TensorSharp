@@ -281,6 +281,14 @@ jobs:
             "$signing_dir/provisioning.mobileprovision" "$signing_dir/profile.plist"
 
       - uses: actions/setup-dotnet@v4
+        env:
+          # Install into a root of its own. The hosted images ship newer SDKs
+          # (11.0.100 since late November 2026) in the default root, and with no
+          # global.json the muxer picks the newest one: `dotnet workload install
+          # --version 10.0.303.1` then fails on an emscripten manifest conflict
+          # between the 11.0.100 and 10.0.100 bands, and the build would not use
+          # the pinned SDK anyway.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet-10.0.302
         with:
           # Pin the desktop SDK/workload/Xcode combination together.
           dotnet-version: "10.0.302"
@@ -322,6 +330,21 @@ jobs:
         env:
           CUDA_VERSION: "13.4.3"
         run: python eng/install-cuda-redist.py --version "$CUDA_VERSION" --dest "$RUNNER_TEMP/cuda-$CUDA_VERSION" --github-env
+
+      - name: Check the pinned .NET SDK
+        shell: bash
+        # After the MSVC environment and the CUDA toolkit have edited PATH, the
+        # `dotnet` every later step runs must still be the isolated 10.0.302 root
+        # and see no other SDK.
+        run: |
+          set -euo pipefail
+          command -v dotnet
+          sdks="$(dotnet --list-sdks | tr -d '\r')"
+          printf '%s\n' "$sdks"
+          if [ "$(printf '%s\n' "$sdks" | grep -c .)" -ne 1 ] || ! printf '%s\n' "$sdks" | grep -q '^10\.0\.302 '; then
+            echo "::error::Expected only the pinned .NET SDK 10.0.302; got: $(printf '%s' "$sdks" | tr '\n' ';')" >&2
+            exit 1
+          fi
 
       - name: Resolve version
         id: ver

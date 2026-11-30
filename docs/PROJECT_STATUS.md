@@ -1,6 +1,6 @@
 # TensorSharp project status
 
-This page describes the current source as of 2026-10-21. The latest local release tag is `v2026.10.11`, which includes knowledge collections and active-turn steering. LTX 2.5, EmbeddingGemma 2, Muse Spark and its native executor, community skill discovery/installation and the latest MiniMax-H3 precision/performance work were added after that tag; use a build containing those changes. Release packaging configuration alone does not prove an asset was published or tested.
+This page describes the current source as of 2026-10-21. The latest release tag is `v2026.11.29`, published to NuGet.org as version 2026.11.29. `v2026.10.11` was the first tag with knowledge collections and active-turn steering. LTX 2.5, EmbeddingGemma 2, Muse Spark and its native executor, community skill discovery/installation and the latest MiniMax-H3 precision/performance work were added after `v2026.10.11`; the 2026.11.29 packages contain them. Release packaging configuration alone does not prove an asset was published or tested.
 
 ## Current direction
 

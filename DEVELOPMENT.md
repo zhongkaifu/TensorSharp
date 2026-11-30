@@ -270,9 +270,10 @@ The macOS 27 SDK compiles Metal shaders as Metal 4.1 by default, and its address
 
 `eng/Dockerfile.gb10` builds this checkout's main solution and native GGML/CUDA
 code on a **native Linux ARM64 Docker builder**. It pins CUDA 13.4.3 components, .NET SDK
-10.0.401 and unmodified GGML revision `da8e2a54b919557b816b1c2beb432ccb766f7ce0`.
-This revision provides the CUDA MMQ precision configuration API used by
-TensorSharp's Q8 activation kernels; keep the fetched upstream checkout unchanged.
+10.0.401 and unmodified GGML revision `bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`
+(ggml v1.1.1, the release the other release builds fetch by default). This revision
+provides the CUDA MMQ precision configuration API used by TensorSharp's Q8 activation
+kernels and the `ggml_top_k_mask` op; keep the fetched upstream checkout unchanged.
 Precision kernels remain in TensorSharp-owned code; the build checks that the
 fetched ggml working tree is unchanged.
 The SDK and clean Ubuntu images are pinned by digest; NVIDIA's signed repository
@@ -602,9 +603,9 @@ TensorSharp/
 
 The repository is split along package boundaries so consumers can depend on only the layers they actually need.
 
-**Status verified 2026-09-25.** The publish set is **sixteen** packages — every row of the table below. `TensorSharp.Telemetry` is new and not on NuGet.org yet. `eng/verify-packages.ps1` is the authoritative list, and it gates the publish workflow, so adding a `ProjectReference` between two packable projects without updating that script fails the release.
+**Status verified 2026-11-30.** The publish set is **sixteen** packages — every row of the table below. `eng/verify-packages.ps1` is the authoritative list. It gates the publish workflow, and PR CI's *Managed package verification* job runs the same script, so adding a `ProjectReference` between two packable projects without updating that script fails the pull request rather than the release.
 
-What is on [NuGet.org](https://www.nuget.org/profiles/TensorSharp): all thirteen ids at **2026.9.1**, published 2026-09-17 from tag `v2026.09.01`. **3.4.0** (2026-09-12, tag `v3.4.0.0`) was the first version to include `TensorSharp.Runtime.Logging`, `TensorSharp.AgentHost`, `TensorSharp.Chat`, `TensorSharp.Server.Host`, and `TensorSharp.Distributed`. The older **3.1.2** (2026-07-21) covers only eight ids — `TensorSharp.Tensors`, `TensorSharp.Runtime`, `TensorSharp.Models`, `TensorSharp.Backends.GGML`, `TensorSharp.Backends.Cuda`, `TensorSharp.Backends.MLX`, `TensorSharp.Server`, and `TensorSharp.Cli` — and its `TensorSharp.Server` predates the logging and chat splits, so it does not match the layering described here. Each package version is a snapshot of its tag; source changes made after `v2026.09.01` reach NuGet.org only with the next version tag.
+What is on [NuGet.org](https://www.nuget.org/profiles/monkeyfu): all sixteen ids at **2026.11.29**, published from tag `v2026.11.29`. It is the first version of `TensorSharp.Studio` and `TensorSharp.Telemetry`. The version before it, **2026.10.11** (tag `v2026.10.11`), covers the other fourteen ids and is the first with `TensorSharp.Knowledge`; 2026.10.10, 2026.10.8, 2026.10.3, 2026.9.29 and 2026.9.1 cover the thirteen before that. Tag `v2026.10.23` has no packages: its publish run stopped at the verification step, because `TensorSharp.Chat` had gained a `TensorSharp.Studio` dependency the script did not list yet. **3.4.0** (2026-09-12, tag `v3.4.0.0`) was the first version to include `TensorSharp.Runtime.Logging`, `TensorSharp.AgentHost`, `TensorSharp.Chat`, `TensorSharp.Server.Host`, and `TensorSharp.Distributed`. The older **3.1.2** (2026-07-21) covers only eight ids — `TensorSharp.Tensors`, `TensorSharp.Runtime`, `TensorSharp.Models`, `TensorSharp.Backends.GGML`, `TensorSharp.Backends.Cuda`, `TensorSharp.Backends.MLX`, `TensorSharp.Server`, and `TensorSharp.Cli` — and its `TensorSharp.Server` predates the logging and chat splits, so it does not match the layering described here. Each package version is a snapshot of its tag; source changes made after `v2026.11.29` reach NuGet.org only with the next version tag.
 
 | Project | NuGet package | Public namespace | Responsibility |
 |---|---|---|---|

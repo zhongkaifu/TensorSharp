@@ -40,28 +40,58 @@
         float* y;                                   // [pairs][n]
     };
 
+    // cp.async is an sm_80 instruction. The release builds also target sm_75, where these helpers trap: the GEMM runs only
+    // where inkling_f4_probe finds the FP4 MMA (sm_120a / sm_121a).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define TSG_F4_CP_ASYNC 0
+#else
+#define TSG_F4_CP_ASYNC 1
+#endif
+
     __device__ __forceinline__ void f4_cp16(void* smem, const void* gmem, int bytes)
     {
+#if TSG_F4_CP_ASYNC
         const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(gmem), "r"(bytes));
+#else
+        __trap();
+#endif
     }
 
     __device__ __forceinline__ void f4_cp4(void* smem, const void* gmem, int bytes)
     {
+#if TSG_F4_CP_ASYNC
         const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
         asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(s), "l"(gmem), "r"(bytes));
+#else
+        __trap();
+#endif
     }
 
     __device__ __forceinline__ void f4_cp8(void* smem, const void* gmem, int bytes)
     {
+#if TSG_F4_CP_ASYNC
         const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
         asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" :: "r"(s), "l"(gmem), "r"(bytes));
+#else
+        __trap();
+#endif
     }
 
-    __device__ __forceinline__ void f4_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+    __device__ __forceinline__ void f4_commit()
+    {
+#if TSG_F4_CP_ASYNC
+        asm volatile("cp.async.commit_group;\n" ::);
+#endif
+    }
 
     template <int N>
-    __device__ __forceinline__ void f4_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+    __device__ __forceinline__ void f4_wait()
+    {
+#if TSG_F4_CP_ASYNC
+        asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+    }
 
     __device__ __forceinline__ void f4_ldsm_x4(uint32_t (&r)[4], const void* smem)
     {

@@ -257,8 +257,8 @@ macOS 27 SDK 默认按 Metal 4.1 编译 Metal shader，其地址空间规则会�
 
 ### GB10 / DGX Spark 构建容器（实验性）
 
-`eng/Dockerfile.gb10` 在**原生 Linux ARM64 Docker 构建机**上构建本 checkout 的主解决方案与原生 GGML/CUDA 代码。它固定了 CUDA 13.4.3 组件、.NET SDK 10.0.401 以及未经修改的 GGML 修订版 `da8e2a54b919557b816b1c2beb432ccb766f7ce0`。
-该修订版提供 TensorSharp Q8 激活 kernel 使用的 CUDA MMQ 精度配置 API；获取的上游工作树必须保持未修改。精度相关 kernel 仍位于 TensorSharp 自有代码中；构建会检查获取到的 ggml 工作树未被修改。SDK 与干净的 Ubuntu 镜像按 digest 固定；NVIDIA 签名软件源提供显式指定版本的编译器、运行时与 cuBLAS 包，从而避免把完整 CUDA devel 镜像的 profiler 与无用数学库拉到小型托管 runner 上。未使用的 cuBLAS 静态库在安装层中删除；动态链接的 CUDA 库及其许可声明保持不变。Ubuntu 构建依赖从 Ubuntu 软件源安装。这是构建/开发镜像，不是部署镜像；下文的 `runtime` 与 `artifacts` target 负责生成并验证部署布局。
+`eng/Dockerfile.gb10` 在**原生 Linux ARM64 Docker 构建机**上构建本 checkout 的主解决方案与原生 GGML/CUDA 代码。它固定了 CUDA 13.4.3 组件、.NET SDK 10.0.401 以及未经修改的 GGML 修订版 `bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`（ggml v1.1.1，即其他发布构建默认获取的版本）。
+该修订版提供 TensorSharp Q8 激活 kernel 使用的 CUDA MMQ 精度配置 API 以及 `ggml_top_k_mask` 算子；获取的上游工作树必须保持未修改。精度相关 kernel 仍位于 TensorSharp 自有代码中；构建会检查获取到的 ggml 工作树未被修改。SDK 与干净的 Ubuntu 镜像按 digest 固定；NVIDIA 签名软件源提供显式指定版本的编译器、运行时与 cuBLAS 包，从而避免把完整 CUDA devel 镜像的 profiler 与无用数学库拉到小型托管 runner 上。未使用的 cuBLAS 静态库在安装层中删除；动态链接的 CUDA 库及其许可声明保持不变。Ubuntu 构建依赖从 Ubuntu 软件源安装。这是构建/开发镜像，不是部署镜像；下文的 `runtime` 与 `artifacts` target 负责生成并验证部署布局。
 
 在仓库根目录、可用的 ARM64 构建机上运行：
 
@@ -477,9 +477,9 @@ TensorSharp/
 
 仓库按包边界拆成独立层，使用者可以只引用真正需要的部分。
 
-**状态核验于 2026-09-25。** 发布集合共 **16** 个包，即下表的每一行。`TensorSharp.Telemetry` 是新增的包，尚未发布到 NuGet.org。`eng/verify-packages.ps1` 是这份清单的权威来源，并且它是发布流水线的门禁：在两个可打包项目之间新增 `ProjectReference` 而不同步更新该脚本，会直接让发布失败。
+**状态核验于 2026-11-30。** 发布集合共 **16** 个包，即下表的每一行。`eng/verify-packages.ps1` 是这份清单的权威来源。它是发布流水线的门禁，PR CI 的 *Managed package verification* 任务也运行同一脚本：在两个可打包项目之间新增 `ProjectReference` 而不同步更新该脚本，会让 PR 失败，而不是等到发布时才失败。
 
-[NuGet.org](https://www.nuget.org/profiles/TensorSharp) 上的现状：13 个包 ID 均已发布 **2026.9.1**，于 2026-09-17 由标签 `v2026.09.01` 发布。**3.4.0**（2026-09-12，标签 `v3.4.0.0`）是首个包含 `TensorSharp.Runtime.Logging`、`TensorSharp.AgentHost`、`TensorSharp.Chat`、`TensorSharp.Server.Host` 与 `TensorSharp.Distributed` 的版本。更早的 **3.1.2**（2026-07-21）只有 8 个包 ID——`TensorSharp.Tensors`、`TensorSharp.Runtime`、`TensorSharp.Models`、`TensorSharp.Backends.GGML`、`TensorSharp.Backends.Cuda`、`TensorSharp.Backends.MLX`、`TensorSharp.Server` 与 `TensorSharp.Cli`——且其中的 `TensorSharp.Server` 早于日志层与聊天层拆分，与这里描述的分层并不一致。每个包版本都是其标签时的快照；`v2026.09.01` 之后的源码改动要等下一个版本标签才会发布到 NuGet.org。
+[NuGet.org](https://www.nuget.org/profiles/monkeyfu) 上的现状：16 个包 ID 均已发布 **2026.11.29**，由标签 `v2026.11.29` 发布，这是 `TensorSharp.Studio` 与 `TensorSharp.Telemetry` 的首个版本。上一个版本 **2026.10.11**（标签 `v2026.10.11`）覆盖其余 14 个包 ID，也是首个包含 `TensorSharp.Knowledge` 的版本；更早的 2026.10.10、2026.10.8、2026.10.3、2026.9.29 与 2026.9.1 覆盖此前的 13 个包 ID。标签 `v2026.10.23` 没有发布包：其发布运行在验证步骤停止，因为 `TensorSharp.Chat` 新增了对 `TensorSharp.Studio` 的依赖，而脚本当时尚未列出。**3.4.0**（2026-09-12，标签 `v3.4.0.0`）是首个包含 `TensorSharp.Runtime.Logging`、`TensorSharp.AgentHost`、`TensorSharp.Chat`、`TensorSharp.Server.Host` 与 `TensorSharp.Distributed` 的版本。更早的 **3.1.2**（2026-07-21）只有 8 个包 ID——`TensorSharp.Tensors`、`TensorSharp.Runtime`、`TensorSharp.Models`、`TensorSharp.Backends.GGML`、`TensorSharp.Backends.Cuda`、`TensorSharp.Backends.MLX`、`TensorSharp.Server` 与 `TensorSharp.Cli`——且其中的 `TensorSharp.Server` 早于日志层与聊天层拆分，与这里描述的分层并不一致。每个包版本都是其标签时的快照；`v2026.11.29` 之后的源码改动要等下一个版本标签才会发布到 NuGet.org。
 
 | 项目 | NuGet 包 | 对外 namespace | 职责 |
 |---|---|---|---|
