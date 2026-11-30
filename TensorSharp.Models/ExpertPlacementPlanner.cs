@@ -46,7 +46,7 @@ namespace TensorSharp.Models
         {
             try
             {
-                return new FileInfo(path).Length + DFlashRingAllowanceBytes;
+                return ModelFileLength.Of(path) + DFlashRingAllowanceBytes;
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
             {

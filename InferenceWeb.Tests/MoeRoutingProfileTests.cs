@@ -11,6 +11,7 @@ using System;
 using System.IO;
 using System.Linq;
 using TensorSharp.Models;
+using TensorSharp.Runtime;
 using Xunit;
 
 namespace InferenceWeb.Tests;
@@ -164,4 +165,41 @@ public sealed class MoeRoutingProfileTests : IDisposable
     [InlineData(null, ModelBase.DefaultWindowShare)]
     public void WindowShare_ParsesAFraction(string value, double expected)
         => Assert.Equal(expected, ModelBase.WindowShare(value));
+
+    /// <summary>
+    /// Models are often reached through symbolic links: a Hugging Face snapshot links its blobs,
+    /// TensorAgent's cache links a verified companion. On macOS and Linux FileInfo.Length is the
+    /// link's own size, so a Qwen 3.8 Flash Next load through links keyed its profile by 262 bytes
+    /// and never found the one recorded for the same 66 GB of files (window-only expert slots).
+    /// </summary>
+    [Fact]
+    public void IdentityFor_ALinkedModel_IsTheFilesIdentity()
+    {
+        if (OperatingSystem.IsWindows())
+            return;   // creating a link needs developer mode there
+        string real = Path.Combine(_dir, "real"), linked = Path.Combine(_dir, "linked"), chained = Path.Combine(_dir, "chained");
+        Directory.CreateDirectory(real);
+        Directory.CreateDirectory(linked);
+        Directory.CreateDirectory(chained);
+        string a = Path.Combine(real, "m-00001-of-00002.gguf"), b = Path.Combine(real, "m-00002-of-00002.gguf");
+        File.WriteAllBytes(a, new byte[5000]);
+        File.WriteAllBytes(b, new byte[7000]);
+        string la = Path.Combine(linked, "m-00001-of-00002.gguf"), lb = Path.Combine(linked, "m-00002-of-00002.gguf");
+        File.CreateSymbolicLink(la, a);
+        File.CreateSymbolicLink(lb, Path.Combine("..", "real", "m-00002-of-00002.gguf"));   // relative, as a snapshot's are
+        string ca = Path.Combine(chained, "m-00001-of-00002.gguf");
+        File.CreateSymbolicLink(ca, la);                                                    // a link to a link
+
+        string expected = MoeRoutingProfile.IdentityFor(new[] { a, b }, "qwen4exp", 48, 512);
+        Assert.Contains("|12000|", expected);
+        Assert.Equal(expected, MoeRoutingProfile.IdentityFor(new[] { la, lb }, "qwen4exp", 48, 512));
+        Assert.Equal(expected, MoeRoutingProfile.IdentityFor(new[] { ca, lb }, "qwen4exp", 48, 512));
+        Assert.Equal(7000, ModelFileLength.Of(lb));
+        Assert.Equal(5000, ModelFileLength.Of(ca));
+
+        // A dangling link has no size, like a missing file: no identity, so nothing is recorded under a wrong one.
+        File.Delete(b);
+        Assert.Throws<FileNotFoundException>(() => ModelFileLength.Of(lb));
+        Assert.Null(MoeRoutingProfile.IdentityFor(new[] { la, lb }, "qwen4exp", 48, 512));
+    }
 }

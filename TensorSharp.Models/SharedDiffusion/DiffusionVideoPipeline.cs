@@ -504,7 +504,7 @@ namespace TensorSharp.Models.SharedDiffusion
 
         private static long DenoiserBytesEstimate(string file)
         {
-            try { return string.IsNullOrEmpty(file) ? 0 : new System.IO.FileInfo(file).Length; }
+            try { return string.IsNullOrEmpty(file) ? 0 : ModelFileLength.Of(file); }
             catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException) { return 0; }
         }
 

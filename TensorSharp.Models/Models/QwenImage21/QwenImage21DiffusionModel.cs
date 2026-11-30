@@ -198,7 +198,7 @@ namespace TensorSharp.Models.QwenImage21
         private static long FileLength(string path)
         {
             if (string.IsNullOrEmpty(path)) return 0;
-            try { return new FileInfo(path).Length; }
+            try { return ModelFileLength.Of(path); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return 0; }
         }
 
@@ -213,7 +213,14 @@ namespace TensorSharp.Models.QwenImage21
                 return Path.GetFullPath(explicitPath);
             }
             return Directory.EnumerateFiles(dir).Where(f => match(Path.GetFileName(f).ToLowerInvariant()))
-                .OrderByDescending(f => new FileInfo(f).Length).ThenBy(f => f, StringComparer.Ordinal).FirstOrDefault();
+                .OrderByDescending(CompanionLength).ThenBy(f => f, StringComparer.Ordinal).FirstOrDefault();
+        }
+
+        /// <summary>A candidate's size through any link; -1 for one that cannot be read (a dangling link), so it ranks last.</summary>
+        private static long CompanionLength(string path)
+        {
+            try { return ModelFileLength.Of(path); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { return -1; }
         }
 
         /// <summary>The load's snapshot (<see cref="ModelBase.DiffusionOptions"/>).</summary>

@@ -225,7 +225,7 @@ internal sealed class Ltx25VideoCodec : IResidentComponent
 
     private static long Size(string path)
     {
-        try { return new FileInfo(path).Length; }
+        try { return TensorSharp.Runtime.ModelFileLength.Of(path); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return 0; }
     }
 
@@ -299,7 +299,7 @@ internal sealed class Ltx25AudioCodec : IResidentComponent
     {
         get
         {
-            try { return 2 * new FileInfo(_path).Length; }
+            try { return 2 * TensorSharp.Runtime.ModelFileLength.Of(_path); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return 0; }
         }
     }
