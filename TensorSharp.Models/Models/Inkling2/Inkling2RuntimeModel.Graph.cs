@@ -26,6 +26,10 @@ namespace TensorSharp.Models
 
         protected override bool RecurrentMixerLowers => true;
 
+        /// <summary>ggml-metal reorders a decode step for concurrency: 666 of its 5,490 kernels ran beside a neighbour, llama.cpp's
+        /// graph 1,546 of 5,561; reordered 1,507, and decode went 32.1 -> 34.0 tok/s (IQ4_NL, M5 Pro, 512-token context).</summary>
+        protected override bool GraphConcurrencyReorder => true;
+
         protected override int StreamWidth => _streamSlots * Config.HiddenSize;
 
         private const float MixEps = 1e-6f;
@@ -784,12 +788,15 @@ namespace TensorSharp.Models
             if (_fusedTable >= 0)
                 return FusedAttentionCore(step, layer, s, q, k, v, layout, scale, count, extent);
             int qc = step.Cont(q);                                                                                    // [d, count, heads]
-            // The values' product reduces over the keys, so it reads the window transposed [keys, dv, kvHeads]. Block-quantized
-            // rows do not transpose and widen first. An F16 or F32 window transposes as it is where the step is decode-wide
-            // (the product is a matrix-vector one, accumulated in F32 either way): widening first and transposing the F32
-            // copy moved 14 bytes a value, 48 times a token, over a window that grows with the context (Metal M5 Pro, Inkling
-            // 2 Mini IQ4_NL at a 4K context: decode 15.6 tok/s, llama.cpp 34.6). Prompt chunks keep the F32 operands.
-            int vT = count <= DecodeWideRows && KvCacheGraphType is GraphFormat.F16 or GraphFormat.F32
+            // The values' product reduces over the keys, so it reads the window transposed [keys, dv, kvHeads], and the cache
+            // holds it the other way. On ggml-metal the transpose is a product with the identity [dv, dv, kvHeads]: exact (one
+            // term a value, the rest zeros), any cache type (a quantized row is read where it lies), contiguous reads. ggml's
+            // copy of a transposed view reads one element a row stride, and at a 4K context its copies cost decode 21.3 against
+            // 27.1 tok/s (IQ4_NL, M5 Pro; widening to F32 first, 15.7). Elsewhere an F16 or F32 window of a decode-wide step
+            // transposes as it is; block-quantized rows and prompt chunks widen to F32 first.
+            int vT = _backend == BackendType.GgmlMetal
+                ? step.Op(GraphOp.MulMat, v, ValueIdentity(step))                                                    // [keys, dv, kvHeads] F32
+                : count <= DecodeWideRows && KvCacheGraphType is GraphFormat.F16 or GraphFormat.F32
                 ? step.Cont(step.Transpose(v))
                 : step.Cont(step.Transpose(step.Op(GraphOp.Cast, stackalloc[] { v }, stackalloc long[] { GraphFormat.F32 })));
             int plain = step.Op(GraphOp.Cast, stackalloc[] { mask }, stackalloc long[] { GraphFormat.F32 });       // [keys, count]
@@ -834,6 +841,25 @@ namespace TensorSharp.Models
             int placeholder = step.Op(GraphOp.Scale, stackalloc[] { step.Cont(step.Permute(qc, 0, 2, 1, 3)) }, default, stackalloc[] { 0f });
             step.EndFused(stackalloc[] { placeholder });
             return placeholder;                                                                                       // [dv, heads, count]
+        }
+
+        private Tensor _valueIdentity;
+
+        /// <summary>The identity [dv, dv, kvHeads] (F32, built once) the values' window is multiplied by to transpose it.</summary>
+        private int ValueIdentity(GraphStep step)
+        {
+            int dv = _headDim, kv = Config.NumKVHeads;
+            if (_valueIdentity == null)
+            {
+                var id = new float[(long)kv * dv * dv];
+                for (int h = 0; h < kv; h++)
+                    for (int i = 0; i < dv; i++) id[((long)h * dv + i) * dv + i] = 1f;
+                var t = new Tensor(Mesh.Allocator(0, 0), DType.Float32, kv, dv, dv);
+                t.SetElementsAsFloat(id);
+                HostWritten(t);
+                _valueIdentity = t;
+            }
+            return step.TensorWeight(_valueIdentity, dv, dv, kv);
         }
 
         private GraphStep _sinkStep;
@@ -914,9 +940,13 @@ namespace TensorSharp.Models
             EmitDeviceRoutes(step, layer, selected, selection, k, experts);                                          // tests
             int picked = step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, experts, rows), selected), k, rows);
             int sum = step.Op(GraphOp.ScaleBias, stackalloc[] { step.Op(GraphOp.SumRows, picked) }, default, stackalloc[] { 1f, 1e-20f });
-            int weights = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Div, picked, sum) }, default, stackalloc[] { _expertScale });
-            weights = step.Reshape(weights, 1, k, rows);
+            int weights = step.Reshape(step.Op(GraphOp.Div, picked, sum), 1, k, rows);
+            weights = step.Op(GraphOp.Scale, stackalloc[] { weights }, default, stackalloc[] { _expertScale });
             if (fusedRoute) step.EndFused(stackalloc[] { selected, weights });
+            // The router's chain in llama.cpp's order (sigmoid, reshape, bias add, argsort, view, gather, reshape, sum, the
+            // epsilon, divide, reshape, scale), placed before the expert products reach its ids: ggml-metal then runs it as
+            // one kernel (its top-k MoE fusion, which matches the graph's node sequence exactly), where it was eight.
+            step.Effect(weights);
 
             int input = step.Reshape(x, h, 1, rows);
             int gateUp = ExpertProduct(step, LayerName(layer, "ffn_gate_up_exps.weight"), input, selected);          // [2 ff, K, rows]
@@ -930,8 +960,14 @@ namespace TensorSharp.Models
             else
                 step.BeginFused(GraphFusion.InklingSitu, stackalloc[] { gateUp }, default, stackalloc[] { _situBeta, _situLinearBeta });
             if (upScale >= 0) gateUp = step.Op(GraphOp.Mul, gateUp, upScale);
-            int g = step.Cont(step.View3(gateUp, ff, k, rows, 2L * ff * f, 2L * ff * k * f, 0));
-            int u = step.Cont(step.View3(gateUp, ff, k, rows, 2L * ff * f, 2L * ff * k * f, ff * f));
+            // The gate and up halves where they lie, on a backend whose unary ops read strided rows.
+            int g = step.View3(gateUp, ff, k, rows, 2L * ff * f, 2L * ff * k * f, 0);
+            int u = step.View3(gateUp, ff, k, rows, 2L * ff * f, 2L * ff * k * f, ff * f);
+            if (!step.StridedInputs)
+            {
+                g = step.Cont(g);
+                u = step.Cont(u);
+            }
             int act = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Tanh, step.Op(GraphOp.Scale, stackalloc[] { g }, default, stackalloc[] { 1f / _situBeta })) },
                 default, stackalloc[] { _situBeta });
             act = step.Op(GraphOp.Mul, act, step.Op(GraphOp.Sigmoid, g));
@@ -944,12 +980,18 @@ namespace TensorSharp.Models
             step.BeginFused(GraphFusion.InklingExpertSum, stackalloc[] { down, weights });
             down = step.Op(GraphOp.Mul, down, weights);
             long rowBytes = h * f;
-            int output = -1;
+            // Every expert's view before the sum (llama.cpp's order): ggml-metal then runs the weighting and the sum as one
+            // kernel (its MoE-reduce fusion: the multiply, the views, the adds), where they were two.
+            Span<int> slices = stackalloc int[k];
             for (int j = 0; j < k; j++)
             {
-                int slice = step.View2(down, h, rows, rowBytes * k, j * rowBytes);
-                output = output < 0 ? slice : step.Op(GraphOp.Add, output, slice);
+                slices[j] = step.View2(down, h, rows, rowBytes * k, j * rowBytes);
+                step.Effect(slices[j]);
             }
+            int output = slices[0];
+            for (int j = 1; j < k; j++)
+                output = step.Op(GraphOp.Add, output, slices[j]);
+            step.Effect(output);   // the adds right after the views: no other node between them
             output = step.Cont(output);
             step.EndFused(stackalloc[] { output });
             return output;
