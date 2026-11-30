@@ -477,9 +477,9 @@ TensorSharp/
 
 仓库按包边界拆成独立层，使用者可以只引用真正需要的部分。
 
-**状态核验于 2026-09-25。** 发布集合共 **16** 个包，即下表的每一行。`TensorSharp.Telemetry` 是新增的包，尚未发布到 NuGet.org。`eng/verify-packages.ps1` 是这份清单的权威来源，并且它是发布流水线的门禁：在两个可打包项目之间新增 `ProjectReference` 而不同步更新该脚本，会直接让发布失败。
+**状态核验于 2026-11-30。** 发布集合共 **16** 个包，即下表的每一行。`eng/verify-packages.ps1` 是这份清单的权威来源。它是发布流水线的门禁，PR CI 的 *Managed package verification* 任务也运行同一脚本：在两个可打包项目之间新增 `ProjectReference` 而不同步更新该脚本，会让 PR 失败，而不是等到发布时才失败。
 
-[NuGet.org](https://www.nuget.org/profiles/TensorSharp) 上的现状：13 个包 ID 均已发布 **2026.9.1**，于 2026-09-17 由标签 `v2026.09.01` 发布。**3.4.0**（2026-09-12，标签 `v3.4.0.0`）是首个包含 `TensorSharp.Runtime.Logging`、`TensorSharp.AgentHost`、`TensorSharp.Chat`、`TensorSharp.Server.Host` 与 `TensorSharp.Distributed` 的版本。更早的 **3.1.2**（2026-07-21）只有 8 个包 ID——`TensorSharp.Tensors`、`TensorSharp.Runtime`、`TensorSharp.Models`、`TensorSharp.Backends.GGML`、`TensorSharp.Backends.Cuda`、`TensorSharp.Backends.MLX`、`TensorSharp.Server` 与 `TensorSharp.Cli`——且其中的 `TensorSharp.Server` 早于日志层与聊天层拆分，与这里描述的分层并不一致。每个包版本都是其标签时的快照；`v2026.09.01` 之后的源码改动要等下一个版本标签才会发布到 NuGet.org。
+[NuGet.org](https://www.nuget.org/profiles/monkeyfu) 上的现状：16 个包 ID 均已发布 **2026.11.29**，由标签 `v2026.11.29` 发布，这是 `TensorSharp.Studio` 与 `TensorSharp.Telemetry` 的首个版本。上一个版本 **2026.10.11**（标签 `v2026.10.11`）覆盖其余 14 个包 ID，也是首个包含 `TensorSharp.Knowledge` 的版本；更早的 2026.10.10、2026.10.8、2026.10.3、2026.9.29 与 2026.9.1 覆盖此前的 13 个包 ID。标签 `v2026.10.23` 没有发布包：其发布运行在验证步骤停止，因为 `TensorSharp.Chat` 新增了对 `TensorSharp.Studio` 的依赖，而脚本当时尚未列出。**3.4.0**（2026-09-12，标签 `v3.4.0.0`）是首个包含 `TensorSharp.Runtime.Logging`、`TensorSharp.AgentHost`、`TensorSharp.Chat`、`TensorSharp.Server.Host` 与 `TensorSharp.Distributed` 的版本。更早的 **3.1.2**（2026-07-21）只有 8 个包 ID——`TensorSharp.Tensors`、`TensorSharp.Runtime`、`TensorSharp.Models`、`TensorSharp.Backends.GGML`、`TensorSharp.Backends.Cuda`、`TensorSharp.Backends.MLX`、`TensorSharp.Server` 与 `TensorSharp.Cli`——且其中的 `TensorSharp.Server` 早于日志层与聊天层拆分，与这里描述的分层并不一致。每个包版本都是其标签时的快照；`v2026.11.29` 之后的源码改动要等下一个版本标签才会发布到 NuGet.org。
 
 | 项目 | NuGet 包 | 对外 namespace | 职责 |
 |---|---|---|---|
