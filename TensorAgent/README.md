@@ -9,7 +9,8 @@ document work, **Qwen-Image 2.1 image generation and editing**, and **MiniMax-H3
 and LTX 2.5 video generation with audio**. Choose a model for the task and use the same composer, saved chats
 and artifact links. Image edits support painted selections, protected pixels,
 original/result comparison and fourteen optional LoRA plug-ins; MiniMax-H3 clips take two
-optional Turbo plug-ins. The interface is available in [eight languages](#languages).
+optional Turbo plug-ins, and Wan 2.2's base TI2V 5B and I2V A14B checkpoints a 4-step speed
+plug-in each. The interface is available in [eight languages](#languages).
 
 **Personal knowledge:** open **Menu → Knowledge** to upload documents, datasets,
 media or nested folders, and import saved chats with available attachments and produced
@@ -470,12 +471,12 @@ HEIC/HEIF photos use a full-resolution PNG for editing and comparison while thei
 small preview remains in the attachment list. Reattach older HEIC/HEIF uploads if
 the editor asks for a full-resolution source.
 
-**LoRA plug-ins.** With a compatible Qwen-Image 2.1 model (or MiniMax-H3, see below) loaded, the **LoRA plug-ins**
+**LoRA plug-ins.** With a compatible Qwen-Image 2.1 model (or MiniMax-H3 or Wan 2.2, see below) loaded, the **LoRA plug-ins**
 button above the message box opens its compatible adapters in one tap. The model details
 sheet keeps the same shortcut; both hide when the loaded model has no supported LoRAs.
 The existing side menu is unchanged. Search filters the list locally, and the composer
-shows the selected adapters. The catalog contains fourteen Qwen-Image LoRAs, two MiniMax-H3 Turbo plug-ins and MiniMax-H3-Image's pDMD 2-step (linoyts; pictures and edits in 2 steps at about 1 MP, the area a turn then asks for; the engine's other MiniMax-H3-Image configs, akhaliq's ComfyUI conversion and a style adapter, are for the CLI and server only, decision D7). Each is pinned to a commit and a SHA-256 in `LoraCatalog` and downloaded on its
-own, 80-680 MB (1.38 GB for MiniMax-H3's), into `Library/Caches/TensorAgent/loras/<id>/`. A switch turns one on, a
+shows the selected adapters. The catalog contains fourteen Qwen-Image LoRAs, two MiniMax-H3 Turbo plug-ins, MiniMax-H3-Image's pDMD 2-step (linoyts; pictures and edits in 2 steps at about 1 MP, the area a turn then asks for; the engine's other MiniMax-H3-Image configs, akhaliq's ComfyUI conversion and a style adapter, are for the CLI and server only, decision D7) and Wan 2.2's Turbo 4-Step and Lightning 4-Step. Each is pinned to a commit and a SHA-256 in `LoraCatalog` and downloaded on its
+own, 80-680 MB (1.38 GB for MiniMax-H3's, 332 MB for Wan's Turbo and 2.45 GB for its Lightning pair), into `Library/Caches/TensorAgent/loras/<id>/`. A switch turns one on, a
 slider sets the strength of a style or an edit (10-150%), and Remove deletes the files and
 turns it off. Speed plug-ins (Viggle Turbo, 6 steps; Pruna 8-Step; Pruna 5-Step; Fun-Acc
 4-Step) replace the model's 40 steps with their own schedule, so only one can be on and
@@ -591,6 +592,25 @@ LightX2V Turbo 8-Step… step 3 of 8"). One can be on at a time, beside any Qwen
 plug-in. They were trained at 768p; a photo turn stays on the compact canvas above. The
 4-step plug-in's schedule is inferred (the publisher states none for that version) until it
 is validated. No app timings with them are recorded yet.
+
+**Wan 2.2 speed plug-ins.** The LoRA sheet offers the base **Wan 2.2 TI2V 5B** entry
+**Turbo 4-Step** (Kijai's rank-64 extraction of the TI2V 5B Turbo distillation,
+`Kijai/WanVideo_comfy`, 332 MB; its publisher states no license) and the base **Wan 2.2 I2V
+A14B** entry **Lightning 4-Step** (`lightx2v/Wan2.2-Lightning`, Seko-V1, Apache-2.0).
+Lightning is a pair, one adapter for each of the model's two experts: one switch downloads
+both files (1.23 GB each) and applies both, each with the engine config that names its
+expert (`config/lora/wan-2.2-i2v-a14b-lightning-high.json` and `-low.json`). Either makes a
+clip in 4 steps with guidance off, instead of 50 (TI2V 5B) or 40 (A14B) steps with CFG: the
+recipe in the engine's own config. Chat sends Wan no steps or CFG, so that recipe applies.
+Studio follows the same choice; it defaults its steps and guidance to the recipe and still
+lets a request change them, as for a distilled checkpoint. The plug-ins run unmerged and cost
+6-13% a step on an A40 against the same checkpoint without them
+([the Wan card](../docs/models/wan.md#lora-plug-ins)). The catalog's merged **TI2V 5B Turbo**
+and **I2V A14B LightX2V** entries need no plug-in and are faster, so the sheet offers them
+none. A choice made for another Wan entry sits out the clip and says why ("Turbo 4-Step sits
+out: Wan 2.2 TI2V 5B Turbo is step-distilled already"; "Lightning 4-Step sits out: made for
+Wan 2.2 I2V A14B"). Turbo and Lightning never share a model, so both can be on, each applying
+to its own model's clips.
 
 **LTX 2.5.** The experimental **LTX 2.5 Distilled** entry uses the same composer,
 saved chat and inline video/audio result. Its default preview is 17 frames at 24 fps,

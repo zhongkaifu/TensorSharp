@@ -245,6 +245,11 @@ TensorSharp.Cli --model models/HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf -
   `--cfg` 仍可覆盖。`--lora-scale` 设置强度。
 - **叠加。** 重复 `--lora` 即可。作用在同一投影上的多个插件会合成一个更新，各自的
   rank 堆叠在一起。
+- **Studio 与 TensorAgent 应用。** Studio（服务器与应用中的）把片段的默认步数和引导设为
+  步数蒸馏插件的配方，与蒸馏检查点相同；请求自带的值仍然优先。TensorAgent 应用把上面
+  两个插件作为 Turbo 4-Step（用于基础 TI2V 5B 条目）和 Lightning 4-Step（用于基础 I2V
+  A14B 条目，两半由一个开关控制）提供，见
+  [TensorAgent README](../../TensorAgent/README.md#what-it-does)（“Wan 2.2 speed plug-ins”）。
 
 上面合并好的 GGUF 是全 rank 的同一蒸馏，不需要 LoRA 的额外乘法，所以在有现成合并
 版本时每步更快：在 A40 上，不合并的 rank-64 乘法每步多 6–13%（见[验证](#运行时迁移的验证)）。

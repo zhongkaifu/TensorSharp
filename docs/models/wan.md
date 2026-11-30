@@ -266,6 +266,12 @@ TensorSharp.Cli --model models/HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf -
   `--cfg` still override. `--lora-scale` sets the strength.
 - **Stacking.** Repeat `--lora`. Plug-ins on the same projection become one update
   with their ranks stacked.
+- **In Studio and the TensorAgent app.** Studio (the server's and the app's) defaults a
+  clip's steps and guidance to a step-distillation plug-in's recipe, as it does for a
+  distilled checkpoint; a request's own values still win. The TensorAgent app offers the
+  two plug-ins above as Turbo 4-Step (on its base TI2V 5B entry) and Lightning 4-Step (on
+  its base I2V A14B entry, both halves under one switch); see the
+  [TensorAgent README](../../TensorAgent/README.md#what-it-does) ("Wan 2.2 speed plug-ins").
 
 The merged GGUFs above are the same distillations at full rank. They run without
 the LoRA's extra products, so they are faster per step when one exists: the

@@ -609,6 +609,8 @@ The keys are `type`, `name`, `variables`, `weights` (`path`, `urls`, `sha256`), 
 `sampling` (`steps`) and, for A14B, `expert` (`high` or `low`). A bare `.safetensors`
 works too: it adapts the expert its file or folder name says (`high_noise`,
 `low_noise`), or both experts. See [the Wan card](../docs/models/wan.md#lora-plug-ins).
+The TensorAgent app embeds these three files and offers them as two plug-ins, Turbo 4-Step
+and Lightning 4-Step (the pair under one switch), at the same pinned weights.
 
 ## Image generation (MiniMax-H3-Image)
 
