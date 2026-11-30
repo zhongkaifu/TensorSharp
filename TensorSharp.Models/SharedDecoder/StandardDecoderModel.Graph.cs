@@ -388,6 +388,22 @@ namespace TensorSharp.Models
         /// cache window (as decode does), so the graph replays; longer chunks attend to their fresh rows.</summary>
         internal const int SmallChunkRows = 16;
 
+        /// <summary>
+        /// Whether a step of <paramref name="counts"/> rows a sequence asks ggml for 8-bit activations on its NVFP4 products
+        /// whatever <c>--nvfp4-prompt-activations</c> says: on ggml_cuda, a step whose every sequence has at most
+        /// <see cref="SmallChunkRows"/> rows (decode rows, verify windows up to a block drafter's 16, a prompt's short last
+        /// chunk).
+        /// <para>
+        /// ggml-cuda quantizes a product of up to 8 rows to 8 bits (its matvec, MMVQ) and, on GPUs with FP4 tensor cores, one
+        /// of more rows to NVFP4 (its MMQ) unless asked otherwise. A decode or verify step crosses 8 rows when several
+        /// requests run together (two DFlash2 windows of 8 make 16) or a window is wider than 7 drafts, so the same request's
+        /// tokens were drawn from W4A8 logits alone and from W4A4 ones beside a neighbour. These rows are few, so the 8-bit
+        /// MMQ reads the weights as the 4-bit one does; the option keeps the prompt chunks' choice.
+        /// </para>
+        /// </summary>
+        internal static bool DecodeRowsTakeQ8Nvfp4Activations(BackendType backend, int[] counts)
+            => backend == BackendType.GgmlCuda && counts is { Length: > 0 } && Array.TrueForAll(counts, c => c <= SmallChunkRows);
+
         /// <summary>Drop replayable graphs: a bound cache or state was reallocated, freed, or
         /// rewritten on the host, so their device bindings may be stale.</summary>
         // ---------------------------------------------------------------- decode steps without a trace
@@ -3771,8 +3787,11 @@ namespace TensorSharp.Models
                 : base(record, model.FloatProductsForTests)
             {
                 // The model's --nvfp4-prompt-activations q8: every product of this step's NVFP4 weights quantizes its rows to
-                // 8 bits (the GGML executor asks ggml for it per product).
-                if (model.Q8Nvfp4ActivationsOnGgml) MarkQ8Nvfp4Activations();
+                // 8 bits (the GGML executor asks ggml for it per product). A step of decode rows and verify windows does on
+                // ggml_cuda whatever the option (DecodeRowsTakeQ8Nvfp4Activations).
+                if (model.Q8Nvfp4ActivationsOnGgml
+                    || (model.AppliesNvfp4PromptActivationsOnGgml && DecodeRowsTakeQ8Nvfp4Activations(model._backend, counts)))
+                    MarkQ8Nvfp4Activations();
                 // A family's opt-in to ggml-cuda's fusions' allocation dependencies (GgmlCudaBackendFusions).
                 if (model._backend == BackendType.GgmlCuda && model.GgmlCudaBackendFusions) MarkBackendFusions();
                 RecurrentSnapshots = snapshots;
