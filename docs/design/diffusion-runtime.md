@@ -1024,7 +1024,7 @@ through the references' own F16 rounding and latent normalization
 (`IReferencePolicy.SourceLatent`; the S2 pipeline had used the raw mean, which is not the
 space MiniMax-H3-Image's DiT works in), encoded once more at the sampling canvas when the
 reference copy differs. The decode is resized to the selection with the family's Pillow
-Lanczos before the composite. The mask-aware modulation was not built or measured.)
+Lanczos before the composite. The mask-aware modulation was not built or measured. 2026-11-30: a family may sample a selection's crop when it is too small for the whole picture (`IDiffusionFamily.SampledSelection`, default: as asked). MiniMax-H3-Image does so below 128 denoiser tokens of the whole picture's canvas: a 146x102 selection on a 1024x1024 picture, 14 tokens, came back unchanged for three seeds in four once a second reference was given (docs/models/minimax-h3-image.md, Masked edits).)
 
 ### 4.6 Multi-turn
 

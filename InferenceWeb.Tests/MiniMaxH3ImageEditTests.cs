@@ -451,7 +451,9 @@ public sealed class MiniMaxH3ImageEditTests(ITestOutputHelper output)
     {
         const int W = 1000, H = 750;
         var (source, png) = RandomRgba(W, H, 17);
-        RgbImage mask = RectangleMask(W, H, 300, 200, 640, 520);
+        // 524 x 450 source pixels with the ramp: 241 tokens of the whole picture's 1024 x 768 canvas, above
+        // MinWholePictureSelectionTokens, so the uncropped cases sample the whole picture.
+        RgbImage mask = RectangleMask(W, H, 200, 150, 700, 600);
         if (mode == "alpha")
         {
             var alpha = new float[W * H];
@@ -506,7 +508,8 @@ public sealed class MiniMaxH3ImageEditTests(ITestOutputHelper output)
     {
         const int W = 768, H = 768, Cells = W / 16;
         RgbImage source = Picture(W, H, 9);
-        RgbImage mask = RectangleMask(W, H, 256, 256, 513, 512, ramp: 0);  // x 512 is one pixel into the next cell column
+        // x 512 is one pixel into the next cell column; 385 x 384 pixels are 144 tokens, enough to sample the whole picture.
+        RgbImage mask = RectangleMask(W, H, 128, 128, 513, 512, ramp: 0);
         var inner = new MiniMaxH3ImageFamily(Grid);
         var canvas = new LatentShape(24, 1, Cells, Cells);          // the source's own 768x768, not the 4 MP floor
         var mean = new float[canvas.Count];
@@ -534,7 +537,7 @@ public sealed class MiniMaxH3ImageEditTests(ITestOutputHelper output)
             for (int x = 0; x < Cells; x++)
             {
                 // The 16x16 source pixels a latent cell covers; any selected one edits it.
-                bool edited = x * 16 + 16 > 256 && x * 16 < 513 && y * 16 + 16 > 256 && y * 16 < 512;
+                bool edited = x * 16 + 16 > 128 && x * 16 < 513 && y * 16 + 16 > 128 && y * 16 < 512;
                 for (int c = 0; c < 24; c++)
                 {
                     long at = ((long)c * Cells + y) * Cells + x;
@@ -613,6 +616,103 @@ public sealed class MiniMaxH3ImageEditTests(ITestOutputHelper output)
         Assert.Equal(new DiffusionCanvas((512, 512), (512, 512)), Canvas(small, Whole(small)));
         Assert.Contains("requires a first reference image", Assert.Throws<ArgumentException>(() => family.ResolveCanvas(
             new DiffusionRequest(), EditMask.Create(Whole(square), square))).Message);
+    }
+
+    /// <summary>
+    /// MiniMaxH3ImageFamily.SampledSelection: a whole-picture selection covering fewer than MinWholePictureSelectionTokens
+    /// tokens (32 x 32 pixels) of the canvas the whole picture samples at samples its crop, with the request's crop padding;
+    /// the reported edit's chest selection (146 x 102 pixels of a 1024 x 1024 picture, 14.5 tokens) came back unchanged
+    /// with a second reference. The count is at the canvas's density, so the same selection is enough on a picture sampled
+    /// at its own 1024 x 1024 and not on one sampled at half that; a crop the request asked for, a large or inverted
+    /// selection, and empty or full ones sample as asked.
+    /// </summary>
+    [Fact]
+    public void ASelectionTooSmallForTheWholePictureSamplesItsCrop()
+    {
+        Assert.Equal(128, MiniMaxH3ImageFamily.MinWholePictureSelectionTokens);
+        var family = new MiniMaxH3ImageFamily(Grid);
+        RgbImage square = Picture(1024, 1024);
+        (EditMask Asked, EditMask Sampled) Sample(EditMaskOptions o, int w = 0, int h = 0)
+        {
+            EditMask asked = EditMask.Create(o, square);
+            return (asked, family.SampledSelection(new DiffusionRequest
+            {
+                References = new[] { new DiffusionReference(square) }, Width = w, Height = h, Mask = o,
+            }, asked));
+        }
+        EditMaskOptions Box(int x0, int y0, int x1, int y1, int padding = 64) =>
+            new() { Mask = RectangleMask(1024, 1024, x0, y0, x1, y1, ramp: 0), MaskCropPadding = padding };
+
+        var (_, chest) = Sample(Box(438, 338, 584, 440));
+        Assert.True(chest.IsCropped);
+        Assert.Equal((438, 338, 146, 102), chest.Selection);
+        Assert.Equal((374, 274, 274, 230), (chest.X, chest.Y, chest.Width, chest.Height));
+        var (_, tight) = Sample(Box(438, 338, 584, 440, padding: 16));
+        Assert.Equal((422, 322, 178, 134), (tight.X, tight.Y, tight.Width, tight.Height));
+
+        // Either side of the bound: 352 x 352 pixels are 121 tokens, 384 x 352 are 132.
+        Assert.True(Sample(Box(336, 336, 688, 688)).Sampled.IsCropped);
+        var (askedAbove, above) = Sample(Box(320, 336, 704, 688));
+        Assert.Same(askedAbove, above);
+        // A 400 x 400 selection is 156 tokens of the picture's own canvas, 39 of an explicit 512 x 512 one.
+        var (askedLarge, large) = Sample(Box(300, 300, 700, 700));
+        Assert.Same(askedLarge, large);
+        Assert.True(Sample(Box(300, 300, 700, 700), 512, 512).Sampled.IsCropped);
+
+        // As asked: a crop the request made, an inverted selection (the whole picture's bounds), empty and full masks.
+        var (askedCrop, crop) = Sample(Box(438, 338, 584, 440) with { MaskCrop = true });
+        Assert.Same(askedCrop, crop);
+        var (askedInverted, inverted) = Sample(Box(438, 338, 584, 440) with { MaskInvert = true });
+        Assert.Same(askedInverted, inverted);
+        foreach (float v in new[] { 0f, 1f })
+        {
+            var (asked, sampled) = Sample(new EditMaskOptions { Mask = new RgbImage(1024, 1024, Enumerable.Repeat(v, 1024 * 1024 * 3).ToArray()) });
+            Assert.Same(asked, sampled);
+        }
+    }
+
+    /// <summary>
+    /// The reported edit end to end through the pipeline (MiniMax-H3-Image's family, stub components): a shirt, a second
+    /// reference, and a small selection on the shirt's chest without maskCrop. The selection samples its crop at the masked
+    /// crop floor, the crop is <c>&lt;Picture 1&gt;</c> to the encoders (its VAE copy first, then the second reference's,
+    /// then the crop once more at the sampling canvas as the blend's source), the log says why, and the result is the
+    /// shirt's canvas with every unselected pixel its own bytes and the selection the decode's.
+    /// </summary>
+    [Fact]
+    public void ASmallSelectionWithASecondReferenceSamplesItsCrop()
+    {
+        const int W = 1024, H = 1024;
+        var (source, png) = RandomRgba(W, H, 23);
+        RgbImage mask = RectangleMask(W, H, 438, 338, 584, 440, ramp: 0);
+        var family = new StubbedFamily(new MiniMaxH3ImageFamily(Grid));
+        var log = new List<string>();
+        using var pipeline = new DiffusionPipeline(family, new DiffusionLoad { Backend = BackendType.GgmlCpu },
+            new ResidencyPlanner(() => null, _ => { }), log.Add);
+        DiffusionResult result = pipeline.Run(new DiffusionRequest
+        {
+            Prompt = "Put the basket of apples from <Picture 2> on the chest of the shirt in <Picture 1>.",
+            References = new[] { new DiffusionReference(source), new DiffusionReference(Picture(768, 512, 3)) },
+            Mask = new EditMaskOptions { Mask = mask },
+            KeepSourceSize = true,
+            Seed = 5,
+        });
+        output.WriteLine(string.Join("\n", log));
+        Assert.Equal(((2240, 1888), (W, H)), (result.Recipe.Canvas.Sampling, result.Recipe.Canvas.Output));
+        Assert.Contains(log, line => line.Contains("(146x102 of 1024x1024) is too small to edit on the whole picture; sampling its 274x230 crop"));
+        Assert.Equal(new[] { (1216, 1024), (1536, 1024), (2240, 1888) }, family.Encoded);
+
+        byte[] want = Rgba8(ImageIO.Decode(png, preserveAlpha: true));
+        byte[] got = Rgba8(ImageIO.Decode(ImageIO.EncodePng(result.Image), preserveAlpha: true));
+        int kept = 0, differ = 0, selectedChanged = 0;
+        for (int i = 0; i < W * H; i++)
+        {
+            bool same = got.AsSpan(i * 4, 4).SequenceEqual(want.AsSpan(i * 4, 4));
+            if (mask.Pixels[i * 3] == 0f) { kept++; if (!same) differ++; }
+            else if (!same) selectedChanged++;
+        }
+        Assert.Equal(W * H - 146 * 102, kept);
+        Assert.Equal(0, differ);
+        Assert.True(selectedChanged > 146 * 102 / 2, $"{selectedChanged} selected pixels changed");
     }
 
     // ---- presentation
@@ -840,6 +940,7 @@ public sealed class MiniMaxH3ImageEditTests(ITestOutputHelper output)
         public IVaeCodec CreateVae(DiffusionLoad load) => new Vae(this);
         public INoiseSource Noise(long seed) => inner.Noise(seed);
         public DiffusionCanvas ResolveCanvas(DiffusionRequest request, EditMask mask) => Canvas ?? inner.ResolveCanvas(request, mask);
+        public EditMask SampledSelection(DiffusionRequest request, EditMask mask) => inner.SampledSelection(request, mask);
         public DiffusionLayout Pack(ConditioningSet text, IReadOnlyList<LatentRef> references, LatentShape target, StepState step) =>
             inner.Pack(text, references, target, step);
         public float[] ToRows(LatentTensor latent) => inner.ToRows(latent);

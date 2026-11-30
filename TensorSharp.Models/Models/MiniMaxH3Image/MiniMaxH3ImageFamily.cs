@@ -65,6 +65,17 @@ namespace TensorSharp.Models.MiniMaxH3Image
         /// the full <see cref="MaskedCropFloor"/>, a 512 x 512 picture's 1 MP rather than 16 times the picture.</summary>
         public const int MaskedCropPictureMultiple = 4;
 
+        /// <summary>
+        /// The fewest denoiser tokens (32 x 32 sampled pixels each) a selection's bounding box may cover on the whole picture's
+        /// canvas; a smaller selection samples its crop (<see cref="EditMask.CropToSelection"/>, the request's crop padding) at
+        /// <see cref="MaskedCropFloor"/>, as <c>maskCrop</c> asks. The whole picture samples at its own resolution, so on a
+        /// 1024 x 1024 picture a 143 x 102 selection is 14 of its 1,024 tokens: with a second reference to draw from, the
+        /// model gave the selection back unchanged for three seeds in four (A40 and M5 Pro, Q4_K_M), and up to 66 tokens it
+        /// still left it unchanged or clipped the new object at its edge for one seed in three; from 92 tokens every seed and
+        /// prompt edited it, and every crop did (docs/models/minimax-h3-image.md, Masked edits).
+        /// </summary>
+        public const int MinWholePictureSelectionTokens = 128;
+
         /// <summary>The family of the denoiser in <paramref name="path"/>: its grid from the safetensors metadata, or the
         /// release grid for a file without it (the legacy model's rule).</summary>
         public static MiniMaxH3ImageFamily ForDenoiser(string path)
@@ -255,6 +266,24 @@ namespace TensorSharp.Models.MiniMaxH3Image
                             Math.Max(multiple, (int)Math.Floor(height * f / multiple) * multiple));
             }
             return new DiffusionCanvas(sampling, (width, height));
+        }
+
+        /// <summary>
+        /// A whole-picture selection whose bounding box covers fewer than <see cref="MinWholePictureSelectionTokens"/> tokens
+        /// of the canvas <see cref="ResolveCanvas"/> gives it samples its crop instead, with the request's crop padding; a
+        /// crop the request asked for, and a selection large enough, sample as asked. The composite is the same either way:
+        /// the source canvas, its unselected pixels its own bytes.
+        /// </summary>
+        public EditMask SampledSelection(DiffusionRequest request, EditMask mask)
+        {
+            ArgumentNullException.ThrowIfNull(request);
+            if (mask is not { IsEmpty: false, IsFull: false, IsCropped: false }) return mask;
+            var (width, height) = ResolveCanvas(request, mask).Sampling;
+            const double token = Downsample * Patch;
+            var selection = mask.Selection;
+            double tokens = selection.Width * (width / (double)mask.Source.Width) / token
+                          * (selection.Height * (height / (double)mask.Source.Height) / token);
+            return tokens >= MinWholePictureSelectionTokens ? mask : mask.CropToSelection(request.Mask?.MaskCropPadding ?? 64);
         }
 
         /// <summary>diffusers' get_image_canvas_size: a picture below <paramref name="floor"/> (0: <see cref="MinGenerationArea"/>)

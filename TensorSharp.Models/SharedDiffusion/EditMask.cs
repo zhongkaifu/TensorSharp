@@ -55,10 +55,18 @@ namespace TensorSharp.Models.SharedDiffusion
         public bool IsEmpty { get; }
         public bool IsFull { get; }
 
-        private EditMask(RgbImage source, float[] weights, int x, int y, int width, int height, bool empty, bool full)
+        /// <summary>The selected pixels' bounding box in the source (every weight above 0 lies inside it; empty for an
+        /// empty selection), whatever <see cref="X"/>, <see cref="Y"/>, <see cref="Width"/> and <see cref="Height"/> sample.</summary>
+        public (int X, int Y, int Width, int Height) Selection { get; }
+
+        /// <summary>Whether the edit samples a crop of its source rather than the whole picture.</summary>
+        public bool IsCropped => Width < Source.Width || Height < Source.Height;
+
+        private EditMask(RgbImage source, float[] weights, int x, int y, int width, int height, bool empty, bool full,
+            (int X, int Y, int Width, int Height) selection)
         {
             Source = source; Weights = weights; X = x; Y = y; Width = width; Height = height;
-            IsEmpty = empty; IsFull = full;
+            IsEmpty = empty; IsFull = full; Selection = selection;
             Reference = x == 0 && y == 0 && width == source.Width && height == source.Height
                 ? source : Crop(source, x, y, width, height);
         }
@@ -115,13 +123,29 @@ namespace TensorSharp.Models.SharedDiffusion
             }
             bool empty = right < 0;
             if (o.MaskFeather > 0 && !empty && !full) FeatherInward(weights, width, height, o.MaskFeather);
-            if (!o.MaskCrop || empty)
-                return new EditMask(source, weights, 0, 0, width, height, empty, full);
-            int padding = o.MaskCropPadding;
-            left = Math.Max(0, left - padding); top = Math.Max(0, top - padding);
-            right = (int)Math.Min(width - 1L, (long)right + padding);
-            bottom = (int)Math.Min(height - 1L, (long)bottom + padding);
-            return new EditMask(source, weights, left, top, right - left + 1, bottom - top + 1, empty, full);
+            var selection = empty ? (0, 0, 0, 0) : (left, top, right - left + 1, bottom - top + 1);
+            var whole = new EditMask(source, weights, 0, 0, width, height, empty, full, selection);
+            return o.MaskCrop ? whole.CropToSelection(o.MaskCropPadding) : whole;
+        }
+
+        /// <summary>
+        /// This edit sampling its selection's crop, as <see cref="EditMaskOptions.MaskCrop"/> asks: the
+        /// <see cref="Selection"/> plus <paramref name="padding"/> source pixels of context each side, held to the picture.
+        /// The weights, the source and the composite are the same; only what is sampled (and shown to the encoders as
+        /// <c>&lt;Picture 1&gt;</c>) changes. An empty selection, or one whose padded crop is the whole picture, is returned
+        /// as it is.
+        /// </summary>
+        public EditMask CropToSelection(int padding)
+        {
+            if (padding < 0 || padding > 16384)
+                throw new ArgumentOutOfRangeException(nameof(padding), "Mask crop padding must be between 0 and 16384 source pixels.");
+            if (IsEmpty) return this;
+            var (sx, sy, sw, sh) = Selection;
+            int left = Math.Max(0, sx - padding), top = Math.Max(0, sy - padding);
+            int right = (int)Math.Min(Source.Width - 1L, (long)sx + sw - 1 + padding);
+            int bottom = (int)Math.Min(Source.Height - 1L, (long)sy + sh - 1 + padding);
+            if (left == X && top == Y && right - left + 1 == Width && bottom - top + 1 == Height) return this;
+            return new EditMask(Source, Weights, left, top, right - left + 1, bottom - top + 1, IsEmpty, IsFull, Selection);
         }
 
         private static float ValidateWeight(float value)
