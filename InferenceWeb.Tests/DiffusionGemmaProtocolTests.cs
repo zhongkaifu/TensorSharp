@@ -84,6 +84,41 @@ public class DiffusionGemmaProtocolTests
         Assert.Equal("17 + 25 = 42", primedThinking);
     }
 
+    /// <summary>
+    /// Canvases diffusiongemma-26B-A4B-it Q4_K_M wrote on the Mac (ggml_metal and MLX, greedy,
+    /// reasoning off): the model re-emits the channel NAME before the channel it opens or
+    /// closes. The closing shapes were already split; the opening one returned
+    /// "thoughtThe capital of Australia is Canberra..." as the answer.
+    /// </summary>
+    [Theory]
+    [InlineData("thought\n<|channel>thought\n<channel|>The capital of Australia is Canberra.")]
+    [InlineData("thought\nthought\n<channel|>The capital of Australia is Canberra.")]
+    [InlineData("thought\n<channel|>The capital of Australia is Canberra.")]
+    [InlineData("<channel|>The capital of Australia is Canberra.")]
+    public void AChannelNameBeforeItsMarker_IsNotContent(string raw)
+    {
+        foreach (bool thinking in new[] { false, true })
+        {
+            var (content, reasoning) = ChatGenerationPipeline.SeparateDiffusionChannels(
+                "diffusion-gemma", raw, enableThinking: thinking, generationSuffix: null);
+            Assert.Equal("The capital of Australia is Canberra.", content);
+            Assert.Null(reasoning);
+        }
+    }
+
+    [Fact]
+    public void AnAnswerThatStartsWithTheWordThought_IsKept()
+    {
+        Assert.Equal("thought experiments help.",
+            ChatGenerationPipeline.SeparateDiffusionChannels(
+                "diffusion-gemma", "thought experiments help.", enableThinking: false, generationSuffix: null).Content);
+        // Text before an opened channel that is more than the bare name stays content.
+        Assert.Equal("A thought",
+            ChatGenerationPipeline.SeparateDiffusionChannels(
+                "diffusion-gemma", "A thought\n<|channel>thought\nhm<channel|>", enableThinking: false,
+                generationSuffix: null).Content);
+    }
+
     [Fact]
     public void PlainText_AndEmptyCanvas_PassThrough()
     {

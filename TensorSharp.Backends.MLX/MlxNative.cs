@@ -53,9 +53,6 @@ namespace TensorSharp.MLX
         private static MlxFastMetalKernel iq4NlMoeMatmulBatchedRowedKernel;
         private static MlxFastMetalKernel iq2XxsMatmulKernel;
         private static MlxFastMetalKernel iq2XxsMatmulSimdgroupKernel;
-        private static MlxFastMetalKernel iq2XxsMoeMatmulBatchedKernel;
-        private static MlxFastMetalKernel iq2XxsMoeMatmulBatchedFusedGateUpSiluKernel;
-        private static MlxFastMetalKernel iq2XxsMoeMatmulBatchedRowedKernel;
         private static MlxFastMetalKernel iq2XxsGetRowsKernel;
         private static MlxFastMetalKernel iq2SMatmulKernel;
         private static MlxFastMetalKernel iq2SMatmulSimdgroupKernel;
@@ -103,9 +100,6 @@ namespace TensorSharp.MLX
         private static bool iq4NlMoeMatmulBatchedRowedKernelDisabled;
         private static bool iq2XxsMatmulKernelDisabled;
         private static bool iq2XxsMatmulSimdgroupKernelDisabled;
-        private static bool iq2XxsMoeMatmulBatchedKernelDisabled;
-        private static bool iq2XxsMoeMatmulBatchedFusedGateUpSiluKernelDisabled;
-        private static bool iq2XxsMoeMatmulBatchedRowedKernelDisabled;
         private static bool iq2XxsGetRowsKernelDisabled;
         private static bool iq2SMatmulKernelDisabled;
         private static bool iq2SMatmulSimdgroupKernelDisabled;
@@ -1941,7 +1935,7 @@ if (tid < HeadValueDim) {
         //
         // For each (k_idx, out_col):
         //     y[k_idx, out_col] = dot(x[0, :], W[expert_indices[k_idx], out_col, :])
-        // Mirrors `Iq2XxsMoeMatmulBatchedSource` 's grid/threadgroup shape
+        // Mirrors the old per-value IQ2_XXS MoE kernel's grid/threadgroup shape
         // and partial-sum reduction, but with IQ4_NL's 18-byte / 32-element
         // block layout and nibble extraction.
         private const string Iq4NlMoeMatmulBatchedSource = @"
@@ -2496,138 +2490,6 @@ int within_block = col & 255;
 auto block = w + (weight_row * BlocksPerRow + block_in_row) * 66;
 y[out_row * InDim + col] = tensorsharp_dequant_iq2_xxs(block, within_block);
 ";
-
-        // Batched IQ2_XXS MoE matmul (shared input). Replaces K separate
-        // per-expert matmul dispatches with one Metal command — for the
-        // Qwen3.5 MoE decode path that's K=8 experts × 60 layers worth of
-        // launch overhead saved per token.
-        //
-        // For each (k, out_col): y[k, out_col] = dot(x[0, :], W[expert_indices[k], out_col, :])
-        // where W is the stacked uint8 IQ2_XXS bytes for all experts.
-        // Input x is shared across experts (decode case: a single token
-        // routed to multiple experts). For the down-projection variant
-        // each row of x is per-expert; see Iq2XxsMoeMatmulBatchedRowedSource.
-        private const string Iq2XxsMoeMatmulBatchedSource = @"
-auto tid = thread_position_in_threadgroup.x;
-auto out_col = thread_position_in_grid.y;
-auto k_idx = thread_position_in_grid.z;
-threadgroup float partial[256];
-
-int expert_idx = expert_indices[k_idx];
-
-float sum = 0.0f;
-for (int k = static_cast<int>(tid); k < InDim; k += 256) {
-    int block_in_row = k >> 8;
-    int within_block = k & 255;
-    auto block_offset = (uint)expert_idx * OutDim * BlocksPerRow + out_col * BlocksPerRow + block_in_row;
-    auto block = w + block_offset * 66;
-    sum += x[k] * tensorsharp_dequant_iq2_xxs(block, within_block);
-}
-
-partial[tid] = sum;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint stride = 128; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-        partial[tid] += partial[tid + stride];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-if (tid == 0) {
-    y[k_idx * OutDim + out_col] = partial[0];
-}
-";
-
-        // Fused IQ2_XXS MoE gate + up + SiLUMul. Each (k, out_col) thread
-        // group computes BOTH dot(x, W_gate[expert, out_col, :]) and
-        // dot(x, W_up[expert, out_col, :]) over the same hidden dim,
-        // then writes y[k, out_col] = silu(gate) * up in one Metal
-        // dispatch. Saves: the up matmul kernel launch (~1 dispatch),
-        // the SiLUMul kernel launch (~1 dispatch), and the per-(K,
-        // intermediate) writes for gate and up plus reads for SiLUMul —
-        // about 3× the [K, intermediate] FFN-intermediate buffer of
-        // device-memory traffic per MoE layer.
-        //
-        // Shared input semantics (one row of x reused across all experts).
-        // Same w-bytes layout as Iq2XxsMoeMatmulBatched (each per-expert
-        // weight is [outDim × inDim/256] × 66 bytes); w_gate and w_up are
-        // two distinct stacked weight buffers.
-        private const string Iq2XxsMoeMatmulBatchedFusedGateUpSiluSource = @"
-auto tid = thread_position_in_threadgroup.x;
-auto out_col = thread_position_in_grid.y;
-auto k_idx = thread_position_in_grid.z;
-threadgroup float partial_gate[256];
-threadgroup float partial_up[256];
-
-int expert_idx = expert_indices[k_idx];
-
-float sum_gate = 0.0f;
-float sum_up = 0.0f;
-for (int k = static_cast<int>(tid); k < InDim; k += 256) {
-    int block_in_row = k >> 8;
-    int within_block = k & 255;
-    auto block_offset = (uint)expert_idx * OutDim * BlocksPerRow + out_col * BlocksPerRow + block_in_row;
-    float xv = x[k];
-    sum_gate += xv * tensorsharp_dequant_iq2_xxs(w_gate + block_offset * 66, within_block);
-    sum_up   += xv * tensorsharp_dequant_iq2_xxs(w_up   + block_offset * 66, within_block);
-}
-
-partial_gate[tid] = sum_gate;
-partial_up[tid]   = sum_up;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint stride = 128; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-        partial_gate[tid] += partial_gate[tid + stride];
-        partial_up[tid]   += partial_up[tid + stride];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-if (tid == 0) {
-    float g = partial_gate[0];
-    float u = partial_up[0];
-    float silu_g = g / (1.0f + exp(-g));
-    y[k_idx * OutDim + out_col] = silu_g * u;
-}
-";
-
-        // Batched IQ2_XXS MoE matmul (per-row input). Each row k of the
-        // input maps to expert expert_indices[k]. Used for the down
-        // projection where the SwiGLU output is already [K, intermediate]
-        // and each row needs its expert's down-weight.
-        //
-        // For each (k, out_col): y[k, out_col] = dot(x[k, :], W[expert_indices[k], out_col, :])
-        private const string Iq2XxsMoeMatmulBatchedRowedSource = @"
-auto tid = thread_position_in_threadgroup.x;
-auto out_col = thread_position_in_grid.y;
-auto k_idx = thread_position_in_grid.z;
-threadgroup float partial[256];
-
-int expert_idx = expert_indices[k_idx];
-
-float sum = 0.0f;
-for (int k = static_cast<int>(tid); k < InDim; k += 256) {
-    int block_in_row = k >> 8;
-    int within_block = k & 255;
-    auto block_offset = (uint)expert_idx * OutDim * BlocksPerRow + out_col * BlocksPerRow + block_in_row;
-    auto block = w + block_offset * 66;
-    sum += x[k_idx * InDim + k] * tensorsharp_dequant_iq2_xxs(block, within_block);
-}
-
-partial[tid] = sum;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint stride = 128; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-        partial[tid] += partial[tid + stride];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-if (tid == 0) {
-    y[k_idx * OutDim + out_col] = partial[0];
-}
-";
-
 
         private static readonly string Iq2SMatmulSource =
             BuildIQuantMatmulSource("tensorsharp_dot8_iq2_s", 82);
@@ -4036,6 +3898,19 @@ if (simd_id == 0) {
             });
         }
 
+        /// <summary>mlx.core.take_along_axis: per row of <paramref name="indices"/> the elements of <paramref name="input"/> it names
+        /// along <paramref name="axis"/> (a router's top K logits of each row).</summary>
+        internal static MlxArray TakeAlongAxis(MlxArray input, MlxArray indices, int axis)
+        {
+            if (!input.IsValid || !indices.IsValid)
+                throw new ArgumentException("MLX take_along_axis inputs must be valid arrays.");
+            return MlxWorker.Shared.Invoke(() =>
+            {
+                Check(mlx_take_along_axis(out MlxArray result, input, indices, axis, DefaultStream()), "running MLX take_along_axis");
+                return result;
+            });
+        }
+
         internal static MlxArray TakeAxis(MlxArray input, MlxArray indices, int axis)
         {
             if (!input.IsValid || !indices.IsValid)
@@ -4449,6 +4324,26 @@ if (simd_id == 0) {
                     MlxOptionalInt.Some(bits),
                     modePtr,
                     DefaultStream()), "running MLX quantized matmul");
+                return result;
+            });
+        }
+
+        /// <summary>
+        /// MLX's gathered quantized product (mlx.core.gather_qmm): for each route r, x[lhsIndices[r]] ([.., M, K]) times the
+        /// expert matrix w[rhsIndices[r]] (w [E, N, K packed], transposed), [routes, M, N]. A null <paramref name="lhsIndices"/>
+        /// broadcasts x over the routes. The routed experts of one or a few rows run as one dispatch, their ids read on the
+        /// device.
+        /// </summary>
+        internal static MlxArray GatherQuantizedMatmul(MlxArray x, MlxArray weight, MlxArray scales, MlxArray biases, MlxArray lhsIndices,
+            MlxArray rhsIndices, int groupSize, int bits, string mode, bool sortedIndices)
+        {
+            if (!x.IsValid || !weight.IsValid || !scales.IsValid || !rhsIndices.IsValid)
+                throw new ArgumentException("MLX gather_qmm inputs must be valid arrays.");
+            IntPtr modePtr = GetModePtr(mode);
+            return MlxWorker.Shared.Invoke(() =>
+            {
+                Check(mlx_gather_qmm(out MlxArray result, x, weight, scales, biases, lhsIndices, rhsIndices, true,
+                    MlxOptionalInt.Some(groupSize), MlxOptionalInt.Some(bits), modePtr, sortedIndices, DefaultStream()), "running MLX gather_qmm");
                 return result;
             });
         }
@@ -4918,11 +4813,6 @@ if (simd_id == 0) {
             });
         }
 
-        // Batched IQ2_XXS MoE matmul (shared single input row).
-        // input: [1, inDim] - the decode-token hidden state
-        // stackedWeight: stacked uint8 IQ2_XXS bytes for all experts
-        // expertIndices: [K] int32 - which K experts to compute
-        // Output: [K, outDim] - per-expert dense result
         // Batched IQ4_NL MoE matmul — shared input. Per (k_idx, out_col):
         //     y[k_idx, out_col] = dot(x[0, :], W[expert_indices[k_idx], out_col, :])
         // Replaces K per-expert matmul dispatches with ONE kernel call for
@@ -5039,23 +4929,48 @@ if (simd_id == 0) {
             });
         }
 
-        internal static MlxArray Iq2XxsMoeMatmulBatched(
-            MlxArray input,
-            MlxArray stackedWeight,
-            MlxArray expertIndices,
-            int K,
-            int inDim,
-            int outDim)
-        {
-            if (!input.IsValid || !stackedWeight.IsValid || !expertIndices.IsValid)
-                throw new ArgumentException("IQ2_XXS MoE batched matmul requires valid input, weight, and expertIndices arrays.");
-            if (K <= 0 || inDim <= 0 || outDim <= 0 || inDim % 256 != 0)
-                throw new ArgumentOutOfRangeException(nameof(inDim),
-                    "IQ2_XXS MoE batched matmul requires positive dimensions and input dim aligned to 256.");
+        /// <summary>
+        /// The routed experts' product over a stack of IQ2_XXS, IQ2_S or IQ3_S experts, the experts chosen on the device: row k of
+        /// the result is x times expert <paramref name="expertIndices"/>[k]'s matrix, x being the one input row (<paramref name="rowed"/>
+        /// false: gate and up) or input row k (true: down). The unsloth UD quants pair IQ2_XXS gate/up experts with IQ2_S / IQ3_S
+        /// down experts (Qwen3.6-35B-A3B UD-IQ2_XXS: 37 IQ2_S and 3 IQ3_S down stacks), which had no batched kernel: every
+        /// decode layer read its router logits back to route on the host and ran its K down products one at a time. The
+        /// per-expert product is <see cref="BuildIQuantMatmulSource"/>'s (four output columns a simdgroup, eight values a dot) at
+        /// the chosen expert's matrix.
+        /// </summary>
+        internal static MlxArray IQuantMoeMatmulBatched(MlxArray input, MlxArray stackedWeight, MlxArray expertIndices, int ggmlType,
+            int K, int inDim, int outDim, bool rowed)
+            => RunIQuantMoeKernel(rowed ? IQuantMoeMode.Rowed : IQuantMoeMode.Shared, ggmlType, K, inDim, outDim, input, stackedWeight, expertIndices);
 
+        /// <summary><see cref="IQuantMoeMatmulBatched"/>'s gate and up products of the one input row in one kernel:
+        /// silu(x W_gate[e]) * (x W_up[e]) for each chosen expert e.</summary>
+        internal static MlxArray IQuantMoeGateUpSilu(MlxArray input, MlxArray stackedGate, MlxArray stackedUp, MlxArray expertIndices,
+            int ggmlType, int K, int inDim, int outDim)
+            => RunIQuantMoeKernel(IQuantMoeMode.GateUpSilu, ggmlType, K, inDim, outDim, input, stackedGate, stackedUp, expertIndices);
+
+        private enum IQuantMoeMode { Shared, Rowed, GateUpSilu }
+
+        /// <summary>The expert formats <see cref="IQuantMoeMatmulBatched"/> takes: IQ2_XXS (16), IQ2_S (22) and IQ3_S (21).</summary>
+        internal static bool SupportsIQuantMoeMatmulBatched(int ggmlType) => ggmlType is 16 or 22 or 21;
+
+        private static (string Dot8, int BlockBytes, string Name, string Header) IQuantMoeFormat(int ggmlType) => ggmlType switch
+        {
+            16 => ("tensorsharp_dot8_iq2_xxs", 66, "iq2xxs", Iq2XxsLookupHeader),
+            22 => ("tensorsharp_dot8_iq2_s", 82, "iq2s", Iq2SIq3SLookupHeader),
+            21 => ("tensorsharp_dot8_iq3_s", 110, "iq3s", Iq2SIq3SLookupHeader),
+            _ => throw new ArgumentOutOfRangeException(nameof(ggmlType), ggmlType, "no batched MoE kernel for this format"),
+        };
+
+        private static MlxArray RunIQuantMoeKernel(IQuantMoeMode mode, int ggmlType, int K, int inDim, int outDim, params MlxArray[] arrays)
+        {
+            foreach (MlxArray a in arrays)
+                if (!a.IsValid) throw new ArgumentException("The batched MoE matmul requires valid input, weight and expert-index arrays.");
+            if (K <= 0 || inDim <= 0 || outDim <= 0 || inDim % 256 != 0)
+                throw new ArgumentOutOfRangeException(nameof(inDim), "The batched MoE matmul requires positive dimensions and an input dim aligned to 256.");
+            string label = IQuantMoeFormat(ggmlType).Name;
             return MlxWorker.Shared.Invoke(() =>
             {
-                MlxFastMetalKernel kernel = EnsureIq2XxsMoeMatmulBatchedKernel();
+                MlxFastMetalKernel kernel = EnsureIQuantMoeKernel(ggmlType, mode);
                 MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
                 MlxVectorArray inputs = default;
                 MlxVectorArray outputs = default;
@@ -5066,21 +4981,15 @@ if (simd_id == 0) {
                     AddTemplateInt(config, "BlocksPerRow", inDim / 256);
                     int[] shape = { K, outDim };
                     Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)),
-                        "configuring IQ2_XXS MoE batched matmul output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, 256, outDim, K),
-                        "configuring IQ2_XXS MoE batched matmul grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1),
-                        "configuring IQ2_XXS MoE batched matmul threadgroup");
-
-                    inputs = CreateVectorArray(input, stackedWeight, expertIndices);
+                        $"configuring {label} MoE batched matmul output");
+                    Check(mlx_fast_metal_kernel_config_set_grid(config, 64 * ((outDim + 7) / 8), K, 1), $"configuring {label} MoE batched matmul grid");
+                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 64, 1, 1), $"configuring {label} MoE batched matmul threadgroup");
+                    inputs = CreateVectorArray(arrays);
                     outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()),
-                        "running IQ2_XXS MoE batched matmul");
+                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()), $"running {label} MoE batched matmul");
                     if (mlx_vector_array_size(outputs) < 1)
-                        throw new InvalidOperationException("IQ2_XXS MoE batched matmul produced no output.");
-
-                    Check(mlx_vector_array_get(out MlxArray result, outputs, 0),
-                        "reading IQ2_XXS MoE batched matmul output");
+                        throw new InvalidOperationException($"{label} MoE batched matmul produced no output.");
+                    Check(mlx_vector_array_get(out MlxArray result, outputs, 0), $"reading {label} MoE batched matmul output");
                     return result;
                 }
                 finally
@@ -5092,129 +5001,90 @@ if (simd_id == 0) {
             });
         }
 
-        // Fused IQ2_XXS MoE gate + up + SiLUMul (shared single input row).
-        // input:        [1, inDim] - the decode-token hidden state
-        // stackedGate:  stacked uint8 IQ2_XXS bytes for all experts' gate
-        // stackedUp:    stacked uint8 IQ2_XXS bytes for all experts' up
-        // expertIndices:[K] int32  - which K experts to compute
-        // Output:       [K, outDim] - silu(gate_dot) * up_dot per (k, out_col)
-        //
-        // This replaces the {gate matmul + up matmul + SiLUMul} 3-dispatch
-        // sequence with ONE dispatch. The gate and up matrices share the
-        // input row so we read input once per K-chunk and reuse it for
-        // both. The per-(k, out_col) thread group reduces partial sums
-        // for both gate and up in parallel, then a single thread writes
-        // silu(gate) * up to the output.
-        internal static MlxArray Iq2XxsMoeMatmulBatchedFusedGateUpSilu(
-            MlxArray input,
-            MlxArray stackedGate,
-            MlxArray stackedUp,
-            MlxArray expertIndices,
-            int K,
-            int inDim,
-            int outDim)
+        private static readonly Dictionary<(int Type, IQuantMoeMode Mode), MlxFastMetalKernel> iquantMoeKernels = new();
+
+        private static MlxFastMetalKernel EnsureIQuantMoeKernel(int ggmlType, IQuantMoeMode mode)
         {
-            if (!input.IsValid || !stackedGate.IsValid || !stackedUp.IsValid || !expertIndices.IsValid)
-                throw new ArgumentException("IQ2_XXS MoE fused gate+up+silu requires valid arrays.");
-            if (K <= 0 || inDim <= 0 || outDim <= 0 || inDim % 256 != 0)
-                throw new ArgumentOutOfRangeException(nameof(inDim),
-                    "IQ2_XXS MoE fused gate+up+silu requires positive dimensions and input dim aligned to 256.");
-
-            return MlxWorker.Shared.Invoke(() =>
+            lock (fastKernelSync)
             {
-                MlxFastMetalKernel kernel = EnsureIq2XxsMoeMatmulBatchedFusedGateUpSiluKernel();
-                MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
-                MlxVectorArray inputs = default;
-                MlxVectorArray outputs = default;
-                try
+                if (iquantMoeKernels.TryGetValue((ggmlType, mode), out MlxFastMetalKernel cached))
                 {
-                    AddTemplateInt(config, "InDim", inDim);
-                    AddTemplateInt(config, "OutDim", outDim);
-                    AddTemplateInt(config, "BlocksPerRow", inDim / 256);
-                    int[] shape = { K, outDim };
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)),
-                        "configuring IQ2_XXS MoE fused gate+up+silu output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, 256, outDim, K),
-                        "configuring IQ2_XXS MoE fused gate+up+silu grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1),
-                        "configuring IQ2_XXS MoE fused gate+up+silu threadgroup");
-
-                    inputs = CreateVectorArray(input, stackedGate, stackedUp, expertIndices);
-                    outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()),
-                        "running IQ2_XXS MoE fused gate+up+silu");
-                    if (mlx_vector_array_size(outputs) < 1)
-                        throw new InvalidOperationException("IQ2_XXS MoE fused gate+up+silu produced no output.");
-
-                    Check(mlx_vector_array_get(out MlxArray result, outputs, 0),
-                        "reading IQ2_XXS MoE fused gate+up+silu output");
-                    return result;
+                    if (!cached.IsValid) throw new NotSupportedException("The MLX batched MoE kernel was disabled after initialization failed.");
+                    return cached;
                 }
-                finally
-                {
-                    if (inputs.IsValid) _ = mlx_vector_array_free(inputs);
-                    if (outputs.IsValid) _ = mlx_vector_array_free(outputs);
-                    if (config.IsValid) _ = mlx_fast_metal_kernel_config_free(config);
-                }
-            });
+                (string dot8, int blockBytes, string name, string header) = IQuantMoeFormat(ggmlType);
+                MlxFastMetalKernel kernel = CreateFastMetalKernel(
+                    $"tensorsharp_{name}_moe_{mode.ToString().ToLowerInvariant()}",
+                    mode == IQuantMoeMode.GateUpSilu ? new[] { "x", "w_gate", "w_up", "expert_indices" } : new[] { "x", "w", "expert_indices" },
+                    new[] { "y" },
+                    BuildIQuantMoeMatmulSource(dot8, blockBytes, mode),
+                    header);
+                iquantMoeKernels[(ggmlType, mode)] = kernel;
+                if (!kernel.IsValid) throw new NotSupportedException($"Unable to initialize the MLX {name} batched MoE kernel.");
+                return kernel;
+            }
         }
 
-        // Batched IQ2_XXS MoE matmul (per-row input).
-        // input: [K, inDim] - one row per active expert
-        // stackedWeight: stacked uint8 IQ2_XXS bytes for all experts
-        // expertIndices: [K] int32 - row k uses expert expertIndices[k]'s weights
-        // Output: [K, outDim]
-        internal static MlxArray Iq2XxsMoeMatmulBatchedRowed(
-            MlxArray input,
-            MlxArray stackedWeight,
-            MlxArray expertIndices,
-            int K,
-            int inDim,
-            int outDim)
+        /// <summary><see cref="BuildIQuantMatmulSource"/> for routed experts: threadgroup row k computes expert
+        /// expert_indices[k]'s product with the shared input row, with input row k (<see cref="IQuantMoeMode.Rowed"/>), or both
+        /// the gate's and the up's with the shared row, written as silu(gate) * up (<see cref="IQuantMoeMode.GateUpSilu"/>).</summary>
+        private static string BuildIQuantMoeMatmulSource(string dot8Helper, int blockBytes, IQuantMoeMode mode)
         {
-            if (!input.IsValid || !stackedWeight.IsValid || !expertIndices.IsValid)
-                throw new ArgumentException("IQ2_XXS MoE batched-rowed matmul requires valid input, weight, and expertIndices arrays.");
-            if (K <= 0 || inDim <= 0 || outDim <= 0 || inDim % 256 != 0)
-                throw new ArgumentOutOfRangeException(nameof(inDim),
-                    "IQ2_XXS MoE batched-rowed matmul requires positive dimensions and input dim aligned to 256.");
-
-            return MlxWorker.Shared.Invoke(() =>
-            {
-                MlxFastMetalKernel kernel = EnsureIq2XxsMoeMatmulBatchedRowedKernel();
-                MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
-                MlxVectorArray inputs = default;
-                MlxVectorArray outputs = default;
-                try
-                {
-                    AddTemplateInt(config, "InDim", inDim);
-                    AddTemplateInt(config, "OutDim", outDim);
-                    AddTemplateInt(config, "BlocksPerRow", inDim / 256);
-                    int[] shape = { K, outDim };
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)),
-                        "configuring IQ2_XXS MoE batched-rowed matmul output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, 256, outDim, K),
-                        "configuring IQ2_XXS MoE batched-rowed matmul grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1),
-                        "configuring IQ2_XXS MoE batched-rowed matmul threadgroup");
-
-                    inputs = CreateVectorArray(input, stackedWeight, expertIndices);
-                    outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()),
-                        "running IQ2_XXS MoE batched-rowed matmul");
-                    if (mlx_vector_array_size(outputs) < 1)
-                        throw new InvalidOperationException("IQ2_XXS MoE batched-rowed matmul produced no output.");
-
-                    Check(mlx_vector_array_get(out MlxArray result, outputs, 0),
-                        "reading IQ2_XXS MoE batched-rowed matmul output");
-                    return result;
-                }
-                finally
-                {
-                    if (inputs.IsValid) _ = mlx_vector_array_free(inputs);
-                    if (outputs.IsValid) _ = mlx_vector_array_free(outputs);
-                    if (config.IsValid) _ = mlx_fast_metal_kernel_config_free(config);
-                }
-            });
+            bool fused = mode == IQuantMoeMode.GateUpSilu;
+            string Dot(string w) => $"{dot8Helper}({w}, within, xv) + {dot8Helper}({w}, within + 8, xv + 8)"
+                                    + $" + {dot8Helper}({w}, within + 16, xv + 16) + {dot8Helper}({w}, within + 24, xv + 24)";
+            string weights = fused
+                ? $"auto wg = w_gate + expert * OutDim * BlocksPerRow * {blockBytes};\nauto wu = w_up + expert * OutDim * BlocksPerRow * {blockBytes};"
+                : $"auto we = w + expert * OutDim * BlocksPerRow * {blockBytes};";
+            string body = fused
+                ? $@"const long at = (static_cast<long>(col) * BlocksPerRow + block_in_row) * {blockBytes};
+            auto bg = wg + at;
+            auto bu = wu + at;
+            sumg[r] += {Dot("bg")};
+            sumu[r] += {Dot("bu")};"
+                : $@"auto block = we + (static_cast<long>(col) * BlocksPerRow + block_in_row) * {blockBytes};
+            sumg[r] += {Dot("block")};";
+            string store = fused
+                ? @"const float g = simd_sum(sumg[r]);
+    const float u = simd_sum(sumu[r]);
+    const int col = first_col + r;
+    if (lane == 0u && col < OutDim) {
+        y[static_cast<long>(k_idx) * OutDim + col] = g / (1.0f + exp(-g)) * u;
+    }"
+                : @"const float total = simd_sum(sumg[r]);
+    const int col = first_col + r;
+    if (lane == 0u && col < OutDim) {
+        y[static_cast<long>(k_idx) * OutDim + col] = total;
+    }";
+            return $@"
+const uint tid = thread_position_in_threadgroup.x;
+const uint lane = tid & 31u;
+const int k_idx = static_cast<int>(threadgroup_position_in_grid.y);
+const long expert = static_cast<long>(expert_indices[k_idx]);
+const int first_col = (static_cast<int>(threadgroup_position_in_grid.x) * 2 + static_cast<int>(tid >> 5)) * 4;
+const int nb32 = InDim / 32;
+float sumg[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+float sumu[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+const device float * xr = x + {(mode == IQuantMoeMode.Rowed ? "static_cast<long>(k_idx) * InDim" : "0")};
+{weights}
+for (int ib32 = static_cast<int>(lane); ib32 < nb32; ib32 += 32) {{
+    float xv[32];
+    for (int j = 0; j < 32; ++j) {{
+        xv[j] = xr[ib32 * 32 + j];
+    }}
+    const int block_in_row = ib32 >> 3;
+    const int within = (ib32 & 7) * 32;
+    for (int r = 0; r < 4; ++r) {{
+        const int col = first_col + r;
+        if (col < OutDim) {{
+            {body}
+        }}
+    }}
+}}
+for (int r = 0; r < 4; ++r) {{
+    {store}
+}}
+";
         }
 
         internal static MlxArray Iq2XxsGetRows(MlxArray rawWeight, MlxArray indices, int rows, int inDim)
@@ -6870,78 +6740,6 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
             EnsureSgKernel(ref q6KMatmulSimdgroupKernel, ref q6KMatmulSimdgroupKernelDisabled,
                 "tensorsharp_q6k_matmul_sg", "tensorsharp_dequant_q6k", 210,
                 KQuantHelpersHeader, "Q6_K");
-
-        private static MlxFastMetalKernel EnsureIq2XxsMoeMatmulBatchedKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (iq2XxsMoeMatmulBatchedKernel.IsValid)
-                    return iq2XxsMoeMatmulBatchedKernel;
-                if (iq2XxsMoeMatmulBatchedKernelDisabled)
-                    throw new NotSupportedException("MLX IQ2_XXS MoE batched matmul kernel was disabled after initialization failed.");
-
-                iq2XxsMoeMatmulBatchedKernel = CreateFastMetalKernel(
-                    "tensorsharp_iq2xxs_moe_matmul_batched",
-                    new[] { "x", "w", "expert_indices" },
-                    new[] { "y" },
-                    Iq2XxsMoeMatmulBatchedSource,
-                    Iq2XxsLookupHeader);
-                if (!iq2XxsMoeMatmulBatchedKernel.IsValid)
-                {
-                    iq2XxsMoeMatmulBatchedKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX IQ2_XXS MoE batched matmul kernel.");
-                }
-                return iq2XxsMoeMatmulBatchedKernel;
-            }
-        }
-
-        private static MlxFastMetalKernel EnsureIq2XxsMoeMatmulBatchedFusedGateUpSiluKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (iq2XxsMoeMatmulBatchedFusedGateUpSiluKernel.IsValid)
-                    return iq2XxsMoeMatmulBatchedFusedGateUpSiluKernel;
-                if (iq2XxsMoeMatmulBatchedFusedGateUpSiluKernelDisabled)
-                    throw new NotSupportedException("MLX IQ2_XXS MoE fused gate+up+silu kernel was disabled after initialization failed.");
-
-                iq2XxsMoeMatmulBatchedFusedGateUpSiluKernel = CreateFastMetalKernel(
-                    "tensorsharp_iq2xxs_moe_matmul_batched_fused_gateup_silu",
-                    new[] { "x", "w_gate", "w_up", "expert_indices" },
-                    new[] { "y" },
-                    Iq2XxsMoeMatmulBatchedFusedGateUpSiluSource,
-                    Iq2XxsLookupHeader);
-                if (!iq2XxsMoeMatmulBatchedFusedGateUpSiluKernel.IsValid)
-                {
-                    iq2XxsMoeMatmulBatchedFusedGateUpSiluKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX IQ2_XXS MoE fused gate+up+silu kernel.");
-                }
-                return iq2XxsMoeMatmulBatchedFusedGateUpSiluKernel;
-            }
-        }
-
-        private static MlxFastMetalKernel EnsureIq2XxsMoeMatmulBatchedRowedKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (iq2XxsMoeMatmulBatchedRowedKernel.IsValid)
-                    return iq2XxsMoeMatmulBatchedRowedKernel;
-                if (iq2XxsMoeMatmulBatchedRowedKernelDisabled)
-                    throw new NotSupportedException("MLX IQ2_XXS MoE batched-rowed matmul kernel was disabled after initialization failed.");
-
-                iq2XxsMoeMatmulBatchedRowedKernel = CreateFastMetalKernel(
-                    "tensorsharp_iq2xxs_moe_matmul_batched_rowed",
-                    new[] { "x", "w", "expert_indices" },
-                    new[] { "y" },
-                    Iq2XxsMoeMatmulBatchedRowedSource,
-                    Iq2XxsLookupHeader);
-                if (!iq2XxsMoeMatmulBatchedRowedKernel.IsValid)
-                {
-                    iq2XxsMoeMatmulBatchedRowedKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX IQ2_XXS MoE batched-rowed matmul kernel.");
-                }
-                return iq2XxsMoeMatmulBatchedRowedKernel;
-            }
-        }
 
         private static MlxFastMetalKernel EnsureIq2XxsGetRowsKernel()
         {
@@ -8826,6 +8624,10 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_fast_rope_dynamic(out MlxArray result, MlxArray input, int dims, [MarshalAs(UnmanagedType.I1)] bool traditional, MlxOptionalFloat baseValue, float scale, MlxArray offsets, MlxArray freqs, MlxStream stream);
 
+        [LibraryImport(LibraryName, EntryPoint = "mlx_take_along_axis")]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int mlx_take_along_axis(out MlxArray result, MlxArray input, MlxArray indices, int axis, MlxStream stream);
+
         [LibraryImport(LibraryName, EntryPoint = "mlx_take_axis")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_take_axis(out MlxArray result, MlxArray input, MlxArray indices, int axis, MlxStream stream);
@@ -8849,6 +8651,12 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
         [LibraryImport(LibraryName, EntryPoint = "mlx_quantized_matmul")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_quantized_matmul(out MlxArray result, MlxArray input, MlxArray weight, MlxArray scales, MlxArray biases, [MarshalAs(UnmanagedType.I1)] bool transpose, MlxOptionalInt groupSize, MlxOptionalInt bits, IntPtr mode, MlxStream stream);
+
+        [LibraryImport(LibraryName, EntryPoint = "mlx_gather_qmm")]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int mlx_gather_qmm(out MlxArray result, MlxArray x, MlxArray weight, MlxArray scales, MlxArray biases,
+            MlxArray lhsIndices, MlxArray rhsIndices, [MarshalAs(UnmanagedType.I1)] bool transpose, MlxOptionalInt groupSize,
+            MlxOptionalInt bits, IntPtr mode, [MarshalAs(UnmanagedType.I1)] bool sortedIndices, MlxStream stream);
 
         [LibraryImport(LibraryName, EntryPoint = "mlx_dequantize")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

@@ -452,11 +452,36 @@ namespace TensorSharp.Models
                     mappedHostViews++;
             }
 
+            // Routed-expert stacks in one of MLX's own layouts, on a model whose tensor executor runs its experts from the
+            // stack (PreloadsExpertStacksOnMlx): ONE device copy of each stack, made here in place of its members' copies. A
+            // decode row's gathered products and a prompt's per-expert slices read it; the members' host views are released.
+            var expertStacks = new List<(StackedExpertWeights Stack, QuantizedWeight[] Members)>();
+            var servedByStack = new HashSet<string>(StringComparer.Ordinal);
+            if (!offloadEnabled && PreloadsExpertStacksOnMlx)
+            {
+                foreach (var (stackName, stacked) in _stackedExpertWeights)
+                {
+                    if (!MlxQuantizedOps.IsStackedExpertFormat(stacked.GgmlType)) continue;
+                    string baseName = stackName.EndsWith(".weight", StringComparison.Ordinal) ? stackName[..^7] : stackName;
+                    var members = new QuantizedWeight[stacked.NumExperts];
+                    bool all = true;
+                    for (int e = 0; e < members.Length && all; e++)
+                    {
+                        string memberName = $"{baseName}.{e}.weight";
+                        all = _quantWeights.TryGetValue(memberName, out members[e]) && members[e].HasHostData
+                            && ShouldPreloadMlxQuantWeightToDevice(memberName, members[e]);
+                    }
+                    if (!all) continue;
+                    expertStacks.Add((stacked, members));
+                    for (int e = 0; e < members.Length; e++) servedByStack.Add($"{baseName}.{e}.weight");
+                }
+            }
+
             foreach (var kv in _quantWeights)
             {
                 string weightName = kv.Key;
                 QuantizedWeight qw = kv.Value;
-                if (!qw.HasHostData)
+                if (!qw.HasHostData || servedByStack.Contains(weightName))
                     continue;
 
                 // Skip weights the model keeps off the device or serves by another
@@ -568,6 +593,23 @@ namespace TensorSharp.Models
                         mappedHostViews--;
                 }
             }
+
+            foreach (var (stacked, members) in expertStacks)
+            {
+                MlxQuantizedOps.PreloadQuantizedWeight(mlxAllocator, stacked.Data, stacked.Data, stacked.GgmlType,
+                    stacked.PerExpertNe0, stacked.PerExpertNe1 * stacked.NumExperts, stacked.TotalRawBytes);
+                preloadedBytes += stacked.TotalRawBytes;
+                preloadedCount++;
+                foreach (QuantizedWeight member in members)
+                {
+                    bool wasMappedView = member.HasExternalHostView;
+                    member.ReleaseHostData();
+                    if (wasMappedView)
+                        mappedHostViews--;
+                }
+            }
+            if (expertStacks.Count > 0)
+                Console.WriteLine($"  MLX routed experts: {expertStacks.Count} stacks device-resident as one copy each (gathered decode products).");
 
             // Stacked-experts views are lazily uploaded by the batched-MoE matmul
             // path (no explicit preload). Register them as offloadable so any
@@ -937,6 +979,11 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual bool ShouldPreloadMlxQuantWeightToDevice(string weightName, QuantizedWeight weight)
             => true;
+
+        /// <summary>Whether this model's MLX execution runs routed experts in MLX's own quantized layouts from one device copy
+        /// of each stack (the shared runtime's tensor executor: gathered decode products, a prompt's per-expert slices), so the
+        /// loader preloads the stacks in place of their members. Default: no (the members' own copies).</summary>
+        protected virtual bool PreloadsExpertStacksOnMlx => false;
 
         protected bool CanUseGgmlQuantizedGetRows(int ggmlType)
         {

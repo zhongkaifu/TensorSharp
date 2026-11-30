@@ -123,6 +123,10 @@ namespace TensorSharp.Models
         protected override bool ShouldPreloadMlxQuantWeightToDevice(string weightName, QuantizedWeight weight)
             => !MoeOffload.IsOffloadedExpertWeightName(weightName) && base.ShouldPreloadMlxQuantWeightToDevice(weightName, weight);
 
+        /// <summary>The tensor executors read a stack in MLX's own layouts from its one device copy (MlxGraphExecutor), on one
+        /// device only: a layer split or tensor parallelism reads its experts per rank, as members.</summary>
+        protected override bool PreloadsExpertStacksOnMlx => _mesh == null || _mesh.IsSingleDevice;
+
         private static string ExpertName(int layer, string kind, int expert) => $"blk.{layer}.ffn_{kind}_exps.{expert}.weight";
 
         /// <summary>The layer and expert of a stacked expert's member name (<see cref="ExpertName"/>).</summary>

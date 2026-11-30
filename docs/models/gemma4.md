@@ -495,6 +495,26 @@ direct CUDA they replay as recorded kernel sequences. Sliding-window layers keep
 rows. On direct CUDA the routed experts of a decode row run as one fused region (`GraphFusion.GegluRoutedExperts`: the
 fused-stack MoE decode kernels with dp4a), which took 26B-A4B decode from 34 to 80 tok/s on an A40.
 
+A prompt step that reads only its sequences' last rows runs the E-series' KV-shared tail on those rows alone, as llama.cpp's
+graph does from `n_layer_kv_from_start` (`StandardDecoderModel.PrunesKvSharedRows`): the last 20 of E2B's 35 layers and 18 of
+E4B's 42 attend an earlier layer's cache and write none, so the other rows' work there is read by nothing. The stream, the
+per-layer embeddings and the positions are cut to the last rows before the tail, and each shared layer reads the last row of
+its source's mask. On an M5 Pro (`ggml_metal`) E2B Q8_0 pp512 went 4,439 -> 10,529 tok/s (llama.cpp 9,867) and E4B IQ4_XS
+2,231 -> 3,662 (llama.cpp 3,660), with the greedy text of every check prompt byte-identical; a 3.3K-token prompt's TTFT 771 -> 319 ms
+(E2B) and 1,449 -> 927 ms (E4B). Decode steps, verify windows, drafting steps and steps that read every row's logits keep every row.
+
+On one device a MoE layer norms its dense and routed outputs and adds them, as llama.cpp's graph does; tensor-parallel ranks
+keep `[dense | routed]` for their single all-reduce (one device had concatenated them too, and copied both halves back out).
+26B-A4B `ggml_metal` pp512 2,088 -> 2,228 tok/s (llama.cpp 2,218), the greedy text unchanged.
+
+On MLX the routed experts of one of MLX's own layouts (the QAT Q4_0 of 26B-A4B, Q4_K, Q8_0, ...) run from ONE device copy of
+each stack, which the loader makes in place of the members' copies: a decode row's top K and their weights stay on the device
+and its experts run as gathered products (`MlxGraphExecutor.TryGegluRoutedExperts`, MLX's `gather_qmm` with F16 activations,
+so the stack's F16 scales are not widened at every call), and a prompt's expert products slice the stack. 26B-A4B decode
+31.2 -> 73.5 tok/s (`ggml_metal` 80.3), peak wired memory unchanged (22 GB). The per-layer token table stays as its file's blocks
+on MLX, gathered exactly on the host (2.3-2.8 GB less MLX memory); a table whose host blocks were released is gathered from
+the executor's copy (`MlxGraphExecutor.QuantizedRows`), where the first step used to fail.
+
 ## 9. Memory and KV cache
 
 KV-shared layers own no cache. Every cache type the runtime serves works, the block-quantized ones included (`q8_0`,
@@ -595,6 +615,23 @@ parallelism shards by KV head); n-gram speculation still runs. Measured on an A4
 | E4B Q8_0, cuda | 69-74 | 1.0-2.1x | 21-83 % | 0.9-1.8x |
 | 12B UD-Q4_K_XL, ggml_cuda | 65-72 | 1.5-2.3x | 52-86 % | 0.7-1.4x |
 | 26B-A4B UD-Q4_K_XL, ggml_cuda | 114-141 | 0.9-1.4x | 44-89 % | 0.6-0.9x |
+
+On Apple silicon (M5 Pro; greedy, 400 tokens of an essay and of a code module) the head's default draft window is 3 on
+`ggml_metal` and 5 on MLX (`Gemma4RuntimeModel.SpecPreferredDraftWindow`). The speculator's 8 drafts make 9-row verifies, one
+row past ggml-metal's few-row products (`mul_mv_ext`, 2-8 rows; none for IQ4_XS), so each verify cost 2.2-2.9 plain steps
+and the head lost speed:
+
+| Model | `ggml_metal` 3 drafts (8) | MLX 5 drafts (8) |
+|---|---|---|
+| E2B Q8_0 | 1.25x / 1.98x (0.91 / 1.72) | 0.92x / 1.59x (0.89 / 1.34) |
+| E4B IQ4_XS | 1.14x / 1.83x (0.91 / 1.33) | 0.92x / 1.46x (0.92 / 1.15) |
+| 12B UD-Q4_K_XL | 1.68x / 2.32x (1.01 / 2.02) | 1.57x / 2.70x (1.28 / 2.47) |
+| 26B-A4B UD-Q4_K_XL | 1.25x / 1.64x (0.90 on the essay) | 0.93x / 1.26x (0.80 / 0.87) |
+
+(essay / code, decode speed against plain greedy; every output plain greedy's text but near-ties.) MLX's 26B-A4B verify
+windows, and the decode rows of concurrent requests, route their experts on the device (`MlxGraphExecutor.TryDeviceRoutedExperts`,
+up to 16 rows); they had read the routes back every layer (0.85-0.92x at every window, and four concurrent requests 63 tok/s
+in all against one alone's 68, now 120).
 
 Opt-in is the `--draft-model` file itself; opt-out (`--no-spec`) and tuning (`--spec-draft` / `--spec-pmin`) use the
 shared flags, which `TensorSharp.Cli` and `TensorSharp.Server` parse from the same
@@ -707,4 +744,8 @@ without tensor parallelism (Gemma4RuntimeTests.PlacementMatchesOneDevice, simula
   local layer over the legacy partition kernel). The other checkpoints and backends are above the legacy model.
 - The first long prefill of a fresh 12B / 26B-A4B process on `ggml_cuda` pays the graph compile for its step shape (and the
   lazy expert upload); warm prefill is 1.5-2.4x the legacy model's.
-- Metal, Vulkan, MLX and multi-GPU placements were not run on hardware for this migration.
+- Vulkan and multi-GPU placements were not run on hardware for this migration. Apple silicon (`ggml_metal`, `mlx`) was run
+  after it on an M5 Pro (48 GB, ggml `bb877c0c` / v1.1.1): E2B Q8_0, E4B IQ4_XS, 12B UD-Q4_K_XL and 26B-A4B UD-Q4_K_XL answer a
+  six-prompt greedy set (fact, arithmetic, Chinese, code, list, a 2.5K-word needle) correctly on both backends, MLX's text the
+  same as Metal's; before the fixes in sections 8 and 9 E2B and E4B failed their first step on MLX. MTP drafting, images and
+  audio were not rerun there.

@@ -104,6 +104,8 @@ namespace TensorSharp.MLX
             Tensor topIndices,
             Tensor routeWeights)
         {
+            // routerLogits [R, E]; topIndices [R * K] (row r's K at r * K, in no particular order); routeWeights [R, K] in the
+            // same order: each row's top K logits, softmaxed over those K (the renormalized softmax of the K).
             if (routerLogits == null || topIndices == null || routeWeights == null)
                 return false;
             if (routerLogits.Storage is not MlxStorage
@@ -114,15 +116,13 @@ namespace TensorSharp.MLX
                 || topIndices.ElementType != DType.Int32
                 || routeWeights.ElementType != DType.Float32)
                 return false;
-            if (routerLogits.DimensionCount != 2 || routerLogits.Sizes[0] != 1)
+            if (routerLogits.DimensionCount != 2 || routeWeights.DimensionCount != 2)
                 return false;
-            if (topIndices.DimensionCount != 1) return false;
-            if (routeWeights.DimensionCount != 2 || routeWeights.Sizes[0] != 1)
-                return false;
-            int K = checked((int)topIndices.Sizes[0]);
+            int rows = checked((int)routerLogits.Sizes[0]);
             int numExperts = checked((int)routerLogits.Sizes[1]);
-            if (K <= 0 || K >= numExperts) return false;
-            if (routeWeights.Sizes[1] != K) return false;
+            int K = checked((int)routeWeights.Sizes[1]);
+            if (rows <= 0 || K <= 0 || K >= numExperts || routeWeights.Sizes[0] != rows || topIndices.ElementCount() != (long)rows * K)
+                return false;
 
             return MlxWorker.Shared.Invoke(() =>
             {
@@ -130,8 +130,8 @@ namespace TensorSharp.MLX
                 MlxNative.MlxArray neg = default;
                 MlxNative.MlxArray partIdx = default;
                 MlxNative.MlxArray topIdx2d = default;
-                MlxNative.MlxArray topIdx1d = default;
-                MlxNative.MlxArray topIdx1dInt = default;
+                MlxNative.MlxArray topIdxInt = default;
+                MlxNative.MlxArray topIdxFlat = default;
                 MlxNative.MlxArray topLogits = default;
                 MlxNative.MlxArray softmaxed = default;
                 try
@@ -139,26 +139,23 @@ namespace TensorSharp.MLX
                     logitsView = GetView(routerLogits);
                     // Negate so argpartition's "k smallest" gives top-K largest.
                     neg = MlxNative.Unary(MlxNative.MlxUnaryOp.Neg, logitsView);
-                    // [1, numExperts] uint32 — first K positions are top-K largest.
+                    // [R, numExperts] uint32 — each row's first K positions are its top-K largest.
                     partIdx = MlxNative.ArgPartitionAxis(neg, K - 1, axis: 1);
-                    // Slice first K → [1, K]
                     topIdx2d = MlxNative.Slice(
                         partIdx,
                         starts: new[] { 0, 0 },
-                        stops: new[] { 1, K },
+                        stops: new[] { rows, K },
                         strides: new[] { 1, 1 });
-                    // Reshape to [K] for the batched MoE kernel.
-                    topIdx1d = MlxNative.Reshape(topIdx2d, new[] { K });
-                    // Cast uint32 → int32 (the batched kernel expects int32 indices).
-                    topIdx1dInt = MlxNative.Astype(topIdx1d, DType.Int32);
-                    // Gather the top-K logits and softmax them (normalized within
-                    // the K selected experts — matches the Qwen3.5 _normTopKProb
-                    // host-side semantics).
-                    topLogits = MlxNative.TakeAxis(logitsView, topIdx1dInt, axis: 1);
+                    // Cast uint32 → int32 (the batched kernels expect int32 indices).
+                    topIdxInt = MlxNative.Astype(topIdx2d, DType.Int32);
+                    // Gather each row's top-K logits and softmax them (normalized within the K selected experts — matches
+                    // the Qwen3.5 _normTopKProb host-side semantics).
+                    topLogits = MlxNative.TakeAlongAxis(logitsView, topIdxInt, axis: 1);
                     softmaxed = MlxNative.SoftmaxLastAxis(topLogits);
+                    topIdxFlat = MlxNative.Reshape(topIdxInt, new[] { rows * K });
 
-                    SetDeviceResult(topIndices, topIdx1dInt);
-                    topIdx1dInt = default;
+                    SetDeviceResult(topIndices, topIdxFlat);
+                    topIdxFlat = default;
                     SetDeviceResult(routeWeights, softmaxed);
                     softmaxed = default;
                     return true;
@@ -173,8 +170,8 @@ namespace TensorSharp.MLX
                     MlxNative.FreeArray(neg);
                     MlxNative.FreeArray(partIdx);
                     MlxNative.FreeArray(topIdx2d);
-                    MlxNative.FreeArray(topIdx1d);
-                    MlxNative.FreeArray(topIdx1dInt);
+                    MlxNative.FreeArray(topIdxInt);
+                    MlxNative.FreeArray(topIdxFlat);
                     MlxNative.FreeArray(topLogits);
                     MlxNative.FreeArray(softmaxed);
                 }

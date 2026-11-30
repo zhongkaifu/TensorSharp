@@ -249,11 +249,144 @@ namespace TensorSharp.MLX
         // bounds check or is rewritten to match the actual GGUF layout.
         public static bool SupportsBatchedMoeMatmul(int ggmlType)
         {
-            return ggmlType == (int)GgmlTensorType.IQ2_XXS;
+            // IQ2_XXS, and IQ2_S / IQ3_S: the down experts of the UD IQ2_XXS quants (MlxNative.IQuantMoeMatmulBatched).
+            return MlxNative.SupportsIQuantMoeMatmulBatched(ggmlType);
         }
 
-        // Batched IQ2_XXS MoE matmul. Replaces K separate per-expert
-        // matmul dispatches with a single Metal kernel.
+        /// <summary>
+        /// Routed-expert stacks in one of MLX's own quantized layouts (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K repacked to
+        /// affine groups, MXFP4): the stack is ONE device copy, which a decode row's routes read through gather_qmm with their
+        /// ids on the device (<see cref="TryGatherExpertMatmul"/>) and a prompt's per-expert products through slices of it
+        /// (<see cref="TryAddmmStackedExpert"/>), so the members never get copies of their own.
+        /// </summary>
+        public static bool IsStackedExpertFormat(int ggmlType)
+            => ggmlType is (int)GgmlTensorType.Q4_0 or (int)GgmlTensorType.Q4_1 or (int)GgmlTensorType.Q5_0 or (int)GgmlTensorType.Q5_1
+                or (int)GgmlTensorType.Q8_0 or (int)GgmlTensorType.Q4_K or (int)GgmlTensorType.Q5_K or (int)GgmlTensorType.MXFP4;
+
+        /// <summary>The stack's device copy where the loader made one (ModelBase preloads the shared runtime's stacks in
+        /// place of their members), else null: a stack is never copied on first use beside members that have copies.</summary>
+        private static DeviceWeight ExpertStack(int deviceId, IntPtr stackKey, IntPtr stackData, int ggmlType, long ne0, long ne1,
+            int experts, long totalRawBytes)
+        {
+            if (!IsStackedExpertFormat(ggmlType) || experts <= 0 || stackKey == IntPtr.Zero) return null;
+            DeviceWeight w;
+            lock (Sync)
+            {
+                if (!Cache.TryGetValue(new CacheKey(deviceId, stackKey), out LinkedListNode<DeviceWeight> node)) return null;
+                w = node.Value;
+            }
+            return w.GgmlType == ggmlType && w.Ne0 == ne0 && w.Ne1 == (long)experts * ne1
+                   && w.Weight.IsValid && w.Scales.IsValid && w.GroupSize > 0 && w.Bits > 0 ? w : null;
+        }
+
+        /// <summary>Whether a stacked-expert weight has its one device copy (<see cref="IsStackedExpertFormat"/>).</summary>
+        public static bool HasResidentExpertStack(MlxAllocator allocator, IntPtr stackKey, int ggmlType, long ne0, long ne1, int experts)
+            => allocator != null && ExpertStack(allocator.DeviceId, stackKey, IntPtr.Zero, ggmlType, ne0, ne1, experts, 0) != null;
+
+        /// <summary>
+        /// The routes' products over a stacked-expert weight (<see cref="IsStackedExpertFormat"/>): row r of
+        /// <paramref name="result"/> [routes, ne1] is x[lhs[r]] (x [xRows, ne0]; one shared row without
+        /// <paramref name="lhsIndices"/>) times expert rhs[r]'s matrix, every route in one gather_qmm with the ids on the device.
+        /// </summary>
+        public static bool TryGatherExpertMatmul(Tensor result, Tensor x, Tensor lhsIndices, Tensor rhsIndices, IntPtr stackKey,
+            IntPtr stackData, int ggmlType, long ne0, long ne1, int experts, long totalRawBytes)
+        {
+            if (result?.Storage is not MlxStorage resultStorage || x?.Storage is not MlxStorage xStorage
+                || rhsIndices?.Storage is not MlxStorage rhsStorage || (lhsIndices != null && lhsIndices.Storage is not MlxStorage))
+                return false;
+            if (result.ElementType != DType.Float32 || x.ElementType != DType.Float32 || rhsIndices.ElementType != DType.Int32
+                || (lhsIndices != null && lhsIndices.ElementType != DType.Int32)
+                || !result.IsContiguous() || !x.IsContiguous() || !rhsIndices.IsContiguous() || (lhsIndices != null && !lhsIndices.IsContiguous()))
+                return false;
+            long routes = rhsIndices.ElementCount();
+            if (result.ElementCount() != routes * ne1 || x.ElementCount() % ne0 != 0 || (lhsIndices != null && lhsIndices.ElementCount() != routes))
+                return false;
+            int xRows = checked((int)(x.ElementCount() / ne0));
+            if (lhsIndices == null && xRows != 1) return false;
+            DeviceWeight w = ExpertStack(resultStorage.DeviceId, stackKey, stackData, ggmlType, ne0, ne1, experts, totalRawBytes);
+            if (w == null) return false;
+
+            MlxNative.MlxArray xv = default, x3 = default, lhs = default, rhs = default, w3 = default, s3 = default, b3 = default,
+                product = default, flat = default, half = default, wide = default;
+            try
+            {
+                xv = xStorage.CreateArrayView(x);
+                // F16 activations where the stack's scales are F16: an F32 product promotes the scales and biases of EVERY expert
+                // in the stack to F32 on each call (MLX casts its operands to the result type), which made a 26B-A4B decode
+                // 1.5x slower than one product a chosen expert.
+                bool halfActivations = w.HalfAffine && string.Equals(w.Mode, MlxAffineMode, StringComparison.Ordinal);
+                if (halfActivations) half = MlxNative.Astype(xv, DType.Float16);
+                x3 = MlxNative.Reshape(halfActivations ? half : xv, new[] { xRows, 1, checked((int)ne0) });
+                rhs = rhsStorage.CreateArrayView(rhsIndices);
+                if (lhsIndices != null) lhs = ((MlxStorage)lhsIndices.Storage).CreateArrayView(lhsIndices);
+                w3 = ReshapeExperts(w.Weight, experts);
+                s3 = ReshapeExperts(w.Scales, experts);
+                if (w.Biases.IsValid) b3 = ReshapeExperts(w.Biases, experts);
+                product = MlxNative.GatherQuantizedMatmul(x3, w3, s3, b3, lhs, rhs, w.GroupSize, w.Bits, w.Mode, sortedIndices: false);
+                if (halfActivations) wide = MlxNative.Astype(product, DType.Float32);
+                flat = MlxNative.Reshape(halfActivations ? wide : product, new[] { checked((int)routes), checked((int)ne1) });
+                SetDeviceResult(result, flat);
+                flat = default;
+                return true;
+            }
+            finally
+            {
+                foreach (MlxNative.MlxArray a in new[] { xv, x3, lhs, rhs, w3, s3, b3, product, flat, half, wide }) MlxNative.FreeArray(a);
+            }
+        }
+
+        /// <summary>One expert's product over a stacked-expert weight (<see cref="IsStackedExpertFormat"/>): x [rows, ne0] times
+        /// rows [expert * ne1, (expert + 1) * ne1) of the stack's one device copy, [rows, ne1].</summary>
+        public static bool TryAddmmStackedExpert(Tensor result, Tensor input, IntPtr stackKey, IntPtr stackData, int ggmlType,
+            long ne0, long ne1, int experts, long totalRawBytes, int expert)
+        {
+            if ((uint)expert >= (uint)experts) return false;
+            if (!TryValidateMatmul(result, input, ne0, ne1, out MlxStorage resultStorage, out MlxStorage inputStorage, out int rows))
+                return false;
+            DeviceWeight w = ExpertStack(resultStorage.DeviceId, stackKey, stackData, ggmlType, ne0, ne1, experts, totalRawBytes);
+            if (w == null) return false;
+            var slice = new DeviceWeight
+            {
+                DeviceId = w.DeviceId, GgmlType = w.GgmlType, Ne0 = ne0, Ne1 = ne1, GroupSize = w.GroupSize, Bits = w.Bits, Mode = w.Mode,
+                HalfAffine = w.HalfAffine,
+            };
+            MlxNative.MlxArray inputView = default, output = default;
+            try
+            {
+                int first = checked((int)(expert * ne1)), last = checked((int)((expert + 1) * ne1));
+                slice.Weight = SliceRows(w.Weight, first, last);
+                slice.Scales = SliceRows(w.Scales, first, last);
+                if (w.Biases.IsValid) slice.Biases = SliceRows(w.Biases, first, last);
+                inputView = inputStorage.CreateArrayView(input);
+                output = AffineQuantizedMatmul(inputView, slice, rows);
+                SetDeviceResult(result, output);
+                output = default;
+                return true;
+            }
+            finally
+            {
+                MlxNative.FreeArray(inputView);
+                MlxNative.FreeArray(output);
+                slice.Dispose();
+            }
+        }
+
+        private static MlxNative.MlxArray ReshapeExperts(MlxNative.MlxArray stacked, int experts)
+        {
+            int[] shape = MlxNative.GetArrayShape(stacked);
+            if (shape.Length != 2 || shape[0] % experts != 0)
+                throw new InvalidOperationException($"A stacked-expert array of shape [{string.Join(", ", shape)}] does not split into {experts} experts.");
+            return MlxNative.Reshape(stacked, new[] { experts, shape[0] / experts, shape[1] });
+        }
+
+        private static MlxNative.MlxArray SliceRows(MlxNative.MlxArray stacked, int first, int last)
+        {
+            int[] shape = MlxNative.GetArrayShape(stacked);
+            return MlxNative.Slice(stacked, new[] { first, 0 }, new[] { last, shape[1] }, new[] { 1, 1 });
+        }
+
+        // Batched IQ2_XXS / IQ2_S / IQ3_S MoE matmul (MlxNative.IQuantMoeMatmulBatched).
+        // Replaces K separate per-expert matmul dispatches with a single Metal kernel.
         //
         // - For gate / up projections: pass sharedInput=true. `input` is
         //   the [1, inDim] decode token; the kernel applies each expert's
@@ -286,8 +419,7 @@ namespace TensorSharp.MLX
             long perExpertNe1,
             int numExperts)
         {
-            // Only IQ2_XXS implemented for now.
-            if (ggmlType != (int)GgmlTensorType.IQ2_XXS) return false;
+            if (!MlxNative.SupportsIQuantMoeMatmulBatched(ggmlType)) return false;
             if (result == null || input == null || expertIndices == null) return false;
             if (result.Storage is not MlxStorage resultStorage) return false;
             if (input.Storage is not MlxStorage inputStorage) return false;
@@ -328,8 +460,7 @@ namespace TensorSharp.MLX
             {
                 inputView = inputStorage.CreateArrayView(input);
                 indicesView = indicesStorage.CreateArrayView(expertIndices);
-                output = MlxNative.Iq2XxsMoeMatmulBatchedFusedGateUpSilu(
-                    inputView, gate.Weight, up.Weight, indicesView, K, inDim, outDim);
+                output = MlxNative.IQuantMoeGateUpSilu(inputView, gate.Weight, up.Weight, indicesView, ggmlType, K, inDim, outDim);
                 SetDeviceResult(result, output);
                 output = default;
                 return true;
@@ -410,9 +541,7 @@ namespace TensorSharp.MLX
                 }
                 else
                 {
-                    output = sharedInput
-                        ? MlxNative.Iq2XxsMoeMatmulBatched(inputView, weight.Weight, indicesView, K, inDim, outDim)
-                        : MlxNative.Iq2XxsMoeMatmulBatchedRowed(inputView, weight.Weight, indicesView, K, inDim, outDim);
+                    output = MlxNative.IQuantMoeMatmulBatched(inputView, weight.Weight, indicesView, ggmlType, K, inDim, outDim, rowed: !sharedInput);
                 }
                 SetDeviceResult(result, output);
                 output = default;

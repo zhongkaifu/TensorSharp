@@ -24,6 +24,26 @@ namespace TensorSharp.Models
 
         protected override bool DecodeStepsAdvance => true;
 
+        /// <summary>The E-series KV-shared tail (E2B's last 20 of 35 layers, E4B's 18 of 42) runs a prompt step's last rows only,
+        /// as llama.cpp's graph does from n_layer_kv_from_start.</summary>
+        protected override bool PrunesKvSharedRows => true;
+
+        /// <summary>The per-layer token table is only ever gathered (a step's tokens' rows, never a product): MLX keeps it as its
+        /// file's blocks, gathered exactly on the host, instead of a repacked device copy (2.3 GB on E2B, 2.8 GB on E4B), as
+        /// llama.cpp keeps it in host memory.</summary>
+        protected override bool ShouldPreloadMlxQuantWeightToDevice(string weightName, QuantizedWeight weight)
+            => !string.Equals(weightName, "per_layer_token_embd.weight", StringComparison.Ordinal)
+               && base.ShouldPreloadMlxQuantWeightToDevice(weightName, weight);
+
+        /// <summary>The step's per-layer embeddings [ple, layers, rows] follow its rows to each sequence's last one.</summary>
+        protected override void PruneStepRows(GraphStep step)
+        {
+            if (_pleDim <= 0 || !_stepPle.TryGetValue(step, out StrongBox<int> ple)) return;
+            long width = (long)_pleDim * Config.NumLayers;
+            int last = EmitLastRows(step, step.Reshape(ple.Value, width, step.Rows), (int)width);
+            ple.Value = step.Reshape(step.Cont(last), _pleDim, Config.NumLayers, step.Sequences);
+        }
+
         // ---------------------------------------------------------------- stream input
 
         /// <summary>The embedded rows times sqrt(n_embd) (media rows as the encoder made them: legacy scaled the embedding before
@@ -75,7 +95,9 @@ namespace TensorSharp.Models
             if (stepTokens.Length != rows)
                 throw new InvalidOperationException($"{Config.Architecture}: {stepTokens.Length} tokens for a step of {rows} rows.");
             const string table = "per_layer_token_embd.weight";
-            if (_quantWeights.TryGetValue(table, out QuantizedWeight q) && !GathersOnDevice(q.GgmlType))
+            // A table whose host blocks were released after upload (MLX repacks Q8_0, Q5_K, ... into its own copy) is gathered
+            // in the graph, from the executor's resident copy.
+            if (_quantWeights.TryGetValue(table, out QuantizedWeight q) && q.HasHostData && !GathersOnDevice(q.GgmlType))
             {
                 float[] gathered = GatherPleRows(q, stepTokens, width);
                 int input = step.InputF32(gathered, width, rows);
@@ -109,9 +131,16 @@ namespace TensorSharp.Models
             long rowBytes = NativeDequant.RowSize(table.GgmlType, table.Ne0);
             fixed (float* dst = rows)
             {
-                byte* basePtr = (byte*)table.Data.ToPointer();
-                for (int i = 0; i < tokens.Length; i++)
-                    ManagedQuantizedOps.DequantizeRowToFloat32(table.GgmlType, (IntPtr)(basePtr + tokens[i] * rowBytes), dst + i * width, (int)width);
+                nint basePtr = table.Data, rowsPtr = (nint)dst;
+                int type = table.GgmlType;
+                // A prompt's rows in parallel (each its own dequantization: the same values either way).
+                if (tokens.Length >= 64)
+                    System.Threading.Tasks.Parallel.For(0, tokens.Length, i => Row(i));
+                else
+                    for (int i = 0; i < tokens.Length; i++) Row(i);
+
+                void Row(int i) => ManagedQuantizedOps.DequantizeRowToFloat32(type, (IntPtr)((byte*)basePtr + tokens[i] * rowBytes),
+                    (float*)rowsPtr + i * width, (int)width);
             }
             return rows;
         }
@@ -181,15 +210,23 @@ namespace TensorSharp.Models
             return normed;
         }
 
-        /// <summary>The dense GeGLU feed-forward; a MoE layer's output is [dense | routed] along ne0 (two partials the runtime
-        /// reduces as one), which <see cref="EmitBlockOutput"/> norms apart.</summary>
+        /// <summary>The dense GeGLU feed-forward. A MoE layer's output on one device is post_ffw_norm_1(dense) +
+        /// post_ffw_norm_2(routed), as llama.cpp's graph adds them; across tensor-parallel ranks it is [dense | routed] along ne0
+        /// (two partials the runtime reduces as one), which <see cref="EmitBlockOutput"/> norms apart once they are summed. (One
+        /// device had taken the concatenation too, and two copies back out of it: three kernels a MoE layer every decode token.)</summary>
         protected override int EmitFeedForward(GraphStep step, int layer, int x, int context)
         {
             int dense = EmitGegluFfn(step, layer, x);
             if (!IsMoeLayer(layer)) return dense;
             int routed = EmitRoutedExperts(step, layer, context);
+            if (!ReducesFeedForward(step))
+                return step.Op(GraphOp.Add, step.RmsNorm(dense, FirstWeight(layer, "post_ffw_norm_1.weight", "ffn_post_norm_1.weight")),
+                    step.RmsNorm(routed, FirstWeight(layer, "post_ffw_norm_2.weight", "ffn_post_norm_2.weight")));
             return step.Op(GraphOp.Concat, stackalloc[] { dense, routed }, stackalloc long[] { 0 });
         }
+
+        /// <summary>Whether the runtime all-reduces this step's feed-forward output (a tensor-parallel rank's partials).</summary>
+        private static bool ReducesFeedForward(GraphStep step) => step.Degree > 1;
 
         protected override int EmitFeedForward(GraphStep step, int layer, int x) => EmitFeedForward(step, layer, x, -1);
 
@@ -297,7 +334,7 @@ namespace TensorSharp.Models
             if (site == BlockSite.Mixer) return base.EmitBlockOutput(step, layer, stream, site, context, output);
             int rows = step.Rows, hidden = Config.HiddenSize;
             int ffn = output;
-            if (IsMoeLayer(layer))
+            if (IsMoeLayer(layer) && ReducesFeedForward(step))
             {
                 int dense = step.Cont(step.View2(output, hidden, rows, 2L * hidden * F, 0));
                 int routed = step.Cont(step.View2(output, hidden, rows, 2L * hidden * F, hidden * F));

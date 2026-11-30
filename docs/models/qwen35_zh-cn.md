@@ -539,6 +539,7 @@ decode 每步对所有运行中的序列只跑一张图：每个序列的行读�
 
 M5 Pro（48 GB）实测：Qwen3.8-27B GGUF，DFlash2 Q4_K_M 草稿模型（`--spec-draft 7`），2.3K token 提示，512 token 回答；推测解码数据为同一进程的第二个请求（核函数已编译）。
 
+- **UD IQ2_XXS MoE 量化的路由专家。** Qwen3.6-35B-A3B UD-IQ2_XXS 的 gate/up 专家是 IQ2_XXS，down 专家是 IQ2_S（37 层）与 IQ3_S（3 层），而 MLX 只有 IQ2_XXS 的批量路由专家核函数：每个解码层都要把路由 logits 读回主机来路由，再逐个运行 8 个 down 乘积。现在批量核函数覆盖这三种格式（`MlxNative.IQuantMoeMatmulBatched`：在所选专家的偏移处使用逐权重核函数的点积，每条路由的结果与该专家单独的乘积逐位一致），IQ2_XXS 的 gate/up 乘积在同一布局上融合了 SiLU：解码 38.1 -> 86.0 tok/s（ggml_metal 86.9，llama.cpp 85.5），6 个提示的质量集结果不变。
 - **低比特格式上 GPU。** Unsloth 的 UD-IQ3_XXS 在 10.9 GB 中有 1.2 GB 是 Q2_K、Q3_K、IQ2_XS、IQ1_S、IQ1_M，此前 MLX 没有对应核函数，走 CPU 托管反量化。现在都有了设备核函数（`MlxLowBitQuantKernels.cs`，反量化运算与 `ManagedQuantizedOps` 一致）：解码 1.8 -> 15.7 tok/s。
 - **预填充。** 原始 i-quant 在 32 行以上时先把权重分片反量化为 F16，再用 MLX GEMM（`TS_MLX_IQ_DEQUANT_GEMM_MIN_ROWS`），与 Q6_K、IQ4_XS 的做法一致：2.3K token 预填充 361 s -> 6.05 s（ggml_metal 7.0 s）。
 - **验证窗口。** 2-31 行走少行核函数（`TS_MLX_IQ_FEWROW_MAX_ROWS`），现在的布局与 ggml-metal 的少行 MMA 核函数相同：threadgroup 内各 simdgroup 切分 K，每个 lane 把一块中自己的 16 个权重只解码一次、直接放进 simdgroup 矩阵寄存器（F32），最后把各部分块相加一次。被替换的核函数把 64 列解码结果暂存在 threadgroup 内存里，每 64 个权重一对 barrier；即使解码几乎不花时间，8 行前向的 128 ms 里它仍占 106 ms。8 行前向 128 -> 79 ms（ggml_metal 87），2 行 159 -> 75，16 行 212 -> 151（ggml_metal 153），31 行 383 -> 279；验证窗口 155 -> 92 ms（ggml_metal 88）。IQ4_XS 与 Q6_K 解码 8 个值时只读一次缩放，不再逐值读取。
