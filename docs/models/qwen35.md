@@ -516,7 +516,11 @@ are read through the `ffmpeg` / `ffprobe` executables
 
 Loading the projector encodes one small blank frame pair on a GGML GPU backend (`WarmUp`, about 0.4 s), so
 the first clip does not pay the tower's one-time device setup (about 10 s on CUDA beside the language model).
-`TS_QWEN_VISION_WARMUP=0` skips it.
+`TS_QWEN_VISION_WARMUP=0` skips it. Beside a language model that serves routed experts from the host (offloaded or
+tiered expert layers, such as Qwen 3.8 Flash Next on a 48 GB Mac) the tower does not warm up, and its device copies
+are dropped once a request's images and clips are encoded: kept resident, they took 1.4 GB from the memory the
+experts are read through, and after a long prompt four concurrent Flash Next requests decoded 49 tok/s in all
+instead of 67.
 
 A clip sent again (an OpenAI client resends the whole data URI with every follow-up question) reuses the frames the
 server already sampled from it: the last 16 clips are remembered by content, sampling and upload directory, and an

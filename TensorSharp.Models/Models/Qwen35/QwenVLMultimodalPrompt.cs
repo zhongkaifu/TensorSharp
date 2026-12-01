@@ -87,32 +87,41 @@ namespace TensorSharp.Models
             var processor = new Qwen35ImageProcessor(encoder.PatchSize, encoder.SpatialMergeSize);
             var cachedEmbeddings = new List<IMediaEmbedding>();
             var spans = new List<QwenVLVisionSpan>();
-            foreach (var (message, items) in layouts)
+            try
             {
-                foreach (var item in items)
+                foreach (var (message, items) in layouts)
                 {
-                    if (!item.IsVideo)
+                    foreach (var item in items)
                     {
-                        var cached = GetOrCreateQwenVLVisionEmbedding(context, encoder, processor, message.ImagePaths[item.ImageIndex]);
-                        cachedEmbeddings.Add(cached);
-                        spans.Add(new QwenVLVisionSpan(imagePadId, cached.TokenCount, cached.GridHeight, cached.GridWidth));
-                        continue;
-                    }
+                        if (!item.IsVideo)
+                        {
+                            var cached = GetOrCreateQwenVLVisionEmbedding(context, encoder, processor, message.ImagePaths[item.ImageIndex]);
+                            cachedEmbeddings.Add(cached);
+                            spans.Add(new QwenVLVisionSpan(imagePadId, cached.TokenCount, cached.GridHeight, cached.GridWidth));
+                            continue;
+                        }
 
-                    // One clip is resized as a whole: the Qwen3-VL video processor fits
-                    // the padded frame count against a total-pixel budget, and every
-                    // pair of the clip shares that size (its frames come from one file).
-                    var groups = item.Groups!;
-                    string firstFrame = message.ImagePaths[groups[0].First];
-                    var (width, height) = Qwen35ImageProcessor.ReadImageDimensions(firstFrame);
-                    var (resizedH, resizedW) = processor.SmartResizeVideo(
-                        groups.Count * QwenVideoFrames.TemporalPatchSize, height, width);
-                    foreach (var cached in GetOrCreateQwenVLVideoEmbeddings(context, encoder, processor, message, groups, resizedH, resizedW))
-                    {
-                        cachedEmbeddings.Add(cached);
-                        spans.Add(new QwenVLVisionSpan(videoPadId, cached.TokenCount, cached.GridHeight, cached.GridWidth));
+                        // One clip is resized as a whole: the Qwen3-VL video processor fits
+                        // the padded frame count against a total-pixel budget, and every
+                        // pair of the clip shares that size (its frames come from one file).
+                        var groups = item.Groups!;
+                        string firstFrame = message.ImagePaths[groups[0].First];
+                        var (width, height) = Qwen35ImageProcessor.ReadImageDimensions(firstFrame);
+                        var (resizedH, resizedW) = processor.SmartResizeVideo(
+                            groups.Count * QwenVideoFrames.TemporalPatchSize, height, width);
+                        foreach (var cached in GetOrCreateQwenVLVideoEmbeddings(context, encoder, processor, message, groups, resizedH, resizedW))
+                        {
+                            cachedEmbeddings.Add(cached);
+                            spans.Add(new QwenVLVisionSpan(videoPadId, cached.TokenCount, cached.GridHeight, cached.GridWidth));
+                        }
                     }
                 }
+            }
+            finally
+            {
+                // Beside a language model that serves experts from the host, the tower's device copies go once the request's
+                // media are encoded (Qwen35VisionEncoder.WarmUp says why).
+                encoder.ReleaseDeviceCopiesWhenHostServesExperts();
             }
 
             var padIds = new HashSet<int> { imagePadId };

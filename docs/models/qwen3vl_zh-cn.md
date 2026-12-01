@@ -97,7 +97,8 @@ Qwen3-VL 的视觉塔就是 Qwen 3.5 的：27 个宽 1152 的 block，16 个宽 
 一段视频的帧对一起编码（`Qwen35VisionEncoder.EncodeVideoPairs`）：帧并行解码，在 GGML 后端上合并图每次最多堆叠
 `TS_QWEN_VISION_BATCH_PATCHES`（8,192）个 patch 的帧对，attention 仍限于每对之内。在 GGML GPU 后端上加载投影器时会
 编码一对小的空白帧（`WarmUp`，约 0.4 s），这样第一段视频不必承担视觉塔一次性的设备初始化（在 CUDA 上与语言模型同时
-运行时约 10 s）；`TS_QWEN_VISION_WARMUP=0` 跳过它。
+运行时约 10 s）；`TS_QWEN_VISION_WARMUP=0` 跳过它。语言模型从主机内存提供路由专家时，视觉塔既不预热，也不在请求的
+媒体编码完成后保留设备副本（见 Qwen 3.5 页面）。
 
 在 OpenCvSharp 原生库无法加载的地方（并非每个平台都提供该库），改用 `ffmpeg` 和 `ffprobe` 可执行文件读帧
 （[`FfmpegVideoDecoder`](../../TensorSharp.Models/Media/Desktop/FfmpegVideoDecoder.cs)；`TS_FFMPEG` / `TS_FFPROBE`，

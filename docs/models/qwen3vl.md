@@ -101,7 +101,9 @@ A clip's pairs are encoded together (`Qwen35VisionEncoder.EncodeVideoPairs`): th
 and, on the GGML backends, the merged graph stacks up to `TS_QWEN_VISION_BATCH_PATCHES` (8,192) patches of pairs per
 call, with attention kept within each pair. Loading the projector encodes one small blank frame pair on a GGML GPU
 backend (`WarmUp`, about 0.4 s), so the first clip does not pay the tower's one-time device setup (about 10 s on CUDA
-beside the language model); `TS_QWEN_VISION_WARMUP=0` skips it.
+beside the language model); `TS_QWEN_VISION_WARMUP=0` skips it. Beside a language model that serves routed experts
+from the host, the tower neither warms up nor keeps its device copies after a request's media are encoded (see the
+Qwen 3.5 page).
 
 Where OpenCvSharp's native library does not load (it is not shipped for every platform), frames are read through the
 `ffmpeg` and `ffprobe` executables instead
