@@ -166,7 +166,7 @@ namespace TensorSharp.Models.SharedDiffusion
                     var (w, h) = job.Canvas.Sampling;
                     LatentPosterior source = first != null && job.VaeCopies[0].Width == w && job.VaeCopies[0].Height == h
                         ? first
-                        : vae.Encode(_family.ResizeOutput(job.Mask.Reference, w, h), ct);
+                        : vae.Encode(_family.ResizeOutput(job.Inputs[0], w, h), ct);
                     if (source.Shape != job.Target)
                         throw new InvalidOperationException($"The mask's source encodes to {source.Shape}, not the target's {job.Target}.");
                     sourceRows = _family.ToRows(policy.SourceLatent(source));
@@ -406,6 +406,7 @@ namespace TensorSharp.Models.SharedDiffusion
             job.Pictures = new PresentedImage[job.Inputs.Length];
             for (int i = 0; i < job.Inputs.Length; i++)
             {
+                if (mask != null) job.Inputs[i] = mask.ForConditioning(job.Inputs[i]);
                 job.Pictures[i] = _family.References.ForVision(job.Inputs[i], i, job.Canvas);
                 job.VaeCopies[i] = _family.References.ForVae(job.Inputs[i], i, job.Canvas);
             }

@@ -749,6 +749,12 @@ namespace TensorSharp.Cli
                 new OptionHelp("--mask-crop-padding <pixels>",
                     "Context around the selected crop, in source pixels (0-16384). Default: 64.",
                     "--mask-crop-padding 96"),
+                new OptionHelp("--mask-preserve-source-alpha",
+                    "Keep the source opacity while making a masked color edit.",
+                    "--mask edit.png --mask-preserve-source-alpha"),
+                new OptionHelp("--mask-foreground-matte <file>",
+                    "Use an independent, source-sized opaque grayscale matte as the new masked foreground alpha.",
+                    "--mask edit.png --mask-foreground-matte coverage.png"),
                 new OptionHelp("--keep-source-size",
                     "Qwen-Image-2.1 or MiniMax-H3-Image edit: return the first --image's exact width and height, so an edit of an edit keeps " +
                     "its size. Sampling uses about the image's own area at about its aspect ratio (Qwen-Image-2.1: at least " +

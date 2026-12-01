@@ -162,6 +162,26 @@ public class UploadRootConfinementTests : IDisposable
         Assert.Equal(mask.Alpha, p.Mask.Alpha);
     }
 
+    [Fact]
+    public async Task ImageEdit_ForegroundMatteUsesIndependentConfinedUpload()
+    {
+        var gray = new TensorSharp.Models.QwenImage.RgbImage(1, 1, new float[] { .25f, .25f, .25f });
+        var mask = new TensorSharp.Models.QwenImage.RgbImage(1, 1, new float[] { 1, 1, 1 });
+        TensorSharp.Models.QwenImage.ImageIO.SavePng(Path.Combine(_uploadRoot, "mask.png"), mask);
+        TensorSharp.Models.QwenImage.ImageIO.SavePng(Path.Combine(_uploadRoot, "coverage.png"), gray);
+        var p = new TensorSharp.Models.QwenImage.QwenImageParams();
+        await Adapter().ReadUploadedMaskAsync(JsonSerializer.SerializeToElement(
+            new { maskPath = "mask.png", maskForegroundMattePath = "coverage.png" }), p, CancellationToken.None);
+        Assert.Equal(1f, p.Mask.Pixels[0]);
+        Assert.Equal(64f / 255f, p.ForegroundMatte.Pixels[0]);
+
+        TensorSharp.Models.QwenImage.ImageIO.SavePng(Path.Combine(_baseDir, "private.png"), gray);
+        var error = await Assert.ThrowsAsync<TensorSharp.Chat.WebUiRequestRejectedException>(() => Adapter().ReadUploadedMaskAsync(
+            JsonSerializer.SerializeToElement(new { maskPath = "mask.png", maskForegroundMattePath = "../private.png" }),
+            new(), CancellationToken.None));
+        Assert.Equal(400, error.StatusCode);
+    }
+
     [Theory]
     [InlineData("../secret.png")]
     [InlineData("../uploads-evil/mask.png")]

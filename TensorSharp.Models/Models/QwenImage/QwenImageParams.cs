@@ -100,6 +100,8 @@ namespace TensorSharp.Models.QwenImage
 
         /// <summary>Context padding around a cropped selection, in source pixels (0..16384).</summary>
         public int MaskCropPadding { get; set; } = 64;
+        public bool PreserveSourceAlpha { get; set; }
+        public RgbImage ForegroundMatte { get; set; }
 
         /// <summary>
         /// Optional per-step progress callback for live UI feedback during the denoise loop.

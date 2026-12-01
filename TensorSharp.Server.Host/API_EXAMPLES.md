@@ -2026,6 +2026,13 @@ A mask limits the edit to a selection of `<Picture 1>`, with the same fields as 
 pixel comes back as `<Picture 1>`'s own bytes and the result has its size; the other
 pictures stay references ([how it works](../docs/models/minimax-h3-image.md#masked-edits)):
 
+For transparent artwork, send `"maskPreserveSourceAlpha": true` for recoloring without
+changing the silhouette, or `"maskForegroundMattePath": "<coverage.png from /api/upload>"`
+for a new silhouette on the same canvas. The matte is an opaque grayscale PNG (black
+transparent, white opaque). The options require an edit mask and cannot be combined.
+The foreground matte path is supported on the JSON edit routes; multipart supports
+preserving source alpha via the `maskPreserveSourceAlpha` field.
+
 ```bash
 curl -N -X POST http://localhost:5000/api/image-edit/stream \
   -H 'Content-Type: application/json' \
