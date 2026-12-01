@@ -1302,7 +1302,7 @@ namespace TensorSharp.Models
         /// step forwards prompt tokens (<see cref="GraphRequest.PromptChunks"/>, <see cref="MarksPromptChunks"/>).</summary>
         private bool TryRunGraph(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             bool wantLogits, out float[][] logits, float[][] lastHidden, int[] positionTable = null, DraftFollow follow = DraftFollow.None,
-            float[] draftRows = null, DFlashFollowPlan dflash = null, bool prompt = false)
+            float[] draftRows = null, DFlashFollowPlan dflash = null, bool prompt = false, bool slotOwnedLogits = false)
         {
             logits = null;
             bool greedy = wantLogits && _greedyLastRows && GraphGreedyIds;
@@ -1333,21 +1333,24 @@ namespace TensorSharp.Models
             {
                 int n = slots.Length, vocab = Config.VocabSize;
                 logits = new float[n][];
-                if (n == 1)
+                // Direct Forward retains its borrowed-output contract: its slot is a temporary
+                // snapshot, so allocating a row there would allocate a vocabulary per token.
+                if (n == 1 && !slotOwnedLogits)
                 {
                     logits[0] = result.Logits;
+                    return true;
                 }
-                else
+                // Every pending row belongs to its sequence, including a singleton. A ranked
+                // step joins vocabulary shards into the model-wide _vocabLogits buffer, and
+                // compiled plans may reuse their output arrays. A mixed scheduler step runs
+                // new prompts before existing decoders; returning that shared array for a
+                // singleton lets another request overwrite a decoder's LastLogits before
+                // it samples. Reuse each slot's row, as for a multi-sequence forward.
+                for (int s = 0; s < n; s++)
                 {
-                    // Each sequence's row in its slot's buffer, reused step after step as the per-op path's and as a lone
-                    // sequence's (the plan's own output array): a new array a row a step was 32 MB of large-object heap at
-                    // 64 sequences of LFM3's 128,000 logits, and the collections it drove.
-                    for (int s = 0; s < n; s++)
-                    {
-                        float[] row = slots[s].Logits is { Length: var length } kept && length == vocab ? kept : slots[s].Logits = new float[vocab];
-                        Array.Copy(result.Logits, (long)s * vocab, row, 0, vocab);
-                        logits[s] = row;
-                    }
+                    float[] row = slots[s].Logits is { Length: var length } kept && length == vocab ? kept : slots[s].Logits = new float[vocab];
+                    Array.Copy(result.Logits, (long)s * vocab, row, 0, vocab);
+                    logits[s] = row;
                 }
             }
             return true;

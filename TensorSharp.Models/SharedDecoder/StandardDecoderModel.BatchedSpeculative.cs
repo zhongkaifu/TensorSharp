@@ -332,15 +332,12 @@ namespace TensorSharp.Models
             if (taps != null) LayerCapturesForTests = result.Captures;
             for (int s = 0; s < n; s++)
             {
-                if (n == 1)
-                {
-                    outLogits[0] = result.Logits;
-                }
-                else
-                {
-                    outLogits[s] = new float[vocab];
-                    Array.Copy(result.Logits, (long)s * vocab, outLogits[s], 0, vocab);
-                }
+                // Capturing forwards use persistent request slots too. A singleton must
+                // not lend another request the graph's joined-vocabulary output buffer.
+                float[] logits = slots[s].Logits is { Length: var length } kept && length == vocab
+                    ? kept : slots[s].Logits = new float[vocab];
+                Array.Copy(result.Logits, (long)s * vocab, logits, 0, vocab);
+                outLogits[s] = logits;
                 if (taps != null || features == null) continue;
                 float[] rows = features[s];
                 if (rows == null) continue;
