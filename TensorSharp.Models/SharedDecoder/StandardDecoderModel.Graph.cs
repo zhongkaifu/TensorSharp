@@ -293,7 +293,7 @@ namespace TensorSharp.Models
             public long Ne1 => _w.PerExpertNe1;
             public long Ne2 => _w.NumExperts;
             public IntPtr Data => _w.Data;
-            public IntPtr CacheKey => _w.Data;
+            public IntPtr CacheKey => _w.CacheKey;
             public long Bytes => _w.TotalRawBytes;
 
             public IGraphWeight Expert(int index) => _members[index]
@@ -4148,7 +4148,10 @@ namespace TensorSharp.Models
                 }
                 if (!_m._stackedExpertWeights.TryGetValue(name, out StackedExpertWeights w)) throw Reject($"experts '{name}' are not stacked");
                 long[] ne = { w.PerExpertNe0, w.PerExpertNe1, w.NumExperts };
-                node = Leaf(GraphLeafRole.Weight, w.GgmlType, ne, w.Data, w.TotalRawBytes, _m.ExpertSet(name, w));
+                // GGML binds the live host bytes; object-bound tensor executors identify the resident stack even after
+                // its source mapping has been released and the address reused by another model.
+                IntPtr key = _m.GraphsKeyedByIdentity ? w.CacheKey : w.Data;
+                node = Leaf(GraphLeafRole.Weight, w.GgmlType, ne, key, w.TotalRawBytes, _m.ExpertSet(name, w));
                 _weights[name] = node;
                 return node;
             }

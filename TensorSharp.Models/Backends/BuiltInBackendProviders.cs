@@ -97,13 +97,14 @@ namespace TensorSharp.Models.Backends
                 : session.Own(new CudaAllocator(stage.Placement.DeviceIds(stage.Degree, collectives: false)[stage.Rank]));
     }
 
-    /// <summary>The MLX backend: one MLX allocator.</summary>
+    /// <summary>The MLX backend: one MLX allocator, sharing the device's resident weights with the other sessions' (each
+    /// model releases its own; retiring one session leaves another session's models alone).</summary>
     internal sealed class MlxBackendSessionProvider : IBackendSessionProvider
     {
         public BackendSession Create(BackendSessionRequest request)
         {
             MlxBackend.Register();
-            var allocator = new MlxAllocator(0);
+            var allocator = MlxAllocator.ForSharedDevice(0);
             return new BackendSession(request, allocator, request.TensorParallelGroup, null, false, allocator.Dispose);
         }
 

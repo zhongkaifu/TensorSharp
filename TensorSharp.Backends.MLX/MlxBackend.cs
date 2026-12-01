@@ -39,6 +39,14 @@ namespace TensorSharp.MLX
             return MlxNative.GetMemorySnapshot();
         }
 
+        /// <summary>Waits for queued work and submitted kernels on the current MLX device's default stream. An owner calls
+        /// this after retiring its graphs and device copies, before freeing host memory wrapped by MLX. Other models' live
+        /// arrays and cached weights are preserved.</summary>
+        public static void Synchronize()
+        {
+            MlxNative.Synchronize();
+        }
+
         public static void ClearCache()
         {
             MlxNative.ClearCache();

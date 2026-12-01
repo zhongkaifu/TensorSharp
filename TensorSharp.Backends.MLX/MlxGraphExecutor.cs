@@ -30,6 +30,9 @@ namespace TensorSharp.MLX
             DeviceResidency.RegisterWeightCacheClearer(typeof(MlxAllocator),
                 allocator => MlxQuantizedOps.ClearDeviceCache(((MlxAllocator)allocator).DeviceId));
             DeviceResidency.RegisterSharedCacheClearer(typeof(MlxAllocator), _ => MlxBackend.ClearCache());
+            // A raw quantized weight can wrap caller-owned mmap bytes. Array frees use a worker queue and kernels can
+            // execute asynchronously, so model retirement waits for both before those host bytes are released.
+            DeviceResidency.RegisterSynchronizer(typeof(MlxAllocator), _ => MlxBackend.Synchronize());
         }
 
         public MlxGraphExecutor(IAllocator allocator) : base(allocator) { }

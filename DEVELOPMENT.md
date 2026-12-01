@@ -884,6 +884,20 @@ Gated tests report as **Skipped** when their prerequisite is missing (a skipped 
 
 PR CI (`.github/workflows/pr-unit-tests.yml`) runs the first lane on GitHub-hosted x64 (`ubuntu-latest`) and ARM64 (`ubuntu-24.04-arm`) runners, on pull requests and pushes to `main`. It forces the GPU native builds off (`TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=OFF`, `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=OFF`, `TENSORSHARP_CUDNN=OFF`), pins `TS_TEST_GGML_BACKEND=cpu`, and first runs the GPU-free GB10 container-contract check `eng/tests/gb10-container.py`. It downloads no models and needs no GPU. The x64 job pins the AVX2 path on every run, whichever runner CPU GitHub assigns (see "Rounding by row count" below).
 
+#### MLX expert-stack retirement
+
+The [MLX lifetime validation guide](eng/validation/mlx-expert-stack-lifecycle.md)
+covers models sharing a retained `BackendSession` and models on sessions of
+their own. Managed ownership regressions run in the regular PR lane. Native
+validation requires real Apple Silicon with MLX and five passing tests: a Gemma
+MoE conversation that continues across peer unloads, distinct live stacks at a
+reused host address, lazy IQ4_NL stack retirement, a conversation that continues
+while another model's own session retires, and the device's last session
+allocator clearing its resident weights. The guide records the commit, working
+tree, platform, dependency pin, logs and TRX in a fresh evidence directory. Its
+TRX verifier rejects missing, skipped, duplicate or failed tests; a green Linux
+run is not MLX hardware evidence.
+
 #### Rounding by row count
 
 Some tests run one computation in steps of different row counts and compare the results: a prompt in pieces against the whole prompt, a continued prompt against a fresh one, a lane beside others against the same lane alone. Those rows go through different kernels. No CPU executor gives a row the same bits whatever the rows beside it:

@@ -86,6 +86,21 @@ namespace TensorSharp.MLX
             }
         }
 
+        /// <summary>
+        /// Retires one owner's cache identity after its resident copy has been released. Unlike <see cref="Clear"/>, this
+        /// leaves other models' registrations intact when they share a device or a backend session. A key need not have
+        /// entered the resident cache (a lazy upload or a failed load), and removing it more than once is harmless.
+        /// </summary>
+        public static void UnregisterOffloadable(IntPtr cacheKey)
+        {
+            if (cacheKey == IntPtr.Zero)
+                return;
+            lock (_sync)
+            {
+                _offloadableKeys.Remove(cacheKey);
+            }
+        }
+
         public static void Clear()
         {
             lock (_sync)
