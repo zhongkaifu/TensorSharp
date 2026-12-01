@@ -615,6 +615,8 @@ namespace TensorSharp.Runtime.Scheduling
         private List<SequenceStepResult>? TryExecutePath(
             ExecutionPathKind path, SchedulerOutput output, ExecutionOptions options)
         {
+            // Another path's forwards may reuse the buffer a lone unified step lent its request.
+            if (path != ExecutionPathKind.Unified) ReclaimLentLogits();
             switch (path)
             {
                 case ExecutionPathKind.SpeculativePerSequence:
@@ -2081,14 +2083,48 @@ namespace TensorSharp.Runtime.Scheduling
             return results;
         }
 
+        /// <summary>The request whose last logits a lone unified step left in the model's reusable buffer
+        /// (<see cref="IUnifiedBatchModel.LendsLoneLogits"/>), until a step forwards another request.</summary>
+        private SequenceState? _lentLogitsOwner;
+
+        /// <summary>Gives the request a lone unified step lent the model's logits buffer its own copy of them, unless it
+        /// is <paramref name="keep"/> (the next step forwards that request alone: it draws before its forward). Called
+        /// before anything else may run on the model: a step for another request, the model's idle work.</summary>
+        internal void ReclaimLentLogits(SequenceState? keep = null)
+        {
+            if (_lentLogitsOwner == null || ReferenceEquals(_lentLogitsOwner, keep)) return;
+            if (!_lentLogitsOwner.Status.IsFinished()) DetachBorrowedLogits(_lentLogitsOwner);
+            _lentLogitsOwner = null;
+        }
+
         /// <summary>
         /// The unified step (<see cref="ExecutionPathKind.Unified"/>): every scheduled request runs on its own slot, in
         /// batched forwards. Speculating requests' decode tokens are drafted per request (each over its own drafter
         /// state) and verified together in one forward (<see cref="TryBatchedSpeculativeDecode"/>); every other
         /// prompt chunk and decode token goes into one forward. A request with pending media embeddings runs its chunk
         /// through the model's media path on its slot. A failed forward fails the requests it carried.
+        /// A step that forwards one request alone lets it keep its logits in the model's own buffer
+        /// (<see cref="IUnifiedBatchModel.LendsLoneLogits"/>): nothing else runs before it draws from them, and the next
+        /// step that forwards another request copies them first. Any other step gives every request its own logits.
         /// </summary>
         private List<SequenceStepResult> ExecuteStepUnified(IUnifiedBatchModel model, SchedulerOutput output)
+        {
+            SequenceState? lone = output.ScheduledWork.Count == 1 ? output.ScheduledWork[0].Sequence : null;
+            ReclaimLentLogits(keep: lone);
+            if (lone == null) return ExecuteStepUnifiedCore(model, output);
+            model.LendsLoneLogits = true;
+            try
+            {
+                return ExecuteStepUnifiedCore(model, output);
+            }
+            finally
+            {
+                model.LendsLoneLogits = false;
+                _lentLogitsOwner = lone;
+            }
+        }
+
+        private List<SequenceStepResult> ExecuteStepUnifiedCore(IUnifiedBatchModel model, SchedulerOutput output)
         {
             var results = new List<SequenceStepResult>(output.ScheduledWork.Count);
             var prepared = new List<ScheduledSequenceWork>(output.ScheduledWork.Count);

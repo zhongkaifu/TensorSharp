@@ -47,6 +47,16 @@ namespace TensorSharp.Runtime.Scheduling
         bool TryForwardUnified(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, float[][] lastRowLogits,
             float[][]? features = null);
 
+        /// <summary>
+        /// Set by the engine around a step that forwards one request and nothing else. Until it is reset, a forward of that
+        /// one request may return a buffer the model reuses for its later outputs (no copy), as its last logits: no other
+        /// request's forward runs before the request draws from them, and the engine copies them before any step that
+        /// forwards another request runs. Off, the default (another caller's forwards), each request's logits are its own
+        /// until its own next forward: a step for another request (a prompt admitted while this one decodes, another
+        /// prompt in the same step) must not overwrite logits a request has not drawn from yet.
+        /// </summary>
+        bool LendsLoneLogits { get => false; set { } }
+
         /// <summary>Whether <see cref="TryForwardUnifiedGreedy"/> picks the tokens on the device (else it is not offered).</summary>
         bool SupportsUnifiedGreedyIds => false;
 

@@ -490,6 +490,8 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         Assert.Equal(tp * stages, stageAllocators.SelectMany(s => s).Distinct().Count());
     }
 
+    /// <summary>Managed CPU ranks in every placement, including when the process pins GGML
+    /// to a GPU backend. Real-device rank graphs have separately gated tests above.</summary>
     [Theory]
     [MemberData(nameof(Placements))]
     public Task ConcurrentRequestsAreBatchedInEveryPlacement(string family, int tp, int stages)
@@ -499,7 +501,14 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
     [MemberData(nameof(Families))]
     public Task ConcurrentRequestsAreBatchedOnOneDevice(string family) => RunConcurrentRequests(family, 1, 1);
 
-    private async Task RunConcurrentRequests(string family, int tp, int stages)
+    [Fact]
+    public Task ConcurrentRequestsAreBatchedWhenTheSubmitterPauses()
+        => RunConcurrentRequests("mistral3", 2, 1, ConcurrentAdmission.PauseAfterFirstSubmission);
+
+    private enum ConcurrentAdmission { Together, PauseAfterFirstSubmission }
+
+    private async Task RunConcurrentRequests(string family, int tp, int stages,
+        ConcurrentAdmission admission = ConcurrentAdmission.Together)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         string path = Fixture(family);
@@ -512,7 +521,7 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         };
 
         // Reference: greedy decode, one prompt at a time, on one device.
-        var expected = new List<int[]>();
+        var expected = new List<(int[] Tokens, bool StoppedAtEos)>();
         using (var reference = Create(family, path, 1, 1))
         {
             foreach (int[] prompt in prompts)
@@ -527,11 +536,14 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
                     if (reference.Tokenizer.EosTokenIds.Contains(token)) break;
                     if (i + 1 < maxNewTokens) logits = reference.Forward(new[] { token });
                 }
-                expected.Add(produced.ToArray());
+                expected.Add((produced.ToArray(), reference.Tokenizer.IsEos(produced[^1])));
             }
         }
 
         using var model = Create(family, path, tp, stages);
+        Assert.Equal(BackendType.Cpu, model.BackendSession.Backend);
+        Assert.Null(model.BackendSession.NativeContext);
+        if (tp > 1) Assert.IsType<SimulatedDeviceGroup>(model.BackendSession.TensorParallelGroup);
         var batched = Assert.IsAssignableFrom<IBatchedPagedModel>(model);
         Assert.True(batched.SupportsPerSequenceFusedForward, "continuous batching must survive every local placement");
         var caps = ExecutionCapabilities.FromModel(model);
@@ -546,26 +558,64 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
             BlockSize = 16,
             EnablePrefixCaching = true,
             DecodeQuantumTokens = 2,
+            // The reference stops only at EOS or maxNewTokens, not on the serving loop guard.
+            StopRepetition = false,
         };
-        using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
-        var handles = prompts.Select((p, i) => engine.SubmitRequest(
-            new SequenceState($"req{i}", p, maxNewTokens, cfg.BlockSize, SamplingConfig.Greedy))).ToList();
+        // SubmitRequest wakes an already-running worker. Sequential calls alone do not
+        // guarantee overlap when the producer is descheduled. Hold its first step until
+        // every request has been queued; the separate staggered case exercises late arrivals.
+        var gate = new ComputeGate();
+        gate.Close();
+        using var engine = new InferenceEngine(model, cfg, NullLogger.Instance) { ComputeGate = gate };
+        var schedule = new List<string>();
+        int maxScheduledRequests = 0;
+        engine.ScheduledForTests = output =>
+        {
+            maxScheduledRequests = Math.Max(maxScheduledRequests, output.ScheduledWork.Count);
+            schedule.Add(string.Join(", ", output.ScheduledWork.Select(w =>
+                $"{w.Sequence.RequestId}@{w.StartPosition}+{w.NumScheduledTokens}:{(w.IsPrefill ? "prefill" : "decode")}")));
+        };
+
+        var handles = new List<InferenceRequestHandle>();
+        for (int i = 0; i < prompts.Count; i++)
+        {
+            handles.Add(engine.SubmitRequest(
+                new SequenceState($"req{i}", prompts[i], maxNewTokens, cfg.BlockSize, SamplingConfig.Greedy)));
+            if (i != 0) continue;
+            if (admission == ConcurrentAdmission.PauseAfterFirstSubmission)
+            {
+                // A worker observed waiting is an actual handshake, not a guessed sleep.
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                while (engine.StepsHeldByGate == 0)
+                    await Task.Delay(1, timeout.Token);
+                Assert.Equal(0, engine.TotalStepsRun);
+            }
+        }
+        gate.Open();
         var outputs = await Task.WhenAll(handles.Select(async h =>
         {
             var tokens = new List<int>();
             await foreach (int t in h.Tokens.ReadAllAsync())
                 tokens.Add(t);
-            await h.Completion;
-            return tokens.ToArray();
+            return (Tokens: tokens.ToArray(), Completion: await h.Completion);
         })).WaitAsync(TimeSpan.FromMinutes(2));
+        // Completion is published before the step's final cleanup. Read model counters
+        // and the worker-owned schedule only after that cleanup has finished.
+        await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(20));
 
-        Assert.True(((StandardDecoderModel)model).BatchedForwardCount > 0,
-            "the engine must serve these requests in batched steps over their slots, not one at a time");
+        string scenario = $"{family} backend=Cpu simulated-tp={tp} stages={stages} admission={admission}";
+        string trace = $"{scenario}; schedule: {string.Join(" | ", schedule)}";
+        // BatchedForwardCount also counts singleton slot forwards, so it cannot on its
+        // own establish that requests overlapped in this test.
+        Assert.True(maxScheduledRequests >= 2, $"no scheduler step contained concurrent requests; {trace}");
+        Assert.True(((StandardDecoderModel)model).BatchedForwardCount > 0, $"no slot forward ran; {trace}");
+        Assert.True(((StandardDecoderModel)model).MultiSequenceForwardCount > 0,
+            $"no completed forward served multiple requests together; {trace}");
         for (int i = 0; i < prompts.Count; i++)
         {
-            int n = Math.Min(outputs[i].Length, expected[i].Length);
-            Assert.True(n > 0, $"request {i} produced nothing");
-            Assert.Equal(expected[i].Take(n), outputs[i].Take(n));
+            SharedRuntimeOutputAssertions.AssertComplete(expected[i].Tokens, expected[i].StoppedAtEos,
+                outputs[i].Tokens, outputs[i].Completion, $"req{i}; {trace}");
+            Assert.Equal(expected[i].Tokens, handles[i].Sequence.OutputTokens);
         }
     }
 

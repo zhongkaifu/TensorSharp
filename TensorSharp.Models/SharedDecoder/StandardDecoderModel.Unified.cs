@@ -311,6 +311,14 @@ namespace TensorSharp.Models
         /// <summary>Tests: a request's slot grows in place as before.</summary>
         internal bool PooledSlotMoveDisabledForTests { get; set; }
 
+        /// <summary>A lone request's step may take the step's own logits buffer (<see cref="IUnifiedBatchModel.LendsLoneLogits"/>):
+        /// a copy into its slot's row was a vocabulary per token, 66-93 us of Qwen3.5's 248,320 logits on a Xeon host, 2-3% of a
+        /// Qwen3.5-0.8B sampled decode step on an A40 (2.7 ms).</summary>
+        public bool LendsLoneLogits { get; set; }
+
+        /// <summary>Lone slot forwards whose logits were the step's own buffer, not a copy (tests).</summary>
+        internal int LentLogitsForwards { get; private set; }
+
         public bool TryForwardUnified(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, float[][] lastRowLogits,
             float[][] features = null)
         {

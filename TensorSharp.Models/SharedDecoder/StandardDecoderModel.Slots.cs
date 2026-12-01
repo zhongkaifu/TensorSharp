@@ -299,8 +299,11 @@ namespace TensorSharp.Models
         private string _activeKey;                          // request whose slot is in the active fields
         private Slot _primary;                              // the single-stream cache while a request is bound
 
-        /// <summary>Batched steps (two or more requests in one forward) served; tests check the engine used them.</summary>
+        /// <summary>Slot forwards, including singleton forwards; retained for tests that count prompt chunks.</summary>
         internal int BatchedForwardCount { get; private set; }
+
+        /// <summary>Successfully completed slot forwards that served two or more requests together.</summary>
+        internal int MultiSequenceForwardCount { get; private set; }
 
         // ---------------------------------------------------------------- capability
 
@@ -1539,7 +1542,8 @@ namespace TensorSharp.Models
                 DFlashFollowPlan dflash = promptEnds == null ? null : PlanDFlashFollow(requestIds.ToArray(), starts, counts, promptEnds, aside);
                 if (capture ? TryRunCapturingGraph(embedded, slots, queryStart, counts, starts, outLogits, features)
                     : RunFollowingDFlash(ref dflash, plan => TryRunGraph(embedded, slots, queryStart, counts, (int[])starts.Clone(),
-                          wantLogits: rowIO?.Logits ?? true, out float[][] graphLogits, rowIO?.Hidden, follow: follow, draftRows: draftRows, dflash: plan, prompt: true)
+                          wantLogits: rowIO?.Logits ?? true, out float[][] graphLogits, rowIO?.Hidden, follow: follow, draftRows: draftRows, dflash: plan, prompt: true,
+                          slotOwnedLogits: true)
                           && CopyLogits(graphLogits, outLogits)))
                 {
                     BatchedForwardCount++;
@@ -1547,6 +1551,7 @@ namespace TensorSharp.Models
                         slots[s].Length = starts[s] + counts[s];
                     if (follow != DraftFollow.None) NoteDraftFollowed(slots[0], starts[0], counts[0]);
                     NoteDFlashFollowed(dflash, starts, counts);
+                    if (n > 1) MultiSequenceForwardCount++;
                     return true;
                 }
                 static bool CopyLogits(float[][] from, float[][] to)
@@ -1605,6 +1610,7 @@ namespace TensorSharp.Models
                 Array.Copy(all, (long)s * vocab, slots[s].Logits, 0, vocab);
                 outLogits[s] = slots[s].Logits;
             }
+            if (n > 1) MultiSequenceForwardCount++;
             return true;
         }
 
