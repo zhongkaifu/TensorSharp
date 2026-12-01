@@ -82,17 +82,72 @@ public sealed class SharedRuntimeConcurrencyDiagnosticsTests(ITestOutputHelper o
 
     [Theory]
     [MemberData(nameof(AdmissionCases))]
-    public async Task ControlledAdmissionsMatchSingleDeviceGreedy(string family, int submitDuringStep)
+    public Task ControlledAdmissionsMatchSingleDeviceGreedy(string family, int submitDuringStep)
+        => RunControlledAdmissions(family, submitDuringStep, requests: 3);
+
+    /// <summary>Lending is the engine's choice for a step that forwards one request: off by default (each request's
+    /// logits are its own), on it hands back the step's own buffer, which the next singleton forward reuses.</summary>
+    [Fact]
+    public void LoneStepLendingIsOptInAndHandsBackTheStepsBuffer()
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        Directory.CreateDirectory(_dir);
+        using var model = Create("mistral3", Fixture("mistral3"), tp: 2);
+        var runtime = Assert.IsAssignableFrom<StandardDecoderModel>(model);
+        Assert.False(runtime.LendsLoneLogits);
+        int[] firstPrompt = Enumerable.Range(0, 19).Select(i => 65 + (i * 7) % 50).ToArray();
+        int[] laterPrompt = Enumerable.Range(0, 27).Select(i => 97 + (i * 5) % 26).ToArray();
+        runtime.EnsureSequenceSlot("first", firstPrompt.Length + MaxNewTokens);
+        runtime.EnsureSequenceSlot("later", laterPrompt.Length + MaxNewTokens);
+        var first = new float[1][];
+        var later = new float[1][];
+        runtime.LendsLoneLogits = true;
+        Assert.True(runtime.TryForwardUnified(new[] { "first" }, new[] { firstPrompt }, new[] { 0 }, first));
+        Assert.True(runtime.TryForwardUnified(new[] { "later" }, new[] { laterPrompt }, new[] { 0 }, later));
+        // The joined-vocabulary buffer: "first"'s row is gone, which is why the engine copies it before such a step.
+        Assert.Same(first[0], later[0]);
+        Assert.Equal(2, runtime.LentLogitsForwards);
+        runtime.LendsLoneLogits = false;
+        Assert.True(runtime.TryForwardUnified(new[] { "first" }, new[] { new[] { 11 } }, new[] { firstPrompt.Length }, first));
+        Assert.True(runtime.TryForwardUnified(new[] { "later" }, new[] { new[] { 21 } }, new[] { laterPrompt.Length }, later));
+        Assert.NotSame(first[0], later[0]);
+        Assert.Equal(2, runtime.LentLogitsForwards);
+    }
+
+    public static TheoryData<string, int> LoneDecodeThenArrivalCases()
+    {
+        var cases = new TheoryData<string, int>();
+        foreach (string family in SharedRuntimeConformanceTests.FamilyIds)
+            foreach (int submitDuringStep in new[] { 2, 3, 4 })
+                cases.Add(family, submitDuringStep);
+        return cases;
+    }
+
+    /// <summary>req0 runs alone through its prompt and lone decode steps, whose logits stay in the model's own buffer
+    /// (<see cref="TensorSharp.Runtime.Scheduling.IUnifiedBatchModel.LendsLoneLogits"/>: a lone step copies nothing), then
+    /// ONE request arrives. Its prompt is a singleton forward whose joined vocabulary has the size of req0's pending row,
+    /// so it reuses that buffer: the engine must give req0 its own copy before that step runs. Two arrivals together
+    /// (<see cref="ControlledAdmissionsMatchSingleDeviceGreedy"/>) join into a buffer of another size and cannot show it.</summary>
+    [Theory]
+    [MemberData(nameof(LoneDecodeThenArrivalCases))]
+    public async Task OneArrivalAfterLoneDecodeStepsMatchesSingleDeviceGreedy(string family, int submitDuringStep)
+    {
+        int lent = await RunControlledAdmissions(family, submitDuringStep, requests: 2);
+        Assert.True(lent > 0, "req0's lone steps must keep their logits in the model's buffer (no per-token copy)");
+    }
+
+    /// <summary>Returns the lone slot forwards whose logits were the model's own buffer.</summary>
+    private async Task<int> RunControlledAdmissions(string family, int submitDuringStep, int requests)
     {
         using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
         Directory.CreateDirectory(_dir);
         string path = Fixture(family);
-        int[][] prompts =
+        int[][] prompts = new[]
         {
             Enumerable.Range(0, 19).Select(i => 65 + (i * 7) % 50).ToArray(),
             Enumerable.Range(0, 27).Select(i => 97 + (i * 5) % 26).ToArray(),
             Enumerable.Range(0, 13).Select(i => 48 + (i * 3) % 10).ToArray(),
-        };
+        }[..requests];
         var expected = new List<int[]>();
         var referenceLogits = new List<float[]>[prompts.Length];
         using (var reference = Create(family, path, tp: 1))
@@ -185,6 +240,7 @@ public sealed class SharedRuntimeConcurrencyDiagnosticsTests(ITestOutputHelper o
             output.WriteLine(detail);
             Assert.True(false, detail + Environment.NewLine + string.Join(Environment.NewLine, schedule));
         }
+        return ((StandardDecoderModel)model).LentLogitsForwards;
 
         static async Task<int[]> Read(InferenceRequestHandle handle)
         {

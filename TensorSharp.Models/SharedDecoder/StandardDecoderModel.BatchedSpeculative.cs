@@ -333,11 +333,20 @@ namespace TensorSharp.Models
             for (int s = 0; s < n; s++)
             {
                 // Capturing forwards use persistent request slots too. A singleton must
-                // not lend another request the graph's joined-vocabulary output buffer.
-                float[] logits = slots[s].Logits is { Length: var length } kept && length == vocab
-                    ? kept : slots[s].Logits = new float[vocab];
-                Array.Copy(result.Logits, (long)s * vocab, logits, 0, vocab);
-                outLogits[s] = logits;
+                // not lend another request the graph's joined-vocabulary output buffer,
+                // except in a lone request's engine step (LendsLoneLogits).
+                if (n == 1 && LendsLoneLogits)
+                {
+                    outLogits[0] = result.Logits;
+                    LentLogitsForwards++;
+                }
+                else
+                {
+                    float[] logits = slots[s].Logits is { Length: var length } kept && length == vocab
+                        ? kept : slots[s].Logits = new float[vocab];
+                    Array.Copy(result.Logits, (long)s * vocab, logits, 0, vocab);
+                    outLogits[s] = logits;
+                }
                 if (taps != null || features == null) continue;
                 float[] rows = features[s];
                 if (rows == null) continue;

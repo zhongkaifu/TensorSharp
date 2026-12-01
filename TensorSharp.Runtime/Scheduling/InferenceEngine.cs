@@ -336,6 +336,8 @@ namespace TensorSharp.Runtime.Scheduling
                    && Volatile.Read(ref _computeGate) is not { IsOpen: false })
             {
                 bool more;
+                // Idle work may run the model's steps: logits a lone step lent a request become its own first.
+                _executor.ReclaimLentLogits();
                 lock (_model.GpuComputeLock)
                     more = unified.RunIdleSlice();
                 Interlocked.Increment(ref _idleSlicesRun);

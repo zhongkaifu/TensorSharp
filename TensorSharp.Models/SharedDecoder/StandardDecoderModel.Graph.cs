@@ -1335,9 +1335,12 @@ namespace TensorSharp.Models
                 logits = new float[n][];
                 // Direct Forward retains its borrowed-output contract: its slot is a temporary
                 // snapshot, so allocating a row there would allocate a vocabulary per token.
-                if (n == 1 && !slotOwnedLogits)
+                // A lone request's engine step borrows too (LendsLoneLogits): the engine
+                // copies its logits before a step that forwards another request.
+                if (n == 1 && (!slotOwnedLogits || LendsLoneLogits))
                 {
                     logits[0] = result.Logits;
+                    if (slotOwnedLogits) LentLogitsForwards++;
                     return true;
                 }
                 // Every pending row belongs to its sequence, including a singleton. A ranked
