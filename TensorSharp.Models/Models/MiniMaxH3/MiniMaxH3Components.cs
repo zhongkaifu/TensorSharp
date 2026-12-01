@@ -74,7 +74,7 @@ namespace TensorSharp.Models.MiniMaxH3
         {
             get
             {
-                try { return new FileInfo(_path).Length; }
+                try { return ModelFileLength.Of(_path); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return 0; }
             }
         }
@@ -181,7 +181,7 @@ namespace TensorSharp.Models.MiniMaxH3
         {
             get
             {
-                try { return new FileInfo(_path).Length; }
+                try { return ModelFileLength.Of(_path); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return 0; }
             }
         }
@@ -251,7 +251,7 @@ namespace TensorSharp.Models.MiniMaxH3
         {
             get
             {
-                try { return new FileInfo(_path).Length; }
+                try { return ModelFileLength.Of(_path); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return 0; }
             }
         }

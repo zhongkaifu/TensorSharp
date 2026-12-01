@@ -15,6 +15,7 @@ using System.Numerics.Tensors;
 using System.Threading.Tasks;
 using TensorSharp;
 using TensorSharp.GGML;
+using TensorSharp.Graph;
 using TensorSharp.MLX;
 
 namespace TensorSharp.Models
@@ -47,16 +48,65 @@ namespace TensorSharp.Models
         private ModelBase _hostModel;
         public void SetHostModel(ModelBase model) => _hostModel = model;
 
+        /// <summary>Tests: stands in for the host model's <see cref="ModelBase.ServesExpertsFromHost"/>.</summary>
+        internal bool? ServesExpertsFromHostForTests { get; set; }
+
+        /// <summary>The language model beside the tower runs past its device's memory (it serves routed experts from the
+        /// host), so the tower's device copies come out of the memory those experts are read through.</summary>
+        private bool HostModelServesExpertsFromHost => ServesExpertsFromHostForTests ?? _hostModel?.ServesExpertsFromHost ?? false;
+
+        /// <summary>
+        /// Drops the device copies the GGML ops keep of the tower's host tensors (its weights, their F16 and transposed
+        /// copies, the position and rotary tables); the next encode binds them again. Returns how many tensors it released
+        /// (a tensor no op bound costs a lookup). The weights' host bytes stay.
+        /// </summary>
+        public int ReleaseDeviceCopies()
+        {
+            int released = 0;
+            void Release(Tensor t)
+            {
+                if (t == null) return;
+                DeviceResidency.InvalidateHostCopy(_allocator, TensorComputePrimitives.GetStoragePointer(t));
+                released++;
+            }
+            foreach (Tensor t in _weights.Values) Release(t);
+            foreach (Tensor t in _f16Linears.Values) Release(t);
+            foreach (Tensor t in _transposedWeights.Values) Release(t);
+            foreach (Tensor t in _positionEmbeddingCache.Values) Release(t);
+            foreach (var (cos, sin) in _ropeDeviceCache.Values)
+            {
+                Release(cos);
+                Release(sin);
+            }
+            return released;
+        }
+
+        /// <summary>
+        /// After a request's media are encoded: beside a language model that serves experts from the host, drop the tower's
+        /// device copies (<see cref="ReleaseDeviceCopies"/>), so an image request does not leave them resident for the
+        /// answers that follow (see <see cref="WarmUp"/>); the next image uploads them again. Elsewhere they stay.
+        /// </summary>
+        public void ReleaseDeviceCopiesWhenHostServesExperts()
+        {
+            if (HostModelServesExpertsFromHost)
+                ReleaseDeviceCopies();
+        }
+
         /// <summary>
         /// Encode one small blank frame (a frame pair on a video-capable tower) so the first real request does not pay the
         /// tower's one-time device setup: on a CUDA server beside its language model, the first clip's encoder graphs took
         /// about 10 s more than the next clip's, and an image encoded first left 0.6 s of that. GGML GPU backends only;
-        /// TS_QWEN_VISION_WARMUP=0 skips it.
+        /// TS_QWEN_VISION_WARMUP=0 skips it. Skipped beside a language model that serves experts from the host
+        /// (<see cref="HostModelServesExpertsFromHost"/>): the warm-up leaves the tower's device copies resident, and Qwen3.8
+        /// Flash Next on a 48 GB M5 Pro (tiered experts read from the host) then had 1.4 GB less to page its experts
+        /// through: after a 4K-token prompt and a long answer, four concurrent requests decoded 49 tok/s in all where a
+        /// fresh server decoded 69 (63 and 63 without the warm-up).
         /// </summary>
         public void WarmUp()
         {
             if (!_useNativeAttention || Environment.GetEnvironmentVariable("TS_QWEN_VISION_WARMUP") == "0"
-                || _allocator is not GgmlAllocator ggml || ggml.Context.BackendType == GgmlBackendType.Cpu)
+                || _allocator is not GgmlAllocator ggml || ggml.Context.BackendType == GgmlBackendType.Cpu
+                || HostModelServesExpertsFromHost)
                 return;
             int side = 4 * _patchSize * _spatialMergeSize;
             var frame = new float[3 * side * side];
@@ -1890,6 +1940,11 @@ namespace TensorSharp.Models
 
         public void Dispose()
         {
+            // The GGML ops' copies go first: a copy that outlived its host bytes would serve the next tensor at that address.
+            ReleaseDeviceCopies();
+            foreach (var w in _f16Linears.Values)
+                w.Dispose();
+            _f16Linears.Clear();
             foreach (var w in _positionEmbeddingCache.Values)
                 w.Dispose();
             _positionEmbeddingCache.Clear();

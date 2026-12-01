@@ -368,6 +368,78 @@ namespace TensorSharp.MLX
         }
 
         /// <summary>
+        /// A router's top K on the device (2..64 picks of at most 4,096 columns, <see cref="MaxDeviceRouteRows"/> rows at most):
+        /// argpartition for the K largest, then those K ordered by value, largest first. The tensor executor's top K reads the
+        /// scores back and picks on the host, a GPU round trip a layer (Inkling 2 Mini on MLX: 48 a token). Exact ties are
+        /// ordered as MLX's sort leaves them, not to the lower column; vocabulary-wide picks (greedy and draft heads) stay on
+        /// the host.
+        /// </summary>
+        protected override Value TopK(Tensor x, int k, RunState run)
+        {
+            long cols = x.Sizes[^1], rows = x.ElementCount() / Math.Max(1, cols);
+            if (DirectProducts || x.Storage is not MlxStorage || x.ElementType != DType.Float32 || !x.IsContiguous()
+                || rows < 1 || rows > MaxDeviceRouteRows || k < 2 || k > 64 || k >= cols || cols > 4096)
+                return base.TopK(x, k, run);
+            MlxNative.MlxArray xa = default, x2 = default, neg = default, part = default, cand = default, candI = default, candNeg = default,
+                order = default, orderI = default, ids = default;
+            try
+            {
+                xa = View(x);
+                x2 = MlxNative.Reshape(xa, new[] { (int)rows, (int)cols });
+                neg = MlxNative.Unary(MlxNative.MlxUnaryOp.Neg, x2);
+                part = MlxNative.ArgPartitionAxis(neg, k - 1, axis: 1);
+                cand = MlxNative.Slice(part, new[] { 0, 0 }, new[] { (int)rows, k }, new[] { 1, 1 });
+                candI = MlxNative.Astype(cand, DType.Int32);
+                candNeg = MlxNative.TakeAlongAxis(neg, candI, axis: 1);
+                order = MlxNative.ArgSortAxis(candNeg, axis: 1);
+                orderI = MlxNative.Astype(order, DType.Int32);
+                ids = MlxNative.TakeAlongAxis(candI, orderI, axis: 1);
+                var t = new Tensor(Allocator, DType.Int32, rows, k);
+                ((MlxStorage)t.Storage).ReplaceDeviceArray(MlxNative.Reshape(ids, new[] { (int)rows, k }));
+                return new Value { Tensor = run.Keep(t) };
+            }
+            finally
+            {
+                foreach (var a in new[] { xa, x2, neg, part, cand, candI, candNeg, order, orderI, ids }) MlxNative.FreeArray(a);
+            }
+        }
+
+        /// <summary>
+        /// A routed product (<see cref="GraphOp.MulMatId"/>) of up to <see cref="MaxDeviceRouteRows"/> rows with the routes read on
+        /// the device: every route's product in one kernel over the stack (<see cref="DeviceExpertProducts"/>: the i-quant batched
+        /// kernels, IQ4_NL included, or gather_qmm over a stack in MLX's own layout). The tensor executor read the routes back,
+        /// sorted them by expert and ran one product an expert (Inkling 2 Mini on MLX: two read-backs and 16 products a layer).
+        /// </summary>
+        protected override Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run)
+        {
+            int routes = rows * k;
+            if (DirectProducts || rows < 1 || rows > MaxDeviceRouteRows || !OnDeviceExperts(set)
+                || ids.Storage is not MlxStorage || ids.ElementType != DType.Int32 || ids.ElementCount() != routes
+                || b.Storage is not MlxStorage || b.ElementType != DType.Float32)
+                return null;
+            long[] nb = Ne(b);
+            bool shared = nb[1] == 1;
+            if (nb[0] != set.Ne0 || nb[2] != rows || (!shared && nb[1] != k)) return null;
+            Tensor idsC = ids.IsContiguous() ? ids : run.Keep(Ops.NewContiguous(ids));
+            Tensor idsFlat = run.Keep(idsC.View(routes));
+            Tensor bc = b.IsContiguous() ? b : run.Keep(Ops.NewContiguous(b));
+            Tensor input = run.Keep(bc.View(shared ? rows : routes, set.Ne0));
+            // Route r reads input row r / k (one shared row for a lone row), or its own row r.
+            Tensor routeRows = null;
+            if (!shared || rows > 1)
+            {
+                var rowOf = new int[routes];
+                for (int r = 0; r < routes; r++) rowOf[r] = shared ? r / k : r;
+                routeRows = run.Keep(new Tensor(Allocator, DType.Int32, routes));
+                routeRows.SetElementsAsInt(rowOf);
+            }
+            Tensor result = DeviceExpertProducts(set, input, idsFlat, routeRows, rowPerRoute: !shared);
+            if (result == null) return null;
+            using (result)
+                return result.View(rows, k, set.Ne1);
+        }
+
+        /// <summary>
         /// A few rows' routed experts with nothing read back (<see cref="MaxDeviceRouteRows"/> at most): each row's top K and
         /// their softmax on the device (the renormalized softmax of the K, which is what the full softmax's top K divided by their
         /// sum is), times the experts' own output scales where the family has them (<paramref name="scale"/>, Gemma 4), then the
@@ -997,6 +1069,50 @@ namespace TensorSharp.MLX
             {
                 foreach (var a in new[] { qa, ka, va, ga, ba, sa, y, next, rows, order, picked, yFlat, sFlat })
                     MlxNative.FreeArray(a);
+            }
+        }
+
+        /// <summary>Each row's sum (the last axis kept) as one MLX reduction: the tensor ops' sum has no MLX kernel and ran on the
+        /// host element by element, a GPU round trip each (Inkling 2's router, 48 a token).</summary>
+        protected override Tensor SumRows(Tensor x)
+        {
+            if (!(x.Storage is MlxStorage) || x.ElementType != DType.Float32) return base.SumRows(x);
+            MlxNative.MlxArray xa = default, r = default;
+            try
+            {
+                xa = View(x);
+                r = MlxNative.SumAxis(xa, x.DimensionCount - 1, keepDims: true);
+                long[] sizes = x.Sizes.ToArray();
+                sizes[^1] = 1;
+                return Wrap(r, sizes);
+            }
+            finally
+            {
+                MlxNative.FreeArray(xa);
+                MlxNative.FreeArray(r);
+            }
+        }
+
+        /// <summary>x / max(|x|, eps) a row, in MLX ops (sum, sqrt, maximum, divide) on the device: the tensor ops' sum and pow
+        /// have no MLX kernels (Inkling 2's clip, 144 a token).</summary>
+        protected override Tensor L2Norm(Tensor x, float eps)
+        {
+            if (!(x.Storage is MlxStorage) || x.ElementType != DType.Float32) return base.L2Norm(x, eps);
+            MlxNative.MlxArray xa = default, sq = default, sum = default, norm = default, floor = default, denom = default, r = default;
+            try
+            {
+                xa = View(x);
+                sq = MlxNative.Binary(MlxNative.MlxBinaryOp.Mul, xa, xa);
+                sum = MlxNative.SumAxis(sq, x.DimensionCount - 1, keepDims: true);
+                norm = MlxNative.Unary(MlxNative.MlxUnaryOp.Sqrt, sum);
+                floor = MlxNative.NewScalar(eps);
+                denom = MlxNative.Binary(MlxNative.MlxBinaryOp.Maximum, norm, floor);
+                r = MlxNative.Binary(MlxNative.MlxBinaryOp.Div, xa, denom);
+                return Wrap(r, x.Sizes);
+            }
+            finally
+            {
+                foreach (var a in new[] { xa, sq, sum, norm, floor, denom, r }) MlxNative.FreeArray(a);
             }
         }
 

@@ -258,6 +258,32 @@ Qwen-Image path uses, and the flags and fields are the same:
   the third drew an illustrated bottle and redrew the cat's edge as a drawing. At 1 MP two
   seeds drew a clean bottle in the picture's light, and the third (seed 7) kept the vase
   beside a thin bottle.
+- **A small selection samples its crop.** Each denoiser token is 32x32 sampled pixels, and
+  the whole picture samples at most at its own resolution, so a small selection on it gets
+  only a handful of tokens with every token around it held to `<Picture 1>`. When the
+  selection's box covers fewer than 128 tokens of the whole picture's canvas, the edit
+  samples its crop (the box and `--mask-crop-padding` of context) as `--mask-crop` would,
+  at the crop's floor above, and the log says so. The composite is the same. Measured
+  on the A40 (Q4_K_M, `ggml_cuda`) with a 1024x1024 shirt, a basket of apples as
+  `<Picture 2>` and "put the apples of picture 2 on the shirt's chest" (in Chinese; in
+  English too where noted), rectangles on the chest:
+
+  | selection (tokens on the whole picture) | before | with the crop |
+  |---|---|---|
+  | 82x61 px (5), seed 7 | unchanged with one reference and with two | a basket of apples (two references), apples (one) |
+  | 146x102 px (14), seeds 7, 1, 2, 3 | two references: unchanged for 7, 1 and 3; English: unchanged for 3, part of an apple for 1; one reference: edited | a basket for seeds 7, 1 and 3, in both languages |
+  | 246x184 px (44), 294x230 px (66), seeds 7, 1, 3 | seed 7 nearly unchanged, half an apple at the box's edge | a basket (seed 7) |
+  | 328x287 px (92), seeds 0-3, three prompts | edited in all 12 runs | edited (it crops too: 92 < 128) |
+
+  On the M5 Pro (`ggml_metal`) the 146x102 box came back unchanged too, and a 156x114
+  selection painted in the Web UI's selection editor now gets the basket.
+
+  "Unchanged" means the selection came back as the picture's own pixels through the VAE: a mean
+  absolute difference of 0.9-1.4 levels against 64-130 for an edit. Sampling the whole
+  picture at 2048x2048 instead drew a single apple clipped at the box's edge. Wider context
+  was worse: with 160 or 320 pixels of padding, the apples were sized to the larger crop and
+  clipped at the selection's edge. A crop costs the crop floor's denoise (on the A40 38 s
+  against 22 s for the 1024x1024 whole picture).
 - **The latent.** The mask goes to the latent grid by the largest weight in each 16x16
   cell, so a thin stroke stays editable. `<Picture 1>` (or its crop) at the sampling canvas
   is encoded to its posterior mean, normalized as the references are (its reference copy is

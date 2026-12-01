@@ -72,7 +72,7 @@ internal sealed partial class MappedFileReadAhead : IDisposable
 
     /// <summary>The whole file as one stage.</summary>
     internal static IEnumerable<IEnumerable<(long Offset, long Length)>> WholeFile(string path) =>
-        new[] { new[] { (0L, new FileInfo(path).Length) } };
+        new[] { new[] { (0L, TensorSharp.Runtime.ModelFileLength.Of(path)) } };
 
     /// <param name="stages">File ranges per consumer stage, in consumption order.</param>
     private unsafe MappedFileReadAhead(string path, IEnumerable<IEnumerable<(long Offset, long Length)>> stages,

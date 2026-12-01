@@ -52,6 +52,11 @@ namespace TensorSharp.Models.SharedDiffusion
         /// (<see cref="EditMask.SamplingDimensions"/>).</summary>
         DiffusionCanvas ResolveCanvas(DiffusionRequest request, EditMask mask);
 
+        /// <summary>What a masked edit samples: <paramref name="mask"/> (neither empty nor full) as the request made it, or
+        /// its crop (<see cref="EditMask.CropToSelection"/>) when the family cannot edit a selection that small on the whole
+        /// picture. The default samples what the request asked for.</summary>
+        EditMask SampledSelection(DiffusionRequest request, EditMask mask) => mask;
+
         /// <summary>The packed sequence of one step: text, then references, then the target (segments, positions,
         /// row timesteps).</summary>
         DiffusionLayout Pack(ConditioningSet text, IReadOnlyList<LatentRef> references, LatentShape target, StepState step);

@@ -811,7 +811,7 @@ namespace TensorSharp.Models
                 long reserve = Math.Max(8L << 30, ram / 6);
                 long modelBytes = 0;
                 foreach (string f in _gguf.FilePaths)
-                    try { modelBytes += new System.IO.FileInfo(f).Length; } catch (System.IO.IOException) { }
+                    try { modelBytes += TensorSharp.Runtime.ModelFileLength.Of(f); } catch (System.IO.IOException) { }
                 if (ram <= 0 || modelBytes <= ram - reserve)
                     return;                                   // fits: the page cache serves it
                 budget = Math.Min(hostBytes, Math.Max(0, (ram - reserve - (modelBytes - hostBytes)) / 4 * 3));

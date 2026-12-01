@@ -403,6 +403,8 @@ namespace TensorSharp.Models
             _relTables = null;
             _tauTable?.Dispose();
             _tauTable = null;
+            _valueIdentity?.Dispose();
+            _valueIdentity = null;
             base.Dispose();
         }
     }

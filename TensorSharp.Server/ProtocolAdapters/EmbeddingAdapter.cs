@@ -61,7 +61,7 @@ public sealed partial class EmbeddingAdapter : IDisposable, IAsyncDisposable
         {
             models = new[] { new { name = _model.ModelName, model = _model.ModelName,
                 modified_at = file.Exists ? file.LastWriteTimeUtc.ToString("o") : "",
-                size = file.Exists ? file.Length : 0, details = new { format = "gguf", family = _model.Architecture },
+                size = file.Exists ? TensorSharp.Runtime.ModelFileLength.Of(file.FullName) : 0, details = new { format = "gguf", family = _model.Architecture },
                 capabilities = new[] { "embedding" } } },
         });
     }

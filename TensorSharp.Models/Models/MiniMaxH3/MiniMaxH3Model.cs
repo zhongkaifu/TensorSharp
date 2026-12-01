@@ -446,9 +446,10 @@ namespace TensorSharp.Models.MiniMaxH3
             try
             {
                 if (string.IsNullOrEmpty(path)) return -1;
-                var fi = new FileInfo(path);
-                if (!fi.Exists || fi.Length <= 0) return -1;
-                if (availableBytes > 0 && fi.Length > availableBytes) return -1;
+                if (!File.Exists(path)) return -1;
+                long length = ModelFileLength.Of(path);
+                if (length <= 0) return -1;
+                if (availableBytes > 0 && length > availableBytes) return -1;
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 // One stream on macOS, which is the opposite of GgufReader.PrefaultFileCache
                 // and is deliberate: this read runs CONCURRENTLY with the encoder teardown and

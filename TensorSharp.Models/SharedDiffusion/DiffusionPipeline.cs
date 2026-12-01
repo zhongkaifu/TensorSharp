@@ -375,6 +375,14 @@ namespace TensorSharp.Models.SharedDiffusion
             }
             RgbImage first = references.Count > 0 ? references[0].Image : null;
             EditMask mask = r.Mask == null ? null : EditMask.Create(r.Mask, first);
+            if (mask is { IsEmpty: false, IsFull: false })
+            {
+                EditMask asked = mask;
+                mask = _family.SampledSelection(r, mask);
+                if (!ReferenceEquals(mask, asked) && mask.IsCropped && !asked.IsCropped)
+                    _log($"{name}: the selection ({mask.Selection.Width}x{mask.Selection.Height} of {first.Width}x{first.Height}) is too " +
+                         $"small to edit on the whole picture; sampling its {mask.Width}x{mask.Height} crop.");
+            }
             var job = new Prepared
             {
                 Recipe = recipe, Steps = steps, Cfg = cfg,

@@ -99,7 +99,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 lock (_gate)
                 {
                     if (_encoder != null) return _encoder.DeviceWeightBytes + (_visionUsed ? _encoder.Vision.DeviceWeightBytes : 0);
-                    try { return new System.IO.FileInfo(_path).Length; }
+                    try { return ModelFileLength.Of(_path); }
                     catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException) { return 0; }
                 }
             }

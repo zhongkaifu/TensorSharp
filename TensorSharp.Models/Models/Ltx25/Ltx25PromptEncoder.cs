@@ -78,7 +78,7 @@ public sealed class Ltx25PromptEncoder : IDisposable
             // machine (or container) cannot also hold the denoiser file with headroom;
             // the read-ahead makes a later re-read cheap.
             long physical = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
-            long needed = checked(new FileInfo(checkpoint).Length + new FileInfo(denoiserPath).Length + (16L << 30));
+            long needed = checked(ModelFileLength.Of(checkpoint) + ModelFileLength.Of(denoiserPath) + (16L << 30));
             _releaseTextCache = physical > 0 && physical < needed;
             _releasePolicy = $"{physical / (double)(1L << 30):F0} GiB RAM < {needed / (double)(1L << 30):F0} GiB " +
                 "(text encoder + denoiser + 16 GiB headroom)";

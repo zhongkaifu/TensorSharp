@@ -111,6 +111,63 @@ Further notes:
 - `Qwen4ExpModel`'s goldens on the synthetic fixtures (`InferenceWeb.Tests/Fixtures/Qwen4ExpLegacy`) hold the runtime
   to its numerics.
 
+### On the runtime on an M5 Pro, 2026-11-30
+
+The Apple Silicon preset (`config/qwen3.8-flash-next.json`: GSQ-RCO `Q2_0` and the DFlash2 drafter on `ggml_metal`),
+48 GB M5 Pro, ggml `bb877c0c`:
+
+- **Quality.** A six-prompt greedy batch (fact, arithmetic, Chinese, code, an ordered list, a 3K-token needle) answers
+  all six, its text byte-identical on `main` and this branch. Through the server (`eng/qwen38-engine-bench.py`): short
+  chat, JSON object and schema, single and parallel tool calls, multi-turn (2.8-3.0K cached tokens a turn, follow-up
+  TTFT 0.42-0.66 s), long generation and 2 / 4 concurrent requests pass; one of two runs of the image case read 7319 as
+  7219; `quality_tasks` fails, the 2-bit model's known sums.
+- **Speed through the server**, the expert tier pinned at 22.4 GB (`TS_MOE_HOT_TIER_GB`, 93% of the profiled routes):
+  long-generation decode 55-67 tok/s on code, 36-41 on prose, 26-30 copying a passage; a 4.86K-token prompt's first
+  token 5.4-5.7 s; two requests at once 36-39 tok/s in all, four 43-47 (the removed engine measured 55-56 on 2026-11-09).
+  `main` measures the same.
+- **The tier follows the memory macOS can give at load.** With 24.4 GB of it (other work left 7 GB compressed) the
+  planner kept 11.2 GB of experts, 74% of the routes, and four requests ran 34-38 tok/s.
+- **`--benchmark`** (512-token prompt, 128 fixed tokens, no drafter): 794 / 38.4 tok/s. llama.cpp master `77783978`
+  on the same files, `llama-bench --n-cpu-moe 32` (random tokens, so other routes): 318 / 26.8.
+- **A model reached through symbolic links** (a Hugging Face snapshot, a folder of links) was sized by its links:
+  the routing profile's identity read 262 bytes for the two shards, so the load ran window-only expert slots (decode
+  29 against 33 tok/s, the needle's prompt 4.8 against 3.2 s). Model files are now sized through their links
+  (`ModelFileLength`).
+- `--backend mlx` stays refused: 66 GB of files on a 48 GB Mac, and no MLX kernels for the indexer, the
+  hyper-connections or the n-gram table.
+- **Concurrency after long requests (fixed).** Four requests decoded 66-69 tok/s in all on a fresh server and 49-51
+  after a 4K-token prompt and a long answer in the same process (two: 57 -> 42). The tree of 2026-11-09 (the removed
+  engine) held 63 either way, and a bisect found the commit that started it: the Qwen-VL tower's load-time warm-up
+  (0abb5235, 2026-11-23) left the projector's weights bound on the GPU, 1.4 GB of wired memory a text-only server had
+  never used, taken from what the host's experts are read through. The tower now skips the warm-up and drops its
+  device copies after each request's images beside a model that serves experts from the host: four requests 66.0
+  fresh and 67.3 after an image, a 4K-token prompt and a long answer (two 56.8 and 55.6); the first image's TTFT
+  0.87 s, 1.06-1.16 with the warm-up. `--mmproj none` measured the same (65.8 / 68.6). Several sequences then verify 6
+  rows in all instead of 8 (`Qwen4ExpRuntimeModel.ExpertVerifyRowBudget`; four or more decode plainly together): four
+  requests 82.0 fresh and 81.6 after (two 57.3 and 55.1); the preset bench's two requests 43-50 and four 63-64 tok/s
+  in all (36-39 and 43-47 above).
+
+### On an A40, 2026-11-30
+
+The NVIDIA preset (`config/qwen3.8-flash-next-cuda.json`: the same `Q2_0` shards with the MTP head on `--backend
+cuda`), one A40 48 GB (sm_86, CUDA 13.2), 50 GB of host memory, ggml `bb877c0c`, `eng/qwen38-engine-bench.py`, two
+runs each:
+
+- **Speed.** Long-generation decode 141-151 tok/s on code, 107-117 on prose, 103-110 copying; a 4.86K-token prompt's
+  first token 1.84-1.94 s, then 105 tok/s; an 18.7K prompt 7.4-7.5 s, then 109-116. Two requests at once 93-101 tok/s
+  in all, four 135-144. llama.cpp master `77783978` on the same first shard (`llama-bench -fa 1`, no speculation):
+  1,654 / 74.0 tok/s.
+- **Concurrency.** Two requests together decoding about one request's speed is the model's cost, not a regression:
+  every verify row routes its own ten of 512 experts, so a step costs about its rows (one sequence's 4-row window 19.5
+  ms for 2.6 tokens, two sequences' 8 rows 31.7 ms for 4.4). The direct CUDA engine the runtime replaced (main
+  `038fb303`, its GGML library built without CUDA) decoded 101 tok/s alone, 93 for two requests and 139 for four on the
+  same prompts; the runtime 99, 109 and 158. Several sequences now verify 6 rows in all instead of 8
+  (`Qwen4ExpRuntimeModel.ExpertVerifyRowBudget`: two 3 rows each, three 2 each, four or more decode plainly): two
+  requests 118 tok/s, four 162 (the preset bench 102-104 and 142-143), the same after a 4K and a 16K prompt.
+- **Quality.** Short chat, JSON, a tool call, multi-turn (2.9-3.0K cached tokens a turn), long generation and the
+  concurrent cases pass, the concurrent answers all correct; `quality_tasks` fails on the 2-bit model's sums as on the
+  Mac.
+
 > **Historical sections.** The dated sections below that describe the GGML backends record `Qwen4ExpModel`, which was
 > removed on 2026-11-13. That covers its token span, arenas, retained holders, one-token verify-row kernels and expert
 > cache. Its GGML-only switches went with it (the verify-row kernels and commit, the arena decode, the QSA pool cache

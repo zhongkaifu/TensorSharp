@@ -108,7 +108,9 @@ namespace TensorSharp.Graph
         /// and signature it had. Schema: operands q, k, v, [mask], [sinks]; ip [acc_precision], [kv_max], [rows_kind],
         /// [band]; fp [scale], [max_bias], [softcap] (bracketed slots may be left out).</summary>
         FlashAttnExt = 36,
-        /// <summary>softmax(x * scale + mask) along rows (ggml_soft_max_ext). Schema: operands x, [mask]; fp [scale],
+        /// <summary>softmax(x * scale + mask) along rows (ggml_soft_max_ext). The mask (F16 or F32) may hold one plane
+        /// per x plane (ne2), and sinks (F32 [x's ne2]) add one more logit to every row of their plane
+        /// (ggml_soft_max_add_sinks), unscaled and unmasked. Schema: operands x, [mask], [sinks]; fp [scale],
         /// [max_bias] (bracketed slots may be left out).</summary>
         SoftMaxExt = 37,
         /// <summary>Each row's argsort (ggml_argsort): Ip 0 ascending, 1 descending. Schema: operands x; ip [order]
@@ -249,7 +251,7 @@ namespace TensorSharp.Graph
         /// <summary>The ABI hash of the schema's structure (codes, names, slots, bounds, defaults): the native bridge
         /// reports its own (TSGgml_GraphSchemaHash), and a mismatch is refused when the GGML backend
         /// initializes.</summary>
-        public const string Hash = "c2ef42786c0bd261";
+        public const string Hash = "9278d4c438979dc1";
 
         private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[76];
 
@@ -291,7 +293,7 @@ namespace TensorSharp.Graph
             s_signatures[34] = new GraphOpSignature(GraphOp.SetRows, 3, 3, 0, 0, 0, 0);
             s_signatures[35] = new GraphOpSignature(GraphOp.RopeExt, 2, 3, 3, 3, 6, 6);
             s_signatures[36] = new GraphOpSignature(GraphOp.FlashAttnExt, 3, 5, 0, 4, 0, 3);
-            s_signatures[37] = new GraphOpSignature(GraphOp.SoftMaxExt, 1, 2, 0, 0, 0, 2);
+            s_signatures[37] = new GraphOpSignature(GraphOp.SoftMaxExt, 1, 3, 0, 0, 0, 2);
             s_signatures[38] = new GraphOpSignature(GraphOp.Argsort, 1, 1, 0, 1, 0, 0);
             s_signatures[39] = new GraphOpSignature(GraphOp.TopK, 1, 2, 0, 2, 0, 0);
             s_signatures[40] = new GraphOpSignature(GraphOp.SumRows, 1, 1, 0, 0, 0, 0);
@@ -475,7 +477,7 @@ namespace TensorSharp.Graph
             (GraphOp.FlashAttnExt, 'o') => "q, k, v, [mask], [sinks]",
             (GraphOp.FlashAttnExt, 'i') => "[accPrecision], [kvMax], [rowsKind], [band]",
             (GraphOp.FlashAttnExt, 'f') => "[scale], [maxBias], [softcap]",
-            (GraphOp.SoftMaxExt, 'o') => "x, [mask]",
+            (GraphOp.SoftMaxExt, 'o') => "x, [mask], [sinks]",
             (GraphOp.SoftMaxExt, 'f') => "[scale], [maxBias]",
             (GraphOp.Argsort, 'o') => "x",
             (GraphOp.Argsort, 'i') => "[order]",
@@ -874,7 +876,8 @@ namespace TensorSharp.Graph
             {
                 public const int X = 0;
                 public const int Mask = 1;
-                public const int MinCount = 1, MaxCount = 2;
+                public const int Sinks = 2;
+                public const int MinCount = 1, MaxCount = 3;
             }
             public static class Fp
             {
@@ -1709,13 +1712,15 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>Records <see cref="GraphOp.SoftMaxExt"/>.</summary>
-        public static int EmitSoftMaxExt(this IGraphOpEmitter e, int x, int mask = -1, float? scale = null, float? maxBias = null)
+        public static int EmitSoftMaxExt(this IGraphOpEmitter e, int x, int mask = -1, int sinks = -1, float? scale = null, float? maxBias = null)
         {
-            Span<int> srcs = stackalloc int[2];
+            Span<int> srcs = stackalloc int[3];
             srcs[0] = x;
             srcs[1] = mask;
+            srcs[2] = sinks;
             int ns = 1;
             if (mask >= 0) { if (ns != 1) throw new ArgumentException("SoftMaxExt: optional operand mask follows one left out"); ns = 2; }
+            if (sinks >= 0) { if (ns != 2) throw new ArgumentException("SoftMaxExt: optional operand sinks follows one left out"); ns = 3; }
             srcs = srcs[..ns];
             Span<float> fp = stackalloc float[2];
             int nfp = 0;

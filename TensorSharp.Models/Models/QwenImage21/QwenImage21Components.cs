@@ -44,7 +44,7 @@ namespace TensorSharp.Models.QwenImage21
 
         private static long Length(string path)
         {
-            try { return string.IsNullOrEmpty(path) ? 0 : new FileInfo(path).Length; }
+            try { return string.IsNullOrEmpty(path) ? 0 : ModelFileLength.Of(path); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return 0; }
         }
 

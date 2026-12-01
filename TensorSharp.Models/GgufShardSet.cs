@@ -425,7 +425,7 @@ namespace TensorSharp.Models
                     {
                         try
                         {
-                            long length = new FileInfo(_path).Length;
+                            long length = ModelFileLength.Of(_path);
                             var map = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
                                 _path, FileMode.Open, mapName: null, 0,
                                 System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);

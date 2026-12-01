@@ -421,7 +421,9 @@ Qwen 3.5 / 3.6 / 3.8-27B 的投影器带有视觉塔的第二个时间 patch 切
 （[`FfmpegVideoDecoder`](../../TensorSharp.Models/Media/Desktop/FfmpegVideoDecoder.cs)）。
 
 在 GGML GPU 后端上加载投影器时会编码一对小的空白帧（`WarmUp`，约 0.4 s），这样第一段视频不必承担视觉塔一次性的
-设备初始化（在 CUDA 上与语言模型同时运行时约 10 s）。`TS_QWEN_VISION_WARMUP=0` 跳过它。
+设备初始化（在 CUDA 上与语言模型同时运行时约 10 s）。`TS_QWEN_VISION_WARMUP=0` 跳过它。语言模型从主机内存提供路由专家时（专家层被卸载或分层，例如 48 GB Mac 上的
+Qwen 3.8 Flash Next），视觉塔不做预热，并在请求的图片和视频编码完成后释放它的设备副本：这些副本常驻时会从专家读取所用的
+内存中占去 1.4 GB，长提示之后四个并发的 Flash Next 请求合计只有 49 tok/s，而不是 67。
 
 再次发送的视频（OpenAI 客户端在每个后续问题中都会重发完整的 data URI）会复用服务器已从中采样的帧：最近 16 段视频按
 内容、采样参数和上传目录记住，若某条记录的文件已被清理，则重新采样。对 64 帧 1280 x 720 的视频，每个后续问题省去约

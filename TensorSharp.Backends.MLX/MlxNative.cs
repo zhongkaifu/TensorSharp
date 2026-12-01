@@ -70,6 +70,7 @@ namespace TensorSharp.MLX
         private static MlxFastMetalKernel iq4XsMatvecKernel;
         private static MlxFastMetalKernel q6KDequantF16Kernel;
         private static MlxFastMetalKernel iq4XsDequantF16Kernel;
+        private static MlxFastMetalKernel iq4NlDequantF16Kernel;
         private static MlxFastMetalKernel q6KGetRowsKernel;
         private static MlxFastMetalKernel gatedDeltaKernel;
         private static MlxFastMetalKernel gatedDeltaRowsKernel;
@@ -117,6 +118,7 @@ namespace TensorSharp.MLX
         private static bool iq4XsMatvecKernelDisabled;
         private static bool q6KDequantF16KernelDisabled;
         private static bool iq4XsDequantF16KernelDisabled;
+        private static bool iq4NlDequantF16KernelDisabled;
         private static bool q6KGetRowsKernelDisabled;
         private static bool gatedDeltaKernelDisabled;
         private static bool gatedDeltaBlockedKernelDisabled;
@@ -1193,6 +1195,25 @@ o[0] = half(dl * kIq4NlValues[q & 0xfu]);
 o[16] = half(dl * kIq4NlValues[q >> 4]);
 ";
 
+        // dequantize_row_iq4_nl: each thread decodes one byte of a 32-value block into its low-nibble value j and high-nibble
+        // value j + 16. Grid: x over (inDim / 32) * 16 bytes per row, y over rows.
+        private const string Iq4NlDequantF16Source = @"
+const uint gid = thread_position_in_grid.x;
+const uint row = thread_position_in_grid.y;
+const uint nb = uint(in_dim) / 32u;
+if (gid >= nb * 16u) {
+    return;
+}
+const uint b = gid / 16u;
+const uint j = gid % 16u;
+device const uint8_t * blk = w + (uint64_t(uint(row0) + row) * uint64_t(nb) + uint64_t(b)) * 18u;
+const float d = float(*(device const half *)blk);
+const uint q = blk[2u + j];
+device half * o = y + uint64_t(row) * uint64_t(in_dim) + uint64_t(b * 32u + j);
+o[0] = half(d * kIq4NlValues[q & 0xfu]);
+o[16] = half(d * kIq4NlValues[q >> 4]);
+";
+
         private const string Q6KGetRowsSource = @"
 auto col = thread_position_in_grid.x;
 auto out_row = thread_position_in_grid.y;
@@ -1938,82 +1959,55 @@ if (tid < HeadValueDim) {
         // Mirrors the old per-value IQ2_XXS MoE kernel's grid/threadgroup shape
         // and partial-sum reduction, but with IQ4_NL's 18-byte / 32-element
         // block layout and nibble extraction.
-        private const string Iq4NlMoeMatmulBatchedSource = @"
-auto tid = thread_position_in_threadgroup.x;
-auto out_col = thread_position_in_grid.y;
-auto k_idx = thread_position_in_grid.z;
-threadgroup float partial[256];
-
-int expert_idx = expert_indices[k_idx];
-
-float sum = 0.0f;
-for (int k = static_cast<int>(tid); k < InDim; k += 256) {
-    int block_in_row = k >> 5;       // k / 32
-    int within_block = k & 31;       // 0..31
-    auto block_offset = (uint)expert_idx * OutDim * BlocksPerRow + out_col * BlocksPerRow + block_in_row;
-    auto block = w + block_offset * 18;
-    const half d_half = *reinterpret_cast<const device half *>(block);
-    const int j = within_block & 15;
-    const uchar packed = block[2 + j];
-    const uchar q = within_block < 16 ? (packed & 0x0f) : (packed >> 4);
-    const float weight_value = static_cast<float>(d_half) * kIq4NlValues[q];
-    sum += x[k] * weight_value;
-}
-
-partial[tid] = sum;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint stride = 128; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-        partial[tid] += partial[tid + stride];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-if (tid == 0) {
-    y[k_idx * OutDim + out_col] = partial[0];
-}
+        /// <summary>
+        /// The routed experts' product over a stack of IQ4_NL experts (32 values a block: a half d and 16 bytes of 4-bit
+        /// indices into the codebook), the experts chosen on the device: row k of y is input row 0 (shared: gate and up) or input
+        /// row k (rowed: down) times expert expert_indices[k]'s matrix. A threadgroup is two simdgroups of four output columns
+        /// each; a simdgroup's lanes take the row's blocks in turn, each reading its 32 inputs once for the four columns. The
+        /// kernel before it ran one 256-thread threadgroup an output value (most of its lanes idle on a 2,304-wide row) and was
+        /// never enabled.
+        /// </summary>
+        private static string BuildIq4NlMoeSource(bool rowed) => $@"
+const uint tid = thread_position_in_threadgroup.x;
+const uint lane = tid & 31u;
+const int k_idx = static_cast<int>(threadgroup_position_in_grid.y);
+const long expert = static_cast<long>(expert_indices[k_idx]);
+const int first_col = (static_cast<int>(threadgroup_position_in_grid.x) * 2 + static_cast<int>(tid >> 5)) * 4;
+float sum[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+const device float * xr = x + {(rowed ? "static_cast<long>(k_idx) * InDim" : "0")};
+const device uchar * we = w + expert * static_cast<long>(OutDim) * BlocksPerRow * 18;
+for (int ib = static_cast<int>(lane); ib < BlocksPerRow; ib += 32) {{
+    float xv[32];
+    for (int j = 0; j < 32; ++j) {{
+        xv[j] = xr[ib * 32 + j];
+    }}
+    for (int r = 0; r < 4; ++r) {{
+        const int col = first_col + r;
+        if (col < OutDim) {{
+            const device uchar * block = we + (static_cast<long>(col) * BlocksPerRow + ib) * 18;
+            const float d = static_cast<float>(*reinterpret_cast<const device half *>(block));
+            const device uchar * qs = block + 2;
+            float acc = 0.0f;
+            for (int j = 0; j < 16; ++j) {{
+                const uint q = static_cast<uint>(qs[j]);
+                acc += kIq4NlValues[q & 0x0fu] * xv[j] + kIq4NlValues[q >> 4] * xv[j + 16];
+            }}
+            sum[r] += d * acc;
+        }}
+    }}
+}}
+for (int r = 0; r < 4; ++r) {{
+    const float total = simd_sum(sum[r]);
+    const int col = first_col + r;
+    if (lane == 0u && col < OutDim) {{
+        y[static_cast<long>(k_idx) * OutDim + col] = total;
+    }}
+}}
 ";
 
-        // Batched IQ4_NL MoE matmul — per-row (rowed) variant. Each row k
-        // of input is the k-th expert's post-activation output and gets
-        // multiplied by the down-projection weight of expert
-        // `expert_indices[k]`. Used for the down matmul where K different
-        // input rows pair with K (possibly identical) expert ids.
-        private const string Iq4NlMoeMatmulBatchedRowedSource = @"
-auto tid = thread_position_in_threadgroup.x;
-auto out_col = thread_position_in_grid.y;
-auto k_idx = thread_position_in_grid.z;
-threadgroup float partial[256];
+        private static readonly string Iq4NlMoeMatmulBatchedSource = BuildIq4NlMoeSource(rowed: false);
 
-int expert_idx = expert_indices[k_idx];
-
-float sum = 0.0f;
-for (int k = static_cast<int>(tid); k < InDim; k += 256) {
-    int block_in_row = k >> 5;
-    int within_block = k & 31;
-    auto block_offset = (uint)expert_idx * OutDim * BlocksPerRow + out_col * BlocksPerRow + block_in_row;
-    auto block = w + block_offset * 18;
-    const half d_half = *reinterpret_cast<const device half *>(block);
-    const int j = within_block & 15;
-    const uchar packed = block[2 + j];
-    const uchar q = within_block < 16 ? (packed & 0x0f) : (packed >> 4);
-    const float weight_value = static_cast<float>(d_half) * kIq4NlValues[q];
-    sum += x[k_idx * InDim + k] * weight_value;
-}
-
-partial[tid] = sum;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint stride = 128; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-        partial[tid] += partial[tid + stride];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-if (tid == 0) {
-    y[k_idx * OutDim + out_col] = partial[0];
-}
-";
+        private static readonly string Iq4NlMoeMatmulBatchedRowedSource = BuildIq4NlMoeSource(rowed: true);
 
         private const string Iq4NlMatmulRowsSource = @"
 auto tid = thread_position_in_threadgroup.x;
@@ -3945,6 +3939,20 @@ if (simd_id == 0) {
         //   - indices[..., 0..kth-1] map to values <= indices[..., kth]'s value
         //   - indices[..., kth+1..end] map to values >= indices[..., kth]'s value
         // No ordering within either partition is guaranteed.
+        /// <summary>The indices that sort <paramref name="input"/> ascending along <paramref name="axis"/> (uint32).</summary>
+        internal static MlxArray ArgSortAxis(MlxArray input, int axis)
+        {
+            if (!input.IsValid)
+                throw new ArgumentException("MLX argsort input must be a valid array.");
+
+            return MlxWorker.Shared.Invoke(() =>
+            {
+                MlxArray result;
+                Check(mlx_argsort_axis(out result, input, axis, DefaultStream()), "running MLX argsort_axis");
+                return result;
+            });
+        }
+
         // To get the top-K largest along an axis, negate the input first and
         // take the first K elements of the argpartition with kth=K-1.
         internal static MlxArray ArgPartitionAxis(MlxArray input, int kth, int axis)
@@ -4500,6 +4508,18 @@ if (simd_id == 0) {
                 throw new ArgumentException("IQ4_NL matmul requires valid input and raw weight arrays.");
             if (rows <= 0 || inDim <= 0 || outDim <= 0 || inDim % 32 != 0)
                 throw new ArgumentOutOfRangeException(nameof(inDim), "IQ4_NL matmul requires positive dimensions and input dim aligned to 32.");
+            // From 8 rows the per-value kernel re-reads more of the weight than dequantizing it once writes and reads (IQ4_NL
+            // has no few-row tensor kernel, so the other i-quants' 1,025-row bound does not apply).
+            if (rows >= Iq4NlDequantGemmMinRows)
+            {
+                try
+                {
+                    return Iq4NlDequantMatmul(input, rawWeight, rows, inDim, outDim);
+                }
+                catch (NotSupportedException)
+                {
+                }
+            }
 
             return MlxWorker.Shared.Invoke(() =>
             {
@@ -4847,9 +4867,9 @@ if (simd_id == 0) {
                     int[] shape = { K, outDim };
                     Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)),
                         "configuring IQ4_NL MoE batched matmul output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, 256, outDim, K),
+                    Check(mlx_fast_metal_kernel_config_set_grid(config, 64 * ((outDim + 7) / 8), K, 1),
                         "configuring IQ4_NL MoE batched matmul grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1),
+                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 64, 1, 1),
                         "configuring IQ4_NL MoE batched matmul threadgroup");
 
                     inputs = CreateVectorArray(input, stackedWeight, expertIndices);
@@ -4904,9 +4924,9 @@ if (simd_id == 0) {
                     int[] shape = { K, outDim };
                     Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)),
                         "configuring IQ4_NL MoE batched (rowed) matmul output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, 256, outDim, K),
+                    Check(mlx_fast_metal_kernel_config_set_grid(config, 64 * ((outDim + 7) / 8), K, 1),
                         "configuring IQ4_NL MoE batched (rowed) matmul grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1),
+                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 64, 1, 1),
                         "configuring IQ4_NL MoE batched (rowed) matmul threadgroup");
 
                     inputs = CreateVectorArray(input, stackedWeight, expertIndices);
@@ -5394,14 +5414,23 @@ for (int r = 0; r < 4; ++r) {{
         internal static MlxArray Iq4XsDequantMatmul(MlxArray input, MlxArray rawWeight, int rows, int inDim, int outDim, bool halfOutput = false)
             => DequantF16Matmul(input, rawWeight, rows, inDim, outDim, EnsureIq4XsDequantF16Kernel, inDim / 256 * 128, "IQ4_XS", halfOutput);
 
+        private const int Iq4NlDequantGemmMinRows = 8;
+
+        /// <summary>A prompt's IQ4_NL product: the weight dequantized to F16 a slice of output rows at a time and MLX's GEMM.
+        /// The per-value kernel (<see cref="Iq4NlMatmul"/>'s) re-read the weight for every input row: Inkling 2 Mini's
+        /// IQ4_NL experts prefilled 39 tok/s on MLX.</summary>
+        internal static MlxArray Iq4NlDequantMatmul(MlxArray input, MlxArray rawWeight, int rows, int inDim, int outDim)
+            => DequantF16Matmul(input, rawWeight, rows, inDim, outDim, EnsureIq4NlDequantF16Kernel, inDim / 32 * 16, "IQ4_NL",
+                halfOutput: false, inDimAlignment: 32);
+
         private static MlxArray DequantF16Matmul(
             MlxArray input, MlxArray rawWeight, int rows, int inDim, int outDim,
-            Func<MlxFastMetalKernel> ensureKernel, int threadsPerRow, string label, bool halfOutput)
+            Func<MlxFastMetalKernel> ensureKernel, int threadsPerRow, string label, bool halfOutput, int inDimAlignment = 256)
         {
             if (!input.IsValid || !rawWeight.IsValid)
                 throw new ArgumentException($"{label} dequantized matmul requires valid input and raw weight arrays.");
-            if (rows <= 0 || inDim <= 0 || outDim <= 0 || inDim % 256 != 0)
-                throw new ArgumentOutOfRangeException(nameof(inDim), $"{label} dequantized matmul requires positive dimensions and input dim aligned to 256.");
+            if (rows <= 0 || inDim <= 0 || outDim <= 0 || inDim % inDimAlignment != 0)
+                throw new ArgumentOutOfRangeException(nameof(inDim), $"{label} dequantized matmul requires positive dimensions and input dim aligned to {inDimAlignment}.");
 
             int sliceRows = (int)Math.Clamp(DequantSliceBytes / (2L * inDim), 1, outDim);
             return MlxWorker.Shared.Invoke(() =>
@@ -7015,6 +7044,31 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
                 }
 
                 return iq4XsMatvecKernel;
+            }
+        }
+
+        private static MlxFastMetalKernel EnsureIq4NlDequantF16Kernel()
+        {
+            lock (fastKernelSync)
+            {
+                if (iq4NlDequantF16Kernel.IsValid)
+                    return iq4NlDequantF16Kernel;
+                if (iq4NlDequantF16KernelDisabled)
+                    throw new NotSupportedException("MLX IQ4_NL F16 dequantization kernel was disabled after initialization failed.");
+
+                iq4NlDequantF16Kernel = CreateFastMetalKernel(
+                    "tensorsharp_iq4nl_dequant_f16",
+                    new[] { "w", "in_dim", "row0" },
+                    new[] { "y" },
+                    Iq4NlDequantF16Source,
+                    Iq4NlLookupHeader);
+                if (!iq4NlDequantF16Kernel.IsValid)
+                {
+                    iq4NlDequantF16KernelDisabled = true;
+                    throw new NotSupportedException("Unable to initialize MLX IQ4_NL F16 dequantization kernel.");
+                }
+
+                return iq4NlDequantF16Kernel;
             }
         }
 
@@ -8635,6 +8689,10 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
         [LibraryImport(LibraryName, EntryPoint = "mlx_argmax_axis")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_argmax_axis(out MlxArray result, MlxArray input, int axis, [MarshalAs(UnmanagedType.I1)] bool keepdims, MlxStream stream);
+
+        [LibraryImport(LibraryName, EntryPoint = "mlx_argsort_axis")]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int mlx_argsort_axis(out MlxArray result, MlxArray input, int axis, MlxStream stream);
 
         [LibraryImport(LibraryName, EntryPoint = "mlx_argpartition_axis")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

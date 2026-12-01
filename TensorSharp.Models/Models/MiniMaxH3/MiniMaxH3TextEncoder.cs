@@ -99,7 +99,7 @@ namespace TensorSharp.Models.MiniMaxH3
                                     BackendType backend, IAllocator allocator, string tokenizerOverride)
         {
             _gguf = new GgufFile(ggufPath);
-            try { _trunkBytes = new FileInfo(ggufPath).Length; } catch (IOException) { }
+            try { _trunkBytes = ModelFileLength.Of(ggufPath); } catch (IOException) { }
             catch (UnauthorizedAccessException) { }
             // The text encoder is a SEPARATE file from the denoiser, so nothing on the
             // main load path has looked at it. A bad copy here fails as NaN deep in the
