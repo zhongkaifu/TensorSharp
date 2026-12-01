@@ -120,6 +120,89 @@ public sealed class MlxExpertStackLifetimeTests
         Assert.True(session!.IsRetired);
     }
 
+    private static readonly FieldInfo AllocatorField = typeof(ModelBase).GetField("_allocator", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+    [MlxFact]
+    public void AModelKeepsDecodingWhenAnotherModelsOwnSessionRetires()
+    {
+        // The hosts load every model on a session of its own: one MLX allocator each, on the same device, whose resident
+        // weights are keyed by device. Retiring one model's session must leave the other model's weights alone. The kept
+        // model's preloaded weights gave their host bytes back, so a device-wide clear fails its next step outright.
+        string dir = Path.Combine(Path.GetTempPath(), "ts-mlx-own-sessions-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        ModelBase? kept = null, other = null;
+        try
+        {
+            string path = new Gemma4MoeSyntheticModelBuilder
+            {
+                Pattern = new[] { true, false }, Experts = 4, TopK = 2, ExpertFf = 64,
+                EmbeddingScale = 0.05f, AttentionPostNorm = 1f, UntiedOutput = true,
+            }.Write(Path.Combine(dir, "moe.gguf"));
+            float[][] expected = ReferenceConversation(path, BackendType.Mlx);
+            kept = ModelBase.Create(path, BackendType.Mlx);
+            var allocator = Assert.IsType<MlxAllocator>(AllocatorField.GetValue(kept));
+            StackedExpertWeights[] keptStacks = Stacks(kept);
+            Assert.NotEmpty(keptStacks);
+            Assert.Equal(expected[0], Capture(kept, PromptTokens));
+            Assert.Equal(expected[1], Capture(kept, new[] { DecodeTokens[0] }));
+
+            for (int cycle = 0; cycle < 2; cycle++)
+            {
+                other = ModelBase.Create(path, BackendType.Mlx);
+                Assert.NotSame(allocator, AllocatorField.GetValue(other));
+                StackedExpertWeights[] otherStacks = Stacks(other);
+                Capture(other, PromptTokens);
+                Capture(other, new[] { DecodeTokens[0] });
+                other.Dispose();
+                other = null;
+                Assert.All(otherStacks, stack => Assert.False(Resident(allocator, stack)));
+                // Checked before the kept model's next step, which could otherwise hide a lost copy behind a reupload.
+                Assert.All(keptStacks, stack => Assert.True(Resident(allocator, stack)));
+                Assert.Equal(expected[cycle + 2], Capture(kept, new[] { DecodeTokens[cycle + 1] }));
+            }
+            for (int step = 3; step < DecodeTokens.Length; step++)
+                Assert.Equal(expected[step + 1], Capture(kept, new[] { DecodeTokens[step] }));
+        }
+        finally
+        {
+            other?.Dispose();
+            kept?.Dispose();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [MlxFact]
+    public void OnlyTheDevicesLastSessionAllocatorClearsItsResidentWeights()
+    {
+        const int input = 32, output = 8, experts = 2;
+        byte[] bytes = ConstantQ4Blocks(0.25f, experts * output * input);
+        IntPtr host = QuantizedWeight.AllocateBuffer(bytes.Length);
+        try
+        {
+            Marshal.Copy(bytes, 0, host, bytes.Length);
+            var stack = new StackedExpertWeights(host, 2, input, output, experts, bytes.Length,
+                isExternalView: false, ownerToken: this, ownedBuffer: IntPtr.Zero);
+            // The backend sessions' allocators, as two models get them. Other tests' sessions can come and go meanwhile:
+            // the counts are bounded below, never compared exactly.
+            var first = MlxAllocator.ForSharedDevice(0);
+            var second = MlxAllocator.ForSharedDevice(0);
+            Assert.True(MlxAllocator.LiveSharedAllocators(0) >= 2);
+            Preload(first, stack);
+            Assert.True(Resident(second, stack));
+            first.Dispose();
+            first.Dispose();
+            // The second session allocator is live throughout, so neither disposal can have cleared the device.
+            Assert.True(MlxAllocator.LiveSharedAllocators(0) >= 1);
+            Assert.True(Resident(second, stack));
+            Assert.All(Product(second, stack), value => Assert.InRange(value, 7.99f, 8.01f));
+            second.Dispose();
+            // With no session allocator left, the last one's disposal cleared the device (under the count's gate).
+            if (MlxAllocator.LiveSharedAllocators(0) == 0) Assert.False(Resident(second, stack));
+            MlxQuantizedOps.ReleaseQuantizedWeight(0, stack.CacheKey);
+        }
+        finally { QuantizedWeight.FreeBuffer(host); }
+    }
+
     /// <summary>A real MLX session whose allocator two probe models borrow, just as the public session factory does.</summary>
     private sealed class SharedMlxProvider : IBackendSessionProvider, IDisposable
     {

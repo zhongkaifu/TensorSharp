@@ -3,7 +3,10 @@
 PR #437 made the shared runtime preload repacked expert stacks as one device
 copy per stack. The model owns these resident copies; a retained/shared
 `BackendSession` owns the allocator. A model must retire its own cache keys
-without clearing another model's weights or KV state.
+without clearing another model's weights or KV state. MLX keys the resident
+copies by device, and every backend session's allocator shares them, so a
+session's allocator clears the device only when it is the device's last live
+one. A standalone `MlxAllocator` (a tool's, a test's) still clears the device.
 
 `StackedExpertWeights.CacheKey` is independent of its host `Data` address:
 the loader can release a copied stack's GGUF mapping while that model still
@@ -54,12 +57,12 @@ python3 eng/validation/verify-mlx-stack-lifetime.py \
   "$mlx_evidence_dir/mlx-stack-lifetime.trx"
 ```
 
-The verifier requires all three native tests to be present exactly once and
+The verifier requires all five native tests to be present exactly once and
 pass. Missing tests, skipped tests, duplicate results, failures, or incomplete
 TRX counters fail the gate. A successful `dotnet test` exit code alone is not
 hardware evidence: the native attributes skip when MLX is unavailable.
 
-The three tests cover:
+The five tests cover:
 
 - **Real Gemma MoE loader and decoder:** compare a four-token prefill and eight
   one-token decode steps with an independent baseline. Unload its peer after
@@ -73,6 +76,16 @@ The three tests cover:
   the raw stack. Warm products use `hostData=0`, proving the cache is reused
   without another upload. Retiring a model makes its key miss while the peer's
   key still works. Aligned host blocks outlive retirement and synchronization.
+- **Models on sessions of their own (as the hosts load them):** every MLX
+  session allocator of a device shares the device's resident weights. A Gemma MoE
+  conversation keeps decoding, bit for bit, while another model on its own
+  session is loaded, run and disposed twice; its stacks stay resident and the
+  other model's are gone before its next step. Retiring a session used to
+  clear the whole device, and the kept model's next step then failed: its
+  preloaded weights had given their host bytes back.
+- **The device's last session allocator clears it:** a copy survives the
+  first of two session allocators' disposal (twice) and still computes; the
+  second one, when no other session allocator of the process is live, drops it.
 
 The regular PR workflow currently excludes `Requires=Mlx`. Keep the native
 validation status explicitly pending until the commands above pass on actual
@@ -104,6 +117,10 @@ must not be inferred from unload duration. Compare synchronized active memory
 and retained cache identities across repeated load/unload cycles. Allocator
 cache bytes and process RSS alone do not measure live model-owned weights.
 
-This gate covers models sharing one session on the current single MLX device.
-Independent MLX allocators sharing a device, actual expert-offload LRU behavior,
-and CUDA tensor/pipeline parallel ownership need their own hardware validation.
+This gate covers models sharing one session, and models on sessions of their
+own, on the current single MLX device. Actual expert-offload LRU behavior and
+CUDA tensor/pipeline parallel ownership need their own hardware validation.
+
+For real models, `eng/lfm3/MultiModelUnload` runs the same check end to end
+(`MultiModelUnload KEPT OTHER mlx`): KEPT's every step must equal an
+uninterrupted run while OTHER, on its own session, is loaded and disposed.

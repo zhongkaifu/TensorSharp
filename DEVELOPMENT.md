@@ -887,13 +887,16 @@ PR CI (`.github/workflows/pr-unit-tests.yml`) runs the first lane on GitHub-host
 #### MLX expert-stack retirement
 
 The [MLX lifetime validation guide](eng/validation/mlx-expert-stack-lifecycle.md)
-covers models sharing a retained `BackendSession`. Managed ownership regressions
-run in the regular PR lane. Native validation requires real Apple Silicon with
-MLX and three passing tests: a Gemma MoE conversation that continues across peer
-unloads, distinct live stacks at a reused host address, and lazy IQ4_NL stack
-retirement. The guide records the commit, working tree, platform, dependency pin,
-logs and TRX in a fresh evidence directory. Its TRX verifier rejects missing,
-skipped, duplicate or failed tests; a green Linux run is not MLX hardware evidence.
+covers models sharing a retained `BackendSession` and models on sessions of
+their own. Managed ownership regressions run in the regular PR lane. Native
+validation requires real Apple Silicon with MLX and five passing tests: a Gemma
+MoE conversation that continues across peer unloads, distinct live stacks at a
+reused host address, lazy IQ4_NL stack retirement, a conversation that continues
+while another model's own session retires, and the device's last session
+allocator clearing its resident weights. The guide records the commit, working
+tree, platform, dependency pin, logs and TRX in a fresh evidence directory. Its
+TRX verifier rejects missing, skipped, duplicate or failed tests; a green Linux
+run is not MLX hardware evidence.
 
 #### Rounding by row count
 

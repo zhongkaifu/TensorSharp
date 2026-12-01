@@ -18,6 +18,8 @@ REQUIRED = {
     PREFIX + "GemmaStacksRetireWithoutClearingTheOtherModelsCopiesOrRetiringTheSession",
     PREFIX + "TwoLiveStacksAtTheSameHostAddressKeepDifferentDeviceCopies",
     PREFIX + "LazyIq4NlStackCopiesRetirePerModelWhileTheSharedSessionStaysLive",
+    PREFIX + "AModelKeepsDecodingWhenAnotherModelsOwnSessionRetires",
+    PREFIX + "OnlyTheDevicesLastSessionAllocatorClearsItsResidentWeights",
 }
 
 
