@@ -572,6 +572,9 @@ JSON 与 SSE 请求先通过 `/api/upload` 上传两份文件，再发送服务�
 （使用选区）并描述修改。保存选区会把该照片设为 **Editing target**（编辑目标），移到输入图的
 第一位，其他照片仍按原顺序作为参考图。每张照片都保留自己的选区，但当前编辑只发送编辑目标的
 遮罩。取消操作或选区上传失败不会改变原有目标。每轮生成一张编辑结果。
+对含透明像素的照片，选区对话框还提供 **Transparency**（透明度）：*As the model draws it*（由模型决定，默认）、
+*Keep the current transparency*（保留当前透明度，即 `maskPreserveSourceAlpha`）或 *From a matte image*（与照片同尺寸的
+灰度 PNG，在对话框内检查后随选区上传为 `maskForegroundMattePath`，见[透明图片](#透明图片)）。该选项随选区保存，**Edit again** 时恢复。
 移除编辑目标时，其余照片的选区仍保留；重新打开并保存其中一张即可激活下一次局部编辑。
 
 撤销/重做与反转作用于选区。**Edit again**（再次编辑）恢复原始照片、已保存选区、编辑目标及

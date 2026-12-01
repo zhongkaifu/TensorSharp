@@ -101,7 +101,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/qw
   --prompt 'Change the selected vase to red ceramic' \
   --mask-feather 8 --mask-crop --mask-crop-padding 96 \
   --width 1024 --height 1024 --diffusion-seed 42 --output edited.png</code></pre>
-  <p><strong>透明图片。</strong>VAE 编码和解码的都是 RGBA，因此对透明图片的普通蒙版编辑本身就会编辑 alpha：模型看到带 alpha 的图片，新画的物体也可以自带透明背景。<code>--mask-preserve-source-alpha</code> 改为精确保留源图 alpha（重新着色而不改变轮廓）；<code>--mask-foreground-matte coverage.png</code> 让选区 alpha 取自一张与源图同尺寸的不透明灰度 PNG。两种模式下，文件在完全透明像素下存储的 RGB 既不进入模型，也不进入编辑的噪声。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwenimage21_zh-cn.md#透明图片" target="_blank" rel="noopener">详情 →</a></p>
+  <p><strong>透明图片。</strong>VAE 编码和解码的都是 RGBA，因此对透明图片的普通蒙版编辑本身就会编辑 alpha：模型看到带 alpha 的图片，新画的物体也可以自带透明背景。<code>--mask-preserve-source-alpha</code> 改为精确保留源图 alpha（重新着色而不改变轮廓）；<code>--mask-foreground-matte coverage.png</code> 让选区 alpha 取自一张与源图同尺寸的不透明灰度 PNG；在 TensorAgent 与 Web UI 中，含透明区域的照片在选区对话框的<strong>透明度</strong>中提供同样的选择。两种模式下，文件在完全透明像素下存储的 RGB 既不进入模型，也不进入编辑的噪声。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwenimage21_zh-cn.md#透明图片" target="_blank" rel="noopener">详情 →</a></p>
   <p><code>--mask-invert</code> 反转选区。柔化范围为 0–1024 个源图像素；裁剪留边为 0–16384（默认 64）。编辑器支持最多 1600 万像素、每边最多 8192 像素，并使用单独的全分辨率 PNG 编辑 HEIC/HEIF 选区。同一套蒙版字段支持 <a href="http-api_zh-cn.html#image-api">JSON、multipart 与 SSE 图像编辑 API</a> 及 <a href="code-api_zh-cn.html#imagegen">C# 的 QwenImageParams</a>。详细语义与验证边界见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwenimage21_zh-cn.md" target="_blank" rel="noopener">模型卡</a>。</p>
 
   <h3 id="cpu-backend">在 CPU 上运行（<code>--backend cpu</code>）</h3>

@@ -22,6 +22,9 @@
 
   // Returned PNGs are opaque grayscale: white edits, black preserves. The drawing
   // canvas uses alpha internally so the original remains visible beneath the brush.
+  // A picture with transparent pixels also offers how the edit treats its alpha
+  // (transparency: 'default', 'preserve' or 'matte'; a newly chosen matte comes back
+  // as matteFile, and null keeps options.maskForegroundMattePath).
   function open(options) {
     if (active) return Promise.reject(new Error(tr('mask.error.alreadyOpen', 'An image selection is already open.')));
     active = true;
@@ -105,6 +108,68 @@
       var cropLabel = node('label'); var crop = node('input'); crop.type = 'checkbox'; crop.checked = !!options.maskCrop;
       cropLabel.appendChild(crop); cropLabel.appendChild(document.createTextNode(' ' + tr('mask.options.crop', 'Process selected region only (faster; less surrounding context)')));
       settings.appendChild(cropLabel); panel.appendChild(settings);
+      // Shown once the picture is known to have transparent pixels (see source.onload).
+      var transparencyBox = node('div', 'ts-mask-options ts-mask-transparency'); transparencyBox.style.display = 'none';
+      var modeLabel = node('label', '', tr('mask.options.transparency', 'Transparency') + ' ');
+      var mode = node('select');
+      [['default', tr('mask.options.transparencyDefault', 'As the model draws it')],
+        ['preserve', tr('mask.options.transparencyPreserve', 'Keep the current transparency')],
+        ['matte', tr('mask.options.transparencyMatte', 'From a matte image')]].forEach(function (choice) {
+        var option = node('option', '', choice[1]); option.value = choice[0]; mode.appendChild(option);
+      });
+      mode.value = options.maskForegroundMattePath ? 'matte' : options.maskPreserveSourceAlpha ? 'preserve' : 'default';
+      modeLabel.appendChild(mode); transparencyBox.appendChild(modeLabel);
+      var matteLabel = node('label', '', tr('mask.options.matte', 'Matte image') + ' ');
+      var matteInput = node('input'); matteInput.type = 'file'; matteInput.accept = 'image/png';
+      var matteName = node('span', 'ts-mask-matte-name', options.maskForegroundMattePath ? tr('mask.options.matteSaved', 'Saved matte') : '');
+      matteLabel.appendChild(matteInput); matteLabel.appendChild(matteName); transparencyBox.appendChild(matteLabel);
+      transparencyBox.appendChild(node('p', 'ts-mask-help', tr('mask.options.transparencyHelp',
+        'Keep the current transparency for a recolor that keeps the outline. A matte is a grayscale PNG the size of the picture: white is opaque, black transparent.')));
+      panel.appendChild(transparencyBox);
+      var transparent = false, matteFile = null, checkingMatte = false;
+      function showMatte() { matteLabel.style.display = mode.value === 'matte' ? '' : 'none'; }
+      mode.addEventListener('change', showMatte); showMatte();
+      matteInput.addEventListener('change', function () {
+        var file = matteInput.files && matteInput.files[0];
+        matteFile = null;
+        matteName.textContent = options.maskForegroundMattePath ? tr('mask.options.matteSaved', 'Saved matte') : '';
+        if (!file) return;
+        checkingMatte = true; status.textContent = tr('mask.status.matteChecking', 'Checking the matte…');
+        checkMatte(file).then(function (problem) {
+          checkingMatte = false;
+          if (!root.parentNode) return;
+          if (problem) { matteInput.value = ''; status.textContent = problem; return; }
+          matteFile = file; matteName.textContent = file.name || '';
+          readyStatus();
+        });
+      });
+      // The server checks the same rules; this only says so before anything is uploaded.
+      function checkMatte(file) {
+        return new Promise(function (done) {
+          var url = URL.createObjectURL(file), image = new Image(), probe = document.createElement('canvas');
+          function finishCheck(problem) { URL.revokeObjectURL(url); probe.width = 0; done(problem); }
+          image.onerror = function () { finishCheck(tr('mask.status.matteUnreadable', 'The matte image could not be opened.')); };
+          image.onload = function () {
+            if (image.naturalWidth !== canvas.width || image.naturalHeight !== canvas.height) {
+              finishCheck(tr('mask.status.matteSize', 'The matte must be {width} × {height}, the size of the picture.',
+                { width: canvas.width, height: canvas.height }));
+              return;
+            }
+            try {
+              var ctx = prepareCanvas(probe, canvas.width, canvas.height);
+              ctx.drawImage(image, 0, 0);
+              var data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+              for (var i = 0; i < data.length; i += 4) {
+                if (data[i + 3] !== 255 || data[i] !== data[i + 1] || data[i] !== data[i + 2]) {
+                  finishCheck(tr('mask.status.matteGray', 'The matte must be an opaque grayscale image.')); return;
+                }
+              }
+              finishCheck(null);
+            } catch (error) { finishCheck(tr('mask.status.matteUnreadable', 'The matte image could not be opened.')); }
+          };
+          image.src = url;
+        });
+      }
       var actions = node('div', 'ts-mask-actions'); panel.appendChild(actions);
       function action(label, handler, className) {
         var b = node('button', className, label); b.type = 'button'; b.addEventListener('click', handler); actions.appendChild(b); return b;
@@ -144,7 +209,7 @@
           return;
         }
         if (event.key === 'Tab') {
-          var controls = Array.prototype.slice.call(panel.querySelectorAll('button, input'))
+          var controls = Array.prototype.slice.call(panel.querySelectorAll('button, input, select'))
             .filter(function (control) { return !control.disabled; });
           var first = controls[0], last = controls[controls.length - 1];
           if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
@@ -252,7 +317,11 @@
       ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (name) { canvas.addEventListener(name, endStroke); });
 
       function save() {
-        if (!ready || saving || pointer !== null) return;
+        if (!ready || saving || pointer !== null || checkingMatte) return;
+        var transparency = transparent ? mode.value : 'default';
+        if (transparency === 'matte' && !matteFile && !options.maskForegroundMattePath) {
+          status.textContent = tr('mask.status.matteMissing', 'Choose a matte image, or another transparency option.'); return;
+        }
         var radius = Number(feather.value);
         if (!Number.isInteger(radius) || radius < 0 || radius > 64) { status.textContent = tr('mask.status.featherRange', 'Edge softness must be a whole number from 0 to 64.'); return; }
         var output = null;
@@ -277,14 +346,18 @@
           output.toBlob(function (blob) {
             output.width = 0;
             if (!blob) { saveFailed(); return; }
-            finish({ blob: blob, maskFeather: radius, maskCrop: crop.checked });
+            finish({ blob: blob, maskFeather: radius, maskCrop: crop.checked, transparency: transparency,
+              matteFile: transparency === 'matte' ? matteFile : null });
           }, 'image/png');
         } catch (error) { saveFailed(); }
       }
-      function loaded() {
-        ready = true; apply.disabled = false; undo.disabled = redo.disabled = true;
+      function readyStatus() {
         status.textContent = tr('mask.status.ready', '{width} × {height} · Pink marks the area to edit. Drag a scrollbar to pan when zoomed.',
           { width: canvas.width, height: canvas.height });
+      }
+      function loaded() {
+        ready = true; apply.disabled = false; undo.disabled = redo.disabled = true;
+        readyStatus();
       }
       source.onload = function () {
         if (!root.parentNode) return;
@@ -297,6 +370,15 @@
         } catch (error) {
           imageUnreadable(); return;
         }
+        try {
+          // Whether the picture has transparent pixels, read once on the base canvas before it holds the selection.
+          baseContext.drawImage(source, 0, 0);
+          var picture = baseContext.getImageData(0, 0, w, h).data;
+          for (var p = 3; p < picture.length && !transparent; p += 4) transparent = picture[p] < 255;
+          picture = null;
+        } catch (error) { transparent = false; }
+        baseContext.clearRect(0, 0, w, h);
+        transparencyBox.style.display = transparent ? '' : 'none';
         if (!options.maskUrl) { loaded(); return; }
         var mask = new Image();
         mask.onload = function () {

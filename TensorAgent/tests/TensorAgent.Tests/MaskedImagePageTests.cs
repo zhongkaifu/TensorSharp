@@ -353,6 +353,86 @@ public sealed partial class WebUiPageTests
         Assert.True(message.GetProperty("maskCrop").GetBoolean());
     }
 
+    /// <summary>
+    /// A transparent picture's selection carries how the edit treats its alpha: a matte chosen in the
+    /// editor is uploaded after the selection and named on the message, the attachment and the repeat;
+    /// keeping the source's alpha is a flag; choosing the model's way again sends neither.
+    /// </summary>
+    [WebJavaScriptFact]
+    public void SelectionTransparencyIsSentSavedAndRepeated()
+    {
+        JsonElement result = Run(MaskImageModel + """
+            var uploadCount = 0;
+            R['/api/upload'] = function (call) {
+              var name = call && call.parts && call.parts[0] ? call.parts[0].fileName : '';
+              return { ok: true, file: name === 'matte.png' ? 'matte.png' : 'selection' + (++uploadCount) + '.png', mediaType: 'image' };
+            };
+            """, """
+            var opened = [], answers = [
+              { blob: { png: true }, maskFeather: 2, maskCrop: false, transparency: 'matte', matteFile: { png: true } },
+              { blob: { png: true }, maskFeather: 2, maskCrop: false, transparency: 'preserve', matteFile: null },
+              { blob: { png: true }, maskFeather: 2, maskCrop: false, transparency: 'default', matteFile: null }];
+            window.TensorSharpMaskEditor = { open: function (options) {
+              opened.push({ preserve: options.maskPreserveSourceAlpha, matte: options.maskForegroundMattePath });
+              return Promise.resolve(answers[opened.length - 1]);
+            } };
+            window.TensorAgent.addAttachment({ ok: true, file: 'sticker.png', mediaType: 'image' });
+            __page.byId['text'].value = 'replace the balloon';
+            __page.byId['chips'].querySelector('.mask-select').dispatch('click');
+            return settle(20).then(function () {
+              __page.byId['send'].dispatch('click');
+              return settle(20).then(function () {
+                function editAgain() {
+                  var all = __page.byId['chat'].querySelectorAll('.image-edit-actions');
+                  all[all.length - 1].querySelectorAll('button')[1].dispatch('click');
+                }
+                editAgain();
+                __page.byId['send'].dispatch('click');
+                return settle(20).then(function () {
+                  // Restore it once more and reopen the selection twice: keep the source's alpha, then the model's way again.
+                  editAgain();
+                  __page.byId['chips'].querySelector('.mask-select').dispatch('click');
+                  return settle(20).then(function () {
+                    __page.byId['chips'].querySelector('.mask-select').dispatch('click');
+                    return settle(20).then(function () {
+                      __page.byId['text'].value = 'replace the balloon';
+                      __page.byId['send'].dispatch('click');
+                      return settle(20).then(function () { return {
+                        opened: opened, uploads: __page.requests('/api/upload'), sent: __page.requests('/api/chat'),
+                        errors: __page.errorNotices()
+                      }; });
+                    });
+                  });
+                });
+              });
+            });
+            """);
+        Assert.False(result.TryGetProperty("error", out _), result.ToString());
+        Assert.Empty(Strings(result, "errors"));
+        JsonElement uploads = result.GetProperty("uploads");
+        Assert.Equal(new[] { "selection.png", "matte.png", "selection.png", "selection.png" },
+            uploads.EnumerateArray().Select(u => u.GetProperty("parts")[0].GetProperty("fileName").GetString()).ToArray());
+        JsonElement sent = result.GetProperty("sent");
+        JsonElement first = sent[0].GetProperty("body").GetProperty("messages")[0];
+        Assert.Equal("matte.png", first.GetProperty("maskForegroundMattePath").GetString());
+        Assert.False(first.TryGetProperty("maskPreserveSourceAlpha", out _));
+        Assert.Equal("matte.png", first.GetProperty("attachments")[0].GetProperty("maskForegroundMattePath").GetString());
+        JsonElement repeated = sent[1].GetProperty("body").GetProperty("messages")[2];
+        Assert.Equal(first.ToString(), repeated.ToString());
+        JsonElement opened = result.GetProperty("opened");
+        Assert.Equal(3, opened.GetArrayLength());
+        Assert.False(opened[0].GetProperty("preserve").GetBoolean());
+        Assert.Equal("matte.png", opened[1].GetProperty("matte").GetString());
+        Assert.True(opened[2].GetProperty("preserve").GetBoolean());
+        Assert.Equal("selection1.png", first.GetProperty("maskPath").GetString());
+        JsonElement last = sent[2].GetProperty("body").GetProperty("messages")[4];
+        Assert.Equal("selection3.png", last.GetProperty("maskPath").GetString());
+        Assert.False(last.TryGetProperty("maskPreserveSourceAlpha", out _));
+        Assert.False(last.TryGetProperty("maskForegroundMattePath", out _));
+        Assert.DoesNotContain(last.GetProperty("attachments")[0].EnumerateObject(),
+            property => property.Name is "maskPreserveSourceAlpha" or "maskForegroundMattePath");
+    }
+
     private const string PhotoDraftHelpers = """
         function photoChip(file) {
           return __page.byId['chips'].querySelectorAll('.editable-image').filter(function (chip) {

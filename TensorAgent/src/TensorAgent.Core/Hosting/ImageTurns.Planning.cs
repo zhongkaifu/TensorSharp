@@ -219,7 +219,8 @@ public static partial class ImageTurns
 
     private static readonly IReadOnlyDictionary<string, JsonElement> NoMask = new Dictionary<string, JsonElement>();
 
-    private static readonly string[] MaskSettings = ["maskPath", "maskMode", "maskInvert", "maskFeather", "maskCrop", "maskCropPadding"];
+    private static readonly string[] MaskSettings =
+        ["maskPath", "maskMode", "maskInvert", "maskFeather", "maskCrop", "maskCropPadding", "maskPreserveSourceAlpha", "maskForegroundMattePath"];
 
     /// <summary>
     /// The newest user message and the pictures before it, or null when the message asks for
@@ -477,8 +478,13 @@ public static partial class ImageTurns
     private static bool CanMakeAgain(Picture picture, string uploadDirectory) =>
         picture.Recipe is { Prompt.Length: > 0 } recipe
         && recipe.Sources.All(source => UploadName(source) is { } name && Kept(uploadDirectory, name))
-        && (!recipe.Mask.TryGetValue("maskPath", out JsonElement mask)
-            || (mask.ValueKind == JsonValueKind.String && UploadName(mask.GetString()) is { } maskName && Kept(uploadDirectory, maskName)));
+        && MaskFileKept(recipe, "maskPath", uploadDirectory)
+        && MaskFileKept(recipe, "maskForegroundMattePath", uploadDirectory);
+
+    /// <summary>Whether the file a selection setting names (its mask, its matte) is still there, or it names none.</summary>
+    private static bool MaskFileKept(ImageRecipe recipe, string setting, string uploadDirectory) =>
+        !recipe.Mask.TryGetValue(setting, out JsonElement file)
+        || (file.ValueKind == JsonValueKind.String && UploadName(file.GetString()) is { } name && Kept(uploadDirectory, name));
 
     // ---- the question --------------------------------------------------------------
 

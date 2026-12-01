@@ -712,6 +712,12 @@ position, and keeps the other photos as references in their existing order. Each
 photo retains its saved selection, but only the editing target's selection is
 sent for the current edit. Canceling or a failed selection upload leaves the
 previous target unchanged. Each turn produces one edited image.
+For a photo with transparent pixels, the selection dialog also offers **Transparency**:
+*As the model draws it* (the default), *Keep the current transparency*
+(`maskPreserveSourceAlpha`), or *From a matte image* (a grayscale PNG the photo's
+size, checked in the dialog and uploaded with the selection as `maskForegroundMattePath`;
+see [Transparent pictures](#transparent-pictures)). The choice is saved with the selection
+and restored by **Edit again**.
 Removing the editing target leaves the remaining photos' selections saved;
 reopen and save one to activate it for another local edit.
 

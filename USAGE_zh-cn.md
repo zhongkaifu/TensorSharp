@@ -677,7 +677,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
 - 每条回答下方的统计行：本轮生成的 token 数（包括推理与工具调用）、墙钟秒数、解码速度，以及提示词中由 KV cache 提供的部分
 - 承载 `diffusion-gemma` GGUF 时展示 DiffusionGemma 去噪预览（每一步替换整条 assistant 消息，最终再发出定稿）
 - 承载 `qwen_image` GGUF 时支持 Qwen-Image-2.1 图像生成与编辑：只给提示词时生成图像，附带图像时编辑这些图像，去噪过程中画面原地刷新。承载 MiniMax-H3 或 Wan 模型时，提示词（可附带一张图像）会生成视频而不是聊天文本
-- Qwen-Image-2.1 局部编辑：附加图片后，在目标缩略图上选择 **Select area**，绘制并保存选区，再描述修改；其他图片仍作参考。**Compare original** 切换原图/结果，**Edit again** 恢复草稿。**Process selected region only** 以较少的上下文减少模型工作量
+- Qwen-Image-2.1 局部编辑：附加图片后，在目标缩略图上选择 **Select area**，绘制并保存选区，再描述修改；其他图片仍作参考。**Compare original** 切换原图/结果，**Edit again** 恢复草稿。**Process selected region only** 以较少的上下文减少模型工作量。对含透明区域的图片，选区对话框还提供 **Transparency**（透明度）选项：*As the model draws it*（由模型决定，默认）、*Keep the current transparency*（保留当前透明度）或 *From a matte image*（使用与图片同尺寸的灰度 PNG 透明度图），见[透明图片](#透明图片)
 - Enter 发送消息，Shift+Enter 换行；IME 输入法确认候选词的 Enter 不会发送
 - 向后兼容的队列状态事件（实际并发由推理引擎处理）
 - 消息编辑和删除，支持从对话中任意位置重新生成
