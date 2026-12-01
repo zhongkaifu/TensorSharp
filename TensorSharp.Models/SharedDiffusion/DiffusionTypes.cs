@@ -55,6 +55,11 @@ namespace TensorSharp.Models.SharedDiffusion
         public double MinAspect { get; init; }
         public double MaxAspect { get; init; }
 
+        /// <summary>The VAE encodes and decodes straight alpha as a fourth pixel channel (Qwen-Image-2.1's RGBA VAE), so a
+        /// transparent edit (<see cref="EditMask.UsesTransparentComposite"/>) conditions on RGBA instead of flattening its
+        /// references over gray.</summary>
+        public bool VaeHasAlpha { get; init; }
+
         /// <summary>Values a denoiser token holds: channels x patch x patch (96).</summary>
         public int ValuesPerToken => LatentChannels * Patch * Patch;
 

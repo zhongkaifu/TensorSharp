@@ -43,7 +43,8 @@ namespace TensorSharp.Models.SharedDiffusion
 
         /// <summary>The noise stream <paramref name="request"/> draws from, made after its refusals: <see cref="Noise(long)"/>
         /// at its seed, unless the family's stream also depends on what else the request holds (Qwen-Image-2.1's edits
-        /// draw on a stream keyed to their reference pictures as the caller passed them).</summary>
+        /// draw on a stream keyed to their reference pictures as the caller passed them, or, for a transparent edit, as the
+        /// encoders see them: without the hidden RGB of fully transparent pixels, <see cref="EditMask.ForConditioning"/>).</summary>
         INoiseSource Noise(DiffusionRequest request) => Noise(request.Seed);
 
         /// <summary>Where <paramref name="request"/> samples and the size it returns (text to image:

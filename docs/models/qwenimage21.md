@@ -173,6 +173,10 @@ a teapot recolored at CFG 6 from its own seed's noise did change
   picture changed.
 - A masked edit takes the stream of the whole source picture, not of the selection
   or its crop, so every selection on one picture shares that picture's stream.
+- A transparent masked edit (`--mask-preserve-source-alpha` or
+  `--mask-foreground-matte`) hashes the pictures as the model sees them: the RGB stored
+  under fully transparent pixels counts as neutral gray, so it does not change the noise
+  ([Transparent pictures](#transparent-pictures)).
 - The stream follows the decoded pixels, and a picture kept in memory hashes like
   its saved PNG. Every PNG TensorSharp writes, and any PNG without colour
   information, decodes to the same bytes on every host. The TensorAgent apps convert
@@ -723,6 +727,32 @@ for painting and reopening selections. The original photo remains the model's
 source. The browser editor has no fixed megapixel or per-side limit and exports
 selections at the source dimensions. Available browser memory and canvas support
 determine the practical maximum image size.
+
+### Transparent pictures
+
+Qwen-Image-2.1's VAE encodes and decodes RGBA, so a plain masked edit of a transparent
+picture already works on its alpha: the model sees the picture with its alpha, and the
+selection takes the decoded alpha along with the color. The edit can make pixels
+transparent or opaque, and a new object can come with its own transparent background.
+Two opt-in options fix the output alpha instead (each requires a mask; they exclude each
+other):
+
+- `--mask-preserve-source-alpha` (`maskPreserveSourceAlpha: true`) keeps the source's
+  alpha exactly, for a recolor or retouch that must not change the silhouette. Where the
+  decode covers less than the source, the source's color fills the difference.
+- `--mask-foreground-matte coverage.png` (`maskForegroundMattePath`, JSON routes only)
+  takes the alpha inside the selection from an opaque grayscale PNG at the source's size
+  (black transparent, white opaque, gray partial). Where the decode covers less than the
+  matte, neutral gray fills the difference, so a matte that is opaque where the model drew
+  a transparent background shows gray there. For a new object the plain edit is usually
+  the better choice; the matte is for a silhouette decided in advance.
+
+In both modes the model still sees the pictures with their alpha, but the RGB a file
+stores under fully transparent pixels reaches neither the model nor the edit's noise
+stream ([Seeds and edits](#seeds-and-edits)): it becomes neutral gray, and partially
+transparent pixels keep their color. Two files that look the same therefore give the same
+edit. A plain masked edit still reads the file's bytes as before. Every pixel outside the
+selection keeps its stored RGBA in all three.
 
 The mask is enforced by TensorSharp's sampling and compositing code; it does not
 add an annotation image or a dedicated mask channel to Qwen's conditioning.

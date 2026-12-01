@@ -477,6 +477,8 @@ Linux 仍隐藏常见的 `/run` 端点，但本地 Unix IPC 并非完整隔离�
 | `--mask-mode <mode>` / `--mask-invert` | `grayscale`（默认）：白色编辑、黑色保护、灰色混合。`alpha`：透明编辑、不透明保护。`--mask-invert` 反转选区。 |
 | `--mask-feather <pixels>` | 按源图像素向内柔化边缘；范围 0–1024，默认 0。 |
 | `--mask-crop` / `--mask-crop-padding <pixels>` | 处理选区及周围上下文，再合成回原始画布。padding 按源图像素计，范围 0–16384，默认 64。未给 `--mask` 时掩码设置会被拒绝。MiniMax-H3-Image 遇到在整张图上太小而无法编辑的选区（少于其去噪器的 128 个 token）时，无需指定也会按此 padding 裁剪（[详情](docs/models/minimax-h3-image_zh-cn.md#遮罩编辑)）。 |
+| `--mask-preserve-source-alpha` | 编辑选区颜色时精确保留第一张图的 alpha（重新着色但不改变轮廓）。需要 `--mask`。见[透明图片](#透明图片)。 |
+| `--mask-foreground-matte <png>` | 选区内的输出 alpha 取自一张与第一张图同尺寸的不透明灰度 PNG（黑为透明、白为不透明、灰为部分覆盖）。需要 `--mask`；不能与 `--mask-preserve-source-alpha` 同时使用。 |
 | `--keep-source-size` | Qwen-Image-2.1 或 MiniMax-H3-Image 编辑：返回第一张 `--image` 的精确宽高，使对编辑结果的再次编辑保持尺寸不变。采样面积约为该图自身面积（Qwen-Image-2.1：至少 1 百万像素、至多自动面积；MiniMax-H3-Image：至少 2048×2048、至多 2000 万像素），宽高比近似保持（二者都按 32 像素网格取整），结果再缩放回源图尺寸。需要 `--image`；不能与 `--width`/`--height` 同时使用。带掩码的编辑无需此参数即保持源图尺寸。服务端对应的每请求字段为 `keepSourceSize`。见[保持源图尺寸](#保持源图尺寸)。 |
 | `--prompt <text>` | Qwen-Image-2.1 的生成提示词或编辑指令（省略时回退到 `--input` 文件内容）。 |
 | `--output <path>` | Qwen-Image-2.1 输出 PNG 路径（默认：生成为 `generated.png`，编辑为 `edited.png`）。 |
@@ -959,6 +961,19 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/qwen-image-2.1.js
     --image photo.png --mask selection.png --mask-feather 8 --mask-crop \
     --prompt "Change the selected vase to red ceramic" --output edited.png
 ```
+
+### 透明图片
+
+对带 alpha 的图片做掩码编辑时，可用以下两个可选参数之一固定输出 alpha（都需要 `--mask`，且互斥）：
+
+- `--mask-preserve-source-alpha`（`maskPreserveSourceAlpha: true`）精确保留源图 alpha，适合不改变轮廓的重新着色或修饰。
+- `--mask-foreground-matte coverage.png`（JSON 路由的 `maskForegroundMattePath`）让选区内的 alpha 取自一张与源图同尺寸的不透明灰度 PNG。
+
+两种模式下，文件在完全透明像素下存储的 RGB 都不会进入模型或其噪声，因此看起来相同的两个文件得到相同的编辑结果；
+选区外每个像素都保持原有 RGBA。MiniMax-H3-Image 的 VAE 没有 alpha：模型看到铺在中性灰上的图片，普通掩码编辑会让选区变为不透明。
+Qwen-Image-2.1 的 VAE 是 RGBA：模型看到带 alpha 的图片，普通掩码编辑本身就会编辑 alpha（可以在透明背景上画出新物体），
+因此在 Qwen-Image-2.1 上很少需要 matte。详见 [Qwen-Image-2.1](docs/models/qwenimage21_zh-cn.md#透明图片) 与
+[MiniMax-H3-Image](docs/models/minimax-h3-image_zh-cn.md#遮罩编辑)。
 
 服务端 `/api/image-edit` 与 `/api/image-edit/stream` 在 JSON 中接受 `maskPath`、
 `maskMode`、`maskInvert`、`maskFeather`、`maskCrop`、`maskCropPadding`。

@@ -545,8 +545,8 @@ script gets that error instead of watching a setting be ignored.
 | `--mask-mode <mode>` / `--mask-invert` | `grayscale` (default): white edits, black protects and gray blends. `alpha`: transparent edits, opaque protects. `--mask-invert` reverses the selection. |
 | `--mask-feather <pixels>` | Soften the mask inward in source pixels; range 0–1024, default 0. |
 | `--mask-crop` / `--mask-crop-padding <pixels>` | Process the selection with surrounding context, then composite onto the original canvas. Padding is in source pixels; range 0–16384, default 64. Mask settings without `--mask` are rejected. MiniMax-H3-Image crops a selection too small to edit on the whole picture (fewer than 128 of its denoiser tokens) without being asked, with this padding ([details](docs/models/minimax-h3-image.md#masked-edits)). |
-| `--mask-preserve-source-alpha` | Keep the original alpha exactly for masked edits that do not change the silhouette. Opt-in; transparent conditioning copies are presented over neutral gray. Requires `--mask`. |
-| `--mask-foreground-matte <png>` | Use a separate, source-sized opaque grayscale PNG for the new foreground alpha (black transparent, white opaque, gray partial). Takes effect only inside the edit mask. Requires `--mask`; mutually exclusive with `--mask-preserve-source-alpha`. |
+| `--mask-preserve-source-alpha` | Keep the first image's alpha exactly while the selection's color is edited (a recolor that keeps the silhouette). Requires `--mask`. See [Transparent pictures](#transparent-pictures). |
+| `--mask-foreground-matte <png>` | Take the output alpha inside the selection from a separate opaque grayscale PNG at the first image's size (black transparent, white opaque, gray partial). Requires `--mask`; not with `--mask-preserve-source-alpha`. |
 | `--keep-source-size` | Qwen-Image-2.1 or MiniMax-H3-Image edit: return the first `--image`'s exact width and height, so an edit of an edit keeps its size. Sampling uses about the image's own area (Qwen-Image-2.1: at least 1 megapixel and at most the automatic area; MiniMax-H3-Image: at least 2048×2048 and at most 20 megapixels), at about its aspect ratio (the 32-pixel grid rounds both), and the result is resized to the source. Requires `--image`; cannot be combined with `--width`/`--height`. Masked edits keep the source size without it. The server takes it as the per-request field `keepSourceSize`. See [Keeping the source size](#keeping-the-source-size). |
 | `--prompt <text>` | Qwen-Image-2.1 generation prompt or edit instruction (falls back to `--input` file contents if omitted). |
 | `--output <path>` | Qwen-Image-2.1 output PNG path (default: `generated.png` for generation, `edited.png` for editing). |
@@ -1063,6 +1063,25 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/qwen-image-2.1.js
     --image photo.png --mask selection.png --mask-feather 8 --mask-crop \
     --prompt "Change the selected vase to red ceramic" --output edited.png
 ```
+
+### Transparent pictures
+
+A masked edit of a picture with alpha can fix the output alpha with one of two opt-in
+options (each requires `--mask`; they exclude each other):
+
+- `--mask-preserve-source-alpha` (`maskPreserveSourceAlpha: true`) keeps the source's alpha
+  exactly, for a recolor or retouch that keeps the silhouette.
+- `--mask-foreground-matte coverage.png` (`maskForegroundMattePath`, JSON routes) takes the
+  alpha inside the selection from an opaque grayscale PNG at the source's size.
+
+In both, the RGB a file stores under fully transparent pixels never reaches the model or its
+noise, so two files that look the same give the same edit, and every pixel outside the
+selection keeps its exact RGBA. MiniMax-H3-Image's VAE has no alpha: it sees the pictures
+flattened over neutral gray, and a plain masked edit makes the selection opaque.
+Qwen-Image-2.1's VAE is RGBA: it sees the pictures with their alpha, and a plain masked edit
+already edits alpha (it can draw a new object on a transparent background), so the matte is
+rarely needed there. Details: [Qwen-Image-2.1](docs/models/qwenimage21.md#transparent-pictures),
+[MiniMax-H3-Image](docs/models/minimax-h3-image.md#masked-edits).
 
 The server's `/api/image-edit` and `/api/image-edit/stream` accept `maskPath`,
 `maskMode`, `maskInvert`, `maskFeather`, `maskCrop` and `maskCropPadding` in JSON.

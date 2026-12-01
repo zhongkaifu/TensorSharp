@@ -104,9 +104,12 @@ public sealed class DiffusionPipelineTests
         public LatentTensor LastDecoded { get; private set; }
         public int Previews { get; private set; }
 
+        public List<RgbImage> Encoded { get; } = new();
+
         public LatentPosterior Encode(RgbImage image, CancellationToken ct)
         {
             family.Events.Add($"encode {image.Width}x{image.Height}");
+            Encoded.Add(image);
             LatentShape shape = family.Geometry.LatentOf(image.Width, image.Height);
             var mean = new float[shape.Count];
             for (int c = 0; c < shape.Channels; c++)
@@ -209,6 +212,15 @@ public sealed class DiffusionPipelineTests
         public IDenoiser CreateDenoiser(DiffusionLoad load) { Created++; return Denoiser = new FakeDenoiser(this); }
         public IVaeCodec CreateVae(DiffusionLoad load) { Created++; return Vae = new FakeVae(this); }
         public INoiseSource Noise(long seed) => new RecordingNoise(this, seed);
+
+        /// <summary>The pictures each request's noise was keyed to.</summary>
+        public List<RgbImage[]> NoisePictures { get; } = new();
+
+        public INoiseSource Noise(DiffusionRequest request)
+        {
+            NoisePictures.Add(request.References.Select(r => r.Image).ToArray());
+            return Noise(request.Seed);
+        }
 
         public DiffusionCanvas ResolveCanvas(DiffusionRequest request, EditMask mask)
         {
@@ -513,6 +525,83 @@ public sealed class DiffusionPipelineTests
             for (int x = 16; x < 32; x++)
                 for (int c = 0; c < 3; c++)
                     Assert.Equal(source.Pixels[(y * 32 + x) * 3 + c], result.Image.Pixels[(y * 32 + x) * 3 + c]);
+    }
+
+    /// <summary>
+    /// A transparent edit presents its references without the hidden RGB of fully transparent pixels, to the encoders and
+    /// to the noise alike: flattened over gray for an RGB VAE, as RGBA with gray under alpha 0 for an RGBA VAE. Two sources
+    /// that differ only there give the same picture; a default edit still hands the caller's pictures to the noise.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATransparentEditPresentsItsReferencesWithoutHiddenRgb(bool vaeHasAlpha)
+    {
+        RgbImage Source(float hidden)
+        {
+            var pixels = new float[32 * 16 * 3];
+            var alpha = new float[32 * 16];
+            for (int y = 0; y < 16; y++)
+                for (int x = 0; x < 32; x++)
+                {
+                    int i = y * 32 + x;
+                    alpha[i] = x < 8 ? 0f : x < 12 ? .5f : 1f;
+                    for (int c = 0; c < 3; c++) pixels[i * 3 + c] = x < 8 ? hidden : (x + y + c) / 64f;
+                }
+            return new RgbImage(32, 16, pixels, alpha);
+        }
+        RgbImage mask = Picture(32, 16, (x, _) => x < 16 ? 1f : 0f);
+        RgbImage other = Picture(16, 16, (x, y) => (x * y) / 256f);
+        var runs = new List<(FakeFamily Family, DiffusionResult Result, RgbImage Source)>();
+        foreach (float hidden in new[] { 0f, 1f })
+        {
+            var family = new FakeFamily { Geometry = new FakeFamily().Geometry with { VaeHasAlpha = vaeHasAlpha } };
+            using var pipeline = Pipeline(family);
+            RgbImage source = Source(hidden);
+            runs.Add((family, pipeline.Run(new DiffusionRequest
+            {
+                Prompt = "repaint", Seed = 5,
+                References = new[] { new DiffusionReference(source), new DiffusionReference(other) },
+                Mask = new EditMaskOptions { Mask = mask, PreserveSourceAlpha = true },
+            }), source));
+        }
+        foreach (var (family, _, source) in runs)
+        {
+            RgbImage keyed = Assert.Single(family.NoisePictures)[0];
+            Assert.Same(other, family.NoisePictures[0][1]);
+            Assert.Equal((32, 16), (keyed.Width, keyed.Height));
+            Assert.Equal(.5f, keyed.Pixels[0]);
+            if (vaeHasAlpha) Assert.Same(source.Alpha, keyed.Alpha);
+            else Assert.Null(keyed.Alpha);
+            Assert.All(family.Vae.Encoded, image => Assert.Equal(vaeHasAlpha && image.Width == 32, image.Alpha != null));
+        }
+        Assert.Equal(Bits(runs[0].Family.NoisePictures[0][0].Pixels), Bits(runs[1].Family.NoisePictures[0][0].Pixels));
+        Assert.Equal(runs[0].Family.Vae.Encoded.Count, runs[1].Family.Vae.Encoded.Count);
+        for (int i = 0; i < runs[0].Family.Vae.Encoded.Count; i++)
+            Assert.Equal(Bits(runs[0].Family.Vae.Encoded[i].Pixels), Bits(runs[1].Family.Vae.Encoded[i].Pixels));
+        // Visible pixels and the alpha agree; hidden pixels keep their own source's RGB.
+        RgbImage a = runs[0].Result.Image, b = runs[1].Result.Image;
+        Assert.Equal(runs[0].Source.Alpha, a.Alpha);
+        Assert.Equal(a.Alpha, b.Alpha);
+        for (int i = 0; i < a.Alpha.Length; i++)
+            for (int c = 0; c < 3; c++)
+                if (a.Alpha[i] > 0) Assert.Equal(a.Pixels[i * 3 + c], b.Pixels[i * 3 + c]);
+                else Assert.Equal((runs[0].Source.Pixels[i * 3 + c], runs[1].Source.Pixels[i * 3 + c]), (a.Pixels[i * 3 + c], b.Pixels[i * 3 + c]));
+
+        // The default edit is unchanged: the encoders and the noise get the caller's pictures.
+        var plain = new FakeFamily { Geometry = new FakeFamily().Geometry with { VaeHasAlpha = vaeHasAlpha } };
+        using (var pipeline = Pipeline(plain))
+        {
+            RgbImage source = Source(1f);
+            pipeline.Run(new DiffusionRequest
+            {
+                Prompt = "repaint", Seed = 5,
+                References = new[] { new DiffusionReference(source) },
+                Mask = new EditMaskOptions { Mask = mask },
+            });
+            Assert.Same(source, Assert.Single(plain.NoisePictures)[0]);
+            Assert.Same(source, Assert.Single(plain.Vae.Encoded));
+        }
     }
 
     [Fact]

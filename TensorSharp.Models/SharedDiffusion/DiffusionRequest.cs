@@ -31,7 +31,8 @@ namespace TensorSharp.Models.SharedDiffusion
     public sealed class DiffusionRequest
     {
         public string Prompt { get; init; } = string.Empty;
-        public IReadOnlyList<DiffusionReference> References { get; init; } = Array.Empty<DiffusionReference>();
+        public IReadOnlyList<DiffusionReference> References { get => _references; init => _references = value; }
+        private IReadOnlyList<DiffusionReference> _references = Array.Empty<DiffusionReference>();
 
         /// <summary>The mask and its settings; null (or a null <see cref="EditMaskOptions.Mask"/>) for none.</summary>
         public EditMaskOptions Mask { get; init; }
@@ -63,6 +64,14 @@ namespace TensorSharp.Models.SharedDiffusion
             if (ReferenceEquals(adapters ?? AdapterSet.Empty, _adapters)) return this;
             var copy = (DiffusionRequest)MemberwiseClone();
             copy._adapters = adapters ?? AdapterSet.Empty;
+            return copy;
+        }
+
+        /// <summary>This request with <paramref name="references"/> instead of its own (a shallow copy).</summary>
+        internal DiffusionRequest WithReferences(IReadOnlyList<DiffusionReference> references)
+        {
+            var copy = (DiffusionRequest)MemberwiseClone();
+            copy._references = references ?? throw new ArgumentNullException(nameof(references));
             return copy;
         }
 

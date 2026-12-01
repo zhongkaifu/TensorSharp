@@ -1795,6 +1795,12 @@ curl -N -X POST http://localhost:5000/api/image-edit/stream \
        "prompt": "Hang the brass lamp from <Picture 2> above the door of <Picture 1>, inside the selected area.", "seed": 42}'
 ```
 
+对带 alpha 的图片，`"maskPreserveSourceAlpha": true` 精确保留其 alpha（重新着色而不改变轮廓），
+`"maskForegroundMattePath": "<coverage.png from /api/upload>"` 让选区内的 alpha 取自一张与图片同尺寸的不透明灰度 PNG
+（黑为透明、白为不透明）。二者都需要遮罩且互斥；matte 只有 JSON 字段，multipart 接受 `maskPreserveSourceAlpha`。
+文件在完全透明像素下存储的 RGB 不会进入模型。Qwen-Image-2.1 的 VAE 是 RGBA，普通掩码编辑本身就会编辑 alpha
+（[透明图片](../docs/models/qwenimage21_zh-cn.md#透明图片)）。
+
 ### OpenAI 图像路由（`/v1/images/generations`、`/v1/images/edits`）
 
 当前加载的图像模型（MiniMax-H3-Image 或 Qwen-Image-2.1）也以 SGLang 提供的格式响应 OpenAI 图像路由，因此 MiniMax

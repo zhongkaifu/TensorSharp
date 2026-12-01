@@ -2026,13 +2026,6 @@ A mask limits the edit to a selection of `<Picture 1>`, with the same fields as 
 pixel comes back as `<Picture 1>`'s own bytes and the result has its size; the other
 pictures stay references ([how it works](../docs/models/minimax-h3-image.md#masked-edits)):
 
-For transparent artwork, send `"maskPreserveSourceAlpha": true` for recoloring without
-changing the silhouette, or `"maskForegroundMattePath": "<coverage.png from /api/upload>"`
-for a new silhouette on the same canvas. The matte is an opaque grayscale PNG (black
-transparent, white opaque). The options require an edit mask and cannot be combined.
-The foreground matte path is supported on the JSON edit routes; multipart supports
-preserving source alpha via the `maskPreserveSourceAlpha` field.
-
 ```bash
 curl -N -X POST http://localhost:5000/api/image-edit/stream \
   -H 'Content-Type: application/json' \
@@ -2040,6 +2033,15 @@ curl -N -X POST http://localhost:5000/api/image-edit/stream \
        "maskPath": "<selection.png from /api/upload>", "maskFeather": 8, "keepSourceSize": true,
        "prompt": "Hang the brass lamp from <Picture 2> above the door of <Picture 1>, inside the selected area.", "seed": 42}'
 ```
+
+For a picture with alpha, `"maskPreserveSourceAlpha": true` keeps its alpha exactly (a
+recolor that keeps the silhouette), and `"maskForegroundMattePath": "<coverage.png from
+/api/upload>"` takes the alpha inside the selection from an opaque grayscale PNG at the
+picture's size (black transparent, white opaque). Both need a mask and exclude each other;
+the matte is a JSON field only, and multipart takes `maskPreserveSourceAlpha`. The RGB a
+file stores under fully transparent pixels never reaches the model. Qwen-Image-2.1, whose
+VAE is RGBA, already edits alpha in a plain masked edit
+([transparent pictures](../docs/models/qwenimage21.md#transparent-pictures)).
 
 ### OpenAI image routes (`/v1/images/generations`, `/v1/images/edits`)
 

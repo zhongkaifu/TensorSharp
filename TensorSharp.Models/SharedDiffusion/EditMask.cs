@@ -36,11 +36,14 @@ namespace TensorSharp.Models.SharedDiffusion
         /// <summary>Context padding around a cropped selection, in source pixels (0..16384).</summary>
         public int MaskCropPadding { get; init; } = 64;
 
-        /// <summary>Keep the source alpha exactly while editing color (for edits that do not change the silhouette).</summary>
+        /// <summary>Keep the source alpha exactly while editing color (for edits that do not change the silhouette). Hidden
+        /// RGB under fully transparent pixels never reaches the model or its noise; an RGB-only VAE sees the references
+        /// flattened over neutral gray, an RGBA VAE (<see cref="DiffusionGeometry.VaeHasAlpha"/>) sees them with their alpha.</summary>
         public bool PreserveSourceAlpha { get; init; }
 
         /// <summary>New foreground coverage, as grayscale from 0 (transparent) to 1 (opaque), on the full source canvas.
-        /// This is independent of the edit selection and is only applied where selected.</summary>
+        /// This is independent of the edit selection and is only applied where selected; the references are presented as
+        /// for <see cref="PreserveSourceAlpha"/>.</summary>
         public RgbImage ForegroundMatte { get; init; }
     }
 
@@ -177,19 +180,42 @@ namespace TensorSharp.Models.SharedDiffusion
             return new EditMask(Source, Weights, left, top, right - left + 1, bottom - top + 1, IsEmpty, IsFull, Selection, _preserveAlpha, _foregroundAlpha);
         }
 
-        /// <summary>Present transparent references over fixed neutral gray without changing their actual source pixels.
-        /// Do this before reference resize/encode, including for the separate latent-reinjection encode.</summary>
-        internal RgbImage ForConditioning(RgbImage image)
+        /// <summary>The neutral gray a transparent edit puts behind its references and under their fully transparent pixels.</summary>
+        internal const float Neutral = .5f;
+
+        /// <summary>
+        /// A reference (on its own canvas, before any crop, resize or encode) as a transparent edit presents it to the
+        /// encoders and to the noise. A fully transparent pixel has no color, so its stored ("hidden") RGB never reaches the
+        /// model: with <paramref name="keepAlpha"/> (an RGBA VAE, <see cref="DiffusionGeometry.VaeHasAlpha"/>) it becomes
+        /// <see cref="Neutral"/> gray while every other pixel keeps its straight color and the alpha plane stays (shared,
+        /// not copied); otherwise the picture is flattened over that gray and carries no alpha. The picture itself is not
+        /// changed. An edit that is not transparent, and a picture with nothing to change, return it as it is.
+        /// </summary>
+        internal RgbImage ForConditioning(RgbImage image, bool keepAlpha)
         {
-            if (!UsesTransparentComposite || image.Alpha == null || Array.TrueForAll(image.Alpha, a => a == 1f)) return image;
+            ArgumentNullException.ThrowIfNull(image);
+            float[] alpha = image.Alpha;
+            if (!UsesTransparentComposite || alpha == null) return image;
+            if (keepAlpha ? Array.IndexOf(alpha, 0f) < 0 : Array.TrueForAll(alpha, a => a == 1f)) return image;
             var rgb = new float[image.Pixels.Length];
-            for (int i = 0; i < image.Alpha.Length; i++)
+            for (int i = 0; i < alpha.Length; i++)
             {
-                float a = image.Alpha[i], background = .5f * (1f - a);
+                float a = alpha[i], background = Neutral * (1f - a);
                 for (int c = 0; c < 3; c++)
-                    rgb[3 * i + c] = a == 0f ? .5f : a * image.Pixels[3 * i + c] + background;
+                    rgb[3 * i + c] = a == 0f ? Neutral : keepAlpha ? image.Pixels[3 * i + c] : a * image.Pixels[3 * i + c] + background;
             }
-            return new RgbImage(image.Width, image.Height, rgb);
+            return new RgbImage(image.Width, image.Height, rgb, keepAlpha ? alpha : null);
+        }
+
+        /// <summary>What this edit samples of <paramref name="canvas"/>, a picture on the source's canvas (the first reference
+        /// as <see cref="ForConditioning"/> presents it): <see cref="Reference"/> for the source itself, else the same crop.</summary>
+        internal RgbImage Sampled(RgbImage canvas)
+        {
+            ArgumentNullException.ThrowIfNull(canvas);
+            if (ReferenceEquals(canvas, Source)) return Reference;
+            if (canvas.Width != Source.Width || canvas.Height != Source.Height)
+                throw new ArgumentException("The picture must be on the source's canvas.", nameof(canvas));
+            return IsCropped ? Crop(canvas, X, Y, Width, Height) : canvas;
         }
 
         private static float ValidateWeight(float value)
@@ -310,14 +336,30 @@ namespace TensorSharp.Models.SharedDiffusion
                     {
                         float sourceAlpha = Source.Alpha?[pixel] ?? 1f;
                         float targetAlpha = _foregroundAlpha?[pixel] ?? sourceAlpha;
-                        float fromSource = sourceAlpha * (1f - weight), fromGenerated = targetAlpha * weight;
+                        // An RGB decode pictures its references flattened over gray (ForConditioning), so at a faint
+                        // pixel its color is mostly that gray: keeping the source's alpha, the edit replaces a pixel's
+                        // color in proportion to how visible the pixel is. An RGBA decode draws straight color.
+                        float edit = _preserveAlpha && generated.Alpha == null ? weight * sourceAlpha : weight;
+                        float fromSource = sourceAlpha * (1f - edit), fromGenerated = targetAlpha * edit;
                         float coverage = fromSource + fromGenerated;
                         // Blend premultiplied colors and then return straight RGBA for the PNG.
                         // Undefined RGB at zero coverage keeps the original stored sample.
                         if (coverage > 0f)
+                        {
+                            // An RGBA decode that covers less than the alpha this pixel keeps: the rest shows the source
+                            // (preserving its alpha) or, under a matte, the gray the references were presented on.
+                            float generatedAlpha = generated.Alpha == null ? 1f : Math.Clamp(generated.Alpha[y * Width + x], 0f, 1f);
                             for (int c = 0; c < 3; c++)
-                                result[to + c] = weight == 1f ? generated.Pixels[from + c] :
-                                    (result[to + c] * fromSource + generated.Pixels[from + c] * fromGenerated) / coverage;
+                            {
+                                float color = generated.Pixels[from + c];
+                                if (generatedAlpha < targetAlpha)
+                                    color = (generatedAlpha * color + (targetAlpha - generatedAlpha) * (_preserveAlpha ? result[to + c] : Neutral)) / targetAlpha;
+                                // Equal coverage on both sides is a straight blend (the default composite's arithmetic).
+                                result[to + c] = edit == 1f ? color
+                                    : sourceAlpha == targetAlpha ? result[to + c] * (1f - edit) + color * edit
+                                    : (result[to + c] * fromSource + color * fromGenerated) / coverage;
+                            }
+                        }
                         if (alpha != null) alpha[pixel] = _preserveAlpha ? sourceAlpha : coverage;
                         continue;
                     }

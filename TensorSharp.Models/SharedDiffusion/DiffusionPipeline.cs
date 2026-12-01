@@ -129,7 +129,8 @@ namespace TensorSharp.Models.SharedDiffusion
             ResidencyPlan plan = PlanResidency(job);
             if (plan.Refused)
                 throw new RequestRefusedException(Refusal(job, plan));
-            INoiseSource noise = _family.Noise(request);
+            INoiseSource noise = _family.Noise(job.NoiseRequest ?? request);
+            job.NoiseRequest = null;   // a cropped edit's whole presented canvas is not needed past the stream's key
             var clock = Stopwatch.StartNew();
 
             // ---- Condition: text, and the references' vision copies.
@@ -329,6 +330,9 @@ namespace TensorSharp.Models.SharedDiffusion
             public LatentShape Target;
             public EditMask Mask;
             public RgbImage[] Inputs;
+            /// <summary>The request with its references as a transparent edit presents them (<see cref="EditMask.ForConditioning"/>),
+            /// for the family's noise; null when that is the request itself.</summary>
+            public DiffusionRequest NoiseRequest;
             public RgbImage[] VaeCopies;
             public PresentedImage[] Pictures = Array.Empty<PresentedImage>();
             public bool EncodesReferences;
@@ -398,15 +402,28 @@ namespace TensorSharp.Models.SharedDiffusion
             // A schedule shifted by the image's size (Qwen-Image-2.1's) reads the target's denoiser tokens.
             job.Sigmas = recipe.SigmasFor(steps, job.TargetRows);
             if (mask?.IsEmpty == true) return job;
-            // A selection's canvas (or crop) is the first picture the encoders see; the others keep their own.
-            if (mask != null) job.Inputs[0] = mask.Reference;
+            if (mask != null)
+            {
+                // A transparent edit presents every reference without its hidden RGB (flattened over gray for an RGB VAE),
+                // to the encoders and to a noise stream keyed to the pictures alike.
+                bool changed = false;
+                for (int i = 0; i < job.Inputs.Length; i++)
+                {
+                    RgbImage presented = mask.ForConditioning(job.Inputs[i], geometry.VaeHasAlpha);
+                    changed |= !ReferenceEquals(presented, job.Inputs[i]);
+                    job.Inputs[i] = presented;
+                }
+                if (changed)
+                    job.NoiseRequest = r.WithReferences(job.Inputs.Select((image, i) => references[i] with { Image = image }).ToArray());
+                // A selection's canvas (or crop) is the first picture the encoders see; the others keep their own.
+                job.Inputs[0] = mask.Sampled(job.Inputs[0]);
+            }
             // Both copies of every reference are made (and a bad one refused) before any component runs: the vision copy
             // the conditioner reads, and the VAE copy the encoder reads.
             job.VaeCopies = new RgbImage[job.Inputs.Length];
             job.Pictures = new PresentedImage[job.Inputs.Length];
             for (int i = 0; i < job.Inputs.Length; i++)
             {
-                if (mask != null) job.Inputs[i] = mask.ForConditioning(job.Inputs[i]);
                 job.Pictures[i] = _family.References.ForVision(job.Inputs[i], i, job.Canvas);
                 job.VaeCopies[i] = _family.References.ForVae(job.Inputs[i], i, job.Canvas);
             }
