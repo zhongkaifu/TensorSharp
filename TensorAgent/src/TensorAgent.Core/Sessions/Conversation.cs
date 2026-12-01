@@ -50,6 +50,14 @@ public sealed class StoredMessage
     [JsonPropertyName("maskFeather")] public int? MaskFeather { get; set; }
     [JsonPropertyName("maskCrop")] public bool? MaskCrop { get; set; }
     [JsonPropertyName("maskCropPadding")] public int? MaskCropPadding { get; set; }
+    /// <summary>Keep the source picture's alpha exactly (a transparent picture's recolor).</summary>
+    [JsonPropertyName("maskPreserveSourceAlpha")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? MaskPreserveSourceAlpha { get; set; }
+    /// <summary>The uploaded grayscale matte the selection's alpha is taken from.</summary>
+    [JsonPropertyName("maskForegroundMattePath")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MaskForegroundMattePath { get; set; }
     [JsonPropertyName("videoFilePaths")] public List<string>? VideoFilePaths { get; set; }
     [JsonPropertyName("audioPaths")] public List<string>? AudioPaths { get; set; }
     [JsonPropertyName("textFilePaths")] public List<string>? TextFilePaths { get; set; }
@@ -120,6 +128,7 @@ public sealed class StoredMessage
                     if (!string.IsNullOrWhiteSpace(image.ImagePath))
                         yield return Path.GetFileName(image.ImagePath);
             if (!string.IsNullOrEmpty(MaskPath)) yield return Path.GetFileName(MaskPath);
+            if (!string.IsNullOrEmpty(MaskForegroundMattePath)) yield return Path.GetFileName(MaskForegroundMattePath);
             if (Attachments is not null)
                 foreach (StoredAttachment a in Attachments)
                 {
@@ -127,6 +136,7 @@ public sealed class StoredMessage
                     if (!string.IsNullOrEmpty(a.PreviewFile)) yield return Path.GetFileName(a.PreviewFile);
                     if (!string.IsNullOrEmpty(a.EditFile)) yield return Path.GetFileName(a.EditFile);
                     if (!string.IsNullOrEmpty(a.MaskPath)) yield return Path.GetFileName(a.MaskPath);
+                    if (!string.IsNullOrEmpty(a.MaskForegroundMattePath)) yield return Path.GetFileName(a.MaskForegroundMattePath);
                     if (a.Frames is not null) foreach (string f in a.Frames) yield return Path.GetFileName(f);
                 }
             if (!string.IsNullOrEmpty(ImageUrl)) yield return Path.GetFileName(ImageUrl);
@@ -136,6 +146,7 @@ public sealed class StoredMessage
                 foreach (string source in ImageSources)
                     yield return Path.GetFileName(source);
             if (!string.IsNullOrEmpty(ImageMask?.MaskPath)) yield return Path.GetFileName(ImageMask.MaskPath);
+            if (!string.IsNullOrEmpty(ImageMask?.MaskForegroundMattePath)) yield return Path.GetFileName(ImageMask.MaskForegroundMattePath);
             if (!string.IsNullOrEmpty(ImageSource)) yield return Path.GetFileName(ImageSource);
             if (!string.IsNullOrEmpty(VideoUrl)) yield return Path.GetFileName(VideoUrl);
             if (!string.IsNullOrEmpty(AudioUrl)) yield return Path.GetFileName(AudioUrl);
@@ -247,6 +258,14 @@ public sealed class StoredAttachment
     [JsonPropertyName("maskFeather")] public int? MaskFeather { get; set; }
     [JsonPropertyName("maskCrop")] public bool? MaskCrop { get; set; }
     [JsonPropertyName("maskCropPadding")] public int? MaskCropPadding { get; set; }
+    /// <summary>Keep the source picture's alpha exactly (a transparent picture's recolor).</summary>
+    [JsonPropertyName("maskPreserveSourceAlpha")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? MaskPreserveSourceAlpha { get; set; }
+    /// <summary>The uploaded grayscale matte the selection's alpha is taken from.</summary>
+    [JsonPropertyName("maskForegroundMattePath")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MaskForegroundMattePath { get; set; }
     [JsonPropertyName("frames")] public List<string>? Frames { get; set; }
     [JsonPropertyName("pageCount")] public int? PageCount { get; set; }
     [JsonPropertyName("extractedPageCount")] public int? ExtractedPageCount { get; set; }
@@ -275,6 +294,14 @@ public sealed class StoredImageMask
     [JsonPropertyName("maskFeather")] public int? MaskFeather { get; set; }
     [JsonPropertyName("maskCrop")] public bool? MaskCrop { get; set; }
     [JsonPropertyName("maskCropPadding")] public int? MaskCropPadding { get; set; }
+    /// <summary>Keep the source picture's alpha exactly (a transparent picture's recolor).</summary>
+    [JsonPropertyName("maskPreserveSourceAlpha")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? MaskPreserveSourceAlpha { get; set; }
+    /// <summary>The uploaded grayscale matte the selection's alpha is taken from.</summary>
+    [JsonPropertyName("maskForegroundMattePath")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MaskForegroundMattePath { get; set; }
 }
 
 /// <summary>One reading of a request an image turn offered as a button: <c>edit</c> or

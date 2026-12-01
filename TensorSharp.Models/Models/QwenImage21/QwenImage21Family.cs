@@ -52,6 +52,7 @@ namespace TensorSharp.Models.QwenImage21
             DefaultWidth = 2048,
             DefaultHeight = 2048,
             MaxReferences = int.MaxValue,
+            VaeHasAlpha = true,   // the RGBA VAE (QwenImageVaeGraph: four pixel channels)
         };
 
         public DiffusionGuidance Guidance => DiffusionGuidance.Cfg;

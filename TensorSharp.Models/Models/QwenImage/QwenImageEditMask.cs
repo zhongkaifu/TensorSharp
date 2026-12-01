@@ -29,6 +29,8 @@ namespace TensorSharp.Models.QwenImage
                 MaskFeather = p.MaskFeather,
                 MaskCrop = p.MaskCrop,
                 MaskCropPadding = p.MaskCropPadding,
+                PreserveSourceAlpha = p.PreserveSourceAlpha,
+                ForegroundMatte = p.ForegroundMatte,
             };
         }
 

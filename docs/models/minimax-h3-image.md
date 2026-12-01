@@ -296,6 +296,23 @@ Qwen-Image path uses, and the flags and fields are the same:
   mask's weights: every pixel of weight 0 is the source's own bytes (alpha included), every
   pixel of weight 1 the edit's. An empty mask returns `<Picture 1>` without running the
   model; a full one is an unmasked edit on the source's canvas.
+- **Transparent pictures (opt-in).** The VAE decodes RGB without alpha, so a plain masked
+  edit makes the selection opaque. Two options keep a transparent picture transparent;
+  each requires a mask, and they exclude each other. `--mask-preserve-source-alpha`
+  (`maskPreserveSourceAlpha`) keeps `<Picture 1>`'s alpha exactly, for a recolor that keeps
+  the silhouette. `--mask-foreground-matte coverage.png` (`maskForegroundMattePath`, JSON
+  routes) takes the alpha inside the selection from an opaque grayscale PNG at the input's
+  exact size: black transparent, white opaque, gray partial. The model sees every
+  reference flattened over neutral gray, so the RGB a file stores under fully transparent
+  pixels reaches neither it nor the composite's visible pixels; soft selection edges
+  blend with premultiplied alpha, and every pixel outside the selection keeps its stored
+  RGBA. Keeping the source's alpha, an edit changes a pixel's color in proportion to that
+  alpha: the model paints a faint edge pixel mostly as the gray behind it, and taking that
+  color in full left a dark fringe over light backgrounds. The model does not make the
+  matte. For a new object, one way to get one is two passes: edit with an all-white
+  matte, cut the object's matte out of that result, and edit again with it and the same
+  seed (the color under the matte's opaque pixels is the first pass's). Plain masked edits
+  are unchanged.
 - **With pDMD.** Masks and the pDMD plug-in compose: its two steps reset the kept cells
   after each step like the six do, and the composite is the same, so the kept pixels are
   still the source's own bytes; the selection samples as above (at most its own

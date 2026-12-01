@@ -1609,6 +1609,10 @@ namespace TensorSharp.Chat
                 if (body.TryGetProperty("maskFeather", out var feather)) p.MaskFeather = feather.GetInt32();
                 if (body.TryGetProperty("maskCrop", out var crop)) p.MaskCrop = crop.GetBoolean();
                 if (body.TryGetProperty("maskCropPadding", out var padding)) p.MaskCropPadding = padding.GetInt32();
+                if (body.TryGetProperty("maskPreserveSourceAlpha", out var preserve)) p.PreserveSourceAlpha = preserve.GetBoolean();
+                if (body.TryGetProperty("maskForegroundMattePath", out var matte)
+                    && (matte.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(matte.GetString()) || p.PreserveSourceAlpha))
+                    throw new WebUiRequestRejectedException(400, new { error = "maskForegroundMattePath must be an uploaded file name and cannot be combined with maskPreserveSourceAlpha." });
             }
             catch (Exception ex) when (ex is InvalidOperationException or FormatException or OverflowException)
             {
@@ -1978,7 +1982,8 @@ namespace TensorSharp.Chat
         private static bool HasMaskFields(JsonElement body) =>
             body.TryGetProperty("maskPath", out _) || body.TryGetProperty("maskMode", out _)
             || body.TryGetProperty("maskInvert", out _) || body.TryGetProperty("maskFeather", out _)
-            || body.TryGetProperty("maskCrop", out _) || body.TryGetProperty("maskCropPadding", out _);
+            || body.TryGetProperty("maskCrop", out _) || body.TryGetProperty("maskCropPadding", out _)
+            || body.TryGetProperty("maskPreserveSourceAlpha", out _) || body.TryGetProperty("maskForegroundMattePath", out _);
 
         internal static void ValidateMaskPresence(JsonElement body, bool hasMask)
         {
@@ -1991,14 +1996,22 @@ namespace TensorSharp.Chat
             bool hasMask = body.TryGetProperty("maskPath", out var maskPath);
             ValidateMaskPresence(body, hasMask);
             if (!hasMask) return;
-            if (maskPath.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(maskPath.GetString())
-                || !UploadFileReference.TryResolve(_options.UploadDirectory, maskPath.GetString(), out string full)
+            p.Mask = await DecodeUploadedMaskAsync(maskPath, "maskPath", "mask", ct);
+            if (body.TryGetProperty("maskForegroundMattePath", out var mattePath))
+                p.ForegroundMatte = await DecodeUploadedMaskAsync(mattePath, "maskForegroundMattePath", "foreground matte", ct);
+        }
+
+        private async Task<TensorSharp.Models.QwenImage.RgbImage> DecodeUploadedMaskAsync(JsonElement path, string field,
+            string kind, CancellationToken ct)
+        {
+            if (path.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(path.GetString())
+                || !UploadFileReference.TryResolve(_options.UploadDirectory, path.GetString(), out string full)
                 || !File.Exists(full))
-                throw new WebUiRequestRejectedException(400, new { error = "maskPath must reference a previously uploaded file." });
+                throw new WebUiRequestRejectedException(400, new { error = $"{field} must reference a previously uploaded file." });
             var info = new FileInfo(full);
             if (info.Length == 0 || info.Length > _uploads.MaxFileBytes)
-                throw new WebUiRequestRejectedException(400, new { error = "Mask is empty or exceeds the upload size limit." });
-            p.Mask = DecodeRequestImage(await File.ReadAllBytesAsync(full, ct), "mask");
+                throw new WebUiRequestRejectedException(400, new { error = kind == "mask" ? "Mask is empty or exceeds the upload size limit." : "Foreground matte is empty or exceeds the upload size limit." });
+            return DecodeRequestImage(await File.ReadAllBytesAsync(full, ct), kind);
         }
 
         /// <summary>
@@ -2032,6 +2045,8 @@ namespace TensorSharp.Chat
             // mutates the model. The pipeline still owns mask preparation and pooling.
             if (source.Width <= 0 || source.Height <= 0 || p.Mask.Width != source.Width || p.Mask.Height != source.Height)
                 throw new ArgumentException("The mask must have exactly the same width and height as the first reference image.");
+            if (p.ForegroundMatte is { } matte && (source.Width != matte.Width || source.Height != matte.Height))
+                throw new ArgumentException("The foreground matte must match the source canvas.");
         }
 
         // A live denoising frame surfaced from the edit worker to the stream: a progress tick

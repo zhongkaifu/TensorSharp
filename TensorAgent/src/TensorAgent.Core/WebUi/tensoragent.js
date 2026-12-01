@@ -488,13 +488,22 @@
       chip.maskFeather = a.maskFeather || 0; chip.maskCrop = !!a.maskCrop;
       if (a.maskInvert) chip.maskInvert = true;
       if (typeof a.maskCropPadding === 'number') chip.maskCropPadding = a.maskCropPadding;
+      setSelectionTransparency(chip, a);
     }
     return chip;
+  }
+
+  /** The transparency a selection asks for: the source's own alpha kept, a matte's, or (neither) the model's. */
+  function setSelectionTransparency(target, from) {
+    delete target.maskPreserveSourceAlpha; delete target.maskForegroundMattePath;
+    if (from && from.maskPreserveSourceAlpha) target.maskPreserveSourceAlpha = true;
+    else if (from && from.maskForegroundMattePath) target.maskForegroundMattePath = from.maskForegroundMattePath;
   }
 
   function clearImageSelection(attachment) {
     delete attachment.maskPath; delete attachment.maskMode; delete attachment.maskFeather; delete attachment.maskCrop;
     delete attachment.maskInvert; delete attachment.maskCropPadding;
+    setSelectionTransparency(attachment, null);
   }
 
   function imageSource(attachments) {
@@ -2060,6 +2069,7 @@
           msg.maskFeather = a.maskFeather || 0; msg.maskCrop = !!a.maskCrop;
           if (a.maskInvert) msg.maskInvert = true;
           if (typeof a.maskCropPadding === 'number') msg.maskCropPadding = a.maskCropPadding;
+          setSelectionTransparency(msg, a);
         }
       } else if (kind === 'video') {
         isVideo = true;
@@ -3406,6 +3416,7 @@
     target.maskCrop = !!from.maskCrop;
     target.maskInvert = !!from.maskInvert;
     if (typeof from.maskCropPadding === 'number') target.maskCropPadding = from.maskCropPadding;
+    setSelectionTransparency(target, from);
   }
 
   function selectImageArea(attachment) {
@@ -3420,28 +3431,42 @@
       maskMode: attachment.maskMode || 'grayscale',
       maskInvert: !!attachment.maskInvert,
       maskFeather: attachment.maskFeather || 0, maskCrop: !!attachment.maskCrop,
+      maskPreserveSourceAlpha: !!attachment.maskPreserveSourceAlpha,
+      maskForegroundMattePath: attachment.maskForegroundMattePath || null,
     }).then(function (selection) {
       if (!selection || state.conversation !== conversation || state.attachments.indexOf(attachment) < 0) return;
       if (selection.remove) {
         clearImageSelection(attachment); return;
       }
-      var form = new FormData(); form.append('file', selection.blob, 'selection.png');
-      return fetch('/api/upload', { method: 'POST', body: form }).then(function (response) {
-        return response.json().then(function (data) {
-          var uploaded = data && data.files ? data.files[0] : data;
-          if (!response.ok || !uploaded || !uploaded.ok || !uploaded.file)
-            throw new Error((data && data.error) || t('page.imageSelection.uploadFailed'));
-          if (state.conversation !== conversation || state.attachments.indexOf(attachment) < 0) return;
-          attachment.maskPath = uploaded.file; attachment.maskMode = 'grayscale';
-          delete attachment.maskInvert;
-          attachment.maskFeather = selection.maskFeather; attachment.maskCrop = selection.maskCrop;
-          state.attachments.forEach(function (a) {
-            if (a.mediaType === 'image') a._maskActive = a === attachment;
+      function upload(blob, name) {
+        var form = new FormData(); form.append('file', blob, name);
+        return fetch('/api/upload', { method: 'POST', body: form }).then(function (response) {
+          return response.json().then(function (data) {
+            var uploaded = data && data.files ? data.files[0] : data;
+            if (!response.ok || !uploaded || !uploaded.ok || !uploaded.file)
+              throw new Error((data && data.error) || t('page.imageSelection.uploadFailed'));
+            return uploaded.file;
           });
-          // Commit the source change only after the new mask has uploaded. Cancel
-          // and failure leave the previous source, draft and selections untouched.
-          promoteImageSource(attachment);
         });
+      }
+      // A new matte is uploaded with the selection; none chosen keeps the saved one.
+      var matte = selection.transparency === 'matte' ? attachment.maskForegroundMattePath || null : null;
+      return upload(selection.blob, 'selection.png').then(function (maskPath) {
+        if (selection.transparency !== 'matte' || !selection.matteFile) return [maskPath, matte];
+        return upload(selection.matteFile, 'matte.png').then(function (mattePath) { return [maskPath, mattePath]; });
+      }).then(function (files) {
+        if (state.conversation !== conversation || state.attachments.indexOf(attachment) < 0) return;
+        attachment.maskPath = files[0]; attachment.maskMode = 'grayscale';
+        delete attachment.maskInvert;
+        attachment.maskFeather = selection.maskFeather; attachment.maskCrop = selection.maskCrop;
+        setSelectionTransparency(attachment, { maskPreserveSourceAlpha: selection.transparency === 'preserve',
+          maskForegroundMattePath: files[1] });
+        state.attachments.forEach(function (a) {
+          if (a.mediaType === 'image') a._maskActive = a === attachment;
+        });
+        // Commit the source change only after the new mask (and matte) uploaded. Cancel
+        // and failure leave the previous source, draft and selections untouched.
+        promoteImageSource(attachment);
       });
     }).catch(function (error) { notice(t('page.imageSelection.failed', { error: (error && error.message) || error }), 'error'); })
       .finally(function () { state.maskEditing = false; paintChips(); });

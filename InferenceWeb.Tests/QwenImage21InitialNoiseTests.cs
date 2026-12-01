@@ -277,4 +277,43 @@ public sealed class QwenImage21InitialNoiseTests : IDisposable
             new QwenImageParams { Seed = 0, Mask = Square(128, 96, 48, 40), MaskCrop = true, MaskCropPadding = 8 }));
         Assert.Equal(callers, elsewhere);
     }
+    /// <summary>
+    /// A transparent edit's noise follows its pictures as the encoders see them: two sources that differ only in the hidden
+    /// RGB under fully transparent pixels start from one stream, the stream of the picture with gray there and its alpha
+    /// kept (Qwen-Image-2.1's RGBA VAE), whole or cropped, preserving the alpha or under a matte. A default edit still follows
+    /// the caller's bytes.
+    /// </summary>
+    [Fact]
+    public void RunSamplesATransparentEditFromItsPicturesWithoutHiddenRgb()
+    {
+        static RgbImage Transparent(float hidden)
+        {
+            var alpha = new float[128 * 96];
+            for (int i = 0; i < alpha.Length; i++) alpha[i] = i % 128 < 32 ? 0f : i % 128 < 40 ? .5f : 1f;
+            RgbImage image = Decoded(128, 96, 4, alpha);
+            for (int i = 0; i < alpha.Length; i++)
+                if (alpha[i] == 0f) image.Pixels[i * 3] = image.Pixels[i * 3 + 1] = image.Pixels[i * 3 + 2] = hidden;
+            return image;
+        }
+        RgbImage a = Transparent(0f), b = Transparent(1f);
+        var presented = new RgbImage(128, 96, a.Pixels.Select((v, i) => a.Alpha[i / 3] == 0f ? .5f : v).ToArray(), a.Alpha);
+        foreach (var p in new[]
+        {
+            new QwenImageParams { Seed = 0, Mask = Square(128, 96, 16, 32), PreserveSourceAlpha = true },
+            new QwenImageParams { Seed = 0, Mask = Square(128, 96, 16, 32), MaskCrop = true, MaskCropPadding = 8,
+                ForegroundMatte = Square(128, 96, 20, 16) },
+        })
+        {
+            var (fromA, streamA) = LatentsRunSamplesFrom(model => model.EditImage("make it blue", a, p));
+            var (fromB, streamB) = LatentsRunSamplesFrom(model => model.EditImage("make it blue", b, p));
+            Assert.Equal(QwenImage21Noise.ReferenceStream(new[] { presented }), streamA);
+            Assert.Equal(streamA, streamB);
+            Assert.True(SameBits(fromA, fromB));
+        }
+        var plain = new QwenImageParams { Seed = 0, Mask = Square(128, 96, 16, 32) };
+        var (_, defaultA) = LatentsRunSamplesFrom(model => model.EditImage("make it blue", a, plain));
+        var (_, defaultB) = LatentsRunSamplesFrom(model => model.EditImage("make it blue", b, plain));
+        Assert.Equal(QwenImage21Noise.ReferenceStream(new[] { a }), defaultA);
+        Assert.NotEqual(defaultA, defaultB);
+    }
 }

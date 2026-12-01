@@ -2034,6 +2034,15 @@ curl -N -X POST http://localhost:5000/api/image-edit/stream \
        "prompt": "Hang the brass lamp from <Picture 2> above the door of <Picture 1>, inside the selected area.", "seed": 42}'
 ```
 
+For a picture with alpha, `"maskPreserveSourceAlpha": true` keeps its alpha exactly (a
+recolor that keeps the silhouette), and `"maskForegroundMattePath": "<coverage.png from
+/api/upload>"` takes the alpha inside the selection from an opaque grayscale PNG at the
+picture's size (black transparent, white opaque). Both need a mask and exclude each other;
+the matte is a JSON field only, and multipart takes `maskPreserveSourceAlpha`. The RGB a
+file stores under fully transparent pixels never reaches the model. Qwen-Image-2.1, whose
+VAE is RGBA, already edits alpha in a plain masked edit
+([transparent pictures](../docs/models/qwenimage21.md#transparent-pictures)).
+
 ### OpenAI image routes (`/v1/images/generations`, `/v1/images/edits`)
 
 The loaded image model (MiniMax-H3-Image or Qwen-Image-2.1) also answers the OpenAI image

@@ -560,6 +560,8 @@ namespace TensorSharp.Cli
                     case "--mask-invert":
                     case "--mask-feather":
                     case "--mask-crop":
+                    case "--mask-preserve-source-alpha":
+                    case "--mask-foreground-matte":
                     case "--mask-crop-padding": imageMask.Read(args, ref i); break;
                     case "--keep-source-size": keepSourceSize = true; break;
                     case "--prompt": editPrompt = args[++i]; break;

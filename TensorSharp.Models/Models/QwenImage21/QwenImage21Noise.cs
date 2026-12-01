@@ -58,7 +58,7 @@ namespace TensorSharp.Models.QwenImage21
 
         /// <summary>The Philox stream of a request's noise: 0 for text to image (and for an edit when
         /// <paramref name="followReferences"/> is false), otherwise <see cref="ReferenceStream"/> of the pictures as the caller
-        /// passed them.</summary>
+        /// passed them (a transparent edit's as the pipeline presents them, without hidden RGB).</summary>
         public static ulong StreamFor(IReadOnlyList<RgbImage> callerInputs, bool followReferences)
         {
             ArgumentNullException.ThrowIfNull(callerInputs);
