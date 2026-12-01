@@ -24,6 +24,7 @@ using TensorSharp.Models.Lora;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Cuda;
 using TensorSharp.GGML;
+using TensorSharp.Graph;
 using TensorSharp.MLX;
 
 using TensorSharp.Models.Backends;
@@ -3652,6 +3653,7 @@ namespace TensorSharp.Models
         private volatile bool _awaitingCrossModelRelease;
         // Dispose has begun: the model runs no step again (its disposer may hold its step lock).
         private volatile bool _disposeBegun;
+        private int _disposeState;
 
         /// <summary>GGML models constructed and not yet disposed in this process.</summary>
         internal static int LiveGgmlModels => Volatile.Read(ref s_liveGgmlModels);
@@ -3757,7 +3759,7 @@ namespace TensorSharp.Models
             foreach (QuantizedWeight qw in _quantWeights.Values)
                 if (qw != null) { keys.Add(qw.Data); keys.Add(qw.CacheKey); }
             foreach (StackedExpertWeights stacked in _stackedExpertWeights.Values)
-                if (stacked != null) { keys.Add(stacked.Data); keys.Add(stacked.OwnedBuffer); }
+                if (stacked != null) { keys.Add(stacked.Data); keys.Add(stacked.CacheKey); keys.Add(stacked.OwnedBuffer); }
             foreach (QuantizedWeight[] shards in _tpQuantWeights.Values)
                 foreach (QuantizedWeight qw in shards)
                     if (qw != null) { keys.Add(qw.Data); keys.Add(qw.CacheKey); }
@@ -3788,6 +3790,23 @@ namespace TensorSharp.Models
         }
 
         public virtual void Dispose()
+        {
+            // A shared session is one reference per model. In particular, a failed construction followed by its owner's
+            // cleanup, or a second Dispose, must not give another model's reference back and retire its allocator.
+            if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+                return;
+
+            try { DisposeModelResources(); }
+            catch
+            {
+                // In particular, a failed device release/synchronization leaves the host weights and session alive.
+                // Let the owner retry cleanup instead of permanently marking a partially retired model as disposed.
+                Volatile.Write(ref _disposeState, 0);
+                throw;
+            }
+        }
+
+        private void DisposeModelResources()
         {
             // No step runs on a model being disposed: a cross-model release of another model does not wait for its locks
             // (RunWhileOtherGgmlModelsAreIdle), which the thread disposing it may hold.
@@ -3854,21 +3873,7 @@ namespace TensorSharp.Models
             _weights.Clear();
             AfterDenseWeightsFreedForTests();
 
-            if (_backend == BackendType.Cuda && _allocator is CudaAllocator cudaAllocator)
-            {
-                foreach (var qw in _quantWeights.Values)
-                    CudaQuantizedOps.ReleaseQuantizedWeight(cudaAllocator, qw.CacheKey);
-                // Weights are suballocated from arena slabs; free the slabs now
-                // that every resident weight has been released (individual
-                // releases only drop cache entries — the slabs are freed here).
-                CudaQuantizedOps.ReleaseArena(cudaAllocator);
-            }
-
-            if (_backend == BackendType.Mlx && _allocator is MlxAllocator mlxAllocator)
-            {
-                foreach (var qw in _quantWeights.Values)
-                    MlxQuantizedOps.ReleaseQuantizedWeight(mlxAllocator, qw.CacheKey);
-            }
+            ReleaseOwnedResidentWeights();
 
             foreach (var qw in _quantWeights.Values)
                 qw.Dispose();
@@ -3878,9 +3883,10 @@ namespace TensorSharp.Models
             // populated by the non-mmap path in LoadWeights). External-view
             // entries that point into the GgufFile mmap have OwnedBuffer == 0
             // and are released when the GgufFile itself is disposed below.
+            var freedStackBuffers = new HashSet<IntPtr>();
             foreach (var stacked in _stackedExpertWeights.Values)
             {
-                if (stacked.OwnedBuffer != IntPtr.Zero)
+                if (stacked.OwnedBuffer != IntPtr.Zero && freedStackBuffers.Add(stacked.OwnedBuffer))
                     QuantizedWeight.FreeBuffer(stacked.OwnedBuffer);
             }
             _stackedExpertWeights.Clear();
@@ -3903,6 +3909,40 @@ namespace TensorSharp.Models
             // wrappers around those blocks: give the session back. Its last owner disposes the allocator and returns the
             // pool's blocks (see GgmlMemoryPool.Close); a session another model still runs on keeps them.
             _backendSession?.Release();
+        }
+
+        /// <summary>
+        /// Retire the primary device's copies owned by this model before any weight identity, stack buffer or GGUF mapping
+        /// goes away. Enumerate ownership, not successful preloads: lazy uploads, offloaded stacks and partially completed
+        /// loads all use the same keys. A missing resident copy is harmless. Never clear the allocator's whole cache here:
+        /// other models can share the session (CUDA arena slabs retire with their last live allocation; the allocator's
+        /// final Dispose releases the arena itself).
+        /// </summary>
+        private void ReleaseOwnedResidentWeights()
+        {
+            var keys = new HashSet<IntPtr>();
+            foreach (QuantizedWeight weight in _quantWeights.Values)
+                if (weight != null && weight.CacheKey != IntPtr.Zero) keys.Add(weight.CacheKey);
+            foreach (StackedExpertWeights stack in _stackedExpertWeights.Values)
+                if (stack != null && stack.CacheKey != IntPtr.Zero) keys.Add(stack.CacheKey);
+            // Rank-zero TP shards can also be resident on the primary allocator. Other rank keys are harmless misses
+            // here; do not leave primary copies behind when replacing the old allocator-wide CUDA arena clear.
+            foreach (QuantizedWeight[] shards in _tpQuantWeights.Values)
+                foreach (QuantizedWeight shard in shards)
+                    if (shard != null && shard.CacheKey != IntPtr.Zero) keys.Add(shard.CacheKey);
+
+            foreach (IntPtr key in keys)
+            {
+                DeviceResidency.ReleaseResidentWeight(_allocator, key);
+                // Offload eligibility belongs to the model too. Remove it even if this key was never uploaded or the LRU
+                // already evicted it, and before a QuantizedWeight can free (and the runtime reuse) its identity handle.
+                if (_backend == BackendType.Mlx) MoeExpertOffload.UnregisterOffloadable(key);
+            }
+
+            // MLX array releases are queued on its worker, and raw formats can borrow the host bytes without copying.
+            // Complete that queue AND the stream's submitted work before freeing any of those bytes. This does not clear
+            // another model's cache, and runs once at retirement rather than on the token path.
+            if (_backend == BackendType.Mlx) DeviceResidency.Synchronize(_allocator);
         }
 
         /// <summary>

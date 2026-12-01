@@ -596,7 +596,7 @@ namespace TensorSharp.Models
 
             foreach (var (stacked, members) in expertStacks)
             {
-                MlxQuantizedOps.PreloadQuantizedWeight(mlxAllocator, stacked.Data, stacked.Data, stacked.GgmlType,
+                MlxQuantizedOps.PreloadQuantizedWeight(mlxAllocator, stacked.CacheKey, stacked.Data, stacked.GgmlType,
                     stacked.PerExpertNe0, stacked.PerExpertNe1 * stacked.NumExperts, stacked.TotalRawBytes);
                 preloadedBytes += stacked.TotalRawBytes;
                 preloadedCount++;
@@ -620,7 +620,7 @@ namespace TensorSharp.Models
             if (offloadEnabled)
             {
                 foreach (var stacked in _stackedExpertWeights.Values)
-                    MoeExpertOffload.RegisterOffloadable(stacked.Data);
+                    MoeExpertOffload.RegisterOffloadable(stacked.CacheKey);
             }
 
             if (regroupedQ6KCount > 0)

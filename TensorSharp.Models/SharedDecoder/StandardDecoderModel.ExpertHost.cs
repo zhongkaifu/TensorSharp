@@ -438,7 +438,7 @@ namespace TensorSharp.Models
             public long Ne1 => _w.PerExpertNe1;
             public long Ne2 => _w.NumExperts;
             public IntPtr Data => _w.Data;
-            public IntPtr CacheKey => _w.Data;
+            public IntPtr CacheKey => _w.CacheKey;
             public long Bytes => _w.TotalRawBytes;
 
             public IGraphWeight Expert(int index) => _members[index]

@@ -2945,6 +2945,17 @@ if (simd_id == 0) {
             });
         }
 
+        /// <summary>
+        /// Drain queued array releases and wait for the default stream's submitted kernels before an owner unmaps or
+        /// frees memory wrapped by NewArrayFromHostNoCopy. A worker-only barrier would leave asynchronous Metal work
+        /// running. The owner must first stop submitting work that reads those bytes and release its lazy graphs.
+        /// </summary>
+        public static void Synchronize()
+        {
+            MlxWorker.Shared.Invoke(() =>
+                Check(mlx_synchronize(DefaultStream()), "synchronizing MLX stream"));
+        }
+
         public static void ClearCache()
         {
             try
@@ -8409,6 +8420,10 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
         [LibraryImport(LibraryName, EntryPoint = "mlx_stream_free")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_stream_free(MlxStream stream);
+
+        [LibraryImport(LibraryName, EntryPoint = "mlx_synchronize")]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int mlx_synchronize(MlxStream stream);
 
         [LibraryImport(LibraryName, EntryPoint = "mlx_array_new_data")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
