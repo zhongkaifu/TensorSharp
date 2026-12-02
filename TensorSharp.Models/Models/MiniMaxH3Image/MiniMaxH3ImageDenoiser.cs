@@ -780,6 +780,14 @@ namespace TensorSharp.Models.MiniMaxH3Image
                     return carry;
                 }
 
+                // The token refiner reads the text alone (no modulation, no RoPE, nothing of the step's): its rows are the same
+                // at every step, so a request refines its text once and each step takes the rows as an input. On GGML, whose
+                // refiner-only program builds the nodes the whole step builds for it (the same products, routes and attention
+                // over the same rows), so the rows are the step's own bit for bit; the default program only (not the
+                // reference-reuse programs).
+                if (step.Text != null && reuse == null && !OnTensorExecutor && !RefineEveryStep)
+                    step.Refined = RefinedText(step, floatProducts);
+
                 // The program's signature first (a hash-only trace, whose inputs this step runs with); a geometry the cached
                 // plan was not compiled for records the program and compiles it, after the old plan's memory is released.
                 using (var trace = new MiniMaxH3ImageEmitter(_executor, record: false, floatProducts))
@@ -800,6 +808,50 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 }
                 NoteReuse(reuse, reuseInputs?.Step.Index ?? 0, reuseInputs?.Step.Count ?? 0);
                 return _plan.Outputs[0];
+            }
+        }
+
+        // The text the last refiner run read (a copy, compared bit for bit), its rows, the LoRA set (and its generation) it ran
+        // with, and the refined rows [hidden, Count].
+        private (float[] Text, int Count, MiniMaxH3ImageLoraSet Lora, long Generation, float[] Rows) _refined;
+        private int _refinerRuns;
+
+        /// <summary>Runs every step's program with its own token refiner (the form before the refined rows were kept): a test
+        /// seam the two forms are compared with.</summary>
+        internal bool RefineEveryStep { get; set; }
+
+        /// <summary>Refiner-only programs run (a test seam: one a request's text and LoRA set).</summary>
+        internal int RefinerRuns => _refinerRuns;
+
+        /// <summary>The token refiner's rows of <paramref name="s"/>'s text, [hidden, TextCount]: the last ones when the text and
+        /// the LoRA set are the same, else a refiner-only program's (the step's own refiner and nothing else, run once).</summary>
+        private float[] RefinedText(StepValues s, bool floatProducts)
+        {
+            long generation = s.Lora?.Generation ?? 0;
+            if (_refined.Rows != null && _refined.Count == s.TextCount && ReferenceEquals(_refined.Lora, s.Lora)
+                && _refined.Generation == generation
+                && MemoryMarshal.AsBytes(_refined.Text.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(s.Text.AsSpan())))
+                return _refined.Rows;
+            _refined = default;
+            s.RefinerOnly = true;
+            try
+            {
+                using var recorded = new MiniMaxH3ImageEmitter(_executor, record: true, floatProducts);
+                Emit(recorded, s);
+                // Replayable, though it runs once: a plan of its own memory, freed with it (a one-shot GGML graph borrows the
+                // backend's shared compute allocator, which keeps its size for the process: 2.6 GB more wired through the
+                // sticker edit's denoise and decode on the M5 Pro).
+                using IGraphPlan plan = recorded.Compile(replayable: true);
+                if (!recorded.Run(plan))
+                    throw new InvalidOperationException("MiniMax-H3-Image token refiner failed: " + plan.LastError);
+                float[] rows = (float[])plan.Outputs[0].Clone();
+                _refined = ((float[])s.Text.Clone(), s.TextCount, s.Lora, generation, rows);
+                _refinerRuns++;
+                return rows;
+            }
+            finally
+            {
+                s.RefinerOnly = false;
             }
         }
 
@@ -921,6 +973,8 @@ namespace TensorSharp.Models.MiniMaxH3Image
             public float[] SinSigned;      // [rot, tokens]: [-sin(first half), sin(second half)], the F32-products program's input
             public (float[] Weight, float[] Bias) Head;
             public MiniMaxH3ImageLoraSet Lora;   // null: no adapters
+            public float[] Refined;        // [hidden, TextCount]: the token refiner's rows, the program's input in place of Text
+            public bool RefinerOnly;       // the program is the token refiner alone (RefinedText)
         }
 
         /// <summary>
@@ -1031,35 +1085,14 @@ namespace TensorSharp.Models.MiniMaxH3Image
             if (lora != null) e.Mix(lora.Generation);
             // A reuse step's program (the default's signature is unchanged).
             if (reuseMode != ReuseMode.Full) e.Mix(0x48335245L + (long)reuseMode);
+            // The token refiner alone, or a step that takes its rows as an input.
+            if (s.RefinerOnly) e.Mix(0x48335246L);
+            else if (s.Refined != null) e.Mix(0x48335247L);
 
-            // ---- inputs
-            int vin = span.IsFirst ? e.InputF32(s.Video, c.VideoPatchDim, s.ReferenceCount + s.ImageCount) : -1;
-            int temb = e.InputF32(s.TimeEmbed, c.TimeEmbedDim, nts);
-            // A projection of the time embedding viewed as [hidden, columns]: the modulation matrix.
-            int Modulations(MiniMaxH3ImageLinear l, long columns) => b.Op(GraphOp.Reshape, stackalloc[] { Linear(l, temb, guard: false) },
-                stackalloc long[] { hidden, columns });
-            int cosT = e.InputF32(s.Cos, rot, ntok);
-            int sinS;
-            // The signed sine made on the host (the same values) where an executor serves the rotary from its tables' host
-            // values (direct CUDA's TableRopeQkNorm: the device would otherwise read the computed table back every block).
-            if (floatProducts) sinS = e.InputF32(s.SinSigned, rot, ntok);
-            else
+            // ---- the text: project, then refine (no modulation, no RoPE; its attention is the native graph's h3_attend)
+            int Refine(int text)
             {
-                int sinT = e.InputF32(s.Sin, rot, ntok);
-                sinS = GraphDitRegions.SignedSine(b, sinT, rot, ntok);
-            }
-            int tin = span.IsFirst && s.TextCount > 0 ? e.InputF32(s.Text, c.TextDim, s.TextCount) : -1;
-            GraphDitRegions.CheckSegments(s.Segments, ntok, 18L * nts, 5);
-            int table = e.InputI32(GraphDitRegions.SegmentTable(s.Segments), 3, s.Segments.Length);
-            // ggml-metal's cached attention: the padded keys' mask, one for every block.
-            int reuseMask = reuseMode == ReuseMode.Cached && reuseCache.Mask != null
-                ? e.InputF16(reuseCache.Mask, reuseCache.PaddedKeys, reuseCache.Chunk) : -1;
-
-            // ---- text: project, then refine (no modulation, no RoPE; its attention is the native graph's h3_attend)
-            int x = -1;
-            if (tin >= 0)
-            {
-                int ctx = Linear(_w.ConditionProj, tin);
+                int ctx = Linear(_w.ConditionProj, text);
                 for (int ri = 0; ri < _w.Refiner.Length; ri++)
                 {
                     MiniMaxH3ImageBlock r = _w.Refiner[ri];
@@ -1077,8 +1110,40 @@ namespace TensorSharp.Models.MiniMaxH3Image
                         MiniMaxH3ImageLoraSet.Projection.Fc2));
                 }
                 if (_w.RefinerFinalNorm != null) ctx = Norm(ctx, _w.RefinerFinalNorm);
-                x = ctx;
+                return ctx;
             }
+            if (s.RefinerOnly)
+            {
+                e.Output(Refine(e.InputF32(s.Text, c.TextDim, s.TextCount)), (long)hidden * s.TextCount);
+                return;
+            }
+
+            // ---- inputs
+            int vin = span.IsFirst ? e.InputF32(s.Video, c.VideoPatchDim, s.ReferenceCount + s.ImageCount) : -1;
+            int temb = e.InputF32(s.TimeEmbed, c.TimeEmbedDim, nts);
+            // A projection of the time embedding viewed as [hidden, columns]: the modulation matrix.
+            int Modulations(MiniMaxH3ImageLinear l, long columns) => b.Op(GraphOp.Reshape, stackalloc[] { Linear(l, temb, guard: false) },
+                stackalloc long[] { hidden, columns });
+            int cosT = e.InputF32(s.Cos, rot, ntok);
+            int sinS;
+            // The signed sine made on the host (the same values) where an executor serves the rotary from its tables' host
+            // values (direct CUDA's TableRopeQkNorm: the device would otherwise read the computed table back every block).
+            if (floatProducts) sinS = e.InputF32(s.SinSigned, rot, ntok);
+            else
+            {
+                int sinT = e.InputF32(s.Sin, rot, ntok);
+                sinS = GraphDitRegions.SignedSine(b, sinT, rot, ntok);
+            }
+            int tin = span.IsFirst && s.TextCount > 0 && s.Refined == null ? e.InputF32(s.Text, c.TextDim, s.TextCount) : -1;
+            int refined = span.IsFirst && s.TextCount > 0 && s.Refined != null ? e.InputF32(s.Refined, hidden, s.TextCount) : -1;
+            GraphDitRegions.CheckSegments(s.Segments, ntok, 18L * nts, 5);
+            int table = e.InputI32(GraphDitRegions.SegmentTable(s.Segments), 3, s.Segments.Length);
+            // ggml-metal's cached attention: the padded keys' mask, one for every block.
+            int reuseMask = reuseMode == ReuseMode.Cached && reuseCache.Mask != null
+                ? e.InputF16(reuseCache.Mask, reuseCache.PaddedKeys, reuseCache.Chunk) : -1;
+
+            // ---- the text: refined here, or the rows a request refined once (RefinedText)
+            int x = tin >= 0 ? Refine(tin) : refined;
 
             // ---- patchify the references and the target with one projection, then pack [text | references | target]; a later
             // stage starts from the residual stream the previous one handed on
@@ -1181,6 +1246,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 ReleaseReuseCaches();
                 DropPlans();
                 ReleaseInt8();
+                _refined = default;
             }
         }
 
@@ -1319,6 +1385,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 ReleaseReuseCaches();
                 DropPlans();
                 ReleaseInt8();
+                _refined = default;
                 ReleaseLoraDevice();
                 _lora = null;
                 // The pinned vectors are this denoiser's own; a borrowed mapping's projections are its owner's to release. The
