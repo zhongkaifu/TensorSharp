@@ -2791,6 +2791,8 @@ namespace tsg
                                    int stride, int pad,
                                    float* dst, int OW, int OH);
     extern "C" void tsg_mps_conv2d_release(void);
+    extern "C" bool tsg_mps_conv2d_tensors(ggml_backend_t backend, const ggml_tensor* kern, const ggml_tensor* act,
+                                           ggml_tensor* dst, int stride, int pad);
     #endif
 
     #if defined(TSG_HAVE_CUDNN)
@@ -2913,6 +2915,9 @@ namespace tsg
     #if defined(TSG_GGML_USE_METAL)
         if (backend_is_metal())
         {
+            // The operands where ggml-metal holds them (no host staging); TS_MPS_CONV_STAGED=1 stages them as before.
+            static const bool staged = []{ const char* e = std::getenv("TS_MPS_CONV_STAGED"); return e != nullptr && e[0] == '1'; }();
+            if (!staged && tsg_mps_conv2d_tensors(g_backend, kern, act, node, s0, p0)) return true;
             std::vector<std::uint8_t> kbuf((std::size_t) ggml_nbytes(kern));
             std::vector<float> ah((std::size_t) ggml_nelements(act));
             std::vector<float> oh((std::size_t) ggml_nelements(node));

@@ -730,7 +730,11 @@ four requests to one server:
 | the first again | 158.3 s | 109.3 s | 25.0 s | 15.4 s |
 
 Every picture is the one a fresh process makes (the reseeded edit's PNG sha256 equals a new process's at that seed on
-the M5 Pro; on the A40 all four equal the earlier build's).
+the M5 Pro; on the A40 all four equal the earlier build's). On `ggml_metal` the VAE encoder's convolutions now run on
+MPSGraph over ggml-metal's own buffers (no host staging), as the Wan and Qwen-Image VAEs' do: the sticker edit's 201
+tiles took 19.3 s instead of 31.2 s, a change of rounding only (53.4 dB PSNR inside the selection, the kept pixels
+byte for byte). On `ggml_cuda` cuDNN took 7.39 s against ggml's 5.05 s for the same tiles (each convolution runs
+between two synchronizations), so CUDA keeps ggml's convolutions unless `TS_VAE_CUDNN_CONV=1`.
 
 ### H100
 
