@@ -18,6 +18,7 @@ public sealed record EmbeddingGemma2InputPart(string Type, string Value)
 {
     public static EmbeddingGemma2InputPart Text(string text) => new("text", text);
     public static EmbeddingGemma2InputPart Image(string path) => new("image", path);
+    public static EmbeddingGemma2InputPart ImageFromBytes(byte[] content) => new("image", $"data:image/png;base64,{Convert.ToBase64String(content)}");
     public static EmbeddingGemma2InputPart Audio(string path) => new("audio", path);
     public static EmbeddingGemma2InputPart Video(string path) => new("video", path);
 }

@@ -1,6 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 using System.Text.Json;
+using TensorSharp.Models.Media;
 using TensorSharp.Server.Hosting;
 using TensorSharp.Server.Jev;
 
@@ -38,7 +39,7 @@ public sealed class JevImageInputTests : IDisposable
     public void AcceptsBareBase64AndDataUrls(string entry)
     {
         var image = Assert.Single(Parse("[" + entry + "]").Images);
-        Assert.Equal("png", image.Format);
+        Assert.Equal("png", image.Format.ToExtension());
         Assert.Equal(Convert.FromBase64String(Png), image.Bytes);
     }
 
@@ -46,7 +47,7 @@ public sealed class JevImageInputTests : IDisposable
     public void KeepsRequestOrderAndCountsAsTextOnlyWhenAbsent()
     {
         var request = Parse($"[\"{Png}\", \"data:image/jpeg;base64,{Convert.ToBase64String([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4])}\"]");
-        Assert.Equal(["png", "jpeg"], request.Images.Select(i => i.Format));
+        Assert.Equal(["png", "jpeg"], request.Images.Select(i => i.Format.ToExtension()));
         Assert.Empty(Parse("[]").Images);
         using var none = JsonDocument.Parse("""{"state":"x","questions":{"a":{"type":"noul"}}}""");
         Assert.Empty(JevRequest.Parse(none.RootElement).Images);
@@ -85,8 +86,8 @@ public sealed class JevImageInputTests : IDisposable
         byte[] other = Convert.FromBase64String(Png);
         other[^1] ^= 0xFF;
         string[] paths = JevImageInput.Materialize(
-            [new JevImage(Convert.FromBase64String(Png), "png"), new JevImage(other, "png"),
-             new JevImage(Convert.FromBase64String(Png), "png")],
+            [new JevImage(Convert.FromBase64String(Png), MediaFormat.Png), new JevImage(other, MediaFormat.Png),
+             new JevImage(Convert.FromBase64String(Png), MediaFormat.Png)],
             storage);
 
         Assert.Equal(paths[0], paths[2]);
@@ -101,7 +102,7 @@ public sealed class JevImageInputTests : IDisposable
     {
         var storage = new UploadStoragePolicy(_directory, maxFileBytes: 8);
         Assert.Equal(413, Assert.Throws<UploadLimitExceededException>(
-            () => JevImageInput.Materialize([new JevImage(Convert.FromBase64String(Png), "png")], storage)).StatusCode);
+            () => JevImageInput.Materialize([new JevImage(Convert.FromBase64String(Png), MediaFormat.Png)], storage)).StatusCode);
     }
 
     [Fact]

@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using TensorSharp.Models.Media;
 
 namespace TensorSharp.Server.Jev;
 
@@ -13,7 +14,7 @@ public sealed record JevQuestion(string Id, string Type, string Instructions,
 
 /// <summary>One decoded inline image from a request, before it is written to media storage.
 /// The format is sniffed from the bytes, never taken from the declared media type.</summary>
-public sealed record JevImage(byte[] Bytes, string Format);
+public sealed record JevImage(byte[] Bytes, MediaFormat Format);
 
 public sealed class JevValidationException(string message) : ArgumentException(message);
 public sealed class JevQueueFullException() : InvalidOperationException("The Jev inference queue is full; retry later.");

@@ -10,6 +10,7 @@
 using System;
 using System.IO;
 using System.Threading.Tasks;
+using TensorSharp.Models.Media;
 
 namespace TensorSharp.Models
 {
@@ -152,9 +153,14 @@ namespace TensorSharp.Models
         public (float[] pixels, int width, int height) ProcessImage(string path)
         {
             return ProcessImageBytes(File.ReadAllBytes(path));
-        }
+		}
 
-        public (float[] pixels, int width, int height) ProcessImageBytes(byte[] fileBytes)
+		public (float[] pixels, int width, int height) ProcessImage(MediaSource mediaSource)
+		{
+			return ProcessImageBytes(mediaSource.GetContent());
+		}
+
+		public (float[] pixels, int width, int height) ProcessImageBytes(byte[] fileBytes)
         {
             byte[] rgba = ImageProcessorUtils.DecodeImageToRGBA(fileBytes, out int srcW, out int srcH);
             var (dstW, dstH) = ComputeTargetSize(srcW, srcH);

@@ -15,6 +15,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using TensorSharp.Models.Media;
 using TensorSharp.Server.Hosting;
 
 namespace TensorSharp.Server.RequestParsers
@@ -228,12 +229,14 @@ namespace TensorSharp.Server.RequestParsers
                     msg.ImagePaths = new List<string>();
                     foreach (var imgEl in imgs.EnumerateArray())
                     {
-                        string b64 = imgEl.GetString();
-                        if (string.IsNullOrEmpty(b64))
-                            continue;
+                        var mediaSource = new MediaSource(imgEl.GetString());
 
-                        string path = WriteBase64Image(b64, uploads);
-                        msg.ImagePaths.Add(path);
+                        if (mediaSource.PathType == MediaPathType.Base64 &&
+                            mediaSource.GetMediaType() == MediaType.Image)
+                        {
+                            string path = WriteImage(mediaSource, uploads);
+                            msg.ImagePaths.Add(path);
+                        }
                     }
                 }
 
@@ -342,17 +345,16 @@ namespace TensorSharp.Server.RequestParsers
                             else if (type == "image_url" && part.TryGetProperty("image_url", out var imgUrl))
                             {
                                 string url = imgUrl.TryGetProperty("url", out var u) ? u.GetString() : "";
-                                int commaIdx = !string.IsNullOrEmpty(url) && url.StartsWith("data:")
-                                    ? url.IndexOf(',')
-                                    : -1;
-                                if (commaIdx > 0)
+
+                                var mediaSource = new MediaSource(url);
+
+                                if (mediaSource.PathType == MediaPathType.Base64)
                                 {
-                                    string b64 = url.Substring(commaIdx + 1);
-                                    string path = WriteBase64Image(b64, uploads);
+                                    string path = WriteImage(mediaSource, uploads);
                                     msg.ImagePaths.Add(path);
                                     msg.ImageTimestamps?.Add(null);
                                 }
-                                else if (!string.IsNullOrEmpty(url))
+                                else
                                 {
                                     // http(s) or a malformed data: URI - never fetched or
                                     // decoded; counted so the drop is reported below.
@@ -660,17 +662,16 @@ namespace TensorSharp.Server.RequestParsers
                             string url = part.TryGetProperty("image_url", out var u)
                                 ? (u.ValueKind == JsonValueKind.String ? u.GetString() : null)
                                 : null;
-                            int commaIdx = !string.IsNullOrEmpty(url) && url.StartsWith("data:")
-                                ? url.IndexOf(',')
-                                : -1;
-                            if (commaIdx > 0)
+
+                            var mediaSource = new MediaSource(url);
+
+                            if (mediaSource.PathType == MediaPathType.Base64)
                             {
-                                string b64 = url.Substring(commaIdx + 1);
-                                msg.ImagePaths.Add(WriteBase64Image(b64, uploads));
-                                // A still beside an input_video's timed frames keeps no time.
-                                msg.ImageTimestamps?.Add(null);
-                            }
-                            else if (!string.IsNullOrEmpty(url))
+								msg.ImagePaths.Add(WriteImage(mediaSource, uploads));
+								// A still beside an input_video's timed frames keeps no time.
+								msg.ImageTimestamps?.Add(null);
+							}
+                            else if (mediaSource.PathType != MediaPathType.Unknown)
                             {
                                 // http(s) or a malformed data: URI - never fetched or
                                 // decoded; counted so the drop is reported below.
@@ -753,11 +754,12 @@ namespace TensorSharp.Server.RequestParsers
             var paths = new List<string>();
             foreach (var imgEl in imgs.EnumerateArray())
             {
-                string b64 = imgEl.GetString();
-                if (string.IsNullOrEmpty(b64))
-                    continue;
+                var mediaSource = new MediaSource(imgEl.GetString());
 
-                paths.Add(WriteBase64Image(b64, uploads));
+                if (mediaSource.PathType == MediaPathType.Base64)
+                {
+					paths.Add(WriteImage(mediaSource, uploads));
+				}
             }
             return paths.Count > 0 ? paths : null;
         }
@@ -768,21 +770,26 @@ namespace TensorSharp.Server.RequestParsers
             return WriteContentAddressed(imgData, ".png", uploads);
         }
 
-        /// <summary>
-        /// Store a decoded attachment under the SHA-256 of its bytes and return the path.
-        ///
-        /// <para>
-        /// API clients resend every image and audio clip of the conversation with each
-        /// turn. Written under a fresh random name each time, one picture became a new
-        /// file per turn (the upload directory grew without bound) and, since media was
-        /// identified by path, a new picture as far as prompt reuse and the embedding
-        /// cache could tell: every turn after an image re-prefilled from the image and
-        /// re-ran the vision encoder. The same bytes now land on the same file, written
-        /// once; a repeat only refreshes its write time so the TTL sweep keeps a file a
-        /// conversation still sends.
-        /// </para>
-        /// </summary>
-        internal static string WriteContentAddressed(byte[] data, string extension, UploadStoragePolicy uploads)
+		private static string WriteImage(MediaSource mediaSource, UploadStoragePolicy uploads)
+		{
+			return WriteContentAddressed(mediaSource.GetContent(), $".{mediaSource.GetMediaFormat().ToExtension()}", uploads);
+		}
+
+		/// <summary>
+		/// Store a decoded attachment under the SHA-256 of its bytes and return the path.
+		///
+		/// <para>
+		/// API clients resend every image and audio clip of the conversation with each
+		/// turn. Written under a fresh random name each time, one picture became a new
+		/// file per turn (the upload directory grew without bound) and, since media was
+		/// identified by path, a new picture as far as prompt reuse and the embedding
+		/// cache could tell: every turn after an image re-prefilled from the image and
+		/// re-ran the vision encoder. The same bytes now land on the same file, written
+		/// once; a repeat only refreshes its write time so the TTL sweep keeps a file a
+		/// conversation still sends.
+		/// </para>
+		/// </summary>
+		internal static string WriteContentAddressed(byte[] data, string extension, UploadStoragePolicy uploads)
         {
             string path = Path.Combine(uploads.DirectoryPath, MediaContentId.OfBytes(data) + extension);
             if (TryReuseStoredCopy(path, data.Length))
@@ -812,7 +819,37 @@ namespace TensorSharp.Server.RequestParsers
             return path;
         }
 
-        private static bool TryReuseStoredCopy(string path, long length)
+		internal static string WriteContentAddressed(MediaSource source, string extension, UploadStoragePolicy uploads)
+		{
+			string path = Path.Combine(uploads.DirectoryPath, source.GetMediaContentId() + extension);
+			if (TryReuseStoredCopy(path, source.GetContent().Length))
+				return path;
+
+			uploads.ReserveClientWriteOrThrow(source.GetContent().Length);
+			// Written aside and moved into place, so a reader never sees a partial file
+			// under a content name and two concurrent writers of the same bytes agree.
+			string temp = path + "." + Guid.NewGuid().ToString("N") + ".partial";
+			try
+			{
+				File.WriteAllBytes(temp, source.GetContent());
+				File.Move(temp, path, overwrite: false);
+			}
+			catch (IOException) when (TryReuseStoredCopy(path, source.GetContent().Length))
+			{
+				// Another request stored the same bytes first.
+				TryDelete(temp);
+				uploads.Release(source.GetContent().Length);
+			}
+			catch
+			{
+				TryDelete(temp);
+				uploads.Release(source.GetContent().Length);
+				throw;
+			}
+			return path;
+		}
+
+		private static bool TryReuseStoredCopy(string path, long length)
         {
             try
             {

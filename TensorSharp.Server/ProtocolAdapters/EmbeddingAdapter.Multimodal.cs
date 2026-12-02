@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using TensorSharp.Models.Embeddings;
+using TensorSharp.Models.Media;
 
 namespace TensorSharp.Server.ProtocolAdapters;
 
@@ -42,7 +43,7 @@ public sealed partial class EmbeddingAdapter
                             parts.Add(EmbeddingGemma2InputPart.Text(RequiredString(part, "text")));
                             break;
                         case "image_url":
-                            parts.Add(EmbeddingGemma2InputPart.Image(SaveDataUri(RequiredString(RequiredObject(part, "image_url"), "url"), directory, "image")));
+							parts.Add(EmbeddingGemma2InputPart.Image(SaveDataUri(RequiredString(RequiredObject(part, "image_url"), "url"), directory, "image")));
                             break;
                         case "input_audio":
                             var audio = RequiredObject(part, "input_audio");
