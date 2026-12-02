@@ -17,6 +17,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using TensorSharp.GGML;
 using TensorSharp.Models.MiniMaxH3;
@@ -44,6 +45,17 @@ namespace TensorSharp.Models.MiniMaxH3Image
         private MiniMaxH3TextEncoderConfig _config;
         private readonly object _gate = new();
         private bool _disposed;
+
+        /// <summary>Pictures' vision-tower outputs kept for later edits (a 1024x1024 picture's merged rows and DeepStack taps
+        /// are 84 MB): a turn that presents the same picture with another prompt runs the trunk but not the tower. The
+        /// outputs are only read (copied into the trunk's embeddings), so the memo hands out the kept object.</summary>
+        internal const int VisionMemoEntries = 8;
+        internal const long VisionMemoBytes = 512L << 20;
+        private readonly LruMemo<MiniMaxH3VisionOutput> _visions = new(VisionMemoEntries, VisionMemoBytes,
+            v => (v.Merged.LongLength + v.DeepStack.Sum(d => d.LongLength)) * sizeof(float), v => v);
+
+        /// <summary>The vision memo's entries and hits (a test seam).</summary>
+        internal (int Entries, long Hits) VisionMemoStats => (_visions.Count, _visions.Hits);
 
         /// <param name="path">The encoder GGUF (unsloth/MiniMax-H3-GGUF qwen3vl_32b_minimax_h3-*.gguf) with vocab.json,
         /// merges.txt and tokenizer_config.json beside it.</param>
@@ -205,7 +217,10 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 for (int i = 0; i < pictures.Count; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    string key = ContentKey.Of(pictures[i].Image);
+                    if (_visions.TryGet(key, out outputs[i])) continue;
                     outputs[i] = encoder.Vision.Encode(pictures[i].Image);
+                    _visions.Add(key, outputs[i]);
                     _visionUsed = true;
                 }
                 vision.Stop();
@@ -326,6 +341,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 _disposed = true;
                 _encoder?.Dispose();
                 _encoder = null;
+                _visions.Clear();
             }
         }
     }

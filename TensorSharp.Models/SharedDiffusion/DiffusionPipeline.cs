@@ -33,11 +33,39 @@ namespace TensorSharp.Models.SharedDiffusion
     /// A pipeline serves one loaded model and runs one request at a time (a <see cref="DiffusionJobQueue"/> orders
     /// them). Its components are made on first use (making one maps its weights on the host; nothing reaches the device
     /// until it runs) and stay resident between requests unless the plan releases them.
+    /// <para>It also keeps what a later request may present again (<see cref="LruMemo{TValue}"/>): a conditioning by its
+    /// prompt and pictures' bytes, a VAE posterior by its picture's bytes. Both are pure functions of those bytes and the
+    /// component's weights, so a request that reuses them gets the same bits and skips the phase (and the residency
+    /// changes the phase would have made: on a 32 GB Mac the text encoder is not brought back beside the denoiser).</para>
     /// </summary>
     public sealed class DiffusionPipeline : IDisposable
     {
         /// <summary>The longer side, in pixels, previews are decoded at (about).</summary>
         public const int PreviewMaxSide = 384;
+
+        /// <summary>Conditionings kept for later requests (a sixteen-picture edit's is about 340 MB), and their bytes at
+        /// most.</summary>
+        internal const int ConditioningMemoEntries = 4;
+        internal const long ConditioningMemoBytes = 768L << 20;
+
+        /// <summary>VAE posteriors kept for later requests (a 2048x2048 picture's mean and log-variance are 3 MB).</summary>
+        internal const int PosteriorMemoEntries = 32;
+        internal const long PosteriorMemoBytes = 256L << 20;
+
+        private readonly LruMemo<ConditioningSet> _conditionings = new(ConditioningMemoEntries, ConditioningMemoBytes,
+            c => c.Hidden.LongLength * sizeof(float) + (c.Modalities?.LongLength ?? 0) * sizeof(int), CopyOf);
+        private readonly LruMemo<LatentPosterior> _posteriors = new(PosteriorMemoEntries, PosteriorMemoBytes,
+            p => (p.Mean.LongLength + (p.LogVariance?.LongLength ?? 0)) * sizeof(float), CopyOf);
+
+        private static ConditioningSet CopyOf(ConditioningSet c) =>
+            new((float[])c.Hidden.Clone(), c.Rows, c.Width, (int[])c.Modalities?.Clone());
+
+        private static LatentPosterior CopyOf(LatentPosterior p) =>
+            new(p.Shape, (float[])p.Mean.Clone(), (float[])p.LogVariance?.Clone());
+
+        /// <summary>The memos' sizes and hits (a test seam).</summary>
+        internal (int Conditionings, long ConditioningHits, int Posteriors, long PosteriorHits) MemoStats =>
+            (_conditionings.Count, _conditionings.Hits, _posteriors.Count, _posteriors.Hits);
 
         private readonly IDiffusionFamily _family;
         private readonly DiffusionLoad _load;
@@ -133,49 +161,99 @@ namespace TensorSharp.Models.SharedDiffusion
             job.NoiseRequest = null;   // a cropped edit's whole presented canvas is not needed past the stream's key
             var clock = Stopwatch.StartNew();
 
-            // ---- Condition: text, and the references' vision copies.
-            EnterPhase(request, DiffusionPhase.Condition, DiffusionComponent.Conditioner, plan);
-            IConditioner conditioner = Conditioner;
+            // ---- Condition: text, and the references' vision copies (an earlier request's encode of the same prompt and
+            // pictures answers without the phase).
             PresentedImage[] pictures = job.Pictures;
-            ConditioningSet positive = conditioner.Encode(request.Prompt ?? string.Empty, pictures, ct);
-            ConditioningSet negative = job.Guided ? conditioner.Encode(request.NegativePrompt ?? string.Empty, pictures, ct) : null;
-            LeavePhase(DiffusionComponent.Conditioner, job.Demand(DiffusionPhase.Condition));
+            string[] pictureKeys = pictures.Select(p => ContentKey.Of(p.Image)).ToArray();
+            string positiveKey = ContentKey.Of(request.Prompt ?? string.Empty, pictureKeys);
+            string negativeKey = job.Guided ? ContentKey.Of(request.NegativePrompt ?? string.Empty, pictureKeys) : null;
+            bool reusedPositive = _conditionings.TryGet(positiveKey, out ConditioningSet positive);
+            ConditioningSet negative = null;
+            bool reusedNegative = !job.Guided || _conditionings.TryGet(negativeKey, out negative);
+            if (!reusedPositive || !reusedNegative)
+            {
+                EnterPhase(request, DiffusionPhase.Condition, DiffusionComponent.Conditioner, plan);
+                IConditioner conditioner = Conditioner;
+                if (!reusedPositive)
+                {
+                    positive = conditioner.Encode(request.Prompt ?? string.Empty, pictures, ct);
+                    _conditionings.Add(positiveKey, positive);
+                }
+                if (!reusedNegative)
+                {
+                    negative = conditioner.Encode(request.NegativePrompt ?? string.Empty, pictures, ct);
+                    _conditionings.Add(negativeKey, negative);
+                }
+                LeavePhase(DiffusionComponent.Conditioner, job.Demand(DiffusionPhase.Condition));
+            }
             double conditionSeconds = clock.Elapsed.TotalSeconds, vision = positive.VisionSeconds + (negative?.VisionSeconds ?? 0);
             ct.ThrowIfCancellationRequested();
 
             // ---- EncodeRefs: each reference's posterior (its sample drawn now, before the target noise), a mask's source.
+            // A picture an earlier request encoded answers from the memo; the phase runs for the rest.
             clock.Restart();
             var references = new LatentRef[job.Inputs.Length];
             float[] sourceRows = null, maskWeights = null;
-            int maskValues = 0;
+            int maskValues = 0, reusedEncodes = 0, ranEncodes = 0;
             if (job.EncodesReferences)
             {
-                EnterPhase(request, DiffusionPhase.EncodeReferences, DiffusionComponent.Vae, plan);
-                IVaeCodec vae = Vae;
-                LatentPosterior first = null;
+                var posteriors = new LatentPosterior[references.Length];
+                var keys = new string[references.Length];
                 for (int i = 0; i < references.Length; i++)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    LatentPosterior posterior = vae.Encode(job.VaeCopies[i], ct);
-                    if (i == 0) first = posterior;
-                    references[i] = policy.FromPosterior(posterior, i, noise);
+                    keys[i] = ContentKey.Of(job.VaeCopies[i]);
+                    if (_posteriors.TryGet(keys[i], out posteriors[i])) reusedEncodes++;
                 }
-                if (job.Mask is { IsFull: false })
+                // The posterior mean at the sampling canvas keeps a mask's blend independent of the stream: the first
+                // reference's own encode when its VAE copy is that size, else a separate one.
+                bool masked = job.Mask is { IsFull: false };
+                RgbImage sourceImage = null;
+                string sourceKey = null;
+                LatentPosterior source = null;
+                if (masked)
                 {
-                    // The posterior mean at the sampling canvas keeps the blend independent of the stream: the
-                    // reference's own encode when its VAE copy is that size, else a separate one.
                     var (w, h) = job.Canvas.Sampling;
-                    LatentPosterior source = first != null && job.VaeCopies[0].Width == w && job.VaeCopies[0].Height == h
-                        ? first
-                        : vae.Encode(_family.ResizeOutput(job.Inputs[0], w, h), ct);
+                    if (references.Length == 0 || job.VaeCopies[0].Width != w || job.VaeCopies[0].Height != h)
+                    {
+                        sourceImage = _family.ResizeOutput(job.Inputs[0], w, h);
+                        sourceKey = ContentKey.Of(sourceImage);
+                        if (_posteriors.TryGet(sourceKey, out source)) reusedEncodes++;
+                    }
+                }
+                // The phase runs only for a picture the memo does not hold; each posterior's sample is drawn as soon as it is
+                // known, in reference order, as before.
+                bool encodes = posteriors.Any(p => p == null) || (sourceImage != null && source == null);
+                if (encodes) EnterPhase(request, DiffusionPhase.EncodeReferences, DiffusionComponent.Vae, plan);
+                for (int i = 0; i < references.Length; i++)
+                {
+                    if (posteriors[i] == null)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        posteriors[i] = Vae.Encode(job.VaeCopies[i], ct);
+                        _posteriors.Add(keys[i], posteriors[i]);
+                        ranEncodes++;
+                    }
+                    references[i] = policy.FromPosterior(posteriors[i], i, noise);
+                }
+                if (masked)
+                {
+                    if (sourceImage != null && source == null)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        source = Vae.Encode(sourceImage, ct);
+                        _posteriors.Add(sourceKey, source);
+                        ranEncodes++;
+                    }
+                    source ??= posteriors[0];
                     if (source.Shape != job.Target)
                         throw new InvalidOperationException($"The mask's source encodes to {source.Shape}, not the target's {job.Target}.");
                     sourceRows = _family.ToRows(policy.SourceLatent(source));
                     (maskWeights, maskValues) = _family.MaskRows(job.Mask.LatentWeights(job.Target.Width, job.Target.Height), job.Target);
                 }
-                LeavePhase(DiffusionComponent.Vae, job.Demand(DiffusionPhase.EncodeReferences));
+                if (encodes) LeavePhase(DiffusionComponent.Vae, job.Demand(DiffusionPhase.EncodeReferences));
             }
             double encodeSeconds = clock.Elapsed.TotalSeconds;
+            var memoUse = (Rows: positive.Rows, Conditioning: reusedPositive && reusedNegative, Reused: reusedEncodes, Ran: ranEncodes);
             ct.ThrowIfCancellationRequested();
 
             // ---- The target noise, then the references' augmentation, from the same stream.
@@ -213,7 +291,7 @@ namespace TensorSharp.Models.SharedDiffusion
             LeavePhase(DiffusionComponent.Vae, job.Demand(DiffusionPhase.Decode));
             double decodeSeconds = clock.Elapsed.TotalSeconds;
             return Finish(request, job, total, image, positive, references, plan, conditionSeconds, vision, encodeSeconds, denoiseSeconds,
-                stepSeconds, decodeSeconds, clock);
+                stepSeconds, decodeSeconds, clock, memoUse);
         }
 
         private void Denoise(DiffusionRequest request, Prepared job, IDenoiser denoiser, IDiffusionSampler sampler, float[] x, float[] eps,
@@ -251,7 +329,7 @@ namespace TensorSharp.Models.SharedDiffusion
 
         private DiffusionResult Finish(DiffusionRequest request, Prepared job, Stopwatch total, RgbImage image, ConditioningSet positive,
             LatentRef[] references, ResidencyPlan plan, double conditionSeconds, double vision, double encodeSeconds, double denoiseSeconds,
-            double[] stepSeconds, double decodeSeconds, Stopwatch clock)
+            double[] stepSeconds, double decodeSeconds, Stopwatch clock, (int Rows, bool Conditioning, int Reused, int Ran) memoUse)
         {
             // ---- Composite: the requested size, a masked edit's source canvas.
             clock.Restart();
@@ -271,9 +349,14 @@ namespace TensorSharp.Models.SharedDiffusion
                 Decode = decodeSeconds,
                 Composite = compositeSeconds,
                 Total = total.Elapsed.TotalSeconds,
+                ConditioningRows = memoUse.Rows,
+                ReusedConditioning = memoUse.Conditioning,
+                ReusedEncodes = memoUse.Reused,
+                RanEncodes = memoUse.Ran,
             };
             _log($"  [diffusion] {_family.Id} {job.Canvas.Sampling.Width}x{job.Canvas.Sampling.Height}, {positive.Rows} conditioning rows, " +
-                 $"{references.Length} reference(s): text {timings.Text:F2}s, vision {timings.Vision:F2}s, VAE encode {timings.VaeEncode:F2}s, " +
+                 $"{references.Length} reference(s): text {timings.Text:F2}s{(memoUse.Conditioning ? " (reused)" : "")}, vision {timings.Vision:F2}s, " +
+                 $"VAE encode {timings.VaeEncode:F2}s{(memoUse.Reused > 0 ? $" ({memoUse.Reused} of {memoUse.Reused + memoUse.Ran} reused)" : "")}, " +
                  $"denoise {timings.Denoise:F2}s ({timings.Denoise / job.Steps:F2}s/step), decode {timings.Decode:F2}s, total {timings.Total:F2}s");
             return new DiffusionResult { Image = output, Recipe = job.Effective(request), Timings = timings, Residency = plan };
         }
@@ -588,6 +671,8 @@ namespace TensorSharp.Models.SharedDiffusion
                 _denoiser?.Dispose(); _denoiser = null;
                 _vae?.Dispose(); _vae = null;
                 _conditioner?.Dispose(); _conditioner = null;
+                _conditionings.Clear();
+                _posteriors.Clear();
                 _resident.Clear();
                 _workspaces.Clear();
             }

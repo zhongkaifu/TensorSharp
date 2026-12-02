@@ -712,6 +712,26 @@ two more F32 rows of the hidden width a packed row (calibrated to the A40 peaks 
 needs about 53.7 GB of the A40's 48.0 GB and Q8_0 with sixteen about 51.4 GB of the M5 Pro's 40.2 GB, so both are refused;
 bf16's composition of two 2048x2048 references needs about 45.5 GB, is no longer refused, and has not been run since.
 
+### Repeated pictures
+
+A server, the TensorAgent app or any host that keeps the model loaded keeps what an edit repeats: the conditioning
+by its prompt and pictures, each picture's VAE posterior and each picture's vision-tower output, all by the SHA-256
+of their bytes (a few entries and at most 768, 256 and 512 MB). Each is a pure function of those bytes and the
+weights, so a request that presents them again gets the same bits without the phase: another seed, mask or strength
+skips the text encoder, the vision tower and the VAE encoder, and a new prompt with the same pictures skips the last
+two. Measured on a pDMD edit with three references (a crop of a 1254x1254 sticker and two 384x384 pictures, Q4_K_M),
+four requests to one server:
+
+| Request | M5 Pro, before | M5 Pro, now | A40, before | A40, now |
+|---|---:|---:|---:|---:|
+| first | 165.3 s | 148.4 s | 32.2 s | 32.1 s |
+| another seed | 160.4 s | 108.5 s | 24.8 s | 15.3 s |
+| another prompt | 159.1 s | 125.5 s | 25.1 s | 19.7 s |
+| the first again | 158.3 s | 109.3 s | 25.0 s | 15.4 s |
+
+Every picture is the one a fresh process makes (the reseeded edit's PNG sha256 equals a new process's at that seed on
+the M5 Pro; on the A40 all four equal the earlier build's).
+
 ### H100
 
 The H100 numbers below were measured on the earlier native path; the runtime runs the

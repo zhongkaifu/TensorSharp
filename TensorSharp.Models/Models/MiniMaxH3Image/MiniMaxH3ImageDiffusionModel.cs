@@ -272,7 +272,8 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 LastTimings = (t.Text, t.Denoise, t.Decode, steps);
                 var (width, height) = result.Recipe.Canvas.Sampling;
                 int imageTokens = (height / MiniMaxH3ImageVaeCodec.Downsample / 2) * (width / MiniMaxH3ImageVaeCodec.Downsample / 2);
-                LastTextTokens = _family.Conditioner?.LastTokens ?? 0;
+                // The conditioning's rows (an earlier request's conditioning, reused, ran no encode of its own).
+                LastTextTokens = t.ConditioningRows > 0 ? t.ConditioningRows : _family.Conditioner?.LastTokens ?? 0;
                 LastTileCount = _family.Vae?.LastTileCount ?? 0;
                 LastDecodeNativeSeconds = _family.Vae?.LastNativeSeconds ?? 0;
                 if (references.Count == 0)

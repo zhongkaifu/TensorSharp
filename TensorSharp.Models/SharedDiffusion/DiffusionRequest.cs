@@ -133,6 +133,18 @@ namespace TensorSharp.Models.SharedDiffusion
         public double Decode { get; init; }
         public double Composite { get; init; }
         public double Total { get; init; }
+
+        /// <summary>Rows of the (positive) conditioning the denoiser read.</summary>
+        public int ConditioningRows { get; init; }
+
+        /// <summary>Whether the conditioning came from an earlier request's encode of the same prompt and pictures (the
+        /// conditioner did not run).</summary>
+        public bool ReusedConditioning { get; init; }
+
+        /// <summary>VAE encodes (reference posteriors and a mask's source) that an earlier request's encode of the same
+        /// picture answered, and those the VAE ran.</summary>
+        public int ReusedEncodes { get; init; }
+        public int RanEncodes { get; init; }
     }
 
     /// <summary>What a request actually ran: what every host prints and records.</summary>
