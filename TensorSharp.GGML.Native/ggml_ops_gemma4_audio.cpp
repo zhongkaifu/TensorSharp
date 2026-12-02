@@ -522,17 +522,19 @@ int sscp(const audio_sscp_args * args) {
         kernel = ggml_reshape_4d(ctx, kernel, conv.kernel_frequency, conv.kernel_time, channels, conv.output_channels);
         const int output_frequency = (frequency + 2 - conv.kernel_frequency) / 2 + 1;
         const int output_time = (time + 2 - conv.kernel_time) / 2 + 1;
-        if (g_backend_type == BACKEND_TYPE_METAL) {
-            // The upstream direct operation reads/accumulates F32; its GEMM
-            // alternative stages both F32 operands in F16 on Metal.
-            x = ggml_conv_2d_direct(ctx, kernel, x, 2, 2, 1, 1, 1, 1);
-            x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3));
-            x = ggml_reshape_2d(ctx, x, conv.output_channels, output_frequency * output_time);
-        } else {
-            auto * columns_tensor = ggml_im2col(ctx, kernel, x, 2, 2, 1, 1, 1, 1, true, GGML_TYPE_F32);
-            columns_tensor = ggml_reshape_2d(ctx, columns_tensor, kernel_columns, output_frequency * output_time);
-            x = full_precision_mul(ctx, ggml_reshape_2d(ctx, kernel, kernel_columns, conv.output_channels), columns_tensor, graph.require_float32_precision);
-        }
+        // The F32 patches times the kernel rows, on every backend. ggml-metal's
+        // CONV_2D is no F32 path: since ggml c6f5196b (llama/28069, in v1.1.1)
+        // it is an implicit GEMM that stages both F32 operands in F16 on every
+        // GPU with simdgroup matrices (its F32 direct kernel is left to images
+        // past 4 GiB), which put the fixture's odd_time_frequency case 6.9e-5
+        // from the double reference (5.3e-8 with the direct kernel). Metal's
+        // MUL_MAT keeps an F32 src1 (and an F32 src0) in F32 when the product
+        // asks for it (ggml_prec_set_src; its _prec_f32 kernels, 9dd6d948).
+        auto * columns_tensor = ggml_im2col(ctx, kernel, x, 2, 2, 1, 1, 1, 1, true, GGML_TYPE_F32);
+        columns_tensor = ggml_reshape_2d(ctx, columns_tensor, kernel_columns, output_frequency * output_time);
+        x = full_precision_mul(ctx, ggml_reshape_2d(ctx, kernel, kernel_columns, conv.output_channels), columns_tensor, graph.require_float32_precision);
+        if (g_backend_type == BACKEND_TYPE_METAL && !ggml_prec_set_src(x, GGML_PREC_F32, 1))
+            throw std::runtime_error("Gemma4 audio SSCP convolution product refused F32 operand precision.");
         if (conv.norm_weight.data || conv.norm_bias.data) {
             x = ggml_norm(ctx, x, args->epsilon);
             if (conv.norm_weight.data) x = ggml_mul(ctx, x, graph.bind_immutable(conv.norm_weight));

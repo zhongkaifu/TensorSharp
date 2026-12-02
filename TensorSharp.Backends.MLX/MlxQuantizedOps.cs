@@ -644,11 +644,12 @@ namespace TensorSharp.MLX
         /// <summary>
         /// x [rows, ne0] (F32) times an unquantized F32/F16/BF16 weight [ne1, ne0] kept on the device as its GGUF bytes:
         /// decode-sized row counts run a matrix-vector kernel that reads each weight element once and sums in F32, larger
-        /// ones MLX's GEMM (MlxNative.FloatWeightMatmul). False when the operands are not MLX F32 rows or the type is not one
-        /// of the three.
+        /// ones MLX's GEMM (MlxNative.FloatWeightMatmul; an F16 weight's in F16 unless <paramref name="floatActivations"/>).
+        /// False when the operands are not MLX F32 rows or the type is not one of the three.
         /// </summary>
         public static bool TryAddmmFloatWeight(
-            Tensor result, Tensor input, IntPtr cacheKey, IntPtr hostData, int ggmlType, long ne0, long ne1, long rawBytes)
+            Tensor result, Tensor input, IntPtr cacheKey, IntPtr hostData, int ggmlType, long ne0, long ne1, long rawBytes,
+            bool floatActivations = false)
         {
             if (!MlxNative.IsFloatWeightType(ggmlType))
                 return false;
@@ -663,7 +664,7 @@ namespace TensorSharp.MLX
                 try
                 {
                     inputView = inputStorage.CreateArrayView(input);
-                    output = MlxNative.FloatWeightMatmul(inputView, weight.Weight, ggmlType, rows, (int)ne0, (int)ne1);
+                    output = MlxNative.FloatWeightMatmul(inputView, weight.Weight, ggmlType, rows, (int)ne0, (int)ne1, floatActivations);
                     SetDeviceResult(result, output);
                     output = default;
                     return true;

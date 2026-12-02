@@ -13,7 +13,8 @@ namespace TensorSharp.GGML
     /// (a bound Q4_K, Q5_K, Q6_K, Q8_0 or BF16 weight over at least 1,024 F32 tokens) on int8 tensor-API GEMMs, with the
     /// arithmetic of the CUDA route: each weight row and each token's activations rounded to int8 against their own peak,
     /// exact int32 sums, an F32 result. A weight's int8 rows are made on its first product and kept on the device up to
-    /// <see cref="Keep"/>'s bytes; past them a product makes them into a scratch each time.
+    /// <see cref="Keep"/>'s bytes; past them a product makes them into a scratch each time. Only Apple builds compile the
+    /// route's file: elsewhere its entry points are absent, the route never runs, and its calls here change nothing.
     /// </summary>
     /// <summary>
     /// The graph builder's convolutions on ggml_metal (MiniMax-H3-Image's VAE encoder, MPSGraph over ggml-metal's buffers):
@@ -43,7 +44,9 @@ namespace TensorSharp.GGML
 
         public static Status Read()
         {
-            long[] v = GgmlNative.WideInt8Status();
+            long[] v;
+            try { v = GgmlNative.WideInt8Status(); }
+            catch (EntryPointNotFoundException) { return default; }   // a build without the route: it never runs
             return new Status(v[0] != 0, v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
         }
 
@@ -52,15 +55,28 @@ namespace TensorSharp.GGML
 
         /// <summary>The bytes of int8 weight rows the route may keep on the device (the diffusion residency plan's share);
         /// negative: what leaves 8 GB of Metal's working set free. Rows kept past a smaller budget are dropped.</summary>
-        public static void Keep(long bytes) => GgmlNative.WideInt8Keep(bytes);
+        public static void Keep(long bytes)
+        {
+            try { GgmlNative.WideInt8Keep(bytes); }
+            catch (EntryPointNotFoundException) { }   // a build without the route keeps nothing
+        }
 
         /// <summary>Drops the kept rows and the route's scratch.</summary>
-        public static void Release() => GgmlNative.WideInt8Release();
+        public static void Release()
+        {
+            try { GgmlNative.WideInt8Release(); }
+            catch (EntryPointNotFoundException) { }   // a build without the route holds nothing
+        }
 
         /// <summary>Tests: 1 runs the route as <c>int8</c> whatever TS_DIFFUSION_PRODUCTS says, 0 turns it off, -1 goes back to
-        /// the variable (the process's choice). Returns the previous setting. Not for production code: a process's products are
-        /// its hosts' <c>--diffusion-products</c> claim.</summary>
-        public static int OverrideForTests(int mode) => GgmlNative.WideInt8Override(mode);
+        /// the variable (the process's choice). Returns the previous setting (-1 in a build without the route, where the
+        /// setting changes nothing). Not for production code: a process's products are its hosts' <c>--diffusion-products</c>
+        /// claim.</summary>
+        public static int OverrideForTests(int mode)
+        {
+            try { return GgmlNative.WideInt8Override(mode); }
+            catch (EntryPointNotFoundException) { return -1; }
+        }
 
         /// <summary>
         /// Tests: the route's steps on host data on the process's Metal device: the ggml bytes <paramref name="weight"/> of a

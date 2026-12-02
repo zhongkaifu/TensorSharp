@@ -243,11 +243,16 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         // fixtures, ggml_cpu below 1e-6. The runtime reproduces those outputs bit for bit
         // (MLX hunyuan-dense within 3e-7: its add+norm now uses MLX's fused kernel). ggml-cuda's
         // flash attention converts F32 K/V to F16 inside the kernel: 1.2e-3 (hunyuan-dense, RTX PRO
-        // 6000, 2026-11-10); an F16 cache (the default) stores what it reads.
+        // 6000, 2026-11-10); an F16 cache (the default) stores what it reads. ggml-metal runs a
+        // product of more than 16 rows (the 17-token prompt) in its matrix kernel, which stages both
+        // operands as F16 (kernel_mul_mm_f32_f32); the prompt rows and the K/V they write then sit
+        // 9.0e-4 (mistral3), 9.1e-4 (hunyuan-dense) and 1.05e-3 (qwen3vl) from the managed reference
+        // (M5 Pro, 2026-12-02, the same with ggml cd6d2b75 to v1.1.1). Fed in chunks of 8 tokens,
+        // which ggml-metal multiplies in F32, the same script stays within 6e-7 on every row.
         double tolerance = backend switch
         {
             BackendType.Mlx => 5e-3,
-            BackendType.GgmlCuda => 2.5e-3,
+            BackendType.GgmlCuda or BackendType.GgmlMetal => 2.5e-3,
             _ => 1e-3,
         };
         for (int i = 0; i < reference.Count; i++)
@@ -288,9 +293,17 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         // kernels may pick a different matmul for one row than for several.
         // ggml_cuda and ggml_vulkan pick different matmul kernels for one row than for several and
         // round their activations differently: measured 1.4e-3 / 2.2e-3 on an RTX PRO 6000 (ggml_cuda,
-        // 2026-11-10), 1.25e-3 on an A40 (ggml_vulkan, hunyuan-dense, 2026-11-12).
-        double tolerance = backend == BackendType.Cpu ? 1e-6
-            : backend is BackendType.Mlx or BackendType.GgmlCuda or BackendType.GgmlVulkan ? 5e-3 : 1e-3;
+        // 2026-11-10), 1.25e-3 on an A40 (ggml_vulkan, hunyuan-dense, 2026-11-12). ggml_metal multiplies
+        // the batched prompt's 38 rows in its F16-staged matrix kernels and a 6- or 13-row prompt alone in
+        // F32 (CompareBackend): the batched prompt rows sit 9.5e-4 (mistral3), 8.8e-4 (hunyuan-dense) and
+        // 1.10e-3 (qwen3vl) from the rows alone, and as far from the managed reference (M5 Pro, 2026-12-02).
+        double tolerance = backend switch
+        {
+            BackendType.Cpu => 1e-6,
+            BackendType.Mlx or BackendType.GgmlCuda or BackendType.GgmlVulkan => 5e-3,
+            BackendType.GgmlMetal => 2.5e-3,
+            _ => 1e-3,
+        };
         SlotParity.AssertBatchedSlotsMatchAlone(() => Create(family, path, tp, stages, backend), tolerance,
             $"{family} tp={tp} stages={stages} {backend}");
     }

@@ -131,8 +131,12 @@ public sealed class NemotronExpertScaleTests : IDisposable
         try
         {
             using var model = Create(scaled, backend);
-            // Managed: the same products; GGML: 8-bit activations (the host kernel's dot types).
-            AssertFollows(expected, model, backend == BackendType.Cpu ? 1e-3f : 5e-2f);
+            // Managed: the same products. GGML: other roundings (the host kernel's 8-bit activations; ggml_metal's device
+            // products keep theirs in F32 or F16 where the reference rounds them to 8 bits), so a near tie may go either way:
+            // the short prompt's first step without the latent space is one, where the reference's 224 leads 241 by 0.0023
+            // logits (2.1e-3 of it) and ggml_metal and the fixture's exact F32 arithmetic both pick 241 (M5 Pro, 2026-12-02).
+            if (backend == BackendType.Cpu) AssertFollows(expected, model, 1e-3f);
+            else AssertFollows(expected, model, 5e-2f, NearTie);
         }
         finally
         {
@@ -169,7 +173,7 @@ public sealed class NemotronExpertScaleTests : IDisposable
         using (var reference = Create(twin))
             expected = Trajectory(reference);
         using var model = Create(scaled, BackendType.GgmlCuda);
-        AssertFollows(expected, model, 5e-2f);
+        AssertFollows(expected, model, 5e-2f, NearTie);
     }
 
     /// <summary>
@@ -201,15 +205,30 @@ public sealed class NemotronExpertScaleTests : IDisposable
         return steps;
     }
 
-    private static void AssertFollows(List<Step> expected, ModelBase model, float tolerance)
+    /// <summary>SpeculativeRuntimeChecks' near tie: the reference's top two logits within this share of the top one's
+    /// magnitude. A backend whose products round otherwise than the reference's may pick the runner-up there.</summary>
+    private const double NearTie = 1e-2;
+
+    /// <param name="nearTie">0: every step's top token is the reference's. Otherwise a step may take the reference's
+    /// runner-up where the reference's top two logits are within this relative margin (the trajectory feeds both models the
+    /// reference's tokens, so the next steps still compare like with like).</param>
+    private static void AssertFollows(List<Step> expected, ModelBase model, float tolerance, double nearTie = 0)
     {
         foreach (Step step in expected)
         {
             if (step.Index == 0)
                 model.ResetKVCache();
             float[] actual = model.Forward(step.Tokens);
-            Close(step.Logits, actual, tolerance, $"prompt of {step.PromptLength}, step {step.Index}");
-            Assert.Equal(ArgMax(step.Logits), ArgMax(actual));
+            string where = $"prompt of {step.PromptLength}, step {step.Index}";
+            Close(step.Logits, actual, tolerance, where);
+            int top = ArgMax(step.Logits), actualTop = ArgMax(actual);
+            if (top == actualTop) continue;
+            int runnerUp = top == 0 ? 1 : 0;
+            for (int i = 0; i < step.Logits.Length; i++)
+                if (i != top && step.Logits[i] > step.Logits[runnerUp]) runnerUp = i;
+            double margin = (step.Logits[top] - step.Logits[runnerUp]) / Math.Max(Math.Abs(step.Logits[top]), 1e-6);
+            Assert.True(nearTie > 0 && margin <= nearTie && actualTop == runnerUp,
+                $"{where}: top token {actualTop}, the reference's {top} (runner-up {runnerUp}, relative margin {margin:E2})");
         }
     }
 

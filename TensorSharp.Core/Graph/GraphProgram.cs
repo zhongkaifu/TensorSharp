@@ -500,7 +500,9 @@ namespace TensorSharp.Graph
         /// an executor whose own kernels for them would round the activations first multiplies an F32 copy of the weight's
         /// values instead. The direct CUDA executor's int8 tensor-core products quantize them to q8_1, and its prompt-size F16
         /// GEMM rounds them to half. The managed executor's q8_0 product is an integer dot. A network's choice, for one held to
-        /// an F32 oracle; the decoder's steps leave it off. The GGML builders and MLX run as before.
+        /// an F32 oracle; the decoder's steps leave it off. MLX's compressed products round the activations to half from a few
+        /// rows on, and an F16 weight's GEMM computes in half: there such a program takes MLX's F32-activation routes. The GGML
+        /// builders run as before.
         /// </summary>
         public bool FloatProducts { get; }
         /// <summary>The program's products have thousands of rows (a diffusion denoiser's step over a whole image): an

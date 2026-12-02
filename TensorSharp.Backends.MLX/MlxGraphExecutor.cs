@@ -147,9 +147,11 @@ namespace TensorSharp.MLX
         }
 
         /// <summary>A prompt chunk's SwiGLU feed-forward in half precision (MlxQuantizedOps.TrySwiGluFfnHalf): the
-        /// activations stay F16 between the three products. Fewer rows (decode, a verify) run the ops.</summary>
+        /// activations stay F16 between the three products. Fewer rows (decode, a verify) run the ops, as does a program whose
+        /// products keep their activations in F32 (<see cref="TensorGraphExecutor.FloatProducts"/>).</summary>
         private bool TrySwigluFfn(Tensor x, IGraphWeight[] weights, long[] ip, Tensor[] results)
         {
+            if (FloatProducts) return false;
             if (x == null || x.Storage is not MlxStorage || x.ElementType != DType.Float32 || x.ElementCount() % x.Sizes[^1] != 0)
                 return false;
             bool split = ip != null && ip.Length > 0 && ip[0] == 1;
@@ -743,6 +745,7 @@ namespace TensorSharp.MLX
         protected override Tensor QuantizedMatMul(IGraphWeight weight, Tensor x)
         {
             if (DirectProducts) return DirectProduct(weight, x);
+            if (FloatProducts) return FloatProduct(weight, x);
             var result = new Tensor(Allocator, DType.Float32, x.Sizes[0], weight.Ne1);
             // Unquantized F32/F16/BF16 weights on the device as their own bytes (a matrix-vector kernel for decode rows, MLX's
             // GEMM above); MLX's quantized kernels; else (Q2_K, Q3_K) the raw weight dequantized to exact F32.
@@ -752,6 +755,29 @@ namespace TensorSharp.MLX
                 || (MlxQuantizedOps.CanPreloadDirectFloatType(weight.Format)
                     && MlxQuantizedOps.TryAddmmDirectFloat32(result, x, weight.CacheKey, weight.Data, weight.Format,
                         weight.Ne0, weight.Ne1, weight.Bytes)))
+                return result;
+            result.Dispose();
+            ReportHostProduct(weight);
+            return HostProduct(weight, x);
+        }
+
+        /// <summary>
+        /// A product of a program whose products keep their activations in F32 (<see cref="TensorGraphExecutor.FloatProducts"/>):
+        /// a weight MLX holds compressed on its F32-activation route (<see cref="MlxQuantizedOps.TryAddmmDirectFloat32"/>: the
+        /// affine parameters widened to F32, Q2_K and Q3_K dequantized to exact F32 a slice at a time), an F32, F16 or BF16
+        /// weight on MLX's GEMM over F32 values. The routes above round the activations to half from
+        /// <see cref="MlxQuantizedOps.HalfMatmulMinRows"/> rows on (and an F16 weight's GEMM computes in half), which a
+        /// MiniMax-H3 denoiser step does not survive: its feed-forward outputs pass F16's 65504 and the step was NaN.
+        /// </summary>
+        private Tensor FloatProduct(IGraphWeight weight, Tensor x)
+        {
+            var result = new Tensor(Allocator, DType.Float32, x.Sizes[0], weight.Ne1);
+            if (MlxQuantizedOps.IsFloatWeightType(weight.Format)
+                    ? MlxQuantizedOps.TryAddmmFloatWeight(result, x, weight.CacheKey, weight.Data, weight.Format, weight.Ne0, weight.Ne1,
+                        weight.Bytes, floatActivations: true)
+                    : MlxQuantizedOps.CanPreloadDirectFloatType(weight.Format)
+                      && MlxQuantizedOps.TryAddmmDirectFloat32(result, x, weight.CacheKey, weight.Data, weight.Format, weight.Ne0,
+                          weight.Ne1, weight.Bytes))
                 return result;
             result.Dispose();
             ReportHostProduct(weight);

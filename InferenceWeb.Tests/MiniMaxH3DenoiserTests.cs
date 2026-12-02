@@ -18,6 +18,7 @@ using TensorSharp.Models.MiniMaxH3;
 using TensorSharp.Models.SharedDiffusion;
 using TensorSharp.Runtime;
 using Xunit;
+using Xunit.Sdk;
 using Xunit.Abstractions;
 
 namespace InferenceWeb.Tests;
@@ -103,6 +104,68 @@ public sealed class MiniMaxH3DenoiserTests(ITestOutputHelper output)
     {
         using var allocator = new CudaAllocator(0);
         foreach (var c in MiniMaxH3VideoGoldens.Cases) CheckCase(c.Name, BackendType.Cuda, allocator);
+    }
+
+    /// <summary>The MLX tensor executor against the frozen legacy steps at the cross-backend bound (no lane is frozen on MLX),
+    /// every case on one allocator.</summary>
+    [MlxFact]
+    public void MlxExecutorStepsMatchTheFrozenLegacySteps()
+    {
+        using var allocator = new TensorSharp.MLX.MlxAllocator();
+        foreach (var c in MiniMaxH3VideoGoldens.Cases) CheckCase(c.Name, BackendType.Mlx, allocator);
+    }
+
+    /// <summary>The published FL2VA checkpoint's step on MLX (TS_MINIMAX_H3_DIR), at the frozen cases' geometry with the real
+    /// widths: its feed-forward rows pass F16's 65504, and MLX's half-activation products turned every clip's first step into
+    /// NaN (the program's F32 products keep it finite). In a process pinned to ggml_metal, against that lane's step: the two
+    /// lanes' arithmetic differs (MLX's F32 GEMM truncates to TF32 on the M5; measured 2.0e-2 video, 5.0e-2 audio).</summary>
+    [MiniMaxH3MlxModelFact]
+    public void TheRealCheckpointsStepOnMlxIsFinite()
+    {
+        string path = TestGates.FindGguf(Environment.GetEnvironmentVariable(MiniMaxH3MlxModelFactAttribute.DirEnv), "minimax_h3_fl2va");
+        var shape = new MiniMaxH3Shape
+        {
+            Width = 96, Height = 64, Frames = 6, Fps = 24, LatentWidth = 6, LatentHeight = 4, LatentFrames = 2, AudioLatentFrames = 3,
+        };
+        const int textTokens = 9;
+        float[] Wave(long count, float step, float amplitude, Func<float, float> fn)
+        {
+            var v = new float[count];
+            for (long i = 0; i < count; i++) v[i] = amplitude * fn(i * step);
+            return v;
+        }
+        (float[] Video, float[] Audio) Step(MiniMaxH3Denoiser dit)
+        {
+            var (v, a) = dit.Forward(null, Wave((long)shape.VideoTokenCount * 96, .17f, 1f, MathF.Sin), shape.VideoTokenCount,
+                Wave((long)shape.AudioTokenCount * 32, .23f, 1f, MathF.Cos), shape.AudioTokenCount,
+                Wave((long)textTokens * dit.Config.TextDim, .31f, .05f, MathF.Sin), textTokens,
+                MiniMaxH3Layout.Build(textTokens, shape, 1f), 1f, null, 0, null, 0, null);
+            return ((float[])v.Clone(), (float[])a.Clone());
+        }
+        (float[] Video, float[] Audio) mlx;
+        using (var allocator = new TensorSharp.MLX.MlxAllocator())
+        using (var dit = new MiniMaxH3Denoiser(path, BackendType.Mlx, allocator))
+            mlx = Step(dit);
+        Assert.True(Array.TrueForAll(mlx.Video, float.IsFinite) && Array.TrueForAll(mlx.Audio, float.IsFinite),
+            "MiniMax-H3's step on MLX is not finite");
+        if (TestGates.GgmlPinSkip(BackendType.GgmlMetal) != null) return;
+        using var metalDit = new MiniMaxH3Denoiser(path, BackendType.GgmlMetal, null);
+        var metal = Step(metalDit);
+        double video = RelativeL2(mlx.Video, metal.Video), audio = RelativeL2(mlx.Audio, metal.Audio);
+        output.WriteLine($"[h3-denoiser] real checkpoint, MLX against ggml_metal: video {video:E2}, audio {audio:E2}");
+        Assert.True(video <= 0.1 && audio <= 0.1, $"MLX's step is {video:E2} (video) and {audio:E2} (audio) from ggml_metal's");
+    }
+
+    private static double RelativeL2(float[] a, float[] b)
+    {
+        double num = 0, den = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            double d = (double)a[i] - b[i];
+            num += d * d;
+            den += (double)b[i] * b[i];
+        }
+        return Math.Sqrt(num / Math.Max(den, 1e-30));
     }
 
     /// <summary>The tensor executors serve a LoraLinear region in place (the product, then each part's update added into its
@@ -956,4 +1019,14 @@ public sealed class MiniMaxH3DenoiserTests(ITestOutputHelper output)
         Assert.Null(typeof(TensorSharp.GGML.GgmlBasicOps).GetMethod("TryMiniMaxH3DitForward"));
         Assert.True(typeof(IDenoiser).IsAssignableFrom(typeof(MiniMaxH3Denoiser)));
     }
+}
+
+/// <summary>A fact that needs MLX and MiniMax-H3's FL2VA checkpoint in TS_MINIMAX_H3_DIR; carries Requires=Mlx,Models.</summary>
+[TraitDiscoverer("InferenceWeb.Tests.RequiresTraitDiscoverer", "InferenceWeb.Tests")]
+[AttributeUsage(AttributeTargets.Method)]
+internal sealed class MiniMaxH3MlxModelFactAttribute : FactAttribute, ITraitAttribute
+{
+    internal const string DirEnv = "TS_MINIMAX_H3_DIR";
+    public string RequiresValue => "Mlx,Models";
+    public MiniMaxH3MlxModelFactAttribute() => Skip = TestGates.ModelSkip(DirEnv, "minimax_h3_fl2va") ?? TestGates.MlxSkip;
 }

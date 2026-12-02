@@ -2904,11 +2904,19 @@ namespace
             return false;
         pack_run_inputs(g);
 
+        // Once the graph is allocated (an output flag set before would keep the node's memory to the graph's end): no
+        // ggml-metal fusion reads a node of its own kernel, which it never writes, as a step's other operand (Wan's
+        // n + n * s modulation after a norm; ggml_ops_graph_optimize.h).
+        const auto refuse_self_reading_fusions = [g]()
+        {
+            if (g_backend_type == BACKEND_TYPE_METAL) tsg_refuse_metal_self_reading_fusions(g->graph);
+        };
         // A one-shot graph borrows the backend's persistent, reused compute allocator (the
         // memory the fused graphs share, grown on demand); a graph that will be replayed keeps
         // its own, so no other graph can reuse its intermediates between runs.
         if (!g->replayable && alloc_graph_reuse_gallocr(g->graph))
         {
+            refuse_self_reading_fusions();
             g->built = true;
             return true;
         }
@@ -2918,6 +2926,7 @@ namespace
             set_last_error("graph builder: failed to allocate the graph's compute memory.");
             return false;
         }
+        refuse_self_reading_fusions();
         // A graph that replays keeps every node and binding for its lifetime: a stable non-zero id
         // lets ggml-cuda reuse its captured CUDA graph without re-comparing every node per run (it
         // treats id 0 as unknown). One-shot graphs keep 0.

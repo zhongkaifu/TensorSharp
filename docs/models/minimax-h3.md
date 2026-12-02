@@ -136,6 +136,30 @@ kernel was deleted with the direct DiT, and the `mlx` tensor executor runs the m
 regions as their ops (their cost there is not measured); the real-checkpoint component oracles (their PyTorch
 reference fixtures are not on this host); long clips (1280×768 and longer) and multi-clip server sessions.
 
+**`mlx` after the migration (2026-12-02).** On `mlx` every clip stopped at its first step ("the video velocity is NaN
+at step 1"). The step programs ask for F32 activations in their block-format products (`GraphProgram.FloatProducts`).
+The direct CUDA executor honors that, but the MLX executor did not read it: its Q4_K products rounded the rows to half,
+and the feed-forward outputs, which pass F16's 65,504, overflowed. The MLX executor now takes its F32-activation routes
+in such a program (compressed weights with F32 affine parameters, F16 weights on an F32 GEMM) and declines its
+half-precision SwiGLU region there. The Muse-Glimmer and Inkling 2 vision towers set the flag for direct CUDA, and they
+keep MLX's own products. M5 Pro, FL2VA Q4_K, 640×384×22, seed 42, against `ggml_metal` with the same arguments:
+
+| Mode | Steps | Step, `mlx` | Step, `ggml_metal` | Frame PSNR vs `ggml_metal` (mean / min) | WAV cosine | Peak wired, `mlx` |
+|---|---:|---:|---:|---:|---:|---:|
+| t2v | 20 | 5.02 s | 5.03 s | 35.8 / 34.6 dB | 0.997 | 33.2 GB |
+| i2v (1254² keyframe) | 20 | 6.57 s | 7.24 s | 39.9 / 38.1 dB | 0.976 | 33.4 GB |
+| fl2v (384² keyframes) | 20 | 8.15 s | 8.93 s | 38.2 / 33.3 dB | 0.975 | 33.2 GB |
+| Turbo-4 fl2v | 4 | 9.39 s | 10.03 s | 31.9 / 26.2 dB | 0.958 | 35.8 GB |
+| Ref2VA, 3 pictures and a sound | 8 | 8.95 s | 9.51 s | 39.3 / 31.4 dB | 0.991 | 33.7 GB |
+
+- The two lanes' arithmetic differs (MLX's F32 GEMM rounds its operands to TF32 on the M5), so the clips agree rather
+  than match. Contact sheets of t2v and Turbo-4 show the same subject, motion and framing on both.
+- Whole runs took longer on `mlx` (t2v 142.5 s against 113.1 s, Turbo-4 100.5 s against 55.0 s). That time is outside
+  the steps (loading, the codecs, the plug-in) and was not measured further.
+- Tests: `MlxFloatProductsTests` (Q4_K, Q8_0 and F16 products of rows past half range), the synthetic step cases on
+  `mlx` (`MiniMaxH3DenoiserTests.MlxExecutorStepsMatchTheFrozenLegacySteps`), and the real checkpoint's step
+  (`TheRealCheckpointsStepOnMlxIsFinite`, with `TS_MINIMAX_H3_DIR`).
+
 The latest 2026-10-15 preservation checks use unchanged upstream ggml
 `3612c0af93f2cfc8f048295300a61187723b12ae`, an Apple M5 Pro with 48 GiB and an
 NVIDIA A40 with 46,068 MiB VRAM. Final candidate 7 passed 36 focused CPU/MLX
