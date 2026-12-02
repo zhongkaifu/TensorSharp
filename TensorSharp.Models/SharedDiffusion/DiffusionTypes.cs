@@ -235,6 +235,10 @@ namespace TensorSharp.Models.SharedDiffusion
         public required StepState Step { get; init; }
         public required SamplingRecipe Recipe { get; init; }
 
+        /// <summary>The request asks for the approximate reuse of its reference pictures' keys and values
+        /// (<see cref="DiffusionRequest.ReuseReferenceKv"/>).</summary>
+        public bool ReuseReferenceKv { get; init; }
+
         /// <summary>The further named streams the denoiser reads beside <see cref="Latent"/> (MiniMax-H3 video's audio), in the
         /// form the denoiser takes them; null for none.</summary>
         public IReadOnlyDictionary<string, float[]> Streams { get; init; }
@@ -297,5 +301,9 @@ namespace TensorSharp.Models.SharedDiffusion
     {
         /// <summary>The references' vision copies (<see cref="IReferencePolicy.ForVision"/>), in order.</summary>
         public IReadOnlyList<PresentedImage> Pictures { get; init; } = Array.Empty<PresentedImage>();
+
+        /// <summary>The request reuses its reference pictures' keys and values (<see cref="DiffusionRequest.ReuseReferenceKv"/>):
+        /// a denoiser that keeps them counts them in its working memory.</summary>
+        public bool ReuseReferenceKv { get; init; }
     }
 }
