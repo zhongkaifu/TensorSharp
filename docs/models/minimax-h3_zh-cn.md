@@ -112,6 +112,27 @@ DiT 的缓存）；CUDA 的 `neg` 在主机上运行；步内池化的显存留�
 调制、注意力与旋转区域（其开销未测）；真实检查点的组件 oracle（其 PyTorch 参考夹具不在本机）；长片段（1280×768 及更长）与多片段
 服务会话。
 
+**迁移后的 `mlx`（2026-12-02）。** 在 `mlx` 上每个片段都停在第一步（“the video velocity is NaN at step 1”）。步程序要求分块格式乘积
+的激活保持 F32（`GraphProgram.FloatProducts`）。直接 CUDA 执行器遵守这一要求，MLX 执行器却不读取它：其 Q4_K 乘积把各行舍入为半精度，
+超过 F16 上限 65,504 的前馈输出随之溢出。现在 MLX 执行器在这类程序中走自己的 F32 激活路径（压缩权重配 F32 仿射参数，F16 权重走 F32
+GEMM），并在其中放弃半精度的 SwiGLU 区域。Muse-Glimmer 与 Inkling 2 视觉塔为直接 CUDA 设置此标志，它们在 MLX 上保持 MLX 自己的乘积。
+M5 Pro，FL2VA Q4_K，640×384×22，种子 42，与相同参数的 `ggml_metal` 对比：
+
+| 模式 | 步数 | 每步，`mlx` | 每步，`ggml_metal` | 相对 `ggml_metal` 的帧 PSNR（平均 / 最低） | WAV 余弦 | 峰值 wired，`mlx` |
+|---|---:|---:|---:|---:|---:|---:|
+| t2v | 20 | 5.02 s | 5.03 s | 35.8 / 34.6 dB | 0.997 | 33.2 GB |
+| i2v（1254² 关键帧） | 20 | 6.57 s | 7.24 s | 39.9 / 38.1 dB | 0.976 | 33.4 GB |
+| fl2v（384² 关键帧） | 20 | 8.15 s | 8.93 s | 38.2 / 33.3 dB | 0.975 | 33.2 GB |
+| Turbo-4 fl2v | 4 | 9.39 s | 10.03 s | 31.9 / 26.2 dB | 0.958 | 35.8 GB |
+| Ref2VA，3 张图片与 1 段声音 | 8 | 8.95 s | 9.51 s | 39.3 / 31.4 dB | 0.991 | 33.7 GB |
+
+- 两条通道的算术不同（MLX 的 F32 GEMM 在 M5 上把操作数舍入为 TF32），所以片段只是一致，并不逐字节相同。t2v 与 Turbo-4 的对照图在两边
+  主体、运动和构图都相同。
+- 整次运行在 `mlx` 上更久（t2v 142.5 s 对 113.1 s，Turbo-4 100.5 s 对 55.0 s）。多出的时间在步之外（加载、编解码器、插件），未进一步测量。
+- 测试：`MlxFloatProductsTests`（超出半精度范围的行与 Q4_K、Q8_0、F16 权重的乘积），`mlx` 上的合成步用例
+  （`MiniMaxH3DenoiserTests.MlxExecutorStepsMatchTheFrozenLegacySteps`），以及真实检查点的一步（`TheRealCheckpointsStepOnMlxIsFinite`，需
+  `TS_MINIMAX_H3_DIR`）。
+
 最新记录为 **2026-10-15**：本地 Apple M5 Pro、48 GiB 统一内存，远端 NVIDIA A40、
 46,068 MiB 显存，使用未修改的上游 ggml
 `3612c0af93f2cfc8f048295300a61187723b12ae`。
