@@ -13,6 +13,7 @@
 #include "ggml_ops_matmul_precision.h"
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
+#include "tsg_metal_dit_segments.h"
 #endif
 
 #include <atomic>
@@ -268,6 +269,17 @@ H3FusedParams h3_fused_params(const ggml_tensor* node)
     return p;
 }
 
+bool h3_has_segment_nodes(ggml_cgraph* graph)
+{
+    const int n = ggml_graph_n_nodes(graph);
+    for (int i = 0; i < n; i++)
+    {
+        const ggml_tensor* node = ggml_graph_node(graph, i);
+        if (node->op == GGML_OP_CUSTOM && h3_segment_kind(h3_fused_params(node).kind)) return true;
+    }
+    return false;
+}
+
 ggml_tensor* h3_fused_node(ggml_context* ctx, std::int64_t ne0, std::int64_t ne1,
                            const std::vector<ggml_tensor*>& srcs, const H3FusedParams& p)
 {
@@ -277,7 +289,8 @@ ggml_tensor* h3_fused_node(ggml_context* ctx, std::int64_t ne0, std::int64_t ne1
     ggml_tensor* node = ggml_custom_4d(ctx, GGML_TYPE_F32, ne0, ne1, 1, 1, args, n, h3_fused_unreachable, 1, nullptr);
     std::memcpy(reinterpret_cast<char*>(node->op_params) + kH3FusedParamsOffset, &p, sizeof(p));
     // The node profiler splits GGML_OP_CUSTOM by name: the stage and, for a GEMM, its width.
-    static const char* const names[] = { "", "attention", "modulate", "residual", "gemm", "f16gemm", "scaled-residual", "lora-gemm" };
+    static const char* const names[] = { "", "attention", "modulate", "residual", "gemm", "f16gemm", "scaled-residual", "lora-gemm",
+                                         "seg-modulate", "seg-residual" };
     if (p.kind == H3_FUSED_LORA_GEMM || p.kind == H3_FUSED_F16_GEMM || p.kind == H3_FUSED_LORA_KCAT)
         ggml_format_name(node, "%s %lldx%lld%s",
                          p.kind == H3_FUSED_F16_GEMM && srcs[0]->type == GGML_TYPE_BF16 ? "bf16gemm" : names[p.kind],
@@ -313,6 +326,11 @@ extern "C" bool tsg_h3_gated_residual(const float* base, int64_t b_rs, const flo
                                       const int32_t* segs, int nseg, int hidden, int64_t rows, float* out,
                                       const uint32_t* mmRow, const uint32_t* mmTok);
 extern "C" bool tsg_h3_fused_sync(void);
+extern "C" bool tsg_h3_seg_modulate(const float* n, int64_t n_rs, const float* mods, int64_t m_rs, int shiftIdx, int scaleIdx,
+                                    const int32_t* segs, int nseg, int hidden, int64_t rows, float* out, int64_t o_rs);
+extern "C" bool tsg_h3_seg_residual(const float* base, int64_t b_rs, const float* u, int64_t u_rs, const float* mods,
+                                    int64_t m_rs, int gateIdx, const int32_t* segs, int nseg, int hidden, int64_t rows,
+                                    float* out, int64_t o_rs);
 extern "C" bool tsg_h3_scaled_residual(const float* base, int64_t b_rs, const float* mm, int64_t mm_rs, const float* bias,
                                        const float* scale, int hidden, int64_t rows, float* out,
                                        const uint32_t* mmRow, const uint32_t* mmTok);
@@ -562,6 +580,26 @@ bool h3_fused_run(ggml_tensor* node, const std::unordered_set<const ggml_tensor*
         if (sums.pending) tsg_cuda_int8_consumed(mm->data);
         return ok;
     }
+    case H3_FUSED_SEG_MODULATE:
+    case H3_FUSED_SEG_RESIDUAL:
+    {
+        // ggml's own nodes made n (or the update u): F32 already. The table's neighbours of one column merged.
+        std::int32_t merged[4 * kH3SegmentNodeMax];
+        if (p.nseg < 1 || p.nseg > kH3SegmentNodeMax) return false;
+        const int nseg = h3_merge_segments(segs, p.nseg, merged);
+        const ggml_tensor* a = node->src[0];
+        const ggml_tensor* mods = node->src[1];
+        if (p.kind == H3_FUSED_SEG_MODULATE)
+            ok = tsg_h3_seg_modulate(f(a), h3_rows(a), f(mods), h3_rows(mods), p.a, p.b, merged, nseg,
+                                     static_cast<int>(node->ne[0]), node->ne[1], static_cast<float*>(node->data), h3_rows(node));
+        else
+        {
+            const ggml_tensor* u = node->src[2];
+            ok = tsg_h3_seg_residual(f(a), h3_rows(a), f(u), h3_rows(u), f(mods), h3_rows(mods), p.a, merged, nseg,
+                                     static_cast<int>(node->ne[0]), node->ne[1], static_cast<float*>(node->data), h3_rows(node));
+        }
+        break;
+    }
     default:
         return false;
     }
@@ -584,7 +622,8 @@ struct H3Offload
     std::unordered_set<const ggml_tensor*> deferrable;     // h3_deferrable of the graph
     DitWideRoutes routes;              // the program family's wide routes (min_rows 0: MiniMax-H3's)
     bool metal_int8 = false;           // --diffusion-products int8 on ggml_metal (tsg_metal_w8a8.h)
-    bool metal_wait = false;           // each of those products waited for (the node profile times them)
+    bool metal_segments = false;       // the graph's SEG nodes on ggml_metal (tsg_metal_dit_segments.h)
+    bool metal_wait = false;           // each of those products and nodes waited for (the node profile times them)
 };
 
 // ---------------------------------------------------------------------------
@@ -677,6 +716,7 @@ bool h3_offload_wants(const ggml_tensor* node, void* ctx)
     if (o->metal_int8 && tsg::metal_wide_int8_wants(node, o->routes.min_rows)) return true;
     // A LoRA'd product the graph built for the int8 route (try_lower_lora_linear): only the route runs it.
     if (o->metal_int8 && h3_fused_params(node).kind == H3_FUSED_LORA_KCAT) return true;
+    if (o->metal_segments && h3_segment_kind(h3_fused_params(node).kind)) return true;
 #endif
 #if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)
     if (o->attention && sdpa_wants(node, o->routes.strided_attention)) return true;
@@ -702,6 +742,8 @@ bool h3_offload_run(ggml_tensor* node, void* ctx)
             const H3FusedParams p = h3_fused_params(node);
             if (p.kind == H3_FUSED_LORA_KCAT) return tsg::metal_wide_int8_lora_run(o->backend, node, p.a, p.b, o->metal_wait);
         }
+        if (o->metal_segments && node->op == GGML_OP_CUSTOM && h3_segment_kind(h3_fused_params(node).kind))
+            return tsg::metal_dit_segments_run(o->backend, node, o->metal_wait);
     }
 #endif
 #if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)
@@ -759,19 +801,27 @@ ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, cons
     // --diffusion-products int8 on ggml_metal: the wide products on the int8 tensor-API GEMM, queued on ggml-metal's own
     // queue between the graph's stretches (no host wait between them).
     which.metal_int8 = wide_token_products && tsg::metal_wide_int8_enabled(backend);
+    // The SEG nodes exist only where the graph builder lowered regions to them (it checked the kernels compile here).
+    which.metal_segments = h3_has_segment_nodes(graph);
     which.backend = backend;
     which.metal_wait = graph_node_profile_enabled();
 #endif
     ggml_status status;
-    if (which.attention || which.matmul || which.fused || which.f32 || which.metal_int8)
+    if (which.attention || which.matmul || which.fused || which.f32 || which.metal_int8 || which.metal_segments)
     {
         NodeOffload offload;
         offload.wants = h3_offload_wants;
         offload.run = h3_offload_run;
         offload.ctx = &which;
-        offload.queued = which.metal_int8;
+        offload.queued = which.metal_int8 || which.metal_segments;
         status = graph_compute_offload(backend, graph, tag, offload);
 #if defined(TSG_GGML_USE_METAL)
+        if (which.metal_segments && !tsg::metal_dit_segments_finish() && status == GGML_STATUS_SUCCESS)
+        {
+            std::fprintf(stderr, "[dit-segments] %s: a segment kernel failed on the device\n", tag != nullptr ? tag : "");
+            g_backend_compute_failed.store(true, std::memory_order_release);
+            status = GGML_STATUS_FAILED;
+        }
         if (which.metal_int8)
         {
             // The last product may still run (the stretch after it is queued behind it): wait for it, and fail a run one of

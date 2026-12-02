@@ -32,6 +32,7 @@
 #include "ggml_ops_dit_offload.h"
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
+#include "tsg_metal_dit_segments.h"
 #endif
 #include "ggml_h3_attention.h"
 #include "ggml_h3_upload.h"
@@ -1396,7 +1397,6 @@ namespace
         return true;
     }
 
-#if defined(TSG_GGML_USE_CUDA)
     // F32 rows a fused DiT kernel reads in place: 2-D, elements contiguous, rows a whole number of floats apart.
     bool dit_rows(const ggml_tensor* t)
     {
@@ -1410,15 +1410,16 @@ namespace
     }
 
     // The host rows of a served region's segment table: the leaf (an input, or a weight with host bytes) holding I32 [3, n]
-    // with n within what the kernels take. Null where the table cannot be read on the host.
-    HostSegments* host_segment_table(TsgGraph* g, ggml_tensor* table, std::int64_t rows, std::int64_t columns, std::int64_t max_offset)
+    // with n within what the kernels take (max_segments). Null where the table cannot be read on the host.
+    HostSegments* host_segment_table(TsgGraph* g, ggml_tensor* table, std::int64_t rows, std::int64_t columns, std::int64_t max_offset,
+                                     std::int64_t max_segments)
     {
         Leaf* leaf = leaf_of(g, table);
         if (leaf == nullptr || leaf->role == LEAF_STATE || table->type != GGML_TYPE_I32 || table->ne[0] != 3 || table->ne[2] != 1
             || table->ne[3] != 1)
             return nullptr;
         const std::int64_t n = table->ne[1];
-        if (n < 1 || n > tsg_h3_fused_max_segments() || max_offset < 0) return nullptr;
+        if (n < 1 || n > max_segments || max_offset < 0) return nullptr;
         // Every block's regions read the step's one table: one set of host rows a (table, sequence, matrix) they share.
         for (const auto& known : g->host_segments)
             if (known->leaf == table && known->rows == rows && known->columns == columns && known->max_offset == max_offset)
@@ -1438,6 +1439,7 @@ namespace
         return g->host_segments.back().get();
     }
 
+#if defined(TSG_GGML_USE_CUDA)
     // GraphFusion's diffusion-transformer kinds served inside the graph on ggml_cuda, in a program marked WideTokenProducts:
     // the region becomes the DiT offload's GGML_OP_CUSTOM node(s) (tsg::h3_fused_node, the nodes MiniMax-H3's native DiT
     // builds), made from the region's inputs now, in the graph allocator's memory; its ops are numbered and not built, and
@@ -1834,7 +1836,7 @@ namespace
             ggml_tensor *x = in[0], *w = in[1], *mods = in[2];
             const std::int64_t hidden = x->ne[0], rows = x->ne[1];
             if (!dit_rows(x) || !dit_rows(mods) || mods->ne[0] != hidden || !dit_vector(w, hidden) || ip[0] < 0 || ip[1] < 0) return false;
-            HostSegments* segs = host_segment_table(g, in[3], rows, mods->ne[1], std::max(ip[0], ip[1]));
+            HostSegments* segs = host_segment_table(g, in[3], rows, mods->ne[1], std::max(ip[0], ip[1]), tsg_h3_fused_max_segments());
             if (segs == nullptr)
             {
                 g->modulations_unserved = true;
@@ -1867,7 +1869,7 @@ namespace
             if ((bias != nullptr && !dit_vector(bias, hidden))
                 || (delta != nullptr && (!dit_rows(delta) || delta->ne[0] != hidden || delta->ne[1] != rows)))
                 return false;
-            HostSegments* segs = host_segment_table(g, table, rows, mods->ne[1], ip[0]);
+            HostSegments* segs = host_segment_table(g, table, rows, mods->ne[1], ip[0], tsg_h3_fused_max_segments());
             if (segs == nullptr)
             {
                 g->modulations_unserved = true;
@@ -2284,6 +2286,93 @@ namespace
         (void)g; (void)kind; (void)s; (void)ns; (void)ip; (void)nip; (void)results;
         return false;
 #endif
+    }
+
+    // GraphFusion.AdaLnModulate (its RMSNorm form) and GatedResidual of a WideTokenProducts program, lowered to the DiT
+    // offload's segment nodes (tsg::H3_FUSED_SEG_MODULATE / H3_FUSED_SEG_RESIDUAL) where nothing serves them: always on
+    // ggml_metal, which has no fused stages, and on ggml_cuda where try_serve_in_graph declined (a segment table longer than
+    // its kernels take: an edit's packed [text | references | target], whose text alternates with each picture's block).
+    // The region's ops modulate each segment as a view, a MUL and two ADDs (one MUL and one ADD for a residual) and join the
+    // segments with CONCATs, each of which copies all the rows before it again: in the A40's 3-picture sticker edit
+    // 1.6 s of a 7.3 s step. Here the norm stays ggml's own nodes, RMS_NORM and the MUL by its weight (and a residual's bias
+    // and delta its ADDs) exactly as the ops build them, and one node does each row's segment arithmetic in the ops' order,
+    // each multiply and each add rounded on its own: (n + n * scale) + shift, base + update * gate. The values are the
+    // ops' bit for bit. False (the ops are built) for the layer-norm form, a table the host cannot read or of more than
+    // kH3SegmentNodeMax segments, operands that are not F32 rows, a graph off those backends, or TS_DIT_SEGMENT_NODES=0.
+    bool try_lower_dit_segments(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
+                                std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_ADALN_MODULATE && kind != FUSED_GATED_RESIDUAL) return false;
+        if (!g->wide_token_products) return false;
+        static const bool off = [] {
+            const char* e = std::getenv("TS_DIT_SEGMENT_NODES");
+            return e != nullptr && e[0] == '0';
+        }();
+        if (off) return false;
+        bool backend = false;
+#if defined(TSG_GGML_USE_METAL)
+        if (g_backend_type == BACKEND_TYPE_METAL) backend = tsg::metal_dit_segments_available(graph_backend(g));
+#endif
+#if defined(TSG_GGML_USE_CUDA)
+        // The offload runs the nodes only with the fused stages on.
+        if (g_backend_type == BACKEND_TYPE_CUDA) backend = tsg::h3_fused_enabled();
+#endif
+        if (!backend) return false;
+        std::vector<ggml_tensor*> in(static_cast<std::size_t>(ns));
+        for (int i = 0; i < ns; i++) in[static_cast<std::size_t>(i)] = node_at(g, s[i]);
+        ggml_context* ctx = g->ctx;
+        tsg::H3FusedParams p{};
+        if (kind == FUSED_ADALN_MODULATE)
+        {
+            // x, the norm weight, mods, the segment table; ip shift, scale; fp eps. The layer-norm form (ip[2] = 1, no
+            // weight) keeps its ops.
+            if (ns != 4 || nip < 2 || (nip > 2 && ip[2] != 0) || nfp < 1) return false;
+            ggml_tensor *x = in[0], *w = in[1], *mods = in[2];
+            const std::int64_t hidden = x->ne[0], rows = x->ne[1];
+            if (x->type != GGML_TYPE_F32 || x->ne[2] != 1 || x->ne[3] != 1 || !dit_rows(mods) || mods->ne[0] != hidden
+                || ip[0] < 0 || ip[1] < 0 || rows < 1 || hidden > INT32_MAX || rows > INT32_MAX)
+                return false;
+            HostSegments* segs = host_segment_table(g, in[3], rows, mods->ne[1], std::max(ip[0], ip[1]), tsg::kH3SegmentNodeMax);
+            if (segs == nullptr) return false;
+            // The region's first ops, as build_op makes them (OP_RMS_NORM, OP_MUL).
+            ggml_tensor* n = ggml_mul(ctx, ggml_rms_norm(ctx, x, fp[0]), w);
+            if (!dit_rows(n) || n->ne[0] != hidden || n->ne[1] != rows) return false;
+            p.kind = tsg::H3_FUSED_SEG_MODULATE;
+            p.a = static_cast<std::int32_t>(ip[0]);
+            p.b = static_cast<std::int32_t>(ip[1]);
+            p.segments = segs->segs.data();
+            p.nseg = static_cast<std::int32_t>(segs->segs.size() / 4);
+            results = { tsg::h3_fused_node(ctx, hidden, rows, { n, mods }, p) };
+        }
+        else
+        {
+            // base, mm, [bias], [delta], mods, the segment table; ip gate, bias, delta.
+            const bool hasBias = nip > 1 && ip[1] != 0, hasDelta = nip > 2 && ip[2] != 0;
+            if (nip < 1 || ns != 4 + (hasBias ? 1 : 0) + (hasDelta ? 1 : 0) || ip[0] < 0) return false;
+            int at = 0;
+            ggml_tensor* base = in[static_cast<std::size_t>(at++)];
+            ggml_tensor* update = in[static_cast<std::size_t>(at++)];
+            ggml_tensor* bias = hasBias ? in[static_cast<std::size_t>(at++)] : nullptr;
+            ggml_tensor* delta = hasDelta ? in[static_cast<std::size_t>(at++)] : nullptr;
+            ggml_tensor* mods = in[static_cast<std::size_t>(at++)];
+            ggml_tensor* table = in[static_cast<std::size_t>(at++)];
+            const std::int64_t hidden = base->ne[0], rows = base->ne[1];
+            if (!dit_rows(base) || !dit_rows(mods) || mods->ne[0] != hidden || rows < 1 || hidden > INT32_MAX || rows > INT32_MAX)
+                return false;
+            HostSegments* segs = host_segment_table(g, table, rows, mods->ne[1], ip[0], tsg::kH3SegmentNodeMax);
+            if (segs == nullptr) return false;
+            // The update as the region's ops make it: mm (+ bias), then delta + that.
+            if (bias != nullptr) update = ggml_add(ctx, update, bias);
+            if (delta != nullptr) update = ggml_add(ctx, delta, update);
+            if (!dit_rows(update) || update->ne[0] != hidden || update->ne[1] != rows) return false;
+            p.kind = tsg::H3_FUSED_SEG_RESIDUAL;
+            p.a = static_cast<std::int32_t>(ip[0]);
+            p.segments = segs->segs.data();
+            p.nseg = static_cast<std::int32_t>(segs->segs.size() / 4);
+            results = { tsg::h3_fused_node(ctx, hidden, rows, { base, mods, update }, p) };
+        }
+        g->dit_regions++;
+        return true;
     }
 
     // Whether this graph's backend runs region `kind` over these operands as one device operation; if so, records
@@ -3557,7 +3646,8 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         }
 #endif
         std::vector<ggml_tensor*> lowered;
-        if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered))
+        if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
+            || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered))
         {
             DeviceRegion r;
             r.kind = kind;
