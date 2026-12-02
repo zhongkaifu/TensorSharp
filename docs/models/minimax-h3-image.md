@@ -491,7 +491,8 @@ selection and words). In TensorAgent:
   `diffusion-products`; the CLI and the server) chooses the wide products' arithmetic on
   `ggml_cuda` and `ggml_metal`: `bf16`, the default, runs them as stored (BF16 and Q4_K on
   cuBLAS BF16, other quantizations on ggml's kernels); `int8` puts the DiT's on int8 tensor
-  cores, or on Metal on the GPU's tensor API ([int8 on the M5 Pro](#int8-products-on-the-m5-pro));
+  cores ([int8 on the A40](#int8-products-on-the-a40)), or on Metal on the GPU's tensor API
+  ([int8 on the M5 Pro](#int8-products-on-the-m5-pro));
   `int8-all` adds the VAE decoder's F16 projections (`ggml_cuda` only; on Metal the VAE runs
   as stored and the host says so). Both backends compute the same thing: each weight row and
   each token rounded to int8 against its own peak, exact int32 sums, one F32 result per
@@ -910,11 +911,11 @@ over at least 1,024 tokens, in every block and the token refiner (each block's q
 the CUDA route's, bit for bit on the shared definition (`MetalWideInt8Tests`): each weight row and each token's
 activations rounded to int8 against its own peak, exact int32 sums, `float(sum) * (row peak * (token peak / 127^2))`.
 The products are encoded on ggml-metal's own command queue between the graph's stretches, into the nodes' own buffers.
-The q8_1 overflow guard around those products goes (a token's own scale makes it exact), the LoRA plug-ins' updates run
-beside the int8 product as they do on CUDA, and every other op is unchanged. The default (`bf16`) is unchanged: the same
-PNG, byte for byte, in every case below. Unlike CUDA's route for this model (Q4_K and BF16 only; its Q6_K and Q8_0
-products stay on MMQ, which already rounds activations to 8-bit blocks), Metal takes Q6_K and Q8_0 too: ggml-metal
-multiplies them in F16.
+The q8_1 overflow guard around those products goes (a token's own scale makes it exact), a LoRA plug-in's update stays
+unmerged inside the int8 product's kernel as it does on CUDA (below), and every other op is unchanged. The default
+(`bf16`) is unchanged: the same PNG, byte for byte, in every case below. CUDA's route takes Q4_K, Q6_K and BF16 weights
+(its Q8_0 products stay on MMQ, which already rounds activations to 8-bit blocks); Metal takes Q5_K and Q8_0 too:
+ggml-metal multiplies them in F16.
 
 The product, at the DiT's shapes (K x N 5376 x 21504, 7168 x 5376, 5376 x 28672, 14336 x 5376) and 4,160 or 7,820 tokens:
 
@@ -942,6 +943,24 @@ request; peak is the system's wired memory:
 | pDMD edit, 3 references at 1024x1024, seed 1 | 4,144 | 29.13 s | 19.16 s (-34%) | 82.4 s | 63.3 s (-23%) | 38 / 37 GB |
 | the same, seed 2 | 4,144 | 29.15 s | 19.14 s (-34%) | 82.4 s | 63.2 s (-23%) | 38 / 37 GB |
 
+The pDMD rows above were measured with the update beside the int8 product (its expand written as an [N, rows] F32
+delta and added, the slots concatenated). It now runs as CUDA's does, in the product's own kernel: the factors and the
+activations as BF16 (the activations narrowed by the pass that rounds them to int8), the shrink `down x` rounded to BF16
+from F32 sums, and `sum_r s[t, r] up[n, r]` accumulated in F32 on the tensor unit onto the scaled int8 product, read back
+from the product's own tile; the update never meets the weight's int8 rounding. The same M5 Pro, fresh processes,
+`TS_METAL_INT8_LORA=beside` (the earlier way, for comparison) and the kernel alternating:
+
+| M5 Pro, pDMD | Step, beside | Step, in the kernel | Picture, beside | Picture, in the kernel |
+|---|---:|---:|---:|---:|
+| sticker edit (3 references, masked crop) | 32.49 / 32.52 s | 29.84 / 29.82 s (-8%) | 103.9 / 106.9 s | 101.5 / 101.3 s |
+| 3 references at 1024x1024, seed 1 | 19.47 / 19.47 s | 17.68 / 17.69 s (-9%) | 63.1 / 65.7 s | 62.1 / 62.1 s |
+
+The default's PNGs are the same bytes as before (`cfd865b2`, `83003531`), `beside` reproduces the earlier int8 PNGs byte
+for byte (`e370859b`, `b0d1baba`), and both int8 ways are deterministic. With the update in the kernel the
+three-reference picture is 26.4 dB from the default (22.0 dB beside), the sticker edit's selection 23.7 dB (23.5 dB).
+`GraphDitInt8LoraTests` holds both backends to the same algorithm: with zero up factors the product is the plain int8
+product bit for bit, with real ones it differs from it by the BF16 update.
+
 The first step takes about 0.6 s more (the rows are made) and the decode up to 0.5 s more (the page cache makes room
 for the rows); text, vision and VAE encode are the default's. With Q8_0 11.0 GB of the rows fit beside its 22 GB DiT;
 the rest are made for each product. The rows raise the wired peak to 36-38 GB, under the plan's 37.7 GB working-set
@@ -949,26 +968,90 @@ budget plus the system's own (the runs' guard stops a process at 44 GB; this Mac
 the final memory margin, on the Mac while other applications ran (every time 10-16% longer), gave the same ratios:
 -41% a step for Q8_0, -31% for the sticker edit, -34% for both seeds of the three-reference edit.
 
-int8 changes the picture as much as CUDA's int8 route does (20.9-25.7 dB from its own default on the A40); for the
+int8 changes the picture as much as CUDA's int8 route does (19.2-32.6 dB from its own default on the A40); for the
 three-reference edits that is about as much as Metal's and CUDA's defaults differ from each other:
 
 | PSNR | Metal int8 against Metal default | CUDA default against Metal default | CUDA int8 against CUDA default (A40) |
 |---|---:|---:|---:|
-| text to image | 21.1 dB | 27.1 dB | 20.9 dB |
+| text to image | 21.1 dB | 27.1 dB | 19.2 dB |
 | text to image, Q8_0 | 19.3 dB (Q4_K_M's default is 16.0 dB from Q8_0's) | | |
-| sticker edit (inside the selection) | 23.5 dB | 36.3 dB | 25.5 dB |
-| 3 references, seed 1 / seed 2 | 22.0 / 20.2 dB | 21.4 / 20.1 dB | 25.7 / 20.1 dB |
+| sticker edit (inside the selection) | 23.7 dB | 36.3 dB | 29.6 dB |
+| 3 references, seed 1 / seed 2 | 26.4 / 20.2 dB | 21.4 / 20.1 dB | 21.4 dB / not rerun |
 
-Every int8 picture keeps the composition, faces and objects; details move (in the lantern picture a hanging banner of
-pseudo-characters became a small plaque; the gift's box is taller), with no artifacts. On CUDA the same option made the
-pDMD edits slower (its BF16 route folds the LoRA update into the GEMM, its int8 route runs it beside): on the A40 the
-sticker edit took 9.51 s a step against 8.60 s, the three-reference edits 6.81 s against 6.05-6.62 s.
+(Seed 2's Metal figure is the update-beside run's; CUDA's int8 column is the route of [int8 on the A40](#int8-products-on-the-a40),
+which also takes the Q6_K products.) Every int8 picture keeps the composition, faces and objects; details move (in the
+lantern picture a hanging banner of pseudo-characters became a small plaque; the gift's box is taller), with no artifacts.
 
 The route serves the other diffusion programs that mark their products wide on `ggml_metal` too. Qwen-Image 2.1 Turbo
 (Q5_K_S, 1024x1024, 8 steps) went from 8.95 to 7.06 s a step (77.0 to 61.1 s a picture; 9 against 15 GB wired), its picture
 24.8 dB from the default; MiniMax-H3 video's DiT takes it as well and has not been run with it. Their residency plans do
 not count the rows: the route keeps them while 8 GB of the working set stays free (as CUDA's route keeps its own), until
 the model is released.
+
+### int8 products on the A40
+
+`--diffusion-products int8` on `ggml_cuda` (sm_80 or newer) runs the DiT's wide products of Q4_K, Q6_K and BF16 weights
+on int8 tensor cores in one TensorSharp kernel (`tsg_cuda_int8_mma.cuh`): 128 tokens by 256 weight rows a CTA, eight warps
+of 64 x 64 on `mma.sync` m16n8k32, three `cp.async` stages of 64-byte k tiles, and the two scales applied as the int32 sums
+leave the registers, so the F32 product is written once. The arithmetic is the definition Metal's route is held to, bit for
+bit (`CudaWideInt8Tests`: Q4_K, Q6_K and BF16 weights, partial tiles of tokens and of rows). Around the products:
+
+- **Q6_K.** A Q4_K_M DiT keeps half its qkv and fc2 weights at six bits. They took ggml's q8_1-guarded MMQ (0.47 s of a
+  1.84 s text-to-image step profiled node by node, plus 0.07 s of guard passes); now they take the route like Q4_K, without
+  the guard.
+- **Weight rows.** A weight's int8 rows are kept from one step to the next while 8 GB of the device stays free (as for the
+  merged rows before); past that they are made for each product, from the weight's blocks.
+- **SwiGLU.** A projection-only MLP (no LoRA on it) runs fc1 on the route and fc2 rounding SwiGLU(fc1's [gate | value]) to
+  int8 as it reads it, so the GLU node and its F32 result leave the graph (`h3_int8_swiglu_ffn_takes`).
+- **LoRA.** A LoRA'd projection is one node (`H3_FUSED_LORA_KCAT`, as on the BF16 route) whose update stays unmerged inside
+  the int8 kernel: the pass that rounds the activations to int8 also narrows them to BF16, the shrink `down x` runs on
+  cuBLAS BF16 (F32 sums, BF16 result), and after the int8 k loop the kernel accumulates `sum_r s[t, r] up[n, r]` in F32 on
+  BF16 tensor cores (m16n8k16) onto the scaled product. A CTA's rows lie in one part's slot (a stacked qkv's q, k or v), so
+  it multiplies that part's rank only. Before, the update ran beside the int8 product as the graph's own ops (its expand
+  written as an F32 [N, rows] delta, concatenated over the slots and added: 1.2 s of ADD and 1.0 s of CONCAT a sticker-edit
+  step against 0.5 and 0.7 s on the BF16 route). Metal's route does the same (above).
+
+`TS_H3_INT8_GEMM=lt` puts the products back on cuBLASLt's int8 GEMM with the scale pass and the update beside (the route
+as it was, for comparison). The default (`bf16`) is unchanged: the same PNG, byte for byte, as before in every case below.
+
+The products alone, at the DiT's shapes (K x N), measured with `eng/validation/CudaW8a8/run.sh` (the median of 15 runs;
+TOPS count the int8 product's own operations):
+
+| A40, ms (TOPS) at 7,354 / 16,540 tokens | cuBLAS BF16 | cuBLASLt int8, sums only | cuBLASLt int8 + scale pass (earlier route) | fused kernel | fused, with a rank-128 update |
+|---|---:|---:|---:|---:|---:|
+| qkv 5376 x 21504 | 14.7 / 33.3 (115) | 8.3 / 18.8 (205) | 10.3 / 23.3 (166) | 8.0 / 18.1 (212) | 8.4 / 19.0 (202) |
+| out 7168 x 5376 | 4.7 / 10.7 (120) | 2.6 / 6.0 (215) | 3.2 / 7.1 (177) | 2.4 / 5.8 (225) | 2.5 / 6.0 (218) |
+| fc1 5376 x 28672 | 20.0 / 45.0 (113) | 11.2 / 25.7 (200) | 13.9 / 31.5 (163) | 10.8 / 24.2 (211) | 11.3 / 25.3 (202) |
+| fc2 14336 x 5376 | 9.5 / 20.8 (121) | 5.1 / 11.4 (222) | 5.7 / 12.6 (202) | 5.1 / 11.6 (222) | 5.2 / 11.8 (216) |
+
+The fused kernel is 1.08-1.32x the earlier route's product and 1.80-1.96x the BF16 GEMM over 4,123 to 16,540 tokens. The
+A40 caps its power under these products: the SM clock fell to 1.29-1.59 GHz (reason: the power cap), so 210-235 TOPS is
+close to what the int8 tensor cores give at that clock (about 240 TOPS at 1.4 GHz, 299 at the 1.74 GHz boost). A 256 x 128
+CTA, four stages, 128 x 128 and other CTA orders measured the same or slower.
+
+One process a picture, `ggml_cuda`, Q4_K_M, the default and int8 in alternating processes (base, int8, int8, base), then the
+earlier route (the previous build's int8); a step is the median of the later steps, the picture the whole request; peak is
+the GPU's (nvidia-smi):
+
+| A40 (load 6-15; edit1's runs 13-43) | Tokens (conditioning + image) | Step: default / int8 / earlier int8 | Picture: default / int8 / earlier int8 | Peak: default / int8 |
+|---|---:|---:|---:|---:|
+| text to image, 2048x2048, 6 steps | 27 + 4,096 | 2.20 s / **1.31 s** (-41%) / 1.86 s | 20.7 s / **15.4 s** (-26%) / 18.3 s | 29.9 / 36.4 GiB |
+| watercolor edit, 1 reference, 2048x2048, 6 steps | 1,059 + 4,096 | 3.84 s / **2.34 s** (-39%) / 3.24 s | 34.8 s / **25.5 s** (-27%) / 30.8 s | 32.9 / 36.4-37.2 GiB |
+| pDMD sticker edit (3 references, masked crop) | 3,259 + 4,095 | 6.98 s / **5.32 s** (-24%) / 7.98 s | 34.0 s / **30.1 s** (-11%) / 35.8 s | 36.2 / 36.6 GiB |
+| pDMD, 3 references at 1024x1024, seed 1 | 3,120 + 1,024 | 4.76 s / **3.58-3.81 s** (-22%) / 5.37 s | 24.8 s / **22.5-24.0 s** (-7%) / 25.9 s | 35.5 / 36.6-37.6 GiB |
+
+Each int8 PNG is the same in both of its processes (`879597a8`, `7d55bc35`, `6e5bf4f4`, `8af41b0b`); the default's are those
+of the previous build. The kept rows raise the peak by up to 7 GB; they leave 8 GB free and go with the denoise's scratch.
+A step of the sticker edit, profiled node by node: the products 2.3 s (3.9 s on BF16), the attention 1.7 s, and 1.5 s of
+CONCAT, ADD and MUL: this edit's modulations and gated residuals run as the graph's own ops (the fused stages took none of
+them here, on either route; the next lever for edits, and not int8's). A text-to-image step, whose modulations are fused,
+profiles at 1.30 s: 0.88 s of products (1.64 s on BF16 and 1.30 s on the earlier int8 route, each with another 0.13 s of
+guards and GLU), 0.31 s of attention and 0.10 s of fused stages.
+
+PSNR against the default on the same GPU: 19.2 dB for the lantern, 32.6 dB for the watercolor edit, 29.6 dB inside the
+sticker edit's selection and 21.4 dB for the three references (the earlier route: 20.9, 28.1, 25.5 and 25.7 dB). Every
+picture keeps the composition, the faces and the objects, with no artifacts; details move as before (the lantern's banner
+became a small plaque, the cat's face is a little softer).
 
 ### H100
 
