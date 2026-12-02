@@ -463,12 +463,16 @@ selection and words). In TensorAgent:
   k to k+1 predicts with head 0 plus head k (head 0 alone for the first step). The
   combined head is built once per interval and passed to the step as an input, so the
   six steps share one compiled step.
-- **DiT.** One graph program a step: the token refiner, the 50 blocks and the final
-  layer, with no audio stream. On `ggml_cuda` the modulations, gated residuals,
-  attention (cuDNN) and the BF16 SwiGLU-in-GEMM run as fused stages and the wide
-  products on cuBLAS (or int8); elsewhere the same program runs ggml's own kernels.
-  The program is the graph MiniMax-H3's retired native DiT built, node for node, so the
-  velocities are the same bit for bit.
+- **DiT.** One graph program a step: the 50 blocks and the final layer, with no audio
+  stream. The token refiner reads the text alone (no modulation, no RoPE), so on GGML a
+  request refines its text once in a program of its own and the steps take the refined rows
+  as an input. On `ggml_cuda` the modulations, gated residuals, attention (cuDNN) and the
+  BF16 SwiGLU-in-GEMM run as fused stages and the wide products on cuBLAS (or int8); on
+  `ggml_metal`, and on `ggml_cuda` for an edit's packed sequence of more than eight segments,
+  each modulation and gated residual is one kernel a row over ggml's norm; elsewhere the same
+  program runs ggml's own kernels. The program is the graph MiniMax-H3's retired native DiT
+  built, node for node, and those kernels round as its ops do, so the velocities are the same
+  bit for bit ([Edits' modulations](#edits-modulations-and-the-token-refiner)).
 - **VAE.** The image decoder (24 blocks of 1024, 16 heads, RoPE over (h, w) on half of
   each head, 16x16 RGB patches) on 256-pixel tiles overlapping by at least 64 pixels,
   blended into the canvas exactly as ComfyUI's `MiniMaxH3ImageVAE` does. A row of tiles
@@ -902,6 +906,47 @@ masked selection, the kept pixels being the source's in both):
 On the M5 Pro the first row that differs is the first the classes exclude, as the rule says. On the A40 the reworded
 edit kept the gift, its colors, the glow and the hands, and moved the bow's folds and the box's angle a little (26.7 dB,
 where the M5 Pro's and the A40's defaults are 20.0 dB apart in the same selection). The field stays opt-in.
+
+### Edits' modulations and the token refiner
+
+An edit's packed sequence modulates each of its segments with its own AdaLN rows: the text runs between the pictures'
+vision blocks, the references at t = 0.999 and the target at the step's t, 11 segments in a three-picture edit. Each
+block's two modulations and two gated residuals were a view, a MUL and two ADDs a segment and a CONCAT that copied every
+row before it again; they now run as one kernel a row that reads its segment's modulation rows and writes the row once
+(on `ggml_metal` for every request, which had no fused stages; on `ggml_cuda` for tables longer than its fused stages'
+eight segments). The norm stays ggml's own nodes and the kernel rounds each multiply and add on its own in the ops'
+order. The token refiner reads the text alone (no modulation, no RoPE), so a request refines its text once and the steps
+take the refined rows as an input. On `ggml_metal` the VAE encoder's convolutions are queued on ggml-metal's command
+queue between the graph's stretches instead of each waiting for the GPU. Every picture below is the same bytes as
+before, the default and `--diffusion-products int8` alike.
+
+One process a picture, Q4_K_M, the HEAD build before these changes (before) and after them in alternating processes
+(before, after, after, before); a step is the median of the later steps, the picture the whole request, each the mean
+of its two processes. M5 Pro `ggml_metal` (load average 1-2); A40 `ggml_cuda` (a shared VM, load average 6-11, 20-46
+during the int8 pairs).
+
+| Request | Rows (references + target) | M5 Pro step | M5 Pro picture | A40 step | A40 picture | PNG sha256 (M5 Pro / A40) |
+|---|---:|---:|---:|---:|---:|---|
+| pDMD sticker edit (3 pictures, masked crop) | 3,259 + 4,095 | 46.28 → 43.91 s (-5.1%) | 131.7 → 124.9 s (-5.1%) | 6.95 → 6.04 s (-13.1%) | 33.2 → 31.9 s (-3.8%) | `cfd865b2` / `3fbe7ea2` |
+| the same, `--diffusion-products int8` | 3,259 + 4,095 | 29.42 → 27.38 s (-6.9%) | 98.4 → 93.6 s (-4.9%) | 5.33 → 4.38 s (-17.8%) | 30.6 → 29.1 s (-4.9%) | `8d0d953a` / `6e5bf4f4` |
+| pDMD, three references, 1024x1024 | 3,120 + 1,024 | 29.14 → 27.13 s (-6.9%) | 82.0 → 76.9 s (-6.2%) | 4.72 → 3.93 s (-16.7%) | 24.4 → 23.0 s (-5.7%) | `83003531` / `50b60257` |
+| one reference, 2048x2048, six steps | 1,059 + 4,096 | 23.35 → 22.48 s (-3.7%) | 152.8 → 147.0 s (-3.8%) | 3.82 → 3.80 s | 34.4 → 34.5 s | `a2338b55` / `7418cb91` |
+| text to image, 2048x2048, six steps | 4,096 | 13.46 → 13.06 s (-3.0%) | 84.4 → 82.1 s (-2.7%) | 2.21 → 2.21 s | 20.8 → 21.2 s | `0e61e753` / `0a65a6b6` |
+
+On the A40 a one-reference edit and text to image have at most eight segments, which the fused stages already took, so
+they are unchanged. In the sticker edit's A40 step the modulations' and residuals' nodes went from 1.66 s (CONCAT 0.70,
+ADD 0.52, MUL 0.36, RMS_NORM 0.09) to 0.59 s (the segment kernels 0.41, the norm and its weight 0.18); one block's two
+modulations and two residuals at its 5,376 x 10,458 took 24.7 ms as ops and 7.3 ms lowered (51.7 and 15.1 ms on the
+M5 Pro). The M5 Pro's VAE encode went from 18.0 to 15.4 s (201 tiles), 6.8 to 5.8 s and 4.5 to 3.8 s. Most of what remains of
+an encoder tile there (77 ms) is ggml-metal's GroupNorm, about 40 ms a tile in a node profile (one 32-thread simdgroup
+a group), which keeps its kernel. Larger or less overlapping encoder tiles would be faster (on the A40 384-pixel tiles encoded the
+sticker edit's references in 4.25 s instead of 5.03 s, 256-pixel tiles overlapping by 32 in 4.23 s) but change the
+picture (25.5 and 32.1 dB inside the selection; 23.2 dB for the whole three-reference picture at 384), so the tiles
+stay 256 pixels overlapping by at least 64.
+
+`GraphDitSegmentNodeTests` holds the kernels to the ops' bits on both backends, `MiniMaxH3ImageRefinerOnceTests` the
+steps to the every-step refiner's, and `VaeEncoderQueuedConvolutionsAreTheSynchronousOnesBitForBitOnGgmlMetal` the
+queued encoder to the synchronous one.
 
 ### int8 products on the M5 Pro
 
