@@ -765,6 +765,13 @@ namespace TensorSharp.Cli
                     "megapixels), and the result is resized to the source. Cannot be combined with --width/--height. Masked " +
                     "edits keep the source size without it. Default: off (the automatic size).",
                     "--image photo.png --keep-source-size"),
+                new OptionHelp("--reference-floor <pixels>",
+                    "MiniMax-H3-Image edit: the short side below which the --image pictures are scaled up before the text encoder " +
+                    "and the VAE read them (256-1024). A picture smaller than 1024 then keeps its own size down to this floor, " +
+                    "which makes an edit with small reference photos much faster (fewer rows in the text encoder and the " +
+                    "denoiser) at some risk to the result: the model was trained on 1024-pixel references. 512 is the tested " +
+                    "value. Other models refuse it. Default: unset (1024, MiniMax's own).",
+                    "--image room.png --image teapot-448.png --reference-floor 512"),
                 new OptionHelp("--lora <path>",
                     "LoRA plug-in for Qwen-Image-2.1 or MiniMax-H3 (FL2VA): a TensorSharp plug-in config .json from " +
                     "config/lora/ (downloads its weights on first use and brings its strength and sampling recipe), or for " +

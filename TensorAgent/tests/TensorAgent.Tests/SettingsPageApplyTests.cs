@@ -34,6 +34,8 @@ public sealed class SettingsPageApplyTests
         // Read by the Models page when a download is started.
         nameof(AppSettings.AllowCellularDownloads),
         nameof(AppSettings.DownloadOptionalFiles),
+        // Read by every picture turn when it is prepared (AgentAppHost.PrepareImageTurn).
+        nameof(AppSettings.FastImageReferences),
     };
 
     [Fact]

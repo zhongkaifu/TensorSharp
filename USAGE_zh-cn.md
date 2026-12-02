@@ -480,6 +480,7 @@ Linux 仍隐藏常见的 `/run` 端点，但本地 Unix IPC 并非完整隔离�
 | `--mask-preserve-source-alpha` | 编辑选区颜色时精确保留第一张图的 alpha（重新着色但不改变轮廓）。需要 `--mask`。见[透明图片](#透明图片)。 |
 | `--mask-foreground-matte <png>` | 选区内的输出 alpha 取自一张与第一张图同尺寸的不透明灰度 PNG（黑为透明、白为不透明、灰为部分覆盖）。需要 `--mask`；不能与 `--mask-preserve-source-alpha` 同时使用。 |
 | `--keep-source-size` | Qwen-Image-2.1 或 MiniMax-H3-Image 编辑：返回第一张 `--image` 的精确宽高，使对编辑结果的再次编辑保持尺寸不变。采样面积约为该图自身面积（Qwen-Image-2.1：至少 1 百万像素、至多自动面积；MiniMax-H3-Image：至少 2048×2048、至多 2000 万像素），宽高比近似保持（二者都按 32 像素网格取整），结果再缩放回源图尺寸。需要 `--image`；不能与 `--width`/`--height` 同时使用。带掩码的编辑无需此参数即保持源图尺寸。服务端对应的每请求字段为 `keepSourceSize`。见[保持源图尺寸](#保持源图尺寸)。 |
+| `--reference-floor <pixels>` | MiniMax-H3-Image 编辑：参考图（`--image`）在送入文本编码器和 VAE 之前，短边低于该值时才放大（256–1024；不设置时为 MiniMax 自己的 1024）。小于 1024 的图片会保持自身尺寸，最低到该值：文本编码器和去噪器的行数更少，带小参考图的编辑明显更快，但结果可能受影响。测试过的值是 512。其他模型会拒绝该参数。服务端对应的请求字段为 `referenceFloor`。见 [docs/models/minimax-h3-image_zh-cn.md](docs/models/minimax-h3-image_zh-cn.md)。 |
 | `--prompt <text>` | Qwen-Image-2.1 的生成提示词或编辑指令（省略时回退到 `--input` 文件内容）。 |
 | `--output <path>` | Qwen-Image-2.1 输出 PNG 路径（默认：生成为 `generated.png`，编辑为 `edited.png`）。 |
 | `--cfg <F>` | Qwen-Image-2.1 true-CFG 引导尺度（`<= 1` 关闭负向分支）。省略时自动选择：Qwen-Image-2.1 为 1.0（每步只做一次 Transformer 预测），或 `--lora` 插件采样配方中的 CFG；大于 1 的值会增加负向分支。步数与种子复用 `--diffusion-steps` / `--diffusion-seed`。在 MiniMax-H3 上唯一可接受的取值是 `1.0`（也是它的默认值）：该检查点是 CFG 蒸馏的，更高的值会被直接拒绝，而不是照跑然后出劣化结果。`TensorSharp.Server.Host` 根本没有 `--cfg` 参数——但请求体里仍然可以带 `cfg`。 |

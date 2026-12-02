@@ -441,6 +441,29 @@ public sealed class AgentAppHostTests : IDisposable
     }
 
     /// <summary>
+    /// Faster edits is the Settings screen's switch: the page has no control for it, and its save posts the copy it read
+    /// when it loaded, which must not turn the switch back off. With it on, an edit is prepared with the 512-pixel
+    /// reference floor; a picture from words and a clip are not.
+    /// </summary>
+    [Fact]
+    public async Task FasterPictureEditsAreTheSettingsScreensAndReachEveryEdit()
+    {
+        StartServing(Paths);
+        JsonElement loaded = await Get("/api/agent/settings");
+        Assert.False(loaded.GetProperty("fastImageReferences").GetBoolean());
+        Assert.Null(_host!.PrepareImageTurn(editing: true).ReferenceFloor);
+
+        _host.Settings.Update(s => { s.FastImageReferences = true; return s; });
+        Assert.Equal(HttpStatusCode.OK, (await _client!.PostAsJsonAsync("/api/agent/settings",
+            JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(loaded.GetRawText()))).StatusCode);
+        Assert.True(new SettingsStore(Paths.SettingsFile).Load().FastImageReferences);
+
+        Assert.Equal(ImageTurns.FastReferenceFloor, _host.PrepareImageTurn(editing: true).ReferenceFloor);
+        Assert.Null(_host.PrepareImageTurn(editing: false).ReferenceFloor);
+        Assert.Null(_host.PrepareVideoTurn().ReferenceFloor);
+    }
+
+    /// <summary>
     /// Every change in the sheet sends the whole choice back, including what this build cannot
     /// check: a plug-in a newer build sharing the settings chose, and one that is on but whose
     /// files have gone. Neither blocks the change, and the one whose files are gone can be

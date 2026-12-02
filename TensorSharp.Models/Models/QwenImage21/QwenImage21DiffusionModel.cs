@@ -416,6 +416,8 @@ namespace TensorSharp.Models.QwenImage21
             Height = p.Height,
             TargetArea = p.TargetArea,
             KeepSourceSize = p.KeepSourceSize,
+            // Refused by the pipeline: Qwen-Image-2.1's references follow the output's area (QwenImage21Family).
+            ReferenceFloor = p.ReferenceFloor,
             Mask = QwenImageEditMask.Options(p),
             Seed = p.Seed,
             Steps = p.Steps,

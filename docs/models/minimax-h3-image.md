@@ -207,6 +207,41 @@ DiT, (VAE copy / 32)² rows (1,024 for a 1024x1024 copy, 4,096 for 2048x2048). S
 1024x1024 references beside a 2048x2048 target are about 37,000 DiT rows, nine times a
 text-to-image step's; attention grows with the square.
 
+### Reference floor (opt-in)
+
+```bash
+TensorSharp.Cli --config config/minimax-h3-image-q4km.json --lora config/lora/minimax-h3-image-pdmd-2step.json \
+  --image kitchen.png --image teapot-448.png --width 1024 --height 1024 --reference-floor 512 \
+  --prompt "Put the blue teapot from <Picture 2> on the center of the wooden table in <Picture 1>." --output edit.png
+```
+
+MiniMax's pipeline scales every reference up to a 1024-pixel short side (both copies above), so a 384x384 photo costs
+the rows of a 1024x1024 one: about 1,024 text rows and 1,024 DiT rows. `--reference-floor N` (the request field
+`referenceFloor`, 256 to 1024) lowers that floor: a picture whose short side lies between N and 1024 keeps its own
+size (the vision copy rounded to the processor's 32-pixel grid), a smaller one is scaled up to N, and a larger one is
+treated as before. Unset, every copy is diffusers' own, byte for byte. Only MiniMax-H3-Image takes it (`/api/models`
+reports `image.referenceFloor: { "min": 256, "max": 1024 }`); other models refuse it, as does a request without
+pictures. In a cropped masked edit `<Picture 1>` is the crop, so a small crop keeps its size too. The TensorAgent app
+sends 512 with **Faster edits with small photos** on (Settings; off by default).
+
+Measured with Q4_K_M, the same seeds, against the default floor (`ggml_metal` on the M5 Pro, `ggml_cuda` on the A40):
+
+| Edit | Default (1024) | Floor 512 | Own size (256) |
+|---|---:|---:|---:|
+| pDMD, 1024x1024: kitchen 1024x1024 + teapot 448x448, M5 Pro | 64.8 s | 40.1 s | 38.6 s |
+| pDMD, 1024x1024: kitchen + cat 320x320 + teapot 448x448, M5 Pro | 96.7 s | | 41.7 s |
+| pDMD, crop of a 1254x1254 sticker + two 384x384 references, M5 Pro | 163.0 s | | 62.2 s |
+| the same, A40 | 33.1 s | | 19.2 s |
+| six steps, 2048x2048: kitchen + teapot 448, A40 | 39.8 s | | 31.2 s |
+| six steps, 2048x2048: kitchen + man 384x384, A40 | 40.1 s | | 30.7 s |
+
+The time goes where the rows go: in the sticker edit the conditioning fell from 3,259 rows to 533 and a step from 54.4 s
+to 20.9 s. The pictures kept their subjects, objects and light in 7 of 8 runs at the photos' own size (four edits, two
+seeds, the same on both backends). In the eighth (the kitchen and the 448-pixel teapot, seed 2) the model reframed
+the scene as a close-up of the teapot, on both backends; at a floor of 512 that seed kept the kitchen's framing, as did
+seed 1. The model was trained on 1024-pixel references, so a smaller one can change a result in ways the default does
+not; 512 is the tested value, and the floor stays opt-in.
+
 ### Masked edits
 
 ```bash

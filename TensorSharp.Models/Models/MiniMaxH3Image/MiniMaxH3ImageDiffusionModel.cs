@@ -190,6 +190,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
         public bool SupportsImageEdit => true;
         public bool SupportsEditMask => SupportsImageEdit;
         public long MinimumGenerationArea => MiniMaxH3ImageFamily.MinGenerationArea;
+        public (int Min, int Max)? ReferenceFloorRange => SupportsImageEdit ? _family.ReferenceFloorRange : null;
 
         /// <summary>
         /// One edit of up to 16 reference pictures, which the prompt names <c>&lt;Picture 1&gt;</c>, <c>&lt;Picture 2&gt;</c>, ...
@@ -236,6 +237,8 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 throw new ArgumentException("A mask requires a first reference image to edit.");
             if (references.Count == 0 && p.KeepSourceSize)
                 throw new ArgumentException("keepSourceSize needs a reference image.");
+            if (references.Count == 0 && p.ReferenceFloor != null)
+                throw new ArgumentException("A reference floor needs reference images: it sets the size of their copies.");
             Action<int, int, RgbImage> onStep = p.OnStep;
             Action<DiffusionProgress> observer = ProgressObserver;
             var request = new DiffusionRequest
@@ -246,6 +249,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 Height = p.Height,
                 TargetArea = p.TargetArea,
                 KeepSourceSize = p.KeepSourceSize,
+                ReferenceFloor = p.ReferenceFloor,
                 Mask = references.Count == 0 ? null : QwenImageEditMask.Options(p),
                 Seed = p.Seed,
                 Steps = p.Steps,
@@ -287,7 +291,8 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 {
                     var (ow, oh) = result.Recipe.Canvas.Output;
                     Console.WriteLine($"  [h3-image] edit {width}x{height}" + (ow != width || oh != height ? $" -> {ow}x{oh}" : "") +
-                                      $", {references.Count} reference(s), {LastTextTokens} conditioning tokens, {imageTokens} image tokens: " +
+                                      $", {references.Count} reference(s)" + (p.ReferenceFloor is int floor ? $" (reference floor {floor})" : "") +
+                                      $", {LastTextTokens} conditioning tokens, {imageTokens} image tokens: " +
                                       $"text {t.Text:F2}s, vision {t.Vision:F2}s, VAE encode {t.VaeEncode:F2}s " +
                                       $"({LastEncodeTiles} tiles), denoise {t.Denoise:F2}s ({t.Denoise / steps:F2}s/step), " +
                                       $"decode {t.Decode:F2}s ({LastTileCount} tiles), total {t.Total:F2}s");

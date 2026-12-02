@@ -167,6 +167,36 @@ TensorSharp.Cli --config config/minimax-h3-image.json \
 2048x2048 为 4,096 行）。16 张 1024x1024 参考图加 2048x2048 的目标图约为 37,000 行 DiT，是文生图一步的九倍；
 注意力随行数平方增长。
 
+### 参考图下限（可选）
+
+```bash
+TensorSharp.Cli --config config/minimax-h3-image-q4km.json --lora config/lora/minimax-h3-image-pdmd-2step.json \
+  --image kitchen.png --image teapot-448.png --width 1024 --height 1024 --reference-floor 512 \
+  --prompt "Put the blue teapot from <Picture 2> on the center of the wooden table in <Picture 1>." --output edit.png
+```
+
+MiniMax 的流水线会把每张参考图的短边放大到 1024 像素（上述两份副本都是），所以一张 384x384 的照片要付出 1024x1024 的行数：
+约 1,024 行文本和 1,024 行 DiT。`--reference-floor N`（请求字段 `referenceFloor`，256 到 1024）降低这个下限：短边在 N 与 1024
+之间的图片保持自身尺寸（视觉副本按处理器的 32 像素网格取整），更小的放大到 N，更大的照旧。不设置时所有副本与 diffusers 逐字节一致。
+只有 MiniMax-H3-Image 接受它（`/api/models` 给出 `image.referenceFloor: { "min": 256, "max": 1024 }`），其他模型以及没有图片的请求会拒绝。
+裁剪的遮罩编辑中 `<Picture 1>` 就是裁剪区域，因此小裁剪区域同样保持尺寸。TensorAgent 应用在设置中打开 **小照片快速编辑** 后会发送 512（默认关闭）。
+
+实测（Q4_K_M，相同种子，与默认下限对比；M5 Pro 为 `ggml_metal`，A40 为 `ggml_cuda`）：
+
+| 编辑 | 默认（1024） | 下限 512 | 原尺寸（256） |
+|---|---:|---:|---:|
+| pDMD，1024x1024：厨房 1024x1024 + 茶壶 448x448，M5 Pro | 64.8 s | 40.1 s | 38.6 s |
+| pDMD，1024x1024：厨房 + 猫 320x320 + 茶壶 448x448，M5 Pro | 96.7 s | | 41.7 s |
+| pDMD，1254x1254 贴纸的裁剪区域 + 两张 384x384 参考图，M5 Pro | 163.0 s | | 62.2 s |
+| 同上，A40 | 33.1 s | | 19.2 s |
+| 6 步，2048x2048：厨房 + 茶壶 448，A40 | 39.8 s | | 31.2 s |
+| 6 步，2048x2048：厨房 + 老人 384x384，A40 | 40.1 s | | 30.7 s |
+
+时间随行数下降：贴纸编辑的条件行数从 3,259 降到 533，每步从 54.4 s 降到 20.9 s。按照片原尺寸，8 次运行（4 个编辑 × 2 个种子，两种后端结果一致）
+中有 7 次保住了主体、物体和光照；第 8 次（厨房加 448 像素茶壶，种子 2）在两种后端上都把场景重新取景成了茶壶特写；下限为 512 时，
+这个种子和种子 1 都保持了厨房的取景。模型是用 1024 像素的参考图训练的，更小的参考图可能以默认设置不会出现的方式改变结果；
+512 是测试过的值，该下限保持为可选项。
+
 ### 遮罩编辑
 
 ```bash

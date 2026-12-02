@@ -111,6 +111,10 @@ namespace TensorSharp.Models.MiniMaxH3Image
 
         public IReferencePolicy References { get; }
 
+        /// <summary>A request may keep its references nearer their own size (<see cref="DiffusionRequest.ReferenceFloor"/>):
+        /// 256 to diffusers' 1024 (docs/models/minimax-h3-image.md, Reference floor).</summary>
+        public (int Min, int Max)? ReferenceFloorRange => (MiniMaxH3ImageReferences.MinReferenceFloor, MiniMaxH3ImageReferences.VaeMinShortEdge);
+
         /// <summary>The device the components run on with a tensor executor (direct CUDA: the model's first GPU, the text
         /// encoder's, the VAE's and a one-device denoiser's); null on the GGML backends, whose executors bind host pointers.</summary>
         internal IAllocator DeviceAllocator { get; init; }

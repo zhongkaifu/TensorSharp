@@ -3270,8 +3270,9 @@ public sealed class AgentAppHost : IDisposable
     {
         try
         {
+            AppSettings settings = Settings.Load();
             LoraPlan? plan = LoraSelection.Plan(
-                Settings.Load().ImageLoras, LoadedCatalogModel()?.Id, Loras, editing, out string? error);
+                settings.ImageLoras, LoadedCatalogModel()?.Id, Loras, editing, out string? error);
             if (plan is null)
                 return ImageTurns.Preparation.Refused(error!);
             if (log)
@@ -3280,7 +3281,8 @@ public sealed class AgentAppHost : IDisposable
                     plan.Names.Count == 0 ? "none" : string.Join(", ", plan.Names),
                     plan.SatOut is null ? "" : $" ({plan.SatOut})");
             }
-            return ImageTurns.Preparation.Ready(plan.Specs, plan.Names, plan.MinGenerationArea);
+            return ImageTurns.Preparation.Ready(plan.Specs, plan.Names, plan.MinGenerationArea,
+                editing && settings.FastImageReferences ? ImageTurns.FastReferenceFloor : null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {

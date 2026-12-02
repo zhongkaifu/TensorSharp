@@ -460,6 +460,14 @@ namespace TensorSharp.Models.SharedDiffusion
                 if (cfg > 1f) throw new ArgumentException($"{name} is guidance-distilled: cfg must be 1 (or left unset).");
                 if (!string.IsNullOrWhiteSpace(r.NegativePrompt)) throw new ArgumentException($"{name} takes no negative prompt.");
             }
+            if (r.ReferenceFloor is int floor)
+            {
+                if (_family.ReferenceFloorRange is not { } range)
+                    throw new ArgumentException($"{name} scales its references by its own rules; it takes no reference floor.");
+                if (floor < range.Min || floor > range.Max)
+                    throw new ArgumentException(
+                        $"{name}'s reference floor must be between {range.Min} and {range.Max} pixels (its own is {range.Max}); got {floor}.");
+            }
             RgbImage first = references.Count > 0 ? references[0].Image : null;
             EditMask mask = r.Mask == null ? null : EditMask.Create(r.Mask, first);
             if (mask is { IsEmpty: false, IsFull: false })
@@ -507,8 +515,8 @@ namespace TensorSharp.Models.SharedDiffusion
             job.Pictures = new PresentedImage[job.Inputs.Length];
             for (int i = 0; i < job.Inputs.Length; i++)
             {
-                job.Pictures[i] = _family.References.ForVision(job.Inputs[i], i, job.Canvas);
-                job.VaeCopies[i] = _family.References.ForVae(job.Inputs[i], i, job.Canvas);
+                job.Pictures[i] = _family.References.ForVision(job.Inputs[i], i, job.Canvas, r);
+                job.VaeCopies[i] = _family.References.ForVae(job.Inputs[i], i, job.Canvas, r);
             }
             job.EncodesReferences = job.Inputs.Length > 0 || mask is { IsFull: false };
 

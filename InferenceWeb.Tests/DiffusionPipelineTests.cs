@@ -164,6 +164,11 @@ public sealed class DiffusionPipelineTests
         public PresentedImage ForVision(RgbImage image, int index) => new(image, index);
         public RgbImage ForVae(RgbImage image, int index) => image;
 
+        public RgbImage ForVae(RgbImage image, int index, DiffusionCanvas canvas, DiffusionRequest request)
+        {
+            if (request.ReferenceFloor is int floor) family.Events.Add($"reference floor {floor}");
+            return image;
+        }
 
         public LatentRef FromPosterior(LatentPosterior posterior, int index, INoiseSource noise)
         {
@@ -203,6 +208,7 @@ public sealed class DiffusionPipelineTests
             LatentChannels = 2, VaeFactor = 4, Patch = 1, SizeMultiple = 8, DefaultWidth = 32, DefaultHeight = 16, MaxReferences = 2,
         };
         public DiffusionGuidance Guidance { get; init; } = DiffusionGuidance.None;
+        public (int Min, int Max)? ReferenceFloorRange { get; init; }
         public SamplingRecipe DefaultRecipe { get; init; } = new()
         {
             Schedule = DiffusionSchedule.ComfySimpleOverGrid, Steps = 3, Grid = new[] { 1f, 0.7f, 0.3f, 0f }, Heads = HeadPolicy.GridInterval,
@@ -518,6 +524,29 @@ public sealed class DiffusionPipelineTests
         Assert.Equal(2, memo.Count);
         Assert.NotEqual(ContentKey.Of(Picture(8, 8, (_, _) => 0f)), ContentKey.Of(Picture(8, 8, (x, _) => x == 7 ? 1e-7f : 0f)));
         Assert.NotEqual(ContentKey.Of("p", new[] { "x", "y" }), ContentKey.Of("p", new[] { "y", "x" }));
+    }
+
+    [Fact]
+    public void OnlyAFamilyWithAReferenceFloorTakesOneWithinItsRange()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f);
+        DiffusionRequest Asking(int floor) => new() { Prompt = "edit", Seed = 5, References = new[] { new DiffusionReference(a) }, ReferenceFloor = floor };
+        var plain = new FakeFamily();
+        using (var p = Pipeline(plain))
+        {
+            var error = Assert.Throws<ArgumentException>(() => p.Run(Asking(512)));
+            Assert.Equal("Fake scales its references by its own rules; it takes no reference floor.", error.Message);
+            Assert.Empty(plain.Events);
+        }
+
+        var family = new FakeFamily { ReferenceFloorRange = (256, 1024) };
+        using var pipeline = Pipeline(family);
+        var low = Assert.Throws<ArgumentException>(() => pipeline.Run(Asking(128)));
+        Assert.Equal("Fake's reference floor must be between 256 and 1024 pixels (its own is 1024); got 128.", low.Message);
+        Assert.Throws<ArgumentException>(() => pipeline.Run(Asking(1100)));
+        Assert.Empty(family.Events);
+        pipeline.Run(Asking(512));
+        Assert.Equal("reference floor 512", family.Events[0]);
     }
 
     // ---- guidance and contracts

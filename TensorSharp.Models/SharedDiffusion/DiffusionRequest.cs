@@ -47,6 +47,14 @@ namespace TensorSharp.Models.SharedDiffusion
         /// <summary>Return the first reference's exact pixel size.</summary>
         public bool KeepSourceSize { get; init; }
 
+        /// <summary>
+        /// The short side, in pixels, below which the references' copies are scaled up, in place of the family's own (null:
+        /// the family's; MiniMax-H3-Image's is 1024, diffusers' bound). An opt-in for speed: a smaller reference keeps
+        /// fewer rows in the text encoder and the denoiser. Only a family that declares
+        /// <see cref="IDiffusionFamily.ReferenceFloorRange"/> takes one; the others refuse it.
+        /// </summary>
+        public int? ReferenceFloor { get; init; }
+
         public long Seed { get; init; }
         public int Steps { get; init; }
         public float Cfg { get; init; }

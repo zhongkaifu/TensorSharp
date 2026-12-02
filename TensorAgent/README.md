@@ -967,7 +967,10 @@ whose attention cannot read a block-quantized cache, and Qwen3.8 Flash Next, who
 reads only F16/F32 K/V, use FP16 whatever it says); the
 tool timeout (10 to 600 s in steps of 10, 120 by default); "Show reasoning by default"
 (off); "Speculative decoding" (on, applied to the running engine from the next
-reply — see "Speculative decoding" below); "Download over cellular" (off); and "Include optional files", the
+reply — see "Speculative decoding" below); "Faster edits with small photos" (off: with it on, a
+MiniMax-H3-Image edit asks for a 512-pixel reference floor, so a reference photo smaller than 1024
+pixels keeps close to its own size; much faster, at some risk to the result — see
+docs/models/minimax-h3-image.md, Reference floor); "Download over cellular" (off); and "Include optional files", the
 projector and draft head (on). The reply limit and tool timeout apply at once, like the
 sandbox switches. Four settings have no control and can be set only in `settings.json`
 or through `POST /api/agent/settings`: `networkHosts`, a host allow-list for the

@@ -180,6 +180,28 @@ public sealed class ImageTurnsTests : IDisposable
     }
 
     /// <summary>
+    /// Faster edits (AppSettings.FastImageReferences) ask an edit, and only an edit, for a lower reference floor, and
+    /// only of a model that takes one (MiniMax-H3-Image), within its range; otherwise the body says nothing and the
+    /// model keeps its own floor.
+    /// </summary>
+    [Fact]
+    public void AReferenceFloorIsSentOnlyOnAnEditToAModelThatTakesOne()
+    {
+        Assert.Equal(512, ImageTurns.ReferenceFloorFor(editing: true, ImageTurns.FastReferenceFloor, (256, 1024)));
+        Assert.Equal(600, ImageTurns.ReferenceFloorFor(editing: true, 512, (600, 1024)));
+        Assert.Null(ImageTurns.ReferenceFloorFor(editing: false, 512, (256, 1024)));
+        Assert.Null(ImageTurns.ReferenceFloorFor(editing: true, 512, null));
+        Assert.Null(ImageTurns.ReferenceFloorFor(editing: true, null, (256, 1024)));
+
+        var empty = new Dictionary<string, JsonElement>();
+        ImageTurns.ImagePlan edit = ImageTurns.ImagePlan.Edit(new[] { "photo.png" }, "make it red", empty, "attached");
+        Assert.False(PayloadOf(edit).TryGetProperty("referenceFloor", out _));
+        Assert.Equal(512, PayloadOf(edit with { ReferenceFloor = 512 }).GetProperty("referenceFloor").GetInt32());
+        ImageTurns.ImagePlan drawing = edit with { Sources = Array.Empty<string>(), ReferenceFloor = 512 };
+        Assert.False(PayloadOf(drawing).TryGetProperty("referenceFloor", out _));
+    }
+
+    /// <summary>
     /// The newest message used to be the whole request, so "make it brighter" after a picture
     /// drew a new picture of those words. Now it is read against the pictures before it, and
     /// the answer is the user's words applied to the picture the model chose.

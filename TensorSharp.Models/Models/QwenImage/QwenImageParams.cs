@@ -76,6 +76,14 @@ namespace TensorSharp.Models.QwenImage
         public bool KeepSourceSize { get; set; } = false;
 
         /// <summary>
+        /// Edit only, MiniMax-H3-Image: the short side, in pixels, below which reference pictures are scaled up (null: the
+        /// model's own, 1024). An opt-in for speed: a reference smaller than the model's floor keeps fewer rows in the text
+        /// encoder and the denoiser (<see cref="TensorSharp.Models.SharedDiffusion.DiffusionRequest.ReferenceFloor"/>). A model
+        /// without one (<see cref="IImageGenerationModel.ReferenceFloorRange"/> null) refuses it.
+        /// </summary>
+        public int? ReferenceFloor { get; set; }
+
+        /// <summary>
         /// Optional mask matching the first reference image's exact dimensions. Masked edits
         /// return that image's original dimensions and preserve unselected pixels exactly.
         /// Width/Height and TargetArea control sampling resolution, before restoring the canvas.

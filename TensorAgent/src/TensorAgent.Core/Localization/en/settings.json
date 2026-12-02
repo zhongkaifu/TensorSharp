@@ -35,6 +35,8 @@
   "settings.generation.reasoning.detail": "Start each chat with the model's thinking visible.",
   "settings.generation.speculative.title": "Speculative decoding",
   "settings.generation.speculative.detail": "Guess a few tokens ahead and check them in one pass: the same answer, faster on code and on replies that quote a file. The engine switches it off by itself while it is not paying, and some models cannot do it at all. Applies from the next reply.",
+  "settings.generation.fastReferences.title": "Faster edits with small photos",
+  "settings.generation.fastReferences.detail": "MiniMax-H3-Image: a reference photo smaller than 1024 pixels keeps close to its own size (down to 512) instead of being scaled up, which makes edits with small photos considerably faster. The model was trained on 1024-pixel references, so a result can come out framed differently. Off by default; other models are not affected.",
   "settings.downloads.section": "Downloads",
   "settings.downloads.cellular.title": "Download over cellular",
   "settings.downloads.cellular.detail": "Model files are several gigabytes. Off by default so a download waits for Wi-Fi.",

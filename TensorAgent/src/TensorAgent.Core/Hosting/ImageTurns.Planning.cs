@@ -149,6 +149,10 @@ public static partial class ImageTurns
         /// loaded model's own floor where it is larger.</summary>
         public long Area { get; init; } = DefaultTargetArea;
 
+        /// <summary>The reference floor an edit asks for (<see cref="FastReferenceFloor"/> with faster edits on, clamped to
+        /// the model's range), or null for the model's own.</summary>
+        public int? ReferenceFloor { get; init; }
+
         /// <summary>Whether the image service edits (sources or a selection) rather than draws.</summary>
         public bool Editing => Sources.Count > 0 || Mask.Count > 0;
 
@@ -176,6 +180,8 @@ public static partial class ImageTurns
                 {
                     payload["imagePaths"] = Sources;
                     payload["keepSourceSize"] = true;
+                    if (ReferenceFloor is int floor)
+                        payload["referenceFloor"] = floor;
                 }
                 payload["targetArea"] = Area;
                 foreach ((string name, JsonElement value) in Mask)
