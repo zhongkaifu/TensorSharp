@@ -2417,6 +2417,13 @@ internal enum GgmlIndexReductionOp
         private static unsafe partial int TSGgml_WideInt8Probe(int type, long k, long n, long t, void* w, long wbytes, float* x,
             sbyte* wcodes, float* wpeak, sbyte* xcodes, float* xpeak, int* sums, float* output);
 
+        // The graph builder's convolutions queued on ggml_metal (ggml_ops_core.cpp graph_compute_fast_conv).
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_FastConvQueuedOverride(int mode);
+
+        internal static int FastConvQueuedOverride(int mode) => TSGgml_FastConvQueuedOverride(mode);
+
         internal static void WideInt8Keep(long bytes) => TSGgml_WideInt8Keep(bytes);
         internal static void WideInt8Release() => TSGgml_WideInt8Release();
         internal static int WideInt8Override(int mode) => TSGgml_WideInt8Override(mode);

@@ -1495,7 +1495,10 @@ namespace tsg
     // Upstream CONV_2D uses op_params[0..6]. TensorSharp's vendor dispatch
     // reserves the next word to prohibit reduced-precision conversion.
     constexpr int k_conv_full_precision_param = 7;
-    ggml_status graph_compute_fast_conv(ggml_cgraph* graph, const char* tag);
+    // With `queued` on ggml_metal (the graph builder's programs: MiniMax-H3-Image's VAE encoder), the stretches and the
+    // convolutions are submitted without a wait between them and the graph is waited for once at its end (unprofiled runs;
+    // TS_MPS_CONV_QUEUED=0 keeps the synchronous loop). The same kernels over the same operands either way.
+    ggml_status graph_compute_fast_conv(ggml_cgraph* graph, const char* tag, bool queued = false);
 
     // ------------------------------------------------------------------
     // Whole-model kernel phase timer (TS_GGML_PHASE_TIMING)

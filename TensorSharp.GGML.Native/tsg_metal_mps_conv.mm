@@ -47,6 +47,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-metal.h"
 #include "ggml-metal/ggml-metal-device.h"
 #include <cstdint>
 #include <cstdlib>
@@ -92,6 +93,9 @@ struct MpsState
     // the convolution itself costs.
     id<MTLBuffer> bufX = nil, bufW = nil, bufY = nil;
     std::size_t capX = 0, capW = 0, capY = 0;
+
+    // The last convolution committed on ggml-metal's queue (tsg_mps_conv2d_tensors_queued).
+    id<MTLCommandBuffer> last = nil;
 };
 
 MpsState& state()
@@ -298,6 +302,69 @@ bool tsg_mps_conv2d_tensors(ggml_backend_t backend, const ggml_tensor* kern, con
         }
     }
     return false;
+}
+
+// tsg_mps_conv2d_tensors encoded on ggml-metal's own command queue behind the work already submitted there, and committed
+// without a wait: the graph's next stretch is queued behind it (the queue and the buffers' hazard tracking order the
+// two), so the device does not idle between a stretch, the host's encode of the convolution and the next stretch. The same
+// compiled graph over the same operands, so the same values. tsg_mps_conv2d_queued_finish waits for the last one.
+bool tsg_mps_conv2d_tensors_queued(ggml_backend_t backend, const ggml_tensor* kern, const ggml_tensor* act, ggml_tensor* dst,
+                                   int stride, int pad)
+{
+    if (@available(macOS 13.0, iOS 16.0, *))
+    {
+        if (kern == nullptr || act == nullptr || dst == nullptr) return false;
+        if (backend == nullptr || !ggml_backend_is_metal(backend)) return false;
+        const bool f16 = kern->type == GGML_TYPE_F16;
+        const int kw = (int) kern->ne[0], kh = (int) kern->ne[1], ic = (int) kern->ne[2], oc = (int) kern->ne[3];
+        const int W = (int) act->ne[0], H = (int) act->ne[1], T = (int) act->ne[3];
+        const int OW = (int) dst->ne[0], OH = (int) dst->ne[1];
+        ggml_metal_buffer_id kb{}, ab{}, ob{};
+        if (!metal_buffer_of(backend, kern, kb) || !metal_buffer_of(backend, act, ab) || !metal_buffer_of(backend, dst, ob))
+            return false;
+        MpsState& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+        if (!ensure_device(s)) return false;
+        ggml_metal_device_t dev = static_cast<ggml_metal_device_t>(ggml_backend_get_device(backend)->context);
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev);
+        if (queue == nil || queue.device != s.device) return false;
+        @autoreleasepool {
+            MpsState::Entry* entry = graph_for(s, kw, kh, ic, oc, W, H, T, stride, pad, f16 ? 1 : 0);
+            if (entry == nullptr) return false;
+            MPSGraphTensorData* xd = ndarray_data((__bridge id<MTLBuffer>) ab.metal, ab.offs, MPSDataTypeFloat32,
+                                                  @[ @(T), @(ic), @(H), @(W) ]);
+            MPSGraphTensorData* wd = ndarray_data((__bridge id<MTLBuffer>) kb.metal, kb.offs,
+                                                  f16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32, @[ @(oc), @(ic), @(kh), @(kw) ]);
+            MPSGraphTensorData* yd = ndarray_data((__bridge id<MTLBuffer>) ob.metal, ob.offs, MPSDataTypeFloat32,
+                                                  @[ @(T), @(oc), @(OH), @(OW) ]);
+            if (xd == nil || wd == nil || yd == nil) return false;
+            MPSCommandBuffer* cb = [MPSCommandBuffer commandBufferFromCommandQueue:queue];
+            [entry->graph encodeToCommandBuffer:cb
+                                          feeds:@{ entry->x : xd, entry->w : wd }
+                               targetOperations:nil
+                              resultsDictionary:@{ entry->y : yd }
+                            executionDescriptor:nil];
+            [cb commit];
+            s.last = cb.rootCommandBuffer;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Waits for the last queued convolution; false when it failed on the device.
+bool tsg_mps_conv2d_queued_finish(void)
+{
+    MpsState& s = state();
+    id<MTLCommandBuffer> last = nil;
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        last = s.last;
+        s.last = nil;
+    }
+    if (last == nil) return true;
+    [last waitUntilCompleted];
+    return last.status != MTLCommandBufferStatusError;
 }
 
 // Drop every cached graph and staging buffer (called when the VAE hands back its

@@ -2798,6 +2798,9 @@ namespace tsg
     extern "C" void tsg_mps_conv2d_release(void);
     extern "C" bool tsg_mps_conv2d_tensors(ggml_backend_t backend, const ggml_tensor* kern, const ggml_tensor* act,
                                            ggml_tensor* dst, int stride, int pad);
+    extern "C" bool tsg_mps_conv2d_tensors_queued(ggml_backend_t backend, const ggml_tensor* kern, const ggml_tensor* act,
+                                                  ggml_tensor* dst, int stride, int pad);
+    extern "C" bool tsg_mps_conv2d_queued_finish(void);
     #endif
 
     #if defined(TSG_HAVE_CUDNN)
@@ -2946,8 +2949,70 @@ namespace tsg
     // left to ggml. Running node ranges through ggml_graph_view is the same
     // mechanism graph_compute_profiled uses, so it is safe against gallocr's
     // buffer reuse.
-    ggml_status graph_compute_fast_conv(ggml_cgraph* graph, const char* tag)
+    // -1: TS_MPS_CONV_QUEUED decides (the default, queued unless it is 0); 0 / 1: TSGgml_FastConvQueuedOverride (tests).
+    std::atomic<int> g_fast_conv_queued_override{-1};
+
+    ggml_status graph_compute_fast_conv(ggml_cgraph* graph, const char* tag, bool queued)
     {
+    #if defined(TSG_GGML_USE_METAL)
+        // Queued on ggml_metal: the stretches submitted without a wait and each convolution encoded on ggml-metal's own
+        // queue behind them (tsg_mps_conv2d_tensors_queued), the graph waited for once at its end, so the device does not
+        // idle while the host encodes the next stretch or convolution: MiniMax-H3-Image's sticker edit, 201 encoder tiles of
+        // 34 convolutions each, 17.9 -> 15.4 s on an M5 Pro, the same bytes. Unprofiled runs only; TS_MPS_CONV_QUEUED=0
+        // keeps the synchronous loop.
+        static const bool queuedOff = [] {
+            const char* e = std::getenv("TS_MPS_CONV_QUEUED");
+            return e != nullptr && e[0] == '0';
+        }();
+        const int forced = g_fast_conv_queued_override.load(std::memory_order_acquire);
+        if (forced >= 0) queued = queued && forced == 1;
+        else queued = queued && !queuedOff;
+        if (queued && backend_is_metal() && !graph_node_profile_enabled())
+        {
+            const int n = ggml_graph_n_nodes(graph);
+            auto stretch = [&](int a, int b) {
+                ggml_cgraph view = ggml_graph_view(graph, a, b);
+                const std::uint64_t before = g_ggml_error_count.load(std::memory_order_acquire);
+                const ggml_status st = ggml_backend_graph_compute_async(g_backend, &view);
+                if (g_ggml_error_count.load(std::memory_order_acquire) != before)
+                    g_backend_compute_failed.store(true, std::memory_order_release);
+                return st;
+            };
+            int from = 0;
+            ggml_status status = GGML_STATUS_SUCCESS;
+            for (int i = 0; i < n && status == GGML_STATUS_SUCCESS; i++)
+            {
+                ggml_tensor* node = ggml_graph_node(graph, i);
+                if (node->op != GGML_OP_CONV_2D) continue;
+                if (i > from) status = stretch(from, i);
+                if (status != GGML_STATUS_SUCCESS) break;
+                const int32_t* op = (const int32_t*) node->op_params;
+                const ggml_tensor* kern = node->src[0];
+                const ggml_tensor* act = node->src[1];
+                // run_conv_fast's shapes: F16/F32 kernel, F32 activation and result, all contiguous, square stride and pad.
+                const bool takes = kern != nullptr && act != nullptr && (kern->type == GGML_TYPE_F16 || kern->type == GGML_TYPE_F32)
+                    && act->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && ggml_is_contiguous(kern)
+                    && ggml_is_contiguous(act) && ggml_is_contiguous(node) && op[0] == op[1] && op[2] == op[3] && op[4] == 1
+                    && op[5] == 1 && act->ne[2] == kern->ne[2] && node->ne[2] == kern->ne[3] && node->ne[3] == act->ne[3];
+                if (!takes || !tsg_mps_conv2d_tensors_queued(g_backend, node->src[0], node->src[1], node, op[0], op[2]))
+                {
+                    // Not one the queued path takes: synchronize and run it as the synchronous loop does.
+                    tsg::sync_backend(g_backend);
+                    if (!tsg_mps_conv2d_queued_finish()) { status = GGML_STATUS_FAILED; break; }
+                    if (!run_conv_fast(node))
+                    {
+                        ggml_cgraph one = ggml_graph_view(graph, i, i + 1);
+                        status = tsg::compute_graph(g_backend, &one);
+                    }
+                }
+                from = i + 1;
+            }
+            if (status == GGML_STATUS_SUCCESS && from < n) status = stretch(from, n);
+            tsg::sync_backend(g_backend);
+            if (!tsg_mps_conv2d_queued_finish() && status == GGML_STATUS_SUCCESS) status = GGML_STATUS_FAILED;
+            return status;
+        }
+    #endif
         const int n = ggml_graph_n_nodes(graph);
         // TS_GGML_NODE_PROFILE also covers this path: it does not go through
         // graph_compute_profiled (the convolutions are executed outside the graph),
@@ -5042,4 +5107,11 @@ TSG_EXPORT int TSGgml_DequantizeToF32(int ggml_type, const void* src, int64_t nu
 TSG_EXPORT int TSGgml_TranscodeBonsaiToQ2_0(int ggml_type, const void* src, int64_t num_elements, void* dst)
 {
     return tsg_bonsai_transcode_q2_0(ggml_type, src, num_elements, dst);
+}
+
+// Tests: whether the graph builder's convolutions run queued on ggml_metal (tsg::graph_compute_fast_conv's `queued`): -1
+// TS_MPS_CONV_QUEUED decides (the default), 0 synchronous, 1 queued. Returns the previous setting.
+TSG_EXPORT int TSGgml_FastConvQueuedOverride(int mode)
+{
+    return tsg::g_fast_conv_queued_override.exchange(mode < 0 ? -1 : mode > 0 ? 1 : 0, std::memory_order_acq_rel);
 }

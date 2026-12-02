@@ -15,6 +15,17 @@ namespace TensorSharp.GGML
     /// exact int32 sums, an F32 result. A weight's int8 rows are made on its first product and kept on the device up to
     /// <see cref="Keep"/>'s bytes; past them a product makes them into a scratch each time.
     /// </summary>
+    /// <summary>
+    /// The graph builder's convolutions on ggml_metal (MiniMax-H3-Image's VAE encoder, MPSGraph over ggml-metal's buffers):
+    /// queued on ggml-metal's command queue between the graph's stretches and waited for once at the graph's end, the
+    /// default; or each run between two synchronizations (<c>TS_MPS_CONV_QUEUED=0</c>). The same kernels either way.
+    /// </summary>
+    public static class GgmlFastConv
+    {
+        /// <summary>Tests: 1 queues, 0 synchronizes, -1 goes back to the default (the variable). Returns the previous setting.</summary>
+        public static int QueuedOverrideForTests(int mode) => GgmlNative.FastConvQueuedOverride(mode);
+    }
+
     public static class GgmlWideInt8
     {
         /// <summary>The route's counters since the process started (<c>TSGgml_WideInt8Status</c>).</summary>

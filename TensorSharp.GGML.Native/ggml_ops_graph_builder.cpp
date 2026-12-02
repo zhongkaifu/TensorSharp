@@ -3445,10 +3445,11 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
 #endif
         else if (g->fast_convs > 0)
         {
-            // The convolutions on the platform's library, the stretches between them as ggml views; synchronous (and
-            // profiled under TS_GGML_NODE_PROFILE). The graph is on the process's backend (build_op checked).
+            // The convolutions on the platform's library, the stretches between them as ggml views; on ggml_metal queued
+            // behind one another and waited for once (graph_compute_fast_conv's `queued`), complete when this returns
+            // (and profiled under TS_GGML_NODE_PROFILE). The graph is on the process's backend (build_op checked).
             const std::uint64_t errors_before = g_ggml_error_count.load(std::memory_order_acquire);
-            status = tsg::graph_compute_fast_conv(g->graph, "graph builder conv");
+            status = tsg::graph_compute_fast_conv(g->graph, "graph builder conv", /*queued*/ true);
             if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
