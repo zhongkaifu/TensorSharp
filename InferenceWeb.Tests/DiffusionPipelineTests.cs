@@ -64,12 +64,20 @@ public sealed class DiffusionPipelineTests
         private readonly FakeComponent _c = new(family, "denoiser", family.Bytes.Denoiser, family.Bytes.DenoiseWork);
         private float[] _buffer;
         public long WeightBytes => _c.WeightBytes;
-        public long WorkingBytes(DiffusionWorkload w) => _c.WorkingBytes(w);
+        public long WorkingBytes(DiffusionWorkload w)
+        {
+            WorkloadReuse = w.ReuseReferenceKv;
+            return _c.WorkingBytes(w);
+        }
         public void ReleaseDevice() => _c.ReleaseDevice();
         public void ReleaseWorkspace() => _c.ReleaseWorkspace();
         public void Dispose() => _c.Dispose();
         public DenoiserCaps Caps { get; } = new();
         public List<StepState> Steps { get; } = new();
+
+        /// <summary>Each step's <see cref="DenoiseStepInputs.ReuseReferenceKv"/>, and the last workload's.</summary>
+        public List<bool> Reuse { get; } = new();
+        public bool WorkloadReuse { get; private set; }
 
         /// <summary>Thrown by the next step (once): a backend failure inside the denoise.</summary>
         public Exception FailNext { get; set; }
@@ -83,6 +91,7 @@ public sealed class DiffusionPipelineTests
             }
             family.Events.Add($"step {inputs.Step.Index}");
             Steps.Add(inputs.Step);
+            Reuse.Add(inputs.ReuseReferenceKv);
             // Its own buffer, rewritten by every call, as a graph plan's outputs are.
             if (_buffer?.Length != inputs.Latent.Length) _buffer = new float[inputs.Latent.Length];
             for (int k = 0; k < _buffer.Length; k++)
@@ -209,6 +218,7 @@ public sealed class DiffusionPipelineTests
         };
         public DiffusionGuidance Guidance { get; init; } = DiffusionGuidance.None;
         public (int Min, int Max)? ReferenceFloorRange { get; init; }
+        public bool ReusesReferenceKv { get; init; }
         public SamplingRecipe DefaultRecipe { get; init; } = new()
         {
             Schedule = DiffusionSchedule.ComfySimpleOverGrid, Steps = 3, Grid = new[] { 1f, 0.7f, 0.3f, 0f }, Heads = HeadPolicy.GridInterval,
@@ -547,6 +557,41 @@ public sealed class DiffusionPipelineTests
         Assert.Empty(family.Events);
         pipeline.Run(Asking(512));
         Assert.Equal("reference floor 512", family.Events[0]);
+    }
+
+    /// <summary>The approximate reference key/value reuse is an opt-in only a family that declares it takes, for an edit:
+    /// every step's inputs and the denoise's workload carry it; the default carries nothing.</summary>
+    [Fact]
+    public void OnlyAFamilyThatReusesReferenceKeysTakesTheRequestAndEveryStepCarriesIt()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f);
+        DiffusionRequest Asking(bool pictures) => new()
+        {
+            Prompt = "edit", Seed = 5, ReuseReferenceKv = true,
+            References = pictures ? new[] { new DiffusionReference(a) } : Array.Empty<DiffusionReference>(),
+        };
+        var plain = new FakeFamily();
+        using (var p = Pipeline(plain))
+        {
+            var error = Assert.Throws<ArgumentException>(() => p.Run(Asking(true)));
+            Assert.Equal("Fake takes no reference key/value reuse; every step computes every row.", error.Message);
+            Assert.Empty(plain.Events);
+        }
+
+        var family = new FakeFamily { ReusesReferenceKv = true };
+        using var pipeline = Pipeline(family);
+        var none = Assert.Throws<ArgumentException>(() => pipeline.Run(Asking(false)));
+        Assert.Equal("Fake's reference key/value reuse keeps an edit's reference pictures; this request has none.", none.Message);
+        Assert.Empty(family.Events);
+        pipeline.Run(Asking(true));
+        Assert.Equal(3, family.Denoiser.Reuse.Count);
+        Assert.All(family.Denoiser.Reuse, Assert.True);
+        Assert.True(family.Denoiser.WorkloadReuse);
+
+        family.Denoiser.Reuse.Clear();
+        pipeline.Run(new DiffusionRequest { Prompt = "edit", Seed = 5, References = new[] { new DiffusionReference(a) } });
+        Assert.All(family.Denoiser.Reuse, Assert.False);
+        Assert.False(family.Denoiser.WorkloadReuse);
     }
 
     // ---- guidance and contracts

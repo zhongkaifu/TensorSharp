@@ -31,6 +31,9 @@ namespace TensorSharp.Models.SharedDiffusion
         /// floor), or null when it scales its references by rules a request does not change (the default).</summary>
         (int Min, int Max)? ReferenceFloorRange => null;
 
+        /// <summary>Whether the family's denoiser takes <see cref="DiffusionRequest.ReuseReferenceKv"/> (the default: no).</summary>
+        bool ReusesReferenceKv => false;
+
         DiffusionGuidance Guidance { get; }
         SamplingRecipe DefaultRecipe { get; }
         IReferencePolicy References { get; }

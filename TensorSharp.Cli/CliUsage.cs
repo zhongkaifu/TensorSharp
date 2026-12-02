@@ -772,6 +772,14 @@ namespace TensorSharp.Cli
                     "denoiser) at some risk to the result: the model was trained on 1024-pixel references. 512 is the tested " +
                     "value. Other models refuse it. Default: unset (1024, MiniMax's own).",
                     "--image room.png --image teapot-448.png --reference-floor 512"),
+                new OptionHelp("--reuse-reference-kv",
+                    "MiniMax-H3-Image edit, approximate: compute the --image pictures' attention keys and values at the first step " +
+                    "only, and have every later step compute only the prompt's and the new picture's rows against them. The first " +
+                    "step is unchanged; a later one costs about its share of the rows, at some risk to the result, and the kept " +
+                    "keys and values take about 1.4 MB of device memory a reference row (1,024 rows a 1024x1024 picture; declined " +
+                    "with a message when they do not fit). ggml_cuda, ggml_metal and ggml_cpu on one device; other models and " +
+                    "setups refuse it. Default: off.",
+                    "--image room.png --image teapot.png --lora config/lora/minimax-h3-image-pdmd-2step.json --reuse-reference-kv"),
                 new OptionHelp("--lora <path>",
                     "LoRA plug-in for Qwen-Image-2.1 or MiniMax-H3 (FL2VA): a TensorSharp plug-in config .json from " +
                     "config/lora/ (downloads its weights on first use and brings its strength and sampling recipe), or for " +

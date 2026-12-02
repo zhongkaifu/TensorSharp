@@ -242,6 +242,54 @@ the scene as a close-up of the teapot, on both backends; at a floor of 512 that 
 seed 1. The model was trained on 1024-pixel references, so a smaller one can change a result in ways the default does
 not; 512 is the tested value, and the floor stays opt-in.
 
+### Reference KV reuse (opt-in, approximate)
+
+```bash
+TensorSharp.Cli --config config/minimax-h3-image-q4km.json --lora config/lora/minimax-h3-image-pdmd-2step.json \
+  --image kitchen.png --image cat.png --image teapot.png --width 1024 --height 1024 --reuse-reference-kv \
+  --prompt "The orange cat from <Picture 2> sits on the wooden table in <Picture 1> next to the blue teapot from <Picture 3>." \
+  --output edit.png
+```
+
+The DiT attends over the whole `[text | references | target]` sequence with no mask, so the reference rows change
+every step with the target they attend, and every step computes every row. `--reuse-reference-kv` (the request field
+`reuseReferenceKv`) approximates that, as Sol-H3 and vLLM-Omni's reference KV cache do: the first step runs the whole
+sequence and keeps the reference rows' keys and values of every block (F16, as the attention reads them); every later
+step computes only the prompt's and the target's rows, which attend those kept keys and values beside their own. The
+first step is the default's bit for bit; the later ones are the approximation. The kept keys and values take about
+1.4 MB of device memory a reference row (50 blocks, K and V of 56 heads x 128): 2.7 GiB for two 1024x1024 pictures. The
+residency plan counts them, and an edit whose keys and values would take more than half of the device's free memory
+runs without the reuse and says so. It runs on `ggml_cuda`, `ggml_metal` and `ggml_cpu` on one device; the model
+refuses it elsewhere (`--backend cuda`, `--tp`, `--layer-split`), as do other models and a request without pictures
+(`/api/models` reports `image.reuseReferenceKv`). A masked edit's kept pixels stay the source's byte for byte.
+
+Measured with Q4_K_M, the same seeds, against the default (`ggml_metal` on the M5 Pro, `ggml_cuda` on the A40; one
+fresh process a picture, so the first step includes the process's warm-up). A later step costs about its share of
+the rows on the M5 Pro; on the A40 the default step's attention is cuDNN's and a later step's is ggml's, so it saves
+less:
+
+| Edit | Reference rows / all | Later step, M5 Pro | Later step, A40 | Denoise, M5 Pro | Denoise, A40 |
+|---|---:|---:|---:|---:|---:|
+| pDMD, 1024x1024: kitchen + teapot 448x448 | 2,048 / 5,160 | 19.0 → 12.0 s | 2.73 → 2.16 s | 38.3 → 31.9 s | 8.4 → 8.2 s |
+| pDMD, 1024x1024: kitchen + cat 320x320 + teapot | 3,072 / 7,216 | 28.8 → 17.1 s | 4.75 → 2.94 s | 58.0 → 47.4 s | 12.7 → 11.1 s |
+| pDMD, crop of a 1254x1254 sticker + two references | 3,104 / 10,458 | 45.7 → 32.6 s | 6.96 → 5.22 s | 92.1 → 80.0 s | 17.8 → 15.4 s |
+| six steps, 2048x2048: kitchen + man 384x384 | 2,048 / 8,231 | 30.5 → 23.2 s | 4.89 → 4.36 s | 183.7 → 147.9 s | 31.7 → 29.2 s |
+| six steps, 2048x2048: a 2016x2080 sticker restyled | 1,521 / 6,676 | 23.1 → 18.1 s | 3.87 → 3.52 s | 139.3 → 114.5 s | 25.6 → 24.0 s |
+
+A picture took 2 to 9% less time on the A40 and 9 to 18% less on the M5 Pro. The A40's device peak rose by about the
+kept keys and values (1.6 to 4.1 GiB). On the M5 Pro the plan released the text encoder before the denoise where the
+keys and values would not fit beside it, so the wired peak fell in three edits (36 to 37 GB to 22 to 28 GB); where
+they fit, it rose by 1 to 3 GB.
+
+Every run kept its subjects, objects, framing and light (five edits, two seeds, both backends; a masked edit's kept
+pixels unchanged). In the two-step edits a result differs from the default about as much as the M5 Pro's default
+differs from the A40's (22.6 to 25.4 dB PSNR against 20.1 to 27.6 dB). Six steps drift further (20 to 25 dB, where the
+two backends' defaults agree to 33 dB) while keeping the subject; computing the kept rows again every other step brings
+them to 24 to 31 dB but saves 3% of the A40's denoise and 10% of the M5 Pro's (7% and 19% without). Keeping the prompt's rows too (only the target computed) is
+faster still (a later step 0.14 of the default's in the three-picture edit on the M5 Pro), but the prompt is modulated
+at each step's own timestep, so its kept rows are the first step's: in the three-picture edit the cat lost the face of
+its photo on both backends. The reuse therefore keeps the references, computed once, and stays opt-in.
+
 ### Masked edits
 
 ```bash
@@ -899,6 +947,9 @@ an edit that names them `<Picture 1>`, `<Picture 2>`, ... in order, as for Qwen-
   and a per-module alpha or rank pattern in a PEFT config.
 - The chat planner's question for this model (which picture a follow-up changes): its
   text encoder has no output head, so a follow-up changes the newest picture.
+- cuDNN's attention for a reference KV reuse step on `ggml_cuda`: the default step's cuDNN SDPA takes one
+  sequence for queries and keys, so a later step (fewer queries than keys) runs ggml's flash attention, and on the A40
+  it costs 0.89 of a default step for 0.75 of its rows.
 - Mask-aware modulation of the kept rows (modulating them as clean, as ComfyUI's H3 video
   does): designed as an off-by-default experiment, not built or measured.
 - The prompt expander (MiniMaxAI/MiniMax-H3-Image-PE). ComfyUI's text-to-image

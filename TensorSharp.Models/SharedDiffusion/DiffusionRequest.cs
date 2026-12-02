@@ -55,6 +55,14 @@ namespace TensorSharp.Models.SharedDiffusion
         /// </summary>
         public int? ReferenceFloor { get; init; }
 
+        /// <summary>
+        /// An APPROXIMATE opt-in for speed: the steps after the first reuse the reference pictures' attention keys and values
+        /// from the first step, and compute only the prompt's and the target's rows (MiniMax-H3-Image, whose bidirectional
+        /// attention otherwise recomputes every row every step). Only a family that declares
+        /// <see cref="IDiffusionFamily.ReusesReferenceKv"/> takes it, for an edit with references; the others refuse it.
+        /// </summary>
+        public bool ReuseReferenceKv { get; init; }
+
         public long Seed { get; init; }
         public int Steps { get; init; }
         public float Cfg { get; init; }

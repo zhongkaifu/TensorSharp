@@ -84,6 +84,14 @@ namespace TensorSharp.Models.QwenImage
         public int? ReferenceFloor { get; set; }
 
         /// <summary>
+        /// Edit only, MiniMax-H3-Image: an APPROXIMATE opt-in for speed. The steps after the first reuse the reference
+        /// pictures' attention keys and values from the first step and compute only the prompt's and the picture's own rows
+        /// (<see cref="TensorSharp.Models.SharedDiffusion.DiffusionRequest.ReuseReferenceKv"/>). A model that does not take it
+        /// (<see cref="IImageGenerationModel.ReusesReferenceKv"/> false) refuses it.
+        /// </summary>
+        public bool ReuseReferenceKv { get; set; }
+
+        /// <summary>
         /// Optional mask matching the first reference image's exact dimensions. Masked edits
         /// return that image's original dimensions and preserve unselected pixels exactly.
         /// Width/Height and TargetArea control sampling resolution, before restoring the canvas.

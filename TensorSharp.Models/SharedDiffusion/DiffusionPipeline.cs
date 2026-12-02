@@ -373,6 +373,7 @@ namespace TensorSharp.Models.SharedDiffusion
                 Layout = layout,
                 Step = state,
                 Recipe = job.Recipe,
+                ReuseReferenceKv = job.ReuseReferenceKv,
             }, job.Adapters, ct);
             if (output.Velocity.Length != x.Length)
                 throw new InvalidOperationException($"{_family.DisplayName}'s denoiser predicted {output.Velocity.Length} values for {x.Length} latent values.");
@@ -419,6 +420,7 @@ namespace TensorSharp.Models.SharedDiffusion
             public RgbImage[] VaeCopies;
             public PresentedImage[] Pictures = Array.Empty<PresentedImage>();
             public bool EncodesReferences;
+            public bool ReuseReferenceKv;
             public List<PhaseDemand> Demands;
             public long TargetRows, ReferenceRows;
 
@@ -468,6 +470,13 @@ namespace TensorSharp.Models.SharedDiffusion
                     throw new ArgumentException(
                         $"{name}'s reference floor must be between {range.Min} and {range.Max} pixels (its own is {range.Max}); got {floor}.");
             }
+            if (r.ReuseReferenceKv)
+            {
+                if (!_family.ReusesReferenceKv)
+                    throw new ArgumentException($"{name} takes no reference key/value reuse; every step computes every row.");
+                if (references.Count == 0)
+                    throw new ArgumentException($"{name}'s reference key/value reuse keeps an edit's reference pictures; this request has none.");
+            }
             RgbImage first = references.Count > 0 ? references[0].Image : null;
             EditMask mask = r.Mask == null ? null : EditMask.Create(r.Mask, first);
             if (mask is { IsEmpty: false, IsFull: false })
@@ -484,6 +493,7 @@ namespace TensorSharp.Models.SharedDiffusion
                 Guided = _family.Guidance == DiffusionGuidance.Cfg && cfg > 1f,
                 Adapters = adapters, Mask = mask,
                 Inputs = references.Select(x => x.Image).ToArray(),
+                ReuseReferenceKv = r.ReuseReferenceKv,
             };
             // The canvas is resolved (and a bad size refused) before an empty selection returns its source unchanged.
             job.Canvas = _family.ResolveCanvas(r, mask);
@@ -522,7 +532,7 @@ namespace TensorSharp.Models.SharedDiffusion
 
             var workload = new DiffusionWorkload(job.Target,
                 job.VaeCopies.Select(c => new LatentShape(geometry.LatentChannels, 1, c.Height / geometry.VaeFactor, c.Width / geometry.VaeFactor)).ToArray(),
-                r.Prompt ?? string.Empty) { Pictures = job.Pictures };
+                r.Prompt ?? string.Empty) { Pictures = job.Pictures, ReuseReferenceKv = r.ReuseReferenceKv };
             job.Demands = new List<PhaseDemand> { new(DiffusionPhase.Condition, DiffusionComponent.Conditioner, Conditioner.WorkingBytes(workload, DiffusionPhase.Condition)) };
             if (job.EncodesReferences)
                 job.Demands.Add(new(DiffusionPhase.EncodeReferences, DiffusionComponent.Vae, Vae.WorkingBytes(workload, DiffusionPhase.EncodeReferences)));

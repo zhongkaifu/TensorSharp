@@ -61,6 +61,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
             : base(ditPath, backend, tpDegree, tpGroup, layerSplitDegree: layerSplitDegree, openGguf: false)
         {
             DiffusionOptions = options ?? DiffusionLoadOptions.FromEnvironment();
+            _reuseBackend = backend is (BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlCpu) && tpDegree <= 1 && layerSplitDegree <= 1;
             try
             {
                 if (backend is not (BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlCpu or BackendType.Cuda))
@@ -191,6 +192,11 @@ namespace TensorSharp.Models.MiniMaxH3Image
         public bool SupportsEditMask => SupportsImageEdit;
         public long MinimumGenerationArea => MiniMaxH3ImageFamily.MinGenerationArea;
         public (int Min, int Max)? ReferenceFloorRange => SupportsImageEdit ? _family.ReferenceFloorRange : null;
+        /// <summary>The reuse runs on the GGML backends on one device (MiniMaxH3ImageDenoiser.ReuseRefusal: direct CUDA, --tp and
+        /// --layer-split compute every row), so a host refuses the request elsewhere instead of running without it.</summary>
+        public bool ReusesReferenceKv => SupportsImageEdit && _family.ReusesReferenceKv && _reuseBackend;
+
+        private readonly bool _reuseBackend;
 
         /// <summary>
         /// One edit of up to 16 reference pictures, which the prompt names <c>&lt;Picture 1&gt;</c>, <c>&lt;Picture 2&gt;</c>, ...
@@ -239,6 +245,11 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 throw new ArgumentException("keepSourceSize needs a reference image.");
             if (references.Count == 0 && p.ReferenceFloor != null)
                 throw new ArgumentException("A reference floor needs reference images: it sets the size of their copies.");
+            if (references.Count == 0 && p.ReuseReferenceKv)
+                throw new ArgumentException("Reference key/value reuse needs reference images: it keeps an edit's reference pictures.");
+            if (p.ReuseReferenceKv && !ReusesReferenceKv)
+                throw new ArgumentException("Reference key/value reuse runs on ggml_cuda, ggml_metal and ggml_cpu on one device; " +
+                                            "this model computes every row every step.");
             Action<int, int, RgbImage> onStep = p.OnStep;
             Action<DiffusionProgress> observer = ProgressObserver;
             var request = new DiffusionRequest
@@ -250,6 +261,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 TargetArea = p.TargetArea,
                 KeepSourceSize = p.KeepSourceSize,
                 ReferenceFloor = p.ReferenceFloor,
+                ReuseReferenceKv = p.ReuseReferenceKv,
                 Mask = references.Count == 0 ? null : QwenImageEditMask.Options(p),
                 Seed = p.Seed,
                 Steps = p.Steps,
@@ -292,6 +304,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                     var (ow, oh) = result.Recipe.Canvas.Output;
                     Console.WriteLine($"  [h3-image] edit {width}x{height}" + (ow != width || oh != height ? $" -> {ow}x{oh}" : "") +
                                       $", {references.Count} reference(s)" + (p.ReferenceFloor is int floor ? $" (reference floor {floor})" : "") +
+                                      (p.ReuseReferenceKv ? " (reference KV reuse)" : "") +
                                       $", {LastTextTokens} conditioning tokens, {imageTokens} image tokens: " +
                                       $"text {t.Text:F2}s, vision {t.Vision:F2}s, VAE encode {t.VaeEncode:F2}s " +
                                       $"({LastEncodeTiles} tiles), denoise {t.Denoise:F2}s ({t.Denoise / steps:F2}s/step), " +

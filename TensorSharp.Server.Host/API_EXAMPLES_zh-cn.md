@@ -1779,6 +1779,7 @@ curl -X POST http://localhost:5000/api/image-edit \
   或按 `<Picture 1>` 的宽高比取 `targetArea` 面积（默认 2048×2048 的面积）。小于 2048×2048 的尺寸会像 MiniMax
   官方流程那样，先在同宽高比、2048×2048 面积的画布上采样，再缩放回请求的尺寸。
 - `referenceFloor`（可选，256–1024）：图片在送入编码器之前，短边低于该值时才放大（不设置时为 MiniMax 自己的 1024）。更小的图片保持自身尺寸，最低到该值，带小参考图的编辑明显更快，但结果可能受影响；测试过的值是 512。`/api/models` 在 `image.referenceFloor` 中给出模型接受的范围（`{ "min": 256, "max": 1024 }`；不接受该字段的模型为 null，并以 400 拒绝）。见 [docs/models/minimax-h3-image_zh-cn.md](../docs/models/minimax-h3-image_zh-cn.md)。
+- `reuseReferenceKv`（可选，近似，`true`/`false`）：图片的注意力键值只在第一步计算，之后每一步只计算提示词和新图片的行，每步耗时约与其行数成比例，但结果可能受影响。保存的键值每个参考图行约占 1.4 MB 设备内存；放不下时该请求不复用键值并记录原因。`/api/models` 在 `image.reuseReferenceKv` 中给出是否支持（已加载模型及其后端支持时为 true：单设备上的 ggml_cuda、ggml_metal 或 ggml_cpu）；其他情况以及 `/api/image-generate` 会以 400 拒绝该字段。见 [docs/models/minimax-h3-image_zh-cn.md](../docs/models/minimax-h3-image_zh-cn.md)。
 - `seed` 按 MiniMax 的顺序从同一个 CPU torch 生成器依次抽取：每张参考图的 VAE 采样、目标图的噪声、每张参考图的噪声。
 - 以下请求在任何计算之前即被拒绝并说明原因：超过 16 张参考图、参考图某边小于 32 像素（400），以及参考图使文本编码
   或去噪一步所需显存超过设备空闲显存的编辑（507，与设备容纳不下的任何请求相同；消息会给出行数并建议减少参考图数量或缩小参考图）。
