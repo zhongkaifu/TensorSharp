@@ -35,6 +35,8 @@
   "settings.generation.reasoning.detail": "各チャットの開始時から、モデルの思考を表示します。",
   "settings.generation.speculative.title": "投機的デコード",
   "settings.generation.speculative.detail": "先の数トークンを予測してまとめて確認することで、同じ回答を高速に生成します。コードやファイルを引用する回答で特に効果があります。効果がない間はエンジンが自動で無効にします。対応していないモデルもあります。次の回答から適用されます。",
+  "settings.generation.fastReferences.title": "小さな写真で高速編集",
+  "settings.generation.fastReferences.detail": "MiniMax-H3-Image：1024 ピクセル未満の参照写真を拡大せず、元のサイズに近いまま（最小 512）使うため、小さな写真を使う編集がかなり速くなります。モデルは 1024 ピクセルの参照画像で学習されているので、結果の構図が変わることがあります。既定ではオフです。ほかのモデルには影響しません。",
   "settings.downloads.section": "ダウンロード",
   "settings.downloads.cellular.title": "モバイル通信でダウンロード",
   "settings.downloads.cellular.detail": "モデルのファイルは数 GB あります。初期状態ではオフのため、ダウンロードは Wi-Fi 接続を待ちます。",

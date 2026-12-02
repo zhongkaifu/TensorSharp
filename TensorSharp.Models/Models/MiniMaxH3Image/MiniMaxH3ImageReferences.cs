@@ -9,7 +9,9 @@
 // pipeline (main d5df05ed) conditions on them:
 //
 //   before_encoder.MiniMaxH3ImageEditResizeStep   bound_short_edge: the VAE copy to a short edge of 1024-2048, the vision
-//                                                 copy to exactly 1024, sides rounded to 32, PIL Lanczos on 8 bits
+//                                                 copy to exactly 1024, sides rounded to 32, PIL Lanczos on 8 bits (an opt-in
+//                                                 DiffusionRequest.ReferenceFloor lowers the 1024 floor of both copies: a
+//                                                 smaller picture keeps its own size down to that floor)
 //   encoders (Qwen3-VL processor)                 the vision copy's smart resize (multiples of 32, 65,536..16,777,216 px)
 //   encoders.MiniMaxH3ImageEditVaeEncoderStep     the VAE copy cropped to whole 16-pixel cells; a posterior sample drawn off
 //                                                 the request's generator, rounded to float16, cropped to whole 2x2 patches
@@ -37,6 +39,11 @@ namespace TensorSharp.Models.MiniMaxH3Image
 
         /// <summary>The vision copy's short edge (vision_min_short_edge = vision_max_short_edge).</summary>
         public const int VisionShortEdge = 1024;
+
+        /// <summary>The lowest reference floor a request may ask for (<see cref="DiffusionRequest.ReferenceFloor"/>): a 256 x 256
+        /// copy is the Qwen3-VL processor's smallest (<see cref="VisionMinPixels"/>). The largest is the pipeline's own floor,
+        /// <see cref="VaeMinShortEdge"/> = <see cref="VisionShortEdge"/> = 1024.</summary>
+        public const int MinReferenceFloor = 256;
 
         /// <summary>The Qwen3-VL image processor's pixel bounds (processor/preprocessor_config.json size).</summary>
         public const long VisionMinPixels = 65_536, VisionMaxPixels = 16_777_216;
@@ -102,15 +109,17 @@ namespace TensorSharp.Models.MiniMaxH3Image
         internal static int RoundToMultiple(double value, int multiple) =>
             (int)Math.Round(value / multiple, MidpointRounding.ToEven) * multiple;
 
-        /// <summary>The size of reference <paramref name="index"/>'s VAE copy, before its crop to whole cells.</summary>
-        public static (int Width, int Height) VaeCopySize(int width, int height) =>
-            BoundShortEdge(width, height, VaeMinShortEdge, VaeMaxShortEdge);
+        /// <summary>The size of a reference's VAE copy, before its crop to whole cells: its short edge bounded to
+        /// <paramref name="floor"/>..2048 (diffusers' 1024..2048 by default).</summary>
+        public static (int Width, int Height) VaeCopySize(int width, int height, int floor = VaeMinShortEdge) =>
+            BoundShortEdge(width, height, floor, VaeMaxShortEdge);
 
         /// <summary>The vision tower's input size for a picture of <paramref name="width"/> x <paramref name="height"/>: the
-        /// 1024 short edge, then the processor's smart resize.</summary>
-        public static (int Width, int Height) VisionCopySize(int width, int height)
+        /// short edge bounded to <paramref name="floor"/>..1024 (exactly 1024 by default, diffusers' bound), then the
+        /// processor's smart resize.</summary>
+        public static (int Width, int Height) VisionCopySize(int width, int height, int floor = VisionShortEdge)
         {
-            var (w, h) = BoundShortEdge(width, height, VisionShortEdge, VisionShortEdge);
+            var (w, h) = BoundShortEdge(width, height, floor, VisionShortEdge);
             return SmartResize(w, h);
         }
 
@@ -141,10 +150,17 @@ namespace TensorSharp.Models.MiniMaxH3Image
 
         // ---- IReferencePolicy
 
-        public PresentedImage ForVision(RgbImage image, int index)
+        public PresentedImage ForVision(RgbImage image, int index) => Vision(image, index, VisionShortEdge);
+
+        /// <summary>The vision copy with <paramref name="request"/>'s reference floor: a picture whose short edge lies between
+        /// the floor and 1024 keeps its size (rounded to the processor's 32-pixel grid) instead of being scaled up to 1024.</summary>
+        public PresentedImage ForVision(RgbImage image, int index, DiffusionCanvas canvas, DiffusionRequest request) =>
+            Vision(image, index, request?.ReferenceFloor ?? VisionShortEdge);
+
+        private static PresentedImage Vision(RgbImage image, int index, int floor)
         {
             CheckSides(image, index);
-            var (bw, bh) = BoundShortEdge(image.Width, image.Height, VisionShortEdge, VisionShortEdge);
+            var (bw, bh) = BoundShortEdge(image.Width, image.Height, floor, VisionShortEdge);
             RgbImage bounded = bw == image.Width && bh == image.Height && image.Alpha == null ? image : PillowResize(image, bw, bh);
             var (vw, vh) = SmartResize(bw, bh);
             if ((long)vw * vh > MiniMaxH3.MiniMaxH3VisionEncoder.MaxPixels)
@@ -157,10 +173,16 @@ namespace TensorSharp.Models.MiniMaxH3Image
 
         /// <summary>The VAE copy: bounded to a 1024-2048 short edge, then cropped at the top left to whole 16-pixel cells
         /// (a reference keeps its own size; it is never resized to the output).</summary>
-        public RgbImage ForVae(RgbImage image, int index)
+        public RgbImage ForVae(RgbImage image, int index) => Vae(image, index, VaeMinShortEdge);
+
+        /// <summary>The VAE copy with <paramref name="request"/>'s reference floor (its short edge bounded to floor..2048).</summary>
+        public RgbImage ForVae(RgbImage image, int index, DiffusionCanvas canvas, DiffusionRequest request) =>
+            Vae(image, index, request?.ReferenceFloor ?? VaeMinShortEdge);
+
+        private static RgbImage Vae(RgbImage image, int index, int floor)
         {
             CheckSides(image, index);
-            var (w, h) = VaeCopySize(image.Width, image.Height);
+            var (w, h) = VaeCopySize(image.Width, image.Height, floor);
             RgbImage copy = w == image.Width && h == image.Height && image.Alpha == null ? image : PillowResize(image, w, h);
             int cw = copy.Width / Downsample * Downsample, ch = copy.Height / Downsample * Downsample;
             return cw == copy.Width && ch == copy.Height ? copy : Crop(copy, cw, ch);

@@ -332,6 +332,9 @@ namespace
         // requests GGML_PREC_Q8 for src1 of every MUL_MAT and MUL_MAT_ID on an NVFP4 matrix. Set before the first node.
         bool q8_nvfp4_activations = false;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
+        // CONV_2D nodes the platform's convolution library executes (MPSGraph on Metal, cuDNN on CUDA) between ggml views of
+        // the rest of the graph (tsg::graph_compute_fast_conv): GraphOp.Conv2d where tsg::fast_conv_enabled.
+        int fast_convs = 0;
 #if defined(TSG_GGML_USE_CUDA)
         // Inkling 2's fused nodes (try_serve_inkling) and their descriptors (the nodes' userdata, so their addresses must
         // not move): a graph holding any runs on the TensorSharp fused-op backend that wraps ggml-cuda.
@@ -1177,6 +1180,23 @@ namespace
             need(2);
             ggml_tensor* kernel = src(0);
             ggml_tensor* x = src(1);
+            // The platform's convolution as one CONV_2D node the run hands to it, at the kernel's precision (an F32 kernel
+            // convolves in F32): the im2col lowering below materializes 9x the activation (a 256-pixel tile's first level:
+            // 302 MB of F32 columns) before its product starts. MPSGraph on Metal (TS_VAE_MPS_CONV=0 opts out): MiniMax-H3-
+            // Image's encoder, M5 Pro, 201 tiles 31.2 -> 19.3 s. cuDNN on CUDA only with TS_VAE_CUDNN_CONV=1: each of its
+            // convolutions runs between two synchronizations, and the same encode on an A40 took 7.39 s against 5.05 s. A
+            // shape the library refuses runs on ggml's own CONV_2D kernel.
+            if (graph_backend(g) == g_backend && x->type == GGML_TYPE_F32 && ipar(4, 1) == 1 && ipar(5, 1) == 1 &&
+                (kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16) && tsg::fast_conv_enabled(false))
+            {
+                ggml_tensor* k = ggml_is_contiguous(kernel) ? kernel : ggml_cont(ctx, kernel);
+                ggml_tensor* xin = ggml_is_contiguous(x) ? x : ggml_cont(ctx, x);
+                ggml_tensor* y = ggml_conv_2d_direct(ctx, k, xin, static_cast<int>(ipar(0, 1)), static_cast<int>(ipar(1, 1)),
+                                                     static_cast<int>(ipar(2, 0)), static_cast<int>(ipar(3, 0)), 1, 1);   // [OW, OH, OC, N]
+                y->op_params[tsg::k_conv_full_precision_param] = kernel->type == GGML_TYPE_F32 ? 1 : 0;
+                g->fast_convs++;
+                return y;
+            }
             ggml_tensor* cols = ggml_im2col(ctx, kernel, x, static_cast<int>(ipar(0, 1)), static_cast<int>(ipar(1, 1)),
                                             static_cast<int>(ipar(2, 0)), static_cast<int>(ipar(3, 0)), static_cast<int>(ipar(4, 1)),
                                             static_cast<int>(ipar(5, 1)), true,
@@ -3241,6 +3261,15 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
 #endif
+        else if (g->fast_convs > 0)
+        {
+            // The convolutions on the platform's library, the stretches between them as ggml views; synchronous (and
+            // profiled under TS_GGML_NODE_PROFILE). The graph is on the process's backend (build_op checked).
+            const std::uint64_t errors_before = g_ggml_error_count.load(std::memory_order_acquire);
+            status = tsg::graph_compute_fast_conv(g->graph, "graph builder conv");
+            if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
+                g_backend_compute_failed.store(true, std::memory_order_release);
+        }
         else if (graph_node_profile_enabled())
         {
             status = graph_compute_profiled(graph_backend(g), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill");

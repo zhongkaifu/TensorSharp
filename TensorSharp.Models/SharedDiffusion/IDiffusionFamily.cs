@@ -26,6 +26,11 @@ namespace TensorSharp.Models.SharedDiffusion
         string DisplayName { get; }
 
         DiffusionGeometry Geometry { get; }
+
+        /// <summary>The <see cref="DiffusionRequest.ReferenceFloor"/> values the family takes (the largest is its own
+        /// floor), or null when it scales its references by rules a request does not change (the default).</summary>
+        (int Min, int Max)? ReferenceFloorRange => null;
+
         DiffusionGuidance Guidance { get; }
         SamplingRecipe DefaultRecipe { get; }
         IReferencePolicy References { get; }
@@ -161,6 +166,16 @@ namespace TensorSharp.Models.SharedDiffusion
         /// <summary>The VAE's copy of reference <paramref name="index"/> for a request that samples on <paramref name="canvas"/>;
         /// the default is <see cref="ForVae(RgbImage, int)"/>.</summary>
         RgbImage ForVae(RgbImage image, int index, DiffusionCanvas canvas) => ForVae(image, index);
+
+        /// <summary>The vision tower's copy for <paramref name="request"/>, which may lower the family's reference floor
+        /// (<see cref="DiffusionRequest.ReferenceFloor"/>, validated against <see cref="IDiffusionFamily.ReferenceFloorRange"/>);
+        /// the default ignores the request.</summary>
+        PresentedImage ForVision(RgbImage image, int index, DiffusionCanvas canvas, DiffusionRequest request) =>
+            ForVision(image, index, canvas);
+
+        /// <summary>The VAE's copy for <paramref name="request"/> (see <see cref="ForVision(RgbImage, int, DiffusionCanvas,
+        /// DiffusionRequest)"/>); the default ignores the request.</summary>
+        RgbImage ForVae(RgbImage image, int index, DiffusionCanvas canvas, DiffusionRequest request) => ForVae(image, index, canvas);
 
         /// <summary>The reference's token rows from its posterior, drawing the posterior sample from
         /// <paramref name="noise"/> (before the target noise).</summary>

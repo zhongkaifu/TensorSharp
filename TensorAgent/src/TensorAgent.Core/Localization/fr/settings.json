@@ -35,6 +35,8 @@
   "settings.generation.reasoning.detail": "Commencez chaque discussion avec le raisonnement du modèle visible.",
   "settings.generation.speculative.title": "Décodage spéculatif",
   "settings.generation.speculative.detail": "Anticipe quelques tokens et les vérifie en une seule passe : la même réponse, plus vite pour le code et les réponses citant un fichier. Le moteur le désactive automatiquement s’il n’apporte rien ; certains modèles ne le prennent pas en charge. S’applique dès la prochaine réponse.",
+  "settings.generation.fastReferences.title": "Retouches plus rapides avec de petites photos",
+  "settings.generation.fastReferences.detail": "MiniMax-H3-Image : une photo de référence de moins de 1024 pixels garde presque sa propre taille (jusqu'à 512) au lieu d'être agrandie, ce qui accélère nettement les retouches avec de petites photos. Le modèle a été entraîné sur des références de 1024 pixels : le cadrage du résultat peut changer. Désactivé par défaut ; les autres modèles ne sont pas concernés.",
   "settings.downloads.section": "Téléchargements",
   "settings.downloads.cellular.title": "Télécharger via le réseau mobile",
   "settings.downloads.cellular.detail": "Les fichiers des modèles pèsent plusieurs gigaoctets. Désactivé par défaut pour que les téléchargements attendent le Wi-Fi.",

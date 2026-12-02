@@ -47,6 +47,14 @@ namespace TensorSharp.Models.SharedDiffusion
         /// <summary>Return the first reference's exact pixel size.</summary>
         public bool KeepSourceSize { get; init; }
 
+        /// <summary>
+        /// The short side, in pixels, below which the references' copies are scaled up, in place of the family's own (null:
+        /// the family's; MiniMax-H3-Image's is 1024, diffusers' bound). An opt-in for speed: a smaller reference keeps
+        /// fewer rows in the text encoder and the denoiser. Only a family that declares
+        /// <see cref="IDiffusionFamily.ReferenceFloorRange"/> takes one; the others refuse it.
+        /// </summary>
+        public int? ReferenceFloor { get; init; }
+
         public long Seed { get; init; }
         public int Steps { get; init; }
         public float Cfg { get; init; }
@@ -133,6 +141,18 @@ namespace TensorSharp.Models.SharedDiffusion
         public double Decode { get; init; }
         public double Composite { get; init; }
         public double Total { get; init; }
+
+        /// <summary>Rows of the (positive) conditioning the denoiser read.</summary>
+        public int ConditioningRows { get; init; }
+
+        /// <summary>Whether the conditioning came from an earlier request's encode of the same prompt and pictures (the
+        /// conditioner did not run).</summary>
+        public bool ReusedConditioning { get; init; }
+
+        /// <summary>VAE encodes (reference posteriors and a mask's source) that an earlier request's encode of the same
+        /// picture answered, and those the VAE ran.</summary>
+        public int ReusedEncodes { get; init; }
+        public int RanEncodes { get; init; }
     }
 
     /// <summary>What a request actually ran: what every host prints and records.</summary>

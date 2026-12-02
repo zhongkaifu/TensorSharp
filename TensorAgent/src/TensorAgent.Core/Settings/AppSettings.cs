@@ -157,6 +157,16 @@ public sealed class AppSettings
     [JsonPropertyName("toolTimeoutSeconds")] public int ToolTimeoutSeconds { get; set; } = 120;
 
     /// <summary>
+    /// Faster edits with small reference photos: an edit asks the image model to keep a reference photo near its own
+    /// size, down to <see cref="Hosting.ImageTurns.FastReferenceFloor"/> pixels on its short side, instead of scaling it
+    /// up to the model's own 1024. Only MiniMax-H3-Image takes it (IImageGenerationModel.ReferenceFloorRange); other
+    /// models are asked as before. Off by default: the model was trained on 1024-pixel references, and a smaller one
+    /// can change how a picture is framed (docs/models/minimax-h3-image.md, Reference floor). Written by the Settings
+    /// screen alone; the page's settings save keeps what is stored.
+    /// </summary>
+    [JsonPropertyName("fastImageReferences")] public bool FastImageReferences { get; set; }
+
+    /// <summary>
     /// The LoRA plug-ins (<see cref="Catalog.LoraCatalog"/>) applied to every picture the
     /// image model makes, in the order they were turned on. Applied before the next picture,
     /// not to one already being made. An id this build does not know is kept and skipped:

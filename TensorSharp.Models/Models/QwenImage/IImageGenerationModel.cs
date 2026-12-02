@@ -35,6 +35,10 @@ namespace TensorSharp.Models.QwenImage
         /// </summary>
         long MinimumGenerationArea => 0;
 
+        /// <summary>The reference floors an edit may ask for (<see cref="QwenImageParams.ReferenceFloor"/>; the largest is the
+        /// model's own), or null when the model scales its references by rules a request does not change.</summary>
+        (int Min, int Max)? ReferenceFloorRange => null;
+
         RgbImage GenerateImage(string prompt, QwenImageParams p = null);
 
         RgbImage EditImage(string prompt, IReadOnlyList<RgbImage> inputs, QwenImageParams p);

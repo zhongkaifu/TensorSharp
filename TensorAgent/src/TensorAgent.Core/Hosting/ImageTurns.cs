@@ -64,6 +64,19 @@ public static partial class ImageTurns
     public static long TurnArea(long minimumGenerationArea) => Math.Max(DefaultTargetArea, minimumGenerationArea);
 
     /// <summary>
+    /// The reference floor an edit asks for with the Settings screen's faster edits on (AppSettings.FastImageReferences):
+    /// a reference photo keeps its own size down to a 512-pixel short side instead of being scaled up to the model's
+    /// 1024. On an M5 Pro a pDMD edit of a kitchen with a 448-pixel teapot took 40.1 s instead of 64.8 s and kept the
+    /// picture's framing where the photo's own 448 pixels did not (docs/models/minimax-h3-image.md, Reference floor).
+    /// </summary>
+    public const int FastReferenceFloor = 512;
+
+    /// <summary>The reference floor a turn sends: the one the app's settings ask for (<paramref name="asked"/>), on an edit, to
+    /// a model that takes one (<paramref name="range"/>), within its range; otherwise none (the model's own).</summary>
+    internal static int? ReferenceFloorFor(bool editing, int? asked, (int Min, int Max)? range) =>
+        editing && asked is int floor && range is { } r ? Math.Clamp(floor, r.Min, r.Max) : null;
+
+    /// <summary>
     /// Where a chat turn's frames come from: the image service when the loaded model
     /// makes pictures, the video service (<see cref="VideoTurns"/>) when it makes clips,
     /// the chat service otherwise.
@@ -105,11 +118,13 @@ public static partial class ImageTurns
     /// </summary>
     /// <param name="MinimumArea">The applied speed plug-in's generation floor where it replaces the model's
     /// (<see cref="Catalog.CatalogLora.MinGenerationArea"/>: pDMD samples at the size asked), or null.</param>
+    /// <param name="ReferenceFloor">The reference floor the app's settings ask an edit for (<see cref="FastReferenceFloor"/>),
+    /// or null; sent only to a model that takes one, within its range.</param>
     public sealed record Preparation(string? Error, IReadOnlyList<LoraSpec> Specs, IReadOnlyList<string> Loras,
-        long? MinimumArea = null)
+        long? MinimumArea = null, int? ReferenceFloor = null)
     {
-        public static Preparation Ready(IReadOnlyList<LoraSpec> specs, IReadOnlyList<string> loras, long? minimumArea = null) =>
-            new(null, specs, loras, minimumArea);
+        public static Preparation Ready(IReadOnlyList<LoraSpec> specs, IReadOnlyList<string> loras, long? minimumArea = null,
+            int? referenceFloor = null) => new(null, specs, loras, minimumArea, referenceFloor);
         public static Preparation Refused(string error) => new(error, Array.Empty<LoraSpec>(), Array.Empty<string>());
     }
 
@@ -181,6 +196,7 @@ public static partial class ImageTurns
         // 1 MP pDMD was distilled at): the turn asks for what that schedule makes.
         if (prepared?.MinimumArea is { } pluginFloor)
             plan = plan with { Area = TurnArea(pluginFloor) };
+        plan = plan with { ReferenceFloor = ReferenceFloorFor(plan.Editing, prepared?.ReferenceFloor, chat.LoadedImageModelReferenceFloorRange) };
 
         // Before the first step, so the page can say what it is doing while it does it. A turn
         // the GPU gate runs again plans again and sends this again; the page keeps the last.

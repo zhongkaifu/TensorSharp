@@ -696,6 +696,8 @@ public static partial class WebUiRoutes
                 updated.ImageLoras = current.ImageLoras;
                 updated.UiLanguage = current.UiLanguage;
                 updated.ModelCacheDirectory = current.ModelCacheDirectory;
+                // The Settings screen's as well (the page has no control for it).
+                updated.FastImageReferences = current.FastImageReferences;
                 return updated;
             });
             // Applied, not merely stored. Saving alone is what made "Allow network

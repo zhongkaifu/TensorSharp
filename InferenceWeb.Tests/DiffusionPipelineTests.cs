@@ -164,6 +164,12 @@ public sealed class DiffusionPipelineTests
         public PresentedImage ForVision(RgbImage image, int index) => new(image, index);
         public RgbImage ForVae(RgbImage image, int index) => image;
 
+        public RgbImage ForVae(RgbImage image, int index, DiffusionCanvas canvas, DiffusionRequest request)
+        {
+            if (request.ReferenceFloor is int floor) family.Events.Add($"reference floor {floor}");
+            return image;
+        }
+
         public LatentRef FromPosterior(LatentPosterior posterior, int index, INoiseSource noise)
         {
             family.Events.Add($"posterior {index}");
@@ -202,6 +208,7 @@ public sealed class DiffusionPipelineTests
             LatentChannels = 2, VaeFactor = 4, Patch = 1, SizeMultiple = 8, DefaultWidth = 32, DefaultHeight = 16, MaxReferences = 2,
         };
         public DiffusionGuidance Guidance { get; init; } = DiffusionGuidance.None;
+        public (int Min, int Max)? ReferenceFloorRange { get; init; }
         public SamplingRecipe DefaultRecipe { get; init; } = new()
         {
             Schedule = DiffusionSchedule.ComfySimpleOverGrid, Steps = 3, Grid = new[] { 1f, 0.7f, 0.3f, 0f }, Heads = HeadPolicy.GridInterval,
@@ -439,6 +446,107 @@ public sealed class DiffusionPipelineTests
         using (var p = Pipeline(edit))
             p.Run(new DiffusionRequest { Seed = 9, References = new[] { new DiffusionReference(Picture(32, 16, (_, _) => 0f)) } });
         Assert.NotEqual(t2i.Vae.LastDecoded.Data, edit.Vae.LastDecoded.Data);
+    }
+
+    // ---- work a later request presents again
+
+    private static DiffusionRequest Edit(string prompt, long seed, params RgbImage[] pictures) => new()
+    {
+        Prompt = prompt, Seed = seed, References = pictures.Select(p => new DiffusionReference(p)).ToArray(),
+    };
+
+    [Fact]
+    public void ARepeatedEditReusesItsConditioningAndPosteriorsAndDrawsTheSameBits()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f), b = Picture(8, 16, (_, y) => y * .02f);
+        var family = new FakeFamily();
+        using var pipeline = Pipeline(family);
+        DiffusionResult first = pipeline.Run(Edit("edit", 5, a, b));
+        Assert.False(first.Timings.ReusedConditioning);
+        Assert.Equal((0, 2), (first.Timings.ReusedEncodes, first.Timings.RanEncodes));
+        family.Events.Clear();
+
+        // Another seed: the stream's draws are the request's own, the encodes are not repeated.
+        DiffusionResult second = pipeline.Run(Edit("edit", 6, a, b));
+        Assert.DoesNotContain(family.Events, e => e.StartsWith("condition", StringComparison.Ordinal) || e.StartsWith("encode", StringComparison.Ordinal));
+        Assert.Equal(new[] { "posterior 0", "noise 16", "posterior 1", "noise 16", "noise 64" }, family.Events.Take(5));
+        Assert.True(second.Timings.ReusedConditioning);
+        Assert.Equal((2, 0), (second.Timings.ReusedEncodes, second.Timings.RanEncodes));
+        Assert.Equal(1, second.Timings.ConditioningRows);
+
+        // The same bits as a pipeline that never saw the first request.
+        var fresh = new FakeFamily();
+        using var other = Pipeline(fresh);
+        other.Run(Edit("edit", 6, a, b));
+        Assert.Equal(Bits(fresh.Vae.LastDecoded.Data), Bits(family.Vae.LastDecoded.Data));
+        Assert.Equal((1, 1L, 2, 2L), pipeline.MemoStats);
+    }
+
+    [Fact]
+    public void ANewPromptOrPictureEncodesOnlyWhatChanged()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f), b = Picture(8, 16, (_, y) => y * .02f);
+        RgbImage c = Picture(8, 16, (_, y) => y * .03f);
+        var family = new FakeFamily();
+        using var pipeline = Pipeline(family);
+        pipeline.Run(Edit("edit", 5, a, b));
+
+        family.Events.Clear();
+        pipeline.Run(Edit("another edit", 5, a, b));
+        Assert.Contains("condition 'another edit' 2", family.Events);
+        Assert.DoesNotContain(family.Events, e => e.StartsWith("encode", StringComparison.Ordinal));
+
+        // A new second picture: its own encode; the first picture's posterior is the memo's, and the conditioning (whose
+        // pictures changed) is encoded again.
+        family.Events.Clear();
+        DiffusionResult result = pipeline.Run(Edit("edit", 5, a, c));
+        Assert.Contains("condition 'edit' 2", family.Events);
+        Assert.Equal(new[] { "encode 8x16" }, family.Events.Where(e => e.StartsWith("encode", StringComparison.Ordinal)));
+        Assert.Equal((1, 1), (result.Timings.ReusedEncodes, result.Timings.RanEncodes));
+    }
+
+    [Fact]
+    public void AMemoHandsOutCopiesAndKeepsItsBounds()
+    {
+        var memo = new LruMemo<float[]>(2, 64, v => v.LongLength * sizeof(float), v => (float[])v.Clone());
+        float[] kept = { 1f, 2f };
+        memo.Add("a", kept);
+        kept[0] = 9f;                                   // the caller's array is not the memo's
+        Assert.True(memo.TryGet("a", out float[] got));
+        got[1] = 7f;                                    // nor is what it hands out
+        Assert.True(memo.TryGet("a", out float[] again));
+        Assert.Equal(new[] { 1f, 2f }, again);
+        memo.Add("b", new float[4]);
+        memo.Add("c", new float[4]);                    // three entries: the least recent ("a") goes
+        Assert.False(memo.TryGet("a", out _));
+        memo.Add("d", new float[17]);                   // larger than the byte bound alone: not kept
+        Assert.False(memo.TryGet("d", out _));
+        Assert.Equal(2, memo.Count);
+        Assert.NotEqual(ContentKey.Of(Picture(8, 8, (_, _) => 0f)), ContentKey.Of(Picture(8, 8, (x, _) => x == 7 ? 1e-7f : 0f)));
+        Assert.NotEqual(ContentKey.Of("p", new[] { "x", "y" }), ContentKey.Of("p", new[] { "y", "x" }));
+    }
+
+    [Fact]
+    public void OnlyAFamilyWithAReferenceFloorTakesOneWithinItsRange()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f);
+        DiffusionRequest Asking(int floor) => new() { Prompt = "edit", Seed = 5, References = new[] { new DiffusionReference(a) }, ReferenceFloor = floor };
+        var plain = new FakeFamily();
+        using (var p = Pipeline(plain))
+        {
+            var error = Assert.Throws<ArgumentException>(() => p.Run(Asking(512)));
+            Assert.Equal("Fake scales its references by its own rules; it takes no reference floor.", error.Message);
+            Assert.Empty(plain.Events);
+        }
+
+        var family = new FakeFamily { ReferenceFloorRange = (256, 1024) };
+        using var pipeline = Pipeline(family);
+        var low = Assert.Throws<ArgumentException>(() => pipeline.Run(Asking(128)));
+        Assert.Equal("Fake's reference floor must be between 256 and 1024 pixels (its own is 1024); got 128.", low.Message);
+        Assert.Throws<ArgumentException>(() => pipeline.Run(Asking(1100)));
+        Assert.Empty(family.Events);
+        pipeline.Run(Asking(512));
+        Assert.Equal("reference floor 512", family.Events[0]);
     }
 
     // ---- guidance and contracts

@@ -35,6 +35,8 @@
   "settings.generation.reasoning.detail": "Iniciar cada chat con el razonamiento del modelo visible.",
   "settings.generation.speculative.title": "Decodificación especulativa",
   "settings.generation.speculative.detail": "Anticipa algunos tokens y los comprueba en una pasada: la misma respuesta, más rápida en código y en respuestas que citan archivos. El motor la desactiva automáticamente cuando no aporta ventajas y algunos modelos no la admiten. Se aplica desde la próxima respuesta.",
+  "settings.generation.fastReferences.title": "Ediciones más rápidas con fotos pequeñas",
+  "settings.generation.fastReferences.detail": "MiniMax-H3-Image: una foto de referencia de menos de 1024 píxeles conserva casi su propio tamaño (hasta 512) en lugar de ampliarse, lo que hace bastante más rápidas las ediciones con fotos pequeñas. El modelo se entrenó con referencias de 1024 píxeles, así que el encuadre del resultado puede cambiar. Desactivado de forma predeterminada; no afecta a otros modelos.",
   "settings.downloads.section": "Descargas",
   "settings.downloads.cellular.title": "Descargar con datos móviles",
   "settings.downloads.cellular.detail": "Los archivos de los modelos ocupan varios gigabytes. Desactivado por defecto para que las descargas esperen a tener wifi.",

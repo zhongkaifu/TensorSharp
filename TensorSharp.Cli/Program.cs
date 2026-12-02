@@ -452,6 +452,7 @@ namespace TensorSharp.Cli
             var imageMask = new ImageMaskCliOptions();
             var audioCli = new AudioCliOptions();   // --language, --voice, --lyrics, ... (audio models)
             bool keepSourceSize = false;   // Qwen-Image-2.1 edit: return the first --image's exact size
+            int? referenceFloor = null;    // MiniMax-H3-Image edit: --reference-floor (the short side references are scaled up to)
             string audioPath = null;
             string videoPath = null;
             string mmProjPath = null;
@@ -564,6 +565,7 @@ namespace TensorSharp.Cli
                     case "--mask-foreground-matte":
                     case "--mask-crop-padding": imageMask.Read(args, ref i); break;
                     case "--keep-source-size": keepSourceSize = true; break;
+                    case "--reference-floor": referenceFloor = ParseReferenceFloor(args[++i]); break;
                     case "--prompt": editPrompt = args[++i]; break;
                     case "--cfg": cfgScale = float.Parse(args[++i]); cfgScaleSet = true; break;
                     case "--qwen-image-vae": qwenImageVaePath = args[++i]; break;
@@ -768,6 +770,8 @@ namespace TensorSharp.Cli
             int tpDegree = parallelism.TpDegree;
             imageMask.Validate(imagePathList.Count);
             ValidateKeepSourceSize(keepSourceSize, imagePathList.Count, imageWidth, imageHeight);
+            if (referenceFloor != null && imagePathList.Count == 0)
+                throw new ArgumentException("--reference-floor requires --image; it sets the size of the reference pictures' copies.");
 
             // `--mmproj none` is the server's spelling for "no projector", and a config
             // file's keys ARE flags: without this the CLI handed "none" to LoadProjectors
@@ -1195,6 +1199,7 @@ namespace TensorSharp.Cli
             imageMask.ValidateModel(model is TensorSharp.Models.QwenImage.IImageGenerationModel { SupportsEditMask: true });
             if (keepSourceSize && model is not TensorSharp.Models.QwenImage.IImageGenerationModel { SupportsImageEdit: true })
                 throw new ArgumentException("--keep-source-size requires an image model that edits (Qwen-Image-2.1, MiniMax-H3-Image).");
+            ValidateReferenceFloor(referenceFloor, model as TensorSharp.Models.QwenImage.IImageGenerationModel);
 
             // Speculator weights that ship as their own file (Gemma 4's
             // gemma4-assistant draft head, named with --draft-model) attach
@@ -1274,7 +1279,7 @@ namespace TensorSharp.Cli
                 }
                 string outPath = outputFile ?? (imagePathList.Count == 0 ? "generated.png" : "edited.png");
                 RunImageEdit(model, imageModel, imagePathList, prompt, outPath, diffusionStepsSet ? diffusionSteps : 0, cfgScaleSet ? cfgScale : 0f, diffusionSeed, imageWidth, imageHeight,
-                    negativePrompt, imageMask, keepSourceSize);
+                    negativePrompt, imageMask, keepSourceSize, referenceFloor);
                 return;
             }
 
@@ -2533,10 +2538,31 @@ namespace TensorSharp.Cli
                 throw new ArgumentException("--keep-source-size cannot be combined with --width/--height; it returns the first image's own size.");
         }
 
+        /// <summary>--reference-floor's value: a whole number of pixels (the model checks its range).</summary>
+        internal static int ParseReferenceFloor(string value)
+        {
+            if (!int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int floor))
+                throw new ArgumentException($"--reference-floor takes a whole number of pixels (for example 512), not '{value}'.");
+            return floor;
+        }
+
+        /// <summary>--reference-floor is MiniMax-H3-Image's: a model that does not take one (or one outside its range) is
+        /// refused once the model is known, before any picture is read.</summary>
+        internal static void ValidateReferenceFloor(int? floor, TensorSharp.Models.QwenImage.IImageGenerationModel model)
+        {
+            if (floor is not int value) return;
+            if (model?.ReferenceFloorRange is not { } range)
+                throw new ArgumentException("--reference-floor requires an image model that takes one (MiniMax-H3-Image); " +
+                                            $"{model?.ImageModelFamily ?? "this model"} scales its references by its own rules.");
+            if (value < range.Min || value > range.Max)
+                throw new ArgumentException($"--reference-floor must be between {range.Min} and {range.Max} pixels " +
+                                            $"({range.Max} is the model's own); got {value}.");
+        }
+
         static void RunImageEdit(ModelBase model, TensorSharp.Models.QwenImage.IImageGenerationModel imageModel,
             IReadOnlyList<string> imagePaths, string prompt, string outputPath, int steps, float cfgScale, int seed,
             int width = 0, int height = 0, string negativePrompt = null, ImageMaskCliOptions imageMask = null,
-            bool keepSourceSize = false)
+            bool keepSourceSize = false, int? referenceFloor = null)
         {
             foreach (var path in imagePaths)
             {
@@ -2562,6 +2588,7 @@ namespace TensorSharp.Cli
                 Height = height,
                 NegativePrompt = negativePrompt ?? " ",
                 KeepSourceSize = keepSourceSize,
+                ReferenceFloor = referenceFloor,
             };
             imageMask?.Apply(p);
             if (p.Mask != null)
@@ -2570,6 +2597,8 @@ namespace TensorSharp.Cli
                 Console.WriteLine($"  explicit output size {width}x{height}");
             if (keepSourceSize)
                 Console.WriteLine($"  keeping the source size {inputs[0].Width}x{inputs[0].Height}");
+            if (referenceFloor is int floor)
+                Console.WriteLine($"  reference floor {floor}: references keep their own size down to a {floor}-pixel short side");
             // The same generate_image span and duration metric the server records, named after the
             // model file. Nothing is current in the CLI, so the picture is the root of its own trace.
             using var image = TensorSharp.Models.QwenImage.ImageGenerationTelemetry.Start(

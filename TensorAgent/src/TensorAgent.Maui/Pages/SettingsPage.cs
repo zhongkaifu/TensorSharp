@@ -206,6 +206,11 @@ public sealed class SettingsPage : ContentPage
             Loc.T("settings.generation.speculative.detail"),
             settings.SpeculativeDecoding,
             on => Apply(s => s.SpeculativeDecoding = on)));
+        // Read by every picture turn (AgentAppHost.PrepareImageTurn), so saving is applying.
+        _body.Add(Switch(Loc.T("settings.generation.fastReferences.title"),
+            Loc.T("settings.generation.fastReferences.detail"),
+            settings.FastImageReferences,
+            on => _app.Settings.Update(s => { s.FastImageReferences = on; return s; })));
 
         _body.Add(Section(Loc.T("settings.downloads.section")));
 #if IOS

@@ -415,6 +415,8 @@ namespace TensorSharp.Chat
                     supportsEdit = imageModel.SupportsImageEdit,
                     supportsMask = imageModel.SupportsImageEdit && imageModel.SupportsEditMask,
                     minimumArea = imageModel.MinimumGenerationArea,
+                    // The referenceFloor values an edit may send (null: the model takes none).
+                    referenceFloor = imageModel.ReferenceFloorRange is { } floor ? new { min = floor.Min, max = floor.Max } : null,
                 }
                 : null;
 
@@ -1403,6 +1405,11 @@ namespace TensorSharp.Chat
         public long LoadedImageModelMinimumArea =>
             _svc.Model is TensorSharp.Models.QwenImage.IImageGenerationModel image ? image.MinimumGenerationArea : 0;
 
+        /// <summary>The reference floors the loaded image model's edits take
+        /// (<see cref="TensorSharp.Models.QwenImage.IImageGenerationModel.ReferenceFloorRange"/>), or null.</summary>
+        public (int Min, int Max)? LoadedImageModelReferenceFloorRange =>
+            _svc.Model is TensorSharp.Models.QwenImage.IImageGenerationModel image ? image.ReferenceFloorRange : null;
+
         /// <summary>The host's authoritative persistent Studio service, shared by chat tools and manual editing.</summary>
         public TensorSharp.Studio.StudioService Studio { get; set; }
 
@@ -1543,14 +1550,15 @@ namespace TensorSharp.Chat
 
         /// <summary>
         /// <c>POST /api/image-edit</c> with a JSON body: <c>{ imagePaths[] | imagePath,
-        /// prompt, steps?, cfg?, seed?, targetArea?, keepSourceSize?, maskPath?, maskMode?,
+        /// prompt, steps?, cfg?, seed?, targetArea?, keepSourceSize?, referenceFloor?, maskPath?, maskMode?,
         /// maskInvert?, maskFeather?, maskCrop?, maskCropPadding? }</c> where the paths are the
         /// bare server file names <c>/api/upload</c> returned. Runs the loaded Qwen-Image-2.1
         /// model and returns <c>{ ok, url, width, height, elapsedSeconds }</c>. With
         /// multiple images the first drives the output geometry and the prompt can
         /// reference them as "Picture 1", "Picture 2", ... in upload order. A mask applies
         /// only to the first image and retains its original canvas and unselected pixels;
-        /// <c>keepSourceSize</c> returns the first image's exact size without one.
+        /// <c>keepSourceSize</c> returns the first image's exact size without one; <c>referenceFloor</c> (MiniMax-H3-Image)
+        /// lowers the short side the images are scaled up to before the encoders read them.
         /// </summary>
         public Task<object> ImageEditAsync(JsonElement body, CancellationToken cancellationToken) =>
             ImageRequestAsync(body, generate: false, null, cancellationToken);
@@ -1598,6 +1606,8 @@ namespace TensorSharp.Chat
                     ? area.GetInt64() : p.ResolveTargetArea();
                 if (body.TryGetProperty("negativePrompt", out var negative)) p.NegativePrompt = negative.GetString() ?? " ";
                 if (body.TryGetProperty("keepSourceSize", out var keep)) p.KeepSourceSize = keep.GetBoolean();
+                if (body.TryGetProperty("referenceFloor", out var floor) && floor.ValueKind != JsonValueKind.Null)
+                    p.ReferenceFloor = floor.GetInt32();
                 if (body.TryGetProperty("maskMode", out var mode))
                     p.MaskMode = mode.GetString()?.ToLowerInvariant() switch
                     {
@@ -1650,6 +1660,8 @@ namespace TensorSharp.Chat
                 throw new WebUiRequestRejectedException(400, new { error = "Masks require an input image and /api/image-edit." });
             if (generate && body.TryGetProperty("keepSourceSize", out var keep) && keep.ValueKind == JsonValueKind.True)
                 throw new WebUiRequestRejectedException(400, new { error = "keepSourceSize requires an input image and /api/image-edit." });
+            if (generate && body.TryGetProperty("referenceFloor", out var floor) && floor.ValueKind != JsonValueKind.Null)
+                throw new WebUiRequestRejectedException(400, new { error = "referenceFloor sets the size of reference images' copies; it requires an input image and /api/image-edit." });
             if (generate && ((body.TryGetProperty("imagePaths", out var images)
                     && images.ValueKind != JsonValueKind.Null
                     && (images.ValueKind != JsonValueKind.Array || images.GetArrayLength() > 0))

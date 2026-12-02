@@ -207,6 +207,41 @@ DiT, (VAE copy / 32)² rows (1,024 for a 1024x1024 copy, 4,096 for 2048x2048). S
 1024x1024 references beside a 2048x2048 target are about 37,000 DiT rows, nine times a
 text-to-image step's; attention grows with the square.
 
+### Reference floor (opt-in)
+
+```bash
+TensorSharp.Cli --config config/minimax-h3-image-q4km.json --lora config/lora/minimax-h3-image-pdmd-2step.json \
+  --image kitchen.png --image teapot-448.png --width 1024 --height 1024 --reference-floor 512 \
+  --prompt "Put the blue teapot from <Picture 2> on the center of the wooden table in <Picture 1>." --output edit.png
+```
+
+MiniMax's pipeline scales every reference up to a 1024-pixel short side (both copies above), so a 384x384 photo costs
+the rows of a 1024x1024 one: about 1,024 text rows and 1,024 DiT rows. `--reference-floor N` (the request field
+`referenceFloor`, 256 to 1024) lowers that floor: a picture whose short side lies between N and 1024 keeps its own
+size (the vision copy rounded to the processor's 32-pixel grid), a smaller one is scaled up to N, and a larger one is
+treated as before. Unset, every copy is diffusers' own, byte for byte. Only MiniMax-H3-Image takes it (`/api/models`
+reports `image.referenceFloor: { "min": 256, "max": 1024 }`); other models refuse it, as does a request without
+pictures. In a cropped masked edit `<Picture 1>` is the crop, so a small crop keeps its size too. The TensorAgent app
+sends 512 with **Faster edits with small photos** on (Settings; off by default).
+
+Measured with Q4_K_M, the same seeds, against the default floor (`ggml_metal` on the M5 Pro, `ggml_cuda` on the A40):
+
+| Edit | Default (1024) | Floor 512 | Own size (256) |
+|---|---:|---:|---:|
+| pDMD, 1024x1024: kitchen 1024x1024 + teapot 448x448, M5 Pro | 64.8 s | 40.1 s | 38.6 s |
+| pDMD, 1024x1024: kitchen + cat 320x320 + teapot 448x448, M5 Pro | 96.7 s | | 41.7 s |
+| pDMD, crop of a 1254x1254 sticker + two 384x384 references, M5 Pro | 163.0 s | | 62.2 s |
+| the same, A40 | 33.1 s | | 19.2 s |
+| six steps, 2048x2048: kitchen + teapot 448, A40 | 39.8 s | | 31.2 s |
+| six steps, 2048x2048: kitchen + man 384x384, A40 | 40.1 s | | 30.7 s |
+
+The time goes where the rows go: in the sticker edit the conditioning fell from 3,259 rows to 533 and a step from 54.4 s
+to 20.9 s. The pictures kept their subjects, objects and light in 7 of 8 runs at the photos' own size (four edits, two
+seeds, the same on both backends). In the eighth (the kitchen and the 448-pixel teapot, seed 2) the model reframed
+the scene as a close-up of the teapot, on both backends; at a floor of 512 that seed kept the kitchen's framing, as did
+seed 1. The model was trained on 1024-pixel references, so a smaller one can change a result in ways the default does
+not; 512 is the tested value, and the floor stays opt-in.
+
 ### Masked edits
 
 ```bash
@@ -711,6 +746,30 @@ two more F32 rows of the hidden width a packed row (calibrated to the A40 peaks 
 1.08x the earlier estimate, Q4_K_M with sixteen 1.1 GB over its plan). By that check bf16 with sixteen references still
 needs about 53.7 GB of the A40's 48.0 GB and Q8_0 with sixteen about 51.4 GB of the M5 Pro's 40.2 GB, so both are refused;
 bf16's composition of two 2048x2048 references needs about 45.5 GB, is no longer refused, and has not been run since.
+
+### Repeated pictures
+
+A server, the TensorAgent app or any host that keeps the model loaded keeps what an edit repeats: the conditioning
+by its prompt and pictures, each picture's VAE posterior and each picture's vision-tower output, all by the SHA-256
+of their bytes (a few entries and at most 768, 256 and 512 MB). Each is a pure function of those bytes and the
+weights, so a request that presents them again gets the same bits without the phase: another seed, mask or strength
+skips the text encoder, the vision tower and the VAE encoder, and a new prompt with the same pictures skips the last
+two. Measured on a pDMD edit with three references (a crop of a 1254x1254 sticker and two 384x384 pictures, Q4_K_M),
+four requests to one server:
+
+| Request | M5 Pro, before | M5 Pro, now | A40, before | A40, now |
+|---|---:|---:|---:|---:|
+| first | 165.3 s | 148.4 s | 32.2 s | 32.1 s |
+| another seed | 160.4 s | 108.5 s | 24.8 s | 15.3 s |
+| another prompt | 159.1 s | 125.5 s | 25.1 s | 19.7 s |
+| the first again | 158.3 s | 109.3 s | 25.0 s | 15.4 s |
+
+Every picture is the one a fresh process makes (the reseeded edit's PNG sha256 equals a new process's at that seed on
+the M5 Pro; on the A40 all four equal the earlier build's). On `ggml_metal` the VAE encoder's convolutions now run on
+MPSGraph over ggml-metal's own buffers (no host staging), as the Wan and Qwen-Image VAEs' do: the sticker edit's 201
+tiles took 19.3 s instead of 31.2 s, a change of rounding only (53.4 dB PSNR inside the selection, the kept pixels
+byte for byte). On `ggml_cuda` cuDNN took 7.39 s against ggml's 5.05 s for the same tiles (each convolution runs
+between two synchronizations), so CUDA keeps ggml's convolutions unless `TS_VAE_CUDNN_CONV=1`.
 
 ### H100
 

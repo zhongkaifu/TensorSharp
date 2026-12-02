@@ -2013,6 +2013,13 @@ curl -X POST http://localhost:5000/api/image-edit \
   (`<Picture 1>`'s exact size), or `<Picture 1>`'s aspect ratio at `targetArea` (the
   default 2048×2048 area). A size under 2048×2048 is sampled on a 2048×2048-area canvas of
   the same aspect and resized back, as MiniMax's pipeline does.
+- `referenceFloor` (opt-in, 256–1024): the short side below which the pictures are scaled
+  up before the encoders read them (unset: 1024, MiniMax's own). A smaller picture keeps
+  its own size down to the floor, which makes an edit with small reference photos much
+  faster at some risk to the result; 512 is the tested value. `/api/models` reports the
+  values a model takes as `image.referenceFloor` (`{ "min": 256, "max": 1024 }`, or null for a
+  model that takes none, which refuses the field with 400). See
+  [docs/models/minimax-h3-image.md](../docs/models/minimax-h3-image.md#reference-floor-opt-in).
 - `seed` draws, from one CPU torch generator in MiniMax's order, each reference's VAE
   sample, then the picture's noise, then each reference's noise.
 - Refused before anything runs, with the reason: more than 16 references, a reference with
