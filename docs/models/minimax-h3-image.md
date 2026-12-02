@@ -594,6 +594,9 @@ and 15 s from disk on that VM, whose page cache cannot hold both). bf16 does not
 48 GB Mac at all (40.2 GB of weights against a 40.2 GB working set): use Q8_0 there. An
 H100-class card keeps everything, bf16 at 16 MP included.
 
+A host that keeps the model loaded also keeps the text encoder's keys and values for its last edits' picture rows, in
+host memory (at most 2 GiB; 1.25 GiB for a three-picture edit): see [Repeated pictures](#the-text-encoders-picture-rows).
+
 A picture the device cannot hold is refused before any phase runs: when its most
 demanding phase needs more than the device has free even with every other component
 released (that component's weights and its working memory), the CLI exits `2` with
@@ -807,7 +810,7 @@ by its prompt and pictures, each picture's VAE posterior and each picture's visi
 of their bytes (a few entries and at most 768, 256 and 512 MB). Each is a pure function of those bytes and the
 weights, so a request that presents them again gets the same bits without the phase: another seed, mask or strength
 skips the text encoder, the vision tower and the VAE encoder, and a new prompt with the same pictures skips the last
-two. Measured on a pDMD edit with three references (a crop of a 1254x1254 sticker and two 384x384 pictures, Q4_K_M),
+two (and, since, most of the text encoder: [its picture rows](#the-text-encoders-picture-rows)). Measured on a pDMD edit with three references (a crop of a 1254x1254 sticker and two 384x384 pictures, Q4_K_M),
 four requests to one server:
 
 | Request | M5 Pro, before | M5 Pro, now | A40, before | A40, now |
@@ -823,6 +826,81 @@ MPSGraph over ggml-metal's own buffers (no host staging), as the Wan and Qwen-Im
 tiles took 19.3 s instead of 31.2 s, a change of rounding only (53.4 dB PSNR inside the selection, the kept pixels
 byte for byte). On `ggml_cuda` cuDNN took 7.39 s against ggml's 5.05 s for the same tiles (each convolution runs
 between two synchronizations), so CUDA keeps ggml's convolutions unless `TS_VAE_CUDNN_CONV=1`.
+
+#### The text encoder's picture rows
+
+A new prompt with the same pictures still ran the whole text encoder. An edit's presentation is its pictures' rows
+("Picture i: ", the vision markers, a pad a merged patch) and then its prompt's: 3,125 and about 135 rows in the sticker
+edit, whose 50-layer trunk took 12 to 16 s of the M5 Pro's edit. The trunk is causal, so a picture row sees only the rows
+before it, and the picture rows' keys and values are the same function of the same pictures whatever the prompt. The
+host now keeps them: for its last edits (two, at most 2 GiB) every layer's keys and values of the picture rows (F32, as
+the trunk's attention holds them: 0.4 MB a row, 1.25 GiB for the sticker edit, so one entry at a time there) and their
+layer-50 rows. They are host memory, so they outlast the residency plan's release of the text encoder before the denoise,
+and they go with the model. An edit whose rows start the same (the same pictures in the same order, or only the same
+first pictures: a changed second picture reuses the first one's rows) computes only the rest against them, and keeps its
+own picture rows for the next edit. The text encoder takes no LoRA (the plug-ins update the denoiser's projections) and
+the cache belongs to the loaded encoder file on its backend, so nothing it keeps outlives the weights that made it.
+
+**Exact on `ggml_metal`, by default.** The trunk's attention runs in query blocks whose size and ends follow the whole
+sequence's length (at most 1 GiB of scores a block: 1,286 rows at 3,259 rows), so another prompt's encode gives a picture
+row another masked tail of keys. ggml-metal gives the row the same bits from either while both key spans are multiples
+of 4 or neither is (`kernel_soft_max`'s float4 variant sums a thread's share in four lanes, the scalar one in one), the
+row's block and the call are above 16 rows (`kernel_mul_mm`; the few-row kernels sum in another order), and the mask has
+the same type. The cache records each row's class, reuses rows only while the classes agree, and starts computing where
+the rest keeps at least 17 rows a block; the conditioning is then the fresh encode's byte for byte. Measured on one
+server (`TS_H3_TE_PREFIX_VERIFY=1` compares every reusing encode with a fresh one):
+
+| Prompt after the sticker edit's | Rows | Reused | Computed | Text (fresh 13.4-16.1 s) | Against a fresh encode |
+|---|---:|---:|---:|---:|---|
+| reworded (the gift and ribbon's colors) | 3,261 | 3,125 | 136 | 2.2-2.5 s | identical |
+| one word added (the last block's key span becomes a multiple of 4) | 3,260 | 2,572 | 688 | 4.7 s | identical |
+| three words added (the blocks become 1,285 rows) | 3,263 | 1,286 | 1,977 | 9.8 s | identical |
+
+The four requests above, again on the M5 Pro (the same server, Q4_K_M): the reworded prompt's edit took 99.7 s instead of
+111.0 s (text 2.47 s instead of 14.17 s), and every PNG's sha256 is the earlier build's, which a fresh process makes too
+(`cfd865b2`, `3b0d5fef`, `d197824d`, `cfd865b2`). The first request keeps the rows by marking each layer's keys and values
+as the graph's outputs and reading them back: the graph is otherwise the same, its output unchanged, and its cost within
+the run-to-run spread (text 14.3 and 14.7 s against 16.1 and 14.8 s in fresh CLI processes, 33 GB peak wired in both
+builds). The plan counts the kept keys and values (0.4 MB a row on the device until they are read) for an edit the
+cache does not already hold. A CLI run keeps them too, for nothing: it is one edit a process.
+
+**Opt-in elsewhere: `reuseTextEncoderKv`.** On `ggml_cuda` the products' kernels depend on how many rows a call has
+(MMQ's stream-k decomposition splits K by the tile count; a block's scores run on cuBLAS for many rows and on an F32
+vector kernel for a few), so a kept row is never a fresh encode's bits, and on `ggml_cpu` no rule is established. There
+the reuse is the request field `reuseTextEncoderKv` (approximate, off by default; `/api/models` reports
+`image.reuseTextEncoderKv`): an edit that sends it reuses every row it shares with a kept edit and keeps its own. On
+`ggml_metal` it also reuses the rows whose classes disagree. A conditioning it made is memoized apart from the exact one,
+so a request without the field never gets it. Direct CUDA's trunk (`--backend cuda`) keeps nothing and refuses the
+field, as do other models and a request without pictures. The CLI has no flag: an image model's CLI run is one edit.
+
+The four requests above, measured again (Q4_K_M, one server each; the A40 has no exact reuse, so its last column is
+the field's):
+
+| Request | M5 Pro, before | M5 Pro, now | A40, before and now | A40, `reuseTextEncoderKv` |
+|---|---:|---:|---:|---:|
+| first | 131.8 s | 135.3 s | 34.3 s | 34.6 s |
+| another seed | 96.5 s | 96.7 s | 15.1 s | 15.3 s |
+| another prompt (its text) | 111.0 s (14.2 s) | 99.7 s (2.5 s) | 19.3 s (4.0 s) | 16.2 s (0.7 s) |
+| the first again | 96.7 s | 96.9 s | 15.3 s | 15.4 s |
+
+Without the field the A40's four PNGs and its device peak (37,113 MiB) are the earlier build's; with it the peak was
+38,177 to 38,444 MiB (the kept keys and values on the device while they are read back or read). The first request's
+text phase varies by 1 to 3 s between runs of either build on the M5 Pro.
+
+What the field changes, against the default (`TS_H3_TE_PREFIX_VERIFY=1` for the conditioning; the PNGs' PSNR inside the
+masked selection, the kept pixels being the source's in both):
+
+| Backend, prompt | Rows reused (exact) | First row that differs | Conditioning rel. L2 | Selection PSNR |
+|---|---:|---:|---:|---:|
+| A40, reworded | 3,125 (0) | 2,572 | 9.9e-3 | 26.7 dB |
+| A40, one word added | 3,125 (0) | 2,572 | 1.1e-2 | 36.1 dB |
+| A40, three words added | 3,125 (0) | 7 | 3.3e-2 | 37.4 dB |
+| M5 Pro, one word added | 3,125 (2,572) | 2,572 | 5.0e-4 | 54.1 dB |
+| M5 Pro, three words added | 3,125 (1,286) | 1,286 | 9.4e-4 | 53.2 dB |
+
+On the M5 Pro the first row that differs is the first the classes exclude, as the rule says. On the A40 the reworded
+edit kept the gift, its colors, the glow and the hands, and moved the bow's folds and the box's angle a little (26.7 dB,
+where the M5 Pro's and the A40's defaults are 20.0 dB apart in the same selection). The field stays opt-in.
 
 ### int8 products on the M5 Pro
 
