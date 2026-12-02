@@ -34,6 +34,9 @@ namespace TensorSharp.Models.SharedDiffusion
         /// <summary>Whether the family's denoiser takes <see cref="DiffusionRequest.ReuseReferenceKv"/> (the default: no).</summary>
         bool ReusesReferenceKv => false;
 
+        /// <summary>Whether the family's conditioner takes <see cref="DiffusionRequest.ReuseTextEncoderKv"/> (the default: no).</summary>
+        bool ReusesTextEncoderKv => false;
+
         DiffusionGuidance Guidance { get; }
         SamplingRecipe DefaultRecipe { get; }
         IReferencePolicy References { get; }
@@ -121,6 +124,12 @@ namespace TensorSharp.Models.SharedDiffusion
     public interface IConditioner : IResidentComponent
     {
         ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, CancellationToken cancellationToken);
+
+        /// <summary>The encode with the request's <see cref="DiffusionRequest.ReuseTextEncoderKv"/>: a conditioner that keeps
+        /// an earlier encode's keys and values may reuse them where the result is not the fresh encode's bits (and says so in
+        /// <see cref="ConditioningSet.Approximate"/>). The default ignores it.</summary>
+        ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, bool reuseTextEncoderKv, CancellationToken cancellationToken) =>
+            Encode(prompt, pictures, cancellationToken);
     }
 
     /// <summary>One step's prediction from the packed sequence.</summary>

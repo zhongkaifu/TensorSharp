@@ -578,6 +578,25 @@ struct TSGgmlMiniMaxH3TextEncodeDesc
     // tensor, in [keys, query_chunk, heads] pieces. MiniMax-H3-Image's edits ask for it: their pictures' vision rows make
     // sequences whose whole scores would not fit (16 pictures, ~17K rows: 70 GB).
     std::int32_t query_chunk;
+    // MiniMax-H3-Image's text prefix cache (MiniMaxH3ImageConditioner). capture_rows > 0 keeps this call's first
+    // capture_rows rows of every layer's keys (after the norm and RoPE) and values: layer l's land at row capture_row0 of
+    // its block of capture_stride rows in capture_keys / capture_values ([num_layers][capture_stride][kv_heads * head_dim]
+    // F32). The keys and values become graph outputs (their memory is not reused by later nodes) and are read back after
+    // the compute; no node is added, so the hidden states are a call's without it, byte for byte.
+    std::int32_t capture_rows;
+    std::int32_t capture_stride;
+    std::int32_t capture_row0;
+    // past_rows > 0: this call is rows [past_rows, past_rows + seq) of a longer sequence whose first past_rows rows' keys
+    // and values an earlier call kept (past_keys / past_values: [num_layers][past_stride][kv_heads * head_dim] F32, the
+    // first past_rows rows of each layer's block). embeddings, cos/sin and deepstack hold this call's rows only. The
+    // attention runs the whole sequence's query blocks (query_chunk over past_rows + seq rows): each of this call's rows
+    // against the keys, and with the mask type, a call over the whole sequence gives it. Causal, materialized only.
+    std::int32_t past_rows;
+    std::int32_t past_stride;
+    void* past_keys;
+    void* past_values;
+    void* capture_keys;
+    void* capture_values;
 };
 
 TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d)
@@ -600,14 +619,30 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
         const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
         const bool flash = d->flash_attention != 0;
+        // An earlier call's rows (past_rows) and the rows kept for a later one (capture_rows): see the descriptor.
+        const int kvdim = kvh * hd;
+        const int pastRows = d->past_rows > 0 ? d->past_rows : 0;
+        const int captureRows = d->capture_rows > 0 ? d->capture_rows : 0;
+        if (pastRows > 0 && (d->past_keys == nullptr || d->past_values == nullptr || d->past_stride < pastRows ||
+                             d->causal == 0 || flash))
+        { set_last_error("MiniMaxH3TextEncode: past rows need their keys and values, the causal mask and the materialized attention."); return 0; }
+        if (captureRows > 0 && (captureRows > seq || d->capture_keys == nullptr || d->capture_values == nullptr ||
+                                d->capture_row0 < 0 || d->capture_row0 + captureRows > d->capture_stride))
+        { set_last_error("MiniMaxH3TextEncode: bad capture rows."); return 0; }
+        // The whole sequence's rows: a call without past rows is the whole sequence.
+        const int total = pastRows + seq;
         // Query blocks of the materialized attention (query_chunk): each block's rows see keys [0, end of the block).
-        const int chunk = !flash && d->query_chunk > 0 && d->query_chunk < seq ? d->query_chunk : 0;
-        const int chunks = chunk > 0 ? (seq + chunk - 1) / chunk : 0;
+        const int chunk = !flash && d->query_chunk > 0 && d->query_chunk < total ? d->query_chunk : 0;
+        const int chunks = chunk > 0 ? (total + chunk - 1) / chunk : 0;
         const std::size_t chunkNodes = static_cast<std::size_t>(nl) * chunks * 16;
+        // Past rows add two views and two concats a layer.
+        const std::size_t nodes = static_cast<std::size_t>(nl) * 104 + 2048 + chunkNodes +
+                                  (pastRows > 0 ? static_cast<std::size_t>(nl) * 8 : 0);
 
         PooledContextHandle context;
         if (!context.init(32ull * 1024 * 1024 + (chunkNodes + chunks) * ggml_tensor_overhead() +
-                          (chunks > 0 ? ggml_graph_overhead_custom(static_cast<std::size_t>(nl) * 104 + 2048 + chunkNodes, false) : 0)))
+                          (pastRows > 0 ? static_cast<std::size_t>(nl) * 8 * ggml_tensor_overhead() : 0) +
+                          (chunks > 0 ? ggml_graph_overhead_custom(nodes, false) : 0)))
         { set_last_error("MiniMaxH3TextEncode: ctx alloc failed."); return 0; }
         ggml_context* ctx = context.value;
 
@@ -671,20 +706,24 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
         ggml_tensor* causalMask = nullptr;
         std::vector<float> causalMaskData;
         std::vector<ggml_fp16_t> causalMaskF16;
-        // A query block's mask: F16 [keys, rows] (0 and -inf, exact in F16), one per block, shared by every layer.
+        // A query block's mask: F16 [keys, rows] (0 and -inf, exact in F16), one per block, shared by every layer. start is
+        // the block's first row of this call (a whole-sequence row), past rows' blocks are not this call's.
         struct ChunkMask { int start, rows, keys; ggml_tensor* mask; std::vector<ggml_fp16_t> data; };
         std::vector<ChunkMask> chunkMasks;
         if (chunks > 0)
         {
             const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
             const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
-            chunkMasks.resize(static_cast<std::size_t>(chunks));
+            chunkMasks.reserve(static_cast<std::size_t>(chunks));
             for (int c = 0; c < chunks; c++)
             {
-                ChunkMask& m = chunkMasks[static_cast<std::size_t>(c)];
-                m.start = c * chunk;
-                m.rows = std::min(chunk, seq - m.start);
-                m.keys = d->causal != 0 ? m.start + m.rows : seq;
+                const int blockStart = c * chunk, blockEnd = std::min(blockStart + chunk, total);
+                if (blockEnd <= pastRows) continue;
+                chunkMasks.emplace_back();
+                ChunkMask& m = chunkMasks.back();
+                m.start = std::max(blockStart, pastRows);
+                m.rows = blockEnd - m.start;
+                m.keys = d->causal != 0 ? blockEnd : total;
                 m.mask = nullptr;
                 if (d->causal == 0) continue;
                 m.mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, m.keys, m.rows);
@@ -697,13 +736,14 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
         }
         else if (d->causal != 0 && !flash)
         {
-            causalMask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, seq, seq);
+            // [keys, rows]: this call's rows against the whole sequence's keys.
+            causalMask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, total, seq);
             ggml_set_input(causalMask);
-            causalMaskData.assign(static_cast<std::size_t>(seq) * seq, 0.0f);
+            causalMaskData.assign(static_cast<std::size_t>(total) * seq, 0.0f);
             const float neg_inf = -std::numeric_limits<float>::infinity();
             for (int q = 0; q < seq; q++)
-                for (int k = q + 1; k < seq; k++)
-                    causalMaskData[static_cast<std::size_t>(q) * seq + k] = neg_inf;
+                for (int k = pastRows + q + 1; k < total; k++)
+                    causalMaskData[static_cast<std::size_t>(q) * total + k] = neg_inf;
         }
         else if (d->causal != 0)
         {
@@ -728,6 +768,17 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
             deepstack = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden, seq, nds);
             ggml_set_input(deepstack);
         }
+        // The past rows' keys and values: [kv_heads * head_dim, past_rows, num_layers].
+        ggml_tensor* pastK = nullptr;
+        ggml_tensor* pastV = nullptr;
+        if (pastRows > 0)
+        {
+            pastK = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kvdim, pastRows, nl);
+            pastV = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kvdim, pastRows, nl);
+            ggml_set_input(pastK);
+            ggml_set_input(pastV);
+        }
+        std::vector<ggml_tensor*> capturedK, capturedV;
 
         ggml_tensor* h = x;
         for (int l = 0; l < nl; l++)
@@ -746,7 +797,8 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
             ggml_tensor* n1 = ggml_mul(ctx, ggml_rms_norm(ctx, h, eps), inNorm);
             ggml_tensor* q = ggml_reshape_3d(ctx, lin(qw, n1, qb), hd, heads, seq);
             ggml_tensor* k = ggml_reshape_3d(ctx, lin(kw, n1, kb), hd, kvh, seq);
-            ggml_tensor* v = ggml_reshape_3d(ctx, lin(vw, n1, vb), hd, kvh, seq);
+            ggml_tensor* vLin = lin(vw, n1, vb);
+            ggml_tensor* v = ggml_reshape_3d(ctx, vLin, hd, kvh, seq);
 
             // The text encoder normalizes Q and K per head BEFORE RoPE.
             if (qNorm) q = ggml_mul(ctx, ggml_rms_norm(ctx, q, eps), qNorm);
@@ -754,6 +806,26 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
 
             q = h3_vit_rope(ctx, q, cosf, sinS, hd, heads, seq, hd);
             k = h3_vit_rope(ctx, k, cosf, sinS, hd, kvh, seq, hd);
+            if (captureRows > 0)
+            {
+                // Kept for the read-back: [head_dim, kv_heads, seq] keys and [kv_heads * head_dim, seq] values, both
+                // nodes' own (not views) and contiguous.
+                ggml_set_output(k);
+                ggml_set_output(vLin);
+                capturedK.push_back(k);
+                capturedV.push_back(vLin);
+            }
+            // The whole sequence's keys and values so far: the past rows' then this call's.
+            ggml_tensor* kAll = k;
+            ggml_tensor* vAll = v;
+            if (pastRows > 0)
+            {
+                const std::size_t pastOffset = static_cast<std::size_t>(l) * pastRows * kvdim * sizeof(float);
+                kAll = ggml_concat(ctx, ggml_view_3d(ctx, pastK, hd, kvh, pastRows, static_cast<std::size_t>(hd) * sizeof(float),
+                                                     static_cast<std::size_t>(kvdim) * sizeof(float), pastOffset), k, 2);
+                vAll = ggml_concat(ctx, ggml_view_3d(ctx, pastV, hd, kvh, pastRows, static_cast<std::size_t>(hd) * sizeof(float),
+                                                     static_cast<std::size_t>(kvdim) * sizeof(float), pastOffset), v, 2);
+            }
 
             ggml_tensor* qp = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
             ggml_tensor* merged = nullptr;
@@ -773,17 +845,17 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
             {
                 // The materialized attention a query block at a time, each block's rows against the keys they can
                 // see, merged back in row order by a balanced concat.
-                ggml_tensor* kp = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));   // [hd, seq, kv_heads]
-                ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));   // [seq, hd, kv_heads]
+                ggml_tensor* kp = ggml_cont(ctx, ggml_permute(ctx, kAll, 0, 2, 1, 3));   // [hd, total, kv_heads]
+                ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, vAll, 1, 2, 0, 3));   // [total, hd, kv_heads]
                 std::vector<ggml_tensor*> parts;
-                parts.reserve(static_cast<std::size_t>(chunks));
+                parts.reserve(chunkMasks.size());
                 for (const ChunkMask& m : chunkMasks)
                 {
                     ggml_tensor* qc = ggml_cont(ctx, ggml_view_3d(ctx, qp, hd, m.rows, heads, qp->nb[1], qp->nb[2],
-                                                                  static_cast<std::size_t>(m.start) * qp->nb[1]));
-                    ggml_tensor* kc = m.keys == seq ? kp
+                                                                  static_cast<std::size_t>(m.start - pastRows) * qp->nb[1]));
+                    ggml_tensor* kc = m.keys == total ? kp
                         : ggml_cont(ctx, ggml_view_3d(ctx, kp, hd, m.keys, kvh, kp->nb[1], kp->nb[2], 0));
-                    ggml_tensor* vc = m.keys == seq ? vt
+                    ggml_tensor* vc = m.keys == total ? vt
                         : ggml_cont(ctx, ggml_view_3d(ctx, vt, m.keys, hd, kvh, vt->nb[1], vt->nb[2], 0));
                     ggml_tensor* kq = ggml_mul_mat(ctx, kc, qc);                         // [keys, rows, heads]
                     ggml_tensor* probs = ggml_soft_max_ext(ctx, kq, m.mask, scale, 0.0f);
@@ -804,10 +876,10 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
             }
             else
             {
-                ggml_tensor* kp = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
+                ggml_tensor* kp = ggml_cont(ctx, ggml_permute(ctx, kAll, 0, 2, 1, 3));
                 ggml_tensor* kq = ggml_mul_mat(ctx, kp, qp);              // GQA broadcasts kv heads
                 ggml_tensor* probs = ggml_soft_max_ext(ctx, kq, causalMask, scale, 0.0f);
-                ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
+                ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, vAll, 1, 2, 0, 3));
                 ggml_tensor* kqv = ggml_mul_mat(ctx, vt, probs);
                 merged = ggml_reshape_2d(ctx,
                     ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3)), heads * hd, seq);
@@ -836,7 +908,6 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
         ggml_tensor* copied = ggml_cpy(ctx, h, outT);
         ggml_set_output(copied);
 
-        const std::size_t nodes = static_cast<std::size_t>(nl) * 104 + 2048 + chunkNodes;
         ggml_cgraph* graph = ggml_new_graph_custom(ctx, nodes, false);
         if (graph == nullptr)
         { set_last_error("MiniMaxH3TextEncode: graph alloc failed."); return 0; }
@@ -863,6 +934,17 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
         ggml_backend_tensor_set(x, d->embeddings, 0, static_cast<std::size_t>(hidden) * seq * f);
         if (deepstack != nullptr)
             ggml_backend_tensor_set(deepstack, d->deepstack, 0, ggml_nbytes(deepstack));
+        if (pastRows > 0)
+        {
+            const std::size_t rowBytes = static_cast<std::size_t>(kvdim) * f;
+            for (int l = 0; l < nl; l++)
+            {
+                const std::size_t src = static_cast<std::size_t>(l) * d->past_stride * kvdim;
+                const std::size_t dst = static_cast<std::size_t>(l) * pastRows * rowBytes;
+                ggml_backend_tensor_set(pastK, static_cast<const float*>(d->past_keys) + src, dst, pastRows * rowBytes);
+                ggml_backend_tensor_set(pastV, static_cast<const float*>(d->past_values) + src, dst, pastRows * rowBytes);
+            }
+        }
         ggml_backend_tensor_set(cosf, d->cosf, 0, static_cast<std::size_t>(hd) * seq * f);
         ggml_backend_tensor_set(sinf, d->sinf, 0, static_cast<std::size_t>(hd) * seq * f);
         if (causalMask && !flash)
@@ -877,6 +959,13 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
         { set_last_error("MiniMaxH3TextEncode: graph compute failed."); return 0; }
         tsg::sync_backend(g_backend);
         ggml_backend_tensor_get(outT, d->out, 0, static_cast<std::size_t>(hidden) * seq * f);
+        for (std::size_t l = 0; l < capturedK.size(); l++)
+        {
+            const std::size_t dst = (l * static_cast<std::size_t>(d->capture_stride) + d->capture_row0) * kvdim;
+            const std::size_t bytes = static_cast<std::size_t>(captureRows) * kvdim * f;
+            ggml_backend_tensor_get(capturedK[l], static_cast<float*>(d->capture_keys) + dst, 0, bytes);
+            ggml_backend_tensor_get(capturedV[l], static_cast<float*>(d->capture_values) + dst, 0, bytes);
+        }
         clear_last_error();
         return 1;
     }

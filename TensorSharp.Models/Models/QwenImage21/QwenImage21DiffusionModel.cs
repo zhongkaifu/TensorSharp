@@ -420,6 +420,8 @@ namespace TensorSharp.Models.QwenImage21
             ReferenceFloor = p.ReferenceFloor,
             // Refused by the pipeline: Qwen-Image-2.1's text and references never attend the target (its prefix cache is exact).
             ReuseReferenceKv = p.ReuseReferenceKv,
+            // Refused by the pipeline: Qwen-Image-2.1's text encoder keeps no picture rows.
+            ReuseTextEncoderKv = p.ReuseTextEncoderKv,
             Mask = QwenImageEditMask.Options(p),
             Seed = p.Seed,
             Steps = p.Steps,

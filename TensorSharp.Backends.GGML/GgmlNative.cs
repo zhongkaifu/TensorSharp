@@ -444,6 +444,21 @@ public struct H3TextEncodeArgs
     /// <summary>&gt; 0: the materialized attention this many query rows at a time, each block against the keys it sees (the
     /// same F32 scores in [keys, rows, heads] pieces; MiniMax-H3-Image's edits, whose pictures make long sequences).</summary>
     public int QueryChunk;
+    /// <summary>&gt; 0: this call's first CaptureRows rows of every layer's keys (after the norm and RoPE) and values are
+    /// read back into CaptureKeys / CaptureValues ([layers][CaptureStride][kvHeads * headDim] F32, layer l's at row
+    /// CaptureRow0 of its block). The hidden states are a call's without it, byte for byte.</summary>
+    public int CaptureRows;
+    public int CaptureStride;
+    public int CaptureRow0;
+    /// <summary>&gt; 0: this call is rows [PastRows, PastRows + Seq) of a longer sequence whose first PastRows rows' keys
+    /// and values are PastKeys / PastValues ([layers][PastStride][kvHeads * headDim] F32); the inputs hold this call's
+    /// rows only, and QueryChunk blocks the whole sequence. Causal, materialized attention only.</summary>
+    public int PastRows;
+    public int PastStride;
+    public IntPtr PastKeys;
+    public IntPtr PastValues;
+    public IntPtr CaptureKeys;
+    public IntPtr CaptureValues;
 }
 
 /// <summary>A 2-D convolution kernel in ggml order [KW, KH, IC, OC].

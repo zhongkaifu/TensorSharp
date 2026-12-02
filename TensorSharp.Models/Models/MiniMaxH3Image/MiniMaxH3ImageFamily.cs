@@ -120,6 +120,11 @@ namespace TensorSharp.Models.MiniMaxH3Image
         /// Reference KV reuse).</summary>
         public bool ReusesReferenceKv => true;
 
+        /// <summary>An edit may reuse an earlier edit's text-encoder keys and values for the same leading pictures where they
+        /// do not give the fresh encode's bits (<see cref="DiffusionRequest.ReuseTextEncoderKv"/>; MiniMaxH3ImageTextPrefix,
+        /// docs/models/minimax-h3-image.md, Repeated pictures). The exact reuse needs no opt-in.</summary>
+        public bool ReusesTextEncoderKv => true;
+
         /// <summary>The device the components run on with a tensor executor (direct CUDA: the model's first GPU, the text
         /// encoder's, the VAE's and a one-device denoiser's); null on the GGML backends, whose executors bind host pointers.</summary>
         internal IAllocator DeviceAllocator { get; init; }

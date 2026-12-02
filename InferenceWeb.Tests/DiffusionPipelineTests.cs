@@ -46,16 +46,29 @@ public sealed class DiffusionPipelineTests
     {
         private readonly FakeComponent _c = new(family, "conditioner", family.Bytes.Conditioner, family.Bytes.ConditionWork);
         public long WeightBytes => _c.WeightBytes;
-        public long WorkingBytes(DiffusionWorkload w) => _c.WorkingBytes(w);
+        public long WorkingBytes(DiffusionWorkload w)
+        {
+            WorkloadTextReuse = w.ReuseTextEncoderKv;
+            return _c.WorkingBytes(w);
+        }
         public void ReleaseDevice() => _c.ReleaseDevice();
         public void ReleaseWorkspace() => _c.ReleaseWorkspace();
         public void Dispose() => _c.Dispose();
 
-        public ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, CancellationToken ct)
+        /// <summary>Each encode's <see cref="DiffusionRequest.ReuseTextEncoderKv"/>, and the last workload's.</summary>
+        public List<bool> TextReuse { get; } = new();
+        public bool WorkloadTextReuse { get; private set; }
+
+        public ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, CancellationToken ct) =>
+            Encode(prompt, pictures, false, ct);
+
+        /// <summary>An encode asked for the approximate reuse says its rows are approximate (as one that reused rows would).</summary>
+        public ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, bool reuseTextEncoderKv, CancellationToken ct)
         {
             family.Events.Add($"condition '{prompt}' {pictures.Count}");
+            TextReuse.Add(reuseTextEncoderKv);
             // One row of width 2: the prompt's length and the pictures' count, so branches differ.
-            return new ConditioningSet(new[] { prompt.Length * 0.25f, pictures.Count }, 1, 2);
+            return new ConditioningSet(new[] { prompt.Length * 0.25f, pictures.Count }, 1, 2) { Approximate = reuseTextEncoderKv };
         }
     }
 
@@ -219,6 +232,7 @@ public sealed class DiffusionPipelineTests
         public DiffusionGuidance Guidance { get; init; } = DiffusionGuidance.None;
         public (int Min, int Max)? ReferenceFloorRange { get; init; }
         public bool ReusesReferenceKv { get; init; }
+        public bool ReusesTextEncoderKv { get; init; }
         public SamplingRecipe DefaultRecipe { get; init; } = new()
         {
             Schedule = DiffusionSchedule.ComfySimpleOverGrid, Steps = 3, Grid = new[] { 1f, 0.7f, 0.3f, 0f }, Heads = HeadPolicy.GridInterval,
@@ -592,6 +606,59 @@ public sealed class DiffusionPipelineTests
         pipeline.Run(new DiffusionRequest { Prompt = "edit", Seed = 5, References = new[] { new DiffusionReference(a) } });
         Assert.All(family.Denoiser.Reuse, Assert.False);
         Assert.False(family.Denoiser.WorkloadReuse);
+    }
+
+    /// <summary>The approximate text-encoder key/value reuse is an opt-in only a family that declares it takes, for an edit:
+    /// the encode and the condition's workload carry it, the default carries nothing.</summary>
+    [Fact]
+    public void OnlyAFamilyThatReusesTextEncoderKeysTakesTheRequestAndTheEncodeCarriesIt()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f);
+        DiffusionRequest Asking(bool pictures, string prompt = "edit") => new()
+        {
+            Prompt = prompt, Seed = 5, ReuseTextEncoderKv = true,
+            References = pictures ? new[] { new DiffusionReference(a) } : Array.Empty<DiffusionReference>(),
+        };
+        var plain = new FakeFamily();
+        using (var p = Pipeline(plain))
+        {
+            var error = Assert.Throws<ArgumentException>(() => p.Run(Asking(true)));
+            Assert.Equal("Fake takes no text-encoder key/value reuse.", error.Message);
+            Assert.Empty(plain.Events);
+        }
+
+        var family = new FakeFamily { ReusesTextEncoderKv = true };
+        using var pipeline = Pipeline(family);
+        var none = Assert.Throws<ArgumentException>(() => pipeline.Run(Asking(false)));
+        Assert.Equal("Fake's text-encoder key/value reuse keeps an edit's pictures' rows; this request has none.", none.Message);
+        Assert.Empty(family.Events);
+        pipeline.Run(Asking(true));
+        Assert.Equal(new[] { true }, family.Conditioner.TextReuse);
+        Assert.True(family.Conditioner.WorkloadTextReuse);
+
+        pipeline.Run(new DiffusionRequest { Prompt = "another", Seed = 5, References = new[] { new DiffusionReference(a) } });
+        Assert.Equal(new[] { true, false }, family.Conditioner.TextReuse);
+        Assert.False(family.Conditioner.WorkloadTextReuse);
+    }
+
+    /// <summary>A conditioning the approximate reuse made is kept apart: a request without the opt-in encodes its prompt and
+    /// pictures again (the fresh bits), one with it takes either, the exact one first.</summary>
+    [Fact]
+    public void AnApproximateConditioningIsNotHandedToARequestWithoutTheOptIn()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f);
+        DiffusionRequest Edit(bool reuse) => new()
+        {
+            Prompt = "edit", Seed = 5, ReuseTextEncoderKv = reuse, References = new[] { new DiffusionReference(a) },
+        };
+        var family = new FakeFamily { ReusesTextEncoderKv = true };
+        using var pipeline = Pipeline(family);
+        Assert.False(pipeline.Run(Edit(true)).Timings.ReusedConditioning);
+        Assert.True(pipeline.Run(Edit(true)).Timings.ReusedConditioning);
+        Assert.False(pipeline.Run(Edit(false)).Timings.ReusedConditioning);   // the approximate one is not its
+        Assert.True(pipeline.Run(Edit(false)).Timings.ReusedConditioning);
+        Assert.True(pipeline.Run(Edit(true)).Timings.ReusedConditioning);     // the exact one now
+        Assert.Equal(new[] { true, false }, family.Conditioner.TextReuse);
     }
 
     // ---- guidance and contracts

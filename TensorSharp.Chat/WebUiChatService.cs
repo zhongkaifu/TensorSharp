@@ -419,6 +419,9 @@ namespace TensorSharp.Chat
                     referenceFloor = imageModel.ReferenceFloorRange is { } floor ? new { min = floor.Min, max = floor.Max } : null,
                     // Whether an edit may send reuseReferenceKv (the approximate reuse of its pictures' keys and values).
                     reuseReferenceKv = imageModel.ReusesReferenceKv,
+                    // Whether an edit may send reuseTextEncoderKv (the approximate reuse of an earlier edit's text-encoder
+                    // keys and values for the same pictures).
+                    reuseTextEncoderKv = imageModel.ReusesTextEncoderKv,
                 }
                 : null;
 
@@ -1552,7 +1555,7 @@ namespace TensorSharp.Chat
 
         /// <summary>
         /// <c>POST /api/image-edit</c> with a JSON body: <c>{ imagePaths[] | imagePath,
-        /// prompt, steps?, cfg?, seed?, targetArea?, keepSourceSize?, referenceFloor?, reuseReferenceKv?, maskPath?, maskMode?,
+        /// prompt, steps?, cfg?, seed?, targetArea?, keepSourceSize?, referenceFloor?, reuseReferenceKv?, reuseTextEncoderKv?, maskPath?, maskMode?,
         /// maskInvert?, maskFeather?, maskCrop?, maskCropPadding? }</c> where the paths are the
         /// bare server file names <c>/api/upload</c> returned. Runs the loaded Qwen-Image-2.1
         /// model and returns <c>{ ok, url, width, height, elapsedSeconds }</c>. With
@@ -1561,7 +1564,9 @@ namespace TensorSharp.Chat
         /// only to the first image and retains its original canvas and unselected pixels;
         /// <c>keepSourceSize</c> returns the first image's exact size without one; <c>referenceFloor</c> (MiniMax-H3-Image)
         /// lowers the short side the images are scaled up to before the encoders read them; <c>reuseReferenceKv</c>
-        /// (MiniMax-H3-Image, approximate) computes the images' keys and values at the first step only.
+        /// (MiniMax-H3-Image, approximate) computes the images' keys and values at the first step only; <c>reuseTextEncoderKv</c>
+        /// (MiniMax-H3-Image, approximate) lets the text encoder reuse an earlier edit's keys and values for the same pictures
+        /// where they do not give a fresh encode's bits (on ggml_metal the exact reuse runs without it).
         /// </summary>
         public Task<object> ImageEditAsync(JsonElement body, CancellationToken cancellationToken) =>
             ImageRequestAsync(body, generate: false, null, cancellationToken);
@@ -1613,6 +1618,8 @@ namespace TensorSharp.Chat
                     p.ReferenceFloor = floor.GetInt32();
                 if (body.TryGetProperty("reuseReferenceKv", out var reuse) && reuse.ValueKind != JsonValueKind.Null)
                     p.ReuseReferenceKv = reuse.GetBoolean();
+                if (body.TryGetProperty("reuseTextEncoderKv", out var reuseText) && reuseText.ValueKind != JsonValueKind.Null)
+                    p.ReuseTextEncoderKv = reuseText.GetBoolean();
                 if (body.TryGetProperty("maskMode", out var mode))
                     p.MaskMode = mode.GetString()?.ToLowerInvariant() switch
                     {
@@ -1669,6 +1676,8 @@ namespace TensorSharp.Chat
                 throw new WebUiRequestRejectedException(400, new { error = "referenceFloor sets the size of reference images' copies; it requires an input image and /api/image-edit." });
             if (generate && body.TryGetProperty("reuseReferenceKv", out var reuse) && reuse.ValueKind == JsonValueKind.True)
                 throw new WebUiRequestRejectedException(400, new { error = "reuseReferenceKv keeps an edit's reference images; it requires an input image and /api/image-edit." });
+            if (generate && body.TryGetProperty("reuseTextEncoderKv", out var reuseText) && reuseText.ValueKind == JsonValueKind.True)
+                throw new WebUiRequestRejectedException(400, new { error = "reuseTextEncoderKv keeps an edit's pictures' text-encoder rows; it requires an input image and /api/image-edit." });
             if (generate && ((body.TryGetProperty("imagePaths", out var images)
                     && images.ValueKind != JsonValueKind.Null
                     && (images.ValueKind != JsonValueKind.Array || images.GetArrayLength() > 0))

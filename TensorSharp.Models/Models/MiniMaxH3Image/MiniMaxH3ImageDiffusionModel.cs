@@ -62,6 +62,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
         {
             DiffusionOptions = options ?? DiffusionLoadOptions.FromEnvironment();
             _reuseBackend = backend is (BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlCpu) && tpDegree <= 1 && layerSplitDegree <= 1;
+            _textReuseBackend = backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlCpu;
             try
             {
                 if (backend is not (BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlCpu or BackendType.Cuda))
@@ -198,6 +199,12 @@ namespace TensorSharp.Models.MiniMaxH3Image
 
         private readonly bool _reuseBackend;
 
+        /// <summary>The text encoder's approximate key/value reuse runs on its GGML trunk (MiniMaxH3ImageTextPrefix; on every
+        /// device placement, as the encoder runs on the first device), not on direct CUDA's, so a host refuses it there.</summary>
+        public bool ReusesTextEncoderKv => SupportsImageEdit && _family.ReusesTextEncoderKv && _textReuseBackend;
+
+        private readonly bool _textReuseBackend;
+
         /// <summary>
         /// One edit of up to 16 reference pictures, which the prompt names <c>&lt;Picture 1&gt;</c>, <c>&lt;Picture 2&gt;</c>, ...
         /// in the order of <paramref name="inputs"/>, as MiniMax's pipeline conditions on them (each through the vision tower
@@ -250,6 +257,11 @@ namespace TensorSharp.Models.MiniMaxH3Image
             if (p.ReuseReferenceKv && !ReusesReferenceKv)
                 throw new ArgumentException("Reference key/value reuse runs on ggml_cuda, ggml_metal and ggml_cpu on one device; " +
                                             "this model computes every row every step.");
+            if (references.Count == 0 && p.ReuseTextEncoderKv)
+                throw new ArgumentException("Text-encoder key/value reuse needs reference images: it keeps an edit's pictures' rows.");
+            if (p.ReuseTextEncoderKv && !ReusesTextEncoderKv)
+                throw new ArgumentException("Text-encoder key/value reuse runs on ggml_cuda, ggml_metal and ggml_cpu; " +
+                                            "this model's text encoder keeps no picture rows.");
             Action<int, int, RgbImage> onStep = p.OnStep;
             Action<DiffusionProgress> observer = ProgressObserver;
             var request = new DiffusionRequest
@@ -262,6 +274,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 KeepSourceSize = p.KeepSourceSize,
                 ReferenceFloor = p.ReferenceFloor,
                 ReuseReferenceKv = p.ReuseReferenceKv,
+                ReuseTextEncoderKv = p.ReuseTextEncoderKv,
                 Mask = references.Count == 0 ? null : QwenImageEditMask.Options(p),
                 Seed = p.Seed,
                 Steps = p.Steps,
@@ -305,6 +318,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                     Console.WriteLine($"  [h3-image] edit {width}x{height}" + (ow != width || oh != height ? $" -> {ow}x{oh}" : "") +
                                       $", {references.Count} reference(s)" + (p.ReferenceFloor is int floor ? $" (reference floor {floor})" : "") +
                                       (p.ReuseReferenceKv ? " (reference KV reuse)" : "") +
+                                      (p.ReuseTextEncoderKv ? " (text-encoder KV reuse)" : "") +
                                       $", {LastTextTokens} conditioning tokens, {imageTokens} image tokens: " +
                                       $"text {t.Text:F2}s, vision {t.Vision:F2}s, VAE encode {t.VaeEncode:F2}s " +
                                       $"({LastEncodeTiles} tiles), denoise {t.Denoise:F2}s ({t.Denoise / steps:F2}s/step), " +
