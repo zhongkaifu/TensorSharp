@@ -489,11 +489,15 @@ selection and words). In TensorAgent:
   on the fixtures (Q4_K), a rounding difference.
 - **Products.** `--diffusion-products bf16|int8|int8-all` (the config key
   `diffusion-products`; the CLI and the server) chooses the wide products' arithmetic on
-  `ggml_cuda`: `bf16`, the default, runs them as stored (BF16 and Q4_K on cuBLAS BF16, other
-  quantizations on ggml's kernels); `int8` puts the DiT's on int8 tensor cores (below);
-  `int8-all` adds the VAE decoder's F16 projections. It replaces `TS_H3_INT8_MATMUL` (`1` is
-  `int8`, `all` is `int8-all`), which a host now refuses by name. Other backends run the
-  products as stored, as before, and the host says so once.
+  `ggml_cuda` and `ggml_metal`: `bf16`, the default, runs them as stored (BF16 and Q4_K on
+  cuBLAS BF16, other quantizations on ggml's kernels); `int8` puts the DiT's on int8 tensor
+  cores, or on Metal on the GPU's tensor API ([int8 on the M5 Pro](#int8-products-on-the-m5-pro));
+  `int8-all` adds the VAE decoder's F16 projections (`ggml_cuda` only; on Metal the VAE runs
+  as stored and the host says so). Both backends compute the same thing: each weight row and
+  each token rounded to int8 against its own peak, exact int32 sums, one F32 result per
+  element. It replaces `TS_H3_INT8_MATMUL` (`1` is `int8`, `all` is `int8-all`), which a host
+  now refuses by name. Other backends run the products as stored, as before, and the host
+  says so once.
 
 ## Several GPUs
 
@@ -577,6 +581,7 @@ system's wired memory):
 | A40 46 GB | bf16 | 4096x4096 | that, and the DiT's workspace released before the decode | 42.6 GiB |
 | M5 Pro 48 GB | Q8_0 | 2048x2048 | the text encoder released before the denoise; from the second picture on also the DiT before the text | 24.3 GiB allocated, 29.9 GB wired |
 | M5 Pro 48 GB | Q4_K_M | 512x512 | everything resident | 33.1 GB wired |
+| M5 Pro 48 GB | Q4_K_M, `--diffusion-products int8` | 2048x2048 | the text encoder released before the denoise (the 20.0 GB of int8 weight rows are the denoise's working memory) | 36 GB wired |
 | RTX A4500 20 GB | Q4_K_M | 2048x2048 | the text encoder released before the denoise | 15.2 GiB |
 | RTX A4500 20 GB | Q4_K_M | 4480x4480 | that, and the DiT's workspace released before the decode | 18.9 GiB |
 | RTX A4500 20 GB | Q6_K | 3328x3328 | the same | 19.2 GiB |
@@ -818,6 +823,74 @@ MPSGraph over ggml-metal's own buffers (no host staging), as the Wan and Qwen-Im
 tiles took 19.3 s instead of 31.2 s, a change of rounding only (53.4 dB PSNR inside the selection, the kept pixels
 byte for byte). On `ggml_cuda` cuDNN took 7.39 s against ggml's 5.05 s for the same tiles (each convolution runs
 between two synchronizations), so CUDA keeps ggml's convolutions unless `TS_VAE_CUDNN_CONV=1`.
+
+### int8 products on the M5 Pro
+
+`--diffusion-products int8` on `ggml_metal` (an M5-class GPU, whose GPU cores carry neural accelerators that the Metal 4
+tensor API drives) runs the DiT's wide products as int8 GEMMs: a product of a Q4_K, Q5_K, Q6_K, Q8_0 or BF16 weight
+over at least 1,024 tokens, in every block and the token refiner (each block's qkv, out, fc1 and fc2). The arithmetic is
+the CUDA route's, bit for bit on the shared definition (`MetalWideInt8Tests`): each weight row and each token's
+activations rounded to int8 against its own peak, exact int32 sums, `float(sum) * (row peak * (token peak / 127^2))`.
+The products are encoded on ggml-metal's own command queue between the graph's stretches, into the nodes' own buffers.
+The q8_1 overflow guard around those products goes (a token's own scale makes it exact), the LoRA plug-ins' updates run
+beside the int8 product as they do on CUDA, and every other op is unchanged. The default (`bf16`) is unchanged: the same
+PNG, byte for byte, in every case below. Unlike CUDA's route for this model (Q4_K and BF16 only; its Q6_K and Q8_0
+products stay on MMQ, which already rounds activations to 8-bit blocks), Metal takes Q6_K and Q8_0 too: ggml-metal
+multiplies them in F16.
+
+The product, at the DiT's shapes (K x N 5376 x 21504, 7168 x 5376, 5376 x 28672, 14336 x 5376) and 4,160 or 7,820 tokens:
+
+| M5 Pro, one product | TOPS / TFLOP/s |
+|---|---:|
+| int8 tensor-API GEMM (2 x 2 simdgroups of 64 x 32 tiles, K in steps of 128, bands of 16 row tiles) | 59-61 |
+| the tensor unit itself, on tiles that stay in the cache: int8 / F16 | 66 / 33 |
+| ggml-metal `MUL_MAT`, Q4_K and Q6_K weights over F32 activations | 19.8-21.4 |
+| ggml-metal `MUL_MAT`, Q8_0 / F16 weights | 21.8-23.7 / 20.5-23.7 |
+
+`eng/validation/MetalW8a8/run.sh` reproduces the table (tile variants, exact against a CPU sum, and ggml's own products).
+
+A weight's int8 rows (20.0 GB for the 202 projections) are made on its first product and kept on the device for the
+request, as many as the plan leaves room for; the rest are made again for each product (the same values). The plan
+counts them as the denoise's working memory, so on the 48 GB Mac the text encoder is released before the denoise, and
+they go when the denoise ends. One process a picture, `ggml_metal`, Q4_K_M unless named, the default and int8 in
+alternating processes (base, int8, int8, base); a step is the median of the later steps, the picture is the whole
+request; peak is the system's wired memory:
+
+| M5 Pro | Rows | Step, default | Step, int8 | Picture, default | Picture, int8 | Peak, default / int8 |
+|---|---:|---:|---:|---:|---:|---:|
+| text to image, 2048x2048, 6 steps | 4,123 | 13.52 s | 7.42 s (-45%) | 86.3 s | 49.8 s (-42%) | 33 / 36 GB |
+| the same, Q8_0 | 4,123 | 12.64 s | 7.50 s (-41%) | 83.5 s | 50.6 s (-39%) | 27 / 38 GB |
+| pDMD sticker edit (3 references, masked crop) | 7,354 | 46.40 s | 31.96 s (-31%) | 131.4 s | 103.0 s (-22%) | 25 / 38 GB |
+| pDMD edit, 3 references at 1024x1024, seed 1 | 4,144 | 29.13 s | 19.16 s (-34%) | 82.4 s | 63.3 s (-23%) | 38 / 37 GB |
+| the same, seed 2 | 4,144 | 29.15 s | 19.14 s (-34%) | 82.4 s | 63.2 s (-23%) | 38 / 37 GB |
+
+The first step takes about 0.6 s more (the rows are made) and the decode up to 0.5 s more (the page cache makes room
+for the rows); text, vision and VAE encode are the default's. With Q8_0 11.0 GB of the rows fit beside its 22 GB DiT;
+the rest are made for each product. The rows raise the wired peak to 36-38 GB, under the plan's 37.7 GB working-set
+budget plus the system's own (the runs' guard stops a process at 44 GB; this Mac panics near 49). A second round with
+the final memory margin, on the Mac while other applications ran (every time 10-16% longer), gave the same ratios:
+-41% a step for Q8_0, -31% for the sticker edit, -34% for both seeds of the three-reference edit.
+
+int8 changes the picture as much as CUDA's int8 route does (20.9-25.7 dB from its own default on the A40); for the
+three-reference edits that is about as much as Metal's and CUDA's defaults differ from each other:
+
+| PSNR | Metal int8 against Metal default | CUDA default against Metal default | CUDA int8 against CUDA default (A40) |
+|---|---:|---:|---:|
+| text to image | 21.1 dB | 27.1 dB | 20.9 dB |
+| text to image, Q8_0 | 19.3 dB (Q4_K_M's default is 16.0 dB from Q8_0's) | | |
+| sticker edit (inside the selection) | 23.5 dB | 36.3 dB | 25.5 dB |
+| 3 references, seed 1 / seed 2 | 22.0 / 20.2 dB | 21.4 / 20.1 dB | 25.7 / 20.1 dB |
+
+Every int8 picture keeps the composition, faces and objects; details move (in the lantern picture a hanging banner of
+pseudo-characters became a small plaque; the gift's box is taller), with no artifacts. On CUDA the same option made the
+pDMD edits slower (its BF16 route folds the LoRA update into the GEMM, its int8 route runs it beside): on the A40 the
+sticker edit took 9.51 s a step against 8.60 s, the three-reference edits 6.81 s against 6.05-6.62 s.
+
+The route serves the other diffusion programs that mark their products wide on `ggml_metal` too. Qwen-Image 2.1 Turbo
+(Q5_K_S, 1024x1024, 8 steps) went from 8.95 to 7.06 s a step (77.0 to 61.1 s a picture; 9 against 15 GB wired), its picture
+24.8 dB from the default; MiniMax-H3 video's DiT takes it as well and has not been run with it. Their residency plans do
+not count the rows: the route keeps them while 8 GB of the working set stays free (as CUDA's route keeps its own), until
+the model is released.
 
 ### H100
 

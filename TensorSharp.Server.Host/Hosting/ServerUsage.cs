@@ -291,13 +291,14 @@ namespace TensorSharp.Server.Host.Hosting
                     "(an already-set value is used when the flag is absent).",
                     TensorSharp.Graph.PromptAttentionConfig.Flag + " f16"),
             }),
-            ("Diffusion products (--backend ggml_cuda)", new[]
+            ("Diffusion products (--backend ggml_cuda, ggml_metal)", new[]
             {
                 new OptionHelp(TensorSharp.Graph.DiffusionProductsConfig.Flag + " <p>",
-                    "Arithmetic of a diffusion model's wide weight products on --backend ggml_cuda (MiniMax-H3-Image, " +
-                    "MiniMax-H3 video, Qwen-Image 2.1): bf16 (the default: the products as stored, BF16 and Q4_K on cuBLAS " +
-                    "BF16), int8 (the DiT's projections on int8 tensor cores, each weight row and token rounded to 8 bits: " +
-                    "faster, and it changes the picture) or int8-all (int8 plus the VAE decoders' F16 projections). Other " +
+                    "Arithmetic of a diffusion model's wide weight products on --backend ggml_cuda and ggml_metal (an " +
+                    "M5-class GPU) (MiniMax-H3-Image, MiniMax-H3 video, Qwen-Image 2.1): bf16 (the default: the " +
+                    "products as stored, BF16 and Q4_K on cuBLAS BF16), int8 (the DiT's projections on int8 tensor cores, " +
+                    "or on Metal the M5 GPU's tensor API, each weight row and token rounded to 8 bits: faster, and it " +
+                    "changes the picture) or int8-all (int8 plus the VAE decoders' F16 projections, ggml_cuda only). Other " +
                     "backends run the products as stored. Config key diffusion-products; sets TS_DIFFUSION_PRODUCTS (an " +
                     "already-set value is used when the flag is absent). Replaces TS_H3_INT8_MATMUL.",
                     TensorSharp.Graph.DiffusionProductsConfig.Flag + " int8"),
