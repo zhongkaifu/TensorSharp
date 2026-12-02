@@ -364,8 +364,13 @@ public sealed class GptOssRuntimeTests : IDisposable
         try
         {
             GptOssLegacySynthetic.Case c = GptOssLegacySynthetic.Get("mxfp4");
+            // ggml_metal keeps in F32 the activations the managed kernels round to 8 bits (F16 in a prompt's matrix kernel),
+            // so it answers as the model's exact arithmetic instead: within 1.0e-2 at the prompt row and 1.4e-3 at decode rows,
+            // where the managed rows sit 2.5e-2 to 0.17 from it and ggml_cpu's 2.4e-2 to 0.16 (M5 Pro, 2026-12-02).
+            bool exactReference = TestGates.PinnedGgmlBackend == BackendType.GgmlMetal;
             List<float[]> managed;
-            using (var model = Create(path, BackendType.Cpu)) managed = Script(model, c);
+            if (exactReference) managed = ExactScript(path, c);
+            else using (var model = Create(path, BackendType.Cpu)) managed = Script(model, c);
             using var ggml = Create(path, TestGates.PinnedGgmlBackend);
             for (int l = 0; l < ggml.Config.NumLayers; l++)
             {
@@ -387,11 +392,12 @@ public sealed class GptOssRuntimeTests : IDisposable
                 BackendType.GgmlCpu => 2 * NoiseTolerance,
                 _ => NoiseTolerance,
             };
+            string against = exactReference ? "the exact arithmetic" : "the managed backend";
             for (int i = 0; i < managed.Count; i++)
             {
                 double rel = RelL2(actual[i], managed[i]);
-                _output.WriteLine($"mixed q/k/v {TestGates.PinnedGgmlBackend} row {i}: relL2 {rel:E3}");
-                Assert.True(rel <= tolerance, $"mixed q/k/v {TestGates.PinnedGgmlBackend} row {i}: relL2 {rel:E3}");
+                _output.WriteLine($"mixed q/k/v {TestGates.PinnedGgmlBackend} row {i}: relL2 {rel:E3} from {against}");
+                Assert.True(rel <= tolerance, $"mixed q/k/v {TestGates.PinnedGgmlBackend} row {i}: relL2 {rel:E3} from {against}");
             }
         }
         finally
@@ -471,6 +477,11 @@ public sealed class GptOssRuntimeTests : IDisposable
         List<float[]> reference;
         MoeCpuOffloadConfig.Reset();
         using (var device = Create(path, backend)) reference = Script(device, c);
+        // GGML's host segment rounds the expert activations to 8 bits, as ggml_cuda's device products and the managed backend's
+        // kernels do. ggml_metal's device products keep them in F32, so there the host rows also part from the device ones by
+        // that rounding, which these fixtures amplify. The managed backend's distance from the model's exact arithmetic
+        // (FloatProductsForTests: dequantized weights times F32 rows) measures what the rounding makes of each row.
+        double[] roundingFloor = backend == BackendType.GgmlMetal ? EightBitRoundingFloor(path, c) : null;
         MoeCpuOffloadConfig.SetAllLayers();
         try
         {
@@ -485,13 +496,17 @@ public sealed class GptOssRuntimeTests : IDisposable
                 ulong[] routes = offloaded.RoutingCountsForTests(0);
                 Assert.True(routes != null && routes.Any(r => r > 0), $"{name} {backend}: no route ran on the host");
             }
-            // GGML's host segment quantizes the activations its device products may keep in F32.
-            double tolerance = backend == BackendType.Cpu ? NoiseTolerance : backend == BackendType.GgmlCpu ? NoiseTolerance : 2 * NoiseTolerance;
+            // GGML's host segment quantizes the activations its device products may keep in F32. Where they do (ggml_metal), a
+            // row may part by 1.5 times the 8-bit rounding floor: the host rows sat at most 1.13 times it on "mxfp4" (2.2e-2 to
+            // 0.18 from the device rows, which are within 1.1e-2 of the exact arithmetic at the prompt row and 1.4e-3 at decode
+            // rows) and 1.39 times it on "q8-experts" (M5 Pro, 2026-12-02).
             for (int i = 0; i < reference.Count; i++)
             {
+                double tolerance = backend is BackendType.Cpu or BackendType.GgmlCpu ? NoiseTolerance
+                    : Math.Max(2 * NoiseTolerance, roundingFloor == null ? 0 : 1.5 * roundingFloor[i]);
                 double rel = RelL2(actual[i], reference[i]);
-                _output.WriteLine($"--cpu-moe {name} {backend} {stages} stage(s) row {i}: relL2 {rel:E3}");
-                Assert.True(rel <= tolerance, $"--cpu-moe {name} {backend}, {stages} stage(s), row {i}: relL2 {rel:E3} > {tolerance:E1}");
+                _output.WriteLine($"--cpu-moe {name} {backend} {stages} stage(s) row {i}: relL2 {rel:E3} (bound {tolerance:E2})");
+                Assert.True(rel <= tolerance, $"--cpu-moe {name} {backend}, {stages} stage(s), row {i}: relL2 {rel:E3} > {tolerance:E2}");
             }
         }
         finally
@@ -561,6 +576,24 @@ public sealed class GptOssRuntimeTests : IDisposable
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /// <summary>The model's exact arithmetic: the managed backend multiplying every block-format weight's exactly dequantized
+    /// values by F32 rows (StandardDecoderModel.FloatProductsForTests), with the F32 cache the tests set.</summary>
+    private static List<float[]> ExactScript(string path, GptOssLegacySynthetic.Case c)
+    {
+        using var model = Create(path);
+        model.FloatProductsForTests = true;
+        return Script(model, c);
+    }
+
+    /// <summary>What 8-bit activations make of each row of the script on this fixture: the managed backend's rows (whose
+    /// kernels round every block-format product's activations to 8 bits) against the model's exact arithmetic.</summary>
+    private static double[] EightBitRoundingFloor(string path, GptOssLegacySynthetic.Case c)
+    {
+        List<float[]> exact = ExactScript(path, c), managed;
+        using (var model = Create(path)) managed = Script(model, c);
+        return managed.Select((row, i) => RelL2(row, exact[i])).ToArray();
+    }
 
     /// <summary>A prompt chunk, decode steps, a second chunk and more steps: every step's logits.</summary>
     private static List<float[]> Script(ModelBase model, GptOssLegacySynthetic.Case c)
