@@ -99,9 +99,11 @@ namespace TensorSharp.MLX
 
         /// <summary>
         /// x [rows, inDim] (F32) times a raw F32/F16/BF16 weight [outDim, inDim] (its GGUF bytes, any MLX array of them),
-        /// transposed: [rows, outDim] F32. Runs on the MLX worker.
+        /// transposed: [rows, outDim] F32. Runs on the MLX worker. An F16 weight's GEMM runs in F16 (the activations rounded to
+        /// half) unless <paramref name="floatActivations"/>, which widens its values to F32 as the other two types' are.
         /// </summary>
-        internal static MlxArray FloatWeightMatmul(MlxArray input, MlxArray rawWeight, int ggmlType, int rows, int inDim, int outDim)
+        internal static MlxArray FloatWeightMatmul(MlxArray input, MlxArray rawWeight, int ggmlType, int rows, int inDim, int outDim,
+            bool floatActivations = false)
         {
             if (!input.IsValid || !rawWeight.IsValid)
                 throw new ArgumentException("A float-weight product needs valid input and weight arrays.");
@@ -109,7 +111,7 @@ namespace TensorSharp.MLX
                 throw new ArgumentOutOfRangeException(nameof(rows), "A float-weight product needs positive dimensions.");
             return MlxWorker.Shared.Invoke(() => rows <= FloatMatvecMaxRows && inDim % 4 == 0
                 ? FloatMatvec(input, rawWeight, ggmlType, rows, inDim, outDim)
-                : FloatGemm(input, rawWeight, ggmlType, rows, inDim, outDim));
+                : FloatGemm(input, rawWeight, ggmlType, rows, inDim, outDim, floatActivations));
         }
 
         private static MlxArray FloatMatvec(MlxArray input, MlxArray rawWeight, int ggmlType, int rows, int inDim, int outDim)
@@ -149,7 +151,8 @@ namespace TensorSharp.MLX
         /// widened back: the precision of ggml-metal's mul_mm and of the Q6_K prompt products); BF16 widened to exact F32 a
         /// bounded slice of output rows at a time (bf16 products would round the result to 8 bits).
         /// </summary>
-        private static MlxArray FloatGemm(MlxArray input, MlxArray rawWeight, int ggmlType, int rows, int inDim, int outDim)
+        private static MlxArray FloatGemm(MlxArray input, MlxArray rawWeight, int ggmlType, int rows, int inDim, int outDim,
+            bool floatActivations)
         {
             string label = ((GgmlTensorType)ggmlType).ToString();
             // mlx_dtype: float16 9, float32 10, bfloat16 12.
@@ -159,7 +162,7 @@ namespace TensorSharp.MLX
                 (int)GgmlTensorType.F16 => 9,
                 _ => 12,
             };
-            int compute = ggmlType == (int)GgmlTensorType.F16 ? 9 : 10;
+            int compute = ggmlType == (int)GgmlTensorType.F16 && !floatActivations ? 9 : 10;
             // Slices of output rows bounded at 256 MiB of widened weight (a 128K-vocabulary head is 1 GB in F32).
             int sliceRows = (int)Math.Clamp(DequantSliceBytes / (4L * inDim), 1, outDim);
             var parts = new List<MlxArray>();

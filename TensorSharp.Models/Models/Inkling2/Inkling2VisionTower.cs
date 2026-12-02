@@ -95,10 +95,10 @@ namespace TensorSharp.Models
                     || n.StartsWith("mm.1.", StringComparison.Ordinal) || n.StartsWith("mm.2.", StringComparison.Ordinal));
                 ValidateWeights();
                 // As the Muse-Glimmer tower: the products keep their activations in F32 on direct CUDA (its int8 and F16
-                // activation lanes drift from the F32 rows), the managed executor keeps its integer dot; GGML and MLX do not read
-                // the flag.
+                // activation lanes drift from the F32 rows), the managed executor keeps its integer dot, and MLX keeps its own
+                // products as before; GGML does not read the flag.
                 Graph = new NetworkGraph(Weights, executor, "inkling2v vision tower") { MaxCachedPlans = MaxParts };
-                Graph.FloatProducts = Graph.Executor is not ManagedGraphExecutor;
+                Graph.FloatProducts = Graph.Executor is not (ManagedGraphExecutor or MlxGraphExecutor);
                 _materializesAttention = Graph.Executor is TensorGraphExecutor && Graph.Executor is not MlxGraphExecutor;
                 _metal = backend == BackendType.GgmlMetal;
                 ReservedComputeBytes = ComputeBytes((long)MaxTokens * MergeSize * MergeSize + 1);
