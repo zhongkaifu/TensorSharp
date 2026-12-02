@@ -50,9 +50,12 @@ public sealed class MiniMaxH3ImageTensorParallelTests(ITestOutputHelper output) 
 
     /// <summary>Q8_0 projections on the managed executor quantize a product's activations to 8 bits (ManagedQuantizedOps): a
     /// last-bit difference of the stream after a block's all-reduce can flip one rounding of the next block's quantized rows,
-    /// as MiniMax-H3 video's managed Q8_0 lane allows for. Measured: without adapters within 1.2e-7 (L2) and 2.4e-7 (max);
-    /// with them one step at 2.8e-5 (L2) and 2.9e-4 (max).</summary>
-    private const double QuantizedRelL2 = 1e-4, QuantizedMax = 1e-3;
+    /// as MiniMax-H3 video's managed Q8_0 lane allows for. Which roundings flip depends on the hardware's kernels (arm64's
+    /// managed products sum in other orders than x64's). Measured without adapters within 1.2e-7 (L2) and 2.4e-7 (max) on
+    /// both; with them up to 2.8e-5 and 2.9e-4 on a Xeon, 1.1e-4 and 3.6e-4 on an M5 Pro. The bounds stay well inside the
+    /// format's own error: Q8_0 against the F32 fixture's steps (the same values unrounded) is 1.1e-3 to 1.9e-3 (L2) and
+    /// 1.1e-3 to 2.4e-3 (max) on these geometries, so the L2 bound is a quarter of its smallest value.</summary>
+    private const double QuantizedRelL2 = 3e-4, QuantizedMax = 1e-3;
 
     private readonly MiniMaxH3ImageLoraFixture _fx = new();
 
