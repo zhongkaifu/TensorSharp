@@ -70,6 +70,44 @@ void tsg_add_metal_fusion_alloc_dependencies(ggml_context * ctx, ggml_cgraph * g
 #endif
 }
 
+int tsg_refuse_metal_self_reading_fusions(ggml_cgraph * graph) {
+#if defined(TSG_GGML_USE_METAL)
+    if (!graph) return 0;
+    const auto is_norm = [](const ggml_tensor * t) { return t->op == GGML_OP_NORM || t->op == GGML_OP_RMS_NORM; };
+    int refused = 0;
+    const auto refuse = [&refused](ggml_tensor * t) {
+        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) return;
+        t->flags |= GGML_TENSOR_FLAG_OUTPUT;
+        ++refused;
+    };
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor * node = graph->nodes[i];
+        if (node->op != GGML_OP_MUL && node->op != GGML_OP_ADD) continue;
+        ggml_tensor * a = node->src[0];
+        ggml_tensor * b = node->src[1];
+        if (!a || !b) continue;
+        // One node read as both operands (n * n after a norm, a product added to itself): if the step fuses after it,
+        // the kernel reads the node it never wrote as the step's other operand.
+        if (a == b) {
+            if (is_norm(a) || a->op == GGML_OP_MUL || a->op == GGML_OP_ADD) refuse(a);
+            continue;
+        }
+        // NORM + MUL + ADD whose ADD reads the norm itself beside the product: n + n * s, n * s + n.
+        if (node->op != GGML_OP_ADD) continue;
+        for (int s = 0; s < 2; ++s) {
+            const ggml_tensor * product = node->src[s];
+            ggml_tensor * norm = node->src[1 - s];
+            if (product->op == GGML_OP_MUL && is_norm(norm) && (product->src[0] == norm || product->src[1] == norm))
+                refuse(norm);
+        }
+    }
+    return refused;
+#else
+    (void)graph;
+    return 0;
+#endif
+}
+
 namespace {
 void insert_dependencies(ggml_context * ctx, ggml_cgraph * graph, const Dependencies & dependencies) {
     if (dependencies.empty()) return;
