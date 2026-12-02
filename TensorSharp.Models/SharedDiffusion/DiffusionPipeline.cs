@@ -58,7 +58,18 @@ namespace TensorSharp.Models.SharedDiffusion
             p => (p.Mean.LongLength + (p.LogVariance?.LongLength ?? 0)) * sizeof(float), CopyOf);
 
         private static ConditioningSet CopyOf(ConditioningSet c) =>
-            new((float[])c.Hidden.Clone(), c.Rows, c.Width, (int[])c.Modalities?.Clone());
+            new((float[])c.Hidden.Clone(), c.Rows, c.Width, (int[])c.Modalities?.Clone()) { Approximate = c.Approximate };
+
+        // An approximate conditioning (DiffusionRequest.ReuseTextEncoderKv) is kept under its own key, which only a request that
+        // takes the approximation reads (after the exact one): a request without it gets the fresh encode's bits.
+        private const string ApproximateKeySuffix = ":approximate";
+
+        private bool Remembered(string key, bool approximate, out ConditioningSet conditioning) =>
+            _conditionings.TryGet(key, out conditioning) ||
+            (approximate && _conditionings.TryGet(key + ApproximateKeySuffix, out conditioning));
+
+        private void Remember(string key, ConditioningSet conditioning) =>
+            _conditionings.Add(conditioning.Approximate ? key + ApproximateKeySuffix : key, conditioning);
 
         private static LatentPosterior CopyOf(LatentPosterior p) =>
             new(p.Shape, (float[])p.Mean.Clone(), (float[])p.LogVariance?.Clone());
@@ -167,22 +178,23 @@ namespace TensorSharp.Models.SharedDiffusion
             string[] pictureKeys = pictures.Select(p => ContentKey.Of(p.Image)).ToArray();
             string positiveKey = ContentKey.Of(request.Prompt ?? string.Empty, pictureKeys);
             string negativeKey = job.Guided ? ContentKey.Of(request.NegativePrompt ?? string.Empty, pictureKeys) : null;
-            bool reusedPositive = _conditionings.TryGet(positiveKey, out ConditioningSet positive);
+            bool approximate = job.ReuseTextEncoderKv;
+            bool reusedPositive = Remembered(positiveKey, approximate, out ConditioningSet positive);
             ConditioningSet negative = null;
-            bool reusedNegative = !job.Guided || _conditionings.TryGet(negativeKey, out negative);
+            bool reusedNegative = !job.Guided || Remembered(negativeKey, approximate, out negative);
             if (!reusedPositive || !reusedNegative)
             {
                 EnterPhase(request, DiffusionPhase.Condition, DiffusionComponent.Conditioner, plan);
                 IConditioner conditioner = Conditioner;
                 if (!reusedPositive)
                 {
-                    positive = conditioner.Encode(request.Prompt ?? string.Empty, pictures, ct);
-                    _conditionings.Add(positiveKey, positive);
+                    positive = conditioner.Encode(request.Prompt ?? string.Empty, pictures, approximate, ct);
+                    Remember(positiveKey, positive);
                 }
                 if (!reusedNegative)
                 {
-                    negative = conditioner.Encode(request.NegativePrompt ?? string.Empty, pictures, ct);
-                    _conditionings.Add(negativeKey, negative);
+                    negative = conditioner.Encode(request.NegativePrompt ?? string.Empty, pictures, approximate, ct);
+                    Remember(negativeKey, negative);
                 }
                 LeavePhase(DiffusionComponent.Conditioner, job.Demand(DiffusionPhase.Condition));
             }
@@ -373,6 +385,7 @@ namespace TensorSharp.Models.SharedDiffusion
                 Layout = layout,
                 Step = state,
                 Recipe = job.Recipe,
+                ReuseReferenceKv = job.ReuseReferenceKv,
             }, job.Adapters, ct);
             if (output.Velocity.Length != x.Length)
                 throw new InvalidOperationException($"{_family.DisplayName}'s denoiser predicted {output.Velocity.Length} values for {x.Length} latent values.");
@@ -419,6 +432,8 @@ namespace TensorSharp.Models.SharedDiffusion
             public RgbImage[] VaeCopies;
             public PresentedImage[] Pictures = Array.Empty<PresentedImage>();
             public bool EncodesReferences;
+            public bool ReuseReferenceKv;
+            public bool ReuseTextEncoderKv;
             public List<PhaseDemand> Demands;
             public long TargetRows, ReferenceRows;
 
@@ -468,6 +483,20 @@ namespace TensorSharp.Models.SharedDiffusion
                     throw new ArgumentException(
                         $"{name}'s reference floor must be between {range.Min} and {range.Max} pixels (its own is {range.Max}); got {floor}.");
             }
+            if (r.ReuseReferenceKv)
+            {
+                if (!_family.ReusesReferenceKv)
+                    throw new ArgumentException($"{name} takes no reference key/value reuse; every step computes every row.");
+                if (references.Count == 0)
+                    throw new ArgumentException($"{name}'s reference key/value reuse keeps an edit's reference pictures; this request has none.");
+            }
+            if (r.ReuseTextEncoderKv)
+            {
+                if (!_family.ReusesTextEncoderKv)
+                    throw new ArgumentException($"{name} takes no text-encoder key/value reuse.");
+                if (references.Count == 0)
+                    throw new ArgumentException($"{name}'s text-encoder key/value reuse keeps an edit's pictures' rows; this request has none.");
+            }
             RgbImage first = references.Count > 0 ? references[0].Image : null;
             EditMask mask = r.Mask == null ? null : EditMask.Create(r.Mask, first);
             if (mask is { IsEmpty: false, IsFull: false })
@@ -484,6 +513,8 @@ namespace TensorSharp.Models.SharedDiffusion
                 Guided = _family.Guidance == DiffusionGuidance.Cfg && cfg > 1f,
                 Adapters = adapters, Mask = mask,
                 Inputs = references.Select(x => x.Image).ToArray(),
+                ReuseReferenceKv = r.ReuseReferenceKv,
+                ReuseTextEncoderKv = r.ReuseTextEncoderKv,
             };
             // The canvas is resolved (and a bad size refused) before an empty selection returns its source unchanged.
             job.Canvas = _family.ResolveCanvas(r, mask);
@@ -522,7 +553,7 @@ namespace TensorSharp.Models.SharedDiffusion
 
             var workload = new DiffusionWorkload(job.Target,
                 job.VaeCopies.Select(c => new LatentShape(geometry.LatentChannels, 1, c.Height / geometry.VaeFactor, c.Width / geometry.VaeFactor)).ToArray(),
-                r.Prompt ?? string.Empty) { Pictures = job.Pictures };
+                r.Prompt ?? string.Empty) { Pictures = job.Pictures, ReuseReferenceKv = r.ReuseReferenceKv, ReuseTextEncoderKv = r.ReuseTextEncoderKv };
             job.Demands = new List<PhaseDemand> { new(DiffusionPhase.Condition, DiffusionComponent.Conditioner, Conditioner.WorkingBytes(workload, DiffusionPhase.Condition)) };
             if (job.EncodesReferences)
                 job.Demands.Add(new(DiffusionPhase.EncodeReferences, DiffusionComponent.Vae, Vae.WorkingBytes(workload, DiffusionPhase.EncodeReferences)));

@@ -254,7 +254,7 @@ public sealed class WebUiAdapter
                 if (values.Count != 1) throw new WebUiRequestRejectedException(400, new { error = $"{name} must have one value." });
                 fields[name] = values[0];
             }
-        foreach (string name in new[] { "steps", "cfg", "seed", "targetArea", "width", "height", "keepSourceSize", "referenceFloor", "maskInvert", "maskFeather", "maskCrop", "maskCropPadding", "maskPreserveSourceAlpha" })
+        foreach (string name in new[] { "steps", "cfg", "seed", "targetArea", "width", "height", "keepSourceSize", "referenceFloor", "reuseReferenceKv", "reuseTextEncoderKv", "maskInvert", "maskFeather", "maskCrop", "maskCropPadding", "maskPreserveSourceAlpha" })
             if (form.TryGetValue(name, out var values))
             {
                 if (values.Count != 1) throw new WebUiRequestRejectedException(400, new { error = $"{name} must have one value." });

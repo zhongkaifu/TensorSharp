@@ -42,7 +42,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
     /// whole on every rank, so the stream is the same on every rank between blocks and the velocity is rank 0's.
     /// </para>
     /// </summary>
-    public sealed class MiniMaxH3ImageDenoiser : IDenoiser
+    public sealed partial class MiniMaxH3ImageDenoiser : IDenoiser
     {
         /// <summary>MiniMax-H3's q8_1 overflow guard around a product of a block-quantized weight (h3_mm's kH3MmScale).</summary>
         internal const float GuardScale = 1024f;
@@ -382,7 +382,9 @@ namespace TensorSharp.Models.MiniMaxH3Image
         internal MiniMaxH3ImageLoraSet BoundLora => _lora;
 
         /// <summary>The step's activations at <paramref name="workload"/>: the compute buffer's high water
-        /// (<see cref="WorkingBytesFor"/>), from the packed sequence's rows.</summary>
+        /// (<see cref="WorkingBytesFor"/>), from the packed sequence's rows, and with the approximate key/value reuse the
+        /// stores beside it for the whole denoise (<see cref="ReuseCacheBytesFor"/>), so the residency plan makes room for
+        /// them (a conditioner kept beside the denoiser otherwise leaves too little).</summary>
         public long WorkingBytes(DiffusionWorkload workload)
         {
             bool quantized = false, bf16Route = false;
@@ -391,8 +393,107 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 quantized |= w.Quantized;
                 bf16Route |= w.Format == GgmlQ4K;
             }
-            return WorkingBytesFor(_w.Config, RowsOf(workload), fused: Backend == BackendType.GgmlCuda, quantized, bf16Route,
-                edit: workload.References is { Count: > 0 });
+            long rows = RowsOf(workload);
+            long working = WorkingBytesFor(_w.Config, rows, fused: Backend == BackendType.GgmlCuda, quantized, bf16Route,
+                edit: workload.References is { Count: > 0 }) + ReuseCacheBytesFor(workload);
+            // --diffusion-products int8 on ggml_metal: the route's scratch and the int8 weight rows it may keep, which the
+            // plan then makes room for (the text encoder goes before the denoise where both would not fit).
+            if (Int8Products) working += Int8ScratchBytes(rows) + Int8KeepBytes(rows, working);
+            return working;
+        }
+
+        // ---- --diffusion-products int8 on ggml_metal (native tsg_metal_w8a8.mm, GgmlWideInt8)
+
+        /// <summary>Q4_K, Q5_K, Q6_K, Q8_0 and BF16 (GGUF type ids), whose wide products the Metal int8 route takes (route_type
+        /// in tsg_metal_w8a8.mm).</summary>
+        private static bool Int8Format(int format) => format is 12 or 13 or 14 or GraphFormat.Q8_0 or GraphFormat.BF16;
+
+        /// <summary>Whether this denoiser's steps take the int8 route: the GGML graph executor on ggml_metal on one device, with
+        /// the route running in the process (<c>--diffusion-products int8</c> and a GPU with the Metal 4 tensor API).</summary>
+        internal bool Int8Products
+        {
+            get
+            {
+                if (Backend != BackendType.GgmlMetal || _tensorAllocator != null || _stages != null || _ranks != null) return false;
+                try { return GgmlWideInt8.Runs; }
+                catch (DllNotFoundException) { return false; }
+                catch (EntryPointNotFoundException) { return false; }
+            }
+        }
+
+        /// <summary>The projections whose products the route takes over the step's tokens: each block's qkv, out, fc1 and fc2
+        /// and the token refiner's.</summary>
+        private IEnumerable<MiniMaxH3ImageWeight> Int8Weights()
+        {
+            foreach (MiniMaxH3ImageBlock[] blocks in new[] { _w.Refiner, _w.Blocks })
+                foreach (MiniMaxH3ImageBlock b in blocks)
+                    foreach (MiniMaxH3ImageLinear l in new[] { b.Qkv, b.Out, b.Fc1, b.Fc2 })
+                        if (l?.Weight is { Vector: false } w && Int8Format(w.Format) && w.Ne0 % 128 == 0 && w.Ne1 % 64 == 0)
+                            yield return w;
+        }
+
+        /// <summary>The int8 rows of every projection the route takes: a byte a weight and a 4-byte peak a row (20.0 GB for
+        /// the release DiT).</summary>
+        internal long Int8CodeBytes()
+        {
+            long bytes = 0;
+            foreach (MiniMaxH3ImageWeight w in Int8Weights()) bytes += w.Ne0 * w.Ne1 + 4 * w.Ne1;
+            return bytes;
+        }
+
+        /// <summary>The route's scratch at <paramref name="rows"/> tokens: their int8 rows at the widest input with a peak each,
+        /// and the largest weight's rows, made for one product where they are not kept.</summary>
+        internal long Int8ScratchBytes(long rows)
+        {
+            long widest = 0, largest = 0;
+            foreach (MiniMaxH3ImageWeight w in Int8Weights())
+            {
+                widest = Math.Max(widest, w.Ne0);
+                largest = Math.Max(largest, w.Ne0 * w.Ne1 + 4 * w.Ne1);
+            }
+            return rows * (widest + 4) + largest;
+        }
+
+        /// <summary>
+        /// The int8 rows the route may keep on the device for a step of <paramref name="rows"/> tokens whose activations take
+        /// <paramref name="working"/>: what the device's working set less the headroom (<see cref="GpuMemoryBudget"/>) leaves
+        /// beside the weights, those activations and the scratch, up to all of them. Past it a product makes its weight's rows
+        /// each time (the same values). The plan counts the kept rows as the denoise's working memory; they go when the
+        /// request's denoise ends (<see cref="FinishRequest"/>) or with the workspace.
+        /// </summary>
+        internal long Int8KeepBytes(long rows, long working)
+        {
+            if (!GgmlBasicOps.TryGetDeviceMemoryInfo(out _, out long total) || total <= 0) return 0;
+            // Less a margin for what the process allocated outside the components (the plan's budget is the free memory
+            // plus what they hold: kept to the working set less the headroom, a pDMD edit of 7,354 rows planned 37.7 GB of
+            // a 37.7 GB budget and was told a phase alone exceeds it).
+            long capacity = total - GpuMemoryBudget.ResolveHeadroomBytes(total) - Math.Max(1L << 30, total / 32);
+            long room = capacity - WeightBytes - working - Int8ScratchBytes(rows);
+            return Math.Clamp(room, 0, Int8CodeBytes());
+        }
+
+        private long _int8Keep = -1;   // the keep budget handed to the native route (-1: none yet)
+
+        /// <summary>Before a step on the route: the kept rows' budget for its <paramref name="rows"/> tokens, beside
+        /// <paramref name="reuseBytes"/> of reused keys and values (as <see cref="WorkingBytes"/> counts them for the plan).</summary>
+        private void PrepareInt8(long rows, bool edit, long reuseBytes)
+        {
+            if (!Int8Products) return;
+            bool quantized = false;
+            foreach (MiniMaxH3ImageWeight w in _w.All) quantized |= w.Quantized;
+            long working = WorkingBytesFor(_w.Config, rows, fused: false, quantized, bf16Route: false, edit) + reuseBytes;
+            long keep = Int8KeepBytes(rows, working);
+            if (keep == _int8Keep) return;
+            GgmlWideInt8.Keep(keep);
+            _int8Keep = keep;
+        }
+
+        /// <summary>The route's kept rows and scratch go with the workspace.</summary>
+        private void ReleaseInt8()
+        {
+            if (_int8Keep < 0) return;
+            GgmlWideInt8.Release();
+            _int8Keep = -1;
         }
 
         /// <summary>GGML_TYPE_Q4_K: the block type the CUDA step's wide products take to cuBLAS BF16 (ggml_ops_dit_offload.cpp,
@@ -505,8 +606,14 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 referenceRows = checked((int)(values / _w.Config.VideoPatchDim));
             }
             int imageRows = checked((int)(inputs.Latent.LongLength / _w.Config.VideoPatchDim));
+            ReferenceKvPolicy reuse = PolicyFor(inputs.ReuseReferenceKv);
+            long reuseBytes = reuse.Enabled && referenceRows > 0 && ReuseRefusal() == null
+                ? 2L * _w.Config.AttentionInnerDim * 2 * _w.Blocks.Length
+                  * (reuse.Rows == ReferenceKvRows.TextAndReferences ? referenceRows + text.Rows : referenceRows)
+                : 0;
+            PrepareInt8(imageRows + referenceRows + text.Rows, edit: referenceRows > 0, reuseBytes);
             float[] velocity = Forward(inputs.Latent, imageRows, text.Hidden, text.Rows, layout, inputs.Recipe.Grid,
-                inputs.Step.HeadStart, inputs.Step.HeadStop, references, referenceRows, lora);
+                inputs.Step.HeadStart, inputs.Step.HeadStop, references, referenceRows, lora, reuse.Enabled ? inputs : null, reuse);
             return new StepOutput(velocity);
         }
 
@@ -534,6 +641,8 @@ namespace TensorSharp.Models.MiniMaxH3Image
         private void BindLora(MiniMaxH3ImageLoraSet lora)
         {
             if (ReferenceEquals(lora, _lora)) return;
+            // Keys and values stored under the other set's factors are of no use to this one.
+            ReleaseReuseCaches();
             DropPlans();
             ReleaseLoraDevice();
             _lora = lora;
@@ -572,9 +681,11 @@ namespace TensorSharp.Models.MiniMaxH3Image
         /// <paramref name="headStop"/>), negated so that <c>x += v * (next - sigma)</c> is the Euler step. The result is the
         /// plan's output buffer, valid until the next step.
         /// </summary>
+        /// <param name="reuseInputs">The step's inputs where the request asks for the approximate key/value reuse under
+        /// <paramref name="reusePolicy"/>; null runs the default program.</param>
         internal float[] Forward(float[] imageTokens, int imageCount, float[] textHidden, int textCount, MiniMaxH3PackedLayout layout,
             float[] grid, int headStart, int headStop, float[] referenceTokens = null, int referenceCount = 0,
-            MiniMaxH3ImageLoraSet lora = null)
+            MiniMaxH3ImageLoraSet lora = null, DenoiseStepInputs reuseInputs = null, ReferenceKvPolicy reusePolicy = default)
         {
             ArgumentNullException.ThrowIfNull(imageTokens);
             ArgumentNullException.ThrowIfNull(layout);
@@ -594,22 +705,43 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 if (lora != null && !lora.Fits(c))
                     throw new ArgumentException("The LoRA set was loaded for a MiniMax-H3-Image checkpoint of another shape.", nameof(lora));
                 BindLora(lora);
+                ReuseStep reuse = reuseInputs != null ? ReuseFor(reusePolicy, reuseInputs, layout) : null;
+                bool cachedStep = reuse?.Mode == ReuseMode.Cached;
 
                 var step = new StepValues
                 {
-                    Video = referenceCount > 0 ? Concat(referenceTokens, imageTokens) : imageTokens,
+                    Video = referenceCount > 0 && !cachedStep ? Concat(referenceTokens, imageTokens) : imageTokens,
                     ImageCount = imageCount,
-                    ReferenceCount = referenceCount,
+                    ReferenceCount = cachedStep ? 0 : referenceCount,
                     Text = textCount > 0 ? textHidden : null,
                     TextCount = textCount,
+                    Rows = layout.TokenCount,
+                    TargetStart = layout.VideoSpan.Start,
                     Layout = layout,
                     Segments = Segments(layout),
                     TimeEmbed = TimeEmbedding(layout.Timesteps),
                     Head = Head(grid, headStart, headStop),
                     Lora = lora,
+                    Reuse = reuse,
                 };
                 (step.Cos, step.Sin) = Rope(layout.Positions);
                 step.SinSigned = _rope.SinSigned;
+                if (cachedStep)
+                {
+                    // The rows the cached step computes: the text (when it is not kept) and the target.
+                    ReuseCache cache = reuse.Cache;
+                    if (cache.Before != 0 && cache.Before != textCount)
+                        throw new InvalidOperationException("the reuse cache keeps the references of another text length");
+                    if (cache.Before == 0)
+                    {
+                        step.Text = null;
+                        step.TextCount = 0;
+                    }
+                    step.Rows = cache.Rows;
+                    step.TargetStart = cache.Before;
+                    step.Segments = cache.Segments;
+                    (step.Cos, step.Sin, step.SinSigned) = (cache.Cos, cache.Sin, cache.SinSigned);
+                }
                 PreloadLocked();
                 bool floatProducts = FloatProducts;
 
@@ -648,16 +780,24 @@ namespace TensorSharp.Models.MiniMaxH3Image
                     return carry;
                 }
 
+                // The token refiner reads the text alone (no modulation, no RoPE, nothing of the step's): its rows are the same
+                // at every step, so a request refines its text once and each step takes the rows as an input. On GGML, whose
+                // refiner-only program builds the nodes the whole step builds for it (the same products, routes and attention
+                // over the same rows), so the rows are the step's own bit for bit; the default program only (not the
+                // reference-reuse programs).
+                if (step.Text != null && reuse == null && !OnTensorExecutor && !RefineEveryStep)
+                    step.Refined = RefinedText(step, floatProducts);
+
                 // The program's signature first (a hash-only trace, whose inputs this step runs with); a geometry the cached
                 // plan was not compiled for records the program and compiles it, after the old plan's memory is released.
-                using (var trace = new GraphEmitter(_executor, record: false, floatProducts))
+                using (var trace = new MiniMaxH3ImageEmitter(_executor, record: false, floatProducts))
                 {
                     Emit(trace, step);
                     if (_plan == null || _planSignature != trace.Signature)
                     {
                         _plan?.Dispose();
                         _plan = null;
-                        using var recorded = new GraphEmitter(_executor, record: true, floatProducts);
+                        using var recorded = new MiniMaxH3ImageEmitter(_executor, record: true, floatProducts);
                         Emit(recorded, step);
                         _plan = recorded.Compile(replayable: true);
                         _planSignature = recorded.Signature;
@@ -666,7 +806,52 @@ namespace TensorSharp.Models.MiniMaxH3Image
                     if (!trace.Run(_plan))
                         throw new InvalidOperationException("MiniMax-H3-Image denoiser step failed: " + _plan.LastError);
                 }
+                NoteReuse(reuse, reuseInputs?.Step.Index ?? 0, reuseInputs?.Step.Count ?? 0);
                 return _plan.Outputs[0];
+            }
+        }
+
+        // The text the last refiner run read (a copy, compared bit for bit), its rows, the LoRA set (and its generation) it ran
+        // with, and the refined rows [hidden, Count].
+        private (float[] Text, int Count, MiniMaxH3ImageLoraSet Lora, long Generation, float[] Rows) _refined;
+        private int _refinerRuns;
+
+        /// <summary>Runs every step's program with its own token refiner (the form before the refined rows were kept): a test
+        /// seam the two forms are compared with.</summary>
+        internal bool RefineEveryStep { get; set; }
+
+        /// <summary>Refiner-only programs run (a test seam: one a request's text and LoRA set).</summary>
+        internal int RefinerRuns => _refinerRuns;
+
+        /// <summary>The token refiner's rows of <paramref name="s"/>'s text, [hidden, TextCount]: the last ones when the text and
+        /// the LoRA set are the same, else a refiner-only program's (the step's own refiner and nothing else, run once).</summary>
+        private float[] RefinedText(StepValues s, bool floatProducts)
+        {
+            long generation = s.Lora?.Generation ?? 0;
+            if (_refined.Rows != null && _refined.Count == s.TextCount && ReferenceEquals(_refined.Lora, s.Lora)
+                && _refined.Generation == generation
+                && MemoryMarshal.AsBytes(_refined.Text.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(s.Text.AsSpan())))
+                return _refined.Rows;
+            _refined = default;
+            s.RefinerOnly = true;
+            try
+            {
+                using var recorded = new MiniMaxH3ImageEmitter(_executor, record: true, floatProducts);
+                Emit(recorded, s);
+                // Replayable, though it runs once: a plan of its own memory, freed with it (a one-shot GGML graph borrows the
+                // backend's shared compute allocator, which keeps its size for the process: 2.6 GB more wired through the
+                // sticker edit's denoise and decode on the M5 Pro).
+                using IGraphPlan plan = recorded.Compile(replayable: true);
+                if (!recorded.Run(plan))
+                    throw new InvalidOperationException("MiniMax-H3-Image token refiner failed: " + plan.LastError);
+                float[] rows = (float[])plan.Outputs[0].Clone();
+                _refined = ((float[])s.Text.Clone(), s.TextCount, s.Lora, generation, rows);
+                _refinerRuns++;
+                return rows;
+            }
+            finally
+            {
+                s.RefinerOnly = false;
             }
         }
 
@@ -778,6 +963,9 @@ namespace TensorSharp.Models.MiniMaxH3Image
             public int ImageCount, ReferenceCount;
             public float[] Text;           // [textDim, textCount] or null
             public int TextCount;
+            public int Rows;               // the rows the program computes (the layout's, or a cached step's)
+            public int TargetStart;        // where the target's rows start among them
+            public ReuseStep Reuse;        // null: the default program
             public MiniMaxH3PackedLayout Layout;
             public GraphSegment[] Segments;
             public float[] TimeEmbed;      // [timeEmbedDim, timesteps]
@@ -785,6 +973,8 @@ namespace TensorSharp.Models.MiniMaxH3Image
             public float[] SinSigned;      // [rot, tokens]: [-sin(first half), sin(second half)], the F32-products program's input
             public (float[] Weight, float[] Bias) Head;
             public MiniMaxH3ImageLoraSet Lora;   // null: no adapters
+            public float[] Refined;        // [hidden, TextCount]: the token refiner's rows, the program's input in place of Text
+            public bool RefinerOnly;       // the program is the token refiner alone (RefinedText)
         }
 
         /// <summary>
@@ -814,7 +1004,10 @@ namespace TensorSharp.Models.MiniMaxH3Image
             MiniMaxH3Config c = _w.Config;
             GraphProgramBuilder b = e.Builder;
             int hidden = c.HiddenSize, heads = c.NumAttentionHeads, hd = c.AttentionHeadDim, inner = c.AttentionInnerDim;
-            int rot = c.RopeRotaryDim, ntok = s.Layout.TokenCount, nts = s.Layout.Timesteps.Length;
+            // The rows this program computes (a cached reuse step's are fewer than the sequence's keys).
+            int rot = c.RopeRotaryDim, ntok = s.Rows, keys = s.Layout.TokenCount, nts = s.Layout.Timesteps.Length;
+            ReuseCache reuseCache = s.Reuse?.Cache;
+            ReuseMode reuseMode = s.Reuse?.Mode ?? ReuseMode.Full;
             float eps = c.NormEps;
             float scale = 1f / MathF.Sqrt(hd);
             int ranks = _ranks?.Count ?? 1;
@@ -890,32 +1083,16 @@ namespace TensorSharp.Models.MiniMaxH3Image
             e.MarkWideTokenProducts();
             // A plan binds one LoRA set's factors: another set compiles its own even where it reuses the addresses.
             if (lora != null) e.Mix(lora.Generation);
+            // A reuse step's program (the default's signature is unchanged).
+            if (reuseMode != ReuseMode.Full) e.Mix(0x48335245L + (long)reuseMode);
+            // The token refiner alone, or a step that takes its rows as an input.
+            if (s.RefinerOnly) e.Mix(0x48335246L);
+            else if (s.Refined != null) e.Mix(0x48335247L);
 
-            // ---- inputs
-            int vin = span.IsFirst ? e.InputF32(s.Video, c.VideoPatchDim, s.ReferenceCount + s.ImageCount) : -1;
-            int temb = e.InputF32(s.TimeEmbed, c.TimeEmbedDim, nts);
-            // A projection of the time embedding viewed as [hidden, columns]: the modulation matrix.
-            int Modulations(MiniMaxH3ImageLinear l, long columns) => b.Op(GraphOp.Reshape, stackalloc[] { Linear(l, temb, guard: false) },
-                stackalloc long[] { hidden, columns });
-            int cosT = e.InputF32(s.Cos, rot, ntok);
-            int sinS;
-            // The signed sine made on the host (the same values) where an executor serves the rotary from its tables' host
-            // values (direct CUDA's TableRopeQkNorm: the device would otherwise read the computed table back every block).
-            if (floatProducts) sinS = e.InputF32(s.SinSigned, rot, ntok);
-            else
+            // ---- the text: project, then refine (no modulation, no RoPE; its attention is the native graph's h3_attend)
+            int Refine(int text)
             {
-                int sinT = e.InputF32(s.Sin, rot, ntok);
-                sinS = GraphDitRegions.SignedSine(b, sinT, rot, ntok);
-            }
-            int tin = span.IsFirst && s.TextCount > 0 ? e.InputF32(s.Text, c.TextDim, s.TextCount) : -1;
-            GraphDitRegions.CheckSegments(s.Segments, ntok, 18L * nts, 5);
-            int table = e.InputI32(GraphDitRegions.SegmentTable(s.Segments), 3, s.Segments.Length);
-
-            // ---- text: project, then refine (no modulation, no RoPE; its attention is the native graph's h3_attend)
-            int x = -1;
-            if (tin >= 0)
-            {
-                int ctx = Linear(_w.ConditionProj, tin);
+                int ctx = Linear(_w.ConditionProj, text);
                 for (int ri = 0; ri < _w.Refiner.Length; ri++)
                 {
                     MiniMaxH3ImageBlock r = _w.Refiner[ri];
@@ -933,8 +1110,40 @@ namespace TensorSharp.Models.MiniMaxH3Image
                         MiniMaxH3ImageLoraSet.Projection.Fc2));
                 }
                 if (_w.RefinerFinalNorm != null) ctx = Norm(ctx, _w.RefinerFinalNorm);
-                x = ctx;
+                return ctx;
             }
+            if (s.RefinerOnly)
+            {
+                e.Output(Refine(e.InputF32(s.Text, c.TextDim, s.TextCount)), (long)hidden * s.TextCount);
+                return;
+            }
+
+            // ---- inputs
+            int vin = span.IsFirst ? e.InputF32(s.Video, c.VideoPatchDim, s.ReferenceCount + s.ImageCount) : -1;
+            int temb = e.InputF32(s.TimeEmbed, c.TimeEmbedDim, nts);
+            // A projection of the time embedding viewed as [hidden, columns]: the modulation matrix.
+            int Modulations(MiniMaxH3ImageLinear l, long columns) => b.Op(GraphOp.Reshape, stackalloc[] { Linear(l, temb, guard: false) },
+                stackalloc long[] { hidden, columns });
+            int cosT = e.InputF32(s.Cos, rot, ntok);
+            int sinS;
+            // The signed sine made on the host (the same values) where an executor serves the rotary from its tables' host
+            // values (direct CUDA's TableRopeQkNorm: the device would otherwise read the computed table back every block).
+            if (floatProducts) sinS = e.InputF32(s.SinSigned, rot, ntok);
+            else
+            {
+                int sinT = e.InputF32(s.Sin, rot, ntok);
+                sinS = GraphDitRegions.SignedSine(b, sinT, rot, ntok);
+            }
+            int tin = span.IsFirst && s.TextCount > 0 && s.Refined == null ? e.InputF32(s.Text, c.TextDim, s.TextCount) : -1;
+            int refined = span.IsFirst && s.TextCount > 0 && s.Refined != null ? e.InputF32(s.Refined, hidden, s.TextCount) : -1;
+            GraphDitRegions.CheckSegments(s.Segments, ntok, 18L * nts, 5);
+            int table = e.InputI32(GraphDitRegions.SegmentTable(s.Segments), 3, s.Segments.Length);
+            // ggml-metal's cached attention: the padded keys' mask, one for every block.
+            int reuseMask = reuseMode == ReuseMode.Cached && reuseCache.Mask != null
+                ? e.InputF16(reuseCache.Mask, reuseCache.PaddedKeys, reuseCache.Chunk) : -1;
+
+            // ---- the text: refined here, or the rows a request refined once (RefinedText)
+            int x = tin >= 0 ? Refine(tin) : refined;
 
             // ---- patchify the references and the target with one projection, then pack [text | references | target]; a later
             // stage starts from the residual stream the previous one handed on
@@ -955,7 +1164,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
             }
 
             // ---- the blocks
-            float vScale = GraphDitRegions.FlashVScale(ntok);
+            float vScale = GraphDitRegions.FlashVScale(keys);
             for (int bi = span.First; bi < span.End; bi++)
             {
                 MiniMaxH3ImageBlock blk = _rankBlocks?[rank][bi] ?? _w.Blocks[bi];
@@ -963,9 +1172,16 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 int mods = Modulations(blk.AdaLn, 18L * nts);
                 int h = GraphDitRegions.AdaLnModulate(b, x, Leaf(blk.Norm1), mods, table, s.Segments, hidden, 0, 1, eps);
                 int qkv = Adapted(blk.Qkv, h, ntok, false, bi, MiniMaxH3ImageLoraSet.Projection.Qkv);
-                int merged = GraphDitRegions.TableRopeQkNormAttention(b, Third(qkv, 0, ntok, rankHeads, rankInner),
-                    Third(qkv, 1, ntok, rankHeads, rankInner), Third(qkv, 2, ntok, rankHeads, rankInner),
-                    Leaf(blk.QNorm), Leaf(blk.KNorm), cosT, sinS, hd, rankHeads, ntok, rot, eps, scale, vScale);
+                int merged;
+                if (reuseMode == ReuseMode.Cached)
+                    merged = EmitCachedAttention(e, reuseCache, bi, qkv, Leaf(blk.QNorm), Leaf(blk.KNorm), cosT, sinS, reuseMask, scale, vScale);
+                else
+                {
+                    merged = GraphDitRegions.TableRopeQkNormAttention(b, Third(qkv, 0, ntok, rankHeads, rankInner),
+                        Third(qkv, 1, ntok, rankHeads, rankInner), Third(qkv, 2, ntok, rankHeads, rankInner),
+                        Leaf(blk.QNorm), Leaf(blk.KNorm), cosT, sinS, hd, rankHeads, ntok, rot, eps, scale, vScale);
+                    if (reuseMode == ReuseMode.Extract) EmitReuseStores(e, reuseCache, bi, qkv, Leaf(blk.KNorm), cosT, sinS, vScale);
+                }
                 int attn = Adapted(blk.Out, merged, ntok, false, bi, MiniMaxH3ImageLoraSet.Projection.Out);
                 // A rank's output product is its heads' partial: the ranks' sum is the whole product.
                 if (ranks > 1) attn = b.Op(GraphOp.AllReduce, attn);
@@ -992,7 +1208,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
             // ---- final layer: shift and scale by TIMESTEP row (timestep * 2), the head, and the velocity's sign
             int fmods = Modulations(_w.FinalAdaLn, 2L * nts);
             int col = s.Layout.VideoSpan.Row * 2;
-            int part = Norm(Rows(x, hidden, s.Layout.VideoSpan.Start, s.ImageCount), _w.FinalNorm);
+            int part = Norm(Rows(x, hidden, s.TargetStart, s.ImageCount), _w.FinalNorm);
             int sh = Rows(fmods, hidden, col, 1);
             int sc = Rows(fmods, hidden, col + 1, 1);
             part = b.Op(GraphOp.Add, b.Op(GraphOp.Add, part, b.Op(GraphOp.Mul, part, sc)), sh);
@@ -1025,19 +1241,32 @@ namespace TensorSharp.Models.MiniMaxH3Image
 
         public void ReleaseWorkspace()
         {
-            lock (_gate) DropPlans();
+            lock (_gate)
+            {
+                ReleaseReuseCaches();
+                DropPlans();
+                ReleaseInt8();
+                _refined = default;
+            }
         }
 
         /// <summary>A request's denoise ended. On a device whose allocator pools freed blocks (direct CUDA,
         /// <see cref="DeviceResidency.PoolsDeviceBlocks"/>) the plans go and the step's intermediates the allocators pooled
         /// return to the driver (<see cref="DeviceResidency.TrimPool"/>), as MiniMax-H3 video's denoiser hands its device over
-        /// to the VAE: their shapes are of no use to the decode. The weights stay. Elsewhere nothing changes.</summary>
+        /// to the VAE: their shapes are of no use to the decode. The weights stay. Elsewhere only the request's reuse caches and
+        /// the Metal int8 route's weight rows go.</summary>
         public void FinishRequest()
         {
-            if (!DeviceResidency.PoolsDeviceBlocks(_tensorAllocator)) return;
             lock (_gate)
             {
                 if (_disposed) return;
+                // The request's reuse caches (approximate key/value reuse) go, with the plan that binds them.
+                ReleaseReuseCaches();
+                // The int8 route's weight rows too: they are the denoise's working memory, and a 48 GB Mac's text encoder and
+                // VAE need the room next (a decode measured 1.69 s with them kept, 1.16 s without; the next request makes
+                // them again in its first step, 0.6 s for the release DiT on an M5 Pro).
+                ReleaseInt8();
+                if (!DeviceResidency.PoolsDeviceBlocks(_tensorAllocator)) return;
                 DropPlans();
                 foreach (IAllocator a in TensorAllocators()) DeviceResidency.TrimPool(a);
             }
@@ -1134,7 +1363,9 @@ namespace TensorSharp.Models.MiniMaxH3Image
             lock (_gate)
             {
                 if (_disposed) return;
+                ReleaseReuseCaches();
                 DropPlans();
+                ReleaseInt8();
                 foreach (MiniMaxH3ImageWeight w in BoundWeights()) ReleaseEverywhere(w.Data);
                 // The LoRA factors' copies too (a tensor executor's of the factors and rank slices it bound); the set stays
                 // bound and the next step uploads them again.
@@ -1151,7 +1382,10 @@ namespace TensorSharp.Models.MiniMaxH3Image
             {
                 if (_disposed) return;
                 _disposed = true;
+                ReleaseReuseCaches();
                 DropPlans();
+                ReleaseInt8();
+                _refined = default;
                 ReleaseLoraDevice();
                 _lora = null;
                 // The pinned vectors are this denoiser's own; a borrowed mapping's projections are its owner's to release. The

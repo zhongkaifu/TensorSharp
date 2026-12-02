@@ -55,6 +55,23 @@ namespace TensorSharp.Models.SharedDiffusion
         /// </summary>
         public int? ReferenceFloor { get; init; }
 
+        /// <summary>
+        /// An APPROXIMATE opt-in for speed: the steps after the first reuse the reference pictures' attention keys and values
+        /// from the first step, and compute only the prompt's and the target's rows (MiniMax-H3-Image, whose bidirectional
+        /// attention otherwise recomputes every row every step). Only a family that declares
+        /// <see cref="IDiffusionFamily.ReusesReferenceKv"/> takes it, for an edit with references; the others refuse it.
+        /// </summary>
+        public bool ReuseReferenceKv { get; init; }
+
+        /// <summary>
+        /// An APPROXIMATE opt-in for speed: the text encoder may reuse an earlier edit's keys and values for the same leading
+        /// pictures where the result is not that of a fresh encode (MiniMax-H3-Image: on ggml_cuda and ggml_cpu every reuse,
+        /// on ggml_metal the reuse past the rows whose kernels give the fresh bits; there the exact reuse runs by default).
+        /// Only a family that declares <see cref="IDiffusionFamily.ReusesTextEncoderKv"/> takes it, for an edit with
+        /// references; the others refuse it.
+        /// </summary>
+        public bool ReuseTextEncoderKv { get; init; }
+
         public long Seed { get; init; }
         public int Steps { get; init; }
         public float Cfg { get; init; }

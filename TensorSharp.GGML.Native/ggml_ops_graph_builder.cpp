@@ -30,6 +30,10 @@
 #include "ggml_ops_transformer_common.h"
 #include "ggml_ops_precision_policy.h"
 #include "ggml_ops_dit_offload.h"
+#if defined(TSG_GGML_USE_METAL)
+#include "tsg_metal_w8a8.h"
+#include "tsg_metal_dit_segments.h"
+#endif
 #include "ggml_h3_attention.h"
 #include "ggml_h3_upload.h"
 #include "ggml-alloc.h"
@@ -791,6 +795,26 @@ namespace
     // move exponents) without the two full-tensor passes. Null where the pattern or the route does not apply.
     ggml_tensor* unguarded_wide_product(TsgGraph* g, ggml_tensor* product, float s)
     {
+#if defined(TSG_GGML_USE_METAL)
+        // --diffusion-products int8 on ggml_metal (tsg_metal_w8a8.h): each token is rounded against its own peak, so a
+        // power-of-two guard moves the peak and the result by exact powers of two and the product is the same without it.
+        if (g->wide_token_products && g_backend_type == BACKEND_TYPE_METAL)
+        {
+            if (product == nullptr || product->op != GGML_OP_MUL_MAT || !(s > 0.0f) || !std::isfinite(s)) return nullptr;
+            int exponent = 0;
+            if (std::frexp(s, &exponent) != 0.5f) return nullptr;
+            ggml_tensor* w = product->src[0];
+            ggml_tensor* xs = product->src[1];
+            if (w == nullptr || xs == nullptr || xs->op != GGML_OP_SCALE || xs->src[0] == nullptr) return nullptr;
+            float params[2] = { 0.0f, 0.0f };
+            std::memcpy(params, xs->op_params, sizeof(params));
+            if (params[1] != 0.0f || params[0] * s != 1.0f) return nullptr;
+            ggml_tensor* x = xs->src[0];
+            if (!tsg::metal_wide_int8_enabled(graph_backend(g)) || !tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
+                return nullptr;
+            return ggml_mul_mat(g->ctx, w, x);
+        }
+#endif
 #if defined(TSG_GGML_USE_CUDA)
         if (!g->wide_token_products || g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
         if (product == nullptr || product->op != GGML_OP_MUL_MAT || !(s > 0.0f) || !std::isfinite(s)) return nullptr;
@@ -1373,7 +1397,6 @@ namespace
         return true;
     }
 
-#if defined(TSG_GGML_USE_CUDA)
     // F32 rows a fused DiT kernel reads in place: 2-D, elements contiguous, rows a whole number of floats apart.
     bool dit_rows(const ggml_tensor* t)
     {
@@ -1387,15 +1410,16 @@ namespace
     }
 
     // The host rows of a served region's segment table: the leaf (an input, or a weight with host bytes) holding I32 [3, n]
-    // with n within what the kernels take. Null where the table cannot be read on the host.
-    HostSegments* host_segment_table(TsgGraph* g, ggml_tensor* table, std::int64_t rows, std::int64_t columns, std::int64_t max_offset)
+    // with n within what the kernels take (max_segments). Null where the table cannot be read on the host.
+    HostSegments* host_segment_table(TsgGraph* g, ggml_tensor* table, std::int64_t rows, std::int64_t columns, std::int64_t max_offset,
+                                     std::int64_t max_segments)
     {
         Leaf* leaf = leaf_of(g, table);
         if (leaf == nullptr || leaf->role == LEAF_STATE || table->type != GGML_TYPE_I32 || table->ne[0] != 3 || table->ne[2] != 1
             || table->ne[3] != 1)
             return nullptr;
         const std::int64_t n = table->ne[1];
-        if (n < 1 || n > tsg_h3_fused_max_segments() || max_offset < 0) return nullptr;
+        if (n < 1 || n > max_segments || max_offset < 0) return nullptr;
         // Every block's regions read the step's one table: one set of host rows a (table, sequence, matrix) they share.
         for (const auto& known : g->host_segments)
             if (known->leaf == table && known->rows == rows && known->columns == columns && known->max_offset == max_offset)
@@ -1415,6 +1439,7 @@ namespace
         return g->host_segments.back().get();
     }
 
+#if defined(TSG_GGML_USE_CUDA)
     // GraphFusion's diffusion-transformer kinds served inside the graph on ggml_cuda, in a program marked WideTokenProducts:
     // the region becomes the DiT offload's GGML_OP_CUSTOM node(s) (tsg::h3_fused_node, the nodes MiniMax-H3's native DiT
     // builds), made from the region's inputs now, in the graph allocator's memory; its ops are numbered and not built, and
@@ -1811,7 +1836,7 @@ namespace
             ggml_tensor *x = in[0], *w = in[1], *mods = in[2];
             const std::int64_t hidden = x->ne[0], rows = x->ne[1];
             if (!dit_rows(x) || !dit_rows(mods) || mods->ne[0] != hidden || !dit_vector(w, hidden) || ip[0] < 0 || ip[1] < 0) return false;
-            HostSegments* segs = host_segment_table(g, in[3], rows, mods->ne[1], std::max(ip[0], ip[1]));
+            HostSegments* segs = host_segment_table(g, in[3], rows, mods->ne[1], std::max(ip[0], ip[1]), tsg_h3_fused_max_segments());
             if (segs == nullptr)
             {
                 g->modulations_unserved = true;
@@ -1844,7 +1869,7 @@ namespace
             if ((bias != nullptr && !dit_vector(bias, hidden))
                 || (delta != nullptr && (!dit_rows(delta) || delta->ne[0] != hidden || delta->ne[1] != rows)))
                 return false;
-            HostSegments* segs = host_segment_table(g, table, rows, mods->ne[1], ip[0]);
+            HostSegments* segs = host_segment_table(g, table, rows, mods->ne[1], ip[0], tsg_h3_fused_max_segments());
             if (segs == nullptr)
             {
                 g->modulations_unserved = true;
@@ -1898,8 +1923,8 @@ namespace
         case FUSED_LORA_LINEAR:
         {
             // x, the weight, then (down, up) per part; ip the slots with a part, the slot rows (0: the weight's). The parts
-            // run unmerged in the weight's cuBLAS BF16 GEMM (H3_FUSED_LORA_KCAT: Q4_K, Q6_K or BF16); otherwise the region's
-            // ops run (also unmerged). S1's merged node (H3_FUSED_LORA_GEMM: the update added to the dequantized weight
+            // run unmerged in the weight's cuBLAS BF16 GEMM or, with --diffusion-products int8, in its int8 kernel
+            // (H3_FUSED_LORA_KCAT: Q4_K, Q6_K or BF16; tsg_cuda_lora_gemm_bf16); otherwise the region's ops run (also unmerged). S1's merged node (H3_FUSED_LORA_GEMM: the update added to the dequantized weight
             // before its BF16 or int8 rounding, which a distillation delta does not survive) is not used for a region.
             if (ns < 2 || (ns - 2) % 2 != 0 || nip < 2) return false;
             ggml_tensor *x = in[0], *w = in[1];
@@ -1959,13 +1984,31 @@ namespace
             ggml_tensor* b1 = biased ? in[3] : nullptr;
             ggml_tensor* b2 = biased ? in[4] : nullptr;
             if (!dit_rows(x) || gu->ne[0] != x->ne[0] || gu->ne[1] != 2 * down->ne[0] || !ggml_is_contiguous(gu)
-                || !ggml_is_contiguous(down) || gu->ne[2] != 1 || down->ne[2] != 1 || gu->type != down->type)
+                || !ggml_is_contiguous(down) || gu->ne[2] != 1 || down->ne[2] != 1)
                 return false;
             if (biased && (!dit_vector(b1, gu->ne[1]) || !dit_vector(b2, down->ne[1]))) return false;
             ggml_tensor* mm = nullptr;
             tsg::H3FusedParams narrow{};
             narrow.kind = tsg::H3_FUSED_F16_GEMM;
             narrow.f0 = 1.0f;   // fc2 reads SwiGLU(fc1's [gate | value]) as it narrows its input
+            // With --diffusion-products int8 on ggml_cuda, Q4_K and Q6_K weights (a Q4_K_M DiT mixes them): fc1 on the int8
+            // route, then fc2 rounding SwiGLU(fc1's [gate | value]) to int8 as it reads it, so the GLU node and its F32
+            // [hidden, rows] result leave the graph. Neither product needs the q8_1 guard (each token is rounded against
+            // its own peak).
+            auto blocked = [](const ggml_tensor* t) {
+                return (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q6_K) && t->ne[0] % 256 == 0;
+            };
+            if (blocked(gu) && blocked(down))
+            {
+                if (!tsg::h3_int8_swiglu_ffn_takes(gu, down, x)) return false;
+                ggml_tensor* gv = ggml_mul_mat(ctx, gu, x);
+                if (b1 != nullptr) gv = ggml_add(ctx, gv, b1);
+                mm = tsg::h3_fused_node(ctx, down->ne[1], gv->ne[1], { down, gv, nullptr }, narrow);
+                if (b2 != nullptr) mm = ggml_add(ctx, mm, b2);
+                results = { mm };
+                return true;
+            }
+            if (gu->type != down->type) return false;
             if (gu->type == GGML_TYPE_BF16)
             {
                 // A BF16 DiT's fc1 on the wide route, then fc2 on tsg_cuda_bf16_gemm (cuBLAS BF16 or int8). Not where the
@@ -2150,6 +2193,42 @@ namespace
         if (ns < 4 || (ns - 2) % 2 != 0 || nip < 2) return false;
         ggml_tensor* x = node_at(g, s[0]);
         ggml_tensor* w = node_at(g, s[1]);
+        // With --diffusion-products int8 the base product takes the int8 route and the update stays unmerged in the same
+        // kernel, as on CUDA's int8 route (int8_lora_gemm): one H3_FUSED_LORA_KCAT node (tsg::metal_wide_int8_lora_run).
+        // Where its shapes do not fit (ranks or slots that are not whole 64-column tiles), the region's ops run: the update
+        // beside the int8 product. Either way a [W | U] weight would be a computed operand the route does not take.
+        // TS_METAL_INT8_LORA=beside keeps every update beside (as before the fused kernel; for A/B measurements).
+        static const bool keepBeside = [] {
+            const char* e = std::getenv("TS_METAL_INT8_LORA");
+            return e != nullptr && std::strcmp(e, "beside") == 0;
+        }();
+        if (tsg::metal_wide_int8_enabled(graph_backend(g)) && tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
+        {
+            if (keepBeside) return false;
+            const int nparts = (ns - 2) / 2;
+            const std::int64_t mask = ip[0], slotRows = ip[1] > 0 ? ip[1] : w->ne[1];
+            if (nparts > 3 || mask < 0 || mask >= 8) return false;
+            const ggml_tensor* downs[3] = {};
+            const ggml_tensor* ups[3] = {};
+            int slots[3] = {}, n = 0;
+            for (int slot = 0; slot < 3 && n < nparts; slot++)
+            {
+                if ((mask & (1LL << slot)) == 0) continue;
+                downs[n] = node_at(g, s[2 + 2 * n]);
+                ups[n] = node_at(g, s[3 + 2 * n]);
+                slots[n++] = slot;
+            }
+            if (n != nparts || !tsg::metal_wide_int8_lora_takes(w, x, g->wide_routes.min_rows, downs, ups, slots, n, slotRows))
+                return false;
+            std::vector<ggml_tensor*> srcs{ w, x };
+            for (int i = 2; i < ns; i++) srcs.push_back(node_at(g, s[i]));
+            tsg::H3FusedParams p{};
+            p.kind = tsg::H3_FUSED_LORA_KCAT;
+            p.a = static_cast<std::int32_t>(mask);
+            p.b = static_cast<std::int32_t>(slotRows);
+            results = { tsg::h3_fused_node(g->ctx, w->ne[1], x->ne[1], srcs, p) };
+            return true;
+        }
         const int parts = (ns - 2) / 2;
         const std::int64_t K = w->ne[0], N = w->ne[1], T = x->ne[1];
         const std::int64_t mask = ip[0], slotRows = ip[1] > 0 ? ip[1] : N;
@@ -2207,6 +2286,93 @@ namespace
         (void)g; (void)kind; (void)s; (void)ns; (void)ip; (void)nip; (void)results;
         return false;
 #endif
+    }
+
+    // GraphFusion.AdaLnModulate (its RMSNorm form) and GatedResidual of a WideTokenProducts program, lowered to the DiT
+    // offload's segment nodes (tsg::H3_FUSED_SEG_MODULATE / H3_FUSED_SEG_RESIDUAL) where nothing serves them: always on
+    // ggml_metal, which has no fused stages, and on ggml_cuda where try_serve_in_graph declined (a segment table longer than
+    // its kernels take: an edit's packed [text | references | target], whose text alternates with each picture's block).
+    // The region's ops modulate each segment as a view, a MUL and two ADDs (one MUL and one ADD for a residual) and join the
+    // segments with CONCATs, each of which copies all the rows before it again: in the A40's 3-picture sticker edit
+    // 1.6 s of a 7.3 s step. Here the norm stays ggml's own nodes, RMS_NORM and the MUL by its weight (and a residual's bias
+    // and delta its ADDs) exactly as the ops build them, and one node does each row's segment arithmetic in the ops' order,
+    // each multiply and each add rounded on its own: (n + n * scale) + shift, base + update * gate. The values are the
+    // ops' bit for bit. False (the ops are built) for the layer-norm form, a table the host cannot read or of more than
+    // kH3SegmentNodeMax segments, operands that are not F32 rows, a graph off those backends, or TS_DIT_SEGMENT_NODES=0.
+    bool try_lower_dit_segments(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
+                                std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_ADALN_MODULATE && kind != FUSED_GATED_RESIDUAL) return false;
+        if (!g->wide_token_products) return false;
+        static const bool off = [] {
+            const char* e = std::getenv("TS_DIT_SEGMENT_NODES");
+            return e != nullptr && e[0] == '0';
+        }();
+        if (off) return false;
+        bool backend = false;
+#if defined(TSG_GGML_USE_METAL)
+        if (g_backend_type == BACKEND_TYPE_METAL) backend = tsg::metal_dit_segments_available(graph_backend(g));
+#endif
+#if defined(TSG_GGML_USE_CUDA)
+        // The offload runs the nodes only with the fused stages on.
+        if (g_backend_type == BACKEND_TYPE_CUDA) backend = tsg::h3_fused_enabled();
+#endif
+        if (!backend) return false;
+        std::vector<ggml_tensor*> in(static_cast<std::size_t>(ns));
+        for (int i = 0; i < ns; i++) in[static_cast<std::size_t>(i)] = node_at(g, s[i]);
+        ggml_context* ctx = g->ctx;
+        tsg::H3FusedParams p{};
+        if (kind == FUSED_ADALN_MODULATE)
+        {
+            // x, the norm weight, mods, the segment table; ip shift, scale; fp eps. The layer-norm form (ip[2] = 1, no
+            // weight) keeps its ops.
+            if (ns != 4 || nip < 2 || (nip > 2 && ip[2] != 0) || nfp < 1) return false;
+            ggml_tensor *x = in[0], *w = in[1], *mods = in[2];
+            const std::int64_t hidden = x->ne[0], rows = x->ne[1];
+            if (x->type != GGML_TYPE_F32 || x->ne[2] != 1 || x->ne[3] != 1 || !dit_rows(mods) || mods->ne[0] != hidden
+                || ip[0] < 0 || ip[1] < 0 || rows < 1 || hidden > INT32_MAX || rows > INT32_MAX)
+                return false;
+            HostSegments* segs = host_segment_table(g, in[3], rows, mods->ne[1], std::max(ip[0], ip[1]), tsg::kH3SegmentNodeMax);
+            if (segs == nullptr) return false;
+            // The region's first ops, as build_op makes them (OP_RMS_NORM, OP_MUL).
+            ggml_tensor* n = ggml_mul(ctx, ggml_rms_norm(ctx, x, fp[0]), w);
+            if (!dit_rows(n) || n->ne[0] != hidden || n->ne[1] != rows) return false;
+            p.kind = tsg::H3_FUSED_SEG_MODULATE;
+            p.a = static_cast<std::int32_t>(ip[0]);
+            p.b = static_cast<std::int32_t>(ip[1]);
+            p.segments = segs->segs.data();
+            p.nseg = static_cast<std::int32_t>(segs->segs.size() / 4);
+            results = { tsg::h3_fused_node(ctx, hidden, rows, { n, mods }, p) };
+        }
+        else
+        {
+            // base, mm, [bias], [delta], mods, the segment table; ip gate, bias, delta.
+            const bool hasBias = nip > 1 && ip[1] != 0, hasDelta = nip > 2 && ip[2] != 0;
+            if (nip < 1 || ns != 4 + (hasBias ? 1 : 0) + (hasDelta ? 1 : 0) || ip[0] < 0) return false;
+            int at = 0;
+            ggml_tensor* base = in[static_cast<std::size_t>(at++)];
+            ggml_tensor* update = in[static_cast<std::size_t>(at++)];
+            ggml_tensor* bias = hasBias ? in[static_cast<std::size_t>(at++)] : nullptr;
+            ggml_tensor* delta = hasDelta ? in[static_cast<std::size_t>(at++)] : nullptr;
+            ggml_tensor* mods = in[static_cast<std::size_t>(at++)];
+            ggml_tensor* table = in[static_cast<std::size_t>(at++)];
+            const std::int64_t hidden = base->ne[0], rows = base->ne[1];
+            if (!dit_rows(base) || !dit_rows(mods) || mods->ne[0] != hidden || rows < 1 || hidden > INT32_MAX || rows > INT32_MAX)
+                return false;
+            HostSegments* segs = host_segment_table(g, table, rows, mods->ne[1], ip[0], tsg::kH3SegmentNodeMax);
+            if (segs == nullptr) return false;
+            // The update as the region's ops make it: mm (+ bias), then delta + that.
+            if (bias != nullptr) update = ggml_add(ctx, update, bias);
+            if (delta != nullptr) update = ggml_add(ctx, delta, update);
+            if (!dit_rows(update) || update->ne[0] != hidden || update->ne[1] != rows) return false;
+            p.kind = tsg::H3_FUSED_SEG_RESIDUAL;
+            p.a = static_cast<std::int32_t>(ip[0]);
+            p.segments = segs->segs.data();
+            p.nseg = static_cast<std::int32_t>(segs->segs.size() / 4);
+            results = { tsg::h3_fused_node(ctx, hidden, rows, { base, mods, update }, p) };
+        }
+        g->dit_regions++;
+        return true;
     }
 
     // Whether this graph's backend runs region `kind` over these operands as one device operation; if so, records
@@ -2705,6 +2871,10 @@ namespace
 #else
         (void) fresh_weights;
 #endif
+#if defined(TSG_GGML_USE_METAL)
+        // The int8 route keeps a weight's rows by its data address too (tsg_metal_w8a8.h).
+        if (fresh_weights && g->wide_token_products && g_backend_type == BACKEND_TYPE_METAL) tsg::metal_wide_int8_forget();
+#endif
         // Kept to the run's end: the candidates the host reads, and the logits a tied or non-finite row is read from.
         for (GreedyHead& h : g->greedy)
         {
@@ -3082,6 +3252,14 @@ TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int 
                 break;
             }
 #endif
+#if defined(TSG_GGML_USE_METAL)
+        for (const Binding& u : uploads)
+            if (u.bytes >= 4096)
+            {
+                tsg::metal_wide_int8_forget();
+                break;
+            }
+#endif
         if (uploaded != nullptr) *uploaded = static_cast<int>(uploads.size());
         clear_last_error();
         return 1;
@@ -3221,7 +3399,11 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
                 return 0;
             }
         }
-        else if ((g->dit_regions > 0 || (g->wide_token_products && g_backend_type == BACKEND_TYPE_CUDA)))
+        else if (g->dit_regions > 0 || (g->wide_token_products && g_backend_type == BACKEND_TYPE_CUDA)
+#if defined(TSG_GGML_USE_METAL)
+                 || (g->wide_token_products && g_backend_type == BACKEND_TYPE_METAL && tsg::metal_wide_int8_enabled(graph_backend(g)))
+#endif
+                )
         {
             // The DiT offload: its fused nodes, cuDNN attention and (wide programs) the cuBLAS/int8 products, between ggml
             // segments; profiled under TS_GGML_NODE_PROFILE as the H3 graphs are. Synchronous.
@@ -3263,10 +3445,11 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
 #endif
         else if (g->fast_convs > 0)
         {
-            // The convolutions on the platform's library, the stretches between them as ggml views; synchronous (and
-            // profiled under TS_GGML_NODE_PROFILE). The graph is on the process's backend (build_op checked).
+            // The convolutions on the platform's library, the stretches between them as ggml views; on ggml_metal queued
+            // behind one another and waited for once (graph_compute_fast_conv's `queued`), complete when this returns
+            // (and profiled under TS_GGML_NODE_PROFILE). The graph is on the process's backend (build_op checked).
             const std::uint64_t errors_before = g_ggml_error_count.load(std::memory_order_acquire);
-            status = tsg::graph_compute_fast_conv(g->graph, "graph builder conv");
+            status = tsg::graph_compute_fast_conv(g->graph, "graph builder conv", /*queued*/ true);
             if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
@@ -3464,7 +3647,8 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         }
 #endif
         std::vector<ggml_tensor*> lowered;
-        if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered))
+        if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
+            || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered))
         {
             DeviceRegion r;
             r.kind = kind;

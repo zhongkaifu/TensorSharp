@@ -395,6 +395,8 @@ data: {"tool_progress":"finished","tool":"shell","text":null,"seconds":2.4,"deta
 
   <p><strong>蒙版编辑。</strong>Multipart 的 <code>/api/image-edit</code> 接收一个 <code>mask</code> 文件。JSON 与 <code>/api/image-edit/stream</code> 先通过 <code>/api/upload</code> 上传源图和蒙版，再用返回的文件名填写 <code>imagePaths</code> 与 <code>maskPath</code>。可选字段为 <code>maskMode</code>（<code>grayscale</code> 白色编辑，或 <code>alpha</code> 透明像素编辑）、<code>maskInvert</code>、<code>maskFeather</code>（0–1024）、<code>maskCrop</code> 与 <code>maskCropPadding</code>（0–16384，默认 64）。对带 alpha 的图片，<code>maskPreserveSourceAlpha</code> 精确保留其 alpha，<code>maskForegroundMattePath</code>（上传的不透明灰度 PNG，仅 JSON）设定选区 alpha；二者互斥。蒙版必须与第一张参考图同尺寸；结果和预览均保留该画布与保护像素。蒙版需要输入图和 Qwen-Image-2.1，生成接口会拒绝蒙版，没有蒙版时也拒绝蒙版选项。<a href="models-image_zh-cn.html#mask-editing">选区工作流与限制 →</a></p>
 
+  <p><strong>重复的图片（MiniMax-H3-Image）。</strong>服务端为最近的编辑保留文本编码器中图片各行的键值，图片相同的编辑只计算提示词的行：在 <code>ggml_metal</code> 上，只要结果与重新编码逐字节相同就默认开启；其他后端（以及 Metal 上超出该范围的部分）需带上近似的可选请求字段 <code>reuseTextEncoderKv</code>，<code>/api/models</code> 在 <code>image.reuseTextEncoderKv</code> 中给出是否支持。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/minimax-h3-image_zh-cn.md">规则与测量 →</a></p>
+
   <p><strong>LTX 2.5:</strong> 使用 <code>--config config/ltx-2.5-distilled.json</code>；NVIDIA 用 <code>cuda</code>/<code>ggml_cuda</code>，Apple 用 <code>mlx</code>/<code>ggml_metal</code>（实际为 MLX），CPU 别名选择直接 CPU。默认 1024×1024×17、24 fps，宽高为 64 倍数、帧数 <code>8k+1</code>；8 步半尺寸加 3 步精修，CFG 1。 <a href="models-video_zh-cn.html#ltx-25">五文件、音频、条件与限制 →</a></p>
 
   <h3 id="video-api">视频生成（<code>/api/video-generate</code> · <code>/api/video-generate/stream</code> · <code>/v1/videos/generations</code>）</h3>

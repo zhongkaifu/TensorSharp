@@ -115,6 +115,16 @@ namespace TensorSharp.Models.MiniMaxH3Image
         /// 256 to diffusers' 1024 (docs/models/minimax-h3-image.md, Reference floor).</summary>
         public (int Min, int Max)? ReferenceFloorRange => (MiniMaxH3ImageReferences.MinReferenceFloor, MiniMaxH3ImageReferences.VaeMinShortEdge);
 
+        /// <summary>An edit may reuse its reference pictures' keys and values after the first step
+        /// (<see cref="DiffusionRequest.ReuseReferenceKv"/>, MiniMaxH3ImageDenoiser.ReferenceKv.cs; docs/models/minimax-h3-image.md,
+        /// Reference KV reuse).</summary>
+        public bool ReusesReferenceKv => true;
+
+        /// <summary>An edit may reuse an earlier edit's text-encoder keys and values for the same leading pictures where they
+        /// do not give the fresh encode's bits (<see cref="DiffusionRequest.ReuseTextEncoderKv"/>; MiniMaxH3ImageTextPrefix,
+        /// docs/models/minimax-h3-image.md, Repeated pictures). The exact reuse needs no opt-in.</summary>
+        public bool ReusesTextEncoderKv => true;
+
         /// <summary>The device the components run on with a tensor executor (direct CUDA: the model's first GPU, the text
         /// encoder's, the VAE's and a one-device denoiser's); null on the GGML backends, whose executors bind host pointers.</summary>
         internal IAllocator DeviceAllocator { get; init; }

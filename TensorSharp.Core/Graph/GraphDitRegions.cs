@@ -300,6 +300,16 @@ namespace TensorSharp.Graph
             return (Rope(g, qn, cos, sinSigned, d, heads, rows, rot), Rope(g, kn, cos, sinSigned, d, heads, rows, rot));
         }
 
+        /// <summary>The rotation <see cref="GraphFusion.TableRopeQkNorm"/> applies, as plain ops outside a region: x [d, heads,
+        /// rows] (contiguous) rotated over its first <paramref name="rot"/> dims by the tables [rot, rows] (cos and the signed
+        /// sine, <see cref="SignedSine"/>; contiguous rows), the rest unchanged.</summary>
+        public static int TableRope(GraphProgramBuilder g, int x, int cos, int sinSigned, long d, long heads, long rows, int rot)
+        {
+            ArgumentNullException.ThrowIfNull(g);
+            if (rot <= 0 || rot % 2 != 0 || rot > d) throw new ArgumentOutOfRangeException(nameof(rot), "the rotated width is even, positive and at most d");
+            return Rope(g, x, cos, sinSigned, d, heads, rows, rot);
+        }
+
         /// <summary>h3_vit_rope over a contiguous x [d, heads, rows]: x * cos + [x2, x1] * sinSigned on the first rot dims (the
         /// half-swapped head read straight out of x), the rest concatenated after.</summary>
         private static int Rope(GraphProgramBuilder g, int x, int cos, int sinSigned, long d, long heads, long rows, int rot)

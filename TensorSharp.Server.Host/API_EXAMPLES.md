@@ -2020,6 +2020,27 @@ curl -X POST http://localhost:5000/api/image-edit \
   values a model takes as `image.referenceFloor` (`{ "min": 256, "max": 1024 }`, or null for a
   model that takes none, which refuses the field with 400). See
   [docs/models/minimax-h3-image.md](../docs/models/minimax-h3-image.md#reference-floor-opt-in).
+- `reuseReferenceKv` (opt-in, approximate, `true`/`false`): the pictures' attention keys and
+  values are computed at the first step only, and every later step computes only the
+  prompt's and the new picture's rows against them; a later step costs about its share of
+  the rows, at some risk to the result. The kept keys and values take about 1 MB of device
+  memory a reference row; an edit they do not fit runs without the reuse and logs why.
+  `/api/models` reports `image.reuseReferenceKv` (true where the loaded model and its
+  backend take it: ggml_cuda, ggml_metal or ggml_cpu on one device); elsewhere the field is
+  refused with 400, as on `/api/image-generate`. See
+  [docs/models/minimax-h3-image.md](../docs/models/minimax-h3-image.md#reference-kv-reuse-opt-in-approximate).
+- `reuseTextEncoderKv` (opt-in, approximate, `true`/`false`): the server keeps the text
+  encoder's keys and values for the picture rows of its last edits, and an edit that
+  presents the same pictures (or the same first pictures) computes only its prompt's rows
+  against them. On `ggml_metal` that runs without the field wherever the kept rows give a
+  fresh encode's bits (the conditioning and the picture are byte for byte the same); the
+  field also reuses the rows that do not. On `ggml_cuda` and `ggml_cpu` no kept row is
+  exact, so only an edit that sends the field reuses them (and keeps its own). The kept
+  rows are host memory (0.4 MB a picture row: 1.25 GiB for three pictures; two edits, at
+  most 2 GiB). `/api/models` reports `image.reuseTextEncoderKv` (true where the loaded model
+  and its backend take it: the GGML backends, not `--backend cuda`); elsewhere the field is
+  refused with 400, as on `/api/image-generate`. See
+  [docs/models/minimax-h3-image.md](../docs/models/minimax-h3-image.md#the-text-encoders-picture-rows).
 - `seed` draws, from one CPU torch generator in MiniMax's order, each reference's VAE
   sample, then the picture's noise, then each reference's noise.
 - Refused before anything runs, with the reason: more than 16 references, a reference with

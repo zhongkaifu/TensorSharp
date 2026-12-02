@@ -444,6 +444,21 @@ public struct H3TextEncodeArgs
     /// <summary>&gt; 0: the materialized attention this many query rows at a time, each block against the keys it sees (the
     /// same F32 scores in [keys, rows, heads] pieces; MiniMax-H3-Image's edits, whose pictures make long sequences).</summary>
     public int QueryChunk;
+    /// <summary>&gt; 0: this call's first CaptureRows rows of every layer's keys (after the norm and RoPE) and values are
+    /// read back into CaptureKeys / CaptureValues ([layers][CaptureStride][kvHeads * headDim] F32, layer l's at row
+    /// CaptureRow0 of its block). The hidden states are a call's without it, byte for byte.</summary>
+    public int CaptureRows;
+    public int CaptureStride;
+    public int CaptureRow0;
+    /// <summary>&gt; 0: this call is rows [PastRows, PastRows + Seq) of a longer sequence whose first PastRows rows' keys
+    /// and values are PastKeys / PastValues ([layers][PastStride][kvHeads * headDim] F32); the inputs hold this call's
+    /// rows only, and QueryChunk blocks the whole sequence. Causal, materialized attention only.</summary>
+    public int PastRows;
+    public int PastStride;
+    public IntPtr PastKeys;
+    public IntPtr PastValues;
+    public IntPtr CaptureKeys;
+    public IntPtr CaptureValues;
 }
 
 /// <summary>A 2-D convolution kernel in ggml order [KW, KH, IC, OC].
@@ -2379,6 +2394,123 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial void TSGgml_InvalidateHostBuffer(IntPtr ptr);
+
+        // --diffusion-products int8 on ggml_metal (tsg_metal_w8a8.mm).
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial void TSGgml_WideInt8Keep(long bytes);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial void TSGgml_WideInt8Release();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_WideInt8Override(int mode);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_WideInt8Status(long* values, int n);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_WideInt8Probe(int type, long k, long n, long t, void* w, long wbytes, float* x,
+            sbyte* wcodes, float* wpeak, sbyte* xcodes, float* xpeak, int* sums, float* output);
+
+        // The graph builder's convolutions queued on ggml_metal (ggml_ops_core.cpp graph_compute_fast_conv).
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_FastConvQueuedOverride(int mode);
+
+        internal static int FastConvQueuedOverride(int mode) => TSGgml_FastConvQueuedOverride(mode);
+
+        internal static void WideInt8Keep(long bytes) => TSGgml_WideInt8Keep(bytes);
+        internal static void WideInt8Release() => TSGgml_WideInt8Release();
+        internal static int WideInt8Override(int mode) => TSGgml_WideInt8Override(mode);
+
+        internal static unsafe long[] WideInt8Status()
+        {
+            var values = new long[8];
+            fixed (long* p = values)
+                TSGgml_WideInt8Status(p, values.Length);
+            return values;
+        }
+
+        internal static unsafe bool WideInt8Probe(int type, long k, long n, long t, byte[] w, float[] x, sbyte[] wcodes, float[] wpeak,
+            sbyte[] xcodes, float[] xpeak, int[] sums, float[] output)
+        {
+            fixed (byte* pw = w)
+            fixed (float* px = x)
+            fixed (sbyte* pwc = wcodes)
+            fixed (float* pwp = wpeak)
+            fixed (sbyte* pxc = xcodes)
+            fixed (float* pxp = xpeak)
+            fixed (int* ps = sums)
+            fixed (float* po = output)
+                return TSGgml_WideInt8Probe(type, k, n, t, pw, w.LongLength, px, pwc, pwp, pxc, pxp, ps, po) != 0;
+        }
+
+        // --diffusion-products int8 on ggml_cuda (tsg_cuda_q4k_gemm.cu): test seams.
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_CudaInt8Override(int mode);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CudaInt8Probe(int type, long k, long n, long t, void* w, long wbytes, float* x,
+            sbyte* wcodes, float* wpeak, sbyte* xcodes, float* xpeak, int* sums, float* output);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CudaLoraGemmProbe(int type, long k, long n, long t, void* w, long wbytes, float* x,
+            int swiglu, int nparts, void** downs, void** ups, long* ranks, long* outs, long* offsets, int factorF32, float* output);
+
+        internal static int CudaInt8Override(int mode) => TSGgml_CudaInt8Override(mode);
+
+        internal static unsafe bool CudaInt8Probe(int type, long k, long n, long t, byte[] w, float[] x, sbyte[] wcodes, float[] wpeak,
+            sbyte[] xcodes, float[] xpeak, int[] sums, float[] output)
+        {
+            fixed (byte* pw = w)
+            fixed (float* px = x)
+            fixed (sbyte* pwc = wcodes)
+            fixed (float* pwp = wpeak)
+            fixed (sbyte* pxc = xcodes)
+            fixed (float* pxp = xpeak)
+            fixed (int* ps = sums)
+            fixed (float* po = output)
+                return TSGgml_CudaInt8Probe(type, k, n, t, pw, w.LongLength, px, pwc, pwp, pxc, pxp, ps, po) != 0;
+        }
+
+        internal static unsafe bool CudaLoraGemmProbe(int type, long k, long n, long t, byte[] w, float[] x, bool swiglu,
+            System.Half[][] downs, System.Half[][] ups, long[] ranks, long[] outs, long[] offsets, float[] output)
+        {
+            int parts = downs.Length;
+            var hd = new System.Runtime.InteropServices.GCHandle[2 * parts];
+            try
+            {
+                void** pd = stackalloc void*[3];
+                void** pu = stackalloc void*[3];
+                for (int i = 0; i < parts; i++)
+                {
+                    hd[2 * i] = System.Runtime.InteropServices.GCHandle.Alloc(downs[i], System.Runtime.InteropServices.GCHandleType.Pinned);
+                    hd[2 * i + 1] = System.Runtime.InteropServices.GCHandle.Alloc(ups[i], System.Runtime.InteropServices.GCHandleType.Pinned);
+                    pd[i] = (void*)hd[2 * i].AddrOfPinnedObject();
+                    pu[i] = (void*)hd[2 * i + 1].AddrOfPinnedObject();
+                }
+                fixed (byte* pw = w)
+                fixed (float* px = x)
+                fixed (long* pr = ranks)
+                fixed (long* pt = outs)
+                fixed (long* pf = offsets)
+                fixed (float* po = output)
+                    return TSGgml_CudaLoraGemmProbe(type, k, n, t, pw, w.LongLength, px, swiglu ? 1 : 0, parts, pd, pu, pr, pt, pf, 0, po) != 0;
+            }
+            finally
+            {
+                foreach (var h in hd)
+                    if (h.IsAllocated) h.Free();
+            }
+        }
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

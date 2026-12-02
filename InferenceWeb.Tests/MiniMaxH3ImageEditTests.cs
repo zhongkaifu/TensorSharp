@@ -769,6 +769,42 @@ public sealed class MiniMaxH3ImageEditTests(ITestOutputHelper output)
         VaeEncoderMatchesTheOracle(BackendType.Cuda, path => new MiniMaxH3ImageVaeCodec(path, BackendType.Cuda, allocator));
     }
 
+    /// <summary>On ggml_metal the encoder's convolutions run queued on ggml-metal's command queue between the graph's
+    /// stretches (the default) or each between two synchronizations: the same moments bit for bit, for the oracle's
+    /// pictures (several 256-pixel tiles and a smaller one).</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void VaeEncoderQueuedConvolutionsAreTheSynchronousOnesBitForBitOnGgmlMetal()
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+        using JsonDocument doc = Fixture("vae-encoder-oracle.json");
+        using var fx = new MiniMaxH3ImageVaeFixture(blocks: 1, encoder: true);
+        int previous = GgmlFastConv.QueuedOverrideForTests(0);
+        try
+        {
+            foreach (JsonElement c in doc.RootElement.GetProperty("cases").EnumerateArray())
+            {
+                int w = c.GetProperty("width").GetInt32(), h = c.GetProperty("height").GetInt32();
+                var moments = new float[2][];
+                for (int queued = 0; queued < 2; queued++)
+                {
+                    GgmlFastConv.QueuedOverrideForTests(queued);
+                    using var codec = new MiniMaxH3ImageVaeCodec(fx.VaePath, BackendType.GgmlMetal);
+                    LatentPosterior p = codec.Encode(MiniMaxH3ImageVaeFixture.OracleImage(w, h), CancellationToken.None);
+                    moments[queued] = p.Mean.Concat(p.LogVariance).ToArray();
+                    // A second encode replays the plan (queued again, or synchronous again): the same bits.
+                    LatentPosterior again = codec.Encode(MiniMaxH3ImageVaeFixture.OracleImage(w, h), CancellationToken.None);
+                    Assert.Equal(moments[queued].Select(BitConverter.SingleToInt32Bits), again.Mean.Concat(again.LogVariance).Select(BitConverter.SingleToInt32Bits));
+                }
+                Assert.Equal(moments[0].Select(BitConverter.SingleToInt32Bits), moments[1].Select(BitConverter.SingleToInt32Bits));
+                output.WriteLine($"{w}x{h}: {moments[0].Length} moments, queued == synchronous bit for bit");
+            }
+        }
+        finally
+        {
+            GgmlFastConv.QueuedOverrideForTests(previous);
+        }
+    }
+
     private void VaeEncoderMatchesTheOracle(BackendType backend) =>
         VaeEncoderMatchesTheOracle(backend, path =>
         {

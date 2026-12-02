@@ -39,6 +39,14 @@ namespace TensorSharp.Models.QwenImage
         /// model's own), or null when the model scales its references by rules a request does not change.</summary>
         (int Min, int Max)? ReferenceFloorRange => null;
 
+        /// <summary>Whether an edit may ask for the approximate reuse of its reference pictures' keys and values
+        /// (<see cref="QwenImageParams.ReuseReferenceKv"/>).</summary>
+        bool ReusesReferenceKv => false;
+
+        /// <summary>Whether an edit may ask for the approximate reuse of an earlier edit's text-encoder keys and values
+        /// (<see cref="QwenImageParams.ReuseTextEncoderKv"/>).</summary>
+        bool ReusesTextEncoderKv => false;
+
         RgbImage GenerateImage(string prompt, QwenImageParams p = null);
 
         RgbImage EditImage(string prompt, IReadOnlyList<RgbImage> inputs, QwenImageParams p);

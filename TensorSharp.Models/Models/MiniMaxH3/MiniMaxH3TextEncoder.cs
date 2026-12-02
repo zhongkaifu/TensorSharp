@@ -349,14 +349,19 @@ namespace TensorSharp.Models.MiniMaxH3
         /// <summary>Rotate-half cos/sin tables. Dim j and j+headDim/2 share an angle,
         /// which is what makes the (j, j+64) pairing a rotation. Text tokens have all
         /// three M-RoPE axes equal, so a single position per token suffices.</summary>
-        internal static (float[] Cos, float[] Sin) BuildRope(int seq, int headDim, float theta)
+        internal static (float[] Cos, float[] Sin) BuildRope(int seq, int headDim, float theta) =>
+            BuildRope(0, seq, headDim, theta);
+
+        /// <summary><see cref="BuildRope(int, int, float)"/>'s rows [<paramref name="first"/>, <paramref name="first"/> +
+        /// <paramref name="count"/>): each row's values are the whole table's.</summary>
+        internal static (float[] Cos, float[] Sin) BuildRope(int first, int count, int headDim, float theta)
         {
             int half = headDim / 2;
-            var cos = new float[(long)headDim * seq];
-            var sin = new float[(long)headDim * seq];
-            for (int pos = 0; pos < seq; pos++)
+            var cos = new float[(long)headDim * count];
+            var sin = new float[(long)headDim * count];
+            for (int pos = first; pos < first + count; pos++)
             {
-                long b = (long)pos * headDim;
+                long b = (long)(pos - first) * headDim;
                 for (int i = 0; i < half; i++)
                 {
                     double inv = Math.Pow(theta, -(2.0 * i) / headDim);
@@ -546,11 +551,55 @@ namespace TensorSharp.Models.MiniMaxH3
         {
             if (tokens is null || tokens.Count == 0)
                 throw new ArgumentException("at least one token is required", nameof(tokens));
-            int seq = tokens.Count, hidden = Config.Hidden;
             int layers = layerLimit > 0 ? Math.Min(layerLimit, Config.NumLayers) : Config.NumLayers;
+            return Dump(Run(tokens, images, layers, flashAttention, queryChunk, null, 0, null, 0));
+        }
+
+        /// <summary>Whether <see cref="EncodeRows"/> runs here: the GGML trunk (the direct one has no earlier rows to read).</summary>
+        internal bool ContinuesRows => _direct == null;
+
+        /// <summary>The width of a layer's key or value row: kv heads x head dim.</summary>
+        internal int KvDim => Config.KvHeads * Config.HeadDim;
+
+        /// <summary>
+        /// Rows [<paramref name="pastRows"/>, tokens.Count) of <see cref="Encode(IReadOnlyList{int}, IReadOnlyList{MiniMaxH3PromptImage}, int, bool, int)"/>'s
+        /// result over the whole sequence (every layer, the materialized attention with <paramref name="queryChunk"/>'s
+        /// blocks over the whole sequence), reading rows [0, pastRows)'s keys and values from <paramref name="past"/> (an
+        /// earlier call's of the same rows) instead of computing them. <paramref name="captureRows"/> &gt; 0 keeps the keys
+        /// and values of this call's first captureRows rows in <paramref name="capture"/> at rows [pastRows, pastRows +
+        /// captureRows) (rows before are the caller's to fill). With pastRows 0 and no capture it is that Encode exactly; with
+        /// a capture alone its result is too, byte for byte (the kept keys and values are read back, nothing is added to the
+        /// graph). The rows a call with past rows computes match the whole call's where every kernel they run gives a row
+        /// the same bits whatever the other rows (MiniMaxH3ImageTextPrefix holds which).
+        /// </summary>
+        internal float[] EncodeRows(IReadOnlyList<int> tokens, IReadOnlyList<MiniMaxH3PromptImage> images, int queryChunk,
+                                    MiniMaxH3TextKeyValues past, int pastRows, MiniMaxH3TextKeyValues capture, int captureRows)
+        {
+            if (tokens is null || tokens.Count == 0)
+                throw new ArgumentException("at least one token is required", nameof(tokens));
+            if (!ContinuesRows)
+                throw new NotSupportedException("The direct trunk keeps no keys and values.");
+            if (pastRows < 0 || pastRows >= tokens.Count || (pastRows > 0 && (past == null || past.Rows < pastRows)))
+                throw new ArgumentOutOfRangeException(nameof(pastRows), "past rows need their keys and values and must leave rows to compute.");
+            if (captureRows < 0 || captureRows > tokens.Count - pastRows || (captureRows > 0 && (capture == null || capture.Rows < pastRows + captureRows)))
+                throw new ArgumentOutOfRangeException(nameof(captureRows), "kept rows must be this call's and fit their container.");
+            foreach (MiniMaxH3TextKeyValues kv in new[] { past, capture })
+                if (kv != null && (kv.Layers != Config.NumLayers || kv.KvDim != KvDim))
+                    throw new ArgumentException("keys and values from another encoder.");
+            return Run(tokens, images, Config.NumLayers, false, queryChunk, past, pastRows, capture, captureRows);
+        }
+
+        /// <summary>The trunk over rows [pastRows, tokens.Count) of the sequence (see <see cref="EncodeRows"/>).</summary>
+        private unsafe float[] Run(IReadOnlyList<int> tokens, IReadOnlyList<MiniMaxH3PromptImage> images, int layers,
+                                   bool flashAttention, int queryChunk, MiniMaxH3TextKeyValues past, int pastRows,
+                                   MiniMaxH3TextKeyValues capture, int captureRows)
+        {
+            int total = tokens.Count, hidden = Config.Hidden;
+            int seq = total - pastRows;
             bool hasImages = images != null && images.Count > 0;
 
-            float[] embeddings = Embed(tokens);
+            // This call's rows: the whole sequence's inputs from pastRows on.
+            float[] embeddings = Embed(pastRows == 0 ? tokens : Rows(tokens, pastRows, seq));
             float[] cos, sin, deepstack = null;
             int numDeepstack = 0;
             if (hasImages)
@@ -559,8 +608,7 @@ namespace TensorSharp.Models.MiniMaxH3
                 {
                     // The placeholder tokens carry no information; the tower's output
                     // takes their place outright.
-                    Array.Copy(image.Vision.Merged, 0, embeddings,
-                               (long)image.TokenIndex * hidden, image.Vision.Merged.LongLength);
+                    CopyRows(image.Vision.Merged, image.TokenIndex, embeddings, pastRows, seq, hidden);
                 }
                 numDeepstack = images[0].Vision.DeepStack.Length;
                 // Dense and mostly zero: the alternative is a sparse scatter in the
@@ -572,24 +620,29 @@ namespace TensorSharp.Models.MiniMaxH3
                         throw new ArgumentException(
                             "every reference image must come from the same vision tower.", nameof(images));
                     for (int l = 0; l < numDeepstack; l++)
-                        Array.Copy(image.Vision.DeepStack[l], 0, deepstack,
-                                   ((long)l * seq + image.TokenIndex) * hidden,
-                                   image.Vision.DeepStack[l].LongLength);
+                        CopyRows(image.Vision.DeepStack[l], image.TokenIndex, deepstack, pastRows, seq, hidden,
+                                 (long)l * seq * hidden);
                 }
-                var (pt, ph, pw) = BuildImagePositions(seq, images);
-                (cos, sin) = BuildMRope(pt, ph, pw, Config.HeadDim, Config.RopeTheta);
+                var (pt, ph, pw) = BuildImagePositions(total, images);
+                (cos, sin) = pastRows == 0
+                    ? BuildMRope(pt, ph, pw, Config.HeadDim, Config.RopeTheta)
+                    : BuildMRope(new ArraySegment<int>(pt, pastRows, seq), new ArraySegment<int>(ph, pastRows, seq),
+                                 new ArraySegment<int>(pw, pastRows, seq), Config.HeadDim, Config.RopeTheta);
             }
             else
             {
-                (cos, sin) = BuildRope(seq, Config.HeadDim, Config.RopeTheta);
+                (cos, sin) = pastRows == 0
+                    ? BuildRope(total, Config.HeadDim, Config.RopeTheta)
+                    : BuildRope(pastRows, seq, Config.HeadDim, Config.RopeTheta);
             }
             if (_direct != null)
             {
                 // Pure-managed path: the identical trunk, with no native call.
-                return Dump(_direct.Encode(embeddings, seq, cos, sin, deepstack, numDeepstack, layers));
+                return _direct.Encode(embeddings, seq, cos, sin, deepstack, numDeepstack, layers);
             }
 
             var outp = new float[(long)seq * hidden];
+            int kvDim = KvDim;
 
             var ePin = GCHandle.Alloc(embeddings, GCHandleType.Pinned);
             var cPin = GCHandle.Alloc(cos, GCHandleType.Pinned);
@@ -644,6 +697,15 @@ namespace TensorSharp.Models.MiniMaxH3
                             Eps = Config.Eps,
                             FlashAttention = flashAttention ? 1 : 0,
                             QueryChunk = flashAttention ? 0 : queryChunk,
+                            PastRows = pastRows,
+                            PastStride = past?.Rows ?? 0,
+                            PastKeys = pastRows > 0 ? (IntPtr)past.KeyRow(start, 0) : IntPtr.Zero,
+                            PastValues = pastRows > 0 ? (IntPtr)past.ValueRow(start, 0) : IntPtr.Zero,
+                            CaptureRows = captureRows,
+                            CaptureStride = capture?.Rows ?? 0,
+                            CaptureRow0 = pastRows,
+                            CaptureKeys = captureRows > 0 ? (IntPtr)capture.KeyRow(start, 0) : IntPtr.Zero,
+                            CaptureValues = captureRows > 0 ? (IntPtr)capture.ValueRow(start, 0) : IntPtr.Zero,
                         };
                         if (!GgmlBasicOps.TryMiniMaxH3TextEncode(in args))
                             throw new InvalidOperationException(
@@ -665,7 +727,26 @@ namespace TensorSharp.Models.MiniMaxH3
                 ePin.Free(); cPin.Free(); sPin.Free(); oPin.Free();
                 if (dPin.IsAllocated) dPin.Free();
             }
-            return Dump(outp);
+            return outp;
+        }
+
+        private static int[] Rows(IReadOnlyList<int> tokens, int first, int count)
+        {
+            var rows = new int[count];
+            for (int i = 0; i < count; i++) rows[i] = tokens[first + i];
+            return rows;
+        }
+
+        /// <summary>Copy the rows of <paramref name="source"/> (rows [<paramref name="index"/>, ...) of the whole sequence,
+        /// <paramref name="width"/> wide) that fall in this call's rows [<paramref name="first"/>, first + <paramref name="count"/>)
+        /// to their places in <paramref name="destination"/> (this call's rows from <paramref name="offset"/>).</summary>
+        private static void CopyRows(float[] source, int index, Span<float> destination, int first, int count, int width, long offset = 0)
+        {
+            long rows = source.LongLength / width;
+            long from = Math.Max(index, first), to = Math.Min(index + rows, (long)first + count);
+            if (to <= from) return;
+            source.AsSpan((int)((from - index) * width), (int)((to - from) * width))
+                  .CopyTo(destination.Slice((int)(offset + (from - first) * width)));
         }
 
         /// <summary>True when this checkpoint carries the Qwen3-VL vision tower, which

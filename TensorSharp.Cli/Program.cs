@@ -453,6 +453,7 @@ namespace TensorSharp.Cli
             var audioCli = new AudioCliOptions();   // --language, --voice, --lyrics, ... (audio models)
             bool keepSourceSize = false;   // Qwen-Image-2.1 edit: return the first --image's exact size
             int? referenceFloor = null;    // MiniMax-H3-Image edit: --reference-floor (the short side references are scaled up to)
+            bool reuseReferenceKv = false; // MiniMax-H3-Image edit: --reuse-reference-kv (approximate, for speed)
             string audioPath = null;
             string videoPath = null;
             string mmProjPath = null;
@@ -566,6 +567,7 @@ namespace TensorSharp.Cli
                     case "--mask-crop-padding": imageMask.Read(args, ref i); break;
                     case "--keep-source-size": keepSourceSize = true; break;
                     case "--reference-floor": referenceFloor = ParseReferenceFloor(args[++i]); break;
+                    case "--reuse-reference-kv": reuseReferenceKv = true; break;
                     case "--prompt": editPrompt = args[++i]; break;
                     case "--cfg": cfgScale = float.Parse(args[++i]); cfgScaleSet = true; break;
                     case "--qwen-image-vae": qwenImageVaePath = args[++i]; break;
@@ -772,6 +774,8 @@ namespace TensorSharp.Cli
             ValidateKeepSourceSize(keepSourceSize, imagePathList.Count, imageWidth, imageHeight);
             if (referenceFloor != null && imagePathList.Count == 0)
                 throw new ArgumentException("--reference-floor requires --image; it sets the size of the reference pictures' copies.");
+            if (reuseReferenceKv && imagePathList.Count == 0)
+                throw new ArgumentException("--reuse-reference-kv requires --image; it keeps an edit's reference pictures.");
 
             // `--mmproj none` is the server's spelling for "no projector", and a config
             // file's keys ARE flags: without this the CLI handed "none" to LoadProjectors
@@ -1200,6 +1204,7 @@ namespace TensorSharp.Cli
             if (keepSourceSize && model is not TensorSharp.Models.QwenImage.IImageGenerationModel { SupportsImageEdit: true })
                 throw new ArgumentException("--keep-source-size requires an image model that edits (Qwen-Image-2.1, MiniMax-H3-Image).");
             ValidateReferenceFloor(referenceFloor, model as TensorSharp.Models.QwenImage.IImageGenerationModel);
+            ValidateReuseReferenceKv(reuseReferenceKv, model as TensorSharp.Models.QwenImage.IImageGenerationModel);
 
             // Speculator weights that ship as their own file (Gemma 4's
             // gemma4-assistant draft head, named with --draft-model) attach
@@ -1279,7 +1284,7 @@ namespace TensorSharp.Cli
                 }
                 string outPath = outputFile ?? (imagePathList.Count == 0 ? "generated.png" : "edited.png");
                 RunImageEdit(model, imageModel, imagePathList, prompt, outPath, diffusionStepsSet ? diffusionSteps : 0, cfgScaleSet ? cfgScale : 0f, diffusionSeed, imageWidth, imageHeight,
-                    negativePrompt, imageMask, keepSourceSize, referenceFloor);
+                    negativePrompt, imageMask, keepSourceSize, referenceFloor, reuseReferenceKv);
                 return;
             }
 
@@ -2559,10 +2564,20 @@ namespace TensorSharp.Cli
                                             $"({range.Max} is the model's own); got {value}.");
         }
 
+        /// <summary>--reuse-reference-kv is MiniMax-H3-Image's: a model that does not take it is refused once the model is
+        /// known, before any picture is read.</summary>
+        internal static void ValidateReuseReferenceKv(bool reuse, TensorSharp.Models.QwenImage.IImageGenerationModel model)
+        {
+            if (!reuse) return;
+            if (model is not { ReusesReferenceKv: true })
+                throw new ArgumentException("--reuse-reference-kv requires an image model that takes it (MiniMax-H3-Image); " +
+                                            $"{model?.ImageModelFamily ?? "this model"} computes every row every step.");
+        }
+
         static void RunImageEdit(ModelBase model, TensorSharp.Models.QwenImage.IImageGenerationModel imageModel,
             IReadOnlyList<string> imagePaths, string prompt, string outputPath, int steps, float cfgScale, int seed,
             int width = 0, int height = 0, string negativePrompt = null, ImageMaskCliOptions imageMask = null,
-            bool keepSourceSize = false, int? referenceFloor = null)
+            bool keepSourceSize = false, int? referenceFloor = null, bool reuseReferenceKv = false)
         {
             foreach (var path in imagePaths)
             {
@@ -2589,6 +2604,7 @@ namespace TensorSharp.Cli
                 NegativePrompt = negativePrompt ?? " ",
                 KeepSourceSize = keepSourceSize,
                 ReferenceFloor = referenceFloor,
+                ReuseReferenceKv = reuseReferenceKv,
             };
             imageMask?.Apply(p);
             if (p.Mask != null)
@@ -2599,6 +2615,8 @@ namespace TensorSharp.Cli
                 Console.WriteLine($"  keeping the source size {inputs[0].Width}x{inputs[0].Height}");
             if (referenceFloor is int floor)
                 Console.WriteLine($"  reference floor {floor}: references keep their own size down to a {floor}-pixel short side");
+            if (reuseReferenceKv)
+                Console.WriteLine("  reference KV reuse: the steps after the first reuse the reference pictures' keys and values (approximate)");
             // The same generate_image span and duration metric the server records, named after the
             // model file. Nothing is current in the CLI, so the picture is the root of its own trace.
             using var image = TensorSharp.Models.QwenImage.ImageGenerationTelemetry.Start(

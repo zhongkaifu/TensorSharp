@@ -118,19 +118,20 @@ public sealed class DiffusionProductsSettingTests : IDisposable
         Assert.Equal(DiffusionProductsPath.Int8, ServerOptionsBuilder.ReadDiffusionProductsCliFlag(expanded, inherited: null));
     }
 
-    /// <summary>The int8 routes are ggml_cuda's: elsewhere the products run as stored (as TS_H3_INT8_MATMUL's did), and the
-    /// hosts say so once instead of running bf16 without a word.</summary>
+    /// <summary>The int8 routes are ggml_cuda's and ggml_metal's: elsewhere the products run as stored (as TS_H3_INT8_MATMUL's
+    /// did), and the hosts say so once instead of running bf16 without a word.</summary>
     [Fact]
-    public void AnInt8RouteOffGgmlCudaIsReportedAndBf16IsNot()
+    public void AnInt8RouteOffGgmlCudaAndGgmlMetalIsReportedAndBf16IsNot()
     {
         Assert.Null(DiffusionProductsConfig.IgnoredOn(DiffusionProductsPath.Int8, "ggml_cuda"));
         Assert.Null(DiffusionProductsConfig.IgnoredOn(DiffusionProductsPath.Int8All, "GGML_CUDA"));
-        Assert.Null(DiffusionProductsConfig.IgnoredOn(DiffusionProductsPath.Bf16, "ggml_metal"));
-        Assert.Null(DiffusionProductsConfig.IgnoredOn(null, "ggml_metal"));
-        string warning = DiffusionProductsConfig.IgnoredOn(DiffusionProductsPath.Int8, "ggml_metal");
+        Assert.Null(DiffusionProductsConfig.IgnoredOn(DiffusionProductsPath.Int8, "ggml_metal"));
+        Assert.Null(DiffusionProductsConfig.IgnoredOn(DiffusionProductsPath.Bf16, "ggml_vulkan"));
+        Assert.Null(DiffusionProductsConfig.IgnoredOn(null, "ggml_vulkan"));
+        string warning = DiffusionProductsConfig.IgnoredOn(DiffusionProductsPath.Int8, "ggml_vulkan");
         Assert.Contains("--diffusion-products int8", warning);
-        Assert.Contains("ggml_metal", warning);
-        Assert.Contains("ggml_cuda", warning);
+        Assert.Contains("ggml_vulkan", warning);
+        Assert.Contains("ggml_cuda and ggml_metal", warning);
     }
 
     /// <summary>The native products read the variable with getenv, which on Unix never sees

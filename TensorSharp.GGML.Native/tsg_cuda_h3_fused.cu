@@ -18,6 +18,9 @@
 //   tsg_h3_modulate       RMSNorm(x) * w, then x + x*scale + shift per segment
 //   tsg_h3_gated_residual base + (delta + (mm + bias)) * gate per segment
 //   tsg_h3_widen_scaled   F16 [S, H, D] attention output to F32, times the V scale
+//   tsg_h3_seg_modulate   (n + n*scale) + shift per segment over ggml's n = RMSNorm(x) * w, any table of up
+//                         to 64 segments (an edit's), bit for bit the ops it replaces
+//   tsg_h3_seg_residual   base + u*gate per segment, likewise
 //
 // The reductions run in a different order than ggml's, so RMSNorm results can
 // differ in the last bit; everything else matches the graph operation for
@@ -237,6 +240,101 @@ __global__ void widen_scaled(const __half* __restrict__ src, float* __restrict__
     }
 }
 
+// ---- A packed sequence's per-segment modulation and gated residual over any table of up to kSegNodeMax segments (the
+// graph's SEG nodes, ggml_ops_graph_builder.cpp try_lower_dit_segments): ggml made n = RMSNorm(x) * w (or the update u)
+// with its own nodes, and each row here does what the region's ops do to it, each multiply and add rounded on its own:
+// (n + n*scale) + shift, base + u*gate. One block a row; the row's column is looked up once by thread 0 (the table is
+// the merged one, sorted by start).
+constexpr int kSegNodeMax = 64;
+
+struct SegTable
+{
+    int start[kSegNodeMax], col[kSegNodeMax];
+    int n;
+};
+
+__device__ __forceinline__ int seg_table_col(const SegTable& s, long long t)
+{
+    __shared__ int col;
+    if (threadIdx.x == 0)
+    {
+        int c = s.col[0];
+#pragma unroll
+        for (int i = 1; i < kSegNodeMax; i++)
+            if (i < s.n && t >= s.start[i]) c = s.col[i];
+        col = c;
+    }
+    __syncthreads();
+    return col;
+}
+
+template <typename T>
+__device__ __forceinline__ T seg_mul(T a, T b);
+template <>
+__device__ __forceinline__ float seg_mul<float>(float a, float b) { return __fmul_rn(a, b); }
+template <>
+__device__ __forceinline__ float4 seg_mul<float4>(float4 a, float4 b)
+{
+    return make_float4(__fmul_rn(a.x, b.x), __fmul_rn(a.y, b.y), __fmul_rn(a.z, b.z), __fmul_rn(a.w, b.w));
+}
+template <typename T>
+__device__ __forceinline__ T seg_add(T a, T b);
+template <>
+__device__ __forceinline__ float seg_add<float>(float a, float b) { return __fadd_rn(a, b); }
+template <>
+__device__ __forceinline__ float4 seg_add<float4>(float4 a, float4 b)
+{
+    return make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+}
+
+// Strides and `hidden` in units of T.
+template <typename T>
+__global__ void seg_modulate(const T* __restrict__ n, long long n_rs, const T* __restrict__ mods, long long m_rs,
+                             int shiftIdx, int scaleIdx, SegTable segs, int hidden, T* __restrict__ out, long long o_rs)
+{
+    const long long t = blockIdx.x;
+    const int col = seg_table_col(segs, t);
+    const T* x = n + t * n_rs;
+    const T* sh = mods + (long long) (col + shiftIdx) * m_rs;
+    const T* sc = mods + (long long) (col + scaleIdx) * m_rs;
+    T* o = out + t * o_rs;
+    for (int c = threadIdx.x; c < hidden; c += blockDim.x)
+    {
+        const T v = x[c];
+        o[c] = seg_add(seg_add(v, seg_mul(v, sc[c])), sh[c]);
+    }
+}
+
+template <typename T>
+__global__ void seg_residual(const T* __restrict__ base, long long b_rs, const T* __restrict__ u, long long u_rs,
+                             const T* __restrict__ mods, long long m_rs, int gateIdx, SegTable segs, int hidden,
+                             T* __restrict__ out, long long o_rs)
+{
+    const long long t = blockIdx.x;
+    const int col = seg_table_col(segs, t);
+    const T* b = base + t * b_rs;
+    const T* d = u + t * u_rs;
+    const T* g = mods + (long long) (col + gateIdx) * m_rs;
+    T* o = out + t * o_rs;
+    for (int c = threadIdx.x; c < hidden; c += blockDim.x)
+        o[c] = seg_add(b[c], seg_mul(d[c], g[c]));
+}
+
+bool seg_table(const int32_t* segs, int nseg, SegTable& s)
+{
+    if (nseg <= 0 || nseg > kSegNodeMax) return false;
+    s = SegTable{};
+    for (int i = 0; i < nseg; i++)
+    {
+        s.start[i] = segs[4 * i + 0];
+        s.col[i] = segs[4 * i + 2];
+    }
+    s.n = nseg;
+    return true;
+}
+
+bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15) == 0; }
+
 int grid_for(long long n)
 {
     const long long blocks = (n + 255) / 256;
@@ -317,6 +415,35 @@ bool tsg_h3_gated_residual(const float* base, int64_t b_rs, const float* mm, int
     if (nseg <= 0 || nseg > kMaxSegments) return false;
     gated_residual<<<(unsigned int) rows, 256>>>(base, b_rs, mm, mm_rs, bias, delta, d_rs, mods, m_rs, gateIdx,
                                                  make_segments(segs, nseg), hidden, out, mmRow, mmTok);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// segs: the merged table, nseg x {start, end, col, pad} int32, sorted and covering [0, rows). Strides in floats.
+bool tsg_h3_seg_modulate(const float* n, int64_t n_rs, const float* mods, int64_t m_rs, int shiftIdx, int scaleIdx,
+                         const int32_t* segs, int nseg, int hidden, int64_t rows, float* out, int64_t o_rs)
+{
+    SegTable table;
+    if (!seg_table(segs, nseg, table) || rows <= 0) return false;
+    if (hidden % 4 == 0 && n_rs % 4 == 0 && m_rs % 4 == 0 && o_rs % 4 == 0 && aligned16(n) && aligned16(mods) && aligned16(out))
+        seg_modulate<float4><<<(unsigned int) rows, 256>>>((const float4*) n, n_rs / 4, (const float4*) mods, m_rs / 4, shiftIdx,
+                                                          scaleIdx, table, hidden / 4, (float4*) out, o_rs / 4);
+    else
+        seg_modulate<float><<<(unsigned int) rows, 256>>>(n, n_rs, mods, m_rs, shiftIdx, scaleIdx, table, hidden, out, o_rs);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool tsg_h3_seg_residual(const float* base, int64_t b_rs, const float* u, int64_t u_rs, const float* mods, int64_t m_rs,
+                         int gateIdx, const int32_t* segs, int nseg, int hidden, int64_t rows, float* out, int64_t o_rs)
+{
+    SegTable table;
+    if (!seg_table(segs, nseg, table) || rows <= 0) return false;
+    if (hidden % 4 == 0 && b_rs % 4 == 0 && u_rs % 4 == 0 && m_rs % 4 == 0 && o_rs % 4 == 0 && aligned16(base) && aligned16(u)
+        && aligned16(mods) && aligned16(out))
+        seg_residual<float4><<<(unsigned int) rows, 256>>>((const float4*) base, b_rs / 4, (const float4*) u, u_rs / 4,
+                                                          (const float4*) mods, m_rs / 4, gateIdx, table, hidden / 4,
+                                                          (float4*) out, o_rs / 4);
+    else
+        seg_residual<float><<<(unsigned int) rows, 256>>>(base, b_rs, u, u_rs, mods, m_rs, gateIdx, table, hidden, out, o_rs);
     return cudaGetLastError() == cudaSuccess;
 }
 

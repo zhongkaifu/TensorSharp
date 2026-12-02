@@ -189,6 +189,11 @@ namespace TensorSharp.Models.SharedDiffusion
         /// <summary>Seconds of the encode the vision tower took (0 without references).</summary>
         public double VisionSeconds { get; init; }
 
+        /// <summary>Whether the rows are not the fresh encode's bits: the conditioner reused another encode's keys and values
+        /// by the request's opt-in (<see cref="DiffusionRequest.ReuseTextEncoderKv"/>). A pipeline keeps such a conditioning
+        /// apart from the exact one.</summary>
+        public bool Approximate { get; init; }
+
         /// <summary>Whatever else the family's denoiser needs from its conditioner (DeepStack taps), or null.</summary>
         public object FamilyState { get; init; }
     }
@@ -234,6 +239,10 @@ namespace TensorSharp.Models.SharedDiffusion
         public required DiffusionLayout Layout { get; init; }
         public required StepState Step { get; init; }
         public required SamplingRecipe Recipe { get; init; }
+
+        /// <summary>The request asks for the approximate reuse of its reference pictures' keys and values
+        /// (<see cref="DiffusionRequest.ReuseReferenceKv"/>).</summary>
+        public bool ReuseReferenceKv { get; init; }
 
         /// <summary>The further named streams the denoiser reads beside <see cref="Latent"/> (MiniMax-H3 video's audio), in the
         /// form the denoiser takes them; null for none.</summary>
@@ -297,5 +306,13 @@ namespace TensorSharp.Models.SharedDiffusion
     {
         /// <summary>The references' vision copies (<see cref="IReferencePolicy.ForVision"/>), in order.</summary>
         public IReadOnlyList<PresentedImage> Pictures { get; init; } = Array.Empty<PresentedImage>();
+
+        /// <summary>The request reuses its reference pictures' keys and values (<see cref="DiffusionRequest.ReuseReferenceKv"/>):
+        /// a denoiser that keeps them counts them in its working memory.</summary>
+        public bool ReuseReferenceKv { get; init; }
+
+        /// <summary>The request takes the text encoder's approximate key/value reuse (<see cref="DiffusionRequest.ReuseTextEncoderKv"/>):
+        /// a conditioner that keeps an edit's picture rows counts their keys and values in its working memory.</summary>
+        public bool ReuseTextEncoderKv { get; init; }
     }
 }
