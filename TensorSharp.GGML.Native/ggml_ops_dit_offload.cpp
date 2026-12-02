@@ -125,10 +125,13 @@ bool h3_sdpa_run_node(ggml_tensor* node)
 extern "C" bool tsg_cuda_bf16_gemm(const void* w_bf16, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
                                    int x_swiglu, int64_t T, float* dst, int64_t dst_ld);
 extern "C" bool tsg_cuda_q4k_gemm_bf16(const void* w_q4k, int64_t K, int64_t N, const float* x,
-                                       int64_t x_row_stride, int64_t T, float* dst, int64_t dst_ld);
+                                       int64_t x_row_stride, int64_t T, float* dst, int64_t dst_ld, int flags);
 extern "C" bool tsg_cuda_q6k_gemm_bf16(const void* w_q6k, int64_t K, int64_t N, const float* x,
-                                       int64_t x_row_stride, int64_t T, float* dst, int64_t dst_ld);
+                                       int64_t x_row_stride, int64_t T, float* dst, int64_t dst_ld, int flags);
 extern "C" bool tsg_cuda_q4k_gemm_supported(void);
+extern "C" bool tsg_cuda_int8_dit_products(void);
+extern "C" bool tsg_cuda_quant_gemm(int wtype, const void* w, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
+                                    int x_swiglu, int64_t T, float* dst, int64_t dst_ld, int flags);
 
 bool h3_cublas_matmul_enabled()
 {
@@ -174,9 +177,14 @@ bool h3_q4k_matmul_wants(const ggml_tensor* node, std::int64_t min_rows = 0, boo
 // cuBLAS ever decline the node, MMQ then sees the unguarded activation; an
 // overflow there surfaces as the pipeline's non-finite-output error, not as
 // silently different output.
+//
+// With --diffusion-products int8 a Q6_K weight takes the route too (tsg_cuda_int8_dit_products): each token is rounded
+// against its own peak, so a power-of-two guard moves the peak and the result by exact powers of two, and the product
+// is the same without it.
 bool h3_q4k_gemm_takes(const ggml_tensor* w, const ggml_tensor* x)
 {
-    return h3_cublas_matmul_enabled() && w->type == GGML_TYPE_Q4_K && w->ne[0] % 256 == 0 &&
+    const bool type = w->type == GGML_TYPE_Q4_K || (w->type == GGML_TYPE_Q6_K && tsg_cuda_int8_dit_products());
+    return h3_cublas_matmul_enabled() && type && w->ne[0] % 256 == 0 &&
            x->type == GGML_TYPE_F32 && x->ne[1] >= h3_cublas_min_rows() && x->ne[2] == 1 && x->ne[3] == 1;
 }
 
@@ -188,6 +196,13 @@ bool h3_lora_kcat_takes(const ggml_tensor* w, const ggml_tensor* x)
     return h3_cublas_matmul_enabled() && !h3_f32_products_enabled() && tsg_cuda_lora_gemm_supported() &&
            (blocked || w->type == GGML_TYPE_BF16) && ggml_is_contiguous(w) && w->ne[2] == 1 && w->ne[3] == 1 &&
            x->type == GGML_TYPE_F32 && x->ne[1] >= h3_cublas_min_rows() && x->ne[2] == 1 && x->ne[3] == 1;
+}
+
+bool h3_int8_swiglu_ffn_takes(const ggml_tensor* gu, const ggml_tensor* down, const ggml_tensor* x)
+{
+    return tsg_cuda_int8_dit_products() && h3_q4k_gemm_takes(gu, x) && !h3_f32_products_enabled() &&
+           (down->type == GGML_TYPE_Q4_K || down->type == GGML_TYPE_Q6_K) && down->ne[0] % 256 == 0 &&
+           ggml_is_contiguous(gu) && ggml_is_contiguous(down) && down->ne[2] == 1 && down->ne[3] == 1;
 }
 
 namespace
@@ -225,9 +240,11 @@ bool h3_q4k_matmul_run(ggml_tensor* node)
     const ggml_tensor* w = node->src[0];
     const ggml_tensor* x = node->src[1];
     const auto gemm = w->type == GGML_TYPE_Q6_K ? tsg_cuda_q6k_gemm_bf16 : tsg_cuda_q4k_gemm_bf16;
+    // 2: the int8 route may keep the weight's rows; a graph's weights stay bound until the pipeline releases the
+    // scratch, and a fresh device copy of one forgets them (tsg_cuda_q4k_gemm_forget_weights).
     return gemm(w->data, w->ne[0], w->ne[1], static_cast<const float*>(x->data),
                 static_cast<int64_t>(x->nb[1] / sizeof(float)), x->ne[1],
-                static_cast<float*>(node->data), node->ne[0]);
+                static_cast<float*>(node->data), node->ne[0], 2);
 }
 } // namespace
 #endif
@@ -310,7 +327,7 @@ extern "C" bool tsg_cuda_q4k_lora_gemm_bf16(const void* w_q4k, int64_t K, int64_
 extern "C" bool tsg_cuda_lora_gemm_bf16(int wtype, const void* w, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
                                         int64_t T, float* dst, int64_t dst_ld, int nparts, const void* const* downs,
                                         const void* const* ups, const int64_t* ranks, const int64_t* outs,
-                                        const int64_t* offsets, int factor_f32, int x_swiglu);
+                                        const int64_t* offsets, int factor_f32, int x_swiglu, int flags);
 // A product an int8 GEMM left as int32 sums for its one reader (tsg_cuda_int8_scale.h).
 extern "C" bool tsg_cuda_int8_pending(const void* data, const uint32_t** rowpeak, const uint32_t** tokpeak, int64_t* rows,
                                       int64_t* ld);
@@ -338,13 +355,14 @@ const ggml_tensor* h3_view_base(const ggml_tensor* t) { return t->view_src != nu
 // an input its kernel can take that way (the attention's q, k and v, a projection's
 // x, a residual's mm; see h3_fused_run). Views read nothing themselves. Any other
 // reader, a second reader or an output flag keeps the product F32. A projection with
-// a BF16 weight (tsg_cuda_bf16_gemm) neither leaves int32 sums nor reads them.
+// a BF16 weight (tsg_cuda_bf16_gemm) or a quantized one (tsg_cuda_quant_gemm) neither
+// leaves int32 sums nor reads them.
 std::unordered_set<const ggml_tensor*> h3_deferrable(ggml_cgraph* graph)
 {
     const int n = ggml_graph_n_nodes(graph);
     auto int8Projection = [](const ggml_tensor* node, std::int32_t kind) {
         return kind == H3_FUSED_LORA_GEMM ||
-               (kind == H3_FUSED_F16_GEMM && node->src[0] != nullptr && node->src[0]->type != GGML_TYPE_BF16);
+               (kind == H3_FUSED_F16_GEMM && node->src[0] != nullptr && node->src[0]->type == GGML_TYPE_F16);
     };
     std::unordered_map<const ggml_tensor*, int> reader;     // -1 none yet, -2 not deferrable
     for (int i = 0; i < n; i++)
@@ -478,9 +496,10 @@ bool h3_fused_run(ggml_tensor* node, const std::unordered_set<const ggml_tensor*
         }
         const bool f32 = n > 0 && node->src[2]->type == GGML_TYPE_F32;
         if (p.kind == H3_FUSED_LORA_KCAT)
+            // 2: the int8 route may keep the weight's own rows (the update stays unmerged beside them).
             return tsg_cuda_lora_gemm_bf16(static_cast<int>(w->type), w->data, w->ne[0], w->ne[1], f(x), h3_rows(x), x->ne[1],
                                            static_cast<float*>(node->data), node->ne[0], n, downs, ups, ranks, outs, offsets,
-                                           f32 ? 1 : 0, p.f0 != 0.0f ? 1 : 0);   // synchronized inside
+                                           f32 ? 1 : 0, p.f0 != 0.0f ? 1 : 0, 2);   // synchronized inside
         // 2: the weight's int8 rows may be kept; it and its factors stay bound until the
         // pipeline releases the scratch.
         return tsg_cuda_q4k_lora_gemm_bf16(w->data, w->ne[0], w->ne[1], f(x), h3_rows(x), x->ne[1],
@@ -497,6 +516,12 @@ bool h3_fused_run(ggml_tensor* node, const std::unordered_set<const ggml_tensor*
             return node->src[2] == nullptr &&
                    tsg_cuda_bf16_gemm(w->data, w->ne[0], w->ne[1], f(x), h3_rows(x), p.f0 != 0.0f ? 1 : 0, x->ne[1],
                                       static_cast<float*>(node->data), node->ne[0]);
+        // A Q4_K or Q6_K weight is a Q4_K_M DiT's fc2 reading fc1's [gate | value] under --diffusion-products int8
+        // (h3_int8_swiglu_ffn_takes); 2: its int8 rows may be kept.
+        if (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K)
+            return node->src[2] == nullptr &&
+                   tsg_cuda_quant_gemm(static_cast<int>(w->type), w->data, w->ne[0], w->ne[1], f(x), h3_rows(x),
+                                       p.f0 != 0.0f ? 1 : 0, x->ne[1], static_cast<float*>(node->data), node->ne[0], 2);
         return tsg_cuda_f16_gemm(w->data, w->ne[0], w->ne[1], f(x), h3_rows(x), f(node->src[2]),
                                  p.f0 != 0.0f ? 1 : 0, x->ne[1], static_cast<float*>(node->data), node->ne[0], defer);
     }
@@ -650,12 +675,14 @@ bool h3_offload_wants(const ggml_tensor* node, void* ctx)
     const auto* o = static_cast<const H3Offload*>(ctx);
 #if defined(TSG_GGML_USE_METAL)
     if (o->metal_int8 && tsg::metal_wide_int8_wants(node, o->routes.min_rows)) return true;
+    // A LoRA'd product the graph built for the int8 route (try_lower_lora_linear): only the route runs it.
+    if (o->metal_int8 && h3_fused_params(node).kind == H3_FUSED_LORA_KCAT) return true;
 #endif
 #if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)
     if (o->attention && sdpa_wants(node, o->routes.strided_attention)) return true;
 #endif
 #if defined(TSG_GGML_USE_CUDA)
-    if (o->matmul && h3_q4k_matmul_wants(node, o->routes.min_rows, o->routes.q6k)) return true;
+    if (o->matmul && h3_q4k_matmul_wants(node, o->routes.min_rows, o->routes.q6k || tsg_cuda_int8_dit_products())) return true;
     if (o->matmul && !o->f32 && !o->routes.float_weights_on_ggml && h3_bf16_matmul_wants(node)) return true;
     if (o->fused && h3_fused_params(node).kind != H3_FUSED_NONE) return true;
     if (o->f32 && h3_f32_product_wants(node)) return true;
@@ -670,6 +697,11 @@ bool h3_offload_run(ggml_tensor* node, void* ctx)
     {
         const auto* o = static_cast<const H3Offload*>(ctx);
         if (o->metal_int8 && node->op == GGML_OP_MUL_MAT) return tsg::metal_wide_int8_run(o->backend, node, o->metal_wait);
+        if (o->metal_int8 && node->op == GGML_OP_CUSTOM)
+        {
+            const H3FusedParams p = h3_fused_params(node);
+            if (p.kind == H3_FUSED_LORA_KCAT) return tsg::metal_wide_int8_lora_run(o->backend, node, p.a, p.b, o->metal_wait);
+        }
     }
 #endif
 #if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)

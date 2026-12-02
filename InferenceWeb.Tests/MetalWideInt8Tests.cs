@@ -82,7 +82,7 @@ public sealed class MetalWideInt8Tests(ITestOutputHelper output)
 
     /// <summary>A [k, n] weight of <paramref name="type"/> (ggml's bytes, quantized by ggml's own row quantizer) and the values
     /// ggml's dequantizer reads from them; outliers in a few rows, one row of zeros.</summary>
-    private static (byte[] Bytes, float[] Values) Weight(int type, Random rng, long k, long n)
+    internal static (byte[] Bytes, float[] Values) Weight(int type, Random rng, long k, long n)
     {
         var f = new float[k * n];
         for (long i = 0; i < f.Length; i++) f[i] = (float)(rng.NextDouble() * 2 - 1) * 0.05f;
@@ -182,8 +182,9 @@ public sealed class MetalWideInt8Tests(ITestOutputHelper output)
     /// MiniMax-H3-Image's denoiser over a thousand rows (<see cref="MiniMaxH3ImageGoldens.Request.Wide"/>): with the route on,
     /// each block's qkv, out, fc1 and fc2 run on it (the token refiner's products have the text's rows only and stay ggml's),
     /// none is declined, the weights' rows are kept within the budget and go with the request, and the velocities are the
-    /// default's to int8 rounding. The default products are the same bytes before and after a denoiser ran the route. Where
-    /// the route does not run (ggml_cpu), choosing it changes nothing.
+    /// default's to int8 rounding. The default products are the same bytes before and after a denoiser ran the route. On
+    /// ggml_cuda the route is CUDA's (<see cref="GgmlCudaInt8"/>: Q4_K and BF16 weights take it, a Q8_0 one stays on MMQ; it
+    /// keeps no counters). Where the route does not run (ggml_cpu), choosing it changes nothing.
     /// </summary>
     [PinnedGgmlServesFact(MiniMaxH3ImageFamily.ArchitectureId)]
     public void TheDenoisersWideProductsTakeTheRouteAndTheDefaultIsUnchanged()
@@ -198,16 +199,18 @@ public sealed class MetalWideInt8Tests(ITestOutputHelper output)
             using (var plain = new MiniMaxH3ImageDenoiser(fx.DitPath, backend))
                 (before, _) = MiniMaxH3ImageGoldens.Run(family, plain, rq, steps: 2);
 
-            int previous = GgmlWideInt8.OverrideForTests(1);
-            GgmlWideInt8.Status start = GgmlWideInt8.Read();
-            bool runs = start.Runs;
+            // ggml_metal's route counts what it did; ggml_cuda's is switched by its own seam; elsewhere neither exists.
+            bool metal = backend == BackendType.GgmlMetal, cuda = backend == BackendType.GgmlCuda;
+            int previous = metal ? GgmlWideInt8.OverrideForTests(1) : cuda ? GgmlCudaInt8.OverrideForTests(1) : -1;
+            GgmlWideInt8.Status start = metal ? GgmlWideInt8.Read() : default;
+            bool runs = metal ? start.Runs : cuda && format != MiniMaxH3ImageFixture.Q8_0;
             try
             {
                 using var routed = new MiniMaxH3ImageDenoiser(fx.DitPath, backend);
-                Assert.Equal(runs, routed.Int8Products);
+                if (metal) Assert.Equal(runs, routed.Int8Products);
                 (int8, _) = MiniMaxH3ImageGoldens.Run(family, routed, rq, steps: 2);
-                GgmlWideInt8.Status end = GgmlWideInt8.Read();
-                if (runs)
+                GgmlWideInt8.Status end = metal ? GgmlWideInt8.Read() : default;
+                if (runs && metal)
                 {
                     // Two steps of 2 blocks x 4 projections; the rows made once a weight (the budget keeps them all here).
                     Assert.Equal(2 * MiniMaxH3ImageFixture.Blocks * 4, end.Products - start.Products);
@@ -219,12 +222,13 @@ public sealed class MetalWideInt8Tests(ITestOutputHelper output)
                     routed.FinishRequest();   // the request's rows go with it
                     Assert.Equal(0, GgmlWideInt8.Read().KeptBytes);
                 }
-                else
+                else if (metal)
                     Assert.Equal(start.Products, end.Products);
             }
             finally
             {
-                GgmlWideInt8.OverrideForTests(previous);
+                if (metal) GgmlWideInt8.OverrideForTests(previous);
+                else if (cuda) GgmlCudaInt8.OverrideForTests(previous);
             }
             using (var plain = new MiniMaxH3ImageDenoiser(fx.DitPath, backend))
                 (after, _) = MiniMaxH3ImageGoldens.Run(family, plain, rq, steps: 2);

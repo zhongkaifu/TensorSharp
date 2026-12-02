@@ -1921,8 +1921,8 @@ namespace
         case FUSED_LORA_LINEAR:
         {
             // x, the weight, then (down, up) per part; ip the slots with a part, the slot rows (0: the weight's). The parts
-            // run unmerged in the weight's cuBLAS BF16 GEMM (H3_FUSED_LORA_KCAT: Q4_K, Q6_K or BF16); otherwise the region's
-            // ops run (also unmerged). S1's merged node (H3_FUSED_LORA_GEMM: the update added to the dequantized weight
+            // run unmerged in the weight's cuBLAS BF16 GEMM or, with --diffusion-products int8, in its int8 kernel
+            // (H3_FUSED_LORA_KCAT: Q4_K, Q6_K or BF16; tsg_cuda_lora_gemm_bf16); otherwise the region's ops run (also unmerged). S1's merged node (H3_FUSED_LORA_GEMM: the update added to the dequantized weight
             // before its BF16 or int8 rounding, which a distillation delta does not survive) is not used for a region.
             if (ns < 2 || (ns - 2) % 2 != 0 || nip < 2) return false;
             ggml_tensor *x = in[0], *w = in[1];
@@ -1982,13 +1982,31 @@ namespace
             ggml_tensor* b1 = biased ? in[3] : nullptr;
             ggml_tensor* b2 = biased ? in[4] : nullptr;
             if (!dit_rows(x) || gu->ne[0] != x->ne[0] || gu->ne[1] != 2 * down->ne[0] || !ggml_is_contiguous(gu)
-                || !ggml_is_contiguous(down) || gu->ne[2] != 1 || down->ne[2] != 1 || gu->type != down->type)
+                || !ggml_is_contiguous(down) || gu->ne[2] != 1 || down->ne[2] != 1)
                 return false;
             if (biased && (!dit_vector(b1, gu->ne[1]) || !dit_vector(b2, down->ne[1]))) return false;
             ggml_tensor* mm = nullptr;
             tsg::H3FusedParams narrow{};
             narrow.kind = tsg::H3_FUSED_F16_GEMM;
             narrow.f0 = 1.0f;   // fc2 reads SwiGLU(fc1's [gate | value]) as it narrows its input
+            // With --diffusion-products int8 on ggml_cuda, Q4_K and Q6_K weights (a Q4_K_M DiT mixes them): fc1 on the int8
+            // route, then fc2 rounding SwiGLU(fc1's [gate | value]) to int8 as it reads it, so the GLU node and its F32
+            // [hidden, rows] result leave the graph. Neither product needs the q8_1 guard (each token is rounded against
+            // its own peak).
+            auto blocked = [](const ggml_tensor* t) {
+                return (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q6_K) && t->ne[0] % 256 == 0;
+            };
+            if (blocked(gu) && blocked(down))
+            {
+                if (!tsg::h3_int8_swiglu_ffn_takes(gu, down, x)) return false;
+                ggml_tensor* gv = ggml_mul_mat(ctx, gu, x);
+                if (b1 != nullptr) gv = ggml_add(ctx, gv, b1);
+                mm = tsg::h3_fused_node(ctx, down->ne[1], gv->ne[1], { down, gv, nullptr }, narrow);
+                if (b2 != nullptr) mm = ggml_add(ctx, mm, b2);
+                results = { mm };
+                return true;
+            }
+            if (gu->type != down->type) return false;
             if (gu->type == GGML_TYPE_BF16)
             {
                 // A BF16 DiT's fc1 on the wide route, then fc2 on tsg_cuda_bf16_gemm (cuBLAS BF16 or int8). Not where the
@@ -2173,10 +2191,42 @@ namespace
         if (ns < 4 || (ns - 2) % 2 != 0 || nip < 2) return false;
         ggml_tensor* x = node_at(g, s[0]);
         ggml_tensor* w = node_at(g, s[1]);
-        // With --diffusion-products int8 the base product takes the int8 route and the update stays beside it (unmerged),
-        // as on CUDA's int8 route: a [W | U] weight would be a computed operand the route does not take.
+        // With --diffusion-products int8 the base product takes the int8 route and the update stays unmerged in the same
+        // kernel, as on CUDA's int8 route (int8_lora_gemm): one H3_FUSED_LORA_KCAT node (tsg::metal_wide_int8_lora_run).
+        // Where its shapes do not fit (ranks or slots that are not whole 64-column tiles), the region's ops run: the update
+        // beside the int8 product. Either way a [W | U] weight would be a computed operand the route does not take.
+        // TS_METAL_INT8_LORA=beside keeps every update beside (as before the fused kernel; for A/B measurements).
+        static const bool keepBeside = [] {
+            const char* e = std::getenv("TS_METAL_INT8_LORA");
+            return e != nullptr && std::strcmp(e, "beside") == 0;
+        }();
         if (tsg::metal_wide_int8_enabled(graph_backend(g)) && tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
-            return false;
+        {
+            if (keepBeside) return false;
+            const int nparts = (ns - 2) / 2;
+            const std::int64_t mask = ip[0], slotRows = ip[1] > 0 ? ip[1] : w->ne[1];
+            if (nparts > 3 || mask < 0 || mask >= 8) return false;
+            const ggml_tensor* downs[3] = {};
+            const ggml_tensor* ups[3] = {};
+            int slots[3] = {}, n = 0;
+            for (int slot = 0; slot < 3 && n < nparts; slot++)
+            {
+                if ((mask & (1LL << slot)) == 0) continue;
+                downs[n] = node_at(g, s[2 + 2 * n]);
+                ups[n] = node_at(g, s[3 + 2 * n]);
+                slots[n++] = slot;
+            }
+            if (n != nparts || !tsg::metal_wide_int8_lora_takes(w, x, g->wide_routes.min_rows, downs, ups, slots, n, slotRows))
+                return false;
+            std::vector<ggml_tensor*> srcs{ w, x };
+            for (int i = 2; i < ns; i++) srcs.push_back(node_at(g, s[i]));
+            tsg::H3FusedParams p{};
+            p.kind = tsg::H3_FUSED_LORA_KCAT;
+            p.a = static_cast<std::int32_t>(mask);
+            p.b = static_cast<std::int32_t>(slotRows);
+            results = { tsg::h3_fused_node(g->ctx, w->ne[1], x->ne[1], srcs, p) };
+            return true;
+        }
         const int parts = (ns - 2) / 2;
         const std::int64_t K = w->ne[0], N = w->ne[1], T = x->ne[1];
         const std::int64_t mask = ip[0], slotRows = ip[1] > 0 ? ip[1] : N;

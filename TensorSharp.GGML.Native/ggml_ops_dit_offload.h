@@ -111,13 +111,20 @@ bool h3_f32_products_enabled();
 bool h3_cublas_matmul_enabled();
 std::int64_t h3_cublas_min_rows();
 
-// Whether a DiT projection being built will run on cuBLAS BF16 (it then needs no q8_1 overflow guard).
+// Whether a DiT projection being built will run on cuBLAS BF16 or, with --diffusion-products int8, on the int8 route
+// (it then needs no q8_1 overflow guard; int8 takes Q6_K weights too).
 bool h3_q4k_gemm_takes(const ggml_tensor* w, const ggml_tensor* x);
 
-// Whether a projection with LoRA parts runs them unmerged in its cuBLAS BF16 GEMM (H3_FUSED_LORA_KCAT): a Q4_K, Q6_K or
-// BF16 w on the BF16 route (sm_80+, TS_H3_CUBLAS_MATMUL not 0, at least h3_cublas_min_rows rows, not TS_H3_CUDA_F32_PRODUCTS)
-// while the int8 and FP8 DiT routes are off (a LoraLinear then runs its unmerged ops beside those routes' base products).
+// Whether a projection with LoRA parts runs them unmerged in its own GEMM (H3_FUSED_LORA_KCAT): a Q4_K, Q6_K or BF16 w on
+// the BF16 route or, with --diffusion-products int8, in the int8 kernel (sm_80+, TS_H3_CUBLAS_MATMUL not 0, at least
+// h3_cublas_min_rows rows, not TS_H3_CUDA_F32_PRODUCTS), while the FP8 DiT route and TS_H3_INT8_GEMM=lt are off (a LoraLinear
+// then runs its unmerged ops beside those routes' base products).
 bool h3_lora_kcat_takes(const ggml_tensor* w, const ggml_tensor* x);
+
+// Whether a SwiGLU MLP of Q4_K / Q6_K weights (fc1 `gu`, fc2 `down`) over x runs as fc1's int8 product and an fc2 that
+// applies the SwiGLU as it rounds its input (H3_FUSED_F16_GEMM over a quantized weight): --diffusion-products int8 on
+// ggml_cuda's wide route, x wide enough.
+bool h3_int8_swiglu_ffn_takes(const ggml_tensor* gu, const ggml_tensor* down, const ggml_tensor* x);
 
 // The products of `graph` an int8 GEMM may leave as int32 sums for their one fused reader.
 std::unordered_set<const ggml_tensor*> h3_deferrable(ggml_cgraph* graph);

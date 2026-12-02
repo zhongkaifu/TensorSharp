@@ -74,4 +74,56 @@ namespace TensorSharp.GGML
             return (wc, wp, xc, xp, sums, y);
         }
     }
+
+    /// <summary>
+    /// <c>--diffusion-products int8</c> on ggml_cuda (native tsg_cuda_q4k_gemm.cu, tsg_cuda_int8_mma.cuh): test seams for the
+    /// route's kernels. The arithmetic is <see cref="GgmlWideInt8"/>'s, bit for bit: each weight row and each token's
+    /// activations rounded to int8 against their own peak, exact int32 sums, <c>float(sum) * (row peak * (token peak / 127^2))</c>.
+    /// </summary>
+    public static class GgmlCudaInt8
+    {
+        /// <summary>Tests: 1 runs the DiT's products on the int8 route whatever TS_DIFFUSION_PRODUCTS says, 0 turns it off, -1
+        /// goes back to the variable. Returns the previous setting. Not for production code.</summary>
+        public static int OverrideForTests(int mode) => GgmlNative.CudaInt8Override(mode);
+
+        /// <summary>
+        /// Tests: the route's steps on host data on the current CUDA device: the ggml bytes <paramref name="weight"/> of a
+        /// <paramref name="type"/> weight (Q4_K, Q6_K or BF16) [K, N] to int8 rows and their peaks, the F32 tokens
+        /// <paramref name="x"/> [T, K] to int8 rows and peaks, and their product through the fused kernel as int32 sums and as
+        /// the route's F32 result ([T, N] each). Throws when the probe cannot run (no sm_80 GPU, K not a multiple of 64).
+        /// </summary>
+        public static (sbyte[] WeightCodes, float[] WeightPeaks, sbyte[] TokenCodes, float[] TokenPeaks, int[] Sums, float[] Product)
+            Probe(int type, long k, long n, long t, byte[] weight, float[] x)
+        {
+            ArgumentNullException.ThrowIfNull(weight);
+            ArgumentNullException.ThrowIfNull(x);
+            if (x.LongLength < t * k) throw new ArgumentException("x holds fewer than T x K values.", nameof(x));
+            var wc = new sbyte[n * k];
+            var wp = new float[n];
+            var xc = new sbyte[t * k];
+            var xp = new float[t];
+            var sums = new int[t * n];
+            var y = new float[t * n];
+            if (!GgmlNative.CudaInt8Probe(type, k, n, t, weight, x, wc, wp, xc, xp, sums, y))
+                throw new InvalidOperationException("The CUDA int8 probe did not run.");
+            return (wc, wp, xc, xp, sums, y);
+        }
+
+        /// <summary>
+        /// Tests: a LoRA'd projection's product (the graph's H3_FUSED_LORA_KCAT node, native tsg_cuda_lora_gemm_bf16) on host
+        /// data on the current CUDA device, on whichever route the process's products take (<see cref="OverrideForTests"/>):
+        /// weight <paramref name="weight"/> (<paramref name="type"/>, [K, N]), the parts' F16 downs [rank, K] and ups [out, rank]
+        /// updating rows [offset, offset + out), tokens <paramref name="x"/> [T, K]. Returns the F32 product [T, N].
+        /// </summary>
+        public static float[] LoraProduct(int type, long k, long n, long t, byte[] weight, float[] x, System.Half[][] downs, System.Half[][] ups,
+            long[] ranks, long[] outs, long[] offsets)
+        {
+            ArgumentNullException.ThrowIfNull(weight);
+            ArgumentNullException.ThrowIfNull(x);
+            var y = new float[t * n];
+            if (!GgmlNative.CudaLoraGemmProbe(type, k, n, t, weight, x, false, downs, ups, ranks, outs, offsets, y))
+                throw new InvalidOperationException("The CUDA LoRA product probe did not run.");
+            return y;
+        }
+    }
 }

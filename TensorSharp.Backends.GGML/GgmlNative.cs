@@ -2443,6 +2443,68 @@ internal enum GgmlIndexReductionOp
                 return TSGgml_WideInt8Probe(type, k, n, t, pw, w.LongLength, px, pwc, pwp, pxc, pxp, ps, po) != 0;
         }
 
+        // --diffusion-products int8 on ggml_cuda (tsg_cuda_q4k_gemm.cu): test seams.
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_CudaInt8Override(int mode);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CudaInt8Probe(int type, long k, long n, long t, void* w, long wbytes, float* x,
+            sbyte* wcodes, float* wpeak, sbyte* xcodes, float* xpeak, int* sums, float* output);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CudaLoraGemmProbe(int type, long k, long n, long t, void* w, long wbytes, float* x,
+            int swiglu, int nparts, void** downs, void** ups, long* ranks, long* outs, long* offsets, int factorF32, float* output);
+
+        internal static int CudaInt8Override(int mode) => TSGgml_CudaInt8Override(mode);
+
+        internal static unsafe bool CudaInt8Probe(int type, long k, long n, long t, byte[] w, float[] x, sbyte[] wcodes, float[] wpeak,
+            sbyte[] xcodes, float[] xpeak, int[] sums, float[] output)
+        {
+            fixed (byte* pw = w)
+            fixed (float* px = x)
+            fixed (sbyte* pwc = wcodes)
+            fixed (float* pwp = wpeak)
+            fixed (sbyte* pxc = xcodes)
+            fixed (float* pxp = xpeak)
+            fixed (int* ps = sums)
+            fixed (float* po = output)
+                return TSGgml_CudaInt8Probe(type, k, n, t, pw, w.LongLength, px, pwc, pwp, pxc, pxp, ps, po) != 0;
+        }
+
+        internal static unsafe bool CudaLoraGemmProbe(int type, long k, long n, long t, byte[] w, float[] x, bool swiglu,
+            System.Half[][] downs, System.Half[][] ups, long[] ranks, long[] outs, long[] offsets, float[] output)
+        {
+            int parts = downs.Length;
+            var hd = new System.Runtime.InteropServices.GCHandle[2 * parts];
+            try
+            {
+                void** pd = stackalloc void*[3];
+                void** pu = stackalloc void*[3];
+                for (int i = 0; i < parts; i++)
+                {
+                    hd[2 * i] = System.Runtime.InteropServices.GCHandle.Alloc(downs[i], System.Runtime.InteropServices.GCHandleType.Pinned);
+                    hd[2 * i + 1] = System.Runtime.InteropServices.GCHandle.Alloc(ups[i], System.Runtime.InteropServices.GCHandleType.Pinned);
+                    pd[i] = (void*)hd[2 * i].AddrOfPinnedObject();
+                    pu[i] = (void*)hd[2 * i + 1].AddrOfPinnedObject();
+                }
+                fixed (byte* pw = w)
+                fixed (float* px = x)
+                fixed (long* pr = ranks)
+                fixed (long* pt = outs)
+                fixed (long* pf = offsets)
+                fixed (float* po = output)
+                    return TSGgml_CudaLoraGemmProbe(type, k, n, t, pw, w.LongLength, px, swiglu ? 1 : 0, parts, pd, pu, pr, pt, pf, 0, po) != 0;
+            }
+            finally
+            {
+                foreach (var h in hd)
+                    if (h.IsAllocated) h.Free();
+            }
+        }
+
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial void TSGgml_ResetSharedGraphCaches();

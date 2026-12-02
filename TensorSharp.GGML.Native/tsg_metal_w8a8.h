@@ -12,6 +12,10 @@
 // Q8_0 or BF16 weight [K, N] (K % 128 == 0, N % 64 == 0) and F32 activations of at least `min_rows` tokens. Every other
 // product, and every product when the tensor API does not run here, runs as stored; the first of each kind says so once.
 //
+// A LoRA'd product (the graph's H3_FUSED_LORA_KCAT node, ggml_ops_graph_builder.cpp try_lower_lora_linear) keeps its
+// update unmerged in the product's kernel, as CUDA's route does (tsg_cuda_q4k_gemm.cu int8_lora_gemm): the factors and the
+// activations as BF16, the shrink rounded to BF16 from F32 sums, the expand accumulated in F32 onto the scaled int8 product.
+//
 // A weight's int8 rows are made on its first product and kept on the device, keyed by its data address, while the bytes
 // the caller allowed (TSGgml_WideInt8Keep: the diffusion residency plan's share) last; past them a product makes its
 // weight's rows into a scratch each time (the same values). They are dropped when weights get new device copies or are
@@ -43,6 +47,19 @@ bool metal_wide_int8_wants(const ggml_tensor* node, std::int64_t min_rows);
 // Encodes the node's product on the backend's queue (behind what is already submitted) and commits it; with `wait`, waits
 // for it. False (with the last error) when it could not be encoded; nothing is committed then.
 bool metal_wide_int8_run(ggml_backend* backend, ggml_tensor* node, bool wait);
+
+// A LoRA'd product on the route with its update unmerged in the product's kernel (CUDA's int8_lora_gemm, the graph's
+// H3_FUSED_LORA_KCAT node): weight w and activations x as metal_wide_int8_takes, nparts parts, part i's down [K, rank] and up
+// [rank, slot_rows] (ggml shapes; F16 or F32) updating rows [slots[i] * slot_rows, +slot_rows); ranks and slot_rows whole
+// 64-column tiles. The factors and the activations go to BF16 and the shrink s = down act is rounded to BF16 from F32 sums;
+// sum_r s up accumulates in F32 onto the scaled int8 product.
+bool metal_wide_int8_lora_takes(const ggml_tensor* w, const ggml_tensor* x, std::int64_t min_rows,
+                                 const ggml_tensor* const* downs, const ggml_tensor* const* ups, const int* slots, int nparts,
+                                 std::int64_t slot_rows);
+
+// Encodes such a node (src: w, x, then (down, up) per part in slot order; `mask` the slots with a part) as metal_wide_int8_run
+// encodes a product.
+bool metal_wide_int8_lora_run(ggml_backend* backend, ggml_tensor* node, int mask, std::int64_t slot_rows, bool wait);
 
 // Waits for the route's last command buffer; false when one of them failed on the device since the last call.
 bool metal_wide_int8_finish();

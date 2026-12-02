@@ -137,10 +137,21 @@ struct TsgA8Args
     long K;    // values a token
     long ld;   // floats between tokens
     long T;    // tokens
+    long copy; // 1: copy[t, K] receives the values as BF16 (the LoRA shrink's operand, tsg_w8a8_lora)
 };
+
+// v rounded to BF16, nearest even, as CUDA's __float2bfloat16_rn rounds it (a NaN stays a quiet NaN).
+static inline ushort tsg_bf16_bits(float v)
+{
+    uint b = as_type<uint>(v);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) return ushort((b >> 16) | 0x40u);
+    b += 0x7FFFu + ((b >> 16) & 1u);
+    return ushort(b >> 16);
+}
 
 kernel void tsg_a8_rows(device const float* x [[buffer(0)]], device int8_t* codes [[buffer(1)]],
                         device float* peak [[buffer(2)]], constant TsgA8Args& a [[buffer(3)]],
+                        device ushort* copy [[buffer(4)]],
                         uint t [[threadgroup_position_in_grid]], ushort tid [[thread_position_in_threadgroup]],
                         ushort ntg [[threads_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
                         ushort sg [[simdgroup_index_in_threadgroup]])
@@ -172,18 +183,47 @@ kernel void tsg_a8_rows(device const float* x [[buffer(0)]], device int8_t* code
     if (tid == 0) peak[t] = p;
     const float inv = tsg_i8_inv(p);
     device int8_t* out = codes + long(t) * a.K;
+    device ushort* b = copy + long(t) * a.K;
     if (keep)
     {
         _Pragma("clang loop unroll(full)")
         for (int i = 0; i < TSG_A8_KEEP; i++)
         {
             const int e = tid + i * ntg;
-            if (e < a.K) out[e] = tsg_i8_rn(v[i] * inv);
+            if (e < a.K)
+            {
+                out[e] = tsg_i8_rn(v[i] * inv);
+                if (a.copy != 0) b[e] = tsg_bf16_bits(v[i]);
+            }
         }
     }
     else
-        for (int e = tid; e < a.K; e += ntg) out[e] = tsg_i8_rn(row[e] * inv);
+        for (int e = tid; e < a.K; e += ntg)
+        {
+            out[e] = tsg_i8_rn(row[e] * inv);
+            if (a.copy != 0) b[e] = tsg_bf16_bits(row[e]);
+        }
 }
+
+// ---- the LoRA update unmerged beside an int8 product (CUDA's int8_lora_gemm): the factors and the activations as BF16,
+// the shrink s = down act with F32 sums rounded to BF16, and sum_r s[t, r] up[n, r] accumulated in F32 onto the scaled
+// int8 product by the product's own kernel (tsg_w8a8_lora).
+
+// n F16 (f32 == 0) or F32 values to BF16.
+struct TsgCastArgs
+{
+    long n;
+    long f32;
+};
+
+kernel void tsg_bf16_cast(device const uint8_t* src [[buffer(0)]], device ushort* dst [[buffer(1)]],
+                          constant TsgCastArgs& a [[buffer(2)]], uint i [[thread_position_in_grid]])
+{
+    if (long(i) >= a.n) return;
+    const float v = a.f32 != 0 ? ((device const float*) src)[i] : float(((device const half*) src)[i]);
+    dst[i] = tsg_bf16_bits(v);
+}
+
 
 // ---- the product: dst [N, M] (ggml's [ne0 = N, ne1 = M], `ld` floats a token) from the token codes a [M, K] and the
 // weight codes w [N, K]. A threadgroup takes 2 x 2 simdgroups, each a 64 x 32 tile of the output on the tensor API
@@ -200,11 +240,66 @@ struct TsgGemmArgs
 
 constant constexpr int TSG_TM = 64, TSG_TN = 32, TSG_TK = 128, TSG_SGM = 2, TSG_SGN = 2;
 
-template <bool RAW>
-kernel void tsg_w8a8_gemm(device const int8_t* A [[buffer(0)]], device const int8_t* B [[buffer(1)]],
-                          device float* C [[buffer(2)]], device const float* wpeak [[buffer(3)]],
-                          device const float* tpeak [[buffer(4)]], constant TsgGemmArgs& a [[buffer(5)]],
-                          uint g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]])
+// s [M, N] (BF16, `ld` a token) = act [M, K] x down [N, K]^T over BF16 operands with F32 sums: 2 x 2 simdgroups of 64 x 32
+// tiles as the int8 product's, K in steps of 64. N % 64 == 0, K % 64 == 0, M >= 64 (the last row tile moves up).
+struct TsgShrinkArgs
+{
+    int M, N, K;
+    int ld;
+};
+
+constant constexpr int TSG_SK = 64;
+
+kernel void tsg_lora_shrink(device const bfloat* A [[buffer(0)]], device const bfloat* B [[buffer(1)]],
+                            device ushort* C [[buffer(2)]], constant TsgShrinkArgs& a [[buffer(3)]],
+                            uint g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int BM = TSG_TM * TSG_SGM, BN = TSG_TN * TSG_SGN;
+    const int ntiles = a.N / BN;
+    const int tm = int(g) / ntiles, tn = int(g) % ntiles;
+    const int n0 = tn * BN + (sg % TSG_SGN) * TSG_TN;
+    const int row_lo = tm * BM + (sg / TSG_SGN) * TSG_TM, row0 = min(row_lo, a.M - TSG_TM);
+    constexpr auto desc = matmul2d_descriptor(TSG_TM, TSG_TN, TSG_SK, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA((device bfloat*) A, dextents<int32_t, 2>(a.K, a.M));
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB((device bfloat*) B, dextents<int32_t, 2>(a.K, a.N));
+    auto sa = tA.template slice<TSG_SK, TSG_TM>(0, row0);
+    auto sb = tB.template slice<TSG_SK, TSG_TN>(0, n0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(sa), decltype(sb), float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    for (int k0 = 0; k0 < a.K; k0 += TSG_SK)
+    {
+        auto xa = tA.template slice<TSG_SK, TSG_TM>(k0, row0);
+        auto xb = tB.template slice<TSG_SK, TSG_TN>(k0, n0);
+        op.run(xa, xb, acc);
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+    {
+        if (!acc.is_valid_element(i)) continue;
+        auto ids = acc.get_multidimensional_index(i);
+        const int n = n0 + ids[0], m = row0 + ids[1];
+        if (m >= row_lo) C[long(m) * a.ld + n] = tsg_bf16_bits(acc[i]);
+    }
+}
+
+// The LoRA update of tsg_w8a8_lora: up to three parts, part p updating weight rows [row0, row0 + rows) (whole 64-column
+// tiles) from its shrink s_p [M, rank] (BF16, at s + s_off) and its up [rows, rank] (BF16, at u + u_off), rank % 32 == 0.
+struct TsgLoraArgs
+{
+    int nparts;
+    int row0[3], rows[3], rank[3];
+    long s_off[3], u_off[3];
+};
+
+constant constexpr int TSG_LK = 32;
+
+template <bool RAW, bool LORA>
+static inline void tsg_w8a8_gemm_body(device const int8_t* A, device const int8_t* B, device float* C, device const float* wpeak,
+                                      device const float* tpeak, constant TsgGemmArgs& a, device const bfloat* S,
+                                      device const bfloat* U, constant TsgLoraArgs* lp, uint g, ushort sg)
 {
     constexpr int BM = TSG_TM * TSG_SGM, BN = TSG_TN * TSG_SGN;
     const int ntiles = a.N / BN, mtiles = (a.M + BM - 1) / BM;
@@ -241,12 +336,9 @@ kernel void tsg_w8a8_gemm(device const int8_t* A [[buffer(0)]], device const int
         const float sx = tpeak[m] * (1.0f / (127.0f * 127.0f));
         out[i] = float(acc[i]) * (wpeak[n] * sx);
     }
-    if (row0 == row_lo)
-    {
-        tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(a.ld, a.M));
-        auto sc = tC.template slice<TSG_TN, TSG_TM>(n0, row0);
-        out.store(sc);
-    }
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(a.ld, a.M));
+    auto sc = tC.template slice<TSG_TN, TSG_TM>(n0, row0);
+    if (row0 == row_lo) out.store(sc);
     else
     {
         _Pragma("clang loop unroll(full)")
@@ -258,6 +350,65 @@ kernel void tsg_w8a8_gemm(device const int8_t* A [[buffer(0)]], device const int
             if (m >= row_lo) C[long(m) * a.ld + n] = out[i];
         }
     }
+    if (!LORA || RAW) return;
+    constant TsgLoraArgs& l = *lp;
+    // The update of the part whose rows these columns are: read the scaled product back (the destination's layout
+    // depends on the operands' types, so it goes through memory), accumulate sum_r s[t, r] up[n, r] onto it in F32 on
+    // the tensor unit, store it again. Rows of a moved last tile that another tile owns are read (and ignored), never
+    // written.
+    int at = -1;
+    for (int i = 0; i < 3; i++)
+        if (i < l.nparts && n0 >= l.row0[i] && n0 < l.row0[i] + l.rows[i]) at = i;
+    if (at < 0) return;
+    simdgroup_barrier(mem_flags::mem_device);
+    constexpr auto edesc = matmul2d_descriptor(TSG_TM, TSG_TN, TSG_LK, false, true, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<edesc, execution_simdgroup> eop;
+    const int rank = l.rank[at];
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tS((device bfloat*) (S + l.s_off[at]), dextents<int32_t, 2>(rank, a.M));
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tU((device bfloat*) (U + l.u_off[at]), dextents<int32_t, 2>(rank, l.rows[at]));
+    auto ss = tS.template slice<TSG_LK, TSG_TM>(0, row0);
+    auto su = tU.template slice<TSG_LK, TSG_TN>(0, n0 - l.row0[at]);
+    auto y = eop.template get_destination_cooperative_tensor<decltype(ss), decltype(su), float>();
+    y.load(sc);
+    for (int k0 = 0; k0 < rank; k0 += TSG_LK)
+    {
+        auto xs = tS.template slice<TSG_LK, TSG_TM>(k0, row0);
+        auto xu = tU.template slice<TSG_LK, TSG_TN>(k0, n0 - l.row0[at]);
+        eop.run(xs, xu, y);
+    }
+    if (row0 == row_lo) y.store(sc);
+    else
+    {
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < y.get_capacity(); ++i)
+        {
+            if (!y.is_valid_element(i)) continue;
+            auto ids = y.get_multidimensional_index(i);
+            const int n = n0 + ids[0], m = row0 + ids[1];
+            if (m >= row_lo) C[long(m) * a.ld + n] = y[i];
+        }
+    }
+}
+
+template <bool RAW>
+kernel void tsg_w8a8_gemm(device const int8_t* A [[buffer(0)]], device const int8_t* B [[buffer(1)]],
+                          device float* C [[buffer(2)]], device const float* wpeak [[buffer(3)]],
+                          device const float* tpeak [[buffer(4)]], constant TsgGemmArgs& a [[buffer(5)]],
+                          uint g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    tsg_w8a8_gemm_body<RAW, false>(A, B, C, wpeak, tpeak, a, nullptr, nullptr, nullptr, g, sg);
+}
+
+// tsg_w8a8_gemm with a LoRA update unmerged beside the int8 product (CUDA's int8_lora_gemm).
+kernel void tsg_w8a8_lora(device const int8_t* A [[buffer(0)]], device const int8_t* B [[buffer(1)]],
+                          device float* C [[buffer(2)]], device const float* wpeak [[buffer(3)]],
+                          device const float* tpeak [[buffer(4)]], constant TsgGemmArgs& a [[buffer(5)]],
+                          device const bfloat* S [[buffer(6)]], device const bfloat* U [[buffer(7)]],
+                          constant TsgLoraArgs& l [[buffer(8)]],
+                          uint g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    tsg_w8a8_gemm_body<false, true>(A, B, C, wpeak, tpeak, a, S, U, &l, g, sg);
 }
 
 template [[host_name("tsg_w8a8_gemm")]] kernel void tsg_w8a8_gemm<false>(device const int8_t*, device const int8_t*, device float*, device const float*, device const float*, constant TsgGemmArgs&, uint, ushort);
