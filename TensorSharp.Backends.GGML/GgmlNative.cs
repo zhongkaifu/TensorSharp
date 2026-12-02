@@ -2380,6 +2380,54 @@ internal enum GgmlIndexReductionOp
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial void TSGgml_InvalidateHostBuffer(IntPtr ptr);
 
+        // --diffusion-products int8 on ggml_metal (tsg_metal_w8a8.mm).
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial void TSGgml_WideInt8Keep(long bytes);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial void TSGgml_WideInt8Release();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_WideInt8Override(int mode);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_WideInt8Status(long* values, int n);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_WideInt8Probe(int type, long k, long n, long t, void* w, long wbytes, float* x,
+            sbyte* wcodes, float* wpeak, sbyte* xcodes, float* xpeak, int* sums, float* output);
+
+        internal static void WideInt8Keep(long bytes) => TSGgml_WideInt8Keep(bytes);
+        internal static void WideInt8Release() => TSGgml_WideInt8Release();
+        internal static int WideInt8Override(int mode) => TSGgml_WideInt8Override(mode);
+
+        internal static unsafe long[] WideInt8Status()
+        {
+            var values = new long[8];
+            fixed (long* p = values)
+                TSGgml_WideInt8Status(p, values.Length);
+            return values;
+        }
+
+        internal static unsafe bool WideInt8Probe(int type, long k, long n, long t, byte[] w, float[] x, sbyte[] wcodes, float[] wpeak,
+            sbyte[] xcodes, float[] xpeak, int[] sums, float[] output)
+        {
+            fixed (byte* pw = w)
+            fixed (float* px = x)
+            fixed (sbyte* pwc = wcodes)
+            fixed (float* pwp = wpeak)
+            fixed (sbyte* pxc = xcodes)
+            fixed (float* pxp = xpeak)
+            fixed (int* ps = sums)
+            fixed (float* po = output)
+                return TSGgml_WideInt8Probe(type, k, n, t, pw, w.LongLength, px, pwc, pwp, pxc, pxp, ps, po) != 0;
+        }
+
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial void TSGgml_ResetSharedGraphCaches();

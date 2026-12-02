@@ -404,6 +404,19 @@ namespace tsg
         return base != nullptr ? static_cast<char*>(base) + entry.offset : nullptr;
     }
 
+    // --diffusion-products int8 on ggml_metal keeps a weight's int8 rows by the weight's data address (tsg_metal_w8a8.h):
+    // a device copy (or zero-copy wrap) about to be freed drops the rows kept for weights inside it.
+#if defined(TSG_GGML_USE_METAL)
+    void metal_wide_int8_forget_range(const void* base, std::size_t bytes);
+#else
+    inline void metal_wide_int8_forget_range(const void*, std::size_t) {}
+#endif
+    inline void note_device_copy_freeing(ggml_backend_buffer_t buffer)
+    {
+        if (buffer != nullptr)
+            metal_wide_int8_forget_range(ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
+    }
+
     // Free a host-cache entry's buffer, or drop its share of a shared one (the
     // last share frees it). Caller holds host_buffer_cache_mutex.
     inline void release_cached_buffer_locked(CachedHostBuffer& entry)
@@ -416,11 +429,15 @@ namespace tsg
             if (--shared->second <= 0)
             {
                 g_shared_buffer_refs.erase(shared);
+                note_device_copy_freeing(entry.buffer);
                 ggml_backend_buffer_free(entry.buffer);
             }
         }
         else
+        {
+            note_device_copy_freeing(entry.buffer);
             ggml_backend_buffer_free(entry.buffer);
+        }
         entry.buffer = nullptr;
     }
 
@@ -1438,6 +1455,10 @@ namespace tsg
         bool (*wants)(const ggml_tensor* node, void* ctx) = nullptr;
         bool (*run)(ggml_tensor* node, void* ctx) = nullptr;
         void* ctx = nullptr;
+        // run encodes its work on the backend's own queue behind what is already submitted (ggml-metal: the queue and the
+        // buffers' hazard tracking order it): the stretches between offloaded nodes are then submitted without a wait and
+        // nothing waits before run. The caller synchronizes, and waits for run's own work, when the graph is done.
+        bool queued = false;
     };
     // A GGML_OP_FLASH_ATTN_EXT node on cuDNN's fused SDPA (ggml_cuda with cuDNN; see
     // ggml_ops_minimax_h3.cpp): whether cuDNN can take the node (F32 Q, F16 K/V, no

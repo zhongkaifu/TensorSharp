@@ -30,6 +30,9 @@
 #include "ggml_ops_transformer_common.h"
 #include "ggml_ops_precision_policy.h"
 #include "ggml_ops_dit_offload.h"
+#if defined(TSG_GGML_USE_METAL)
+#include "tsg_metal_w8a8.h"
+#endif
 #include "ggml_h3_attention.h"
 #include "ggml_h3_upload.h"
 #include "ggml-alloc.h"
@@ -791,6 +794,26 @@ namespace
     // move exponents) without the two full-tensor passes. Null where the pattern or the route does not apply.
     ggml_tensor* unguarded_wide_product(TsgGraph* g, ggml_tensor* product, float s)
     {
+#if defined(TSG_GGML_USE_METAL)
+        // --diffusion-products int8 on ggml_metal (tsg_metal_w8a8.h): each token is rounded against its own peak, so a
+        // power-of-two guard moves the peak and the result by exact powers of two and the product is the same without it.
+        if (g->wide_token_products && g_backend_type == BACKEND_TYPE_METAL)
+        {
+            if (product == nullptr || product->op != GGML_OP_MUL_MAT || !(s > 0.0f) || !std::isfinite(s)) return nullptr;
+            int exponent = 0;
+            if (std::frexp(s, &exponent) != 0.5f) return nullptr;
+            ggml_tensor* w = product->src[0];
+            ggml_tensor* xs = product->src[1];
+            if (w == nullptr || xs == nullptr || xs->op != GGML_OP_SCALE || xs->src[0] == nullptr) return nullptr;
+            float params[2] = { 0.0f, 0.0f };
+            std::memcpy(params, xs->op_params, sizeof(params));
+            if (params[1] != 0.0f || params[0] * s != 1.0f) return nullptr;
+            ggml_tensor* x = xs->src[0];
+            if (!tsg::metal_wide_int8_enabled(graph_backend(g)) || !tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
+                return nullptr;
+            return ggml_mul_mat(g->ctx, w, x);
+        }
+#endif
 #if defined(TSG_GGML_USE_CUDA)
         if (!g->wide_token_products || g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
         if (product == nullptr || product->op != GGML_OP_MUL_MAT || !(s > 0.0f) || !std::isfinite(s)) return nullptr;
@@ -2150,6 +2173,10 @@ namespace
         if (ns < 4 || (ns - 2) % 2 != 0 || nip < 2) return false;
         ggml_tensor* x = node_at(g, s[0]);
         ggml_tensor* w = node_at(g, s[1]);
+        // With --diffusion-products int8 the base product takes the int8 route and the update stays beside it (unmerged),
+        // as on CUDA's int8 route: a [W | U] weight would be a computed operand the route does not take.
+        if (tsg::metal_wide_int8_enabled(graph_backend(g)) && tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
+            return false;
         const int parts = (ns - 2) / 2;
         const std::int64_t K = w->ne[0], N = w->ne[1], T = x->ne[1];
         const std::int64_t mask = ip[0], slotRows = ip[1] > 0 ? ip[1] : N;
@@ -2705,6 +2732,10 @@ namespace
 #else
         (void) fresh_weights;
 #endif
+#if defined(TSG_GGML_USE_METAL)
+        // The int8 route keeps a weight's rows by its data address too (tsg_metal_w8a8.h).
+        if (fresh_weights && g->wide_token_products && g_backend_type == BACKEND_TYPE_METAL) tsg::metal_wide_int8_forget();
+#endif
         // Kept to the run's end: the candidates the host reads, and the logits a tied or non-finite row is read from.
         for (GreedyHead& h : g->greedy)
         {
@@ -3082,6 +3113,14 @@ TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int 
                 break;
             }
 #endif
+#if defined(TSG_GGML_USE_METAL)
+        for (const Binding& u : uploads)
+            if (u.bytes >= 4096)
+            {
+                tsg::metal_wide_int8_forget();
+                break;
+            }
+#endif
         if (uploaded != nullptr) *uploaded = static_cast<int>(uploads.size());
         clear_last_error();
         return 1;
@@ -3221,7 +3260,11 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
                 return 0;
             }
         }
-        else if ((g->dit_regions > 0 || (g->wide_token_products && g_backend_type == BACKEND_TYPE_CUDA)))
+        else if (g->dit_regions > 0 || (g->wide_token_products && g_backend_type == BACKEND_TYPE_CUDA)
+#if defined(TSG_GGML_USE_METAL)
+                 || (g->wide_token_products && g_backend_type == BACKEND_TYPE_METAL && tsg::metal_wide_int8_enabled(graph_backend(g)))
+#endif
+                )
         {
             // The DiT offload: its fused nodes, cuDNN attention and (wide programs) the cuBLAS/int8 products, between ggml
             // segments; profiled under TS_GGML_NODE_PROFILE as the H3 graphs are. Synchronous.

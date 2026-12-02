@@ -9,19 +9,22 @@ using System;
 namespace TensorSharp.Graph
 {
     /// <summary>The arithmetic of a diffusion model's wide weight products on <c>ggml_cuda</c> (MiniMax-H3-Image, MiniMax-H3
-    /// video and Qwen-Image 2.1, where their projections take cuBLAS).</summary>
+    /// video and Qwen-Image 2.1, where their projections take cuBLAS) and <c>ggml_metal</c> (the same models' DiT products in
+    /// their WideTokenProducts programs, on an M5-class GPU).</summary>
     public enum DiffusionProductsPath
     {
         /// <summary><c>bf16</c>: the products as the backend runs them (BF16 weights and Q4_K projections on cuBLAS BF16, the
         /// VAE's F16 projections on cuBLAS F16, other quantizations on ggml's kernels). The default.</summary>
         Bf16,
 
-        /// <summary><c>int8</c>: the DiT's cuBLAS projections on int8 tensor cores, each weight row and each token rounded to
-        /// 8 bits against its own peak (cuBLASLt, exact int32 sums, F32 result). Faster, and it changes the output.</summary>
+        /// <summary><c>int8</c>: the DiT's wide projections on int8 matrix units, each weight row and each token rounded to
+        /// 8 bits against its own peak, exact int32 sums, F32 result: cuBLASLt's int8 tensor cores on ggml_cuda, the Metal 4
+        /// tensor API on ggml_metal (an M5-class GPU; Q4_K, Q5_K, Q6_K, Q8_0 and BF16 weights). Faster, and it changes the
+        /// output.</summary>
         Int8,
 
         /// <summary><c>int8-all</c>: <see cref="Int8"/> plus the VAE decoders' F16 projections (MiniMax-H3's video VAE and
-        /// MiniMax-H3-Image's), whose int8 rows stay on the device between tiles.</summary>
+        /// MiniMax-H3-Image's), whose int8 rows stay on the device between tiles. On ggml_metal the VAE runs as stored.</summary>
         Int8All,
     }
 
@@ -29,14 +32,19 @@ namespace TensorSharp.Graph
     /// The process-wide diffusion products choice (design D4, docs/design/diffusion-runtime.md):
     /// <c>--diffusion-products &lt;bf16|int8|int8-all&gt;</c> on the CLI and the server, the <c>diffusion-products</c> key of a
     /// <c>--config</c> file. The hosts publish it as <see cref="EnvironmentVariable"/>, which the native CUDA products read
-    /// (tsg_cuda_q4k_gemm.cu); the flag wins over an inherited value. It replaces <c>TS_H3_INT8_MATMUL</c> (<c>1</c> is
-    /// <c>int8</c>, <c>all</c> is <c>int8-all</c>), which is refused by name (RemovedCliFlags). The int8 routes are CUDA's
-    /// only: elsewhere the products run as stored, as the earlier variable's did, and the hosts say so once.
+    /// (tsg_cuda_q4k_gemm.cu, tsg_metal_w8a8.mm); the flag wins over an inherited value. It replaces <c>TS_H3_INT8_MATMUL</c>
+    /// (<c>1</c> is <c>int8</c>, <c>all</c> is <c>int8-all</c>), which is refused by name (RemovedCliFlags). The int8 routes are
+    /// ggml_cuda's and ggml_metal's: elsewhere the products run as stored, as the earlier variable's did, and the hosts say so
+    /// once.
     /// <para>It is a process-scope setting (D04, <see cref="ProcessSettings"/>): the native library reads the variable once,
     /// at its first wide product, and keeps that value for the process. A host that publishes its flag claims it
     /// (<see cref="Claim"/>), and every diffusion load on ggml_cuda claims the value the native library will run
     /// (<see cref="NativeChoice"/>), so a later load that finds another value is told who took the first one instead of
     /// silently running it.</para>
+    /// <para>On ggml_metal (tsg_metal_w8a8.mm) the route runs where the Metal 4 tensor API does (an M5-class GPU); elsewhere
+    /// the native library says once that the products run as stored. Measured on an M5 Pro, MiniMax-H3-Image's wide products
+    /// run at 59-61 TOPS on it, against 20-24 TFLOP/s for ggml-metal's Q4_K, Q6_K and Q8_0 products
+    /// (docs/models/minimax-h3-image.md).</para>
     /// </summary>
     public static class DiffusionProductsConfig
     {
@@ -112,14 +120,26 @@ namespace TensorSharp.Graph
         public static bool TryClaim(DiffusionProductsPath? path, string owner, out ProcessSettingConflictException conflict) =>
             ProcessSettings.TryClaim(ProcessSetting, Name(path ?? Default), owner, out conflict);
 
+        /// <summary>Whether a backend has an int8 route for the DiT's products (ggml_cuda, ggml_metal).</summary>
+        public static bool HasInt8Route(string backend) =>
+            string.Equals(backend, "ggml_cuda", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(backend, "ggml_metal", StringComparison.OrdinalIgnoreCase);
+
         /// <summary>The line a host prints when an int8 route was chosen for a backend that has none (null when it applies):
-        /// the products then run as stored, as they did with <c>TS_H3_INT8_MATMUL</c>.</summary>
+        /// the products then run as stored, as they did with <c>TS_H3_INT8_MATMUL</c>. On ggml_metal, <c>int8-all</c>'s VAE
+        /// part is ggml_cuda's only (the DiT's products take int8 there), and a GPU without the Metal 4 tensor API is reported
+        /// by the native library when the first product would run.</summary>
         public static string IgnoredOn(DiffusionProductsPath? chosen, string backend)
         {
             if (chosen is not ({ } path) || path == DiffusionProductsPath.Bf16) return null;
             if (string.Equals(backend, "ggml_cuda", StringComparison.OrdinalIgnoreCase)) return null;
-            return $"WARNING: {Flag} {Name(path)} takes effect on --backend ggml_cuda only; on {backend} a diffusion model's " +
-                   "products run as stored (bf16).";
+            if (string.Equals(backend, "ggml_metal", StringComparison.OrdinalIgnoreCase))
+                return path == DiffusionProductsPath.Int8All
+                    ? $"WARNING: {Flag} {Name(path)}: on {backend} the DiT's products take int8 and the VAE decoders' " +
+                      "projections run as stored (their int8 route is ggml_cuda's)."
+                    : null;
+            return $"WARNING: {Flag} {Name(path)} takes effect on --backend ggml_cuda and ggml_metal only; on {backend} a " +
+                   "diffusion model's products run as stored (bf16).";
         }
     }
 }

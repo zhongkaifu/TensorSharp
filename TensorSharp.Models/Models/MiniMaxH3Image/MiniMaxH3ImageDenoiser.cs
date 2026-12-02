@@ -393,8 +393,107 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 quantized |= w.Quantized;
                 bf16Route |= w.Format == GgmlQ4K;
             }
-            return WorkingBytesFor(_w.Config, RowsOf(workload), fused: Backend == BackendType.GgmlCuda, quantized, bf16Route,
+            long rows = RowsOf(workload);
+            long working = WorkingBytesFor(_w.Config, rows, fused: Backend == BackendType.GgmlCuda, quantized, bf16Route,
                 edit: workload.References is { Count: > 0 }) + ReuseCacheBytesFor(workload);
+            // --diffusion-products int8 on ggml_metal: the route's scratch and the int8 weight rows it may keep, which the
+            // plan then makes room for (the text encoder goes before the denoise where both would not fit).
+            if (Int8Products) working += Int8ScratchBytes(rows) + Int8KeepBytes(rows, working);
+            return working;
+        }
+
+        // ---- --diffusion-products int8 on ggml_metal (native tsg_metal_w8a8.mm, GgmlWideInt8)
+
+        /// <summary>Q4_K, Q5_K, Q6_K, Q8_0 and BF16 (GGUF type ids), whose wide products the Metal int8 route takes (route_type
+        /// in tsg_metal_w8a8.mm).</summary>
+        private static bool Int8Format(int format) => format is 12 or 13 or 14 or GraphFormat.Q8_0 or GraphFormat.BF16;
+
+        /// <summary>Whether this denoiser's steps take the int8 route: the GGML graph executor on ggml_metal on one device, with
+        /// the route running in the process (<c>--diffusion-products int8</c> and a GPU with the Metal 4 tensor API).</summary>
+        internal bool Int8Products
+        {
+            get
+            {
+                if (Backend != BackendType.GgmlMetal || _tensorAllocator != null || _stages != null || _ranks != null) return false;
+                try { return GgmlWideInt8.Runs; }
+                catch (DllNotFoundException) { return false; }
+                catch (EntryPointNotFoundException) { return false; }
+            }
+        }
+
+        /// <summary>The projections whose products the route takes over the step's tokens: each block's qkv, out, fc1 and fc2
+        /// and the token refiner's.</summary>
+        private IEnumerable<MiniMaxH3ImageWeight> Int8Weights()
+        {
+            foreach (MiniMaxH3ImageBlock[] blocks in new[] { _w.Refiner, _w.Blocks })
+                foreach (MiniMaxH3ImageBlock b in blocks)
+                    foreach (MiniMaxH3ImageLinear l in new[] { b.Qkv, b.Out, b.Fc1, b.Fc2 })
+                        if (l?.Weight is { Vector: false } w && Int8Format(w.Format) && w.Ne0 % 128 == 0 && w.Ne1 % 64 == 0)
+                            yield return w;
+        }
+
+        /// <summary>The int8 rows of every projection the route takes: a byte a weight and a 4-byte peak a row (20.0 GB for
+        /// the release DiT).</summary>
+        internal long Int8CodeBytes()
+        {
+            long bytes = 0;
+            foreach (MiniMaxH3ImageWeight w in Int8Weights()) bytes += w.Ne0 * w.Ne1 + 4 * w.Ne1;
+            return bytes;
+        }
+
+        /// <summary>The route's scratch at <paramref name="rows"/> tokens: their int8 rows at the widest input with a peak each,
+        /// and the largest weight's rows, made for one product where they are not kept.</summary>
+        internal long Int8ScratchBytes(long rows)
+        {
+            long widest = 0, largest = 0;
+            foreach (MiniMaxH3ImageWeight w in Int8Weights())
+            {
+                widest = Math.Max(widest, w.Ne0);
+                largest = Math.Max(largest, w.Ne0 * w.Ne1 + 4 * w.Ne1);
+            }
+            return rows * (widest + 4) + largest;
+        }
+
+        /// <summary>
+        /// The int8 rows the route may keep on the device for a step of <paramref name="rows"/> tokens whose activations take
+        /// <paramref name="working"/>: what the device's working set less the headroom (<see cref="GpuMemoryBudget"/>) leaves
+        /// beside the weights, those activations and the scratch, up to all of them. Past it a product makes its weight's rows
+        /// each time (the same values). The plan counts the kept rows as the denoise's working memory; they go when the
+        /// request's denoise ends (<see cref="FinishRequest"/>) or with the workspace.
+        /// </summary>
+        internal long Int8KeepBytes(long rows, long working)
+        {
+            if (!GgmlBasicOps.TryGetDeviceMemoryInfo(out _, out long total) || total <= 0) return 0;
+            // Less a margin for what the process allocated outside the components (the plan's budget is the free memory
+            // plus what they hold: kept to the working set less the headroom, a pDMD edit of 7,354 rows planned 37.7 GB of
+            // a 37.7 GB budget and was told a phase alone exceeds it).
+            long capacity = total - GpuMemoryBudget.ResolveHeadroomBytes(total) - Math.Max(1L << 30, total / 32);
+            long room = capacity - WeightBytes - working - Int8ScratchBytes(rows);
+            return Math.Clamp(room, 0, Int8CodeBytes());
+        }
+
+        private long _int8Keep = -1;   // the keep budget handed to the native route (-1: none yet)
+
+        /// <summary>Before a step on the route: the kept rows' budget for its <paramref name="rows"/> tokens, beside
+        /// <paramref name="reuseBytes"/> of reused keys and values (as <see cref="WorkingBytes"/> counts them for the plan).</summary>
+        private void PrepareInt8(long rows, bool edit, long reuseBytes)
+        {
+            if (!Int8Products) return;
+            bool quantized = false;
+            foreach (MiniMaxH3ImageWeight w in _w.All) quantized |= w.Quantized;
+            long working = WorkingBytesFor(_w.Config, rows, fused: false, quantized, bf16Route: false, edit) + reuseBytes;
+            long keep = Int8KeepBytes(rows, working);
+            if (keep == _int8Keep) return;
+            GgmlWideInt8.Keep(keep);
+            _int8Keep = keep;
+        }
+
+        /// <summary>The route's kept rows and scratch go with the workspace.</summary>
+        private void ReleaseInt8()
+        {
+            if (_int8Keep < 0) return;
+            GgmlWideInt8.Release();
+            _int8Keep = -1;
         }
 
         /// <summary>GGML_TYPE_Q4_K: the block type the CUDA step's wide products take to cuBLAS BF16 (ggml_ops_dit_offload.cpp,
@@ -508,6 +607,11 @@ namespace TensorSharp.Models.MiniMaxH3Image
             }
             int imageRows = checked((int)(inputs.Latent.LongLength / _w.Config.VideoPatchDim));
             ReferenceKvPolicy reuse = PolicyFor(inputs.ReuseReferenceKv);
+            long reuseBytes = reuse.Enabled && referenceRows > 0 && ReuseRefusal() == null
+                ? 2L * _w.Config.AttentionInnerDim * 2 * _w.Blocks.Length
+                  * (reuse.Rows == ReferenceKvRows.TextAndReferences ? referenceRows + text.Rows : referenceRows)
+                : 0;
+            PrepareInt8(imageRows + referenceRows + text.Rows, edit: referenceRows > 0, reuseBytes);
             float[] velocity = Forward(inputs.Latent, imageRows, text.Hidden, text.Rows, layout, inputs.Recipe.Grid,
                 inputs.Step.HeadStart, inputs.Step.HeadStop, references, referenceRows, lora, reuse.Enabled ? inputs : null, reuse);
             return new StepOutput(velocity);
@@ -1076,13 +1180,15 @@ namespace TensorSharp.Models.MiniMaxH3Image
             {
                 ReleaseReuseCaches();
                 DropPlans();
+                ReleaseInt8();
             }
         }
 
         /// <summary>A request's denoise ended. On a device whose allocator pools freed blocks (direct CUDA,
         /// <see cref="DeviceResidency.PoolsDeviceBlocks"/>) the plans go and the step's intermediates the allocators pooled
         /// return to the driver (<see cref="DeviceResidency.TrimPool"/>), as MiniMax-H3 video's denoiser hands its device over
-        /// to the VAE: their shapes are of no use to the decode. The weights stay. Elsewhere nothing changes.</summary>
+        /// to the VAE: their shapes are of no use to the decode. The weights stay. Elsewhere only the request's reuse caches and
+        /// the Metal int8 route's weight rows go.</summary>
         public void FinishRequest()
         {
             lock (_gate)
@@ -1090,6 +1196,10 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 if (_disposed) return;
                 // The request's reuse caches (approximate key/value reuse) go, with the plan that binds them.
                 ReleaseReuseCaches();
+                // The int8 route's weight rows too: they are the denoise's working memory, and a 48 GB Mac's text encoder and
+                // VAE need the room next (a decode measured 1.69 s with them kept, 1.16 s without; the next request makes
+                // them again in its first step, 0.6 s for the release DiT on an M5 Pro).
+                ReleaseInt8();
                 if (!DeviceResidency.PoolsDeviceBlocks(_tensorAllocator)) return;
                 DropPlans();
                 foreach (IAllocator a in TensorAllocators()) DeviceResidency.TrimPool(a);
@@ -1189,6 +1299,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 if (_disposed) return;
                 ReleaseReuseCaches();
                 DropPlans();
+                ReleaseInt8();
                 foreach (MiniMaxH3ImageWeight w in BoundWeights()) ReleaseEverywhere(w.Data);
                 // The LoRA factors' copies too (a tensor executor's of the factors and rank slices it bound); the set stays
                 // bound and the next step uploads them again.
@@ -1207,6 +1318,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 _disposed = true;
                 ReleaseReuseCaches();
                 DropPlans();
+                ReleaseInt8();
                 ReleaseLoraDevice();
                 _lora = null;
                 // The pinned vectors are this denoiser's own; a borrowed mapping's projections are its owner's to release. The

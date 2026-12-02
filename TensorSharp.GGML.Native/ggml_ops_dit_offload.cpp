@@ -11,6 +11,9 @@
 #include "ggml_ops_dit_offload.h"
 #include "ggml_ops_internal.h"
 #include "ggml_ops_matmul_precision.h"
+#if defined(TSG_GGML_USE_METAL)
+#include "tsg_metal_w8a8.h"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -555,6 +558,8 @@ struct H3Offload
     ggml_backend_t backend = nullptr;
     std::unordered_set<const ggml_tensor*> deferrable;     // h3_deferrable of the graph
     DitWideRoutes routes;              // the program family's wide routes (min_rows 0: MiniMax-H3's)
+    bool metal_int8 = false;           // --diffusion-products int8 on ggml_metal (tsg_metal_w8a8.h)
+    bool metal_wait = false;           // each of those products waited for (the node profile times them)
 };
 
 // ---------------------------------------------------------------------------
@@ -643,6 +648,9 @@ bool h3_f32_product_run(ggml_tensor* node, ggml_backend_t backend)
 bool h3_offload_wants(const ggml_tensor* node, void* ctx)
 {
     const auto* o = static_cast<const H3Offload*>(ctx);
+#if defined(TSG_GGML_USE_METAL)
+    if (o->metal_int8 && tsg::metal_wide_int8_wants(node, o->routes.min_rows)) return true;
+#endif
 #if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)
     if (o->attention && sdpa_wants(node, o->routes.strided_attention)) return true;
 #endif
@@ -658,6 +666,12 @@ bool h3_offload_wants(const ggml_tensor* node, void* ctx)
 
 bool h3_offload_run(ggml_tensor* node, void* ctx)
 {
+#if defined(TSG_GGML_USE_METAL)
+    {
+        const auto* o = static_cast<const H3Offload*>(ctx);
+        if (o->metal_int8 && node->op == GGML_OP_MUL_MAT) return tsg::metal_wide_int8_run(o->backend, node, o->metal_wait);
+    }
+#endif
 #if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)
     if (node->op == GGML_OP_FLASH_ATTN_EXT) return h3_sdpa_run_node(node);
 #endif
@@ -709,14 +723,35 @@ ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, cons
     }();
     if (which.fused && defer) which.deferrable = h3_deferrable(graph);
 #endif
+#if defined(TSG_GGML_USE_METAL)
+    // --diffusion-products int8 on ggml_metal: the wide products on the int8 tensor-API GEMM, queued on ggml-metal's own
+    // queue between the graph's stretches (no host wait between them).
+    which.metal_int8 = wide_token_products && tsg::metal_wide_int8_enabled(backend);
+    which.backend = backend;
+    which.metal_wait = graph_node_profile_enabled();
+#endif
     ggml_status status;
-    if (which.attention || which.matmul || which.fused || which.f32)
+    if (which.attention || which.matmul || which.fused || which.f32 || which.metal_int8)
     {
         NodeOffload offload;
         offload.wants = h3_offload_wants;
         offload.run = h3_offload_run;
         offload.ctx = &which;
+        offload.queued = which.metal_int8;
         status = graph_compute_offload(backend, graph, tag, offload);
+#if defined(TSG_GGML_USE_METAL)
+        if (which.metal_int8)
+        {
+            // The last product may still run (the stretch after it is queued behind it): wait for it, and fail a run one of
+            // whose products failed on the device.
+            if (!tsg::metal_wide_int8_finish() && status == GGML_STATUS_SUCCESS)
+            {
+                std::fprintf(stderr, "[diffusion-products] %s: an int8 product failed on the device\n", tag != nullptr ? tag : "");
+                g_backend_compute_failed.store(true, std::memory_order_release);
+                status = GGML_STATUS_FAILED;
+            }
+        }
+#endif
 #if defined(TSG_GGML_USE_CUDA)
         // Every product left as int32 has a reader that takes it; one still pending
         // means some node read sums as F32.

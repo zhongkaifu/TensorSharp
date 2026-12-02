@@ -15,6 +15,9 @@
 #include "bonsai_quant.h"
 #include "ggml_ops_graph_optimize.h"
 #include "ggml_ops_cuda_launch_policy.h"
+#if defined(TSG_GGML_USE_METAL)
+#include "tsg_metal_w8a8.h"
+#endif
 
 #if defined(TSG_GGML_USE_METAL)
 #include "ggml-backend-impl.h"
@@ -1312,6 +1315,7 @@ namespace tsg
             auto it = g_preloaded_buffer_cache.find(data);
             if (it != g_preloaded_buffer_cache.end())
             {
+                tsg::note_device_copy_freeing(it->second.buffer);
                 ggml_backend_buffer_free(it->second.buffer);
                 g_preloaded_buffer_cache.erase(it);
                 note_cached_buffer_released(data);
@@ -1452,6 +1456,7 @@ namespace tsg
                         it->second.bytes, it->second.buffer_size, bytes, required_size);
                     std::fflush(stderr);
                 }
+                tsg::note_device_copy_freeing(it->second.buffer);
                 ggml_backend_buffer_free(it->second.buffer);
                 g_preloaded_buffer_cache.erase(it);
                 note_cached_buffer_released(data);
@@ -3010,6 +3015,17 @@ namespace tsg
         ggml_status compute_split(ggml_backend_t backend, ggml_cgraph* graph, const NodeOffload& off)
         {
             const int n = ggml_graph_n_nodes(graph);
+            // A queued offload (NodeOffload::queued): every stretch is submitted without a wait and the node's own work is
+            // queued behind it; the caller synchronizes at the end.
+            auto stretch = [&](int a, int b) {
+                ggml_cgraph view = ggml_graph_view(graph, a, b);
+                if (!off.queued) return tsg::compute_graph(backend, &view);
+                const std::uint64_t before = g_ggml_error_count.load(std::memory_order_acquire);
+                const ggml_status st = ggml_backend_graph_compute_async(backend, &view);
+                if (g_ggml_error_count.load(std::memory_order_acquire) != before)
+                    g_backend_compute_failed.store(true, std::memory_order_release);
+                return st;
+            };
             int from = 0;
             for (int i = 0; i < n; i++)
             {
@@ -3017,26 +3033,23 @@ namespace tsg
                 if (!off.wants(node, off.ctx)) continue;
                 if (i > from)
                 {
-                    ggml_cgraph view = ggml_graph_view(graph, from, i);
-                    const ggml_status st = tsg::compute_graph(backend, &view);
+                    const ggml_status st = stretch(from, i);
                     if (st != GGML_STATUS_SUCCESS) return st;
                 }
-                tsg::sync_backend(backend);
+                if (!off.queued) tsg::sync_backend(backend);
                 if (!off.run(node, off.ctx))
                 {
                     // A declined node ggml has no kernel for (the caller's own fused
                     // GGML_OP_CUSTOM nodes) fails the graph rather than reaching ggml.
                     if (node->op == GGML_OP_CUSTOM) return GGML_STATUS_FAILED;
-                    ggml_cgraph one = ggml_graph_view(graph, i, i + 1);
-                    const ggml_status st = tsg::compute_graph(backend, &one);
+                    const ggml_status st = stretch(i, i + 1);
                     if (st != GGML_STATUS_SUCCESS) return st;
                 }
                 from = i + 1;
             }
             if (from < n)
             {
-                ggml_cgraph view = ggml_graph_view(graph, from, n);
-                const ggml_status st = tsg::compute_graph(backend, &view);
+                const ggml_status st = stretch(from, n);
                 if (st != GGML_STATUS_SUCCESS) return st;
             }
             return GGML_STATUS_SUCCESS;
@@ -3452,7 +3465,10 @@ TSG_EXPORT void TSGgml_ClearHostBufferCache()
         {
             std::lock_guard<std::mutex> lock(g_preloaded_buffer_cache_mutex);
             for (auto& [ptr, cached] : g_preloaded_buffer_cache)
+            {
+                tsg::note_device_copy_freeing(cached.buffer);
                 ggml_backend_buffer_free(cached.buffer);
+            }
             g_preloaded_buffer_cache.clear();
         }
 
@@ -3511,7 +3527,10 @@ TSG_EXPORT void TSGgml_Shutdown()
         {
             std::lock_guard<std::mutex> lock(g_preloaded_buffer_cache_mutex);
             for (auto& [ptr, cached] : g_preloaded_buffer_cache)
+            {
+                tsg::note_device_copy_freeing(cached.buffer);
                 ggml_backend_buffer_free(cached.buffer);
+            }
             g_preloaded_buffer_cache.clear();
         }
 
@@ -3551,6 +3570,8 @@ TSG_EXPORT void TSGgml_Shutdown()
     // Its release function waits for its mutex-protected synchronous invocation
     // before dropping them, independently of ggml's backend buffers.
     tsg_mps_conv2d_release();
+    // The int8 products' kept weight rows and scratch (--diffusion-products int8, tsg_metal_w8a8.h).
+    tsg::metal_wide_int8_release();
 #endif
 #if defined(TSG_HAVE_CUDNN)
     // cuDNN owns a device handle and scratch independently of ggml. Release
@@ -3695,6 +3716,8 @@ TSG_EXPORT void TSGgml_ReleaseReuseComputeBuffers()
     // Explicit phase/model scratch release also returns the vendor convolution
     // staging allocations; preserve reuse within a VAE encode/decode phase.
     tsg_mps_conv2d_release();
+    // The int8 products' kept weight rows and scratch (--diffusion-products int8, tsg_metal_w8a8.h).
+    tsg::metal_wide_int8_release();
 #endif
 }
 
@@ -4880,6 +4903,7 @@ TSG_EXPORT int TSGgml_PreloadQuantizedWeight(
                     clear_last_error();
                     return 1;
                 }
+                tsg::note_device_copy_freeing(it->second.buffer);
                 ggml_backend_buffer_free(it->second.buffer);
                 g_preloaded_buffer_cache.erase(it);
                 tsg::note_cached_buffer_released(cache_key);

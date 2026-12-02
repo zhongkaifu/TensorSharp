@@ -424,6 +424,17 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
     list(APPEND TSG_GGMLOPS_SOURCES tsm/tsm_moe.mm "${TSM_SOURCE_INC}" "${TSM_MPP_INC}" "${TSM_MOEMM_INC}")
     set_source_files_properties(tsm/tsm_moe.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
         OBJECT_DEPENDS "${TSM_SOURCE_INC};${TSM_MPP_INC};${TSM_MOEMM_INC}")
+    # --diffusion-products int8 on the tensor API (tsg_metal_w8a8.mm): a library of its own with ggml-common.h's blocks,
+    # compiled on first use where the tensor API runs.
+    set(TSG_W8A8_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_w8a8.metal")
+    set(TSG_W8A8_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_w8a8_source.inc")
+    add_custom_command(OUTPUT "${TSG_W8A8_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_W8A8_INC} -DVAR=kTsgW8a8Source -DMPP=1 -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_W8A8_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_W8A8_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal int8 product kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w8a8.mm "${TSG_W8A8_INC}")
+    set_source_files_properties(tsg_metal_w8a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W8A8_INC}")
 endif()
 if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_mask.cu)
