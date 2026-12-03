@@ -250,9 +250,18 @@ namespace TensorSharp.Models
         private protected int KvHeadsOf(int layer) => (uint)layer < (uint)_layerKvHeads.Length ? _layerKvHeads[layer] : Config.NumKVHeads;
 
         /// <summary>The KV heads of <paramref name="layer"/> one rank holds: the model's over the shard degree (all of them on
-        /// one device).</summary>
+        /// one device, and on every rank where the family replicates them, <see cref="ReplicatesKvHeads"/>).</summary>
         private protected int LocalKvHeadsOf(int layer)
-            => _shardDegree <= 1 ? KvHeadsOf(layer) : KvHeadsOf(layer) / _shardDegree;
+            => _shardDegree <= 1 || ReplicatesKvHeads ? KvHeadsOf(layer) : KvHeadsOf(layer) / _shardDegree;
+
+        /// <summary>
+        /// Whether every tensor-parallel rank keeps all of a layer's KV heads instead of its share of them (DeepSeek V4's one
+        /// 512-wide K=V latent head, which no degree divides): each rank projects the keys whole from a replicated weight, writes
+        /// its own copy of the cache and attends its query heads over it, so every rank's keys are the one-device keys. The
+        /// tensor-parallel degree then need not divide the KV heads. Graph families (the family's projections read the key
+        /// weights, which the shard specs leave whole). Default: no.
+        /// </summary>
+        protected virtual bool ReplicatesKvHeads => false;
 
         /// <summary>The layer whose cache <paramref name="layer"/> attends (<see cref="KvSourceLayer"/>).</summary>
         private protected int KvSourceOf(int layer) => (uint)layer < (uint)_kvSource.Length ? _kvSource[layer] : layer;

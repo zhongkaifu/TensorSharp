@@ -32,7 +32,7 @@ namespace TensorSharp.Models
             _shardRankOffset = distributedTp ? TpRankOffset : 0;
             ValidateShardable(shardDegree);
             _localHeads = Config.NumHeads / shardDegree;
-            _localKvHeads = Config.NumKVHeads / shardDegree;
+            _localKvHeads = ReplicatesKvHeads ? Config.NumKVHeads : Config.NumKVHeads / shardDegree;
 
             if (LayerSplitGroup != null && tp > 1)
             {
@@ -188,10 +188,14 @@ namespace TensorSharp.Models
             if (degree <= 1) return;
             var problems = new List<string>();
             if (Config.NumHeads % degree != 0) problems.Add($"{Config.NumHeads} attention heads");
-            if (Config.NumKVHeads % degree != 0) problems.Add($"{Config.NumKVHeads} KV heads");
-            // Layers of their own KV head count (Gemma 4's global layers) split them too.
-            foreach (int kv in _layerKvHeads.Distinct())
-                if (kv != Config.NumKVHeads && kv % degree != 0) problems.Add($"{kv} KV heads of some layers");
+            // A family that keeps every KV head on every rank (ReplicatesKvHeads) splits none of them.
+            if (!ReplicatesKvHeads)
+            {
+                if (Config.NumKVHeads % degree != 0) problems.Add($"{Config.NumKVHeads} KV heads");
+                // Layers of their own KV head count (Gemma 4's global layers) split them too.
+                foreach (int kv in _layerKvHeads.Distinct())
+                    if (kv != Config.NumKVHeads && kv % degree != 0) problems.Add($"{kv} KV heads of some layers");
+            }
             if (Config.IntermediateSize > 0 && Config.IntermediateSize % degree != 0) problems.Add($"FFN width {Config.IntermediateSize}");
             problems.AddRange(ShardingProblems(degree));
             if (problems.Count > 0)
@@ -365,7 +369,9 @@ namespace TensorSharp.Models
                         Matrix(perHead, WeightRole.AttentionPerHead, l, WeightShardAxis.OutputRows, pattern: true);
                     // Per-head attention sinks: a rank's own heads, as its queries.
                     if (AttentionSinksWeight(l) is { } sinks) Vector(sinks, WeightRole.AttentionSinks, l, Config.NumHeads);
-                    Matrix(p + "attn_output.weight", WeightRole.AttentionOutput, l, WeightShardAxis.InputColumns);
+                    // The output projection the family names (DeepSeek's attn_output_b after its grouped low-rank part), row
+                    // parallel over what the rank's heads made.
+                    Matrix(AttentionOutputWeight(l), WeightRole.AttentionOutput, l, WeightShardAxis.InputColumns);
                 }
                 if (!HasFeedForward(l)) continue;   // a mixer layer (LayerHasFeedForward)
                 if (_gateUpFused[l])

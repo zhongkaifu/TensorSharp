@@ -134,6 +134,10 @@ namespace TensorSharp.Models
         /// managed and GGML CPU products already keep F32).</summary>
         private bool ExactFloatProductsHere => _backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan;
 
+        /// <summary>Whether tensor-parallel ranks read <paramref name="weight"/> as shards of their own (otherwise every rank
+        /// reads it whole).</summary>
+        private bool ShardedOnRanks(string weight) => _tpQuantWeights.ContainsKey(weight) || _tpWeights.ContainsKey(weight);
+
         /// <summary>
         /// Whether a step that reads only each sequence's last row (its logits or its final hidden row) runs the last layer's
         /// feed-forward on those rows alone, as llama.cpp's graphs do: the stream leaving the last layer's mixer is cut to the
@@ -3453,7 +3457,7 @@ namespace TensorSharp.Models
 
         /// <summary>The query heads <paramref name="step"/> traces: one rank's share on a rank's step, every head on a step of no
         /// rank (one device, a whole-layer stage, or the unsharded draft layer under tensor parallelism).</summary>
-        private int StepHeads(GraphStep step) => step.Rank < 0 ? Config.NumHeads : _localHeads;
+        private protected int StepHeads(GraphStep step) => step.Rank < 0 ? Config.NumHeads : _localHeads;
 
         /// <summary>The KV heads of <paramref name="layer"/> <paramref name="step"/> attends (see <see cref="StepHeads"/>).</summary>
         private int StepKvHeads(GraphStep step, int layer) => step.Rank < 0 ? KvHeadsOf(layer) : LocalKvHeadsOf(layer);
@@ -5396,7 +5400,9 @@ namespace TensorSharp.Models
                 // A family's float weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each column as its
                 // own product (one batched mat-vec over F32 activations), where a product of several columns would run at reduced
                 // precision (ggml-cuda's TF32 / BF16 / F16 tiles, ggml-metal's and ggml-vulkan's matrix kernels over F16 tiles).
-                if (Rank < 0 && columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
+                // A rank reads such a weight whole where it is replicated (a tensor-parallel family's mixes and router): its rows
+                // are taken as one device takes them.
+                if ((Rank < 0 || !_m.ShardedOnRanks(weight)) && columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
                     && _m.TryFloatMatrix(weight, out long inputs, out long outputs))
                     y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), inputs, 1, columns)), outputs, columns);
                 else
