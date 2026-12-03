@@ -901,6 +901,11 @@ namespace TensorSharp.Models
                     mappedHostViews++;
             }
 
+            // The weights the model files hold as they are go to their devices straight from the files, all together, after
+            // the others (CudaQuantizedOps.PreloadQuantizedWeightsFromFiles: contiguous per-thread file ranges, the mapping
+            // never touched); their host views are released after that.
+            var fileWeights = new List<CudaFileWeight>();
+            var fileNames = new List<string>();
             foreach (var kv in _quantWeights)
             {
                 var qw = kv.Value;
@@ -914,6 +919,13 @@ namespace TensorSharp.Models
                 IntPtr cacheKey = qw.EnsureDeviceCacheKey();
                 // Under layer split the weight belongs to its layer's GPU.
                 var owner = AllocatorForWeight(kv.Key) as CudaAllocator ?? cudaAllocator;
+                if (qw.IsFileBacked && _gguf != null && CudaQuantizedOps.TakesFileUpload(qw.GgmlType, qw.Ne0)
+                    && _gguf.TryResolveMapped(qw.Data, qw.RawBytes, out GgufFile file, out long offset))
+                {
+                    fileWeights.Add(new CudaFileWeight(owner, cacheKey, qw.GgmlType, qw.Ne0, qw.Ne1, qw.RawBytes, file.FilePaths[0], offset));
+                    fileNames.Add(kv.Key);
+                    continue;
+                }
                 CudaQuantizedOps.PreloadQuantizedWeight(
                     owner,
                     cacheKey,
@@ -931,6 +943,26 @@ namespace TensorSharp.Models
                     qw.ReleaseHostData();
                     if (wasMappedView)
                         mappedHostViews--;
+                }
+            }
+            if (fileWeights.Count > 0)
+            {
+                long fileBytes = 0;
+                foreach (CudaFileWeight w in fileWeights) fileBytes += w.RawBytes;
+                CudaQuantizedOps.PreloadQuantizedWeightsFromFiles(fileWeights, WeightFileReaderCount,
+                    MappedTableWarm.DropsUploadedPageCache(fileBytes, HostMappedWeightBytes()), Config?.Architecture ?? "cuda");
+                foreach (string name in fileNames)
+                {
+                    var qw = _quantWeights[name];
+                    preloadedBytes += qw.RawBytes;
+                    preloadedCount++;
+                    bool wasMappedView = qw.HasExternalHostView;
+                    if (kernelsAvailable && !ShouldRetainCudaHostQuantWeight(name))
+                    {
+                        qw.ReleaseHostData();
+                        if (wasMappedView)
+                            mappedHostViews--;
+                    }
                 }
             }
 
