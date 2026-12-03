@@ -1,0 +1,310 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using TensorSharp;
+using TensorSharp.Models;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// DeepSeek V4.1 on the shared decoder runtime (<see cref="DeepSeek41RuntimeModel"/>, stage S3 of docs/design/deepseek-unified.md)
+/// held to the legacy model's outputs frozen per lane in stage S0 (<see cref="DeepSeekGoldens"/>), each lane against its own frozen
+/// legacy with the gates and allowances of <see cref="DeepSeek4RuntimeGoldensTests"/> (design section 6.1). YOCO bounded replay is
+/// compared like with like: the runtime with YOCO off (the model seam's keep 0) against the legacy's exact cases, and with the
+/// legacy's default (keep 140) against its <c>@yoco</c> cases (GGML lanes; the legacy's managed executor and direct CUDA engine
+/// have no YOCO). The runtime's own chunking spread is printed; a rewind within the compressors' reach equals a fresh prefill; a
+/// rewind into positions YOCO skipped is refused; the host-gathered Engram rows equal the device-gathered ones bit for bit.
+/// </summary>
+public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-dsv41-runtime-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    /// <summary>The V4.1 cases a backend's frozen lane holds (DSpark's are stage S6's): the exact ones, and on a GGML lane
+    /// their YOCO variants.</summary>
+    private static TheoryData<string, bool> CasesOn(BackendType backend)
+    {
+        var data = new TheoryData<string, bool>();
+        string lane = DeepSeek4RuntimeGoldensTests.FrozenLaneOf(backend);
+        foreach (var c in DeepSeekGoldens.Cases.Where(c => DeepSeekGoldens.IsV41(c.Fixture) && !c.Drafter))
+        {
+            if (DeepSeekGoldens.Find(c.Name, lane) != null) data.Add(c.Name, false);
+            if (backend != BackendType.Mlx && DeepSeekGoldens.Find(c.Name + DeepSeekGoldens.YocoSuffix, lane) != null) data.Add(c.Name, true);
+        }
+        return data;
+    }
+
+    public static TheoryData<string, bool> CpuCases() => CasesOn(BackendType.Cpu);
+    public static TheoryData<string, bool> GgmlCpuCases() => CasesOn(BackendType.GgmlCpu);
+    public static TheoryData<string, bool> GgmlMetalCases() => CasesOn(BackendType.GgmlMetal);
+    public static TheoryData<string, bool> MlxCases() => CasesOn(BackendType.Mlx);
+    public static TheoryData<string, bool> GgmlCudaCases() => CasesOn(BackendType.GgmlCuda);
+    public static TheoryData<string, bool> GgmlVulkanCases() => CasesOn(BackendType.GgmlVulkan);
+    public static TheoryData<string, bool> CudaCases() => CasesOn(BackendType.Cuda);
+
+    /// <summary>Runs <paramref name="script"/> on the runtime family over <paramref name="fixture"/>'s checkpoint, YOCO at the
+    /// legacy's default (<paramref name="yoco"/>) or off; the Engram tables where the family places them unless
+    /// <paramref name="engramOnHost"/> says.</summary>
+    internal static (string FixtureSha, DeepSeekGoldens.Result Result) RunRuntime(string fixture, BackendType backend, string dir,
+        Func<ModelBase, DeepSeekGoldens.Result> script, bool yoco, bool? engramOnHost = null, Action<DeepSeek41RuntimeModel> inspect = null,
+        int layerSplit = 1)
+    {
+        Directory.CreateDirectory(dir);
+        string path = DeepSeekGoldens.WriteFixture(fixture, dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
+        DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
+        DeepSeek41RuntimeModel.EngramOnHostForTests.Value = engramOnHost;
+        try
+        {
+            using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: layerSplit);
+            if (layerSplit > 1) Assert.Equal(layerSplit, ((StandardDecoderModel)model).Mesh.Stages);
+            var family = Assert.IsType<DeepSeek41RuntimeModel>(model);
+            var result = script(model);
+            inspect?.Invoke(family);
+            return (MuseGlimmerGoldens.FileSha(path), result);
+        }
+        finally
+        {
+            DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
+            DeepSeek41RuntimeModel.EngramOnHostForTests.Value = null;
+        }
+    }
+
+    private void Verify(BackendType backend, string caseName, bool yoco)
+        => DeepSeek4RuntimeGoldensTests.VerifyCase(output, backend, caseName, yoco ? caseName + DeepSeekGoldens.YocoSuffix : caseName,
+            (fixture, b, script) => RunRuntime(fixture, b, _dir, script, yoco));
+
+    // ---------------------------------------------------------------- the lanes
+
+    [Theory]
+    [MemberData(nameof(CpuCases))]
+    public void RuntimeOnTheManagedBackendMatchesFrozenLegacy(string caseName, bool yoco) => Verify(BackendType.Cpu, caseName, yoco);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [MemberData(nameof(GgmlCpuCases))]
+    public void RuntimeOnGgmlCpuMatchesFrozenLegacy(string caseName, bool yoco) => Verify(BackendType.GgmlCpu, caseName, yoco);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [MemberData(nameof(GgmlMetalCases))]
+    public void RuntimeOnGgmlMetalMatchesFrozenLegacy(string caseName, bool yoco) => Verify(BackendType.GgmlMetal, caseName, yoco);
+
+    /// <summary>MLX is a new lane (legacy had none): held to the managed lane's frozen outputs with the recorded cross-backend
+    /// expectation (exact cases only: the managed lane has no YOCO).</summary>
+    [MlxTheory]
+    [MemberData(nameof(MlxCases))]
+    public void RuntimeOnMlxMatchesFrozenLegacyWithinTheCrossBackendSpread(string caseName, bool yoco) => Verify(BackendType.Mlx, caseName, yoco);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(GgmlCudaCases))]
+    public void RuntimeOnGgmlCudaMatchesFrozenLegacy(string caseName, bool yoco) => Verify(BackendType.GgmlCuda, caseName, yoco);
+
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [MemberData(nameof(GgmlVulkanCases))]
+    public void RuntimeOnGgmlVulkanMatchesFrozenLegacy(string caseName, bool yoco) => Verify(BackendType.GgmlVulkan, caseName, yoco);
+
+    /// <summary>The direct CUDA lane (the CUDA graph executor here; the legacy's Dsv4CudaEngine there): Q8_0 cases, no YOCO.</summary>
+    [CudaTheory]
+    [MemberData(nameof(CudaCases))]
+    public void RuntimeOnCudaMatchesFrozenLegacy(string caseName, bool yoco) => Verify(BackendType.Cuda, caseName, yoco);
+
+    // ---------------------------------------------------------------- the runtime's own spreads
+
+    /// <summary>The runtime's own chunking spread (the long prompt in one call against uneven and aligned calls), exact and
+    /// under YOCO, on each lane (printed; the gates may tighten from it).</summary>
+    [Theory]
+    [InlineData("v41-f32")]
+    [InlineData("v41")]
+    public void RuntimeChunkingSpreadOnTheManagedBackend(string fixture) => ReportChunkingSpread(BackendType.Cpu, fixture);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("v41-f32")]
+    [InlineData("v41")]
+    public void RuntimeChunkingSpreadOnGgmlCpu(string fixture) => ReportChunkingSpread(BackendType.GgmlCpu, fixture);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("v41-f32")]
+    [InlineData("v41")]
+    public void RuntimeChunkingSpreadOnGgmlMetal(string fixture) => ReportChunkingSpread(BackendType.GgmlMetal, fixture);
+
+    [MlxTheory]
+    [InlineData("v41-f32")]
+    [InlineData("v41")]
+    public void RuntimeChunkingSpreadOnMlx(string fixture) => ReportChunkingSpread(BackendType.Mlx, fixture);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("v41-f32")]
+    [InlineData("v41")]
+    public void RuntimeChunkingSpreadOnGgmlCuda(string fixture) => ReportChunkingSpread(BackendType.GgmlCuda, fixture);
+
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [InlineData("v41-f32")]
+    [InlineData("v41")]
+    public void RuntimeChunkingSpreadOnGgmlVulkan(string fixture) => ReportChunkingSpread(BackendType.GgmlVulkan, fixture);
+
+    [CudaTheory]
+    [InlineData("v41")]
+    public void RuntimeChunkingSpreadOnCuda(string fixture) => ReportChunkingSpread(BackendType.Cuda, fixture);
+
+    private void ReportChunkingSpread(BackendType backend, string fixture)
+    {
+        foreach (bool yoco in new[] { false, true })
+        {
+            var whole = RunRuntime(fixture, backend, _dir, DeepSeek4RuntimeGoldensTests.Spec($"{fixture}/sparse").Script, yoco).Result;
+            foreach (string variant in new[] { "steps-uneven", "steps-aligned" })
+            {
+                var split = RunRuntime(fixture, backend, _dir, DeepSeek4RuntimeGoldensTests.Spec($"{fixture}/{variant}").Script, yoco).Result;
+                int skipOutputs = split.Outputs.Count - whole.Outputs.Count;
+                double l2 = 0, max = 0;
+                int bitEqual = 0;
+                for (int i = 0; i < whole.Outputs.Count; i++)
+                {
+                    var (a, b) = MuseGlimmerGoldens.Distance(whole.Outputs[i], split.Outputs[skipOutputs + i]);
+                    l2 = Math.Max(l2, a);
+                    max = Math.Max(max, b);
+                    if (MuseGlimmerGoldens.Sha(whole.Outputs[i]) == MuseGlimmerGoldens.Sha(split.Outputs[skipOutputs + i])) bitEqual++;
+                }
+                string lane = DeepSeekGoldens.LaneKey(backend);
+                double legacy = backend == BackendType.Mlx || yoco ? double.NaN : DeepSeek4RuntimeGoldensTests.LegacyChunkingSpread(lane, fixture);
+                output.WriteLine($"runtime chunking spread {fixture} {variant} vs sparse on {lane}{(yoco ? " (YOCO default)" : " (exact)")}: " +
+                    $"worst relL2 {l2:E3}, largest difference {max:E3}, {bitEqual}/{whole.Outputs.Count} bit-equal; legacy's uneven {legacy:E3}");
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- layer split
+
+    /// <summary>
+    /// Whole-layer stages (--layer-split) on the managed CPU answer as one device, bit for bit: the delayed gates and a
+    /// boundary-crossing index group's queries ride the stage carry, the KV sources' new rows reach the later stages' mirrors of
+    /// their caches, and a YOCO replay cuts the rows inside the replay layer's stage and the later stages run the kept rows. Five
+    /// stages put every layer on its own (each boundary crossed); two let the planner choose (layers 0-1 | 2-4: the ratio-2
+    /// group's selection and its source's rows cross, the long prompt selects).
+    /// </summary>
+    [Theory]
+    [InlineData("v41-f32/sparse", 2, false)]
+    [InlineData("v41/sparse", 2, true)]
+    [InlineData("v41/steps-uneven", 2, true)]
+    [InlineData("v41-f32/decode", 5, false)]
+    [InlineData("v41/decode", 5, true)]
+    [InlineData("v41/rewind", 5, true)]
+    [InlineData("v41/greedy", 5, true)]
+    public void StagesMatchOneDeviceOnTheManagedBackend(string caseName, int stages, bool yoco)
+    {
+        var spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
+        var one = RunRuntime(spec.Fixture, BackendType.Cpu, _dir, spec.Script, yoco).Result;
+        string layout = "";
+        var staged = RunRuntime(spec.Fixture, BackendType.Cpu, _dir, spec.Script, yoco, layerSplit: stages,
+            inspect: m => layout = string.Join(",", Enumerable.Range(0, m.Config.NumLayers).Select(l => m.Mesh.StageOf(l)))).Result;
+        output.WriteLine($"stage of each layer: {layout}");
+        for (int i = 0; i < one.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(one.Outputs[i]) == MuseGlimmerGoldens.Sha(staged.Outputs[i]),
+                $"{caseName} on {stages} stages (YOCO {yoco}) output {i}: {MuseGlimmerGoldens.Distance(one.Outputs[i], staged.Outputs[i]).RelL2:E3} from one device");
+        output.WriteLine($"{caseName}{(yoco ? "@yoco" : "")}: {stages} stages, {one.Outputs.Count} outputs bit-equal to one device");
+    }
+
+    /// <summary>The candidate filter's mask does not cross a stage boundary yet: a step whose later index layer, on another stage
+    /// than the candidate source, needs it is refused (never run without the filter).</summary>
+    [Fact]
+    public void TheCandidateFilterAcrossStagesIsRefused()
+    {
+        var spec = DeepSeek4RuntimeGoldensTests.Spec("v41/sparse");
+        var e = Assert.ThrowsAny<NotSupportedException>(() => RunRuntime(spec.Fixture, BackendType.Cpu, _dir, spec.Script, yoco: false, layerSplit: 5));
+        Assert.Contains("candidate filter", e.Message);
+        output.WriteLine(e.Message);
+    }
+
+    // ---------------------------------------------------------------- rewinds, YOCO, Engram placement
+
+    /// <summary>A rewind within the compressors' reach (ratio-2 pairs, the Engram history) and the rows again leave the caches a
+    /// fresh prefill of the same tokens in the same calls leaves, bit for bit (exact prefill).</summary>
+    [Theory]
+    [InlineData("v41-f32")]
+    [InlineData("v41")]
+    public void RewindWithinTheCompressorsReachEqualsAFreshPrefill(string fixture)
+    {
+        int[] t = DeepSeekGoldens.Tokens(310, 0x85EBCA6Bu);
+        int[] extra = DeepSeekGoldens.Tokens(4, 0xC2B2AE35u);
+        DeepSeekGoldens.Result Run(ModelBase model, bool rewind)
+        {
+            model.ResetKVCache();
+            var outputs = new List<float[]>();
+            model.Forward(t[..300]);
+            if (rewind)
+            {
+                foreach (int e in extra) model.Forward(new[] { e });
+                Assert.True(model.TryTruncateKVCache(300), "the rewind to 300 was refused");
+            }
+            outputs.Add((float[])model.Forward(t[300..302]).Clone());
+            for (int i = 302; i < 310; i++) outputs.Add((float[])model.Forward(new[] { t[i] }).Clone());
+            return new DeepSeekGoldens.Result(outputs);
+        }
+        var fresh = RunRuntime(fixture, BackendType.Cpu, _dir, m => Run(m, rewind: false), yoco: false).Result;
+        var rewound = RunRuntime(fixture, BackendType.Cpu, _dir, m => Run(m, rewind: true), yoco: false).Result;
+        double worst = Enumerable.Range(0, fresh.Outputs.Count).Max(i =>
+        {
+            var (l2, max) = MuseGlimmerGoldens.Distance(fresh.Outputs[i], rewound.Outputs[i]);
+            return Math.Max(l2, max);
+        });
+        output.WriteLine($"{fixture}: rewind 304 -> 300, then 10 rows, vs a fresh prefill: worst {worst:E3}");
+        Assert.True(worst == 0, $"{fixture}: the rewound cache answers {worst:E3} from a fresh one");
+    }
+
+    /// <summary>YOCO cuts the long prompt's steps from the replay layer on (the runtime's row replay ran), and a rewind whose
+    /// next window reaches positions the replay layers skipped is refused (the caller prefills again), one within the kept tail
+    /// is taken.</summary>
+    [Fact]
+    public void YocoCutsTheReplayLayersAndRefusesARewindIntoSkippedPositions()
+    {
+        int[] t = DeepSeekGoldens.Tokens(600, 0x2545F491u);
+        int cuts = 0;
+        RunRuntime("v41", BackendType.Cpu, _dir, model =>
+        {
+            model.ResetKVCache();
+            model.Forward(t);                                   // replay start 460: positions [0, 460) skipped by layers 3..4
+            Assert.False(model.TryTruncateKVCache(500), "a rewind whose window (372, 500) reaches the skipped positions was taken");
+            Assert.True(model.TryTruncateKVCache(590), "a rewind within the replayed tail was refused");
+            model.Forward(t[590..600]);
+            return new DeepSeekGoldens.Result(new List<float[]>());
+        }, yoco: true, inspect: m => cuts = m.ReplayCutSteps);
+        output.WriteLine($"replay cuts: {cuts} steps");
+        Assert.True(cuts > 0, "the 600-token prompt's steps were never cut");
+    }
+
+    /// <summary>The Engram rows gathered on the host (the placement of a table that does not fit the device) are the ones the
+    /// graph gathers from the quantized table: the outputs are equal bit for bit.</summary>
+    [Fact]
+    public void HostGatheredEngramRowsEqualTheDeviceGatheredOnesOnTheManagedBackend() => CompareEngramPlacements(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void HostGatheredEngramRowsEqualTheDeviceGatheredOnesOnGgmlCpu() => CompareEngramPlacements(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void HostGatheredEngramRowsEqualTheDeviceGatheredOnesOnGgmlMetal() => CompareEngramPlacements(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void HostGatheredEngramRowsEqualTheDeviceGatheredOnesOnGgmlCuda() => CompareEngramPlacements(BackendType.GgmlCuda);
+
+    private void CompareEngramPlacements(BackendType backend)
+    {
+        var script = DeepSeek4RuntimeGoldensTests.Spec("v41/decode").Script;
+        var device = RunRuntime("v41", backend, _dir, script, yoco: false, engramOnHost: false).Result;
+        var host = RunRuntime("v41", backend, _dir, script, yoco: false, engramOnHost: true).Result;
+        for (int i = 0; i < device.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(device.Outputs[i]) == MuseGlimmerGoldens.Sha(host.Outputs[i]),
+                $"{backend} output {i}: host-gathered Engram rows answer {MuseGlimmerGoldens.Distance(device.Outputs[i], host.Outputs[i]).RelL2:E3} apart");
+        output.WriteLine($"{backend}: {device.Outputs.Count} outputs bit-equal with the Engram rows gathered on the host and on the device");
+    }
+}

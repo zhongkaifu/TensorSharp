@@ -56,7 +56,7 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         return data;
     }
 
-    private static DeepSeekGoldens.CaseSpec Spec(string name) => DeepSeekGoldens.Cases.Single(c => c.Name == name);
+    internal static DeepSeekGoldens.CaseSpec Spec(string name) => DeepSeekGoldens.Cases.Single(c => c.Name == name);
 
     /// <summary>Runs <paramref name="script"/> on the runtime family over <paramref name="fixture"/>'s checkpoint on
     /// <paramref name="backend"/>.</summary>
@@ -115,7 +115,7 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
     // ---------------------------------------------------------------- the gates
 
     /// <summary>The frozen lane a backend's runtime is held to: its own (MLX: the managed lane's).</summary>
-    private static string FrozenLaneOf(BackendType backend)
+    internal static string FrozenLaneOf(BackendType backend)
         => DeepSeekGoldens.LaneKey(backend == BackendType.Mlx ? BackendType.Cpu : backend);
 
     /// <summary>The legacy's uneven-chunking spread of <paramref name="fixture"/> on <paramref name="lane"/>, from the frozen
@@ -135,16 +135,29 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
     }
 
     private void Verify(BackendType backend, string caseName)
+        => VerifyCase(output, backend, caseName, caseName, (fixture, b, script) => RunRuntime(fixture, b, _dir, script));
+
+    /// <summary>A runtime family's run of a case's script on a backend: the fixture's SHA-256 and the outputs.</summary>
+    internal delegate (string FixtureSha, DeepSeekGoldens.Result Result) RuntimeRun(string fixture, BackendType backend,
+        Func<ModelBase, DeepSeekGoldens.Result> script);
+
+    /// <summary>
+    /// The section 6.1 gates (and the allowances above) of case <paramref name="caseName"/>'s script run through
+    /// <paramref name="run"/> on <paramref name="backend"/>, against the frozen case <paramref name="frozenName"/> of the
+    /// backend's lane (V4.1's YOCO variant <c>name@yoco</c> beside the exact <c>name</c>).
+    /// </summary>
+    internal static void VerifyCase(ITestOutputHelper output, BackendType backend, string caseName, string frozenName, RuntimeRun run)
     {
         DeepSeekGoldens.CaseSpec spec = Spec(caseName);
         string lane = FrozenLaneOf(backend);
-        DeepSeekGoldens.Case frozen = DeepSeekGoldens.Find(spec.Name, lane);
-        Assert.True(frozen != null, $"no frozen legacy {spec.Name} on {lane}");
+        DeepSeekGoldens.Case frozen = DeepSeekGoldens.Find(frozenName, lane);
+        Assert.True(frozen != null, $"no frozen legacy {frozenName} on {lane}");
         bool f32 = spec.Fixture.EndsWith("-f32", StringComparison.Ordinal);
         bool greedy = caseName.EndsWith("/greedy", StringComparison.Ordinal);
         // A greedy case is teacher-forced on the frozen tokens: its outputs compare however our own greedy choice parts.
         Func<ModelBase, DeepSeekGoldens.Result> script = greedy ? m => TeacherForcedGreedy(m, frozen.Tokens) : spec.Script;
-        var (sha, result) = RunRuntime(spec.Fixture, backend, _dir, script);
+        caseName = frozenName;
+        var (sha, result) = run(spec.Fixture, backend, script);
         Assert.True(frozen.FixtureSha256 == sha, $"{caseName}: the fixture is not the one the legacy outputs were frozen from");
         Assert.Equal(frozen.Outputs.Length, result.Outputs.Count);
 
@@ -167,7 +180,13 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         // ggml_cpu, frozen on this machine) disagree there by this much - an implementation near-tie (an F16 rounding or a selection
         // that flips at one output). The design's bounds assume the runtime rounds as the frozen lane does; an output the legacy
         // itself cannot reproduce across its implementations is held to twice that disagreement instead (reported as such).
-        double[] sensitivity = LegacySensitivity(spec.Name, distances.Count);
+        // V4.1's trained cache rounding (FP8 raw rows, MXFP4 indexer rows, NVFP4 compressed rows) makes every output a step
+        // function of its inputs: a 1e-7 difference between two implementations flips a bin, which cascades through the layers
+        // and the sparse selection (the runtime on the managed executor and on ggml_cpu differ in 0/1/6/43/73 of 18,944 raw-key
+        // values per layer after a 37-token prompt; the legacy's own lanes differ by up to 1.8e-2 on the F32 fixture). There an
+        // output is held to twice the widest distance between two of the legacy's frozen implementations at it.
+        bool v41 = DeepSeekGoldens.IsV41(spec.Fixture);
+        double[] sensitivity = v41 ? CrossLaneSensitivity(frozenName, distances.Count) : LegacySensitivity(frozenName, distances.Count);
         string Sensitive(IEnumerable<int> outputs) => string.Join(",", outputs.Select(i => $"{i} ({distances[i].L2:E2} vs legacy {sensitivity[i]:E2})"));
 
         if (f32)
@@ -187,6 +206,10 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         // The Q8_0 spread a lane's gates scale with: its legacy chunking spread (MLX: the recorded cross-backend median); on the
         // managed lane, whose legacy chunking spread is 0 by construction (its products are row-independent), the floor 1e-3.
         double baseSpread = backend == BackendType.Mlx ? 2.7e-2 : backend == BackendType.Cpu ? Math.Max(spread, 1e-3) : spread;
+        // MLX (no legacy lane, TF32 products on M5) on V4.1: no tighter than the legacy implementations' own median distance at
+        // these outputs (where every frozen lane read the same tokens).
+        if (backend == BackendType.Mlx && v41 && sensitivity.Any(x => x > 0))
+            baseSpread = Math.Max(baseSpread, sensitivity.Where(x => x > 0).OrderBy(x => x).ElementAt(sensitivity.Count(x => x > 0) / 2));
         string designMedian = median <= baseSpread ? "PASS" : "FAIL";
         if (backend == BackendType.Cpu)
         {
@@ -196,7 +219,7 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
             // takes integer dots everywhere, and Q8 activation rounding turns any 1e-7 difference upstream into 1e-2 at the
             // logits. The design's 1e-3 cannot hold for any implementation that is not the legacy bit for bit; the lane is held
             // non-inferior instead: no more than 1.25 x the legacy's distance from the exact arithmetic.
-            var (_, exact) = RunRuntime(spec.Fixture, backend, _dir, m =>
+            var (_, exact) = run(spec.Fixture, backend, m =>
             {
                 ((StandardDecoderModel)m).FloatProductsForTests = true;
                 return script(m);
@@ -210,6 +233,16 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
             Assert.True(runtimeExact <= 1.25 * legacyExact,
                 $"{caseName}: {runtimeExact:E3} from the exact arithmetic, the legacy {legacyExact:E3} (above 1.25x)");
             baseSpread = Math.Max(baseSpread, legacyExact);
+        }
+        else if (v41 && backend != BackendType.Mlx)
+        {
+            // V4.1 on a GGML lane: the legacy and the runtime are two implementations of a step-function model (the trained cache
+            // rounding), each at the lane's own noise floor (the runtime's measured chunking spread is the legacy's on every Mac
+            // lane, RuntimeChunkingSpreadOn*); two such differ by about sqrt(2) times it, so the median is held there.
+            double allowance = Math.Sqrt(2) * baseSpread;
+            output.WriteLine($"{caseName}: V4.1 median {median:E3}: design gate {designMedian} ({baseSpread:E2}), two-implementation allowance " +
+                $"{(median <= allowance ? "PASS" : "FAIL")} ({allowance:E2})");
+            Assert.True(median <= allowance, $"{caseName}: median relL2 {median:E3} above sqrt(2) x {baseSpread:E2} ({where})");
         }
         else
             Assert.True(median <= baseSpread, $"{caseName}: median relL2 {median:E3} above {baseSpread:E2} ({where})");
@@ -264,6 +297,32 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
     /// <summary>The MLX lane's F32 bound: twice the widest F32 distance between two frozen legacy lanes (S0's freeze, including the
     /// VM's: ggml_cuda against ggml_metal 1.06e-2), fixed here so the gate does not move with the lanes a checkout holds.</summary>
     internal const double MlxF32Bound = 2.1e-2;
+
+    /// <summary>
+    /// Per output, the widest distance (the larger of relative L2 and largest difference) between two frozen legacy lanes of the
+    /// same case: every lane frozen anywhere (the Mac's and the VM's), counted where both lanes ran the same fixture and, for a
+    /// greedy case, chose the same tokens before that output; 0 where no two lanes compare.
+    /// </summary>
+    internal static double[] CrossLaneSensitivity(string caseName, int outputs)
+    {
+        var result = new double[outputs];
+        var cases = DeepSeekGoldens.Lanes.Select(l => DeepSeekGoldens.CasesOf(l).TryGetValue(caseName, out var c) ? c : null)
+            .Where(c => c != null && c.Outputs.Length == outputs).ToArray();
+        for (int a = 0; a < cases.Length; a++)
+            for (int b = a + 1; b < cases.Length; b++)
+            {
+                if (cases[a].FixtureSha256 != cases[b].FixtureSha256) continue;
+                for (int i = 0; i < outputs; i++)
+                {
+                    if (cases[a].Tokens != null && (cases[b].Tokens == null
+                        || !cases[a].Tokens.AsSpan(0, Math.Min(i, cases[a].Tokens.Length)).SequenceEqual(cases[b].Tokens.AsSpan(0, Math.Min(i, cases[b].Tokens.Length)))))
+                        break;
+                    var (l2, max) = MuseGlimmerGoldens.Distance(cases[a].Outputs[i].Values, cases[b].Outputs[i].Values);
+                    result[i] = Math.Max(result[i], Math.Max(l2, max));
+                }
+            }
+        return result;
+    }
 
     /// <summary>Per output, the legacy's managed and ggml_cpu lanes' distance (the larger of relative L2 and largest difference),
     /// both frozen on this machine; 0 where either lane is missing.</summary>
@@ -333,7 +392,7 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
     }
 
     /// <summary>The greedy case's prompt, then the frozen tokens one at a time (DeepSeekGoldens' GreedyScript, forced).</summary>
-    private static DeepSeekGoldens.Result TeacherForcedGreedy(ModelBase model, int[] frozenTokens)
+    internal static DeepSeekGoldens.Result TeacherForcedGreedy(ModelBase model, int[] frozenTokens)
     {
         int[] t = DeepSeekGoldens.Tokens(48, 0x1B873593u);
         model.ResetKVCache();
