@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -114,7 +115,7 @@ namespace TensorSharp.Runtime.Scheduling
             // A prompt a step finished before the step's verify windows ran streams its first token then.
             _executor.PromptFinished = seq =>
             {
-                if (_handles.TryGetValue(seq.RequestId, out var handle))
+                if (HandleOf(seq) is { } handle)
                     PublishEarlyFirstToken(seq, handle);
             };
             // So admission can say WHY a turn reused nothing.
@@ -368,7 +369,20 @@ namespace TensorSharp.Runtime.Scheduling
                         $"Sequence {seq.RequestId} is already submitted.");
                 }
 
-                var handle = new InferenceRequestHandle(seq, this, ct);
+                var handle = new InferenceRequestHandle(seq, ct);
+                if (ct.IsCancellationRequested)
+                {
+                    // Cancelled before it was submitted: it is never published or queued, so no step
+                    // forwards it and nothing (a slot, pages, prefix-cache bookkeeping) is created
+                    // for it. Registering the token first used to queue its abort ahead of its
+                    // submission; the worker found nothing to abort, then scheduled the request.
+                    seq.Status = SequenceStatus.FinishedAborted;
+                    seq.FinishReason = "aborted";
+                    Interlocked.Increment(ref _totalSubmitted);
+                    handle.CompleteAborted();
+                    return handle;
+                }
+
                 if (!_handles.TryAdd(seq.RequestId, handle))
                 {
                     // All submitters take _submissionGate, so this is defensive
@@ -379,31 +393,81 @@ namespace TensorSharp.Runtime.Scheduling
                     throw ex;
                 }
 
+                SubmissionPublishedForTests?.Invoke(handle);
                 if (!_commands.Writer.TryWrite(new EngineCommand
                     {
                         Kind = EngineCommandKind.Submit,
-                        Sequence = seq,
+                        Handle = handle,
                     }))
                 {
-                    _handles.TryRemove(seq.RequestId, out _);
+                    TryRetire(handle);
                     var ex = new ObjectDisposedException(nameof(InferenceEngine));
                     handle.CompleteWithError(ex);
                     throw ex;
                 }
 
                 Interlocked.Increment(ref _totalSubmitted);
+                // Only now, behind the queued submission: a cancellation from here on aborts this
+                // handle. One that happened since the check above runs the callback right here;
+                // the worker also sees it at admission and never schedules the request.
+                handle.RegisterCancellation(this);
                 return handle;
             }
         }
 
-        /// <summary>Cancel a submitted request. Idempotent.</summary>
+        /// <summary>Tests: runs inside <see cref="SubmitRequest"/> once the handle is published and
+        /// before its submission is queued, so a test can cancel or abort it at exactly that point.</summary>
+        internal Action<InferenceRequestHandle>? SubmissionPublishedForTests { get; set; }
+
+        /// <summary>Cancel the request that currently carries <paramref name="requestId"/>, if any.
+        /// Idempotent. The submission is resolved now, so a request submitted later under the same
+        /// ID is not affected.</summary>
         public void Abort(string requestId)
         {
+            if (requestId != null && _handles.TryGetValue(requestId, out var handle))
+                Abort(handle);
+        }
+
+        /// <summary>Cancel the submission <paramref name="handle"/> stands for. Idempotent, and a
+        /// no-op once that submission has finished, even if another request now carries its ID.</summary>
+        public void Abort(InferenceRequestHandle handle)
+        {
+            ArgumentNullException.ThrowIfNull(handle);
+            if (handle.Completion.IsCompleted)
+                return;
             _commands.Writer.TryWrite(new EngineCommand
             {
                 Kind = EngineCommandKind.Abort,
-                RequestId = requestId,
+                Handle = handle,
             });
+        }
+
+        /// <summary>Whether <paramref name="handle"/> is the submission the engine currently serves
+        /// under its request ID: not finished, and not replaced by a later submission of that ID.</summary>
+        private bool IsLive(InferenceRequestHandle handle)
+            => _handles.TryGetValue(handle.RequestId, out var current) && ReferenceEquals(current, handle);
+
+        /// <summary>The live handle of a sequence the scheduler runs, or null. The handle must be the
+        /// one that submitted this very sequence, so state that outlived its request is never
+        /// attributed to a later submission of the same ID.</summary>
+        private InferenceRequestHandle? HandleOf(SequenceState seq)
+            => _handles.TryGetValue(seq.RequestId, out var handle) && ReferenceEquals(handle.Sequence, seq) ? handle : null;
+
+        /// <summary>Removes <paramref name="handle"/> from the registry; true when this call removed it,
+        /// which makes the caller the one to give it its terminal result. Removed before it is
+        /// completed, so a caller that resubmits the ID when the completion arrives never finds the
+        /// finished submission still registered.</summary>
+        private bool TryRetire([NotNullWhen(true)] InferenceRequestHandle? handle)
+            => handle != null && _handles.TryRemove(new KeyValuePair<string, InferenceRequestHandle>(handle.RequestId, handle));
+
+        /// <summary>Ends a published submission the scheduler never received: nothing ran or was
+        /// reserved for it, so there is no state to release.</summary>
+        private void AbortUnadmitted(InferenceRequestHandle handle)
+        {
+            handle.Sequence.Status = SequenceStatus.FinishedAborted;
+            handle.Sequence.FinishReason = "aborted";
+            if (TryRetire(handle))
+                handle.CompleteAborted();
         }
 
         /// <summary>
@@ -843,7 +907,8 @@ namespace TensorSharp.Runtime.Scheduling
                     released.Add(seq.RequestId);
                 }
 
-                if (_handles.TryRemove(seq.RequestId, out var handle))
+                var handle = HandleOf(seq);
+                if (TryRetire(handle))
                 {
                     RecordSpeculationOutcome(seq);
                     handle.CompleteWithError(ex);
@@ -899,7 +964,8 @@ namespace TensorSharp.Runtime.Scheduling
                     released.Add(seq.RequestId);
                 }
 
-                if (_handles.TryRemove(seq.RequestId, out var handle))
+                var handle = HandleOf(seq);
+                if (TryRetire(handle))
                 {
                     handle.CompleteWithError(ex);
                     Interlocked.Increment(ref _totalCompleted);
@@ -1012,6 +1078,19 @@ namespace TensorSharp.Runtime.Scheduling
             switch (cmd.Kind)
             {
                 case EngineCommandKind.Submit:
+                {
+                    var submitted = cmd.Handle;
+                    // An abort that overtook this command (or a shutdown) already finished the handle.
+                    if (!IsLive(submitted))
+                        break;
+                    // Cancelled while its submission was queued: it ends here, before the scheduler
+                    // holds it, so no step forwards it and nothing is reserved for it.
+                    if (submitted.CancellationRequested)
+                    {
+                        AbortUnadmitted(submitted);
+                        break;
+                    }
+                    var cmdSequence = submitted.Sequence;
                     try
                     {
                         // Every model: the prompt must leave room for one generated token.
@@ -1020,26 +1099,28 @@ namespace TensorSharp.Runtime.Scheduling
                         // MAX_CONTEXT=4096 used to be admitted and fail inside the model's
                         // prefill ("Requested sequence length ... exceeds configured max
                         // context"), after spending a forward on it.
-                        int promptTokens = cmd.Sequence.PromptTokens.Count;
+                        int promptTokens = cmdSequence.PromptTokens.Count;
                         if (_contextLimit > 0 && promptTokens >= _contextLimit)
-                            throw RefuseForContext(cmd.Sequence,
+                            throw RefuseForContext(cmdSequence,
                                 new ContextLengthExceededException(promptTokens, _contextLimit));
                         // A larger metadata pool accounts for independent native
                         // slots; it must not enlarge any individual slot's context.
-                        long requested = (long)promptTokens + cmd.Sequence.MaxNewTokens;
+                        long requested = (long)promptTokens + cmdSequence.MaxNewTokens;
                         if (_nativeSlotContextLimit > 0 && requested > _nativeSlotContextLimit)
-                            throw RefuseForContext(cmd.Sequence, new ContextLengthExceededException(
+                            throw RefuseForContext(cmdSequence, new ContextLengthExceededException(
                                 promptTokens, _nativeSlotContextLimit,
                                 $"The request requires {requested} tokens, but each native sequence slot " +
                                 $"has a context limit of {_nativeSlotContextLimit}. Shorten the prompt or output allowance."));
-                        _scheduler.Submit(cmd.Sequence);
+                        _scheduler.Submit(cmdSequence);
+                        submitted.Admitted = true;
                     }
                     catch (Exception ex)
                     {
-                        if (_handles.TryRemove(cmd.Sequence.RequestId, out var h))
-                            h.CompleteWithError(ex);
+                        if (TryRetire(submitted))
+                            submitted.CompleteWithError(ex);
                     }
                     break;
+                }
 
                 case EngineCommandKind.Trim:
                     try
@@ -1069,24 +1150,37 @@ namespace TensorSharp.Runtime.Scheduling
                     break;
 
                 case EngineCommandKind.Abort:
-                    _scheduler.Abort(cmd.RequestId);
+                {
+                    var aborted = cmd.Handle;
+                    // A late abort (the cancellation of a request that finished meanwhile) touches
+                    // nothing: not the scheduler, the model or a later submission of the same ID.
+                    if (!IsLive(aborted))
+                        break;
+                    // Overtook its own submission: the scheduler and the model hold nothing for it.
+                    if (!aborted.Admitted)
+                    {
+                        AbortUnadmitted(aborted);
+                        break;
+                    }
+                    _scheduler.Abort(aborted.RequestId);
                     // Every radix family owns request keys, including primary-only
                     // models which have no IBatchedPagedModel release hook.
                     NotifyReleasedSequence(
                         _model as IBatchedPagedModel,
-                        cmd.RequestId,
+                        aborted.RequestId,
                         seen: null,
                         retainFusedCache: true);
-                    if (_handles.TryRemove(cmd.RequestId, out var handle))
+                    if (TryRetire(aborted))
                     {
                         // Aborted requests (stop button, client disconnect,
                         // stop-sequence hit in the adapter) never reach the
                         // ApplyResults finish paths, so surface speculative
                         // stats here too.
-                        RecordSpeculationOutcome(handle.Sequence);
-                        handle.CompleteAborted();
+                        RecordSpeculationOutcome(aborted.Sequence);
+                        aborted.CompleteAborted();
                     }
                     break;
+                }
             }
         }
 
@@ -1150,7 +1244,7 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 var r = results[i];
                 var seq = r.Sequence;
-                var handle = _handles.TryGetValue(seq.RequestId, out var h) ? h : null;
+                var handle = HandleOf(seq);
                 handle?.RecordForwardTime(r);
 
                 if (r.SlotUnavailable)
@@ -1163,8 +1257,8 @@ namespace TensorSharp.Runtime.Scheduling
                 {
                     RecordSpeculationOutcome(seq);
                     _scheduler.NotifyError(seq, r.Error, output);
-                    handle?.CompleteWithError(r.Error);
-                    _handles.TryRemove(seq.RequestId, out _);
+                    if (TryRetire(handle))
+                        handle.CompleteWithError(r.Error);
                     Interlocked.Increment(ref _totalCompleted);
                     continue;
                 }
@@ -1173,8 +1267,8 @@ namespace TensorSharp.Runtime.Scheduling
                 if (r.DriverStopReason != null)
                 {
                     _scheduler.NotifyStop(seq, SequenceStatus.FinishedStopped, r.DriverStopReason, output);
-                    handle?.CompleteFinished();
-                    _handles.TryRemove(seq.RequestId, out _);
+                    if (TryRetire(handle))
+                        handle.CompleteFinished();
                     Interlocked.Increment(ref _totalCompleted);
                     continue;
                 }
@@ -1241,8 +1335,8 @@ namespace TensorSharp.Runtime.Scheduling
                             TruncateUnpublishedTail(seq, emittedCount);
                             RecordSpeculationOutcome(seq);
                             _scheduler.NotifyStop(seq, SequenceStatus.FinishedStopped, "eos", output);
-                            handle?.CompleteFinished();
-                            _handles.TryRemove(seq.RequestId, out _);
+                            if (TryRetire(handle))
+                                handle.CompleteFinished();
                             Interlocked.Increment(ref _totalCompleted);
                             finished = true;
                             break;
@@ -1282,8 +1376,8 @@ namespace TensorSharp.Runtime.Scheduling
                             TruncateUnpublishedTail(seq, emittedCount);
                             RecordSpeculationOutcome(seq);
                             _scheduler.NotifyStop(seq, SequenceStatus.FinishedLengthCapped, "max_tokens", output);
-                            handle?.CompleteFinished();
-                            _handles.TryRemove(seq.RequestId, out _);
+                            if (TryRetire(handle))
+                                handle.CompleteFinished();
                             Interlocked.Increment(ref _totalCompleted);
                             finished = true;
                             break;
@@ -1325,8 +1419,8 @@ namespace TensorSharp.Runtime.Scheduling
                                     ids => _model.Tokenizer?.Decode(ids))),
                                 period);
                             _scheduler.NotifyStop(seq, SequenceStatus.FinishedStopped, RepetitionGuard.FinishReason, output);
-                            handle?.CompleteFinished();
-                            _handles.TryRemove(seq.RequestId, out _);
+                            if (TryRetire(handle))
+                                handle.CompleteFinished();
                             Interlocked.Increment(ref _totalCompleted);
                             finished = true;
                             break;
@@ -1386,7 +1480,7 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 var seq = work.Sequence;
                 if (work.IsPrefill || seq.EarlyFirstToken >= 0 || !seq.ResumedAtPromptEnd
-                    || !_handles.TryGetValue(seq.RequestId, out var handle))
+                    || HandleOf(seq) is not { } handle)
                     continue;
                 try
                 {
@@ -1598,8 +1692,8 @@ namespace TensorSharp.Runtime.Scheduling
         private struct EngineCommand
         {
             public EngineCommandKind Kind;
-            public SequenceState Sequence;
-            public string RequestId;
+            // Submit and Abort: the submission they act on (its request ID may be reused later).
+            public InferenceRequestHandle Handle;
             public SpeculationOptions Speculation;
             public TaskCompletionSource? Settled;
         }

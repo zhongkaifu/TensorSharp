@@ -131,7 +131,7 @@ public sealed class GenerationTimingTests : IDisposable
         using var model = new TimingModel(_path);
         using var engine = new InferenceEngine(model, Config(), NullLogger.Instance);
         var seq = new SequenceState("timed-window", new List<int> { 2, 3 }, 8, 2, SamplingConfig.Greedy);
-        var handle = new InferenceRequestHandle(seq, engine, CancellationToken.None);
+        var handle = new InferenceRequestHandle(seq);
         handle.RecordForwardTime(new SequenceStepResult
         {
             Sequence = seq, IsPrefill = true, TokensForwarded = 2, ForwardElapsedTicks = 123,
