@@ -793,6 +793,19 @@ legacy-encoder modes go with the legacy (S11).
 | V4's selecting layers bound their keys on ggml_cuda | same | `KV_MAX` = window + top-k on a selecting CSA layer: ggml's sparse flash attention attends a decode row's finite keys only, from 4,096 keys (the legacy's decode gathered [raw \| top-k] rows) |
 | V4.1's candidate filter across stages | `DeepSeek41RuntimeModel.Stages.cs` (`CandidateRecords`, `CarriedCandidateMask`), `.Attention.cs` | the candidate source's pooled block scores reach the later stages in the stage extra; a layer split serves contexts past 16,384 compressed rows (S3 refused them, S3-6) |
 
+**Exact F32 on ggml_cuda, one table** (the three mechanisms after the S4/S7 merge; one lowering point each, kept apart because
+their bit targets differ):
+
+| Request | Who asks | Lowering on ggml_cuda | Bits held to | CUDA-graph capture |
+|---|---|---|---|---|
+| `GraphAttentionPrecision.ExactF32` (S3-7) | V4.1's attention | `try_exact_f32_attention`: split-key online softmax up to 8 queries, the compacted sparse kernel where a row's finite keys are bounded, else tiled F32 SGEMM | the legacy V4.1 engine's kernels | yes up to 8 queries; a tiled (SGEMM) one is never captured (d022df3d) |
+| `GraphProductPrecision.ExactRows` (S4-11 -> S5-2) | `ExactFloatRowProducts` weights: V4 on ggml_cuda, V4.1 everywhere | `exact_rows_product`: `TSG_GRAPH_ROWS_PRODUCT`, one order fixed by K at any column count | row invariance: a row's value whatever rows run beside it (S4's content independence) | yes (plain launches into the node's own memory) |
+| `MulMat` operand precision F32 (S7-2/S7-7) | the V4.1 vision tower | `weight_product` -> `tsg_matmul_require_f32` (cuBLAS at full F32) | the legacy encoder's `precise_matmul`, bit for bit | never (its cuBLAS scratch grows on demand) |
+
+They cannot share one kernel without moving a frozen target: cuBLAS's order follows the column count (no row invariance), and
+the row-invariant order is not `precise_matmul`'s (the vision goldens are bit-equal to the legacy encoder). The other GGML
+GPU backends keep S4-11's per-column mat-vec form for `ExactRows`.
+
 Measurements, before/after per lane, memory and quality: §6.2/§6.3 tables in the S5 report (scratch `dsv4/s5-report.md`),
 summarised here when the stage closes.
 
