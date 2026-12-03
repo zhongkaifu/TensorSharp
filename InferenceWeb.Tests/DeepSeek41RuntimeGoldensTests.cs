@@ -294,17 +294,26 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
     [GgmlFact(BackendType.GgmlMetal)]
     public void HostGatheredEngramRowsEqualTheDeviceGatheredOnesOnGgmlMetal() => CompareEngramPlacements(BackendType.GgmlMetal);
 
+    /// <summary>On ggml_cuda to F32 rounding on the F32 fixture: ggml-cuda fuses ops by their order within each stretch between
+    /// TensorSharp's own nodes (the V4.1 attention among them), and the host-gathered graph's order differs where the gather
+    /// was. With GGML_CUDA_DISABLE_FUSION=1 the two placements answer bit for bit (VM1, 2026-12-03); with fusion the F32 fixture's
+    /// prompt logits differ by 1.4e-7 (its decode steps not at all), which the Q8 fixture's activation rounding amplifies to
+    /// 6e-3. A wrong row would move the F32 outputs by 1e-2.</summary>
     [GgmlFact(BackendType.GgmlCuda)]
-    public void HostGatheredEngramRowsEqualTheDeviceGatheredOnesOnGgmlCuda() => CompareEngramPlacements(BackendType.GgmlCuda);
+    public void HostGatheredEngramRowsEqualTheDeviceGatheredOnesOnGgmlCuda() => CompareEngramPlacements(BackendType.GgmlCuda, "v41-f32/decode", 1e-6);
 
-    private void CompareEngramPlacements(BackendType backend)
+    private void CompareEngramPlacements(BackendType backend, string caseName = "v41/decode", double bound = 0)
     {
-        var script = DeepSeek4RuntimeGoldensTests.Spec("v41/decode").Script;
-        var device = RunRuntime("v41", backend, _dir, script, yoco: false, engramOnHost: false).Result;
-        var host = RunRuntime("v41", backend, _dir, script, yoco: false, engramOnHost: true).Result;
+        var spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
+        var device = RunRuntime(spec.Fixture, backend, _dir, spec.Script, yoco: false, engramOnHost: false).Result;
+        var host = RunRuntime(spec.Fixture, backend, _dir, spec.Script, yoco: false, engramOnHost: true).Result;
         for (int i = 0; i < device.Outputs.Count; i++)
-            Assert.True(MuseGlimmerGoldens.Sha(device.Outputs[i]) == MuseGlimmerGoldens.Sha(host.Outputs[i]),
-                $"{backend} output {i}: host-gathered Engram rows answer {MuseGlimmerGoldens.Distance(device.Outputs[i], host.Outputs[i]).RelL2:E3} apart");
-        output.WriteLine($"{backend}: {device.Outputs.Count} outputs bit-equal with the Engram rows gathered on the host and on the device");
+        {
+            double apart = MuseGlimmerGoldens.Distance(device.Outputs[i], host.Outputs[i]).RelL2;
+            Assert.True(bound > 0 ? apart <= bound : MuseGlimmerGoldens.Sha(device.Outputs[i]) == MuseGlimmerGoldens.Sha(host.Outputs[i]),
+                $"{backend} {caseName} output {i}: host-gathered Engram rows answer {apart:E3} apart" + (bound > 0 ? $" (bound {bound:E1})" : ""));
+        }
+        output.WriteLine($"{backend} {caseName}: {device.Outputs.Count} outputs " + (bound > 0 ? $"within {bound:E1}" : "bit-equal") +
+            " with the Engram rows gathered on the host and on the device");
     }
 }
