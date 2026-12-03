@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>
+    <TensorSharpSkipMlxNative>true</TensorSharpSkipMlxNative>
+    <!-- The deployment target copies an existing library only; it never
+         configures or compiles GGML. Callers can select an isolated build. -->
+    <GgmlNativeBuildDir Condition="'$(GgmlNativeBuildDir)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">$(MSBuildProjectDirectory)/../../TensorSharp.GGML.Native/build-windows</GgmlNativeBuildDir>
+    <GgmlNativeBuildDir Condition="'$(GgmlNativeBuildDir)' == ''">$(MSBuildProjectDirectory)/../../TensorSharp.GGML.Native/build</GgmlNativeBuildDir>
+    <GgmlNativeBinaryName Condition="'$(GgmlNativeBinaryName)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">GgmlOps.dll</GgmlNativeBinaryName>
+    <GgmlNativeBinaryName Condition="'$(GgmlNativeBinaryName)' == '' And $([MSBuild]::IsOSPlatform('Linux'))">libGgmlOps.so</GgmlNativeBinaryName>
+    <GgmlNativeBinaryName Condition="'$(GgmlNativeBinaryName)' == '' And $([MSBuild]::IsOSPlatform('OSX'))">libGgmlOps.dylib</GgmlNativeBinaryName>
+    <Dsv4ProbeRequireGgmlNative Condition="'$(Dsv4ProbeRequireGgmlNative)' == ''">false</Dsv4ProbeRequireGgmlNative>
+  </PropertyGroup>
+  <ItemGroup>
+    
+    <ProjectReference Include="../../TensorSharp.Models/TensorSharp.Models.csproj" />
+  </ItemGroup>
+  <Target Name="CopyGgmlNativeBinary" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_Dsv4ProbeGgmlSource></_Dsv4ProbeGgmlSource>
+      <!-- Match the hosts' Release output when both layouts are present, but
+           select exactly one source instead of overwriting the destination twice. -->
+      <_Dsv4ProbeGgmlSource Condition="'$(GgmlNativeBinaryName)' != '' And Exists('$(GgmlNativeBuildDir)/Release/$(GgmlNativeBinaryName)')">$(GgmlNativeBuildDir)/Release/$(GgmlNativeBinaryName)</_Dsv4ProbeGgmlSource>
+      <_Dsv4ProbeGgmlSource Condition="'$(_Dsv4ProbeGgmlSource)' == '' And '$(GgmlNativeBinaryName)' != '' And Exists('$(GgmlNativeBuildDir)/$(GgmlNativeBinaryName)')">$(GgmlNativeBuildDir)/$(GgmlNativeBinaryName)</_Dsv4ProbeGgmlSource>
+      <_Dsv4ProbeNativeOutput>$(TargetDir)</_Dsv4ProbeNativeOutput>
+      <_Dsv4ProbeNativeOutput Condition="'$(_Dsv4ProbeNativeOutput)' == ''">$(OutDir)</_Dsv4ProbeNativeOutput>
+      <_Dsv4ProbeNativeOutput Condition="'$(_Dsv4ProbeNativeOutput)' == ''">$(OutputPath)</_Dsv4ProbeNativeOutput>
+    </PropertyGroup>
+    <Error Condition="'$(_Dsv4ProbeGgmlSource)' == '' And '$(Dsv4ProbeRequireGgmlNative)' == 'true'"
+           Text="Dsv4StepProbe GGML deployment unavailable: no prebuilt $(GgmlNativeBinaryName) under $(GgmlNativeBuildDir) or its Release directory. Build GGML separately or set -p:GgmlNativeBuildDir to the matching prebuilt directory. No native build was attempted." />
+    <Warning Condition="'$(_Dsv4ProbeGgmlSource)' == '' And '$(Dsv4ProbeRequireGgmlNative)' != 'true'"
+             Text="Dsv4StepProbe GGML deployment unavailable: no prebuilt $(GgmlNativeBinaryName) under $(GgmlNativeBuildDir) or its Release directory. Managed build completion does not establish GGML runtime availability; any existing output library is unchanged. No native build was attempted." />
+    <Error Condition="'$(_Dsv4ProbeGgmlSource)' != '' And '$(_Dsv4ProbeNativeOutput)' == ''"
+           Text="Dsv4StepProbe cannot deploy its prebuilt GGML library without a resolved output directory." />
+    <MakeDir Directories="$(_Dsv4ProbeNativeOutput)" Condition="'$(_Dsv4ProbeGgmlSource)' != ''" />
+    <Copy SourceFiles="$(_Dsv4ProbeGgmlSource)" DestinationFolder="$(_Dsv4ProbeNativeOutput)"
+          SkipUnchangedFiles="true" Condition="'$(_Dsv4ProbeGgmlSource)' != ''" />
+    <Message Importance="high" Condition="'$(_Dsv4ProbeGgmlSource)' != ''"
+             Text="Dsv4StepProbe prebuilt GGML runtime: $(_Dsv4ProbeGgmlSource) -> $(_Dsv4ProbeNativeOutput). Copying a library does not qualify its runtime backend." />
+  </Target>
+</Project>
