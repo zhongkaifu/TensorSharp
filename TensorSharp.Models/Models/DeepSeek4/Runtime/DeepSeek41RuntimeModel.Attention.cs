@@ -110,6 +110,7 @@ namespace TensorSharp.Models
             _picks.Clear();
             _writes.Clear();
             _receivedRows = null;
+            _receivedDevice = null;
             _carriedQueries = _carriedWeights = _lastLayer = -1;
         }
 

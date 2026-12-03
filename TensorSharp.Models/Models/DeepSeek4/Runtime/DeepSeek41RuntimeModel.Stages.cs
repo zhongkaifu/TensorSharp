@@ -236,6 +236,8 @@ namespace TensorSharp.Models
         {
             int count = step.Counts[s], blocks = (padded + _candidateBlock - 1) / _candidateBlock;
             long n = (long)blocks * count;
+            if (Staged && StageOf(_candidateSource) != StageOf(layer) && CandidateScoresOnDevice(step, s, n) is int onDevice and >= 0)
+                return CandidateFromPooled(step, step.Reshape(onDevice, blocks, count), visibleMask, blocks);
             if (!Staged || StageOf(_candidateSource) == StageOf(layer) || CandidatePayload(_receivedRows, s, n) is not { } scores)
                 throw new InvalidOperationException($"{Family} layer {layer}: no candidate filter of layer {_candidateSource} for this selection " +
                     $"({blocks} blocks x {count} rows, sequence {s}).");
@@ -243,24 +245,83 @@ namespace TensorSharp.Models
             return CandidateFromPooled(step, pooled, visibleMask, blocks);
         }
 
+        // ---------------------------------------------------------------- the extra on the devices
+
+        /// <summary>The stage extra goes to the next stage on the devices where the rows do (StandardDecoderModel's
+        /// StageExtraOnDevice): its records are described by <see cref="ExtraGroup"/>s on the emitting step, so the next stage
+        /// writes its mirrors and reads the candidate scores from the device copy without the host reading it.</summary>
+        protected override bool StageExtraOnDevice => true;
+
+        /// <summary>A run of the stage extra's records: a KV source's rows for a sequence (<see cref="Rows"/>: their cache rows in
+        /// the emitting step's last run, a row replay's skipped positions' too) or a sequence's candidate scores
+        /// (<see cref="Source"/> <see cref="CandidateRecord"/>, <see cref="Values"/> of them).</summary>
+        private sealed record ExtraGroup(int Source, int Sequence, int Records, int Offset, RunRows Rows, long Values);
+
+        /// <summary>A group's cache rows in its emitting step's last run: set when the step is traced, and again by its records'
+        /// header refill when it advances (null Follows: rows that came through the host, which follow no positions).</summary>
+        private sealed class RunRows
+        {
+            public int[] Rows;
+            public bool Follows = true;
+        }
+
+        /// <summary>The extra this step's stage received on its device: its input node and layout.</summary>
+        private (int Node, List<ExtraGroup> Layout)? _receivedDevice;
+
+        /// <summary>Group <paramref name="index"/> of the layout of the extra the stage being run received, where it has the
+        /// traced group's shape (null: it does not; an advanced step's refill then refuses and the step is traced).</summary>
+        private ExtraGroup GroupOfRun(int index, ExtraGroup traced)
+            => StageExtraLayoutOfRun is List<ExtraGroup> run && index < run.Count && run[index] is var g && g.Source == traced.Source
+               && g.Sequence == traced.Sequence && g.Records == traced.Records && g.Offset == traced.Offset ? g : null;
+
         protected override int EmitStageExtra(GraphStep step, out long floats)
         {
             floats = 0;
             int stage = StageOf(_lastLayer), width = MirrorRowWidth;
+            const long f = sizeof(float);
             var parts = new List<int>();
+            var layout = new List<ExtraGroup>();
             long blocks = 0;
-            // What an earlier stage handed this one for a stage after it (an advanced step passes on that run's).
-            float[] passed = PassedOn(_receivedRows, stage);
-            if (passed.Length > 0)
+            if (_receivedDevice is { } received)
             {
-                parts.Add(FollowF32(step, TracedThenRun(passed, () => PassedOn(StageExtraOfRun, stage)), width, passed.Length / width));
-                blocks += passed.Length / width;
+                // What an earlier stage handed this one on the device for a stage after it: those records as they lie.
+                foreach (ExtraGroup g in received.Layout)
+                {
+                    if (!ReadAfter(g.Source, stage)) continue;
+                    parts.Add(step.Cont(step.View2(received.Node, width, g.Records, width * f, (long)g.Offset * width * f)));
+                    layout.Add(g with { Offset = (int)blocks });
+                    blocks += g.Records;
+                }
+            }
+            else
+            {
+                // What an earlier stage handed this one through the host for a stage after it (an advanced step passes on that
+                // run's); as device groups their rows cannot follow positions (RowsNow null).
+                float[] passed = PassedOn(_receivedRows, stage);
+                if (passed.Length > 0)
+                {
+                    parts.Add(FollowF32(step, TracedThenRun(passed, () => PassedOn(StageExtraOfRun, stage)), width, passed.Length / width));
+                    for (long at = 0; at + width <= passed.Length; at += width)
+                    {
+                        int source = (int)passed[at], sequence = (int)passed[at + 1];
+                        int row = (int)passed[at + 2];
+                        if (layout.Count > 0 && layout[^1] is var last && last.Source == source && last.Sequence == sequence)
+                        {
+                            last.Rows.Rows = last.Rows.Rows.Append(row).ToArray();
+                            layout[^1] = last with { Records = last.Records + 1 };
+                        }
+                        else layout.Add(new ExtraGroup(source, sequence, 1, (int)(blocks + at / width), new RunRows { Rows = new[] { row }, Follows = false }, 0));
+                    }
+                    blocks += passed.Length / width;
+                }
             }
             // The candidate source's pooled scores, for the later stages' index layers it masks.
             foreach (var (sequence, (pooled, poolBlocks)) in _pooled)
             {
                 if (!CandidateReadAfter(stage)) break;
-                parts.Add(CandidateRecords(step, sequence, pooled, (long)poolBlocks * step.Counts[sequence], out long records));
+                long values = (long)poolBlocks * step.Counts[sequence];
+                parts.Add(CandidateRecords(step, sequence, pooled, values, out long records));
+                layout.Add(new ExtraGroup(CandidateRecord, sequence, (int)records, (int)blocks, null, values));
                 blocks += records;
             }
             foreach (var (source, sequence, written, rowsNow, compressed, indexer) in _writes)
@@ -273,18 +334,73 @@ namespace TensorSharp.Models
                     return head;
                 }
                 int n = written.Length;
+                var run = new RunRows { Rows = (int[])written.Clone() };
                 parts.Add(step.Op(GraphOp.Concat, stackalloc[]
                 {
-                    step.Op(GraphOp.Concat, stackalloc[] { FollowF32(step, TracedThenRun(Head(written), () => Head(rowsNow())), 3, n), compressed },
-                        stackalloc long[] { 0 }), indexer,
+                    step.Op(GraphOp.Concat, stackalloc[]
+                    {
+                        FollowF32(step, TracedThenRun(Head(written), () => Head(run.Rows = rowsNow())), 3, n), compressed,
+                    }, stackalloc long[] { 0 }), indexer,
                 }, stackalloc long[] { 0 }));
+                layout.Add(new ExtraGroup(source, sequence, n, (int)blocks, run, 0));
                 blocks += n;
             }
+            step.StageExtraLayout = layout;
             if (parts.Count == 0) return -1;
             int all = parts[0];
             for (int i = 1; i < parts.Count; i++) all = step.Op(GraphOp.Concat, stackalloc[] { all, parts[i] }, stackalloc long[] { 1 });
             floats = blocks * width;
             return all;
+        }
+
+        /// <summary><see cref="TakeStageExtra"/> from the previous stage's extra on this stage's device: each group's compressed
+        /// and indexer keys as views of it, written at the rows the emitting step's positions give (an advanced step asks the
+        /// run's layout again).</summary>
+        protected override void TakeStageExtraOnDevice(GraphStep step, int from, int extra, long floats, object layout)
+        {
+            NodesOf(step, -1);
+            var groups = layout as List<ExtraGroup> ?? throw new InvalidOperationException($"{Family}: a stage extra on the device has no layout.");
+            _receivedDevice = (extra, groups);
+            int stage = StageOf(from), width = MirrorRowWidth, kvType = KvCacheGraphType;
+            const long f = sizeof(float);
+            for (int i = 0; i < groups.Count; i++)
+            {
+                ExtraGroup g = groups[i];
+                if (g.Source < 0) continue;
+                int owner = MirrorOwner(g.Source, stage);
+                if (owner < 0) continue;
+                int index = i;
+                // The rows as written; an advanced step's at the run's positions (rows that came through the host follow none: such
+                // a step is traced).
+                int writeRows = FollowRows(step, TracedThenRun(g.Rows.Rows,
+                    () => GroupOfRun(index, g) is { Rows.Follows: true } now ? now.Rows.Rows : Array.Empty<int>()));
+                Slot slot = step.Slots[g.Sequence];
+                Tensor comp = ExtraCacheOf(slot.K, owner, 0, step.RankIndex), lid = ExtraCacheOf(slot.K, owner, 1, step.RankIndex);
+                int keys = step.Cont(step.View2(extra, _headDim, g.Records, width * f, ((long)g.Offset * width + 3) * f));
+                int indexKeys = step.Cont(step.View2(extra, _indexerDim, g.Records, width * f, ((long)g.Offset * width + 3 + _headDim) * f));
+                step.Effect(step.Op(GraphOp.SetRows, step.State(lid, kvType, _indexerDim, lid.Sizes[1], 1),
+                    step.Reshape(indexKeys, _indexerDim, g.Records, 1), writeRows));
+                step.Effect(step.Op(GraphOp.SetRows, step.State(comp, kvType, _headDim, comp.Sizes[1], 1),
+                    step.Reshape(keys, _headDim, g.Records, 1), writeRows));
+            }
+        }
+
+        /// <summary>The first <paramref name="n"/> pooled block scores of sequence <paramref name="s"/> in the extra the stage
+        /// received on its device, as a node [n], or -1 where it holds none.</summary>
+        private int CandidateScoresOnDevice(GraphStep step, int s, long n)
+        {
+            if (_receivedDevice is not { } received) return -1;
+            int width = MirrorRowWidth, payload = width - 3;
+            const long f = sizeof(float);
+            foreach (ExtraGroup g in received.Layout)
+            {
+                if (g.Source != CandidateRecord || g.Sequence != s) continue;
+                if (g.Values != n) throw new InvalidOperationException($"{Family}: sequence {s}'s candidate scores are {g.Values} values, not {n}.");
+                int flat = step.Reshape(step.Cont(step.View2(received.Node, payload, g.Records, width * f, ((long)g.Offset * width + 3) * f)),
+                    (long)payload * g.Records);
+                return step.Cont(step.View2(flat, n, 1, n * f, 0));
+            }
+            return -1;
         }
 
         /// <summary>The rows the stages before wrote into a KV source whose readers this stage holds: into this stage's mirror of

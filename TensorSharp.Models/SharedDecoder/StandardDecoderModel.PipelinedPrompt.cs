@@ -140,6 +140,8 @@ namespace TensorSharp.Models
             var handedExtra = new float[stages][];
             var onDevice = new Tensor[stages];
             var onDeviceCarry = new Tensor[stages];
+            var onDeviceExtra = new Tensor[stages];
+            var extraLayouts = new object[stages];
             _forwardSw.Start();
             try
             {
@@ -152,6 +154,7 @@ namespace TensorSharp.Models
                     var outputs = new StepOutputs[n];
                     var inputs = new Tensor[n];
                     var carries = new Tensor[n];
+                    var extras = new Tensor[n];
                     var starts = new int[n][];
                     var counts = new int[n][];
                     var handedRows = new int[n];
@@ -201,7 +204,8 @@ namespace TensorSharp.Models
                                 StepTokens = chunkTokens;
                                 inputs[i] = onDevice[s - 1];
                                 carries[i] = onDeviceCarry[s - 1];
-                                onDevice[s - 1] = onDeviceCarry[s - 1] = null;
+                                extras[i] = onDeviceExtra[s - 1];
+                                onDevice[s - 1] = onDeviceCarry[s - 1] = onDeviceExtra[s - 1] = null;
                             }
                             else
                             {
@@ -219,7 +223,8 @@ namespace TensorSharp.Models
                             var request = new GraphRequest { LastRowLogits = false, PromptChunks = MarksPromptChunks(true, counts[i]) };
                             PrepareWrites(slots, starts[i]);
                             steps[i] = new GraphStep(this, rows, slots, new[] { 0 }, counts[i], starts[i], false, false, record: true);
-                            outputs[i] = EmitStep(steps[i], inputs[i], request, from, to, s == stages - 1, carries[i], s > 0 ? handedExtra[s - 1] : null);
+                            outputs[i] = EmitStep(steps[i], inputs[i], request, from, to, s == stages - 1, carries[i],
+                                s > 0 && extras[i] == null ? handedExtra[s - 1] : null, extras[i], s > 0 ? extraLayouts[s - 1] : null);
                             _stageReplay = null;
                             plans[i] = steps[i].Build(replayable: false, reorder: false);
                             GraphBuilds++;
@@ -234,9 +239,12 @@ namespace TensorSharp.Models
                             CountDeviceRoutes(plans[i], outputs[i]);
                             HandOverDeviceRoutes(plans[i], outputs[i], starts[i], counts[i]);
                             if (s == stages - 1) continue;
-                            handedExtra[s] = outputs[i].ExtraAt > 0 ? (float[])plans[i].Outputs[outputs[i].ExtraAt - 1].Clone() : null;
-                            (onDevice[s], onDeviceCarry[s]) = HandOffStage(s, handedRows[i]);
+                            bool extraKept = _handed != null && s < _handed.Length && _handed[s].Extra != null;
+                            handedExtra[s] = outputs[i].ExtraAt > 0 && !extraKept ? (float[])plans[i].Outputs[outputs[i].ExtraAt - 1].Clone() : null;
+                            (onDevice[s], onDeviceCarry[s], onDeviceExtra[s], extraLayouts[s]) = HandOffStageAll(s, handedRows[i]);
                             if (onDevice[s] != null) continue;
+                            onDeviceExtra[s]?.Dispose();
+                            onDeviceExtra[s] = null;
                             handed[s] = (float[])plans[i].Outputs[outputs[i].Hidden].Clone();
                             handedCarry[s] = outputs[i].CarryAt > 0 ? (float[])plans[i].Outputs[outputs[i].CarryAt - 1].Clone() : null;
                         }
@@ -249,6 +257,7 @@ namespace TensorSharp.Models
                             plans[i]?.Dispose();
                             inputs[i]?.Dispose();
                             carries[i]?.Dispose();
+                            extras[i]?.Dispose();
                         }
                     }
                 }
@@ -262,6 +271,7 @@ namespace TensorSharp.Models
                 {
                     onDevice[s]?.Dispose();
                     onDeviceCarry[s]?.Dispose();
+                    onDeviceExtra[s]?.Dispose();
                 }
                 ReleaseHandedRows();
                 EnterStage(0);
@@ -295,7 +305,7 @@ namespace TensorSharp.Models
                 var kept = new IGraphStageOutputs[steps.Length];
                 for (int i = 0; i < steps.Length; i++)
                     if (steps[i].HandOffOutputs != null && compiled[i] is IGraphStageOutputs so && compiled[i] is not IGraphTensorOutputs)
-                        (kept[i] = so).DeviceOutputs = steps[i].HandOffOutputs;
+                        (kept[i] = so).DeviceOutputs = KeptOutputs(steps[i].HandOffOutputs);
                 EnterStage(first);
                 long started = Stopwatch.GetTimestamp();
                 try { ok = ranked.RunRanked(compiled, runInputs, exactSums: false, out error); }
@@ -312,7 +322,8 @@ namespace TensorSharp.Models
                         if (kept[i] == null) continue;
                         EnterStage(first + i);
                         int[] h = steps[i].HandOffOutputs;
-                        KeepHandedRows(kept[i].TakeOutput(h[0]), h.Length > 1 ? kept[i].TakeOutput(h[1]) : null);
+                        KeepHandedRows(kept[i].TakeOutput(h[0]), HandOffAt(h, 1) is int c and >= 0 ? kept[i].TakeOutput(c) : null,
+                            HandOffAt(h, 2) is int x and >= 0 ? kept[i].TakeOutput(x) : null, steps[i].StageExtraLayout);
                     }
             }
             if (!ok)

@@ -1146,7 +1146,8 @@ namespace TensorSharp.Models
                 for (int o = 0; o < r.CaptureOutputs.Length; o++)
                     if (handOff == null || Array.IndexOf(handOff, o) < 0) ReadRecordedOutput(r.CaptureOutputs[o], cached.Outputs[o]);
                 if (handOff != null)
-                    KeepHandedRows(r.CaptureOutputs[handOff[0]].CopyRef(), handOff.Length > 1 ? r.CaptureOutputs[handOff[1]].CopyRef() : null);
+                    KeepHandedRows(r.CaptureOutputs[handOff[0]].CopyRef(), HandOffAt(handOff, 1) is int c and >= 0 ? r.CaptureOutputs[c].CopyRef() : null,
+                        HandOffAt(handOff, 2) is int x and >= 0 ? r.CaptureOutputs[x].CopyRef() : null, r.Step.StageExtraLayout);
                 return true;
             }
             finally
@@ -1537,8 +1538,9 @@ namespace TensorSharp.Models
             result = null;
             int rows = (int)hidden.Sizes[0], stages = _mesh.Stages, hiddenSize = Config.HiddenSize;
             float[][] captures = request.CaptureLayers.Length > 0 ? new float[request.CaptureLayers.Length][] : null;
-            Tensor input = hidden, carry = null;
+            Tensor input = hidden, carry = null, extraDevice = null;
             float[] extra = null;
+            object extraLayout = null;
             // A row replay over the stages (RowReplay): the stage holding the replay layer cuts the rows, the later ones run the
             // kept rows only.
             (int[] Starts, int[] Keep)? replay = _rankGraphs ? null
@@ -1601,26 +1603,35 @@ namespace TensorSharp.Models
                         };
                         continue;
                     }
-                    Tensor stageInput = input, stageCarry = carry;
+                    Tensor stageInput = input, stageCarry = carry, stageExtraDevice = extraDevice;
                     float[] stageExtra = extra;
+                    object stageExtraLayout = extraLayout;
                     // Each stage keeps its decode step to advance (one replay a stage shape); an advanced step's family inputs made
-                    // from the previous stage's extra values read this run's (StageExtraOfRun).
+                    // from the previous stage's extra values read this run's (StageExtraOfRun), or its layout on the devices.
                     StageExtraOfRun = stageExtra;
+                    StageExtraLayoutOfRun = stageExtraLayout;
+                    // The tensors an advanced step rebinds, in the order the emission takes them (rows, carry, extra).
+                    var advancing = new List<Tensor> { stageInput };
+                    if (stageCarry != null) advancing.Add(stageCarry);
+                    if (stageExtraDevice != null) advancing.Add(stageExtraDevice);
                     CachedGraph graph;
                     StepOutputs outputs;
                     bool owned;
                     try
                     {
                         graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
-                            step => EmitStep(step, stageInput, request, from, to, last, stageCarry, stageExtra), out StepOutputs stageOutputs, out bool stageOwned,
-                            shape: $"{request.Shape}|stage{s}", advanceHidden: request.PositionTable == null ? stageInput : null,
-                            advanceInputs: request.PositionTable == null && stageCarry != null ? new[] { stageInput, stageCarry } : null);
+                            step => EmitStep(step, stageInput, request, from, to, last, stageCarry, stageExtra, stageExtraDevice, stageExtraLayout),
+                            out StepOutputs stageOutputs, out bool stageOwned,
+                            shape: $"{request.Shape}|stage{s}" + (stageExtraDevice != null ? $"|x{stageExtraDevice.ElementCount()}" : ""),
+                            advanceHidden: request.PositionTable == null ? stageInput : null,
+                            advanceInputs: request.PositionTable == null && advancing.Count > 1 ? advancing.ToArray() : null);
                         outputs = stageOutputs;
                         owned = stageOwned;
                     }
                     finally
                     {
                         StageExtraOfRun = null;
+                        StageExtraLayoutOfRun = null;
                     }
                     if (graph == null)
                     {
@@ -1636,7 +1647,9 @@ namespace TensorSharp.Models
                                 if (outputs.Captures[c] >= 0) captures[c] = (float[])graph.Outputs[outputs.Captures[c]].Clone();
                         if (!last)
                         {
-                            extra = outputs.ExtraAt > 0 ? (float[])graph.Outputs[outputs.ExtraAt - 1].Clone() : null;
+                            // An extra the run kept on the device goes on beside the rows (its host array was not written).
+                            bool extraKept = _handed != null && s < _handed.Length && _handed[s].Extra != null;
+                            extra = outputs.ExtraAt > 0 && !extraKept ? (float[])graph.Outputs[outputs.ExtraAt - 1].Clone() : null;
                             // A row replay cut this stage's rows: the next stage takes the kept rows.
                             if (_stageReplay is { Keep: { } keep })
                             {
@@ -1653,17 +1666,23 @@ namespace TensorSharp.Models
                             }
                             // The rows (and carry) the run kept on this stage's device go to the next stage's on the devices;
                             // a backend without that reads them back and they pass through managed arrays, as they always did.
-                            (Tensor nextRows, Tensor nextCarry) = HandOffStage(s, rows);
+                            (Tensor nextRows, Tensor nextCarry, Tensor nextExtra, object nextLayout) = HandOffStageAll(s, rows);
                             if (!ReferenceEquals(input, hidden)) input.Dispose();
                             carry?.Dispose();
                             carry = null;
+                            extraDevice?.Dispose();
+                            extraDevice = null;
+                            extraLayout = null;
                             EnterStage(s + 1);
                             if (nextRows != null)
                             {
                                 input = nextRows;
                                 carry = nextCarry;
+                                extraDevice = nextExtra;
+                                extraLayout = nextLayout;
                                 continue;
                             }
+                            nextExtra?.Dispose();
                             input = CreateFloatTensor((float[])graph.Outputs[outputs.Hidden].Clone(), rows, StreamWidth);
                             CountHostHandOff(input);
                             if (outputs.CarryAt > 0)
@@ -1692,6 +1711,7 @@ namespace TensorSharp.Models
             {
                 if (!ReferenceEquals(input, hidden)) input.Dispose();
                 carry?.Dispose();
+                extraDevice?.Dispose();
                 ReleaseHandedRows();
                 _stageReplay = null;
                 EnterStage(0);
@@ -1706,7 +1726,14 @@ namespace TensorSharp.Models
 
         /// <summary>The rows (and the family's carry) each stage's last run kept on its device for the next stage, by stage
         /// (<see cref="GraphStep.HandOffOutputs"/>): taken by whoever hands them over (<see cref="HandOffStage"/>).</summary>
-        private (Tensor Rows, Tensor Carry)[] _handed;
+        private (Tensor Rows, Tensor Carry, Tensor Extra, object Layout)[] _handed;
+
+        /// <summary>Hand-off output <paramref name="at"/> of <paramref name="handOff"/> ([rows, carry, family extra], -1 or past
+        /// the end: none).</summary>
+        private static int HandOffAt(int[] handOff, int at) => handOff != null && at < handOff.Length ? handOff[at] : -1;
+
+        /// <summary>The outputs <paramref name="handOff"/> keeps on the device (its entries that name one).</summary>
+        private static int[] KeptOutputs(int[] handOff) => handOff == null ? null : Array.FindAll(handOff, o => o >= 0);
 
         /// <summary>Whether stage <paramref name="stage"/>'s rows go to the next local stage on the devices: the stage's executor
         /// hands rows to that stage's device (<see cref="IGraphStageHandoff"/>: direct CUDA's, and the managed executor's
@@ -1718,13 +1745,14 @@ namespace TensorSharp.Models
 
         /// <summary>Keep the rows (and carry) the active stage's run left on its device for the next stage (the caller's
         /// references), in place of any it kept before and nobody took.</summary>
-        private void KeepHandedRows(Tensor rows, Tensor carry)
+        private void KeepHandedRows(Tensor rows, Tensor carry, Tensor extra = null, object layout = null)
         {
-            _handed ??= new (Tensor, Tensor)[Math.Max(1, _mesh?.Stages ?? 1)];
+            _handed ??= new (Tensor, Tensor, Tensor, object)[Math.Max(1, _mesh?.Stages ?? 1)];
             int stage = _activeStage;
             _handed[stage].Rows?.Dispose();
             _handed[stage].Carry?.Dispose();
-            _handed[stage] = (rows, carry);
+            _handed[stage].Extra?.Dispose();
+            _handed[stage] = (rows, carry, extra, layout);
         }
 
         /// <summary>Release rows kept for a hand-off nobody took (a step that failed half way).</summary>
@@ -1735,6 +1763,7 @@ namespace TensorSharp.Models
             {
                 _handed[s].Rows?.Dispose();
                 _handed[s].Carry?.Dispose();
+                _handed[s].Extra?.Dispose();
                 _handed[s] = default;
             }
         }
@@ -1746,25 +1775,37 @@ namespace TensorSharp.Models
         /// </summary>
         private (Tensor Rows, Tensor Carry) HandOffStage(int stage, int rows)
         {
-            if (_handed == null || stage >= _handed.Length || _handed[stage].Rows == null) return (null, null);
-            (Tensor kept, Tensor keptCarry) = _handed[stage];
+            (Tensor moved, Tensor movedCarry, Tensor movedExtra, _) = HandOffStageAll(stage, rows);
+            movedExtra?.Dispose();
+            return (moved, movedCarry);
+        }
+
+        /// <summary><see cref="HandOffStage"/> with the family's stage extra kept beside the rows (<see cref="StageExtraOnDevice"/>):
+        /// on the next stage's device too, with the layout object its emitting step gave it.</summary>
+        private (Tensor Rows, Tensor Carry, Tensor Extra, object Layout) HandOffStageAll(int stage, int rows)
+        {
+            if (_handed == null || stage >= _handed.Length || _handed[stage].Rows == null) return default;
+            (Tensor kept, Tensor keptCarry, Tensor keptExtra, object layout) = _handed[stage];
             _handed[stage] = default;
-            Tensor moved = null, movedCarry = null;
+            Tensor moved = null, movedCarry = null, movedExtra = null;
             try
             {
                 moved = HandOffRows(stage, kept, rows, StreamWidth);
                 if (keptCarry != null) movedCarry = HandOffRows(stage, keptCarry, rows, StageCarryWidth);
-                return (moved, movedCarry);
+                if (keptExtra != null) movedExtra = HandOffRows(stage, keptExtra, 1, checked((int)keptExtra.ElementCount()));
+                return (moved, movedCarry, movedExtra, layout);
             }
             catch
             {
                 moved?.Dispose();
+                movedCarry?.Dispose();
                 throw;
             }
             finally
             {
                 kept.Dispose();
                 keptCarry?.Dispose();
+                keptExtra?.Dispose();
             }
         }
 
@@ -1833,6 +1874,21 @@ namespace TensorSharp.Models
         /// <paramref name="from"/>. Default: none expected. A decode step run again a position on (an advance) traces nothing:
         /// the family's inputs made from these values read the new ones from <see cref="StageExtraOfRun"/> in their refills.</summary>
         protected virtual void TakeStageExtra(GraphStep step, int from, float[] values) { }
+
+        /// <summary>Whether the family's stage extra goes to the next stage on the devices where the executors hand rows over
+        /// there (beside the rows: <see cref="TakeStageExtraOnDevice"/>; the host never reads it). The family then describes its
+        /// extra by a layout object it sets on the emitting step (<see cref="GraphStep.StageExtraLayout"/>).</summary>
+        protected virtual bool StageExtraOnDevice => false;
+
+        /// <summary>The previous stage's extra on this stage's device (<paramref name="extra"/>, an input node of
+        /// <paramref name="floats"/> values), laid out as <paramref name="layout"/> (the emitting step's
+        /// <see cref="GraphStep.StageExtraLayout"/>).</summary>
+        protected virtual void TakeStageExtraOnDevice(GraphStep step, int from, int extra, long floats, object layout)
+            => throw new NotSupportedException($"{Config.Architecture} takes no stage extra on the device.");
+
+        /// <summary>The layout of the stage extra the stage being run receives on the device (traced or advanced), or null: what
+        /// an advanced step's refills check against the layout they were traced with.</summary>
+        protected object StageExtraLayoutOfRun { get; private set; }
 
         /// <summary>The previous stage's <see cref="EmitStageExtra"/> values for the stage step being run (traced or advanced), or
         /// null: what an advanced step's refills of <see cref="TakeStageExtra"/>'s inputs read.</summary>
@@ -2138,7 +2194,7 @@ namespace TensorSharp.Models
         /// <summary>Trace layers [<paramref name="from"/>, <paramref name="to"/>) (one pipeline stage), then
         /// the head when <paramref name="head"/>, else the stage's output rows for the next stage.</summary>
         private StepOutputs EmitStep(GraphStep step, Tensor hidden, GraphRequest request, int from, int to, bool head, Tensor carry = null,
-            float[] extra = null)
+            float[] extra = null, Tensor extraDevice = null, object extraLayout = null)
         {
             _productTaps = CaptureLayersForTests != null ? new Dictionary<string, int>(StringComparer.Ordinal) : null;
             step.PromptChunks = request.PromptChunks;
@@ -2152,6 +2208,11 @@ namespace TensorSharp.Models
                 TakeStageCarry(step, step.HiddenInput(carry ?? throw new InvalidOperationException($"{Config.Architecture}: stage from layer {from} has no carry."),
                     StageCarryWidth, rows));
             if (from > 0 && extra != null) TakeStageExtra(step, from, extra);
+            else if (from > 0 && extraDevice != null)
+            {
+                long floats = extraDevice.ElementCount();
+                TakeStageExtraOnDevice(step, from, step.HiddenInput(extraDevice, floats, 1), floats, extraLayout);
+            }
             var positions = new int[rows];
             for (int s = 0; s < n; s++)
                 for (int i = 0; i < step.Counts[s]; i++) positions[step.First[s] + i] = step.Starts[s] + i + step.Slots[s].RopeDelta;
@@ -2193,7 +2254,8 @@ namespace TensorSharp.Models
                 if (extraNode >= 0) outputs.ExtraAt = step.Output(extraNode, extraFloats) + 1;
                 // The next local stage reads them on its device: they stay on this one's (a run reads them back otherwise).
                 if (HandsOffOnDevice(_activeStage))
-                    step.HandOffOutputs = outputs.CarryAt > 0 ? new[] { outputs.Hidden, outputs.CarryAt - 1 } : new[] { outputs.Hidden };
+                    step.HandOffOutputs = StageExtraOnDevice && outputs.ExtraAt > 0 ? new[] { outputs.Hidden, outputs.CarryAt - 1, outputs.ExtraAt - 1 }
+                        : outputs.CarryAt > 0 ? new[] { outputs.Hidden, outputs.CarryAt - 1 } : new[] { outputs.Hidden };
                 return outputs;
             }
             // A target past the stack taps the stream leaving it.
@@ -5561,11 +5623,12 @@ namespace TensorSharp.Models
                 if (device == null) ran = base.Run(plan);
                 else
                 {
-                    device.DeviceOutputs = HandOffOutputs;
+                    device.DeviceOutputs = KeptOutputs(HandOffOutputs);
                     try { ran = base.Run(plan); }
                     finally { device.DeviceOutputs = null; }
                     if (ran)
-                        _m.KeepHandedRows(device.TakeOutput(HandOffOutputs[0]), HandOffOutputs.Length > 1 ? device.TakeOutput(HandOffOutputs[1]) : null);
+                        _m.KeepHandedRows(device.TakeOutput(HandOffOutputs[0]), HandOffAt(HandOffOutputs, 1) is int c and >= 0 ? device.TakeOutput(c) : null,
+                            HandOffAt(HandOffOutputs, 2) is int x and >= 0 ? device.TakeOutput(x) : null, StageExtraLayout);
                 }
                 CountRun(plan, System.Diagnostics.Stopwatch.GetTimestamp() - started, device != null ? HandOffOutputs : null);
                 _m.CountPaths(Rank >= 0 ? _m.ExecutorFor(_m._mesh.Allocator(_m._activeStage, Rank)) : _m.GraphExecutor);
@@ -5586,6 +5649,9 @@ namespace TensorSharp.Models
             /// stage, a backend whose rows pass through the host). Set by the emission (<see cref="EmitStep(GraphStep, Tensor,
             /// GraphRequest, int, int, bool, Tensor)"/>).</summary>
             internal int[] HandOffOutputs { get; set; }
+
+            /// <summary>The family's description of this step's stage extra (<see cref="StageExtraOnDevice"/>), handed on with it.</summary>
+            internal object StageExtraLayout { get; set; }
 
             private object[] _unstable;
 
