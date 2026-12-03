@@ -60,6 +60,12 @@ namespace TensorSharp.Models
             /// conversation's next turn). Those rows may still be continued, so an adopter of the checkpoint copies it instead
             /// of taking them over (StandardDecoderModel.RowShares.cs).</summary>
             public bool RowsPastTaken;
+            /// <summary>The forward call a row replay measures from (StandardDecoderModel.RowReplay.cs): positions [start, end),
+            /// -1 outside a call.</summary>
+            public int ReplayCallStart = -1, ReplayCallEnd = -1;
+            /// <summary>Spans [begin, end) whose rows the replay layers did not compute (a row replay's skipped positions); a
+            /// rewind whose next window reaches one is refused. Null: none.</summary>
+            public List<(int Begin, int End)> ReplaySkipped;
         }
 
         private static long s_retainSerial;
@@ -343,6 +349,9 @@ namespace TensorSharp.Models
             RopeDelta = _ropeDelta,
             DraftFollowed = _draftFollowed,
             DraftCarry = _draftCarry,
+            ReplayCallStart = _replayCallStart,
+            ReplayCallEnd = _replayCallEnd,
+            ReplaySkipped = _replaySkipped,
         };
 
         private void LoadActive(Slot slot)
@@ -358,6 +367,9 @@ namespace TensorSharp.Models
             _ropeDelta = slot.RopeDelta;
             _draftFollowed = slot.DraftFollowed;
             _draftCarry = slot.DraftCarry;
+            _replayCallStart = slot.ReplayCallStart;
+            _replayCallEnd = slot.ReplayCallEnd;
+            _replaySkipped = slot.ReplaySkipped ?? new();
         }
 
         // The active cache's draft-layer floor (see Slot.DraftStart).
@@ -769,6 +781,7 @@ namespace TensorSharp.Models
             pooled.DraftFollowed = -1;
             pooled.RopeDelta = 0;
             pooled.VerifyRows = 0;
+            pooled.ReplaySkipped = null;
             return pooled;
         }
 

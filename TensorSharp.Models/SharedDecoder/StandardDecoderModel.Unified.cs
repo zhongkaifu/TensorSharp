@@ -653,6 +653,7 @@ namespace TensorSharp.Models
             oldest.DraftFollowed = -1;
             oldest.RopeDelta = 0;
             oldest.VerifyRows = 0;
+            oldest.ReplaySkipped = null;
             RetainedSlotsReclaimed++;
             return oldest;
         }

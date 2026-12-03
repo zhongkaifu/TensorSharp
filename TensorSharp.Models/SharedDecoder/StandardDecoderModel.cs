@@ -1019,6 +1019,7 @@ namespace TensorSharp.Models
             _draftFollowed = -1;
             _ropeDelta = 0;
             _pendingPositionTable = null;
+            _replaySkipped.Clear();
             _cacheSeqLen = 0;
             _linearTicks = _attnTicks = _normTicks = _embTicks = _lmHeadTicks = _logitsCopyTicks = 0;
             _forwardCount = 0;
@@ -1052,6 +1053,10 @@ namespace TensorSharp.Models
             if (!RingsKeepTruncation(_cacheSeqLen, tokenCount))
                 throw new NotSupportedException(
                     $"{Config.Architecture}: its sliding-window rings overwrote positions a {tokenCount}-token history reads (length {_cacheSeqLen}).");
+            if (tokenCount != _cacheSeqLen && ReplaySkipBlocks(_replaySkipped, tokenCount))
+                throw new NotSupportedException(
+                    $"{Config.Architecture}: a {tokenCount}-token history's window reaches positions its row replay skipped.");
+            TrimReplaySkipped(_replaySkipped, tokenCount);
             base.TruncateKVCacheCore(tokenCount);
             foreach (Tensor t in AllCacheTensors(_cacheK)) InvalidateTensorDeviceCache(t);
             foreach (Tensor t in AllCacheTensors(_cacheV)) InvalidateTensorDeviceCache(t);
@@ -1124,6 +1129,7 @@ namespace TensorSharp.Models
             // A refill forwards prompt tokens: its chunks attend as prompt chunks (GraphRequest.PromptChunks).
             bool outer = _promptScope;
             _promptScope = true;
+            bool call = tokens != null && BeginReplayCall(tokens.Length);
             try
             {
                 // Over local whole-layer stages the chunks pipeline: each stage works on its own chunk at once.
@@ -1162,6 +1168,7 @@ namespace TensorSharp.Models
             finally
             {
                 _promptScope = outer;
+                EndReplayCall(call);
             }
         }
 
@@ -1173,7 +1180,15 @@ namespace TensorSharp.Models
                 return tokens.Length > _maxSequenceStepRows
                     ? InRingSteps(tokens, true, (piece, _) => ForwardDistributedPipeline(piece))
                     : ForwardDistributedPipeline(tokens);
-            _logitsBuffer = RunSequence(tokens, wantLogits: true);
+            bool call = BeginReplayCall(tokens.Length);
+            try
+            {
+                _logitsBuffer = RunSequence(tokens, wantLogits: true);
+            }
+            finally
+            {
+                EndReplayCall(call);
+            }
             _forwardCount++;
             return _logitsBuffer;
         }

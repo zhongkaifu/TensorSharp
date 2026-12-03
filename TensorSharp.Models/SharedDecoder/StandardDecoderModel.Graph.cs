@@ -1501,6 +1501,12 @@ namespace TensorSharp.Models
             int rows = (int)hidden.Sizes[0], stages = _mesh.Stages, hiddenSize = Config.HiddenSize;
             float[][] captures = request.CaptureLayers.Length > 0 ? new float[request.CaptureLayers.Length][] : null;
             Tensor input = hidden, carry = null;
+            float[] extra = null;
+            // A row replay over the stages (RowReplay): the stage holding the replay layer cuts the rows, the later ones run the
+            // kept rows only.
+            (int[] Starts, int[] Keep)? replay = _rankGraphs ? null
+                : PlanStagedRowReplay(slots, counts, starts, request, MediaRowsOfStep(rows, slots.Length) != null
+                    || InjectedRowsOfStep(rows, slots.Length) != null || _blockRowsStep);
             try
             {
                 for (int s = 0; s < stages; s++)
@@ -1508,6 +1514,26 @@ namespace TensorSharp.Models
                     EnterStage(s);
                     (int from, int to) = StageLayers(s);
                     bool last = s == stages - 1;
+                    _stageReplay = null;
+                    if (replay is { } plan && to > RowReplay.Layer)
+                    {
+                        bool cuts = from <= RowReplay.Layer;
+                        _stageReplay = (plan.Starts, cuts ? plan.Keep : null);
+                        if (!cuts && rows != System.Linq.Enumerable.Sum(plan.Keep))
+                        {
+                            // The rows a stage after the replay layer runs: each sequence's kept tail.
+                            var keptFirst = new int[counts.Length];
+                            var keptStarts = new int[counts.Length];
+                            int at = 0;
+                            for (int q = 0; q < counts.Length; q++)
+                            {
+                                keptFirst[q] = at;
+                                keptStarts[q] = starts[q] + counts[q] - plan.Keep[q];
+                                at += plan.Keep[q];
+                            }
+                            (rows, first, counts, starts) = (at, keptFirst, (int[])plan.Keep.Clone(), keptStarts);
+                        }
+                    }
                     if (_rankGraphs)
                     {
                         // The stage's tensor-parallel group runs its layers as per-rank graphs; rank 0's stream (every rank's
@@ -1537,9 +1563,10 @@ namespace TensorSharp.Models
                         continue;
                     }
                     Tensor stageInput = input, stageCarry = carry;
+                    float[] stageExtra = extra;
                     // Each stage keeps its decode step to advance (one replay a stage shape).
                     CachedGraph graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
-                        step => EmitStep(step, stageInput, request, from, to, last, stageCarry), out StepOutputs outputs, out bool owned,
+                        step => EmitStep(step, stageInput, request, from, to, last, stageCarry, stageExtra), out StepOutputs outputs, out bool owned,
                         shape: $"{request.Shape}|stage{s}", advanceHidden: request.PositionTable == null ? stageInput : null,
                         advanceInputs: request.PositionTable == null && stageCarry != null ? new[] { stageInput, stageCarry } : null);
                     if (graph == null)
@@ -1556,6 +1583,21 @@ namespace TensorSharp.Models
                                 if (outputs.Captures[c] >= 0) captures[c] = (float[])graph.Outputs[outputs.Captures[c]].Clone();
                         if (!last)
                         {
+                            extra = outputs.ExtraAt > 0 ? (float[])graph.Outputs[outputs.ExtraAt - 1].Clone() : null;
+                            // A row replay cut this stage's rows: the next stage takes the kept rows.
+                            if (_stageReplay is { Keep: { } keep })
+                            {
+                                var keptFirst = new int[counts.Length];
+                                var keptStarts = new int[counts.Length];
+                                int at = 0;
+                                for (int q = 0; q < counts.Length; q++)
+                                {
+                                    keptFirst[q] = at;
+                                    keptStarts[q] = starts[q] + counts[q] - keep[q];
+                                    at += keep[q];
+                                }
+                                (rows, first, counts, starts) = (at, keptFirst, (int[])keep.Clone(), keptStarts);
+                            }
                             // The rows (and carry) the run kept on this stage's device go to the next stage's on the devices;
                             // a backend without that reads them back and they pass through managed arrays, as they always did.
                             (Tensor nextRows, Tensor nextCarry) = HandOffStage(s, rows);
@@ -1598,6 +1640,7 @@ namespace TensorSharp.Models
                 if (!ReferenceEquals(input, hidden)) input.Dispose();
                 carry?.Dispose();
                 ReleaseHandedRows();
+                _stageReplay = null;
                 EnterStage(0);
             }
         }
@@ -1721,6 +1764,22 @@ namespace TensorSharp.Models
         /// <summary>A later stage's carry [<see cref="StageCarryWidth"/>, rows], before its layers.</summary>
         protected virtual void TakeStageCarry(GraphStep step, int carry) { }
 
+        /// <summary>
+        /// A family's values for the next stage beside the stream and the carry, of any size (F32 [<paramref name="floats"/>]): what
+        /// a stage's layers made that a later stage's layers read and that is not a value a row (DeepSeek V4.1: the compressed rows
+        /// its KV sources wrote this step, which a later stage keeps a copy of). -1: none (the default). The next stage's family
+        /// receives them on the host (<see cref="TakeStageExtra"/>) before its layers.
+        /// </summary>
+        protected virtual int EmitStageExtra(GraphStep step, out long floats)
+        {
+            floats = 0;
+            return -1;
+        }
+
+        /// <summary>The previous stage's <see cref="EmitStageExtra"/> values for the step of the stage starting at layer
+        /// <paramref name="from"/>. Default: none expected.</summary>
+        protected virtual void TakeStageExtra(GraphStep step, int from, float[] values) { }
+
         /// <summary>The decoder layers of pipeline stage <paramref name="stage"/>: [from, to).</summary>
         private (int From, int To) StageLayers(int stage)
         {
@@ -1792,7 +1851,7 @@ namespace TensorSharp.Models
                     // last reader, so a step that emits differently (other outputs, another stage) must not share it.
                     string floored = attentionFloors == null ? $"{attentionFloor > 0}" : string.Concat(Array.ConvertAll(attentionFloors, f => f > 0 ? '1' : '0'));
                     kind = $"{rows}|{slots.Length}|{snapshots}|{floored}|{emit.Method.MetadataToken}|{string.Join(",", counts)}|{shape}|{EmissionVariant(counts, starts)}" +
-                        RingWrapVariant(counts, starts) + (FloatProductsForTests ? "|f32" : "");
+                        RingWrapVariant(counts, starts) + RowReplayVariant(slots, counts, starts) + (FloatProductsForTests ? "|f32" : "");
                     // A decode step that could advance runs as the recorded program instead, so it is kept for the next
                     // step to advance (a streamed step keeps nothing: decode would re-emit every node of every step).
                     if (_streamedKinds.Contains(kind) && !advance)
@@ -1971,6 +2030,8 @@ namespace TensorSharp.Models
             public int LastHiddenAt;
             /// <summary>The stage's carry for the next stage (<see cref="StageCarryWidth"/>), plus one (0: none).</summary>
             public int CarryAt;
+            /// <summary>The family's values for the next stage beside the carry (<see cref="EmitStageExtra"/>), plus one (0: none).</summary>
+            public int ExtraAt;
             /// <summary>The logits of the request's <see cref="GraphRequest.LogitRows"/> beside the greedy ids, plus one (0: none).</summary>
             public int RowLogitsAt;
             public int[] RankLogits;   // each rank's slice of the vocabulary (a vocabulary-split head), in rank order
@@ -2016,7 +2077,8 @@ namespace TensorSharp.Models
 
         /// <summary>Trace layers [<paramref name="from"/>, <paramref name="to"/>) (one pipeline stage), then
         /// the head when <paramref name="head"/>, else the stage's output rows for the next stage.</summary>
-        private StepOutputs EmitStep(GraphStep step, Tensor hidden, GraphRequest request, int from, int to, bool head, Tensor carry = null)
+        private StepOutputs EmitStep(GraphStep step, Tensor hidden, GraphRequest request, int from, int to, bool head, Tensor carry = null,
+            float[] extra = null)
         {
             _productTaps = CaptureLayersForTests != null ? new Dictionary<string, int>(StringComparer.Ordinal) : null;
             step.PromptChunks = request.PromptChunks;
@@ -2029,6 +2091,7 @@ namespace TensorSharp.Models
             if (from > 0 && StageCarryWidth > 0)
                 TakeStageCarry(step, step.HiddenInput(carry ?? throw new InvalidOperationException($"{Config.Architecture}: stage from layer {from} has no carry."),
                     StageCarryWidth, rows));
+            if (from > 0 && extra != null) TakeStageExtra(step, from, extra);
             var positions = new int[rows];
             for (int s = 0; s < n; s++)
                 for (int i = 0; i < step.Counts[s]; i++) positions[step.First[s] + i] = step.Starts[s] + i + step.Slots[s].RopeDelta;
@@ -2051,6 +2114,8 @@ namespace TensorSharp.Models
                 Array.Fill(taps, -1);
             }
             RowPruning pruning = PlanRowPruning(step, request, from, to, head);
+            // A family's row replay cuts the step's rows inside its replay layer (RowReplay); not with a cut planned already.
+            if (!pruning.LastRowsOnly) PlanRowReplay(step, request, from, to, head);
             // One device: no partials to sum, and the step itself is the rank that taps and captures.
             EmitBlocks(new ReadOnlySpan<GraphStep>(in step), new Span<int>(ref h), request, new BlockWalk
             {
@@ -2061,8 +2126,11 @@ namespace TensorSharp.Models
             outputs.RouteOutputs = step.RouteOutputs;
             if (!head)
             {
-                outputs.Hidden = step.Output(h, (long)width * rows);
-                if (StageCarryWidth > 0) outputs.CarryAt = step.Output(EmitStageCarry(step), (long)StageCarryWidth * rows) + 1;
+                // (A row replay may have cut the step's rows inside the stage: the next stage takes the kept rows.)
+                outputs.Hidden = step.Output(h, (long)width * step.Rows);
+                if (StageCarryWidth > 0) outputs.CarryAt = step.Output(EmitStageCarry(step), (long)StageCarryWidth * step.Rows) + 1;
+                int extraNode = EmitStageExtra(step, out long extraFloats);
+                if (extraNode >= 0) outputs.ExtraAt = step.Output(extraNode, extraFloats) + 1;
                 // The next local stage reads them on its device: they stay on this one's (a run reads them back otherwise).
                 if (HandsOffOnDevice(_activeStage))
                     step.HandOffOutputs = outputs.CarryAt > 0 ? new[] { outputs.Hidden, outputs.CarryAt - 1 } : new[] { outputs.Hidden };
@@ -2175,7 +2243,10 @@ namespace TensorSharp.Models
                     {
                         int normed = EmitBlockInput(steps[r], layer, h[r], BlockSite.Mixer, out context[r]);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.in", normed, hiddenSize);
+                        bool pruned = steps[r].RowsPruned;
                         block[r] = _recurrentLayer[layer] ? EmitRecurrentMixer(steps[r], layer, normed) : EmitAttention(steps[r], layer, normed);
+                        // A row replay cut the step inside the mixer (ReplayCut): the stream follows.
+                        if (!pruned && steps[r].RowsPruned) h[r] = steps[r].KeptRowsOf(h[r], width);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.out", block[r], hiddenSize);
                     }
                     if (walk.SumsPartials)
@@ -2452,6 +2523,7 @@ namespace TensorSharp.Models
             // the last layer's feed-forward over every row.
             bool vocabHead = _vocabHeadRows != null && request.LastRowLogits && !request.AllRowLogits;
             RowPruning pruning = PlanRowPruning(lead, request, span.From, span.To, span.Head, headReadsCutStream: !vocabHead);
+            if (RowReplay.Active && !lead.IsDecode) NoteRowReplayOff("per-rank (tensor-parallel) steps");
             // Every block's partial is summed over the stage's ranks; rank 0 captures.
             EmitBlocks(steps, h, request, new BlockWalk { From = span.From, To = span.To, SumsPartials = true, Pruning = pruning }, ref outputs);
             if (!span.Head)
@@ -3347,6 +3419,8 @@ namespace TensorSharp.Models
         private int EmitAttention(GraphStep step, int layer, int x)
         {
             EmitAttentionInput(step, layer, x);
+            // A row replay's layer: its attention input ran over every row, the rest of the step runs over the kept rows.
+            x = ReplayCut(step, layer, x);
             int heads = StepHeads(step), kvHeads = StepKvHeads(step, layer), d = KeyDimOf(layer), dv = ValueDimOf(layer), rows = step.Rows;
             const long f = sizeof(float);
             long qDim = (long)heads * d, kDim = (long)kvHeads * d, vDim = (long)kvHeads * dv;
@@ -4404,25 +4478,39 @@ namespace TensorSharp.Models
             /// a mask or operands kept from before takes their last rows (<see cref="LastMaskRow"/>). Prompt steps only: a decode
             /// step's inputs advance in place.
             /// </summary>
-            internal void PruneToLastRows()
+            internal void PruneToLastRows() => PruneToTailRows(null);
+
+            /// <summary>
+            /// From here on the step traces each sequence's last <paramref name="keep"/>[s] rows (null: one row a sequence), at
+            /// their positions: <see cref="PruneToLastRows"/>, and a row replay's cut (<see cref="RowReplay"/>). Values made
+            /// before over every row are cut to the kept rows with <see cref="KeptRowsOf"/>. Prompt steps only: a decode step's
+            /// inputs advance in place.
+            /// </summary>
+            internal void PruneToTailRows(int[] keep)
             {
                 if (RowsPruned) throw new InvalidOperationException("The step's rows are pruned already.");
                 if (IsDecode) throw new InvalidOperationException("A decode step's rows advance in place and are not pruned.");
-                int n = Sequences;
+                int n = Sequences, total = 0;
                 var first = new int[n];
                 var counts = new int[n];
                 var starts = new int[n];
-                var positions = new int[n];
                 for (int s = 0; s < n; s++)
                 {
-                    int last = First[s] + Counts[s] - 1;
-                    first[s] = s;
-                    counts[s] = 1;
-                    starts[s] = Starts[s] + Counts[s] - 1;
-                    positions[s] = PositionValues[last];
+                    int k = keep == null ? 1 : keep[s];
+                    if (k < 1 || k > Counts[s])
+                        throw new ArgumentOutOfRangeException(nameof(keep), $"sequence {s} keeps {k} of its {Counts[s]} rows");
+                    first[s] = total;
+                    counts[s] = k;
+                    starts[s] = Starts[s] + Counts[s] - k;
+                    total += k;
                 }
+                var positions = new int[total];
+                for (int s = 0; s < n; s++)
+                    for (int i = 0; i < counts[s]; i++) positions[first[s] + i] = PositionValues[First[s] + Counts[s] - counts[s] + i];
                 UnprunedCounts = Counts;
-                Rows = n;
+                UnprunedFirst = First;
+                UnprunedRows = Rows;
+                Rows = total;
                 First = first;
                 Counts = counts;
                 Starts = starts;
@@ -4431,6 +4519,40 @@ namespace TensorSharp.Models
                 SetPositions(positions);
                 RowsPruned = true;
             }
+
+            /// <summary>Each sequence's first row before <see cref="PruneToTailRows"/>; null until then.</summary>
+            internal int[] UnprunedFirst { get; private set; }
+
+            /// <summary>The step's rows before <see cref="PruneToTailRows"/> (its <see cref="Rows"/> until then).</summary>
+            internal int UnprunedRows { get; private set; }
+
+            /// <summary>
+            /// <paramref name="x"/> [<paramref name="width"/>, rows as before <see cref="PruneToTailRows"/>] cut to the rows the step
+            /// keeps (each sequence's last ones, in sequence order): a view for one sequence, a gather for several.
+            /// </summary>
+            internal int KeptRowsOf(int x, long width)
+            {
+                if (!RowsPruned) throw new InvalidOperationException("The step's rows are not pruned.");
+                const long f = sizeof(float);
+                if (Sequences == 1)
+                    return View2(x, width, Counts[0], width * f, (long)(UnprunedFirst[0] + UnprunedCounts[0] - Counts[0]) * width * f);
+                var rows = new int[Rows];
+                for (int s = 0; s < Sequences; s++)
+                    for (int i = 0; i < Counts[s]; i++) rows[First[s] + i] = UnprunedFirst[s] + UnprunedCounts[s] - Counts[s] + i;
+                return Op(GraphOp.GetRows, x, ConstantInputI32(rows, Rows));
+            }
+
+            /// <summary>
+            /// A row replay over this step (<see cref="RowReplay"/>): per sequence the first position of its call the replay
+            /// layers compute (-1: every position); null when no sequence of the step replays.
+            /// </summary>
+            internal int[] ReplayStarts { get; set; }
+
+            /// <summary>The rows each sequence keeps from the replay layer on (see <see cref="ReplayStarts"/>).</summary>
+            internal int[] ReplayKeep { get; set; }
+
+            /// <summary>The first position sequence <paramref name="sequence"/>'s replay layers compute in this step's call, or -1.</summary>
+            internal int ReplayStartOf(int sequence) => ReplayStarts == null ? -1 : ReplayStarts[sequence];
 
             /// <summary>Structural causal masks (no host values) of this step and their geometry, for <see cref="LastMaskRow"/>.</summary>
             private Dictionary<int, (int Window, int Start, int Count, int Sequence)> _structuralMasks;
@@ -4617,6 +4739,12 @@ namespace TensorSharp.Models
             public int State(Tensor t, int type, params long[] ne)
             {
                 if (_states.TryGetValue(t, out int node)) return node;
+                // A stage's graph runs on its own device: another stage's state would bind a stale copy on this one.
+                if (_m._mesh is { Stages: > 1 } mesh)
+                    for (int s = 0; s < mesh.Stages; s++)
+                        if (s != _m._activeStage && ReferenceEquals(t.Allocator, mesh.Allocator(s, RankIndex)))
+                            throw new InvalidOperationException($"{_m.Config.Architecture}: stage {_m._activeStage}'s graph binds a state of stage {s} " +
+                                "(a layer reads another stage's cache): it would read a stale copy on this device.");
                 node = TensorLeaf(GraphLeafRole.State, t, type, ne);
                 _states[t] = node;
                 _stateOrder.Add(t);

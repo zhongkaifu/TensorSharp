@@ -301,6 +301,9 @@ namespace TensorSharp.Models
             => target == cached || target == 0 || (target > 0 && target < cached && LayerStatesKeepTruncation(cached, target));
 
         public override bool CanTruncateKVCache(int cachedTokenCount, int targetTokenCount)
+            => (targetTokenCount == cachedTokenCount || !ReplaySkipBlocks(_replaySkipped, targetTokenCount)) && CanTruncateKVCacheOf(cachedTokenCount, targetTokenCount);
+
+        private bool CanTruncateKVCacheOf(int cachedTokenCount, int targetTokenCount)
             => _anyRecurrent
                 ? StatesKeepTruncation(cachedTokenCount, targetTokenCount)
                   && (targetTokenCount == cachedTokenCount || targetTokenCount == 0
@@ -313,6 +316,9 @@ namespace TensorSharp.Models
                 return false;
             // A sliding-window ring that overwrote the positions the next row's window reads cannot rewind there.
             if (!RingsKeepTruncation(_cacheSeqLen, tokenCount))
+                return false;
+            // A row replay's skipped positions the next row's window would read: the caller prefills again.
+            if (tokenCount != _cacheSeqLen && ReplaySkipBlocks(_replaySkipped, tokenCount))
                 return false;
             TruncateKVCacheCore(tokenCount);
             return true;

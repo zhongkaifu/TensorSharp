@@ -128,6 +128,7 @@ namespace TensorSharp.Models
                 {
                     K = slot.K, V = slot.V, Capacity = slot.Capacity, Length = slot.Length, DraftStart = slot.DraftStart,
                     DraftFollowed = -1, RopeDelta = slot.RopeDelta, SharesRows = true,
+                    ReplaySkipped = slot.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null,
                     Recurrent = _anyRecurrent ? TakeCheckpointStates() : null,
                 };
                 NoteDeviceMemoryChanged();
@@ -558,6 +559,7 @@ namespace TensorSharp.Models
                 owner.Length = checkpoint.Length;
                 owner.DraftStart = checkpoint.DraftStart;
                 owner.RopeDelta = checkpoint.RopeDelta;
+                owner.ReplaySkipped = checkpoint.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null;
                 owner.DraftFollowed = -1;
                 owner.DraftCarry?.Dispose();
                 owner.DraftCarry = null;

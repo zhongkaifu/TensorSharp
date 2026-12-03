@@ -197,6 +197,7 @@ namespace TensorSharp.Models
             slot.DraftStart = source.DraftStart;
             slot.DraftFollowed = -1;   // the copy has no carry
             slot.RopeDelta = source.RopeDelta;
+            slot.ReplaySkipped = source.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null;
             if (TryCopySlotOnDevice(source, slot, targetBound: inPlace))
                 return slot;
             SyncToHost(source);
