@@ -153,7 +153,7 @@ namespace TensorSharp.Models
             const long f = sizeof(float);
             int head = _headDim, id = _indexerDim;
             RotarySpec rope = RotaryOf(layer);
-            int ik = step.RmsNorm(step.MatMul(LayerName(layer, "indexer.attn_k.weight"), latent), LayerName(layer, "indexer.k_norm.weight"));
+            int ik = step.RmsNorm(step.MatMul(LayerName(layer, "indexer.attn_k.weight"), latent, n), LayerName(layer, "indexer.k_norm.weight"));
             ik = step.Op(GraphOp.QuantRound, stackalloc[] { RotateTail(step, step.Reshape(ik, id, 1, n), id, 1, n, rope, positions) },
                 stackalloc long[] { Mxfp4 });
             int ck = step.Op(GraphOp.QuantRound, stackalloc[] { RotateTail(step, step.Reshape(latent, head, 1, n), head, 1, n, rope, positions) },
