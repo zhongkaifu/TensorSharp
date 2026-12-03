@@ -556,15 +556,15 @@ namespace TensorSharp.Models
 
         /// <summary>The legacy encoder's precision requests on GGML: every product accumulates in F32 (but a BF16 weight's on
         /// ggml_cuda, whose cuBLAS BF16 product returns F32 already), and the F32 x F32 products (attention, an F32 tower's
-        /// weights) keep F32 operands (ggml-metal's F32 matrix kernels, not its tensor-API ones). ggml-cuda (Ampere and newer)
-        /// and ggml-vulkan refuse the operand request (supports_op): on ggml_cuda the legacy ran those products as its own exact
-        /// cuBLAS product (precise_matmul), the runtime as ggml's; on ggml_vulkan the legacy encoder cannot run at all (it
-        /// requests the operands and refuses the backend's MUL_MAT), the runtime asks for the F32 accumulation only.</summary>
+        /// weights) keep F32 operands: ggml-metal's F32 matrix kernels (not its tensor-API ones), and on ggml_cuda, which refuses
+        /// the request itself on Ampere and newer, TensorSharp's exact F32 product (the graph builder's lowering of the request
+        /// there; the legacy's precise_matmul). ggml-vulkan refuses the operand request too and has no such product: the legacy
+        /// encoder cannot run there at all, the runtime asks it for the F32 accumulation only.</summary>
         private (int Acc, int Src) Precision(bool bf16Weight)
         {
             if (Weights.Backend is not (BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.GgmlCuda or BackendType.GgmlVulkan)) return (0, 0);
             bool cuda = Weights.Backend == BackendType.GgmlCuda;
-            bool operands = Weights.Backend is BackendType.GgmlCpu or BackendType.GgmlMetal;
+            bool operands = Weights.Backend is BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.GgmlCuda;
             if (bf16Weight) return (cuda ? 0 : NetworkBuilder.PrecisionF32Value, 0);
             return (NetworkBuilder.PrecisionF32Value, operands ? NetworkBuilder.PrecisionF32Value : 0);
         }
@@ -671,13 +671,14 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Whether the attention's probabilities enter the values' product as two parts (<see cref="AttendSplit"/>): a BF16 tower
-        /// on an executor whose F32 products round their operands to TF32 (MLX on M5 truncates them; ggml-cuda's cuBLAS on Ampere
-        /// rounds them), where the legacy encoder multiplied in F32. Its other products need nothing: a BF16 tower's weights and
-        /// activations (q, k, v included) are BF16 values, which TF32 holds exactly. Settable (probes measure both).
+        /// on an executor whose F32 products round their operands to TF32 (MLX on M5 truncates them), where the legacy encoder
+        /// multiplied in F32. Its other products need nothing: a BF16 tower's weights and activations (q, k, v included) are BF16
+        /// values, which TF32 holds exactly. ggml_cuda multiplies in F32 itself (<see cref="Precision"/>). Settable (probes
+        /// measure both).
         /// </summary>
         public bool SplitsProbabilities
         {
-            get => _splitsProbabilities ?? (Bf16Activations && (Graph.Executor is MlxGraphExecutor || Weights.Backend == BackendType.GgmlCuda));
+            get => _splitsProbabilities ?? (Bf16Activations && Graph.Executor is MlxGraphExecutor);
             set => _splitsProbabilities = value;
         }
 
