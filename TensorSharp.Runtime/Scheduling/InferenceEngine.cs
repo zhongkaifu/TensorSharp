@@ -314,12 +314,32 @@ namespace TensorSharp.Runtime.Scheduling
                 if (left <= TimeSpan.Zero) break;
                 _preparationEnded.Wait(left);
             }
-            while (_commands.Reader.TryRead(out var cmd))
+            DrainCommands();
+        }
+
+        /// <summary>Apply every queued command, under one hold of the GPU compute lock: commands release model state
+        /// (an abort) and must not run beside a media encoder. One hold rather than one per command, so a burst of
+        /// commands does not re-take the lock again and again past a thread waiting for it.</summary>
+        private void DrainCommands()
+        {
+            if (!_commands.Reader.TryPeek(out _))
+                return;
+            lock (_model.GpuComputeLock)
             {
-                lock (_model.GpuComputeLock)
+                while (_commands.Reader.TryRead(out var cmd))
                     ApplyCommand(cmd);
             }
         }
+
+        /// <summary>
+        /// Before the worker takes the GPU compute lock for a step (or an idle slice): while another thread is registered as
+        /// waiting for it (<see cref="GpuLockWaiters"/>: a request preparing its media), let that thread take it first, for
+        /// at most the executor's <see cref="BatchExecutor.MaxYieldToPreparation"/>. It must happen here, with the lock not
+        /// held: the step holds the lock from admission to the state it commits, and the executor's own yield inside it
+        /// (taken re-entrantly) could only spin out the whole budget while the waiter stayed shut out.
+        /// </summary>
+        private void YieldToGpuLockWaiters()
+            => GpuLockWaiters.YieldToWaiters(_model.GpuComputeLock, _executor.MaxYieldToPreparation);
 
         /// <summary>Idle slices the model ran (tests).</summary>
         internal long IdleSlicesRun => Interlocked.Read(ref _idleSlicesRun);
@@ -339,6 +359,8 @@ namespace TensorSharp.Runtime.Scheduling
                 bool more;
                 // Idle work may run the model's steps: logits a lone step lent a request become its own first.
                 _executor.ReclaimLentLogits();
+                // Slice after slice re-takes the lock: a request preparing its media goes first.
+                YieldToGpuLockWaiters();
                 lock (_model.GpuComputeLock)
                     more = unified.RunIdleSlice();
                 Interlocked.Increment(ref _idleSlicesRun);
@@ -608,11 +630,7 @@ namespace TensorSharp.Runtime.Scheduling
             while (!_shutdownCts.IsCancellationRequested)
             {
                 // Drain queued commands (non-blocking).
-                while (_commands.Reader.TryRead(out var cmd))
-                {
-                    lock (_model.GpuComputeLock)
-                        ApplyCommand(cmd);
-                }
+                DrainCommands();
 
                 // A retired adapter's factors go once its last request has left (finished,
                 // failed or aborted); base-only traffic never sets the flag.
@@ -651,6 +669,11 @@ namespace TensorSharp.Runtime.Scheduling
                 }
 
                 AwaitPreparedSubmissions();
+
+                // A thread waiting for the GPU lock (media preparation) takes it now, between
+                // steps, before this step's admission and forward: the step below holds the lock
+                // throughout, so nobody gets in until it ends.
+                YieldToGpuLockWaiters();
 
                 // Admission materializes model payloads, and completion captures them.
                 // They share the same compute gate as forwarding and media encoders.

@@ -30,26 +30,39 @@ namespace TensorSharp.Runtime.Scheduling
     /// </summary>
     public static class GpuLockWaiters
     {
-        private static readonly ConditionalWeakTable<object, StrongBox<int>> s_waiters = new();
+        private static readonly ConditionalWeakTable<object, Counts> s_waiters = new();
+
+        private sealed class Counts
+        {
+            // Threads registered as waiting for the lock.
+            public int Waiting;
+            // Threads inside YieldToWaiters, holding back for those waiters.
+            public int Yielding;
+        }
 
         /// <summary>Registers the calling thread as waiting for <paramref name="gpuLock"/>; pair
         /// with <see cref="Exit"/> once it holds the lock (or gave up).</summary>
         public static void Enter(object gpuLock)
         {
             ArgumentNullException.ThrowIfNull(gpuLock);
-            Interlocked.Increment(ref s_waiters.GetValue(gpuLock, _ => new StrongBox<int>()).Value);
+            Interlocked.Increment(ref s_waiters.GetValue(gpuLock, _ => new Counts()).Waiting);
         }
 
         public static void Exit(object gpuLock)
         {
             ArgumentNullException.ThrowIfNull(gpuLock);
-            if (s_waiters.TryGetValue(gpuLock, out var box))
-                Interlocked.Decrement(ref box.Value);
+            if (s_waiters.TryGetValue(gpuLock, out var counts))
+                Interlocked.Decrement(ref counts.Waiting);
         }
 
         /// <summary>Threads currently registered as waiting for <paramref name="gpuLock"/>.</summary>
         public static int Count(object gpuLock)
-            => gpuLock != null && s_waiters.TryGetValue(gpuLock, out var box) ? Volatile.Read(ref box.Value) : 0;
+            => gpuLock != null && s_waiters.TryGetValue(gpuLock, out var counts) ? Volatile.Read(ref counts.Waiting) : 0;
+
+        /// <summary>Threads currently inside <see cref="YieldToWaiters"/> for <paramref name="gpuLock"/>, holding
+        /// back so a registered waiter can take it (tests: such a thread never holds the lock).</summary>
+        internal static int YieldingCount(object gpuLock)
+            => gpuLock != null && s_waiters.TryGetValue(gpuLock, out var counts) ? Volatile.Read(ref counts.Yielding) : 0;
 
         /// <summary>
         /// Take <paramref name="gpuLock"/> from a thread that is not the engine worker, as a registered waiter, so the worker
@@ -67,15 +80,27 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>
         /// Called by the engine worker before it takes <paramref name="gpuLock"/> for a step:
         /// while another thread is waiting for the lock, give it the chance to take it, for at
-        /// most <paramref name="maxWait"/>. Free when nobody waits.
+        /// most <paramref name="maxWait"/>. Free when nobody waits, and when the calling thread
+        /// holds the lock already: a waiter has to take the lock to stop waiting, so the wait
+        /// could only spend <paramref name="maxWait"/> with the waiter shut out. Yield before
+        /// the outermost acquisition instead.
         /// </summary>
         public static void YieldToWaiters(object gpuLock, TimeSpan maxWait)
         {
-            if (maxWait <= TimeSpan.Zero || Count(gpuLock) == 0)
+            if (maxWait <= TimeSpan.Zero || Count(gpuLock) == 0 || Monitor.IsEntered(gpuLock))
                 return;
-            long started = Stopwatch.GetTimestamp();
-            while (Count(gpuLock) > 0 && Stopwatch.GetElapsedTime(started) < maxWait)
-                Thread.Sleep(1);
+            Counts counts = s_waiters.GetValue(gpuLock, _ => new Counts());
+            Interlocked.Increment(ref counts.Yielding);
+            try
+            {
+                long started = Stopwatch.GetTimestamp();
+                while (Volatile.Read(ref counts.Waiting) > 0 && Stopwatch.GetElapsedTime(started) < maxWait)
+                    Thread.Sleep(1);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref counts.Yielding);
+            }
         }
     }
 }
