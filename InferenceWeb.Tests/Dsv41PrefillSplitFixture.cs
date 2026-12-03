@@ -73,12 +73,18 @@ internal static class Dsv41PrefillSplitFixture
     /// <summary>The fixture in this process's temp directory, written on first use.</summary>
     public static string Path => Written.Value;
 
-    /// <summary>Writes the checkpoint into <paramref name="dir"/>; returns its path.</summary>
-    public static string Write(string dir)
+    /// <summary>Writes the checkpoint into <paramref name="dir"/>; returns its path. <paramref name="outputGain"/> scales every
+    /// block's output projections (attn_output_b, ffn_down_exps, ffn_down_shexp): below 1 the residual stack contracts, so
+    /// rounding differences between engines stay near their own size instead of compounding (the frozen goldens use 0.25,
+    /// with a file name of their own); 1 writes the bytes this fixture always wrote.
+    /// <paramref name="quantized"/> false writes the Q8_0 projections as F32 (the same values before quantization), so engines
+    /// that agree in arithmetic agree to float rounding.</summary>
+    public static string Write(string dir, float outputGain = 1f, bool quantized = true)
     {
         Directory.CreateDirectory(dir);
-        string path = System.IO.Path.Combine(dir, "deepseek41-prefill-split.gguf");
-        SyntheticGguf.Write(path, Metadata(), Tensors());
+        string name = outputGain == 1f ? "deepseek41-prefill-split" : $"deepseek41-prefill-split-gain{outputGain:0.###}";
+        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + ".gguf");
+        SyntheticGguf.Write(path, Metadata(), Tensors(outputGain, quantized));
         return path;
     }
 
@@ -153,7 +159,7 @@ internal static class Dsv41PrefillSplitFixture
         return kv;
     }
 
-    private static List<Tensor> Tensors()
+    private static List<Tensor> Tensors(float outputGain, bool quantized)
     {
         var t = new List<Tensor>();
         // eng/dsv41-fixture.py's value scales: a projection's standard deviation is 1/sqrt(fan-in).
@@ -162,10 +168,11 @@ internal static class Dsv41PrefillSplitFixture
         Tensor Q8(string name, float std, params int[] dims)
         {
             Tensor tensor = Normal(name, std, dims);
-            tensor.Type = GgmlType.Q8_0;
+            tensor.Type = quantized ? GgmlType.Q8_0 : GgmlType.F32;
             return tensor;
         }
         Tensor Proj(string name, params int[] dims) => Q8(name, 1f / MathF.Sqrt(dims[0]), dims);
+        Tensor OutProj(string name, params int[] dims) => Q8(name, outputGain / MathF.Sqrt(dims[0]), dims);
         Tensor Float(string name, params int[] dims) => Normal(name, 1f / MathF.Sqrt(dims[0]), dims);
         Tensor Norm(string name, params int[] dims) => GenAround(name, 1f, 0.02f * 1.7320508f, dims);
 
@@ -189,7 +196,7 @@ internal static class Dsv41PrefillSplitFixture
             t.Add(Proj(p + "attn_kv.weight", Hidden, head));
             t.Add(Norm(p + "attn_kv_a_norm.weight", head));
             t.Add(Proj(p + "attn_output_a.weight", head * Heads / OGroups, OLoraRank, OGroups));
-            t.Add(Proj(p + "attn_output_b.weight", OLoraRank * OGroups, Hidden));
+            t.Add(OutProj(p + "attn_output_b.weight", OLoraRank * OGroups, Hidden));
             t.Add(Normal(p + "attn_sinks.weight", 0.2f, Heads));
             if (KvSources.Contains(il))
             {
@@ -209,10 +216,10 @@ internal static class Dsv41PrefillSplitFixture
             t.Add(Normal(p + "exp_probs_b.bias", 0.1f, Experts));
             t.Add(Proj(p + "ffn_gate_exps.weight", Hidden, ExpertFf, Experts));
             t.Add(Proj(p + "ffn_up_exps.weight", Hidden, ExpertFf, Experts));
-            t.Add(Proj(p + "ffn_down_exps.weight", ExpertFf, Hidden, Experts));
+            t.Add(OutProj(p + "ffn_down_exps.weight", ExpertFf, Hidden, Experts));
             t.Add(Proj(p + "ffn_gate_shexp.weight", Hidden, ExpertFf));
             t.Add(Proj(p + "ffn_up_shexp.weight", Hidden, ExpertFf));
-            t.Add(Proj(p + "ffn_down_shexp.weight", ExpertFf, Hidden));
+            t.Add(OutProj(p + "ffn_down_shexp.weight", ExpertFf, Hidden));
             if (il == EngramLayer)
             {
                 int rows = (int)EngramPrimes.Sum(v => (long)v);

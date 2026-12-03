@@ -1,0 +1,455 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using TensorSharp;
+using TensorSharp.Models;
+using TensorSharp.Runtime.Speculative;
+using Xunit;
+using Frozen = InferenceWeb.Tests.MuseGlimmerGoldens.Frozen;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// The legacy DeepSeek V4 (<c>deepseek4</c>) and V4.1 (<c>deepseek41</c>) models' outputs on synthetic fixtures, frozen per lane
+/// in stage S0 of the unified-runtime migration (docs/design/deepseek-unified.md section 5), before any stage changes shared
+/// code: one file per lane (backend, runtime identifier and device) under Fixtures/DeepSeek/LegacyGoldens. A case is a
+/// fixture and a script over one cache (a prompt past the window, a prompt past the sparse selection's budget in one call and
+/// in uneven and micro-batch-aligned calls, a rewind, greedy decoding, DSpark drafting and verification); its outputs are the
+/// logits every call returned, each kept whole (base64 of the float bits) with its SHA-256, plus the tokens a greedy or
+/// speculative case chose. The fixtures are written in process (<see cref="Dsv4SyntheticFixture"/>,
+/// <see cref="Dsv41PrefillSplitFixture"/>, <see cref="Dsv41DsparkFixture"/>) and held to the SHA-256 the outputs were frozen
+/// from, so a missing or changed fixture fails instead of skipping.
+///
+/// <para>V4.1 runs YOCO bounded replay by default on the GGML executor (<c>TS_DSV41_YOCO_KEEP</c> unset: keep 140): it is
+/// approximate by design, so every V4.1 case on a GGML lane is frozen twice, exact (<c>TS_DSV41_YOCO_KEEP=0</c>, the case's
+/// name) and as served by default (<c>name@yoco</c>). The managed executor has no YOCO and V4 ignores it.</para>
+///
+/// <para>The lane-to-lane, run-to-run and chunking spreads measured at the freeze are what later stages' bounds derive from
+/// (<see cref="DeepSeekFrozenGoldensTests"/> prints them).</para>
+/// </summary>
+internal static class DeepSeekGoldens
+{
+    internal const string ResourcePrefix = "InferenceWeb.Tests.Fixtures.DeepSeek.LegacyGoldens.";
+
+    /// <summary>The suffix of a case frozen under V4.1's default YOCO bounded replay.</summary>
+    internal const string YocoSuffix = "@yoco";
+
+    // ---------------------------------------------------------------- fixtures
+
+    /// <summary>The fixtures: V4 and V4.1 with Q8_0 projections (the GGML lanes run them on their quantized-activation
+    /// products, as real checkpoints), and the same values in F32 (<c>-f32</c>), where engines that agree in arithmetic agree to
+    /// float rounding, so a later stage's bounds can be tight there.</summary>
+    internal static readonly string[] Fixtures = { "v4", "v41", "v4-f32", "v41-f32" };
+
+    internal static string Architecture(string fixture) => fixture.StartsWith("v41", StringComparison.Ordinal) ? "deepseek41" : "deepseek4";
+
+    internal static bool IsV41(string fixture) => fixture.StartsWith("v41", StringComparison.Ordinal);
+
+    /// <summary>Writes the fixture into <paramref name="dir"/> and returns its path.</summary>
+    internal static string WriteFixture(string fixture, string dir) => fixture switch
+    {
+        "v4" => Dsv4SyntheticFixture.Write(dir),
+        "v4-f32" => Dsv4SyntheticFixture.Write(dir, quantized: false),
+        "v41" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain),
+        "v41-f32" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false),
+        _ => throw new ArgumentOutOfRangeException(nameof(fixture)),
+    };
+
+    /// <summary>The V4.1 fixture's block output scale (<see cref="Dsv41PrefillSplitFixture.Write"/>): with the released attention
+    /// geometry kept, a contracting stack keeps the lanes' and engines' rounding near its own size (the V4 fixture uses the
+    /// same, <see cref="Dsv4SyntheticFixture.OutputGain"/>).</summary>
+    internal const float V41OutputGain = 0.25f;
+
+    /// <summary>The DSpark drafter of the V4.1 fixture.</summary>
+    internal static string WriteDrafter(string dir) => Dsv41DsparkFixture.Write(dir);
+
+    /// <summary>The prompt that crosses every sparse budget: V4.1's ratio-1 indexer keeps 512 of 1,100 rows and its candidate
+    /// filter (65 blocks of 8) prunes; V4's CSA layers select 32 of 150 compressed rows and its HCA layer has 4 rows.</summary>
+    internal static int LongPrompt(string fixture) => IsV41(fixture) ? 1100 : 600;
+
+    // ---------------------------------------------------------------- cases
+
+    /// <summary>What one script returns: the logits of every call in order, and the tokens a greedy or speculative script chose
+    /// (and, for DSpark, the drafter's confidences).</summary>
+    internal sealed record Result(List<float[]> Outputs, int[] Tokens = null, float[] Extra = null);
+
+    /// <summary>A frozen case: the fixture, whether it loads the DSpark drafter, the lanes the legacy model serves it on, and the
+    /// script of calls over one cache.</summary>
+    internal sealed record CaseSpec(string Name, string Fixture, bool Drafter, Func<BackendType, bool> RunsOn, Func<ModelBase, Result> Script);
+
+    private static bool Everywhere(BackendType _) => true;
+    private static bool GgmlOnly(BackendType b) => b != BackendType.Cpu;
+    private static bool GgmlCpuOnly(BackendType b) => b == BackendType.GgmlCpu;
+
+    /// <summary>
+    /// The cases (positions are absolute; the V4.1 window is 128 and its micro-batch 256 on every Mac lane; V4's micro-batch is
+    /// 512 on the managed executor and 1,024 on GGML):
+    /// <list type="bullet">
+    /// <item><c>decode</c>: a 200-token prompt (past the window) in one call, then 8 decode steps.</item>
+    /// <item><c>sparse</c>: <see cref="LongPrompt"/> tokens in one call, then 8 decode steps over the selecting caches.</item>
+    /// <item><c>steps-uneven</c>: the same tokens in calls of 37, 300 and the rest (calls end inside micro-batches), then the same
+    /// decode steps; against <c>sparse</c> it is the chunking spread.</item>
+    /// <item><c>steps-aligned</c> (V4.1): the same tokens in calls of 256, 512 and the rest (every call but the last ends on a
+    /// micro-batch); legacy promises these equal <c>sparse</c> bit for bit on GGML (<see cref="Dsv41PrefillSplitTests"/>).</item>
+    /// <item><c>rewind</c> (V4.1, GGML only: the managed executor cannot truncate): 300 tokens and 4 decode steps, a truncation to
+    /// 290 (V4.1's alignment is 2), the 10 rows again, then 4 decode steps.</item>
+    /// <item><c>greedy</c>: a 48-token prompt, then 40 greedy steps (the tokens are part of the frozen case).</item>
+    /// <item><c>dspark</c> (V4.1 on ggml_cpu, with <see cref="Dsv41DsparkFixture"/>: DSpark is refused on the managed executor and
+    /// on Metal): a 40-token prompt, then six speculation rounds by hand - the block drafted from the greedy anchor (tokens and
+    /// confidences), the verify window's logits, the greedy acceptance, the rewind of the rejected tail.</item>
+    /// <item><c>dspark-greedy</c>: the shared block speculator over the same model, 24 tokens, which must be plain greedy.</item>
+    /// </list>
+    /// </summary>
+    internal static readonly CaseSpec[] Cases =
+    {
+        new("v4/decode", "v4", false, Everywhere, DecodeScript),
+        new("v4/sparse", "v4", false, Everywhere, m => LongScript(m, "v4", null)),
+        new("v4/steps-uneven", "v4", false, Everywhere, m => LongScript(m, "v4", new[] { 37, 300 })),
+        new("v4/greedy", "v4", false, Everywhere, GreedyScript),
+        new("v41/decode", "v41", false, Everywhere, DecodeScript),
+        new("v41/sparse", "v41", false, Everywhere, m => LongScript(m, "v41", null)),
+        new("v41/steps-uneven", "v41", false, Everywhere, m => LongScript(m, "v41", new[] { 37, 300 })),
+        new("v41/steps-aligned", "v41", false, Everywhere, m => LongScript(m, "v41", new[] { 256, 512 })),
+        new("v41/rewind", "v41", false, GgmlOnly, RewindScript),
+        new("v41/greedy", "v41", false, Everywhere, GreedyScript),
+        new("v41/dspark", "v41", true, GgmlCpuOnly, DsparkScript),
+        new("v41/dspark-greedy", "v41", true, GgmlCpuOnly, DsparkGreedyScript),
+        new("v4-f32/decode", "v4-f32", false, Everywhere, DecodeScript),
+        new("v4-f32/sparse", "v4-f32", false, Everywhere, m => LongScript(m, "v4-f32", null)),
+        new("v4-f32/steps-uneven", "v4-f32", false, Everywhere, m => LongScript(m, "v4-f32", new[] { 37, 300 })),
+        new("v41-f32/decode", "v41-f32", false, Everywhere, DecodeScript),
+        new("v41-f32/sparse", "v41-f32", false, Everywhere, m => LongScript(m, "v41-f32", null)),
+        new("v41-f32/steps-uneven", "v41-f32", false, Everywhere, m => LongScript(m, "v41-f32", new[] { 37, 300 })),
+        new("v41-f32/steps-aligned", "v41-f32", false, Everywhere, m => LongScript(m, "v41-f32", new[] { 256, 512 })),
+        new("v41-f32/rewind", "v41-f32", false, GgmlOnly, RewindScript),
+    };
+
+    internal const int DecodeSteps = 8;
+
+    /// <summary>Deterministic token ids over the 256-token vocabulary (xorshift; no model's argmax, so a near-tie cannot change
+    /// what a later call reads).</summary>
+    internal static int[] Tokens(int count, uint seed)
+    {
+        var ids = new int[count];
+        uint state = seed;
+        for (int i = 0; i < count; i++)
+        {
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+            ids[i] = (int)(state % 256);
+        }
+        return ids;
+    }
+
+    private static float[] Keep(float[] logits) => (float[])logits.Clone();
+
+    internal static int ArgMax(float[] row)
+    {
+        int best = 0;
+        for (int i = 1; i < row.Length; i++)
+            if (row[i] > row[best]) best = i;
+        return best;
+    }
+
+    private static Result DecodeScript(ModelBase model)
+    {
+        int[] t = Tokens(200 + DecodeSteps, 0x9E3779B9u);
+        model.ResetKVCache();
+        var outputs = new List<float[]> { Keep(model.Forward(t[..200])) };
+        for (int p = 200; p < t.Length; p++) outputs.Add(Keep(model.Forward(new[] { t[p] })));
+        return new Result(outputs);
+    }
+
+    /// <summary>The long prompt, in one call (<paramref name="cuts"/> null) or in calls ending at <paramref name="cuts"/>'
+    /// running sums and then the rest, then the decode steps. Every variant reads the same tokens.</summary>
+    private static Result LongScript(ModelBase model, string fixture, int[] cuts)
+    {
+        int prompt = LongPrompt(fixture);
+        int[] t = Tokens(prompt + DecodeSteps, 0x2545F491u);
+        model.ResetKVCache();
+        var outputs = new List<float[]>();
+        int at = 0;
+        foreach (int length in cuts ?? Array.Empty<int>())
+        {
+            outputs.Add(Keep(model.Forward(t[at..(at + length)])));
+            at += length;
+        }
+        outputs.Add(Keep(model.Forward(t[at..prompt])));
+        for (int p = prompt; p < t.Length; p++) outputs.Add(Keep(model.Forward(new[] { t[p] })));
+        return new Result(outputs);
+    }
+
+    private static Result RewindScript(ModelBase model)
+    {
+        int[] t = Tokens(300, 0x85EBCA6Bu);
+        int[] extra = Tokens(8, 0xC2B2AE35u);
+        model.ResetKVCache();
+        var outputs = new List<float[]> { Keep(model.Forward(t)) };
+        for (int i = 0; i < 4; i++) outputs.Add(Keep(model.Forward(new[] { extra[i] })));
+        Assert.True(model.TryTruncateKVCache(290), "the rewind to 290 was refused");
+        outputs.Add(Keep(model.Forward(t[290..300])));
+        for (int i = 4; i < 8; i++) outputs.Add(Keep(model.Forward(new[] { extra[i] })));
+        return new Result(outputs);
+    }
+
+    internal const int GreedySteps = 40;
+
+    private static Result GreedyScript(ModelBase model)
+    {
+        int[] t = Tokens(48, 0x1B873593u);
+        model.ResetKVCache();
+        float[] last = Keep(model.Forward(t));
+        var outputs = new List<float[]> { last };
+        var tokens = new int[GreedySteps];
+        for (int i = 0; i < GreedySteps; i++)
+        {
+            tokens[i] = ArgMax(last);
+            last = Keep(model.Forward(new[] { tokens[i] }));
+            outputs.Add(last);
+        }
+        return new Result(outputs, tokens);
+    }
+
+    internal const int DsparkRounds = 6;
+
+    /// <summary>Speculation by hand on the legacy drafter (<see cref="ISpeculativeModel"/>): each round drafts a block from the
+    /// greedy anchor, verifies [anchor, drafts] in one call with every row's logits, accepts the drafts the verify rows' argmax
+    /// confirm and rewinds the rest. Tokens: per round the anchor, the drafts and the accepted count; Extra: the confidences.</summary>
+    private static Result DsparkScript(ModelBase model)
+    {
+        var spec = (ISpeculativeModel)model;
+        Assert.True(spec.HasDraftHead, "the DSpark drafter did not attach");
+        int block = spec.DraftBlockSize;
+        int vocab = model.Config.VocabSize;
+        int[] prompt = Tokens(40, 0x6C8E9CF5u);
+        model.ResetKVCache();
+        var outputs = new List<float[]>();
+        var hidden = new float[Math.Max(1, spec.SpecFeatureSize)];
+        var prefill = new float[vocab];
+        spec.SpecForward(prompt, hidden, prefill, false);
+        float[] last = Keep(prefill);
+        outputs.Add(last);
+        var tokens = new List<int>();
+        var confidences = new List<float>();
+        int length = prompt.Length;
+        for (int round = 0; round < DsparkRounds; round++)
+        {
+            int anchor = ArgMax(last);
+            var drafts = new int[block];
+            var conf = new float[block];
+            int drafted = spec.DraftBlock(anchor, hidden, length, drafts, conf);
+            Assert.InRange(drafted, 1, block);
+            int window = Math.Min(drafted, spec.SpecMaxDraftTokens);
+            int[] verify = new[] { anchor }.Concat(drafts.Take(window)).ToArray();
+            var rows = new float[verify.Length * vocab];
+            spec.SpecForward(verify, new float[verify.Length * Math.Max(1, spec.SpecFeatureSize)], rows, true);
+            int accepted = 0;
+            while (accepted < window && ArgMax(rows[(accepted * vocab)..((accepted + 1) * vocab)]) == drafts[accepted]) accepted++;
+            for (int r = 0; r < verify.Length; r++) outputs.Add(rows[(r * vocab)..((r + 1) * vocab)]);
+            tokens.Add(anchor);
+            tokens.AddRange(drafts.Take(drafted));
+            tokens.Add(accepted);
+            confidences.AddRange(conf.Take(drafted));
+            length += 1 + accepted;
+            if (accepted < window) spec.SpecRewindCache(length);
+            last = rows[(accepted * vocab)..((accepted + 1) * vocab)];
+        }
+        return new Result(outputs, tokens.ToArray(), confidences.ToArray());
+    }
+
+    internal const int DsparkGreedyTokens = 24;
+
+    /// <summary>The shared block speculator (<see cref="SpeculativeDecoder"/>) over the legacy drafter: its output must be plain
+    /// greedy (asserted here, against a plain run on the same model). Outputs: the plain run's logits; Tokens: the tokens, then
+    /// drafted and accepted counts.</summary>
+    private static Result DsparkGreedyScript(ModelBase model)
+    {
+        var spec = (ISpeculativeModel)model;
+        int[] prompt = Tokens(40, 0x6C8E9CF5u);
+        model.ResetKVCache();
+        float[] last = Keep(model.Forward(prompt));
+        var outputs = new List<float[]> { last };
+        var plain = new List<int>();
+        for (int i = 0; i < DsparkGreedyTokens; i++)
+        {
+            plain.Add(ArgMax(last));
+            if (i + 1 < DsparkGreedyTokens)
+            {
+                last = Keep(model.Forward(new[] { plain[^1] }));
+                outputs.Add(last);
+            }
+        }
+        model.ResetKVCache();
+        var decoder = new SpeculativeDecoder(spec, new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.Block,
+            MaxDraftTokens = Dsv41DsparkFixture.BlockSize - 1, MaxDraftTokensExplicit = true, MinDraftProb = 0f,
+        }) { AdaptiveSpeculation = false, PrefillChunkSize = 32 };
+        List<int> speculative = decoder.GenerateGreedy(prompt, DsparkGreedyTokens, isStopToken: _ => false);
+        Assert.True(decoder.TokensDrafted > 0, "the block speculator drafted nothing");
+        Assert.Equal(plain, speculative);
+        return new Result(outputs, plain.Concat(new[] { (int)decoder.TokensDrafted, (int)decoder.TokensAccepted }).ToArray());
+    }
+
+    /// <summary>The KV cache type every case runs with (flow-scoped, so no other test sees it); legacy DeepSeek stores F16.</summary>
+    internal const KvCacheDtype CaseKvDtype = KvCacheDtype.F16;
+
+    // ---------------------------------------------------------------- the store
+
+    /// <summary>A frozen case on one lane: the fixture (and drafter) it ran on, the KV cache type, its outputs and tokens.</summary>
+    internal sealed record Case(string Lane, string FixtureSha256, string DrafterSha256, string KvDtype, Frozen[] Outputs, int[] Tokens, float[] Extra);
+
+    internal static JsonObject CaseJson(string fixtureSha, string drafterSha, Result result) => new()
+    {
+        ["fixtureSha256"] = fixtureSha,
+        ["drafterSha256"] = drafterSha,
+        ["kvDtype"] = CaseKvDtype.ToString(),
+        ["tokens"] = result.Tokens == null ? null : new JsonArray(result.Tokens.Select(t => (JsonNode)t).ToArray()),
+        ["extra"] = result.Extra == null ? null : new JsonArray(result.Extra.Select(v => (JsonNode)(double)v).ToArray()),
+        ["outputs"] = new JsonArray(result.Outputs.Select(o => (JsonNode)Frozen.Of(o).ToJson()).ToArray()),
+    };
+
+    private static readonly Lazy<Dictionary<string, Dictionary<string, Case>>> s_lanes = new(Load);
+
+    private static Dictionary<string, Dictionary<string, Case>> Load()
+    {
+        var lanes = new Dictionary<string, Dictionary<string, Case>>(StringComparer.Ordinal);
+        var asm = typeof(DeepSeekGoldens).Assembly;
+        foreach (string name in asm.GetManifestResourceNames().Where(n => n.StartsWith(ResourcePrefix, StringComparison.Ordinal)))
+        {
+            using Stream s = asm.GetManifestResourceStream(name)!;
+            using JsonDocument doc = JsonDocument.Parse(s);
+            string lane = doc.RootElement.GetProperty("lane").GetString();
+            lanes[lane] = ParseCases(lane, doc.RootElement.GetProperty("cases"));
+        }
+        return lanes;
+    }
+
+    internal static Dictionary<string, Case> ParseCases(string lane, JsonElement cases)
+    {
+        var parsed = new Dictionary<string, Case>(StringComparer.Ordinal);
+        foreach (JsonProperty c in cases.EnumerateObject())
+        {
+            JsonElement v = c.Value;
+            int[] tokens = v.TryGetProperty("tokens", out JsonElement tk) && tk.ValueKind == JsonValueKind.Array
+                ? tk.EnumerateArray().Select(x => x.GetInt32()).ToArray() : null;
+            float[] extra = v.TryGetProperty("extra", out JsonElement ex) && ex.ValueKind == JsonValueKind.Array
+                ? ex.EnumerateArray().Select(x => (float)x.GetDouble()).ToArray() : null;
+            string drafter = v.TryGetProperty("drafterSha256", out JsonElement d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
+            parsed[c.Name] = new Case(lane, v.GetProperty("fixtureSha256").GetString(), drafter, v.GetProperty("kvDtype").GetString(),
+                v.GetProperty("outputs").EnumerateArray().Select(Frozen.FromJson).ToArray(), tokens, extra);
+        }
+        return parsed;
+    }
+
+    internal static IReadOnlyCollection<string> Lanes => s_lanes.Value.Keys;
+
+    internal static IReadOnlyDictionary<string, Case> CasesOf(string lane) => s_lanes.Value[lane];
+
+    /// <summary>The lane a backend runs on here (<see cref="MuseGlimmerGoldens.LaneKey"/>). Legacy DeepSeek runs ggml_metal from a
+    /// process pinned to ggml_cpu, where the Metal device cannot be named; on Apple silicon the Metal device is the chip, which
+    /// is the CPU's name.</summary>
+    internal static string LaneKey(BackendType backend)
+    {
+        string lane = MuseGlimmerGoldens.LaneKey(backend);
+        if (backend == BackendType.GgmlMetal && lane.EndsWith("|?", StringComparison.Ordinal) && OperatingSystem.IsMacOS())
+            lane = lane[..^1] + MuseGlimmerGoldens.LaneKey(BackendType.Cpu).Split('|')[2];
+        return lane;
+    }
+
+    /// <summary>The backend part of a lane key (<c>cpu</c>, <c>ggml_cpu</c>, <c>ggml_metal</c>, ...).</summary>
+    internal static string BackendOf(string lane) => lane.Split('|')[0];
+
+    /// <summary>The names a lane must hold: every case its backend serves, and on a GGML lane every V4.1 case but DSpark's
+    /// again under YOCO's default (DSpark's drafter reads layers YOCO would skip, so the loader turns YOCO off with it).</summary>
+    internal static IEnumerable<string> RequiredNames(BackendType backend)
+    {
+        foreach (CaseSpec spec in Cases.Where(c => c.RunsOn(backend)))
+        {
+            yield return spec.Name;
+            if (backend != BackendType.Cpu && IsV41(spec.Fixture) && !spec.Drafter)
+                yield return spec.Name + YocoSuffix;
+        }
+    }
+
+    internal static BackendType BackendTypeOf(string backendName) => backendName switch
+    {
+        "cpu" => BackendType.Cpu,
+        "ggml_cpu" => BackendType.GgmlCpu,
+        "ggml_metal" => BackendType.GgmlMetal,
+        "ggml_cuda" => BackendType.GgmlCuda,
+        "ggml_vulkan" => BackendType.GgmlVulkan,
+        "cuda" => BackendType.Cuda,
+        "mlx" => BackendType.Mlx,
+        _ => throw new ArgumentOutOfRangeException(nameof(backendName)),
+    };
+
+    /// <summary>The frozen case for this lane; where this lane was never frozen, the same backend's on this runtime identifier
+    /// first, then the same backend's on another one. Never another backend's: lanes are not compared with each other (each
+    /// backend rounds its own way, docs/design/deepseek-unified.md section 6). Null when the backend was never frozen.</summary>
+    internal static Case Find(string caseName, string lane)
+    {
+        var all = s_lanes.Value;
+        if (all.TryGetValue(lane, out var mine) && mine.TryGetValue(caseName, out Case exact)) return exact;
+        string[] parts = lane.Split('|');
+        foreach (var (key, cases) in all.Where(kv => kv.Key.Split('|')[0] == parts[0])
+                     .OrderBy(kv => kv.Key.Split('|').ElementAtOrDefault(1) == parts.ElementAtOrDefault(1) ? 0 : 1)
+                     .ThenBy(kv => kv.Key, StringComparer.Ordinal))
+            if (cases.TryGetValue(caseName, out Case c)) return c;
+        return null;
+    }
+
+    /// <summary>
+    /// Holds <paramref name="got"/> to the frozen case: byte for byte when <paramref name="bytes"/>, else every output within
+    /// <paramref name="bound"/> in relative L2 and in largest difference over the largest frozen magnitude; a greedy or
+    /// speculative case's tokens must be the frozen ones (a later stage that compares a different engine applies the near-tie
+    /// rule of docs/design/deepseek-unified.md section 6.1 instead, from the frozen logits). Returns a line saying what was
+    /// checked.
+    /// </summary>
+    internal static string Check(Case frozen, string caseName, string fixtureSha, string drafterSha, Result got, bool bytes, double bound)
+    {
+        Assert.True(frozen != null, $"no frozen legacy output for {caseName} on this backend (lanes: {string.Join("; ", Lanes)}); " +
+            "freeze this lane with eng/validation/freeze-deepseek-goldens.sh");
+        Assert.True(frozen.FixtureSha256 == fixtureSha,
+            $"{caseName}: the synthetic fixture is not the one the legacy outputs were frozen from ({fixtureSha} vs {frozen.FixtureSha256}); " +
+            "a fixture generator change needs new reference outputs");
+        Assert.True(frozen.DrafterSha256 == drafterSha, $"{caseName}: the drafter is not the one the outputs were frozen with");
+        Assert.Equal(frozen.Outputs.Length, got.Outputs.Count);
+        double worstL2 = 0, worstMax = 0;
+        for (int i = 0; i < got.Outputs.Count; i++)
+        {
+            Frozen want = frozen.Outputs[i];
+            Assert.All(got.Outputs[i], v => Assert.True(float.IsFinite(v), $"{caseName} output {i}: a non-finite logit"));
+            if (bytes)
+            {
+                Assert.True(want.Sha256 == MuseGlimmerGoldens.Sha(got.Outputs[i]),
+                    $"{caseName} output {i}: not the bytes frozen on {frozen.Lane} (relL2 {MuseGlimmerGoldens.Distance(want.Values, got.Outputs[i]).RelL2:E3})");
+                continue;
+            }
+            var (relL2, relMax) = MuseGlimmerGoldens.Distance(want.Values, got.Outputs[i]);
+            worstL2 = Math.Max(worstL2, relL2);
+            worstMax = Math.Max(worstMax, relMax);
+            Assert.True(relL2 <= bound && relMax <= bound,
+                $"{caseName} output {i}: relL2 {relL2:E3}, largest difference {relMax:E3} of the largest frozen value, from the " +
+                $"outputs frozen on {frozen.Lane}; bound {bound:E1}");
+        }
+        if (frozen.Tokens != null || got.Tokens != null)
+            Assert.True(frozen.Tokens != null && got.Tokens != null && frozen.Tokens.SequenceEqual(got.Tokens),
+                $"{caseName}: tokens {Show(got.Tokens)} are not the ones frozen on {frozen.Lane}: {Show(frozen.Tokens)}");
+        if (bytes && frozen.Extra != null)
+            Assert.True(got.Extra != null && frozen.Extra.SequenceEqual(got.Extra), $"{caseName}: the drafter's confidences moved");
+        return bytes
+            ? $"{caseName}: {got.Outputs.Count} outputs byte for byte the ones frozen on this lane"
+            : $"{caseName}: {got.Outputs.Count} outputs within {bound:E1} of the ones frozen on {frozen.Lane} (worst relL2 {worstL2:E3}, largest difference {worstMax:E3})";
+    }
+
+    private static string Show(int[] tokens) => tokens == null ? "(none)" : string.Join(",", tokens);
+}
