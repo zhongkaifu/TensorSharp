@@ -337,17 +337,18 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
                 catch (...) { fail(std::string(name) + ": the upload failed"); }
                 for (FILE* f : files) if (f != nullptr) std::fclose(f);
             };
+            // Every reader on a thread of its own: a copy makes its device current on the calling thread (ggml-cuda's
+            // set_tensor), and the caller's current device must stay as it was.
             std::vector<std::thread> pool;
-            pool.reserve(static_cast<std::size_t>(readers) - 1);
+            pool.reserve(static_cast<std::size_t>(readers));
             try
             {
-                for (int k = 1; k < readers; k++) pool.emplace_back(worker, k);
+                for (int k = 0; k < readers; k++) pool.emplace_back(worker, k);
             }
             catch (...)
             {
                 fail(std::string(name) + ": the reader threads could not be started");
             }
-            worker(0);
             for (std::thread& th : pool) th.join();
             if (failed.load()) throw std::runtime_error(error);
         }
