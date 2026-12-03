@@ -3403,14 +3403,28 @@ namespace TensorSharp.Models
         /// <summary>Per layer: whether a later layer shares its cache (its operands are kept for the step's sharers).</summary>
         private bool[] _kvSharers = Array.Empty<bool>();
 
-        /// <summary>A KV-shared layer attends its source's operands of the same step, so whole-layer stages keep the two together.</summary>
+        /// <summary>A KV-shared layer attends its source's operands of the same step, so whole-layer stages keep the two together,
+        /// on this node's devices and across the nodes of a pipeline (another node's stage holds neither operand). Checked
+        /// before any weight is loaded; the planners already keep both on one stage (LayerCutAllowed), so this guards a plan
+        /// made elsewhere.</summary>
         private void ValidateSharedKvStages()
         {
-            if (_mesh.Stages <= 1) return;
+            LayerSplitPlan plan = LayerPlacement;
             for (int l = 0; l < Config.NumLayers; l++)
-                if (SharesKv(l) && _mesh.StageOf(l) != _mesh.StageOf(KvSourceOf(l)))
-                    throw new NotSupportedException($"{Config.Architecture}: layer {l} shares layer {KvSourceOf(l)}'s K/V, which another " +
+            {
+                if (!SharesKv(l)) continue;
+                int source = KvSourceOf(l);
+                bool here = plan == null || plan.Owns(l), sourceHere = plan == null || plan.Owns(source);
+                if (here != sourceHere)
+                    throw new NotSupportedException($"{Config.Architecture}: layer {l} shares layer {source}'s K/V, but the pipeline " +
+                        $"puts them on different nodes (this node owns layers [{plan.FirstLayer}, {plan.EndLayer})); every KV-shared " +
+                        "layer must stay on its source's node and stage.");
+                // Both on another node: that node checks them. (The mesh's stage of a layer is only defined for this node's.)
+                if (!here || _mesh.Stages <= 1) continue;
+                if (_mesh.StageOf(l) != _mesh.StageOf(source))
+                    throw new NotSupportedException($"{Config.Architecture}: layer {l} shares layer {source}'s K/V, which another " +
                         $"whole-layer stage holds ({_mesh.Stages} stages); use fewer stages so that every KV-shared layer stays with its source.");
+            }
         }
 
         private void MarkKvSharers()

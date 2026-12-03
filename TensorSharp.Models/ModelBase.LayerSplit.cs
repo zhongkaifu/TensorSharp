@@ -44,11 +44,22 @@ public abstract partial class ModelBase
             }
             if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
         }
-        if (topology != null)
-            LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast);
-        else if (balanceWeightBytes)
-            LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, LayerCutAllowed);
-        else LayerPlacement = new LayerSplitPlan(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast);
+        // Every planner keeps the model's cut rule (LayerCutAllowed) on every boundary, between nodes as between a node's
+        // stages: the topology planner and the even split used to drop it, so a node boundary could separate a KV-shared layer
+        // from the layer whose K/V it reads.
+        try
+        {
+            if (topology != null)
+                LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast, LayerCutAllowed);
+            else if (balanceWeightBytes)
+                LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, LayerCutAllowed);
+            else LayerPlacement = LayerSplitPlan.CreateEven(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast, LayerCutAllowed);
+        }
+        catch (ArgumentException e) when (e.ParamName == null)
+        {
+            // No legal split: refused before any device memory is spent, naming the layers that must stay together.
+            throw new ModelLoadRefusedException($"{Config.Architecture}: the layer split cannot be placed. {e.Message}");
+        }
         if (topology is { IsUniform: false })
             Console.WriteLine($"  Layer plan over nodes of different shapes: this node (pipeline position {LayerPlacement.StageIndex}) " +
                 $"owns layers [{LayerPlacement.FirstLayer}, {LayerPlacement.EndLayer}) of {Config.NumLayers}.");
