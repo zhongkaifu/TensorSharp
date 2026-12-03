@@ -127,8 +127,8 @@ public sealed class TextLoraBindingTests : IDisposable
         // Same plan (its log line printed once), same tensors (uploaded once).
         Assert.Same(binding, model.PlanTextLora(adapter));
         Assert.True(binding.TryGetFactors(LoraProbeModel.Target, out var again));
-        Assert.Same(factors.AT, again.AT);
-        Assert.Same(factors.BT, again.BT);
+        Assert.Same(factors.A, again.A);
+        Assert.Same(factors.B, again.B);
         Assert.Equal(new IRequestAdapter[] { adapter }, model.BoundAdapters);
     }
 
@@ -256,7 +256,7 @@ public sealed class TextLoraBindingTests : IDisposable
 
         Assert.False(plan.IsApplicable);
         Assert.NotNull(plan.ModelRefusal);
-        Assert.Contains("nemotron_h, mistral3 and hunyuan-dense", plan.RefusalMessage);
+        Assert.Contains("nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe", plan.RefusalMessage);
         Assert.Empty(plan.AppliedTargets);
     }
 

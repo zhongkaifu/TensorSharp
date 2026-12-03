@@ -586,6 +586,15 @@ M5 Pro（48 GB）实测：Qwen3.8-27B GGUF，DFlash2 Q4_K_M 草稿模型（`--sp
 
 投机在单设备、`--tp`（按 rank 的图）以及多节点流水线（驱动节点运行最后一个 stage 并在那里起草）上都可用。`--spec-draft` 限制每步的草稿数，引擎的调速器在投机不划算时暂停它。
 
+## 12a. 文本 LoRA 适配器
+
+`qwen35` 与 `qwen35moe` 检查点（Qwen 3.5、3.6 与 3.8）在单设备、cpu、ggml_cpu、ggml_cuda 或 cuda 后端上接受文本 LoRA 适配器（`--loras-dir`、`/v1/loras`、请求的 `lora`），在 `--tp` 或 `--layer-split` 下拒绝。被适配的权重：
+- 全注意力层的 `attn_q`（查询及其门控）、`attn_k` 与 `attn_v`（加载时融合为 `attn_qkv`）以及 `attn_output`
+- 每个稠密 FFN 的 `ffn_gate` 与 `ffn_up`（加载时融合为 `ffn_gate_up`）以及 `ffn_down`
+- 独立（untied）的 LM head（`output`）
+
+作用于 Gated DeltaNet 层投影（其打包的输入投影按行块运行）、专家或其他任何权重的适配器会被拒绝，返回点名这些模块的 400。增量在该步的图内施加（`AppliesTextLoraInGraphs`）：被适配的稠密 FFN 按各自的乘积运行，而不是作为 `SwigluFfn` 区域（其内核自行读取权重）。适配器的 decode 步与基础步一样，无需重新追踪即可再次运行它自己保留的步；若计划中的权重被跳过，前向审计会抛出异常。适配器步不启用投机，因此适配器请求每步解码一个 token。已在合成模型上对照合并权重的孪生模型验证（`TextLoraModelParityTests`，覆盖 cpu、ggml_cuda 与 cuda，F32 与 BF16 权重；`TextLoraPlanTests`），Hugging Face 为 Qwen3.8-27B 提供的 OpenCode harness 适配器（rank 32，作用于注意力层的 q/k/v/o 以及每层的 gate/up/down）可在 NVFP4 检查点上加载。详见[设计文档](../design/logprobs-lora-moe-runtime-features.md) §2.2。
+
 ## 13. 输出解析器与聊天模板
 
 - `Qwen35OutputParser` 继承 `ChatMlOutputParser`，wire 格式为：`<think> ... </think>` 表示思维链，`<tool_call>{"name": "...", "arguments": {...}}</tool_call>` 表示工具调用。

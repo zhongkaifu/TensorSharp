@@ -802,6 +802,26 @@ Speculation runs on one device, under `--tp` (per-rank graphs) and across a mult
 driver runs the last stage and drafts there). `--spec-draft` caps the drafts a step takes, and the
 engine's governor parks speculation while it does not pay.
 
+## 12a. Text LoRA adapters
+
+`qwen35` and `qwen35moe` checkpoints (Qwen 3.5, 3.6 and 3.8) take text LoRA adapters (`--loras-dir`, `/v1/loras`, a
+request's `lora`) on one device with the cpu, ggml_cpu, ggml_cuda or cuda backend, and refuse them under `--tp` or
+`--layer-split`. The adapted weights:
+- the full-attention layers' `attn_q` (the queries and their gates), `attn_k` and `attn_v` (fused into `attn_qkv` at
+  load) and `attn_output`
+- every dense FFN's `ffn_gate` and `ffn_up` (fused into `ffn_gate_up` at load) and `ffn_down`
+- an untied LM head (`output`)
+
+An adapter on a Gated DeltaNet layer's projections (its packed in-projection runs as row blocks), on the experts or on
+anything else is refused with a 400 that names the modules. The deltas are applied inside the step's graph
+(`AppliesTextLoraInGraphs`): a dense FFN that an adapter adapts runs as its products, not as the `SwigluFfn` region
+whose kernel reads the weights itself. An adapter's decode steps run its own kept step again without a trace, as base
+steps do, and the forward audit throws if a planned weight was skipped. Speculation is off for adapter steps, so an
+adapter request decodes a token a step. This is validated on synthetic models against a merged-weights twin
+(`TextLoraModelParityTests` on cpu, ggml_cuda and cuda, F32 and BF16 weights; `TextLoraPlanTests`), and Hugging Face's
+OpenCode harness adapter for Qwen3.8-27B (rank 32 on the attention layers' q/k/v/o and every layer's gate/up/down) loads
+on the NVFP4 checkpoint. Details: [design doc](../design/logprobs-lora-moe-runtime-features.md) §2.2.
+
 ## 13. Output parser and chat template
 
 - `Qwen35OutputParser` inherits `ChatMlOutputParser`, so the wire format is
