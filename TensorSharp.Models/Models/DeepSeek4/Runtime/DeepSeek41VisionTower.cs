@@ -634,9 +634,15 @@ namespace TensorSharp.Models
         /// Whether the attention's probabilities enter the values' product as two parts (<see cref="AttendSplit"/>): a BF16 tower
         /// on an executor whose F32 products round their operands to TF32 (MLX on M5 truncates them; ggml-cuda's cuBLAS on Ampere
         /// rounds them), where the legacy encoder multiplied in F32. Its other products need nothing: a BF16 tower's weights and
-        /// activations (q, k, v included) are BF16 values, which TF32 holds exactly.
+        /// activations (q, k, v included) are BF16 values, which TF32 holds exactly. Settable (probes measure both).
         /// </summary>
-        private bool SplitsProbabilities => Bf16Activations && (Graph.Executor is MlxGraphExecutor || Weights.Backend == BackendType.GgmlCuda);
+        public bool SplitsProbabilities
+        {
+            get => _splitsProbabilities ?? (Bf16Activations && (Graph.Executor is MlxGraphExecutor || Weights.Backend == BackendType.GgmlCuda));
+            set => _splitsProbabilities = value;
+        }
+
+        private bool? _splitsProbabilities;
 
         /// <summary>
         /// Attention as products where F32 products take TF32 operands: the scores of BF16 q and k (exact in TF32), softmax in F32,
