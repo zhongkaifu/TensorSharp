@@ -264,18 +264,25 @@ public sealed class UnifiedGreedyRowsTests : IDisposable
             Assert.True(unified.TryForwardUnified(rows, next.Select(t => new[] { t }).ToArray(), (int[])starts.Clone(), new float[4][]));
             return;
         }
-        int advancesBefore = model.DecodeAdvances, replaysBefore = model.GraphReplays;
+        // Replays (a kept decode plan advanced, or a recording relaunched) of the plain logits steps and of the greedy-rows
+        // steps, counted apart: a greedy-rows step replays wherever the plain step does on this executor.
+        int referenceReplays = 0, rowReplays = 0;
+        int Replays() => model.DecodeAdvances + model.GraphReplays;
         foreach (bool[] pattern in Patterns)
         {
             tokens = next.Select(t => new[] { t }).ToArray();
+            int before = Replays();
             Assert.True(unified.TryForwardUnified(reference, tokens, (int[])starts.Clone(), logits));
+            referenceReplays += Replays() - before;
             float[][] expected = logits.Select(l => (float[])l.Clone()).ToArray();
             int[] ids = expected.Select(l => Argmax(l, suppressed)).ToArray();
 
             var picked = new int[4];
             var rowLogits = new float[4][];
             long outputBytes = model.Census.OutputBytes, runs = model.Census.Runs;
+            before = Replays();
             Assert.True(unified.TryForwardUnifiedGreedyRows(rows, tokens, (int[])starts.Clone(), pattern, picked, rowLogits, suppressed));
+            rowReplays += Replays() - before;
             long read = model.Census.OutputBytes - outputBytes;
             int logitRows = pattern.Count(g => !g);
             string label = $"{backend} pattern {string.Join("", pattern.Select(g => g ? 'g' : 'l'))}";
@@ -299,11 +306,11 @@ public sealed class UnifiedGreedyRowsTests : IDisposable
             for (int s = 0; s < 4; s++) starts[s]++;
             next = ids;
         }
-        _output.WriteLine($"{backend}: {model.DecodeAdvances - advancesBefore} advances, {model.GraphReplays - replaysBefore} replays " +
-            $"over {Patterns.Length * 2} decode steps");
-        // (The managed executor streams every step's ops as they are emitted: nothing to replay.)
-        if (backend != BackendType.Cpu)
-            Assert.True(model.DecodeAdvances - advancesBefore + model.GraphReplays - replaysBefore > 0, "no decode step replayed its plan");
+        _output.WriteLine($"{backend}: replays over {Patterns.Length} plain logits steps {referenceReplays}, over {Patterns.Length} " +
+            "greedy-rows steps " + rowReplays);
+        // (The managed executor streams every step's ops as they are emitted, and an executor may run a step of several
+        // sequences unrecorded: nothing to replay. What matters is that the row pattern does not cost a replay the plain step gets.)
+        Assert.True(referenceReplays == 0 || rowReplays > 0, $"{backend}: the plain steps replayed {referenceReplays} times, the greedy-rows steps never");
     }
 
     /// <summary>On the pinned GGML backend (its greedy head lowered where the executor does not declare it: CPU, Metal).</summary>
