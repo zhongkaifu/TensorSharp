@@ -20,6 +20,8 @@
   <Target Name="CopyGgmlNative" AfterTargets="Build">
     <ItemGroup>
       <GgmlNative Include="$(TsTree)/TensorSharp.GGML.Native/build/libGgmlOps.so;$(TsTree)/TensorSharp.GGML.Native/build/libGgmlOps.dylib" />
+      <!-- the MLX lane (towers, backend mlx) on a Mac tree whose MLX native build is installed -->
+      <GgmlNative Include="$(TsTree)/TensorSharp.Backends.MLX/Native/dist/lib/*.dylib;$(TsTree)/TensorSharp.Backends.MLX/Native/dist/lib/mlx.metallib" />
     </ItemGroup>
     <Copy SourceFiles="@(GgmlNative)" DestinationFolder="$(OutDir)" Condition="Exists('%(GgmlNative.Identity)')" />
   </Target>
