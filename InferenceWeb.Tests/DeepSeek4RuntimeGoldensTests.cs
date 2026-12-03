@@ -49,11 +49,11 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
-    /// <summary>The V4 cases (the runtime family is V4's; V4.1 is stage S3's).</summary>
+    /// <summary>The V4 cases (the runtime family is V4's; V4.1 is stage S3's; DSpark's are DeepSeekRuntimeDsparkTests').</summary>
     public static TheoryData<string> V4Cases()
     {
         var data = new TheoryData<string>();
-        foreach (var c in DeepSeekGoldens.Cases.Where(c => !DeepSeekGoldens.IsV41(c.Fixture))) data.Add(c.Name);
+        foreach (var c in DeepSeekGoldens.Cases.Where(c => !DeepSeekGoldens.IsV41(c.Fixture) && !c.Drafter)) data.Add(c.Name);
         return data;
     }
 
@@ -98,7 +98,7 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
     public static TheoryData<string> V4CasesOnDirectCuda()
     {
         var data = new TheoryData<string>();
-        foreach (var c in DeepSeekGoldens.Cases.Where(c => !DeepSeekGoldens.IsV41(c.Fixture) && c.RunsOn(BackendType.Cuda))) data.Add(c.Name);
+        foreach (var c in DeepSeekGoldens.Cases.Where(c => !DeepSeekGoldens.IsV41(c.Fixture) && !c.Drafter && c.RunsOn(BackendType.Cuda))) data.Add(c.Name);
         return data;
     }
 
@@ -182,22 +182,26 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
     /// <paramref name="run"/> on <paramref name="backend"/>, against the frozen case <paramref name="frozenName"/> of the
     /// backend's lane (V4.1's YOCO variant <c>name@yoco</c> beside the exact <c>name</c>).
     /// </summary>
-    internal static void VerifyCase(ITestOutputHelper output, BackendType backend, string caseName, string frozenName, RuntimeRun run)
+    internal static void VerifyCase(ITestOutputHelper output, BackendType backend, string caseName, string frozenName, RuntimeRun run,
+        Func<DeepSeekGoldens.Case, Func<ModelBase, DeepSeekGoldens.Result>> scriptOf = null, string lane = null)
     {
         DeepSeekGoldens.CaseSpec spec = Spec(caseName);
-        string lane = FrozenLaneOf(backend);
+        lane ??= FrozenLaneOf(backend);
         DeepSeekGoldens.Case frozen = DeepSeekGoldens.Find(frozenName, lane);
         Assert.True(frozen != null, $"no frozen legacy {frozenName} on {lane}");
         bool f32 = spec.Fixture.EndsWith("-f32", StringComparison.Ordinal);
         bool greedy = caseName.EndsWith("/greedy", StringComparison.Ordinal);
-        // A greedy case is teacher-forced on the frozen tokens: its outputs compare however our own greedy choice parts.
-        Func<ModelBase, DeepSeekGoldens.Result> script = greedy ? m => TeacherForcedGreedy(m, frozen.Tokens) : spec.Script;
+        // A greedy case is teacher-forced on the frozen tokens: its outputs compare however our own greedy choice parts (a
+        // DSpark case's caller teacher-forces its rounds the same way, scriptOf).
+        Func<ModelBase, DeepSeekGoldens.Result> script = scriptOf != null ? scriptOf(frozen)
+            : greedy ? m => TeacherForcedGreedy(m, frozen.Tokens) : spec.Script;
         caseName = frozenName;
         var (sha, result) = run(spec.Fixture, backend, script);
         Assert.True(frozen.FixtureSha256 == sha, $"{caseName}: the fixture is not the one the legacy outputs were frozen from");
         Assert.Equal(frozen.Outputs.Length, result.Outputs.Count);
 
-        double spread = LegacyChunkingSpread(lane, spec.Fixture);
+        // (A fixture variant with other metadata only, v41-dflash, has v41's weights and spreads.)
+        double spread = LegacyChunkingSpread(lane, spec.Fixture == "v41-dflash" ? "v41" : spec.Fixture);
         var distances = new List<(double L2, double Max)>();
         for (int i = 0; i < result.Outputs.Count; i++)
         {
