@@ -235,6 +235,25 @@ namespace TensorSharp.Models.Graph
             return Emit(GraphOp.MulMat, weight, Packed(x), weight.Ne1, x.Ne1, x.Ne2, x.Ne3);
         }
 
+        /// <summary><see cref="MatMul(NetValue, NetValue)"/> with ggml's precision requests on the product (GGML reads them; the
+        /// tensor executors compute their own way): <paramref name="accPrecision"/> the accumulator's
+        /// (<see cref="GraphOp.MulMat"/>'s AccPrecision), <paramref name="srcPrecision"/> the smallest x may be converted to
+        /// (SrcPrecision: <see cref="PrecisionF32"/> keeps ggml-metal on its F32 matrix kernels; ggml-cuda refuses it on Ampere and
+        /// newer). 0: the backend's default.</summary>
+        public NetValue MatMul(NetValue weight, NetValue x, int accPrecision, int srcPrecision)
+        {
+            if (accPrecision == 0 && srcPrecision == 0) return MatMul(weight, x);
+            if (weight.Ne0 != x.Ne0) throw new ArgumentException($"product of weight {weight} with {x}: widths differ");
+            if (weight.Ne2 * weight.Ne3 != 1 && (x.Ne2 % weight.Ne2 != 0 || x.Ne3 % weight.Ne3 != 0))
+                throw new ArgumentException($"batched product of {weight} with {x}");
+            return srcPrecision == 0
+                ? Emit(GraphOp.MulMat, weight, Packed(x), weight.Ne1, x.Ne1, x.Ne2, x.Ne3, stackalloc long[] { accPrecision })
+                : Emit(GraphOp.MulMat, weight, Packed(x), weight.Ne1, x.Ne1, x.Ne2, x.Ne3, stackalloc long[] { accPrecision, 0, srcPrecision });
+        }
+
+        /// <summary>GGML_PREC_F32 (ggml_prec): an F32 accumulator, or F32 operands where a product may convert them.</summary>
+        public const int PrecisionF32Value = (int)PrecisionF32;
+
         /// <summary>A linear layer: weight · x (+ bias), with a product weight's per-tensor scale applied.</summary>
         public NetValue Linear(NetValue x, string weight, string bias = null)
         {
@@ -475,12 +494,21 @@ namespace TensorSharp.Models.Graph
             return Reshape(new NetValue(fa, dv, heads, rows, 1, false, GraphFormat.F32), dv * heads, rows);
         }
 
-        /// <summary>A packed copy of <paramref name="x"/> in <paramref name="format"/> (F32 or F16; executors other than GGML's
-        /// take F32 only).</summary>
+        /// <summary>A packed copy of <paramref name="x"/> in <paramref name="format"/> (F32, F16 or BF16; executors other than
+        /// GGML's take F32 only, and hold BF16 values in F32 storage).</summary>
         public NetValue Cast(NetValue x, int format)
         {
-            if (format != GraphFormat.F32 && format != GraphFormat.F16) throw new ArgumentException($"a cast to format {format}");
+            if (format != GraphFormat.F32 && format != GraphFormat.F16 && format != GraphFormat.BF16)
+                throw new ArgumentException($"a cast to format {format}");
             return Value(_b.Op(GraphOp.Cast, stackalloc[] { x.Id }, stackalloc long[] { format }), x.Ne, false, format);
+        }
+
+        /// <summary><paramref name="x"/> (F32) with every value rounded to the nearest BF16 (ties to even), as F32: the activation
+        /// rounding of a network a BF16 checkpoint computes (ggml_cast to BF16 and back on GGML, a rounding kernel elsewhere).</summary>
+        public NetValue RoundBf16(NetValue x)
+        {
+            if (x.Format != GraphFormat.F32) throw new ArgumentException($"BF16 rounding of {x}: an F32 value");
+            return Cast(Cast(x, GraphFormat.BF16), GraphFormat.F32);
         }
 
         /// <summary>An attention mask from <see cref="NetworkMasks"/> (F16 bits [keys, rows]) as an input.</summary>

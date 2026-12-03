@@ -2548,6 +2548,11 @@ namespace TensorSharp.Graph
                         CopyInto(half, x);
                         return V(half);
                     }
+                    // BF16 values (a network that rounds its activations to BF16, as its checkpoint computes them): held in F32
+                    // storage, each value rounded to the nearest BF16 (ties to even), which every reader takes as F32; the cast
+                    // back to F32 copies them. GGML stores them as BF16 and widens them back exactly.
+                    if (format == GraphFormat.BF16)
+                        return V(RoundToBf16(x.ElementType == DType.Float32 ? x : F32(x, run.Owned), run));
                     if (format != GraphFormat.F32) throw new NotSupportedException($"cast to format {format}");
                     return x.ElementType == DType.Float32 ? V(Contiguous(x)) : new Value { Tensor = F32(x, run.Owned) };
                 }

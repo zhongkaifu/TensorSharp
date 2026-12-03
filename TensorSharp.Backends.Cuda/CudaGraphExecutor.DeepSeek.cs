@@ -122,6 +122,25 @@ namespace TensorSharp.Cuda
             return y;
         }
 
+        private static int s_bf16HostNoted;
+
+        /// <summary>BF16 rounding (<see cref="GraphOp.Cast"/> to BF16) on the device: a copy rounded in place by
+        /// ts_ltx25_round_bf16 (tensorsharp_ltx25.ptx, the same bits as <see cref="QuantRounding.Bf16"/>). Without that module the
+        /// host rounds (said once).</summary>
+        protected override Tensor RoundToBf16(Tensor x, RunState run)
+        {
+            if (AllF32OnDevice(x) && x.ElementCount() is > 0 and <= int.MaxValue)
+            {
+                var y = new Tensor(Allocator, DType.Float32, x.Sizes);
+                CopyInto(y, x);
+                if (CudaLtx25PromptOps.TryRoundBf16(y)) return y;
+                y.Dispose();
+            }
+            if (System.Threading.Interlocked.Exchange(ref s_bf16HostNoted, 1) == 0)
+                Console.Error.WriteLine("[cuda graph] BF16 rounding runs on the host: tensorsharp_ltx25.ptx (ts_ltx25_round_bf16) is not loaded");
+            return base.RoundToBf16(x, run);
+        }
+
         protected override Tensor PoolMax1d(Tensor x, Value pins, int block, RunState run)
         {
             long[] ne = Ne(x);

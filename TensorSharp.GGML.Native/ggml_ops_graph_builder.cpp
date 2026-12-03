@@ -478,9 +478,19 @@ namespace
     /// (TSGgml_BonsaiRegisterWeight, keyed by those bytes) reads x rotated, as Qwen35Model's graphs do
     /// (tsg::bonsai_mul_mat); every product of one input under one transform shares the rotation. A decode-size product of
     /// a float matrix on ggml-cuda runs each row as a one-column product (row_invariant_decode). <paramref name="prec"/>:
-    /// the accumulation precision the op asked for (0: ggml's default), set on the product itself.
-    ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0)
+    /// the accumulation precision the op asked for (0: ggml's default), set on the product itself; <paramref name="srcPrec"/>:
+    /// the smallest precision x may be converted to inside it (ggml_prec_set_src on src[1]; 0: ggml's default).
+    ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0, int srcPrec = 0)
     {
+        if (srcPrec != 0)
+        {
+            // The product exactly as ggml runs it, with both precisions on it (a TensorSharp product, a mat-vec split or a
+            // CPU weight product would not carry the request).
+            ggml_tensor* r = ggml_mul_mat(g->ctx, w, x);
+            if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
+            ggml_prec_set_src(r, static_cast<ggml_prec>(srcPrec), 1);
+            return r;
+        }
         // The step's rows, as its weight products read them (a product of two activations, as Qwen4Exp's hyper-connection
         // outer product of [1, n, rows] by [1, hc, rows], reads hc columns a row).
         if (row_invariant_decode())
@@ -1337,7 +1347,8 @@ namespace
         case OP_MUL_MAT:
         {
             need(2);
-            return weight_product(g, src(0), src(1), static_cast<int>(ipar(0, 0)));
+            return weight_product(g, src(0), src(1), static_cast<int>(ipar(slots::mul_mat::IP_ACC_PRECISION, 0)),
+                                  static_cast<int>(ipar(slots::mul_mat::IP_SRC_PRECISION, 0)));
         }
         case OP_MUL_MAT_ID: need(3); return experts_product(g, src(0), src(1), src(2));
         case OP_SILU: need(1); return ggml_silu(ctx, src(0));
