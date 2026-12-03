@@ -714,6 +714,59 @@ static __global__ __launch_bounds__(32 * TSG_ROWS_NARROW_ROWS) void tsg_rows_pro
     }
 }
 
+// The tiled kernel where K is even (prompt columns): the tile's inputs as pairs (float2: a lane's pair one conflict-free
+// shared read), a lane's weight pairs one load a row, four rows a warp, so each shared pair feeds eight FMAs. The order is
+// tsg_rows_product_part's (a lane's fmaf chain over its pairs, the shuffle tree, the parts in order): the same values.
+template <int ROWS, int COLS>
+static __global__ __launch_bounds__(256) void tsg_rows_product_pairs(const char * w, size_t w_row, int type, const float * x,
+        float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
+    __shared__ float2 xs[COLS][32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t row0 = (int64_t(blockIdx.x) * 8 + warp) * ROWS, col0 = int64_t(blockIdx.y) * COLS;
+    const int64_t begin = int64_t(blockIdx.z) * part, end = begin + part < k ? begin + part : k;
+    const int cols = c - col0 < COLS ? int(c - col0) : COLS;
+    float acc[ROWS][COLS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) acc[r][j] = 0.0f;
+    for (int64_t k0 = begin; k0 < end; k0 += 64) {
+        for (int i = threadIdx.x; i < COLS * 32; i += 256) {
+            const int j = i / 32, l = i % 32;
+            const int64_t at = k0 + 2 * l;
+            xs[j][l] = j < cols && at < end ? *reinterpret_cast<const float2 *>(x + (col0 + j) * k + at) : make_float2(0.0f, 0.0f);
+        }
+        __syncthreads();
+        const int64_t at = k0 + 2 * lane;
+        if (at < end) {   // K even: the pair is whole
+            float2 wp[ROWS];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+                wp[r] = row0 + r < n ? tsg_rows_load_pair(w + (row0 + r) * w_row, type, at) : make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                if (j >= cols) break;
+                const float2 xp = xs[j][lane];
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    acc[r][j] = fmaf(wp[r].x, xp.x, acc[r][j]);
+                    acc[r][j] = fmaf(wp[r].y, xp.y, acc[r][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) {
+            float v = acc[r][j];
+            for (int shift = 16; shift > 0; shift /= 2) v += __shfl_down_sync(0xffffffff, v, shift);
+            const int64_t row = row0 + r;
+            if (lane == 0 && row < n && j < cols) out[int64_t(blockIdx.z) * part_stride + (col0 + j) * n + row] = v;
+        }
+}
+
 // The parts' sums in order (more than one part): out[i] = part 0 + part 1 + ... (the parts follow the product).
 static __global__ void tsg_rows_product_finish(float * out, int64_t count, int64_t parts) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -826,8 +879,15 @@ static void tsg_rows_product_launch(const char * w, size_t w_row, int type, cons
         else
             tsg_rows_product_narrow<COLS, false><<<grid, 32 * TSG_ROWS_NARROW_ROWS, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
     } else {
-        const dim3 grid(unsigned((n + 8 * ROWS - 1) / (8 * ROWS)), unsigned((c + COLS - 1) / COLS), unsigned(parts));
-        tsg_rows_product_part<ROWS, COLS><<<grid, 256, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+        const bool pairs = k % 2 == 0 && w_row % 8 == 0 && (reinterpret_cast<uintptr_t>(w) & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 7) == 0;
+        if (pairs) {
+            constexpr int PR = 4, PC = 16;
+            const dim3 grid(unsigned((n + 8 * PR - 1) / (8 * PR)), unsigned((c + PC - 1) / PC), unsigned(parts));
+            tsg_rows_product_pairs<PR, PC><<<grid, 256, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+        } else {
+            const dim3 grid(unsigned((n + 8 * ROWS - 1) / (8 * ROWS)), unsigned((c + COLS - 1) / COLS), unsigned(parts));
+            tsg_rows_product_part<ROWS, COLS><<<grid, 256, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+        }
     }
     if (parts > 1)
         tsg_rows_product_finish<<<unsigned((n * c + 255) / 256), 256, 0, stream>>>(out, n * c, parts);
