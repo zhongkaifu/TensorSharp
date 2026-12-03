@@ -102,10 +102,15 @@ namespace TensorSharp.Models
         /// product a row (a batched mat-vec, F32 throughout) instead of one matrix product over the rows, which ggml-cuda runs on
         /// cuBLAS at TF32 and ggml-metal / ggml-vulkan over F16 tiles. For a model whose outputs are step functions of these
         /// products (DeepSeek V4.1: its trained cache rounding and sparse routing move bins at 1e-3 errors; the legacy engine
-        /// kept every F32 projection exact). Only for a weight the family multiplies with the step's rows ([in, Rows]). Default:
-        /// no (the faster product).
+        /// kept every F32 projection exact). <see cref="GraphStep.MatMul(string, int, int)"/> applies it to a dense weight's
+        /// product over the columns it is given; <see cref="EmitMoe"/> to an F32 routed-expert stack (each row's experts gathered
+        /// and applied as mat-vecs: memory per row, so only where the stack is F32). Default: no (the faster product).
         /// </summary>
         protected virtual bool ExactFloatRowProducts(string weight) => false;
+
+        /// <summary>Whether this backend runs <see cref="ExactFloatRowProducts"/> as mat-vecs: the GGML GPU backends (the
+        /// managed and GGML CPU products already keep F32).</summary>
+        private bool ExactFloatProductsHere => _backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan;
 
         /// <summary>
         /// Whether a step that reads only each sequence's last row (its logits or its final hidden row) runs the last layer's
@@ -2409,7 +2414,7 @@ namespace TensorSharp.Models
                 ? "output.weight" : "token_embd.weight";
             if (request.AllRowLogits)
             {
-                int logits = EmitLogits(step, step.MatMul(headName, final), rows);
+                int logits = EmitLogits(step, step.MatMul(headName, final, rows), rows);
                 outputs.Logits = request.GreedyIds
                     ? step.Output(step.Op(GraphOp.Cont, GreedyHead(step, logits, request)), rows)
                     : step.Output(EmitLogitTransform(step, logits), (long)Config.VocabSize * rows);
@@ -2430,7 +2435,7 @@ namespace TensorSharp.Models
                         (long)hiddenSize * n);
                 // A step that wants only the rows (every sequence's next slot is made from its hidden row) runs no head.
                 if (!request.LastRowLogits) return;
-                int logits = EmitLogits(step, step.MatMul(headName, selected), n);
+                int logits = EmitLogits(step, step.MatMul(headName, selected, n), n);
                 if (!request.GreedyIds)
                 {
                     outputs.Logits = step.Output(EmitLogitTransform(step, logits), (long)Config.VocabSize * n);
@@ -4242,11 +4247,17 @@ namespace TensorSharp.Models
                 // read back after the run (an output costs ggml-metal its softmax / top-k fusion, on this load only).
                 if (_recordingDeviceRoutes && GraphExecutor.Capabilities.HostExperts && !_rankGraphs)
                     step.RecordRoutes(step.Output(step.Op(GraphOp.Cont, selected), (long)k * rows), layer);   // the top-K is a view of the sort
-                int input = step.Reshape(x, hidden, 1, rows);
-                int gate = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_gate_exps.weight"), input, selected);
-                int up = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_up_exps.weight"), input, selected);
-                int act = ClampedSwiglu(step, gate, up, limit);                                              // [ff, K, rows]
-                int down = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, selected); // [hidden, K, rows]
+                int down;
+                if (ExactFloatExperts(step, p))
+                    down = EmitExactFloatExperts(step, p, x, selected, limit);
+                else
+                {
+                    int input = step.Reshape(x, hidden, 1, rows);
+                    int gate = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_gate_exps.weight"), input, selected);
+                    int up = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_up_exps.weight"), input, selected);
+                    int act = ClampedSwiglu(step, gate, up, limit);                                              // [ff, K, rows]
+                    down = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, selected);   // [hidden, K, rows]
+                }
                 down = step.Op(GraphOp.Mul, down, weights);
                 long rowBytes = hidden * 4L;
                 output = -1;
@@ -4276,6 +4287,41 @@ namespace TensorSharp.Models
                     output = step.Op(GraphOp.Add, output, shared);
             }
             return output;
+        }
+
+        /// <summary>Whether this step's routed experts of the layer with prefix <paramref name="p"/> take exact F32 products
+        /// (<see cref="ExactFloatRowProducts"/> on an F32 stack, several rows, one device's step).</summary>
+        private bool ExactFloatExperts(GraphStep step, string p)
+            => step.Rank < 0 && step.Rows > 1 && ExactFloatProductsHere
+               && _stackedExpertWeights.TryGetValue(p + "ffn_gate_exps.weight", out StackedExpertWeights w) && w.GgmlType == 0 /* F32 */
+               && ExactFloatRowProducts(p + "ffn_gate_exps.weight");
+
+        /// <summary>
+        /// The routed experts of an F32 stack with every product exact (<see cref="ExactFloatRowProducts"/>): each row's K
+        /// experts' matrices gathered ([in, out, K, rows]) and applied as one batched mat-vec a projection, where the expert
+        /// product (ggml-cuda's MUL_MAT_ID over TF32 MMA tiles, Metal's and Vulkan's over F16 tiles) rounds its operands. The
+        /// gathered matrices cost rows x K x in x out floats: an F32 stack is a test fixture's (real checkpoints quantize their
+        /// experts). [hidden, K, rows], before the route weights.
+        /// </summary>
+        private int EmitExactFloatExperts(GraphStep step, string p, int x, int selected, float limit)
+        {
+            int rows = step.Rows, k = _expertsUsed;
+            long hidden = Config.HiddenSize;
+            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                       // I32 [K rows] (the top-K: a view)
+            int Gathered(string name)
+            {
+                StackedExpertWeights w = _stackedExpertWeights[name];
+                int table = step.Reshape(step.Experts(name), (long)w.PerExpertNe0 * w.PerExpertNe1, w.NumExperts);
+                return step.Reshape(step.Op(GraphOp.GetRows, table, ids), w.PerExpertNe0, w.PerExpertNe1, k, rows);
+            }
+            // Each row's input once per expert: [hidden, 1, K, rows].
+            int one = step.Reshape(step.Cont(x), hidden, 1, 1, rows), input = one;
+            for (int j = 1; j < k; j++) input = step.Op(GraphOp.Concat, new[] { input, one }, new long[] { 2 });
+            long ff = _stackedExpertWeights[p + "ffn_gate_exps.weight"].PerExpertNe1;
+            int gate = step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_gate_exps.weight"), input), ff, k, rows);
+            int up = step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_up_exps.weight"), input), ff, k, rows);
+            int act = step.Reshape(step.Cont(ClampedSwiglu(step, gate, up, limit)), ff, 1, k, rows);
+            return step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_down_exps.weight"), act), hidden, k, rows);
         }
 
         // ---------------------------------------------------------------- the step
@@ -5317,15 +5363,19 @@ namespace TensorSharp.Models
             public int RmsNorm(int x, string weight) => RmsNorm(x, Weight(weight), _m.Config.Eps);
 
             /// <summary>weight · x, with a quantized weight's per-tensor scale applied.</summary>
-            public int MatMul(string weight, int x)
+            public int MatMul(string weight, int x) => MatMul(weight, x, Rows);
+
+            /// <summary>weight · x over <paramref name="columns"/> columns of x (the step's rows, or fewer: the head's selected rows,
+            /// a family's blocks), with a quantized weight's per-tensor scale applied.</summary>
+            public int MatMul(string weight, int x, int columns)
             {
                 int y;
-                // A family's F32 weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each row as its own
-                // product (one batched mat-vec), where a product of many rows would run at reduced precision (ggml-cuda's
+                // A family's F32 weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each column as its own
+                // product (one batched mat-vec), where a product of many columns would run at reduced precision (ggml-cuda's
                 // cuBLAS at TF32, ggml-metal's and ggml-vulkan's matrix kernels over F16 tiles).
-                if (Rank < 0 && Rows > 1 && _m._backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan
-                    && _m._weights.TryGetValue(weight, out Tensor dense) && dense.DimensionCount == 2 && _m.ExactFloatRowProducts(weight))
-                    y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), dense.Sizes[1], 1, Rows)), dense.Sizes[0], Rows);
+                if (Rank < 0 && columns > 1 && _m.ExactFloatProductsHere && _m._weights.TryGetValue(weight, out Tensor dense)
+                    && dense.DimensionCount == 2 && _m.ExactFloatRowProducts(weight))
+                    y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), dense.Sizes[1], 1, columns)), dense.Sizes[0], columns);
                 else
                     y = Op(GraphOp.MulMat, Weight(weight), x);
                 // A per-tensor sidecar scale (NVFP4's scale2); a rank's shard takes the one recorded when it was sharded (a
