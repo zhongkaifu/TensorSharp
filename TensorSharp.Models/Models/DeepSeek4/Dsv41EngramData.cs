@@ -414,6 +414,47 @@ namespace TensorSharp.Models
         /// stores -1, which blocks that position and every later lookback that
         /// reaches it, substituting the pad token instead.</para>
         /// </summary>
+        /// <summary>
+        /// The table rows (within the layer's own table) of Engram layer <paramref name="layerIndex"/> for <paramref name="count"/>
+        /// positions from <paramref name="startPos"/>, column-fastest into <paramref name="rows"/> (<see cref="HashColumns"/> a
+        /// position): <see cref="HashTokens"/>' hashing, with the compressed id of every position read through
+        /// <paramref name="history"/> (-1: an image row, which blocks the n-grams reaching back over it). The shared runtime's
+        /// family keeps the history as sequence state.
+        /// </summary>
+        internal void HashLayer(int layerIndex, int startPos, int count, Func<int, int> history, Span<int> rows)
+        {
+            LayerLayout layer = Layers[layerIndex];
+            uint columns = HashColumns;
+            for (int i = 0; i < count; i++)
+            {
+                int pos = startPos + i;
+                ulong rolling = 0;
+                bool blocked = false;
+                for (uint shift = 0; shift < MaxNgramSize; shift++)
+                {
+                    int id = pos < shift ? -1 : history(pos - (int)shift);
+                    blocked = blocked || pos < shift || id < 0;
+                    int token = blocked ? (int)PadId : id;
+                    rolling ^= (ulong)token * layer.Multipliers[shift];
+                    if (shift == 0)
+                        continue;
+                    for (uint head = 0; head < HeadCount; head++)
+                    {
+                        uint column = (shift - 1) * HeadCount + head;
+                        rows[(int)(i * columns + column)] = (int)(rolling % layer.Primes[column] + (ulong)layer.Offsets[column]);
+                    }
+                }
+            }
+        }
+
+        /// <summary>The compressed id of token <paramref name="token"/> (-1 for a negative id: an image row).</summary>
+        internal int CompressedId(int token)
+        {
+            if (token < 0) return -1;
+            if ((uint)token >= VocabSize) throw new ArgumentOutOfRangeException(nameof(token), "DeepSeek V4.1 token is out of bounds");
+            return TokenMap[token];
+        }
+
         public int[] HashTokens(ReadOnlySpan<int> tokens, int startPos, ref int[] history, ref int historyLength)
         {
             if (startPos > historyLength)

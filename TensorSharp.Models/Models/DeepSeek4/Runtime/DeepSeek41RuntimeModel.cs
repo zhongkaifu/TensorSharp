@@ -1,0 +1,277 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Globalization;
+using System.Linq;
+using System.Threading;
+using TensorSharp.GGML;
+using TensorSharp.Graph;
+
+namespace TensorSharp.Models
+{
+    /// <summary>
+    /// DeepSeek V4.1 (GGUF <c>deepseek41</c>, the Flash and Flash-1017 checkpoints) on the shared decoder runtime
+    /// (docs/design/deepseek-unified.md, stage S3): V4's family (<see cref="DeepSeek4RuntimeModel"/>) with V4.1's differences.
+    /// <list type="bullet">
+    /// <item><b>Delayed hyper-connection gates</b>: every block derives its gates from the streams entering it but collapses them
+    /// with the previous block's pre gate (layer 0's attention block: the streams' mean); the head collapses with the last
+    /// feed-forward block's (no <c>output_hc_*</c> mixer).</item>
+    /// <item><b>Attention</b> (DeepSeek41RuntimeModel.Attention.cs): no per-head query norm; the raw keys, the compressed rows and
+    /// the indexer's queries and keys take the checkpoint's trained cache rounding (<see cref="GraphOp.QuantRound"/>: FP8 raw
+    /// rows, MXFP4 indexer rows, NVFP4 compressed rows); compressors of ratio 1 (each row) and 2 (a softmax over each pair),
+    /// owned by the KV-source layers and read by every later layer of the same ratio; the lightning indexer's selection made
+    /// by the index-source layers and reused by the layers after them; the candidate filter (block maxima, the best
+    /// <c>candidate_top_k</c> blocks) masking the later index layers' keys.</item>
+    /// <item><b>Engram</b> (DeepSeek41RuntimeModel.Engram.cs): on the layers the GGUF names, n-gram hashes of the sequence's
+    /// compressed token ids (its history is sequence state) select table rows, gathered on the device where the table fits and
+    /// on the host otherwise, gated into every stream before the block.</item>
+    /// <item><b>YOCO bounded replay</b> as the runtime's row replay (<see cref="StandardDecoderModel.RowReplay"/>): from the first
+    /// ratio-1 layer on, a prompt call computes its last <c>TS_DSV41_YOCO_KEEP</c> (default 140) positions only.</item>
+    /// </list>
+    /// Until the switch (stage S10) the descriptor builds the legacy model; tests build this one through
+    /// <see cref="DeepSeek41Architecture.CreateRuntimeModel"/>.
+    /// </summary>
+    internal sealed partial class DeepSeek41RuntimeModel : DeepSeek4RuntimeModel
+    {
+        private protected override string Family => "DeepSeek V4.1 (shared decoder runtime)";
+
+        /// <summary>Per layer, the layer whose compressed and indexer caches it reads (-1: a raw layer).</summary>
+        private readonly int[] _kvSource;
+
+        /// <summary>Per layer, the layer whose sparse selection it reads (-1: a raw layer).</summary>
+        private readonly int[] _indexSource;
+
+        private readonly int _candidateSource, _candidateTopK, _candidateBlock;
+
+        /// <summary>The Engram layout and hashing (layers, buckets, token map); also the source of the cache-sharing topology.</summary>
+        private readonly Dsv41EngramData _engram;
+
+        /// <summary>Per layer, its index into <see cref="Dsv41EngramData.Layers"/> (-1: no Engram).</summary>
+        private readonly int[] _engramOf;
+
+        /// <summary>The Engram tables are gathered on the host (they do not fit the device; the runtime then never binds them).</summary>
+        private readonly bool _engramOnHost;
+
+        /// <summary>The YOCO bounded replay (the runtime's row replay): the first replay layer and the positions a call keeps.</summary>
+        private readonly RowReplayPolicy _replay;
+
+        /// <summary>Tests: the YOCO keep in place of <c>TS_DSV41_YOCO_KEEP</c> (0: exact prefill). Read at construction.</summary>
+        internal static readonly AsyncLocal<int?> YocoKeepForTests = new();
+
+        /// <summary>Tests: the Engram tables gathered on the host (true) or on the device (false) whatever their size.</summary>
+        internal static readonly AsyncLocal<bool?> EngramOnHostForTests = new();
+
+        /// <summary>YOCO's default keep (DeepInfer's 140, the legacy's): at least the window + 8.</summary>
+        internal const int DefaultYocoKeep = 140;
+
+        internal DeepSeek41RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
+            int layerSplitDegree = 1)
+            : base(ggufPath, backend, "deepseek41", tpDegree, tpGroup, layerSplitDegree)
+        {
+            int layers = Config.NumLayers;
+            Refuse(Enumerable.Range(0, layers).FirstOrDefault(l => _ratios[l] is not (0 or 1 or 2), -1) is var bad and >= 0
+                    ? $"compress ratio {_ratios[bad]} on layer {bad} (V4.1 has 0, 1 and 2)"
+                : _ratios.Take(layers).Any(r => r != 0) && (_indexerHeads <= 0 || _indexerDim < _ropeDims || _indexerTopK <= 0)
+                    ? $"a lightning indexer of {_indexerHeads} heads of {_indexerDim} and top-k {_indexerTopK}"
+                : null);
+
+            // The Engram layout and the cache-sharing topology (which layers own compressors and indexers) as the legacy reads it.
+            try
+            {
+                _engram = Dsv41EngramData.Load(_gguf);
+            }
+            catch (Exception e) when (e is System.IO.InvalidDataException or InvalidOperationException or NotSupportedException)
+            {
+                Refuse(e.Message);
+            }
+            _kvSource = new int[layers];
+            _indexSource = new int[layers];
+            int kv = -1, index = -1;
+            for (int l = 0; l < layers; l++)
+            {
+                if (Array.IndexOf(_engram.KvSourceLayerIds, l) >= 0) kv = l;
+                if (Array.IndexOf(_engram.IndexSourceLayerIds, l) >= 0) index = l;
+                int ratio = _ratios[l];
+                if (ratio != 0 && (kv < 0 || index < 0 || _ratios[kv] != ratio || _ratios[index] != ratio))
+                    Refuse($"layer {l} (ratio {ratio}) has no KV and index source of its ratio before it (sources {string.Join(",", _engram.KvSourceLayerIds)}; " +
+                        $"indexers {string.Join(",", _engram.IndexSourceLayerIds)})");
+                _kvSource[l] = ratio != 0 ? kv : -1;
+                _indexSource[l] = ratio != 0 ? index : -1;
+            }
+            _candidateSource = _engram.CandidateSourceLayerId;
+            _candidateTopK = (int)_engram.CandidateTopkBlocks;
+            _candidateBlock = (int)_engram.CandidateBlockSize;
+            if (_candidateSource >= 0)
+                foreach (int id in _engram.IndexSourceLayerIds)
+                    if (id > _candidateSource && _ratios[id] != _ratios[_candidateSource])
+                        Refuse("candidate pruning across differing compression ratios");
+            _engramOf = Enumerable.Repeat(-1, layers).ToArray();
+            for (int e = 0; e < _engram.Layers.Length; e++) _engramOf[_engram.Layers[e].Id] = e;
+
+            _engramOnHost = DecideEngramPlacement(backend);
+            _replay = ParseReplay();
+
+            int[] r = _ratios.Take(layers).ToArray();
+            Console.WriteLine($"Model: {Config.Architecture} ({Family}), Layers={layers} ({r.Count(x => x == 0)} raw, {r.Count(x => x == 2)} ratio 2, " +
+                $"{r.Count(x => x == 1)} ratio 1), Hidden={Config.HiddenSize}, Heads={Config.NumHeads} of {_headDim} (one K=V head), q rank {_qLora}, " +
+                $"output {_oGroups} groups of rank {_oLora}, Vocab={Config.VocabSize}");
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"  Hyper-connections: {_hc} streams (delayed gates), Sinkhorn {_sinkhornIters}; window {_window}; KV sources " +
+                $"{string.Join(",", _engram.KvSourceLayerIds)}, indexers {string.Join(",", _engram.IndexSourceLayerIds)} ({_indexerHeads} heads of " +
+                $"{_indexerDim}, top-k {_indexerTopK}); candidate filter {(_candidateSource < 0 ? "none" : $"layer {_candidateSource}, {_candidateTopK} blocks of {_candidateBlock}")}; " +
+                $"Engram layers {string.Join(",", _engram.Layers.Select(l => l.Id))} ({_engram.MaxNgramSize}-grams, {_engram.HashColumns} columns of " +
+                $"{_engram.HeadDim}; tables on the {(_engramOnHost ? "host" : "device")})"));
+
+            InitializeDecoder(_headDim, _headDim, DecoderFingerprint());
+        }
+
+        private protected override string DecoderFingerprint() => base.DecoderFingerprint() + string.Create(CultureInfo.InvariantCulture,
+            $"|kv={string.Join(",", _kvSource)}|ix={string.Join(",", _indexSource)}|cand={_candidateSource}:{_candidateTopK}:{_candidateBlock}" +
+            $"|engram={string.Join(",", _engram.Layers.Select(l => l.Id))}|replay={_replay.Layer}:{_replay.Keep}");
+
+        protected override string FingerprintExtras => base.FingerprintExtras + $"|replay={_replay.Layer}:{_replay.Keep}";
+
+        protected override RowReplayPolicy RowReplay => _replay;
+
+        private protected override bool HasHeadMixer => false;
+
+        // ---------------------------------------------------------------- YOCO
+
+        /// <summary>
+        /// YOCO bounded replay (the legacy's dsv41_yoco.h rules): on by default with keep 140; <c>TS_DSV41_YOCO_KEEP=0</c> runs
+        /// every layer over every position; any other value must be at least the window + 8. The replay layer is the first
+        /// ratio-1 layer, which must own its compressed cache; no later layer may own one, every Engram layer must come before
+        /// it and the candidate source not before it (a DSpark drafter's targets after it: stage S6). A layout that cannot run it
+        /// falls back to exact prefill with a note under the default and is refused when a value was given.
+        /// </summary>
+        private RowReplayPolicy ParseReplay()
+        {
+            int minimum = _window + 8;
+            string text = YocoKeepForTests.Value is int forced ? forced.ToString(CultureInfo.InvariantCulture)
+                : Environment.GetEnvironmentVariable("TS_DSV41_YOCO_KEEP");
+            bool explicitValue = text != null;
+            int keep = Math.Max(DefaultYocoKeep, minimum);
+            if (explicitValue && (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out keep) || keep < 0
+                || keep > (1 << 30) || (keep > 0 && keep < minimum)))
+                Refuse($"TS_DSV41_YOCO_KEEP must be 0 (off) or a token count of at least {minimum} (sliding window + 8); unset uses {DefaultYocoKeep}");
+            if (keep == 0)
+            {
+                Console.WriteLine("  YOCO bounded replay: off (TS_DSV41_YOCO_KEEP=0); every layer runs over every position");
+                return default;
+            }
+            int first = Array.FindIndex(_ratios, 0, Config.NumLayers, r => r == 1);
+            string reason =
+                first < 0 ? "it has no ratio-1 layer"
+                : _kvSource[first] != first ? "its first ratio-1 layer does not own its compressed cache"
+                : Enumerable.Range(first + 1, Config.NumLayers - first - 1).FirstOrDefault(l => _ratios[l] != 0 && _kvSource[l] != first, -1) is var owner and >= 0
+                    ? $"layer {owner} owns a compressed cache after layer {first}"
+                : _engram.Layers.FirstOrDefault(l => l.Id >= first) is { } late ? $"Engram layer {late.Id} is not before layer {first}"
+                : _candidateSource >= 0 && _candidateSource < first ? $"its indexer candidate source (layer {_candidateSource}) is before layer {first}"
+                : null;
+            if (reason != null)
+            {
+                if (explicitValue) Refuse($"TS_DSV41_YOCO_KEEP={keep} cannot run on this checkpoint: {reason}; set it to 0 or unset it");
+                Console.WriteLine($"  YOCO bounded replay: off for this checkpoint ({reason}); every layer runs over every position");
+                return default;
+            }
+            Console.WriteLine($"  YOCO bounded replay{(explicitValue ? "" : " (default)")}: layers {first}..{Config.NumLayers - 1} prefill only the last " +
+                $"{keep} positions of a call, their sliding window cut to that replay (approximate; TS_DSV41_YOCO_KEEP=0 runs every layer " +
+                "over every position)");
+            return new RowReplayPolicy(first, keep);
+        }
+
+        // ---------------------------------------------------------------- weights
+
+        /// <summary>The vision tower's router biases (<c>exp_probs_b_vl</c>) wait for image rows (stage S7).</summary>
+        protected override bool ShouldLoadWeight(GgufTensorInfo info)
+            => !info.Name.EndsWith(".exp_probs_b_vl.bias", StringComparison.Ordinal) && base.ShouldLoadWeight(info);
+
+        /// <summary>F32 where V4's are, and the Engram gate's elementwise weights (<c>engram_q</c>/<c>_k</c>/<c>_gate</c>): they
+        /// scale the normed streams. The Engram tables stay quantized (rows are gathered by id).</summary>
+        protected override bool IsQuantizedLinearWeight(GgufTensorInfo info)
+        {
+            string n = info.Name;
+            if (n.EndsWith(".engram_q.weight", StringComparison.Ordinal) || n.EndsWith(".engram_k.weight", StringComparison.Ordinal)
+                || n.EndsWith(".engram_gate.weight", StringComparison.Ordinal))
+                return false;
+            return base.IsQuantizedLinearWeight(info);
+        }
+
+        protected override void PrepareLoadedWeights()
+        {
+            base.PrepareLoadedWeights();
+            PrepareEngramWeights();
+        }
+
+        // ---------------------------------------------------------------- delayed hyper-connection gates
+
+        /// <summary>This step's delayed gate [hc, rows]: the last block's pre gate, which the next block collapses its streams
+        /// with (-1 before the first block: the streams' mean).</summary>
+        private GraphStep _gateStep;
+        private int _delayedGate = -1;
+        private int _lastContext = -1;
+
+        private int DelayedGate(GraphStep step)
+        {
+            if (!ReferenceEquals(_gateStep, step))
+            {
+                _gateStep = step;
+                _delayedGate = -1;
+                _lastContext = -1;
+            }
+            return _delayedGate;
+        }
+
+        /// <summary>The block's gates from the streams entering it; its collapse with the previous block's pre gate (the first
+        /// block: the streams' mean); its own pre gate the next block's.</summary>
+        protected override int EmitBlockInput(GraphStep step, int layer, int stream, BlockSite site, out int context)
+        {
+            int previous = DelayedGate(step);
+            if (previous < 0 && (site != BlockSite.Mixer || layer != 0))
+                throw new InvalidOperationException($"{Family} layer {layer}: no delayed gate from the block before it.");
+            int pre = HcGates(step, layer, stream, site, out context);
+            int rows = step.Rows;
+            int weights = previous >= 0 ? previous : MeanGate(step, rows);
+            int collapsed = HcPre(step, step.Reshape(step.Cont(stream), Config.HiddenSize, _hc, rows), weights);   // [n, rows]
+            _delayedGate = pre;
+            _lastContext = context;
+            return step.RmsNorm(collapsed, LayerName(layer, $"{(site == BlockSite.Mixer ? "attn" : "ffn")}_norm.weight"));
+        }
+
+        /// <summary>The streams' mean as a collapse's weights [hc, rows] (1 / hc each).</summary>
+        private int MeanGate(GraphStep step, int rows)
+        {
+            var w = new float[(long)_hc * rows];
+            Array.Fill(w, 1f / _hc);
+            return step.ConstantInputF32(w, _hc, rows);
+        }
+
+        /// <summary>The head: the streams collapsed by the last feed-forward block's pre gate, then the output norm.</summary>
+        protected override int EmitStreamOutput(GraphStep step, int stream)
+        {
+            int gate = DelayedGate(step);
+            if (gate < 0) throw new InvalidOperationException($"{Family}: the head has no gate from the last block.");
+            int collapsed = HcPre(step, step.Reshape(step.Cont(stream), Config.HiddenSize, _hc, step.Rows), gate);
+            return step.RmsNorm(collapsed, "output_norm.weight");
+        }
+
+        /// <summary>The replay cut (inside the replay layer's attention block): the delayed gate and the block's post gate and
+        /// stream mix keep the replayed rows (the stream is cut by the runtime).</summary>
+        protected override void CutReplayRows(GraphStep step)
+        {
+            if (DelayedGate(step) >= 0) _delayedGate = step.KeptRowsOf(_delayedGate, _hc);
+            if (_lastContext >= 0 && _hcContexts.TryGetValue((step, _lastContext), out var gates))
+            {
+                int post = step.KeptRowsOf(step.Cont(gates.Post), _hc);
+                int comb = step.Reshape(step.KeptRowsOf(step.Reshape(step.Cont(gates.Comb), (long)_hc * _hc, step.UnprunedRows), (long)_hc * _hc),
+                    _hc, _hc, step.Rows);
+                _hcContexts[(step, _lastContext)] = (post, comb);
+            }
+            OnReplayCut(step);
+        }
+    }
+}

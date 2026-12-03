@@ -13,6 +13,15 @@ namespace TensorSharp.Models
     /// <summary>V4.1 selects its own native graph; it cannot run the V4 graph.</summary>
     internal static class DeepSeek41Architecture
     {
+        /// <summary>
+        /// The V4.1 text decoder on the shared decoder runtime (<see cref="DeepSeek41RuntimeModel"/>, docs/design/deepseek-unified.md
+        /// stage S3). The descriptor's factory still builds the legacy <see cref="DeepSeek41Model"/> until the switch (stage S10);
+        /// tests and validation tools build the runtime family here.
+        /// </summary>
+        internal static ModelBase CreateRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
+            int layerSplitDegree = 1)
+            => new DeepSeek41RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree);
+
         public static ModelArchitectureDescriptor Descriptor { get; } = new()
         {
             Id = "deepseek41",
