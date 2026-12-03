@@ -418,6 +418,30 @@ process environment variables; options vary through model seams.
   legacy's (agreement >= frozen legacy - 1 point on quantized-activation lanes). YOCO-default runs are compared with the
   legacy's YOCO-default runs, exact with exact.
 
+**S2 allowances** (accepted by the coordinator 2026-12-03; encoded in `DeepSeek4RuntimeGoldensTests`, which prints the
+verdict of the gate as written above beside each):
+
+1. **F32 outputs the legacy cannot reproduce itself.** At an output where the legacy's own two CPU implementations (the
+   managed executor and `ggml_cpu`, both frozen on the Mac) disagree by more than the lane's F32 bound, the runtime is
+   held to twice that disagreement instead. Evidence: the `sparse` and `steps-uneven` cases' last decode output, 1.41e-4
+   between the legacy's lanes; the runtime 1.40-1.43e-4 from each lane's frozen values (the V4 F32 bound is 1e-4 on both
+   CPU lanes). Every other output holds the bound as written.
+2. **Q8_0 on the managed lane: non-inferiority against the exact arithmetic.** The legacy's chunking spread there is 0
+   by construction, so the 1e-3 floor holds only for an implementation equal to the legacy bit for bit. **Known
+   managed-lane difference:** the legacy's managed executor takes float dots (dequantized weights times F32 rows) for the
+   prompt's expert groups of 4 or more rows (`DequantGroupMin`) and integer dots over Q8 activations elsewhere; the
+   runtime's shared executor takes integer Q8 dots everywhere, and Q8 activation rounding turns a 1e-7 difference upstream
+   into ~2e-2 at the logits (the legacy's own `cpu`~`ggml_cpu` median is 1.9e-2). Gate: the runtime's median distance
+   from the exact arithmetic (`FloatProductsForTests`) within **1.2x** the legacy's. Measured 1.06-1.16x over the four
+   cases (decode 1.11x, sparse 1.16x, steps-uneven 1.10x, greedy 1.06x); the bound is the worst rounded up.
+3. **Q8_0 router or indexer flips.** A routing or top-k choice that flips inside the network moves one output's logits by
+   0.2-0.33; every pair of the legacy's own lanes shows such spikes (up to 0.53). At most max(2, 10%) of a case's outputs
+   may pass 4x the lane spread, none past 0.6; those outputs are exempt from the argmax check, and a greedy parting at one
+   is accepted (our token in the frozen top 4).
+4. **MLX, a new lane** (no legacy lane; held to the managed lane's frozen values): F32 within 2.1e-2, twice the widest
+   F32 distance between two frozen legacy lanes (`ggml_cuda`~`ggml_metal` 1.06e-2 on `v4-f32/steps-uneven`); MLX's F32
+   products run at TF32 on M5. Q8_0 median within the recorded cross-backend median 2.7e-2.
+
 ### 6.2 Performance (same lane, ABBA)
 
 Interleave arms ABBA x 3 rounds on a quiet box, evict the page cache before each load arm (`posix_fadvise`, the VMs'
@@ -492,10 +516,8 @@ row fits, `EmissionVariant`); sqrt-softplus routing with the selection bias, has
 (read at load, routes per step from `StepTokens`), clamped SwiGLU on routed and shared experts. Rewinds within the
 compressors' reach (`LayerStatesKeepTruncation`) are bit-exact against a fresh prefill.
 
-Gates and numbers: s2-report (scratch) and the PR body; the bounds adopted beyond §6.1 are listed there with the
-evidence (the legacy's own CPU implementations disagree by 1.41e-4 at the F32 `sparse` case's last output; the
-managed lane's Q8_0 arithmetic is held non-inferior to the legacy's distance from the exact arithmetic; isolated
-router/indexer flips are allowed as the legacy's own lanes show them).
+Gates and numbers: s2-report (scratch) and the PR body; the bounds adopted beyond the gates as written are §6.1's
+"S2 allowances", with their evidence.
 
 ## 8. Decisions
 

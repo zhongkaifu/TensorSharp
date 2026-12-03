@@ -56,7 +56,7 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
 
     /// <summary>The frozen name a case runs under in this process on <paramref name="backend"/>.</summary>
     internal static string VariantName(DeepSeekGoldens.CaseSpec spec, BackendType backend)
-        => backend != BackendType.Cpu && DeepSeekGoldens.IsV41(spec.Fixture) && !spec.Drafter && !ExactV41FromEnvironment()
+        => DeepSeekGoldens.HasYoco(backend) && DeepSeekGoldens.IsV41(spec.Fixture) && !spec.Drafter && !ExactV41FromEnvironment()
             ? spec.Name + DeepSeekGoldens.YocoSuffix
             : spec.Name;
 
@@ -146,8 +146,8 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
 
     // ---------------------------------------------------------------- the files
 
-    /// <summary>The Mac lanes the freeze covers. A lane frozen later (the GPU VM's) adds itself here.</summary>
-    private static readonly string[] FrozenBackends = { "cpu", "ggml_cpu", "ggml_metal" };
+    /// <summary>The lanes the freeze covers: the Mac's, then the A40 VM's (2026-12-03).</summary>
+    private static readonly string[] FrozenBackends = { "cpu", "ggml_cpu", "ggml_metal", "ggml_cuda", "ggml_vulkan", "cuda" };
 
     /// <summary>Every frozen lane holds every case its backend serves (and on GGML every V4.1 case again under YOCO's default),
     /// each from the fixture and drafter bytes the generators write today; the Mac lanes are all there.</summary>
@@ -324,8 +324,8 @@ public sealed class DeepSeekGoldenWriterTests(ITestOutputHelper output)
                 int written = 0;
                 foreach (var spec in DeepSeekGoldens.Cases.Where(c => c.RunsOn(backend)))
                 {
-                    // The managed lane has no YOCO, so it is frozen by the exact run only; V4.1 on Metal needs the switch.
-                    if (backend == BackendType.Cpu && !exactV41) continue;
+                    // The managed and direct-CUDA lanes have no YOCO: frozen by the exact run only; V4.1 on Metal needs the switch.
+                    if (!DeepSeekGoldens.HasYoco(backend) && !exactV41) continue;
                     if (backend == BackendType.GgmlMetal && DeepSeekGoldens.IsV41(spec.Fixture) && !metalV41) continue;
                     // DSpark turns YOCO off (its drafter reads layers before the replay layer): one variant, from the exact run.
                     if (spec.Drafter && !exactV41) continue;

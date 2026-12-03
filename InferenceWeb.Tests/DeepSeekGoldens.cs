@@ -89,6 +89,10 @@ internal static class DeepSeekGoldens
     private static bool Everywhere(BackendType _) => true;
     private static bool GgmlOnly(BackendType b) => b != BackendType.Cpu;
     private static bool GgmlCpuOnly(BackendType b) => b == BackendType.GgmlCpu;
+    /// <summary>The F32 fixtures: legacy's direct-CUDA engine refuses F32 routed experts (Dsv4CudaEngine.ValidateRoutedExpertTypes:
+    /// "cannot run 15 routed-expert tensor(s) ... is F32 (GPU-resident)"), so the cuda lane holds the Q8_0 fixtures only.</summary>
+    private static bool NotDirectCuda(BackendType b) => b != BackendType.Cuda;
+    private static bool GgmlNotDirectCuda(BackendType b) => GgmlOnly(b) && b != BackendType.Cuda;
 
     /// <summary>
     /// The cases (positions are absolute; the V4.1 window is 128 and its micro-batch 256 on every Mac lane; V4's micro-batch is
@@ -123,14 +127,14 @@ internal static class DeepSeekGoldens
         new("v41/greedy", "v41", false, Everywhere, GreedyScript),
         new("v41/dspark", "v41", true, GgmlCpuOnly, DsparkScript),
         new("v41/dspark-greedy", "v41", true, GgmlCpuOnly, DsparkGreedyScript),
-        new("v4-f32/decode", "v4-f32", false, Everywhere, DecodeScript),
-        new("v4-f32/sparse", "v4-f32", false, Everywhere, m => LongScript(m, "v4-f32", null)),
-        new("v4-f32/steps-uneven", "v4-f32", false, Everywhere, m => LongScript(m, "v4-f32", new[] { 37, 300 })),
-        new("v41-f32/decode", "v41-f32", false, Everywhere, DecodeScript),
-        new("v41-f32/sparse", "v41-f32", false, Everywhere, m => LongScript(m, "v41-f32", null)),
-        new("v41-f32/steps-uneven", "v41-f32", false, Everywhere, m => LongScript(m, "v41-f32", new[] { 37, 300 })),
-        new("v41-f32/steps-aligned", "v41-f32", false, Everywhere, m => LongScript(m, "v41-f32", new[] { 256, 512 })),
-        new("v41-f32/rewind", "v41-f32", false, GgmlOnly, RewindScript),
+        new("v4-f32/decode", "v4-f32", false, NotDirectCuda, DecodeScript),
+        new("v4-f32/sparse", "v4-f32", false, NotDirectCuda, m => LongScript(m, "v4-f32", null)),
+        new("v4-f32/steps-uneven", "v4-f32", false, NotDirectCuda, m => LongScript(m, "v4-f32", new[] { 37, 300 })),
+        new("v41-f32/decode", "v41-f32", false, NotDirectCuda, DecodeScript),
+        new("v41-f32/sparse", "v41-f32", false, NotDirectCuda, m => LongScript(m, "v41-f32", null)),
+        new("v41-f32/steps-uneven", "v41-f32", false, NotDirectCuda, m => LongScript(m, "v41-f32", new[] { 37, 300 })),
+        new("v41-f32/steps-aligned", "v41-f32", false, NotDirectCuda, m => LongScript(m, "v41-f32", new[] { 256, 512 })),
+        new("v41-f32/rewind", "v41-f32", false, GgmlNotDirectCuda, RewindScript),
     };
 
     internal const int DecodeSteps = 8;
@@ -369,16 +373,20 @@ internal static class DeepSeekGoldens
     internal static string BackendOf(string lane) => lane.Split('|')[0];
 
     /// <summary>The names a lane must hold: every case its backend serves, and on a GGML lane every V4.1 case but DSpark's
-    /// again under YOCO's default (DSpark's drafter reads layers YOCO would skip, so the loader turns YOCO off with it).</summary>
+    /// again under YOCO's default (DSpark's drafter reads layers YOCO would skip, so the loader turns YOCO off with it). The
+    /// managed and the direct-CUDA executors have no YOCO: their lanes hold the exact runs only.</summary>
     internal static IEnumerable<string> RequiredNames(BackendType backend)
     {
         foreach (CaseSpec spec in Cases.Where(c => c.RunsOn(backend)))
         {
             yield return spec.Name;
-            if (backend != BackendType.Cpu && IsV41(spec.Fixture) && !spec.Drafter)
+            if (HasYoco(backend) && IsV41(spec.Fixture) && !spec.Drafter)
                 yield return spec.Name + YocoSuffix;
         }
     }
+
+    /// <summary>Whether legacy V4.1 runs YOCO bounded replay on <paramref name="backend"/> (the native GGML executor only).</summary>
+    internal static bool HasYoco(BackendType backend) => backend is not (BackendType.Cpu or BackendType.Cuda);
 
     internal static BackendType BackendTypeOf(string backendName) => backendName switch
     {

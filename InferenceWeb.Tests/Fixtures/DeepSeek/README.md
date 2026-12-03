@@ -35,6 +35,14 @@ measured at the freeze (relative L2 of the logits; `TheChunkingAndYocoSpreadsOfE
 | `cpu` | 0 / 0 | 6.5e-6 / 4.4e-7 | bit-equal | (no YOCO) |
 | `ggml_cpu` | 2.2e-2 / 2.6e-2 | 6.4e-6 / 2.6e-5 | bit-equal | 0.9-1.1e-2 / 1.0-4.4e-3 |
 | `ggml_metal` | 7.8e-4 / 6.5e-3 | 4.6e-4 / 5.4e-3 | bit-equal | 1.0-4.6e-3 / 1.1-4.4e-3 |
+| `ggml_cuda` (A40) | 2.4e-2 / 2.8e-2 | 2.6e-3 / 2.3e-4 | NOT bit-equal: v41 2.9e-2 (F32 2.3e-3) | 0.9-1.05e-2 / 1.0-4.4e-3 |
+| `ggml_vulkan` (A40) | 8.2e-3 / 1.6e-2 | 9.7e-3 / 7.7e-3 | NOT bit-equal: v41 1.25e-2 (F32 8.0e-3) | 1.0e-3-2.2e-2 |
+| `cuda` (A40, Q8_0 fixtures only) | 3.1e-2 / 0 | (refused) | v41 bit-equal | (no YOCO) |
+
+Micro-batch-aligned calls leave one call's logits bit for bit on the CPU lanes, Metal and the direct-CUDA engine (V4.1),
+not on ggml_cuda or ggml_vulkan. The VM lanes were frozen on 2026-12-03 from `feature/deepseek-unified` 6c043f16 on an
+A40 (ggml bb877c0c; second process byte-identical): the legacy direct-CUDA engine refuses F32 routed experts, so the `cuda`
+lane holds the Q8_0 fixtures only (`DeepSeekGoldens.Cases`), and it has no YOCO (exact runs only, as `cpu`).
 
 Lanes are not held to each other. For the record, typical cross-backend medians are 1.7-2.7e-2 (Q8_0), 1.3e-5 to 2.7e-4
 (`cpu` vs `ggml_cpu`, F32) and 3e-4 to 6e-3 (Metal vs the CPU lanes, F32), with single outputs up to 0.53 where a router or
