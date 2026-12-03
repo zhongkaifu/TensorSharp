@@ -631,16 +631,18 @@ does not support MUL_MAT"), so the legacy has no Vulkan vision at all: the runti
 | Piece | Where | What it does |
 |---|---|---|
 | `Cast` to `GraphFormat.BF16`, `NetworkBuilder.RoundBf16` | `TensorGraphExecutor`, CUDA/MLX executors, `NetworkBuilder.Layers.cs` | BF16 activation rounding: GGML `ggml_cast` (as the legacy), the tensor executors F32-held values rounded to nearest-even (host, `ts_ltx25_round_bf16`, an MLX kernel); bit for bit on every executor (ggml-metal flushes F32 subnormals, as the legacy's casts did) |
-| `MulMat` ip[2] `SrcPrecision` | `graph-ops.json` (regenerated), `ggml_ops_graph_builder.cpp` | `ggml_prec_set_src` on src[1]: `GGML_PREC_F32` keeps ggml-metal on its F32 matrix kernels (the legacy encoder's `precise`); ggml-cuda refuses it on Ampere+ |
+| `MulMat` ip[2] `SrcPrecision` | `graph-ops.json` (regenerated), `ggml_ops_graph_builder.cpp` | `ggml_prec_set_src` on src[1]: `GGML_PREC_F32` keeps ggml-metal on its F32 matrix kernels (the legacy encoder's `precise`); on ggml_cuda, whose ggml refuses it on Ampere+, the builder lowers it to TensorSharp's exact F32 product (`tsg_matmul_require_f32` on the fused-op backend, the legacy's `precise_matmul`); ggml-vulkan refuses it |
+| graphs with exact F32 products are not captured | `ggml_ops_graph_builder.cpp` | the exact product's cuBLAS scratch grows on demand, which a CUDA stream capture cannot do: such a graph, and one whose exact attention (6c424ded) runs as tiled SGEMM past 8 queries, runs on the fused-op backend uncaptured (the latter had aborted V4.1 image prompts on the A40) |
 | `EmitSelectionBias` | `.Graph.cs` | a family's per-row selection bias [E, rows] (the routing regions' input documents the shape) |
 | media in a streamed step's kind | `.Graph.cs` | a step whose family reads its media rows never shares a stream template with a text step |
 | a media call replays nothing | `.RowReplay.cs` | YOCO off for a forward call carrying media (its windows would read rows a cut step skipped; the legacy's visual-call rule) |
 
 **Family:** the tower is one `NetworkGraph` program on the model's executor (patch linear; blocks with RMS 1e-6, `wqkv`, the
-2-D rotary from the legacy's host tables bit for bit, attention as F32 products in query pieces under a 256 MiB score budget
+2-D rotary from the legacy's host tables bit for bit, attention as F32 products in query pieces under a 1 GiB score budget
 instead of the legacy's whole [n, n, heads] matrix, `wo`, SwiGLU; final norm; the channel-major merge; aligner), BF16
-rounding where the patch weight is BF16, the legacy's precision requests on GGML, and on the executors whose F32 products take
-TF32 operands (MLX on M5, ggml-cuda) the attention probabilities split hi + lo into the values' product. Both companion formats
+rounding where the patch weight is BF16, the legacy's precision requests on GGML (on ggml_cuda its exact F32 products), and on
+the executors whose F32 products round their operands (MLX on M5 to TF32, ggml-vulkan to F16) the attention probabilities
+split hi + lo into the values' product. Both companion formats
 load with the legacy's checks and wording; each routed layer's text and visual biases form one [E, 2] weight that image rows
 gather by row type. Image rows (the media queue's rows, delimiters included) take no Engram (gate 0, history -1). Video is
 frames as images through the injector; audio stays refused.
@@ -656,18 +658,37 @@ the span), streams equal to a cold engine's; video frames through the injector e
 image rows only; mismatched companions refuse; image cases on a layer split (2 and 5 stages, the real-weight run's placement)
 answer as one device bit for bit.
 
-**Real weights on the Mac (the 1017's `mmproj-BF16`, the six server images, `eng/Dsv41VisionProbe`):** on `ggml_metal`
-every span row of all six images (184 to 1,010 rows) is bit-equal to the legacy encoder's. That needed one more legacy
-detail: its table loop takes `std::cos` and `std::sin` of one angle, which clang pairs into one `sincosf`; Apple's
-`__sincosf_stret` parts from `cosf`/`sinf` in about 1% of the entries, so the tables now come from `MathF.SinCos` (the same
-platform call; glibc's `sincosf` equals its `sinf`/`cosf`, so Linux lanes never differed). Before it, the rows matched
-through block 8 of 32 (the ulp-different rotations hidden by each block's BF16 rounding) and then parted. Encode time on
-Metal 0.88-0.99x the legacy's, 1.18x on the 8,733-patch chart (12 attention pieces under the 256 MiB budget; one piece
-0.99x). `ggml_cpu` (TensorSharp's ARM64 BF16 product): 1.4-1.5e-2 summed 1 - cos from the legacy CPU encoder, against the
-legacy's own CPU~Metal 1.6e-2..4.8e-2. MLX (new lane, the probability split on): 1.8e-2..2.5e-1 from the legacy, within 1.25x
-the legacy CPU~Metal spread on every image (the banner 6.98e-2 against 7.04e-2, from the legacy CPU lane); 0.72-0.76x the
-legacy Metal encoder's time on the small images, 1.36x / 1.45x on the banner / chart (the split's second product); without the
-split its rows sit up to 9x further away.
+**Gates (A40 VMs, ggml bb877c0c, CUDA 13.2):** `ggml_cuda` against its frozen legacy (exact and `@yoco`): all three towers 39
+of 39 rows bit-exact; image answers medians 1.0-1.45e-2 at the lane's V4.1 spread 2.8e-2. New lanes against legacy
+`ggml_cpu`: direct `cuda` towers cos 1 - 2e-12 / summed 3.1e-4 (bound 3.83e-4 = 1.25x the legacy lanes' widest,
+ggml_cpu~ggml_cuda), answers medians 1.85-2.37e-2 (bound 2.7e-2); `ggml_vulkan` (with the split) F32 tower worst cos
+0.9999996, BF16 towers 1.7e-4, answers 1.87-2.42e-2; managed on x86 as on the Mac; `RoundBf16` bit-exact on every executor.
+
+**Real weights (the 1017's `mmproj-BF16`, the six server images, `eng/Dsv41VisionProbe`, ABBA):** the runtime's span rows
+are bit-equal to the legacy encoder's on every row of all six images (184 to 1,010 rows) on `ggml_metal` (M5 Pro) and on
+`ggml_cuda` (A40). Two legacy details made that: its table loop takes `std::cos` and `std::sin` of one angle, which clang pairs
+into one `sincosf` (Apple's `__sincosf_stret` parts from `cosf`/`sinf` in about 1% of the entries; glibc's does not), so the
+tables come from `MathF.SinCos`; and on CUDA its F32 products are cuBLAS at full F32, which the builder's lowering now runs too
+(ggml's TF32 attention had put a shapes image 1.28x the legacy lanes' widest spread away). Encode time against the legacy:
+ggml_cuda 0.92x on the four small images, 0.96x / 0.99x on the banner / chart (1 GiB pieces; 256 MiB pieces cost 1.14x /
+1.19x); ggml_metal 0.97-0.99x small, 0.96x / 1.03x. The legacy runs out of device memory on the chart in the layer-split
+server (its 4.9 GB score matrix); the runtime's pieces do not. Lanes that cannot be equal, against the legacy lanes' widest
+pairwise spread on the same image (legacy CPU, Metal and CUDA: 1.9e-2..2.8e-1): `ggml_cpu` (TensorSharp's ARM64 BF16
+product) 0.3-0.9x; MLX (split) 0.7-0.9x, 0.72-0.76x the legacy Metal encoder's time on the small images and 1.36x / 1.45x on
+the banner / chart (the split's second product); `ggml_vulkan` (split; the legacy cannot run there) 0.5-0.8x.
+
+**Real-weight image answers** (the 1017 UD-IQ2_XXS + `mmproj-BF16`, `ggml_cuda --layer-split 4`, the real server on both arms,
+greedy: top_k 1, top_p 1, repeat penalty 1; the runtime through S4's DeepSeekRuntimeHost seam; six images x 2): the runtime's
+answers equal the legacy's text for text on all ten requests the legacy answers ("7319", "Red", "OCEAN", "There are 3 green
+squares in this image.", "TensorSharp"; the same prompt token counts), and it also answers the 1900x1100 chart, where the
+legacy server fails both times (cudaMalloc of its 4.9 GB score matrix on device 0). Agreement 10/10 where both answer, 12/12
+answered against the legacy's 10/12. The tower reserves 4.0 GB on stage 0's device (0.9 GB of weights, 3.1 GB of compute).
+
+**Open after S7:** MLX encodes the two large images at 1.36x / 1.45x the legacy Metal encoder's time (the split's second
+product; `ggml_metal` is bit-exact at 0.96-1.03x on the same Mac); Vulkan's split costs 1.3-1.7x its plain product (no legacy
+time exists there); S4's prefix checkpoint files do not carry the Engram n-gram history, so whether a prefix restored from
+one keeps an image span's -1 rows is S4's to check (in-memory reuse past an image is tested here); `eng/Dsv41VisionProbe`'s
+legacy-encoder modes go with the legacy (S11).
 
 ## 8. Decisions
 
@@ -713,10 +734,13 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 |---|---|---|
 | S7-1 | BF16 activation rounding is `Cast` to BF16 and back (not a new `QuantRound` mode) | GGML lowers it to the legacy's own `ggml_cast` pair (no owned node, no graph split); the tensor executors hold BF16 values in F32 storage |
 | S7-2 | `MulMat` gains the operand-precision slot (`SrcPrecision`) | the legacy encoder asked ggml for F32 operands; ggml-metal otherwise runs F32 x F32 products on its tensor-API kernels, 8.8x the legacy lanes' own BF16-tower spread |
-| S7-3 | Where F32 products take TF32 operands (MLX on M5; ggml-cuda on Ampere+) a BF16 tower's attention probabilities may enter the values' product as BF16 hi + lo (`SplitsProbabilities`) | MLX truncates operands: without the split its real-weight rows sit 4-10x further from the legacy's (1.7e-1 vs 1.8e-2 summed 1 - cos); the split costs 1.7-3x on GGML backends (Metal measured), so ggml-cuda takes it only if its gate needs it (VM measurement) |
+| S7-3 | Where F32 products round their operands (MLX on M5 to TF32, ggml-vulkan to F16) a BF16 tower's attention probabilities enter the values' product as BF16 hi + lo (`SplitsProbabilities`); ggml_cuda multiplies exactly instead (S7-7) | MLX without the split sits 4-10x further from the legacy (1.7e-1 vs 1.8e-2 summed 1 - cos); Vulkan's BF16 towers 7.7e-4 without, 1.7e-4 with (bound 3.8e-4); on ggml_cuda the split cost 1.3-2.1x and still missed the chart, the exact product is bit-equal at 0.92-0.99x |
 | S7-4 | The vision lanes the legacy never had (managed, MLX, direct CUDA, and `ggml_vulkan`, where the legacy encoder refuses the backend) are held to the legacy `ggml_cpu` lane's frozen cases | the S2 allowance-4 rule (a new lane against a frozen one, at the recorded cross-backend median) |
 | S7-5 | A forward call that carries media runs YOCO exact (the shared row replay replays nothing in it) | the legacy's rule, now enforced for any family with a row replay |
-| S7-6 | The real-weight tower gate is the spread rule (summed 1 - cos <= 1.25x the legacy's own widest cross-lane spread on the same images), with equality expected where the runtime runs the legacy's kernels | `ggml_metal` reaches equality on all six images; the CPU lane (TensorSharp's ARM64 BF16 product), MLX (TF32 operands) and the new lanes cannot be equal by construction, and the legacy's own lanes sit 1.6e-2..2.6e-1 apart |
+| S7-6 | The real-weight tower gate is the spread rule (summed 1 - cos <= 1.25x the legacy's own widest cross-lane spread on the same images), with equality expected where the runtime runs the legacy's kernels | `ggml_metal` and `ggml_cuda` reach equality on all six images; the CPU lane (TensorSharp's ARM64 BF16 product), MLX and Vulkan (rounded operands) cannot be equal by construction, and the legacy's own lanes sit 1.9e-2..2.8e-1 apart |
+| S7-7 | On ggml_cuda an F32-operand `MulMat` is TensorSharp's exact F32 product (`tsg_matmul_require_f32`), and graphs holding exact products (or a tiled exact attention) are not CUDA-graph captured | the legacy's `precise_matmul`; bit-equal real-weight rows; the capture exclusion fixes an abort wip/dsv41's exact attention also had on replayable prompt-size graphs (d022df3d belongs on wip/dsv41) |
+| S7-8 | The attention's score budget is 1 GiB a piece (was 256 MiB) | pieces cost time with exact products (chart 1.19x -> 0.99x on ggml_cuda, 1.18x -> 1.03x on Metal); still a fifth of the legacy's whole matrix, which ran out of memory |
+| S7-9 | Real-weight image answers are compared through the real server on both arms with greedy sampling (top_k 1, top_p 1, repeat penalty 1) | the S0 `dsimg` answers ran with the server's defaults (repeat penalty 1.1); the runtime arm goes through S4's DeepSeekRuntimeHost seam (applied to the VM tree only) |
 
 ## 9. Options and settings
 
