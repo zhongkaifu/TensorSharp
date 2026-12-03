@@ -85,6 +85,26 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
     [MemberData(nameof(V4Cases))]
     public void RuntimeOnGgmlMetalMatchesFrozenLegacy(string caseName) => Verify(BackendType.GgmlMetal, caseName);
 
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(V4Cases))]
+    public void RuntimeOnGgmlCudaMatchesFrozenLegacy(string caseName) => Verify(BackendType.GgmlCuda, caseName);
+
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [MemberData(nameof(V4Cases))]
+    public void RuntimeOnGgmlVulkanMatchesFrozenLegacy(string caseName) => Verify(BackendType.GgmlVulkan, caseName);
+
+    /// <summary>The V4 cases the legacy direct-CUDA engine served (it refuses the F32 fixtures' F32 routed experts).</summary>
+    public static TheoryData<string> V4CasesOnDirectCuda()
+    {
+        var data = new TheoryData<string>();
+        foreach (var c in DeepSeekGoldens.Cases.Where(c => !DeepSeekGoldens.IsV41(c.Fixture) && c.RunsOn(BackendType.Cuda))) data.Add(c.Name);
+        return data;
+    }
+
+    [CudaTheory]
+    [MemberData(nameof(V4CasesOnDirectCuda))]
+    public void RuntimeOnDirectCudaMatchesFrozenLegacy(string caseName) => Verify(BackendType.Cuda, caseName);
+
     /// <summary>MLX is a new lane (legacy had none): held to the managed lane's frozen outputs with the recorded cross-backend
     /// expectation.</summary>
     [MlxTheory]
@@ -111,6 +131,21 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
     [InlineData("v4-f32")]
     [InlineData("v4")]
     public void RuntimeChunkingSpreadOnMlx(string fixture) => ReportChunkingSpread(BackendType.Mlx, fixture);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("v4-f32")]
+    [InlineData("v4")]
+    public void RuntimeChunkingSpreadOnGgmlCuda(string fixture) => ReportChunkingSpread(BackendType.GgmlCuda, fixture);
+
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [InlineData("v4-f32")]
+    [InlineData("v4")]
+    public void RuntimeChunkingSpreadOnGgmlVulkan(string fixture) => ReportChunkingSpread(BackendType.GgmlVulkan, fixture);
+
+    [CudaTheory]
+    [InlineData("v4-f32")]
+    [InlineData("v4")]
+    public void RuntimeChunkingSpreadOnDirectCuda(string fixture) => ReportChunkingSpread(BackendType.Cuda, fixture);
 
     // ---------------------------------------------------------------- the gates
 
@@ -357,7 +392,8 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
             if (MuseGlimmerGoldens.Sha(whole.Outputs[i]) == MuseGlimmerGoldens.Sha(split.Outputs[skip + i])) bitEqual++;
         }
         string lane = DeepSeekGoldens.LaneKey(backend);
-        double legacy = backend == BackendType.Mlx ? double.NaN : LegacyChunkingSpread(lane, fixture);
+        double legacy = backend == BackendType.Mlx || DeepSeekGoldens.Find($"{fixture}/sparse", lane) == null ? double.NaN
+            : LegacyChunkingSpread(lane, fixture);
         output.WriteLine($"runtime chunking spread {fixture} on {lane}: worst relL2 {l2:E3}, largest difference {max:E3}, " +
             $"{bitEqual}/{whole.Outputs.Count} bit-equal; legacy's {legacy:E3}");
     }
