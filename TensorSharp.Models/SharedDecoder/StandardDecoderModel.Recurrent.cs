@@ -286,14 +286,30 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- truncation
 
+        /// <summary>
+        /// Whether every per-sequence state of the stack still serves a rewind from <paramref name="cached"/> positions to
+        /// <paramref name="target"/> (0 &lt; target &lt; cached): a state that holds what each position wrote where it can be
+        /// found again (DeepSeek's compressor windows, addressed by position) is the state at <paramref name="target"/> while no
+        /// later position overwrote what the rows after it read. Default: no (a recurrence summarizes every token, so its
+        /// stack rewinds only to its length or to zero, or through a checkpoint). The K/V rings are checked beside it
+        /// (<see cref="RingsKeepTruncation"/>).
+        /// </summary>
+        protected virtual bool LayerStatesKeepTruncation(int cached, int target) => false;
+
+        /// <summary>Whether a stack with per-sequence states rewinds from <paramref name="cached"/> to <paramref name="target"/>.</summary>
+        private bool StatesKeepTruncation(int cached, int target)
+            => target == cached || target == 0 || (target > 0 && target < cached && LayerStatesKeepTruncation(cached, target));
+
         public override bool CanTruncateKVCache(int cachedTokenCount, int targetTokenCount)
             => _anyRecurrent
-                ? targetTokenCount == cachedTokenCount || targetTokenCount == 0
+                ? StatesKeepTruncation(cachedTokenCount, targetTokenCount)
+                  && (targetTokenCount == cachedTokenCount || targetTokenCount == 0
+                      || (base.CanTruncateKVCache(cachedTokenCount, targetTokenCount) && RingsKeepTruncation(cachedTokenCount, targetTokenCount)))
                 : base.CanTruncateKVCache(cachedTokenCount, targetTokenCount) && RingsKeepTruncation(cachedTokenCount, targetTokenCount);
 
         protected override bool TryTruncateKVCacheCore(int tokenCount)
         {
-            if (_anyRecurrent && tokenCount != _cacheSeqLen && tokenCount != 0)
+            if (_anyRecurrent && !StatesKeepTruncation(_cacheSeqLen, tokenCount))
                 return false;
             // A sliding-window ring that overwrote the positions the next row's window reads cannot rewind there.
             if (!RingsKeepTruncation(_cacheSeqLen, tokenCount))

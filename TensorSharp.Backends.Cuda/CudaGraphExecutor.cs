@@ -1552,6 +1552,9 @@ namespace TensorSharp.Cuda
         {
             var cuda = (CudaAllocator)Allocator;
             if (inputs.Length < 1 || ip == null || ip.Length < 2 || results.Length < 2) return false;
+            // Another router than the softmax top K (GraphMoeRoutingParams) runs as the region's ops (the engines' keyed
+            // sqrt-softplus select serves it once the region carries its bias and scale through: stage S5).
+            if (ip.Length > 2) return false;
             Tensor logits = inputs[0];
             if (!AllF32OnDevice(logits) || !logits.IsContiguous()) return false;
             long experts = logits.Sizes[^1], rows = logits.ElementCount() / Math.Max(1, experts);
@@ -4701,6 +4704,8 @@ namespace TensorSharp.Cuda
         private bool TryRoutedExperts(Tensor[] inputs, IGraphWeight[] weights, long[] ip, Tensor[] results)
         {
             if (ip == null || ip.Length < 2 || ip[1] != 1) return false;
+            // Another router than the softmax top K, or clamped experts (GraphMoeRoutingParams), runs as the region's ops.
+            if (ip.Length > 2) return false;
             if (weights[2] is not IGraphExpertWeights gate || weights[3] is not IGraphExpertWeights up
                 || weights[4] is not IGraphExpertWeights down) return false;
             Tensor x = inputs[0], logits = inputs[1];

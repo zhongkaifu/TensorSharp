@@ -1049,8 +1049,8 @@ namespace TensorSharp.Models
                 for (int r = 0; r < from[l].Length; r++)
                 {
                     if (from[l][r] == null) continue;   // a rank that does not run this entry (a draft layer off rank 0)
-                    // A ring past its first lap moves whole (same cells on both sides).
-                    int n = (int)Math.Min(rows, from[l][r].Sizes[1]);
+                    // A ring past its first lap moves whole (same cells on both sides); a compressed cache the rows both hold.
+                    int n = (int)Math.Min(rows, Math.Min(from[l][r].Sizes[1], to[l][r].Sizes[1]));
                     using Tensor src = from[l][r].Narrow(1, 0, n);
                     using Tensor dst = to[l][r].Narrow(1, 0, n);
                     Ops.Copy(dst, src);

@@ -29,8 +29,10 @@ namespace TensorSharp.Models
 
         /// <summary>The format a checkpoint file is written in: where the model keeps extra key caches (their rows
         /// follow the recurrent states) 5, so a file without them, with 3's one-key QSA rows or with 4's PLE state before
-        /// it kept its cells' rotary positions, is not read as one.</summary>
-        private int CheckpointFormat => _extraCacheLayer.Length > 0 ? 5 : HasRingCaches ? 6 : CheckpointVersion;
+        /// it kept its cells' rotary positions, is not read as one; 7 where an extra cache holds a row per several cells
+        /// (compressed rows, each cache's own count of them).</summary>
+        private int CheckpointFormat => _extraCaches.Length > 0 ? (Array.Exists(_extraCaches, c => c.Spec.Ratio > 1) ? 7 : 5)
+            : HasRingCaches ? 6 : CheckpointVersion;
 
         /// <summary>Sliding-window layers keep rings (format 6: each cache's rows as its cells hold them, a ring past its first
         /// lap whole, in place of the position-addressed block).</summary>
@@ -325,7 +327,7 @@ namespace TensorSharp.Models
                 {
                     // Each cache by its own cells: a sliding-window ring past its first lap moves whole, cells in place.
                     int heads = (int)from.Sizes[0], dim = (int)from.Sizes[2];
-                    long fromCells = from.Sizes[1], toCells = to.Sizes[1], n = Math.Min(rows, fromCells);
+                    long fromCells = from.Sizes[1], toCells = to.Sizes[1], n = Math.Min(rows, Math.Min(fromCells, toCells));
                     long rowBytes = RowBytes(kvType, dim);
                     int src = g.Op(GraphOp.View, stackalloc[] { Leaf(from, kvType, dim, fromCells, heads) },
                         stackalloc long[] { 3, dim, n, heads, 1, rowBytes, rowBytes * fromCells, 0, 0 });
@@ -391,8 +393,9 @@ namespace TensorSharp.Models
                 for (int r = 0; r < from[l].Length; r++)
                 {
                     if (from[l][r] == null) continue;   // a rank that does not run this entry (a draft layer off rank 0)
-                    // A ring past its first lap moves whole, its cells in place.
-                    int n = (int)Math.Min(rows, from[l][r].Sizes[1]);
+                    // A ring past its first lap moves whole, its cells in place; a compressed cache (an extra cache of fewer
+                    // rows than cells) moves the rows both sides hold.
+                    int n = (int)Math.Min(rows, Math.Min(from[l][r].Sizes[1], to[l][r].Sizes[1]));
                     CopyCacheRows(from[l][r], to[l][r], n);
                     if (inPlace) UploadCacheRows(to[l][r], n);
                     else InvalidateTensorDeviceCache(to[l][r]);
@@ -458,7 +461,7 @@ namespace TensorSharp.Models
             else
             {
                 var block = new byte[ComputeBlockBytes(slot, slot.Length)];
-                if (!KvBlockTransfer.Extract(_allocator, FlatCaches(slot.K), FlatCaches(slot.V), slot.Length, 0, slot.Length, block))
+                if (!KvBlockTransfer.Extract(_allocator, FlatCaches(slot.K), FlatValueCaches(slot.K, slot.V), slot.Length, 0, slot.Length, block))
                     return false;
                 writer.Write(block.Length);
                 writer.Write(block);
@@ -469,21 +472,26 @@ namespace TensorSharp.Models
                 writer.Write(bytes.Length);
                 writer.Write(bytes);
             }
-            foreach (Tensor t in ExtraCacheTensors(slot))
+            foreach ((Tensor t, int entry) in ExtraCacheEntries(slot))
             {
-                byte[] bytes = CacheRowBytes(t, slot.Length);
+                byte[] bytes = CacheRowBytes(t, ExtraCacheRowsAt(entry, slot.Length, t));
                 writer.Write(bytes.Length);
                 writer.Write(bytes);
             }
             return true;
         }
 
-        private IEnumerable<Tensor> ExtraCacheTensors(Slot slot)
+        private IEnumerable<(Tensor Tensor, int Entry)> ExtraCacheEntries(Slot slot)
         {
             for (int e = TotalLayers; e < slot.K.Length; e++)
                 if (slot.K[e] != null)
-                    foreach (Tensor t in slot.K[e]) yield return t;
+                    foreach (Tensor t in slot.K[e]) yield return (t, e);
         }
+
+        /// <summary>The rows of extra cache <paramref name="entry"/> that <paramref name="length"/> positions reach (a compressed
+        /// cache's blocks, the last one partial), at most the rows <paramref name="cache"/> holds.</summary>
+        private int ExtraCacheRowsAt(int entry, int length, Tensor cache)
+            => (int)Math.Min(ExtraCacheRows(entry, length), cache.Sizes[1]);
 
         /// <summary>Rows [0, <paramref name="rows"/>) of a one-head cache tensor, as stored.</summary>
         private unsafe byte[] CacheRowBytes(Tensor cache, int rows)
@@ -563,7 +571,7 @@ namespace TensorSharp.Models
                     if (blockBytes != ComputeBlockBytes(slot, length)) { DisposeSlot(slot); return false; }
                     byte[] block = reader.ReadBytes(blockBytes);
                     if (block.Length != blockBytes
-                        || !KvBlockTransfer.Inject(_allocator, FlatCaches(slot.K), FlatCaches(slot.V), 0, 0, length, block))
+                        || !KvBlockTransfer.Inject(_allocator, FlatCaches(slot.K), FlatValueCaches(slot.K, slot.V), 0, 0, length, block))
                     {
                         DisposeSlot(slot);
                         return false;
@@ -576,10 +584,11 @@ namespace TensorSharp.Models
                     if (bytes != t.ElementCount() * t.ElementType.Size()) { DisposeSlot(slot); return false; }
                     WriteStateBytes(t, reader.ReadBytes(bytes));
                 }
-                foreach (Tensor t in ExtraCacheTensors(slot))
+                foreach ((Tensor t, int entry) in ExtraCacheEntries(slot))
                 {
                     int bytes = reader.ReadInt32();
-                    if (bytes != length * RowBytes(KvGgmlType(_kvCacheDtype.ToDType()), t.Sizes[2]) * t.Sizes[0]) { DisposeSlot(slot); return false; }
+                    if (bytes != ExtraCacheRowsAt(entry, length, t) * RowBytes(KvGgmlType(_kvCacheDtype.ToDType()), t.Sizes[2]) * t.Sizes[0])
+                    { DisposeSlot(slot); return false; }
                     WriteCacheRowBytes(t, reader.ReadBytes(bytes));
                 }
                 if (slot.Recurrent != null)
@@ -602,7 +611,7 @@ namespace TensorSharp.Models
         }
 
         private long ComputeBlockBytes(Slot slot, int tokens)
-            => KvBlockTransfer.ComputeBlockByteSize(FlatCaches(slot.K), FlatCaches(slot.V), tokens);
+            => KvBlockTransfer.ComputeBlockByteSize(FlatCaches(slot.K), FlatValueCaches(slot.K, slot.V), tokens);
 
         private static IEnumerable<Tensor> CheckpointStateTensors(Slot slot)
         {

@@ -75,7 +75,9 @@ namespace TensorSharp.Models
 
         /// <summary>The cells entry <paramref name="entry"/>'s cache tensor has in a slot of <paramref name="capacity"/>
         /// cells: its ring's, or the slot's while that is smaller.</summary>
-        private int CacheCells(int entry, int capacity) => RingOf(entry) is > 0 and var ring && ring < capacity ? ring : capacity;
+        private int CacheCells(int entry, int capacity)
+            => entry >= TotalLayers && entry < CacheEntries ? ExtraCacheRows(entry, capacity)
+                : RingOf(entry) is > 0 and var ring && ring < capacity ? ring : capacity;
 
         /// <summary>Whether a step of <paramref name="count"/> rows from <paramref name="start"/> reaches a ring's cells past
         /// its first lap (cell != position).</summary>

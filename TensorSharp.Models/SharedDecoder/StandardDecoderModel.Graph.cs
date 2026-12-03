@@ -3381,6 +3381,8 @@ namespace TensorSharp.Models
                 v = step.Reshape(BiasedProjection(step, layer, "attn_v", x), dv, kvHeads, rows);
             }
             int kvType = KvGgmlType(_kvCacheDtype.ToDType());
+            // Values that are the keys (ValueIsKey): the rotated keys are written once and read for both.
+            bool valueIsKey = ValueIsKeyOf(layer);
             GraphCapabilities caps = GraphExecutor.Capabilities;
             // Decode rows and short chunks (a verify window) are written by index.
             bool Indexed(int count) => count <= SmallChunkRows || caps.IndexedCacheWrites
@@ -3394,9 +3396,10 @@ namespace TensorSharp.Models
             {
                 Slot only = step.Slots[0];
                 int cells = CacheCells(layer, only.Capacity);
+                int prepK = step.State(only.K[layer][step.RankIndex], kvType, d, cells, kvHeads);
                 BeginAttentionPrep(step, layer, new AttentionPrepOperands(q, k, v,
-                    step.State(only.K[layer][step.RankIndex], kvType, d, cells, kvHeads),
-                    step.State(only.V[layer][step.RankIndex], kvType, dv, cells, kvHeads),
+                    prepK,
+                    valueIsKey ? prepK : step.State(only.V[layer][step.RankIndex], kvType, dv, cells, kvHeads),
                     step.WriteRows(step.Starts[0], step.Counts[0], 0), heads, kvHeads, d, dv));
             }
             // Several sequences' verify windows written by index (a batched verify, as many rows each, none past a ring's first lap
@@ -3421,7 +3424,7 @@ namespace TensorSharp.Models
                     Slot slot = step.Slots[s];
                     int cells = CacheCells(layer, slot.Capacity);
                     int ck = step.State(slot.K[layer][step.RankIndex], kvType, d, cells, kvHeads);
-                    int cv = step.State(slot.V[layer][step.RankIndex], kvType, dv, cells, kvHeads);
+                    int cv = valueIsKey ? ck : step.State(slot.V[layer][step.RankIndex], kvType, dv, cells, kvHeads);
                     prepRows[s] = step.WriteRows(step.Starts[s], step.Counts[s], s);
                     if (s == 0) (firstK, firstV) = (ck, cv);
                     else further.AddRange(new[] { ck, cv, prepRows[s] });
@@ -3442,10 +3445,11 @@ namespace TensorSharp.Models
                 q = step.Cont(q);
                 k = step.Cont(k);
             }
-            if (!blocks || step.Sequences > 1 || !(Indexed(step.Counts[0]) || freshViews)) v = step.Cont(v);
+            if (!valueIsKey && (!blocks || step.Sequences > 1 || !(Indexed(step.Counts[0]) || freshViews))) v = step.Cont(v);
             EmitQueryKey(step, layer, ref q, ref k);
             q = step.Cont(q);
             k = step.Cont(k);
+            if (valueIsKey) v = k;
             if (preps)
             {
                 // Every sequence's rows into its caches, then the rotated queries close the region.
@@ -3459,9 +3463,9 @@ namespace TensorSharp.Models
                     int kFresh = count == 1 ? step.Reshape(ks, d, 1, kvHeads) : step.Permute(ks, 0, 2, 1, 3);
                     int vFresh = count == 1 ? step.Reshape(vs, dv, 1, kvHeads) : step.Permute(vs, 0, 2, 1, 3);
                     int ck = step.State(slot.K[layer][step.RankIndex], kvType, d, cells, kvHeads);
-                    int cv = step.State(slot.V[layer][step.RankIndex], kvType, dv, cells, kvHeads);
                     step.Effect(step.Op(GraphOp.SetRows, ck, kFresh, prepRows[s]));
-                    step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, prepRows[s]));
+                    if (!valueIsKey)
+                        step.Effect(step.Op(GraphOp.SetRows, step.State(slot.V[layer][step.RankIndex], kvType, dv, cells, kvHeads), vFresh, prepRows[s]));
                 }
                 step.EndFused(stackalloc[] { q });
             }
@@ -3506,13 +3510,14 @@ namespace TensorSharp.Models
                 bool wrapped = RingWrapped(layer, start, count);
                 bool indexedRows = Indexed(count) || (freshViews && !wrapped);
                 int kFresh = count == 1 ? step.Reshape(ks, d, 1, kvHeads) : indexedRows ? step.Permute(ks, 0, 2, 1, 3) : step.Cont(step.Permute(ks, 0, 2, 1, 3));
-                int vFresh = count == 1 ? step.Reshape(vs, dv, 1, kvHeads) : indexedRows ? step.Permute(vs, 0, 2, 1, 3) : step.Cont(step.Permute(vs, 0, 2, 1, 3));
+                int vFresh = valueIsKey ? kFresh
+                    : count == 1 ? step.Reshape(vs, dv, 1, kvHeads) : indexedRows ? step.Permute(vs, 0, 2, 1, 3) : step.Cont(step.Permute(vs, 0, 2, 1, 3));
 
                 // The layer's cells: a sliding-window layer's ring (StandardDecoderModel.SlidingRings.cs) holds at most its own.
                 int cap = CacheCells(layer, slot.Capacity);
                 int ring = RingOf(layer);
                 int ck = step.State(slot.K[layer][step.RankIndex], kvType, d, cap, kvHeads);
-                int cv = step.State(slot.V[layer][step.RankIndex], kvType, dv, cap, kvHeads);
+                int cv = valueIsKey ? ck : step.State(slot.V[layer][step.RankIndex], kvType, dv, cap, kvHeads);
 
                 int fa;
                 if (Indexed(count) && wrapped)
@@ -3521,10 +3526,10 @@ namespace TensorSharp.Models
                     // of the positions its cells hold (one graph for every position on: decode steps advance in place).
                     int rowsAt = step.RingWriteRows(start, count, s, ring);
                     step.Effect(step.Op(GraphOp.SetRows, ck, kFresh, rowsAt));
-                    step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
+                    if (!valueIsKey) step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
                     int gqa = AttendsStridedWindows ? -1 : heads / kvHeads;
                     int kWin = step.EmitKvWindow(ck, d, cap, kvHeads, 0, ring, kvType, queryRows: count, gqaRatio: gqa);
-                    int vWin = step.EmitKvWindow(cv, dv, cap, kvHeads, 0, ring, kvType, queryRows: count, gqaRatio: gqa);
+                    int vWin = valueIsKey ? kWin : step.EmitKvWindow(cv, dv, cap, kvHeads, 0, ring, kvType, queryRows: count, gqaRatio: gqa);
                     int mask = step.RingBandMask(ring, start, count, s, band);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kWin, vWin, mask, ring, new AttentionKeys(-1, ring, start, count),
                         DeviceBand(step, band, d, kvType)));
@@ -3541,11 +3546,11 @@ namespace TensorSharp.Models
                     // W - 1 + rows cells keep the two sets apart (MaxSequenceStepRows).
                     (int c1, int n1, int c2, int n2) = RingRuns(ring, start, start + count);
                     WriteRun(kFresh, ck, d, kRow, c1, 0, n1);
-                    WriteRun(vFresh, cv, dv, vRow, c1, 0, n1);
+                    if (!valueIsKey) WriteRun(vFresh, cv, dv, vRow, c1, 0, n1);
                     if (n2 > 0)
                     {
                         WriteRun(kFresh, ck, d, kRow, c2, n1, n2);
-                        WriteRun(vFresh, cv, dv, vRow, c2, n1, n2);
+                        if (!valueIsKey) WriteRun(vFresh, cv, dv, vRow, c2, n1, n2);
                     }
                     int first = Math.Max(0, start - band + 1);
                     (int p1, int m1, int p2, int m2) = RingRuns(ring, first, start);
@@ -3553,7 +3558,7 @@ namespace TensorSharp.Models
                     if (m1 > 0)
                     {
                         kAttn = step.Op(GraphOp.Concat, stackalloc[] { ReadRuns(ck, d, kRow, p1, m1, p2, m2), kFresh }, stackalloc long[] { 1 });
-                        vAttn = step.Op(GraphOp.Concat, stackalloc[] { ReadRuns(cv, dv, vRow, p1, m1, p2, m2), vFresh }, stackalloc long[] { 1 });
+                        vAttn = valueIsKey ? kAttn : step.Op(GraphOp.Concat, stackalloc[] { ReadRuns(cv, dv, vRow, p1, m1, p2, m2), vFresh }, stackalloc long[] { 1 });
                     }
                     int mask = step.BandCausalMask(first, start, count, s, band);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kAttn, vAttn, mask, start + count - first,
@@ -3589,7 +3594,7 @@ namespace TensorSharp.Models
                     if (!preps)
                     {
                         step.Effect(step.Op(GraphOp.SetRows, ck, kFresh, rowsAt));
-                        step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
+                        if (!valueIsKey) step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
                     }
                     if (prep)
                     {
@@ -3607,7 +3612,7 @@ namespace TensorSharp.Models
                     int keys = window - first;
                     int gqa = AttendsStridedWindows ? -1 : heads / kvHeads;
                     int kWin = step.EmitKvWindow(ck, d, cap, kvHeads, first, keys, kvType, queryRows: count, gqaRatio: gqa);
-                    int vWin = step.EmitKvWindow(cv, dv, cap, kvHeads, first, keys, kvType, queryRows: count, gqaRatio: gqa);
+                    int vWin = valueIsKey ? kWin : step.EmitKvWindow(cv, dv, cap, kvHeads, first, keys, kvType, queryRows: count, gqaRatio: gqa);
                     bool region = BeginWindowAttention(step, layer, x, s, new WindowAttentionOperands(qs, ck, cv, rowsAt, window, heads, kvHeads, d, scale));
                     int mask = band > 0 ? step.BandMask(keys, first, start, count, s, band) : step.ChunkMask(window, start, count, s);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kWin, vWin, mask, keys, new AttentionKeys(first, 0, start, count),
@@ -3628,12 +3633,12 @@ namespace TensorSharp.Models
                         // From the permuted views, by index (set_rows converts a row at a time).
                         int rowsAt = step.WriteRows(start, count, s);
                         step.Effect(step.Op(GraphOp.SetRows, ck, kFresh, rowsAt));
-                        step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
+                        if (!valueIsKey) step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
                     }
                     else
                     {
                         step.Effect(step.Op(GraphOp.Cpy, kFresh, step.View3(ck, d, count, kvHeads, kRow, kRow * cap, start * kRow)));
-                        step.Effect(step.Op(GraphOp.Cpy, vFresh, step.View3(cv, dv, count, kvHeads, vRow, vRow * cap, start * vRow)));
+                        if (!valueIsKey) step.Effect(step.Op(GraphOp.Cpy, vFresh, step.View3(cv, dv, count, kvHeads, vRow, vRow * cap, start * vRow)));
                     }
                     int kAttn = kFresh, vAttn = vFresh;
                     // A sliding-window layer's chunk attends the cached rows its first row's window reaches, not the whole prefix.
@@ -3641,14 +3646,15 @@ namespace TensorSharp.Models
                     if (start > first)
                     {
                         int kPrev = step.View3(ck, d, start - first, kvHeads, kRow, kRow * cap, first * kRow);
-                        int vPrev = step.View3(cv, dv, start - first, kvHeads, vRow, vRow * cap, first * vRow);
-                        if (kvType != GraphFormat.F32)
-                        {
-                            kPrev = step.Op(GraphOp.Cast, stackalloc[] { kPrev }, stackalloc long[] { GraphFormat.F32 });
-                            vPrev = step.Op(GraphOp.Cast, stackalloc[] { vPrev }, stackalloc long[] { GraphFormat.F32 });
-                        }
+                        if (kvType != GraphFormat.F32) kPrev = step.Op(GraphOp.Cast, stackalloc[] { kPrev }, stackalloc long[] { GraphFormat.F32 });
                         kAttn = step.Op(GraphOp.Concat, stackalloc[] { kPrev, kFresh }, stackalloc long[] { 1 });
-                        vAttn = step.Op(GraphOp.Concat, stackalloc[] { vPrev, vFresh }, stackalloc long[] { 1 });
+                        if (valueIsKey) vAttn = kAttn;
+                        else
+                        {
+                            int vPrev = step.View3(cv, dv, start - first, kvHeads, vRow, vRow * cap, first * vRow);
+                            if (kvType != GraphFormat.F32) vPrev = step.Op(GraphOp.Cast, stackalloc[] { vPrev }, stackalloc long[] { GraphFormat.F32 });
+                            vAttn = step.Op(GraphOp.Concat, stackalloc[] { vPrev, vFresh }, stackalloc long[] { 1 });
+                        }
                     }
                     int mask = band > 0 ? step.BandCausalMask(first, start, count, s, band) : step.CausalMask(start, count, s);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kAttn, vAttn, mask, start + count - first,
@@ -3693,7 +3699,7 @@ namespace TensorSharp.Models
         /// of per-rank graphs, whose partials the all-reduce sums.</summary>
         private int AttentionOutputProjection(GraphStep step, int layer, int attn)
         {
-            int y = step.MatMul(LayerName(layer, "attn_output.weight"), attn);
+            int y = step.MatMul(AttentionOutputWeight(layer), attn);
             return AttentionProjectionsHaveBiases && step.Rank <= 0
                 ? step.Op(GraphOp.Add, y, step.Weight(LayerName(layer, "attn_output.bias")))
                 : y;
@@ -3807,7 +3813,7 @@ namespace TensorSharp.Models
             int kvType = KvGgmlType(_kvCacheDtype.ToDType());
             int cap = CacheCells(cacheLayer, slot.Capacity), ring = RingOf(cacheLayer), band = SlidingWindow(cacheLayer);
             int ck = step.State(slot.K[cacheLayer][step.RankIndex], kvType, d, cap, kvHeads);
-            int cv = step.State(slot.V[cacheLayer][step.RankIndex], kvType, dv, cap, kvHeads);
+            int cv = ValueIsKeyOf(cacheLayer) ? ck : step.State(slot.V[cacheLayer][step.RankIndex], kvType, dv, cap, kvHeads);
             int qPerm = step.Permute(step.Cont(q), 0, 2, 1, 3);
             int gqa = AttendsStridedWindows ? -1 : heads / kvHeads;
             int fa;
@@ -3841,6 +3847,12 @@ namespace TensorSharp.Models
         /// <see cref="GateAttentionOutput"/>; a per-head weight it reads shards by heads under tensor parallelism
         /// (<see cref="HeadParallelLayerWeights"/>).</summary>
         protected virtual int EmitAttentionOutput(GraphStep step, int layer, int x, int attn) => attn;
+
+        /// <summary>The weight of <paramref name="layer"/>'s attention output projection, which takes what
+        /// <see cref="EmitAttentionOutput"/> returns: <c>attn_output.weight</c> (the default), or the family's (DeepSeek V4's
+        /// <c>attn_output_b</c>, after its grouped low-rank <c>attn_output_a</c> in <see cref="EmitAttentionOutput"/>). Graph
+        /// paths only: the per-op layers read <c>attn_output.weight</c>.</summary>
+        protected virtual string AttentionOutputWeight(int layer) => LayerName(layer, "attn_output.weight");
 
         /// <summary>The band a sliding-window attention over a ring or a capacity window passes its executor, where that executor
         /// reads band masks on the device (<see cref="GraphCapabilities.BandMasksOnDevice"/>) and attends this cache that way
@@ -3962,39 +3974,77 @@ namespace TensorSharp.Models
             step.RecordRouteOutputs(layer, ids, step.Output(step.Op(GraphOp.Cont, scores), (long)experts * rows));
         }
 
-        private int EmitMoe(GraphStep step, int layer, int x)
+        /// <summary>
+        /// How a routed-expert layer routes (<see cref="EmitRouter"/>): the gating of its logits, a selection bias (an F32 weight
+        /// [E] added to the scores to rank them, not to the weights), routes given per token instead of the top K
+        /// (<see cref="EmitGivenRoutes"/>: a hash-routed layer), and a multiplier of the picked weights after any renormalization.
+        /// The default is softmax, the top K, the weights as they are (renormalized by <see cref="NormalizeExpertWeights"/>).
+        /// </summary>
+        protected readonly record struct ExpertRouter(GraphMoeGating Gating = GraphMoeGating.Softmax, string SelectionBias = null,
+            bool GivenRoutes = false, float WeightScale = 1f)
         {
-            string p = LayerName(layer, "");
-            int rows = step.Rows, hidden = Config.HiddenSize, k = _expertsUsed;
-            // The shared expert reads only x and is read only at the end: a region an executor may run beside the router and
-            // the routed experts (the Qwen3.8 engines' forked shared-expert stream), emitted first so it can start first.
-            int shared = -1;
-            if (HasWeight(p + "ffn_gate_shexp.weight"))
+            /// <summary>Whether this is the default router (softmax, the top K, no bias, no scale).</summary>
+            public bool IsDefault => Gating == GraphMoeGating.Softmax && SelectionBias == null && !GivenRoutes && WeightScale == 1f;
+        }
+
+        /// <summary>The router of MoE layer <paramref name="layer"/> (<see cref="ExpertRouter"/>); default softmax.</summary>
+        protected virtual ExpertRouter MoeRouter(int layer) => SoftmaxRouter;
+
+        /// <summary>The default router (softmax, the top K). Built through the primary constructor: a struct's <c>default</c> or
+        /// <c>new()</c> is all zeros, a weight scale of 0.</summary>
+        protected static readonly ExpertRouter SoftmaxRouter = new(GraphMoeGating.Softmax);
+
+        /// <summary>The routes of a layer whose router gives them (<see cref="ExpertRouter.GivenRoutes"/>: DeepSeek V4's hash-routed
+        /// layers pick by token id): I32 [K, rows] of the step's rows.</summary>
+        protected virtual int EmitGivenRoutes(GraphStep step, int layer)
+            => throw new NotSupportedException($"{Config.Architecture} layer {layer} gives its routes but emits none.");
+
+        /// <summary>The SwiGLU clamp of MoE layer <paramref name="layer"/>'s routed experts: <c>gate = min(gate, limit)</c>,
+        /// <c>up = clamp(up, -limit, limit)</c> before <c>silu(gate) * up</c> (DeepSeek V4's <c>swiglu_clamp_exp</c>); 0 (the
+        /// default) for none.</summary>
+        protected virtual float ExpertSwigluLimit(int layer) => 0f;
+
+        /// <summary>The same clamp for the layer's shared expert (<c>swiglu_clamp_shexp</c>); 0 (the default) for none.</summary>
+        protected virtual float SharedExpertSwigluLimit(int layer) => 0f;
+
+        /// <summary>silu(gate) * up, after the clamp of <paramref name="limit"/> when it is positive (llama.cpp's
+        /// <c>swiglu_clamped</c>).</summary>
+        protected static int ClampedSwiglu(GraphStep step, int gate, int up, float limit)
+        {
+            if (limit > 0f)
             {
-                bool beside = !ConcurrentRegionsDisabledForTests;
-                if (beside) step.BeginFused(GraphFusion.ConcurrentBranch, stackalloc[] { x });
-                int sa = step.Op(GraphOp.SwigluSplit, step.MatMul(p + "ffn_gate_shexp.weight", x), step.MatMul(p + "ffn_up_shexp.weight", x));
-                shared = step.MatMul(p + "ffn_down_shexp.weight", sa);
-                if (beside) step.EndFused(stackalloc[] { shared });
+                up = step.Op(GraphOp.Clamp, stackalloc[] { up }, default, stackalloc[] { -limit, limit });
+                gate = step.Op(GraphOp.Clamp, stackalloc[] { gate }, default, stackalloc[] { float.NegativeInfinity, limit });
             }
-            int logits = step.MatMul(p + "ffn_gate_inp.weight", x);                                    // [E, rows]
-            // Experts on the device: routing and experts are one region an executor may run with its own MoE kernels
-            // (MLX keeps the top-K on the device instead of reading the logits back every layer).
-            bool region = !(IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts);
-            if (region)
-                step.BeginFused(GraphFusion.RoutedExperts, stackalloc[]
-                {
-                    x, logits, step.Experts(p + "ffn_gate_exps.weight"), step.Experts(p + "ffn_up_exps.weight"),
-                    step.Experts(p + "ffn_down_exps.weight"),
-                }, stackalloc long[] { k, NormalizeExpertWeights ? 1 : 0 });
-            // A host-served layer's selection is one region an executor may run as one kernel (its routes then stay on the
-            // device as they do in a routed-experts region).
-            bool selectRegion = !region && !MoeSelectRegionDisabledForTests;
-            if (selectRegion)
-                step.BeginFused(GraphFusion.MoeSelect, stackalloc[] { logits }, stackalloc long[] { k, NormalizeExpertWeights ? 1 : 0 });
-            int probs = step.Op(GraphOp.SoftMaxExt, logits);                                            // [E, rows]
-            int selected = step.Op(GraphOp.TopK, stackalloc[] { probs }, stackalloc long[] { k });      // [K, rows]
-            int weights = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, _numExperts, rows), selected); // [1, K, rows]
+            return step.Op(GraphOp.SwigluSplit, gate, up);
+        }
+
+        /// <summary>
+        /// The routes and weights of MoE layer <paramref name="layer"/> from its router logits <paramref name="logits"/> [E, rows]
+        /// (<paramref name="x"/> the layer's input [hidden, rows]): the ids [K, rows] (I32) and the weights [1, K, rows]. The
+        /// default emits <paramref name="router"/>'s chain: the scores (softmax, sigmoid or sqrt(softplus) of the logits), the top K
+        /// of the scores plus the selection bias (or the given routes), the picked scores as the weights, renormalized over the K
+        /// (<see cref="NormalizeExpertWeights"/>, the sum floored at 6.1035e-5) and scaled. A family whose routing needs more (an
+        /// image row's own bias) emits its own; the result is what the experts read.
+        /// </summary>
+        protected virtual void EmitRouter(GraphStep step, int layer, int x, int logits, in ExpertRouter router, out int selected, out int weights)
+        {
+            int rows = step.Rows, k = _expertsUsed;
+            int probs = router.Gating switch
+            {
+                GraphMoeGating.Softmax => step.Op(GraphOp.SoftMaxExt, logits),
+                GraphMoeGating.Sigmoid => step.Op(GraphOp.Sigmoid, logits),
+                GraphMoeGating.SqrtSoftplus => step.Op(GraphOp.Sqrt, step.Op(GraphOp.Softplus, logits)),
+                _ => throw new NotSupportedException($"{Config.Architecture}: MoE gating {router.Gating}."),
+            };                                                                                              // [E, rows]
+            if (router.GivenRoutes)
+                selected = EmitGivenRoutes(step, layer);
+            else
+            {
+                int ranked = router.SelectionBias != null ? step.Op(GraphOp.Add, probs, step.Weight(router.SelectionBias)) : probs;
+                selected = step.Op(GraphOp.TopK, stackalloc[] { ranked }, stackalloc long[] { k });     // [K, rows]
+            }
+            weights = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, _numExperts, rows), selected); // [1, K, rows]
             if (NormalizeExpertWeights)
             {
                 // llama.cpp's build_moe_ffn chain with its closing scale, which ggml-metal runs as one kernel with the
@@ -4004,12 +4054,74 @@ namespace TensorSharp.Models
                 int sum = step.Op(GraphOp.Clamp, stackalloc[] { step.Op(GraphOp.SumRows, picked) }, default,
                     stackalloc[] { 6.103515625e-5f, float.PositiveInfinity });                              // [1, rows]
                 weights = step.Op(GraphOp.Scale, stackalloc[] { step.Reshape(step.Op(GraphOp.Div, picked, sum), 1, k, rows) }, default,
-                    stackalloc[] { 1f });
+                    stackalloc[] { router.WeightScale });
             }
+            else if (router.WeightScale != 1f)
+                weights = step.Op(GraphOp.Scale, stackalloc[] { weights }, default, stackalloc[] { router.WeightScale });
+        }
+
+        /// <summary>The routing regions' parameters past (K, renormalize) and their extra inputs for a non-default router
+        /// (<see cref="GraphMoeRoutingParams"/>); empty for the default one, whose regions are unchanged.</summary>
+        private (long[] Ip, float[] Fp) RoutingRegionParams(in ExpertRouter router, float limit, int k)
+        {
+            long renormalize = NormalizeExpertWeights ? 1 : 0;
+            if (router.IsDefault && limit <= 0f) return (new long[] { k, renormalize }, Array.Empty<float>());
+            return (new long[] { k, renormalize, (long)router.Gating, router.SelectionBias != null ? 1 : 0, router.GivenRoutes ? 1 : 0 },
+                new[] { router.WeightScale, limit });
+        }
+
+        private int EmitMoe(GraphStep step, int layer, int x)
+        {
+            string p = LayerName(layer, "");
+            int rows = step.Rows, hidden = Config.HiddenSize, k = _expertsUsed;
+            ExpertRouter router = MoeRouter(layer);
+            float limit = ExpertSwigluLimit(layer);
+            // The shared expert reads only x and is read only at the end: a region an executor may run beside the router and
+            // the routed experts (the Qwen3.8 engines' forked shared-expert stream), emitted first so it can start first.
+            int shared = -1;
+            if (HasWeight(p + "ffn_gate_shexp.weight"))
+            {
+                bool beside = !ConcurrentRegionsDisabledForTests;
+                if (beside) step.BeginFused(GraphFusion.ConcurrentBranch, stackalloc[] { x });
+                int sa = ClampedSwiglu(step, step.MatMul(p + "ffn_gate_shexp.weight", x), step.MatMul(p + "ffn_up_shexp.weight", x),
+                    SharedExpertSwigluLimit(layer));
+                shared = step.MatMul(p + "ffn_down_shexp.weight", sa);
+                if (beside) step.EndFused(stackalloc[] { shared });
+            }
+            int logits = step.MatMul(p + "ffn_gate_inp.weight", x);                                    // [E, rows]
+            bool hosted = IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts;
+            if (hosted && limit > 0f)
+                throw new NotSupportedException($"{Config.Architecture} layer {layer}: its routed experts' SwiGLU is clamped (limit {limit}), " +
+                    "which the host-expert seam does not compute yet; keep the layer's experts on the device (no --n-cpu-moe / --cpu-moe).");
+            (long[] regionIp, float[] regionFp) = RoutingRegionParams(router, limit, k);
+            // The regions read the routes' extra inputs after their own (GraphMoeRoutingParams).
+            int bias = router.SelectionBias != null ? step.Weight(router.SelectionBias) : -1;
+            // Experts on the device: routing and experts are one region an executor may run with its own MoE kernels
+            // (MLX keeps the top-K on the device instead of reading the logits back every layer).
+            bool region = !hosted;
+            if (region)
+            {
+                var inputs = new List<int>(7)
+                {
+                    x, logits, step.Experts(p + "ffn_gate_exps.weight"), step.Experts(p + "ffn_up_exps.weight"),
+                    step.Experts(p + "ffn_down_exps.weight"),
+                };
+                if (bias >= 0) inputs.Add(bias);
+                step.BeginFused(GraphFusion.RoutedExperts, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(inputs), regionIp, regionFp);
+            }
+            // A host-served layer's selection is one region an executor may run as one kernel (its routes then stay on the
+            // device as they do in a routed-experts region).
+            bool selectRegion = !region && !MoeSelectRegionDisabledForTests;
+            if (selectRegion)
+            {
+                if (bias >= 0) step.BeginFused(GraphFusion.MoeSelect, stackalloc[] { logits, bias }, regionIp, regionFp.Length > 0 ? regionFp[..1] : regionFp);
+                else step.BeginFused(GraphFusion.MoeSelect, stackalloc[] { logits }, regionIp, regionFp.Length > 0 ? regionFp[..1] : regionFp);
+            }
+            EmitRouter(step, layer, x, logits, router, out int selected, out int weights);
             if (selectRegion) step.EndFused(stackalloc[] { selected, weights });
 
             int output;
-            if (IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts)
+            if (hosted)
             {
                 // The experts stay in host memory: the program pauses for them (and a registered accelerator tier
                 // runs the routes it holds).
@@ -4036,7 +4148,7 @@ namespace TensorSharp.Models
                 int input = step.Reshape(x, hidden, 1, rows);
                 int gate = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_gate_exps.weight"), input, selected);
                 int up = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_up_exps.weight"), input, selected);
-                int act = step.Op(GraphOp.SwigluSplit, gate, up);                                            // [ff, K, rows]
+                int act = ClampedSwiglu(step, gate, up, limit);                                              // [ff, K, rows]
                 int down = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, selected); // [hidden, K, rows]
                 down = step.Op(GraphOp.Mul, down, weights);
                 long rowBytes = hidden * 4L;

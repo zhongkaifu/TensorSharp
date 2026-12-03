@@ -39,6 +39,12 @@ namespace TensorSharp.Models
         /// <summary>Routed experts a MoE layer holds (tests size tiers from it).</summary>
         internal int ExpertCountForTests => _numExperts;
 
+        /// <summary>Routed experts a MoE layer holds (known once the weights loaded).</summary>
+        private protected int ExpertCount => _numExperts;
+
+        /// <summary>The experts each row routes to (K; known once the weights loaded).</summary>
+        private protected int ExpertsUsed => _expertsUsed;
+
         /// <summary>Test hook: serve the GGUF mapping through the explicit-read I/O layer (as a tiered Mac load does),
         /// with a host expert cache of <paramref name="budgetBytes"/>.</summary>
         internal bool EnableHostExpertIoForTests(long budgetBytes) => EnableHostExpertIo(budgetBytes);

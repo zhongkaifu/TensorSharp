@@ -185,6 +185,9 @@ namespace TensorSharp.MLX
         private bool TryRoutedExperts(Tensor x, Tensor logits, IGraphWeight[] weights, long[] ip, Tensor[] results)
         {
             if (x == null || logits == null || ip == null || ip.Length < 2 || ip[1] != 1) return false;
+            // Another router than the softmax top K (GraphMoeRoutingParams: a gating kind, a selection bias, given routes, a
+            // weight scale, clamped experts) runs as the region's ops.
+            if (ip.Length > 2) return false;
             if (x.Storage is not MlxStorage || logits.Storage is not MlxStorage || x.ElementType != DType.Float32
                 || logits.ElementType != DType.Float32 || !x.IsContiguous() || !logits.IsContiguous())
                 return false;
