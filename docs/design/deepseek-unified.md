@@ -589,6 +589,55 @@ across a boundary (refused when needed: past 16,384 compressed rows on the relea
 exact prefill (noted once); checkpoint files do not carry the Engram token history (in-memory copies do); the skipped
 spans of a slot restored from a checkpoint file are unknown (treated as none).
 
+### 7.3 S7 status: V4.1 vision (`DeepSeek41VisionTower`, `DeepSeek41RuntimeModel.Multimodal.cs`)
+
+**Oracle first (Mac):** the `v41v` fixture (the v41 values with the released 129,280-id vocabulary: the image placeholder at
+129264, zero embedding and output rows past id 256 so every output keeps the 256 text logits; `exp_probs_b_vl`; the Engram
+token map folded onto 256 ids, since the hash multipliers must not overflow 64 bits) and `Dsv41VisionFixture`'s small tower
+(2 blocks of 64, 4 heads, SwiGLU 96, 4 x 4 patches, 2 x 2 merge into rows of 256) in three companions: TensorSharp's
+`deepseek41_vision` in F32 and in BF16, and llama.cpp's `clip`/`deepseek41v` mmproj (BF16 matrices, F32 patch kernel and
+vectors). Nine `v41v/*` cases frozen exact and `@yoco` on `ggml_cpu` and `ggml_metal` (byte for byte in a second process):
+the three towers' span rows, and image answers (a span inside a prompt + decode through each companion, greedy, spans after a
+200-token call and in later calls, a rewind before a span). The legacy runs vision on its GGML lanes only; **legacy defect
+(D13):** `LoadVisionEncoder` names the Metal backend "Metal", which no ggml registry matches ("MTL"), so it fails on
+`ggml_metal`; the freeze attaches the legacy encoder under the registry's name there.
+
+**Runtime (shared, every other family's programs unchanged):**
+
+| Piece | Where | What it does |
+|---|---|---|
+| `Cast` to `GraphFormat.BF16`, `NetworkBuilder.RoundBf16` | `TensorGraphExecutor`, CUDA/MLX executors, `NetworkBuilder.Layers.cs` | BF16 activation rounding: GGML `ggml_cast` (as the legacy), the tensor executors F32-held values rounded to nearest-even (host, `ts_ltx25_round_bf16`, an MLX kernel); bit for bit on every executor (ggml-metal flushes F32 subnormals, as the legacy's casts did) |
+| `MulMat` ip[2] `SrcPrecision` | `graph-ops.json` (regenerated), `ggml_ops_graph_builder.cpp` | `ggml_prec_set_src` on src[1]: `GGML_PREC_F32` keeps ggml-metal on its F32 matrix kernels (the legacy encoder's `precise`); ggml-cuda refuses it on Ampere+ |
+| `EmitSelectionBias` | `.Graph.cs` | a family's per-row selection bias [E, rows] (the routing regions' input documents the shape) |
+| media in a streamed step's kind | `.Graph.cs` | a step whose family reads its media rows never shares a stream template with a text step |
+| a media call replays nothing | `.RowReplay.cs` | YOCO off for a forward call carrying media (its windows would read rows a cut step skipped; the legacy's visual-call rule) |
+
+**Family:** the tower is one `NetworkGraph` program on the model's executor (patch linear; blocks with RMS 1e-6, `wqkv`, the
+2-D rotary from the legacy's host tables bit for bit, attention as F32 products in query pieces under a 256 MiB score budget
+instead of the legacy's whole [n, n, heads] matrix, `wo`, SwiGLU; final norm; the channel-major merge; aligner), BF16
+rounding where the patch weight is BF16, the legacy's precision requests on GGML, and on the executors whose F32 products take
+TF32 operands (MLX on M5, ggml-cuda) the attention probabilities split hi + lo into the values' product. Both companion formats
+load with the legacy's checks and wording; each routed layer's text and visual biases form one [E, 2] weight that image rows
+gather by row type. Image rows (the media queue's rows, delimiters included) take no Engram (gate 0, history -1). Video is
+frames as images through the injector; audio stays refused.
+
+**Gates (Mac):** tower rows - `ggml_metal` every row bit-exact against its legacy (all three companions), `ggml_cpu` F32 tower
+bit-exact and BF16 towers 38/39 rows (summed 1 - cos 6.8e-6; TensorSharp's ARM64 BF16 product), managed (new lane, against
+legacy `ggml_cpu`) cos 1 - 5e-12 / 38 of 39 rows, MLX (new lane) worst cos 0.9999966 / summed 9.8e-5 (bound 1.244e-4 = 1.25 x
+the legacy lanes' 9.95e-5). Image answers within the Q8_0 rules at the lane's spread on every lane (Metal medians 1-2.7e-3,
+CPU lanes 1.4-2.6e-2, the S3 text decoder's own distance from legacy). The runtime's own rules: an image call under YOCO equals
+YOCO off bit for bit; rewinds into, at and past a span equal a fresh prefill bit for bit; a follow-up past an image equals a
+cold prefill; the engine's prefix cache reuses past an image (82 of 82 tokens) and not past another one (40, the text before
+the span), streams equal to a cold engine's; video frames through the injector equal the tower's rows; the visual bias reaches
+image rows only; mismatched companions refuse.
+
+**Real weights on the Mac (the 1017's `mmproj-BF16`, the six server images, ggml_metal):** the runtime equals the legacy
+encoder's own traces bit for bit through block 8 of 32 and parts at block 9 in 97 of 1.55M values (BF16 ties; not fusion,
+concurrency, chunking or weight widening; both encoders are run-to-run deterministic), so its rows sit 4.4e-3..2.0e-1
+summed 1 - cos from the legacy Metal encoder's, against the legacy's own CPU~Metal 1.6e-2..2.6e-1: within 1.25x on five of
+six images, 1.36x on the 622-row banner. Encode time 0.87-1.07x the legacy's (one attention piece 0.97x on the banner). The
+hi + lo probability split costs 1.7-3x on Metal and is off there.
+
 ## 8. Decisions
 
 Decided by the coordinator on 2026-12-02/03 (binding for every stage): D1-D15 as recommended, with D3's fallback (an
@@ -626,6 +675,17 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S3-4 | Engram tables: gathered in the graph (quantized `GetRows`) when they total at most 1 GiB or a quarter of the device, else on the host (dequantized F32 rows, the table host-only and warmed) | D8 removed the override; until S8/S9 price the tables in the plan this is the family's rule (host on the 1017's 135 GB table, device on the fixtures); both paths are bit-identical (test) |
 | S3-5 | The 4-GPU quality run uses the runtime's **layer split** with the V4.1 stage state (carry + mirrors), not host experts | host experts with the clamp need the seam's kind 4 and lifting S1a's refusal of owned nodes beside host pauses; the layer split needed only family code plus two small runtime hooks |
 | S3-6 | The candidate filter's mask across a stage boundary is **refused** (NotSupportedException naming the layers) | it is inactive below 16,384 compressed rows on the released checkpoints (the quality run's 4,608 context never needs it); carrying 2,048 block ids a row is S8's |
+
+**Taken in S7** (stage agent, for the coordinator's review):
+
+| # | Decision | Why |
+|---|---|---|
+| S7-1 | BF16 activation rounding is `Cast` to BF16 and back (not a new `QuantRound` mode) | GGML lowers it to the legacy's own `ggml_cast` pair (no owned node, no graph split); the tensor executors hold BF16 values in F32 storage |
+| S7-2 | `MulMat` gains the operand-precision slot (`SrcPrecision`) | the legacy encoder asked ggml for F32 operands; ggml-metal otherwise runs F32 x F32 products on its tensor-API kernels, 8.8x the legacy lanes' own BF16-tower spread |
+| S7-3 | Where F32 products take TF32 operands (MLX on M5; ggml-cuda on Ampere+) a BF16 tower's attention probabilities may enter the values' product as BF16 hi + lo (`SplitsProbabilities`) | MLX truncates operands: without the split its real-weight rows sit 4-10x further from the legacy's (1.7e-1 vs 1.8e-2 summed 1 - cos); the split costs 1.7-3x on GGML backends (Metal measured), so ggml-cuda takes it only if its gate needs it (VM measurement) |
+| S7-6 | The real-weight tower gate is held against the legacy's own cross-lane spread on the same images (legacy CPU~Metal on the Mac; the VM adds CUDA) | the synthetic towers are bit-exact on Metal and CPU, but the 1017's 32 BF16 blocks part at block 9 in a few rows on Metal (not fusion, concurrency, chunking or weights: unexplained), so the real gate is the spread rule, not equality |
+| S7-4 | The vision lanes the legacy never had (managed, MLX, direct CUDA) are held to the legacy `ggml_cpu` lane's frozen cases | the S2 allowance-4 rule (a new lane against a frozen one, at the recorded cross-backend median) |
+| S7-5 | A forward call that carries media runs YOCO exact (the shared row replay replays nothing in it) | the legacy's rule, now enforced for any family with a row replay |
 
 ## 9. Options and settings
 
