@@ -291,11 +291,29 @@ namespace TensorSharp.Models
             {
                 var runInputs = Array.ConvertAll(steps, step => step.RunInputs());
                 var compiled = Array.ConvertAll(plans, p => p.Plan);
+                // A stage's rows the next stage takes on its device stay there (as GraphStep.Run keeps them for one plan).
+                var kept = new IGraphStageOutputs[steps.Length];
+                for (int i = 0; i < steps.Length; i++)
+                    if (steps[i].HandOffOutputs != null && compiled[i] is IGraphStageOutputs so && compiled[i] is not IGraphTensorOutputs)
+                        (kept[i] = so).DeviceOutputs = steps[i].HandOffOutputs;
                 EnterStage(first);
                 long started = Stopwatch.GetTimestamp();
-                ok = ranked.RunRanked(compiled, runInputs, exactSums: false, out error);
+                try { ok = ranked.RunRanked(compiled, runInputs, exactSums: false, out error); }
+                finally
+                {
+                    foreach (IGraphStageOutputs so in kept)
+                        if (so != null) so.DeviceOutputs = null;
+                }
                 long ticks = Stopwatch.GetTimestamp() - started;
-                for (int i = 0; i < steps.Length; i++) steps[i].CountRun(compiled[i], ticks / steps.Length);
+                for (int i = 0; i < steps.Length; i++) steps[i].CountRun(compiled[i], ticks / steps.Length, kept[i] != null ? steps[i].HandOffOutputs : null);
+                if (ok)
+                    for (int i = 0; i < steps.Length; i++)
+                    {
+                        if (kept[i] == null) continue;
+                        EnterStage(first + i);
+                        int[] h = steps[i].HandOffOutputs;
+                        KeepHandedRows(kept[i].TakeOutput(h[0]), h.Length > 1 ? kept[i].TakeOutput(h[1]) : null);
+                    }
             }
             if (!ok)
                 throw new InvalidOperationException($"{Config.Architecture} pipelined prompt wavefront (stages {first}-{first + plans.Length - 1}) failed: {error}");

@@ -5555,7 +5555,8 @@ namespace TensorSharp.Models
             public override bool Run(IGraphPlan plan)
             {
                 long started = System.Diagnostics.Stopwatch.GetTimestamp();
-                IGraphTensorOutputs device = HandOffOutputs != null && plan is IGraphTensorOutputs { KeepTensors: false } keep ? keep : null;
+                IGraphStageOutputs device = HandOffOutputs != null && plan is IGraphStageOutputs keep
+                    && (plan is not IGraphTensorOutputs tensors || !tensors.KeepTensors) ? keep : null;
                 bool ran;
                 if (device == null) ran = base.Run(plan);
                 else
