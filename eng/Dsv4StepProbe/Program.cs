@@ -33,6 +33,29 @@ if (args.Length < 1 || args[0].StartsWith("--", StringComparison.Ordinal))
     return 2;
 }
 string modelPath = args[0];
+// MODEL "fixture:NAME" (v4, v41, v4-f32, v41-f32, v41-bf16): the frozen goldens' synthetic fixture, written by the test assembly
+// (--tests-dll PATH, its internal DeepSeekGoldens.WriteFixture by reflection) into a temporary directory: the Mac lanes' speed
+// (Metal, MLX) on the fixtures every gate runs.
+if (modelPath.StartsWith("fixture:", StringComparison.Ordinal))
+{
+    int at = Array.IndexOf(args, "--tests-dll");
+    string tests = at >= 0 && at + 1 < args.Length ? Path.GetFullPath(args[at + 1]) : throw new ArgumentException("fixture: needs --tests-dll PATH (InferenceWeb.Tests.dll)");
+    // Written once (writing it initializes ggml's CPU backend, which a later backend of this process could not replace): the
+    // first run writes it and exits; runs after it read it.
+    string name = modelPath["fixture:".Length..], dir = Path.Combine(Path.GetTempPath(), "dsv4-step-probe", name);
+    string[] written = Directory.Exists(dir) ? Directory.GetFiles(dir, "*.gguf") : Array.Empty<string>();
+    if (written.Length == 0)
+    {
+        Directory.CreateDirectory(dir);
+        var goldens = System.Reflection.Assembly.LoadFrom(tests).GetType("InferenceWeb.Tests.DeepSeekGoldens", throwOnError: true)!;
+        string path = (string)goldens.GetMethod("WriteFixture", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { name, dir })!;
+        Console.WriteLine($"INFO fixture written: {path}; run again to probe it");
+        return 0;
+    }
+    modelPath = written[0];
+    Console.WriteLine($"INFO fixture {modelPath}");
+}
 string Arg(string name, string fallback)
 {
     int i = Array.IndexOf(args, name);
@@ -42,6 +65,7 @@ var inv = CultureInfo.InvariantCulture;
 BackendType backend = Arg("--backend", "cuda") switch
 {
     "cuda" => BackendType.Cuda, "ggml_cuda" => BackendType.GgmlCuda, "cpu" => BackendType.Cpu, "ggml_vulkan" => BackendType.GgmlVulkan,
+    "ggml_metal" => BackendType.GgmlMetal, "mlx" => BackendType.Mlx, "ggml_cpu" => BackendType.GgmlCpu,
     var b => throw new ArgumentException("unknown backend " + b),
 };
 int stages = int.Parse(Arg("--stages", "2"), inv), promptTokens = int.Parse(Arg("--prompt", "64"), inv);
@@ -74,7 +98,8 @@ int[] Prompt(int length, int which)
 {
     var rng = new Random(seed * 7919 + which);
     // Ordinary ids (the low ids are often control tokens).
-    return Enumerable.Range(0, length).Select(_ => rng.Next(1000, Math.Max(1001, Math.Min(vocab, 30000)))).ToArray();
+    int lo = vocab > 2000 ? 1000 : 0;   // a synthetic fixture's small vocabulary: every id
+    return Enumerable.Range(0, length).Select(_ => rng.Next(lo, Math.Max(lo + 1, Math.Min(vocab, 30000)))).ToArray();
 }
 
 (double TtftMs, List<double> ItlMs, long PromptAlloc, long DecodeAlloc, Dictionary<string, long> PromptCensus, Dictionary<string, long> DecodeCensus,
