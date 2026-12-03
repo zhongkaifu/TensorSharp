@@ -44,11 +44,22 @@ public abstract partial class ModelBase
             }
             if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
         }
-        if (topology != null)
-            LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast);
-        else if (balanceWeightBytes)
-            LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, LayerCutAllowed);
-        else LayerPlacement = new LayerSplitPlan(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast);
+        // Every planner keeps the model's cut rule (LayerCutAllowed) on every boundary, between nodes as between a node's
+        // stages: the topology planner and the even split used to drop it, so a node boundary could separate a KV-shared layer
+        // from the layer whose K/V it reads.
+        try
+        {
+            if (topology != null)
+                LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast, LayerCutAllowed);
+            else if (balanceWeightBytes)
+                LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, LayerCutAllowed);
+            else LayerPlacement = LayerSplitPlan.CreateEven(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast, LayerCutAllowed);
+        }
+        catch (ArgumentException e) when (e.ParamName == null)
+        {
+            // No legal split: refused before any device memory is spent, naming the layers that must stay together.
+            throw new ModelLoadRefusedException($"{Config.Architecture}: the layer split cannot be placed. {e.Message}");
+        }
         if (topology is { IsUniform: false })
             Console.WriteLine($"  Layer plan over nodes of different shapes: this node (pipeline position {LayerPlacement.StageIndex}) " +
                 $"owns layers [{LayerPlacement.FirstLayer}, {LayerPlacement.EndLayer}) of {Config.NumLayers}.");
@@ -106,6 +117,16 @@ public abstract partial class ModelBase
     /// separate host "device" (functional placement for tests; never a performance mode).</summary>
     private IAllocator CreateLayerDeviceAllocator(int rank)
         => _backendSession.StageAllocator(new Backends.StageAllocatorRequest(rank, LayerSplitDegree, Placement));
+
+    /// <summary>The device ordinal each local whole-layer stage runs on (direct CUDA, GGML; -1 for a host "device"); empty
+    /// without a split (a test seam: a stage placed on the wrong card gives the right outputs).</summary>
+    internal int[] LayerDeviceIdsForTests() => _layerAllocators == null ? Array.Empty<int>()
+        : Array.ConvertAll(_layerAllocators, allocator => allocator switch
+        {
+            TensorSharp.Cuda.CudaAllocator cuda => cuda.DeviceId,
+            GgmlAllocator ggml => ggml.DeviceId,
+            _ => -1,
+        });
 
     /// <summary>The allocator of local layer-split device <paramref name="rank"/> (rank 0 when unsplit).</summary>
     protected IAllocator LayerDeviceAllocator(int rank) => _layerAllocators == null ? _allocator : _layerAllocators[rank];

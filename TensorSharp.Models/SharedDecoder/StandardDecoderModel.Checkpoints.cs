@@ -314,6 +314,7 @@ namespace TensorSharp.Models
                     using IGraphPlan plan = _mesh.TensorParallel == 1 ? executor.Compile(program) : CompileForDevice(program, stage, rank);
                     if (!plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
                         throw new InvalidOperationException($"{Config.Architecture} slot copy failed: {plan.LastError}");
+                    Census.SideRuns++;
                 }
                 finally
                 {

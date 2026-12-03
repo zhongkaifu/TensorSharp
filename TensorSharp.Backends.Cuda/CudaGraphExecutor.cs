@@ -4183,6 +4183,7 @@ namespace TensorSharp.Cuda
             _doorbell = null;
             DisposePrefetch();
             DisposeDirect();
+            DisposeStageLinks();
             cuda.Context.MakeCurrent();
             if (_stagingArena != IntPtr.Zero)
             {
@@ -5493,6 +5494,11 @@ namespace TensorSharp.Cuda
             return null;
         }
 
+        /// <summary>Direct CUDA's element-by-element CPU fallback on this thread (CudaCpuFallback), for the path census.</summary>
+        protected override long HostOpFallbacks => CudaCpuFallback.ThreadCalls;
+
+        protected override string HostOpFallbackReason => CudaCpuFallback.ThreadLastOp;
+
         protected override Tensor QuantizedMatMul(IGraphWeight weight, Tensor x)
         {
             if (_deferredNorms.Count > 0 && DeferredNormProduct(weight, x) is { } normedProduct) return normedProduct;
@@ -5660,7 +5666,8 @@ namespace TensorSharp.Cuda
                     weight.Ne0, weight.Ne1, weight.Bytes))
                 return result;
             result.Dispose();
-            return HostProduct(weight, x);
+            return HostProduct(weight, x, $"direct CUDA has no product for GGML type {weight.Format} over {rows} rows " +
+                $"([{weight.Ne1} x {weight.Ne0}]{(FloatProducts ? ", F32 activations" : "")})");
         }
     }
 }

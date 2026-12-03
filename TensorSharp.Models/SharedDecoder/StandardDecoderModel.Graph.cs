@@ -104,7 +104,8 @@ namespace TensorSharp.Models
         /// take products of fewer rows (a matrix-vector kernel where the step had a matrix-matrix one), so their logits round
         /// differently from the unpruned step's: off by default, a family opts in where it measures faster and its parity
         /// holds. A MoE last layer, a step reading every row's logits or the final rows, captures past the stack, draft follows
-        /// and the drafter's rings never prune (<see cref="PrunesLastLayer"/>).
+        /// and the drafter's rings never prune (<see cref="PrunesLastLayer"/>). Tensor-parallel ranks prune alike, except under
+        /// a vocabulary-split head (<see cref="EmitRankedStep"/>).
         /// </summary>
         protected virtual bool PrunesLastLayerRows => false;
 
@@ -115,7 +116,8 @@ namespace TensorSharp.Models
         /// tail, and the other rows' work there, which no cache and no output reads, is not done (20 of Gemma 4 E2B's 35 layers,
         /// 18 of E4B's 42). The kept rows take products of fewer rows, so their logits round apart from the unpruned step's: a
         /// family opts in where it measures faster and its parity holds. The steps <see cref="PrunesLastLayer"/> refuses, decode
-        /// steps (their inputs advance in place) and multi-axis rotary steps are never pruned.
+        /// steps (their inputs advance in place) and multi-axis rotary steps are never pruned. Tensor-parallel ranks prune alike
+        /// (<see cref="EmitRankedStep"/>): each sums its partials over the kept rows only.
         /// </summary>
         protected virtual bool PrunesKvSharedRows => false;
 
@@ -336,6 +338,10 @@ namespace TensorSharp.Models
             /// <summary>With <see cref="GreedyIds"/>, tokens never picked (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdSuppression"/>):
             /// the head adds their mask before the pick. Null for none.</summary>
             public GreedySuppression Suppression { get; init; }
+            /// <summary>With <see cref="GreedyIds"/> and <see cref="LastRowLogits"/>, the sequences (indices in sequence order,
+            /// ascending) whose last rows' logits are read back beside every sequence's id: a step whose other sequences draw
+            /// greedily (<see cref="TryForwardUnifiedGreedyRows"/>). Null for none.</summary>
+            public int[] LogitRows { get; init; }
             /// <summary>Layers whose INPUT residual [hidden, rows] is returned (a drafter's features).</summary>
             public int[] CaptureLayers { get; init; } = Array.Empty<int>();
             /// <summary>Capture only the step's last this-many rows (0: every row): a block drafter's context holds only
@@ -367,7 +373,8 @@ namespace TensorSharp.Models
             /// <summary>What the request changes in the emitted program (a streamed step's template key).</summary>
             public string Shape =>
                 $"{LastRowLogits}{AllRowLogits}{CaptureFinal}{PositionTable != null}:{string.Join(".", CaptureLayers)}:{CaptureTail}"
-                + (GreedyIds ? ":g" : "") + (Suppression != null ? ":s" + Suppression.Key : "") + (LastRowHidden ? ":h" : "")
+                + (GreedyIds ? ":g" : "") + (Suppression != null ? ":s" + Suppression.Key : "")
+                + (LogitRows != null ? ":l" + string.Join(".", LogitRows) : "") + (LastRowHidden ? ":h" : "")
                 + (FollowDraft == DraftFollow.None ? "" : $":f{(int)FollowDraft}{(DraftRows != null ? "e" : "")}")
                 + (FollowDFlash == null ? "" : $":df{FollowDFlash.Key}")
                 + (PromptChunks ? ":p" : "");
@@ -375,7 +382,7 @@ namespace TensorSharp.Models
             /// <summary>This request with the DFlash rings' follow <paramref name="plan"/> (null: none).</summary>
             public GraphRequest WithDFlashFollow(DFlashFollowPlan plan) => new()
             {
-                LastRowLogits = LastRowLogits, AllRowLogits = AllRowLogits, GreedyIds = GreedyIds, Suppression = Suppression,
+                LastRowLogits = LastRowLogits, AllRowLogits = AllRowLogits, GreedyIds = GreedyIds, Suppression = Suppression, LogitRows = LogitRows,
                 CaptureLayers = CaptureLayers, CaptureTail = CaptureTail, CaptureFinal = CaptureFinal, LastRowHidden = LastRowHidden, RecurrentSnapshots = RecurrentSnapshots,
                 PositionTable = PositionTable, FollowDraft = FollowDraft, DraftRows = DraftRows, FollowDFlash = plan,
                 PromptChunks = PromptChunks,
@@ -406,6 +413,9 @@ namespace TensorSharp.Models
         private sealed class GraphResult
         {
             public float[] Logits;
+            /// <summary>Beside greedy ids in <see cref="Logits"/>, the logits [vocab, sequences] of the request's
+            /// <see cref="GraphRequest.LogitRows"/>, in that order.</summary>
+            public float[] RowLogits;
             public float[][] Captures;
             public float[] Final;
             /// <summary>Each sequence's last row after the final norm [hidden, sequences] (<see cref="GraphRequest.LastRowHidden"/>).</summary>
@@ -915,18 +925,40 @@ namespace TensorSharp.Models
         /// </summary>
         internal sealed class StepCensus
         {
-            /// <summary>Runs of steps' plans (GraphStep.Run), a recorded replay included. Not counted: tensor-parallel ranks run
-            /// together (RunRanked) and the side plans that commit verify windows' states.</summary>
+            /// <summary>Runs of steps' plans (GraphStep.Run), a recorded replay included. Not counted here: tensor-parallel ranks
+            /// run together (<see cref="RankedRuns"/>) and the side plans that copy slots and commit verify windows' states
+            /// (<see cref="SideRuns"/>).</summary>
             public long Runs;
             /// <summary>Per-run input leaves (positions, write rows, masks, embedded rows, ...) and their bytes.</summary>
             public long InputLeaves, InputBytes;
-            /// <summary>Results read back to the host: logits, greedy ids, hidden rows (bytes).</summary>
+            /// <summary>Results read back to the host: logits, greedy ids, hidden rows (bytes). A stage's rows handed to the next
+            /// stage on the devices are not read back (<see cref="DeviceHandOffs"/>).</summary>
             public long OutputBytes;
             /// <summary>Stopwatch ticks inside the executors' runs: input uploads, the device's work and the results' download
             /// (a recorded replay's launch and wait). A streamed step's ops run while it is emitted, outside these.</summary>
             public long RunTicks;
             /// <summary>Of <see cref="Runs"/>, those whose plan reported a <see cref="GraphPlanCensus"/>, and its sums.</summary>
             public long CensusRuns, Nodes, Kernels, LeafUploads, LeafUploadBytes, LeafDownloads, LeafDownloadBytes;
+
+            /// <summary>Runs (and tensor-parallel ranks' plans) whose executor said what they actually ran
+            /// (<see cref="IGraphPathCensus"/>: the tensor executors), and its sums in <see cref="Paths"/>: products on the device
+            /// and on the host with the last fallback's reason, op fallbacks, and the host experts a placement asked for, apart.
+            /// A recorded replay runs what its recording ran (no host work can be recorded) and reports nothing new.</summary>
+            public long PathRuns;
+            public GraphPathCounts Paths;
+            /// <summary>Tensor-parallel ranks' plans run together (RunRanked), and the side plans that copy a slot's states or
+            /// commit a verify window's (copies only, no products). Their paths are in <see cref="Paths"/> where their
+            /// executors report them (the tensor executors' ranks); GGML's are not observed.</summary>
+            public long RankedRuns, SideRuns;
+
+            /// <summary>A layer split's stage boundaries crossed on the devices (the rows, and a family's carry beside them, as
+            /// separate hand-offs): kept on the stage's device and copied to the next one without the host reading them,
+            /// within one device, peer to peer, or staged through a reused page-locked buffer, with the bytes each path moved.
+            /// No host wait: the copy is ordered on the two devices' streams.</summary>
+            public long DeviceHandOffs, SameDeviceHandOffBytes, PeerHandOffBytes, StagedHandOffBytes;
+            /// <summary>Boundaries crossed through the host instead: each one's rows read back (a wait for the stage's device),
+            /// cloned into a managed array and written to the next device; <see cref="HostHandOffBytes"/> counts the rows once.</summary>
+            public long HostHandOffs, HostHandOffBytes;
 
             public StepCensus Clone() => (StepCensus)MemberwiseClone();
         }
@@ -935,15 +967,16 @@ namespace TensorSharp.Models
         internal StepCensus Census { get; } = new();
 
         /// <summary>Count one run of <paramref name="plan"/> with <paramref name="inputs"/> input leaves of
-        /// <paramref name="inputBytes"/> bytes that took <paramref name="ticks"/> Stopwatch ticks.</summary>
-        private void CountRun(IGraphPlan plan, int inputs, long inputBytes, long ticks)
+        /// <paramref name="inputBytes"/> bytes that took <paramref name="ticks"/> Stopwatch ticks; <paramref name="deviceOutputs"/>
+        /// the outputs it kept on the device (not read back), or null.</summary>
+        private void CountRun(IGraphPlan plan, int inputs, long inputBytes, long ticks, int[] deviceOutputs = null)
         {
             StepCensus c = Census;
             c.Runs++;
             c.InputLeaves += inputs;
             c.InputBytes += inputBytes;
             c.RunTicks += ticks;
-            if (plan is not IGraphTensorOutputs { KeepTensors: true }) c.OutputBytes += OutputBytes(plan);
+            if (plan is not IGraphTensorOutputs { KeepTensors: true }) c.OutputBytes += OutputBytes(plan, deviceOutputs);
             if (plan is IGraphPlanCensus { Census: { } p })
             {
                 c.CensusRuns++;
@@ -956,14 +989,26 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>The bytes of <paramref name="plan"/>'s results a run reads back to the host (its output arrays).</summary>
-        private static long OutputBytes(IGraphPlan plan)
+        /// <summary>The bytes of <paramref name="plan"/>'s results a run reads back to the host (its output arrays), but for
+        /// <paramref name="deviceOutputs"/> (kept on the device).</summary>
+        private static long OutputBytes(IGraphPlan plan, int[] deviceOutputs = null)
         {
             long bytes = 0;
             if (plan.Outputs is { } outputs)
-                foreach (float[] o in outputs)
-                    if (o != null) bytes += (long)o.Length * sizeof(float);
+                for (int i = 0; i < outputs.Length; i++)
+                    if (outputs[i] != null && (deviceOutputs == null || Array.IndexOf(deviceOutputs, i) < 0))
+                        bytes += (long)outputs[i].Length * sizeof(float);
             return bytes;
+        }
+
+        /// <summary>Add what <paramref name="executor"/>'s runs ran since it was last asked (<see cref="IGraphPathCensus"/>) to the
+        /// census, as <paramref name="runs"/> runs that reported their paths. Plain counters: nothing allocates.</summary>
+        private void CountPaths(IGraphExecutor executor, int runs = 1)
+        {
+            if (executor is not IGraphPathCensus census) return;
+            GraphPathCounts taken = census.TakePathCounts();
+            Census.PathRuns += runs;
+            Census.Paths.Add(taken);
         }
 
         /// <summary>
@@ -1040,8 +1085,8 @@ namespace TensorSharp.Models
                     for (int o = 0; o < r.CaptureOutputs.Length; o++) r.CaptureOutputs[o] = keep.TakeOutput(o);
                     keep.KeepTensors = false;
                     // The recording run kept its results on the device, so its census run counted none: they are read back
-                    // below, as a replay's are.
-                    Census.OutputBytes += OutputBytes(cached.Plan);
+                    // below, as a replay's are (a stage's rows for the next stage stay on the device).
+                    Census.OutputBytes += OutputBytes(cached.Plan, r.Step.HandOffOutputs);
                 }
                 else
                 {
@@ -1056,10 +1101,15 @@ namespace TensorSharp.Models
                     }
                     r.Capture.MarkWritten(r.CaptureOutputs);
                     RecordedDecodeReplays++;
-                    r.Step.CountRun(cached.Plan, System.Diagnostics.Stopwatch.GetTimestamp() - launched);
+                    r.Step.CountRun(cached.Plan, System.Diagnostics.Stopwatch.GetTimestamp() - launched, r.Step.HandOffOutputs);
                 }
+                // A stage's rows (and carry) for the next stage are handed over from the recording's own outputs, on the devices:
+                // the hand-off is ordered before the next replay rewrites them.
+                int[] handOff = r.Step.HandOffOutputs;
                 for (int o = 0; o < r.CaptureOutputs.Length; o++)
-                    ReadRecordedOutput(r.CaptureOutputs[o], cached.Outputs[o]);
+                    if (handOff == null || Array.IndexOf(handOff, o) < 0) ReadRecordedOutput(r.CaptureOutputs[o], cached.Outputs[o]);
+                if (handOff != null)
+                    KeepHandedRows(r.CaptureOutputs[handOff[0]].CopyRef(), handOff.Length > 1 ? r.CaptureOutputs[handOff[1]].CopyRef() : null);
                 return true;
             }
             finally
@@ -1306,11 +1356,19 @@ namespace TensorSharp.Models
         {
             logits = null;
             bool greedy = wantLogits && _greedyLastRows && GraphGreedyIds;
+            // A greedy-rows step (TryForwardUnifiedGreedyRows): the sequences outside its greedy slots read their logits back
+            // beside the ids; a step none of whose sequences takes an id runs the plain head.
+            int[] logitRows = greedy ? LogitRowsOf(slots) : null;
+            if (logitRows != null && logitRows.Length == slots.Length)
+            {
+                greedy = false;
+                logitRows = null;
+            }
             bool wantHidden = lastHidden != null && Array.Exists(lastHidden, h => h != null);
             var request = new GraphRequest
             {
-                LastRowLogits = wantLogits, GreedyIds = greedy, Suppression = greedy ? _greedySuppressed : null, PositionTable = positionTable,
-                FollowDraft = follow, DraftRows = draftRows,
+                LastRowLogits = wantLogits, GreedyIds = greedy, Suppression = greedy ? _greedySuppressed : null, LogitRows = logitRows,
+                PositionTable = positionTable, FollowDraft = follow, DraftRows = draftRows,
                 FollowDFlash = dflash, LastRowHidden = wantHidden, PromptChunks = MarksPromptChunks(prompt, counts),
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, starts, request, out GraphResult result))
@@ -1325,9 +1383,23 @@ namespace TensorSharp.Models
             }
             if (result.Logits != null && greedy)
             {
-                // Each sequence's id as its F32 value (TryForwardUnifiedGreedy reads it).
+                // Each sequence's id as its F32 value (TryForwardUnifiedGreedy reads it); a sequence whose logits were read
+                // back takes them instead, in its slot's row (each request's own, as below).
                 logits = new float[slots.Length][];
                 for (int s = 0; s < slots.Length; s++) logits[s] = new[] { result.Logits[s] };
+                if (logitRows != null)
+                {
+                    int vocab = Config.VocabSize;
+                    if (result.RowLogits == null || result.RowLogits.LongLength < (long)vocab * logitRows.Length)
+                        throw new InvalidOperationException($"{Config.Architecture}: the step returned no logits beside its greedy ids.");
+                    for (int i = 0; i < logitRows.Length; i++)
+                    {
+                        Slot slot = slots[logitRows[i]];
+                        float[] row = slot.Logits is { Length: var length } kept && length == vocab ? kept : slot.Logits = new float[vocab];
+                        Array.Copy(result.RowLogits, (long)i * vocab, row, 0, vocab);
+                        logits[logitRows[i]] = row;
+                    }
+                }
             }
             else if (result.Logits != null)
             {
@@ -1410,6 +1482,7 @@ namespace TensorSharp.Models
                 Final = outputs.Final >= 0 ? graph.Outputs[outputs.Final] : null,
                 Captures = outputs.Captures == null ? null : Array.ConvertAll(outputs.Captures, i => graph.Outputs[i]),
                 LastHidden = outputs.LastHiddenAt > 0 ? graph.Outputs[outputs.LastHiddenAt - 1] : null,
+                RowLogits = outputs.RowLogitsAt > 0 ? graph.Outputs[outputs.RowLogitsAt - 1] : null,
             };
             if (owned) graph.Dispose();
             return true;
@@ -1483,13 +1556,26 @@ namespace TensorSharp.Models
                                 if (outputs.Captures[c] >= 0) captures[c] = (float[])graph.Outputs[outputs.Captures[c]].Clone();
                         if (!last)
                         {
-                            float[] rowsOut = graph.Outputs[outputs.Hidden];
+                            // The rows (and carry) the run kept on this stage's device go to the next stage's on the devices;
+                            // a backend without that reads them back and they pass through managed arrays, as they always did.
+                            (Tensor nextRows, Tensor nextCarry) = HandOffStage(s, rows);
                             if (!ReferenceEquals(input, hidden)) input.Dispose();
                             carry?.Dispose();
                             carry = null;
                             EnterStage(s + 1);
-                            input = CreateFloatTensor((float[])rowsOut.Clone(), rows, StreamWidth);
-                            if (outputs.CarryAt > 0) carry = CreateFloatTensor((float[])graph.Outputs[outputs.CarryAt - 1].Clone(), rows, StageCarryWidth);
+                            if (nextRows != null)
+                            {
+                                input = nextRows;
+                                carry = nextCarry;
+                                continue;
+                            }
+                            input = CreateFloatTensor((float[])graph.Outputs[outputs.Hidden].Clone(), rows, StreamWidth);
+                            CountHostHandOff(input);
+                            if (outputs.CarryAt > 0)
+                            {
+                                carry = CreateFloatTensor((float[])graph.Outputs[outputs.CarryAt - 1].Clone(), rows, StageCarryWidth);
+                                CountHostHandOff(carry);
+                            }
                             continue;
                         }
                         result = new GraphResult
@@ -1511,8 +1597,118 @@ namespace TensorSharp.Models
             {
                 if (!ReferenceEquals(input, hidden)) input.Dispose();
                 carry?.Dispose();
+                ReleaseHandedRows();
                 EnterStage(0);
             }
+        }
+
+        // ---------------------------------------------------------------- stage hand-off on the devices
+
+        /// <summary>Tests: a stage's rows pass to the next stage through the host (read back, managed arrays), as before the
+        /// executors handed them over on the devices.</summary>
+        internal bool StageHandOffOnHostForTests { get; set; }
+
+        /// <summary>The rows (and the family's carry) each stage's last run kept on its device for the next stage, by stage
+        /// (<see cref="GraphStep.HandOffOutputs"/>): taken by whoever hands them over (<see cref="HandOffStage"/>).</summary>
+        private (Tensor Rows, Tensor Carry)[] _handed;
+
+        /// <summary>Whether stage <paramref name="stage"/>'s rows go to the next local stage on the devices: the stage's executor
+        /// hands rows to that stage's device (<see cref="IGraphStageHandoff"/>: direct CUDA's, and the managed executor's
+        /// between simulated host devices). A tensor-parallel stage's ranks keep handing their rows over through the host, and
+        /// a node's last stage hands them to the network.</summary>
+        private bool HandsOffOnDevice(int stage)
+            => !StageHandOffOnHostForTests && !_rankGraphs && _mesh != null && stage + 1 < _mesh.Stages
+               && ExecutorFor(_mesh.Allocator(stage, 0)) is IGraphStageHandoff executor && executor.HandsOffTo(_mesh.Allocator(stage + 1, 0));
+
+        /// <summary>Keep the rows (and carry) the active stage's run left on its device for the next stage (the caller's
+        /// references), in place of any it kept before and nobody took.</summary>
+        private void KeepHandedRows(Tensor rows, Tensor carry)
+        {
+            _handed ??= new (Tensor, Tensor)[Math.Max(1, _mesh?.Stages ?? 1)];
+            int stage = _activeStage;
+            _handed[stage].Rows?.Dispose();
+            _handed[stage].Carry?.Dispose();
+            _handed[stage] = (rows, carry);
+        }
+
+        /// <summary>Release rows kept for a hand-off nobody took (a step that failed half way).</summary>
+        private void ReleaseHandedRows()
+        {
+            if (_handed == null) return;
+            for (int s = 0; s < _handed.Length; s++)
+            {
+                _handed[s].Rows?.Dispose();
+                _handed[s].Carry?.Dispose();
+                _handed[s] = default;
+            }
+        }
+
+        /// <summary>
+        /// Stage <paramref name="stage"/>'s kept rows [<paramref name="rows"/>, <see cref="StreamWidth"/>] and carry on the next
+        /// stage's device (the caller owns them), copied there without the host reading them; (null, null) where the stage's
+        /// run kept none (its rows were read back: the caller passes them through the host).
+        /// </summary>
+        private (Tensor Rows, Tensor Carry) HandOffStage(int stage, int rows)
+        {
+            if (_handed == null || stage >= _handed.Length || _handed[stage].Rows == null) return (null, null);
+            (Tensor kept, Tensor keptCarry) = _handed[stage];
+            _handed[stage] = default;
+            Tensor moved = null, movedCarry = null;
+            try
+            {
+                moved = HandOffRows(stage, kept, rows, StreamWidth);
+                if (keptCarry != null) movedCarry = HandOffRows(stage, keptCarry, rows, StageCarryWidth);
+                return (moved, movedCarry);
+            }
+            catch
+            {
+                moved?.Dispose();
+                throw;
+            }
+            finally
+            {
+                kept.Dispose();
+                keptCarry?.Dispose();
+            }
+        }
+
+        /// <summary>One kept tensor of stage <paramref name="stage"/> on the next stage's device as [rows, width], counted by
+        /// the path it took. A hand-off the executor declines after all (a recording in progress on either device) reads the
+        /// rows back and writes them there, as a host hand-off.</summary>
+        private Tensor HandOffRows(int stage, Tensor kept, int rows, int width)
+        {
+            IAllocator target = _mesh.Allocator(stage + 1, 0);
+            long bytes = (long)rows * width * sizeof(float);
+            if (kept.ElementCount() != (long)rows * width)
+                throw new InvalidOperationException($"{Config.Architecture}: stage {stage} kept {kept.ElementCount()} values for {rows} x {width}.");
+            Tensor moved = ((IGraphStageHandoff)ExecutorFor(_mesh.Allocator(stage, 0))).HandOff(kept, target, out GraphHandOffPath path);
+            if (moved == null)
+            {
+                moved = new Tensor(target, DType.Float32, rows, width);
+                moved.SetElementsAsFloat(kept.GetElementsAsFloat(checked((int)kept.ElementCount())));
+                HostWritten(moved);
+                Census.HostHandOffs++;
+                Census.HostHandOffBytes += bytes;
+                return moved;
+            }
+            Census.DeviceHandOffs++;
+            switch (path)
+            {
+                case GraphHandOffPath.Peer: Census.PeerHandOffBytes += bytes; break;
+                case GraphHandOffPath.HostStaged: Census.StagedHandOffBytes += bytes; break;
+                default: Census.SameDeviceHandOffBytes += bytes; break;
+            }
+            if (moved.DimensionCount == 2 && moved.Sizes[0] == rows && moved.Sizes[1] == width) return moved;
+            Tensor shaped = moved.View(rows, width);
+            moved.Dispose();
+            return shaped;
+        }
+
+        /// <summary>Count a stage boundary crossed through the host: <paramref name="moved"/> was read back and written up.</summary>
+        private void CountHostHandOff(Tensor moved)
+        {
+            Census.HostHandOffs++;
+            Census.HostHandOffBytes += moved.ElementCount() * sizeof(float);
         }
 
         /// <summary>Floats per row a family carries from one whole-layer stage to the next beside the stream (0: none): what
@@ -1775,6 +1971,8 @@ namespace TensorSharp.Models
             public int LastHiddenAt;
             /// <summary>The stage's carry for the next stage (<see cref="StageCarryWidth"/>), plus one (0: none).</summary>
             public int CarryAt;
+            /// <summary>The logits of the request's <see cref="GraphRequest.LogitRows"/> beside the greedy ids, plus one (0: none).</summary>
+            public int RowLogitsAt;
             public int[] RankLogits;   // each rank's slice of the vocabulary (a vocabulary-split head), in rank order
             public int[] Captures;   // -1: the captured layer is another stage's
             public (int Output, int Layer)[] Routes;   // resident MoE layers' top-K ids while device routes are recorded
@@ -1841,11 +2039,6 @@ namespace TensorSharp.Models
                 step.SetPositionTable(AxisMajorPositions(request.PositionTable, rows));
             }
 
-            if (request.CaptureLayers.Length > 0)
-            {
-                outputs.Captures = new int[request.CaptureLayers.Length];
-                Array.Fill(outputs.Captures, -1);
-            }
             // The DFlash rings' follow taps the drafter's target layers' rows and writes the rings once it has them all.
             DFlashFollowPlan dflash = request.FollowDFlash;
             int[] targets = null, taps = null;
@@ -1857,65 +2050,168 @@ namespace TensorSharp.Models
                 taps = new int[targets.Length];
                 Array.Fill(taps, -1);
             }
-            // The KV-shared tail over each sequence's last row (PrunesKvSharedRows), else the last layer's feed-forward
-            // (PrunesLastLayerRows).
-            int tail = head && PrunesKvSharedTail(step, request, from, to) ? KvSharedTailStart : -1;
-            bool prune = tail < 0 && head && PrunesLastLayer(step, request, from, to);
-            if (prune) LastLayerPrunedSteps++;
-            if (tail >= 0) KvSharedTailPrunedSteps++;
-            for (int layer = from; layer < to; layer++)
+            RowPruning pruning = PlanRowPruning(step, request, from, to, head);
+            // One device: no partials to sum, and the step itself is the rank that taps and captures.
+            EmitBlocks(new ReadOnlySpan<GraphStep>(in step), new Span<int>(ref h), request, new BlockWalk
             {
-                if (layer == tail)
-                {
-                    PruneStepRows(step);
-                    h = EmitLastRows(step, h, width);
-                    step.PruneToLastRows();
-                }
-                for (int c = 0; c < request.CaptureLayers.Length; c++)
-                    if (request.CaptureLayers[c] == layer)
-                        outputs.Captures[c] = EmitCaptureOutput(step, h, request, layer);
-                if (TapDFlashFollow(step, h, layer, targets, taps))
-                    EmitDFlashFollow(step, taps, dflash);
-                h = EmitLayerPrologue(step, layer, h);
-                if (_hasMixer[layer])
-                {
-                    int normed = EmitBlockInput(step, layer, h, BlockSite.Mixer, out int mixContext);
-                    TapNodeForTests(step, $"L{layer}.mixer.in", normed, hiddenSize);
-                    int mix = _recurrentLayer[layer] ? EmitRecurrentMixer(step, layer, normed) : EmitAttention(step, layer, normed);
-                    TapNodeForTests(step, $"L{layer}.mixer.out", mix, hiddenSize);
-                    h = EmitBlockOutput(step, layer, h, BlockSite.Mixer, mixContext, mix);
-                    TapNodeForTests(step, $"L{layer}.stream.mixer", h, width);
-                }
-                // The last layer's feed-forward over the rows the head reads only (PrunesLastLayerRows).
-                if (prune && layer == Config.NumLayers - 1)
-                {
-                    h = EmitLastRows(step, h, width);
-                    step.FeedForwardRows = step.Sequences;
-                }
-                if (_hasFfn[layer])
-                {
-                    int ffnIn = EmitBlockInput(step, layer, h, BlockSite.Ffn, out int ffnContext);
-                    TapNodeForTests(step, $"L{layer}.ffn.in", ffnIn, hiddenSize);
-                    int ffn = EmitFeedForward(step, layer, ffnIn, ffnContext);
-                    TapNodeForTests(step, $"L{layer}.ffn.out", ffn, hiddenSize);
-                    h = EmitBlockOutput(step, layer, h, BlockSite.Ffn, ffnContext, ffn);
-                    TapNodeForTests(step, $"L{layer}.stream.ffn", h, width);
-                }
-                step.Boundary(h);
-            }
+                From = from, To = to, Pruning = pruning, TapsForTests = _productTaps != null,
+                DFlash = dflash, DFlashTargets = targets, DFlashTaps = taps,
+            }, ref outputs);
             outputs.Routes = step.Routes;
             outputs.RouteOutputs = step.RouteOutputs;
             if (!head)
             {
                 outputs.Hidden = step.Output(h, (long)width * rows);
                 if (StageCarryWidth > 0) outputs.CarryAt = step.Output(EmitStageCarry(step), (long)StageCarryWidth * rows) + 1;
+                // The next local stage reads them on its device: they stay on this one's (a run reads them back otherwise).
+                if (HandsOffOnDevice(_activeStage))
+                    step.HandOffOutputs = outputs.CarryAt > 0 ? new[] { outputs.Hidden, outputs.CarryAt - 1 } : new[] { outputs.Hidden };
                 return outputs;
             }
             // A target past the stack taps the stream leaving it.
             if (TapDFlashFollow(step, h, Config.NumLayers, targets, taps))
                 EmitDFlashFollow(step, taps, dflash);
-            EmitHead(step, h, request, ref outputs, embedded, lastRowsOnly: prune || tail >= 0);
+            EmitHead(step, h, request, ref outputs, embedded, lastRowsOnly: pruning.LastRowsOnly);
             return outputs;
+        }
+
+        /// <summary>
+        /// Which rows a step's layers run (<see cref="PlanRowPruning"/>): every row (the default), the KV-shared tail over each
+        /// sequence's last row (<see cref="PrunesKvSharedRows"/>, from <see cref="KvSharedTailStart"/> on), or the last layer's
+        /// feed-forward over those rows (<see cref="PrunesLastLayerRows"/>). It is one decision a step: every rank of a
+        /// tensor-parallel step applies it alike, so the ranks' partials, and the collectives that sum them, keep one shape.
+        /// </summary>
+        private readonly record struct RowPruning(bool KvSharedTail, bool LastFeedForward)
+        {
+            /// <summary>The stream leaving the stack holds each sequence's last row only, in sequence order (the head's
+            /// lastRowsOnly).</summary>
+            public bool LastRowsOnly => KvSharedTail || LastFeedForward;
+        }
+
+        /// <summary>The rows this step's layers run (<see cref="RowPruning"/>): the KV-shared tail over each sequence's last row
+        /// where <see cref="PrunesKvSharedTail"/> allows it, else the last layer's feed-forward where
+        /// <see cref="PrunesLastLayer"/> does and the head reads that cut (<paramref name="headReadsCutStream"/>: false for a
+        /// head that picks the sequences' last rows from the step's rows itself); only a step that runs the head prunes.
+        /// Counts the steps each prunes (tests).</summary>
+        private RowPruning PlanRowPruning(GraphStep step, GraphRequest request, int from, int to, bool head, bool headReadsCutStream = true)
+        {
+            bool tail = head && PrunesKvSharedTail(step, request, from, to);
+            bool feedForward = !tail && head && headReadsCutStream && PrunesLastLayer(step, request, from, to);
+            if (feedForward) LastLayerPrunedSteps++;
+            if (tail) KvSharedTailPrunedSteps++;
+            return new RowPruning(tail, feedForward);
+        }
+
+        /// <summary>
+        /// One walk over decoder layers [<see cref="From"/>, <see cref="To"/>) (<see cref="EmitBlocks"/>), as a step's placement
+        /// and its pruning policy lay it out. The placement is the step's ranks: each traces its own shard of every weight
+        /// (<see cref="GraphStep.Rank"/>), each block's partial is summed over them before it joins the stream where
+        /// <see cref="SumsPartials"/> (tensor parallelism), and the first rank exports what the stack returns from inside it (the
+        /// captures, the DFlash rings' taps). The pruning policy (<see cref="Pruning"/>) is the step's, applied to every rank.
+        /// </summary>
+        private readonly struct BlockWalk
+        {
+            public int From { get; init; }
+            public int To { get; init; }
+
+            /// <summary>Each block's partial (the mixer's, the feed-forward's) is a rank's share: an all-reduce sums it over the
+            /// ranks before the block's output joins the rank's copy of the stream.</summary>
+            public bool SumsPartials { get; init; }
+
+            public RowPruning Pruning { get; init; }
+
+            /// <summary>Tests: tap each block's input, partial and stream (<see cref="TapNodeForTests"/>; one device).</summary>
+            public bool TapsForTests { get; init; }
+
+            /// <summary>The DFlash rings' follow (one device over the whole stack): the plan, the drafter's target layers and
+            /// the rows tapped so far (-1: not yet), which the walk fills in.</summary>
+            public DFlashFollowPlan DFlash { get; init; }
+            public int[] DFlashTargets { get; init; }
+            public int[] DFlashTaps { get; init; }
+        }
+
+        /// <summary>
+        /// The decoder blocks of a step in their execution order, over every rank of the step (<paramref name="steps"/>, one for a
+        /// single device or a stage; <paramref name="h"/> is each rank's copy of the stream, updated in place). Each layer: the
+        /// KV-shared tail's cut where it starts (<see cref="RowPruning.KvSharedTail"/>), the captures and the DFlash rings' taps of
+        /// the stream entering it, the family's prologue, then the mixer and the feed-forward blocks, each as its input
+        /// (<see cref="EmitBlockInput"/>), the family's attention, recurrent mixer or feed-forward, the sum of the ranks' partials
+        /// (<see cref="BlockWalk.SumsPartials"/>) and its output into the stream (<see cref="EmitBlockOutput"/>); the last layer's
+        /// feed-forward over the head's rows when pruned (<see cref="RowPruning.LastFeedForward"/>); and a boundary. The ranks'
+        /// nodes are emitted block by block, so every rank's all-reduce follows every rank's partial (a streamed step's ranks
+        /// run their ops as they are emitted).
+        /// </summary>
+        private void EmitBlocks(scoped ReadOnlySpan<GraphStep> steps, scoped Span<int> h, GraphRequest request, in BlockWalk walk,
+            ref StepOutputs outputs)
+        {
+            GraphStep lead = steps[0];
+            int ranks = steps.Length, hiddenSize = Config.HiddenSize, width = StreamWidth;
+            int tail = walk.Pruning.KvSharedTail ? KvSharedTailStart : -1;
+            bool taps = walk.TapsForTests;
+            if (request.CaptureLayers.Length > 0)
+            {
+                outputs.Captures = new int[request.CaptureLayers.Length];
+                Array.Fill(outputs.Captures, -1);
+            }
+            Span<int> block = stackalloc int[ranks], context = stackalloc int[ranks];
+            for (int layer = walk.From; layer < walk.To; layer++)
+            {
+                if (layer == tail)
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        PruneStepRows(steps[r]);
+                        h[r] = EmitLastRows(steps[r], h[r], width);
+                        steps[r].PruneToLastRows();
+                    }
+                for (int c = 0; c < request.CaptureLayers.Length; c++)
+                    if (request.CaptureLayers[c] == layer)
+                        outputs.Captures[c] = EmitCaptureOutput(lead, h[0], request, layer);
+                if (TapDFlashFollow(lead, h[0], layer, walk.DFlashTargets, walk.DFlashTaps))
+                    EmitDFlashFollow(lead, walk.DFlashTaps, walk.DFlash);
+                for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
+                if (_hasMixer[layer])
+                {
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        int normed = EmitBlockInput(steps[r], layer, h[r], BlockSite.Mixer, out context[r]);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.in", normed, hiddenSize);
+                        block[r] = _recurrentLayer[layer] ? EmitRecurrentMixer(steps[r], layer, normed) : EmitAttention(steps[r], layer, normed);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.out", block[r], hiddenSize);
+                    }
+                    if (walk.SumsPartials)
+                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Mixer, context[r], block[r]);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.stream.mixer", h[r], width);
+                    }
+                }
+                // The last layer's feed-forward over the rows the head reads only (PrunesLastLayerRows).
+                if (walk.Pruning.LastFeedForward && layer == Config.NumLayers - 1)
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        h[r] = EmitLastRows(steps[r], h[r], width);
+                        steps[r].FeedForwardRows = steps[r].Sequences;
+                    }
+                if (_hasFfn[layer])
+                {
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        int ffnIn = EmitBlockInput(steps[r], layer, h[r], BlockSite.Ffn, out context[r]);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.ffn.in", ffnIn, hiddenSize);
+                        block[r] = EmitFeedForward(steps[r], layer, ffnIn, context[r]);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.ffn.out", block[r], hiddenSize);
+                    }
+                    if (walk.SumsPartials)
+                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Ffn, context[r], block[r]);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.stream.ffn", h[r], width);
+                    }
+                }
+                for (int r = 0; r < ranks; r++) steps[r].Boundary(h[r]);
+            }
         }
 
         /// <summary>Whether this step runs the KV-shared tail on each sequence's last row only (<see cref="PrunesKvSharedRows"/>):
@@ -2050,10 +2346,26 @@ namespace TensorSharp.Models
                 // A step that wants only the rows (every sequence's next slot is made from its hidden row) runs no head.
                 if (!request.LastRowLogits) return;
                 int logits = EmitLogits(step, step.MatMul(headName, selected), n);
-                outputs.Logits = request.GreedyIds
-                    ? step.Output(step.Op(GraphOp.Cont, GreedyHead(step, logits, request)), n)
-                    : step.Output(EmitLogitTransform(step, logits), (long)Config.VocabSize * n);
+                if (!request.GreedyIds)
+                {
+                    outputs.Logits = step.Output(EmitLogitTransform(step, logits), (long)Config.VocabSize * n);
+                    return;
+                }
+                outputs.Logits = step.Output(step.Op(GraphOp.Cont, GreedyHead(step, logits, request)), n);
+                if (request.LogitRows is { } kept) outputs.RowLogitsAt = 1 + EmitRowLogits(step, logits, kept);
             }
+        }
+
+        /// <summary>Beside a greedy head over <paramref name="logits"/> [vocab, sequences], the logits of the sequences
+        /// <paramref name="rows"/> as a logits head returns them (<see cref="EmitLogitTransform"/> of the same product), gathered
+        /// on the device: a step whose other sequences draw greedily reads back these rows only. The rows go into the plan's
+        /// signature, as they are a constant input that a recorded step replays as it was recorded.</summary>
+        private int EmitRowLogits(GraphStep step, int logits, int[] rows)
+        {
+            step.Mix(rows.Length);
+            foreach (int row in rows) step.Mix(row);
+            int kept = step.Op(GraphOp.GetRows, logits, step.ConstantInputI32((int[])rows.Clone(), rows.Length));
+            return step.Output(EmitLogitTransform(step, kept), (long)Config.VocabSize * rows.Length);
         }
 
         /// <summary>What a family applies to the head's logits [vocab, rows] before they are read or sampled: a final logit
@@ -2078,11 +2390,16 @@ namespace TensorSharp.Models
         }
 
         /// <summary>A greedy head over <paramref name="logits"/> [vocab, rows] (<see cref="GraphCapabilities.GreedyIdOutputs"/>):
-        /// TopK with Ip { 1, 1 }, over the request's suppression mask where it has one.</summary>
+        /// TopK with Ip { 1, 1 }, over the request's suppression mask where it has one. The mask is a constant input, which a
+        /// recorded step replays as it was recorded, so the plan's signature names it: a parked recording of one mask never
+        /// serves a step of another.</summary>
         private int GreedyHead(GraphStep step, int logits, GraphRequest request)
-            => request.Suppression is { } suppression
-                ? step.Op(GraphOp.TopK, stackalloc[] { logits, step.ConstantInputF32(suppression.Mask, Config.VocabSize) }, stackalloc long[] { 1, 1 })
-                : step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { 1, 1 });
+        {
+            if (request.Suppression is not { } suppression)
+                return step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { 1, 1 });
+            step.Mix(unchecked((long)suppression.Digest));
+            return step.Op(GraphOp.TopK, stackalloc[] { logits, step.ConstantInputF32(suppression.Mask, Config.VocabSize) }, stackalloc long[] { 1, 1 });
+        }
 
         /// <summary>What one per-rank step traces on a stage's tensor-parallel group: decoder layers [<see cref="From"/>,
         /// <see cref="To"/>) of <see cref="Stage"/>, then the head when <see cref="Head"/> (the last stage), else the stream
@@ -2098,7 +2415,8 @@ namespace TensorSharp.Models
         /// a block's partial joins the rank's copy of the residual stream once <see cref="GraphOp.AllReduce"/> summed it, and the
         /// last stage's rank 0 runs the head. The ranks' nodes are emitted block by block, so every rank's reduce follows every
         /// rank's partial. A later stage starts from the stream (and carry) the previous stage handed over; a stage that is not
-        /// the last hands its own on from rank 0, whose copy every rank shares after the last reduce.
+        /// the last hands its own on from rank 0, whose copy every rank shares after the last reduce. The last stage's ranks
+        /// prune the rows the head does not read as one device does (<see cref="PlanRowPruning"/>), all of them alike.
         /// </summary>
         private StepOutputs EmitRankedStep(GraphStep[] steps, Tensor[] hidden, Tensor[] carry, GraphRequest request, RankedSpan span)
         {
@@ -2127,51 +2445,25 @@ namespace TensorSharp.Models
                     TakeStageCarry(steps[r], steps[r].HiddenInput(carry?[r] ?? throw new InvalidOperationException(
                         $"{Config.Architecture}: stage from layer {span.From} has no carry."), StageCarryWidth, rows));
             }
-            if (request.CaptureLayers.Length > 0)
-            {
-                outputs.Captures = new int[request.CaptureLayers.Length];
-                Array.Fill(outputs.Captures, -1);
-            }
-            var block = new int[ranks];
-            var context = new int[ranks];
-            for (int layer = span.From; layer < span.To; layer++)
-            {
-                for (int c = 0; c < request.CaptureLayers.Length; c++)
-                    if (request.CaptureLayers[c] == layer)
-                        outputs.Captures[c] = EmitCaptureOutput(lead, h[0], request, layer);
-                for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
-                if (_hasMixer[layer])
-                {
-                    for (int r = 0; r < ranks; r++)
-                    {
-                        int normed = EmitBlockInput(steps[r], layer, h[r], BlockSite.Mixer, out context[r]);
-                        block[r] = _recurrentLayer[layer] ? EmitRecurrentMixer(steps[r], layer, normed) : EmitAttention(steps[r], layer, normed);
-                    }
-                    for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
-                    for (int r = 0; r < ranks; r++) h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Mixer, context[r], block[r]);
-                }
-                if (_hasFfn[layer])
-                {
-                    for (int r = 0; r < ranks; r++)
-                    {
-                        int ffnIn = EmitBlockInput(steps[r], layer, h[r], BlockSite.Ffn, out context[r]);
-                        block[r] = EmitFeedForward(steps[r], layer, ffnIn, context[r]);
-                    }
-                    for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
-                    for (int r = 0; r < ranks; r++) h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Ffn, context[r], block[r]);
-                }
-                for (int r = 0; r < ranks; r++) steps[r].Boundary(h[r]);
-            }
+            // The ranks prune the rows the head does not read as one device does: one decision from rank 0's step, which every
+            // rank applies, so their partials and the all-reduces that sum them keep one shape. The vocabulary-split head picks
+            // each sequence's last row from the step's rows (EmitVocabSplitHead): the KV-shared tail's cut prunes the step's rows
+            // with the stream (GraphStep.PruneToLastRows), the last layer's feed-forward cut leaves them, so that head runs
+            // the last layer's feed-forward over every row.
+            bool vocabHead = _vocabHeadRows != null && request.LastRowLogits && !request.AllRowLogits;
+            RowPruning pruning = PlanRowPruning(lead, request, span.From, span.To, span.Head, headReadsCutStream: !vocabHead);
+            // Every block's partial is summed over the stage's ranks; rank 0 captures.
+            EmitBlocks(steps, h, request, new BlockWalk { From = span.From, To = span.To, SumsPartials = true, Pruning = pruning }, ref outputs);
             if (!span.Head)
             {
                 outputs.Hidden = lead.Output(h[0], (long)width * rows);
                 if (StageCarryWidth > 0) outputs.CarryAt = lead.Output(EmitStageCarry(lead), (long)StageCarryWidth * rows) + 1;
                 return outputs;
             }
-            if (_vocabHeadRows != null && request.LastRowLogits && !request.AllRowLogits)
+            if (vocabHead)
                 EmitVocabSplitHead(steps, h, request, ref outputs);
             else
-                EmitHead(lead, h[0], request, ref outputs);
+                EmitHead(lead, h[0], request, ref outputs, lastRowsOnly: pruning.LastRowsOnly);
             return outputs;
         }
 
@@ -2250,9 +2542,11 @@ namespace TensorSharp.Models
             private readonly IGraphExecutor[] _ranks;
             private readonly IAllocator[] _allocators;
             private readonly int _firstDevice;
+            private readonly StandardDecoderModel _model;
 
             public RankRunner(StandardDecoderModel model, int stage)
             {
+                _model = model;
                 int ranks = model._mesh.TensorParallel;
                 _firstDevice = model._mesh.GlobalDevice(stage, 0);
                 _ranks = new IGraphExecutor[ranks];
@@ -2273,8 +2567,16 @@ namespace TensorSharp.Models
             public IGraphPlan Compile(GraphProgram program, int rank)
                 => _compiled != null ? _compiled.CompileForRank(program, _firstDevice + rank) : _ranks[rank].Compile(program);
 
+            /// <summary>The ranks' plans run together, counted in the census as ranked runs, with what each rank's executor ran
+            /// where it says (the tensor executors; GGML's compiled runs are not observed).</summary>
             public bool Run(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error)
-                => _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, out error) : TensorGraphExecutor.RunRanked(plans, inputs, out error);
+            {
+                bool ran = _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, out error) : TensorGraphExecutor.RunRanked(plans, inputs, out error);
+                _model.Census.RankedRuns += plans.Length;
+                if (_compiled == null)
+                    foreach (IGraphExecutor rank in _ranks) _model.CountPaths(rank);
+                return ran;
+            }
 
             /// <summary>Every rank's executor can record a decode step (the tensor executors of direct CUDA).</summary>
             private IDecodeCaptureExecutor[] Recorders()
@@ -2358,7 +2660,9 @@ namespace TensorSharp.Models
             int ranks = _mesh.TensorParallel, rows = (int)hidden.Sizes[0];
             string kind = $"{span}|{rows}|{slots.Length}|{request.RecurrentSnapshots}|{string.Join(",", counts)}|{request.Shape}|" +
                           $"{request.LastRowLogits}|{request.AllRowLogits}|{request.CaptureFinal}|{string.Join(",", request.CaptureLayers)}|" +
-                          $"{request.PositionTable != null}|{EmissionVariant(counts, starts)}" + RingWrapVariant(counts, starts);
+                          $"{request.PositionTable != null}|{EmissionVariant(counts, starts)}" + RingWrapVariant(counts, starts) +
+                          // What else the steps' row pruning reads (PlanRowPruning): a kind's template frees what its steps emit.
+                          $"|{request.LastRowHidden}|{KvSharedTailPruningDisabledForTests}|{LastLayerPruningDisabledForTests}";
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
             var steps = new GraphStep[ranks];
             var streams = new IGraphStream[ranks];
@@ -3403,14 +3707,28 @@ namespace TensorSharp.Models
         /// <summary>Per layer: whether a later layer shares its cache (its operands are kept for the step's sharers).</summary>
         private bool[] _kvSharers = Array.Empty<bool>();
 
-        /// <summary>A KV-shared layer attends its source's operands of the same step, so whole-layer stages keep the two together.</summary>
+        /// <summary>A KV-shared layer attends its source's operands of the same step, so whole-layer stages keep the two together,
+        /// on this node's devices and across the nodes of a pipeline (another node's stage holds neither operand). Checked
+        /// before any weight is loaded; the planners already keep both on one stage (LayerCutAllowed), so this guards a plan
+        /// made elsewhere.</summary>
         private void ValidateSharedKvStages()
         {
-            if (_mesh.Stages <= 1) return;
+            LayerSplitPlan plan = LayerPlacement;
             for (int l = 0; l < Config.NumLayers; l++)
-                if (SharesKv(l) && _mesh.StageOf(l) != _mesh.StageOf(KvSourceOf(l)))
-                    throw new NotSupportedException($"{Config.Architecture}: layer {l} shares layer {KvSourceOf(l)}'s K/V, which another " +
+            {
+                if (!SharesKv(l)) continue;
+                int source = KvSourceOf(l);
+                bool here = plan == null || plan.Owns(l), sourceHere = plan == null || plan.Owns(source);
+                if (here != sourceHere)
+                    throw new NotSupportedException($"{Config.Architecture}: layer {l} shares layer {source}'s K/V, but the pipeline " +
+                        $"puts them on different nodes (this node owns layers [{plan.FirstLayer}, {plan.EndLayer})); every KV-shared " +
+                        "layer must stay on its source's node and stage.");
+                // Both on another node: that node checks them. (The mesh's stage of a layer is only defined for this node's.)
+                if (!here || _mesh.Stages <= 1) continue;
+                if (_mesh.StageOf(l) != _mesh.StageOf(source))
+                    throw new NotSupportedException($"{Config.Architecture}: layer {l} shares layer {source}'s K/V, which another " +
                         $"whole-layer stage holds ({_mesh.Stages} stages); use fewer stages so that every KV-shared layer stays with its source.");
+            }
         }
 
         private void MarkKvSharers()
@@ -4864,21 +5182,42 @@ namespace TensorSharp.Models
             }
 
             /// <summary>Run <paramref name="plan"/> on this step's inputs, counted in the <see cref="StepCensus"/>.</summary>
+            /// <remarks>A stage's step that hands its rows to the next stage on the devices (<see cref="HandOffOutputs"/>) keeps
+            /// them there: the run reads only its other outputs back, and the kept rows go to the model's hand-off for the stage
+            /// (<see cref="KeepHandedRows"/>). What the run ran is counted in the census (paths too, where the executor says).</remarks>
             public override bool Run(IGraphPlan plan)
             {
                 long started = System.Diagnostics.Stopwatch.GetTimestamp();
-                bool ran = base.Run(plan);
-                CountRun(plan, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                IGraphTensorOutputs device = HandOffOutputs != null && plan is IGraphTensorOutputs { KeepTensors: false } keep ? keep : null;
+                bool ran;
+                if (device == null) ran = base.Run(plan);
+                else
+                {
+                    device.DeviceOutputs = HandOffOutputs;
+                    try { ran = base.Run(plan); }
+                    finally { device.DeviceOutputs = null; }
+                    if (ran)
+                        _m.KeepHandedRows(device.TakeOutput(HandOffOutputs[0]), HandOffOutputs.Length > 1 ? device.TakeOutput(HandOffOutputs[1]) : null);
+                }
+                CountRun(plan, System.Diagnostics.Stopwatch.GetTimestamp() - started, device != null ? HandOffOutputs : null);
+                _m.CountPaths(Rank >= 0 ? _m.ExecutorFor(_m._mesh.Allocator(_m._activeStage, Rank)) : _m.GraphExecutor);
                 return ran;
             }
 
-            /// <summary>Count a run of <paramref name="plan"/> with this step's inputs (<see cref="StepCensus"/>).</summary>
-            internal void CountRun(IGraphPlan plan, long ticks)
+            /// <summary>Count a run of <paramref name="plan"/> with this step's inputs (<see cref="StepCensus"/>);
+            /// <paramref name="deviceOutputs"/> the outputs it kept on the device.</summary>
+            internal void CountRun(IGraphPlan plan, long ticks, int[] deviceOutputs = null)
             {
                 long bytes = 0;
                 foreach (long b in _inputBytes) bytes += b;
-                _m.CountRun(plan, _inputs.Count, bytes, ticks);
+                _m.CountRun(plan, _inputs.Count, bytes, ticks, deviceOutputs);
             }
+
+            /// <summary>A whole-layer stage's outputs that go to the next stage on the devices (<see cref="IGraphStageHandoff"/>):
+            /// its rows, then the family's carry where it has one; null where the step hands nothing over that way (the last
+            /// stage, a backend whose rows pass through the host). Set by the emission (<see cref="EmitStep(GraphStep, Tensor,
+            /// GraphRequest, int, int, bool, Tensor)"/>).</summary>
+            internal int[] HandOffOutputs { get; set; }
 
             private object[] _unstable;
 

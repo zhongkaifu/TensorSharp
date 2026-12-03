@@ -17,8 +17,8 @@ namespace TensorSharp.Models.Backends
     /// the backend's native context (a GGML context with its memory pool), made by the backend's provider
     /// (<see cref="BackendSessions"/>) rather than by the model. A session is reference counted: a model takes a reference
     /// when it is constructed on it and gives it back when it is disposed, and only the last owner retires what the session
-    /// owns (the allocator, the native context's pool), so a draft model, a media companion or a second model sharing one
-    /// device group never frees resources another still uses. The allocators of a model's whole-layer stages come from the
+    /// owns (the device group, the allocator, the native context's pool), so a draft model, a media companion or a second
+    /// model sharing one device group never frees resources another still uses. The allocators of a model's whole-layer stages come from the
     /// session too (<see cref="StageAllocator"/>, made by the provider), and the ones made for it are retired with it.
     /// <para>What stays process-wide is not pretended to be per session: ggml keeps one backend type and one tensor-parallel
     /// device state per process (claimed in <see cref="ProcessSettings"/>), so two sessions of different GGML backends, or two
@@ -29,6 +29,7 @@ namespace TensorSharp.Models.Backends
         private readonly object _gate = new();
         private readonly Action? _retire;
         private readonly List<IDisposable> _owned = new();
+        private readonly List<ITensorParallelGroup> _groups = new();
         private int _references = 1;
 
         internal BackendSession(BackendSessionRequest request, IAllocator allocator, ITensorParallelGroup? tensorParallelGroup,
@@ -82,22 +83,56 @@ namespace TensorSharp.Models.Backends
         }
 
         /// <summary>Gives a reference back; the last one retires what the session owns (the stage allocators it made, latest
-        /// first, then the allocator, then the native context's pool), after every model on it returned its tensors.</summary>
+        /// first, then the device groups it owns, then the allocator, then the native context's pool), after every model on it
+        /// returned its tensors.</summary>
         public void Release()
         {
             IDisposable[] owned;
+            ITensorParallelGroup[] groups;
             lock (_gate)
             {
                 if (_references == 0) return;
                 if (--_references > 0) return;
                 owned = _owned.ToArray();
                 _owned.Clear();
+                groups = _groups.ToArray();
+                _groups.Clear();
             }
             try
             {
                 for (int i = owned.Length - 1; i >= 0; i--) owned[i].Dispose();
             }
-            finally { _retire?.Invoke(); }
+            finally
+            {
+                try
+                {
+                    for (int i = groups.Length - 1; i >= 0; i--) groups[i].Dispose();
+                }
+                finally { _retire?.Invoke(); }
+            }
+        }
+
+        /// <summary>
+        /// Makes the session the owner of <paramref name="group"/>: the device group its provider made for it (a local
+        /// <c>--tp</c>), or a group a model was handed (a host-built local group, a multi-node group) whose disposal used to be
+        /// the model's. The session disposes it once, when its last owner retires it, after the stage allocators and before its
+        /// own allocator. A device group is the session's, not one model's: a second model on the same devices (a draft model, a
+        /// media companion, another chat model) runs on its communicator, rank allocators and dispatch state after the first is
+        /// disposed. Handing over the same group again is a no-op; a retired session disposes what it is handed at once.
+        /// </summary>
+        public void OwnGroup(ITensorParallelGroup group)
+        {
+            ArgumentNullException.ThrowIfNull(group);
+            lock (_gate)
+            {
+                if (_references > 0)
+                {
+                    if (!_groups.Contains(group)) _groups.Add(group);
+                    return;
+                }
+            }
+            group.Dispose();
+            throw new ObjectDisposedException(nameof(BackendSession), "The backend session was retired.");
         }
 
         /// <summary>The provider that made the session (the one the registry gave the loader), which makes its stage allocators;
@@ -140,6 +175,9 @@ namespace TensorSharp.Models.Backends
 
         /// <summary>The resources the session will retire with itself, beside its allocator and native context (a test seam).</summary>
         internal int OwnedResources { get { lock (_gate) return _owned.Count; } }
+
+        /// <summary>The device groups the session will retire with itself (<see cref="OwnGroup"/>; a test seam).</summary>
+        internal int OwnedGroups { get { lock (_gate) return _groups.Count; } }
     }
 
     /// <summary>What a model asks its session for, one whole-layer stage at a time (D05): the allocator of local stage

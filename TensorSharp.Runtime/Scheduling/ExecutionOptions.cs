@@ -140,6 +140,15 @@ namespace TensorSharp.Runtime.Scheduling
         /// pass per prompt in a step that admits several. Env: <c>TS_UNIFIED_PROMPTS_APART</c> (default 0).</summary>
         public bool UnifiedPromptsApart { get; init; }
 
+        /// <summary>A unified decode step whose requests draw differently - some greedily, others from their logits (a sampled
+        /// request among greedy ones, greedy requests that suppress other tokens) - picks the greedy requests' tokens on the
+        /// device and reads back only the other requests' logits, in the step's one forward, where the model offers it
+        /// (<see cref="IUnifiedBatchModel.SupportsUnifiedGreedyRows"/>). Off, such a step reads every request's logits back
+        /// and draws them on the host, as before: seven greedy requests beside one that samples read back eight rows of logits
+        /// a step (4 MiB of a 131,072-token vocabulary) where the one that samples needs one (512 KiB). The tokens are the same
+        /// either way. Env: <c>TS_UNIFIED_GREEDY_ROWS</c> (default 1).</summary>
+        public bool UnifiedGreedyRows { get; init; } = true;
+
         /// <summary>All defaults — the configuration used when no TS_* override
         /// is set. Handy for tests.</summary>
         public static ExecutionOptions Default { get; } = new();
@@ -158,6 +167,7 @@ namespace TensorSharp.Runtime.Scheduling
             KvHolderPoolMax = ReadNonNegativeInt("TS_KV_HOLDER_POOL_MAX", 64),
             UnifiedSplitsMixedSteps = !ReadFlag("TS_UNIFIED_MIXED_FORWARD", false),
             UnifiedPromptsApart = ReadFlag("TS_UNIFIED_PROMPTS_APART", false),
+            UnifiedGreedyRows = ReadFlag("TS_UNIFIED_GREEDY_ROWS", true),
         };
 
         /// <summary>One-line summary of the non-default overrides in effect
@@ -177,6 +187,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (KvHolderPoolMax != 64) parts.Add($"TS_KV_HOLDER_POOL_MAX={KvHolderPoolMax}");
             if (!UnifiedSplitsMixedSteps) parts.Add("TS_UNIFIED_MIXED_FORWARD=1");
             if (UnifiedPromptsApart) parts.Add("TS_UNIFIED_PROMPTS_APART=1");
+            if (!UnifiedGreedyRows) parts.Add("TS_UNIFIED_GREEDY_ROWS=0");
             return string.Join(", ", parts);
         }
 

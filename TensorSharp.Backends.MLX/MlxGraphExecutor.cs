@@ -758,7 +758,7 @@ namespace TensorSharp.MLX
                 return result;
             result.Dispose();
             ReportHostProduct(weight);
-            return HostProduct(weight, x);
+            return HostProduct(weight, x, $"MLX has no product for GGML type {weight.Format} ([{weight.Ne1} x {weight.Ne0}])");
         }
 
         /// <summary>
@@ -781,7 +781,7 @@ namespace TensorSharp.MLX
                 return result;
             result.Dispose();
             ReportHostProduct(weight);
-            return HostProduct(weight, x);
+            return HostProduct(weight, x, $"MLX has no F32-activation product for GGML type {weight.Format} ([{weight.Ne1} x {weight.Ne0}])");
         }
 
         /// <summary>

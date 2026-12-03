@@ -332,6 +332,107 @@ namespace TensorSharp.Graph
 
         /// <summary>Output <paramref name="index"/> of the last run (the caller owns it).</summary>
         Tensor TakeOutput(int index);
+
+        /// <summary>
+        /// The outputs the next runs keep on the device while <see cref="KeepTensors"/> is false, each taken after a run with
+        /// <see cref="TakeOutput"/>; the others are read back to the host as usual (null: none). A whole-layer stage's rows go
+        /// to the next stage's device this way while its diagnostic captures and routes still reach the host: a run that reads
+        /// nothing else back returns with its device work queued instead of waiting for it. An output kept and not taken
+        /// before the next run is released then.
+        /// </summary>
+        int[]? DeviceOutputs
+        {
+            get => null;
+            set { if (value != null) throw new NotSupportedException($"{GetType().Name} reads every output back to the host."); }
+        }
+    }
+
+    /// <summary>How a stage's rows reached the next stage's device (<see cref="IGraphStageHandoff.HandOff"/>).</summary>
+    public enum GraphHandOffPath : byte
+    {
+        /// <summary>Not handed over on the devices: the caller reads the rows back to the host.</summary>
+        None,
+        /// <summary>A copy within one memory (both stages on one device, or the host memory a managed executor computes in).</summary>
+        SameDevice,
+        /// <summary>A peer copy between the two devices, ordered on their streams (no host wait).</summary>
+        Peer,
+        /// <summary>Through a reused page-locked host buffer, ordered on the two devices' streams (no host wait): devices
+        /// without verified peer access.</summary>
+        HostStaged,
+    }
+
+    /// <summary>
+    /// An executor whose results can go to another device without the host reading them: a layer split's stage hands its
+    /// rows to the next stage's device as a tensor (no managed array, no host wait where the devices order the copy).
+    /// </summary>
+    public interface IGraphStageHandoff
+    {
+        /// <summary>Whether rows this executor's runs keep on its device can be handed to <paramref name="target"/>'s device.</summary>
+        bool HandsOffTo(IAllocator target);
+
+        /// <summary>A copy of <paramref name="rows"/> (a contiguous F32 tensor this executor's run kept) on <paramref name="target"/>
+        /// (the caller owns it), ordered after the work that wrote <paramref name="rows"/> and before anything later that reuses
+        /// <paramref name="rows"/>' memory: the caller may release <paramref name="rows"/> as soon as this returns. Null where
+        /// <see cref="HandsOffTo"/> is false. <paramref name="path"/> says how it moved.</summary>
+        Tensor? HandOff(Tensor rows, IAllocator target, out GraphHandOffPath path);
+    }
+
+    /// <summary>
+    /// What an executor's runs actually ran, summed since the last <see cref="IGraphPathCensus.TakePathCounts"/>: which weight
+    /// products took a device kernel and which ran on the host, why, over how many rows, and what that moved and waited for;
+    /// beside them the routed experts a placement keeps on the host on purpose (not a fallback). Plain counters a run adds to,
+    /// read only by censuses (StandardDecoderModel.StepCensus), never by anything the runtime decides.
+    /// </summary>
+    public struct GraphPathCounts
+    {
+        /// <summary>Weight products the runs' ops took (MulMat over a weight, a routed expert's, a LoRA linear's parts), on
+        /// any path.</summary>
+        public long Products;
+        /// <summary>Products multiplied on the host CPU (TensorGraphExecutor.HostProduct): the activations read back, the
+        /// managed kernels, the result written up. Unexpected on an executor with a device kernel for every format it runs.</summary>
+        public long HostProducts;
+        /// <summary>The bytes those host products moved across: their rows down and their results up.</summary>
+        public long HostProductBytes;
+        /// <summary>The fewest and most rows a host product took (both 0: none ran).</summary>
+        public long HostProductRowsMin, HostProductRowsMax;
+        /// <summary>Ops a backend ran element by element on the host for want of a device kernel (direct CUDA's CPU fallback).</summary>
+        public long HostOpFallbacks;
+        /// <summary>Host waits for the device those fallbacks caused (each reads its operands back first).</summary>
+        public long HostSyncs;
+        /// <summary>Why the last host product or op fallback ran (null: none ran).</summary>
+        public string? LastFallback;
+        /// <summary>Routed-expert ops (<see cref="GraphOp.MoeHostExperts"/>) whose experts outside the device's tier the host
+        /// computes because the placement keeps them in host memory (--moe-offload, the expert tiers), and their rows: asked
+        /// for, so counted apart from the fallbacks above.</summary>
+        public long HostExpertOps, HostExpertRows;
+
+        /// <summary>Add <paramref name="later"/> (the counts of a later period) to these.</summary>
+        public void Add(in GraphPathCounts later)
+        {
+            if (later.HostProducts > 0)
+            {
+                HostProductRowsMin = HostProducts == 0 ? later.HostProductRowsMin : Math.Min(HostProductRowsMin, later.HostProductRowsMin);
+                HostProductRowsMax = Math.Max(HostProductRowsMax, later.HostProductRowsMax);
+            }
+            Products += later.Products;
+            HostProducts += later.HostProducts;
+            HostProductBytes += later.HostProductBytes;
+            HostOpFallbacks += later.HostOpFallbacks;
+            HostSyncs += later.HostSyncs;
+            if (later.LastFallback != null) LastFallback = later.LastFallback;
+            HostExpertOps += later.HostExpertOps;
+            HostExpertRows += later.HostExpertRows;
+        }
+
+        /// <summary>Whether anything ran on the host that the placement did not ask for.</summary>
+        public readonly bool AnyFallback => HostProducts > 0 || HostOpFallbacks > 0;
+    }
+
+    /// <summary>An executor that reports what its runs ran (<see cref="GraphPathCounts"/>).</summary>
+    public interface IGraphPathCensus
+    {
+        /// <summary>The counts since the last call; the executor counts afresh from here.</summary>
+        GraphPathCounts TakePathCounts();
     }
 
     /// <summary>

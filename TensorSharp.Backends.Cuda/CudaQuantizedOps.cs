@@ -539,6 +539,17 @@ namespace TensorSharp.Cuda
             EnsureWeight(allocator, cacheKey, IntPtr.Zero, ggmlType, ne0, ne1, rawBytes, upload);
         }
 
+        /// <summary>The resident weight copies <paramref name="allocator"/>'s device holds (a test seam: what a retiring model
+        /// leaves on each rank).</summary>
+        internal static int ResidentWeightCount(CudaAllocator allocator)
+        {
+            int count = 0;
+            lock (Sync)
+                foreach (CacheKey key in Cache.Keys)
+                    if (ReferenceEquals(key.Allocator, allocator)) count++;
+            return count;
+        }
+
         public static void ReleaseQuantizedWeight(CudaAllocator allocator, IntPtr cacheKey)
         {
             if (allocator == null || cacheKey == IntPtr.Zero)

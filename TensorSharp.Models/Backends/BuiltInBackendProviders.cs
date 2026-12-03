@@ -31,7 +31,7 @@ namespace TensorSharp.Models.Backends
                 _ => throw new ArgumentException($"{request.Backend} is not a GGML backend.", nameof(request)),
             };
             GgmlContext context;
-            bool owns;
+            bool owns, madeGroup = false;
             IAllocator allocator;
             ITensorParallelGroup? group = request.TensorParallelGroup;
             if (type is GgmlBackendType.Cpu or GgmlBackendType.Metal)
@@ -56,16 +56,24 @@ namespace TensorSharp.Models.Backends
                 GgmlContext? shared = ModelBase.FindGgmlContext(group);
                 context = shared ?? ModelBase.CreateGgmlContext(type, request.TpDegree, placement: request.Placement);
                 owns = shared == null;
-                group ??= ModelBase.CreateGgmlTpGroup(context);
+                if (group == null)
+                {
+                    group = ModelBase.CreateGgmlTpGroup(context);
+                    madeGroup = group != null;
+                }
                 allocator = group != null ? group.GetAllocator(0) : new GgmlAllocator(context, 0);
             }
-            return new BackendSession(request, allocator, group, context, owns, () =>
+            var session = new BackendSession(request, allocator, group, context, owns, () =>
             {
                 if (allocator is IDisposable disposable) disposable.Dispose();
                 // Last, after every tensor of the session's models went back to the pool: give the pool's blocks back (see
                 // GgmlMemoryPool.Close). A borrowed context's owner does that.
                 if (owns) context.ReleasePoolForDisposal();
             });
+            // The group made here (its rank workers, the process's per-op rank dispatch) is the session's: it goes when the last
+            // model on these devices does, not with the first.
+            if (madeGroup) session.OwnGroup(group!);
+            return session;
         }
 
         /// <summary>A stage is a rank of the session's GGML context (one backend a GPU, the placement's devices): a new
@@ -74,27 +82,58 @@ namespace TensorSharp.Models.Backends
             => new GgmlAllocator((session.NativeContext as GgmlContext)!, stage.Rank);
     }
 
-    /// <summary>The direct CUDA backend: a CUDA allocator (the supplied group's rank 0, or device 0), and the tensor-parallel
-    /// group it makes for a local <c>--tp</c>, on the placement's TP device list (0..tp-1 unless one is configured).</summary>
+    /// <summary>The direct CUDA backend: a CUDA allocator (the supplied group's rank 0, else the first device of the placement's
+    /// local whole-layer split, else device 0), and the tensor-parallel group it makes for a local <c>--tp</c>, on the
+    /// placement's TP device list (0..tp-1 unless one is configured).</summary>
     internal sealed class CudaBackendSessionProvider : IBackendSessionProvider
     {
         public BackendSession Create(BackendSessionRequest request)
         {
+            bool madeGroup = request.TensorParallelGroup == null && request.TpDegree > 1 && request.LayerSplitGroup == null;
             ITensorParallelGroup? group = request.TensorParallelGroup
-                ?? (request.TpDegree > 1 && request.LayerSplitGroup == null
+                ?? (madeGroup
                     ? new TensorSharp.Cuda.TensorParallelGroup((request.Placement ?? ModelPlacementOptions.Default).DeviceIds(request.TpDegree, collectives: true))
                     : null);
             ITensorParallelGroup? control = (ITensorParallelGroup?)request.LayerSplitGroup ?? group;
-            IAllocator allocator = control?.GetAllocator(0) ?? new CudaAllocator(0);
-            return new BackendSession(request, allocator, group, null, false, () => (allocator as IDisposable)?.Dispose());
+            IAllocator allocator;
+            try
+            {
+                allocator = control?.GetAllocator(0) ?? new CudaAllocator(PrimaryDevice(request));
+            }
+            catch
+            {
+                if (madeGroup) group!.Dispose();
+                throw;
+            }
+            var session = new BackendSession(request, allocator, group, null, false, () => (allocator as IDisposable)?.Dispose());
+            // The group made here (its peer communicator and every rank's allocator) is the session's: a second model on these
+            // devices keeps running on it when the first is disposed.
+            if (madeGroup) session.OwnGroup(group!);
+            return session;
         }
 
-        /// <summary>Stage 0 is the session's allocator; stage r a CUDA allocator of its own on the r-th of the placement's
-        /// layer-split devices (TENSORSHARP_LAYER_SPLIT_DEVICES, else 0..N-1), which the session owns and disposes when it is
-        /// retired.</summary>
+        /// <summary>
+        /// The device of a session without a device group: the first of the placement's local whole-layer devices
+        /// (TENSORSHARP_LAYER_SPLIT_DEVICES / <c>--layer-split-devices</c>, validated: distinct, one a stage), so stage 0 runs
+        /// where the placement puts it ("1,0" runs stage 0 on GPU 1), else device 0. Resolved before any device resource is
+        /// made: the session's allocator used to sit on device 0 whatever the list said, and stage 0 reused it, so "1,0" put
+        /// both stages on GPU 0.
+        /// </summary>
+        internal static int PrimaryDevice(BackendSessionRequest request)
+            => request.LayerSplitDegree > 1
+                ? (request.Placement ?? ModelPlacementOptions.Default).DeviceIds(request.LayerSplitDegree, collectives: false)[0]
+                : 0;
+
+        /// <summary>Stage r runs on the r-th of the placement's layer-split devices (TENSORSHARP_LAYER_SPLIT_DEVICES, else
+        /// 0..N-1): the session's own allocator where it is already on that device (stage 0 of the session's placement), else a
+        /// CUDA allocator of its own, which the session owns and disposes when it is retired.</summary>
         public IAllocator CreateStageAllocator(BackendSession session, StageAllocatorRequest stage)
-            => stage.Rank == 0 ? session.Allocator
-                : session.Own(new CudaAllocator(stage.Placement.DeviceIds(stage.Degree, collectives: false)[stage.Rank]));
+        {
+            int device = stage.Placement.DeviceIds(stage.Degree, collectives: false)[stage.Rank];
+            return stage.Rank == 0 && session.Allocator is CudaAllocator { DeviceId: var primary } && primary == device
+                ? session.Allocator
+                : session.Own(new CudaAllocator(device));
+        }
     }
 
     /// <summary>The MLX backend: one MLX allocator, sharing the device's resident weights with the other sessions' (each

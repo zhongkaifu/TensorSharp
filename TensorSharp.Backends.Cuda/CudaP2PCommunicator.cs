@@ -208,7 +208,7 @@ namespace TensorSharp.Cuda
         /// PCIe topologies where the driver reports P2P as available but the
         /// platform silently breaks the DMA.
         /// </summary>
-        private static unsafe bool VerifyP2PRoundTrip(CudaAllocator[] allocators, int src, int dst)
+        internal static unsafe bool VerifyP2PRoundTrip(CudaAllocator[] allocators, int src, int dst)
         {
             const int testBytes = 4096;
             IntPtr srcBuf = IntPtr.Zero;

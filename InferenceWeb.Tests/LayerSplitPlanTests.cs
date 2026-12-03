@@ -214,4 +214,133 @@ public sealed class LayerSplitPlanTests
             (agreed.FirstLayer, agreed.EndLayer, agreed.LocalRank(agreed.FirstLayer + 2)));
         Assert.Throws<NotSupportedException>(() => LayerSplitPlan.Create(3, null, topology, 0, 0, 0, true));
     }
+
+    // ---------------------------------------------------------------- cut rules on every planner
+
+    /// <summary>A Gemma-4-like rule over 12 layers: layers 8..11 attend the K/V of layers 6 and 7, so no stage may start
+    /// inside [6, 12) (a cut at 6 keeps sources and sharers together; one at 7..11 separates a sharer from its source).</summary>
+    private static bool SharedKvCut(int layer) => layer <= 6;
+
+    /// <summary>Every global boundary of a pipeline's plans (each node's first layer and its stages' first layers).</summary>
+    private static SortedSet<int> Boundaries(IEnumerable<LayerSplitPlan> plans)
+    {
+        var cuts = new SortedSet<int>();
+        foreach (LayerSplitPlan plan in plans)
+        {
+            if (plan.FirstLayer > 0) cuts.Add(plan.FirstLayer);
+            for (int layer = plan.FirstLayer + 1; layer < plan.EndLayer; layer++)
+                if (plan.LocalRank(layer) != plan.LocalRank(layer - 1)) cuts.Add(layer);
+        }
+        return cuts;
+    }
+
+    [Fact]
+    public void ACutRuleThatLeavesNoLegalSplitIsRefusedNamingTheLayers()
+    {
+        // Seven layers (0..6) can start a part, so eight parts cannot all start at one: the planner used to read the unreached
+        // cells' zero boundaries back as a "plan" of empty parts.
+        var e = Assert.Throws<ArgumentException>(() => LayerSplitPlan.Partition(Enumerable.Repeat(1L, 12).ToArray(), 8, 1, cutAllowed: SharedKvCut));
+        Assert.Contains("[6, 12)", e.Message);
+        Assert.Contains("at most 7", e.Message);
+        Assert.Throws<ArgumentException>(() => LayerSplitPlan.CreateWeighted(Enumerable.Repeat(1L, 12).ToArray(), 4, 0, 2, 0, 0, false, SharedKvCut));
+        // Seven parts fit.
+        int[] seven = LayerSplitPlan.Partition(Enumerable.Repeat(1L, 12).ToArray(), 7, 1, cutAllowed: SharedKvCut);
+        Assert.Equal(new[] { 0, 1, 2, 3, 4, 5, 6, 12 }, seven);
+    }
+
+    [Fact]
+    public void TheEvenSplitKeepsItsBoundariesWhereTheyAreLegalAndMovesThemOtherwise()
+    {
+        for (int node = 0; node < 2; node++)
+        {
+            var even = new LayerSplitPlan(10, 2, node, 2, true);
+            var kept = LayerSplitPlan.CreateEven(10, 2, node, 2, true, _ => true);
+            Assert.Equal((even.FirstLayer, even.EndLayer, even.StageIndex), (kept.FirstLayer, kept.EndLayer, kept.StageIndex));
+            for (int layer = even.FirstLayer; layer < even.EndLayer; layer++) Assert.Equal(even.LocalRank(layer), kept.LocalRank(layer));
+        }
+        // 12 layers over 2 nodes x 2 stages: the even boundaries 3, 6, 9 put a cut at 9 inside [6, 12).
+        LayerSplitPlan[] plans = Enumerable.Range(0, 2).Select(node => LayerSplitPlan.CreateEven(12, 2, node, 2, false, SharedKvCut)).ToArray();
+        Assert.All(Boundaries(plans), cut => Assert.True(SharedKvCut(cut), $"cut at {cut}"));
+        Assert.Equal(3, Boundaries(plans).Count);
+    }
+
+    [Fact]
+    public void TheTopologyPlannerKeepsTheCutRuleAcrossNodesAndStages()
+    {
+        // Node 0: one 24 GiB stage; node 1: two 24 GiB stages. Without the rule, node 1 takes [4, 12) and splits it at 8, inside
+        // [6, 12); the node boundary must also leave node 1 a legal cut inside its span for its second stage.
+        var topology = new LayerSplitTopology([1, 2], [1, 1], [24, 24]);
+        LayerSplitPlan[] unruled = Enumerable.Range(0, 2).Select(node => LayerSplitPlan.Create(12, null, topology, node, 0, 0, false)).ToArray();
+        Assert.Contains(Boundaries(unruled), cut => !SharedKvCut(cut));
+        LayerSplitPlan[] plans = Enumerable.Range(0, 2).Select(node => LayerSplitPlan.Create(12, null, topology, node, 0, 0, false, SharedKvCut)).ToArray();
+        SortedSet<int> cuts = Boundaries(plans);
+        Assert.Equal(2, cuts.Count);   // three stages
+        Assert.All(cuts, cut => Assert.True(SharedKvCut(cut), $"cut at {cut}"));
+        Assert.Equal((0, plans[1].FirstLayer), (plans[0].FirstLayer, plans[0].EndLayer));
+        Assert.Equal(12, plans[1].EndLayer);
+
+        // A uniform topology with byte weights takes the weighted planner, with the rule.
+        var uniform = new LayerSplitTopology([2, 2], [1, 1], [24, 24]);
+        long[] bytes = Enumerable.Range(0, 12).Select(l => 10L + l % 3).ToArray();
+        LayerSplitPlan[] weighted = Enumerable.Range(0, 2).Select(node => LayerSplitPlan.Create(12, bytes, uniform, node, 5, 5, true, SharedKvCut)).ToArray();
+        Assert.Equal(3, Boundaries(weighted).Count);
+        Assert.All(Boundaries(weighted), cut => Assert.True(SharedKvCut(cut), $"cut at {cut}"));
+        // And without byte weights, the even planner with the rule.
+        LayerSplitPlan[] even = Enumerable.Range(0, 2).Select(node => LayerSplitPlan.Create(12, null, uniform, node, 0, 0, true, SharedKvCut)).ToArray();
+        Assert.All(Boundaries(even), cut => Assert.True(SharedKvCut(cut), $"cut at {cut}"));
+    }
+
+    [Fact]
+    public void EveryPlannerPlacesEveryBoundaryAtALegalCutOrRefuses()
+    {
+        var random = new Random(1202);
+        for (int sample = 0; sample < 400; sample++)
+        {
+            int layers = random.Next(4, 16);
+            // A rule: one or two runs that must stay whole.
+            var forbidden = new bool[layers + 1];
+            for (int run = 0; run < random.Next(1, 3); run++)
+            {
+                int start = random.Next(0, layers - 1), end = Math.Min(layers, start + random.Next(2, 6));
+                for (int l = start + 1; l < end; l++) forbidden[l] = true;
+            }
+            bool Rule(int layer) => !forbidden[layer];
+            int legalStarts = 1 + Enumerable.Range(1, layers - 1).Count(Rule);
+            long[] bytes = Enumerable.Range(0, layers).Select(_ => (long)random.Next(1, 50)).ToArray();
+            int nodes = random.Next(1, 3), local = random.Next(1, 3);
+            int[] stages = Enumerable.Range(0, nodes).Select(_ => random.Next(1, 3)).ToArray();
+            var topology = new LayerSplitTopology(stages, Enumerable.Repeat(1, nodes).ToArray(),
+                Enumerable.Range(0, nodes).Select(_ => (long)random.Next(8, 48)).ToArray());
+            foreach (Func<int, LayerSplitPlan> plan in new Func<int, LayerSplitPlan>[]
+            {
+                node => LayerSplitPlan.CreateWeighted(bytes, local, node, nodes, 3, 3, false, Rule),
+                node => LayerSplitPlan.CreateEven(layers, local, node, nodes, false, Rule),
+                node => LayerSplitPlan.Create(layers, bytes, topology, node, 3, 3, false, Rule),
+            })
+            {
+                LayerSplitPlan[] plans;
+                try
+                {
+                    plans = Enumerable.Range(0, nodes).Select(plan).ToArray();
+                }
+                catch (ArgumentException)
+                {
+                    continue;   // refused: allowed only where too few layers can start a stage (checked below for the uniform case)
+                }
+                catch (NotSupportedException)
+                {
+                    continue;   // fewer layers than stages
+                }
+                SortedSet<int> cuts = Boundaries(plans);
+                Assert.All(cuts, cut => Assert.True(Rule(cut), $"sample {sample}: cut at {cut}"));
+                Assert.True(cuts.Count + 1 <= legalStarts);
+            }
+            // The uniform planners refuse only when the stages outnumber the layers that can start one.
+            if (nodes * local <= legalStarts && nodes * local <= layers)
+            {
+                _ = Enumerable.Range(0, nodes).Select(node => LayerSplitPlan.CreateWeighted(bytes, local, node, nodes, 3, 3, false, Rule)).ToArray();
+                _ = Enumerable.Range(0, nodes).Select(node => LayerSplitPlan.CreateEven(layers, local, node, nodes, false, Rule)).ToArray();
+            }
+        }
+    }
 }

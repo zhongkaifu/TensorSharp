@@ -19,6 +19,14 @@ namespace TensorSharp.Runtime.Scheduling
     /// Producers (the engine worker thread) publish via the internal
     /// PublishToken / CompleteFinished / CompleteWithError methods. Consumers
     /// read via the standard async channel pattern.
+    ///
+    /// <para>
+    /// The handle is the identity of one submission. A request ID can be submitted again once
+    /// its earlier submission has finished, so the engine admits, cancels and finishes a
+    /// handle rather than whatever currently carries its ID: a cancellation that arrives late
+    /// from a finished submission then cannot reach the one that reused the ID, and a handle
+    /// receives exactly one terminal result.
+    /// </para>
     /// </summary>
     public sealed class InferenceRequestHandle
     {
@@ -26,7 +34,13 @@ namespace TensorSharp.Runtime.Scheduling
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         private readonly TaskCompletionSource<InferenceCompletion> _completionTcs =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly CancellationTokenRegistration _ctReg;
+        private readonly CancellationToken _cancellation;
+        // Orders the cancellation registration against the terminal result: the engine registers
+        // after publishing the handle, and the worker may finish the handle before that returns.
+        private readonly object _terminalGate = new();
+        private CancellationTokenRegistration _ctReg;
+        private bool _terminal;
+        private int _terminalCalls;
         private int _publishedTokens;
         private long _prefillElapsedTicks;
         private long _decodeElapsedTicks;
@@ -37,10 +51,64 @@ namespace TensorSharp.Runtime.Scheduling
         public Task<InferenceCompletion> Completion => _completionTcs.Task;
         public DateTime SubmittedAt => Sequence.SubmittedAt;
 
-        internal InferenceRequestHandle(SequenceState seq, InferenceEngine engine, CancellationToken ct)
+        internal InferenceRequestHandle(SequenceState seq, CancellationToken ct = default)
         {
             Sequence = seq;
-            _ctReg = ct.Register(() => engine.Abort(seq.RequestId));
+            _cancellation = ct;
+        }
+
+        /// <summary>Whether the token the request was submitted with has been cancelled. The
+        /// engine worker reads it at admission, so a submission cancelled while its command was
+        /// queued is never scheduled.</summary>
+        internal bool CancellationRequested => _cancellation.IsCancellationRequested;
+
+        /// <summary>Set by the engine worker once the scheduler holds this submission's sequence;
+        /// an abort before that has no scheduler or model state to release. Engine thread only.</summary>
+        internal bool Admitted { get; set; }
+
+        /// <summary>How many times the engine finished this handle (tests): every finished
+        /// handle is finished exactly once, so anything but 1 is a lifecycle bug.</summary>
+        internal int TerminalCalls => Volatile.Read(ref _terminalCalls);
+
+        /// <summary>
+        /// Abort this submission when its token is cancelled. Called by the engine after the
+        /// handle is published and its submission queued, so the abort is queued behind the
+        /// submission and names this handle, not the request ID. A token cancelled before this
+        /// runs invokes the callback here, synchronously; the worker then sees the cancellation
+        /// at admission. A handle that finished in the meantime drops the registration at once.
+        /// </summary>
+        internal void RegisterCancellation(InferenceEngine engine)
+        {
+            if (!_cancellation.CanBeCanceled)
+                return;
+            CancellationTokenRegistration registration = _cancellation.Register(() => engine.Abort(this));
+            lock (_terminalGate)
+            {
+                if (!_terminal)
+                {
+                    _ctReg = registration;
+                    return;
+                }
+            }
+            registration.Dispose();
+        }
+
+        /// <summary>Claims the terminal result: true for the first call only. Drops the cancellation
+        /// registration outside the gate, because disposing it waits for a callback in progress.</summary>
+        private bool BeginTerminal()
+        {
+            Interlocked.Increment(ref _terminalCalls);
+            CancellationTokenRegistration registration;
+            lock (_terminalGate)
+            {
+                if (_terminal)
+                    return false;
+                _terminal = true;
+                registration = _ctReg;
+                _ctReg = default;
+            }
+            registration.Dispose();
+            return true;
         }
 
         internal void PublishToken(int tokenId)
@@ -63,8 +131,9 @@ namespace TensorSharp.Runtime.Scheduling
 
         internal void CompleteFinished()
         {
+            if (!BeginTerminal())
+                return;
             _tokens.Writer.TryComplete();
-            _ctReg.Dispose();
             var completion = new InferenceCompletion
             {
                 Status = Sequence.Status,
@@ -83,15 +152,17 @@ namespace TensorSharp.Runtime.Scheduling
 
         internal void CompleteWithError(Exception ex)
         {
+            if (!BeginTerminal())
+                return;
             _tokens.Writer.TryComplete(ex);
-            _ctReg.Dispose();
             _completionTcs.TrySetException(ex);
         }
 
         internal void CompleteAborted()
         {
+            if (!BeginTerminal())
+                return;
             _tokens.Writer.TryComplete();
-            _ctReg.Dispose();
             var completion = new InferenceCompletion
             {
                 Status = SequenceStatus.FinishedAborted,

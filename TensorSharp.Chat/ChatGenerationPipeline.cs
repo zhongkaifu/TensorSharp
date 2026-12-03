@@ -944,7 +944,7 @@ namespace TensorSharp.Server
                 {
                     wasCancelled = true;
                     finishReason = "cancelled";
-                    engine.Abort(seq.RequestId);
+                    engine.Abort(handle);
                     break;
                 }
 
@@ -1053,7 +1053,7 @@ namespace TensorSharp.Server
 
                 if (stopRequested)
                 {
-                    engine.Abort(seq.RequestId);
+                    engine.Abort(handle);
                     selfStopped = true;
                     break;
                 }
@@ -1345,7 +1345,7 @@ namespace TensorSharp.Server
             finally
             {
                 // A consumer that stopped reading (a client gone) or a cancellation stops the request in the engine.
-                if (!ended) engine.Abort(seq.RequestId);
+                if (!ended) engine.Abort(handle);
             }
             driver.Complete();
             float[] tail = driver.TakeAudio();

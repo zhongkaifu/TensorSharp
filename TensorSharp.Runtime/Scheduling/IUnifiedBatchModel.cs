@@ -76,6 +76,24 @@ namespace TensorSharp.Runtime.Scheduling
             IReadOnlyList<int> suppressed)
             => suppressed is not { Count: > 0 } && TryForwardUnifiedGreedy(requestIds, tokens, starts, nextTokens);
 
+        /// <summary>Whether <see cref="TryForwardUnifiedGreedyRows"/> picks some requests' tokens on the device in a forward that
+        /// reads the other requests' logits back (else it is not offered).</summary>
+        bool SupportsUnifiedGreedyRows => false;
+
+        /// <summary>
+        /// <see cref="TryForwardUnified"/> whose output each request chooses, in one forward: where <paramref name="greedy"/>[s],
+        /// <paramref name="nextTokens"/>[s] is request s's last row's largest logit's id over <paramref name="suppressed"/>
+        /// (their logits -inf, as TokenSampler sets them; null or empty for none), picked where the logits are as
+        /// <see cref="TryForwardUnifiedGreedy(IReadOnlyList{string}, IReadOnlyList{int[]}, int[], int[], IReadOnlyList{int})"/>
+        /// picks it, and <paramref name="lastRowLogits"/>[s] is left null; elsewhere <paramref name="lastRowLogits"/>[s] is the
+        /// last row's logits, the request's own until its next forward, as <see cref="TryForwardUnified"/> gives them. Only those
+        /// rows' logits are read back: seven greedy requests beside one that samples had read back all eight rows (4 MiB a step
+        /// of a 131,072-token vocabulary, where one row is 512 KiB). A model without <see cref="SupportsUnifiedGreedySuppression"/>
+        /// declines any suppressed tokens; otherwise it declines as <see cref="TryForwardUnified"/> does.
+        /// </summary>
+        bool TryForwardUnifiedGreedyRows(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, bool[] greedy,
+            int[] nextTokens, float[][] lastRowLogits, IReadOnlyList<int>? suppressed = null) => false;
+
         /// <summary>Whether <see cref="TryForwardUnifiedRows"/> serves (requests driven by an
         /// <see cref="ISequenceStepDriver"/> need it).</summary>
         bool SupportsUnifiedRowIO => false;

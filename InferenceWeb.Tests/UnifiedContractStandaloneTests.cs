@@ -385,6 +385,8 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     internal string? FailFor;
     internal bool LoseNextMaterializedState;
     internal Action<IReadOnlyList<string>>? BeforeForward;
+    /// <summary>Runs on the engine thread after a request's state was released (a finished request's last step).</summary>
+    internal Action<string>? AfterRelease;
 
     // ------------------------------------------------------------------ IModelArchitecture (no primary cache)
 
@@ -431,6 +433,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     {
         Released.Add(requestId);
         _slots.Remove(requestId);
+        AfterRelease?.Invoke(requestId);
     }
 
     public bool TryForwardUnified(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, float[][] lastRowLogits,
@@ -443,6 +446,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
             throw new InvalidOperationException($"the fixture fails every forward of {FailFor}");
         UnifiedForwards++;
         MaxRequestsInOneForward = Math.Max(MaxRequestsInOneForward, requestIds.Count);
+        if (tokens.Any(t => t.Length > 1) && tokens.Any(t => t.Length == 1)) ChunkBesideDecodeForwards++;
         for (int s = 0; s < requestIds.Count; s++)
         {
             OracleCache slot = _slots[requestIds[s]];
@@ -450,6 +454,71 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
             slot.Flush();
             lastRowLogits[s] = OracleHash.Logits(slot.State, Config.VocabSize);
             if (features != null) features[s] = null!;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------ device greedy picks (off unless GreedyIds)
+
+    /// <summary>Offers the device's greedy picks (all-greedy steps and greedy-rows steps), made here as the host's argmax over
+    /// the suppressed tokens' -inf, so a step's tokens are those its requests draw from the logits.</summary>
+    internal bool GreedyIds;
+
+    /// <summary>Each greedy forward: "all" for an all-greedy step, else the requests that took an id (in step order), then
+    /// "|" and the suppressed tokens.</summary>
+    internal List<string> GreedyForwards { get; } = new();
+
+    /// <summary>Greedy forwards that carried a prompt chunk (more than one token of a request).</summary>
+    internal int GreedyForwardsWithChunks;
+
+    /// <summary>Forwards of a prompt chunk beside decode tokens.</summary>
+    internal int ChunkBesideDecodeForwards;
+
+    public bool SupportsUnifiedGreedyIds => GreedyIds;
+    public bool SupportsUnifiedGreedySuppression => GreedyIds;
+    public bool SupportsUnifiedGreedyRows => GreedyIds;
+
+    public bool TryForwardUnifiedGreedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, int[] nextTokens)
+        => TryForwardUnifiedGreedy(requestIds, tokens, starts, nextTokens, Array.Empty<int>());
+
+    public bool TryForwardUnifiedGreedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, int[] nextTokens,
+        IReadOnlyList<int> suppressed)
+    {
+        var greedy = new bool[requestIds.Count];
+        Array.Fill(greedy, true);
+        if (!Greedy(requestIds, tokens, starts, greedy, nextTokens, new float[requestIds.Count][], suppressed)) return false;
+        GreedyForwards.Add("all|" + string.Join(",", suppressed));
+        return true;
+    }
+
+    public bool TryForwardUnifiedGreedyRows(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, bool[] greedy,
+        int[] nextTokens, float[][] lastRowLogits, IReadOnlyList<int>? suppressed = null)
+    {
+        if (!Greedy(requestIds, tokens, starts, greedy, nextTokens, lastRowLogits, suppressed ?? Array.Empty<int>())) return false;
+        GreedyForwards.Add(string.Join(",", requestIds.Where((_, s) => greedy[s])) + "|" + string.Join(",", suppressed ?? Array.Empty<int>()));
+        return true;
+    }
+
+    private bool Greedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, bool[] greedy, int[] nextTokens,
+        float[][] lastRowLogits, IReadOnlyList<int> suppressed)
+    {
+        if (!GreedyIds) return false;
+        if (tokens.Any(t => t.Length != 1)) GreedyForwardsWithChunks++;
+        var logits = new float[requestIds.Count][];
+        if (!TryForwardUnified(requestIds, tokens, starts, logits)) return false;
+        for (int s = 0; s < requestIds.Count; s++)
+        {
+            if (!greedy[s])
+            {
+                lastRowLogits[s] = logits[s];
+                continue;
+            }
+            float[] row = logits[s];
+            foreach (int id in suppressed) row[id] = float.NegativeInfinity;
+            int best = 0;
+            for (int v = 1; v < row.Length; v++)
+                if (row[v] > row[best]) best = v;
+            nextTokens[s] = best;
         }
         return true;
     }
