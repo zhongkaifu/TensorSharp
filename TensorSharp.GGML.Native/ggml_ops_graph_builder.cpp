@@ -33,13 +33,14 @@
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_dit_segments.h"
+#include "tsg_metal_graph_ops.h"
 #endif
 #include "ggml_h3_attention.h"
 #include "ggml_h3_upload.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
-#if defined(TSG_GGML_USE_CUDA)
 #include "ggml_ops_dsv4_fused.h"
+#if defined(TSG_GGML_USE_CUDA)
 #include "tsg_inkling_fused.h"
 #endif
 #include <deque>
@@ -339,6 +340,12 @@ namespace
         // CONV_2D nodes the platform's convolution library executes (MPSGraph on Metal, cuDNN on CUDA) between ggml views of
         // the rest of the graph (tsg::graph_compute_fast_conv): GraphOp.Conv2d where tsg::fast_conv_enabled.
         int fast_convs = 0;
+        // TensorSharp's own graph ops (GraphOp.QuantRound, GraphOp.PoolMax1d) as GGML_OP_CUSTOM nodes and their descriptors
+        // (the nodes' userdata: their addresses must not move). The CPU backend runs them itself, ggml_cuda on the fused-op
+        // backend, ggml_metal on TensorSharp's Metal kernels between the graph's stretches and ggml_vulkan on the host
+        // (owned_node, run_owned_offload).
+        std::deque<tsg_dsv4_fused_desc> owned_descs;
+        int owned_nodes = 0;
 #if defined(TSG_GGML_USE_CUDA)
         // Inkling 2's fused nodes (try_serve_inkling) and their descriptors (the nodes' userdata, so their addresses must
         // not move): a graph holding any runs on the TensorSharp fused-op backend that wraps ggml-cuda.
@@ -787,6 +794,306 @@ namespace
         ggml_tensor* weights = ggml_reshape_4d(ctx, ggml_is_contiguous(w) ? w : ggml_cont(ctx, w), H, 1, T, S);
         ggml_tensor* summed = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, scores, weights), KV, T, 1, S);        // [KV, T, 1, S]
         return ggml_add(ctx, summed, ggml_cast(ctx, mask, GGML_TYPE_F32));
+    }
+
+    // ---- DeepSeek V4/V4.1's ops (GraphOp.HcComb, HcPre, HcPost, QuantRound, PoolMax1d) ----
+
+    // Once a process per message: a lowering that leaves ggml's kernel (or the device) for a slower form says so.
+    void warn_once(std::atomic<bool>& said, const std::string& message)
+    {
+        if (!said.exchange(true)) std::fprintf(stderr, "[graph builder] %s\n", message.c_str());
+    }
+
+    void require_f32(const ggml_tensor* t, const char* op, const char* what)
+    {
+        if (t == nullptr || t->type != GGML_TYPE_F32)
+            throw std::runtime_error(std::string("graph builder: ") + op + "'s " + what + " must be F32");
+    }
+
+    std::string shape_of(const ggml_tensor* t)
+    {
+        return "[" + std::to_string(t->ne[0]) + ", " + std::to_string(t->ne[1]) + ", " + std::to_string(t->ne[2]) + ", "
+            + std::to_string(t->ne[3]) + "]";
+    }
+
+    // The streams a mixes width (2 + hc) hc describes, or 0.
+    std::int64_t hc_streams(std::int64_t width)
+    {
+        for (std::int64_t i = 1; i * i + 2 * i <= width; i++)
+            if ((2 + i) * i == width) return i;
+        return 0;
+    }
+
+    // ggml_dsv4_hc_comb's arithmetic as plain ggml ops (any hc; ggml's op asserts hc == 4): the comb logits, softmax over
+    // dst plus eps, then every dst row over src and, iterations 1 .. iters - 1, every src column over dst and the rows again.
+    ggml_tensor* hc_comb_explicit(ggml_context* ctx, ggml_tensor* mixes, ggml_tensor* scale, ggml_tensor* base, std::int64_t hc,
+                                  float eps, int iters)
+    {
+        const std::int64_t n = mixes->ne[1], cells = hc * hc;
+        ggml_tensor* logits = ggml_view_2d(ctx, mixes, cells, n, mixes->nb[1], static_cast<std::size_t>(2 * hc) * mixes->nb[0]);
+        logits = ggml_mul(ctx, logits, ggml_view_1d(ctx, scale, 1, 2 * scale->nb[0]));
+        logits = ggml_add(ctx, logits, ggml_view_1d(ctx, base, cells, static_cast<std::size_t>(2 * hc) * base->nb[0]));
+        ggml_tensor* c = ggml_soft_max(ctx, ggml_reshape_3d(ctx, ggml_cont(ctx, logits), hc, hc, n));   // [dst, src, n]
+        c = ggml_scale_bias(ctx, c, 1.0f, eps);
+        auto rows = [&](ggml_tensor* x) {   // every dst row over its src entries
+            ggml_tensor* t = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));                       // [src, dst, n]
+            t = ggml_div(ctx, t, ggml_scale_bias(ctx, ggml_sum_rows(ctx, t), 1.0f, eps));
+            return ggml_cont(ctx, ggml_permute(ctx, t, 1, 0, 2, 3));                                 // [dst, src, n]
+        };
+        c = rows(c);
+        for (int i = 1; i < iters; i++)
+        {
+            c = ggml_div(ctx, c, ggml_scale_bias(ctx, ggml_sum_rows(ctx, c), 1.0f, eps));            // every src column
+            c = rows(c);
+        }
+        return c;
+    }
+
+    ggml_tensor* build_hc_comb(TsgGraph* g, ggml_tensor* mixes, ggml_tensor* scale, ggml_tensor* base, int iters, float eps)
+    {
+        ggml_context* ctx = g->ctx;
+        require_f32(mixes, "HcComb", "mixes"); require_f32(scale, "HcComb", "scale"); require_f32(base, "HcComb", "base");
+        const std::int64_t width = mixes->ne[0], hc = hc_streams(width);
+        if (hc == 0) throw std::runtime_error("graph builder: HcComb's mixes width " + std::to_string(width) + " is no (2 + hc) hc");
+        if (iters < 1) throw std::runtime_error("graph builder: HcComb takes one Sinkhorn iteration at least");
+        if (ggml_nelements(scale) < 3 || ggml_nelements(base) != width)
+            throw std::runtime_error("graph builder: HcComb's scale " + shape_of(scale) + " (3 values at least) or base " + shape_of(base)
+                                     + " (the mixes width) does not fit");
+        const std::int64_t n = ggml_nelements(mixes) / width;
+        if (!ggml_is_contiguous(mixes)) mixes = ggml_cont(ctx, mixes);
+        mixes = ggml_reshape_2d(ctx, mixes, width, n);
+        if (!ggml_is_contiguous(scale)) scale = ggml_cont(ctx, scale);
+        scale = ggml_reshape_1d(ctx, scale, ggml_nelements(scale));
+        if (!ggml_is_contiguous(base)) base = ggml_cont(ctx, base);
+        base = ggml_reshape_1d(ctx, base, width);
+        if (hc == 4)
+        {
+            ggml_tensor* comb = ggml_dsv4_hc_comb(ctx, mixes, scale, base, eps, iters);
+            ggml_backend_t backend = graph_backend(g);
+            if (backend == nullptr || ggml_backend_supports_op(backend, comb)) return comb;
+        }
+        static std::atomic<bool> said{false};
+        warn_once(said, "HcComb with hc = " + std::to_string(hc) + " runs as ggml ops (softmax, sums and divisions over "
+                  + std::to_string(iters) + " Sinkhorn iterations): ggml_dsv4_hc_comb takes hc = 4 on a backend with its kernel only");
+        return hc_comb_explicit(ctx, mixes, scale, base, hc, eps, iters);
+    }
+
+    // ggml_dsv4_hc_pre, or (a backend without the kernel for these operands) the batched product over the stream axis the
+    // legacy DeepSeek graph built: x^T [hc, n_embd, n] times weights [hc, 1, n].
+    ggml_tensor* build_hc_pre(TsgGraph* g, ggml_tensor* x, ggml_tensor* w)
+    {
+        ggml_context* ctx = g->ctx;
+        require_f32(x, "HcPre", "x"); require_f32(w, "HcPre", "weights");
+        const std::int64_t e = x->ne[0], hc = x->ne[1], n = x->ne[2];
+        if (x->ne[3] != 1 || ggml_nelements(w) != hc * n || w->ne[0] != hc)
+            throw std::runtime_error("graph builder: HcPre's x " + shape_of(x) + " and weights " + shape_of(w) + " do not fit");
+        if (w->ne[1] != n || w->ne[2] != 1 || w->ne[3] != 1)
+            w = ggml_reshape_2d(ctx, ggml_is_contiguous(w) ? w : ggml_cont(ctx, w), hc, n);
+        ggml_tensor* pre = ggml_dsv4_hc_pre(ctx, x, w);
+        ggml_backend_t backend = graph_backend(g);
+        if (backend == nullptr || ggml_backend_supports_op(backend, pre)) return pre;
+        static std::atomic<bool> said{false};
+        warn_once(said, "HcPre with hc = " + std::to_string(hc) + " runs as a batched product over the streams (a transposed copy "
+                  "of x): this backend has no ggml_dsv4_hc_pre kernel for the operands");
+        ggml_tensor* xt = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));                     // [hc, n_embd, n]
+        ggml_tensor* out = ggml_mul_mat(ctx, xt, ggml_reshape_3d(ctx, ggml_is_contiguous(w) ? w : ggml_cont(ctx, w), hc, 1, n));
+        return ggml_reshape_2d(ctx, out, e, n);
+    }
+
+    // ggml_dsv4_hc_post, or the legacy graph's product form: the rank-one x post term plus residual^T times comb^T.
+    ggml_tensor* build_hc_post(TsgGraph* g, ggml_tensor* x, ggml_tensor* residual, ggml_tensor* post, ggml_tensor* comb)
+    {
+        ggml_context* ctx = g->ctx;
+        require_f32(x, "HcPost", "x"); require_f32(residual, "HcPost", "residual"); require_f32(post, "HcPost", "post");
+        if (comb != nullptr) require_f32(comb, "HcPost", "comb");
+        const std::int64_t e = residual->ne[0], hc = residual->ne[1], n = residual->ne[2];
+        if (residual->ne[3] != 1 || ggml_nelements(x) != e * n || x->ne[0] != e || ggml_nelements(post) != hc * n
+            || post->ne[0] != hc || (comb != nullptr && (ggml_nelements(comb) != hc * hc * n || comb->ne[0] != hc || comb->ne[1] != hc)))
+            throw std::runtime_error("graph builder: HcPost's x " + shape_of(x) + ", residual " + shape_of(residual) + ", post "
+                                     + shape_of(post) + (comb != nullptr ? ", comb " + shape_of(comb) : std::string()) + " do not fit");
+        // Operands of the op's extents as they are (ggml reads their strides), others reshaped from a contiguous copy.
+        auto as = [&](ggml_tensor* t, std::int64_t a, std::int64_t b, std::int64_t c) {
+            if (t->ne[0] == a && t->ne[1] == b && t->ne[2] == c && t->ne[3] == 1) return t;
+            return ggml_reshape_3d(ctx, ggml_is_contiguous(t) ? t : ggml_cont(ctx, t), a, b, c);
+        };
+        x = as(x, e, n, 1);
+        post = as(post, hc, n, 1);
+        if (comb != nullptr) comb = as(comb, hc, hc, n);
+        ggml_tensor* out = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
+        ggml_backend_t backend = graph_backend(g);
+        if (backend == nullptr || ggml_backend_supports_op(backend, out)) return out;
+        static std::atomic<bool> said{false};
+        warn_once(said, "HcPost with hc = " + std::to_string(hc) + " runs as ggml ops (a repeat of x, a transposed copy of comb "
+                  "and a product a token): this backend has no ggml_dsv4_hc_post kernel for the operands");
+        // x post as a repeat and a broadcast multiply, and the streams' mix as one matrix-vector product a (token, dst):
+        // residual^T [src, e, t] against comb's src column [src, 1, dst + hc t] (ggml-vulkan's matrix-matrix product of two F32
+        // operands rounds them to F16: 6e-4 of the result).
+        ggml_tensor* x3 = ggml_reshape_3d(ctx, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), e, 1, n);
+        ggml_tensor* p3 = ggml_reshape_3d(ctx, ggml_is_contiguous(post) ? post : ggml_cont(ctx, post), 1, hc, n);
+        ggml_tensor* outer = ggml_mul(ctx, ggml_repeat(ctx, x3, residual), p3);                  // [e, hc, n]
+        if (comb == nullptr) return ggml_add(ctx, outer, residual);
+        ggml_tensor* rt = ggml_cont(ctx, ggml_permute(ctx, residual, 1, 0, 2, 3));              // [hc (src), e, n]
+        ggml_tensor* ct = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, comb, 1, 0, 2, 3)), hc, 1, hc * n);   // [src, 1, dst + hc t]
+        ggml_tensor* mixed = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, rt, ct), e, hc, n);         // [e, 1, dst + hc t] -> [e, hc, n]
+        return ggml_add(ctx, outer, mixed);
+    }
+
+#if defined(TSG_GGML_USE_CUDA)
+    ggml_backend_t inkling_backend();
+#endif
+
+    // A TensorSharp-owned graph op (TSG_GRAPH_QUANT_ROUND, TSG_GRAPH_POOL_MAX_1D) as a GGML_OP_CUSTOM node whose userdata is its
+    // descriptor: the CPU backend runs tsg_dsv4_fused_cpu itself (every thread), ggml_cuda the fused-op backend's kernels,
+    // ggml_metal TensorSharp's Metal kernels (tsg_metal_graph_ops.h) and ggml_vulkan the same CPU code on the host
+    // (run_owned_offload). Refused where none of those is available.
+    ggml_tensor* owned_node(TsgGraph* g, int kind, std::int64_t ne0, std::int64_t ne1, std::int64_t ne2, std::int64_t ne3,
+                            std::initializer_list<ggml_tensor*> args, int i0, const char* what)
+    {
+        switch (g_backend_type)
+        {
+        case BACKEND_TYPE_CPU:
+            break;
+#if defined(TSG_GGML_USE_CUDA)
+        case BACKEND_TYPE_CUDA:
+            if (inkling_backend() == nullptr)
+                throw std::runtime_error(std::string("graph builder: ") + what + " on ggml_cuda needs TensorSharp's fused-op backend, "
+                                         "which this device could not make (no memory for its cuBLAS handle)");
+            break;
+#endif
+#if defined(TSG_GGML_USE_METAL)
+        case BACKEND_TYPE_METAL:
+            if (!tsg::metal_graph_ops_available(graph_backend(g)))
+                throw std::runtime_error(std::string("graph builder: ") + what + "'s Metal kernels do not compile on this device");
+            break;
+#endif
+        case BACKEND_TYPE_VULKAN:
+        {
+            static std::atomic<bool> said{false};
+            warn_once(said, std::string(what) + " (and TensorSharp's other own graph ops) on ggml_vulkan run on the host: TensorSharp has no "
+                      "Vulkan kernels, so each such node waits for the device, reads its operands back and uploads its result");
+            break;
+        }
+        default:
+            throw std::runtime_error(std::string("graph builder: ") + what + " has no kernel on this backend");
+        }
+        g->owned_descs.emplace_back();
+        tsg_dsv4_fused_desc& d = g->owned_descs.back();
+        d.kind = kind;
+        d.i0 = i0;
+        ggml_tensor* a[GGML_MAX_SRC];
+        int n = 0;
+        for (ggml_tensor* t : args)
+            if (t != nullptr) a[n++] = t;   // optional operands come last
+        ggml_tensor* out = ggml_custom_4d(g->ctx, GGML_TYPE_F32, ne0, ne1, ne2, ne3, a, n, tsg_dsv4_fused_cpu, GGML_N_TASKS_MAX, &d);
+        g->owned_nodes++;
+        return out;
+    }
+
+    bool is_owned_node(const ggml_tensor* t)
+    {
+        if (t == nullptr || t->op != GGML_OP_CUSTOM) return false;
+        const auto* p = reinterpret_cast<const ggml_custom_op_params*>(t->op_params);
+        const auto* d = static_cast<const tsg_dsv4_fused_desc*>(p->userdata);
+        return p->fun == tsg_dsv4_fused_cpu && d != nullptr && d->magic == TSG_DSV4_FUSED_MAGIC
+            && (d->kind == TSG_GRAPH_QUANT_ROUND || d->kind == TSG_GRAPH_POOL_MAX_1D);
+    }
+
+    ggml_tensor* build_quant_round(TsgGraph* g, ggml_tensor* x, int mode)
+    {
+        require_f32(x, "QuantRound", "x");
+        if (mode < 0 || mode > 2) throw std::runtime_error("graph builder: QuantRound's mode is 0 (FP8), 1 (MXFP4) or 2 (NVFP4)");
+        const std::int64_t block = mode == 2 ? 16 : 32;
+        if (x->ne[0] % block != 0)
+            throw std::runtime_error("graph builder: QuantRound mode " + std::to_string(mode) + " rounds rows of whole " + std::to_string(block)
+                                     + "-value blocks; x is " + shape_of(x));
+        if (!ggml_is_contiguous(x)) x = ggml_cont(g->ctx, x);
+        return owned_node(g, TSG_GRAPH_QUANT_ROUND, x->ne[0], x->ne[1], x->ne[2], x->ne[3], { x }, mode, "QuantRound");
+    }
+
+    ggml_tensor* build_pool_max_1d(TsgGraph* g, ggml_tensor* x, ggml_tensor* pins, std::int64_t block)
+    {
+        require_f32(x, "PoolMax1d", "x");
+        if (block < 1 || block > INT32_MAX) throw std::runtime_error("graph builder: PoolMax1d's block is 1 column at least");
+        if (!ggml_is_contiguous(x)) x = ggml_cont(g->ctx, x);
+        const std::int64_t rows = ggml_nrows(x);
+        if (pins != nullptr)
+        {
+            if (pins->type != GGML_TYPE_I32 || ggml_nelements(pins) < rows)
+                throw std::runtime_error("graph builder: PoolMax1d's pins must be I32, one a row (" + std::to_string(rows) + "); they are "
+                                         + shape_of(pins));
+            if (!ggml_is_contiguous(pins)) pins = ggml_cont(g->ctx, pins);
+        }
+        return owned_node(g, TSG_GRAPH_POOL_MAX_1D, (x->ne[0] + block - 1) / block, x->ne[1], x->ne[2], x->ne[3], { x, pins },
+                          static_cast<int>(block), "PoolMax1d");
+    }
+
+    // An owned node on the host (ggml_vulkan): its operands read back after everything before it finished, the CPU code over
+    // host copies, the result uploaded.
+    bool owned_node_host_run(ggml_tensor* node, void*)
+    {
+        try
+        {
+            const auto* p = reinterpret_cast<const ggml_custom_op_params*>(node->op_params);
+            ggml_init_params params{ 0, nullptr, false };
+            params.mem_size = ggml_nbytes(node) + 8 * ggml_tensor_overhead() + 256;
+            for (int i = 0; i < GGML_MAX_SRC && node->src[i] != nullptr; i++) params.mem_size += ggml_nbytes(node->src[i]) + 64;
+            ggml_context* host = ggml_init(params);
+            if (host == nullptr) throw std::runtime_error("no host memory for the node's copies");
+            struct Free { ggml_context* c; ~Free() { ggml_free(c); } } free_host{ host };
+            ggml_tensor* dst = ggml_new_tensor(host, node->type, GGML_MAX_DIMS, node->ne);
+            for (int i = 0; i < GGML_MAX_SRC && node->src[i] != nullptr; i++)
+            {
+                const ggml_tensor* src = node->src[i];
+                if (!ggml_is_contiguous(src)) throw std::runtime_error("an operand is not contiguous");
+                ggml_tensor* copy = ggml_new_tensor(host, src->type, GGML_MAX_DIMS, src->ne);
+                ggml_backend_tensor_get(src, copy->data, 0, ggml_nbytes(src));
+                dst->src[i] = copy;
+            }
+            tsg_dsv4_fused_cpu(dst, 0, 1, p->userdata);
+            ggml_backend_tensor_set(node, dst->data, 0, ggml_nbytes(node));
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            set_last_error(std::string("graph builder: an owned node on the host failed: ") + e.what());
+            return false;
+        }
+    }
+
+#if defined(TSG_GGML_USE_METAL)
+    bool owned_node_metal_run(ggml_tensor* node, void* backend)
+    {
+        return tsg::metal_graph_ops_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
+    }
+#endif
+
+    bool owned_node_wanted(const ggml_tensor* node, void*) { return is_owned_node(node); }
+
+    // A graph holding owned nodes on ggml_metal or ggml_vulkan: ggml runs the stretches between them; ggml_metal queues each
+    // node's kernel behind the stretch before it (no wait), ggml_vulkan waits and runs the node on the host.
+    ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag)
+    {
+        tsg::NodeOffload offload;
+        offload.wants = owned_node_wanted;
+#if defined(TSG_GGML_USE_METAL)
+        if (g_backend_type == BACKEND_TYPE_METAL)
+        {
+            offload.run = owned_node_metal_run;
+            offload.ctx = backend;
+            offload.queued = true;
+            ggml_status status = tsg::graph_compute_offload(backend, graph, tag, offload);
+            // The last node's kernel may still run behind ggml's own work: wait for it before the outputs are read.
+            if (!tsg::metal_graph_ops_finish() && status == GGML_STATUS_SUCCESS)
+            {
+                set_last_error("graph builder: a QuantRound or PoolMax1d kernel failed on the device.");
+                status = GGML_STATUS_FAILED;
+            }
+            return status;
+        }
+#endif
+        offload.run = owned_node_host_run;
+        offload.queued = false;
+        return tsg::graph_compute_offload(backend, graph, tag, offload);
     }
 
     // A wide program's power-of-two guard around a product its run takes on cuBLAS BF16 (scale x by 1/s, product, scale
@@ -1249,6 +1556,16 @@ namespace
         case OP_LOG: need(1); return ggml_log(ctx, src(0));
         case OP_CUMSUM: need(1); return ggml_cumsum(ctx, src(0));
         case OP_SWIGLU_OAI: need(2); return ggml_swiglu_oai(ctx, src(0), src(1), fpar(0, 1.702f), fpar(1, 7.0f));
+        case OP_HC_COMB:
+            need(3);
+            return build_hc_comb(g, src(0), src(1), src(2), static_cast<int>(ipar(slots::hc_comb::IP_ITERS, 0)),
+                                 fpar(slots::hc_comb::FP_EPS, 0.0f));
+        case OP_HC_PRE: need(2); return build_hc_pre(g, src(0), src(1));
+        case OP_HC_POST: need(3); return build_hc_post(g, src(0), src(1), src(2), src(slots::hc_post::SRC_COMB));
+        case OP_QUANT_ROUND: need(1); return build_quant_round(g, src(0), static_cast<int>(ipar(slots::quant_round::IP_MODE, 0)));
+        case OP_POOL_MAX_1D:
+            need(1);
+            return build_pool_max_1d(g, src(0), src(slots::pool_max_1d::SRC_PINS), ipar(slots::pool_max_1d::IP_BLOCK, 0));
         case OP_SSM_SCAN:
         {
             // ggml_ssm_scan reads x, B and C with contiguous rows and s, dt and A whole: an operand laid out otherwise is
@@ -3399,6 +3716,15 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             set_last_error("graph builder: a graph with host-expert pauses runs no DiT offload nodes.");
             return 0;
         }
+        // TensorSharp's own graph ops off the CPU backend run between the graph's stretches (or on the fused-op backend):
+        // the host-expert pauses, the DiT offload and the platform convolutions split the graph their own way.
+        if (g->owned_nodes > 0 && g_backend_type != BACKEND_TYPE_CPU
+            && (!g->host_moe.empty() || g->dit_regions > 0 || g->fast_convs > 0))
+        {
+            set_last_error("graph builder: QuantRound and PoolMax1d nodes do not run yet in a graph with host-expert pauses, DiT "
+                           "offload nodes or platform convolutions off the CPU backend.");
+            return 0;
+        }
         if (!g->host_moe.empty())
         {
             // Accelerator segments and host-expert pauses in turn (the outputs are read below).
@@ -3425,8 +3751,8 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
 #if defined(TSG_GGML_USE_CUDA)
         // TS_INKLING_CAPTURE_ALL=1 (experiment): every replayable graph of an Inkling model's step (its drafter's too) as one
         // CUDA graph through the same path. The switch is read first: a graph without fused nodes makes no fused-op backend.
-        else if (g->inkling_nodes > 0 || (inkling_capture_all() && g->replayable && g_backend_type == BACKEND_TYPE_CUDA
-                 && inkling_backend() != nullptr))
+        else if (g->inkling_nodes > 0 || (g->owned_nodes > 0 && g_backend_type == BACKEND_TYPE_CUDA)
+                 || (inkling_capture_all() && g->replayable && g_backend_type == BACKEND_TYPE_CUDA && inkling_backend() != nullptr))
         {
             // Inkling 2's fused nodes: the fused-op backend runs the graph's ordinary nodes on ggml-cuda as graph views and
             // launches the fused ones between them, all on one stream.
@@ -3459,6 +3785,13 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             // (and profiled under TS_GGML_NODE_PROFILE). The graph is on the process's backend (build_op checked).
             const std::uint64_t errors_before = g_ggml_error_count.load(std::memory_order_acquire);
             status = tsg::graph_compute_fast_conv(g->graph, "graph builder conv", /*queued*/ true);
+            if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
+                g_backend_compute_failed.store(true, std::memory_order_release);
+        }
+        else if (g->owned_nodes > 0 && (g_backend_type == BACKEND_TYPE_METAL || g_backend_type == BACKEND_TYPE_VULKAN))
+        {
+            const std::uint64_t errors_before = g_ggml_error_count.load(std::memory_order_acquire);
+            status = run_owned_offload(graph_backend(g), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill");
             if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
@@ -3568,6 +3901,20 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
             upload_run_inputs(g, inputs[r], input_data[r], input_bytes[r], ninputs[r]);
             tsg::TpRankPlan& plan = plans[static_cast<std::size_t>(r)];
             plan.backend = graph_backend(g);
+            if (g->owned_nodes > 0 && g_backend_type != BACKEND_TYPE_CPU)
+            {
+#if defined(TSG_GGML_USE_CUDA)
+                // The rank's segments on its fused-op backend (it launches the owned nodes and forwards the rest to ggml-cuda
+                // on the same stream, which the collectives synchronize).
+                if (g_backend_type == BACKEND_TYPE_CUDA && inkling_backend() != nullptr) plan.backend = inkling_backend();
+                else
+#endif
+                {
+                    set_last_error("graph builder: QuantRound and PoolMax1d nodes run in a ranked (tensor-parallel) graph on ggml_cuda "
+                                   "only.");
+                    return 0;
+                }
+            }
             plan.device = g->rank;
             plan.allreduce_f32 = exact_f32 != 0;
             plan.graph = g->graph;

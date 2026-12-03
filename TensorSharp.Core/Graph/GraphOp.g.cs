@@ -235,6 +235,37 @@ namespace TensorSharp.Graph
         /// g = min(gate, limit) and u = clamp(up, -limit, limit), the result is g * sigmoid(alpha * g) * (u + 1).
         /// Schema: operands gate, up; fp [alpha], [limit] (bracketed slots may be left out).</summary>
         SwigluOai = 75,
+        /// <summary>A hyper-connection's Sinkhorn-normalized stream mixing (DeepSeek V4's mHC, ggml_dsv4_hc_comb): srcs
+        /// mixes [(2 + hc) hc, n] (F32; hc from the width, 4 on the released models), scale [3 or more] and base [(2 +
+        /// hc) hc]. Ip: the Sinkhorn iterations (1 or more); fp: eps. With l[dst, src, t] = mixes[2 hc + dst + hc src,
+        /// t] * scale[2] + base[2 hc + dst + hc src], each (src, t) column is softmax over dst plus eps; then every dst
+        /// row is divided by eps + its sum over src, and iterations 1 .. Iters - 1 each divide every src column by eps
+        /// + its sum over dst, then every dst row again. Result F32 [hc (dst), hc (src), n]. Schema: operands mixes,
+        /// scale, base; ip iters; fp eps.</summary>
+        HcComb = 76,
+        /// <summary>A hyper-connection's stream collapse (ggml_dsv4_hc_pre): x [n_embd, hc, n] and weights [hc, n]
+        /// (F32) -> [n_embd, n], result[i, t] = sum over h of x[i, h, t] * weights[h, t]. Schema: operands x,
+        /// weights.</summary>
+        HcPre = 77,
+        /// <summary>A hyper-connection's stream update (ggml_dsv4_hc_post): x [n_embd, n], residual [n_embd, hc, n],
+        /// post [hc, n] and comb [hc (dst), hc (src), n] (F32) -> [n_embd, hc, n], result[i, dst, t] = x[i, t] *
+        /// post[dst, t] + sum over src of residual[i, src, t] * comb[dst, src, t]; without comb the identity
+        /// (residual[i, dst, t]). Schema: operands x, residual, post, [comb] (bracketed slots may be left
+        /// out).</summary>
+        HcPost = 78,
+        /// <summary>DeepSeek V4.1's trained cache rounding (TensorSharp.GGML.Native/dsv41_quant.h): x F32 with ne0 a
+        /// whole number of blocks, the blocks along ne0. Each value is rounded to BF16, each block takes a scale from
+        /// its largest BF16 magnitude, the value is divided by the scale, coded and decoded, multiplied back and
+        /// rounded to BF16 again. Ip[0] the mode: 0 FP8 E4M3 values with an E8M0 (power of two) scale, blocks of 32; 1
+        /// MXFP4 (E2M1 values, E8M0 scale), blocks of 32; 2 NVFP4 (E2M1 values, an E4M3 scale), blocks of 16. Result
+        /// F32, x's shape; every executor answers bit for bit. Schema: operands x; ip mode.</summary>
+        QuantRound = 79,
+        /// <summary>Each row's maximum over blocks of Block columns (DeepSeek V4.1's candidate filter): x F32 [ne0,
+        /// ne1, ne2, ne3] -> [ceil(ne0 / Block), ne1, ne2, ne3], the last block of a row holding what remains, a block
+        /// of -inf values -inf (not ggml_pool_1d's -FLT_MAX). pins (I32, one a row): a row's block holding column
+        /// pins[row] is +inf; a negative pin, or one past the row, pins nothing. Schema: operands x, [pins]; ip block
+        /// (bracketed slots may be left out).</summary>
+        PoolMax1d = 80,
     }
 
     /// <summary>An op's structure as the schema defines it: how many operands, integer and float parameters every
@@ -251,9 +282,9 @@ namespace TensorSharp.Graph
         /// <summary>The ABI hash of the schema's structure (codes, names, slots, bounds, defaults): the native bridge
         /// reports its own (TSGgml_GraphSchemaHash), and a mismatch is refused when the GGML backend
         /// initializes.</summary>
-        public const string Hash = "9278d4c438979dc1";
+        public const string Hash = "87cf142e29601afb";
 
-        private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[76];
+        private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[81];
 
         static GraphOpSchema()
         {
@@ -322,6 +353,11 @@ namespace TensorSharp.Graph
             s_signatures[73] = new GraphOpSignature(GraphOp.CumSum, 1, 1, 0, 0, 0, 0);
             s_signatures[74] = new GraphOpSignature(GraphOp.SsmScan, 7, 7, 0, 1, 0, 0);
             s_signatures[75] = new GraphOpSignature(GraphOp.SwigluOai, 2, 2, 0, 0, 0, 2);
+            s_signatures[76] = new GraphOpSignature(GraphOp.HcComb, 3, 3, 1, 1, 1, 1);
+            s_signatures[77] = new GraphOpSignature(GraphOp.HcPre, 2, 2, 0, 0, 0, 0);
+            s_signatures[78] = new GraphOpSignature(GraphOp.HcPost, 3, 4, 0, 0, 0, 0);
+            s_signatures[79] = new GraphOpSignature(GraphOp.QuantRound, 1, 1, 1, 1, 0, 0);
+            s_signatures[80] = new GraphOpSignature(GraphOp.PoolMax1d, 1, 2, 1, 1, 0, 0);
         }
 
         /// <summary>Every op of the schema, in code order.</summary>
@@ -392,6 +428,11 @@ namespace TensorSharp.Graph
             GraphOp.CumSum,
             GraphOp.SsmScan,
             GraphOp.SwigluOai,
+            GraphOp.HcComb,
+            GraphOp.HcPre,
+            GraphOp.HcPost,
+            GraphOp.QuantRound,
+            GraphOp.PoolMax1d,
         };
 
         /// <summary>Whether <paramref name="op"/> is an op of the schema.</summary>
@@ -524,6 +565,15 @@ namespace TensorSharp.Graph
             (GraphOp.SsmScan, 'i') => "[statesKept]",
             (GraphOp.SwigluOai, 'o') => "gate, up",
             (GraphOp.SwigluOai, 'f') => "[alpha], [limit]",
+            (GraphOp.HcComb, 'o') => "mixes, scale, base",
+            (GraphOp.HcComb, 'i') => "iters",
+            (GraphOp.HcComb, 'f') => "eps",
+            (GraphOp.HcPre, 'o') => "x, weights",
+            (GraphOp.HcPost, 'o') => "x, residual, post, [comb]",
+            (GraphOp.QuantRound, 'o') => "x",
+            (GraphOp.QuantRound, 'i') => "mode",
+            (GraphOp.PoolMax1d, 'o') => "x, [pins]",
+            (GraphOp.PoolMax1d, 'i') => "block",
             _ => "none",
         };
     }
@@ -1269,6 +1319,78 @@ namespace TensorSharp.Graph
                 public const float DefaultAlpha = 1.702f;
                 public const float DefaultLimit = 7f;
                 public const int MinCount = 0, MaxCount = 2;
+            }
+        }
+
+        /// <summary><see cref="GraphOp.HcComb"/>'s slots.</summary>
+        public static class HcComb
+        {
+            public static class Srcs
+            {
+                public const int Mixes = 0;
+                public const int Scale = 1;
+                public const int Base = 2;
+                public const int MinCount = 3, MaxCount = 3;
+            }
+            public static class Ip
+            {
+                public const int Iters = 0;
+                public const int MinCount = 1, MaxCount = 1;
+            }
+            public static class Fp
+            {
+                public const int Eps = 0;
+                public const int MinCount = 1, MaxCount = 1;
+            }
+        }
+
+        /// <summary><see cref="GraphOp.HcPre"/>'s slots.</summary>
+        public static class HcPre
+        {
+            public static class Srcs
+            {
+                public const int X = 0;
+                public const int Weights = 1;
+                public const int MinCount = 2, MaxCount = 2;
+            }
+        }
+
+        /// <summary><see cref="GraphOp.HcPost"/>'s slots.</summary>
+        public static class HcPost
+        {
+            public static class Srcs
+            {
+                public const int X = 0;
+                public const int Residual = 1;
+                public const int Post = 2;
+                public const int Comb = 3;
+                public const int MinCount = 3, MaxCount = 4;
+            }
+        }
+
+        /// <summary><see cref="GraphOp.QuantRound"/>'s slots.</summary>
+        public static class QuantRound
+        {
+            public static class Ip
+            {
+                public const int Mode = 0;
+                public const int MinCount = 1, MaxCount = 1;
+            }
+        }
+
+        /// <summary><see cref="GraphOp.PoolMax1d"/>'s slots.</summary>
+        public static class PoolMax1d
+        {
+            public static class Srcs
+            {
+                public const int X = 0;
+                public const int Pins = 1;
+                public const int MinCount = 1, MaxCount = 2;
+            }
+            public static class Ip
+            {
+                public const int Block = 0;
+                public const int MinCount = 1, MaxCount = 1;
             }
         }
     }
@@ -2168,6 +2290,67 @@ namespace TensorSharp.Graph
             if (nfp > 1) fp[1] = limit ?? 7f;
             fp = fp[..nfp];
             return e.Op(GraphOp.SwigluOai, srcs, default, fp);
+        }
+
+        /// <summary>Records <see cref="GraphOp.HcComb"/>.</summary>
+        public static int EmitHcComb(this IGraphOpEmitter e, int mixes, int scale, int @base, long iters, float eps)
+        {
+            Span<int> srcs = stackalloc int[3];
+            srcs[0] = mixes;
+            srcs[1] = scale;
+            srcs[2] = @base;
+            Span<long> ip = stackalloc long[1];
+            ip[0] = iters;
+            Span<float> fp = stackalloc float[1];
+            fp[0] = eps;
+            return e.Op(GraphOp.HcComb, srcs, ip, fp);
+        }
+
+        /// <summary>Records <see cref="GraphOp.HcPre"/>.</summary>
+        public static int EmitHcPre(this IGraphOpEmitter e, int x, int weights)
+        {
+            Span<int> srcs = stackalloc int[2];
+            srcs[0] = x;
+            srcs[1] = weights;
+            return e.Op(GraphOp.HcPre, srcs, default, default);
+        }
+
+        /// <summary>Records <see cref="GraphOp.HcPost"/>.</summary>
+        public static int EmitHcPost(this IGraphOpEmitter e, int x, int residual, int post, int comb = -1)
+        {
+            Span<int> srcs = stackalloc int[4];
+            srcs[0] = x;
+            srcs[1] = residual;
+            srcs[2] = post;
+            srcs[3] = comb;
+            int ns = 3;
+            if (comb >= 0) { if (ns != 3) throw new ArgumentException("HcPost: optional operand comb follows one left out"); ns = 4; }
+            srcs = srcs[..ns];
+            return e.Op(GraphOp.HcPost, srcs, default, default);
+        }
+
+        /// <summary>Records <see cref="GraphOp.QuantRound"/>.</summary>
+        public static int EmitQuantRound(this IGraphOpEmitter e, int x, long mode)
+        {
+            Span<int> srcs = stackalloc int[1];
+            srcs[0] = x;
+            Span<long> ip = stackalloc long[1];
+            ip[0] = mode;
+            return e.Op(GraphOp.QuantRound, srcs, ip, default);
+        }
+
+        /// <summary>Records <see cref="GraphOp.PoolMax1d"/>.</summary>
+        public static int EmitPoolMax1d(this IGraphOpEmitter e, int x, long block, int pins = -1)
+        {
+            Span<int> srcs = stackalloc int[2];
+            srcs[0] = x;
+            srcs[1] = pins;
+            int ns = 1;
+            if (pins >= 0) { if (ns != 1) throw new ArgumentException("PoolMax1d: optional operand pins follows one left out"); ns = 2; }
+            srcs = srcs[..ns];
+            Span<long> ip = stackalloc long[1];
+            ip[0] = block;
+            return e.Op(GraphOp.PoolMax1d, srcs, ip, default);
         }
     }
 }

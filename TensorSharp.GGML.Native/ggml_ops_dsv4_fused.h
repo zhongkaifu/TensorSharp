@@ -80,6 +80,17 @@ enum tsg_dsv4_fused_kind : int32_t
     // [N, T] product followed by the F16 copy of x it multiplies. CUDA runs desc.cuda_compute (cuBLAS, F32
     // accumulation); the CPU backend runs the node's own F32 reference.
     TSG_VISION_LINEAR_F16       = 29,
+    // TensorSharp's own graph ops, which the graph builder emits for the IR on every backend (ggml has no such op): the
+    // CPU backend runs tsg_dsv4_fused_cpu, the fused-op backend the CUDA kernels below, ggml_metal TensorSharp's Metal
+    // kernels (tsg_metal_graph_ops.h) and ggml_vulkan tsg_dsv4_fused_cpu on the host. Not DeepSeek's legacy kinds: these
+    // stay when kinds 1-14 go.
+    // GraphOp.QuantRound: F32 contiguous src[0] -> F32 of its shape, rounded as TSG_DSV41_FUSED_QUANT (dsv41_quant.h);
+    // i0 the mode (0 FP8/E8M0 block 32, 1 MXFP4 block 32, 2 NVFP4 block 16).
+    TSG_GRAPH_QUANT_ROUND       = 30,
+    // GraphOp.PoolMax1d: F32 contiguous src[0] [ne0, rows...] and an optional I32 src[1] (one pin a row) -> F32
+    // [ceil(ne0 / i0), rows...]: each block's maximum (fmaxf; a block of -inf stays -inf), the block holding column
+    // pins[row] +inf (a negative pin pins nothing).
+    TSG_GRAPH_POOL_MAX_1D       = 31,
 };
 
 #define TSG_DSV4_FUSED_MAGIC 0x5453445356344655ull  // "TSDSV4FU"

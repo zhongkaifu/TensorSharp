@@ -465,6 +465,27 @@ static void tsg_dsv41_cpu_candidate_scores(ggml_tensor * dst, const tsg_dsv4_fus
     }
 }
 
+static void tsg_graph_cpu_pool_max(ggml_tensor * dst, const tsg_dsv4_fused_desc * d, int ith, int nth)
+{
+    const ggml_tensor * src = dst->src[0], * pins = dst->src[1];
+    const int64_t width = src->ne[0], blocks = dst->ne[0], rows = ggml_nrows(src);
+    GGML_ASSERT(d->i0 > 0 && blocks == (width + d->i0 - 1) / d->i0 && ggml_nrows(dst) == rows);
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst));
+    GGML_ASSERT(pins == nullptr || (pins->type == GGML_TYPE_I32 && ggml_is_contiguous(pins) && ggml_nelements(pins) >= rows));
+    const float * x = (const float *) src->data;
+    const int32_t * pin = pins != nullptr ? (const int32_t *) pins->data : nullptr;
+    float * out = (float *) dst->data;
+    for (int64_t index = ith; index < rows * blocks; index += nth)
+    {
+        const int64_t row = index / blocks, block = index % blocks;
+        float best = -INFINITY;
+        for (int64_t key = block * d->i0; key < std::min(width, (block + 1) * d->i0); ++key)
+            best = fmaxf(best, x[row * width + key]);
+        out[index] = pin != nullptr && pin[row] >= 0 && block == pin[row] / d->i0 ? INFINITY : best;
+    }
+}
+
 static void tsg_dsv41_cpu_candidate_mask(ggml_tensor * dst, const tsg_dsv4_fused_desc * d, int ith, int nth)
 {
     const ggml_tensor * scores = dst->src[0], * selected = dst->src[1];
@@ -495,7 +516,8 @@ void tsg_dsv4_fused_cpu(ggml_tensor * dst, int ith, int nth, void * userdata)
     GGML_ASSERT(d && d->magic == TSG_DSV4_FUSED_MAGIC);
     // These independent rows/groups use all ggml CPU workers. Keep existing
     // V4 kernels' single-worker behavior unchanged.
-    if (d->kind == TSG_DSV41_FUSED_QUANT) { tsg_dsv41_cpu_quant(dst, d, ith, nth); return; }
+    if (d->kind == TSG_DSV41_FUSED_QUANT || d->kind == TSG_GRAPH_QUANT_ROUND) { tsg_dsv41_cpu_quant(dst, d, ith, nth); return; }
+    if (d->kind == TSG_GRAPH_POOL_MAX_1D) { tsg_graph_cpu_pool_max(dst, d, ith, nth); return; }
     if (d->kind == TSG_DSV41_CANDIDATE_SCORES) { tsg_dsv41_cpu_candidate_scores(dst, d, ith, nth); return; }
     if (d->kind == TSG_DSV41_CANDIDATE_MASK) { tsg_dsv41_cpu_candidate_mask(dst, d, ith, nth); return; }
     if (ith != 0) return;

@@ -735,6 +735,11 @@ namespace TensorSharp.MLX
         /// <summary>MLX ops take strided array views.</summary>
         protected override bool KernelsReadStridedViews => true;
 
+        /// <summary>MLX's per-row rotary offsets are added to an unsigned row index in its kernel (rope.metal at the pinned MLX):
+        /// a negative position (DeepSeek's inverse rotary) turns by about 4e9 times its frequency, so those rows rotate at |p|
+        /// between sign flips (TensorGraphExecutor.RopeNegated).</summary>
+        protected override bool RopeTakesNegativePositions => false;
+
         /// <summary>Layers per asynchronous evaluation: the GPU runs them while later layers are built
         /// (the per-op runtime's measured cadence: Qwen3.5-0.8B 191 tok/s at 4 vs 183 at 8).</summary>
         private const int EvalEveryLayers = 4;

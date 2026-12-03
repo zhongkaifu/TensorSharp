@@ -11,7 +11,7 @@
 namespace tsg { namespace graph_schema {
 
 constexpr int kVersion = 1;
-constexpr const char* kHash = "9278d4c438979dc1";
+constexpr const char* kHash = "87cf142e29601afb";
 
 enum TsgGraphOp : int
 {
@@ -80,6 +80,11 @@ enum TsgGraphOp : int
     OP_CUMSUM = 73,
     OP_SSM_SCAN = 74,               // srcs: s, x, dt, a, b, c, ids; ip: [states_kept]
     OP_SWIGLU_OAI = 75,             // srcs: gate, up; fp: [alpha], [limit]
+    OP_HC_COMB = 76,                // srcs: mixes, scale, base; ip: iters; fp: eps
+    OP_HC_PRE = 77,                 // srcs: x, weights
+    OP_HC_POST = 78,                // srcs: x, residual, post, [comb]
+    OP_QUANT_ROUND = 79,            // ip: mode
+    OP_POOL_MAX_1D = 80,            // srcs: x, [pins]; ip: block
 };
 
 struct OpSignature
@@ -158,6 +163,11 @@ inline const OpSignature* signature(int op)
     case OP_CUMSUM: { static const OpSignature s{ "CumSum", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_SSM_SCAN: { static const OpSignature s{ "SsmScan", 7, 7, 0, 1, 0, 0 }; return &s; }
     case OP_SWIGLU_OAI: { static const OpSignature s{ "SwigluOai", 2, 2, 0, 0, 0, 2 }; return &s; }
+    case OP_HC_COMB: { static const OpSignature s{ "HcComb", 3, 3, 1, 1, 1, 1 }; return &s; }
+    case OP_HC_PRE: { static const OpSignature s{ "HcPre", 2, 2, 0, 0, 0, 0 }; return &s; }
+    case OP_HC_POST: { static const OpSignature s{ "HcPost", 3, 4, 0, 0, 0, 0 }; return &s; }
+    case OP_QUANT_ROUND: { static const OpSignature s{ "QuantRound", 1, 1, 1, 1, 0, 0 }; return &s; }
+    case OP_POOL_MAX_1D: { static const OpSignature s{ "PoolMax1d", 1, 2, 1, 1, 0, 0 }; return &s; }
     default: return nullptr;
     }
 }
@@ -460,6 +470,31 @@ constexpr int SRC_GATE = 0;
 constexpr int SRC_UP = 1;
 constexpr int FP_ALPHA = 0; constexpr float FP_ALPHA_DEFAULT = 1.702f;
 constexpr int FP_LIMIT = 1; constexpr float FP_LIMIT_DEFAULT = 7.0f;
+}
+namespace hc_comb {
+constexpr int SRC_MIXES = 0;
+constexpr int SRC_SCALE = 1;
+constexpr int SRC_BASE = 2;
+constexpr int IP_ITERS = 0;
+constexpr int FP_EPS = 0;
+}
+namespace hc_pre {
+constexpr int SRC_X = 0;
+constexpr int SRC_WEIGHTS = 1;
+}
+namespace hc_post {
+constexpr int SRC_X = 0;
+constexpr int SRC_RESIDUAL = 1;
+constexpr int SRC_POST = 2;
+constexpr int SRC_COMB = 3;
+}
+namespace quant_round {
+constexpr int IP_MODE = 0;
+}
+namespace pool_max_1d {
+constexpr int SRC_X = 0;
+constexpr int SRC_PINS = 1;
+constexpr int IP_BLOCK = 0;
 }
 } // namespace slots
 
