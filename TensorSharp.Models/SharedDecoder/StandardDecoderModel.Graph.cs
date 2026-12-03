@@ -915,8 +915,9 @@ namespace TensorSharp.Models
         /// </summary>
         internal sealed class StepCensus
         {
-            /// <summary>Runs of steps' plans (GraphStep.Run), a recorded replay included. Not counted: tensor-parallel ranks run
-            /// together (RunRanked) and the side plans that commit verify windows' states.</summary>
+            /// <summary>Runs of steps' plans (GraphStep.Run), a recorded replay included. Not counted here: tensor-parallel ranks
+            /// run together (<see cref="RankedRuns"/>) and the side plans that copy slots and commit verify windows' states
+            /// (<see cref="SideRuns"/>).</summary>
             public long Runs;
             /// <summary>Per-run input leaves (positions, write rows, masks, embedded rows, ...) and their bytes.</summary>
             public long InputLeaves, InputBytes;
@@ -927,6 +928,17 @@ namespace TensorSharp.Models
             public long RunTicks;
             /// <summary>Of <see cref="Runs"/>, those whose plan reported a <see cref="GraphPlanCensus"/>, and its sums.</summary>
             public long CensusRuns, Nodes, Kernels, LeafUploads, LeafUploadBytes, LeafDownloads, LeafDownloadBytes;
+
+            /// <summary>Runs (and tensor-parallel ranks' plans) whose executor said what they actually ran
+            /// (<see cref="IGraphPathCensus"/>: the tensor executors), and its sums in <see cref="Paths"/>: products on the device
+            /// and on the host with the last fallback's reason, op fallbacks, and the host experts a placement asked for, apart.
+            /// A recorded replay runs what its recording ran (no host work can be recorded) and reports nothing new.</summary>
+            public long PathRuns;
+            public GraphPathCounts Paths;
+            /// <summary>Tensor-parallel ranks' plans run together (RunRanked), and the side plans that copy a slot's states or
+            /// commit a verify window's (copies only, no products). Their paths are in <see cref="Paths"/> where their
+            /// executors report them (the tensor executors' ranks); GGML's are not observed.</summary>
+            public long RankedRuns, SideRuns;
 
             public StepCensus Clone() => (StepCensus)MemberwiseClone();
         }
@@ -964,6 +976,16 @@ namespace TensorSharp.Models
                 foreach (float[] o in outputs)
                     if (o != null) bytes += (long)o.Length * sizeof(float);
             return bytes;
+        }
+
+        /// <summary>Add what <paramref name="executor"/>'s runs ran since it was last asked (<see cref="IGraphPathCensus"/>) to the
+        /// census, as <paramref name="runs"/> runs that reported their paths. Plain counters: nothing allocates.</summary>
+        private void CountPaths(IGraphExecutor executor, int runs = 1)
+        {
+            if (executor is not IGraphPathCensus census) return;
+            GraphPathCounts taken = census.TakePathCounts();
+            Census.PathRuns += runs;
+            Census.Paths.Add(taken);
         }
 
         /// <summary>
@@ -2250,9 +2272,11 @@ namespace TensorSharp.Models
             private readonly IGraphExecutor[] _ranks;
             private readonly IAllocator[] _allocators;
             private readonly int _firstDevice;
+            private readonly StandardDecoderModel _model;
 
             public RankRunner(StandardDecoderModel model, int stage)
             {
+                _model = model;
                 int ranks = model._mesh.TensorParallel;
                 _firstDevice = model._mesh.GlobalDevice(stage, 0);
                 _ranks = new IGraphExecutor[ranks];
@@ -2273,8 +2297,16 @@ namespace TensorSharp.Models
             public IGraphPlan Compile(GraphProgram program, int rank)
                 => _compiled != null ? _compiled.CompileForRank(program, _firstDevice + rank) : _ranks[rank].Compile(program);
 
+            /// <summary>The ranks' plans run together, counted in the census as ranked runs, with what each rank's executor ran
+            /// where it says (the tensor executors; GGML's compiled runs are not observed).</summary>
             public bool Run(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error)
-                => _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, out error) : TensorGraphExecutor.RunRanked(plans, inputs, out error);
+            {
+                bool ran = _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, out error) : TensorGraphExecutor.RunRanked(plans, inputs, out error);
+                _model.Census.RankedRuns += plans.Length;
+                if (_compiled == null)
+                    foreach (IGraphExecutor rank in _ranks) _model.CountPaths(rank);
+                return ran;
+            }
 
             /// <summary>Every rank's executor can record a decode step (the tensor executors of direct CUDA).</summary>
             private IDecodeCaptureExecutor[] Recorders()
@@ -4864,11 +4896,13 @@ namespace TensorSharp.Models
             }
 
             /// <summary>Run <paramref name="plan"/> on this step's inputs, counted in the <see cref="StepCensus"/>.</summary>
+            /// <remarks>What the run ran is counted in the census (paths too, where the executor says).</remarks>
             public override bool Run(IGraphPlan plan)
             {
                 long started = System.Diagnostics.Stopwatch.GetTimestamp();
                 bool ran = base.Run(plan);
                 CountRun(plan, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                _m.CountPaths(Rank >= 0 ? _m.ExecutorFor(_m._mesh.Allocator(_m._activeStage, Rank)) : _m.GraphExecutor);
                 return ran;
             }
 

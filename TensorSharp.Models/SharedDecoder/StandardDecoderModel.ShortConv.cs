@@ -490,6 +490,7 @@ namespace TensorSharp.Models
                     }
                     if (!plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
                         throw new InvalidOperationException($"{Config.Architecture} short-conv window commit failed: {plan.LastError}");
+                    Census.SideRuns++;
                 }
                 finally
                 {

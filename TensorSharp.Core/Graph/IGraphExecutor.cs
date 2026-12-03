@@ -335,6 +335,64 @@ namespace TensorSharp.Graph
     }
 
     /// <summary>
+    /// What an executor's runs actually ran, summed since the last <see cref="IGraphPathCensus.TakePathCounts"/>: which weight
+    /// products took a device kernel and which ran on the host, why, over how many rows, and what that moved and waited for;
+    /// beside them the routed experts a placement keeps on the host on purpose (not a fallback). Plain counters a run adds to,
+    /// read only by censuses (StandardDecoderModel.StepCensus), never by anything the runtime decides.
+    /// </summary>
+    public struct GraphPathCounts
+    {
+        /// <summary>Weight products the runs' ops took (MulMat over a weight, a routed expert's, a LoRA linear's parts), on
+        /// any path.</summary>
+        public long Products;
+        /// <summary>Products multiplied on the host CPU (TensorGraphExecutor.HostProduct): the activations read back, the
+        /// managed kernels, the result written up. Unexpected on an executor with a device kernel for every format it runs.</summary>
+        public long HostProducts;
+        /// <summary>The bytes those host products moved across: their rows down and their results up.</summary>
+        public long HostProductBytes;
+        /// <summary>The fewest and most rows a host product took (both 0: none ran).</summary>
+        public long HostProductRowsMin, HostProductRowsMax;
+        /// <summary>Ops a backend ran element by element on the host for want of a device kernel (direct CUDA's CPU fallback).</summary>
+        public long HostOpFallbacks;
+        /// <summary>Host waits for the device those fallbacks caused (each reads its operands back first).</summary>
+        public long HostSyncs;
+        /// <summary>Why the last host product or op fallback ran (null: none ran).</summary>
+        public string? LastFallback;
+        /// <summary>Routed-expert ops (<see cref="GraphOp.MoeHostExperts"/>) whose experts outside the device's tier the host
+        /// computes because the placement keeps them in host memory (--moe-offload, the expert tiers), and their rows: asked
+        /// for, so counted apart from the fallbacks above.</summary>
+        public long HostExpertOps, HostExpertRows;
+
+        /// <summary>Add <paramref name="later"/> (the counts of a later period) to these.</summary>
+        public void Add(in GraphPathCounts later)
+        {
+            if (later.HostProducts > 0)
+            {
+                HostProductRowsMin = HostProducts == 0 ? later.HostProductRowsMin : Math.Min(HostProductRowsMin, later.HostProductRowsMin);
+                HostProductRowsMax = Math.Max(HostProductRowsMax, later.HostProductRowsMax);
+            }
+            Products += later.Products;
+            HostProducts += later.HostProducts;
+            HostProductBytes += later.HostProductBytes;
+            HostOpFallbacks += later.HostOpFallbacks;
+            HostSyncs += later.HostSyncs;
+            if (later.LastFallback != null) LastFallback = later.LastFallback;
+            HostExpertOps += later.HostExpertOps;
+            HostExpertRows += later.HostExpertRows;
+        }
+
+        /// <summary>Whether anything ran on the host that the placement did not ask for.</summary>
+        public readonly bool AnyFallback => HostProducts > 0 || HostOpFallbacks > 0;
+    }
+
+    /// <summary>An executor that reports what its runs ran (<see cref="GraphPathCounts"/>).</summary>
+    public interface IGraphPathCensus
+    {
+        /// <summary>The counts since the last call; the executor counts afresh from here.</summary>
+        GraphPathCounts TakePathCounts();
+    }
+
+    /// <summary>
     /// What one run of a plan evaluates and moves, for censuses of steps (eng/lfm3/Lfm3Probe batch): the executor's nodes, those
     /// that run a kernel (not a view, reshape, permute or transpose), and the leaves besides the inputs that every run copies to
     /// the device and back (ggml: states and weights placed in the graph's compute memory) with their bytes.
