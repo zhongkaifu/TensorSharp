@@ -671,14 +671,14 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Whether the attention's probabilities enter the values' product as two parts (<see cref="AttendSplit"/>): a BF16 tower
-        /// on an executor whose F32 products round their operands to TF32 (MLX on M5 truncates them), where the legacy encoder
-        /// multiplied in F32. Its other products need nothing: a BF16 tower's weights and activations (q, k, v included) are BF16
-        /// values, which TF32 holds exactly. ggml_cuda multiplies in F32 itself (<see cref="Precision"/>). Settable (probes
-        /// measure both).
+        /// on an executor whose F32 products round their operands (MLX on M5 truncates them to TF32; ggml-vulkan's matrix
+        /// kernels take them at F16), where the legacy encoder multiplied in F32. Its other products need nothing: a BF16
+        /// tower's weights and activations (q, k, v included) are BF16 values, which those formats hold exactly where they are
+        /// in range. ggml_cuda multiplies in F32 itself (<see cref="Precision"/>). Settable (probes measure both).
         /// </summary>
         public bool SplitsProbabilities
         {
-            get => _splitsProbabilities ?? (Bf16Activations && Graph.Executor is MlxGraphExecutor);
+            get => _splitsProbabilities ?? (Bf16Activations && (Graph.Executor is MlxGraphExecutor || Weights.Backend == BackendType.GgmlVulkan));
             set => _splitsProbabilities = value;
         }
 
