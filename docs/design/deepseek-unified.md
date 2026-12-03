@@ -460,13 +460,29 @@ side); the legacy's Metal lane has a 5.4e-3 F32 chunking spread of its own.
    engine's V4.1 products are row-independent, so its chunking spread is 0 (the managed lane's situation; the runtime's CUDA
    executor takes Q8 activations, ~2e-2 from any other implementation).
 
-**Precision the gates exposed:** the legacy V4.1 kept every F32 projection exact on GPU backends (`precise_matmul`, a CPU
-custom op behind the scheduler: "TF32 truncation can move cache quantization and sparse routing across bin boundaries");
-the runtime's GGML products ran F32 weights at reduced precision over many rows (ggml-cuda's cuBLAS at TF32, ggml-metal and
-ggml-vulkan over F16 tiles). `ExactFloatRowProducts` (a family hook, V4.1 only) runs those products a row at a time (one
-batched mat-vec, F32 throughout) on the GGML GPU backends: on `ggml_metal` the V4.1 medians halved (Q8_0 7.7e-3 -> 5.0e-3
-on the long prompt, F32 9.4e-3 -> 6.6e-3; greedy 40 of 40 tokens equal, 6 before), and a sqrt(2) median allowance first
-drafted for Metal was dropped as unneeded.
+**Precision the gates exposed:** the legacy V4.1 kept every F32 product exact on GPU backends - every F32 `MUL_MAT` and
+`MUL_MAT_ID` (`precise_matmul`: "TF32 truncation can move cache quantization and sparse routing across bin boundaries") and,
+on CUDA, its attention (TensorSharp's F32 attention, `tsg_attention_f32*`: split-key decode, sparse prefill past 2,048 keys,
+tiled F32 SGEMM otherwise). The runtime's GGML products had run F32 weights at reduced precision (ggml-cuda's cuBLAS at TF32
+and its F32 `MUL_MAT_ID` on TF32 MMA tiles, even for one row; ggml-metal and ggml-vulkan over F16 tiles), and its V4.1
+attention on ggml_cuda took the graph builder's explicit F32 `mul_mat` + softmax (ggml-cuda has no D=512 flash attention
+without 256-aligned keys) at TF32. Now, for V4.1 only:
+
+* `ExactFloatRowProducts` (family hook): a dense F32 weight's product over any columns (the step's rows, the head's rows, a
+  source's blocks) runs a column at a time (one batched mat-vec, F32 throughout) on the GGML GPU backends, and an F32
+  routed-expert stack gathers each row's experts and applies them as batched mat-vecs (memory per row: F32 stacks are the
+  fixture's; real checkpoints quantize their experts and keep `MUL_MAT_ID`).
+* `GraphAttentionPrecision.ExactF32` (the attention op's ip[0] = 11, TensorSharp's value beside ggml's 10): on ggml_cuda the
+  graph builder runs TensorSharp's F32 attention on the fused-op backend with the legacy's policy (the op's `KV_MAX` = window +
+  top-k picks the sparse prefill); elsewhere it is F32 accumulation (programs of every other family unchanged).
+
+Effect on ggml_cuda `v41-f32` (VM1): medians 3.2e-3..9.3e-3 (9 of 10 cases failing) -> 3.5e-5..8.8e-4 (all pass), the
+runtime's own chunking spread 1.3e-2 -> 7.9e-5 (the legacy's: 2.28e-4), one token against the managed lane 7.5e-3 ->
+3.9e-7. NVIDIA_TF32_OVERRIDE=0 alone did not close it (MMA kernels ignore it). On ggml_metal the experts alone took the F32
+medians 3.3e-3..6.6e-3 -> 6.0e-4..2.4e-3 (the dense products earlier: Q8_0 7.7e-3 -> 5.0e-3), and a sqrt(2) median
+allowance first drafted for Metal was dropped as unneeded. On the real 1017 the attention was the one product whose
+precision differed from the legacy's (the HC mixers and the router are F32 and were already exact; BF16 compressor and
+indexer weights and every quantized weight take the same ggml kernels in both).
 
 ### 6.2 Performance (same lane, ABBA)
 
@@ -554,7 +570,8 @@ Gates and numbers: s2-report (scratch) and the PR body; the bounds adopted beyon
 | Row replay (`RowReplay` -> `RowReplayPolicy(Layer, Keep)`, `CutReplayRows`) | `StandardDecoderModel.RowReplay.cs`, `.Graph.cs` | G9 as a runtime policy: from the family's replay layer on, a forward call's steps compute the rows of its last `Keep` positions only, after that layer's attention input ran over every row; `GraphStep.PruneToTailRows` (generalizing `PruneToLastRows`) / `KeptRowsOf`; the call is the outermost `ForwardCore`/`ForwardRefillCore` (`Slot.ReplayCallStart/End`); the skipped spans ride the slot (`Slot.ReplaySkipped`, copied with it) and a rewind whose next window reaches one is refused (`CanTruncateKVCache`, `TryTruncateKVCacheCore`); never for verify windows, media rows, position tables, captures past the replay layer, draft follows, one-row sequences; over a layer split the replay layer's stage cuts and later stages run the kept rows; TP ranks and slot-engine prompt chunks run exact prefill, said once (S4/S8) |
 | `EmitStageExtra` / `TakeStageExtra` | `.Graph.cs` | a family's values of any size handed from one stage to the next beside the stream and the carry (on the host) |
 | Stage-ownership guard | `GraphStep.State` | binding another stage's state throws (a stage's graph runs on its own device and would read a stale copy) |
-| `ExactFloatRowProducts(weight)` | `GraphStep.MatMul` | a family's dense F32 weight multiplied with the step's rows runs a row at a time on GGML GPU backends (batched mat-vec, F32 throughout) instead of ggml-cuda's TF32 cuBLAS / Metal's and Vulkan's F16-tile matrix kernels |
+| `ExactFloatRowProducts(weight)` | `GraphStep.MatMul(weight, x, columns)`, `EmitMoe` | a family's dense F32 weight multiplied with any columns runs a column at a time on GGML GPU backends (batched mat-vec, F32 throughout) instead of ggml-cuda's TF32 cuBLAS/MMA, Metal's and Vulkan's F16-tile matrix kernels; an F32 routed-expert stack gathers each row's experts into batched mat-vecs (every row count) |
+| `GraphAttentionPrecision.ExactF32` | `GraphEmitter.FlashAttention(exactF32:)`, `ggml_ops_graph_builder.cpp` | the attention op's ip[0] = 11: on ggml_cuda TensorSharp's F32 attention (`tsg_attention_f32`, sparse with the op's `KV_MAX` past 2,048 keys) on the fused-op backend; elsewhere F32 accumulation |
 
 **Family:** `DeepSeek41RuntimeModel : DeepSeek4RuntimeModel` (`TensorSharp.Models/Models/DeepSeek4/Runtime/DeepSeek41RuntimeModel*.cs`,
 reachable through `DeepSeek41Architecture.CreateRuntimeModel`; the descriptor still builds the legacy). S2's class opened
