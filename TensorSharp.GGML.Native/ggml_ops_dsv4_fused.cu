@@ -653,28 +653,57 @@ static __global__ __launch_bounds__(256) void tsg_rows_product_part(const char *
 }
 
 // The same order for a few columns (decode rows): a warp a weight row and part, no shared tile (no barrier between the
-// lanes' steps), the columns read through the read-only cache, the lanes' loads unrolled ahead of their FMA chains.
-template <int COLS>
-static __global__ __launch_bounds__(256) void tsg_rows_product_narrow(const char * w, size_t w_row, int type, const float * x,
-        float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
+// lanes' steps), the columns read through the read-only cache, the lanes' loads unrolled ahead of their FMA chains. A lane's
+// pair is one load where K is even (a float2 of F32 weights, 32 bits of F16/BF16; the columns' pairs as float2); four rows a
+// block, so a product of few rows still spreads over the SMs.
+#define TSG_ROWS_NARROW_ROWS 4
+
+static __device__ __forceinline__ float2 tsg_rows_load_pair(const char * w, int type, int64_t k) {
+    if (type == GGML_TYPE_F32) return *reinterpret_cast<const float2 *>(w + k * 4);
+    const uint32_t bits = *reinterpret_cast<const uint32_t *>(w + k * 2);
+    if (type == GGML_TYPE_F16) {
+        const half2 h = *reinterpret_cast<const half2 *>(&bits);
+        return __half22float2(h);
+    }
+    return make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000u));
+}
+
+template <int COLS, bool PAIRS>
+static __global__ __launch_bounds__(32 * TSG_ROWS_NARROW_ROWS) void tsg_rows_product_narrow(const char * w, size_t w_row, int type,
+        const float * x, float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
     const int lane = threadIdx.x & 31;
-    const int64_t row = int64_t(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    const int64_t row = int64_t(blockIdx.x) * TSG_ROWS_NARROW_ROWS + (threadIdx.x >> 5);
     if (row >= n) return;   // the whole warp
     const int64_t begin = int64_t(blockIdx.z) * part, end = begin + part < k ? begin + part : k;
     const char * wr = w + row * w_row;
     float acc[COLS];
 #pragma unroll
     for (int j = 0; j < COLS; ++j) acc[j] = 0.0f;
-#pragma unroll 4
-    for (int64_t at = begin + 2 * lane; at < end; at += 64) {
-        const bool second = at + 1 < end;
-        const float w0 = tsg_rows_load(wr, type, at);
-        const float w1 = second ? tsg_rows_load(wr, type, at + 1) : 0.0f;
+    if constexpr (PAIRS) {
+        // K even: every pair is whole (begin and the stride are even).
+#pragma unroll 8
+        for (int64_t at = begin + 2 * lane; at < end; at += 64) {
+            const float2 wp = tsg_rows_load_pair(wr, type, at);
 #pragma unroll
-        for (int j = 0; j < COLS; ++j) {
-            if (j >= c) break;
-            acc[j] = fmaf(w0, __ldg(x + j * k + at), acc[j]);
-            if (second) acc[j] = fmaf(w1, __ldg(x + j * k + at + 1), acc[j]);
+            for (int j = 0; j < COLS; ++j) {
+                if (j >= c) break;
+                const float2 xp = __ldg(reinterpret_cast<const float2 *>(x + j * k + at));
+                acc[j] = fmaf(wp.x, xp.x, acc[j]);
+                acc[j] = fmaf(wp.y, xp.y, acc[j]);
+            }
+        }
+    } else {
+#pragma unroll 4
+        for (int64_t at = begin + 2 * lane; at < end; at += 64) {
+            const bool second = at + 1 < end;
+            const float w0 = tsg_rows_load(wr, type, at);
+            const float w1 = second ? tsg_rows_load(wr, type, at + 1) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                if (j >= c) break;
+                acc[j] = fmaf(w0, __ldg(x + j * k + at), acc[j]);
+                if (second) acc[j] = fmaf(w1, __ldg(x + j * k + at + 1), acc[j]);
+            }
         }
     }
 #pragma unroll
@@ -789,8 +818,13 @@ static void tsg_rows_product_launch(const char * w, size_t w_row, int type, cons
     // One part writes the product itself; more write theirs after it (out + n c (p + 1)) for the finish.
     float * target = parts > 1 ? out + n * c : out;
     if constexpr (ROWS == 0) {
-        const dim3 grid(unsigned((n + 7) / 8), 1u, unsigned(parts));
-        tsg_rows_product_narrow<COLS><<<grid, 256, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+        // Pairs as one load where K is even (and the rows and columns are 8-byte aligned, as ggml's tensors are).
+        const bool pairs = k % 2 == 0 && w_row % 8 == 0 && (reinterpret_cast<uintptr_t>(w) & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 7) == 0;
+        const dim3 grid(unsigned((n + TSG_ROWS_NARROW_ROWS - 1) / TSG_ROWS_NARROW_ROWS), 1u, unsigned(parts));
+        if (pairs)
+            tsg_rows_product_narrow<COLS, true><<<grid, 32 * TSG_ROWS_NARROW_ROWS, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+        else
+            tsg_rows_product_narrow<COLS, false><<<grid, 32 * TSG_ROWS_NARROW_ROWS, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
     } else {
         const dim3 grid(unsigned((n + 8 * ROWS - 1) / (8 * ROWS)), unsigned((c + COLS - 1) / COLS), unsigned(parts));
         tsg_rows_product_part<ROWS, COLS><<<grid, 256, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
