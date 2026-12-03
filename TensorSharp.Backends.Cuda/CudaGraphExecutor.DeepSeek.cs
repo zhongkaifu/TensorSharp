@@ -30,6 +30,9 @@ namespace TensorSharp.Cuda
             }
         }
 
+        /// <summary>The DeepSeek ops this executor ran on the device (tests check that a supported shape took no host reference).</summary>
+        internal long DeepSeekDeviceOps { get; private set; }
+
         /// <summary>Make the operands device-current, run <paramref name="launch"/> on the allocator's stream, mark the results written.</summary>
         private void LaunchDsv4(Tensor[] inputs, Tensor[] outputs, Action<Dsv4Kernels, IntPtr> launch, Dsv4Kernels dk)
         {
@@ -41,6 +44,7 @@ namespace TensorSharp.Cuda
             cuda.Context.MakeCurrent();
             launch(dk, cuda.Stream.Handle);
             foreach (Tensor t in outputs) ((CudaStorage)t.Storage).MarkDeviceModified();
+            DeepSeekDeviceOps++;
         }
 
         private static bool Contiguous(params Tensor[] tensors)
@@ -155,6 +159,7 @@ namespace TensorSharp.Cuda
                 return base.Argsort(x, order, run);
             var ids = new Tensor(Allocator, DType.Int32, x.Sizes);
             Launch(new[] { x }, ids, (kn, stream) => kn.LaunchTopKWide(Ptr(x), Ptr(ids), (int)rows, (int)cols, (int)cols, stream));
+            DeepSeekDeviceOps++;
             return new Value { Tensor = run.Keep(ids) };
         }
     }

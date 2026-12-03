@@ -17,6 +17,9 @@ namespace TensorSharp.MLX
     /// </summary>
     public sealed partial class MlxGraphExecutor
     {
+        /// <summary>The DeepSeek ops this executor ran on the device (tests check that a supported shape took no host reference).</summary>
+        internal long DeepSeekDeviceOps { get; private set; }
+
         private static bool OnDeviceF32(params Tensor[] tensors)
         {
             foreach (Tensor t in tensors)
@@ -43,6 +46,7 @@ namespace TensorSharp.MLX
                 view = View(x);
                 flat = MlxNative.Reshape(view, new[] { (int)values });
                 y = MlxNative.QuantRound(flat, new[] { (int)values }, values, mode);
+                DeepSeekDeviceOps++;
                 return Wrap(y, x.Sizes);
             }
             finally
@@ -79,6 +83,7 @@ namespace TensorSharp.MLX
                 }
                 y = MlxNative.PoolMax1d(rows2, hasPins ? pflat : null, new[] { (int)rows, (int)blocks }, (int)rows, (int)width, block);
                 ne[0] = blocks;
+                DeepSeekDeviceOps++;
                 return Wrap(y, Sizes(ne));
             }
             finally
@@ -103,6 +108,7 @@ namespace TensorSharp.MLX
                 s = View(scale);
                 b = View(baseW);
                 y = MlxNative.HcComb(m2, s, b, (int)tokens, hc, iters, eps);
+                DeepSeekDeviceOps++;
                 return Wrap(y, new long[] { tokens, hc, hc });
             }
             finally
@@ -126,6 +132,7 @@ namespace TensorSharp.MLX
                 wv = View(weights);
                 w2 = MlxNative.Reshape(wv, Shape(n, hc));
                 y = MlxNative.HcPre(x3, w2, (int)n, (int)hc, (int)e);
+                DeepSeekDeviceOps++;
                 return Wrap(y, Sizes(stackalloc long[] { e, n }));
             }
             finally
@@ -151,6 +158,7 @@ namespace TensorSharp.MLX
                 pv = View(post); p2 = MlxNative.Reshape(pv, Shape(n, hc));
                 if (comb != null) { cv = View(comb); c3 = MlxNative.Reshape(cv, Shape(n, hc, hc)); }
                 y = MlxNative.HcPost(x2, r3, p2, comb != null ? c3 : null, (int)n, (int)hc, (int)e);
+                DeepSeekDeviceOps++;
                 return Wrap(y, Sizes(stackalloc long[] { e, hc, n }));
             }
             finally

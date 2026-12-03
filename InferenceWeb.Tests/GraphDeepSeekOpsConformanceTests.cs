@@ -50,6 +50,23 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
 
     private static IGraphExecutor Cuda() => new TensorSharp.Cuda.CudaGraphExecutor(new TensorSharp.Cuda.CudaAllocator());
 
+    /// <summary>Runs <paramref name="check"/> on a fresh MLX executor; with <paramref name="device"/> the ops ran on its kernels (no
+    /// host reference), else on the host references.</summary>
+    private static void OnMlx(Action<IGraphExecutor> check, bool device)
+    {
+        var executor = new TensorSharp.MLX.MlxGraphExecutor(new TensorSharp.MLX.MlxAllocator());
+        check(executor);
+        Assert.True(device == executor.DeepSeekDeviceOps > 0, $"mlx: {executor.DeepSeekDeviceOps} ops on the device, expected {(device ? "some" : "none")}");
+    }
+
+    /// <summary>As <see cref="OnMlx"/> on the CUDA graph executor.</summary>
+    private static void OnCuda(Action<IGraphExecutor> check, bool device)
+    {
+        using var executor = new TensorSharp.Cuda.CudaGraphExecutor(new TensorSharp.Cuda.CudaAllocator());
+        check(executor);
+        Assert.True(device == executor.DeepSeekDeviceOps > 0, $"cuda: {executor.DeepSeekDeviceOps} ops on the device, expected {(device ? "some" : "none")}");
+    }
+
     private static IGraphExecutor ByName(string name) => name switch
     {
         "managed" => Managed(),
@@ -204,13 +221,13 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(4, 1, 20)]
     [InlineData(4, 300, 20)]
     [InlineData(3, 5, 20)]
-    public void HcComb_Mlx(int hc, int n, int iters) => CheckHcComb(Mlx(), "mlx", hc, n, iters);
+    public void HcComb_Mlx(int hc, int n, int iters) => OnMlx(ex => CheckHcComb(ex, "mlx", hc, n, iters), device: true);
 
     [CudaTheory]
     [InlineData(4, 1, 20)]
     [InlineData(4, 300, 20)]
     [InlineData(3, 5, 20)]
-    public void HcComb_Cuda(int hc, int n, int iters) => CheckHcComb(Cuda(), "cuda", hc, n, iters);
+    public void HcComb_Cuda(int hc, int n, int iters) => OnCuda(ex => CheckHcComb(ex, "cuda", hc, n, iters), device: hc == 4);
 
     public static IEnumerable<object[]> HcStreamCases()
     {
@@ -287,23 +304,23 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(4096, 4, 1)]
     [InlineData(5120, 4, 3)]
     [InlineData(37, 3, 5)]
-    public void HcPreAndPost_Mlx(int e, int hc, int n)
+    public void HcPreAndPost_Mlx(int e, int hc, int n) => OnMlx(ex =>
     {
-        CheckHcPre(Mlx(), "mlx", e, hc, n);
-        CheckHcPost(Mlx(), "mlx", e, hc, n, withComb: true);
-        CheckHcPost(Mlx(), "mlx", e, hc, n, withComb: false);
-    }
+        CheckHcPre(ex, "mlx", e, hc, n);
+        CheckHcPost(ex, "mlx", e, hc, n, withComb: true);
+        CheckHcPost(ex, "mlx", e, hc, n, withComb: false);
+    }, device: true);
 
     [CudaTheory]
     [InlineData(4096, 4, 1)]
     [InlineData(5120, 4, 3)]
     [InlineData(37, 3, 5)]
-    public void HcPreAndPost_Cuda(int e, int hc, int n)
+    public void HcPreAndPost_Cuda(int e, int hc, int n) => OnCuda(ex =>
     {
-        CheckHcPre(Cuda(), "cuda", e, hc, n);
-        CheckHcPost(Cuda(), "cuda", e, hc, n, withComb: true);
-        CheckHcPost(Cuda(), "cuda", e, hc, n, withComb: false);
-    }
+        CheckHcPre(ex, "cuda", e, hc, n);
+        CheckHcPost(ex, "cuda", e, hc, n, withComb: true);
+        CheckHcPost(ex, "cuda", e, hc, n, withComb: false);
+    }, device: hc == 4);
 
     // ------------------------------------------------------------------ QuantRound
 
@@ -439,14 +456,14 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(1, 128, 6)]
     [InlineData(2, 512, 9)]
     [InlineData(2, 32, 1)]
-    public void QuantRound_Mlx(int mode, int width, int rows) => CheckQuantRound(Mlx(), "mlx", mode, width, rows);
+    public void QuantRound_Mlx(int mode, int width, int rows) => OnMlx(ex => CheckQuantRound(ex, "mlx", mode, width, rows), device: true);
 
     [CudaTheory]
     [InlineData(0, 512, 9)]
     [InlineData(1, 128, 6)]
     [InlineData(2, 512, 9)]
     [InlineData(2, 32, 1)]
-    public void QuantRound_Cuda(int mode, int width, int rows) => CheckQuantRound(Cuda(), "cuda", mode, width, rows);
+    public void QuantRound_Cuda(int mode, int width, int rows) => OnCuda(ex => CheckQuantRound(ex, "cuda", mode, width, rows), device: true);
 
     // ------------------------------------------------------------------ PoolMax1d
 
@@ -505,13 +522,13 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(2049 * 8 - 3, 3, 8, true)]
     [InlineData(1000, 2, 128, false)]
     [InlineData(7, 4, 3, true)]
-    public void PoolMax1d_Mlx(int cols, int rows, int block, bool pinned) => CheckPoolMax(Mlx(), "mlx", cols, rows, block, pinned);
+    public void PoolMax1d_Mlx(int cols, int rows, int block, bool pinned) => OnMlx(ex => CheckPoolMax(ex, "mlx", cols, rows, block, pinned), device: true);
 
     [CudaTheory]
     [InlineData(2049 * 8 - 3, 3, 8, true)]
     [InlineData(1000, 2, 128, false)]
     [InlineData(7, 4, 3, true)]
-    public void PoolMax1d_Cuda(int cols, int rows, int block, bool pinned) => CheckPoolMax(Cuda(), "cuda", cols, rows, block, pinned);
+    public void PoolMax1d_Cuda(int cols, int rows, int block, bool pinned) => OnCuda(ex => CheckPoolMax(ex, "cuda", cols, rows, block, pinned), device: true);
 
     // ------------------------------------------------------------------ Argsort / TopK
 
@@ -608,7 +625,8 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(2048, 2, true)]
     [InlineData(4100, 2, true)]
     [InlineData(7, 5, false)]
-    public void Argsort_Cuda(int cols, int rows, bool ties) => CheckArgsort(Cuda(), "cuda", cols, rows, ties, exactTies: true);
+    public void Argsort_Cuda(int cols, int rows, bool ties)
+        => OnCuda(ex => CheckArgsort(ex, "cuda", cols, rows, ties, exactTies: true), device: cols <= TensorSharp.Cuda.CudaGraphKernels.TopKWideMaxPicks);
 
     public static IEnumerable<object[]> TopKCases()
     {
