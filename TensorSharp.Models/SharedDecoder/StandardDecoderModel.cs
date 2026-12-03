@@ -788,7 +788,10 @@ namespace TensorSharp.Models
                 InitCaches(initial, maxContext);
                 InitRecurrentStates();
                 if (IsGgmlBackend)
+                {
                     PlanExpertPlacement();
+                    UploadDeviceExperts();
+                }
                 StartHostWarm();
                 PreReplicateNormWeights();
                 Console.WriteLine($"  Placement: {_mesh.Describe()} (shared decoder runtime).");
