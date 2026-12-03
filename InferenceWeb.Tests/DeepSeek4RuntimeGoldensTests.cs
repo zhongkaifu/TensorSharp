@@ -245,9 +245,11 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         // The Q8_0 spread a lane's gates scale with: its legacy chunking spread (MLX: the recorded cross-backend median); on the
         // managed lane, whose legacy chunking spread is 0 by construction (its products are row-independent), the floor 1e-3.
         double baseSpread = backend == BackendType.Mlx ? 2.7e-2 : backend == BackendType.Cpu ? Math.Max(spread, 1e-3) : spread;
-        // MLX (no legacy lane, TF32 products on M5) on V4.1: no tighter than the legacy implementations' own median distance at
-        // these outputs (where every frozen lane read the same tokens).
-        if (backend == BackendType.Mlx && v41 && sensitivity.Any(x => x > 0))
+        // MLX (no legacy lane, TF32 products on M5) on V4.1, and the direct-CUDA lane, whose legacy engine's V4.1 products are
+        // row-independent (its chunking spread is 0, as the managed lane's): no tighter than the legacy implementations' own median
+        // distance at these outputs (where every frozen lane read the same tokens).
+        bool floorLane = v41 && (backend == BackendType.Mlx || (backend == BackendType.Cuda && spread == 0));
+        if (floorLane && sensitivity.Any(x => x > 0))
             baseSpread = Math.Max(baseSpread, sensitivity.Where(x => x > 0).OrderBy(x => x).ElementAt(sensitivity.Count(x => x > 0) / 2));
         string designMedian = median <= baseSpread ? "PASS" : "FAIL";
         if (backend == BackendType.Cpu)
@@ -273,16 +275,6 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
             Assert.True(runtimeExact <= ManagedQ8NonInferiority * legacyExact,
                 $"{caseName}: {runtimeExact:E3} from the exact arithmetic, the legacy {legacyExact:E3} (above {ManagedQ8NonInferiority}x)");
             baseSpread = Math.Max(baseSpread, legacyExact);
-        }
-        else if (v41 && backend != BackendType.Mlx)
-        {
-            // V4.1 on a GGML lane: the legacy and the runtime are two implementations of a step-function model (the trained cache
-            // rounding), each at the lane's own noise floor (the runtime's measured chunking spread is the legacy's on every Mac
-            // lane, RuntimeChunkingSpreadOn*); two such differ by about sqrt(2) times it, so the median is held there.
-            double allowance = Math.Sqrt(2) * baseSpread;
-            output.WriteLine($"{caseName}: V4.1 median {median:E3}: design gate {designMedian} ({baseSpread:E2}), two-implementation allowance " +
-                $"{(median <= allowance ? "PASS" : "FAIL")} ({allowance:E2})");
-            Assert.True(median <= allowance, $"{caseName}: median relL2 {median:E3} above sqrt(2) x {baseSpread:E2} ({where})");
         }
         else
             Assert.True(median <= baseSpread, $"{caseName}: median relL2 {median:E3} above {baseSpread:E2} ({where})");
