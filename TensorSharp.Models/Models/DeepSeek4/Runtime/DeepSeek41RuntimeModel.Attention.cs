@@ -296,7 +296,7 @@ namespace TensorSharp.Models
             int score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, indexerMask });   // [padded, count]
             if (layer == _candidateSource && visible > (long)_candidateTopK * _candidateBlock)
                 _candidates[s] = CandidateMask(step, s, score, visibleMask, padded);
-            int picks = step.Op(GraphOp.TopK, stackalloc[] { score }, stackalloc long[] { Math.Min(padded, _indexerTopK) });
+            int picks = RowPicks(step, score, Math.Min(padded, _indexerTopK));
             // The legacy's build_top_k_mask: every pick keeps the visibility mask's value (a candidate-pruned visible row a pick
             // still reaches is attended, as the legacy's).
             return _selections[(ix, s)] = step.Op(GraphOp.TopKMask, stackalloc[] { visibleMask, picks }, stackalloc long[] { 0, 0, 0 });
@@ -315,7 +315,7 @@ namespace TensorSharp.Models
             var pins = new int[count];
             for (int i = 0; i < count; i++) pins[i] = start + i;
             int pooled = step.Op(GraphOp.PoolMax1d, stackalloc[] { score, step.InputI32(pins, count) }, stackalloc long[] { block });   // [blocks, count]
-            int picks = step.Op(GraphOp.TopK, stackalloc[] { pooled }, stackalloc long[] { Math.Min(_candidateTopK, blocks) });
+            int picks = RowPicks(step, pooled, Math.Min(_candidateTopK, blocks));
             var cells = new int[(long)block * blocks];
             for (int i = 0; i < cells.Length; i++) cells[i] = i;
             return step.Op(GraphOp.TopKMask, stackalloc[] { visibleMask, picks, pooled, step.InputI32(cells, block, blocks) },
