@@ -246,7 +246,9 @@ namespace TensorSharp.Models
 
         private bool IsHeadWeight(string name) =>
             name.StartsWith("output", StringComparison.Ordinal) ||
-            (name == "token_embd.weight" && LayerPlacement != null && !LayerPlacement.IsFirst);
+            (name == "token_embd.weight" && LayerPlacement != null && !LayerPlacement.IsFirst) ||
+            // A family-block drafter's heads (its programs run on the head's stage).
+            (_drafterWeightsWithHead && name.StartsWith(DFlashConfig.WeightPrefix, StringComparison.Ordinal));
 
         /// <summary>A multi-node pipeline loads only this node's layers (plus the embedding on
         /// the first stage and the head on the last).</summary>
@@ -286,7 +288,8 @@ namespace TensorSharp.Models
         {
             if (LayerSplitPlan.TryGetLayer(name, out int layer))
                 return layer < Config.NumLayers ? _mesh.StageOf(layer) : _mesh.Stages - 1;
-            return name.StartsWith("output", StringComparison.Ordinal) ? _mesh.Stages - 1 : 0;
+            return name.StartsWith("output", StringComparison.Ordinal)
+                || (_drafterWeightsWithHead && name.StartsWith(DFlashConfig.WeightPrefix, StringComparison.Ordinal)) ? _mesh.Stages - 1 : 0;
         }
 
         // ---------------------------------------------------------------- sharding

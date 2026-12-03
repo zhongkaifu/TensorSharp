@@ -2144,10 +2144,13 @@ namespace TensorSharp.Models
             // The DFlash rings' follow taps the drafter's target layers' rows and writes the rings once it has them all.
             DFlashFollowPlan dflash = request.FollowDFlash;
             int[] targets = null, taps = null;
+            // Under a whole-layer split the head's stage taps the drafter's rows (its targets are there: a family-block drafter's
+            // placement checks it); the stages before it hand the rows on.
+            if (dflash != null && !head && _mesh.Stages > 1) dflash = null;
             if (dflash != null)
             {
-                if (from != 0 || to != Config.NumLayers || !head)
-                    throw new InvalidOperationException("The drafter's rings follow a step over the whole stack.");
+                if (to != Config.NumLayers || !head || Array.Exists(DFlashSettings.TargetLayerIds, t => t < from))
+                    throw new InvalidOperationException("The drafter's rings follow a step over the whole stack (or the head's stage holding its targets).");
                 targets = DFlashSettings.TargetLayerIds;
                 taps = new int[targets.Length];
                 Array.Fill(taps, -1);
@@ -2270,12 +2273,12 @@ namespace TensorSharp.Models
                         h[r] = EmitLastRows(steps[r], h[r], width);
                         steps[r].PruneToLastRows();
                     }
-                for (int c = 0; c < request.CaptureLayers.Length; c++)
-                    if (request.CaptureLayers[c] == layer)
-                        outputs.Captures[c] = EmitCaptureOutput(lead, h[0], request, layer);
-                if (TapDFlashFollow(lead, h[0], layer, walk.DFlashTargets, walk.DFlashTaps))
-                    EmitDFlashFollow(lead, walk.DFlashTaps, walk.DFlash);
+                // The captures and the DFlash rings' taps of the stream entering the layer: before its prologue, or after it where
+                // the family's drafter reads the prologue's result (CapturesFollowLayerPrologue).
+                bool afterPrologue = CapturesFollowLayerPrologue;
+                if (!afterPrologue) EmitLayerCaptures(lead, h[0], layer, request, walk, ref outputs);
                 for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
+                if (afterPrologue) EmitLayerCaptures(lead, h[0], layer, request, walk, ref outputs);
                 if (_hasMixer[layer])
                 {
                     for (int r = 0; r < ranks; r++)
@@ -2372,6 +2375,17 @@ namespace TensorSharp.Models
             var last = new int[n];
             for (int s = 0; s < n; s++) last[s] = step.First[s] + step.Counts[s] - 1;
             return step.Op(GraphOp.GetRows, x, step.ConstantInputI32(last, n));
+        }
+
+        /// <summary>The captures of <paramref name="layer"/> the request asks for and the DFlash rings' taps there, from the stream
+        /// <paramref name="h"/> (<see cref="EmitBlocks"/>).</summary>
+        private void EmitLayerCaptures(GraphStep lead, int h, int layer, GraphRequest request, in BlockWalk walk, ref StepOutputs outputs)
+        {
+            for (int c = 0; c < request.CaptureLayers.Length; c++)
+                if (request.CaptureLayers[c] == layer)
+                    outputs.Captures[c] = EmitCaptureOutput(lead, h, request, layer);
+            if (TapDFlashFollow(lead, h, layer, walk.DFlashTargets, walk.DFlashTaps))
+                EmitDFlashFollow(lead, walk.DFlashTaps, walk.DFlash);
         }
 
         /// <summary>Tap the stream <paramref name="h"/> entering <paramref name="layer"/> (the stack's end at NumLayers) for
@@ -4142,7 +4156,7 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual void EmitRouter(GraphStep step, int layer, int x, int logits, in ExpertRouter router, out int selected, out int weights)
         {
-            int rows = step.Rows, k = _expertsUsed;
+            int rows = step.Rows, k = ExpertsUsedOf(layer);
             int probs = router.Gating switch
             {
                 GraphMoeGating.Softmax => step.Op(GraphOp.SoftMaxExt, logits),
@@ -4157,8 +4171,9 @@ namespace TensorSharp.Models
                 int ranked = router.SelectionBias != null ? step.Op(GraphOp.Add, probs, step.Weight(router.SelectionBias)) : probs;
                 selected = step.Op(GraphOp.TopK, stackalloc[] { ranked }, stackalloc long[] { k });     // [K, rows]
             }
-            weights = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, _numExperts, rows), selected); // [1, K, rows]
-            if (NormalizeExpertWeights)
+            weights = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, ExpertCountOf(layer), rows), selected); // [1, K, rows]
+            // A drafter stage's one expert a row keeps its weight (the legacy DSpark's rule).
+            if (NormalizeExpertWeights && (k > 1 || layer < Config.NumLayers))
             {
                 // llama.cpp's build_moe_ffn chain with its closing scale, which ggml-metal runs as one kernel with the
                 // softmax and top-k. Neither the clamp nor the scale changes a value (K of the softmax weights sum far
@@ -4186,7 +4201,7 @@ namespace TensorSharp.Models
         private int EmitMoe(GraphStep step, int layer, int x)
         {
             string p = LayerName(layer, "");
-            int rows = step.Rows, hidden = Config.HiddenSize, k = _expertsUsed;
+            int rows = step.Rows, hidden = Config.HiddenSize, k = ExpertsUsedOf(layer);
             ExpertRouter router = MoeRouter(layer);
             float limit = ExpertSwigluLimit(layer);
             // The shared expert reads only x and is read only at the end: a region an executor may run beside the router and
@@ -4260,7 +4275,7 @@ namespace TensorSharp.Models
                     step.RecordRoutes(step.Output(step.Op(GraphOp.Cont, selected), (long)k * rows), layer);   // the top-K is a view of the sort
                 int down;
                 if (ExactFloatExperts(step, p))
-                    down = EmitExactFloatExperts(step, p, x, selected, limit);
+                    down = EmitExactFloatExperts(step, p, x, selected, limit, k);
                 else
                 {
                     int input = step.Reshape(x, hidden, 1, rows);
@@ -4315,9 +4330,9 @@ namespace TensorSharp.Models
         /// gathered matrices cost rows x K x in x out floats: an F32 stack is a test fixture's (real checkpoints quantize their
         /// experts). [hidden, K, rows], before the route weights.
         /// </summary>
-        private int EmitExactFloatExperts(GraphStep step, string p, int x, int selected, float limit)
+        private int EmitExactFloatExperts(GraphStep step, string p, int x, int selected, float limit, int k)
         {
-            int rows = step.Rows, k = _expertsUsed;
+            int rows = step.Rows;
             long hidden = Config.HiddenSize;
             int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                       // I32 [K rows] (the top-K: a view)
             int Gathered(string name)
