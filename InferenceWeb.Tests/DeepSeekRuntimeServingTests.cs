@@ -516,10 +516,10 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// to the legacy's frozen <c>@yoco</c> outputs; the replay layers were cut in the slot steps.
     /// </summary>
     [Theory]
-    [InlineData("managed", 1)]
-    [InlineData("managed", 2)]
-    [InlineData("ggml", 1)]
-    public void YocoInTheSlotEnginesChunksEqualsYocoInTheModelsCalls(string executor, int stages)
+    [InlineData("managed", 1, false)]
+    [InlineData("managed", 2, false)]
+    [InlineData("ggml", 1, false)]
+    public void YocoInTheSlotEnginesChunksEqualsYocoInTheModelsCalls(string executor, int stages, bool pipelined)
     {
         BackendType backend = BackendOf(executor);
         using var _ = KvF16();
@@ -539,8 +539,11 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
                 forwards = calls.Select(c => (float[])model.Forward(c).Clone()).ToList();
             List<float[]> steps;
             int cutSteps;
+            int pipelinedPrompts;
             using (StandardDecoderModel model = Create("v41", backend, yoco: true, stages: stages))
             {
+                // The stages' pipelined prompt (the VMs' ggml_cuda layer split runs a lone prompt so).
+                model.PipelinedPromptForTests = pipelined;
                 model.EnsureSequenceSlot("r", t.Length + 1);
                 steps = new List<float[]>();
                 int start = 0;
@@ -552,13 +555,105 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
                     start += call.Length;
                 }
                 cutSteps = model.ReplayCutSteps;
+                pipelinedPrompts = model.PipelinedSlotPrompts;
             }
+            if (pipelined) Assert.True(pipelinedPrompts > 0, "the prompt did not run pipelined over the stages");
             string label = cuts.Length == 0 ? "one call" : "calls of 37, 300 and the rest";
             double worst = Enumerable.Range(0, steps.Count).Max(i => RelL2(steps[i], forwards[i]));
-            output.WriteLine($"v41 {backend} YOCO{(stages > 1 ? $" on {stages} stages" : "")}, the long prompt in {label}: slot steps vs model forwards worst relL2 {worst:E3}; {cutSteps} steps cut");
+            output.WriteLine($"v41 {backend} YOCO{(stages > 1 ? $" on {stages} stages" : "")}{(pipelined ? $" (pipelined: {pipelinedPrompts} prompts)" : "")}, the long prompt in {label}: slot steps vs model forwards worst relL2 {worst:E3}; {cutSteps} steps cut");
             Assert.True(cutSteps > 0, "the slot engine's prompt steps were never cut");
             for (int i = 0; i < steps.Count; i++)
                 Assert.True(steps[i].AsSpan().SequenceEqual(forwards[i]), $"v41 {backend} YOCO ({label}) output {i}: {RelL2(steps[i], forwards[i]):E3} apart");
+        }
+    }
+
+    /// <summary>
+    /// A lone prompt over whole-layer stages runs pipelined (the VMs' ggml_cuda layer split: wavefronts of 256-row chunks, then the
+    /// last row alone) and answers bit for bit as the stages' steps one after another over the same rows (rings of 256-row steps,
+    /// a 1,025-token prompt: four 256-row steps and the last row either way), exact and under YOCO: each chunk's KV-source rows
+    /// reach the later stages' mirrors (the stage extra, which the pipelined wavefronts had dropped: a later stage's ratio-2
+    /// layers read stale compressed rows, 8e-2 apart), and YOCO's replay cuts the chunks in the stage holding the replay layer
+    /// (the pipelined steps had run every row, said once: "row replay is off for steps over layers 0..1 alone").
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ThePipelinedPromptOverStagesEqualsTheStagesStepByStep(bool yoco)
+    {
+        using var _ = KvF16();
+        int[] t = Tokens(1025 + DeepSeekGoldens.DecodeSteps, 0x2545F491u);
+        List<float[]> Run(bool pipelined, out int cuts, out int pipelinedPrompts)
+        {
+            StandardDecoderModel.RingGeometryForTests.Value = (256, 256);
+            try
+            {
+                using StandardDecoderModel model = Create("v41", BackendType.Cpu, yoco, stages: 2);
+                model.PipelinedPromptForTests = pipelined;
+                model.EnsureSequenceSlot("r", t.Length + 1);
+                var rows = new List<float[]>();
+                var logits = new float[1][];
+                Assert.True(model.TryForwardUnified(new[] { "r" }, new[] { t[..1025] }, new[] { 0 }, logits));
+                rows.Add((float[])logits[0].Clone());
+                for (int p = 1025; p < t.Length; p++)
+                {
+                    Assert.True(model.TryForwardUnified(new[] { "r" }, new[] { new[] { t[p] } }, new[] { p }, logits));
+                    rows.Add((float[])logits[0].Clone());
+                }
+                cuts = model.ReplayCutSteps;
+                pipelinedPrompts = model.PipelinedSlotPrompts;
+                return rows;
+            }
+            finally { StandardDecoderModel.RingGeometryForTests.Value = null; }
+        }
+        List<float[]> stepped = Run(pipelined: false, out int steppedCuts, out int steppedPrompts);
+        List<float[]> pipelinedRows = Run(pipelined: true, out int pipelinedCuts, out int prompts);
+        double worst = Enumerable.Range(0, stepped.Count).Max(i => RelL2(stepped[i], pipelinedRows[i]));
+        output.WriteLine($"v41{(yoco ? " YOCO" : "")} on 2 stages: the pipelined prompt ({prompts} prompts, {pipelinedCuts} cut steps) vs the stages step " +
+            $"by step ({steppedCuts} cut steps): worst relL2 {worst:E3} over {stepped.Count} outputs");
+        Assert.True(prompts > 0 && steppedPrompts == 0, "the prompt did not run pipelined (or the stepped arm did)");
+        if (yoco) Assert.True(pipelinedCuts > 0 && pipelinedCuts == steppedCuts, $"the pipelined prompt cut {pipelinedCuts} steps, the stepped {steppedCuts}");
+        for (int i = 0; i < stepped.Count; i++)
+            Assert.True(stepped[i].AsSpan().SequenceEqual(pipelinedRows[i]), $"output {i}: the pipelined prompt answers {RelL2(stepped[i], pipelinedRows[i]):E3} apart");
+    }
+
+    /// <summary>
+    /// V4.1's index sources select by their own ratio's rows (ratio 1 past 512 positions, ratio 2 past 1,024 on the fixture), and
+    /// each combination is its own graph: a prompt crossing both boundaries in rounds of one shape (1,537 tokens: three 512-row
+    /// rounds and a last row; its third round the first where the ratio-2 sources select) and decode steps past a 1,025-token
+    /// prompt (its last row the 1-row step before the ratio-2 sources select) answer as the same tokens in calls of other shapes,
+    /// within the F32 fixture's chunking spread. The family's variant had said only "some source selects": the third round ran
+    /// on the second's graph, which the managed executor's plan had freed a node of (and a cached GGML graph would have attended
+    /// the ratio-2 rows densely).
+    /// </summary>
+    [Theory]
+    [InlineData("managed")]
+    [InlineData("ggml")]
+    public void SelectionBoundariesOfEachRatioRunTheirOwnGraphs(string executor)
+    {
+        BackendType backend = BackendOf(executor);
+        using var _ = KvF16();
+        foreach (int prompt in new[] { 1537, 1025 })
+        {
+            int[] t = Tokens(prompt + 4, 0x1F83D9ABu);
+            List<float[]> Run(int[] cuts)
+            {
+                using StandardDecoderModel model = Create("v41-f32", backend);
+                var outputs = new List<float[]>();
+                int at = 0;
+                float[] last = null;
+                foreach (int length in cuts.Append(prompt - cuts.Sum()))
+                {
+                    last = model.Forward(t[at..(at + length)]);
+                    at += length;
+                }
+                outputs.Add((float[])last.Clone());
+                for (int p = prompt; p < t.Length; p++) outputs.Add((float[])model.Forward(new[] { t[p] }).Clone());
+                return outputs;
+            }
+            List<float[]> whole = Run(Array.Empty<int>()), other = Run(new[] { 1000, 24 });
+            double worst = Enumerable.Range(0, whole.Count).Max(i => RelL2(whole[i], other[i]));
+            output.WriteLine($"v41-f32 {backend}: a {prompt}-token prompt in one call vs calls of 1000, 24 and the rest, then 4 decode steps: worst relL2 {worst:E3}");
+            Assert.True(worst <= 5e-3, $"{prompt}-token prompt: {worst:E3} between the chunkings (a step on another selection's graph)");
         }
     }
 
