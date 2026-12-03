@@ -466,9 +466,47 @@ Order: S0 -> S1 -> S2 -> S3 -> S4, then S5 / S6 / S7 in parallel (S6 and S7 on t
 Total about **57 agent-days**; the VM is the bottleneck from S5 on (two 4x A40 boxes: one runs suites while the other
 measures). Legacy stays reachable only through the oracle test seam between S10 and S11 (no user switch).
 
+### 7.1 S1b and S2 status (Mac part)
+
+**S1b, the runtime hooks** (shared code; every existing family's program unchanged, `RuntimeFamilyDigestTests`):
+
+| Hook | Where | What it does |
+|---|---|---|
+| `ValueIsKey(layer)` | `StandardDecoderModel.cs`, `.Graph.cs` | a layer's values are its rotated keys: no V tensor (slot sizing, growth, copies, checkpoints and files count one), no V writes, the attention reads the K window for V; `FlatValueCaches` hands the K tensor to `KvBlockTransfer`, which moves each storage once; graph-only |
+| `ExtraCaches(layer)` -> `ExtraCache(Width, Ratio)` | `StandardDecoderModel.cs`, `.Checkpoints.cs`, `.Slots.cs`, `.SlidingRings.cs` | generalizes `ExtraKeyCacheWidth`: any number of extra caches a layer, each one row per `Ratio` cells (`ceil(cells / ratio)` rows); `CacheCells` sizes them, growth/copies clamp to the rows both sides hold, checkpoint files carry each cache's own rows (format 7 when a ratio exceeds 1); a model with extra caches offers no K/V block snapshots (they are not pages) |
+| `LayerStatesKeepTruncation(cached, target)` | `.Recurrent.cs`, `StandardDecoderModel.cs` | a stack whose per-sequence states are addressed by position rewinds where the family says its states still hold the target's window (default: length or zero only, as before) |
+| `ExpertRouter` + `MoeRouter(layer)`, `EmitRouter`, `EmitGivenRoutes` | `.Graph.cs`, `TensorSharp.Core/Graph/GraphMoeRouting.cs` | the router's gating (`GraphMoeGating`: softmax, sigmoid, sqrt-softplus), a selection bias (ranks only; the weights are the unbiased scores), given routes (hash layers), a weight scale after renormalization; `RoutedExperts` / `MoeSelect` regions carry them (Ip[2..4], Fp[0..1], `GraphMoeRoutingParams`) only for a non-default router, so every existing region is unchanged, and MLX and CUDA decline those regions (their ops run) until S5 serves them |
+| `ExpertSwigluLimit` / `SharedExpertSwigluLimit` (`ClampedSwiglu`) | `.Graph.cs` | `swiglu_clamped`: gate `min(gate, L)`, up `clamp(up, -L, L)`; host-served experts with a clamp are refused at the first step (the host seam's kind 4 is not written yet) |
+| `AttentionOutputWeight(layer)` | `.Graph.cs` | the output projection's weight (DeepSeek: `attn_output_b` after its grouped `attn_output_a` in `EmitAttentionOutput`) |
+
+**S2, `DeepSeek4RuntimeModel`** (`TensorSharp.Models/Models/DeepSeek4/Runtime/`, reachable through
+`DeepSeek4Architecture.CreateRuntimeModel`; the descriptor still builds the legacy): HC streams with Sinkhorn mixing and
+the V4 head mixer; q low-rank + weightless per-head RMS; one 512-wide K=V head (F16-rounded in the graph, as the cache
+holds it); NORM rotary on the last 64 dims (raw / compressed parameter sets, YaRN with its magnitude cancelled); sinks;
+the inverse rotary as `S R(theta) S` (odd elements negated around the forward rotary: bit for bit `rope_ext_back`, no
+negative positions); grouped output LoRA (`attn_output_a` split per group at load, views of the quantized bytes);
+the raw window read from the slot's sliding ring with the family's own cell -> position mask; CSA (ratio 4, overlapping,
+APE) and HCA (ratio 128) compressors writing compressed caches (`ExtraCaches`), their last window rows a per-sequence
+state (`CompressorState`, F32, by position); the lightning indexer's top-k over the CSA rows (dense while every visible
+row fits, `EmissionVariant`); sqrt-softplus routing with the selection bias, hash-routed layers from `ffn_gate_tid2eid`
+(read at load, routes per step from `StepTokens`), clamped SwiGLU on routed and shared experts. Rewinds within the
+compressors' reach (`LayerStatesKeepTruncation`) are bit-exact against a fresh prefill.
+
+Gates and numbers: s2-report (scratch) and the PR body; the bounds adopted beyond §6.1 are listed there with the
+evidence (the legacy's own CPU implementations disagree by 1.41e-4 at the F32 `sparse` case's last output; the
+managed lane's Q8_0 arithmetic is held non-inferior to the legacy's distance from the exact arithmetic; isolated
+router/indexer flips are allowed as the legacy's own lanes show them).
+
 ## 8. Decisions
 
-| # | Decision | Recommendation |
+Decided by the coordinator on 2026-12-02/03 (binding for every stage): D1-D15 as recommended, with D3's fallback (an
+expert-only placement becomes a runtime TP variant for every MoE family, never a DeepSeek switch), D8 removing
+`TS_DSV41_ENGRAM_DEVICE` (automatic placement only, Engram priced like experts), D12 ported onto the runtime's distributed
+groups (stop and estimate if the extension is far larger than a few agent-days); no CPU lanes on the VMs (CI compares
+linux-x64 against the arm64 frozen lanes within the provisional bound, justified from the PR's CI run); the VM agent froze
+the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
+
+| # | Decision | Recommendation (decided as recommended) |
 |---|---|---|
 | D1 | Raw ring geometry: the runtime's `128 + 512`-row rings (512-row prompt steps) or the legacy's `pad256(128 + ubatch)` with ubatch 256 (V4.1) / 1024 (V4) | **Measure in S5, choose per backend** (Glimmer D1's rule): keep the runtime's unless prefill is > 2% slower on a lane; a family hook sets the step width in a DEFAULT CHANGE commit |
 | D2 | V4 `--tp` (legacy refuses) | **Enable** through per-rank graphs (a SharedRuntime contract cannot declare less); validated in S8 on 4x A40 with the 0731 checkpoint |

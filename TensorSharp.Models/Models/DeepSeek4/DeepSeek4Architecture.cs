@@ -12,6 +12,15 @@ namespace TensorSharp.Models
     /// <summary>DeepSeek V4 (Flash) architecture plug-in.</summary>
     internal static class DeepSeek4Architecture
     {
+        /// <summary>
+        /// The V4 text decoder on the shared decoder runtime (<see cref="DeepSeek4RuntimeModel"/>, docs/design/deepseek-unified.md
+        /// stage S2). The descriptor's factory still builds the legacy <see cref="DeepSeek4Model"/> until the switch (stage S10);
+        /// tests and validation tools build the runtime family here.
+        /// </summary>
+        internal static ModelBase CreateRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
+            int layerSplitDegree = 1)
+            => new DeepSeek4RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree);
+
         public static ModelArchitectureDescriptor Descriptor { get; } = new()
         {
             Id = "deepseek4",

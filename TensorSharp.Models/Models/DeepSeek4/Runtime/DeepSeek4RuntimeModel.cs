@@ -1,0 +1,422 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using TensorSharp.GGML;
+using TensorSharp.Graph;
+
+namespace TensorSharp.Models
+{
+    /// <summary>
+    /// DeepSeek V4 (GGUF <c>deepseek4</c>) on the shared decoder runtime (docs/design/deepseek-unified.md, stage S2): the text
+    /// decoder of <see cref="DeepSeek4Model"/>'s engines as graph programs every executor plugin runs.
+    /// <list type="bullet">
+    /// <item><b>Hyper-connections</b> (<c>hc</c> streams of the hidden row): a block reads
+    /// <c>mixes = hc_fn · rms(streams)</c>, its pre gate <c>sigmoid(mixes[0..hc) s0 + b) + eps</c>, its post gate
+    /// <c>2 sigmoid(mixes[hc..2hc) s1 + b)</c> and the Sinkhorn-normalized stream mix (<c>ggml_dsv4_hc_comb</c>), collapses the
+    /// streams by the pre gate (<c>ggml_dsv4_hc_pre</c>) and RMS-norms the row; its output joins the streams as
+    /// <c>out · post + comb · streams</c> (<c>ggml_dsv4_hc_post</c>). The head mixes the streams with <c>output_hc_*</c>.</item>
+    /// <item><b>Attention</b> (DeepSeek4RuntimeModel.Attention.cs): a low-rank query (<c>attn_q_a</c>, its norm, <c>attn_q_b</c>)
+    /// with a weightless per-head RMS norm, one 512-wide K=V head (<c>attn_kv</c>, its norm), a NORM rotary on the last
+    /// <c>rope.dimension_count</c> dims (raw layers at <c>rope.freq_base</c>; compressed layers at
+    /// <c>compress_rope_freq_base</c> with YaRN), the sinks, the inverse rotary on the output and a grouped low-rank output
+    /// (<c>attn_output_a</c> by group, <c>attn_output_b</c>). Every layer attends its raw window (<c>sliding_window</c>
+    /// tokens); a CSA layer (compress ratio 4) also its indexer's top-k compressed rows, an HCA layer (ratio 128) every one.</item>
+    /// <item><b>MoE</b>: sqrt(softplus) gating in F32, the top K by score plus <c>exp_probs_b</c> (hash-routed layers by
+    /// <c>ffn_gate_tid2eid[token]</c>), weights the picked scores renormalized and scaled by <c>expert_weights_scale</c>,
+    /// SwiGLU clamped at <c>swiglu_clamp_exp</c> / <c>swiglu_clamp_shexp</c>, plus the shared expert.</item>
+    /// </list>
+    /// Until the switch (stage S10) the descriptor builds the legacy model; tests build this one through
+    /// <see cref="DeepSeek4Architecture.CreateRuntimeModel"/>.
+    /// </summary>
+    internal sealed partial class DeepSeek4RuntimeModel : StandardDecoderModel
+    {
+        private const string Family = "DeepSeek V4 (shared decoder runtime)";
+
+        private readonly int _hc;
+        private readonly int _sinkhornIters;
+        private readonly float _hcEps;
+        private readonly int _headDim;
+        private readonly int _ropeDims;
+        private readonly int _qLora;
+        private readonly int _oLora;
+        private readonly int _oGroups;
+        private readonly int _window;
+        private readonly int[] _ratios;
+        private readonly int _hashLayers;
+        private readonly float[] _clampExp;
+        private readonly float[] _clampShared;
+        private readonly float _expertWeightsScale;
+        private readonly int _indexerHeads;
+        private readonly int _indexerDim;
+        private readonly int _indexerTopK;
+        private readonly RotarySpec _ropeRaw;
+        private readonly RotarySpec _ropeCompressed;
+
+        /// <summary>Hash-routed layers' expert table [vocab, K] (<c>ffn_gate_tid2eid</c>), read at load: a row's experts by its
+        /// token id.</summary>
+        private readonly Dictionary<int, int[]> _tokenExperts = new();
+
+        /// <summary>The hyper-connection scales (<c>hc_*_scale</c>, three each) on the host: they are ops' scalars.</summary>
+        private readonly Dictionary<string, float[]> _hcScales = new();
+
+        internal DeepSeek4RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
+            int layerSplitDegree = 1)
+            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
+        {
+            string arch = _gguf.GetString("general.architecture") ?? "deepseek4";
+            if (arch != "deepseek4")
+            {
+                Dispose();
+                throw new NotSupportedException($"{Family} serves deepseek4 checkpoints, not '{arch}'.");
+            }
+            Config = new ModelConfig { Architecture = arch };
+            ParseBaseConfig();
+            string a = arch + ".";
+            int layers = Config.NumLayers;
+            _hc = (int)_gguf.GetUint32(a + "hyper_connection.count", 4);
+            _sinkhornIters = (int)_gguf.GetUint32(a + "hyper_connection.sinkhorn_iterations", 20);
+            _hcEps = _gguf.GetFloat32(a + "hyper_connection.epsilon", 1e-6f);
+            _headDim = (int)_gguf.GetUint32(a + "attention.key_length");
+            _ropeDims = (int)_gguf.GetUint32(a + "rope.dimension_count");
+            _qLora = (int)_gguf.GetUint32(a + "attention.q_lora_rank");
+            _oLora = (int)_gguf.GetUint32(a + "attention.output_lora_rank");
+            _oGroups = (int)_gguf.GetUint32(a + "attention.output_group_count");
+            _window = (int)_gguf.GetUint32(a + "attention.sliding_window");
+            _ratios = _gguf.GetInt32Array(a + "attention.compress_ratios") ?? Array.Empty<int>();
+            _hashLayers = (int)_gguf.GetUint32(a + "hash_layer_count", 0);
+            _clampExp = _gguf.GetFloatArray(a + "swiglu_clamp_exp") ?? Array.Empty<float>();
+            _clampShared = _gguf.GetFloatArray(a + "swiglu_clamp_shexp") ?? _clampExp;
+            _expertWeightsScale = _gguf.GetFloat32(a + "expert_weights_scale", 1f);
+            _indexerHeads = (int)_gguf.GetUint32(a + "attention.indexer.head_count", 0);
+            _indexerDim = (int)_gguf.GetUint32(a + "attention.indexer.key_length", 0);
+            _indexerTopK = (int)_gguf.GetUint32(a + "attention.indexer.top_k", 0);
+            int valueDim = Config.ValueLength > 0 ? Config.ValueLength : _headDim;
+            string problem =
+                _hc < 2 ? $"{_hc} hyper-connection streams (the runtime family needs 2 or more)"
+                : _headDim <= 0 || valueDim != _headDim ? $"key width {_headDim} and value width {valueDim} (one K=V head)"
+                : Config.NumKVHeads != 1 ? $"{Config.NumKVHeads} KV heads (one shared K=V head)"
+                : _ropeDims <= 0 || _ropeDims > _headDim || (_ropeDims & 1) != 0 ? $"rotary over {_ropeDims} of {_headDim} dims"
+                : _oGroups <= 0 || Config.NumHeads % _oGroups != 0 ? $"{Config.NumHeads} heads in {_oGroups} output groups"
+                : _window <= 0 ? "no sliding window"
+                : _ratios.Length < layers ? $"{_ratios.Length} compress ratios for {layers} layers"
+                : Enumerable.Range(0, layers).FirstOrDefault(l => _ratios[l] is not (0 or CsaRatio or HcaRatio), -1) is var bad and >= 0
+                    ? $"compress ratio {_ratios[bad]} on layer {bad} (V4 has 0, {CsaRatio} and {HcaRatio})"
+                : _ratios.Take(layers).Contains(CsaRatio) && (_indexerHeads <= 0 || _indexerDim < _ropeDims || _indexerTopK <= 0)
+                    ? $"a lightning indexer of {_indexerHeads} heads of {_indexerDim} and top-k {_indexerTopK}"
+                : null;
+            if (problem != null)
+            {
+                Dispose();
+                throw new NotSupportedException($"{Family}: {problem}.");
+            }
+
+            // NORM (GPT-J pair) rotary of the last rope.dimension_count dims; the compressed layers' set carries YaRN, its
+            // magnitude cancelled (dsv4_rope_attn_factor: attn_factor 1 / (1 + 0.1 ln(1 / freq_scale)), which rope_yarn
+            // multiplies back).
+            _ropeRaw = new RotarySpec(_ropeDims, neoX: false, Config.RopeBase);
+            float yarnFactor = _gguf.GetFloat32(a + "rope.scaling.factor", 0f);
+            float compressBase = _gguf.GetFloat32(a + "attention.compress_rope_freq_base", 10000f);
+            if (yarnFactor > 0f)
+            {
+                float freqScale = 1f / yarnFactor;
+                _ropeCompressed = new RotarySpec(_ropeDims, neoX: false, compressBase, freqScale,
+                    (int)_gguf.GetUint32(a + "rope.scaling.original_context_length", 0), extFactor: 1f,
+                    attnFactor: 1f / (1f + 0.1f * MathF.Log(1f / freqScale)),
+                    betaFast: _gguf.GetFloat32(a + "rope.scaling.yarn_beta_fast", 32f), betaSlow: _gguf.GetFloat32(a + "rope.scaling.yarn_beta_slow", 1f));
+            }
+            else
+                _ropeCompressed = new RotarySpec(_ropeDims, neoX: false, compressBase);
+
+            // The KV caches are F16 on every executor, as the legacy engines' (design D7): q8_0 / q4_0 are refused with their
+            // wording, an F32 request gets F16 with a notice.
+            if (_kvCacheDtype.IsBlockQuantized())
+            {
+                Dispose();
+                throw new NotSupportedException(DeepSeek4Architecture.BlockQuantizedKvCacheError("DeepSeek V4", _kvCacheDtype, v41: false));
+            }
+            if (_kvCacheDtype == KvCacheDtype.F32)
+            {
+                if (KvCacheDtypeConfig.IsExplicitlySet) Console.WriteLine(DeepSeek4Architecture.DescribeF32KvCacheRequest("DeepSeek V4"));
+                _kvCacheDtype = KvCacheDtype.F16;
+            }
+
+            ParseTokenizer();
+            int csa = _ratios.Take(layers).Count(r => r == CsaRatio), hca = _ratios.Take(layers).Count(r => r == HcaRatio);
+            Console.WriteLine($"Model: {arch} ({Family}), Layers={layers} ({csa} CSA, {hca} HCA, {layers - csa - hca} raw), " +
+                $"Hidden={Config.HiddenSize}, Heads={Config.NumHeads} of {_headDim} (one K=V head), q rank {_qLora}, output " +
+                $"{_oGroups} groups of rank {_oLora}, Vocab={Config.VocabSize}");
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"  Hyper-connections: {_hc} streams, Sinkhorn {_sinkhornIters}, eps {_hcEps}; window {_window}; indexer " +
+                $"{_indexerHeads} heads of {_indexerDim}, top-k {_indexerTopK}; rotary {_ropeDims} dims (raw base {Config.RopeBase}, " +
+                $"compressed base {compressBase}{(yarnFactor > 0 ? $", YaRN x{yarnFactor}" : "")}); hash-routed layers {_hashLayers}"));
+
+            InitializeDecoder(_headDim, _headDim, string.Create(CultureInfo.InvariantCulture,
+                $"deepseek4|{Config.NumHeads}|{_headDim}|{_ropeDims}|{Config.Eps:R}|{Config.RopeBase:R}|{compressBase:R}|{yarnFactor:R}|" +
+                $"{_hc}|{_sinkhornIters}|{_hcEps:R}|{_qLora}|{_oGroups}|{_oLora}|{_window}|{string.Join(",", _ratios.Take(layers))}|" +
+                $"{_indexerHeads}|{_indexerDim}|{_indexerTopK}|{_hashLayers}|{_expertWeightsScale:R}"));
+        }
+
+        private const int CsaRatio = 4;
+        private const int HcaRatio = 128;
+
+        // ---------------------------------------------------------------- the runtime's hooks
+
+        /// <summary>No per-op path: hyper-connections, the compressors and the K=V head run as graphs only.</summary>
+        protected override bool RequiresGraphs => true;
+
+        /// <summary>The raw layers' rotary (the graph's default; every layer's attention rotates in <see cref="EmitQueryKey"/>).</summary>
+        protected override RotarySpec GraphRotary => _ropeRaw;
+
+        protected override int StreamWidth => _hc * Config.HiddenSize;
+
+        protected override int SlidingWindow(int layer) => _window;
+
+        protected override bool ValueIsKey(int layer) => true;
+
+        protected override string AttentionSinksWeight(int layer) => LayerName(layer, "attn_sinks.weight");
+
+        protected override bool FusesQkv(int layer) => false;
+
+        protected override string AttentionOutputWeight(int layer) => LayerName(layer, "attn_output_b.weight");
+
+        /// <summary>Speculation (DSpark through the shared block drafter) is stage S6's.</summary>
+        protected override string FamilySpeculationRefusal => $"{Family} does not speculate yet (DSpark arrives with the shared block drafter).";
+
+        protected override void RotateQueryKey(RankScope rank, int layer, ref Tensor q, ref Tensor k, TokenPositions positions)
+            => throw new NotSupportedException($"{Family} runs whole-forward graphs only.");
+
+        protected override string FingerprintExtras
+            => $"|deepseek4|hc={_hc}|window={_window}|ratios={string.Join(",", _ratios.Take(Config.NumLayers))}";
+
+        /// <summary>The hash layers' token table is read at load into <see cref="_tokenExperts"/> (I32, not a weight).</summary>
+        protected override bool ShouldLoadWeight(GgufTensorInfo info)
+            => !info.Name.EndsWith(".ffn_gate_tid2eid.weight", StringComparison.Ordinal) && base.ShouldLoadWeight(info);
+
+        /// <summary>
+        /// F32 where the arithmetic is F32 (the legacy engines'): the hyper-connection mixers, the router, the compressors'
+        /// position embeddings, every vector. The grouped output LoRA (<c>attn_output_a</c>, stored [group, rank, groups]) keeps
+        /// its blocks as one matrix of rank x groups rows (split per group at load); F32 routed experts (the F32 fixture) are
+        /// held as a stack all the same, so every executor's routed-expert product reads them.
+        /// </summary>
+        protected override bool IsQuantizedLinearWeight(GgufTensorInfo info)
+        {
+            string n = info.Name;
+            if (n.EndsWith("_fn.weight", StringComparison.Ordinal) || n.EndsWith("ffn_gate_inp.weight", StringComparison.Ordinal)
+                || n.EndsWith("_ape.weight", StringComparison.Ordinal) || info.Shape.Length < 2)
+                return false;
+            if (n.EndsWith("attn_output_a.weight", StringComparison.Ordinal) && info.Shape.Length == 3)
+                return base.IsQuantizedLinearWeight(new GgufTensorInfo
+                {
+                    Name = n, Type = info.Type, Offset = info.Offset, Shape = new[] { info.Shape[0], info.Shape[1] * info.Shape[2] },
+                });
+            if (info.Type == GgmlTensorType.F32 && info.Shape.Length == 3 && n.Contains("_exps.", StringComparison.Ordinal))
+                return true;
+            return base.IsQuantizedLinearWeight(info);
+        }
+
+        protected override void PrepareLoadedWeights()
+        {
+            base.PrepareLoadedWeights();
+            for (int l = 0; l < Config.NumLayers; l++)
+            {
+                if (!OwnsLayer(l)) continue;
+                SplitGroupedOutput(l);
+                foreach (string part in new[] { "attn", "ffn" })
+                {
+                    string name = LayerName(l, $"hc_{part}_scale.weight");
+                    _hcScales[name] = HostFloats(name, 3);
+                }
+                if (l < _hashLayers) _tokenExperts[l] = ReadTokenExperts(l);
+            }
+            _headScale = HostFloats("output_hc_scale.weight", 1);
+        }
+
+        private float[] _headScale;
+
+        private float[] HostFloats(string name, int atLeast)
+        {
+            if (!_weights.TryGetValue(name, out Tensor t))
+                throw new NotSupportedException($"{Family}: {name} is missing.");
+            float[] v = t.GetElementsAsFloat(checked((int)t.ElementCount()));
+            if (v.Length < atLeast) throw new NotSupportedException($"{Family}: {name} holds {v.Length} values, not {atLeast}.");
+            return v;
+        }
+
+        /// <summary>The group's rows of the grouped output LoRA as a weight of their own (<c>attn_output_a.{g}.weight</c>,
+        /// [group dim, rank]): a quantized matrix's row blocks as views of its bytes, an F32 one's as copies.</summary>
+        private static string GroupWeight(string name, int g) => name[..^".weight".Length] + $".{g}.weight";
+
+        private void SplitGroupedOutput(int layer)
+        {
+            string name = LayerName(layer, "attn_output_a.weight");
+            int groupDim = Config.NumHeads / _oGroups * _headDim;
+            if (_quantWeights.Remove(name, out QuantizedWeight q))
+            {
+                long rows = q.RawBytes / NativeDequant.RowSize(q.GgmlType, q.Ne0);
+                if (q.Ne0 != groupDim || rows != (long)_oLora * _oGroups)
+                    throw new NotSupportedException($"{Family}: {name} is [{q.Ne0}, {rows} rows], not [{groupDim}, {_oLora} x {_oGroups}].");
+                long rowBytes = NativeDequant.RowSize(q.GgmlType, q.Ne0);
+                for (int g = 0; g < _oGroups; g++)
+                    _quantWeights[GroupWeight(name, g)] = QuantizedWeight.CreateExternalView(q.Data + (nint)(g * _oLora * rowBytes),
+                        _oLora * rowBytes, q.GgmlType, q.Ne0, _oLora, q);
+                _groupedOutputOwners.Add(q);
+                return;
+            }
+            if (_weights.Remove(name, out Tensor t))
+            {
+                if (t.ElementCount() != (long)groupDim * _oLora * _oGroups)
+                    throw new NotSupportedException($"{Family}: {name} holds {t.ElementCount()} values, not {groupDim} x {_oLora} x {_oGroups}.");
+                float[] all = t.GetElementsAsFloat(checked((int)t.ElementCount()));
+                for (int g = 0; g < _oGroups; g++)
+                {
+                    var part = new float[groupDim * _oLora];
+                    Array.Copy(all, (long)g * part.Length, part, 0, part.Length);
+                    _weights[GroupWeight(name, g)] = CreateFloatTensor(part, _oLora, groupDim);
+                }
+                t.Dispose();
+                return;
+            }
+            throw new NotSupportedException($"{Family}: {name} is missing.");
+        }
+
+        private readonly List<QuantizedWeight> _groupedOutputOwners = new();
+
+        /// <summary>The hash layer's [vocab, K] expert ids (<c>ffn_gate_tid2eid</c>, I32).</summary>
+        private unsafe int[] ReadTokenExperts(int layer)
+        {
+            string name = LayerName(layer, "ffn_gate_tid2eid.weight");
+            if (!_gguf.Tensors.TryGetValue(name, out GgufTensorInfo info))
+                throw new NotSupportedException($"{Family}: hash-routed layer {layer} has no {name}.");
+            int k = ExpertsUsed;
+            if (info.Type != GgmlTensorType.I32 || info.Shape.Length != 2 || (int)info.Shape[0] != k)
+                throw new NotSupportedException($"{Family}: {name} is not I32 [{k}, vocab].");
+            var ids = new int[checked((int)info.NumElements)];
+            fixed (int* p = ids) _gguf.ReadTensorDataToNative(info, (IntPtr)p, ids.LongLength * sizeof(int));
+            int experts = ExpertCount;
+            if (Array.Exists(ids, e => e < 0 || e >= experts))
+                throw new NotSupportedException($"{Family}: {name} names an expert outside 0..{experts - 1}.");
+            return ids;
+        }
+
+        public override void Dispose()
+        {
+            base.Dispose();
+            foreach (QuantizedWeight q in _groupedOutputOwners) q.Dispose();
+            _groupedOutputOwners.Clear();
+        }
+
+        // ---------------------------------------------------------------- hyper-connections
+
+        /// <summary>The embedding's hc copies, stream c at elements [c·n, (c+1)·n) of a row.</summary>
+        protected override int EmitStreamInput(GraphStep step, int embedded)
+        {
+            int stream = embedded;
+            for (int c = 1; c < _hc; c++)
+                stream = step.Op(GraphOp.Concat, stackalloc[] { stream, embedded }, stackalloc long[] { 0 });
+            return stream;
+        }
+
+        /// <summary>The post gates and stream mix a block's input made, for its output (the context the runtime passes back).</summary>
+        private readonly Dictionary<(GraphStep Step, int Context), (int Post, int Comb)> _hcContexts = new();
+        private GraphStep _hcContextStep;
+
+        protected override int EmitBlockInput(GraphStep step, int layer, int stream, BlockSite site, out int context)
+        {
+            string part = site == BlockSite.Mixer ? "attn" : "ffn";
+            int rows = step.Rows, hc = _hc;
+            long n = Config.HiddenSize;
+            int mixes = HcMixes(step, stream, LayerName(layer, $"hc_{part}_fn.weight"));                   // [(2 + hc) hc, rows]
+            float[] scale = _hcScales[LayerName(layer, $"hc_{part}_scale.weight")];
+            int baseW = step.Weight(LayerName(layer, $"hc_{part}_base.weight"));
+            const long f = sizeof(float);
+            long width = (2 + hc) * hc;
+            int pre = step.View2(mixes, hc, rows, width * f, 0);
+            pre = step.Op(GraphOp.Add, step.Op(GraphOp.Scale, stackalloc[] { pre }, default, stackalloc[] { scale[0] }), step.View2(baseW, hc, 1, hc * f, 0));
+            pre = step.Op(GraphOp.ScaleBias, stackalloc[] { step.Op(GraphOp.Sigmoid, pre) }, default, stackalloc[] { 1f, _hcEps });
+            int post = step.View2(mixes, hc, rows, width * f, hc * f);
+            post = step.Op(GraphOp.Add, step.Op(GraphOp.Scale, stackalloc[] { post }, default, stackalloc[] { scale[1] }), step.View2(baseW, hc, 1, hc * f, hc * f));
+            post = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Sigmoid, post) }, default, stackalloc[] { 2f });
+            int comb = HcComb(step, mixes, step.Weight(LayerName(layer, $"hc_{part}_scale.weight")), baseW);   // [hc, hc, rows]
+            int collapsed = HcPre(step, step.Reshape(step.Cont(stream), n, hc, rows), pre);                // [n, rows]
+            if (!ReferenceEquals(_hcContextStep, step))
+            {
+                _hcContextStep = step;
+                _hcContexts.Clear();
+            }
+            context = comb;
+            _hcContexts[(step, comb)] = (post, comb);
+            return step.RmsNorm(collapsed, LayerName(layer, $"{part}_norm.weight"));
+        }
+
+        /// <summary>out · post + comb · streams.</summary>
+        protected override int EmitBlockOutput(GraphStep step, int layer, int stream, BlockSite site, int context, int output)
+        {
+            if (!_hcContexts.TryGetValue((step, context), out var gates))
+                throw new InvalidOperationException($"{Family} layer {layer}: no hyper-connection gates for the block's output.");
+            int rows = step.Rows;
+            long n = Config.HiddenSize;
+            int mixed = HcPost(step, step.Cont(output), step.Reshape(step.Cont(stream), n, _hc, rows), gates.Post, gates.Comb);
+            return step.Reshape(mixed, _hc * n, rows);
+        }
+
+        /// <summary>The head's mixer: pre = sigmoid(output_hc_fn · rms(streams) · s + b) + eps, the streams collapsed by it, then
+        /// the output norm.</summary>
+        protected override int EmitStreamOutput(GraphStep step, int stream)
+        {
+            int rows = step.Rows;
+            long n = Config.HiddenSize;
+            int mixes = HcMixes(step, stream, "output_hc_fn.weight");                                       // [hc, rows]
+            int pre = step.Op(GraphOp.Scale, stackalloc[] { mixes }, default, stackalloc[] { _headScale[0] });
+            if (_headScale.Length >= _hc)
+                throw new NotSupportedException($"{Family}: a per-stream head scale ({_headScale.Length} values) is not supported.");
+            pre = step.Op(GraphOp.Add, pre, step.Weight("output_hc_base.weight"));
+            pre = step.Op(GraphOp.ScaleBias, stackalloc[] { step.Op(GraphOp.Sigmoid, pre) }, default, stackalloc[] { 1f, _hcEps });
+            int collapsed = HcPre(step, step.Reshape(step.Cont(stream), n, _hc, rows), pre);
+            return step.RmsNorm(collapsed, "output_norm.weight");
+        }
+
+        /// <summary><paramref name="fn"/> · rms(streams) (a weightless RMS norm over the whole [hc·n] row).</summary>
+        private int HcMixes(GraphStep step, int stream, string fn)
+        {
+            int flat = step.Op(GraphOp.RmsNorm, stackalloc[] { step.Cont(stream) }, default, stackalloc[] { Config.Eps });
+            return step.MatMul(fn, flat);
+        }
+
+        // ---------------------------------------------------------------- MoE
+
+        protected override ExpertRouter MoeRouter(int layer)
+            => new(GraphMoeGating.SqrtSoftplus, layer < _hashLayers ? null : LayerName(layer, "exp_probs_b.bias"),
+                GivenRoutes: layer < _hashLayers, WeightScale: _expertWeightsScale is 0f ? 1f : _expertWeightsScale);
+
+        protected override float ExpertSwigluLimit(int layer) => layer < _clampExp.Length && _clampExp[layer] > 1e-6f ? _clampExp[layer] : 0f;
+
+        protected override float SharedExpertSwigluLimit(int layer)
+            => layer < _clampShared.Length && _clampShared[layer] > 1e-6f ? _clampShared[layer] : 0f;
+
+        /// <summary>A hash-routed layer's routes: each row's experts by its token id (<c>ffn_gate_tid2eid</c>).</summary>
+        protected override int EmitGivenRoutes(GraphStep step, int layer)
+        {
+            int[] tokens = StepTokens;
+            if (tokens == null || tokens.Length != step.Rows)
+                throw new NotSupportedException($"{Family} layer {layer} routes by token id and needs the step's {step.Rows} tokens.");
+            int[] table = _tokenExperts[layer];
+            int k = ExpertsUsed, vocab = table.Length / k;
+            var ids = new int[(long)k * step.Rows];
+            for (int r = 0; r < step.Rows; r++)
+            {
+                int t = tokens[r];
+                if ((uint)t >= (uint)vocab)
+                    throw new InvalidOperationException($"{Family} layer {layer}: token {t} is outside the hash table's {vocab} rows.");
+                Array.Copy(table, (long)t * k, ids, (long)r * k, k);
+            }
+            return step.InputI32(ids, k, step.Rows);
+        }
+    }
+}

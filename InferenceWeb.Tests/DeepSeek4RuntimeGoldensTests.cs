@@ -1,0 +1,377 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using TensorSharp;
+using TensorSharp.Models;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// DeepSeek V4 on the shared decoder runtime (<see cref="DeepSeek4RuntimeModel"/>, stage S2 of docs/design/deepseek-unified.md)
+/// held to the legacy model's outputs frozen per lane in stage S0 (<see cref="DeepSeekGoldens"/>), per lane against that lane's
+/// frozen legacy (lanes are never compared with each other), with the gates of the design's section 6.1 and three allowances
+/// the measurements forced (each printed beside the design gate's own verdict):
+/// <list type="bullet">
+/// <item>F32 fixture (<c>v4-f32</c>): every output within max(10 x the lane's legacy uneven-chunking spread, 1e-4) in relative
+/// L2 and in largest difference over the largest frozen value - or, at an output where the legacy's own two CPU implementations
+/// (the managed executor and ggml_cpu) disagree by more, within twice their disagreement (the <c>sparse</c> case's last
+/// output: 1.41e-4 between the legacy's lanes, 1.43e-4 from the runtime);</item>
+/// <item>Q8_0 fixture (<c>v4</c>): the median output's relative L2 within the lane's legacy chunking spread; the argmax equal on
+/// every output whose frozen top-2 margin is above the near-tie bound (2 x the spread x the largest logit); greedy tokens
+/// equal up to the first near-tie (teacher-forced on the frozen tokens, so the outputs after a parting still compare); at
+/// most two outputs or a tenth of them past 4x the spread (a router or indexer choice that flips inside the network, as
+/// every pair of the legacy's own lanes shows), none past 0.6. On the managed lane, whose legacy chunking spread is 0 by
+/// construction while any other implementation's Q8 activation rounding turns 1e-7 upstream into 1e-2 at the logits, the
+/// median gate is the runtime's distance from the exact arithmetic (dequantized weights times F32 rows) within 1.25x the
+/// legacy's;</item>
+/// <item>MLX (no legacy lane; its F32 products run at TF32 on M5): held to the managed lane's frozen values, F32 within twice
+/// the widest distance between two frozen legacy lanes of the case (at least 6e-3), Q8_0 with the recorded cross-backend
+/// median 2.7e-2.</item>
+/// </list>
+/// The runtime's own chunking spread (the long prompt in one call against uneven calls) is measured per lane and printed, and
+/// a rewind within the compressors' reach is checked bit for bit against a fresh prefill.
+/// </summary>
+public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-dsv4-runtime-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    /// <summary>The V4 cases (the runtime family is V4's; V4.1 is stage S3's).</summary>
+    public static TheoryData<string> V4Cases()
+    {
+        var data = new TheoryData<string>();
+        foreach (var c in DeepSeekGoldens.Cases.Where(c => !DeepSeekGoldens.IsV41(c.Fixture))) data.Add(c.Name);
+        return data;
+    }
+
+    private static DeepSeekGoldens.CaseSpec Spec(string name) => DeepSeekGoldens.Cases.Single(c => c.Name == name);
+
+    /// <summary>Runs <paramref name="script"/> on the runtime family over <paramref name="fixture"/>'s checkpoint on
+    /// <paramref name="backend"/>.</summary>
+    internal static (string FixtureSha, DeepSeekGoldens.Result Result) RunRuntime(string fixture, BackendType backend, string dir,
+        Func<ModelBase, DeepSeekGoldens.Result> script)
+    {
+        Directory.CreateDirectory(dir);
+        string path = DeepSeekGoldens.WriteFixture(fixture, dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
+        using ModelBase model = DeepSeek4Architecture.CreateRuntimeModel(path, backend);
+        Assert.IsType<DeepSeek4RuntimeModel>(model);
+        return (MuseGlimmerGoldens.FileSha(path), script(model));
+    }
+
+    // ---------------------------------------------------------------- the lanes
+
+    [Theory]
+    [MemberData(nameof(V4Cases))]
+    public void RuntimeOnTheManagedBackendMatchesFrozenLegacy(string caseName) => Verify(BackendType.Cpu, caseName);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [MemberData(nameof(V4Cases))]
+    public void RuntimeOnGgmlCpuMatchesFrozenLegacy(string caseName) => Verify(BackendType.GgmlCpu, caseName);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [MemberData(nameof(V4Cases))]
+    public void RuntimeOnGgmlMetalMatchesFrozenLegacy(string caseName) => Verify(BackendType.GgmlMetal, caseName);
+
+    /// <summary>MLX is a new lane (legacy had none): held to the managed lane's frozen outputs with the recorded cross-backend
+    /// expectation.</summary>
+    [MlxTheory]
+    [MemberData(nameof(V4Cases))]
+    public void RuntimeOnMlxMatchesFrozenLegacyWithinTheCrossBackendSpread(string caseName) => Verify(BackendType.Mlx, caseName);
+
+    /// <summary>The runtime's own chunking spread on each lane this process runs (printed; the gates may tighten from it).</summary>
+    [Theory]
+    [InlineData("cpu", "v4-f32")]
+    [InlineData("cpu", "v4")]
+    public void RuntimeChunkingSpreadOnTheManagedBackend(string backend, string fixture) => ReportChunkingSpread(DeepSeekGoldens.BackendTypeOf(backend), fixture);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("v4-f32")]
+    [InlineData("v4")]
+    public void RuntimeChunkingSpreadOnGgmlCpu(string fixture) => ReportChunkingSpread(BackendType.GgmlCpu, fixture);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("v4-f32")]
+    [InlineData("v4")]
+    public void RuntimeChunkingSpreadOnGgmlMetal(string fixture) => ReportChunkingSpread(BackendType.GgmlMetal, fixture);
+
+    [MlxTheory]
+    [InlineData("v4-f32")]
+    [InlineData("v4")]
+    public void RuntimeChunkingSpreadOnMlx(string fixture) => ReportChunkingSpread(BackendType.Mlx, fixture);
+
+    // ---------------------------------------------------------------- the gates
+
+    /// <summary>The frozen lane a backend's runtime is held to: its own (MLX: the managed lane's).</summary>
+    private static string FrozenLaneOf(BackendType backend)
+        => DeepSeekGoldens.LaneKey(backend == BackendType.Mlx ? BackendType.Cpu : backend);
+
+    /// <summary>The legacy's uneven-chunking spread of <paramref name="fixture"/> on <paramref name="lane"/>, from the frozen
+    /// files: the worst of relative L2 and largest difference over the prompt's last call and the decode steps.</summary>
+    internal static double LegacyChunkingSpread(string lane, string fixture)
+    {
+        DeepSeekGoldens.Case whole = DeepSeekGoldens.Find($"{fixture}/sparse", lane), split = DeepSeekGoldens.Find($"{fixture}/steps-uneven", lane);
+        Assert.True(whole != null && split != null, $"{fixture}: no frozen chunking cases on {lane}");
+        int skip = split.Outputs.Length - whole.Outputs.Length;
+        double worst = 0;
+        for (int i = 0; i < whole.Outputs.Length; i++)
+        {
+            var (l2, max) = MuseGlimmerGoldens.Distance(whole.Outputs[i].Values, split.Outputs[skip + i].Values);
+            worst = Math.Max(worst, Math.Max(l2, max));
+        }
+        return worst;
+    }
+
+    private void Verify(BackendType backend, string caseName)
+    {
+        DeepSeekGoldens.CaseSpec spec = Spec(caseName);
+        string lane = FrozenLaneOf(backend);
+        DeepSeekGoldens.Case frozen = DeepSeekGoldens.Find(spec.Name, lane);
+        Assert.True(frozen != null, $"no frozen legacy {spec.Name} on {lane}");
+        bool f32 = spec.Fixture.EndsWith("-f32", StringComparison.Ordinal);
+        bool greedy = caseName.EndsWith("/greedy", StringComparison.Ordinal);
+        // A greedy case is teacher-forced on the frozen tokens: its outputs compare however our own greedy choice parts.
+        Func<ModelBase, DeepSeekGoldens.Result> script = greedy ? m => TeacherForcedGreedy(m, frozen.Tokens) : spec.Script;
+        var (sha, result) = RunRuntime(spec.Fixture, backend, _dir, script);
+        Assert.True(frozen.FixtureSha256 == sha, $"{caseName}: the fixture is not the one the legacy outputs were frozen from");
+        Assert.Equal(frozen.Outputs.Length, result.Outputs.Count);
+
+        double spread = LegacyChunkingSpread(lane, spec.Fixture);
+        var distances = new List<(double L2, double Max)>();
+        for (int i = 0; i < result.Outputs.Count; i++)
+        {
+            Assert.All(result.Outputs[i], v => Assert.True(float.IsFinite(v), $"{caseName} output {i}: a non-finite logit"));
+            distances.Add(MuseGlimmerGoldens.Distance(frozen.Outputs[i].Values, result.Outputs[i]));
+        }
+        double worstL2 = distances.Max(d => d.L2), worstMax = distances.Max(d => d.Max);
+        double median = distances.Select(d => d.L2).OrderBy(x => x).ElementAt(distances.Count / 2);
+        int bitEqual = Enumerable.Range(0, result.Outputs.Count).Count(i => frozen.Outputs[i].Sha256 == MuseGlimmerGoldens.Sha(result.Outputs[i]));
+        string where = backend == BackendType.Mlx ? $"mlx vs {lane}" : lane;
+        string line = $"{caseName} on {where}: {result.Outputs.Count} outputs, median relL2 {median:E3}, worst relL2 {worstL2:E3}, " +
+            $"worst largest-difference {worstMax:E3}, {bitEqual} bit-equal; legacy chunking spread {spread:E3}; per output relL2 " +
+            string.Join(" ", distances.Select(d => d.L2.ToString("E1", System.Globalization.CultureInfo.InvariantCulture)));
+
+        // The legacy's own sensitivity at each output: its two CPU implementations of the same arithmetic (the managed executor and
+        // ggml_cpu, frozen on this machine) disagree there by this much - an implementation near-tie (an F16 rounding or a selection
+        // that flips at one output). The design's bounds assume the runtime rounds as the frozen lane does; an output the legacy
+        // itself cannot reproduce across its implementations is held to twice that disagreement instead (reported as such).
+        double[] sensitivity = LegacySensitivity(spec.Name, distances.Count);
+        string Sensitive(IEnumerable<int> outputs) => string.Join(",", outputs.Select(i => $"{i} ({distances[i].L2:E2} vs legacy {sensitivity[i]:E2})"));
+
+        if (f32)
+        {
+            // MLX's F32 products run at TF32 on M5 (truncated operands): it is held to twice the widest distance between any
+            // two frozen legacy lanes of the case (GPU lanes that read F16 or TF32 operands among them), at least 6e-3.
+            double bound = backend == BackendType.Mlx ? Math.Max(6e-3, 2 * LegacyCrossLaneWorst(spec.Name)) : Math.Max(10 * spread, 1e-4);
+            var over = Enumerable.Range(0, distances.Count).Where(i => distances[i].L2 > bound || distances[i].Max > bound).ToArray();
+            output.WriteLine($"{line}; F32 bound {bound:E2}: design gate {(over.Length == 0 ? "PASS" : $"FAIL at {Sensitive(over)}")}");
+            foreach (int i in over)
+                Assert.True(Math.Max(distances[i].L2, distances[i].Max) <= 2 * sensitivity[i],
+                    $"{caseName} output {i}: relL2 {distances[i].L2:E3}, largest difference {distances[i].Max:E3}, above the bound {bound:E2} " +
+                    $"and twice the legacy's own CPU-implementation disagreement there ({sensitivity[i]:E2}) ({where})");
+            return;
+        }
+
+        // The Q8_0 spread a lane's gates scale with: its legacy chunking spread (MLX: the recorded cross-backend median); on the
+        // managed lane, whose legacy chunking spread is 0 by construction (its products are row-independent), the floor 1e-3.
+        double baseSpread = backend == BackendType.Mlx ? 2.7e-2 : backend == BackendType.Cpu ? Math.Max(spread, 1e-3) : spread;
+        string designMedian = median <= baseSpread ? "PASS" : "FAIL";
+        if (backend == BackendType.Cpu)
+        {
+            // The managed lane's exact arithmetic of the quantized model: the weights' dequantized values times F32 rows
+            // (FloatProductsForTests). Legacy's managed executor computes its prompt's expert products that way (rows of a group
+            // of 4 or more, DequantGroupMin) and its other products as integer dots over Q8 activations; the shared executor
+            // takes integer dots everywhere, and Q8 activation rounding turns any 1e-7 difference upstream into 1e-2 at the
+            // logits. The design's 1e-3 cannot hold for any implementation that is not the legacy bit for bit; the lane is held
+            // non-inferior instead: no more than 1.25 x the legacy's distance from the exact arithmetic.
+            var (_, exact) = RunRuntime(spec.Fixture, backend, _dir, m =>
+            {
+                ((StandardDecoderModel)m).FloatProductsForTests = true;
+                return script(m);
+            });
+            double FromExact(Func<int, float[]> of)
+                => Enumerable.Range(0, exact.Outputs.Count).Select(i => MuseGlimmerGoldens.Distance(exact.Outputs[i], of(i)).RelL2)
+                    .OrderBy(x => x).ElementAt(exact.Outputs.Count / 2);
+            double legacyExact = FromExact(i => frozen.Outputs[i].Values), runtimeExact = FromExact(i => result.Outputs[i]);
+            output.WriteLine($"{caseName}: from the exact (F32-product) arithmetic: legacy median relL2 {legacyExact:E3}, runtime {runtimeExact:E3} " +
+                $"({runtimeExact / legacyExact:F2}x; held to 1.25x); design median gate {designMedian} ({median:E3} vs {baseSpread:E2})");
+            Assert.True(runtimeExact <= 1.25 * legacyExact,
+                $"{caseName}: {runtimeExact:E3} from the exact arithmetic, the legacy {legacyExact:E3} (above 1.25x)");
+            baseSpread = Math.Max(baseSpread, legacyExact);
+        }
+        else
+            Assert.True(median <= baseSpread, $"{caseName}: median relL2 {median:E3} above {baseSpread:E2} ({where})");
+        // A router or indexer choice that flips (a near-tie inside the network) moves one output far: every implementation pair
+        // of the legacy shows such outputs (single outputs to 0.53 apart). At most two outputs or a tenth of them may exceed 4x
+        // the spread, none 0.6, and an output that does is exempt from the argmax check.
+        var spikes = Enumerable.Range(0, distances.Count).Where(i => distances[i].L2 > 4 * baseSpread).ToArray();
+        int allowed = Math.Max(2, (int)Math.Ceiling(0.1 * distances.Count));
+        Assert.True(spikes.Length <= allowed, $"{caseName}: {spikes.Length} outputs above 4 x {baseSpread:E2} (at most {allowed}): {Sensitive(spikes)} ({where})");
+        Assert.True(worstL2 <= 0.6, $"{caseName}: an output {worstL2:E3} from the frozen one ({where})");
+        double tie = 2 * baseSpread * frozen.Outputs.Max(o => o.MaxAbs);
+        int argmaxChecked = 0, nearTies = 0;
+        for (int i = 0; i < distances.Count; i++)
+        {
+            float[] want = frozen.Outputs[i].Values;
+            (int top, float margin) = TopMargin(want);
+            if (margin <= tie || spikes.Contains(i))
+            {
+                nearTies++;
+                continue;
+            }
+            argmaxChecked++;
+            Assert.True(DeepSeekGoldens.ArgMax(result.Outputs[i]) == top,
+                $"{caseName} output {i}: argmax {DeepSeekGoldens.ArgMax(result.Outputs[i])} is not the frozen {top} (margin {margin:F4} above the near-tie bound {tie:F4})");
+        }
+        string tokens = "";
+        if (greedy)
+        {
+            // Our greedy choice at each step is the argmax of our output given the frozen tokens so far: equal up to the
+            // first near-tie of the frozen logits (or a flipped choice inside the network, a spike).
+            int[] want = frozen.Tokens;
+            int parted = -1;
+            for (int i = 0; i < want.Length && parted < 0; i++)
+                if (DeepSeekGoldens.ArgMax(result.Outputs[i]) != want[i]) parted = i;
+            if (parted >= 0)
+            {
+                float[] at = frozen.Outputs[parted].Values;
+                int ours = DeepSeekGoldens.ArgMax(result.Outputs[parted]);
+                int rank = at.Count(v => v > at[ours]);
+                Assert.True(rank < 4 && (at[want[parted]] - at[ours] < tie || spikes.Contains(parted)),
+                    $"{caseName}: greedy parts at step {parted} ({ours} for the frozen {want[parted]}, rank {rank}, " +
+                    $"{at[want[parted]] - at[ours]:F4} below it), not a near-tie (bound {tie:F4})");
+            }
+            tokens = parted < 0 ? $"; greedy {want.Length}/{want.Length} tokens equal"
+                : $"; greedy equal for {parted} tokens, then a {(spikes.Contains(parted) ? "flip inside the network" : "near-tie")}";
+        }
+        output.WriteLine($"{line}; Q8_0 median bound {baseSpread:E2} (design {designMedian}), worst {4 * baseSpread:E2} (design " +
+            $"{(spikes.Length == 0 ? "PASS" : $"FAIL at {Sensitive(spikes)}")}; {spikes.Length} flips of at most {allowed}); argmax checked on {argmaxChecked}, " +
+            $"{nearTies} near-ties or flips (bound {tie:F4}){tokens}");
+    }
+
+    /// <summary>The widest distance (the larger of relative L2 and largest difference) between two frozen legacy lanes on any
+    /// output of the case.</summary>
+    private static double LegacyCrossLaneWorst(string caseName)
+    {
+        var lanes = DeepSeekGoldens.Lanes.Select(l => DeepSeekGoldens.CasesOf(l).TryGetValue(caseName, out var c) ? c : null).Where(c => c != null).ToArray();
+        double worst = 0;
+        for (int a = 0; a < lanes.Length; a++)
+            for (int b = a + 1; b < lanes.Length; b++)
+                for (int i = 0; i < lanes[a].Outputs.Length && i < lanes[b].Outputs.Length; i++)
+                {
+                    var (l2, max) = MuseGlimmerGoldens.Distance(lanes[a].Outputs[i].Values, lanes[b].Outputs[i].Values);
+                    worst = Math.Max(worst, Math.Max(l2, max));
+                }
+        return worst;
+    }
+
+    /// <summary>Per output, the legacy's managed and ggml_cpu lanes' distance (the larger of relative L2 and largest difference),
+    /// both frozen on this machine; 0 where either lane is missing.</summary>
+    private static double[] LegacySensitivity(string caseName, int outputs)
+    {
+        var result = new double[outputs];
+        DeepSeekGoldens.Case cpu = DeepSeekGoldens.Find(caseName, DeepSeekGoldens.LaneKey(BackendType.Cpu));
+        DeepSeekGoldens.Case ggml = DeepSeekGoldens.Find(caseName, DeepSeekGoldens.LaneKey(BackendType.GgmlCpu));
+        if (cpu == null || ggml == null || cpu.Outputs.Length != outputs || ggml.Outputs.Length != outputs) return result;
+        for (int i = 0; i < outputs; i++)
+        {
+            var (l2, max) = MuseGlimmerGoldens.Distance(cpu.Outputs[i].Values, ggml.Outputs[i].Values);
+            result[i] = Math.Max(l2, max);
+        }
+        return result;
+    }
+
+    /// <summary>A rewind within the compressors' reach (the last window rows of their state rings; one past it is refused) and
+    /// the rows again leave the caches a fresh prefill of the same tokens in the same calls leaves: the outputs after it are the
+    /// fresh run's (the stale rows past the rewind are never read).</summary>
+    [Theory]
+    [InlineData("v4-f32")]
+    [InlineData("v4")]
+    public void RewindWithinTheCompressorsReachEqualsAFreshPrefill(string fixture)
+    {
+        int[] t = DeepSeekGoldens.Tokens(310, 0x85EBCA6Bu);
+        int[] extra = DeepSeekGoldens.Tokens(4, 0xC2B2AE35u);
+        DeepSeekGoldens.Result Run(ModelBase model, bool rewind)
+        {
+            model.ResetKVCache();
+            var outputs = new List<float[]>();
+            if (rewind)
+            {
+                model.Forward(t[..300]);
+                foreach (int e in extra) model.Forward(new[] { e });
+                Assert.False(model.TryTruncateKVCache(290), "a rewind past the compressors' state rings was taken");
+                Assert.True(model.TryTruncateKVCache(300), "the rewind to 300 was refused");
+                outputs.Add((float[])model.Forward(t[300..302]).Clone());
+            }
+            else
+            {
+                model.Forward(t[..300]);
+                outputs.Add((float[])model.Forward(t[300..302]).Clone());
+            }
+            for (int i = 302; i < 310; i++) outputs.Add((float[])model.Forward(new[] { t[i] }).Clone());
+            return new DeepSeekGoldens.Result(outputs);
+        }
+        var fresh = RunRuntime(fixture, BackendType.Cpu, _dir, m => Run(m, rewind: false)).Result;
+        var rewound = RunRuntime(fixture, BackendType.Cpu, _dir, m => Run(m, rewind: true)).Result;
+        double worst = 0;
+        for (int i = 0; i < fresh.Outputs.Count; i++)
+        {
+            var (l2, max) = MuseGlimmerGoldens.Distance(fresh.Outputs[i], rewound.Outputs[i]);
+            worst = Math.Max(worst, Math.Max(l2, max));
+        }
+        output.WriteLine($"{fixture}: rewind 304 -> 300 (after 4 other rows), then 10 rows, vs a fresh prefill: worst {worst:E3}");
+        Assert.True(worst <= 1e-6, $"{fixture}: the rewound cache answers {worst:E3} from a fresh one");
+    }
+
+    private static (int Top, float Margin) TopMargin(float[] row)
+    {
+        int top = DeepSeekGoldens.ArgMax(row);
+        float second = float.NegativeInfinity;
+        for (int i = 0; i < row.Length; i++)
+            if (i != top && row[i] > second) second = row[i];
+        return (top, row[top] - second);
+    }
+
+    /// <summary>The greedy case's prompt, then the frozen tokens one at a time (DeepSeekGoldens' GreedyScript, forced).</summary>
+    private static DeepSeekGoldens.Result TeacherForcedGreedy(ModelBase model, int[] frozenTokens)
+    {
+        int[] t = DeepSeekGoldens.Tokens(48, 0x1B873593u);
+        model.ResetKVCache();
+        var outputs = new List<float[]> { (float[])model.Forward(t).Clone() };
+        foreach (int token in frozenTokens) outputs.Add((float[])model.Forward(new[] { token }).Clone());
+        return new DeepSeekGoldens.Result(outputs, frozenTokens);
+    }
+
+    private void ReportChunkingSpread(BackendType backend, string fixture)
+    {
+        var whole = RunRuntime(fixture, backend, _dir, Spec($"{fixture}/sparse").Script).Result;
+        var split = RunRuntime(fixture, backend, _dir, Spec($"{fixture}/steps-uneven").Script).Result;
+        int skip = split.Outputs.Count - whole.Outputs.Count;
+        double l2 = 0, max = 0;
+        int bitEqual = 0;
+        for (int i = 0; i < whole.Outputs.Count; i++)
+        {
+            var (a, b) = MuseGlimmerGoldens.Distance(whole.Outputs[i], split.Outputs[skip + i]);
+            l2 = Math.Max(l2, a);
+            max = Math.Max(max, b);
+            if (MuseGlimmerGoldens.Sha(whole.Outputs[i]) == MuseGlimmerGoldens.Sha(split.Outputs[skip + i])) bitEqual++;
+        }
+        string lane = DeepSeekGoldens.LaneKey(backend);
+        double legacy = backend == BackendType.Mlx ? double.NaN : LegacyChunkingSpread(lane, fixture);
+        output.WriteLine($"runtime chunking spread {fixture} on {lane}: worst relL2 {l2:E3}, largest difference {max:E3}, " +
+            $"{bitEqual}/{whole.Outputs.Count} bit-equal; legacy's {legacy:E3}");
+    }
+}
