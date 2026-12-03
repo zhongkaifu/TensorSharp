@@ -60,22 +60,28 @@ namespace TensorSharp.Models
             => base.LayerStatesKeepTruncation(cached, target)
                && (_engram.Layers.Length == 0 || (long)cached - target + _engram.MaxNgramSize <= EngramHistoryRows);
 
-        /// <summary>Per sequence: dense (every visible compressed row within top-k), selecting, or selecting with the candidate
-        /// filter: each emits a different graph.</summary>
+        /// <summary>
+        /// Per sequence, which index sources select (each ratio's own: more of its compressed rows visible than top-k) and whether
+        /// the candidate filter is on: each combination emits a different graph. One flag for "any source selects" had let a step
+        /// past 1,024 positions (where the ratio-2 sources start selecting) run on the graph, or the managed executor's plan, of a
+        /// step of the same shape before it (only the ratio-1 sources selecting): a 1,537-token prompt's third 512-row round, and
+        /// the first decode step after a 1,025-token prompt's last row, read a node that plan had freed.
+        /// </summary>
         protected override string EmissionVariant(int[] counts, int[] starts)
         {
-            var modes = new char[counts.Length];
+            var modes = new System.Text.StringBuilder();
             for (int s = 0; s < counts.Length; s++)
             {
                 int end = starts[s] + counts[s];
-                bool selecting = false, candidate = false;
-                foreach (int ix in _engram.IndexSourceLayerIds)
-                    selecting |= end / Ratio(ix) > _indexerTopK;
-                if (_candidateSource >= 0) candidate = end / Ratio(_candidateSource) > (long)_candidateTopK * _candidateBlock;
-                modes[s] = candidate ? 'c' : selecting ? 's' : 'd';
+                foreach (int ratio in _selectingRatios) modes.Append(end / ratio > _indexerTopK ? 's' : 'd');
+                modes.Append(_candidateSource >= 0 && end / Ratio(_candidateSource) > (long)_candidateTopK * _candidateBlock ? 'c' : '-');
+                modes.Append(':');
             }
-            return new string(modes);
+            return modes.ToString();
         }
+
+        /// <summary>The index sources' ratios, each once (a source selects by its own ratio's row count).</summary>
+        private int[] _selectingRatios;
 
         // ---------------------------------------------------------------- per-step values
 
@@ -236,8 +242,10 @@ namespace TensorSharp.Models
                 maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll, selected }, stackalloc long[] { 0 });
             }
             bool promptChunk = step.PromptChunks && count > SmallChunkRows;
-            return step.FlashAttention(q, keysAll, keysAll, maskAll, scale, promptChunk: promptChunk,
-                sinks: step.Weight(LayerName(layer, "attn_sinks.weight")));
+            // Exact F32 as the legacy's (its owned attention on CUDA, precise_matmul elsewhere): the rows it writes are quantized.
+            // On ggml_cuda the bound of every row's keys (the raw window and a selection) also picks the legacy's sparse prefill.
+            return step.FlashAttention(q, keysAll, keysAll, maskAll, scale, kvMax: _backend == BackendType.GgmlCuda ? _window + _indexerTopK : 0,
+                promptChunk: promptChunk, sinks: step.Weight(LayerName(layer, "attn_sinks.weight")), exactF32: true);
         }
 
         /// <summary>

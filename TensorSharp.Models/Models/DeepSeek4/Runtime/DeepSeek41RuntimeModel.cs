@@ -109,6 +109,7 @@ namespace TensorSharp.Models
                 foreach (int id in _engram.IndexSourceLayerIds)
                     if (id > _candidateSource && _ratios[id] != _ratios[_candidateSource])
                         Refuse("candidate pruning across differing compression ratios");
+            _selectingRatios = _engram.IndexSourceLayerIds.Where(ix => ix < layers && _ratios[ix] != 0).Select(ix => _ratios[ix]).Distinct().OrderBy(r => r).ToArray();
             _engramOf = Enumerable.Repeat(-1, layers).ToArray();
             for (int e = 0; e < _engram.Layers.Length; e++) _engramOf[_engram.Layers[e].Id] = e;
 
