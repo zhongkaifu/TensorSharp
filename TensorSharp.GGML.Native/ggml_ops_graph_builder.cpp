@@ -41,6 +41,7 @@
 #include "ggml-impl.h"
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml_ops_attention_precision.h"
+#include "ggml_ops_matmul_precision.h"
 #if defined(TSG_GGML_USE_CUDA)
 #include "tsg_inkling_fused.h"
 #endif
@@ -480,7 +481,13 @@ namespace
     /// (tsg::bonsai_mul_mat); every product of one input under one transform shares the rotation. A decode-size product of
     /// a float matrix on ggml-cuda runs each row as a one-column product (row_invariant_decode). <paramref name="prec"/>:
     /// the accumulation precision the op asked for (0: ggml's default), set on the product itself; <paramref name="srcPrec"/>:
-    /// the smallest precision x may be converted to inside it (ggml_prec_set_src on src[1]; 0: ggml's default).
+    /// the smallest precision x may be converted to inside it (ggml_prec_set_src on src[1]; 0: ggml's default). On ggml_cuda,
+    /// whose supports_op refuses an F32 operand request (Ampere and newer), an F32 request runs as TensorSharp's exact F32
+    /// product on the fused-op backend (tsg_matmul_require_f32: cuBLAS at full F32, the legacy DeepSeek V4.1 engines'
+    /// precise_matmul).
+#if defined(TSG_GGML_USE_CUDA)
+    ggml_backend_t inkling_backend();
+#endif
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0, int srcPrec = 0)
     {
         if (srcPrec != 0)
@@ -489,6 +496,22 @@ namespace
             // CPU weight product would not carry the request).
             ggml_tensor* r = ggml_mul_mat(g->ctx, w, x);
             if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
+#if defined(TSG_GGML_USE_CUDA)
+            if (g_backend_type == BACKEND_TYPE_CUDA && srcPrec == GGML_PREC_F32)
+            {
+                if (inkling_backend() != nullptr)
+                {
+                    tsg_matmul_require_f32(g->ctx, r);
+                    g->owned_nodes++;   // the graph runs on the fused-op backend, which launches the exact product
+                    return r;
+                }
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "[graph builder] an F32-operand product on ggml_cuda found no fused-op backend for "
+                                         "TensorSharp's exact F32 product: it runs as ggml's (F32 accumulation, TF32 operands)\n");
+                return r;
+            }
+#endif
             ggml_prec_set_src(r, static_cast<ggml_prec>(srcPrec), 1);
             return r;
         }

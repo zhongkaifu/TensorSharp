@@ -238,8 +238,9 @@ namespace TensorSharp.Models.Graph
         /// <summary><see cref="MatMul(NetValue, NetValue)"/> with ggml's precision requests on the product (GGML reads them; the
         /// tensor executors compute their own way): <paramref name="accPrecision"/> the accumulator's
         /// (<see cref="GraphOp.MulMat"/>'s AccPrecision), <paramref name="srcPrecision"/> the smallest x may be converted to
-        /// (SrcPrecision: <see cref="PrecisionF32"/> keeps ggml-metal on its F32 matrix kernels; ggml-cuda refuses it on Ampere and
-        /// newer). 0: the backend's default.</summary>
+        /// (SrcPrecision: <see cref="PrecisionF32"/> keeps ggml-metal on its F32 matrix kernels; on ggml_cuda, whose ggml refuses
+        /// it on Ampere and newer, the graph builder runs TensorSharp's exact F32 product instead; ggml-vulkan refuses it). 0: the
+        /// backend's default.</summary>
         public NetValue MatMul(NetValue weight, NetValue x, int accPrecision, int srcPrecision)
         {
             if (accPrecision == 0 && srcPrecision == 0) return MatMul(weight, x);
