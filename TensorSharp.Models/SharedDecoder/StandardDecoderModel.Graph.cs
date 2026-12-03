@@ -464,7 +464,14 @@ namespace TensorSharp.Models
             /// <summary>A whole-layer stage that is not the last: its stream rows [width, rows] and the family's carry
             /// (<see cref="StageCarryWidth"/>) for the next stage.</summary>
             public float[] Hidden, Carry;
+            /// <summary>A tensor-parallel stage that is not the last: the family's stage extra (<see cref="EmitStageExtra"/>) for the
+            /// next stage, or null.</summary>
+            public float[] Extra;
         }
+
+        /// <summary>The stage extra a hybrid placement's previous stage handed on, which every rank of the current ranked span
+        /// takes (<see cref="TryRunStagedGraphStep"/> sets it around the span, as <see cref="_stageReplay"/>).</summary>
+        private float[] _rankedStageExtra;
 
         /// <summary>Rows per sequence up to which a step writes K/V by index and attends to the padded
         /// cache window (as decode does), so the graph replays; longer chunks attend to their fresh rows.</summary>
@@ -1544,10 +1551,9 @@ namespace TensorSharp.Models
             Tensor input = hidden, carry = null;
             float[] extra = null;
             // A row replay over the stages (RowReplay): the stage holding the replay layer cuts the rows, the later ones run the
-            // kept rows only.
-            (int[] Starts, int[] Keep)? replay = _rankGraphs ? null
-                : PlanStagedRowReplay(slots, counts, starts, request, MediaRowsOfStep(rows, slots.Length) != null
-                    || InjectedRowsOfStep(rows, slots.Length) != null || _blockRowsStep);
+            // kept rows only (a hybrid placement's stages too: each stage's ranks cut alike).
+            (int[] Starts, int[] Keep)? replay = PlanStagedRowReplay(slots, counts, starts, request, MediaRowsOfStep(rows, slots.Length) != null
+                || InjectedRowsOfStep(rows, slots.Length) != null || _blockRowsStep);
             try
             {
                 for (int s = 0; s < stages; s++)
@@ -1580,14 +1586,38 @@ namespace TensorSharp.Models
                     if (_rankGraphs)
                     {
                         // The stage's tensor-parallel group runs its layers as per-rank graphs; rank 0's stream (every rank's
-                        // after the stage's last reduce) passes on.
-                        TryRunRankedGraphStep(input, carry, slots, first, counts, starts, request, new RankedSpan(s, from, to, last),
-                            out GraphResult ranked);
+                        // after the stage's last reduce) passes on, with the family's carry and stage extra.
+                        GraphResult ranked;
+                        _rankedStageExtra = extra;
+                        try
+                        {
+                            TryRunRankedGraphStep(input, carry, slots, first, counts, starts, request, new RankedSpan(s, from, to, last),
+                                out ranked);
+                        }
+                        finally
+                        {
+                            _rankedStageExtra = null;
+                        }
                         if (ranked.Captures != null)
                             for (int c = 0; c < ranked.Captures.Length; c++)
                                 if (ranked.Captures[c] != null) captures[c] = (float[])ranked.Captures[c].Clone();
                         if (!last)
                         {
+                            extra = (float[])ranked.Extra?.Clone();
+                            // A row replay cut this stage's rows: the next stage takes the kept rows.
+                            if (_stageReplay is { Keep: { } kept })
+                            {
+                                var keptFirst = new int[counts.Length];
+                                var keptStarts = new int[counts.Length];
+                                int at = 0;
+                                for (int q = 0; q < counts.Length; q++)
+                                {
+                                    keptFirst[q] = at;
+                                    keptStarts[q] = starts[q] + counts[q] - kept[q];
+                                    at += kept[q];
+                                }
+                                (rows, first, counts, starts) = (at, keptFirst, (int[])kept.Clone(), keptStarts);
+                            }
                             if (!ReferenceEquals(input, hidden)) input.Dispose();
                             carry?.Dispose();
                             carry = null;
@@ -2560,6 +2590,9 @@ namespace TensorSharp.Models
                 if (span.From > 0 && StageCarryWidth > 0)
                     TakeStageCarry(steps[r], steps[r].HiddenInput(carry?[r] ?? throw new InvalidOperationException(
                         $"{Config.Architecture}: stage from layer {span.From} has no carry."), StageCarryWidth, rows));
+                // What the previous stage handed on beside the stream (DeepSeek V4.1's KV-source rows): every rank keeps its
+                // copy of the caches they go to.
+                if (span.From > 0 && _rankedStageExtra != null) TakeStageExtra(steps[r], span.From, _rankedStageExtra);
             }
             // The ranks prune the rows the head does not read as one device does: one decision from rank 0's step, which every
             // rank applies, so their partials and the all-reduces that sum them keep one shape. The vocabulary-split head picks
@@ -2568,13 +2601,19 @@ namespace TensorSharp.Models
             // the last layer's feed-forward over every row.
             bool vocabHead = _vocabHeadRows != null && request.LastRowLogits && !request.AllRowLogits;
             RowPruning pruning = PlanRowPruning(lead, request, span.From, span.To, span.Head, headReadsCutStream: !vocabHead);
-            if (RowReplay.Active && !lead.IsDecode) NoteRowReplayOff("per-rank (tensor-parallel) steps");
+            // A family's row replay (RowReplay) cuts every rank's rows alike inside its replay layer, as one device's: the same
+            // plan on each rank (a whole-layer stage's from the staged runner, _stageReplay).
+            if (!pruning.LastRowsOnly)
+                for (int r = 0; r < ranks; r++) PlanRowReplay(steps[r], request, span.From, span.To, span.Head);
             // Every block's partial is summed over the stage's ranks; rank 0 captures.
             EmitBlocks(steps, h, request, new BlockWalk { From = span.From, To = span.To, SumsPartials = true, Pruning = pruning }, ref outputs);
             if (!span.Head)
             {
-                outputs.Hidden = lead.Output(h[0], (long)width * rows);
-                if (StageCarryWidth > 0) outputs.CarryAt = lead.Output(EmitStageCarry(lead), (long)StageCarryWidth * rows) + 1;
+                // (A row replay may have cut the rows inside the span: the next stage takes the kept rows.)
+                outputs.Hidden = lead.Output(h[0], (long)width * lead.Rows);
+                if (StageCarryWidth > 0) outputs.CarryAt = lead.Output(EmitStageCarry(lead), (long)StageCarryWidth * lead.Rows) + 1;
+                int extraNode = EmitStageExtra(lead, out long extraFloats);
+                if (extraNode >= 0) outputs.ExtraAt = lead.Output(extraNode, extraFloats) + 1;
                 return outputs;
             }
             if (vocabHead)
@@ -2642,6 +2681,7 @@ namespace TensorSharp.Models
             LastHidden = outputs.LastHiddenAt > 0 ? output(0, outputs.LastHiddenAt - 1) : null,
             Hidden = outputs.Hidden >= 0 ? output(0, outputs.Hidden) : null,
             Carry = outputs.CarryAt > 0 ? output(0, outputs.CarryAt - 1) : null,
+            Extra = outputs.ExtraAt > 0 ? output(0, outputs.ExtraAt - 1) : null,
         };
 
         /// <summary>The replay shape of a span: a whole-layer stage's steps are kinds of their own.</summary>
@@ -2778,7 +2818,7 @@ namespace TensorSharp.Models
             string kind = $"{span}|{rows}|{slots.Length}|{request.RecurrentSnapshots}|{string.Join(",", counts)}|{request.Shape}|" +
                           $"{request.LastRowLogits}|{request.AllRowLogits}|{request.CaptureFinal}|{string.Join(",", request.CaptureLayers)}|" +
                           $"{request.PositionTable != null}|{EmissionVariant(counts, starts)}" + RingWrapVariant(counts, starts) +
-                          (InjectedRowsOfStep(rows, slots.Length) != null ? "|media" : "") +
+                          RowReplayVariant(slots, counts, starts) + (InjectedRowsOfStep(rows, slots.Length) != null ? "|media" : "") +
                           // What else the steps' row pruning reads (PlanRowPruning): a kind's template frees what its steps emit.
                           $"|{request.LastRowHidden}|{KvSharedTailPruningDisabledForTests}|{LastLayerPruningDisabledForTests}";
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
@@ -2786,7 +2826,8 @@ namespace TensorSharp.Models
             var streams = new IGraphStream[ranks];
             try
             {
-                if (!_rankTemplates.TryGetValue(kind, out GraphProgram[] templates))
+                GraphProgram[] templates = null;
+                if (_rankedStageExtra != null || !_rankTemplates.TryGetValue(kind, out templates))
                 {
                     var recorded = new GraphStep[ranks];
                     try
@@ -2800,7 +2841,9 @@ namespace TensorSharp.Models
                     {
                         foreach (GraphStep step in recorded) step?.Dispose();
                     }
-                    _rankTemplates[kind] = templates;
+                    // A stage extra shapes what the ranks emit by its contents (DeepSeek V4.1's mirrored rows by source and
+                    // sequence), which the kind does not name: such a step's templates are its own.
+                    if (_rankedStageExtra == null) _rankTemplates[kind] = templates;
                 }
                 for (int r = 0; r < ranks; r++)
                 {
