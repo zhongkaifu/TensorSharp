@@ -3779,20 +3779,27 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             return 0;
         }
         // TensorSharp's own graph ops off the CPU backend run between the graph's stretches (or on the fused-op backend):
-        // the host-expert pauses, the DiT offload and the platform convolutions split the graph their own way.
+        // the DiT offload and the platform convolutions split the graph their own way, and so do the host-expert pauses
+        // but on ggml_cuda, whose segments then run on the fused-op backend (below).
+        ggml_backend_t segments_backend = graph_backend(g);
+#if defined(TSG_GGML_USE_CUDA)
+        if (g->owned_nodes > 0 && g_backend_type == BACKEND_TYPE_CUDA && !g->host_moe.empty()) segments_backend = inkling_backend();
+#endif
         if (g->owned_nodes > 0 && g_backend_type != BACKEND_TYPE_CPU
-            && (!g->host_moe.empty() || g->dit_regions > 0 || g->fast_convs > 0))
+            && ((!g->host_moe.empty() && segments_backend == graph_backend(g)) || g->dit_regions > 0 || g->fast_convs > 0))
         {
-            set_last_error("graph builder: QuantRound and PoolMax1d nodes do not run yet in a graph with host-expert pauses, DiT "
-                           "offload nodes or platform convolutions off the CPU backend.");
+            set_last_error("graph builder: QuantRound and PoolMax1d nodes do not run yet in a graph with host-expert pauses (but on "
+                           "ggml_cuda), DiT offload nodes or platform convolutions off the CPU backend.");
             return 0;
         }
         if (!g->host_moe.empty())
         {
-            // Accelerator segments and host-expert pauses in turn (the outputs are read below).
-            if (!tsg::host_moe_execute_segments(g->graph, g->host_moe, g->seg_end, "graph builder", graph_backend(g)))
+            // Accelerator segments and host-expert pauses in turn (the outputs are read below). On ggml_cuda a graph with
+            // TensorSharp's own nodes runs its segments on the fused-op backend, which launches those nodes and hands the
+            // rest to ggml-cuda as views, on the stream the pauses wait for.
+            if (!tsg::host_moe_execute_segments(g->graph, g->host_moe, g->seg_end, "graph builder", segments_backend))
             {
-                sync_backend(graph_backend(g));
+                sync_backend(segments_backend);
                 return 0;
             }
         }
