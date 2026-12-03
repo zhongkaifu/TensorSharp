@@ -104,7 +104,8 @@ namespace TensorSharp.Models
         /// take products of fewer rows (a matrix-vector kernel where the step had a matrix-matrix one), so their logits round
         /// differently from the unpruned step's: off by default, a family opts in where it measures faster and its parity
         /// holds. A MoE last layer, a step reading every row's logits or the final rows, captures past the stack, draft follows
-        /// and the drafter's rings never prune (<see cref="PrunesLastLayer"/>).
+        /// and the drafter's rings never prune (<see cref="PrunesLastLayer"/>). Tensor-parallel ranks prune alike, except under
+        /// a vocabulary-split head (<see cref="EmitRankedStep"/>).
         /// </summary>
         protected virtual bool PrunesLastLayerRows => false;
 
@@ -115,7 +116,8 @@ namespace TensorSharp.Models
         /// tail, and the other rows' work there, which no cache and no output reads, is not done (20 of Gemma 4 E2B's 35 layers,
         /// 18 of E4B's 42). The kept rows take products of fewer rows, so their logits round apart from the unpruned step's: a
         /// family opts in where it measures faster and its parity holds. The steps <see cref="PrunesLastLayer"/> refuses, decode
-        /// steps (their inputs advance in place) and multi-axis rotary steps are never pruned.
+        /// steps (their inputs advance in place) and multi-axis rotary steps are never pruned. Tensor-parallel ranks prune alike
+        /// (<see cref="EmitRankedStep"/>): each sums its partials over the kept rows only.
         /// </summary>
         protected virtual bool PrunesKvSharedRows => false;
 
@@ -1889,11 +1891,13 @@ namespace TensorSharp.Models
 
         /// <summary>The rows this step's layers run (<see cref="RowPruning"/>): the KV-shared tail over each sequence's last row
         /// where <see cref="PrunesKvSharedTail"/> allows it, else the last layer's feed-forward where
-        /// <see cref="PrunesLastLayer"/> does; only a step that runs the head prunes. Counts the steps each prunes (tests).</summary>
-        private RowPruning PlanRowPruning(GraphStep step, GraphRequest request, int from, int to, bool head)
+        /// <see cref="PrunesLastLayer"/> does and the head reads that cut (<paramref name="headReadsCutStream"/>: false for a
+        /// head that picks the sequences' last rows from the step's rows itself); only a step that runs the head prunes.
+        /// Counts the steps each prunes (tests).</summary>
+        private RowPruning PlanRowPruning(GraphStep step, GraphRequest request, int from, int to, bool head, bool headReadsCutStream = true)
         {
             bool tail = head && PrunesKvSharedTail(step, request, from, to);
-            bool feedForward = !tail && head && PrunesLastLayer(step, request, from, to);
+            bool feedForward = !tail && head && headReadsCutStream && PrunesLastLayer(step, request, from, to);
             if (feedForward) LastLayerPrunedSteps++;
             if (tail) KvSharedTailPrunedSteps++;
             return new RowPruning(tail, feedForward);
@@ -2191,7 +2195,8 @@ namespace TensorSharp.Models
         /// a block's partial joins the rank's copy of the residual stream once <see cref="GraphOp.AllReduce"/> summed it, and the
         /// last stage's rank 0 runs the head. The ranks' nodes are emitted block by block, so every rank's reduce follows every
         /// rank's partial. A later stage starts from the stream (and carry) the previous stage handed over; a stage that is not
-        /// the last hands its own on from rank 0, whose copy every rank shares after the last reduce.
+        /// the last hands its own on from rank 0, whose copy every rank shares after the last reduce. The last stage's ranks
+        /// prune the rows the head does not read as one device does (<see cref="PlanRowPruning"/>), all of them alike.
         /// </summary>
         private StepOutputs EmitRankedStep(GraphStep[] steps, Tensor[] hidden, Tensor[] carry, GraphRequest request, RankedSpan span)
         {
@@ -2220,18 +2225,25 @@ namespace TensorSharp.Models
                     TakeStageCarry(steps[r], steps[r].HiddenInput(carry?[r] ?? throw new InvalidOperationException(
                         $"{Config.Architecture}: stage from layer {span.From} has no carry."), StageCarryWidth, rows));
             }
-            // Every block's partial is summed over the stage's ranks; rank 0 captures. Every row runs every layer.
-            EmitBlocks(steps, h, request, new BlockWalk { From = span.From, To = span.To, SumsPartials = true }, ref outputs);
+            // The ranks prune the rows the head does not read as one device does: one decision from rank 0's step, which every
+            // rank applies, so their partials and the all-reduces that sum them keep one shape. The vocabulary-split head picks
+            // each sequence's last row from the step's rows (EmitVocabSplitHead): the KV-shared tail's cut prunes the step's rows
+            // with the stream (GraphStep.PruneToLastRows), the last layer's feed-forward cut leaves them, so that head runs
+            // the last layer's feed-forward over every row.
+            bool vocabHead = _vocabHeadRows != null && request.LastRowLogits && !request.AllRowLogits;
+            RowPruning pruning = PlanRowPruning(lead, request, span.From, span.To, span.Head, headReadsCutStream: !vocabHead);
+            // Every block's partial is summed over the stage's ranks; rank 0 captures.
+            EmitBlocks(steps, h, request, new BlockWalk { From = span.From, To = span.To, SumsPartials = true, Pruning = pruning }, ref outputs);
             if (!span.Head)
             {
                 outputs.Hidden = lead.Output(h[0], (long)width * rows);
                 if (StageCarryWidth > 0) outputs.CarryAt = lead.Output(EmitStageCarry(lead), (long)StageCarryWidth * rows) + 1;
                 return outputs;
             }
-            if (_vocabHeadRows != null && request.LastRowLogits && !request.AllRowLogits)
+            if (vocabHead)
                 EmitVocabSplitHead(steps, h, request, ref outputs);
             else
-                EmitHead(lead, h[0], request, ref outputs);
+                EmitHead(lead, h[0], request, ref outputs, lastRowsOnly: pruning.LastRowsOnly);
             return outputs;
         }
 
@@ -2418,7 +2430,9 @@ namespace TensorSharp.Models
             int ranks = _mesh.TensorParallel, rows = (int)hidden.Sizes[0];
             string kind = $"{span}|{rows}|{slots.Length}|{request.RecurrentSnapshots}|{string.Join(",", counts)}|{request.Shape}|" +
                           $"{request.LastRowLogits}|{request.AllRowLogits}|{request.CaptureFinal}|{string.Join(",", request.CaptureLayers)}|" +
-                          $"{request.PositionTable != null}|{EmissionVariant(counts, starts)}" + RingWrapVariant(counts, starts);
+                          $"{request.PositionTable != null}|{EmissionVariant(counts, starts)}" + RingWrapVariant(counts, starts) +
+                          // What else the steps' row pruning reads (PlanRowPruning): a kind's template frees what its steps emit.
+                          $"|{request.LastRowHidden}|{KvSharedTailPruningDisabledForTests}|{LastLayerPruningDisabledForTests}";
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
             var steps = new GraphStep[ranks];
             var streams = new IGraphStream[ranks];

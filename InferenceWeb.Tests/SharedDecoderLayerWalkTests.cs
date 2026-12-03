@@ -8,7 +8,8 @@
 // The shared decoder's one walk over its blocks (StandardDecoderModel.EmitBlocks), which a single device's step and every
 // tensor-parallel rank's step trace alike: a step's captures read the stream its block taps see, every block's partial is
 // summed once over the ranks, and the ranks' streams answer as one device's, layer by layer, for a dense stack (Mistral 3),
-// a KV-shared stack with per-layer embeddings (Gemma 4) and a recurrent one (Qwen 3.5). The devices are simulated
+// a KV-shared stack with per-layer embeddings (Gemma 4) and a recurrent one (Qwen 3.5); and the ranks prune the rows the
+// head does not read as one device does (Gemma 4's KV-shared tail, LFM3's last feed-forward). The devices are simulated
 // (SimulatedDeviceGroup): functional evidence, not GPU evidence.
 using TensorSharp;
 using TensorSharp.Runtime.Scheduling;
@@ -182,6 +183,136 @@ public sealed class SharedDecoderLayerWalkTests : IDisposable
             checkedSteps++;
         });
         Assert.Equal(4, checkedSteps);
+    }
+
+    /// <summary>
+    /// Tensor-parallel ranks prune the KV-shared tail as one device does (the fixture's layers 6 and 7, which attend layers 4
+    /// and 5's caches): a prompt step's ranks run the tail over each sequence's last row, every rank alike, so each all-reduce
+    /// of the tail sums those rows alone. A lone prompt of r rows reduces 2 x tail x (r - 1) rows fewer than the unpruned
+    /// ranks; the logits are the unpruned ranks' (the kept rows' products take fewer rows) and one device's, for lone prompts
+    /// (one past the 208-token window) and three in one batched step, and the decode rows after them read the same caches.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RankGraphsPruneTheKvSharedTailAsOneDevice(bool compiled)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture("gemma4");
+        int[][] prompts = { Tokens(23, 3), Tokens(230, 4), Tokens(41, 5) };
+        int[] decode = { 11, 12, 13 };
+        List<float[]> Run(int tp, bool prune, out int prunedSteps, out long[] promptPayload, out int tail, out int hidden)
+        {
+            var group = tp > 1 ? new SimulatedDeviceGroup(tp) : null;
+            using var model = (Gemma4RuntimeModel)Create("gemma4", path, group);
+            model.KvSharedTailPruningDisabledForTests = !prune;
+            model.CompiledRankedStepsForTests = compiled;
+            int layers = model.Config.NumLayers;
+            tail = 0;
+            while (tail < layers && model.KvSourceForTests(layers - 1 - tail) != layers - 1 - tail) tail++;
+            hidden = model.Config.HiddenSize;
+            var rows = new List<float[]>();
+            promptPayload = new long[prompts.Length];
+            for (int p = 0; p < prompts.Length; p++)
+            {
+                model.ResetKVCache();
+                long before = group?.Collectives.Snapshot().PayloadBytes ?? 0;
+                rows.Add((float[])model.ForwardRefill(prompts[p]).Clone());
+                promptPayload[p] = (group?.Collectives.Snapshot().PayloadBytes ?? 0) - before;
+                foreach (int t in decode) rows.Add((float[])model.Forward(new[] { t }).Clone());
+            }
+            var slots = Assert.IsAssignableFrom<IBatchedPagedModel>(model);
+            string[] ids = { "a", "b", "c" };
+            foreach (string id in ids) Assert.True(slots.BindSequenceCache(id), "a new request gets a fresh slot");
+            var logits = new float[ids.Length][];
+            Assert.True(slots.TryForwardBatchedFusedPrefill(ids, prompts, new int[ids.Length], logits));
+            rows.AddRange(logits.Select(l => (float[])l.Clone()));
+            prunedSteps = model.KvSharedTailPrunedSteps;
+            return rows;
+        }
+        List<float[]> every = Run(2, prune: false, out int none, out long[] everyPayload, out int tail, out int hidden);
+        List<float[]> pruned = Run(2, prune: true, out int steps, out long[] prunedPayload, out _, out _);
+        List<float[]> single = Run(1, prune: true, out _, out _, out _, out _);
+        Assert.Equal(0, none);
+        Assert.True(tail > 0, "the fixture has no KV-shared tail");
+        Assert.True(steps >= prompts.Length + 1, $"compiled={compiled}: {steps} ranked steps pruned their KV-shared tail");
+        for (int p = 0; p < prompts.Length; p++)
+            Assert.Equal(2L * tail * (prompts[p].Length - 1) * hidden * sizeof(float), everyPayload[p] - prunedPayload[p]);
+        // As on one device (Gemma4RuntimeTests.PrunedKvSharedTailMatchesEveryRow): the managed executor's pruned rows sit up
+        // to 2.7e-3 from the unpruned ones on some prompts; a wrong tail (a mask, a position, a per-layer row) moves them 0.1 to 1.
+        // Against one pruned device the ranks' partial sums tip the fixture's quantized activations (its NoiseTolerance).
+        double worstCut = 0, worstDevice = 0;
+        for (int i = 0; i < every.Count; i++)
+        {
+            double rel = RelL2(pruned[i], every[i]);
+            worstCut = Math.Max(worstCut, rel);
+            Assert.True(rel <= 1e-2, $"compiled={compiled} row {i}: ranks' KV-shared tail over the last rows vs every row, relL2 {rel:E3}");
+            rel = RelL2(pruned[i], single[i]);
+            worstDevice = Math.Max(worstDevice, rel);
+            Assert.True(rel <= 0.025, $"compiled={compiled} row {i}: pruned ranks vs one pruned device, relL2 {rel:E3}");
+        }
+        _output.WriteLine($"compiled={compiled}: {steps} pruned steps; worst relL2 {worstCut:E2} against every row, {worstDevice:E2} against one device");
+    }
+
+    /// <summary>
+    /// Under a tied head (the token embedding, which is not split by vocabulary) tensor-parallel ranks run the last layer's
+    /// feed-forward on the rows the head reads, as one device does (LFM3 opts into PrunesLastLayerRows): a lone prompt of r rows
+    /// reduces r - 1 rows fewer than the unpruned ranks, and the logits are theirs. Under a vocabulary-split head (an untied
+    /// one) the ranks keep every row there: that head picks the sequences' last rows from the step's rows itself.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void RankGraphsPruneTheLastFeedForwardUnlessTheHeadIsSplitByVocabulary(bool untied, bool compiled)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = new Lfm3SyntheticModelBuilder { UntiedOutput = untied }.Write(Path.Combine(_dir, $"lfm3-{untied}.gguf"));
+        int[][] prompts = { Tokens(23, 6), Tokens(6, 7), Tokens(13, 8) };
+        List<float[]> Run(bool prune, out int prunedSteps, out long[] promptPayload, out bool vocabHead, out int hidden)
+        {
+            var group = new SimulatedDeviceGroup(2);
+            using var model = new Lfm3RuntimeModel(path, BackendType.Cpu, 2, group);
+            model.LastLayerPruningDisabledForTests = !prune;
+            model.CompiledRankedStepsForTests = compiled;
+            vocabHead = model.HeadSplitByVocabulary;
+            hidden = model.Config.HiddenSize;
+            var rows = new List<float[]>();
+            promptPayload = new long[prompts.Length];
+            for (int p = 0; p < prompts.Length; p++)
+            {
+                model.ResetKVCache();
+                long before = group.Collectives.Snapshot().PayloadBytes;
+                rows.Add((float[])model.ForwardRefill(prompts[p]).Clone());
+                promptPayload[p] = group.Collectives.Snapshot().PayloadBytes - before;
+                rows.Add((float[])model.Forward(new[] { 71 }).Clone());
+            }
+            var slots = Assert.IsAssignableFrom<IBatchedPagedModel>(model);
+            string[] ids = { "a", "b", "c" };
+            foreach (string id in ids) Assert.True(slots.BindSequenceCache(id), "a new request gets a fresh slot");
+            var logits = new float[ids.Length][];
+            Assert.True(slots.TryForwardBatchedFusedPrefill(ids, prompts, new int[ids.Length], logits));
+            rows.AddRange(logits.Select(l => (float[])l.Clone()));
+            prunedSteps = model.LastLayerPrunedSteps;
+            return rows;
+        }
+        List<float[]> every = Run(prune: false, out int none, out long[] everyPayload, out bool vocabHead, out int hidden);
+        List<float[]> pruned = Run(prune: true, out int steps, out long[] prunedPayload, out _, out _);
+        Assert.Equal(0, none);
+        Assert.Equal(untied, vocabHead);
+        if (untied) Assert.Equal(0, steps);
+        else Assert.True(steps >= prompts.Length + 1, $"compiled={compiled}: {steps} ranked steps pruned their last layer");
+        for (int p = 0; p < prompts.Length; p++)
+            Assert.Equal(untied ? 0 : (long)(prompts[p].Length - 1) * hidden * sizeof(float), everyPayload[p] - prunedPayload[p]);
+        // The managed executor's F32 products block by rows (1.5e-6 between a row alone and in a batch).
+        double worst = 0;
+        for (int i = 0; i < every.Count; i++)
+        {
+            double rel = RelL2(pruned[i], every[i]);
+            worst = Math.Max(worst, rel);
+            Assert.True(rel <= 1e-5, $"untied={untied} compiled={compiled} row {i}: relL2 {rel:E3}");
+        }
+        _output.WriteLine($"untied={untied} compiled={compiled}: {steps} pruned steps; worst relL2 {worst:E2}");
     }
 
     private static int Argmax(float[] x, int count)
