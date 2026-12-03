@@ -586,6 +586,96 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
         Assert.True(worst == 0, $"the injector's frames answer {worst:E3} from the tower's");
     }
 
+    /// <summary>
+    /// The engine with the prefix cache (the radix keys hold an image's content at its span): turn 2, a follow-up about turn 1's
+    /// image, reuses the KV through the image and the whole previous turn, and generates as a cold engine; a conversation with
+    /// another image in the same place reuses at most the text before the span and generates as a cold engine (managed backend:
+    /// a prompt's rows round as a whole prompt's, so the streams are equal token for token).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task TheEngineReusesPastTheImageAndNotPastAnotherOne()
+    {
+        Directory.CreateDirectory(_dir);
+        string Picture(string name, int seed)
+        {
+            var rgb = new byte[24 * 20 * 3];
+            new Random(seed).NextBytes(rgb);
+            string path = Path.Combine(_dir, name);
+            using var image = new ImageMagick.MagickImage(rgb, new ImageMagick.PixelReadSettings(24, 20, ImageMagick.StorageType.Char, "RGB"));
+            image.Write(path, ImageMagick.MagickFormat.Png);
+            return path;
+        }
+        string imageA = Picture("a.png", 31), imageB = Picture("b.png", 32);
+        string path = DeepSeekGoldens.WriteFixture("v41v", _dir), mmproj = DeepSeekGoldens.WriteCompanion(Dsv41VisionFixture.Kind.Mmproj, _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
+        DeepSeek41RuntimeModel.YocoKeepForTests.Value = 0;
+        try
+        {
+            using var model = Assert.IsType<DeepSeek41RuntimeModel>(DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu));
+            model.LoadVisionEncoder(mmproj);
+            int image = Dsv41PrefillSplitFixture.ImageToken;
+            int[] text = DeepSeekGoldens.Tokens(80, 0x4242u);
+            List<int> Turn1() => text[..40].Append(image).Concat(text[40..60]).ToList();
+            List<ChatMessage> History(string picture) => new() { new() { Role = "user", Content = "Describe.", ImagePaths = new() { picture } } };
+            var config = new TensorSharp.Runtime.Scheduling.SchedulerConfig
+            {
+                MaxNumBatchedTokens = 4096, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 1024, SoloPrefillChunkSize = 1024,
+                NumBlocks = 64, BlockSize = 256, EnablePrefixCaching = true, DecodeQuantumTokens = 256,
+            };
+            async System.Threading.Tasks.Task<(int Reused, List<int> Output, int Start, int End, int Prompt)> Generate(TensorSharp.Runtime.Scheduling.InferenceEngine engine,
+                List<int> tokens, List<ChatMessage> history, string id)
+            {
+                List<int> expanded;
+                IReadOnlyList<TensorSharp.Runtime.Scheduling.PromptMediaSpan> spans;
+                lock (model.GpuComputeLock)
+                {
+                    expanded = model.MultimodalInjector.ProcessPromptTokens(history, new List<int>(tokens), id);
+                    spans = model.MultimodalInjector.GetPreparedMediaSpans(id);
+                }
+                try
+                {
+                    var seq = new TensorSharp.Runtime.Scheduling.SequenceState(id, new List<int>(expanded), 8, 256, SamplingConfig.Greedy,
+                        mediaSpans: spans, cacheScope: "dsv41-vision");
+                    var handle = engine.SubmitRequest(seq);
+                    var produced = new List<int>();
+                    await foreach (int t in handle.Tokens.ReadAllAsync()) produced.Add(t);
+                    var completion = await handle.Completion;
+                    var span = Assert.Single(spans);
+                    return (completion.PrefixCacheReusedTokens, produced, span.Start, span.End, expanded.Count);
+                }
+                finally
+                {
+                    model.MultimodalInjector.ClearPreparedPromptState(id);
+                }
+            }
+            List<int> Turn2(List<int> reply) => Turn1().Concat(reply).Concat(text[60..80]).ToList();
+            (int Reused, List<int> Output, int Start, int End, int Prompt) a1, a2, b1;
+            using (var engine = new TensorSharp.Runtime.Scheduling.InferenceEngine(model, config, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance))
+            {
+                a1 = await Generate(engine, Turn1(), History(imageA), "a1");
+                a2 = await Generate(engine, Turn2(a1.Output), History(imageA), "a2");
+                b1 = await Generate(engine, Turn1(), History(imageB), "b1");
+            }
+            List<int> coldA2, coldB1;
+            using (var engine = new TensorSharp.Runtime.Scheduling.InferenceEngine(model, config, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance))
+                coldA2 = (await Generate(engine, Turn2(a1.Output), History(imageA), "cold-a2")).Output;
+            using (var engine = new TensorSharp.Runtime.Scheduling.InferenceEngine(model, config, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance))
+                coldB1 = (await Generate(engine, Turn1(), History(imageB), "cold-b1")).Output;
+            output.WriteLine($"image span [{a1.Start}, {a1.End}); turn 1: {a1.Prompt} prompt + {a1.Output.Count} generated; turn 2 reused {a2.Reused}; " +
+                $"another image reused {b1.Reused}");
+            output.WriteLine($"  A2 {string.Join(",", a2.Output)} | cold {string.Join(",", coldA2)}");
+            output.WriteLine($"  B1 {string.Join(",", b1.Output)} | cold {string.Join(",", coldB1)}");
+            Assert.True(a2.Reused >= a1.End, $"the follow-up reused {a2.Reused} tokens, stopping before the image ends at {a1.End}");
+            Assert.True(b1.Reused <= a1.Start, $"another image reused {b1.Reused} tokens, past its span's start {a1.Start}");
+            Assert.Equal(coldA2, a2.Output);
+            Assert.Equal(coldB1, b1.Output);
+        }
+        finally
+        {
+            DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
+        }
+    }
+
     /// <summary>V4.1 has no audio tower whatever is loaded: audio is refused with the legacy's words.</summary>
     [Fact]
     public void AudioIsRefusedWithTheLegacyWords()
