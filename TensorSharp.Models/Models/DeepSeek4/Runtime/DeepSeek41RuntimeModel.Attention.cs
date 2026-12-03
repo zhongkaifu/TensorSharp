@@ -41,17 +41,18 @@ namespace TensorSharp.Models
             if (layer >= Config.NumLayers) return Array.Empty<ExtraCache>();
             int source = _kvSource[layer];
             return source == layer || (source >= 0 && MirrorOwner(source, StageOf(layer)) == layer)
-                ? new[] { new ExtraCache(_headDim, Ratio(source)), new ExtraCache(_indexerDim, Ratio(source)) }
+                ? new[] { new ExtraCache(_headDim, Ratio(source), CompressedRowAlignment), new ExtraCache(_indexerDim, Ratio(source), CompressedRowAlignment) }
                 : Array.Empty<ExtraCache>();
         }
 
-        /// <summary>A ratio-2 source keeps its compressor's last pair; an Engram layer its sequence's token history.</summary>
+        /// <summary>A ratio-2 source keeps its compressor's ring (its last pair and a rewind's reach); an Engram layer its sequence's
+        /// token history.</summary>
         protected override bool AttentionLayerHasState(int layer) => PairSource(layer) || _engramOf[layer] >= 0;
 
         private bool PairSource(int layer) => Ratio(layer) == 2 && _kvSource[layer] == layer;
 
         protected override RecurrentState CreateRecurrentState(RankScope scope, int layer)
-            => new DeepSeek41State(scope.Allocator, ExecutorFor(scope.Allocator), PairSource(layer) ? 2 : 0, _headDim,
+            => new DeepSeek41State(scope.Allocator, ExecutorFor(scope.Allocator), PairSource(layer) ? StateRingRows(2) : 0, _headDim,
                 _engramOf[layer] >= 0 ? EngramHistoryRows : 0);
 
         /// <summary>The compressors' windows (V4's rule over ratios 1 and 2) and the Engram history's reach: the n-gram before
@@ -217,17 +218,17 @@ namespace TensorSharp.Models
             Slot slot = step.Slots[s];
             int kvType = KvCacheGraphType;
             Tensor raw = slot.K[layer][step.RankIndex];
-            int cells = (int)raw.Sizes[1];
-            int keysAll = step.State(raw, kvType, _headDim, cells, 1);
+            int cells = (int)raw.Sizes[1], attended = AttendedRawCells(cells, end);
+            int keysAll = RawKeys(step, raw, cells, attended);
             // A replayed call's replay layers wrote no rows before its replay start: those cells are not its positions'.
             int floor = _replay.Active && layer >= _replay.Layer ? step.ReplayStartOf(s) : -1;
-            int maskAll = RawMask(step, s, cells, floor);
+            int maskAll = RawMask(step, s, cells, attended, floor);
             int visible = ratio == 0 ? 0 : end / ratio;
             if (visible > 0)
             {
                 Tensor compressed = ExtraCacheOf(slot.K, CacheLayerOf(layer), 0, step.RankIndex);
                 int compressedRows = (int)compressed.Sizes[1];
-                int padded = Math.Min(compressedRows, (visible + 15) / 16 * 16);
+                int padded = Math.Min(compressedRows, (visible + CompressedRowAlignment - 1) / CompressedRowAlignment * CompressedRowAlignment);
                 long rowBytes = RowBytes(kvType, _headDim);
                 int cache = step.State(compressed, kvType, _headDim, compressedRows, 1);
                 int rowsView = step.View3(cache, _headDim, padded, 1, rowBytes, rowBytes * padded, 0);

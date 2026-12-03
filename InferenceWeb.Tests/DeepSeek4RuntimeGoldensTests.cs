@@ -376,9 +376,9 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         return result;
     }
 
-    /// <summary>A rewind within the compressors' reach (the last window rows of their state rings; one past it is refused) and
-    /// the rows again leave the caches a fresh prefill of the same tokens in the same calls leaves: the outputs after it are the
-    /// fresh run's (the stale rows past the rewind are never read).</summary>
+    /// <summary>A rewind within the compressors' reach (their state rings reach as far as the raw rings: DeepSeekRuntimeServingTests
+    /// holds the far rewinds and the refusal past the reach) and the rows again leave the caches a fresh prefill of the same tokens
+    /// in the same calls leaves: the outputs after it are the fresh run's (the stale rows past the rewind are never read).</summary>
     [Theory]
     [InlineData("v4-f32")]
     [InlineData("v4")]
@@ -394,7 +394,6 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
             {
                 model.Forward(t[..300]);
                 foreach (int e in extra) model.Forward(new[] { e });
-                Assert.False(model.TryTruncateKVCache(290), "a rewind past the compressors' state rings was taken");
                 Assert.True(model.TryTruncateKVCache(300), "the rewind to 300 was refused");
                 outputs.Add((float[])model.Forward(t[300..302]).Clone());
             }
