@@ -81,12 +81,15 @@ internal static class Dsv41PrefillSplitFixture
     /// that agree in arithmetic agree to float rounding.
     /// <para><paramref name="bf16Sparse"/> stores the compressors (<c>attn_compressor_kv</c> / <c>_gate</c>) and the indexer's
     /// projections (<c>indexer.attn_k</c>, <c>attn_q_b</c>, <c>proj</c>) as BF16, as the released 1017 checkpoints do: the GGML
-    /// GPU backends' products of BF16 weights round their activations on tiles once a step has several rows.</para></summary>
-    public static string Write(string dir, float outputGain = 1f, bool quantized = true, bool bf16Sparse = false)
+    /// GPU backends' products of BF16 weights round their activations on tiles once a step has several rows.</para>
+    /// <para><paramref name="dsparkTarget"/> adds the target's record of its DSpark drafter (<c>deepseek41.dspark.*</c>, the 1017
+    /// checkpoints' keys a llama.cpp <c>dflash</c> export reads its noise token and Markov rank from) for
+    /// <see cref="Dsv41DflashFixture"/>: metadata only, the weights are the same.</para></summary>
+    public static string Write(string dir, float outputGain = 1f, bool quantized = true, bool bf16Sparse = false, bool dsparkTarget = false)
     {
         Directory.CreateDirectory(dir);
         string name = outputGain == 1f ? "deepseek41-prefill-split" : $"deepseek41-prefill-split-gain{outputGain:0.###}";
-        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (bf16Sparse ? "-bf16sparse" : "") + ".gguf");
+        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (bf16Sparse ? "-bf16sparse" : "") + (dsparkTarget ? "-dspark" : "") + ".gguf");
         List<Tensor> tensors = Tensors(outputGain, quantized);
         if (bf16Sparse)
             foreach (Tensor t in tensors)
@@ -94,7 +97,9 @@ internal static class Dsv41PrefillSplitFixture
                     || t.Name.EndsWith(".indexer.attn_k.weight", StringComparison.Ordinal) || t.Name.EndsWith(".indexer.attn_q_b.weight", StringComparison.Ordinal)
                     || t.Name.EndsWith(".indexer.proj.weight", StringComparison.Ordinal))
                     t.Type = GgmlType.BF16;
-        SyntheticGguf.Write(path, Metadata(), tensors);
+        List<Kv> metadata = Metadata();
+        if (dsparkTarget) metadata.AddRange(Dsv41DflashFixture.TargetMetadata());
+        SyntheticGguf.Write(path, metadata, tensors);
         return path;
     }
 

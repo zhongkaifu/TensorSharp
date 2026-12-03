@@ -56,7 +56,7 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
 
     /// <summary>The frozen name a case runs under in this process on <paramref name="backend"/>.</summary>
     internal static string VariantName(DeepSeekGoldens.CaseSpec spec, BackendType backend)
-        => DeepSeekGoldens.HasYoco(backend) && DeepSeekGoldens.IsV41(spec.Fixture) && !spec.Drafter && !ExactV41FromEnvironment()
+        => DeepSeekGoldens.HasYoco(backend) && spec.HasYocoVariant && !ExactV41FromEnvironment()
             ? spec.Name + DeepSeekGoldens.YocoSuffix
             : spec.Name;
 
@@ -67,11 +67,13 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
     {
         Directory.CreateDirectory(dir);
         string path = DeepSeekGoldens.WriteFixture(spec.Fixture, dir);
-        string drafter = spec.Drafter ? DeepSeekGoldens.WriteDrafter(dir) : null;
+        string drafter = spec.Drafter ? DeepSeekGoldens.WriteDrafter(Path.Combine(dir, spec.DrafterLayout), spec.DrafterLayout) : null;
         using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
+        // The legacy V4 drafter runs on ggml_cpu through its test seam (the shipped model drafts V4 on ggml_cuda only).
+        DeepSeek4Model.V4DsparkOnGgmlCpuForTests.Value = drafter != null && !DeepSeekGoldens.IsV41(spec.Fixture);
         using ModelBase model = DeepSeekGoldens.IsV41(spec.Fixture)
             ? new DeepSeek41Model(path, backend, draftModelPath: drafter)
-            : new DeepSeek4Model(path, backend);
+            : new DeepSeek4Model(path, backend, draftModelPath: drafter);
         Assert.Equal(DeepSeekGoldens.Architecture(spec.Fixture), model.Config.Architecture);
         return (MuseGlimmerGoldens.FileSha(path), drafter == null ? null : MuseGlimmerGoldens.FileSha(drafter), spec.Script(model));
     }
@@ -157,8 +159,10 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
         Assert.NotEmpty(DeepSeekGoldens.Lanes);
         Directory.CreateDirectory(_dir);
         var shas = DeepSeekGoldens.Fixtures.ToDictionary(f => f, f => MuseGlimmerGoldens.FileSha(DeepSeekGoldens.WriteFixture(f, Path.Combine(_dir, f))));
-        string drafterSha = MuseGlimmerGoldens.FileSha(DeepSeekGoldens.WriteDrafter(Path.Combine(_dir, "drafter")));
-        output.WriteLine($"fixtures: {string.Join(", ", shas.Select(kv => $"{kv.Key} {kv.Value}"))}; drafter {drafterSha}");
+        var drafterShas = new[] { DeepSeekGoldens.V41Drafter, DeepSeekGoldens.V4Drafter, DeepSeekGoldens.DflashDrafter }.ToDictionary(d => d,
+            d => MuseGlimmerGoldens.FileSha(DeepSeekGoldens.WriteDrafter(Path.Combine(_dir, "drafter-" + d), d)));
+        output.WriteLine($"fixtures: {string.Join(", ", shas.Select(kv => $"{kv.Key} {kv.Value}"))}; drafters " +
+            string.Join(", ", drafterShas.Select(kv => $"{kv.Key} {kv.Value}")));
         foreach (string lane in DeepSeekGoldens.Lanes)
         {
             BackendType backend = DeepSeekGoldens.BackendTypeOf(DeepSeekGoldens.BackendOf(lane));
@@ -168,7 +172,7 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
                 var spec = Spec(name.Split('@')[0]);
                 Assert.True(cases.TryGetValue(name, out var c), $"{lane} has no {name}");
                 Assert.Equal(shas[spec.Fixture], c.FixtureSha256);
-                Assert.Equal(spec.Drafter ? drafterSha : null, c.DrafterSha256);
+                Assert.Equal(spec.Drafter ? drafterShas[spec.DrafterLayout] : null, c.DrafterSha256);
                 Assert.Equal(DeepSeekGoldens.CaseKvDtype.ToString(), c.KvDtype);
                 Assert.All(c.Outputs, o => Assert.Equal(256, o.Values.Length));
             }
@@ -327,8 +331,12 @@ public sealed class DeepSeekGoldenWriterTests(ITestOutputHelper output)
                     // The managed and direct-CUDA lanes have no YOCO: frozen by the exact run only; V4.1 on Metal needs the switch.
                     if (!DeepSeekGoldens.HasYoco(backend) && !exactV41) continue;
                     if (backend == BackendType.GgmlMetal && DeepSeekGoldens.IsV41(spec.Fixture) && !metalV41) continue;
-                    // DSpark turns YOCO off (its drafter reads layers before the replay layer): one variant, from the exact run.
-                    if (spec.Drafter && !exactV41) continue;
+                    // DSpark turns YOCO off where its drafter reads layers at or before the replay layer: one variant, from the
+                    // exact run (V4.1's deepseek41-dspark fixture); a drafter reading only later layers keeps it (the dflash one).
+                    if (spec.Drafter && !exactV41 && !spec.HasYocoVariant) continue;
+                    if (Environment.GetEnvironmentVariable("TS_TEST_FREEZE_DEEPSEEK_CASES") is { Length: > 0 } only
+                        && Array.IndexOf(only.Split(','), spec.Name) < 0)
+                        continue;
                     string name = DeepSeekFrozenGoldensTests.VariantName(spec, backend);
                     var watch = System.Diagnostics.Stopwatch.StartNew();
                     var (sha, drafterSha, first) = DeepSeekFrozenGoldensTests.RunLegacy(spec, backend, scratch);
