@@ -150,6 +150,9 @@ namespace TensorSharp.Cuda
                 CudaAllocator current = null;
                 try
                 {
+                    // The driver allocates page-locked memory in the thread's current context (portable: every context uses it).
+                    current = reserved[0].Weight.Allocator;
+                    current.Context.MakeCurrent();
                     CudaDriverApi.cuMemHostAlloc(out staging, new UIntPtr((ulong)FileJobBytes), 0x1 /* PORTABLE */).ThrowOnError();
                     while (Volatile.Read(ref failure) == null && runs.Claim(k, out int index))
                     {
@@ -183,14 +186,14 @@ namespace TensorSharp.Cuda
                     foreach (SafeFileHandle h in handles.Values) h.Dispose();
                 }
             }
-            var pool = new Thread[threads - 1];
+            // Every reader on a thread of its own: a reader makes its devices' contexts current, and the caller's must stay.
+            var pool = new Thread[threads];
             for (int t = 0; t < pool.Length; t++)
             {
-                int k = t + 1;
+                int k = t;
                 pool[t] = new Thread(() => Worker(k), 256 * 1024) { IsBackground = true, Name = "cuda-weight-files" };
                 pool[t].Start();
             }
-            Worker(0);
             foreach (Thread t in pool) t.Join();
             if (failure != null)
                 throw new IOException($"{tag}: the weights could not be made resident from the model files: {failure.Message}", failure);
