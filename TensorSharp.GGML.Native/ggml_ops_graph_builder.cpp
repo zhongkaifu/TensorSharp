@@ -1683,9 +1683,47 @@ namespace
     // row's finite keys (`width`, its KV_MAX: a selection's window + top-k), else tiled F32 SGEMM (the legacy's policy,
     // tsg_dsv41_owned_sparse_capacity). ggml-cuda's flash attention rounds the queries and the probabilities to F16 and its
     // explicit fallback multiplies at TF32. Null where there is none (the caller then takes F32 accumulation).
+    // An exact F32 attention of single query rows on ggml_cpu as explicit F32 products: K and V widened to F32, every key's
+    // score one thread's dot product, the masked softmax (sinks included) each row's own, the values one dot product an
+    // output. ggml-cpu's flash attention splits one query row's keys (512 or more) across the pool's threads and reduces the
+    // partial softmaxes, so that row's arithmetic followed the thread count, and the CPU runtime picks the thread count by
+    // the step's width (cpu_pool_for_step: the decode pool up to kCpuDecodeRows product rows, the prompt pool past it): a
+    // request decoding alone (16 threads on an M5 Pro) and in a step of 8 requests (17) rounded otherwise, and DeepSeek
+    // V4.1's cache rounding and top-k selections made that 2e-1 in its logits. These products are the same at any thread
+    // count. Null where the operands do not fit (the caller then takes ggml's attention).
+    ggml_tensor* exact_f32_attention_rows(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
+                                          ggml_tensor* sinks, float scale)
+    {
+        auto floating = [](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16; };
+        if (q->type != GGML_TYPE_F32 || !floating(k) || !floating(v) || q->ne[0] != k->ne[0] || k->ne[1] != v->ne[1]
+            || q->ne[2] % k->ne[2] != 0 || q->ne[2] % v->ne[2] != 0 || q->ne[3] % k->ne[3] != 0 || q->ne[3] % v->ne[3] != 0)
+            return nullptr;
+        if (mask != nullptr && (!floating(mask) || mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1]
+                                || q->ne[2] % mask->ne[2] != 0 || q->ne[3] % mask->ne[3] != 0))
+            return nullptr;
+        if (sinks != nullptr && (sinks->type != GGML_TYPE_F32 || ggml_nelements(sinks) != q->ne[2] || !ggml_is_vector(sinks)))
+            return nullptr;
+        ggml_context* ctx = g->ctx;
+        ggml_tensor* kf = ggml_cast(ctx, k, GGML_TYPE_F32);                                  // [D, N, Hk, B]
+        ggml_tensor* vt = ggml_cont(ctx, ggml_transpose(ctx, ggml_cast(ctx, v, GGML_TYPE_F32)));   // [N, Dv, Hv, B]
+        ggml_tensor* scores = ggml_mul_mat(ctx, kf, ggml_is_contiguous(q) ? q : ggml_cont(ctx, q));   // [N, T, H, B]
+        ggml_tensor* m = mask;
+        if (m != nullptr && m->ne[0] != k->ne[1])
+            m = ggml_cont(ctx, ggml_view_4d(ctx, m, k->ne[1], m->ne[1], m->ne[2], m->ne[3], m->nb[1], m->nb[2], m->nb[3], 0));
+        else if (m != nullptr && !ggml_is_contiguous(m))
+            m = ggml_cont(ctx, m);
+        ggml_tensor* probs = ggml_soft_max_ext(ctx, scores, m, scale, 0.0f);
+        if (sinks != nullptr) ggml_soft_max_add_sinks(probs, sinks);
+        ggml_tensor* out = ggml_mul_mat(ctx, vt, probs);                                     // [Dv, T, H, B]
+        return ggml_cont(ctx, ggml_permute(ctx, out, 0, 2, 1, 3));                           // [Dv, H, T, B]: flash attention's layout
+    }
+
     ggml_tensor* try_exact_f32_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
                                          ggml_tensor* sinks, float scale, std::int64_t width)
     {
+        // ggml_cpu: single query rows (decode, a one-token chunk) as explicit F32 products, the same at any thread count.
+        if (g_backend_type == BACKEND_TYPE_CPU && q->ne[1] == 1)
+            return exact_f32_attention_rows(g, q, k, v, mask, sinks, scale);
 #if defined(TSG_GGML_USE_CUDA)
         if (g_backend_type != BACKEND_TYPE_CUDA || inkling_backend() == nullptr) return nullptr;
         auto floating = [](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16; };
