@@ -231,7 +231,22 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
             bool needs = false;
             if (!try_bind_cached_tensor(g_backend, ggml_backend_get_device(g_backend), t, w.key, bytes, needs,
                     GGML_BACKEND_BUFFER_USAGE_WEIGHTS))
+            {
+                // Not taken: a buffer past the device's single-buffer limit (ggml-vulkan's maxBufferSize) or a device-copy
+                // budget leaves the weight to its graphs (the caller keeps its host bytes); anything else is the device
+                // out of memory, said here rather than at the first step that binds it.
+                ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(g_backend);
+                const std::size_t alloc = buft != nullptr ? ggml_backend_buft_get_alloc_size(buft, t) : 0;
+                std::int64_t budget = 0;
+                {
+                    std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+                    budget = g_device_copy_budget_bytes;
+                }
+                if (buft != nullptr && alloc <= ggml_backend_buft_get_max_size(buft) && budget <= 0)
+                    throw std::runtime_error(which + ": its device (slot " + std::to_string(w.rank) + ") could not allocate " +
+                        std::to_string(alloc) + " bytes for it (out of device memory)");
                 continue;
+            }
             if (resident != nullptr) resident[i] = 1;
             if (!needs) continue;
             pending.keys.emplace_back(w.rank, w.key);
