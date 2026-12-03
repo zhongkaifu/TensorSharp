@@ -34,7 +34,7 @@ namespace TensorSharp.Models
                 || _mesh.TensorParallel > 1 || LayerSplitGroup != null || MoeOffload.IsExplicitlySet)
                 return;
             var ranges = new List<(IntPtr Pointer, long Bytes)>();
-            long bytes = 0, nonExpert = 0;
+            long bytes = 0;
             for (int l = 0; l < Config.NumLayers; l++)
                 if (_moeLayer[l] && TryGetLayerExperts(l, out var gate, out var up, out var down))
                     foreach (StackedExpertWeights w in new[] { gate, up, down })
@@ -43,9 +43,7 @@ namespace TensorSharp.Models
                             ranges.Add((w.Data, w.TotalRawBytes));
                             bytes += w.TotalRawBytes;
                         }
-            foreach (var (name, q) in _quantWeights)
-                if (!_stackedExpertMemberNames.Contains(name) && !IsHostOnlyWeight(name) && q.IsFileBacked) nonExpert += q.RawBytes;
-            if (ranges.Count == 0 || MappedTableWarm.DropsUploadedPageCache(bytes + nonExpert, HostMappedWeightBytes()))
+            if (ranges.Count == 0 || MappedTableWarm.DropsUploadedPageCache(bytes + NonExpertDeviceBytes(), HostMappedWeightBytes()))
                 return;
             _expertPrefetchCancel = new System.Threading.CancellationTokenSource();
             var cancel = _expertPrefetchCancel.Token;
@@ -120,11 +118,36 @@ namespace TensorSharp.Models
             }
             if (weights.Count == 0) return;
             var watch = Stopwatch.StartNew();
+            // The rule judges the whole load: the other weights' upload was read through the page cache too.
             GgmlWeightFilesResult result = GgmlWeightFiles.Upload(weights, paths, Math.Clamp(Environment.ProcessorCount, 1, WeightFileReaders),
-                HostMappedWeightBytes(), Config.Architecture);
+                HostMappedWeightBytes() + NonExpertDeviceBytes(), Config.Architecture);
             if (result.Uploaded > 0)
                 Console.WriteLine($"  Routed experts resident: {result.Uploaded} stacks, {result.Bytes / (double)(1L << 30):F1} GiB read from " +
                     $"the model files in {watch.Elapsed.TotalSeconds:F1}s{(result.DroppedPageCache ? " (their page cache dropped: the host keeps the mapped tables and experts)" : "")}.");
+        }
+
+        /// <summary>The routed experts <see cref="UploadDeviceExperts"/> will upload after the plan (every MoE layer not
+        /// explicitly on the host, where it runs).</summary>
+        private protected override long LaterDeviceUploadBytes()
+        {
+            if (_backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan) || !_anyMoe || _mesh == null || _mesh.TensorParallel > 1
+                || LayerSplitGroup != null)
+                return 0;
+            long bytes = 0;
+            for (int l = 0; l < Config.NumLayers; l++)
+                if (_moeLayer[l] && !MoeOffload.IsLayerOnCpu(l) && TryGetLayerExperts(l, out var gate, out var up, out var down))
+                    foreach (StackedExpertWeights w in new[] { gate, up, down })
+                        if (w != null && w.IsExternalView) bytes += w.TotalRawBytes;
+            return bytes;
+        }
+
+        /// <summary>The file-backed weights besides the routed experts and the host-only tables (what the shared loader uploads).</summary>
+        private long NonExpertDeviceBytes()
+        {
+            long bytes = 0;
+            foreach (var (name, q) in _quantWeights)
+                if (!_stackedExpertMemberNames.Contains(name) && !IsHostOnlyWeight(name) && q.IsFileBacked) bytes += q.RawBytes;
+            return bytes;
         }
 
         /// <summary>What the model reads through its file mappings after the load: the host-only tables and the routed experts

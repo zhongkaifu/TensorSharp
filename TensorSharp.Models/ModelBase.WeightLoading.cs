@@ -431,7 +431,7 @@ namespace TensorSharp.Models
             if (fileWeights.Count > 0)
             {
                 GgmlWeightFilesResult uploaded = GgmlWeightFiles.Upload(fileWeights, filePaths, WeightFileReaderCount,
-                    HostMappedWeightBytes(), Config?.Architecture ?? _backend.ToString());
+                    HostMappedWeightBytes() + LaterDeviceUploadBytes(), Config?.Architecture ?? _backend.ToString());
                 for (int i = 0; i < fileNames.Count; i++)
                 {
                     string weightName = fileNames[i];
@@ -872,6 +872,10 @@ namespace TensorSharp.Models
         /// <summary>What the model reads through its file mappings after the load (host-only tables, host experts): the room a
         /// load's page-cache rule leaves (<see cref="MappedTableWarm.DropsUploadedPageCache"/>).</summary>
         private protected virtual long HostMappedWeightBytes() => 0;
+
+        /// <summary>What the load uploads to its devices in a later batch of its own (a runtime family's routed experts after
+        /// its plan): the page-cache rule of an earlier batch judges the whole load, as the legacy loader's single pass did.</summary>
+        private protected virtual long LaterDeviceUploadBytes() => 0;
 
         /// <summary>Reader threads of a load's file uploads (the legacy DeepSeek loader's measured count).</summary>
         private protected static int WeightFileReaderCount => Math.Clamp(Environment.ProcessorCount, 1, 16);
