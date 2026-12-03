@@ -10,7 +10,7 @@ namespace TensorSharp.Models
 {
     /// <summary>The hyper-connection mixing operations: the IR's HcComb, HcPre and HcPost (ggml.h's <c>ggml_dsv4_hc_comb</c>,
     /// <c>_pre</c> and <c>_post</c>, which the GGML executor lowers to and the tensor executors run as their own kernels).</summary>
-    internal sealed partial class DeepSeek4RuntimeModel
+    internal partial class DeepSeek4RuntimeModel
     {
         /// <summary>The Sinkhorn-normalized stream mix [hc(dst), hc(src), rows] from the block's mixes [(2 + hc) hc, rows], its
         /// three scales <paramref name="scale"/> and its base [(2 + hc) hc]: a softmax over dst plus eps, a normalization over
@@ -18,9 +18,9 @@ namespace TensorSharp.Models
         private int HcComb(GraphStep step, int mixes, int scale, int baseW) => step.EmitHcComb(mixes, scale, baseW, _sinkhornIters, _hcEps);
 
         /// <summary>The streams x [n, hc, rows] summed with the weights [hc, rows]: [n, rows].</summary>
-        private static int HcPre(GraphStep step, int x, int weights) => step.EmitHcPre(x, weights);
+        private protected static int HcPre(GraphStep step, int x, int weights) => step.EmitHcPre(x, weights);
 
         /// <summary>x [n, rows] post[dst] + sum over src of residual [n, src, rows] comb[dst, src]: [n, hc, rows].</summary>
-        private static int HcPost(GraphStep step, int x, int residual, int post, int comb) => step.EmitHcPost(x, residual, post, comb);
+        private protected static int HcPost(GraphStep step, int x, int residual, int post, int comb) => step.EmitHcPost(x, residual, post, comb);
     }
 }

@@ -35,46 +35,75 @@ namespace TensorSharp.Models
     /// Until the switch (stage S10) the descriptor builds the legacy model; tests build this one through
     /// <see cref="DeepSeek4Architecture.CreateRuntimeModel"/>.
     /// </summary>
-    internal sealed partial class DeepSeek4RuntimeModel : StandardDecoderModel
+    internal partial class DeepSeek4RuntimeModel : StandardDecoderModel
     {
-        private const string Family = "DeepSeek V4 (shared decoder runtime)";
+        /// <summary>The family's name in messages.</summary>
+        private protected virtual string Family => "DeepSeek V4 (shared decoder runtime)";
 
-        private readonly int _hc;
-        private readonly int _sinkhornIters;
-        private readonly float _hcEps;
-        private readonly int _headDim;
-        private readonly int _ropeDims;
-        private readonly int _qLora;
-        private readonly int _oLora;
-        private readonly int _oGroups;
-        private readonly int _window;
-        private readonly int[] _ratios;
-        private readonly int _hashLayers;
-        private readonly float[] _clampExp;
-        private readonly float[] _clampShared;
-        private readonly float _expertWeightsScale;
-        private readonly int _indexerHeads;
-        private readonly int _indexerDim;
-        private readonly int _indexerTopK;
-        private readonly RotarySpec _ropeRaw;
-        private readonly RotarySpec _ropeCompressed;
+        private protected readonly int _hc;
+        private protected readonly int _sinkhornIters;
+        private protected readonly float _hcEps;
+        private protected readonly int _headDim;
+        private protected readonly int _ropeDims;
+        private protected readonly int _qLora;
+        private protected readonly int _oLora;
+        private protected readonly int _oGroups;
+        private protected readonly int _window;
+        private protected readonly int[] _ratios;
+        private protected readonly int _hashLayers;
+        private protected readonly float[] _clampExp;
+        private protected readonly float[] _clampShared;
+        private protected readonly float _expertWeightsScale;
+        private protected readonly int _indexerHeads;
+        private protected readonly int _indexerDim;
+        private protected readonly int _indexerTopK;
+        private protected readonly RotarySpec _ropeRaw;
+        private protected readonly RotarySpec _ropeCompressed;
 
         /// <summary>Hash-routed layers' expert table [vocab, K] (<c>ffn_gate_tid2eid</c>), read at load: a row's experts by its
         /// token id.</summary>
         private readonly Dictionary<int, int[]> _tokenExperts = new();
 
         /// <summary>The hyper-connection scales (<c>hc_*_scale</c>, three each) on the host: they are ops' scalars.</summary>
-        private readonly Dictionary<string, float[]> _hcScales = new();
+        private protected readonly Dictionary<string, float[]> _hcScales = new();
 
         internal DeepSeek4RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             int layerSplitDegree = 1)
+            : this(ggufPath, backend, "deepseek4", tpDegree, tpGroup, layerSplitDegree)
+        {
+            int layers = Config.NumLayers;
+            Refuse(Enumerable.Range(0, layers).FirstOrDefault(l => _ratios[l] is not (0 or CsaRatio or HcaRatio), -1) is var bad and >= 0
+                    ? $"compress ratio {_ratios[bad]} on layer {bad} (V4 has 0, {CsaRatio} and {HcaRatio})"
+                : _ratios.Take(layers).Contains(CsaRatio) && (_indexerHeads <= 0 || _indexerDim < _ropeDims || _indexerTopK <= 0)
+                    ? $"a lightning indexer of {_indexerHeads} heads of {_indexerDim} and top-k {_indexerTopK}"
+                : null);
+            int csa = _ratios.Take(layers).Count(r => r == CsaRatio), hca = _ratios.Take(layers).Count(r => r == HcaRatio);
+            Console.WriteLine($"Model: {Config.Architecture} ({Family}), Layers={layers} ({csa} CSA, {hca} HCA, {layers - csa - hca} raw), " +
+                $"Hidden={Config.HiddenSize}, Heads={Config.NumHeads} of {_headDim} (one K=V head), q rank {_qLora}, output " +
+                $"{_oGroups} groups of rank {_oLora}, Vocab={Config.VocabSize}");
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"  Hyper-connections: {_hc} streams, Sinkhorn {_sinkhornIters}, eps {_hcEps}; window {_window}; indexer " +
+                $"{_indexerHeads} heads of {_indexerDim}, top-k {_indexerTopK}; rotary {_ropeDims} dims (raw base {Config.RopeBase}, " +
+                $"compressed base {_compressBase}{(_yarnFactor > 0 ? $", YaRN x{_yarnFactor}" : "")}); hash-routed layers {_hashLayers}"));
+
+            InitializeDecoder(_headDim, _headDim, DecoderFingerprint());
+        }
+
+        /// <summary>
+        /// What V4 and V4.1 read alike: the architecture, the hyper-connections, the one K=V head, the low-rank query and
+        /// grouped output, the window, the compress ratios, the indexer, the MoE's clamps and scale, the raw and compressed
+        /// rotary sets, the KV dtype rule and the tokenizer. The derived constructor checks its own ratios and topology, then
+        /// calls <see cref="StandardDecoderModel.InitializeDecoder"/>.
+        /// </summary>
+        private protected DeepSeek4RuntimeModel(string ggufPath, BackendType backend, string architecture, int tpDegree,
+            ITensorParallelGroup tpGroup, int layerSplitDegree)
             : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
         {
-            string arch = _gguf.GetString("general.architecture") ?? "deepseek4";
-            if (arch != "deepseek4")
+            string arch = _gguf.GetString("general.architecture") ?? architecture;
+            if (arch != architecture)
             {
                 Dispose();
-                throw new NotSupportedException($"{Family} serves deepseek4 checkpoints, not '{arch}'.");
+                throw new NotSupportedException($"{Family} serves {architecture} checkpoints, not '{arch}'.");
             }
             Config = new ModelConfig { Architecture = arch };
             ParseBaseConfig();
@@ -98,7 +127,7 @@ namespace TensorSharp.Models
             _indexerDim = (int)_gguf.GetUint32(a + "attention.indexer.key_length", 0);
             _indexerTopK = (int)_gguf.GetUint32(a + "attention.indexer.top_k", 0);
             int valueDim = Config.ValueLength > 0 ? Config.ValueLength : _headDim;
-            string problem =
+            Refuse(
                 _hc < 2 ? $"{_hc} hyper-connection streams (the runtime family needs 2 or more)"
                 : _headDim <= 0 || valueDim != _headDim ? $"key width {_headDim} and value width {valueDim} (one K=V head)"
                 : Config.NumKVHeads != 1 ? $"{Config.NumKVHeads} KV heads (one shared K=V head)"
@@ -106,62 +135,59 @@ namespace TensorSharp.Models
                 : _oGroups <= 0 || Config.NumHeads % _oGroups != 0 ? $"{Config.NumHeads} heads in {_oGroups} output groups"
                 : _window <= 0 ? "no sliding window"
                 : _ratios.Length < layers ? $"{_ratios.Length} compress ratios for {layers} layers"
-                : Enumerable.Range(0, layers).FirstOrDefault(l => _ratios[l] is not (0 or CsaRatio or HcaRatio), -1) is var bad and >= 0
-                    ? $"compress ratio {_ratios[bad]} on layer {bad} (V4 has 0, {CsaRatio} and {HcaRatio})"
-                : _ratios.Take(layers).Contains(CsaRatio) && (_indexerHeads <= 0 || _indexerDim < _ropeDims || _indexerTopK <= 0)
-                    ? $"a lightning indexer of {_indexerHeads} heads of {_indexerDim} and top-k {_indexerTopK}"
-                : null;
-            if (problem != null)
-            {
-                Dispose();
-                throw new NotSupportedException($"{Family}: {problem}.");
-            }
+                : null);
 
             // NORM (GPT-J pair) rotary of the last rope.dimension_count dims; the compressed layers' set carries YaRN, its
             // magnitude cancelled (dsv4_rope_attn_factor: attn_factor 1 / (1 + 0.1 ln(1 / freq_scale)), which rope_yarn
             // multiplies back).
             _ropeRaw = new RotarySpec(_ropeDims, neoX: false, Config.RopeBase);
-            float yarnFactor = _gguf.GetFloat32(a + "rope.scaling.factor", 0f);
-            float compressBase = _gguf.GetFloat32(a + "attention.compress_rope_freq_base", 10000f);
-            if (yarnFactor > 0f)
+            _yarnFactor = _gguf.GetFloat32(a + "rope.scaling.factor", 0f);
+            _compressBase = _gguf.GetFloat32(a + "attention.compress_rope_freq_base", 10000f);
+            if (_yarnFactor > 0f)
             {
-                float freqScale = 1f / yarnFactor;
-                _ropeCompressed = new RotarySpec(_ropeDims, neoX: false, compressBase, freqScale,
+                float freqScale = 1f / _yarnFactor;
+                _ropeCompressed = new RotarySpec(_ropeDims, neoX: false, _compressBase, freqScale,
                     (int)_gguf.GetUint32(a + "rope.scaling.original_context_length", 0), extFactor: 1f,
                     attnFactor: 1f / (1f + 0.1f * MathF.Log(1f / freqScale)),
                     betaFast: _gguf.GetFloat32(a + "rope.scaling.yarn_beta_fast", 32f), betaSlow: _gguf.GetFloat32(a + "rope.scaling.yarn_beta_slow", 1f));
             }
             else
-                _ropeCompressed = new RotarySpec(_ropeDims, neoX: false, compressBase);
+                _ropeCompressed = new RotarySpec(_ropeDims, neoX: false, _compressBase);
 
             // The KV caches are F16 on every executor, as the legacy engines' (design D7): q8_0 / q4_0 are refused with their
             // wording, an F32 request gets F16 with a notice.
+            bool v41 = arch == "deepseek41";
+            string legacyFamily = v41 ? "DeepSeek V4.1" : "DeepSeek V4";
             if (_kvCacheDtype.IsBlockQuantized())
             {
                 Dispose();
-                throw new NotSupportedException(DeepSeek4Architecture.BlockQuantizedKvCacheError("DeepSeek V4", _kvCacheDtype, v41: false));
+                throw new NotSupportedException(DeepSeek4Architecture.BlockQuantizedKvCacheError(legacyFamily, _kvCacheDtype, v41));
             }
             if (_kvCacheDtype == KvCacheDtype.F32)
             {
-                if (KvCacheDtypeConfig.IsExplicitlySet) Console.WriteLine(DeepSeek4Architecture.DescribeF32KvCacheRequest("DeepSeek V4"));
+                if (KvCacheDtypeConfig.IsExplicitlySet) Console.WriteLine(DeepSeek4Architecture.DescribeF32KvCacheRequest(legacyFamily));
                 _kvCacheDtype = KvCacheDtype.F16;
             }
 
             ParseTokenizer();
-            int csa = _ratios.Take(layers).Count(r => r == CsaRatio), hca = _ratios.Take(layers).Count(r => r == HcaRatio);
-            Console.WriteLine($"Model: {arch} ({Family}), Layers={layers} ({csa} CSA, {hca} HCA, {layers - csa - hca} raw), " +
-                $"Hidden={Config.HiddenSize}, Heads={Config.NumHeads} of {_headDim} (one K=V head), q rank {_qLora}, output " +
-                $"{_oGroups} groups of rank {_oLora}, Vocab={Config.VocabSize}");
-            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"  Hyper-connections: {_hc} streams, Sinkhorn {_sinkhornIters}, eps {_hcEps}; window {_window}; indexer " +
-                $"{_indexerHeads} heads of {_indexerDim}, top-k {_indexerTopK}; rotary {_ropeDims} dims (raw base {Config.RopeBase}, " +
-                $"compressed base {compressBase}{(yarnFactor > 0 ? $", YaRN x{yarnFactor}" : "")}); hash-routed layers {_hashLayers}"));
-
-            InitializeDecoder(_headDim, _headDim, string.Create(CultureInfo.InvariantCulture,
-                $"deepseek4|{Config.NumHeads}|{_headDim}|{_ropeDims}|{Config.Eps:R}|{Config.RopeBase:R}|{compressBase:R}|{yarnFactor:R}|" +
-                $"{_hc}|{_sinkhornIters}|{_hcEps:R}|{_qLora}|{_oGroups}|{_oLora}|{_window}|{string.Join(",", _ratios.Take(layers))}|" +
-                $"{_indexerHeads}|{_indexerDim}|{_indexerTopK}|{_hashLayers}|{_expertWeightsScale:R}"));
         }
+
+        private protected readonly float _yarnFactor;
+        private protected readonly float _compressBase;
+
+        /// <summary>Refuse the checkpoint (the model disposed) when <paramref name="problem"/> names a reason.</summary>
+        private protected void Refuse(string problem)
+        {
+            if (problem == null) return;
+            Dispose();
+            throw new NotSupportedException($"{Family}: {problem}.");
+        }
+
+        /// <summary>The terms the decoder's identity (its graph caches, KV state) depends on.</summary>
+        private protected virtual string DecoderFingerprint() => string.Create(CultureInfo.InvariantCulture,
+            $"{Config.Architecture}|{Config.NumHeads}|{_headDim}|{_ropeDims}|{Config.Eps:R}|{Config.RopeBase:R}|{_compressBase:R}|{_yarnFactor:R}|" +
+            $"{_hc}|{_sinkhornIters}|{_hcEps:R}|{_qLora}|{_oGroups}|{_oLora}|{_window}|{string.Join(",", _ratios.Take(Config.NumLayers))}|" +
+            $"{_indexerHeads}|{_indexerDim}|{_indexerTopK}|{_hashLayers}|{_expertWeightsScale:R}");
 
         private const int CsaRatio = 4;
         private const int HcaRatio = 128;
@@ -193,7 +219,7 @@ namespace TensorSharp.Models
             => throw new NotSupportedException($"{Family} runs whole-forward graphs only.");
 
         protected override string FingerprintExtras
-            => $"|deepseek4|hc={_hc}|window={_window}|ratios={string.Join(",", _ratios.Take(Config.NumLayers))}";
+            => $"|{Config.Architecture}|hc={_hc}|window={_window}|ratios={string.Join(",", _ratios.Take(Config.NumLayers))}";
 
         /// <summary>The hash layers' token table is read at load into <see cref="_tokenExperts"/> (I32, not a weight).</summary>
         protected override bool ShouldLoadWeight(GgufTensorInfo info)
@@ -235,12 +261,15 @@ namespace TensorSharp.Models
                 }
                 if (l < _hashLayers) _tokenExperts[l] = ReadTokenExperts(l);
             }
-            _headScale = HostFloats("output_hc_scale.weight", 1);
+            if (HasHeadMixer) _headScale = HostFloats("output_hc_scale.weight", 1);
         }
+
+        /// <summary>V4 mixes the streams for the head with its own gate (<c>output_hc_*</c>); V4.1 has none.</summary>
+        private protected virtual bool HasHeadMixer => true;
 
         private float[] _headScale;
 
-        private float[] HostFloats(string name, int atLeast)
+        private protected float[] HostFloats(string name, int atLeast)
         {
             if (!_weights.TryGetValue(name, out Tensor t))
                 throw new NotSupportedException($"{Family}: {name} is missing.");
@@ -324,14 +353,24 @@ namespace TensorSharp.Models
         }
 
         /// <summary>The post gates and stream mix a block's input made, for its output (the context the runtime passes back).</summary>
-        private readonly Dictionary<(GraphStep Step, int Context), (int Post, int Comb)> _hcContexts = new();
+        private protected readonly Dictionary<(GraphStep Step, int Context), (int Post, int Comb)> _hcContexts = new();
         private GraphStep _hcContextStep;
 
         protected override int EmitBlockInput(GraphStep step, int layer, int stream, BlockSite site, out int context)
         {
+            int pre = HcGates(step, layer, stream, site, out context);
+            int collapsed = HcPre(step, step.Reshape(step.Cont(stream), Config.HiddenSize, _hc, step.Rows), pre);   // [n, rows]
+            return step.RmsNorm(collapsed, LayerName(layer, $"{(site == BlockSite.Mixer ? "attn" : "ffn")}_norm.weight"));
+        }
+
+        /// <summary>
+        /// A block's gates from the streams entering it: returns its pre gate [hc, rows] (sigmoid(mixes[0..hc) s0 + b) + eps)
+        /// and keeps its post gate and Sinkhorn stream mix for <see cref="EmitBlockOutput"/> under <paramref name="context"/>.
+        /// </summary>
+        private protected int HcGates(GraphStep step, int layer, int stream, BlockSite site, out int context)
+        {
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
             int rows = step.Rows, hc = _hc;
-            long n = Config.HiddenSize;
             int mixes = HcMixes(step, stream, LayerName(layer, $"hc_{part}_fn.weight"));                   // [(2 + hc) hc, rows]
             float[] scale = _hcScales[LayerName(layer, $"hc_{part}_scale.weight")];
             int baseW = step.Weight(LayerName(layer, $"hc_{part}_base.weight"));
@@ -344,7 +383,6 @@ namespace TensorSharp.Models
             post = step.Op(GraphOp.Add, step.Op(GraphOp.Scale, stackalloc[] { post }, default, stackalloc[] { scale[1] }), step.View2(baseW, hc, 1, hc * f, hc * f));
             post = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Sigmoid, post) }, default, stackalloc[] { 2f });
             int comb = HcComb(step, mixes, step.Weight(LayerName(layer, $"hc_{part}_scale.weight")), baseW);   // [hc, hc, rows]
-            int collapsed = HcPre(step, step.Reshape(step.Cont(stream), n, hc, rows), pre);                // [n, rows]
             if (!ReferenceEquals(_hcContextStep, step))
             {
                 _hcContextStep = step;
@@ -352,7 +390,7 @@ namespace TensorSharp.Models
             }
             context = comb;
             _hcContexts[(step, comb)] = (post, comb);
-            return step.RmsNorm(collapsed, LayerName(layer, $"{part}_norm.weight"));
+            return pre;
         }
 
         /// <summary>out · post + comb · streams.</summary>
@@ -383,7 +421,7 @@ namespace TensorSharp.Models
         }
 
         /// <summary><paramref name="fn"/> · rms(streams) (a weightless RMS norm over the whole [hc·n] row).</summary>
-        private int HcMixes(GraphStep step, int stream, string fn)
+        private protected int HcMixes(GraphStep step, int stream, string fn)
         {
             int flat = step.Op(GraphOp.RmsNorm, stackalloc[] { step.Cont(stream) }, default, stackalloc[] { Config.Eps });
             return step.MatMul(fn, flat);
