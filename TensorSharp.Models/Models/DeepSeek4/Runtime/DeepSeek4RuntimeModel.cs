@@ -52,6 +52,10 @@ namespace TensorSharp.Models
         private protected readonly int[] _ratios;
         private protected readonly int _hashLayers;
         private protected readonly float[] _clampExp;
+
+        /// <summary>Test seam: every layer's routed-expert SwiGLU clamp in place of the file's <c>swiglu_clamp_exp</c> (the
+        /// synthetic fixtures' 10 never binds), for the models this flow loads; null keeps the file's.</summary>
+        internal static readonly System.Threading.AsyncLocal<float?> RoutedExpertClampForTests = new();
         private protected readonly float[] _clampShared;
         private protected readonly float _expertWeightsScale;
         private protected readonly int _indexerHeads;
@@ -123,6 +127,7 @@ namespace TensorSharp.Models
             _hashLayers = (int)_gguf.GetUint32(a + "hash_layer_count", 0);
             _clampExp = _gguf.GetFloatArray(a + "swiglu_clamp_exp") ?? Array.Empty<float>();
             _clampShared = _gguf.GetFloatArray(a + "swiglu_clamp_shexp") ?? _clampExp;
+            if (RoutedExpertClampForTests.Value is float clamp) _clampExp = new[] { clamp };
             _expertWeightsScale = _gguf.GetFloat32(a + "expert_weights_scale", 1f);
             _indexerHeads = (int)_gguf.GetUint32(a + "attention.indexer.head_count", 0);
             _indexerDim = (int)_gguf.GetUint32(a + "attention.indexer.key_length", 0);

@@ -33,9 +33,12 @@ namespace TensorSharp.Models
         /// DFlash drafter's weights and ring). An MTP head loads with the trunk and is counted with it.</summary>
         private protected long _pendingDraftBytes;
 
+        /// <remarks>A family-block drafter's stages (layers past the stack's) keep their experts on the device whatever the
+        /// placement: --cpu-moe names every layer, and the legacy engines keep the drafter resident.</remarks>
         private protected override bool IsExpertLayerOffloaded(int layer)
-            => _expertOnHost == null ? MoeOffload.IsLayerOnCpu(layer)
-                : layer >= 0 && layer < _expertOnHost.Length && _expertOnHost[layer];
+            => !(HasFamilyDrafter && layer >= Config.NumLayers)
+               && (_expertOnHost == null ? MoeOffload.IsLayerOnCpu(layer)
+                   : layer >= 0 && layer < _expertOnHost.Length && _expertOnHost[layer]);
 
         /// <summary>A weight the host reads and the accelerator never binds (Flash Next's PLE table).</summary>
         protected virtual bool IsHostOnlyWeight(string name) => false;

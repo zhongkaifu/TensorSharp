@@ -476,6 +476,9 @@ namespace
         int activation_type = 0;
         float oai_alpha = 1.702f;
         float oai_limit = 7.0f;
+        // MOE_ACT_SWIGLU_SPLIT only: > 0 clamps the gate to (-inf, limit] and the up product to [-limit, limit] before
+        // silu(gate) * up (DeepSeek V4.1's experts; HostMoeSegment::swiglu_limit).
+        float swiglu_limit = 0.0f;
 
         // Output mode A: write moe_out to a dedicated buffer (no residual fold).
         // Used by the standalone TSGgml_MoEFFNPrefillSwiGLUQuantF32.
@@ -1279,6 +1282,7 @@ namespace
         const int activation_type = p.activation_type;
         const float oai_alpha = p.oai_alpha;
         const float oai_limit = p.oai_limit;
+        const float swiglu_limit = p.swiglu_limit;
         float* const hidden_out = p.hidden_out;
         float* const residual_in_out = p.residual_in_out;
         const float* const post_norm_w = p.post_norm_w;
@@ -1600,6 +1604,11 @@ namespace
         switch (activation_type)
         {
             case MOE_ACT_SWIGLU_SPLIT:
+                if (swiglu_limit > 0.0f)
+                {
+                    gate_proj = ggml_clamp(ctx, gate_proj, -INFINITY, swiglu_limit);
+                    up_proj = ggml_clamp(ctx, up_proj, -swiglu_limit, swiglu_limit);
+                }
                 activated = ggml_swiglu_split(ctx, gate_proj, up_proj);
                 break;
             case MOE_ACT_SWIGLU_OAI:
@@ -2041,7 +2050,7 @@ namespace
         // the down projection, then each token's weighted sum in route order into hidden_out_t.
         bool experts_on_tsm = false;
 #if defined(TSG_GGML_USE_METAL)
-        if (stream_experts && standalone_mode && activation_type == 0 && up_w != nullptr && !fused_gate_up
+        if (stream_experts && standalone_mode && activation_type == 0 && swiglu_limit <= 0.0f && up_w != nullptr && !fused_gate_up
             && !single_projection_activation && gate_bias_t == nullptr && up_bias_t == nullptr && down_bias_t == nullptr
             && post_expert_norm_t == nullptr && route_up_scale_t == nullptr
             && tsm::moe_mm_supported(g_backend, gate_type, up_type, down_type, hidden_dim, n_ff, num_experts, n_used))
@@ -2242,7 +2251,8 @@ namespace tsg
         const float* gate_bias, const float* up_bias, const float* down_bias,
         int activation_type, float oai_alpha, float oai_limit,
         bool allow_device_stream,
-        const float* route_up_scales)
+        const float* route_up_scales,
+        float swiglu_limit)
     {
         MoEFFNGraphParams p;
         // The graph builder takes a mutable input pointer because the
@@ -2281,6 +2291,7 @@ namespace tsg
         p.run_on_cpu = true;
         p.allow_device_stream = allow_device_stream;
         p.route_up_scales = route_up_scales;
+        p.swiglu_limit = activation_type == 0 ? swiglu_limit : 0.0f;
         return moe_ffn_prefill_graph_impl(p) != 0;
     }
 
@@ -2594,7 +2605,7 @@ namespace tsg
                 cold.up_data,   cold.up_type,   cold.up_ne0,   cold.up_ne1,   cold.up_bytes,
                 cold.down_data, cold.down_type, cold.down_ne0, cold.down_ne1, cold.down_bytes,
                 cold.gate_bias, cold.up_bias, cold.down_bias,
-                cold.activation, cold.oai_alpha, cold.oai_limit, allow_device_stream);
+                cold.activation, cold.oai_alpha, cold.oai_limit, allow_device_stream, nullptr, cold.swiglu_limit);
             if (ok) host_read_barrier();
             return ok;
         }
@@ -2650,7 +2661,7 @@ namespace tsg
             hm.down_data, hm.down_type, hm.down_ne0, hm.down_ne1, hm.down_bytes,
             hm.gate_bias, hm.up_bias, hm.down_bias,
             hm.activation, hm.oai_alpha, hm.oai_limit,
-            allow_device_stream, up_scales);
+            allow_device_stream, up_scales, hm.swiglu_limit);
         // A batch that took the device stream publishes its result through
         // finalize_compute_with_download, which on Metal with async compute only
         // QUEUES a blit into `out`. The seam reads `out` as soon as this returns

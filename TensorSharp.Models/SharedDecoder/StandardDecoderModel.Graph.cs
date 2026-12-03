@@ -4218,9 +4218,6 @@ namespace TensorSharp.Models
             }
             int logits = step.MatMul(p + "ffn_gate_inp.weight", x);                                    // [E, rows]
             bool hosted = IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts;
-            if (hosted && limit > 0f)
-                throw new NotSupportedException($"{Config.Architecture} layer {layer}: its routed experts' SwiGLU is clamped (limit {limit}), " +
-                    "which the host-expert seam does not compute yet; keep the layer's experts on the device (no --n-cpu-moe / --cpu-moe).");
             (long[] regionIp, float[] regionFp) = RoutingRegionParams(router, limit, k);
             // The regions read the routes' extra inputs after their own (GraphMoeRoutingParams).
             int bias = router.SelectionBias != null ? step.Weight(router.SelectionBias) : -1;
@@ -4258,14 +4255,17 @@ namespace TensorSharp.Models
                 // The next offloaded layer's router and gate stack: the seam may read that layer's predicted misses
                 // into its tier while the accelerator works (Strata's read-ahead; the GGML plugin decides).
                 int next = layer + 1;
+                // A clamped SwiGLU (DeepSeek V4.1) is the op's activation 4 at fp[1] = the limit.
+                ReadOnlySpan<long> ip = limit > 0f ? stackalloc long[] { layer, 4 } : stackalloc long[] { layer };
+                ReadOnlySpan<float> fp = limit > 0f ? stackalloc float[] { 0f, limit } : default;
                 output = next < Config.NumLayers && _moeLayer[next] && IsExpertLayerOffloaded(next) && OwnsLayer(next)
                          && StageOfLayer(next) == StageOfLayer(layer)
                     ? step.Op(GraphOp.MoeHostExperts, stackalloc[]
                     {
                         x, selected, weights, gateStack, upStack, downStack,
                         step.Weight(LayerName(next, "ffn_gate_inp.weight")), step.Experts(LayerName(next, "ffn_gate_exps.weight")),
-                    }, stackalloc long[] { layer })
-                    : step.Op(GraphOp.MoeHostExperts, stackalloc[] { x, selected, weights, gateStack, upStack, downStack }, stackalloc long[] { layer });
+                    }, ip, fp)
+                    : step.Op(GraphOp.MoeHostExperts, stackalloc[] { x, selected, weights, gateStack, upStack, downStack }, ip, fp);
             }
             else
             {

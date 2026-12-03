@@ -354,6 +354,34 @@ namespace TensorSharp.Models
                 return true;
             }
 
+            /// <summary>DeepSeek V4.1's clamped SwiGLU experts (separate gate and up stacks, no biases), read from the model's
+            /// mapping.</summary>
+            public unsafe bool ComputeClamped(int layer, ReadOnlySpan<float> x, ReadOnlySpan<int> ids, ReadOnlySpan<float> weights,
+                ReadOnlySpan<byte> skip, int rows, Span<float> output, float limit)
+            {
+                if (!(limit > 0f)
+                    || !_m.TryGetLayerExperts(layer, out StackedExpertWeights gate, out StackedExpertWeights up, out StackedExpertWeights down))
+                    return false;
+                int hidden = (int)gate.PerExpertNe0, ff = (int)gate.PerExpertNe1, k = ids.Length / rows;
+                long hostRoutes = 0;
+                foreach (byte s in skip) if (s == 0) hostRoutes++;
+                System.Threading.Interlocked.Add(ref HostRoutes, hostRoutes);
+                fixed (float* xp = x, wp = weights, op = output)
+                fixed (int* ip = ids)
+                fixed (byte* sp = skip)
+                {
+                    for (int r0 = 0; r0 < rows; r0 += HostRowsPerCall)
+                    {
+                        int n = Math.Min(HostRowsPerCall, rows - r0);
+                        if (!GgmlBasicOps.HostExpertRowsClamped(gate.Data, up.Data, down.Data, gate.GgmlType, up.GgmlType, down.GgmlType,
+                                (int)gate.NumExperts, hidden, ff, k, n, xp + (long)r0 * hidden, ip + (long)r0 * k, wp + (long)r0 * k,
+                                sp + (long)r0 * k, op + (long)r0 * hidden, limit))
+                            return false;
+                    }
+                }
+                return true;
+            }
+
             /// <summary>The layer's packed host experts (<see cref="StandardDecoderModel.TryPackHostExperts"/>), or null.</summary>
             public HostExpertCopies Copies(int layer) => _m._hostCopies is { } all && (uint)layer < (uint)all.Length ? all[layer] : null;
         }

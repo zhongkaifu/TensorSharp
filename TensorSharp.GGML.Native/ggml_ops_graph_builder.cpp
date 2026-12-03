@@ -613,7 +613,9 @@ namespace
         const std::int64_t n = x->ne[0], T = ggml_nelements(x) / n, n_used = ids->ne[0];
         const ggml_tensor* gate = parts[0]->tensor;
         // ip[1]: the activation (0 silu(gate) * up, 2 gelu(gate) * up: Gemma 4; 3 relu(up)^2 over one projection: Nemotron-H,
-        // srcs[3] and srcs[4] both name the up stack; 1 GPT-OSS's clamped SwiGLU, ggml_swiglu_oai at fp alpha and limit);
+        // srcs[3] and srcs[4] both name the up stack; 1 GPT-OSS's clamped SwiGLU, ggml_swiglu_oai at fp alpha and limit;
+        // 4 DeepSeek V4.1's clamped SwiGLU: the gate clamped to (-inf, fp[1]], the up product to [-fp[1], fp[1]], then
+        // silu(gate) * up, which the host kernels compute as activation 0 at HostMoeSegment::swiglu_limit);
         // ip[2] = 1: srcs[3] is one fused [gate | up] stack (gate the first half of each expert's rows) and srcs[4] names it
         // again; ip[3] = 1 (activation 3): srcs[6] is each route's scale of its up product, applied before the square
         // ([1, n_used, T]); ip[4] = 1: srcs[6..8] are the experts' gate, up and down biases (F32 weight leaves [n_ff, E],
@@ -623,8 +625,14 @@ namespace
         const bool one_projection = activation == 3;
         const bool route_up_scales = one_projection && nip > 3 && ip[3] != 0;
         const bool expert_biases = nip > 4 && ip[4] != 0;
-        if (activation != 0 && activation != 1 && activation != 2 && activation != 3)
-            throw std::runtime_error("graph builder: host experts take activation 0 (SwiGLU), 1 (clamped SwiGLU), 2 (GeGLU) or 3 (relu(up)^2)");
+        if (activation < 0 || activation > 4)
+            throw std::runtime_error("graph builder: host experts take activation 0 (SwiGLU), 1 (GPT-OSS's clamped SwiGLU), 2 (GeGLU), "
+                                     "3 (relu(up)^2) or 4 (DeepSeek's clamped SwiGLU)");
+        const float swiglu_limit = activation == 4 && fp != nullptr && nfp > 1 ? fp[1] : 0.0f;
+        if (activation == 4 && !(swiglu_limit > 0.0f))
+            throw std::runtime_error("graph builder: DeepSeek's clamped SwiGLU host experts take their limit (> 0) at fp[1]");
+        if (activation == 4 && (fused_gate_up || expert_biases))
+            throw std::runtime_error("graph builder: DeepSeek's clamped SwiGLU host experts take separate gate and up stacks without biases");
         if (one_projection && fused_gate_up) throw std::runtime_error("graph builder: relu(up)^2 host experts have no fused gate|up stack");
         if (route_up_scales && ns < 7) throw std::runtime_error("graph builder: host experts' up scales are srcs[6]");
         if (expert_biases && (route_up_scales || fused_gate_up || ns < 9))
@@ -725,7 +733,9 @@ namespace
                 *bias[i] = static_cast<const float*>(leaf->data);
             }
         }
-        hm.activation = activation;   // 0: silu(gate) * up; 1: ggml_swiglu_oai; 2: gelu(gate) * up; 3: relu(up)^2
+        // 0: silu(gate) * up (4: after the clamps at swiglu_limit); 1: ggml_swiglu_oai; 2: gelu(gate) * up; 3: relu(up)^2
+        hm.activation = activation == 4 ? 0 : activation;
+        hm.swiglu_limit = swiglu_limit;
         if (activation == 1)
         {
             hm.oai_alpha = fp != nullptr && nfp > 0 ? fp[0] : 1.702f;
@@ -743,8 +753,9 @@ namespace
         tsg::HostMoeSegment overlap_wait;
         constexpr int overlap_routes = 2;
         // An accelerator tier's part runs gated products (host_moe_build_hot_part): the one-projection experts have none, and
-        // it has neither the experts' biases nor the clamped SwiGLU (the host computes every route of such a layer).
-        if (tsg::MoeHotTier* tier = one_projection || expert_biases || activation == 1 ? nullptr : tsg::moe_hot_tier_find(hm.gate_data))
+        // it has neither the experts' biases nor either clamped SwiGLU (the host computes every route of such a layer).
+        if (tsg::MoeHotTier* tier = one_projection || expert_biases || activation == 1 || activation == 4 ? nullptr
+                : tsg::moe_hot_tier_find(hm.gate_data))
             if (T <= tsg::host_moe_tier_max_rows(*tier) && tier->num_experts == hm.num_experts && tier->count >= hm.n_used
                 && tier->type[0] == hm.gate_type && tier->type[1] == hm.up_type && tier->type[2] == hm.down_type)
                 hot = tsg::host_moe_build_hot_part(ctx, hm, hm.moe_in, *tier, ggml_mul_mat_id,

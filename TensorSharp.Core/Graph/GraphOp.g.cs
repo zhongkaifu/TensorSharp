@@ -165,14 +165,16 @@ namespace TensorSharp.Graph
         /// <summary>Routed SwiGLU experts whose weights stay in host memory: srcs x [n, rows], ids (I32 [k, rows]),
         /// route weights ([k, rows]), then the stacked gate, up and down experts, and optionally the next offloaded
         /// layer's router and gate stack (a hint: an executor may read that layer's predicted experts ahead); Ip: the
-        /// layer, the activation (0 SwiGLU, 1 GPT-OSS's clamped SwiGLU at Fp alpha and limit, 2 GeGLU, 3 relu(up)^2), a
-        /// fused gate|up stack, per-route up scales (srcs[6]), the experts' biases (Ip[4] = 1: srcs[6..8] the gate, up
-        /// and down stacks' F32 [n_ff, E], [n_ff, E], [n, E]). Result [n, rows] = sum over k of w * down(silu(gate x) *
-        /// up x) for each row's experts. An executor with <see cref="GraphCapabilities.HostExperts"/> pauses the
-        /// program there (an accelerator tier registered for the gate stack runs the routes it holds); the others do
-        /// not take it. Schema: operands x, ids, route_weights, gate, up, down, [extra_0], [extra_1], [extra_2],
-        /// [next_router], [next_gate]; ip [layer], [activation], [fused_gate_up], [route_up_scales], [expert_biases];
-        /// fp [alpha], [limit] (bracketed slots may be left out).</summary>
+        /// layer, the activation (0 SwiGLU, 1 GPT-OSS's clamped SwiGLU at Fp alpha and limit, 2 GeGLU, 3 relu(up)^2, 4
+        /// DeepSeek V4.1's clamped SwiGLU: the gate clamped to (-inf, Fp limit], the up product to [-limit, limit],
+        /// then silu(gate) * up), a fused gate|up stack, per-route up scales (srcs[6]), the experts' biases (Ip[4] = 1:
+        /// srcs[6..8] the gate, up and down stacks' F32 [n_ff, E], [n_ff, E], [n, E]). Result [n, rows] = sum over k of
+        /// w * down(silu(gate x) * up x) for each row's experts. An executor with <see
+        /// cref="GraphCapabilities.HostExperts"/> pauses the program there (an accelerator tier registered for the gate
+        /// stack runs the routes it holds); the others do not take it. Schema: operands x, ids, route_weights, gate,
+        /// up, down, [extra_0], [extra_1], [extra_2], [next_router], [next_gate]; ip [layer], [activation],
+        /// [fused_gate_up], [route_up_scales], [expert_biases]; fp [alpha], [limit] (bracketed slots may be left
+        /// out).</summary>
         MoeHostExperts = 54,
         /// <summary>A lightning indexer's scores (ggml_lightning_indexer): srcs q [d, heads, rows], keys [d, 1, n], the
         /// heads' weights [heads, rows] and a mask [n, rows] (F16). Result [n, rows] = sum over heads of weight *
