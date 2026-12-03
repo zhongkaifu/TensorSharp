@@ -65,15 +65,26 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
     internal static (string FixtureSha, string DrafterSha, DeepSeekGoldens.Result Result) RunLegacy(
         DeepSeekGoldens.CaseSpec spec, BackendType backend, string dir)
     {
+        var (sha, drafterSha, result, _) = RunLegacyCase(spec, backend, dir);
+        return (sha, drafterSha, result);
+    }
+
+    /// <summary><see cref="RunLegacy"/> with the SHA-256 of the case's vision companion (null without one).</summary>
+    internal static (string FixtureSha, string DrafterSha, DeepSeekGoldens.Result Result, string CompanionSha) RunLegacyCase(
+        DeepSeekGoldens.CaseSpec spec, BackendType backend, string dir)
+    {
         Directory.CreateDirectory(dir);
         string path = DeepSeekGoldens.WriteFixture(spec.Fixture, dir);
         string drafter = spec.Drafter ? DeepSeekGoldens.WriteDrafter(dir) : null;
+        string companion = spec.Companion is { } kind ? DeepSeekGoldens.WriteCompanion(kind, dir) : null;
         using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
         using ModelBase model = DeepSeekGoldens.IsV41(spec.Fixture)
             ? new DeepSeek41Model(path, backend, draftModelPath: drafter)
             : new DeepSeek4Model(path, backend);
         Assert.Equal(DeepSeekGoldens.Architecture(spec.Fixture), model.Config.Architecture);
-        return (MuseGlimmerGoldens.FileSha(path), drafter == null ? null : MuseGlimmerGoldens.FileSha(drafter), spec.Script(model));
+        using LegacyVision vision = companion != null ? LegacyVision.Attach((DeepSeek41Model)model, companion, backend) : null;
+        return (MuseGlimmerGoldens.FileSha(path), drafter == null ? null : MuseGlimmerGoldens.FileSha(drafter), spec.Script(model),
+            companion == null ? null : MuseGlimmerGoldens.FileSha(companion));
     }
 
     private void Verify(BackendType backend, DeepSeekGoldens.CaseSpec spec)
@@ -81,10 +92,10 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
         Assert.True(spec.RunsOn(backend), $"{spec.Name} does not run on {backend}");
         string lane = DeepSeekGoldens.LaneKey(backend);
         string name = VariantName(spec, backend);
-        var (sha, drafterSha, result) = RunLegacy(spec, backend, _dir);
+        var (sha, drafterSha, result, companionSha) = RunLegacyCase(spec, backend, _dir);
         DeepSeekGoldens.Case frozen = DeepSeekGoldens.Find(name, lane);
         bool bytes = frozen != null && frozen.Lane == lane;
-        output.WriteLine(DeepSeekGoldens.Check(frozen, name, sha, drafterSha, result, bytes, CrossDeviceBound));
+        output.WriteLine(DeepSeekGoldens.Check(frozen, name, sha, drafterSha, result, bytes, CrossDeviceBound, companionSha));
     }
 
     public static TheoryData<string> CasesOn(string backendName)
@@ -322,7 +333,7 @@ public sealed class DeepSeekGoldenWriterTests(ITestOutputHelper output)
                     ? (JsonObject)JsonNode.Parse(File.ReadAllText(path))!["cases"]!.DeepClone()
                     : new JsonObject();
                 int written = 0;
-                foreach (var spec in DeepSeekGoldens.Cases.Where(c => c.RunsOn(backend)))
+                foreach (var spec in DeepSeekGoldens.Cases.Where(c => c.RunsOn(backend) && Selected(c.Name)))
                 {
                     // The managed and direct-CUDA lanes have no YOCO: frozen by the exact run only; V4.1 on Metal needs the switch.
                     if (!DeepSeekGoldens.HasYoco(backend) && !exactV41) continue;
@@ -331,16 +342,17 @@ public sealed class DeepSeekGoldenWriterTests(ITestOutputHelper output)
                     if (spec.Drafter && !exactV41) continue;
                     string name = DeepSeekFrozenGoldensTests.VariantName(spec, backend);
                     var watch = System.Diagnostics.Stopwatch.StartNew();
-                    var (sha, drafterSha, first) = DeepSeekFrozenGoldensTests.RunLegacy(spec, backend, scratch);
-                    var (again, againDrafter, second) = DeepSeekFrozenGoldensTests.RunLegacy(spec, backend, scratch);
+                    var (sha, drafterSha, first, companionSha) = DeepSeekFrozenGoldensTests.RunLegacyCase(spec, backend, scratch);
+                    var (again, againDrafter, second, againCompanion) = DeepSeekFrozenGoldensTests.RunLegacyCase(spec, backend, scratch);
                     Assert.Equal(sha, again);
                     Assert.Equal(drafterSha, againDrafter);
+                    Assert.Equal(companionSha, againCompanion);
                     Assert.Equal(first.Outputs.Count, second.Outputs.Count);
                     for (int i = 0; i < first.Outputs.Count; i++)
                         Assert.True(MuseGlimmerGoldens.Sha(first.Outputs[i]) == MuseGlimmerGoldens.Sha(second.Outputs[i]),
                             $"{lane} {name} output {i}: two legacy runs differ, so the lane cannot be frozen byte for byte");
                     Assert.Equal(first.Tokens, second.Tokens);
-                    cases[name] = DeepSeekGoldens.CaseJson(sha, drafterSha, first);
+                    cases[name] = DeepSeekGoldens.CaseJson(sha, drafterSha, first, companionSha);
                     written++;
                     output.WriteLine($"{lane} {name}: {first.Outputs.Count} outputs, repeatable, {watch.Elapsed.TotalSeconds:F1} s for both runs" +
                         (first.Tokens == null ? "" : $"; tokens {string.Join(",", first.Tokens)}"));
@@ -364,6 +376,16 @@ public sealed class DeepSeekGoldenWriterTests(ITestOutputHelper output)
         {
             try { Directory.Delete(scratch, recursive: true); } catch (IOException) { }
         }
+    }
+
+    /// <summary>Whether case <paramref name="name"/> is written: TS_TEST_FREEZE_DEEPSEEK_CASES (a comma list of name prefixes,
+    /// e.g. <c>v41v/</c> for stage S7's vision cases) limits the freeze to those cases, merged into the lanes' files beside the
+    /// cases already frozen there; unset writes every case.</summary>
+    private static bool Selected(string name)
+    {
+        string list = Environment.GetEnvironmentVariable("TS_TEST_FREEZE_DEEPSEEK_CASES");
+        return string.IsNullOrWhiteSpace(list)
+            || list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Any(p => name.StartsWith(p, StringComparison.Ordinal));
     }
 
     /// <summary>The lanes to write: TS_TEST_FREEZE_DEEPSEEK_BACKENDS (a comma list of backend names), else the managed backend

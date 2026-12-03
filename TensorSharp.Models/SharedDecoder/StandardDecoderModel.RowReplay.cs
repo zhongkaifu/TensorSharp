@@ -51,12 +51,15 @@ namespace TensorSharp.Models
         private List<(int Begin, int End)> _replaySkipped = new();
 
         /// <summary>A forward of <paramref name="tokens"/> rows from the active length opens a call (an outer call stays the
-        /// call: a refill's last token runs inside it); true when this one opened it.</summary>
+        /// call: a refill's last token runs inside it); true when this one opened it. A call that carries media rows replays
+        /// nothing (its bounds end where it starts): its media steps run every layer over every row, and their sliding windows
+        /// would read replay-layer rows that a cut step of the same call before them never wrote (the legacy V4.1 engine turned
+        /// YOCO off for a visual call alike).</summary>
         private bool BeginReplayCall(int tokens)
         {
             if (!RowReplay.Active || _replayCallStart >= 0) return false;
             _replayCallStart = _cacheSeqLen;
-            _replayCallEnd = checked(_cacheSeqLen + tokens);
+            _replayCallEnd = _pendingMedia.Count > 0 ? _cacheSeqLen : checked(_cacheSeqLen + tokens);
             return true;
         }
 

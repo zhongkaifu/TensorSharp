@@ -15,10 +15,21 @@ runtime family can be held to them after the legacy code is deleted. `DeepSeekGo
   * `v4-f32`, `v41-f32`: the same values with F32 projections instead of Q8_0, where engines that agree in arithmetic agree
     to float rounding;
   * the V4.1 DSpark drafter `Dsv41DsparkFixture` (`deepseek41-dspark`, 3 stages, block 5, targets 1/3/4).
+  * `v41v` (stage S7, vision): the `v41` fixture's values with the released 129,280-id vocabulary (the image placeholder at
+    129264; ids past 256 have zero embedding and output rows, so their logits are exactly 0 and every output keeps the text ids'
+    256 logits), the visual router biases `blk.N.exp_probs_b_vl.bias` and the general.basename / version an mmproj pairs with;
+    its towers are `Dsv41VisionFixture` (2 blocks of 64, 4 heads, a SwiGLU MLP of 96, 4 x 4 patches, 2 x 2 merge into rows of
+    256) in three companions: TensorSharp's `deepseek41_vision` with F32 tensors (an F32 tower) and with BF16 tensors (BF16
+    activations), and llama.cpp's `clip`/`deepseek41v` mmproj (BF16 matrices, F32 patch kernel and vectors; the same values as
+    the BF16 companion).
 * **Cases** (`DeepSeekGoldens.Cases`): a prompt past the window and decode; the long prompt past every sparse budget in one
   call, in uneven calls and in micro-batch-aligned calls; a rewind (GGML lanes); 40 greedy steps; DSpark by hand (drafts,
   confidences, verify rows, acceptance) and the shared block speculator (ggml_cpu only: legacy refuses DSpark on the managed
-  executor and on Metal). Every output is kept whole (base64 of the float bits) with its SHA-256.
+  executor and on Metal). Vision (`v41v/*`, the GGML lanes: the legacy's managed and direct-CUDA executors cannot load a
+  companion): `tower-<companion>` (each test image's span rows, START / merged rows + NEWLINE / END, one output a row) and
+  image answers (`image`, `image-companion`, `image-f32`: an image span inside a prompt and 8 decode steps; `image-greedy`;
+  `image-calls`: spans after a 200-token call, in later calls; `image-rewind`: a rewind to before a span and the span again).
+  Every output is kept whole (base64 of the float bits) with its SHA-256.
 * **Variants**: legacy V4.1 runs YOCO bounded replay by default on the GGML executor (keep 140, approximate), so every V4.1
   case on a GGML lane is frozen twice: exact (`TS_DSV41_YOCO_KEEP=0`, the case's name) and as served (`name@yoco`).
 * **Lanes** frozen on 2026-12-02 on the M5 Pro (48 GB, macOS 27.2), ggml bb877c0c (v1.1.1, unchanged), from
@@ -55,6 +66,13 @@ TENSORSHARP_GGML_NO_UPDATE=1 dotnet build InferenceWeb.Tests/InferenceWeb.Tests.
 TS_TEST_FREEZE_PROVENANCE="<commit>, ggml <rev>" eng/validation/freeze-deepseek-goldens.sh            # Mac: cpu ggml_cpu ggml_metal
 TS_TEST_FREEZE_PROVENANCE="<commit>, ggml <rev>" eng/validation/freeze-deepseek-goldens.sh ggml_cuda  # a CUDA box
 ```
+
+`TS_TEST_FREEZE_DEEPSEEK_CASES=v41v/` (a comma list of case-name prefixes) freezes only those cases, merged into the lanes'
+files beside the ones already there (stage S7 added the vision cases this way, 2026-12-03: `ggml_cpu` and `ggml_metal` from
+`wip/dsv4-vision`; legacy V4.1's `LoadVisionEncoder` names the Metal backend "Metal", which no ggml registry matches ("MTL"),
+so the writer attaches the legacy encoder under the registry's name there, `DeepSeek41LegacyVision`). Every vision case
+repeats byte for byte in the writer and in a second process, exact and `@yoco` (a visual call runs exact in the legacy, so
+only `image-calls`' text call differs).
 
 The writer (`DeepSeekGoldenWriterTests`, a Bench test that runs only with `TS_TEST_FREEZE_DEEPSEEK_GOLDENS`) goes with the
 legacy code; after that these files are the record.

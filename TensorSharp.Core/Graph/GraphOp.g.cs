@@ -41,9 +41,12 @@ namespace TensorSharp.Graph
         /// <summary>ggml_group_norm over <c>groups</c> channel groups. Schema: operands x; ip [groups]; fp [eps]
         /// (bracketed slots may be left out).</summary>
         GroupNorm = 11,
-        /// <summary>weight · x (ggml_mul_mat). Ip: ggml's accumulation precision (0: the backend's default), and 1
-        /// where a row block of the weight is read alone (GraphStep.MatMulRows), which need not be a shared product.
-        /// Schema: operands weight, x; ip [acc_precision], [alone] (bracketed slots may be left out).</summary>
+        /// <summary>weight · x (ggml_mul_mat). Ip: ggml's accumulation precision (0: the backend's default), 1 where a
+        /// row block of the weight is read alone (GraphStep.MatMulRows), which need not be a shared product, and the
+        /// smallest precision x may be converted to inside the product (ggml_prec_set_src on src[1]; 0: the backend's
+        /// default; GGML_PREC_F32 keeps it F32, which ggml-metal honors with its F32 matrix kernels and ggml-cuda
+        /// refuses on Ampere and newer). Schema: operands weight, x; ip [acc_precision], [alone], [src_precision]
+        /// (bracketed slots may be left out).</summary>
         MulMat = 12,
         /// <summary>The stacked experts' products of each row's routes (ggml_mul_mat_id). Schema: operands experts, x,
         /// ids.</summary>
@@ -282,7 +285,7 @@ namespace TensorSharp.Graph
         /// <summary>The ABI hash of the schema's structure (codes, names, slots, bounds, defaults): the native bridge
         /// reports its own (TSGgml_GraphSchemaHash), and a mismatch is refused when the GGML backend
         /// initializes.</summary>
-        public const string Hash = "87cf142e29601afb";
+        public const string Hash = "e08b0ac8268e5d90";
 
         private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[81];
 
@@ -299,7 +302,7 @@ namespace TensorSharp.Graph
             s_signatures[9] = new GraphOpSignature(GraphOp.Norm, 1, 1, 0, 0, 0, 1);
             s_signatures[10] = new GraphOpSignature(GraphOp.L2Norm, 1, 1, 0, 0, 0, 1);
             s_signatures[11] = new GraphOpSignature(GraphOp.GroupNorm, 1, 1, 0, 1, 0, 1);
-            s_signatures[12] = new GraphOpSignature(GraphOp.MulMat, 2, 2, 0, 2, 0, 0);
+            s_signatures[12] = new GraphOpSignature(GraphOp.MulMat, 2, 2, 0, 3, 0, 0);
             s_signatures[13] = new GraphOpSignature(GraphOp.MulMatId, 3, 3, 0, 0, 0, 0);
             s_signatures[14] = new GraphOpSignature(GraphOp.Silu, 1, 1, 0, 0, 0, 0);
             s_signatures[15] = new GraphOpSignature(GraphOp.Gelu, 1, 1, 0, 0, 0, 0);
@@ -485,7 +488,7 @@ namespace TensorSharp.Graph
             (GraphOp.GroupNorm, 'i') => "[groups]",
             (GraphOp.GroupNorm, 'f') => "[eps]",
             (GraphOp.MulMat, 'o') => "weight, x",
-            (GraphOp.MulMat, 'i') => "[accPrecision], [alone]",
+            (GraphOp.MulMat, 'i') => "[accPrecision], [alone], [srcPrecision]",
             (GraphOp.MulMatId, 'o') => "experts, x, ids",
             (GraphOp.Silu, 'o') => "x",
             (GraphOp.Gelu, 'o') => "x",
@@ -726,9 +729,11 @@ namespace TensorSharp.Graph
             {
                 public const int AccPrecision = 0;
                 public const int Alone = 1;
+                public const int SrcPrecision = 2;
                 public const long DefaultAccPrecision = 0;
                 public const long DefaultAlone = 0;
-                public const int MinCount = 0, MaxCount = 2;
+                public const long DefaultSrcPrecision = 0;
+                public const int MinCount = 0, MaxCount = 3;
             }
         }
 
@@ -1539,17 +1544,19 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>Records <see cref="GraphOp.MulMat"/>.</summary>
-        public static int EmitMulMat(this IGraphOpEmitter e, int weight, int x, long? accPrecision = null, long? alone = null)
+        public static int EmitMulMat(this IGraphOpEmitter e, int weight, int x, long? accPrecision = null, long? alone = null, long? srcPrecision = null)
         {
             Span<int> srcs = stackalloc int[2];
             srcs[0] = weight;
             srcs[1] = x;
-            Span<long> ip = stackalloc long[2];
+            Span<long> ip = stackalloc long[3];
             int nip = 0;
+            if (srcPrecision.HasValue && nip < 3) nip = 3;
             if (alone.HasValue && nip < 2) nip = 2;
             if (accPrecision.HasValue && nip < 1) nip = 1;
             if (nip > 0) ip[0] = accPrecision ?? 0;
             if (nip > 1) ip[1] = alone ?? 0;
+            if (nip > 2) ip[2] = srcPrecision ?? 0;
             ip = ip[..nip];
             return e.Op(GraphOp.MulMat, srcs, ip, default);
         }

@@ -465,6 +465,78 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(2, 32, 1)]
     public void QuantRound_Cuda(int mode, int width, int rows) => OnCuda(ex => CheckQuantRound(ex, "cuda", mode, width, rows), device: true);
 
+    // ------------------------------------------------------------------ BF16 rounding (Cast to BF16 and back)
+
+    /// <summary>Values that cross BF16 rounding's edges: ties to even (the lowest kept bit 0 and 1), just past a tie, the
+    /// subnormals, the largest finite values (rounding to infinity), infinities, signed zeros, and noise.</summary>
+    private static float[] Bf16Vectors(int count, int seed)
+    {
+        var rng = new Random(seed);
+        var v = new float[count];
+        uint[] edges =
+        {
+            0x3F808000u, 0x3F818000u, 0x3F808001u, 0x3F817FFFu, 0x00008000u, 0x00018000u, 0x00000001u, 0x7F7F8000u,
+            0x7F7FFFFFu, 0xFF7F8000u, 0x7F800000u, 0xFF800000u, 0x80000000u, 0x00000000u, 0xBF808000u, 0xC0018000u,
+        };
+        for (int i = 0; i < count; i++)
+        {
+            // Every third value an exact tie (the 16 dropped bits 0x8000) of a finite, normal value.
+            uint tie = ((uint)rng.Next() << 1 & 0xFFFF0000u) | 0x8000u;
+            uint exponent = tie & 0x7F800000u;
+            if (exponent == 0x7F800000u || exponent == 0) tie ^= 0x40000000u;
+            v[i] = i < edges.Length ? BitConverter.UInt32BitsToSingle(edges[i])
+                : i % 3 == 0 ? BitConverter.UInt32BitsToSingle(tie)
+                : (float)((rng.NextDouble() - 0.5) * Math.Pow(2, rng.Next(-30, 30)));
+        }
+        return v;
+    }
+
+    /// <summary>BF16 rounding as an executor answers it: <see cref="QuantRounding.Bf16"/>, with F32 subnormals flushed to a signed
+    /// zero first on ggml-metal (Metal's conversions flush them, as the legacy encoder's casts did there).</summary>
+    private static float ExpectBf16(float x, bool flushSubnormals)
+        => flushSubnormals && (BitConverter.SingleToUInt32Bits(x) & 0x7F800000u) == 0 ? MathF.CopySign(0f, x) : QuantRounding.Bf16(x);
+
+    /// <summary>A Cast to BF16 and back to F32 (<see cref="NetworkBuilder.RoundBf16"/>: the activation rounding of a BF16
+    /// network) answers <see cref="QuantRounding.Bf16"/> bit for bit (NaN-free inputs: ggml's conversion quiets a NaN its own way;
+    /// ggml-metal flushes F32 subnormals, <see cref="ExpectBf16"/>).</summary>
+    private void CheckRoundBf16(IGraphExecutor executor, string name, int width, int rows)
+    {
+        float[] x = Bf16Vectors(width * rows, width + 7 * rows);
+        bool flush = name == "ggml_metal";
+        float[] want = x.Select(v => ExpectBf16(v, flush)).ToArray();
+        var g = new GraphProgramBuilder(record: true);
+        int xi = Input(g, GraphFormat.F32, width, rows);
+        int bf = g.Op(GraphOp.Cast, stackalloc[] { xi }, stackalloc long[] { GraphFormat.BF16 });
+        g.Output(g.Op(GraphOp.Cast, stackalloc[] { bf }, stackalloc long[] { GraphFormat.F32 }), x.LongLength);
+        float[] got = Run(executor, g, (xi, x))[0];
+        int differ = Enumerable.Range(0, want.Length).Count(i => BitConverter.SingleToInt32Bits(want[i]) != BitConverter.SingleToInt32Bits(got[i]));
+        int first = Array.FindIndex(Enumerable.Range(0, want.Length).ToArray(), i => BitConverter.SingleToInt32Bits(want[i]) != BitConverter.SingleToInt32Bits(got[i]));
+        output.WriteLine($"{name} BF16 rounding [{width}, {rows}]: {differ} of {want.Length} values differ");
+        Assert.True(differ == 0, $"{name} BF16 rounding [{width}, {rows}]: {differ} values differ; the first, {first} " +
+            $"({(first >= 0 ? BitConverter.SingleToUInt32Bits(x[first]) : 0):X8}): {(first >= 0 ? BitConverter.SingleToUInt32Bits(got[first]) : 0):X8} " +
+            $"against {(first >= 0 ? BitConverter.SingleToUInt32Bits(want[first]) : 0):X8}");
+    }
+
+    [Theory]
+    [InlineData("managed", 1024, 3)]
+    [InlineData("ggml", 1024, 3)]
+    [InlineData("managed", 48, 1)]
+    [InlineData("ggml", 48, 1)]
+    public void RoundBf16_IsBitExact(string executor, int width, int rows)
+        => CheckRoundBf16(ByName(executor), executor == "ggml" ? GgmlName : executor, width, rows);
+
+    [MlxTheory]
+    [InlineData(1024, 3)]
+    public void RoundBf16_Mlx(int width, int rows) => CheckRoundBf16(Mlx(), "mlx", width, rows);
+
+    [CudaTheory]
+    [InlineData(1024, 3)]
+    public void RoundBf16_Cuda(int width, int rows)
+    {
+        using var executor = new TensorSharp.Cuda.CudaGraphExecutor(new TensorSharp.Cuda.CudaAllocator());
+        CheckRoundBf16(executor, "cuda", width, rows);
+    }
+
     // ------------------------------------------------------------------ PoolMax1d
 
     public static IEnumerable<object[]> PoolCases()
