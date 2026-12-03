@@ -442,6 +442,32 @@ verdict of the gate as written above beside each):
    F32 distance between two frozen legacy lanes (`ggml_cuda`~`ggml_metal` 1.06e-2 on `v4-f32/steps-uneven`); MLX's F32
    products run at TF32 on M5. Q8_0 median within the recorded cross-backend median 2.7e-2.
 
+**S3 allowances (V4.1)** (encoded in `DeepSeek41RuntimeGoldensTests` through the shared `VerifyCase`, each printed beside
+the gate as written). V4.1 rounds every cache commit to the checkpoint's trained formats (FP8 raw rows, MXFP4 indexer rows,
+NVFP4 compressed rows, BF16 around them), so every output is a step function of its inputs: a 1e-7 difference between two
+implementations flips a bin, and a flip cascades through the later layers and the sparse selection. Evidence: after a
+37-token prompt the runtime on the managed executor and on `ggml_cpu` hold 0 / 1 / 6 / 43 / 73 of 18,944 raw-key values
+apart in layers 0-4 (the compressed rows 0 / 0 / 0 / 2 values), from per-op differences of 1e-7; the legacy's own frozen
+lanes differ by up to 1.8e-2 on the F32 fixture (`v41-f32/sparse`: `ggml_cuda`~`ggml_vulkan`) and by 0.43 at a router flip
+(`v41/steps-uneven` output 1: `ggml_metal` against every other lane; the runtime on `ggml_cpu` lands on `ggml_metal`'s
+side); the legacy's Metal lane has a 5.4e-3 F32 chunking spread of its own.
+
+5. **Per output: twice the legacy implementations' widest distance there** (S2 allowance 1 with every frozen lane in the
+   comparison, counted where both lanes ran the same fixture and chose the same greedy tokens before the output). It applies
+   to the F32 bound and to the spike rule's outputs; the median gates stand.
+6. **MLX and the direct-CUDA lane on V4.1:** the Q8_0 median no tighter than the median over the outputs of allowance 5's
+   legacy distance. MLX has no legacy lane (its fixed 2.7e-2 sat below the greedy case's 2.78e-2); the legacy direct-CUDA
+   engine's V4.1 products are row-independent, so its chunking spread is 0 (the managed lane's situation; the runtime's CUDA
+   executor takes Q8 activations, ~2e-2 from any other implementation).
+
+**Precision the gates exposed:** the legacy V4.1 kept every F32 projection exact on GPU backends (`precise_matmul`, a CPU
+custom op behind the scheduler: "TF32 truncation can move cache quantization and sparse routing across bin boundaries");
+the runtime's GGML products ran F32 weights at reduced precision over many rows (ggml-cuda's cuBLAS at TF32, ggml-metal and
+ggml-vulkan over F16 tiles). `ExactFloatRowProducts` (a family hook, V4.1 only) runs those products a row at a time (one
+batched mat-vec, F32 throughout) on the GGML GPU backends: on `ggml_metal` the V4.1 medians halved (Q8_0 7.7e-3 -> 5.0e-3
+on the long prompt, F32 9.4e-3 -> 6.6e-3; greedy 40 of 40 tokens equal, 6 before), and a sqrt(2) median allowance first
+drafted for Metal was dropped as unneeded.
+
 ### 6.2 Performance (same lane, ABBA)
 
 Interleave arms ABBA x 3 rounds on a quiet box, evict the page cache before each load arm (`posix_fadvise`, the VMs'
@@ -519,6 +545,50 @@ compressors' reach (`LayerStatesKeepTruncation`) are bit-exact against a fresh p
 Gates and numbers: s2-report (scratch) and the PR body; the bounds adopted beyond the gates as written are §6.1's
 "S2 allowances", with their evidence.
 
+### 7.2 S3 status: `DeepSeek41RuntimeModel` (V4.1 text)
+
+**Runtime (shared, every other family's programs unchanged, `RuntimeFamilyDigestTests`):**
+
+| Piece | Where | What it does |
+|---|---|---|
+| Row replay (`RowReplay` -> `RowReplayPolicy(Layer, Keep)`, `CutReplayRows`) | `StandardDecoderModel.RowReplay.cs`, `.Graph.cs` | G9 as a runtime policy: from the family's replay layer on, a forward call's steps compute the rows of its last `Keep` positions only, after that layer's attention input ran over every row; `GraphStep.PruneToTailRows` (generalizing `PruneToLastRows`) / `KeptRowsOf`; the call is the outermost `ForwardCore`/`ForwardRefillCore` (`Slot.ReplayCallStart/End`); the skipped spans ride the slot (`Slot.ReplaySkipped`, copied with it) and a rewind whose next window reaches one is refused (`CanTruncateKVCache`, `TryTruncateKVCacheCore`); never for verify windows, media rows, position tables, captures past the replay layer, draft follows, one-row sequences; over a layer split the replay layer's stage cuts and later stages run the kept rows; TP ranks and slot-engine prompt chunks run exact prefill, said once (S4/S8) |
+| `EmitStageExtra` / `TakeStageExtra` | `.Graph.cs` | a family's values of any size handed from one stage to the next beside the stream and the carry (on the host) |
+| Stage-ownership guard | `GraphStep.State` | binding another stage's state throws (a stage's graph runs on its own device and would read a stale copy) |
+| `ExactFloatRowProducts(weight)` | `GraphStep.MatMul` | a family's dense F32 weight multiplied with the step's rows runs a row at a time on GGML GPU backends (batched mat-vec, F32 throughout) instead of ggml-cuda's TF32 cuBLAS / Metal's and Vulkan's F16-tile matrix kernels |
+
+**Family:** `DeepSeek41RuntimeModel : DeepSeek4RuntimeModel` (`TensorSharp.Models/Models/DeepSeek4/Runtime/DeepSeek41RuntimeModel*.cs`,
+reachable through `DeepSeek41Architecture.CreateRuntimeModel`; the descriptor still builds the legacy). S2's class opened
+for it (protected constructor, `HcGates`, `PoolCompressorBlocks`, `RawMask(floor)`, `RoundKey`; V4's programs are the same
+ops in the same order). What V4.1 adds: delayed HC gates (a block collapses with the previous block's pre gate, layer 0 with
+the streams' mean, the head with the last FFN gate; no `output_hc_*`); no per-head q norm; `QuantRound` at every legacy
+call site (FP8 raw keys, MXFP4 indexer queries and keys, NVFP4 compressed rows); ratio 1/2 compressors owned by the KV
+sources (ratio 2's first pair row in a per-sequence ring), every later layer of the ratio reading the source's caches; the
+index sources' selection reused by the layers after them (dense while every visible row fits); the candidate filter
+(`PoolMax1d` pinned at each row's position / block as the legacy, `TopK` of blocks, `TopKMask` over the block cells)
+masking every later index layer's keys; the legacy's `build_top_k_mask` semantics (a pick keeps the visibility mask's
+value); Engram on the layers the GGUF names (`Dsv41EngramData.HashLayer` over the sequence's token history, kept by
+position in the layer's state, both table layouts; rows gathered in the graph from the quantized table, or on the host
+when the tables exceed a quarter of the device; host-only tables warmed by the runtime); YOCO as the row replay (replay
+layer = the first ratio-1 layer under `dsv41_yoco.h`'s conditions, keep 140 by default, `TS_DSV41_YOCO_KEEP`, the same on
+every backend); rewinds within the compressors' and the history's reach. Vision router bias (`exp_probs_b_vl`) not
+loaded (S7). Per-layer owned-node count for S5: each layer's raw keys add one `QuantRound`; each KV source two a sequence
+(compressed + indexer rows); each selecting index source one (its queries); the candidate source one `PoolMax1d` a
+selecting sequence: on the 1017 about 57 owned nodes a prompt step (each splits the graph: a Metal command buffer, a
+Vulkan host round trip).
+
+**Layer split (the smallest piece of S8 the real-weight run needed):** the delayed gate and, where a boundary falls inside
+an index group, its index source's MXFP4 queries and head weights ride the stage carry (`hc + heads x (dim + 1)` floats a
+row; the next stage scores its copy of the keys again, to the same selection); each later stage keeps a mirror of a KV
+source's two caches (extra caches of its first reader there) and writes the rows the source wrote this step, handed on
+by `EmitStageExtra` (every row, a replay's skipped positions included); a YOCO cut runs inside the replay layer's stage.
+Two and five stages answer as one device bit for bit on the managed CPU (with YOCO). **Not yet:** the candidate mask
+across a boundary (refused when needed: past 16,384 compressed rows on the released checkpoints, 520 on the fixture); TP
+(per-rank graphs); host experts with the clamp (the seam's kind 4, and S1a's refusal of owned nodes beside host pauses).
+
+**Open for S4:** the slot engine's prompt chunks (`TryForwardSlots`, the unified step) carry no call bounds yet, so they run
+exact prefill (noted once); checkpoint files do not carry the Engram token history (in-memory copies do); the skipped
+spans of a slot restored from a checkpoint file are unknown (treated as none).
+
 ## 8. Decisions
 
 Decided by the coordinator on 2026-12-02/03 (binding for every stage): D1-D15 as recommended, with D3's fallback (an
@@ -545,6 +615,17 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | D13 | Legacy defects found in S0 (`LoadVisionEncoder` throws `ObjectDisposedException` on `cpu`/`cuda`; V4 on Metal/MLX not refused; the V4 model card claims `cuda` host experts the contract refuses) | **Do not fix the legacy** (it is the oracle and is deleted); the runtime is right by construction; record them in the doc |
 | D14 | `tensorsharp_dsv4_kernels` / `Dsv4Kernels` names after the deletion (they serve every MoE family on direct CUDA) | **Keep the module name** (a rename forces a PTX regeneration and touches 25 tests for no behaviour); rename the C# helper `Dsv4CudaEngine.Ptr` only |
 | D15 | Inkling 2's `FamilyBlockDrafter` vs the generalized shared drafter | **Leave Inkling 2 as is in this series**; move it onto the family-block backbone later if it fits (user rule: one implementation per algorithm) |
+
+**Taken in S3** (stage agent, for the coordinator's review):
+
+| # | Decision | Why |
+|---|---|---|
+| S3-1 | YOCO's default (keep 140) applies on **every** backend, the managed and direct-CUDA ones included (the legacy's had no YOCO) | one runtime policy (D5's default), not a per-engine accident; gates compare like with like (exact against the legacy's exact on the lanes without YOCO) |
+| S3-2 | YOCO is a runtime **row replay** keyed to the forward call, not to the legacy's 256-row micro-batches | the replay start (call end - keep) and the masked window are call-level; the runtime's step geometry (D1) then needs no YOCO-specific width; the legacy's own `@yoco` cases hold (aligned, uneven and one-call prompts) |
+| S3-3 | The V4.1 gate allowances 5 and 6 of §6.1 | the trained cache rounding makes outputs step functions (evidence there); the design's F32 bounds assumed agreement to float rounding, which no second implementation of V4.1 has |
+| S3-4 | Engram tables: gathered in the graph (quantized `GetRows`) when they total at most 1 GiB or a quarter of the device, else on the host (dequantized F32 rows, the table host-only and warmed) | D8 removed the override; until S8/S9 price the tables in the plan this is the family's rule (host on the 1017's 135 GB table, device on the fixtures); both paths are bit-identical (test) |
+| S3-5 | The 4-GPU quality run uses the runtime's **layer split** with the V4.1 stage state (carry + mirrors), not host experts | host experts with the clamp need the seam's kind 4 and lifting S1a's refusal of owned nodes beside host pauses; the layer split needed only family code plus two small runtime hooks |
+| S3-6 | The candidate filter's mask across a stage boundary is **refused** (NotSupportedException naming the layers) | it is inactive below 16,384 compressed rows on the released checkpoints (the quality run's 4,608 context never needs it); carrying 2,048 block ids a row is S8's |
 
 ## 9. Options and settings
 
