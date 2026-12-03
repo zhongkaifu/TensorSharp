@@ -17,9 +17,11 @@ internal static class CheckpointChecks
     /// <param name="deviceCopies">The model runs on a GGML backend: the checks run once as loaded, once with every
     /// slot copy made by the device copy program, which must then have been used, and once with slots that served a
     /// request waiting in the pool (the checkpoint is copied into one on the device, its buffers already bound).</param>
-    public static void AssertCheckpointsContinueExactly(Func<ModelBase> create, double tolerance, string label, bool deviceCopies = false)
+    /// <param name="prefix">The checkpoint's tokens (default: 23 of them).</param>
+    public static void AssertCheckpointsContinueExactly(Func<ModelBase> create, double tolerance, string label, bool deviceCopies = false,
+        int[] prefix = null)
     {
-        int[] prefix = Enumerable.Range(0, 23).Select(i => 40 + (i * 7) % 60).ToArray();
+        prefix ??= Enumerable.Range(0, 23).Select(i => 40 + (i * 7) % 60).ToArray();
         int[] tail = { 71, 72, 73 };
 
         var expected = new List<float[]>();
