@@ -13,9 +13,14 @@ namespace TensorSharp.Cuda
             new(StringComparer.Ordinal);
 
         [ThreadStatic] private static long _threadCalls;
+        [ThreadStatic] private static string _threadLastOp;
 
-        /// <summary>Host fallbacks this thread has run (a test reads it around the ops it runs).</summary>
+        /// <summary>Host fallbacks this thread has run (a test reads it around the ops it runs; the graph executor's path census
+        /// counts the ones its runs caused).</summary>
         internal static long ThreadCalls => _threadCalls;
+
+        /// <summary>The op of this thread's last host fallback (null: none yet).</summary>
+        internal static string ThreadLastOp => _threadLastOp;
 
         internal static void WarnFallback(string opName)
         {
@@ -24,6 +29,7 @@ namespace TensorSharp.Cuda
             if (CudaGraphCapture.AnyCapturing)
                 throw new CudaGraphCaptureAbortedException($"CUDA op '{opName}' has no device kernel for these arguments; a recorded step cannot run it on the host.");
             _threadCalls++;
+            _threadLastOp = opName;
             if (!WarnedOps.TryAdd(opName, true))
                 return;
 

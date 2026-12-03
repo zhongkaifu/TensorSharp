@@ -23,7 +23,7 @@ namespace TensorSharp.Graph
     /// overrides the kernels it has its own implementation of (quantized products, attention,
     /// the recurrences).
     /// </summary>
-    public abstract partial class TensorGraphExecutor : IStreamingGraphExecutor
+    public abstract partial class TensorGraphExecutor : IStreamingGraphExecutor, IGraphPathCensus, IGraphStageHandoff
     {
         /// <inheritdoc cref="IGraphExecutor.Drafting"/>
         public bool Drafting { get; set; }
@@ -197,12 +197,15 @@ namespace TensorSharp.Graph
             return result;
         }
 
-        /// <summary><see cref="HostQuantizedProduct"/> on <paramref name="x"/>'s rows (copied to the host and back).</summary>
-        protected Tensor HostProduct(IGraphWeight weight, Tensor x)
+        /// <summary><see cref="HostQuantizedProduct"/> on <paramref name="x"/>'s rows (copied to the host and back), counted in the
+        /// path census (<see cref="TakePathCounts"/>) with <paramref name="reason"/>: why the executor's own kernels did not take
+        /// it (null: no kernel for the weight's format at these rows).</summary>
+        protected Tensor HostProduct(IGraphWeight weight, Tensor x, string reason = null)
         {
             if (HostQuantizedProduct == null || weight.Data == IntPtr.Zero)
                 throw new NotSupportedException($"{GetType().Name} has no product for weight type {weight.Format}, and no host copy to run it on");
             int rows = (int)x.Sizes[0];
+            NoteHostProduct(weight, rows, reason);
             float[] input = x.GetElementsAsFloat((int)x.ElementCount());
             var output = new float[(long)rows * weight.Ne1];
             HostQuantizedProduct(weight, input, rows, output);
@@ -211,9 +214,105 @@ namespace TensorSharp.Graph
             return result;
         }
 
+        // ================================================================ path census
+
+        private GraphPathCounts _paths;
+        private long _opFallbacksTaken;
+        private int _opFallbackThread;
+
+        /// <summary>Count a host product of <paramref name="rows"/> rows of <paramref name="weight"/> (<see cref="HostProduct"/>).</summary>
+        private void NoteHostProduct(IGraphWeight weight, long rows, string reason)
+        {
+            ref GraphPathCounts p = ref _paths;
+            p.HostProductRowsMin = p.HostProducts == 0 ? rows : Math.Min(p.HostProductRowsMin, rows);
+            p.HostProductRowsMax = Math.Max(p.HostProductRowsMax, rows);
+            p.HostProducts++;
+            p.HostSyncs++;
+            p.HostProductBytes += rows * (weight.Ne0 + weight.Ne1) * sizeof(float);
+            p.LastFallback = reason ?? $"{GetType().Name}: no kernel for GGML type {weight.Format} products of {rows} rows ([{weight.Ne1} x {weight.Ne0}])";
+        }
+
+        /// <summary>Ops the backend has run element by element on the host on this thread so far (direct CUDA's CPU fallback):
+        /// the path census counts the ones since its last take on the same thread (the thread the runs run on). 0 where the
+        /// backend has none.</summary>
+        protected virtual long HostOpFallbacks => 0;
+
+        /// <summary>The op behind this thread's last of <see cref="HostOpFallbacks"/> (null: none).</summary>
+        protected virtual string HostOpFallbackReason => null;
+
+        /// <summary>A run starts on this thread: op fallbacks are counted from this thread's count (a run on another thread than
+        /// the last take's starts from its own baseline).</summary>
+        private void MarkRunThread()
+        {
+            int thread = Environment.CurrentManagedThreadId;
+            if (thread == _opFallbackThread) return;
+            _opFallbackThread = thread;
+            _opFallbacksTaken = HostOpFallbacks;
+        }
+
+        /// <inheritdoc cref="IGraphPathCensus.TakePathCounts"/>
+        public GraphPathCounts TakePathCounts()
+        {
+            long ops = HostOpFallbacks;
+            int thread = Environment.CurrentManagedThreadId;
+            // A count of another thread's is a baseline, not fallbacks of these runs.
+            if (thread == _opFallbackThread && ops > _opFallbacksTaken)
+            {
+                long more = ops - _opFallbacksTaken;
+                _paths.HostOpFallbacks += more;
+                _paths.HostSyncs += more;
+                _paths.LastFallback = $"{GetType().Name}: op '{HostOpFallbackReason}' has no device kernel for its operands";
+            }
+            _opFallbackThread = thread;
+            _opFallbacksTaken = ops;
+            GraphPathCounts taken = _paths;
+            _paths = default;
+            return taken;
+        }
+
+        // ================================================================ stage hand-off
+
+        /// <summary>Managed executors hand rows between host memories (a layer split over simulated host devices) with one copy:
+        /// the stage's kept output into a tensor of the next stage's allocator. A backend with devices overrides both.</summary>
+        public virtual bool HandsOffTo(IAllocator target)
+            => target is TensorSharp.Cpu.CpuAllocator && Allocator is TensorSharp.Cpu.CpuAllocator;
+
+        /// <inheritdoc cref="IGraphStageHandoff.HandOff"/>
+        public virtual Tensor HandOff(Tensor rows, IAllocator target, out GraphHandOffPath path)
+        {
+            path = GraphHandOffPath.None;
+            if (rows == null || !HandsOffTo(target) || rows.Storage.Allocator is not TensorSharp.Cpu.CpuAllocator) return null;
+            var moved = new Tensor(target, rows.ElementType, rows.Sizes);
+            Ops.Copy(moved, rows);
+            path = GraphHandOffPath.SameDevice;
+            return moved;
+        }
+
         /// <summary>x [n, Ne0] times expert <paramref name="expert"/> of stacked weights: [n, Ne1].</summary>
         protected virtual Tensor ExpertMatMul(IGraphExpertWeights weights, int expert, Tensor x)
             => QuantizedMatMul(weights.Expert(expert), x);
+
+        /// <summary>A weight product an op takes (<see cref="QuantizedMatMul"/>), counted in the path census.</summary>
+        private Tensor Product(IGraphWeight weight, Tensor x)
+        {
+            _paths.Products++;
+            return QuantizedMatMul(weight, x);
+        }
+
+        /// <summary>A row block's product (<see cref="QuantizedMatMulRows"/>), counted where the executor took it.</summary>
+        private Tensor ProductRows(IGraphWeight weight, Tensor x, long firstRow, long outRows)
+        {
+            Tensor own = QuantizedMatMulRows(weight, x, firstRow, outRows);
+            if (own != null) _paths.Products++;
+            return own;
+        }
+
+        /// <summary>A routed expert's product (<see cref="ExpertMatMul"/>), counted in the path census.</summary>
+        private Tensor ExpertProduct(IGraphExpertWeights weights, int expert, Tensor x)
+        {
+            _paths.Products++;
+            return ExpertMatMul(weights, expert, x);
+        }
 
         /// <summary>Drop the device copy an expert streamed in for one step left behind (its experts are not the
         /// layer's tier). Executors that keep device copies of weights release it; the default keeps nothing.</summary>
@@ -795,6 +894,7 @@ namespace TensorSharp.Graph
 
             public Session(TensorGraphExecutor executor, bool[] dead = null, Liveness live = null)
             {
+                executor.MarkRunThread();
                 executor.BeginRun();
                 _x = executor;
                 _dead = dead;
@@ -1018,17 +1118,19 @@ namespace TensorSharp.Graph
 
             public long[] OutputFloats => _outputFloats.ToArray();
 
-            /// <summary>Read the outputs into <paramref name="outputs"/>.</summary>
-            public void Finish(float[][] outputs, Tensor[] keep = null)
+            /// <summary>Read the outputs into <paramref name="outputs"/>, or keep them as tensors in <paramref name="keep"/>: every
+            /// one, or with <paramref name="kept"/> those it names (the rest read as usual).</summary>
+            public void Finish(float[][] outputs, Tensor[] keep = null, int[] kept = null)
             {
                 _x.FinishWrites();
                 for (int o = 0; o < _outputs.Count; o++)
                 {
                     Tensor src = _x.Contig(Get(_outputs[o]), Run.Owned);
+                    bool keepThis = keep != null && (kept == null || Array.IndexOf(kept, o) >= 0);
                     // An integer output (a top-k's ids) is read as its values: not every backend converts I32 to F32.
                     if (src.ElementType == DType.Int32)
                     {
-                        if (keep != null)
+                        if (keepThis)
                         {
                             keep[o] = src.CopyRef();
                             continue;
@@ -1039,7 +1141,7 @@ namespace TensorSharp.Graph
                         continue;
                     }
                     Tensor c = _x.F32(src, Run.Owned);
-                    if (keep != null)
+                    if (keepThis)
                     {
                         keep[o] = c.CopyRef();
                         continue;
@@ -1356,6 +1458,7 @@ namespace TensorSharp.Graph
         private sealed class Plan : IGraphPlan, IGraphTensorOutputs, IGraphPlanCensus
         {
             public bool KeepTensors { get; set; }
+            public int[] DeviceOutputs { get; set; }
             private Tensor[] _kept;
 
             public Tensor TakeOutput(int index)
@@ -1363,6 +1466,20 @@ namespace TensorSharp.Graph
                 Tensor t = _kept?[index] ?? throw new InvalidOperationException($"output {index} was not kept");
                 _kept[index] = null;
                 return t;
+            }
+
+            /// <summary>The array a run keeps its outputs in (<see cref="KeepTensors"/>, <see cref="DeviceOutputs"/>), or null;
+            /// an output the last run kept that nobody took is released first. A run that keeps only some reuses the array.</summary>
+            private Tensor[] KeepArray()
+            {
+                if (_kept != null)
+                    for (int i = 0; i < _kept.Length; i++)
+                    {
+                        _kept[i]?.Dispose();
+                        _kept[i] = null;
+                    }
+                if (!KeepTensors && DeviceOutputs == null) return _kept = null;
+                return KeepTensors || _kept == null ? _kept = new Tensor[Outputs.Length] : _kept;
             }
 
             private readonly TensorGraphExecutor _x;
@@ -1481,8 +1598,7 @@ namespace TensorSharp.Graph
                                 session.Entry(-1, e);
                             }
                         }
-                        _kept = KeepTensors ? new Tensor[Outputs.Length] : null;
-                        session.Finish(Outputs, _kept);
+                        session.Finish(Outputs, KeepArray(), KeepTensors ? null : DeviceOutputs);
                         return true;
                     }
                     catch (Exception ex) when (ex is NotSupportedException or ArgumentException or InvalidOperationException)
@@ -1534,8 +1650,7 @@ namespace TensorSharp.Graph
                             yield return true;
                         }
                     }
-                    _kept = KeepTensors ? new Tensor[Outputs.Length] : null;
-                    session.Finish(Outputs, _kept);
+                    session.Finish(Outputs, KeepArray(), KeepTensors ? null : DeviceOutputs);
                 }
                 finally
                 {
@@ -1599,6 +1714,7 @@ namespace TensorSharp.Graph
         private sealed class Stream : IGraphStream, IGraphTensorOutputs
         {
             public bool KeepTensors { get; set; }
+            public int[] DeviceOutputs { get; set; }
             private Tensor[] _kept;
 
             public Tensor TakeOutput(int index)
@@ -1653,8 +1769,11 @@ namespace TensorSharp.Graph
                             _session.Finish(null, _kept);
                             return true;
                         }
-                        Outputs = floats.Select(f => new float[f]).ToArray();
-                        _session.Finish(Outputs);
+                        // Outputs kept on the device get no host array (nothing reads one).
+                        int[] device = DeviceOutputs;
+                        Outputs = floats.Select((f, o) => device != null && Array.IndexOf(device, o) >= 0 ? Array.Empty<float>() : new float[f]).ToArray();
+                        _kept = device != null ? new Tensor[floats.Length] : null;
+                        _session.Finish(Outputs, _kept, device);
                         return true;
                     }
                     catch (Exception ex) when (ex is NotSupportedException or ArgumentException or InvalidOperationException)
@@ -1988,7 +2107,7 @@ namespace TensorSharp.Graph
             }
             long rows = x.ElementCount() / w.Ne0;
             using Tensor x2 = x.View(rows, w.Ne0);
-            Tensor y = QuantizedMatMul(w, x2);   // [rows, out]
+            Tensor y = Product(w, x2);   // [rows, out]
             try
             {
                 if (bias != null)
@@ -2005,8 +2124,8 @@ namespace TensorSharp.Graph
                 }
                 for (int i = 0; i < parts; i++)
                 {
-                    using Tensor shrunk = QuantizedMatMul(weights[2 + 2 * i], x2);   // [rows, rank]
-                    using Tensor delta = QuantizedMatMul(weights[3 + 2 * i], shrunk);   // [rows, slot rows]
+                    using Tensor shrunk = Product(weights[2 + 2 * i], x2);   // [rows, rank]
+                    using Tensor delta = Product(weights[3 + 2 * i], shrunk);   // [rows, slot rows]
                     if (slotRows == w.Ne1) Ops.Add(y, y, delta);
                     else
                     {
@@ -2381,7 +2500,11 @@ namespace TensorSharp.Graph
                     return new Value { Tensor = y, Relaid = !y.IsContiguous() };
                 }
                 case GraphOp.MulMatId: return V(MatMulId(values[n.Srcs[0]], T(1), values[n.Srcs[2]], run));
-                case GraphOp.MoeHostExperts: return V(HostExperts(T(0), values[n.Srcs[1]], values[n.Srcs[2]], values[n.Srcs[3]],
+                case GraphOp.MoeHostExperts:
+                    // The placement keeps these experts in host memory: counted apart from fallbacks (GraphPathCounts).
+                    _paths.HostExpertOps++;
+                    _paths.HostExpertRows += T(0).DimensionCount > 0 ? T(0).Sizes[0] : 0;
+                    return V(HostExperts(T(0), values[n.Srcs[1]], values[n.Srcs[2]], values[n.Srcs[3]],
                     values[n.Srcs[4]], values[n.Srcs[5]], (int)Ip(0, 0), run, (int)Ip(1, 0), Ip(2, 0) != 0,
                     Ip(3, 0) != 0 ? values[n.Srcs[6]] : default,
                     Ip(4, 0) != 0 ? new ExpertBiases(T(6), T(7), T(8), Fp(0, 1.702f), Fp(1, 7f)) : null));
@@ -2859,7 +2982,7 @@ namespace TensorSharp.Graph
                 {
                     Tensor rows = Contig(b, run);
                     using Tensor x2 = rows.View(rows.ElementCount() / w.Ne0, w.Ne0);
-                    if (QuantizedMatMulRows(w, x2, a.FirstRow, a.Rows) is { } own)
+                    if (ProductRows(w, x2, a.FirstRow, a.Rows) is { } own)
                     {
                         run.Keep(own);
                         return run.Keep(own.View(Sizes(stackalloc long[] { a.Rows, nb[1], nb[2], nb[3] })));
@@ -2869,7 +2992,7 @@ namespace TensorSharp.Graph
                 {
                     Tensor rows = Contig(b, run);
                     using Tensor x2 = rows.View(rows.ElementCount() / w.Ne0, w.Ne0);
-                    full = QuantizedMatMul(w, x2);
+                    full = Product(w, x2);
                     run.Products[(w, bNode)] = full;
                 }
                 Tensor y = full;
@@ -2989,7 +3112,7 @@ namespace TensorSharp.Graph
                 int count = offsets[e + 1] - offsets[e];
                 if (count == 0) continue;
                 using Tensor slice = rows.Narrow(0, offsets[e], count);
-                pieces.Add(run.Keep(ExpertMatMul(set, e, Contig(slice, run))));
+                pieces.Add(run.Keep(ExpertProduct(set, e, Contig(slice, run))));
             }
             return pieces.Count == 1 ? pieces[0] : run.Keep(Ops.Concat(null, 0, pieces.ToArray()));
         }
@@ -3118,7 +3241,7 @@ namespace TensorSharp.Graph
                 if (activation == 3)
                 {
                     // relu(s u)^2 over the one projection (the gate source names the up stack), s the expert's up scale.
-                    u = run.Keep(ExpertMatMul(gate, e, xs));
+                    u = run.Keep(ExpertProduct(gate, e, xs));
                     if (upScales != null) u = run.Keep(Ops.Mul(null, u, upScales[list[0]]));
                     Tensor r = run.Keep(Ops.Relu(null, u));
                     act = run.Keep(Ops.Mul(null, r, r));
@@ -3126,19 +3249,19 @@ namespace TensorSharp.Graph
                 else if (fusedGateUp)
                 {
                     // One product over the fused stack: [n, 2 ff], gate the first half.
-                    Tensor gu = run.Keep(ExpertMatMul(gate, e, xs));
+                    Tensor gu = run.Keep(ExpertProduct(gate, e, xs));
                     long ff = gu.Sizes[1] / 2;
                     g = run.Keep(Ops.NewContiguous(run.Keep(gu.Narrow(1, 0, ff))));
                     u = run.Keep(Ops.NewContiguous(run.Keep(gu.Narrow(1, ff, ff))));
                 }
                 else
                 {
-                    g = Biased(run.Keep(ExpertMatMul(gate, e, xs)), biases?.Gate, e);
-                    u = Biased(run.Keep(ExpertMatMul(up, e, xs)), biases?.Up, e);
+                    g = Biased(run.Keep(ExpertProduct(gate, e, xs)), biases?.Gate, e);
+                    u = Biased(run.Keep(ExpertProduct(up, e, xs)), biases?.Up, e);
                 }
                 act ??= run.Keep(activation == 1 ? SwigluOai(g, u, biases.Alpha, biases.Limit, run)
                     : activation == 2 ? Ops.GELUMul(null, g, u) : Ops.SiLUMul(null, g, u));
-                Tensor d = Biased(run.Keep(ExpertMatMul(down, e, act)), biases?.Down, e);
+                Tensor d = Biased(run.Keep(ExpertProduct(down, e, act)), biases?.Down, e);
                 var w = run.Keep(new Tensor(Allocator, DType.Float32, list.Count, 1));
                 w.SetElementsAsFloat(routeWeights);
                 pieces.Add(run.Keep(Binary(d, w, run, (r, a, b) => Ops.Mul(r, a, b), GraphOp.Mul)));

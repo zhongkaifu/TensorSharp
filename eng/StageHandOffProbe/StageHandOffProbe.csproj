@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>
+    <TensorSharpSkipMlxNative>true</TensorSharpSkipMlxNative>
+    <!-- The deployment target copies an existing library only; it never
+         configures or compiles GGML. Callers can select an isolated build. -->
+    <GgmlNativeBuildDir Condition="'$(GgmlNativeBuildDir)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">$(MSBuildProjectDirectory)/../../TensorSharp.GGML.Native/build-windows</GgmlNativeBuildDir>
+    <GgmlNativeBuildDir Condition="'$(GgmlNativeBuildDir)' == ''">$(MSBuildProjectDirectory)/../../TensorSharp.GGML.Native/build</GgmlNativeBuildDir>
+    <GgmlNativeBinaryName Condition="'$(GgmlNativeBinaryName)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">GgmlOps.dll</GgmlNativeBinaryName>
+    <GgmlNativeBinaryName Condition="'$(GgmlNativeBinaryName)' == '' And $([MSBuild]::IsOSPlatform('Linux'))">libGgmlOps.so</GgmlNativeBinaryName>
+    <GgmlNativeBinaryName Condition="'$(GgmlNativeBinaryName)' == '' And $([MSBuild]::IsOSPlatform('OSX'))">libGgmlOps.dylib</GgmlNativeBinaryName>
+    <StageProbeRequireGgmlNative Condition="'$(StageProbeRequireGgmlNative)' == ''">false</StageProbeRequireGgmlNative>
+  </PropertyGroup>
+  <ItemGroup>
+    
+    <ProjectReference Include="../../TensorSharp.Models/TensorSharp.Models.csproj" />
+  </ItemGroup>
+  <Target Name="CopyGgmlNativeBinary" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_StageProbeGgmlSource></_StageProbeGgmlSource>
+      <!-- Match the hosts' Release output when both layouts are present, but
+           select exactly one source instead of overwriting the destination twice. -->
+      <_StageProbeGgmlSource Condition="'$(GgmlNativeBinaryName)' != '' And Exists('$(GgmlNativeBuildDir)/Release/$(GgmlNativeBinaryName)')">$(GgmlNativeBuildDir)/Release/$(GgmlNativeBinaryName)</_StageProbeGgmlSource>
+      <_StageProbeGgmlSource Condition="'$(_StageProbeGgmlSource)' == '' And '$(GgmlNativeBinaryName)' != '' And Exists('$(GgmlNativeBuildDir)/$(GgmlNativeBinaryName)')">$(GgmlNativeBuildDir)/$(GgmlNativeBinaryName)</_StageProbeGgmlSource>
+      <_StageProbeNativeOutput>$(TargetDir)</_StageProbeNativeOutput>
+      <_StageProbeNativeOutput Condition="'$(_StageProbeNativeOutput)' == ''">$(OutDir)</_StageProbeNativeOutput>
+      <_StageProbeNativeOutput Condition="'$(_StageProbeNativeOutput)' == ''">$(OutputPath)</_StageProbeNativeOutput>
+    </PropertyGroup>
+    <Error Condition="'$(_StageProbeGgmlSource)' == '' And '$(StageProbeRequireGgmlNative)' == 'true'"
+           Text="StageHandOffProbe GGML deployment unavailable: no prebuilt $(GgmlNativeBinaryName) under $(GgmlNativeBuildDir) or its Release directory. Build GGML separately or set -p:GgmlNativeBuildDir to the matching prebuilt directory. No native build was attempted." />
+    <Warning Condition="'$(_StageProbeGgmlSource)' == '' And '$(StageProbeRequireGgmlNative)' != 'true'"
+             Text="StageHandOffProbe GGML deployment unavailable: no prebuilt $(GgmlNativeBinaryName) under $(GgmlNativeBuildDir) or its Release directory. Managed build completion does not establish GGML runtime availability; any existing output library is unchanged. No native build was attempted." />
+    <Error Condition="'$(_StageProbeGgmlSource)' != '' And '$(_StageProbeNativeOutput)' == ''"
+           Text="StageHandOffProbe cannot deploy its prebuilt GGML library without a resolved output directory." />
+    <MakeDir Directories="$(_StageProbeNativeOutput)" Condition="'$(_StageProbeGgmlSource)' != ''" />
+    <Copy SourceFiles="$(_StageProbeGgmlSource)" DestinationFolder="$(_StageProbeNativeOutput)"
+          SkipUnchangedFiles="true" Condition="'$(_StageProbeGgmlSource)' != ''" />
+    <Message Importance="high" Condition="'$(_StageProbeGgmlSource)' != ''"
+             Text="StageHandOffProbe prebuilt GGML runtime: $(_StageProbeGgmlSource) -> $(_StageProbeNativeOutput). Copying a library does not qualify its runtime backend." />
+  </Target>
+</Project>

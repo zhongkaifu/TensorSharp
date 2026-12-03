@@ -925,18 +925,40 @@ namespace TensorSharp.Models
         /// </summary>
         internal sealed class StepCensus
         {
-            /// <summary>Runs of steps' plans (GraphStep.Run), a recorded replay included. Not counted: tensor-parallel ranks run
-            /// together (RunRanked) and the side plans that commit verify windows' states.</summary>
+            /// <summary>Runs of steps' plans (GraphStep.Run), a recorded replay included. Not counted here: tensor-parallel ranks
+            /// run together (<see cref="RankedRuns"/>) and the side plans that copy slots and commit verify windows' states
+            /// (<see cref="SideRuns"/>).</summary>
             public long Runs;
             /// <summary>Per-run input leaves (positions, write rows, masks, embedded rows, ...) and their bytes.</summary>
             public long InputLeaves, InputBytes;
-            /// <summary>Results read back to the host: logits, greedy ids, hidden rows (bytes).</summary>
+            /// <summary>Results read back to the host: logits, greedy ids, hidden rows (bytes). A stage's rows handed to the next
+            /// stage on the devices are not read back (<see cref="DeviceHandOffs"/>).</summary>
             public long OutputBytes;
             /// <summary>Stopwatch ticks inside the executors' runs: input uploads, the device's work and the results' download
             /// (a recorded replay's launch and wait). A streamed step's ops run while it is emitted, outside these.</summary>
             public long RunTicks;
             /// <summary>Of <see cref="Runs"/>, those whose plan reported a <see cref="GraphPlanCensus"/>, and its sums.</summary>
             public long CensusRuns, Nodes, Kernels, LeafUploads, LeafUploadBytes, LeafDownloads, LeafDownloadBytes;
+
+            /// <summary>Runs (and tensor-parallel ranks' plans) whose executor said what they actually ran
+            /// (<see cref="IGraphPathCensus"/>: the tensor executors), and its sums in <see cref="Paths"/>: products on the device
+            /// and on the host with the last fallback's reason, op fallbacks, and the host experts a placement asked for, apart.
+            /// A recorded replay runs what its recording ran (no host work can be recorded) and reports nothing new.</summary>
+            public long PathRuns;
+            public GraphPathCounts Paths;
+            /// <summary>Tensor-parallel ranks' plans run together (RunRanked), and the side plans that copy a slot's states or
+            /// commit a verify window's (copies only, no products). Their paths are in <see cref="Paths"/> where their
+            /// executors report them (the tensor executors' ranks); GGML's are not observed.</summary>
+            public long RankedRuns, SideRuns;
+
+            /// <summary>A layer split's stage boundaries crossed on the devices (the rows, and a family's carry beside them, as
+            /// separate hand-offs): kept on the stage's device and copied to the next one without the host reading them,
+            /// within one device, peer to peer, or staged through a reused page-locked buffer, with the bytes each path moved.
+            /// No host wait: the copy is ordered on the two devices' streams.</summary>
+            public long DeviceHandOffs, SameDeviceHandOffBytes, PeerHandOffBytes, StagedHandOffBytes;
+            /// <summary>Boundaries crossed through the host instead: each one's rows read back (a wait for the stage's device),
+            /// cloned into a managed array and written to the next device; <see cref="HostHandOffBytes"/> counts the rows once.</summary>
+            public long HostHandOffs, HostHandOffBytes;
 
             public StepCensus Clone() => (StepCensus)MemberwiseClone();
         }
@@ -945,15 +967,16 @@ namespace TensorSharp.Models
         internal StepCensus Census { get; } = new();
 
         /// <summary>Count one run of <paramref name="plan"/> with <paramref name="inputs"/> input leaves of
-        /// <paramref name="inputBytes"/> bytes that took <paramref name="ticks"/> Stopwatch ticks.</summary>
-        private void CountRun(IGraphPlan plan, int inputs, long inputBytes, long ticks)
+        /// <paramref name="inputBytes"/> bytes that took <paramref name="ticks"/> Stopwatch ticks; <paramref name="deviceOutputs"/>
+        /// the outputs it kept on the device (not read back), or null.</summary>
+        private void CountRun(IGraphPlan plan, int inputs, long inputBytes, long ticks, int[] deviceOutputs = null)
         {
             StepCensus c = Census;
             c.Runs++;
             c.InputLeaves += inputs;
             c.InputBytes += inputBytes;
             c.RunTicks += ticks;
-            if (plan is not IGraphTensorOutputs { KeepTensors: true }) c.OutputBytes += OutputBytes(plan);
+            if (plan is not IGraphTensorOutputs { KeepTensors: true }) c.OutputBytes += OutputBytes(plan, deviceOutputs);
             if (plan is IGraphPlanCensus { Census: { } p })
             {
                 c.CensusRuns++;
@@ -966,14 +989,26 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>The bytes of <paramref name="plan"/>'s results a run reads back to the host (its output arrays).</summary>
-        private static long OutputBytes(IGraphPlan plan)
+        /// <summary>The bytes of <paramref name="plan"/>'s results a run reads back to the host (its output arrays), but for
+        /// <paramref name="deviceOutputs"/> (kept on the device).</summary>
+        private static long OutputBytes(IGraphPlan plan, int[] deviceOutputs = null)
         {
             long bytes = 0;
             if (plan.Outputs is { } outputs)
-                foreach (float[] o in outputs)
-                    if (o != null) bytes += (long)o.Length * sizeof(float);
+                for (int i = 0; i < outputs.Length; i++)
+                    if (outputs[i] != null && (deviceOutputs == null || Array.IndexOf(deviceOutputs, i) < 0))
+                        bytes += (long)outputs[i].Length * sizeof(float);
             return bytes;
+        }
+
+        /// <summary>Add what <paramref name="executor"/>'s runs ran since it was last asked (<see cref="IGraphPathCensus"/>) to the
+        /// census, as <paramref name="runs"/> runs that reported their paths. Plain counters: nothing allocates.</summary>
+        private void CountPaths(IGraphExecutor executor, int runs = 1)
+        {
+            if (executor is not IGraphPathCensus census) return;
+            GraphPathCounts taken = census.TakePathCounts();
+            Census.PathRuns += runs;
+            Census.Paths.Add(taken);
         }
 
         /// <summary>
@@ -1050,8 +1085,8 @@ namespace TensorSharp.Models
                     for (int o = 0; o < r.CaptureOutputs.Length; o++) r.CaptureOutputs[o] = keep.TakeOutput(o);
                     keep.KeepTensors = false;
                     // The recording run kept its results on the device, so its census run counted none: they are read back
-                    // below, as a replay's are.
-                    Census.OutputBytes += OutputBytes(cached.Plan);
+                    // below, as a replay's are (a stage's rows for the next stage stay on the device).
+                    Census.OutputBytes += OutputBytes(cached.Plan, r.Step.HandOffOutputs);
                 }
                 else
                 {
@@ -1066,10 +1101,15 @@ namespace TensorSharp.Models
                     }
                     r.Capture.MarkWritten(r.CaptureOutputs);
                     RecordedDecodeReplays++;
-                    r.Step.CountRun(cached.Plan, System.Diagnostics.Stopwatch.GetTimestamp() - launched);
+                    r.Step.CountRun(cached.Plan, System.Diagnostics.Stopwatch.GetTimestamp() - launched, r.Step.HandOffOutputs);
                 }
+                // A stage's rows (and carry) for the next stage are handed over from the recording's own outputs, on the devices:
+                // the hand-off is ordered before the next replay rewrites them.
+                int[] handOff = r.Step.HandOffOutputs;
                 for (int o = 0; o < r.CaptureOutputs.Length; o++)
-                    ReadRecordedOutput(r.CaptureOutputs[o], cached.Outputs[o]);
+                    if (handOff == null || Array.IndexOf(handOff, o) < 0) ReadRecordedOutput(r.CaptureOutputs[o], cached.Outputs[o]);
+                if (handOff != null)
+                    KeepHandedRows(r.CaptureOutputs[handOff[0]].CopyRef(), handOff.Length > 1 ? r.CaptureOutputs[handOff[1]].CopyRef() : null);
                 return true;
             }
             finally
@@ -1516,13 +1556,26 @@ namespace TensorSharp.Models
                                 if (outputs.Captures[c] >= 0) captures[c] = (float[])graph.Outputs[outputs.Captures[c]].Clone();
                         if (!last)
                         {
-                            float[] rowsOut = graph.Outputs[outputs.Hidden];
+                            // The rows (and carry) the run kept on this stage's device go to the next stage's on the devices;
+                            // a backend without that reads them back and they pass through managed arrays, as they always did.
+                            (Tensor nextRows, Tensor nextCarry) = HandOffStage(s, rows);
                             if (!ReferenceEquals(input, hidden)) input.Dispose();
                             carry?.Dispose();
                             carry = null;
                             EnterStage(s + 1);
-                            input = CreateFloatTensor((float[])rowsOut.Clone(), rows, StreamWidth);
-                            if (outputs.CarryAt > 0) carry = CreateFloatTensor((float[])graph.Outputs[outputs.CarryAt - 1].Clone(), rows, StageCarryWidth);
+                            if (nextRows != null)
+                            {
+                                input = nextRows;
+                                carry = nextCarry;
+                                continue;
+                            }
+                            input = CreateFloatTensor((float[])graph.Outputs[outputs.Hidden].Clone(), rows, StreamWidth);
+                            CountHostHandOff(input);
+                            if (outputs.CarryAt > 0)
+                            {
+                                carry = CreateFloatTensor((float[])graph.Outputs[outputs.CarryAt - 1].Clone(), rows, StageCarryWidth);
+                                CountHostHandOff(carry);
+                            }
                             continue;
                         }
                         result = new GraphResult
@@ -1544,8 +1597,118 @@ namespace TensorSharp.Models
             {
                 if (!ReferenceEquals(input, hidden)) input.Dispose();
                 carry?.Dispose();
+                ReleaseHandedRows();
                 EnterStage(0);
             }
+        }
+
+        // ---------------------------------------------------------------- stage hand-off on the devices
+
+        /// <summary>Tests: a stage's rows pass to the next stage through the host (read back, managed arrays), as before the
+        /// executors handed them over on the devices.</summary>
+        internal bool StageHandOffOnHostForTests { get; set; }
+
+        /// <summary>The rows (and the family's carry) each stage's last run kept on its device for the next stage, by stage
+        /// (<see cref="GraphStep.HandOffOutputs"/>): taken by whoever hands them over (<see cref="HandOffStage"/>).</summary>
+        private (Tensor Rows, Tensor Carry)[] _handed;
+
+        /// <summary>Whether stage <paramref name="stage"/>'s rows go to the next local stage on the devices: the stage's executor
+        /// hands rows to that stage's device (<see cref="IGraphStageHandoff"/>: direct CUDA's, and the managed executor's
+        /// between simulated host devices). A tensor-parallel stage's ranks keep handing their rows over through the host, and
+        /// a node's last stage hands them to the network.</summary>
+        private bool HandsOffOnDevice(int stage)
+            => !StageHandOffOnHostForTests && !_rankGraphs && _mesh != null && stage + 1 < _mesh.Stages
+               && ExecutorFor(_mesh.Allocator(stage, 0)) is IGraphStageHandoff executor && executor.HandsOffTo(_mesh.Allocator(stage + 1, 0));
+
+        /// <summary>Keep the rows (and carry) the active stage's run left on its device for the next stage (the caller's
+        /// references), in place of any it kept before and nobody took.</summary>
+        private void KeepHandedRows(Tensor rows, Tensor carry)
+        {
+            _handed ??= new (Tensor, Tensor)[Math.Max(1, _mesh?.Stages ?? 1)];
+            int stage = _activeStage;
+            _handed[stage].Rows?.Dispose();
+            _handed[stage].Carry?.Dispose();
+            _handed[stage] = (rows, carry);
+        }
+
+        /// <summary>Release rows kept for a hand-off nobody took (a step that failed half way).</summary>
+        private void ReleaseHandedRows()
+        {
+            if (_handed == null) return;
+            for (int s = 0; s < _handed.Length; s++)
+            {
+                _handed[s].Rows?.Dispose();
+                _handed[s].Carry?.Dispose();
+                _handed[s] = default;
+            }
+        }
+
+        /// <summary>
+        /// Stage <paramref name="stage"/>'s kept rows [<paramref name="rows"/>, <see cref="StreamWidth"/>] and carry on the next
+        /// stage's device (the caller owns them), copied there without the host reading them; (null, null) where the stage's
+        /// run kept none (its rows were read back: the caller passes them through the host).
+        /// </summary>
+        private (Tensor Rows, Tensor Carry) HandOffStage(int stage, int rows)
+        {
+            if (_handed == null || stage >= _handed.Length || _handed[stage].Rows == null) return (null, null);
+            (Tensor kept, Tensor keptCarry) = _handed[stage];
+            _handed[stage] = default;
+            Tensor moved = null, movedCarry = null;
+            try
+            {
+                moved = HandOffRows(stage, kept, rows, StreamWidth);
+                if (keptCarry != null) movedCarry = HandOffRows(stage, keptCarry, rows, StageCarryWidth);
+                return (moved, movedCarry);
+            }
+            catch
+            {
+                moved?.Dispose();
+                throw;
+            }
+            finally
+            {
+                kept.Dispose();
+                keptCarry?.Dispose();
+            }
+        }
+
+        /// <summary>One kept tensor of stage <paramref name="stage"/> on the next stage's device as [rows, width], counted by
+        /// the path it took. A hand-off the executor declines after all (a recording in progress on either device) reads the
+        /// rows back and writes them there, as a host hand-off.</summary>
+        private Tensor HandOffRows(int stage, Tensor kept, int rows, int width)
+        {
+            IAllocator target = _mesh.Allocator(stage + 1, 0);
+            long bytes = (long)rows * width * sizeof(float);
+            if (kept.ElementCount() != (long)rows * width)
+                throw new InvalidOperationException($"{Config.Architecture}: stage {stage} kept {kept.ElementCount()} values for {rows} x {width}.");
+            Tensor moved = ((IGraphStageHandoff)ExecutorFor(_mesh.Allocator(stage, 0))).HandOff(kept, target, out GraphHandOffPath path);
+            if (moved == null)
+            {
+                moved = new Tensor(target, DType.Float32, rows, width);
+                moved.SetElementsAsFloat(kept.GetElementsAsFloat(checked((int)kept.ElementCount())));
+                HostWritten(moved);
+                Census.HostHandOffs++;
+                Census.HostHandOffBytes += bytes;
+                return moved;
+            }
+            Census.DeviceHandOffs++;
+            switch (path)
+            {
+                case GraphHandOffPath.Peer: Census.PeerHandOffBytes += bytes; break;
+                case GraphHandOffPath.HostStaged: Census.StagedHandOffBytes += bytes; break;
+                default: Census.SameDeviceHandOffBytes += bytes; break;
+            }
+            if (moved.DimensionCount == 2 && moved.Sizes[0] == rows && moved.Sizes[1] == width) return moved;
+            Tensor shaped = moved.View(rows, width);
+            moved.Dispose();
+            return shaped;
+        }
+
+        /// <summary>Count a stage boundary crossed through the host: <paramref name="moved"/> was read back and written up.</summary>
+        private void CountHostHandOff(Tensor moved)
+        {
+            Census.HostHandOffs++;
+            Census.HostHandOffBytes += moved.ElementCount() * sizeof(float);
         }
 
         /// <summary>Floats per row a family carries from one whole-layer stage to the next beside the stream (0: none): what
@@ -1900,6 +2063,9 @@ namespace TensorSharp.Models
             {
                 outputs.Hidden = step.Output(h, (long)width * rows);
                 if (StageCarryWidth > 0) outputs.CarryAt = step.Output(EmitStageCarry(step), (long)StageCarryWidth * rows) + 1;
+                // The next local stage reads them on its device: they stay on this one's (a run reads them back otherwise).
+                if (HandsOffOnDevice(_activeStage))
+                    step.HandOffOutputs = outputs.CarryAt > 0 ? new[] { outputs.Hidden, outputs.CarryAt - 1 } : new[] { outputs.Hidden };
                 return outputs;
             }
             // A target past the stack taps the stream leaving it.
@@ -2376,9 +2542,11 @@ namespace TensorSharp.Models
             private readonly IGraphExecutor[] _ranks;
             private readonly IAllocator[] _allocators;
             private readonly int _firstDevice;
+            private readonly StandardDecoderModel _model;
 
             public RankRunner(StandardDecoderModel model, int stage)
             {
+                _model = model;
                 int ranks = model._mesh.TensorParallel;
                 _firstDevice = model._mesh.GlobalDevice(stage, 0);
                 _ranks = new IGraphExecutor[ranks];
@@ -2399,8 +2567,16 @@ namespace TensorSharp.Models
             public IGraphPlan Compile(GraphProgram program, int rank)
                 => _compiled != null ? _compiled.CompileForRank(program, _firstDevice + rank) : _ranks[rank].Compile(program);
 
+            /// <summary>The ranks' plans run together, counted in the census as ranked runs, with what each rank's executor ran
+            /// where it says (the tensor executors; GGML's compiled runs are not observed).</summary>
             public bool Run(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error)
-                => _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, out error) : TensorGraphExecutor.RunRanked(plans, inputs, out error);
+            {
+                bool ran = _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, out error) : TensorGraphExecutor.RunRanked(plans, inputs, out error);
+                _model.Census.RankedRuns += plans.Length;
+                if (_compiled == null)
+                    foreach (IGraphExecutor rank in _ranks) _model.CountPaths(rank);
+                return ran;
+            }
 
             /// <summary>Every rank's executor can record a decode step (the tensor executors of direct CUDA).</summary>
             private IDecodeCaptureExecutor[] Recorders()
@@ -5006,21 +5182,42 @@ namespace TensorSharp.Models
             }
 
             /// <summary>Run <paramref name="plan"/> on this step's inputs, counted in the <see cref="StepCensus"/>.</summary>
+            /// <remarks>A stage's step that hands its rows to the next stage on the devices (<see cref="HandOffOutputs"/>) keeps
+            /// them there: the run reads only its other outputs back, and the kept rows go to the model's hand-off for the stage
+            /// (<see cref="KeepHandedRows"/>). What the run ran is counted in the census (paths too, where the executor says).</remarks>
             public override bool Run(IGraphPlan plan)
             {
                 long started = System.Diagnostics.Stopwatch.GetTimestamp();
-                bool ran = base.Run(plan);
-                CountRun(plan, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                IGraphTensorOutputs device = HandOffOutputs != null && plan is IGraphTensorOutputs { KeepTensors: false } keep ? keep : null;
+                bool ran;
+                if (device == null) ran = base.Run(plan);
+                else
+                {
+                    device.DeviceOutputs = HandOffOutputs;
+                    try { ran = base.Run(plan); }
+                    finally { device.DeviceOutputs = null; }
+                    if (ran)
+                        _m.KeepHandedRows(device.TakeOutput(HandOffOutputs[0]), HandOffOutputs.Length > 1 ? device.TakeOutput(HandOffOutputs[1]) : null);
+                }
+                CountRun(plan, System.Diagnostics.Stopwatch.GetTimestamp() - started, device != null ? HandOffOutputs : null);
+                _m.CountPaths(Rank >= 0 ? _m.ExecutorFor(_m._mesh.Allocator(_m._activeStage, Rank)) : _m.GraphExecutor);
                 return ran;
             }
 
-            /// <summary>Count a run of <paramref name="plan"/> with this step's inputs (<see cref="StepCensus"/>).</summary>
-            internal void CountRun(IGraphPlan plan, long ticks)
+            /// <summary>Count a run of <paramref name="plan"/> with this step's inputs (<see cref="StepCensus"/>);
+            /// <paramref name="deviceOutputs"/> the outputs it kept on the device.</summary>
+            internal void CountRun(IGraphPlan plan, long ticks, int[] deviceOutputs = null)
             {
                 long bytes = 0;
                 foreach (long b in _inputBytes) bytes += b;
-                _m.CountRun(plan, _inputs.Count, bytes, ticks);
+                _m.CountRun(plan, _inputs.Count, bytes, ticks, deviceOutputs);
             }
+
+            /// <summary>A whole-layer stage's outputs that go to the next stage on the devices (<see cref="IGraphStageHandoff"/>):
+            /// its rows, then the family's carry where it has one; null where the step hands nothing over that way (the last
+            /// stage, a backend whose rows pass through the host). Set by the emission (<see cref="EmitStep(GraphStep, Tensor,
+            /// GraphRequest, int, int, bool, Tensor)"/>).</summary>
+            internal int[] HandOffOutputs { get; set; }
 
             private object[] _unstable;
 
