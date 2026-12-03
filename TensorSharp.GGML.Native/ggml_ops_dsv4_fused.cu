@@ -44,6 +44,7 @@
 #include "ggml-cuda/common.cuh"   // ggml_backend_cuda_context (stream access)
 
 #include <atomic>
+#include <climits>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -690,6 +691,93 @@ static __global__ void tsg_rows_product_finish(float * out, int64_t count, int64
     out[i] = total;
 }
 
+// TSG_GRAPH_TOP_K: one block a row. The i0-th largest value's key by a radix select (four 8-bit passes over the row, the keys
+// ordered as the floats: sign-flipped bits), then every larger key and the first equal ones in column order, then a bitonic
+// sort of those picks by key (descending) and column (ascending). The picks' order is fixed by the row alone.
+static __device__ __forceinline__ uint32_t tsg_top_k_key(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+static __global__ __launch_bounds__(1024) void tsg_graph_top_k(const float * x, int32_t * dst, int64_t ncols, int k) {
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int warp_eq[32];
+    __shared__ uint32_t s_prefix, s_remaining;
+    __shared__ unsigned int s_count;
+    __shared__ uint32_t keys[TSG_TOP_K_MAX];
+    __shared__ int32_t ids[TSG_TOP_K_MAX];
+    const float * row = x + int64_t(blockIdx.x) * ncols;
+    const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5, warps = nt >> 5;
+    uint32_t prefix = 0, mask = 0, remaining = uint32_t(k);
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += nt) hist[i] = 0;
+        __syncthreads();
+        for (int64_t c = tid; c < ncols; c += nt) {
+            const uint32_t key = tsg_top_k_key(row[c]);
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t above = 0;
+            int b = 255;
+            for (; b > 0; --b) {
+                if (above + hist[b] >= remaining) break;
+                above += hist[b];
+            }
+            s_prefix = prefix | (uint32_t(b) << shift);
+            s_remaining = remaining - above;
+        }
+        __syncthreads();
+        prefix = s_prefix;
+        remaining = s_remaining;
+        mask |= 0xFFu << shift;
+    }
+    // prefix is the i0-th largest key; take every larger key and the first `remaining` keys equal to it.
+    if (tid == 0) s_count = 0;
+    __syncthreads();
+    unsigned int equal_before = 0;
+    for (int64_t c0 = 0; c0 < ncols; c0 += nt) {
+        const int64_t c = c0 + tid;
+        const uint32_t key = c < ncols ? tsg_top_k_key(row[c]) : 0u;
+        const bool above = c < ncols && key > prefix, equal = c < ncols && key == prefix;
+        const unsigned int ballot = __ballot_sync(0xffffffffu, equal);
+        if (lane == 0) warp_eq[warp] = __popc(ballot);
+        __syncthreads();
+        unsigned int rank = equal_before + __popc(ballot & ((1u << lane) - 1u)), chunk = 0;
+        for (int w = 0; w < warps; ++w) {
+            if (w < warp) rank += warp_eq[w];
+            chunk += warp_eq[w];
+        }
+        if (above || (equal && rank < remaining)) {
+            const unsigned int at = atomicAdd(&s_count, 1u);
+            keys[at] = key;
+            ids[at] = int32_t(c);
+        }
+        equal_before += chunk;
+        __syncthreads();
+    }
+    int n = 1;
+    while (n < k) n <<= 1;
+    for (int i = k + tid; i < n; i += nt) { keys[i] = 0u; ids[i] = INT_MAX; }
+    __syncthreads();
+    // Bitonic: ascending in "comes first" (the larger key, then the lower column).
+    for (int size = 2; size <= n; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < n; i += nt) {
+                const int j = i ^ stride;
+                if (j <= i) continue;
+                const bool first_j = keys[j] > keys[i] || (keys[j] == keys[i] && ids[j] < ids[i]);
+                const bool up = (i & size) == 0;
+                if (up ? first_j : !first_j) {
+                    const uint32_t tk = keys[i]; keys[i] = keys[j]; keys[j] = tk;
+                    const int32_t ti = ids[i]; ids[i] = ids[j]; ids[j] = ti;
+                }
+            }
+            __syncthreads();
+        }
+    for (int i = tid; i < k; i += nt) dst[int64_t(blockIdx.x) * k + i] = ids[i];
+}
+
 // ROWS 0: the narrow kernel (COLS columns at most, one tile); else the tiled one.
 template <int ROWS, int COLS>
 static void tsg_rows_product_launch(const char * w, size_t w_row, int type, const float * x, float * out, int64_t k, int64_t n,
@@ -730,6 +818,16 @@ static void tsg_dsv4_fused_launch(const tsg_dsv4_fused_desc * d, ggml_tensor * d
             else if (c <= 4)  tsg_rows_product_launch<0, 4>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
             else if (c <= 16) tsg_rows_product_launch<2, 16>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
             else              tsg_rows_product_launch<2, 32>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
+        } break;
+        case TSG_GRAPH_TOP_K:
+        {
+            const ggml_tensor * src = dst->src[0];
+            const int64_t ncols = src->ne[0], rows = ggml_nrows(src);
+            const int k = d->i0;
+            GGML_ASSERT(k >= 1 && k <= TSG_TOP_K_MAX && k <= ncols && src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32);
+            GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst) && dst->ne[0] == k && ggml_nrows(dst) == rows);
+            if (rows > 0)
+                tsg_graph_top_k<<<(unsigned) rows, 1024, 0, stream>>>((const float *) src->data, (int32_t *) dst->data, ncols, k);
         } break;
         case TSG_GRAPH_POOL_MAX_1D:
         {

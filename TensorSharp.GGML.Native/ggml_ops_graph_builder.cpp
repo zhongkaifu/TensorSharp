@@ -997,7 +997,7 @@ namespace
     // ggml_metal TensorSharp's Metal kernels (tsg_metal_graph_ops.h) and ggml_vulkan the same CPU code on the host
     // (run_owned_offload). Refused where none of those is available.
     ggml_tensor* owned_node(TsgGraph* g, int kind, std::int64_t ne0, std::int64_t ne1, std::int64_t ne2, std::int64_t ne3,
-                            std::initializer_list<ggml_tensor*> args, int i0, const char* what)
+                            std::initializer_list<ggml_tensor*> args, int i0, const char* what, ggml_type type = GGML_TYPE_F32)
     {
         switch (g_backend_type)
         {
@@ -1034,7 +1034,7 @@ namespace
         int n = 0;
         for (ggml_tensor* t : args)
             if (t != nullptr) a[n++] = t;   // optional operands come last
-        ggml_tensor* out = ggml_custom_4d(g->ctx, GGML_TYPE_F32, ne0, ne1, ne2, ne3, a, n, tsg_dsv4_fused_cpu, GGML_N_TASKS_MAX, &d);
+        ggml_tensor* out = ggml_custom_4d(g->ctx, type, ne0, ne1, ne2, ne3, a, n, tsg_dsv4_fused_cpu, GGML_N_TASKS_MAX, &d);
         g->owned_nodes++;
         return out;
     }
@@ -1566,6 +1566,14 @@ namespace
             if (k == 1 && x->ne[0] > kTopOneArgmaxColumns && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)
                 && x->ne[2] == 1 && x->ne[3] == 1)
                 return ggml_reshape_2d(ctx, ggml_argmax(ctx, x), 1, x->ne[1]);
+#if defined(TSG_GGML_USE_CUDA)
+            // Wide rows, more than one: ggml-cuda's argsort takes CUB's segmented sort there, which reads a count back to the
+            // host and so waits for the device in the middle of the graph (a pipelined prompt's stages then run one after
+            // another). TensorSharp's top-k (TSG_GRAPH_TOP_K) keeps it on the device, in the stable descending order.
+            if (g_backend_type == BACKEND_TYPE_CUDA && inkling_backend() != nullptr && x->type == GGML_TYPE_F32
+                && ggml_is_contiguous(x) && x->ne[0] > 1024 && ggml_nrows(x) > 1 && k <= TSG_TOP_K_MAX && k <= x->ne[0])
+                return owned_node(g, TSG_GRAPH_TOP_K, k, x->ne[1], x->ne[2], x->ne[3], { x }, k, "a wide top-k", GGML_TYPE_I32);
+#endif
             return ggml_argsort_top_k(ctx, x, k);
         }
         case OP_SUM_ROWS: need(1); return ggml_sum_rows(ctx, src(0));

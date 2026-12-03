@@ -99,7 +99,15 @@ enum tsg_dsv4_fused_kind : int32_t
     // beside it (a request's on its companions in a step), and a tile of columns reads each weight once
     // (tsg_rows_product_order_f32 is the CPU reference of the same order).
     TSG_GRAPH_ROWS_PRODUCT      = 32,
+    // GraphOp.TopK on ggml_cuda over wide rows (more than 1,024 columns, more than one row: where ggml's argsort takes CUB's
+    // segmented sort, which reads a count back to the host and so waits for the device mid-graph): F32 contiguous src[0]
+    // [ncols, rows] -> I32 [i0, rows], each row's i0 largest values' columns in descending order, equal values by column
+    // (the lower first: a stable descending sort's head). A radix select of the i0-th value, then a sort of the picks; no
+    // host round trip. i0 <= TSG_TOP_K_MAX.
+    TSG_GRAPH_TOP_K             = 33,
 };
+
+#define TSG_TOP_K_MAX 2048
 
 // TSG_GRAPH_ROWS_PRODUCT's part size (its i0) and the parts of K values.
 #define TSG_ROWS_PRODUCT_PART 2048

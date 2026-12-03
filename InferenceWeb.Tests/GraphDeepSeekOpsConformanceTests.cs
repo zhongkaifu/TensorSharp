@@ -810,6 +810,7 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
                 yield return new object[] { ex, 384, 6, 4, ties };     // a V4.1 router
                 yield return new object[] { ex, 4100, 2048, 2, ties }; // the indexer's 2,048 picks
                 yield return new object[] { ex, 2049, 512, 3, ties };  // candidate blocks
+                yield return new object[] { ex, 5000, 512, 9, ties };  // a prompt chunk's selection rows (wide, several)
             }
     }
 
@@ -828,7 +829,9 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [Theory]
     [MemberData(nameof(TopKCases))]
     public void TopK_IsTheStableOrdersHead(string executor, int cols, int k, int rows, bool ties)
-        => CheckTopK(ByName(executor), executor == "ggml" ? GgmlName : executor, cols, k, rows, ties, exactTies: executor != "ggml");
+        => CheckTopK(ByName(executor), executor == "ggml" ? GgmlName : executor, cols, k, rows, ties,
+            // ggml_cuda's wide rows, more than one, take TensorSharp's top-k (TSG_GRAPH_TOP_K): the stable order, id for id.
+            exactTies: executor != "ggml" || (TestGates.PinnedGgmlBackendType == GgmlBackendType.Cuda && cols > 1024 && rows > 1));
 
     [MlxTheory]
     [InlineData(384, 6, 4, true)]
