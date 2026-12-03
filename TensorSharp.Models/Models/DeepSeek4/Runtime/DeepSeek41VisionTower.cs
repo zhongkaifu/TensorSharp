@@ -514,7 +514,8 @@ namespace TensorSharp.Models
         }
 
         /// <summary>The legacy encoder's tables bit for bit: the inverse frequency 1 / theta^(2 (i mod d/4) / (d/2)) in F32
-        /// (rounded before the position multiplies it), the angle row * f for the first d/4 entries and column * f for the rest.</summary>
+        /// (rounded before the position multiplies it), the angle row * f for the first d/4 entries and column * f for the rest,
+        /// cosine and sine from one platform sincosf (the legacy's compiled loop).</summary>
         private Geometry MakeGeometry(int rows, int columns)
         {
             int n = rows * columns, half = HeadDim / 2, ratio = DownsampleRatio;
@@ -532,8 +533,9 @@ namespace TensorSharp.Models
                     {
                         float angle = (i < half / 2 ? y : x) * inverse[i];
                         long at = (long)(y * columns + x) * half + i;
-                        cos[at] = MathF.Cos(angle);
-                        sin[at] = MathF.Sin(angle);
+                        // One sincosf, as the legacy's compiled loop calls (clang pairs its cos and sin of one angle; on macOS
+                        // __sincosf_stret parts from cosf/sinf in ~1% of entries, which moved the 1017's rows from block 9 on).
+                        (sin[at], cos[at]) = MathF.SinCos(angle);
                     }
             int mh = (rows + ratio - 1) / ratio, mw = (columns + ratio - 1) / ratio;
             var gather = new int[(long)mh * mw * ratio * ratio];
