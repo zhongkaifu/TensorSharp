@@ -575,10 +575,38 @@ static __global__ void tsg_dsv41_candidate_mask_f16(const float * pooled, const 
     }
 }
 
+// GraphOp.PoolMax1d (TSG_GRAPH_POOL_MAX_1D): one thread a (row, block); pins may be null.
+static __global__ void tsg_graph_pool_max_f32(const float * x, const int32_t * pins, float * output, int64_t count,
+        int64_t width, int64_t blocks, int block_size)
+{
+    const int64_t index = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const int64_t row = index / blocks, block = index % blocks;
+    float best = -INFINITY;
+    const int64_t end = min(width, (block + 1) * (int64_t) block_size);
+    for (int64_t key = block * block_size; key < end; ++key)
+        best = fmaxf(best, x[row * width + key]);
+    output[index] = pins != nullptr && pins[row] >= 0 && block == pins[row] / block_size ? INFINITY : best;
+}
+
 static void tsg_dsv4_fused_launch(const tsg_dsv4_fused_desc * d, ggml_tensor * dst, cudaStream_t stream)
 {
     switch (d->kind)
     {
+        case TSG_GRAPH_POOL_MAX_1D:
+        {
+            const ggml_tensor * src = dst->src[0], * pins = dst->src[1];
+            const int64_t rows = ggml_nrows(src), count = ggml_nelements(dst);
+            GGML_ASSERT(d->i0 > 0 && dst->ne[0] == (src->ne[0] + d->i0 - 1) / d->i0 && ggml_nrows(dst) == rows);
+            GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst));
+            GGML_ASSERT(pins == nullptr || (pins->type == GGML_TYPE_I32 && ggml_is_contiguous(pins) && ggml_nelements(pins) >= rows));
+            if (count > 0)
+                tsg_graph_pool_max_f32<<<(unsigned) ((count + 255) / 256), 256, 0, stream>>>(
+                    (const float *) src->data, pins != nullptr ? (const int32_t *) pins->data : nullptr, (float *) dst->data,
+                    count, src->ne[0], dst->ne[0], d->i0);
+        } break;
+        case TSG_GRAPH_QUANT_ROUND:
         case TSG_DSV41_FUSED_QUANT:
         {
             const ggml_tensor * src = dst->src[0];
