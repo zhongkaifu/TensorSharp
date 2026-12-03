@@ -1263,6 +1263,15 @@ namespace TensorSharp.Models
             NoteEngineThread();
             ForgetDeferredGraphs();
             if (SlotInvariantChecksForTests) CheckSlotShareInvariants();
+            // A chunk of a request's prompt is a call of the family's row replay (StandardDecoderModel.RowReplay.cs).
+            Slot[] calls = BeginSlotReplayCalls(requestIds, chunks, starts);
+            try { return TryForwardSlotsInCalls(requestIds, chunks, starts, outLogits, features, rowIO); }
+            finally { EndSlotReplayCalls(calls); }
+        }
+
+        private bool TryForwardSlotsInCalls(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
+            float[][] features, SlotRowIO rowIO)
+        {
             if (TryForwardSlotPromptPipelined(requestIds, chunks, starts, outLogits, features, rowIO)) return true;
             // A lone prompt step the model chose for its pipeline (PreferredSoloPrefillTokens) that did not pipeline runs in the
             // steps it would have had: its activations were sized for one chunk at a time.

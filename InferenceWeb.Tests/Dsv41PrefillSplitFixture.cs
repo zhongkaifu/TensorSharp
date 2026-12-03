@@ -73,15 +73,6 @@ internal static class Dsv41PrefillSplitFixture
     /// <summary>The fixture in this process's temp directory, written on first use.</summary>
     public static string Path => Written.Value;
 
-    /// <summary>Writes the checkpoint into <paramref name="dir"/>; returns its path. <paramref name="outputGain"/> scales every
-    /// block's output projections (attn_output_b, ffn_down_exps, ffn_down_shexp): below 1 the residual stack contracts, so
-    /// rounding differences between engines stay near their own size instead of compounding (the frozen goldens use 0.25,
-    /// with a file name of their own); 1 writes the bytes this fixture always wrote.
-    /// <paramref name="quantized"/> false writes the Q8_0 projections as F32 (the same values before quantization), so engines
-    /// that agree in arithmetic agree to float rounding.</summary>
-    public static string Write(string dir, float outputGain = 1f, bool quantized = true)
-        => Write(dir, outputGain, quantized, vision: false);
-
     /// <summary>The released checkpoints' vocabulary (129,280 ids): the vision variant's, which holds the image token.</summary>
     public const int VisionVocab = 129280;
 
@@ -91,20 +82,33 @@ internal static class Dsv41PrefillSplitFixture
     /// <summary>The vision variant's <c>general.basename</c> / <c>general.version</c>, which a llama.cpp mmproj is paired by.</summary>
     public const string VisionBasename = "Synthetic-DeepSeek-V4.1-Vision", VisionVersion = "fixture-1";
 
-    /// <summary>
-    /// As <see cref="Write(string, float, bool)"/>; <paramref name="vision"/> writes the variant a vision companion attaches to
-    /// (<see cref="Dsv41VisionFixture"/>): the released 129,280-id vocabulary with the image placeholder at
-    /// <see cref="ImageToken"/> (ids past the text fixture's 256 have zero embedding and output rows, so their logits are
-    /// exactly 0 and the text ids' logits are the whole answer), the visual router biases (<c>blk.N.exp_probs_b_vl.bias</c>,
-    /// llama.cpp's layout for its mmproj) and the basename / version an mmproj pairs with. Everything else is the text
-    /// fixture's values.
-    /// </summary>
-    public static string Write(string dir, float outputGain, bool quantized, bool vision)
+    /// <summary>Writes the checkpoint into <paramref name="dir"/>; returns its path. <paramref name="outputGain"/> scales every
+    /// block's output projections (attn_output_b, ffn_down_exps, ffn_down_shexp): below 1 the residual stack contracts, so
+    /// rounding differences between engines stay near their own size instead of compounding (the frozen goldens use 0.25,
+    /// with a file name of their own); 1 writes the bytes this fixture always wrote.
+    /// <paramref name="quantized"/> false writes the Q8_0 projections as F32 (the same values before quantization), so engines
+    /// that agree in arithmetic agree to float rounding.
+    /// <para><paramref name="vision"/> writes the variant a vision companion attaches to (<see cref="Dsv41VisionFixture"/>):
+    /// the released 129,280-id vocabulary with the image placeholder at <see cref="ImageToken"/> (ids past the text fixture's
+    /// 256 have zero embedding and output rows, so their logits are exactly 0 and the text ids' logits are the whole answer),
+    /// the visual router biases (<c>blk.N.exp_probs_b_vl.bias</c>, llama.cpp's layout for its mmproj) and the basename /
+    /// version an mmproj pairs with. Everything else is the text fixture's values.</para>
+    /// <para><paramref name="bf16Sparse"/> stores the compressors (<c>attn_compressor_kv</c> / <c>_gate</c>) and the indexer's
+    /// projections (<c>indexer.attn_k</c>, <c>attn_q_b</c>, <c>proj</c>) as BF16, as the released 1017 checkpoints do: the GGML
+    /// GPU backends' products of BF16 weights round their activations on tiles once a step has several rows.</para></summary>
+    public static string Write(string dir, float outputGain = 1f, bool quantized = true, bool vision = false, bool bf16Sparse = false)
     {
         Directory.CreateDirectory(dir);
         string name = outputGain == 1f ? "deepseek41-prefill-split" : $"deepseek41-prefill-split-gain{outputGain:0.###}";
-        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (vision ? "-vision" : "") + ".gguf");
-        SyntheticGguf.Write(path, Metadata(vision), Tensors(outputGain, quantized, vision));
+        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (vision ? "-vision" : "") + (bf16Sparse ? "-bf16sparse" : "") + ".gguf");
+        List<Tensor> tensors = Tensors(outputGain, quantized, vision);
+        if (bf16Sparse)
+            foreach (Tensor t in tensors)
+                if (t.Name.EndsWith(".attn_compressor_kv.weight", StringComparison.Ordinal) || t.Name.EndsWith(".attn_compressor_gate.weight", StringComparison.Ordinal)
+                    || t.Name.EndsWith(".indexer.attn_k.weight", StringComparison.Ordinal) || t.Name.EndsWith(".indexer.attn_q_b.weight", StringComparison.Ordinal)
+                    || t.Name.EndsWith(".indexer.proj.weight", StringComparison.Ordinal))
+                    t.Type = GgmlType.BF16;
+        SyntheticGguf.Write(path, Metadata(vision), tensors);
         return path;
     }
 

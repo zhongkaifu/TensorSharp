@@ -225,6 +225,15 @@ namespace TensorSharp.Models
         protected override bool ShouldLoadWeight(GgufTensorInfo info)
             => !info.Name.EndsWith(".ffn_gate_tid2eid.weight", StringComparison.Ordinal) && base.ShouldLoadWeight(info);
 
+        /// <summary>V4's float projections (the hyper-connection mixes and the router, F32) exact on ggml_cuda: there a product of
+        /// 1-3 rows runs as F32 mat-vecs and one of 4 or more on TF32 tiles, so a request's arithmetic followed the number of
+        /// requests sharing its step (the synthetic V4 batched 4 or 8 a step moved 2e-2 from the request alone, 2 a step none),
+        /// and V4's outputs are step functions of these products (cache rounding, the indexer's and the router's top-k). Metal
+        /// and Vulkan keep the products the legacy ran (V4's legacy kept F32 projections exact only for V4.1, so its frozen
+        /// Metal outputs are those of the matrix kernels; whether to make them exact there too is a gate decision). V4.1 takes
+        /// every float projection exact on every GGML GPU backend (<see cref="DeepSeek41RuntimeModel"/>).</summary>
+        protected override bool ExactFloatRowProducts(string weight) => _backend == BackendType.GgmlCuda;
+
         /// <summary>
         /// F32 where the arithmetic is F32 (the legacy engines'): the hyper-connection mixers, the router, the compressors'
         /// position embeddings, every vector. The grouped output LoRA (<c>attn_output_a</c>, stored [group, rank, groups]) keeps

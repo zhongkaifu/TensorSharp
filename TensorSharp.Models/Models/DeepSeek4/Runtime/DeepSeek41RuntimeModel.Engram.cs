@@ -257,6 +257,26 @@ namespace TensorSharp.Models
             {
                 if (_history != null) Array.Copy(other._history, _history, _history.Length);
             }
+
+            /// <summary>A checkpoint file carries the token history (format 8): restored without it, the next positions' n-grams
+            /// hashed zeros.</summary>
+            protected internal override bool HasHostCheckpointBytes => _history != null;
+
+            protected internal override byte[] HostCheckpointBytes()
+            {
+                if (_history == null) return Array.Empty<byte>();
+                var bytes = new byte[_history.Length * sizeof(int)];
+                Buffer.BlockCopy(_history, 0, bytes, 0, bytes.Length);
+                return bytes;
+            }
+
+            protected internal override bool RestoreHostCheckpointBytes(ReadOnlySpan<byte> bytes)
+            {
+                if (_history == null) return bytes.Length == 0;
+                if (bytes.Length != _history.Length * sizeof(int)) return false;
+                System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(bytes).CopyTo(_history);
+                return true;
+            }
         }
     }
 }

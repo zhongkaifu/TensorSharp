@@ -56,8 +56,10 @@ namespace TensorSharp.Models
             DescribeMultiGpuPlacement = DescribePlacement,
             ApplyNativeTunables = c => ValidateLoad(c.GgufPath, c.Backend, c.DraftModelPath, c.TpGroup, c.TpDegree, c.Probe),
             ProjectorFileHints = new[] { "deepseek41.vision.gguf" },
-            Factory = c => new DeepSeek41Model(c.GgufPath, c.Backend,
-                c.TpDegree, c.TpGroup, c.DraftModelPath, c.LayerSplitDegree),
+            // DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily: the eng tool's seam for both families (stage S4).
+            Factory = c => DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily
+                ? DeepSeek4Architecture.CreateRuntimeModelForServing(CreateRuntimeModel, c)
+                : new DeepSeek41Model(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.DraftModelPath, c.LayerSplitDegree),
         };
 
         /// <param name="header">The checkpoint's already-open header, when the caller has one

@@ -37,19 +37,48 @@ namespace TensorSharp.Models
 
         private protected RotarySpec RotaryOf(int layer) => Ratio(layer) != 0 ? _ropeCompressed : _ropeRaw;
 
-        /// <summary>The rows a compressor window spans (coff · ratio): the state ring's rows.</summary>
+        /// <summary>The rows a compressor window spans (coff · ratio).</summary>
         private static int WindowRows(int ratio) => ratio == CsaRatio ? 2 * ratio : ratio;
+
+        /// <summary>
+        /// The rows of a compressor's state ring (position q in row q mod rows): its window, and the positions a rewind may
+        /// reach back beside it, the raw ring's slack (its cells less the attention window: the rows a step writes; the whole
+        /// context where the raw cache is linear). A rewind then reaches as far on the compressed layers as on the raw ring
+        /// (<see cref="LayerStatesKeepTruncation"/>): a verify window's rejected rows, a re-rendered turn's tail. The window
+        /// alone kept a CSA layer's rewinds within 4 positions.
+        /// </summary>
+        private protected int StateRingRows(int ratio)
+        {
+            int ring = RingCells(0);
+            int slack = ring > 0 ? ring - _window : Math.Max(1, MaxContextLength);
+            return WindowRows(ratio) + slack;
+        }
 
         // ---------------------------------------------------------------- caches and state
 
         /// <summary>A CSA layer keeps its compressed keys and its indexer's (both one row per 4 cells), an HCA layer its compressed
-        /// keys (one row per 128).</summary>
+        /// keys (one row per 128), in multiples of <see cref="CompressedRowAlignment"/> rows.</summary>
         protected override ExtraCache[] ExtraCaches(int layer) => Ratio(layer) switch
         {
-            CsaRatio => new[] { new ExtraCache(_headDim, CsaRatio), new ExtraCache(_indexerDim, CsaRatio) },
-            HcaRatio => new[] { new ExtraCache(_headDim, HcaRatio) },
+            CsaRatio => new[] { new ExtraCache(_headDim, CsaRatio, CompressedRowAlignment), new ExtraCache(_indexerDim, CsaRatio, CompressedRowAlignment) },
+            HcaRatio => new[] { new ExtraCache(_headDim, HcaRatio, CompressedRowAlignment) },
             _ => Array.Empty<ExtraCache>(),
         };
+
+        /// <summary>The attention reads the compressed rows in views of this many (padded past the visible ones, masked): the
+        /// caches hold whole multiples of it, so a short slot's view is a long one's (an HCA cache of a 512-cell slot held 4 rows,
+        /// and read 4 where a presized one read 16: other kernels' rounding).</summary>
+        private protected const int CompressedRowAlignment = 16;
+
+        /// <summary>The attention reads the raw cache's first cells in multiples of this many (all of a ring past its first lap):
+        /// the keys a row attends then depend on its position, not on its slot's capacity (a 512-cell slot's linear cache and a
+        /// presized 768-cell ring had attended 512 and 768 cells under the same mask, rounding apart on the managed executor and
+        /// MLX).</summary>
+        private protected const int RawCellAlignment = 256;
+
+        /// <summary>The raw cells a step ending at <paramref name="end"/> attends in a cache of <paramref name="cells"/>.</summary>
+        private protected static int AttendedRawCells(int cells, int end)
+            => (int)Math.Min(cells, ((long)end + RawCellAlignment - 1) / RawCellAlignment * RawCellAlignment);
 
         protected override bool AttentionLayerHasState(int layer) => Ratio(layer) != 0;
 
@@ -58,28 +87,32 @@ namespace TensorSharp.Models
 
         protected override RecurrentState CreateRecurrentState(RankScope scope, int layer)
         {
-            int ratio = Ratio(layer), rows = WindowRows(ratio), cw = (ratio == CsaRatio ? 2 : 1) * _headDim;
-            return new CompressorState(scope.Allocator, ExecutorFor(scope.Allocator), rows, cw,
+            int ratio = Ratio(layer), cw = (ratio == CsaRatio ? 2 : 1) * _headDim;
+            return new CompressorState(scope.Allocator, ExecutorFor(scope.Allocator), StateRingRows(ratio), cw,
                 ratio == CsaRatio ? 2 * _indexerDim : 0);
         }
 
         /// <summary>
         /// A rewind to <paramref name="target"/> keeps every compressor's window: the rows before it that the next block
-        /// boundary at or after it reads (its window, from the boundary back) must be the last positions written, which
-        /// the state rings hold for the last window's rows before <paramref name="cached"/>. (A boundary further on reads only
-        /// rows the steps after the rewind write.) V4 gains rewinds here (legacy aligned none).
+        /// boundary at or after it reads (its window, from the boundary back) must still hold those positions, which the state
+        /// rings do for the last <see cref="StateRingRows"/> positions before <paramref name="cached"/>. (A boundary further on
+        /// reads only rows the steps after the rewind write.) Any target, not a multiple of the ratios: the compressed rows of
+        /// blocks the rewind reopens are masked until a step completes them again. V4 gains rewinds here (legacy aligned none).
         /// </summary>
         protected override bool LayerStatesKeepTruncation(int cached, int target)
         {
             foreach (int ratio in _ratios.Take(Config.NumLayers).Where(r => r != 0).Distinct())
             {
-                int window = WindowRows(ratio);
                 int boundary = (target + ratio) / ratio * ratio - 1;   // the first p >= target with (p + 1) % ratio == 0
-                int low = Math.Max(0, boundary - window + 1);
-                if (low <= target - 1 && low < cached - window) return false;
+                int low = Math.Max(0, boundary - WindowRows(ratio) + 1);
+                if (low <= target - 1 && low < cached - StateRingRows(ratio)) return false;
             }
             return true;
         }
+
+        /// <summary>The compressor rings are addressed by position: the prefix cache truncates a cached conversation where
+        /// <see cref="LayerStatesKeepTruncation"/>, the raw rings (and V4.1's row replay) allow.</summary>
+        protected override bool StatesRewindByPosition => true;
 
         /// <summary>Each sequence's CSA attention, dense (all visible compressed rows within top-k) or selecting: the two emit
         /// different graphs.</summary>
@@ -92,9 +125,9 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
-        /// A compressed layer's per-sequence state: the projections of the last window rows of its compressor (and of its
-        /// indexer's on a CSA layer), [rows, width] each, F32, row q mod rows holding position q's (written after each step, the
-        /// step's last rows).
+        /// A compressed layer's per-sequence state: the projections of its compressor's last <see cref="StateRingRows"/> rows
+        /// (and of its indexer's on a CSA layer), [rows, width] each, F32, row q mod rows holding position q's (written after
+        /// each step, the step's rows). A step reads the window's rows before its first; the rest are what a rewind restores.
         /// </summary>
         private protected class CompressorState : RecurrentState
         {
@@ -260,7 +293,7 @@ namespace TensorSharp.Models
 
         private GraphStep _nodesStep;
         private readonly Dictionary<int, LayerNodes> _layerNodes = new();
-        private readonly Dictionary<(int Sequence, int Cells, int Start, int Count, int Floor), int> _rawMasks = new();
+        private readonly Dictionary<(int Sequence, int Cells, int Attended, int Start, int Count, int Floor), int> _rawMasks = new();
         private readonly Dictionary<(int Sequence, int Ratio, int Padded, int Start, int Count), int> _compressedMasks = new();
 
         /// <summary>A new step's per-step values start empty (<see cref="NodesOf"/>; the derived family's too).</summary>
@@ -335,11 +368,11 @@ namespace TensorSharp.Models
         /// <summary>
         /// Sequence <paramref name="s"/>'s compressor blocks over the step's key parts <paramref name="kvAll"/> and score parts
         /// <paramref name="scoreAll"/> ([width, rows]; width = 2 head on an overlapping window, else head) and its state ring
-        /// (<paramref name="kvRing"/>, <paramref name="scoreRing"/>: the last window rows' parts by position): each block the
-        /// step completes (position p with (p + 1) mod ratio = 0) is the softmax-weighted sum over its window per dimension
-        /// (overlapping: the previous block's first halves and its own second halves, 2 ratio rows; else its own ratio rows).
-        /// Returns the pooled rows [head, blocks] before any norm (-1: no block), and in <paramref name="blocks"/> their cache rows
-        /// (p / ratio) and rotary positions (the block's first position), and the ring's update, which
+        /// (<paramref name="kvRing"/>, <paramref name="scoreRing"/>: earlier positions' parts, row q mod rows holding q's): each
+        /// block the step completes (position p with (p + 1) mod ratio = 0) is the softmax-weighted sum over its window per
+        /// dimension (overlapping: the previous block's first halves and its own second halves, 2 ratio rows; else its own ratio
+        /// rows). Returns the pooled rows [head, blocks] before any norm (-1: no block), and in <paramref name="blocks"/> their
+        /// cache rows (p / ratio) and rotary positions (the block's first position), and the ring's update, which
         /// <see cref="PersistCompressorRing"/> emits once every read of the ring is.
         /// </summary>
         private protected int PoolCompressorBlocks(GraphStep step, int s, int kvAll, int scoreAll, Tensor kvRing, Tensor scoreRing, int ratio,
@@ -348,22 +381,31 @@ namespace TensorSharp.Models
             int window = overlap ? 2 * ratio : ratio, cw = (overlap ? 2 : 1) * head;
             const long f = sizeof(float);
             int count = step.Counts[s], start = step.Starts[s];
+            int ringRows = (int)kvRing.Sizes[0];
             Slot slot = step.Slots[s];
             // The row before every window's first block: no parts (zero values, -inf scores).
             var zeros = new float[cw];
             var minus = new float[cw];
             Array.Fill(minus, float.NegativeInfinity);
             int zeroRow = step.ConstantInputF32(zeros, cw, 1), minusRow = step.ConstantInputF32(minus, cw, 1);
-            int kvState = step.State(kvRing, GraphFormat.F32, cw, window);
-            int scoreState = step.State(scoreRing, GraphFormat.F32, cw, window);
+            int kvState = step.State(kvRing, GraphFormat.F32, cw, ringRows);
+            int scoreState = step.State(scoreRing, GraphFormat.F32, cw, ringRows);
             int kvRows = step.Sequences == 1 ? kvAll : step.View2(kvAll, cw, count, cw * f, step.First[s] * cw * f);
             int scoreRows = step.Sequences == 1 ? scoreAll : step.View2(scoreAll, cw, count, cw * f, step.First[s] * cw * f);
-            // [ring rows | the empty row | this step's rows]
-            int kvSource = step.Op(GraphOp.Concat, stackalloc[] { step.Op(GraphOp.Concat, stackalloc[] { kvState, zeroRow }, stackalloc long[] { 1 }), step.Cont(kvRows) },
-                stackalloc long[] { 1 });
-            int scoreSource = step.Op(GraphOp.Concat, stackalloc[] { step.Op(GraphOp.Concat, stackalloc[] { scoreState, minusRow }, stackalloc long[] { 1 }), step.Cont(scoreRows) },
-                stackalloc long[] { 1 });
-            int RowOf(int position) => position < 0 ? window : position >= start ? window + 1 + position - start : position % window;
+            // [the ring's rows of the positions just before the step (a window's worth: no block reads further back) | the empty
+            // row | this step's rows]
+            int before = Math.Min(window, start);
+            int kvSource = step.Op(GraphOp.Concat, stackalloc[] { zeroRow, step.Cont(kvRows) }, stackalloc long[] { 1 });
+            int scoreSource = step.Op(GraphOp.Concat, stackalloc[] { minusRow, step.Cont(scoreRows) }, stackalloc long[] { 1 });
+            if (before > 0)
+            {
+                var ringRead = new int[before];
+                for (int i = 0; i < before; i++) ringRead[i] = (start - before + i) % ringRows;
+                int ringInput = step.InputI32(ringRead, before);
+                kvSource = step.Op(GraphOp.Concat, stackalloc[] { step.Op(GraphOp.GetRows, kvState, ringInput), kvSource }, stackalloc long[] { 1 });
+                scoreSource = step.Op(GraphOp.Concat, stackalloc[] { step.Op(GraphOp.GetRows, scoreState, ringInput), scoreSource }, stackalloc long[] { 1 });
+            }
+            int RowOf(int position) => position < 0 ? before : position >= start ? before + 1 + position - start : position - (start - before);
 
             // The blocks this step completes: boundaries p with (p + 1) % ratio == 0 in [start, start + count).
             int firstBoundary = (start + ratio) / ratio * ratio - 1, end = start + count;
@@ -417,15 +459,15 @@ namespace TensorSharp.Models
                 pooled = step.Reshape(step.Cont(step.Permute(pooled, 1, 0, 2, 3)), head, n);
             }
 
-            // The step's last rows into the ring (read from the joined source, so after every read of the ring above).
-            int kept = Math.Min(count, window);
+            // The step's rows into the ring (its last ring's worth; read from the joined source, after every read of the ring).
+            int kept = Math.Min(count, ringRows);
             var from = new int[kept];
             var to = new int[kept];
             for (int i = 0; i < kept; i++)
             {
                 int position = end - kept + i;
                 from[i] = RowOf(position);
-                to[i] = position % window;
+                to[i] = position % ringRows;
             }
             blocks = new CompressorBlocks(writeRows, positions, kvSource, scoreSource, kvState, scoreState, cw, from, to);
             return pooled;
@@ -523,15 +565,15 @@ namespace TensorSharp.Models
             Slot slot = step.Slots[s];
             int kvType = KvCacheGraphType;
             Tensor raw = slot.K[layer][step.RankIndex];
-            int cells = (int)raw.Sizes[1];
-            int keysAll = step.State(raw, kvType, _headDim, cells, 1);
-            int maskAll = RawMask(step, s, cells);
+            int cells = (int)raw.Sizes[1], attended = AttendedRawCells(cells, end);
+            int keysAll = RawKeys(step, raw, cells, attended);
+            int maskAll = RawMask(step, s, cells, attended);
             int visible = ratio == 0 ? 0 : end / ratio;
             if (visible > 0)
             {
                 Tensor compressed = ExtraCacheOf(slot.K, layer, 0, step.RankIndex);
                 int compressedRows = (int)compressed.Sizes[1];
-                int padded = Math.Min(compressedRows, (visible + 15) / 16 * 16);
+                int padded = Math.Min(compressedRows, (visible + CompressedRowAlignment - 1) / CompressedRowAlignment * CompressedRowAlignment);
                 long rowBytes = RowBytes(kvType, _headDim);
                 int cache = step.State(compressed, kvType, _headDim, compressedRows, 1);
                 int rowsView = step.View3(cache, _headDim, padded, 1, rowBytes, rowBytes * padded, 0);
@@ -546,28 +588,39 @@ namespace TensorSharp.Models
                 sinks: step.Weight(LayerName(layer, "attn_sinks.weight")));
         }
 
-        /// <summary>The raw cells' mask [cells, count] of sequence <paramref name="s"/>: a cell holds the latest position of its
-        /// residue that the step wrote or an earlier one did (the slot's sliding ring, or its cache before the first lap); a row
-        /// at p sees it while it lies in (p - window, p].</summary>
-        private protected int RawMask(GraphStep step, int s, int cells, int floor = -1)
+        /// <summary>The first <paramref name="attended"/> of the raw cache's <paramref name="cells"/> cells as keys [d, attended, 1].</summary>
+        private protected int RawKeys(GraphStep step, Tensor raw, int cells, int attended)
+        {
+            int kvType = KvCacheGraphType;
+            int keys = step.State(raw, kvType, _headDim, cells, 1);
+            if (attended == cells) return keys;
+            long rowBytes = RowBytes(kvType, _headDim);
+            return step.View3(keys, _headDim, attended, 1, rowBytes, rowBytes * cells, 0);
+        }
+
+        /// <summary>The raw cells' mask [attended, count] of sequence <paramref name="s"/> over the first
+        /// <paramref name="attended"/> of the cache's <paramref name="cells"/>: a cell holds the latest position of its residue
+        /// that the step wrote or an earlier one did (the slot's sliding ring, or its cache before the first lap); a row at p sees
+        /// it while it lies in (p - window, p].</summary>
+        private protected int RawMask(GraphStep step, int s, int cells, int attended, int floor = -1)
         {
             NodesOf(step, -1);
             int count = step.Counts[s], start = step.Starts[s], last = start + count - 1;
-            if (_rawMasks.TryGetValue((s, cells, start, count, floor), out int node)) return node;
-            var values = new ushort[(long)cells * count];
+            if (_rawMasks.TryGetValue((s, cells, attended, start, count, floor), out int node)) return node;
+            var values = new ushort[(long)attended * count];
             Array.Fill(values, NegativeInfinityF16);
-            for (int c = 0; c < cells; c++)
+            for (int c = 0; c < attended; c++)
             {
                 int held = last - ((last - c) % cells + cells) % cells;
                 if (held < 0) continue;
                 for (int r = 0; r < count; r++)
                 {
                     int p = start + r;
-                    if (held <= p && held > p - _window && held >= floor) values[(long)r * cells + c] = 0;
+                    if (held <= p && held > p - _window && held >= floor) values[(long)r * attended + c] = 0;
                 }
             }
-            node = step.InputF16(values, cells, count);
-            _rawMasks[(s, cells, start, count, floor)] = node;
+            node = step.InputF16(values, attended, count);
+            _rawMasks[(s, cells, attended, start, count, floor)] = node;
             return node;
         }
 

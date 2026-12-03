@@ -349,10 +349,12 @@ namespace TensorSharp.Models
         /// One extra cache of a layer beside its K/V cache: one head of <paramref name="Width"/> values a row, in the K/V cache's
         /// type, one row per <paramref name="Ratio"/> cells of the slot (row r for the cells [r * Ratio, (r + 1) * Ratio)): 1 is a
         /// row per cell (QSA's indexer keys), a ratio above 1 a compressed cache (DeepSeek V4's CSA and HCA rows, one per block of
-        /// 4 or 128 tokens, and its CSA indexer's keys), whose rows a slot holds as ceil(cells / Ratio). Rows move with the slot
+        /// 4 or 128 tokens, and its CSA indexer's keys), whose rows a slot holds as ceil(cells / Ratio), rounded up to a multiple of
+        /// <paramref name="RowAlignment"/> (a family that reads the rows in views of such multiples: the view of a short slot is
+        /// then the view of a long one, so a row's arithmetic does not depend on its slot's capacity). Rows move with the slot
         /// (growth, copies, checkpoints and their files) by their own count; nothing is written or read past a slot's length.
         /// </summary>
-        protected readonly record struct ExtraCache(int Width, int Ratio = 1);
+        protected readonly record struct ExtraCache(int Width, int Ratio = 1, int RowAlignment = 1);
 
         /// <summary>The extra caches of <paramref name="layer"/>, in the order a family reads them back
         /// (<see cref="ExtraCacheOf"/>): default the extra key cache (<see cref="ExtraKeyCacheWidth"/>) where it has one. Read
@@ -369,11 +371,20 @@ namespace TensorSharp.Models
         /// <summary>The stage an entry of a slot's caches lives on.</summary>
         private int CacheStage(int entry) => StageOfLayer(entry < TotalLayers ? entry : _extraCaches[entry - TotalLayers].Layer);
 
-        /// <summary>The rows extra cache entry <paramref name="entry"/> holds at <paramref name="capacity"/> cells.</summary>
+        /// <summary>The rows extra cache entry <paramref name="entry"/> holds at <paramref name="capacity"/> cells (its rows'
+        /// alignment kept).</summary>
         private int ExtraCacheRows(int entry, int capacity)
         {
+            int rows = ExtraCacheDataRows(entry, capacity), alignment = Math.Max(1, _extraCaches[entry - TotalLayers].Spec.RowAlignment);
+            return (int)Math.Min(int.MaxValue, ((long)rows + alignment - 1) / alignment * alignment);
+        }
+
+        /// <summary>The rows of extra cache entry <paramref name="entry"/> that <paramref name="cells"/> cells (positions) reach:
+        /// one per cell, or a compressed cache's blocks, the last one partial.</summary>
+        private int ExtraCacheDataRows(int entry, int cells)
+        {
             int ratio = Math.Max(1, _extraCaches[entry - TotalLayers].Spec.Ratio);
-            return ratio == 1 ? capacity : (capacity + ratio - 1) / ratio;
+            return ratio == 1 ? cells : (cells + ratio - 1) / ratio;
         }
 
         /// <summary>Entry <paramref name="entry"/>'s cache tensor for one rank at <paramref name="capacity"/> cells (null where
