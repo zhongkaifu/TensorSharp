@@ -34,8 +34,7 @@ namespace InferenceWeb.Tests;
 /// median gate is the runtime's distance from the exact arithmetic (dequantized weights times F32 rows) within 1.25x the
 /// legacy's;</item>
 /// <item>MLX (no legacy lane; its F32 products run at TF32 on M5): held to the managed lane's frozen values, F32 within twice
-/// the widest distance between two frozen legacy lanes of the case (at least 6e-3), Q8_0 with the recorded cross-backend
-/// median 2.7e-2.</item>
+/// the widest F32 distance between two frozen legacy lanes (2.1e-2), Q8_0 with the recorded cross-backend median 2.7e-2.</item>
 /// </list>
 /// The runtime's own chunking spread (the long prompt in one call against uneven calls) is measured per lane and printed, and
 /// a rewind within the compressors' reach is checked bit for bit against a fresh prefill.
@@ -173,9 +172,9 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
 
         if (f32)
         {
-            // MLX's F32 products run at TF32 on M5 (truncated operands): it is held to twice the widest distance between any
-            // two frozen legacy lanes of the case (GPU lanes that read F16 or TF32 operands among them), at least 6e-3.
-            double bound = backend == BackendType.Mlx ? Math.Max(6e-3, 2 * LegacyCrossLaneWorst(spec.Name)) : Math.Max(10 * spread, 1e-4);
+            // MLX's F32 products run at TF32 on M5 (truncated operands): it is held to twice the widest F32 distance between two
+            // of the legacy's frozen lanes (ggml_cuda against ggml_metal, 1.06e-2 on v4-f32/steps-uneven: F16 and TF32 operands).
+            double bound = backend == BackendType.Mlx ? MlxF32Bound : Math.Max(10 * spread, 1e-4);
             var over = Enumerable.Range(0, distances.Count).Where(i => distances[i].L2 > bound || distances[i].Max > bound).ToArray();
             output.WriteLine($"{line}; F32 bound {bound:E2}: design gate {(over.Length == 0 ? "PASS" : $"FAIL at {Sensitive(over)}")}");
             foreach (int i in over)
@@ -262,21 +261,9 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
             $"{nearTies} near-ties or flips (bound {tie:F4}){tokens}");
     }
 
-    /// <summary>The widest distance (the larger of relative L2 and largest difference) between two frozen legacy lanes on any
-    /// output of the case.</summary>
-    private static double LegacyCrossLaneWorst(string caseName)
-    {
-        var lanes = DeepSeekGoldens.Lanes.Select(l => DeepSeekGoldens.CasesOf(l).TryGetValue(caseName, out var c) ? c : null).Where(c => c != null).ToArray();
-        double worst = 0;
-        for (int a = 0; a < lanes.Length; a++)
-            for (int b = a + 1; b < lanes.Length; b++)
-                for (int i = 0; i < lanes[a].Outputs.Length && i < lanes[b].Outputs.Length; i++)
-                {
-                    var (l2, max) = MuseGlimmerGoldens.Distance(lanes[a].Outputs[i].Values, lanes[b].Outputs[i].Values);
-                    worst = Math.Max(worst, Math.Max(l2, max));
-                }
-        return worst;
-    }
+    /// <summary>The MLX lane's F32 bound: twice the widest F32 distance between two frozen legacy lanes (S0's freeze, including the
+    /// VM's: ggml_cuda against ggml_metal 1.06e-2), fixed here so the gate does not move with the lanes a checkout holds.</summary>
+    internal const double MlxF32Bound = 2.1e-2;
 
     /// <summary>Per output, the legacy's managed and ggml_cpu lanes' distance (the larger of relative L2 and largest difference),
     /// both frozen on this machine; 0 where either lane is missing.</summary>
