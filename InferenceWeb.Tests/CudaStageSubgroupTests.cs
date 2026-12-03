@@ -140,7 +140,8 @@ public sealed class CudaStageSubgroupTests
         }
         finally
         {
-            session.TensorParallelGroup?.Dispose();   // the communicator first, then (idempotently) the session's rank-0 allocator
+            // The session owns the group its provider made: its release disposes the communicator, then (idempotently) the
+            // rank-0 allocator.
             session.Release();
         }
     }

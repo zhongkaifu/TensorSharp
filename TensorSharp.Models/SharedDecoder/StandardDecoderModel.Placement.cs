@@ -217,6 +217,17 @@ namespace TensorSharp.Models
             return LayerSplitPlan.CreateWeighted(bytes, stages, 0, 1, embedding, head, false, LayerCutAllowed);
         }
 
+        /// <summary>Every device of the mesh holds weight copies (its ranks' shards and replicas, its stages' layers), whichever
+        /// group or stage list its allocators came from.</summary>
+        protected override void CollectWeightDevices(List<IAllocator> devices)
+        {
+            base.CollectWeightDevices(devices);
+            if (_mesh == null) return;
+            for (int stage = 0; stage < _mesh.Stages; stage++)
+                for (int rank = 0; rank < _mesh.TensorParallel; rank++)
+                    devices.Add(_mesh.Allocator(stage, rank));
+        }
+
         /// <summary>A KV-shared layer attends its source's operands of the same step: no stage starts between them.</summary>
         protected override bool LayerCutAllowed(int layer)
         {

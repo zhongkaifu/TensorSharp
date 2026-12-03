@@ -285,4 +285,187 @@ public sealed class BackendSessionTests : IDisposable
             BackendSessions.Register(BackendType.Cpu, builtIn);
         }
     }
+
+    // ---------------------------------------------------------------- the device group belongs to the session
+
+    /// <summary>A simulated device group that counts its disposals.</summary>
+    private sealed class CountingGroup(SimulatedDeviceGroup inner) : ITensorParallelGroup, ICollectiveCounterSource
+    {
+        public int Disposals;
+        public SimulatedDeviceGroup Inner => inner;
+        public int Degree => inner.Degree;
+        public bool IsActive => inner.IsActive;
+        public int GlobalDegree => inner.GlobalDegree;
+        public int GlobalRankOffset => inner.GlobalRankOffset;
+        public int NodeCount => inner.NodeCount;
+        public CollectiveCounters Collectives => inner.Collectives;
+        public IAllocator GetAllocator(int rank) => inner.GetAllocator(rank);
+        public void RunPerRank(Action<int> body) => ((ITensorParallelGroup)inner).RunPerRank(body);
+        public void AllReduce(Tensor[] tensors)
+        {
+            ObjectDisposedException.ThrowIf(Disposals > 0, this);   // a model reducing through a disposed group is the bug
+            inner.AllReduce(tensors);
+        }
+        public void Synchronize() => inner.Synchronize();
+        public void Barrier() => inner.Barrier();
+        public void BroadcastControl(int op, int[] payload) => inner.BroadcastControl(op, payload);
+        public (int op, int[] payload) ReceiveControl() => inner.ReceiveControl();
+        public void Dispose()
+        {
+            Disposals++;
+            inner.Dispose();
+        }
+    }
+
+    private static ModelPlacementOptions Tp2 => ModelPlacementOptions.Default with { TpDegree = 2 };
+
+    /// <summary>
+    /// Two tensor-parallel models on one session share its device group: disposing the first used to dispose the group (its
+    /// communicator, rank allocators and dispatch state) under the second. The session owns the group now and disposes it once,
+    /// with its last owner; the second model's outputs do not change when the first goes.
+    /// </summary>
+    [Fact]
+    public void ModelsOnOneTensorParallelSessionKeepItsGroupUntilTheLastOwner()
+    {
+        float[] alone;
+        using (ModelBase solo = new Mistral3Model(_model, BackendType.Cpu, 2, new SimulatedDeviceGroup(2)))
+            alone = Logits(solo);
+
+        var group = new CountingGroup(new SimulatedDeviceGroup(2));
+        BackendSession session = BackendSessions.Create(new BackendSessionRequest(BackendType.Cpu, 2, 1, group, null, Tp2));
+        ModelBase first = ModelBase.ConstructOnSessionForTests(session, () => new Mistral3Model(_model, BackendType.Cpu, 2, group));
+        ModelBase second = ModelBase.ConstructOnSessionForTests(session, () => new Mistral3Model(_model, BackendType.Cpu, 2, group));
+        Assert.Same(session, first.BackendSession);
+        Assert.Same(session, second.BackendSession);
+        Assert.Equal(3, session.References);
+        Assert.Equal(1, session.OwnedGroups);
+        Assert.Equal(alone, Logits(first));
+        Assert.Equal(alone, Logits(second));
+        Assert.Equal(alone, Logits(first));
+
+        first.Dispose();
+        Assert.Equal(0, group.Disposals);
+        Assert.False(group.Inner.IsDisposed);
+        Assert.Equal(alone, Logits(second));
+        second.Dispose();
+        Assert.Equal(0, group.Disposals);   // the caller's reference
+        session.Release();
+        Assert.Equal(1, group.Disposals);
+        Assert.True(group.Inner.IsDisposed);
+        session.Release();
+        Assert.Equal(1, group.Disposals);
+    }
+
+    /// <summary>A model handed a group on its own session (a host-built local group, a multi-node group) still disposes it
+    /// exactly once when it is disposed, as before; a failed second handover of the same group adds nothing.</summary>
+    [Fact]
+    public void AModelOnItsOwnSessionStillRetiresTheGroupItWasHanded()
+    {
+        var group = new CountingGroup(new SimulatedDeviceGroup(2));
+        ModelBase model = new Mistral3Model(_model, BackendType.Cpu, 2, group);
+        Assert.Equal(1, model.BackendSession.OwnedGroups);
+        model.BackendSession.OwnGroup(group);
+        Assert.Equal(1, model.BackendSession.OwnedGroups);
+        model.Dispose();
+        Assert.Equal(1, group.Disposals);
+        Assert.True(model.BackendSession.IsRetired);
+
+        // A retired session disposes what it is handed at once.
+        var late = new CountingGroup(new SimulatedDeviceGroup(2));
+        Assert.Throws<ObjectDisposedException>(() => model.BackendSession.OwnGroup(late));
+        Assert.Equal(1, late.Disposals);
+    }
+
+    /// <summary>The session retires its device groups after the stage allocators it owns and before its own allocator.</summary>
+    [Fact]
+    public void ASessionRetiresItsGroupAfterItsStagesAndBeforeItsAllocator()
+    {
+        BackendSession session = BackendSessions.Create(BackendSessionRequest.Single(BackendType.Cpu));
+        var allocator = (RecyclingCpuAllocator)session.Allocator;
+        var order = new List<string>();
+        var stage = new DisposableHostDevice(() => order.Add("stage"));
+        var group = new OrderedGroup(() => order.Add($"group, allocator live {allocator.RetainedBytes > 0}"));
+        session.Own(stage);
+        session.OwnGroup(group);
+        new Tensor(allocator, DType.Float32, RecyclingCpuAllocator.MinRecycledBytes).Dispose();
+        session.Release();
+        Assert.Equal(new[] { "stage", "group, allocator live True" }, order);
+        Assert.Equal(0, allocator.RetainedBytes);
+    }
+
+    private sealed class OrderedGroup(Action onDispose) : ITensorParallelGroup
+    {
+        private readonly SimulatedDeviceGroup _inner = new(1);
+        public int Degree => 1;
+        public bool IsActive => false;
+        public int GlobalDegree => 1;
+        public int GlobalRankOffset => 0;
+        public int NodeCount => 1;
+        public IAllocator GetAllocator(int rank) => _inner.GetAllocator(rank);
+        public void AllReduce(Tensor[] tensors) { }
+        public void Synchronize() { }
+        public void Barrier() { }
+        public void BroadcastControl(int op, int[] payload) => throw new NotSupportedException();
+        public (int op, int[] payload) ReceiveControl() => throw new NotSupportedException();
+        public void Dispose() => onDispose();
+    }
+
+    // ---------------------------------------------------------------- direct CUDA: stages on the listed devices
+
+    /// <summary>A direct-CUDA session without a device group starts on the first of the placement's layer-split devices
+    /// ("1,0": GPU 1), resolved from the validated list before any device resource is made; it used to start on device 0
+    /// whatever the list said, and stage 0 reused it.</summary>
+    [Theory]
+    [InlineData(null, 2, 0)]
+    [InlineData("0,1", 2, 0)]
+    [InlineData("1,0", 2, 1)]
+    [InlineData("3,1,2", 3, 3)]
+    [InlineData("2", 1, 0)]   // no split: the session's device stays 0
+    public void ADirectCudaSessionStartsOnTheFirstLayerSplitDevice(string? devices, int stages, int expected)
+    {
+        var request = new BackendSessionRequest(BackendType.Cuda, 1, stages, null, null,
+            ModelPlacementOptions.Default with { LayerSplitDegree = stages, LayerSplitDevices = devices });
+        Assert.Equal(expected, CudaBackendSessionProvider.PrimaryDevice(request));
+    }
+
+    [Theory]
+    [InlineData("1,1")]
+    [InlineData("0")]
+    [InlineData("0,-1")]
+    public void ADirectCudaSessionRefusesAMalformedLayerSplitDeviceList(string devices)
+    {
+        var request = new BackendSessionRequest(BackendType.Cuda, 1, 2, null, null,
+            ModelPlacementOptions.Default with { LayerSplitDegree = 2, LayerSplitDevices = devices });
+        Assert.Throws<ArgumentException>(() => CudaBackendSessionProvider.PrimaryDevice(request));
+    }
+
+    /// <summary>On two GPUs, "1,0" runs stage 0 on GPU 1 and stage 1 on GPU 0 (each stage's allocator, not only its logits:
+    /// both stages on one card give the same outputs), and the outputs equal "0,1"'s.</summary>
+    [MultiCudaFact(2)]
+    public void ADirectCudaLayerSplitRunsEachStageOnItsListedDevice()
+    {
+        var request = new BackendSessionRequest(BackendType.Cuda, 1, 2, null, null,
+            ModelPlacementOptions.Default with { LayerSplitDegree = 2, LayerSplitDevices = "1,0" });
+        BackendSession session = BackendSessions.Create(request);
+        try
+        {
+            Assert.Equal(1, Assert.IsType<CudaAllocator>(session.Allocator).DeviceId);
+            Assert.Same(session.Allocator, session.StageAllocator(new StageAllocatorRequest(0, 2, request.Placement)));
+            Assert.Equal(0, Assert.IsType<CudaAllocator>(session.StageAllocator(new StageAllocatorRequest(1, 2, request.Placement))).DeviceId);
+        }
+        finally { session.Release(); }
+
+        float[] Run(string devices, out int[] ids)
+        {
+            using ModelBase model = ModelBase.Create(_model, BackendType.Cuda,
+                ModelPlacementOptions.Default with { LayerSplitDegree = 2, LayerSplitDevices = devices });
+            ids = model.LayerDeviceIdsForTests();
+            return Logits(model);
+        }
+        float[] straight = Run("0,1", out int[] straightIds);
+        float[] reversed = Run("1,0", out int[] reversedIds);
+        Assert.Equal(new[] { 0, 1 }, straightIds);
+        Assert.Equal(new[] { 1, 0 }, reversedIds);
+        Assert.Equal(straight, reversed);
+    }
 }

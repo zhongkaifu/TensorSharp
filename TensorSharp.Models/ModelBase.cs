@@ -107,7 +107,9 @@ namespace TensorSharp.Models
         protected ILayerSplitGroup LayerSplitGroup { get; }
         private ITensorParallelGroup DistributedControlGroup => (ITensorParallelGroup)LayerSplitGroup ?? _tpGroup;
         protected int TpDegree => _tpGroup?.Degree ?? 1;
-        /// <summary>False for a component model that runs on a group its parent model owns.</summary>
+        /// <summary>False for a component model that runs on a group its parent model owns. True: the group this model was
+        /// handed is given to its backend session (<see cref="Backends.BackendSession.OwnGroup"/>), which disposes it with its
+        /// last owner. Read by the constructor: an override returns a constant.</summary>
         protected virtual bool OwnsTensorParallelGroup => true;
         /// <summary>True when a component model created later shards the weights on this
         /// model's group, so nothing sharded at load does not mean the other GPUs idle.</summary>
@@ -510,6 +512,11 @@ namespace TensorSharp.Models
                 throw new ArgumentException($"A {backend} model cannot run on a {session.Backend} backend session.", nameof(backend));
             }
             _backendSession = session;
+            // A group this model was handed (a host-built local group, a multi-node group) is retired with the session, by its
+            // last owner: two models on one session each disposed it when they were, so the first one tore the communicator,
+            // the rank allocators and the dispatch state down under the second. A group the provider made is already the
+            // session's.
+            if (tpGroup != null && OwnsTensorParallelGroup) session.OwnGroup(tpGroup);
             _allocator = session.Allocator;
             _ggmlContext = session.NativeContext as GgmlContext;
             _ownsGgmlContext = session.OwnsNativeContext;
@@ -3902,12 +3909,9 @@ namespace TensorSharp.Models
                 foreach (var w in shards) w?.Dispose();
             _tpWeights.Clear();
 
-            if (OwnsTensorParallelGroup)
-                DistributedControlGroup?.Dispose();
-
             // Last, after every tensor of this model went back to its pool and the host buffer cache dropped the Metal
-            // wrappers around those blocks: give the session back. Its last owner disposes the allocator and returns the
-            // pool's blocks (see GgmlMemoryPool.Close); a session another model still runs on keeps them.
+            // wrappers around those blocks: give the session back. Its last owner disposes the device group, the allocator and
+            // returns the pool's blocks (see GgmlMemoryPool.Close); a session another model still runs on keeps them.
             _backendSession?.Release();
         }
 
@@ -3925,24 +3929,57 @@ namespace TensorSharp.Models
                 if (weight != null && weight.CacheKey != IntPtr.Zero) keys.Add(weight.CacheKey);
             foreach (StackedExpertWeights stack in _stackedExpertWeights.Values)
                 if (stack != null && stack.CacheKey != IntPtr.Zero) keys.Add(stack.CacheKey);
-            // Rank-zero TP shards can also be resident on the primary allocator. Other rank keys are harmless misses
-            // here; do not leave primary copies behind when replacing the old allocator-wide CUDA arena clear.
+            // Tensor-parallel shards: each is resident on its own rank's device, and a replicated weight on every rank's.
             foreach (QuantizedWeight[] shards in _tpQuantWeights.Values)
                 foreach (QuantizedWeight shard in shards)
                     if (shard != null && shard.CacheKey != IntPtr.Zero) keys.Add(shard.CacheKey);
 
-            foreach (IntPtr key in keys)
+            // Every device this model's weights were uploaded to, not only the primary one: a TP rank, a whole-layer stage. The
+            // copies a later rank kept used to go only when the model disposed the whole device group; the session keeps that
+            // group for the other models on it now, so a model that left its copies there would leak them until the last one.
+            // A key a device never held is a harmless miss. Only a backend that keeps copies per allocator (direct CUDA) is
+            // asked about its other devices; the others keep none there (GGML's copies go by host range, per owner).
+            var devices = new List<IAllocator> { _allocator };
+            if (DeviceResidency.KeepsWeightCopies(_allocator)) CollectWeightDevices(devices);
+            var seen = new HashSet<IAllocator>(ReferenceEqualityComparer.Instance);
+            foreach (IAllocator device in devices)
             {
-                DeviceResidency.ReleaseResidentWeight(_allocator, key);
-                // Offload eligibility belongs to the model too. Remove it even if this key was never uploaded or the LRU
-                // already evicted it, and before a QuantizedWeight can free (and the runtime reuse) its identity handle.
-                if (_backend == BackendType.Mlx) MoeExpertOffload.UnregisterOffloadable(key);
+                if (device == null || !seen.Add(device)) continue;
+                foreach (IntPtr key in keys)
+                    if (!DeviceResidency.ReleaseResidentWeight(device, key)) break;   // this device's backend keeps no copies
             }
+            // Offload eligibility belongs to the model too. Remove it even if this key was never uploaded or the LRU already
+            // evicted it, and before a QuantizedWeight can free (and the runtime reuse) its identity handle.
+            if (_backend == BackendType.Mlx)
+                foreach (IntPtr key in keys) MoeExpertOffload.UnregisterOffloadable(key);
 
             // MLX array releases are queued on its worker, and raw formats can borrow the host bytes without copying.
             // Complete that queue AND the stream's submitted work before freeing any of those bytes. This does not clear
             // another model's cache, and runs once at retirement rather than on the token path.
             if (_backend == BackendType.Mlx) DeviceResidency.Synchronize(_allocator);
+        }
+
+        /// <summary>
+        /// The allocators this model's weights may be resident on (<see cref="ReleaseOwnedResidentWeights"/>): its primary
+        /// allocator, its whole-layer stages' and its local tensor-parallel group's ranks. A family that places weights on other
+        /// devices adds them. Only allocators that exist are listed: nothing is made to be asked.
+        /// </summary>
+        protected virtual void CollectWeightDevices(List<IAllocator> devices)
+        {
+            devices.Add(_allocator);
+            if (_layerAllocators != null)
+                foreach (IAllocator stage in _layerAllocators)
+                    if (stage != null) devices.Add(stage);
+            ITensorParallelGroup group = _tpGroup is INestedTensorParallelGroup nested ? nested.LocalGroup : _tpGroup;
+            if (group == null || LayerSplitGroup != null) return;
+            try
+            {
+                for (int rank = 0; rank < group.Degree; rank++) devices.Add(group.GetAllocator(rank));
+            }
+            catch (ObjectDisposedException)
+            {
+                // A failed multi-node group was disposed on the error path: its devices went with it.
+            }
         }
 
         /// <summary>
@@ -4061,6 +4098,20 @@ namespace TensorSharp.Models
             {
                 t_creatingSession = previous;
             }
+        }
+
+        /// <summary>Runs <paramref name="construct"/> (a model constructor) on <paramref name="session"/>, as
+        /// <see cref="Create(string, BackendSession, ModelPlacementOptions, string, DiffusionLoadOptions)"/> does for the
+        /// factory's families: a test seam for a model class built directly (a simulated device group on the managed CPU,
+        /// which the factory's placement check refuses).</summary>
+        internal static T ConstructOnSessionForTests<T>(BackendSession session, Func<T> construct) where T : ModelBase
+        {
+            ArgumentNullException.ThrowIfNull(session);
+            ArgumentNullException.ThrowIfNull(construct);
+            BackendSession previous = t_creatingSession;
+            t_creatingSession = session;
+            try { return construct(); }
+            finally { t_creatingSession = previous; }
         }
 
         private static ModelBase CreateCore(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
