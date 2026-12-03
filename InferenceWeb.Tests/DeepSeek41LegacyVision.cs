@@ -87,7 +87,8 @@ internal sealed class LegacyVision : IDisposable
         int span = Dsv41VisionFixture.SpanRows(rows, columns);
         var output = new float[(long)span * hidden];
         int got = GgmlDeepSeek41VisionNative.Encode(_encoder, patches, rows, columns, output);
-        Assert.True(got == span, $"the legacy encoder returned {got} rows for a {rows} x {columns} patch grid, expected {span}");
+        Assert.True(got == span, $"the legacy encoder returned {got} rows for a {rows} x {columns} patch grid, expected {span}" +
+            (got < 0 ? ": " + GgmlBasicOps.LastNativeError() : ""));
         return output;
     }
 

@@ -2,7 +2,7 @@
   "lane": "ggml_cpu|osx-arm64|Apple M5 Pro",
   "about": "The legacy DeepSeek V4 / V4.1 models\u0027 outputs on the synthetic fixtures, frozen on this lane in stage S0 of the unified-runtime migration (InferenceWeb.Tests/DeepSeekGoldens.cs reads them; docs/design/deepseek-unified.md).",
   "producer": "DeepSeek4Model / DeepSeek41Model (legacy)",
-  "provenance": "wip/dsv4-vision ae588690\u002BS7 fixture, ggml bb877c0c",
+  "provenance": "feature/deepseek-unified b3eff80e \u002B S0 fixtures (uncommitted), ggml bb877c0c (v1.1.1), M5 Pro macOS 27.2; v41v/*: wip/dsv4-vision ae588690 \u002B S7 fixture (legacy unchanged)",
   "frozenUtc": "2026-12-03T11:00:51.1788770Z",
   "cases": {
     "v4-f32/decode": {

@@ -56,7 +56,7 @@ if (mode == "towers")
         {
             var o = new float[(long)span * width];
             int got = GgmlDeepSeek41VisionNative.Encode(legacy, patches, grid.PatchRows, grid.PatchColumns, o);
-            if (got != span) throw new InvalidOperationException($"legacy returned {got} rows for {span}");
+            if (got != span) throw new InvalidOperationException($"legacy returned {got} rows for {span}: {GgmlBasicOps.LastNativeError()}");
             return o;
         }
         bool defaultSplit = tower.SplitsProbabilities;
@@ -217,8 +217,8 @@ if (mode == "legacy-lanes")
         string error = null;
         try
         {
-            if (GgmlDeepSeek41VisionNative.Encode(ea, patches, grid.PatchRows, grid.PatchColumns, a) != span) throw new InvalidOperationException(na + " failed");
-            if (GgmlDeepSeek41VisionNative.Encode(eb, patches, grid.PatchRows, grid.PatchColumns, b) != span) throw new InvalidOperationException(nb + " failed");
+            if (GgmlDeepSeek41VisionNative.Encode(ea, patches, grid.PatchRows, grid.PatchColumns, a) != span) throw new InvalidOperationException(na + " failed: " + GgmlBasicOps.LastNativeError());
+            if (GgmlDeepSeek41VisionNative.Encode(eb, patches, grid.PatchRows, grid.PatchColumns, b) != span) throw new InvalidOperationException(nb + " failed: " + GgmlBasicOps.LastNativeError());
         }
         catch (Exception e) { error = e.Message; }
         if (Opt("--save", null) is string save && error == null)
