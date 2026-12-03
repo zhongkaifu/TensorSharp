@@ -251,11 +251,34 @@ namespace TensorSharp.Models
             return values;
         }
 
+        /// <summary>A tensor's values as F32, BF16 and F16 widened exactly (subnormals kept: a vectorized dequantizer may flush
+        /// them, and a flushed subnormal weight moved one BF16 rounding of the 1017 tower's ninth block on Metal).</summary>
         private static float[] Floats(GgufFile gguf, GgufTensorInfo info)
         {
             var values = new float[info.NumElements];
-            if (info.Type == GgmlTensorType.F32) gguf.ReadTensorDataToFloat32(info, values, values.LongLength);
-            else NativeDequant.DequantizeToFloat32((int)info.Type, gguf.ReadTensorData(info), 0, values, 0, values.LongLength);
+            switch (info.Type)
+            {
+                case GgmlTensorType.F32:
+                    gguf.ReadTensorDataToFloat32(info, values, values.LongLength);
+                    break;
+                case GgmlTensorType.BF16:
+                {
+                    byte[] raw = gguf.ReadTensorData(info);
+                    for (long i = 0; i < values.LongLength; i++)
+                        values[i] = BitConverter.UInt32BitsToSingle((uint)(raw[2 * i] | raw[2 * i + 1] << 8) << 16);
+                    break;
+                }
+                case GgmlTensorType.F16:
+                {
+                    byte[] raw = gguf.ReadTensorData(info);
+                    for (long i = 0; i < values.LongLength; i++)
+                        values[i] = (float)BitConverter.UInt16BitsToHalf((ushort)(raw[2 * i] | raw[2 * i + 1] << 8));
+                    break;
+                }
+                default:
+                    NativeDequant.DequantizeToFloat32((int)info.Type, gguf.ReadTensorData(info), 0, values, 0, values.LongLength);
+                    break;
+            }
             return values;
         }
 
@@ -553,14 +576,25 @@ namespace TensorSharp.Models
 
         private NetValue Norm(NetworkBuilder b, NetValue x, string weight) => Round(b, b.RmsNorm(x, NormEps, b.Vector(weight, Dim)));
 
-        /// <summary>The whole tower over [3 p p, patches] patches: [<see cref="TextDim"/>, merged rows * merged columns].</summary>
-        internal NetValue EmitTower(NetworkBuilder b, NetValue patches, Geometry geo)
+        /// <summary>The activations [<see cref="Dim"/>, patches] after the patch linear and the first <paramref name="layers"/>
+        /// blocks (before the final norm), host values: probes compare them with the legacy encoder's traces.</summary>
+        internal float[] BlocksForTests(float[] patches, int patchRows, int patchColumns, int layers)
+        {
+            Geometry geo = GeometryOf(patchRows, patchColumns);
+            int values = 3 * PatchSize * PatchSize;
+            lock (_sync)
+                return (float[])Graph.Run(b => b.Output(EmitTower(b, b.Input(patches, values, geo.Patches), geo, layers)))[0].Clone();
+        }
+
+        /// <summary>The whole tower over [3 p p, patches] patches: [<see cref="TextDim"/>, merged rows * merged columns]; with
+        /// <paramref name="blocksOnly"/> &gt;= 0 the activations after that many blocks instead.</summary>
+        internal NetValue EmitTower(NetworkBuilder b, NetValue patches, Geometry geo, int blocksOnly = -1)
         {
             int n = geo.Patches, d = HeadDim, half = d / 2, ratio = DownsampleRatio;
             NetValue cos = b.Input(geo.Cos, half, 1, n), sin = b.Input(geo.Sin, half, 1, n);
             NetValue x = Linear(b, Round(b, patches), "vision.patch_embed.proj", bias: true);
             float scale = 1f / MathF.Sqrt(d);
-            for (int l = 0; l < Layers; l++)
+            for (int l = 0; l < (blocksOnly >= 0 ? blocksOnly : Layers); l++)
             {
                 string p = $"vision.blocks.{l}";
                 NetValue residual = x;
@@ -577,6 +611,7 @@ namespace TensorSharp.Models
                 NetValue hidden = Round(b, b.Mul(Round(b, b.Silu(gate)), up));
                 x = Round(b, b.Add(residual, Linear(b, hidden, p + ".mlp.w2", bias: false)));
             }
+            if (blocksOnly >= 0) return x;
             x = Norm(b, x, "vision.norm.weight");
             // F.unfold's order: each merged column channel-major (channel, dy, dx); a patch past the grid is a zero row after
             // the final norm, not an extra patch through the blocks.
@@ -663,10 +698,13 @@ namespace TensorSharp.Models
             return b.Reshape(b.Cont(b.Permute(o, 0, 2, 1, 3)), d * heads, rows);
         }
 
+        /// <summary>The score bytes one attention piece may hold (default 256 MiB; probes vary it).</summary>
+        public long AttentionScoreBudgetBytes { get; set; } = AttentionScoreBudget;
+
         private int QueryChunk(int n)
         {
             long perRow = (long)Heads * n * sizeof(float);
-            long rows = AttentionScoreBudget / perRow / 64 * 64;
+            long rows = AttentionScoreBudgetBytes / perRow / 64 * 64;
             return rows >= n ? n : (int)Math.Max(64, rows);
         }
 
