@@ -305,8 +305,10 @@ namespace TensorSharp.GGML
             }
         }
 
-        /// <summary>ggml_cuda hands a whole-layer stage's kept rows to another device's stage without the host: a peer copy
-        /// ordered on the two devices' streams (TSGgml_GraphHandOff), which the next stage's graph copies into its input.</summary>
+        /// <summary>ggml_cuda hands a whole-layer stage's kept rows to another device's stage without the host (TSGgml_GraphHandOff,
+        /// the direct-CUDA executor's CudaStageLink rules): peer to peer where the pair passes the peer self-test, else through
+        /// one reused page-locked buffer a pair, ordered on the two devices' streams; the next stage's graph copies them into
+        /// its input.</summary>
         public bool HandsOffTo(IAllocator target) => Backend == GgmlBackendType.Cuda && target is GgmlAllocator;
 
         public Tensor HandOff(Tensor rows, IAllocator target, out GraphHandOffPath path)
@@ -314,13 +316,13 @@ namespace TensorSharp.GGML
             path = GraphHandOffPath.None;
             if (!HandsOffTo(target) || rows?.Storage is not GgmlKeptOutputStorage kept) return null;
             var allocator = (GgmlAllocator)target;
-            IntPtr handle = kept.Graph.HandOff(kept.Output, allocator.DeviceId);
+            IntPtr handle = kept.Graph.HandOff(kept.Output, allocator.DeviceId, out int how);
             if (handle == IntPtr.Zero) return null;
             long count = rows.ElementCount();
             var storage = new GgmlHandedRowsStorage(allocator, count, handle);
             try
             {
-                path = rows.Storage.Allocator is GgmlAllocator from && from.DeviceId == allocator.DeviceId ? GraphHandOffPath.SameDevice : GraphHandOffPath.Peer;
+                path = how switch { 1 => GraphHandOffPath.SameDevice, 3 => GraphHandOffPath.HostStaged, _ => GraphHandOffPath.Peer };
                 return new Tensor(rows.Sizes, rows.Strides, storage, 0);
             }
             finally

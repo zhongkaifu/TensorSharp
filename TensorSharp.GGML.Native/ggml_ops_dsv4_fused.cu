@@ -1542,12 +1542,110 @@ static cudaStream_t tsg_cuda_backend_stream(ggml_backend_t cuda_backend, int * d
 
 static void tsg_cuda_rows_sweep();
 
-void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * src, ggml_backend_t dst_backend)
+// A pair of devices a stage's rows cross, as the direct-CUDA executor's CudaStageLink: peer to peer where both devices report
+// peer access and a round trip through it reads back what was written (the peer self-test), else through one reused
+// page-locked host buffer; either way ordered on the two devices' streams by events, the host waiting for nothing.
+struct tsg_cuda_link
+{
+    int from = -1, to = -1;
+    bool peer = false;
+    cudaEvent_t produced = nullptr;   // on `from`: the rows (or their staged copy) are ready
+    cudaEvent_t consumed = nullptr;   // on `to`: the copy out of them is done (the source and the buffer may be reused)
+    void * staging = nullptr;
+    size_t staging_bytes = 0;
+    bool consumed_recorded = false;
+};
+
+static std::mutex tsg_cuda_links_mu;
+static std::vector<tsg_cuda_link *> tsg_cuda_links;
+
+static bool tsg_cuda_peer_round_trip(int a, int b)
+{
+    const size_t n = 1 << 16;
+    std::vector<uint32_t> pattern(n), back(n, 0);
+    for (size_t i = 0; i < n; i++) pattern[i] = uint32_t(i * 2654435761u + uint32_t(a) * 97u + uint32_t(b));
+    void * da = nullptr, * db = nullptr;
+    bool ok = false;
+    if (cudaSetDevice(a) == cudaSuccess && cudaMalloc(&da, n * 4) == cudaSuccess && cudaSetDevice(b) == cudaSuccess
+        && cudaMalloc(&db, n * 4) == cudaSuccess)
+    {
+        ok = cudaSetDevice(a) == cudaSuccess && cudaMemcpy(da, pattern.data(), n * 4, cudaMemcpyHostToDevice) == cudaSuccess
+             && cudaMemcpyPeer(db, b, da, a, n * 4) == cudaSuccess && cudaSetDevice(b) == cudaSuccess
+             && cudaMemcpy(back.data(), db, n * 4, cudaMemcpyDeviceToHost) == cudaSuccess && back == pattern;
+    }
+    if (da != nullptr) { cudaSetDevice(a); cudaFree(da); }
+    if (db != nullptr) { cudaSetDevice(b); cudaFree(db); }
+    cudaGetLastError();
+    return ok;
+}
+
+static tsg_cuda_link * tsg_cuda_link_for(int from, int to)
+{
+    std::lock_guard<std::mutex> lk(tsg_cuda_links_mu);
+    for (tsg_cuda_link * l : tsg_cuda_links)
+        if (l->from == from && l->to == to) return l;
+    auto * l = new tsg_cuda_link();
+    l->from = from;
+    l->to = to;
+    const char * why = "one device";
+    if (from != to)
+    {
+        const char * off = std::getenv("TENSORSHARP_TP_DISABLE_P2P");
+        int forward = 0, backward = 0;
+        if (off != nullptr && off[0] == '1') why = "TENSORSHARP_TP_DISABLE_P2P=1";
+        else if (cudaDeviceCanAccessPeer(&forward, from, to) != cudaSuccess || cudaDeviceCanAccessPeer(&backward, to, from) != cudaSuccess
+                 || forward != 1 || backward != 1)
+            why = "the devices report no peer access";
+        else
+        {
+            // Enable both ways (ggml-cuda may have already); only access this probe enabled is turned off again.
+            bool enabled[2] = { false, false };
+            bool failed = false;
+            const int pair[2] = { from, to };
+            for (int i = 0; i < 2 && !failed; i++)
+            {
+                cudaSetDevice(pair[i]);
+                const cudaError_t e = cudaDeviceEnablePeerAccess(pair[1 - i], 0);
+                if (e == cudaSuccess) enabled[i] = true;
+                else if (e != cudaErrorPeerAccessAlreadyEnabled) failed = true;
+                cudaGetLastError();
+            }
+            if (failed) why = "enabling peer access failed";
+            else if (tsg_cuda_peer_round_trip(from, to) && tsg_cuda_peer_round_trip(to, from))
+            {
+                l->peer = true;
+                why = "peer self-test passed";
+            }
+            else
+            {
+                why = "peer self-test failed";
+                for (int i = 0; i < 2; i++)
+                    if (enabled[i]) { cudaSetDevice(pair[i]); cudaDeviceDisablePeerAccess(pair[1 - i]); cudaGetLastError(); }
+            }
+        }
+    }
+    else l->peer = true;
+    CUDA_CHECK(cudaSetDevice(from));
+    CUDA_CHECK(cudaEventCreateWithFlags(&l->produced, cudaEventDisableTiming));
+    CUDA_CHECK(cudaSetDevice(to));
+    CUDA_CHECK(cudaEventCreateWithFlags(&l->consumed, cudaEventDisableTiming));
+    std::fprintf(stderr, "  Layer split (ggml_cuda): stage rows GPU %d -> GPU %d %s (%s), ordered on the devices (no host wait).\n",
+                 from, to, from == to ? "within the device" : l->peer ? "peer to peer" : "through a page-locked host buffer", why);
+    tsg_cuda_links.push_back(l);
+    return l;
+}
+
+static void tsg_cuda_rows_sweep();
+
+// Returns the rows' copy on the target device; *path: 1 within one device, 2 peer to peer, 3 through the page-locked buffer
+// (GraphHandOffPath's values).
+void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * src, ggml_backend_t dst_backend, int * path)
 {
     tsg_cuda_rows_sweep();
     int src_device = -1, dst_device = -1;
     cudaStream_t src_stream = tsg_cuda_backend_stream(src_backend, &src_device);
     cudaStream_t dst_stream = tsg_cuda_backend_stream(dst_backend, &dst_device);
+    tsg_cuda_link * l = tsg_cuda_link_for(src_device, dst_device);
     const size_t bytes = ggml_nbytes(src);
     auto * r = new tsg_cuda_rows();
     r->bytes = bytes;
@@ -1559,21 +1657,37 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
         return nullptr;
     }
     r->data = ggml_backend_buffer_get_base(r->buffer);
-    cudaEvent_t produced = nullptr;
+    const bool staged = !l->peer;
+    if (staged && l->staging_bytes < bytes)
+    {
+        if (l->staging != nullptr)
+        {
+            if (l->consumed_recorded) { CUDA_CHECK(cudaSetDevice(dst_device)); CUDA_CHECK(cudaEventSynchronize(l->consumed)); }
+            CUDA_CHECK(cudaFreeHost(l->staging));
+            l->staging = nullptr;
+            l->staging_bytes = 0;
+        }
+        const size_t size = (bytes + (size_t(1) << 20) - 1) & ~((size_t(1) << 20) - 1);
+        CUDA_CHECK(cudaSetDevice(src_device));
+        CUDA_CHECK(cudaHostAlloc(&l->staging, size, cudaHostAllocPortable));
+        l->staging_bytes = size;
+    }
     CUDA_CHECK(cudaSetDevice(src_device));
-    CUDA_CHECK(cudaEventCreateWithFlags(&produced, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventRecord(produced, src_stream));
+    if (staged) CUDA_CHECK(cudaMemcpyAsync(l->staging, src->data, bytes, cudaMemcpyDeviceToHost, src_stream));
+    CUDA_CHECK(cudaEventRecord(l->produced, src_stream));
     CUDA_CHECK(cudaSetDevice(dst_device));
-    CUDA_CHECK(cudaStreamWaitEvent(dst_stream, produced, 0));
-    if (src_device == dst_device)
-        CUDA_CHECK(cudaMemcpyAsync(r->data, src->data, bytes, cudaMemcpyDeviceToDevice, dst_stream));
-    else
-        CUDA_CHECK(cudaMemcpyPeerAsync(r->data, dst_device, src->data, src_device, bytes, dst_stream));
+    CUDA_CHECK(cudaStreamWaitEvent(dst_stream, l->produced, 0));
+    if (staged) CUDA_CHECK(cudaMemcpyAsync(r->data, l->staging, bytes, cudaMemcpyHostToDevice, dst_stream));
+    else if (src_device == dst_device) CUDA_CHECK(cudaMemcpyAsync(r->data, src->data, bytes, cudaMemcpyDeviceToDevice, dst_stream));
+    else CUDA_CHECK(cudaMemcpyPeerAsync(r->data, dst_device, src->data, src_device, bytes, dst_stream));
+    CUDA_CHECK(cudaEventRecord(l->consumed, dst_stream));
+    l->consumed_recorded = true;
     CUDA_CHECK(cudaEventCreateWithFlags(&r->written, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventRecord(r->written, dst_stream));
+    // The source's later work (its graph's next run rewrites the rows; the next copy rewrites the staging buffer) waits.
     CUDA_CHECK(cudaSetDevice(src_device));
-    CUDA_CHECK(cudaStreamWaitEvent(src_stream, r->written, 0));
-    CUDA_CHECK(cudaEventDestroy(produced));   // released once its work completes
+    CUDA_CHECK(cudaStreamWaitEvent(src_stream, l->consumed, 0));
+    if (path != nullptr) *path = src_device == dst_device ? 1 : staged ? 3 : 2;
     return r;
 }
 

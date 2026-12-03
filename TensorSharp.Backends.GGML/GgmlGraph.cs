@@ -177,8 +177,9 @@ namespace TensorSharp.GGML
         }
 
         /// <summary>A copy of kept output <paramref name="output"/> of the last run on device <paramref name="targetRank"/>, ordered
-        /// behind that run on the devices (the host waits for nothing); <see cref="IntPtr.Zero"/> where the backend cannot.</summary>
-        public IntPtr HandOff(int output, int targetRank) => GgmlNative.TSGgml_GraphHandOff(Handle, output, targetRank);
+        /// behind that run on the devices (the host waits for nothing); <see cref="IntPtr.Zero"/> where the backend cannot.
+        /// <paramref name="path"/>: 1 within one device, 2 peer to peer, 3 through the link's page-locked buffer.</summary>
+        public IntPtr HandOff(int output, int targetRank, out int path) => GgmlNative.TSGgml_GraphHandOff(Handle, output, targetRank, out path);
 
         /// <summary>Run <paramref name="node"/> for its side effect (a cache or state write).</summary>
         public void Effect(int node)
@@ -342,7 +343,7 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static partial IntPtr TSGgml_GraphHandOff(IntPtr graph, int output, int targetRank);
+        internal static partial IntPtr TSGgml_GraphHandOff(IntPtr graph, int output, int targetRank, out int path);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

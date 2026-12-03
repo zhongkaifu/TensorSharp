@@ -68,7 +68,7 @@ using namespace tsg;
 #if defined(TSG_GGML_USE_CUDA)
 // A stage's kept rows on another device (ggml_ops_dsv4_fused.cu): copied behind the source stream, bound into a graph's input
 // on its stream, read back, released.
-void* tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor* src, ggml_backend_t dst_backend);
+void* tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor* src, ggml_backend_t dst_backend, int* path);
 bool tsg_cuda_rows_bind(void* rows, ggml_backend_t dst_backend, ggml_tensor* leaf);
 void tsg_cuda_rows_download(void* rows, void* host, size_t bytes);
 void tsg_cuda_rows_free(void* rows);
@@ -3538,9 +3538,11 @@ TSG_EXPORT int TSGgml_GraphKeepOutputs(void* handle, const int* outputs, int n)
 
 // A copy of kept output `output` of the graph's last run on device `target_rank`, ordered behind that run on the devices'
 // streams (the host waits for nothing): the handle a later run's input binds (TSGgml_DeviceRowsRegister). Null where the
-// backend has no device hand-off (ggml_cuda only) or the output is not kept.
-TSG_EXPORT void* TSGgml_GraphHandOff(void* handle, int output, int target_rank)
+// backend has no device hand-off (ggml_cuda only) or the output is not kept. *path: how it moved (1 one device, 2 peer to
+// peer, 3 through the link's page-locked buffer: GraphHandOffPath), the direct-CUDA executor's rules (CudaStageLink).
+TSG_EXPORT void* TSGgml_GraphHandOff(void* handle, int output, int target_rank, int* path)
 {
+    if (path != nullptr) *path = 0;
     auto* g = static_cast<TsgGraph*>(handle);
     try
     {
@@ -3559,11 +3561,11 @@ TSG_EXPORT void* TSGgml_GraphHandOff(void* handle, int output, int target_rank)
             if (!ensure_backend()) return nullptr;
             dst = g_backend;
         }
-        void* rows = tsg_cuda_rows_hand_off(src, g->outputs[static_cast<std::size_t>(output)].tensor, dst);
+        void* rows = tsg_cuda_rows_hand_off(src, g->outputs[static_cast<std::size_t>(output)].tensor, dst, path);
         if (rows == nullptr) set_last_error("graph builder: no device memory for a stage's handed rows.");
         return rows;
 #else
-        (void) g; (void) output; (void) target_rank;
+        (void) g; (void) output; (void) target_rank; (void) path;
         return nullptr;
 #endif
     }

@@ -844,6 +844,78 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(2049, 512, 3, true)]
     public void TopK_Cuda(int cols, int k, int rows, bool ties) => CheckTopK(Cuda(), "cuda", cols, k, rows, ties, exactTies: true);
 
+    // ------------------------------------------------------------------ ggml_cuda's wide top-k (TSG_GRAPH_TOP_K) against ggml's argsort
+
+    public static IEnumerable<object[]> WideTopKCases()
+    {
+        yield return new object[] { "distinct", 5000, 512, 9 };
+        yield return new object[] { "ties", 5000, 512, 9 };            // a few levels: exact ties at the k-th value
+        yield return new object[] { "nan-inf", 3000, 256, 5 };         // NaN, +inf and -inf entries; a row all -inf
+        yield return new object[] { "k-equals-columns", 1500, 1500, 3 };
+        yield return new object[] { "k-one", 2000, 1, 4 };
+    }
+
+    /// <summary>
+    /// ggml_cuda's TopK over wide rows (more than 1,024 columns, more than one row: TensorSharp's TSG_GRAPH_TOP_K) against
+    /// ggml's own argsort of the same rows (CUB's segmented sort there): the same columns, in the same order, wherever the
+    /// values decide it (NaN first and -inf last as ggml's float keys order them, k up to every column, one pick); at exact
+    /// ties the same values, the kernel taking the lower column first (stable), and how often ggml's sort did too is printed.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(WideTopKCases))]
+    public void WideTopKOnGgmlCudaIsGgmlsArgsortHead(string mode, int cols, int k, int rows)
+    {
+        IGraphExecutor ggml = Ggml();
+        var rng = new Random(cols + 13 * k + rows);
+        var x = new float[(long)cols * rows];
+        for (long i = 0; i < x.Length; i++)
+            x[i] = mode == "ties" ? rng.Next(0, 40) * 0.25f : (float)(rng.NextDouble() * 8 - 4);
+        if (mode == "nan-inf")
+        {
+            for (int r = 0; r < rows - 1; r++)
+            {
+                x[(long)r * cols + rng.Next(cols)] = float.NaN;
+                x[(long)r * cols + rng.Next(cols)] = float.PositiveInfinity;
+                for (int j = 0; j < cols / 3; j++) x[(long)r * cols + rng.Next(cols)] = float.NegativeInfinity;
+            }
+            for (int c = 0; c < cols; c++) x[(long)(rows - 1) * cols + c] = float.NegativeInfinity;
+        }
+        float[] Program(bool topK)
+        {
+            var g = new GraphProgramBuilder(record: true);
+            int xi = Input(g, GraphFormat.F32, cols, rows);
+            int node = topK ? g.Op(GraphOp.TopK, stackalloc[] { xi }, stackalloc long[] { k })
+                            : g.Op(GraphOp.Argsort, stackalloc[] { xi }, stackalloc long[] { 1 });
+            g.Output(g.Op(GraphOp.Cont, stackalloc[] { node }), (long)(topK ? k : cols) * rows);
+            return Run(ggml, g, (xi, x))[0];
+        }
+        float[] picks = Program(topK: true), sorted = Program(topK: false);
+        int tieRows = 0, tieRowsAsGgml = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int[] mine = Enumerable.Range(0, k).Select(i => (int)picks[(long)r * k + i]).ToArray();
+            int[] theirs = Enumerable.Range(0, k).Select(i => (int)sorted[(long)r * cols + i]).ToArray();
+            Assert.Equal(k, mine.Distinct().Count());
+            float[] mv = mine.Select(c => x[(long)r * cols + c]).ToArray(), tv = theirs.Select(c => x[(long)r * cols + c]).ToArray();
+            Assert.True(mv.Zip(tv).All(p => BitConverter.SingleToInt32Bits(p.First) == BitConverter.SingleToInt32Bits(p.Second)),
+                $"{GgmlName} {mode} row {r}: the picked values are not ggml's argsort head's");
+            var row = Enumerable.Range(0, cols).Select(c => x[(long)r * cols + c]).ToArray();
+            bool tied = row.GroupBy(v => BitConverter.SingleToInt32Bits(v)).Any(gr => gr.Count() > 1);
+            if (!tied) Assert.True(mine.SequenceEqual(theirs), $"{GgmlName} {mode} row {r}: other columns than ggml's argsort head");
+            else
+            {
+                tieRows++;
+                if (mine.SequenceEqual(theirs)) tieRowsAsGgml++;
+                // The kernel's ties: the lower column first.
+                for (int i = 1; i < k; i++)
+                    if (BitConverter.SingleToInt32Bits(mv[i]) == BitConverter.SingleToInt32Bits(mv[i - 1]))
+                        Assert.True(mine[i] > mine[i - 1], $"{GgmlName} {mode} row {r}: equal values not in column order at pick {i}");
+            }
+        }
+        output.WriteLine($"{GgmlName} wide TopK {mode} [{cols}, {rows}] k {k}: values = ggml argsort head; {rows - tieRows} rows without ties id " +
+            $"for id; {tieRowsAsGgml} of {tieRows} rows with ties in ggml's own order");
+    }
+
     // ------------------------------------------------------------------ inverse RoPE
 
     /// <summary>The rotary parameter sets DeepSeek uses on its 64-dim tail: raw layers (base, no YaRN) and compressed layers

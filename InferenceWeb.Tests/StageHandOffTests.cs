@@ -88,10 +88,19 @@ public sealed class StageHandOffTests : IDisposable
     /// <summary>On two GPUs through ggml_cuda: each stage's kept rows go to the next stage's device as a copy ordered on the two
     /// devices' streams (TSGgml_GraphHandOff), which the next graph copies into its input; a stage that hands the host nothing
     /// else returns with its work queued.</summary>
+    /// <remarks>
+    /// The path each pair took (peer to peer where the pair passes the peer self-test, else the page-locked buffer: the A40
+    /// pairs of the VMs fail it) is in the output; decode steps replay their captured graphs natively (no recordings).</remarks>
     [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
     [MemberData(nameof(CudaCases))]
     public void HandingStageRowsOverOnTwoGgmlCudaGpusIsTheHostsHandOffBitForBit(string family, bool pipelined)
         => Compare(family, 2, pipelined, BackendType.GgmlCuda);
+
+    /// <summary>The same over three ggml_cuda stages (two boundaries; Gemma 4's carry crossing both).</summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 3)]
+    [MemberData(nameof(CudaCases))]
+    public void HandingStageRowsOverOnThreeGgmlCudaGpusIsTheHostsHandOffBitForBit(string family, bool pipelined)
+        => Compare(family, 3, pipelined, BackendType.GgmlCuda);
 
     /// <summary>The same through the page-locked buffer on a pair that copies peer to peer (forced; elsewhere it is the path).</summary>
     [MultiCudaTheory(2)]
