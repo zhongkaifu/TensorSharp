@@ -600,10 +600,9 @@ source's two caches (extra caches of its first reader there) and writes the rows
 by `EmitStageExtra` (every row, a replay's skipped positions included); a YOCO cut runs inside the replay layer's stage.
 Two and five stages answer as one device bit for bit on the managed CPU (with YOCO).
 
-**Open for S8 (must be implemented there):** the **candidate filter's mask across a stage boundary** - S3 refuses a step
-that needs it (S3-6: past 16,384 compressed rows on the released checkpoints, 520 on the fixture), so a layer split cannot
-serve contexts beyond about 16K tokens (the 1017's candidate source, layer 20, compresses at ratio 1) until S8 carries the mask (the selected block ids a row) in
-`EmitStageExtra`; TP (per-rank graphs: the replay cut, Engram rows and the index-group carry on ranks; ranks run exact
+**Open for S8 (must be implemented there):** ~~the **candidate filter's mask across a stage boundary**~~ (S3-6) - done in
+S5 (S5-4, 4b910c61): the candidate source's pooled block scores cross in `EmitStageExtra` and a later stage keeps the same
+blocks, so a layer split serves contexts past 16K tokens; TP (per-rank graphs: the replay cut, Engram rows and the index-group carry on ranks; ranks run exact
 prefill today, said once); host experts with the clamp (the seam's kind 4, and S1a's refusal of owned nodes beside host
 pauses); the Engram tables priced by the placement planner (today the family's rule, S3-4).
 
@@ -703,6 +702,21 @@ reuse) identically; on V4.1 the reused turns 2-5 part from a whole-prompt prefil
 boundaries, S4-1); their near-tie classification, a YOCO-off pair, V4's replay and the greedy concurrent-vs-sequential arms
 (runtime and legacy; the first arm's texts parted at word choices with no leak on the CUDA synthetic) are in the S4 report.
 
+### 7.5 S5 status: CUDA and performance (in progress)
+
+**Runtime and family changes:**
+
+| Piece | Where | What it does |
+|---|---|---|
+| Decode steps advance | `DeepSeek4RuntimeModel.Advance.cs`, refills at every family input (`.Attention.cs`, `DeepSeek41RuntimeModel*.cs`), `StandardDecoderModel.StageExtraOfRun` | DeepSeek declares `DecodeStepsAdvance`: a decode step runs as the kept step of its shape a position on (no emission, signature or build). Every family input of a step of few rows follows its sequences' positions (`Follow`/`FollowF16`/`FollowF32`/`FollowRows`/`Stays` over `RefillOnAdvance`); where a trace would make another graph (another raw extent or compressed-row bucket, a selection or V4.1's candidate filter turning on, the first compressed row becoming visible: the inputs' lengths and `AdvanceKey`) the step is traced. A one-row step pools one compressor block at every position (the window ending at its row, into its block's cache row, which no row sees before the boundary step writes it again) and the ring read is a whole window, so the steps between boundaries share a graph; V4.1 over a layer split refills its mirrors from the run's stage extra (`StageExtraOfRun`). Advanced == traced bit for bit (`DeepSeekRuntimeDecodeAdvanceTests`, managed, ggml_cpu, ggml_metal; one, two and three stages; eight sequences at their own positions) |
+| `GraphProductPrecision.ExactRows` | `GraphProgram.cs`, `GraphStep.MatMul`, `ggml_ops_graph_builder.cpp` (`exact_rows_product`), `ggml_ops_dsv4_fused.{h,cu}`, `ggml_ops_dsv4_fused_cpu.cpp` | S4-11's exact float rows on ggml_cuda through a TensorSharp-owned node (`TSG_GRAPH_ROWS_PRODUCT`, the fused-op backend): every output reduced in one order fixed by K (2,048-input parts; lane l of 32 sums its input pairs 2l, 2l+1, 2l+64, ... with fmaf; a shuffle-down tree; the parts in order) at any column count, decode rows included; a tile of up to 32 columns reads each weight once (up to 4 columns: a warp a row and part, no tile). F32, F16 and BF16 weights; the CPU reference is the same order. The other GGML backends keep the per-column form (unchanged) |
+| Compressed rows in 256-row multiples on ggml_cuda | `DeepSeek4RuntimeModel.Attention.cs` (`CompressedRowAlignment`) | the keys [raw cells \| compressed rows] are a whole number of ggml-cuda's flash-attention strides, so V4 takes ggml's D=512 flash attention (as the legacy's power-of-two buckets did) instead of the explicit F32 product, and a decode graph changes every 256 compressed rows instead of 16. Elsewhere 16 (the Mac lanes' numbers unchanged) |
+| V4's selecting layers bound their keys on ggml_cuda | same | `KV_MAX` = window + top-k on a selecting CSA layer: ggml's sparse flash attention attends a decode row's finite keys only, from 4,096 keys (the legacy's decode gathered [raw \| top-k] rows) |
+| V4.1's candidate filter across stages | `DeepSeek41RuntimeModel.Stages.cs` (`CandidateRecords`, `CarriedCandidateMask`), `.Attention.cs` | the candidate source's pooled block scores reach the later stages in the stage extra; a layer split serves contexts past 16,384 compressed rows (S3 refused them, S3-6) |
+
+Measurements, before/after per lane, memory and quality: §6.2/§6.3 tables in the S5 report (scratch `dsv4/s5-report.md`),
+summarised here when the stage closes.
+
 ## 8. Decisions
 
 Decided by the coordinator on 2026-12-02/03 (binding for every stage): D1-D15 as recommended, with D3's fallback (an
@@ -739,7 +753,7 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S3-3 | The V4.1 gate allowances 5 and 6 of §6.1 | the trained cache rounding makes outputs step functions (evidence there); the design's F32 bounds assumed agreement to float rounding, which no second implementation of V4.1 has |
 | S3-4 | Engram tables: gathered in the graph (quantized `GetRows`) when they total at most 1 GiB or a quarter of the device, else on the host (dequantized F32 rows, the table host-only and warmed) | D8 removed the override; until S8/S9 price the tables in the plan this is the family's rule (host on the 1017's 135 GB table, device on the fixtures); both paths are bit-identical (test) |
 | S3-5 | The 4-GPU quality run uses the runtime's **layer split** with the V4.1 stage state (carry + mirrors), not host experts | host experts with the clamp need the seam's kind 4 and lifting S1a's refusal of owned nodes beside host pauses; the layer split needed only family code plus two small runtime hooks |
-| S3-6 | The candidate filter's mask across a stage boundary is **refused** (NotSupportedException naming the layers) | it is inactive below 16,384 compressed rows on the released checkpoints (the quality run's 4,608 context never needs it); carrying 2,048 block ids a row is S8's |
+| S3-6 | The candidate filter's mask across a stage boundary is **refused** (NotSupportedException naming the layers) | it is inactive below 16,384 compressed rows on the released checkpoints (the quality run's 4,608 context never needs it); carrying 2,048 block ids a row is S8's. **Done in S5 (S5-4)** |
 | S3-7 | V4.1's attention on ggml_cuda is TensorSharp's exact F32 attention (`GraphAttentionPrecision.ExactF32`, the legacy's kernels and sparse-prefill policy); F32 checkpoints take exact expert, head and indexer-key products too (`ExactFloatRowProducts`) | the one real-weight product whose precision differed from the legacy's; with it the F32 gate passes as written and the runtime's CUDA chunking spread equals the legacy's |
 | S3-8 | Real-weight greedy behaviour is judged by the paired teacher-forced comparison against a legacy arm that changes arithmetic (2 layers' experts on the host), not by the 0.05-nat first-parting rule | the legacy's own arms part hard on 8 of 14 texts as soon as their arithmetic differs; the frozen server texts are penalised samples |
 | S3-9 | On ggml_cuda the host- and device-gathered Engram placements are compared to F32 rounding on the F32 fixture (bit for bit elsewhere) | ggml-cuda fuses by node order between TensorSharp's own nodes; with fusion off the placements are bit-equal |
@@ -759,6 +773,15 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S4-9 (coordinator) | Keep the 641-position compressor-ring reach (S4-2); it counts in S9's memory gate (<= legacy + 5% at the same context and slot count), and S9 trims it if over | S6's rejections and re-rendered turns need the reach; the cost is V4-0731's (~190 MB a slot) |
 | S4-10 (coordinator) | Merges: S3 cherry-picks 8b80d41e + 9b5b26da and re-runs its real-weight verdicts; then wip/dsv41, wip/dsv4-serve and S7's branch merge in that order, the full suites at the merged head. The S0 driver's sampling (dsdrv sent only temperature 0: the server's top_k 40 / top_p 0.9 / repeat_penalty 1.1 applied) is documented by the baseline agent, with no legacy re-runs | the pipelined-prompt fixes change S3's layer-split runs; S4's serving runs send plain greedy requests (s4drv `GREEDY`) |
 | S4-11 | Every float projection's rows exact where a backend's product changes precision with the step's row count: `ExactFloatRowProducts` takes F16 / BF16 matrices too (each column its own mat-vec over F32 activations); V4 declares it on ggml_cuda, V4.1 on every GGML GPU backend (as S3 had it) | the first real-weight concurrency arm parted at 0.2-1.2 nat (S4-7's bug): on ggml_cuda an F32 product of 4+ rows runs on TF32 tiles (1-3 rows: F32 mat-vecs) and a BF16 product of 2+ rows rounds its activations to BF16 (the 1017's compressors and indexer projections are BF16), so a request's arithmetic followed its companions'; content independence was bit-exact throughout. V4 on Metal / Vulkan keeps the legacy's products (exact there moved V4's frozen Metal gates to 1e-3 .. 4e-3: a gate decision) |
+
+**Taken in S5** (stage agent, for the coordinator's review):
+
+| # | Decision | Why |
+|---|---|---|
+| S5-1 | A one-row step pools one compressor block at every position, into the cache row of the block its row is in | the decode steps between block boundaries share one graph and advance; a traced step's logits are unchanged bit for bit (that row is attended by no row before its boundary step writes it again) |
+| S5-2 | ExactRows: one reduction order fixed by K (2,048-input parts, 32 fmaf lanes on input pairs, shuffle-down tree, parts in order) for every column count, decode rows included, on a TensorSharp-owned ggml_cuda node | S4-11's property (a request's row computes what it computes alone) at a weight read once a tile of columns instead of once a column (the 1017's router, 7.5 MB F32, had been read 512 times a 512-row step); the launch shape never changes the bits (tested at 1-37 columns against the order in C#) |
+| S5-3 | Compressed rows read in 256-row multiples on ggml_cuda only | ggml-cuda's D=512 flash attention needs n_kv % 256 (V4's explicit F32 fallback was the slow path) and decode graphs change 16x less often; the Mac lanes' frozen numbers stay |
+| S5-4 | V4.1's candidate filter crosses a layer split's stages: the candidate source's pooled block scores [blocks, count] ride the stage extra (records of the mirror rows' width, source field -1); a later stage's index layers keep the same best blocks of them (S3-6's open item, moved from S8 to S5 by the coordinator: the 16K bench on ggml_cuda ls4 aborted there) | the scores are what the source's TopK + TopKMask read, so the later stage's mask is the source's bit for bit (staged == one device on the sparse case at five stages, YOCO on and off); the block ids alone could not drop a block of -inf rows as the mask does |
 
 ## 9. Options and settings
 
