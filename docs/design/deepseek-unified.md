@@ -1,0 +1,566 @@
+# DeepSeek V4 / V4.1 on the unified runtime and tensor executors
+
+Status: design, plus stage S0's Mac part (synthetic fixtures and the legacy's outputs frozen per Mac lane,
+[§5](#5-the-legacy-baseline-stage-s0)). Written 2026-12-02 on `feature/deepseek-unified`, cut from `origin/main` b3eff80e.
+ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with `TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about
+TensorSharp comes from the code at b3eff80e; statements about the CUDA lanes come from earlier campaigns' records
+(`docs/models/deepseek41.md`, `docs/deepseek41_validation.md`) until stage S0's VM part re-measures them on 2x (4x A40).
+
+This document covers one piece of work, in stages:
+
+1. Move DeepSeek V4 (GGUF `deepseek4`) and V4.1 (`deepseek41`, the 1017 checkpoints included) onto the shared decoder
+   runtime ([unified-execution.md](unified-execution.md): `StandardDecoderModel`, the graph IR in `TensorSharp.Core/Graph`,
+   the executor plugins): text, vision, DSpark speculation, layer split, tensor parallelism, host experts, multi-node,
+   KV reuse, concurrent requests, every serving surface.
+2. Show that it has no quality or performance regression against today's engines on every backend they serve.
+3. Delete the legacy engines (managed, native ggml, direct CUDA), their exports, switches and settings; retired names go
+   through the removed-names registry as hard errors naming the replacement.
+
+[§1](#1-todays-deepseek-path) is today's path, [§2](#2-inventory-and-gaps) the inventory and gaps,
+[§3](#3-design) the design per gap, [§4](#4-per-executor-lowering) the lowering per executor,
+[§5](#5-the-legacy-baseline-stage-s0) the baseline, [§6](#6-gates) the gates, [§7](#7-stages) the stages,
+[§8](#8-decisions) the decisions, [§9](#9-options-and-settings) the option clean-up, [§10](#10-tests) the test plan and
+[§11](#11-hardware-risks-and-open-questions) hardware, risks and open questions.
+
+---
+
+## 1. Today's DeepSeek path
+
+Both architectures are served by one bespoke family, `DeepSeek4Model` (`DeepSeek41Model` adds vision), which hands the
+whole forward to one of three engines picked by `--backend` alone (`DeepSeek4Model.cs:148-295`; there is no switch):
+
+| `--backend` | Engine | V4 | V4.1 |
+|---|---|---|---|
+| `cpu` | `DeepSeek4CpuExecutor` (pure C#, one sequence, no slots) | yes | yes; no truncation, retention, DSpark, YOCO, vision |
+| `ggml_cpu` | native `ggml_ops_deepseek4.cpp` (`TSGgml_Dsv4*`) on one CPU device | yes (DSpark ignored) | yes, DSpark and vision included |
+| `ggml_cuda` | native, layer split up to 8 GPUs, fused custom ops, owned F32 attention | layer split, DSpark, `--n-cpu-moe`, slots | the serving path: layer split, routed-MoE `--tp 2..8`, multi-node, DSpark, vision, YOCO |
+| `ggml_vulkan` | native, arch ops on the CPU backend | layer split | refused unless `TS_DSV41_ALLOW_NON_CUDA_GPU=1` |
+| `ggml_metal` | native, arch ops on the CPU backend; the managed side opens a ggml_cpu context | not refused (contract omits it) | refused unless `TS_DSV41_ALLOW_NON_CUDA_GPU=1` |
+| `cuda` | `DeepSeek4CudaExecutor` -> `Dsv4CudaEngine` (direct CUDA) | layer split, slots, V4 DSpark | layer split, multi-node layer split, slots, truncation, retention; V4.1 DSpark and YOCO refused |
+| `mlx` | none (V4 falls through to the native loader, unrefused; V4.1 refused) | - | - |
+
+Sizes: managed family 7,834 lines (`TensorSharp.Models/Models/DeepSeek4/`, 17 files), GGML bindings 427, DeepSeek-only
+native code 16,478 lines (+ 10,936 in 22 native test files), the direct-CUDA engine 7,579 (`Dsv4Kernels.cs` 1,557 of
+them is shared), the `tensorsharp_dsv4_kernels.cu` module 7,297 (mostly shared, [§3.15](#315-the-direct-cuda-engine-and-the-shared-kernels)),
+about 45 DeepSeek test classes, 30 `eng/` tools. The chat surface (`ChatTemplate.DeepSeek41.cs`, the V4 renderer in
+`ChatTemplate.cs`, `DeepSeek41OutputParser.cs`, `DeepSeek4OutputParser`, `DeepSeek41ToolGrammar.cs`, the protocols in
+`ChatProtocolRegistry.cs`, `OpenAIChatAdapter.DeepSeek41Tools.cs`, image/video/audio request plumbing) is host-side and
+stays unchanged.
+
+Real checkpoints: V4 Flash (284B parameters, 256 routed experts top 6 + 1 shared, compress ratios 0/4/128, hash-routed
+first layers, the HC head mixer); V4.1 Flash and Flash-1017 (40 layers, 384 experts top 6 + shared, 2 raw + 18 ratio-2 + 20 ratio-1
+layers, Engram on layers 1 and 14, delayed HC gates, cache quantization, candidate filtering). Both use one 512-wide shared
+K=V head with sinks, a 128-token raw window, a lightning indexer (64 heads of 128) and 4 hyper-connection streams.
+
+## 2. Inventory and gaps
+
+"Runtime today" is `StandardDecoderModel` + the IR at b3eff80e. Gap ids point at [§3](#3-design).
+
+| Mechanism | Legacy (where) | Runtime today | Gap |
+|---|---|---|---|
+| **mHC**: 4 streams; per block `mixes = fn · rms(flat)`, pre = σ(·)+ε, post = 2σ(·), comb = softmax + ε then Sinkhorn (20 iterations); collapse; post = x·post + comb·residual | native `build_hc_pre` (ggml `dsv4_hc_comb` always; `dsv4_hc_pre/post` after a load probe) + fused `HC_GATES`; managed `HcPre/HcPost`; CUDA `HcMixPartials`/`HcPreFinish` | HC hooks (`EmitStreamInput`, `EmitBlockInput/Output`, `EmitStreamOutput`, `StreamWidth`), Qwen4Exp's low-rank sigmoid HC as ops + `HcRead/HcScatter/HcMix` fusions; no Sinkhorn | G1 |
+| V4 HC head mixer (`output_hc_fn/base/scale`); V4.1 delayed gates (a block collapses with the previous block's pre gate; layer 0 the stream mean; the head with the last FFN gate) | native `build_hc_head`, `delayed_pre`; crosses pipeline boundaries as "gates" | stage carry hooks (`EmitStageCarry`/`TakeStageCarry`) | G1 |
+| **Attention**: q low-rank (`wq_a`, norm, `wq_b`), V4 per-head weightless q RMS, one 512-wide K=V head (`wkv`, `kv_a_norm`), RoPE on the last 64 dims (raw: base, no YaRN; compressed: `compress_rope_freq_base` + YaRN), sinks, inverse RoPE on the output, grouped output LoRA (`wo_a` by group, `wo_b`) | native `build_attention(_v41)` + fused `ATTN_PREP/FINISH`; owned F32 attention (`TSG_ATTN_F32_*`, `mqa_partial_kernel`) on CUDA | `EmitQueryKey`, `AttentionSinksWeight`, `EmitAttentionProjections/Core/Output` seams, `FlashAttnExt` (sinks), `RopeExt`; K and V are separate caches | G2 |
+| **Raw SWA ring** (`pad256(window + ubatch)` rows, F16; V4.1 FP8-rounded) | native `raw_k` per layer | sliding rings (`SlidingRings.cs`, R = W + 512) | G3 (K=V: one tensor) |
+| **Compressed caches**: V4 CSA (ratio 4, overlapping coff 2, APE, `n_ctx/4` rows) and HCA (ratio 128); V4.1 ratio 1/2 shared by KV-source layers; indexer key caches (`lid_k`) | native `run_compressor`, fused `COMPRESS`; `csa_k`, `hca_k`, `lid_k` | `KvSourceLayer` (KV sharing), `ExtraKeyCacheWidth` (QSA's extra key cache) | G3, G4 |
+| **Compressor state rings** (`[2·head, 9+extra]` kv/score F32 per CSA layer; `[head, 129+extra]` HCA; V4.1 `[head, 3+extra]`) with a -inf score row | native `comp_state_*`, persisted per ubatch | recurrent state beside the KV cache (`CreateRecurrentState`, `DeviceGdnState`) | G3, G4 |
+| **Lightning indexer + top-k**; V4.1 MXFP4 indexer queries; skipped below the budget | ggml `lightning_indexer`, `argsort_top_k`; `TOPK_MASK` fused or decomposed | `GraphOp.LightningIndexer`, `TopK`, `TopKMask` (Qwen4Exp QSA), `AttentionKvMax` | G5 |
+| **V4.1 candidate block filtering** (block max-pool, newest block +inf, top 2048 blocks of 8, mask for later index layers) | fused `CANDIDATE_SCORES/MASK` | none | G5 |
+| Sparse decode gather (`KGATHER`, raw compaction), owned sparse prefill | fused, CUDA only | none (masked dense attention; Metal's `tsm_qsa_attn` compact attention for QSA) | G5 (perf) |
+| **V4.1 cache/activation quantization**: mode 0 FP8 E4M3/E8M0 block 32 (raw K, DSpark rings), 1 MXFP4 (indexer q/k), 2 NVFP4 E4M3-scaled block 16 (compressed K); BF16 rounding around; stored F16 | `dsv41_quant.h`, fused `DSV41_FUSED_QUANT` (CPU, CUDA) | `Cast` F16/F32 only | G6 |
+| **MoE**: sqrt(softplus) routing in F32, bias for selection only, weights from the unbiased scores, normalized (floor 6.1e-5), x`expert_weights_scale`; hash layers route by `ffn_gate_tid2eid[token]`; clamped SwiGLU (`swiglu_clamp_exp/shexp`); ungated shared expert | native `build_moe` + fused `MOE_TOPK/WEIGHTS/EXPERT_REDUCE/SWIGLU_CLAMP`; CUDA `MoeSelect(RouterSqrtSoftplus)` | `EmitMoe`: softmax, `TopK`, renormalize; `RoutedExperts`/`MoeSelect` fusions softmax-only; host experts kinds SwiGLU/OAI/GeGLU/relu² | G7 |
+| V4.1 visual router bias (`exp_probs_b_vl`: image rows select with another bias) | native, image ubatches unfused | none | G7, G11 |
+| **Engram** (V4.1 layers 1/14): n-gram hashes of compressed token ids (per-slot history, -1 for image rows), table rows (host mmap or device `get_rows` on Q2_K..Q5_K rows), q/k gate, `x + value·gate`; combined llama.cpp layout sliced per layer; background warming | native `build_engram`, `dsv41_engram*.h`; managed `Dsv41EngramData` | Qwen4Exp PLE: host rows as a step input, n-gram history as slot state (`EmitLayerPrologue`, `StepTokens`) | G8 |
+| **YOCO** bounded replay (V4.1 default, keep 140: replay layers prefill only a call's last 140 rows; approximate, +0.6% ppl) | native `dsv41_yoco.h` | `PruneStepRows` (last-layer pruning) | G9 |
+| **DSpark**: V4 `mtp.*` drafter (HC stages, `main_proj` over target features, Markov + confidence heads, V4 `hc_head`); V4.1 `deepseek41-dspark` and the 1017's `dflash`-arch MoE drafter | native `build_dspark_*` (ring update in the trunk graph); CUDA `Dsv4CudaEngine.Dspark` (V4) | shared DFlash/DSpark block drafter (dense backbone, Markov head, sinks), `FamilyBlockDrafter` (Inkling 2), batched verify | G10 |
+| **Vision** (V4.1): ViT (2D RoPE, BF16 rounding), aligner, span = START + rows·(cols+NEWLINE) + END; image token 129264; companion or llama.cpp mmproj | native `ggml_ops_deepseek41_vision.cpp`, `DeepSeek41ImageProcessor` (managed, stays) | media queue (`StandardDecoderModel.Media.cs`), graph towers (Glimmer/Muse Spark `NetworkGraph`) | G11 |
+| Video (frames as timestamped images), audio (refused) | chat level | chat level | none |
+| **Tensor parallelism**: V4.1 routed-MoE TP (experts' width sharded, attention/shared expert on the layer device, host-staged exchange, `TSG_DSV41_TP_MOE`); V4 refuses `--tp` | `ggml_ops_deepseek41_tp*.{cpp,cu}` | per-rank graphs (`EmitRankedStep`, `AllReduce`), heads + experts sharded, replicated HC/indexer (Flash Next) | G12 |
+| **Layer split** (up to 8 GPUs) with V4.1 cross-stage state (delayed gates, KV mirrors of shared caches, top-k, candidate mask); multi-node layer split (`TSLAYER1` wire) and V4.1 multi-node TP | native `pack`, `layer_pipeline/transfer.inc`, mirrors; CUDA `LayerSplit.cs`, `Distributed.cs` | whole-layer stages (`DeviceMesh`, `PlanCudaStages`), stage carry, distributed layer split (`ForwardLayerPipeline`, mixed node shapes) | G12 |
+| **Host experts** `--n-cpu-moe` / auto; V4.1 CPU lane with lookahead; Engram and experts priced into the split | native `build_moe_host`, `dsv41_host_lane_cpu`, `dsv4_ubatch_plan.h` | `GraphOp.MoeHostExperts` (GGML `HostMoeSegment`, tiers, read-ahead), `ExpertPlacement` planner | G12 |
+| **Slots** + token-batched decode (2..16 rows), rewind checkpoints, truncation alignment (lcm of ratios), retention (`TS_DSV41_RETAINED_CACHE_MB`), radix prefix cache (`CanRewindPrimary`, `MinTailPrefillTokens` 2) | native slots; `PerSeqCache/RetainedCache/PrefixCache` partials | the unified step (slots, batching, checkpoints, prefix cache, retention, checkpoint files) | G13 |
+| KV dtype: F16 forced, q8_0/q4_0 refused | `DeepSeek4Architecture` | runtime KV dtypes (F16, F32, q8_0, q4_0 with executor support) | G13 |
+| Thinking budget, tool calling, JSON grammar | chat level | chat level | none |
+| Graph cache (LRU by bytes), device-OOM avoidance (a ggml OOM is a segfault) | native `dsv4_trim_graph_cache` | runtime graph caches, `GpuMemoryBudget`, device room checks | G14 |
+| Load: contiguous per-thread reads, page-cache drop, pread warming of host experts and Engram, `MADV_RANDOM` after warming | native loader, `dsv4_file_warm.h` (shared with GLM/MiniMax/Muse Spark) | shared GGUF loading, `MappedTableWarm`, weight preload | G14 |
+| Direct CUDA engine | `Dsv4CudaEngine` + `Dsv4Kernels` | `CudaGraphExecutor` (uses `Dsv4Kernels` for MoE, dense rows, GEMV already) | G15 |
+
+## 3. Design
+
+Two runtime families replace `DeepSeek4Model`: `DeepSeek4RuntimeModel` (V4) and `DeepSeek41RuntimeModel : DeepSeek4RuntimeModel`
+(V4.1, vision through `IVisionCapableModel`), under `TensorSharp.Models/Models/DeepSeek4/Runtime/`. They declare
+`RequiresGraphs` (as Flash Next and Inkling 2 do: no per-op layers for a family the per-op path does not implement; every
+executor plugin runs graphs) and `ServingContract.SharedRuntime(hasRoutedExperts: true)`. Everything below is either a
+family hook, a new IR op that every executor lowers, or a fused region whose ops stay the reference.
+
+### 3.1 G1: hyper-connections with Sinkhorn mixing
+
+New IR ops with ggml's semantics (upstream bb877c0c has them on CPU, CUDA, Metal, Vulkan and SYCL; OpenCL lacks
+`DSV4_HC_COMB`):
+
+| Op | Semantics (ggml.h) | GGML | managed / MLX | CUDA executor |
+|---|---|---|---|---|
+| `HcComb(mixes, scale, base, eps, iters)` | `[(2+hc)·hc, n]` -> `[hc, hc, n]`: softmax over dst + ε, then column/row normalization `iters - 1` times | `ggml_dsv4_hc_comb` | host loop (Core reference; MLX: a small Metal kernel or the host loop, measured) | `ts_dsv4_hc_gates_comb` (shared with GLM) |
+| `HcPre(x, weights)` | `[n_embd, hc, n] x [hc, n] -> [n_embd, n]` | `ggml_dsv4_hc_pre` | `Mul` + `SumRows` view composite | `ts_dsv4_hc_collapse` |
+| `HcPost(x, residual, post, comb)` | `x·post[dst] + Σ_src residual·comb[dst,src]` | `ggml_dsv4_hc_post` | composite (`Mul`, `MulMat` over the stream axis, `Add`) | `ts_dsv4_hc_post` |
+
+The family writes, on the existing HC hooks: `EmitStreamInput` = hc copies of the embedding; `EmitBlockInput` = flat RMS
+norm, `fn` product (F32 accumulation), the gate affine (`hc_*_scale` [3], `hc_*_base`), `Sigmoid`/`ScaleBias`, `HcComb`,
+`HcPre` (V4: this block's pre gate; V4.1: the previous block's, the stream mean for layer 0), then the block's norm;
+`EmitBlockOutput` = `HcPost`; `EmitStreamOutput` = V4's head mixer (`output_hc_*`) or V4.1's collapse with the last FFN
+gate. A decode/prefill fused region `GraphFusion.DsvHcPre` (rms + fn + gates + comb + collapse, the two-kernel
+`HcMixPartials`/`HcPreFinish` form that was 19% of direct-CUDA decode) is added only where S5 measures a win; the ops are
+the reference. V4.1's delayed gate crosses a stage boundary through `EmitStageCarry`/`TakeStageCarry` (`[hc, rows]`), and
+the multi-node pipeline's payload carries it (G12). Prerequisite check in S1: ggml's `supports_op` for `DSV4_HC_*` per
+shape on Metal and Vulkan (the legacy's comments say CPU/CUDA only; they predate bb877c0c). The legacy uses upstream
+`dsv4_hc_comb` always and `dsv4_hc_pre/post` after a load-time probe, so the GGML lowering is the legacy's own arithmetic.
+
+### 3.2 G2: attention
+
+Family hooks over the existing seams, no new op:
+
+* **Query:** `wq_a` -> `RmsNorm(attn_q_a_norm)` -> `wq_b`; V4 adds a weightless per-head RMS. RoPE (`RopeExt`, NeoX on the
+  last 64 dims through a view) with the layer's parameter set: raw layers `rope.freq_base` without YaRN, compressed
+  layers `compress_rope_freq_base` + YaRN. The family keeps `q_a` (the low-rank row) as a named value: the indexer reads it.
+* **Key = value:** one 512-wide head (`wkv`, `kv_a_norm`, RoPE on the tail; V4.1 `QuantRound` mode 0, G6). A new runtime
+  flag `ValueIsKey` makes a layer's V cache a view of its K cache (no second tensor; slot sizing, copies, checkpoints and
+  `KvBlockTransfer` count one), and `FlashAttnExt` reads K for V (ggml accepts the same tensor; the tensor executors get
+  the same view). This halves the cache against a naive port and matches the legacy's bytes.
+* **Sinks:** `AttentionSinksWeight` (`attn_sinks`), already lowered (`flash_attn_ext_add_sinks`, the managed/MLX
+  `FlashAttentionWithSinks`).
+* **Inverse RoPE on the output:** `RopeExt` at negated positions. ggml's `rope_ext_back` (what the legacy calls) is
+  `mscale·R(-θ)`, and `rope(-p)` is the same rotation with the same YaRN mscale; S1 proves them equal per executor
+  (positions are I32, negative values are accepted by every lowering - checked in S1, else a `Inverse` flag on `RopeExt`
+  lowered to `ggml_rope_ext_back` on GGML).
+* **Grouped output LoRA:** `wo_a` viewed `[group_dim, o_lora, groups]`, a batched `MulMat` per group (`Permute`/`Cont`),
+  then `wo_b`. Under TP a rank owns whole groups (G12).
+
+### 3.3 G3: the caches as slot state
+
+Per layer the slot holds (shapes as the legacy, sizes from §1's geometry):
+
+| State | Layers | Runtime home | Notes |
+|---|---|---|---|
+| raw ring K (=V) | all | sliding ring (`SlidingRings.cs`), K only (`ValueIsKey`) | legacy `pad256(128 + ubatch)` = 512 rows at ubatch 256; the runtime's ring is W + `RingStepRows` (512) cells, aligned; D1 |
+| compressed K (`csa_k`/`hca_k`; V4.1 shared by `KvSourceLayer`) | V4 ratio 4/128; V4.1 KV sources | a **second cache of the layer with its own row geometry**: new `CompressedCacheRows(layer)` (rows = ctx / ratio, padded) beside the ring; slot growth, copies, checkpoints, files, `KvBlockTransfer` move it | consumers read the source's tensor (`KvSourceLayer`), as Gemma 4's KV sharing |
+| indexer keys (`lid_k`) | V4 CSA; V4.1 KV sources | the same mechanism, `ExtraKeyCacheWidth`-style second extra cache | V4: 128 wide; V4.1 MXFP4-rounded |
+| compressor state rings (kv + score, F32, `ratio·coff` rows + a -inf row) | compressed layers (V4.1: sources) | recurrent state (`CreateRecurrentState`): a small per-(slot, layer) tensor, snapshot/commit like a conv window | V4.1 rewinds restore it (checkpoint) |
+| Engram n-gram history (last `max_ngram - 1` compressed ids; -1 image rows) | Engram layers | slot state as floats in a tensor (Qwen4Exp PLE's form), one level of undo for twice-emitted steps | G8 |
+| DSpark ring K (FP8) | drafter stages | the shared drafter's ring slot (G10) | |
+
+Truncation: a V4.1 slot rewinds to a multiple of the lcm of its ratios (2 on the released checkpoints) within the raw
+ring's reach, else to its last checkpoint; the runtime's `RingsKeepTruncation` decides, extended by the compressed caches'
+granularity (`TruncationGranularity = lcm(ratios)`) and the state rings (restored from the checkpoint, as the legacy's
+shadow rings). V4 gains truncation it never had (legacy align 0): the compressors' state ring is restorable the same way.
+The radix prefix cache keeps `ModelDecides` truncation with the runtime's `CanRewindPrimary` (the 2026-09-29 lesson:
+thinking turns re-render the answer without its reasoning, so reuse means rewinding the primary past the slack).
+
+### 3.4 G4: compressors
+
+Emitted from IR ops (the legacy's unfused form, already ggml ops): per committed block, `Concat(state rows, this step's
+rows)` -> `GetRows` (the window: `coff·ratio` rows, half 0 for the previous-block role and half 1 for the current one in
+V4's overlap) -> `SoftMaxExt` over the window per dimension (+APE on V4: `GetRows(ape, pos mod ratio)`) -> `Mul` ->
+`SumRows` -> `RmsNorm(norm)` -> `RopeExt` at the block start (compress parameters) -> V4.1 `QuantRound` -> `SetRows` into
+the compressed cache; then `SetRows` of the step's tail into the state ring. The block rows of a step are a per-run input
+(which positions close a block, padded so decode replays: a non-boundary step writes a masked scratch row, as the
+legacy's), so decode steps stay replayable (`DecodeStepsAdvance` with an `InputKind` for the block schedule). A fused
+region `GraphFusion.DsvCompress` (ops = reference) is served by the CUDA executor with `ts_dsv4_compress/persist`
+(`ts_dsv41_compress/commit/persist` for V4.1) and by ggml_cuda with the legacy's `TSG_DSV4_FUSED_COMPRESS` kernel moved
+into the graph builder's TensorSharp-owned fused nodes, only where S5 measures it faster.
+
+### 3.5 G5: indexer, top-k, candidate filter, sparse attention
+
+* **Indexer:** `iq = indexer.attn_q_b · q_a` (+RoPE compress set, V4.1 `QuantRound` mode 1), `iw = indexer.proj · x /
+  sqrt(idx_dim · idx_heads)`, `LightningIndexer(iq, lid_k[0:n], iw, mask)` (upstream op on every GGML backend; host loops
+  on managed/MLX; CUDA kernel exists for d <= 256), then `Argsort`/`TopK` (descending; `ggml_argsort_top_k` for
+  determinism, the legacy's choice and Qwen4Exp's). Skipped while the compressed rows fit the budget (`n <= top_k`: the
+  mask alone is exact; `EmissionVariant` names dense vs selecting, as QSA).
+* **Selection mask:** `TopKMask(mask, top, score?, blocks: null, extra: the raw window cells)`; `FlashAttnExt` over
+  `[raw ring | compressed rows]` with the mask; decode/verify pass the selection's width (`AttentionKvMax` ->
+  `ggml_flash_attn_ext_set_n_kv_max`). V4.1 index-source sharing: the selection is computed on the index source layer and
+  reused by its consumers (a named value of the step; across a stage boundary it rides the stage carry).
+* **V4.1 candidate filter:** a new IR op `PoolMax1d(x, block, pin_last)` (block max-pool; GGML lowering `ggml_pool_1d`
+  MAX on the scores' rows plus a `Fill` of the newest block, or a TensorSharp-owned kernel where `pool_1d` lacks the
+  backend - S1 checks), then `TopK(candidate_topk)` and `TopKMask(blocks: candidate block cells)` to a 0/-inf mask added
+  to later index layers' indexer masks. All other pieces exist.
+* **Speed (S5):** the legacy's decode gather (`KGATHER`: attend `[raw | top-k rows]` instead of the masked window) and the
+  owned sparse prefill (`TSG_ATTN_F32_*`, `mqa_partial_kernel`, CUDA) become a fused region `GraphFusion.DsvSparseAttention`
+  (ops = masked `FlashAttnExt`) served by ggml_cuda's TensorSharp fused nodes and the CUDA executor
+  (`ts_dsv4_attention_f32` mode 1); Metal reuses the QSA compact attention path (`tsm_qsa_compact/attn`) if it covers the
+  512-wide MQA shape (S5 measures; else masked FA with the `n_kv_max` hint).
+
+### 3.6 G6: V4.1 quantization rounding
+
+New IR op `QuantRound(x, mode)` (output F32, the value after BF16 -> block scale -> encode -> decode -> BF16, exactly
+`dsv41_quant.h`): mode 0 FP8 E4M3 / E8M0 block 32, mode 1 MXFP4 E2M1 / E8M0 block 32, mode 2 NVFP4 E2M1 / E4M3 block 16.
+GGML lowering: a TensorSharp-owned custom node (the existing CPU and CUDA kernels move from `ggml_ops_dsv4_fused*` into the
+graph builder's custom-op set; ggml has no such op and stays unpatched); **new Metal and Vulkan kernels** are needed for
+Metal/Vulkan to run V4.1 on the device (today those lanes run it on the CPU backend, a host round trip per node; D4).
+Managed: the C# port in `DeepSeek4CpuExecutor.V41.cs` moves to Core. MLX: a Metal kernel (`mx.fast.metal_kernel`) or an
+ops composite, measured. CUDA executor: `ts_dsv41_quant_row` as a standalone kernel. Bit-exactness across executors is
+required (the rounding is deterministic integer math on BF16 values), and is the test.
+
+### 3.7 G7: MoE routing, experts, visual bias
+
+`EmitMoe` gains a family router hook `EmitRouter(step, layer, x, tokens, imageRows) -> (ids, weights)`; DeepSeek emits:
+F32 router product; non-hash layers `Sqrt(Softplus(logits))`, `+ bias` (the image rows' bias from
+`exp_probs_b_vl` through `GetRows(bias pair, token types)`), `Argsort`/`TopK`, weights `GetRows` of the unbiased scores,
+`SumRows`, `Clamp(min 6.1035e-5)`, `Div`, `Scale(expert_weights_scale)`; hash layers `GetRows(tid2eid, tokens)`.
+Experts: `MulMatId` up/gate, **clamped SwiGLU** (new activation kind on `SwigluSplit`'s neighbours: `Clamp` of gate (max
+limit) and up (±limit) then SwiGLU, as `swiglu_clamped`; added as activation kind 4 of `MoeHostExperts` and a parameter of
+the `RoutedExperts` fusion, whose CUDA kernels already take a clamp that the executor passes as 0 today), weighted sum, plus
+the ungated shared expert (plain ops; `ConcurrentBranch` where the executor overlaps it). The `MoeSelect` fusion gains a
+gating kind (softmax | sigmoid | sqrt-softplus), a selection bias and hash ids: the CUDA executor's `dk.MoeSelect` already
+implements `RouterSqrtSoftplus` with keys. Tensor-executor gap: `Argsort` has no kernel in `TensorGraphExecutor` today
+(S1 adds it, or the family uses `TopK`, whose order is defined descending).
+
+### 3.8 G8: Engram
+
+As Flash Next's PLE ([qwen4exp-on-shared-runtime.md §2.4](qwen4exp-on-shared-runtime.md#24-ple)):
+
+* `StepTokens` gives the family each row's token; it hashes on the host (`Dsv41EngramData`, kept: layouts, combined-table
+  slicing, hashing, the tokenizer fingerprint) against the slot's n-gram history (slot state, G3), image rows as -1.
+* **Device table** (fits): the program takes the hashed row ids `[columns, rows]` (I32, a per-run input) and gathers
+  `GetRows(engram_embd, ids)` on the quantized table in VRAM (the 2.5x prefill win of 2026-09-11 needs this). **Host
+  table**: the family gathers and dequantizes rows on the host before the step (a prefetching worker pool, `pread` for a
+  prompt, as PLE's 1.7 -> 0.35 ms/token change) and hands them as an F32 input. The placement is the runtime planner's
+  (G12), the table priced like experts.
+* The gate (`EmitLayerPrologue`): `wkv` product -> keys `[dim, hc, rows]` and value, `RmsNorm`/`Mul` by `engram_q/k` (or the
+  fused `engram_gate`), `SumRows(q·k)/sqrt(dim)`, `sigmoid(sign·sqrt(clamp|·|))`, image rows masked, `x + value·gate`
+  (all existing ops).
+* Warming: `MappedTableWarm` (shared with PLE) after load, `MADV_RANDOM` after warming.
+
+### 3.9 G9: YOCO
+
+A runtime row-pruning policy: from the family's replay layer on, a prompt step computes only its last `keep` rows, after the
+replay layer's cache writes ran over every row (`v41_source_writes`). The runtime already prunes the last layer's rows
+(`PruneStepRows`); this generalizes it to "from layer L on, keep the step's last K rows" with the cache writes of layer L
+emitted before the pruning, and the conditions of `dsv41_yoco.h` (replay layer = first ratio-1 layer owning its cache; no
+later cache owner; Engram, candidate source and drafter targets before it; not for verify, image or one-row steps; the
+skipped spans block rewinds into them). Default and knob per D5. Exact (`keep = 0`) is the quality reference in every gate.
+
+### 3.10 G10: DSpark in the shared speculation layer
+
+One implementation, in the shared block-drafter code (user rule): the DFlash/DSpark drafter
+(`StandardDecoderModel.BlockDraft*.cs`, `DFlashConfig`) learns a **family-block backbone**: a drafter stage is emitted
+with the target family's own block emission (HC hooks, the attention of G2 over the drafter's ring + block, non-causal,
+the MoE of G7) instead of the dense DFlash layer, configured by the drafter GGUF:
+
+| | V4 `mtp.*` (`deepseek4-dspark`) | V4.1 `deepseek41-dspark` | 1017 `dflash` MoE drafter |
+|---|---|---|---|
+| features | `hc_mean` of the target layers' outputs | `hc_mean` of the target layers' attention inputs | same as V4.1 |
+| `fc` | `main_proj` + `main_norm` | same | `fc` -> `main_proj`, `enc.output_norm` -> `main_norm` |
+| head | `hc_head` mixer, `norm`, trunk LM head | delayed-gate collapse, `norm`, trunk head | same, `output_norm` -> `norm` |
+| Markov / confidence | `markov_w1/w2`, `confidence_head` | same | noise token / Markov rank in the target's `deepseek41.dspark.*` |
+
+The ring update (`main_proj` over the captured features, per-stage `wkv` + norm + RoPE + V4.1 FP8 round, `SetRows`) is the
+shared "catch-up" program; `EmitCaptureRow` gives `hc_mean`. The Markov head and confidences are the shared DSpark head's
+(Nemotron 3.5's), extended with the confidence projection. Verify, rewind, batched verify, governor, n-gram: shared, as for
+every family. Not reused: Inkling 2's `FamilyBlockDrafter`, which is a family-owned drafter; if the generalized backbone
+also covers Inkling 2's DSpark, that family moves onto it later (not in this series).
+
+### 3.11 G11: vision, video, audio
+
+The V4.1 tower becomes a graph program (`NetworkGraph`, as Muse-Glimmer's and Muse Spark's towers): patch linear, blocks
+(RMS 1e-6, `wqkv`, 2D RoPE from host tables, attention, `wo`, SwiGLU MLP), final norm, ratio² merge, aligner (`w1`,
+GELU-erf, `w2`), BF16 activation rounding when the patch weight is BF16; the span (START, rows + NEWLINE, END) is the
+family's (`DeepSeek41MultimodalPrompt`, kept). Both companion formats load (TensorSharp `deepseek41_vision` and llama.cpp
+`clip`/`deepseek41v` mmproj with the router biases from the text GGUF). Image rows go through the media queue
+(`StandardDecoderModel.Media.cs`) and mark the Engram history (-1) and the router's visual bias (G7). Video stays frames
+as timestamped images; audio stays refused (`AudioInputSupport`). `DeepSeek41ImageProcessor` (Pillow-exact) stays.
+
+### 3.12 G12: placement - TP, layer split, hybrid, multi-node, host experts
+
+* **Tensor parallelism** (per-rank graphs, every executor that has them): query heads and the indexer's heads are split
+  across ranks only where the head count divides (64 / T); the single K=V head, the compressors, the indexer keys and the
+  HC mixes run whole on every rank from replicated weights (Flash Next's rule: every rank selects the same rows); the
+  output LoRA by whole groups (8 / T) then `wo_b` rows -> `AllReduce`; routed experts split by width (the runtime's expert
+  TP) -> `AllReduce`; the shared expert by width. **Engram under TP** is row-sharded: rank r holds table rows
+  `[r·N/T, (r+1)·N/T)`, gathers its own (zeros elsewhere) and the partial goes through the block's `AllReduce` (D6;
+  replicating 60-126 GiB of tables per rank is impossible). V4 gets `--tp` for the first time (D2); V4.1's `--tp` changes
+  meaning from "routed experts only" to full per-rank TP (D3).
+* **Layer split:** whole-layer stages; the planner keeps a V4.1 KV-source group (its source and consumers) on one stage
+  where the balance allows, and otherwise mirrors the source's newly committed compressed rows to the consumer's stage
+  through the stage carry (the legacy's KV mirrors, without a switch). Stage carry: delayed gates, the index source's
+  top-k and candidate mask, mirrored rows. Engram tables and host experts are priced in the stage plan.
+* **Multi-node:** the distributed layer split (`ForwardLayerPipeline`) carries the same stage carry in its payload; the
+  legacy's V4.1 multi-node TP (`TSGgml_Dsv4LoadModelDistributed`) maps onto the runtime's nested distributed TP
+  (`INestedTensorParallelGroup`) if it has one for graphs, else is a declared gap (D12).
+* **Host experts:** `MoeHostExperts` + `ExpertPlacement` (explicit `--n-cpu-moe`/`--cpu-moe` win; auto planning with
+  Engram priced); the legacy's V4.1 "CPU lane" lookahead is the runtime's read-ahead (`pred_next`). `--n-cpu-moe` on
+  `--backend cuda` (refused by the legacy contract although the engine had it) works through the runtime.
+
+### 3.13 G13: serving
+
+Nothing DeepSeek-specific beyond G3's state: the unified step serves slots, token-batched decode (any count, not 2..16),
+chunked prompts, batched verify, prefix reuse (radix, `ModelDecides`, checkpoints, checkpoint files), retention (the
+runtime's, replacing `TS_DSV41_RETAINED_CACHE_MB`), concurrency through the engine. KV dtype: F16 (D7). The CLI/server
+`MAX_CONTEXT` default (the legacy caps at 65536) becomes the runtime's per-request slot sizing.
+
+### 3.14 G14: loading and device memory
+
+The legacy loader's measured wins move to the shared loader used by every family: per-thread contiguous byte ranges
+(`GgufReader` already records the lesson), optional page-cache release after upload, `pread` warming of host-mapped experts
+and tables (`dsv4_file_warm.h` is already shared with GLM/MiniMax/Muse Spark and stays). The graph cache is bounded by
+bytes, not entries (the legacy's segfault lesson: ggml's allocator cannot survive a device OOM), through
+`GpuMemoryBudget`/device-room checks; S5 verifies four concurrent 10K-token prefills on 4x A40.
+
+### 3.15 The direct-CUDA engine and the shared kernels
+
+`Dsv4CudaEngine` (and its partials, `IDsv4StageLink`, `IDsv41EngramSource`, `IDsv4HostMatMul`) is replaced by the CUDA
+graph executor; its DeepSeek kernels become that executor's kernels for the new ops and fusions (HC, compressors, sparse
+MQA attention, indexer prep/scores, candidate, Engram gather/gate, quant commit, DSpark prep/gather/argmax/conf). The
+`tensorsharp_dsv4_kernels` module and `Dsv4Kernels` **stay**: `CudaGraphExecutor` (MoE select, grouped experts, dense rows,
+GEMV), `CudaMoe`, `CudaWeightArena`, the GLM engine and ~25 test classes use them. `Dsv4CudaEngine.Ptr` moves to a neutral
+helper. `TS_DSV4_LOAD_*` read by `CudaWeightArena` (GLM too) are renamed, not dropped (§9). Kernels with no caller after
+the deletion (the DeepSeek-only ones and the already-dead `ts_moe_doorbell_*`, `ts_dense_bf16_rows*`) are removed with a
+PTX regeneration (CUDA 13.0.88, the committed baseline reproduced byte for byte first).
+
+### 3.16 What stays
+
+Chat templates, parsers, tool grammar, protocols, request plumbing, `DeepSeek41ImageProcessor`,
+`DeepSeek41MultimodalPrompt`, `Dsv41EngramData` (moved under the runtime family), `GgufShardSet`, `MappedTableWarm`,
+`dsv4_file_warm.h`/`dsv4_exact_read.h`, `dsv41_engram_io.h` (used by `ggml_ops_moe.cpp`), the fused-op backend wrapper and
+`tsg_dsv4_fused_desc` infrastructure with kinds 15-24/27-29 and Inkling's 40-49 (used by Inkling, Gemma 4 audio, GLM,
+MiniMax, Muse Spark, the graph builder), `ggml_ops_attention_precision`/`matmul_precision` shared entry points.
+
+## 4. Per-executor lowering
+
+| IR (new or changed) | GGML (cpu, metal, cuda, vulkan) | managed (`cpu`) | MLX | CUDA executor |
+|---|---|---|---|---|
+| `HcComb`, `HcPre`, `HcPost` | upstream `ggml_dsv4_hc_*` (check `supports_op` on Metal/Vulkan in S1) | host reference | host/Metal kernel | `ts_dsv4_hc_*` |
+| `QuantRound(mode)` | TensorSharp custom node: CPU, CUDA kernels exist; **Metal, Vulkan kernels new** | C# port | Metal kernel or composite | `ts_dsv41_quant_row` kernel |
+| `PoolMax1d` | `ggml_pool_1d` MAX + `Fill` (or owned kernel) | host | composite | small kernel |
+| `Argsort` / `TopK` | `ggml_argsort_top_k` | **add kernel** (missing today) | MLX argsort | device `TopK` (2048 picks) |
+| `RopeExt` at negative positions | `ggml_rope_ext` (check negative positions) | check | check | check |
+| `LightningIndexer`, `TopKMask` | upstream ops | host loops (exist) | host loops (exist) | kernels (exist) |
+| `MoeSelect` gating kinds, bias, hash ids | ops (fusion served on Metal only if measured) | ops | ops / batched kernel | `dk.MoeSelect(RouterSqrtSoftplus)` |
+| clamped SwiGLU (`RoutedExperts`, `MoeHostExperts` kind 4) | `ggml_clamp` + `swiglu_split`; `HostMoeSegment` kind | ops | ops | `CudaMoe.Experts(clamp)` |
+| `ValueIsKey` caches | same tensor for K and V | view | view | view |
+| fusions `DsvHcPre`, `DsvCompress`, `DsvSparseAttention` (ops = reference; served only where measured faster) | ggml_cuda fused nodes (legacy kernels moved); Metal QSA compact path | ops | ops | Dsv4 kernels |
+
+Facts verified against bb877c0c: `GGML_OP_LIGHTNING_INDEXER`, `DSV4_HC_COMB/PRE/POST` and `TOP_K_MASK` exist and are
+dispatched in the CPU, CUDA, Metal and Vulkan sources (by file grep; per-shape `supports_op` is S1's check). SYCL lacks
+`TOP_K_MASK`, OpenCL lacks `HC_COMB`, Hexagon has `HC_PRE/POST`, the indexer and `TOP_K_MASK`.
+`ggml_dsv4_hc_pre_gated` is Flash Next's. There is no ggml op for FP8/FP4 rounding, candidate filtering, compressors or
+Engram; those are TensorSharp code (AGENTS.md).
+
+## 5. The legacy baseline (stage S0)
+
+### 5.1 Synthetic fixtures and frozen goldens (Mac, done)
+
+`InferenceWeb.Tests/Fixtures/DeepSeek/LegacyGoldens/<lane>.json`, read by `DeepSeekGoldens.cs`, checked by
+`DeepSeekFrozenGoldensTests`, written by `eng/validation/freeze-deepseek-goldens.sh` (README beside the files):
+
+* Fixtures written in process (no Python, no download; a missing fixture cannot skip): `Dsv4SyntheticFixture` (new, the
+  first `deepseek4` fixture: ratios `[0,4,128,4,0]`, CSA + indexer, HCA, a hash-routed layer, the HC head mixer),
+  `Dsv41PrefillSplitFixture` (the released attention geometry, Engram, candidate filter) with block outputs x0.25, F32
+  variants of both, and the `Dsv41DsparkFixture` drafter. At gain 1 the Q8_0 lanes were 3-5e-2 apart with single outputs
+  to 0.84 (the residual stack amplifies rounding); 0.25 keeps them near 2e-2.
+* 20 cases: prompt + decode; a prompt past every sparse budget in one call, in uneven calls and in micro-batch-aligned
+  calls; a rewind; 40 greedy steps; DSpark by hand (drafts, confidences, verify rows, acceptance) and through the shared
+  block speculator (lossless against plain greedy). V4.1 on GGML lanes frozen exact (`TS_DSV41_YOCO_KEEP=0`) and as
+  served (`@yoco`).
+* Lanes: `cpu`, `ggml_cpu`, `ggml_metal` on the M5 Pro (ggml bb877c0c). Every case ran twice in the writer and again in
+  a second process: **byte for byte on every lane** (run-to-run noise 0).
+
+Measured spreads (relative L2 of the logits, worst output):
+
+| lane | uneven calls vs one call: Q8_0 v4 / v41 | F32 v4 / v41 | aligned calls | YOCO default vs exact: Q8_0 / F32 |
+|---|---|---|---|---|
+| `cpu` | 0 / 0 | 6.5e-6 / 4.4e-7 | bit-equal | - |
+| `ggml_cpu` | 2.2e-2 / 2.6e-2 | 6.4e-6 / 2.6e-5 | bit-equal | 0.9-1.1e-2 / 1.0-4.4e-3 |
+| `ggml_metal` | 7.8e-4 / 6.5e-3 | 4.6e-4 / 5.4e-3 | bit-equal | 1.0-4.6e-3 / 1.1-4.4e-3 |
+
+Cross-backend (recorded, never gated): Q8_0 medians 1.7-2.7e-2; F32 `cpu`~`ggml_cpu` 1.3e-5..2.7e-4, Metal~CPU lanes
+3e-4..6e-3; single outputs to 0.53 where a router or indexer near-tie flips; greedy tokens diverge between backends after
+6-20 steps. Not on the Mac: V4 DSpark (refused on every Mac lane), V4.1 DSpark on Metal and `cpu` (refused), vision (the
+model-level path needs image token 129264, so a 129K-vocabulary fixture: S7's first step), every CUDA/Vulkan lane (the VM
+freezes them with the same script; also the linux-x64 `cpu`/`ggml_cpu` lanes CI compares with).
+
+### 5.2 Real weights (VM, running in parallel)
+
+Stage S0's VM agent freezes the legacy on real weights on 2x (4x A40): V4.1-Flash-1017 UD-IQ2_XXS (+ Q8_0 DSpark,
+mmproj BF16) on both VMs, V4-Flash-0731 UD-Q2_K_XL (+ DSpark) on VM2; lanes `ggml_cuda` (`--layer-split 4`, V4.1 `--tp 4`),
+`cuda`, `ggml_vulkan` (if it runs); greedy continuations, teacher-forced top-10, paired NLL (>= 20 chunks, ctx >= 4,608),
+images, DSpark lossless + acceptance, prefill/decode/TTFT at 512/4K/16K(/32K), server C = 1/2/4/8, multi-turn reuse, load
+time, memory, refusals, and main's known full-suite failures on the cuda and vulkan pins. Its report
+(`scratchpad/dsv4/vm-baseline-report.md`) supplies the CUDA numbers of [§6](#6-gates). Earlier records for context
+(5x A40, 1017 UD-IQ2_XXS, 2026-10-23): pp512/2048/8192 353/464/443 tok/s layer split exact, 780/1047/1083 TP with YOCO;
+decode 34.4 at depth 2048; DSpark 55-60 tok/s at 80% acceptance; perplexity 2.4811 (ctx 4,608 x 10, exact).
+
+## 6. Gates
+
+All logs, reports and snapshots go to the ignored `artifacts/` or `docs/validation/`; every report records ggml bb877c0c,
+the device, the driver and file sha256s; a skipped or unavailable scenario is reported as **not run**. Tests never set
+process environment variables; options vary through model seams.
+
+### 6.1 Quality (per lane, against that lane's frozen legacy; lanes are never compared with each other)
+
+* **Synthetic, F32 fixtures** (`v4-f32`, `v41-f32`): runtime vs frozen legacy per output, relative L2 and largest
+  difference over the largest value, bound **max(10 x the lane's legacy uneven-chunking spread, 1e-4)**: `cpu` 1e-4,
+  `ggml_cpu` 2.6e-4, `ggml_metal` 5.4e-2 (V4.1; V4 4.6e-3). Where the runtime emits the legacy's ops in the legacy's order
+  (`ggml_cpu` aligned steps), byte equality is the goal and is reported. S2 measures the runtime's own chunking spread
+  on the same fixtures; a bound may tighten from it, never widen.
+* **Synthetic, Q8_0 fixtures** (`v4`, `v41`, `@yoco` where YOCO is ported): median relative L2 <= the lane's legacy
+  uneven-chunking spread (2.6e-2 `ggml_cpu`, 6.5e-3 Metal, 1e-3 floor on `cpu`), worst output <= 4x that; argmax equal on
+  every output whose frozen top-2 margin is above the near-tie bound; greedy tokens equal up to the first near-tie
+  (below), the continuation then teacher-forced on the frozen tokens. DSpark cases: drafts equal up to a near-tie of the
+  drafter's own logits, speculative output = plain greedy (lossless, both arms).
+* **Near-tie rule:** a parting is a near-tie when our token is in the legacy's frozen top 4 at that step and less than
+  the lane's tie bound below legacy's token: synthetic 2x the lane's chunking spread times the largest logit; real
+  weights 0.05 nat (Glimmer's rule) until the VM's F32 reference (`eng/validation` F32 seam) gives a TieBound per lane
+  (the p99 margin error at reference margins < 1 nat, fixed before the runtime arm is measured).
+* **Real weights** (VM): per lane greedy continuations (>= 8 prompts x 128-256 tokens) token-identical to legacy or parting
+  at a near-tie; teacher-forced top-10 |dlogprob| paired non-inferiority against legacy's (Glimmer §4.2: fail if
+  mean(d) - 2.33 SE > 0.10 x legacy's lane mean, McNemar p < 0.01 on argmax); paired NLL over >= 20 chunks at ctx >= 4,608
+  (crossing the 2,048-key sparse gate and the compressed caches), |t| < 2 and |ppl ratio - 1| <= 0.3%; image answers equal
+  legacy's (agreement >= frozen legacy - 1 point on quantized-activation lanes). YOCO-default runs are compared with the
+  legacy's YOCO-default runs, exact with exact.
+
+### 6.2 Performance (same lane, ABBA)
+
+Interleave arms ABBA x 3 rounds on a quiet box, evict the page cache before each load arm (`posix_fadvise`, the VMs'
+`evict.py`), a different prompt body per prefill repeat (Engram page-cache trap), matched decode depth. Bands derive from
+the legacy's own repeat spread on the VM (S0-VM): **x0.98** where the legacy's run-to-run spread is <= 1% (Mac
+synthetic arms, ggml_cuda decode), else **x(1 - 2 x its spread)**, and never wider than x0.95. Gates per lane against that
+lane's legacy: prefill at 512/4K/16K(/32K) >= band; decode at matched depth >= band; TTFT <= legacy x 1.02 + 5 ms;
+concurrency aggregate at C = 1/2/4/8 >= band (the legacy batches 2..16 rows); DSpark tok/s >= band and acceptance within 2
+points on >= 4 prompts; load time <= legacy x 1.05 (cold, evicted); `--tp 4` (V4.1) >= legacy `--tp 4` (D3); layer split
+>= legacy layer split. Direct CUDA: >= the legacy `cuda` lane (the engine outran ggml_cuda: tg 41.0 vs 37.3, pp512 599 vs
+295 in 2026-09).
+
+### 6.3 Memory
+
+Peak VRAM per GPU and host RSS / cgroup usage at 512, 16K and 32K contexts and at C = 4: <= legacy + 5% (+ the runtime's
+per-request slot sizing should give less). The KV per token must not exceed legacy's (one K=V tensor, `ValueIsKey`).
+
+### 6.4 Full suites
+
+Before any push: the full chunked `InferenceWeb.Tests` suites on the exact head - cpu + metal pins on the Mac, cuda +
+vulkan pins on the VM - every failure checked against main's known list (S0-VM records it), and classes run alone where
+chunk order could hide a failure. Plus the native ctest targets that remain.
+
+## 7. Stages
+
+Each stage is reviewable on its own, leaves main-quality code (tests green, docs for what it changes) and records its
+validation in the ignored `docs/validation/`. Estimates are agent-days including GPU runs. "Mac" = M5 Pro (synthetic
+lanes cpu/ggml_cpu/ggml_metal/MLX); "VM" = 4x A40 (real weights; ggml_cuda, cuda, ggml_vulkan).
+
+| Stage | Scope | Main files | Must prove (gates) | Machine | Size |
+|---|---|---|---|---|---:|
+| **S0** Oracles | this design; synthetic fixtures + frozen goldens on the Mac lanes (done); real-weight legacy baselines + known failures (VM, running); the CUDA/Vulkan/linux-x64 synthetic lanes frozen with `freeze-deepseek-goldens.sh` | `docs/design/deepseek-unified.md`, `Dsv4SyntheticFixture.cs`, `DeepSeekGoldens.cs`, `Fixtures/DeepSeek/` | files byte-reproducible per lane (done on the Mac) | Mac + VM | 2 |
+| **S1** IR and runtime hooks | ops `HcComb/HcPre/HcPost`, `QuantRound`, `PoolMax1d`, `Argsort` kernels on tensor executors, inverse RoPE check; hooks `ValueIsKey`, `CompressedCacheRows` (+ second extra cache), `EmitRouter`, clamped SwiGLU kind, `MoeSelect` gating kinds; generalized row pruning (YOCO) | `TensorSharp.Core/Graph`, `ggml_ops_graph_builder.cpp` (+ custom quant node, Metal/Vulkan kernels), executors, `StandardDecoderModel*.cs` | op conformance per executor vs ggml CPU (bit-exact for `QuantRound`; 1e-6 for HC); every runtime family's digest unchanged (`RuntimeFamilyDigestTests`) | Mac (Vulkan kernel on VM) | 6 |
+| **S2** V4 text decoder | `DeepSeek4RuntimeModel` one device: HC, attention, CSA/HCA compressors + state rings, indexer, hash MoE, head mixer; behind a test seam (descriptor still builds legacy) | `Models/DeepSeek4/Runtime/` | §6.1 synthetic on cpu, ggml_cpu, ggml_metal, MLX (new lane); V4 real weights greedy/NLL on ggml_cuda (1 GPU + host experts if needed) | Mac + VM | 5 |
+| **S3** V4.1 text decoder | `DeepSeek41RuntimeModel`: delayed gates, ratio 1/2 compressors with KV/index-source sharing, candidate filter, `QuantRound` caches, Engram (host + device), YOCO | same | §6.1 synthetic incl. `@yoco`; real 1017 greedy/NLL/top-10 on ggml_cuda | Mac + VM | 6 |
+| **S4** Serving | slots, unified step, batched decode, prefix cache (`CanRewindPrimary`, lcm truncation, checkpoints, files), retention, concurrency; V4 truncation (new) | runtime + family | content independence (batched == alone), rewind == re-prefill, multi-turn thinking reuse >= legacy's per turn, c4 = sequential text | Mac + VM | 4 |
+| **S5** CUDA and performance | ggml_cuda fused regions (sparse MQA attention, compressors, HC, quant) only where faster; direct-CUDA executor kernels for every new op/fusion (from `Dsv4CudaEngine`); Vulkan (quant kernel), Metal sparse attention; graph cache by bytes | `ggml_ops_graph_builder.cpp`, `CudaGraphExecutor*.cs`, kernels (+PTX) | §6.2/6.3 on ggml_cuda, cuda, ggml_vulkan vs legacy (1 GPU + layer split 4); Metal/MLX synthetic speed recorded (no legacy Metal speed gate: D4) | VM (+ Mac) | 8 |
+| **S6** DSpark | the shared block drafter's family-block backbone; V4 `mtp.*`, V4.1 `deepseek41-dspark`, 1017 `dflash` layouts; batched verify | `StandardDecoderModel.BlockDraft*.cs`, `DFlashConfig.cs` | §6.1 DSpark goldens (ggml_cpu synthetic), lossless on every lane, §6.2 DSpark speed/acceptance on ggml_cuda and cuda (V4 + V4.1) | Mac + VM | 5 |
+| **S7** Vision | V4.1 tower as graph program; companion + mmproj; visual router bias; image spans in Engram history; first a 129K-vocabulary synthetic fixture and its legacy goldens (ggml_cpu, Metal) | `DeepSeek41VisionTower.cs`, family `.Multimodal.cs` | tower rows vs legacy rows (cos >= 0.99999 F32 lanes; 1.25x legacy's summed 1-cos on quantized lanes), image answers §6.1, encode time <= legacy x 1.02 | Mac + VM | 4 |
+| **S8** Multi-GPU and host experts | TP per-rank (V4 new, V4.1 full TP), Engram row-sharding, layer split with stage carry and mirrors, hybrid, multi-node layer split (relay through the Mac, correctness only), `--n-cpu-moe` + auto placement, Engram placement in the plan | `StandardDecoderModel.Placement.cs`, family | TP/layer split == 1 GPU within legacy's own TP-vs-1-GPU spread (legacy LS-vs-TP KLD 0.0005); §6.2 vs legacy `--tp 4` and `--layer-split 4`; host-expert runs == accelerator within bound | VM | 7 |
+| **S9** Loading and memory | contiguous reads/page cache/warming in the shared loader; Engram/experts pricing; device-OOM avoidance under 4x concurrent long prefills | shared loader, `GpuMemoryBudget` | load time <= legacy x 1.05 cold; memory §6.3; no OOM at C = 4 x 10K | VM | 3 |
+| **S10** Switch | descriptors build the runtime families with `ServingContract.SharedRuntime(true)`; `ServingContractConformanceTests` (`LegacyBespokeFamilies`, `KnownGaps`), `SharedRuntimeConformanceTests` dedicated suite, prefix-cache family coverage; docs, usage, presets (`config/deepseek-*.json`), TensorAgent catalog re-measured | `DeepSeek4Architecture.cs`, `DeepSeek41Architecture.cs`, docs, configs | §6 on every lane through the real surfaces (CLI, server OpenAI/Ollama, Web UI) on the VM; Mac synthetic E2E; full suites | Mac + VM | 3 |
+| **S11** Deletion | legacy managed family/executors, native `ggml_ops_deepseek4*`/`dsv4*`/`dsv41*` (but §3.16), DeepSeek fused kinds 1-14/26, exports + `GgmlDeepSeek4Native*`, `Dsv4CudaEngine*`, DeepSeek-only kernels (PTX regen), legacy-only tests (figures frozen first), env names -> removed registry (§9), docs rewritten (`deepseek4.md`, `deepseek41.md` + zh-cn, matrices, FEATURES/USAGE) | §1's files | full suites on all four pins vs main's known list; final real-weight smoke (text, image, DSpark, TP, multi-turn) | Mac + VM | 4 |
+
+Order: S0 -> S1 -> S2 -> S3 -> S4, then S5 / S6 / S7 in parallel (S6 and S7 on the Mac first), then S8, S9, S10, S11.
+Total about **57 agent-days**; the VM is the bottleneck from S5 on (two 4x A40 boxes: one runs suites while the other
+measures). Legacy stays reachable only through the oracle test seam between S10 and S11 (no user switch).
+
+## 8. Decisions
+
+| # | Decision | Recommendation |
+|---|---|---|
+| D1 | Raw ring geometry: the runtime's `128 + 512`-row rings (512-row prompt steps) or the legacy's `pad256(128 + ubatch)` with ubatch 256 (V4.1) / 1024 (V4) | **Measure in S5, choose per backend** (Glimmer D1's rule): keep the runtime's unless prefill is > 2% slower on a lane; a family hook sets the step width in a DEFAULT CHANGE commit |
+| D2 | V4 `--tp` (legacy refuses) | **Enable** through per-rank graphs (a SharedRuntime contract cannot declare less); validated in S8 on 4x A40 with the 0731 checkpoint |
+| D3 | V4.1 `--tp` changes from routed-experts-only TP to full per-rank TP | **Full TP**, gated against the legacy's `--tp 4` speed and its LS-vs-TP KLD; if the PCIe/SYS boxes make full TP slower than legacy's expert-only exchange, an expert-only placement is a runtime TP variant for every MoE family, not a DeepSeek switch |
+| D4 | Metal and MLX as new lanes (legacy: Metal behind a switch with arch ops on the CPU; MLX none) | **Yes, both**, with synthetic gates only: neither real checkpoint fits a 48 GB Mac (V4 0731 UD-Q2_K_XL is 97 GB). Optional real-weight proxy: the "1017-lite" layer subset (`eng/validation/dsv41-truncate-gguf.py`). Needs the Metal `QuantRound` kernel (S1) |
+| D5 | YOCO (legacy V4.1 default on, keep 140, approximate: ppl 2.4820 -> 2.4970, t = 4.85; pp8192 x1.67 with TP) | **Port it (S3) with the legacy's default and knob** (`TS_DSV41_YOCO_KEEP`, the one DeepSeek knob that survives: an algorithm parameter of this model, not a per-family copy of a generic concept); gates compare like with like. Flag the quality cost to the user as a separate default question |
+| D6 | Engram under TP | **Row-sharded tables** across ranks + the block's all-reduce (each rank holds 1/T of the rows; replication cannot fit) |
+| D7 | KV dtype | **F16 as legacy** (the V4.1 caches already hold FP8/FP4-rounded values); q8_0/q4_0 stay refused with the legacy's message; a follow-up may measure q8_0 for the raw ring |
+| D8 | Retired switches (§9) | **All DeepSeek switches retire through the removed-names registry** except `TS_DSV41_YOCO_KEEP` (D5); loader knobs shared with GLM get neutral names |
+| D9 | When legacy goes | **S11, after the S10 switch** (Glimmer D2); between them legacy is reachable only through the test seam |
+| D10 | Validation weights | V4.1-1017 UD-IQ2_XXS (+Q8_0 DSpark, mmproj BF16) and V4-0731 UD-Q2_K_XL (+DSpark) on the 4x A40 VMs (S0-VM); the Q4_K_M/Q2_K V4.1 checkpoints of 2026-09 are not on the VMs (8x A40 era) and are not re-run unless the user asks |
+| D11 | Capabilities the legacy lacked (V4 TP and truncation/prefix rewind, `--n-cpu-moe` on `cuda`, continuous batching on `cpu`, V4.1 DSpark/YOCO on `cuda`, Metal/MLX, any batch width) | **Turn them on at S10**, each with its gate; a SharedRuntime contract cannot declare less |
+| D12 | V4.1 multi-node TP (legacy `TSGgml_Dsv4LoadModelDistributed`) | **Port onto the runtime's distributed groups if they cover graphs; otherwise declare a gap** (`MechanismSupport.None` with the reason) and ask the user: VM-to-VM TCP does not work here, so only a relayed correctness run is possible |
+| D13 | Legacy defects found in S0 (`LoadVisionEncoder` throws `ObjectDisposedException` on `cpu`/`cuda`; V4 on Metal/MLX not refused; the V4 model card claims `cuda` host experts the contract refuses) | **Do not fix the legacy** (it is the oracle and is deleted); the runtime is right by construction; record them in the doc |
+| D14 | `tensorsharp_dsv4_kernels` / `Dsv4Kernels` names after the deletion (they serve every MoE family on direct CUDA) | **Keep the module name** (a rename forces a PTX regeneration and touches 25 tests for no behaviour); rename the C# helper `Dsv4CudaEngine.Ptr` only |
+| D15 | Inkling 2's `FamilyBlockDrafter` vs the generalized shared drafter | **Leave Inkling 2 as is in this series**; move it onto the family-block backbone later if it fits (user rule: one implementation per algorithm) |
+
+## 9. Options and settings
+
+No CLI flag is DeepSeek-specific; the generic flags keep their spelling (`--backend`, `--tp`, `--layer-split`,
+`--tp-node-id`/`--tp-peers`, `--n-cpu-moe`/`--cpu-moe`/`--cpu-moe-threads`, `--draft-model`, `--spec-*`, `--mmproj`,
+`--kv-cache-dtype`, `--think`); `--tp` on V4.1 changes meaning (D3) and V4 gains it (D2). Environment variables (all read
+sites in [§2](#2-inventory-and-gaps)'s engines); "removed" = an entry in `RemovedCliFlags.RemovedEnvironmentVariables` whose
+advice names the replacement, added in S11 once no source file reads the name (`NoSourceFile_StillReadsARemovedEnvironmentVariable`):
+
+| Variable | Today | Action | Replacement / advice |
+|---|---|---|---|
+| `TS_DSV41_YOCO_KEEP` | V4.1 YOCO keep (140; 0 off) | **keep** (D5) | read by the runtime family; still refused where YOCO cannot apply, with the legacy's message |
+| `TS_DSV4_UBATCH` | prefill micro-batch | remove | the runtime's prompt step width (family hook, D1); scheduler budgets `TS_SCHED_*` |
+| `TS_DSV4_THREADS` | CPU threads | remove | `TS_CPU_THREADS` (managed), the ggml CPU thread setting of the runtime |
+| `TS_DSV4_PERF`, `TS_DSV4_NODE_DUMP(_LIMIT)`, `TS_DSV41_TRACE_DIR`, `TS_DSV4_CPU_TRACE_DIR/_NT`, `TS_DSV4_CPU_DEBUG`, `TS_DSV4_CUDA_TRACE_DIR/_DEBUG/_SYNCDBG`, `TS_DSV41_VISION_TRACE_DIR` | observers of deleted engines | remove | the runtime's node profile / step census and `ForcedLogitProbe` (nothing would implement a DeepSeek-only trace; Glimmer D8) |
+| `TS_DSV4_VRAM_RESERVE_MB`, `TS_DSV4_GRAPH_CACHE`, `TS_DSV4_GRAPH_CACHE_HEADROOM_MB` | native reserve / graph LRU | remove | runtime device budget (`GpuMemoryBudget`) and graph caches |
+| `TS_DSV4_FUSED`, `TS_DSV4_FA`, `TS_DSV4_GATHER`, `TS_DSV41_SPARSE_FA`, `TS_DSV41_COMPACT_RAW_GATHER`, `TS_DSV41_MQA_DECODE` | kernel/path selectors | remove | "the runtime picks the faster kernel per device (measured)" |
+| `TS_DSV41_ALLOW_NON_CUDA_GPU` | Metal/Vulkan opt-in | remove | "not needed: V4.1 runs on every GGML backend" |
+| `TS_DSV41_KV_MIRRORS`, `TS_DSV41_TP_HOST_TOKENS`, `TS_DSV41_HOST_LANE`, `TS_DSV41_LOOKAHEAD` | layer split / TP / host-lane internals | remove | runtime placement, host experts read-ahead (`--n-cpu-moe`) |
+| `TS_DSV41_REWIND_CHECKPOINT` | native shadow rings | remove | runtime checkpoints |
+| `TS_DSV41_RETAINED_CACHE_MB` | native slot retention budget | remove | `TS_RETAINED_FUSED_CACHE_MAX` and the prefix cache budget |
+| `TS_DSV41_ENGRAM_DEVICE` | Engram placement override | remove | the runtime's placement plan (Engram priced like experts); D8 asks whether a generic "table placement" override is wanted |
+| `TS_DSV41_ENGRAM_WARM`, `_THREADS`, `_RANDOM` | Engram warming | remove | `MappedTableWarm` policy shared with Flash Next's PLE (generic name if a knob is needed) |
+| `TS_DSV41_VISION_BF16_GEMM`, `TS_DSV41_VISION_FA` | vision kernel selectors | remove | graph tower (faster kernel by measurement) |
+| `TS_DSV4_MMAP`, `TS_DSV4_MLOCK`, `TS_DSV4_SPINPOOL`, `TS_DSV4_BUFFER_SHARDS` | managed executor I/O | remove | the runtime's weight loading |
+| `TS_DSV4_LOAD_CONTIGUOUS`, `_LOAD_DROP_CACHE`, `TS_DSV4_WARM_PREAD`, `TS_DSV4_MOE_MMAP` | native loader | remove | shared loader policy (S9) |
+| `TS_DSV4_LOAD_THREADS`, `_LOAD_CHUNK_MB`, `_LOAD_STATS` | native loader **and** `CudaWeightArena` (GLM engine) | rename (S11) | neutral `TS_LOAD_THREADS` / `TS_LOAD_CHUNK_MB` / `TS_LOAD_STATS` (one spelling for every family's uploader) |
+| `TS_DSV4_SELECT_KEYS`, `TS_DSV4_GEMV_BLOCK` | `Dsv4Kernels` A/B switches (graph executor, GLM) | remove if only a slower path remains, else rename | measured in S5 |
+| `MAX_CONTEXT` 65536 cap | DeepSeek default | behaviour change | runtime per-request slot sizing; `MAX_CONTEXT` keeps its generic meaning |
+| `TS_DSV41_TEST_*`, `TS_DSV4_TEST_ENDPOINT_LAYOUT`, `TS_DSV41_ENV_PROBE_*` | native test hooks | die with the code | - |
+| `TS_TEST_DSV41_*`, `TS_DSV41_FIXTURE_*`, `TS_DSV41_QUANT_VECTORS`, `TS_TEACHER_*` | test/tool inputs | die with their tests (teacher tools stay if the VM harness keeps them) | - |
+
+Already removed and unchanged: `TS_DSV41_RETAINED_CACHE`, `TS_DSV4_BF16_MATVEC`, `TS_DSV4_MMA_EXPERTS`,
+`TS_DSV4_STAGED_EXPERTS`, `TS_DSV4_DSPARK_CAPTURE`, `TS_DSV4_HC_NATIVE`, `TS_DSV41_TP`, `TS_DSV4_NGPU`, `TS_DSV4_DSPARK`
+(-> `--draft-model`). Generic settings DeepSeek uses stay (`KV_CACHE_DTYPE`, `TS_N_CPU_MOE`, `TS_CPU_MOE`,
+`TS_CPU_MOE_THREADS`, `TS_HOST_MOE_PIN*`, `TS_HOST_MOE_IO_CACHE_GB`, `TS_MOE_TIER_STATS`, `TS_BATCHED_FUSED_DECODE`,
+`TS_RETAINED_FUSED_CACHE_MAX`, `TENSORSHARP_LAYER_SPLIT_DRIVER_STAGE`). Docs swept in S11: `env_var_feature_matrix*.md`
+(DeepSeek section), `deepseek4*.md`, `deepseek41*.md`, `deepseek41_validation.md` (kept as a dated record),
+USAGE/FEATURES/MODEL_DOWNLOADS/PROJECT_STATUS/benchmarks/PAGED_ATTENTION/qwen38-flash-next (+ zh-cn).
+
+## 10. Tests
+
+| Class(es) | Today | After |
+|---|---|---|
+| `DeepSeekFrozenGoldensTests` (new) | files, spreads, legacy reproduces its goldens | + `Runtime*MatchesFrozenLegacy` per lane from S2; the legacy self-checks go in S11 |
+| `DeepSeek41ChatTests`, `DeepSeek4ToolCallTests`, `DeepSeek41ToolGrammarTests`, `DeepSeek41ToolHistoryTests`, `DeepSeek41ObservedToolMarkupTests`, `DeepSeek41GrammarTriggerTests`, `DeepSeek41ThinkingBudgetTests`, `DeepSeek41MultiTurnKvReuseTests`, `DeepSeek41ChatReferenceFixtures`, `DeepSeek41ByteFixtureTokenizerTests`, `DeepSeek41AudioInputTests`, `DeepSeek41ResponsesAudioTests`, `DeepSeek41ImageRequestTests`, `DeepSeek41VideoRequestTests`, `DeepSeekTeacherTokenExporter(Tests)` | host side | **stay unchanged** |
+| `DeepSeek41VisionTests` (processor oracle, plan limits, projector hint) | host + legacy statics | stay; `ResolveVisionBackendName` rows move to the runtime family |
+| `Dsv41EngramDataTests` | model semantics | **stay** (the class stays) |
+| `DeepSeek41ThinkingTurnReuseTests`, `DeepSeekSlotRetentionTests` (policy), `DeepSeek41SchedulerCapacityTests` | engine/fake + 1 native-fixture test | **port** to the runtime family (the native-fixture test on the frozen fixtures) |
+| `Dsv41PrefillSplitTests` | legacy native, CI | **port**: the runtime's aligned-chunk bit-equality on ggml_cpu/ggml_cuda |
+| `DeepSeek41ArchitectureTests`, `DeepSeek41KvCacheDtypeFixtureTests`, `DeepSeek41DistributedTests`, `DistributedNativeArchitectureGateTests`, `TensorParallelSupportGateTests`, `ExplicitModelParallelismTests`, `ModelLoadRefusalTests`, `HostLoadRefusalProcessTests` | descriptor/refusal rules (+ legacy ubatch) | **rewrite** for the SharedRuntime contract (refusal wording kept where the behaviour is) |
+| `DeepSeek41DsparkIntegrationTests`, `DeepSeek4NativeSpecBoundaryTests` | native DSpark (Python fixture, env-pinned) | **die**; their behaviour is in the frozen `dspark` goldens and S6's lossless tests |
+| `DeepSeekNativeRetentionFixtureTests`, `DeepSeekSequenceReleaseTests`, `Dsv41CpuExecutorTests`, `Dsv41QuantizationTests` (vectors move to the `QuantRound` conformance test), `Dsv41CombinedEngramFixtureTests` (layout equality ports), `DeepSeek41ManagedExecutorLayoutTests`, `Dsv41MetalCpuLaneTests`, `DeepSeek41PrefillDefaultsDocsTests`, `DeepSeek4LoadStageDocumentationTests` (its `RepoRoot()` helper moves first: three other classes call it) | legacy internals / drift guards | **die** in S11 (drift guards rewritten for the surviving names) |
+| `Dsv41CudaEngineParityTests`, `Dsv41CudaSlotTests`, `Dsv41CudaDistributedTests(+HandOver)`, `Dsv4CudaEngineLoadTests`, `CudaF32GemmPrecisionTests.Dsv4Engine_*` | direct-CUDA engine | **die**; the runtime's CUDA lane takes the frozen `cuda` goldens |
+| `Dsv4DenseFast*`, `Dsv4DenseRowInvarianceTests`, `Dsv4ExpertKernelTests`, `Dsv4RouterKernelTests` + the 13 `Cuda*`/`Q80*` kernel classes | shared kernels | **stay** (re-point `Dsv4CudaEngine.DenseMatMul` uses at the executor) |
+| `Dsv41SyntheticModelBuilder` | 1017-shaped in-process builder | **stay** (its `Encode` is used by Gemma 4 / MLX tests); becomes the runtime's 1017-shape fixture |
+| `ServingContractConformanceTests`, `SharedRuntimeConformanceTests`, `PrefixCacheFamilyCoverageTests`, `PrefixCacheContractConformanceTests.Models`, `KvStateFingerprintNonEmptyTests`, `TextLoraPlanTests`, `GgmlBackendPinGateTests`, `EnvVarMatrix` | lists | **edit at S10/S11** (remove from `LegacyBespokeFamilies`/`KnownGaps`, add the dedicated runtime suite) |
+| native `tests/dsv4*`, `tests/dsv41*` (22 files) | legacy native | **die** with the code; the quant vectors survive as `QuantRound` conformance |
+
+## 11. Hardware, risks and open questions
+
+* **Mac** (M5 Pro 48 GB): every synthetic lane (cpu, ggml_cpu, ggml_metal, MLX); no real DeepSeek checkpoint fits (D4).
+  Never two `dotnet build`s at once; real-weight runs are not possible here.
+* **VMs** (2x (4x A40 46 GB), CUDA 13.2, driver 595, Vulkan ICD, 200 GB cgroup, no VM-to-VM TCP): every real-weight gate;
+  one VM runs suites while the other measures. 4x A40 is half the 8x A40 the 2026-09 records used: V4.1 needs host
+  experts and a host-mapped Engram (125.9 GiB Q5_K table) at UD-IQ2_XXS, so its numbers are not comparable with the docs'.
+* **Risks.** (1) The runtime's masked dense attention over `[ring | compressed]` before S5's fused sparse attention may be far
+  slower at long context on CUDA (legacy's owned sparse prefill was the 8K win); S2/S3 gates are quality-only, S5 owns
+  speed. (2) Full TP on PCIe/SYS A40s may lose to the legacy's expert-only exchange (D3). (3) The 125.9 GiB host Engram on
+  a 200 GB cgroup: warming and page-cache pressure dominate load and prefill (the VM baseline will show). (4) Metal/Vulkan
+  `supports_op` for the upstream DSV4 ops may reject some shapes. (5) Greedy comparisons on V4.1 are near-tie heavy (FP4
+  cache rounding amplifies tiny differences; S0's synthetic greedy tokens part across backends after 6-20 steps), so
+  teacher-forced and NLL gates carry the weight.
+* **Open questions for the coordinator / VM.** Is V4 `--tp` wanted at all on the user's boxes (D2)? Does the user accept
+  YOCO's default staying on (D5)? Should the S0-VM job also freeze the synthetic `ggml_cuda`/`cuda`/`ggml_vulkan` and
+  linux-x64 `cpu`/`ggml_cpu` lanes (`eng/validation/freeze-deepseek-goldens.sh <lanes>`, seconds each) - needed before CI
+  runs `DeepSeekFrozenGoldensTests` on linux, which compares an unfrozen device with the same backend's arm64 lane within
+  a provisional 3e-2? Does the legacy V4 DSpark run on the VMs' `cuda`/`ggml_cuda` with the 0731 drafter (no Mac lane
+  covers V4 DSpark)?
