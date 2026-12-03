@@ -355,6 +355,9 @@ namespace
         std::deque<tsg_inkling_conv_batch> inkling_conv_batches;
         int inkling_nodes = 0;
         void* inkling_capture = nullptr;   // the whole run as one CUDA graph (tsg_inkling_compute)
+        // TensorSharp's exact F32 products (weight_product's lowering of an F32 operand request): their cuBLAS scratch grows on
+        // demand, which a CUDA stream capture cannot do, so such a graph is never captured.
+        bool exact_products = false;
 #endif
         // A modulation or gated residual of this graph ran its ops because its segment table is not one the fused kernels
         // take (more than tsg_h3_fused_max_segments(), or not on the host): MiniMax-H3's native DiT then builds the whole
@@ -503,6 +506,7 @@ namespace
                 {
                     tsg_matmul_require_f32(g->ctx, r);
                     g->owned_nodes++;   // the graph runs on the fused-op backend, which launches the exact product
+                    g->exact_products = true;
                     return r;
                 }
                 static std::atomic<bool> said{false};
@@ -3849,7 +3853,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
                 status = graph_compute_profiled(inkling_backend(), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill");
             else if (tsg_inkling_event_profile_enabled() && !g->replayable)
                 status = tsg_inkling_event_profile(inkling_backend(), graph_backend(g), g->graph);
-            else if ((capture || tsg_inkling_event_profile_enabled()) && g->replayable)
+            else if ((capture || tsg_inkling_event_profile_enabled()) && g->replayable && !g->exact_products)
             {
                 if (g->inkling_capture == nullptr) g->inkling_capture = tsg_inkling_capture_new();
                 // TS_INKLING_CAPTURE_WARMUP: runs before the capture (default 0: a relaxed capture lets the first run size ggml-cuda's
