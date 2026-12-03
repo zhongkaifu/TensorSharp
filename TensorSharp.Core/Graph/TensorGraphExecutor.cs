@@ -23,7 +23,7 @@ namespace TensorSharp.Graph
     /// overrides the kernels it has its own implementation of (quantized products, attention,
     /// the recurrences).
     /// </summary>
-    public abstract partial class TensorGraphExecutor : IStreamingGraphExecutor, IGraphPathCensus
+    public abstract partial class TensorGraphExecutor : IStreamingGraphExecutor, IGraphPathCensus, IGraphStageHandoff
     {
         /// <inheritdoc cref="IGraphExecutor.Drafting"/>
         public bool Drafting { get; set; }
@@ -270,6 +270,23 @@ namespace TensorSharp.Graph
             return taken;
         }
 
+        // ================================================================ stage hand-off
+
+        /// <summary>Managed executors hand rows between host memories (a layer split over simulated host devices) with one copy:
+        /// the stage's kept output into a tensor of the next stage's allocator. A backend with devices overrides both.</summary>
+        public virtual bool HandsOffTo(IAllocator target)
+            => target is TensorSharp.Cpu.CpuAllocator && Allocator is TensorSharp.Cpu.CpuAllocator;
+
+        /// <inheritdoc cref="IGraphStageHandoff.HandOff"/>
+        public virtual Tensor HandOff(Tensor rows, IAllocator target, out GraphHandOffPath path)
+        {
+            path = GraphHandOffPath.None;
+            if (rows == null || !HandsOffTo(target) || rows.Storage.Allocator is not TensorSharp.Cpu.CpuAllocator) return null;
+            var moved = new Tensor(target, rows.ElementType, rows.Sizes);
+            Ops.Copy(moved, rows);
+            path = GraphHandOffPath.SameDevice;
+            return moved;
+        }
 
         /// <summary>x [n, Ne0] times expert <paramref name="expert"/> of stacked weights: [n, Ne1].</summary>
         protected virtual Tensor ExpertMatMul(IGraphExpertWeights weights, int expert, Tensor x)
@@ -1101,17 +1118,19 @@ namespace TensorSharp.Graph
 
             public long[] OutputFloats => _outputFloats.ToArray();
 
-            /// <summary>Read the outputs into <paramref name="outputs"/>.</summary>
-            public void Finish(float[][] outputs, Tensor[] keep = null)
+            /// <summary>Read the outputs into <paramref name="outputs"/>, or keep them as tensors in <paramref name="keep"/>: every
+            /// one, or with <paramref name="kept"/> those it names (the rest read as usual).</summary>
+            public void Finish(float[][] outputs, Tensor[] keep = null, int[] kept = null)
             {
                 _x.FinishWrites();
                 for (int o = 0; o < _outputs.Count; o++)
                 {
                     Tensor src = _x.Contig(Get(_outputs[o]), Run.Owned);
+                    bool keepThis = keep != null && (kept == null || Array.IndexOf(kept, o) >= 0);
                     // An integer output (a top-k's ids) is read as its values: not every backend converts I32 to F32.
                     if (src.ElementType == DType.Int32)
                     {
-                        if (keep != null)
+                        if (keepThis)
                         {
                             keep[o] = src.CopyRef();
                             continue;
@@ -1122,7 +1141,7 @@ namespace TensorSharp.Graph
                         continue;
                     }
                     Tensor c = _x.F32(src, Run.Owned);
-                    if (keep != null)
+                    if (keepThis)
                     {
                         keep[o] = c.CopyRef();
                         continue;
@@ -1439,6 +1458,7 @@ namespace TensorSharp.Graph
         private sealed class Plan : IGraphPlan, IGraphTensorOutputs, IGraphPlanCensus
         {
             public bool KeepTensors { get; set; }
+            public int[] DeviceOutputs { get; set; }
             private Tensor[] _kept;
 
             public Tensor TakeOutput(int index)
@@ -1448,6 +1468,19 @@ namespace TensorSharp.Graph
                 return t;
             }
 
+            /// <summary>The array a run keeps its outputs in (<see cref="KeepTensors"/>, <see cref="DeviceOutputs"/>), or null;
+            /// an output the last run kept that nobody took is released first. A run that keeps only some reuses the array.</summary>
+            private Tensor[] KeepArray()
+            {
+                if (_kept != null)
+                    for (int i = 0; i < _kept.Length; i++)
+                    {
+                        _kept[i]?.Dispose();
+                        _kept[i] = null;
+                    }
+                if (!KeepTensors && DeviceOutputs == null) return _kept = null;
+                return KeepTensors || _kept == null ? _kept = new Tensor[Outputs.Length] : _kept;
+            }
 
             private readonly TensorGraphExecutor _x;
             private readonly GraphProgram _program;
@@ -1565,8 +1598,7 @@ namespace TensorSharp.Graph
                                 session.Entry(-1, e);
                             }
                         }
-                        _kept = KeepTensors ? new Tensor[Outputs.Length] : null;
-                        session.Finish(Outputs, _kept);
+                        session.Finish(Outputs, KeepArray(), KeepTensors ? null : DeviceOutputs);
                         return true;
                     }
                     catch (Exception ex) when (ex is NotSupportedException or ArgumentException or InvalidOperationException)
@@ -1618,8 +1650,7 @@ namespace TensorSharp.Graph
                             yield return true;
                         }
                     }
-                    _kept = KeepTensors ? new Tensor[Outputs.Length] : null;
-                    session.Finish(Outputs, _kept);
+                    session.Finish(Outputs, KeepArray(), KeepTensors ? null : DeviceOutputs);
                 }
                 finally
                 {
@@ -1683,6 +1714,7 @@ namespace TensorSharp.Graph
         private sealed class Stream : IGraphStream, IGraphTensorOutputs
         {
             public bool KeepTensors { get; set; }
+            public int[] DeviceOutputs { get; set; }
             private Tensor[] _kept;
 
             public Tensor TakeOutput(int index)
@@ -1737,8 +1769,11 @@ namespace TensorSharp.Graph
                             _session.Finish(null, _kept);
                             return true;
                         }
-                        Outputs = floats.Select(f => new float[f]).ToArray();
-                        _session.Finish(Outputs);
+                        // Outputs kept on the device get no host array (nothing reads one).
+                        int[] device = DeviceOutputs;
+                        Outputs = floats.Select((f, o) => device != null && Array.IndexOf(device, o) >= 0 ? Array.Empty<float>() : new float[f]).ToArray();
+                        _kept = device != null ? new Tensor[floats.Length] : null;
+                        _session.Finish(Outputs, _kept, device);
                         return true;
                     }
                     catch (Exception ex) when (ex is NotSupportedException or ArgumentException or InvalidOperationException)

@@ -131,9 +131,12 @@ namespace TensorSharp.Models
             RoomForRecordings();
             // One sequence's prompt, no drafter: the run context of every stage's steps, restored when the prompt ends.
             GraphRunScope runScope = GraphExecutor.EnterRun(new GraphRunContext(Drafting: false, StepSequences: 1));
-            // The rows (and the family's carry) each stage handed on in the last wavefront, for the stage after it.
+            // The rows (and the family's carry) each stage handed on in the last wavefront, for the stage after it: on the next
+            // stage's device where the executors hand them over there (HandOffStage), else as the host's copies.
             var handed = new float[stages][];
             var handedCarry = new float[stages][];
+            var onDevice = new Tensor[stages];
+            var onDeviceCarry = new Tensor[stages];
             _forwardSw.Start();
             try
             {
@@ -162,11 +165,23 @@ namespace TensorSharp.Models
                                 inputs[i] = EmbedStep(chunkTokens);
                                 _embTicks += Stopwatch.GetTimestamp() - t0;
                             }
+                            else if (onDevice[s - 1] != null)
+                            {
+                                StepTokens = chunkTokens;
+                                inputs[i] = onDevice[s - 1];
+                                carries[i] = onDeviceCarry[s - 1];
+                                onDevice[s - 1] = onDeviceCarry[s - 1] = null;
+                            }
                             else
                             {
                                 StepTokens = chunkTokens;
                                 inputs[i] = CreateFloatTensor(handed[s - 1], rows, StreamWidth);
-                                if (handedCarry[s - 1] != null) carries[i] = CreateFloatTensor(handedCarry[s - 1], rows, StageCarryWidth);
+                                CountHostHandOff(inputs[i]);
+                                if (handedCarry[s - 1] != null)
+                                {
+                                    carries[i] = CreateFloatTensor(handedCarry[s - 1], rows, StageCarryWidth);
+                                    CountHostHandOff(carries[i]);
+                                }
                             }
                             Slot slot = bound ?? SnapshotActiveFields();
                             var slots = new[] { slot };
@@ -190,6 +205,8 @@ namespace TensorSharp.Models
                             CountDeviceRoutes(plans[i], outputs[i]);
                             HandOverDeviceRoutes(plans[i], outputs[i], starts[i], counts[i]);
                             if (s == stages - 1) continue;
+                            (onDevice[s], onDeviceCarry[s]) = HandOffStage(s, counts[i][0]);
+                            if (onDevice[s] != null) continue;
                             handed[s] = (float[])plans[i].Outputs[outputs[i].Hidden].Clone();
                             handedCarry[s] = outputs[i].CarryAt > 0 ? (float[])plans[i].Outputs[outputs[i].CarryAt - 1].Clone() : null;
                         }
@@ -210,15 +227,22 @@ namespace TensorSharp.Models
             {
                 _forwardSw.Stop();
                 runScope.Dispose();
+                for (int s = 0; s < stages; s++)
+                {
+                    onDevice[s]?.Dispose();
+                    onDeviceCarry[s]?.Dispose();
+                }
+                ReleaseHandedRows();
                 EnterStage(0);
             }
         }
 
         /// <summary>One wavefront's plans, the stages first .. first + n - 1: the GGML executor queues every device's graph
         /// before it waits for any (<see cref="IRankedGraphExecutor.RunRanked"/>); the tensor executors run them one after
-        /// another, the last stage first: a direct-CUDA run returns with its device work queued unless it reads rows back, which
-        /// every stage but the last does for the stage after it, so each earlier stage runs while the later ones' work is
-        /// queued (the first stage first, the second had started only once the first's rows were back).</summary>
+        /// another, the last stage first: a direct-CUDA run returns with its device work queued unless it reads rows back. Its
+        /// stages keep their rows on their devices for the next (HandOffStage), so no stage's run waits for its device; where
+        /// rows pass through the host, each earlier stage runs while the later ones' work is queued (the first stage first,
+        /// the second had started only once the first's rows were back).</summary>
         private void RunWavefront(GraphStep[] steps, CachedGraph[] plans, int first)
         {
             string error = null;

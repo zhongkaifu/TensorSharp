@@ -4183,6 +4183,7 @@ namespace TensorSharp.Cuda
             _doorbell = null;
             DisposePrefetch();
             DisposeDirect();
+            DisposeStageLinks();
             cuda.Context.MakeCurrent();
             if (_stagingArena != IntPtr.Zero)
             {

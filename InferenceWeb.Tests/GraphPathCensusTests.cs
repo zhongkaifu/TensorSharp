@@ -259,9 +259,11 @@ public sealed class DirectCudaPathCensusModelTests(ITestOutputHelper output)
         StandardDecoderModel.StepCensus c = sdm.Census;
         _output.WriteLine($"{Path.GetFileName(path)} over {stages} stage(s): {c.Runs} runs ({c.PathRuns} reported paths, {c.RankedRuns} ranked, " +
             $"{c.SideRuns} side), {c.Paths.Products} products, {c.Paths.HostProducts} on the host, {c.Paths.HostOpFallbacks} op fallbacks, " +
-            $"{c.Paths.HostExpertOps} host-expert ops; recorded replays {sdm.RecordedDecodeReplays}");
+            $"{c.Paths.HostExpertOps} host-expert ops; hand-offs: {c.DeviceHandOffs} on the devices (peer {c.PeerHandOffBytes} B, " +
+            $"staged {c.StagedHandOffBytes} B), {c.HostHandOffs} through the host; recorded replays {sdm.RecordedDecodeReplays}");
         Assert.True(c.PathRuns > 0 && c.Paths.Products > 0, "the census saw no products");
         Assert.False(c.Paths.AnyFallback, $"{c.Paths.HostProducts} host products ({c.Paths.HostProductRowsMin}-{c.Paths.HostProductRowsMax} rows, " +
             $"{c.Paths.HostProductBytes} B), {c.Paths.HostOpFallbacks} op fallbacks; last: {c.Paths.LastFallback}");
+        if (stages > 1) Assert.Equal(0, c.HostHandOffs);
     }
 }

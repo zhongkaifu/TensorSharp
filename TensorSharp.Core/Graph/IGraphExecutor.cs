@@ -332,6 +332,49 @@ namespace TensorSharp.Graph
 
         /// <summary>Output <paramref name="index"/> of the last run (the caller owns it).</summary>
         Tensor TakeOutput(int index);
+
+        /// <summary>
+        /// The outputs the next runs keep on the device while <see cref="KeepTensors"/> is false, each taken after a run with
+        /// <see cref="TakeOutput"/>; the others are read back to the host as usual (null: none). A whole-layer stage's rows go
+        /// to the next stage's device this way while its diagnostic captures and routes still reach the host: a run that reads
+        /// nothing else back returns with its device work queued instead of waiting for it. An output kept and not taken
+        /// before the next run is released then.
+        /// </summary>
+        int[]? DeviceOutputs
+        {
+            get => null;
+            set { if (value != null) throw new NotSupportedException($"{GetType().Name} reads every output back to the host."); }
+        }
+    }
+
+    /// <summary>How a stage's rows reached the next stage's device (<see cref="IGraphStageHandoff.HandOff"/>).</summary>
+    public enum GraphHandOffPath : byte
+    {
+        /// <summary>Not handed over on the devices: the caller reads the rows back to the host.</summary>
+        None,
+        /// <summary>A copy within one memory (both stages on one device, or the host memory a managed executor computes in).</summary>
+        SameDevice,
+        /// <summary>A peer copy between the two devices, ordered on their streams (no host wait).</summary>
+        Peer,
+        /// <summary>Through a reused page-locked host buffer, ordered on the two devices' streams (no host wait): devices
+        /// without verified peer access.</summary>
+        HostStaged,
+    }
+
+    /// <summary>
+    /// An executor whose results can go to another device without the host reading them: a layer split's stage hands its
+    /// rows to the next stage's device as a tensor (no managed array, no host wait where the devices order the copy).
+    /// </summary>
+    public interface IGraphStageHandoff
+    {
+        /// <summary>Whether rows this executor's runs keep on its device can be handed to <paramref name="target"/>'s device.</summary>
+        bool HandsOffTo(IAllocator target);
+
+        /// <summary>A copy of <paramref name="rows"/> (a contiguous F32 tensor this executor's run kept) on <paramref name="target"/>
+        /// (the caller owns it), ordered after the work that wrote <paramref name="rows"/> and before anything later that reuses
+        /// <paramref name="rows"/>' memory: the caller may release <paramref name="rows"/> as soon as this returns. Null where
+        /// <see cref="HandsOffTo"/> is false. <paramref name="path"/> says how it moved.</summary>
+        Tensor? HandOff(Tensor rows, IAllocator target, out GraphHandOffPath path);
     }
 
     /// <summary>
