@@ -699,9 +699,43 @@ legacy numbers from S0's server runs on the same lane):
 
 Every thinking turn reuses the previous prompt but its last token (the template's closing tag replaces it) - the prompt-end
 checkpoint rewound by one - where the legacy V4 reused nothing and the legacy V4.1 nothing on turn 2. A fresh server replays turn 1 (no
-reuse) identically; on V4.1 the reused turns 2-5 part from a whole-prompt prefill (YOCO's approximation follows the call
-boundaries, S4-1); their near-tie classification, a YOCO-off pair, V4's replay and the greedy concurrent-vs-sequential arms
-(runtime and legacy; the first arm's texts parted at word choices with no leak on the CUDA synthetic) are in the S4 report.
+reuse) identically.
+
+**Greedy equality on real weights (plain greedy requests; first partings classified by teacher forcing the reference on the
+runtime: near-tie <= 0.05 nat, S4-7).** f80b2c7b (S4-11) took out the precision-class changes (F32 on TF32 tiles, BF16
+activations); what remains is that ggml-cuda's quantized products pick their kernel and reduction by the step's column count
+(MMVQ, few-row MMQ past Q5_K 3 / Q6_K 4 / Q8_0 5 columns, MMQ's tiling), and the 1017's FP4 indexer keys / FP8 caches and the
+top-k selections turn their last-bit differences into whole bins. Every arm below changes a request's step shapes:
+
+| arm (tree f80b2c7b unless said) | V4.1-1017 | V4-0731 |
+|---|---|---|
+| concurrent vs sequential, C = 2 / 3 | 0/2, 0/3 equal; first partings 0.84-1.34 nat (5 HARD) | - |
+| concurrent vs sequential, C = 4 / 8 | 0/4, 0/8; 1 at 0.135 nat, 11 HARD (0.26-2.47) | 0/4, 0/8; 12 HARD (0.30-1.28), partings at characters 1-30 |
+| the same, tree 13aa34cb (before S4-11) | 0/4, 0/8; 3 NEAR-TIE, 1 at 0.078, 8 HARD (0.21-1.23) | - |
+| the legacy's own arm (context, S4-7) | 0/4, 0/8 (partings at characters 2-403; several where the runtime's part: 2, 76, 201, 395) | 0/4, 0/8 (partings at characters 8-189; several where the runtime's part: 8, 15, 16) |
+| reused turn vs a fresh server, YOCO off (S4-8's gate) | turn 1 equal both modes; turns 2-5 part: 1 NEAR-TIE (0.034), 2 at 0.10 / 0.17, 2 HARD (0.30, 1.13), 3 where the reused run's token is not the fresh argmax (0.09, 0.47, 0.91) | thinking on: turns 1-3 equal, 4-5 part; off: turn 1 equal, 2-5 part (1 not the fresh argmax by 0.38, 2 HARD 0.33 / 0.35, 1 at 0.065; thinking-on cases void: the classifier's V4 rendering) |
+| reused turn vs a fresh server, YOCO on (context, S4-8) | runtime: turn 1 equal; turns 2-5 (all reused) part in both modes (content characters 21-435). The legacy's own (its S0 conversations on a fresh legacy server): the turns it had not reused equal (on 1-2, off 1-3), every turn it reused parts (on 3-5, off 4-5) | - |
+
+Synthetic (ggml_cuda, f80b2c7b): a batched row beside other requests == beside copies of itself, bit for bit (V4, V4.1, host
+Engram); batched vs alone bit for bit at 2 and 4 requests a step for V4 (2.2e-2 before S4-11), V4.1 and V4.1 with BF16 sparse
+weights, 2e-2 at 8 (V4.1's Q8_0 products past 5 columns). The step shapes a server builds besides lockstep batches (`ARowBesideAPromptChunkOrInShortBatchedPromptsAnswersAsAlone`, ggml_cuda):
+a decoding request whose step also runs another request's 300-row prompt chunk is 1.4e-2 .. 2.3e-2 from alone at every later
+step (V4, V4.1, V4.1 BF16; ggml_metal 1.2e-3 .. 4.8e-3; ggml_cpu bit for bit); V4.1's 40-token prompts batched 2 a step are
+9.7e-3 from alone at the prompt step already (V4's bit for bit); content independence over two CUDA stages is bit for bit. So S4-7's gate fails on real weights for a reason
+outside S4's scope (coordinator S4-Q5 case 3: no kernels in S4): a batch-invariant quantized product (fixed per-row reduction at
+any column count, weights read once per tile) is S5's; the runtime's rows are content-independent and S4-11 holds the
+precision class. Cost of S4-11 (ABBA on ggml_cuda `--layer-split 4`, servers on 13aa34cb / f80b2c7b in the order
+old, new, new, old; prefill the median of 4 fresh prompts a size, decode the aggregate tokens/s of 3 rounds of 256 tokens):
+
+| | prefill 2k | prefill 8k | decode C = 4 | decode C = 8 |
+|---|---|---|---|---|
+| V4.1-1017 new / old | 0.964 | 0.979 | 1.000 | 0.999 |
+| V4-0731 new / old | 0.973 | 0.925 | 1.004 | 0.994 |
+
+Prefill is outside the x0.98 band on both (the per-row mat-vecs re-read V4.1's BF16 indexer and compressor matrices, V4's F32 router
+and hyper-connection mixes, once a prompt row), decode within: per S4-Q5 item 2 no kernel in S4; S5's first item is a
+TensorSharp-owned batch-invariant float-weight x F32-activation product (fixed per-row reduction order at any row count, weights
+read once per tile) to replace S4-11's mat-vecs.
 
 ### 7.4 S7 status: V4.1 vision (`DeepSeek41VisionTower`, `DeepSeek41RuntimeModel.Multimodal.cs`)
 
@@ -851,7 +885,8 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S4-8 (coordinator) | "A reused turn is greedy-equal to a fresh run" is gated with YOCO off (keep 0); YOCO-on reused turns are judged by the quality gates, their parting stats reported beside the legacy's; the call-boundary dependence goes into the user's D5 question | YOCO's approximation follows the forward calls (S4-1): a reused prefix + a tail call is a different approximation from one whole-prompt prefill, for the legacy as for the runtime |
 | S4-9 (coordinator) | Keep the 641-position compressor-ring reach (S4-2); it counts in S9's memory gate (<= legacy + 5% at the same context and slot count), and S9 trims it if over | S6's rejections and re-rendered turns need the reach; the cost is V4-0731's (~190 MB a slot) |
 | S4-10 (coordinator) | Merges: S3 cherry-picks 8b80d41e + 9b5b26da and re-runs its real-weight verdicts; then wip/dsv41, wip/dsv4-serve and S7's branch merge in that order, the full suites at the merged head. The S0 driver's sampling (dsdrv sent only temperature 0: the server's top_k 40 / top_p 0.9 / repeat_penalty 1.1 applied) is documented by the baseline agent, with no legacy re-runs | the pipelined-prompt fixes change S3's layer-split runs; S4's serving runs send plain greedy requests (s4drv `GREEDY`) |
-| S4-11 | Every float projection's rows exact where a backend's product changes precision with the step's row count: `ExactFloatRowProducts` takes F16 / BF16 matrices too (each column its own mat-vec over F32 activations); V4 declares it on ggml_cuda, V4.1 on every GGML GPU backend (as S3 had it) | the first real-weight concurrency arm parted at 0.2-1.2 nat (S4-7's bug): on ggml_cuda an F32 product of 4+ rows runs on TF32 tiles (1-3 rows: F32 mat-vecs) and a BF16 product of 2+ rows rounds its activations to BF16 (the 1017's compressors and indexer projections are BF16), so a request's arithmetic followed its companions'; content independence was bit-exact throughout. V4 on Metal / Vulkan keeps the legacy's products (exact there moved V4's frozen Metal gates to 1e-3 .. 4e-3: a gate decision) |
+| S4-11 | Every float projection's rows exact where a backend's product changes precision with the step's row count: `ExactFloatRowProducts` takes F16 / BF16 matrices too (each column its own mat-vec over F32 activations); V4 declares it on ggml_cuda, V4.1 on every GGML GPU backend (as S3 had it) | the first real-weight concurrency arm parted at 0.2-1.2 nat (S4-7's bug): on ggml_cuda an F32 product of 4+ rows runs on TF32 tiles (1-3 rows: F32 mat-vecs) and a BF16 product of 2+ rows rounds its activations to BF16 (the 1017's compressors and indexer projections are BF16), so a request's arithmetic followed its companions'; content independence was bit-exact throughout. V4 on Metal / Vulkan keeps the legacy's products (coordinator, S4-Q5: exact there moved V4's frozen Metal gates to 1e-3 .. 4e-3, and the synthetic content independence holds within the near-tie rule; V4's real-weight concurrency on ggml_vulkan stays open for S5 / S8). The rule stays if its cost is within the x0.98 ABBA band (prefill, C = 4 / 8 decode on ggml_cuda layer split 4); otherwise S5's first item is a TensorSharp-owned batch-invariant BF16 / F16-weight x F32-activation kernel (fixed per-row reduction order at any row count, weights read once per tile): measured prefill outside the band (V4.1 0.964 / 0.979, V4 0.973 / 0.925 at 2k / 8k), decode within (0.994-1.004): S5's kernel item |
+| S4-12 | On ggml_cpu an exact F32 attention (`GraphAttentionPrecision.ExactF32`, V4.1's) of a single query row runs as explicit F32 products (K and V widened, each score one dot product, the masked softmax with sinks each row's own, the values one dot product an output) instead of ggml-cpu's flash attention | ggml-cpu splits one query row's 512+ keys across the pool's threads and reduces the partial softmaxes, and the CPU runtime picks the pool by the step's width (`cpu_pool_for_step`: <= 4 product rows on the decode pool, 16 threads on an M5 Pro; wider steps on the prompt pool, 17): V4.1 decoding alone and 8 a step answered 2.04e-1 apart at the default thread counts (bit-equal under any forced count), now bit for bit. Prompt rows keep ggml's attention (per row there). V4's attention (not ExactF32) keeps ggml's: its decode rows over 512+ keys still follow the pool on ggml_cpu (no gate covers it; S5 with the pools) |
 
 ## 9. Options and settings
 
