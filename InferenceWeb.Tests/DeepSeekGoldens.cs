@@ -61,6 +61,8 @@ internal static class DeepSeekGoldens
         "v4-f32" => Dsv4SyntheticFixture.Write(dir, quantized: false),
         "v41" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain),
         "v41-f32" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false),
+        // Serving checks only (not a goldens fixture): the 1017's BF16 compressors and indexer projections.
+        "v41-bf16" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, bf16Sparse: true),
         _ => throw new ArgumentOutOfRangeException(nameof(fixture)),
     };
 

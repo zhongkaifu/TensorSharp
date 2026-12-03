@@ -40,14 +40,19 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
 
     /// <summary>The runtime family of <paramref name="fixture"/> on <paramref name="backend"/>; V4.1 with YOCO at the legacy's
     /// default (keep 140) or off (exact prefill).</summary>
-    private StandardDecoderModel Create(string fixture, BackendType backend, bool yoco = false, int stages = 1)
+    private StandardDecoderModel Create(string fixture, BackendType backend, bool yoco = false, int stages = 1, bool? engramOnHost = null)
     {
         string path = Fixture(fixture);
         if (!DeepSeekGoldens.IsV41(fixture))
             return (StandardDecoderModel)DeepSeek4Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: stages);
         DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
+        DeepSeek41RuntimeModel.EngramOnHostForTests.Value = engramOnHost;
         try { return (StandardDecoderModel)DeepSeek41Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: stages); }
-        finally { DeepSeek41RuntimeModel.YocoKeepForTests.Value = null; }
+        finally
+        {
+            DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
+            DeepSeek41RuntimeModel.EngramOnHostForTests.Value = null;
+        }
     }
 
     private static IDisposable KvF16() => KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
@@ -139,6 +144,15 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     public void ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItselfOverStages(string fixture)
         => AssertRowsIndependentOfCompanions(fixture, BackendType.Cpu, promptsApart: false, stages: 2);
 
+    /// <summary>V4.1 with its Engram tables gathered on the host (the real 1017's placement: its 135 GB table never fits a
+    /// device), alone and over two stages: the host gather of a batched step reads each sequence's own token history.</summary>
+    [Theory]
+    [InlineData("managed", 1)]
+    [InlineData("ggml", 1)]
+    [InlineData("managed", 2)]
+    public void ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItselfWithHostEngram(string executor, int stages)
+        => AssertRowsIndependentOfCompanions("v41", BackendOf(executor), promptsApart: false, stages: stages, engramOnHost: true);
+
     [MlxTheory]
     [InlineData("v4")]
     [InlineData("v41")]
@@ -152,14 +166,15 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// median the MLX lane's gates use).</summary>
     private const double MlxQ8ChunkingSpread = 2.7e-2;
 
-    private void AssertRowsIndependentOfCompanions(string fixture, BackendType backend, bool promptsApart, double bound = 0, int stages = 1)
+    private void AssertRowsIndependentOfCompanions(string fixture, BackendType backend, bool promptsApart, double bound = 0, int stages = 1,
+        bool? engramOnHost = null)
     {
         using var _ = KvF16();
         int promptLength = LongPrompt(fixture);
         const int steps = 12;
         int[][] prompts = Enumerable.Range(0, 8).Select(r => Tokens(promptLength, 0x9E3779B9u + (uint)r * 7919u)).ToArray();
         int[][] fed = Enumerable.Range(0, 8).Select(r => Tokens(steps, 0x2545F491u + (uint)r * 104729u)).ToArray();
-        using StandardDecoderModel model = Create(fixture, backend, yoco: DeepSeekGoldens.IsV41(fixture), stages: stages);
+        using StandardDecoderModel model = Create(fixture, backend, yoco: DeepSeekGoldens.IsV41(fixture), stages: stages, engramOnHost: engramOnHost);
         if (stages > 1) Assert.Equal(stages, model.Mesh.Stages);
         int run = 0;
         float[][] Decode(int[] members)
@@ -190,7 +205,8 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             foreach (string id in ids) model.OnSequenceReleased(id);
             return rows.ToArray();
         }
-        string how = (promptsApart ? "prompts a step each, decode batched" : "prompts and decode batched") + (stages > 1 ? $", {stages} stages" : "");
+        string how = (promptsApart ? "prompts a step each, decode batched" : "prompts and decode batched") + (stages > 1 ? $", {stages} stages" : "")
+            + (engramOnHost == true ? ", Engram on the host" : "");
         foreach (int width in new[] { 8, 4, 2 })
         {
             float[][] beside = Decode(Enumerable.Range(0, width).ToArray());
@@ -218,6 +234,8 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     [InlineData("v41", "managed")]
     [InlineData("v4", "ggml")]
     [InlineData("v41", "ggml")]
+    [InlineData("v41-bf16", "managed")]
+    [InlineData("v41-bf16", "ggml")]
     public void BatchedRequestsAnswerAsTheRequestAlone(string fixture, string executor)
     {
         BackendType backend = BackendOf(executor);
@@ -264,6 +282,7 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// being 0 by construction).</summary>
     private static double ChunkingBound(string fixture, BackendType backend)
     {
+        if (fixture == "v41-bf16") fixture = "v41";   // the same network with BF16 sparse-path weights: the Q8_0 lane's spread
         string lane = DeepSeekGoldens.LaneKey(backend);
         double spread = DeepSeekGoldens.Find($"{fixture}/sparse", lane) == null ? 0 : DeepSeek4RuntimeGoldensTests.LegacyChunkingSpread(lane, fixture);
         return fixture.EndsWith("-f32", StringComparison.Ordinal) ? Math.Max(10 * spread, 1e-4) : Math.Max(spread, 1e-3);

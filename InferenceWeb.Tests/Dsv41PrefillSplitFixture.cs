@@ -78,13 +78,23 @@ internal static class Dsv41PrefillSplitFixture
     /// rounding differences between engines stay near their own size instead of compounding (the frozen goldens use 0.25,
     /// with a file name of their own); 1 writes the bytes this fixture always wrote.
     /// <paramref name="quantized"/> false writes the Q8_0 projections as F32 (the same values before quantization), so engines
-    /// that agree in arithmetic agree to float rounding.</summary>
-    public static string Write(string dir, float outputGain = 1f, bool quantized = true)
+    /// that agree in arithmetic agree to float rounding.
+    /// <para><paramref name="bf16Sparse"/> stores the compressors (<c>attn_compressor_kv</c> / <c>_gate</c>) and the indexer's
+    /// projections (<c>indexer.attn_k</c>, <c>attn_q_b</c>, <c>proj</c>) as BF16, as the released 1017 checkpoints do: the GGML
+    /// GPU backends' products of BF16 weights round their activations on tiles once a step has several rows.</para></summary>
+    public static string Write(string dir, float outputGain = 1f, bool quantized = true, bool bf16Sparse = false)
     {
         Directory.CreateDirectory(dir);
         string name = outputGain == 1f ? "deepseek41-prefill-split" : $"deepseek41-prefill-split-gain{outputGain:0.###}";
-        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + ".gguf");
-        SyntheticGguf.Write(path, Metadata(), Tensors(outputGain, quantized));
+        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (bf16Sparse ? "-bf16sparse" : "") + ".gguf");
+        List<Tensor> tensors = Tensors(outputGain, quantized);
+        if (bf16Sparse)
+            foreach (Tensor t in tensors)
+                if (t.Name.EndsWith(".attn_compressor_kv.weight", StringComparison.Ordinal) || t.Name.EndsWith(".attn_compressor_gate.weight", StringComparison.Ordinal)
+                    || t.Name.EndsWith(".indexer.attn_k.weight", StringComparison.Ordinal) || t.Name.EndsWith(".indexer.attn_q_b.weight", StringComparison.Ordinal)
+                    || t.Name.EndsWith(".indexer.proj.weight", StringComparison.Ordinal))
+                    t.Type = GgmlType.BF16;
+        SyntheticGguf.Write(path, Metadata(), tensors);
         return path;
     }
 

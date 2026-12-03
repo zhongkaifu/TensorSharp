@@ -98,15 +98,37 @@ namespace TensorSharp.Models
         protected virtual bool PrunesExpertLastLayer => false;
 
         /// <summary>
-        /// Whether a step's rows take the family's dense F32 weight <paramref name="weight"/> exactly on a GGML GPU backend: as one
-        /// product a row (a batched mat-vec, F32 throughout) instead of one matrix product over the rows, which ggml-cuda runs on
-        /// cuBLAS at TF32 and ggml-metal / ggml-vulkan over F16 tiles. For a model whose outputs are step functions of these
-        /// products (DeepSeek V4.1: its trained cache rounding and sparse routing move bins at 1e-3 errors; the legacy engine
-        /// kept every F32 projection exact). <see cref="GraphStep.MatMul(string, int, int)"/> applies it to a dense weight's
-        /// product over the columns it is given; <see cref="EmitMoe"/> to an F32 routed-expert stack (each row's experts gathered
-        /// and applied as mat-vecs: memory per row, so only where the stack is F32). Default: no (the faster product).
+        /// Whether a step's rows take the family's float weight <paramref name="weight"/> (dense F32, or a matrix stored as F16 /
+        /// BF16) exactly on a GGML GPU backend: as one product a row (a batched mat-vec over F32 activations, the kernel a one-row
+        /// step runs) instead of one matrix product over the rows, which ggml-cuda runs at reduced precision once a step has a
+        /// few rows (an F32 weight on TF32 tiles from 4 rows on Ampere; an F16 / BF16 weight on tiles that round the activations
+        /// to F16 / BF16 from 2 rows) and ggml-metal / ggml-vulkan over F16 tiles. A row's product then does not depend on how
+        /// many rows share its step: a request batched with others computes what it computes alone. For a model whose outputs
+        /// are step functions of these products (DeepSeek: its trained cache rounding and sparse routing move bins at 1e-3 errors;
+        /// the legacy engine kept every F32 projection exact). <see cref="GraphStep.MatMul(string, int, int)"/> applies it to a
+        /// float weight's product over the columns it is given; <see cref="EmitMoe"/> to an F32 routed-expert stack (each row's
+        /// experts gathered and applied as mat-vecs: memory per row, so only where the stack is F32). Default: no (the faster
+        /// product).
         /// </summary>
         protected virtual bool ExactFloatRowProducts(string weight) => false;
+
+        /// <summary>A float matrix's product shape for <see cref="ExactFloatRowProducts"/>: a dense 2-D F32 weight or a 2-D F16 /
+        /// BF16 one held as stored (its inputs, outputs).</summary>
+        private bool TryFloatMatrix(string weight, out long inputs, out long outputs)
+        {
+            if (_weights.TryGetValue(weight, out Tensor dense) && dense.DimensionCount == 2)
+            {
+                (inputs, outputs) = (dense.Sizes[1], dense.Sizes[0]);
+                return true;
+            }
+            if (_quantWeights.TryGetValue(weight, out QuantizedWeight q) && q.GgmlType is 1 /* F16 */ or 30 /* BF16 */)
+            {
+                (inputs, outputs) = (q.Ne0, q.Ne1);
+                return true;
+            }
+            (inputs, outputs) = (0, 0);
+            return false;
+        }
 
         /// <summary>Whether this backend runs <see cref="ExactFloatRowProducts"/> as mat-vecs: the GGML GPU backends (the
         /// managed and GGML CPU products already keep F32).</summary>
@@ -5359,12 +5381,12 @@ namespace TensorSharp.Models
             public int MatMul(string weight, int x, int columns)
             {
                 int y;
-                // A family's F32 weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each column as its own
-                // product (one batched mat-vec), where a product of many columns would run at reduced precision (ggml-cuda's
-                // cuBLAS at TF32, ggml-metal's and ggml-vulkan's matrix kernels over F16 tiles).
-                if (Rank < 0 && columns > 1 && _m.ExactFloatProductsHere && _m._weights.TryGetValue(weight, out Tensor dense)
-                    && dense.DimensionCount == 2 && _m.ExactFloatRowProducts(weight))
-                    y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), dense.Sizes[1], 1, columns)), dense.Sizes[0], columns);
+                // A family's float weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each column as its
+                // own product (one batched mat-vec over F32 activations), where a product of several columns would run at reduced
+                // precision (ggml-cuda's TF32 / BF16 / F16 tiles, ggml-metal's and ggml-vulkan's matrix kernels over F16 tiles).
+                if (Rank < 0 && columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
+                    && _m.TryFloatMatrix(weight, out long inputs, out long outputs))
+                    y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), inputs, 1, columns)), outputs, columns);
                 else
                     y = Op(GraphOp.MulMat, Weight(weight), x);
                 // A per-tensor sidecar scale (NVFP4's scale2); a rank's shard takes the one recorded when it was sharded (a

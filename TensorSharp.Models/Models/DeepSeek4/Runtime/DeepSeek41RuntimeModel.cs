@@ -140,10 +140,13 @@ namespace TensorSharp.Models
 
         private protected override bool HasHeadMixer => false;
 
-        /// <summary>Every F32 projection exact on the GGML GPU backends, as the legacy kept every F32 MUL_MAT and MUL_MAT_ID
+        /// <summary>Every float projection exact on the GGML GPU backends, as the legacy kept every F32 MUL_MAT and MUL_MAT_ID
         /// (precise_matmul: "TF32 truncation can move cache quantization and sparse routing across bin boundaries"): the
-        /// hyper-connection mixes and the router (F32 on the released checkpoints), and on an F32 checkpoint every projection, the
-        /// head and the routed experts too. Quantized and BF16 weights keep their kernels, as the legacy's did.</summary>
+        /// hyper-connection mixes and the router (F32 on the released checkpoints), the 1017's BF16 compressors and indexer
+        /// projections (on ggml-cuda a BF16 product of 2 or more rows rounds its activations to BF16 on tiles, one row keeps
+        /// them F32: a request batched with others answered otherwise than alone, S4's real-weight concurrency partings), and
+        /// on an F32 checkpoint every projection, the head and the routed experts too. Quantized weights keep their kernels
+        /// (Q8_1 activations either way), as the legacy's did.</summary>
         protected override bool ExactFloatRowProducts(string weight) => true;
 
         // ---------------------------------------------------------------- YOCO
