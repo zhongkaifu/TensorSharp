@@ -649,7 +649,23 @@ one failure this stage's own new bound (`SelectionBoundariesOfEachRatioRunTheirO
 5e-3, the lane's own F32 chunking spread), fixed in the test (6bb6961f; that class passes on both pins). `RuntimeFamilyDigestTests`
 unchanged.
 
-**VM real weights:** pending (VM2, 4x A40, ggml_cuda `--layer-split 4`, the server through `DeepSeekRuntimeHost`).
+**VM real weights** (VM2, 4x A40, ggml_cuda `--layer-split 4`, the real server through `DeepSeekRuntimeHost` at 13aa34cb; the
+driver and the conversations are S0's: `multiturn-reuse.py --surface openai`, 5 turns, 1,024 tokens a reply, the same nonces;
+legacy numbers from S0's server runs on the same lane):
+
+| | V4-0731 UD-Q2_K_XL | V4.1-1017 UD-IQ2_XXS |
+|---|---|---|
+| thinking on, reused per turn (runtime / legacy) | 0, 576, 1,058, 1,827, 2,357 / 0, 0, 0, 0, 0 | 0, 602, 850, 1,215, 1,423 / 0, 0, 840, 1,216, 1,410 |
+| identical resend of turn 5 (x2) | 2,776 of 2,777, both texts equal / 0 of 3,308 | 1,599 of 1,600, equal / 1,574 of 1,577 |
+| thinking off, reused per turn | 0, 767, 944, 1,312, 1,538 / 0, 774, 956, 1,342, 1,551 (the whole previous turn both) | 0, 820, 1,005, 1,390, 1,633 / 0, 0, 0, 1,393, 1,638 (legacy's retention budget refused turns 2-3) |
+| identical resend (off) | 1,547 of 1,548, equal | 1,642 of 1,643 (legacy 1,646 of 1,648), equal |
+| 14 prompts sent twice, each a fresh conversation | 14/14 identical | 14/14 identical |
+
+Every thinking turn reuses the previous prompt but its last token (the template's closing tag replaces it) - the prompt-end
+checkpoint rewound by one - where the legacy V4 reused nothing and the legacy V4.1 nothing on turn 2. A fresh server replays turn 1 (no
+reuse) identically; on V4.1 the reused turns 2-5 part from a whole-prompt prefill (YOCO's approximation follows the call
+boundaries, S4-1); their near-tie classification, a YOCO-off pair, V4's replay and the greedy concurrent-vs-sequential arms
+(runtime and legacy; the first arm's texts parted at word choices with no leak on the CUDA synthetic) are in the S4 report.
 
 ## 8. Decisions
 
