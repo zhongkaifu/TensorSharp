@@ -470,14 +470,14 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     /// <summary>The weight's value as its format holds it (F32; F16 and BF16 rounded to nearest even).</summary>
     private static float AsFormat(float v, int format) => format switch
     {
-        GraphFormat.F16 => (float)(Half)v,
+        GraphFormat.F16 => (float)(System.Half)v,
         GraphFormat.BF16 => BitConverter.Int32BitsToSingle((int)((uint)(BitConverter.SingleToInt32Bits(v) + 0x7FFF + ((BitConverter.SingleToInt32Bits(v) >> 16) & 1)) & 0xFFFF0000u)),
         _ => v,
     };
 
     private static Array FormatBytes(float[] v, int format) => format switch
     {
-        GraphFormat.F16 => v.Select(f => BitConverter.HalfToUInt16Bits((Half)f)).ToArray(),
+        GraphFormat.F16 => v.Select(f => BitConverter.HalfToUInt16Bits((System.Half)f)).ToArray(),
         GraphFormat.BF16 => v.Select(f => (ushort)(BitConverter.SingleToUInt32Bits(f) >> 16)).ToArray(),
         _ => v,
     };
