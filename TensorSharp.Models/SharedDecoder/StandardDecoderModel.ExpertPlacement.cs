@@ -40,6 +40,12 @@ namespace TensorSharp.Models
         /// <summary>A weight the host reads and the accelerator never binds (Flash Next's PLE table).</summary>
         protected virtual bool IsHostOnlyWeight(string name) => false;
 
+        /// <summary>Whether a host-only table the process can hold beside 6 GB more is copied into process memory on Linux
+        /// (<see cref="StartHostWarm"/>: Flash Next's PLE table, whose warmed pages a memory cgroup's page cache dropped for the
+        /// model's other files). A family whose tables are most of the host's memory keeps them mapped and warmed instead:
+        /// a copy is memory nothing can reclaim.</summary>
+        protected virtual bool CopiesHostOnlyTables => true;
+
         protected override bool CountsInLayerBalance(string tensorName) => !IsHostOnlyWeight(tensorName);
 
         /// <summary>With host-served experts (offloaded or tiered layers) a 2048-token kernel warm-up routes to nearly every
@@ -100,7 +106,7 @@ namespace TensorSharp.Models
                 // 4K prompt 7.1 s against 2.1 s, 0.5 s against 0.13 for a short one). Elsewhere the pages are warmed. The copy
                 // must leave room for the experts' page locks: beside 27.8 GB of them a 62 GB cgroup thrashed (a 16 GB card's 4K
                 // prompt 93 s against 7.2), where the page cache gives the table's cold rows up instead.
-                if (OperatingSystem.IsLinux() && available - locked - copyBytes >= q.RawBytes + HostTableCopyHeadroom)
+                if (CopiesHostOnlyTables && OperatingSystem.IsLinux() && available - locked - copyBytes >= q.RawBytes + HostTableCopyHeadroom)
                 {
                     copies.Add(q);
                     copyBytes += q.RawBytes;

@@ -59,6 +59,12 @@ namespace TensorSharp.Models
         protected override bool IsHostOnlyWeight(string name)
             => _engramOnHost && (name == Dsv41EngramData.CombinedTableName || name.EndsWith(".engram_embd.weight", StringComparison.Ordinal));
 
+        /// <summary>The host-gathered tables stay a mapping, warmed into the page cache by parallel reads (the legacy's
+        /// behaviour: the 1017's 125.9 GiB Q5_K table warmed in about 10 s, 100.8 GiB resident): copied, they were 125.9 GiB of
+        /// memory nothing can reclaim in a 200 GB container (185.8 GiB resident, the cgroup at 186.3 GB before the first
+        /// request).</summary>
+        protected override bool CopiesHostOnlyTables => false;
+
         private void PrepareEngramWeights()
         {
             int n = Config.HiddenSize, hc = _hc;
