@@ -236,8 +236,10 @@ namespace TensorSharp.Models
                 maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll, selected }, stackalloc long[] { 0 });
             }
             bool promptChunk = step.PromptChunks && count > SmallChunkRows;
-            return step.FlashAttention(q, keysAll, keysAll, maskAll, scale, promptChunk: promptChunk,
-                sinks: step.Weight(LayerName(layer, "attn_sinks.weight")));
+            // Exact F32 as the legacy's (its owned attention on CUDA, precise_matmul elsewhere): the rows it writes are quantized.
+            // On ggml_cuda the bound of every row's keys (the raw window and a selection) also picks the legacy's sparse prefill.
+            return step.FlashAttention(q, keysAll, keysAll, maskAll, scale, kvMax: _backend == BackendType.GgmlCuda ? _window + _indexerTopK : 0,
+                promptChunk: promptChunk, sinks: step.Weight(LayerName(layer, "attn_sinks.weight")), exactF32: true);
         }
 
         /// <summary>
