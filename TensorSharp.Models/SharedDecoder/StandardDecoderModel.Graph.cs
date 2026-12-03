@@ -4279,9 +4279,10 @@ namespace TensorSharp.Models
         }
 
         /// <summary>Whether this step's routed experts of the layer with prefix <paramref name="p"/> take exact F32 products
-        /// (<see cref="ExactFloatRowProducts"/> on an F32 stack, several rows, one device's step).</summary>
+        /// (<see cref="ExactFloatRowProducts"/> on an F32 stack, one device's step; a single row too: ggml-cuda runs an F32
+        /// MUL_MAT_ID of one row on its TF32 MMA tiles as well).</summary>
         private bool ExactFloatExperts(GraphStep step, string p)
-            => step.Rank < 0 && step.Rows > 1 && ExactFloatProductsHere
+            => step.Rank < 0 && ExactFloatProductsHere
                && _stackedExpertWeights.TryGetValue(p + "ffn_gate_exps.weight", out StackedExpertWeights w) && w.GgmlType == 0 /* F32 */
                && ExactFloatRowProducts(p + "ffn_gate_exps.weight");
 
