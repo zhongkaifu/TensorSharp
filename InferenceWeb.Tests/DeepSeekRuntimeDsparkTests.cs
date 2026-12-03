@@ -460,6 +460,187 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [MemberData(nameof(RejectionDrafters))]
     public void RejectionLeavesNoTraceOnGgmlMetal(string fixture, string layout) => RejectionLeavesNoTrace(BackendType.GgmlMetal, fixture, layout);
 
+    // ---------------------------------------------------------------- over whole-layer stages (the VMs' placement)
+
+    /// <summary>
+    /// Over two whole-layer stages on the managed executor (--layer-split, the real-weight placement): the drafter's programs,
+    /// rings and heads on the head's stage, its follow tapped there, and speculative greedy is plain greedy over the same
+    /// stages (alone and three requests at once), with the drafter where the one-device model has it. A drafter reading a
+    /// layer of an earlier stage is refused, naming the layer.
+    /// </summary>
+    [Theory]
+    [InlineData("v4", DeepSeekGoldens.V4Drafter)]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter)]
+    public async Task DsparkOverTwoStagesIsPlainGreedy(string fixture, string layout)
+    {
+        string label = $"{fixture}+{layout} over 2 stages";
+        StandardDecoderModel Make()
+        {
+            StandardDecoderModel model = Create(fixture, layout, BackendType.Cpu, _dir, layerSplit: 2);
+            Assert.Equal(2, model.Mesh.Stages);
+            return model;
+        }
+        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(Make, label, maxNew: 24, tieTolerance: LosslessTie(BackendType.Cpu),
+            reference: () => Create(fixture, null, BackendType.Cpu, _dir, layerSplit: 2), prompt: Prompts[0]);
+        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0 };
+        await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(Make, options, label, prompts: Prompts, nearTie: LosslessTie(BackendType.Cpu));
+        output.WriteLine($"{label}: speculative greedy equals plain greedy (alone and through the engine)");
+    }
+
+    [Fact]
+    public void ADrafterReadingAnEarlierStageIsRefused()
+    {
+        var e = Assert.ThrowsAny<NotSupportedException>(() => Create("v41", DeepSeekGoldens.V41Drafter, BackendType.Cpu, _dir, layerSplit: 2).Dispose());
+        output.WriteLine(e.Message);
+        Assert.Contains("target layer 1", e.Message, StringComparison.Ordinal);
+    }
+
+    // ---------------------------------------------------------------- over host experts (the legacy's V4.1 DSpark placement)
+
+    /// <summary>
+    /// Routed experts at host seams (--cpu-moe for the models this flow loads; the legacy measured V4.1 DSpark at --n-cpu-moe 2):
+    /// DeepSeek's clamped SwiGLU computed on the host (<c>MoeHostExperts</c> activation 4) answers as the device's experts do,
+    /// under a clamp that binds (0.5 on every layer: the fixtures' own 10 never does, so the clamp is shown to matter first),
+    /// and DSpark over host experts is plain greedy over them. ggml_metal runs V4 only: V4.1's QuantRound nodes do not run
+    /// between host-expert pauses there yet (refused, named).
+    /// </summary>
+    [Theory]
+    [InlineData("v4")]
+    [InlineData("v41")]
+    public void ClampedHostExpertsMatchTheDeviceOnTheManagedBackend(string fixture) => ClampedHostExperts(BackendType.Cpu, fixture);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("v4")]
+    [InlineData("v41")]
+    public void ClampedHostExpertsMatchTheDeviceOnGgmlCpu(string fixture) => ClampedHostExperts(BackendType.GgmlCpu, fixture);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("v4")]
+    public void ClampedHostExpertsMatchTheDeviceOnGgmlMetal(string fixture) => ClampedHostExperts(BackendType.GgmlMetal, fixture);
+
+    /// <summary>V4.1 over host experts on ggml_metal: refused at its first step, named (its QuantRound nodes and the pauses).</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void HostExpertsBesideQuantRoundAreRefusedOnGgmlMetal()
+    {
+        using IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+        using StandardDecoderModel model = Create("v41", null, BackendType.GgmlMetal, _dir);
+        Exception e = Assert.ThrowsAny<Exception>(() => model.Forward(Prompts[0]));
+        output.WriteLine(e.Message);
+        Assert.Contains("host-expert pauses", e.ToString(), StringComparison.Ordinal);
+    }
+
+    [MlxTheory]
+    [InlineData("v4")]
+    [InlineData("v41")]
+    public void ClampedHostExpertsMatchTheDeviceOnMlx(string fixture) => ClampedHostExperts(BackendType.Mlx, fixture);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("v4")]
+    [InlineData("v41")]
+    public void ClampedHostExpertsMatchTheDeviceOnGgmlCuda(string fixture) => ClampedHostExperts(BackendType.GgmlCuda, fixture);
+
+    [Theory]
+    [InlineData("v4", DeepSeekGoldens.V4Drafter)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter)]
+    public void DsparkOverHostExpertsIsPlainGreedyOnTheManagedBackend(string fixture, string layout)
+        => DsparkOverHostExperts(BackendType.Cpu, fixture, layout);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("v4", DeepSeekGoldens.V4Drafter)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter)]
+    public void DsparkOverHostExpertsIsPlainGreedyOnGgmlCpu(string fixture, string layout) => DsparkOverHostExperts(BackendType.GgmlCpu, fixture, layout);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("v4", DeepSeekGoldens.V4Drafter)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter)]
+    public void DsparkOverHostExpertsIsPlainGreedyOnGgmlCuda(string fixture, string layout) => DsparkOverHostExperts(BackendType.GgmlCuda, fixture, layout);
+
+    [MlxTheory]
+    [InlineData("v4", DeepSeekGoldens.V4Drafter)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter)]
+    public void DsparkOverHostExpertsIsPlainGreedyOnMlx(string fixture, string layout) => DsparkOverHostExperts(BackendType.Mlx, fixture, layout);
+
+    /// <summary>The binding clamp of the host-expert checks.</summary>
+    private const float BindingClamp = 0.5f;
+
+    private void ClampedHostExperts(BackendType backend, string fixture)
+    {
+        int[] prompt = Prompts[0];
+        int[] next = DeepSeekGoldens.Tokens(4, 0x3C1A5Bu);
+        List<float[]> Rows(bool host, float? clamp)
+        {
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = clamp;
+            IDisposable scope = host ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            try
+            {
+                using StandardDecoderModel model = Create(fixture, null, backend, _dir);
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int t in next) rows.Add((float[])model.Forward(new[] { t }).Clone());
+                if (host)
+                {
+                    // The tensor executors ran host-expert ops (the managed one computes their routes where its device is, host
+                    // memory; MLX's expert host computes them on the host kernel); GGML's seams count the routes they computed.
+                    bool ran = backend is BackendType.Cpu or BackendType.Mlx
+                        ? model.Census.Paths.HostExpertOps > 0 && (backend == BackendType.Cpu || model.ExpertHostCountsForTests.HostRoutes > 0)
+                        : model.RoutingCountsForTests(model.Config.NumLayers - 1) is { } routes && routes.Any(r => r > 0);
+                    Assert.True(ran, $"{fixture} on {backend}: no route ran on the host");
+                }
+                return rows;
+            }
+            finally
+            {
+                scope?.Dispose();
+                DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+            }
+        }
+        List<float[]> device = Rows(host: false, BindingClamp), hosted = Rows(host: true, BindingClamp), unclamped = Rows(host: false, null);
+        // The host kernels round the activations to the experts' 8 bits, as ggml-cpu's products do (ggml_cpu: the same sums, 0
+        // apart; the managed executor computes these routes with its own device products: 0 apart too). The GPU lanes' device
+        // products keep other bits (MLX: F32 activations), 1.6e-3 to 2.6e-3 from the host's rows on MLX, and that rounding may
+        // flip a near-tied route in a later layer: 5.1e-2 at V4.1's first decode row on MLX (M5 Pro). A missing or wrong
+        // clamp moves every row by more than 0.5 (checked first), so 0.1 still holds the clamp.
+        double bound = backend is BackendType.GgmlCpu or BackendType.Cpu ? 0 : 0.1;
+        double worst = 0, clampEffect = double.MaxValue;
+        for (int i = 0; i < device.Count; i++)
+        {
+            double rel = RelL2(hosted[i], device[i]);
+            worst = Math.Max(worst, rel);
+            clampEffect = Math.Min(clampEffect, RelL2(unclamped[i], device[i]));
+            output.WriteLine($"{fixture} on {backend} row {i}: host experts {rel:E3} from the device's (clamp {BindingClamp}); the clamp moves "
+                + $"the row by {RelL2(unclamped[i], device[i]):E3}");
+        }
+        Assert.True(clampEffect > 0.3, $"{fixture} on {backend}: the clamp {BindingClamp} moves a row by only {clampEffect:E3}");
+        Assert.True(worst <= bound, $"{fixture} on {backend}: host experts {worst:E3} from the device's (bound {bound:E1})");
+    }
+
+    private void DsparkOverHostExperts(BackendType backend, string fixture, string layout)
+    {
+        DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = BindingClamp;
+        IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+        try
+        {
+            Lossless(backend, fixture, layout, yoco: false);
+            output.WriteLine($"{fixture}+{layout} on {backend}: over host experts (every layer, clamp {BindingClamp})");
+        }
+        finally
+        {
+            scope.Dispose();
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+        }
+    }
+
+    private static double RelL2(float[] a, float[] b)
+    {
+        double num = 0, den = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            double d = (double)a[i] - b[i];
+            num += d * d;
+            den += (double)b[i] * b[i];
+        }
+        return Math.Sqrt(num / Math.Max(den, 1e-30));
+    }
+
     // ---------------------------------------------------------------- the loader
 
     /// <summary>Each target takes its own layouts: V4 a V4.1 drafter no, V4.1 a V4 drafter no, a dflash export only with the
