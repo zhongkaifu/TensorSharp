@@ -139,6 +139,13 @@ namespace TensorSharp.Models
 
         private protected override bool HasHeadMixer => false;
 
+        /// <summary>Every F32 projection exact on the GGML GPU backends, as the legacy kept them (precise_matmul: "TF32 truncation
+        /// can move cache quantization and sparse routing across bin boundaries"): the hyper-connection mixes, the router, F32
+        /// compressors. Quantized and BF16 weights keep their kernels. (The products over other columns than the step's rows: the
+        /// indexer keys of a source's blocks, the head's last rows.)</summary>
+        protected override bool ExactFloatRowProducts(string weight)
+            => !weight.EndsWith(".indexer.attn_k.weight", StringComparison.Ordinal) && weight is not ("output.weight" or "token_embd.weight");
+
         // ---------------------------------------------------------------- YOCO
 
         /// <summary>

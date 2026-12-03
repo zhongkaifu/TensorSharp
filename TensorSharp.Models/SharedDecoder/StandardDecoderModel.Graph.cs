@@ -98,6 +98,16 @@ namespace TensorSharp.Models
         protected virtual bool PrunesExpertLastLayer => false;
 
         /// <summary>
+        /// Whether a step's rows take the family's dense F32 weight <paramref name="weight"/> exactly on a GGML GPU backend: as one
+        /// product a row (a batched mat-vec, F32 throughout) instead of one matrix product over the rows, which ggml-cuda runs on
+        /// cuBLAS at TF32 and ggml-metal / ggml-vulkan over F16 tiles. For a model whose outputs are step functions of these
+        /// products (DeepSeek V4.1: its trained cache rounding and sparse routing move bins at 1e-3 errors; the legacy engine
+        /// kept every F32 projection exact). Only for a weight the family multiplies with the step's rows ([in, Rows]). Default:
+        /// no (the faster product).
+        /// </summary>
+        protected virtual bool ExactFloatRowProducts(string weight) => false;
+
+        /// <summary>
         /// Whether a step that reads only each sequence's last row (its logits or its final hidden row) runs the last layer's
         /// feed-forward on those rows alone, as llama.cpp's graphs do: the stream leaving the last layer's mixer is cut to the
         /// sequences' last rows, and the other rows' feed-forward (dead work: nothing reads it) is not computed. The rows kept
@@ -5296,7 +5306,15 @@ namespace TensorSharp.Models
             /// <summary>weight · x, with a quantized weight's per-tensor scale applied.</summary>
             public int MatMul(string weight, int x)
             {
-                int y = Op(GraphOp.MulMat, Weight(weight), x);
+                int y;
+                // A family's F32 weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each row as its own
+                // product (one batched mat-vec), where a product of many rows would run at reduced precision (ggml-cuda's
+                // cuBLAS at TF32, ggml-metal's and ggml-vulkan's matrix kernels over F16 tiles).
+                if (Rank < 0 && Rows > 1 && _m._backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan
+                    && _m._weights.TryGetValue(weight, out Tensor dense) && dense.DimensionCount == 2 && _m.ExactFloatRowProducts(weight))
+                    y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), dense.Sizes[1], 1, Rows)), dense.Sizes[0], Rows);
+                else
+                    y = Op(GraphOp.MulMat, Weight(weight), x);
                 // A per-tensor sidecar scale (NVFP4's scale2); a rank's shard takes the one recorded when it was sharded (a
                 // column-parallel shard is a view without its own), as the per-op tensor-parallel linears do.
                 float scale = Rank >= 0 && _m._tpQuantWeights.ContainsKey(weight)
