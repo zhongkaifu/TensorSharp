@@ -1841,11 +1841,6 @@ namespace TensorSharp.Models
                 step.SetPositionTable(AxisMajorPositions(request.PositionTable, rows));
             }
 
-            if (request.CaptureLayers.Length > 0)
-            {
-                outputs.Captures = new int[request.CaptureLayers.Length];
-                Array.Fill(outputs.Captures, -1);
-            }
             // The DFlash rings' follow taps the drafter's target layers' rows and writes the rings once it has them all.
             DFlashFollowPlan dflash = request.FollowDFlash;
             int[] targets = null, taps = null;
@@ -1857,52 +1852,13 @@ namespace TensorSharp.Models
                 taps = new int[targets.Length];
                 Array.Fill(taps, -1);
             }
-            // The KV-shared tail over each sequence's last row (PrunesKvSharedRows), else the last layer's feed-forward
-            // (PrunesLastLayerRows).
-            int tail = head && PrunesKvSharedTail(step, request, from, to) ? KvSharedTailStart : -1;
-            bool prune = tail < 0 && head && PrunesLastLayer(step, request, from, to);
-            if (prune) LastLayerPrunedSteps++;
-            if (tail >= 0) KvSharedTailPrunedSteps++;
-            for (int layer = from; layer < to; layer++)
+            RowPruning pruning = PlanRowPruning(step, request, from, to, head);
+            // One device: no partials to sum, and the step itself is the rank that taps and captures.
+            EmitBlocks(new ReadOnlySpan<GraphStep>(in step), new Span<int>(ref h), request, new BlockWalk
             {
-                if (layer == tail)
-                {
-                    PruneStepRows(step);
-                    h = EmitLastRows(step, h, width);
-                    step.PruneToLastRows();
-                }
-                for (int c = 0; c < request.CaptureLayers.Length; c++)
-                    if (request.CaptureLayers[c] == layer)
-                        outputs.Captures[c] = EmitCaptureOutput(step, h, request, layer);
-                if (TapDFlashFollow(step, h, layer, targets, taps))
-                    EmitDFlashFollow(step, taps, dflash);
-                h = EmitLayerPrologue(step, layer, h);
-                if (_hasMixer[layer])
-                {
-                    int normed = EmitBlockInput(step, layer, h, BlockSite.Mixer, out int mixContext);
-                    TapNodeForTests(step, $"L{layer}.mixer.in", normed, hiddenSize);
-                    int mix = _recurrentLayer[layer] ? EmitRecurrentMixer(step, layer, normed) : EmitAttention(step, layer, normed);
-                    TapNodeForTests(step, $"L{layer}.mixer.out", mix, hiddenSize);
-                    h = EmitBlockOutput(step, layer, h, BlockSite.Mixer, mixContext, mix);
-                    TapNodeForTests(step, $"L{layer}.stream.mixer", h, width);
-                }
-                // The last layer's feed-forward over the rows the head reads only (PrunesLastLayerRows).
-                if (prune && layer == Config.NumLayers - 1)
-                {
-                    h = EmitLastRows(step, h, width);
-                    step.FeedForwardRows = step.Sequences;
-                }
-                if (_hasFfn[layer])
-                {
-                    int ffnIn = EmitBlockInput(step, layer, h, BlockSite.Ffn, out int ffnContext);
-                    TapNodeForTests(step, $"L{layer}.ffn.in", ffnIn, hiddenSize);
-                    int ffn = EmitFeedForward(step, layer, ffnIn, ffnContext);
-                    TapNodeForTests(step, $"L{layer}.ffn.out", ffn, hiddenSize);
-                    h = EmitBlockOutput(step, layer, h, BlockSite.Ffn, ffnContext, ffn);
-                    TapNodeForTests(step, $"L{layer}.stream.ffn", h, width);
-                }
-                step.Boundary(h);
-            }
+                From = from, To = to, Pruning = pruning, TapsForTests = _productTaps != null,
+                DFlash = dflash, DFlashTargets = targets, DFlashTaps = taps,
+            }, ref outputs);
             outputs.Routes = step.Routes;
             outputs.RouteOutputs = step.RouteOutputs;
             if (!head)
@@ -1914,8 +1870,145 @@ namespace TensorSharp.Models
             // A target past the stack taps the stream leaving it.
             if (TapDFlashFollow(step, h, Config.NumLayers, targets, taps))
                 EmitDFlashFollow(step, taps, dflash);
-            EmitHead(step, h, request, ref outputs, embedded, lastRowsOnly: prune || tail >= 0);
+            EmitHead(step, h, request, ref outputs, embedded, lastRowsOnly: pruning.LastRowsOnly);
             return outputs;
+        }
+
+        /// <summary>
+        /// Which rows a step's layers run (<see cref="PlanRowPruning"/>): every row (the default), the KV-shared tail over each
+        /// sequence's last row (<see cref="PrunesKvSharedRows"/>, from <see cref="KvSharedTailStart"/> on), or the last layer's
+        /// feed-forward over those rows (<see cref="PrunesLastLayerRows"/>). It is one decision a step: every rank of a
+        /// tensor-parallel step applies it alike, so the ranks' partials, and the collectives that sum them, keep one shape.
+        /// </summary>
+        private readonly record struct RowPruning(bool KvSharedTail, bool LastFeedForward)
+        {
+            /// <summary>The stream leaving the stack holds each sequence's last row only, in sequence order (the head's
+            /// lastRowsOnly).</summary>
+            public bool LastRowsOnly => KvSharedTail || LastFeedForward;
+        }
+
+        /// <summary>The rows this step's layers run (<see cref="RowPruning"/>): the KV-shared tail over each sequence's last row
+        /// where <see cref="PrunesKvSharedTail"/> allows it, else the last layer's feed-forward where
+        /// <see cref="PrunesLastLayer"/> does; only a step that runs the head prunes. Counts the steps each prunes (tests).</summary>
+        private RowPruning PlanRowPruning(GraphStep step, GraphRequest request, int from, int to, bool head)
+        {
+            bool tail = head && PrunesKvSharedTail(step, request, from, to);
+            bool feedForward = !tail && head && PrunesLastLayer(step, request, from, to);
+            if (feedForward) LastLayerPrunedSteps++;
+            if (tail) KvSharedTailPrunedSteps++;
+            return new RowPruning(tail, feedForward);
+        }
+
+        /// <summary>
+        /// One walk over decoder layers [<see cref="From"/>, <see cref="To"/>) (<see cref="EmitBlocks"/>), as a step's placement
+        /// and its pruning policy lay it out. The placement is the step's ranks: each traces its own shard of every weight
+        /// (<see cref="GraphStep.Rank"/>), each block's partial is summed over them before it joins the stream where
+        /// <see cref="SumsPartials"/> (tensor parallelism), and the first rank exports what the stack returns from inside it (the
+        /// captures, the DFlash rings' taps). The pruning policy (<see cref="Pruning"/>) is the step's, applied to every rank.
+        /// </summary>
+        private readonly struct BlockWalk
+        {
+            public int From { get; init; }
+            public int To { get; init; }
+
+            /// <summary>Each block's partial (the mixer's, the feed-forward's) is a rank's share: an all-reduce sums it over the
+            /// ranks before the block's output joins the rank's copy of the stream.</summary>
+            public bool SumsPartials { get; init; }
+
+            public RowPruning Pruning { get; init; }
+
+            /// <summary>Tests: tap each block's input, partial and stream (<see cref="TapNodeForTests"/>; one device).</summary>
+            public bool TapsForTests { get; init; }
+
+            /// <summary>The DFlash rings' follow (one device over the whole stack): the plan, the drafter's target layers and
+            /// the rows tapped so far (-1: not yet), which the walk fills in.</summary>
+            public DFlashFollowPlan DFlash { get; init; }
+            public int[] DFlashTargets { get; init; }
+            public int[] DFlashTaps { get; init; }
+        }
+
+        /// <summary>
+        /// The decoder blocks of a step in their execution order, over every rank of the step (<paramref name="steps"/>, one for a
+        /// single device or a stage; <paramref name="h"/> is each rank's copy of the stream, updated in place). Each layer: the
+        /// KV-shared tail's cut where it starts (<see cref="RowPruning.KvSharedTail"/>), the captures and the DFlash rings' taps of
+        /// the stream entering it, the family's prologue, then the mixer and the feed-forward blocks, each as its input
+        /// (<see cref="EmitBlockInput"/>), the family's attention, recurrent mixer or feed-forward, the sum of the ranks' partials
+        /// (<see cref="BlockWalk.SumsPartials"/>) and its output into the stream (<see cref="EmitBlockOutput"/>); the last layer's
+        /// feed-forward over the head's rows when pruned (<see cref="RowPruning.LastFeedForward"/>); and a boundary. The ranks'
+        /// nodes are emitted block by block, so every rank's all-reduce follows every rank's partial (a streamed step's ranks
+        /// run their ops as they are emitted).
+        /// </summary>
+        private void EmitBlocks(scoped ReadOnlySpan<GraphStep> steps, scoped Span<int> h, GraphRequest request, in BlockWalk walk,
+            ref StepOutputs outputs)
+        {
+            GraphStep lead = steps[0];
+            int ranks = steps.Length, hiddenSize = Config.HiddenSize, width = StreamWidth;
+            int tail = walk.Pruning.KvSharedTail ? KvSharedTailStart : -1;
+            bool taps = walk.TapsForTests;
+            if (request.CaptureLayers.Length > 0)
+            {
+                outputs.Captures = new int[request.CaptureLayers.Length];
+                Array.Fill(outputs.Captures, -1);
+            }
+            Span<int> block = stackalloc int[ranks], context = stackalloc int[ranks];
+            for (int layer = walk.From; layer < walk.To; layer++)
+            {
+                if (layer == tail)
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        PruneStepRows(steps[r]);
+                        h[r] = EmitLastRows(steps[r], h[r], width);
+                        steps[r].PruneToLastRows();
+                    }
+                for (int c = 0; c < request.CaptureLayers.Length; c++)
+                    if (request.CaptureLayers[c] == layer)
+                        outputs.Captures[c] = EmitCaptureOutput(lead, h[0], request, layer);
+                if (TapDFlashFollow(lead, h[0], layer, walk.DFlashTargets, walk.DFlashTaps))
+                    EmitDFlashFollow(lead, walk.DFlashTaps, walk.DFlash);
+                for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
+                if (_hasMixer[layer])
+                {
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        int normed = EmitBlockInput(steps[r], layer, h[r], BlockSite.Mixer, out context[r]);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.in", normed, hiddenSize);
+                        block[r] = _recurrentLayer[layer] ? EmitRecurrentMixer(steps[r], layer, normed) : EmitAttention(steps[r], layer, normed);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.out", block[r], hiddenSize);
+                    }
+                    if (walk.SumsPartials)
+                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Mixer, context[r], block[r]);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.stream.mixer", h[r], width);
+                    }
+                }
+                // The last layer's feed-forward over the rows the head reads only (PrunesLastLayerRows).
+                if (walk.Pruning.LastFeedForward && layer == Config.NumLayers - 1)
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        h[r] = EmitLastRows(steps[r], h[r], width);
+                        steps[r].FeedForwardRows = steps[r].Sequences;
+                    }
+                if (_hasFfn[layer])
+                {
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        int ffnIn = EmitBlockInput(steps[r], layer, h[r], BlockSite.Ffn, out context[r]);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.ffn.in", ffnIn, hiddenSize);
+                        block[r] = EmitFeedForward(steps[r], layer, ffnIn, context[r]);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.ffn.out", block[r], hiddenSize);
+                    }
+                    if (walk.SumsPartials)
+                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Ffn, context[r], block[r]);
+                        if (taps) TapNodeForTests(steps[r], $"L{layer}.stream.ffn", h[r], width);
+                    }
+                }
+                for (int r = 0; r < ranks; r++) steps[r].Boundary(h[r]);
+            }
         }
 
         /// <summary>Whether this step runs the KV-shared tail on each sequence's last row only (<see cref="PrunesKvSharedRows"/>):
@@ -2127,41 +2220,8 @@ namespace TensorSharp.Models
                     TakeStageCarry(steps[r], steps[r].HiddenInput(carry?[r] ?? throw new InvalidOperationException(
                         $"{Config.Architecture}: stage from layer {span.From} has no carry."), StageCarryWidth, rows));
             }
-            if (request.CaptureLayers.Length > 0)
-            {
-                outputs.Captures = new int[request.CaptureLayers.Length];
-                Array.Fill(outputs.Captures, -1);
-            }
-            var block = new int[ranks];
-            var context = new int[ranks];
-            for (int layer = span.From; layer < span.To; layer++)
-            {
-                for (int c = 0; c < request.CaptureLayers.Length; c++)
-                    if (request.CaptureLayers[c] == layer)
-                        outputs.Captures[c] = EmitCaptureOutput(lead, h[0], request, layer);
-                for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
-                if (_hasMixer[layer])
-                {
-                    for (int r = 0; r < ranks; r++)
-                    {
-                        int normed = EmitBlockInput(steps[r], layer, h[r], BlockSite.Mixer, out context[r]);
-                        block[r] = _recurrentLayer[layer] ? EmitRecurrentMixer(steps[r], layer, normed) : EmitAttention(steps[r], layer, normed);
-                    }
-                    for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
-                    for (int r = 0; r < ranks; r++) h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Mixer, context[r], block[r]);
-                }
-                if (_hasFfn[layer])
-                {
-                    for (int r = 0; r < ranks; r++)
-                    {
-                        int ffnIn = EmitBlockInput(steps[r], layer, h[r], BlockSite.Ffn, out context[r]);
-                        block[r] = EmitFeedForward(steps[r], layer, ffnIn, context[r]);
-                    }
-                    for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
-                    for (int r = 0; r < ranks; r++) h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Ffn, context[r], block[r]);
-                }
-                for (int r = 0; r < ranks; r++) steps[r].Boundary(h[r]);
-            }
+            // Every block's partial is summed over the stage's ranks; rank 0 captures. Every row runs every layer.
+            EmitBlocks(steps, h, request, new BlockWalk { From = span.From, To = span.To, SumsPartials = true }, ref outputs);
             if (!span.Head)
             {
                 outputs.Hidden = lead.Output(h[0], (long)width * rows);
