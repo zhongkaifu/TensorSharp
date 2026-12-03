@@ -65,10 +65,15 @@ namespace TensorSharp.Models
             _ => Array.Empty<ExtraCache>(),
         };
 
-        /// <summary>The attention reads the compressed rows in views of this many (padded past the visible ones, masked): the
-        /// caches hold whole multiples of it, so a short slot's view is a long one's (an HCA cache of a 512-cell slot held 4 rows,
-        /// and read 4 where a presized one read 16: other kernels' rounding).</summary>
-        private protected const int CompressedRowAlignment = 16;
+        /// <summary>
+        /// The attention reads the compressed rows in views of this many (padded past the visible ones, masked): the caches hold
+        /// whole multiples of it, so a short slot's view is a long one's (an HCA cache of a 512-cell slot held 4 rows, and read 4
+        /// where a presized one read 16: other kernels' rounding). On ggml_cuda 256 (the raw cells are read in multiples of 256
+        /// too), as the legacy's buckets: the keys [raw | compressed] are then a whole number of ggml-cuda's flash-attention KV
+        /// strides (its kernels for 512-wide heads take only such; the explicit F32 product it fell back to was the slow path), and
+        /// a decode step's graph changes every 256 compressed rows, not every 16 (each change is a trace and a graph build).
+        /// </summary>
+        private protected int CompressedRowAlignment => _backend == BackendType.GgmlCuda ? 256 : 16;
 
         /// <summary>The attention reads the raw cache's first cells in multiples of this many (all of a ring past its first lap):
         /// the keys a row attends then depend on its position, not on its slot's capacity (a 512-cell slot's linear cache and a
@@ -628,7 +633,11 @@ namespace TensorSharp.Models
                 maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll, compressedMask }, stackalloc long[] { 0 });
             }
             bool promptChunk = step.PromptChunks && count > SmallChunkRows;
-            return step.FlashAttention(q, keysAll, keysAll, maskAll, scale, promptChunk: promptChunk,
+            // A selecting CSA layer's rows see at most the window and the top-k: on ggml_cuda that bound lets a decode row over a
+            // long window attend only those keys (ggml's sparse flash attention, from 4,096 keys on), as the legacy's gathered
+            // decode attended [raw | top-k] rows.
+            int kvMax = _backend == BackendType.GgmlCuda && ratio == CsaRatio && visible > _indexerTopK ? _window + _indexerTopK : 0;
+            return step.FlashAttention(q, keysAll, keysAll, maskAll, scale, kvMax: kvMax, promptChunk: promptChunk,
                 sinks: step.Weight(LayerName(layer, "attn_sinks.weight")));
         }
 
@@ -700,7 +709,7 @@ namespace TensorSharp.Models
 
         /// <summary>The compressed rows a step ending at <paramref name="end"/> reads of a cache of <paramref name="cacheRows"/> rows
         /// (its visible rows padded to <see cref="CompressedRowAlignment"/>).</summary>
-        private protected static int PaddedCompressedRows(int cacheRows, int end, int ratio)
+        private protected int PaddedCompressedRows(int cacheRows, int end, int ratio)
             => Math.Min(cacheRows, (end / ratio + CompressedRowAlignment - 1) / CompressedRowAlignment * CompressedRowAlignment);
 
         /// <summary><see cref="CompressedMask"/> made once a step for every layer that reads it.</summary>
