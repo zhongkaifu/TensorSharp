@@ -108,7 +108,7 @@ if (mode == "towers")
         {
             id = it.Id, file = it.File, grid = new[] { grid.PatchRows, grid.PatchColumns }, span, error, default_split = defaultSplit,
             legacy_ms = ta, split_ms = ts, nosplit_ms = tn, legacy_median_ms = Med(ta), split_median_ms = Med(ts), nosplit_median_ms = Med(tn),
-            split_ratio = ta.Count > 0 ? Med(ts) / Med(ta) : double.NaN, nosplit_ratio = ta.Count > 0 ? Med(tn) / Med(ta) : double.NaN,
+            split_ratio = ta.Count > 0 ? Med(ts) / Med(ta) : (double?)null, nosplit_ratio = ta.Count > 0 ? Med(tn) / Med(ta) : (double?)null,
             split_rows = rs, nosplit_rows = rn,
         };
         Console.WriteLine($"[probe] {it.Id}: {grid.PatchRows}x{grid.PatchColumns} patches, {span} rows; legacy {Med(ta):F1} ms, runtime split {Med(ts):F1} ms " +
