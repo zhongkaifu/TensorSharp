@@ -5,8 +5,8 @@
 //       the legacy native encoder (TSGgml_Dsv41VisionLoad) and the runtime tower (DeepSeek41VisionTower) on the same
 //       patches, with and without the hi/lo probability split, ABBA x N rounds after a warm-up of each: encode ms (median)
 //       and the span rows' summed 1 - cos against the legacy (MLX: the runtime on MLX against the legacy on Metal).
-//   legacy-lanes <mmproj> <prompts.json> <out.json> <A> <B>: the legacy encoder on two registry backends (CPU, MTL, CUDA,
-//       Vulkan): its own cross-lane spread, the bound the real-weight tower gate scales.
+//   legacy-lanes <mmproj> <prompts.json> <out.json> <A> <B> [--save DIR]: the legacy encoder on two registry backends (CPU,
+//       MTL, CUDA, Vulkan): its own cross-lane spread, the bound the real-weight tower gate scales.
 //   trace <mmproj> <prompts.json> <dir> <id> [--backend B] [--layers N] [--repeat]: the legacy's per-block traces
 //       (TS_DSV41_VISION_TRACE_DIR, set it in the shell: native getenv) against the runtime after 0..N blocks.
 //   relayout <mmproj> <prompts.json> <x> <idA> <idB> [--backend B]: does A's span move when B (another grid) runs between?
@@ -221,6 +221,12 @@ if (mode == "legacy-lanes")
             if (GgmlDeepSeek41VisionNative.Encode(eb, patches, grid.PatchRows, grid.PatchColumns, b) != span) throw new InvalidOperationException(nb + " failed");
         }
         catch (Exception e) { error = e.Message; }
+        if (Opt("--save", null) is string save && error == null)
+        {
+            Directory.CreateDirectory(save);
+            void Save(string name, float[] v) { var bytes = new byte[v.Length * 4]; Buffer.BlockCopy(v, 0, bytes, 0, bytes.Length); File.WriteAllBytes(Path.Combine(save, name), bytes); }
+            Save($"{it.Id}.legacy-{na}.f32", a); Save($"{it.Id}.legacy-{nb}.f32", b);
+        }
         double summed = 0, worst = 1; int equal = 0;
         if (error == null)
             for (int r = 0; r < span; r++)
