@@ -33,7 +33,8 @@ namespace TensorSharp.Graph
         public const int Gating = 2;
 
         /// <summary>Ip[3]: 1 when the region's input after the experts (RoutedExperts) or after the logits (MoeSelect) is a
-        /// selection bias [E], added to the scores to rank them only (the weights are the unbiased scores).</summary>
+        /// selection bias [E] (or one per row, [E, rows]: DeepSeek V4.1's image rows), added to the scores to rank them only (the
+        /// weights are the unbiased scores).</summary>
         public const int SelectionBias = 3;
 
         /// <summary>Ip[4]: 1 when the routes are given (hash-routed layers: I32 [K, rows], the region's last input) instead of
