@@ -11,6 +11,7 @@ using System.Linq;
 using TensorSharp;
 using TensorSharp.Cpu;
 using TensorSharp.Models;
+using TensorSharp.Runtime;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -513,6 +514,76 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
             Assert.True(m.IsVisionEncoderLoaded);
             Assert.Equal(Dsv41PrefillSplitFixture.ImageToken, m.ImageTokenId);
         }
+    }
+
+    /// <summary>
+    /// Video frames are timestamped images (chat level): through the model's multimodal injector, a prompt with two frame
+    /// placeholders (a video message's frames) expands into two spans of the frames' own sizes, whose rows the injector queues;
+    /// the forward answers as the same rows encoded from the frames' patches and queued by hand, bit for bit (the managed
+    /// backend), so the injector's path (the processor, the tower, the span assembly, the media cache) is the tower's.
+    /// </summary>
+    [Fact]
+    public void VideoFramesExpandThroughTheInjectorAsImageSpans()
+    {
+        Directory.CreateDirectory(_dir);
+        string Frame(string name, int width, int height, int seed)
+        {
+            var rgb = new byte[width * height * 3];
+            var rng = new Random(seed);
+            rng.NextBytes(rgb);
+            string path = Path.Combine(_dir, name);
+            using var image = new ImageMagick.MagickImage(rgb, new ImageMagick.PixelReadSettings((uint)width, (uint)height, ImageMagick.StorageType.Char, "RGB"));
+            image.Write(path, ImageMagick.MagickFormat.Png);
+            return path;
+        }
+        string f0 = Frame("frame0.png", 24, 16, 5), f1 = Frame("frame1.png", 20, 28, 6);
+        int ImageToken = Dsv41PrefillSplitFixture.ImageToken;
+        List<float[]> Script(DeepSeek41RuntimeModel m, bool injector)
+        {
+            int[] text = DeepSeekGoldens.Tokens(30, 0xBEEFu);
+            var tokens = new List<int>(text[..10]) { ImageToken };
+            tokens.AddRange(text[10..20]);
+            tokens.Add(ImageToken);
+            tokens.AddRange(text[20..]);
+            m.ResetKVCache();
+            int[] expanded;
+            if (injector)
+            {
+                var history = new List<ChatMessage> { new() { Role = "user", Content = "Frames at 0s and 1s.", IsVideo = true, ImagePaths = new() { f0, f1 } } };
+                lock (m.GpuComputeLock)
+                {
+                    expanded = m.MultimodalInjector.ProcessPromptTokens(history, tokens, "video").ToArray();
+                    var spans = m.MultimodalInjector.GetPreparedMediaSpans("video");
+                    Assert.Equal(2, spans.Count);
+                    output.WriteLine($"spans [{spans[0].Start}, {spans[0].End}) and [{spans[1].Start}, {spans[1].End}) in {expanded.Length} tokens");
+                    Assert.True(m.MultimodalInjector.QueuePromptEmbeddings(0, "video"), "the injector queued no rows");
+                }
+            }
+            else
+            {
+                var processor = m.VisionTower.CreateImageProcessor();
+                var rows = new List<float[]>();
+                foreach (string f in new[] { f0, f1 })
+                {
+                    var (patches, grid) = processor.ProcessImage(f);
+                    rows.Add(m.EncodePatches(patches, grid.PatchRows, grid.PatchColumns));
+                }
+                int width = m.Config.HiddenSize, n0 = rows[0].Length / width, n1 = rows[1].Length / width;
+                expanded = text[..10].Concat(Enumerable.Repeat(ImageToken, n0)).Concat(text[10..20]).Concat(Enumerable.Repeat(ImageToken, n1))
+                    .Concat(text[20..]).ToArray();
+                Queue(m, rows[0], 10);
+                Queue(m, rows[1], 10 + n0 + 10);
+            }
+            var outputs = new List<float[]> { (float[])m.ForwardRefill(expanded).Clone() };
+            if (injector) m.MultimodalInjector.ClearPreparedPromptState("video");
+            foreach (int t in DeepSeekGoldens.Tokens(3, 0xCAFEu)) outputs.Add((float[])m.Forward(new[] { t }).Clone());
+            return outputs;
+        }
+        var byInjector = RunScript(m => Script(m, injector: true));
+        var byHand = RunScript(m => Script(m, injector: false));
+        double worst = Worst(byInjector, byHand);
+        output.WriteLine($"two video frames through the injector vs encoded and queued by hand: worst {worst:E3}");
+        Assert.True(worst == 0, $"the injector's frames answer {worst:E3} from the tower's");
     }
 
     /// <summary>V4.1 has no audio tower whatever is loaded: audio is refused with the legacy's words.</summary>
