@@ -288,21 +288,25 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     private static readonly int[][] Prompts = new uint[] { 1, 2, 5 }.Select(seed => DeepSeekGoldens.Tokens(20 + (int)seed % 9, 0x1000u + seed * 7919u)).ToArray();
 
     /// <summary>The share of the plain logit a stream may part at on a lane whose verify rows round apart from decode rows:
-    /// ggml_cpu's products give a row its bits whatever rows share its step (bit for bit there); the managed executor's
+    /// ggml_cpu's products give a row its bits whatever rows share its step (bit for bit there for V4), but V4.1's exact F32
+    /// attention of a single query row runs as explicit F32 products there (S4's 3a23de82) and a verify window's as the flash
+    /// kernel, so V4.1's verify rows part from its decode rows by F32 rounding, which a near-tie route or argmax may amplify (the
+    /// GPU lanes' 5e-2; over host experts with a binding clamp it parted at 1.05e-2); the managed executor's
     /// multi-row products (a verify window, a prompt) and the GPU kernels round apart from one row's, so a near-tie may flip.
     /// The managed lane takes 0.1: three V4 requests at once parted at their 20th token by 8.1e-2 of the largest logit (its
     /// recomputed context's: a prompt forward, itself ~2e-2 from decode rows there), a route flip inside the network between
     /// its verify window's multi-row products and the decode rows (stage S6's report, open for the coordinator).</summary>
-    private static double LosslessTie(BackendType backend) => backend == BackendType.GgmlCpu ? 0 : backend == BackendType.Cpu ? 0.1 : 5e-2;
+    private static double LosslessTie(BackendType backend, string fixture = null)
+        => backend == BackendType.GgmlCpu ? (fixture != null && DeepSeekGoldens.IsV41(fixture) ? 5e-2 : 0) : backend == BackendType.Cpu ? 0.1 : 5e-2;
 
     private void Lossless(BackendType backend, string fixture, string layout, bool yoco)
     {
         string label = $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} on {backend}";
         StandardDecoderModel Make() => Create(fixture, layout, backend, _dir, yoco);
-        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(Make, label, maxNew: 24, tieTolerance: LosslessTie(backend),
+        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(Make, label, maxNew: 24, tieTolerance: LosslessTie(backend, fixture),
             reference: () => Create(fixture, null, backend, _dir, yoco), prompt: Prompts[0]);
         // The trunk's own verify and rewind with drafts accepted and rejected (the random drafter's are mostly rejected).
-        SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(Make, label + " scripted", maxNew: 24, tieTolerance: LosslessTie(backend),
+        SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(Make, label + " scripted", maxNew: 24, tieTolerance: LosslessTie(backend, fixture),
             reference: () => Create(fixture, null, backend, _dir, yoco));
         output.WriteLine($"{label}: speculative greedy equals plain greedy (block drafter and scripted drafts)");
     }
@@ -341,7 +345,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     {
         var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0 };
         return SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() => Create(fixture, layout, backend, _dir, yoco), options,
-            $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} on {backend}", prompts: Prompts, nearTie: LosslessTie(backend));
+            $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} on {backend}", prompts: Prompts, nearTie: LosslessTie(backend, fixture));
     }
 
     [Theory]
