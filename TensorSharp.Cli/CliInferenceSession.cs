@@ -136,7 +136,7 @@ internal sealed class CliInferenceSession : IDisposable
                     {
                         accepting = false;
                         stoppedByCaller = true;
-                        _engine.Abort(sequence.RequestId);
+                        _engine.Abort(handle);
                     }
                 }
             }
@@ -170,7 +170,7 @@ internal sealed class CliInferenceSession : IDisposable
             // Even an output callback failure must finish the worker's request before
             // the caller clears media embeddings, swaps models, or starts another turn.
             if (!handle.Completion.IsCompleted)
-                _engine.Abort(sequence.RequestId);
+                _engine.Abort(handle);
             try
             {
                 handle.Completion.GetAwaiter().GetResult();

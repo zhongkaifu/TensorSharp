@@ -279,7 +279,9 @@ namespace TensorSharp.Runtime.Scheduling
             // thread). Without this lock a parallel image-bearing request
             // and the engine's worker race the Metal command queue and
             // ggml_metal_synchronize aborts the process. A request already
-            // waiting for the lock goes first (see GpuLockWaiters).
+            // waiting for the lock goes first (see GpuLockWaiters). The engine
+            // worker calls this holding the lock for its whole step, having
+            // yielded before it took it; the yield here then returns at once.
             GpuLockWaiters.YieldToWaiters(_model.GpuComputeLock, MaxYieldToPreparation);
             // The step's options snapshot: the engine began it before scheduling (so admission read it too); a caller that
             // drives the executor directly gets one here.
@@ -441,8 +443,13 @@ namespace TensorSharp.Runtime.Scheduling
 
         // Bound on how long a step waits for a request thread to take the GPU lock
         // (TS_GPU_LOCK_YIELD_MS; 0 lets the worker take it first, as before).
-        private static readonly TimeSpan MaxYieldToPreparation = TimeSpan.FromMilliseconds(
+        private static readonly TimeSpan DefaultMaxYieldToPreparation = TimeSpan.FromMilliseconds(
             int.TryParse(Environment.GetEnvironmentVariable("TS_GPU_LOCK_YIELD_MS"), out int yieldMs) && yieldMs >= 0 ? yieldMs : 100);
+
+        /// <summary>How long a step waits, at most, for a thread registered as waiting for the GPU compute lock to take
+        /// it (<see cref="GpuLockWaiters.YieldToWaiters"/>); the engine worker yields as long before its own step.
+        /// TS_GPU_LOCK_YIELD_MS, settable for tests.</summary>
+        internal TimeSpan MaxYieldToPreparation { get; set; } = DefaultMaxYieldToPreparation;
 
         /// <summary>TS_SCHED_PARALLEL_SAMPLE=0: a batched decode step samples its rows one after another
         /// (settable for tests).</summary>

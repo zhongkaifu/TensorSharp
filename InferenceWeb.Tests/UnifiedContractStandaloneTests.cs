@@ -385,6 +385,8 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     internal string? FailFor;
     internal bool LoseNextMaterializedState;
     internal Action<IReadOnlyList<string>>? BeforeForward;
+    /// <summary>Runs on the engine thread after a request's state was released (a finished request's last step).</summary>
+    internal Action<string>? AfterRelease;
 
     // ------------------------------------------------------------------ IModelArchitecture (no primary cache)
 
@@ -431,6 +433,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     {
         Released.Add(requestId);
         _slots.Remove(requestId);
+        AfterRelease?.Invoke(requestId);
     }
 
     public bool TryForwardUnified(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, float[][] lastRowLogits,
