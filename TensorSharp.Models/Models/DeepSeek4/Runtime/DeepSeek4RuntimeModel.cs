@@ -450,20 +450,24 @@ namespace TensorSharp.Models
         /// <summary>A hash-routed layer's routes: each row's experts by its token id (<c>ffn_gate_tid2eid</c>).</summary>
         protected override int EmitGivenRoutes(GraphStep step, int layer)
         {
-            int[] tokens = StepTokens;
-            if (tokens == null || tokens.Length != step.Rows)
-                throw new NotSupportedException($"{Family} layer {layer} routes by token id and needs the step's {step.Rows} tokens.");
             int[] table = _tokenExperts[layer];
-            int k = ExpertsUsed, vocab = table.Length / k;
-            var ids = new int[(long)k * step.Rows];
-            for (int r = 0; r < step.Rows; r++)
+            int k = ExpertsUsed, vocab = table.Length / k, rows = step.Rows;
+            // An advanced decode step routes its new tokens (StepTokens is the step being run's).
+            return Follow(step, () =>
             {
-                int t = tokens[r];
-                if ((uint)t >= (uint)vocab)
-                    throw new InvalidOperationException($"{Family} layer {layer}: token {t} is outside the hash table's {vocab} rows.");
-                Array.Copy(table, (long)t * k, ids, (long)r * k, k);
-            }
-            return step.InputI32(ids, k, step.Rows);
+                int[] tokens = StepTokens;
+                if (tokens == null || tokens.Length != rows)
+                    throw new NotSupportedException($"{Family} layer {layer} routes by token id and needs the step's {rows} tokens.");
+                var ids = new int[(long)k * rows];
+                for (int r = 0; r < rows; r++)
+                {
+                    int t = tokens[r];
+                    if ((uint)t >= (uint)vocab)
+                        throw new InvalidOperationException($"{Family} layer {layer}: token {t} is outside the hash table's {vocab} rows.");
+                    Array.Copy(table, (long)t * k, ids, (long)r * k, k);
+                }
+                return ids;
+            }, k, rows);
         }
     }
 }

@@ -1603,11 +1603,25 @@ namespace TensorSharp.Models
                     }
                     Tensor stageInput = input, stageCarry = carry;
                     float[] stageExtra = extra;
-                    // Each stage keeps its decode step to advance (one replay a stage shape).
-                    CachedGraph graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
-                        step => EmitStep(step, stageInput, request, from, to, last, stageCarry, stageExtra), out StepOutputs outputs, out bool owned,
-                        shape: $"{request.Shape}|stage{s}", advanceHidden: request.PositionTable == null ? stageInput : null,
-                        advanceInputs: request.PositionTable == null && stageCarry != null ? new[] { stageInput, stageCarry } : null);
+                    // Each stage keeps its decode step to advance (one replay a stage shape); an advanced step's family inputs made
+                    // from the previous stage's extra values read this run's (StageExtraOfRun).
+                    StageExtraOfRun = stageExtra;
+                    CachedGraph graph;
+                    StepOutputs outputs;
+                    bool owned;
+                    try
+                    {
+                        graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
+                            step => EmitStep(step, stageInput, request, from, to, last, stageCarry, stageExtra), out StepOutputs stageOutputs, out bool stageOwned,
+                            shape: $"{request.Shape}|stage{s}", advanceHidden: request.PositionTable == null ? stageInput : null,
+                            advanceInputs: request.PositionTable == null && stageCarry != null ? new[] { stageInput, stageCarry } : null);
+                        outputs = stageOutputs;
+                        owned = stageOwned;
+                    }
+                    finally
+                    {
+                        StageExtraOfRun = null;
+                    }
                     if (graph == null)
                     {
                         if (s == 0) return false;
@@ -1816,8 +1830,13 @@ namespace TensorSharp.Models
         }
 
         /// <summary>The previous stage's <see cref="EmitStageExtra"/> values for the step of the stage starting at layer
-        /// <paramref name="from"/>. Default: none expected.</summary>
+        /// <paramref name="from"/>. Default: none expected. A decode step run again a position on (an advance) traces nothing:
+        /// the family's inputs made from these values read the new ones from <see cref="StageExtraOfRun"/> in their refills.</summary>
         protected virtual void TakeStageExtra(GraphStep step, int from, float[] values) { }
+
+        /// <summary>The previous stage's <see cref="EmitStageExtra"/> values for the stage step being run (traced or advanced), or
+        /// null: what an advanced step's refills of <see cref="TakeStageExtra"/>'s inputs read.</summary>
+        protected float[] StageExtraOfRun { get; private set; }
 
         /// <summary>The decoder layers of pipeline stage <paramref name="stage"/>: [from, to).</summary>
         private (int From, int To) StageLayers(int stage)

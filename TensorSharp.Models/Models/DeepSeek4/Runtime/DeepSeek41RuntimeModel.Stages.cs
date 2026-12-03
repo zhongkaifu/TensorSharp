@@ -115,14 +115,64 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- the mirrored rows
 
-        /// <summary>This step's KV-source writes: the source, the sequence, its cache rows, and the rows' compressed keys
-        /// [head, n] and indexer keys [indexer dim, n].</summary>
-        private readonly List<(int Source, int Sequence, int[] Rows, int Compressed, int Indexer)> _writes = new();
+        /// <summary>This step's KV-source writes: the source, the sequence, its cache rows (at the step's current positions: an
+        /// advanced step asks again), and the rows' compressed keys [head, n] and indexer keys [indexer dim, n].</summary>
+        private readonly List<(int Source, int Sequence, int[] Rows, Func<int[]> RowsNow, int Compressed, int Indexer)> _writes = new();
 
-        /// <summary>The records of the source writes (<see cref="WriteCompressed"/>), for the stages that mirror them.</summary>
-        private void NoteSourceWrite(int source, int sequence, int[] rows, int compressed, int indexer)
+        /// <summary>The records of the source writes (<see cref="WriteCompressed"/>), for the stages that mirror them: the rows as
+        /// written (a row replay may cut the step's rows before the stage ends), and how an advanced step finds its own.</summary>
+        private void NoteSourceWrite(int source, int sequence, int[] rows, Func<int[]> rowsNow, int compressed, int indexer)
         {
-            if (Staged && ReadAfter(source, StageOf(source))) _writes.Add((source, sequence, (int[])rows.Clone(), compressed, indexer));
+            if (Staged && ReadAfter(source, StageOf(source))) _writes.Add((source, sequence, (int[])rows.Clone(), rowsNow, compressed, indexer));
+        }
+
+        /// <summary><paramref name="now"/> the first time (the step's trace), the run's values from <paramref name="later"/>
+        /// after (an advanced step's refills: the previous stage's extra of that run, <see cref="StandardDecoderModel.StageExtraOfRun"/>).</summary>
+        private static Func<T> TracedThenRun<T>(T now, Func<T> later)
+        {
+            bool traced = false;
+            return () =>
+            {
+                if (traced) return later();
+                traced = true;
+                return now;
+            };
+        }
+
+        /// <summary>The received values a stage passes on to the stages after <paramref name="stage"/> (rows of
+        /// <see cref="MirrorRowWidth"/>), empty for none (an advanced step with no extra refuses: its length differs).</summary>
+        private float[] PassedOn(float[] received, int stage)
+        {
+            if (received == null) return Array.Empty<float>();
+            int width = MirrorRowWidth;
+            var keep = new List<float>();
+            for (long at = 0; at + width <= received.Length; at += width)
+                if (ReadAfter((int)received[at], stage))
+                    keep.AddRange(new ArraySegment<float>(received, (int)at, width));
+            return keep.ToArray();
+        }
+
+        /// <summary>The received rows of KV source <paramref name="source"/> for sequence <paramref name="sequence"/> (their cache rows,
+        /// compressed keys and indexer keys, in the order received), or empty arrays where <paramref name="values"/> holds none.</summary>
+        private (int[] Rows, float[] Compressed, float[] Indexer) ReceivedOf(float[] values, int source, int sequence)
+        {
+            int width = MirrorRowWidth;
+            var offsets = new List<long>();
+            if (values != null)
+                for (long at = 0; at + width <= values.Length; at += width)
+                    if ((int)values[at] == source && (int)values[at + 1] == sequence) offsets.Add(at);
+            int n = offsets.Count;
+            var rows = new int[n];
+            var compressed = new float[(long)_headDim * n];
+            var indexer = new float[(long)_indexerDim * n];
+            for (int i = 0; i < n; i++)
+            {
+                long at = offsets[i];
+                rows[i] = (int)values[at + 2];
+                Array.Copy(values, at + 3, compressed, (long)i * _headDim, _headDim);
+                Array.Copy(values, at + 3 + _headDim, indexer, (long)i * _indexerDim, _indexerDim);
+            }
+            return (rows, compressed, indexer);
         }
 
         /// <summary>Per block: the source, the sequence and the cache row, then its compressed key and its indexer key.</summary>
@@ -134,29 +184,29 @@ namespace TensorSharp.Models
             int stage = StageOf(_lastLayer), width = MirrorRowWidth;
             var parts = new List<int>();
             long blocks = 0;
-            // What an earlier stage handed this one for a stage after it.
-            if (_receivedRows != null)
+            // What an earlier stage handed this one for a stage after it (an advanced step passes on that run's).
+            float[] passed = PassedOn(_receivedRows, stage);
+            if (passed.Length > 0)
             {
-                var keep = new List<float>();
-                for (long at = 0; at + width <= _receivedRows.Length; at += width)
-                    if (ReadAfter((int)_receivedRows[at], stage))
-                        keep.AddRange(new ArraySegment<float>(_receivedRows, (int)at, width));
-                if (keep.Count > 0)
-                {
-                    parts.Add(step.InputF32(keep.ToArray(), width, keep.Count / width));
-                    blocks += keep.Count / width;
-                }
+                parts.Add(FollowF32(step, TracedThenRun(passed, () => PassedOn(StageExtraOfRun, stage)), width, passed.Length / width));
+                blocks += passed.Length / width;
             }
-            foreach (var (source, sequence, rows, compressed, indexer) in _writes)
+            foreach (var (source, sequence, written, rowsNow, compressed, indexer) in _writes)
             {
                 if (!ReadAfter(source, stage)) continue;
-                var head = new float[3L * rows.Length];
-                for (int i = 0; i < rows.Length; i++) (head[3 * i], head[3 * i + 1], head[3 * i + 2]) = (source, sequence, rows[i]);
+                float[] Head(int[] rows)
+                {
+                    var head = new float[3L * rows.Length];
+                    for (int i = 0; i < rows.Length; i++) (head[3 * i], head[3 * i + 1], head[3 * i + 2]) = (source, sequence, rows[i]);
+                    return head;
+                }
+                int n = written.Length;
                 parts.Add(step.Op(GraphOp.Concat, stackalloc[]
                 {
-                    step.Op(GraphOp.Concat, stackalloc[] { step.InputF32(head, 3, rows.Length), compressed }, stackalloc long[] { 0 }), indexer,
+                    step.Op(GraphOp.Concat, stackalloc[] { FollowF32(step, TracedThenRun(Head(written), () => Head(rowsNow())), 3, n), compressed },
+                        stackalloc long[] { 0 }), indexer,
                 }, stackalloc long[] { 0 }));
-                blocks += rows.Length;
+                blocks += n;
             }
             if (parts.Count == 0) return -1;
             int all = parts[0];
@@ -172,34 +222,25 @@ namespace TensorSharp.Models
             NodesOf(step, -1);
             _receivedRows = values;
             int stage = StageOf(from), width = MirrorRowWidth, kvType = KvCacheGraphType;
-            var groups = new Dictionary<(int Source, int Sequence), List<long>>();
+            var groups = new List<(int Source, int Sequence)>();
             for (long at = 0; at + width <= values.Length; at += width)
             {
                 var key = ((int)values[at], (int)values[at + 1]);
-                if (MirrorOwner(key.Item1, stage) < 0) continue;
-                if (!groups.TryGetValue(key, out var list)) groups[key] = list = new List<long>();
-                list.Add(at);
+                if (MirrorOwner(key.Item1, stage) >= 0 && !groups.Contains(key)) groups.Add(key);
             }
-            foreach (var ((source, sequence), offsets) in groups)
+            foreach (var (source, sequence) in groups)
             {
-                int owner = MirrorOwner(source, stage), n = offsets.Count;
-                var rows = new int[n];
-                var compressed = new float[(long)_headDim * n];
-                var indexer = new float[(long)_indexerDim * n];
-                for (int i = 0; i < n; i++)
-                {
-                    long at = offsets[i];
-                    rows[i] = (int)values[at + 2];
-                    Array.Copy(values, at + 3, compressed, (long)i * _headDim, _headDim);
-                    Array.Copy(values, at + 3 + _headDim, indexer, (long)i * _indexerDim, _indexerDim);
-                }
+                int owner = MirrorOwner(source, stage);
+                var (rows, compressed, indexer) = ReceivedOf(values, source, sequence);
+                int n = rows.Length;
+                // An advanced step writes that run's received rows (the same count a source and sequence, else it is traced).
                 Slot slot = step.Slots[sequence];
                 Tensor comp = ExtraCacheOf(slot.K, owner, 0, step.RankIndex), lid = ExtraCacheOf(slot.K, owner, 1, step.RankIndex);
-                int writeRows = step.InputRows(rows);
+                int writeRows = FollowRows(step, TracedThenRun(rows, () => ReceivedOf(StageExtraOfRun, source, sequence).Rows));
                 step.Effect(step.Op(GraphOp.SetRows, step.State(lid, kvType, _indexerDim, lid.Sizes[1], 1),
-                    step.InputF32(indexer, _indexerDim, n, 1), writeRows));
+                    FollowF32(step, TracedThenRun(indexer, () => ReceivedOf(StageExtraOfRun, source, sequence).Indexer), _indexerDim, n, 1), writeRows));
                 step.Effect(step.Op(GraphOp.SetRows, step.State(comp, kvType, _headDim, comp.Sizes[1], 1),
-                    step.InputF32(compressed, _headDim, n, 1), writeRows));
+                    FollowF32(step, TracedThenRun(compressed, () => ReceivedOf(StageExtraOfRun, source, sequence).Compressed), _headDim, n, 1), writeRows));
             }
         }
     }
