@@ -48,9 +48,13 @@ internal static class DeepSeekGoldens
     /// <summary>The fixtures: V4 and V4.1 with Q8_0 projections (the GGML lanes run them on their quantized-activation
     /// products, as real checkpoints), and the same values in F32 (<c>-f32</c>), where engines that agree in arithmetic agree to
     /// float rounding, so a later stage's bounds can be tight there.</summary>
-    internal static readonly string[] Fixtures = { "v4", "v41", "v4-f32", "v41-f32", "v41-dflash" };
+    internal static readonly string[] Fixtures = { "v4", "v41", "v4-f32", "v41-f32", "v41-dflash", "v41-f32-dflash" };
 
     internal static string Architecture(string fixture) => fixture.StartsWith("v41", StringComparison.Ordinal) ? "deepseek41" : "deepseek4";
+
+    /// <summary>The fixture whose weights (and frozen spreads) <paramref name="fixture"/> has: a <c>-dflash</c> variant differs in
+    /// metadata only.</summary>
+    internal static string WeightsFixture(string fixture) => fixture.EndsWith("-dflash", StringComparison.Ordinal) ? fixture[..^"-dflash".Length] : fixture;
 
     internal static bool IsV41(string fixture) => fixture.StartsWith("v41", StringComparison.Ordinal);
 
@@ -63,6 +67,7 @@ internal static class DeepSeekGoldens
         "v41-f32" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false),
         // The v41 fixture with its record of a dflash-export drafter (deepseek41.dspark.*): metadata only, v41's weights.
         "v41-dflash" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, dsparkTarget: true),
+        "v41-f32-dflash" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false, dsparkTarget: true),
         // Serving checks only (not a goldens fixture): the 1017's BF16 compressors and indexer projections.
         "v41-bf16" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, bf16Sparse: true),
         _ => throw new ArgumentOutOfRangeException(nameof(fixture)),
@@ -78,11 +83,19 @@ internal static class DeepSeekGoldens
     /// (<see cref="Dsv41DflashFixture"/>, for the <c>v41-dflash</c> target).</summary>
     internal const string V41Drafter = "deepseek41-dspark", V4Drafter = "deepseek4-dspark", DflashDrafter = "dflash";
 
+    /// <summary>The F32 drafters for the F32 targets (<c>-f32</c>: the same values unrounded; V4.1's deepseek41-dspark fixture is
+    /// F32 already).</summary>
+    internal const string V4DrafterF32 = "deepseek4-dspark-f32", DflashDrafterF32 = "dflash-f32";
+
+    internal static readonly string[] DrafterLayouts = { V41Drafter, V4Drafter, DflashDrafter, V4DrafterF32, DflashDrafterF32 };
+
     internal static string WriteDrafter(string dir, string layout = V41Drafter) => layout switch
     {
         V41Drafter => Dsv41DsparkFixture.Write(dir),
         V4Drafter => Dsv4DsparkFixture.Write(dir),
         DflashDrafter => Dsv41DflashFixture.Write(dir),
+        V4DrafterF32 => Dsv4DsparkFixture.Write(dir, quantized: false),
+        DflashDrafterF32 => Dsv41DflashFixture.Write(dir, quantized: false),
         _ => throw new ArgumentOutOfRangeException(nameof(layout)),
     };
 
@@ -163,6 +176,12 @@ internal static class DeepSeekGoldens
         new("v41/dspark-fresh", "v41", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DsparkFixture.BlockSize, 40)),
         new("v41/dflash-fresh", "v41-dflash", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DflashFixture.BlockSize, 200), DflashDrafter,
             DrafterKeepsYoco: true),
+        // The same over the F32 targets and drafters, where engines that agree in arithmetic agree to float rounding: the drafter
+        // gate's strict lane (on Q8_0 the trunks' own ~2e-2 apart move the drafter's features, and its choices with them).
+        new("v4-f32/dspark-fresh", "v4-f32", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv4DsparkFixture.BlockSize, 40), V4DrafterF32),
+        new("v41-f32/dspark-fresh", "v41-f32", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DsparkFixture.BlockSize, 40)),
+        new("v41-f32/dflash-fresh", "v41-f32-dflash", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DflashFixture.BlockSize, 200),
+            DflashDrafterF32, DrafterKeepsYoco: true),
         new("v4-f32/decode", "v4-f32", false, NotDirectCuda, DecodeScript),
         new("v4-f32/sparse", "v4-f32", false, NotDirectCuda, m => LongScript(m, "v4-f32", null)),
         new("v4-f32/steps-uneven", "v4-f32", false, NotDirectCuda, m => LongScript(m, "v4-f32", new[] { 37, 300 })),

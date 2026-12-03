@@ -183,13 +183,13 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
     /// backend's lane (V4.1's YOCO variant <c>name@yoco</c> beside the exact <c>name</c>).
     /// </summary>
     internal static void VerifyCase(ITestOutputHelper output, BackendType backend, string caseName, string frozenName, RuntimeRun run,
-        Func<DeepSeekGoldens.Case, Func<ModelBase, DeepSeekGoldens.Result>> scriptOf = null, string lane = null)
+        Func<DeepSeekGoldens.Case, Func<ModelBase, DeepSeekGoldens.Result>> scriptOf = null, string lane = null, double f32Floor = 0)
     {
         DeepSeekGoldens.CaseSpec spec = Spec(caseName);
         lane ??= FrozenLaneOf(backend);
         DeepSeekGoldens.Case frozen = DeepSeekGoldens.Find(frozenName, lane);
         Assert.True(frozen != null, $"no frozen legacy {frozenName} on {lane}");
-        bool f32 = spec.Fixture.EndsWith("-f32", StringComparison.Ordinal);
+        bool f32 = DeepSeekGoldens.WeightsFixture(spec.Fixture).EndsWith("-f32", StringComparison.Ordinal);
         bool greedy = caseName.EndsWith("/greedy", StringComparison.Ordinal);
         // A greedy case is teacher-forced on the frozen tokens: its outputs compare however our own greedy choice parts (a
         // DSpark case's caller teacher-forces its rounds the same way, scriptOf).
@@ -201,7 +201,7 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         Assert.Equal(frozen.Outputs.Length, result.Outputs.Count);
 
         // (A fixture variant with other metadata only, v41-dflash, has v41's weights and spreads.)
-        double spread = LegacyChunkingSpread(lane, spec.Fixture == "v41-dflash" ? "v41" : spec.Fixture);
+        double spread = LegacyChunkingSpread(lane, DeepSeekGoldens.WeightsFixture(spec.Fixture));
         var distances = new List<(double L2, double Max)>();
         for (int i = 0; i < result.Outputs.Count; i++)
         {
@@ -233,7 +233,7 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         {
             // MLX's F32 products run at TF32 on M5 (truncated operands): it is held to twice the widest F32 distance between two
             // of the legacy's frozen lanes (ggml_cuda against ggml_metal, 1.06e-2 on v4-f32/steps-uneven: F16 and TF32 operands).
-            double bound = backend == BackendType.Mlx ? MlxF32Bound : Math.Max(10 * spread, 1e-4);
+            double bound = backend == BackendType.Mlx ? MlxF32Bound : Math.Max(Math.Max(10 * spread, 1e-4), f32Floor);
             var over = Enumerable.Range(0, distances.Count).Where(i => distances[i].L2 > bound || distances[i].Max > bound).ToArray();
             output.WriteLine($"{line}; F32 bound {bound:E2}: design gate {(over.Length == 0 ? "PASS" : $"FAIL at {Sensitive(over)}")}");
             // Only at an output where the legacy's own two CPU implementations disagree by more than the bound (V4.1: at any output,

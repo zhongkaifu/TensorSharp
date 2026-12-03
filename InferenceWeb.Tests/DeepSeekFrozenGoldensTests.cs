@@ -159,7 +159,7 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
         Assert.NotEmpty(DeepSeekGoldens.Lanes);
         Directory.CreateDirectory(_dir);
         var shas = DeepSeekGoldens.Fixtures.ToDictionary(f => f, f => MuseGlimmerGoldens.FileSha(DeepSeekGoldens.WriteFixture(f, Path.Combine(_dir, f))));
-        var drafterShas = new[] { DeepSeekGoldens.V41Drafter, DeepSeekGoldens.V4Drafter, DeepSeekGoldens.DflashDrafter }.ToDictionary(d => d,
+        var drafterShas = DeepSeekGoldens.DrafterLayouts.ToDictionary(d => d,
             d => MuseGlimmerGoldens.FileSha(DeepSeekGoldens.WriteDrafter(Path.Combine(_dir, "drafter-" + d), d)));
         output.WriteLine($"fixtures: {string.Join(", ", shas.Select(kv => $"{kv.Key} {kv.Value}"))}; drafters " +
             string.Join(", ", drafterShas.Select(kv => $"{kv.Key} {kv.Value}")));

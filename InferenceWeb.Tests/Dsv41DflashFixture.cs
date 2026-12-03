@@ -38,12 +38,13 @@ internal static class Dsv41DflashFixture
         new U32 { Key = "deepseek41.dspark.expert_used_count", V = ExpertsUsed },
     };
 
-    /// <summary>Writes the drafter into <paramref name="dir"/>; returns its path.</summary>
-    public static string Write(string dir)
+    /// <summary>Writes the drafter into <paramref name="dir"/>; returns its path. <paramref name="quantized"/> false writes every
+    /// tensor F32 (its experts' F32 values seeded alike), for the F32 target.</summary>
+    public static string Write(string dir, bool quantized = true)
     {
         Directory.CreateDirectory(dir);
-        string path = Path.Combine(dir, "deepseek41-dflash-synthetic.gguf");
-        SyntheticGguf.Write(path, Metadata(), Tensors());
+        string path = Path.Combine(dir, quantized ? "deepseek41-dflash-synthetic.gguf" : "deepseek41-dflash-synthetic-f32.gguf");
+        SyntheticGguf.Write(path, Metadata(), Tensors(quantized));
         return path;
     }
 
@@ -89,7 +90,7 @@ internal static class Dsv41DflashFixture
         };
     }
 
-    private static List<Tensor> Tensors()
+    private static List<Tensor> Tensors(bool quantized)
     {
         const int hidden = Dsv41PrefillSplitFixture.Hidden, head = Dsv41PrefillSplitFixture.HeadDim;
         const int heads = Dsv41PrefillSplitFixture.Heads, hc = Dsv41PrefillSplitFixture.Hc;
@@ -102,17 +103,18 @@ internal static class Dsv41DflashFixture
         Tensor Proj(string name, params int[] dims)
         {
             Tensor t = Float(name, dims);
-            t.Type = GgmlType.Q8_0;
+            t.Type = quantized ? GgmlType.Q8_0 : GgmlType.F32;
             return t;
         }
         Tensor Norm(string name, params int[] dims) => GenAround(name, 1f, 0.02f * 1.7320508f, dims);
         Tensor Brain(string name, float std, params int[] dims)
         {
             Tensor t = Normal(name, std, dims);
-            t.Type = GgmlType.BF16;
+            t.Type = quantized ? GgmlType.BF16 : GgmlType.F32;
             return t;
         }
-        Tensor Expert(string name, params int[] dims) => Blocks(name, GgmlType.MXFP4, 1f / MathF.Sqrt(dims[0]), dims);
+        Tensor Expert(string name, params int[] dims)
+            => quantized ? Blocks(name, GgmlType.MXFP4, 1f / MathF.Sqrt(dims[0]), dims) : Float(name, dims);
 
         var t = new List<Tensor>();
         for (int s = 0; s < Stages; s++)

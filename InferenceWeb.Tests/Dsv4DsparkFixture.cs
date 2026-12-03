@@ -24,12 +24,13 @@ internal static class Dsv4DsparkFixture
     public const int NoiseToken = 250;
     public static readonly int[] TargetLayers = { 2, 3, 4 };
 
-    /// <summary>Writes the drafter into <paramref name="dir"/>; returns its path.</summary>
-    public static string Write(string dir)
+    /// <summary>Writes the drafter into <paramref name="dir"/>; returns its path. <paramref name="quantized"/> false writes its
+    /// Q8_0 projections and experts and its F16 tables as F32 (the same values before rounding), for the F32 target.</summary>
+    public static string Write(string dir, bool quantized = true)
     {
         Directory.CreateDirectory(dir);
-        string path = Path.Combine(dir, "deepseek4-dspark-synthetic.gguf");
-        SyntheticGguf.Write(path, Metadata(), Tensors());
+        string path = Path.Combine(dir, quantized ? "deepseek4-dspark-synthetic.gguf" : "deepseek4-dspark-synthetic-f32.gguf");
+        SyntheticGguf.Write(path, Metadata(), Tensors(quantized));
         return path;
     }
 
@@ -45,7 +46,7 @@ internal static class Dsv4DsparkFixture
         new I32Arr { Key = "deepseek4.dspark.target_layers", V = TargetLayers },
     };
 
-    private static List<Tensor> Tensors()
+    private static List<Tensor> Tensors(bool quantized)
     {
         const int hidden = Dsv4SyntheticFixture.Hidden, head = Dsv4SyntheticFixture.HeadDim, heads = Dsv4SyntheticFixture.Heads;
         const int hc = Dsv4SyntheticFixture.Hc, qRank = Dsv4SyntheticFixture.QLoraRank, oRank = Dsv4SyntheticFixture.OLoraRank;
@@ -57,14 +58,14 @@ internal static class Dsv4DsparkFixture
         Tensor Proj(string name, params int[] dims)
         {
             Tensor t = Float(name, dims);
-            t.Type = GgmlType.Q8_0;
+            t.Type = quantized ? GgmlType.Q8_0 : GgmlType.F32;
             return t;
         }
         Tensor Norm(string name, params int[] dims) => GenAround(name, 1f, 0.02f * 1.7320508f, dims);
         Tensor Half(string name, float std, params int[] dims)
         {
             Tensor t = Normal(name, std, dims);
-            t.Type = GgmlType.F16;
+            t.Type = quantized ? GgmlType.F16 : GgmlType.F32;
             return t;
         }
 
