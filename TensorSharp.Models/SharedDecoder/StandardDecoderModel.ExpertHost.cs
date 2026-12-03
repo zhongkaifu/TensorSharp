@@ -390,7 +390,8 @@ namespace TensorSharp.Models
         /// or the GGML backends).</summary>
         private ModelExpertHost HostFor(int layer)
         {
-            if (IsGgmlBackend || !_anyMoe || !_moeLayer[layer] || !IsExpertLayerOffloaded(layer)) return null;
+            // (A family-block drafter's stages, past the stack's layers, keep their experts on the device.)
+            if (IsGgmlBackend || !_anyMoe || layer >= _moeLayer.Length || !_moeLayer[layer] || !IsExpertLayerOffloaded(layer)) return null;
             if (_expertHost == null)
             {
                 _expertHost = new ModelExpertHost(this, deviceIsHost: _backend == BackendType.Cpu);
