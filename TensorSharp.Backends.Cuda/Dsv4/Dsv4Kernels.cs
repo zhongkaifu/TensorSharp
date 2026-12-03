@@ -25,6 +25,7 @@ namespace TensorSharp.Cuda
         private readonly IntPtr embed;
         private readonly IntPtr hcRms;
         private readonly IntPtr hcGatesComb;
+        private readonly IntPtr graphQuantRound, graphPoolMax1d;
         private readonly IntPtr hcCollapse;
         private readonly IntPtr hcPost;
         private readonly IntPtr hcHead;
@@ -256,6 +257,16 @@ namespace TensorSharp.Cuda
             gemvCombine = module.GetFunction("ts_dsv4_gemv_combine_f32");
             hcRms = module.GetFunction("ts_dsv4_hc_rms_f32");
             hcGatesComb = module.GetFunction("ts_dsv4_hc_gates_comb_f32");
+            // The graph executor's QuantRound and PoolMax1d (absent from a PTX older than them: those ops then run on the host).
+            try
+            {
+                graphQuantRound = module.GetFunction("ts_graph_quant_round_f32");
+                graphPoolMax1d = module.GetFunction("ts_graph_pool_max1d_f32");
+            }
+            catch (CudaException ex) when (ex.ErrorCode == 500)
+            {
+                graphQuantRound = graphPoolMax1d = IntPtr.Zero;
+            }
             hcCollapse = module.GetFunction("ts_dsv4_hc_collapse_f32");
             hcPost = module.GetFunction("ts_dsv4_hc_post_f32");
             hcHead = module.GetFunction("ts_dsv4_hc_head_f32");
@@ -516,6 +527,30 @@ namespace TensorSharp.Cuda
             int a7 = nt, a8 = iters; float a9 = eps;
             void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9 };
             Launch(hcGatesComb, CeilDiv(nt, 128), 1, 1, 128, 0, stream, args);
+        }
+
+        /// <summary>The module has the graph executor's QuantRound and PoolMax1d kernels.</summary>
+        public bool HasGraphDeepSeekOps => graphQuantRound != IntPtr.Zero && graphPoolMax1d != IntPtr.Zero;
+
+        /// <summary>GraphOp.QuantRound: <paramref name="groups"/> contiguous blocks of 32 (16 in mode 2) F32 values, rounded as the
+        /// V4.1 cache is (dsv41_quant.h, bit for bit) into <paramref name="y"/>.</summary>
+        public void QuantRound(Tensor x, Tensor y, long groups, int mode, IntPtr stream)
+        {
+            IntPtr a0 = P(x), a1 = P(y);
+            long a2 = groups; int a3 = mode;
+            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3 };
+            Launch(graphQuantRound, CeilDiv(groups, 128), 1, 1, 128, 0, stream, args);
+        }
+
+        /// <summary>GraphOp.PoolMax1d: x [rows, width] -> y [rows, ceil(width / blockLen)], the block holding column pins[row] +inf
+        /// (<paramref name="pins"/> I32 [rows] or zero).</summary>
+        public void PoolMax1d(Tensor x, IntPtr pins, Tensor y, long rows, int width, int blockLen, IntPtr stream)
+        {
+            int blocks = (width + blockLen - 1) / blockLen;
+            IntPtr a0 = P(x), a1 = pins, a2 = P(y);
+            long a3 = rows; int a4 = width, a5 = blocks, a6 = blockLen;
+            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6 };
+            Launch(graphPoolMax1d, CeilDiv(rows * blocks, BlockSize), 1, 1, BlockSize, 0, stream, args);
         }
 
         public void HcCollapse(Tensor xs, Tensor pre, Tensor cur, int nt, int e, IntPtr stream)

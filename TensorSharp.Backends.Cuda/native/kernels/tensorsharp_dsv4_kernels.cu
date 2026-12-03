@@ -7164,6 +7164,64 @@ extern "C" __global__ void ts_dsv41_idx_scores_f32(
         out[r] = score;
 }
 
+// GraphOp.QuantRound on the graph executor: one thread a block of 32 (16 for
+// NVFP4) contiguous F32 values, the trained cache's rounding (ts_dsv41_quant_row's
+// arithmetic) into an F32 result: bit for bit dsv41_quant.h.
+extern "C" __global__ void ts_graph_quant_round_f32(
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    const long long groups,
+    const int mode)
+{
+    TS_PDL_ENTRY();
+    const long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= groups)
+        return;
+    const int len = ts_dsv41_quant_block(mode);
+    const float* p = x + g * len;
+    float v[32];
+    float amax = 0.0f;
+    for (int i = 0; i < len; ++i)
+    {
+        v[i] = ts_dsv41_bf16(p[i]);
+        amax = fmaxf(amax, fabsf(v[i]));
+    }
+    const float scale = ts_dsv41_quant_scale(amax, mode);
+    float* o = y + g * len;
+    for (int i = 0; i < len; ++i)
+    {
+        const float q = mode == 0 ? ts_dsv41_e4m3(__fdiv_rn(v[i], scale)) : ts_dsv41_e2m1(__fdiv_rn(v[i], scale));
+        o[i] = ts_dsv41_bf16(q * scale);
+    }
+}
+
+// GraphOp.PoolMax1d on the graph executor: one thread a (row, block) of
+// x [rows, width]: the block's maximum (fmaxf: a NaN is passed over, a block of
+// -inf stays -inf), +inf for the block holding column pins[row] (pins may be
+// null; a negative pin pins nothing).
+extern "C" __global__ void ts_graph_pool_max1d_f32(
+    const float* __restrict__ x,
+    const int* __restrict__ pins,
+    float* __restrict__ y,
+    const long long rows,
+    const int width,
+    const int blocks,
+    const int blockLen)
+{
+    TS_PDL_ENTRY();
+    const long long index = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= rows * blocks)
+        return;
+    const long long row = index / blocks;
+    const int b = (int)(index % blocks);
+    const float* r = x + row * width;
+    float best = -INFINITY;
+    const int end = min(width, (b + 1) * blockLen);
+    for (int c = b * blockLen; c < end; ++c)
+        best = fmaxf(best, r[c]);
+    y[index] = pins != nullptr && pins[row] >= 0 && b == pins[row] / blockLen ? INFINITY : best;
+}
+
 // Pool the indexer scores into fixed row blocks, pin the block holding the
 // query's own newest row, keep the best few, and publish the surviving rows as
 // the mask every later indexer layer intersects with visibility.
