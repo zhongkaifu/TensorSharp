@@ -112,6 +112,9 @@ namespace TensorSharp.Graph
             GraphOp.SsmScan,
             // GPT-OSS's routed experts: their biases by route (ggml_add_id) and the clamped SwiGLU (ggml_swiglu_oai).
             GraphOp.AddId, GraphOp.SwigluOai,
+            // DeepSeek V4/V4.1: hyper-connections, the trained cache rounding, the candidate filter's block maxima, sorts
+            // (TensorGraphExecutor.HyperConnections.cs).
+            GraphOp.HcComb, GraphOp.HcPre, GraphOp.HcPost, GraphOp.QuantRound, GraphOp.PoolMax1d, GraphOp.Argsort,
         };
 
         public IGraphPlan Compile(GraphProgram program)
@@ -2655,6 +2658,14 @@ namespace TensorSharp.Graph
                     return V(s);
                 }
                 case GraphOp.TopK: return TopK(Contig(T(0), run), (int)Ip(0, 1), run);
+                case GraphOp.Argsort: return Argsort(Contig(T(0), run), (int)Ip(0, 0), run);
+                case GraphOp.HcComb:
+                    return V(HcComb(Contig(T(0), run), Contig(T(1), run), Contig(T(2), run), (int)Ip(0, 0), Fp(0, 0f), run));
+                case GraphOp.HcPre: return V(HcPre(T(0), T(1), run));
+                case GraphOp.HcPost: return V(HcPost(T(0), T(1), T(2), n.Srcs.Length > 3 ? T(3) : null, run));
+                case GraphOp.QuantRound: return V(QuantRound(Contig(T(0), run), (int)Ip(0, 0), run));
+                case GraphOp.PoolMax1d:
+                    return V(PoolMax1d(Contig(T(0), run), n.Srcs.Length > 1 ? values[n.Srcs[1]] : default, (int)Ip(0, 1), run));
                 case GraphOp.SumRows: return V(SumRows(Contig(T(0), run)));
                 case GraphOp.SsmConv:
                 {
@@ -3698,6 +3709,11 @@ namespace TensorSharp.Graph
             // A vision tower's 2-D rotary (ggml's VISION mode) rotates pairs (i, i + n_dims) over the whole head, sections
             // reading different axes: never the NeoX shortcut below, and not the interleaved host loop after it.
             if (multi && mode == RopeTypeVision) return RopeVision(x, pos, n, run);
+            // Negated positions (DeepSeek's inverse rotary of the attention output: ggml_rope_ext_back's rotation) where the
+            // backend's kernel cannot take them: R(-theta) = S R(theta) S, S negating every rotated pair's second element, so
+            // the rotary at |p| between two sign flips of the rows at negative positions (exact: the flips move signs only).
+            if (!multi && !RopeTakesNegativePositions && pos != null && Array.Exists(pos, v => v < 0))
+                return RopeNegated(x, pos, n, run, factors, d, heads, tokens, dims, mode);
             // Multi-axis rotary whose axes all carry the same position (every text token) is NeoX rotary at
             // that position: the device kernel, not the host loop below (which reads and writes the rows).
             if (multi && extFactor == 0f && pos.Length >= 3 * tokens && SameAxes(pos, tokens, n.Ip.Length > GraphOpParams.RopeMulti.Ip.Section3 && n.Ip[GraphOpParams.RopeMulti.Ip.Section3] > 0 ? 4 : 3))
@@ -3790,6 +3806,36 @@ namespace TensorSharp.Graph
             }
             result.SetElementsAsFloat(v);
             return result;
+        }
+
+        /// <summary>Whether the backend's rotary kernel takes negative positions (MLX's per-row offsets do not: its kernel adds an
+        /// int offset to an unsigned row index, so a negative position rotates by about 4e9 times its frequency).</summary>
+        protected virtual bool RopeTakesNegativePositions => true;
+
+        /// <summary>The rotary at positions some of which are negative, as the rotary at |p| between two flips of the rotated pairs'
+        /// second elements in the rows at negative positions (see <see cref="RopeTakesNegativePositions"/>).</summary>
+        private Tensor RopeNegated(Tensor x, int[] pos, GraphNode n, RunState run, Tensor factors, int d, int heads, int tokens,
+            int dims, int mode)
+        {
+            var flip = new float[(long)tokens * d];
+            int[] abs = new int[pos.Length];
+            for (int i = 0; i < pos.Length; i++) abs[i] = pos[i] == int.MinValue ? throw new NotSupportedException("RopeExt at position -2^31") : Math.Abs(pos[i]);
+            bool neox = (mode & 2) != 0;
+            for (int t = 0; t < tokens; t++)
+                for (int c = 0; c < d; c++)
+                    flip[(long)t * d + c] = pos[t] < 0 && c < dims && (neox ? c >= dims / 2 : (c & 1) == 1) ? -1f : 1f;
+            Tensor signs = run.Keep(new Tensor(Allocator, DType.Float32, tokens, 1, d));
+            signs.SetElementsAsFloat(flip);
+            Tensor rows = Contig(x, run);
+            using Tensor rows3 = rows.View(tokens, heads, d);
+            using Tensor signs3 = signs.Expand(tokens, heads, d);
+            Tensor flipped = run.Keep(Ops.Mul(null, rows3, signs3));
+            Tensor input = run.Keep(flipped.View(Sizes(Ne(x))));
+            Tensor rotated = run.Keep(Rope(input, new Value { Ints = abs, Tensor = IntTensor(abs, new long[] { abs.Length }, run) },
+                n, multi: false, run, positionsNode: -1, factors));
+            using Tensor rotated3 = rotated.View(tokens, heads, d);
+            using Tensor product = Ops.Mul(null, rotated3, signs3);
+            return product.View(Sizes(Ne(x)));
         }
 
         private static bool SameAxes(int[] pos, int tokens, int axes)
