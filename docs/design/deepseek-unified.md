@@ -460,13 +460,29 @@ side); the legacy's Metal lane has a 5.4e-3 F32 chunking spread of its own.
    engine's V4.1 products are row-independent, so its chunking spread is 0 (the managed lane's situation; the runtime's CUDA
    executor takes Q8 activations, ~2e-2 from any other implementation).
 
-**Precision the gates exposed:** the legacy V4.1 kept every F32 projection exact on GPU backends (`precise_matmul`, a CPU
-custom op behind the scheduler: "TF32 truncation can move cache quantization and sparse routing across bin boundaries");
-the runtime's GGML products ran F32 weights at reduced precision over many rows (ggml-cuda's cuBLAS at TF32, ggml-metal and
-ggml-vulkan over F16 tiles). `ExactFloatRowProducts` (a family hook, V4.1 only) runs those products a row at a time (one
-batched mat-vec, F32 throughout) on the GGML GPU backends: on `ggml_metal` the V4.1 medians halved (Q8_0 7.7e-3 -> 5.0e-3
-on the long prompt, F32 9.4e-3 -> 6.6e-3; greedy 40 of 40 tokens equal, 6 before), and a sqrt(2) median allowance first
-drafted for Metal was dropped as unneeded.
+**Precision the gates exposed:** the legacy V4.1 kept every F32 product exact on GPU backends - every F32 `MUL_MAT` and
+`MUL_MAT_ID` (`precise_matmul`: "TF32 truncation can move cache quantization and sparse routing across bin boundaries") and,
+on CUDA, its attention (TensorSharp's F32 attention, `tsg_attention_f32*`: split-key decode, sparse prefill past 2,048 keys,
+tiled F32 SGEMM otherwise). The runtime's GGML products had run F32 weights at reduced precision (ggml-cuda's cuBLAS at TF32
+and its F32 `MUL_MAT_ID` on TF32 MMA tiles, even for one row; ggml-metal and ggml-vulkan over F16 tiles), and its V4.1
+attention on ggml_cuda took the graph builder's explicit F32 `mul_mat` + softmax (ggml-cuda has no D=512 flash attention
+without 256-aligned keys) at TF32. Now, for V4.1 only:
+
+* `ExactFloatRowProducts` (family hook): a dense F32 weight's product over any columns (the step's rows, the head's rows, a
+  source's blocks) runs a column at a time (one batched mat-vec, F32 throughout) on the GGML GPU backends, and an F32
+  routed-expert stack gathers each row's experts and applies them as batched mat-vecs (memory per row: F32 stacks are the
+  fixture's; real checkpoints quantize their experts and keep `MUL_MAT_ID`).
+* `GraphAttentionPrecision.ExactF32` (the attention op's ip[0] = 11, TensorSharp's value beside ggml's 10): on ggml_cuda the
+  graph builder runs TensorSharp's F32 attention on the fused-op backend with the legacy's policy (the op's `KV_MAX` = window +
+  top-k picks the sparse prefill); elsewhere it is F32 accumulation (programs of every other family unchanged).
+
+Effect on ggml_cuda `v41-f32` (VM1): medians 3.2e-3..9.3e-3 (9 of 10 cases failing) -> 3.5e-5..8.8e-4 (all pass), the
+runtime's own chunking spread 1.3e-2 -> 7.9e-5 (the legacy's: 2.28e-4), one token against the managed lane 7.5e-3 ->
+3.9e-7. NVIDIA_TF32_OVERRIDE=0 alone did not close it (MMA kernels ignore it). On ggml_metal the experts alone took the F32
+medians 3.3e-3..6.6e-3 -> 6.0e-4..2.4e-3 (the dense products earlier: Q8_0 7.7e-3 -> 5.0e-3), and a sqrt(2) median
+allowance first drafted for Metal was dropped as unneeded. On the real 1017 the attention was the one product whose
+precision differed from the legacy's (the HC mixers and the router are F32 and were already exact; BF16 compressor and
+indexer weights and every quantized weight take the same ggml kernels in both).
 
 ### 6.2 Performance (same lane, ABBA)
 
@@ -554,7 +570,8 @@ Gates and numbers: s2-report (scratch) and the PR body; the bounds adopted beyon
 | Row replay (`RowReplay` -> `RowReplayPolicy(Layer, Keep)`, `CutReplayRows`) | `StandardDecoderModel.RowReplay.cs`, `.Graph.cs` | G9 as a runtime policy: from the family's replay layer on, a forward call's steps compute the rows of its last `Keep` positions only, after that layer's attention input ran over every row; `GraphStep.PruneToTailRows` (generalizing `PruneToLastRows`) / `KeptRowsOf`; the call is the outermost `ForwardCore`/`ForwardRefillCore` (`Slot.ReplayCallStart/End`); the skipped spans ride the slot (`Slot.ReplaySkipped`, copied with it) and a rewind whose next window reaches one is refused (`CanTruncateKVCache`, `TryTruncateKVCacheCore`); never for verify windows, media rows, position tables, captures past the replay layer, draft follows, one-row sequences; over a layer split the replay layer's stage cuts and later stages run the kept rows; TP ranks and slot-engine prompt chunks run exact prefill, said once (S4/S8) |
 | `EmitStageExtra` / `TakeStageExtra` | `.Graph.cs` | a family's values of any size handed from one stage to the next beside the stream and the carry (on the host) |
 | Stage-ownership guard | `GraphStep.State` | binding another stage's state throws (a stage's graph runs on its own device and would read a stale copy) |
-| `ExactFloatRowProducts(weight)` | `GraphStep.MatMul` | a family's dense F32 weight multiplied with the step's rows runs a row at a time on GGML GPU backends (batched mat-vec, F32 throughout) instead of ggml-cuda's TF32 cuBLAS / Metal's and Vulkan's F16-tile matrix kernels |
+| `ExactFloatRowProducts(weight)` | `GraphStep.MatMul(weight, x, columns)`, `EmitMoe` | a family's dense F32 weight multiplied with any columns runs a column at a time on GGML GPU backends (batched mat-vec, F32 throughout) instead of ggml-cuda's TF32 cuBLAS/MMA, Metal's and Vulkan's F16-tile matrix kernels; an F32 routed-expert stack gathers each row's experts into batched mat-vecs (every row count) |
+| `GraphAttentionPrecision.ExactF32` | `GraphEmitter.FlashAttention(exactF32:)`, `ggml_ops_graph_builder.cpp` | the attention op's ip[0] = 11: on ggml_cuda TensorSharp's F32 attention (`tsg_attention_f32`, sparse with the op's `KV_MAX` past 2,048 keys) on the fused-op backend; elsewhere F32 accumulation |
 
 **Family:** `DeepSeek41RuntimeModel : DeepSeek4RuntimeModel` (`TensorSharp.Models/Models/DeepSeek4/Runtime/DeepSeek41RuntimeModel*.cs`,
 reachable through `DeepSeek41Architecture.CreateRuntimeModel`; the descriptor still builds the legacy). S2's class opened
@@ -589,6 +606,24 @@ serve contexts beyond about 16K tokens (the 1017's candidate source, layer 20, c
 `EmitStageExtra`; TP (per-rank graphs: the replay cut, Engram rows and the index-group carry on ranks; ranks run exact
 prefill today, said once); host experts with the clamp (the seam's kind 4, and S1a's refusal of owned nodes beside host
 pauses); the Engram tables priced by the placement planner (today the family's rule, S3-4).
+
+**Real weights (VM1, the 1017 UD-IQ2_XXS, ggml_cuda, runtime layer split over 4 A40s at the legacy's cuts 0-11 / 12-21 /
+22-30 / 31-39, every routed expert on the GPUs, Engram tables gathered on the host; head 9d99bb25 with S4's pipelined-prompt
+and emission-variant fixes):**
+
+| comparison | runtime | legacy's own second arithmetic (2 layers' experts on the host) | verdict |
+|---|---|---|---|
+| paired NLL, YOCO default vs the legacy's YOCO default (20 x 4,608) | ppl 2.684037 vs 2.683904: ratio 1.00005, t 0.04 | - | PASS |
+| paired NLL, exact vs the legacy's exact | ppl 2.667963 vs 2.670885: ratio 0.99891, t -1.00 | - | PASS |
+| top-10 non-inferiority on the NLL tokens (noise: the legacy at ubatch 128, 5 chunks) | forced d -0.0002, top-10 d -0.003, McNemar p 0.43 | - | PASS |
+| teacher-forced on the legacy server's 14 texts (2,637 tokens), YOCO | equal 5, near-tie 1, hard 8; mean abs dlp 0.034; top-1 97.9% | equal 5, near-tie 1, hard 8; 0.036; 97.95% | non-inferiority PASS (McNemar p 0.89) |
+| the same, exact | equal 5, near-tie 1, hard 8; 0.035; 97.8% | the same; 0.037; 97.9% | PASS (p 0.79) |
+
+The legacy's own arms part from each other at hard positions too as soon as any arithmetic differs (its ubatch-128 arm is the
+same computation below 128 prompt tokens, so it is no noise estimate); the legacy server texts are penalised samples (S4:
+top_k 40, top_p 0.9, repeat_penalty 1.1 by default), so only the paired teacher-forced comparison is valid. YOCO's default
+costs perplexity on both: runtime +0.60% (t 6.0), legacy +0.49% (t 5.6) against their exact runs (D5's question).
+Speed (not an S3 gate): about 100 s a 4,608-token chunk against the legacy's 71 (S5).
 
 **Open for S4 (done in S4, §7.3):** the slot engine's prompt chunks (`TryForwardSlots`, the unified step) carry no call bounds yet, so they run
 exact prefill (noted once); checkpoint files do not carry the Engram token history (in-memory copies do); the skipped
@@ -705,6 +740,9 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S3-4 | Engram tables: gathered in the graph (quantized `GetRows`) when they total at most 1 GiB or a quarter of the device, else on the host (dequantized F32 rows, the table host-only and warmed) | D8 removed the override; until S8/S9 price the tables in the plan this is the family's rule (host on the 1017's 135 GB table, device on the fixtures); both paths are bit-identical (test) |
 | S3-5 | The 4-GPU quality run uses the runtime's **layer split** with the V4.1 stage state (carry + mirrors), not host experts | host experts with the clamp need the seam's kind 4 and lifting S1a's refusal of owned nodes beside host pauses; the layer split needed only family code plus two small runtime hooks |
 | S3-6 | The candidate filter's mask across a stage boundary is **refused** (NotSupportedException naming the layers) | it is inactive below 16,384 compressed rows on the released checkpoints (the quality run's 4,608 context never needs it); carrying 2,048 block ids a row is S8's |
+| S3-7 | V4.1's attention on ggml_cuda is TensorSharp's exact F32 attention (`GraphAttentionPrecision.ExactF32`, the legacy's kernels and sparse-prefill policy); F32 checkpoints take exact expert, head and indexer-key products too (`ExactFloatRowProducts`) | the one real-weight product whose precision differed from the legacy's; with it the F32 gate passes as written and the runtime's CUDA chunking spread equals the legacy's |
+| S3-8 | Real-weight greedy behaviour is judged by the paired teacher-forced comparison against a legacy arm that changes arithmetic (2 layers' experts on the host), not by the 0.05-nat first-parting rule | the legacy's own arms part hard on 8 of 14 texts as soon as their arithmetic differs; the frozen server texts are penalised samples |
+| S3-9 | On ggml_cuda the host- and device-gathered Engram placements are compared to F32 rounding on the F32 fixture (bit for bit elsewhere) | ggml-cuda fuses by node order between TensorSharp's own nodes; with fusion off the placements are bit-equal |
 
 **Taken in S4** (stage agent, for the coordinator's review):
 

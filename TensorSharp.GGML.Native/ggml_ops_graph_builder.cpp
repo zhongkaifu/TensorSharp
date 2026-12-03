@@ -40,6 +40,7 @@
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 #include "ggml_ops_dsv4_fused.h"
+#include "ggml_ops_attention_precision.h"
 #if defined(TSG_GGML_USE_CUDA)
 #include "tsg_inkling_fused.h"
 #endif
@@ -779,6 +780,11 @@ namespace
     ggml_tensor* try_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
                                         float scale, std::int64_t width);
 
+    // GraphAttentionPrecision.ExactF32 (C#): every product of the attention in F32, operands included.
+    constexpr std::int64_t kExactF32Attention = 11;
+    ggml_tensor* try_exact_f32_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
+                                         ggml_tensor* sinks, float scale, std::int64_t width);
+
     // ggml_lightning_indexer as plain ggml ops, for a backend with no kernel for the shape (ggml-cuda runs 128-wide keys
     // with 4, 32 or 64 heads only, and aborts on others): every head's q.k, ReLU, the heads summed by their prescaled
     // weights, plus the mask. q [E, H, T, S], k [E, 1, KV, S], w [H, T, 1, S], mask [KV, T, 1, S'] F16 -> [KV, T, 1, S].
@@ -1438,10 +1444,20 @@ namespace
                     return sel;
                 width = 0;
             }
+            std::int64_t precision = ipar(a::IP_ACC_PRECISION, a::IP_ACC_PRECISION_DEFAULT);
+            if (precision == kExactF32Attention)
+            {
+                // GraphAttentionPrecision.ExactF32: TensorSharp's F32 attention where it has one, else F32 accumulation.
+                if (fpar(a::FP_MAX_BIAS, a::FP_MAX_BIAS_DEFAULT) == 0.0f && fpar(a::FP_SOFTCAP, a::FP_SOFTCAP_DEFAULT) == 0.0f)
+                    if (ggml_tensor* exact = try_exact_f32_attention(g, src(a::SRC_Q), src(a::SRC_K), src(a::SRC_V), src(a::SRC_MASK),
+                                                                     src(a::SRC_SINKS), scale, width))
+                        return exact;
+                precision = GGML_PREC_F32;
+            }
             ggml_tensor* fa = flash_attn_ext_guarded(ctx, "graph builder", src(a::SRC_Q), src(a::SRC_K), src(a::SRC_V), src(a::SRC_MASK),
                                                      scale, fpar(a::FP_MAX_BIAS, a::FP_MAX_BIAS_DEFAULT),
                                                      fpar(a::FP_SOFTCAP, a::FP_SOFTCAP_DEFAULT), src(a::SRC_SINKS),
-                                                     static_cast<ggml_prec>(ipar(a::IP_ACC_PRECISION, a::IP_ACC_PRECISION_DEFAULT)));
+                                                     static_cast<ggml_prec>(precision));
             if (width > 0 && fa->op == GGML_OP_FLASH_ATTN_EXT)
                 ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<std::int32_t>(width));
             return fa;
@@ -1622,6 +1638,41 @@ namespace
     // A prompt chunk's flash attention under a selection's mask (every row at most `width` finite cells) over a wide
     // window, as one device operation: the mask compacted into each row's cell list (tsm_qsa_compact), then the
     // attention over those cells only (tsm_qsa_attn). Null where it does not apply.
+    // An attention every product of which is F32 (GraphAttentionPrecision.ExactF32) on ggml_cuda: TensorSharp's F32 attention,
+    // the legacy DeepSeek V4.1 engine's, on the fused-op backend - split-key online softmax up to TSG_PRECISION_DECODE_COLUMNS
+    // queries; above it the compacted sparse kernel where the keys reach TSG_DSV41_SPARSE_MIN_KEYS and the op bounds each
+    // row's finite keys (`width`, its KV_MAX: a selection's window + top-k), else tiled F32 SGEMM (the legacy's policy,
+    // tsg_dsv41_owned_sparse_capacity). ggml-cuda's flash attention rounds the queries and the probabilities to F16 and its
+    // explicit fallback multiplies at TF32. Null where there is none (the caller then takes F32 accumulation).
+    ggml_tensor* try_exact_f32_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
+                                         ggml_tensor* sinks, float scale, std::int64_t width)
+    {
+#if defined(TSG_GGML_USE_CUDA)
+        if (g_backend_type != BACKEND_TYPE_CUDA || inkling_backend() == nullptr) return nullptr;
+        auto floating = [](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16; };
+        if (q->type != GGML_TYPE_F32 || !floating(k) || !floating(v) || q->ne[0] != k->ne[0] || k->ne[1] != v->ne[1]
+            || q->ne[0] > 2048 || v->ne[0] > 2048 || q->ne[2] % k->ne[2] != 0 || q->ne[2] % v->ne[2] != 0
+            || q->ne[3] % k->ne[3] != 0 || q->ne[3] % v->ne[3] != 0)
+            return nullptr;
+        if (mask != nullptr && (!floating(mask) || mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1]
+                                || q->ne[2] % mask->ne[2] != 0 || q->ne[3] % mask->ne[3] != 0))
+            return nullptr;
+        if (sinks != nullptr && (sinks->type != GGML_TYPE_F32 || ggml_nelements(sinks) != q->ne[2] || !ggml_is_vector(sinks)))
+            return nullptr;
+        ggml_context* ctx = g->ctx;
+        if (!ggml_is_contiguous(q)) q = ggml_cont(ctx, q);
+        const int capacity = mask != nullptr && width > 0 && width < INT32_MAX
+            ? tsg_dsv41_owned_sparse_capacity(q->ne[1], k->ne[1], width, 0, nullptr) : 0;
+        ggml_tensor* out = capacity > 0 ? tsg_attention_f32_sparse(ctx, q, k, v, mask, sinks, scale, capacity)
+                                        : tsg_attention_f32(ctx, q, k, v, mask, sinks, scale);   // [Dv, H, T, B]: flash attention's layout
+        g->owned_nodes++;   // the graph runs on the fused-op backend, which launches the attention's own kernels
+        return out;
+#else
+        (void) g; (void) q; (void) k; (void) v; (void) mask; (void) sinks; (void) scale; (void) width;
+        return nullptr;
+#endif
+    }
+
     ggml_tensor* try_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
                                         float scale, std::int64_t width)
     {
