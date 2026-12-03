@@ -634,14 +634,21 @@ CPU lanes 1.4-2.6e-2, the S3 text decoder's own distance from legacy). The runti
 YOCO off bit for bit; rewinds into, at and past a span equal a fresh prefill bit for bit; a follow-up past an image equals a
 cold prefill; the engine's prefix cache reuses past an image (82 of 82 tokens) and not past another one (40, the text before
 the span), streams equal to a cold engine's; video frames through the injector equal the tower's rows; the visual bias reaches
-image rows only; mismatched companions refuse.
+image rows only; mismatched companions refuse; image cases on a layer split (2 and 5 stages, the real-weight run's placement)
+answer as one device bit for bit.
 
-**Real weights on the Mac (the 1017's `mmproj-BF16`, the six server images, ggml_metal):** the runtime equals the legacy
-encoder's own traces bit for bit through block 8 of 32 and parts at block 9 in 97 of 1.55M values (BF16 ties; not fusion,
-concurrency, chunking or weight widening; both encoders are run-to-run deterministic), so its rows sit 4.4e-3..2.0e-1
-summed 1 - cos from the legacy Metal encoder's, against the legacy's own CPU~Metal 1.6e-2..2.6e-1: within 1.25x on five of
-six images, 1.36x on the 622-row banner. Encode time 0.87-1.07x the legacy's (one attention piece 0.97x on the banner). The
-hi + lo probability split costs 1.7-3x on Metal and is off there.
+**Real weights on the Mac (the 1017's `mmproj-BF16`, the six server images, `eng/Dsv41VisionProbe`):** on `ggml_metal`
+every span row of all six images (184 to 1,010 rows) is bit-equal to the legacy encoder's. That needed one more legacy
+detail: its table loop takes `std::cos` and `std::sin` of one angle, which clang pairs into one `sincosf`; Apple's
+`__sincosf_stret` parts from `cosf`/`sinf` in about 1% of the entries, so the tables now come from `MathF.SinCos` (the same
+platform call; glibc's `sincosf` equals its `sinf`/`cosf`, so Linux lanes never differed). Before it, the rows matched
+through block 8 of 32 (the ulp-different rotations hidden by each block's BF16 rounding) and then parted. Encode time on
+Metal 0.88-0.99x the legacy's, 1.18x on the 8,733-patch chart (12 attention pieces under the 256 MiB budget; one piece
+0.99x). `ggml_cpu` (TensorSharp's ARM64 BF16 product): 1.4-1.5e-2 summed 1 - cos from the legacy CPU encoder, against the
+legacy's own CPU~Metal 1.6e-2..4.8e-2. MLX (new lane, the probability split on): 1.8e-2..2.5e-1 from the legacy, within 1.25x
+the legacy CPU~Metal spread on every image (the banner 6.98e-2 against 7.04e-2, from the legacy CPU lane); 0.72-0.76x the
+legacy Metal encoder's time on the small images, 1.36x / 1.45x on the banner / chart (the split's second product); without the
+split its rows sit up to 9x further away.
 
 ## 8. Decisions
 
@@ -688,9 +695,9 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S7-1 | BF16 activation rounding is `Cast` to BF16 and back (not a new `QuantRound` mode) | GGML lowers it to the legacy's own `ggml_cast` pair (no owned node, no graph split); the tensor executors hold BF16 values in F32 storage |
 | S7-2 | `MulMat` gains the operand-precision slot (`SrcPrecision`) | the legacy encoder asked ggml for F32 operands; ggml-metal otherwise runs F32 x F32 products on its tensor-API kernels, 8.8x the legacy lanes' own BF16-tower spread |
 | S7-3 | Where F32 products take TF32 operands (MLX on M5; ggml-cuda on Ampere+) a BF16 tower's attention probabilities may enter the values' product as BF16 hi + lo (`SplitsProbabilities`) | MLX truncates operands: without the split its real-weight rows sit 4-10x further from the legacy's (1.7e-1 vs 1.8e-2 summed 1 - cos); the split costs 1.7-3x on GGML backends (Metal measured), so ggml-cuda takes it only if its gate needs it (VM measurement) |
-| S7-6 | The real-weight tower gate is held against the legacy's own cross-lane spread on the same images (legacy CPU~Metal on the Mac; the VM adds CUDA) | the synthetic towers are bit-exact on Metal and CPU, but the 1017's 32 BF16 blocks part at block 9 in a few rows on Metal (not fusion, concurrency, chunking or weights: unexplained), so the real gate is the spread rule, not equality |
 | S7-4 | The vision lanes the legacy never had (managed, MLX, direct CUDA) are held to the legacy `ggml_cpu` lane's frozen cases | the S2 allowance-4 rule (a new lane against a frozen one, at the recorded cross-backend median) |
 | S7-5 | A forward call that carries media runs YOCO exact (the shared row replay replays nothing in it) | the legacy's rule, now enforced for any family with a row replay |
+| S7-6 | The real-weight tower gate is the spread rule (summed 1 - cos <= 1.25x the legacy's own widest cross-lane spread on the same images), with equality expected where the runtime runs the legacy's kernels | `ggml_metal` reaches equality on all six images; the CPU lane (TensorSharp's ARM64 BF16 product), MLX (TF32 operands) and the new lanes cannot be equal by construction, and the legacy's own lanes sit 1.6e-2..2.6e-1 apart |
 
 ## 9. Options and settings
 
