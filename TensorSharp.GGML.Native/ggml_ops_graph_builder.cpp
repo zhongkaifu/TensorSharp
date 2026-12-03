@@ -923,14 +923,19 @@ namespace
         ggml_backend_t backend = graph_backend(g);
         if (backend == nullptr || ggml_backend_supports_op(backend, out)) return out;
         static std::atomic<bool> said{false};
-        warn_once(said, "HcPost with hc = " + std::to_string(hc) + " runs as products over the streams (transposed copies of the "
-                  "residual and comb): this backend has no ggml_dsv4_hc_post kernel for the operands");
-        ggml_tensor* outer = ggml_mul_mat(ctx, ggml_reshape_3d(ctx, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), 1, e, n),
-                                          ggml_reshape_3d(ctx, ggml_is_contiguous(post) ? post : ggml_cont(ctx, post), 1, hc, n));   // [e, hc, n]
+        warn_once(said, "HcPost with hc = " + std::to_string(hc) + " runs as ggml ops (a repeat of x, a transposed copy of comb "
+                  "and a product a token): this backend has no ggml_dsv4_hc_post kernel for the operands");
+        // x post as a repeat and a broadcast multiply, and the streams' mix as one matrix-vector product a (token, dst):
+        // residual^T [src, e, t] against comb's src column [src, 1, dst + hc t] (ggml-vulkan's matrix-matrix product of two F32
+        // operands rounds them to F16: 6e-4 of the result).
+        ggml_tensor* x3 = ggml_reshape_3d(ctx, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), e, 1, n);
+        ggml_tensor* p3 = ggml_reshape_3d(ctx, ggml_is_contiguous(post) ? post : ggml_cont(ctx, post), 1, hc, n);
+        ggml_tensor* outer = ggml_mul(ctx, ggml_repeat(ctx, x3, residual), p3);                  // [e, hc, n]
         if (comb == nullptr) return ggml_add(ctx, outer, residual);
         ggml_tensor* rt = ggml_cont(ctx, ggml_permute(ctx, residual, 1, 0, 2, 3));              // [hc (src), e, n]
-        ggml_tensor* ct = ggml_cont(ctx, ggml_permute(ctx, comb, 1, 0, 2, 3));                  // [hc (src), hc (dst), n]
-        return ggml_add(ctx, outer, ggml_mul_mat(ctx, rt, ct));
+        ggml_tensor* ct = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, comb, 1, 0, 2, 3)), hc, 1, hc * n);   // [src, 1, dst + hc t]
+        ggml_tensor* mixed = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, rt, ct), e, hc, n);         // [e, 1, dst + hc t] -> [e, hc, n]
+        return ggml_add(ctx, outer, mixed);
     }
 
 #if defined(TSG_GGML_USE_CUDA)
