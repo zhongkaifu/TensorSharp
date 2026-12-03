@@ -65,40 +65,36 @@ namespace TensorSharp.Models
         /// weights [heads] (zeros where no group crosses or it is dense this step).</summary>
         protected override int StageCarryWidth => _hc + (_indexerHeads > 0 ? _indexerHeads * (_indexerDim + 1) : 0);
 
-        /// <summary>What the step's stage received (the carry's index part) and the layers it emitted.</summary>
-        private int _carriedQueries = -1, _carriedWeights = -1, _lastLayer = -1;
-        private float[] _receivedRows;
-
         protected override void TakeStageCarry(GraphStep step, int carry)
         {
-            NodesOf(step, -1);
-            DelayedGate(step);
+            V41Frame frame = Frame(step);
             const long f = sizeof(float);
             int rows = step.Rows, width = StageCarryWidth;
-            _delayedGate = step.Cont(step.View2(carry, _hc, rows, width * f, 0));
+            frame.DelayedGate = step.Cont(step.View2(carry, _hc, rows, width * f, 0));
             if (_indexerHeads > 0)
             {
                 long q = (long)_indexerHeads * _indexerDim;
-                _carriedQueries = step.Reshape(step.Cont(step.View2(carry, q, rows, width * f, _hc * f)), _indexerDim, _indexerHeads, rows);
-                _carriedWeights = step.Cont(step.View2(carry, _indexerHeads, rows, width * f, (_hc + q) * f));
+                frame.CarriedQueries = step.Reshape(step.Cont(step.View2(carry, q, rows, width * f, _hc * f)), _indexerDim, _indexerHeads, rows);
+                frame.CarriedWeights = step.Cont(step.View2(carry, _indexerHeads, rows, width * f, (_hc + q) * f));
             }
         }
 
         protected override int EmitStageCarry(GraphStep step)
         {
-            int gate = DelayedGate(step);
+            V41Frame frame = Frame(step);
+            int gate = frame.DelayedGate;
             if (gate < 0) throw new InvalidOperationException($"{Family}: no delayed gate at the stage's end.");
             if (_indexerHeads <= 0) return gate;
-            int rows = step.Rows, ix = CrossingIndexSource(_lastLayer + 1);
+            int rows = step.Rows, ix = CrossingIndexSource(frame.LastLayer + 1);
             long q = (long)_indexerHeads * _indexerDim;
             int queries = -1, weights = -1;
-            if (ix >= 0 && StageOf(ix) == StageOf(_lastLayer))
+            if (ix >= 0 && StageOf(ix) == StageOf(frame.LastLayer))
             {
                 LayerNodes nodes = NodesOf(step, ix);
                 (queries, weights) = (nodes.IndexerQueries, nodes.IndexerWeights);
             }
             else if (ix >= 0)
-                (queries, weights) = (_carriedQueries, _carriedWeights);
+                (queries, weights) = (frame.CarriedQueries, frame.CarriedWeights);
             int index = queries >= 0
                 ? step.Op(GraphOp.Concat, stackalloc[] { step.Reshape(queries, q, rows), weights }, stackalloc long[] { 0 })
                 : step.ConstantInputF32(new float[(q + _indexerHeads) * rows], q + _indexerHeads, rows);
@@ -115,14 +111,10 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- the mirrored rows
 
-        /// <summary>This step's KV-source writes: the source, the sequence, its cache rows, and the rows' compressed keys
-        /// [head, n] and indexer keys [indexer dim, n].</summary>
-        private readonly List<(int Source, int Sequence, int[] Rows, int Compressed, int Indexer)> _writes = new();
-
         /// <summary>The records of the source writes (<see cref="WriteCompressed"/>), for the stages that mirror them.</summary>
-        private void NoteSourceWrite(int source, int sequence, int[] rows, int compressed, int indexer)
+        private void NoteSourceWrite(GraphStep step, int source, int sequence, int[] rows, int compressed, int indexer)
         {
-            if (Staged && ReadAfter(source, StageOf(source))) _writes.Add((source, sequence, (int[])rows.Clone(), compressed, indexer));
+            if (Staged && ReadAfter(source, StageOf(source))) Frame(step).Writes.Add((source, sequence, (int[])rows.Clone(), compressed, indexer));
         }
 
         /// <summary>Per block: the source, the sequence and the cache row, then its compressed key and its indexer key.</summary>
@@ -131,23 +123,25 @@ namespace TensorSharp.Models
         protected override int EmitStageExtra(GraphStep step, out long floats)
         {
             floats = 0;
-            int stage = StageOf(_lastLayer), width = MirrorRowWidth;
+            V41Frame frame = Frame(step);
+            int stage = StageOf(frame.LastLayer), width = MirrorRowWidth;
             var parts = new List<int>();
             long blocks = 0;
             // What an earlier stage handed this one for a stage after it.
-            if (_receivedRows != null)
+            float[] received = frame.ReceivedRows;
+            if (received != null)
             {
                 var keep = new List<float>();
-                for (long at = 0; at + width <= _receivedRows.Length; at += width)
-                    if (ReadAfter((int)_receivedRows[at], stage))
-                        keep.AddRange(new ArraySegment<float>(_receivedRows, (int)at, width));
+                for (long at = 0; at + width <= received.Length; at += width)
+                    if (ReadAfter((int)received[at], stage))
+                        keep.AddRange(new ArraySegment<float>(received, (int)at, width));
                 if (keep.Count > 0)
                 {
                     parts.Add(step.InputF32(keep.ToArray(), width, keep.Count / width));
                     blocks += keep.Count / width;
                 }
             }
-            foreach (var (source, sequence, rows, compressed, indexer) in _writes)
+            foreach (var (source, sequence, rows, compressed, indexer) in frame.Writes)
             {
                 if (!ReadAfter(source, stage)) continue;
                 var head = new float[3L * rows.Length];
@@ -169,8 +163,7 @@ namespace TensorSharp.Models
         /// it, before any of its layers read it.</summary>
         protected override void TakeStageExtra(GraphStep step, int from, float[] values)
         {
-            NodesOf(step, -1);
-            _receivedRows = values;
+            Frame(step).ReceivedRows = values;
             int stage = StageOf(from), width = MirrorRowWidth, kvType = KvCacheGraphType;
             var groups = new Dictionary<(int Source, int Sequence), List<long>>();
             for (long at = 0; at + width <= values.Length; at += width)

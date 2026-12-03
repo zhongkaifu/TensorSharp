@@ -96,8 +96,7 @@ namespace TensorSharp.Models
 
         protected override int EmitLayerPrologue(GraphStep step, int layer, int stream)
         {
-            NodesOf(step, -1);
-            _lastLayer = layer;
+            Frame(step).LastLayer = layer;
             int e = layer < _engramOf.Length ? _engramOf[layer] : -1;
             if (e < 0) return stream;
             var (_, _, kvName, qName, kName) = _engramWeights[e];

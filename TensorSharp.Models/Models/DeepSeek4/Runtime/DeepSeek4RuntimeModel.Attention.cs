@@ -291,26 +291,35 @@ namespace TensorSharp.Models
             public int Qr = -1, IndexerQueries = -1, IndexerWeights = -1;
         }
 
-        private GraphStep _nodesStep;
-        private readonly Dictionary<int, LayerNodes> _layerNodes = new();
-        private readonly Dictionary<(int Sequence, int Cells, int Attended, int Start, int Count, int Floor), int> _rawMasks = new();
-        private readonly Dictionary<(int Sequence, int Ratio, int Padded, int Start, int Count), int> _compressedMasks = new();
+        /// <summary>
+        /// One step's values the family's emitters share (its nodes): per layer the query and indexer nodes, the masks made once
+        /// a step, the hyper-connection gates a block's output reads (the derived family's own values too). Kept per step, not
+        /// for the last step seen: a tensor-parallel step's ranks are emitted block by block, one rank's step after another's,
+        /// and each rank's nodes are its own step's.
+        /// </summary>
+        private protected class StepFrame
+        {
+            public readonly Dictionary<int, LayerNodes> LayerNodes = new();
+            public readonly Dictionary<(int Sequence, int Cells, int Attended, int Start, int Count, int Floor), int> RawMasks = new();
+            public readonly Dictionary<(int Sequence, int Ratio, int Padded, int Start, int Count), int> CompressedMasks = new();
 
-        /// <summary>A new step's per-step values start empty (<see cref="NodesOf"/>; the derived family's too).</summary>
-        private protected virtual void OnNewStep(GraphStep step) { }
+            /// <summary>A block's post gate and stream mix by its context (<see cref="HcGates"/>).</summary>
+            public readonly Dictionary<int, (int Post, int Comb)> HcContexts = new();
+        }
+
+        private readonly System.Runtime.CompilerServices.ConditionalWeakTable<GraphStep, StepFrame> _frames = new();
+
+        /// <summary>A new step's values (the derived family's frame).</summary>
+        private protected virtual StepFrame NewFrame() => new StepFrame();
+
+        /// <summary>The values of <paramref name="step"/> (empty on its first use).</summary>
+        private protected StepFrame FrameOf(GraphStep step) => _frames.GetValue(step, _ => NewFrame());
 
         private protected LayerNodes NodesOf(GraphStep step, int layer)
         {
-            if (!ReferenceEquals(_nodesStep, step))
-            {
-                _nodesStep = step;
-                _layerNodes.Clear();
-                _rawMasks.Clear();
-                _compressedMasks.Clear();
-                OnNewStep(step);
-            }
-            if (!_layerNodes.TryGetValue(layer, out LayerNodes nodes)) _layerNodes[layer] = nodes = new LayerNodes();
-            return nodes;
+            Dictionary<int, LayerNodes> nodes = FrameOf(step).LayerNodes;
+            if (!nodes.TryGetValue(layer, out LayerNodes made)) nodes[layer] = made = new LayerNodes();
+            return made;
         }
 
         // ---------------------------------------------------------------- compressors
@@ -604,9 +613,9 @@ namespace TensorSharp.Models
         /// it while it lies in (p - window, p].</summary>
         private protected int RawMask(GraphStep step, int s, int cells, int attended, int floor = -1)
         {
-            NodesOf(step, -1);
+            var masks = FrameOf(step).RawMasks;
             int count = step.Counts[s], start = step.Starts[s], last = start + count - 1;
-            if (_rawMasks.TryGetValue((s, cells, attended, start, count, floor), out int node)) return node;
+            if (masks.TryGetValue((s, cells, attended, start, count, floor), out int node)) return node;
             var values = new ushort[(long)attended * count];
             Array.Fill(values, NegativeInfinityF16);
             for (int c = 0; c < attended; c++)
@@ -620,7 +629,7 @@ namespace TensorSharp.Models
                 }
             }
             node = step.InputF16(values, attended, count);
-            _rawMasks[(s, cells, attended, start, count, floor)] = node;
+            masks[(s, cells, attended, start, count, floor)] = node;
             return node;
         }
 
@@ -642,9 +651,9 @@ namespace TensorSharp.Models
         /// <summary><see cref="CompressedMask"/> made once a step for every layer that reads it.</summary>
         private protected int SharedCompressedMask(GraphStep step, int s, int ratio, int padded)
         {
-            NodesOf(step, -1);
+            var masks = FrameOf(step).CompressedMasks;
             var key = (s, ratio, padded, step.Starts[s], step.Counts[s]);
-            if (!_compressedMasks.TryGetValue(key, out int node)) _compressedMasks[key] = node = CompressedMask(step, s, ratio, padded);
+            if (!masks.TryGetValue(key, out int node)) masks[key] = node = CompressedMask(step, s, ratio, padded);
             return node;
         }
 

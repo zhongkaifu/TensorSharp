@@ -86,26 +86,13 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- per-step values
 
-        /// <summary>This step's selections by (index source, sequence) and candidate masks by sequence.</summary>
-        private readonly Dictionary<(int Layer, int Sequence), int> _selections = new();
-        private readonly Dictionary<int, int> _candidates = new();
-
-        private protected override void OnNewStep(GraphStep step)
-        {
-            _selections.Clear();
-            _candidates.Clear();
-            _writes.Clear();
-            _receivedRows = null;
-            _carriedQueries = _carriedWeights = _lastLayer = -1;
-        }
-
         /// <summary>The replay cut reaches the replay layer before its selection is made (the replay layer and every index
         /// source after it select over the kept rows); nothing made before it is reused after it.</summary>
         private void OnReplayCut(GraphStep step)
         {
-            NodesOf(step, -1);
-            _selections.Clear();
-            _candidates.Clear();
+            V41Frame frame = Frame(step);
+            frame.Selections.Clear();
+            frame.Candidates.Clear();
         }
 
         // ---------------------------------------------------------------- compressors
@@ -175,7 +162,7 @@ namespace TensorSharp.Models
                 int ikRows = whole ? step.Reshape(ik, id, n, 1) : step.Reshape(step.View2(ik, id, rows.Length, id * f, first * id * f), id, rows.Length, 1);
                 int ckRows = whole ? step.Reshape(ck, head, n, 1) : step.Reshape(step.View2(ck, head, rows.Length, head * f, first * head * f), head, rows.Length, 1);
                 Tensor lid = ExtraCacheOf(slot.K, layer, 1, step.RankIndex), comp = ExtraCacheOf(slot.K, layer, 0, step.RankIndex);
-                if (Staged) NoteSourceWrite(layer, s, rows, step.Reshape(ckRows, head, rows.Length), step.Reshape(ikRows, id, rows.Length));
+                if (Staged) NoteSourceWrite(step, layer, s, rows, step.Reshape(ckRows, head, rows.Length), step.Reshape(ikRows, id, rows.Length));
                 int writeRows = step.InputRows(rows);
                 step.Effect(step.Op(GraphOp.SetRows, step.State(lid, kvType, id, lid.Sizes[1], 1), ikRows, writeRows));
                 step.Effect(step.Op(GraphOp.SetRows, step.State(comp, kvType, head, comp.Sizes[1], 1), ckRows, writeRows));
@@ -258,18 +245,20 @@ namespace TensorSharp.Models
         private int Selection(GraphStep step, int layer, int s, int visibleMask, int padded, int visible)
         {
             int ix = _indexSource[layer];
-            if (_selections.TryGetValue((ix, s), out int made)) return made;
+            V41Frame frame = Frame(step);
+            Dictionary<(int Layer, int Sequence), int> selections = frame.Selections;
+            if (selections.TryGetValue((ix, s), out int made)) return made;
             // The index source on an earlier stage (a layer split's boundary inside its group): its queries and head weights came
             // with the carry, and this stage scores its own copy of the keys again (the same selection).
             bool carried = layer != ix && StageOf(ix) != StageOf(layer);
             if (layer != ix && !carried)
                 throw new InvalidOperationException($"{Family} layer {layer}: its index source {ix} made no selection in this step.");
-            if (visible <= _indexerTopK) return _selections[(ix, s)] = visibleMask;
+            if (visible <= _indexerTopK) return selections[(ix, s)] = visibleMask;
 
             int count = step.Counts[s], first = step.First[s];
             const long f = sizeof(float);
             int queries, weights;
-            if (carried) (queries, weights) = (_carriedQueries, _carriedWeights);
+            if (carried) (queries, weights) = (frame.CarriedQueries, frame.CarriedWeights);
             else
             {
                 LayerNodes nodes = NodesOf(step, layer);
@@ -289,18 +278,18 @@ namespace TensorSharp.Models
             int keys = step.Op(GraphOp.Cast, stackalloc[] { step.View3(cache, _indexerDim, 1, padded, rowBytes, rowBytes, 0) },
                 stackalloc long[] { GraphFormat.F32 });                                                    // [d, 1, padded]
             // An index layer after the candidate source scores only the candidate blocks' rows (others -inf).
-            int indexerMask = ix > _candidateSource && _candidates.TryGetValue(s, out int candidate) ? candidate : visibleMask;
+            int indexerMask = ix > _candidateSource && frame.Candidates.TryGetValue(s, out int candidate) ? candidate : visibleMask;
             if (_candidateSource >= 0 && ix > _candidateSource && indexerMask == visibleMask && visible > (long)_candidateTopK * _candidateBlock)
                 throw new NotSupportedException($"{Family} layer {layer}: the candidate filter of layer {_candidateSource} (another stage of the " +
                     $"layer split) masks this selection past {(long)_candidateTopK * _candidateBlock} compressed rows, and its mask does not cross " +
                     "stages yet: run this context on fewer stages.");
             int score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, indexerMask });   // [padded, count]
             if (layer == _candidateSource && visible > (long)_candidateTopK * _candidateBlock)
-                _candidates[s] = CandidateMask(step, s, score, visibleMask, padded);
+                frame.Candidates[s] = CandidateMask(step, s, score, visibleMask, padded);
             int picks = RowPicks(step, score, Math.Min(padded, _indexerTopK));
             // The legacy's build_top_k_mask: every pick keeps the visibility mask's value (a candidate-pruned visible row a pick
             // still reaches is attended, as the legacy's).
-            return _selections[(ix, s)] = step.Op(GraphOp.TopKMask, stackalloc[] { visibleMask, picks }, stackalloc long[] { 0, 0, 0 });
+            return selections[(ix, s)] = step.Op(GraphOp.TopKMask, stackalloc[] { visibleMask, picks }, stackalloc long[] { 0, 0, 0 });
         }
 
         /// <summary>

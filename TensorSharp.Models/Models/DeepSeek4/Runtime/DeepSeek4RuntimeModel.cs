@@ -361,10 +361,6 @@ namespace TensorSharp.Models
             return stream;
         }
 
-        /// <summary>The post gates and stream mix a block's input made, for its output (the context the runtime passes back).</summary>
-        private protected readonly Dictionary<(GraphStep Step, int Context), (int Post, int Comb)> _hcContexts = new();
-        private GraphStep _hcContextStep;
-
         protected override int EmitBlockInput(GraphStep step, int layer, int stream, BlockSite site, out int context)
         {
             int pre = HcGates(step, layer, stream, site, out context);
@@ -392,20 +388,16 @@ namespace TensorSharp.Models
             post = step.Op(GraphOp.Add, step.Op(GraphOp.Scale, stackalloc[] { post }, default, stackalloc[] { scale[1] }), step.View2(baseW, hc, 1, hc * f, hc * f));
             post = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Sigmoid, post) }, default, stackalloc[] { 2f });
             int comb = HcComb(step, mixes, step.Weight(LayerName(layer, $"hc_{part}_scale.weight")), baseW);   // [hc, hc, rows]
-            if (!ReferenceEquals(_hcContextStep, step))
-            {
-                _hcContextStep = step;
-                _hcContexts.Clear();
-            }
+            // The post gate and stream mix this block's input made, for its output (the context the runtime passes back).
             context = comb;
-            _hcContexts[(step, comb)] = (post, comb);
+            FrameOf(step).HcContexts[comb] = (post, comb);
             return pre;
         }
 
         /// <summary>out · post + comb · streams.</summary>
         protected override int EmitBlockOutput(GraphStep step, int layer, int stream, BlockSite site, int context, int output)
         {
-            if (!_hcContexts.TryGetValue((step, context), out var gates))
+            if (!FrameOf(step).HcContexts.TryGetValue(context, out var gates))
                 throw new InvalidOperationException($"{Family} layer {layer}: no hyper-connection gates for the block's output.");
             int rows = step.Rows;
             long n = Config.HiddenSize;
