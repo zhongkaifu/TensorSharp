@@ -355,8 +355,9 @@ namespace
         std::deque<tsg_inkling_conv_batch> inkling_conv_batches;
         int inkling_nodes = 0;
         void* inkling_capture = nullptr;   // the whole run as one CUDA graph (tsg_inkling_compute)
-        // TensorSharp's exact F32 products (weight_product's lowering of an F32 operand request): their cuBLAS scratch grows on
-        // demand, which a CUDA stream capture cannot do, so such a graph is never captured.
+        // TensorSharp's exact F32 products (weight_product's lowering of an F32 operand request, and the tiled F32 SGEMM of an
+        // exact attention over more than TSG_PRECISION_DECODE_COLUMNS queries): their cuBLAS scratch grows on demand, which a
+        // CUDA stream capture cannot do, so such a graph is never captured.
         bool exact_products = false;
 #endif
         // A modulation or gated residual of this graph ran its ops because its segment table is not one the fused kernels
@@ -1704,6 +1705,8 @@ namespace
         ggml_tensor* out = capacity > 0 ? tsg_attention_f32_sparse(ctx, q, k, v, mask, sinks, scale, capacity)
                                         : tsg_attention_f32(ctx, q, k, v, mask, sinks, scale);   // [Dv, H, T, B]: flash attention's layout
         g->owned_nodes++;   // the graph runs on the fused-op backend, which launches the attention's own kernels
+        // Past the decode-class query count the dense form is tiled F32 SGEMM (tsg_matmul_f32 nodes; attention_impl).
+        if (capacity == 0 && q->ne[1] > TSG_PRECISION_DECODE_COLUMNS) g->exact_products = true;
         return out;
 #else
         (void) g; (void) q; (void) k; (void) v; (void) mask; (void) sinks; (void) scale; (void) width;
