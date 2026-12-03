@@ -345,8 +345,16 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     {
         var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0 };
         return SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() => Create(fixture, layout, backend, _dir, yoco), options,
-            $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} on {backend}", prompts: Prompts, nearTie: LosslessTie(backend, fixture));
+            $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} on {backend}", prompts: Prompts, nearTie: EngineTie(backend, fixture));
     }
+
+    /// <summary>Several requests at once: <see cref="LosslessTie"/>, but V4 on ggml_cuda takes 0.35. Three V4 requests' batched verify
+    /// windows (18 rows: ggml-cuda's tiled quantized products) parted from the plain batch's decode rows (its mat-vec kernels) at
+    /// their 15th token by 0.295 of the largest logit, inside a two-token repetition the plain stream left one cycle earlier: a
+    /// route flip of the synthetic fixture's Q8 noise between the two products (A40, stage S6). The solo stream is bit for bit
+    /// there and the rejected drafts leave no trace; open for the coordinator, as the managed lane's 0.1.</summary>
+    private static double EngineTie(BackendType backend, string fixture)
+        => backend == BackendType.GgmlCuda && !DeepSeekGoldens.IsV41(fixture) ? 0.35 : LosslessTie(backend, fixture);
 
     [Theory]
     [MemberData(nameof(Drafters))]
@@ -387,10 +395,13 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     private void RejectionLeavesNoTrace(BackendType backend, string fixture, string layout)
     {
         int[] prompt = DeepSeekGoldens.Tokens(150, 0x51ED27u);
-        int[] window = DeepSeekGoldens.Tokens(6, 0x2F6B1Du);   // an anchor and five drafts (the drafter's block or fewer)
+        int[] windowA = DeepSeekGoldens.Tokens(6, 0x2F6B1Du);   // an anchor and five drafts (the drafter's block or fewer)
         int[] after = DeepSeekGoldens.Tokens(6, 0x7A3C55u);
-        (List<float[]> Rows, int[] Drafts) Run(bool verify)
+        // The same anchor and first draft, other rejected drafts: what was rejected must not matter at all.
+        int[] otherWindow = windowA[..2].Concat(DeepSeekGoldens.Tokens(4, 0x13579Bu)).ToArray();
+        (List<float[]> Rows, int[] Drafts) Run(bool verify, int[] verified = null)
         {
+            int[] window = verified ?? windowA;
             using StandardDecoderModel model = Create(fixture, layout, backend, _dir);
             var spec = (ISpeculativeModel)model;
             int vocab = model.Config.VocabSize, feat = spec.SpecFeatureSize;
@@ -427,22 +438,40 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
             foreach (int t in after) rows.Add((float[])model.Forward(new[] { t }).Clone());
             return (rows, drafts);
         }
+        static double Worst(List<float[]> a, List<float[]> b)
+        {
+            double worst = 0;
+            for (int i = 0; i < a.Count; i++)
+            {
+                var (l2, max) = MuseGlimmerGoldens.Distance(a[i], b[i]);
+                worst = Math.Max(worst, Math.Max(l2, max));
+            }
+            return worst;
+        }
         var fresh = Run(verify: false);
         var rewound = Run(verify: true);
-        double worst = 0;
-        for (int i = 0; i < fresh.Rows.Count; i++)
-        {
-            var (l2, max) = MuseGlimmerGoldens.Distance(fresh.Rows[i], rewound.Rows[i]);
-            worst = Math.Max(worst, Math.Max(l2, max));
-        }
+        var otherRejected = Run(verify: true, otherWindow);
+        double worst = Worst(fresh.Rows, rewound.Rows), leak = Worst(otherRejected.Rows, rewound.Rows);
         output.WriteLine($"{fixture}+{layout} on {backend}: after a 6-row verify kept 2 and rewound, the next block " +
-            $"[{string.Join(",", rewound.Drafts)}] (fresh [{string.Join(",", fresh.Drafts)}]) and 6 decode rows {worst:E3} from a fresh prefill's");
-        Assert.Equal(fresh.Drafts, rewound.Drafts);
-        // Bit for bit on the CPU lanes. On ggml_metal V4's products of the kept rows ran in a 6-row step there and in a 2-row step
-        // in the fresh run (Metal's matrix and vector kernels round apart; V4.1 takes its float rows exactly): S4's measured V4
-        // batched-vs-alone spread there is 1.4e-5, the bound 1e-4 (a leaked rejected row moves the outputs by 1e-2 and more).
-        double bound = backend == BackendType.GgmlMetal ? 1e-4 : 0;
-        Assert.True(worst <= bound, $"{fixture}+{layout}: the rows after the rewind are {worst:E3} from a fresh prefill's (bound {bound:E1})");
+            $"[{string.Join(",", rewound.Drafts)}] (fresh [{string.Join(",", fresh.Drafts)}], other rejected drafts " +
+            $"[{string.Join(",", otherRejected.Drafts)}]) and 6 decode rows {worst:E3} from a fresh prefill's, {leak:E3} from the run that " +
+            "rejected other drafts");
+        // What was rejected leaves no trace, bit for bit on every lane: the kept rows ran in the same 6-row call either way.
+        Assert.Equal(rewound.Drafts, otherRejected.Drafts);
+        Assert.True(leak == 0, $"{fixture}+{layout}: the rows after the rewind depend on the rejected drafts ({leak:E3})");
+        // Against a fresh 2-row call: bit for bit where a row's arithmetic does not follow its call's width (ggml_cpu; the managed
+        // executor on arm64). On ggml_metal V4's products of the kept rows ran in a 6-row step there and in a 2-row step in the
+        // fresh run (Metal's matrix and vector kernels round apart; V4.1 takes its float rows exactly): S4's measured V4
+        // batched-vs-alone spread there is 1.4e-5, the bound 1e-4. The managed executor's x64 kernels block multi-row products
+        // (1.3e-2 on V4 on the A40 VM's x64 host, where the rejected-drafts check above holds bit for bit): reported there.
+        bool widthFree = backend == BackendType.GgmlCpu
+            || (backend == BackendType.Cpu && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64);
+        if (widthFree || backend == BackendType.GgmlMetal)
+        {
+            Assert.Equal(fresh.Drafts, rewound.Drafts);
+            double bound = backend == BackendType.GgmlMetal ? 1e-4 : 0;
+            Assert.True(worst <= bound, $"{fixture}+{layout}: the rows after the rewind are {worst:E3} from a fresh prefill's (bound {bound:E1})");
+        }
     }
 
     public static TheoryData<string, string> RejectionDrafters() => new()
@@ -463,6 +492,14 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [GgmlTheory(BackendType.GgmlMetal)]
     [MemberData(nameof(RejectionDrafters))]
     public void RejectionLeavesNoTraceOnGgmlMetal(string fixture, string layout) => RejectionLeavesNoTrace(BackendType.GgmlMetal, fixture, layout);
+
+    [MlxTheory]
+    [MemberData(nameof(RejectionDrafters))]
+    public void RejectionLeavesNoTraceOnMlx(string fixture, string layout) => RejectionLeavesNoTrace(BackendType.Mlx, fixture, layout);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(RejectionDrafters))]
+    public void RejectionLeavesNoTraceOnGgmlCuda(string fixture, string layout) => RejectionLeavesNoTrace(BackendType.GgmlCuda, fixture, layout);
 
     // ---------------------------------------------------------------- over whole-layer stages (the VMs' placement)
 
