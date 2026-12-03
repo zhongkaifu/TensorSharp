@@ -34,6 +34,7 @@
     <InternalsVisibleTo Include="Lfm3Probe" />
     <InternalsVisibleTo Include="LongContextQualityProbe" />
     <InternalsVisibleTo Include="MuseGlimmerKvGrowProbe" />
+    <InternalsVisibleTo Include="DeepSeekRuntimeHost" />
     <InternalsVisibleTo Include="Gemma4RuntimeAB" />
     <InternalsVisibleTo Include="NemotronRuntimeAB" />
     <InternalsVisibleTo Include="GptOssRuntimeAB" />

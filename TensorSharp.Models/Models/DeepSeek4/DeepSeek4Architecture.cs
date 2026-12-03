@@ -21,13 +21,35 @@ namespace TensorSharp.Models
             int layerSplitDegree = 1)
             => new DeepSeek4RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree);
 
+        /// <summary>
+        /// The serving seam of the unified-runtime families before the switch: set by the eng tool that runs the real server and CLI
+        /// on them (eng/validation/DeepSeekRuntimeHost) before anything loads a model, it makes the V4 and V4.1 descriptors'
+        /// factories build <see cref="DeepSeek4RuntimeModel"/> / <see cref="DeepSeek41RuntimeModel"/> instead of the legacy models,
+        /// so the serving gates of stage S4 (multi-turn prefix reuse, concurrency, identical resends) run through the real surfaces.
+        /// No option, switch or environment variable sets it, and tests do not (they build the families through
+        /// <see cref="CreateRuntimeModel"/>). Stage S10 makes the runtime families the factories' and deletes this.
+        /// </summary>
+        internal static volatile bool DescriptorBuildsTheRuntimeFamily;
+
+        /// <summary>The runtime family through the seam: a drafter is refused (DSpark on the runtime is stage S6's), never
+        /// dropped.</summary>
+        internal static ModelBase CreateRuntimeModelForServing(Func<string, BackendType, int, ITensorParallelGroup, int, ModelBase> create,
+            ModelCreateContext c)
+        {
+            if (!string.IsNullOrEmpty(c.DraftModelPath))
+                throw new NotSupportedException("DeepSeek on the shared decoder runtime does not speculate yet (DSpark arrives with stage S6): " +
+                    "run without --draft-model.");
+            return create(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree);
+        }
+
         public static ModelArchitectureDescriptor Descriptor { get; } = new()
         {
             Id = "deepseek4",
             DisplayName = "DeepSeek V4 (Flash)",
             Aliases = new[] { "deepseek4" },
-            Factory = c => new DeepSeek4Model(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup,
-                c.DraftModelPath, c.LayerSplitDegree),
+            Factory = c => DescriptorBuildsTheRuntimeFamily
+                ? CreateRuntimeModelForServing(CreateRuntimeModel, c)
+                : new DeepSeek4Model(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.DraftModelPath, c.LayerSplitDegree),
             Serving = new ServingContract
             {
                 Implementation = ServingImplementation.Bespoke,
