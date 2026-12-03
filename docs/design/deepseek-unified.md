@@ -581,9 +581,14 @@ an index group, its index source's MXFP4 queries and head weights ride the stage
 row; the next stage scores its copy of the keys again, to the same selection); each later stage keeps a mirror of a KV
 source's two caches (extra caches of its first reader there) and writes the rows the source wrote this step, handed on
 by `EmitStageExtra` (every row, a replay's skipped positions included); a YOCO cut runs inside the replay layer's stage.
-Two and five stages answer as one device bit for bit on the managed CPU (with YOCO). **Not yet:** the candidate mask
-across a boundary (refused when needed: past 16,384 compressed rows on the released checkpoints, 520 on the fixture); TP
-(per-rank graphs); host experts with the clamp (the seam's kind 4, and S1a's refusal of owned nodes beside host pauses).
+Two and five stages answer as one device bit for bit on the managed CPU (with YOCO).
+
+**Open for S8 (must be implemented there):** the **candidate filter's mask across a stage boundary** - S3 refuses a step
+that needs it (S3-6: past 16,384 compressed rows on the released checkpoints, 520 on the fixture), so a layer split cannot
+serve contexts beyond about 16K tokens (the 1017's candidate source, layer 20, compresses at ratio 1) until S8 carries the mask (the selected block ids a row) in
+`EmitStageExtra`; TP (per-rank graphs: the replay cut, Engram rows and the index-group carry on ranks; ranks run exact
+prefill today, said once); host experts with the clamp (the seam's kind 4, and S1a's refusal of owned nodes beside host
+pauses); the Engram tables priced by the placement planner (today the family's rule, S3-4).
 
 **Open for S4:** the slot engine's prompt chunks (`TryForwardSlots`, the unified step) carry no call bounds yet, so they run
 exact prefill (noted once); checkpoint files do not carry the Engram token history (in-memory copies do); the skipped
