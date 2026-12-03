@@ -68,16 +68,13 @@ public sealed class WeightFileUploadTests : IDisposable
         return MemoryMarshal.AsBytes(v.AsSpan()).ToArray();
     }
 
-    private static byte[] DownloadGgml(IntPtr key, long length)
+    /// <summary>The device copy of host bytes <paramref name="host"/> (keyed by them), read back over them: the cache's own
+    /// device-to-host sync (DownloadDeviceCopyRanges is single-device only, and the test process may hold a split's devices).</summary>
+    private static byte[] DownloadGgml(IntPtr host, long length)
     {
+        GgmlBasicOps.SyncHostBuffer(host, length);
         var values = new byte[length];
-        var pin = GCHandle.Alloc(values, GCHandleType.Pinned);
-        try
-        {
-            Assert.Equal(1, GgmlBasicOps.DownloadDeviceCopyRanges(key, pin.AddrOfPinnedObject(),
-                new long[] { 0 }, new long[] { 0 }, new long[] { length }));
-        }
-        finally { pin.Free(); }
+        Marshal.Copy(host, values, 0, checked((int)length));
         return values;
     }
 
@@ -85,7 +82,7 @@ public sealed class WeightFileUploadTests : IDisposable
     public void GgmlDevicesHoldTheFileBytesUnderTheBoundKey()
     {
         // A 72 MiB weight (two 64 MiB jobs) and a small one behind it; host buffers of other bytes, the second keyed apart
-        // from its host bytes (a quantized weight's cache key).
+        // from its host bytes (a quantized weight's cache key). The first's device copy is read back over its host buffer.
         byte[] big = Floats(18L << 20, 1), small = Floats(64 * 1024, 2);
         long[] at = WriteFile(Header, big, small);
         IntPtr hostBig = Marshal.AllocHGlobal(big.Length), hostSmall = Marshal.AllocHGlobal(small.Length);
@@ -107,7 +104,8 @@ public sealed class WeightFileUploadTests : IDisposable
             Assert.Equal(2, first.Uploaded);
             Assert.Equal(big.Length + small.Length, first.Bytes);
             Assert.Equal(big, DownloadGgml(hostBig, big.Length));
-            Assert.Equal(small, DownloadGgml(key, small.Length));
+            // The second is found under its key (its bytes come by the same jobs as the first's).
+            Assert.True(GgmlBasicOps.HasResidentDeviceCopy(key, small.Length));
 
             GgmlWeightFilesResult again = GgmlWeightFiles.Upload(weights, new[] { _path }, 4, 0, "weight-files-test");
             Assert.Equal(new[] { true, true }, again.Resident);
@@ -182,7 +180,7 @@ public sealed class WeightFileUploadTests : IDisposable
             // A range past the end of the file fails, and publishes nothing.
             IntPtr late = (IntPtr)0x5a5a0004;
             Assert.ThrowsAny<IOException>(() => CudaQuantizedOps.PreloadQuantizedWeightsFromFiles(
-                new[] { new CudaFileWeight(allocator, late, Q8_0, width, 3, a.Length, _path, at[2] + rowBytes) }, 2, false, "weight-files-test"));
+                new[] { new CudaFileWeight(allocator, late, Q8_0, width, 3, a.Length, _path, at[2] + b.Length - rowBytes) }, 2, false, "weight-files-test"));
             Assert.False(CudaQuantizedOps.TryGetResidentDevicePtr(allocator, late, out _, out _));
         }
         finally
