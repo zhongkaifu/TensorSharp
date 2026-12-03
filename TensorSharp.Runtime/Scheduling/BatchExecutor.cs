@@ -2438,6 +2438,30 @@ namespace TensorSharp.Runtime.Scheduling
                         return;
                     }
                 }
+                // Some requests draw as above and others from their logits (a sampled request among greedy ones, or greedy
+                // requests whose suppressed tokens differ): the step's one forward picks the largest group's tokens on the
+                // device and reads back the logits of the others only, each of which draws from its own as before.
+                if (features == null && StepOptions.UnifiedGreedyRows && model.SupportsUnifiedGreedyRows && !FirstTokenLogitsDump.IsArmed
+                    && GreedyRows(batch, model, out bool[] greedyRows, out IReadOnlyList<int>? rowSuppressed))
+                {
+                    var next = new int[batch.Count];
+                    if (model.TryForwardUnifiedGreedyRows(ids, tokens, starts, greedyRows, next, lastLogits, rowSuppressed))
+                    {
+                        RecordStepPhase(s_phaseIssue, started, stepRows);
+                        long ticks = (Stopwatch.GetTimestamp() - started) / batch.Count;
+                        ReportBatchedFusedDecodeSuccess(batch.Count);
+                        GreedyRowStepsForTests++;
+                        for (int i = 0; i < batch.Count; i++)
+                        {
+                            var seq = batch[i].Work.Sequence;
+                            CompleteUnified(seq, tokens[i].Length, batch[i].Sampled, greedyRows[i] ? null : lastLogits[i], ticks, results);
+                            if (!greedyRows[i]) continue;
+                            seq.PendingDeviceToken = next[i];
+                            seq.PendingDevicePosition = seq.NumComputedTokens;
+                        }
+                        return;
+                    }
+                }
                 if (!model.TryForwardUnified(ids, tokens, starts, lastLogits, features))
                     throw new InvalidOperationException("the model declined a unified step whose slots it had prepared");
                 RecordStepPhase(s_phaseIssue, started, stepRows);
@@ -2471,6 +2495,62 @@ namespace TensorSharp.Runtime.Scheduling
             }
             return ReferenceEquals(suppressed, own) || suppressed.SequenceEqual(own);
         }
+
+        /// <summary>
+        /// The requests of a step of decode tokens that take the device's greedy pick beside requests that read their logits
+        /// (<see cref="IUnifiedBatchModel.TryForwardUnifiedGreedyRows"/>): of the requests that draw a plain argmax, or one over
+        /// suppressed tokens the model suppresses on the device (<see cref="GreedyOnDevice"/>), those that suppress what the
+        /// most of them suppress (the first such set on a tie), whose set is <paramref name="suppressed"/> (null for none).
+        /// Every other request reads its logits and draws from them as before: its own sampler, its own suppressed tokens.
+        /// False where the step is not of that kind: a prompt chunk among its rows, no greedy request, or no other.
+        /// </summary>
+        private static bool GreedyRows(List<(ScheduledSequenceWork Work, int[] Tokens, int Start, int Sampled, SpecSeqContext? Drafter, float[]? Row)> batch,
+            IUnifiedBatchModel model, out bool[] greedy, out IReadOnlyList<int>? suppressed)
+        {
+            greedy = Array.Empty<bool>();
+            suppressed = null;
+            int n = batch.Count;
+            if (n < 2) return false;
+            // Each request's suppressed tokens where it may take the device's pick (empty for none); null where it may not.
+            var own = new IReadOnlyList<int>?[n];
+            for (int i = 0; i < n; i++)
+            {
+                if (batch[i].Sampled < 0) return false;   // a prompt chunk: its last row's logits give the first token
+                TokenSampler sampler = batch[i].Work.Sequence.GetOrCreateSampler();
+                if (!sampler.IsGreedyArgmaxOverSuppressed) continue;
+                IReadOnlyList<int> set = sampler.SuppressedTokens ?? Array.Empty<int>();
+                if (set.Count > 0 && !model.SupportsUnifiedGreedySuppression) continue;
+                own[i] = set;
+            }
+            static bool Same(IReadOnlyList<int> a, IReadOnlyList<int> b) => ReferenceEquals(a, b) || a.SequenceEqual(b);
+            int bestAt = -1, bestCount = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (own[i] == null) continue;
+                bool seen = false;
+                for (int j = 0; j < i && !seen; j++) seen = own[j] != null && Same(own[j]!, own[i]!);
+                if (seen) continue;
+                int count = 0;
+                for (int j = i; j < n; j++)
+                    if (own[j] != null && Same(own[j]!, own[i]!)) count++;
+                if (count > bestCount)
+                {
+                    bestAt = i;
+                    bestCount = count;
+                }
+            }
+            // No greedy request, or all of them alike (the all-greedy step above serves those).
+            if (bestCount == 0 || bestCount == n) return false;
+            IReadOnlyList<int> chosen = own[bestAt]!;
+            greedy = new bool[n];
+            for (int i = 0; i < n; i++) greedy[i] = own[i] != null && Same(own[i]!, chosen);
+            suppressed = chosen.Count > 0 ? chosen : null;
+            return true;
+        }
+
+        /// <summary>Unified steps whose requests' outputs were chosen per request: device greedy ids beside logits read back
+        /// (<see cref="IUnifiedBatchModel.TryForwardUnifiedGreedyRows"/>; tests).</summary>
+        internal long GreedyRowStepsForTests { get; private set; }
 
         /// <summary>
         /// The draws of a unified step's decode rows that <see cref="TakePendingOrSample"/> would take from their host logits
