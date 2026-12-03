@@ -590,9 +590,66 @@ serve contexts beyond about 16K tokens (the 1017's candidate source, layer 20, c
 prefill today, said once); host experts with the clamp (the seam's kind 4, and S1a's refusal of owned nodes beside host
 pauses); the Engram tables priced by the placement planner (today the family's rule, S3-4).
 
-**Open for S4:** the slot engine's prompt chunks (`TryForwardSlots`, the unified step) carry no call bounds yet, so they run
+**Open for S4 (done in S4, §7.3):** the slot engine's prompt chunks (`TryForwardSlots`, the unified step) carry no call bounds yet, so they run
 exact prefill (noted once); checkpoint files do not carry the Engram token history (in-memory copies do); the skipped
 spans of a slot restored from a checkpoint file are unknown (treated as none).
+
+### 7.3 S4 status: serving (slots, unified step, prefix cache, concurrency)
+
+**Runtime (shared; every other family's caches, capabilities, checkpoint format and programs unchanged):**
+
+| Piece | Where | What it does |
+|---|---|---|
+| Slot-engine calls of a row replay | `StandardDecoderModel.RowReplay.cs` (`BeginSlotReplayCalls`), `.Slots.cs` (`TryForwardSlots`) | each request's chunk of more than one row in a unified step is a call of the family's row replay (a step split into ring rounds or halves stays one call), as a model forward's tokens are: YOCO now runs in the engine's prompt chunks (S3 had run them exact, said once) |
+| `StatesRewindByPosition` | `.Recurrent.cs`, `.PrefixCache.cs` | a family whose per-sequence states are addressed by position publishes class P with `TruncationKind.ModelDecides` and no rewind cap (it was class R, no truncation); `CanMaterialize` checks the payload's own row-replay skipped spans (`CanTruncateSlot`; it had read the active cache's); `CanRewindPrimary` answers for the primary the same way |
+| Checkpoint files, format 8 | `.Checkpoints.cs`, `RecurrentState.HasHostCheckpointBytes` / `HostCheckpointBytes` / `RestoreHostCheckpointBytes` | where a slot holds a row replay's skipped spans or states with host values, the file carries both after the extra caches; a format-7 file of such a model is refused (S3's files lost the Engram history and the spans) |
+| `ExtraCache.RowAlignment` | `StandardDecoderModel.cs` | an extra cache's rows in whole multiples, so a family's padded views of them do not depend on the slot's capacity |
+| `RingCells(layer)` | `.SlidingRings.cs` | a family sizes a state that must reach as far back as the rings by them |
+| Pipelined prompts over local stages | `.PipelinedPrompt.cs` (`RunPipelinedChunks`) | each chunk's stage extra goes on to the next stage (V4.1's KV-source rows for the later stages' mirrors: the wavefronts had dropped them, so a layer split's ratio-2 layers attended stale compressed rows, 8e-2 on the fixture), and each chunk takes its row-replay plan within its call (the pipelined steps had run every row: S3's real-weight "YOCO default" runs were exact prefill for their prompts, said once in their logs); the pipelined prompt equals the stages stepped one after another bit for bit, exact and under YOCO |
+
+**Family (`DeepSeek4RuntimeModel`, and V4.1 through it):** the compressor state rings (V4's CSA and HCA, V4.1's ratio-2 sources)
+hold their window plus the raw ring's slack (768 - 128 cells), so a rewind reaches 641 positions on every layer, as the raw
+ring does (window-sized rings had kept a CSA layer's rewinds within 4: S2's open issue; S6's verify can now reject any draft
+block); a step reads only the window's rows before it from the ring (one `GetRows`), so the larger ring costs no graph work. The
+raw keys are read in 256-cell multiples by the step's end, the compressed rows in 16-row multiples (the caches'
+`RowAlignment`): a row's arithmetic no longer depends on its slot's capacity (a fresh 512-cell slot's linear cache and a presized
+768-cell ring attended 512 and 768 cells; a small slot's HCA cache 4 rows where a large one read 16: 1.2e-2 apart on the managed
+executor, 3.4e-3 on MLX). `StatesRewindByPosition`: the prefix cache truncates where the raw rings, the compressor rings, the
+Engram history and YOCO's skipped spans allow, at any target (no lcm alignment: position-addressed rings make any rewind exact).
+V4.1's Engram token history rides checkpoint files. V4.1's `EmissionVariant` says which index-source ratios select (one flag had
+let a step past 1,024 positions, where the ratio-2 sources start selecting, run on the graph of a same-shaped step before it:
+the managed executor's plan freed a node it then read; a replayed GGML graph would have attended the ratio-2 rows densely). Memory: the rings cost V4-0731 about 202 MB a slot (21 CSA x 6.6 MB + 20
+HCA x 3.1 MB, F32; 12 MB with window-sized rings), V4.1-1017 about 8 MB (3 ratio-2 sources).
+
+**Serving through the real surfaces before S10:** `eng/validation/DeepSeekRuntimeHost` runs `TensorSharp.Server.Host` / the
+CLI with the internal seam `DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily` set (both descriptors build the runtime
+families; a `--draft-model` is refused through it). No option, switch or environment variable reaches the seam; S10 deletes it
+and the tool.
+
+**Mac gates** (`DeepSeekRuntimeServingTests`, synthetic fixtures, both families; cpu + metal pins: managed, ggml_cpu,
+ggml_metal, MLX):
+
+| Gate | Result |
+|---|---|
+| content independence: a batched row beside other requests == beside copies of itself (8, 4, 2 a step; prompts past every sparse budget, 12 decode steps) | bit for bit on managed and ggml_cpu (both families); MLX: decode batched bit for bit on V4.1; V4's hash-routed layer and prompt steps past 16 rows take MLX's host-routed expert products (per-expert runs whose shapes follow the companions' routes): 6-7e-4 (V4), prompts batched 3.9-7.7e-3 (V4.1), within MLX's 2.7e-2 |
+| batched == alone (the first request with 2, 4, 8 a step vs alone) | Q8_0: bit-equal on managed and ggml_cpu; F32 managed 1.4e-6 (V4) / 1.6e-6 (V4.1), bound 1e-4 |
+| caches grown mid-sequence (primary from 256 cells, a slot reserved for 1 token) vs presized | bit for bit on managed, ggml_cpu, MLX (both families, 35 forwards past the rings' lap) |
+| concurrent requests through the engine vs sequential (C = 2, 4, 8; prompts 37-700 tokens in 256-row chunks) | managed C=4 4/4 identical (both); ggml_cpu V4 2/2, 4/4, 7/8 (one near-tie, gap 5e-3); V4.1 (YOCO) 2/2, 3/4, 4/8 (near-ties, gaps 1.7e-3-1.8e-2); MLX V4 4/4, V4.1 2/4 (near-ties 9.8e-4, 5.6e-3); near-tie bound 5.6e-2 relative |
+| rewinds as far as the rings (900 -> 401 and -> 400, a 16-row block rejected) == fresh prefill of the same calls | bit for bit on managed (v4, v41, both F32) and ggml_cpu; 645 back refused |
+| YOCO in the slot engine's chunks == YOCO in the model's calls (the long prompt in one call and in 37 / 300 / rest) | bit for bit (managed, ggml_cpu); the replay layers cut in the slot steps; a rewind into the skipped rows refused (the prefix cache's `CanMaterialize` too) |
+| checkpoints past the rings' lap (900 positions; clones, device copies, pooled slots, files) | continue bit for bit (managed, ggml_cpu, MLX; V4.1 exact and YOCO); a V4.1 file (format 8) restores the Engram history (the next rows equal the in-memory clone's) and the skipped spans (rewinds into them refused); format 7 refused |
+| multi-turn reuse through the engine (4 turns + identical resend) | plain: every turn reuses the previous turn whole; thinking (the answer re-rendered without reasoning, the closing tag in place of the prompt's last token): every turn reuses the previous prompt but its last token (legacy V4: 0); a 700-token reasoning reply (past the rings' reach) still reuses its prompt from the prompt-end checkpoint; identical resend all but one; every reply a cold run's up to a near-tie |
+| S2/S3 frozen goldens after the changes | same verdicts on cpu, ggml_cpu, ggml_metal, MLX (the K-extent change moved ggml_cpu V4 decode from 9.8e-3 to 9e-8 median, others within noise) |
+| over two stages (managed): content independence, YOCO in slot chunks, engine C=4 | bit for bit; 4/4 both families |
+| the pipelined prompt over two stages == the stages step by step (1,025 tokens, 256-row steps) | bit for bit, exact and YOCO (4 cut steps each) |
+| each ratio's selection boundary (1,537-token prompt in 512-row rounds; decode past a 1,025-token prompt) vs other chunkings | managed 3e-7 / 0, ggml_cpu 0 (F32 fixture); no failure |
+
+**Full suites** (Bench excluded) at 13aa34cb: cpu pin 14,832 passed / 0 failed / 1,314 skipped; metal pin 14,780 / 1 / 1,353 - the
+one failure this stage's own new bound (`SelectionBoundariesOfEachRatioRunTheirOwnGraphs` on ggml_metal, 7.0e-3 against a fixed
+5e-3, the lane's own F32 chunking spread), fixed in the test (6bb6961f; that class passes on both pins). `RuntimeFamilyDigestTests`
+unchanged.
+
+**VM real weights:** pending (VM2, 4x A40, ggml_cuda `--layer-split 4`, the server through `DeepSeekRuntimeHost`).
 
 ## 8. Decisions
 
@@ -631,6 +688,17 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S3-4 | Engram tables: gathered in the graph (quantized `GetRows`) when they total at most 1 GiB or a quarter of the device, else on the host (dequantized F32 rows, the table host-only and warmed) | D8 removed the override; until S8/S9 price the tables in the plan this is the family's rule (host on the 1017's 135 GB table, device on the fixtures); both paths are bit-identical (test) |
 | S3-5 | The 4-GPU quality run uses the runtime's **layer split** with the V4.1 stage state (carry + mirrors), not host experts | host experts with the clamp need the seam's kind 4 and lifting S1a's refusal of owned nodes beside host pauses; the layer split needed only family code plus two small runtime hooks |
 | S3-6 | The candidate filter's mask across a stage boundary is **refused** (NotSupportedException naming the layers) | it is inactive below 16,384 compressed rows on the released checkpoints (the quality run's 4,608 context never needs it); carrying 2,048 block ids a row is S8's |
+
+**Taken in S4** (stage agent, for the coordinator's review):
+
+| # | Decision | Why |
+|---|---|---|
+| S4-1 | The slot engine's row-replay call is each request's chunk of a unified step | the legacy's YOCO call was each forward, and the engine forwarded a prompt to it in the chunks it scheduled; a whole-prompt call would need the engine to hand the prompt's end to the model (a new engine contract) for the same quality where a prompt's last chunk is at least 140 rows |
+| S4-2 | Compressor rings of window + the raw ring's slack (641-position rewinds), not window + a verify block | the brief's reach (S6's rejections and a re-rendered turn's tail both covered); costs V4-0731 ~190 MB more a slot (V4.1 ~8 MB). If memory is tight at high concurrency, window + 32 rows (13 MB) still serves S6, and prompt-end checkpoints serve thinking turns |
+| S4-3 | Truncation granularity 1 for both families (the design said lcm of the ratios) | the runtime's compressor rings are addressed by position: a rewind to any target is exact (tested at odd targets); the lcm was the legacy's limitation |
+| S4-4 | Raw keys attended in 256-cell multiples by position; compressed rows in 16-row multiples | a request's arithmetic must not depend on its slot's capacity (pooled or fresh slots of other sizes moved Q8 logits by 1e-2); the S2/S3 gates keep their verdicts |
+| S4-5 | DeepSeek's prefix cache: class P, `ModelDecides`, prompt-end checkpoints at the whole prompt | thinking turns rewind past the answer: from the end state where the rings reach, else from the prompt-end checkpoint (a slot copy, its rows not shared: ring caches cannot share rows) |
+| S4-6 | The MLX content-independence gate bounds host-routed expert products (V4's hash layer, prompt steps past 16 rows) by MLX's 2.7e-2 | a per-expert run's shape follows the companions' routes (rounding, not a leak); device-read routes (V4.1 decode) stay bit for bit. S5 may give given routes MLX's device path |
 
 ## 9. Options and settings
 
