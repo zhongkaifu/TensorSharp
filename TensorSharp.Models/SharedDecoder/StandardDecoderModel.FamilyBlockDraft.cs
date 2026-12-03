@@ -6,8 +6,9 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
-
+using System.Linq;
 using TensorSharp.Graph;
+using TensorSharp.Runtime;
 
 namespace TensorSharp.Models
 {
@@ -78,6 +79,40 @@ namespace TensorSharp.Models
 
         /// <summary>True when the attached drafter is a family-block drafter.</summary>
         private bool HasFamilyDrafter => DFlashSettings is { FamilyBlocks: true };
+
+        /// <summary>The first trunk layer a family-block drafter named for this load reads its features at (the head's stage
+        /// must hold it: no whole-layer stage starts after it), until the drafter attaches; -1 without one.</summary>
+        private int _pendingDraftFirstLayer = -1;
+
+        /// <summary>
+        /// Before the placement (a drafter attaches after it, on the head's stage): what a drafter named for this load needs
+        /// there - its bytes (<see cref="_pendingDraftBytes"/>, which the whole-layer balance and the expert plans count on that
+        /// stage) and, for a family-block drafter, the first layer it reads (<see cref="_pendingDraftFirstLayer"/>). A drafter
+        /// that does not parse here is left to the attach, which refuses it naming why.
+        /// </summary>
+        private protected void PlanPendingDraftModel(string draftModelPath)
+        {
+            ClearPendingDraftModel();
+            if (string.IsNullOrWhiteSpace(draftModelPath)) return;
+            _pendingDraftBytes = ExpertPlacementPlanner.PendingDFlashDraftBytes(draftModelPath);
+            if (FamilyDrafterShape is not { } shape) return;
+            try
+            {
+                using var draft = new GgufFile(draftModelPath);
+                int[] targets = DFlashConfig.FromFamilyDrafter(draft, _gguf, shape).TargetLayerIds;
+                if (targets.Length > 0) _pendingDraftFirstLayer = Math.Min(targets.Min(), Config.NumLayers - 1);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                _pendingDraftFirstLayer = -1;
+            }
+        }
+
+        private protected void ClearPendingDraftModel()
+        {
+            _pendingDraftBytes = 0;
+            _pendingDraftFirstLayer = -1;
+        }
 
         /// <summary>The layer index of draft stage <paramref name="stage"/>: the stages follow the stack.</summary>
         private int DraftStageLayer(int stage) => Config.NumLayers + stage;

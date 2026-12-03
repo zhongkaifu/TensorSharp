@@ -43,7 +43,14 @@ namespace TensorSharp.Models
         /// <summary>A weight the host reads and the accelerator never binds (Flash Next's PLE table).</summary>
         protected virtual bool IsHostOnlyWeight(string name) => false;
 
-        protected override bool CountsInLayerBalance(string tensorName) => !IsHostOnlyWeight(tensorName);
+        /// <remarks>Routed experts the explicit placement keeps in host memory (<c>--n-cpu-moe N</c>, <c>--cpu-moe</c>) do not
+        /// weigh either: their layers' devices hold no copy (V4.1's first two layers at the legacy's DSpark placement, 5.9 GiB,
+        /// had pushed layers onto the last A40).</remarks>
+        protected override bool CountsInLayerBalance(string tensorName)
+            => !IsHostOnlyWeight(tensorName) && !MoeOffload.IsOffloadedExpertWeightName(tensorName);
+
+        /// <summary>The drafter named for this load lands on the head's stage (<see cref="_pendingDraftBytes"/>).</summary>
+        protected override long LastStageExtraBalanceBytes => _pendingDraftBytes;
 
         /// <summary>With host-served experts (offloaded or tiered layers) a 2048-token kernel warm-up routes to nearly every
         /// expert of every layer and streams them all (Qwen4ExpModel's rule): Flash Next's runtime warmed 2048 tokens in 638 s

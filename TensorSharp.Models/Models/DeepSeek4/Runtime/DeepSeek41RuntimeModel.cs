@@ -131,8 +131,11 @@ namespace TensorSharp.Models
                 $"Engram layers {string.Join(",", _engram.Layers.Select(l => l.Id))} ({_engram.MaxNgramSize}-grams, {_engram.HashColumns} columns of " +
                 $"{_engram.HeadDim}; tables on the {(_engramOnHost ? "host" : "device")})"));
 
+            // A drafter named for this load attaches after the placement, on the head's stage: the plan reserves it there.
+            PlanPendingDraftModel(draftModelPath);
             InitializeDecoder(_headDim, _headDim, DecoderFingerprint());
             AttachDraftModel(draftModelPath);
+            ClearPendingDraftModel();
         }
 
         private protected override string DecoderFingerprint() => base.DecoderFingerprint() + string.Create(CultureInfo.InvariantCulture,

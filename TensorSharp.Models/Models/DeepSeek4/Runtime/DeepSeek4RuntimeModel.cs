@@ -90,8 +90,11 @@ namespace TensorSharp.Models
                 $"{_indexerHeads} heads of {_indexerDim}, top-k {_indexerTopK}; rotary {_ropeDims} dims (raw base {Config.RopeBase}, " +
                 $"compressed base {_compressBase}{(_yarnFactor > 0 ? $", YaRN x{_yarnFactor}" : "")}); hash-routed layers {_hashLayers}"));
 
+            // A drafter named for this load attaches after the placement, on the head's stage: the plan reserves it there.
+            PlanPendingDraftModel(draftModelPath);
             InitializeDecoder(_headDim, _headDim, DecoderFingerprint());
             AttachDraftModel(draftModelPath);
+            ClearPendingDraftModel();
         }
 
         /// <summary>

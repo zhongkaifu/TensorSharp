@@ -228,9 +228,12 @@ namespace TensorSharp.Models
                     devices.Add(_mesh.Allocator(stage, rank));
         }
 
-        /// <summary>A KV-shared layer attends its source's operands of the same step: no stage starts between them.</summary>
+        /// <summary>A KV-shared layer attends its source's operands of the same step: no stage starts between them. A drafter
+        /// named for this load runs on the head's stage and reads its features there: no stage starts after its first target
+        /// layer (the balance counts the drafter's bytes on that stage, which had pushed a target off it).</summary>
         protected override bool LayerCutAllowed(int layer)
         {
+            if (_pendingDraftFirstLayer >= 0 && layer > _pendingDraftFirstLayer) return false;
             for (int l = layer; l < Config.NumLayers; l++)
                 if (SharesKv(l) && KvSourceOf(l) < layer) return false;
             return true;

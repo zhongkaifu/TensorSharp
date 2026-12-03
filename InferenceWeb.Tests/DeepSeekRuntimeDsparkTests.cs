@@ -487,12 +487,23 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         output.WriteLine($"{label}: speculative greedy equals plain greedy (alone and through the engine)");
     }
 
+    /// <summary>The split keeps a drafter's first target layer on the head's stage (V4.1's drafter reads layer 1: over two stages
+    /// the head's stage starts there, and DSpark is plain greedy); a split that cannot is refused before any device memory.</summary>
     [Fact]
-    public void ADrafterReadingAnEarlierStageIsRefused()
+    public void TheSplitKeepsTheDraftersTargetsOnTheHeadsStage()
     {
-        var e = Assert.ThrowsAny<NotSupportedException>(() => Create("v41", DeepSeekGoldens.V41Drafter, BackendType.Cpu, _dir, layerSplit: 2).Dispose());
+        StandardDecoderModel Make()
+        {
+            StandardDecoderModel model = Create("v41", DeepSeekGoldens.V41Drafter, BackendType.Cpu, _dir, layerSplit: 2);
+            Assert.True(model.HasDFlash && model.DFlashSettings.FamilyBlocks);
+            return model;
+        }
+        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(Make, "v41+deepseek41-dspark over 2 stages", maxNew: 24,
+            tieTolerance: LosslessTie(BackendType.Cpu), reference: () => Create("v41", null, BackendType.Cpu, _dir, layerSplit: 2), prompt: Prompts[0]);
+        // Three stages cannot all start at or before layer 1.
+        var e = Assert.ThrowsAny<Exception>(() => Create("v41", DeepSeekGoldens.V41Drafter, BackendType.Cpu, _dir, layerSplit: 3).Dispose());
         output.WriteLine(e.Message);
-        Assert.Contains("target layer 1", e.Message, StringComparison.Ordinal);
+        Assert.Contains("cannot be placed", e.Message, StringComparison.Ordinal);
     }
 
     // ---------------------------------------------------------------- over host experts (the legacy's V4.1 DSpark placement)
