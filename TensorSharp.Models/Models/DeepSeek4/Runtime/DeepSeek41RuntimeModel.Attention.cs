@@ -90,10 +90,15 @@ namespace TensorSharp.Models
         private readonly Dictionary<(int Layer, int Sequence), int> _selections = new();
         private readonly Dictionary<int, int> _candidates = new();
 
+        /// <summary>The candidate source's pooled block scores [blocks, count] by sequence, for the later stages of a layer split
+        /// whose index layers it masks (handed on with the stage extra, DeepSeek41RuntimeModel.Stages.cs).</summary>
+        private readonly Dictionary<int, (int Pooled, int Blocks)> _pooled = new();
+
         private protected override void OnNewStep(GraphStep step)
         {
             _selections.Clear();
             _candidates.Clear();
+            _pooled.Clear();
             _writes.Clear();
             _receivedRows = null;
             _carriedQueries = _carriedWeights = _lastLayer = -1;
@@ -106,6 +111,7 @@ namespace TensorSharp.Models
             NodesOf(step, -1);
             _selections.Clear();
             _candidates.Clear();
+            _pooled.Clear();
         }
 
         // ---------------------------------------------------------------- compressors
@@ -290,12 +296,15 @@ namespace TensorSharp.Models
             int cache = step.State(indexerCache, kvType, _indexerDim, indexerCache.Sizes[1], 1);
             int keys = step.Op(GraphOp.Cast, stackalloc[] { step.View3(cache, _indexerDim, 1, padded, rowBytes, rowBytes, 0) },
                 stackalloc long[] { GraphFormat.F32 });                                                    // [d, 1, padded]
-            // An index layer after the candidate source scores only the candidate blocks' rows (others -inf).
-            int indexerMask = ix > _candidateSource && _candidates.TryGetValue(s, out int candidate) ? candidate : visibleMask;
-            if (_candidateSource >= 0 && ix > _candidateSource && indexerMask == visibleMask && visible > (long)_candidateTopK * _candidateBlock)
-                throw new NotSupportedException($"{Family} layer {layer}: the candidate filter of layer {_candidateSource} (another stage of the " +
-                    $"layer split) masks this selection past {(long)_candidateTopK * _candidateBlock} compressed rows, and its mask does not cross " +
-                    "stages yet: run this context on fewer stages.");
+            // An index layer after the candidate source scores only the candidate blocks' rows (others -inf): the source's mask, or on
+            // a later stage of a layer split the mask of the pooled block scores the source's stage handed on (the same mask).
+            int indexerMask = visibleMask;
+            if (_candidateSource >= 0 && ix > _candidateSource && visible > (long)_candidateTopK * _candidateBlock)
+            {
+                if (!_candidates.TryGetValue(s, out int candidate))
+                    _candidates[s] = candidate = CarriedCandidateMask(step, layer, s, visibleMask, padded);
+                indexerMask = candidate;
+            }
             int score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, indexerMask });   // [padded, count]
             if (layer == _candidateSource && visible > (long)_candidateTopK * _candidateBlock)
                 _candidates[s] = CandidateMask(step, s, score, visibleMask, padded);
@@ -322,6 +331,15 @@ namespace TensorSharp.Models
                 return at;
             });
             int pooled = step.Op(GraphOp.PoolMax1d, stackalloc[] { score, pins }, stackalloc long[] { block });   // [blocks, count]
+            if (Staged && CandidateReadAfter(StageOf(_candidateSource))) _pooled[s] = (pooled, blocks);
+            return CandidateFromPooled(step, pooled, visibleMask, blocks);
+        }
+
+        /// <summary>The candidate mask [padded, count] of pooled block scores <paramref name="pooled"/> [blocks, count]: the best
+        /// <c>candidate_top_k</c> blocks' visible rows.</summary>
+        private int CandidateFromPooled(GraphStep step, int pooled, int visibleMask, int blocks)
+        {
+            int block = _candidateBlock;
             int picks = step.Op(GraphOp.TopK, stackalloc[] { pooled }, stackalloc long[] { Math.Min(_candidateTopK, blocks) });
             var cells = new int[(long)block * blocks];
             for (int i = 0; i < cells.Length; i++) cells[i] = i;

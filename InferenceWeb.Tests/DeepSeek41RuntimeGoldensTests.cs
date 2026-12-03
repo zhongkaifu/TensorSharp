@@ -189,13 +189,17 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
     /// <summary>
     /// Whole-layer stages (--layer-split) on the managed CPU answer as one device, bit for bit: the delayed gates and a
     /// boundary-crossing index group's queries ride the stage carry, the KV sources' new rows reach the later stages' mirrors of
-    /// their caches, and a YOCO replay cuts the rows inside the replay layer's stage and the later stages run the kept rows. Five
-    /// stages put every layer on its own (each boundary crossed); two let the planner choose (layers 0-1 | 2-4: the ratio-2
-    /// group's selection and its source's rows cross, the long prompt selects).
+    /// their caches, the candidate source's pooled block scores reach the later stages' index layers, and a YOCO replay cuts
+    /// the rows inside the replay layer's stage and the later stages run the kept rows. Five stages put every layer on its own
+    /// (each boundary crossed; the sparse case's candidate filter masks index layers on later stages); two let the planner
+    /// choose (layers 0-1 | 2-4: the ratio-2 group's selection and its source's rows cross, the long prompt selects).
     /// </summary>
     [Theory]
     [InlineData("v41-f32/sparse", 2, false)]
     [InlineData("v41/sparse", 2, true)]
+    [InlineData("v41-f32/sparse", 5, false)]
+    [InlineData("v41/sparse", 5, false)]
+    [InlineData("v41/sparse", 5, true)]
     [InlineData("v41/steps-uneven", 2, true)]
     [InlineData("v41-f32/decode", 5, false)]
     [InlineData("v41/decode", 5, true)]
@@ -213,17 +217,6 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
             Assert.True(MuseGlimmerGoldens.Sha(one.Outputs[i]) == MuseGlimmerGoldens.Sha(staged.Outputs[i]),
                 $"{caseName} on {stages} stages (YOCO {yoco}) output {i}: {MuseGlimmerGoldens.Distance(one.Outputs[i], staged.Outputs[i]).RelL2:E3} from one device");
         output.WriteLine($"{caseName}{(yoco ? "@yoco" : "")}: {stages} stages, {one.Outputs.Count} outputs bit-equal to one device");
-    }
-
-    /// <summary>The candidate filter's mask does not cross a stage boundary yet: a step whose later index layer, on another stage
-    /// than the candidate source, needs it is refused (never run without the filter).</summary>
-    [Fact]
-    public void TheCandidateFilterAcrossStagesIsRefused()
-    {
-        var spec = DeepSeek4RuntimeGoldensTests.Spec("v41/sparse");
-        var e = Assert.ThrowsAny<NotSupportedException>(() => RunRuntime(spec.Fixture, BackendType.Cpu, _dir, spec.Script, yoco: false, layerSplit: 5));
-        Assert.Contains("candidate filter", e.Message);
-        output.WriteLine(e.Message);
     }
 
     // ---------------------------------------------------------------- rewinds, YOCO, Engram placement

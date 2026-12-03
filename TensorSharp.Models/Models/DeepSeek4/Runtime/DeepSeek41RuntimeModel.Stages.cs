@@ -22,10 +22,11 @@ namespace TensorSharp.Models
     /// <item>the <b>compressed and indexer rows</b> a KV source wrote this step, for the later stages whose layers read its caches:
     /// each such stage keeps a mirror of the source's two caches (extra caches of its first reading layer) and writes the rows the
     /// previous stage hands it (<see cref="StandardDecoderModel.EmitStageExtra"/>; every row the source wrote, a row replay's
-    /// skipped positions' too).</item>
+    /// skipped positions' too);</item>
+    /// <item>the candidate source's <b>pooled block scores</b> [blocks, count] (active past <c>candidate_top_k</c> blocks of
+    /// compressed rows, 16,384 on the released checkpoints), for the later stages' index layers it masks: in the same extra, as
+    /// records of the mirror rows' width; a later stage keeps the same best blocks of them, so its mask is the source's.</item>
     /// </list>
-    /// The candidate filter's mask does not cross a boundary yet (it is active past <c>candidate_top_k</c> blocks of compressed
-    /// rows, 16,384 on the released checkpoints): a step that needs it there is refused, never run without it.
     /// </summary>
     internal sealed partial class DeepSeek41RuntimeModel
     {
@@ -51,11 +52,23 @@ namespace TensorSharp.Models
             return source < 0 || !Staged || StageOf(source) == StageOf(layer) ? source : MirrorOwner(source, StageOf(layer));
         }
 
-        /// <summary>Whether KV source <paramref name="source"/> has a reader on a stage after <paramref name="stage"/>.</summary>
+        /// <summary>Whether KV source <paramref name="source"/> has a reader on a stage after <paramref name="stage"/> (the candidate
+        /// records' <see cref="CandidateRecord"/>: whether an index layer the candidate filter masks is there).</summary>
         private bool ReadAfter(int source, int stage)
         {
+            if (source == CandidateRecord) return CandidateReadAfter(stage);
             for (int l = source + 1; l < Config.NumLayers; l++)
                 if (_kvSource[l] == source && StageOf(l) > stage) return true;
+            return false;
+        }
+
+        /// <summary>Whether a layer on a stage after <paramref name="stage"/> selects through an index source after the candidate
+        /// source (its keys masked to the candidate blocks).</summary>
+        private bool CandidateReadAfter(int stage)
+        {
+            if (_candidateSource < 0) return false;
+            for (int l = _candidateSource + 1; l < Config.NumLayers; l++)
+                if (_indexSource[l] > _candidateSource && StageOf(l) > stage) return true;
             return false;
         }
 
@@ -175,8 +188,60 @@ namespace TensorSharp.Models
             return (rows, compressed, indexer);
         }
 
-        /// <summary>Per block: the source, the sequence and the cache row, then its compressed key and its indexer key.</summary>
+        /// <summary>Per block: the source, the sequence and the cache row, then its compressed key and its indexer key. A candidate
+        /// record: <see cref="CandidateRecord"/>, the sequence and the record's index, then the next values of the sequence's pooled
+        /// block scores.</summary>
         private int MirrorRowWidth => 3 + _headDim + _indexerDim;
+
+        /// <summary>The source field of a record of the candidate source's pooled block scores (no layer is negative).</summary>
+        private const int CandidateRecord = -1;
+
+        /// <summary>The records [<see cref="MirrorRowWidth"/>, n] of sequence <paramref name="s"/>'s pooled block scores
+        /// <paramref name="pooled"/> [blocks, count] (zeros after the last value).</summary>
+        private int CandidateRecords(GraphStep step, int s, int pooled, long values, out long records)
+        {
+            int payload = MirrorRowWidth - 3;
+            records = (values + payload - 1) / payload;
+            int flat = step.Reshape(pooled, values);
+            long pad = records * payload - values;
+            if (pad > 0) flat = step.Op(GraphOp.Concat, stackalloc[] { flat, step.ConstantInputF32(new float[pad], pad) }, stackalloc long[] { 0 });
+            var head = new float[3 * records];
+            for (long r = 0; r < records; r++) (head[3 * r], head[3 * r + 1], head[3 * r + 2]) = (CandidateRecord, s, r);
+            return step.Op(GraphOp.Concat, stackalloc[] { step.ConstantInputF32(head, 3, records), step.Reshape(flat, payload, records) },
+                stackalloc long[] { 0 });
+        }
+
+        /// <summary>The first <paramref name="n"/> pooled block scores of sequence <paramref name="s"/> in <paramref name="values"/>
+        /// (its candidate records in order), or null where it holds none (or too few).</summary>
+        private float[] CandidatePayload(float[] values, int s, long n)
+        {
+            if (values == null) return null;
+            int width = MirrorRowWidth, payload = width - 3;
+            var result = new float[n];
+            long got = 0;
+            for (long at = 0; at + width <= values.Length && got < n; at += width)
+            {
+                if ((int)values[at] != CandidateRecord || (int)values[at + 1] != s) continue;
+                long r = (long)values[at + 2], take = Math.Min(payload, n - r * payload);
+                if (r * payload != got || take <= 0) return null;
+                Array.Copy(values, at + 3, result, got, take);
+                got += take;
+            }
+            return got == n ? result : null;
+        }
+
+        /// <summary>The candidate mask of sequence <paramref name="s"/> on a stage after the candidate source's (index layer
+        /// <paramref name="layer"/>): of the pooled block scores the source's stage handed on.</summary>
+        private int CarriedCandidateMask(GraphStep step, int layer, int s, int visibleMask, int padded)
+        {
+            int count = step.Counts[s], blocks = (padded + _candidateBlock - 1) / _candidateBlock;
+            long n = (long)blocks * count;
+            if (!Staged || StageOf(_candidateSource) == StageOf(layer) || CandidatePayload(_receivedRows, s, n) is not { } scores)
+                throw new InvalidOperationException($"{Family} layer {layer}: no candidate filter of layer {_candidateSource} for this selection " +
+                    $"({blocks} blocks x {count} rows, sequence {s}).");
+            int pooled = FollowF32(step, TracedThenRun(scores, () => CandidatePayload(StageExtraOfRun, s, n) ?? Array.Empty<float>()), blocks, count);
+            return CandidateFromPooled(step, pooled, visibleMask, blocks);
+        }
 
         protected override int EmitStageExtra(GraphStep step, out long floats)
         {
@@ -190,6 +255,13 @@ namespace TensorSharp.Models
             {
                 parts.Add(FollowF32(step, TracedThenRun(passed, () => PassedOn(StageExtraOfRun, stage)), width, passed.Length / width));
                 blocks += passed.Length / width;
+            }
+            // The candidate source's pooled scores, for the later stages' index layers it masks.
+            foreach (var (sequence, (pooled, poolBlocks)) in _pooled)
+            {
+                if (!CandidateReadAfter(stage)) break;
+                parts.Add(CandidateRecords(step, sequence, pooled, (long)poolBlocks * step.Counts[sequence], out long records));
+                blocks += records;
             }
             foreach (var (source, sequence, written, rowsNow, compressed, indexer) in _writes)
             {
@@ -226,7 +298,7 @@ namespace TensorSharp.Models
             for (long at = 0; at + width <= values.Length; at += width)
             {
                 var key = ((int)values[at], (int)values[at + 1]);
-                if (MirrorOwner(key.Item1, stage) >= 0 && !groups.Contains(key)) groups.Add(key);
+                if (key.Item1 >= 0 && MirrorOwner(key.Item1, stage) >= 0 && !groups.Contains(key)) groups.Add(key);
             }
             foreach (var (source, sequence) in groups)
             {

@@ -76,6 +76,7 @@ public sealed class DeepSeekRuntimeDecodeAdvanceTests(ITestOutputHelper output) 
     [InlineData("v4", "managed", 2, null)]
     [InlineData("v41", "managed", 2, null)]
     [InlineData("v41", "managed", 3, true)]
+    [InlineData("v41", "managed", 5, null)]
     public void AdvancedDecodeStepsAreTheTracedSteps(string fixture, string executor, int stages, bool? engramOnHost)
     {
         using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
