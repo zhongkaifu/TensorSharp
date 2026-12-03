@@ -601,11 +601,13 @@ spans of a slot restored from a checkpoint file are unknown (treated as none).
 token map folded onto 256 ids, since the hash multipliers must not overflow 64 bits) and `Dsv41VisionFixture`'s small tower
 (2 blocks of 64, 4 heads, SwiGLU 96, 4 x 4 patches, 2 x 2 merge into rows of 256) in three companions: TensorSharp's
 `deepseek41_vision` in F32 and in BF16, and llama.cpp's `clip`/`deepseek41v` mmproj (BF16 matrices, F32 patch kernel and
-vectors). Nine `v41v/*` cases frozen exact and `@yoco` on `ggml_cpu` and `ggml_metal` (byte for byte in a second process):
-the three towers' span rows, and image answers (a span inside a prompt + decode through each companion, greedy, spans after a
-200-token call and in later calls, a rewind before a span). The legacy runs vision on its GGML lanes only; **legacy defect
-(D13):** `LoadVisionEncoder` names the Metal backend "Metal", which no ggml registry matches ("MTL"), so it fails on
-`ggml_metal`; the freeze attaches the legacy encoder under the registry's name there.
+vectors). Nine `v41v/*` cases frozen exact and `@yoco` on `ggml_cpu`, `ggml_metal` (M5 Pro) and `ggml_cuda` (A40), byte for
+byte in a second process: the three towers' span rows, and image answers (a span inside a prompt + decode through each
+companion, greedy, spans after a 200-token call and in later calls, a rewind before a span). The legacy runs vision on those
+three lanes only; **legacy defects (D13):** `LoadVisionEncoder` names the Metal backend "Metal", which no ggml registry
+matches ("MTL"), so it fails on `ggml_metal` (the freeze attaches the legacy encoder under the registry's name there); on
+`ggml_vulkan` the encoder asks for F32 operands (`ggml_prec_set_src`), which ggml-vulkan's `supports_op` refuses ("backend
+does not support MUL_MAT"), so the legacy has no Vulkan vision at all: the runtime's `ggml_vulkan` vision lane is a new lane.
 
 **Runtime (shared, every other family's programs unchanged):**
 
@@ -695,7 +697,7 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S7-1 | BF16 activation rounding is `Cast` to BF16 and back (not a new `QuantRound` mode) | GGML lowers it to the legacy's own `ggml_cast` pair (no owned node, no graph split); the tensor executors hold BF16 values in F32 storage |
 | S7-2 | `MulMat` gains the operand-precision slot (`SrcPrecision`) | the legacy encoder asked ggml for F32 operands; ggml-metal otherwise runs F32 x F32 products on its tensor-API kernels, 8.8x the legacy lanes' own BF16-tower spread |
 | S7-3 | Where F32 products take TF32 operands (MLX on M5; ggml-cuda on Ampere+) a BF16 tower's attention probabilities may enter the values' product as BF16 hi + lo (`SplitsProbabilities`) | MLX truncates operands: without the split its real-weight rows sit 4-10x further from the legacy's (1.7e-1 vs 1.8e-2 summed 1 - cos); the split costs 1.7-3x on GGML backends (Metal measured), so ggml-cuda takes it only if its gate needs it (VM measurement) |
-| S7-4 | The vision lanes the legacy never had (managed, MLX, direct CUDA) are held to the legacy `ggml_cpu` lane's frozen cases | the S2 allowance-4 rule (a new lane against a frozen one, at the recorded cross-backend median) |
+| S7-4 | The vision lanes the legacy never had (managed, MLX, direct CUDA, and `ggml_vulkan`, where the legacy encoder refuses the backend) are held to the legacy `ggml_cpu` lane's frozen cases | the S2 allowance-4 rule (a new lane against a frozen one, at the recorded cross-backend median) |
 | S7-5 | A forward call that carries media runs YOCO exact (the shared row replay replays nothing in it) | the legacy's rule, now enforced for any family with a row replay |
 | S7-6 | The real-weight tower gate is the spread rule (summed 1 - cos <= 1.25x the legacy's own widest cross-lane spread on the same images), with equality expected where the runtime runs the legacy's kernels | `ggml_metal` reaches equality on all six images; the CPU lane (TensorSharp's ARM64 BF16 product), MLX (TF32 operands) and the new lanes cannot be equal by construction, and the legacy's own lanes sit 1.6e-2..2.6e-1 apart |
 
