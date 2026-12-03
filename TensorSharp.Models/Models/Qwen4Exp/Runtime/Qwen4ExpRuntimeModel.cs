@@ -40,6 +40,9 @@ namespace TensorSharp.Models
         private const string PleTable = "per_layer_token_embd.weight";
         private const float PleScoreFloor = 1e-6f;
 
+        /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
+        protected override bool SupportsTextLora => false;
+
         private PleSpec _ple;
         private readonly Dictionary<int, Tensor> _pleTaps = new();
         private readonly Dictionary<int, float[]> _pleTapRows = new();   // read at load, before residency (PrepareLoadedWeights)

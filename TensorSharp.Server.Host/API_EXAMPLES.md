@@ -115,7 +115,7 @@ imports, collection rename, filters and safe previews.
 | Agentic code execution | `--code-exec` adds the in-process `shell`, `read_file`, `write_file`, and `apply_patch` tools on tool-capable model families. Web UI keeps one workspace per chat session; each OpenAI/Ollama HTTP request gets a private workspace across its internal rounds and the server deletes it after the response. Network and package installation are separate, off-by-default permissions. |
 | Sub-agents | On by default on `/v1/chat/completions`, `/v1/responses`, `/api/chat/ollama` and Web UI `/api/chat` for families that render tool declarations and have a tool parser (not Mistral 3, Hunyuan Dense or DiffusionGemma). The model may call `spawn_agent`, `wait_agent`, `send_input`, `close_agent` and `list_agents`; the server runs the children in process on the same loaded model; `explorer` and `reviewer` children are read-only, and a `worker` gets the parent's mutable tools only when the server starts with `--agents-allow-worker-tools`. `--no-multi-agent` disables delegation for the server and `"multi_agent": false` for one request. See [Sub-agents](#sub-agents-multi_agent). |
 | Agent clients with their own tools | A request that declares `tools`, or whose messages already hold tool calls and tool results, belongs to a client that runs its own tool loop (pi, Codex, opencode). It gets none of the server's tools (skills catalog, skill tools, code-execution tools, sub-agent tools) unless it asks: `"skills": [...]` or `"skills_discovery": true` for skills (and, with `--code-exec`, the code tools), `"multi_agent": true` for delegation. Knowledge collections the request names still apply. The Web UI is unchanged. See [Agent clients that run their own tools](#agent-clients-that-run-their-own-tools-pi-codex-opencode). |
-| Text-LoRA adapters | Loaded from `--loras-dir` only (every top-level adapter at startup, more through `POST /v1/loras`; 403 without the directory), at most 32 at once, and chosen per request with `"lora"` on `/v1/chat/completions` and `/v1/responses` (`nemotron_h`, `mistral3`, `hunyuan-dense` on one device; anything else is a 400). See [Text-model LoRA adapters](#text-model-lora-adapters-lora-v1loras). |
+| Text-LoRA adapters | Loaded from `--loras-dir` only (every top-level adapter at startup, more through `POST /v1/loras`; 403 without the directory), at most 32 at once, and chosen per request with `"lora"` on `/v1/chat/completions` and `/v1/responses` (`nemotron_h`, `mistral3`, `hunyuan-dense`, `qwen35` / `qwen35moe` on one device; anything else is a 400). See [Text-model LoRA adapters](#text-model-lora-adapters-lora-v1loras). |
 | Structured outputs | OpenAI `response_format` supports `text`, `json_object`, and `json_schema`, which `/v1/chat/completions` enforces with a JSON grammar during decoding; `response_format` (`json_object` / `json_schema`) cannot be combined with `tools`, and combines with `think` only on families that declare where reasoning ends (GPT-OSS, DeepSeek V4.1, Qwen 3.8 Flash Next, GLM-5.3-Flash, Gemma 4, Nemotron-H, Muse-Glimmer, Muse Spark) |
 
 > **Network safety:** the server listens on `0.0.0.0:5000` and has no API-key
@@ -1382,11 +1382,15 @@ input, `TS_JEV_MAX_CANVAS` chunking and validation.
 A loaded text-LoRA adapter is chosen per request with `"lora": "<name>"` on
 `/v1/chat/completions` or `/v1/responses`. It applies to that request only;
 omitted, `null` or `"none"` is the base model. Only the `nemotron_h`,
-`mistral3` and `hunyuan-dense` families on a single device apply adapters, with
+`mistral3`, `hunyuan-dense` and `qwen35` / `qwen35moe` (Qwen 3.5, 3.6 and 3.8)
+families on a single device apply adapters, with
 the `cpu`, `ggml_cpu`, `ggml_cuda` or `cuda` backend (Nemotron on every
 projection outside the routed experts: Mamba2 `ssm_in`/`ssm_out`, attention
 q/k/v/output, dense `ffn_up`/`ffn_down`, the shared experts, the latent
-`ffn_latent_down`/`ffn_latent_up`, the router and the LM head). Any other model,
+`ffn_latent_down`/`ffn_latent_up`, the router and the LM head; Qwen on the
+full-attention layers' q/k/v/output, the dense `ffn_gate`/`ffn_up`/`ffn_down`
+and an untied LM head, not on the Gated DeltaNet layers' projections or the
+experts). Any other model,
 backend or multi-GPU mode, an unknown name, or an adapter with a module the
 loaded model cannot apply (such as a routed expert, `*_exps`) gets a 400 before
 any streamed output; an adapter is never applied in part.

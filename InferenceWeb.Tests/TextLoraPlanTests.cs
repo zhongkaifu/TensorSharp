@@ -45,23 +45,30 @@ public sealed class TextLoraPlanTests : IDisposable
     // ------------------------------------------------------------------ model-level refusal
 
     [Fact]
-    public void OnlyNemotronMistral3AndHunyuanDense_OptIn_EveryOtherFamilyRefuses()
+    public void OnlyNemotronMistral3HunyuanDenseAndQwen35_OptIn_EveryOtherFamilyRefuses()
     {
         var models = typeof(ModelBase).Assembly.GetTypes()
             .Where(t => !t.IsAbstract && t.IsSubclassOf(typeof(ModelBase)))
             .ToList();
-        static bool Overrides(Type t, string property)
-            => t.GetProperty(property, BindingFlags.Instance | BindingFlags.NonPublic)?.GetMethod?.DeclaringType != typeof(ModelBase);
+        // An override of SupportsTextLora is a constant (a subclass of an opted-in family may override it back to false),
+        // so it is read from an object no constructor ran on.
+        static bool OptsIn(Type t)
+        {
+            MethodInfo? getter = t.GetProperty("SupportsTextLora", BindingFlags.Instance | BindingFlags.NonPublic)?.GetMethod;
+            return getter != null && getter.DeclaringType != typeof(ModelBase)
+                && (bool)getter.Invoke(System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(t), null)!;
+        }
         static bool OverridesMethod(Type t, string method)
             => t.GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic)?.DeclaringType != typeof(ModelBase);
 
-        var optedIn = models.Where(t => Overrides(t, "SupportsTextLora")).Select(t => t.Name).OrderBy(n => n).ToArray();
+        var optedIn = models.Where(OptsIn).Select(t => t.Name).OrderBy(n => n).ToArray();
 
-        Assert.Equal(new[] { "HunyuanDenseModel", "Mistral3Model", "NemotronRuntimeModel" }, optedIn);
+        Assert.Equal(new[] { "HunyuanDenseModel", "Mistral3Model", "NemotronRuntimeModel", "Qwen35RuntimeModel" }, optedIn);
         // Each opted-in family names the weights it applies a delta to; none relies on a default.
-        Assert.All(models.Where(t => Overrides(t, "SupportsTextLora")), t => Assert.True(OverridesMethod(t, "TextLoraWeightRefusal"), t.Name));
-        // The families the review tested, by name: they never call the hook on every path.
-        foreach (string name in new[] { "DeepSeek41Model", "DeepSeek4Model", "Qwen35RuntimeModel", "Gemma4RuntimeModel", "Qwen4ExpRuntimeModel", "GptOssRuntimeModel" })
+        Assert.All(models.Where(OptsIn), t => Assert.True(OverridesMethod(t, "TextLoraWeightRefusal"), t.Name));
+        // The families the review tested, by name: they never call the hook on every path. Qwen4Exp derives from Qwen 3.5's
+        // model and refuses again: its hyper-connection, PLE and QSA layers are not validated with an adapter.
+        foreach (string name in new[] { "DeepSeek41Model", "DeepSeek4Model", "Gemma4RuntimeModel", "Qwen4ExpRuntimeModel", "GptOssRuntimeModel" })
             Assert.DoesNotContain(name, optedIn);
         Assert.Contains(models, t => t.Name == "DeepSeek41Model");
     }
@@ -76,7 +83,7 @@ public sealed class TextLoraPlanTests : IDisposable
     [InlineData("mistral3", BackendType.Mlx, false, true, null, "not supported on the Mlx backend")]
     [InlineData("mistral3", BackendType.GgmlCuda, true, true, null, "more than one device or node")]
     [InlineData("deepseek41", BackendType.GgmlCuda, false, false, null, "deepseek41 runs its projections in fused or native graphs")]
-    [InlineData("qwen35", BackendType.GgmlCuda, false, false, null, "qwen35 runs its projections in fused or native graphs")]
+    [InlineData("qwen4exp", BackendType.GgmlCuda, false, false, null, "qwen4exp runs its projections in fused or native graphs")]
     [InlineData("gemma4", BackendType.Cpu, false, false, null, "gemma4 runs its projections in fused or native graphs")]
     [InlineData("mistral3", BackendType.Cpu, false, true, "qwen35", "converted for a 'qwen35' model, and the loaded model is 'mistral3'")]
     [InlineData("mistral3", BackendType.Cpu, false, true, "MISTRAL3", null)]
@@ -327,7 +334,7 @@ public sealed class TextLoraPlanTests : IDisposable
         }, plan.UnsupportedModules);
         Assert.Contains(supportsLora
             ? "blk.99999999999.attn_output.weight (not a weight of the loaded model)"
-            : "nemotron_h, mistral3 and hunyuan-dense", plan.RefusalMessage);
+            : "nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe", plan.RefusalMessage);
         Assert.False(model.TryBindAdapter(adapter, out string? error));
         Assert.Equal(plan.RefusalMessage, error);
     }

@@ -782,7 +782,7 @@ Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录�
 | `--width <px>` / `--height <px>` | 图像请求既未指定尺寸也未指定面积时（Web UI 从不指定）Qwen-Image-2.1 的默认输出尺寸；请求自己设置了宽高或目标面积时保留它自己的几何设置。默认尺寸需要两个值都给出。不是 32 倍数的边会向下取整到 32 的倍数（最小 32），并打印一次 `[qwen-image] WARNING`；只给出一边、或值无法解析或为负数时，默认尺寸会被忽略（同样只警告一次），继续使用自动尺寸（2048×2048 面积；`cpu` 后端上为 1024×1024）。Qwen-Image 服务端在这两种情况下都会在启动时警告，但不会拒绝启动。请求本身设置的宽高仍必须是 32 的正整数倍。环境变量：`TS_QWEN_IMAGE_WIDTH` / `TS_QWEN_IMAGE_HEIGHT`。它们同时也是 `--video-width` / `--video-height` 的别名。 LTX 2.5 视频默认输出 1024×1024，宽高必须为 64 的正整数倍；见下文两阶段配方。 |
 | `--lora <path>` / `--lora-scale <f>` / `--lora-config <path>` | 所承载的 Qwen-Image-2.1、MiniMax-H3（FL2VA）、MiniMax-H3-Image 或 Wan 模型的 LoRA 插件，拼写与绑定规则都与 CLI 相同（重复 `--lora` 可叠加 Qwen-Image-2.1 插件；强度与配置绑定到前一个 `--lora`）。文件在启动时检查，启动模型不接受的插件会在启动时、插件下载之前被拒绝（`--config` 仍需下载的模型在该下载完成后立即检查）；之后加载的模型不使用它不接受的插件，并记录一条写明这些插件的警告。启动日志列出这组插件（`LoRA plug-ins (Qwen-Image-2.1 / MiniMax-H3): ...`）。在 Qwen-Image-2.1 上这组插件作用于每个图像请求，请求中的 `steps` / `cfg` 仍会覆盖插件的采样配方。MiniMax-H3 Turbo 插件作用于每段片段，并把 `--video-steps` 以及请求的 `steps`、`flowShift`、`sampler` 锁定为其配方。在 MiniMax-H3-Image 上这组插件作用于每张图片，加速适配器锁定请求的 `steps` 与 `cfg`，请求中的 `loras` 列表会在其图片运行前替换这组插件。见 [Qwen-Image-2.1 LoRA 插件](#qwen-image-21-lora-插件)、[MiniMax-H3 Turbo 插件](#minimax-h3-turbo-插件)与 [MiniMax-H3-Image LoRA 插件](#minimax-h3-image-lora-插件)。 |
 | `--qwen-image-lora` / `--offload-cpu` | **已移除，启动时（包括作为配置文件键时）直接拒绝。** 两者只服务于早期的 Qwen-Image-Edit 流水线。`--qwen-image-lora` 由上面的 `--lora` 取代；`--offload-cpu` 没有替代项，因为 Qwen-Image-2.1 的 DiT 权重始终常驻。 |
-| `--loras-dir <dir>` | 文本模型 LoRA 适配器目录；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（只有单设备上的 `nemotron_h`、`mistral3` 与 `hunyuan-dense` 会应用；其他情况返回 400）。适配器是 llama.cpp 的 GGUF 适配器（`.gguf`，由 `convert_lora_to_gguf.py` 生成），或张量按基础 GGUF 张量名命名为 `<tensor>.lora_a` / `<tensor>.lora_b` 的 `.safetensors` 文件；训练得到的 PEFT 适配器（`base_model.model...lora_A.weight` 命名）会被拒绝，并提示使用该转换器。顶层的每个适配器都会在启动时、模型加载之后，以去掉扩展名的文件名为名称加载；加载失败的会连同原因记入日志并被跳过。`POST /v1/loras` 可以再加载，但只能是该目录内、以相对路径给出的文件（绝对路径只有位于目录内时才接受），同时最多 32 个适配器（超出返回 409）。**未配置时 `POST /v1/loras` 返回 403**：旧版本会加载服务进程可读的任意路径。该目录应只允许运维者写入。不能与 `--embeddings` 同用。环境变量：`TS_LORAS_DIR`（命令行参数优先）。见 [API_EXAMPLES](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#文本模型-lora-适配器lorav1loras)。 |
+| `--loras-dir <dir>` | 文本模型 LoRA 适配器目录；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（只有单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense` 与 `qwen35` / `qwen35moe`（Qwen 3.5、3.6 与 3.8）会应用；其他情况返回 400）。适配器是 llama.cpp 的 GGUF 适配器（`.gguf`，由 `convert_lora_to_gguf.py` 生成），或张量按基础 GGUF 张量名命名为 `<tensor>.lora_a` / `<tensor>.lora_b` 的 `.safetensors` 文件；训练得到的 PEFT 适配器（`base_model.model...lora_A.weight` 命名）会被拒绝，并提示使用该转换器。顶层的每个适配器都会在启动时、模型加载之后，以去掉扩展名的文件名为名称加载；加载失败的会连同原因记入日志并被跳过。`POST /v1/loras` 可以再加载，但只能是该目录内、以相对路径给出的文件（绝对路径只有位于目录内时才接受），同时最多 32 个适配器（超出返回 409）。**未配置时 `POST /v1/loras` 返回 403**：旧版本会加载服务进程可读的任意路径。该目录应只允许运维者写入。不能与 `--embeddings` 同用。环境变量：`TS_LORAS_DIR`（命令行参数优先）。见 [API_EXAMPLES](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#文本模型-lora-适配器lorav1loras)。 |
 | `--temperature <f>` | 采样温度（`0` = 贪心） |
 | `--top-k <N>` | Top-K 过滤（`0` = 关闭） |
 | `--top-p <f>` | Nucleus 采样阈值（`1.0` = 关闭） |
@@ -2924,8 +2924,8 @@ curl -X POST http://localhost:5000/v1/responses \
   -H "Content-Type: application/json" \
   -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "input": "说出三个质数。", "max_output_tokens": 128}'
 
-# 文本 LoRA 适配器（服务以 --loras-dir /srv/loras 启动；仅 nemotron_h、mistral3 与
-# hunyuan-dense）。POST 从该目录加载一个文件，路径相对于该目录（未配置 --loras-dir 时返回 403）；
+# 文本 LoRA 适配器（服务以 --loras-dir /srv/loras 启动；仅 nemotron_h、mistral3、
+# hunyuan-dense 与 qwen35）。POST 从该目录加载一个文件，路径相对于该目录（未配置 --loras-dir 时返回 403）；
 # 随后用 "lora" 为单个请求选择它。
 curl -X POST http://localhost:5000/v1/loras \
   -H "Content-Type: application/json" \

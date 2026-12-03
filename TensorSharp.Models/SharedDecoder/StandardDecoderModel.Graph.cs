@@ -474,6 +474,9 @@ namespace TensorSharp.Models
         /// <summary>Of <see cref="DecodeAdvances"/>, the draft layer's steps.</summary>
         internal int DraftAdvances { get; private set; }
 
+        /// <summary>Of <see cref="DecodeAdvances"/>, steps of a request adapter (each runs the kept step of its own adapter).</summary>
+        internal int AdapterAdvances { get; private set; }
+
         /// <summary>Of <see cref="DraftAdvances"/>, steps over a block drafter's ring moved to a position behind their last one
         /// (<see cref="GraphStep.TryRebase"/>; tests check a new request's drafts reuse the kept steps).</summary>
         internal int DraftRebases { get; private set; }
@@ -513,6 +516,9 @@ namespace TensorSharp.Models
             public int RingOwners;
             /// <summary>The storages the step reads and writes in place (each slot's caches and recurrent states), as kept.</summary>
             public object[] Bound;
+            /// <summary>The weights the step's adapter applied when it was traced (<see cref="ModelBase.StepLoraStamps"/>; null
+            /// for base), stamped for the forward audit each time it runs again.</summary>
+            public int[] LoraStamps;
 
             public void DisposeCapture()
             {
@@ -538,7 +544,7 @@ namespace TensorSharp.Models
                 Step = step, Graph = graph, Signature = step.Signature, Structure = step.StructuralSignature, Outputs = outputs, Slots = (Slot[])slots.Clone(),
                 K = new Tensor[n][][], V = new Tensor[n][][], Recurrent = new RecurrentState[n][][], Capacity = new int[n], RopeDelta = new int[n],
                 Starts = (int[])starts.Clone(), Floor = floor, Floors = (int[])step.AttentionFloors?.Clone(), Shape = shape, Epoch = _graphEpoch,
-                Bindings = System.Threading.Interlocked.Read(ref RecurrentState.BindingChanges),
+                Bindings = System.Threading.Interlocked.Read(ref RecurrentState.BindingChanges), LoraStamps = StepLoraStamps(),
             };
             for (int s = 0; s < n; s++)
             {
@@ -633,6 +639,15 @@ namespace TensorSharp.Models
                     r.Advances = 0;
                 }
             DisposeParkedRecordings();
+        }
+
+        /// <summary>A released adapter's kept steps go, recordings and all: they bind its factors.</summary>
+        private protected override void OnStepLoraReleased(string key)
+        {
+            var shapes = new List<string>();
+            foreach (string shape in _decodeReplays.Keys)
+                if (shape.EndsWith(key, StringComparison.Ordinal)) shapes.Add(shape);
+            foreach (string shape in shapes) DropDecodeReplay(shape, park: false);
         }
 
         /// <summary>Drop the kept step of <paramref name="shape"/>; its recording parks (<see cref="_parkedRecordings"/>) unless
@@ -1235,6 +1250,8 @@ namespace TensorSharp.Models
                 if (!r.Step.Run(cached.Plan))
                     throw new InvalidOperationException($"{Config.Architecture} graph step failed: {cached.Plan.LastError}");
             }
+            RestampStepLora(r.LoraStamps);
+            if (r.LoraStamps != null) AdapterAdvances++;
             GraphRuns++;
             GraphReplays++;
             DecodeAdvances++;
@@ -1773,10 +1790,13 @@ namespace TensorSharp.Models
             // A decode step, or a verify window of up to 8 rows a sequence (its recurrent snapshots indexed by row, not by
             // position), runs as the kept step of its width advanced to its positions; each width keeps its own.
             Tensor[] advancing = advanceInputs ?? (advanceHidden != null ? new[] { advanceHidden } : null);
+            // An adapter's step advances too where the graphs apply it (its kept step binds the adapter's factors, keyed by it).
             bool advance = replayable && advancing != null && !deviceOutputs && DecodeStepsAdvance
-                && !DecodeAdvanceDisabled && StepAdapter == null && GraphExecutor.Capabilities.Replays && counts.Length > 0 && counts[0] >= 1
+                && !DecodeAdvanceDisabled && (StepAdapter == null || AppliesTextLoraInGraphs) && GraphExecutor.Capabilities.Replays
+                && counts.Length > 0 && counts[0] >= 1
                 && counts[0] <= MaxAdvancedWindowRows && Array.TrueForAll(counts, c => c == counts[0]) && (counts[0] > 1 || !snapshots);
             string replayShape = advance && (counts[0] > 1 || snapshots) ? $"{shape}|w{counts[0]}|{(snapshots ? "s" : "")}" : shape;
+            if (StepAdapter != null) replayShape += StepLoraKey;
             if (advance && TryAdvanceDecode(slots, starts, attentionFloor, attentionFloors, replayShape, advancing, out graph, out outputs))
                 return graph;
             try
@@ -3874,8 +3894,11 @@ namespace TensorSharp.Models
             bool fused = _gateUpFused[layer];
             string gate = LayerName(layer, fused ? "ffn_gate_up.weight" : "ffn_gate.weight"), up = LayerName(layer, "ffn_up.weight");
             string down = LayerName(layer, "ffn_down.weight");
-            // Quantized weights without per-tensor scales form a region a backend may run as one feed-forward.
-            bool region = UnscaledQuantized(gate) && UnscaledQuantized(down) && (fused || UnscaledQuantized(up));
+            // Quantized weights without per-tensor scales form a region a backend may run as one feed-forward. Not while the
+            // step's text LoRA adapter adapts one of them: the region's kernel reads the weights itself and would leave out the
+            // delta GraphStep.MatMul adds, so the products run as their ops.
+            bool region = UnscaledQuantized(gate) && UnscaledQuantized(down) && (fused || UnscaledQuantized(up))
+                && !(AppliesTextLoraInGraphs && (StepLoraAdapts(gate) || StepLoraAdapts(down) || (!fused && StepLoraAdapts(up))));
             if (region)
             {
                 if (fused) step.BeginFused(GraphFusion.SwigluFfn, stackalloc[] { x, step.Weight(gate), step.Weight(down) });
@@ -5064,13 +5087,9 @@ namespace TensorSharp.Models
                     : _m._quantWeights.TryGetValue(weight, out QuantizedWeight q) ? q.Scale : 1.0f;
                 if (scale != 1.0f)
                     y = Op(GraphOp.Scale, stackalloc[] { y }, default, stackalloc[] { scale });
-                // The step's text LoRA adapter: y + BT^T (AT^T x) (AT [in, rank] and BT [rank, out] as stored, transposed here).
-                if (_m.AppliesTextLoraInGraphs && _m.StepAdapter != null && _m.TryTakeLoraFactors(weight, out (Tensor AT, Tensor BT) lora))
-                {
-                    int a = Cont(Transpose(TensorWeight(lora.AT, lora.AT.Sizes[1], lora.AT.Sizes[0])));   // [in, rank]
-                    int b = Cont(Transpose(TensorWeight(lora.BT, lora.BT.Sizes[1], lora.BT.Sizes[0])));   // [rank, out]
-                    y = Op(GraphOp.Add, y, Op(GraphOp.MulMat, b, Op(GraphOp.MulMat, a, x)));
-                }
+                // The step's text LoRA adapter: y + B (A x), with A [rank, in] and B [out, rank] read as stored.
+                if (_m.AppliesTextLoraInGraphs && _m.StepAdapter != null && _m.TryTakeLoraFactors(weight, out (Tensor A, Tensor B) lora))
+                    y = Op(GraphOp.Add, y, Op(GraphOp.MulMat, TensorWeight(lora.B), Op(GraphOp.MulMat, TensorWeight(lora.A), x)));
                 _m.TapProductForTests(this, weight, y);
                 return y;
             }

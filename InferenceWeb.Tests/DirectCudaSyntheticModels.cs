@@ -406,9 +406,41 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
             t.Add(W(Gen(p + "ffn_down.weight", 0.05f, Ff, Width)));
         }
         if (Prism) ApplyPrism(kv, t);
+        if (Transform != null)
+        {
+            if (Prism) throw new InvalidOperationException("Transform rewrites the checkpoint's weights, which a PRISM file stores rotated.");
+            foreach (Tensor x in t)
+            {
+                if (x.Data == null) continue;
+                float[] stored = x.Type switch
+                {
+                    GgmlType.F32 => x.Data,
+                    GgmlType.F16 => Array.ConvertAll(x.Data, v => (float)(Half)v),
+                    GgmlType.BF16 => Array.ConvertAll(x.Data, v =>
+                    {
+                        uint u = BitConverter.SingleToUInt32Bits(v);
+                        u += 0x7FFF + ((u >> 16) & 1);
+                        return BitConverter.UInt32BitsToSingle(u & 0xFFFF0000u);
+                    }),
+                    _ => null,
+                };
+                if (stored == null) continue;
+                float[] rewritten = Transform(x.Name, stored);
+                if (rewritten == null) continue;
+                x.Data = rewritten;
+                x.Type = GgmlType.F32;
+            }
+        }
         SyntheticGguf.Write(path, kv, t);
         return path;
     }
+
+    /// <summary>
+    /// Rewrite tensors before they are written (a LoRA test's merged-weights twin): called with each tensor's name and its
+    /// values as the file would store them (F16 and BF16 rounded), it returns the values to write, or null to keep them. A
+    /// rewritten tensor is stored as F32, so the twin holds exactly what it was given.
+    /// </summary>
+    public Func<string, float[], float[]> Transform { get; init; }
 
     /// <summary>A type for the Gated DeltaNet's beta/alpha projections that differs from
     /// <see cref="WeightType"/> (mixed-quant checkpoints mix the in-projection's types); null keeps

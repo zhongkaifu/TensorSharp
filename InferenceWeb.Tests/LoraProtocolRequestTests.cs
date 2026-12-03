@@ -76,7 +76,7 @@ public sealed class LoraProtocolRequestTests : IDisposable
 
         var (context, body) = await Invoke(service, surface, stream: true, "\"lora\":\"canary\"");
 
-        var error = AssertRefusedBeforeStreaming(context, body, "nemotron_h, mistral3 and hunyuan-dense");
+        var error = AssertRefusedBeforeStreaming(context, body, "nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe");
         Assert.Equal("lora", error.GetProperty("param").GetString());
         Assert.Equal("lora_not_applicable", error.GetProperty("code").GetString());
         Assert.Equal(new[] { "blk.{0}.attn_output.weight" },

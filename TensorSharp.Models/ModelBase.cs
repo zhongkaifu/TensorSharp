@@ -1818,7 +1818,7 @@ namespace TensorSharp.Models
                 return $"text LoRA is not supported on the {backend} backend (supported: cpu, ggml_cpu, ggml_cuda, cuda)";
             if (!supportsFamily)
                 return $"{arch} runs its projections in fused or native graphs that do not apply a LoRA delta " +
-                       "(text LoRA is supported on nemotron_h, mistral3 and hunyuan-dense)";
+                       "(text LoRA is supported on nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe)";
             if (adapterArchitecture != null && !SameArchitecture(adapterArchitecture, arch)
                 && (fileArchitecture == null || !SameArchitecture(adapterArchitecture, fileArchitecture)))
                 return $"it was converted for a '{adapterArchitecture}' model, and the loaded model is '{arch}'"
@@ -1971,6 +1971,7 @@ namespace TensorSharp.Models
                 if (!_loraBindings.Remove(lora, out binding))
                     return;
             }
+            OnStepLoraReleased(LoraKey(binding));
             binding.Dispose();
         }
 
@@ -2069,30 +2070,64 @@ namespace TensorSharp.Models
         protected void CloseLoraForwardAudit() => _loraAuditOpen = false;
 
         /// <summary>
-        /// The step's adapter's factors of <paramref name="weightName"/> (AT [in, rank], BT [rank, out]), stamped for the forward
+        /// The step's adapter's factors of <paramref name="weightName"/> (A [rank, in], B [out, rank]), stamped for the forward
         /// audit as applied, for a family whose graphs add the delta in their products (StandardDecoderModel's
         /// AppliesTextLoraInGraphs); false without a selected adapter or when it leaves the weight alone.
         /// </summary>
-        private protected bool TryTakeLoraFactors(string weightName, out (Tensor AT, Tensor BT) factors)
+        private protected bool TryTakeLoraFactors(string weightName, out (Tensor A, Tensor B) factors)
         {
             factors = default;
             return _stepLora != null && _stepLora.TryApplyFactors(weightName, _loraForwardSerial, out factors);
         }
 
         /// <summary>
-        /// Add the selected adapter's <c>x @ AT @ BT</c> correction to <paramref name="result"/>
+        /// Whether the step's adapter adapts <paramref name="weightName"/>, without stamping it for the audit: a graph region
+        /// whose kernel reads the weight itself (and would leave the delta out) is then not opened.
+        /// </summary>
+        private protected bool StepLoraAdapts(string weightName)
+            => _stepLora != null && _stepLora.TryGetFactors(weightName, out _);
+
+        /// <summary>The step's adapter as a key suffix of the steps a model keeps and runs again without a trace (empty for
+        /// base): a kept step binds its adapter's factors, so another adapter's steps, or base ones, never run it.</summary>
+        private protected string StepLoraKey => _stepLora == null ? string.Empty : LoraKey(_stepLora);
+
+        private static string LoraKey(TextLoraBinding binding)
+            => "|lora" + binding.Serial.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        /// <summary>The weights the current forward's trace applied (null for base), for a step kept from it: each later run
+        /// of that step without a trace stamps them for the forward audit (<see cref="RestampStepLora"/>).</summary>
+        private protected int[] StepLoraStamps() => _stepLora?.StampedIn(_loraForwardSerial);
+
+        /// <summary>Stamp the weights a kept step applies (<see cref="StepLoraStamps"/>) as applied by the current forward,
+        /// which ran that step without a trace.</summary>
+        private protected void RestampStepLora(int[] stamps)
+        {
+            if (_stepLora != null && stamps != null)
+                _stepLora.Restamp(stamps, _loraForwardSerial);
+        }
+
+        /// <summary>A binding is about to be released (engine thread, between steps): drop what was kept for its steps, keyed
+        /// by <paramref name="key"/> (<see cref="StepLoraKey"/>).</summary>
+        private protected virtual void OnStepLoraReleased(string key)
+        {
+        }
+
+        /// <summary>
+        /// Add the selected adapter's <c>x @ A^T @ B^T</c> correction to <paramref name="result"/>
         /// (the base projection <c>x @ W^T</c> plus, when applicable, a sidecar scale).
         /// </summary>
-        private void ApplyLoraDelta(Tensor result, Tensor input, (Tensor AT, Tensor BT) lora)
+        private void ApplyLoraDelta(Tensor result, Tensor input, (Tensor A, Tensor B) lora)
         {
             long seqLen = input.Sizes[0];
-            int rank = (int)lora.AT.Sizes[1];
+            int rank = (int)lora.A.Sizes[0];
 
-            // h = x @ AT  -> [seq, rank]
+            // h = x @ A^T  -> [seq, rank]
             var h = new Tensor(_allocator, DType.Float32, seqLen, rank);
-            Ops.Addmm(h, 0f, h, 1f, input, lora.AT);
-            // result += 1.0 * (h @ BT)  -> [seq, out]
-            Ops.Addmm(result, 1f, result, 1f, h, lora.BT);
+            using (Tensor at = lora.A.Transpose())
+                Ops.Addmm(h, 0f, h, 1f, input, at);
+            // result += 1.0 * (h @ B^T)  -> [seq, out]
+            using (Tensor bt = lora.B.Transpose())
+                Ops.Addmm(result, 1f, result, 1f, h, bt);
             h.Dispose();
             InvalidateTensorDeviceCache(result);
         }
