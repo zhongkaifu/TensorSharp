@@ -104,7 +104,8 @@ namespace TensorSharp.Models
 
         protected override int EmitFamilyDraftKey(GraphStep step, int layer, int encoded, int rows, int positions)
         {
-            int k = step.RmsNorm(step.MatMul(LayerName(layer, "attn_kv.weight"), encoded), LayerName(layer, "attn_kv_a_norm.weight"));
+            // (rows: the encoded rows' count, which a follow's may not be the step's)
+            int k = step.RmsNorm(step.MatMul(LayerName(layer, "attn_kv.weight"), encoded, rows), LayerName(layer, "attn_kv_a_norm.weight"));
             k = RoundKey(step, RotateTail(step, step.Cont(step.Reshape(k, _headDim, 1, rows)), _headDim, 1, rows, RotaryOf(layer), positions));
             return step.Op(GraphOp.Cast, stackalloc[] { step.Op(GraphOp.Cast, stackalloc[] { k }, stackalloc long[] { GraphFormat.F16 }) },
                 stackalloc long[] { GraphFormat.F32 });

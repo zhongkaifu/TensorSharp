@@ -491,7 +491,7 @@ namespace TensorSharp.Models
                         int rows = step.View2(tap, hidden, nb, hidden * f, (long)(firstRow + b0) * hidden * f);
                         x = x < 0 ? rows : step.Op(GraphOp.Concat, stackalloc[] { x, rows }, stackalloc long[] { 0 });
                     }
-                    int part = step.MatMul(prefix + "fc.weight", x);
+                    int part = step.MatMul(prefix + "fc.weight", x, nb);   // (its columns: a family's exact float rows take them)
                     g = g < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { g, part }, stackalloc long[] { 1 });
                     (lastBlock, lastRows) = (x, nb);
                 }
@@ -809,7 +809,7 @@ namespace TensorSharp.Models
             int vocab = Config.VocabSize;
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
-            int logits = step.MatMul(DFlashTargetOutputWeightName, rows);                                                  // [vocab, drafts]
+            int logits = step.MatMul(DFlashTargetOutputWeightName, rows, drafts);                                          // [vocab, drafts]
             trace?.Add(step.Output(logits, (long)vocab * drafts));
             var anchor = new[] { _graphDraftAnchor };
             int prev = step.InputI32(anchor, 1);
@@ -823,7 +823,7 @@ namespace TensorSharp.Models
             for (int e = 0; e < drafts; e++)
             {
                 int embedded = EmitDFlashCodebookRows(step, prefix + "markov_w1.weight", prev);                            // [rank, 1]
-                int bias = step.MatMul(prefix + "markov_w2.weight", embedded);                                            // [vocab, 1]
+                int bias = step.MatMul(prefix + "markov_w2.weight", embedded, 1);                                         // [vocab, 1]
                 if (w2Bias >= 0) bias = step.Op(GraphOp.Add, bias, w2Bias);
                 int col = step.Op(GraphOp.Add, step.View2(logits, vocab, 1, vocab * f, e * vocab * f), bias);
                 trace?.Add(step.Output(col, vocab));   // tests: each draft's column, the Markov bias added

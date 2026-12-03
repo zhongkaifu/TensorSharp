@@ -434,7 +434,11 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         output.WriteLine($"{fixture}+{layout} on {backend}: after a 6-row verify kept 2 and rewound, the next block " +
             $"[{string.Join(",", rewound.Drafts)}] (fresh [{string.Join(",", fresh.Drafts)}]) and 6 decode rows {worst:E3} from a fresh prefill's");
         Assert.Equal(fresh.Drafts, rewound.Drafts);
-        Assert.True(worst == 0, $"{fixture}+{layout}: the rows after the rewind are {worst:E3} from a fresh prefill's");
+        // Bit for bit on the CPU lanes. On ggml_metal V4's products of the kept rows ran in a 6-row step there and in a 2-row step
+        // in the fresh run (Metal's matrix and vector kernels round apart; V4.1 takes its float rows exactly): S4's measured V4
+        // batched-vs-alone spread there is 1.4e-5, the bound 1e-4 (a leaked rejected row moves the outputs by 1e-2 and more).
+        double bound = backend == BackendType.GgmlMetal ? 1e-4 : 0;
+        Assert.True(worst <= bound, $"{fixture}+{layout}: the rows after the rewind are {worst:E3} from a fresh prefill's (bound {bound:E1})");
     }
 
     public static TheoryData<string, string> RejectionDrafters() => new()

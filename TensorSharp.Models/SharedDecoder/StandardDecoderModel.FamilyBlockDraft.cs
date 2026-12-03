@@ -220,7 +220,7 @@ namespace TensorSharp.Models
         private int EmitDFlashConfidence(GraphStep step, int row, int embedded)
         {
             int joined = step.Op(GraphOp.Concat, stackalloc[] { row, embedded }, stackalloc long[] { 0 });
-            return step.Op(GraphOp.Sigmoid, step.MatMul(DFlashConfig.WeightPrefix + "conf_proj.weight", joined));   // [1, 1]
+            return step.Op(GraphOp.Sigmoid, step.MatMul(DFlashConfig.WeightPrefix + "conf_proj.weight", joined, 1));   // [1, 1]
         }
 
         // ---------------------------------------------------------------- the routed experts of a draft stage
