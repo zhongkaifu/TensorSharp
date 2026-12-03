@@ -132,6 +132,12 @@ namespace TensorSharp.Models
 
         public bool SpeculationProfitable => SpeculationRefusal == null;
 
+        /// <summary>A family-block drafter (DSpark) drafts for greedy requests on a timing-free schedule: on the GPU lanes the
+        /// verify rows round apart from the decode rows, so the text follows which steps verify, and the cost governor's
+        /// wall-clock verdicts made the legacy DSpark's sends of one prompt emit different texts (stage S0); ungoverned, the
+        /// schedule follows the request alone.</summary>
+        public bool SpecGreedyScheduleIsTimingFree => HasFamilyDrafter;
+
         public int SpecFeatureSize => HasBlockFeatures ? BlockFeatureSize : DraftFeatureWidth;
 
         public int SpecPrefillChunkSize => HasDFlash ? DFlashPrefillChunkSize : FamilyDrafter?.PrefillChunkCap ?? 0;

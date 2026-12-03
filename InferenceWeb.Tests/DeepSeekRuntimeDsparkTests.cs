@@ -641,6 +641,17 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         return Math.Sqrt(num / Math.Max(den, 1e-30));
     }
 
+    /// <summary>The DSpark drafter drafts for greedy requests on a timing-free schedule (no cost governor: its verdicts follow the
+    /// clock, and on the GPU lanes the text follows the schedule); the trunk alone keeps the default.</summary>
+    [Fact]
+    public void GreedyDsparkRunsOnATimingFreeSchedule()
+    {
+        using (StandardDecoderModel model = Create("v4", DeepSeekGoldens.V4Drafter, BackendType.Cpu, _dir))
+            Assert.True(((ISpeculativeTarget)model).SpecGreedyScheduleIsTimingFree);
+        using (StandardDecoderModel plain = Create("v4", null, BackendType.Cpu, _dir))
+            Assert.False(((ISpeculativeTarget)plain).SpecGreedyScheduleIsTimingFree);
+    }
+
     // ---------------------------------------------------------------- the loader
 
     /// <summary>Each target takes its own layouts: V4 a V4.1 drafter no, V4.1 a V4 drafter no, a dflash export only with the
