@@ -31,8 +31,9 @@ namespace InferenceWeb.Tests;
 /// most two outputs or a tenth of them past 4x the spread (a router or indexer choice that flips inside the network, as
 /// every pair of the legacy's own lanes shows), none past 0.6. On the managed lane, whose legacy chunking spread is 0 by
 /// construction while any other implementation's Q8 activation rounding turns 1e-7 upstream into 1e-2 at the logits, the
-/// median gate is the runtime's distance from the exact arithmetic (dequantized weights times F32 rows) within 1.25x the
-/// legacy's;</item>
+/// median gate is the runtime's distance from the exact arithmetic (dequantized weights times F32 rows) within 1.2x the
+/// legacy's (measured 1.06-1.16x: the shared executor takes integer Q8 dots for the prompt's expert groups where the legacy took
+/// float dots, DequantGroupMin);</item>
 /// <item>MLX (no legacy lane; its F32 products run at TF32 on M5): held to the managed lane's frozen values, F32 within twice
 /// the widest F32 distance between two frozen legacy lanes (2.1e-2), Q8_0 with the recorded cross-backend median 2.7e-2.</item>
 /// </list>
@@ -212,10 +213,12 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
             double bound = backend == BackendType.Mlx ? MlxF32Bound : Math.Max(10 * spread, 1e-4);
             var over = Enumerable.Range(0, distances.Count).Where(i => distances[i].L2 > bound || distances[i].Max > bound).ToArray();
             output.WriteLine($"{line}; F32 bound {bound:E2}: design gate {(over.Length == 0 ? "PASS" : $"FAIL at {Sensitive(over)}")}");
+            // Only at an output where the legacy's own two CPU implementations disagree by more than the bound.
             foreach (int i in over)
-                Assert.True(Math.Max(distances[i].L2, distances[i].Max) <= 2 * sensitivity[i],
-                    $"{caseName} output {i}: relL2 {distances[i].L2:E3}, largest difference {distances[i].Max:E3}, above the bound {bound:E2} " +
-                    $"and twice the legacy's own CPU-implementation disagreement there ({sensitivity[i]:E2}) ({where})");
+                Assert.True(sensitivity[i] > bound && Math.Max(distances[i].L2, distances[i].Max) <= 2 * sensitivity[i],
+                    $"{caseName} output {i}: relL2 {distances[i].L2:E3}, largest difference {distances[i].Max:E3}, above the bound {bound:E2}; " +
+                    $"the legacy's own CPU-implementation disagreement there {sensitivity[i]:E2} (the allowance needs it above the bound and " +
+                    $"the runtime within twice it) ({where})");
             return;
         }
 
@@ -230,7 +233,8 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
             // of 4 or more, DequantGroupMin) and its other products as integer dots over Q8 activations; the shared executor
             // takes integer dots everywhere, and Q8 activation rounding turns any 1e-7 difference upstream into 1e-2 at the
             // logits. The design's 1e-3 cannot hold for any implementation that is not the legacy bit for bit; the lane is held
-            // non-inferior instead: no more than 1.25 x the legacy's distance from the exact arithmetic.
+            // non-inferior instead: no more than 1.2 x the legacy's distance from the exact arithmetic (the measured worst, 1.16x,
+            // rounded up).
             var (_, exact) = RunRuntime(spec.Fixture, backend, _dir, m =>
             {
                 ((StandardDecoderModel)m).FloatProductsForTests = true;
@@ -241,9 +245,9 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
                     .OrderBy(x => x).ElementAt(exact.Outputs.Count / 2);
             double legacyExact = FromExact(i => frozen.Outputs[i].Values), runtimeExact = FromExact(i => result.Outputs[i]);
             output.WriteLine($"{caseName}: from the exact (F32-product) arithmetic: legacy median relL2 {legacyExact:E3}, runtime {runtimeExact:E3} " +
-                $"({runtimeExact / legacyExact:F2}x; held to 1.25x); design median gate {designMedian} ({median:E3} vs {baseSpread:E2})");
-            Assert.True(runtimeExact <= 1.25 * legacyExact,
-                $"{caseName}: {runtimeExact:E3} from the exact arithmetic, the legacy {legacyExact:E3} (above 1.25x)");
+                $"({runtimeExact / legacyExact:F2}x; held to {ManagedQ8NonInferiority}x); design median gate {designMedian} ({median:E3} vs {baseSpread:E2})");
+            Assert.True(runtimeExact <= ManagedQ8NonInferiority * legacyExact,
+                $"{caseName}: {runtimeExact:E3} from the exact arithmetic, the legacy {legacyExact:E3} (above {ManagedQ8NonInferiority}x)");
             baseSpread = Math.Max(baseSpread, legacyExact);
         }
         else
@@ -299,6 +303,10 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
     /// <summary>The MLX lane's F32 bound: twice the widest F32 distance between two frozen legacy lanes (S0's freeze, including the
     /// VM's: ggml_cuda against ggml_metal 1.06e-2), fixed here so the gate does not move with the lanes a checkout holds.</summary>
     internal const double MlxF32Bound = 2.1e-2;
+
+    /// <summary>The managed lane's Q8_0 median gate: the runtime's median distance from the exact (F32-product) arithmetic within
+    /// this multiple of the legacy's (measured 1.06-1.16x over the four cases; the worst rounded up).</summary>
+    internal const double ManagedQ8NonInferiority = 1.2;
 
     /// <summary>Per output, the legacy's managed and ggml_cpu lanes' distance (the larger of relative L2 and largest difference),
     /// both frozen on this machine; 0 where either lane is missing.</summary>
