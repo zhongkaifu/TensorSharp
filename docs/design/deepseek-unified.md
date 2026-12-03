@@ -607,6 +607,24 @@ serve contexts beyond about 16K tokens (the 1017's candidate source, layer 20, c
 prefill today, said once); host experts with the clamp (the seam's kind 4, and S1a's refusal of owned nodes beside host
 pauses); the Engram tables priced by the placement planner (today the family's rule, S3-4).
 
+**Real weights (VM1, the 1017 UD-IQ2_XXS, ggml_cuda, runtime layer split over 4 A40s at the legacy's cuts 0-11 / 12-21 /
+22-30 / 31-39, every routed expert on the GPUs, Engram tables gathered on the host; head 9d99bb25 with S4's pipelined-prompt
+and emission-variant fixes):**
+
+| comparison | runtime | legacy's own second arithmetic (2 layers' experts on the host) | verdict |
+|---|---|---|---|
+| paired NLL, YOCO default vs the legacy's YOCO default (20 x 4,608) | ppl 2.684037 vs 2.683904: ratio 1.00005, t 0.04 | - | PASS |
+| paired NLL, exact vs the legacy's exact | ppl 2.667963 vs 2.670885: ratio 0.99891, t -1.00 | - | PASS |
+| top-10 non-inferiority on the NLL tokens (noise: the legacy at ubatch 128, 5 chunks) | forced d -0.0002, top-10 d -0.003, McNemar p 0.43 | - | PASS |
+| teacher-forced on the legacy server's 14 texts (2,637 tokens), YOCO | equal 5, near-tie 1, hard 8; mean abs dlp 0.034; top-1 97.9% | equal 5, near-tie 1, hard 8; 0.036; 97.95% | non-inferiority PASS (McNemar p 0.89) |
+| the same, exact | equal 5, near-tie 1, hard 8; 0.035; 97.8% | the same; 0.037; 97.9% | PASS (p 0.79) |
+
+The legacy's own arms part from each other at hard positions too as soon as any arithmetic differs (its ubatch-128 arm is the
+same computation below 128 prompt tokens, so it is no noise estimate); the legacy server texts are penalised samples (S4:
+top_k 40, top_p 0.9, repeat_penalty 1.1 by default), so only the paired teacher-forced comparison is valid. YOCO's default
+costs perplexity on both: runtime +0.60% (t 6.0), legacy +0.49% (t 5.6) against their exact runs (D5's question).
+Speed (not an S3 gate): about 100 s a 4,608-token chunk against the legacy's 71 (S5).
+
 **Open for S4:** the slot engine's prompt chunks (`TryForwardSlots`, the unified step) carry no call bounds yet, so they run
 exact prefill (noted once); checkpoint files do not carry the Engram token history (in-memory copies do); the skipped
 spans of a slot restored from a checkpoint file are unknown (treated as none).
@@ -648,6 +666,9 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S3-4 | Engram tables: gathered in the graph (quantized `GetRows`) when they total at most 1 GiB or a quarter of the device, else on the host (dequantized F32 rows, the table host-only and warmed) | D8 removed the override; until S8/S9 price the tables in the plan this is the family's rule (host on the 1017's 135 GB table, device on the fixtures); both paths are bit-identical (test) |
 | S3-5 | The 4-GPU quality run uses the runtime's **layer split** with the V4.1 stage state (carry + mirrors), not host experts | host experts with the clamp need the seam's kind 4 and lifting S1a's refusal of owned nodes beside host pauses; the layer split needed only family code plus two small runtime hooks |
 | S3-6 | The candidate filter's mask across a stage boundary is **refused** (NotSupportedException naming the layers) | it is inactive below 16,384 compressed rows on the released checkpoints (the quality run's 4,608 context never needs it); carrying 2,048 block ids a row is S8's |
+| S3-7 | V4.1's attention on ggml_cuda is TensorSharp's exact F32 attention (`GraphAttentionPrecision.ExactF32`, the legacy's kernels and sparse-prefill policy); F32 checkpoints take exact expert, head and indexer-key products too (`ExactFloatRowProducts`) | the one real-weight product whose precision differed from the legacy's; with it the F32 gate passes as written and the runtime's CUDA chunking spread equals the legacy's |
+| S3-8 | Real-weight greedy behaviour is judged by the paired teacher-forced comparison against a legacy arm that changes arithmetic (2 layers' experts on the host), not by the 0.05-nat first-parting rule | the legacy's own arms part hard on 8 of 14 texts as soon as their arithmetic differs; the frozen server texts are penalised samples |
+| S3-9 | On ggml_cuda the host- and device-gathered Engram placements are compared to F32 rounding on the F32 fixture (bit for bit elsewhere) | ggml-cuda fuses by node order between TensorSharp's own nodes; with fusion off the placements are bit-equal |
 
 ## 9. Options and settings
 
