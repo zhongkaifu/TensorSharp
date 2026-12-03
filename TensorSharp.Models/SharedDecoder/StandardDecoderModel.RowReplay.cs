@@ -103,7 +103,7 @@ namespace TensorSharp.Models
             => RowReplay.Active ? PlanCallReplay(slots, counts, starts, request, media, decode: false) : null;
 
         /// <summary>The plan of a layer split's stage: the replay starts, and the rows kept where the stage holds the replay layer
-        /// (null on a later stage, whose rows are the kept ones already).</summary>
+        /// (null on an earlier stage, which runs every row, and on a later one, whose rows are the kept ones already).</summary>
         private (int[] Starts, int[] Keep)? _stageReplay;
 
         /// <summary>

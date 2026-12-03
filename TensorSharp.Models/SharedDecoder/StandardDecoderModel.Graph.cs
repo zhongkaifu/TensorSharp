@@ -1544,6 +1544,8 @@ namespace TensorSharp.Models
                             (rows, first, counts, starts) = (at, keptFirst, (int[])plan.Keep.Clone(), keptStarts);
                         }
                     }
+                    else if (replay is { } before)
+                        _stageReplay = (before.Starts, null);   // a stage before the replay layer runs every row: nothing there cuts
                     if (_rankGraphs)
                     {
                         // The stage's tensor-parallel group runs its layers as per-rank graphs; rank 0's stream (every rank's
