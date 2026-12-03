@@ -39,7 +39,8 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
     {
         var data = new TheoryData<string, bool>();
         string lane = DeepSeek4RuntimeGoldensTests.FrozenLaneOf(backend);
-        foreach (var c in DeepSeekGoldens.Cases.Where(c => DeepSeekGoldens.IsV41(c.Fixture) && !c.Drafter))
+        // The vision cases (a companion) are DeepSeek41VisionRuntimeTests'.
+        foreach (var c in DeepSeekGoldens.Cases.Where(c => DeepSeekGoldens.IsV41(c.Fixture) && !c.Drafter && c.Companion == null))
         {
             if (DeepSeekGoldens.Find(c.Name, lane) != null) data.Add(c.Name, false);
             if (backend != BackendType.Mlx && DeepSeekGoldens.Find(c.Name + DeepSeekGoldens.YocoSuffix, lane) != null) data.Add(c.Name, true);

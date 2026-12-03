@@ -417,7 +417,7 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         Assert.True(worst <= 1e-6, $"{fixture}: the rewound cache answers {worst:E3} from a fresh one");
     }
 
-    private static (int Top, float Margin) TopMargin(float[] row)
+    internal static (int Top, float Margin) TopMargin(float[] row)
     {
         int top = DeepSeekGoldens.ArgMax(row);
         float second = float.NegativeInfinity;

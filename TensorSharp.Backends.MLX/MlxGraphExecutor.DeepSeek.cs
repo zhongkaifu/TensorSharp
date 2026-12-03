@@ -55,6 +55,27 @@ namespace TensorSharp.MLX
             }
         }
 
+        /// <summary>BF16 rounding (<see cref="GraphOp.Cast"/> to BF16) on the device (a Metal kernel with
+        /// <see cref="QuantRounding.Bf16"/>'s bits).</summary>
+        protected override Tensor RoundToBf16(Tensor x, RunState run)
+        {
+            long values = x.ElementCount();
+            if (!OnDeviceF32(x) || !x.IsContiguous() || values == 0 || values > int.MaxValue)
+                return base.RoundToBf16(x, run);
+            MlxNative.MlxArray view = default, flat = default, y = default;
+            try
+            {
+                view = View(x);
+                flat = MlxNative.Reshape(view, new[] { (int)values });
+                y = MlxNative.RoundBf16(flat, (int)values);
+                return Wrap(y, x.Sizes);
+            }
+            finally
+            {
+                MlxNative.FreeArray(view); MlxNative.FreeArray(flat); MlxNative.FreeArray(y);
+            }
+        }
+
         protected override Tensor PoolMax1d(Tensor x, Value pins, int block, RunState run)
         {
             long[] ne = Ne(x);

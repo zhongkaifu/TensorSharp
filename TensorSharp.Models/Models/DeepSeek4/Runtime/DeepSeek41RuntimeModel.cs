@@ -196,7 +196,8 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- weights
 
-        /// <summary>The vision tower's router biases (<c>exp_probs_b_vl</c>) wait for image rows (stage S7).</summary>
+        /// <summary>The visual router biases (<c>exp_probs_b_vl</c>, llama.cpp's layout for its mmproj) are not product weights: they
+        /// are read once (<see cref="ReadTextGgufVisualBiases"/>) and paired with the text biases when a vision companion loads.</summary>
         protected override bool ShouldLoadWeight(GgufTensorInfo info)
             => !info.Name.EndsWith(".exp_probs_b_vl.bias", StringComparison.Ordinal) && base.ShouldLoadWeight(info);
 
@@ -215,6 +216,7 @@ namespace TensorSharp.Models
         {
             base.PrepareLoadedWeights();
             PrepareEngramWeights();
+            ReadTextGgufVisualBiases();
         }
 
         // ---------------------------------------------------------------- delayed hyper-connection gates

@@ -156,6 +156,22 @@ namespace TensorSharp.Graph
             return tensor;
         }
 
+        /// <summary>A new F32 tensor of <paramref name="x"/>'s values (F32) each rounded to BF16 (to nearest, ties to even; NaN and
+        /// infinities keep their bits: <see cref="QuantRounding.Bf16"/>): <see cref="GraphOp.Cast"/> to
+        /// <see cref="GraphFormat.BF16"/>. On the host here; executors with a device kernel override it.</summary>
+        protected virtual Tensor RoundToBf16(Tensor x, RunState run)
+        {
+            float[] v = HostFloats(x, run);
+            Parallel.For(0, (v.LongLength + 65535) / 65536, chunk =>
+            {
+                long first = chunk * 65536, end = Math.Min(v.LongLength, first + 65536);
+                for (long i = first; i < end; i++) v[i] = QuantRounding.Bf16(v[i]);
+            });
+            var tensor = new Tensor(Allocator, DType.Float32, x.Sizes);
+            tensor.SetElementsAsFloat(v);
+            return tensor;
+        }
+
         /// <summary><see cref="GraphOp.QuantRound"/> on the host (<see cref="QuantRounding"/>): x F32, its rows whole blocks.</summary>
         protected virtual Tensor QuantRound(Tensor x, int mode, RunState run)
         {

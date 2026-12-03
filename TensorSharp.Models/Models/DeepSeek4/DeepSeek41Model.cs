@@ -11,7 +11,7 @@ using TensorSharp.Runtime;
 namespace TensorSharp.Models
 {
     /// <summary>V4.1 text executor with its separately prepared vision companion.</summary>
-    public sealed class DeepSeek41Model : DeepSeek4Model, IVisionCapableModel, IMultimodalPromptExpander
+    public sealed class DeepSeek41Model : DeepSeek4Model, IVisionCapableModel, IMultimodalPromptExpander, IDeepSeek41Vision
     {
         private IntPtr _vision;
         private readonly CpuAllocator _visionAllocator = new(BlasEnum.DotNet);
@@ -153,6 +153,10 @@ namespace TensorSharp.Models
         {
             lock (NativeSync) { _visionQueue.Clear(); base.ResetKVCacheCore(); }
         }
+
+        int IDeepSeek41Vision.ImageTokenId => ImageTokenId;
+
+        Tensor IDeepSeek41Vision.EncodeImage(string path) => EncodeImage(path);
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(IMultimodalPromptContext context,
             List<ChatMessage> history, List<int> inputTokens)

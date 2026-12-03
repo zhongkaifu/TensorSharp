@@ -144,6 +144,14 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     public void ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItselfOverStages(string fixture)
         => AssertRowsIndependentOfCompanions(fixture, BackendType.Cpu, promptsApart: false, stages: 2);
 
+    /// <summary>The same over two whole-layer stages on ggml_cuda, a device each (the VMs' --layer-split): each stage's graph
+    /// runs every sequence's rows with V4.1's stage carry and KV-source mirrors per sequence.</summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [InlineData("v4")]
+    [InlineData("v41")]
+    public void ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItselfOverCudaStages(string fixture)
+        => AssertRowsIndependentOfCompanions(fixture, BackendType.GgmlCuda, promptsApart: false, stages: 2);
+
     /// <summary>V4.1 with its Engram tables gathered on the host (the real 1017's placement: its 135 GB table never fits a
     /// device), alone and over two stages: the host gather of a batched step reads each sequence's own token history.</summary>
     [Theory]
@@ -274,6 +282,98 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             output.WriteLine($"{fixture} {backend}: {width} requests a step vs alone: worst relL2 {worst:E3} over {alone.Count} outputs, " +
                 $"{bitEqual} bit-equal (bound {bound:E2})");
             Assert.True(worst <= bound, $"{fixture} {backend}: {width} requests a step answer {worst:E3} from the request alone (bound {bound:E2})");
+        }
+    }
+
+    /// <summary>
+    /// The step shapes a server builds besides lockstep batches: (a) a decoding request whose step also runs another request's
+    /// prompt chunk (a mixed step: its row is one column of the chunk's products), and (b) short prompts (40 tokens) batched 2,
+    /// 4 and 8 a step (few product tiles). The first request's logits against the request alone, printed per step: bit for
+    /// bit on the CPU executors (a row's products are its own there); on the GPU executors a quantized product's kernel and
+    /// reduction follow the step's column count (ggml-cuda: MMVQ for few columns, few-row MMQ / MMQ past per-type counts;
+    /// ggml-metal: mat-vec vs matrix kernels), so these rows round otherwise than alone (ggml_metal: a decode row beside a
+    /// 300-row prompt chunk 1.2e-3, V4.1 with BF16 sparse weights 4.8e-3), which DeepSeek's cache rounding and top-k
+    /// selections turn into the real-weight concurrency partings S4 measured. A batch-invariant quantized product is a kernel
+    /// (S5's); the GPU lanes are held to ten times their chunking spread here, which only a wrong row would cross.
+    /// </summary>
+    [Theory]
+    [InlineData("v4")]
+    [InlineData("v41")]
+    [InlineData("v41-bf16")]
+    public void ARowBesideAPromptChunkOrInShortBatchedPromptsAnswersAsAlone(string fixture)
+    {
+        BackendType backend = BackendOf("ggml");
+        using var _ = KvF16();
+        int promptLength = LongPrompt(fixture);
+        const int steps = 8, shortPrompt = 40;
+        int[] first = Tokens(promptLength, 0x3C6EF372u), other = Tokens(300, 0xA54FF53Au);
+        int[] fed = Tokens(steps, 0x510E527Fu), fedOther = Tokens(steps, 0x9B05688Cu);
+        using StandardDecoderModel model = Create(fixture, backend);
+        bool cpu = backend is BackendType.GgmlCpu or BackendType.Cpu;
+        double bound = cpu ? 0 : 10 * ChunkingBound(fixture, backend);
+        int run = 0;
+        List<float[]> Mixed(bool withOther)
+        {
+            run++;
+            string a = $"a{run}", b = $"b{run}";
+            model.EnsureSequenceSlot(a, promptLength + steps + 1);
+            var one = new float[1][];
+            Assert.True(model.TryForwardUnified(new[] { a }, new[] { first }, new[] { 0 }, one));
+            var rows = new List<float[]> { (float[])one[0].Clone() };
+            if (withOther) model.EnsureSequenceSlot(b, other.Length + steps + 1);
+            for (int k = 0; k < steps; k++)
+            {
+                if (!withOther)
+                    Assert.True(model.TryForwardUnified(new[] { a }, new[] { new[] { fed[k] } }, new[] { promptLength + k }, one));
+                else
+                {
+                    var two = new float[2][];
+                    int[] mine = k == 0 ? other : new[] { fedOther[k - 1] };
+                    Assert.True(model.TryForwardUnified(new[] { a, b }, new[] { new[] { fed[k] }, mine },
+                        new[] { promptLength + k, k == 0 ? 0 : other.Length + k - 1 }, two));
+                    one[0] = two[0];
+                }
+                rows.Add((float[])one[0].Clone());
+            }
+            model.OnSequenceReleased(a);
+            if (withOther) model.OnSequenceReleased(b);
+            return rows;
+        }
+        List<float[]> alone = Mixed(false), mixed = Mixed(true);
+        double worstMixed = Enumerable.Range(0, alone.Count).Max(i => RelL2(mixed[i], alone[i]));
+        output.WriteLine($"{fixture} {backend}: a decoding request beside another's 300-token prompt chunk (then both decoding) vs alone: " +
+            $"per step relL2 {string.Join(" ", Enumerable.Range(0, alone.Count).Select(i => RelL2(mixed[i], alone[i]).ToString("E1")))}, " +
+            $"{Enumerable.Range(0, alone.Count).Count(i => mixed[i].AsSpan().SequenceEqual(alone[i]))} of {alone.Count} bit-equal ({(cpu ? "bit for bit required" : $"sanity bound {bound:E2}")})");
+        Assert.True(worstMixed <= bound, $"{fixture} {backend}: beside a prompt chunk {worstMixed:E3} from the request alone (bound {bound:E2})");
+
+        int[][] prompts = Enumerable.Range(0, 8).Select(r => Tokens(shortPrompt, 0x1F83D9ABu + (uint)r * 977u)).ToArray();
+        List<float[]> Short(int width)
+        {
+            run++;
+            string[] ids = Enumerable.Range(0, width).Select(i => $"s{run}-{i}").ToArray();
+            foreach (string id in ids) model.EnsureSequenceSlot(id, shortPrompt + steps + 1);
+            var logits = new float[width][];
+            var rows = new List<float[]>();
+            Assert.True(model.TryForwardUnified(ids, prompts.Take(width).ToArray(), new int[width], logits));
+            rows.Add((float[])logits[0].Clone());
+            for (int k = 0; k < steps; k++)
+            {
+                Assert.True(model.TryForwardUnified(ids, Enumerable.Range(0, width).Select(m => new[] { fed[(k + m) % steps] }).ToArray(),
+                    Enumerable.Repeat(shortPrompt + k, width).ToArray(), logits));
+                rows.Add((float[])logits[0].Clone());
+            }
+            foreach (string id in ids) model.OnSequenceReleased(id);
+            return rows;
+        }
+        List<float[]> shortAlone = Short(1);
+        foreach (int width in new[] { 2, 4, 8 })
+        {
+            List<float[]> batched = Short(width);
+            double worst = Enumerable.Range(0, shortAlone.Count).Max(i => RelL2(batched[i], shortAlone[i]));
+            output.WriteLine($"{fixture} {backend}: {width} {shortPrompt}-token prompts a step vs alone: prompt step relL2 " +
+                $"{RelL2(batched[0], shortAlone[0]):E1}, worst {worst:E3} over {shortAlone.Count} outputs, " +
+                $"{Enumerable.Range(0, shortAlone.Count).Count(i => batched[i].AsSpan().SequenceEqual(shortAlone[i]))} bit-equal ({(cpu ? "bit for bit required" : $"sanity bound {bound:E2}")})");
+            Assert.True(worst <= bound, $"{fixture} {backend}: {width} short prompts a step {worst:E3} from the request alone (bound {bound:E2})");
         }
     }
 

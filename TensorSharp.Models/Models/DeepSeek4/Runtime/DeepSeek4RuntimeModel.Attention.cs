@@ -743,9 +743,21 @@ namespace TensorSharp.Models
             int keys = step.Op(GraphOp.Cast, stackalloc[] { step.View3(cache, _indexerDim, 1, padded, rowBytes, rowBytes, 0) },
                 stackalloc long[] { GraphFormat.F32 });                                                    // [d, 1, padded]
             int score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, mask });  // [padded, count]
-            int picks = step.Op(GraphOp.TopK, stackalloc[] { score }, stackalloc long[] { Math.Min(padded, _indexerTopK) });
+            int picks = RowPicks(step, score, Math.Min(padded, _indexerTopK));
             return step.Op(GraphOp.TopKMask, stackalloc[] { mask, picks, score }, stackalloc long[] { 1, 0, 0 });
         }
+
+        /// <summary>
+        /// Each row's <paramref name="k"/> best picks of <paramref name="score"/> [n, rows], as a contiguous I32 [k, rows]. TopK
+        /// lowers on GGML to argsort and a view of its first k columns: a strided tensor the IR takes for contiguous, so
+        /// <c>GraphStep.Cont</c> keeps it. ggml-vulkan declines a TopKMask over strided picks, which then ran on the CPU across
+        /// the backend boundary, and in a prompt chunk that selects, the rows after the first kept other cells than the managed
+        /// lane (V4 ggml_vulkan: its own chunking spread 0.24 against the legacy's 9.7e-3; V4.1's 6.4e-2). Copied contiguous
+        /// on the device that sorts them (ggml-vulkan copies I32 itself), the picks stay there: V4's spread 6.5e-4 (F32) and
+        /// 7.9e-3 (Q8_0), V4.1's 9.0e-3 and 1.4e-2. Elsewhere it is one copy of an already contiguous result.
+        /// </summary>
+        private protected static int RowPicks(GraphStep step, int score, int k)
+            => step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { score }, stackalloc long[] { k }));
 
         // ---------------------------------------------------------------- output
 

@@ -20,7 +20,7 @@ namespace TensorSharp.Models
     /// projects (<c>engram_wkv</c> / <c>engram_kv</c>) to one key per stream and a shared value; each stream's RMS-normed row
     /// (times <c>engram_q</c>) against its normed key (times <c>engram_k</c>; llama.cpp's layout folds both into
     /// <c>engram_gate</c>) gives the gate sigmoid(sign(s) sqrt(max(|s|, 1e-6))), s their dot over sqrt(n), and the stream
-    /// becomes x + value · gate. The table rows are gathered in the graph from the quantized table where it fits the device,
+    /// becomes x + value · gate. An image row takes none (gate 0; its history entry -1). The table rows are gathered in the graph from the quantized table where it fits the device,
     /// and on the host (dequantized, an F32 input; the table read through the file mapping, warmed in the background)
     /// otherwise.
     /// </summary>
@@ -119,6 +119,8 @@ namespace TensorSharp.Models
             int root = step.Op(GraphOp.Sqrt, stackalloc[] { step.Op(GraphOp.Clamp, stackalloc[] { magnitude }, default, stackalloc[] { EngramScoreFloor, float.MaxValue }) });
             int sign = step.Op(GraphOp.Div, score, step.Op(GraphOp.Clamp, stackalloc[] { magnitude }, default, stackalloc[] { float.Epsilon * 1e8f, float.MaxValue }));
             int gate = step.Op(GraphOp.Sigmoid, step.Op(GraphOp.Mul, sign, root));                           // [1, hc, rows]
+            // An image row (a span's rows, delimiters included) takes no Engram: its gate is zero (Multimodal.cs).
+            if (EngramTextMask(step) is int mask and >= 0) gate = step.Op(GraphOp.Mul, gate, mask);
             // value [n] times each stream's gate: [n, hc, rows] (a product over a unit axis: exact).
             int gated = step.Op(GraphOp.MulMat, step.Reshape(value, 1, n, rows), step.Reshape(gate, 1, hc, rows));
             return step.Reshape(step.Op(GraphOp.Add, x, gated), hc * n, rows);
@@ -152,11 +154,14 @@ namespace TensorSharp.Models
             int columns = (int)_engram.HashColumns;
             var ids = new int[(long)step.Rows * columns];
             long first = _engramWeights[e].FirstRow;
+            // An image row's history entry is -1: the n-grams of the text after it stop there (the legacy's image positions).
+            bool[] images = ImageRows(step);
             for (int s = 0; s < step.Sequences; s++)
             {
                 var state = (DeepSeek41State)step.SequenceState(s, layer);
                 int start = step.Starts[s], count = step.Counts[s], row = step.First[s];
-                for (int i = 0; i < count; i++) state.WriteHistory(start + i, _engram.CompressedId(tokens[row + i]));
+                for (int i = 0; i < count; i++)
+                    state.WriteHistory(start + i, images != null && images[row + i] ? -1 : _engram.CompressedId(tokens[row + i]));
                 _engram.HashLayer(e, start, count, state.ReadHistory, ids.AsSpan(row * columns, count * columns));
             }
             if (first != 0)
