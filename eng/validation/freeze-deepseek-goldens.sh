@@ -14,7 +14,8 @@
 #        elsewhere: cpu ggml_cpu, plus ggml_cuda / ggml_vulkan / cuda when named). Build first:
 #        TENSORSHARP_GGML_NO_UPDATE=1 dotnet build InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release -nodeReuse:false
 # Logs go to artifacts/deepseek-goldens/ (ignored). TS_TEST_FREEZE_PROVENANCE is recorded in every file; set it to the
-# commit and the ggml revision.
+# commit and the ggml revision. TS_TEST_FREEZE_DEEPSEEK_CASES (a comma list of case-name prefixes, e.g. v41v/ for stage
+# S7's vision cases) freezes only those cases, merged into the lanes' files beside the cases already frozen there.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

@@ -48,7 +48,7 @@ internal static class DeepSeekGoldens
     /// <summary>The fixtures: V4 and V4.1 with Q8_0 projections (the GGML lanes run them on their quantized-activation
     /// products, as real checkpoints), and the same values in F32 (<c>-f32</c>), where engines that agree in arithmetic agree to
     /// float rounding, so a later stage's bounds can be tight there.</summary>
-    internal static readonly string[] Fixtures = { "v4", "v41", "v4-f32", "v41-f32", "v41-dflash", "v41-f32-dflash" };
+    internal static readonly string[] Fixtures = { "v4", "v41", "v4-f32", "v41-f32", "v41-dflash", "v41-f32-dflash", "v41v" };
 
     internal static string Architecture(string fixture) => fixture.StartsWith("v41", StringComparison.Ordinal) ? "deepseek41" : "deepseek4";
 
@@ -70,8 +70,12 @@ internal static class DeepSeekGoldens
         "v41-f32-dflash" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false, dsparkTarget: true),
         // Serving checks only (not a goldens fixture): the 1017's BF16 compressors and indexer projections.
         "v41-bf16" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, bf16Sparse: true),
+        "v41v" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: true, vision: true),
         _ => throw new ArgumentOutOfRangeException(nameof(fixture)),
     };
+
+    /// <summary>Writes a vision case's companion (<see cref="Dsv41VisionFixture"/>) into <paramref name="dir"/>.</summary>
+    internal static string WriteCompanion(Dsv41VisionFixture.Kind kind, string dir) => Dsv41VisionFixture.Write(dir, kind);
 
     /// <summary>The V4.1 fixture's block output scale (<see cref="Dsv41PrefillSplitFixture.Write"/>): with the released attention
     /// geometry kept, a contracting stack keeps the lanes' and engines' rounding near its own size (the V4 fixture uses the
@@ -110,10 +114,10 @@ internal static class DeepSeekGoldens
     internal sealed record Result(List<float[]> Outputs, int[] Tokens = null, float[] Extra = null);
 
     /// <summary>A frozen case: the fixture, whether it loads a DSpark drafter (and which layout's), the lanes the legacy model
-    /// serves it on, the script of calls over one cache, and whether a DSpark case is frozen under V4.1's YOCO default too
-    /// (its drafter reads only layers after the replay layer, so the legacy keeps YOCO on with it).</summary>
+    /// serves it on, the script of calls over one cache, a vision case's companion, and whether a DSpark case is frozen under
+    /// V4.1's YOCO default too (its drafter reads only layers after the replay layer, so the legacy keeps YOCO on with it).</summary>
     internal sealed record CaseSpec(string Name, string Fixture, bool Drafter, Func<BackendType, bool> RunsOn, Func<ModelBase, Result> Script,
-        string DrafterLayout = V41Drafter, bool DrafterKeepsYoco = false)
+        Dsv41VisionFixture.Kind? Companion = null, string DrafterLayout = V41Drafter, bool DrafterKeepsYoco = false)
     {
         /// <summary>Whether a V4.1 case is frozen twice on a GGML lane (exact, and as served by default).</summary>
         public bool HasYocoVariant => IsV41(Fixture) && (!Drafter || DrafterKeepsYoco);
@@ -126,6 +130,11 @@ internal static class DeepSeekGoldens
     /// "cannot run 15 routed-expert tensor(s) ... is F32 (GPU-resident)"), so the cuda lane holds the Q8_0 fixtures only.</summary>
     private static bool NotDirectCuda(BackendType b) => b != BackendType.Cuda;
     private static bool GgmlNotDirectCuda(BackendType b) => GgmlOnly(b) && b != BackendType.Cuda;
+    /// <summary>The vision cases: legacy V4.1's companion runs on ggml_cpu, ggml_metal and ggml_cuda only (its managed and
+    /// direct-CUDA executors throw ObjectDisposedException in LoadVisionEncoder: no native text handle; on ggml_vulkan its encoder
+    /// asks for F32 operands, which ggml-vulkan's supports_op refuses: "backend does not support MUL_MAT";
+    /// docs/design/deepseek-unified.md D13).</summary>
+    private static bool VisionLanes(BackendType b) => b is BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.GgmlCuda;
 
     /// <summary>
     /// The cases (positions are absolute; the V4.1 window is 128 and its micro-batch 256 on every Mac lane; V4's micro-batch is
@@ -163,25 +172,25 @@ internal static class DeepSeekGoldens
         // Stage S6 (the runtime's DSpark): V4's drafter (the legacy native drafter on ggml_cpu through its test seam; the
         // shipped model drafts V4 on ggml_cuda) and the 1017's dflash export (its targets after the YOCO replay layer, a
         // 200-token prompt past YOCO's keep).
-        new("v4/dspark", "v4", true, GgmlCpuOnly, m => DsparkScript(m, Dsv4DsparkFixture.BlockSize, 40), V4Drafter),
-        new("v4/dspark-greedy", "v4", true, GgmlCpuOnly, m => DsparkGreedyScript(m, Dsv4DsparkFixture.BlockSize), V4Drafter),
-        new("v41/dflash", "v41-dflash", true, GgmlCpuOnly, m => DsparkScript(m, Dsv41DflashFixture.BlockSize, 200), DflashDrafter, DrafterKeepsYoco: true),
-        new("v41/dflash-greedy", "v41-dflash", true, GgmlCpuOnly, m => DsparkGreedyScript(m, Dsv41DflashFixture.BlockSize, 200), DflashDrafter,
+        new("v4/dspark", "v4", true, GgmlCpuOnly, m => DsparkScript(m, Dsv4DsparkFixture.BlockSize, 40), DrafterLayout: V4Drafter),
+        new("v4/dspark-greedy", "v4", true, GgmlCpuOnly, m => DsparkGreedyScript(m, Dsv4DsparkFixture.BlockSize), DrafterLayout: V4Drafter),
+        new("v41/dflash", "v41-dflash", true, GgmlCpuOnly, m => DsparkScript(m, Dsv41DflashFixture.BlockSize, 200), DrafterLayout: DflashDrafter, DrafterKeepsYoco: true),
+        new("v41/dflash-greedy", "v41-dflash", true, GgmlCpuOnly, m => DsparkGreedyScript(m, Dsv41DflashFixture.BlockSize, 200), DrafterLayout: DflashDrafter,
             DrafterKeepsYoco: true),
         // The drafter alone, each block after a fresh prefill of a fixed context in one call: an engine's drafts after a verify
         // follow its trunk's verify-call numerics (the legacy's ring row of a position written by a 6-row verify or a 1-row step
         // is not the one a prompt call writes: 2e-2 chunking spread), so these hold the drafter where both engines read the
         // same call.
-        new("v4/dspark-fresh", "v4", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv4DsparkFixture.BlockSize, 40), V4Drafter),
+        new("v4/dspark-fresh", "v4", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv4DsparkFixture.BlockSize, 40), DrafterLayout: V4Drafter),
         new("v41/dspark-fresh", "v41", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DsparkFixture.BlockSize, 40)),
-        new("v41/dflash-fresh", "v41-dflash", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DflashFixture.BlockSize, 200), DflashDrafter,
+        new("v41/dflash-fresh", "v41-dflash", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DflashFixture.BlockSize, 200), DrafterLayout: DflashDrafter,
             DrafterKeepsYoco: true),
         // The same over the F32 targets and drafters, where engines that agree in arithmetic agree to float rounding: the drafter
         // gate's strict lane (on Q8_0 the trunks' own ~2e-2 apart move the drafter's features, and its choices with them).
-        new("v4-f32/dspark-fresh", "v4-f32", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv4DsparkFixture.BlockSize, 40), V4DrafterF32),
+        new("v4-f32/dspark-fresh", "v4-f32", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv4DsparkFixture.BlockSize, 40), DrafterLayout: V4DrafterF32),
         new("v41-f32/dspark-fresh", "v41-f32", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DsparkFixture.BlockSize, 40)),
         new("v41-f32/dflash-fresh", "v41-f32-dflash", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DflashFixture.BlockSize, 200),
-            DflashDrafterF32, DrafterKeepsYoco: true),
+            DrafterLayout: DflashDrafterF32, DrafterKeepsYoco: true),
         new("v4-f32/decode", "v4-f32", false, NotDirectCuda, DecodeScript),
         new("v4-f32/sparse", "v4-f32", false, NotDirectCuda, m => LongScript(m, "v4-f32", null)),
         new("v4-f32/steps-uneven", "v4-f32", false, NotDirectCuda, m => LongScript(m, "v4-f32", new[] { 37, 300 })),
@@ -190,6 +199,15 @@ internal static class DeepSeekGoldens
         new("v41-f32/steps-uneven", "v41-f32", false, NotDirectCuda, m => LongScript(m, "v41-f32", new[] { 37, 300 })),
         new("v41-f32/steps-aligned", "v41-f32", false, NotDirectCuda, m => LongScript(m, "v41-f32", new[] { 256, 512 })),
         new("v41-f32/rewind", "v41-f32", false, GgmlNotDirectCuda, RewindScript),
+        new("v41v/tower-f32", "v41v", false, VisionLanes, TowerScript, Dsv41VisionFixture.Kind.CompanionF32),
+        new("v41v/tower-bf16", "v41v", false, VisionLanes, TowerScript, Dsv41VisionFixture.Kind.CompanionBf16),
+        new("v41v/tower-mmproj", "v41v", false, VisionLanes, TowerScript, Dsv41VisionFixture.Kind.Mmproj),
+        new("v41v/image", "v41v", false, VisionLanes, ImageScript, Dsv41VisionFixture.Kind.Mmproj),
+        new("v41v/image-companion", "v41v", false, VisionLanes, ImageScript, Dsv41VisionFixture.Kind.CompanionBf16),
+        new("v41v/image-f32", "v41v", false, VisionLanes, ImageScript, Dsv41VisionFixture.Kind.CompanionF32),
+        new("v41v/image-greedy", "v41v", false, VisionLanes, ImageGreedyScript, Dsv41VisionFixture.Kind.Mmproj),
+        new("v41v/image-calls", "v41v", false, VisionLanes, ImageCallsScript, Dsv41VisionFixture.Kind.Mmproj),
+        new("v41v/image-rewind", "v41v", false, VisionLanes, ImageRewindScript, Dsv41VisionFixture.Kind.Mmproj),
     };
 
     internal const int DecodeSteps = 8;
@@ -404,18 +422,178 @@ internal static class DeepSeekGoldens
         return new Result(outputs, plain.Concat(new[] { (int)decoder.TokensDrafted, (int)decoder.TokensAccepted }).ToArray());
     }
 
+    // ---------------------------------------------------------------- vision (stage S7)
+
+    /// <summary>What a vision script needs from the model under test: the tower's span rows of an image's patches (START, each
+    /// merged row and a NEWLINE, END; [rows * text width]) and the queueing of span rows at a forward row. The legacy and the
+    /// runtime models register theirs (<see cref="VisionOf"/>).</summary>
+    internal sealed record VisionAccess(Func<float[], int, int, float[]> Encode, Action<float[], int, int> Queue);
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ModelBase, VisionAccess> s_vision = new();
+
+    internal static void RegisterVision(ModelBase model, VisionAccess access) => s_vision.AddOrUpdate(model, access);
+
+    private static VisionAccess VisionOf(ModelBase model)
+        => s_vision.TryGetValue(model, out VisionAccess access) ? access
+            : throw new InvalidOperationException($"{model.GetType().Name} has no vision access registered for a vision case");
+
+    /// <summary>The text ids' logits (ids 0..255): the vision fixture's other ids have zero output rows, so their logits are
+    /// exactly 0 (checked) and these are the whole answer.</summary>
+    internal static float[] TextLogits(float[] logits)
+    {
+        if (logits.Length == Dsv41PrefillSplitFixture.Vocab) return (float[])logits.Clone();
+        Assert.Equal(Dsv41PrefillSplitFixture.VisionVocab, logits.Length);
+        for (int i = Dsv41PrefillSplitFixture.Vocab; i < logits.Length; i++)
+            if (logits[i] != 0f) Assert.Fail($"logit {i} is {logits[i]}: the vision fixture's ids past {Dsv41PrefillSplitFixture.Vocab} have zero output rows");
+        return logits[..Dsv41PrefillSplitFixture.Vocab];
+    }
+
+    /// <summary>A forward of <paramref name="tokens"/> whose image placeholders carry <paramref name="images"/>' span rows,
+    /// each queued at its offset in this call; returns the text logits.</summary>
+    private static float[] ForwardWithImages(ModelBase model, int[] tokens, params (int Offset, float[] Rows)[] images)
+    {
+        VisionAccess vision = VisionOf(model);
+        foreach (var (offset, rows) in images)
+        {
+            int count = rows.Length / Dsv41VisionFixture.TextDim;
+            for (int i = 0; i < count; i++) Assert.Equal(Dsv41PrefillSplitFixture.ImageToken, tokens[offset + i]);
+            vision.Queue(rows, count, offset);
+        }
+        return TextLogits(model.Forward(tokens));
+    }
+
+    /// <summary>Text ids, then <paramref name="spanRows"/> image placeholders, then text ids: (tokens, the span's offset).</summary>
+    private static (int[] Tokens, int Offset) WithSpan(int[] before, int spanRows, int[] after)
+    {
+        var tokens = new int[before.Length + spanRows + after.Length];
+        before.CopyTo(tokens, 0);
+        Array.Fill(tokens, Dsv41PrefillSplitFixture.ImageToken, before.Length, spanRows);
+        after.CopyTo(tokens, before.Length + spanRows);
+        return (tokens, before.Length);
+    }
+
+    private static float[] EncodeImage(ModelBase model, int index)
+    {
+        var (rows, columns, seed) = Dsv41VisionFixture.Images[index];
+        float[] span = VisionOf(model).Encode(Dsv41VisionFixture.Patches(rows, columns, seed), rows, columns);
+        Assert.Equal(Dsv41VisionFixture.SpanRows(rows, columns) * Dsv41VisionFixture.TextDim, span.Length);
+        Assert.All(span, v => Assert.True(float.IsFinite(v), "a non-finite image row value"));
+        return span;
+    }
+
+    /// <summary><c>tower-*</c>: every test image's span rows (each row an output of the text width).</summary>
+    private static Result TowerScript(ModelBase model)
+    {
+        var outputs = new List<float[]>();
+        for (int i = 0; i < Dsv41VisionFixture.Images.Length; i++)
+        {
+            float[] span = EncodeImage(model, i);
+            for (int r = 0; r < span.Length / Dsv41VisionFixture.TextDim; r++)
+                outputs.Add(span[(r * Dsv41VisionFixture.TextDim)..((r + 1) * Dsv41VisionFixture.TextDim)]);
+        }
+        return new Result(outputs);
+    }
+
+    /// <summary>The image prompt: 20 text ids, the first image's span, 12 text ids.</summary>
+    private static (int[] Tokens, int Offset, float[] Span) ImagePrompt(ModelBase model)
+    {
+        float[] span = EncodeImage(model, 0);
+        var (tokens, offset) = WithSpan(Tokens(20, 0x27D4EB2Fu), span.Length / Dsv41VisionFixture.TextDim, Tokens(12, 0x165667B1u));
+        return (tokens, offset, span);
+    }
+
+    /// <summary><c>image*</c>: the image prompt in one call, then 8 decode steps.</summary>
+    private static Result ImageScript(ModelBase model)
+    {
+        var (tokens, offset, span) = ImagePrompt(model);
+        int[] decode = Tokens(DecodeSteps, 0xD3A2646Cu);
+        model.ResetKVCache();
+        var outputs = new List<float[]> { ForwardWithImages(model, tokens, (offset, span)) };
+        foreach (int t in decode) outputs.Add(TextLogits(model.Forward(new[] { t })));
+        return new Result(outputs);
+    }
+
+    /// <summary><c>image-greedy</c>: the image prompt, then 24 greedy steps over the text ids.</summary>
+    private static Result ImageGreedyScript(ModelBase model)
+    {
+        var (tokens, offset, span) = ImagePrompt(model);
+        model.ResetKVCache();
+        float[] last = ForwardWithImages(model, tokens, (offset, span));
+        var outputs = new List<float[]> { last };
+        var chosen = new int[24];
+        for (int i = 0; i < chosen.Length; i++)
+        {
+            chosen[i] = ArgMax(last);
+            last = TextLogits(model.Forward(new[] { chosen[i] }));
+            outputs.Add(last);
+        }
+        return new Result(outputs, chosen);
+    }
+
+    /// <summary><c>image-greedy</c> teacher-forced: the image prompt, then <paramref name="tokens"/> one at a time (the frozen
+    /// greedy tokens), every logit row kept; Tokens are <paramref name="tokens"/>.</summary>
+    internal static Result ImageGreedyTeacherForced(ModelBase model, int[] tokens)
+    {
+        var (prompt, offset, span) = ImagePrompt(model);
+        model.ResetKVCache();
+        var outputs = new List<float[]> { ForwardWithImages(model, prompt, (offset, span)) };
+        foreach (int t in tokens) outputs.Add(TextLogits(model.Forward(new[] { t })));
+        return new Result(outputs, tokens);
+    }
+
+    /// <summary><c>image-calls</c>: a 200-token text call (past YOCO's keep), then a call of the second image's span and 30 text
+    /// ids, then a call of 6 text ids, the third image's span and 4 text ids, then 6 decode steps: image spans after text, in
+    /// later calls, and the Engram history across them.</summary>
+    private static Result ImageCallsScript(ModelBase model)
+    {
+        float[] second = EncodeImage(model, 1), third = EncodeImage(model, 2);
+        int[] text = Tokens(200, 0x9E3779B9u);
+        var (call2, at2) = WithSpan(Array.Empty<int>(), second.Length / Dsv41VisionFixture.TextDim, Tokens(30, 0x7FEB352Du));
+        var (call3, at3) = WithSpan(Tokens(6, 0x846CA68Bu), third.Length / Dsv41VisionFixture.TextDim, Tokens(4, 0x2545F491u));
+        model.ResetKVCache();
+        var outputs = new List<float[]>
+        {
+            TextLogits(model.Forward(text)),
+            ForwardWithImages(model, call2, (at2, second)),
+            ForwardWithImages(model, call3, (at3, third)),
+        };
+        foreach (int t in Tokens(6, 0x1B873593u)) outputs.Add(TextLogits(model.Forward(new[] { t })));
+        return new Result(outputs);
+    }
+
+    /// <summary><c>image-rewind</c>: 30 text ids, the first image's span and 40 text ids in one call, 4 decode steps; a rewind to
+    /// 30 (before the span); the span again with 8 other text ids in one call, then 4 decode steps.</summary>
+    private static Result ImageRewindScript(ModelBase model)
+    {
+        float[] span = EncodeImage(model, 0);
+        int spanRows = span.Length / Dsv41VisionFixture.TextDim;
+        int[] before = Tokens(30, 0x85EBCA6Bu);
+        var (prompt, offset) = WithSpan(before, spanRows, Tokens(40, 0xC2B2AE35u));
+        var (again, againOffset) = WithSpan(Array.Empty<int>(), spanRows, Tokens(8, 0x27D4EB2Fu));
+        int[] decode = Tokens(8, 0x165667B1u);
+        model.ResetKVCache();
+        var outputs = new List<float[]> { ForwardWithImages(model, prompt, (offset, span)) };
+        for (int i = 0; i < 4; i++) outputs.Add(TextLogits(model.Forward(new[] { decode[i] })));
+        Assert.True(model.TryTruncateKVCache(before.Length), $"the rewind to {before.Length} (before the image span) was refused");
+        outputs.Add(ForwardWithImages(model, again, (againOffset, span)));
+        for (int i = 4; i < 8; i++) outputs.Add(TextLogits(model.Forward(new[] { decode[i] })));
+        return new Result(outputs);
+    }
+
     /// <summary>The KV cache type every case runs with (flow-scoped, so no other test sees it); legacy DeepSeek stores F16.</summary>
     internal const KvCacheDtype CaseKvDtype = KvCacheDtype.F16;
 
     // ---------------------------------------------------------------- the store
 
     /// <summary>A frozen case on one lane: the fixture (and drafter) it ran on, the KV cache type, its outputs and tokens.</summary>
-    internal sealed record Case(string Lane, string FixtureSha256, string DrafterSha256, string KvDtype, Frozen[] Outputs, int[] Tokens, float[] Extra);
+    internal sealed record Case(string Lane, string FixtureSha256, string DrafterSha256, string KvDtype, Frozen[] Outputs, int[] Tokens, float[] Extra,
+        string CompanionSha256 = null);
 
-    internal static JsonObject CaseJson(string fixtureSha, string drafterSha, Result result) => new()
+    internal static JsonObject CaseJson(string fixtureSha, string drafterSha, Result result, string companionSha = null) => new()
     {
         ["fixtureSha256"] = fixtureSha,
         ["drafterSha256"] = drafterSha,
+        ["companionSha256"] = companionSha,
         ["kvDtype"] = CaseKvDtype.ToString(),
         ["tokens"] = result.Tokens == null ? null : new JsonArray(result.Tokens.Select(t => (JsonNode)t).ToArray()),
         ["extra"] = result.Extra == null ? null : new JsonArray(result.Extra.Select(v => (JsonNode)(double)v).ToArray()),
@@ -449,8 +627,9 @@ internal static class DeepSeekGoldens
             float[] extra = v.TryGetProperty("extra", out JsonElement ex) && ex.ValueKind == JsonValueKind.Array
                 ? ex.EnumerateArray().Select(x => (float)x.GetDouble()).ToArray() : null;
             string drafter = v.TryGetProperty("drafterSha256", out JsonElement d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
+            string companion = v.TryGetProperty("companionSha256", out JsonElement cs) && cs.ValueKind == JsonValueKind.String ? cs.GetString() : null;
             parsed[c.Name] = new Case(lane, v.GetProperty("fixtureSha256").GetString(), drafter, v.GetProperty("kvDtype").GetString(),
-                v.GetProperty("outputs").EnumerateArray().Select(Frozen.FromJson).ToArray(), tokens, extra);
+                v.GetProperty("outputs").EnumerateArray().Select(Frozen.FromJson).ToArray(), tokens, extra, companion);
         }
         return parsed;
     }
@@ -523,7 +702,8 @@ internal static class DeepSeekGoldens
     /// rule of docs/design/deepseek-unified.md section 6.1 instead, from the frozen logits). Returns a line saying what was
     /// checked.
     /// </summary>
-    internal static string Check(Case frozen, string caseName, string fixtureSha, string drafterSha, Result got, bool bytes, double bound)
+    internal static string Check(Case frozen, string caseName, string fixtureSha, string drafterSha, Result got, bool bytes, double bound,
+        string companionSha = null)
     {
         Assert.True(frozen != null, $"no frozen legacy output for {caseName} on this backend (lanes: {string.Join("; ", Lanes)}); " +
             "freeze this lane with eng/validation/freeze-deepseek-goldens.sh");
@@ -531,6 +711,7 @@ internal static class DeepSeekGoldens
             $"{caseName}: the synthetic fixture is not the one the legacy outputs were frozen from ({fixtureSha} vs {frozen.FixtureSha256}); " +
             "a fixture generator change needs new reference outputs");
         Assert.True(frozen.DrafterSha256 == drafterSha, $"{caseName}: the drafter is not the one the outputs were frozen with");
+        Assert.True(frozen.CompanionSha256 == companionSha, $"{caseName}: the vision companion is not the one the outputs were frozen with");
         Assert.Equal(frozen.Outputs.Length, got.Outputs.Count);
         double worstL2 = 0, worstMax = 0;
         for (int i = 0; i < got.Outputs.Count; i++)

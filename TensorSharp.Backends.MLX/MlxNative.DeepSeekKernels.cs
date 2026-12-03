@@ -190,6 +190,24 @@ y[gid] = sum;
             }
         }
 
+        private const string RoundBf16Source = @"
+const uint gid = thread_position_in_grid.x;
+if (gid >= (uint)x_shape[0]) return;
+y[gid] = tsq_bf16(x[gid]);
+";
+
+        private static MlxFastMetalKernel roundBf16Kernel;
+
+        /// <summary>GraphOp.Cast to BF16: x, a 1-D array of <paramref name="values"/> F32 values, each rounded to BF16 (ties to
+        /// even), as F32.</summary>
+        internal static MlxArray RoundBf16(MlxArray x, int values)
+        {
+            MlxFastMetalKernel kernel = DeepSeekKernel(ref roundBf16Kernel, "tensorsharp_graph_round_bf16", new[] { "x" }, new[] { "y" },
+                RoundBf16Source, QuantRoundHeader);
+            return RunGraphKernel(kernel, new[] { x }, new[] { (new[] { values }, "y") }, Array.Empty<(string, int)>(),
+                Math.Max(1, values), 1, 256, "RoundBf16")[0];
+        }
+
         /// <summary>GraphOp.QuantRound over x, a 1-D array of <paramref name="values"/> F32 values (whole blocks); the result
         /// in <paramref name="shape"/>.</summary>
         internal static MlxArray QuantRound(MlxArray x, int[] shape, long values, int mode)

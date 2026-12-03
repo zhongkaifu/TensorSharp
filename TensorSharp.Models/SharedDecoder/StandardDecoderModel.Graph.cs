@@ -1890,7 +1890,9 @@ namespace TensorSharp.Models
                     // last reader, so a step that emits differently (other outputs, another stage) must not share it.
                     string floored = attentionFloors == null ? $"{attentionFloor > 0}" : string.Concat(Array.ConvertAll(attentionFloors, f => f > 0 ? '1' : '0'));
                     kind = $"{rows}|{slots.Length}|{snapshots}|{floored}|{emit.Method.MetadataToken}|{string.Join(",", counts)}|{shape}|{EmissionVariant(counts, starts)}" +
-                        RingWrapVariant(counts, starts) + RowReplayVariant(slots, counts, starts) + (FloatProductsForTests ? "|f32" : "");
+                        RingWrapVariant(counts, starts) + RowReplayVariant(slots, counts, starts) + (FloatProductsForTests ? "|f32" : "") +
+                        // A family that tells a forward's media rows from its token rows (StreamInputReadsMediaRows) emits them apart.
+                        (InjectedRowsOfStep(rows, slots.Length) != null ? "|media" : "");
                     // A decode step that could advance runs as the recorded program instead, so it is kept for the next
                     // step to advance (a streamed step keeps nothing: decode would re-emit every node of every step).
                     if (_streamedKinds.Contains(kind) && !advance)
@@ -2786,6 +2788,7 @@ namespace TensorSharp.Models
             string kind = $"{span}|{rows}|{slots.Length}|{request.RecurrentSnapshots}|{string.Join(",", counts)}|{request.Shape}|" +
                           $"{request.LastRowLogits}|{request.AllRowLogits}|{request.CaptureFinal}|{string.Join(",", request.CaptureLayers)}|" +
                           $"{request.PositionTable != null}|{EmissionVariant(counts, starts)}" + RingWrapVariant(counts, starts) +
+                          (InjectedRowsOfStep(rows, slots.Length) != null ? "|media" : "") +
                           // What else the steps' row pruning reads (PlanRowPruning): a kind's template frees what its steps emit.
                           $"|{request.LastRowHidden}|{KvSharedTailPruningDisabledForTests}|{LastLayerPruningDisabledForTests}";
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
@@ -4168,7 +4171,7 @@ namespace TensorSharp.Models
                 selected = EmitGivenRoutes(step, layer);
             else
             {
-                int ranked = router.SelectionBias != null ? step.Op(GraphOp.Add, probs, step.Weight(router.SelectionBias)) : probs;
+                int ranked = router.SelectionBias != null ? step.Op(GraphOp.Add, probs, EmitSelectionBias(step, layer, router)) : probs;
                 selected = step.Op(GraphOp.TopK, stackalloc[] { ranked }, stackalloc long[] { k });     // [K, rows]
             }
             weights = step.Op(GraphOp.GetRows, step.Reshape(probs, 1, ExpertCountOf(layer), rows), selected); // [1, K, rows]
@@ -4187,6 +4190,14 @@ namespace TensorSharp.Models
             else if (router.WeightScale != 1f)
                 weights = step.Op(GraphOp.Scale, stackalloc[] { weights }, default, stackalloc[] { router.WeightScale });
         }
+
+        /// <summary>
+        /// The selection bias MoE layer <paramref name="layer"/> ranks its scores with (<see cref="ExpertRouter.SelectionBias"/>):
+        /// what <see cref="EmitRouter"/> adds to the scores and the routing regions' extra input. Default: the weight [E]. A family
+        /// whose rows rank with different biases returns one per row, [E, rows] (DeepSeek V4.1's image rows, which rank with the
+        /// vision checkpoint's <c>exp_probs_b_vl</c>); called once for the region and once for the router, it emits the bias once.
+        /// </summary>
+        protected virtual int EmitSelectionBias(GraphStep step, int layer, in ExpertRouter router) => step.Weight(router.SelectionBias);
 
         /// <summary>The routing regions' parameters past (K, renormalize) and their extra inputs for a non-default router
         /// (<see cref="GraphMoeRoutingParams"/>); empty for the default one, whose regions are unchanged.</summary>
@@ -4220,7 +4231,7 @@ namespace TensorSharp.Models
             bool hosted = IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts;
             (long[] regionIp, float[] regionFp) = RoutingRegionParams(router, limit, k);
             // The regions read the routes' extra inputs after their own (GraphMoeRoutingParams).
-            int bias = router.SelectionBias != null ? step.Weight(router.SelectionBias) : -1;
+            int bias = router.SelectionBias != null ? EmitSelectionBias(step, layer, router) : -1;
             // Experts on the device: routing and experts are one region an executor may run with its own MoE kernels
             // (MLX keeps the top-K on the device instead of reading the logits back every layer).
             bool region = !hosted;

@@ -41,6 +41,7 @@
 #include "ggml-impl.h"
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml_ops_attention_precision.h"
+#include "ggml_ops_matmul_precision.h"
 #if defined(TSG_GGML_USE_CUDA)
 #include "tsg_inkling_fused.h"
 #endif
@@ -354,6 +355,10 @@ namespace
         std::deque<tsg_inkling_conv_batch> inkling_conv_batches;
         int inkling_nodes = 0;
         void* inkling_capture = nullptr;   // the whole run as one CUDA graph (tsg_inkling_compute)
+        // TensorSharp's exact F32 products (weight_product's lowering of an F32 operand request, and the tiled F32 SGEMM of an
+        // exact attention over more than TSG_PRECISION_DECODE_COLUMNS queries): their cuBLAS scratch grows on demand, which a
+        // CUDA stream capture cannot do, so such a graph is never captured.
+        bool exact_products = false;
 #endif
         // A modulation or gated residual of this graph ran its ops because its segment table is not one the fused kernels
         // take (more than tsg_h3_fused_max_segments(), or not on the host): MiniMax-H3's native DiT then builds the whole
@@ -479,9 +484,42 @@ namespace
     /// (TSGgml_BonsaiRegisterWeight, keyed by those bytes) reads x rotated, as Qwen35Model's graphs do
     /// (tsg::bonsai_mul_mat); every product of one input under one transform shares the rotation. A decode-size product of
     /// a float matrix on ggml-cuda runs each row as a one-column product (row_invariant_decode). <paramref name="prec"/>:
-    /// the accumulation precision the op asked for (0: ggml's default), set on the product itself.
-    ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0)
+    /// the accumulation precision the op asked for (0: ggml's default), set on the product itself; <paramref name="srcPrec"/>:
+    /// the smallest precision x may be converted to inside it (ggml_prec_set_src on src[1]; 0: ggml's default). On ggml_cuda,
+    /// whose supports_op refuses an F32 operand request (Ampere and newer), an F32 request runs as TensorSharp's exact F32
+    /// product on the fused-op backend (tsg_matmul_require_f32: cuBLAS at full F32, the legacy DeepSeek V4.1 engines'
+    /// precise_matmul).
+#if defined(TSG_GGML_USE_CUDA)
+    ggml_backend_t inkling_backend();
+#endif
+    ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0, int srcPrec = 0)
     {
+        if (srcPrec != 0)
+        {
+            // The product exactly as ggml runs it, with both precisions on it (a TensorSharp product, a mat-vec split or a
+            // CPU weight product would not carry the request).
+            ggml_tensor* r = ggml_mul_mat(g->ctx, w, x);
+            if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
+#if defined(TSG_GGML_USE_CUDA)
+            if (g_backend_type == BACKEND_TYPE_CUDA && srcPrec == GGML_PREC_F32)
+            {
+                if (inkling_backend() != nullptr)
+                {
+                    tsg_matmul_require_f32(g->ctx, r);
+                    g->owned_nodes++;   // the graph runs on the fused-op backend, which launches the exact product
+                    g->exact_products = true;
+                    return r;
+                }
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "[graph builder] an F32-operand product on ggml_cuda found no fused-op backend for "
+                                         "TensorSharp's exact F32 product: it runs as ggml's (F32 accumulation, TF32 operands)\n");
+                return r;
+            }
+#endif
+            ggml_prec_set_src(r, static_cast<ggml_prec>(srcPrec), 1);
+            return r;
+        }
         // The step's rows, as its weight products read them (a product of two activations, as Qwen4Exp's hyper-connection
         // outer product of [1, n, rows] by [1, hc, rows], reads hc columns a row).
         if (row_invariant_decode())
@@ -1354,7 +1392,8 @@ namespace
         case OP_MUL_MAT:
         {
             need(2);
-            return weight_product(g, src(0), src(1), static_cast<int>(ipar(0, 0)));
+            return weight_product(g, src(0), src(1), static_cast<int>(ipar(slots::mul_mat::IP_ACC_PRECISION, 0)),
+                                  static_cast<int>(ipar(slots::mul_mat::IP_SRC_PRECISION, 0)));
         }
         case OP_MUL_MAT_ID: need(3); return experts_product(g, src(0), src(1), src(2));
         case OP_SILU: need(1); return ggml_silu(ctx, src(0));
@@ -1677,6 +1716,8 @@ namespace
         ggml_tensor* out = capacity > 0 ? tsg_attention_f32_sparse(ctx, q, k, v, mask, sinks, scale, capacity)
                                         : tsg_attention_f32(ctx, q, k, v, mask, sinks, scale);   // [Dv, H, T, B]: flash attention's layout
         g->owned_nodes++;   // the graph runs on the fused-op backend, which launches the attention's own kernels
+        // Past the decode-class query count the dense form is tiled F32 SGEMM (tsg_matmul_f32 nodes; attention_impl).
+        if (capacity == 0 && q->ne[1] > TSG_PRECISION_DECODE_COLUMNS) g->exact_products = true;
         return out;
 #else
         (void) g; (void) q; (void) k; (void) v; (void) mask; (void) sinks; (void) scale; (void) width;
@@ -3833,7 +3874,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
                 status = graph_compute_profiled(inkling_backend(), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill");
             else if (tsg_inkling_event_profile_enabled() && !g->replayable)
                 status = tsg_inkling_event_profile(inkling_backend(), graph_backend(g), g->graph);
-            else if ((capture || tsg_inkling_event_profile_enabled()) && g->replayable)
+            else if ((capture || tsg_inkling_event_profile_enabled()) && g->replayable && !g->exact_products)
             {
                 if (g->inkling_capture == nullptr) g->inkling_capture = tsg_inkling_capture_new();
                 // TS_INKLING_CAPTURE_WARMUP: runs before the capture (default 0: a relaxed capture lets the first run size ggml-cuda's

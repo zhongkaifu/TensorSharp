@@ -84,28 +84,54 @@ internal static class Dsv41PrefillSplitFixture
     /// GPU backends' products of BF16 weights round their activations on tiles once a step has several rows.</para>
     /// <para><paramref name="dsparkTarget"/> adds the target's record of its DSpark drafter (<c>deepseek41.dspark.*</c>, the 1017
     /// checkpoints' keys a llama.cpp <c>dflash</c> export reads its noise token and Markov rank from) for
-    /// <see cref="Dsv41DflashFixture"/>: metadata only, the weights are the same.</para></summary>
-    public static string Write(string dir, float outputGain = 1f, bool quantized = true, bool bf16Sparse = false, bool dsparkTarget = false)
+    /// <see cref="Dsv41DflashFixture"/>: metadata only, the weights are the same.</para>
+    /// <para><paramref name="vision"/> writes the variant a vision companion attaches to (<see cref="Dsv41VisionFixture"/>): the
+    /// released 129,280-id vocabulary with the image placeholder at <see cref="ImageToken"/> (ids past the text fixture's 256
+    /// have zero embedding and output rows, so their logits are exactly 0 and the text ids' logits are the whole answer), the
+    /// visual router biases (<c>blk.N.exp_probs_b_vl.bias</c>, llama.cpp's layout for its mmproj) and the basename / version
+    /// an mmproj pairs with. Everything else is the text fixture's values.</para></summary>
+    public static string Write(string dir, float outputGain = 1f, bool quantized = true, bool bf16Sparse = false, bool dsparkTarget = false,
+        bool vision = false)
     {
         Directory.CreateDirectory(dir);
         string name = outputGain == 1f ? "deepseek41-prefill-split" : $"deepseek41-prefill-split-gain{outputGain:0.###}";
-        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (bf16Sparse ? "-bf16sparse" : "") + (dsparkTarget ? "-dspark" : "") + ".gguf");
-        List<Tensor> tensors = Tensors(outputGain, quantized);
+        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (vision ? "-vision" : "") + (bf16Sparse ? "-bf16sparse" : "")
+            + (dsparkTarget ? "-dspark" : "") + ".gguf");
+        List<Tensor> tensors = Tensors(outputGain, quantized, vision);
         if (bf16Sparse)
             foreach (Tensor t in tensors)
                 if (t.Name.EndsWith(".attn_compressor_kv.weight", StringComparison.Ordinal) || t.Name.EndsWith(".attn_compressor_gate.weight", StringComparison.Ordinal)
                     || t.Name.EndsWith(".indexer.attn_k.weight", StringComparison.Ordinal) || t.Name.EndsWith(".indexer.attn_q_b.weight", StringComparison.Ordinal)
                     || t.Name.EndsWith(".indexer.proj.weight", StringComparison.Ordinal))
                     t.Type = GgmlType.BF16;
-        List<Kv> metadata = Metadata();
+        List<Kv> metadata = Metadata(vision);
         if (dsparkTarget) metadata.AddRange(Dsv41DflashFixture.TargetMetadata());
         SyntheticGguf.Write(path, metadata, tensors);
         return path;
     }
 
-    private static List<Kv> Metadata()
+    /// <summary>The released checkpoints' vocabulary (129,280 ids): the vision variant's, which holds the image token.</summary>
+    public const int VisionVocab = 129280;
+
+    /// <summary>The checkpoints' image token (<c>image_token_id</c>, <c>&lt;｜deepseek_image｜&gt;</c>).</summary>
+    public const int ImageToken = 129264;
+
+    /// <summary>The vision variant's <c>general.basename</c> / <c>general.version</c>, which a llama.cpp mmproj is paired by.</summary>
+    public const string VisionBasename = "Synthetic-DeepSeek-V4.1-Vision", VisionVersion = "fixture-1";
+
+    /// <summary>The vision variant's tokens: the text fixture's <c>t0</c>..<c>t255</c>, then <c>t256</c>.. up to the image
+    /// placeholder at <see cref="ImageToken"/>.</summary>
+    internal static string[] VisionTokens()
+    {
+        var tokens = Enumerable.Range(0, VisionVocab).Select(i => "t" + i).ToArray();
+        tokens[ImageToken] = TensorSharp.Runtime.ChatTemplate.DeepSeek41ImagePlaceholder;
+        return tokens;
+    }
+
+    private static List<Kv> Metadata(bool vision)
     {
         const string a = "deepseek41.";
+        int vocab = vision ? VisionVocab : Vocab;
         var kv = new List<Kv>
         {
             new Str { Key = "general.architecture", V = "deepseek41" },
@@ -159,22 +185,43 @@ internal static class Dsv41PrefillSplitFixture
             new U64Arr { Key = a + "engram.multipliers", V = EngramMultipliers },
             new U32Arr { Key = a + "engram.primes", V = EngramPrimes },
             new U64Arr { Key = a + "engram.offsets", V = EngramOffsets },
-            new I32Arr { Key = a + "engram.token_map", V = Enumerable.Range(0, Vocab).ToArray() },
+            // The vision variant folds its ids onto the text fixture's 256 (as the checkpoints' map compresses theirs): the
+            // hash multipliers must not overflow 64 bits times the compressed vocabulary.
+            new I32Arr { Key = a + "engram.token_map", V = Enumerable.Range(0, vocab).Select(i => i % Vocab).ToArray() },
             // Token ids only; a byte-level vocabulary needs a merges array to load.
             new Str { Key = "tokenizer.ggml.model", V = "gpt2" },
             new Str { Key = "tokenizer.ggml.pre", V = "joyai-llm" },
-            new StrArr { Key = "tokenizer.ggml.tokens", V = Enumerable.Range(0, Vocab).Select(i => "t" + i).ToArray() },
-            new I32Arr { Key = "tokenizer.ggml.token_type", V = Enumerable.Repeat(1, Vocab).ToArray() },
+            new StrArr { Key = "tokenizer.ggml.tokens", V = vision ? VisionTokens() : Enumerable.Range(0, Vocab).Select(i => "t" + i).ToArray() },
+            new I32Arr { Key = "tokenizer.ggml.token_type", V = Enumerable.Range(0, vocab).Select(i => vision && i == ImageToken ? 3 : 1).ToArray() },
             new StrArr { Key = "tokenizer.ggml.merges", V = new[] { "a b" } },
             new U32 { Key = "tokenizer.ggml.bos_token_id", V = 0 },
             new U32 { Key = "tokenizer.ggml.eos_token_id", V = 1 },
             new Bool { Key = "tokenizer.ggml.add_bos_token", V = false },
             new Bool { Key = "tokenizer.ggml.add_eos_token", V = false },
         };
+        if (vision)
+        {
+            kv.Add(new Str { Key = "general.basename", V = VisionBasename });
+            kv.Add(new Str { Key = "general.version", V = VisionVersion });
+        }
         return kv;
     }
 
-    private static List<Tensor> Tensors(float outputGain, bool quantized)
+    /// <summary>Layer <paramref name="layer"/>'s visual router bias (<c>exp_probs_b_vl</c>): wider than the text bias, so image
+    /// rows route differently from text rows.</summary>
+    internal static float[] VisualRouterBias(int layer) => Gen($"blk.{layer}.exp_probs_b_vl.bias", 0.8f * 1.7320508f, Experts).Data;
+
+    /// <summary><paramref name="rows"/> rows of <paramref name="t"/> [width, rows'] padded with zero rows (the vision variant's
+    /// unused ids).</summary>
+    private static Tensor PadRows(Tensor t, int rows)
+    {
+        int width = (int)t.Dims[0];
+        var data = new float[(long)width * rows];
+        Array.Copy(t.Data, data, t.Data.Length);
+        return new Tensor { Name = t.Name, Dims = new[] { (ulong)width, (ulong)rows }, Data = data, Type = t.Type };
+    }
+
+    private static List<Tensor> Tensors(float outputGain, bool quantized, bool vision)
     {
         var t = new List<Tensor>();
         // eng/dsv41-fixture.py's value scales: a projection's standard deviation is 1/sqrt(fan-in).
@@ -192,9 +239,10 @@ internal static class Dsv41PrefillSplitFixture
         Tensor Norm(string name, params int[] dims) => GenAround(name, 1f, 0.02f * 1.7320508f, dims);
 
         int head = HeadDim, mix = (2 + Hc) * Hc;
-        t.Add(Q8("token_embd.weight", 0.3f, Hidden, Vocab));
+        Tensor embed = Q8("token_embd.weight", 0.3f, Hidden, Vocab), output = Proj("output.weight", Hidden, Vocab);
+        t.Add(vision ? PadRows(embed, VisionVocab) : embed);
         t.Add(Norm("output_norm.weight", Hidden));
-        t.Add(Proj("output.weight", Hidden, Vocab));
+        t.Add(vision ? PadRows(output, VisionVocab) : output);
         for (int il = 0; il < Layers; il++)
         {
             string p = $"blk.{il}.";
@@ -229,6 +277,8 @@ internal static class Dsv41PrefillSplitFixture
             }
             t.Add(Float(p + "ffn_gate_inp.weight", Hidden, Experts));
             t.Add(Normal(p + "exp_probs_b.bias", 0.1f, Experts));
+            if (vision)
+                t.Add(new Tensor { Name = p + "exp_probs_b_vl.bias", Dims = new[] { (ulong)Experts }, Data = VisualRouterBias(il) });
             t.Add(Proj(p + "ffn_gate_exps.weight", Hidden, ExpertFf, Experts));
             t.Add(Proj(p + "ffn_up_exps.weight", Hidden, ExpertFf, Experts));
             t.Add(OutProj(p + "ffn_down_exps.weight", ExpertFf, Hidden, Experts));
