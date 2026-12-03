@@ -22,11 +22,13 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Start reading the routed experts a discrete GGML device will hold into the page cache while the rest of the load
-        /// (the other weights' upload, the caches, the plan) runs, where the host keeps what the load reads (the page-cache
-        /// rule keeps it: <see cref="MappedTableWarm.DropsUploadedPageCache"/>); <see cref="UploadDeviceExperts"/> then reads
-        /// what the prefetch reached from memory, and the rest behind it from the disk once. The experts' upload is the load's
-        /// longest part (DeepSeek V4 0731: 86 GiB at the local disk's ~11 GiB/s on an A40 VM, the legacy's whole load 9.4 s)
-        /// and only starts after the plan.
+        /// (the other weights' upload, the caches, the plan) runs: all of them where the host keeps what the load reads (the
+        /// page-cache rule keeps it: <see cref="MappedTableWarm.DropsUploadedPageCache"/>), else the first of them in file order
+        /// that fit the host allowance beside the host-mapped tables (not read yet: they are warmed after the load), the other
+        /// weights and the headroom. <see cref="UploadDeviceExperts"/> stops it when it starts, reads what it reached from memory
+        /// and the rest from the disk. The experts' upload is the load's longest part (DeepSeek V4 0731: 86 GiB at the local
+        /// disk's ~11 GiB/s on an A40 VM, the legacy's whole load 9.4 s; V4.1 1017: 146 GiB, 11.7 s) and only starts after
+        /// the plan.
         /// </summary>
         private void StartExpertPrefetch()
         {
@@ -43,8 +45,16 @@ namespace TensorSharp.Models
                             ranges.Add((w.Data, w.TotalRawBytes));
                             bytes += w.TotalRawBytes;
                         }
-            if (ranges.Count == 0 || MappedTableWarm.DropsUploadedPageCache(bytes + NonExpertDeviceBytes(), HostMappedWeightBytes()))
-                return;
+            if (ranges.Count == 0) return;
+            if (MappedTableWarm.DropsUploadedPageCache(bytes + NonExpertDeviceBytes(), HostMappedWeightBytes()))
+            {
+                long budget = MappedTableWarm.HostMemoryAllowance() - MappedTableWarm.Headroom - HostMappedWeightBytes() - NonExpertDeviceBytes();
+                int keep = 0;
+                for (long taken = 0; keep < ranges.Count && taken + ranges[keep].Bytes <= budget; keep++)
+                    taken += ranges[keep].Bytes;
+                if (keep == 0) return;
+                ranges.RemoveRange(keep, ranges.Count - keep);
+            }
             _expertPrefetchCancel = new System.Threading.CancellationTokenSource();
             var cancel = _expertPrefetchCancel.Token;
             GgufFile gguf = _gguf;
@@ -56,7 +66,7 @@ namespace TensorSharp.Models
             });
         }
 
-        /// <summary>The prefetch stopped (the upload is done, or the load failed).</summary>
+        /// <summary>The prefetch stopped (the upload starts, or the load failed).</summary>
         private void StopExpertPrefetch()
         {
             if (_expertPrefetchCancel == null) return;
@@ -86,6 +96,9 @@ namespace TensorSharp.Models
 
         private void UploadDeviceExpertsCore()
         {
+            // What the prefetch reached is in the page cache; the upload reads the rest (a prefetch still reading would read
+            // ranges the upload already passed again, from the disk where it drops their pages).
+            StopExpertPrefetch();
             if (_backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan) || !_anyMoe || _gguf == null || _tierExperts != null
                 || _mesh.TensorParallel > 1 || LayerSplitGroup != null)
                 return;
