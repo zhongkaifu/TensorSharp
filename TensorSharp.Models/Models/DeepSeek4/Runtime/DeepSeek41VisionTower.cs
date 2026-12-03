@@ -43,8 +43,11 @@ namespace TensorSharp.Models
     public sealed class DeepSeek41VisionTower : IDisposable
     {
         /// <summary>The query rows of one attention piece hold at most this many score bytes (GGML and the tensor executors
-        /// materialize the scores: a 1,024-token image has ~9,200 patches, 5.4 GB of scores over 16 heads at once).</summary>
-        private const long AttentionScoreBudget = 256L << 20;
+        /// materialize the scores: a 1,024-token image has ~9,200 patches, 5.4 GB of scores over 16 heads at once, which the
+        /// legacy encoder allocated whole and ran out of on a layer-split A40). 1 GiB: the 1017's largest server image (8,733
+        /// patches) encodes at 0.99x the legacy's time on ggml_cuda (256 MiB: 1.19x, 512 MiB: 1.10x; the exact F32 products
+        /// pay per piece) and 1.03x on ggml_metal (256 MiB: 1.18x).</summary>
+        private const long AttentionScoreBudget = 1L << 30;
 
         private const float NormEps = 1e-6f;
         private const int MaxCachedGeometries = 4;
@@ -703,7 +706,7 @@ namespace TensorSharp.Models
             return b.Reshape(b.Cont(b.Permute(o, 0, 2, 1, 3)), d * heads, rows);
         }
 
-        /// <summary>The score bytes one attention piece may hold (default 256 MiB; probes vary it).</summary>
+        /// <summary>The score bytes one attention piece may hold (default 1 GiB; probes vary it).</summary>
         public long AttentionScoreBudgetBytes { get; set; } = AttentionScoreBudget;
 
         private int QueryChunk(int n)
