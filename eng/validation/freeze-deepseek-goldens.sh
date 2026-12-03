@@ -45,6 +45,11 @@ for lane in "${LANES[@]}"; do
         ggml_metal)
             run ggml_metal-exact TS_TEST_FREEZE_DEEPSEEK_BACKENDS=ggml_metal TS_DSV41_YOCO_KEEP=0 TS_DSV41_ALLOW_NON_CUDA_GPU=1 TS_TEST_GGML_BACKEND=cpu
             run ggml_metal-yoco TS_TEST_FREEZE_DEEPSEEK_BACKENDS=ggml_metal TS_DSV41_ALLOW_NON_CUDA_GPU=1 TS_TEST_GGML_BACKEND=cpu ;;
+        ggml_vulkan)
+            # Legacy V4.1 refuses Vulkan as it refuses Metal, unless TS_DSV41_ALLOW_NON_CUDA_GPU=1 (without it set -e stopped the
+            # script here, before a later lane).
+            run ggml_vulkan-exact TS_TEST_FREEZE_DEEPSEEK_BACKENDS=ggml_vulkan TS_DSV41_YOCO_KEEP=0 TS_DSV41_ALLOW_NON_CUDA_GPU=1 TS_TEST_GGML_BACKEND=vulkan
+            run ggml_vulkan-yoco TS_TEST_FREEZE_DEEPSEEK_BACKENDS=ggml_vulkan TS_DSV41_ALLOW_NON_CUDA_GPU=1 TS_TEST_GGML_BACKEND=vulkan ;;
         ggml_*)
             run "${lane}-exact" TS_TEST_FREEZE_DEEPSEEK_BACKENDS="${lane}" TS_DSV41_YOCO_KEEP=0 TS_TEST_GGML_BACKEND="$(pin_of "${lane}")"
             run "${lane}-yoco" TS_TEST_FREEZE_DEEPSEEK_BACKENDS="${lane}" TS_TEST_GGML_BACKEND="$(pin_of "${lane}")" ;;
