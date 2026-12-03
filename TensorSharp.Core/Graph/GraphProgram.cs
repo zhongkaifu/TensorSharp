@@ -95,6 +95,18 @@ namespace TensorSharp.Graph
         public const long ExactF32 = 11;
     }
 
+    /// <summary>A weight product's <see cref="GraphOp.MulMat"/> accumulation precision (ip[0]) beyond ggml's (0: its default,
+    /// 10: GGML_PREC_F32).</summary>
+    public static class GraphProductPrecision
+    {
+        /// <summary>A float weight's (F32, F16, BF16) product over F32 columns, every column reduced in one fixed order whatever the
+        /// columns beside it, all in F32 (TensorSharp's own value, outside ggml's): a request's row then computes what it computes
+        /// alone, at any step width. ggml_cuda runs TensorSharp's kernel (the weights read once a tile of columns); the other GGML
+        /// backends each column as its own mat-vec. For the families whose float projections must not round by the step's row
+        /// count (StandardDecoderModel.ExactFloatRowProducts).</summary>
+        public const long ExactRows = 11;
+    }
+
     public static class GraphAttentionRows
     {
         /// <summary>Not said (decode rows, a verify window, a drafter's rows): an executor keeps the arithmetic decode rows

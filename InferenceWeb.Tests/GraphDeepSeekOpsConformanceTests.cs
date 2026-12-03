@@ -465,6 +465,108 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(2, 32, 1)]
     public void QuantRound_Cuda(int mode, int width, int rows) => OnCuda(ex => CheckQuantRound(ex, "cuda", mode, width, rows), device: true);
 
+    // ------------------------------------------------------------------ exact-rows products
+
+    /// <summary>The weight's value as its format holds it (F32; F16 and BF16 rounded to nearest even).</summary>
+    private static float AsFormat(float v, int format) => format switch
+    {
+        GraphFormat.F16 => (float)(Half)v,
+        GraphFormat.BF16 => BitConverter.Int32BitsToSingle((int)((uint)(BitConverter.SingleToInt32Bits(v) + 0x7FFF + ((BitConverter.SingleToInt32Bits(v) >> 16) & 1)) & 0xFFFF0000u)),
+        _ => v,
+    };
+
+    private static Array FormatBytes(float[] v, int format) => format switch
+    {
+        GraphFormat.F16 => v.Select(f => BitConverter.HalfToUInt16Bits((Half)f)).ToArray(),
+        GraphFormat.BF16 => v.Select(f => (ushort)(BitConverter.SingleToUInt32Bits(f) >> 16)).ToArray(),
+        _ => v,
+    };
+
+    /// <summary>TSG_GRAPH_ROWS_PRODUCT's order (ggml_ops_dsv4_fused.h): parts of 2,048 inputs; in a part lane l of 32 sums its
+    /// pairs k = 2l, 2l + 1, 2l + 64, ... with a fused multiply-add, the lanes by halving (16, 8, 4, 2, 1); the parts in order.</summary>
+    private static float RowsProductReference(float[] w, int k, int o, float[] x, int c)
+    {
+        const int part = 2048;
+        float total = 0;
+        var lane = new float[32];
+        for (int p = 0, parts = (k + part - 1) / part; p < parts; p++)
+        {
+            int begin = p * part, end = Math.Min(k, begin + part);
+            for (int l = 0; l < 32; l++)
+            {
+                float acc = 0;
+                for (int i = begin + 2 * l; i < end; i += 64)
+                {
+                    acc = MathF.FusedMultiplyAdd(w[(long)o * k + i], x[(long)c * k + i], acc);
+                    if (i + 1 < end) acc = MathF.FusedMultiplyAdd(w[(long)o * k + i + 1], x[(long)c * k + i + 1], acc);
+                }
+                lane[l] = acc;
+            }
+            for (int shift = 16; shift > 0; shift /= 2)
+                for (int l = 0; l < shift; l++) lane[l] += lane[l + shift];
+            total = p == 0 ? lane[0] : total + lane[0];
+        }
+        return total;
+    }
+
+    public static IEnumerable<object[]> RowsCases()
+    {
+        yield return new object[] { GraphFormat.F32, 5120, 384, 37 };    // V4.1's router (three parts)
+        yield return new object[] { GraphFormat.F32, 20480, 24, 9 };     // V4.1's hyper-connection mixes (ten parts)
+        yield return new object[] { GraphFormat.F32, 16384, 24, 33 };    // V4's
+        yield return new object[] { GraphFormat.BF16, 5120, 512, 17 };   // the 1017's compressors
+        yield return new object[] { GraphFormat.BF16, 1280, 4096, 5 };   // its indexer queries
+        yield return new object[] { GraphFormat.F16, 130, 7, 4 };        // a part shorter than a lane's pair stride, odd sizes
+        yield return new object[] { GraphFormat.F32, 4097, 3, 2 };       // a last part of one input
+    }
+
+    /// <summary>
+    /// <see cref="GraphProductPrecision.ExactRows"/>: a float weight's product over F32 columns where each column's value does not
+    /// depend on the columns beside it. On every GGML backend column j of a product of C columns is the product of column j alone,
+    /// bit for bit; on ggml_cuda (TensorSharp's kernel) every value is the fixed order's (<see cref="RowsProductReference"/>), at
+    /// widths that take each of its launches (1, 2-4, 5-16 and more columns).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(RowsCases))]
+    public void ExactRowsProduct_ColumnsAreThemselvesAtEveryWidth(int format, int k, int n, int columns)
+    {
+        IGraphExecutor ggml = Ggml();
+        var rng = new Random(k + 7 * n + 31 * columns + format);
+        float[] w = Normal(rng, (long)k * n, 0.05).Select(v => AsFormat(v, format)).ToArray();
+        float[] x = Normal(rng, (long)k * columns, 1);
+        float[] Product(int[] which)
+        {
+            var g = new GraphProgramBuilder(record: true);
+            int wi = g.Leaf(GraphLeafRole.Input, format, new long[] { k, n }, IntPtr.Zero, (long)k * n * (format == GraphFormat.F32 ? 4 : 2));
+            int xi = Input(g, GraphFormat.F32, k, which.Length);
+            g.Output(g.Op(GraphOp.MulMat, stackalloc[] { wi, xi }, stackalloc long[] { GraphProductPrecision.ExactRows }), (long)n * which.Length);
+            var cols = new float[(long)k * which.Length];
+            for (int j = 0; j < which.Length; j++) Array.Copy(x, (long)which[j] * k, cols, (long)j * k, k);
+            return Run(ggml, g, (wi, FormatBytes(w, format)), (xi, cols))[0];
+        }
+        int[] all = Enumerable.Range(0, columns).ToArray();
+        float[] together = Product(all);
+        bool cuda = TestGates.PinnedGgmlBackendType == GgmlBackendType.Cuda;
+        int checkedColumns = 0;
+        foreach (int j in all.Where(j => j == 0 || j == columns - 1 || j % 5 == 2))
+        {
+            float[] alone = Product(new[] { j });
+            for (int o = 0; o < n; o++)
+                Assert.True(BitConverter.SingleToInt32Bits(alone[o]) == BitConverter.SingleToInt32Bits(together[(long)j * n + o]),
+                    $"{GgmlName} [{k}, {n}] x {columns} columns ({format}): output {o} of column {j} is {together[(long)j * n + o]:R} beside the other columns, {alone[o]:R} alone");
+            checkedColumns++;
+        }
+        if (cuda)
+            for (int j = 0; j < columns; j++)
+                for (int o = 0; o < n; o += Math.Max(1, n / 64))
+                {
+                    float want = RowsProductReference(w, k, o, x, j);
+                    Assert.True(BitConverter.SingleToInt32Bits(want) == BitConverter.SingleToInt32Bits(together[(long)j * n + o]),
+                        $"{GgmlName} [{k}, {n}] x {columns} ({format}): output {o} of column {j} is {together[(long)j * n + o]:R}, the fixed order's {want:R}");
+                }
+        output.WriteLine($"{GgmlName} exact-rows [{k}, {n}] ({format}) x {columns}: {checkedColumns} columns equal alone{(cuda ? ", every value the fixed order's" : "")}");
+    }
+
     // ------------------------------------------------------------------ PoolMax1d
 
     public static IEnumerable<object[]> PoolCases()

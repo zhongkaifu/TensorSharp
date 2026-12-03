@@ -475,13 +475,20 @@ namespace
         return 4;
     }
 
+    // GraphProductPrecision.ExactRows (C#): a float weight's product whose every column is reduced in one fixed order, whatever
+    // the columns beside it (exact_rows_product).
+    constexpr int kExactRowsProduct = 11;
+    ggml_tensor* exact_rows_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
+
     /// w · x. A weight leaf (or a row block of one) whose host bytes carry a Bonsai2 PRISM transform
     /// (TSGgml_BonsaiRegisterWeight, keyed by those bytes) reads x rotated, as Qwen35Model's graphs do
     /// (tsg::bonsai_mul_mat); every product of one input under one transform shares the rotation. A decode-size product of
     /// a float matrix on ggml-cuda runs each row as a one-column product (row_invariant_decode). <paramref name="prec"/>:
-    /// the accumulation precision the op asked for (0: ggml's default), set on the product itself.
+    /// the accumulation precision the op asked for (0: ggml's default), set on the product itself; ExactRows takes
+    /// exact_rows_product.
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0)
     {
+        if (prec == kExactRowsProduct) return exact_rows_product(g, w, x);
         // The step's rows, as its weight products read them (a product of two activations, as Qwen4Exp's hyper-connection
         // outer product of [1, n, rows] by [1, hc, rows], reads hc columns a row).
         if (row_invariant_decode())
@@ -993,6 +1000,40 @@ namespace
         ggml_tensor* out = ggml_custom_4d(g->ctx, GGML_TYPE_F32, ne0, ne1, ne2, ne3, a, n, tsg_dsv4_fused_cpu, GGML_N_TASKS_MAX, &d);
         g->owned_nodes++;
         return out;
+    }
+
+    // A float weight's product at GraphProductPrecision.ExactRows: [K, N] · [K, C] -> [N, C], every column reduced in one order
+    // whatever C. ggml_cuda: TensorSharp's kernel (TSG_GRAPH_ROWS_PRODUCT on the fused-op backend: K in parts, fmaf lanes,
+    // fixed shuffle tree, the parts in order; a tile of columns reads each weight once). Elsewhere each column its own
+    // mat-vec (the batched [K, 1, C] product, which ggml's mat-vec kernels reduce per column; one column a plain product): the
+    // form the families emitted before the kernel, unchanged.
+    ggml_tensor* exact_rows_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
+    {
+        ggml_context* ctx = g->ctx;
+        const std::int64_t k = w->ne[0], n = w->ne[1], columns = ggml_nelements(x) / std::max<std::int64_t>(1, x->ne[0]);
+        if (x->ne[0] != k) throw std::runtime_error("graph builder: an exact-rows product's x is not [" + std::to_string(k) + ", columns]");
+#if defined(TSG_GGML_USE_CUDA)
+        const bool floating = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16;
+        if (g_backend_type == BACKEND_TYPE_CUDA && floating && w->ne[2] == 1 && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type)
+            && x->type == GGML_TYPE_F32)
+        {
+            ggml_tensor* xc = ggml_reshape_2d(ctx, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), k, columns);
+            const std::int64_t parts = tsg_rows_product_parts(k, TSG_ROWS_PRODUCT_PART);
+            ggml_tensor* out = owned_node(g, TSG_GRAPH_ROWS_PRODUCT, n * columns * (parts > 1 ? parts + 1 : 1), 1, 1, 1, { w, xc },
+                                          TSG_ROWS_PRODUCT_PART, "an exact-rows product");
+            return ggml_view_2d(ctx, out, n, columns, static_cast<std::size_t>(n) * sizeof(float), 0);
+        }
+        if (g_backend_type == BACKEND_TYPE_CUDA)
+        {
+            static std::atomic<bool> said{false};
+            warn_once(said, "an exact-rows product of a " + std::string(ggml_type_name(w->type)) + " weight runs each column as its own "
+                      "ggml mat-vec on ggml_cuda (TensorSharp's kernel takes F32, F16 and BF16 matrices): every column reads the whole weight");
+        }
+#endif
+        if (columns == 1) return weight_product(g, w, x, 0);
+        ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(ctx, x);
+        ggml_tensor* r = weight_product(g, w, ggml_reshape_3d(ctx, xc, k, 1, columns), 0);
+        return ggml_reshape_2d(ctx, r, n, columns);
     }
 
     bool is_owned_node(const ggml_tensor* t)

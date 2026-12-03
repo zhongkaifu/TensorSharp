@@ -589,10 +589,148 @@ static __global__ void tsg_graph_pool_max_f32(const float * x, const int32_t * p
     output[index] = pins != nullptr && pins[row] >= 0 && block == pins[row] / block_size ? INFINITY : best;
 }
 
+// GraphOp.MulMat at GraphProductPrecision.ExactRows (TSG_GRAPH_ROWS_PRODUCT): y[o, c] = sum_k w[o, k] x[k, c] in one fixed
+// order whatever the columns (ggml_ops_dsv4_fused.h): K in parts (blockIdx.z); in a part lane l sums its pairs k = 2l, 2l + 1,
+// 2l + 64, ... with fmaf, the lanes then by shuffle-down halving; the parts' sums in order (tsg_rows_product_finish). A block
+// is 8 warps, each warp ROWS weight rows, over a tile of COLS columns staged in shared memory 64 inputs at a time: each
+// weight is read once a tile. ROWS and COLS only pick the launch, never the order (the tests compare widths bit for bit).
+static __device__ __forceinline__ float tsg_rows_load(const char * w, int type, int64_t k) {
+    if (type == GGML_TYPE_F32) return reinterpret_cast<const float *>(w)[k];
+    if (type == GGML_TYPE_F16) return __half2float(reinterpret_cast<const half *>(w)[k]);
+    return __uint_as_float(uint32_t(reinterpret_cast<const uint16_t *>(w)[k]) << 16);
+}
+
+template <int ROWS, int COLS>
+static __global__ __launch_bounds__(256) void tsg_rows_product_part(const char * w, size_t w_row, int type, const float * x,
+        float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
+    __shared__ float xs[COLS][64];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t row0 = (int64_t(blockIdx.x) * 8 + warp) * ROWS, col0 = int64_t(blockIdx.y) * COLS;
+    const int64_t begin = int64_t(blockIdx.z) * part, end = begin + part < k ? begin + part : k;
+    const int cols = c - col0 < COLS ? int(c - col0) : COLS;
+    float acc[ROWS][COLS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) acc[r][j] = 0.0f;
+    for (int64_t k0 = begin; k0 < end; k0 += 64) {
+        for (int i = threadIdx.x; i < COLS * 64; i += 256) {
+            const int j = i / 64, kk = i % 64;
+            xs[j][kk] = j < cols && k0 + kk < end ? x[(col0 + j) * k + k0 + kk] : 0.0f;
+        }
+        __syncthreads();
+        const int64_t at = k0 + 2 * lane;
+        const bool first = at < end, second = at + 1 < end;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int64_t row = row0 + r;
+            if (row >= n || !first) continue;
+            const char * wr = w + row * w_row;
+            const float w0 = tsg_rows_load(wr, type, at);
+            const float w1 = second ? tsg_rows_load(wr, type, at + 1) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                if (j >= cols) break;
+                acc[r][j] = fmaf(w0, xs[j][2 * lane], acc[r][j]);
+                if (second) acc[r][j] = fmaf(w1, xs[j][2 * lane + 1], acc[r][j]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) {
+            float v = acc[r][j];
+            for (int shift = 16; shift > 0; shift /= 2) v += __shfl_down_sync(0xffffffff, v, shift);
+            const int64_t row = row0 + r;
+            if (lane == 0 && row < n && j < cols) out[int64_t(blockIdx.z) * part_stride + (col0 + j) * n + row] = v;
+        }
+}
+
+// The same order for a few columns (decode rows): a warp a weight row and part, no shared tile (no barrier between the
+// lanes' steps), the columns read through the read-only cache, the lanes' loads unrolled ahead of their FMA chains.
+template <int COLS>
+static __global__ __launch_bounds__(256) void tsg_rows_product_narrow(const char * w, size_t w_row, int type, const float * x,
+        float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
+    const int lane = threadIdx.x & 31;
+    const int64_t row = int64_t(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (row >= n) return;   // the whole warp
+    const int64_t begin = int64_t(blockIdx.z) * part, end = begin + part < k ? begin + part : k;
+    const char * wr = w + row * w_row;
+    float acc[COLS];
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) acc[j] = 0.0f;
+#pragma unroll 4
+    for (int64_t at = begin + 2 * lane; at < end; at += 64) {
+        const bool second = at + 1 < end;
+        const float w0 = tsg_rows_load(wr, type, at);
+        const float w1 = second ? tsg_rows_load(wr, type, at + 1) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) {
+            if (j >= c) break;
+            acc[j] = fmaf(w0, __ldg(x + j * k + at), acc[j]);
+            if (second) acc[j] = fmaf(w1, __ldg(x + j * k + at + 1), acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) {
+        float v = acc[j];
+        for (int shift = 16; shift > 0; shift /= 2) v += __shfl_down_sync(0xffffffff, v, shift);
+        if (lane == 0 && j < c) out[int64_t(blockIdx.z) * part_stride + j * n + row] = v;
+    }
+}
+
+// The parts' sums in order (more than one part): out[i] = part 0 + part 1 + ... (the parts follow the product).
+static __global__ void tsg_rows_product_finish(float * out, int64_t count, int64_t parts) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float total = out[count + i];
+    for (int64_t p = 1; p < parts; ++p) total = total + out[count * (p + 1) + i];
+    out[i] = total;
+}
+
+// ROWS 0: the narrow kernel (COLS columns at most, one tile); else the tiled one.
+template <int ROWS, int COLS>
+static void tsg_rows_product_launch(const char * w, size_t w_row, int type, const float * x, float * out, int64_t k, int64_t n,
+        int64_t c, int64_t part, cudaStream_t stream) {
+    const int64_t parts = tsg_rows_product_parts(k, part);
+    // One part writes the product itself; more write theirs after it (out + n c (p + 1)) for the finish.
+    float * target = parts > 1 ? out + n * c : out;
+    if constexpr (ROWS == 0) {
+        const dim3 grid(unsigned((n + 7) / 8), 1u, unsigned(parts));
+        tsg_rows_product_narrow<COLS><<<grid, 256, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+    } else {
+        const dim3 grid(unsigned((n + 8 * ROWS - 1) / (8 * ROWS)), unsigned((c + COLS - 1) / COLS), unsigned(parts));
+        tsg_rows_product_part<ROWS, COLS><<<grid, 256, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+    }
+    if (parts > 1)
+        tsg_rows_product_finish<<<unsigned((n * c + 255) / 256), 256, 0, stream>>>(out, n * c, parts);
+}
+
 static void tsg_dsv4_fused_launch(const tsg_dsv4_fused_desc * d, ggml_tensor * dst, cudaStream_t stream)
 {
     switch (d->kind)
     {
+        case TSG_GRAPH_ROWS_PRODUCT:
+        {
+            const ggml_tensor * w = dst->src[0], * x = dst->src[1];
+            const int64_t k = w->ne[0], n = w->ne[1], c = x->ne[1], part = d->i0;
+            GGML_ASSERT(part > 0 && part % 64 == 0 && x->ne[0] == k && x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+            GGML_ASSERT(w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16);
+            GGML_ASSERT(w->nb[0] == ggml_type_size(w->type) && ggml_is_contiguous(x) && ggml_is_contiguous(dst));
+            const int64_t parts = tsg_rows_product_parts(k, part);
+            GGML_ASSERT(ggml_nelements(dst) >= n * c * (parts > 1 ? parts + 1 : 1));
+            if (n == 0 || c == 0) break;
+            const char * wd = (const char *) w->data;
+            const float * xd = (const float *) x->data;
+            float * out = (float *) dst->data;
+            // Decode-class columns: a warp a row and part, no tile; wider: two rows a warp over tiles of 16 or 32 columns.
+            if (c == 1)       tsg_rows_product_launch<0, 1>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
+            else if (c <= 4)  tsg_rows_product_launch<0, 4>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
+            else if (c <= 16) tsg_rows_product_launch<2, 16>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
+            else              tsg_rows_product_launch<2, 32>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
+        } break;
         case TSG_GRAPH_POOL_MAX_1D:
         {
             const ggml_tensor * src = dst->src[0], * pins = dst->src[1];

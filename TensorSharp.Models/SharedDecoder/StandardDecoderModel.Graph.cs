@@ -5404,7 +5404,11 @@ namespace TensorSharp.Models
                 // A family's float weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each column as its
                 // own product (one batched mat-vec over F32 activations), where a product of several columns would run at reduced
                 // precision (ggml-cuda's TF32 / BF16 / F16 tiles, ggml-metal's and ggml-vulkan's matrix kernels over F16 tiles).
-                if (Rank < 0 && columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
+                // ggml_cuda runs every column count through TensorSharp's batch-invariant kernel (one column too: a decode row reduces
+                // as it does beside other rows), reading each weight once a tile of columns (GraphProductPrecision.ExactRows).
+                if (Rank < 0 && _m._backend == BackendType.GgmlCuda && _m.ExactFloatRowProducts(weight) && _m.TryFloatMatrix(weight, out _, out _))
+                    y = Op(GraphOp.MulMat, stackalloc[] { Weight(weight), x }, stackalloc long[] { GraphProductPrecision.ExactRows });
+                else if (Rank < 0 && columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
                     && _m.TryFloatMatrix(weight, out long inputs, out long outputs))
                     y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), inputs, 1, columns)), outputs, columns);
                 else
