@@ -139,4 +139,47 @@ public sealed class DeepSeekRuntimeDecodeAdvanceTests(ITestOutputHelper output) 
             Assert.True(traced[i].AsSpan().SequenceEqual(advanced[i]),
                 $"{fixture} {backend}: row {i}: the advanced step's logits differ from the traced step's (relL2 {MuseGlimmerGoldens.Distance(advanced[i], traced[i]).RelL2:E2})");
     }
+
+    /// <summary>Eight requests at eight positions decoded together (each its own selection, candidate filter, compressor blocks
+    /// and Engram history): every row of every advanced step equals the traced step's, bit for bit.</summary>
+    [Theory]
+    [InlineData("v4", "managed")]
+    [InlineData("v41", "managed")]
+    [InlineData("v4", "ggml")]
+    [InlineData("v41", "ggml")]
+    public void EightSequencesAtTheirOwnPositionsAdvanceAsTraced(string fixture, string executor)
+    {
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
+        BackendType backend = BackendOf(executor);
+        bool v41 = DeepSeekGoldens.IsV41(fixture);
+        int promptLength = v41 ? 560 : 300;
+        const int width = 8, steps = 12;
+        int[][] prompts = Enumerable.Range(0, width).Select(r => DeepSeekGoldens.Tokens(promptLength + 3 * r, 0x7F4A7C15u + (uint)r * 31u)).ToArray();
+        int[][] fed = Enumerable.Range(0, width).Select(r => DeepSeekGoldens.Tokens(steps, 0x165667B1u + (uint)r * 131u)).ToArray();
+        List<float[]> Run(bool advance, out int advances)
+        {
+            using StandardDecoderModel model = Create(fixture, backend, 1, null);
+            model.DecodeAdvanceDisabled = !advance;
+            string[] ids = Enumerable.Range(0, width).Select(i => $"s{i}").ToArray();
+            foreach (string id in ids) model.EnsureSequenceSlot(id, promptLength + 3 * width + steps + 1);
+            var logits = new float[width][];
+            var rows = new List<float[]>();
+            Assert.True(model.TryForwardUnified(ids, prompts, new int[width], logits));
+            for (int k = 0; k < steps; k++)
+            {
+                Assert.True(model.TryForwardUnified(ids, Enumerable.Range(0, width).Select(m => new[] { fed[m][k] }).ToArray(),
+                    Enumerable.Range(0, width).Select(m => prompts[m].Length + k).ToArray(), logits));
+                rows.AddRange(logits.Select(l => (float[])l.Clone()));
+            }
+            advances = model.DecodeAdvances;
+            return rows;
+        }
+        List<float[]> traced = Run(false, out int none), advanced = Run(true, out int advances);
+        Assert.Equal(0, none);
+        output.WriteLine($"{fixture} {backend}: {advances} of {steps} batched decode steps advanced");
+        for (int i = 0; i < traced.Count; i++)
+            Assert.True(traced[i].AsSpan().SequenceEqual(advanced[i]),
+                $"{fixture} {backend}: step {i / width} sequence {i % width}: advanced logits differ (relL2 {MuseGlimmerGoldens.Distance(advanced[i], traced[i]).RelL2:E2})");
+        Assert.True(advances > 0, $"{advances} batched decode steps advanced");
+    }
 }
