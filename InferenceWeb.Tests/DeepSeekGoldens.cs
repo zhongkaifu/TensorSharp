@@ -98,9 +98,11 @@ internal static class DeepSeekGoldens
     /// "cannot run 15 routed-expert tensor(s) ... is F32 (GPU-resident)"), so the cuda lane holds the Q8_0 fixtures only.</summary>
     private static bool NotDirectCuda(BackendType b) => b != BackendType.Cuda;
     private static bool GgmlNotDirectCuda(BackendType b) => GgmlOnly(b) && b != BackendType.Cuda;
-    /// <summary>The vision cases: legacy V4.1's companion runs on the GGML backends only (its managed and direct-CUDA executors
-    /// throw ObjectDisposedException in LoadVisionEncoder: no native text handle; docs/design/deepseek-unified.md D13).</summary>
-    private static bool VisionLanes(BackendType b) => b is BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.GgmlCuda or BackendType.GgmlVulkan;
+    /// <summary>The vision cases: legacy V4.1's companion runs on ggml_cpu, ggml_metal and ggml_cuda only (its managed and
+    /// direct-CUDA executors throw ObjectDisposedException in LoadVisionEncoder: no native text handle; on ggml_vulkan its encoder
+    /// asks for F32 operands, which ggml-vulkan's supports_op refuses: "backend does not support MUL_MAT";
+    /// docs/design/deepseek-unified.md D13).</summary>
+    private static bool VisionLanes(BackendType b) => b is BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.GgmlCuda;
 
     /// <summary>
     /// The cases (positions are absolute; the V4.1 window is 128 and its micro-batch 256 on every Mac lane; V4's micro-batch is

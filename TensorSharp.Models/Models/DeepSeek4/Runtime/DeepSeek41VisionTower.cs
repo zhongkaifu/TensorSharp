@@ -556,15 +556,17 @@ namespace TensorSharp.Models
 
         /// <summary>The legacy encoder's precision requests on GGML: every product accumulates in F32 (but a BF16 weight's on
         /// ggml_cuda, whose cuBLAS BF16 product returns F32 already), and the F32 x F32 products (attention, an F32 tower's
-        /// weights) keep F32 operands (ggml-metal's F32 matrix kernels, not its tensor-API ones). ggml-cuda refuses the operand
-        /// request on Ampere and newer: there the legacy ran them as its own exact cuBLAS product (precise_matmul), the runtime as
-        /// ggml's (TF32 on Ampere).</summary>
+        /// weights) keep F32 operands (ggml-metal's F32 matrix kernels, not its tensor-API ones). ggml-cuda (Ampere and newer)
+        /// and ggml-vulkan refuse the operand request (supports_op): on ggml_cuda the legacy ran those products as its own exact
+        /// cuBLAS product (precise_matmul), the runtime as ggml's; on ggml_vulkan the legacy encoder cannot run at all (it
+        /// requests the operands and refuses the backend's MUL_MAT), the runtime asks for the F32 accumulation only.</summary>
         private (int Acc, int Src) Precision(bool bf16Weight)
         {
             if (Weights.Backend is not (BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.GgmlCuda or BackendType.GgmlVulkan)) return (0, 0);
             bool cuda = Weights.Backend == BackendType.GgmlCuda;
+            bool operands = Weights.Backend is BackendType.GgmlCpu or BackendType.GgmlMetal;
             if (bf16Weight) return (cuda ? 0 : NetworkBuilder.PrecisionF32Value, 0);
-            return (NetworkBuilder.PrecisionF32Value, cuda ? 0 : NetworkBuilder.PrecisionF32Value);
+            return (NetworkBuilder.PrecisionF32Value, operands ? NetworkBuilder.PrecisionF32Value : 0);
         }
 
         private NetValue Linear(NetworkBuilder b, NetValue x, string prefix, bool bias)

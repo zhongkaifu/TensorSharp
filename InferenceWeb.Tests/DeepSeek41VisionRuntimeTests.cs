@@ -52,7 +52,9 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
     /// <summary>The recorded cross-backend Q8_0 median (design section 5.1), the new lanes' median bound.</summary>
     internal const double CrossBackendMedian = 2.7e-2;
 
-    private static bool IsNewLane(BackendType backend) => backend is BackendType.Cpu or BackendType.Mlx or BackendType.Cuda;
+    /// <summary>The lanes where the legacy encoder never ran (managed, MLX, direct CUDA; ggml_vulkan, which refuses its F32
+    /// operand requests): held to the legacy ggml_cpu lane.</summary>
+    private static bool IsNewLane(BackendType backend) => backend is BackendType.Cpu or BackendType.Mlx or BackendType.Cuda or BackendType.GgmlVulkan;
 
     /// <summary>The frozen lane a backend is held to: its own; the new lanes ggml_cpu's.</summary>
     private static string LaneOf(BackendType backend) => DeepSeekGoldens.LaneKey(IsNewLane(backend) ? BackendType.GgmlCpu : backend);
@@ -132,9 +134,10 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
     [MemberData(nameof(GgmlCudaCases))]
     public void RuntimeOnGgmlCudaMatchesFrozenLegacy(string caseName, bool yoco) => Verify(BackendType.GgmlCuda, caseName, yoco);
 
+    /// <summary>A new lane (the legacy encoder refuses ggml_vulkan: D13): held to the legacy ggml_cpu lane.</summary>
     [GgmlTheory(BackendType.GgmlVulkan)]
     [MemberData(nameof(GgmlVulkanCases))]
-    public void RuntimeOnGgmlVulkanMatchesFrozenLegacy(string caseName, bool yoco) => Verify(BackendType.GgmlVulkan, caseName, yoco);
+    public void RuntimeOnGgmlVulkanMatchesFrozenLegacyGgmlCpu(string caseName, bool yoco) => Verify(BackendType.GgmlVulkan, caseName, yoco);
 
     /// <summary>A new lane (the legacy's managed executor had no vision): held to the legacy ggml_cpu lane.</summary>
     [Theory]
