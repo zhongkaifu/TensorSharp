@@ -86,6 +86,10 @@ namespace TensorSharp.Models
         /// <summary>Ring cells of the sliding-window layers (tests, diagnostics); 0 for linear layers.</summary>
         internal int RingCellsForTests(int layer) => RingOf(layer);
 
+        /// <summary>The ring cells of <paramref name="layer"/>'s cache (0: linear), known once the caches are sized (before the
+        /// per-sequence states are made): a family sizes a state that must reach as far back as the ring by it.</summary>
+        protected int RingCells(int layer) => RingOf(layer);
+
         /// <summary>The active cache's K/V bytes (tests, probes): those that grow with the context, per token, and the rings'
         /// fixed bytes at their full size.</summary>
         internal (long BytesPerToken, long RingBytes) KvCacheFootprint()

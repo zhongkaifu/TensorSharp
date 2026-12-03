@@ -58,6 +58,16 @@ namespace TensorSharp.Models
 
             /// <summary>The tensors a checkpoint file holds, without aliases.</summary>
             protected internal virtual System.Collections.Generic.IEnumerable<Tensor> CheckpointTensors => HostTensors;
+
+            /// <summary>The state keeps values on the host beside its tensors (DeepSeek V4.1's Engram token history), which a
+            /// checkpoint file carries (<see cref="HostCheckpointBytes"/>).</summary>
+            protected internal virtual bool HasHostCheckpointBytes => false;
+
+            /// <summary>What the state keeps on the host beside its tensors, as a checkpoint file holds it (empty: nothing).</summary>
+            protected internal virtual byte[] HostCheckpointBytes() => Array.Empty<byte>();
+
+            /// <summary>Restores <see cref="HostCheckpointBytes"/> a checkpoint file held; false when they do not fit this state.</summary>
+            protected internal virtual bool RestoreHostCheckpointBytes(ReadOnlySpan<byte> bytes) => bytes.Length == 0;
             /// <summary>The F32 tensors whole-forward graphs bind for this state, each through its own key, whose device
             /// copies hold the state between steps: a copy on the device copies these. Null: the state copies on the
             /// host only.</summary>
@@ -296,12 +306,25 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual bool LayerStatesKeepTruncation(int cached, int target) => false;
 
+        /// <summary>The family's per-sequence states are addressed by position and rewind within
+        /// <see cref="LayerStatesKeepTruncation"/>'s reach (DeepSeek's compressor rings): the prefix cache may then truncate a
+        /// cached conversation where the model says it can (TruncationKind.ModelDecides: the rings, the states and a row
+        /// replay's skipped spans decide), as an attention-only stack's. Default: no (a recurrence rewinds only to its length,
+        /// to zero, or through a checkpoint).</summary>
+        protected virtual bool StatesRewindByPosition => false;
+
         /// <summary>Whether a stack with per-sequence states rewinds from <paramref name="cached"/> to <paramref name="target"/>.</summary>
         private bool StatesKeepTruncation(int cached, int target)
             => target == cached || target == 0 || (target > 0 && target < cached && LayerStatesKeepTruncation(cached, target));
 
         public override bool CanTruncateKVCache(int cachedTokenCount, int targetTokenCount)
             => (targetTokenCount == cachedTokenCount || !ReplaySkipBlocks(_replaySkipped, targetTokenCount)) && CanTruncateKVCacheOf(cachedTokenCount, targetTokenCount);
+
+        /// <summary><see cref="CanTruncateKVCache"/> of a slot the active fields do not hold (a retained conversation, the primary
+        /// a bound request set aside): its own skipped spans.</summary>
+        private bool CanTruncateSlot(Slot slot, int cachedTokenCount, int targetTokenCount)
+            => (targetTokenCount == cachedTokenCount || !ReplaySkipBlocks(slot.ReplaySkipped, targetTokenCount))
+               && CanTruncateKVCacheOf(cachedTokenCount, targetTokenCount);
 
         private bool CanTruncateKVCacheOf(int cachedTokenCount, int targetTokenCount)
             => _anyRecurrent

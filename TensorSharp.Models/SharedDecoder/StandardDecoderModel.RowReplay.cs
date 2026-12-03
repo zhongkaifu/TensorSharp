@@ -12,7 +12,8 @@ namespace TensorSharp.Models
 {
     /// <summary>
     /// Row replay: a family's bounded replay of a prompt call (DeepSeek V4.1's YOCO, docs/design/deepseek-unified.md G9). From
-    /// the family's replay layer on, the steps of a forward call compute only the rows of the call's last
+    /// the family's replay layer on, the steps of a forward call (a model forward's tokens; a request's chunk of a slot step,
+    /// <see cref="BeginSlotReplayCalls"/>) compute only the rows of the call's last
     /// <see cref="RowReplayPolicy.Keep"/> positions; the replay layer's attention input (<see cref="EmitAttentionInput"/>,
     /// where a family writes the caches later layers read) still runs over every row, then the step's rows are cut
     /// (<see cref="GraphStep.PruneToTailRows"/>) and the stream with them. The replay layers' caches hold no rows for the skipped
@@ -64,6 +65,38 @@ namespace TensorSharp.Models
         {
             if (!opened) return;
             _replayCallStart = _replayCallEnd = -1;
+        }
+
+        /// <summary>
+        /// The slot engine's calls (<see cref="TryForwardSlots"/>, the unified step): each request's chunk of more than one row
+        /// is a call over its rows, as a model forward's tokens are (the engine forwards a prompt in the chunks it schedules,
+        /// as it called the legacy engines), opened on the request's slot unless an outer call holds it (a step split into
+        /// ring rounds or halves stays one call). Returns the slots it opened, for <see cref="EndSlotReplayCalls"/>; null
+        /// without a row replay policy.
+        /// </summary>
+        private Slot[] BeginSlotReplayCalls(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts)
+        {
+            if (!RowReplay.Active || _slots == null || requestIds == null) return null;
+            // The bound request's slot object is written back first: the step reads the slots, not the active fields.
+            RestorePrimaryCache();
+            Slot[] opened = null;
+            for (int s = 0; s < requestIds.Count; s++)
+            {
+                if (chunks[s] is not { Length: > 1 } chunk || requestIds[s] == null || !_slots.TryGetValue(requestIds[s], out Slot slot)
+                    || slot.ReplayCallStart >= 0 || slot.Length != starts[s])
+                    continue;
+                slot.ReplayCallStart = starts[s];
+                slot.ReplayCallEnd = checked(starts[s] + chunk.Length);
+                (opened ??= new Slot[requestIds.Count])[s] = slot;
+            }
+            return opened;
+        }
+
+        private static void EndSlotReplayCalls(Slot[] opened)
+        {
+            if (opened == null) return;
+            foreach (Slot slot in opened)
+                if (slot != null) slot.ReplayCallStart = slot.ReplayCallEnd = -1;
         }
 
         // ---------------------------------------------------------------- steps
@@ -121,9 +154,9 @@ namespace TensorSharp.Models
             {
                 Slot slot = slots[s];
                 int count = counts[s], start = stepStarts[s], replayStart = slot.ReplayCallEnd - replay.Keep;
-                // A prompt chunk the slot engine forwards outside a model forward call (TryForwardSlots, the unified step) has no
-                // call to replay over yet (stage S4 gives it one): it runs exact prefill, said once.
-                if (slot.ReplayCallStart < 0 && count > replay.Keep) NoteRowReplayOff("prompt chunks the slot engine forwards");
+                // Rows outside any call (no path forwards a prompt so today: model forwards and the slot engine's steps open
+                // one) run exact prefill, said once.
+                if (slot.ReplayCallStart < 0 && count > replay.Keep) NoteRowReplayOff("rows forwarded outside a call");
                 if (count <= 1 || slot.ReplayCallStart < 0 || replayStart <= slot.ReplayCallStart
                     || start < slot.ReplayCallStart || start + count > slot.ReplayCallEnd)
                     continue;
