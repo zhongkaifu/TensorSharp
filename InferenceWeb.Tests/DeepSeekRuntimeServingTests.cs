@@ -131,6 +131,14 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     public void ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItself(string fixture, string executor)
         => AssertRowsIndependentOfCompanions(fixture, BackendOf(executor), promptsApart: false);
 
+    /// <summary>The same over two whole-layer stages (--layer-split, the VMs' placement) on the managed executor: each stage's
+    /// graph runs every sequence's rows, V4.1's stage carry and KV-source mirrors per sequence.</summary>
+    [Theory]
+    [InlineData("v4")]
+    [InlineData("v41")]
+    public void ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItselfOverStages(string fixture)
+        => AssertRowsIndependentOfCompanions(fixture, BackendType.Cpu, promptsApart: false, stages: 2);
+
     [MlxTheory]
     [InlineData("v4")]
     [InlineData("v41")]
@@ -144,14 +152,15 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// median the MLX lane's gates use).</summary>
     private const double MlxQ8ChunkingSpread = 2.7e-2;
 
-    private void AssertRowsIndependentOfCompanions(string fixture, BackendType backend, bool promptsApart, double bound = 0)
+    private void AssertRowsIndependentOfCompanions(string fixture, BackendType backend, bool promptsApart, double bound = 0, int stages = 1)
     {
         using var _ = KvF16();
         int promptLength = LongPrompt(fixture);
         const int steps = 12;
         int[][] prompts = Enumerable.Range(0, 8).Select(r => Tokens(promptLength, 0x9E3779B9u + (uint)r * 7919u)).ToArray();
         int[][] fed = Enumerable.Range(0, 8).Select(r => Tokens(steps, 0x2545F491u + (uint)r * 104729u)).ToArray();
-        using StandardDecoderModel model = Create(fixture, backend, yoco: DeepSeekGoldens.IsV41(fixture));
+        using StandardDecoderModel model = Create(fixture, backend, yoco: DeepSeekGoldens.IsV41(fixture), stages: stages);
+        if (stages > 1) Assert.Equal(stages, model.Mesh.Stages);
         int run = 0;
         float[][] Decode(int[] members)
         {
@@ -181,7 +190,7 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             foreach (string id in ids) model.OnSequenceReleased(id);
             return rows.ToArray();
         }
-        string how = promptsApart ? "prompts a step each, decode batched" : "prompts and decode batched";
+        string how = (promptsApart ? "prompts a step each, decode batched" : "prompts and decode batched") + (stages > 1 ? $", {stages} stages" : "");
         foreach (int width in new[] { 8, 4, 2 })
         {
             float[][] beside = Decode(Enumerable.Range(0, width).ToArray());
@@ -344,13 +353,20 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     public Task ConcurrentRequestsMatchSequentialOnes(string fixture, string executor, int concurrency)
         => AssertConcurrentMatchesSequential(fixture, BackendOf(executor), concurrency);
 
+    /// <summary>The same over two whole-layer stages on the managed executor (the VMs' --layer-split serving).</summary>
+    [Theory]
+    [InlineData("v4", 4)]
+    [InlineData("v41", 4)]
+    public Task ConcurrentRequestsMatchSequentialOnesOverStages(string fixture, int concurrency)
+        => AssertConcurrentMatchesSequential(fixture, BackendType.Cpu, concurrency, stages: 2);
+
     [MlxTheory]
     [InlineData("v4", 4)]
     [InlineData("v41", 4)]
     public Task ConcurrentRequestsMatchSequentialOnesOnMlx(string fixture, int concurrency)
         => AssertConcurrentMatchesSequential(fixture, BackendType.Mlx, concurrency);
 
-    private async Task AssertConcurrentMatchesSequential(string fixture, BackendType backend, int concurrency)
+    private async Task AssertConcurrentMatchesSequential(string fixture, BackendType backend, int concurrency, int stages = 1)
     {
         using var _ = KvF16();
         const int maxNew = 24;
@@ -365,12 +381,12 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         var sequential = new int[concurrency][];
         for (int r = 0; r < concurrency; r++)
         {
-            using StandardDecoderModel model = Create(fixture, backend, yoco);
+            using StandardDecoderModel model = Create(fixture, backend, yoco, stages);
             using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
             sequential[r] = (await Collect(engine.SubmitRequest(new SequenceState($"seq{r}", prompts[r], maxNew, cfg.BlockSize, SamplingConfig.Greedy))))
                 .ToArray();
         }
-        using StandardDecoderModel together = Create(fixture, backend, yoco);
+        using StandardDecoderModel together = Create(fixture, backend, yoco, stages);
         int[][] concurrent;
         using (var engine = new InferenceEngine(together, cfg, NullLogger.Instance))
         {
@@ -394,12 +410,12 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
                 identical++;
                 continue;
             }
-            double margin = at >= 0 ? GreedyMargin(Create(fixture, backend, yoco), prompts[r], sequential[r], at) : double.NaN;
+            double margin = at >= 0 ? GreedyMargin(Create(fixture, backend, yoco, stages), prompts[r], sequential[r], at) : double.NaN;
             partings.Add($"request {r} at token {at} (top-two gap {margin:E2})");
             Assert.True(at >= 0 && margin <= NearTie(fixture),
                 $"{fixture} {backend}: request {r} parts from its sequential stream at token {at} (top-two gap {margin:E2})");
         }
-        output.WriteLine($"{fixture} {backend}, {concurrency} concurrent requests: {identical}/{concurrency} streams identical to the sequential ones" +
+        output.WriteLine($"{fixture} {backend}{(stages > 1 ? $" on {stages} stages" : "")}, {concurrency} concurrent requests: {identical}/{concurrency} streams identical to the sequential ones" +
             (partings.Count > 0 ? "; near-ties: " + string.Join("; ", partings) : ""));
     }
 
@@ -500,9 +516,10 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// to the legacy's frozen <c>@yoco</c> outputs; the replay layers were cut in the slot steps.
     /// </summary>
     [Theory]
-    [InlineData("managed")]
-    [InlineData("ggml")]
-    public void YocoInTheSlotEnginesChunksEqualsYocoInTheModelsCalls(string executor)
+    [InlineData("managed", 1)]
+    [InlineData("managed", 2)]
+    [InlineData("ggml", 1)]
+    public void YocoInTheSlotEnginesChunksEqualsYocoInTheModelsCalls(string executor, int stages)
     {
         BackendType backend = BackendOf(executor);
         using var _ = KvF16();
@@ -517,11 +534,12 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             for (int p = prompt; p < t.Length; p++) calls.Add(new[] { t[p] });
 
             List<float[]> forwards;
+            // The model's forwards on one device (S3: a layer split's equal them bit for bit), the slot steps on the stages.
             using (StandardDecoderModel model = Create("v41", backend, yoco: true))
                 forwards = calls.Select(c => (float[])model.Forward(c).Clone()).ToList();
             List<float[]> steps;
             int cutSteps;
-            using (StandardDecoderModel model = Create("v41", backend, yoco: true))
+            using (StandardDecoderModel model = Create("v41", backend, yoco: true, stages: stages))
             {
                 model.EnsureSequenceSlot("r", t.Length + 1);
                 steps = new List<float[]>();
@@ -537,7 +555,7 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             }
             string label = cuts.Length == 0 ? "one call" : "calls of 37, 300 and the rest";
             double worst = Enumerable.Range(0, steps.Count).Max(i => RelL2(steps[i], forwards[i]));
-            output.WriteLine($"v41 {backend} YOCO, the long prompt in {label}: slot steps vs model forwards worst relL2 {worst:E3}; {cutSteps} steps cut");
+            output.WriteLine($"v41 {backend} YOCO{(stages > 1 ? $" on {stages} stages" : "")}, the long prompt in {label}: slot steps vs model forwards worst relL2 {worst:E3}; {cutSteps} steps cut");
             Assert.True(cutSteps > 0, "the slot engine's prompt steps were never cut");
             for (int i = 0; i < steps.Count; i++)
                 Assert.True(steps[i].AsSpan().SequenceEqual(forwards[i]), $"v41 {backend} YOCO ({label}) output {i}: {RelL2(steps[i], forwards[i]):E3} apart");
