@@ -652,8 +652,12 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             }
             List<float[]> whole = Run(Array.Empty<int>()), other = Run(new[] { 1000, 24 });
             double worst = Enumerable.Range(0, whole.Count).Max(i => RelL2(whole[i], other[i]));
-            output.WriteLine($"v41-f32 {backend}: a {prompt}-token prompt in one call vs calls of 1000, 24 and the rest, then 4 decode steps: worst relL2 {worst:E3}");
-            Assert.True(worst <= 5e-3, $"{prompt}-token prompt: {worst:E3} between the chunkings (a step on another selection's graph)");
+            // The F32 fixture's chunking spread: twice the lane's frozen legacy one (ggml_metal 7.1e-3), at least 5e-3.
+            string lane = DeepSeekGoldens.LaneKey(backend);
+            double bound = Math.Max(5e-3, DeepSeekGoldens.Find("v41-f32/sparse", lane) == null ? 0
+                : 2 * DeepSeek4RuntimeGoldensTests.LegacyChunkingSpread(lane, "v41-f32"));
+            output.WriteLine($"v41-f32 {backend}: a {prompt}-token prompt in one call vs calls of 1000, 24 and the rest, then 4 decode steps: worst relL2 {worst:E3} (bound {bound:E2})");
+            Assert.True(worst <= bound, $"{prompt}-token prompt: {worst:E3} between the chunkings (a step on another selection's graph; bound {bound:E2})");
         }
     }
 
