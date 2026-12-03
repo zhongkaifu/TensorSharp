@@ -371,9 +371,49 @@ namespace TensorSharp.Models
         public bool SupportsUnifiedGreedyIds => GraphGreedyIds && !_rankGraphs && _mesh.Stages == 1;
 
         /// <summary>This model's graphs may end in greedy ids (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdOutputs"/>).</summary>
-        private bool GraphGreedyIds => GraphExecutor?.Capabilities.GreedyIdOutputs == true;
+        private bool GraphGreedyIds => GraphExecutor?.Capabilities.GreedyIdOutputs == true || (GreedyIdHeadsForTests && GraphExecutor != null);
+
+        /// <summary>Tests: graphs end in greedy ids on an executor that lowers the greedy head without declaring it (GGML's CPU and
+        /// Metal backends run ggml_ops_graph_builder.cpp's GreedyHead, mask included; the managed executor's top-1, without the
+        /// mask), so the greedy steps' heads run where the suites run.</summary>
+        internal bool GreedyIdHeadsForTests { get; set; }
 
         public bool TryForwardUnifiedGreedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, int[] nextTokens)
+            => ForwardGreedy(requestIds, tokens, starts, null, nextTokens, null);
+
+        /// <summary>A step of some greedy requests and some that read their logits runs wherever an all-greedy step does.</summary>
+        public bool SupportsUnifiedGreedyRows => SupportsUnifiedGreedyIds;
+
+        public bool TryForwardUnifiedGreedyRows(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, bool[] greedy,
+            int[] nextTokens, float[][] lastRowLogits, IReadOnlyList<int> suppressed = null)
+        {
+            int n = requestIds.Count;
+            if (greedy == null || nextTokens == null || lastRowLogits == null || greedy.Length != n || nextTokens.Length != n || lastRowLogits.Length != n)
+                throw new ArgumentException("one greedy flag, next token and logits entry a request");
+            if (suppressed is { Count: > 0 } && !SupportsUnifiedGreedySuppression) return false;
+            // The slots whose requests take an id. A slot of the step outside the set reads its logits back: one this lookup did
+            // not find is drawn from them below, where a request that wants logits never gets an id in their place.
+            var greedySlots = new HashSet<Slot>(ReferenceEqualityComparer.Instance);
+            for (int s = 0; s < n; s++)
+                if (greedy[s] && _slots != null && _slots.TryGetValue(requestIds[s], out Slot slot)) greedySlots.Add(slot);
+            _greedySlots = greedySlots;
+            _greedySuppressed = suppressed is { Count: > 0 } ? SuppressionMask(suppressed) : null;
+            try { return ForwardGreedy(requestIds, tokens, starts, greedy, nextTokens, lastRowLogits); }
+            finally
+            {
+                _greedySlots = null;
+                _greedySuppressed = null;
+            }
+        }
+
+        /// <summary>
+        /// The forward of a greedy step: the graph steps' last-row heads end in a top-1 (<see cref="_greedyLastRows"/>) over the
+        /// rows of <see cref="_greedySlots"/> (null: every row), whose ids go to <paramref name="nextTokens"/>; where
+        /// <paramref name="greedy"/>[s] is false, request s's logits go to <paramref name="lastRowLogits"/>[s]. A greedy row that
+        /// came back as logits (a step off the graphs) takes their first largest, as the device picks it.
+        /// </summary>
+        private bool ForwardGreedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, bool[] greedy, int[] nextTokens,
+            float[][] lastRowLogits)
         {
             var logits = new float[requestIds.Count][];
             _greedyLastRows = SupportsUnifiedGreedyIds;
@@ -386,9 +426,17 @@ namespace TensorSharp.Models
                 _greedyLastRows = false;
             }
             ReplenishSpareSlot(tokens);
+            int vocab = Config.VocabSize;
             for (int s = 0; s < logits.Length; s++)
             {
                 float[] row = logits[s];
+                if (greedy != null && !greedy[s])
+                {
+                    if (row == null || row.Length != vocab)
+                        throw new InvalidOperationException($"{Config.Architecture}: request {requestIds[s]} of a greedy-rows step came back without its logits.");
+                    lastRowLogits[s] = row;
+                    continue;
+                }
                 if (row.Length == 1)
                 {
                     nextTokens[s] = (int)row[0];   // the id as its F32 value (exact below 2^24)
@@ -407,12 +455,29 @@ namespace TensorSharp.Models
             return true;
         }
 
-        /// <summary>Set while <see cref="TryForwardUnifiedGreedy(IReadOnlyList{string}, IReadOnlyList{int[]}, int[], int[])"/> runs: the graph steps' last-row heads end in a top-1.</summary>
+        /// <summary>Set while a greedy step runs (<see cref="ForwardGreedy"/>): the graph steps' last-row heads end in a top-1.</summary>
         private bool _greedyLastRows;
+
+        /// <summary>Set while <see cref="TryForwardUnifiedGreedyRows"/> runs: the slots whose rows take an id; the step's other
+        /// slots read their logits back beside them (<see cref="GraphRequest.LogitRows"/>). Null while every row takes one.</summary>
+        private HashSet<Slot> _greedySlots;
+
+        /// <summary>The sequences of a greedy step over <paramref name="slots"/> that read their logits back
+        /// (<see cref="GraphRequest.LogitRows"/>): those outside <see cref="_greedySlots"/>, in sequence order; null where every
+        /// sequence takes an id.</summary>
+        private int[] LogitRowsOf(Slot[] slots)
+        {
+            if (_greedySlots == null) return null;
+            List<int> rows = null;
+            for (int s = 0; s < slots.Length; s++)
+                if (!_greedySlots.Contains(slots[s])) (rows ??= new List<int>()).Add(s);
+            return rows?.ToArray();
+        }
 
         /// <summary>Executors whose greedy heads take a suppression mask (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdSuppression"/>)
         /// pick for samplers that suppress tokens (LFM3-Omni's text replies never draw its media placeholders) on the device too.</summary>
-        public bool SupportsUnifiedGreedySuppression => SupportsUnifiedGreedyIds && GraphExecutor.Capabilities.GreedyIdSuppression;
+        public bool SupportsUnifiedGreedySuppression => SupportsUnifiedGreedyIds
+            && (GraphExecutor.Capabilities.GreedyIdSuppression || (GreedyIdHeadsForTests && IsGgmlBackend));
 
         public bool TryForwardUnifiedGreedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, int[] nextTokens,
             IReadOnlyList<int> suppressed)
@@ -437,6 +502,8 @@ namespace TensorSharp.Models
             public float[] Mask;
             /// <summary>The ids' digest: a plan's signature names the mask it was traced with.</summary>
             public string Key;
+            /// <summary><see cref="Key"/>'s value, mixed into the plan's signature (<see cref="GreedyHead"/>).</summary>
+            public ulong Digest;
         }
 
         /// <summary>The mask of <paramref name="suppressed"/>, one kept for the model (a reply-token policy suppresses the same
@@ -455,7 +522,7 @@ namespace TensorSharp.Models
                 if ((uint)id < (uint)vocab) values[id] = float.NegativeInfinity;
                 h = (h ^ (uint)id) * 1099511628211UL;
             }
-            return _suppressionMask = new GreedySuppression { Ids = ids, Mask = values, Key = h.ToString("X16") };
+            return _suppressionMask = new GreedySuppression { Ids = ids, Mask = values, Key = h.ToString("X16"), Digest = h };
         }
 
         public float[] ForwardUnifiedMedia(string requestId, int[] tokens, int start)

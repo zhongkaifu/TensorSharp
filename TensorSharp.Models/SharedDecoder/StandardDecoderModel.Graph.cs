@@ -336,6 +336,10 @@ namespace TensorSharp.Models
             /// <summary>With <see cref="GreedyIds"/>, tokens never picked (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdSuppression"/>):
             /// the head adds their mask before the pick. Null for none.</summary>
             public GreedySuppression Suppression { get; init; }
+            /// <summary>With <see cref="GreedyIds"/> and <see cref="LastRowLogits"/>, the sequences (indices in sequence order,
+            /// ascending) whose last rows' logits are read back beside every sequence's id: a step whose other sequences draw
+            /// greedily (<see cref="TryForwardUnifiedGreedyRows"/>). Null for none.</summary>
+            public int[] LogitRows { get; init; }
             /// <summary>Layers whose INPUT residual [hidden, rows] is returned (a drafter's features).</summary>
             public int[] CaptureLayers { get; init; } = Array.Empty<int>();
             /// <summary>Capture only the step's last this-many rows (0: every row): a block drafter's context holds only
@@ -367,7 +371,8 @@ namespace TensorSharp.Models
             /// <summary>What the request changes in the emitted program (a streamed step's template key).</summary>
             public string Shape =>
                 $"{LastRowLogits}{AllRowLogits}{CaptureFinal}{PositionTable != null}:{string.Join(".", CaptureLayers)}:{CaptureTail}"
-                + (GreedyIds ? ":g" : "") + (Suppression != null ? ":s" + Suppression.Key : "") + (LastRowHidden ? ":h" : "")
+                + (GreedyIds ? ":g" : "") + (Suppression != null ? ":s" + Suppression.Key : "")
+                + (LogitRows != null ? ":l" + string.Join(".", LogitRows) : "") + (LastRowHidden ? ":h" : "")
                 + (FollowDraft == DraftFollow.None ? "" : $":f{(int)FollowDraft}{(DraftRows != null ? "e" : "")}")
                 + (FollowDFlash == null ? "" : $":df{FollowDFlash.Key}")
                 + (PromptChunks ? ":p" : "");
@@ -375,7 +380,7 @@ namespace TensorSharp.Models
             /// <summary>This request with the DFlash rings' follow <paramref name="plan"/> (null: none).</summary>
             public GraphRequest WithDFlashFollow(DFlashFollowPlan plan) => new()
             {
-                LastRowLogits = LastRowLogits, AllRowLogits = AllRowLogits, GreedyIds = GreedyIds, Suppression = Suppression,
+                LastRowLogits = LastRowLogits, AllRowLogits = AllRowLogits, GreedyIds = GreedyIds, Suppression = Suppression, LogitRows = LogitRows,
                 CaptureLayers = CaptureLayers, CaptureTail = CaptureTail, CaptureFinal = CaptureFinal, LastRowHidden = LastRowHidden, RecurrentSnapshots = RecurrentSnapshots,
                 PositionTable = PositionTable, FollowDraft = FollowDraft, DraftRows = DraftRows, FollowDFlash = plan,
                 PromptChunks = PromptChunks,
@@ -406,6 +411,9 @@ namespace TensorSharp.Models
         private sealed class GraphResult
         {
             public float[] Logits;
+            /// <summary>Beside greedy ids in <see cref="Logits"/>, the logits [vocab, sequences] of the request's
+            /// <see cref="GraphRequest.LogitRows"/>, in that order.</summary>
+            public float[] RowLogits;
             public float[][] Captures;
             public float[] Final;
             /// <summary>Each sequence's last row after the final norm [hidden, sequences] (<see cref="GraphRequest.LastRowHidden"/>).</summary>
@@ -1306,11 +1314,19 @@ namespace TensorSharp.Models
         {
             logits = null;
             bool greedy = wantLogits && _greedyLastRows && GraphGreedyIds;
+            // A greedy-rows step (TryForwardUnifiedGreedyRows): the sequences outside its greedy slots read their logits back
+            // beside the ids; a step none of whose sequences takes an id runs the plain head.
+            int[] logitRows = greedy ? LogitRowsOf(slots) : null;
+            if (logitRows != null && logitRows.Length == slots.Length)
+            {
+                greedy = false;
+                logitRows = null;
+            }
             bool wantHidden = lastHidden != null && Array.Exists(lastHidden, h => h != null);
             var request = new GraphRequest
             {
-                LastRowLogits = wantLogits, GreedyIds = greedy, Suppression = greedy ? _greedySuppressed : null, PositionTable = positionTable,
-                FollowDraft = follow, DraftRows = draftRows,
+                LastRowLogits = wantLogits, GreedyIds = greedy, Suppression = greedy ? _greedySuppressed : null, LogitRows = logitRows,
+                PositionTable = positionTable, FollowDraft = follow, DraftRows = draftRows,
                 FollowDFlash = dflash, LastRowHidden = wantHidden, PromptChunks = MarksPromptChunks(prompt, counts),
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, starts, request, out GraphResult result))
@@ -1325,9 +1341,23 @@ namespace TensorSharp.Models
             }
             if (result.Logits != null && greedy)
             {
-                // Each sequence's id as its F32 value (TryForwardUnifiedGreedy reads it).
+                // Each sequence's id as its F32 value (TryForwardUnifiedGreedy reads it); a sequence whose logits were read
+                // back takes them instead, in its slot's row (each request's own, as below).
                 logits = new float[slots.Length][];
                 for (int s = 0; s < slots.Length; s++) logits[s] = new[] { result.Logits[s] };
+                if (logitRows != null)
+                {
+                    int vocab = Config.VocabSize;
+                    if (result.RowLogits == null || result.RowLogits.LongLength < (long)vocab * logitRows.Length)
+                        throw new InvalidOperationException($"{Config.Architecture}: the step returned no logits beside its greedy ids.");
+                    for (int i = 0; i < logitRows.Length; i++)
+                    {
+                        Slot slot = slots[logitRows[i]];
+                        float[] row = slot.Logits is { Length: var length } kept && length == vocab ? kept : slot.Logits = new float[vocab];
+                        Array.Copy(result.RowLogits, (long)i * vocab, row, 0, vocab);
+                        logits[logitRows[i]] = row;
+                    }
+                }
             }
             else if (result.Logits != null)
             {
@@ -1410,6 +1440,7 @@ namespace TensorSharp.Models
                 Final = outputs.Final >= 0 ? graph.Outputs[outputs.Final] : null,
                 Captures = outputs.Captures == null ? null : Array.ConvertAll(outputs.Captures, i => graph.Outputs[i]),
                 LastHidden = outputs.LastHiddenAt > 0 ? graph.Outputs[outputs.LastHiddenAt - 1] : null,
+                RowLogits = outputs.RowLogitsAt > 0 ? graph.Outputs[outputs.RowLogitsAt - 1] : null,
             };
             if (owned) graph.Dispose();
             return true;
@@ -1775,6 +1806,8 @@ namespace TensorSharp.Models
             public int LastHiddenAt;
             /// <summary>The stage's carry for the next stage (<see cref="StageCarryWidth"/>), plus one (0: none).</summary>
             public int CarryAt;
+            /// <summary>The logits of the request's <see cref="GraphRequest.LogitRows"/> beside the greedy ids, plus one (0: none).</summary>
+            public int RowLogitsAt;
             public int[] RankLogits;   // each rank's slice of the vocabulary (a vocabulary-split head), in rank order
             public int[] Captures;   // -1: the captured layer is another stage's
             public (int Output, int Layer)[] Routes;   // resident MoE layers' top-K ids while device routes are recorded
@@ -2050,10 +2083,26 @@ namespace TensorSharp.Models
                 // A step that wants only the rows (every sequence's next slot is made from its hidden row) runs no head.
                 if (!request.LastRowLogits) return;
                 int logits = EmitLogits(step, step.MatMul(headName, selected), n);
-                outputs.Logits = request.GreedyIds
-                    ? step.Output(step.Op(GraphOp.Cont, GreedyHead(step, logits, request)), n)
-                    : step.Output(EmitLogitTransform(step, logits), (long)Config.VocabSize * n);
+                if (!request.GreedyIds)
+                {
+                    outputs.Logits = step.Output(EmitLogitTransform(step, logits), (long)Config.VocabSize * n);
+                    return;
+                }
+                outputs.Logits = step.Output(step.Op(GraphOp.Cont, GreedyHead(step, logits, request)), n);
+                if (request.LogitRows is { } kept) outputs.RowLogitsAt = 1 + EmitRowLogits(step, logits, kept);
             }
+        }
+
+        /// <summary>Beside a greedy head over <paramref name="logits"/> [vocab, sequences], the logits of the sequences
+        /// <paramref name="rows"/> as a logits head returns them (<see cref="EmitLogitTransform"/> of the same product), gathered
+        /// on the device: a step whose other sequences draw greedily reads back these rows only. The rows go into the plan's
+        /// signature, as they are a constant input that a recorded step replays as it was recorded.</summary>
+        private int EmitRowLogits(GraphStep step, int logits, int[] rows)
+        {
+            step.Mix(rows.Length);
+            foreach (int row in rows) step.Mix(row);
+            int kept = step.Op(GraphOp.GetRows, logits, step.ConstantInputI32((int[])rows.Clone(), rows.Length));
+            return step.Output(EmitLogitTransform(step, kept), (long)Config.VocabSize * rows.Length);
         }
 
         /// <summary>What a family applies to the head's logits [vocab, rows] before they are read or sampled: a final logit
@@ -2078,11 +2127,16 @@ namespace TensorSharp.Models
         }
 
         /// <summary>A greedy head over <paramref name="logits"/> [vocab, rows] (<see cref="GraphCapabilities.GreedyIdOutputs"/>):
-        /// TopK with Ip { 1, 1 }, over the request's suppression mask where it has one.</summary>
+        /// TopK with Ip { 1, 1 }, over the request's suppression mask where it has one. The mask is a constant input, which a
+        /// recorded step replays as it was recorded, so the plan's signature names it: a parked recording of one mask never
+        /// serves a step of another.</summary>
         private int GreedyHead(GraphStep step, int logits, GraphRequest request)
-            => request.Suppression is { } suppression
-                ? step.Op(GraphOp.TopK, stackalloc[] { logits, step.ConstantInputF32(suppression.Mask, Config.VocabSize) }, stackalloc long[] { 1, 1 })
-                : step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { 1, 1 });
+        {
+            if (request.Suppression is not { } suppression)
+                return step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { 1, 1 });
+            step.Mix(unchecked((long)suppression.Digest));
+            return step.Op(GraphOp.TopK, stackalloc[] { logits, step.ConstantInputF32(suppression.Mask, Config.VocabSize) }, stackalloc long[] { 1, 1 });
+        }
 
         /// <summary>What one per-rank step traces on a stage's tensor-parallel group: decoder layers [<see cref="From"/>,
         /// <see cref="To"/>) of <see cref="Stage"/>, then the head when <see cref="Head"/> (the last stage), else the stream
