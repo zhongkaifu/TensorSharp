@@ -135,6 +135,9 @@ namespace TensorSharp.Models
             // stage's device where the executors hand them over there (HandOffStage), else as the host's copies.
             var handed = new float[stages][];
             var handedCarry = new float[stages][];
+            // A family's values of the stage's chunk for the stages after it (EmitStageExtra: DeepSeek V4.1's KV-source rows for
+            // the later stages' mirrors), on the host, as TryRunStagedGraphStep hands them on.
+            var handedExtra = new float[stages][];
             var onDevice = new Tensor[stages];
             var onDeviceCarry = new Tensor[stages];
             _forwardSw.Start();
@@ -151,12 +154,40 @@ namespace TensorSharp.Models
                     var carries = new Tensor[n];
                     var starts = new int[n][];
                     var counts = new int[n][];
+                    var handedRows = new int[n];
                     try
                     {
                         for (int i = 0; i < n; i++)
                         {
                             int s = first + i, k = t - s, from0 = k * chunk, rows = Math.Min(chunk, count - from0), start = baseStart + from0;
                             int[] chunkTokens = tokens.AsSpan(from0, rows).ToArray();
+                            Slot slot = bound ?? SnapshotActiveFields();
+                            var slots = new[] { slot };
+                            (int from, int to) = StageLayers(s);
+                            // A row replay (RowReplay) over the stages, as TryRunStagedGraphStep's: the chunk's plan within its call
+                            // (the pipelined prompt); the stage holding the replay layer cuts the chunk's rows, a later one runs the
+                            // kept rows only, an earlier one every row.
+                            handedRows[i] = rows;
+                            _stageReplay = null;
+                            if (PlanStagedRowReplay(slots, new[] { rows }, new[] { start },
+                                    new GraphRequest { LastRowLogits = false, PromptChunks = MarksPromptChunks(true, new[] { rows }) }, media: false) is { } plan)
+                            {
+                                if (to > RowReplay.Layer)
+                                {
+                                    bool cuts = from <= RowReplay.Layer;
+                                    _stageReplay = (plan.Starts, cuts ? plan.Keep : null);
+                                    int keep = plan.Keep[0];
+                                    if (cuts) handedRows[i] = keep;
+                                    else if (keep < rows)
+                                    {
+                                        chunkTokens = chunkTokens[(rows - keep)..];
+                                        start += rows - keep;
+                                        rows = handedRows[i] = keep;
+                                    }
+                                }
+                                else
+                                    _stageReplay = (plan.Starts, null);
+                            }
                             EnterStage(s);
                             if (s == 0)
                             {
@@ -183,15 +214,13 @@ namespace TensorSharp.Models
                                     CountHostHandOff(carries[i]);
                                 }
                             }
-                            Slot slot = bound ?? SnapshotActiveFields();
-                            var slots = new[] { slot };
                             starts[i] = new[] { start };
                             counts[i] = new[] { rows };
                             var request = new GraphRequest { LastRowLogits = false, PromptChunks = MarksPromptChunks(true, counts[i]) };
                             PrepareWrites(slots, starts[i]);
-                            (int from, int to) = StageLayers(s);
                             steps[i] = new GraphStep(this, rows, slots, new[] { 0 }, counts[i], starts[i], false, false, record: true);
-                            outputs[i] = EmitStep(steps[i], inputs[i], request, from, to, s == stages - 1, carries[i]);
+                            outputs[i] = EmitStep(steps[i], inputs[i], request, from, to, s == stages - 1, carries[i], s > 0 ? handedExtra[s - 1] : null);
+                            _stageReplay = null;
                             plans[i] = steps[i].Build(replayable: false, reorder: false);
                             GraphBuilds++;
                         }
@@ -205,7 +234,8 @@ namespace TensorSharp.Models
                             CountDeviceRoutes(plans[i], outputs[i]);
                             HandOverDeviceRoutes(plans[i], outputs[i], starts[i], counts[i]);
                             if (s == stages - 1) continue;
-                            (onDevice[s], onDeviceCarry[s]) = HandOffStage(s, counts[i][0]);
+                            handedExtra[s] = outputs[i].ExtraAt > 0 ? (float[])plans[i].Outputs[outputs[i].ExtraAt - 1].Clone() : null;
+                            (onDevice[s], onDeviceCarry[s]) = HandOffStage(s, handedRows[i]);
                             if (onDevice[s] != null) continue;
                             handed[s] = (float[])plans[i].Outputs[outputs[i].Hidden].Clone();
                             handedCarry[s] = outputs[i].CarryAt > 0 ? (float[])plans[i].Outputs[outputs[i].CarryAt - 1].Clone() : null;
@@ -225,6 +255,7 @@ namespace TensorSharp.Models
             }
             finally
             {
+                _stageReplay = null;
                 _forwardSw.Stop();
                 runScope.Dispose();
                 for (int s = 0; s < stages; s++)
