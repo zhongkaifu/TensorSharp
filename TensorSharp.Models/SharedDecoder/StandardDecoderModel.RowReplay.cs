@@ -121,6 +121,9 @@ namespace TensorSharp.Models
             {
                 Slot slot = slots[s];
                 int count = counts[s], start = stepStarts[s], replayStart = slot.ReplayCallEnd - replay.Keep;
+                // A prompt chunk the slot engine forwards outside a model forward call (TryForwardSlots, the unified step) has no
+                // call to replay over yet (stage S4 gives it one): it runs exact prefill, said once.
+                if (slot.ReplayCallStart < 0 && count > replay.Keep) NoteRowReplayOff("prompt chunks the slot engine forwards");
                 if (count <= 1 || slot.ReplayCallStart < 0 || replayStart <= slot.ReplayCallStart
                     || start < slot.ReplayCallStart || start + count > slot.ReplayCallEnd)
                     continue;

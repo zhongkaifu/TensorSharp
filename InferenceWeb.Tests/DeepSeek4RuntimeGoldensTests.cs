@@ -232,9 +232,10 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
             double bound = backend == BackendType.Mlx ? MlxF32Bound : Math.Max(10 * spread, 1e-4);
             var over = Enumerable.Range(0, distances.Count).Where(i => distances[i].L2 > bound || distances[i].Max > bound).ToArray();
             output.WriteLine($"{line}; F32 bound {bound:E2}: design gate {(over.Length == 0 ? "PASS" : $"FAIL at {Sensitive(over)}")}");
-            // Only at an output where the legacy's own two CPU implementations disagree by more than the bound.
+            // Only at an output where the legacy's own two CPU implementations disagree by more than the bound (V4.1: at any output,
+            // the legacy's widest pair, S3 allowance 5).
             foreach (int i in over)
-                Assert.True(sensitivity[i] > bound && Math.Max(distances[i].L2, distances[i].Max) <= 2 * sensitivity[i],
+                Assert.True((v41 || sensitivity[i] > bound) && Math.Max(distances[i].L2, distances[i].Max) <= 2 * sensitivity[i],
                     $"{caseName} output {i}: relL2 {distances[i].L2:E3}, largest difference {distances[i].Max:E3}, above the bound {bound:E2}; " +
                     $"the legacy's own CPU-implementation disagreement there {sensitivity[i]:E2} (the allowance needs it above the bound and " +
                     $"the runtime within twice it) ({where})");
