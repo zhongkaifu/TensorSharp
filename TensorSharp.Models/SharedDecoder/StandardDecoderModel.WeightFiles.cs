@@ -17,6 +17,59 @@ namespace TensorSharp.Models
         /// <summary>Reader threads of the load's file uploads (the legacy DeepSeek loader's measured count).</summary>
         private const int WeightFileReaders = 16;
 
+        private System.Threading.Tasks.Task _expertPrefetch;
+        private System.Threading.CancellationTokenSource _expertPrefetchCancel;
+
+        /// <summary>
+        /// Start reading the routed experts a discrete GGML device will hold into the page cache while the rest of the load
+        /// (the other weights' upload, the caches, the plan) runs, where the host keeps what the load reads (the page-cache
+        /// rule keeps it: <see cref="MappedTableWarm.DropsUploadedPageCache"/>); <see cref="UploadDeviceExperts"/> then reads
+        /// what the prefetch reached from memory, and the rest behind it from the disk once. The experts' upload is the load's
+        /// longest part (DeepSeek V4 0731: 86 GiB at the local disk's ~11 GiB/s on an A40 VM, the legacy's whole load 9.4 s)
+        /// and only starts after the plan.
+        /// </summary>
+        private void StartExpertPrefetch()
+        {
+            if (_backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan) || !_anyMoe || _gguf == null
+                || _mesh.TensorParallel > 1 || LayerSplitGroup != null || MoeOffload.IsExplicitlySet)
+                return;
+            var ranges = new List<(IntPtr Pointer, long Bytes)>();
+            long bytes = 0, nonExpert = 0;
+            for (int l = 0; l < Config.NumLayers; l++)
+                if (_moeLayer[l] && TryGetLayerExperts(l, out var gate, out var up, out var down))
+                    foreach (StackedExpertWeights w in new[] { gate, up, down })
+                        if (w != null && w.IsExternalView)
+                        {
+                            ranges.Add((w.Data, w.TotalRawBytes));
+                            bytes += w.TotalRawBytes;
+                        }
+            foreach (var (name, q) in _quantWeights)
+                if (!_stackedExpertMemberNames.Contains(name) && !IsHostOnlyWeight(name) && q.IsFileBacked) nonExpert += q.RawBytes;
+            if (ranges.Count == 0 || MappedTableWarm.DropsUploadedPageCache(bytes + nonExpert, HostMappedWeightBytes()))
+                return;
+            _expertPrefetchCancel = new System.Threading.CancellationTokenSource();
+            var cancel = _expertPrefetchCancel.Token;
+            GgufFile gguf = _gguf;
+            _expertPrefetch = System.Threading.Tasks.Task.Run(() =>
+            {
+                try { gguf.WarmMappedRanges(ranges, WeightFileReaders, cancel); }
+                catch (OperationCanceledException) { }
+                catch (System.IO.IOException) { }
+            });
+        }
+
+        /// <summary>The prefetch stopped (the upload is done, or the load failed).</summary>
+        private void StopExpertPrefetch()
+        {
+            if (_expertPrefetchCancel == null) return;
+            _expertPrefetchCancel.Cancel();
+            try { _expertPrefetch?.Wait(); }
+            catch (AggregateException) { }
+            _expertPrefetchCancel.Dispose();
+            _expertPrefetchCancel = null;
+            _expertPrefetch = null;
+        }
+
         /// <summary>
         /// The routed experts a discrete GGML device keeps whole (every MoE layer the plan leaves on its device, on the
         /// device that runs the layer) made resident at load, read straight from the model files (<see cref="GgmlWeightFiles"/>:
@@ -28,6 +81,12 @@ namespace TensorSharp.Models
         /// tier, tensor parallelism and a distributed layer split keep their own residency.
         /// </summary>
         private void UploadDeviceExperts()
+        {
+            try { UploadDeviceExpertsCore(); }
+            finally { StopExpertPrefetch(); }
+        }
+
+        private void UploadDeviceExpertsCore()
         {
             if (_backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan) || !_anyMoe || _gguf == null || _tierExperts != null
                 || _mesh.TensorParallel > 1 || LayerSplitGroup != null)

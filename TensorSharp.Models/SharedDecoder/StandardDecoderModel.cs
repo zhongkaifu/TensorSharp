@@ -769,6 +769,7 @@ namespace TensorSharp.Models
                 LoadWeights();
                 FuseProjections();
                 DetectMoeLayers();
+                StartExpertPrefetch();
                 // Families reshape loaded weights here, while every host copy still exists:
                 // residency below may release them (direct and GGML CUDA preloads).
                 PrepareLoadedWeights();
@@ -800,6 +801,7 @@ namespace TensorSharp.Models
             }
             catch
             {
+                StopExpertPrefetch();
                 // A Bonsai2 load releases what it owns without virtual dispatch into a subclass whose constructor has
                 // not finished, and each object independently: a missing native reset export must neither hide the
                 // load error nor leak the transcoded weights and their registered transforms.
