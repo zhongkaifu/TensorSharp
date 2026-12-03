@@ -203,6 +203,21 @@ namespace TensorSharp.Models
         public void SpecForward(int[] tokens, float[] hAllOut, float[] logitsOut, bool allLogitsRows)
         {
             ArgumentNullException.ThrowIfNull(tokens);
+            // A forward that is not a verify is a call a family's row replay measures from, as a plain forward is (a speculating
+            // request's prompt chunk replays as the legacy's speculative forward of it did); a verify is never cut.
+            bool call = !allLogitsRows && BeginReplayCall(tokens.Length);
+            try
+            {
+                SpecForwardCall(tokens, hAllOut, logitsOut, allLogitsRows);
+            }
+            finally
+            {
+                EndReplayCall(call);
+            }
+        }
+
+        private void SpecForwardCall(int[] tokens, float[] hAllOut, float[] logitsOut, bool allLogitsRows)
+        {
             if (tokens.Length > _maxSequenceStepRows)
             {
                 SpecForwardInRingSteps(tokens, hAllOut, logitsOut, allLogitsRows);
@@ -229,7 +244,7 @@ namespace TensorSharp.Models
                 CaptureLayers = dflash && hAllOut != null ? BlockFeatureLayers : Array.Empty<int>(),
                 CaptureTail = lastFeatureRow ? 1 : 0,
                 CaptureFinal = !dflash && hAllOut != null,
-                RecurrentSnapshots = _anyRecurrent && rows > 1 && rows <= SmallChunkRows,
+                RecurrentSnapshots = VerifyKeepsStateWindows && rows > 1 && rows <= SmallChunkRows,
                 PromptChunks = MarksPromptChunks(_promptScope && !allLogitsRows, new[] { rows }),
             };
             if (GraphUnsupportedReason() != null)
@@ -439,7 +454,7 @@ namespace TensorSharp.Models
                 CommitRecurrentPrefix(0, rows);
                 return;
             }
-            if (_anyRecurrent)
+            if (VerifyKeepsStateWindows)
                 throw new InvalidOperationException($"{Config.Architecture}: the verify was already committed; its pre-window state is gone.");
         }
 
@@ -488,7 +503,8 @@ namespace TensorSharp.Models
             int warmed = 0;
             void Warm(string name, int widest)
             {
-                if (_quantWeights.TryGetValue(name, out QuantizedWeight weight) && weight != null
+                // (A family-block drafter's key is its value: no V projection.)
+                if (name != null && _quantWeights.TryGetValue(name, out QuantizedWeight weight) && weight != null
                     && shapes.Add((weight.GgmlType, weight.Ne0, weight.Ne1)) && executor.WarmProducts(weight, FollowWarmRows(widest)))
                     warmed++;
             }

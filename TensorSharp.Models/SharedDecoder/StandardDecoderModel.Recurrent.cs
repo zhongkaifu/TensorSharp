@@ -313,6 +313,12 @@ namespace TensorSharp.Models
         /// to zero, or through a checkpoint).</summary>
         protected virtual bool StatesRewindByPosition => false;
 
+        /// <summary>A verify window keeps each per-sequence state before and after its rows (the accept count then selects the
+        /// kept prefix's): a recurrence's states. States addressed by position (<see cref="StatesRewindByPosition"/>: DeepSeek's
+        /// compressor rings and Engram history) keep every row's by position, so a verify's kept prefix is a position rewind,
+        /// as an attention-only stack's.</summary>
+        private bool VerifyKeepsStateWindows => _anyRecurrent && !StatesRewindByPosition;
+
         /// <summary>Whether a stack with per-sequence states rewinds from <paramref name="cached"/> to <paramref name="target"/>.</summary>
         private bool StatesKeepTruncation(int cached, int target)
             => target == cached || target == 0 || (target > 0 && target < cached && LayerStatesKeepTruncation(cached, target));
