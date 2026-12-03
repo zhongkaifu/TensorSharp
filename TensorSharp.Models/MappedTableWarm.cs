@@ -97,6 +97,44 @@ namespace TensorSharp.Models
             });
         }
 
+        /// <summary>The host's memory allowance in bytes - the memory cgroup's limit, else the physical memory (Linux) - or 0
+        /// where it is unknown. Page cache is charged to the cgroup, so what a load reads counts against it.</summary>
+        public static long HostMemoryAllowance()
+        {
+            if (!OperatingSystem.IsLinux()) return 0;
+            foreach (string path in new[] { "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes" })
+            {
+                try
+                {
+                    if (File.Exists(path) && long.TryParse(File.ReadAllText(path).Trim(), out long limit) && limit > 0 && limit < (1L << 62))
+                        return limit;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            try
+            {
+                foreach (string line in File.ReadLines("/proc/meminfo"))
+                    if (line.StartsWith("MemTotal:", StringComparison.Ordinal))
+                        return long.Parse(line.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]) * 1024;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (FormatException) { }
+            return 0;
+        }
+
+        /// <summary>Whether a load drops the page cache of the bytes it uploaded to its devices once they are there (the legacy
+        /// DeepSeek loader's rule, dsv4_file_warm.h decide_drop_cache, without its variable): exactly when the upload, plus the
+        /// host-mapped bytes the model reads afterwards, plus <see cref="Headroom"/> do not fit the host's memory allowance -
+        /// every later read would compete with reclaim; the cache is kept otherwise, and whenever the allowance is unknown, so
+        /// that a reload of a model that fits is not cold.</summary>
+        public static bool DropsUploadedPageCache(long uploadBytes, long mappedBytes)
+        {
+            long allowance = HostMemoryAllowance();
+            return allowance > 0 && uploadBytes + Math.Max(0, mappedBytes) + Headroom > allowance;
+        }
+
         /// <summary>Host memory a table could still occupy as page cache, in bytes, or 0 where
         /// the platform reports none: MemAvailable from /proc/meminfo, capped by the process's
         /// cgroup. A container sees the host's MemAvailable, which can be far more than its own

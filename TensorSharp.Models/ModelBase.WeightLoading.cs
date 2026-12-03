@@ -334,6 +334,10 @@ namespace TensorSharp.Models
             }
 
             int activeRank = 0;
+            var fileWeights = new List<GgmlWeightFile>();
+            var fileNames = new List<string>();
+            var filePaths = new List<string>();
+            var filePathIndex = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var kv in _quantWeights)
             {
                 string weightName = kv.Key;
@@ -381,6 +385,21 @@ namespace TensorSharp.Models
                     continue;
 
                 IntPtr cacheKey = qw.EnsureDeviceCacheKey();
+                // The weights the model files hold as they are go to their devices straight from the files, all together,
+                // after the others (GgmlWeightFiles: contiguous per-thread file ranges, the mapping never touched).
+                if (qw.IsFileBacked && _gguf != null && _gguf.TryResolveMapped(qw.Data, qw.RawBytes, out GgufFile file, out long offset))
+                {
+                    string path = file.FilePaths[0];
+                    if (!filePathIndex.TryGetValue(path, out int pathIndex))
+                    {
+                        filePathIndex[path] = pathIndex = filePaths.Count;
+                        filePaths.Add(path);
+                    }
+                    fileWeights.Add(new GgmlWeightFile(cacheKey, qw.Data, qw.RawBytes, qw.GgmlType, qw.Ne0, qw.Ne1, 1,
+                        LayerSplitDegree > 1 ? activeRank : 0, pathIndex, offset));
+                    fileNames.Add(weightName);
+                    continue;
+                }
                 if (!GgmlBasicOps.PreloadQuantizedWeight(cacheKey, qw.Data, qw.GgmlType, qw.Ne0, qw.Ne1, qw.RawBytes))
                 {
                     // The device cannot hold this weight in a single backend buffer
@@ -408,6 +427,35 @@ namespace TensorSharp.Models
 
             if (activeRank != 0)
                 GgmlBasicOps.SetActiveRank(0);
+
+            if (fileWeights.Count > 0)
+            {
+                GgmlWeightFilesResult uploaded = GgmlWeightFiles.Upload(fileWeights, filePaths, WeightFileReaderCount,
+                    HostMappedWeightBytes(), Config?.Architecture ?? _backend.ToString());
+                for (int i = 0; i < fileNames.Count; i++)
+                {
+                    string weightName = fileNames[i];
+                    QuantizedWeight qw = _quantWeights[weightName];
+                    if (!uploaded.Resident[i])
+                    {
+                        // The device did not take it in one buffer (ggml-vulkan's per-buffer limit): the host copy stays and
+                        // the model's host-gather fallbacks serve it.
+                        qw.MarkDevicePreloadTooLarge();
+                        Console.WriteLine(
+                            $"  {weightName}: {qw.RawBytes / 1024 / 1024} MB is not held by the {_backend} device's cache; keeping host copy (device lookups fall back to host).");
+                        continue;
+                    }
+                    preloadedBytes += qw.RawBytes;
+                    preloadedCount++;
+                    if (!ShouldRetainCudaHostQuantWeight(weightName))
+                    {
+                        bool wasMappedView = qw.HasExternalHostView;
+                        qw.ReleaseHostData();
+                        if (wasMappedView)
+                            mappedHostViews--;
+                    }
+                }
+            }
 
             if (mappedHostViews == 0)
                 _gguf?.Dispose();
@@ -820,6 +868,13 @@ namespace TensorSharp.Models
                 Console.WriteLine($"  MoE CPU offload: host experts ({hostBytes / 1e9:F1} GB) are read with explicit I/O " +
                     $"into a {budget / 1e9:F1} GB host expert cache (TS_HOST_MOE_IO_CACHE_GB overrides; 0 reads the mapping).");
         }
+
+        /// <summary>What the model reads through its file mappings after the load (host-only tables, host experts): the room a
+        /// load's page-cache rule leaves (<see cref="MappedTableWarm.DropsUploadedPageCache"/>).</summary>
+        private protected virtual long HostMappedWeightBytes() => 0;
+
+        /// <summary>Reader threads of a load's file uploads (the legacy DeepSeek loader's measured count).</summary>
+        private protected static int WeightFileReaderCount => Math.Clamp(Environment.ProcessorCount, 1, 16);
 
         private void PrepareDirectCudaQuantizedWeightsForInference()
         {
