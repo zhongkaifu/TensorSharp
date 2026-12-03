@@ -21,6 +21,7 @@ internal static class CheckpointChecks
     public static void AssertCheckpointsContinueExactly(Func<ModelBase> create, double tolerance, string label, bool deviceCopies = false,
         int[] prefix = null)
     {
+        bool ownPrefix = prefix != null;
         prefix ??= Enumerable.Range(0, 23).Select(i => 40 + (i * 7) % 60).ToArray();
         int[] tail = { 71, 72, 73 };
 
@@ -44,9 +45,11 @@ internal static class CheckpointChecks
                 int copiesBefore = runtime?.DeviceSlotCopies ?? 0;
                 if (mode == "pooled slots")
                 {
-                    // Two slots run a request each and wait in the pool: "a" takes one, the checkpoint the other.
+                    // Two slots run a request each and wait in the pool: "a" takes one, the checkpoint the other (a caller's
+                    // longer checkpoint: each made to hold it).
                     foreach (string id in new[] { "w1", "w2" })
                     {
+                        if (ownPrefix && model is IUnifiedBatchModel unified) unified.EnsureSequenceSlot(id, prefix.Length + tail.Length + 1);
                         slots.BindSequenceCache(id);
                         model.ForwardRefill(new[] { 11, 12, 13 });
                     }
