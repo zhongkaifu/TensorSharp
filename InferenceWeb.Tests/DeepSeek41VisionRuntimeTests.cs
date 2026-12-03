@@ -80,7 +80,8 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
     /// <summary>The runtime model of the vision fixture with <paramref name="kind"/>'s companion loaded, its vision registered for
     /// the cases' scripts; YOCO at the legacy's default or off.</summary>
     internal static (string FixtureSha, string CompanionSha, DeepSeekGoldens.Result Result) RunRuntime(BackendType backend, string dir,
-        Dsv41VisionFixture.Kind kind, Func<ModelBase, DeepSeekGoldens.Result> script, bool yoco, Action<DeepSeek41RuntimeModel> inspect = null)
+        Dsv41VisionFixture.Kind kind, Func<ModelBase, DeepSeekGoldens.Result> script, bool yoco, Action<DeepSeek41RuntimeModel> inspect = null,
+        int layerSplit = 1)
     {
         Directory.CreateDirectory(dir);
         string path = DeepSeekGoldens.WriteFixture("v41v", dir);
@@ -89,7 +90,8 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
         DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
         try
         {
-            using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, backend);
+            using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: layerSplit);
+            if (layerSplit > 1) Assert.Equal(layerSplit, ((StandardDecoderModel)model).Mesh.Stages);
             var family = Assert.IsType<DeepSeek41RuntimeModel>(model);
             family.LoadVisionEncoder(companion);
             Register(family);
@@ -287,6 +289,23 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
             $"design {(spikes.Length <= allowed ? "PASS" : "FAIL")}, at most {allowed}; " +
             $"{(spikes.Length == 0 ? "none" : string.Join(",", spikes.Select(i => $"{i} vs legacy lanes {sensitivity[i]:E2}")))}), argmax checked on " +
             $"{checkedArgmax}, {nearTies} near-ties{tokens}");
+    }
+
+    /// <summary>Image cases over a layer split (the real-weight run's placement): 2 and 5 stages answer as one device bit for
+    /// bit on the managed backend, the image rows' router biases and Engram masks on every stage (YOCO at its default).</summary>
+    [Theory]
+    [InlineData("v41v/image", 2)]
+    [InlineData("v41v/image-calls", 5)]
+    [InlineData("v41v/image-rewind", 2)]
+    public void ImageCasesOnStagesMatchOneDevice(string caseName, int stages)
+    {
+        var spec = DeepSeekGoldens.Cases.Single(c => c.Name == caseName);
+        var one = RunRuntime(BackendType.Cpu, _dir, spec.Companion.Value, spec.Script, yoco: true).Result;
+        var staged = RunRuntime(BackendType.Cpu, _dir, spec.Companion.Value, spec.Script, yoco: true, layerSplit: stages).Result;
+        for (int i = 0; i < one.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(one.Outputs[i]) == MuseGlimmerGoldens.Sha(staged.Outputs[i]),
+                $"{caseName} on {stages} stages output {i}: {MuseGlimmerGoldens.Distance(one.Outputs[i], staged.Outputs[i]).RelL2:E3} from one device");
+        output.WriteLine($"{caseName}@yoco: {stages} stages, {one.Outputs.Count} outputs bit-equal to one device");
     }
 
     // ---------------------------------------------------------------- the runtime's own rules
