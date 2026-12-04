@@ -88,6 +88,25 @@ namespace tsg
             return std::max<std::size_t>(std::size_t(1) << 30, total_bytes / 32);
         }
 
+        // Free and total memory of a CUDA device, or false elsewhere.
+        bool cuda_free_bytes(ggml_backend_buffer_type_t inner, std::size_t& free_bytes, std::size_t& total_bytes)
+        {
+            ggml_backend_dev_t dev = inner != nullptr ? inner->device : nullptr;
+            if (dev == nullptr) return false;
+            const char* name = ggml_backend_dev_name(dev);
+            if (name == nullptr || std::strncmp(name, "CUDA", 4) != 0) return false;
+            free_bytes = 0; total_bytes = 0;
+            ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+            return total_bytes > 0;
+        }
+
+        // What a CUDA graph arena leaves free for what ggml-cuda allocates outside the allocator: cudaGraphInstantiate
+        // (a decode step's executable graph), cuBLAS workspaces and the driver. An arena that would leave less is refused,
+        // so the step fails as an allocation (the runtime frees and retries, then runs it in smaller pieces) instead of
+        // ggml-cuda aborting the process when the graph it captured cannot be instantiated. Qwen4-35B-A3B UD-IQ4_XS on a
+        // 24 GB A5000 (20.2 GB loaded) under 16 streams after a 16K prompt: cudaGraphInstantiate out of memory, abort.
+        constexpr std::size_t kCudaFloor = std::size_t(256) << 20;
+
         void reuse_free_locked(ReuseBufferType* type)
         {
             if (type->released && type->live == 0 && type->kept == nullptr) { g_types.erase(type); delete type; }
@@ -172,6 +191,23 @@ namespace tsg
                         std::fprintf(stderr, "[ts] a %.2f GB graph arena does not fit the Metal working set (%.2f GB free of "
                                      "%.2f GB, %.2f GB kept free); the graph is refused so it runs in smaller pieces.\n",
                                      size / 1e9, free_bytes / 1e9, total_bytes / 1e9, headroom / 1e9);
+                        return nullptr;
+                    }
+                }
+            }
+            if (cuda_free_bytes(type->inner, free_bytes, total_bytes))
+            {
+                // Idle kept arenas go first once the device falls under the headroom; past the floor the arena is refused.
+                if (free_bytes < want + metal_headroom(total_bytes))
+                {
+                    release_kept_arenas();
+                    cuda_free_bytes(type->inner, free_bytes, total_bytes);
+                    if (free_bytes < want + kCudaFloor) want = size;
+                    if (free_bytes < size + kCudaFloor)
+                    {
+                        std::fprintf(stderr, "[ts] a %.1f MB graph arena would leave the CUDA device under %.0f MB free (%.1f MB free "
+                                     "of %.1f MB); the graph is refused so it runs in smaller pieces.\n",
+                                     size / 1048576.0, kCudaFloor / 1048576.0, free_bytes / 1048576.0, total_bytes / 1048576.0);
                         return nullptr;
                     }
                 }

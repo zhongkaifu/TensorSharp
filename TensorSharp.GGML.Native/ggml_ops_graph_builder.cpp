@@ -60,6 +60,9 @@
 #endif
 #include "tsg_graph_ops.g.h"
 
+TSG_EXPORT int TSGgml_DeviceMemoryInfo(int64_t* free_bytes, int64_t* total_bytes);
+TSG_EXPORT long long TSGgml_ReleaseKeptArenas();
+
 using namespace tsg;
 
 namespace
@@ -387,6 +390,34 @@ namespace
     };
 
     ggml_backend_t graph_backend(const TsgGraph*) { return g_backend; }
+
+    // What a ggml_cuda run leaves free for what ggml-cuda allocates while it runs: cudaGraphInstantiate for a step it captured
+    // and its memory pool's growth, each of which aborts the process when the device is full (CUDA_CHECK). A run that would
+    // start under it fails as a graph's compute allocation does, before anything ran, so the runtime frees its caches and
+    // retries, then runs fewer rows (StandardDecoderModel.TryForwardSlots). Qwen4-35B-A3B UD-IQ4_XS on a 24 GB A5000 (20.2 GB
+    // loaded): sixteen streams after a 16K-token prompt took the device to 0 bytes free (pooled slots re-uploading their
+    // dropped device copies), and the next wave's decode graph aborted in cudaGraphInstantiate.
+    constexpr std::int64_t kCudaRunFloor = std::int64_t(128) << 20;
+
+    // The runs of a graph that are checked: ggml-cuda captures and instantiates a graph within its first two runs (a warm-up
+    // run, then the capture); a replay allocates nothing. Checked at every run, the query (cudaMemGetInfo, 0.05-0.3 ms on an
+    // A5000 under load) cost Qwen4-35B-A3B's MTP decode 143 -> 99 tok/s: its several graphs a token no longer overlapped.
+    constexpr int kCudaCheckedRuns = 2;
+
+    bool cuda_run_has_room()
+    {
+        if (g_backend_type != BACKEND_TYPE_CUDA) return true;
+        std::int64_t free_b = 0, total_b = 0;
+        if (!TSGgml_DeviceMemoryInfo(&free_b, &total_b) || total_b <= 0 || free_b >= kCudaRunFloor) return true;
+        if (TSGgml_ReleaseKeptArenas() > 0 && TSGgml_DeviceMemoryInfo(&free_b, &total_b) && free_b >= kCudaRunFloor)
+            return true;
+        char message[256];
+        std::snprintf(message, sizeof(message),
+                      "graph builder: failed to allocate the graph's compute memory (the CUDA device has %.1f MB free, under the "
+                      "%lld MB a run keeps for ggml-cuda).", free_b / 1048576.0, static_cast<long long>(kCudaRunFloor >> 20));
+        set_last_error(message);
+        return false;
+    }
 
 
     ggml_tensor* node_at(TsgGraph* g, int index)
@@ -3441,6 +3472,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             set_last_error("graph builder: a one-shot graph cannot run twice.");
             return 0;
         }
+        if (g->runs < kCudaCheckedRuns && !cuda_run_has_room()) return 0;
         g->runs++;
 
         // Device work queued by earlier calls may still read or write these host buffers.
@@ -3624,6 +3656,7 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
                 set_last_error("graph builder: a one-shot graph cannot run twice.");
                 return 0;
             }
+            if (g->runs < kCudaCheckedRuns && !cuda_run_has_room()) return 0;
             g->runs++;
             upload_run_inputs(g, inputs[r], input_data[r], input_bytes[r], ninputs[r]);
             tsg::TpRankPlan& plan = plans[static_cast<std::size_t>(r)];
