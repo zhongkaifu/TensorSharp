@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Threading;
 using System.Collections.Generic;
 using System.Linq;
 using TensorSharp.Graph;
@@ -247,10 +248,25 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- the extra on the devices
 
-        /// <summary>The stage extra goes to the next stage on the devices where the rows do (StandardDecoderModel's
+        /// <summary>
+        /// Whether the stage extra goes to the next stage on the devices where the rows do (StandardDecoderModel's
         /// StageExtraOnDevice): its records are described by <see cref="ExtraGroup"/>s on the emitting step, so the next stage
-        /// writes its mirrors and reads the candidate scores from the device copy without the host reading it.</summary>
-        protected override bool StageExtraOnDevice => true;
+        /// writes its mirrors and reads the candidate scores from the device copy without the host reading it.
+        /// </summary>
+        /// <remarks>
+        /// Off (the extra goes through the host) until an open bug is fixed: with the extra handed on the CUDA devices (ggml_cuda
+        /// and the direct-CUDA executor alike) a long decode drifts. V4.1 1017 over four ggml_cuda stages, decode-heavy paired NLL
+        /// against the legacy (2,303 prefilled, 2,304 decoded): x1.083, the signed dNLL per 256 decode steps rising to +0.10..+0.14
+        /// from step ~256 on; with the extra through the host x0.998, flat. The managed backend hands it on its devices bit-equal
+        /// to one device (ALongDecodeOverStagesMatchesOneDeviceOnTheManagedBackend), so the C# bookkeeping holds and the CUDA
+        /// executors' binding or carrying of the extra is suspect. Reproducer:
+        /// DeepSeek41RuntimeGoldensTests.ALongDecodeHandsTheStageExtraOverOnGgmlCudaAsTheHostDoes (through
+        /// <see cref="StageExtraOnDeviceForTests"/>).
+        /// </remarks>
+        protected override bool StageExtraOnDevice => StageExtraOnDeviceForTests.Value;
+
+        /// <summary>Tests: the stage extra on the devices (<see cref="StageExtraOnDevice"/>, off while its CUDA drift is open).</summary>
+        internal static readonly AsyncLocal<bool> StageExtraOnDeviceForTests = new();
 
         /// <summary>A run of the stage extra's records: a KV source's rows for a sequence (<see cref="Rows"/>: their cache rows in
         /// the emitting step's last run, a row replay's skipped positions' too) or a sequence's candidate scores

@@ -61,7 +61,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
     /// <paramref name="engramOnHost"/> says.</summary>
     internal static (string FixtureSha, DeepSeekGoldens.Result Result) RunRuntime(string fixture, BackendType backend, string dir,
         Func<ModelBase, DeepSeekGoldens.Result> script, bool yoco, bool? engramOnHost = null, Action<DeepSeek41RuntimeModel> inspect = null,
-        int layerSplit = 1)
+        int layerSplit = 1, Action<DeepSeek41RuntimeModel> prepare = null)
     {
         Directory.CreateDirectory(dir);
         string path = DeepSeekGoldens.WriteFixture(fixture, dir);
@@ -73,6 +73,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
             using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: layerSplit);
             if (layerSplit > 1) Assert.Equal(layerSplit, ((StandardDecoderModel)model).Mesh.Stages);
             var family = Assert.IsType<DeepSeek41RuntimeModel>(model);
+            prepare?.Invoke(family);
             var result = script(model);
             inspect?.Invoke(family);
             return (MuseGlimmerGoldens.FileSha(path), result);
@@ -218,6 +219,78 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
             Assert.True(MuseGlimmerGoldens.Sha(one.Outputs[i]) == MuseGlimmerGoldens.Sha(staged.Outputs[i]),
                 $"{caseName} on {stages} stages (YOCO {yoco}) output {i}: {MuseGlimmerGoldens.Distance(one.Outputs[i], staged.Outputs[i]).RelL2:E3} from one device");
         output.WriteLine($"{caseName}{(yoco ? "@yoco" : "")}: {stages} stages, {one.Outputs.Count} outputs bit-equal to one device");
+    }
+
+    /// <summary>A long decode: a 200-token prompt, then 600 one-token steps (the KV sources' compressors write a row every step or
+    /// two, and the steps cross compressed-row buckets that trace them again).</summary>
+    private static DeepSeekGoldens.Result LongDecode(ModelBase model)
+    {
+        int[] t = DeepSeekGoldens.Tokens(200 + 600, 0x68E31DA4u);
+        model.ResetKVCache();
+        var outputs = new List<float[]> { (float[])model.Forward(t[..200]).Clone() };
+        for (int p = 200; p < t.Length; p++) outputs.Add((float[])model.Forward(new[] { t[p] }).Clone());
+        return new DeepSeekGoldens.Result(outputs);
+    }
+
+    private void AssertSameOutputs(DeepSeekGoldens.Result want, DeepSeekGoldens.Result got, string label)
+    {
+        int first = -1;
+        for (int i = 0; i < want.Outputs.Count && first < 0; i++)
+            if (MuseGlimmerGoldens.Sha(want.Outputs[i]) != MuseGlimmerGoldens.Sha(got.Outputs[i])) first = i;
+        Assert.True(first < 0, $"{label}: output {first} (decode step {first - 1}) differs by " +
+            $"{(first < 0 ? 0 : MuseGlimmerGoldens.Distance(want.Outputs[first], got.Outputs[first]).RelL2):E3}; the last by " +
+            $"{MuseGlimmerGoldens.Distance(want.Outputs[^1], got.Outputs[^1]).RelL2:E3}");
+    }
+
+    /// <summary>
+    /// A long decode over whole-layer stages answers as one device, bit for bit, on the managed CPU, its stage boundaries crossed
+    /// on the (simulated) devices: every decode step's new compressed rows and indexer keys of a KV source reach the later
+    /// stages' mirrors of its caches at their rows, step after step, advanced and traced again across the buckets.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(5)]
+    public void ALongDecodeOverStagesMatchesOneDeviceOnTheManagedBackend(int stages)
+    {
+        var one = RunRuntime("v41", BackendType.Cpu, _dir, LongDecode, yoco: false).Result;
+        string census = "";
+        DeepSeekGoldens.Result staged;
+        DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = true;
+        try
+        {
+            staged = RunRuntime("v41", BackendType.Cpu, _dir, LongDecode, yoco: false, layerSplit: stages,
+                inspect: m => census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}").Result;
+        }
+        finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false; }
+        AssertSameOutputs(one, staged, $"{stages} stages against one device");
+        output.WriteLine($"{stages} stages: {one.Outputs.Count} outputs bit-equal to one device ({census})");
+    }
+
+    /// <summary>
+    /// The same long decode over ggml_cuda stages: the stage extra (a KV source's new rows for the later stages' mirrors) handed
+    /// on the devices is the host's hand-off, bit for bit. Open: V4.1 1017 over four ggml_cuda stages drifted from decode step
+    /// ~256 on with the extra on the devices, not with it through the host (the decode-heavy paired NLL), so the family keeps it
+    /// off (<see cref="DeepSeek41RuntimeModel.StageExtraOnDeviceForTests"/> turns it on here).
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2,
+        Skip = "Open bug: V4.1's stage extra handed on the CUDA devices drifts over a long decode (StageExtraOnDevice off); this reproduces it")]
+    [InlineData(2)]
+    public void ALongDecodeHandsTheStageExtraOverOnGgmlCudaAsTheHostDoes(int stages)
+    {
+        string census = "";
+        var host = RunRuntime("v41", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: stages,
+            prepare: m => m.StageHandOffOnHostForTests = true).Result;
+        DeepSeekGoldens.Result device;
+        DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = true;
+        try
+        {
+            device = RunRuntime("v41", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: stages,
+                inspect: m => census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}").Result;
+        }
+        finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false; }
+        output.WriteLine(census);
+        AssertSameOutputs(host, device, $"{stages} ggml_cuda stages, the extra on the devices against through the host");
+        output.WriteLine($"{stages} ggml_cuda stages: {host.Outputs.Count} outputs bit-equal ({census})");
     }
 
     // ---------------------------------------------------------------- rewinds, YOCO, Engram placement
