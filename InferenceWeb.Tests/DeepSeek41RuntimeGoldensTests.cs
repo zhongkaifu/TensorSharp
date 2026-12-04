@@ -261,7 +261,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
             staged = RunRuntime("v41", BackendType.Cpu, _dir, LongDecode, yoco: false, layerSplit: stages,
                 inspect: m => census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}").Result;
         }
-        finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false; }
+        finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = null; }
         AssertSameOutputs(one, staged, $"{stages} stages against one device");
         output.WriteLine($"{stages} stages: {one.Outputs.Count} outputs bit-equal to one device ({census})");
     }
@@ -292,7 +292,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
         }
         finally
         {
-            DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false;
+            DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = null;
             ModelBase.StageCutsForTests.Value = null;
         }
         output.WriteLine($"stage of each layer: {layout}; {census}");
@@ -326,7 +326,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
                 device = RunRuntime("v41-span", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: 4,
                     inspect: m => census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}").Result;
             }
-            finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false; }
+            finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = null; }
             AssertSameOutputs(host, device, "4 ggml_cuda stages, the extra on the devices against through the host");
             output.WriteLine($"4 ggml_cuda stages: {host.Outputs.Count} outputs bit-equal ({census})");
         }

@@ -254,20 +254,21 @@ namespace TensorSharp.Models
         /// writes its mirrors and reads the candidate scores from the device copy without the host reading it.
         /// </summary>
         /// <remarks>
-        /// Off (the extra goes through the host) until the device path is validated again on real weights. With the extra handed
-        /// on the devices a long decode had drifted: V4.1 1017 over four ggml_cuda stages, decode-heavy paired NLL against the
-        /// legacy (2,303 prefilled, 2,304 decoded): x1.083, the signed dNLL per 256 decode steps rising to +0.10..+0.14 from step
-        /// ~256 on; with the extra through the host x0.998, flat. The cause was the rows of a KV source passed on through a middle
-        /// stage (<see cref="EmitStageExtra"/>): the middle stage kept the writer's traced rows object, which stops moving once the
-        /// writer's stage is traced again at a compressed-row bucket of its own while the middle stage advances, so the last
-        /// stage wrote its mirror at stale rows. Reproducer, managed and ggml_cuda:
-        /// DeepSeek41RuntimeGoldensTests.KvSourceRowsPassedOnThroughAMiddleStageFollowTheRun* (through
-        /// <see cref="StageExtraOnDeviceForTests"/>).
+        /// The host's read-back stops pipelined stages overlapping: with the extra through the host V4.1 1017's pp4096 over four
+        /// direct-CUDA stages ran at 625 tok/s against the legacy's 694 and the device extra's ~809. The device path had drifted
+        /// on a long decode (four ggml_cuda stages, decode-heavy paired NLL against the legacy, 2,303 prefilled and 2,304 decoded:
+        /// x1.083, the signed dNLL per 256 decode steps rising to +0.10..+0.14 from step ~256 on): a KV source's rows passed on
+        /// through a middle stage (<see cref="EmitStageExtra"/>) kept the writer's traced rows object, which stops moving once
+        /// the writer's stage is traced again at a compressed-row bucket of its own while the middle stage advances, so the last
+        /// stage wrote its mirror at stale rows. With the passed-on rows following each run the same NLL is x0.998 (t -1.32), each
+        /// window within +-0.016, its chunks' sums those of the extra through the host bit for bit (direct CUDA: x1.0017).
+        /// Reproducers, managed and ggml_cuda: DeepSeek41RuntimeGoldensTests.KvSourceRowsPassedOnThroughAMiddleStageFollowTheRun*.
         /// </remarks>
-        protected override bool StageExtraOnDevice => StageExtraOnDeviceForTests.Value;
+        protected override bool StageExtraOnDevice => StageExtraOnDeviceForTests.Value ?? true;
 
-        /// <summary>Tests: the stage extra on the devices (<see cref="StageExtraOnDevice"/>, off until revalidated).</summary>
-        internal static readonly AsyncLocal<bool> StageExtraOnDeviceForTests = new();
+        /// <summary>Tests: the stage extra on the devices (true, as without a value) or through the host (false) in this flow
+        /// (<see cref="StageExtraOnDevice"/>).</summary>
+        internal static readonly AsyncLocal<bool?> StageExtraOnDeviceForTests = new();
 
         /// <summary>A run of the stage extra's records: a KV source's rows for a sequence (<see cref="Rows"/>: their cache rows in
         /// the emitting step's last run, a row replay's skipped positions' too) or a sequence's candidate scores
