@@ -52,6 +52,10 @@ namespace TensorSharp.Models
         private protected readonly int[] _ratios;
         private protected readonly int _hashLayers;
         private protected readonly float[] _clampExp;
+
+        /// <summary>Test seam: every layer's routed-expert SwiGLU clamp in place of the file's <c>swiglu_clamp_exp</c> (the
+        /// synthetic fixtures' 10 never binds), for the models this flow loads; null keeps the file's.</summary>
+        internal static readonly System.Threading.AsyncLocal<float?> RoutedExpertClampForTests = new();
         private protected readonly float[] _clampShared;
         private protected readonly float _expertWeightsScale;
         private protected readonly int _indexerHeads;
@@ -68,7 +72,7 @@ namespace TensorSharp.Models
         private protected readonly Dictionary<string, float[]> _hcScales = new();
 
         internal DeepSeek4RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1)
+            int layerSplitDegree = 1, string draftModelPath = null)
             : this(ggufPath, backend, "deepseek4", tpDegree, tpGroup, layerSplitDegree)
         {
             int layers = Config.NumLayers;
@@ -86,7 +90,11 @@ namespace TensorSharp.Models
                 $"{_indexerHeads} heads of {_indexerDim}, top-k {_indexerTopK}; rotary {_ropeDims} dims (raw base {Config.RopeBase}, " +
                 $"compressed base {_compressBase}{(_yarnFactor > 0 ? $", YaRN x{_yarnFactor}" : "")}); hash-routed layers {_hashLayers}"));
 
+            // A drafter named for this load attaches after the placement, on the head's stage: the plan reserves it there.
+            PlanPendingDraftModel(draftModelPath);
             InitializeDecoder(_headDim, _headDim, DecoderFingerprint());
+            AttachDraftModel(draftModelPath);
+            ClearPendingDraftModel();
         }
 
         /// <summary>
@@ -122,6 +130,7 @@ namespace TensorSharp.Models
             _hashLayers = (int)_gguf.GetUint32(a + "hash_layer_count", 0);
             _clampExp = _gguf.GetFloatArray(a + "swiglu_clamp_exp") ?? Array.Empty<float>();
             _clampShared = _gguf.GetFloatArray(a + "swiglu_clamp_shexp") ?? _clampExp;
+            if (RoutedExpertClampForTests.Value is float clamp) _clampExp = new[] { clamp };
             _expertWeightsScale = _gguf.GetFloat32(a + "expert_weights_scale", 1f);
             _indexerHeads = (int)_gguf.GetUint32(a + "attention.indexer.head_count", 0);
             _indexerDim = (int)_gguf.GetUint32(a + "attention.indexer.key_length", 0);
@@ -211,9 +220,6 @@ namespace TensorSharp.Models
         protected override bool FusesQkv(int layer) => false;
 
         protected override string AttentionOutputWeight(int layer) => LayerName(layer, "attn_output_b.weight");
-
-        /// <summary>Speculation (DSpark through the shared block drafter) is stage S6's.</summary>
-        protected override string FamilySpeculationRefusal => $"{Family} does not speculate yet (DSpark arrives with the shared block drafter).";
 
         protected override void RotateQueryKey(RankScope rank, int layer, ref Tensor q, ref Tensor k, TokenPositions positions)
             => throw new NotSupportedException($"{Family} runs whole-forward graphs only.");
@@ -408,18 +414,7 @@ namespace TensorSharp.Models
         /// <summary>The head's mixer: pre = sigmoid(output_hc_fn · rms(streams) · s + b) + eps, the streams collapsed by it, then
         /// the output norm.</summary>
         protected override int EmitStreamOutput(GraphStep step, int stream)
-        {
-            int rows = step.Rows;
-            long n = Config.HiddenSize;
-            int mixes = HcMixes(step, stream, "output_hc_fn.weight");                                       // [hc, rows]
-            int pre = step.Op(GraphOp.Scale, stackalloc[] { mixes }, default, stackalloc[] { _headScale[0] });
-            if (_headScale.Length >= _hc)
-                throw new NotSupportedException($"{Family}: a per-stream head scale ({_headScale.Length} values) is not supported.");
-            pre = step.Op(GraphOp.Add, pre, step.Weight("output_hc_base.weight"));
-            pre = step.Op(GraphOp.ScaleBias, stackalloc[] { step.Op(GraphOp.Sigmoid, pre) }, default, stackalloc[] { 1f, _hcEps });
-            int collapsed = HcPre(step, step.Reshape(step.Cont(stream), n, _hc, rows), pre);
-            return step.RmsNorm(collapsed, "output_norm.weight");
-        }
+            => step.RmsNorm(HeadCollapse(step, stream, "output_hc_fn.weight", "output_hc_base.weight", _headScale), "output_norm.weight");
 
         /// <summary><paramref name="fn"/> · rms(streams) (a weightless RMS norm over the whole [hc·n] row).</summary>
         private protected int HcMixes(GraphStep step, int stream, string fn)
@@ -434,10 +429,9 @@ namespace TensorSharp.Models
             => new(GraphMoeGating.SqrtSoftplus, layer < _hashLayers ? null : LayerName(layer, "exp_probs_b.bias"),
                 GivenRoutes: layer < _hashLayers, WeightScale: _expertWeightsScale is 0f ? 1f : _expertWeightsScale);
 
-        protected override float ExpertSwigluLimit(int layer) => layer < _clampExp.Length && _clampExp[layer] > 1e-6f ? _clampExp[layer] : 0f;
+        protected override float ExpertSwigluLimit(int layer) => ClampOf(_clampExp, layer);
 
-        protected override float SharedExpertSwigluLimit(int layer)
-            => layer < _clampShared.Length && _clampShared[layer] > 1e-6f ? _clampShared[layer] : 0f;
+        protected override float SharedExpertSwigluLimit(int layer) => ClampOf(_clampShared, layer);
 
         /// <summary>A hash-routed layer's routes: each row's experts by its token id (<c>ffn_gate_tid2eid</c>).</summary>
         protected override int EmitGivenRoutes(GraphStep step, int layer)

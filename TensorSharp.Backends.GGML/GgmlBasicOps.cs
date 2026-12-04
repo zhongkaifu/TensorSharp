@@ -2483,6 +2483,15 @@ namespace TensorSharp.GGML
             => GgmlNative.TSGgml_HostExpertRowsAct(gate, up, down, gateType, upType, downType, numExperts, hidden, nFf, nUsed, rows,
                 x, ids, weights, skip, output, activation) != 0;
 
+        /// <summary>DeepSeek V4.1's clamped SwiGLU experts on the host: the gate product clamped to (-inf, <paramref name="limit"/>],
+        /// the up product to [-<paramref name="limit"/>, <paramref name="limit"/>], then silu(gate) * up and down, weighted (an
+        /// offloaded ggml layer's arithmetic at that limit). Separate gate and up stacks; a skipped slot adds nothing.</summary>
+        public static unsafe bool HostExpertRowsClamped(IntPtr gate, IntPtr up, IntPtr down, int gateType, int upType, int downType,
+            int numExperts, int hidden, int nFf, int nUsed, int rows, float* x, int* ids, float* weights, byte* skip, float* output,
+            float limit)
+            => GgmlNative.TSGgml_HostExpertRowsClamped(gate, up, down, gateType, upType, downType, numExperts, hidden, nFf, nUsed, rows,
+                x, ids, weights, skip, output, limit) != 0;
+
         /// <summary>GPT-OSS's biased experts on the host: (gate x + gate bias) and (up x + up bias), ggml_swiglu_oai at
         /// <paramref name="alpha"/> and <paramref name="limit"/>, then down plus its bias, weighted (ggml's CPU evaluation of an
         /// offloaded layer). Biases F32 [experts, nFf] (gate, up) and [experts, hidden] (down); a skipped slot adds nothing.</summary>

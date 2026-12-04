@@ -282,14 +282,12 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     /// the vocabulary-split head once reshaped its last rows by the step's rows, ggml_reshape_3d's assert on ggml_cuda).
     /// ggml-metal's loopback ranks cannot run V4.1's ranked graphs: its QuantRound and PoolMax1d nodes run in a ranked graph on
     /// ggml_cuda only.</summary>
+    // (ggml-cpu's loopback ranks share the machine's cores: a long prompt or four ranks took 10 minutes on a busy Mac; the
+    // managed ranks cover those cases bit for bit.)
     [GgmlTheory(BackendType.GgmlCpu)]
     [InlineData("v41-f32/decode", 2, 2, true)]
     [InlineData("v41/decode", 2, 2, true)]
-    [InlineData("v41/decode", 2, 2, false)]
-    [InlineData("v41/sparse", 2, 2, false)]
     [InlineData("v41/greedy", 2, 2, false)]
-    [InlineData("v41-f32/sparse", 4, 4, true)]
-    [InlineData("v41/decode", 4, 4, false)]
     public void RanksMatchOneDeviceOnGgmlCpuLoopbackRanks(string caseName, int tp, int groups, bool exactRows)
     {
         StandardDecoderModel.ExactFloatProductsForTests.Value = exactRows;

@@ -107,6 +107,14 @@ namespace TensorSharp.Graph
         bool ComputeOai(int layer, ReadOnlySpan<float> x, ReadOnlySpan<int> ids, ReadOnlySpan<float> weights,
             ReadOnlySpan<byte> skip, int rows, Span<float> output, float alpha, float limit, bool downBias = true) => false;
 
+        /// <summary>
+        /// <see cref="Compute"/> for DeepSeek V4.1's experts: the gate product clamped to (-inf, <paramref name="limit"/>], the
+        /// up product to [-<paramref name="limit"/>, <paramref name="limit"/>], then silu(gate) * up and down (the op's
+        /// activation 4). False where the host does not run them.
+        /// </summary>
+        bool ComputeClamped(int layer, ReadOnlySpan<float> x, ReadOnlySpan<int> ids, ReadOnlySpan<float> weights,
+            ReadOnlySpan<byte> skip, int rows, Span<float> output, float limit) => false;
+
         /// <summary>Where <paramref name="layer"/>'s host experts live when they are packed in page-locked host memory the
         /// device can address (<see cref="HostExpertCopies"/>), or null: each at its place in its stack's mapping.</summary>
         HostExpertCopies Copies(int layer) => null;

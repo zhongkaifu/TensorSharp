@@ -19,8 +19,8 @@ namespace TensorSharp.Models
         /// tests and validation tools build the runtime family here.
         /// </summary>
         internal static ModelBase CreateRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1)
-            => new DeepSeek41RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree);
+            int layerSplitDegree = 1, string draftModelPath = null)
+            => new DeepSeek41RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath);
 
         /// <summary>The descriptor the registry takes: the legacy model's, or through the serving seam
         /// (<see cref="DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily"/>) the runtime family's.</summary>

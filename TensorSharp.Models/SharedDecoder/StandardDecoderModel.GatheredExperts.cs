@@ -148,7 +148,7 @@ namespace TensorSharp.Models
         private GatheredMoe EmitGatheredMoeShares(GraphStep step, int layer, int x)
         {
             string p = LayerName(layer, "");
-            int rows = step.Rows, k = _expertsUsed, degree = step.Degree, rank = step.ShardRank;
+            int rows = step.Rows, k = ExpertsUsedOf(layer), degree = step.Degree, rank = step.ShardRank;
             ExpertRouter router = MoeRouter(layer);
             float limit = ExpertSwigluLimit(layer);
             int logits = step.MatMul(p + "ffn_gate_inp.weight", x);                                        // [E, rows]
@@ -156,7 +156,7 @@ namespace TensorSharp.Models
             int input = step.Reshape(x, Config.HiddenSize, 1, rows);
             int routed;
             if (ExactFloatExperts(step, p))
-                routed = EmitExactFloatExpertActivations(step, p, x, selected, limit);
+                routed = EmitExactFloatExpertActivations(step, p, x, selected, limit, k);
             else
             {
                 int gate = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_gate_exps.weight"), input, selected);
@@ -185,13 +185,13 @@ namespace TensorSharp.Models
         private int EmitGatheredMoeRows(GraphStep step, int layer, in GatheredMoe moe)
         {
             string p = LayerName(layer, "");
-            int rows = step.Rows, k = _expertsUsed, degree = step.Degree, rank = step.ShardRank, hidden = Config.HiddenSize;
+            int rows = step.Rows, k = ExpertsUsedOf(layer), degree = step.Degree, rank = step.ShardRank, hidden = Config.HiddenSize;
             const long f = sizeof(float);
             int act = step.Reshape(step.Cont(step.View2(moe.Activations, moe.RoutedWidth * k, rows, (moe.RoutedWidth * k + moe.SharedWidth) * f, 0)),
                 moe.RoutedWidth, k, rows);                                                                  // [ff, K, rows]
             long hiddenShare = hidden / degree;
             int down = ExactFloatExperts(step, p)
-                ? EmitExactFloatExpertDown(step, p, act, moe.Selected)
+                ? EmitExactFloatExpertDown(step, p, act, moe.Selected, k)
                 : step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, moe.Selected);   // [hidden / T, K, rows]
             down = step.Op(GraphOp.Mul, down, moe.Weights);
             long rowBytes = hiddenShare * f;

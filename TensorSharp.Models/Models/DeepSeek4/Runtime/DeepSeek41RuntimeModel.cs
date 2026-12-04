@@ -57,8 +57,12 @@ namespace TensorSharp.Models
         /// <summary>The Engram tables are gathered on the host (they do not fit the device; the runtime then never binds them).</summary>
         private readonly bool _engramOnHost;
 
-        /// <summary>The YOCO bounded replay (the runtime's row replay): the first replay layer and the positions a call keeps.</summary>
-        private readonly RowReplayPolicy _replay;
+        /// <summary>The YOCO bounded replay (the runtime's row replay): the first replay layer and the positions a call keeps (off
+        /// once a DSpark drafter reads a layer at or before the replay layer).</summary>
+        private RowReplayPolicy _replay;
+
+        /// <summary>TS_DSV41_YOCO_KEEP was given (a layout that cannot run it is then refused, not turned off).</summary>
+        private bool _replayExplicit;
 
         /// <summary>Tests: the YOCO keep in place of <c>TS_DSV41_YOCO_KEEP</c> (0: exact prefill). Read at construction.</summary>
         internal static readonly AsyncLocal<int?> YocoKeepForTests = new();
@@ -70,7 +74,7 @@ namespace TensorSharp.Models
         internal const int DefaultYocoKeep = 140;
 
         internal DeepSeek41RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1)
+            int layerSplitDegree = 1, string draftModelPath = null)
             : base(ggufPath, backend, "deepseek41", tpDegree, tpGroup, layerSplitDegree)
         {
             int layers = Config.NumLayers;
@@ -129,7 +133,11 @@ namespace TensorSharp.Models
                 $"Engram layers {string.Join(",", _engram.Layers.Select(l => l.Id))} ({_engram.MaxNgramSize}-grams, {_engram.HashColumns} columns of " +
                 $"{_engram.HeadDim}; tables on the {(_engramOnHost ? "host" : "device")})"));
 
+            // A drafter named for this load attaches after the placement, on the head's stage: the plan reserves it there.
+            PlanPendingDraftModel(draftModelPath);
             InitializeDecoder(_headDim, _headDim, DecoderFingerprint());
+            AttachDraftModel(draftModelPath);
+            ClearPendingDraftModel();
         }
 
         private protected override string DecoderFingerprint() => base.DecoderFingerprint() + string.Create(CultureInfo.InvariantCulture,
@@ -140,7 +148,47 @@ namespace TensorSharp.Models
 
         protected override RowReplayPolicy RowReplay => _replay;
 
+        /// <summary>Tests: whether YOCO runs (on by default; off where a drafter reads a layer at or before the replay layer).</summary>
+        internal bool RowReplayActiveForTests => _replay.Active;
+
         private protected override bool HasHeadMixer => false;
+
+        // ---------------------------------------------------------------- DSpark
+
+        private protected override bool DrafterTargetsLayerInputs => true;
+
+        private protected override bool ExactF32Attention => true;
+
+        /// <summary>V4.1's drafters read the attention inputs after Engram (the legacy's ds_feats after build_engram).</summary>
+        protected override bool CapturesFollowLayerPrologue => true;
+
+        /// <summary>The drafter's head: the last stage's streams collapsed by its last feed-forward block's delayed gate.</summary>
+        protected override int EmitFamilyDraftHeadInput(GraphStep step, int stream)
+        {
+            int gate = DelayedGate(step);
+            if (gate < 0) throw new InvalidOperationException($"{Family}: the drafter's head has no gate from its last block.");
+            return HcPre(step, step.Reshape(step.Cont(stream), Config.HiddenSize, _hc, step.Rows), gate);
+        }
+
+        /// <summary>
+        /// The legacy's rule (dsv41_yoco.h): a drafter reads its target layers' rows for every position it keeps, so a target at
+        /// or before the replay layer (which would see the whole call while the replayed ones see its tail) turns YOCO off,
+        /// with a note under the default and a refusal when TS_DSV41_YOCO_KEEP was given. Targets after it keep YOCO: the replay
+        /// keeps at least the window + 8 positions of a call, more than the drafter's window reads.
+        /// </summary>
+        private protected override void AttachFamilyBlockDrafter(GgufFile draft)
+        {
+            base.AttachFamilyBlockDrafter(draft);
+            if (!_replay.Active) return;
+            int[] targets = DFlashSettings.TargetLayerIds;
+            int at = Array.FindIndex(targets, t => t <= _replay.Layer);
+            if (at < 0) return;
+            int early = targets[at];
+            string reason = $"the DSpark drafter reads layer {early}, not after the replay layer {_replay.Layer}";
+            if (_replayExplicit) Refuse($"TS_DSV41_YOCO_KEEP={_replay.Keep} cannot run with this drafter: {reason}; set it to 0 or unset it");
+            Console.WriteLine($"  YOCO bounded replay: off with this drafter ({reason}); every layer runs over every position");
+            _replay = default;   // (at load: no step has run yet)
+        }
 
         /// <summary>Every float projection exact on the GGML GPU backends, as the legacy kept every F32 MUL_MAT and MUL_MAT_ID
         /// (precise_matmul: "TF32 truncation can move cache quantization and sparse routing across bin boundaries"): the
@@ -166,6 +214,7 @@ namespace TensorSharp.Models
             string text = YocoKeepForTests.Value is int forced ? forced.ToString(CultureInfo.InvariantCulture)
                 : Environment.GetEnvironmentVariable("TS_DSV41_YOCO_KEEP");
             bool explicitValue = text != null;
+            _replayExplicit = explicitValue;
             int keep = Math.Max(DefaultYocoKeep, minimum);
             if (explicitValue && (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out keep) || keep < 0
                 || keep > (1 << 30) || (keep > 0 && keep < minimum)))
@@ -256,7 +305,8 @@ namespace TensorSharp.Models
         {
             V41Frame frame = Frame(step);
             int previous = frame.DelayedGate;
-            if (previous < 0 && (site != BlockSite.Mixer || layer != 0))
+            // The first block of the stack, or of the DSpark drafter's stages (their program starts with the streams' mean too).
+            if (previous < 0 && (site != BlockSite.Mixer || (layer != 0 && layer != Config.NumLayers)))
                 throw new InvalidOperationException($"{Family} layer {layer}: no delayed gate from the block before it.");
             int pre = HcGates(step, layer, stream, site, out context);
             int rows = step.Rows;
