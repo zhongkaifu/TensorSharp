@@ -238,6 +238,11 @@ namespace TensorSharp.GGML
         /// (ggml_ops_graph_builder.cpp's TSGgml_GraphRunRanked over tsg::tp_execute_plans). An exact sum of a partial wider
         /// than the transport's F32 limit runs in pieces of 32,764 floats (a 2048-row prompt chunk's: ~256 collectives).</summary>
         public bool RunRanked(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error)
+            => RunRanked(plans, inputs, exactSums, null, out error);
+
+        /// <summary>The ranked run of one node of a multi-node group (TSGgml_GraphRunRankedDistributed): each boundary's partial,
+        /// summed over this node's ranks, then over the nodes by <paramref name="crossNode"/>.</summary>
+        public bool RunRanked(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, Action<float[], int> crossNode, out string error)
         {
             ArgumentNullException.ThrowIfNull(plans);
             ArgumentNullException.ThrowIfNull(inputs);
@@ -245,10 +250,13 @@ namespace TensorSharp.GGML
             for (int r = 0; r < plans.Length; r++)
                 graphs[r] = plans[r] is Plan p ? p.Graph : throw new ArgumentException("every plan must be this executor's", nameof(plans));
             bool ok = GgmlGraph.RunRanked(graphs, Array.ConvertAll(inputs, i => i.Nodes), Array.ConvertAll(inputs, i => i.Data),
-                Array.ConvertAll(inputs, i => i.Bytes), exactSums);
-            error = ok ? null : GgmlBasicOps.LastNativeError();
+                Array.ConvertAll(inputs, i => i.Bytes), exactSums, crossNode, out Exception crossNodeFailure);
+            error = ok ? null : crossNodeFailure != null ? $"the cross-node sum failed: {crossNodeFailure.Message}" : GgmlBasicOps.LastNativeError();
             return ok;
         }
+
+        /// <summary>Every GGML context's ranks reduce across nodes through the host (tsg::tp_execute_plans' cross-node hook).</summary>
+        public bool RunsRanksAcrossNodes => true;
 
         /// <summary>How many of <paramref name="plan"/>'s fused regions a device kernel computes instead of their ops (served
         /// when compiled; a region nested in a served one is part of it).</summary>

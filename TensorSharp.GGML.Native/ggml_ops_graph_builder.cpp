@@ -4033,9 +4033,9 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
 // between segments (tsg::tp_execute_plans, on-device where the context has a collective). Every rank's outputs and
 // state leaves are downloaded as TSGgml_GraphRun's are. `exact_f32`: reduce in F32 whatever the transport would
 // round (upstream NCCL rounds large F32 sums to BF16).
-TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int* const* inputs,
-                                     void* const* const* input_data, const std::int64_t* const* input_bytes,
-                                     const int* ninputs, int exact_f32)
+static int graph_run_ranked(void* const* handles, int nranks, const int* const* inputs,
+                            void* const* const* input_data, const std::int64_t* const* input_bytes,
+                            const int* ninputs, int exact_f32, tsg::TpDistributedAllReduce cross_node, void* cross_node_user)
 {
     if (handles == nullptr || nranks < 1 || nranks > TSG_MAX_DEVICES)
     {
@@ -4103,7 +4103,7 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
                     plan.extra_out.push_back({ leaf.tensor, leaf.data, leaf.bytes });
             plan_ptrs[static_cast<std::size_t>(r)] = &plan;
         }
-        if (!tsg::tp_execute_plans(plan_ptrs.data(), nranks)) return 0;
+        if (!tsg::tp_execute_plans(plan_ptrs.data(), nranks, cross_node, cross_node_user)) return 0;
         for (int r = 0; r < nranks; r++)
         {
             auto* g = static_cast<TsgGraph*>(handles[r]);
@@ -4120,6 +4120,37 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
         set_last_error(ex.what());
         return 0;
     }
+}
+
+TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int* const* inputs,
+                                     void* const* const* input_data, const std::int64_t* const* input_bytes,
+                                     const int* ninputs, int exact_f32)
+{
+    return graph_run_ranked(handles, nranks, inputs, input_data, input_bytes, ninputs, exact_f32, nullptr, nullptr);
+}
+
+// The ranked run of one node of a multi-node tensor-parallel group (D12): this node's ranks run their plans as
+// TSGgml_GraphRunRanked does, and each segment boundary's partial, once this node's ranks are summed (a gather's other
+// nodes' shares zeros), goes through `cross_node` (the group's sum over the nodes, in node order) before every local
+// rank takes it (tsg::tp_execute_plans). `cross_node` returns 0 to stop the run.
+TSG_EXPORT int TSGgml_GraphRunRankedDistributed(void* const* handles, int nranks, const int* const* inputs,
+                                                void* const* const* input_data, const std::int64_t* const* input_bytes,
+                                                const int* ninputs, int exact_f32,
+                                                int (*cross_node)(void* user, float* data, int count), void* cross_node_user)
+{
+    if (cross_node == nullptr)
+    {
+        set_last_error("graph builder: a distributed ranked run needs its cross-node reducer.");
+        return 0;
+    }
+    struct Bridge { int (*fn)(void*, float*, int); void* user; };
+    Bridge bridge{ cross_node, cross_node_user };
+    tsg::TpDistributedAllReduce reduce = [](void* user, float* data, int count) -> bool
+    {
+        auto* b = static_cast<Bridge*>(user);
+        return b->fn(b->user, data, count) != 0;
+    };
+    return graph_run_ranked(handles, nranks, inputs, input_data, input_bytes, ninputs, exact_f32, reduce, &bridge);
 }
 
 // Drops the kept device-operation IO buffers (graphs still holding one keep it until they are freed): before the

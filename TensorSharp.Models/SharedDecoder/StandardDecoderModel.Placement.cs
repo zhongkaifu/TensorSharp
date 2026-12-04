@@ -176,12 +176,26 @@ namespace TensorSharp.Models
         /// degree from this node's offset (<see cref="GraphStep.ShardRank"/>), and each all-reduce sums the node's ranks and then
         /// the nodes (<see cref="INestedTensorParallelGroup"/>: the local sum, the nodes' sums over the network in node order,
         /// every rank given the total). On the managed executor the stage's collective is the group's own all-reduce
-        /// (<see cref="MeshCollective"/>). One stage only. (Direct CUDA's executor would take the same collective; its
-        /// distributed groups keep the per-op path until a CUDA box validates them.)
+        /// (<see cref="MeshCollective"/>); GGML's ranked runs sum the node's ranks on its devices (or through the host) and hand
+        /// each boundary's partial to the group's cross-node sum (<see cref="CrossNodeReducer"/>, IRankedGraphExecutor's reducer
+        /// overload). One stage only. (Direct CUDA's executor would take the managed path's collective; its distributed groups
+        /// keep the per-op path until a CUDA box validates them.)
         /// </summary>
         private bool DistributedRanksServe()
             => _mesh.Stages == 1 && LayerSplitGroup == null && _tpGroup is INestedTensorParallelGroup && _tpGroup.NodeCount > 1
-               && _tpGroup.Degree == _mesh.DeviceCount && ExecutorFor(_mesh.Allocator(0, 0)) is TensorSharp.Models.Graph.ManagedGraphExecutor;
+               && _tpGroup.Degree == _mesh.DeviceCount && ExecutorFor(_mesh.Allocator(0, 0)) switch
+               {
+                   TensorSharp.Models.Graph.ManagedGraphExecutor => true,
+                   IRankedGraphExecutor { RunsRanksAcrossNodes: true } ranked
+                       => ranked.RunsRanks(_mesh.TensorParallel, 1) || LoopbackRanksServe(ranked, _mesh.TensorParallel),
+                   _ => false,
+               };
+
+        /// <summary>A node of multi-node tensor parallelism on a compiling executor (GGML): the group's sum over the nodes, which
+        /// each ranked run hands every boundary's partial once this node's ranks are summed; null elsewhere.</summary>
+        private Action<float[], int> CrossNodeReducer
+            => _rankGraphs && LayerSplitGroup == null && _tpGroup is INestedTensorParallelGroup nested && _tpGroup.NodeCount > 1
+                ? nested.CrossNodeAllReduce : null;
 
         /// <summary>Loopback ranks (<see cref="GgmlContext.CreateLoopback"/>: ranks on ggml-cpu's or ggml-metal's one device, a
         /// group only tests and tools build): one stage's per-rank graphs as on a multi-device backend, every sum through host

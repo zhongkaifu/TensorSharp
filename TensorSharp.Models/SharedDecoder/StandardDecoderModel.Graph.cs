@@ -2839,7 +2839,9 @@ namespace TensorSharp.Models
             public bool Run(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error)
             {
                 long[] before = _compiled != null && _model.IsGgmlBackend ? GgmlBasicOps.TensorParallelExchangeCensus() : null;
-                bool ran = _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, out error) : TensorGraphExecutor.RunRanked(plans, inputs, out error);
+                // (A node of multi-node tensor parallelism: each partial, summed over this node's ranks, is summed over the nodes.)
+                bool ran = _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, _model.CrossNodeReducer, out error)
+                    : TensorGraphExecutor.RunRanked(plans, inputs, out error);
                 _model.Census.RankedRuns += plans.Length;
                 if (before != null && GgmlBasicOps.TensorParallelExchangeCensus() is { } after)
                 {

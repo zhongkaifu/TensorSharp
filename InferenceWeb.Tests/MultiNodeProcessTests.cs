@@ -92,6 +92,53 @@ public sealed class MultiNodeProcessTests(ITestOutputHelper output) : IDisposabl
     public void LayerSplitProcessesMatchOneDeviceOnGgmlCpu(string caseName, bool yoco)
         => Compare(caseName, LayerSplit(caseName, BackendType.GgmlCpu, yoco));
 
+    /// <summary>
+    /// Multi-node tensor parallelism on the GGML executor (two processes of two ggml-cpu loopback ranks each, four global ranks
+    /// over a 4-group fixture): every boundary's partial, summed over the node's ranks, goes through the cross-node sum
+    /// (TSGgml_GraphRunRankedDistributed); DeepSeek's gathered layout makes every exchange one value and zeros, so the nodes
+    /// answer as four loopback ranks in one process bit for bit.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void TensorParallelProcessesMatchLoopbackRanksOnGgmlCpu()
+    {
+        const string caseName = "v41/decode";
+        DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
+        Directory.CreateDirectory(_dir);
+        string path = Dsv41PrefillSplitFixture.Write(_dir, DeepSeekGoldens.V41OutputGain, quantized: true, outputGroups: 4);
+        var nodes = new MultiNodeHarness.Spec(path, BackendType.GgmlCpu, "tp", new[] { 1, 1 }, new[] { 2, 2 },
+            MultiNodeHarness.LoopbackPeers(2), DeepSeekGoldens.CaseKvDtype, Yoco: false);
+        DeepSeekGoldens.Result local;
+        using (MultiNodeHarness.Settings(nodes))
+        {
+            try
+            {
+                using var group = new TensorSharp.GGML.GgmlTensorParallelGroup(
+                    TensorSharp.GGML.GgmlContext.CreateLoopback(TensorSharp.GGML.GgmlBackendType.Cpu, 4));
+                using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.GgmlCpu, 4, group);
+                Assert.True(((StandardDecoderModel)model).RunsRankGraphs, "the loopback ranks do not run per-rank graphs");
+                local = spec.Script(model);
+            }
+            finally { Reset(); }
+        }
+        DeepSeekGoldens.Result placed;
+        string log;
+        try
+        {
+            placed = MultiNodeHarness.RunWithWorkerProcesses(nodes, _dir, driver =>
+            {
+                Assert.True(((StandardDecoderModel)driver).RunsRankGraphs, "the driver's ranks do not run per-rank graphs");
+                return spec.Script(driver);
+            }, out log);
+        }
+        finally { Reset(); }
+        output.WriteLine(log);
+        Assert.Equal(local.Outputs.Count, placed.Outputs.Count);
+        for (int i = 0; i < local.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(local.Outputs[i]) == MuseGlimmerGoldens.Sha(placed.Outputs[i]),
+                $"{caseName} output {i}: relL2 {MuseGlimmerGoldens.Distance(local.Outputs[i], placed.Outputs[i]).RelL2:E3} from 4 loopback ranks");
+        output.WriteLine($"{caseName} on ggml_cpu, 2 processes x 2 loopback ranks: {local.Outputs.Count} outputs bit-equal to 4 loopback ranks in one process");
+    }
+
     /// <summary>The same on the managed backend, each node its own process.</summary>
     [Theory]
     [InlineData("v41/decode", true)]
