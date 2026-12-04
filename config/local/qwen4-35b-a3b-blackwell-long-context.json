@@ -2,6 +2,7 @@
   // Load after qwen4-35b-a3b-blackwell-nvfp4.json for single-stream long-context text serving.
   "environment": {
     "MAX_CONTEXT": "262400",
+    "TS_KV_INITIAL_TOKENS": "2048",
     "TS_SCHED_MAX_RUNNING_SEQS": "1",
     "TS_SCHED_MAX_BATCHED_TOKENS": "1024",
     "TS_SCHED_SOLO_PREFILL_CHUNK": "1024",

@@ -208,7 +208,8 @@ projector, see the [Qwen4 model card](../docs/models/qwen4.md#hugging-face-safet
 For a single stream with prompts up to 256K tokens, load the
 [long-context settings](local/qwen4-35b-a3b-blackwell-long-context.json) after
 the checkpoint preset by passing a second `--config`. This uses a 262,400-token
-context, 1,024-token prefill chunks, and the CUDA sparse prefill and indexed decode paths.
+context, 1,024-token prefill chunks, and the CUDA sparse prefill and indexed decode
+paths. The KV cache starts at 2,048 tokens and grows with the request.
 
 The map can also turn on [OpenTelemetry export](../USAGE.md#telemetry-opentelemetry) for
 either host. An `OTEL_EXPORTER_OTLP_ENDPOINT` already in the process environment still wins;

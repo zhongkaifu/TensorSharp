@@ -226,6 +226,7 @@ public sealed class ConfigDownloadGroupTests : IDisposable
         options = ServerOptionsBuilder.Build(expanded, _directory);
         Assert.Equal(_directory, options.StartupModelPath);
         Assert.Equal("262400", Environment.GetEnvironmentVariable("MAX_CONTEXT"));
+        Assert.Equal("2048", Environment.GetEnvironmentVariable("TS_KV_INITIAL_TOKENS"));
         Assert.Equal("1", Environment.GetEnvironmentVariable("TS_SCHED_MAX_RUNNING_SEQS"));
         Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_SPARSE_PREFILL"));
         Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_SPARSE_DECODE"));
