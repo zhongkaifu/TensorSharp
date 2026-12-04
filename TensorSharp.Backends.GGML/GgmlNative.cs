@@ -2305,6 +2305,17 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static partial long TSGgml_MoeStageBorrows();
         [LibraryImport(DllName)]
+        internal static partial long TSGgml_MoeGroupedStreamCalls();
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MoEFFNHostExpertsF32(
+            IntPtr hiddenIn, IntPtr hiddenOut, int seqLen, int hiddenDim, int nFf, int numExperts, int nUsed,
+            IntPtr selectedExperts, IntPtr routingWeights,
+            IntPtr gateData, int gateType, long gateNe0, long gateNe1, long gateTotalBytes,
+            IntPtr upData, int upType, long upNe0, long upNe1, long upTotalBytes,
+            IntPtr downData, int downType, long downNe0, long downNe1, long downTotalBytes,
+            float swigluLimit, long stagingBytes);
+        [LibraryImport(DllName)]
         internal static partial long TSGgml_MoeMmSeamLayers();
         [LibraryImport(DllName)]
         internal static partial int TSGgml_HostReadRows(IntPtr table, long rowBytes, IntPtr rows, int count, IntPtr dst);
