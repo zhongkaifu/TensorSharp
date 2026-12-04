@@ -356,7 +356,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
                 device = RunRuntime("v41-span", BackendType.Cuda, _dir, LongDecode, yoco: false, layerSplit: 4,
                     inspect: m => census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}").Result;
             }
-            finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false; }
+            finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = null; }
             AssertSameOutputs(host, device, "4 direct-CUDA stages, the extra on the devices against through the host");
             output.WriteLine($"4 direct-CUDA stages: {host.Outputs.Count} outputs bit-equal ({census})");
         }
