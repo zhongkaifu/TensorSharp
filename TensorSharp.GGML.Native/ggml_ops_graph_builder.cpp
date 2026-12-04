@@ -112,6 +112,12 @@ namespace
     // OP_TOP_K with k = 1 over rows wider than this takes ggml_argmax (see the lowering): a vocabulary, not a router.
     constexpr std::int64_t kTopOneArgmaxColumns = 4096;
 
+    // TS_TOP_K_MASK_UNORDERED=0 keeps a top-k mask's picks the descending argsort's (measuring, bisecting).
+    bool top_k_mask_unordered_picks()
+    {
+        static const bool on = []() { const char* e = std::getenv("TS_TOP_K_MASK_UNORDERED"); return e == nullptr || std::strcmp(e, "0") != 0; }();
+        return on;
+    }
 
     struct GreedyHead
     {
@@ -1224,7 +1230,19 @@ namespace
             ggml_tensor* blocks = ipar(1, 0) != 0 ? src(at++) : nullptr;
             ggml_tensor* extra = ipar(2, 0) != 0 ? src(at++) : nullptr;
             if (at > ns) throw std::runtime_error("graph builder: top_k_mask is missing an optional operand");
-            return ggml_top_k_mask(ctx, src(0), src(1), score, blocks, extra);
+            // The mask reads its picks as a set: a descending argsort's leading columns (OP_TOP_K's lowering) become
+            // ggml_top_k's, in no particular order, where the backend runs it. llama.cpp selects QSA blocks so; ggml-cuda's
+            // top-k (radix or bitonic) replaces a full sort of every row (cub's radix sort: 0.41 ms a token for Qwen4-35B-A3B
+            // at 16K on an A5000). A tie may keep another of the tied blocks.
+            ggml_tensor* picks = src(1);
+            if (picks->op == GGML_OP_VIEW && picks->view_offs == 0 && picks->src[0] != nullptr && picks->src[0]->op == GGML_OP_ARGSORT
+                && ggml_get_op_params_i32(picks->src[0], 0) == GGML_SORT_ORDER_DESC && picks->ne[2] == 1 && picks->ne[3] == 1)
+            {
+                ggml_tensor* top = ggml_top_k(ctx, picks->src[0]->src[0], static_cast<int>(picks->ne[0]));
+                ggml_backend_t backend = graph_backend(g);
+                if (top_k_mask_unordered_picks() && backend != nullptr && ggml_backend_supports_op(backend, top)) picks = top;
+            }
+            return ggml_top_k_mask(ctx, src(0), picks, score, blocks, extra);
         }
         case OP_SSM_CONV: need(2); return ssm_conv_any(ctx, src(0), src(1));
         case OP_GATED_DELTA_NET: need(6); return ggml_gated_delta_net(ctx, src(0), src(1), src(2), src(3), src(4), src(5), ipar(0, 1));
