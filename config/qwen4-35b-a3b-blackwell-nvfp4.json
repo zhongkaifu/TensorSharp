@@ -1,0 +1,42 @@
+{
+  // Qwen4-35B-A3B ModelOpt NVFP4 Safetensors, one NVIDIA Blackwell GPU on Linux with ggml_cuda.
+  // Set TENSORSHARP_QWEN4_SNAPSHOT to the local RadixArk snapshot directory or pass --model explicitly.
+  // From the repository root, the fallback is models/qwen4-nvfp4. This preset has no download entries.
+  // The settings target short, concurrent text serving. Keep the model's prompt, prefix cache and tool defaults.
+  "model": "${TENSORSHARP_QWEN4_SNAPSHOT:-models/qwen4-nvfp4}",
+  "backend": "ggml_cuda",
+  "continuous-batching": true,
+  "max-tokens": 4096,
+  "kv-cache-dtype": "f16",
+  "temperature": 1.0,
+  "top-k": 20,
+  "top-p": 0.95,
+  "min-p": 0,
+  "repeat-penalty": 1.0,
+
+  // Inherited values override these defaults. The Q8 option requantizes eligible recurrent projection weights.
+  // PLE UVA pins the FP8 table in host memory when the driver accepts the mapping.
+  "environment": {
+    "MAX_CONTEXT": "32768",
+    "TS_Q4E_CUDA_NVFP4_DECODE": "1",
+    "TS_GGML_CUDA_GDN_PACKED_DECODE": "1",
+    "TS_GGML_CUDA_GDN_GATED_NORM": "1",
+    "TS_Q4E_CUDA_HC_READ": "1",
+    "TS_Q4E_CUDA_HC_PIPELINE": "1",
+    "TS_Q4E_CUDA_HC_ASYNC_TILES": "1",
+    "TS_GGML_CUDA_BATCHED_DECODE_ATTN": "1",
+    "TS_GGML_CUDA_BATCHED_KV_STORES": "1",
+    "TS_GGML_CUDA_SHARED_EXPERT_GATE": "1",
+    "TS_Q4E_CUDA_MOE_OVERLAP": "1",
+    "TS_GGML_CUDA_BATCHED_QSA_KEYS": "1",
+    "TS_Q4E_CUDA_BATCHED_PLE_CONV": "1",
+    "TS_GGML_CUDA_GREEDY_REDUCE": "1",
+    "TS_Q4E_CUDA_Q8_RECURRENT": "1",
+    "TS_Q4E_CUDA_PLE_UVA": "1",
+    "TS_Q4E_CUDA_FAST_SLOT_RESET": "1",
+    "TS_Q4E_CUDA_LAZY_REC_STATE": "1",
+    "TS_GGML_CUDA_GDN_PREFILL": "1",
+    "TS_GGML_CUDA_PREFILL_JOIN": "1",
+    "TS_UNIFIED_GREEDY_PREFILL": "1"
+  }
+}

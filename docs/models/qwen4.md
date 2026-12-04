@@ -61,6 +61,11 @@ MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
   --model models/qwen4-nvfp4 --backend ggml_cuda
 ```
 
+For concurrent text serving on a Linux Blackwell GPU, use the
+[Blackwell NVFP4 preset](../../config/qwen4-35b-a3b-blackwell-nvfp4.json) with
+`TENSORSHARP_QWEN4_SNAPSHOT` set to the local RadixArk snapshot directory. The
+same file works with the [headless TensorAgent launcher](../../TensorAgent/README.md#on-the-desktop-macos-and-windows).
+
 The first load writes roughly 21 GB of derived weights for this snapshot.
 The official BF16 snapshot needs roughly 46 GB of derived weights.
 Later loads reuse the cache. Set `TENSORSHARP_HF_CACHE` to a writable location

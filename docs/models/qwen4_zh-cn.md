@@ -53,6 +53,11 @@ MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
   --model models/qwen4-nvfp4 --backend ggml_cuda
 ```
 
+在 Linux Blackwell GPU 上进行并发文本服务时，可使用
+[Blackwell NVFP4 预设](../../config/qwen4-35b-a3b-blackwell-nvfp4.json)，并将
+`TENSORSHARP_QWEN4_SNAPSHOT` 指向本地 RadixArk 快照目录。这份预设也适用于
+[TensorAgent 无界面启动器](../../TensorAgent/README.md#on-the-desktop-macos-and-windows)。
+
 该快照首次加载会写入约 21 GB 的派生权重，官方 BF16 快照约需 46 GB。
 后续加载会复用缓存。可以将
 `TENSORSHARP_HF_CACHE` 指向有足够空间的可写目录，默认使用平台的本地应用数据目录下的

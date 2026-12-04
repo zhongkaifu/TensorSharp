@@ -178,6 +178,43 @@ public sealed class ConfigDownloadGroupTests : IDisposable
         }
     }
 
+    [Fact]
+    public void BlackwellQwen4PresetUsesALocalSnapshotAndRespectsOverrides()
+    {
+        DirectoryInfo? repo = new(AppContext.BaseDirectory);
+        while (repo != null && !File.Exists(Path.Combine(repo.FullName, "TensorSharp.slnx"))) repo = repo.Parent;
+        Assert.NotNull(repo);
+        string preset = Path.Combine(repo.FullName, "config", "qwen4-35b-a3b-blackwell-nvfp4.json");
+        using var document = JsonDocument.Parse(File.ReadAllText(preset), new JsonDocumentOptions
+        {
+            CommentHandling = JsonCommentHandling.Skip,
+        });
+        using var env = new NativeEnvScope();
+        foreach (var setting in document.RootElement.GetProperty("environment").EnumerateObject())
+            env.Set(setting.Name, null);
+        env.Set("TENSORSHARP_QWEN4_SNAPSHOT", _directory);
+        env.Set("TS_Q4E_CUDA_Q8_RECURRENT", "0");
+        string[] expanded = ConfigFileArgs.Expand(["--config", preset, "--max-tokens", "256"], preview =>
+            Assert.Empty(preview.PendingDownloads));
+        var options = ServerOptionsBuilder.Build(expanded, _directory);
+        Assert.Equal(_directory, options.StartupModelPath);
+        Assert.Equal("ggml_cuda", expanded[Array.IndexOf(expanded, "--backend") + 1]);
+        Assert.Contains("f16", expanded);
+        Assert.DoesNotContain("--no-prefix-cache", expanded);
+        Assert.DoesNotContain("--no-grammar", expanded);
+        Assert.Equal("256", expanded[Array.IndexOf(expanded, "--max-tokens") + 1]);
+        Assert.Equal("0", Environment.GetEnvironmentVariable("TS_Q4E_CUDA_Q8_RECURRENT"));
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_PREFILL_JOIN"));
+
+        string model = Path.Combine(_directory, "alternate.safetensors.index.json");
+        string overlay = Write(new { backend = "ggml_cpu" }, "later.json");
+        expanded = ConfigFileArgs.Expand(["--config", preset, "--config", overlay, "--model", model], preview =>
+            Assert.Empty(preview.PendingDownloads));
+        options = ServerOptionsBuilder.Build(expanded, _directory);
+        Assert.Equal(model, options.StartupModelPath);
+        Assert.Equal("ggml_cpu", options.DefaultBackend);
+    }
+
     private string Write(object config, string filename = "config.json")
     {
         string path = Path.Combine(_directory, filename);
