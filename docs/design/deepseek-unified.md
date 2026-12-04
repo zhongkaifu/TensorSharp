@@ -854,7 +854,7 @@ drafter target is after the replay layer (the legacy's `dsv41_yoco.h`; the 1017 
 **Real weights (VM; every request greedy on both arms, 256 tokens, the legacy's arms rerun greedy at the same placement; S4-Q6:
 DSpark text == plain greedy is information on real weights, the gate is run-to-run determinism):**
 
-| | V4.1 1017 (VM1, ggml_cuda ls4 --n-cpu-moe 2) | V4 0731 (VM2, ggml_cuda ls4) |
+| | V4.1 1017 (VM1, ggml_cuda ls4 --n-cpu-moe 2) | V4 0731 (VM2, ggml_cuda ls4; information: V4 left the project on 12-04, not a gate) |
 |---|---|---|
 | DSpark tok/s (acceptance) runtime / legacy: code | 36.8 (0.81) / 37.2 (0.80) | 55.3 (0.82) / 76.9 (0.81) |
 | prose | 24.6 (0.67) / 26.6 (0.75) | 28.5 (0.58) / 44.5 (0.62) |
