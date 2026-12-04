@@ -668,15 +668,11 @@ static __device__ __forceinline__ float2 tsg_rows_load_pair(const char * w, int 
     return make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000u));
 }
 
+// A warp's sums over one part [begin, end) of weight row wr (a lane's fmaf chain over its pairs, then the shuffle tree): lane 0
+// holds each column's sum.
 template <int COLS, bool PAIRS>
-static __global__ __launch_bounds__(32 * TSG_ROWS_NARROW_ROWS) void tsg_rows_product_narrow(const char * w, size_t w_row, int type,
-        const float * x, float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
-    const int lane = threadIdx.x & 31;
-    const int64_t row = int64_t(blockIdx.x) * TSG_ROWS_NARROW_ROWS + (threadIdx.x >> 5);
-    if (row >= n) return;   // the whole warp
-    const int64_t begin = int64_t(blockIdx.z) * part, end = begin + part < k ? begin + part : k;
-    const char * wr = w + row * w_row;
-    float acc[COLS];
+static __device__ __forceinline__ void tsg_rows_narrow_part(const char * wr, int type, const float * x, int64_t k, int64_t c,
+        int64_t begin, int64_t end, int lane, float (&acc)[COLS]) {
 #pragma unroll
     for (int j = 0; j < COLS; ++j) acc[j] = 0.0f;
     if constexpr (PAIRS) {
@@ -707,10 +703,45 @@ static __global__ __launch_bounds__(32 * TSG_ROWS_NARROW_ROWS) void tsg_rows_pro
         }
     }
 #pragma unroll
-    for (int j = 0; j < COLS; ++j) {
-        float v = acc[j];
-        for (int shift = 16; shift > 0; shift /= 2) v += __shfl_down_sync(0xffffffff, v, shift);
-        if (lane == 0 && j < c) out[int64_t(blockIdx.z) * part_stride + j * n + row] = v;
+    for (int j = 0; j < COLS; ++j)
+        for (int shift = 16; shift > 0; shift /= 2) acc[j] += __shfl_down_sync(0xffffffff, acc[j], shift);
+}
+
+template <int COLS, bool PAIRS>
+static __global__ __launch_bounds__(32 * TSG_ROWS_NARROW_ROWS) void tsg_rows_product_narrow(const char * w, size_t w_row, int type,
+        const float * x, float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
+    const int lane = threadIdx.x & 31;
+    const int64_t row = int64_t(blockIdx.x) * TSG_ROWS_NARROW_ROWS + (threadIdx.x >> 5);
+    if (row >= n) return;   // the whole warp
+    const int64_t begin = int64_t(blockIdx.z) * part, end = begin + part < k ? begin + part : k;
+    float acc[COLS];
+    tsg_rows_narrow_part<COLS, PAIRS>(w + row * w_row, type, x, k, c, begin, end, lane, acc);
+#pragma unroll
+    for (int j = 0; j < COLS; ++j)
+        if (lane == 0 && j < c) out[int64_t(blockIdx.z) * part_stride + j * n + row] = acc[j];
+}
+
+// The same for a row of 2 to 32 parts in one launch: a block a weight row, warp p its part p, then the parts' sums in order
+// (tsg_rows_product_finish's: total = part 0, total = total + part p) by one thread a column. No second launch and no
+// partial sums through global memory (a decode step's 24 hyper-connection mixes over 20,480 inputs are 10 parts).
+template <int COLS, bool PAIRS>
+static __global__ __launch_bounds__(1024) void tsg_rows_product_narrow_whole(const char * w, size_t w_row, int type,
+        const float * x, float * out, int64_t k, int64_t n, int64_t c, int64_t part) {
+    __shared__ float sums[32][COLS];
+    const int lane = threadIdx.x & 31, p = threadIdx.x >> 5, parts = blockDim.x >> 5;
+    const int64_t row = blockIdx.x;
+    const int64_t begin = int64_t(p) * part, end = begin + part < k ? begin + part : k;
+    float acc[COLS];
+    tsg_rows_narrow_part<COLS, PAIRS>(w + row * w_row, type, x, k, c, begin, end, lane, acc);
+    if (lane == 0)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) sums[p][j] = acc[j];
+    __syncthreads();
+    if (threadIdx.x < c) {
+        const int j = threadIdx.x;
+        float total = sums[0][j];
+        for (int q = 1; q < parts; ++q) total = total + sums[q][j];
+        out[int64_t(j) * n + row] = total;
     }
 }
 
@@ -873,6 +904,13 @@ static void tsg_rows_product_launch(const char * w, size_t w_row, int type, cons
     if constexpr (ROWS == 0) {
         // Pairs as one load where K is even (and the rows and columns are 8-byte aligned, as ggml's tensors are).
         const bool pairs = k % 2 == 0 && w_row % 8 == 0 && (reinterpret_cast<uintptr_t>(w) & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 7) == 0;
+        if (parts > 1 && parts <= 32) {
+            if (pairs)
+                tsg_rows_product_narrow_whole<COLS, true><<<unsigned(n), unsigned(32 * parts), 0, stream>>>(w, w_row, type, x, out, k, n, c, part);
+            else
+                tsg_rows_product_narrow_whole<COLS, false><<<unsigned(n), unsigned(32 * parts), 0, stream>>>(w, w_row, type, x, out, k, n, c, part);
+            return;
+        }
         const dim3 grid(unsigned((n + TSG_ROWS_NARROW_ROWS - 1) / TSG_ROWS_NARROW_ROWS), 1u, unsigned(parts));
         if (pairs)
             tsg_rows_product_narrow<COLS, true><<<grid, 32 * TSG_ROWS_NARROW_ROWS, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
