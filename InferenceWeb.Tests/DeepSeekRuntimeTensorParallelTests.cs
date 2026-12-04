@@ -464,9 +464,10 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     }
 
     /// <summary>The serving seam's descriptors (eng/validation/DeepSeekRuntimeHost) carry the shared runtime's contract: the
-    /// placements the runtime serves (--tp, the layer split, expert offload beside them) reach it through the real CLI and
-    /// server; the hybrid is refused at load, named, until it answers as its own layer split on real weights (the 1017's
-    /// --layer-split 2 --tp 2 sampled other tokens than --tp 4); the legacy descriptor is unchanged.</summary>
+    /// placements the runtime serves (--tp, the layer split, the hybrid, expert offload beside them) reach it through the real CLI
+    /// and server; the legacy descriptor is unchanged. The hybrid passed the real-weight gate (1017, paired teacher-forced NLL
+    /// over 20 chunks against the runtime's --layer-split 4: ratio 1.00037, t 0.27, top-1 agreement 0.9625 where --tp 4's is
+    /// 0.9627).</summary>
     [Fact]
     public void TheServingSeamsDescriptorsCarryTheRuntimesContract()
     {
@@ -479,22 +480,26 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         {
             Assert.True(runtime.Serving.TensorParallel.IsSupportedOn(b), $"{runtime.Id}: --tp on {b}");
             Assert.True(runtime.Serving.LayerSplit.IsSupportedOn(b), $"{runtime.Id}: --layer-split on {b}");
-            Assert.False(runtime.Serving.HybridParallel.IsSupportedOn(b), $"{runtime.Id}: the hybrid on {b}");
+            Assert.True(runtime.Serving.HybridParallel.IsSupportedOn(b), $"{runtime.Id}: the hybrid on {b}");
         }
-        // The hybrid in one process (--layer-split 2 --tp 2) and over nodes (a node's stages of two GPUs: --layer-split with --tp
-        // and --tp-node-id / --tp-peers) are refused by the load planner, before any device memory, with the same reason.
-        var refused = Assert.ThrowsAny<NotSupportedException>(() => ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 2, null, 2, null));
-        output.WriteLine(refused.Message);
-        Assert.Contains(DeepSeek41Architecture.HybridNotValidated, refused.Message);
-        using (var node = new StagesOfTwoGpus())
-        {
-            var overNodes = Assert.ThrowsAny<NotSupportedException>(() => ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 2, node, 1, null));
-            output.WriteLine(overNodes.Message);
-            Assert.Contains(DeepSeek41Architecture.HybridNotValidated, overNodes.Message);
-        }
+        Assert.Equal(LoadPlacementMode.Hybrid, ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 2, null, 2, null).Placement);
         Assert.Equal(LoadPlacementMode.LayerSplit, ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 1, null, 4, null).Placement);
         Assert.Equal(LoadPlacementMode.TensorParallel, ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 4, null, 1, null).Placement);
         Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.Bespoke, legacy.Serving.Implementation);
+    }
+
+    /// <summary>A node of a multi-node layer split whose stages are tensor-parallel groups is the hybrid over nodes: the load
+    /// planner checks the family's hybrid support before its multi-node layer-split declaration, so a family with a hybrid gap
+    /// refuses it for that reason (ace-step, which declares neither).</summary>
+    [Fact]
+    public void ANodeOfTensorParallelStagesMeetsTheHybridGapFirst()
+    {
+        Assert.True(TensorSharp.Models.Architecture.ModelArchitectureRegistry.TryGet(TensorSharp.Models.AceStep.AceStepModel.ArchitectureId, out var family));
+        Assert.False(family.Serving.HybridParallel.IsSupportedOn(BackendType.GgmlCuda));
+        using var node = new StagesOfTwoGpus();
+        var refused = Assert.ThrowsAny<NotSupportedException>(() => ModelBase.ResolveLoadPlan(family, BackendType.GgmlCuda, 2, node, 1, null));
+        output.WriteLine(refused.Message);
+        Assert.Contains(family.Serving.HybridParallel.GapReason, refused.Message);
     }
 
     /// <summary>One node of a multi-node layer split whose stages are two-GPU tensor-parallel groups; never connects.</summary>
