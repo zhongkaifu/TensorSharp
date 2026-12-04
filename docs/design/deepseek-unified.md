@@ -816,6 +816,61 @@ time exists there); S4's prefix checkpoint files do not carry the Engram n-gram 
 one keeps an image span's -1 rows is S4's to check (in-memory reuse past an image is tested here); `eng/Dsv41VisionProbe`'s
 legacy-encoder modes go with the legacy (S11).
 
+### 7.7 S9 status: loading and memory (in progress: the VM quality, no-OOM, retention and cuda-suite runs are queued)
+
+**What the runtime did (d08f3148, measured cold on the legacy's VM per lane):** on `ggml_cuda` the routed-expert stacks were
+not uploaded at load: the first step that bound them copied them out of the GGUF mapping one stack after another (V4.1 1017:
+61 s of a 70 s start in the first warm-up decode step; V4 0731: 31.5 s), and the pages they faulted stayed mapped (V4: 86 GiB
+resident against the legacy's 2.2). Direct CUDA uploaded its 33,816 expert members one at a time out of the mapping (V4: 31.4 s
+against 10.4). V4.1's 125.9 GiB host Engram table was copied into anonymous memory (Flash Next's PLE rule): 185.6 GiB resident,
+the 200 GB cgroup at 186.3 before the first request.
+
+**Runtime (shared):**
+
+| Piece | Where | What it does |
+|---|---|---|
+| Weights from the files (GGML) | `ggml_ops_weight_files.cpp` (`TSGgml_PreloadWeightFiles`), `GgmlWeightFiles` | the legacy DeepSeek loader's algorithm without its model or variables: 64 MiB jobs sorted by file and offset, each of up to 16 readers one contiguous run by bytes (stealing from the back of the furthest-behind run), `pread` into its staging buffer, `ggml_backend_tensor_set` to the weight's rank; the copies are the host-buffer cache entries a graph's weight leaf binds (`try_bind_cached_tensor`), never written copies are dropped on failure; a device that cannot allocate is an error at load, a buffer past the device's limit keeps the host copy |
+| Weights from the files (direct CUDA) | `CudaQuantizedOps.PreloadQuantizedWeightsFromFiles` | the same on the CUDA executor: arena blocks reserved first, adjacent weights joined into 64 MiB reads into page-locked buffers, published only when all are written |
+| The shared loader | `ModelBase.PrepareCudaQuantizedWeightsForInference` (ggml_cuda, ggml_vulkan), `PrepareDirectCudaQuantizedWeightsForInference` | every file-backed weight it preloads goes through them (every family) |
+| Page-cache rule | `MappedTableWarm.DropsUploadedPageCache`, `decide_drop_cache` | an uploaded range's page cache is dropped exactly when upload + host-mapped bytes + 8 GiB exceed the host allowance (the cgroup limit): the legacy's automatic rule without `TS_DSV4_LOAD_DROP_CACHE` |
+| Experts resident at load | `StandardDecoderModel.UploadDeviceExperts` | after the GGML expert plan, every MoE layer left whole on its device has its stacks made resident on the layer's device from the files (expert tiers, host layers, TP and distributed splits keep their own residency) |
+| Expert prefetch during the load | `StandardDecoderModel.StartExpertPrefetch` | where the page cache keeps what the load reads, the device-bound stacks are read into it in the background from the moment the weights are mapped, so the upload after the plan follows it |
+| Host-only tables mapped or copied | `StandardDecoderModel.CopiesHostOnlyTables` | a family declares whether a host-only table is copied into process memory (Flash Next's PLE rule, unchanged) or stays a mapping warmed by parallel reads |
+
+**Family:** `DeepSeek41RuntimeModel.CopiesHostOnlyTables => false` (the Engram tables stay mapped, warmed in the background by
+`pread`, read through the mapping with random-access advice, as the legacy); `DeepSeek4RuntimeModel.GgmlPrefillChunkWarmupLength`
+= its ring step (512 rows) instead of 2,048 tokens.
+
+**Measured (cold, page cache evicted, one bench run of 512 tokens; the lane's legacy VM; `MAX_CONTEXT` 65536):**
+
+| model, lane | arm | ready s | host RSS GiB (anon / file) | peak VRAM MiB per GPU |
+|---|---|---|---|---|
+| V4.1 1017, ggml_cuda ls4 | runtime before (d08f3148) | 70.1 | 185.6 (127.6 / 58.2) | 41132, 40355, 40507, 41031 |
+| | runtime after | 19.5 | 4.1 (2.2 / 1.5) | 41132, 40345, 40509, 41033 |
+| | legacy, Engram warmed before ready (S0's setting) | 26.05 | 3.7 (1.2 / 2.6) | 40996, 40183, 40409, 40989 |
+| | legacy, its default background warm | 15.5 | 4.3 (1.8 / 2.8) | 40996, 40183, 40409, 40989 |
+| | runtime after, Engram warmed before ready (`TS_HOST_WARM_WAIT=1`) | 28.8 | 5.0 (2.2 / 2.4) | 41132, 40351, 40509, 41033 |
+| V4 0731, ggml_cuda ls4 | runtime before | 32.6 | 86.9 (2.0 / 84.5) | 24388, 24439, 22985, 25071 |
+| | runtime after | 12.3-13.0 | 3.3 (2.4 / 0.6) | 24348, 24423, 22955, 25055 |
+| | legacy | 10.3 | 2.1 (1.2 / 0.5) | 24328, 23971, 22525, 24561 |
+| V4.1 1017, ggml_cuda ls4, 16,000 tokens | runtime after | 19.3 | 40.4 (2.3 / 38.3) | 41362, 40809, 40713, 41181 |
+| | legacy | 25.3 | 41.4 (1.2 / 40.0) | 43850, 42403, 40263, 40841 |
+
+Direct CUDA, V4 0731 ls4: ready 13.3 s, load 10.75 s (92 GB written from the files in 7.2 s; it was a 31.4 s load), RSS 2.6 GiB.
+VRAM equals the runtime's before on every lane measured (the same bytes resident; the eager experts are what the first step had
+bound) and is within 2% of the legacy's (V4 gc ls4 +0.1/+1.9/+1.9/+2.0%; V4.1 at 512 +0.3% at most; at 16,000 tokens and for four
+concurrent requests the runtime's is lower on the busiest GPU). Four concurrent ~9K-token prompts on V4.1 gc ls4: no OOM before S9 nor in
+the legacy (GPU0 peaks at 44.5 of 45.5 GB in both); the run after S9 is queued.
+
+**Gates not met (open decisions §8 S9-7, S9-8):** cold readiness like for like - V4 gc ls4 12.3-13.0 s against the legacy's
+10.3 (1.27x: 3.4 s outside the uploads against the legacy's 1.4, and the runtime's kernel warm-up 2.3 s against 0.1); V4.1 gc ls4
+19.5 s against the legacy's 15.5 when both warm Engram in the background (1.26x), 28.8 against 26.05 when both warm it before
+ready (1.11x; S0's frozen setting compares the runtime's 19.5 with 26.05). Host RSS at short contexts: the runtime process holds
+~1.0-1.2 GiB more anonymous memory (V4.1 pp512 4.1 against 3.7 GiB); at 16,000 tokens it is below the legacy's (40.4 against 41.4).
+**Open:** the V4.1 second-32K-prefill gate waits for S5's candidate filter across stages (4b910c61) on the feature branch.
+
+
+
 ## 8. Decisions
 
 Decided by the coordinator on 2026-12-02/03 (binding for every stage): D1-D15 as recommended, with D3's fallback (an
@@ -887,6 +942,19 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S4-10 (coordinator) | Merges: S3 cherry-picks 8b80d41e + 9b5b26da and re-runs its real-weight verdicts; then wip/dsv41, wip/dsv4-serve and S7's branch merge in that order, the full suites at the merged head. The S0 driver's sampling (dsdrv sent only temperature 0: the server's top_k 40 / top_p 0.9 / repeat_penalty 1.1 applied) is documented by the baseline agent, with no legacy re-runs | the pipelined-prompt fixes change S3's layer-split runs; S4's serving runs send plain greedy requests (s4drv `GREEDY`) |
 | S4-11 | Every float projection's rows exact where a backend's product changes precision with the step's row count: `ExactFloatRowProducts` takes F16 / BF16 matrices too (each column its own mat-vec over F32 activations); V4 declares it on ggml_cuda, V4.1 on every GGML GPU backend (as S3 had it) | the first real-weight concurrency arm parted at 0.2-1.2 nat (S4-7's bug): on ggml_cuda an F32 product of 4+ rows runs on TF32 tiles (1-3 rows: F32 mat-vecs) and a BF16 product of 2+ rows rounds its activations to BF16 (the 1017's compressors and indexer projections are BF16), so a request's arithmetic followed its companions'; content independence was bit-exact throughout. V4 on Metal / Vulkan keeps the legacy's products (coordinator, S4-Q5: exact there moved V4's frozen Metal gates to 1e-3 .. 4e-3, and the synthetic content independence holds within the near-tie rule; V4's real-weight concurrency on ggml_vulkan stays open for S5 / S8). The rule stays if its cost is within the x0.98 ABBA band (prefill, C = 4 / 8 decode on ggml_cuda layer split 4); otherwise S5's first item is a TensorSharp-owned batch-invariant BF16 / F16-weight x F32-activation kernel (fixed per-row reduction order at any row count, weights read once per tile): measured prefill outside the band (V4.1 0.964 / 0.979, V4 0.973 / 0.925 at 2k / 8k), decode within (0.994-1.004): S5's kernel item |
 | S4-12 | On ggml_cpu an exact F32 attention (`GraphAttentionPrecision.ExactF32`, V4.1's) of a single query row runs as explicit F32 products (K and V widened, each score one dot product, the masked softmax with sinks each row's own, the values one dot product an output) instead of ggml-cpu's flash attention | ggml-cpu splits one query row's 512+ keys across the pool's threads and reduces the partial softmaxes, and the CPU runtime picks the pool by the step's width (`cpu_pool_for_step`: <= 4 product rows on the decode pool, 16 threads on an M5 Pro; wider steps on the prompt pool, 17): V4.1 decoding alone and 8 a step answered 2.04e-1 apart at the default thread counts (bit-equal under any forced count), now bit for bit. Prompt rows keep ggml's attention (per row there). V4's attention (not ExactF32) keeps ggml's: its decode rows over 512+ keys still follow the pool on ggml_cpu (no gate covers it; S5 with the pools) |
+
+**Taken in S9** (stage agent, for the coordinator's review):
+
+| # | Decision | Why |
+|---|---|---|
+| S9-1 | The shared loader uploads every file-backed weight it preloads straight from the model files (GGML discrete backends and direct CUDA), for every family | the legacy DeepSeek loader's measured algorithm (contiguous per-thread ranges, 12.5 GiB/s on the A40 VMs' local disks) belongs to the loader every family shares (design §3.14); the bytes on the devices are the same, only how they get there changes; the mapping is never touched, so nothing the device holds stays resident in the process |
+| S9-2 | On the discrete GGML backends the runtime makes a layer's routed experts resident at load (after the plan), not at the first step that binds them | a lazily bound stack was copied out of the mapping inside the warm-up's first step (V4.1: 61 s; V4: 31.5 s) and its pages stayed resident; a device that cannot allocate is now an error at load, naming the weight |
+| S9-3 | Whether a host-only table is copied into process memory is the family's declaration (`CopiesHostOnlyTables`); DeepSeek V4.1 keeps its Engram tables mapped | Flash Next measured its 28.8 GB PLE copy faster on a 50 GB cgroup and keeps it; V4.1's 125.9 GiB copy was memory nothing can reclaim in a 200 GB container (the legacy kept the mapping) |
+| S9-4 | The load's page-cache rule is the legacy's automatic one (drop an uploaded range's cache when the whole load's upload + host-mapped bytes + 8 GiB exceed the host allowance), without `TS_DSV4_LOAD_DROP_CACHE` | D8 (no new switches; the variable retires with the legacy); judged over the whole load, as the legacy's single pass did |
+| S9-5 | Where the page cache keeps the load, the device-bound experts are read into it in the background from the moment the weights are mapped | the experts' upload only starts after the GGML plan; the prefetch lets it follow the disk instead of starting the disk: V4 0731 experts 6.7 -> 6.0-6.2 s; on V4.1, whose 126 GiB Engram table does not fit beside the experts, the first ~45 GiB |
+| S9-6 | DeepSeek's kernel warm-up prompt is its ring step (512 rows), not 2,048 tokens | the default ran four identical 512-row steps (3.4-3.8 s on four A40s); the allocators and kernels reach the step's shape at the first: 1.5-1.6 s instead of 3.4-3.8 |
+| S9-7 (open, for the coordinator) | Cold readiness is gated like for like: both arms warm V4.1's Engram table the same way (background, or before ready); the residue above x1.05 is the runtime's own start (3.4 s outside the uploads, the kernel warm-up) | proposed options: gate against S0's frozen setting; drop DeepSeek's prompt warm-up and/or the shared separate decode warm-up (every family's start: to be measured); plan GGML experts before the other weights so one file-upload batch takes every weight (~1 s, shared planner) |
+| S9-8 (open, for the coordinator) | The runtime process's ~1.0-1.2 GiB more anonymous memory than the legacy's at short contexts is its fixed overhead (managed weight objects, F32 copies, host-side caches), outside the memory gate's intent (the weights' and tables' residency) | the gate's +5% is relative and the legacy's process is 1.2-1.8 GiB anonymous; at 16,000 tokens the runtime is below the legacy |
 
 ## 9. Options and settings
 
