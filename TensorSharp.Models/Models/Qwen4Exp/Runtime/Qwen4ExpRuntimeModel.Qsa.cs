@@ -189,6 +189,29 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>Bytes a QSA layer's selection may hold for one prompt step (<see cref="FamilyPromptStepTokens"/>).</summary>
+        private const long QsaPromptSelectionBytes = 256L << 20;
+
+        /// <summary>
+        /// Past the dense budget a prompt step's selection ops hold, per QSA layer, the keep mask [window, rows] (F16), the
+        /// block scores [window / ratio, rows] (F32) and their visibility (F16): about 3.5 bytes a window cell and row. The
+        /// scheduler's 4,096-row steps at a 100K-token window needed ~1.5 GB of graph arena beside 18.6 GB of weights and the
+        /// slot's caches, and a 24 GB A5000 (ggml_cuda) refused every 100K and 128K prompt. A step is capped to keep that near
+        /// <see cref="QsaPromptSelectionBytes"/> (4,096 rows up to a ~19K window, 512 at 128K), as llama.cpp's 512-row
+        /// micro-batches keep its top_k_mask small. Metal's prompt kernels attend only the selected cells (tsm_qsa_attn), so
+        /// its steps keep their size.
+        /// </summary>
+        protected override int FamilyPromptStepTokens(int start, int remaining)
+        {
+            if (!IsGgmlBackend || _backend == BackendType.GgmlMetal) return 0;
+            int ratio = 0;
+            for (int l = 0; l < Config.NumLayers && ratio == 0; l++) ratio = QsaRatio(l);
+            long window = (long)start + Math.Min(remaining, 4096);
+            if (ratio <= 0 || window <= Ple.QsaBudget) return 0;
+            long rows = QsaPromptSelectionBytes * 2 / (7 * window);
+            return (int)Math.Clamp(rows / 256 * 256, 256, 4096);
+        }
+
         /// <summary>Tests: a step's indexer keys are written and pooled by their ops, not as a
         /// <see cref="GraphFusion.QsaKeys"/> region.</summary>
         internal bool QsaKeysRegionDisabledForTests { get; set; }

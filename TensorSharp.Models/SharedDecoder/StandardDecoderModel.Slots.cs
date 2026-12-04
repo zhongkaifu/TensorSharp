@@ -1271,6 +1271,18 @@ namespace TensorSharp.Models
                     // The halves pass the same checks the whole did, so each runs or throws: none declines.
                     return ForwardPart(0, half) && ForwardPart(half, requestIds.Count - half);
                 }
+                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count == 1
+                                                              && chunks[0]?.Length >= 2 * MinMemoryPromptStepRows)
+                {
+                    // A lone prompt chunk whose compute buffer does not fit beside its slot (nothing of it ran: a graph's
+                    // build allocates before it runs) runs in quarter steps, and the prompt's later chunks take that size
+                    // (MemoryPromptStepCap). A 128K-token prompt of Qwen4-35B-A3B on a 24 GB A5000: its slot left no room
+                    // for a 4,096-row step's ~1 GB arena, and the request failed.
+                    FreeGraphMemory();
+                    int rows = Math.Max(MinMemoryPromptStepRows, chunks[0].Length / 4 / MinMemoryPromptStepRows * MinMemoryPromptStepRows);
+                    _memoryPromptStepCap = rows;
+                    return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, rows);
+                }
             }
 
             bool ForwardPart(int from, int count)
@@ -1413,6 +1425,16 @@ namespace TensorSharp.Models
             }
             return true;
         }
+
+        /// <summary>The fewest rows a lone prompt step is cut to when its compute does not fit (<see cref="MemoryPromptStepCap"/>).</summary>
+        private const int MinMemoryPromptStepRows = 256;
+
+        /// <summary>The rows a lone prompt's steps take after one of its chunks did not fit the device (0: none): the step
+        /// that ran in quarter steps sets it, the next prompt's first step clears it (PreferredSoloPrefillTokens).</summary>
+        private int _memoryPromptStepCap;
+
+        /// <summary>See <see cref="_memoryPromptStepCap"/>.</summary>
+        internal int MemoryPromptStepCap => _memoryPromptStepCap;
 
         /// <summary>Frees the device memory a step can do without: the cached graphs, the kept arenas and the idle slots'
         /// device copies.</summary>
