@@ -113,9 +113,21 @@ namespace TensorSharp.Models
         protected virtual bool ExactFloatRowProducts(string weight) => false;
 
         /// <summary>A float matrix's product shape for <see cref="ExactFloatRowProducts"/>: a dense 2-D F32 weight or a 2-D F16 /
-        /// BF16 one held as stored (its inputs, outputs).</summary>
-        private bool TryFloatMatrix(string weight, out long inputs, out long outputs)
+        /// BF16 one held as stored (its inputs, outputs); <paramref name="rank"/>'s shard where the ranks split it.</summary>
+        private bool TryFloatMatrix(string weight, out long inputs, out long outputs, int rank = -1)
         {
+            if (rank >= 0 && _tpWeights.TryGetValue(weight, out Tensor[] denseShards))
+            {
+                Tensor shard = denseShards[rank];
+                (inputs, outputs) = shard.DimensionCount == 2 ? (shard.Sizes[1], shard.Sizes[0]) : (0, 0);
+                return shard.DimensionCount == 2;
+            }
+            if (rank >= 0 && _tpQuantWeights.TryGetValue(weight, out QuantizedWeight[] shards))
+            {
+                QuantizedWeight shard = shards[rank];
+                (inputs, outputs) = shard.GgmlType is 1 /* F16 */ or 30 /* BF16 */ ? (shard.Ne0, shard.Ne1) : (0, 0);
+                return shard.GgmlType is 1 or 30;
+            }
             if (_weights.TryGetValue(weight, out Tensor dense) && dense.DimensionCount == 2)
             {
                 (inputs, outputs) = (dense.Sizes[1], dense.Sizes[0]);
@@ -133,10 +145,6 @@ namespace TensorSharp.Models
         /// <summary>Whether this backend runs <see cref="ExactFloatRowProducts"/> as mat-vecs: the GGML GPU backends (the
         /// managed and GGML CPU products already keep F32).</summary>
         private bool ExactFloatProductsHere => _backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan;
-
-        /// <summary>Whether tensor-parallel ranks read <paramref name="weight"/> as shards of their own (otherwise every rank
-        /// reads it whole).</summary>
-        private bool ShardedOnRanks(string weight) => _tpQuantWeights.ContainsKey(weight) || _tpWeights.ContainsKey(weight);
 
         /// <summary>
         /// Whether a step that reads only each sequence's last row (its logits or its final hidden row) runs the last layer's
@@ -4386,9 +4394,10 @@ namespace TensorSharp.Models
         /// (<see cref="ExactFloatRowProducts"/> on an F32 stack, one device's step; a single row too: ggml-cuda runs an F32
         /// MUL_MAT_ID of one row on its TF32 MMA tiles as well).</summary>
         private bool ExactFloatExperts(GraphStep step, string p)
-            => step.Rank < 0 && ExactFloatProductsHere
+            => ExactFloatProductsHere
                && _stackedExpertWeights.TryGetValue(p + "ffn_gate_exps.weight", out StackedExpertWeights w) && w.GgmlType == 0 /* F32 */
-               && ExactFloatRowProducts(p + "ffn_gate_exps.weight");
+               && ExactFloatRowProducts(p + "ffn_gate_exps.weight")
+               && (step.Rank < 0 || _mesh.TensorParallel == 1 || RankExpertSet(p + "ffn_gate_exps.weight", step.Rank) is RankExpertStack);
 
         /// <summary>
         /// The routed experts of an F32 stack with every product exact (<see cref="ExactFloatRowProducts"/>): each row's K
@@ -4402,16 +4411,24 @@ namespace TensorSharp.Models
             int rows = step.Rows, k = _expertsUsed;
             long hidden = Config.HiddenSize;
             int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                       // I32 [K rows] (the top-K: a view)
+            // A tensor-parallel rank's stacks are its slices of every expert ([ne0, ne1 / T] gate and up, [ne0 / T, ne1] down).
+            (long Ne0, long Ne1, long Experts) Shape(string name)
+            {
+                if (step.Rank >= 0 && _mesh.TensorParallel > 1 && RankExpertSet(name, step.Rank) is RankExpertStack own)
+                    return (own.Ne0, own.Ne1, own.Ne2);
+                StackedExpertWeights w = _stackedExpertWeights[name];
+                return (w.PerExpertNe0, w.PerExpertNe1, w.NumExperts);
+            }
             int Gathered(string name)
             {
-                StackedExpertWeights w = _stackedExpertWeights[name];
-                int table = step.Reshape(step.Experts(name), (long)w.PerExpertNe0 * w.PerExpertNe1, w.NumExperts);
-                return step.Reshape(step.Op(GraphOp.GetRows, table, ids), w.PerExpertNe0, w.PerExpertNe1, k, rows);
+                var (ne0, ne1, experts) = Shape(name);
+                int table = step.Reshape(step.Experts(name), ne0 * ne1, experts);
+                return step.Reshape(step.Op(GraphOp.GetRows, table, ids), ne0, ne1, k, rows);
             }
             // Each row's input once per expert: [hidden, 1, K, rows].
             int one = step.Reshape(step.Cont(x), hidden, 1, 1, rows), input = one;
             for (int j = 1; j < k; j++) input = step.Op(GraphOp.Concat, new[] { input, one }, new long[] { 2 });
-            long ff = _stackedExpertWeights[p + "ffn_gate_exps.weight"].PerExpertNe1;
+            long ff = Shape(p + "ffn_gate_exps.weight").Ne1;
             int gate = step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_gate_exps.weight"), input), ff, k, rows);
             int up = step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_up_exps.weight"), input), ff, k, rows);
             int act = step.Reshape(step.Cont(ClampedSwiglu(step, gate, up, limit)), ff, 1, k, rows);
@@ -5467,10 +5484,10 @@ namespace TensorSharp.Models
                 // A family's float weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each column as its
                 // own product (one batched mat-vec over F32 activations), where a product of several columns would run at reduced
                 // precision (ggml-cuda's TF32 / BF16 / F16 tiles, ggml-metal's and ggml-vulkan's matrix kernels over F16 tiles).
-                // A rank reads such a weight whole where it is replicated (a tensor-parallel family's mixes and router): its rows
-                // are taken as one device takes them.
-                if ((Rank < 0 || !_m.ShardedOnRanks(weight)) && columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
-                    && _m.TryFloatMatrix(weight, out long inputs, out long outputs))
+                // A tensor-parallel rank takes them too, on the whole weight or its shard (the rank's rows of the output, or its
+                // columns of the input): every rank's products in one device's precision.
+                if (columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
+                    && _m.TryFloatMatrix(weight, out long inputs, out long outputs, Rank))
                     y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), inputs, 1, columns)), outputs, columns);
                 else
                     y = Op(GraphOp.MulMat, Weight(weight), x);
