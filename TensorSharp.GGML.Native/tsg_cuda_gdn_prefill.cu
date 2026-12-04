@@ -6,9 +6,11 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/unary.cuh"
 
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 namespace
 {
@@ -96,6 +98,56 @@ namespace
             state[i * lanes_per_column + lane_in_column] = state_shard[i];
     }
 
+    constexpr int conv_threads = 128;
+    constexpr int conv_tile_rows = 16;
+
+    // Load adjacent channels from the projection as-is. Only the first tile reads the retained
+    // history. Every subsequent tile starts from preceding rows of the projection.
+    template<int Taps>
+    __global__ void prefill_causal_conv_silu(const float* input, const float* history, const float* weights, float* out,
+                                             int channels, int rows, std::int64_t pitch)
+    {
+        const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+        if (channel >= channels) return;
+
+        constexpr int past = Taps - 1;
+        const int first = blockIdx.y * conv_tile_rows;
+        const int end = min(first + conv_tile_rows, rows);
+        const auto channel_history = static_cast<std::int64_t>(channel) * past;
+        const auto channel_weights = static_cast<std::int64_t>(channel) * Taps;
+        float values[Taps], taps[Taps];
+#pragma unroll
+        for (int tap = 0; tap < Taps; ++tap)
+        {
+            const int row = first + tap - past;
+            values[tap] = row < 0 ? history[channel_history + tap] : input[row * pitch + channel];
+            taps[tap] = weights[channel_weights + tap];
+        }
+
+        for (int row = first; row < end; ++row)
+        {
+            float value = 0.0f;
+#pragma unroll
+            for (int tap = 0; tap < Taps; ++tap)
+                value = __fmaf_rn(values[tap], taps[tap], value);
+            // The upstream SSM convolution adds a zero bias before its SiLU.
+            out[static_cast<std::int64_t>(row) * channels + channel] = ggml_cuda_op_silu_single(__fadd_rn(value, 0.0f));
+
+            if (row + 1 == end) break;
+#pragma unroll
+            for (int tap = 0; tap < past; ++tap)
+                values[tap] = values[tap + 1];
+            values[past] = input[(row + 1) * pitch + channel];
+        }
+        if (end == rows)
+        {
+            float* next = out + static_cast<std::int64_t>(rows) * channels + channel_history;
+#pragma unroll
+            for (int tap = 0; tap < past; ++tap)
+                next[tap] = values[tap + 1];
+        }
+    }
+
     std::int64_t floats(std::size_t bytes) { return static_cast<std::int64_t>(bytes / sizeof(float)); }
 }
 
@@ -127,5 +179,36 @@ void tsg_gdn_prefill_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
     while (warps > 1 && batch.heads * batch.count * (width / (columns_per_warp * warps)) < nsm) warps /= 2;
     const dim3 grid(batch.heads, batch.count, width / (columns_per_warp * warps));
     gdn_prefill_scans<<<grid, dim3(32, warps), 0, context->stream(context->device, 0)>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tsg_prefill_causal_conv_silu_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
+{
+    auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
+    CUDA_CHECK(cudaSetDevice(context->device));
+    const ggml_tensor* input = dst->src[0];
+    const ggml_tensor* history = dst->src[1];
+    const ggml_tensor* weights = dst->src[2];
+    const int channels = static_cast<int>(input->ne[0]);
+    const int rows = static_cast<int>(input->ne[1]);
+    const dim3 grid((channels - 1) / conv_threads + 1, (rows - 1) / conv_tile_rows + 1);
+    const auto stream = context->stream(context->device, 0);
+    auto launch = [&](auto count)
+    {
+        prefill_causal_conv_silu<decltype(count)::value><<<grid, conv_threads, 0, stream>>>(
+            static_cast<const float*>(input->data), static_cast<const float*>(history->data),
+            static_cast<const float*>(weights->data), static_cast<float*>(dst->data), channels, rows, floats(input->nb[1]));
+    };
+    switch (weights->ne[0])
+    {
+        case  2: launch(std::integral_constant<int,  2>{}); break;
+        case  3: launch(std::integral_constant<int,  3>{}); break;
+        case  4: launch(std::integral_constant<int,  4>{}); break;
+        case  5: launch(std::integral_constant<int,  5>{}); break;
+        case  7: launch(std::integral_constant<int,  7>{}); break;
+        case  9: launch(std::integral_constant<int,  9>{}); break;
+        case 15: launch(std::integral_constant<int, 15>{}); break;
+        default: GGML_ABORT("unsupported causal convolution width");
+    }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -219,6 +219,7 @@ namespace
         FUSED_PLE_UVA_LOOKUP = 60,                  // GraphFusion.PleUvaLookup
         FUSED_PREFILL_ROW_JOIN = 61,                // GraphFusion.PrefillRowJoin
         FUSED_DELTA_NET_PREFILL_SCANS = 62,         // GraphFusion.DeltaNetPrefillScans
+        FUSED_PREFILL_CAUSAL_CONV_SILU = 63,         // GraphFusion.PrefillCausalConvSilu
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
@@ -2425,6 +2426,35 @@ namespace
         desc.cuda_compute = tsg_gdn_cuda_compute;
         desc.object = &g->gdn_batches.back();
         results = { out };
+        return true;
+    }
+
+    bool try_serve_prefill_causal_conv(TsgGraph* g, int kind, const int* s, int ns, int nip, int nfp,
+                                       std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_PREFILL_CAUSAL_CONV_SILU || ns != 3 || nip != 0 || nfp != 0 ||
+            g_backend_type != BACKEND_TYPE_CUDA || g->replayable ||
+            !g->host_moe.empty() || !g->tp_partials.empty() || inkling_backend() == nullptr) return false;
+        ggml_tensor* input = node_at(g, s[0]);
+        ggml_tensor* history = node_at(g, s[1]);
+        ggml_tensor* weight = node_at(g, s[2]);
+        if (input == nullptr || input->type != GGML_TYPE_F32 || input->ne[2] != 1 || input->ne[3] != 1 ||
+            input->nb[0] != sizeof(float) || input->nb[1] % sizeof(float) != 0 ||
+            !f32_contiguous(history) || !f32_contiguous(weight)) return false;
+        const auto channels = input->ne[0], rows = input->ne[1], taps = weight->ne[0];
+        if (rows <= 16 || rows > 65535 || channels <= 0 || channels > INT_MAX ||
+            input->nb[1] < channels * sizeof(float) ||
+            (taps != 2 && taps != 3 && taps != 4 && taps != 5 && taps != 7 && taps != 9 && taps != 15) ||
+            weight->ne[1] != channels || weight->ne[2] != 1 || weight->ne[3] != 1 ||
+            history->ne[0] != taps - 1 || history->ne[1] != channels ||
+            history->ne[2] != 1 || history->ne[3] != 1) return false;
+        auto* out = inkling_node(g, TSG_PREFILL_CAUSAL_CONV_SILU, GGML_TYPE_F32, channels, rows + taps - 1, 1, 1,
+            { input, history, weight });
+        g->inkling_descs.back().cuda_compute = tsg_prefill_causal_conv_silu_cuda_compute;
+        results = {
+            ggml_view_2d(g->ctx, out, channels, rows, channels * sizeof(float), 0),
+            ggml_view_2d(g->ctx, out, taps - 1, channels, (taps - 1) * sizeof(float), channels * rows * sizeof(float)),
+        };
         return true;
     }
 
@@ -4863,6 +4893,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_gdn_output_norm(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_ple_uva(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_ple_conv(g, kind, srcs, nsrc, ip, nip, in_graph)
+            || try_serve_prefill_causal_conv(g, kind, srcs, nsrc, nip, nfp, in_graph)
             || try_serve_gdn_prefill_scans(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_gdn_decode(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {

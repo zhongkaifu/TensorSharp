@@ -430,6 +430,9 @@ namespace TensorSharp.Models
             // made, and the scans form one region (GraphFusion.DeltaNetScans) an executor may run in one dispatch, each
             // sequence's values its op's.
             bool scans = step.Sequences > 1 && step.RecurrentSnapshots && !DeltaNetScanRegionsDisabledForTests;
+            bool separateConvWindow = GraphExecutor?.Capabilities.PrefillCausalConvSilu == true
+                && Mesh.IsSingleDevice && step.PromptChunks && step.Degree == 1
+                && !step.RecurrentSnapshots && !InPlaceRecurrentState && !AnyExpertLayerOffloaded();
             bool prefillScans = (CudaGdnPrefillForTests ?? (GraphExecutor?.Capabilities.BatchedDeltaNetPrefill == true))
                 && Mesh.IsSingleDevice && step.PromptChunks && step.Degree == 1
                 && step.Sequences is >= 2 and <= 16 && !step.RecurrentSnapshots && !InPlaceRecurrentState
@@ -482,16 +485,28 @@ namespace TensorSharp.Models
 
             // The delta rule's inputs, one region a backend may run as one kernel (GraphFusion.DeltaNetPrep):
             // the gates, the causal conv over [previous window | this chunk] and the L2-normed Q and K.
-            (int ConvIn, int Q, int K, int V, int G, int Beta) Prep(int count, int window, int qkv, int alphaRaw, int betaRaw)
+            (int ConvIn, int Q, int K, int V, int G, int Beta) Prep(int count, int window, int qkv, int alphaRaw, int betaRaw,
+                bool separateWindow = false)
             {
-                step.BeginFused(GraphFusion.DeltaNetPrep, stackalloc[] { window, qkv, convW, alphaRaw, betaRaw, dt, a },
-                    stackalloc long[] { dk, kHeads, dv, vHeads }, stackalloc[] { eps });
+                if (!separateWindow)
+                    step.BeginFused(GraphFusion.DeltaNetPrep, stackalloc[] { window, qkv, convW, alphaRaw, betaRaw, dt, a },
+                        stackalloc long[] { dk, kHeads, dv, vHeads }, stackalloc[] { eps });
                 int beta = step.Reshape(step.Op(GraphOp.Sigmoid, betaRaw), 1, vHeads, count, 1);
                 int g = step.Op(GraphOp.Mul, step.Op(GraphOp.Softplus, step.Op(GraphOp.Add, alphaRaw, dt)), a);
                 g = step.Reshape(g, 1, vHeads, count, 1);
-                // ggml_concat writes a contiguous result, so it reads the transposed view directly.
-                int convIn = step.Op(GraphOp.Concat, stackalloc[] { window, step.Transpose(qkv) }, stackalloc long[] { 0 });
-                int conv = step.Op(GraphOp.Silu, step.Op(GraphOp.SsmConv, convIn, convW));   // [channels, count]
+                int conv, convIn = -1;
+                if (separateWindow)
+                {
+                    var result = step.PrefillCausalConvSilu(qkv, window, convW, channels, count, convRows);
+                    conv = result.Output;
+                    step.Effect(step.Op(GraphOp.Cpy, result.NextHistory, window));
+                }
+                else
+                {
+                    // ggml_concat writes a contiguous result, so it reads the transposed view directly.
+                    convIn = step.Op(GraphOp.Concat, stackalloc[] { window, step.Transpose(qkv) }, stackalloc long[] { 0 });
+                    conv = step.Op(GraphOp.Silu, step.Op(GraphOp.SsmConv, convIn, convW));
+                }
                 // Q, K, V as [head, heads, tokens, 1] views of the conv output; where the backend reads
                 // strided rows they feed the norms and the recurrence directly, else contiguous copies.
                 long token = channels * f, all = channels * count * f;
@@ -506,7 +521,8 @@ namespace TensorSharp.Models
                 }
                 q4 = step.L2Norm(q4, dk, eps);
                 k4 = step.L2Norm(k4, dk, eps);
-                step.EndFused(stackalloc[] { convIn, q4, k4, v4, g, beta });
+                if (!separateWindow)
+                    step.EndFused(stackalloc[] { convIn, q4, k4, v4, g, beta });
                 return (convIn, q4, k4, v4, g, beta);
             }
 
@@ -603,10 +619,11 @@ namespace TensorSharp.Models
                     step.BeginFused(GraphFusion.DeltaNetPrompt, stackalloc[] { qkv, z, alphaRaw, betaRaw, convW, dt, a, ssmNorm, window, s4 },
                         stackalloc long[] { dk, kHeads, dv, vHeads, MixerSigmoidGate ? 1 : 0, _convKernel }, stackalloc[] { eps });
 
-                var (convIn, q4, k4, v4, g, beta) = together ? prepared[s].Prep : Prep(count, window, qkv, alphaRaw, betaRaw);
+                bool separateWindow = separateConvWindow && count > 16;
+                var (convIn, q4, k4, v4, g, beta) = together ? prepared[s].Prep : Prep(count, window, qkv, alphaRaw, betaRaw, separateWindow);
 
                 // convIn is a fresh contiguous [convRows + count, channels]: its last rows are the new window.
-                if (!keep)
+                if (!keep && !separateWindow)
                     step.Effect(step.Op(GraphOp.Cpy,
                         step.View2(convIn, convRows, channels, (convRows + count) * f, count * f), window));
 

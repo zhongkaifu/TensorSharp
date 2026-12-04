@@ -111,6 +111,9 @@ namespace TensorSharp.Graph
         public bool BatchedDeltaNetPrefill { get; init; }
         /// <summary>Prefill scans can return all score rows for a single contiguous gated normalization.</summary>
         public bool FlatDeltaNetPrefill { get; init; }
+        /// <summary>One-shot prompt graphs can run <see cref="GraphFusion.PrefillCausalConvSilu"/>
+        /// directly on the activation rows and the preceding history.</summary>
+        public bool PrefillCausalConvSilu { get; init; }
         /// <summary>One-shot QSA prefill can pass its selected cell list directly to the attention kernel.</summary>
         public bool SparsePrefillSelectedCells { get; init; }
         /// <summary>The prefill indexer can read a strided view of complete F16 key pools in cache order.</summary>

@@ -128,6 +128,7 @@ namespace TensorSharp.GGML
                 BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda,
                 BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL"),
                 FlatDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL_NORM"),
+                PrefillCausalConvSilu = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_CAUSAL_CONV"),
                 SparsePrefillSelectedCells = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("SPARSE_PREFILL"),
                 StridedPrefillIndexKeys = backend == GgmlBackendType.Cuda
                     && Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRIDED_PREFILL_INDEX_KEYS") == "1",

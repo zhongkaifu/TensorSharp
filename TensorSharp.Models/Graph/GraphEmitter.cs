@@ -238,6 +238,19 @@ namespace TensorSharp.Models.Graph
             return handle.AddrOfPinnedObject();
         }
 
+        /// <summary>Emit depthwise causal convolution and SiLU, returning the activated rows and the next
+        /// history. The caller decides whether to commit that history.</summary>
+        public (int Output, int NextHistory) PrefillCausalConvSilu(int rows, int history, int weights,
+            long channels, long count, long historyRows)
+        {
+            BeginFused(GraphFusion.PrefillCausalConvSilu, stackalloc[] { rows, history, weights });
+            int input = Op(GraphOp.Concat, stackalloc[] { history, Transpose(rows) }, stackalloc long[] { 0 });
+            int output = Op(GraphOp.Silu, Op(GraphOp.SsmConv, input, weights));
+            int nextHistory = View2(input, historyRows, channels, (historyRows + count) * sizeof(float), count * sizeof(float));
+            EndFused(stackalloc[] { output, nextHistory });
+            return (output, nextHistory);
+        }
+
         // ---- layout
 
         public int Reshape(int x, params long[] ne) => Op(GraphOp.Reshape, stackalloc[] { x }, ne);

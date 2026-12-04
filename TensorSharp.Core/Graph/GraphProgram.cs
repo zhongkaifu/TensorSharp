@@ -505,6 +505,10 @@ namespace TensorSharp.Graph
         /// beta and live state for each sequence. Outputs are each sequence's score rows and the live states advance in place.
         /// A trailing 1 after the sequence lengths asks for one flat result in sequence order.</summary>
         DeltaNetPrefillScans = 62,
+        /// <summary>Depthwise causal F32 convolution and SiLU over a prompt chunk. Inputs are activations
+        /// [channels, rows], preceding history [taps - 1, channels] and weights [taps, channels].
+        /// Outputs are [channels, rows] and the next history [taps - 1, channels]. No state is mutated.</summary>
+        PrefillCausalConvSilu = 63,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);
