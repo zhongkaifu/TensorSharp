@@ -377,8 +377,13 @@ namespace TensorSharp.Models
         /// <summary>Entries of a slot's K array: the layers' caches, then the extra caches.</summary>
         private int CacheEntries => TotalLayers + _extraCaches.Length;
 
-        /// <summary>The stage an entry of a slot's caches lives on.</summary>
-        private int CacheStage(int entry) => StageOfLayer(entry < TotalLayers ? entry : _extraCaches[entry - TotalLayers].Layer);
+        /// <summary>The stage an entry of a slot's caches lives on; -1 for a layer another node of a multi-node pipeline holds
+        /// (this process keeps no tensor of it, and the loops over a stage's entries skip it).</summary>
+        private int CacheStage(int entry)
+        {
+            int layer = entry < TotalLayers ? entry : _extraCaches[entry - TotalLayers].Layer;
+            return layer < Config.NumLayers && !OwnsLayer(layer) ? -1 : StageOfLayer(layer);
+        }
 
         /// <summary>The rows extra cache entry <paramref name="entry"/> holds at <paramref name="capacity"/> cells (its rows'
         /// alignment kept).</summary>

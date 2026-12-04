@@ -139,6 +139,83 @@ public sealed class MultiNodeProcessTests(ITestOutputHelper output) : IDisposabl
         output.WriteLine($"{caseName} on ggml_cpu, 2 processes x 2 loopback ranks: {local.Outputs.Count} outputs bit-equal to 4 loopback ranks in one process");
     }
 
+    /// <summary>
+    /// Serving over two ggml-cpu processes (the engine on the driver, the slot API mirrored to the worker process): three
+    /// conversations at once, then their follow-up turns from the prefix cache, token for token one device's engine, with the
+    /// same reuse.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void ServingOverProcessesMatchesOneDeviceOnGgmlCpu()
+    {
+        MultiNodeHarness.Spec nodes = LayerSplit("v41/decode", BackendType.GgmlCpu, yoco: false);
+        MultiNodeGraphPipelineTests.Served one, placed;
+        using (MultiNodeHarness.Settings(nodes))
+        {
+            try
+            {
+                using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(nodes.Model, nodes.Backend);
+                one = MultiNodeGraphPipelineTests.ServeConversations(model);
+            }
+            finally { Reset(); }
+        }
+        string log;
+        try { placed = MultiNodeHarness.RunWithWorkerProcesses(nodes, _dir, MultiNodeGraphPipelineTests.ServeConversations, out log); }
+        finally { Reset(); }
+        output.WriteLine(log);
+        MultiNodeGraphPipelineTests.AssertSameService(output, "v41 serving over 2 ggml-cpu processes", one, placed, reuses: true);
+    }
+
+    /// <summary>The worker processes of the factories below (a driver's dispose ends them; a failed run kills them).</summary>
+    private readonly List<System.Diagnostics.Process> _workers = new();
+    private readonly System.Text.StringBuilder _workerLog = new();
+
+    /// <summary>
+    /// DSpark over two ggml-cpu processes (the drafter on the driver, which runs the last stage): the CLI's speculative greedy
+    /// (the block drafter) and the served batched verify (alone and three requests at once) equal plain greedy, by ggml-cpu's
+    /// V4.1 near-tie allowance as on one process (DeepSeekRuntimeDsparkTests.LosslessTie).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public async Task DsparkOverProcessesIsPlainGreedyOnGgmlCpu()
+    {
+        const string fixture = "v41-dflash";
+        Directory.CreateDirectory(_dir);
+        string path = DeepSeekGoldens.WriteFixture(fixture, Path.Combine(_dir, fixture));
+        string draft = DeepSeekGoldens.WriteDrafter(Path.Combine(_dir, DeepSeekGoldens.DflashDrafter), DeepSeekGoldens.DflashDrafter);
+        var nodes = new MultiNodeHarness.Spec(path, BackendType.GgmlCpu, "ls", new[] { 1, 1 }, new[] { 1, 1 }, MultiNodeHarness.LoopbackPeers(2),
+            DeepSeekGoldens.CaseKvDtype, Yoco: false, Draft: draft);
+        ModelBase Start() => MultiNodeHarness.StartProcessNodes(nodes with { Peers = MultiNodeHarness.LoopbackPeers(2) }, _dir, _workers, _workerLog);
+        const double tie = 5e-2;
+        string label = $"{fixture}+{DeepSeekGoldens.DflashDrafter} over 2 ggml-cpu processes";
+        try
+        {
+            using (MultiNodeHarness.Settings(nodes))
+            {
+                SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(Start, label, maxNew: 24, tieTolerance: tie,
+                    reference: () => DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.GgmlCpu),
+                    prompt: MultiNodeGraphPipelineTests.DsparkPrompts[0]);
+                MultiNodeHarness.EndWorkerProcesses(_workers);
+                var options = new TensorSharp.Runtime.Speculative.SpeculationOptions
+                {
+                    Enabled = true, SpeculatorName = TensorSharp.Runtime.Speculative.SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0,
+                };
+                await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(Start, options, label, prompts: MultiNodeGraphPipelineTests.DsparkPrompts,
+                    nearTie: tie);
+                MultiNodeHarness.EndWorkerProcesses(_workers);
+            }
+        }
+        catch
+        {
+            lock (_workerLog) output.WriteLine(_workerLog.ToString());
+            throw;
+        }
+        finally
+        {
+            Reset();
+            MultiNodeHarness.KillWorkerProcesses(_workers);
+        }
+        output.WriteLine($"{label}: speculative greedy (the CLI's and the served batched verify) equals plain greedy");
+    }
+
     /// <summary>The same on the managed backend, each node its own process.</summary>
     [Theory]
     [InlineData("v41/decode", true)]

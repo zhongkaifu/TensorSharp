@@ -310,14 +310,14 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
     // ---------------------------------------------------------------- serving over the nodes
 
     /// <summary>What a serving script observed: each request's tokens and the prompt tokens its prefix cache reused.</summary>
-    private sealed record Served(List<int[]> Streams, List<int> Reused, long MultiSequenceSteps);
+    internal sealed record Served(List<int[]> Streams, List<int> Reused, long MultiSequenceSteps);
 
     /// <summary>
     /// The engine on the driver: three conversations at once (prompt chunks beside decode rows in batched steps over their
     /// slots), then each conversation's follow-up turn at once (its history from the prefix cache: the slots the first turns
     /// left, retained under the conversation's scope).
     /// </summary>
-    private static Served ServeConversations(ModelBase model)
+    internal static Served ServeConversations(ModelBase model)
     {
         var cfg = new TensorSharp.Runtime.Scheduling.SchedulerConfig
         {
@@ -358,7 +358,7 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         return new Served(streams, reused, ((StandardDecoderModel)model).MultiSequenceForwardCount);
     }
 
-    private void AssertSameService(string label, Served one, Served nodes, bool reuses)
+    internal static void AssertSameService(ITestOutputHelper output, string label, Served one, Served nodes, bool reuses)
     {
         output.WriteLine($"{label}: one device reused [{string.Join(", ", one.Reused)}], {one.MultiSequenceSteps} batched steps; nodes reused " +
             $"[{string.Join(", ", nodes.Reused)}], {nodes.MultiSequenceSteps} batched steps");
@@ -407,7 +407,7 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
                 })
             : RunNodes(path, 2, (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(1), node, endpoints, 1, 0),
                 (p, group) => DeepSeek41Architecture.CreateRuntimeModel(p, BackendType.Cpu, 1, group), () => Settings(yoco, null), ServeConversations);
-        AssertSameService($"v41 serving over 2 nodes ({mode}{(yoco ? ", YOCO" : "")})", one, nodes, reuses: !yoco);
+        AssertSameService(output, $"v41 serving over 2 nodes ({mode}{(yoco ? ", YOCO" : "")})", one, nodes, reuses: !yoco);
     }
 
     // ---------------------------------------------------------------- DSpark on the head's node
@@ -496,7 +496,7 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
     }
 
     /// <summary>Three prompts of the DSpark engine checks (DeepSeekRuntimeDsparkTests).</summary>
-    private static readonly int[][] DsparkPrompts = new uint[] { 1, 2, 5 }
+    internal static readonly int[][] DsparkPrompts = new uint[] { 1, 2, 5 }
         .Select(seed => DeepSeekGoldens.Tokens(20 + (int)seed % 9, 0x1000u + seed * 7919u)).ToArray();
 
     /// <summary>

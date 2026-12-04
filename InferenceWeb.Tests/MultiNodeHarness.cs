@@ -33,9 +33,11 @@ internal static class MultiNodeHarness
     public const string WorkerVerb = "multinode-worker";
 
     /// <summary>One placement over the nodes. <see cref="Mode"/>: "ls" (a multi-node layer split, <see cref="Stages"/> x
-    /// <see cref="Tp"/> per node) or "tp" (multi-node tensor parallelism, <see cref="Tp"/> ranks per node).</summary>
+    /// <see cref="Tp"/> per node) or "tp" (multi-node tensor parallelism, <see cref="Tp"/> ranks per node).
+    /// <see cref="Draft"/>: a drafter (<c>--draft-model</c>) the driver attaches; the workers are given none (the nodes agree
+    /// on its targets before the layer plan).</summary>
     internal sealed record Spec(string Model, BackendType Backend, string Mode, int[] Stages, int[] Tp, string[] Peers,
-        KvCacheDtype KvDtype, bool Yoco, bool ExactRows = false, bool? EngramOnHost = null);
+        KvCacheDtype KvDtype, bool Yoco, bool ExactRows = false, bool? EngramOnHost = null, string Draft = null);
 
     /// <summary>The flow's settings of a node (and of the one-device reference): KV dtype, YOCO, Engram placement, exact rows.</summary>
     public static IDisposable Settings(Spec spec)
@@ -60,7 +62,8 @@ internal static class MultiNodeHarness
         };
         try
         {
-            return DeepSeek41Architecture.CreateRuntimeModel(spec.Model, spec.Backend, spec.Mode == "tp" ? spec.Tp[node] : 1, group);
+            return DeepSeek41Architecture.CreateRuntimeModel(spec.Model, spec.Backend, spec.Mode == "tp" ? spec.Tp[node] : 1, group,
+                draftModelPath: node == 0 ? spec.Draft : null);
         }
         catch
         {
@@ -114,55 +117,21 @@ internal static class MultiNodeHarness
     public static T RunWithWorkerProcesses<T>(Spec spec, string dir, Func<ModelBase, T> script, out string workerLog,
         TimeSpan? deadline = null)
     {
-        int nodes = spec.Peers.Length;
-        Directory.CreateDirectory(dir);
-        string specPath = Path.Combine(dir, "multinode-spec.json");
-        File.WriteAllText(specPath, JsonSerializer.Serialize(spec));
         var log = new StringBuilder();
         var workers = new List<Process>();
         ModelBase driver = null;
         try
         {
-            for (int node = 1; node < nodes; node++)
-            {
-                var start = new ProcessStartInfo
-                {
-                    FileName = DotnetHost(), RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
-                    CreateNoWindow = true, WorkingDirectory = dir,
-                };
-                foreach (string arg in new[] { typeof(MultiNodeHarness).Assembly.Location, WorkerVerb, specPath,
-                             node.ToString(System.Globalization.CultureInfo.InvariantCulture) })
-                    start.ArgumentList.Add(arg);
-                // The worker reads no placement from the environment: the spec is the whole configuration.
-                foreach (string name in new[] { "TENSORSHARP_TP_DEGREE", "TENSORSHARP_LAYER_SPLIT_DEGREE", "TENSORSHARP_TP_NODE_ID",
-                             "TENSORSHARP_TP_PEERS", LayerSplitPlan.DriverStageVariable, "KV_CACHE_DTYPE", "TS_DSV41_YOCO_KEEP" })
-                    start.Environment.Remove(name);
-                var process = new Process { StartInfo = start };
-                int id = node;
-                process.OutputDataReceived += (_, e) => { if (e.Data != null) lock (log) log.AppendLine($"[node {id}] {e.Data}"); };
-                process.ErrorDataReceived += (_, e) => { if (e.Data != null) lock (log) log.AppendLine($"[node {id} err] {e.Data}"); };
-                process.Start();
-                process.BeginOutputReadLine();
-                process.BeginErrorReadLine();
-                workers.Add(process);
-            }
             TimeSpan limit = deadline ?? TimeSpan.FromMinutes(10);
             T result = Task.Run(() =>
             {
                 using IDisposable flow = Settings(spec);
-                driver = CreateNode(spec, 0);
-                driver.BeginDistributedDriver();
+                driver = StartProcessNodes(spec, dir, workers, log);
                 return script(driver);
             }).WaitAsync(limit).GetAwaiter().GetResult();
             driver.Dispose();   // the shutdown control releases the workers
             driver = null;
-            foreach (Process p in workers)
-            {
-                if (!p.WaitForExit((int)TimeSpan.FromSeconds(60).TotalMilliseconds))
-                    throw new TimeoutException("A worker node did not exit after the driver's shutdown.");
-                p.WaitForExit();
-                if (p.ExitCode != 0) throw new InvalidOperationException($"A worker node exited with {p.ExitCode}.");
-            }
+            EndWorkerProcesses(workers);
             lock (log) workerLog = log.ToString();
             return result;
         }
@@ -175,11 +144,82 @@ internal static class MultiNodeHarness
         finally
         {
             driver?.Dispose();
-            foreach (Process p in workers)
+            KillWorkerProcesses(workers);
+        }
+    }
+
+    /// <summary>
+    /// The spec's nodes 1.. as worker processes (added to <paramref name="workers"/>, their output to <paramref name="log"/>), then
+    /// the driver (node 0) in this process under the caller's flow settings, its control started: disposing the driver shuts the
+    /// workers down (<see cref="EndWorkerProcesses"/> waits for them).
+    /// </summary>
+    public static ModelBase StartProcessNodes(Spec spec, string dir, List<Process> workers, StringBuilder log)
+    {
+        int nodes = spec.Peers.Length;
+        Directory.CreateDirectory(dir);
+        string specPath = Path.Combine(dir, $"multinode-spec-{Guid.NewGuid():N}.json");
+        File.WriteAllText(specPath, JsonSerializer.Serialize(spec));
+        for (int node = 1; node < nodes; node++)
+        {
+            var start = new ProcessStartInfo
             {
-                try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-                p.Dispose();
-            }
+                FileName = DotnetHost(), RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+                CreateNoWindow = true, WorkingDirectory = dir,
+            };
+            foreach (string arg in new[] { typeof(MultiNodeHarness).Assembly.Location, WorkerVerb, specPath,
+                         node.ToString(System.Globalization.CultureInfo.InvariantCulture) })
+                start.ArgumentList.Add(arg);
+            // The worker reads no placement from the environment: the spec is the whole configuration.
+            foreach (string name in new[] { "TENSORSHARP_TP_DEGREE", "TENSORSHARP_LAYER_SPLIT_DEGREE", "TENSORSHARP_TP_NODE_ID",
+                         "TENSORSHARP_TP_PEERS", LayerSplitPlan.DriverStageVariable, "KV_CACHE_DTYPE", "TS_DSV41_YOCO_KEEP" })
+                start.Environment.Remove(name);
+            var process = new Process { StartInfo = start };
+            int id = node;
+            process.OutputDataReceived += (_, e) => { if (e.Data != null) lock (log) log.AppendLine($"[node {id}] {e.Data}"); };
+            process.ErrorDataReceived += (_, e) => { if (e.Data != null) lock (log) log.AppendLine($"[node {id} err] {e.Data}"); };
+            process.Start();
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            lock (workers) workers.Add(process);
+        }
+        ModelBase driver = CreateNode(spec, 0);
+        try
+        {
+            driver.BeginDistributedDriver();
+            return driver;
+        }
+        catch
+        {
+            driver.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The workers end after their driver's shutdown control (each within a minute, exit code 0); they are removed.</summary>
+    public static void EndWorkerProcesses(List<Process> workers)
+    {
+        Process[] ended;
+        lock (workers) ended = workers.ToArray();
+        foreach (Process p in ended)
+        {
+            if (!p.WaitForExit((int)TimeSpan.FromSeconds(60).TotalMilliseconds))
+                throw new TimeoutException("A worker node did not exit after the driver's shutdown.");
+            p.WaitForExit();
+            if (p.ExitCode != 0) throw new InvalidOperationException($"A worker node exited with {p.ExitCode}.");
+            lock (workers) workers.Remove(p);
+            p.Dispose();
+        }
+    }
+
+    /// <summary>Any worker still running is killed (a failed run).</summary>
+    public static void KillWorkerProcesses(List<Process> workers)
+    {
+        Process[] left;
+        lock (workers) { left = workers.ToArray(); workers.Clear(); }
+        foreach (Process p in left)
+        {
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            p.Dispose();
         }
     }
 
