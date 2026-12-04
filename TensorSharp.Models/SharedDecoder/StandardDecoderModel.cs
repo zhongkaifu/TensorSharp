@@ -458,17 +458,15 @@ namespace TensorSharp.Models
         }
 
         /// <summary>A reset of one active cache tensor: zero (where the backend zeroes reset caches) the cells
-        /// <see cref="_cacheTouched"/> positions reach, a ring's whole once they pass its cells.</summary>
-        private void ResetCacheRows(Tensor t)
+        /// <see cref="_cacheTouched"/> positions reach, a ring's whole once they pass its cells. Whether its device copy
+        /// stayed (<see cref="ModelBase.ResetCacheTensor"/>).</summary>
+        private bool ResetCacheRows(Tensor t)
         {
-            if (t == null) return;
+            if (t == null) return true;
             long cells = t.Sizes[1];
             // A block-quantized cache fills whole (its row ranges are not a fill the backends take).
             if (!ShouldZeroFillCacheTensors || _cacheTouched >= cells || t.ElementType is not (DType.Float32 or DType.Float16))
-            {
-                ResetCacheTensor(t, keepDeviceCopy: true);
-                return;
-            }
+                return ResetCacheTensor(t, keepDeviceCopy: true);
             if (_cacheTouched > 0)
                 for (long h = 0; h < t.Sizes[0]; h++)
                 {
@@ -476,7 +474,7 @@ namespace TensorSharp.Models
                     using Tensor rows = head.Narrow(1, 0, _cacheTouched);
                     Ops.Fill(rows, 0f);
                 }
-            ResetCacheTensor(t, keepDeviceCopy: true, zeroFill: false);
+            return ResetCacheTensor(t, keepDeviceCopy: true, zeroFill: false);
         }
 
         /// <summary>The extra key cache of <paramref name="layer"/> in <paramref name="k"/> (a slot's K array), or null.</summary>
@@ -1046,13 +1044,18 @@ namespace TensorSharp.Models
             _forwardSw.Reset();
             // Rows past the length are masked out of every read: the device copies stay (no re-upload on the next step).
             // Where the backend zeroes a reset cache, only the rows written since its last zero are (the rest still are).
-            foreach (Tensor t in AllCacheTensors(_cacheK)) ResetCacheRows(t);
-            foreach (Tensor t in AllCacheTensors(_cacheV)) ResetCacheRows(t);
+            bool kept = true;
+            foreach (Tensor t in AllCacheTensors(_cacheK)) kept &= ResetCacheRows(t);
+            foreach (Tensor t in AllCacheTensors(_cacheV)) kept &= ResetCacheRows(t);
             _cacheTouched = 0;
-            ResetRecurrentPrimary();
+            kept &= ResetStatesInPlace(_recurrentPrimary);
             // Rows past the length are dead and the states were rewritten on the host.
             _cacheDeviceDirty = false;
-            ClearGraphCache();
+            // The caches and states kept their device copies, the bindings the cached graphs read: the graphs replay for the
+            // next sequence, as a pooled slot's do (NewSlot); the steps kept to advance on them went above (DropReplaysOf).
+            // Cleared, the CLI's every request rebuilt its prompt and first decode programs (DeepSeek V4.1 --tp 4: four rank
+            // graphs, ~0.5 s of a 512-token prompt and ~150 ms each of the first three decode steps).
+            if (!kept) ClearGraphCache();
         }
 
         protected override void TruncateKVCacheCore(int tokenCount)

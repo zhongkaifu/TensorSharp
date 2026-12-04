@@ -1116,10 +1116,11 @@ namespace TensorSharp.Models
         /// 8K: 35 buffers and ~100 MB, 13 ms of the next 512-token prompt on an A40).</param>
         /// <param name="zeroFill">False where the caller zeroed the rows it wrote itself (the shared decoder runtime's
         /// caches, which keep their written rows' extent).</param>
-        protected void ResetCacheTensor(Tensor tensor, bool keepDeviceCopy = false, bool zeroFill = true)
+        /// <returns>Whether the tensor's device copy stayed: what a cached graph bound to it reads is still there.</returns>
+        protected bool ResetCacheTensor(Tensor tensor, bool keepDeviceCopy = false, bool zeroFill = true)
         {
             if (tensor == null)
-                return;
+                return true;
 
             if (zeroFill && ShouldZeroFillCacheTensors)
                 Ops.Fill(tensor, 0f);
@@ -1130,9 +1131,11 @@ namespace TensorSharp.Models
             // makes those rows semantically empty until overwritten. Besides
             // avoiding a full KV re-upload, stable Metal bindings let a warmed
             // persistent decode graph survive from startup into the first request.
-            if (_backend != BackendType.GgmlVulkan && _backend != BackendType.GgmlMetal
-                && !(keepDeviceCopy && _backend == BackendType.GgmlCuda))
+            bool kept = _backend == BackendType.GgmlVulkan || _backend == BackendType.GgmlMetal
+                        || (keepDeviceCopy && _backend == BackendType.GgmlCuda);
+            if (!kept)
                 InvalidateTensorDeviceCache(tensor);
+            return kept;
         }
 
         internal static int ResolveConfiguredContextLength(

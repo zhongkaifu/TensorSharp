@@ -1455,6 +1455,12 @@ namespace TensorSharp.Models
         /// <summary>Steps that replayed a cached graph (tests check decode replays).</summary>
         internal int GraphReplays { get; private set; }
 
+        /// <summary>Tests: the cached whole-forward graphs (one device's, and the ranks' plan sets).</summary>
+        internal int CachedGraphCountForTests => _graphCache.Count + _rankGraphCache.Count;
+
+        /// <summary>Tests: drop every cached graph, so the next steps build afresh.</summary>
+        internal void ClearGraphCacheForTests() => ClearGraphCache();
+
         /// <summary>
         /// Run one step as a whole-forward graph. <paramref name="hidden"/> is the embedded rows
         /// [rows, hidden] (media already injected); sequence s owns rows [first[s], first[s] +
