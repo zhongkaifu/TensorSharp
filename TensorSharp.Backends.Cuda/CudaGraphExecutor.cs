@@ -4229,6 +4229,10 @@ namespace TensorSharp.Cuda
         public void Dispose()
         {
             var cuda = (CudaAllocator)Allocator;
+            _ones?.Dispose();
+            _ones = null;
+            foreach (Tensor t in _retiredOnes) t.Dispose();
+            _retiredOnes.Clear();
             if (_onLaunching != null) cuda.RecordedStepLaunching -= _onLaunching;
             _onLaunching = null;
             if (_onTradeBoundary != null) cuda.RecordedStepLaunched -= _onTradeBoundary;
