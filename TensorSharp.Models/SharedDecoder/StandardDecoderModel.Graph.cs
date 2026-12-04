@@ -479,11 +479,6 @@ namespace TensorSharp.Models
             /// asks it which of its masks are read (<see cref="GraphStep.SlidingFloorInWindow"/>).</summary>
             public HashSet<int> ReadNodes { get; init; }
 
-            /// <summary>The sliding-window masks (their nodes) the built program reads; null where its step registered none. A
-            /// step that finds this graph by its signature (a hash-only trace: no program of its own, the same node numbers)
-            /// asks it which of its masks are read (<see cref="GraphStep.SlidingFloorInWindow"/>).</summary>
-            public HashSet<int> ReadNodes { get; init; }
-
             public void Dispose() => Plan.Dispose();
         }
 
