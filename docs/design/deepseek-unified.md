@@ -844,7 +844,7 @@ legacy-encoder modes go with the legacy (S11).
 | Host experts with DeepSeek's clamped SwiGLU | `MoeHostExperts` activation 4 (fp[1] = the limit): `ggml_ops_graph_builder.cpp`, `ggml_ops_moe.cpp`, `ggml_ops_host_moe_decode.cpp` (`TSGgml_HostExpertRowsClamped`), `TensorGraphExecutor.HostExperts`, `IGraphExpertHost.ComputeClamped` | brief item 4 (the legacy's V4.1 DSpark placement is `--n-cpu-moe 2`): GGML's host segment computes it as activation 0 at `HostMoeSegment::swiglu_limit` (the decode kernel honoured it already; the general host evaluation and its prompt graph now clamp; Metal's grouped expert GEMM and the accelerator tiers decline a clamped layer); the tensor executors clamp their device routes and the expert host computes the rest; the CUDA executor's doorbell / staged paths have no clamps (generic path, one warning) |
 | Owned nodes beside host pauses on ggml_cuda | `TSGgml_GraphRun` | a graph holding TensorSharp's own nodes (V4.1's `QuantRound` / `PoolMax1d`, the exact F32 attention and products) runs its host-MoE segments on the fused-op backend (same stream); Metal and Vulkan still refuse such a graph, named |
 | Timing-free greedy schedule | `ISpeculativeTarget.SpecGreedyScheduleIsTimingFree`, `SpeculationGovernorFactory` | the coordinator's determinism gate: a qualified greedy request's own family-block drafter runs without the cost governor (whose wall-clock verdicts chose which steps verify, so the legacy's sends of one prompt emitted different texts); sampled requests, other heads and an explicit `TS_SPEC_ADAPTIVE` keep the governor |
-| Graph cache with a drafter | `StandardDecoderModel.Graph.cs` (`TrimGraphCache`), `GraphPlanCensus.ComputeBytes` (`TSGgml_GraphCensus` out[6]) | with a block drafter each whole-layer stage keeps up to 64 compiled graphs, those past 8 only while its device keeps the memory budget's headroom free (a replayable GGML graph keeps its own compute buffer there); without a drafter 32 in all, as before. One budget of 32 for every stage held fewer graphs than a DSpark request steps through at --layer-split 4 (windows of 1-6 rows on every stage), so most DSpark steps traced and compiled their graphs again (S6-13) |
+| Graph cache with a drafter | `StandardDecoderModel.Graph.cs` (`TrimGraphCache`, `ReleaseDrafterGraphs`), `GraphPlanCensus.ComputeBytes` (`TSGgml_GraphCensus` out[6]) | with a block drafter each whole-layer stage keeps up to 64 compiled graphs, those past 8 only while its device keeps the memory budget's headroom free (a replayable GGML graph keeps its own compute buffer there; the free bytes less the headroom, signed: a device already inside the headroom keeps 8), and a slot short of room releases them to 8 a stage; without a drafter 32 in all, as before. One budget of 32 for every stage held fewer graphs than a DSpark request steps through at --layer-split 4 (windows of 1-6 rows on every stage), so most DSpark steps traced and compiled their graphs again (S6-13) |
 
 **Family** (`DeepSeek4RuntimeModel.Dspark.cs`, V4.1 only since V4 left the project): features `hc_mean` of the streams at the
 target layers' attention inputs after Engram; ring keys `attn_kv` -> its norm -> the raw rotary at the rows' positions -> the
@@ -893,9 +893,9 @@ spread, S0's tf B5), 2 above (prose 0.98, long_summary 1.31) - information under
 **Text-matched DSpark gate (coordinator, 12-04; S6-10).** `eng/DsparkTeacherForced` forces each engine's speculation over the
 legacy's own DSpark outputs (the five prompts, rep 1 of the legacy's greedy DSpark run): the drafter proposes under the server's
 gate (0.35, 5 drafts), the verify runs as each engine's server runs it (the runtime on its unified per-request slots, the legacy
-on the linear trunk), every row draws the text's next token. VM1, ggml_cuda --layer-split 4 --n-cpu-moe 2, MAX_CONTEXT 65,536;
-the runtime at wip/dsv4-dspark 5a1ad18a (S5's wip/dsv4-perf not merged: its 256-row compressed views are on that branch, whose
-real-weight output S5 is bisecting), second pass:
+on the linear trunk), every row draws the text's next token. VM1, ggml_cuda --layer-split 4 --n-cpu-moe 2, MAX_CONTEXT 65,536,
+second pass. The runtime drafted the same blocks, accepted the same drafts and drew the same rows at every step in every
+runtime arm below (VM2 too, any graph cache, 16- or 256-row compressed views), so acceptance is one table:
 
 | prompt | acceptance runtime / legacy | verify / plain steps | same drafts at common anchors | target argmax != text (runtime / legacy) |
 |---|---|---|---|---|
@@ -908,24 +908,43 @@ real-weight output S5 is bisecting), second pass:
 Acceptance over identical text agrees within 0.02 a prompt (-0.018 to +0.018) and the drafters' blocks are the same at 72-95% of
 the anchors both reach; where they part it is a draft deep in the block (code at 53: the fifth draft) or one token of a short
 one. A draft's own logit margin is not exposed, so those partings are not classified individually; the trunks' features differ
-by the engines' rounding (S3: within the lanes' rules). The runtime drafted the same blocks at every step on VM2 and with the
-earlier 32-graph cache (the cache changes timing only). Per step (median ms over the five prompts' steps past the first 8
-positions; steps counted in parentheses):
+by the engines' rounding (S3: within the lanes' rules).
 
-| step | runtime, all steps | runtime, steps that replayed their graphs | legacy | legacy / runtime (replayed) |
-|---|---|---|---|---|
-| the plain step inside DSpark (1 row) | 41.3 (58) | 37.6 (29) | 34.6 (61) | x0.92 |
-| verify of 1 / 2 / 3 / 4 / 5 drafts | 50.9 / 74.3 / 93.2 / 110.3 / 98.7 (158 / 81 / 39 / 21 / 54) | 50.3 / 62.1 / 71.1 / 86.5 / 89.0 (120 / 26 / 12 / 2 / 27) | 45.5 / 56.0 / 65.9 / 75.8 / 82.9 (161 / 82 / 34 / 25 / 52) | x0.90 / 0.90 / 0.93 / 0.88 / 0.93 |
-| draft | 6.1 (411) | 6.1 | 5.4 (415) | x0.89 |
-| plain decode (no drafter, reference) | 37.0-38.6 | | 34.3-34.9 | x0.92 |
+Graph builds (the runtime; the harness looks at the decoder's graph cache between steps: a first build is a signature not
+seen in the cache before, a build again one seen before, a clear `ClearGraphCache`'s epoch):
 
-The per-step gate (>= x0.98 each) fails. Two causes: (1) graph builds - at the runtime's 16-row compressed views every window
-width gets a new graph every 16 positions on every stage, so 74-176 steps a request still build (+10-40 ms each); S5's 256-row
-views on ggml_cuda remove most (to re-measure once S5's branch passes its real-weight check); (2) the replayed steps themselves
-run 7-12% behind the legacy's on the same VM (S5's kernel gaps: the trunk's verify rows and decode row, the draft). The legacy's
-plain decode through the harness is 34.5 ms against 46 ms through its server (the legacy server's per-token cost outside the
-model), which is why the runtime's server decoded faster. Peak VRAM with the drafter (sampled each second, the five prompts
-one at a time): 41,950 / 44,795 / 42,127 / 40,029 MiB of 46,068 on the four A40s.
+| | 16-row views, 64 graphs a stage (f3fbb8d4: the byte bound never trimmed) | 16-row views, byte bound (849b5a3f) | 256-row views, byte bound (scratch: 849b5a3f with S5's ggml_cuda value) |
+|---|---|---|---|
+| builds, first request (all first builds) | 176 | 176 | 39 |
+| first builds over the five requests | 361 | 386 (the stage held at 8 drops some between looks) | 67 |
+| builds a request, second pass (all built before) | 107 / 113 / 82 / 137 / 74 | 107 / 132 / 82 / 137 / 92 | 1 / 8 / 13 / 6 / 3 |
+| cache clears inside / between the 20 requests (10 DSpark, 10 plain) | 0 / 0 | 0 / 0 | 0 / 0 |
+| graphs kept after a request | 256 (64 on each stage) | 200 (64, 8, 64, 64) | 57 (every signature on three stages; 8 on the second) |
+| peak VRAM MiB, GPU 0 / 1 / 2 / 3 of 46,068 | 41,918 / 44,797 / 42,123 / 40,033 | 41,918 / 43,937 / 42,125 / 40,033 | 41,504 / 43,915 / 41,471 / 39,501 |
+
+No build came from a cleared cache: these requests run on unified slots as the server's do and never reset the KV cache (the
+CLI's per-request `ResetKVCacheCore` clear, S8's, is not on this path), and no staging shortfall cleared it (S9's). With the
+16-row views a request's windows of 1-6 rows step through new signatures as their compressed views grow, more than 64 a stage
+over five requests, so every graph of the second pass was built again. With the 256-row views the five requests need at most 67
+in all, and what is built again is the second stage's: its device is inside the memory budget's headroom from the load on (43.5
+of 46.1 GB used), so the byte bound keeps 8 graphs there.
+
+Per step (median ms over the five prompts' steps past the first 8 positions; steps counted in parentheses):
+
+| step | head, 16-row views, all steps | 256-row views, all steps | 256-row views, steps that replayed | legacy | legacy / runtime (256, all) |
+|---|---|---|---|---|---|
+| the plain step inside DSpark (1 row) | 49.9 (58) | 39.1 (58) | 38.9 (52) | 34.6 (61) | x0.89 |
+| verify of 1 / 2 / 3 / 4 / 5 drafts | 54.5 / 81.1 / 96.4 / 119.0 / 103.6 | 50.9 / 62.3 / 75.5 / 89.3 / 93.5 (158 / 81 / 39 / 21 / 54) | 50.9 / 61.8 / 74.4 / 84.3 / 93.4 (155 / 73 / 36 / 16 / 51) | 45.5 / 56.0 / 65.9 / 75.8 / 82.9 (161 / 82 / 34 / 25 / 52) | x0.89 / 0.90 / 0.87 / 0.85 / 0.89 |
+| draft | 6.1 (411) | 6.7 (411) | 6.7 | 5.4 (415) | x0.81 |
+| plain decode (no drafter, reference) | 37.3-38.1 | | | 34.3-34.9 | x0.92 (16-row) |
+
+The per-step gate (>= x0.98 each) fails. With S5's 256-row views 28 of the 411 steps still build (the second stage's 8
+graphs), and the steps that replay run 9-11% behind the legacy's on the same VM (the draft 19%): plain step +4.3 ms, verify of 1-5 drafts
++5.4 / +5.8 / +8.5 / +8.5 / +10.5 ms, draft +1.3 ms (S5's kernel gaps; the 256-row views add 1.3 ms to a replayed one-row step
+and 0.65 ms to a draft against the 16-row views). The legacy's plain decode through the harness is 34.5 ms against 46 ms
+through its server (the legacy server's per-token cost outside the model), which is why the runtime's server decoded faster.
+A second DSpark request at once finds no slot on this placement, before and after the drafter's graphs are released (297 MB
+slot, 686 MB short beside the headroom after the release, 880 MB before): the engine runs it after the first.
 
 ## 8. Decisions
 
@@ -1015,7 +1034,7 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S6-9 | On ggml_cuda a graph with TensorSharp's own nodes and host-expert pauses runs its segments on the fused-op backend | the owned nodes (QuantRound, PoolMax1d, exact F32 attention / products) run only there; same stream, so the pauses' reads and writes stay ordered |
 | S6-10 (coordinator: accepted with conditions) | A qualified greedy request's family-block drafter runs without the cost governor (`SpecGreedyScheduleIsTimingFree`) | the coordinator's determinism gate: the governor's wall-clock verdicts choose which steps verify, and on the GPU lanes the text follows that choice (S0: identical schedules gave identical texts, the legacy's did not); sampled requests keep the governor. Conditions: determinism met (7 sends a prompt identical on V4.1; the legacy 2/4/1/5/2 distinct), with it on the runtime's DSpark never fell below its own plain (x1.03 at worst, the low-acceptance probe included). The perf condition became text-matched on 12-04 (the engines' greedy texts differ, so per-prompt speed on them is not comparable): acceptance over the legacy's own texts equal within near-ties, and each step's cost (the plain step, a verify of k drafts, the draft) >= the legacy's x0.98 - see "Text-matched DSpark gate" in §7.6. Other families' greedy speculative text also follows the governor's timing on GGML GPUs; the flag stays opt-in (DeepSeek) - a follow-up question for the user |
 | S6-12 | (moot, 12-04: V4 left the project; its 0.35 engine tie on ggml_cuda went with V4's cases) | |
-| S6-13 | With a block drafter the decoder's graph cache keeps 64 graphs a whole-layer stage, those past 8 only while the stage's device keeps the memory budget's headroom free (a replayable GGML graph's compute bytes from its census); a sequence slot short of room releases those graphs (down to 8 a stage) after the kept arenas and the idle slots' device copies, before it refuses. Without a drafter 32 in all, as before | the 12-04 diagnosis of the DSpark per-step gap: a DSpark request steps through a window of every width on every stage, and one budget of 32 for all stages evicted them between uses, so 60-70% of the steps traced and compiled their graphs again (+30-50 ms each; a replayed one-row step costs what plain decode does). Bounded by bytes because the cached graphs hold device memory (coordinator); on VM1 the kept graphs left a second concurrent request's slot 880 MB short until the slot admission released them |
+| S6-13 | With a block drafter the decoder's graph cache keeps 64 graphs a whole-layer stage, those past 8 only while the stage's device keeps the memory budget's headroom free (a replayable GGML graph's compute bytes from its census; free less headroom and reservations, signed, so a device inside the headroom from the load keeps 8); a sequence slot short of room releases those graphs (down to 8 a stage) after the kept arenas and the idle slots' device copies, before it refuses. Without a drafter 32 in all, as before | the 12-04 diagnosis of the DSpark per-step gap: a DSpark request steps through a window of every width on every stage, and one budget of 32 for all stages evicted them between uses, so 60-70% of the steps traced and compiled their graphs again (+30-50 ms each; a replayed one-row step costs what plain decode does). Bounded by bytes because the cached graphs hold device memory (coordinator); on VM1 the kept graphs left a second concurrent request's slot 880 MB short until the slot admission released them |
 
 ## 9. Options and settings
 
