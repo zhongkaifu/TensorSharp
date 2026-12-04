@@ -1474,7 +1474,31 @@ namespace
         case OP_RELU: need(1); return ggml_relu(ctx, src(0));
         case OP_SQR: need(1); return ggml_sqr(ctx, src(0));
         case OP_SQRT: need(1); return ggml_sqrt(ctx, src(0));
-        case OP_SWIGLU_SPLIT: need(2); return ggml_swiglu_split(ctx, src(0), src(1));
+        case OP_SWIGLU_SPLIT:
+        {
+            need(2);
+            ggml_tensor* gate = src(0);
+            ggml_tensor* up = src(1);
+#if defined(TSG_GGML_USE_CUDA)
+            // silu(min(gate, L)) * clamp(up, -L, L) (the IR's clamped SwiGLU: two Clamps, then SwigluSplit) as ggml's
+            // swiglu_clamp on ggml_cuda: the same arithmetic (fminf / fmaxf, then silu(gate) * up), and ggml-cuda fuses it with
+            // the gate and up products it reads (one mat-vec launch for both, the activation applied in it). The other
+            // backends keep the three ops (ggml-cpu's swiglu_clamp takes a scalar expf, its swiglu a vector one).
+            if (g_backend_type == BACKEND_TYPE_CUDA && gate->op == GGML_OP_CLAMP && up->op == GGML_OP_CLAMP)
+            {
+                float gl[2], ul[2];
+                std::memcpy(gl, gate->op_params, sizeof(gl));
+                std::memcpy(ul, up->op_params, sizeof(ul));
+                ggml_tensor* g0 = gate->src[0];
+                ggml_tensor* u0 = up->src[0];
+                if (std::isinf(gl[0]) && gl[0] < 0.0f && gl[1] > 0.0f && std::isfinite(gl[1]) && ul[1] == gl[1] && ul[0] == -gl[1]
+                    && g0->type == GGML_TYPE_F32 && u0->type == GGML_TYPE_F32 && ggml_are_same_shape(g0, u0)
+                    && ggml_is_contiguous_1(g0) && ggml_is_contiguous_1(u0))
+                    return ggml_swiglu_clamp(ctx, g0, u0, gl[1]);
+            }
+#endif
+            return ggml_swiglu_split(ctx, gate, up);
+        }
         case OP_GEGLU_SPLIT: need(2); return ggml_geglu_split(ctx, src(0), src(1));
         case OP_RESHAPE:
         {

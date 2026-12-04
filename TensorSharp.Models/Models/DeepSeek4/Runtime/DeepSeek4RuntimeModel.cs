@@ -451,6 +451,25 @@ namespace TensorSharp.Models
             => new(GraphMoeGating.SqrtSoftplus, layer < _hashLayers ? null : LayerName(layer, "exp_probs_b.bias"),
                 GivenRoutes: layer < _hashLayers, WeightScale: _expertWeightsScale is 0f ? 1f : _expertWeightsScale);
 
+        /// <summary>ggml_cuda: ggml-cuda's fusions (its top-k MoE kernel, the GLU products, the experts' weighted sum) get the
+        /// allocation dependencies they need in prompt steps too.</summary>
+        protected override bool GgmlCudaBackendFusions => _backend == BackendType.GgmlCuda;
+
+        /// <summary>
+        /// On ggml_cuda the route weights' chain goes into the graph before the experts that read the routes: ggml builds a graph
+        /// from its outputs depth-first, and the experts' products reach the routes first (softplus, sqrt, bias, argsort, view,
+        /// the experts...), so ggml-cuda's top-k MoE fusion, which matches llama.cpp's order (softplus, sqrt, reshape, bias,
+        /// argsort, view, get_rows, the normalization, the scale), never saw its chain. Not for a step whose rows rank with
+        /// their own biases ([E, rows]: V4.1's image rows): the fused kernel reads one bias a expert.
+        /// </summary>
+        protected override void EmitRouter(GraphStep step, int layer, int x, int logits, in ExpertRouter router, out int selected, out int weights)
+        {
+            base.EmitRouter(step, layer, x, logits, router, out selected, out weights);
+            if (_backend == BackendType.GgmlCuda && !router.GivenRoutes && !IsExpertLayerOffloaded(layer)
+                && !(step.InjectedRows is { } rows && Array.IndexOf(rows, true) >= 0))
+                step.Effect(weights);
+        }
+
         protected override float ExpertSwigluLimit(int layer) => layer < _clampExp.Length && _clampExp[layer] > 1e-6f ? _clampExp[layer] : 0f;
 
         protected override float SharedExpertSwigluLimit(int layer)
