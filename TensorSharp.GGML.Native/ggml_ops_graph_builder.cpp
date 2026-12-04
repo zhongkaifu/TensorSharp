@@ -2533,9 +2533,9 @@ namespace
     }
 
     bool try_serve_prefill_causal_conv(TsgGraph* g, int kind, const int* s, int ns, int nip, int nfp,
-                                       std::vector<ggml_tensor*>& results)
+                                       const std::int64_t* ip, const float* fp, std::vector<ggml_tensor*>& results)
     {
-        if (kind != FUSED_PREFILL_CAUSAL_CONV_SILU || ns != 3 || nip != 0 || nfp != 0 ||
+        if (kind != FUSED_PREFILL_CAUSAL_CONV_SILU || ns != 3 || nip != nfp || nip > 1 ||
             g_backend_type != BACKEND_TYPE_CUDA || g->replayable ||
             !g->host_moe.empty() || !g->tp_partials.empty() || inkling_backend() == nullptr) return false;
         ggml_tensor* input = node_at(g, s[0]);
@@ -2551,13 +2551,22 @@ namespace
             weight->ne[1] != channels || weight->ne[2] != 1 || weight->ne[3] != 1 ||
             history->ne[0] != taps - 1 || history->ne[1] != channels ||
             history->ne[2] != 1 || history->ne[3] != 1) return false;
+        constexpr int head_width = TSG_GDN_PREFILL_STATE_WIDTH;
+        const std::int64_t normalized_heads = nip == 1 ? ip[0] : 0;
+        if (nip == 1 && (normalized_heads < 1 || normalized_heads >= channels / head_width ||
+            channels % head_width != 0 || (taps != 3 && taps != 4) || !std::isfinite(fp[0]) || fp[0] <= 0)) return false;
         auto* out = inkling_node(g, TSG_PREFILL_CAUSAL_CONV_SILU, GGML_TYPE_F32, channels, rows + taps - 1, 1, 1,
-            { input, history, weight });
+            { input, history, weight }, static_cast<int>(normalized_heads), 0, 0, 0, nfp ? fp[0] : 0.0f);
         g->inkling_descs.back().cuda_compute = tsg_prefill_causal_conv_silu_cuda_compute;
+        const auto normalized_width = head_width * normalized_heads;
+        const auto remainder = channels - normalized_width;
         results = {
-            ggml_view_2d(g->ctx, out, channels, rows, channels * sizeof(float), 0),
+            ggml_view_2d(g->ctx, out, remainder, rows, remainder * sizeof(float), normalized_width * rows * sizeof(float)),
             ggml_view_2d(g->ctx, out, taps - 1, channels, (taps - 1) * sizeof(float), channels * rows * sizeof(float)),
         };
+        if (normalized_heads > 0)
+            results.push_back(ggml_view_3d(g->ctx, out, head_width, normalized_heads, rows, head_width * sizeof(float),
+                normalized_width * sizeof(float), 0));
         return true;
     }
 
@@ -5002,7 +5011,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_gdn_output_norm(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_ple_uva(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_ple_conv(g, kind, srcs, nsrc, ip, nip, in_graph)
-            || try_serve_prefill_causal_conv(g, kind, srcs, nsrc, nip, nfp, in_graph)
+            || try_serve_prefill_causal_conv(g, kind, srcs, nsrc, nip, nfp, ip, fp, in_graph)
             || try_serve_gdn_prefill_scans(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_gdn_decode(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {

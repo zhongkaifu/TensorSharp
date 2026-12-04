@@ -114,6 +114,9 @@ namespace TensorSharp.Graph
         /// <summary>One-shot prompt graphs can run <see cref="GraphFusion.PrefillCausalConvSilu"/>
         /// directly on the activation rows and the preceding history.</summary>
         public bool PrefillCausalConvSilu { get; init; }
+
+        /// <summary>Fuse a leading group of 128-wide L2 norms into one-shot causal convolution.</summary>
+        public bool PrefillCausalConvL2Norm { get; init; }
         /// <summary>One-shot QSA prefill can pass its selected cell list directly to the attention kernel.</summary>
         public bool SparsePrefillSelectedCells { get; init; }
         /// <summary>The prefill indexer can read a strided view of complete F16 key pools in cache order.</summary>

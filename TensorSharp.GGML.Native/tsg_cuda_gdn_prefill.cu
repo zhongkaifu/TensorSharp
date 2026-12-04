@@ -9,6 +9,7 @@
 #include "ggml-cuda/unary.cuh"
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <type_traits>
 
@@ -100,6 +101,9 @@ namespace
 
     constexpr int conv_threads = 128;
     constexpr int conv_tile_rows = 16;
+    constexpr int conv_lanes = 32;
+    constexpr int conv_heads_per_block = conv_threads / conv_lanes;
+    static_assert(width == 4 * conv_lanes);
 
     // Load adjacent channels from the projection as-is. Only the first tile reads the retained
     // history. Every subsequent tile starts from preceding rows of the projection.
@@ -148,6 +152,96 @@ namespace
         }
     }
 
+    template<int Taps>
+    __device__ __forceinline__ float4 prefill_conv_row(const float* input, const float* history, int row, int channel,
+                                                       std::int64_t pitch)
+    {
+        constexpr int past = Taps - 1;
+        if (row < 0)
+        {
+            const float* old = history + static_cast<std::int64_t>(channel) * past + row + past;
+            return make_float4(old[0], old[past], old[2 * past], old[3 * past]);
+        }
+        const float* x = input + row * pitch + channel;
+        if ((reinterpret_cast<std::uintptr_t>(x) & (alignof(float4) - 1)) == 0)
+            return *reinterpret_cast<const float4*>(x);
+        return make_float4(x[0], x[1], x[2], x[3]);
+    }
+
+    // One warp produces a 128-wide head with the same four adjacent values per lane and
+    // FP32 reduction as ggml's vectorized rms_norm + scale. Every head has an independent
+    // convolution, so V uses the same tiles without entering the warp reduction.
+    template<int Taps>
+    __global__ void prefill_causal_conv_silu_l2(const float* input, const float* history, const float* weights, float* out,
+        int channels, int rows, std::int64_t pitch, int normalized_heads, float rms_eps, float l2_scale)
+    {
+        constexpr int past = Taps - 1;
+        const int head = blockIdx.x * conv_heads_per_block + threadIdx.x / conv_lanes;
+        if (head >= channels / width) return;
+        const int channel = head * width + 4 * (threadIdx.x % conv_lanes);
+        const int normalized_width = normalized_heads * width;
+        const bool normalize = head < normalized_heads;
+        const int dst_width = normalize ? normalized_width : channels - normalized_width;
+        float* dst = normalize ? out + channel :
+            out + static_cast<std::int64_t>(normalized_width) * rows + channel - normalized_width;
+        const int first = blockIdx.y * conv_tile_rows;
+        const int end = min(first + conv_tile_rows, rows);
+        float4 values[Taps], filter[Taps];
+#pragma unroll
+        for (int tap = 0; tap < Taps; ++tap)
+        {
+            values[tap] = prefill_conv_row<Taps>(input, history, first + tap - past, channel, pitch);
+            const float* w = weights + static_cast<std::int64_t>(channel) * Taps + tap;
+            filter[tap] = make_float4(w[0], w[Taps], w[2 * Taps], w[3 * Taps]);
+        }
+        for (int row = first; row < end; ++row)
+        {
+            float4 result = make_float4(0, 0, 0, 0);
+#pragma unroll
+            for (int tap = 0; tap < Taps; ++tap)
+            {
+                const float4 x = values[tap], w = filter[tap];
+                result.x = __fmaf_rn(x.x, w.x, result.x);
+                result.y = __fmaf_rn(x.y, w.y, result.y);
+                result.z = __fmaf_rn(x.z, w.z, result.z);
+                result.w = __fmaf_rn(x.w, w.w, result.w);
+            }
+            result.x = ggml_cuda_op_silu_single(__fadd_rn(result.x, 0.0f));
+            result.y = ggml_cuda_op_silu_single(__fadd_rn(result.y, 0.0f));
+            result.z = ggml_cuda_op_silu_single(__fadd_rn(result.z, 0.0f));
+            result.w = ggml_cuda_op_silu_single(__fadd_rn(result.w, 0.0f));
+            if (normalize)
+            {
+                float squares = 0.0f;
+                squares += result.x * result.x + result.y * result.y + result.z * result.z + result.w * result.w;
+                const float scale = rsqrtf(warp_reduce_sum<conv_lanes>(squares) / width + rms_eps);
+                result.x = (scale * result.x) * l2_scale;
+                result.y = (scale * result.y) * l2_scale;
+                result.z = (scale * result.z) * l2_scale;
+                result.w = (scale * result.w) * l2_scale;
+            }
+            *reinterpret_cast<float4*>(dst + static_cast<std::int64_t>(row) * dst_width) = result;
+            if (row + 1 == end) break;
+#pragma unroll
+            for (int tap = 0; tap < past; ++tap)
+                values[tap] = values[tap + 1];
+            values[past] = prefill_conv_row<Taps>(input, history, row + 1, channel, pitch);
+        }
+        if (end == rows)
+        {
+            float* next = out + static_cast<std::int64_t>(rows) * channels + static_cast<std::int64_t>(channel) * past;
+#pragma unroll
+            for (int tap = 0; tap < past; ++tap)
+            {
+                const float4 x = values[tap + 1];
+                next[tap] = x.x;
+                next[past + tap] = x.y;
+                next[2 * past + tap] = x.z;
+                next[3 * past + tap] = x.w;
+            }
+        }
+    }
+
     std::int64_t floats(std::size_t bytes) { return static_cast<std::int64_t>(bytes / sizeof(float)); }
 }
 
@@ -191,8 +285,27 @@ void tsg_prefill_causal_conv_silu_cuda_compute(ggml_tensor* dst, ggml_backend_t 
     const ggml_tensor* weights = dst->src[2];
     const int channels = static_cast<int>(input->ne[0]);
     const int rows = static_cast<int>(input->ne[1]);
-    const dim3 grid((channels - 1) / conv_threads + 1, (rows - 1) / conv_tile_rows + 1);
     const auto stream = context->stream(context->device, 0);
+    ggml_custom_op_params params;
+    std::memcpy(&params, dst->op_params, sizeof(params));
+    const auto* desc = static_cast<const tsg_dsv4_fused_desc*>(params.userdata);
+    if (desc->i0 > 0)
+    {
+        const dim3 grid((channels / width - 1) / conv_heads_per_block + 1, (rows - 1) / conv_tile_rows + 1);
+        auto launch = [&](auto count)
+        {
+            prefill_causal_conv_silu_l2<decltype(count)::value><<<grid, conv_threads, 0, stream>>>(
+                static_cast<const float*>(input->data), static_cast<const float*>(history->data), static_cast<const float*>(weights->data),
+                static_cast<float*>(dst->data), channels, rows, floats(input->nb[1]), desc->i0, desc->f0 / width,
+                1.0f / std::sqrt(static_cast<float>(width)));
+        };
+        if (weights->ne[0] == 3) launch(std::integral_constant<int, 3>{});
+        else launch(std::integral_constant<int, 4>{});
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const dim3 grid((channels - 1) / conv_threads + 1, (rows - 1) / conv_tile_rows + 1);
     auto launch = [&](auto count)
     {
         prefill_causal_conv_silu<decltype(count)::value><<<grid, conv_threads, 0, stream>>>(

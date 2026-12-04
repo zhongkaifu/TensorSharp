@@ -13,9 +13,11 @@ namespace InferenceWeb.Tests;
 public sealed class GgmlCudaPrefillCausalConvTests
 {
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData(3, 0)]
-    [InlineData(4, 7)]
-    public void PromptConvolutionMatchesF32FallbackAndAdvancesRetainedHistory(int taps, int padding)
+    [InlineData(3, 0, 0)]
+    [InlineData(4, 7, 0)]
+    [InlineData(3, 7, 2)]
+    [InlineData(4, 0, 2)]
+    public void PromptConvolutionMatchesF32FallbackAndAdvancesRetainedHistory(int taps, int padding, int normalizedHeads)
     {
         const int channels = 512, firstChunk = 35, secondChunk = 65;
         int pitch = channels + padding, historyRows = taps - 1;
@@ -40,10 +42,11 @@ public sealed class GgmlCudaPrefillCausalConvTests
             foreach (int rows in new[] { firstChunk, secondChunk })
             {
                 float[] input = RandomValues(rows * pitch);
-                var expected = Run(input, channels, pitch, rows, taps, baseline, weightHandle.AddrOfPinnedObject());
-                var actual = Run(input, channels, pitch, rows, taps, direct, weightHandle.AddrOfPinnedObject(),
+                var expected = Run(input, channels, pitch, rows, taps, baseline, weightHandle.AddrOfPinnedObject(), normalizedHeads);
+                var actual = Run(input, channels, pitch, rows, taps, direct, weightHandle.AddrOfPinnedObject(), normalizedHeads,
                     requestRegion: true, served: true);
                 Assert.Equal(expected.Output, actual.Output);
+                Assert.Equal(expected.Normalized, actual.Normalized);
                 Assert.Equal(expected.History, actual.History);
                 for (int c = 0; c < channels; c++)
                     for (int h = 0; h < historyRows; h++)
@@ -91,12 +94,17 @@ public sealed class GgmlCudaPrefillCausalConvTests
         }
     }
 
-    private static unsafe (float[] Output, float[] History) Run(float[] input, int channels, int pitch, int rows, int taps,
-        nint state, nint weights, bool requestRegion = false, bool served = false, bool replayable = false)
+    private static unsafe (float[] Output, float[] History, float[] Normalized) Run(float[] input, int channels, int pitch,
+        int rows, int taps, nint state, nint weights, int normalizedHeads = 0, bool requestRegion = false,
+        bool served = false, bool replayable = false)
     {
         const long f = sizeof(float);
+        const int width = 128;
+        const float eps = 1e-6f;
         int historyRows = taps - 1;
-        var output = new float[channels * rows];
+        int prefix = normalizedHeads * width;
+        var output = new float[(channels - prefix) * rows];
+        var normalized = new float[prefix * rows];
         var next = new float[channels * historyRows];
         using var graph = new GgmlGraph(128, replayable: replayable);
         graph.MarkBackendFusions();
@@ -105,21 +113,31 @@ public sealed class GgmlCudaPrefillCausalConvTests
         int history = graph.Leaf(GgmlLeafRole.State, GgmlType.F32, [historyRows, channels], state, next.LongLength * f);
         int weight = graph.Leaf(GgmlLeafRole.Weight, GgmlType.F32, [taps, channels], weights, (long)channels * taps * f);
         if (requestRegion)
-            Assert.Equal(served, graph.FusedBegin((int)GraphFusion.PrefillCausalConvSilu, [projected, history, weight], [], []));
+            Assert.Equal(served, graph.FusedBegin((int)GraphFusion.PrefillCausalConvSilu, [projected, history, weight],
+                prefix > 0 ? [normalizedHeads] : [], prefix > 0 ? [eps] : []));
         int convInput = graph.Op(GgmlGraphOp.Concat, [history, graph.Op(GgmlGraphOp.Transpose, projected)], [0]);
         int result = graph.Op(GgmlGraphOp.Silu, graph.Op(GgmlGraphOp.SsmConv, convInput, weight));
         int tail = graph.Op(GgmlGraphOp.View, [convInput], [2, historyRows, channels, 1, 1, (historyRows + rows) * f, 0, 0, rows * f]);
+        int norm = -1;
+        if (prefix > 0)
+        {
+            int headView = graph.Op(GgmlGraphOp.View, [result], [3, width, normalizedHeads, rows, 1, width * f, channels * f, 0, 0]);
+            norm = graph.Op(GgmlGraphOp.Scale, [graph.Op(GgmlGraphOp.RmsNorm, [headView], [], [eps / width])], [], [1.0f / MathF.Sqrt(width)]);
+            result = graph.Op(GgmlGraphOp.Cont,
+                graph.Op(GgmlGraphOp.View, [result], [2, channels - prefix, rows, 1, 1, channels * f, 0, 0, prefix * f]));
+        }
         if (requestRegion)
-            graph.FusedEnd([result, tail]);
+            graph.FusedEnd(prefix > 0 ? [result, tail, norm] : [result, tail]);
 
         int copy = graph.Op(GgmlGraphOp.Cpy, tail, history);
         graph.Effect(copy);
-        fixed (float* source = input, outputData = output, nextData = next)
+        fixed (float* source = input, outputData = output, nextData = next, normData = normalized)
         {
             graph.Output(result, (nint)outputData, output.LongLength * f);
             graph.Output(copy, (nint)nextData, next.LongLength * f);
+            if (norm >= 0) graph.Output(norm, (nint)normData, normalized.LongLength * f);
             Assert.True(graph.Run([x], [(nint)source], [input.LongLength * f]), GgmlBasicOps.LastNativeError());
         }
-        return (output, next);
+        return (output, next, normalized);
     }
 }

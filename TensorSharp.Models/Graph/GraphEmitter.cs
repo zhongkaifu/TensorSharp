@@ -238,17 +238,33 @@ namespace TensorSharp.Models.Graph
             return handle.AddrOfPinnedObject();
         }
 
-        /// <summary>Emit depthwise causal convolution and SiLU, returning the activated rows and the next
-        /// history. The caller decides whether to commit that history.</summary>
-        public (int Output, int NextHistory) PrefillCausalConvSilu(int rows, int history, int weights,
-            long channels, long count, long historyRows)
+        /// <summary>Emit depthwise causal convolution and SiLU. With <paramref name="normalizedHeads"/> the
+        /// leading 128-wide heads are L2 normalized and returned separately from the activated remainder.
+        /// The caller decides whether to commit the next history.</summary>
+        public (int Output, int NextHistory, int Normalized) PrefillCausalConvSilu(int rows, int history, int weights,
+            long channels, long count, long historyRows, int normalizedHeads = 0, float eps = 0)
         {
-            BeginFused(GraphFusion.PrefillCausalConvSilu, stackalloc[] { rows, history, weights });
+            const int headWidth = 128;
+            const int f = sizeof(float);
+            bool normalize = normalizedHeads > 0;
+            ReadOnlySpan<long> options = stackalloc long[] { normalizedHeads };
+            ReadOnlySpan<float> parameters = stackalloc float[] { eps };
+            BeginFused(GraphFusion.PrefillCausalConvSilu, stackalloc[] { rows, history, weights },
+                options[..(normalize ? 1 : 0)], parameters[..(normalize ? 1 : 0)]);
             int input = Op(GraphOp.Concat, stackalloc[] { history, Transpose(rows) }, stackalloc long[] { 0 });
             int output = Op(GraphOp.Silu, Op(GraphOp.SsmConv, input, weights));
-            int nextHistory = View2(input, historyRows, channels, (historyRows + count) * sizeof(float), count * sizeof(float));
-            EndFused(stackalloc[] { output, nextHistory });
-            return (output, nextHistory);
+            int nextHistory = View2(input, historyRows, channels, (historyRows + count) * f, count * f);
+            int normalized = -1;
+            if (normalize)
+            {
+                normalized = L2Norm(View3(output, headWidth, normalizedHeads, count, headWidth * f, channels * f, 0),
+                    headWidth, eps);
+                long prefix = (long)normalizedHeads * headWidth;
+                output = Cont(View2(output, channels - prefix, count, channels * f, prefix * f));
+            }
+            ReadOnlySpan<int> results = stackalloc[] { output, nextHistory, normalized };
+            EndFused(results[..(normalize ? 3 : 2)]);
+            return (output, nextHistory, normalized);
         }
 
         // ---- layout

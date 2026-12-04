@@ -433,6 +433,8 @@ namespace TensorSharp.Models
             bool separateConvWindow = GraphExecutor?.Capabilities.PrefillCausalConvSilu == true
                 && Mesh.IsSingleDevice && step.PromptChunks && step.Degree == 1
                 && !step.RecurrentSnapshots && !InPlaceRecurrentState && !AnyExpertLayerOffloaded();
+            bool normalizeConv = separateConvWindow && GraphExecutor?.Capabilities.PrefillCausalConvL2Norm == true
+                && dk == 128 && dv == 128 && _convKernel is 3 or 4;
             bool prefillScans = (CudaGdnPrefillForTests ?? (GraphExecutor?.Capabilities.BatchedDeltaNetPrefill == true))
                 && Mesh.IsSingleDevice && step.PromptChunks && step.Degree == 1
                 && step.Sequences is >= 2 and <= 16 && !step.RecurrentSnapshots && !InPlaceRecurrentState
@@ -497,9 +499,17 @@ namespace TensorSharp.Models
                 int conv, convIn = -1;
                 if (separateWindow)
                 {
-                    var result = step.PrefillCausalConvSilu(qkv, window, convW, channels, count, convRows);
+                    var result = step.PrefillCausalConvSilu(qkv, window, convW, channels, count, convRows,
+                        normalizeConv ? 2 * kHeads : 0, eps);
                     conv = result.Output;
                     step.Effect(step.Op(GraphOp.Cpy, result.NextHistory, window));
+                    if (result.Normalized >= 0)
+                    {
+                        long row = 2 * qk * f;
+                        int q = step.View4(result.Normalized, dk, kHeads, count, 1, dk * f, row, row * count, 0);
+                        int k = step.View4(result.Normalized, dk, kHeads, count, 1, dk * f, row, row * count, qk * f);
+                        return (convIn, q, k, step.Reshape(conv, dv, vHeads, count, 1), g, beta);
+                    }
                 }
                 else
                 {
