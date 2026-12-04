@@ -18,6 +18,8 @@
 extern "C" bool tsg_cuda_fill_causal_mask_f16(
     void* mask_dev, int kvLen, int N, int nPast, int window, int validLen);
 extern "C" bool tsg_cuda_sync_stream0(void);
+// Fill a graph input on the stream that reads it.
+bool tsg_cuda_fill_graph_causal_mask_f16(ggml_backend_t backend, ggml_tensor* mask, int start, int floor);
 // Highest visible NVIDIA compute capability, ggml's encoding (8.6 -> 860).
 // Used by kv_window_needs_cuda_flash_attn_copy to mirror ggml-cuda's
 // device-dependent flash-attention kernel choice.

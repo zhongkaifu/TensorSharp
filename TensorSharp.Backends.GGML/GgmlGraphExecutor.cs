@@ -119,6 +119,8 @@ namespace TensorSharp.GGML
                 GreedyIdOutputs = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 // Suppressed tokens (a reply-token policy) as a mask the greedy head adds (GreedyHead).
                 GreedyIdSuppression = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
+                StructuralCausalMasks = backend == GgmlBackendType.Cuda
+                    && Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS") == "1",
                 // Inkling 2's attention as one TensorSharp kernel (tsg_cuda_inkling_fused.cu).
                 RelativeBiasAttention = backend == GgmlBackendType.Cuda,
                 // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu):
@@ -323,9 +325,18 @@ namespace TensorSharp.GGML
         {
             ArgumentNullException.ThrowIfNull(plans);
             ArgumentNullException.ThrowIfNull(inputs);
+            if (inputs.Length != plans.Length) throw new ArgumentException("one input set per graph", nameof(inputs));
             var graphs = new GgmlGraph[plans.Length];
             for (int r = 0; r < plans.Length; r++)
+            {
                 graphs[r] = plans[r] is Plan p ? p.Graph : throw new ArgumentException("every plan must be this executor's", nameof(plans));
+                GraphRunInputs input = inputs[r];
+                if (!graphs[r].SetCausalMasks(input.Nodes, input.Data, input.Bytes, input.Handles))
+                {
+                    error = GgmlBasicOps.LastNativeError();
+                    return false;
+                }
+            }
             bool ok = GgmlGraph.RunRanked(graphs, Array.ConvertAll(inputs, i => i.Nodes), Array.ConvertAll(inputs, i => i.Data),
                 Array.ConvertAll(inputs, i => i.Bytes), exactSums);
             error = ok ? null : GgmlBasicOps.LastNativeError();
@@ -414,8 +425,11 @@ namespace TensorSharp.GGML
             public string LastError { get; private set; }
 
             public bool Run(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes)
+                => Run(inputs, data, bytes, default);
+
+            public bool Run(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes, ReadOnlySpan<object> handles)
             {
-                if (_graph.Run(inputs, data, bytes)) return true;
+                if (_graph.SetCausalMasks(inputs, data, bytes, handles) && _graph.Run(inputs, data, bytes)) return true;
                 LastError = GgmlBasicOps.LastNativeError();
                 return false;
             }

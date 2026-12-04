@@ -7,6 +7,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using TensorSharp.Graph;
 
 namespace TensorSharp.GGML
 {
@@ -36,6 +37,7 @@ namespace TensorSharp.GGML
     public sealed class GgmlGraph : IDisposable
     {
         private IntPtr _handle;
+        private bool _hasCausalMasks;
 
         /// <param name="replayable">True for a graph run more than once (it then keeps its own
         /// compute memory); false borrows the backend's shared compute memory for one run.</param>
@@ -197,6 +199,38 @@ namespace TensorSharp.GGML
             return ok != 0;
         }
 
+        internal unsafe bool SetCausalMasks(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes,
+            ReadOnlySpan<object> handles)
+        {
+            if (!handles.IsEmpty && (handles.Length != inputs.Length || handles.Length != data.Length || handles.Length != bytes.Length))
+                throw new ArgumentException("one handle per input", nameof(handles));
+            int count = 0;
+            foreach (object handle in handles)
+                if (handle is CausalMaskInput) count++;
+            if (count == 0 && !_hasCausalMasks) return true;
+
+            const int fields = 5;
+            Span<int> descriptors = count <= 32 ? stackalloc int[fields * count] : new int[fields * count];
+            int at = 0;
+            for (int i = 0; i < handles.Length; i++)
+            {
+                if (handles[i] is not CausalMaskInput mask) continue;
+                if (data[i] != IntPtr.Zero || bytes[i] != mask.Values * sizeof(ushort))
+                    throw new ArgumentException("a structural causal mask supplies its shape and no host bytes", nameof(handles));
+                descriptors[at++] = inputs[i];
+                descriptors[at++] = mask.Width;
+                descriptors[at++] = mask.Count;
+                descriptors[at++] = mask.Start;
+                descriptors[at++] = mask.Floor;
+            }
+            fixed (int* masks = descriptors)
+            {
+                if (GgmlNative.TSGgml_GraphCausalMasks(Handle, masks, count) == 0) return false;
+            }
+            _hasCausalMasks = count != 0;
+            return true;
+        }
+
         /// <summary>
         /// One tensor-parallel step: <paramref name="graphs"/>[r], built on rank r, runs with input set r, all ranks
         /// segment by segment, and each <see cref="GgmlGraphOp"/> 57 (all-reduce) partial is summed in place across the
@@ -326,6 +360,10 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphRun(IntPtr graph, int* inputs, void** data, long* bytes, int ninputs);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_GraphCausalMasks(IntPtr graph, int* masks, int count);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

@@ -100,6 +100,13 @@ namespace
         bool repacked = false;                         // ggml-cpu: bound to its CPU_REPACK copy (ggml_ops_cpu_graph.h)
     };
 
+    struct CausalMask
+    {
+        ggml_tensor* tensor;
+        int start;
+        int floor;
+    };
+
     struct Output
     {
         ggml_tensor* tensor;
@@ -329,6 +336,7 @@ namespace
         int runs = 0;
         std::vector<ggml_tensor*> nodes;
         std::vector<Leaf> leaves;
+        std::vector<CausalMask> causal_masks;   // per-run input patterns, filled only for allocated leaves
         std::vector<Output> outputs;
         std::vector<GreedyHead> greedy;
         // Discrete GPUs: the inputs every run uploads, in one device buffer of the graph's own (pack_run_inputs), and the
@@ -3707,6 +3715,8 @@ namespace
             if (leaf.role != LEAF_INPUT || !leaf.uploaded || leaf.host_only || t->buffer != nullptr || t->data != nullptr
                 || t->view_src != nullptr || read.count(t) == 0)
                 continue;
+            if (std::any_of(g->causal_masks.begin(), g->causal_masks.end(), [t](const CausalMask& mask) { return mask.tensor == t; }))
+                continue;
             total = (total + align - 1) / align * align;
             placed.emplace_back(t, total);
             total += ggml_backend_buft_get_alloc_size(buft, t);
@@ -4410,13 +4420,64 @@ namespace
             if (!given && !h->filled)
                 throw std::runtime_error("graph builder: a served region's segment table input was not given");
         }
-        if (g->packed_span == nullptr) return;
-        // On CUDA the copy is queued on the stream the graph runs on, ahead of it; the block is written again only at a
-        // later run, after this one's end synchronized the device (a graph that replays always does).
-        if (g_backend_type == BACKEND_TYPE_CUDA && g->packed_stage_pageable.empty())
-            ggml_backend_tensor_set_async(graph_backend(g), g->packed_span, g->packed_stage, 0, ggml_nbytes(g->packed_span));
-        else
-            ggml_backend_tensor_set(g->packed_span, g->packed_stage, 0, ggml_nbytes(g->packed_span));
+        if (g->packed_span != nullptr)
+        {
+            // On CUDA the copy is queued on the stream the graph runs on, ahead of it; the block is written again only at a
+            // later run, after this one's end synchronized the device (a graph that replays always does).
+            if (g_backend_type == BACKEND_TYPE_CUDA && g->packed_stage_pageable.empty())
+                ggml_backend_tensor_set_async(graph_backend(g), g->packed_span, g->packed_stage, 0, ggml_nbytes(g->packed_span));
+            else
+                ggml_backend_tensor_set(g->packed_span, g->packed_stage, 0, ggml_nbytes(g->packed_span));
+        }
+#if defined(TSG_GGML_USE_CUDA)
+        for (const CausalMask& mask : g->causal_masks)
+        {
+            // A consumer lowered away (for example sparse QSA's dense mask) leaves no allocated tensor to fill.
+            if (mask.tensor->buffer == nullptr) continue;
+            if (!tsg_cuda_fill_graph_causal_mask_f16(graph_backend(g), mask.tensor, mask.start, mask.floor))
+            {
+                sync_backend(graph_backend(g));
+                throw std::runtime_error("graph builder: cannot fill a CUDA causal mask");
+            }
+        }
+#endif
+    }
+}
+
+// Structural F16 input descriptors for the next run, five ints each: node, width, rows, start, floor.
+TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count)
+{
+    auto* g = static_cast<TsgGraph*>(handle);
+    try
+    {
+        if (g == nullptr || count < 0 || (count > 0 && specs == nullptr))
+            throw std::runtime_error("graph builder: invalid causal mask descriptors");
+        g->causal_masks.clear();
+        if (count == 0) return 1;
+#if defined(TSG_GGML_USE_CUDA)
+        if (g_backend_type == BACKEND_TYPE_CUDA && static_cast<std::size_t>(count) <= g->leaves.size())
+        {
+            for (int i = 0; i < count; i++, specs += 5)
+            {
+                ggml_tensor* t = node_at(g, specs[0]);
+                const Leaf* leaf = leaf_of(g, t);
+                if (leaf == nullptr || leaf->role != LEAF_INPUT || leaf->host_only || leaf->data != nullptr
+                    || t->type != GGML_TYPE_F16 || !ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1
+                    || specs[1] < 1 || specs[2] < 1 || t->ne[0] != specs[1] || t->ne[1] != specs[2]
+                    || specs[3] < 0 || specs[4] < 0)
+                    throw std::runtime_error("graph builder: invalid CUDA causal mask input");
+                g->causal_masks.push_back({ t, specs[3], specs[4] });
+            }
+            return 1;
+        }
+#endif
+        throw std::runtime_error("graph builder: structural causal masks require GGML CUDA");
+    }
+    catch (const std::exception& ex)
+    {
+        if (g != nullptr) g->causal_masks.clear();
+        set_last_error(ex.what());
+        return 0;
     }
 }
 
