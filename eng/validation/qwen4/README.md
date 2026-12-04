@@ -151,3 +151,24 @@ python3 ts/eng/validation/qwen4/long_context.py summarize \
 Use the context cap and precision that successfully served each engine's throughput measurements. Include any
 failed attempts alongside successful lanes. The summary records the count recovered, the count actually graded,
 and the count expected from all attempted prompts.
+
+## Concurrent throughput and quality comparison
+
+Copy each `run_lane.py` lane directory with its `status.json`, `c16.json`, `c16.jsonl`,
+and `quality.json` receipts. The report command checks the prompt hash, request count,
+sampling settings and complete token usage. It compares quality lanes with matching
+suite settings, including the suite concurrency.
+
+```bash
+python3 eng/validation/qwen4/summarize_comparison.py \
+  --lane TensorSharp artifacts/qwen4/lanes/tensorsharp \
+  --lane llama.cpp artifacts/qwen4/lanes/llama \
+  --lane vLLM artifacts/qwen4/lanes/vllm \
+  --lane SGLang artifacts/qwen4/lanes/sglang \
+  --note "Record the GPU, weight revisions and each engine’s KV dtype." \
+  --output artifacts/qwen4/comparison --plot
+```
+
+The command writes Markdown and JSON, plus two PNG charts when matplotlib is
+available. It retains incomplete lanes with their error reasons and returns a
+nonzero status when evidence is missing or a lane had request errors.
