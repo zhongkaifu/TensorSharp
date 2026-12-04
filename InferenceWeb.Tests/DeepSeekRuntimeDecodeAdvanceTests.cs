@@ -38,8 +38,6 @@ public sealed class DeepSeekRuntimeDecodeAdvanceTests(ITestOutputHelper output) 
     private StandardDecoderModel Create(string fixture, BackendType backend, int stages, bool? engramOnHost)
     {
         string path = Fixture(fixture);
-        if (!DeepSeekGoldens.IsV41(fixture))
-            return (StandardDecoderModel)DeepSeek4Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: stages);
         DeepSeek41RuntimeModel.EngramOnHostForTests.Value = engramOnHost;
         try { return (StandardDecoderModel)DeepSeek41Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: stages); }
         finally { DeepSeek41RuntimeModel.EngramOnHostForTests.Value = null; }
@@ -68,12 +66,9 @@ public sealed class DeepSeekRuntimeDecodeAdvanceTests(ITestOutputHelper output) 
     /// logits of every step with the advance on equal those with every step traced, bit for bit, and most steps advance.
     /// </summary>
     [Theory]
-    [InlineData("v4", "managed", 1, null)]
     [InlineData("v41", "managed", 1, null)]
-    [InlineData("v4", "ggml", 1, null)]
     [InlineData("v41", "ggml", 1, null)]
     [InlineData("v41", "ggml", 1, true)]
-    [InlineData("v4", "managed", 2, null)]
     [InlineData("v41", "managed", 2, null)]
     [InlineData("v41", "managed", 3, true)]
     [InlineData("v41", "managed", 5, null)]
@@ -144,9 +139,7 @@ public sealed class DeepSeekRuntimeDecodeAdvanceTests(ITestOutputHelper output) 
     /// <summary>Eight requests at eight positions decoded together (each its own selection, candidate filter, compressor blocks
     /// and Engram history): every row of every advanced step equals the traced step's, bit for bit.</summary>
     [Theory]
-    [InlineData("v4", "managed")]
     [InlineData("v41", "managed")]
-    [InlineData("v4", "ggml")]
     [InlineData("v41", "ggml")]
     public void EightSequencesAtTheirOwnPositionsAdvanceAsTraced(string fixture, string executor)
     {

@@ -76,6 +76,8 @@ void tsg_cuda_rows_free(void* rows);
 void* tsg_cuda_upload_fence(ggml_backend_t backend, void* fence);
 void tsg_cuda_fence_wait(void* fence);
 void tsg_cuda_fence_free(void* fence);
+void tsg_cuda_oneshot_mark(ggml_backend_t backend);
+void tsg_cuda_oneshot_wait(ggml_backend_t backend);
 #endif
 
 namespace
@@ -393,8 +395,9 @@ namespace
         // CUDA stream capture cannot do, so such a graph is never captured.
         bool exact_products = false;
 #endif
-        // The last run returned with its work queued (it handed the host nothing: its rows went on as kept outputs): the next
-        // run of this graph waits for that run's staged-input upload (upload_fence) before it rewrites the block.
+        // The last run returned with its work queued (it handed the host nothing: its rows went on as kept outputs), or a hand-off
+        // copy out of a kept output of this replaying graph is queued: the next run of this graph waits for that work
+        // (upload_fence) before it rewrites its staged block or any other input.
         bool async_pending = false;
         void* upload_fence = nullptr;
         // A modulation or gated residual of this graph ran its ops because its segment table is not one the fused kernels
@@ -3665,6 +3668,16 @@ TSG_EXPORT void* TSGgml_GraphHandOff(void* handle, int output, int target_rank, 
         }
         void* rows = tsg_cuda_rows_hand_off(src, g->outputs[static_cast<std::size_t>(output)].tensor, dst, path);
         if (rows == nullptr) set_last_error("graph builder: no device memory for a stage's handed rows.");
+        // A one-shot graph's kept output is in the device's shared compute memory: the next one-shot graph there waits for this
+        // copy out of it before uploading into that memory.
+        else if (!g->replayable) tsg_cuda_oneshot_mark(src);
+        else
+        {
+            // A graph that replays keeps its own memory, where the kept output may sit in an input's after the input's last
+            // read: its next run waits for this copy (not only for its own end) before its uploads rewrite that memory.
+            g->upload_fence = tsg_cuda_upload_fence(src, g->upload_fence);
+            g->async_pending = true;
+        }
         return rows;
 #else
         (void) g; (void) output; (void) target_rank; (void) path;
@@ -4098,6 +4111,10 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
                 sync_backend(graph_backend(g));
             g->async_pending = false;
         }
+#if defined(TSG_GGML_USE_CUDA)
+        // A one-shot graph's inputs go into the device's shared compute memory: queued work still in it lands first.
+        if (g_backend_type == BACKEND_TYPE_CUDA && !g->replayable) tsg_cuda_oneshot_wait(graph_backend(g));
+#endif
         upload_run_inputs(g, inputs, input_data, input_bytes, ninputs);
         if (g_backend_type == BACKEND_TYPE_CPU) tsg::cpu_pools_select(g_backend, g->product_rows);
         // Its computes (segments, profiled nodes) keep that pool (tsg::compute_graph would pick one per segment).
@@ -4247,6 +4264,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             // The staged inputs' upload was queued ahead of the graph: its end is where the block may be written again.
             g->upload_fence = tsg_cuda_upload_fence(graph_backend(g), g->upload_fence);
             g->async_pending = true;
+            if (!g->replayable) tsg_cuda_oneshot_mark(graph_backend(g));
             clear_last_error();
             return 1;
         }
@@ -4316,6 +4334,19 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
                 return 0;
             }
             g->runs++;
+            // As TSGgml_GraphRun: work this graph left queued (its last run, a hand-off copy out of it) lands before its uploads.
+            if (g->async_pending)
+            {
+#if defined(TSG_GGML_USE_CUDA)
+                if (g_backend_type == BACKEND_TYPE_CUDA) tsg_cuda_fence_wait(g->upload_fence);
+                else
+#endif
+                    sync_backend(graph_backend(g));
+                g->async_pending = false;
+            }
+#if defined(TSG_GGML_USE_CUDA)
+            if (g_backend_type == BACKEND_TYPE_CUDA && !g->replayable) tsg_cuda_oneshot_wait(graph_backend(g));
+#endif
             upload_run_inputs(g, inputs[r], input_data[r], input_bytes[r], ninputs[r]);
             tsg::TpRankPlan& plan = plans[static_cast<std::size_t>(r)];
             plan.backend = graph_backend(g);
