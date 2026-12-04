@@ -469,6 +469,11 @@ namespace TensorSharp.Models
         /// allocation dependencies they need in prompt steps too.</summary>
         protected override bool GgmlCudaBackendFusions => _backend == BackendType.GgmlCuda;
 
+        /// <summary>ggml_cuda: a pipelined prompt's chunks of 512 rows (a prompt step's most; the runtime's default is 256). A
+        /// chunk's routed-expert products spread its rows over 384 experts, top 6: at 256 rows a 4K V4.1 prompt ran 2,117 MMQ
+        /// products (the legacy's 512-row ubatches 1,108) for 0.8 s more of them on its two busy stages (nsys, four A40s).</summary>
+        protected override int PipelinedPromptChunkRows => _backend == BackendType.GgmlCuda ? 512 : 0;
+
         /// <summary>
         /// On ggml_cuda the route weights' chain goes into the graph before the experts that read the routes: ggml builds a graph
         /// from its outputs depth-first, and the experts' products reach the routes first (softplus, sqrt, bias, argsort, view,
