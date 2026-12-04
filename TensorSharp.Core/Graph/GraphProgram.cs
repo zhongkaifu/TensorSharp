@@ -167,7 +167,8 @@ namespace TensorSharp.Graph
         HcRead = 6,
         /// <summary>A prompt chunk's hyper-connection scatter: the residual streams plus the block output in every stream,
         /// weighted by 2 * sigmoid(inject / hc). Inputs: the residual streams [hc * n, rows], the block output [n, rows]
-        /// and the read's injection weights [hc, rows]. Ip: n, hc. Result: the residual streams [hc * n, rows].</summary>
+        /// and the read's injection weights [hc, rows]. Optional next-read inputs: gamma [hc * n] and projection
+        /// [hc * n, hc], with Fp eps. Ip: n, hc. Result: the residual streams [hc * n, rows].</summary>
         HcScatter = 7,
         /// <summary>A prompt chunk's hyper-connection mix: the streams' mean of the normed rows gated by sigmoid of their
         /// gates. Inputs: the normed streams and the gates before their sigmoid, both [hc * n, rows]. Ip: n, hc. Result:
@@ -470,6 +471,19 @@ namespace TensorSharp.Graph
         /// Fp: dot-product scale. Result: F32 [d * heads, sequences]. The fallback is each sequence's masked
         /// FlashAttnExt and the row join.</summary>
         BatchedDenseDecodeAttention = 54,
+        /// <summary>One raw QSA indexer key and its last complete pooled block per sequence. Inputs: raw keys
+        /// [128, sequences], F32 norm weight, then each sequence's F16 [256, capacity] cache, scalar I64 write row
+        /// and I32 rotary position of its last complete block. Ip: NeoX rotary width. Fp: RMS epsilon, frequency base,
+        /// frequency scale and attention factor. A consumer schedules the region's sole result as an effect.</summary>
+        BatchedQsaKeys = 55,
+        /// <summary>Store one prepared K/V row into each sequence's own F16 caches. Inputs: F32 K and V rows
+        /// [d, kvHeads, sequences], followed by each sequence's F16 K and V caches and scalar I64 write row.
+        /// The caller schedules the region's sole result as an effect.</summary>
+        BatchedDecodeKvStores = 56,
+        /// <summary>Qwen4 PLE single-token short convolution, causal history update and residual addition.
+        /// Inputs: normalized and gated rows, stream, tap weights, then per-sequence F32 histories.
+        /// Ip: dilation. Result: updated stream rows.</summary>
+        BatchedPleConv = 57,
         /// <summary>Starts an independent shared expert on a CUDA stream. Inputs: x [hidden, rows] and the
         /// gate, up and down weights. Result: the expert's ungated F32 output [hidden, rows].</summary>
         SharedExpertFork = 58,

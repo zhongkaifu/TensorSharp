@@ -96,6 +96,12 @@ namespace TensorSharp.Models
             return step.State(ExtraKeyCache(slot.K, layer, Math.Max(step.Rank, 0)), KvCacheGraphType, 2 * Qsa.Dim, slot.Capacity, 1);
         }
 
+        private static readonly bool BatchedQsaKeysEnabled
+            = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_QSA_KEYS") == "1";
+
+        private readonly record struct QsaKeyWrite(int Rows, int Cache, int WriteRows, int Members, int Table, int LastRows,
+            int Count, int Pools, int Capacity, bool MultiAxis);
+
         /// <summary>Every row's raw indexer key into its sequence's cache, and the blocks the step completes pooled into
         /// their last members' rows, dense or not: a selecting step reads every block's pooled key. At text positions the
         /// writes are one region (<see cref="GraphFusion.QsaKeys"/>), which an executor may run as one kernel (direct CUDA):
@@ -109,7 +115,33 @@ namespace TensorSharp.Models
             const long f = sizeof(float);
             int raw = step.MatMul(LayerName(layer, "indexer.k_proj.weight"), x);   // [d, rows]
             string norm = LayerName(layer, "indexer.k_norm.weight");
-            for (int s = 0; s < step.Sequences; s++)
+            RotarySpec rope = GraphRotary;
+            if (TakesBatchedQsaKeys(step, ratio, d, kvType, rope))
+            {
+                var writes = new QsaKeyWrite[step.Sequences];
+                int[] inputs = new int[2 + 3 * writes.Length];
+                inputs[0] = raw;
+                inputs[1] = step.Weight(norm);
+                for (int s = 0; s < writes.Length; s++)
+                {
+                    var write = Prepare(s);
+                    writes[s] = write;
+                    inputs[2 + 3 * s] = write.Cache;
+                    inputs[3 + 3 * s] = write.WriteRows;
+                    inputs[4 + 3 * s] = write.Table;
+                }
+                step.BeginFused(GraphFusion.BatchedQsaKeys, inputs, stackalloc long[] { rope.Dims },
+                    stackalloc[] { Config.Eps, rope.FreqBase, rope.FreqScale, rope.AttnFactor });
+                int last = -1;
+                for (int s = 0; s < writes.Length; s++)
+                    last = EmitWrite(writes[s], effect: s + 1 < writes.Length);
+                step.EndFused(stackalloc[] { last });
+                step.Effect(last);
+                return;
+            }
+            for (int s = 0; s < step.Sequences; s++) EmitWrite(Prepare(s), effect: true);
+
+            QsaKeyWrite Prepare(int s)
             {
                 int count = step.Counts[s], start = step.Starts[s];
                 Slot slot = step.Slots[s];
@@ -148,13 +180,17 @@ namespace TensorSharp.Models
                     step.RefillOnAdvance(tableInput, () => true);
                     step.RefillOnAdvance(lastInput, () => true);
                 }
+                return new QsaKeyWrite(rows, cache, writeRows, membersInput, tableInput, lastInput, count, n, slot.Capacity, multi);
+            }
 
+            int EmitWrite(QsaKeyWrite plan, bool effect)
+            {
+                var (rows, cache, writeRows, membersInput, tableInput, lastInput, count, n, capacity, multi) = plan;
                 // One region at text positions with blocks to pool: its kernel writes the rows' keys and pools the blocks they
                 // complete (a decode row's, one row in R), reading the rotary positions the ops read.
                 bool region = n > 0 && !multi && step.PositionTable < 0 && !QsaKeysRegionDisabledForTests;
                 if (region)
                 {
-                    RotarySpec rope = GraphRotary;
                     step.BeginFused(GraphFusion.QsaKeys, stackalloc[] { rows, cache, writeRows, step.Weight(norm), tableInput },
                         stackalloc long[] { d, ratio, count <= SmallChunkRows ? 1 : 0, rope.Dims, rope.NeoX ? 2 : 0, rope.OriginalContext },
                         stackalloc[] { Config.Eps, 1f / ratio, rope.FreqBase, rope.FreqScale, rope.ExtFactor, rope.AttnFactor, rope.BetaFast, rope.BetaSlow });
@@ -163,11 +199,12 @@ namespace TensorSharp.Models
                 // [raw | 0]: a row's pooled half is written once its block is complete (llama.cpp's packed rows).
                 int packed = step.Op(GraphOp.Concat, stackalloc[] { step.Cont(rows), step.Op(GraphOp.Scale, stackalloc[] { step.Cont(rows) }, default, stackalloc[] { 0f }) },
                     stackalloc long[] { 0 });
-                step.Effect(step.Op(GraphOp.SetRows, cache, step.Reshape(packed, 2 * d, count, 1), writeRows));
-                if (n <= 0) continue;
+                int rawWrite = step.Op(GraphOp.SetRows, cache, step.Reshape(packed, 2 * d, count, 1), writeRows);
+                step.Effect(rawWrite);
+                if (n <= 0) return rawWrite;
 
                 // The members' raw keys (the cache's raw half, rows of 2d), read after this step's write.
-                int rawHalf = step.View2(cache, d, slot.Capacity, RowBytes(kvType, 2 * d), 0);
+                int rawHalf = step.View2(cache, d, capacity, RowBytes(kvType, 2 * d), 0);
                 int gathered = step.Op(GraphOp.GetRows, rawHalf, membersInput);   // [d, ratio * n]
                 int sum = -1;
                 for (int i = 0; i < ratio; i++)
@@ -184,9 +221,28 @@ namespace TensorSharp.Models
                 int lastRaw = step.Cont(step.View2(gathered, d, n, ratio * d * f, (ratio - 1) * d * f));
                 int row = step.Op(GraphOp.Concat, stackalloc[] { lastRaw, step.Reshape(pooled, d, n) }, stackalloc long[] { 0 });
                 int poolWrite = step.Op(GraphOp.SetRows, cache, step.Reshape(row, 2 * d, n, 1), lastInput);
-                step.Effect(poolWrite);
+                if (effect) step.Effect(poolWrite);
                 if (region) step.EndFused(stackalloc[] { poolWrite });
+                return poolWrite;
             }
+        }
+
+        private bool TakesBatchedQsaKeys(GraphStep step, int ratio, int dim, int kvType, RotarySpec rope)
+        {
+            if (!BatchedQsaKeysEnabled || QsaKeysRegionDisabledForTests || _backend != BackendType.GgmlCuda
+                || step.Degree != 1 || step.Sequences is < 2 or > 16 || step.Rows != step.Sequences || step.RecurrentSnapshots
+                || step.PositionTable >= 0 || AnyExpertLayerOffloaded() || ratio != 4 || dim != 128 || kvType != GraphFormat.F16
+                || !rope.NeoX || rope.Dims > dim || rope.ExtFactor != 0f || rope.FreqFactorsWeight != null)
+                return false;
+            for (int s = 0; s < step.Sequences; s++)
+            {
+                if (step.Counts[s] != 1 || step.First[s] != s || step.Starts[s] + 1 > Ple.QsaBudget) return false;
+                (int first, int pools) = PoolSpan(step, s, ratio);
+                if (pools != 1) return false;
+                (int t, int h, int w) = CellPosition(step, s, first * ratio);
+                if (t != h || t != w) return false;
+            }
+            return true;
         }
 
         /// <summary>Bytes a QSA layer's selection may hold for one prompt step (<see cref="FamilyPromptStepTokens"/>).</summary>
@@ -273,11 +329,18 @@ namespace TensorSharp.Models
 
         private static readonly bool BatchedDenseDecodeAttentionEnabled
             = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_ATTN") == "1";
+        private static readonly bool BatchedDecodeKvStoresEnabled
+            = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1";
 
         protected override bool TakesBatchedDenseDecodeAttention(GraphStep step, int layer)
+            => BatchedDenseDecodeAttentionEnabled && IsGgmlCudaDenseDecode(step);
+
+        protected override bool TakesBatchedDecodeKvStores(GraphStep step, int layer)
+            => BatchedDecodeKvStoresEnabled && IsGgmlCudaDenseDecode(step);
+
+        private bool IsGgmlCudaDenseDecode(GraphStep step)
         {
-            if (!BatchedDenseDecodeAttentionEnabled || _backend != BackendType.GgmlCuda
-                || step.Degree != 1 || step.RecurrentSnapshots || step.PositionTable >= 0)
+            if (_backend != BackendType.GgmlCuda || step.Degree != 1 || step.RecurrentSnapshots || step.PositionTable >= 0)
                 return false;
             for (int s = 0; s < step.Sequences; s++)
                 if (step.Starts[s] + step.Counts[s] > Ple.QsaBudget) return false;

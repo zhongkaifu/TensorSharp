@@ -1,0 +1,28 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// Licensed under the BSD-3-Clause license in the repository root.
+#pragma once
+
+#include "ggml.h"
+#include "ggml-backend.h"
+
+inline constexpr int TSG_BATCHED_QSA_KEYS = 95;
+inline constexpr int TSG_QSA_KEY_SEQUENCES = 16;
+
+struct tsg_qsa_key_batch
+{
+    struct slot
+    {
+        ggml_tensor* cache;
+        ggml_tensor* write_row;
+        ggml_tensor* rotary_position;
+    };
+    int sequences;
+    int rotary_dims;
+    float epsilon;
+    float theta_scale;
+    float frequency_scale;
+    float attention_factor;
+    slot slots[TSG_QSA_KEY_SEQUENCES];
+};
+
+void tsg_qsa_keys_cuda_compute(ggml_tensor* dst, ggml_backend_t backend);

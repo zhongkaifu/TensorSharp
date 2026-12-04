@@ -42,13 +42,20 @@ internal sealed class Qwen4HuggingFacePleTable
         }
     }
 
-    internal unsafe float[] ReadRows(int[] ids)
+    internal float[] ReadRows(int[] ids, float[] destination = null)
     {
-        var output = new float[(long)ids.Length * _width];
+        long elements = (long)ids.Length * _width;
+        if (destination != null && destination.LongLength != elements)
+            throw new ArgumentException("The PLE destination must hold exactly the requested rows.", nameof(destination));
+        var output = destination ?? new float[elements];
         foreach (int id in ids)
             if (id < 0 || id >= _shards[^1].LastRow)
                 throw new InvalidDataException($"Qwen4 PLE row {id} is outside the table.");
-        if (ids.Length > 1)
+        // Decode refills already hold their destination. Walk their small batches directly on
+        // the scheduling thread to avoid ThreadPool dispatch between successive graph launches.
+        if (destination != null && ids.Length <= 256)
+            for (int i = 0; i < ids.Length; i++) CopyRow(ids[i], output.AsSpan(i * _width, _width));
+        else if (ids.Length > 1)
             Parallel.For(0, ids.Length, i => CopyRow(ids[i], output.AsSpan(i * _width, _width)));
         else if (ids.Length == 1)
             CopyRow(ids[0], output);

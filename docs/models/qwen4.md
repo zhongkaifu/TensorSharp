@@ -98,6 +98,22 @@ the kernel and stream organization used by SGLang for Qwen4.
   one-token rows with resident experts.
 - `TS_GGML_CUDA_SHARED_EXPERT_GATE=1` fuses the scalar shared expert gate and
   the addition to the routed output.
+- `TS_GGML_CUDA_BATCHED_QSA_KEYS=1` batches raw F16 indexer-cache writes and
+  pooling of the last complete block for 2–16 single-token text requests
+  inside the dense QSA budget. It requires the d128, ratio-4 indexer.
+- `TS_GGML_CUDA_BATCHED_KV_STORES=1` batches F16 K/V cache writes for the
+  d256, two-KV-head dense decode path at 2–16 requests.
+- `TS_Q4E_CUDA_BATCHED_PLE_CONV=1` batches the causal PLE convolution, history
+  update, and residual for single-token CUDA decode. `TS_Q4E_CUDA_PLE_REFILL=1`
+  refills the existing Safetensors PLE input buffer on replay.
+- `TS_Q4E_CUDA_HC_PIPELINE=1` combines hyper-connection scatter with the next
+  read's normalization when `TS_Q4E_CUDA_HC_READ=1` applies.
+  `TS_Q4E_CUDA_HC_ASYNC_TILES=1` prefetches its BF16 projection tiles.
+- `TS_GGML_CUDA_GDN_GATED_NORM=1` fuses d128 recurrent output normalization
+  and gating across the decode batch.
+- `TS_GGML_CUDA_GREEDY_REDUCE=1` reduces large-vocabulary greedy logits on
+  CUDA and copies the selected IDs back to the host. Equal logits choose the
+  lowest token ID.
 
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF

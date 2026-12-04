@@ -69,6 +69,9 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
         var ple = new Qwen4HuggingFacePleTable(checkpoint);
         float[] pleRows = ple.ReadRows(new[] { 2, 0, 3, 1 });
         Assert.Equal(new[] { 3f, 1f, 4f, 2f }, Enumerable.Range(0, 4).Select(i => pleRows[i * 32]));
+        var refilled = new float[pleRows.Length];
+        Assert.Same(refilled, ple.ReadRows(new[] { 2, 0, 3, 1 }, refilled));
+        Assert.Equal(pleRows, refilled);
         Assert.Throws<InvalidDataException>(() => ple.ReadRows(new[] { 4 }));
 
         GgufTensorInfo gate = checkpoint.Tensors["blk.0.ffn_gate_exps.weight"];

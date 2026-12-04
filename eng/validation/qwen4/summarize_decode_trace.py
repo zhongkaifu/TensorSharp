@@ -46,13 +46,23 @@ def table_rows(db, table, columns, start, end, scope):
 
 
 def category(name):
-    if re.search(r"dsv4_hc|hc_combine_kernel|hc_mix_persistent_kernel", name, re.IGNORECASE):
+    if re.search(r"dsv4_hc|hc_combine_kernel|hc_mix_persistent_kernel|hc_down_split|hc_up_gate_mean|hc_reduce_and_activate|hc_norm_and_inject", name, re.IGNORECASE):
         return "hyperconnection_mix_scatter"
+    if "batched_qsa_store_pool" in name:
+        return "qsa_cache_update"
+    if "batched_decode_kv_store" in name:
+        return "kv_cache_update"
+    if "ple_decode_conv" in name:
+        return "ple_short_convolution"
+    if "greedy_head_tiles" in name or "greedy_head_merge" in name:
+        return "greedy_reduction"
     if re.search(r"lightning_indexer|top_k_mask|qsa_index", name, re.IGNORECASE):
         return "qsa_selection"
     if re.search(r"mul_mat_.*?<\s*(?:\(ggml_type\)\s*)?40\s*[,>]", name):
         return "nvfp4_matrix_multiply"
     if "mul_mat_f<__nv_bfloat162" in name or re.search(r"cutlass::Kernel2<[^>]*gemm_bf16_", name):
+        return "bf16_matrix_multiply"
+    if "shared_expert_bf16_gate_up" in name:
         return "bf16_matrix_multiply"
     if "cutlass::device_kernel" in name and "BlockScaled" in name and "float_e2m1_t" in name:
         return "fp4_blockscaled_matrix_multiply"

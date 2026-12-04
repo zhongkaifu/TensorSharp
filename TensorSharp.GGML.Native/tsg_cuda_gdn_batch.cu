@@ -36,6 +36,32 @@ namespace
         float * window[TSG_GDN_BATCH_MAX];    // [taps - 1, channels] each
     };
 
+    struct PleConvArgs
+    {
+        const float *normed, *gated, *stream, *weight;
+        float* out;
+        int width, history, taps, dilation;
+        float* window[TSG_GDN_BATCH_MAX];
+    };
+
+    // PLE stores its history in rows (one column per thread). Each thread reads its old taps
+    // before sliding its own column forward and writing the normalized row into the history.
+    __global__ void ple_decode_conv(PleConvArgs a)
+    {
+        int col = blockIdx.x * blockDim.x + threadIdx.x;
+        if (col >= a.width) return;
+        int row_index = blockIdx.y * a.width + col;
+        float* past = a.window[blockIdx.y] + col;
+        float x = a.normed[row_index];
+        float sum = past[0] * a.weight[col];
+        for (int t = 1; t < a.taps - 1; t++)
+            sum = __fadd_rn(sum, __fmul_rn(past[t * a.dilation * a.width], a.weight[t * a.width + col]));
+        sum = __fadd_rn(sum, __fmul_rn(x, a.weight[(a.taps - 1) * a.width + col]));
+        for (int i = 1; i < a.history; i++) past[(i - 1) * a.width] = past[i * a.width];
+        past[(a.history - 1) * a.width] = x;
+        a.out[row_index] = a.stream[row_index] + (a.gated[row_index] + sum / (1.0f + expf(-sum)));
+    }
+
     // A thread a channel of a sequence's row: the convolution over [window | row], then the window advanced past the row.
     // Each window element belongs to one thread, which reads it before it writes it.
     template <bool Activate>
@@ -73,6 +99,30 @@ namespace
     };
 
     constexpr int kColsPerWarp = 4;
+
+    // Each warp normalizes one recurrent value head and gates it directly from the projection view.
+    __global__ void gdn_output_norm(const float4* scores, const float4* gate, const float4* weight, float4* out,
+        int heads, int vectors, int64_t gate_head, int64_t gate_row, float eps, bool sigmoid)
+    {
+        constexpr int lanes = 32;
+        const int i = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
+        if (i >= vectors) return;
+        const int lane = threadIdx.x % lanes;
+        const float4 x = scores[i * lanes + lane];
+        const float4 z = gate[(i / heads) * gate_row + (i % heads) * gate_head + lane];
+        const float4 w = weight[lane];
+        float square = x.x * x.x;
+        square += x.y * x.y;
+        square += x.z * x.z;
+        square += x.w * x.w;
+        const float inv = rsqrtf(warp_reduce_sum<lanes>(square) / 128.0f + eps);
+        const auto apply = [=](float y, float g, float gamma) {
+            float s = 1.0f / (1.0f + expf(-g));
+            return (y * inv * gamma) * (sigmoid ? s : g * s);
+        };
+        out[i * lanes + lane] = make_float4(apply(x.x, z.x, w.x), apply(x.y, z.y, w.y),
+                                            apply(x.z, z.z, w.z), apply(x.w, z.w, w.w));
+    }
 
     // Grid (vHeads, n, columns / (kColsPerWarp * warps)), block (32, warps): as ggml's kernel, a warp split into kColsPerWarp
     // segments, each owning one state column and reducing within itself.
@@ -188,9 +238,36 @@ void tsg_gdn_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
     memcpy(&params, dst->op_params, sizeof(params));
     const auto * d = static_cast<const tsg_dsv4_fused_desc *>(params.userdata);
     const auto * b = static_cast<const tsg_gdn_batch *>(d->object);
-    for (int s = 0; s < b->n; s++) GGML_ASSERT(b->leaf[s]->data != nullptr && "a batched delta-net leaf without device memory");
+    if (b != nullptr)
+        for (int s = 0; s < b->n; s++) GGML_ASSERT(b->leaf[s]->data != nullptr && "a batched delta-net leaf without device memory");
     switch (d->kind)
     {
+        case TSG_PLE_DECODE_CONVS:
+        {
+            PleConvArgs a{};
+            a.normed = static_cast<const float*>(dst->src[0]->data);
+            a.gated = static_cast<const float*>(dst->src[1]->data);
+            a.stream = static_cast<const float*>(dst->src[2]->data);
+            a.weight = static_cast<const float*>(dst->src[3]->data);
+            a.out = static_cast<float*>(dst->data);
+            a.width = static_cast<int>(dst->ne[0]);
+            a.taps = static_cast<int>(dst->src[3]->ne[1]);
+            a.dilation = d->i0;
+            a.history = (a.taps - 1) * a.dilation;
+            for (int s = 0; s < b->n; s++) a.window[s] = static_cast<float*>(b->leaf[s]->data);
+            ple_decode_conv<<<dim3(blocks(a.width, 128), b->n), 128, 0, stream>>>(a);
+        } break;
+        case TSG_GDN_DECODE_OUTPUT_NORM:
+        {
+            const ggml_tensor* scores = dst->src[0];
+            const ggml_tensor* gate = dst->src[1];
+            int vectors = static_cast<int>(scores->ne[1] * scores->ne[2]);
+            const dim3 grid(blocks(vectors, 4));
+            gdn_output_norm<<<grid, 128, 0, stream>>>(static_cast<const float4*>(scores->data),
+                static_cast<const float4*>(gate->data), static_cast<const float4*>(dst->src[2]->data),
+                static_cast<float4*>(dst->data), static_cast<int>(scores->ne[1]), vectors,
+                gate->nb[1] / sizeof(float4), gate->nb[2] / sizeof(float4), d->f0, d->i0 != 0);
+        } break;
         case TSG_GDN_DECODE_CONVS:
         case TSG_GDN_DECODE_ACTIVATED_CONVS:
         {

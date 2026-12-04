@@ -465,6 +465,8 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     # ggml-cuda's graph table as ggml-cuda sees it (its directory alone defines GGML_CUDA_USE_GRAPHS; GGML_CUDA_GRAPHS is on).
     set_source_files_properties(tsg_cuda_graph_keys.cu PROPERTIES COMPILE_DEFINITIONS GGML_CUDA_USE_GRAPHS)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_decode_attention.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_qsa_keys.cu tsg_cuda_kv_store_batch.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_greedy_head.cu)
     # MiniMax-H3's wide Q4_K projections on cuBLAS BF16 (tsg_cuda_q4k_gemm.cu).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q4k_gemm.cu)
     # MiniMax-H3's fused DiT stages: attention prep, modulation, gated residual (tsg_cuda_h3_fused.cu).

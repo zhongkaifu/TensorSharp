@@ -19,6 +19,7 @@
 
 #include <cuda_bf16.h>
 #include <mma.h>
+#include <cstdlib>
 #include <cstring>
 
 namespace
@@ -49,10 +50,12 @@ namespace
         return warp_sums[0];
     }
 
-    // One CTA per residual stream per row. The inject projection uses F32 normalized activations, as in the graph
-    // being replaced. Its small per-stream partials are reduced alongside the down projection.
+    // One CTA per residual stream per row. In the scatter variant, keep the F32 residual for the next
+    // scatter and use the same registers to start its read. The inject projection uses F32 normalization.
+    template <bool Scatter>
     __global__ void hc_norm_and_inject(const float* x, const float* gamma, const Bf16* inject_weights,
-                                      Bf16* norm, float* inject_parts, int rows, float eps)
+                                      Bf16* norm, float* inject_parts, int rows, float eps, const float* block,
+                                      const float* previous_inject, float* residual)
     {
         const int row = blockIdx.x;
         const int group = blockIdx.y;
@@ -66,16 +69,29 @@ namespace
         x += row * width + group_offset;
         gamma += group_offset;
         inject_weights += group_offset;
+        float gate = 0.0f;
+        if constexpr (Scatter)
+        {
+            gate = 2.0f * (1.0f / (1.0f + expf(-previous_inject[row * groups + group] * (1.0f / groups))));
+            block += row * hidden;
+            residual += row * width + group_offset;
+        }
         float x_values[hidden / threads];
         float ss = 0.0f;
 #pragma unroll
         for (int v = 0; v < hidden / threads; ++v)
         {
-            x_values[v] = x[v * threads + threadIdx.x];
+            const int i = v * threads + threadIdx.x;
+            x_values[v] = x[i];
+            if constexpr (Scatter)
+            {
+                x_values[v] = fmaf(block[i], gate, x_values[v]);
+                residual[i] = x_values[v];
+            }
             ss += x_values[v] * x_values[v];
         }
-        __shared__ float scratch[groups + 1][warps];
-        const float inv_rms = rsqrtf(block_sum(ss, scratch[0]) / hidden + eps);
+        __shared__ float rms_warps[warps];
+        const float inv_rms = rsqrtf(block_sum(ss, rms_warps) / hidden + eps);
         float sums[groups] = {};
 #pragma unroll
         for (int v = 0; v < hidden / threads; ++v)
@@ -87,11 +103,20 @@ namespace
             for (int c = 0; c < groups; ++c)
                 sums[c] += xn * __bfloat162float(inject_weights[c * width + i]);
         }
+        __shared__ float inject_warps[groups][warps];
+        const int lane = threadIdx.x % warp;
+        const int w = threadIdx.x / warp;
 #pragma unroll
         for (int c = 0; c < groups; ++c)
         {
-            const float part = block_sum(sums[c], scratch[c + 1]);
-            if (threadIdx.x == 0) inject_parts[(row * groups + group) * groups + c] = part;
+            const float part = warp_reduce_sum<warp>(sums[c]);
+            if (lane == 0) inject_warps[c][w] = part;
+        }
+        __syncthreads();
+        if (w < groups)
+        {
+            const float part = warp_reduce_sum<warp>(lane < warps ? inject_warps[w][lane] : 0.0f);
+            if (lane == 0) inject_parts[(row * groups + group) * groups + w] = part;
         }
     }
 
@@ -101,9 +126,27 @@ namespace
     using TileB = wmma::fragment<wmma::matrix_b, tile, tile, tile, Bf16, wmma::col_major>;
     using TileOut = wmma::fragment<wmma::accumulator, tile, tile, tile, float>;
 
+    template <bool Async>
     __device__ __forceinline__ void copy_bf16_vector(Bf16* dst, const Bf16* src)
     {
-        *reinterpret_cast<int4*>(dst) = *reinterpret_cast<const int4*>(src);
+        if constexpr (Async)
+        {
+            const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(shared), "l"(src) : "memory");
+        }
+        else
+            *reinterpret_cast<int4*>(dst) = *reinterpret_cast<const int4*>(src);
+    }
+
+    __device__ __forceinline__ void hc_commit_tile()
+    {
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+
+    template <int Remaining>
+    __device__ __forceinline__ void hc_wait_tile()
+    {
+        asm volatile("cp.async.wait_group %0;\n" :: "n"(Remaining) : "memory");
     }
 
     // Both operands are held as contiguous reduction vectors in shared memory. The physically row-major weight
@@ -121,10 +164,35 @@ namespace
             wmma::mma_sync(out, a, b, out);
         }
     }
+
+    constexpr int up_stride = up_chunk + tile;
+    constexpr int up_tile_values = (max_rows + groups * cols_per_cta) * up_stride;
+
+    template <bool Async>
+    __device__ __forceinline__ void load_up_tile(Bf16* storage, const Bf16* lo, const Bf16* weights, int n, int k)
+    {
+        constexpr int vectors_per_row = up_chunk / vec;
+        Bf16* tile_w = storage + max_rows * up_stride;
+        for (int v = threadIdx.x; v < max_rows * vectors_per_row; v += threads)
+        {
+            const int row = v / vectors_per_row;
+            const int col = v % vectors_per_row * vec;
+            copy_bf16_vector<Async>(storage + row * up_stride + col, lo + row * rank + k + col);
+        }
+        for (int v = threadIdx.x; v < groups * cols_per_cta * vectors_per_row; v += threads)
+        {
+            const int col = v / vectors_per_row;
+            const int out = (col / cols_per_cta) * hidden + n + col % cols_per_cta;
+            const int j = v % vectors_per_row * vec;
+            copy_bf16_vector<Async>(tile_w + col * up_stride + j, weights + out * rank + k + j);
+        }
+        if constexpr (Async) hc_commit_tile();
+    }
 #endif
 
     // CTA [16 rows, 32 rank columns, 256 reduction elements]. Four warps split K inside the CTA for each
     // group of 16 columns. Separate CTAs split the full 8192-element reduction across the device.
+    template <bool Async>
     __global__ void hc_down_split(const Bf16* norm, const Bf16* weights, float* partials)
     {
 #if __CUDA_ARCH__ >= 800
@@ -139,13 +207,18 @@ namespace
         {
             const int row = v / vectors_per_row;
             const int col = v % vectors_per_row * vec;
-            copy_bf16_vector(tile_x + row * stride + col, norm + row * width + k + col);
+            copy_bf16_vector<Async>(tile_x + row * stride + col, norm + row * width + k + col);
         }
         for (int v = threadIdx.x; v < cols_per_cta * vectors_per_row; v += threads)
         {
             const int col = v / vectors_per_row;
             const int j = v % vectors_per_row * vec;
-            copy_bf16_vector(tile_w + col * stride + j, weights + (n + col) * width + k + j);
+            copy_bf16_vector<Async>(tile_w + col * stride + j, weights + (n + col) * width + k + j);
+        }
+        if constexpr (Async)
+        {
+            hc_commit_tile();
+            hc_wait_tile<0>();
         }
         __syncthreads();
         const int w = threadIdx.x / warp;
@@ -194,35 +267,40 @@ namespace
 
     // Keep the same 32 hidden columns from all four streams in one CTA, so the four sigmoid-weighted
     // products are consumed by the mean epilogue instead of materializing [8192, rows] gates.
+    template <bool Async>
     __global__ void hc_up_gate_mean(const Bf16* lo, const Bf16* weights, const Bf16* norm, float* mixed, int rows)
     {
 #if __CUDA_ARCH__ >= 800
-        constexpr int stride = up_chunk + tile;
-        constexpr int vectors_per_row = up_chunk / vec;
-        __shared__ __align__(32) Bf16 tile_x[max_rows * stride], tile_w[groups * cols_per_cta * stride];
-        __shared__ __align__(32) float tile_out[warps * tile * tile];
+        // The async variant prefetches the next rank slice while Tensor Cores consume the current
+        // one. Reuse the staging storage for the epilogue to keep the static allocation below 48 KiB.
+        __shared__ __align__(32) Bf16 tiles[(Async ? 2 : 1) * up_tile_values];
+        __shared__ __align__(32) float separate_out[Async ? 1 : warps * tile * tile];
+        float* tile_out = Async ? reinterpret_cast<float*>(tiles) : separate_out;
         const int n = blockIdx.x * cols_per_cta;
         const int w = threadIdx.x / warp;
         TileOut acc;
         wmma::fill_fragment(acc, 0.0f);
+        if constexpr (Async) load_up_tile<true>(tiles, lo, weights, n, 0);
 #pragma unroll
         for (int k = 0; k < rank; k += up_chunk)
         {
-            for (int v = threadIdx.x; v < max_rows * vectors_per_row; v += threads)
+            Bf16* current = tiles;
+            if constexpr (Async)
             {
-                const int row = v / vectors_per_row;
-                const int col = v % vectors_per_row * vec;
-                copy_bf16_vector(tile_x + row * stride + col, lo + row * rank + k + col);
+                const int stage = (k / up_chunk) % 2;
+                current += stage * up_tile_values;
+                if (k + up_chunk < rank)
+                {
+                    load_up_tile<true>(tiles + (1 - stage) * up_tile_values, lo, weights, n, k + up_chunk);
+                    hc_wait_tile<1>();
+                }
+                else
+                    hc_wait_tile<0>();
             }
-            for (int v = threadIdx.x; v < groups * cols_per_cta * vectors_per_row; v += threads)
-            {
-                const int col = v / vectors_per_row;
-                const int out = (col / cols_per_cta) * hidden + n + col % cols_per_cta;
-                const int j = v % vectors_per_row * vec;
-                copy_bf16_vector(tile_w + col * stride + j, weights + out * rank + k + j);
-            }
+            else
+                load_up_tile<false>(current, lo, weights, n, k);
             __syncthreads();
-            hc_mma<up_chunk, stride>(acc, tile_x, tile_w + w * tile * stride);
+            hc_mma<up_chunk, up_stride>(acc, current, current + (max_rows + w * tile) * up_stride);
             __syncthreads();
         }
         wmma::store_matrix_sync(tile_out + w * tile * tile, acc, tile, wmma::mem_row_major);
@@ -265,16 +343,47 @@ void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
     CUDA_CHECK(cudaSetDevice(ctx->device));
     const cudaStream_t stream = ctx->stream(ctx->device, 0);
     float* buffer = static_cast<float*>(dst->data);
-    auto* norm = reinterpret_cast<Bf16*>(buffer + norm_offset);
+    const auto f32 = [](const ggml_tensor* t) { return static_cast<const float*>(t->data); };
+    const auto bf16 = [](const ggml_tensor* t) { return static_cast<const Bf16*>(t->data); };
+    if (d->kind == scatter_kind)
+    {
+        hc_norm_and_inject<true><<<dim3(max_rows, groups), threads, 0, stream>>>(f32(dst->src[0]), f32(dst->src[3]),
+            bf16(dst->src[4]), reinterpret_cast<Bf16*>(buffer + scatter_norm_offset), buffer + scatter_inject_part_offset,
+            rows, d->f0, f32(dst->src[1]), f32(dst->src[2]), buffer);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const Bf16* norm;
+    const float* inject_parts;
+    if (dst->src[5] != nullptr)
+    {
+        const auto* scattered = f32(dst->src[5]);
+        norm = reinterpret_cast<const Bf16*>(scattered + scatter_norm_offset);
+        inject_parts = scattered + scatter_inject_part_offset;
+    }
+    else
+    {
+        auto* norm_out = reinterpret_cast<Bf16*>(buffer + norm_offset);
+        auto* inject_out = buffer + inject_part_offset;
+        hc_norm_and_inject<false><<<dim3(max_rows, groups), threads, 0, stream>>>(f32(dst->src[0]), f32(dst->src[1]),
+            bf16(dst->src[3]), norm_out, inject_out, rows, d->f0, nullptr, nullptr, nullptr);
+        norm = norm_out;
+        inject_parts = inject_out;
+    }
     auto* lo = reinterpret_cast<Bf16*>(buffer + lo_offset);
-    const auto* down = static_cast<const Bf16*>(dst->src[2]->data);
-    const auto* inject = static_cast<const Bf16*>(dst->src[3]->data);
-    const auto* up = static_cast<const Bf16*>(dst->src[4]->data);
-    hc_norm_and_inject<<<dim3(max_rows, groups), threads, 0, stream>>>(static_cast<const float*>(dst->src[0]->data),
-        static_cast<const float*>(dst->src[1]->data), inject, norm, buffer + inject_part_offset, rows, d->f0);
-    hc_down_split<<<dim3(rank / cols_per_cta, down_splits), threads, 0, stream>>>(norm, down, buffer + down_offset);
-    hc_reduce_and_activate<<<max_rows, rank, 0, stream>>>(buffer + down_offset, buffer + inject_part_offset, lo,
-        buffer + inject_offset, rows);
-    hc_up_gate_mean<<<hidden / cols_per_cta, threads, 0, stream>>>(lo, up, norm, buffer, rows);
+    static const bool async_tiles = [] {
+        const char* opt = std::getenv("TS_Q4E_CUDA_HC_ASYNC_TILES");
+        return opt != nullptr && std::strcmp(opt, "1") == 0;
+    }();
+    const dim3 down_grid(rank / cols_per_cta, down_splits);
+    if (async_tiles)
+        hc_down_split<true><<<down_grid, threads, 0, stream>>>(norm, bf16(dst->src[2]), buffer + down_offset);
+    else
+        hc_down_split<false><<<down_grid, threads, 0, stream>>>(norm, bf16(dst->src[2]), buffer + down_offset);
+    hc_reduce_and_activate<<<max_rows, rank, 0, stream>>>(buffer + down_offset, inject_parts, lo, buffer + inject_offset, rows);
+    if (async_tiles)
+        hc_up_gate_mean<true><<<hidden / cols_per_cta, threads, 0, stream>>>(lo, bf16(dst->src[4]), norm, buffer, rows);
+    else
+        hc_up_gate_mean<false><<<hidden / cols_per_cta, threads, 0, stream>>>(lo, bf16(dst->src[4]), norm, buffer, rows);
     CUDA_CHECK(cudaGetLastError());
 }

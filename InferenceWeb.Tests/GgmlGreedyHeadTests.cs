@@ -30,6 +30,10 @@ public sealed class GgmlGreedyHeadTests
 
     public GgmlGreedyHeadTests(ITestOutputHelper output) => _output = output;
 
+    private static bool UsesCudaReduction(GgmlBackendType backend, int vocab) =>
+        backend == GgmlBackendType.Cuda && vocab >= 4096 &&
+        Environment.GetEnvironmentVariable("TS_GGML_CUDA_GREEDY_REDUCE") == "1";
+
     /// <summary>TokenSampler.ArgmaxScalar.</summary>
     private static int HostArgmax(float[] v)
     {
@@ -200,7 +204,7 @@ public sealed class GgmlGreedyHeadTests
                 Assert.True(expected == (int)plan.Outputs[0][r],
                     $"{backend} vocab {vocab}, row {r} ({rows[r].Name}): id {plan.Outputs[0][r]}, the host's argmax over the masked row {expected}");
             }
-            Assert.Equal(expectedFull, readInFull);
+            Assert.Equal(UsesCudaReduction(backend, vocab) ? 0 : expectedFull, readInFull);
             _output.WriteLine($"{backend} vocab {vocab} masked: {n} rows, {readInFull} read in full");
         }
         finally
@@ -220,6 +224,13 @@ public sealed class GgmlGreedyHeadTests
         GgmlBackendType backend = TestGates.PinnedGgmlBackendType;
         GgmlBasicOps.EnsureBackendAvailable(backend);
         List<(string Name, float[] Row)> rows = Rows(vocab);
+        if (UsesCudaReduction(backend, vocab))
+        {
+            // A split across CUDA tiles can contain values that float comparisons would flush to zero.
+            var subnormal = new float[vocab];
+            subnormal[^1] = float.Epsilon;
+            rows.Add(("subnormal above zero", subnormal));
+        }
         int n = rows.Count;
         var logits = new float[(long)vocab * n];
         for (int r = 0; r < n; r++) Array.Copy(rows[r].Row, 0, logits, (long)r * vocab, vocab);
@@ -246,7 +257,7 @@ public sealed class GgmlGreedyHeadTests
                         $"{backend} vocab {vocab} run {run}, row {r} ({rows[r].Name}): id {plan.Outputs[0][r]}, the host's argmax {expected}");
                 }
                 // Rows whose candidates cannot decide (every one ties, or a NaN or infinity) and only those were read in full.
-                Assert.Equal(expectedFull, readInFull);
+                Assert.Equal(UsesCudaReduction(backend, vocab) ? 0 : expectedFull, readInFull);
                 _output.WriteLine($"{backend} vocab {vocab} run {run}: {n} rows, {readInFull} read in full");
             }
         }

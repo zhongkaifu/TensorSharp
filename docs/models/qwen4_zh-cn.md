@@ -80,6 +80,17 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 - `TS_Q4E_CUDA_MOE_OVERLAP=1` 在 Blackwell 上以 CUDA 图捕获执行 9 至 16 路单
   token 解码时，将 BF16 共享专家与路由专家安排在不同流上。此路径适用专家常驻显存的配置。
 - `TS_GGML_CUDA_SHARED_EXPERT_GATE=1` 将共享专家的标量门控和路由输出的加法融合。
+- `TS_GGML_CUDA_BATCHED_QSA_KEYS=1` 在 QSA 稠密预算内，为 2 至 16 路单 token 文本请求
+  批量写入 F16 索引器缓存并聚合最近完整块。此路径适用于维度 128、聚合比率 4 的索引器。
+- `TS_GGML_CUDA_BATCHED_KV_STORES=1` 为每步 2 至 16 路、维度 256、两个 KV 头的稠密解码
+  批量写入 F16 K/V 缓存。
+- `TS_Q4E_CUDA_BATCHED_PLE_CONV=1` 批处理 CUDA 单 token 解码的 PLE 因果卷积、历史更新和残差。
+  `TS_Q4E_CUDA_PLE_REFILL=1` 在回放时直接填充已有的 Safetensors PLE 输入缓冲区。
+- `TS_Q4E_CUDA_HC_PIPELINE=1` 在 `TS_Q4E_CUDA_HC_READ=1` 生效时，将超连接的散射与下一次
+  读取的归一化合并。`TS_Q4E_CUDA_HC_ASYNC_TILES=1` 为该路径预取 BF16 投影块。
+- `TS_GGML_CUDA_GDN_GATED_NORM=1` 融合批量解码中维度 128 的循环层输出归一化和门控。
+- `TS_GGML_CUDA_GREEDY_REDUCE=1` 在 CUDA 上归约大词表的贪心 logits，并将选中的 ID 回传给主机。
+  logits 相等时选择较小的 token ID。
 
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。

@@ -16,15 +16,18 @@ public sealed class GgmlCudaHcReadTests(ITestOutputHelper output)
     private const float Eps = 1e-6f;
 
     [CudaTheory(GgmlBackend = BackendType.GgmlCuda)]
-    [InlineData(9, true)]
-    [InlineData(16, true)]
-    [InlineData(16, false)]
-    [InlineData(17, true)]
-    public unsafe void CopiesTheIndependentHcReadOnReplay(int rows, bool decode)
+    [InlineData(9, true, false)]
+    [InlineData(16, true, false)]
+    [InlineData(16, false, false)]
+    [InlineData(17, true, false)]
+    [InlineData(9, true, true)]
+    [InlineData(16, true, true)]
+    public unsafe void CopiesTheIndependentHcReadOnReplay(int rows, bool decode, bool prepare)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         bool enabled = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_HC_READ") == "1";
         bool expectFusion = enabled && decode && rows <= 16 && CudaDevice.GetDevice(0).ComputeCapabilityMajor == 12;
+        bool expectPrepare = prepare && expectFusion && Environment.GetEnvironmentVariable("TS_Q4E_CUDA_HC_PIPELINE") == "1";
 
         var random = new Random(448);
         float Value(float amplitude) => (random.NextSingle() * 2 - 1) * amplitude;
@@ -38,6 +41,9 @@ public sealed class GgmlCudaHcReadTests(ITestOutputHelper output)
         float[] x = new float[rows * Width], gamma = new float[Width];
         var mixed = new float[rows * Hidden];
         var inject = new float[rows * Groups];
+        float[] block = prepare ? new float[rows * Hidden] : null;
+        float[] previousInject = prepare ? new float[rows * Groups] : null;
+        float[] residual = prepare ? new float[x.Length] : x;
         ushort[] down = Weight(Width * Rank, 0.07f), injectWeight = Weight(Width * Groups, 0.02f), up = Weight(Rank * Width, 0.25f);
         for (int i = 0; i < gamma.Length; i++) gamma[i] = 1 + Value(0.3f);
 
@@ -55,42 +61,83 @@ public sealed class GgmlCudaHcReadTests(ITestOutputHelper output)
         int j = Input(GgmlType.BF16, bytes[3], stackalloc long[] { Width, Groups });
         int u = Input(GgmlType.BF16, bytes[4], stackalloc long[] { Rank, Width });
         int[] inputs = [src, normWeight, d, j, u];
-        Assert.Equal(expectFusion, graph.FusedBegin((int)GraphFusion.HcRead, inputs,
-            stackalloc long[] { Hidden, Groups, Rank, decode ? 1 : 0 }, stackalloc[] { Eps }));
         int Reshape(int node, params long[] shape) => graph.Op(GgmlGraphOp.Reshape, stackalloc[] { node }, shape);
-        int Scale(int node) => graph.Op(GgmlGraphOp.Scale, stackalloc[] { node }, default, stackalloc[] { 1f / Groups });
+        int Scale(int node, float value) => graph.Op(GgmlGraphOp.Scale, stackalloc[] { node }, default, stackalloc[] { value });
+        if (prepare)
+        {
+            long bb = block.LongLength * sizeof(float), pp = previousInject.LongLength * sizeof(float);
+            int nextBlock = Input(GgmlType.F32, bb, stackalloc long[] { Hidden, rows });
+            int prev = Input(GgmlType.F32, pp, stackalloc long[] { Groups, rows });
+            inputs = [..inputs, nextBlock, prev];
+            bytes = [..bytes, bb, pp];
+            Assert.Equal(expectPrepare, graph.FusedBegin((int)GraphFusion.HcScatter, stackalloc[] { src, nextBlock, prev, normWeight, j },
+                stackalloc long[] { Hidden, Groups }, stackalloc[] { Eps }));
+            int gate = Scale(graph.Op(GgmlGraphOp.Sigmoid, Scale(prev, 1f / Groups)), 2f);
+            int scaled = graph.Op(GgmlGraphOp.MulMat, Reshape(nextBlock, 1, Hidden, rows), Reshape(gate, 1, Groups, rows));
+            src = graph.Op(GgmlGraphOp.Add, src, Reshape(scaled, Width, rows));
+            graph.FusedEnd(stackalloc[] { src });
+        }
+        Assert.Equal(expectFusion, graph.FusedBegin((int)GraphFusion.HcRead, stackalloc[] { src, normWeight, d, j, u },
+            stackalloc long[] { Hidden, Groups, Rank, decode ? 1 : 0 }, stackalloc[] { Eps }));
         int grouped = Reshape(src, Hidden, Groups, rows);
         int norm = graph.Op(GgmlGraphOp.RmsNorm, stackalloc[] { grouped }, default, stackalloc[] { Eps });
         int xn = Reshape(graph.Op(GgmlGraphOp.Mul, norm, Reshape(normWeight, Hidden, Groups)), Width, rows);
-        int lo = graph.Op(GgmlGraphOp.Silu, Scale(graph.Op(GgmlGraphOp.MulMat, d, xn)));
+        int lo = graph.Op(GgmlGraphOp.Silu, Scale(graph.Op(GgmlGraphOp.MulMat, d, xn), 1f / Groups));
         int gates = graph.Op(GgmlGraphOp.MulMat, u, lo);
         int gated = graph.Op(GgmlGraphOp.Mul, xn, graph.Op(GgmlGraphOp.Sigmoid, gates));
         int Group(int c) => graph.Op(GgmlGraphOp.View, stackalloc[] { gated },
             stackalloc long[] { 2, Hidden, rows, 1, 1, Width * sizeof(float), 0, 0, c * Hidden * sizeof(float) });
         int sum = Group(0);
         for (int c = 1; c < Groups; c++) sum = graph.Op(GgmlGraphOp.Add, sum, Group(c));
-        int mixedNode = Scale(sum), injectNode = graph.Op(GgmlGraphOp.MulMat, j, xn);
+        int mixedNode = Scale(sum, 1f / Groups), injectNode = graph.Op(GgmlGraphOp.MulMat, j, xn);
         graph.FusedEnd(stackalloc[] { mixedNode, injectNode });
 
-        fixed (float* xx = x, gg = gamma, mm = mixed, ii = inject)
+        fixed (float* xx = x, gg = gamma, mm = mixed, ii = inject, rr = residual, bb = block, pp = previousInject)
         fixed (ushort* dd = down, jj = injectWeight, uu = up)
         {
             IntPtr[] data = [(IntPtr)xx, (IntPtr)gg, (IntPtr)dd, (IntPtr)jj, (IntPtr)uu];
+            if (prepare)
+            {
+                data = [..data, (IntPtr)bb, (IntPtr)pp];
+                graph.Output(src, (IntPtr)rr, residual.LongLength * sizeof(float));
+            }
             graph.Output(mixedNode, (IntPtr)mm, mixed.LongLength * sizeof(float));
             graph.Output(injectNode, (IntPtr)ii, inject.LongLength * sizeof(float));
             for (int run = 0; run < 3; run++)
             {
                 for (int i = 0; i < x.Length; i++) x[i] = run == 1 ? -x[i] : Value(2f);
+                if (prepare)
+                {
+                    for (int i = 0; i < block.Length; i++) block[i] = Value(0.25f);
+                    for (int i = 0; i < previousInject.Length; i++) previousInject[i] = Value(5f);
+                }
                 Assert.True(graph.Run(inputs, data, bytes), GgmlBasicOps.LastNativeError());
                 foreach (int row in new[] { 0, rows - 1 })
                 {
+                    if (prepare)
+                    {
+                        float[] scatter = ScatterReference(x.AsSpan(row * Width, Width), block.AsSpan(row * Hidden, Hidden),
+                            previousInject.AsSpan(row * Groups, Groups));
+                        Check(residual.AsSpan(row * Width, Width), scatter, 1e-6f, "scatter", run, row);
+                    }
                     (float[] mixReference, float[] injectReference) =
-                        Reference(x.AsSpan(row * Width, Width), gamma, down, injectWeight, up, expectFusion);
+                        Reference(residual.AsSpan(row * Width, Width), gamma, down, injectWeight, up, expectFusion);
                     Check(mixed.AsSpan(row * Hidden, Hidden), mixReference, expectFusion ? 2e-4f : 7e-3f, "mix", run, row);
                     Check(inject.AsSpan(row * Groups, Groups), injectReference, expectFusion ? 2e-5f : 7e-3f, "inject", run, row);
                 }
             }
         }
+    }
+
+    private static float[] ScatterReference(ReadOnlySpan<float> stream, ReadOnlySpan<float> block, ReadOnlySpan<float> inject)
+    {
+        var residual = new float[Width];
+        for (int c = 0; c < Groups; c++)
+        {
+            float gain = 2f / (1f + MathF.Exp(-inject[c] / Groups));
+            for (int i = 0; i < Hidden; i++) residual[c * Hidden + i] = MathF.FusedMultiplyAdd(block[i], gain, stream[c * Hidden + i]);
+        }
+        return residual;
     }
 
     private void Check(ReadOnlySpan<float> actual, ReadOnlySpan<float> expected, float tolerance, string part, int run, int row)

@@ -34,6 +34,8 @@ enum tsg_gdn_kind : int32_t
     TSG_GDN_DECODE_SCANS = 91,
     TSG_GDN_DECODE_ACTIVATED_CONVS = 92,
     TSG_GDN_DECODE_PACKED_SCANS = 93,
+    TSG_GDN_DECODE_OUTPUT_NORM = 100,
+    TSG_PLE_DECODE_CONVS = 105,
 };
 
 // The most sequences one node takes.

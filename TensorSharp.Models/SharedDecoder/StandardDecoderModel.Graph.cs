@@ -1149,31 +1149,36 @@ namespace TensorSharp.Models
 
         private static bool SameBound(object[] kept, Slot[] slots)
         {
-            object[] now = BoundStorages(slots);
-            if (kept == null || now.Length != kept.Length) return false;
-            for (int i = 0; i < now.Length; i += 2)
-                if (!ReferenceEquals(now[i], kept[i]) || !Equals(now[i + 1], kept[i + 1])) return false;
-            return true;
+            if (kept == null) return false;
+            int i = 0;
+            foreach (Slot slot in slots)
+                foreach (Tensor t in EnumerateWrittenTensors(slot))
+                {
+                    if (i + 1 >= kept.Length || !ReferenceEquals(t.Storage, kept[i]) || t.StorageOffset != (long)kept[i + 1])
+                        return false;
+                    i += 2;
+                }
+            return i == kept.Length;
         }
 
         /// <summary>The tensors a decode step of <paramref name="slot"/> writes in place: its K/V caches and recurrent states.</summary>
-        private static List<Tensor> WrittenTensors(Slot slot)
+        private static List<Tensor> WrittenTensors(Slot slot) => new(EnumerateWrittenTensors(slot));
+
+        private static IEnumerable<Tensor> EnumerateWrittenTensors(Slot slot)
         {
-            var written = new List<Tensor>();
             foreach (Tensor[][] caches in new[] { slot.K, slot.V })
                 if (caches != null)
                     foreach (Tensor[] layer in caches)
                         if (layer != null)
                             foreach (Tensor t in layer)
-                                if (t != null) written.Add(t);
+                                if (t != null) yield return t;
             if (slot.Recurrent != null)
                 foreach (RecurrentState[] layer in slot.Recurrent)
                     if (layer != null)
                         foreach (RecurrentState state in layer)
                             if (state?.GraphTensors is { } tensors)
                                 foreach (Tensor t in tensors)
-                                    if (t != null) written.Add(t);
-            return written;
+                                    if (t != null) yield return t;
         }
 
         /// <summary>
@@ -3336,6 +3341,9 @@ namespace TensorSharp.Models
         /// <summary>Whether the layer's repeatable single-query decode attends a dense window on every sequence.</summary>
         protected virtual bool TakesBatchedDenseDecodeAttention(GraphStep step, int layer) => false;
 
+        /// <summary>Whether the layer may store its one-row decode batch's K/V in one dispatch.</summary>
+        protected virtual bool TakesBatchedDecodeKvStores(GraphStep step, int layer) => false;
+
         /// <summary>Tests: several sequences' verify windows run as their ops one sequence at a time, not as one region
         /// (<see cref="GraphFusion.SequenceAttentions"/>).</summary>
         internal bool SequenceAttentionRegionsDisabledForTests { get; set; }
@@ -3503,13 +3511,42 @@ namespace TensorSharp.Models
             int attn = -1;
             // Several sequences' outputs, joined after the loop (JoinSequenceRows).
             var parts = n > 1 && !LegacyBatchedJoinForTests ? new List<int>(n) : null;
-            bool batchDense = parts != null && n <= 16 && rows == n && d == 256 && dv == d && heads == 16 && kvHeads == 2
-                && kvType == GraphFormat.F16 && sinks < 0 && !prep && !preps && !keepForSharers && !AnyExpertLayerOffloaded()
-                && TakesBatchedDenseDecodeAttention(step, layer);
-            for (int s = 0; batchDense && s < n; s++)
-                batchDense = step.Counts[s] == 1 && step.First[s] == s && !RingWrapped(layer, step.Starts[s], 1);
+            bool canBatchDense = parts != null && n <= 16 && rows == n && d == 256 && dv == d && heads == 16 && kvHeads == 2
+                && kvType == GraphFormat.F16 && sinks < 0 && !prep && !preps && !keepForSharers && !AnyExpertLayerOffloaded();
+            bool batchDense = canBatchDense && TakesBatchedDenseDecodeAttention(step, layer);
+            bool batchStores = canBatchDense && TakesBatchedDecodeKvStores(step, layer);
+            for (int s = 0; (batchDense || batchStores) && s < n; s++)
+                if (step.Counts[s] != 1 || step.First[s] != s || RingWrapped(layer, step.Starts[s], 1))
+                    batchDense = batchStores = false;
             var denseWindows = batchDense ? new int[1 + 3 * n] : null;
             if (batchDense) denseWindows[0] = q;
+            if (batchStores)
+            {
+                var stores = new int[2 + 3 * n];
+                stores[0] = k;
+                stores[1] = v;
+                for (int s = 0; s < n; s++)
+                {
+                    Slot slot = step.Slots[s];
+                    int cells = CacheCells(layer, slot.Capacity);
+                    stores[2 + 3 * s] = step.State(slot.K[layer][step.RankIndex], kvType, d, cells, kvHeads);
+                    stores[3 + 3 * s] = step.State(slot.V[layer][step.RankIndex], kvType, dv, cells, kvHeads);
+                    stores[4 + 3 * s] = step.WriteRows(step.Starts[s], 1, s);
+                }
+                step.BeginFused(GraphFusion.BatchedDecodeKvStores, stores);
+                int lastStore = -1;
+                for (int s = 0; s < n; s++)
+                {
+                    int ks = step.View3(k, d, 1, kvHeads, d * f, d * f, (long)s * d * kvHeads * f);
+                    int vs = step.View3(v, dv, 1, kvHeads, dv * f, dv * f, (long)s * dv * kvHeads * f);
+                    int row = stores[4 + 3 * s];
+                    step.Effect(step.Op(GraphOp.SetRows, stores[2 + 3 * s], ks, row));
+                    lastStore = step.Op(GraphOp.SetRows, stores[3 + 3 * s], vs, row);
+                    if (s + 1 < n) step.Effect(lastStore);
+                }
+                step.EndFused(stackalloc[] { lastStore });
+                step.Effect(lastStore);
+            }
             // Several sequences' verify windows (each written by index into its own caches, none a prompt chunk or past a ring's
             // first lap): one region an executor may run at its end, launching every sequence's attention together
             // (GraphFusion.SequenceAttentions); a family's own window regions keep theirs.
@@ -3619,7 +3656,7 @@ namespace TensorSharp.Models
                     // computed as a decode row is and a window bucket replays the same graph.
                     // (Several sequences' prep region wrote every sequence's rows.)
                     int rowsAt = preps ? prepRows[s] : step.WriteRows(start, count, s);
-                    if (!preps)
+                    if (!preps && !batchStores)
                     {
                         step.Effect(step.Op(GraphOp.SetRows, ck, kFresh, rowsAt));
                         step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));

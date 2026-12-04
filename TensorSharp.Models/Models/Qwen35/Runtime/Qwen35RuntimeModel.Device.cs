@@ -239,6 +239,7 @@ namespace TensorSharp.Models
             protected readonly Func<Tensor, IntPtr> _hostPointer;
             protected readonly IGraphExecutor _executor;
             protected readonly bool _host;
+            private readonly Tensor[] _graphTensors;
 
             public DeviceGdnState(IAllocator allocator, IGraphExecutor executor, Func<Tensor, IntPtr> hostPointer,
                 int convRows, int channels, int vHeads, int dv, int dk, int backingRows = 1)
@@ -268,6 +269,7 @@ namespace TensorSharp.Models
                     else Clear(t);
                 }
                 if (_host) Invalidate(Ssm);
+                if (_host) _graphTensors = [Conv, _executor?.Capabilities.InPlaceStateAlias == true ? Backing : Ssm];
             }
 
             private readonly IAllocator _allocator;
@@ -445,8 +447,7 @@ namespace TensorSharp.Models
             protected internal override IEnumerable<Tensor> CheckpointTensors => new[] { Conv, Backing };
 
             /// <summary>Graphs bind the conv window and, per backend, the backing (in place) or the state view.</summary>
-            protected internal override Tensor[] GraphTensors
-                => _host ? new[] { Conv, _executor?.Capabilities.InPlaceStateAlias == true ? Backing : Ssm } : null;
+            protected internal override Tensor[] GraphTensors => _graphTensors;
 
             protected internal override unsafe void CopyFrom(RecurrentState source)
             {

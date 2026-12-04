@@ -400,10 +400,11 @@ namespace TensorSharp.Models
             long nb1 = packed * f;
 
             // y * rsqrt(mean(y^2) + eps) * w * gate(z), one region a backend may run as one kernel (GraphFusion.GatedRmsNorm).
-            int GatedNorm(int y, int zh)
+            int GatedNorm(int y, int zh, bool stridedGate = false)
             {
                 bool sigmoid = MixerSigmoidGate;
                 step.BeginFused(GraphFusion.GatedRmsNorm, stackalloc[] { y, zh, ssmNorm }, stackalloc long[] { sigmoid ? 1 : 0 }, stackalloc[] { eps });
+                if (stridedGate) zh = step.Cont(zh);
                 int gated = step.Op(GraphOp.Mul, step.RmsNorm(y, ssmNorm, eps), step.Op(sigmoid ? GraphOp.Sigmoid : GraphOp.Silu, zh));
                 step.EndFused(stackalloc[] { gated });
                 return gated;
@@ -707,7 +708,6 @@ namespace TensorSharp.Models
                 bool packedRows = proj >= 0;
                 long qkvPitch = packedRows ? nb1 : channels * f;
                 int qkvRows = packedRows ? step.View2(proj, channels, n, nb1, 0) : qkvAll;                      // [channels, n]
-                int z = packedRows ? step.Cont(step.View2(proj, v, n, nb1, channels * f)) : zAll;                // [v, n]
                 int betaRaw = packedRows ? step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v) * f)) : betaAll;
                 int alphaRaw = packedRows ? step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v + vHeads) * f)) : alphaAll;
 
@@ -780,7 +780,10 @@ namespace TensorSharp.Models
                 step.EndFused(stackalloc[] { scores });
                 if (packedDecode) step.EndFused(stackalloc[] { scores });
 
-                int gated = GatedNorm(scores, step.Reshape(z, dv, vHeads, n));
+                int gate = packedRows
+                    ? step.View3(proj, dv, vHeads, n, dv * f, nb1, channels * f)
+                    : step.Reshape(zAll, dv, vHeads, n);
+                int gated = GatedNorm(scores, gate, stridedGate: packedRows);
                 return step.MatMul(LayerName(layer, "ssm_out.weight"), step.Reshape(gated, v, n));
             }
         }
