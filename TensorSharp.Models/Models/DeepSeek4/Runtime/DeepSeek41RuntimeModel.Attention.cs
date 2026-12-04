@@ -317,8 +317,12 @@ namespace TensorSharp.Models
             int kvType = KvCacheGraphType;
             long rowBytes = RowBytes(kvType, _indexerDim);
             int cache = step.State(indexerCache, kvType, _indexerDim, indexerCache.Sizes[1], 1);
-            int keys = step.Op(GraphOp.Cast, stackalloc[] { step.View3(cache, _indexerDim, 1, padded, rowBytes, rowBytes, 0) },
-                stackalloc long[] { GraphFormat.F32 });                                                    // [d, 1, padded]
+            int keyRows = step.View3(cache, _indexerDim, 1, padded, rowBytes, rowBytes, 0);                 // [d, 1, padded]
+            // ggml_cuda: an F16 cache's keys as they are, for ggml-cuda's tensor-core lightning indexer (the legacy's kernel; F32
+            // keys take its vector kernel, 5x the time over a prompt); elsewhere the keys widened to F32 (the frozen lanes').
+            int keys = _backend == BackendType.GgmlCuda && kvType == GraphFormat.F16
+                ? keyRows
+                : step.Op(GraphOp.Cast, stackalloc[] { keyRows }, stackalloc long[] { GraphFormat.F32 });
             // An index layer after the candidate source scores only the candidate blocks' rows (others -inf): the source's mask, or on
             // a later stage of a layer split the mask of the pooled block scores the source's stage handed on (the same mask).
             int indexerMask = visibleMask;
