@@ -11,6 +11,7 @@ using System.Linq;
 using TensorSharp;
 using TensorSharp.GGML;
 using TensorSharp.Models;
+using TensorSharp.Runtime.Speculative;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -271,6 +272,49 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             Assert.True(MuseGlimmerGoldens.Sha(host.Outputs[i]) == MuseGlimmerGoldens.Sha(shared.Outputs[i]),
                 $"{caseName} tp {tp} output {i}: the row-shared table answers {MuseGlimmerGoldens.Distance(host.Outputs[i], shared.Outputs[i]).RelL2:E3} from the whole one");
         output.WriteLine($"{caseName} tp {tp}: {host.Outputs.Count} outputs bit-equal with the Engram table in row shares and gathered whole on the host");
+    }
+
+    // ---------------------------------------------------------------- DSpark beside the ranks
+
+    /// <summary>
+    /// The V4.1 DSpark drafter beside --tp 2 on the managed backend: the drafter runs as one device's programs on the first
+    /// rank (its rings and weights whole there; the verify steps' lead rank writes its taps), and speculative greedy is plain
+    /// greedy: the block drafter's stream and the trunk's scripted verify and rewind (as DeepSeekRuntimeDsparkTests holds on
+    /// one device, by the managed lane's near-tie allowance), and the ranks still answer as one device.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DsparkBesideTheRanksIsPlainGreedyOnTheManagedBackend(bool yoco)
+    {
+        const string fixture = "v41-dflash", layout = DeepSeekGoldens.DflashDrafter;
+        string label = $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} tp 2";
+        StandardDecoderModel Make(string drafter, int tp)
+        {
+            string dir = Path.Combine(_dir, "dspark");
+            Directory.CreateDirectory(dir);
+            string path = DeepSeekGoldens.WriteFixture(fixture, Path.Combine(dir, fixture));
+            string draft = drafter == null ? null : DeepSeekGoldens.WriteDrafter(Path.Combine(dir, drafter), drafter);
+            DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
+            try
+            {
+                var model = (StandardDecoderModel)DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu, tp,
+                    tp > 1 ? new SimulatedDeviceGroup(tp) : null, 1, draftModelPath: draft);
+                if (tp > 1) Assert.True(model.RunsRankGraphs, $"{label}: the ranks do not run per-rank graphs");
+                if (draft != null) Assert.True(((ISpeculativeModel)model).HasDraftHead, $"{label}: the drafter did not attach");
+                return model;
+            }
+            finally
+            {
+                DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
+            }
+        }
+        int[] prompt = DeepSeekGoldens.Tokens(22, 0x1000u + 7919u);
+        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(() => Make(layout, 2), label, maxNew: 24, tieTolerance: 0.1,
+            reference: () => Make(null, 1), prompt: prompt);
+        SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => Make(layout, 2), label + " scripted", maxNew: 24, tieTolerance: 0.1,
+            reference: () => Make(null, 1));
+        output.WriteLine($"{label}: speculative greedy on the ranks equals plain greedy on one device (block drafter and scripted drafts)");
     }
 
     // ---------------------------------------------------------------- GGML loopback ranks (the Mac's one device)
