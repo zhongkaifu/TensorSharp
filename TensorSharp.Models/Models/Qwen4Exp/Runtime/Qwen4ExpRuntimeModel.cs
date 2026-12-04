@@ -316,10 +316,18 @@ namespace TensorSharp.Models
         }
 
         protected override DeviceGdnState CreateDeviceGdnState(RankScope scope, int layer, int convRows, int channels, int vHeads, int dv, int dk)
-            => Ple.IsPle[layer]
-                ? new PleGdnState(scope.Allocator, ExecutorFor(scope.Allocator), HostPointer, convRows, channels, vHeads, dv, dk, Ple,
-                    WindowStateRows(ExecutorFor(scope.Allocator)))
-                : base.CreateDeviceGdnState(scope, layer, convRows, channels, vHeads, dv, dk);
+        {
+            bool pleLayer = Ple.IsPle[layer];
+            bool lazyHostZero = UseCudaLazyRecurrentState && _backend == BackendType.GgmlCuda && OperatingSystem.IsLinux();
+            if (!pleLayer && !lazyHostZero)
+                return base.CreateDeviceGdnState(scope, layer, convRows, channels, vHeads, dv, dk);
+
+            var executor = ExecutorFor(scope.Allocator);
+            int backingRows = WindowStateRows(executor);
+            return pleLayer
+                ? new PleGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk, Ple, backingRows, lazyHostZero)
+                : new DeviceGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk, backingRows, lazyHostZero);
+        }
 
         /// <summary>The embedding's hc copies, stream c at elements [c·n, (c+1)·n) of a row.</summary>
         protected override int EmitStreamInput(GraphStep step, int embedded)
@@ -917,8 +925,8 @@ namespace TensorSharp.Models
             private readonly int[] _ring = new int[4 * PositionRing];
 
             public PleGdnState(IAllocator allocator, IGraphExecutor executor, Func<Tensor, IntPtr> hostPointer,
-                int convRows, int channels, int vHeads, int dv, int dk, PleSpec p, int backingRows)
-                : base(allocator, executor, hostPointer, convRows, channels, vHeads, dv, dk, backingRows)
+                int convRows, int channels, int vHeads, int dv, int dk, PleSpec p, int backingRows, bool lazyHostZero)
+                : base(allocator, executor, hostPointer, convRows, channels, vHeads, dv, dk, backingRows, lazyHostZero)
             {
                 _p = p;
                 _tokens = new int[p.Ngram - 1];

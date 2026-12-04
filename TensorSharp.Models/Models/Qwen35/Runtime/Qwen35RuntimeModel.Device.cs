@@ -242,7 +242,7 @@ namespace TensorSharp.Models
             private readonly Tensor[] _graphTensors;
 
             public DeviceGdnState(IAllocator allocator, IGraphExecutor executor, Func<Tensor, IntPtr> hostPointer,
-                int convRows, int channels, int vHeads, int dv, int dk, int backingRows = 1)
+                int convRows, int channels, int vHeads, int dv, int dk, int backingRows = 1, bool lazyHostZero = false)
             {
                 _hostPointer = hostPointer;
                 _executor = executor;
@@ -265,7 +265,9 @@ namespace TensorSharp.Models
                 // 64-102 ms of every new slot on ggml_cuda and ggml_vulkan). Subclasses reset their own tensors.
                 foreach (Tensor t in new[] { Conv, Backing })
                 {
-                    if (_host && t.Storage.TakeAllocationZeroGuarantee()) Invalidate(t);
+                    if (_host && (t.Storage.TakeAllocationZeroGuarantee()
+                        || (lazyHostZero && t.Storage is GgmlStorage ggml && ggml.TryZeroHostPages())))
+                        Invalidate(t);
                     else Clear(t);
                 }
                 if (_host) Invalidate(Ssm);

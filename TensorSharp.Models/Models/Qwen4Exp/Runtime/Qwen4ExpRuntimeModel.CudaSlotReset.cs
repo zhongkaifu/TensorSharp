@@ -9,6 +9,8 @@ public sealed partial class Qwen4ExpRuntimeModel
 {
     private static readonly bool UseCudaFastSlotReset =
         Environment.GetEnvironmentVariable("TS_Q4E_CUDA_FAST_SLOT_RESET") == "1";
+    private static readonly bool UseCudaLazyRecurrentState =
+        Environment.GetEnvironmentVariable("TS_Q4E_CUDA_LAZY_REC_STATE") == "1";
 
     protected override unsafe bool TryResetRecurrentStatesInPlace(RecurrentState[][] states)
     {

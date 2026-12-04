@@ -124,6 +124,8 @@ the kernel and stream organization used by SGLang for Qwen4.
   for the table. If registration is unavailable, the runtime uses host lookup.
 - `TS_Q4E_CUDA_FAST_SLOT_RESET=1` clears the cached CUDA copies of a recycled
   slot's GDN and PLE states in place on a single GPU.
+- `TS_Q4E_CUDA_LAZY_REC_STATE=1` resets reused anonymous CUDA host pages on
+  Linux when allocating a new recurrent state. The pages read as zero on demand.
 - `TS_Q4E_CUDA_GREEDY_PREFILL=1` returns the selected first token from the
   final multi-token prompt chunk for eligible single-GPU greedy requests.
   The option applies with prefix caching and speculative decoding disabled.

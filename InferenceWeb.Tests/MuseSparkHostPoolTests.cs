@@ -187,6 +187,7 @@ public sealed class MuseSparkHostPoolTests
             Assert.True(_owned.TryRemove(pointer, out _));
             Call("Free", pointer, callerBytes);
         }
+        internal bool TryZeroAnonymousPages(IntPtr pointer, long bytes) => (bool)Call("TryZeroAnonymousPages", pointer, bytes);
         internal long Close() => (long)Call("Close");
         internal long Trim() => (long)Call("Trim");
         public void Dispose()
