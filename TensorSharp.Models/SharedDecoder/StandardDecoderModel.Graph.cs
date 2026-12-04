@@ -5557,6 +5557,11 @@ namespace TensorSharp.Models
                 // (GraphProductPrecision.ExactRows).
                 if (Rank < 0 && _m._backend is BackendType.GgmlCuda or BackendType.Cuda && _m.ExactFloatRowProducts(weight) && _m.TryFloatMatrix(weight, out _, out _))
                     y = Op(GraphOp.MulMat, stackalloc[] { Weight(weight), x }, stackalloc long[] { GraphProductPrecision.ExactRows });
+                // Direct CUDA: the family's Q8_0 and Q6_K matrices too, whose decode rows (up to 16) then take the one-row q8_1
+                // kernels (each row the one-row call's, the legacy engine's own); a prompt's rows keep the usual product.
+                else if (Rank < 0 && _m._backend == BackendType.Cuda && _m.ExactFloatRowProducts(weight)
+                    && _m._quantWeights.TryGetValue(weight, out QuantizedWeight q80) && q80.GgmlType is GraphFormat.Q8_0 or 14)
+                    y = Op(GraphOp.MulMat, stackalloc[] { Weight(weight), x }, stackalloc long[] { GraphProductPrecision.ExactRows });
                 else if (Rank < 0 && columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
                     && _m.TryFloatMatrix(weight, out long inputs, out long outputs))
                     y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), inputs, 1, columns)), outputs, columns);
