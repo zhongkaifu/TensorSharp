@@ -22,7 +22,9 @@ namespace TensorSharp.Models
     /// <c>engram_gate</c>) gives the gate sigmoid(sign(s) sqrt(max(|s|, 1e-6))), s their dot over sqrt(n), and the stream
     /// becomes x + value · gate. An image row takes none (gate 0; its history entry -1). The table rows are gathered in the graph from the quantized table where it fits the device,
     /// and on the host (dequantized, an F32 input; the table read through the file mapping, warmed in the background)
-    /// otherwise.
+    /// otherwise. Under tensor parallelism a device-gathered table is split by rows (design D6): rank r holds rows
+    /// [r N / T, (r + 1) N / T), gathers the rows it holds and zeros for the others, and the ranks' shares are summed
+    /// (<see cref="EmitLayerProloguePartial"/>): one value and zeros, so every rank's rows are the whole table's.
     /// </summary>
     internal sealed partial class DeepSeek41RuntimeModel
     {
@@ -36,23 +38,52 @@ namespace TensorSharp.Models
         /// start at (llama.cpp's combined table holds every layer's), the projection and the gate's weights.</summary>
         private (string Table, long FirstRow, string Kv, string Q, string K)[] _engramWeights;
 
-        /// <summary>Whether the Engram tables are gathered on the host: they do not fit a quarter of the device (or the test seam
-        /// says so). On a CPU backend the graph gathers them where they are.</summary>
-        private bool DecideEngramPlacement(BackendType backend)
+        /// <summary>Whether the Engram tables are gathered on the host: they do not fit a quarter of the device (a rank's share
+        /// of their rows under tensor parallelism), or the test seam says so. On a CPU backend the graph gathers them where they
+        /// are. Under tensor parallelism a table whose rows do not split evenly over the ranks, and any table of a hybrid
+        /// placement (its stages' ranks would each need their share of a table another stage's layers read), are gathered on the
+        /// host: the same rows, said once.</summary>
+        private bool DecideEngramPlacement(BackendType backend, int tpDegree, int layerSplitDegree)
         {
-            if (EngramOnHostForTests.Value is bool forced) return forced;
+            bool? forced = EngramOnHostForTests.Value;
             long bytes = 0;
+            string split = null;
             foreach (var layer in _engram.Layers)
             {
                 string name = _engram.Slices != null ? Dsv41EngramData.CombinedTableName : Dsv41EngramData.TableName(layer.Id);
-                if (_gguf.Tensors.TryGetValue(name, out GgufTensorInfo info))
-                    bytes += NativeDequant.RowSize((int)info.Type, (long)info.Shape[0]) * layer.Rows;
+                if (!_gguf.Tensors.TryGetValue(name, out GgufTensorInfo info)) continue;
+                bytes += NativeDequant.RowSize((int)info.Type, (long)info.Shape[0]) * layer.Rows;
+                long rows = info.Shape.Length > 1 ? (long)info.Shape[1] : 0;
+                if (tpDegree > 1 && rows % tpDegree != 0) split ??= $"{name}'s {rows} rows do not split over {tpDegree} ranks";
             }
-            if (backend is BackendType.Cpu or BackendType.GgmlCpu || bytes <= 1L << 30) return false;
-            bool onHost = !(GgmlBasicOps.TryGetDeviceMemoryInfo(out _, out long total) && total > 0 && bytes <= total / 4);
+            if (tpDegree > 1 && layerSplitDegree > 1) split ??= "a hybrid placement's stages would each need a share of every table";
+            if (split != null && forced != true)
+            {
+                Console.WriteLine($"  Engram tables: gathered on the host under tensor parallelism ({split}).");
+                return true;
+            }
+            if (forced is bool given) return given;
+            long share = tpDegree > 1 ? bytes / tpDegree : bytes;
+            if (backend is BackendType.Cpu or BackendType.GgmlCpu || share <= 1L << 30) return false;
+            bool onHost = !(GgmlBasicOps.TryGetDeviceMemoryInfo(out _, out long total) && total > 0 && share <= total / 4);
             if (onHost)
-                Console.WriteLine($"  Engram tables: {bytes / (double)(1L << 30):F1} GiB, gathered on the host (they do not fit a quarter of the device)");
+                Console.WriteLine($"  Engram tables: {bytes / (double)(1L << 30):F1} GiB{(tpDegree > 1 ? $" ({share / (double)(1L << 30):F1} GiB a rank)" : "")}, " +
+                    "gathered on the host (they do not fit a quarter of the device)");
             return onHost;
+        }
+
+        /// <summary>The device-gathered Engram tables split by rows over the tensor-parallel ranks (D6).</summary>
+        private bool EngramRowsSharded => !_engramOnHost && Mesh is { TensorParallel: > 1, Stages: 1 } && RankGraphs;
+
+        /// <summary>The Engram tables' rows (by table name), for the ranks' shares.</summary>
+        private readonly System.Collections.Generic.Dictionary<string, long> _engramTableRows = new();
+
+        /// <summary>The device-gathered tables split by rows over the ranks (column-parallel over a [dim, rows] table).</summary>
+        protected override IEnumerable<WeightShardSpec> FamilyShardSpecs(int stage)
+        {
+            if (!EngramRowsSharded) yield break;
+            foreach (string table in _engramTableRows.Keys)
+                yield return new WeightShardSpec(table, WeightRole.GatheredTable, _engram.Layers[0].Id, WeightShardAxis.OutputRows, WeightStorage.Matrix);
         }
 
         /// <summary>The host-gathered tables are never bound on the accelerator (they are read through the file mapping).</summary>
@@ -87,6 +118,7 @@ namespace TensorSharp.Models
                     : _weights.TryGetValue(table, out Tensor denseTable) && denseTable.Sizes[^1] == _engram.HeadDim ? denseTable.Sizes[0] : -1;
                 if (tableRows < first + _engram.Layers[e].Rows)
                     throw new NotSupportedException($"{Family}: the Engram table {table} is missing or does not hold layer {l}'s rows.");
+                _engramTableRows[table] = tableRows;
                 if (_engramOnHost && tq != null && tq.IsFileBacked) tq.AdviseRandomAccess();
                 _engramWeights[e] = (table, first, kv, q, k);
             }
@@ -94,7 +126,36 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- the layer
 
-        protected override int EmitLayerPrologue(GraphStep step, int layer, int stream)
+        protected override int EmitLayerPrologue(GraphStep step, int layer, int stream) => EmitEngram(step, layer, stream, -1);
+
+        /// <summary>The Engram layer given the ranks' summed shares of its table rows (<see cref="EmitLayerProloguePartial"/>).</summary>
+        protected override int EmitLayerPrologue(GraphStep step, int layer, int stream, int summed) => EmitEngram(step, layer, stream, summed);
+
+        /// <summary>A rank's share of an Engram layer's table rows where the ranks split the table (D6): the rows its shard holds,
+        /// zeros for the others ([cols · dim, rows]); -1 elsewhere (one device, the host-gathered tables, no Engram layer).</summary>
+        protected override int EmitLayerProloguePartial(GraphStep step, int layer, int stream)
+        {
+            int e = layer < _engramOf.Length ? _engramOf[layer] : -1;
+            if (e < 0 || step.Rank < 0 || !EngramRowsSharded) return -1;
+            int[] ids = EngramRows(step, layer, e);
+            string table = _engramWeights[e].Table;
+            long share = _engramTableRows[table] / step.Degree, first = step.Rank * share;
+            var local = new int[ids.Length];
+            var mine = new float[ids.Length];
+            for (int i = 0; i < ids.Length; i++)
+            {
+                bool held = ids[i] >= first && ids[i] < first + share;
+                local[i] = held ? (int)(ids[i] - first) : 0;
+                mine[i] = held ? 1f : 0f;
+            }
+            int got = step.Op(GraphOp.GetRows, step.Weight(table), step.InputI32(local, local.Length));         // [dim, cols·rows]
+            got = step.Op(GraphOp.Mul, got, step.InputF32(mine, 1, mine.Length));
+            return step.Reshape(got, _engram.HashColumns * (long)_engram.HeadDim, step.Rows);
+        }
+
+        /// <summary>The Engram layer's gated value into every stream; <paramref name="lookup"/> the step's table rows when the
+        /// ranks summed them (-1: gathered here).</summary>
+        private int EmitEngram(GraphStep step, int layer, int stream, int lookup)
         {
             Frame(step).LastLayer = layer;
             int e = layer < _engramOf.Length ? _engramOf[layer] : -1;
@@ -103,7 +164,7 @@ namespace TensorSharp.Models
             int rows = step.Rows, hc = _hc;
             long n = Config.HiddenSize;
             const long f = sizeof(float);
-            int lookup = EngramLookup(step, layer, e);                                                         // [cols·dim, rows]
+            if (lookup < 0) lookup = EngramLookup(step, layer, e);                                             // [cols·dim, rows]
             int kv = step.MatMul(kvName, lookup);                                                              // [(hc + 1) n, rows]
             int key = step.Reshape(step.Cont(step.View2(kv, n * hc, rows, (hc + 1) * n * f, 0)), n, hc, rows);
             int value = step.Cont(step.View2(kv, n, rows, (hc + 1) * n * f, hc * n * f));                     // [n, rows]

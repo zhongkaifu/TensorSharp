@@ -114,7 +114,7 @@ namespace TensorSharp.Models
             _engramOf = Enumerable.Repeat(-1, layers).ToArray();
             for (int e = 0; e < _engram.Layers.Length; e++) _engramOf[_engram.Layers[e].Id] = e;
 
-            _engramOnHost = DecideEngramPlacement(backend);
+            _engramOnHost = DecideEngramPlacement(backend, tpDegree, layerSplitDegree);
             _replay = ParseReplay();
 
             int[] r = _ratios.Take(layers).ToArray();

@@ -230,6 +230,29 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             f => Run(caseName, BackendType.Cpu, 2, stages: 2, yoco: yoco, forced: f));
     }
 
+    /// <summary>
+    /// Engram under tensor parallelism (design D6): a device-gathered table split by rows over the ranks, each rank gathering
+    /// the rows it holds and zeros for the others, the shares summed, answers as the host-gathered rows every rank reads whole,
+    /// bit for bit (one value and zeros sum exactly); the table is held in shares, never whole on a rank.
+    /// </summary>
+    [Theory]
+    [InlineData("v41/decode", 2)]
+    [InlineData("v41-f32/sparse", 2)]
+    [InlineData("v41/decode", 4)]
+    public void EngramRowSharesAnswerAsTheWholeTable(string caseName, int tp)
+    {
+        int groups = tp == 4 ? 4 : 2;
+        string table = Dsv41EngramData.TableName(1);
+        (bool Sharded, bool Whole) residency = default;
+        var shared = Run(caseName, BackendType.Cpu, tp, groups: groups, engramOnHost: false, inspect: m => residency = m.WeightResidencyForTests(table));
+        Assert.True(residency.Sharded && !residency.Whole, $"{caseName} tp {tp}: the Engram table is not held in row shares ({residency})");
+        var host = Run(caseName, BackendType.Cpu, tp, groups: groups, engramOnHost: true);
+        for (int i = 0; i < host.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(host.Outputs[i]) == MuseGlimmerGoldens.Sha(shared.Outputs[i]),
+                $"{caseName} tp {tp} output {i}: the row-shared table answers {MuseGlimmerGoldens.Distance(host.Outputs[i], shared.Outputs[i]).RelL2:E3} from the whole one");
+        output.WriteLine($"{caseName} tp {tp}: {host.Outputs.Count} outputs bit-equal with the Engram table in row shares and gathered whole on the host");
+    }
+
     // ---------------------------------------------------------------- ggml_cuda (the VM's 4 GPUs)
 
     /// <summary>--tp 2 / 4 on ggml_cuda's per-rank graphs (the ranks' plans run together, the partials summed on the devices or
