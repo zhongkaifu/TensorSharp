@@ -1155,6 +1155,7 @@ struct PinnedSet
 constexpr size_t kRingExchangeBytes = size_t(1) << 20;   // an exchange this small takes a ring set
 constexpr size_t kRingBytes = size_t(64) << 20;          // the ring's pinned budget
 constexpr size_t kRingSets = 1024;
+constexpr size_t kPeerUploadBytes = size_t(1) << 20;     // a gather this large uploads the peers' blocks alone
 
 struct PinnedExchange
 {
@@ -1408,6 +1409,22 @@ int tp_pinned_exchange(ggml_backend_t* backends, ggml_tensor** nodes, int count,
                 if (cudaStreamWaitEvent(streams[r], set->ready[local_root], 0) != cudaSuccess
                     || cudaMemcpyAsync(nodes[r]->data, set->whole, bytes, cudaMemcpyHostToDevice, streams[r]) != cudaSuccess)
                     return fail("broadcast");
+            }
+        }
+        else if (gather && blocks == 1 && bytes >= kPeerUploadBytes)
+        {
+            // A large gather of whole blocks (each rank's share one contiguous run: the block layout) takes the peers' blocks
+            // alone, each as soon as its peer's download is in: (T - 1) / T of the bytes the whole tensor's upload moves (a
+            // 512-row V4.1 prompt step uploaded 7.2 GB over its four ranks, the pinned memory's bandwidth its bound).
+            const size_t share = static_cast<size_t>(width) * sizeof(float);
+            for (int k = 0; k < count; ++k)
+            {
+                if (k == r) continue;
+                const size_t at = static_cast<size_t>(layouts[k].rank) * share;
+                if (cudaStreamWaitEvent(streams[r], set->ready[k], 0) != cudaSuccess
+                    || cudaMemcpyAsync(static_cast<char*>(nodes[r]->data) + at, reinterpret_cast<const char*>(set->whole) + at, share,
+                                       cudaMemcpyHostToDevice, streams[r]) != cudaSuccess)
+                    return fail("gather");
             }
         }
         else if (gather)
