@@ -85,6 +85,20 @@ generated tokens can depend on the number of requests sharing a decode step.
 and prepares Q/K norms and gates inside the batched CUDA DeltaNet scan.
 The recurrent state remains FP32.
 
+For the single-device CUDA Safetensors path, these decode options follow
+the kernel and stream organization used by SGLang for Qwen4.
+
+- `TS_GGML_CUDA_BATCHED_DECODE_ATTN=1` reads 2–16 independent F16 KV windows in
+  one launch per layer, while all requests are within the dense QSA budget.
+- `TS_Q4E_CUDA_HC_READ=1` uses BF16 Tensor Cores for Blackwell
+  hyper-connection reads at 9–16 one-token rows. The low-rank projections
+  round their activations to BF16.
+- `TS_Q4E_CUDA_MOE_OVERLAP=1` schedules the BF16 shared expert alongside the
+  routed experts inside the captured CUDA graph on Blackwell at 9–16
+  one-token rows with resident experts.
+- `TS_GGML_CUDA_SHARED_EXPERT_GATE=1` fuses the scalar shared expert gate and
+  the addition to the routed output.
+
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF
 projector. The official FP8 checkpoint uses a different text-weight format

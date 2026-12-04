@@ -42,6 +42,9 @@
 #include "ggml_ops_dsv4_fused.h"
 #include "tsg_inkling_fused.h"
 #include "tsg_gdn_batch.h"
+#include "tsg_shared_expert_overlap.h"
+#include "tsg_cuda_hc_read.h"
+#include "tsg_decode_attention.h"
 #endif
 #include <deque>
 
@@ -152,6 +155,7 @@ namespace
         FUSED_HC_READ = 6,            // GraphFusion.HcRead
         FUSED_HC_SCATTER = 7,         // GraphFusion.HcScatter
         FUSED_HC_MIX = 8,             // GraphFusion.HcMix
+        FUSED_SHARED_EXPERT_GATE = 12,// GraphFusion.SharedExpertGate
         // The diffusion-transformer kinds, served on ggml_cuda inside the graph (try_serve_in_graph): the DiT offload's
         // GGML_OP_CUSTOM nodes (ggml_ops_dit_offload.h) the run executes, in the graph allocator's memory.
         FUSED_SWIGLU_FFN = 3,         // GraphFusion.SwigluFfn (gate|up weight, BF16 or F16)
@@ -190,6 +194,9 @@ namespace
         FUSED_DELTA_NET_DECODE_SCANS = 51, // GraphFusion.DeltaNetDecodeScans
         FUSED_DELTA_NET_DECODE_ACTIVATED_CONVS = 52, // GraphFusion.DeltaNetDecodeActivatedConvs
         FUSED_DELTA_NET_DECODE_PACKED_SCANS = 53,    // GraphFusion.DeltaNetDecodePackedScans
+        FUSED_SHARED_EXPERT_FORK = 58,              // GraphFusion.SharedExpertFork
+        FUSED_SHARED_EXPERT_JOIN = 59,              // GraphFusion.SharedExpertJoin
+        FUSED_BATCHED_DENSE_DECODE_ATTENTION = 54,  // GraphFusion.BatchedDenseDecodeAttention
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
@@ -364,8 +371,11 @@ namespace
         std::deque<tsg_dsv4_fused_desc> inkling_descs;
         std::deque<tsg_inkling_conv_batch> inkling_conv_batches;
         std::deque<tsg_gdn_batch> gdn_batches;   // the batched delta-net nodes' sequences (try_serve_gdn_decode)
+        std::deque<tsg_decode_attention_batch> decode_attention_batches;
         int inkling_nodes = 0;
         void* inkling_capture = nullptr;   // the whole run as one CUDA graph (tsg_inkling_compute)
+        TsgSharedExpertOverlap* shared_expert_overlap = nullptr;
+        std::unordered_map<ggml_tensor*, void*> shared_expert_forks;
 #endif
         // A modulation or gated residual of this graph ran its ops because its segment table is not one the fused kernels
         // take (more than tsg_h3_fused_max_segments(), or not on the host): MiniMax-H3's native DiT then builds the whole
@@ -392,6 +402,11 @@ namespace
             {
                 host_read_barrier();
                 tsg_inkling_capture_free(inkling_capture);
+            }
+            if (shared_expert_overlap != nullptr)
+            {
+                host_read_barrier();
+                tsg_shared_expert_overlap_free(shared_expert_overlap);
             }
 #endif
             if (galloc != nullptr)
@@ -1622,6 +1637,89 @@ namespace
         return out;
     }
 
+    bool try_serve_shared_expert_overlap(TsgGraph* g, int kind, const int* src, int count,
+                                         std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_SHARED_EXPERT_FORK && kind != FUSED_SHARED_EXPERT_JOIN) return false;
+        if (g_backend_type != BACKEND_TYPE_CUDA || !g->replayable) return false;
+        static const bool enabled = [] {
+            const char* value = std::getenv("TS_Q4E_CUDA_MOE_OVERLAP");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }();
+        if (!enabled) return false;
+        if (kind == FUSED_SHARED_EXPERT_JOIN)
+        {
+            if (count != 3) return false;
+            ggml_tensor* shared = node_at(g, src[0]);
+            auto pending = g->shared_expert_forks.find(shared);
+            if (pending == g->shared_expert_forks.end()) return false;
+            ggml_tensor* args[] = { node_at(g, src[1]), node_at(g, src[2]) };
+            if (args[0] == nullptr || args[1] == nullptr || shared->src[0] == nullptr || shared->src[0]->src[0] != args[1])
+                throw std::runtime_error("graph builder: shared expert join must retain the fork's input and the routed result");
+            auto& desc = g->inkling_descs.emplace_back();
+            desc.kind = TSG_SHARED_EXPERT_JOIN;
+            desc.object = pending->second;
+            desc.cuda_compute = tsg_shared_expert_overlap_compute;
+            ggml_tensor* join = ggml_custom_inplace(g->ctx, shared, args, 2, tsg_dsv4_fused_cpu, 1, &desc);
+            g->inkling_nodes++;
+            g->shared_expert_forks.erase(pending);
+            results = { join };
+            return true;
+        }
+
+        if (count != 4 || inkling_backend() == nullptr) return false;
+        ggml_tensor *x = node_at(g, src[0]), *gate = node_at(g, src[1]), *up = node_at(g, src[2]), *down = node_at(g, src[3]);
+        constexpr std::int64_t hidden = 2048, ff = 512;
+        if (!f32_contiguous(x) || x->ne[0] != hidden || x->ne[1] < 9 || x->ne[1] > 16
+            || x->ne[2] != 1 || x->ne[3] != 1) return false;
+        auto bf16_matrix = [](const ggml_tensor* w, std::int64_t in, std::int64_t out) {
+            return w != nullptr && w->type == GGML_TYPE_BF16 && w->ne[0] == in && w->ne[1] == out
+                && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w);
+        };
+        if (!bf16_matrix(gate, hidden, ff) || !bf16_matrix(up, hidden, ff) || !bf16_matrix(down, ff, hidden)) return false;
+        if (g->shared_expert_overlap == nullptr)
+            g->shared_expert_overlap = tsg_shared_expert_overlap_new(graph_backend(g));
+        if (g->shared_expert_overlap == nullptr) return false;
+        void* branch = tsg_shared_expert_overlap_add(g->shared_expert_overlap, x, gate, up, down);
+        if (branch == nullptr) return false;
+
+        const std::int64_t rows = x->ne[1], scratch_rows = (3 * ff * rows + hidden - 1) / hidden;
+        ggml_tensor* fork = inkling_node(g, TSG_SHARED_EXPERT_FORK, GGML_TYPE_F32, hidden, rows + scratch_rows, 1, 1,
+                                         { x, gate, up, down });
+        auto& desc = g->inkling_descs.back();
+        desc.object = branch;
+        desc.cuda_compute = tsg_shared_expert_overlap_compute;
+        ggml_tensor* shared = ggml_view_2d(g->ctx, fork, hidden, rows, fork->nb[1], 0);
+        g->shared_expert_forks.emplace(shared, branch);
+        results = { shared };
+        return true;
+    }
+
+    bool try_serve_shared_expert_gate(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_SHARED_EXPERT_GATE || ns != 4 || !g->replayable || g_backend_type != BACKEND_TYPE_CUDA)
+            return false;
+        static const bool enabled = [] {
+            const char* option = std::getenv("TS_GGML_CUDA_SHARED_EXPERT_GATE");
+            return option != nullptr && std::strcmp(option, "1") == 0;
+        }();
+        if (!enabled || inkling_backend() == nullptr) return false;
+        ggml_tensor* routed = node_at(g, s[0]);
+        ggml_tensor* shared = node_at(g, s[1]);
+        ggml_tensor* x = node_at(g, s[2]);
+        ggml_tensor* weight = node_at(g, s[3]);
+        if (!f32_contiguous(routed) || !f32_contiguous(shared) || !f32_contiguous(x) || !f32_contiguous(weight))
+            return false;
+        const int64_t hidden = x->ne[0], rows = x->ne[1];
+        if (hidden < 512 || hidden > 8192 || rows < 1 || rows > 16 || x->ne[2] != 1 || x->ne[3] != 1 ||
+            !ggml_are_same_shape(x, routed) || !ggml_are_same_shape(x, shared) ||
+            weight->ne[0] != hidden || ggml_nelements(weight) != hidden)
+            return false;
+        results = { inkling_node(g, TSG_SHARED_EXPERT_GATE, GGML_TYPE_F32, hidden, rows, 1, 1,
+            { routed, shared, x, weight }) };
+        return true;
+    }
+
     // Inkling 2's regions (GraphFusion.Inkling*, but attention) as fused nodes on ggml_cuda; false runs the region's ops (another
     // backend, a shape the kernels do not take, or a kind TS_INKLING_FUSED leaves out).
     bool try_serve_inkling_stage(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp,
@@ -1852,6 +1950,42 @@ namespace
         }
     }
 
+    bool try_serve_hc_read(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
+                           const float* fp, int nfp, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_HC_READ || g_backend_type != BACKEND_TYPE_CUDA || ns != 5 || nip < 4 || nfp < 1)
+            return false;
+        using namespace tsg_hc_read;
+        if (ip[0] != hidden || ip[1] != groups || ip[2] != rank || ip[3] != 1) return false;
+        static const bool enabled = [] {
+            const char* opt = std::getenv("TS_Q4E_CUDA_HC_READ");
+            return opt != nullptr && std::strcmp(opt, "1") == 0;
+        }();
+        if (!enabled) return false;
+        ggml_tensor* in[5];
+        for (int i = 0; i < ns; ++i)
+        {
+            in[i] = node_at(g, s[i]);
+            if (in[i] == nullptr || !ggml_is_contiguous(in[i]) || in[i]->ne[2] != 1 || in[i]->ne[3] != 1)
+                return false;
+            if (in[i]->type != (i < 2 ? GGML_TYPE_F32 : GGML_TYPE_BF16)) return false;
+        }
+        const auto rows = in[0]->ne[1];
+        if (rows < min_rows || rows > max_rows || in[0]->ne[0] != width || in[1]->ne[0] != width || in[1]->ne[1] != 1
+            || in[2]->ne[0] != width || in[2]->ne[1] != rank || in[3]->ne[0] != width || in[3]->ne[1] != groups
+            || in[4]->ne[0] != rank || in[4]->ne[1] != width)
+            return false;
+        if (in[2]->view_offs % 16 != 0 || in[4]->view_offs % 16 != 0
+            || !tsg_hc_read::supported(graph_backend(g)) || inkling_backend() == nullptr)
+            return false;
+        ggml_tensor* node = inkling_node(g, tsg_hc_read::kind, GGML_TYPE_F32, buffer_floats, 1, 1, 1,
+            { in[0], in[1], in[2], in[3], in[4] }, static_cast<int>(rows), 0, 0, 0, fp[0]);
+        g->inkling_descs.back().cuda_compute = tsg_hc_read::compute;
+        results = { ggml_view_2d(g->ctx, node, hidden, rows, hidden * sizeof(float), 0),
+            ggml_view_2d(g->ctx, node, groups, rows, groups * sizeof(float), inject_offset * sizeof(float)) };
+        return true;
+    }
+
     // TS_GDN_DECODE_BATCH=0 runs the batched delta-net decode regions as their per-sequence ops (measuring, bisecting).
     bool gdn_decode_batch_enabled()
     {
@@ -1966,6 +2100,84 @@ namespace
         ggml_tensor* node = inkling_node(g, TSG_GDN_DECODE_SCANS, GGML_TYPE_F32, dv, vHeads, n, 1, { q, k, v, gate, beta });
         g->inkling_descs.back().cuda_compute = tsg_gdn_cuda_compute;
         g->inkling_descs.back().object = &g->gdn_batches.back();
+        results = { node };
+        return true;
+    }
+
+    bool try_serve_batched_dense_decode_attention(TsgGraph* g, int kind, const int* s, int ns, const float* fp, int nfp,
+        std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_BATCHED_DENSE_DECODE_ATTENTION || g_backend_type != BACKEND_TYPE_CUDA || !g->replayable)
+            return false;
+        static const bool enabled = [] {
+            const char* value = std::getenv("TS_GGML_CUDA_BATCHED_DECODE_ATTN");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }();
+        if (!enabled || ns < 7 || (ns - 1) % 3 != 0 || nfp != 1 || !std::isfinite(fp[0]) || inkling_backend() == nullptr)
+            return false;
+        const int n = (ns - 1) / 3;
+        ggml_tensor* q = node_at(g, s[0]);
+        if (n > TSG_DECODE_ATTENTION_SEQUENCES || !f32_contiguous(q)
+            || q->ne[0] != 256 || q->ne[1] != 16 || q->ne[2] != n || q->ne[3] != 1)
+            return false;
+
+        // A window can carry a provisional CONT intended for the per-sequence ggml kernel. Our descriptor instead
+        // keeps its independent state leaf, its offset, and its cache head stride. The raw cache is already updated by
+        // the graph's SetRows effects. The view itself does not have to be allocated.
+        auto bind_cache = [g](ggml_tensor* window, ggml_tensor*& base, std::size_t& offset) {
+            if (window == nullptr) return false;
+            if (window->op == GGML_OP_CONT && std::strcmp(ggml_get_name(window), "tsg_kv_window_copy") == 0)
+                window = window->src[0];
+            if (window->op != GGML_OP_VIEW || window->view_src == nullptr) return false;
+            ggml_tensor* state = window->view_src;
+            const Leaf* leaf = leaf_of(g, state);
+            if (leaf == nullptr || leaf->role != LEAF_STATE || leaf->data == nullptr || leaf->host_only
+                || state->type != GGML_TYPE_F16 || !ggml_is_contiguous(state)
+                || state->ne[0] != 256 || state->ne[2] != 2 || state->ne[3] != 1
+                || window->ne[0] != 256 || window->ne[1] <= 0 || window->ne[2] != 2 || window->ne[3] != 1
+                || window->nb[0] != state->nb[0] || window->nb[1] != state->nb[1] || window->nb[2] != state->nb[2]
+                || window->view_offs % state->nb[1] != 0
+                || window->view_offs / state->nb[1] + window->ne[1] > static_cast<std::size_t>(state->ne[1]))
+                return false;
+            base = state;
+            offset = window->view_offs;
+            return true;
+        };
+
+        tsg_decode_attention_batch batch{};
+        batch.sequences = n;
+        for (int i = 0; i < n; i++)
+        {
+            auto& lane = batch.windows[i];
+            ggml_tensor* kw = node_at(g, s[1 + 3 * i]);
+            ggml_tensor* vw = node_at(g, s[2 + 3 * i]);
+            ggml_tensor* mask = node_at(g, s[3 + 3 * i]);
+            if (!bind_cache(kw, lane.k, lane.k_offset) || !bind_cache(vw, lane.v, lane.v_offset)
+                || kw->ne[1] != vw->ne[1] || kw->ne[1] > TSG_DECODE_ATTENTION_KEYS
+                || mask == nullptr || mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask)
+                || mask->ne[0] != kw->ne[1] || mask->ne[1] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1)
+                return false;
+            const Leaf* input = leaf_of(g, mask);
+            if (input == nullptr || input->role != LEAF_INPUT || input->host_only) return false;
+            lane.mask = mask;
+        }
+        // The pointer table has more operands than one ggml custom node can declare. Its entries are only leaves.
+        // Include them in the graph and keep their allocations until the end of the run, including replayed input masks.
+        for (int i = 0; i < n; i++)
+        {
+            const auto& lane = batch.windows[i];
+            for (ggml_tensor* leaf : { lane.k, lane.v, lane.mask })
+            {
+                ggml_set_output(leaf);
+                g->effects.push_back(leaf);
+                g->order.emplace_back(0, static_cast<int>(g->effects.size()) - 1);
+            }
+        }
+        g->decode_attention_batches.push_back(batch);
+        ggml_tensor* node = inkling_node(g, TSG_DENSE_DECODE_ATTENTION, GGML_TYPE_F32, 256 * 16, n, 1, 1,
+            { q }, 0, 0, 0, 0, fp[0]);
+        g->inkling_descs.back().cuda_compute = tsg_decode_attention_cuda_compute;
+        g->inkling_descs.back().object = &g->decode_attention_batches.back();
         results = { node };
         return true;
     }
@@ -2996,6 +3208,9 @@ namespace
         g->graph = ggml_new_graph_custom(g->ctx, graph_slots(g->max_nodes), false);
         if (g->graph == nullptr) { set_last_error("graph builder: graph allocation failed."); return false; }
         if (g->serving >= 0 || !g->open_regions.empty()) { set_last_error("graph builder: a fused region is still open."); return false; }
+#if defined(TSG_GGML_USE_CUDA)
+        if (!g->shared_expert_forks.empty()) { set_last_error("graph builder: a shared expert fork has no join."); return false; }
+#endif
         bind_regions(g);
         // Effects and host-expert pauses in program order: a pause's boundary tensors come before any node that
         // reads its result (moe_out has no producer, so nothing else orders them).
@@ -3920,7 +4135,11 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         std::vector<ggml_tensor*> in_graph;
         std::string inkling_why;
         if (try_serve_inkling(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph, inkling_why)
+            || try_serve_shared_expert_gate(g, kind, srcs, nsrc, in_graph)
             || try_serve_inkling_stage(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
+            || try_serve_shared_expert_overlap(g, kind, srcs, nsrc, in_graph)
+            || try_serve_hc_read(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
+            || try_serve_batched_dense_decode_attention(g, kind, srcs, nsrc, fp, nfp, in_graph)
             || try_serve_gdn_decode(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {
             DeviceRegion r;

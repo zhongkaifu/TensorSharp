@@ -75,6 +75,21 @@ namespace
         __syncthreads();
     }
 
+    // Fuse the scalar shared-expert projection and output join, as in SGLang's Qwen2MoE decode path.
+    __global__ void shared_expert_gate(const float* __restrict__ routed, const float* __restrict__ shared,
+        const float* __restrict__ x, const float* __restrict__ weight, float* __restrict__ output, int hidden)
+    {
+        const size_t row = static_cast<size_t>(blockIdx.x) * hidden;
+        float dot = 0.0f;
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x)
+            dot = fmaf(x[row + i], weight[i], dot);
+        __shared__ float scratch[32];
+        block_sums(&dot, 1, scratch);
+        const float gate = sigmoidf_ref(dot);
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x)
+            output[row + i] = __fadd_rn(routed[row + i], __fmul_rn(shared[row + i], gate));
+    }
+
     // ---- clip: one warp a vector of d
     __global__ void inkling_clip(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int d,
                                  int heads, long long vectors, float threshold, long long x_row)
@@ -2386,6 +2401,13 @@ void tsg_inkling_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
     const auto * d = static_cast<const tsg_dsv4_fused_desc *>(params.userdata);
     switch (d->kind)
     {
+        case TSG_SHARED_EXPERT_GATE:
+        {
+            shared_expert_gate<<<static_cast<unsigned int>(dst->ne[1]), 256, 0, stream>>>(
+                static_cast<const float*>(dst->src[0]->data), static_cast<const float*>(dst->src[1]->data),
+                static_cast<const float*>(dst->src[2]->data), static_cast<const float*>(dst->src[3]->data),
+                static_cast<float*>(dst->data), static_cast<int>(dst->ne[0]));
+        } break;
         case TSG_INKLING_CLIP:
         {
             const ggml_tensor * x = dst->src[0];

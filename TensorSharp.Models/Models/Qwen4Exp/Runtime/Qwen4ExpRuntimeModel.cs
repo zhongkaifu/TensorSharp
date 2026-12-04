@@ -41,6 +41,10 @@ namespace TensorSharp.Models
         private const float PleScoreFloor = 1e-6f;
         private static readonly bool UseCudaNvfp4Decode =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_NVFP4_DECODE") == "1";
+        private static readonly bool UseCudaHcRead =
+            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_HC_READ") == "1";
+        private static readonly bool UseCudaMoeOverlap =
+            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MOE_OVERLAP") == "1";
 
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
@@ -50,6 +54,9 @@ namespace TensorSharp.Models
 
         protected override bool UseNativeFp4BatchedDecode =>
             UseCudaNvfp4Decode && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null;
+
+        protected override bool UseSharedExpertDecodeOverlap =>
+            UseCudaMoeOverlap && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null;
 
         private PleSpec _ple;
         private readonly Qwen4HuggingFacePleTable _huggingFacePleTable;
@@ -305,12 +312,15 @@ namespace TensorSharp.Models
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
             string norm = LayerName(layer, $"hc_{part}_norm.weight"), down = LayerName(layer, $"hc_{part}_down.weight"),
                 up = LayerName(layer, $"hc_{part}_up.weight"), inject = LayerName(layer, $"hc_{part}_inject.weight");
-            // A prompt chunk's read is one region a backend may run as one kernel (GraphFusion.HcRead: Metal's
-            // prompt-width hyper-connection read), where the weights carry no per-tensor scale.
+            // Backends can serve the whole hyper-connection read where the weights carry no per-tensor scale.
             bool region = (step.Rows > 1 || step.RegionsAtAnyWidth) && Unscaled(down) && Unscaled(up) && Unscaled(inject);
             if (region)
+            {
+                bool decodeRows = UseCudaHcRead && _backend == BackendType.GgmlCuda && step.IsDecode && !step.RecurrentSnapshots
+                    && step.Rows == step.Sequences && step.Rows is >= 9 and <= 16 && step.Degree == 1 && !AnyExpertLayerOffloaded();
                 step.BeginFused(GraphFusion.HcRead, stackalloc[] { stream, step.Weight(norm), step.Weight(down), step.Weight(inject), step.Weight(up) },
-                    stackalloc long[] { Ple.Hidden, Ple.Hc, Ple.HcLowRank }, stackalloc[] { Config.Eps });
+                    stackalloc long[] { Ple.Hidden, Ple.Hc, Ple.HcLowRank, decodeRows ? 1 : 0 }, stackalloc[] { Config.Eps });
+            }
             int mixed = HcMix(step, stream, step.Rows, norm, down, up, inject, out context);
             if (region) step.EndFused(stackalloc[] { mixed, context });
             return mixed;

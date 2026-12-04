@@ -162,8 +162,8 @@ namespace TensorSharp.Graph
         /// <summary>A hyper-connection read: each of the hc residual streams RMS-normed and the row scaled by the gammas
         /// (xn), the low-rank gate sigmoid(up · silu(down · xn / hc)), the streams' gated mean and the injection
         /// weights inject · xn. Inputs: the streams [hc * n, rows], the gammas [hc * n], then the down [hc * n, lr],
-        /// inject [hc * n, hc] and up [lr, hc * n] weights (no per-tensor scale). Ip: n, hc, lr. Fp: eps. Results: the
-        /// mix [n, rows] and the injection weights [hc, rows].</summary>
+        /// inject [hc * n, hc] and up [lr, hc * n] weights (no per-tensor scale). Ip: n, hc, lr, optionally 1 for
+        /// single-token decode lanes. Fp: eps. Results: the mix [n, rows] and injection weights [hc, rows].</summary>
         HcRead = 6,
         /// <summary>A prompt chunk's hyper-connection scatter: the residual streams plus the block output in every stream,
         /// weighted by 2 * sigmoid(inject / hc). Inputs: the residual streams [hc * n, rows], the block output [n, rows]
@@ -465,6 +465,17 @@ namespace TensorSharp.Graph
         /// sequence's state [dk, dv, vHeads]. Ip: dk, kHeads, dv, vHeads. Fp: Q/K normalization epsilon. The fallback
         /// prepares the Q/K norms and gates and runs DeltaNetDecodeScans.</summary>
         DeltaNetDecodePackedScans = 53,
+        /// <summary>A batch of single-query dense attentions over independent F16 cache windows. Inputs: queries
+        /// [d, heads, sequences], then each sequence's K and V windows [d, keys, kvHeads] and F16 additive mask [keys].
+        /// Fp: dot-product scale. Result: F32 [d * heads, sequences]. The fallback is each sequence's masked
+        /// FlashAttnExt and the row join.</summary>
+        BatchedDenseDecodeAttention = 54,
+        /// <summary>Starts an independent shared expert on a CUDA stream. Inputs: x [hidden, rows] and the
+        /// gate, up and down weights. Result: the expert's ungated F32 output [hidden, rows].</summary>
+        SharedExpertFork = 58,
+        /// <summary>Waits for a SharedExpertFork before reading its results. Inputs: shared expert output,
+        /// routed expert output, and the original x. Result aliases the shared expert output.</summary>
+        SharedExpertJoin = 59,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

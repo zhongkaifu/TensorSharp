@@ -271,6 +271,19 @@ namespace TensorSharp.Models
         /// <summary>QSA layers open their own region over a window's attention (<see cref="BeginWindowAttention"/>).</summary>
         protected override bool WindowAttentionHasRegion => true;
 
+        private static readonly bool BatchedDenseDecodeAttentionEnabled
+            = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_ATTN") == "1";
+
+        protected override bool TakesBatchedDenseDecodeAttention(GraphStep step, int layer)
+        {
+            if (!BatchedDenseDecodeAttentionEnabled || _backend != BackendType.GgmlCuda
+                || step.Degree != 1 || step.RecurrentSnapshots || step.PositionTable >= 0)
+                return false;
+            for (int s = 0; s < step.Sequences; s++)
+                if (step.Starts[s] + step.Counts[s] > Ple.QsaBudget) return false;
+            return true;
+        }
+
         protected override bool BeginWindowAttention(GraphStep step, int layer, int x, int s, in WindowAttentionOperands attention)
         {
             int ratio = QsaRatio(layer);

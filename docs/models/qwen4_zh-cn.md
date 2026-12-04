@@ -70,6 +70,17 @@ MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
 `TS_GGML_CUDA_GDN_PACKED_DECODE=1` 将因果卷积与 SiLU 融合，并在批处理 CUDA
 DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 
+单卡 CUDA Safetensors 路径可以启用以下解码选项。这些选项参考 SGLang 的 Qwen4
+内核划分与流调度。
+
+- `TS_GGML_CUDA_BATCHED_DECODE_ATTN=1` 在所有请求处于 QSA 稠密预算内时，每层用
+  一次发射处理 2 至 16 个独立的 F16 KV 窗口。
+- `TS_Q4E_CUDA_HC_READ=1` 在 Blackwell 上用 BF16 张量核执行 9 至 16 路单 token
+  解码的超连接读取。低秩投影的激活舍入到 BF16。
+- `TS_Q4E_CUDA_MOE_OVERLAP=1` 在 Blackwell 上以 CUDA 图捕获执行 9 至 16 路单
+  token 解码时，将 BF16 共享专家与路由专家安排在不同流上。此路径适用专家常驻显存的配置。
+- `TS_GGML_CUDA_SHARED_EXPERT_GATE=1` 将共享专家的标量门控和路由输出的加法融合。
+
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。
 
