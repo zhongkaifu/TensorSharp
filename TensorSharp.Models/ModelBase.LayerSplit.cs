@@ -4,6 +4,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using TensorSharp.GGML;
+using TensorSharp.Runtime;
 
 namespace TensorSharp.Models;
 
@@ -13,9 +14,66 @@ public abstract partial class ModelBase
     private IAllocator[] _layerAllocators;
 
     /// <summary>Initialize a family-independent dense layer pipeline after reading Config.</summary>
-    /// <summary>Whether a tensor's bytes weigh in the whole-layer balance: a weight no device holds (Flash Next's 28.8 GB
-    /// PLE table, read from the mapping) does not - counted as the head's, it left the last of two A40s 10 of 48 layers.</summary>
-    protected virtual bool CountsInLayerBalance(string tensorName) => true;
+    /// <summary>What a tensor weighs in the whole-layer balance: the bytes its device holds (<paramref name="residentBytes"/>
+    /// by default). A weight no device holds (Flash Next's 28.8 GB PLE table, read from the mapping) weighs nothing - counted
+    /// as the head's, it left the last of two A40s 10 of 48 layers.</summary>
+    protected virtual long LayerBalanceBytes(string tensorName, long residentBytes) => residentBytes;
+
+    /// <summary>The whole-layer balance's weights: each layer's tensors, the embedding and the head (with the embedding when no
+    /// separate output weight exists, and <paramref name="lastStageExtra"/>), each tensor at what <paramref name="weigh"/> says
+    /// of its resident bytes (quantized bytes, or F32 elements x 4).</summary>
+    internal static (long[] Layers, long Embedding, long Head) LayerBalanceTable(GgufFile gguf, int numLayers,
+        Func<GgufTensorInfo, bool> quantized, Func<string, long, long> weigh, long lastStageExtra)
+    {
+        var bytes = new long[numLayers];
+        long embedding = 0, head = 0;
+        foreach (var info in gguf.Tensors.Values)
+        {
+            long resident = weigh(info.Name, quantized(info) ? gguf.GetTensorByteCount(info) : checked(info.NumElements * 4));
+            if (resident <= 0) continue;
+            if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
+                bytes[layer] = checked(bytes[layer] + resident);
+            else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);
+            else head = checked(head + resident);
+        }
+        if (!gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
+        head = checked(head + lastStageExtra);
+        return (bytes, embedding, head);
+    }
+
+    /// <summary>A stage's layers as "[first, end)" per local stage of <paramref name="plan"/> (tests, reports).</summary>
+    internal static string DescribeStages(LayerSplitPlan plan)
+    {
+        var parts = new List<string>();
+        int start = plan.FirstLayer;
+        for (int layer = plan.FirstLayer; layer < plan.EndLayer; layer++)
+            if (layer + 1 == plan.EndLayer || plan.LocalRank(layer + 1) != plan.LocalRank(layer))
+            {
+                parts.Add($"[{start}, {layer + 1})");
+                start = layer + 1;
+            }
+        return string.Join(" ", parts);
+    }
+
+    /// <summary>One line with the balanced stages and their weights; where a family weighed a tensor below its resident bytes
+    /// (<see cref="LayerBalanceBytes"/>), also the stages the resident bytes would have given.</summary>
+    private void ReportLayerBalance(long[] bytes, long embedding, long head, bool driverLast)
+    {
+        static string Gib(long b) => (b / (double)(1L << 30)).ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+        var weights = new long[LayerSplitDegree];
+        for (int layer = 0; layer < bytes.Length; layer++) weights[LayerPlacement.LocalRank(layer)] += bytes[layer];
+        weights[0] += embedding;
+        weights[^1] += head;
+        string line = $"  Layer split by weight: {DescribeStages(LayerPlacement)} ({string.Join(", ", weights.Select(Gib))} GiB weighed)";
+        var (whole, wholeEmbedding, wholeHead) = LayerBalanceTable(_gguf, Config.NumLayers, IsQuantizedLinearWeight,
+            (name, resident) => LayerBalanceBytes(name, resident) <= 0 ? 0 : resident, LastStageExtraBalanceBytes);
+        if (!whole.AsSpan().SequenceEqual(bytes) || wholeHead != head)
+        {
+            LayerSplitPlan resident = LayerSplitPlan.CreateWeighted(whole, LayerSplitDegree, 0, 1, wholeEmbedding, wholeHead, driverLast, LayerCutAllowed);
+            line += $"; weighed at their resident bytes: {DescribeStages(resident)}";
+        }
+        Console.WriteLine(line + ".");
+    }
 
     /// <summary>Bytes the last stage holds beside its layers and the head when the whole-layer balance is planned (a drafter
     /// named for this load, attached after the plan on the head's stage: the 1017's 7.6 GB DSpark drafter left the last of
@@ -35,25 +93,11 @@ public abstract partial class ModelBase
 
     /// <summary>The weight bytes the whole-layer balance weighs: each layer's, the token embedding's (the first stage's) and the
     /// head's (the last stage's: every other tensor, the embedding where the head is tied to it, and
-    /// <see cref="LastStageExtraBalanceBytes"/>). A tensor no device holds (<see cref="CountsInLayerBalance"/>) weighs nothing.
-    /// Every planner balances these, the hybrid's (stages of tensor-parallel ranks) as the whole-layer pipeline's.</summary>
+    /// <see cref="LastStageExtraBalanceBytes"/>), each tensor at what the family weighs it (<see cref="LayerBalanceBytes"/>: a
+    /// tensor no device holds weighs nothing). Every planner balances these, the hybrid's (stages of tensor-parallel ranks) as
+    /// the whole-layer pipeline's.</summary>
     protected (long[] Layers, long Embedding, long Head) WholeLayerBalance()
-    {
-        var bytes = new long[Config.NumLayers];
-        long embedding = 0, head = 0;
-        foreach (var info in _gguf.Tensors.Values)
-        {
-            if (!CountsInLayerBalance(info.Name)) continue;
-            long resident = IsQuantizedLinearWeight(info) ? _gguf.GetTensorByteCount(info) : checked(info.NumElements * 4);
-            if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
-                bytes[layer] = checked(bytes[layer] + resident);
-            else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);
-            else head = checked(head + resident);
-        }
-        if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
-        head = checked(head + LastStageExtraBalanceBytes);
-        return (bytes, embedding, head);
-    }
+        => LayerBalanceTable(_gguf, Config.NumLayers, IsQuantizedLinearWeight, LayerBalanceBytes, LastStageExtraBalanceBytes);
 
     protected void ConfigureLayerPlacement(string executionIdentity, bool balanceWeightBytes = false)
     {
@@ -81,6 +125,8 @@ public abstract partial class ModelBase
             // No legal split: refused before any device memory is spent, naming the layers that must stay together.
             throw new ModelLoadRefusedException($"{Config.Architecture}: the layer split cannot be placed. {e.Message}");
         }
+        if (balanceWeightBytes && topology == null && LayerSplitGroup == null)
+            ReportLayerBalance(bytes, embedding, head, driverLast);
         if (topology is { IsUniform: false })
             Console.WriteLine($"  Layer plan over nodes of different shapes: this node (pipeline position {LayerPlacement.StageIndex}) " +
                 $"owns layers [{LayerPlacement.FirstLayer}, {LayerPlacement.EndLayer}) of {Config.NumLayers}.");

@@ -3808,7 +3808,15 @@ namespace TensorSharp.Models
             foreach (QuantizedWeight qw in _quantWeights.Values)
                 if (qw != null) { keys.Add(qw.Data); keys.Add(qw.CacheKey); }
             foreach (StackedExpertWeights stacked in _stackedExpertWeights.Values)
-                if (stacked != null) { keys.Add(stacked.Data); keys.Add(stacked.CacheKey); keys.Add(stacked.OwnedBuffer); }
+            {
+                if (stacked == null) continue;
+                keys.Add(stacked.Data); keys.Add(stacked.CacheKey); keys.Add(stacked.OwnedBuffer);
+                // A stack in a buffer of its own (the unmapped load, a requantized copy) is freed with the model: as a range,
+                // so what is kept for any of its bytes goes before it does - the page locks a host-expert stream took on it
+                // among them, which would otherwise outlive its memory (Dispose while another model is live).
+                if (stacked.OwnedBuffer != IntPtr.Zero && stacked.Data != IntPtr.Zero && stacked.TotalRawBytes > 0)
+                    ranges.Add((stacked.Data, stacked.TotalRawBytes));
+            }
             foreach (QuantizedWeight[] shards in _tpQuantWeights.Values)
                 foreach (QuantizedWeight qw in shards)
                     if (qw != null) { keys.Add(qw.Data); keys.Add(qw.CacheKey); }

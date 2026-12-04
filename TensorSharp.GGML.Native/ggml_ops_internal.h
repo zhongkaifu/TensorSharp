@@ -1375,7 +1375,8 @@ namespace tsg
                         std::vector<std::pair<std::size_t, std::size_t>>& pieces);
     std::size_t host_pinned_bytes();
     void host_pin_release_all();
-    // Unregisters the registrations this module made whose start lies inside `ranges` (an owner's mappings going away).
+    // Forgets every registration that overlaps `ranges` (sorted, disjoint: an owner's memory going away), unregistering
+    // those this module made.
     void host_pin_release_ranges(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& ranges);
 #else
     inline bool host_pin_range(const void*, std::size_t) { return false; }

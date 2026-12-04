@@ -2116,6 +2116,336 @@ namespace
     // fold). Kept for the existing call sites in C# (Qwen 3.5 / GPT-OSS /
     // the original Gemma 4 MoE non-residual path) that haven't been
     // restructured to pass a residual tensor.
+    // ---- Prompt-width offloaded layers streamed in expert groups (discrete devices) ----
+    //
+    // A prompt-sized batch on an offloaded layer runs on the accelerator with its routed experts streamed in
+    // (moe_ffn_prefill_graph_impl, stream_experts): the layer's WHOLE gate, up and down stacks were leaves of that graph,
+    // placed by the rank's persistent moe-stream allocator with the chunk's MUL_MAT_ID scratch, and kept for the
+    // process. DeepSeek V4.1 1017 on four A40s (--n-cpu-moe 2): 3.6 GiB of stacks a layer, ~4.8 GiB more on each
+    // hosting stage once a prompt ran, where the legacy engine (its host experts on the ggml CPU backend) grew 0.45 GiB.
+    //
+    // Here the stacks go to the device a group of experts at a time, through one staging buffer of at most
+    // kGroupedStagingBytes a rank. The chunk's input rows are uploaded once; each group gathers the rows of the routes
+    // that name one of its experts (a route at a time: no product of a route outside the group), runs the same nodes on
+    // them as the whole-stack graph (gate and up MUL_MAT_ID, the activation, down, the route weight), and writes each
+    // route's weighted output to that route's row of a [hidden, n_used, rows] tensor (SET_ROWS). The routes are summed
+    // last, by the whole-stack graph's own aggregation (build_expert_aggregation: route 0 + route 1, then + route 2, ...),
+    // and downloaded once. The bytes streamed are the same: the routed experts' ranges. Only the plain layouts take it
+    // (separate gate and up, no biases, no per-route scales); a tiered layer, unified memory and a stack within the
+    // staging bound keep the whole-stack graph.
+    namespace
+    {
+        constexpr std::size_t kGroupedStagingBytes = std::size_t(512) << 20;
+        // A group's MUL_MAT_ID batch is padded to this many routes (weight 0, written to scratch rows): ggml-cuda takes a
+        // vector kernel for a batch of up to 8 tokens and MMQ above, as the whole-stack graph of a prompt always does.
+        constexpr int kGroupedMinRoutes = 32;
+
+        struct GroupedStreamSlot
+        {
+            std::mutex mutex;
+            ggml_backend_t backend = nullptr;
+            ggml_backend_buffer_t staging = nullptr;   // one group's gate, up and down stacks
+            std::size_t staging_size = 0;
+            ggml_backend_buffer_t io = nullptr;        // the chunk's input rows, its routes' outputs and the summed output
+            std::size_t io_size = 0;
+        };
+        GroupedStreamSlot g_grouped_slots[TSG_MAX_DEVICES];
+        std::atomic<long long> g_grouped_calls{0};
+
+        bool grouped_buffer(ggml_backend_t backend, ggml_backend_buffer_t& buf, std::size_t& size, std::size_t want)
+        {
+            if (buf != nullptr && size >= want) return true;
+            if (buf != nullptr) ggml_backend_buffer_free(buf);
+            buf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), want);
+            size = buf != nullptr ? want : 0;
+            return buf != nullptr;
+        }
+
+        std::size_t grouped_align(std::size_t n, std::size_t a) { return (n + a - 1) / a * a; }
+    }
+
+    // Experts a group of a prompt-width offloaded layer takes (0: the layer keeps the whole-stack graph), within
+    // `staging_bytes` (0: kGroupedStagingBytes); `force` takes it whatever the stack's size (tests).
+    int moe_grouped_experts_per_group(const MoEFFNGraphParams& p, std::size_t staging_bytes, bool force)
+    {
+        if (!p.run_on_cpu || !p.allow_device_stream || p.hidden_out == nullptr || p.residual_in_out != nullptr
+            || g_backend == nullptr || (g_backend_type != BACKEND_TYPE_CUDA && g_backend_type != BACKEND_TYPE_VULKAN))
+            return 0;
+        const int threshold = moe_offload_stream_batch_threshold();
+        if (threshold <= 0 || p.seq_len < threshold || p.num_experts <= 1 || p.n_used <= 0)
+            return 0;
+        if (p.activation_type != MOE_ACT_SWIGLU_SPLIT && p.activation_type != MOE_ACT_SWIGLU_OAI
+            && p.activation_type != MOE_ACT_GEGLU_SPLIT)
+            return 0;
+        if (p.up_data == nullptr || p.gate_bias != nullptr || p.up_bias != nullptr || p.down_bias != nullptr
+            || p.route_up_scales != nullptr || p.post_expert_norm != nullptr)
+            return 0;
+        ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
+        if (dev == nullptr || !prefers_device_local_cache(dev) || moe_hot_tier_find(p.gate_data) != nullptr)
+            return 0;
+        const std::int64_t n = p.num_experts;
+        if (p.gate_total_bytes % n != 0 || p.up_total_bytes % n != 0 || p.down_total_bytes % n != 0)
+            return 0;
+        const std::size_t per_expert = static_cast<std::size_t>((p.gate_total_bytes + p.up_total_bytes + p.down_total_bytes) / n);
+        const std::size_t total = per_expert * static_cast<std::size_t>(n);
+        const std::size_t bound = staging_bytes > 0 ? staging_bytes : kGroupedStagingBytes;
+        if (!force && total <= bound)
+            return 0;
+        const std::size_t per_group = std::max<std::size_t>(1, bound / std::max<std::size_t>(per_expert, 1));
+        return static_cast<int>(std::min<std::size_t>(per_group, static_cast<std::size_t>(n)));
+    }
+
+    // The grouped evaluation (see above). 1 on success; 0 with the error set.
+    int moe_ffn_stream_grouped_impl(const MoEFFNGraphParams& p, int experts_per_group)
+    {
+        if (!ensure_backend()) return 0;
+        const int seq = p.seq_len, hidden = p.hidden_dim, n_used = p.n_used, n_exp = p.num_experts;
+        const int epg = std::max(1, std::min(experts_per_group, n_exp));
+        const std::size_t gs = static_cast<std::size_t>(p.gate_total_bytes / n_exp);
+        const std::size_t us = static_cast<std::size_t>(p.up_total_bytes / n_exp);
+        const std::size_t ds = static_cast<std::size_t>(p.down_total_bytes / n_exp);
+        const std::size_t route_rows = static_cast<std::size_t>(n_used) * static_cast<std::size_t>(seq);
+        const auto t_begin = std::chrono::steady_clock::now();
+
+        GroupedStreamSlot& slot = g_grouped_slots[tsg::g_active_rank];
+        std::lock_guard<std::mutex> slot_lock(slot.mutex);
+        if (slot.backend != g_backend)
+        {
+            // A new backend (model reload): the old one freed its buffers on teardown (moe_ffn_host_release).
+            slot.staging = nullptr; slot.staging_size = 0;
+            slot.io = nullptr; slot.io_size = 0;
+            slot.backend = g_backend;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(g_backend);
+        const std::size_t align = std::max<std::size_t>(ggml_backend_buft_get_alignment(buft), 256);
+
+        // The persistent tensors: the chunk's input rows, every route's weighted output (and the padding routes' scratch
+        // rows), the summed output; one group's stacks.
+        ContextHandle fixed(ggml_init({ ggml_tensor_overhead() * 8 + 1024, nullptr, true }));
+        if (fixed.value == nullptr) { set_last_error("MoE grouped stream: context failed."); return 0; }
+        ggml_tensor* x_t = ggml_new_tensor_2d(fixed.value, GGML_TYPE_F32, hidden, seq);
+        ggml_tensor* acc_t = ggml_new_tensor_2d(fixed.value, GGML_TYPE_F32, hidden,
+            static_cast<std::int64_t>(route_rows) + kGroupedMinRoutes);
+        ggml_tensor* out_t = ggml_new_tensor_2d(fixed.value, GGML_TYPE_F32, hidden, seq);
+        ggml_tensor* gate_w = ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.gate_type), p.gate_ne0, p.gate_ne1, epg);
+        ggml_tensor* up_w = ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.up_type), p.up_ne0, p.up_ne1, epg);
+        ggml_tensor* down_w = ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.down_type), p.down_ne0, p.down_ne1, epg);
+        if (gate_w->nb[2] != gs || up_w->nb[2] != us || down_w->nb[2] != ds)
+        {
+            set_last_error("MoE grouped stream: an expert stack's stride is not its bytes per expert.");
+            return 0;
+        }
+        const std::size_t io_off[3] = { 0, grouped_align(ggml_backend_buft_get_alloc_size(buft, x_t), align),
+            0 };
+        const std::size_t io_acc_end = io_off[1] + grouped_align(ggml_backend_buft_get_alloc_size(buft, acc_t), align);
+        const std::size_t io_size = io_acc_end + grouped_align(ggml_backend_buft_get_alloc_size(buft, out_t), align);
+        const std::size_t st_off[3] = { 0, grouped_align(ggml_backend_buft_get_alloc_size(buft, gate_w), align),
+            0 };
+        const std::size_t st_up_end = st_off[1] + grouped_align(ggml_backend_buft_get_alloc_size(buft, up_w), align);
+        const std::size_t st_size = st_up_end + grouped_align(ggml_backend_buft_get_alloc_size(buft, down_w), align);
+        if (!grouped_buffer(g_backend, slot.io, slot.io_size, io_size)
+            || !grouped_buffer(g_backend, slot.staging, slot.staging_size, st_size))
+        {
+            set_last_error("MoE grouped stream: the device could not allocate the staging buffers.");
+            return 0;
+        }
+        auto* io_base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(slot.io));
+        auto* st_base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(slot.staging));
+        if (ggml_backend_tensor_alloc(slot.io, x_t, io_base + io_off[0]) != GGML_STATUS_SUCCESS
+            || ggml_backend_tensor_alloc(slot.io, acc_t, io_base + io_off[1]) != GGML_STATUS_SUCCESS
+            || ggml_backend_tensor_alloc(slot.io, out_t, io_base + io_acc_end) != GGML_STATUS_SUCCESS)
+        {
+            set_last_error("MoE grouped stream: could not bind the chunk's tensors.");
+            return 0;
+        }
+
+        // Queued device work may still read the shared buffers; then the chunk's rows go up once.
+        host_read_barrier();
+        ggml_backend_tensor_set(x_t, p.hidden_in, 0, static_cast<std::size_t>(hidden) * seq * sizeof(float));
+
+        // Every route by group, in route order (row, then slot).
+        const int n_groups = (n_exp + epg - 1) / epg;
+        std::vector<int> group_count(static_cast<std::size_t>(n_groups) + 1, 0);
+        for (std::size_t r = 0; r < route_rows; ++r)
+        {
+            const int e = p.selected_experts[r];
+            if (e < 0 || e >= n_exp)
+            {
+                set_last_error("MoE grouped stream: a routed expert id is outside the layer.");
+                return 0;
+            }
+            ++group_count[static_cast<std::size_t>(e / epg) + 1];
+        }
+        for (int g = 0; g < n_groups; ++g) group_count[static_cast<std::size_t>(g) + 1] += group_count[static_cast<std::size_t>(g)];
+        std::vector<std::int32_t> by_group(route_rows);
+        {
+            std::vector<int> fill(group_count.begin(), group_count.end() - 1);
+            for (std::size_t r = 0; r < route_rows; ++r)
+                by_group[static_cast<std::size_t>(fill[static_cast<std::size_t>(p.selected_experts[r] / epg)]++)] = static_cast<std::int32_t>(r);
+        }
+
+        std::vector<std::int32_t> rows, dst, ids;
+        std::vector<float> weights;
+        std::size_t streamed = 0;
+        for (int g = 0; g < n_groups; ++g)
+        {
+            const int begin = group_count[static_cast<std::size_t>(g)], end = group_count[static_cast<std::size_t>(g) + 1];
+            if (end == begin) continue;
+            const int e0 = g * epg, ng = std::min(epg, n_exp - e0);
+            const int routes = end - begin, padded = std::max(routes, kGroupedMinRoutes);
+            rows.assign(static_cast<std::size_t>(padded), 0);
+            dst.resize(static_cast<std::size_t>(padded));
+            ids.assign(static_cast<std::size_t>(padded), 0);
+            weights.assign(static_cast<std::size_t>(padded), 0.0f);
+            for (int j = 0; j < routes; ++j)
+            {
+                const std::int32_t r = by_group[static_cast<std::size_t>(begin + j)];
+                rows[static_cast<std::size_t>(j)] = r / n_used;
+                dst[static_cast<std::size_t>(j)] = r;
+                ids[static_cast<std::size_t>(j)] = p.selected_experts[r] - e0;
+                weights[static_cast<std::size_t>(j)] = p.routing_weights[r];
+            }
+            for (int j = routes; j < padded; ++j)
+            {
+                // Padding: row 0 through the group's first routed expert, weight 0, into a scratch row past the routes.
+                ids[static_cast<std::size_t>(j)] = ids[0];
+                dst[static_cast<std::size_t>(j)] = static_cast<std::int32_t>(route_rows) + (j - routes);
+            }
+
+            PooledContextHandle context;
+            if (!context.init(ggml_tensor_overhead() * 48 + ggml_graph_overhead_custom(64, false) + 4096))
+            {
+                set_last_error("MoE grouped stream: graph context failed.");
+                return 0;
+            }
+            ggml_context* ctx = context.value;
+            ggml_tensor* gw = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(p.gate_type), p.gate_ne0, p.gate_ne1, ng);
+            ggml_tensor* uw = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(p.up_type), p.up_ne0, p.up_ne1, ng);
+            ggml_tensor* dw = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(p.down_type), p.down_ne0, p.down_ne1, ng);
+            if (ggml_backend_tensor_alloc(slot.staging, gw, st_base + st_off[0]) != GGML_STATUS_SUCCESS
+                || ggml_backend_tensor_alloc(slot.staging, uw, st_base + st_off[1]) != GGML_STATUS_SUCCESS
+                || ggml_backend_tensor_alloc(slot.staging, dw, st_base + st_up_end) != GGML_STATUS_SUCCESS)
+            {
+                set_last_error("MoE grouped stream: could not bind a group's stacks.");
+                return 0;
+            }
+            ggml_tensor* rows_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, padded);
+            ggml_tensor* ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, padded);
+            ggml_tensor* w_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, padded);
+            ggml_tensor* dst_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, padded);
+            for (ggml_tensor* t : { rows_t, ids_t, w_t, dst_t }) { ggml_set_input(t); ggml_set_output(t); }
+
+            // The whole-stack graph's nodes, a route a row: [hidden, 1, routes] in, [hidden, 1, routes] weighted out.
+            ggml_tensor* cur = ggml_reshape_3d(ctx, ggml_get_rows(ctx, x_t, rows_t), hidden, 1, padded);
+            ggml_tensor* gate = ggml_mul_mat_id(ctx, gw, cur, ids_t);
+            ggml_tensor* up = ggml_mul_mat_id(ctx, uw, cur, ids_t);
+            ggml_tensor* act = nullptr;
+            switch (p.activation_type)
+            {
+                case MOE_ACT_SWIGLU_SPLIT:
+                    if (p.swiglu_limit > 0.0f)
+                    {
+                        gate = ggml_clamp(ctx, gate, -INFINITY, p.swiglu_limit);
+                        up = ggml_clamp(ctx, up, -p.swiglu_limit, p.swiglu_limit);
+                    }
+                    act = ggml_swiglu_split(ctx, gate, up);
+                    break;
+                case MOE_ACT_SWIGLU_OAI: act = ggml_swiglu_oai(ctx, gate, up, p.oai_alpha, p.oai_limit); break;
+                default: act = ggml_geglu_split(ctx, gate, up); break;
+            }
+            ggml_tensor* weighted = ggml_mul(ctx, ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
+            ggml_tensor* written = ggml_set_rows(ctx, acc_t, ggml_reshape_2d(ctx, weighted, hidden, padded), dst_t);
+            if (written == nullptr)
+            {
+                set_last_error("MoE grouped stream: a group's nodes could not be built.");
+                return 0;
+            }
+            ggml_set_output(written);
+            ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);
+            ggml_build_forward_expand(graph, written);
+            // Between two slices of the whole-model graph, as the whole-stack graph: the allocator kept for this path.
+            if (!alloc_graph_moe_stream_gallocr(graph))
+            {
+                set_last_error("MoE grouped stream: could not allocate a group's graph.");
+                return 0;
+            }
+            ggml_backend_tensor_set(rows_t, rows.data(), 0, rows.size() * sizeof(std::int32_t));
+            ggml_backend_tensor_set(ids_t, ids.data(), 0, ids.size() * sizeof(std::int32_t));
+            ggml_backend_tensor_set(w_t, weights.data(), 0, weights.size() * sizeof(float));
+            ggml_backend_tensor_set(dst_t, dst.data(), 0, dst.size() * sizeof(std::int32_t));
+            ExpertRuns runs;
+            build_expert_runs(ids.data(), ids.size(), ng, runs);
+            streamed += stream_expert_weight(g_backend, gw, static_cast<const std::uint8_t*>(p.gate_data) + e0 * gs, ng * gs, ng, runs);
+            streamed += stream_expert_weight(g_backend, uw, static_cast<const std::uint8_t*>(p.up_data) + e0 * us, ng * us, ng, runs);
+            streamed += stream_expert_weight(g_backend, dw, static_cast<const std::uint8_t*>(p.down_data) + e0 * ds, ng * ds, ng, runs);
+            if (tsg::compute_graph(g_backend, graph) != GGML_STATUS_SUCCESS)
+            {
+                set_last_error("MoE grouped stream: a group's compute failed.");
+                return 0;
+            }
+        }
+
+        // The routes summed as the whole-stack graph sums them, then the one download.
+        PooledContextHandle context;
+        if (!context.init(ggml_tensor_overhead() * (static_cast<std::size_t>(n_used) * 2 + 8) + ggml_graph_overhead_custom(64, false) + 4096))
+        {
+            set_last_error("MoE grouped stream: graph context failed.");
+            return 0;
+        }
+        ggml_context* ctx = context.value;
+        ggml_tensor* routes3 = ggml_view_3d(ctx, acc_t, hidden, n_used, seq, acc_t->nb[1],
+            acc_t->nb[1] * static_cast<std::size_t>(n_used), 0);
+        ggml_tensor* summed = build_expert_aggregation(ctx, routes3, hidden, n_used, seq);
+        ggml_tensor* output = summed != nullptr ? ggml_cpy(ctx, summed, out_t) : nullptr;
+        if (output == nullptr)
+        {
+            set_last_error("MoE grouped stream: the routes' sum could not be built.");
+            return 0;
+        }
+        ggml_set_output(output);
+        ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);
+        ggml_build_forward_expand(graph, output);
+        if (!alloc_graph_moe_stream_gallocr(graph) || tsg::compute_graph(g_backend, graph) != GGML_STATUS_SUCCESS)
+        {
+            set_last_error("MoE grouped stream: the routes' sum failed.");
+            return 0;
+        }
+        finalize_compute_with_download(out_t, p.hidden_out, static_cast<std::size_t>(hidden) * seq * sizeof(float));
+        g_grouped_calls.fetch_add(1, std::memory_order_relaxed);
+
+        static const bool s_timing = []() { const char* e = std::getenv("TS_HOST_MOE_TIMING"); return e != nullptr && e[0] == '1'; }();
+        if (s_timing)
+        {
+            static thread_local double acc_ms = 0.0, acc_mb = 0.0;
+            static thread_local int acc_calls = 0;
+            acc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_begin).count();
+            acc_mb += streamed / 1048576.0;
+            if (++acc_calls % 30 == 0)
+            {
+                std::fprintf(stderr, "[HOSTMOE-GROUPED] rank=%d seq=%d calls=%d groups=%d of %d experts staging=%.0f MiB io=%.0f MiB "
+                    "bytes=%.0f MiB %.1f ms (%.1f GB/s)\n", tsg::g_active_rank, seq, acc_calls, n_groups, epg,
+                    slot.staging_size / 1048576.0, slot.io_size / 1048576.0, acc_mb, acc_ms, acc_mb / 1024.0 / (acc_ms / 1000.0));
+                std::fflush(stderr);
+                acc_ms = acc_mb = 0.0;
+            }
+        }
+        clear_last_error();
+        return 1;
+    }
+
+    void moe_grouped_stream_release()
+    {
+        for (GroupedStreamSlot& slot : g_grouped_slots)
+        {
+            std::lock_guard<std::mutex> lock(slot.mutex);
+            if (slot.staging != nullptr) ggml_backend_buffer_free(slot.staging);
+            if (slot.io != nullptr) ggml_backend_buffer_free(slot.io);
+            slot.staging = nullptr; slot.staging_size = 0;
+            slot.io = nullptr; slot.io_size = 0;
+            slot.backend = nullptr;
+        }
+    }
+
     int moe_ffn_prefill_swiglu_quant_f32_impl(
         float* hidden_in,
         float* hidden_out,
@@ -2292,6 +2622,9 @@ namespace tsg
         p.allow_device_stream = allow_device_stream;
         p.route_up_scales = route_up_scales;
         p.swiglu_limit = activation_type == 0 ? swiglu_limit : 0.0f;
+        // A prompt-width layer whose stacks exceed the staging bound streams them a group of experts at a time.
+        if (const int per_group = moe_grouped_experts_per_group(p, 0, false))
+            return moe_ffn_stream_grouped_impl(p, per_group) != 0;
         return moe_ffn_prefill_graph_impl(p) != 0;
     }
 
@@ -2332,6 +2665,7 @@ namespace tsg
         // the pin budget forever.
         host_pin_release_all();
         host_moe_decode_release();
+        moe_grouped_stream_release();
         std::lock_guard<std::mutex> compute_lock(g_moe_cpu_compute_mutex);
         std::lock_guard<std::mutex> lock(g_moe_cpu_backend_mutex);
         if (g_spark_cpu_moe_gallocr != nullptr)
@@ -3334,6 +3668,67 @@ extern "C"
             set_last_error("Unknown error in MoE FFN prefill.");
             return 0;
         }
+    }
+
+    // An offloaded layer's experts for a prompt-width batch as the graph runtime's host-expert seam evaluates them
+    // (moe_ffn_host_experts: the accelerator with the routed experts streamed in, the host below the stream threshold),
+    // SwiGLU split with an optional clamp. staging_bytes < 0: the whole-stack graph; 0: the seam's own choice (expert
+    // groups past the staging bound); > 0: expert groups within that many bytes, whatever the stack's size. 1 on success.
+    TSG_EXPORT int TSGgml_MoEFFNHostExpertsF32(
+        const float* hidden_in, float* hidden_out, int seq_len, int hidden_dim, int n_ff, int num_experts, int n_used,
+        const std::int32_t* selected_experts, const float* routing_weights,
+        void* gate_data, int gate_type, std::int64_t gate_ne0, std::int64_t gate_ne1, std::int64_t gate_total_bytes,
+        void* up_data,   int up_type,   std::int64_t up_ne0,   std::int64_t up_ne1,   std::int64_t up_total_bytes,
+        void* down_data, int down_type, std::int64_t down_ne0, std::int64_t down_ne1, std::int64_t down_total_bytes,
+        float swiglu_limit, long long staging_bytes)
+    {
+        try
+        {
+            if (staging_bytes == 0)
+                return moe_ffn_host_experts(hidden_in, hidden_out, seq_len, hidden_dim, n_ff, num_experts, n_used,
+                    selected_experts, routing_weights,
+                    gate_data, gate_type, gate_ne0, gate_ne1, gate_total_bytes,
+                    up_data, up_type, up_ne0, up_ne1, up_total_bytes,
+                    down_data, down_type, down_ne0, down_ne1, down_total_bytes,
+                    nullptr, nullptr, nullptr, MOE_ACT_SWIGLU_SPLIT, 1.702f, 7.0f, true, nullptr, swiglu_limit) ? 1 : 0;
+            MoEFFNGraphParams p;
+            p.hidden_in = const_cast<float*>(hidden_in);
+            p.hidden_out = hidden_out;
+            p.seq_len = seq_len; p.hidden_dim = hidden_dim; p.n_ff = n_ff; p.num_experts = num_experts; p.n_used = n_used;
+            p.selected_experts = selected_experts; p.routing_weights = routing_weights;
+            p.gate_data = gate_data; p.gate_type = gate_type; p.gate_ne0 = gate_ne0; p.gate_ne1 = gate_ne1; p.gate_total_bytes = gate_total_bytes;
+            p.up_data = up_data; p.up_type = up_type; p.up_ne0 = up_ne0; p.up_ne1 = up_ne1; p.up_total_bytes = up_total_bytes;
+            p.down_data = down_data; p.down_type = down_type; p.down_ne0 = down_ne0; p.down_ne1 = down_ne1; p.down_total_bytes = down_total_bytes;
+            p.activation_type = MOE_ACT_SWIGLU_SPLIT;
+            p.swiglu_limit = swiglu_limit;
+            p.run_on_cpu = true;
+            p.allow_device_stream = true;
+            if (staging_bytes < 0)
+                return moe_ffn_prefill_graph_impl(p);
+            const int per_group = moe_grouped_experts_per_group(p, static_cast<std::size_t>(staging_bytes), true);
+            if (per_group <= 0)
+            {
+                set_last_error("MoE host experts: this layer, batch or device does not stream in expert groups.");
+                return 0;
+            }
+            return moe_ffn_stream_grouped_impl(p, per_group);
+        }
+        catch (const std::exception& ex)
+        {
+            set_last_error(ex.what());
+            return 0;
+        }
+        catch (...)
+        {
+            set_last_error("Unknown error in MoE host experts.");
+            return 0;
+        }
+    }
+
+    // Prompt-width offloaded layers this process streamed in expert groups (moe_ffn_stream_grouped_impl).
+    TSG_EXPORT long long TSGgml_MoeGroupedStreamCalls()
+    {
+        return g_grouped_calls.load(std::memory_order_relaxed);
     }
 
     // Separate ABI keeps every existing model's entry point unchanged.
