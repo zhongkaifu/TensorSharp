@@ -354,6 +354,7 @@
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelAllReduceDevice" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelAllReduceDeviceF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelAllReduceHost" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_TensorParallelExchangeCensus" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelExecutePlans" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelExecutePlansDistributed" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelFusedAvailable" SymbolType="Function" />
