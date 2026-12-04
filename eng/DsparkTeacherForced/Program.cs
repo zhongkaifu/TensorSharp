@@ -117,13 +117,15 @@ for (int pass = 1; pass <= passes; pass++)
     {
         var sw = Stopwatch.StartNew();
         CaseRun run = fused ? RunFused(model, prompt, text, $"dstf{seq++}") : RunLinear(model, prompt, text);
-        double[]? plainMs = plainPass ? PlainDecode(model, prompt, text, fused, $"dstf{seq++}") : null;
+        int plainDisagrees = -1;
+        double[]? plainMs = plainPass ? PlainDecode(model, prompt, text, fused, $"dstf{seq++}", out plainDisagrees) : null;
         sw.Stop();
+        run.PlainDisagrees = plainDisagrees;
         caseResults.Add(Summarize(name, prompt, text, prefixOk, run, plainMs, sw.Elapsed.TotalSeconds));
         File.WriteAllText(outPath, JsonSerializer.Serialize(output));
         Console.WriteLine($"[dstf] pass {pass} {name}: {text.Length} tokens, drafted {run.Drafted} accepted {run.Accepted} " +
             $"({(run.Drafted > 0 ? (double)run.Accepted / run.Drafted : 0):F3}), verify steps {run.Steps.Count(s => s.K > 0)}, " +
-            $"plain steps {run.Steps.Count(s => s.K == 0)}, target != text on {run.TargetDisagrees} rows, graph builds " +
+            $"plain steps {run.Steps.Count(s => s.K == 0)}, target != text on {run.TargetDisagrees} rows (plain decode {run.PlainDisagrees}), graph builds " +
             $"{run.Steps.Sum(s => Math.Max(0, s.Builds))} (cached {run.Cached})");
     }
 }
@@ -470,10 +472,11 @@ static CaseRun RunLinear(ModelBase model, int[] prompt, int[] text)
 
 // The text decoded plainly one token a step (no drafter), teacher-forced: each step's time. The runtime's lone request runs
 // its unified slot step (the server's plain decode); a model without one runs Forward.
-static double[] PlainDecode(ModelBase model, int[] prompt, int[] text, bool fused, string id)
+static double[] PlainDecode(ModelBase model, int[] prompt, int[] text, bool fused, string id, out int disagrees)
 {
     var times = new List<double>();
     int vocab = model.Config.VocabSize;
+    disagrees = 0;
     if (fused)
     {
         var unified = (IUnifiedBatchModel)model;
@@ -482,12 +485,14 @@ static double[] PlainDecode(ModelBase model, int[] prompt, int[] text, bool fuse
             unified.EnsureSequenceSlot(id, prompt.Length + text.Length + 8);
             var last = new float[1][] { new float[vocab] };
             if (!unified.TryForwardUnified(new[] { id }, new[] { prompt }, new[] { 0 }, last)) throw new InvalidOperationException("plain prompt declined");
+            disagrees += ArgMax(last[0], vocab) != text[0] ? 1 : 0;
             for (int i = 0; i + 1 < text.Length; i++)
             {
                 long t0 = Stopwatch.GetTimestamp();
                 if (!unified.TryForwardUnified(new[] { id }, new[] { new[] { text[i] } }, new[] { prompt.Length + i }, last))
                     throw new InvalidOperationException("plain decode declined");
                 times.Add(Ms(Stopwatch.GetTimestamp() - t0));
+                disagrees += ArgMax(last[0], vocab) != text[i + 1] ? 1 : 0;
             }
         }
         finally
@@ -497,12 +502,13 @@ static double[] PlainDecode(ModelBase model, int[] prompt, int[] text, bool fuse
         return times.ToArray();
     }
     model.ResetKVCache();
-    model.ForwardPrompt(prompt);
+    disagrees += ArgMax(model.ForwardPrompt(prompt), vocab) != text[0] ? 1 : 0;
     for (int i = 0; i + 1 < text.Length; i++)
     {
         long t0 = Stopwatch.GetTimestamp();
-        model.Forward(new[] { text[i] });
+        float[] logits = model.Forward(new[] { text[i] });
         times.Add(Ms(Stopwatch.GetTimestamp() - t0));
+        disagrees += ArgMax(logits, vocab) != text[i + 1] ? 1 : 0;
     }
     return times.ToArray();
 }
@@ -529,7 +535,7 @@ static object Summarize(string name, int[] prompt, int[] text, bool prefixOk, Ca
         name, prompt_tokens = prompt.Length, text_tokens = text.Length, prefix_ok = prefixOk, seconds,
         drafted = run.Drafted, accepted = run.Accepted, acceptance = run.Drafted > 0 ? (double)run.Accepted / run.Drafted : 0,
         verify_steps = run.Steps.Count(s => s.K > 0), plain_steps = run.Steps.Count(s => s.K == 0),
-        target_disagrees = run.TargetDisagrees, prefill_ms = run.PrefillMs,
+        target_disagrees = run.TargetDisagrees, plain_target_disagrees = run.PlainDisagrees, prefill_ms = run.PrefillMs,
         draft_ms = Median(steady.Select(s => s.DraftMs)), mean_draft_ms = steady.Count > 0 ? steady.Average(s => s.DraftMs) : double.NaN,
         by_window = byWindow, graph_builds = run.Steps.Sum(s => Math.Max(0, s.Builds)), graphs_cached = run.Cached,
         plain_decode_ms = plainMs == null ? double.NaN : Median(plainMs.Skip(8)),
@@ -548,7 +554,7 @@ sealed class CaseRun
 {
     public List<Step> Steps { get; } = new();
     public long Drafted, Accepted;
-    public int TargetDisagrees, Cached = -1;
+    public int TargetDisagrees, Cached = -1, PlainDisagrees = -1;
     public double PrefillMs;
 }
 
