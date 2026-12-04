@@ -46,6 +46,7 @@
 #include "ggml-cuda.h"
 #endif
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -58,6 +59,20 @@ namespace tsg
 {
     std::atomic<int> g_tp_global_degree{0};
     std::atomic<int> g_tp_rank_offset{0};
+
+    // The exchanges tp_execute_plans ran since load (TSGgml_TensorParallelExchangeCensus): the segment boundaries reduced, their
+    // bytes and wall time (a host-staged one waits for its ranks' segment first), and of the host-staged reductions (pieces
+    // of a chunked one counted each) the waits plus downloads, the host sums and the uploads. Observation only.
+    namespace
+    {
+        enum TpCensusSlot { CensusExchanges, CensusBytes, CensusExchangeNs, CensusHost, CensusHostDownNs, CensusHostSumNs, CensusHostUpNs, CensusSlots };
+        std::atomic<std::int64_t> g_tp_census[CensusSlots];
+
+        inline std::int64_t census_ns_since(std::chrono::steady_clock::time_point t0)
+        {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        }
+    }
 
     // --- Communicator ------------------------------------------------------
 
@@ -772,20 +787,32 @@ namespace tsg
             // decode-sized partials two threads only add contention (measured
             // slower than the serial loop), while prefill-sized ones overlap
             // their PCIe time.
+            const auto t_down = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point t_sum, t_up;
             if (rank_count > 1 && bytes >= (256u << 10))
             {
                 tp_stage_pool().run(rank_count, stage_down);
+                t_sum = std::chrono::steady_clock::now();
                 tp_host_allreduce_mt(ptrs, rank_count, count);
+                t_up = std::chrono::steady_clock::now();
                 tp_stage_pool().run(rank_count, stage_up);
             }
             else
             {
                 for (int r = 0; r < rank_count; ++r)
                     stage_down(r);
+                t_sum = std::chrono::steady_clock::now();
                 tp_host_allreduce_mt(ptrs, rank_count, count);
+                t_up = std::chrono::steady_clock::now();
                 for (int r = 0; r < rank_count; ++r)
                     stage_up(r);
             }
+            g_tp_census[CensusHost].fetch_add(1, std::memory_order_relaxed);
+            g_tp_census[CensusHostDownNs].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t_sum - t_down).count(),
+                std::memory_order_relaxed);
+            g_tp_census[CensusHostSumNs].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t_up - t_sum).count(),
+                std::memory_order_relaxed);
+            g_tp_census[CensusHostUpNs].fetch_add(census_ns_since(t_up), std::memory_order_relaxed);
             return true;
         }
     } // namespace
@@ -909,8 +936,12 @@ namespace tsg
                     nodes[static_cast<std::size_t>(r)] = plans[r]->ar_tensor[s];
                 // One local rank has nothing to reduce on-node; the cross-node
                 // exchange below is the whole reduction in that configuration.
+                const auto t_exchange = std::chrono::steady_clock::now();
                 if (rank_count > 1 && !tp_reduce_segment(nodes.data(), rank_count, plans[0]->allreduce_f32, false, base))
                     return false;
+                g_tp_census[CensusExchanges].fetch_add(1, std::memory_order_relaxed);
+                g_tp_census[CensusBytes].fetch_add(static_cast<std::int64_t>(ggml_nbytes(nodes[0])), std::memory_order_relaxed);
+                g_tp_census[CensusExchangeNs].fetch_add(census_ns_since(t_exchange), std::memory_order_relaxed);
 
                 // Multi-node: the local reduce above collapsed this node's
                 // ranks. The partial is still per-NODE, so hand it to the
@@ -1810,6 +1841,24 @@ TSG_EXPORT int TSGgml_GetTensorParallelDegree()
 TSG_EXPORT int TSGgml_TensorParallelHasDeviceAllReduce()
 {
     return tsg::tp_device_allreduce_usable() ? 1 : 0;
+}
+
+namespace tsg
+{
+    // The census values in TpCensusSlot order into `values` (up to `count`); returns how many the library keeps.
+    int tp_exchange_census(std::int64_t* values, int count)
+    {
+        for (int i = 0; values != nullptr && i < count && i < CensusSlots; ++i) values[i] = g_tp_census[i].load(std::memory_order_relaxed);
+        return CensusSlots;
+    }
+}
+
+// Tensor-parallel exchanges since load (observation only): [0] segment boundaries reduced by tp_execute_plans, [1] their
+// bytes, [2] their wall nanoseconds (a host-staged one includes its wait for the ranks' segment), [3] host-staged reductions
+// (a chunked exact sum's pieces each), [4] their waits + downloads, [5] host sums, [6] uploads (nanoseconds). Returns the count.
+TSG_EXPORT int TSGgml_TensorParallelExchangeCensus(std::int64_t* values, int count)
+{
+    return tsg::tp_exchange_census(values, count);
 }
 
 // Host AllReduce over `count` per-rank F32 buffers. Used by the managed TP

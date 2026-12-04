@@ -57,6 +57,10 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_TensorParallelExchangeCensus(long* values, int count);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_TensorParallelAllReduceHost(float** buffers, int rankCount, long count);
 
         [LibraryImport(DllName)]
@@ -211,6 +215,23 @@ namespace TensorSharp.GGML
         public static bool TensorParallelHasDeviceAllReduce()
         {
             return TSGgml_TensorParallelHasDeviceAllReduce() != 0;
+        }
+
+        /// <summary>The tensor-parallel exchanges since load (observation only; TSGgml_TensorParallelExchangeCensus): segment
+        /// boundaries reduced, their bytes and wall nanoseconds, host-staged reductions, and their waits + downloads, host sums
+        /// and uploads (nanoseconds); null where the library has no census.</summary>
+        public static unsafe long[] TensorParallelExchangeCensus()
+        {
+            var values = new long[7];
+            try
+            {
+                fixed (long* p = values) TSGgml_TensorParallelExchangeCensus(p, values.Length);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return null;
+            }
+            return values;
         }
 
         /// <summary>

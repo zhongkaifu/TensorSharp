@@ -1006,6 +1006,10 @@ namespace TensorSharp.Models
             /// commit a verify window's (copies only, no products). Their paths are in <see cref="Paths"/> where their
             /// executors report them (the tensor executors' ranks); GGML's are not observed.</summary>
             public long RankedRuns, SideRuns;
+            /// <summary>Tensor-parallel exchanges of GGML's ranked runs (the native census's deltas around each run): the segment
+            /// boundaries summed over the ranks, their bytes and wall time (ns; a host-staged one includes its wait for the ranks'
+            /// segment), and of the host-staged sums (pieces each) the waits + downloads, host additions and uploads (ns).</summary>
+            public long RankExchanges, RankExchangeBytes, RankExchangeNs, RankHostSums, RankHostDownNs, RankHostSumNs, RankHostUpNs;
 
             /// <summary>A layer split's stage boundaries crossed on the devices (the rows, and a family's carry beside them, as
             /// separate hand-offs): kept on the stage's device and copied to the next one without the host reading them,
@@ -2772,8 +2776,20 @@ namespace TensorSharp.Models
             /// where it says (the tensor executors; GGML's compiled runs are not observed).</summary>
             public bool Run(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error)
             {
+                long[] before = _compiled != null && _model.IsGgmlBackend ? GgmlBasicOps.TensorParallelExchangeCensus() : null;
                 bool ran = _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, out error) : TensorGraphExecutor.RunRanked(plans, inputs, out error);
                 _model.Census.RankedRuns += plans.Length;
+                if (before != null && GgmlBasicOps.TensorParallelExchangeCensus() is { } after)
+                {
+                    StepCensus c = _model.Census;
+                    c.RankExchanges += after[0] - before[0];
+                    c.RankExchangeBytes += after[1] - before[1];
+                    c.RankExchangeNs += after[2] - before[2];
+                    c.RankHostSums += after[3] - before[3];
+                    c.RankHostDownNs += after[4] - before[4];
+                    c.RankHostSumNs += after[5] - before[5];
+                    c.RankHostUpNs += after[6] - before[6];
+                }
                 if (_compiled == null)
                     foreach (IGraphExecutor rank in _ranks) _model.CountPaths(rank);
                 return ran;
