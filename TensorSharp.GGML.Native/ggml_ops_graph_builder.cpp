@@ -2447,8 +2447,10 @@ namespace
             ip[0] < 0 || ip[0] > 1 || !std::isfinite(fp[0]) || fp[0] <= 0.0f)
             return false;
         const bool prefill = nip == 2;
-        if (prefill ? ip[1] != 1 : !g->replayable) return false;
-        const int max_rows = prefill ? TSG_GDN_PREFILL_MAX_SEQUENCES * TSG_GDN_PREFILL_MAX_TOKENS : TSG_GDN_BATCH_MAX;
+        const bool packed_prefill = prefill && ip[1] == 2;
+        if (prefill ? ip[1] != 1 && !packed_prefill : !g->replayable) return false;
+        const int max_rows = packed_prefill ? 4096 :
+            (prefill ? TSG_GDN_PREFILL_MAX_SEQUENCES * TSG_GDN_PREFILL_MAX_TOKENS : TSG_GDN_BATCH_MAX);
         static const bool enabled = [] {
             const char* e = std::getenv("TS_GGML_CUDA_GDN_GATED_NORM");
             return e != nullptr && std::strcmp(e, "1") == 0;
@@ -2459,11 +2461,11 @@ namespace
             scores->ne[0] != 128 || scores->ne[1] < 1 || scores->ne[1] > 64 ||
             scores->ne[2] < 2 || scores->ne[2] > max_rows || scores->ne[3] != 1 ||
             ggml_nelements(weight) != 128 || !ggml_are_same_shape(scores, gate) || gate->nb[0] != sizeof(float) ||
-            (prefill && !ggml_is_contiguous(gate)) ||
+            (prefill && !packed_prefill && !ggml_is_contiguous(gate)) ||
             (gate->view_offs | gate->nb[1] | gate->nb[2]) % 16 != 0)
             return false;
         auto* out = inkling_node(g, TSG_GDN_DECODE_OUTPUT_NORM, GGML_TYPE_F32, 128, scores->ne[1], scores->ne[2], 1,
-            { scores, gate, weight }, static_cast<int>(ip[0]), 0, 0, 0, fp[0]);
+            { scores, gate, weight }, static_cast<int>(ip[0]), packed_prefill ? 1 : 0, 0, 0, fp[0]);
         g->inkling_descs.back().cuda_compute = tsg_gdn_cuda_compute;
         results = { out };
         return true;

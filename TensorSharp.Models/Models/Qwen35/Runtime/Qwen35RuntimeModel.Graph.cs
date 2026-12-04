@@ -367,15 +367,25 @@ namespace TensorSharp.Models
             int convRows = _convKernel - 1;
             float eps = Config.Eps;
 
-            // Decode rows take the packed in-projection in one product; so do a verify window's rows where the executor's
-            // delta-net regions read the four blocks where the product put them (GraphCapabilities.WindowRegionsReadPackedRows:
-            // the blocks' copies were 192 a Qwen3.8-27B 8-row window). A prompt chunk takes its four row blocks as separate products, so
-            // each part is contiguous (no slice copies).
+            bool separateConvWindow = GraphExecutor?.Capabilities.PrefillCausalConvSilu == true
+                && Mesh.IsSingleDevice && step.PromptChunks && step.Degree == 1
+                && !step.RecurrentSnapshots && !InPlaceRecurrentState && !AnyExpertLayerOffloaded();
+            bool normalizeConv = separateConvWindow && GraphExecutor?.Capabilities.PrefillCausalConvL2Norm == true
+                && dk == 128 && dv == 128 && _convKernel is 3 or 4;
+
+            // Decode and supported verify graphs consume the packed projection directly. A long CUDA prompt can
+            // likewise share its existing Q8_0 weight because its convolution and normalization accept the QKV stride.
+            // The other prompt paths keep each product contiguous, including mixed projection formats and adapters.
             string inProj = InProjName(layer);
             bool isPacked = _quantWeights.ContainsKey(inProj) || _weights.ContainsKey(inProj)
                 || (step.Rank >= 0 && (_tpQuantWeights.ContainsKey(inProj) || _tpWeights.ContainsKey(inProj)));
             bool windowViews = step.RecurrentSnapshots && GraphExecutor?.Capabilities.WindowRegionsReadPackedRows == true;
-            bool split = !isPacked || (step.Rows > step.Sequences && !windowViews);
+            bool packedPrefill = normalizeConv && GraphExecutor?.Capabilities.PackedDeltaNetPrefillProjection == true
+                && step.Sequences == 1 && step.Rows is >= 256 and <= 4096 && StepAdapter == null && BonsaiHadamard == null
+                && ProductTapPrefixesForTests == null
+                && _quantWeights.TryGetValue(inProj, out var prefillWeight)
+                && prefillWeight.GgmlType == (int)GgmlTensorType.Q8_0 && prefillWeight.Scale == 1.0f;
+            bool split = !isPacked || (step.Rows > step.Sequences && !windowViews && !packedPrefill);
             int proj = -1, qkvAll = -1, zAll = -1, betaAll = -1, alphaAll = -1;
             if (!isPacked)
             {
@@ -403,12 +413,13 @@ namespace TensorSharp.Models
             long nb1 = packed * f;
 
             // y * rsqrt(mean(y^2) + eps) * w * gate(z), one region a backend may run as one kernel (GraphFusion.GatedRmsNorm).
-            int GatedNorm(int y, int zh, bool stridedGate = false, bool prefillNorm = false)
+            int GatedNorm(int y, int zh, bool stridedGate = false, int prefillNorm = 0)
             {
                 bool sigmoid = MixerSigmoidGate;
-                Span<long> normOptions = stackalloc long[] { sigmoid ? 1 : 0, 1 };
+                // Prefill variant 1 uses contiguous gate rows, variant 2 keeps the packed projection stride.
+                Span<long> normOptions = stackalloc long[] { sigmoid ? 1 : 0, prefillNorm };
                 step.BeginFused(GraphFusion.GatedRmsNorm, stackalloc[] { y, zh, ssmNorm },
-                    normOptions[..(prefillNorm ? 2 : 1)], stackalloc[] { eps });
+                    normOptions[..(prefillNorm != 0 ? 2 : 1)], stackalloc[] { eps });
                 if (stridedGate) zh = step.Cont(zh);
                 int gated = step.Op(GraphOp.Mul, step.RmsNorm(y, ssmNorm, eps), step.Op(sigmoid ? GraphOp.Sigmoid : GraphOp.Silu, zh));
                 step.EndFused(stackalloc[] { gated });
@@ -430,11 +441,6 @@ namespace TensorSharp.Models
             // made, and the scans form one region (GraphFusion.DeltaNetScans) an executor may run in one dispatch, each
             // sequence's values its op's.
             bool scans = step.Sequences > 1 && step.RecurrentSnapshots && !DeltaNetScanRegionsDisabledForTests;
-            bool separateConvWindow = GraphExecutor?.Capabilities.PrefillCausalConvSilu == true
-                && Mesh.IsSingleDevice && step.PromptChunks && step.Degree == 1
-                && !step.RecurrentSnapshots && !InPlaceRecurrentState && !AnyExpertLayerOffloaded();
-            bool normalizeConv = separateConvWindow && GraphExecutor?.Capabilities.PrefillCausalConvL2Norm == true
-                && dk == 128 && dv == 128 && _convKernel is 3 or 4;
             bool prefillScans = (CudaGdnPrefillForTests ?? (GraphExecutor?.Capabilities.BatchedDeltaNetPrefill == true))
                 && Mesh.IsSingleDevice && step.PromptChunks && step.Degree == 1
                 && step.Sequences is >= 2 and <= 16 && !step.RecurrentSnapshots && !InPlaceRecurrentState
@@ -472,12 +478,14 @@ namespace TensorSharp.Models
                         step.Sequences == 1 ? betaAll : step.View2(betaAll, vHeads, count, vHeads * f, col * vHeads * f),
                         step.Sequences == 1 ? alphaAll : step.View2(alphaAll, vHeads, count, vHeads * f, col * vHeads * f));
                 }
-                if (windowViews && count > 1)
+                if ((windowViews || packedPrefill) && count > 1)
                 {
-                    // The window's rows a packed row apart, read where they are by the regions that take them.
+                    // The convolution and the alpha's first binary op read a packed row apart. The prompt beta's
+                    // unary op needs a dense row, so copy its narrow block. Verify's region reads the packed beta itself.
+                    int beta = step.View2(proj, vHeads, count, nb1, row0 + (channels + v) * f);
                     return (step.View2(proj, channels, count, nb1, row0), step.View2(proj, v, count, nb1, row0 + channels * f),
                         step.View4(proj, dv, vHeads, count, 1, dv * f, nb1, nb1 * count, row0 + channels * f),
-                        step.View2(proj, vHeads, count, nb1, row0 + (channels + v) * f),
+                        packedPrefill ? step.Cont(beta) : beta,
                         step.View2(proj, vHeads, count, nb1, row0 + (channels + v + vHeads) * f));
                 }
                 return (step.Cont(step.View2(proj, channels, count, nb1, row0)), step.Cont(step.View2(proj, v, count, nb1, row0 + channels * f)), -1,
@@ -703,7 +711,7 @@ namespace TensorSharp.Models
                         norms[sequence] = (y, zh);
                         return -1;
                     }
-                    int gated = GatedNorm(y, zh);
+                    int gated = GatedNorm(y, zh, stridedGate: packedPrefill, prefillNorm: packedPrefill ? 2 : 0);
                     if (mixer) step.EndFused(stackalloc[] { gated });
                     return step.Reshape(gated, v, count);
                 }
@@ -744,7 +752,7 @@ namespace TensorSharp.Models
                         joined = step.Op(GraphOp.Concat, stackalloc[] { joined, scanned[w] }, stackalloc long[] { 1 });
                     step.EndFused(stackalloc[] { joined });
                     int normalized = GatedNorm(step.Reshape(joined, dv, vHeads, flatRows),
-                        step.Reshape(zAll, dv, vHeads, flatRows), prefillNorm: true);
+                        step.Reshape(zAll, dv, vHeads, flatRows), prefillNorm: 1);
                     return step.MatMul(LayerName(layer, "ssm_out.weight"), step.Reshape(normalized, v, flatRows));
                 }
                 if (region) step.EndFused(scanned);

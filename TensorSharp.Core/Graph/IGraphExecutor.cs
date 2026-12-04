@@ -117,6 +117,9 @@ namespace TensorSharp.Graph
 
         /// <summary>Fuse a leading group of 128-wide L2 norms into one-shot causal convolution.</summary>
         public bool PrefillCausalConvL2Norm { get; init; }
+
+        /// <summary>Read a recurrent prompt's four Q8_0 projections from one packed product.</summary>
+        public bool PackedDeltaNetPrefillProjection { get; init; }
         /// <summary>One-shot QSA prefill can pass its selected cell list directly to the attention kernel.</summary>
         public bool SparsePrefillSelectedCells { get; init; }
         /// <summary>The prefill indexer can read a strided view of complete F16 key pools in cache order.</summary>

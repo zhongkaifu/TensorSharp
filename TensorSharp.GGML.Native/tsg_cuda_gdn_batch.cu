@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <cstring>
+#include <type_traits>
 
 #ifdef TSG_GGML_USE_CUDA
 #include "ggml_ops_dsv4_fused.h"
@@ -22,6 +23,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"   // ggml_backend_cuda_context (device, stream), warp_reduce_sum
+#include "ggml-cuda/unary.cuh"
 
 namespace
 {
@@ -130,6 +132,7 @@ namespace
     constexpr int kColsPerWarp = 4;
 
     // Each warp normalizes one recurrent value head and gates it directly from the projection view.
+    template <bool PackedPrefill>
     __global__ void gdn_output_norm(const float4* scores, const float4* gate, const float4* weight, float4* out,
         int heads, int vectors, int64_t gate_head, int64_t gate_row, float eps, bool sigmoid)
     {
@@ -146,6 +149,11 @@ namespace
         square += x.w * x.w;
         const float inv = rsqrtf(warp_reduce_sum<lanes>(square) / 128.0f + eps);
         const auto apply = [=](float y, float g, float gamma) {
+            if constexpr (PackedPrefill)
+            {
+                float activation = sigmoid ? 1.0f / (1.0f + expf(-g)) : ggml_cuda_op_silu_single(g);
+                return (inv * y * gamma) * activation;
+            }
             float s = 1.0f / (1.0f + expf(-g));
             return (y * inv * gamma) * (sigmoid ? s : g * s);
         };
@@ -327,10 +335,15 @@ void tsg_gdn_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
             const ggml_tensor* gate = dst->src[1];
             int vectors = static_cast<int>(scores->ne[1] * scores->ne[2]);
             const dim3 grid(blocks(vectors, 4));
-            gdn_output_norm<<<grid, 128, 0, stream>>>(static_cast<const float4*>(scores->data),
-                static_cast<const float4*>(gate->data), static_cast<const float4*>(dst->src[2]->data),
-                static_cast<float4*>(dst->data), static_cast<int>(scores->ne[1]), vectors,
-                gate->nb[1] / sizeof(float4), gate->nb[2] / sizeof(float4), d->f0, d->i0 != 0);
+            auto launch = [&](auto packed_prefill)
+            {
+                gdn_output_norm<decltype(packed_prefill)::value><<<grid, 128, 0, stream>>>(static_cast<const float4*>(scores->data),
+                    static_cast<const float4*>(gate->data), static_cast<const float4*>(dst->src[2]->data),
+                    static_cast<float4*>(dst->data), static_cast<int>(scores->ne[1]), vectors,
+                    gate->nb[1] / sizeof(float4), gate->nb[2] / sizeof(float4), d->f0, d->i0 != 0);
+            };
+            if (d->i1 != 0) launch(std::true_type{});
+            else launch(std::false_type{});
         } break;
         case TSG_GDN_DECODE_CONVS:
         case TSG_GDN_DECODE_ACTIVATED_CONVS:

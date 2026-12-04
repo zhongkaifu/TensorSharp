@@ -21,11 +21,18 @@ public sealed class GgmlCudaGdnOutputNormTests
     public void OneShotPrefillGatedNormMatchesGgmlBeyondTheDecodeLimit()
         => AssertGatedNormMatchesGgml(sigmoid: true, prefill: true);
 
-    private static unsafe void AssertGatedNormMatchesGgml(bool sigmoid, bool prefill)
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OneShotPackedPrefillGatedNormMatchesGgmlWithStridedProjection(bool sigmoid)
+        => AssertGatedNormMatchesGgml(sigmoid, prefill: true, packed: true);
+
+    private static unsafe void AssertGatedNormMatchesGgml(bool sigmoid, bool prefill, bool packed = false)
     {
         const int width = 128;
-        int heads = prefill ? 32 : 7, rows = prefill ? 651 : 16, elements = width * heads * rows;
-        int pitch = prefill ? heads * width : (heads + 3) * width, gateOffset = prefill ? 0 : 2 * width;
+        int heads = prefill ? 32 : 7, rows = packed ? 1024 : prefill ? 651 : 16, elements = width * heads * rows;
+        bool strides = !prefill || packed;
+        int pitch = strides ? (heads + 3) * width : heads * width, gateOffset = strides ? 2 * width : 0;
         const long elementBytes = sizeof(float);
         long size = elements * elementBytes;
         const float eps = 1e-6f;
@@ -51,7 +58,7 @@ public sealed class GgmlCudaGdnOutputNormTests
                     pitch * elementBytes, 0, gateOffset * elementBytes]);
                 if (fuse)
                 {
-                    long[] options = prefill ? [sigmoid ? 1 : 0, 1] : [sigmoid ? 1 : 0];
+                    long[] options = prefill ? [sigmoid ? 1 : 0, packed ? 2 : 1] : [sigmoid ? 1 : 0];
                     Assert.Equal(Environment.GetEnvironmentVariable("TS_GGML_CUDA_GDN_GATED_NORM") == "1",
                         g.FusedBegin((int)GraphFusion.GatedRmsNorm, [xLeaf, gate, scale], options, [eps]));
                 }
