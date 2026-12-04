@@ -44,6 +44,7 @@ namespace TensorSharp.Models
             public bool Spare;                     // made ahead of a request (no recordings bind it yet), see ReplenishSpareSlot
             public Tensor DraftCarry;              // the trunk's last followed row's stream (the next followed row's input)
             public long RetainedAt;                // when it entered the retained set (the oldest goes first under pressure)
+            public bool DeviceCopiesDropped;       // DropIdleSlotDeviceCopies dropped its device copies: its next graph uploads them again
             /// <summary>A block drafter's KV ring as a slot (StandardDecoderModel.BlockDraft.cs): no request owns it, it holds no
             /// recurrent state, and its steps' inputs are functions of their positions alone, so a step kept over it may run at
             /// any position (<see cref="GraphStep.TryRebase"/>).</summary>
@@ -624,6 +625,7 @@ namespace TensorSharp.Models
                             foreach (RecurrentState state in layer)
                                 if (state != null)
                                     foreach (Tensor t in state.HostTensors) InvalidateTensorDeviceCache(t);
+                slot.DeviceCopiesDropped = true;
                 dropped++;
             }
             if (dropped > 0) ClearGraphCache();
@@ -658,7 +660,12 @@ namespace TensorSharp.Models
         /// the scheduler re-queues). A lone request always gets its slot.</summary>
         private void EnsureDeviceRoomForSlot(string requestId, int capacity)
         {
-            if (!AdmitsSlotsByDeviceMemory || _slots == null || _slots.Count == 0 || (_slotPool?.Count ?? 0) > 0) return;
+            // A pooled slot whose device copies stand costs the device nothing; one whose copies were dropped uploads them again
+            // on its next graph, so it is admitted as a new slot is. Taken unchecked, such slots filled the device: Qwen4-35B-A3B
+            // on a 24 GB A5000, eight new requests after a 16K-token prompt took eight pooled slots, their uploads found no
+            // memory, and the first step failed and retried (1.7 s to the first token); a later wave aborted in ggml-cuda.
+            if (!AdmitsSlotsByDeviceMemory || _slots == null || _slots.Count == 0
+                || _slotPool?.Exists(p => !p.DeviceCopiesDropped) == true) return;
             long need = SlotDeviceBytes(capacity);
             long deficit = SlotDeficit(capacity);
             if (deficit > 0)
@@ -763,6 +770,7 @@ namespace TensorSharp.Models
             Slot pooled = _slotPool[pick];
             if (mustFit && pooled.Capacity < tokens) return null;
             _slotPool.RemoveAt(pick);
+            pooled.DeviceCopiesDropped = false;   // its next graph uploads what it binds
             pooled.Spare = false;
             pooled.Length = 0;
             pooled.DraftStart = 0;

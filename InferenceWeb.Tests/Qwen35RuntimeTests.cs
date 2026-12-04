@@ -2965,6 +2965,50 @@ public sealed class Qwen35RuntimeTests : IDisposable
         }
     }
 
+    /// <summary>A pooled slot whose device copies stand costs the device nothing, so a new request takes it without asking; one
+    /// whose copies a shortage dropped uploads them again on its next graph, so a new request takes it only when the device
+    /// has a new slot's room, else it waits (<see cref="TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException"/>).
+    /// Taken unchecked, such slots filled a 24 GB GPU: eight new Qwen4-35B-A3B requests after a 16K-token prompt found no
+    /// memory for their first step (1.7 s to the first token), and a later wave aborted the process inside ggml-cuda.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(BackendType.GgmlCuda)]
+    public void PooledSlotsWithDroppedCopiesWaitForDeviceMemoryOnCuda(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using var model = Create(Fixture("dense"), backend: backend);
+        const long gb = 1L << 30;
+        (long Free, long Total)? memory = (64 * gb, 64 * gb);
+        model.DeviceMemoryProbe = () => memory;
+        var unified = (IUnifiedBatchModel)model;
+        var logits = new float[1][];
+        unified.EnsureSequenceSlot("a", 64);
+        Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { new[] { 5, 6, 7 } }, new[] { 0 }, logits));
+        unified.EnsureSequenceSlot("b", 64);
+        Assert.True(unified.TryForwardUnified(new[] { "b" }, new[] { new[] { 8, 9 } }, new[] { 0 }, logits));
+        model.OnSequenceReleased("b");
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+
+        memory = (1, 64 * gb);
+        Assert.Equal(0, unified.EnsureSequenceSlot("c", 64));   // its copies stand: taken without asking
+        Assert.Equal(0, model.SlotPoolForTests.Pooled);
+        memory = (64 * gb, 64 * gb);
+        Assert.True(unified.TryForwardUnified(new[] { "c" }, new[] { new[] { 10, 11 } }, new[] { 0 }, logits));
+        model.OnSequenceReleased("c");
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+
+        memory = (1, 64 * gb);
+        Assert.True(model.DeviceSlotDeficitBytes > 0, "the shortage drops the idle slots' device copies, the pooled one's too");
+        Assert.Throws<TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException>(() => unified.EnsureSequenceSlot("d", 64));
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+        Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { new[] { 12 } }, new[] { 3 }, logits),
+            "the running request is untouched by the refusal");
+
+        memory = (64 * gb, 64 * gb);
+        Assert.Equal(0, unified.EnsureSequenceSlot("d", 64));
+        Assert.Equal(0, model.SlotPoolForTests.Pooled);
+        Assert.True(unified.TryForwardUnified(new[] { "d" }, new[] { new[] { 13, 14 } }, new[] { 0 }, logits));
+    }
+
     /// <summary>The unified step times its host parts as the batched decode does
     /// (tensorsharp.engine.step.phase.duration): the decoders' draws ("sample", by decoders) and each forward ("issue",
     /// by the rows it ran: a prompt chunk's many, two decoders' two).</summary>

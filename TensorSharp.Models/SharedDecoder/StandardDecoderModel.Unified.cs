@@ -661,6 +661,7 @@ namespace TensorSharp.Models
             _prefixCacheSink?.OnPayloadInvalidated(key, Runtime.Scheduling.PrefixCache.InvalidationReason.NativeSlotReclaimed);
             if (!ResetStatesInPlace(oldest.Recurrent)) ForgetGraphsOf(oldest);
             oldest.Spare = false;
+            oldest.DeviceCopiesDropped = false;
             oldest.Length = 0;
             oldest.DraftStart = 0;
             oldest.DraftFollowed = -1;
