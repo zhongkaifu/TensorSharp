@@ -1145,6 +1145,25 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
             $"tp2 x stages2 qsa={qsa} chunked={chunkedPrompt}");
     }
 
+    /// <summary>The hybrid's whole-layer stages are planned as --layer-split's: a weight no device holds (the per-layer embedding
+    /// table, read from the mapping; here it outweighs the layers, as Flash Next's) weighs nothing. The hybrid had counted it as
+    /// the last stage's head bytes, leaving that stage the fewest layers it could (DeepSeek V4.1 1017's 126 GB host-gathered
+    /// Engram table: 72 GB a GPU on stage 0, 6.7 GB on stage 1).</summary>
+    [Fact]
+    public void HybridStagesArePlannedAsTheLayerSplits()
+    {
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-hybrid-plan.gguf"), qsa: false, pleVocabScale: 512);
+        int[] Stages(StandardDecoderModel model)
+        {
+            using (model) return Enumerable.Range(0, model.Config.NumLayers).Select(model.Mesh.StageOf).ToArray();
+        }
+        int[] split = Stages(new Qwen4ExpRuntimeModel(path, BackendType.Cpu, layerSplitDegree: 2));
+        int[] hybrid = Stages(new Qwen4ExpRuntimeModel(path, BackendType.Cpu, layerSplitDegree: 2, tpDegree: 2, tpGroup: new SimulatedDeviceGroup(4)));
+        string stages = $"--layer-split 2: [{string.Join(",", split)}]; the hybrid's: [{string.Join(",", hybrid)}]";
+        Assert.True(split.Contains(0) && split.Contains(1), stages);
+        Assert.True(split.SequenceEqual(hybrid), stages);
+    }
+
     [Fact]
     public void RankGraphsSelectTheSameQsaBlocksAsOneDevice()
     {

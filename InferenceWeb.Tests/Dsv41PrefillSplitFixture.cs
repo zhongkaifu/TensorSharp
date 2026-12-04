@@ -53,6 +53,22 @@ internal static class Dsv41PrefillSplitFixture
     public static readonly int[] KvSources = { 1, 3 };
     public static readonly int[] IndexSources = { 1, 3, 4 };
 
+    /// <summary>The fixture's layers: their compress ratios, the KV sources (layers with compressors; a layer reads the nearest
+    /// source of its ratio at or before it) and the index sources (layers with indexer queries). (S5's 8f0efc1e has the same record
+    /// with its own seven-layer Span; on merge both geometries stay.)</summary>
+    internal sealed record Geometry(int Layers, int[] Ratios, int[] KvSources, int[] IndexSources)
+    {
+        /// <summary>The five layers every goldens case uses.</summary>
+        public static Geometry Default { get; } = new(Dsv41PrefillSplitFixture.Layers, Dsv41PrefillSplitFixture.Ratios,
+            Dsv41PrefillSplitFixture.KvSources, Dsv41PrefillSplitFixture.IndexSources);
+
+        /// <summary>The 1017's last KV-source group in miniature (v41-hybspan): ratios [0,2,2,1,1,1,1], KV sources {1,3}, index
+        /// sources {1,3,5,6}, candidate source 3. KV source 3 is read by layers 3..6 (the 1017's 20 by 20..39), index source 3 by
+        /// 3..4 (20 by 20..23), the candidate mask of 3 by indexers 5 and 6 (20's by 24..36), and YOCO replays 3..6 (20..39): a
+        /// stage cut at layer 4 falls inside all of them, as the 1017's --layer-split 2 --tp 2 cut at 22.</summary>
+        public static Geometry HybridSpan { get; } = new(7, new[] { 0, 2, 2, 1, 1, 1, 1 }, new[] { 1, 3 }, new[] { 1, 3, 5, 6 });
+    }
+
     private const int EngramLayer = 1, EngramNgram = 3, EngramHeads = 2, EngramHeadDim = 32, EngramPadId = 2;
     private static readonly uint[] EngramPrimes = { 97, 101, 103, 107 };
     private static readonly ulong[] EngramOffsets = { 0, 97, 198, 301 };
@@ -91,20 +107,22 @@ internal static class Dsv41PrefillSplitFixture
     /// visual router biases (<c>blk.N.exp_probs_b_vl.bias</c>, llama.cpp's layout for its mmproj) and the basename / version
     /// an mmproj pairs with. Everything else is the text fixture's values.</para></summary>
     public static string Write(string dir, float outputGain = 1f, bool quantized = true, bool bf16Sparse = false, bool dsparkTarget = false,
-        bool vision = false, int outputGroups = OGroups)
+        bool vision = false, int outputGroups = OGroups, Geometry geometry = null)
     {
+        geometry ??= Geometry.Default;
         Directory.CreateDirectory(dir);
         string name = outputGain == 1f ? "deepseek41-prefill-split" : $"deepseek41-prefill-split-gain{outputGain:0.###}";
         string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (vision ? "-vision" : "") + (bf16Sparse ? "-bf16sparse" : "")
-            + (dsparkTarget ? "-dspark" : "") + (outputGroups == OGroups ? "" : $"-g{outputGroups}") + ".gguf");
-        List<Tensor> tensors = Tensors(outputGain, quantized, vision, outputGroups);
+            + (dsparkTarget ? "-dspark" : "") + (outputGroups == OGroups ? "" : $"-g{outputGroups}")
+            + (geometry == Geometry.Default ? "" : $"-{geometry.Layers}layers-kv{string.Join("", geometry.KvSources)}") + ".gguf");
+        List<Tensor> tensors = Tensors(outputGain, quantized, vision, outputGroups, geometry);
         if (bf16Sparse)
             foreach (Tensor t in tensors)
                 if (t.Name.EndsWith(".attn_compressor_kv.weight", StringComparison.Ordinal) || t.Name.EndsWith(".attn_compressor_gate.weight", StringComparison.Ordinal)
                     || t.Name.EndsWith(".indexer.attn_k.weight", StringComparison.Ordinal) || t.Name.EndsWith(".indexer.attn_q_b.weight", StringComparison.Ordinal)
                     || t.Name.EndsWith(".indexer.proj.weight", StringComparison.Ordinal))
                     t.Type = GgmlType.BF16;
-        List<Kv> metadata = Metadata(vision, outputGroups);
+        List<Kv> metadata = Metadata(vision, outputGroups, geometry);
         if (dsparkTarget) metadata.AddRange(Dsv41DflashFixture.TargetMetadata());
         SyntheticGguf.Write(path, metadata, tensors);
         return path;
@@ -128,7 +146,7 @@ internal static class Dsv41PrefillSplitFixture
         return tokens;
     }
 
-    private static List<Kv> Metadata(bool vision, int outputGroups = OGroups)
+    private static List<Kv> Metadata(bool vision, int outputGroups, Geometry geometry)
     {
         const string a = "deepseek41.";
         int vocab = vision ? VisionVocab : Vocab;
@@ -136,7 +154,7 @@ internal static class Dsv41PrefillSplitFixture
         {
             new Str { Key = "general.architecture", V = "deepseek41" },
             new Str { Key = "general.name", V = "Synthetic DeepSeek V4.1 prefill-split fixture" },
-            new U32 { Key = a + "block_count", V = Layers },
+            new U32 { Key = a + "block_count", V = (uint)geometry.Layers },
             new U32 { Key = a + "context_length", V = ContextLength },
             new U32 { Key = a + "embedding_length", V = Hidden },
             new U32 { Key = a + "attention.head_count", V = Heads },
@@ -162,7 +180,7 @@ internal static class Dsv41PrefillSplitFixture
             new I32 { Key = a + "attention.indexer.candidate_source_layer", V = CandidateSource },
             new U32 { Key = a + "attention.indexer.candidate_top_k", V = CandidateTopkBlocks },
             new U32 { Key = a + "attention.indexer.candidate_block_size", V = CandidateBlockSize },
-            new I32Arr { Key = a + "attention.compress_ratios", V = Ratios },
+            new I32Arr { Key = a + "attention.compress_ratios", V = geometry.Ratios },
             new U32 { Key = a + "hyper_connection.count", V = Hc },
             new U32 { Key = a + "hyper_connection.sinkhorn_iterations", V = 20 },
             new F32 { Key = a + "hyper_connection.epsilon", V = 1e-6f },
@@ -174,8 +192,8 @@ internal static class Dsv41PrefillSplitFixture
             new U32 { Key = a + "rope.scaling.original_context_length", V = 2048 },
             new F32 { Key = a + "rope.scaling.yarn_beta_fast", V = 32f },
             new F32 { Key = a + "rope.scaling.yarn_beta_slow", V = 1f },
-            new F32Arr { Key = a + "swiglu_clamp_exp", V = Enumerable.Repeat(10f, Layers).ToArray() },
-            new F32Arr { Key = a + "swiglu_clamp_shexp", V = Enumerable.Repeat(10f, Layers).ToArray() },
+            new F32Arr { Key = a + "swiglu_clamp_exp", V = Enumerable.Repeat(10f, geometry.Layers).ToArray() },
+            new F32Arr { Key = a + "swiglu_clamp_shexp", V = Enumerable.Repeat(10f, geometry.Layers).ToArray() },
             // Engram, TensorSharp's per-layer layout (one table per Engram layer, a compressed pad id).
             new I32Arr { Key = a + "engram.layer_ids", V = new[] { EngramLayer } },
             new U32 { Key = a + "engram.max_ngram_size", V = EngramNgram },
@@ -221,7 +239,7 @@ internal static class Dsv41PrefillSplitFixture
         return new Tensor { Name = t.Name, Dims = new[] { (ulong)width, (ulong)rows }, Data = data, Type = t.Type };
     }
 
-    private static List<Tensor> Tensors(float outputGain, bool quantized, bool vision, int outputGroups = OGroups)
+    private static List<Tensor> Tensors(float outputGain, bool quantized, bool vision, int outputGroups, Geometry geometry)
     {
         var t = new List<Tensor>();
         // eng/dsv41-fixture.py's value scales: a projection's standard deviation is 1/sqrt(fan-in).
@@ -243,7 +261,7 @@ internal static class Dsv41PrefillSplitFixture
         t.Add(vision ? PadRows(embed, VisionVocab) : embed);
         t.Add(Norm("output_norm.weight", Hidden));
         t.Add(vision ? PadRows(output, VisionVocab) : output);
-        for (int il = 0; il < Layers; il++)
+        for (int il = 0; il < geometry.Layers; il++)
         {
             string p = $"blk.{il}.";
             foreach (string part in new[] { "attn", "ffn" })
@@ -261,16 +279,16 @@ internal static class Dsv41PrefillSplitFixture
             t.Add(Proj(p + "attn_output_a.weight", head * Heads / outputGroups, OLoraRank, outputGroups));
             t.Add(OutProj(p + "attn_output_b.weight", OLoraRank * outputGroups, Hidden));
             t.Add(Normal(p + "attn_sinks.weight", 0.2f, Heads));
-            if (KvSources.Contains(il))
+            if (geometry.KvSources.Contains(il))
             {
                 t.Add(Float(p + "attn_compressor_kv.weight", Hidden, head));
                 t.Add(Norm(p + "attn_compressor_norm.weight", head));
-                if (Ratios[il] > 1)
+                if (geometry.Ratios[il] > 1)
                     t.Add(Float(p + "attn_compressor_gate.weight", Hidden, head));
                 t.Add(Proj(p + "indexer.attn_k.weight", head, IndexerDim));
                 t.Add(Norm(p + "indexer.k_norm.weight", IndexerDim));
             }
-            if (IndexSources.Contains(il))
+            if (geometry.IndexSources.Contains(il))
             {
                 t.Add(Proj(p + "indexer.attn_q_b.weight", QLoraRank, IndexerHeads * IndexerDim));
                 t.Add(Proj(p + "indexer.proj.weight", Hidden, IndexerHeads));

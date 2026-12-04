@@ -22,9 +22,38 @@ public abstract partial class ModelBase
     /// four A40s no memory for its programs).</summary>
     protected virtual long LastStageExtraBalanceBytes => 0;
 
+    /// <summary>Tests: where else a whole-layer stage may not start in this flow (false: no cut there), so a test can place a
+    /// cut the planner's balance would not reach (inside a span a later stage reads).</summary>
+    internal static readonly System.Threading.AsyncLocal<Func<int, bool>> StageCutsForTests = new();
+
+    /// <summary>The cut rule every planner keeps: the model's (<see cref="LayerCutAllowed"/>) and a test's.</summary>
+    protected bool StageCutAllowed(int layer) => LayerCutAllowed(layer) && (StageCutsForTests.Value?.Invoke(layer) ?? true);
+
     /// <summary>Whether a whole-layer stage may start at <paramref name="layer"/> (default: any): a model whose layers read
     /// another's state within a step keeps them together.</summary>
     protected virtual bool LayerCutAllowed(int layer) => true;
+
+    /// <summary>The weight bytes the whole-layer balance weighs: each layer's, the token embedding's (the first stage's) and the
+    /// head's (the last stage's: every other tensor, the embedding where the head is tied to it, and
+    /// <see cref="LastStageExtraBalanceBytes"/>). A tensor no device holds (<see cref="CountsInLayerBalance"/>) weighs nothing.
+    /// Every planner balances these, the hybrid's (stages of tensor-parallel ranks) as the whole-layer pipeline's.</summary>
+    protected (long[] Layers, long Embedding, long Head) WholeLayerBalance()
+    {
+        var bytes = new long[Config.NumLayers];
+        long embedding = 0, head = 0;
+        foreach (var info in _gguf.Tensors.Values)
+        {
+            if (!CountsInLayerBalance(info.Name)) continue;
+            long resident = IsQuantizedLinearWeight(info) ? _gguf.GetTensorByteCount(info) : checked(info.NumElements * 4);
+            if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
+                bytes[layer] = checked(bytes[layer] + resident);
+            else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);
+            else head = checked(head + resident);
+        }
+        if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
+        head = checked(head + LastStageExtraBalanceBytes);
+        return (bytes, embedding, head);
+    }
 
     protected void ConfigureLayerPlacement(string executionIdentity, bool balanceWeightBytes = false)
     {
@@ -35,31 +64,17 @@ public abstract partial class ModelBase
         LayerSplitTopology topology = RunsMixedNodeShapes ? LayerSplitGroup?.Topology : null;
         long[] bytes = null;
         long embedding = 0, head = 0;
-        if (balanceWeightBytes)
-        {
-            bytes = new long[Config.NumLayers];
-            foreach (var info in _gguf.Tensors.Values)
-            {
-                if (!CountsInLayerBalance(info.Name)) continue;
-                long resident = IsQuantizedLinearWeight(info) ? _gguf.GetTensorByteCount(info) : checked(info.NumElements * 4);
-                if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
-                    bytes[layer] = checked(bytes[layer] + resident);
-                else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);
-                else head = checked(head + resident);
-            }
-            if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
-            head = checked(head + LastStageExtraBalanceBytes);
-        }
+        if (balanceWeightBytes) (bytes, embedding, head) = WholeLayerBalance();
         // Every planner keeps the model's cut rule (LayerCutAllowed) on every boundary, between nodes as between a node's
         // stages: the topology planner and the even split used to drop it, so a node boundary could separate a KV-shared layer
         // from the layer whose K/V it reads.
         try
         {
             if (topology != null)
-                LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast, LayerCutAllowed);
+                LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast, StageCutAllowed);
             else if (balanceWeightBytes)
-                LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, LayerCutAllowed);
-            else LayerPlacement = LayerSplitPlan.CreateEven(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast, LayerCutAllowed);
+                LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, StageCutAllowed);
+            else LayerPlacement = LayerSplitPlan.CreateEven(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast, StageCutAllowed);
         }
         catch (ArgumentException e) when (e.ParamName == null)
         {

@@ -7,7 +7,7 @@
 // source builds against trees that predate any counter (missing counters print as absent): run it from each tree and compare.
 //
 //   StageHandOffProbe MODEL [--backend cuda] [--stages 2] [--tp T] [--prompt P] [--decode D] [--repeats R] [--warm-prompt W] [--seed S]
-//                     [--deepseek-runtime] [--plain]
+//                     [--deepseek-runtime] [--plain] [--step-marks]
 //
 // --tp T: T tensor-parallel ranks a stage (with --stages, the hybrid). --deepseek-runtime: a DeepSeek V4 / V4.1 GGUF loads as the
 // unified-runtime family (eng/validation/DeepSeekRuntimeHost's seam, set by reflection before the load) instead of the legacy
@@ -20,7 +20,8 @@
 //   CENSUS r decode <counter>=<delta per step> ...
 //   SYNCS r prompt|decode <kind>=<count> ...   (with TS_CUDA_PROFILE=1: CudaProfileCounters' host<->device syncs)
 //   RESULT <name> <median> <min> <max>         (over the repeats)
-//   MARK <request> prompt_begin|prompt_end|decode_begin|decode_end <UTC ns>   (to cut a profiler's trace into the phases)
+//   MARK <request> prompt_begin|prompt_end|decode_begin|step<i>|decode_end <UTC ns>   (to cut a profiler's trace into the
+//                                              phases; step<i> with --step-marks)
 //   STEPS <request> <kinds> <ms> ...           (each decode step: r replayed or advanced, B built; its milliseconds)
 // bench.sh runs it as an A/B between two trees on a quiet box; summarize.py tabulates a bench directory.
 using System.Collections;
@@ -58,6 +59,8 @@ int tp = int.Parse(Arg("--tp", "1"), inv);
 // --plain: the CLI's path (ModelBase.Forward over the model's own sequence, as --benchmark decodes) instead of the server's
 // slots (IUnifiedBatchModel).
 bool plain = args.Contains("--plain");
+// --step-marks: a MARK line before each decode step too (step<i>), so a profiler's trace splits into the steps.
+bool stepMarks = args.Contains("--step-marks");
 if (args.Contains("--deepseek-runtime"))
     (typeof(ModelBase).Assembly.GetType("TensorSharp.Models.DeepSeek4Architecture", throwOnError: true)!
         .GetField("DescriptorBuildsTheRuntimeFamily", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
@@ -111,6 +114,7 @@ int[] Prompt(int length, int which)
         Mark(id, "decode_begin");
         for (int i = 0; i < steps; i++)
         {
+            if (stepMarks) Mark(id, string.Create(inv, $"step{i}"));
             long d0 = Stopwatch.GetTimestamp();
             bool ok = plain ? (logits[0] = model.Forward(new[] { token })) != null
                 : deviceIds

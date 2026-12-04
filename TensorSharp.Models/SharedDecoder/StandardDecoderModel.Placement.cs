@@ -126,7 +126,8 @@ namespace TensorSharp.Models
                 }
             Console.WriteLine(_mesh.Stages == 1
                 ? $"  Tensor parallelism: each of {tp} devices runs its shard of every step as a graph, in lockstep."
-                : $"  Hybrid parallelism: each of {_mesh.Stages} whole-layer stages runs its layers as per-rank graphs over its {tp} devices.");
+                : $"  Hybrid parallelism: each of {_mesh.Stages} whole-layer stages runs its layers as per-rank graphs over its {tp} devices " +
+                  $"({string.Join(", ", Enumerable.Range(0, _mesh.Stages).Select(s => $"stage {s}: {Enumerable.Range(0, Config.NumLayers).Count(l => _mesh.StageOf(l) == s)} layers"))}).");
         }
 
         /// <summary>
@@ -276,21 +277,13 @@ namespace TensorSharp.Models
                     $"must each divide by {degree}. Choose a --tp that divides them, or use --layer-split instead.");
         }
 
-        /// <summary>Whole-layer stages balanced by resident weight bytes (ModelBase's balancer).</summary>
+        /// <summary>Whole-layer stages balanced by resident weight bytes (ModelBase's balance: a host-only weight weighs nothing -
+        /// counted as the head's, the 1017's 126 GB host-gathered Engram table left the last of two stages 6.7 GB a GPU and the
+        /// first 72 GB).</summary>
         private LayerSplitPlan WeightedPlan(int stages)
         {
-            var bytes = new long[Config.NumLayers];
-            long embedding = 0, head = 0;
-            foreach (GgufTensorInfo info in _gguf.Tensors.Values)
-            {
-                long resident = IsQuantizedLinearWeight(info) ? _gguf.GetTensorByteCount(info) : checked(info.NumElements * 4);
-                if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
-                    bytes[layer] = checked(bytes[layer] + resident);
-                else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);
-                else head = checked(head + resident);
-            }
-            if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
-            return LayerSplitPlan.CreateWeighted(bytes, stages, 0, 1, embedding, head, false, LayerCutAllowed);
+            (long[] bytes, long embedding, long head) = WholeLayerBalance();
+            return LayerSplitPlan.CreateWeighted(bytes, stages, 0, 1, embedding, head, false, StageCutAllowed);
         }
 
         /// <summary>Every device of the mesh holds weight copies (its ranks' shards and replicas, its stages' layers), whichever
@@ -693,6 +686,7 @@ namespace TensorSharp.Models
                 _tpWeights[VocabHeadName] = shards;
             }
             _vocabHeadRows = counts;
+            _tpWholeOutputRows[VocabHeadName] = vocabRows;
             Console.WriteLine($"  {Config.Architecture}: the LM head is split by vocabulary over {ranks} ranks ({string.Join(" + ", counts)} rows).");
         }
 
@@ -860,6 +854,7 @@ namespace TensorSharp.Models
                         || (_backend == BackendType.GgmlMetal && FindGgmlContext(_tpGroup) is { IsLoopback: true });
             if (_backend != BackendType.Cuda && !ggml) return;   // host-memory devices (simulated groups): nothing to upload
             if (ggml) EnsureQuantBackendAvailable();
+            if (ggml && _backend != BackendType.GgmlMetal) RefuseRankGraphWeightsThatCannotFit();
             int ranks = _mesh.TensorParallel, devices = _mesh.DeviceCount;
             long[] bytes = new long[devices];
             var resident = new HashSet<QuantizedWeight>[devices];
@@ -926,6 +921,64 @@ namespace TensorSharp.Models
                 Console.WriteLine(_mesh.Stages == 1
                     ? $"  Rank {d}: {bytes[d] / 1024 / 1024} MB of quantized weights resident."
                     : $"  Device {d} (stage {d / ranks}, rank {d % ranks}): {bytes[d] / 1024 / 1024} MB of quantized weights resident.");
+        }
+
+        /// <summary>
+        /// Refuse per-rank graphs, before any weight is uploaded, whose weights cannot fit a device's free memory: each device of
+        /// the mesh is asked for what <see cref="PrepareRankGraphResidency"/> would put on it (its rank's shards and expert stacks,
+        /// and every whole weight its stage's ranks read). DeepSeek V4.1 1017 as --layer-split 2 --tp 2 on four 45 GB A40s had
+        /// aborted the process with a CUDA out-of-memory part way through the preload. Only the weights are counted (the caches
+        /// and the graphs' compute memory come later), so a placement that could fit is never refused here.
+        /// </summary>
+        /// <summary>Tests: each mesh device's (free, total) memory in this flow, in place of the device's answer.</summary>
+        internal static readonly System.Threading.AsyncLocal<Func<int, (long Free, long Total)>> DeviceMemoryForTests = new();
+
+        private void RefuseRankGraphWeightsThatCannotFit()
+        {
+            int ranks = _mesh.TensorParallel, devices = _mesh.DeviceCount;
+            var need = new long[devices];
+            foreach (var kv in _tpQuantWeights)
+            {
+                if (!ShouldPreloadCudaQuantWeightToDevice(kv.Key)) continue;
+                int stage = StageOfWeight(kv.Key);
+                for (int r = 0; r < kv.Value.Length && r < ranks; r++)
+                    if (kv.Value[r].HasHostData) need[_mesh.GlobalDevice(stage, r)] += kv.Value[r].RawBytes;
+            }
+            foreach (var ((_, holder), stack) in _rankStacks)
+                if (holder >= 0 && holder < devices && stack.Stack.HasHostData) need[holder] += stack.Bytes;
+            bool wholeHeadOnHost = WholeHeadStaysOnHost;
+            foreach (var kv in _quantWeights)
+            {
+                if (!kv.Value.HasHostData || !ShouldPreloadCudaQuantWeightToDevice(kv.Key) || kv.Key == "token_embd.weight") continue;
+                if (wholeHeadOnHost && kv.Key == "output.weight") continue;
+                int stage = StageOfWeight(kv.Key), holders = IsHeadWeight(kv.Key) ? 1 : ranks, reader = RankReadingWeight(kv.Key);
+                for (int r = 0; r < holders; r++)
+                    if (reader == -1 || r == reader) need[_mesh.GlobalDevice(stage, r)] += kv.Value.RawBytes;
+            }
+            var shortfalls = new List<string>();
+            var report = new List<string>();
+            for (int d = 0; d < devices; d++)
+            {
+                long free, total;
+                if (DeviceMemoryForTests.Value is { } given) (free, total) = given(d);
+                else
+                {
+                    GgmlBasicOps.SetActiveRank(d);
+                    if (!GgmlBasicOps.TryGetDeviceMemoryInfo(out free, out total)) continue;
+                }
+                if (total <= 0) continue;   // unknown: the upload decides
+                string where = _mesh.Stages == 1 ? $"device {d}" : $"device {d} (stage {d / ranks}, rank {d % ranks})";
+                report.Add($"{where} {need[d] >> 20} of {free >> 20} MiB free");
+                if (need[d] > free) shortfalls.Add($"{where} needs {need[d] >> 20} MiB and has {free >> 20} MiB free of {total >> 20} MiB");
+            }
+            GgmlBasicOps.SetActiveRank(0);
+            Console.WriteLine($"  Per-rank graph weights: {string.Join("; ", report)}.");
+            if (shortfalls.Count == 0) return;
+            string placement = _mesh.Stages > 1 ? $"--layer-split {_mesh.Stages} --tp {ranks}" : $"--tp {ranks}";
+            throw new ModelLoadRefusedException(
+                $"{Config.Architecture} as {placement} does not fit: its quantized weights alone exceed a device's free memory " +
+                $"({string.Join("; ", shortfalls)}). Use more devices, another placement, --n-cpu-moe to keep experts in host memory, " +
+                "or a smaller quantization.");
         }
 
         /// <summary>The one tensor-parallel rank of a stage that reads the whole (unsharded) weight <paramref name="name"/> (this

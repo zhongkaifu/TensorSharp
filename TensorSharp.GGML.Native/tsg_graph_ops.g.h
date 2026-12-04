@@ -11,7 +11,7 @@
 namespace tsg { namespace graph_schema {
 
 constexpr int kVersion = 1;
-constexpr const char* kHash = "c5b49c9ed190fb75";
+constexpr const char* kHash = "18ff4af2db6a15cf";
 
 enum TsgGraphOp : int
 {
@@ -26,7 +26,7 @@ enum TsgGraphOp : int
     OP_NORM = 9,                    // fp: [eps]
     OP_L2_NORM = 10,                // fp: [eps]
     OP_GROUP_NORM = 11,             // ip: [groups]; fp: [eps]
-    OP_MUL_MAT = 12,                // srcs: weight, x; ip: [acc_precision], [alone], [src_precision]
+    OP_MUL_MAT = 12,                // srcs: weight, x; ip: [acc_precision], [alone], [src_precision], [row_share_of]
     OP_MUL_MAT_ID = 13,             // srcs: experts, x, ids
     OP_SILU = 14,
     OP_GELU = 15,
@@ -109,7 +109,7 @@ inline const OpSignature* signature(int op)
     case OP_NORM: { static const OpSignature s{ "Norm", 1, 1, 0, 0, 0, 1 }; return &s; }
     case OP_L2_NORM: { static const OpSignature s{ "L2Norm", 1, 1, 0, 0, 0, 1 }; return &s; }
     case OP_GROUP_NORM: { static const OpSignature s{ "GroupNorm", 1, 1, 0, 1, 0, 1 }; return &s; }
-    case OP_MUL_MAT: { static const OpSignature s{ "MulMat", 2, 2, 0, 3, 0, 0 }; return &s; }
+    case OP_MUL_MAT: { static const OpSignature s{ "MulMat", 2, 2, 0, 4, 0, 0 }; return &s; }
     case OP_MUL_MAT_ID: { static const OpSignature s{ "MulMatId", 3, 3, 0, 0, 0, 0 }; return &s; }
     case OP_SILU: { static const OpSignature s{ "Silu", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_GELU: { static const OpSignature s{ "Gelu", 1, 1, 0, 0, 0, 0 }; return &s; }
@@ -235,6 +235,7 @@ constexpr int SRC_X = 1;
 constexpr int IP_ACC_PRECISION = 0; constexpr std::int64_t IP_ACC_PRECISION_DEFAULT = 0;
 constexpr int IP_ALONE = 1; constexpr std::int64_t IP_ALONE_DEFAULT = 0;
 constexpr int IP_SRC_PRECISION = 2; constexpr std::int64_t IP_SRC_PRECISION_DEFAULT = 0;
+constexpr int IP_ROW_SHARE_OF = 3; constexpr std::int64_t IP_ROW_SHARE_OF_DEFAULT = 0;
 }
 namespace mul_mat_id {
 constexpr int SRC_EXPERTS = 0;

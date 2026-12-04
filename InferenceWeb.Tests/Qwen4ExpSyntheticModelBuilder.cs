@@ -66,7 +66,7 @@ internal static class Qwen4ExpSyntheticModelBuilder
         GgmlType? matrixNormType = null, bool qsa = true, int expertCount = Experts, int expertUsedCount = ExpertsUsed,
         int hiddenSize = Hidden, bool q4kxlExperts = false, bool tiedOutput = false, GgmlType? expertDownType = null,
         float expertDownGain = 0.25f, GgmlType? expertGateUpType = null, int expertFf = ExpertFf, GgmlType routerType = GgmlType.F32,
-        GgmlType projectionType = GgmlType.Q8_0)
+        GgmlType projectionType = GgmlType.Q8_0, int pleVocabScale = 1)
     {
         if (expertCount < 1 || expertUsedCount < 1 || expertUsedCount > expertCount)
             throw new System.ArgumentOutOfRangeException(nameof(expertUsedCount), "Expert counts must be positive, and selected experts cannot exceed total experts.");
@@ -134,8 +134,10 @@ internal static class Qwen4ExpSyntheticModelBuilder
         t.Add(Proj("output_hc_down.weight", hcDim, HcLowRank));
         t.Add(Proj("output_hc_up.weight", HcLowRank, hcDim));
 
+        // pleVocabScale > 1: a per-layer embedding table that outweighs the layers (as Flash Next's 28.8 GB), for placement checks.
+        ulong[] pleVocab = PleVocab.Select(v => v * (ulong)pleVocabScale).ToArray();
         ulong pleRows = 0;
-        foreach (ulong v in PleVocab) pleRows += v;
+        foreach (ulong v in pleVocab) pleRows += v;
         t.Add(Blocks("per_layer_token_embd.weight", GgmlType.IQ4_NL, 0.5f, pleHeadDim, (int)pleRows));
 
         for (int il = 0; il < Layers; il++)
@@ -215,21 +217,22 @@ internal static class Qwen4ExpSyntheticModelBuilder
         }
 
         var kv = Metadata(Layers, indexerTopK, contextLength, qsa, expertCount, expertUsedCount, hiddenSize, expertFf,
-            pleHeadDim, pleConvKernel, ssmConvKernel);
+            pleHeadDim, pleConvKernel, ssmConvKernel, pleVocab);
         SyntheticGguf.Write(path, kv, t);
         return path;
     }
 
     /// <summary>The checkpoint's metadata, <paramref name="blockCount"/> blocks (a NextN file counts its block).</summary>
     private static List<Kv> Metadata(int blockCount, int indexerTopK, int contextLength, bool qsa, int expertCount,
-        int expertUsedCount, int hiddenSize, int expertFf, int pleHeadDim, int pleConvKernel, int ssmConvKernel)
+        int expertUsedCount, int hiddenSize, int expertFf, int pleHeadDim, int pleConvKernel, int ssmConvKernel, ulong[] pleVocab = null)
     {
+        pleVocab ??= PleVocab;
         const int valueDim = StateSize * VHeads;
         const string a = "qwen4exp.";
         var ratios = new int[blockCount];
-        var pleOffsets = new ulong[PleVocab.Length];
+        var pleOffsets = new ulong[pleVocab.Length];
         for (int il = 0; il < Layers; il++) ratios[il] = IsRecurrent(il) ? 0 : CompressRatio;
-        for (int h = 1; h < PleVocab.Length; h++) pleOffsets[h] = pleOffsets[h - 1] + PleVocab[h - 1];
+        for (int h = 1; h < pleVocab.Length; h++) pleOffsets[h] = pleOffsets[h - 1] + pleVocab[h - 1];
         var kv = new List<Kv>
         {
             new Str { Key = "general.architecture", V = "qwen4exp" },
@@ -270,7 +273,7 @@ internal static class Qwen4ExpSyntheticModelBuilder
             // The shipped multipliers: the hash is exercised at its real 64-bit width.
             new U64Arr { Key = a + "ple.layer_multipliers", V = new ulong[] { 23703573157769, 20109073645365, 8052911324071 } },
             new U64Arr { Key = a + "ple.head_offsets", V = pleOffsets },
-            new U64Arr { Key = a + "ple.head_vocab_sizes", V = PleVocab },
+            new U64Arr { Key = a + "ple.head_vocab_sizes", V = pleVocab },
         };
         AddByteTokenizer(kv, Vocab, BosToken, EosToken);
         return kv;

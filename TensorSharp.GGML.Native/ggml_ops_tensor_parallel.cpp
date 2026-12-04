@@ -278,6 +278,7 @@ namespace tsg
 #ifdef TSG_GGML_USE_CUDA
         tp_cuda_allreduce_f32_free();
         tp_p2p_allreduce_free();
+        tp_pinned_exchange_free();
 #endif
         if (g_tp_comm.ctx != nullptr && g_tp_comm.free_fn != nullptr)
             g_tp_comm.free_fn(g_tp_comm.ctx);
@@ -1229,6 +1230,14 @@ namespace tsg
             ScopedRank rank(base + r);
             tsg::sync_backend(g_backend);
         }
+#if defined(TSG_GGML_USE_CUDA)
+        if (g_backend_type == BACKEND_TYPE_CUDA && rank_count > 1)
+        {
+            ggml_backend_t backends[TSG_MAX_DEVICES] = {};
+            for (int r = 0; r < rank_count; ++r) backends[r] = dev(base + r).backend;
+            tp_pinned_exchange_quiesced(backends, rank_count);
+        }
+#endif
 
         for (int r = 0; r < rank_count; ++r)
         {

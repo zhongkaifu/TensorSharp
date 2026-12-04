@@ -883,6 +883,9 @@ namespace tsg
     // queues): 1 queued, 0 not applicable (not ggml-cuda, a layout it does not take, no pinned memory), -1 failed.
     struct TpExchangeLayout;
     int tp_pinned_exchange(ggml_backend_t* backends, ggml_tensor** nodes, int count, const TpExchangeLayout* layouts);
+    // The group's devices finished everything queued (every rank synchronized): its small exchanges' block sets are free
+    // again, so the next exchanges queue no waits for their earlier readers.
+    void tp_pinned_exchange_quiesced(ggml_backend_t* backends, int count);
     void tp_pinned_exchange_free();
     // A 2-D device-to-host copy queued on a ggml-cuda backend's stream (cudaMemcpy2DAsync): 1 queued, 0 not a CUDA backend,
     // -1 failed (the last error says why).
