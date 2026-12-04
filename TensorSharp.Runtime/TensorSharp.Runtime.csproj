@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="InferenceWeb.Tests" />
+    <InternalsVisibleTo Include="TensorSharp.Models" />
     <!-- benchmarks/RadixTreeBench drives the internal PrefixTree directly (DESIGN §13.2). -->
     <InternalsVisibleTo Include="RadixTreeBench" />
   </ItemGroup>

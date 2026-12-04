@@ -96,6 +96,7 @@ namespace TensorSharp.Graph
         public bool GreedyIdSuppression { get; init; }
         /// <summary>An F16 causal mask input may arrive as its pattern (a <see cref="CausalMaskInput"/> as the input's handle,
         /// no host bytes): the executor classifies it from the pattern and makes its values only for an op that reads them.
+        /// The pattern can describe token keys or keys over completed token blocks.
         /// The shared runtime gives prompt chunks' masks so (more rows than a verify window: never replayed, advanced or
         /// recorded); decode rows and verify windows keep their host values, which their advances move on.</summary>
         public bool StructuralCausalMasks { get; init; }
@@ -106,6 +107,18 @@ namespace TensorSharp.Graph
         /// regions (a gated delta-net layer's decode step over several sequences, each on its own window and state) as one
         /// dispatch each. A family emits them only where this holds: as ops they cost more than its per-sequence form.</summary>
         public bool BatchedDeltaNetDecode { get; init; }
+        /// <summary>Runs <see cref="GraphFusion.DeltaNetPrefillScans"/> over ragged FP32 GDN states.</summary>
+        public bool BatchedDeltaNetPrefill { get; init; }
+        /// <summary>Prefill scans can return all score rows for a single contiguous gated normalization.</summary>
+        public bool FlatDeltaNetPrefill { get; init; }
+        /// <summary>One-shot QSA prefill can pass its selected cell list directly to the attention kernel.</summary>
+        public bool SparsePrefillSelectedCells { get; init; }
+        /// <summary>A one-row QSA decode can give its selected cache rows to indexed flash attention.</summary>
+        public bool SparseDecodeSelectedCells { get; init; }
+        /// <summary>Runs <see cref="GraphFusion.PrefillRowJoin"/> as a single dispatch.</summary>
+        public bool PrefillRowJoin { get; init; }
+        /// <summary>One-shot prompt graphs can return exact greedy IDs for their final rows.</summary>
+        public bool GreedyPromptIds { get; init; }
     }
 
     /// <summary>A stable identity for a storage object, for program signatures of executors that bind
@@ -181,6 +194,16 @@ namespace TensorSharp.Graph
         /// rewrites what it touches, and when the scope ends. Null where every run completes before it returns.</summary>
         IDisposable OverlapSteps() => null;
 
+        /// <summary>Whether to overlap a shared expert's unscaled BF16 SwiGLU with its routed experts during decode.
+        /// A model can qualify for the backend's legacy opt-in.</summary>
+        bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible) => false;
+
+        /// <summary>Whether the executor takes a hyper-connection read over one decode row per sequence.</summary>
+        bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank) => false;
+
+        /// <summary>Whether a decode hyper-connection scatter prepares normalization and injection for its next read.</summary>
+        bool TakesDecodeHyperConnectionScatter(int rows, int hidden, int streams) => false;
+
         /// <summary>Whether a model's whole-forward graphs may hold their K/V caches in <paramref name="kvFormat"/> (a
         /// <see cref="GraphFormat"/>) with <paramref name="keyDim"/>-wide keys and <paramref name="valueDim"/>-wide values: F32 and
         /// F16 always, the block-quantized Q8_0 and Q4_0 where every view and write addresses their blocks
@@ -189,6 +212,13 @@ namespace TensorSharp.Graph
         bool TakesKvCacheFormat(int kvFormat, int keyDim, int valueDim)
             => kvFormat is GraphFormat.F32 or GraphFormat.F16
                || (kvFormat is GraphFormat.Q8_0 or GraphFormat.Q4_0 && Capabilities.QuantizedKvCache);
+
+        /// <summary>Batch a linear cache update for one row per sequence. The keys and values have their own
+        /// state and a write index per sequence.</summary>
+        bool TakesBatchedDecodeKvStores(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat) => false;
+
+        /// <summary>Batch plain masked flash attention for one query row per sequence, without an attention sink.</summary>
+        bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat) => false;
 
         /// <summary>Host work to run while the device runs the next recorded step: after its launch, before anything waits for
         /// its outputs (a recorded step leaves the host idle for its whole run). False where the executor runs no recorded

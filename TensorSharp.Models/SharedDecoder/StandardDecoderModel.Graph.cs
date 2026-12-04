@@ -1149,31 +1149,36 @@ namespace TensorSharp.Models
 
         private static bool SameBound(object[] kept, Slot[] slots)
         {
-            object[] now = BoundStorages(slots);
-            if (kept == null || now.Length != kept.Length) return false;
-            for (int i = 0; i < now.Length; i += 2)
-                if (!ReferenceEquals(now[i], kept[i]) || !Equals(now[i + 1], kept[i + 1])) return false;
-            return true;
+            if (kept == null) return false;
+            int i = 0;
+            foreach (Slot slot in slots)
+                foreach (Tensor t in EnumerateWrittenTensors(slot))
+                {
+                    if (i + 1 >= kept.Length || !ReferenceEquals(t.Storage, kept[i]) || t.StorageOffset != (long)kept[i + 1])
+                        return false;
+                    i += 2;
+                }
+            return i == kept.Length;
         }
 
         /// <summary>The tensors a decode step of <paramref name="slot"/> writes in place: its K/V caches and recurrent states.</summary>
-        private static List<Tensor> WrittenTensors(Slot slot)
+        private static List<Tensor> WrittenTensors(Slot slot) => new(EnumerateWrittenTensors(slot));
+
+        private static IEnumerable<Tensor> EnumerateWrittenTensors(Slot slot)
         {
-            var written = new List<Tensor>();
             foreach (Tensor[][] caches in new[] { slot.K, slot.V })
                 if (caches != null)
                     foreach (Tensor[] layer in caches)
                         if (layer != null)
                             foreach (Tensor t in layer)
-                                if (t != null) written.Add(t);
+                                if (t != null) yield return t;
             if (slot.Recurrent != null)
                 foreach (RecurrentState[] layer in slot.Recurrent)
                     if (layer != null)
                         foreach (RecurrentState state in layer)
                             if (state?.GraphTensors is { } tensors)
                                 foreach (Tensor t in tensors)
-                                    if (t != null) written.Add(t);
-            return written;
+                                    if (t != null) yield return t;
         }
 
         /// <summary>
@@ -2741,6 +2746,9 @@ namespace TensorSharp.Models
         /// carry wide sums in BF16). Default: decode and verify steps only.</summary>
         protected virtual bool ExactTensorParallelSums => false;
 
+        /// <summary>Allow block-scaled FP4 activation kernels in wide single-token decode batches.</summary>
+        protected virtual bool UseNativeFp4BatchedDecode => false;
+
         /// <summary>Compiled per-rank plans by the ranks' combined signature (decode kinds replay), most recent first.</summary>
         private readonly Dictionary<(ulong, ulong), CachedGraph[]> _rankGraphCache = new();
         private readonly LinkedList<(ulong, ulong)> _rankGraphLru = new();
@@ -3330,6 +3338,10 @@ namespace TensorSharp.Models
         /// sequences' attentions then stay out of a region of several sequences' (GraphFusion.SequenceAttentions).</summary>
         protected virtual bool WindowAttentionHasRegion => false;
 
+        /// <summary>Whether every sequence in the layer uses plain dense attention. Families with custom attention
+        /// or window regions can declare when the plain flash attention path applies.</summary>
+        protected virtual bool HasPlainDenseDecodeAttention(GraphStep step, int layer) => !WindowAttentionHasRegion;
+
         /// <summary>Tests: several sequences' verify windows run as their ops one sequence at a time, not as one region
         /// (<see cref="GraphFusion.SequenceAttentions"/>).</summary>
         internal bool SequenceAttentionRegionsDisabledForTests { get; set; }
@@ -3401,7 +3413,8 @@ namespace TensorSharp.Models
                 v = step.Reshape(BiasedProjection(step, layer, "attn_v", x), dv, kvHeads, rows);
             }
             int kvType = KvGgmlType(_kvCacheDtype.ToDType());
-            GraphCapabilities caps = GraphExecutor.Capabilities;
+            IGraphExecutor executor = GraphExecutor;
+            GraphCapabilities caps = executor.Capabilities;
             // Decode rows and short chunks (a verify window) are written by index.
             bool Indexed(int count) => count <= SmallChunkRows || caps.IndexedCacheWrites
                 || ((caps.PaddedCacheAttention || (PadsPromptWindowsOnVulkan && _backend == BackendType.GgmlVulkan)) && kvType != GraphFormat.F32);
@@ -3497,11 +3510,61 @@ namespace TensorSharp.Models
             int attn = -1;
             // Several sequences' outputs, joined after the loop (JoinSequenceRows).
             var parts = n > 1 && !LegacyBatchedJoinForTests ? new List<int>(n) : null;
+            // Both regions use one indexable row per slot. Prep regions already wrote these rows, and wrapped
+            // rings have their own write indices. KV stores are independent of the layer's attention algorithm.
+            bool oneRowPerSlot = step.IsDecode && n > 1 && rows == n && step.Degree == 1 && !step.RecurrentSnapshots
+                && step.PositionTable < 0 && Indexed(1) && !prep && !preps && !keepForSharers;
+            bool batchStores = oneRowPerSlot && executor.TakesBatchedDecodeKvStores(n, d, dv, kvHeads, kvType);
+            bool batchDense = oneRowPerSlot && parts != null && band == 0 && sinks < 0
+                && executor.TakesBatchedDenseDecodeAttention(n, d, dv, heads, kvHeads, kvType) && HasPlainDenseDecodeAttention(step, layer);
+            if ((batchDense || batchStores) && AnyExpertLayerOffloaded())
+                batchDense = batchStores = false;
+            for (int s = 0; (batchDense || batchStores) && s < n; s++)
+            {
+                if (step.Counts[s] != 1 || step.First[s] != s || RingWrapped(layer, step.Starts[s], 1))
+                    batchDense = batchStores = false;
+                if (batchStores)
+                {
+                    Slot slot = step.Slots[s];
+                    for (int other = 0; batchStores && other < s; other++)
+                        batchStores = !ReferenceEquals(slot.K[layer][step.RankIndex].Storage, step.Slots[other].K[layer][step.RankIndex].Storage)
+                            && !ReferenceEquals(slot.V[layer][step.RankIndex].Storage, step.Slots[other].V[layer][step.RankIndex].Storage);
+                }
+            }
+            var denseWindows = batchDense ? new int[1 + 3 * n] : null;
+            if (batchDense) denseWindows[0] = q;
+            if (batchStores)
+            {
+                var stores = new int[2 + 3 * n];
+                stores[0] = k;
+                stores[1] = v;
+                for (int s = 0; s < n; s++)
+                {
+                    Slot slot = step.Slots[s];
+                    int cells = CacheCells(layer, slot.Capacity);
+                    stores[2 + 3 * s] = step.State(slot.K[layer][step.RankIndex], kvType, d, cells, kvHeads);
+                    stores[3 + 3 * s] = step.State(slot.V[layer][step.RankIndex], kvType, dv, cells, kvHeads);
+                    stores[4 + 3 * s] = step.WriteRows(step.Starts[s], 1, s);
+                }
+                step.BeginFused(GraphFusion.BatchedDecodeKvStores, stores);
+                int lastStore = -1;
+                for (int s = 0; s < n; s++)
+                {
+                    int ks = step.View3(k, d, 1, kvHeads, d * f, d * f, (long)s * d * kvHeads * f);
+                    int vs = step.View3(v, dv, 1, kvHeads, dv * f, dv * f, (long)s * dv * kvHeads * f);
+                    int row = stores[4 + 3 * s];
+                    step.Effect(step.Op(GraphOp.SetRows, stores[2 + 3 * s], ks, row));
+                    lastStore = step.Op(GraphOp.SetRows, stores[3 + 3 * s], vs, row);
+                    if (s + 1 < n) step.Effect(lastStore);
+                }
+                step.EndFused(stackalloc[] { lastStore });
+                step.Effect(lastStore);
+            }
             // Several sequences' verify windows (each written by index into its own caches, none a prompt chunk or past a ring's
             // first lap): one region an executor may run at its end, launching every sequence's attention together
             // (GraphFusion.SequenceAttentions); a family's own window regions keep theirs.
             // (Not with sinks: the region's kernels attend without them.)
-            bool together = parts != null && !prep && !WindowAttentionHasRegion && !SequenceAttentionRegionsDisabledForTests && sinks < 0;
+            bool together = parts != null && !batchDense && !prep && !WindowAttentionHasRegion && !SequenceAttentionRegionsDisabledForTests && sinks < 0;
             for (int s = 0; together && s < n; s++)
                 together = Indexed(step.Counts[s]) && !RingWrapped(layer, step.Starts[s], step.Counts[s])
                     && !(step.PromptChunks && step.Counts[s] > SmallChunkRows);
@@ -3606,7 +3669,7 @@ namespace TensorSharp.Models
                     // computed as a decode row is and a window bucket replays the same graph.
                     // (Several sequences' prep region wrote every sequence's rows.)
                     int rowsAt = preps ? prepRows[s] : step.WriteRows(start, count, s);
-                    if (!preps)
+                    if (!preps && !batchStores)
                     {
                         step.Effect(step.Op(GraphOp.SetRows, ck, kFresh, rowsAt));
                         step.Effect(step.Op(GraphOp.SetRows, cv, vFresh, rowsAt));
@@ -3628,11 +3691,19 @@ namespace TensorSharp.Models
                     int gqa = AttendsStridedWindows ? -1 : heads / kvHeads;
                     int kWin = step.EmitKvWindow(ck, d, cap, kvHeads, first, keys, kvType, queryRows: count, gqaRatio: gqa);
                     int vWin = step.EmitKvWindow(cv, dv, cap, kvHeads, first, keys, kvType, queryRows: count, gqaRatio: gqa);
-                    bool region = BeginWindowAttention(step, layer, x, s, new WindowAttentionOperands(qs, ck, cv, rowsAt, window, heads, kvHeads, d, scale));
+                    bool region = !batchDense
+                        && BeginWindowAttention(step, layer, x, s, new WindowAttentionOperands(qs, ck, cv, rowsAt, window, heads, kvHeads, d, scale));
                     int mask = band > 0 ? step.BandMask(keys, first, start, count, s, band) : step.ChunkMask(window, start, count, s);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kWin, vWin, mask, keys, new AttentionKeys(first, 0, start, count),
                         capacity ? DeviceBand(step, band, d, kvType) : 0));
                     int m = EmitAttentionMask(step, layer, x, s, mask, keys);
+                    if (batchDense)
+                    {
+                        denseWindows[1 + 3 * s] = kWin;
+                        denseWindows[2 + 3 * s] = vWin;
+                        denseWindows[3 + 3 * s] = m;
+                        continue;
+                    }
                     fa = EmitAttentionCore(step, layer, x, s, qPerm, kWin, vWin, m, keys, new AttentionKeys(first, 0, start, count), scale);
                     if (fa < 0)
                         fa = step.FlashAttention(qPerm, kWin, vWin, m, scale,
@@ -3681,8 +3752,23 @@ namespace TensorSharp.Models
                 if (parts != null) parts.Add(part);
                 else attn = attn < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { attn, part }, stackalloc long[] { 1 });
             }
-            if (together) step.EndFused(parts.ToArray());
-            if (parts != null) attn = JoinSequenceRows(step, parts);
+            if (batchDense)
+            {
+                step.BeginFused(GraphFusion.BatchedDenseDecodeAttention, denseWindows, default, stackalloc[] { scale });
+                for (int s = 0; s < n; s++)
+                {
+                    int qs = step.View3(q, d, 1, heads, d * f, d * f, s * qDim * f);
+                    int fa = step.FlashAttention(qs, denseWindows[1 + 3 * s], denseWindows[2 + 3 * s], denseWindows[3 + 3 * s], scale);
+                    parts.Add(step.Reshape(fa, heads * dv, 1));
+                }
+                attn = JoinSequenceRows(step, parts);
+                step.EndFused(stackalloc[] { attn });
+            }
+            else
+            {
+                if (together) step.EndFused(parts.ToArray());
+                if (parts != null) attn = JoinSequenceRows(step, parts);
+            }
 
             if (gate >= 0)
             {
@@ -3988,6 +4074,9 @@ namespace TensorSharp.Models
             step.RecordRouteOutputs(layer, ids, step.Output(step.Op(GraphOp.Cont, scores), (long)experts * rows));
         }
 
+        /// <summary>Whether this model is covered by the legacy shared expert overlap switch.</summary>
+        protected virtual bool LegacySharedExpertDecodeOverlapEligible => false;
+
         private int EmitMoe(GraphStep step, int layer, int x)
         {
             string p = LayerName(layer, "");
@@ -3995,13 +4084,27 @@ namespace TensorSharp.Models
             // The shared expert reads only x and is read only at the end: a region an executor may run beside the router and
             // the routed experts (the Qwen3.8 engines' forked shared-expert stream), emitted first so it can start first.
             int shared = -1;
+            bool cudaOverlap = false;
             if (HasWeight(p + "ffn_gate_shexp.weight"))
             {
+                string gateWeight = p + "ffn_gate_shexp.weight", upWeight = p + "ffn_up_shexp.weight", downWeight = p + "ffn_down_shexp.weight";
                 bool beside = !ConcurrentRegionsDisabledForTests;
-                if (beside) step.BeginFused(GraphFusion.ConcurrentBranch, stackalloc[] { x });
-                int sa = step.Op(GraphOp.SwigluSplit, step.MatMul(p + "ffn_gate_shexp.weight", x), step.MatMul(p + "ffn_up_shexp.weight", x));
-                shared = step.MatMul(p + "ffn_down_shexp.weight", sa);
+                cudaOverlap = beside && step.IsDecode && rows == step.Sequences && step.Rank < 0 && LayerPlacement == null
+                    && StepAdapter == null && ProductTapPrefixesForTests == null
+                    && IsUnscaledBf16(gateWeight, out QuantizedWeight gateMatrix) && gateMatrix.Ne0 == hidden
+                    && GraphExecutor.TakesSharedExpertDecodeOverlap(rows, hidden, gateMatrix.Ne1, LegacySharedExpertDecodeOverlapEligible)
+                    && IsUnscaledBf16(upWeight, out QuantizedWeight upMatrix) && upMatrix.Ne0 == hidden && upMatrix.Ne1 == gateMatrix.Ne1
+                    && IsUnscaledBf16(downWeight, out QuantizedWeight downMatrix) && downMatrix.Ne0 == gateMatrix.Ne1 && downMatrix.Ne1 == hidden
+                    && !AnyExpertLayerOffloaded();
+                if (cudaOverlap)
+                    step.BeginFused(GraphFusion.SharedExpertFork, stackalloc[] { x, step.Weight(gateWeight), step.Weight(upWeight), step.Weight(downWeight) });
+                else if (beside)
+                    step.BeginFused(GraphFusion.ConcurrentBranch, stackalloc[] { x });
+                int sa = step.Op(GraphOp.SwigluSplit, step.MatMul(gateWeight, x), step.MatMul(upWeight, x));
+                shared = step.MatMul(downWeight, sa);
                 if (beside) step.EndFused(stackalloc[] { shared });
+                // An effect expands the fork before the routed work in the GGML graph's device submission order.
+                if (cudaOverlap) step.Effect(shared);
             }
             int logits = step.MatMul(p + "ffn_gate_inp.weight", x);                                    // [E, rows]
             // NVFP4 experts' outer scales (ScaleRoutedExperts) are graph ops the region's own kernels would skip.
@@ -4045,7 +4148,7 @@ namespace TensorSharp.Models
             int output;
             if (IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts)
             {
-                if (scaled) throw new NotSupportedException(HostServedExpertScalesRefusal(layer));
+                if (scaled && !IsGgmlBackend) throw new NotSupportedException(HostServedExpertScalesRefusal(layer));
                 // The experts stay in host memory: the program pauses for them (and a registered accelerator tier
                 // runs the routes it holds).
                 int gateStack = step.Experts(p + "ffn_gate_exps.weight"), upStack = step.Experts(p + "ffn_up_exps.weight"),
@@ -4053,14 +4156,27 @@ namespace TensorSharp.Models
                 // The next offloaded layer's router and gate stack: the seam may read that layer's predicted misses
                 // into its tier while the accelerator works (Strata's read-ahead; the GGML plugin decides).
                 int next = layer + 1;
-                output = next < Config.NumLayers && _moeLayer[next] && IsExpertLayerOffloaded(next) && OwnsLayer(next)
-                         && StageOfLayer(next) == StageOfLayer(layer)
-                    ? step.Op(GraphOp.MoeHostExperts, stackalloc[]
+                Span<int> operands = stackalloc[] { x, selected, weights, gateStack, upStack, downStack, 0, 0, 0, 0, 0 };
+                int count = 6, scaleMask = 0;
+                if (scaled)
+                {
+                    string[] scaleNames = { p + "ffn_gate_exps.scale", p + "ffn_up_exps.scale", p + "ffn_down_exps.scale" };
+                    for (int projection = 0; projection < scaleNames.Length; projection++)
                     {
-                        x, selected, weights, gateStack, upStack, downStack,
-                        step.Weight(LayerName(next, "ffn_gate_inp.weight")), step.Experts(LayerName(next, "ffn_gate_exps.weight")),
-                    }, stackalloc long[] { layer })
-                    : step.Op(GraphOp.MoeHostExperts, stackalloc[] { x, selected, weights, gateStack, upStack, downStack }, stackalloc long[] { layer });
+                        string name = scaleNames[projection];
+                        bool hasScale = IsRoutedExpertScaleVector(name);
+                        operands[count++] = hasScale ? step.Weight(name) : gateStack;
+                        if (hasScale) scaleMask |= 1 << projection;
+                    }
+                }
+                if (next < Config.NumLayers && _moeLayer[next] && IsExpertLayerOffloaded(next) && OwnsLayer(next)
+                    && StageOfLayer(next) == StageOfLayer(layer))
+                {
+                    operands[count++] = step.Weight(LayerName(next, "ffn_gate_inp.weight"));
+                    operands[count++] = step.Experts(LayerName(next, "ffn_gate_exps.weight"));
+                }
+                output = step.Op(GraphOp.MoeHostExperts, operands[..count], scaleMask == 0
+                    ? stackalloc long[] { layer } : stackalloc long[] { layer, 0, 0, 0, 0, scaleMask });
             }
             else
             {
@@ -4078,18 +4194,31 @@ namespace TensorSharp.Models
                 if (scaled) down = ScaleRoutedExperts(step, down, p + "ffn_down_exps.scale", selected, k, rows, logits);
                 down = step.Op(GraphOp.Mul, down, weights);
                 long rowBytes = hidden * 4L;
-                output = -1;
+                // Expand the views before the adds so ggml can fuse the weighted expert sum.
+                // CUDA can also fuse the add chain when the weighted reduction doesn't match.
+                bool orderReduction = (_backend is BackendType.GgmlCuda or BackendType.GgmlMetal) && k is >= 2 and <= 8;
+                Span<int> slices = k <= 8 ? stackalloc int[k] : new int[k];
                 for (int j = 0; j < k; j++)
                 {
-                    int slice = step.View2(down, hidden, rows, rowBytes * k, j * rowBytes);
-                    output = output < 0 ? slice : step.Op(GraphOp.Add, output, slice);
+                    slices[j] = step.View2(down, hidden, rows, rowBytes * k, j * rowBytes);
+                    if (orderReduction) step.Effect(slices[j]);
                 }
+                output = slices[0];
+                for (int j = 1; j < k; j++)
+                    output = step.Op(GraphOp.Add, output, slices[j]);
+                if (orderReduction) step.Effect(output);
                 output = step.Cont(output);
                 if (region) step.EndFused(stackalloc[] { output });
             }
 
             if (shared >= 0)
             {
+                if (cudaOverlap)
+                {
+                    step.BeginFused(GraphFusion.SharedExpertJoin, stackalloc[] { shared, output, x });
+                    shared = step.View2(shared, hidden, rows, hidden * sizeof(float), 0);
+                    step.EndFused(stackalloc[] { shared });
+                }
                 if (_weights.ContainsKey(p + "ffn_gate_inp_shexp.weight"))
                 {
                     // One region a backend may run as one kernel (the direct engines' shared_gate): four launches a layer
@@ -4106,6 +4235,9 @@ namespace TensorSharp.Models
             }
             return output;
         }
+
+        private bool IsUnscaledBf16(string name, out QuantizedWeight weight)
+            => _quantWeights.TryGetValue(name, out weight) && weight.GgmlType == GraphFormat.BF16 && weight.Scale == 1.0f;
 
         /// <summary>Whether a MoE layer's routed experts carry per-expert outer scales: NVFP4 sidecar vectors of one value an
         /// expert beside the gate, up or down stack (<see cref="ScaleRoutedExperts"/>).</summary>
@@ -4147,9 +4279,8 @@ namespace TensorSharp.Models
 
         /// <summary>Why a layer whose experts carry outer scales cannot run at a host seam (<see cref="RefuseHostServedExpertScales"/>).</summary>
         private string HostServedExpertScalesRefusal(int layer)
-            => $"{Config.Architecture}: layer {layer}'s routed experts carry per-expert NVFP4 scales, which the host-expert seam " +
-               "(--n-cpu-moe, --cpu-moe, or an expert plan or tier for a model larger than the device) does not apply yet. " +
-               "Keep every expert on the accelerator: no --n-cpu-moe / --cpu-moe, on a device that holds them.";
+            => $"{Config.Architecture}: layer {layer} uses per-expert NVFP4 scales. " +
+               "Use a GGML backend for host-served layers with these scales (--n-cpu-moe, --cpu-moe, or expert tiering).";
 
         /// <summary>Whether this family's MoE layers are the shared emission's (<see cref="EmitMoe"/>), whose per-expert
         /// <c>.scale</c> vectors are NVFP4 outer scales. A family with its own expert recipe (<see cref="EmitFeedForward(GraphStep, int, int)"/>
@@ -4160,7 +4291,7 @@ namespace TensorSharp.Models
         /// <summary>A load whose plan puts an NVFP4-scaled expert layer on the host is refused before its first step, not at it.</summary>
         private protected void RefuseHostServedExpertScales()
         {
-            if (!SharedMoeEmission || !_anyMoe || GraphExecutor?.Capabilities.HostExperts != true) return;
+            if (IsGgmlBackend || !SharedMoeEmission || !_anyMoe || GraphExecutor?.Capabilities.HostExperts != true) return;
             for (int l = 0; l < Config.NumLayers; l++)
                 if (_moeLayer[l] && OwnsLayer(l) && IsExpertLayerOffloaded(l) && HasRoutedExpertScales(l))
                     throw new NotSupportedException(HostServedExpertScalesRefusal(l));
@@ -4270,11 +4401,12 @@ namespace TensorSharp.Models
                 bool decode, bool snapshots, bool record)
                 : base(record, model.FloatProductsForTests)
             {
-                // The model's --nvfp4-prompt-activations q8: every product of this step's NVFP4 weights quantizes its rows to
-                // 8 bits (the GGML executor asks ggml for it per product). A step of decode rows and verify windows does on
-                // ggml_cuda whatever the option (DecodeRowsTakeQ8Nvfp4Activations).
+                // An explicit precision choice applies to every step. The batched FP4 route needs one token per lane
+                // and no verification states. ggml chooses W4A4 where the device supports it.
+                bool nativeFp4Batch = model.UseNativeFp4BatchedDecode && !model._rankGraphs && model._mesh.Stages == 1 &&
+                    decode && !snapshots && rows == counts.Length && rows is >= 9 and <= 16;
                 if (model.Q8Nvfp4ActivationsOnGgml
-                    || (model.AppliesNvfp4PromptActivationsOnGgml && DecodeRowsTakeQ8Nvfp4Activations(model._backend, counts)))
+                    || (!nativeFp4Batch && model.AppliesNvfp4PromptActivationsOnGgml && DecodeRowsTakeQ8Nvfp4Activations(model._backend, counts)))
                     MarkQ8Nvfp4Activations();
                 // A family's opt-in to ggml-cuda's fusions' allocation dependencies (GgmlCudaBackendFusions).
                 if (model._backend == BackendType.GgmlCuda && model.GgmlCudaBackendFusions) MarkBackendFusions();
@@ -4721,6 +4853,9 @@ namespace TensorSharp.Models
                 return node;
             }
 
+            internal bool UsesStructuralCausalMask(int count)
+                => count > SmallChunkRows && _m.GraphExecutor?.Capabilities.StructuralCausalMasks == true && !OpensCells;
+
             /// <summary>An F16 causal mask [window, count] of sequence <paramref name="sequence"/>: row q sees cache rows 0 ..
             /// start + q. A prompt chunk's (more rows than a verify window: never replayed, advanced or recorded) goes to an
             /// executor that takes <see cref="GraphCapabilities.StructuralCausalMasks"/> as its pattern, no host values: their
@@ -4732,13 +4867,13 @@ namespace TensorSharp.Models
                 var key = (window, start, count, sequence);
                 if (_chunkMasks.TryGetValue(key, out int cached)) return cached;
                 var pattern = new CausalMaskInput(window, start, count, FloorOf(sequence));
-                int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { window, count }, IntPtr.Zero, 0);
-                if (count > SmallChunkRows && _m.GraphExecutor?.Capabilities.StructuralCausalMasks == true && !OpensCells)
+                if (UsesStructuralCausalMask(count))
                 {
-                    AddInput(node, IntPtr.Zero, pattern.Values * sizeof(ushort), handle: pattern);
-                    (_structuralMasks ??= new())[node] = (window, start, count, sequence);
-                    return CacheMask(_chunkMasks, key, node);
+                    int structural = InputF16(pattern);
+                    (_structuralMasks ??= new())[structural] = (window, start, count, sequence);
+                    return CacheMask(_chunkMasks, key, structural);
                 }
+                int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { window, count }, IntPtr.Zero, 0);
                 var mask = GC.AllocateUninitializedArray<ushort>(checked((int)pattern.Values));   // the fill writes every cell
                 pattern.FillF16(mask);
                 OpenMediaCells(mask, window, start, count, sequence, p => p, fullAttention: true);

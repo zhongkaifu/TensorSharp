@@ -20,7 +20,8 @@ namespace TensorSharp.Graph
 
     /// <summary>
     /// An F16 causal mask [<see cref="Width"/> keys, <see cref="Count"/> rows] given as its pattern: rows continuing at
-    /// <see cref="Start"/>, row q -inf before the attention floor <see cref="Floor"/> and past Start + q, zero between. An
+    /// <see cref="Start"/>, row q -inf before <see cref="Floor"/> and from (Start + q + 1) / <see cref="BlockSize"/> onward.
+    /// A key column represents one complete block, or one token when its block size is one. An
     /// executor that declares <see cref="GraphCapabilities.StructuralCausalMasks"/> takes a prompt chunk's mask as this
     /// handle (no host bytes): its causal kernels read the pattern, and only an op that reads the values makes them, the
     /// values the host array held. The mask of a 2048-row chunk at 67K keys had been 137M values built, widened to F32 and
@@ -35,21 +36,26 @@ namespace TensorSharp.Graph
         private const ushort NegativeInfinityF16 = 0xFC00;
 
         public CausalMaskInput(int width, int start, int count, int floor)
+            : this(width, start, count, floor, 1) { }
+
+        public CausalMaskInput(int width, int start, int count, int floor, int blockSize)
         {
             if (width < 1) throw new ArgumentOutOfRangeException(nameof(width), width, "a mask has at least one key");
             if (count < 1) throw new ArgumentOutOfRangeException(nameof(count), count, "a mask has at least one row");
             if (start < 0) throw new ArgumentOutOfRangeException(nameof(start), start, "rows start at a position");
             if (floor < 0) throw new ArgumentOutOfRangeException(nameof(floor), floor, "the attention floor is a key");
+            if (blockSize < 1) throw new ArgumentOutOfRangeException(nameof(blockSize), blockSize, "a key block has at least one token");
             Width = width;
             Start = start;
             Count = count;
             Floor = floor;
+            BlockSize = blockSize;
         }
 
         /// <summary>Keys a row holds (the mask's ne0).</summary>
         public int Width { get; }
 
-        /// <summary>The first row's position: row q sees keys up to Start + q.</summary>
+        /// <summary>The first row's token position.</summary>
         public int Start { get; }
 
         /// <summary>Rows (the mask's ne1).</summary>
@@ -57,6 +63,9 @@ namespace TensorSharp.Graph
 
         /// <summary>Keys before this are masked in every row (a draft layer that resumed after a gap).</summary>
         public int Floor { get; }
+
+        /// <summary>Tokens per key column. A row can see a key once its entire block is complete.</summary>
+        public int BlockSize { get; }
 
         /// <summary>The mask's values: <see cref="Width"/> x <see cref="Count"/>.</summary>
         public long Values => (long)Width * Count;
@@ -100,11 +109,13 @@ namespace TensorSharp.Graph
                 throw new ArgumentException($"{length} values hold fewer than {rowCount} rows of {Width} keys");
         }
 
-        /// <summary>Row q: -inf before the floor and past Start + q, zero between.</summary>
+        private int Open(long row) => (int)Math.Min(Width, (Start + row + 1) / BlockSize);
+
+        /// <summary>Row q sees the completed keys from the floor on.</summary>
         private void Row<T>(Span<T> row, int q, T negativeInfinity, T zero) where T : unmanaged
         {
             int floor = Math.Min(Floor, Width);
-            int open = (int)Math.Min(Width, (long)Start + q + 1);
+            int open = Open(q);
             row[..floor].Fill(negativeInfinity);
             if (open > floor) row[floor..open].Fill(zero);
             row[Math.Max(open, floor)..].Fill(negativeInfinity);
@@ -112,24 +123,26 @@ namespace TensorSharp.Graph
 
         /// <summary>
         /// What a scan of the mask's first <paramref name="rows"/> rows over its <paramref name="keys"/> keys finds
-        /// (TensorGraphExecutor's classification of host values), from the pattern alone. With E = min(W, S + rows) the last
-        /// row's end and F = min(Floor, W): every row masks keys before F and from E on, so the floor is F and E keys are
-        /// valid; F at or past E masks every key (None from the floor W). Row r opens max(min(W, S + r + 1), F), which is the
-        /// causal row's max(E - rows + r + 1, F) exactly when S + rows reaches no further than W; a single row, or rows that
-        /// all open every key (S + 1 at or past W), are None. A pattern over fewer than the mask's keys holds only for
-        /// kernels that stop at Keys: the mask is Explicit to every other reader.
+        /// (TensorGraphExecutor's classification of host values), from the pattern alone. The first and last row's
+        /// completed keys bound every row. A pattern over fewer than the mask's keys holds only for kernels that stop
+        /// at Keys. The mask is Explicit to every other reader.
         /// </summary>
         public MaskClassification Classify(long rows, long keys)
         {
             if (keys != Width) throw new ArgumentException($"the mask has {Width} keys, not {keys}", nameof(keys));
             if (rows < 1 || rows > Count) throw new ArgumentOutOfRangeException(nameof(rows), rows, $"rows of a {Count}-row mask");
-            long end = Math.Min(Width, (long)Start + rows);
+            int valid = Open(rows - 1);
             int floor = Math.Min(Floor, Width);
-            if (floor >= end) return new MaskClassification(CausalMaskPattern.None, Width, Width, CausalMaskPattern.None, Width);
-            int valid = (int)end;
-            CausalMaskPattern pattern = rows == 1 || (long)Start + 1 >= Width ? CausalMaskPattern.None
-                : (long)Start + rows <= Width ? CausalMaskPattern.Causal
-                : CausalMaskPattern.Explicit;
+            if (floor >= valid) return new MaskClassification(CausalMaskPattern.None, Width, Width, CausalMaskPattern.None, Width);
+            CausalMaskPattern pattern = CausalMaskPattern.None;
+            if (Open(0) < valid)
+            {
+                // A blocked mask cannot open two successive keys on successive rows. It is causal only if it opens
+                // the last key on the last row and the preceding rows need no other transition above the floor.
+                bool causal = BlockSize == 1 ? (long)Start + rows <= Width
+                    : Open(rows - 2) == valid - 1 && (rows == 2 || floor == valid - 1);
+                pattern = causal ? CausalMaskPattern.Causal : CausalMaskPattern.Explicit;
+            }
             int trimmedFloor = pattern == CausalMaskPattern.Explicit ? 0 : floor;
             if (pattern != CausalMaskPattern.Explicit && valid < keys)
                 return new MaskClassification(CausalMaskPattern.Explicit, 0, valid, pattern, trimmedFloor);

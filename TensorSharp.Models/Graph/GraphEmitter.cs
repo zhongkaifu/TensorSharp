@@ -207,6 +207,14 @@ namespace TensorSharp.Models.Graph
             return node;
         }
 
+        /// <summary>An F16 input mask described by its causal pattern, with no host array.</summary>
+        internal int InputF16(CausalMaskInput mask)
+        {
+            int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { mask.Width, mask.Count }, IntPtr.Zero, 0);
+            RecordInput(node, IntPtr.Zero, mask.Values * sizeof(ushort), mask, null);
+            return node;
+        }
+
         /// <summary>Keep an input's run binding. A derived emitter that tracks how its inputs change between runs
         /// records the input's kind here; <paramref name="values"/> is the bound array, if any.</summary>
         protected virtual void RecordInput(int node, IntPtr data, long bytes, object handle, Array values)

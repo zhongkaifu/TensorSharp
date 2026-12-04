@@ -1,10 +1,12 @@
-# 模型下载（GGUF）
+# 模型下载
 [English](MODEL_DOWNLOADS.md) | [中文](MODEL_DOWNLOADS_zh-cn.md)
 
 > [TensorSharp](README_zh-cn.md) 文档的一部分。另见[各模型架构卡片](docs/models/README_zh-cn.md)。
 
 
-TensorSharp 使用 GGUF 格式模型文件。以下是各架构对应的已核对 Hugging Face 下载入口与伴随文件。请根据硬件条件选择合适的量化版本（Q4_K_M / UD-Q4_K_XL 适合低内存，Q8_0 适合更高质量等）。标注“可选”的条目是提速用的产物——步数蒸馏 checkpoint、推测解码 draft 模型。不下载也能跑通，但它们往往就是“几分钟”和“几小时”的差别，动手前请先扫一眼。
+下表提供各模型的 GGUF 下载入口和匹配的伴随文件。请根据硬件条件选择合适的量化版本（Q4_K_M / UD-Q4_K_XL 适合低内存，Q8_0 适合更高质量等）。标注“可选”的条目是提速用的产物——步数蒸馏 checkpoint、推测解码 draft 模型。不下载也能跑通，但它们往往就是“几分钟”和“几小时”的差别，动手前请先扫一眼。
+
+**Qwen4-35B-A3B Safetensors。** 文本推理可使用[官方 BF16 快照](https://huggingface.co/Qwen/Qwen4-35B-A3B)或 [RadixArk ModelOpt NVFP4 快照](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)。请将配置、分词器、张量索引与分片保留在同一快照中。`--model` 可指向本地快照目录、索引文件或索引中的任一分片。首次加载会创建派生权重缓存。详见 [Qwen4 的 CUDA 用法与磁盘空间要求](docs/models/qwen4_zh-cn.md#hugging-face-safetensors)。
 
 | 架构 | 模型 | GGUF 下载 |
 |---|---|---|

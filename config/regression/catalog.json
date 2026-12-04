@@ -213,7 +213,9 @@
         "qwen3.8-flash-next-mtp",
         "qwen3.8-flash-next-ud-q2_k_xl",
         "qwen4-35b-a3b",
-        "qwen4-35b-a3b-cuda"
+        "qwen4-35b-a3b-cuda",
+        "qwen4-35b-a3b-blackwell-nvfp4",
+        "qwen4-35b-a3b-blackwell-long-context"
       ]
     },
     {
@@ -4338,6 +4340,45 @@
       },
       "notes": [
         "unsloth UD-Q4_K_XL (pinned 85a51187), two shards: the trunk and the 11.5 GB per-layer-input n-gram table the engine reads row by row on the host. The Apple Silicon preset and TensorAgent's qwen4-35b-a3b-q4kxl entry (48 GB tier); M5 Pro 48 GB, 2026-12-04: decode 54-56 tok/s after 512 prompt tokens, 4K TTFT 2.4-2.5 s. Files verified by size and sha256 against the publisher's API."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-blackwell-nvfp4",
+      "config": "config/local/qwen4-35b-a3b-blackwell-nvfp4.json",
+      "kind": "text",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-blackwell-nvfp4.json",
+        "docs/models/qwen4.md",
+        "TensorSharp.Models/Models/Qwen4Exp/Qwen4HuggingFaceCheckpoint.cs"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Linux Blackwell short-concurrency preset. The operator supplies a local RadixArk ModelOpt NVFP4 snapshot directory via TENSORSHARP_QWEN4_SNAPSHOT. The regression runner has no artifact manifest for this external snapshot."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-blackwell-long-context",
+      "config": "config/local/qwen4-35b-a3b-blackwell-long-context.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "requires_configs": ["config/local/qwen4-35b-a3b-blackwell-nvfp4.json"],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-blackwell-nvfp4.json",
+        "config/local/qwen4-35b-a3b-blackwell-long-context.json",
+        "eng/validation/qwen4/long_context_vm.sh"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Load after the Blackwell NVFP4 checkpoint preset for single-stream long-context inference. The checkpoint is supplied locally."
       ],
       "status": "configured"
     },

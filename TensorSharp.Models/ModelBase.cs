@@ -461,6 +461,10 @@ namespace TensorSharp.Models
 
         protected ModelBase(string ggufPath, BackendType backend, int tpDegree = 1,
             ITensorParallelGroup tpGroup = null, int layerSplitDegree = 1, bool openGguf = true)
+            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, openGguf, null) { }
+
+        private protected ModelBase(string ggufPath, BackendType backend, int tpDegree,
+            ITensorParallelGroup tpGroup, int layerSplitDegree, bool openGguf, GgufFile mappedCheckpoint)
         {
             if (tpDegree < 1) throw new ArgumentOutOfRangeException(nameof(tpDegree));
             if (layerSplitDegree < 1) throw new ArgumentOutOfRangeException(nameof(layerSplitDegree));
@@ -548,7 +552,7 @@ namespace TensorSharp.Models
 
             if (openGguf)
             {
-                _gguf = new GgufFile(ggufPath);
+                _gguf = mappedCheckpoint ?? new GgufFile(ggufPath);
                 // llama.cpp's merged projections ([attn_qkv | attn_gate], [ssm_beta | ssm_alpha], [hc_*_down | hc_*_inject])
                 // load as their parts, views of the merged rows: the families read the separate tensors.
                 _gguf.SplitMergedProjections();
@@ -4157,6 +4161,9 @@ namespace TensorSharp.Models
         private static ModelBase CreateCore(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
             string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
         {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+                return CreateSafetensorsSnapshot(snapshot, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion);
+
             // A safetensors model file (a diffusion family's denoiser in its original tensor names, such as
             // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it from the header
             // alone. Either file is loaded under the same one decision below.
@@ -4181,10 +4188,56 @@ namespace TensorSharp.Models
             return model;
         }
 
+        private static ModelBase CreateSafetensorsSnapshot(SafetensorsSnapshot snapshot, BackendType backend, int tpDegree,
+            ITensorParallelGroup tpGroup, string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
+        {
+            var adapter = snapshot.Adapter;
+            var architecture = snapshot.Architecture;
+            adapter.ValidateBackend?.Invoke(backend);
+            GgufFile checkpoint = adapter.OpenLayout(snapshot.Directory, snapshot.Source);
+            try
+            {
+                ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree, checkpoint.Tensors.Keys);
+                foreach (string note in plan.Notes) Console.WriteLine(note);
+                if (plan.ExpertOffloadNote != null) Console.Error.WriteLine(plan.ExpertOffloadNote);
+                var context = new ModelCreateContext(snapshot.Source, backend, checkpoint, plan.TpDegree, tpGroup,
+                    draftModelPath, plan.LayerSplitDegree) { Diffusion = diffusion };
+                architecture.ApplyNativeTunables?.Invoke(context);
+                ModelBase model = adapter.CreateModel(context, checkpoint);
+                checkpoint = null; // the runtime keeps the physical tensor mappings for its lifetime
+                try
+                {
+                    model.LoadPlan = plan.Placement == LoadPlacementMode.SingleDevice ? plan : plan.WithEvidence(model.DeviceEvidence(plan));
+                    model.VerifyTensorParallelShardedWeights(architecture.Id);
+                    return model;
+                }
+                catch { model.Dispose(); throw; }
+            }
+            finally { checkpoint?.Dispose(); }
+        }
+
+        /// <summary>Validate the model's physical headers without allocating a backend or materializing weights.</summary>
+        public static void ValidateCheckpointFiles(string path)
+        {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(path) is { } snapshot)
+            {
+                snapshot.Adapter.ValidateFiles(snapshot.Directory, snapshot.Source);
+                return;
+            }
+            if (ModelArchitectureRegistry.ResolveSafetensors(path) != null) return;
+            using var gguf = new GgufFile(path);
+            gguf.ThrowIfTruncated();
+        }
+
         /// <summary>Read architecture metadata and reject unsupported distributed
         /// execution before callers allocate GPU ranks or connect to peer nodes.</summary>
         public static void ValidateDistributedTensorParallelism(string ggufPath, BackendType backend)
         {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+            {
+                ValidateDistributedTensorParallelism(snapshot.Architecture, backend);
+                return;
+            }
             if (ModelArchitectureRegistry.ResolveSafetensors(ggufPath) is { } claimed)
             {
                 ValidateDistributedTensorParallelism(claimed, backend);
@@ -4217,6 +4270,11 @@ namespace TensorSharp.Models
         /// <summary>Reject unavailable stage executors before allocating GPUs or connecting peers.</summary>
         public static void ValidateDistributedLayerSplit(string ggufPath, BackendType backend)
         {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+            {
+                ValidateDistributedLayerSplit(snapshot.Architecture, backend);
+                return;
+            }
             if (ModelArchitectureRegistry.ResolveSafetensors(ggufPath) is { } claimed)
             {
                 ValidateDistributedLayerSplit(claimed, backend);

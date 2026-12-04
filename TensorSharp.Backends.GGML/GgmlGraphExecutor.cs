@@ -20,9 +20,12 @@ namespace TensorSharp.GGML
     /// program keeps its graph and memory. Tensor parallelism runs each rank's program on its own device
     /// (<see cref="IRankedGraphExecutor"/>), the ranks' graphs together, reducing at their all-reduce nodes.
     /// </summary>
-    public sealed class GgmlGraphExecutor : IRankedGraphExecutor
+    public sealed class GgmlGraphExecutor : IRankedGraphExecutor, IHostStateGraphExecutor
     {
         private static readonly Dictionary<GgmlBackendType, GgmlGraphExecutor> s_executors = new();
+
+        private static readonly bool s_fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
+        private static readonly bool s_lazyRecurrentState = Environment.GetEnvironmentVariable("TS_GGML_CUDA_LAZY_REC_STATE") == "1";
 
         [ModuleInitializer]
         internal static void Register()
@@ -116,21 +119,74 @@ namespace TensorSharp.GGML
                 GreedyIdOutputs = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 // Suppressed tokens (a reply-token policy) as a mask the greedy head adds (GreedyHead).
                 GreedyIdSuppression = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
+                StructuralCausalMasks = backend == GgmlBackendType.Cuda
+                    && Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS") == "1",
                 // Inkling 2's attention as one TensorSharp kernel (tsg_cuda_inkling_fused.cu).
                 RelativeBiasAttention = backend == GgmlBackendType.Cuda,
                 // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu):
                 // Qwen4-35B-A3B's 16-stream step ran 10,800 kernels, most of them each sequence's own.
                 BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda,
+                BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL"),
+                FlatDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL_NORM"),
+                SparsePrefillSelectedCells = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("SPARSE_PREFILL"),
+                SparseDecodeSelectedCells = backend == GgmlBackendType.Cuda
+                    && Environment.GetEnvironmentVariable("TS_GGML_CUDA_SPARSE_DECODE") == "1",
+                PrefillRowJoin = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_JOIN"),
+                GreedyPromptIds = backend == GgmlBackendType.Cuda,
             };
         }
 
+        private static bool CudaFeatureEnabled(string feature)
+            => (Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{feature}")
+                ?? Environment.GetEnvironmentVariable($"TS_Q4E_CUDA_{feature}")) == "1";
+
         public GgmlBackendType Backend { get; }
 
+        public bool CanZeroCachedHostState(bool enabledForModel)
+            => Backend == GgmlBackendType.Cuda && (s_fastSlotReset || enabledForModel);
+
+        public bool TryZeroCachedHostState(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+            => Backend == GgmlBackendType.Cuda && GgmlBasicOps.TryZeroCachedCudaCopies(keys, lengths);
+
+        public bool TryZeroOwnedHostStorage(Storage storage, bool enabledForModel)
+            => (s_lazyRecurrentState || enabledForModel) && Backend == GgmlBackendType.Cuda
+                && storage is GgmlStorage ggml && ggml.TryZeroHostPages();
+
+        private static readonly bool s_batchDecodeKvStores =
+            Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1"
+            || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1";
+        private static readonly bool s_batchDenseDecodeAttention =
+            Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION") == "1"
+            || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_ATTN") == "1";
+
+        public bool TakesBatchedDecodeKvStores(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)
+            => s_batchDecodeKvStores && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
+
+        public bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat)
+            => s_batchDenseDecodeAttention && heads == 16 && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
+
+        private bool TakesDecodeCacheShape(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)
+            => Backend == GgmlBackendType.Cuda && sequences is >= 2 and <= 16
+                && keyDim == 256 && valueDim == keyDim && kvHeads == 2 && kvFormat == GraphFormat.F16;
+
+        private long _batchedDecodeKvStoresServed;
+
+        /// <summary>Compiled cache-store regions served by the batched kernel.</summary>
+        public long BatchedDecodeKvStoresServed => Interlocked.Read(ref _batchedDecodeKvStoresServed);
+
         private long _deltaNetDecodeRegionsServed;
+        private long _packedDeltaNetDecodeRegionsServed;
+        private long _deltaNetPrefillRegionsServed;
 
         /// <summary>The batched delta-net decode regions (<see cref="GraphFusion.DeltaNetDecodeConvs"/>,
         /// <see cref="GraphFusion.DeltaNetDecodeScans"/>) the plans compiled so far run as kernels instead of their ops.</summary>
         public long DeltaNetDecodeRegionsServed => Interlocked.Read(ref _deltaNetDecodeRegionsServed);
+
+        /// <summary>Decode regions that fuse SiLU or prepare Q/K and gates inside their kernels.</summary>
+        public long PackedDeltaNetDecodeRegionsServed => Interlocked.Read(ref _packedDeltaNetDecodeRegionsServed);
+
+        /// <summary>Short ragged prefill scan regions served by one kernel in compiled plans.</summary>
+        public long DeltaNetPrefillRegionsServed => Interlocked.Read(ref _deltaNetPrefillRegionsServed);
 
         public GraphCapabilities Capabilities { get; }
 
@@ -156,6 +212,27 @@ namespace TensorSharp.GGML
                 GgmlNative.TSGgml_GraphOverlapSteps(0);
             }
         }
+
+        private static readonly bool s_sharedExpertOverlap =
+            Environment.GetEnvironmentVariable("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP") == "1";
+        private static readonly bool s_legacySharedExpertOverlap =
+            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MOE_OVERLAP") == "1";
+
+        public bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible)
+            => Backend == GgmlBackendType.Cuda && (s_sharedExpertOverlap || (legacyEligible && s_legacySharedExpertOverlap))
+                && rows is >= 9 and <= 16 && hidden == 2048 && feedForward == 512;
+
+        private static readonly bool s_hcRead = CudaFeatureEnabled("HC_READ");
+        private static readonly bool s_hcPipeline = CudaFeatureEnabled("HC_PIPELINE");
+
+        public bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank)
+            => lowRank == 256 && TakesDecodeHyperConnectionShape(rows, hidden, streams);
+
+        public bool TakesDecodeHyperConnectionScatter(int rows, int hidden, int streams)
+            => s_hcPipeline && TakesDecodeHyperConnectionShape(rows, hidden, streams);
+
+        private bool TakesDecodeHyperConnectionShape(int rows, int hidden, int streams)
+            => Backend == GgmlBackendType.Cuda && s_hcRead && rows is >= 9 and <= 16 && hidden == 2048 && streams == 4;
 
         public IGraphPlan Compile(GraphProgram program)
         {
@@ -187,8 +264,15 @@ namespace TensorSharp.GGML
                             if (g.FusedBegin(n.Node, n.Srcs, n.Ip, n.Fp, out bool low))
                             {
                                 served++;
-                                if (n.Node is (int)GraphFusion.DeltaNetDecodeConvs or (int)GraphFusion.DeltaNetDecodeScans)
+                                if (n.Node == (int)GraphFusion.BatchedDecodeKvStores)
+                                    Interlocked.Increment(ref _batchedDecodeKvStoresServed);
+                                if (n.Node is (int)GraphFusion.DeltaNetDecodeConvs or (int)GraphFusion.DeltaNetDecodeScans
+                                    or (int)GraphFusion.DeltaNetDecodeActivatedConvs or (int)GraphFusion.DeltaNetDecodePackedScans)
                                     Interlocked.Increment(ref _deltaNetDecodeRegionsServed);
+                                if (n.Node is (int)GraphFusion.DeltaNetDecodeActivatedConvs or (int)GraphFusion.DeltaNetDecodePackedScans)
+                                    Interlocked.Increment(ref _packedDeltaNetDecodeRegionsServed);
+                                if (n.Node == (int)GraphFusion.DeltaNetPrefillScans)
+                                    Interlocked.Increment(ref _deltaNetPrefillRegionsServed);
                             }
                             if (low) lowered++;
                             break;
@@ -255,9 +339,18 @@ namespace TensorSharp.GGML
         {
             ArgumentNullException.ThrowIfNull(plans);
             ArgumentNullException.ThrowIfNull(inputs);
+            if (inputs.Length != plans.Length) throw new ArgumentException("one input set per graph", nameof(inputs));
             var graphs = new GgmlGraph[plans.Length];
             for (int r = 0; r < plans.Length; r++)
+            {
                 graphs[r] = plans[r] is Plan p ? p.Graph : throw new ArgumentException("every plan must be this executor's", nameof(plans));
+                GraphRunInputs input = inputs[r];
+                if (!graphs[r].SetCausalMasks(input.Nodes, input.Data, input.Bytes, input.Handles))
+                {
+                    error = GgmlBasicOps.LastNativeError();
+                    return false;
+                }
+            }
             bool ok = GgmlGraph.RunRanked(graphs, Array.ConvertAll(inputs, i => i.Nodes), Array.ConvertAll(inputs, i => i.Data),
                 Array.ConvertAll(inputs, i => i.Bytes), exactSums);
             error = ok ? null : GgmlBasicOps.LastNativeError();
@@ -346,8 +439,11 @@ namespace TensorSharp.GGML
             public string LastError { get; private set; }
 
             public bool Run(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes)
+                => Run(inputs, data, bytes, default);
+
+            public bool Run(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes, ReadOnlySpan<object> handles)
             {
-                if (_graph.Run(inputs, data, bytes)) return true;
+                if (_graph.SetCausalMasks(inputs, data, bytes, handles) && _graph.Run(inputs, data, bytes)) return true;
                 LastError = GgmlBasicOps.LastNativeError();
                 return false;
             }

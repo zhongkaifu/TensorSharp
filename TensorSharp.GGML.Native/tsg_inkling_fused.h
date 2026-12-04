@@ -64,6 +64,8 @@ enum tsg_inkling_kind : int32_t
     TSG_INKLING_PICK_I32 = 52,
     // w [rel, extent + 1], r [rel, heads, rows] (row strides) -> [extent + 1, heads, rows] (F16): the relative-bias table.
     TSG_INKLING_REL_TABLE = 53,
+    // routed + shared * sigmoid(x · w), with one scalar gate per row.
+    TSG_SHARED_EXPERT_GATE = 54,
 };
 
 // A batched convolution's sequences: rows, first row, window leaf and (verify) history leaf each; the channels' offset in

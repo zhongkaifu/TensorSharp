@@ -281,7 +281,7 @@ dotnet run --project TensorSharp.Cli/TensorSharp.Cli.csproj -- \
   <table>
     <thead><tr><th>Option</th><th>Description</th></tr></thead>
     <tbody>
-      <tr><td><code>--model &lt;path&gt;</code></td><td>Path to a GGUF model file (required).</td></tr>
+      <tr><td><code>--model &lt;path&gt;</code></td><td>Checkpoint path (required). Pass the first shard of a split GGUF. For supported Qwen4 Safetensors, pass a local snapshot directory, index or indexed shard. <a href="models-text.html#qwen4-safetensors">Qwen4 setup</a>.</td></tr>
       <tr><td><code>--input &lt;path&gt;</code></td><td>Text file containing the user prompt. One-shot text prompts always come from a file — <code>--prompt</code> is reserved for the image- and video-generation prompt.</td></tr>
       <tr><td><code>--pdf &lt;path&gt;</code></td><td>PDF document input (one-shot mode). Born-digital PDFs are inlined with their complete extracted text; scanned/image-only PDFs are rasterized to page images and require a vision model + <code>--mmproj</code>. <code>--input</code> becomes the question about the document; <code>TS_PDF_MAX_PAGES</code> caps the pages read (default: all).</td></tr>
       <tr><td><code>--input-jsonl &lt;path&gt;</code></td><td>JSONL file with batch requests (one JSON per line).</td></tr>

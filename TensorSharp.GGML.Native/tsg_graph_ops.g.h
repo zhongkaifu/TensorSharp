@@ -11,7 +11,7 @@
 namespace tsg { namespace graph_schema {
 
 constexpr int kVersion = 1;
-constexpr const char* kHash = "9278d4c438979dc1";
+constexpr const char* kHash = "b76b50cec0ef614d";
 
 enum TsgGraphOp : int
 {
@@ -68,7 +68,7 @@ enum TsgGraphOp : int
     OP_SWIGLU = 51,
     OP_GEGLU = 52,
     OP_ROPE_MULTI = 53,             // srcs: x, positions, [freq_factors]; ip: n_dims, mode, n_ctx_orig, section_0, section_1, section_2, [section_3]; fp: freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow
-    OP_MOE_HOST = 54,               // srcs: x, ids, route_weights, gate, up, down, [extra_0], [extra_1], [extra_2], [next_router], [next_gate]; ip: [layer], [activation], [fused_gate_up], [route_up_scales], [expert_biases]; fp: [alpha], [limit]
+    OP_MOE_HOST = 54,               // srcs: x, ids, route_weights, gate, up, down, [extra_0], [extra_1], [extra_2], [next_router], [next_gate]; ip: [layer], [activation], [fused_gate_up], [route_up_scales], [expert_biases], [expert_scales]; fp: [alpha], [limit]
     OP_LIGHTNING_INDEXER = 55,      // srcs: q, keys, head_weights, mask
     OP_TOP_K_MASK = 56,             // srcs: mask, picks, [score], [cells], [extra]; ip: [has_score], [has_cells], [has_extra]
     OP_ALLREDUCE = 57,
@@ -146,7 +146,7 @@ inline const OpSignature* signature(int op)
     case OP_SWIGLU: { static const OpSignature s{ "Swiglu", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_GEGLU: { static const OpSignature s{ "Geglu", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_ROPE_MULTI: { static const OpSignature s{ "RopeMulti", 2, 3, 6, 7, 6, 6 }; return &s; }
-    case OP_MOE_HOST: { static const OpSignature s{ "MoeHostExperts", 6, 11, 0, 5, 0, 2 }; return &s; }
+    case OP_MOE_HOST: { static const OpSignature s{ "MoeHostExperts", 6, 11, 0, 6, 0, 2 }; return &s; }
     case OP_LIGHTNING_INDEXER: { static const OpSignature s{ "LightningIndexer", 4, 4, 0, 0, 0, 0 }; return &s; }
     case OP_TOP_K_MASK: { static const OpSignature s{ "TopKMask", 2, 5, 0, 3, 0, 0 }; return &s; }
     case OP_ALLREDUCE: { static const OpSignature s{ "AllReduce", 1, 1, 0, 0, 0, 0 }; return &s; }
@@ -402,6 +402,7 @@ constexpr int IP_ACTIVATION = 1; constexpr std::int64_t IP_ACTIVATION_DEFAULT = 
 constexpr int IP_FUSED_GATE_UP = 2; constexpr std::int64_t IP_FUSED_GATE_UP_DEFAULT = 0;
 constexpr int IP_ROUTE_UP_SCALES = 3; constexpr std::int64_t IP_ROUTE_UP_SCALES_DEFAULT = 0;
 constexpr int IP_EXPERT_BIASES = 4; constexpr std::int64_t IP_EXPERT_BIASES_DEFAULT = 0;
+constexpr int IP_EXPERT_SCALES = 5; constexpr std::int64_t IP_EXPERT_SCALES_DEFAULT = 0;
 constexpr int FP_ALPHA = 0; constexpr float FP_ALPHA_DEFAULT = 1.702f;
 constexpr int FP_LIMIT = 1; constexpr float FP_LIMIT_DEFAULT = 7.0f;
 }

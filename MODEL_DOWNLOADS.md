@@ -1,10 +1,12 @@
-# Model Downloads (GGUF)
+# Model Downloads
 [English](MODEL_DOWNLOADS.md) | [中文](MODEL_DOWNLOADS_zh-cn.md)
 
 > Part of the [TensorSharp](README.md) documentation. See also the [per-model architecture cards](docs/models/README.md).
 
 
-TensorSharp loads models in GGUF format. Below are verified Hugging Face repos for every supported architecture, including the multimodal-projector (mmproj) and MTP-draft companion files each family uses. Pick a quantization that fits your hardware (Q4_K_M / UD-Q4_K_XL for low memory, Q8_0 for higher quality, etc.). Rows marked *optional* are the speed artifacts — step-distilled checkpoints and speculative-decoding drafters. Nothing breaks without them, but they are usually the difference between minutes and hours, so skim them before you start a long download.
+Find GGUF downloads and compatible companion files, including multimodal projectors (mmproj) and MTP drafts, in the table below. Pick a quantization that fits your hardware (Q4_K_M / UD-Q4_K_XL for low memory, Q8_0 for higher quality, etc.). Rows marked *optional* are the speed artifacts — step-distilled checkpoints and speculative-decoding drafters. Nothing breaks without them, but they are usually the difference between minutes and hours, so skim them before you start a long download.
+
+**Qwen4-35B-A3B Safetensors.** For text inference, download the [official BF16 snapshot](https://huggingface.co/Qwen/Qwen4-35B-A3B) or the [RadixArk ModelOpt NVFP4 snapshot](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4). Keep the configuration, tokenizer, tensor index and shards together. Point `--model` at the local snapshot directory, index or one of its indexed shards. The first load creates a derived-weight cache. See the [Qwen4 model card for CUDA setup and disk requirements](docs/models/qwen4.md#hugging-face-safetensors).
 
 | Architecture | Model | GGUF Download |
 |---|---|---|

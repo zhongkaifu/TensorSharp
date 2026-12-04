@@ -977,7 +977,7 @@ namespace TensorSharp.Cli
                 modelPath = candidates.FirstOrDefault(File.Exists);
             }
 
-            if (modelPath == null || !File.Exists(modelPath))
+            if (modelPath == null || (!File.Exists(modelPath) && !Directory.Exists(modelPath)))
             {
                 _log.LogError(LogEventIds.CliFailed,
                 "Model file not found: {ModelPath}", modelPath ?? "(none)");
@@ -985,10 +985,12 @@ namespace TensorSharp.Cli
                 // missing model from a finished run.
                 Console.Error.WriteLine(ModelLoadRefusal.FormatErrorLine(
                     $"model file not found: {modelPath ?? "(no --model given)"}. " +
-                    "Usage: TensorSharp.Cli --model <path.gguf> [options]; --help lists every option."));
+                    "Usage: TensorSharp.Cli --model <path> [options]; --help lists every option."));
                 Environment.ExitCode = HostExitCodes.ModelLoadRefused;
                 return;
             }
+            if (Directory.Exists(modelPath))
+                modelPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(modelPath));
 
             BackendType backend = backendStr switch
             {

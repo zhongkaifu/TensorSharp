@@ -279,7 +279,7 @@ dotnet run --project TensorSharp.Cli/TensorSharp.Cli.csproj -- \
   <table>
     <thead><tr><th>选项</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td><code>--model &lt;path&gt;</code></td><td>GGUF 模型文件路径（必需）。</td></tr>
+      <tr><td><code>--model &lt;path&gt;</code></td><td>模型检查点路径（必需）。分片 GGUF 指向第一片。受支持的 Qwen4 Safetensors 可指向本地快照目录、索引或索引内的分片。详见 <a href="models-text_zh-cn.html#qwen4-safetensors">Qwen4 用法</a>。</td></tr>
       <tr><td><code>--input &lt;path&gt;</code></td><td>包含用户提示词的文本文件。单次文本提示词只能来自文件；<code>--prompt</code> 保留用于图像与视频生成的提示词。</td></tr>
       <tr><td><code>--pdf &lt;path&gt;</code></td><td>单次模式的 PDF 文档输入。含文本的 PDF 会完整提取并内联文本；扫描件/纯图像 PDF 会光栅化为页面图像，并需要视觉模型 + <code>--mmproj</code>。<code>--input</code> 变为针对文档的问题；<code>TS_PDF_MAX_PAGES</code> 限制读取页数（默认：全部）。</td></tr>
       <tr><td><code>--input-jsonl &lt;path&gt;</code></td><td>含批量请求的 JSONL 文件（每行一个 JSON）。</td></tr>

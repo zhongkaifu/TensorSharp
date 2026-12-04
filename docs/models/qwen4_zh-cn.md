@@ -2,8 +2,8 @@
 
 [← 返回模型索引](README_zh-cn.md) | [English](qwen4.md)
 
-TensorSharp 通过现有共享解码运行时 `Qwen4ExpRuntimeModel` 支持 Qwen4-35B-A3B
-GGUF 架构。正式版 Qwen4 与早期的 [Qwen3.8-Flash-Next 预览版](qwen38-flash-next_zh-cn.md)
+TensorSharp 通过共享解码运行时 `Qwen4ExpRuntimeModel` 加载 Qwen4-35B-A3B 的
+GGUF 或本地 Hugging Face safetensors 快照。正式版 Qwen4 与早期的 [Qwen3.8-Flash-Next 预览版](qwen38-flash-next_zh-cn.md)
 都使用 `general.architecture = qwen4exp`，但权重、模型尺寸与伴随文件不同。
 当前源码处理 Qwen4 的合并投影张量、`qwen4` 预分词器与紧凑的思考/模板格式。
 下面的预设记录了该模型在 Metal 与 CUDA 上的验证；本次文档更新没有重跑这些测量。
@@ -38,6 +38,88 @@ revision 为 `06c1bf24df22f0045948928730f4ac8169a81f30`。其 `Q2_K`、`Q4_K`、
 `mmproj-Qwen4-35B-A3B-Q8_0.gguf`。已检查的主模型头部包含 40 个块，没有内嵌
 NextN；该仓库另发的 MTP 伴随文件走另一条加载路径。不要仅凭模型名称就把内嵌
 MTP 的命令与验证结论移到另一套包上。
+
+## Hugging Face safetensors
+
+如需与 vLLM、SGLang 使用同一份权重，可下载
+[RadixArk ModelOpt NVFP4 快照](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)。
+TensorSharp 读取本地 `config.json`、根目录或 `tokenizer-compat/` 下的分词器，
+以及 safetensors 索引和分片。`--model` 可以指向快照目录、索引或索引中的任一分片。
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/qwen4-nvfp4
+MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
+  dotnet run --project TensorSharp.Server.Host -c Release -- \
+  --model models/qwen4-nvfp4 --backend ggml_cuda
+```
+
+在 Linux Blackwell GPU 上进行并发文本服务时，可使用
+[Blackwell NVFP4 预设](../../config/local/qwen4-35b-a3b-blackwell-nvfp4.json)，并将
+`TENSORSHARP_QWEN4_SNAPSHOT` 指向本地 RadixArk 快照目录。这份预设也适用于
+[TensorAgent 无界面启动器](../../TensorAgent/README.md#on-the-desktop-macos-and-windows)。
+
+该快照首次加载会写入约 21 GB 的派生权重，官方 BF16 快照约需 46 GB。
+后续加载会复用缓存。可以将
+`TENSORSHARP_HF_CACHE` 指向有足够空间的可写目录，默认使用平台的本地应用数据目录下的
+`TensorSharp/huggingface`。其余权重直接从原始 safetensors 映射，FP8 PLE 表在主机端按行读取。
+
+在 `ggml_cuda` 上，路由专家在 CPU 执行、流式加载或分层驻留时仍会应用各自的 NVFP4 权重缩放系数。
+`TS_Q4E_HC_Q8=1` 会在加载时将超连接的 BF16 down/up 矩阵转换一次为 Q8_0，
+以减少解码时的显存读取量。该选项可能改变生成的 token。
+
+在 Blackwell GPU 上使用单卡 `ggml_cuda` 加载 Hugging Face NVFP4 时，
+`TS_Q4E_CUDA_NVFP4_DECODE=1` 为每请求一步一个 token 的 9 至 16 路解码启用 W4A4。
+解码默认使用 W4A8，带循环状态快照的投机验证也使用 W4A8。`--nvfp4-prompt-activations q8` 会为这些解码批次请求 W4A8，
+进程级 `GGML_CUDA_MMQ_PREC` 优先。启用 W4A4 后，同一步参与解码的请求数可能影响生成的 token。
+
+`TS_GGML_CUDA_GDN_PACKED_DECODE=1` 将因果卷积与 SiLU 融合，并在批处理 CUDA
+DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
+
+单卡 CUDA Safetensors 路径可以启用以下解码选项。这些选项参考 SGLang 的 Qwen4
+内核划分与流调度。
+
+- `TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION=1` 在所有请求处于 QSA 稠密预算内时，每层用
+  一次发射处理 2 至 16 个独立的 F16 KV 窗口。
+- `TS_GGML_CUDA_HC_READ=1` 在 Blackwell 上用 BF16 张量核执行 9 至 16 路单 token
+  解码的超连接读取。低秩投影的激活舍入到 BF16。
+- `TS_Q4E_CUDA_MOE_OVERLAP=1` 在 Blackwell 上以 CUDA 图捕获执行 9 至 16 路单
+  token 解码时，将 BF16 共享专家与路由专家安排在不同流上。此路径适用专家常驻显存的配置。
+- `TS_GGML_CUDA_SHARED_EXPERT_GATE=1` 将共享专家的标量门控和路由输出的加法融合。
+- `TS_GGML_CUDA_BATCHED_QSA_KEYS=1` 在 QSA 稠密预算内，为 2 至 16 路单 token 文本请求
+  批量写入 F16 索引器缓存并聚合最近完整块。此路径适用于维度 128、聚合比率 4 的索引器。
+- `TS_GGML_CUDA_BATCHED_DECODE_KV_STORES=1` 为每步 2 至 16 路、维度 256 的 F16 K/V 按索引批量写入缓存。
+  这一路径可以独立于注意力内核使用。
+- `TS_GGML_CUDA_BATCHED_PLE_CONV=1` 批处理 CUDA 单 token 解码的 PLE 因果卷积、历史更新和残差。
+  `TS_Q4E_CUDA_PLE_REFILL=1` 在回放时直接填充已有的 Safetensors PLE 输入缓冲区。
+- `TS_GGML_CUDA_HC_PIPELINE=1` 在 `TS_GGML_CUDA_HC_READ=1` 生效时，将超连接的散射与下一次
+  读取的归一化合并。`TS_GGML_CUDA_HC_ASYNC_TILES=1` 为该路径预取 BF16 投影块。
+- `TS_GGML_CUDA_GDN_GATED_NORM=1` 融合批量解码中维度 128 的循环层输出归一化和门控。
+- `TS_GGML_CUDA_GREEDY_REDUCE=1` 在 CUDA 上归约大词表的贪心 logits，并将选中的 ID 回传给主机。
+  logits 相等时选择较小的 token ID。
+- `TS_Q4E_CUDA_Q8_RECURRENT=1` 将单卡 CUDA Safetensors 模型中符合条件的 BF16 循环层投影先转换为
+  Q8_0 再装入显存。此选项会改变投影精度，可能影响生成的 token。循环状态仍使用 FP32。
+- `TS_Q4E_CUDA_PLE_UVA=1` 在 Linux 加载模型时页锁定受支持的 FP8 PLE Safetensors 映射。2 至 16 路
+  单 token 解码只上传行 ID，由 GPU 查表。此选项使用页锁定的系统内存保存表；注册不可用时由主机查表。
+- `TS_Q4E_CUDA_PLE_UVA_PREFILL=1` 在表注册成功时，也为总计不超过 1,024 行的多请求预填充启用映射查表。
+- `TS_GGML_CUDA_FAST_SLOT_RESET=1` 在单卡 CUDA 上原地清零复用槽的 GDN 和 PLE 状态副本。
+- `TS_GGML_CUDA_LAZY_REC_STATE=1` 在 Linux 上为新分配的 CUDA 循环状态重置复用的主机匿名页，
+  页内容在读取时按需归零。
+- `TS_UNIFIED_GREEDY_PREFILL=1` 在单卡 CUDA 上为符合条件的贪心请求直接从最后一个多 token 提示块
+  返回首 token ID。此路径在关闭前缀缓存和投机解码时生效。
+- `TS_GGML_CUDA_PREFILL_JOIN=1` 让 CUDA 执行器一次完成各请求不等长提示行的拼接。
+  `TS_GGML_CUDA_GDN_PREFILL=1` 批量执行 2 至 16 路的 FP32 GDN 扫描，每路最多 63 个提示 token。
+  `TS_GGML_CUDA_GDN_PREFILL_NORM=1` 可进一步对整批分数一次归一化。
+- `TS_GGML_CUDA_SPARSE_PREFILL=1` 让执行器在符合条件的单卡 F16 KV 预填充中直接读取选中的单元。
+  此路径复用原图的 QSA 选取结果及因果尾块。`TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` 在设备上生成
+  执行图仍会读取的因果掩码，并跳过无人读取的掩码。
+- `TS_GGML_CUDA_SPARSE_DECODE=1` 在符合条件的单流 F16 解码中，将选中的 KV 行索引交给 GGML CUDA。
+  `TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE=1` 直接读取映射的 F16 池化键，索引得分仍使用 FP32。
+
+在 Blackwell 上处理最长 256K 的单流提示时，可在 NVFP4 快照预设后再用一个 `--config` 加载
+[长上下文设置](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)。
+
+此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
+外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。
 
 ## CLI、服务端与 TensorAgent
 

@@ -62,8 +62,7 @@ namespace TensorSharp.Models
         /// </summary>
         private void PackInProjection(int layer, int ranks, int rankOffset, int degree, Func<int, IAllocator> allocatorOf)
         {
-            string p = $"blk.{layer}.";
-            string[] sources = { p + "attn_qkv.weight", p + "attn_gate.weight", p + "ssm_beta.weight", p + "ssm_alpha.weight" };
+            string[] sources = InProjSources(layer);
             Func<int, int[]>[] rowsOf =
             {
                 r => QkvChannelsOf(r, degree), r => ValueChannelsOf(r, degree),
@@ -239,9 +238,10 @@ namespace TensorSharp.Models
             protected readonly Func<Tensor, IntPtr> _hostPointer;
             protected readonly IGraphExecutor _executor;
             protected readonly bool _host;
+            private readonly Tensor[] _graphTensors;
 
             public DeviceGdnState(IAllocator allocator, IGraphExecutor executor, Func<Tensor, IntPtr> hostPointer,
-                int convRows, int channels, int vHeads, int dv, int dk, int backingRows = 1)
+                int convRows, int channels, int vHeads, int dv, int dk, int backingRows = 1, bool lazyHostZero = false)
             {
                 _hostPointer = hostPointer;
                 _executor = executor;
@@ -264,10 +264,13 @@ namespace TensorSharp.Models
                 // 64-102 ms of every new slot on ggml_cuda and ggml_vulkan). Subclasses reset their own tensors.
                 foreach (Tensor t in new[] { Conv, Backing })
                 {
-                    if (_host && t.Storage.TakeAllocationZeroGuarantee()) Invalidate(t);
+                    if (_host && (t.Storage.TakeAllocationZeroGuarantee()
+                        || (executor is IHostStateGraphExecutor hostState && hostState.TryZeroOwnedHostStorage(t.Storage, lazyHostZero))))
+                        Invalidate(t);
                     else Clear(t);
                 }
                 if (_host) Invalidate(Ssm);
+                if (_host) _graphTensors = [Conv, _executor?.Capabilities.InPlaceStateAlias == true ? Backing : Ssm];
             }
 
             private readonly IAllocator _allocator;
@@ -436,6 +439,18 @@ namespace TensorSharp.Models
 
             protected internal override IEnumerable<Tensor> HostTensors => new[] { Conv, Ssm, Backing };
 
+            protected internal override int CachedResetTargetCount => _host ? 3 : 0;
+
+            protected internal override (Tensor Tensor, bool ClearHost) CachedResetTarget(int index)
+                => index switch
+                {
+                    0 => (Conv, true),
+                    1 => (Backing, true),
+                    // This view may be bound independently. Its host bytes are in Backing.
+                    2 => (Ssm, false),
+                    _ => base.CachedResetTarget(index),
+                };
+
             protected internal override bool CanCopy => true;
 
             /// <summary>The conv window, the backing and its state view are all zeros after <see cref="Reset"/> (a subclass
@@ -445,8 +460,7 @@ namespace TensorSharp.Models
             protected internal override IEnumerable<Tensor> CheckpointTensors => new[] { Conv, Backing };
 
             /// <summary>Graphs bind the conv window and, per backend, the backing (in place) or the state view.</summary>
-            protected internal override Tensor[] GraphTensors
-                => _host ? new[] { Conv, _executor?.Capabilities.InPlaceStateAlias == true ? Backing : Ssm } : null;
+            protected internal override Tensor[] GraphTensors => _graphTensors;
 
             protected internal override unsafe void CopyFrom(RecurrentState source)
             {

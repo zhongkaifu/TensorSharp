@@ -51,7 +51,11 @@ namespace TensorSharp.Models
 
         public Qwen35RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             int layerSplitDegree = 1, string draftModelPath = null)
-            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
+            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, null) { }
+
+        private protected Qwen35RuntimeModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
+            int layerSplitDegree, string draftModelPath, GgufFile mappedCheckpoint)
+            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, mappedCheckpoint)
         {
             string arch = _gguf.GetString("general.architecture") ?? "qwen35";
             Config = new ModelConfig { Architecture = arch };
@@ -154,6 +158,7 @@ namespace TensorSharp.Models
         /// the rotated weights, fused QKV and gate/up included (the GGML graph builder rotates their inputs).</summary>
         protected override void PrepareLoadedWeights()
         {
+            RequantizeCudaRecurrentProjections();
             // Coefficient vectors a converter stored as matrices ([n, 1]; an hc norm as [n, hc]) bind as the flat vectors
             // the graph multiplies by.
             foreach (string name in new List<string>(_weights.Keys))
@@ -477,8 +482,14 @@ namespace TensorSharp.Models
 
         /// <summary>A layer's tensor state (a family adds what its layer keeps besides the recurrence).</summary>
         protected virtual DeviceGdnState CreateDeviceGdnState(RankScope scope, int layer, int convRows, int channels, int vHeads, int dv, int dk)
-            => new(scope.Allocator, ExecutorFor(scope.Allocator), HostPointer, convRows, channels, vHeads, dv, dk,
-                WindowStateRows(ExecutorFor(scope.Allocator)));
+        {
+            var executor = ExecutorFor(scope.Allocator);
+            return new DeviceGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk,
+                WindowStateRows(executor), EnableLazyHostStateZero);
+        }
+
+        /// <summary>An additional model opt-in to lazy zeroing of new recurrent host allocations.</summary>
+        protected virtual bool EnableLazyHostStateZero => false;
 
         /// <summary>The widest verify window that updates its states in place
         /// (<see cref="TensorSharp.Graph.GraphCapabilities.WindowStateInPlace"/>: MTP's windows and drafts of up to 8 rows), else 1 (a window

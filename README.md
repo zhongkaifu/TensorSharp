@@ -6,7 +6,7 @@
 
 [English](README.md) | [中文](README_zh-cn.md)
 
-**TensorSharp is a .NET 10 inference engine for local GGUF models.** Run it on Windows, macOS or Linux through the CLI, browser chat, or Ollama/OpenAI-compatible APIs, or embed it in your own .NET application. Use managed C# CPU kernels or native CUDA, Metal and Vulkan backends, with support that varies by model.
+**TensorSharp is a .NET 10 inference engine for local GGUF models and supported Safetensors checkpoints.** Run it on Windows, macOS or Linux through the CLI, browser chat, or Ollama/OpenAI-compatible APIs, or embed it in your own .NET application. Use managed C# CPU kernels or native CUDA, Metal and Vulkan backends, with support that varies by model.
 
 Current source covers text and reasoning, multimodal input, embeddings, image generation/editing, video with audio, personal knowledge collections, and Agent Skills with code tools. TensorSharp also powers [TensorAgent](TensorAgent/README.md), the local app for iPhone, iPad, Mac and Windows. Start below, or check the [project status](docs/PROJECT_STATUS.md) for capabilities and validation limits.
 
@@ -19,7 +19,7 @@ Current source covers text and reasoning, multimodal input, embeddings, image ge
 
 - **Local models, several interfaces.** One engine for CLI use, browser chat and Ollama/OpenAI-compatible APIs, across managed CPU and native accelerator backends.
 - **Text and multimodal models.** Dense and MoE GGUF models, reasoning, image/audio input and document questions. See [Supported models](docs/supported_models.md) for each family's capabilities.
-- **Qwen4 support.** [Qwen4-35B-A3B](docs/models/qwen4.md) GGUFs use the existing `qwen4exp` shared decoder runtime. The model card covers downloads, CLI/server setup, and validation limits.
+- **Qwen4 support.** Qwen4-35B-A3B runs from GGUF or directly from a local Hugging Face Safetensors snapshot with BF16 or ModelOpt NVFP4 text weights. See the [model card for downloads, CLI/server setup and validation](docs/models/qwen4.md).
 - **Embeddings and media generation.** [EmbeddingGemma 2](docs/embeddings.md) provides text/code embeddings and optional image, audio and video inputs. Generate and edit images with [Qwen-Image-2.1 and Turbo](docs/models/qwenimage21.md), generate images up to ~16 MP with [MiniMax-H3-Image](docs/models/minimax-h3-image.md), or generate video with stereo audio using [LTX 2.5 Distilled](docs/models/ltx-2.5.md) (48 kHz) and [MiniMax-H3](docs/models/minimax-h3.md) (32 kHz).
 - **Editable video projects.** [Video Studio](docs/video-studio.md) in WebUX Chat and TensorAgent shares a persistent multitrack editor, native generation jobs, reviewed agent proposals, undo/redo and local FFmpeg export. Long videos are made as chains of takes, each starting on the previous segment's last frame; reference photos keep a character in new shots. See the [validation matrix](docs/video-studio-validation.md) for tested models and platform limits.
 - **Efficient serving.** Continuous batching and a paged, Radix prefix-shared KV cache are on by default. Speculative decoding and multi-GPU placement are available for supported models. See [Features](FEATURES.md).

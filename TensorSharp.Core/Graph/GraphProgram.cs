@@ -162,12 +162,13 @@ namespace TensorSharp.Graph
         /// <summary>A hyper-connection read: each of the hc residual streams RMS-normed and the row scaled by the gammas
         /// (xn), the low-rank gate sigmoid(up · silu(down · xn / hc)), the streams' gated mean and the injection
         /// weights inject · xn. Inputs: the streams [hc * n, rows], the gammas [hc * n], then the down [hc * n, lr],
-        /// inject [hc * n, hc] and up [lr, hc * n] weights (no per-tensor scale). Ip: n, hc, lr. Fp: eps. Results: the
-        /// mix [n, rows] and the injection weights [hc, rows].</summary>
+        /// inject [hc * n, hc] and up [lr, hc * n] weights (no per-tensor scale). Ip: n, hc, lr, optionally 1 for
+        /// single-token decode lanes. Fp: eps. Results: the mix [n, rows] and injection weights [hc, rows].</summary>
         HcRead = 6,
         /// <summary>A prompt chunk's hyper-connection scatter: the residual streams plus the block output in every stream,
         /// weighted by 2 * sigmoid(inject / hc). Inputs: the residual streams [hc * n, rows], the block output [n, rows]
-        /// and the read's injection weights [hc, rows]. Ip: n, hc. Result: the residual streams [hc * n, rows].</summary>
+        /// and the read's injection weights [hc, rows]. Optional next-read inputs: gamma [hc * n] and projection
+        /// [hc * n, hc], with Fp eps. Ip: n, hc. Result: the residual streams [hc * n, rows].</summary>
         HcScatter = 7,
         /// <summary>A prompt chunk's hyper-connection mix: the streams' mean of the normed rows gated by sigmoid of their
         /// gates. Inputs: the normed streams and the gates before their sigmoid, both [hc * n, rows]. Ip: n, hc. Result:
@@ -197,7 +198,13 @@ namespace TensorSharp.Graph
         /// [idxDim, idxHeads, rows] (rotated), the indexer cache [2 idxDim, capacity], the attention's queries [d, heads, rows],
         /// the K and V caches [d, capacity, kvHeads] and the rows' KV indices [rows] (the rows the step wrote). Ip: R, picks,
         /// the window (the keys the mask spans), idxDim, idxHeads, heads, kvHeads, d, the attention's key bound (its kvMax).
-        /// Fp: the attention's scale, the indexer's weight of every head. Result: the attention [d, heads, rows].</summary>
+        /// In optional Ip[9], bit value 1 requests sparse prefill and bit value 4 requests indexed, one-row sparse decode.
+        /// Bit value 2 opts into scoring the mapped pooled keys directly during indexed decode.
+        /// Both use the canonical layout. Rows are absolute cache positions,
+        /// block b maps in order to cells [b * ratio, (b + 1) * ratio), and the tail consists of the current
+        /// incomplete block up to the query position. The mask is plain causal, K/V are cache prefixes, and
+        /// the enclosed attention reads the region's query through permutation [0, 2, 1, 3].
+        /// Fp: attention scale and indexer head weight. Result: attention [d, heads, rows].</summary>
         QsaAttention = 13,
         /// <summary>A sparse attention layer's indexer keys for one sequence's rows (Qwen 3.8's QSA): each row's raw key into
         /// its [raw | pooled] row of the indexer cache (the pooled half 0 times the raw key), and every block the rows complete
@@ -457,6 +464,47 @@ namespace TensorSharp.Graph
         /// order. Result: [dv, vHeads, n]. An executor may run every sequence's in one dispatch, updating the states in place;
         /// each sequence's values are its op's.</summary>
         DeltaNetDecodeScans = 51,
+        /// <summary>DeltaNetDecodeConvs followed by SiLU over the packed QKV rows. The inner convolution region
+        /// remains available to executors that run the activation separately.</summary>
+        DeltaNetDecodeActivatedConvs = 52,
+        /// <summary>DeltaNetDecodeScans from packed, convolved QKV rows and untransformed gates. Inputs: QKV [dk * kHeads
+        /// * 2 + dv * vHeads, n], raw alpha and beta [vHeads, n], dt bias and decay coefficient [vHeads], then each
+        /// sequence's state [dk, dv, vHeads]. Ip: dk, kHeads, dv, vHeads. Fp: Q/K normalization epsilon. The fallback
+        /// prepares the Q/K norms and gates and runs DeltaNetDecodeScans.</summary>
+        DeltaNetDecodePackedScans = 53,
+        /// <summary>A batch of single-query dense attentions over independent F16 cache windows. Inputs: queries
+        /// [d, heads, sequences], then each sequence's K and V windows [d, keys, kvHeads] and F16 additive mask [keys].
+        /// Fp: dot-product scale. Result: F32 [d * heads, sequences]. The fallback is each sequence's masked
+        /// FlashAttnExt and the row join.</summary>
+        BatchedDenseDecodeAttention = 54,
+        /// <summary>One raw QSA indexer key and its last complete pooled block per sequence. Inputs: raw keys
+        /// [128, sequences], F32 norm weight, then each sequence's F16 [256, capacity] cache, scalar I64 write row
+        /// and I32 rotary position of its last complete block. Ip: NeoX rotary width. Fp: RMS epsilon, frequency base,
+        /// frequency scale and attention factor. A consumer schedules the region's sole result as an effect.</summary>
+        BatchedQsaKeys = 55,
+        /// <summary>Store one prepared K/V row into each sequence's own F16 caches. Inputs: F32 K and V rows
+        /// [d, kvHeads, sequences], followed by each sequence's F16 K and V caches and scalar I64 write row.
+        /// The caller schedules the region's sole result as an effect.</summary>
+        BatchedDecodeKvStores = 56,
+        /// <summary>Qwen4 PLE single-token short convolution, causal history update and residual addition.
+        /// Inputs: normalized and gated rows, stream, tap weights, then per-sequence F32 histories.
+        /// Ip: dilation. Result: updated stream rows.</summary>
+        BatchedPleConv = 57,
+        /// <summary>Starts an independent shared expert on a CUDA stream. Inputs: x [hidden, rows] and the
+        /// gate, up and down weights. Result: the expert's ungated F32 output [hidden, rows].</summary>
+        SharedExpertFork = 58,
+        /// <summary>Waits for a SharedExpertFork before reading its results. Inputs: shared expert output,
+        /// routed expert output, and the original x. Result aliases the shared expert output.</summary>
+        SharedExpertJoin = 59,
+        /// <summary>Qwen4 PLE CUDA lookup from a retained read-only FP8 table. The I32 input holds 16 row IDs per sequence.
+        /// Ip names the registered table. Result: F32 [2048, sequences]. Emitted only after table registration succeeds.</summary>
+        PleUvaLookup = 60,
+        /// <summary>Join contiguous F32 row groups of the same width in sequence order.</summary>
+        PrefillRowJoin = 61,
+        /// <summary>Short prompt GDN scans with separate F32 state per sequence. Inputs repeat Q, K, V, scalar gate,
+        /// beta and live state for each sequence. Outputs are each sequence's score rows and the live states advance in place.
+        /// A trailing 1 after the sequence lengths asks for one flat result in sequence order.</summary>
+        DeltaNetPrefillScans = 62,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

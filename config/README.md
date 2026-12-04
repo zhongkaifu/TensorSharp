@@ -126,7 +126,7 @@ lets one shared config name each application's own deployed native assets.
 
 ### Where the models go (and why no config here has a drive letter)
 
-Every config in this folder resolves its model root the same way:
+Downloadable model presets generally resolve their model root this way:
 
 ```json
 "modelRoot": "${TENSORSHARP_MODELS:-../models}"
@@ -185,6 +185,31 @@ downloads succeed. The preview/preflight remains free of environment mutations.
 Names cannot be empty, contain `=` or control characters; values cannot contain
 NUL. A map does not download files and never becomes an `--environment` argument.
 Normal command-line option precedence is unchanged.
+
+### Qwen4 ModelOpt NVFP4 on Blackwell
+
+Use [qwen4-35b-a3b-blackwell-nvfp4.json](local/qwen4-35b-a3b-blackwell-nvfp4.json)
+with a local RadixArk Qwen4-35B-A3B-NVFP4 snapshot and one NVIDIA Blackwell GPU
+on Linux. The preset uses `ggml_cuda`, F16 KV and the short-concurrency CUDA
+settings. It reads an existing snapshot. From the repository root:
+
+```bash
+TENSORSHARP_QWEN4_SNAPSHOT=/path/to/qwen4-nvfp4 \
+  TensorSharp.Server.Host --config config/local/qwen4-35b-a3b-blackwell-nvfp4.json
+````
+
+If the variable is unset, the host looks for `models/qwen4-nvfp4` relative
+to its working directory. Use `--model` to select a different local snapshot.
+The environment and command-line precedence above still applies. Q8_0 recurrent
+projections can change generated tokens. Set `TS_Q4E_CUDA_Q8_RECURRENT=0` to
+keep those projections at BF16. For the derived-weight cache and optional GGUF
+projector, see the [Qwen4 model card](../docs/models/qwen4.md#hugging-face-safetensors).
+
+For a single stream with prompts up to 256K tokens, load the
+[long-context settings](local/qwen4-35b-a3b-blackwell-long-context.json) after
+the checkpoint preset by passing a second `--config`. This uses a 262,400-token
+context, 1,024-token prefill chunks, and the CUDA sparse prefill and indexed decode
+paths. The KV cache starts at 2,048 tokens and grows with the request.
 
 The map can also turn on [OpenTelemetry export](../USAGE.md#telemetry-opentelemetry) for
 either host. An `OTEL_EXPORTER_OTLP_ENDPOINT` already in the process environment still wins;

@@ -463,6 +463,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     /// <summary>Offers the device's greedy picks (all-greedy steps and greedy-rows steps), made here as the host's argmax over
     /// the suppressed tokens' -inf, so a step's tokens are those its requests draw from the logits.</summary>
     internal bool GreedyIds;
+    internal bool GreedyPrefill;
 
     /// <summary>Each greedy forward: "all" for an all-greedy step, else the requests that took an id (in step order), then
     /// "|" and the suppressed tokens.</summary>
@@ -475,6 +476,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     internal int ChunkBesideDecodeForwards;
 
     public bool SupportsUnifiedGreedyIds => GreedyIds;
+    public bool SupportsUnifiedGreedyPrefill => GreedyIds && GreedyPrefill;
     public bool SupportsUnifiedGreedySuppression => GreedyIds;
     public bool SupportsUnifiedGreedyRows => GreedyIds;
 

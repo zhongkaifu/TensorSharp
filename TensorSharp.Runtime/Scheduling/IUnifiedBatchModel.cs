@@ -60,6 +60,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Whether <see cref="TryForwardUnifiedGreedy"/> picks the tokens on the device (else it is not offered).</summary>
         bool SupportsUnifiedGreedyIds => false;
 
+        /// <summary>Whether the model's greedy head also serves final prompt chunks.</summary>
+        bool SupportsUnifiedGreedyPrefill => false;
+
         /// <summary><see cref="TryForwardUnified"/> for requests that all draw greedily: <paramref name="nextTokens"/>[s] is
         /// request s's last row's largest logit's id (a tie to the lower id), picked where the logits are, so the vocabulary's
         /// logits are not read back. Declines as <see cref="TryForwardUnified"/> does.</summary>

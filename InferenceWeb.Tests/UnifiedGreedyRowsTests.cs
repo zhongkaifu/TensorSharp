@@ -78,11 +78,15 @@ public sealed class UnifiedGreedyRowsTests : IDisposable
         _ => Array.Empty<string>(),
     };
 
-    private static SchedulerConfig Configuration(bool greedyRows, bool splitMixedSteps = true) => new()
+    private static SchedulerConfig Configuration(bool greedyRows, bool splitMixedSteps = true, bool greedyPrefill = false,
+        int chunkSize = 64, bool prefixCache = false) => new()
     {
         BlockSize = 16, NumBlocks = 256, MaxNumBatchedTokens = 256, MaxNumRunningSequences = Requests,
-        MaxPrefillChunkSize = 64, SoloPrefillChunkSize = 64, EnablePrefixCaching = false, StopRepetition = false,
-        ExecutionOptions = ExecutionOptions.Default with { UnifiedGreedyRows = greedyRows, UnifiedSplitsMixedSteps = splitMixedSteps },
+        MaxPrefillChunkSize = chunkSize, SoloPrefillChunkSize = chunkSize, EnablePrefixCaching = prefixCache, StopRepetition = false,
+        ExecutionOptions = ExecutionOptions.Default with
+        {
+            UnifiedGreedyRows = greedyRows, UnifiedSplitsMixedSteps = splitMixedSteps, UnifiedGreedyPrefill = greedyPrefill,
+        },
     };
 
     private static int[] Prompt(int i, int vocab)
@@ -200,6 +204,38 @@ public sealed class UnifiedGreedyRowsTests : IDisposable
         // The newcomer's prompt forwarded beside decode rows, in a forward that read every row's logits, never as greedy rows.
         Assert.True(rows.Model.ChunkBesideDecodeForwards > 0, "the prompt never forwarded beside the decode rows");
         Assert.Equal(0, rows.Model.GreedyForwardsWithChunks);
+    }
+
+    [Theory]
+    [InlineData(false, false, 1)]
+    [InlineData(true, false, 0)]
+    [InlineData(false, true, 0)]
+    public async Task OnlyAnUnconstrainedFinalPromptChunkCanTakeTheDeviceGreedyId(
+        bool firstTokenConstraint, bool prefixCache, int greedyPromptChunks)
+    {
+        async Task<(int[] Output, int GreedyChunks)> Run(bool enabled)
+        {
+            var model = new UnifiedOnlyOracle { GreedyIds = true, GreedyPrefill = true };
+            SchedulerConfig cfg = Configuration(greedyRows: true, greedyPrefill: enabled, chunkSize: 16, prefixCache: prefixCache);
+            using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
+            var sampling = Sampling("all-greedy", 0);
+            if (firstTokenConstraint) sampling.FirstTokenAllowList = new[] { 3 };
+            var seq = new SequenceState("prompt", Enumerable.Range(7, 21).ToArray(), 4, cfg.BlockSize, sampling);
+            var handle = engine.SubmitRequest(seq);
+            await handle.Completion.WaitAsync(TimeSpan.FromSeconds(30));
+            await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(seq.Error);
+            Assert.Equal(4, seq.OutputTokens.Count);
+            Assert.Equal(seq.OutputTokens[0], seq.EarlyFirstToken);
+            if (firstTokenConstraint) Assert.Equal(3, seq.OutputTokens[0]);
+            return (seq.OutputTokens.ToArray(), model.GreedyForwardsWithChunks);
+        }
+
+        var reference = await Run(enabled: false);
+        var candidate = await Run(enabled: true);
+        Assert.Equal(0, reference.GreedyChunks);
+        Assert.Equal(greedyPromptChunks, candidate.GreedyChunks);
+        Assert.Equal(reference.Output, candidate.Output);
     }
 
     // ------------------------------------------------------------------ a shared-runtime model's head

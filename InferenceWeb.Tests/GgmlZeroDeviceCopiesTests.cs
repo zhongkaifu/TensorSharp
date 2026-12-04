@@ -68,6 +68,7 @@ public sealed class GgmlZeroDeviceCopiesTests
                 GgmlBasicOps.SyncHostBufferRanges(keys[2], new[] { 0L }, new[] { sizes[2] });
                 AssertBytes(keys[1], sizes[1], _ => 0, "key 1 zero-filled again");
                 AssertBytes(keys[2], sizes[2], _ => 0x5A, "key 2 beside a zero fill");
+                if (backend == GgmlBackendType.Cuda) VerifyCachedCudaReset(keys, sizes);
             }
 
             // Released one at a time, the other slices stay readable until their own release.
@@ -86,6 +87,36 @@ public sealed class GgmlZeroDeviceCopiesTests
                 Assert.Equal(0, GgmlBasicOps.CachedBufferBytes(key));
                 Marshal.FreeHGlobal(key);
             }
+        }
+    }
+
+    private static void VerifyCachedCudaReset(IntPtr[] keys, long[] sizes)
+    {
+        Fill(keys[0], sizes[0], 0xC7);
+        GgmlBasicOps.UploadHostBufferRanges(keys[0], [0L], [sizes[0]]);
+        Assert.False(GgmlBasicOps.TryZeroCachedCudaCopies([keys[0], keys[2]], [sizes[0], sizes[2] + 1]));
+        GgmlBasicOps.SyncHostBufferRanges(keys[0], [0L], [sizes[0]]);
+        AssertBytes(keys[0], sizes[0], _ => 0xC7, "bad range leaves the earlier slice unchanged");
+
+        IntPtr absent = Marshal.AllocHGlobal(4);
+        try
+        {
+            Fill(keys[3], sizes[3], 0x6E);
+            GgmlBasicOps.UploadHostBufferRanges(keys[3], [0L], [sizes[3]]);
+            Assert.True(GgmlBasicOps.TryZeroCachedCudaCopies([keys[0], absent, keys[3]], [sizes[0], 4L, sizes[3]]));
+            Assert.Equal(0, GgmlBasicOps.CachedBufferBytes(absent));
+            AssertBytes(keys[0], sizes[0], _ => 0xC7, "clearing a device copy does not rewrite the host");
+            GgmlBasicOps.SyncHostBufferRanges(keys[0], [0L], [sizes[0]]);
+            GgmlBasicOps.SyncHostBufferRanges(keys[2], [0L], [sizes[2]]);
+            GgmlBasicOps.SyncHostBufferRanges(keys[3], [0L], [sizes[3]]);
+            AssertBytes(keys[0], sizes[0], _ => 0, "first cleared slice");
+            AssertBytes(keys[2], sizes[2], _ => 0x5A, "unrelated slice survives the reset");
+            AssertBytes(keys[3], sizes[3], _ => 0, "last cleared slice");
+        }
+        finally
+        {
+            GgmlBasicOps.InvalidateHostBuffer(absent);
+            Marshal.FreeHGlobal(absent);
         }
     }
 

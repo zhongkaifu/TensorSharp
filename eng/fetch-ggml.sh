@@ -5,14 +5,12 @@
 # (TensorSharp.GGML.Native/CMakeLists.txt) and the CUDA PTX kernels
 # (TensorSharp.Backends.Cuda/native/kernels/tensorsharp_kernels.cu) consume the
 # sources at ExternalProjects/ggml. The directory is not committed; it is fetched
-# here at build time from upstream ggml's latest release (its newest vX.Y.Z tag),
-# not from its moving master branch.
+# here at build time from the upstream release TensorSharp's native code targets.
 #
 # Environment overrides:
 #   TENSORSHARP_GGML_GIT_URL   git URL                (default: ggml-org/ggml)
-#   TENSORSHARP_GGML_GIT_REF   branch/tag/commit, or latest-release (default): the
-#                              highest stable vX.Y.Z tag at the URL, looked up with
-#                              git ls-remote (master follows the default branch)
+#   TENSORSHARP_GGML_GIT_REF   branch/tag/commit (default: v1.1.1), or latest-release
+#                              to select the highest stable vX.Y.Z tag at the URL
 #   TENSORSHARP_GGML_NO_UPDATE if set to 1/ON/true and a checkout or complete
 #                              source copy exists, use what is on disk.
 #
@@ -27,7 +25,8 @@ GGML_DIR="${REPO_ROOT}/ExternalProjects/ggml"
 LOCK_FILE="${EXTERNAL_PROJECTS_DIR}/.ggml-fetch.lock"
 
 GIT_URL="${TENSORSHARP_GGML_GIT_URL:-https://github.com/ggml-org/ggml.git}"
-GIT_REF="${TENSORSHARP_GGML_GIT_REF:-latest-release}"
+# v1.2.0 changes the NVFP4 matmul API to require explicit scale operands.
+GIT_REF="${TENSORSHARP_GGML_GIT_REF:-v1.1.1}"
 NO_UPDATE_RAW="${TENSORSHARP_GGML_NO_UPDATE:-}"
 
 mkdir -p "${EXTERNAL_PROJECTS_DIR}"

@@ -2,8 +2,8 @@
 
 [← back to model index](README.md) | [中文](qwen4_zh-cn.md)
 
-TensorSharp supports the Qwen4-35B-A3B GGUF architecture through the existing
-`Qwen4ExpRuntimeModel` shared decoder runtime. The production Qwen4 model and
+TensorSharp runs Qwen4-35B-A3B through the `Qwen4ExpRuntimeModel` shared decoder
+with GGUF or a local Hugging Face safetensors snapshot. The production Qwen4 model and
 the earlier [Qwen3.8-Flash-Next preview](qwen38-flash-next.md) both use
 `general.architecture = qwen4exp`; their weights, dimensions and companion files
 are different. Current source handles Qwen4's merged projection tensors,
@@ -45,6 +45,117 @@ and its projector is `mmproj-Qwen4-35B-A3B-Q8_0.gguf`. The inspected main-model
 header contains 40 blocks without an embedded NextN block; its separately
 published MTP sidecars use a different loading path. Do not transfer the
 embedded-MTP recipe or validation between packages solely by model name.
+
+## Hugging Face safetensors
+
+For the same checkpoint used by vLLM and SGLang, download the
+[RadixArk ModelOpt NVFP4 snapshot](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4).
+TensorSharp reads the local `config.json`, the tokenizer under `tokenizer-compat/`
+or at the snapshot root, and the indexed safetensors shards. Pass the snapshot
+directory, the index, or an indexed shard to `--model`.
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/qwen4-nvfp4
+MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
+  dotnet run --project TensorSharp.Server.Host -c Release -- \
+  --model models/qwen4-nvfp4 --backend ggml_cuda
+```
+
+For concurrent text serving on a Linux Blackwell GPU, use the
+[Blackwell NVFP4 preset](../../config/local/qwen4-35b-a3b-blackwell-nvfp4.json) with
+`TENSORSHARP_QWEN4_SNAPSHOT` set to the local RadixArk snapshot directory. The
+same file works with the [headless TensorAgent launcher](../../TensorAgent/README.md#on-the-desktop-macos-and-windows).
+
+The first load writes roughly 21 GB of derived weights for this snapshot.
+The official BF16 snapshot needs roughly 46 GB of derived weights.
+Later loads reuse the cache. Set `TENSORSHARP_HF_CACHE` to a writable location
+with that much free space. The default is the platform's local application
+data directory under `TensorSharp/huggingface`. The loader maps the remaining
+weights from the original safetensors, including the FP8 PLE table on the host.
+
+On `ggml_cuda`, routed NVFP4 experts keep their per-expert weight scales
+when host expert execution, streaming or accelerator tiers move the weights.
+For decode tuning, `TS_Q4E_HC_Q8=1` converts the BF16 down and up matrices of
+the hyper-connections to Q8_0 once at load. This reduces their device memory
+traffic and can change generated tokens.
+
+On Blackwell with `ggml_cuda`, `TS_Q4E_CUDA_NVFP4_DECODE=1` enables W4A4 for
+single-device Hugging Face NVFP4 decode batches of 9–16 requests with one
+token per request. Default decode and recurrent verification use W4A8.
+`--nvfp4-prompt-activations q8` requests W4A8 for those batches too.
+The process-wide `GGML_CUDA_MMQ_PREC` takes precedence. With the opt-in,
+generated tokens can depend on the number of requests sharing a decode step.
+
+`TS_GGML_CUDA_GDN_PACKED_DECODE=1` fuses the causal convolution with SiLU
+and prepares Q/K norms and gates inside the batched CUDA DeltaNet scan.
+The recurrent state remains FP32.
+
+For the single-device CUDA Safetensors path, these decode options follow
+the kernel and stream organization used by SGLang for Qwen4.
+
+- `TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION=1` reads 2–16 independent F16 KV windows in
+  one launch per layer, while all requests are within the dense QSA budget.
+- `TS_GGML_CUDA_HC_READ=1` uses BF16 Tensor Cores for Blackwell
+  hyper-connection reads at 9–16 one-token rows. The low-rank projections
+  round their activations to BF16.
+- `TS_Q4E_CUDA_MOE_OVERLAP=1` schedules the BF16 shared expert alongside the
+  routed experts inside the captured CUDA graph on Blackwell at 9–16
+  one-token rows with resident experts.
+- `TS_GGML_CUDA_SHARED_EXPERT_GATE=1` fuses the scalar shared expert gate and
+  the addition to the routed output.
+- `TS_GGML_CUDA_BATCHED_QSA_KEYS=1` batches raw F16 indexer-cache writes and
+  pooling of the last complete block for 2–16 single-token text requests
+  inside the dense QSA budget. It requires the d128, ratio-4 indexer.
+- `TS_GGML_CUDA_BATCHED_DECODE_KV_STORES=1` batches indexed d256 F16 K/V writes
+  at 2–16 requests independently of the attention kernel.
+- `TS_GGML_CUDA_BATCHED_PLE_CONV=1` batches the causal PLE convolution, history
+  update, and residual for single-token CUDA decode. `TS_Q4E_CUDA_PLE_REFILL=1`
+  refills the existing Safetensors PLE input buffer on replay.
+- `TS_GGML_CUDA_HC_PIPELINE=1` combines hyper-connection scatter with the next
+  read's normalization when `TS_GGML_CUDA_HC_READ=1` applies.
+  `TS_GGML_CUDA_HC_ASYNC_TILES=1` prefetches its BF16 projection tiles.
+- `TS_GGML_CUDA_GDN_GATED_NORM=1` fuses d128 recurrent output normalization
+  and gating across the decode batch.
+- `TS_GGML_CUDA_GREEDY_REDUCE=1` reduces large-vocabulary greedy logits on
+  CUDA and copies the selected IDs back to the host. Equal logits choose the
+  lowest token ID.
+- `TS_Q4E_CUDA_Q8_RECURRENT=1` converts eligible BF16 recurrent projections
+  of a single-device CUDA Safetensors model to Q8_0 before loading them into
+  device memory. This option changes projection precision and can change
+  generated tokens. The recurrent state stays FP32.
+- `TS_Q4E_CUDA_PLE_UVA=1` page-locks the supported FP8 PLE Safetensors mappings
+  during model load on Linux, then uploads row IDs and looks up the rows on
+  the GPU for 2–16 single-token requests. The option uses pinned system RAM
+  for the table. If registration is unavailable, the runtime uses host lookup.
+- `TS_Q4E_CUDA_PLE_UVA_PREFILL=1` extends the mapped lookup to batches of prompts
+  with at most 1,024 total rows when the table is registered.
+- `TS_GGML_CUDA_FAST_SLOT_RESET=1` clears the cached CUDA copies of a recycled
+  slot's GDN and PLE states in place on a single GPU.
+- `TS_GGML_CUDA_LAZY_REC_STATE=1` resets reused anonymous CUDA host pages on
+  Linux when allocating a new recurrent state. The pages read as zero on demand.
+- `TS_UNIFIED_GREEDY_PREFILL=1` returns the selected first token from the
+  final multi-token prompt chunk for eligible single-GPU greedy requests.
+  The option applies with prefix caching and speculative decoding disabled.
+- `TS_GGML_CUDA_PREFILL_JOIN=1` joins independent ragged prompt rows once on the
+  CUDA executor. `TS_GGML_CUDA_GDN_PREFILL=1` groups FP32 scans of 2–16 GDN
+  slots with up to 63 prompt tokens per slot. `TS_GGML_CUDA_GDN_PREFILL_NORM=1`
+  can then normalize the entire score matrix in a single pass.
+- `TS_GGML_CUDA_SPARSE_PREFILL=1` lets the executor attend to selected cells
+  directly during eligible single-GPU F16 KV prefill. It reuses the graph's
+  QSA picks and causal tail. `TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` creates
+  live causal masks on the device and skips masks that the lowered graph no longer reads.
+- `TS_GGML_CUDA_SPARSE_DECODE=1` passes the selected KV indices to GGML CUDA
+  during eligible single-stream F16 decode. `TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE=1`
+  reads the mapped F16 pooled keys directly and keeps FP32 index scores.
+
+For single-stream prompts up to 256K on Blackwell, pass the
+[long-context settings](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)
+as a second `--config` after the NVFP4 snapshot preset.
+
+This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
+checkpoints. Image and sampled-video input use the matching external GGUF
+projector. The official FP8 checkpoint uses a different text-weight format
+and the loader reports it as unsupported.
 
 ## CLI, server and TensorAgent
 

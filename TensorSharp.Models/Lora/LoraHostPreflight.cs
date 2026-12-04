@@ -293,10 +293,12 @@ namespace TensorSharp.Models
 
         private static ModelArchitectureDescriptor? Probe(string? modelPath)
         {
-            if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
+            if (string.IsNullOrWhiteSpace(modelPath) || !(File.Exists(modelPath) || Directory.Exists(modelPath)))
                 return null;
             try
             {
+                if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(modelPath) is { } snapshot)
+                    return snapshot.Architecture;
                 // A safetensors release (MiniMax-H3-Image's bf16 denoiser) is claimed by its family from the header.
                 if (modelPath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
                     return ModelArchitectureRegistry.ResolveSafetensors(modelPath);

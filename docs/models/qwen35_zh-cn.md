@@ -107,6 +107,11 @@ Qwen 3.5 / 3.6 系是阿里第一个「混合」Qwen 系列，也是 TensorSharp
 
 三种 GGUF 架构标识（`qwen35`、`qwen35moe`、`qwen3next`）共用同一个 `Qwen35RuntimeModel`（§ 7）；MoE 变体在其 FFN 中加入路由专家。
 
+对于单卡 `ggml_cuda` 上的 `qwen35` 和 `qwen35moe`，
+`TS_QWEN35_CUDA_Q8_RECURRENT=1` 会在加载时将符合条件的 BF16 GatedDeltaNet 投影转换为
+Q8_0。输入投影按组转换，加载器可按统一类型打包其行。此选项默认关闭，启用后可能改变生成的 token。
+PRISM 检查点使用原有投影格式。
+
 ## 2. 模型架构
 
 ```

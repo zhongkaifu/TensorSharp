@@ -2411,15 +2411,17 @@ namespace TensorSharp.Runtime.Scheduling
                         ids, tokens, starts, stepRows, started, results);
                     return;
                 }
-                // Every request decodes, draws greedily and nothing reads its logits: the model picks the next tokens where the
-                // logits are and the next step takes them from the stash (as the batched fused decode's device-sampled path
-                // does). A prompt's last chunk reads its logits: its draw is the first token, which a first-token constraint
-                // may narrow.
+                // The model picks the next token where the logits are, and the next step takes it from the
+                // stash. An unconstrained final prompt chunk can use the same head on models that support it.
                 // Requests whose samplers suppress tokens (a reply-token policy: LFM3-Omni's media placeholders) take the
                 // device's pick too where the model suppresses them there, when every request suppresses the same tokens.
                 IReadOnlyList<int>? suppressed = null;
+                bool greedyPrefill = StepOptions.UnifiedGreedyPrefill && model.SupportsUnifiedGreedyPrefill &&
+                    RadixCache == null && !Speculation.Enabled && !_cbDebug;
                 if (features == null && model.SupportsUnifiedGreedyIds && !FirstTokenLogitsDump.IsArmed
-                    && batch.TrueForAll(item => item.Sampled >= 0 && GreedyOnDevice(item.Work.Sequence.GetOrCreateSampler(), model, ref suppressed)))
+                    && batch.TrueForAll(item =>
+                        (item.Sampled >= 0 || (greedyPrefill && CanPickFirstTokenOnDevice(item.Work.Sequence, item.Start, item.Tokens.Length)))
+                        && GreedyOnDevice(item.Work.Sequence.GetOrCreateSampler(), model, ref suppressed)))
                 {
                     var next = new int[batch.Count];
                     if (suppressed is { Count: > 0 } ? model.TryForwardUnifiedGreedy(ids, tokens, starts, next, suppressed)
@@ -2427,7 +2429,8 @@ namespace TensorSharp.Runtime.Scheduling
                     {
                         RecordStepPhase(s_phaseIssue, started, stepRows);
                         long ticks = (Stopwatch.GetTimestamp() - started) / batch.Count;
-                        if (batch.Count >= 2) ReportBatchedFusedDecodeSuccess(batch.Count);
+                        if (batch.Count >= 2 && batch.TrueForAll(item => item.Sampled >= 0))
+                            ReportBatchedFusedDecodeSuccess(batch.Count);
                         for (int i = 0; i < batch.Count; i++)
                         {
                             var seq = batch[i].Work.Sequence;
@@ -2479,6 +2482,13 @@ namespace TensorSharp.Runtime.Scheduling
                     FailUnified(item.Work.Sequence, ex, results);
             }
         }
+
+        private static bool CanPickFirstTokenOnDevice(SequenceState sequence, int start, int rows)
+            // A single-row chunk shares the decode shape and has no explicit prompt marker in this forward.
+            => rows > 1 && start + rows == sequence.PromptTokens.Count && sequence.MaxNewTokens > 0
+                && sequence.OutputTokens.Count == 0 && sequence.MediaSpans.Count == 0
+                && sequence.SamplingConfig.FirstTokenAllowList is not { Count: > 0 }
+                && sequence.GetOrCreateSampler().IsPlainGreedyArgmax;
 
         /// <summary>Whether a request drawing with <paramref name="sampler"/> may take the device's greedy pick in a step whose
         /// requests so far suppress <paramref name="suppressed"/> (null: none seen yet; set to the first request's): a plain

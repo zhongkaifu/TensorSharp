@@ -41,6 +41,10 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+      - name: Test upstream ggml fetch defaults and overrides
+        run: |
+          bash eng/tests/fetch-ggml.sh
+          bash eng/tests/fetch-ggml.sh --powershell
       - name: Test package verification guards
         shell: pwsh
         run: ./eng/tests/verify-packages-tests.ps1

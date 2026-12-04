@@ -1735,6 +1735,10 @@ namespace TensorSharp.GGML
             => GgmlNative.DownloadDeviceCopyRanges(srcKey, dst, srcOffsets, dstOffsets, lengths);
         public static void UploadHostBufferRanges(IntPtr ptr, ReadOnlySpan<long> offsets, ReadOnlySpan<long> lengths)
             => GgmlNative.UploadHostBufferRanges(ptr, offsets, lengths);
+
+        /// <summary>Clears existing single-device CUDA mirrors in place, without allocating mirrors for absent keys.</summary>
+        public static bool TryZeroCachedCudaCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+            => GgmlNative.TryZeroCachedCudaCopies(keys, lengths);
         public static bool CopyDeviceCopyRanges(IntPtr srcKey, long srcBytes, IntPtr dstKey, long dstBytes,
             ReadOnlySpan<long> srcOffsets, ReadOnlySpan<long> dstOffsets, ReadOnlySpan<long> lengths, bool zeroDestination)
             => GgmlNative.CopyDeviceCopyRanges(srcKey, srcBytes, dstKey, dstBytes, srcOffsets, dstOffsets, lengths, zeroDestination);

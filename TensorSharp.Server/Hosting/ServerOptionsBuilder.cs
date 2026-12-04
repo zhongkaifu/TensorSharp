@@ -1999,7 +1999,8 @@ public static class ServerOptionsBuilder
         if (string.IsNullOrWhiteSpace(configuredPath))
             return null;
 
-        return Path.GetFullPath(configuredPath);
+        string fullPath = Path.GetFullPath(configuredPath);
+        return Directory.Exists(fullPath) ? Path.TrimEndingDirectorySeparator(fullPath) : fullPath;
     }
 
     private static string? ResolveConfiguredMmProjPath(string? configuredPath, string? modelPath)
@@ -2018,7 +2019,7 @@ public static class ServerOptionsBuilder
             return Path.GetFullPath(configuredPath);
         }
 
-        string? preferredDirectory = Path.GetDirectoryName(modelPath);
+        string? preferredDirectory = Directory.Exists(modelPath) ? modelPath : Path.GetDirectoryName(modelPath);
         if (string.IsNullOrWhiteSpace(preferredDirectory))
             return Path.GetFullPath(configuredPath);
 

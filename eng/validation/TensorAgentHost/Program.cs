@@ -8,11 +8,13 @@ using TensorAgent.Core.Catalog;
 using TensorAgent.Core.Hosting;
 using TensorAgent.Core.Settings;
 using TensorAgent.Core.Shell;
+using TensorSharp.Runtime;
 using TensorSharp.Server;
 
 if (args.Contains("--help"))
 {
-    Console.WriteLine("TensorAgentHost --root <evidence-dir> --skills <skills-dir> [--catalog-model <installed-id> | --weights <gguf>] [--mmproj <gguf>] [--backend ggml_metal] [--port 0] [--network] [--unconfined] [--context 32768] [--max-tokens 4096] [--web-root <dir>] [--stop-file <file>]");
+    Console.WriteLine("TensorAgentHost --root <evidence-dir> --skills <skills-dir> [--catalog-model <installed-id> | --weights <checkpoint> | --config <local-preset>] [--mmproj <gguf>] [--backend ggml_metal] [--port 0] [--network] [--unconfined] [--context 32768] [--max-tokens 4096] [--kv-cache-dtype f16] [--web-root <dir>] [--stop-file <file>]");
+    Console.WriteLine("  --config imports model, mmproj, backend, max-tokens, kv-cache-dtype and environment defaults without downloads. Launcher flags override option values.");
     Console.WriteLine("  iOS path on a desktop: --in-process --python-root <CPython prefix> [--phone] [--settings <a TensorAgent settings.json>]");
     Console.WriteLine("    --in-process  the phone's execution: embedded Python and JavaScript in this process, no program launches");
     Console.WriteLine("    --phone       the phone's device class (its engine memory budget and settings defaults), 12 GB tier");
@@ -23,15 +25,53 @@ if (args.Contains("--help"))
 }
 
 var values = new Dictionary<string, string>(StringComparer.Ordinal);
+var profile = new List<string>();
 for (int i = 0; i < args.Length; i++)
 {
-    if (args[i] is "--network" or "--unconfined" or "--in-process" or "--phone" or "--trace-log")
+    if (args[i] == "--config" && i + 1 < args.Length)
+    {
+        profile.Add(args[i]);
+        profile.Add(args[++i]);
+    }
+    else if (args[i] is "--network" or "--unconfined" or "--in-process" or "--phone" or "--trace-log")
         values[args[i]] = "true";
     else if (i + 1 < args.Length && args[i].StartsWith("--", StringComparison.Ordinal))
         values[args[i]] = args[++i];
     else
         throw new ArgumentException($"Expected an option and value, got '{args[i]}'.");
 }
+
+if (profile.Count > 0)
+{
+    if (values.ContainsKey("--catalog-model") || values.ContainsKey("--phone") || values.ContainsKey("--in-process"))
+        throw new ArgumentException("--config applies to a local desktop checkpoint.");
+    var imported = new (string Key, string Flag)[]
+    {
+        ("--model", "--weights"), ("--mmproj", "--mmproj"), ("--backend", "--backend"),
+        ("--max-tokens", "--max-tokens"), ("--kv-cache-dtype", "--kv-cache-dtype"),
+    };
+    foreach (var (key, flag) in imported)
+        if (values.TryGetValue(flag, out string? value))
+        {
+            profile.Add(key);
+            profile.Add(value);
+        }
+    string[] expanded = ConfigFileArgs.Expand(profile.ToArray(), preview =>
+    {
+        if (preview.PendingDownloads.Count > 0)
+            throw new ArgumentException("TensorAgentHost --config requires local files. Download the checkpoint first or pass --weights.");
+    });
+    foreach (var (key, flag) in imported)
+    {
+        int index = Array.LastIndexOf(expanded, key);
+        if (index >= 0 && index + 1 < expanded.Length) values.TryAdd(flag, expanded[index + 1]);
+    }
+    if (!values.ContainsKey("--weights"))
+        throw new ArgumentException("TensorAgentHost --config must select a local checkpoint.");
+    if (Environment.GetEnvironmentVariable(EngineMemoryPolicy.MaxContextVariable) is { Length: > 0 } context)
+        values.TryAdd("--context", context);
+}
+
 string Required(string option) => values.TryGetValue(option, out string? value)
     ? Path.GetFullPath(value) : throw new ArgumentException($"Missing {option}. Run --help for usage.");
 int Number(string option, int fallback) => values.TryGetValue(option, out string? value) ? int.Parse(value) : fallback;
@@ -76,11 +116,12 @@ else
     settings.NetworkHosts.Clear();
     settings.ContextLength = Number("--context", 32768);
     settings.MaxTokens = Number("--max-tokens", 4096);
+    settings.KvCacheDtype = values.GetValueOrDefault("--kv-cache-dtype", settings.KvCacheDtype);
     settings.ToolTimeoutSeconds = 600;
     settings.SpeculativeDecoding = false;
 }
 settingsStore.Save(settings);
-// This launcher loads an arbitrary local GGUF through the HTTP route, without a
+// This launcher loads a local checkpoint through the HTTP route, without a
 // catalog entry whose UseModel path would normally apply the context budget.
 if (catalogModel is null)
 {
@@ -88,16 +129,19 @@ if (catalogModel is null)
     Environment.SetEnvironmentVariable(EngineMemoryPolicy.KvCacheDtypeVariable, settings.KvCacheDtype);
     TensorSharp.Models.KvCacheDtypeConfig.ConfigureFromEnvironment();
 }
-// A local GGUF bypasses UseModel's catalog policy, so apply the same desktop
-// cache policy explicitly rather than inheriting a phone budget from the shell.
-foreach (string variable in new[]
+// A configured local desktop checkpoint uses ConfigFileArgs' cache defaults and
+// inherited overrides. The bare launcher clears budget settings left by a phone run.
+if (profile.Count == 0)
 {
-    EngineMemoryPolicy.KvInitialTokensVariable,
-    EngineMemoryPolicy.KvGenerationReserveMaxVariable,
-    EngineMemoryPolicy.KvHolderPoolMaxVariable,
-    EngineMemoryPolicy.RetainedFusedCacheMaxVariable,
-})
-    Environment.SetEnvironmentVariable(variable, null);
+    foreach (string variable in new[]
+    {
+        EngineMemoryPolicy.KvInitialTokensVariable,
+        EngineMemoryPolicy.KvGenerationReserveMaxVariable,
+        EngineMemoryPolicy.KvHolderPoolMaxVariable,
+        EngineMemoryPolicy.RetainedFusedCacheMaxVariable,
+    })
+        Environment.SetEnvironmentVariable(variable, null);
+}
 SpeculationPolicy.PrepareLoad(settings, null);
 
 string backend = values.GetValueOrDefault("--backend", OperatingSystem.IsMacOS() ? "ggml_metal" : "ggml_cpu");
@@ -118,9 +162,11 @@ using var host = new AgentAppHost(paths,
 if (values.TryGetValue("--weights", out string? weights))
 {
     weights = Path.GetFullPath(weights);
+    if (Directory.Exists(weights)) weights = Path.Combine(weights, "model.safetensors.index.json");
     if (!File.Exists(weights))
         throw new FileNotFoundException("Model does not exist.", weights);
-    string projector = values.TryGetValue("--mmproj", out string? mmproj) ? Path.GetFullPath(mmproj) : string.Empty;
+    string projector = values.TryGetValue("--mmproj", out string? mmproj) && !mmproj.Equals("none", StringComparison.OrdinalIgnoreCase)
+        ? Path.GetFullPath(mmproj) : string.Empty;
     if (projector.Length > 0 && !File.Exists(projector))
         throw new FileNotFoundException("Projector does not exist.", projector);
     host.Options.RepointHostedModel(weights, projector);

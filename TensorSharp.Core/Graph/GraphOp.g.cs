@@ -167,12 +167,14 @@ namespace TensorSharp.Graph
         /// layer's router and gate stack (a hint: an executor may read that layer's predicted experts ahead); Ip: the
         /// layer, the activation (0 SwiGLU, 1 GPT-OSS's clamped SwiGLU at Fp alpha and limit, 2 GeGLU, 3 relu(up)^2), a
         /// fused gate|up stack, per-route up scales (srcs[6]), the experts' biases (Ip[4] = 1: srcs[6..8] the gate, up
-        /// and down stacks' F32 [n_ff, E], [n_ff, E], [n, E]). Result [n, rows] = sum over k of w * down(silu(gate x) *
-        /// up x) for each row's experts. An executor with <see cref="GraphCapabilities.HostExperts"/> pauses the
-        /// program there (an accelerator tier registered for the gate stack runs the routes it holds); the others do
-        /// not take it. Schema: operands x, ids, route_weights, gate, up, down, [extra_0], [extra_1], [extra_2],
-        /// [next_router], [next_gate]; ip [layer], [activation], [fused_gate_up], [route_up_scales], [expert_biases];
-        /// fp [alpha], [limit] (bracketed slots may be left out).</summary>
+        /// and down stacks' F32 [n_ff, E], [n_ff, E], [n, E]), or the SwiGLU outer-scale mask (Ip[5]: bits 0..2 select
+        /// the F32 vectors for gate, up and down in srcs[6..8], one scale per expert). Result [n, rows] = sum over k of
+        /// w * down(silu(gate x) * up x) for each row's experts. An executor with <see
+        /// cref="GraphCapabilities.HostExperts"/> pauses the program there (an accelerator tier registered for the gate
+        /// stack runs the routes it holds); the others do not take it. Schema: operands x, ids, route_weights, gate,
+        /// up, down, [extra_0], [extra_1], [extra_2], [next_router], [next_gate]; ip [layer], [activation],
+        /// [fused_gate_up], [route_up_scales], [expert_biases], [expert_scales]; fp [alpha], [limit] (bracketed slots
+        /// may be left out).</summary>
         MoeHostExperts = 54,
         /// <summary>A lightning indexer's scores (ggml_lightning_indexer): srcs q [d, heads, rows], keys [d, 1, n], the
         /// heads' weights [heads, rows] and a mask [n, rows] (F16). Result [n, rows] = sum over heads of weight *
@@ -251,7 +253,7 @@ namespace TensorSharp.Graph
         /// <summary>The ABI hash of the schema's structure (codes, names, slots, bounds, defaults): the native bridge
         /// reports its own (TSGgml_GraphSchemaHash), and a mismatch is refused when the GGML backend
         /// initializes.</summary>
-        public const string Hash = "9278d4c438979dc1";
+        public const string Hash = "b76b50cec0ef614d";
 
         private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[76];
 
@@ -310,7 +312,7 @@ namespace TensorSharp.Graph
             s_signatures[51] = new GraphOpSignature(GraphOp.Swiglu, 1, 1, 0, 0, 0, 0);
             s_signatures[52] = new GraphOpSignature(GraphOp.Geglu, 1, 1, 0, 0, 0, 0);
             s_signatures[53] = new GraphOpSignature(GraphOp.RopeMulti, 2, 3, 6, 7, 6, 6);
-            s_signatures[54] = new GraphOpSignature(GraphOp.MoeHostExperts, 6, 11, 0, 5, 0, 2);
+            s_signatures[54] = new GraphOpSignature(GraphOp.MoeHostExperts, 6, 11, 0, 6, 0, 2);
             s_signatures[55] = new GraphOpSignature(GraphOp.LightningIndexer, 4, 4, 0, 0, 0, 0);
             s_signatures[56] = new GraphOpSignature(GraphOp.TopKMask, 2, 5, 0, 3, 0, 0);
             s_signatures[57] = new GraphOpSignature(GraphOp.AllReduce, 1, 1, 0, 0, 0, 0);
@@ -505,7 +507,7 @@ namespace TensorSharp.Graph
             (GraphOp.RopeMulti, 'i') => "nDims, mode, nCtxOrig, section0, section1, section2, [section3]",
             (GraphOp.RopeMulti, 'f') => "freqBase, freqScale, extFactor, attnFactor, betaFast, betaSlow",
             (GraphOp.MoeHostExperts, 'o') => "x, ids, routeWeights, gate, up, down, [extra0], [extra1], [extra2], [nextRouter], [nextGate]",
-            (GraphOp.MoeHostExperts, 'i') => "[layer], [activation], [fusedGateUp], [routeUpScales], [expertBiases]",
+            (GraphOp.MoeHostExperts, 'i') => "[layer], [activation], [fusedGateUp], [routeUpScales], [expertBiases], [expertScales]",
             (GraphOp.MoeHostExperts, 'f') => "[alpha], [limit]",
             (GraphOp.LightningIndexer, 'o') => "q, keys, headWeights, mask",
             (GraphOp.TopKMask, 'o') => "mask, picks, [score], [cells], [extra]",
@@ -1110,12 +1112,14 @@ namespace TensorSharp.Graph
                 public const int FusedGateUp = 2;
                 public const int RouteUpScales = 3;
                 public const int ExpertBiases = 4;
+                public const int ExpertScales = 5;
                 public const long DefaultLayer = 0;
                 public const long DefaultActivation = 0;
                 public const long DefaultFusedGateUp = 0;
                 public const long DefaultRouteUpScales = 0;
                 public const long DefaultExpertBiases = 0;
-                public const int MinCount = 0, MaxCount = 5;
+                public const long DefaultExpertScales = 0;
+                public const int MinCount = 0, MaxCount = 6;
             }
             public static class Fp
             {
@@ -1959,7 +1963,7 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>Records <see cref="GraphOp.MoeHostExperts"/>.</summary>
-        public static int EmitMoeHostExperts(this IGraphOpEmitter e, int x, int ids, int routeWeights, int gate, int up, int down, int extra0 = -1, int extra1 = -1, int extra2 = -1, int nextRouter = -1, int nextGate = -1, long? layer = null, long? activation = null, long? fusedGateUp = null, long? routeUpScales = null, long? expertBiases = null, float? alpha = null, float? limit = null)
+        public static int EmitMoeHostExperts(this IGraphOpEmitter e, int x, int ids, int routeWeights, int gate, int up, int down, int extra0 = -1, int extra1 = -1, int extra2 = -1, int nextRouter = -1, int nextGate = -1, long? layer = null, long? activation = null, long? fusedGateUp = null, long? routeUpScales = null, long? expertBiases = null, long? expertScales = null, float? alpha = null, float? limit = null)
         {
             Span<int> srcs = stackalloc int[11];
             srcs[0] = x;
@@ -1980,8 +1984,9 @@ namespace TensorSharp.Graph
             if (nextRouter >= 0) { if (ns != 9) throw new ArgumentException("MoeHostExperts: optional operand nextRouter follows one left out"); ns = 10; }
             if (nextGate >= 0) { if (ns != 10) throw new ArgumentException("MoeHostExperts: optional operand nextGate follows one left out"); ns = 11; }
             srcs = srcs[..ns];
-            Span<long> ip = stackalloc long[5];
+            Span<long> ip = stackalloc long[6];
             int nip = 0;
+            if (expertScales.HasValue && nip < 6) nip = 6;
             if (expertBiases.HasValue && nip < 5) nip = 5;
             if (routeUpScales.HasValue && nip < 4) nip = 4;
             if (fusedGateUp.HasValue && nip < 3) nip = 3;
@@ -1992,6 +1997,7 @@ namespace TensorSharp.Graph
             if (nip > 2) ip[2] = fusedGateUp ?? 0;
             if (nip > 3) ip[3] = routeUpScales ?? 0;
             if (nip > 4) ip[4] = expertBiases ?? 0;
+            if (nip > 5) ip[5] = expertScales ?? 0;
             ip = ip[..nip];
             Span<float> fp = stackalloc float[2];
             int nfp = 0;

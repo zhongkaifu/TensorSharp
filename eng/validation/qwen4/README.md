@@ -6,8 +6,11 @@ same way, so the engines can be compared on equal terms. Standard-library Python
 
 | Tool | What it measures |
 | --- | --- |
+| `long_context.py` and `long_context_vm.sh` | 64K / 128K / 256K single-request ingest and generation, with strict usage checks, per-lane capacity and failure records, and optional plots. |
 | `oai_bench.py` | Streaming throughput and latency: TTFT, decode tok/s per stream, aggregate output tok/s, at a given concurrency. |
 | `quality_eval.py` | Greedy quality suites: sanity, GSM8K (first 50 test rows, `data/`), JSON schema output, tool calls, multi-turn recall, needle in a haystack (16K-128K tokens). |
+| `run_lane.py` | Starts one local server on Linux or macOS, waits for its OpenAI endpoint, runs the latency, concurrency, and quality suites, then stops its process group. |
+| `summarize_decode_trace.py` | Measures stable CUDA decode cycles in an Nsight Systems SQLite export, including kernel calls, launch geometry, duration, and gaps in observed GPU activity. |
 | `scenarios.py` | Multi-turn KV reuse (thinking off and on) and an agentic tool loop, read from `usage.prompt_tokens_details.cached_tokens`. |
 | `nonce_prompts.py` | Copies of a long prompt with a unique first line each, so TTFT never hits another request's prefix cache. |
 | `make_ctx_prompts.py` | Long-context prompts (512 / 4K / 16K / 32K-token user messages) cut from WikiText-2 with the model's tokenizer. |
@@ -20,6 +23,15 @@ python3 eng/validation/qwen4/make_ctx_prompts.py wikitext-2-raw/wiki.test.raw to
 ```
 
 then rename the outputs to `ctx512.txt`, `ctx4k.txt`, `ctx16k.txt`, `ctx32k.txt`.
+
+To run a full lane, place the long prompts in `PROMPTS` and give the server command after `--`.
+
+```bash
+python3 eng/validation/qwen4/run_lane.py --engine tensorsharp --port 8080 --prompts PROMPTS \
+  --results docs/validation/qwen4 --reasoning top -- \
+  dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model MODEL \
+  --backend ggml_cuda --port 8080 --no-prefix-cache --no-spec --no-multi-agent --no-skills --repeat-penalty 1.0
+```
 
 Typical runs (thinking off, greedy, fixed output length):
 
@@ -38,3 +50,104 @@ python3 eng/validation/qwen4/scenarios.py --base-url http://127.0.0.1:5000 --mod
 
 Run TensorSharp.Server.Host with `--no-multi-agent --no-skills --repeat-penalty 1.0` for comparisons: the other
 engines default to no repetition penalty. Keep results in the ignored `docs/validation/` or `artifacts/`.
+
+## CUDA decode traces
+
+Collect a CUDA node trace (`--cuda-graph-trace=node`) over fixed-length, warmed decode at the target concurrency,
+then export the `.nsys-rep` to SQLite. Use an unprofiled run for throughput. Summarize the GPU time window in which
+the target batch width is active (timestamps are nanoseconds on the Nsight timeline).
+
+```bash
+python3 eng/validation/qwen4/summarize_decode_trace.py --sqlite docs/validation/profile/tensorsharp.sqlite \
+  --start-ns 800000000 --end-ns 2350000000 --output docs/validation/profile/tensorsharp-decode.json
+python3 eng/validation/qwen4/summarize_decode_trace.py --sqlite docs/validation/profile/sglang.sqlite \
+  --start-ns 500000000 --end-ns 1700000000 --marker '^softcap_inplace_logits_kernel$' \
+  --markers-per-cycle 1 --output docs/validation/profile/sglang-decode.json
+```
+
+The timestamps are examples from the Qwen4-35B-A3B 16-stream traces. TensorSharp's default marker occurs in its 30 GDN layers.
+SGLang's logits soft cap occurs once per captured forward in the example. Adjust the marker for other engine builds and
+verify the selected batch against request or scheduler logs. The script selects consecutive cycles with matching kernel
+names, graph node IDs, and launch geometry, then trims two cycles at each end. When the graph correlation is available,
+each cycle starts at its graph's first recorded kernel. Otherwise the marker kernel supplies the boundary.
+
+Inspect the positive graph-node count and named kernels in the result before drawing conclusions. Repeated nodes establish
+stable attribution for the observed work. Kernel duration sums can overlap on different streams. The activity union counts each
+covered GPU timestamp once. Time outside that union, including any profiler overhead, cannot establish CPU idle or GPU utilization.
+
+
+## 64K, 128K and 256K comparison
+
+Prepare one common prompt manifest with the local Qwen4 tokenizer and a text corpus. The VM commands below use the
+existing WikiText-derived 32K fixture, repeated with numbered sections. Use a larger corpus for distinct text throughout
+each prompt. Every engine gets the same text at each length and repeat. The tokenizer sizes the user message. The runner
+checks the engine's actual usage, including its chat template, and excludes missing usage, cached tokens, truncation,
+and early termination from successful measurements. Each request has 128 output tokens by default.
+
+```bash
+cd /workspace/pr448
+sglang-venv/bin/python ts/eng/validation/qwen4/long_context.py prepare \
+  --tokenizer models/qwen4-hf-nvfp4/tokenizer-compat/tokenizer.json \
+  --corpus prompts/ctx32k.txt --output long-context/prompts
+TS_REVISION=SERVER_COMMIT TS_HOST_BIN=/path/to/server/bin \
+  bash ts/eng/validation/qwen4/long_context_vm.sh tensorsharp ts-f16
+bash ts/eng/validation/qwen4/long_context_vm.sh llama llama-f16
+bash ts/eng/validation/qwen4/long_context_vm.sh vllm vllm-bf16
+bash ts/eng/validation/qwen4/long_context_vm.sh sglang sglang-bf16
+```
+
+Each lane acquires the shared GPU lock and records the server command, precision, revision, GPU samples, complete usage,
+and per-request failures under `/workspace/pr448/long-context/lanes`. Context capacity defaults to 262,400 tokens to
+leave room for template and generated tokens beyond 262,144 input tokens. SGLang defaults to 270,336 tokens because
+its scheduler also needs spare pool pages. An engine may fail startup or run out of
+memory at that cap. Keep its original lane artifacts and run a separate lower-capacity lane for the points it can serve.
+For example, this records 64K and 128K in a new vLLM lane, using a 131,328-token context cap.
+
+```bash
+BENCH_SIZES='65536 131072' \
+  bash ts/eng/validation/qwen4/long_context_vm.sh vllm vllm-bf16-cap128k 131328
+```
+
+`BENCH_PREFILL_CHUNK`, `BENCH_GPU_UTIL` and `BENCH_KV_DTYPE` select engine-specific settings. Use a distinct lane name
+for each configuration. TensorSharp, vLLM and SGLang use the same ModelOpt Safetensors checkpoint. The existing
+llama.cpp lane uses the separately quantized UD-IQ4_XS GGUF for the same model family.
+
+Report TTFT from the first emitted text delta. Effective prefill throughput divides the engine-reported input tokens by
+TTFT and includes request, parsing and streaming latency. Decode throughput uses output tokens after the first divided
+by the time from first to last text delta. The raw artifacts retain native timings when supplied. Medians use valid
+requests only and preserve the number of attempts and failure reasons. Add `--plot` when matplotlib is available.
+
+```bash
+python3 eng/validation/qwen4/long_context.py summarize \
+  --status docs/validation/qwen4-long-context/lanes/*/status.json \
+  --output docs/validation/qwen4-long-context/report --plot
+```
+
+### Access-code retrieval
+
+Use a separate manifest and lane directory for retrieval. Each prompt contains three distinct synthetic access codes
+near 10%, 50%, and 90% of its input tokens. The manifest records each code's measured position and the complete
+prompt hash. All engines read the same prompts, with prefix reuse disabled. The request lets the engine stop naturally
+within the output budget. Scoring counts each exact, case-sensitive code appearing as a complete identifier in the
+visible answer. A completed response can recover zero codes. Failed requests and inputs with unverifiable context
+length are unavailable. This test measures retrieval of explicit facts from this corpus.
+
+```bash
+cd /workspace/pr448
+sglang-venv/bin/python ts/eng/validation/qwen4/long_context.py prepare --retrieval \
+  --tokenizer models/qwen4-hf-nvfp4/tokenizer-compat/tokenizer.json \
+  --corpus prompts/ctx32k.txt --output long-context/retrieval-prompts
+export BENCH_MANIFEST="$PWD/long-context/retrieval-prompts/manifest.json"
+export BENCH_RESULTS="$PWD/long-context/retrieval-lanes"
+TS_REVISION=SERVER_COMMIT TS_HOST_BIN=/path/to/server/bin \
+  bash ts/eng/validation/qwen4/long_context_vm.sh tensorsharp ts-retrieval-f16
+bash ts/eng/validation/qwen4/long_context_vm.sh llama llama-retrieval-f16
+bash ts/eng/validation/qwen4/long_context_vm.sh vllm vllm-retrieval-bf16
+bash ts/eng/validation/qwen4/long_context_vm.sh sglang sglang-retrieval-bf16
+python3 ts/eng/validation/qwen4/long_context.py summarize \
+  --status "$BENCH_RESULTS"/*/status.json --output long-context/retrieval-report --plot
+```
+
+Use the context cap and precision that successfully served each engine's throughput measurements. Include any
+failed attempts alongside successful lanes. The summary records the count recovered, the count actually graded,
+and the count expected from all attempted prompts.

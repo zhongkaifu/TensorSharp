@@ -1744,6 +1744,29 @@ It writes its loopback URL and authentication cookie to
 (`eng/validation/validate-browser-skill.py`) accepts that file via `--connection`.
 Desktop results do not establish browser support on iOS.
 
+**Qwen4 Safetensors on Linux Blackwell.** The desktop host launcher can run
+TensorAgent Core and its loopback Web UI against a local ModelOpt NVFP4 snapshot.
+Use the same [Blackwell preset](../config/local/qwen4-35b-a3b-blackwell-nvfp4.json) as
+the server. The launcher imports its model path, backend, cache dtype, generation
+cap and environment defaults. Launcher flags can override those options and a
+supplied `--settings` file preserves its app settings, including per-request
+sampling. Run from the repository root with a CUDA-enabled build and local weights.
+
+```sh
+TENSORSHARP_QWEN4_SNAPSHOT=/path/to/qwen4-nvfp4 \
+  dotnet run --project eng/validation/TensorAgentHost -c Release -- \
+    --root artifacts/tensoragent-qwen4 --skills TensorAgent/skills \
+    --config config/local/qwen4-35b-a3b-blackwell-nvfp4.json
+````
+
+Open the `entryUrl` printed by the launcher. The snapshot directory resolves to
+its `model.safetensors.index.json`. The first model load may create a local weight
+cache. See the [Qwen4 download and cache instructions](../docs/models/qwen4.md#hugging-face-safetensors).
+For a single stream with prompts up to 256K, append a second `--config` pointing
+to the [long-context settings](../config/local/qwen4-35b-a3b-blackwell-long-context.json).
+The macOS and Windows MAUI apps continue to offer Qwen4 through the catalog's
+pinned GGUF entry.
+
 **The transcript is the host's, and it carries the attachments.** The Web UI keeps
 its history in the page and nowhere else; on a phone the app is suspended and killed
 constantly, so it is written on this side instead. What that costs is that the page
