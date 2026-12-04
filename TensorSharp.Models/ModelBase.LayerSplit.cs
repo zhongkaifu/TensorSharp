@@ -96,14 +96,19 @@ public abstract partial class ModelBase
     /// differs would take other steps and leave its peers waiting in a collective. Each bit of the identity's digest is summed
     /// over the nodes (exact F32 integers).
     /// </summary>
-    protected bool NodesAgree(INestedTensorParallelGroup nested, int nodeCount, string executionIdentity)
+    /// <param name="withModel">Whether the model's metadata and tensors take part (at load); a later vote on state alone
+    /// (<paramref name="executionIdentity"/>) leaves them out.</param>
+    protected bool NodesAgree(INestedTensorParallelGroup nested, int nodeCount, string executionIdentity, bool withModel = true)
     {
         var identity = new StringBuilder(executionIdentity);
-        identity.Append('|').Append(Config.NumLayers).Append('|').Append(Config.HiddenSize)
-            .Append('|').Append(Config.VocabSize).Append('|').Append(ResolveConfiguredContextLength());
-        foreach (var entry in _gguf.Tensors.OrderBy(entry => entry.Key, StringComparer.Ordinal))
-            identity.Append('|').Append(entry.Key).Append(':').Append(entry.Value.Type)
-                .Append(':').Append(string.Join(',', entry.Value.Shape));
+        if (withModel)
+        {
+            identity.Append('|').Append(Config.NumLayers).Append('|').Append(Config.HiddenSize)
+                .Append('|').Append(Config.VocabSize).Append('|').Append(ResolveConfiguredContextLength());
+            foreach (var entry in _gguf.Tensors.OrderBy(entry => entry.Key, StringComparer.Ordinal))
+                identity.Append('|').Append(entry.Key).Append(':').Append(entry.Value.Type)
+                    .Append(':').Append(string.Join(',', entry.Value.Shape));
+        }
         byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(identity.ToString()));
         var votes = new float[digest.Length * 8];
         for (int bit = 0; bit < votes.Length; bit++) votes[bit] = (digest[bit / 8] >> (bit % 8)) & 1;

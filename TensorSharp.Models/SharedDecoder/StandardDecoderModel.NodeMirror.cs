@@ -97,7 +97,7 @@ namespace TensorSharp.Models
             text.Append('#');
             Add(_retainedSlots);
             ITensorParallelGroup group = (ITensorParallelGroup)LayerSplitGroup ?? _tpGroup;
-            if (!NodesAgree((INestedTensorParallelGroup)group, group.NodeCount, text.ToString()))
+            if (!NodesAgree((INestedTensorParallelGroup)group, group.NodeCount, text.ToString(), withModel: false))
             {
                 var failure = new InvalidOperationException($"{Config.Architecture}: the nodes hold different slots after slot operation " +
                     $"{op - TpControlModelFirst} (a node's own memory evicted a slot the others keep); the group stops.");
