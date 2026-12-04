@@ -63,15 +63,19 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         return flow;
     }
 
-    /// <summary>One device's run of <paramref name="caseName"/> (the managed backend).</summary>
-    private DeepSeekGoldens.Result OneDevice(string caseName, bool yoco, int[] forced, int groups = 2)
+    /// <summary>One device's run of <paramref name="caseName"/> (the managed backend); with <paramref name="ranks"/> &gt; 1, that
+    /// many tensor-parallel ranks in this one process (simulated devices).</summary>
+    private DeepSeekGoldens.Result OneDevice(string caseName, bool yoco, int[] forced, int groups = 2, int ranks = 1)
     {
         DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
         string path = Fixture(spec, groups);
         using var _ = Settings(yoco, null);
         try
         {
-            using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu);
+            using ModelBase model = ranks > 1
+                ? DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu, ranks, new SimulatedDeviceGroup(ranks))
+                : DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu);
+            if (ranks > 1) Assert.True(((StandardDecoderModel)model).RunsRankGraphs, "the local ranks do not run per-rank graphs");
             return forced != null ? DeepSeek4RuntimeGoldensTests.TeacherForcedGreedy(model, forced) : spec.Script(model);
         }
         finally
@@ -168,13 +172,13 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         => RunNodes(caseName, nodes, (node, endpoints) => new DistributedTensorParallelGroup(new SimulatedDeviceGroup(ranks), node, endpoints),
             (path, group) => DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu, ranks, group), yoco, forced, groups, engramOnHost, inspect);
 
-    private void AssertBitEqual(string label, DeepSeekGoldens.Result one, DeepSeekGoldens.Result nodes)
+    private void AssertBitEqual(string label, DeepSeekGoldens.Result one, DeepSeekGoldens.Result nodes, string reference = "one device")
     {
         Assert.Equal(one.Outputs.Count, nodes.Outputs.Count);
         for (int i = 0; i < one.Outputs.Count; i++)
             Assert.True(MuseGlimmerGoldens.Sha(one.Outputs[i]) == MuseGlimmerGoldens.Sha(nodes.Outputs[i]),
-                $"{label} output {i}: relL2 {MuseGlimmerGoldens.Distance(one.Outputs[i], nodes.Outputs[i]).RelL2:E3} from one device");
-        output.WriteLine($"{label}: {one.Outputs.Count} outputs bit-equal to one device");
+                $"{label} output {i}: relL2 {MuseGlimmerGoldens.Distance(one.Outputs[i], nodes.Outputs[i]).RelL2:E3} from {reference}");
+        output.WriteLine($"{label}: {one.Outputs.Count} outputs bit-equal to {reference}");
     }
 
     // ---------------------------------------------------------------- the multi-node layer split
@@ -271,9 +275,11 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
     // ---------------------------------------------------------------- multi-node tensor parallelism
 
     /// <summary>
-    /// Two nodes of two ranks (four global ranks over a 4-group fixture: each rank one head and its output group) answer as one
-    /// device bit for bit: every rank's shard is its global rank's, every exchange (the gathered layout's shares and rows, the
-    /// Engram rows) is one value and zeros, summed over the node's ranks and then the nodes.
+    /// Two nodes of two ranks (four global ranks over a 4-group fixture: each rank one head and its output group) answer as four
+    /// ranks in one process bit for bit: every rank's shard is its global rank's, every exchange (the gathered layout's shares
+    /// and rows, the Engram rows) is one value and zeros, summed over the node's ranks and then the nodes. (Four ranks against
+    /// one device is S8's check, DeepSeekRuntimeTensorParallelTests: on linux-x64 a rank's narrower F32 products round apart
+    /// from one device's, 3.8e-4 relL2 here, where arm64's are the same bits.)
     /// </summary>
     [Theory]
     [InlineData("v41-f32/decode", false)]
@@ -282,17 +288,18 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
     [InlineData("v41/sparse", true)]
     public void TensorParallelNodesMatchOneDeviceOnTheManagedBackend(string caseName, bool yoco)
     {
-        DeepSeekGoldens.Result one = OneDevice(caseName, yoco, null, groups: 4);
-        int[] forced = caseName.EndsWith("/greedy", StringComparison.Ordinal) ? one.Tokens : null;
+        DeepSeekGoldens.Result local = OneDevice(caseName, yoco, null, groups: 4, ranks: 4);
+        int[] forced = caseName.EndsWith("/greedy", StringComparison.Ordinal) ? local.Tokens : null;
         DeepSeekGoldens.Result nodes = TensorParallelNodes(caseName, 2, 2, yoco, forced, groups: 4, inspect: models =>
         {
             foreach (var m in models) Assert.True(m.RunsRankGraphs, "a node's ranks do not run per-rank graphs");
         });
-        AssertBitEqual($"{caseName}{(yoco ? "@yoco" : "")} 2 nodes x tp 2", one, nodes);
+        AssertBitEqual($"{caseName}{(yoco ? "@yoco" : "")} 2 nodes x tp 2 vs 4 ranks in one process", local, nodes, "4 local ranks");
     }
 
     /// <summary>Engram under multi-node tensor parallelism: the device-gathered table is split by rows over the four global ranks
-    /// (each node holds its two ranks' shares, never the whole table) and answers as the host-gathered rows, bit for bit.</summary>
+    /// (each node holds its two ranks' shares, never the whole table) and answers as the host-gathered rows and as four ranks in
+    /// one process, bit for bit.</summary>
     [Fact]
     public void EngramRowSharesSpanTheNodes()
     {
@@ -304,7 +311,8 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         Assert.All(residency, r => Assert.True(r.Sharded && !r.Whole, $"a node holds the Engram table as {r}, not in row shares"));
         DeepSeekGoldens.Result host = TensorParallelNodes(caseName, 2, 2, false, null, groups: 4, engramOnHost: true);
         AssertBitEqual($"{caseName} 2 nodes x tp 2, Engram row shares vs host rows", host, shared);
-        AssertBitEqual($"{caseName} 2 nodes x tp 2 (Engram row shares) vs one device", OneDevice(caseName, false, null, groups: 4), shared);
+        AssertBitEqual($"{caseName} 2 nodes x tp 2 (Engram row shares) vs 4 ranks in one process",
+            OneDevice(caseName, false, null, groups: 4, ranks: 4), shared, "4 local ranks");
     }
 
     // ---------------------------------------------------------------- serving over the nodes
