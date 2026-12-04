@@ -914,6 +914,9 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- experts and head
 
+        /// <summary>Inkling 2 applies its experts' NVFP4 scales in its own recipe.</summary>
+        protected override bool SharedMoeEmission => false;
+
         /// <summary>
         /// Sigmoid routing (the bias picks the experts, the weights are the unbiased probabilities normalized and times
         /// expert_weights_scale), the fused gate/up stack (gate the first half), SITU =

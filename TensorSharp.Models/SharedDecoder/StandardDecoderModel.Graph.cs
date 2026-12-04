@@ -4151,10 +4151,16 @@ namespace TensorSharp.Models
                "(--n-cpu-moe, --cpu-moe, or an expert plan or tier for a model larger than the device) does not apply yet. " +
                "Keep every expert on the accelerator: no --n-cpu-moe / --cpu-moe, on a device that holds them.";
 
+        /// <summary>Whether this family's MoE layers are the shared emission's (<see cref="EmitMoe"/>), whose per-expert
+        /// <c>.scale</c> vectors are NVFP4 outer scales. A family with its own expert recipe (<see cref="EmitFeedForward(GraphStep, int, int)"/>
+        /// overridden: Gemma 4's down scale, Nemotron's and Inkling 2's NVFP4 scales, GPT-OSS, Raon) applies its own and says
+        /// false.</summary>
+        protected virtual bool SharedMoeEmission => true;
+
         /// <summary>A load whose plan puts an NVFP4-scaled expert layer on the host is refused before its first step, not at it.</summary>
         private protected void RefuseHostServedExpertScales()
         {
-            if (!_anyMoe || GraphExecutor?.Capabilities.HostExperts != true) return;
+            if (!SharedMoeEmission || !_anyMoe || GraphExecutor?.Capabilities.HostExperts != true) return;
             for (int l = 0; l < Config.NumLayers; l++)
                 if (_moeLayer[l] && OwnsLayer(l) && IsExpertLayerOffloaded(l) && HasRoutedExpertScales(l))
                     throw new NotSupportedException(HostServedExpertScalesRefusal(l));

@@ -201,6 +201,9 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- feed-forward
 
+        /// <summary>Nemotron applies its experts' NVFP4 scales in its own recipe (the up's before ReLU^2).</summary>
+        protected override bool SharedMoeEmission => false;
+
         /// <summary>A feed-forward layer's block over its normed rows [hidden, rows]: the routed experts, or the dense ReLU^2 FFN.</summary>
         protected override int EmitFeedForward(GraphStep step, int layer, int x)
             => _layerExperts[layer] > 0 ? EmitExperts(step, layer, x) : EmitReluSquaredFfn(step, layer, x, "ffn_up.weight", "ffn_down.weight");
