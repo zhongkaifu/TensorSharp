@@ -1,0 +1,272 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using TensorSharp;
+using TensorSharp.Models;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// DeepSeek V4 / V4.1 on the runtime under tensor parallelism (stage S8 of docs/design/deepseek-unified.md, G12): per-rank graphs
+/// over simulated device groups on the managed backend (each rank its own allocator; the all-reduces sum the ranks' partials),
+/// held to the one-device runtime on the synthetic fixtures. The query heads, the grouped output projection's groups, the
+/// routed and shared experts split; the hyper-connections, the K=V head, the compressors, the indexer (and V4.1's candidate
+/// filter and Engram) run whole on every rank, so every rank's copy of the caches and states is the same bit for bit.
+/// <para>The arithmetic the split changes is the order of the reduced sums (each rank's partial of the output projection and of
+/// the experts' down products, summed over the ranks): V4's F32 fixture answers as one device to that rounding (1e-4); V4.1's
+/// trained cache rounding turns it into bin flips, so its F32 fixture is held to the widest F32 distance between two of the
+/// legacy's own implementations (1.8e-2, S3 allowance 5); the Q8_0 fixtures within the families' rules for a reordered sum
+/// (design section 6.1: the Q8_0 median bound of 3e-2, and at most max(2, 10%) outputs past it where a router or indexer pick
+/// flips, none past 0.6); a greedy case teacher-forced on the one device's tokens, its own choices equal up to the first
+/// near-tie (rank under 4, within 2 x 3e-2 x the largest logit) or flip (one of those spikes).</para>
+/// </summary>
+public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output) : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-dsv4-tp-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    /// <summary>The fixture of <paramref name="fixture"/> with <paramref name="groups"/> output groups (the frozen fixtures have
+    /// 2: 4 ranks need a group a head).</summary>
+    private string WriteFixture(string fixture, int groups)
+    {
+        if (groups == 2) return DeepSeekGoldens.WriteFixture(fixture, _dir);
+        bool quantized = !fixture.EndsWith("-f32", StringComparison.Ordinal);
+        return DeepSeekGoldens.IsV41(fixture)
+            ? Dsv41PrefillSplitFixture.Write(_dir, DeepSeekGoldens.V41OutputGain, quantized, outputGroups: groups)
+            : Dsv4SyntheticFixture.Write(_dir, quantized, outputGroups: groups);
+    }
+
+    /// <summary>Runs <paramref name="caseName"/>'s script on the runtime family over <paramref name="tp"/> simulated ranks a stage
+    /// and <paramref name="stages"/> whole-layer stages (1 and 1: one device).</summary>
+    private DeepSeekGoldens.Result Run(string caseName, BackendType backend, int tp, int stages = 1, bool yoco = false, int groups = 2,
+        Action<StandardDecoderModel> inspect = null, bool? engramOnHost = null, int[] forced = null)
+    {
+        DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
+        Directory.CreateDirectory(_dir);
+        string path = WriteFixture(spec.Fixture, groups);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
+        bool v41 = DeepSeekGoldens.IsV41(spec.Fixture);
+        if (v41)
+        {
+            DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
+            DeepSeek41RuntimeModel.EngramOnHostForTests.Value = engramOnHost;
+        }
+        try
+        {
+            // Simulated devices on the managed backend; on a GGML GPU backend the session makes the group of its devices.
+            var group = tp * stages > 1 && backend == BackendType.Cpu ? new SimulatedDeviceGroup(tp * stages) : null;
+            using ModelBase model = v41
+                ? DeepSeek41Architecture.CreateRuntimeModel(path, backend, tp, tp > 1 ? group : null, stages)
+                : DeepSeek4Architecture.CreateRuntimeModel(path, backend, tp, tp > 1 ? group : null, stages);
+            var family = (StandardDecoderModel)model;
+            Assert.Equal(tp, family.Mesh.TensorParallel);
+            Assert.Equal(stages, family.Mesh.Stages);
+            if (tp > 1) Assert.True(family.RunsRankGraphs, $"{caseName}: tp {tp} x stages {stages} does not run per-rank graphs");
+            DeepSeekGoldens.Result result = forced != null ? DeepSeek4RuntimeGoldensTests.TeacherForcedGreedy(model, forced) : spec.Script(model);
+            inspect?.Invoke(family);
+            if (tp > 1 && group != null)
+            {
+                // (A hybrid's stages reduce over subgroups of the group, which count their own.)
+                if (stages == 1) Assert.True(group.AllReduceCount > 0, $"{caseName}: the ranks never reduced");
+                AssertRankCopiesEqual(caseName, family);
+            }
+            return result;
+        }
+        finally
+        {
+            DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
+            DeepSeek41RuntimeModel.EngramOnHostForTests.Value = null;
+        }
+    }
+
+    /// <summary>Every rank's copy of the replicated caches (the raw rings, the compressed and indexer caches) is the same bit for
+    /// bit: the ranks selected the same rows.</summary>
+    private static void AssertRankCopiesEqual(string caseName, StandardDecoderModel model)
+    {
+        Tensor[][] caches = model.KeyCachesForTests;
+        int compared = 0;
+        for (int entry = 0; entry < caches.Length; entry++)
+        {
+            Tensor[] ranks = caches[entry];
+            if (ranks == null || ranks.Length < 2 || ranks[0] == null) continue;
+            byte[] first = Bytes(ranks[0]);
+            for (int r = 1; r < ranks.Length; r++)
+                Assert.True(first.AsSpan().SequenceEqual(Bytes(ranks[r])), $"{caseName}: rank {r}'s copy of cache entry {entry} differs from rank 0's");
+            compared++;
+        }
+        Assert.True(compared > 0, $"{caseName}: no replicated cache to compare");
+    }
+
+    private static byte[] Bytes(Tensor t)
+    {
+        var bytes = new byte[t.Storage.ByteLength];
+        var pin = System.Runtime.InteropServices.GCHandle.Alloc(bytes, System.Runtime.InteropServices.GCHandleType.Pinned);
+        try { t.Storage.CopyFromStorage(pin.AddrOfPinnedObject(), 0, bytes.Length); }
+        finally { pin.Free(); }
+        return bytes;
+    }
+
+    /// <summary>The F32 fixtures: one device to the F32 rounding of the reordered sums (V4.1's cache rounding amplifies it).
+    /// Q8_0: the median within 3e-2, at most max(2, 10%) flip spikes, none past 0.6; greedy tokens equal.</summary>
+    private void AssertWithinTheRules(string label, DeepSeekGoldens.Result one, DeepSeekGoldens.Result placed, bool f32, bool v41)
+    {
+        Assert.Equal(one.Outputs.Count, placed.Outputs.Count);
+        var distances = new double[one.Outputs.Count];
+        int bitEqual = 0;
+        for (int i = 0; i < one.Outputs.Count; i++)
+        {
+            distances[i] = MuseGlimmerGoldens.Distance(one.Outputs[i], placed.Outputs[i]).RelL2;
+            if (MuseGlimmerGoldens.Sha(one.Outputs[i]) == MuseGlimmerGoldens.Sha(placed.Outputs[i])) bitEqual++;
+        }
+        double[] sorted = distances.OrderBy(d => d).ToArray();
+        double median = sorted[sorted.Length / 2], worst = sorted[^1];
+        output.WriteLine($"{label}: {distances.Length} outputs, {bitEqual} bit-equal to one device, median relL2 {median:E2}, worst {worst:E2} " +
+            $"[{string.Join(" ", distances.Select(d => d.ToString("E1")))}]");
+        if (f32)
+        {
+            double bound = v41 ? V41F32Bound : F32Bound;
+            Assert.True(worst <= bound, $"{label}: worst relL2 {worst:E3} from one device (F32 bound {bound:E1})");
+        }
+        else
+        {
+            int[] spikes = Enumerable.Range(0, distances.Length).Where(i => distances[i] > Q8Bound).ToArray();
+            Assert.True(median <= Q8Bound, $"{label}: median relL2 {median:E3} from one device (bound {Q8Bound:E1})");
+            Assert.True(spikes.Length <= Math.Max(2, distances.Length / 10) && worst <= 0.6,
+                $"{label}: {spikes.Length} outputs past {Q8Bound:E1}, worst {worst:E3} (allowance: max(2, 10%) flips, none past 0.6)");
+        }
+        if (one.Tokens == null) return;
+        // The placed run is teacher-forced on the one device's tokens: its own choice at each step equal up to the first
+        // near-tie of the one device's logits.
+        double tie = 2 * Q8Bound * one.Outputs.Max(o => o.Max(Math.Abs));
+        for (int i = 0; i < one.Tokens.Length; i++)
+        {
+            int ours = DeepSeekGoldens.ArgMax(placed.Outputs[i]);
+            if (ours == one.Tokens[i]) continue;
+            float[] at = one.Outputs[i];
+            int rank = at.Count(v => v > at[ours]);
+            bool flip = !f32 && distances[i] > Q8Bound;   // a router or indexer pick flipped inside the network (a spike, counted above)
+            output.WriteLine($"{label}: greedy equal for {i} tokens, then {ours} for {one.Tokens[i]} (rank {rank}, {at[one.Tokens[i]] - at[ours]:F4} " +
+                $"below; near-tie bound {tie:F4}{(flip ? $"; a flip inside the network, relL2 {distances[i]:E2}" : "")})");
+            Assert.True(flip || (rank < 4 && at[one.Tokens[i]] - at[ours] < tie), $"{label}: greedy parts at step {i}, not at a near-tie or a flip");
+            return;
+        }
+        output.WriteLine($"{label}: greedy {one.Tokens.Length}/{one.Tokens.Length} tokens equal");
+    }
+
+    private const double F32Bound = 1e-4, V41F32Bound = 1.8e-2, Q8Bound = 3e-2;
+
+    /// <summary>One device's run, then the placed run (a greedy case teacher-forced on the one device's tokens), judged by the
+    /// class's rules.</summary>
+    private void Compare(string label, string caseName, Func<int[], DeepSeekGoldens.Result> one, Func<int[], DeepSeekGoldens.Result> placed)
+    {
+        var reference = one(null);
+        var result = placed(caseName.EndsWith("/greedy", StringComparison.Ordinal) ? reference.Tokens : null);
+        AssertWithinTheRules(label, reference, result, caseName.Contains("-f32"), caseName.StartsWith("v41", StringComparison.Ordinal));
+    }
+
+    // ---------------------------------------------------------------- tensor parallelism == one device
+
+    /// <summary>--tp 2 and --tp 4 on the managed backend answer as one device within the rules for a reordered sum (the class
+    /// summary). Four ranks need a group a head: the 4-group fixture (each rank one head and its group).</summary>
+    [Theory]
+    [InlineData("v4-f32/decode", 2, 2)]
+    [InlineData("v4/decode", 2, 2)]
+    [InlineData("v4/sparse", 2, 2)]
+    [InlineData("v4/greedy", 2, 2)]
+    [InlineData("v4-f32/sparse", 4, 4)]
+    [InlineData("v4/decode", 4, 4)]
+    [InlineData("v41-f32/decode", 2, 2)]
+    [InlineData("v41/decode", 2, 2)]
+    [InlineData("v41/sparse", 2, 2)]
+    [InlineData("v41/greedy", 2, 2)]
+    [InlineData("v41-f32/sparse", 4, 4)]
+    [InlineData("v41/decode", 4, 4)]
+    public void RanksMatchOneDeviceOnTheManagedBackend(string caseName, int tp, int groups)
+    {
+        Compare($"{caseName} tp {tp} (groups {groups})", caseName, f => Run(caseName, BackendType.Cpu, 1, groups: groups, forced: f),
+            f => Run(caseName, BackendType.Cpu, tp, groups: groups, forced: f));
+    }
+
+    /// <summary>YOCO (V4.1's row replay) runs on the ranks as on one device: every rank cuts its rows at the replay layer alike
+    /// (the long prompt's steps are cut, as one device's).</summary>
+    [Theory]
+    [InlineData("v41-f32/sparse")]
+    [InlineData("v41/sparse")]
+    [InlineData("v41/steps-uneven")]
+    public void RanksRunTheRowReplayAsOneDevice(string caseName)
+    {
+        int cutsOne = 0, cutsRanks = 0;
+        Compare($"{caseName}@yoco tp 2", caseName, f => Run(caseName, BackendType.Cpu, 1, yoco: true, inspect: m => cutsOne = m.ReplayCutSteps, forced: f),
+            f => Run(caseName, BackendType.Cpu, 2, yoco: true, inspect: m => cutsRanks = m.ReplayCutSteps, forced: f));
+        output.WriteLine($"replay cuts: one device {cutsOne}, ranks {cutsRanks} (each rank's step counts)");
+        Assert.True(cutsOne > 0 && cutsRanks >= cutsOne, $"{caseName}: the ranks cut {cutsRanks} steps, one device {cutsOne}");
+    }
+
+    /// <summary>The hybrid (--tp 2 --layer-split 2) on four simulated devices: each whole-layer stage runs its layers as per-rank
+    /// graphs over its pair; V4.1's stage carry (delayed gates, a crossing index group's queries) and stage extra (the KV sources'
+    /// rows for the later stage's mirrors) pass from stage to stage, and YOCO cuts inside the replay layer's stage.</summary>
+    [Theory]
+    [InlineData("v4-f32/decode", false)]
+    [InlineData("v4/sparse", false)]
+    [InlineData("v41-f32/decode", false)]
+    [InlineData("v41/sparse", false)]
+    [InlineData("v41/sparse", true)]
+    public void HybridMatchesOneDeviceOnTheManagedBackend(string caseName, bool yoco)
+    {
+        Compare($"{caseName}{(yoco ? "@yoco" : "")} tp 2 x stages 2", caseName, f => Run(caseName, BackendType.Cpu, 1, yoco: yoco, forced: f),
+            f => Run(caseName, BackendType.Cpu, 2, stages: 2, yoco: yoco, forced: f));
+    }
+
+    // ---------------------------------------------------------------- ggml_cuda (the VM's 4 GPUs)
+
+    /// <summary>--tp 2 / 4 on ggml_cuda's per-rank graphs (the ranks' plans run together, the partials summed on the devices or
+    /// through host staging) against one GPU, by the same rules.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("v4-f32/decode", 2, 2)]
+    [InlineData("v4/sparse", 2, 2)]
+    [InlineData("v4/greedy", 2, 2)]
+    [InlineData("v4/decode", 4, 4)]
+    [InlineData("v41-f32/decode", 2, 2)]
+    [InlineData("v41/sparse", 2, 2)]
+    [InlineData("v41/greedy", 2, 2)]
+    [InlineData("v41/decode", 4, 4)]
+    public void RanksMatchOneDeviceOnGgmlCuda(string caseName, int tp, int groups)
+        => Compare($"{caseName} tp {tp} (groups {groups}) on ggml_cuda", caseName, f => Run(caseName, BackendType.GgmlCuda, 1, groups: groups, forced: f),
+            f => Run(caseName, BackendType.GgmlCuda, tp, groups: groups, forced: f));
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("v41/sparse")]
+    [InlineData("v41/steps-uneven")]
+    public void RanksRunTheRowReplayAsOneDeviceOnGgmlCuda(string caseName)
+        => Compare($"{caseName}@yoco tp 2 on ggml_cuda", caseName, f => Run(caseName, BackendType.GgmlCuda, 1, yoco: true, forced: f),
+            f => Run(caseName, BackendType.GgmlCuda, 2, yoco: true, forced: f));
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("v4/sparse", false)]
+    [InlineData("v41/sparse", true)]
+    public void HybridMatchesOneDeviceOnGgmlCuda(string caseName, bool yoco)
+        => Compare($"{caseName}{(yoco ? "@yoco" : "")} tp 2 x stages 2 on ggml_cuda", caseName, f => Run(caseName, BackendType.GgmlCuda, 1, yoco: yoco, forced: f),
+            f => Run(caseName, BackendType.GgmlCuda, 2, stages: 2, yoco: yoco, forced: f));
+
+    /// <summary>A degree that does not divide the output groups is refused with the reason, not run.</summary>
+    [Fact]
+    public void ADegreeThatSplitsAnOutputGroupIsRefused()
+    {
+        var e = Assert.ThrowsAny<NotSupportedException>(() => Run("v4/decode", BackendType.Cpu, 4));
+        output.WriteLine(e.Message);
+        Assert.Contains("output groups", e.Message);
+    }
+}

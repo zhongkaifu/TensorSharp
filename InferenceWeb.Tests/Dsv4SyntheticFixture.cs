@@ -56,12 +56,14 @@ internal static class Dsv4SyntheticFixture
 
     /// <summary>Writes the checkpoint into <paramref name="dir"/>; returns its path. <paramref name="quantized"/> false writes the
     /// Q8_0 projections as F32 (the same values before quantization), so engines that agree in arithmetic agree to float
-    /// rounding.</summary>
-    public static string Write(string dir, bool quantized = true)
+    /// rounding. <paramref name="outputGroups"/>: the grouped output projection's groups (<see cref="OGroups"/>; 4 gives each
+    /// head its own group, so 4 tensor-parallel ranks split them).</summary>
+    public static string Write(string dir, bool quantized = true, int outputGroups = OGroups)
     {
         Directory.CreateDirectory(dir);
-        string path = System.IO.Path.Combine(dir, quantized ? "deepseek4-synthetic.gguf" : "deepseek4-synthetic-f32.gguf");
-        SyntheticGguf.Write(path, Metadata(), Tensors(quantized));
+        string path = System.IO.Path.Combine(dir, (quantized ? "deepseek4-synthetic" : "deepseek4-synthetic-f32")
+            + (outputGroups == OGroups ? "" : $"-g{outputGroups}") + ".gguf");
+        SyntheticGguf.Write(path, Metadata(outputGroups), Tensors(quantized, outputGroups));
         return path;
     }
 
@@ -74,7 +76,7 @@ internal static class Dsv4SyntheticFixture
         return new[] { first, second };
     }
 
-    private static List<Kv> Metadata()
+    private static List<Kv> Metadata(int outputGroups)
     {
         const string a = "deepseek4.";
         return new List<Kv>
@@ -91,7 +93,7 @@ internal static class Dsv4SyntheticFixture
             new U32 { Key = a + "rope.dimension_count", V = RopeDims },
             new U32 { Key = a + "attention.q_lora_rank", V = QLoraRank },
             new U32 { Key = a + "attention.output_lora_rank", V = OLoraRank },
-            new U32 { Key = a + "attention.output_group_count", V = OGroups },
+            new U32 { Key = a + "attention.output_group_count", V = (uint)outputGroups },
             new U32 { Key = a + "attention.sliding_window", V = SlidingWindow },
             new U32 { Key = a + "expert_count", V = Experts },
             new U32 { Key = a + "expert_used_count", V = ExpertsUsed },
@@ -131,7 +133,7 @@ internal static class Dsv4SyntheticFixture
         };
     }
 
-    private static List<Tensor> Tensors(bool quantized)
+    private static List<Tensor> Tensors(bool quantized, int outputGroups)
     {
         var t = new List<Tensor>();
         // The V4.1 fixture's value scales: a projection's standard deviation is 1/sqrt(fan-in);
@@ -172,8 +174,8 @@ internal static class Dsv4SyntheticFixture
             t.Add(Proj(p + "attn_q_b.weight", QLoraRank, head * Heads));
             t.Add(Proj(p + "attn_kv.weight", Hidden, head));
             t.Add(Norm(p + "attn_kv_a_norm.weight", head));
-            t.Add(Proj(p + "attn_output_a.weight", head * Heads / OGroups, OLoraRank, OGroups));
-            t.Add(OutProj(p + "attn_output_b.weight", OLoraRank * OGroups, Hidden));
+            t.Add(Proj(p + "attn_output_a.weight", head * Heads / outputGroups, OLoraRank, outputGroups));
+            t.Add(OutProj(p + "attn_output_b.weight", OLoraRank * outputGroups, Hidden));
             t.Add(Normal(p + "attn_sinks.weight", 0.2f, Heads));
             if (ratio != 0)
             {

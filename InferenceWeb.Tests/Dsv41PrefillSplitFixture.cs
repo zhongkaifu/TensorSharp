@@ -96,19 +96,21 @@ internal static class Dsv41PrefillSplitFixture
     /// <para><paramref name="bf16Sparse"/> stores the compressors (<c>attn_compressor_kv</c> / <c>_gate</c>) and the indexer's
     /// projections (<c>indexer.attn_k</c>, <c>attn_q_b</c>, <c>proj</c>) as BF16, as the released 1017 checkpoints do: the GGML
     /// GPU backends' products of BF16 weights round their activations on tiles once a step has several rows.</para></summary>
-    public static string Write(string dir, float outputGain = 1f, bool quantized = true, bool vision = false, bool bf16Sparse = false)
+    public static string Write(string dir, float outputGain = 1f, bool quantized = true, bool vision = false, bool bf16Sparse = false,
+        int outputGroups = OGroups)
     {
         Directory.CreateDirectory(dir);
         string name = outputGain == 1f ? "deepseek41-prefill-split" : $"deepseek41-prefill-split-gain{outputGain:0.###}";
-        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (vision ? "-vision" : "") + (bf16Sparse ? "-bf16sparse" : "") + ".gguf");
-        List<Tensor> tensors = Tensors(outputGain, quantized, vision);
+        string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (vision ? "-vision" : "") + (bf16Sparse ? "-bf16sparse" : "")
+            + (outputGroups == OGroups ? "" : $"-g{outputGroups}") + ".gguf");
+        List<Tensor> tensors = Tensors(outputGain, quantized, vision, outputGroups);
         if (bf16Sparse)
             foreach (Tensor t in tensors)
                 if (t.Name.EndsWith(".attn_compressor_kv.weight", StringComparison.Ordinal) || t.Name.EndsWith(".attn_compressor_gate.weight", StringComparison.Ordinal)
                     || t.Name.EndsWith(".indexer.attn_k.weight", StringComparison.Ordinal) || t.Name.EndsWith(".indexer.attn_q_b.weight", StringComparison.Ordinal)
                     || t.Name.EndsWith(".indexer.proj.weight", StringComparison.Ordinal))
                     t.Type = GgmlType.BF16;
-        SyntheticGguf.Write(path, Metadata(vision), tensors);
+        SyntheticGguf.Write(path, Metadata(vision, outputGroups), tensors);
         return path;
     }
 
@@ -121,7 +123,7 @@ internal static class Dsv41PrefillSplitFixture
         return tokens;
     }
 
-    private static List<Kv> Metadata(bool vision)
+    private static List<Kv> Metadata(bool vision, int outputGroups = OGroups)
     {
         const string a = "deepseek41.";
         int vocab = vision ? VisionVocab : Vocab;
@@ -139,7 +141,7 @@ internal static class Dsv41PrefillSplitFixture
             new U32 { Key = a + "rope.dimension_count", V = RopeDims },
             new U32 { Key = a + "attention.q_lora_rank", V = QLoraRank },
             new U32 { Key = a + "attention.output_lora_rank", V = OLoraRank },
-            new U32 { Key = a + "attention.output_group_count", V = OGroups },
+            new U32 { Key = a + "attention.output_group_count", V = (uint)outputGroups },
             new U32 { Key = a + "attention.sliding_window", V = SlidingWindow },
             new U32 { Key = a + "expert_count", V = Experts },
             new U32 { Key = a + "expert_used_count", V = ExpertsUsed },
@@ -214,7 +216,7 @@ internal static class Dsv41PrefillSplitFixture
         return new Tensor { Name = t.Name, Dims = new[] { (ulong)width, (ulong)rows }, Data = data, Type = t.Type };
     }
 
-    private static List<Tensor> Tensors(float outputGain, bool quantized, bool vision)
+    private static List<Tensor> Tensors(float outputGain, bool quantized, bool vision, int outputGroups = OGroups)
     {
         var t = new List<Tensor>();
         // eng/dsv41-fixture.py's value scales: a projection's standard deviation is 1/sqrt(fan-in).
@@ -251,8 +253,8 @@ internal static class Dsv41PrefillSplitFixture
             t.Add(Proj(p + "attn_q_b.weight", QLoraRank, head * Heads));
             t.Add(Proj(p + "attn_kv.weight", Hidden, head));
             t.Add(Norm(p + "attn_kv_a_norm.weight", head));
-            t.Add(Proj(p + "attn_output_a.weight", head * Heads / OGroups, OLoraRank, OGroups));
-            t.Add(OutProj(p + "attn_output_b.weight", OLoraRank * OGroups, Hidden));
+            t.Add(Proj(p + "attn_output_a.weight", head * Heads / outputGroups, OLoraRank, outputGroups));
+            t.Add(OutProj(p + "attn_output_b.weight", OLoraRank * outputGroups, Hidden));
             t.Add(Normal(p + "attn_sinks.weight", 0.2f, Heads));
             if (KvSources.Contains(il))
             {

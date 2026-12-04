@@ -176,7 +176,7 @@ namespace TensorSharp.Models
         protected override bool EmitAttentionProjections(GraphStep step, int layer, int x, out int q, out int k, out int v)
         {
             LayerNodes nodes = NodesOf(step, layer);
-            int rows = step.Rows, heads = Config.NumHeads;
+            int rows = step.Rows, heads = StepHeads(step);   // a tensor-parallel rank's own heads (attn_q_b's shard)
             int qr = step.RmsNorm(step.MatMul(LayerName(layer, "attn_q_a.weight"), x), LayerName(layer, "attn_q_a_norm.weight"));
             nodes.Qr = qr;
             q = step.Reshape(step.MatMul(LayerName(layer, "attn_q_b.weight"), qr), _headDim, heads, rows);
