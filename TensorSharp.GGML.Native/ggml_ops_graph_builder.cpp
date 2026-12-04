@@ -597,6 +597,29 @@ namespace
             }
             return out;
         }
+        // The same for a batch of quantized weight matrices (a weight leaf viewed [ne0, rows, batch], each batch its own
+        // columns: DeepSeek's grouped output LoRA): each matrix's decode rows in products of at most its mat-vec width.
+        if (row_invariant_decode() && decode_size(x->ne[1]) && w->ne[2] > 1 && x->ne[2] == w->ne[2] && x->ne[3] == 1 && w->ne[3] == 1
+            && ggml_is_quantized(w->type) && x->ne[1] > mat_vec_columns(w) && !tsg::bonsai_any_transform())
+        {
+            const ggml_tensor* base = w;
+            while (base->view_src != nullptr) base = base->view_src;
+            if (Leaf* leaf = leaf_of(g, base); leaf != nullptr && leaf->role == LEAF_WEIGHT)
+            {
+                const std::int64_t width = mat_vec_columns(w);
+                ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x);
+                ggml_tensor* out = nullptr;
+                for (std::int64_t c = 0; c < x->ne[1]; c += width)
+                {
+                    const std::int64_t n = std::min(width, x->ne[1] - c);
+                    ggml_tensor* part = ggml_mul_mat(g->ctx, w, ggml_view_3d(g->ctx, xc, x->ne[0], n, x->ne[2], xc->nb[1], xc->nb[2],
+                                                                             static_cast<std::size_t>(c) * xc->nb[1]));
+                    if (prec != 0) ggml_prec_set_acc(part, static_cast<ggml_prec>(prec));
+                    out = out == nullptr ? part : ggml_concat(g->ctx, out, part, 1);
+                }
+                return out;
+            }
+        }
         ggml_tensor* r = weight_product_as_ggml(g, w, x);
         if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
         return r;

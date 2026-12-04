@@ -307,6 +307,7 @@ namespace TensorSharp.Models
                     _quantWeights[GroupWeight(name, g)] = QuantizedWeight.CreateExternalView(q.Data + (nint)(g * _oLora * rowBytes),
                         _oLora * rowBytes, q.GgmlType, q.Ne0, _oLora, q);
                 _groupedOutputOwners.Add(q);
+                _groupedOutputWhole[layer] = q;
                 return;
             }
             if (_weights.Remove(name, out Tensor t))
@@ -327,6 +328,9 @@ namespace TensorSharp.Models
         }
 
         private readonly List<QuantizedWeight> _groupedOutputOwners = new();
+
+        /// <summary>A layer's quantized grouped output LoRA whole ([group dim, rank x groups]), for its one batched product.</summary>
+        private readonly Dictionary<int, QuantizedWeight> _groupedOutputWhole = new();
 
         /// <summary>The hash layer's [vocab, K] expert ids (<c>ffn_gate_tid2eid</c>, I32).</summary>
         private unsafe int[] ReadTokenExperts(int layer)
@@ -350,6 +354,7 @@ namespace TensorSharp.Models
             base.Dispose();
             foreach (QuantizedWeight q in _groupedOutputOwners) q.Dispose();
             _groupedOutputOwners.Clear();
+            _groupedOutputWhole.Clear();
         }
 
         // ---------------------------------------------------------------- hyper-connections

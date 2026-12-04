@@ -4858,6 +4858,19 @@ namespace TensorSharp.Models
                 return node;
             }
 
+            /// <summary>A quantized matrix the family holds itself (not a named model weight: the weight-loading passes never see
+            /// it twice) as a weight leaf with the given extents (its rows as a batch of matrices, ne0 unchanged): its bytes are
+            /// its device-cache key, as a named quantized weight's.</summary>
+            internal int QuantWeightAs(QuantizedWeight q, params long[] ne)
+            {
+                long elements = 1;
+                foreach (long n in ne) elements *= n;
+                if (ne.Length == 0 || ne[0] != q.Ne0 || elements != q.Ne0 * (q.RawBytes / NativeDequant.RowSize(q.GgmlType, q.Ne0)))
+                    throw Reject($"a quantized matrix [{q.Ne0}, ...] viewed as [{string.Join(", ", ne)}]");
+                IntPtr key = q.CacheKey != IntPtr.Zero ? q.CacheKey : q.Data;
+                return Leaf(GraphLeafRole.Weight, q.GgmlType, ne, key, q.RawBytes, q);
+            }
+
             /// <summary>An F32 weight viewed with the given extents (a vector as a [n, 1] matrix).</summary>
             public int WeightAs(string name, params long[] ne)
             {
