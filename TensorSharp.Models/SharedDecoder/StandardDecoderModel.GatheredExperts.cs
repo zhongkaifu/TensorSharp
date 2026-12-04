@@ -135,9 +135,11 @@ namespace TensorSharp.Models
             return plain.Method.DeclaringType == self && withContext.Method.DeclaringType == self;
         }
 
-        /// <summary>One rank's MoE block between its two exchanges: the router's routes and weights, the gathered activations'
-        /// node (this rank's shares in place, zeros elsewhere; after the exchange, every rank's), and the routed and shared widths.</summary>
-        private readonly record struct GatheredMoe(int Selected, int Weights, int Activations, long RoutedWidth, long SharedWidth, int Input);
+        /// <summary>One rank's MoE block between its two exchanges: the router's routes and weights, the activations (before the
+        /// exchange this rank's shares: the routed [ff / T · K, rows] and the shared expert's [ff_sh / T, rows] or -1; after it,
+        /// every rank's: [ff · K + ff_sh, rows]), and the routed and shared widths.</summary>
+        private readonly record struct GatheredMoe(int Selected, int Weights, int Activations, int SharedActivations, long RoutedWidth,
+            long SharedWidth, int Input);
 
         /// <summary>
         /// The first half of a gathered MoE block on one rank: the router (as <see cref="EmitMoe"/>'s), the rank's rows of each
@@ -148,7 +150,7 @@ namespace TensorSharp.Models
         private GatheredMoe EmitGatheredMoeShares(GraphStep step, int layer, int x)
         {
             string p = LayerName(layer, "");
-            int rows = step.Rows, k = ExpertsUsedOf(layer), degree = step.Degree, rank = step.ShardRank;
+            int rows = step.Rows, k = ExpertsUsedOf(layer), degree = step.Degree;
             ExpertRouter router = MoeRouter(layer);
             float limit = ExpertSwigluLimit(layer);
             int logits = step.MatMul(p + "ffn_gate_inp.weight", x);                                        // [E, rows]
@@ -165,18 +167,17 @@ namespace TensorSharp.Models
             }
             long share = RankExpertSet(p + "ffn_gate_exps.weight", step.Rank)?.Ne1 ?? throw new NotSupportedException(
                 $"{Config.Architecture} layer {layer}: the gathered expert layout needs the ranks' stacked expert slices.");
-            int laid = LayShare(step, step.Reshape(step.Cont(routed), share * k, rows), share, k, rank, degree, rows);   // [ff K, rows]
+            int mine = step.Reshape(step.Cont(routed), share * k, rows);                                    // [ff / T · K, rows]
             long sharedWidth = 0;
+            int sharedMine = -1;
             if (HasWeight(p + "ffn_gate_shexp.weight"))
             {
                 int sa = ClampedSwiglu(step, step.MatMul(p + "ffn_gate_shexp.weight", x), step.MatMul(p + "ffn_up_shexp.weight", x),
                     SharedExpertSwigluLimit(layer));                                                       // [ff_sh / T, rows]
-                long sharedShare = SharedExpertShareRows(p, step.Rank);
-                sharedWidth = sharedShare * degree;
-                laid = step.Op(GraphOp.Concat, stackalloc[] { laid, LayShare(step, step.Cont(sa), sharedShare, 1, rank, degree, rows) },
-                    stackalloc long[] { 0 });
+                sharedWidth = SharedExpertShareRows(p, step.Rank) * degree;
+                sharedMine = step.Cont(sa);
             }
-            return new GatheredMoe(selected, weights, laid, share * degree, sharedWidth, x);
+            return new GatheredMoe(selected, weights, mine, sharedMine, share * degree, sharedWidth, x);
         }
 
         /// <summary>The second half on one rank, after the exchange: the rank's rows of each selected expert's down product over the
@@ -185,7 +186,7 @@ namespace TensorSharp.Models
         private int EmitGatheredMoeRows(GraphStep step, int layer, in GatheredMoe moe)
         {
             string p = LayerName(layer, "");
-            int rows = step.Rows, k = ExpertsUsedOf(layer), degree = step.Degree, rank = step.ShardRank, hidden = Config.HiddenSize;
+            int rows = step.Rows, k = ExpertsUsedOf(layer), degree = step.Degree, hidden = Config.HiddenSize;
             const long f = sizeof(float);
             int act = step.Reshape(step.Cont(step.View2(moe.Activations, moe.RoutedWidth * k, rows, (moe.RoutedWidth * k + moe.SharedWidth) * f, 0)),
                 moe.RoutedWidth, k, rows);                                                                  // [ff, K, rows]
@@ -214,34 +215,94 @@ namespace TensorSharp.Models
                 }
                 output = step.Op(GraphOp.Add, output, shared);
             }
-            return LayShare(step, output, hiddenShare, 1, rank, degree, rows);                                // [hidden, rows]
+            return output;                                                                                // [hidden / T, rows]
         }
 
-        /// <summary><paramref name="x"/> [<paramref name="width"/> · <paramref name="groups"/>, rows] (each of its groups a rank's
-        /// share of a width of <paramref name="width"/> · degree) laid at the rank's place in each group with zeros elsewhere:
-        /// [width · degree · groups, rows].</summary>
-        private static int LayShare(GraphStep step, int x, long width, int groups, int rank, int degree, int rows)
+        /// <summary>
+        /// Every rank's share of a gathered layout, in one exchange: <paramref name="mine"/> holds this rank's shares
+        /// [<paramref name="width"/> · <paramref name="groups"/>, rows] (each group a rank's share of a width of
+        /// <paramref name="width"/> · degree). The exchange moves each rank's shares as one contiguous block of a
+        /// [width · groups · rows, degree] tensor (this rank's block in place, zeros elsewhere: <see cref="LayBlock"/>), summed
+        /// over the ranks - exact, every value held by one rank - and the all-reduce names that layout, so an executor may move
+        /// the blocks alone. Blocks rather than shares in place: a share in place is width-long runs, which a 512-row V4.1
+        /// prompt step moved at 6 GB/s (2 KB rows) against a block's full copy speed. The result is the summed blocks; every
+        /// rank's exchange is emitted before any rank reads one (<see cref="UnlayShares"/>): a session that runs the ranks'
+        /// ops as they are emitted runs a rank's readers of the sum when they arrive.
+        /// </summary>
+        private static int ExchangeShares(GraphStep step, int mine, long width, int groups, int degree)
         {
-            int shaped = step.Reshape(x, width, groups, rows);
-            long before = width * rank, after = width * (degree - 1 - rank), full = width * degree;
-            if (before + after == 0) return step.Reshape(shaped, full * groups, rows);
-            // [share | zeros] padded to the whole width; the zeros before the share are a view of that padding.
-            int padded = step.Op(GraphOp.Pad, stackalloc[] { shaped }, stackalloc long[] { before + after, 0, 0, 0 });
-            const long f = sizeof(float);
-            int laid = padded;
-            if (before > 0)
+            long block = width * groups * step.Rows;
+            return step.Op(GraphOp.AllReduce, stackalloc[] { LayBlock(step, mine, block, degree) },
+                stackalloc long[] { block, 1, degree, step.ShardRank });                                        // [block, degree]
+        }
+
+        /// <summary>The summed blocks of <see cref="ExchangeShares"/> as [width · degree · groups, rows]: every group's shares
+        /// in rank order.</summary>
+        private static int UnlayShares(GraphStep step, int summed, long width, int groups, int degree)
+            => UnlayBlocks(step, summed, width, groups, step.Rows, degree);
+
+        /// <summary><paramref name="mine"/> ([<paramref name="block"/>] values) as the step's rank's column of a
+        /// [<paramref name="block"/>, <paramref name="degree"/>] tensor, zeros elsewhere.</summary>
+        private static int LayBlock(GraphStep step, int mine, long block, int degree)
+        {
+            int flat = step.Reshape(step.Cont(mine), block);
+            int rank = step.ShardRank;
+            if (degree == 1) return step.Reshape(flat, block, 1);
+            // [mine | zeros] padded along the one axis; a later rank's zeros before its block are a view of that padding.
+            long total = block * degree;
+            int laid = step.Op(GraphOp.Pad, stackalloc[] { flat }, stackalloc long[] { total - block, 0, 0, 0 });   // [block · degree]
+            if (rank > 0)
             {
-                int zeros = step.Cont(step.View3(padded, before, groups, rows, full * f, full * groups * f, width * f));
-                int rest = step.Cont(step.View3(padded, width + after, groups, rows, full * f, full * groups * f, 0));
+                const long f = sizeof(float);
+                int zeros = step.View2(laid, rank * block, 1, total * f, block * f);
+                int rest = step.View2(laid, (degree - rank) * block, 1, total * f, 0);
                 laid = step.Op(GraphOp.Concat, stackalloc[] { zeros, rest }, stackalloc long[] { 0 });
             }
-            return step.Reshape(laid, full * groups, rows);
+            return step.Reshape(laid, block, degree);
         }
 
-        /// <summary><paramref name="x"/> [<paramref name="width"/>, rows] (a rank's share in rank order) laid at the step's rank's
-        /// place in a [width · <paramref name="degree"/>, rows] tensor with zeros elsewhere.</summary>
-        private static int LayRankShare(GraphStep step, int x, long width, int degree)
-            => LayShare(step, step.Cont(x), width, 1, step.ShardRank, degree, step.Rows);
+        /// <summary>[width · groups · rows, degree] blocks (rank r's [width, groups, rows] in column r) laid as
+        /// [width · degree · groups, rows]: within each group, the ranks' shares in rank order. One swap of two axes over
+        /// [width, groups · rows, degree] (no unit axis: a decode row's one-group blocks are already in that order).</summary>
+        private static int UnlayBlocks(GraphStep step, int blocks, long width, int groups, int rows, int degree)
+        {
+            long m = (long)groups * rows;
+            if (degree == 1 || m == 1) return step.Reshape(blocks, width * degree * groups, rows);
+            int shaped = step.Reshape(blocks, width, m, degree);
+            int laid = step.Cont(step.Permute(shaped, 0, 2, 1, 3));                                             // [width, degree, groups · rows]
+            return step.Reshape(laid, width * degree * groups, rows);
+        }
+
+        /// <summary>A gathered MoE block's activations (<see cref="EmitGatheredMoeShares"/>) in one exchange: the routed shares and
+        /// the shared expert's, one block a rank (<see cref="UnlayMoeActivations"/> lays the sum out).</summary>
+        private int ExchangeMoeActivations(GraphStep step, int layer, in GatheredMoe moe)
+        {
+            int degree = step.Degree, k = ExpertsUsedOf(layer), rows = step.Rows;
+            long share = moe.RoutedWidth / degree;
+            if (moe.SharedActivations < 0) return ExchangeShares(step, moe.Activations, share, k, degree);
+            long routedBlock = share * k * rows, sharedBlock = moe.SharedWidth / degree * rows, block = routedBlock + sharedBlock;
+            int mine = step.Op(GraphOp.Concat, stackalloc[] { step.Reshape(moe.Activations, routedBlock, 1), step.Reshape(moe.SharedActivations, sharedBlock, 1) },
+                stackalloc long[] { 0 });                                                                       // [routed + shared block, 1]
+            return step.Op(GraphOp.AllReduce, stackalloc[] { LayBlock(step, mine, block, degree) },
+                stackalloc long[] { block, 1, degree, step.ShardRank });                                        // [block, degree]
+        }
+
+        /// <summary>The summed activations of <see cref="ExchangeMoeActivations"/> as [ff · K + ff_sh, rows] (the routed groups,
+        /// then the shared expert's).</summary>
+        private int UnlayMoeActivations(GraphStep step, int layer, in GatheredMoe moe, int summed)
+        {
+            int degree = step.Degree, k = ExpertsUsedOf(layer), rows = step.Rows;
+            long share = moe.RoutedWidth / degree;
+            if (moe.SharedActivations < 0) return UnlayShares(step, summed, share, k, degree);
+            long sharedShare = moe.SharedWidth / degree, routedBlock = share * k * rows, sharedBlock = sharedShare * rows;
+            long block = routedBlock + sharedBlock;
+            const long f = sizeof(float);
+            int routedAll = step.Cont(step.View2(summed, routedBlock, degree, block * f, 0));
+            int sharedAll = step.Cont(step.View2(summed, sharedBlock, degree, block * f, routedBlock * f));
+            int routedLaid = UnlayBlocks(step, routedAll, share, k, rows, degree);                              // [ff · K, rows]
+            int sharedLaid = UnlayBlocks(step, sharedAll, sharedShare, 1, rows, degree);                        // [ff_sh, rows]
+            return step.Op(GraphOp.Concat, stackalloc[] { routedLaid, sharedLaid }, stackalloc long[] { 0 });
+        }
 
         /// <summary>The input width of a weight the ranks split by output rows (each rank's shard reads the whole input).</summary>
         private long ShardInputWidth(string name, int rank)
