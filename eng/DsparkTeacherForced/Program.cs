@@ -140,7 +140,19 @@ if (concurrent == 2 && fused)
     {
         var a = cased[i];
         var b = cased[(i + 1) % cased.Count];
-        CaseRun[] runs = RunFusedTogether(model, new[] { a.Prompt, b.Prompt }, new[] { a.Text, b.Text }, new[] { $"dstf{seq++}", $"dstf{seq++}" });
+        CaseRun[] runs;
+        try
+        {
+            runs = RunFusedTogether(model, new[] { a.Prompt, b.Prompt }, new[] { a.Text, b.Text }, new[] { $"dstf{seq++}", $"dstf{seq++}" });
+        }
+        catch (SequenceSlotUnavailableException e)
+        {
+            // The engine would hold the second request until the first finished: two at once do not fit this placement.
+            pairResults.Add(new { pair = $"{a.Name}+{b.Name}", refused = e.Message });
+            File.WriteAllText(outPath, JsonSerializer.Serialize(output));
+            Console.WriteLine($"[dstf] concurrent {a.Name}+{b.Name}: no slot for the second request ({e.Message})");
+            continue;
+        }
         pairResults.Add(new { pair = $"{a.Name}+{b.Name}", requests = new[] { Summarize(a.Name, a.Prompt, a.Text, a.PrefixOk, runs[0], null, 0),
             Summarize(b.Name, b.Prompt, b.Text, b.PrefixOk, runs[1], null, 0) } });
         File.WriteAllText(outPath, JsonSerializer.Serialize(output));
