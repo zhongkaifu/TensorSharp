@@ -7,8 +7,9 @@ DeepSeek V4 (`deepseek4`) or V4.1 (`deepseek41`) GGUF loads as the unified-runti
 of stage S4 (multi-turn prefix reuse with and without thinking, identical resends, concurrent requests) run through the real
 server, its OpenAI and Ollama routes, and the CLI. It sets the internal seam
 `DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily` before the host's entry point runs; no option, switch or environment
-variable of the shipped hosts reaches it. A `--draft-model` is refused (DSpark on the runtime is stage S6's), and V4.1's vision
-tower is stage S7's (`--mmproj none`). Stage S10 deletes the seam and this tool.
+variable of the shipped hosts reaches it. A `--draft-model` loads the DSpark drafter onto the shared block drafter's
+family-block backbone (stage S6; V4: `deepseek4-dspark`, V4.1: `deepseek41-dspark` or the 1017's `dflash` export), and V4.1's
+vision tower is stage S7's (`--mmproj none`). Stage S10 deletes the seam and this tool.
 
 Build it into the server's output directory, which holds the Web UI, the skills and the native libraries the hosts load from
 their base directory:

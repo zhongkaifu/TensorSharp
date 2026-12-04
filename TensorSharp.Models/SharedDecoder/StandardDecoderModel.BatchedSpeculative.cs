@@ -243,7 +243,7 @@ namespace TensorSharp.Models
                 GreedyIds = idsOut != null && GraphGreedyIds,
                 CaptureLayers = HasBlockFeatures && (featuresOut != null || keptFeatures != null) ? BlockFeatureLayers : Array.Empty<int>(),
                 CaptureFinal = !HasBlockFeatures && featuresOut != null,
-                RecurrentSnapshots = _anyRecurrent && window > 1,
+                RecurrentSnapshots = VerifyKeepsStateWindows && window > 1,
                 FollowDraft = follow,
                 DraftRows = follow != DraftFollow.None ? PrepareDraftFollow(slots[0], flat, media: false) : null,
             };

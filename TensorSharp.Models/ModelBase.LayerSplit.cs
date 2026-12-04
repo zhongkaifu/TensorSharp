@@ -17,6 +17,11 @@ public abstract partial class ModelBase
     /// PLE table, read from the mapping) does not - counted as the head's, it left the last of two A40s 10 of 48 layers.</summary>
     protected virtual bool CountsInLayerBalance(string tensorName) => true;
 
+    /// <summary>Bytes the last stage holds beside its layers and the head when the whole-layer balance is planned (a drafter
+    /// named for this load, attached after the plan on the head's stage: the 1017's 7.6 GB DSpark drafter left the last of
+    /// four A40s no memory for its programs).</summary>
+    protected virtual long LastStageExtraBalanceBytes => 0;
+
     /// <summary>Whether a whole-layer stage may start at <paramref name="layer"/> (default: any): a model whose layers read
     /// another's state within a step keeps them together.</summary>
     protected virtual bool LayerCutAllowed(int layer) => true;
@@ -43,6 +48,7 @@ public abstract partial class ModelBase
                 else head = checked(head + resident);
             }
             if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
+            head = checked(head + LastStageExtraBalanceBytes);
         }
         // Every planner keeps the model's cut rule (LayerCutAllowed) on every boundary, between nodes as between a node's
         // stages: the topology planner and the even split used to drop it, so a node boundary could separate a KV-shared layer

@@ -69,14 +69,20 @@ namespace TensorSharp.Models
 
         /// <summary>Load another GGUF's tensors under their own names (a separate MTP head file): mapped views stay
         /// owned by <paramref name="file"/>, which the caller keeps open for the model's life.</summary>
-        protected void LoadAdditionalWeights(GgufFile file)
+        protected void LoadAdditionalWeights(GgufFile file) => LoadAdditionalWeights(file, null);
+
+        /// <summary><see cref="LoadAdditionalWeights(GgufFile)"/> with each tensor under the name <paramref name="rename"/> gives
+        /// it (null: the tensor is not loaded): a drafter file's tensors in the trunk's own naming (a family-block drafter's stages
+        /// as layers past the stack), classified, stacked and placed as the trunk's own are. The file's single shard is read by
+        /// the tensors' offsets; mapped views stay owned by <paramref name="file"/>, which the caller keeps open.</summary>
+        protected void LoadAdditionalWeights(GgufFile file, Func<string, string> rename)
         {
             ArgumentNullException.ThrowIfNull(file);
-            var (f32, quant, quantBytes, _, _) = LoadTensorsFrom(file);
+            var (f32, quant, quantBytes, _, _) = LoadTensorsFrom(file, rename);
             Console.WriteLine($"  {System.IO.Path.GetFileName(file.FilePaths[0])}: {f32} F32 and {quant} quantized tensors ({quantBytes / 1024 / 1024} MB).");
         }
 
-        private (int F32, int Quant, long QuantBytes, long F32Bytes, long MappedBytes) LoadTensorsFrom(GgufFile file)
+        private (int F32, int Quant, long QuantBytes, long F32Bytes, long MappedBytes) LoadTensorsFrom(GgufFile file, Func<string, string> rename = null)
         {
             int countF32 = 0;
             int countQuant = 0;
@@ -86,9 +92,17 @@ namespace TensorSharp.Models
             bool tryMmap = CanUseFileMappedQuantizedWeights;
             foreach (var kv in file.Tensors)
             {
-                var info = kv.Value;
+                // The file reads by the stored tensor; the model keeps it under its own name (rename).
+                var stored = kv.Value;
+                var info = stored;
+                if (rename != null)
+                {
+                    string renamed = rename(stored.Name);
+                    if (renamed == null) continue;
+                    info = new GgufTensorInfo { Name = renamed, Shape = stored.Shape, Type = stored.Type, Offset = stored.Offset };
+                }
                 if (!ShouldLoadWeight(info)) continue;
-                long byteCount = file.GetTensorByteCount(info);
+                long byteCount = file.GetTensorByteCount(stored);
 
                 if (info.Type is GgmlTensorType.PQ2_0 or GgmlTensorType.PTQ1_0)
                 {
@@ -118,7 +132,7 @@ namespace TensorSharp.Models
                         if (baseName.EndsWith(".weight"))
                             baseName = baseName.Substring(0, baseName.Length - 7);
 
-                        if (tryMmap && file.TryGetTensorDataPointer(info, out IntPtr mappedTensorPtr))
+                        if (tryMmap && file.TryGetTensorDataPointer(stored, out IntPtr mappedTensorPtr))
                         {
                             for (int e = 0; e < numExperts; e++)
                             {
@@ -145,7 +159,7 @@ namespace TensorSharp.Models
                             // the cost of an extra strong reference held by the
                             // stacked weight (no memory duplication).
                             IntPtr bulkPtr = QuantizedWeight.AllocateBuffer(byteCount);
-                            file.ReadTensorDataToNative(info, bulkPtr, byteCount);
+                            file.ReadTensorDataToNative(stored, bulkPtr, byteCount);
 
                             var stacked = new StackedExpertWeights(
                                 bulkPtr, (int)info.Type, ne0, ne1, numExperts,
@@ -167,7 +181,7 @@ namespace TensorSharp.Models
                     }
                     else if (info.Type == GgmlTensorType.NVFP4 && WidensNvfp4ToF16(_backend))
                     {
-                        QuantizedWeight widened = LoadNvfp4AsF16(file, info, byteCount, ne0, ne1);
+                        QuantizedWeight widened = LoadNvfp4AsF16(file, stored, byteCount, ne0, ne1);
                         _quantWeights[info.Name] = widened;
                         countQuant++;
                         totalQuantBytes += widened.RawBytes;
@@ -176,7 +190,7 @@ namespace TensorSharp.Models
                     }
                     else
                     {
-                        if (tryMmap && file.TryGetTensorDataPointer(info, out IntPtr mappedTensorPtr))
+                        if (tryMmap && file.TryGetTensorDataPointer(stored, out IntPtr mappedTensorPtr))
                         {
                             _quantWeights[info.Name] = QuantizedWeight.CreateExternalView(
                                 mappedTensorPtr, byteCount, (int)info.Type, ne0, ne1, file);
@@ -185,7 +199,7 @@ namespace TensorSharp.Models
                         else
                         {
                             IntPtr ptr = QuantizedWeight.AllocateBuffer(byteCount);
-                            file.ReadTensorDataToNative(info, ptr, byteCount);
+                            file.ReadTensorDataToNative(stored, ptr, byteCount);
                             _quantWeights[info.Name] = new QuantizedWeight(ptr, byteCount, (int)info.Type, ne0, ne1);
                         }
                         countQuant++;
@@ -209,14 +223,14 @@ namespace TensorSharp.Models
 
                     if (info.Type == GgmlTensorType.F32)
                     {
-                        file.ReadTensorDataToFloat32Native(info, destPtr, numElements);
+                        file.ReadTensorDataToFloat32Native(stored, destPtr, numElements);
                     }
                     else
                     {
                         IntPtr tempPtr = QuantizedWeight.AllocateBuffer(byteCount);
                         try
                         {
-                            file.ReadTensorDataToNative(info, tempPtr, byteCount);
+                            file.ReadTensorDataToNative(stored, tempPtr, byteCount);
                             NativeDequant.DequantizeToFloat32Native((int)info.Type, tempPtr, destPtr, numElements);
                         }
                         finally { QuantizedWeight.FreeBuffer(tempPtr); }

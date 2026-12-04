@@ -138,15 +138,13 @@ namespace TensorSharp.Models
             long kRow = (long)hd * kvHeads * f;
             for (int il = 0; il < cfg.NumLayers; il++)
             {
-                string[] names = _dflashLayerNames[il];
-                int k = EmitDFlashHeads(step, names[DfAttnK], names[DfAttnKBias], g, kvHeads, rows, names[DfAttnKNorm], positionsNode);
-                int v = step.Reshape(DFlashProjection(step, names[DfAttnV], names[DfAttnVBias], g), hd, kvHeads, rows);
+                (int k, int v) = EmitDFlashContextKv(step, il, g, rows, positionsNode);
                 for (int s = 0; s < n; s++)
                 {
                     if (plan.Keep[s] <= 0) continue;
                     int count = step.Counts[s];
                     EmitDFlashRingWrite(step, il, step.View3(k, hd, kvHeads, count, hd * f, kRow, step.First[s] * kRow),
-                        step.View3(v, hd, kvHeads, count, hd * f, kRow, step.First[s] * kRow), count, ringRows[s], out _, out _,
+                        v < 0 ? -1 : step.View3(v, hd, kvHeads, count, hd * f, kRow, step.First[s] * kRow), count, ringRows[s], out _, out _,
                         plan.RingK[s][il], plan.RingV[s][il]);
                 }
             }

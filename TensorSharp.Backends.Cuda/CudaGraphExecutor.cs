@@ -3675,7 +3675,8 @@ namespace TensorSharp.Cuda
         /// steps (prompt chunks, verify windows, routes read on the host) take the executor's own path.
         /// </summary>
         protected override Tensor HostExperts(Tensor x, Value selected, Value weightValue, Value gateValue, Value upValue, Value downValue,
-            int layer, RunState run, int activation = 0, bool fusedGateUp = false, Value upScales = default, ExpertBiases biases = null)
+            int layer, RunState run, int activation = 0, bool fusedGateUp = false, Value upScales = default, ExpertBiases biases = null,
+            float clampLimit = 0f)
         {
             // The doorbell's and the staged paths' kernels run SwiGLU over separate gate and up stacks, or GPT-OSS's biased
             // clamped SwiGLU on the MoE engine (CudaMoe's oai); a fused GeGLU layer (Gemma 4) takes the executor's own path: its
@@ -3701,8 +3702,20 @@ namespace TensorSharp.Cuda
             }
             FlushTrades();
             HostExpertFallbacks++;
-            return base.HostExperts(x, selected, weightValue, gateValue, upValue, downValue, layer, run, activation, fusedGateUp, upScales, biases);
+            // DeepSeek V4.1's clamped SwiGLU (activation 4): the doorbell's and the staged paths' kernels have no clamps, so its
+            // layers take the executor's own path (device routes through the generic ops, host routes on the host kernel).
+            if (activation == 4 && !_clampedHostExpertsWarned)
+            {
+                _clampedHostExpertsWarned = true;
+                Console.Error.WriteLine("[cuda] host experts with the clamped SwiGLU (DeepSeek V4.1) do not take the doorbell or the staged "
+                    + "expert paths, which have no clamps: those layers run on the executor's generic path.");
+            }
+            return base.HostExperts(x, selected, weightValue, gateValue, upValue, downValue, layer, run, activation, fusedGateUp, upScales, biases,
+                clampLimit);
         }
+
+        /// <summary>The executor's one warning that clamped SwiGLU host experts take its generic path.</summary>
+        private bool _clampedHostExpertsWarned;
 
         /// <summary>GPT-OSS's expert biases as the MoE engine reads them (device F32 rows, [ff, E], [ff, E], [hidden, E]), or
         /// null: no biases, or biases the device does not hold as such (the executor's own path then runs the layer).</summary>

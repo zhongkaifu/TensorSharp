@@ -181,7 +181,7 @@ namespace TensorSharp.Models
                 return null;
             if (_dflashRingCarry == null)
             {
-                _dflashRingCarry = new Tensor(_allocator, DType.Float32, _dflash.FeatureSize);
+                _dflashRingCarry = new Tensor(DFlashRingAllocator, DType.Float32, _dflash.FeatureSize);
                 Ops.Fill(_dflashRingCarry, 0f);
             }
             return _dflashRingCarry;
@@ -525,8 +525,8 @@ namespace TensorSharp.Models
             var ring = new DFlashRing { K = new Tensor[cfg.NumLayers], V = new Tensor[cfg.NumLayers] };
             for (int il = 0; il < cfg.NumLayers; il++)
             {
-                ring.K[il] = new Tensor(_allocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
-                ring.V[il] = new Tensor(_allocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
+                ring.K[il] = new Tensor(DFlashRingAllocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
+                ring.V[il] = new Tensor(DFlashRingAllocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
                 // Finite bytes for the same reason as the model's ring (see LoadDFlashDraftWeights).
                 Ops.Fill(ring.K[il], 0f);
                 Ops.Fill(ring.V[il], 0f);

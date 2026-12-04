@@ -972,7 +972,9 @@ namespace tsg
         float oai_alpha = 1.702f;
         float oai_limit = 7.0f;
         // activation 0 only: > 0 clamps before silu(gate) * up as DeepSeek V4.1 does
-        // (gate to (-inf, limit], up to [-limit, limit]); the host decode kernel honours it.
+        // (gate to (-inf, limit], up to [-limit, limit]); the host decode kernel and the
+        // general host evaluation (moe_ffn_host_experts) honour it, the accelerator tiers
+        // do not (the graph builder keeps a clamped layer off them).
         float swiglu_limit = 0.0f;
 
         int num_experts = 0;
@@ -1318,7 +1320,10 @@ namespace tsg
         bool allow_device_stream = true,
         // activation 3 only: each route's scale of its up product before the
         // square, F32 [seq_len, n_used] as routing_weights; null for none.
-        const float* route_up_scales = nullptr);
+        const float* route_up_scales = nullptr,
+        // activation 0 only: > 0 clamps the gate to (-inf, limit] and the up
+        // product to [-limit, limit] first (HostMoeSegment::swiglu_limit).
+        float swiglu_limit = 0.0f);
 
     // ------------------------------------------------------------------
     // Host page-locking for the streamed-expert path (see ggml_ops_host_pin.cu)
