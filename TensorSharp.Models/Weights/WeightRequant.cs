@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 
 namespace TensorSharp.Models
@@ -88,6 +89,74 @@ namespace TensorSharp.Models
 
         /// <summary>Bytes of a Q8_0 matrix of <paramref name="rows"/> rows of <paramref name="cols"/> values (a multiple of 32).</summary>
         public static long Q8_0Bytes(long rows, long cols) => rows * (cols / 32) * 34;
+
+        internal readonly record struct MatrixLayout(string Name, long Columns, long Rows);
+
+        /// <summary>Replace a group of host-owned dictionary entries with Q8_0 before device residency.
+        /// Every entry must be an unscaled, contiguous BF16 or Q8_0 matrix of the requested shape.
+        /// A caller that packs the group as one projection can then copy all rows in a single format.
+        /// The loader must exclusively own these entries and call before registering weight transforms.</summary>
+        internal static unsafe (int Count, long Before, long After) ConvertBf16GroupToQ8_0(
+            Dictionary<string, QuantizedWeight> weights, ReadOnlySpan<MatrixLayout> layouts)
+        {
+            var sources = new QuantizedWeight[layouts.Length];
+            for (int i = 0; i < layouts.Length; i++)
+            {
+                var layout = layouts[i];
+                if (!weights.TryGetValue(layout.Name, out QuantizedWeight source) || !source.HasHostData || source.Scale != 1f
+                    || source.Ne0 != layout.Columns || source.Ne1 != layout.Rows || source.Ne1 <= 0
+                    || source.Ne0 <= 0 || source.Ne0 > long.MaxValue / sizeof(ushort) || source.Ne0 % 32 != 0
+                    || Array.IndexOf(sources, source, 0, i) >= 0)
+                    return default;
+                long rowBytes = source.GgmlType switch
+                {
+                    GgmlTypeBf16 => source.Ne0 * sizeof(ushort),
+                    GgmlTypeQ8_0 => Q8_0Bytes(1, source.Ne0),
+                    _ => 0
+                };
+                if (rowBytes == 0 || source.RawBytes % rowBytes != 0 || source.RawBytes / rowBytes != source.Ne1)
+                    return default;
+                sources[i] = source;
+            }
+
+            int count = 0;
+            long before = 0, after = 0;
+            var replacements = new QuantizedWeight?[layouts.Length];
+            try
+            {
+                for (int i = 0; i < layouts.Length; i++)
+                {
+                    QuantizedWeight source = sources[i];
+                    if (source.GgmlType == GgmlTypeQ8_0) continue;
+                    long bytes = Q8_0Bytes(1, source.Ne0) * source.Ne1;
+                    IntPtr pointer = QuantizedWeight.AllocateBuffer(bytes);
+                    try
+                    {
+                        Bf16ToQ8_0((ushort*)source.Data, (byte*)pointer, source.Ne1, source.Ne0);
+                        replacements[i] = new QuantizedWeight(pointer, bytes, GgmlTypeQ8_0, source.Ne0, source.Ne1);
+                    }
+                    catch
+                    {
+                        QuantizedWeight.FreeBuffer(pointer);
+                        throw;
+                    }
+                    count++;
+                    before += source.RawBytes;
+                    after += bytes;
+                }
+            }
+            catch
+            {
+                foreach (QuantizedWeight? weight in replacements) weight?.Dispose();
+                throw;
+            }
+
+            for (int i = 0; i < layouts.Length; i++)
+                if (replacements[i] is { } replacement) weights[layouts[i].Name] = replacement;
+            for (int i = 0; i < layouts.Length; i++)
+                if (replacements[i] != null) sources[i].Dispose();
+            return (count, before, after);
+        }
 
         /// <summary>BF16 rows to Q8_0 rows, as ggml's quantize_row_q8_0_ref: per 32 values d = max|x| / 127,
         /// q = round(x / d) (half away from zero), d stored as F16. <paramref name="cols"/> must be a multiple of 32.</summary>

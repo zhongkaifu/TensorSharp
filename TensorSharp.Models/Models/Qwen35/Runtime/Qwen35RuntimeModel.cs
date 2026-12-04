@@ -158,6 +158,7 @@ namespace TensorSharp.Models
         /// the rotated weights, fused QKV and gate/up included (the GGML graph builder rotates their inputs).</summary>
         protected override void PrepareLoadedWeights()
         {
+            RequantizeCudaRecurrentProjections();
             // Coefficient vectors a converter stored as matrices ([n, 1]; an hc norm as [n, hc]) bind as the flat vectors
             // the graph multiplies by.
             foreach (string name in new List<string>(_weights.Keys))

@@ -132,6 +132,13 @@ most heavily optimized model in TensorSharp:
 All three GGUF arch keys (`qwen35`, `qwen35moe`, `qwen3next`) load through the
 same `Qwen35RuntimeModel` (§ 7); the MoE variants add routed experts to its FFN.
 
+`TS_QWEN35_CUDA_Q8_RECURRENT=1` enables load-time conversion of eligible
+BF16 GatedDeltaNet projections to Q8_0 on single-device `ggml_cuda` for
+`qwen35` and `qwen35moe`. The input projections convert together so the
+loader can pack their rows in one type. The setting is off by default and
+can change output tokens. PRISM checkpoints use their original projection
+formats.
+
 ## 2. Model architecture
 
 ```

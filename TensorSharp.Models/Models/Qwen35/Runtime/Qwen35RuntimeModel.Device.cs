@@ -62,8 +62,7 @@ namespace TensorSharp.Models
         /// </summary>
         private void PackInProjection(int layer, int ranks, int rankOffset, int degree, Func<int, IAllocator> allocatorOf)
         {
-            string p = $"blk.{layer}.";
-            string[] sources = { p + "attn_qkv.weight", p + "attn_gate.weight", p + "ssm_beta.weight", p + "ssm_alpha.weight" };
+            string[] sources = InProjSources(layer);
             Func<int, int[]>[] rowsOf =
             {
                 r => QkvChannelsOf(r, degree), r => ValueChannelsOf(r, degree),
