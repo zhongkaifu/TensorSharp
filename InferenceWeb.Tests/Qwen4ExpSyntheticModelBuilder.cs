@@ -60,13 +60,14 @@ internal static class Qwen4ExpSyntheticModelBuilder
     /// gate/up and down projections, and
     /// <paramref name="expertDownGain"/> scales the routed down projection's update (a quarter by default,
     /// as every block's output projection). <paramref name="expertFf"/> widens the experts (a multiple of
-    /// 256 lets the down projection take a 256-value block format).</summary>
+    /// 256 lets the down projection take a 256-value block format).
+    /// <paramref name="recurrentGateType"/> can match the QKV and Z projection type to exercise their single packed product.</summary>
     public static string Write(string path, int indexerTopK = 16, int contextLength = 4096, bool q2kxlExperts = false,
         GgmlType pleConvType = GgmlType.F32, GgmlType ssmConvType = GgmlType.F32,
         GgmlType? matrixNormType = null, bool qsa = true, int expertCount = Experts, int expertUsedCount = ExpertsUsed,
         int hiddenSize = Hidden, bool q4kxlExperts = false, bool tiedOutput = false, GgmlType? expertDownType = null,
         float expertDownGain = 0.25f, GgmlType? expertGateUpType = null, int expertFf = ExpertFf, GgmlType routerType = GgmlType.F32,
-        GgmlType projectionType = GgmlType.Q8_0)
+        GgmlType projectionType = GgmlType.Q8_0, GgmlType recurrentGateType = GgmlType.F32)
     {
         if (expertCount < 1 || expertUsedCount < 1 || expertUsedCount > expertCount)
             throw new System.ArgumentOutOfRangeException(nameof(expertUsedCount), "Expert counts must be positive, and selected experts cannot exceed total experts.");
@@ -153,8 +154,8 @@ internal static class Qwen4ExpSyntheticModelBuilder
             {
                 t.Add(Proj(p + "attn_qkv.weight", hiddenSize, convDim));
                 t.Add(Proj(p + "attn_gate.weight", hiddenSize, valueDim));
-                t.Add(Proj(p + "ssm_alpha.weight", hiddenSize, VHeads, GgmlType.F32));
-                t.Add(Proj(p + "ssm_beta.weight", hiddenSize, VHeads, GgmlType.F32));
+                t.Add(Proj(p + "ssm_alpha.weight", hiddenSize, VHeads, recurrentGateType));
+                t.Add(Proj(p + "ssm_beta.weight", hiddenSize, VHeads, recurrentGateType));
                 t.Add(Conv(p + "ssm_conv1d.weight", ssmConvType, ssmConvKernel, convDim));
                 t.Add(Gen(p + "ssm_dt.bias", 0.5f, VHeads));
                 // ssm_a ships pre-negated (-exp(A_log)): the recurrence decays.

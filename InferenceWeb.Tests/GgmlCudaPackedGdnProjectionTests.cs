@@ -13,6 +13,7 @@ public sealed class GgmlCudaPackedGdnProjectionTests
 {
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData(256)]
+    [InlineData(690)]
     [InlineData(1024)]
     public unsafe void PackedQ8ProductMatchesTheFourSlicesAtPrefillWidths(int rows)
     {

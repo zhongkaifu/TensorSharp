@@ -45,6 +45,62 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     public void RaggedShortGdnPrefillFallbackRetainsSequenceStatesOnCpu()
         => AssertRaggedShortGdnPrefill(BackendType.GgmlCpu, expectServed: false);
 
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void PackedRaggedGdnPrefillMatchesSplitProjectionAndContinuationOnCuda(bool q8Gates, bool flat)
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-packed-prefill.gguf"), indexerTopK: 64,
+            recurrentGateType: q8Gates ? SyntheticGguf.GgmlType.Q8_0 : SyntheticGguf.GgmlType.F32);
+        int[][] counts =
+        [
+            [26, 63, 29, 41, 57, 48, 38, 36, 52, 58, 40, 44, 49, 33, 50, 26],
+            [67, 30, 54, 33, 43, 27, 36, 64, 31, 58, 26, 53, 40, 39, 59, 30],
+            [1, 63, 29, 41, 57, 48, 38, 36, 52, 58, 40, 44, 49, 33, 50, 26],
+            Enumerable.Repeat(1, 16).ToArray(),
+        ];
+
+        float[][] Run(bool pack)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda)
+            {
+                CudaGdnPrefillForTests = true,
+                CudaGdnPrefillNormForTests = flat,
+                CudaGdnPackedRaggedPrefillForTests = pack,
+            };
+            var executor = Assert.IsType<GgmlGraphExecutor>(model.GraphExecutorForTests);
+            // Set both CUDA convolution flags to exercise packing on this model; without them the test checks fallback.
+            bool packedAvailable = pack && q8Gates && executor.Capabilities.PrefillCausalConvSilu
+                && executor.Capabilities.PrefillCausalConvL2Norm;
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            string[] ids = Enumerable.Range(0, 16).Select(s => $"slot-{s}").ToArray();
+            foreach (string id in ids) unified.EnsureSequenceSlot(id, 256);
+            var logits = new float[ids.Length][];
+            var starts = new int[ids.Length];
+            var output = new List<float[]>();
+            for (int step = 0; step < counts.Length; step++)
+            {
+                int[][] tokens = counts[step].Select((count, slot) => Enumerable.Range(0, count)
+                    .Select(i => 3 + (i * 19 + slot * 13 + starts[slot] * 29) % 240).ToArray()).ToArray();
+                long scanned = executor.DeltaNetPrefillRegionsServed;
+                int packed = model.PackedRaggedPrefillLayersForTests;
+                Assert.True(unified.TryForwardUnified(ids, tokens, starts, logits));
+                Assert.Equal(step is 0 or 2, executor.DeltaNetPrefillRegionsServed > scanned);
+                Assert.Equal(packedAvailable && step < 2, model.PackedRaggedPrefillLayersForTests > packed);
+                output.AddRange(logits.Select(row => (float[])row.Clone()));
+                for (int s = 0; s < starts.Length; s++) starts[s] += counts[step][s];
+            }
+            return output.ToArray();
+        }
+
+        float[][] reference = Run(pack: false), packed = Run(pack: true);
+        // A different product tile can change the FP32 sum and a later layer's activation quantization.
+        AssertClose(reference, packed, 3e-3, "C16 packed Qwen4 prefill and continuation");
+        Assert.Equal(reference.Select(row => Array.IndexOf(row, row.Max())), packed.Select(row => Array.IndexOf(row, row.Max())));
+    }
+
     private void AssertRaggedShortGdnPrefill(BackendType backend, bool expectServed, bool qwen35 = false)
     {
         using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
