@@ -360,6 +360,11 @@ namespace TensorSharp.Models
             /// <summary>The step's results, in the order they were declared (GraphStep.Output).</summary>
             public float[][] Outputs => Plan.Outputs;
 
+            /// <summary>The sliding-window masks (their nodes) the built program reads; null where its step registered none. A
+            /// step that finds this graph by its signature (a hash-only trace: no program of its own, the same node numbers)
+            /// asks it which of its masks are read (<see cref="GraphStep.SlidingFloorInWindow"/>).</summary>
+            public HashSet<int> ReadNodes { get; init; }
+
             public void Dispose() => Plan.Dispose();
         }
 
@@ -2002,6 +2007,7 @@ namespace TensorSharp.Models
                     {
                         _graphLru.Remove(step.Signature);
                         _graphLru.AddFirst(step.Signature);
+                        step.AdoptReads(graph);
                         GraphReplays++;
                     }
                     else
@@ -3264,6 +3270,7 @@ namespace TensorSharp.Models
                     {
                         _rankGraphLru.Remove(key);
                         _rankGraphLru.AddFirst(key);
+                        for (int r = 0; r < ranks; r++) steps[r].AdoptReads(plans[r]);
                         GraphReplays++;
                     }
                     else
@@ -5192,11 +5199,15 @@ namespace TensorSharp.Models
             }
 
             /// <summary>Whether the built program reads node <paramref name="node"/> (an op's or a region's operand, or what an
-            /// effect, output or alias names); true while no program is built.</summary>
-            private bool ProgramReads(int node)
+            /// effect, output or alias names): this step's own program, or the program of the graph a hash-only trace found by
+            /// its signature (<see cref="AdoptReads"/>); true while neither is known.</summary>
+            private bool ProgramReads(int node) => (_adoptedReads ?? BuiltReads()) is not { } read || read.Contains(node);
+
+            /// <summary>The nodes this step's own program reads, or null before it is built.</summary>
+            private HashSet<int> BuiltReads()
             {
                 GraphProgram program = Program;
-                if (program == null) return true;
+                if (program == null) return null;
                 if (!ReferenceEquals(_readNodesOf, program))
                 {
                     var read = new HashSet<int>();
@@ -5208,11 +5219,29 @@ namespace TensorSharp.Models
                     _readNodes = read;
                     _readNodesOf = program;
                 }
-                return _readNodes.Contains(node);
+                return _readNodes;
             }
 
+            /// <summary>The sliding-window masks this step's program reads, which a graph built from it keeps
+            /// (<see cref="CachedGraph.ReadNodes"/>); null where the step registered none.</summary>
+            private HashSet<int> BandMaskReads()
+            {
+                HashSet<int> read = null;
+                for (int i = 0; i < _inputMeta.Count; i++)
+                    if (_inputMeta[i].Kind == InputKind.DecodeMask && _inputMeta[i].Band > 0)
+                    {
+                        read ??= new HashSet<int>();
+                        if (ProgramReads(_inputs[i])) read.Add(_inputs[i]);
+                    }
+                return read;
+            }
+
+            /// <summary>A hash-only trace that found <paramref name="graph"/> by its signature takes the masks its program read
+            /// (the same node numbers: the signature covers every node and operand).</summary>
+            internal void AdoptReads(CachedGraph graph) => _adoptedReads = graph?.ReadNodes;
+
             private GraphProgram _readNodesOf;
-            private HashSet<int> _readNodes;
+            private HashSet<int> _readNodes, _adoptedReads;
 
             /// <summary>A causal F16 mask [start + count, count] for a chunk of sequence <paramref name="sequence"/> (-1: any)
             /// continuing at <paramref name="start"/>.</summary>
@@ -5644,7 +5673,7 @@ namespace TensorSharp.Models
                 if (!_record) throw new InvalidOperationException("a hash-only trace cannot be built");
                 GraphProgram program = _b.ToProgram(replayable, reorder);
                 Program = program;
-                return new CachedGraph { Plan = _m.GraphExecutor.Compile(program) };
+                return new CachedGraph { Plan = _m.GraphExecutor.Compile(program), ReadNodes = BandMaskReads() };
             }
 
             /// <summary>Compile this rank's recorded program for rank <paramref name="rank"/> of its stage (<see cref="RankRunner"/>).</summary>
@@ -5653,7 +5682,7 @@ namespace TensorSharp.Models
                 if (!_record) throw new InvalidOperationException("a hash-only trace cannot be built");
                 GraphProgram program = _b.ToProgram(replayable, false);
                 Program = program;
-                return new CachedGraph { Plan = runner.Compile(program, rank) };
+                return new CachedGraph { Plan = runner.Compile(program, rank), ReadNodes = BandMaskReads() };
             }
 
             /// <summary>Run <paramref name="plan"/> on this step's inputs, counted in the <see cref="StepCensus"/>.</summary>
