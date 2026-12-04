@@ -56,29 +56,29 @@ namespace TensorSharp.Models
         /// moved a layer onto stage 1 of four A40s, whose 1.1 GB left fitted no second DSpark request's slot where the legacy
         /// served four at once.</remarks>
         protected override long LayerBalanceBytes(string tensorName, long residentBytes)
-        {
-            if (IsHostOnlyWeight(tensorName)) return 0;
-            if (MoeOffload.IsOffloadedExpertWeightName(tensorName) && StreamsHostExpertsInGroups(tensorName))
-                return Math.Min(residentBytes, HostExpertGroupStagingBytes / 3);   // a group's gate, up and down
-            return residentBytes;
-        }
+            => IsHostOnlyWeight(tensorName) ? 0
+                : _gguf == null ? residentBytes : ExpertBalanceBytes(_gguf.Tensors, tensorName, residentBytes, _backend, MoeOffload);
 
         /// <summary>The bound of a group's stacks when a prompt chunk streams an offloaded layer's experts a group at a time
         /// (ggml_ops_moe.cpp, kGroupedStagingBytes).</summary>
-        private const long HostExpertGroupStagingBytes = 512L << 20;
+        internal const long HostExpertGroupStagingBytes = 512L << 20;
 
-        /// <summary>Whether the layer of the offloaded expert stack <paramref name="tensorName"/> streams its prompt chunks a
-        /// group of experts at a time (moe_ffn_stream_grouped_impl's layouts: ggml_cuda or ggml_vulkan, separate gate and up
-        /// stacks, no expert biases; a stack within the bound is staged whole, its bytes no more than the bound).</summary>
-        private bool StreamsHostExpertsInGroups(string tensorName)
+        /// <summary>What a tensor of a checkpoint (<paramref name="tensors"/>) weighs in the layer balance under
+        /// <paramref name="offload"/> on <paramref name="backend"/>: an offloaded expert stack whose layer streams its prompt chunks
+        /// a group of experts at a time (moe_ffn_stream_grouped_impl's layouts: ggml_cuda or ggml_vulkan, separate gate and up
+        /// stacks, no expert biases) weighs at most a third of <paramref name="stagingBytes"/> (a group's gate, up and down);
+        /// every other tensor its <paramref name="residentBytes"/>.</summary>
+        internal static long ExpertBalanceBytes(IReadOnlyDictionary<string, GgufTensorInfo> tensors, string tensorName, long residentBytes,
+            BackendType backend, MoeCpuOffloadPolicy offload, long stagingBytes = HostExpertGroupStagingBytes)
         {
-            if (_backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan) || _gguf == null
+            if (!offload.IsOffloadedExpertWeightName(tensorName) || backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan)
                 || !LayerSplitPlan.TryGetLayer(tensorName, out int layer))
-                return false;
+                return residentBytes;
             string prefix = $"blk.{layer}.";
-            return _gguf.Tensors.ContainsKey(prefix + "ffn_gate_exps.weight") && _gguf.Tensors.ContainsKey(prefix + "ffn_up_exps.weight")
-                && !_gguf.Tensors.ContainsKey(prefix + "ffn_gate_exps.bias") && !_gguf.Tensors.ContainsKey(prefix + "ffn_up_exps.bias")
-                && !_gguf.Tensors.ContainsKey(prefix + "ffn_down_exps.bias");
+            bool grouped = tensors.ContainsKey(prefix + "ffn_gate_exps.weight") && tensors.ContainsKey(prefix + "ffn_up_exps.weight")
+                && !tensors.ContainsKey(prefix + "ffn_gate_exps.bias") && !tensors.ContainsKey(prefix + "ffn_up_exps.bias")
+                && !tensors.ContainsKey(prefix + "ffn_down_exps.bias");
+            return grouped ? Math.Min(residentBytes, stagingBytes / 3) : residentBytes;
         }
 
         /// <summary>The drafter named for this load lands on the head's stage (<see cref="_pendingDraftBytes"/>).</summary>
