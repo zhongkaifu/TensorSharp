@@ -127,7 +127,7 @@ namespace TensorSharp.Models
             Console.WriteLine(_mesh.Stages == 1
                 ? $"  Tensor parallelism: each of {tp} devices runs its shard of every step as a graph, in lockstep."
                 : $"  Hybrid parallelism: each of {_mesh.Stages} whole-layer stages runs its layers as per-rank graphs over its {tp} devices " +
-                  $"({string.Join(", ", Enumerable.Range(0, _mesh.Stages).Select(s => $"stage {s}: {Enumerable.Range(0, Config.NumLayers).Count(l => _mesh.StageOf(l) == s)} layers"))}).");
+                  $"({string.Join(", ", Enumerable.Range(0, _mesh.Stages).Select(s => $"stage {s}: {Enumerable.Range(0, Config.NumLayers).Count(l => PipelineStageOf(l) == s)} layers"))}).");
         }
 
         /// <summary>
