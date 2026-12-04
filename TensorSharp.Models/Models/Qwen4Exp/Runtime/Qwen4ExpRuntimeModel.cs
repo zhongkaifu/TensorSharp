@@ -984,11 +984,7 @@ namespace TensorSharp.Models
                 }
                 if (!base.ResetInPlace()) return false;
                 ClearInPlace(PleConv);
-                _count = _next = 0;
-                ClearRing();
-                _stale = false;
-                _lastStart = -1;
-                WriteTokens();
+                ResetTokenHistory();
                 return true;
             }
 
@@ -996,6 +992,11 @@ namespace TensorSharp.Models
             {
                 if (PleConv == null) return;   // the base constructor resets before this one ran
                 Clear(PleConv);
+                ResetTokenHistory();
+            }
+
+            internal void ResetTokenHistory()
+            {
                 _count = _next = 0;
                 ClearRing();
                 _stale = false;

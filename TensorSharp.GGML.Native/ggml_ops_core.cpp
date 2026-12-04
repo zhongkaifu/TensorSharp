@@ -4417,6 +4417,75 @@ TSG_EXPORT int TSGgml_UploadHostBufferRanges(void* ptr, const std::int64_t* offs
     return 0;
 }
 
+// A recycled slot keeps its graph-bound addresses. Clear the existing mirrors, including
+// independently bound state views, without uploading their host zeros or replacing buffers.
+// The caller also resets the host bytes; a missing mirror will bind from those bytes later.
+TSG_EXPORT int TSGgml_ZeroCachedCudaCopies(void* const* keys, const std::int64_t* lengths, int count)
+{
+#if defined(TSG_GGML_USE_CUDA) && defined(GGML_USE_CUDA)
+    if (keys == nullptr || lengths == nullptr || count <= 0 || g_backend == nullptr
+        || tsg::g_device_count.load(std::memory_order_acquire) != 1 || !ggml_backend_is_cuda(g_backend))
+        return 0;
+    try
+    {
+        tsg::host_read_barrier();
+        ggml_backend_buffer_type_t type = ggml_backend_get_default_buffer_type(g_backend);
+        std::vector<std::pair<void*, std::size_t>> ranges;
+        ranges.reserve(static_cast<std::size_t>(count));
+        std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+        for (int i = 0; i < count; ++i)
+        {
+            if (keys[i] == nullptr || lengths[i] <= 0)
+                return 0;
+            auto it = g_host_buffer_cache.find(keys[i]);
+            if (it == g_host_buffer_cache.end())
+                continue;
+            const auto& entry = it->second;
+            const auto bytes = static_cast<std::uint64_t>(lengths[i]);
+            if (entry.mode != tsg::CachedBufferMode::DeviceCopy || entry.buffer == nullptr
+                || bytes > entry.bytes || ggml_backend_buffer_get_type(entry.buffer) != type)
+                return 0;
+            const std::size_t size = ggml_backend_buffer_get_size(entry.buffer);
+            auto* base = static_cast<char*>(ggml_backend_buffer_get_base(entry.buffer));
+            if (base == nullptr || entry.offset > size || bytes > size - entry.offset)
+                return 0;
+            ranges.emplace_back(base + entry.offset, static_cast<std::size_t>(bytes));
+        }
+        if (ranges.empty())
+            return 1;
+
+        // All cached entries were allocated by the same device buffer type. Resolve its CUDA
+        // ordinal from a resident address, independent of the calling thread's current device.
+        cudaPointerAttributes attributes{};
+        int previous = -1;
+        if (cudaPointerGetAttributes(&attributes, ranges.front().first) != cudaSuccess
+            || (attributes.type != cudaMemoryTypeDevice && attributes.type != cudaMemoryTypeManaged)
+            || attributes.device < 0 || cudaGetDevice(&previous) != cudaSuccess)
+            return 0;
+        if (attributes.device != previous && cudaSetDevice(attributes.device) != cudaSuccess)
+            return 0;
+
+        bool ok = true;
+        for (const auto& [address, bytes] : ranges)
+        {
+            if (cudaMemsetAsync(address, 0, bytes, cudaStreamPerThread) == cudaSuccess)
+                continue;
+            ok = false;
+            break;
+        }
+        // Drain any launched clears before handing control back to the regular reset on error.
+        ok &= cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess;
+        if (attributes.device != previous)
+            ok &= cudaSetDevice(previous) == cudaSuccess;
+        return ok ? 1 : 0;
+    }
+    catch (...) { return 0; }
+#else
+    (void)keys; (void)lengths; (void)count;
+    return 0;
+#endif
+}
+
 // Copy row ranges into a host-keyed device copy, creating it WITHOUT uploading its
 // own host bytes when absent. The source is either another key's resident device
 // copy (src_is_host == false) or host memory (src_is_host == true). Either way the

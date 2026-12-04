@@ -224,11 +224,15 @@ namespace TensorSharp.Models
                     foreach (RecurrentState s in layer) s?.Reset();
         }
 
+        /// <summary>Resets a slot's recurrent layers in a single operation when the family and backend support it.</summary>
+        protected virtual bool TryResetRecurrentStatesInPlace(RecurrentState[][] states) => false;
+
         /// <summary><see cref="RecurrentState.ResetInPlace"/> for every state; false when any dropped its device copies.</summary>
-        private static bool ResetStatesInPlace(RecurrentState[][] states)
+        private bool ResetStatesInPlace(RecurrentState[][] states)
         {
             bool kept = true;
             if (states == null) return kept;
+            if (TryResetRecurrentStatesInPlace(states)) return true;
             foreach (RecurrentState[] layer in states)
                 if (layer != null)
                     foreach (RecurrentState s in layer)

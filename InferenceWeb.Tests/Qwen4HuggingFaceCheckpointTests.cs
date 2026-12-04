@@ -134,6 +134,35 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
         AssertDecode(model, quantized: false);
     }
 
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void RecycledCudaSlotMatchesAFreshSlot()
+    {
+        _env.Set("TS_KV_HOLDER_POOL_MAX", "1");
+        using ModelBase model = ModelBase.Create(Fixture(quantized: true), BackendType.GgmlCuda);
+        var runtime = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+
+        runtime.EnsureSequenceSlot("old", 16);
+        float[] old = Forward("old", [0, 1, 3, 0], 0);
+        Forward("old", [2], 4);
+        runtime.OnSequenceReleased("old");
+        Assert.Single(runtime.PooledCapacitiesForTests);
+
+        runtime.EnsureSequenceSlot("recycled", 16);
+        Assert.Empty(runtime.PooledCapacitiesForTests);
+        runtime.EnsureSequenceSlot("new", 16);
+        float[] fresh = Forward("new", [2, 1, 0, 2], 0);
+        Assert.False(old.AsSpan().SequenceEqual(fresh));
+        Assert.Equal(fresh, Forward("recycled", [2, 1, 0, 2], 0));
+        Assert.Equal(Forward("new", [1], 4), Forward("recycled", [1], 4));
+
+        float[] Forward(string requestId, int[] tokens, int start)
+        {
+            var logits = new float[1][];
+            Assert.True(runtime.TryForwardUnified([requestId], [tokens], [start], logits));
+            return (float[])logits[0].Clone();
+        }
+    }
+
     private static void AssertDecode(ModelBase model, bool quantized)
     {
         var runtime = Assert.IsType<Qwen4ExpRuntimeModel>(model);
