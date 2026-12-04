@@ -42,7 +42,29 @@ namespace TensorSharp.Models
             return create(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree);
         }
 
-        public static ModelArchitectureDescriptor Descriptor { get; } = new()
+        /// <summary>The descriptor the registry takes: the legacy model's, or through the serving seam
+        /// (<see cref="DescriptorBuildsTheRuntimeFamily"/>, set before anything loads a model) the runtime family's.</summary>
+        public static ModelArchitectureDescriptor Descriptor => DescriptorBuildsTheRuntimeFamily ? RuntimeDescriptor : LegacyDescriptor;
+
+        /// <summary>
+        /// Through the serving seam: the runtime family with the shared runtime's contract (what stage S10 makes the descriptor's),
+        /// so the placements the runtime serves and the legacy refused (V4's --tp, design D2; the hybrid; expert offload on the
+        /// direct-CUDA executor, D11) reach it through the real CLI and server for their validation (stage S8). Tests never set
+        /// the seam.
+        /// </summary>
+        /// <summary>Tests: the seam's descriptor (the seam itself is process-wide and never set by tests).</summary>
+        internal static ModelArchitectureDescriptor RuntimeDescriptorForTests => RuntimeDescriptor;
+
+        private static readonly ModelArchitectureDescriptor RuntimeDescriptor = new()
+        {
+            Id = "deepseek4",
+            DisplayName = "DeepSeek V4 (Flash)",
+            Aliases = new[] { "deepseek4" },
+            Factory = c => CreateRuntimeModelForServing(CreateRuntimeModel, c),
+            Serving = ServingContract.SharedRuntime(hasRoutedExperts: true),
+        };
+
+        private static readonly ModelArchitectureDescriptor LegacyDescriptor = new()
         {
             Id = "deepseek4",
             DisplayName = "DeepSeek V4 (Flash)",

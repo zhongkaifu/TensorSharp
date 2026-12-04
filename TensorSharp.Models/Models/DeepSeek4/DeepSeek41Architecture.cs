@@ -22,7 +22,27 @@ namespace TensorSharp.Models
             int layerSplitDegree = 1)
             => new DeepSeek41RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree);
 
-        public static ModelArchitectureDescriptor Descriptor { get; } = new()
+        /// <summary>The descriptor the registry takes: the legacy model's, or through the serving seam
+        /// (<see cref="DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily"/>) the runtime family's.</summary>
+        public static ModelArchitectureDescriptor Descriptor => DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily ? RuntimeDescriptor : LegacyDescriptor;
+
+        /// <summary>Through the serving seam: the runtime family with the shared runtime's contract (stage S10's), so V4.1's full
+        /// tensor parallelism, the hybrid and expert offload with it reach the runtime through the real CLI and server for their
+        /// validation (stage S8); the legacy's load checks (ValidateLoad) do not apply to it.</summary>
+        /// <summary>Tests: the seam's descriptor (the seam itself is process-wide and never set by tests).</summary>
+        internal static ModelArchitectureDescriptor RuntimeDescriptorForTests => RuntimeDescriptor;
+
+        private static readonly ModelArchitectureDescriptor RuntimeDescriptor = new()
+        {
+            Id = "deepseek41",
+            DisplayName = "DeepSeek V4.1 Flash",
+            Aliases = new[] { "deepseek41" },
+            Factory = c => DeepSeek4Architecture.CreateRuntimeModelForServing(CreateRuntimeModel, c),
+            Serving = ServingContract.SharedRuntime(hasRoutedExperts: true),
+            ProjectorFileHints = new[] { "deepseek41.vision.gguf" },
+        };
+
+        private static readonly ModelArchitectureDescriptor LegacyDescriptor = new()
         {
             Id = "deepseek41",
             DisplayName = "DeepSeek V4.1 Flash",

@@ -284,6 +284,31 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         => Compare($"{caseName}{(yoco ? "@yoco" : "")} tp 2 x stages 2 on ggml_cuda", caseName, f => Run(caseName, BackendType.GgmlCuda, 1, yoco: yoco, forced: f),
             f => Run(caseName, BackendType.GgmlCuda, 2, stages: 2, yoco: yoco, forced: f));
 
+    /// <summary>The serving seam's descriptors (eng/validation/DeepSeekRuntimeHost) carry the shared runtime's contract: the
+    /// placements the runtime serves (V4's --tp, the hybrid, expert offload beside them) reach it through the real CLI and server;
+    /// the legacy descriptors are unchanged.</summary>
+    [Fact]
+    public void TheServingSeamsDescriptorsCarryTheRuntimesContract()
+    {
+        foreach (var (runtime, legacy) in new[]
+        {
+            (DeepSeek4Architecture.RuntimeDescriptorForTests, DeepSeek4Architecture.Descriptor),
+            (DeepSeek41Architecture.RuntimeDescriptorForTests, DeepSeek41Architecture.Descriptor),
+        })
+        {
+            runtime.Validate();
+            Assert.Equal(legacy.Id, runtime.Id);
+            Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.SharedRuntime, runtime.Serving.Implementation);
+            foreach (BackendType b in new[] { BackendType.GgmlCuda, BackendType.Cuda, BackendType.GgmlVulkan })
+            {
+                Assert.True(runtime.Serving.TensorParallel.IsSupportedOn(b), $"{runtime.Id}: --tp on {b}");
+                Assert.True(runtime.Serving.HybridParallel.IsSupportedOn(b), $"{runtime.Id}: the hybrid on {b}");
+            }
+            Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.Bespoke, legacy.Serving.Implementation);
+        }
+        Assert.False(DeepSeek4Architecture.Descriptor.Serving.TensorParallel.IsSupportedOn(BackendType.GgmlCuda));
+    }
+
     /// <summary>A degree that does not divide the output groups is refused with the reason, not run.</summary>
     [Fact]
     public void ADegreeThatSplitsAnOutputGroupIsRefused()
