@@ -19,19 +19,19 @@ using Frozen = InferenceWeb.Tests.MuseGlimmerGoldens.Frozen;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// The legacy DeepSeek V4 (<c>deepseek4</c>) and V4.1 (<c>deepseek41</c>) models' outputs on synthetic fixtures, frozen per lane
+/// The legacy DeepSeek V4.1 (<c>deepseek41</c>) model's outputs on synthetic fixtures, frozen per lane
 /// in stage S0 of the unified-runtime migration (docs/design/deepseek-unified.md section 5), before any stage changes shared
 /// code: one file per lane (backend, runtime identifier and device) under Fixtures/DeepSeek/LegacyGoldens. A case is a
 /// fixture and a script over one cache (a prompt past the window, a prompt past the sparse selection's budget in one call and
 /// in uneven and micro-batch-aligned calls, a rewind, greedy decoding, DSpark drafting and verification); its outputs are the
 /// logits every call returned, each kept whole (base64 of the float bits) with its SHA-256, plus the tokens a greedy or
-/// speculative case chose. The fixtures are written in process (<see cref="Dsv4SyntheticFixture"/>,
-/// <see cref="Dsv41PrefillSplitFixture"/>, <see cref="Dsv41DsparkFixture"/>) and held to the SHA-256 the outputs were frozen
-/// from, so a missing or changed fixture fails instead of skipping.
+/// speculative case chose. The fixtures are written in process (<see cref="Dsv41PrefillSplitFixture"/>,
+/// <see cref="Dsv41DsparkFixture"/>, <see cref="Dsv41DflashFixture"/>) and held to the SHA-256 the outputs were frozen from, so a
+/// missing or changed fixture fails instead of skipping. (V4's cases left with V4, 2026-12-04: D16.)
 ///
 /// <para>V4.1 runs YOCO bounded replay by default on the GGML executor (<c>TS_DSV41_YOCO_KEEP</c> unset: keep 140): it is
 /// approximate by design, so every V4.1 case on a GGML lane is frozen twice, exact (<c>TS_DSV41_YOCO_KEEP=0</c>, the case's
-/// name) and as served by default (<c>name@yoco</c>). The managed executor has no YOCO and V4 ignores it.</para>
+/// name) and as served by default (<c>name@yoco</c>). The managed executor has no YOCO.</para>
 ///
 /// <para>The lane-to-lane, run-to-run and chunking spreads measured at the freeze are what later stages' bounds derive from
 /// (<see cref="DeepSeekFrozenGoldensTests"/> prints them).</para>
@@ -45,12 +45,12 @@ internal static class DeepSeekGoldens
 
     // ---------------------------------------------------------------- fixtures
 
-    /// <summary>The fixtures: V4 and V4.1 with Q8_0 projections (the GGML lanes run them on their quantized-activation
-    /// products, as real checkpoints), and the same values in F32 (<c>-f32</c>), where engines that agree in arithmetic agree to
-    /// float rounding, so a later stage's bounds can be tight there.</summary>
-    internal static readonly string[] Fixtures = { "v4", "v41", "v4-f32", "v41-f32", "v41-dflash", "v41-f32-dflash", "v41v" };
+    /// <summary>The fixtures: V4.1 with Q8_0 projections (the GGML lanes run them on their quantized-activation products, as real
+    /// checkpoints), and the same values in F32 (<c>-f32</c>), where engines that agree in arithmetic agree to float rounding, so a
+    /// later stage's bounds can be tight there.</summary>
+    internal static readonly string[] Fixtures = { "v41", "v41-f32", "v41-dflash", "v41-f32-dflash", "v41v" };
 
-    internal static string Architecture(string fixture) => fixture.StartsWith("v41", StringComparison.Ordinal) ? "deepseek41" : "deepseek4";
+    internal static string Architecture(string fixture) => "deepseek41";
 
     /// <summary>The fixture whose weights (and frozen spreads) <paramref name="fixture"/> has: a <c>-dflash</c> variant differs in
     /// metadata only.</summary>
@@ -61,8 +61,6 @@ internal static class DeepSeekGoldens
     /// <summary>Writes the fixture into <paramref name="dir"/> and returns its path.</summary>
     internal static string WriteFixture(string fixture, string dir) => fixture switch
     {
-        "v4" => Dsv4SyntheticFixture.Write(dir),
-        "v4-f32" => Dsv4SyntheticFixture.Write(dir, quantized: false),
         "v41" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain),
         "v41-f32" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false),
         // The v41 fixture with its record of a dflash-export drafter (deepseek41.dspark.*): metadata only, v41's weights.
@@ -78,8 +76,7 @@ internal static class DeepSeekGoldens
     internal static string WriteCompanion(Dsv41VisionFixture.Kind kind, string dir) => Dsv41VisionFixture.Write(dir, kind);
 
     /// <summary>The V4.1 fixture's block output scale (<see cref="Dsv41PrefillSplitFixture.Write"/>): with the released attention
-    /// geometry kept, a contracting stack keeps the lanes' and engines' rounding near its own size (the V4 fixture uses the
-    /// same, <see cref="Dsv4SyntheticFixture.OutputGain"/>).</summary>
+    /// geometry kept, a contracting stack keeps the lanes' and engines' rounding near its own size.</summary>
     internal const float V41OutputGain = 0.25f;
 
     /// <summary>The DSpark drafters, by layout: V4.1's <c>deepseek41-dspark</c> (<see cref="Dsv41DsparkFixture"/>) and the 1017's
@@ -105,8 +102,8 @@ internal static class DeepSeekGoldens
     };
 
     /// <summary>The prompt that crosses every sparse budget: V4.1's ratio-1 indexer keeps 512 of 1,100 rows and its candidate
-    /// filter (65 blocks of 8) prunes; V4's CSA layers select 32 of 150 compressed rows and its HCA layer has 4 rows.</summary>
-    internal static int LongPrompt(string fixture) => IsV41(fixture) ? 1100 : 600;
+    /// filter (65 blocks of 8) prunes.</summary>
+    internal static int LongPrompt(string fixture) => 1100;
 
     // ---------------------------------------------------------------- cases
 
@@ -138,8 +135,7 @@ internal static class DeepSeekGoldens
     private static bool VisionLanes(BackendType b) => b is BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.GgmlCuda;
 
     /// <summary>
-    /// The cases (positions are absolute; the V4.1 window is 128 and its micro-batch 256 on every Mac lane; V4's micro-batch is
-    /// 512 on the managed executor and 1,024 on GGML):
+    /// The cases (positions are absolute; the V4.1 window is 128 and its micro-batch 256 on every Mac lane):
     /// <list type="bullet">
     /// <item><c>decode</c>: a 200-token prompt (past the window) in one call, then 8 decode steps.</item>
     /// <item><c>sparse</c>: <see cref="LongPrompt"/> tokens in one call, then 8 decode steps over the selecting caches.</item>
@@ -158,10 +154,6 @@ internal static class DeepSeekGoldens
     /// </summary>
     internal static readonly CaseSpec[] Cases =
     {
-        new("v4/decode", "v4", false, Everywhere, DecodeScript),
-        new("v4/sparse", "v4", false, Everywhere, m => LongScript(m, "v4", null)),
-        new("v4/steps-uneven", "v4", false, Everywhere, m => LongScript(m, "v4", new[] { 37, 300 })),
-        new("v4/greedy", "v4", false, Everywhere, GreedyScript),
         new("v41/decode", "v41", false, Everywhere, DecodeScript),
         new("v41/sparse", "v41", false, Everywhere, m => LongScript(m, "v41", null)),
         new("v41/steps-uneven", "v41", false, Everywhere, m => LongScript(m, "v41", new[] { 37, 300 })),
@@ -187,9 +179,6 @@ internal static class DeepSeekGoldens
         new("v41-f32/dspark-fresh", "v41-f32", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DsparkFixture.BlockSize, 40)),
         new("v41-f32/dflash-fresh", "v41-f32-dflash", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DflashFixture.BlockSize, 200),
             DrafterLayout: DflashDrafterF32, DrafterKeepsYoco: true),
-        new("v4-f32/decode", "v4-f32", false, NotDirectCuda, DecodeScript),
-        new("v4-f32/sparse", "v4-f32", false, NotDirectCuda, m => LongScript(m, "v4-f32", null)),
-        new("v4-f32/steps-uneven", "v4-f32", false, NotDirectCuda, m => LongScript(m, "v4-f32", new[] { 37, 300 })),
         new("v41-f32/decode", "v41-f32", false, NotDirectCuda, DecodeScript),
         new("v41-f32/sparse", "v41-f32", false, NotDirectCuda, m => LongScript(m, "v41-f32", null)),
         new("v41-f32/steps-uneven", "v41-f32", false, NotDirectCuda, m => LongScript(m, "v41-f32", new[] { 37, 300 })),

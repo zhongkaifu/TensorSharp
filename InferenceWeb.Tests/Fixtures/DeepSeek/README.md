@@ -1,4 +1,4 @@
-# DeepSeek V4 / V4.1 fixtures
+# DeepSeek V4.1 fixtures
 
 ## Frozen legacy outputs (`LegacyGoldens/<lane>.json`)
 
@@ -7,17 +7,15 @@ Stage S0 of the unified-runtime migration (`docs/design/deepseek-unified.md`) fr
 runtime family can be held to them after the legacy code is deleted. `DeepSeekGoldens.cs` reads them and
 `DeepSeekFrozenGoldensTests` checks them.
 
-DeepSeek V4 (`deepseek4`) support was removed on 2026-12-04 (design D16). Its cases (`v4/*`, `v4-f32/*` on
-`Dsv4SyntheticFixture`) stay in the files only while stage S6's V4 DSpark gates read them (their drafter cases and the
-chunking spreads they are bounded by); they are deleted with V4 DSpark, and no legacy self-check runs the non-DSpark ones.
+DeepSeek V4 (`deepseek4`) support was removed on 2026-12-04 (design D16); its cases (`v4/*`, `v4-f32/*`) and fixture
+(`Dsv4SyntheticFixture`) left the files with V4 DSpark (stage S6). The V4 columns of the spreads below are what the freeze
+measured.
 
 * **Fixtures**, written in process at test time and held to the SHA-256 the outputs were frozen from:
-  * `v4`: `Dsv4SyntheticFixture` (5 layers, compress ratios `[0, 4, 128, 4, 0]`: two CSA layers with the lightning indexer,
-    one HCA layer, a hash-routed MoE layer, the hyper-connection head mixer);
   * `v41`: `Dsv41PrefillSplitFixture` with block outputs scaled by 0.25 (the released Flash attention geometry: a 512-wide
     K=V head, a 128-token window, top-k 512, the candidate filter of 65 blocks of 8, Engram on layer 1, ratios `[0,2,2,1,1]`);
-  * `v4-f32`, `v41-f32`: the same values with F32 projections instead of Q8_0, where engines that agree in arithmetic agree
-    to float rounding;
+  * `v41-f32`: the same values with F32 projections instead of Q8_0, where engines that agree in arithmetic agree to float
+    rounding;
   * the V4.1 DSpark drafter `Dsv41DsparkFixture` (`deepseek41-dspark`, 3 stages, block 5, targets 1/3/4).
   * `v41v` (stage S7, vision): the `v41` fixture's values with the released 129,280-id vocabulary (the image placeholder at
     129264; ids past 256 have zero embedding and output rows, so their logits are exactly 0 and every output keeps the text ids'

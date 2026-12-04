@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Convert DeepSeek V4/V4.1 DSpark support tensors into a standalone GGUF.
+"""Convert DeepSeek V4.1 DSpark support tensors into a standalone GGUF (deepseek41-dspark).
 
-V4.1 uses a distinct architecture tag: converting its tensors does not make
-an older V4-only runtime compatible with its delayed mHC computation.
+DeepSeek V4 support was removed (docs/design/deepseek-unified.md D16): a V4 checkpoint is refused.
 
 The drafter is three DSV4 blocks (compress_ratio 0) plus a Markov head and a
 confidence head; the target model supplies the token embedding and the LM head,
@@ -10,8 +9,8 @@ so only the mtp.* tensors are converted. Only the three checkpoint shards that
 hold them are needed (see model.safetensors.index.json), not the whole model:
 
     python eng/dsv4-dspark-to-gguf.py \\
-        --checkpoint /path/to/DeepSeek-V4-Flash-0731 \\
-        --out DeepSeek-V4-Flash-0731-DSpark.gguf
+        --checkpoint /path/to/DeepSeek-V4.1-Flash \\
+        --out DeepSeek-V4.1-Flash-DSpark.gguf
 
 Quantization: the routed experts are already stored as FP4 (E2M1) with per-32
 E8M0 scales, which is exactly GGUF's MXFP4 block layout up to the nibble order,
@@ -345,8 +344,9 @@ def repack_mxfp4(packed, scales, rows, cols):
 def resolve_dspark_config(raw_config, weight_map):
     """Validate draft metadata/index before reading any model tensor payload."""
     cfg = dict(raw_config.get("text_config", raw_config))
-    is_v41 = raw_config.get("model_type") == "deepseek_v41" or cfg.get("model_type") == "deepseek_v41_text"
-    cfg["dspark_target_architecture"] = "deepseek41" if is_v41 else "deepseek4"
+    if raw_config.get("model_type") != "deepseek_v41" and cfg.get("model_type") != "deepseek_v41_text":
+        raise ValueError("not a DeepSeek V4.1 checkpoint: DeepSeek V4 support was removed (V4.1 only)")
+    cfg["dspark_target_architecture"] = "deepseek41"
     for key in ("dspark_block_size", "dspark_markov_rank", "dspark_noise_token_id"):
         value = cfg.get(key)
         minimum = 0 if key == "dspark_noise_token_id" else 1
@@ -467,7 +467,7 @@ def stage_tensors(st, writer, stage, cfg, expert_type, log):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--checkpoint", required=True, help="DeepSeek-V4-Flash checkpoint directory")
+    ap.add_argument("--checkpoint", required=True, help="DeepSeek-V4.1-Flash checkpoint directory")
     ap.add_argument("--out", required=True)
     ap.add_argument("--expert-type", choices=["mxfp4", "q2_k"], default="mxfp4")
     args = ap.parse_args()
@@ -514,12 +514,6 @@ def main():
         (f"mtp.{last}.norm.weight", f"mtp.{last}.norm.weight", GGML_F32),
         (f"mtp.{last}.confidence_head.proj.weight", f"mtp.{last}.confidence_head.proj.weight", GGML_F32),
     ]
-    if cfg["dspark_target_architecture"] == "deepseek4":
-        head_tensors.extend([
-        (f"mtp.{last}.hc_head_fn", f"mtp.{last}.hc_head_fn.weight", GGML_F32),
-        (f"mtp.{last}.hc_head_scale", f"mtp.{last}.hc_head_scale.weight", GGML_F32),
-        (f"mtp.{last}.hc_head_base", f"mtp.{last}.hc_head_base.weight", GGML_F32),
-        ])
     for src, dst, ttype in head_tensors:
         v = dequant_block_scaled(st, src).astype(np.float32)
         dims = list(reversed(v.shape)) if v.ndim > 1 else [v.shape[0]]
@@ -528,13 +522,10 @@ def main():
     # The Markov head is gathered per token (w1) and used as a matmul (w2); both
     # are vocab-sized, so w1 stays BF16 (cheap to dequantize once at load) and
     # w2 is quantized like the other projections.
-    v41 = cfg["dspark_target_architecture"] == "deepseek41"
-    w1_name = "embed" if v41 else "markov_w1"
-    w2_name = "head" if v41 else "markov_w2"
-    w1 = dequant_block_scaled(st, f"mtp.{last}.markov_head.{w1_name}.weight").astype(np.float32)
+    w1 = dequant_block_scaled(st, f"mtp.{last}.markov_head.embed.weight").astype(np.float32)
     w1_bf16 = (w1.view(np.uint32) >> 16).astype(np.uint16)
     w.add_tensor(f"mtp.{last}.markov_head.markov_w1.weight", [w1.shape[1], w1.shape[0]], GGML_BF16, w1_bf16.tobytes())
-    w2 = dequant_block_scaled(st, f"mtp.{last}.markov_head.{w2_name}.weight")
+    w2 = dequant_block_scaled(st, f"mtp.{last}.markov_head.head.weight")
     w.add_tensor(f"mtp.{last}.markov_head.markov_w2.weight", [w2.shape[1], w2.shape[0]], GGML_Q8_0, quantize_q8_0(w2))
 
     log(f"writing {args.out} ({len(w.tensors)} tensors)")

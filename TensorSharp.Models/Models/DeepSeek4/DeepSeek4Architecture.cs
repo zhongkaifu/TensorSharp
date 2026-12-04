@@ -18,15 +18,6 @@ namespace TensorSharp.Models
     internal static class DeepSeek4Architecture
     {
         /// <summary>
-        /// The V4 text decoder on the shared decoder runtime (<see cref="DeepSeek4RuntimeModel"/>, docs/design/deepseek-unified.md
-        /// stage S2), for stage S6's V4 DSpark tests only: no descriptor builds it since V4's removal (D16). It goes when S6 removes
-        /// V4 DSpark (its drafter layout, fixtures, goldens and test cases).
-        /// </summary>
-        internal static ModelBase CreateRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1, string draftModelPath = null)
-            => new DeepSeek4RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath);
-
-        /// <summary>
         /// The serving seam of the unified-runtime family before the switch: set by the eng tool that runs the real server and CLI
         /// on it (eng/validation/DeepSeekRuntimeHost) before anything loads a model, it makes the V4.1 descriptor's factory build
         /// <see cref="DeepSeek41RuntimeModel"/> instead of the legacy model,

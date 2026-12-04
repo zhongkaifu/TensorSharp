@@ -118,8 +118,7 @@ internal static class DeepSeek4RuntimeGoldensTests
         // and the sparse selection (the runtime on the managed executor and on ggml_cpu differ in 0/1/6/43/73 of 18,944 raw-key
         // values per layer after a 37-token prompt; the legacy's own lanes differ by up to 1.8e-2 on the F32 fixture). There an
         // output is held to twice the widest distance between two of the legacy's frozen implementations at it.
-        bool v41 = DeepSeekGoldens.IsV41(spec.Fixture);
-        double[] sensitivity = v41 ? CrossLaneSensitivity(frozenName, distances.Count) : LegacySensitivity(frozenName, distances.Count);
+        double[] sensitivity = CrossLaneSensitivity(frozenName, distances.Count);
         string Sensitive(IEnumerable<int> outputs) => string.Join(",", outputs.Select(i => $"{i} ({distances[i].L2:E2} vs legacy {sensitivity[i]:E2})"));
 
         if (f32)
@@ -132,7 +131,7 @@ internal static class DeepSeek4RuntimeGoldensTests
             // Only at an output where the legacy's own two CPU implementations disagree by more than the bound (V4.1: at any output,
             // the legacy's widest pair, S3 allowance 5).
             foreach (int i in over)
-                Assert.True((v41 || sensitivity[i] > bound) && Math.Max(distances[i].L2, distances[i].Max) <= 2 * sensitivity[i],
+                Assert.True(Math.Max(distances[i].L2, distances[i].Max) <= 2 * sensitivity[i],
                     $"{caseName} output {i}: relL2 {distances[i].L2:E3}, largest difference {distances[i].Max:E3}, above the bound {bound:E2}; " +
                     $"the legacy's own CPU-implementation disagreement there {sensitivity[i]:E2} (the allowance needs it above the bound and " +
                     $"the runtime within twice it) ({where})");
@@ -145,7 +144,7 @@ internal static class DeepSeek4RuntimeGoldensTests
         // MLX (no legacy lane, TF32 products on M5) on V4.1, and the direct-CUDA lane, whose legacy engine's V4.1 products are
         // row-independent (its chunking spread is 0, as the managed lane's): no tighter than the legacy implementations' own median
         // distance at these outputs (where every frozen lane read the same tokens).
-        bool floorLane = v41 && (backend == BackendType.Mlx || (backend == BackendType.Cuda && spread == 0));
+        bool floorLane = backend == BackendType.Mlx || (backend == BackendType.Cuda && spread == 0);
         if (floorLane && sensitivity.Any(x => x > 0))
             baseSpread = Math.Max(baseSpread, sensitivity.Where(x => x > 0).OrderBy(x => x).ElementAt(sensitivity.Count(x => x > 0) / 2));
         string designMedian = median <= baseSpread ? "PASS" : "FAIL";
@@ -256,22 +255,6 @@ internal static class DeepSeek4RuntimeGoldensTests
     /// <summary>The managed lane's Q8_0 median gate: the runtime's median distance from the exact (F32-product) arithmetic within
     /// this multiple of the legacy's (measured 1.06-1.16x over the four cases; the worst rounded up).</summary>
     internal const double ManagedQ8NonInferiority = 1.2;
-
-    /// <summary>Per output, the legacy's managed and ggml_cpu lanes' distance (the larger of relative L2 and largest difference),
-    /// both frozen on this machine; 0 where either lane is missing.</summary>
-    private static double[] LegacySensitivity(string caseName, int outputs)
-    {
-        var result = new double[outputs];
-        DeepSeekGoldens.Case cpu = DeepSeekGoldens.Find(caseName, DeepSeekGoldens.LaneKey(BackendType.Cpu));
-        DeepSeekGoldens.Case ggml = DeepSeekGoldens.Find(caseName, DeepSeekGoldens.LaneKey(BackendType.GgmlCpu));
-        if (cpu == null || ggml == null || cpu.Outputs.Length != outputs || ggml.Outputs.Length != outputs) return result;
-        for (int i = 0; i < outputs; i++)
-        {
-            var (l2, max) = MuseGlimmerGoldens.Distance(cpu.Outputs[i].Values, ggml.Outputs[i].Values);
-            result[i] = Math.Max(l2, max);
-        }
-        return result;
-    }
 
     internal static (int Top, float Margin) TopMargin(float[] row)
     {

@@ -53,10 +53,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
         try
         {
-            ModelBase model = DeepSeekGoldens.IsV41(fixture)
-                ? DeepSeek41Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: layerSplit, draftModelPath: drafter)
-                : DeepSeek4Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: layerSplit, draftModelPath: drafter);
-            return (StandardDecoderModel)model;
+            return (StandardDecoderModel)DeepSeek41Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: layerSplit, draftModelPath: drafter);
         }
         finally
         {
