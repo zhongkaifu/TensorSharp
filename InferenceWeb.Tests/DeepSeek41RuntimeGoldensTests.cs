@@ -280,8 +280,8 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
         string layout = "", census = "";
         DeepSeekGoldens.Result staged;
         DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = true;
-        // Stages 0 | 1-2 | 3-4 | 5-6 (as weights the balance splits evenly).
-        ModelBase.LayerBalanceBytesForTests.Value = new long[] { 3, 1, 2, 1, 2, 1, 2 };
+        // Stages 0 | 1-2 | 3-4 | 5-6: the only cuts this flow allows.
+        ModelBase.StageCutsForTests.Value = l => l is 1 or 3 or 5;
         try
         {
             staged = RunRuntime("v41-span", BackendType.Cpu, _dir, LongDecode, yoco: false, layerSplit: 4, inspect: m =>
@@ -293,7 +293,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
         finally
         {
             DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false;
-            ModelBase.LayerBalanceBytesForTests.Value = null;
+            ModelBase.StageCutsForTests.Value = null;
         }
         output.WriteLine($"stage of each layer: {layout}; {census}");
         // The shape the check needs: the source (layer 2) on the stage of a ratio-2 layer (1), its readers 3..6 on two later stages.
@@ -313,7 +313,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
     public void KvSourceRowsPassedOnThroughAMiddleStageFollowTheRunOnGgmlCuda(int stages)
     {
         Assert.Equal(4, stages);
-        ModelBase.LayerBalanceBytesForTests.Value = new long[] { 3, 1, 2, 1, 2, 1, 2 };
+        ModelBase.StageCutsForTests.Value = l => l is 1 or 3 or 5;
         string census = "";
         try
         {
@@ -330,7 +330,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
             AssertSameOutputs(host, device, "4 ggml_cuda stages, the extra on the devices against through the host");
             output.WriteLine($"4 ggml_cuda stages: {host.Outputs.Count} outputs bit-equal ({census})");
         }
-        finally { ModelBase.LayerBalanceBytesForTests.Value = null; }
+        finally { ModelBase.StageCutsForTests.Value = null; }
     }
 
     // ---------------------------------------------------------------- rewinds, YOCO, Engram placement
