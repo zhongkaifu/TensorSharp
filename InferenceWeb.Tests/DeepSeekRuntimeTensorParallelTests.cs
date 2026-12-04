@@ -395,8 +395,9 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     }
 
     /// <summary>The serving seam's descriptors (eng/validation/DeepSeekRuntimeHost) carry the shared runtime's contract: the
-    /// placements the runtime serves (--tp, the hybrid, expert offload beside them) reach it through the real CLI and server;
-    /// the legacy descriptor is unchanged.</summary>
+    /// placements the runtime serves (--tp, the layer split, expert offload beside them) reach it through the real CLI and
+    /// server; the hybrid is refused at load, named, until it answers as its own layer split on real weights (the 1017's
+    /// --layer-split 2 --tp 2 sampled other tokens than --tp 4); the legacy descriptor is unchanged.</summary>
     [Fact]
     public void TheServingSeamsDescriptorsCarryTheRuntimesContract()
     {
@@ -408,8 +409,13 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         foreach (BackendType b in new[] { BackendType.GgmlCuda, BackendType.Cuda, BackendType.GgmlVulkan })
         {
             Assert.True(runtime.Serving.TensorParallel.IsSupportedOn(b), $"{runtime.Id}: --tp on {b}");
-            Assert.True(runtime.Serving.HybridParallel.IsSupportedOn(b), $"{runtime.Id}: the hybrid on {b}");
+            Assert.True(runtime.Serving.LayerSplit.IsSupportedOn(b), $"{runtime.Id}: --layer-split on {b}");
+            Assert.False(runtime.Serving.HybridParallel.IsSupportedOn(b), $"{runtime.Id}: the hybrid on {b}");
         }
+        var refused = Assert.ThrowsAny<NotSupportedException>(() => ModelBase.RequireMechanism(runtime,
+            TensorSharp.Models.Architecture.ServingMechanism.HybridParallel, BackendType.GgmlCuda, 2, flag: "--tp 2 with --layer-split 2"));
+        output.WriteLine(refused.Message);
+        Assert.Contains(DeepSeek41Architecture.HybridNotValidated, refused.Message);
         Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.Bespoke, legacy.Serving.Implementation);
     }
 

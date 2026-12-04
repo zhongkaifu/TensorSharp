@@ -38,9 +38,34 @@ namespace TensorSharp.Models
             DisplayName = "DeepSeek V4.1 Flash",
             Aliases = new[] { "deepseek41" },
             Factory = c => DeepSeek4Architecture.CreateRuntimeModelForServing(CreateRuntimeModel, c),
-            Serving = ServingContract.SharedRuntime(hasRoutedExperts: true),
+            Serving = RuntimeContract(),
             ProjectorFileHints = new[] { "deepseek41.vision.gguf" },
         };
+
+        /// <summary>Why the runtime refuses the hybrid (--tp with --layer-split, in one process or a node's stages of a
+        /// multi-node split) until it answers as its own layer split on real weights.</summary>
+        internal const string HybridNotValidated = "DeepSeek V4.1 hybrid (layer split x TP) is not yet validated: on the 1017 it " +
+            "samples other tokens than --tp. Use --tp N or --layer-split N";
+
+        /// <summary>The shared runtime's contract with the hybrid refused (<see cref="HybridNotValidated"/>): the 1017 as
+        /// --layer-split 2 --tp 2 on four A40s sampled other tokens than --tp 4 from the same prompt, where every fixture's hybrid
+        /// answers as one device.</summary>
+        private static ServingContract RuntimeContract()
+        {
+            ServingContract shared = ServingContract.SharedRuntime(hasRoutedExperts: true);
+            return new ServingContract
+            {
+                Implementation = shared.Implementation,
+                Backends = shared.Backends,
+                Autoregressive = shared.Autoregressive,
+                HasRoutedExperts = shared.HasRoutedExperts,
+                ContinuousBatching = shared.ContinuousBatching,
+                TensorParallel = shared.TensorParallel,
+                LayerSplit = shared.LayerSplit,
+                HybridParallel = MechanismSupport.None(HybridNotValidated),
+                ExpertOffload = shared.ExpertOffload,
+            };
+        }
 
         private static readonly ModelArchitectureDescriptor LegacyDescriptor = new()
         {
