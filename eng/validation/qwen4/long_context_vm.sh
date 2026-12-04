@@ -57,6 +57,8 @@ case "$engine" in
              --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4)
         ;;
     sglang)
+        # The scheduler needs spare pool pages beyond the longest prompt and decode reservation.
+        limit=${3:-270336}
         revision=$(git -C "$root/sglang" rev-parse HEAD)
         kv="${BENCH_KV_DTYPE:-bf16}"
         cmd=(env MAX_JOBS=2 "PATH=$root/sglang-venv/bin:$PATH" "PYTHONPATH=$root/sglang-flashinfer-prebuilt"
