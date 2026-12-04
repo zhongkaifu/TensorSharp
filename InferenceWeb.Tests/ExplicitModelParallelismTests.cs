@@ -27,7 +27,7 @@ public sealed class ExplicitModelParallelismTests : IDisposable
     }
 
     [Theory]
-    [InlineData("deepseek4")]
+    [InlineData("raon1nano")]
     public void LayerOnlyArchitecturesNeverInterpretTpAsPlacement(string architecture)
     {
         var error = Assert.Throws<NotSupportedException>(() => Resolve(architecture, BackendType.GgmlCuda, 2, 1, out _));
@@ -143,7 +143,6 @@ public sealed class ExplicitModelParallelismTests : IDisposable
 
     [Theory]
     [InlineData("glm-dsa")]
-    [InlineData("deepseek4")]
     [InlineData("qwen-image")]
     [InlineData("diffusion-gemma")]
     public void DistributedPreflightRejectsExecutorsWithoutCrossNodeCollectives(string architecture)

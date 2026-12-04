@@ -13,7 +13,7 @@ namespace TensorSharp.Runtime
     /// </summary>
     public sealed class DeepSeek41OutputParser : DeepSeek4OutputParser
     {
-        public DeepSeek41OutputParser() : base(true) { }
+        public DeepSeek41OutputParser() { }
 
         internal static bool TryParseParameters(string body, out Dictionary<string, object?> arguments)
         {

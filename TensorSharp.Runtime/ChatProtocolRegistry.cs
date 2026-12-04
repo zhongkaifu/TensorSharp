@@ -548,24 +548,6 @@ namespace TensorSharp.Runtime
 
             Register(new ChatProtocol
             {
-                Id = "deepseek4",
-                Architectures = new[] { "deepseek4" },
-                RendersDeveloperRole = true,
-                Render = r => ChatTemplate.RenderDeepSeek4(r.Messages, r.AddGenerationPrompt, r.EnableThinking, r.Tools),
-                // The GGUF-embedded (Unsloth) template leans on Jinja features the
-                // lightweight engine handles inconsistently (nested namespaces,
-                // from_json, dict.items()); the format itself is simple.
-                PreferOwnRenderer = _ => true,
-                CreateOutputParser = () => new DeepSeek4OutputParser(),
-                // Its reasoning block and its DSML tool calls both arrive as plain text:
-                // without the parser the </think> marker and the whole
-                // <｜DSML｜tool_calls> block would be streamed to the client as if they
-                // were the answer.
-                OutputParserAlwaysRequired = true,
-            });
-
-            Register(new ChatProtocol
-            {
                 Id = "minimax-m3",
                 Architectures = new[] { "minimax-m3", "minimax_m3" },
                 RendersDeveloperRole = true,

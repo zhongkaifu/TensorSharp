@@ -96,7 +96,7 @@ public enum CatalogFamily
 {
     // Append new families: the numeric values are part of persisted catalog data.
     Gemma4, Qwen35, Qwen36, Qwen38, QwenImage, GptOss, Bonsai, MuseGlimmer, MiniMaxH3, Qwen38FlashNext,
-    DeepSeek4, DeepSeek41, Glm5, Nemotron, Mistral3, HunyuanDense, DiffusionGemma, Wan, Ltx25, Lfm3,
+    DeepSeek41, Glm5, Nemotron, Mistral3, HunyuanDense, DiffusionGemma, Wan, Ltx25, Lfm3,
     /// <summary>MiniMax-H3-Image: pictures and edits from MiniMax-H3's DiT without its audio stream.
     /// A family of its own, not <see cref="MiniMaxH3"/>: it makes pictures, not clips, and reads another VAE.</summary>
     MiniMaxH3Image,

@@ -4278,8 +4278,10 @@ TSG_EXPORT std::int64_t TSGgml_GreedyFullRows()
 // What one run of a built graph evaluates and moves, for censuses of steps (eng/lfm3/Lfm3Probe batch): out[0] its ggml
 // nodes, out[1] those that run a kernel (not a no-op, view, reshape, permute or transpose, nor an empty tensor), out[2] and
 // out[3] the leaves in compute memory every run uploads besides its inputs (upload_run_inputs) and their bytes, out[4] and
-// out[5] the state leaves every run downloads after it and their bytes. Reads the graph only. Returns the values written:
-// 6, or 0 before the graph is built (on its first run).
+// out[5] the state leaves every run downloads after it and their bytes; with room for a seventh, out[6] the device bytes the
+// graph keeps for its intermediates between runs (a replayable graph's own compute allocator; 0 for a one-shot graph, which
+// borrows the shared one), which the decoder's graph cache bounds by. Reads the graph only. Returns the values written: 6 or
+// 7, or 0 before the graph is built (on its first run).
 TSG_EXPORT int TSGgml_GraphCensus(void* handle, std::int64_t* out, int n)
 {
     auto* g = static_cast<TsgGraph*>(handle);
@@ -4310,7 +4312,9 @@ TSG_EXPORT int TSGgml_GraphCensus(void* handle, std::int64_t* out, int n)
     out[3] = upload_bytes;
     out[4] = downloads;
     out[5] = download_bytes;
-    return 6;
+    if (n < 7) return 6;
+    out[6] = g->galloc != nullptr ? static_cast<std::int64_t>(ggml_gallocr_get_buffer_size(g->galloc, 0)) : 0;
+    return 7;
 }
 
 // Make `node`'s result live in `base`'s buffer at `offset` bytes (an in-place state update).

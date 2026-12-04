@@ -28,6 +28,21 @@ namespace TensorSharp.Models.Architecture
         private static readonly List<ModelArchitectureDescriptor> Ordered = new();
         private static bool _builtInsLoaded;
 
+        /// <summary>
+        /// Architectures whose support was removed, by every <c>general.architecture</c> string that selected them: a file that
+        /// declares one is refused at load (<see cref="Resolve"/>) with the reason and what to load instead, not reported as an
+        /// unknown architecture. A host application that registers its own plug-in under one of these names still gets it.
+        /// </summary>
+        internal static IReadOnlyDictionary<string, string> RemovedArchitectures { get; } =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                // docs/design/deepseek-unified.md D16 (the user's decision of 2026-12-04).
+                ["deepseek4"] = "DeepSeek V4 support was removed on 2026-12-04 (general.architecture 'deepseek4', the " +
+                    "DeepSeek-V4-Flash 0731 checkpoints). DeepSeek V4.1 Flash (general.architecture 'deepseek41', the " +
+                    "DeepSeek-V4.1-Flash and V4.1-Flash-1017 checkpoints) is supported: load a DeepSeek V4.1 GGUF " +
+                    "(docs/models/deepseek41.md).",
+            };
+
         /// <summary>Add an architecture plug-in. Idempotent for an identical descriptor
         /// instance; conflicting aliases are rejected loudly rather than silently
         /// shadowing an existing family.</summary>
@@ -99,6 +114,9 @@ namespace TensorSharp.Models.Architecture
             {
                 if (TryGet(architecture, out var byName))
                     return byName;
+
+                if (RemovedArchitectures.TryGetValue(architecture, out string removed))
+                    throw new NotSupportedException(removed);
 
                 // A generic label (llama) is never an alias: it is claimed per file, by
                 // the one family whose own recogniser matches the file's contents.

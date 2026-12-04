@@ -466,7 +466,7 @@ curl -X POST http://localhost:5000/api/chat/ollama \
 
 ### Chat with Thinking / Reasoning Mode
 
-Thinking-capable architectures (for example the Qwen 3.5 / 3.6 / 3.8 family including Qwen 3.8 Flash Next, Gemma 4, GPT OSS, Nemotron-H, Muse-Glimmer, Muse Spark, DeepSeek V4 / V4.1 and GLM 5.x) accept `"think": true` and split chain-of-thought from the visible response:
+Thinking-capable architectures (for example the Qwen 3.5 / 3.6 / 3.8 family including Qwen 3.8 Flash Next, Gemma 4, GPT OSS, Nemotron-H, Muse-Glimmer, Muse Spark, DeepSeek V4.1 and GLM 5.x) accept `"think": true` and split chain-of-thought from the visible response:
 
 ```bash
 curl -X POST http://localhost:5000/api/chat/ollama \
@@ -988,7 +988,7 @@ and tool results. Such a request is rendered with the client's tools only:
   for every model configured with `"reasoning": true`. Templates that know only
   `system`, such as Qwen 3.5's, used to drop that message without an error. It now
   renders as the system message, as llama.cpp does. GPT-OSS (Harmony), DeepSeek
-  V4/V4.1, MiniMax-M3, GLM-5.x and Gemma 4 keep their own handling of the role.
+  V4.1, MiniMax-M3, GLM-5.x and Gemma 4 keep their own handling of the role.
 - **Thinking.** `"think": true` and `"chat_template_kwargs": {"enable_thinking": true}`
   are the same switch. pi sends the second in its `qwen-chat-template` thinking
   format. Without either, a `reasoning_effort` other than `none` turns thinking on (see

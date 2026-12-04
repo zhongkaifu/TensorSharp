@@ -18,15 +18,15 @@ using Xunit.Abstractions;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// DeepSeek V4 / V4.1 on the runtime under tensor parallelism (stage S8 of docs/design/deepseek-unified.md, G12): per-rank graphs
+/// DeepSeek V4.1 on the runtime under tensor parallelism (stage S8 of docs/design/deepseek-unified.md, G12): per-rank graphs
 /// over simulated device groups on the managed backend (each rank its own allocator; the all-reduces sum the ranks' shares),
 /// held to the one-device runtime on the synthetic fixtures. The query heads and the grouped output projection's groups split;
 /// the attention output and the routed and shared experts take the gathered layout (each rank's rows of their products over
 /// gathered inputs: no product split along its reduction); the hyper-connections, the K=V head, the compressors, the indexer
-/// (and V4.1's candidate filter and Engram) run whole on every rank. So on the managed backend the ranks answer as one device
+/// (and the candidate filter and Engram) run whole on every rank. So on the managed backend the ranks answer as one device
 /// bit for bit (--tp 2 and 4, the hybrid, YOCO on the ranks), and every rank's copy of the caches is the same.
 /// <para>On ggml_cuda a product's kernel may follow the rows it computes (a shard has fewer output rows): there the rules for a
-/// reordered sum hold the ranks (V4 F32 1e-4; V4.1 F32 1.8e-2, the widest F32 distance between two of the legacy's own
+/// reordered sum hold the ranks (F32 1.8e-2, the widest F32 distance between two of the legacy's own
 /// implementations, S3 allowance 5; Q8_0 the 3e-2 median and at most max(2, 10%) flips, none past 0.6; a greedy case
 /// teacher-forced on the one device's tokens, its own choices equal up to the first near-tie (rank under 4, within 2 x 3e-2 x
 /// the largest logit) or flip), and the bit-equal outputs are reported.</para>
@@ -50,9 +50,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     {
         if (groups == 2) return DeepSeekGoldens.WriteFixture(fixture, _dir);
         bool quantized = !fixture.EndsWith("-f32", StringComparison.Ordinal);
-        return DeepSeekGoldens.IsV41(fixture)
-            ? Dsv41PrefillSplitFixture.Write(_dir, DeepSeekGoldens.V41OutputGain, quantized, outputGroups: groups)
-            : Dsv4SyntheticFixture.Write(_dir, quantized, outputGroups: groups);
+        return Dsv41PrefillSplitFixture.Write(_dir, DeepSeekGoldens.V41OutputGain, quantized, outputGroups: groups);
     }
 
     /// <summary>Runs <paramref name="caseName"/>'s script on the runtime family over <paramref name="tp"/> simulated ranks a stage
@@ -64,12 +62,9 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         Directory.CreateDirectory(_dir);
         string path = WriteFixture(spec.Fixture, groups);
         using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
-        bool v41 = DeepSeekGoldens.IsV41(spec.Fixture);
-        if (v41)
-        {
-            DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
-            DeepSeek41RuntimeModel.EngramOnHostForTests.Value = engramOnHost;
-        }
+        Assert.True(DeepSeekGoldens.IsV41(spec.Fixture), $"{caseName}: V4.1 cases only (V4 left the project)");
+        DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
+        DeepSeek41RuntimeModel.EngramOnHostForTests.Value = engramOnHost;
         try
         {
             // Simulated devices on the managed backend; loopback ranks on ggml-metal / ggml-cpu's one device (the runtime's
@@ -79,9 +74,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
                 ? new GgmlTensorParallelGroup(GgmlContext.CreateLoopback(backend == BackendType.GgmlMetal ? GgmlBackendType.Metal : GgmlBackendType.Cpu, tp))
                 : null;
             ITensorParallelGroup tpGroup = tp > 1 ? (ITensorParallelGroup)group ?? loopback : null;
-            using ModelBase model = v41
-                ? DeepSeek41Architecture.CreateRuntimeModel(path, backend, tp, tpGroup, stages)
-                : DeepSeek4Architecture.CreateRuntimeModel(path, backend, tp, tpGroup, stages);
+            using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, backend, tp, tpGroup, stages);
             var family = (StandardDecoderModel)model;
             Assert.Equal(tp, family.Mesh.TensorParallel);
             Assert.Equal(stages, family.Mesh.Stages);
@@ -132,7 +125,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
 
     /// <summary>The F32 fixtures: one device to the F32 rounding of the reordered sums (V4.1's cache rounding amplifies it).
     /// Q8_0: the median within 3e-2, at most max(2, 10%) flip spikes, none past 0.6; greedy tokens equal.</summary>
-    private void AssertWithinTheRules(string label, DeepSeekGoldens.Result one, DeepSeekGoldens.Result placed, bool f32, bool v41)
+    private void AssertWithinTheRules(string label, DeepSeekGoldens.Result one, DeepSeekGoldens.Result placed, bool f32)
     {
         Assert.Equal(one.Outputs.Count, placed.Outputs.Count);
         var distances = new double[one.Outputs.Count];
@@ -148,8 +141,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             $"[{string.Join(" ", distances.Select(d => d.ToString("E1")))}]");
         if (f32)
         {
-            double bound = v41 ? V41F32Bound : F32Bound;
-            Assert.True(worst <= bound, $"{label}: worst relL2 {worst:E3} from one device (F32 bound {bound:E1})");
+            Assert.True(worst <= F32Bound, $"{label}: worst relL2 {worst:E3} from one device (F32 bound {F32Bound:E1})");
         }
         else
         {
@@ -177,7 +169,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         output.WriteLine($"{label}: greedy {one.Tokens.Length}/{one.Tokens.Length} tokens equal");
     }
 
-    private const double F32Bound = 1e-4, V41F32Bound = 1.8e-2, Q8Bound = 3e-2;
+    private const double F32Bound = 1.8e-2, Q8Bound = 3e-2;
 
     /// <summary>One device's run, then the placed run (a greedy case teacher-forced on the one device's tokens), judged by the
     /// class's rules.</summary>
@@ -195,7 +187,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             output.WriteLine($"{label}: {reference.Outputs.Count} outputs bit-equal to one device");
             return;
         }
-        AssertWithinTheRules(label, reference, result, caseName.Contains("-f32"), caseName.StartsWith("v41", StringComparison.Ordinal));
+        AssertWithinTheRules(label, reference, result, caseName.Contains("-f32"));
     }
 
     // ---------------------------------------------------------------- tensor parallelism == one device
@@ -203,12 +195,6 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     /// <summary>--tp 2 and --tp 4 on the managed backend answer as one device within the rules for a reordered sum (the class
     /// summary). Four ranks need a group a head: the 4-group fixture (each rank one head and its group).</summary>
     [Theory]
-    [InlineData("v4-f32/decode", 2, 2)]
-    [InlineData("v4/decode", 2, 2)]
-    [InlineData("v4/sparse", 2, 2)]
-    [InlineData("v4/greedy", 2, 2)]
-    [InlineData("v4-f32/sparse", 4, 4)]
-    [InlineData("v4/decode", 4, 4)]
     [InlineData("v41-f32/decode", 2, 2)]
     [InlineData("v41/decode", 2, 2)]
     [InlineData("v41/sparse", 2, 2)]
@@ -240,8 +226,6 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     /// graphs over its pair; V4.1's stage carry (delayed gates, a crossing index group's queries) and stage extra (the KV sources'
     /// rows for the later stage's mirrors) pass from stage to stage, and YOCO cuts inside the replay layer's stage.</summary>
     [Theory]
-    [InlineData("v4-f32/decode", false)]
-    [InlineData("v4/sparse", false)]
     [InlineData("v41-f32/decode", false)]
     [InlineData("v41/sparse", false)]
     [InlineData("v41/sparse", true)]
@@ -349,10 +333,6 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     /// <summary>--tp 2 / 4 on ggml_cuda's per-rank graphs (the ranks' plans run together, the partials summed on the devices or
     /// through host staging) against one GPU, by the same rules.</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData("v4-f32/decode", 2, 2)]
-    [InlineData("v4/sparse", 2, 2)]
-    [InlineData("v4/greedy", 2, 2)]
-    [InlineData("v4/decode", 4, 4)]
     [InlineData("v41-f32/decode", 2, 2)]
     [InlineData("v41/sparse", 2, 2)]
     [InlineData("v41/greedy", 2, 2)]
@@ -369,42 +349,35 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             f => Run(caseName, BackendType.GgmlCuda, 2, yoco: true, forced: f));
 
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData("v4/sparse", false)]
     [InlineData("v41/sparse", true)]
     public void HybridMatchesOneDeviceOnGgmlCuda(string caseName, bool yoco)
         => Compare($"{caseName}{(yoco ? "@yoco" : "")} tp 2 x stages 2 on ggml_cuda", caseName, f => Run(caseName, BackendType.GgmlCuda, 1, yoco: yoco, forced: f),
             f => Run(caseName, BackendType.GgmlCuda, 2, stages: 2, yoco: yoco, forced: f));
 
     /// <summary>The serving seam's descriptors (eng/validation/DeepSeekRuntimeHost) carry the shared runtime's contract: the
-    /// placements the runtime serves (V4's --tp, the hybrid, expert offload beside them) reach it through the real CLI and server;
-    /// the legacy descriptors are unchanged.</summary>
+    /// placements the runtime serves (--tp, the hybrid, expert offload beside them) reach it through the real CLI and server;
+    /// the legacy descriptor is unchanged.</summary>
     [Fact]
     public void TheServingSeamsDescriptorsCarryTheRuntimesContract()
     {
-        foreach (var (runtime, legacy) in new[]
+        var runtime = DeepSeek41Architecture.RuntimeDescriptorForTests;
+        var legacy = DeepSeek41Architecture.Descriptor;
+        runtime.Validate();
+        Assert.Equal(legacy.Id, runtime.Id);
+        Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.SharedRuntime, runtime.Serving.Implementation);
+        foreach (BackendType b in new[] { BackendType.GgmlCuda, BackendType.Cuda, BackendType.GgmlVulkan })
         {
-            (DeepSeek4Architecture.RuntimeDescriptorForTests, DeepSeek4Architecture.Descriptor),
-            (DeepSeek41Architecture.RuntimeDescriptorForTests, DeepSeek41Architecture.Descriptor),
-        })
-        {
-            runtime.Validate();
-            Assert.Equal(legacy.Id, runtime.Id);
-            Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.SharedRuntime, runtime.Serving.Implementation);
-            foreach (BackendType b in new[] { BackendType.GgmlCuda, BackendType.Cuda, BackendType.GgmlVulkan })
-            {
-                Assert.True(runtime.Serving.TensorParallel.IsSupportedOn(b), $"{runtime.Id}: --tp on {b}");
-                Assert.True(runtime.Serving.HybridParallel.IsSupportedOn(b), $"{runtime.Id}: the hybrid on {b}");
-            }
-            Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.Bespoke, legacy.Serving.Implementation);
+            Assert.True(runtime.Serving.TensorParallel.IsSupportedOn(b), $"{runtime.Id}: --tp on {b}");
+            Assert.True(runtime.Serving.HybridParallel.IsSupportedOn(b), $"{runtime.Id}: the hybrid on {b}");
         }
-        Assert.False(DeepSeek4Architecture.Descriptor.Serving.TensorParallel.IsSupportedOn(BackendType.GgmlCuda));
+        Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.Bespoke, legacy.Serving.Implementation);
     }
 
     /// <summary>A degree that does not divide the output groups is refused with the reason, not run.</summary>
     [Fact]
     public void ADegreeThatSplitsAnOutputGroupIsRefused()
     {
-        var e = Assert.ThrowsAny<NotSupportedException>(() => Run("v4/decode", BackendType.Cpu, 4));
+        var e = Assert.ThrowsAny<NotSupportedException>(() => Run("v41/decode", BackendType.Cpu, 4));
         output.WriteLine(e.Message);
         Assert.Contains("output groups", e.Message);
     }

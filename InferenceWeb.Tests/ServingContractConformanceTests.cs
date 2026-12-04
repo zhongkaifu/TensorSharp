@@ -28,7 +28,7 @@ public sealed class ServingContractConformanceTests
     internal static readonly HashSet<string> LegacyBespokeFamilies = new(StringComparer.Ordinal)
     {
         "muse-spark",
-        "deepseek4", "deepseek41", "glm-dsa", "glm5next", "minimax-m3",
+        "deepseek41", "glm-dsa", "glm5next", "minimax-m3",
         // Audio pipelines (speech recognition, speech synthesis, music): like the image and video
         // families they generate media rather than decode steps, so the decoder runtime does not apply.
         "whisper", "kokoro", "ace-step-1.5",
@@ -52,14 +52,6 @@ public sealed class ServingContractConformanceTests
         "deepseek41: HybridParallel@ggml_vulkan",
         "deepseek41: LayerSplit@ggml_vulkan",
         "deepseek41: TensorParallel@ggml_vulkan",
-        "deepseek4: ContinuousBatching@cpu",
-        "deepseek4: ExpertOffload@cuda",
-        "deepseek4: HybridParallel@cuda",
-        "deepseek4: HybridParallel@ggml_cuda",
-        "deepseek4: HybridParallel@ggml_vulkan",
-        "deepseek4: TensorParallel@cuda",
-        "deepseek4: TensorParallel@ggml_cuda",
-        "deepseek4: TensorParallel@ggml_vulkan",
         "diffusion-gemma: HybridParallel@cuda",
         "diffusion-gemma: HybridParallel@ggml_cuda",
         "diffusion-gemma: HybridParallel@ggml_vulkan",

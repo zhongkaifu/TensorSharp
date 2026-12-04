@@ -359,7 +359,7 @@ namespace TensorSharp.GGML
                     if (_census != null) return _census;
                     long[] v = _graph.Census();
                     if (v == null) return null;
-                    _census = new GraphPlanCensus(v[0], v[1], v[2], v[3], v[4], v[5]);
+                    _census = new GraphPlanCensus(v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
                     return _census;
                 }
             }
