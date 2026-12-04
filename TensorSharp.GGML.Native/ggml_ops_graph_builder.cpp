@@ -238,6 +238,8 @@ namespace
     // A served region's operands in the IO buffer, by role.
     std::vector<std::pair<IoRole, ggml_tensor*>> io_operands(const DeviceRegion& r)
     {
+        // A region served inside the graph (try_lower_hc's hyper-connection nodes, the DiT kinds) binds nothing.
+        if (r.in_graph) return {};
         switch (r.kind)
         {
         case FUSED_DELTA_NET_PROMPT:
@@ -2184,6 +2186,63 @@ namespace
     // at about 25 multiply-adds a byte (the M5 Pro's GEMM rate over its memory bandwidth). A Q8_0, F16 or F32 weight
     // (ggml-metal concatenates those). A Q8_0 U rounds the update by Q8_0's step, a few 1e-3 of the update and so far
     // below the product's own rounding of its F16 activations. False: the region's ops run.
+    // GraphFusion.HcMix and GraphFusion.HcScatter as upstream ggml's hyper-connection ops (ggml_dsv4_hc_pre_gated,
+    // ggml_dsv4_hc_post), on every backend whose ggml runs them: the stream mix is one node instead of the region's
+    // sigmoid, multiply, three stream adds and scale, and the scatter one instead of its outer-product matmul and add,
+    // as llama.cpp's qwen4exp graph builds them. Asked only where no device operation serves the region (Metal's prompt
+    // kernels keep theirs), so decode and verify rows on Metal and every width elsewhere. TS_GGML_HC_OPS=0 keeps the
+    // region's ops (A/B).
+    bool hc_ops_disabled()
+    {
+        static const bool off = [] {
+            const char* e = std::getenv("TS_GGML_HC_OPS");
+            return e != nullptr && e[0] == '0';
+        }();
+        return off;
+    }
+
+    bool try_lower_hc(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, std::vector<ggml_tensor*>& results)
+    {
+        if ((kind != FUSED_HC_MIX && kind != FUSED_HC_SCATTER) || nip < 2 || hc_ops_disabled()) return false;
+        const std::int64_t n = ip[0], hc = ip[1];
+        if (n <= 0 || hc <= 0) return false;
+        ggml_context* ctx = g->ctx;
+        if (kind == FUSED_HC_MIX)
+        {
+            // the normed streams and the gates before their sigmoid, both [hc * n, T]; ip n, hc.
+            if (ns != 2) return false;
+            ggml_tensor* xn = node_at(g, s[0]);
+            ggml_tensor* gates = node_at(g, s[1]);
+            if (xn->type != GGML_TYPE_F32 || gates->type != GGML_TYPE_F32 || !ggml_is_contiguous(xn) || !ggml_is_contiguous(gates))
+                return false;
+            const std::int64_t width = n * hc, T = ggml_nelements(xn) / width;
+            if (T <= 0 || ggml_nelements(xn) != width * T || ggml_nelements(gates) != width * T) return false;
+            ggml_tensor* mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n, hc, T), ggml_reshape_3d(ctx, gates, n, hc, T),
+                                                        1.0f / static_cast<float>(hc));
+            if (!ggml_backend_supports_op(graph_backend(g), mixed)) return false;
+            results = { mixed };
+            return true;
+        }
+        // the residual streams [hc * n, T], the block output [n, T] and the read's inject before its 1/hc scale [hc, T];
+        // ip n, hc. stream_c += out * 2 * sigmoid(inject_c / hc).
+        if (ns != 3) return false;
+        ggml_tensor* res = node_at(g, s[0]);
+        ggml_tensor* b = node_at(g, s[1]);
+        ggml_tensor* inject = node_at(g, s[2]);
+        if (res->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || inject->type != GGML_TYPE_F32
+            || !ggml_is_contiguous(res) || !ggml_is_contiguous(b))
+            return false;
+        const std::int64_t T = ggml_nelements(b) / n;
+        if (T <= 0 || ggml_nelements(b) != n * T || ggml_nelements(res) != n * hc * T || inject->ne[0] != hc || ggml_nrows(inject) != T)
+            return false;
+        ggml_tensor* w = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, inject, 1.0f / static_cast<float>(hc))), 2.0f);
+        ggml_tensor* out = ggml_dsv4_hc_post(ctx, ggml_reshape_2d(ctx, b, n, T), ggml_reshape_3d(ctx, res, n, hc, T),
+                                             ggml_reshape_2d(ctx, w, hc, T), nullptr);
+        if (!ggml_backend_supports_op(graph_backend(g), out)) return false;
+        results = { ggml_reshape_2d(ctx, out, n * hc, T) };
+        return true;
+    }
+
     bool try_lower_lora_linear(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
                                std::vector<ggml_tensor*>& results)
     {
@@ -2441,8 +2500,9 @@ namespace
         }
         else if (kind == FUSED_HC_MIX)
         {
-            // the normed streams and the gates before their sigmoid, both [hc * n, T]; ip n, hc.
-            if (ns != 2 || nip < 2) return false;
+            // the normed streams and the gates before their sigmoid, both [hc * n, T]; ip n, hc[, 1: the output mixer, which
+            // the prompt kernels do not serve].
+            if (ns != 2 || nip < 2 || (nip > 2 && ip[2] == 1)) return false;
             const std::int64_t n = ip[0], hc = ip[1];
             const std::int64_t T = in[0]->ne[1];
             if (T < device_ops_min_rows() || !tsm::hc_prompt_supported(graph_backend(g))) return false;
@@ -3669,6 +3729,17 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             return 2;
         }
         const bool served = try_serve_region(g, kind, srcs, nsrc, ip, nip, fp, nfp);
+        if (!served && try_lower_hc(g, kind, srcs, nsrc, ip, nip, lowered))
+        {
+            DeviceRegion r;
+            r.kind = kind;
+            r.in_graph = true;
+            r.results = std::move(lowered);
+            g->regions.push_back(std::move(r));
+            g->open_regions.push_back(static_cast<int>(g->regions.size()) - 1);
+            g->serving = g->open_regions.back();
+            return 2;
+        }
         g->open_regions.push_back(served ? static_cast<int>(g->regions.size()) - 1 : -1);
         if (served) g->serving = g->open_regions.back();
         return served ? 1 : 0;

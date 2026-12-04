@@ -3920,6 +3920,9 @@ namespace TensorSharp.Models
         /// <summary>Tests: a host-served layer's selection runs as its ops, not as a <see cref="GraphFusion.MoeSelect"/> region.</summary>
         internal bool MoeSelectRegionDisabledForTests { get; set; }
 
+        /// <summary>Tests: the routing weights are not expanded ahead of the experts on the GGML backends (no routing fusion order).</summary>
+        internal bool RoutingFusionOrderDisabledForTests { get; set; }
+
         /// <summary>Tests: one MoE layer's routes as a step's graph picked them on its device: each row's K expert ids and the
         /// scores the router ranked the experts by ([experts, rows]), the rows in the step's order (sequence s's
         /// <paramref name="Counts"/>[s] rows at positions <paramref name="Starts"/>[s] on).</summary>
@@ -4030,6 +4033,12 @@ namespace TensorSharp.Models
                     stackalloc[] { 1f });
             }
             if (selectRegion) step.EndFused(stackalloc[] { selected, weights });
+            // On the GGML backends the routing weights enter the ggml graph here, before the experts that read the routes:
+            // a graph expanded from its outputs places the experts' products between the top-K and the weights' gather
+            // (it visits a product before the weights that scale it), which breaks the chain ggml-metal and ggml-cuda fuse
+            // into one routing kernel (softmax, top-K, gather, normalize, scale: ggml's topk_moe). llama.cpp's build_moe_ffn
+            // expands its weights the same way. Effects reach the graph in program order; the node is read anyway.
+            if (IsGgmlBackend && !RoutingFusionOrderDisabledForTests) step.Effect(weights);
 
             int output;
             if (IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts)

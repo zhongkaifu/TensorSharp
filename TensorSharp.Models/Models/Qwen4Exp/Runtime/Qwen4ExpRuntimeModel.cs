@@ -310,8 +310,9 @@ namespace TensorSharp.Models
             int rows = step.Rows, hc = p.Hc;
             int block = step.Cont(output);
             // A prompt chunk's scatter is one region a backend may run as one pass (GraphFusion.HcScatter: Metal's
-            // prompt-width hyper-connection scatter, Qwen4ExpModel's tsm_hc_scatter: 4.85 -> 3.89 s on a 3.6K prompt).
-            bool region = rows > 1 || step.RegionsAtAnyWidth;
+            // prompt-width hyper-connection scatter, Qwen4ExpModel's tsm_hc_scatter: 4.85 -> 3.89 s on a 3.6K prompt); the
+            // GGML backends take decode rows as one ggml_dsv4_hc_post node too (HcRegionsAtAnyWidth).
+            bool region = rows > 1 || HcRegionsAtAnyWidth(step);
             if (region) step.BeginFused(GraphFusion.HcScatter, stackalloc[] { stream, block, context }, stackalloc long[] { p.Hidden, hc });
             int w = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Sigmoid, step.Op(GraphOp.Scale, stackalloc[] { context }, default, stackalloc[] { 1f / hc })) },
                 default, stackalloc[] { 2f });
@@ -361,9 +362,11 @@ namespace TensorSharp.Models
             int lo = step.Op(GraphOp.Silu, step.Op(GraphOp.Scale, stackalloc[] { step.MatMul(down, xn) }, default, stackalloc[] { 1f / hc }));
             int gates = step.MatMul(up, lo);
             // A prompt chunk's block read mixes in one region a backend may run as one kernel (GraphFusion.HcMix: Metal's,
-            // where the whole read cannot run fused); the output mixer's stays ops, as Qwen4ExpModel ran it.
-            bool region = rows > 1 && inject != null;
-            if (region) step.BeginFused(GraphFusion.HcMix, stackalloc[] { xn, gates }, stackalloc long[] { n, hc });
+            // where the whole read cannot run fused); the output mixer's stays ops on Metal's prompt kernels, as
+            // Qwen4ExpModel ran it (ip[2] = 1: lowered, never served). On the GGML backends every width's mix is one
+            // ggml_dsv4_hc_pre_gated node where no device operation serves it (HcRegionsAtAnyWidth).
+            bool region = (rows > 1 && inject != null) || HcRegionsAtAnyWidth(step);
+            if (region) step.BeginFused(GraphFusion.HcMix, stackalloc[] { xn, gates }, stackalloc long[] { n, hc, inject == null ? 1 : 0 });
             int gated = step.Op(GraphOp.Mul, xn, step.Op(GraphOp.Sigmoid, gates));
             const long f = sizeof(float);
             int mixed = step.View2(gated, n, rows, width * f, 0);
@@ -375,13 +378,27 @@ namespace TensorSharp.Models
             return mixed;
         }
 
-        /// <summary>RMS norm of each stream of x [hc·n, rows], times the [hc·n] gammas of <paramref name="weight"/>.</summary>
+        /// <summary>RMS norm of each stream of x [hc·n, rows], times the [hc·n] gammas of <paramref name="weight"/>. On the GGML
+        /// backends the gammas multiply the [n, hc, rows] norm as [n, hc] (llama.cpp's grouped norm), so a backend that fuses
+        /// a norm with its multiply runs one kernel (ggml-metal's NORM_MUL; a reshape between them kept them two, 160 kernels
+        /// a decode step). The normed streams are then a view, which Metal's prompt-width mix kernel (tsm_hc_mix, used where
+        /// the fused read is off) cannot bind: that mix runs as ggml's ggml_dsv4_hc_pre_gated node (try_lower_hc) instead,
+        /// and a tiered-expert prompt then answers as the all-accelerator one (the tsm mix under host-expert segments
+        /// strayed 1.3e-2: TieredExperts_PromptOverflow_RunsOnTheAccelerator_Metal).</summary>
         private int GroupedNorm(GraphStep step, int x, int rows, string weight)
         {
             PleSpec p = Ple;
             int perStream = step.Op(GraphOp.RmsNorm, stackalloc[] { step.Reshape(step.Cont(x), p.Hidden, p.Hc, rows) }, default, stackalloc[] { Config.Eps });
+            if (IsGgmlBackend)
+                return step.Reshape(step.Op(GraphOp.Mul, perStream, step.Reshape(step.Weight(weight), p.Hidden, p.Hc)), p.StreamFloats, rows);
             return step.Op(GraphOp.Mul, step.Reshape(perStream, p.StreamFloats, rows), step.Weight(weight));
         }
+
+        /// <summary>The hyper-connection mix and scatter open their regions at every width: on the GGML backends, whose
+        /// graph builder lowers an unserved region to upstream ggml's ggml_dsv4_hc_pre_gated / ggml_dsv4_hc_post nodes
+        /// (a decode step's 82 mixes and scatters were ~600 sigmoid, multiply, add and scale kernels on Metal), and on
+        /// executors that fuse regions at any width.</summary>
+        private bool HcRegionsAtAnyWidth(GraphStep step) => step.RegionsAtAnyWidth || IsGgmlBackend;
 
         /// <summary>x [n, rows] times each row's [hc] weights: [n, hc, rows], each element the one product x[m] * w[c]. As a
         /// one-term product (a [1, n, rows] by [1, hc, rows] mul_mat) instead of hc copies of x and a multiply: ggml-metal
