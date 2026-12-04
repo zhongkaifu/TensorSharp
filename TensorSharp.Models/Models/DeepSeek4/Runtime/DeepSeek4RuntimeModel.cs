@@ -66,6 +66,8 @@ namespace TensorSharp.Models
 
         /// <summary>The hyper-connection scales (<c>hc_*_scale</c>, three each) on the host: they are ops' scalars.</summary>
         private protected readonly Dictionary<string, float[]> _hcScales = new();
+        // A block's pre and post gate scales a column ([hc] of scale[0], [hc] of scale[1]), made once.
+        private readonly Dictionary<string, float[]> _hcGateScales = new();
 
         internal DeepSeek4RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             int layerSplitDegree = 1)
@@ -381,16 +383,23 @@ namespace TensorSharp.Models
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
             int rows = step.Rows, hc = _hc;
             int mixes = HcMixes(step, stream, LayerName(layer, $"hc_{part}_fn.weight"));                   // [(2 + hc) hc, rows]
-            float[] scale = _hcScales[LayerName(layer, $"hc_{part}_scale.weight")];
+            string scaleName = LayerName(layer, $"hc_{part}_scale.weight");
             int baseW = step.Weight(LayerName(layer, $"hc_{part}_base.weight"));
             const long f = sizeof(float);
             long width = (2 + hc) * hc;
-            int pre = step.View2(mixes, hc, rows, width * f, 0);
-            pre = step.Op(GraphOp.Add, step.Op(GraphOp.Scale, stackalloc[] { pre }, default, stackalloc[] { scale[0] }), step.View2(baseW, hc, 1, hc * f, 0));
-            pre = step.Op(GraphOp.ScaleBias, stackalloc[] { step.Op(GraphOp.Sigmoid, pre) }, default, stackalloc[] { 1f, _hcEps });
-            int post = step.View2(mixes, hc, rows, width * f, hc * f);
-            post = step.Op(GraphOp.Add, step.Op(GraphOp.Scale, stackalloc[] { post }, default, stackalloc[] { scale[1] }), step.View2(baseW, hc, 1, hc * f, hc * f));
-            post = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Sigmoid, post) }, default, stackalloc[] { 2f });
+            // The pre and post gates' logits (mixes [0, hc) and [hc, 2 hc)) together: each column times its gate's scale (the
+            // same product as scaling each gate alone), its base added, one sigmoid; then pre = sigmoid + eps, post = 2 sigmoid.
+            if (!_hcGateScales.TryGetValue(scaleName, out float[] gateScales))
+            {
+                float[] scale = _hcScales[scaleName];
+                gateScales = new float[2 * hc];
+                for (int i = 0; i < hc; i++) { gateScales[i] = scale[0]; gateScales[hc + i] = scale[1]; }
+                _hcGateScales[scaleName] = gateScales;
+            }
+            int gates = step.Op(GraphOp.Mul, step.View2(mixes, 2 * hc, rows, width * f, 0), step.ConstantInputF32(gateScales, 2 * hc, 1));
+            gates = step.Op(GraphOp.Sigmoid, step.Op(GraphOp.Add, gates, step.View2(baseW, 2 * hc, 1, 2 * hc * f, 0)));   // [2 hc, rows]
+            int pre = step.Op(GraphOp.ScaleBias, stackalloc[] { step.View2(gates, hc, rows, 2 * hc * f, 0) }, default, stackalloc[] { 1f, _hcEps });
+            int post = step.Op(GraphOp.Scale, stackalloc[] { step.View2(gates, hc, rows, 2 * hc * f, hc * f) }, default, stackalloc[] { 2f });
             int comb = HcComb(step, mixes, step.Weight(LayerName(layer, $"hc_{part}_scale.weight")), baseW);   // [hc, hc, rows]
             if (!ReferenceEquals(_hcContextStep, step))
             {
