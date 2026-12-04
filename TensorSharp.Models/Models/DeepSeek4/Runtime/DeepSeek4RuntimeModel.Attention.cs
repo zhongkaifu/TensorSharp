@@ -806,12 +806,12 @@ namespace TensorSharp.Models
             int groupDim = heads / _oGroups * _headDim;
             const long f = sizeof(float);
             string name = LayerName(layer, "attn_output_a.weight");
-            if (_backend == BackendType.GgmlCuda && step.Rank < 0 && _groupedOutputWhole.TryGetValue(layer, out QuantizedWeight whole))
+            if (_groupedOutputWhole.Contains(layer))
             {
                 // ggml_cuda, a quantized LoRA: one batched product over the groups (the legacy's: the weight as [group dim, rank,
                 // groups], the heads as [group dim, rows, groups]), where a product, a copy and a join a group had cost three
                 // launches each (eight groups: 280 of a V4.1 decode step's 723 mat-vecs and 280 of its joins).
-                int w = step.QuantWeightAs(whole, groupDim, _oLora, _oGroups);
+                int w = step.Reshape(step.Weight(name), groupDim, _oLora, _oGroups);
                 int grouped = step.Permute(step.Reshape(output, groupDim, _oGroups, rows), 0, 2, 1, 3);       // [group dim, rows, groups]
                 int low = step.Op(GraphOp.MulMat, w, grouped);                                                // [rank, rows, groups]
                 return step.Reshape(step.Cont(step.Permute(low, 0, 2, 1, 3)), (long)_oLora * _oGroups, rows);

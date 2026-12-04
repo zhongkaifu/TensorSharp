@@ -297,6 +297,13 @@ namespace TensorSharp.Models
         {
             string name = LayerName(layer, "attn_output_a.weight");
             int groupDim = Config.NumHeads / _oGroups * _headDim;
+            // ggml_cuda, one device a stage: a quantized LoRA stays one weight (preloaded whole) for its one batched product
+            // (EmitAttentionOutput); tensor-parallel ranks and the other backends take the groups as weights of their own.
+            if (_backend == BackendType.GgmlCuda && Mesh.TensorParallel <= 1 && _quantWeights.ContainsKey(name))
+            {
+                _groupedOutputWhole.Add(layer);
+                return;
+            }
             if (_quantWeights.Remove(name, out QuantizedWeight q))
             {
                 long rows = q.RawBytes / NativeDequant.RowSize(q.GgmlType, q.Ne0);
@@ -307,7 +314,6 @@ namespace TensorSharp.Models
                     _quantWeights[GroupWeight(name, g)] = QuantizedWeight.CreateExternalView(q.Data + (nint)(g * _oLora * rowBytes),
                         _oLora * rowBytes, q.GgmlType, q.Ne0, _oLora, q);
                 _groupedOutputOwners.Add(q);
-                _groupedOutputWhole[layer] = q;
                 return;
             }
             if (_weights.Remove(name, out Tensor t))
@@ -329,8 +335,9 @@ namespace TensorSharp.Models
 
         private readonly List<QuantizedWeight> _groupedOutputOwners = new();
 
-        /// <summary>A layer's quantized grouped output LoRA whole ([group dim, rank x groups]), for its one batched product.</summary>
-        private readonly Dictionary<int, QuantizedWeight> _groupedOutputWhole = new();
+        /// <summary>The layers whose quantized grouped output LoRA stays one weight ([group dim, rank x groups]) for its one
+        /// batched product (ggml_cuda, no tensor parallelism).</summary>
+        private readonly HashSet<int> _groupedOutputWhole = new();
 
         /// <summary>The hash layer's [vocab, K] expert ids (<c>ffn_gate_tid2eid</c>, I32).</summary>
         private unsafe int[] ReadTokenExperts(int layer)
