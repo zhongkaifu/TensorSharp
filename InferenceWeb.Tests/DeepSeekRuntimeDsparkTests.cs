@@ -18,9 +18,9 @@ using Xunit.Abstractions;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// DSpark on the runtime families (stage S6 of docs/design/deepseek-unified.md): the shared block drafter's family-block
-/// backbone over the three drafter layouts (V4's <c>deepseek4-dspark</c>, V4.1's <c>deepseek41-dspark</c> and the 1017's
-/// <c>dflash</c> export), held to
+/// DSpark on the runtime family (stage S6 of docs/design/deepseek-unified.md): the shared block drafter's family-block
+/// backbone over V4.1's two drafter layouts (<c>deepseek41-dspark</c> and the 1017's <c>dflash</c> export; V4 left the
+/// project with its <c>deepseek4-dspark</c>), held to
 /// <list type="bullet">
 /// <item>the legacy's frozen drafter goldens (<see cref="DeepSeekGoldens"/>' <c>dspark</c> cases, frozen on ggml_cpu, the only
 /// Mac lane the legacy drafts on): each round teacher-forced on the frozen anchor and drafts, the prefill and verify rows by the
@@ -266,8 +266,8 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         }
         notes.Insert(0, $"{frozen.Lane}: {equal} of {compared} drafts equal the frozen ones before any parting; their confidences at most " +
             $"{worstConfidence:E2} from the frozen");
-        // F32: V4 within 1e-6, V4.1 within a few 1e-3 (its trunk rounds every cache commit to FP8/MXFP4/NVFP4 bins, a step function
-        // that moves a long prompt's features past float rounding: S3's allowance 5); the bound 5e-3 is the measured 2.5e-3 x 2.
+        // F32: within a few 1e-3 (V4.1's trunk rounds every cache commit to FP8/MXFP4/NVFP4 bins, a step function that moves a long
+        // prompt's features past float rounding: S3's allowance 5); the bound 5e-3 is the measured 2.5e-3 x 2.
         Assert.True(!strict || worstConfidence <= 5e-3, $"a drafted position's confidence is {worstConfidence:E3} from the frozen one");
         return new DeepSeekGoldens.Result(outputs, tokens.ToArray(), confidences.ToArray());
     }
@@ -277,36 +277,34 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// <summary>The drafter fixtures: the target fixture, the drafter layout, YOCO (the dflash drafter keeps it).</summary>
     public static TheoryData<string, string, bool> Drafters() => new()
     {
-        { "v4", DeepSeekGoldens.V4Drafter, false },
         { "v41", DeepSeekGoldens.V41Drafter, false },
         { "v41-dflash", DeepSeekGoldens.DflashDrafter, false },
         { "v41-dflash", DeepSeekGoldens.DflashDrafter, true },
     };
 
-    /// <summary>Prompts whose greedy continuations on the V4 and V4.1 fixtures hold no end-of-sequence id (1) for 24 tokens on
+    /// <summary>Prompts whose greedy continuations on the V4.1 fixtures hold no end-of-sequence id (1) for 24 tokens on
     /// ggml_cpu (the shared checks' default prompts end at once on these fixtures).</summary>
     private static readonly int[][] Prompts = new uint[] { 1, 2, 5 }.Select(seed => DeepSeekGoldens.Tokens(20 + (int)seed % 9, 0x1000u + seed * 7919u)).ToArray();
 
     /// <summary>The share of the plain logit a stream may part at on a lane whose verify rows round apart from decode rows:
-    /// ggml_cpu's products give a row its bits whatever rows share its step (bit for bit there for V4), but V4.1's exact F32
-    /// attention of a single query row runs as explicit F32 products there (S4's 3a23de82) and a verify window's as the flash
-    /// kernel, so V4.1's verify rows part from its decode rows by F32 rounding, which a near-tie route or argmax may amplify (the
-    /// GPU lanes' 5e-2; over host experts with a binding clamp it parted at 1.05e-2); the managed executor's
-    /// multi-row products (a verify window, a prompt) and the GPU kernels round apart from one row's, so a near-tie may flip.
-    /// The managed lane takes 0.1: three V4 requests at once parted at their 20th token by 8.1e-2 of the largest logit (its
-    /// recomputed context's: a prompt forward, itself ~2e-2 from decode rows there), a route flip inside the network between
-    /// its verify window's multi-row products and the decode rows (stage S6's report, open for the coordinator).</summary>
-    private static double LosslessTie(BackendType backend, string fixture = null)
-        => backend == BackendType.GgmlCpu ? (fixture != null && DeepSeekGoldens.IsV41(fixture) ? 5e-2 : 0) : backend == BackendType.Cpu ? 0.1 : 5e-2;
+    /// ggml_cpu's products give a row its bits whatever rows share its step, but V4.1's exact F32 attention of a single query
+    /// row runs as explicit F32 products there (S4's 3a23de82) and a verify window's as the flash kernel, so its verify rows
+    /// part from its decode rows by F32 rounding, which a near-tie route or argmax may amplify (the GPU lanes' 5e-2; over host
+    /// experts with a binding clamp it parted at 1.05e-2); the managed executor's multi-row products (a verify window, a
+    /// prompt) and the GPU kernels round apart from one row's, so a near-tie may flip. The managed lane takes 0.1 (S6-7,
+    /// accepted): three requests at once parted at their 20th token by 8.1e-2 of the largest logit (V4's fixture, measured
+    /// before V4 left the project: its recomputed context's, a prompt forward itself ~2e-2 from decode rows there), a route
+    /// flip inside the network between its verify window's multi-row products and the decode rows.</summary>
+    private static double LosslessTie(BackendType backend) => backend == BackendType.Cpu ? 0.1 : 5e-2;
 
     private void Lossless(BackendType backend, string fixture, string layout, bool yoco)
     {
         string label = $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} on {backend}";
         StandardDecoderModel Make() => Create(fixture, layout, backend, _dir, yoco);
-        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(Make, label, maxNew: 24, tieTolerance: LosslessTie(backend, fixture),
+        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(Make, label, maxNew: 24, tieTolerance: LosslessTie(backend),
             reference: () => Create(fixture, null, backend, _dir, yoco), prompt: Prompts[0]);
         // The trunk's own verify and rewind with drafts accepted and rejected (the random drafter's are mostly rejected).
-        SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(Make, label + " scripted", maxNew: 24, tieTolerance: LosslessTie(backend, fixture),
+        SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(Make, label + " scripted", maxNew: 24, tieTolerance: LosslessTie(backend),
             reference: () => Create(fixture, null, backend, _dir, yoco));
         output.WriteLine($"{label}: speculative greedy equals plain greedy (block drafter and scripted drafts)");
     }
@@ -345,16 +343,8 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     {
         var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0 };
         return SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() => Create(fixture, layout, backend, _dir, yoco), options,
-            $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} on {backend}", prompts: Prompts, nearTie: EngineTie(backend, fixture));
+            $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} on {backend}", prompts: Prompts, nearTie: LosslessTie(backend));
     }
-
-    /// <summary>Several requests at once: <see cref="LosslessTie"/>, but V4 on ggml_cuda takes 0.35. Three V4 requests' batched verify
-    /// windows (18 rows: ggml-cuda's tiled quantized products) parted from the plain batch's decode rows (its mat-vec kernels) at
-    /// their 15th token by 0.295 of the largest logit, inside a two-token repetition the plain stream left one cycle earlier: a
-    /// route flip of the synthetic fixture's Q8 noise between the two products (A40, stage S6). The solo stream is bit for bit
-    /// there and the rejected drafts leave no trace; open for the coordinator, as the managed lane's 0.1.</summary>
-    private static double EngineTie(BackendType backend, string fixture)
-        => backend == BackendType.GgmlCuda && !DeepSeekGoldens.IsV41(fixture) ? 0.35 : LosslessTie(backend, fixture);
 
     [Theory]
     [MemberData(nameof(Drafters))]
@@ -460,10 +450,10 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         Assert.Equal(rewound.Drafts, otherRejected.Drafts);
         Assert.True(leak == 0, $"{fixture}+{layout}: the rows after the rewind depend on the rejected drafts ({leak:E3})");
         // Against a fresh 2-row call: bit for bit where a row's arithmetic does not follow its call's width (ggml_cpu; the managed
-        // executor on arm64). On ggml_metal V4's products of the kept rows ran in a 6-row step there and in a 2-row step in the
-        // fresh run (Metal's matrix and vector kernels round apart; V4.1 takes its float rows exactly): S4's measured V4
-        // batched-vs-alone spread there is 1.4e-5, the bound 1e-4. The managed executor's x64 kernels block multi-row products
-        // (1.3e-2 on V4 on the A40 VM's x64 host, where the rejected-drafts check above holds bit for bit): reported there.
+        // executor on arm64). On ggml_metal a quantized product of the kept rows runs in a 6-row step there and in a 2-row step in
+        // the fresh run (Metal's matrix and vector kernels round apart; V4.1 takes its float rows exactly): the bound 1e-4 (S4's
+        // measured batched-vs-alone spread there, 1.4e-5). The managed executor's x64 kernels block multi-row products (1.3e-2 on
+        // the A40 VM's x64 host, where the rejected-drafts check above holds bit for bit): reported there.
         bool widthFree = backend == BackendType.GgmlCpu
             || (backend == BackendType.Cpu && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64);
         if (widthFree || backend == BackendType.GgmlMetal)
@@ -476,7 +466,6 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
 
     public static TheoryData<string, string> RejectionDrafters() => new()
     {
-        { "v4", DeepSeekGoldens.V4Drafter },
         { "v41", DeepSeekGoldens.V41Drafter },
         { "v41-dflash", DeepSeekGoldens.DflashDrafter },
     };
@@ -510,7 +499,6 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// layer of an earlier stage is refused, naming the layer.
     /// </summary>
     [Theory]
-    [InlineData("v4", DeepSeekGoldens.V4Drafter)]
     [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter)]
     public async Task DsparkOverTwoStagesIsPlainGreedy(string fixture, string layout)
     {
@@ -553,22 +541,16 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// Routed experts at host seams (--cpu-moe for the models this flow loads; the legacy measured V4.1 DSpark at --n-cpu-moe 2):
     /// DeepSeek's clamped SwiGLU computed on the host (<c>MoeHostExperts</c> activation 4) answers as the device's experts do,
     /// under a clamp that binds (0.5 on every layer: the fixtures' own 10 never does, so the clamp is shown to matter first),
-    /// and DSpark over host experts is plain greedy over them. ggml_metal runs V4 only: V4.1's QuantRound nodes do not run
-    /// between host-expert pauses there yet (refused, named).
+    /// and DSpark over host experts is plain greedy over them. Not on ggml_metal: V4.1's QuantRound nodes do not run between
+    /// host-expert pauses there yet (refused, named).
     /// </summary>
     [Theory]
-    [InlineData("v4")]
     [InlineData("v41")]
     public void ClampedHostExpertsMatchTheDeviceOnTheManagedBackend(string fixture) => ClampedHostExperts(BackendType.Cpu, fixture);
 
     [GgmlTheory(BackendType.GgmlCpu)]
-    [InlineData("v4")]
     [InlineData("v41")]
     public void ClampedHostExpertsMatchTheDeviceOnGgmlCpu(string fixture) => ClampedHostExperts(BackendType.GgmlCpu, fixture);
-
-    [GgmlTheory(BackendType.GgmlMetal)]
-    [InlineData("v4")]
-    public void ClampedHostExpertsMatchTheDeviceOnGgmlMetal(string fixture) => ClampedHostExperts(BackendType.GgmlMetal, fixture);
 
     /// <summary>V4.1 over host experts on ggml_metal: refused at its first step, named (its QuantRound nodes and the pauses).</summary>
     [GgmlFact(BackendType.GgmlMetal)]
@@ -582,33 +564,27 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     }
 
     [MlxTheory]
-    [InlineData("v4")]
     [InlineData("v41")]
     public void ClampedHostExpertsMatchTheDeviceOnMlx(string fixture) => ClampedHostExperts(BackendType.Mlx, fixture);
 
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData("v4")]
     [InlineData("v41")]
     public void ClampedHostExpertsMatchTheDeviceOnGgmlCuda(string fixture) => ClampedHostExperts(BackendType.GgmlCuda, fixture);
 
     [Theory]
-    [InlineData("v4", DeepSeekGoldens.V4Drafter)]
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
     public void DsparkOverHostExpertsIsPlainGreedyOnTheManagedBackend(string fixture, string layout)
         => DsparkOverHostExperts(BackendType.Cpu, fixture, layout);
 
     [GgmlTheory(BackendType.GgmlCpu)]
-    [InlineData("v4", DeepSeekGoldens.V4Drafter)]
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
     public void DsparkOverHostExpertsIsPlainGreedyOnGgmlCpu(string fixture, string layout) => DsparkOverHostExperts(BackendType.GgmlCpu, fixture, layout);
 
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData("v4", DeepSeekGoldens.V4Drafter)]
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
     public void DsparkOverHostExpertsIsPlainGreedyOnGgmlCuda(string fixture, string layout) => DsparkOverHostExperts(BackendType.GgmlCuda, fixture, layout);
 
     [MlxTheory]
-    [InlineData("v4", DeepSeekGoldens.V4Drafter)]
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
     public void DsparkOverHostExpertsIsPlainGreedyOnMlx(string fixture, string layout) => DsparkOverHostExperts(BackendType.Mlx, fixture, layout);
 
@@ -698,20 +674,18 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [Fact]
     public void GreedyDsparkRunsOnATimingFreeSchedule()
     {
-        using (StandardDecoderModel model = Create("v4", DeepSeekGoldens.V4Drafter, BackendType.Cpu, _dir))
+        using (StandardDecoderModel model = Create("v41", DeepSeekGoldens.V41Drafter, BackendType.Cpu, _dir))
             Assert.True(((ISpeculativeTarget)model).SpecGreedyScheduleIsTimingFree);
-        using (StandardDecoderModel plain = Create("v4", null, BackendType.Cpu, _dir))
+        using (StandardDecoderModel plain = Create("v41", null, BackendType.Cpu, _dir))
             Assert.False(((ISpeculativeTarget)plain).SpecGreedyScheduleIsTimingFree);
     }
 
     // ---------------------------------------------------------------- the loader
 
-    /// <summary>Each target takes its own layouts: V4 a V4.1 drafter no, V4.1 a V4 drafter no, a dflash export only with the
+    /// <summary>V4.1 takes its own layouts: V4's <c>deepseek4-dspark</c> no (V4 left the project), a dflash export only with the
     /// target's record of its noise token and Markov rank (the v41 fixture has none); each refusal names why.</summary>
     [Theory]
-    [InlineData("v4", DeepSeekGoldens.V41Drafter, "not a deepseek4 DSpark drafter")]
-    [InlineData("v4", DeepSeekGoldens.DflashDrafter, "not a deepseek4 DSpark drafter")]
-    [InlineData("v41", DeepSeekGoldens.V4Drafter, "not a deepseek41 DSpark drafter")]
+    [InlineData("v41", DeepSeekGoldens.RefusedV4Layout, "not a deepseek41 DSpark drafter")]
     [InlineData("v41", DeepSeekGoldens.DflashDrafter, "deepseek41.dspark.")]
     public void ADrafterOfAnotherLayoutIsRefused(string fixture, string layout, string because)
     {

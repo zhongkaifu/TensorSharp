@@ -10,35 +10,34 @@ using TensorSharp.Graph;
 namespace TensorSharp.Models
 {
     /// <summary>
-    /// DeepSeek's DSpark drafter on the runtime (docs/design/deepseek-unified.md G10): the shared block drafter's family-block
-    /// backbone (StandardDecoderModel.FamilyBlockDraft.cs) runs the drafter's stages as this family's layers past the stack
-    /// (raw layers: compress ratio 0, the raw rotary, no indexer, no Engram), with the hooks below, as the legacy native engine
-    /// ran them (ggml_ops_deepseek4.cpp build_dspark_*):
+    /// DeepSeek V4.1's DSpark drafter on the runtime (docs/design/deepseek-unified.md G10): the shared block drafter's
+    /// family-block backbone (StandardDecoderModel.FamilyBlockDraft.cs) runs the drafter's stages as this family's layers past
+    /// the stack (raw layers: compress ratio 0, the raw rotary, no indexer, no Engram), with the hooks below, as the legacy
+    /// native engine ran them (ggml_ops_deepseek4.cpp build_dspark_*):
     /// <list type="bullet">
-    /// <item><b>Features</b>: the mean of the hyper-connection streams (<c>hc_mean</c>) at each target layer: V4's targets are
-    /// layer outputs (the stream entering the next layer), V4.1's the attention inputs after Engram
-    /// (<see cref="StandardDecoderModel.CapturesFollowLayerPrologue"/>).</item>
+    /// <item><b>Features</b>: the mean of the hyper-connection streams (<c>hc_mean</c>) at each target layer's attention input
+    /// after Engram (<see cref="StandardDecoderModel.CapturesFollowLayerPrologue"/>).</item>
     /// <item><b>Ring keys</b>: <c>attn_kv</c> over the encoded rows, its norm, the raw rotary at the rows' positions, the cache's
-    /// rounding (V4.1 FP8) and the F16 store's.</item>
-    /// <item><b>Attention</b>: the stage's queries over the ring and the block (the key is the value) with the sinks, at the
-    /// trunk's precision (V4.1 exact F32).</item>
-    /// <item><b>Head</b>: V4 mixes the last stage's streams with the drafter's <c>hc_head_*</c>, V4.1 collapses them with the
-    /// last feed-forward block's delayed gate; then the drafter's norm and the trunk's head.</item>
+    /// FP8 rounding and the F16 store's.</item>
+    /// <item><b>Attention</b>: the stage's queries over the ring and the block (the key is the value) with the sinks, in exact
+    /// F32 as the trunk's.</item>
+    /// <item><b>Head</b>: the last stage's streams collapsed with the last feed-forward block's delayed gate (V4.1's
+    /// <see cref="EmitFamilyDraftHeadInput"/>); then the drafter's norm and the trunk's head.</item>
     /// </list>
+    /// V4 serves no drafter (V4 left the project; its <c>deepseek4-dspark</c> layout is refused, named).
     /// </summary>
     internal partial class DeepSeek4RuntimeModel
     {
-        /// <summary>V4.1's drafters name attention inputs after Engram and record their experts; V4's name layer outputs.</summary>
+        /// <summary>The family serves a DSpark drafter (V4.1, whose drafters name attention inputs after Engram); V4 serves none.</summary>
         private protected virtual bool DrafterTargetsLayerInputs => false;
 
         /// <summary>The trunk's attention precision on the drafter's stages (V4.1: exact F32, as its trunk).</summary>
         private protected virtual bool ExactF32Attention => false;
 
-        protected override DFlashConfig.FamilyShape FamilyDrafterShape => new()
+        protected override DFlashConfig.FamilyShape FamilyDrafterShape => !DrafterTargetsLayerInputs ? null : new()
         {
             TargetArchitecture = Config.Architecture,
-            Layouts = DrafterTargetsLayerInputs ? new[] { "deepseek41-dspark", DFlashConfig.ArchName }
-                : new[] { "deepseek4-dspark", "deepseek_v4_flash_dspark_draft", "" },
+            Layouts = new[] { "deepseek41-dspark", DFlashConfig.ArchName },
             HiddenSize = Config.HiddenSize,
             NumHeads = Config.NumHeads,
             HeadDim = _headDim,
@@ -49,12 +48,7 @@ namespace TensorSharp.Models
             NumLayers = Config.NumLayers,
             VocabSize = Config.VocabSize,
             ExpertsUsed = ExpertsUsed,
-            TargetsAreLayerOutputs = !DrafterTargetsLayerInputs,
-            DrafterRecordsExperts = DrafterTargetsLayerInputs,
         };
-
-        /// <summary>The drafter's head mixer's scale (V4's <c>hc_head_scale</c>).</summary>
-        private float[] _draftHeadScale;
 
         protected override void PrepareFamilyDrafterWeights(int firstLayer, int stages)
         {
@@ -77,12 +71,6 @@ namespace TensorSharp.Models
                     _hcScales[name] = HostFloats(name, 3);
                 }
             }
-            if (!HasHeadMixer) return;
-            string prefix = DFlashConfig.WeightPrefix;
-            foreach (string part in new[] { "hc_head_fn.weight", "hc_head_scale.weight", "hc_head_base.weight" })
-                if (!HasWeight(prefix + part))
-                    throw new NotSupportedException($"{Family}: the DSpark drafter has no {part} (V4's head mixer).");
-            _draftHeadScale = HostFloats(prefix + "hc_head_scale.weight", 1);
         }
 
         /// <summary>The mean of the hyper-connection streams of a captured row [hc·n, rows]: [n, rows] (the legacy's hc_mean:
@@ -114,13 +102,9 @@ namespace TensorSharp.Models
         protected override int EmitFamilyDraftAttention(GraphStep step, int layer, int q, int keys, int mask, float scale)
             => step.FlashAttention(q, keys, keys, mask, scale, sinks: step.Weight(LayerName(layer, "attn_sinks.weight")), exactF32: ExactF32Attention);
 
-        /// <summary>V4: the drafter's head mixer (<c>hc_head_*</c>) over the last stage's streams, the trunk head's recipe without
-        /// the output norm.</summary>
-        protected override int EmitFamilyDraftHeadInput(GraphStep step, int stream)
-            => HeadCollapse(step, stream, DFlashConfig.WeightPrefix + "hc_head_fn.weight", DFlashConfig.WeightPrefix + "hc_head_base.weight", _draftHeadScale);
-
-        /// <summary>The streams collapsed by the head mixer <paramref name="fn"/> / <paramref name="baseW"/> / <paramref name="scale"/>:
-        /// pre = sigmoid(fn · rms(streams) · s + b) + eps, then the weighted sum of the streams [n, rows].</summary>
+        /// <summary>The streams collapsed by the head mixer <paramref name="fn"/> / <paramref name="baseW"/> / <paramref name="scale"/>
+        /// (V4's trunk head, <c>output_hc_*</c>; DeepSeek4RuntimeModel.cs): pre = sigmoid(fn · rms(streams) · s + b) + eps, then
+        /// the weighted sum of the streams [n, rows].</summary>
         private protected int HeadCollapse(GraphStep step, int stream, string fn, string baseW, float[] scale)
         {
             int rows = step.Rows;

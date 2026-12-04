@@ -78,8 +78,6 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
         string drafter = spec.Drafter ? DeepSeekGoldens.WriteDrafter(Path.Combine(dir, spec.DrafterLayout), spec.DrafterLayout) : null;
         string companion = spec.Companion is { } kind ? DeepSeekGoldens.WriteCompanion(kind, dir) : null;
         using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
-        // The legacy V4 drafter runs on ggml_cpu through its test seam (the shipped model drafts V4 on ggml_cuda only).
-        DeepSeek4Model.V4DsparkOnGgmlCpuForTests.Value = drafter != null && !DeepSeekGoldens.IsV41(spec.Fixture);
         using ModelBase model = DeepSeekGoldens.IsV41(spec.Fixture)
             ? new DeepSeek41Model(path, backend, draftModelPath: drafter)
             : new DeepSeek4Model(path, backend, draftModelPath: drafter);

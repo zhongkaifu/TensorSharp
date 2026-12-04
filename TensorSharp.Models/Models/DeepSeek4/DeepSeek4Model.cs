@@ -194,7 +194,7 @@ namespace TensorSharp.Models
             {
                 int nThreads = ParseEnvInt("TS_DSV4_THREADS", Math.Min(Environment.ProcessorCount, 32));
                 int nGpu = ResolveNativeGpuCount(Math.Max(tpDegree, layerSplitDegree));
-                string dspark = backend == BackendType.GgmlCuda || ((isV41 || V4DsparkOnGgmlCpuForTests.Value) && backend == BackendType.GgmlCpu)
+                string dspark = backend == BackendType.GgmlCuda || (isV41 && backend == BackendType.GgmlCpu)
                     ? ResolveDsparkPath(draftModelPath) : null;
                 if (dspark == null)
                     WarnDsparkUnavailable(draftModelPath, backend);
@@ -536,13 +536,6 @@ namespace TensorSharp.Models
 
         /// <summary>Prefill micro-batch of the native executor.</summary>
         private int _nativeUBatch = 512;
-
-        /// <summary>
-        /// Tests (the DSpark goldens of docs/design/deepseek-unified.md stage S6): the native executor takes a V4 drafter on
-        /// ggml_cpu too, as it does a V4.1 one there, so V4's drafter outputs can be frozen on a lane without a CUDA device (the
-        /// shipped model serves V4 DSpark on ggml_cuda and direct CUDA only; the native drafter code is the one ggml_cuda runs).
-        /// </summary>
-        internal static readonly System.Threading.AsyncLocal<bool> V4DsparkOnGgmlCpuForTests = new();
 
         /// <summary>
         /// The DSpark drafter is implemented twice: inside the direct-CUDA engine

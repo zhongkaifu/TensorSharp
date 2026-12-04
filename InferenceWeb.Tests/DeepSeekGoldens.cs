@@ -82,24 +82,25 @@ internal static class DeepSeekGoldens
     /// same, <see cref="Dsv4SyntheticFixture.OutputGain"/>).</summary>
     internal const float V41OutputGain = 0.25f;
 
-    /// <summary>The DSpark drafters, by layout: V4.1's <c>deepseek41-dspark</c> (<see cref="Dsv41DsparkFixture"/>), V4's
-    /// <c>deepseek4-dspark</c> (<see cref="Dsv4DsparkFixture"/>) and the 1017's <c>dflash</c> export
-    /// (<see cref="Dsv41DflashFixture"/>, for the <c>v41-dflash</c> target).</summary>
-    internal const string V41Drafter = "deepseek41-dspark", V4Drafter = "deepseek4-dspark", DflashDrafter = "dflash";
+    /// <summary>The DSpark drafters, by layout: V4.1's <c>deepseek41-dspark</c> (<see cref="Dsv41DsparkFixture"/>) and the 1017's
+    /// <c>dflash</c> export (<see cref="Dsv41DflashFixture"/>, for the <c>v41-dflash</c> target).</summary>
+    internal const string V41Drafter = "deepseek41-dspark", DflashDrafter = "dflash";
 
-    /// <summary>The F32 drafters for the F32 targets (<c>-f32</c>: the same values unrounded; V4.1's deepseek41-dspark fixture is
-    /// F32 already).</summary>
-    internal const string V4DrafterF32 = "deepseek4-dspark-f32", DflashDrafterF32 = "dflash-f32";
+    /// <summary>The F32 dflash drafter for the F32 target (<c>-f32</c>: the same values unrounded; V4.1's deepseek41-dspark fixture
+    /// is F32 already).</summary>
+    internal const string DflashDrafterF32 = "dflash-f32";
 
-    internal static readonly string[] DrafterLayouts = { V41Drafter, V4Drafter, DflashDrafter, V4DrafterF32, DflashDrafterF32 };
+    /// <summary>V4's layout name over V4.1's drafter tensors: V4 left the project, and a V4.1 target refuses the layout by name.</summary>
+    internal const string RefusedV4Layout = "deepseek4-dspark";
+
+    internal static readonly string[] DrafterLayouts = { V41Drafter, DflashDrafter, DflashDrafterF32 };
 
     internal static string WriteDrafter(string dir, string layout = V41Drafter) => layout switch
     {
         V41Drafter => Dsv41DsparkFixture.Write(dir),
-        V4Drafter => Dsv4DsparkFixture.Write(dir),
         DflashDrafter => Dsv41DflashFixture.Write(dir),
-        V4DrafterF32 => Dsv4DsparkFixture.Write(dir, quantized: false),
         DflashDrafterF32 => Dsv41DflashFixture.Write(dir, quantized: false),
+        RefusedV4Layout => Dsv41DsparkFixture.Write(dir, RefusedV4Layout),
         _ => throw new ArgumentOutOfRangeException(nameof(layout)),
     };
 
@@ -169,11 +170,8 @@ internal static class DeepSeekGoldens
         new("v41/greedy", "v41", false, Everywhere, GreedyScript),
         new("v41/dspark", "v41", true, GgmlCpuOnly, m => DsparkScript(m, Dsv41DsparkFixture.BlockSize, 40)),
         new("v41/dspark-greedy", "v41", true, GgmlCpuOnly, m => DsparkGreedyScript(m, Dsv41DsparkFixture.BlockSize)),
-        // Stage S6 (the runtime's DSpark): V4's drafter (the legacy native drafter on ggml_cpu through its test seam; the
-        // shipped model drafts V4 on ggml_cuda) and the 1017's dflash export (its targets after the YOCO replay layer, a
-        // 200-token prompt past YOCO's keep).
-        new("v4/dspark", "v4", true, GgmlCpuOnly, m => DsparkScript(m, Dsv4DsparkFixture.BlockSize, 40), DrafterLayout: V4Drafter),
-        new("v4/dspark-greedy", "v4", true, GgmlCpuOnly, m => DsparkGreedyScript(m, Dsv4DsparkFixture.BlockSize), DrafterLayout: V4Drafter),
+        // Stage S6 (the runtime's DSpark): the 1017's dflash export (its targets after the YOCO replay layer, a 200-token prompt
+        // past YOCO's keep).
         new("v41/dflash", "v41-dflash", true, GgmlCpuOnly, m => DsparkScript(m, Dsv41DflashFixture.BlockSize, 200), DrafterLayout: DflashDrafter, DrafterKeepsYoco: true),
         new("v41/dflash-greedy", "v41-dflash", true, GgmlCpuOnly, m => DsparkGreedyScript(m, Dsv41DflashFixture.BlockSize, 200), DrafterLayout: DflashDrafter,
             DrafterKeepsYoco: true),
@@ -181,13 +179,11 @@ internal static class DeepSeekGoldens
         // follow its trunk's verify-call numerics (the legacy's ring row of a position written by a 6-row verify or a 1-row step
         // is not the one a prompt call writes: 2e-2 chunking spread), so these hold the drafter where both engines read the
         // same call.
-        new("v4/dspark-fresh", "v4", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv4DsparkFixture.BlockSize, 40), DrafterLayout: V4Drafter),
         new("v41/dspark-fresh", "v41", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DsparkFixture.BlockSize, 40)),
         new("v41/dflash-fresh", "v41-dflash", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DflashFixture.BlockSize, 200), DrafterLayout: DflashDrafter,
             DrafterKeepsYoco: true),
         // The same over the F32 targets and drafters, where engines that agree in arithmetic agree to float rounding: the drafter
         // gate's strict lane (on Q8_0 the trunks' own ~2e-2 apart move the drafter's features, and its choices with them).
-        new("v4-f32/dspark-fresh", "v4-f32", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv4DsparkFixture.BlockSize, 40), DrafterLayout: V4DrafterF32),
         new("v41-f32/dspark-fresh", "v41-f32", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DsparkFixture.BlockSize, 40)),
         new("v41-f32/dflash-fresh", "v41-f32-dflash", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DflashFixture.BlockSize, 200),
             DrafterLayout: DflashDrafterF32, DrafterKeepsYoco: true),
