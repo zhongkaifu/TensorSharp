@@ -28,11 +28,7 @@ internal sealed partial class Qwen4HuggingFaceCheckpoint
         PlanMixer(destination + "hc_ffn_", source + "mlp_hyper_connection.", block: true);
 
         AddOriginal(destination + "ffn_gate_inp.weight", source + "mlp.gate.weight");
-        var sharedGate = Get(source + "mlp.shared_expert_gate.weight");
-        RequireShape(sharedGate.Info, 1, _hidden);
-        // The shared expert reads this as a scalar gate vector, which loads into the runtime's F32 weight table.
-        AddMapped(destination + "ffn_gate_inp_shexp.weight", sharedGate, GetFloatType(sharedGate.Info),
-            new[] { (ulong)_hidden });
+        AddOriginal(destination + "ffn_gate_inp_shexp.weight", source + "mlp.shared_expert_gate.weight");
         foreach (string projection in new[] { "gate", "up", "down" })
             AddOriginal(destination + $"ffn_{projection}_shexp.weight", source + $"mlp.shared_expert.{projection}_proj.weight");
         PlanExperts(destination, source + "mlp.experts.");
