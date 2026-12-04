@@ -2499,6 +2499,10 @@ namespace TensorSharp.Graph
                     // on the host until read: MiniMax-H3-Image's [hidden, patch] PDD head, bound every step): the product reads it.
                     Value a = values[n.Srcs[0]];
                     if (a.Weight == null && a.Tensor == null) a = new Value { Tensor = T(0) };
+                    // A product the program asks to reduce each column in one order whatever the columns beside it
+                    // (GraphProductPrecision.ExactRows), where the executor has such a kernel; else its usual product.
+                    if (Ip(0, 0) == GraphProductPrecision.ExactRows && ExactRowsProduct(a, T(1), run) is { } exact)
+                        return new Value { Tensor = run.Keep(exact) };
                     Tensor y = MatMul(a, n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0);
                     return new Value { Tensor = y, Relaid = !y.IsContiguous() };
                 }
@@ -3068,6 +3072,13 @@ namespace TensorSharp.Graph
         /// alone ([x rows, rows] F32), with each value the whole product's bit for bit; null where this executor computes the
         /// whole product instead (then the block is a slice of it).</summary>
         protected virtual Tensor QuantizedMatMulRows(IGraphWeight weight, Tensor x, long firstRow, long rows) => null;
+
+        /// <summary>
+        /// A float weight's product at <see cref="GraphProductPrecision.ExactRows"/>: <paramref name="weight"/> (a weight or a
+        /// tensor [outputs, inputs]) times the columns <paramref name="x"/> [.., inputs], every output reduced in one order that does
+        /// not depend on how many columns run together; null (the default) takes the executor's usual product.
+        /// </summary>
+        protected virtual Tensor ExactRowsProduct(Value weight, Tensor x, RunState run) => null;
 
         /// <summary>ggml_mul_mat_id(as, b, ids): [as.ne1, K, rows], row (j, t) = expert ids[t, j] · b[t, j or 0].</summary>
         private Tensor MatMulId(Value experts, Tensor b, Value ids, RunState run)

@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include <float.h>
 
-#define TS_GRAPH_KERNELS_VERSION 40
+#define TS_GRAPH_KERNELS_VERSION 41
 
 extern "C" __global__ void ts_graph_caps(int* out)
 {
@@ -971,6 +971,290 @@ extern "C" __global__ void __launch_bounds__(256) ts_graph_sink_attn_listed_f32(
     long long vPitch, float scale)
 {
     ts_graph_sink_attn_listed(q, k, v, mask, cells, count, sinks, out, H, D, nkv, qRow, qHead, kPitch, vPitch, scale);
+}
+
+// GraphOp.MulMat at GraphProductPrecision.ExactRows: y[c, o] = sum_k w[o, k] x[c, k] in one order fixed by K whatever the
+// columns - the GGML backend's TSG_GRAPH_ROWS_PRODUCT (ggml_ops_dsv4_fused.cu), the same order so the same bits: K in parts of
+// TS_ROWS_PART (blockIdx.z, or a warp a part in the whole-row kernel); in a part lane l sums its pairs k = 2l, 2l + 1, 2l + 64, ...
+// with fmaf, the lanes then by shuffle-down halving; the parts' sums in order (part 0, + part 1, ...). Weights F32 (type 0), F16 (1)
+// or BF16 (30), rows w_row bytes apart; x [c, k] and out [c, n] contiguous F32. With more than one part the parts' sums go after
+// the product (out + n c (p + 1)) for ts_graph_rows_product_finish, except in the whole-row kernel.
+#define TS_ROWS_PART 2048
+#define TS_ROWS_NARROW_ROWS 4
+
+__device__ __forceinline__ float ts_rows_load(const char* w, int type, long long k)
+{
+    if (type == 0) return reinterpret_cast<const float*>(w)[k];
+    if (type == 1) return __half2float(reinterpret_cast<const half*>(w)[k]);
+    return __uint_as_float(uint32_t(reinterpret_cast<const uint16_t*>(w)[k]) << 16);
+}
+
+__device__ __forceinline__ float2 ts_rows_load_pair(const char* w, int type, long long k)
+{
+    if (type == 0) return *reinterpret_cast<const float2*>(w + k * 4);
+    const uint32_t bits = *reinterpret_cast<const uint32_t*>(w + k * 2);
+    if (type == 1)
+    {
+        const half2 h = *reinterpret_cast<const half2*>(&bits);
+        return __half22float2(h);
+    }
+    return make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000u));
+}
+
+template <int COLS, bool PAIRS>
+__device__ __forceinline__ void ts_rows_narrow_part(const char* wr, int type, const float* x, long long k, long long c,
+    long long begin, long long end, int lane, float (&acc)[COLS])
+{
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) acc[j] = 0.0f;
+    if (PAIRS)
+    {
+        if (end - begin == 2048)
+        {
+            // A whole part: the lane's 32 weight pairs loaded before its chain (all in flight at once; the FMAs keep their
+            // order, so the same values). The GGML backend's kernel does the same (S5, 4455044a: a decode step's 24
+            // hyper-connection mixes over 20,480 inputs 13.1 us a launch at eight loads in flight, the legacy's 7.4).
+            float2 wv[32];
+#pragma unroll
+            for (int i = 0; i < 32; ++i) wv[i] = ts_rows_load_pair(wr, type, begin + 2 * lane + 64 * i);
+#pragma unroll
+            for (int i = 0; i < 32; ++i)
+            {
+                const long long at = begin + 2 * lane + 64 * i;
+#pragma unroll
+                for (int j = 0; j < COLS; ++j)
+                {
+                    if (j >= c) break;
+                    const float2 xp = __ldg(reinterpret_cast<const float2*>(x + j * k + at));
+                    acc[j] = fmaf(wv[i].x, xp.x, acc[j]);
+                    acc[j] = fmaf(wv[i].y, xp.y, acc[j]);
+                }
+            }
+        }
+        else
+        {
+#pragma unroll 8
+            for (long long at = begin + 2 * lane; at < end; at += 64)
+            {
+                const float2 wp = ts_rows_load_pair(wr, type, at);
+#pragma unroll
+                for (int j = 0; j < COLS; ++j)
+                {
+                    if (j >= c) break;
+                    const float2 xp = __ldg(reinterpret_cast<const float2*>(x + j * k + at));
+                    acc[j] = fmaf(wp.x, xp.x, acc[j]);
+                    acc[j] = fmaf(wp.y, xp.y, acc[j]);
+                }
+            }
+        }
+    }
+    else
+    {
+#pragma unroll 4
+        for (long long at = begin + 2 * lane; at < end; at += 64)
+        {
+            const bool second = at + 1 < end;
+            const float w0 = ts_rows_load(wr, type, at);
+            const float w1 = second ? ts_rows_load(wr, type, at + 1) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < COLS; ++j)
+            {
+                if (j >= c) break;
+                acc[j] = fmaf(w0, __ldg(x + j * k + at), acc[j]);
+                if (second) acc[j] = fmaf(w1, __ldg(x + j * k + at + 1), acc[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < COLS; ++j)
+        for (int shift = 16; shift > 0; shift /= 2) acc[j] += __shfl_down_sync(0xffffffffu, acc[j], shift);
+}
+
+// Few columns (decode rows): a warp a weight row and part, four rows a block. Grid (ceil(n / 4), 1, parts), block 128.
+template <int COLS, bool PAIRS>
+__device__ __forceinline__ void ts_rows_product_narrow(const char* w, long long w_row, int type, const float* x, float* out,
+    long long k, long long n, long long c, long long part, long long part_stride)
+{
+    const int lane = threadIdx.x & 31;
+    const long long row = (long long)blockIdx.x * TS_ROWS_NARROW_ROWS + (threadIdx.x >> 5);
+    if (row >= n) return;
+    const long long begin = (long long)blockIdx.z * part, end = begin + part < k ? begin + part : k;
+    float acc[COLS];
+    ts_rows_narrow_part<COLS, PAIRS>(w + row * w_row, type, x, k, c, begin, end, lane, acc);
+#pragma unroll
+    for (int j = 0; j < COLS; ++j)
+        if (lane == 0 && j < c) out[(long long)blockIdx.z * part_stride + j * n + row] = acc[j];
+}
+
+// Few columns and 2 to 16 parts in one launch: a block a weight row, warp p its part p, the parts' sums in order by one thread a
+// column. Grid n, block 32 x parts.
+template <int COLS, bool PAIRS>
+__device__ __forceinline__ void ts_rows_product_narrow_whole(const char* w, long long w_row, int type, const float* x, float* out,
+    long long k, long long n, long long c, long long part)
+{
+    __shared__ float sums[16][COLS];
+    const int lane = threadIdx.x & 31, p = threadIdx.x >> 5, parts = blockDim.x >> 5;
+    const long long row = blockIdx.x;
+    const long long begin = (long long)p * part, end = begin + part < k ? begin + part : k;
+    float acc[COLS];
+    ts_rows_narrow_part<COLS, PAIRS>(w + row * w_row, type, x, k, c, begin, end, lane, acc);
+    if (lane == 0)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) sums[p][j] = acc[j];
+    __syncthreads();
+    if (threadIdx.x < c)
+    {
+        const int j = threadIdx.x;
+        float total = sums[0][j];
+        for (int q = 1; q < parts; ++q) total = total + sums[q][j];
+        out[(long long)j * n + row] = total;
+    }
+}
+
+#define TS_ROWS_NARROW(COLS, PAIRS, NAME) \
+    extern "C" __global__ void __launch_bounds__(32 * TS_ROWS_NARROW_ROWS) ts_graph_rows_narrow_##NAME(const char* w, long long w_row, \
+        int type, const float* x, float* out, long long k, long long n, long long c, long long part, long long part_stride) \
+    { ts_rows_product_narrow<COLS, PAIRS>(w, w_row, type, x, out, k, n, c, part, part_stride); } \
+    extern "C" __global__ void __launch_bounds__(512) ts_graph_rows_whole_##NAME(const char* w, long long w_row, int type, \
+        const float* x, float* out, long long k, long long n, long long c, long long part) \
+    { ts_rows_product_narrow_whole<COLS, PAIRS>(w, w_row, type, x, out, k, n, c, part); }
+
+TS_ROWS_NARROW(1, true, c1p)
+TS_ROWS_NARROW(1, false, c1)
+TS_ROWS_NARROW(4, true, c4p)
+TS_ROWS_NARROW(4, false, c4)
+
+// Wider (prompt columns), K odd or unaligned: 8 warps, each ROWS weight rows, over a tile of COLS columns staged 64 inputs at a
+// time. Grid (ceil(n / (8 ROWS)), ceil(c / COLS), parts), block 256.
+template <int ROWS, int COLS>
+__device__ __forceinline__ void ts_rows_product_part(const char* w, long long w_row, int type, const float* x, float* out,
+    long long k, long long n, long long c, long long part, long long part_stride)
+{
+    __shared__ float xs[COLS][64];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const long long row0 = ((long long)blockIdx.x * 8 + warp) * ROWS, col0 = (long long)blockIdx.y * COLS;
+    const long long begin = (long long)blockIdx.z * part, end = begin + part < k ? begin + part : k;
+    const int cols = c - col0 < COLS ? int(c - col0) : COLS;
+    float acc[ROWS][COLS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) acc[r][j] = 0.0f;
+    for (long long k0 = begin; k0 < end; k0 += 64)
+    {
+        for (int i = threadIdx.x; i < COLS * 64; i += 256)
+        {
+            const int j = i / 64, kk = i % 64;
+            xs[j][kk] = j < cols && k0 + kk < end ? x[(col0 + j) * k + k0 + kk] : 0.0f;
+        }
+        __syncthreads();
+        const long long at = k0 + 2 * lane;
+        const bool first = at < end, second = at + 1 < end;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+        {
+            const long long row = row0 + r;
+            if (row >= n || !first) continue;
+            const char* wr = w + row * w_row;
+            const float w0 = ts_rows_load(wr, type, at);
+            const float w1 = second ? ts_rows_load(wr, type, at + 1) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < COLS; ++j)
+            {
+                if (j >= cols) break;
+                acc[r][j] = fmaf(w0, xs[j][2 * lane], acc[r][j]);
+                if (second) acc[r][j] = fmaf(w1, xs[j][2 * lane + 1], acc[r][j]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j)
+        {
+            float v = acc[r][j];
+            for (int shift = 16; shift > 0; shift /= 2) v += __shfl_down_sync(0xffffffffu, v, shift);
+            const long long row = row0 + r;
+            if (lane == 0 && row < n && j < cols) out[(long long)blockIdx.z * part_stride + (col0 + j) * n + row] = v;
+        }
+}
+
+extern "C" __global__ void __launch_bounds__(256) ts_graph_rows_tiled_r2c16(const char* w, long long w_row, int type, const float* x,
+    float* out, long long k, long long n, long long c, long long part, long long part_stride)
+{ ts_rows_product_part<2, 16>(w, w_row, type, x, out, k, n, c, part, part_stride); }
+
+extern "C" __global__ void __launch_bounds__(256) ts_graph_rows_tiled_r2c32(const char* w, long long w_row, int type, const float* x,
+    float* out, long long k, long long n, long long c, long long part, long long part_stride)
+{ ts_rows_product_part<2, 32>(w, w_row, type, x, out, k, n, c, part, part_stride); }
+
+// K even and aligned (prompt columns): the tile's inputs as pairs, four rows a warp over 16 columns. The same order. Grid
+// (ceil(n / 32), ceil(c / 16), parts), block 256.
+extern "C" __global__ void __launch_bounds__(256) ts_graph_rows_pairs_r4c16(const char* w, long long w_row, int type, const float* x,
+    float* out, long long k, long long n, long long c, long long part, long long part_stride)
+{
+    constexpr int ROWS = 4, COLS = 16;
+    __shared__ float2 xs[COLS][32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const long long row0 = ((long long)blockIdx.x * 8 + warp) * ROWS, col0 = (long long)blockIdx.y * COLS;
+    const long long begin = (long long)blockIdx.z * part, end = begin + part < k ? begin + part : k;
+    const int cols = c - col0 < COLS ? int(c - col0) : COLS;
+    float acc[ROWS][COLS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) acc[r][j] = 0.0f;
+    for (long long k0 = begin; k0 < end; k0 += 64)
+    {
+        for (int i = threadIdx.x; i < COLS * 32; i += 256)
+        {
+            const int j = i / 32, l = i % 32;
+            const long long at = k0 + 2 * l;
+            xs[j][l] = j < cols && at < end ? *reinterpret_cast<const float2*>(x + (col0 + j) * k + at) : make_float2(0.0f, 0.0f);
+        }
+        __syncthreads();
+        const long long at = k0 + 2 * lane;
+        if (at < end)
+        {
+            float2 wp[ROWS];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+                wp[r] = row0 + r < n ? ts_rows_load_pair(w + (row0 + r) * w_row, type, at) : make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (int j = 0; j < COLS; ++j)
+            {
+                if (j >= cols) break;
+                const float2 xp = xs[j][lane];
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r)
+                {
+                    acc[r][j] = fmaf(wp[r].x, xp.x, acc[r][j]);
+                    acc[r][j] = fmaf(wp[r].y, xp.y, acc[r][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j)
+        {
+            float v = acc[r][j];
+            for (int shift = 16; shift > 0; shift /= 2) v += __shfl_down_sync(0xffffffffu, v, shift);
+            const long long row = row0 + r;
+            if (lane == 0 && row < n && j < cols) out[(long long)blockIdx.z * part_stride + (col0 + j) * n + row] = v;
+        }
+}
+
+// The parts' sums in order (more than one part): out[i] = part 0 + part 1 + ... (the parts follow the product).
+extern "C" __global__ void ts_graph_rows_finish(float* out, long long count, long long parts)
+{
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float total = out[count + i];
+    for (long long p = 1; p < parts; ++p) total = total + out[count * (p + 1) + i];
+    out[i] = total;
 }
 
 // ggml_top_k_mask: out[r, c] = mask[r % maskRows, c] at the cells row r keeps, -inf elsewhere. Kept: each pick's cells

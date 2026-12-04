@@ -20,7 +20,7 @@ namespace TensorSharp.Cuda
 
         /// <summary>TS_GRAPH_KERNELS_VERSION in tensorsharp_graph_kernels.cu: bump both together whenever a
         /// kernel is added or changes its signature.</summary>
-        public const int CurrentVersion = 40;
+        public const int CurrentVersion = 41;
 
         private readonly IntPtr _gatedDeltaNet, _gatedDeltaNetRows4, _gatedDeltaNetScan4, _gatedDeltaNetScan4Kda, _gdnCommit, _softplus, _sqrt, _topk, _topkWide, _argmaxPart, _argmaxMerge, _topkFewPart, _topkFewMerge, _getRows, _getRowsF16, _setRows, _lightningIndexer, _topkMask, _maskCells, _sumRows, _smallMatvec, _countRoutes, _binaryBcast, _hcNorm, _hcPartials, _hcPostPartials, _hcApply, _scaleSilu, _hcGateMix, _hcScatter, _f16ToF32, _f32ToF16, _routeSplit, _waitAdd, _stageCopy, _ssmConv, _ssmScan, _deltaNetPrep, _deltaNetPrepTiled, _gatedRmsNorm, _addRmsNorm, _addRmsNormReg, _sigmoidGate, _repackQ6kTiled, _ropeStrided, _sharedGate, _qsaScores, _qsaSelect, _qsaAttention, _qsaStorePool, _attnPrep, _ringAttn64, _ringAttn128, _ringAttnCombine, _setRowsQ8, _q8ToF32, _dflashConv, _geluErf, _q8WeightToF32;
         private readonly IntPtr[] _gemmQ6kTiled = new IntPtr[4];
@@ -33,6 +33,8 @@ namespace TensorSharp.Cuda
         private readonly IntPtr _gdn8, _gdn8Scan, _gdn8ScanKda, _gdn8ScanSeqs, _gdn8ScanSeqsKda, _gdn8Commit;
         private readonly IntPtr _ringAttnLanes64, _ringAttnLanes128;
         private readonly IntPtr _sinkAttnListedF16, _sinkAttnListedF32;
+        private readonly IntPtr _rowsNarrowC1, _rowsNarrowC1P, _rowsNarrowC4, _rowsNarrowC4P, _rowsWholeC1, _rowsWholeC1P, _rowsWholeC4,
+            _rowsWholeC4P, _rowsTiledR2C16, _rowsTiledR2C32, _rowsPairsR4C16, _rowsFinish;
         private readonly int _multiprocessors;
 
         private CudaGraphKernels(CudaModule module) : base(module, CapsKernelName, CurrentVersion)
@@ -108,6 +110,25 @@ namespace TensorSharp.Cuda
             catch (CudaException ex) when (ex.ErrorCode == 500)
             {
                 _sinkAttnListedF16 = _sinkAttnListedF32 = IntPtr.Zero;
+            }
+            try
+            {
+                _rowsNarrowC1 = module.GetFunction("ts_graph_rows_narrow_c1");
+                _rowsNarrowC1P = module.GetFunction("ts_graph_rows_narrow_c1p");
+                _rowsNarrowC4 = module.GetFunction("ts_graph_rows_narrow_c4");
+                _rowsNarrowC4P = module.GetFunction("ts_graph_rows_narrow_c4p");
+                _rowsWholeC1 = module.GetFunction("ts_graph_rows_whole_c1");
+                _rowsWholeC1P = module.GetFunction("ts_graph_rows_whole_c1p");
+                _rowsWholeC4 = module.GetFunction("ts_graph_rows_whole_c4");
+                _rowsWholeC4P = module.GetFunction("ts_graph_rows_whole_c4p");
+                _rowsTiledR2C16 = module.GetFunction("ts_graph_rows_tiled_r2c16");
+                _rowsTiledR2C32 = module.GetFunction("ts_graph_rows_tiled_r2c32");
+                _rowsPairsR4C16 = module.GetFunction("ts_graph_rows_pairs_r4c16");
+                _rowsFinish = module.GetFunction("ts_graph_rows_finish");
+            }
+            catch (CudaException ex) when (ex.ErrorCode == 500)
+            {
+                _rowsFinish = IntPtr.Zero;
             }
             _sumRows = module.GetFunction("ts_graph_sum_rows_f32");
             _smallMatvec = module.GetFunction("ts_graph_small_matvec_f32");
@@ -799,6 +820,70 @@ namespace TensorSharp.Cuda
         {
             void** args = stackalloc void*[] { &mask, &cells, &count, &n };
             CudaDriverApi.cuLaunchKernel(_maskCells, (uint)rows, 1, 1, 1024, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        /// <summary>Whether the module has the exact-rows product (<see cref="LaunchRowsProduct"/>).</summary>
+        public bool TakesRowsProduct => _rowsFinish != IntPtr.Zero;
+
+        /// <summary>Inputs a part of the exact-rows product's reduction takes (TS_ROWS_PART; the GGML backend's TSG_ROWS_PRODUCT_PART).</summary>
+        public const long RowsProductPart = 2048;
+
+        /// <summary>Floats <see cref="LaunchRowsProduct"/>'s output needs for <paramref name="n"/> outputs of <paramref name="c"/>
+        /// columns over <paramref name="k"/> inputs: the product, and where several parts are summed apart, each part's sums after it.</summary>
+        public static long RowsProductFloats(long k, long n, long c)
+        {
+            long parts = (k + RowsProductPart - 1) / RowsProductPart;
+            bool whole = c <= 4 && parts > 1 && parts <= 16;
+            return n * c * (parts > 1 && !whole ? parts + 1 : 1);
+        }
+
+        /// <summary>
+        /// GraphOp.MulMat at GraphProductPrecision.ExactRows: out [c, n] = x [c, k] times w [n, k]^T (w F32 (type 0), F16 (1) or
+        /// BF16 (30), rows <paramref name="wRow"/> bytes apart), every output reduced in one order fixed by k whatever the column
+        /// count (the GGML backend's TSG_GRAPH_ROWS_PRODUCT kernels and launch choices, so the same bits): a warp a row and part
+        /// for up to 4 columns (the parts in one launch where 2 to 16), else tiles of 16 or 32 columns; parts' sums in order.
+        /// <paramref name="output"/> holds <see cref="RowsProductFloats"/> floats.
+        /// </summary>
+        public void LaunchRowsProduct(IntPtr w, long wRow, int type, IntPtr x, IntPtr output, long k, long n, long c, IntPtr stream)
+        {
+            long part = RowsProductPart, parts = (k + part - 1) / part;
+            if (n == 0 || c == 0) return;
+            IntPtr target = parts > 1 ? output + (nint)(n * c * sizeof(float)) : output;
+            long stride = n * c;
+            bool pairs = k % 2 == 0 && wRow % 8 == 0 && ((long)w & 7) == 0 && ((long)x & 7) == 0;
+            if (c <= 4)
+            {
+                bool one = c == 1;
+                if (parts > 1 && parts <= 16)
+                {
+                    IntPtr f = one ? (pairs ? _rowsWholeC1P : _rowsWholeC1) : (pairs ? _rowsWholeC4P : _rowsWholeC4);
+                    void** wa = stackalloc void*[] { &w, &wRow, &type, &x, &output, &k, &n, &c, &part };
+                    CudaDriverApi.cuLaunchKernel(f, (uint)n, 1, 1, (uint)(32 * parts), 1, 1, 0, stream, (IntPtr)wa, IntPtr.Zero).ThrowOnError();
+                    return;
+                }
+                IntPtr g = one ? (pairs ? _rowsNarrowC1P : _rowsNarrowC1) : (pairs ? _rowsNarrowC4P : _rowsNarrowC4);
+                void** na = stackalloc void*[] { &w, &wRow, &type, &x, &target, &k, &n, &c, &part, &stride };
+                CudaDriverApi.cuLaunchKernel(g, (uint)((n + 3) / 4), 1, (uint)parts, 128, 1, 1, 0, stream, (IntPtr)na, IntPtr.Zero).ThrowOnError();
+            }
+            else
+            {
+                void** ta = stackalloc void*[] { &w, &wRow, &type, &x, &target, &k, &n, &c, &part, &stride };
+                if (pairs)
+                    CudaDriverApi.cuLaunchKernel(_rowsPairsR4C16, (uint)((n + 31) / 32), (uint)((c + 15) / 16), (uint)parts, 256, 1, 1, 0, stream,
+                        (IntPtr)ta, IntPtr.Zero).ThrowOnError();
+                else if (c <= 16)
+                    CudaDriverApi.cuLaunchKernel(_rowsTiledR2C16, (uint)((n + 15) / 16), (uint)((c + 15) / 16), (uint)parts, 256, 1, 1, 0, stream,
+                        (IntPtr)ta, IntPtr.Zero).ThrowOnError();
+                else
+                    CudaDriverApi.cuLaunchKernel(_rowsTiledR2C32, (uint)((n + 15) / 16), (uint)((c + 31) / 32), (uint)parts, 256, 1, 1, 0, stream,
+                        (IntPtr)ta, IntPtr.Zero).ThrowOnError();
+            }
+            if (parts > 1)
+            {
+                long count = n * c;
+                void** fa = stackalloc void*[] { &output, &count, &parts };
+                CudaDriverApi.cuLaunchKernel(_rowsFinish, (uint)((count + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)fa, IntPtr.Zero).ThrowOnError();
+            }
         }
 
         /// <summary>Whether the module has the sink attention over listed keys (<see cref="LaunchSinkAttentionListed"/>).</summary>

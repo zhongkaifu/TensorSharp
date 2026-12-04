@@ -5531,6 +5531,65 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>
+        /// A float weight's product at <see cref="GraphProductPrecision.ExactRows"/> (DeepSeek V4.1's F32 router and hyper-connection
+        /// mixes, its BF16 compressors and indexer projections) on <see cref="CudaGraphKernels.LaunchRowsProduct"/>: every output
+        /// reduced in one order fixed by the inputs (2,048-input parts, 32 fmaf lanes over input pairs, a shuffle tree, the parts in
+        /// order) at any column count, the GGML backend's kernels and launch choices, so a request's row computes what it computes
+        /// alone and the same bits ggml_cuda's ExactRows gives. F32 weight tensors and F32 / F16 / BF16 weights resident on this
+        /// device; null (the usual product) for a row block of a weight, another format, or a module without the kernels.
+        /// </summary>
+        protected override Tensor ExactRowsProduct(Value weight, Tensor x, RunState run)
+        {
+            var cuda = (CudaAllocator)Allocator;
+            CudaGraphKernels kernels = Kernels;
+            if (ExactRowsDisabledForTests || kernels is not { TakesRowsProduct: true } || x.Storage is not CudaStorage || x.ElementType != DType.Float32)
+                return null;
+            IntPtr w;
+            int type;
+            long k, n;
+            if (weight.Weight is IGraphWeight gw)
+            {
+                k = gw.Ne0;
+                n = gw.Ne1;
+                if (gw.Ne2 > 1 || (weight.Rows != 0 && (weight.FirstRow != 0 || weight.Rows != n)) || gw.Format is not (0 or 1 or 30)
+                    || gw.CacheKey == IntPtr.Zero || CudaGraphCapture.IsCapturing(cuda) && !CudaQuantizedOps.TryGetResidentDevicePtr(cuda, gw.CacheKey, out _, out _))
+                    return null;
+                if (!CudaGraphCapture.IsCapturing(cuda))
+                    CudaQuantizedOps.TryEnsureResident(cuda, gw.CacheKey, gw.Data, gw.Format, k, n, gw.Bytes, out _, out _);
+                if (!CudaQuantizedOps.TryGetResidentDevicePtr(cuda, gw.CacheKey, out w, out type) || type != gw.Format) return null;
+            }
+            else if (weight.Tensor is { } wt && wt.DimensionCount == 2 && wt.ElementType == DType.Float32 && wt.IsContiguous()
+                && wt.Storage is CudaStorage)
+            {
+                n = wt.Sizes[0];
+                k = wt.Sizes[1];
+                type = 0;
+                ((CudaStorage)wt.Storage).EnsureDeviceCurrent();
+                w = Ptr(wt);
+            }
+            else return null;
+            long elem = type == 0 ? 4 : 2;
+            if (k < 1 || n < 1 || x.Sizes[^1] != k || x.ElementCount() % k != 0) return null;
+            long c = x.ElementCount() / k;
+            Tensor xc = x.IsContiguous() ? x : run.Keep(Ops.NewContiguous(x));
+            var output = new Tensor(Allocator, DType.Float32, CudaGraphKernels.RowsProductFloats(k, n, c));
+            Launch(new[] { xc }, output, (kn, stream) => kn.LaunchRowsProduct(w, k * elem, type, Ptr(xc), Ptr(output), k, n, c, stream));
+            ExactRowsProducts++;
+            long[] sizes = x.Sizes.ToArray();
+            sizes[^1] = n;
+            using (output)
+            using (Tensor head = output.Narrow(0, 0, n * c))
+                return head.View(sizes);
+        }
+
+        /// <summary>Products <see cref="ExactRowsProduct"/> ran (tests, probes).</summary>
+        internal long ExactRowsProducts { get; private set; }
+
+
+        /// <summary>Tests: ExactRows products take the executor's usual products.</summary>
+        internal bool ExactRowsDisabledForTests { get; set; }
+
+        /// <summary>
         /// A row block of a weight read alone (a draft head scoring the 151,643 ids of the Qwen2 base vocabulary out of
         /// Qwen3.8's 248,320) at decode size, on the decode-once kernels over the block's rows only. The whole product had
         /// read every row and the block was sliced from it: 975 us of each draft step against 600 for the block (Qwen3.8
