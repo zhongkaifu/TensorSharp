@@ -21,6 +21,8 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
     private const int HcWidth = 2 * Hidden;
     private const int QkvWidth = (2 * KeyHeads + ValueHeads) * StateDim;
     private const int Experts = 2;
+    // E4M3 0.25 keeps the uniform synthetic expert weights from masking token differences.
+    private const byte ModelOptBlockScale = 0x28;
 
     private readonly string _directory = Directory.CreateTempSubdirectory("ts-qwen4-hf-").FullName;
     private readonly EnvScope _env = new();
@@ -83,7 +85,7 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
             Assert.Equal(GgmlTensorType.NVFP4, gate.Type);
             Assert.Equal(new[] { 0.5f, 2f }, ReadF32(checkpoint, "blk.0.ffn_gate_exps.scale"));
             byte[] repacked = checkpoint.ReadTensorData(gate);
-            Assert.Equal(Enumerable.Repeat((byte)0x38, 4), repacked.Take(4));
+            Assert.Equal(Enumerable.Repeat(ModelOptBlockScale, 4), repacked.Take(4));
             Assert.Equal(Enumerable.Repeat((byte)0x22, 32), repacked.Skip(4).Take(32));
         }
         else
@@ -208,7 +210,7 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
                         tensors.Add(name + "weight", ("U8", new long[] { Hidden, Hidden / 2 },
                             Enumerable.Repeat((byte)0x22, Hidden * Hidden / 2).ToArray()));
                         tensors.Add(name + "weight_scale", ("F8_E4M3", new long[] { Hidden, Hidden / 16 },
-                            Enumerable.Repeat((byte)0x38, Hidden * Hidden / 16).ToArray()));
+                            Enumerable.Repeat(ModelOptBlockScale, Hidden * Hidden / 16).ToArray()));
                         tensors.Add(name + "weight_scale_2", ("F32", Array.Empty<long>(), Bytes(new[] { expert == 0 ? 0.5f : 2f })));
                     }
             }
