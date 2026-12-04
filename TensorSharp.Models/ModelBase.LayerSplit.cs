@@ -13,9 +13,10 @@ public abstract partial class ModelBase
     private IAllocator[] _layerAllocators;
 
     /// <summary>Initialize a family-independent dense layer pipeline after reading Config.</summary>
-    /// <summary>Whether a tensor's bytes weigh in the whole-layer balance: a weight no device holds (Flash Next's 28.8 GB
-    /// PLE table, read from the mapping) does not - counted as the head's, it left the last of two A40s 10 of 48 layers.</summary>
-    protected virtual bool CountsInLayerBalance(string tensorName) => true;
+    /// <summary>What a tensor weighs in the whole-layer balance: the bytes its device holds (<paramref name="residentBytes"/>
+    /// by default). A weight no device holds (Flash Next's 28.8 GB PLE table, read from the mapping) weighs nothing - counted
+    /// as the head's, it left the last of two A40s 10 of 48 layers.</summary>
+    protected virtual long LayerBalanceBytes(string tensorName, long residentBytes) => residentBytes;
 
     /// <summary>Bytes the last stage holds beside its layers and the head when the whole-layer balance is planned (a drafter
     /// named for this load, attached after the plan on the head's stage: the 1017's 7.6 GB DSpark drafter left the last of
@@ -40,8 +41,9 @@ public abstract partial class ModelBase
             bytes = new long[Config.NumLayers];
             foreach (var info in _gguf.Tensors.Values)
             {
-                if (!CountsInLayerBalance(info.Name)) continue;
-                long resident = IsQuantizedLinearWeight(info) ? _gguf.GetTensorByteCount(info) : checked(info.NumElements * 4);
+                long resident = LayerBalanceBytes(info.Name,
+                    IsQuantizedLinearWeight(info) ? _gguf.GetTensorByteCount(info) : checked(info.NumElements * 4));
+                if (resident <= 0) continue;
                 if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
                     bytes[layer] = checked(bytes[layer] + resident);
                 else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);

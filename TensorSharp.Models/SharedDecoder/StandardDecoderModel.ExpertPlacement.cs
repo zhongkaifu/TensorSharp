@@ -49,10 +49,37 @@ namespace TensorSharp.Models
         /// a copy is memory nothing can reclaim.</summary>
         protected virtual bool CopiesHostOnlyTables => true;
 
-        /// <remarks>Routed experts the explicit placement keeps in host memory still weigh: a prompt chunk streams a layer's
-        /// stack to its device (V4.1's two offloaded layers weighed as nothing left stage 0 no room for the 3.1 GB staging
-        /// buffer of a 2048-row chunk).</remarks>
-        protected override bool CountsInLayerBalance(string tensorName) => !IsHostOnlyWeight(tensorName);
+        /// <remarks>Routed experts the explicit placement keeps in host memory weigh what a prompt chunk puts on their
+        /// device: the whole stacks where the chunk stages them whole (weighed as nothing, V4.1's two offloaded layers left
+        /// stage 0 no room for the 3.1 GB staging buffer of a 2048-row chunk), the staging bound where the chunk streams them a
+        /// group of experts at a time (<see cref="StreamsHostExpertsInGroups"/>): weighed whole there, V4.1's 7.3 GB on stage 0
+        /// moved a layer onto stage 1 of four A40s, whose 1.1 GB left fitted no second DSpark request's slot where the legacy
+        /// served four at once.</remarks>
+        protected override long LayerBalanceBytes(string tensorName, long residentBytes)
+        {
+            if (IsHostOnlyWeight(tensorName)) return 0;
+            if (MoeOffload.IsOffloadedExpertWeightName(tensorName) && StreamsHostExpertsInGroups(tensorName))
+                return Math.Min(residentBytes, HostExpertGroupStagingBytes / 3);   // a group's gate, up and down
+            return residentBytes;
+        }
+
+        /// <summary>The bound of a group's stacks when a prompt chunk streams an offloaded layer's experts a group at a time
+        /// (ggml_ops_moe.cpp, kGroupedStagingBytes).</summary>
+        private const long HostExpertGroupStagingBytes = 512L << 20;
+
+        /// <summary>Whether the layer of the offloaded expert stack <paramref name="tensorName"/> streams its prompt chunks a
+        /// group of experts at a time (moe_ffn_stream_grouped_impl's layouts: ggml_cuda or ggml_vulkan, separate gate and up
+        /// stacks, no expert biases; a stack within the bound is staged whole, its bytes no more than the bound).</summary>
+        private bool StreamsHostExpertsInGroups(string tensorName)
+        {
+            if (_backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan) || _gguf == null
+                || !LayerSplitPlan.TryGetLayer(tensorName, out int layer))
+                return false;
+            string prefix = $"blk.{layer}.";
+            return _gguf.Tensors.ContainsKey(prefix + "ffn_gate_exps.weight") && _gguf.Tensors.ContainsKey(prefix + "ffn_up_exps.weight")
+                && !_gguf.Tensors.ContainsKey(prefix + "ffn_gate_exps.bias") && !_gguf.Tensors.ContainsKey(prefix + "ffn_up_exps.bias")
+                && !_gguf.Tensors.ContainsKey(prefix + "ffn_down_exps.bias");
+        }
 
         /// <summary>The drafter named for this load lands on the head's stage (<see cref="_pendingDraftBytes"/>).</summary>
         protected override long LastStageExtraBalanceBytes => _pendingDraftBytes;
