@@ -204,6 +204,10 @@ namespace TensorSharp.Cuda.Interop
         [LibraryImport(LibName)]
         public static partial int cuStreamSynchronize(IntPtr stream);
 
+        /// <summary>Waits for every stream of the current context.</summary>
+        [LibraryImport(LibName)]
+        public static partial int cuCtxSynchronize();
+
         // ---- CUDA Graphs (stream capture) ----
         [LibraryImport(LibName, EntryPoint = "cuStreamBeginCapture_v2")]
         public static partial int cuStreamBeginCapture(IntPtr stream, int mode);

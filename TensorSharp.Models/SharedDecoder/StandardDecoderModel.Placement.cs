@@ -680,6 +680,14 @@ namespace TensorSharp.Models
 
         private void PrepareResidency()
         {
+            // Direct CUDA's stage boundaries: each pair's peer self-test now, before any work, every stage device idle (a link that
+            // probed at its first hand-off toggled peer access under the first stage's work in flight; CudaStageLink).
+            if (_backend == BackendType.Cuda && _mesh.Stages > 1 && !_rankGraphs)
+            {
+                var stageDevices = new IAllocator[_mesh.Stages];
+                for (int s = 0; s < stageDevices.Length; s++) stageDevices[s] = _mesh.Allocator(s, 0);
+                CudaGraphExecutor.ProbeStageLinks(stageDevices);
+            }
             if (_mesh.TensorParallel == 1)
             {
                 // One device, or whole layers: the single-device preload places each weight on
