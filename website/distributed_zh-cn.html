@@ -34,7 +34,7 @@
   <pre data-lang="bash"><code># 完整层放到两张本地 GPU；服务端接受相同参数
 TensorSharp.Cli/bin/TensorSharp.Cli --model qwen38-flash-next.gguf \
     --backend ggml_cuda --layer-split 2</code></pre>
-  <p>配置文件等价写法：<code>{ "layer-split": 2 }</code>。环境变量：<code>TENSORSHARP_LAYER_SPLIT_DEGREE=2</code>。不能与张量并行或分布式参数组合；跨节点按层切分尚未实现。</p>
+  <p>配置文件等价写法：<code>{ "layer-split": 2 }</code>。环境变量：<code>TENSORSHARP_LAYER_SPLIT_DEGREE=2</code>。在声明了混合模式的架构上，<code>--tp T</code> 让每个阶段成为一个张量并行组；配合 <code>--tp-node-id</code>/<code>--tp-peers</code>，声明支持的模型族（Qwen 3.5/3.6、Qwen 3.8 Flash Next、Mistral 3、GLM-5.3-Flash 与 DeepSeek V4.1）可让各阶段跨多台机器（见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/multi-node-inference.md">多节点推理</a>）。</p>
 
   <h2 id="how">张量并行的工作原理</h2>
   <p>每个 transformer block 被改写为一对互补的切分方式，因此每半个 block 只需要一次集合通信：</p>
@@ -126,7 +126,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model model.gguf --backend cuda
     <li><strong>整除性。</strong><code>numHeads</code>、<code>numKVHeads</code> 与 <code>intermediateSize</code> 都必须能被 TP 度整除；量化权重的行并行切分还要求 <code>ne0</code> 能被 <code>tp × blockSize</code> 整除。Muse Spark 是例外：它的两条 TP 路径都接受不均匀划分——原生执行器不均匀地分配 KV 组与 256 元素的专家切片，逐算子路径则分配完整的头组与专家——但逐算子路径上量化注意力输出的切分仍须保持完整的量化块。</li>
     <li><strong>TP 下的批处理前向</strong>由共享解码运行时提供（Mistral 3、Hunyuan Dense），各种放置下均可用。Gemma 4、Qwen 3.5/3.6、GPT OSS 与 Nemotron-H 在 TP 激活时仍回退到按序列前向；<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/design/unified-execution.md">统一执行设计</a>（英文）跟踪所有此类缺口。</li>
     <li><strong>本地并行度 ≤ 可见 GPU 数。</strong>请求的 rank 数超过主机设备数时，启动阶段就会直接失败。</li>
-    <li><strong>多节点仍走逐算子前向。</strong>融合的整模 TP 计算图是按 rank、单进程的；分布式运行会回退到逐算子执行。</li>
+    <li><strong>多节点前向。</strong>共享解码运行时上只以整前向计算图运行的模型族（Qwen 3.8 Flash Next、GPT OSS）在每个节点上以图运行各自的阶段或 rank，每次归约先对本节点的 rank 求和、再跨节点求和；其他模型族的分布式运行仍回退到逐算子执行。</li>
   </ul>
 
   <h2 id="performance">实测结果</h2>
