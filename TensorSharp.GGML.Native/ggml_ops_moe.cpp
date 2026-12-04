@@ -1749,21 +1749,26 @@ namespace
             seq_len >= stream_threshold &&
             g_backend != nullptr;
 
-        if (stream_experts && p.post_expert_norm != nullptr)
+        if (stream_experts)
         {
-            // Spark evaluates an offloaded layer once on the pinned device
-            // (rank 0 under TP). Resident TP expert slices never enter this
-            // path. A complete expert stack plus scratch must fit even though
-            // uploads are filtered to the experts routed in this batch.
+            // A complete expert stack plus scratch must fit even though uploads
+            // are filtered to the experts routed in this batch; where it does
+            // not, the layer's rows run on the host. (Spark evaluates an
+            // offloaded layer once on the pinned device, rank 0 under TP.) Every
+            // family's streamed layer is checked: Qwen4-35B-A3B UD-Q4_K_XL with
+            // 17 GB of resident experts on a 24 GB A5000 found no 480 MB for a
+            // 132-row step of four new requests, and the step failed them all.
             MoeStreamMemoryPlan plan;
             stream_experts = plan_moe_stream_memory(graph, plan);
             struct LastDecision { const char* reason = nullptr; std::size_t required = 0, reusable = 0; };
             static thread_local LastDecision last[TSG_MAX_DEVICES];
             auto& previous = last[tsg::g_active_rank];
-            if (previous.reason != plan.reason || previous.required != plan.required || previous.reusable != plan.reusable)
+            // Spark's every decision (its benchmark parses them); another family's only when its rows stay on the host.
+            const bool report = p.post_expert_norm != nullptr || !stream_experts;
+            if (report && (previous.reason != plan.reason || previous.required != plan.required || previous.reusable != plan.reusable))
             {
-                std::fprintf(stderr, "[muse-spark-stream] rank=%d rows=%d decision=%s reason=%s required=%zu free=%zu reusable=%zu\n",
-                    tsg::g_active_rank, seq_len, stream_experts ? "stream" : "cpu", plan.reason,
+                std::fprintf(stderr, "[%s] rank=%d rows=%d decision=%s reason=%s required=%zu free=%zu reusable=%zu\n",
+                    p.post_expert_norm != nullptr ? "muse-spark-stream" : "moe-stream", tsg::g_active_rank, seq_len, stream_experts ? "stream" : "cpu", plan.reason,
                     plan.required, plan.free, plan.reusable);
                 std::fflush(stderr);
                 previous = { plan.reason, plan.required, plan.reusable };
