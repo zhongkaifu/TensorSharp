@@ -79,48 +79,110 @@ namespace TensorSharp.Models
             _cacheSeqLen = baseStart + count;
         }
 
-        /// <summary>Lone prompt steps of a request's slot that ran pipelined (<see cref="TryForwardSlotPromptPipelined"/>; a test seam).</summary>
+        /// <summary>Requests' prompt chunks that ran pipelined over the stages (<see cref="TryForwardSlotPromptPipelined"/>; a test seam).</summary>
         internal int PipelinedSlotPrompts { get; private set; }
 
+        /// <summary>Steps of several requests' prompts that ran pipelined over the stages (<see cref="TryForwardSlotPromptPipelined"/>;
+        /// a test seam).</summary>
+        internal int PipelinedMultiPromptSteps { get; private set; }
+
         /// <summary>
-        /// A lone request's plain prompt step over local whole-layer stages (the engine's solo prefill: the prompt, up to
-        /// SchedulerConfig.SoloPrefillChunkSize tokens, as one step) as <see cref="RunPipelinedChunks"/>'s wavefronts of
-        /// <see cref="PipelinedChunkTokens"/> rows, its last row then a one-row step for the logits: the bits of those chunks one
-        /// after another. As one step, each stage had waited for the whole step to pass the stage before it (Qwen3.5-9B Q8_0
-        /// over two GGML stages: a 5,131-token chat prompt, a 4,096-row and a 1,035-row step, in 3.07 s, against 1.86 s in
-        /// 256-row chunks and 3.04 s on one GPU). False (nothing run) where the step does not pipeline (<see cref="PipelinesPrompt"/>, rows
-        /// handed in or out, drafter features, a prompt a draft layer or DFlash ring follows).
+        /// A step's plain prompt chunks over local whole-layer stages as one pipeline (<see cref="RunPipelinedChunks"/>'s
+        /// wavefronts): each chunk of at least <see cref="PipelinedChunkTokens"/> rows but its last row, split as a lone request's
+        /// is (pieces of that many rows from its start, one sequence a piece), the pieces of every such chunk in the step one after
+        /// another; then one step of those chunks' last rows beside the step's other rows (decode rows of requests already
+        /// answering, prompt chunks shorter than a piece, a prompt a draft layer or DFlash ring follows) for the logits. A pipelined
+        /// chunk's rows are then computed by the steps its request takes alone. A lone request's step (the engine's solo prefill:
+        /// the prompt, up to SchedulerConfig.SoloPrefillChunkSize tokens, as one step) had pipelined so already (as one step, each
+        /// stage had waited for the whole step to pass the stage before it: Qwen3.5-9B Q8_0 over two GGML stages, a 5,131-token
+        /// chat prompt in 3.07 s against 1.86 s in 256-row chunks and 3.04 s on one GPU); several requests' prompts in one step
+        /// (the scheduler's even share of its token budget among concurrent prompts) had run as one step through the stages one
+        /// after another (DeepSeek V4.1 over four A40s, eight ~3.3K-token prompts at once, 512 rows each a step: 346 tok/s of
+        /// prompt against the legacy's 485). A chunk shorter than a piece stays in the logits step: pieces narrower than the
+        /// placement's chosen chunk cost about a chunk's time each where the products are bound by reading their weights (direct
+        /// CUDA's 2,048-row chunks of other families). False (nothing run) where the step does not pipeline
+        /// (<see cref="PipelinesPrompt"/> over the pipelined rows, rows handed in or out, drafter features).
         /// </summary>
         private bool TryForwardSlotPromptPipelined(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features, SlotRowIO rowIO)
         {
-            if (requestIds.Count != 1 || chunks.Count != 1 || starts.Length != 1 || outLogits.Length != 1 || rowIO != null) return false;
+            int n = requestIds.Count;
+            if (n == 0 || chunks.Count != n || starts.Length != n || outLogits.Length != n || rowIO != null) return false;
             if (features != null && Array.Exists(features, f => f != null)) return false;
-            if (chunks[0] is not { Length: > 1 } chunk || !PipelinesPrompt(chunk.Length - 1)) return false;
-            if (!SupportsPerSequenceFusedForward || _slots == null || _followPromptRequests?.ContainsKey(requestIds[0]) == true) return false;
+            int piece = PipelinedChunkTokens, pipelinedRows = 0, prompts = 0;
+            var pipelined = new bool[n];
+            for (int i = 0; i < n; i++)
+            {
+                if (chunks[i] is not { Length: > 0 } c) return false;
+                if (c.Length < Math.Max(2, piece) || _followPromptRequests?.ContainsKey(requestIds[i]) == true) continue;
+                pipelined[i] = true;
+                pipelinedRows += c.Length - 1;
+                prompts++;
+            }
+            if (prompts == 0 || !PipelinesPrompt(pipelinedRows)) return false;
+            if (!SupportsPerSequenceFusedForward || _slots == null) return false;
             RestorePrimaryCache();
-            if (!_slots.TryGetValue(requestIds[0], out Slot slot) || slot.K == null || slot.Length != starts[0]) return false;
-            int start = starts[0], count = chunk.Length - 1, required = checked(start + chunk.Length);
-            EnsureSlotCapacity(slot, required, wanted: WantedCells(requestIds[0], required));
-            RunPipelinedChunks(chunk, count, start, slot);
-            slot.DeviceDirty = true;
-            slot.Length = start + count;
-            PipelinedSlotPrompts++;
-            // The slot continues at the last row's position, so the one-row step passes every check the whole step did.
-            if (!TryForwardSlots(requestIds, new[] { new[] { chunk[^1] } }, new[] { start + count }, outLogits, features, rowIO))
-                throw new InvalidOperationException($"{Config.Architecture}: the pipelined prompt's last row declined after its chunks ran.");
+            var slots = new Slot[n];
+            for (int i = 0; i < n; i++)
+            {
+                if (!_slots.TryGetValue(requestIds[i], out slots[i]) || slots[i].K == null || slots[i].Length != starts[i]) return false;
+                for (int o = 0; o < i; o++)
+                    if (ReferenceEquals(slots[o], slots[i])) return false;
+            }
+            var pieces = new List<PipelinedPrompt>(prompts);
+            for (int i = 0; i < n; i++)
+            {
+                if (!pipelined[i]) continue;
+                int required = checked(starts[i] + chunks[i].Length);
+                EnsureSlotCapacity(slots[i], required, wanted: WantedCells(requestIds[i], required));
+                pieces.Add(new PipelinedPrompt(chunks[i], chunks[i].Length - 1, starts[i], slots[i]));
+            }
+            RunPipelinedChunks(pieces);
+            var rest = new int[n][];
+            var restStarts = new int[n];
+            for (int i = 0; i < n; i++)
+            {
+                int[] chunk = chunks[i];
+                if (!pipelined[i])
+                {
+                    rest[i] = chunk;
+                    restStarts[i] = starts[i];
+                    continue;
+                }
+                rest[i] = new[] { chunk[^1] };
+                restStarts[i] = starts[i] + chunk.Length - 1;
+                slots[i].DeviceDirty = true;
+                slots[i].Length = restStarts[i];
+            }
+            PipelinedSlotPrompts += prompts;
+            if (prompts > 1) PipelinedMultiPromptSteps++;
+            // Each pipelined slot continues at its last row's position, so the step passes every check the whole step did.
+            if (!TryForwardSlots(requestIds, rest, restStarts, outLogits, features, rowIO))
+                throw new InvalidOperationException($"{Config.Architecture}: the pipelined prompts' last rows declined after their chunks ran.");
             return true;
         }
 
-        /// <summary>
-        /// <see cref="TryRunPipelinedPrompt"/>'s wavefronts over rows <paramref name="tokens"/>[0, <paramref name="count"/>) at
-        /// positions from <paramref name="baseStart"/>: of the active fields (<paramref name="bound"/> null: their rotary delta
-        /// settled chunk by chunk, BeginRotaryPositions) or of a request's slot (its own delta), capacity ensured by the caller,
-        /// which sets the length and the device-written flag once every wavefront ran.
-        /// </summary>
+        /// <summary>A prompt's rows [0, <see cref="Count"/>) of <see cref="Tokens"/> for <see cref="RunPipelinedChunks"/>, at positions
+        /// from <see cref="BaseStart"/>, of a request's slot (<see cref="Bound"/>) or of the active fields (null).</summary>
+        private readonly record struct PipelinedPrompt(int[] Tokens, int Count, int BaseStart, Slot Bound);
+
         private void RunPipelinedChunks(int[] tokens, int count, int baseStart, Slot bound)
+            => RunPipelinedChunks(new[] { new PipelinedPrompt(tokens, count, baseStart, bound) });
+
+        /// <summary>
+        /// <see cref="TryRunPipelinedPrompt"/>'s wavefronts over each prompt's rows [0, Count) at positions from its BaseStart: of
+        /// the active fields (Bound null, the one prompt: their rotary delta settled chunk by chunk, BeginRotaryPositions) or of a
+        /// request's slot (its own delta), capacity ensured by the caller, which sets the lengths and the device-written flags once
+        /// every wavefront ran. Each prompt is pieces of <see cref="PipelinedChunkTokens"/> rows from its start, the prompts' pieces
+        /// one after another a pipeline (a stage takes them in that order, so each prompt's pieces in theirs).
+        /// </summary>
+        private void RunPipelinedChunks(IReadOnlyList<PipelinedPrompt> prompts)
         {
-            int chunk = PipelinedChunkTokens, chunks = (count + chunk - 1) / chunk, stages = _mesh.Stages;
+            int chunk = PipelinedChunkTokens, stages = _mesh.Stages;
+            var pieceOf = new List<(int Prompt, int From)>();
+            for (int p = 0; p < prompts.Count; p++)
+                for (int from = 0; from < prompts[p].Count; from += chunk) pieceOf.Add((p, from));
+            int chunks = pieceOf.Count;
             if (!_pipelinedNoted)
             {
                 _pipelinedNoted = true;
@@ -162,7 +224,10 @@ namespace TensorSharp.Models
                     {
                         for (int i = 0; i < n; i++)
                         {
-                            int s = first + i, k = t - s, from0 = k * chunk, rows = Math.Min(chunk, count - from0), start = baseStart + from0;
+                            int s = first + i;
+                            (int p, int from0) = pieceOf[t - s];
+                            (int[] tokens, int count, int baseStart, Slot bound) = prompts[p];
+                            int rows = Math.Min(chunk, count - from0), start = baseStart + from0;
                             int[] chunkTokens = tokens.AsSpan(from0, rows).ToArray();
                             Slot slot = bound ?? SnapshotActiveFields();
                             var slots = new[] { slot };

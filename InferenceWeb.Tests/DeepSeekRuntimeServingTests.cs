@@ -452,18 +452,21 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     public Task ConcurrentRequestsMatchSequentialOnes(string fixture, string executor, int concurrency)
         => AssertConcurrentMatchesSequential(fixture, BackendOf(executor), concurrency);
 
-    /// <summary>The same over two whole-layer stages on the managed executor (the VMs' --layer-split serving).</summary>
+    /// <summary>The same over two whole-layer stages on the managed executor (the VMs' --layer-split serving), the prompts
+    /// one step through the stages after another or pipelined as the GPU executors run them (several requests' prompt chunks
+    /// of a step one pipeline beside the shorter chunks and decode rows).</summary>
     [Theory]
-    [InlineData("v41", 4)]
-    public Task ConcurrentRequestsMatchSequentialOnesOverStages(string fixture, int concurrency)
-        => AssertConcurrentMatchesSequential(fixture, BackendType.Cpu, concurrency, stages: 2);
+    [InlineData("v41", 4, false)]
+    [InlineData("v41", 4, true)]
+    public Task ConcurrentRequestsMatchSequentialOnesOverStages(string fixture, int concurrency, bool pipelined)
+        => AssertConcurrentMatchesSequential(fixture, BackendType.Cpu, concurrency, stages: 2, pipelined);
 
     [MlxTheory]
     [InlineData("v41", 4)]
     public Task ConcurrentRequestsMatchSequentialOnesOnMlx(string fixture, int concurrency)
         => AssertConcurrentMatchesSequential(fixture, BackendType.Mlx, concurrency);
 
-    private async Task AssertConcurrentMatchesSequential(string fixture, BackendType backend, int concurrency, int stages = 1)
+    private async Task AssertConcurrentMatchesSequential(string fixture, BackendType backend, int concurrency, int stages = 1, bool pipelined = false)
     {
         using var _ = KvF16();
         const int maxNew = 24;
@@ -481,11 +484,13 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         for (int r = 0; r < concurrency; r++)
         {
             using StandardDecoderModel model = Create(fixture, backend, yoco, stages);
+            model.PipelinedPromptForTests = pipelined;
             using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
             sequential[r] = (await Collect(engine.SubmitRequest(new SequenceState($"seq{r}", prompts[r], maxNew, cfg.BlockSize, SamplingConfig.Greedy))))
                 .ToArray();
         }
         using StandardDecoderModel together = Create(fixture, backend, yoco, stages);
+        together.PipelinedPromptForTests = pipelined;
         int[][] concurrent;
         using (var engine = new InferenceEngine(together, cfg, NullLogger.Instance))
         {
@@ -497,6 +502,7 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             gate.Open();
             concurrent = (await Task.WhenAll(handles.Select(Collect)).WaitAsync(TimeSpan.FromMinutes(10))).Select(t => t.ToArray()).ToArray();
             Assert.True(together.MultiSequenceForwardCount > 0, "the engine must serve the requests in batched steps over their slots");
+            if (pipelined) Assert.True(together.PipelinedMultiPromptSteps > 0, "no step's prompts ran pipelined together");
         }
         int identical = 0;
         var partings = new List<string>();
@@ -515,7 +521,7 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             Assert.True(AcceptedParting(fixture, margin, rank),
                 $"{fixture} {backend}: request {r} parts from its sequential stream at token {at} (top-two gap {margin:E2}, the concurrent token's rank {rank})");
         }
-        output.WriteLine($"{fixture} {backend}{(stages > 1 ? $" on {stages} stages" : "")}, {concurrency} concurrent requests: {identical}/{concurrency} streams identical to the sequential ones" +
+        output.WriteLine($"{fixture} {backend}{(stages > 1 ? $" on {stages} stages" : "")}{(pipelined ? $" (pipelined: {together.PipelinedMultiPromptSteps} steps of several prompts, {together.PipelinedSlotPrompts} chunks)" : "")}, {concurrency} concurrent requests: {identical}/{concurrency} streams identical to the sequential ones" +
             (partings.Count > 0 ? "; near-ties: " + string.Join("; ", partings) : ""));
     }
 
@@ -726,6 +732,87 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         if (yoco) Assert.True(pipelinedCuts > 0 && pipelinedCuts == steppedCuts, $"the pipelined prompt cut {pipelinedCuts} steps, the stepped {steppedCuts}");
         for (int i = 0; i < stepped.Count; i++)
             Assert.True(stepped[i].AsSpan().SequenceEqual(pipelinedRows[i]), $"output {i}: the pipelined prompt answers {RelL2(stepped[i], pipelinedRows[i]):E3} apart");
+    }
+
+    /// <summary>
+    /// Several requests' prompts in one slot step over whole-layer stages (the server's even share of its step among concurrent
+    /// prompts) run as one pipeline of each prompt's own chunks, then one step of the prompts' last rows beside the decode rows of
+    /// a request already answering, and every request answers as it does served alone, bit for bit, exact and under YOCO (each
+    /// prompt its own replay call, cut in the stage holding the replay layer): prompts of 1,025 and 700 tokens (four 256-row
+    /// chunks and three, the last rows apart) beside a decoding request, then 4 decode steps of all three. The step had run as
+    /// one step through the stages one after another: DeepSeek V4.1 over four A40s, eight ~3.3K-token prompts at once, 346 tok/s
+    /// of prompt against the legacy's 485.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PipelinedPromptsOfSeveralRequestsOverStagesAnswerAsEachRequestAlone(bool yoco)
+    {
+        using var _ = KvF16();
+        int[] a = Tokens(1025, 0x2545F491u), b = Tokens(700, 0x9E3779B9u), c = Tokens(40, 0x7F4A7C15u);
+        int[][] fed = Enumerable.Range(0, 3).Select(r => Tokens(5, 0x165667B1u + (uint)r * 131u)).ToArray();
+        (List<float[]> Rows, int Prompts, int MultiSteps, int Cuts) Serve(bool together)
+        {
+            StandardDecoderModel.RingGeometryForTests.Value = (256, 256);
+            try
+            {
+                using StandardDecoderModel model = Create("v41", BackendType.Cpu, yoco, stages: 2);
+                model.PipelinedPromptForTests = true;
+                string[] ids = { "a", "b", "c" };
+                foreach (string id in ids) model.EnsureSequenceSlot(id, a.Length + 8);
+                var one = new float[1][];
+                Assert.True(model.TryForwardUnified(new[] { "c" }, new[] { c }, new[] { 0 }, one));
+                // Each request's logits at each step: its prompt's last row (c: its first decode row), then the fed tokens.
+                var rows = new List<float[]>();
+                int[] at = { 0, 0, c.Length };
+                int[][] first = { a, b, new[] { fed[2][4] } };
+                if (together)
+                {
+                    var logits = new float[3][];
+                    Assert.True(model.TryForwardUnified(ids, first, (int[])at.Clone(), logits));
+                    rows.AddRange(logits.Select(l => (float[])l.Clone()));
+                }
+                else
+                    for (int r = 0; r < 3; r++)
+                    {
+                        Assert.True(model.TryForwardUnified(new[] { ids[r] }, new[] { first[r] }, new[] { at[r] }, one));
+                        rows.Add((float[])one[0].Clone());
+                    }
+                for (int r = 0; r < 3; r++) at[r] += first[r].Length;
+                for (int k = 0; k < 4; k++)
+                {
+                    if (together)
+                    {
+                        var logits = new float[3][];
+                        Assert.True(model.TryForwardUnified(ids, Enumerable.Range(0, 3).Select(r => new[] { fed[r][k] }).ToArray(), (int[])at.Clone(), logits));
+                        rows.AddRange(logits.Select(l => (float[])l.Clone()));
+                    }
+                    else
+                        for (int r = 0; r < 3; r++)
+                        {
+                            Assert.True(model.TryForwardUnified(new[] { ids[r] }, new[] { new[] { fed[r][k] } }, new[] { at[r] }, one));
+                            rows.Add((float[])one[0].Clone());
+                        }
+                    for (int r = 0; r < 3; r++) at[r]++;
+                }
+                return (rows, model.PipelinedSlotPrompts, model.PipelinedMultiPromptSteps, model.ReplayCutSteps);
+            }
+            finally { StandardDecoderModel.RingGeometryForTests.Value = null; }
+        }
+        var alone = Serve(together: false);
+        var together = Serve(together: true);
+        int bitEqual = Enumerable.Range(0, alone.Rows.Count).Count(i => alone.Rows[i].AsSpan().SequenceEqual(together.Rows[i]));
+        double worst = Enumerable.Range(0, alone.Rows.Count).Max(i => RelL2(alone.Rows[i], together.Rows[i]));
+        output.WriteLine($"v41{(yoco ? " YOCO" : "")} on 2 stages: two prompts beside a decode row pipelined in one step ({together.MultiSteps} " +
+            $"steps, {together.Prompts} prompts, {together.Cuts} cut steps) vs each request alone ({alone.Prompts} prompts, {alone.Cuts} " +
+            $"cut steps): {bitEqual}/{alone.Rows.Count} outputs bit-equal, worst relL2 {worst:E3}");
+        Assert.Equal(2, alone.Prompts);
+        Assert.Equal(2, together.Prompts);
+        Assert.Equal(1, together.MultiSteps);
+        if (yoco) Assert.True(together.Cuts > 0 && together.Cuts == alone.Cuts, $"the pipelined prompts cut {together.Cuts} steps, alone {alone.Cuts}");
+        for (int i = 0; i < alone.Rows.Count; i++)
+            Assert.True(alone.Rows[i].AsSpan().SequenceEqual(together.Rows[i]),
+                $"output {i} (request {"abc"[i % 3]}): together {RelL2(alone.Rows[i], together.Rows[i]):E3} from alone");
     }
 
     /// <summary>
