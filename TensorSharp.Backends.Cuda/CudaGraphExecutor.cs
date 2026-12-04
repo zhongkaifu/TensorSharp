@@ -5590,6 +5590,70 @@ namespace TensorSharp.Cuda
         internal bool ExactRowsDisabledForTests { get; set; }
 
         /// <summary>
+        /// A weight in groups of its rows times each group's columns (DeepSeek's grouped output LoRA as one product: 8 groups of
+        /// 1,024 rows over [4,096, rows, 8]) on the kernels each group's product takes as a weight of its own, into the groups'
+        /// slices of one result: a decode-size product (up to 32 columns) on the decode-once kernels over the columns' q8_1 rows,
+        /// quantized once for every group, with the group's row count (so each value is the group-weight product's, bit for
+        /// bit); a prompt's on the shared routing (CudaQuantizedOps.RunResidentMatmul, as such a weight's product). The groups
+        /// had run as weights of their own whose results a chain of seven joins put together (V4.1 decode: 15 device copies a
+        /// layer, ~0.75 ms a step on four A40s). Elsewhere (a drafter's weight, F32 products, a weight not resident in ggml's
+        /// layout, other formats at decode size) the base's group-by-group products.
+        /// </summary>
+        protected override Tensor GroupedWeightProduct(IGraphWeight weight, long groupRows, long groups, Tensor x, RunState run, bool exactRows)
+        {
+            var cuda = (CudaAllocator)Allocator;
+            long k = weight.Ne0, columns = Ne(x)[1];
+            if (GroupedProductsDisabledForTests || FloatProducts || DirectProducts || Drafting || _branchQuantized != null
+                || x.Storage is not CudaStorage || x.ElementType != DType.Float32 || weight.Ne2 > 1 || weight.Ne1 != groupRows * groups
+                || weight.Bytes % weight.Ne1 != 0 || k > int.MaxValue || groupRows > int.MaxValue || columns < 1 || columns > int.MaxValue
+                || weight.CacheKey == IntPtr.Zero || _drafterWeights.Contains(weight.CacheKey) || cuda.Kernels == null)
+                return base.GroupedWeightProduct(weight, groupRows, groups, x, run, exactRows);
+            if (!CudaGraphCapture.IsCapturing(cuda))
+                CudaQuantizedOps.TryEnsureResident(cuda, weight.CacheKey, weight.Data, weight.Format, k, weight.Ne1, weight.Bytes, out _, out _);
+            Dsv4Kernels dk = null;
+            bool decode = columns <= DenseDecodeRows;
+            if (!CudaQuantizedOps.TryGetResidentDevicePtr(cuda, weight.CacheKey, out IntPtr wPtr, out int type) || type != weight.Format
+                || !CudaQuantizedOps.SupportsMatmulType(type) || type is 0 or 1 or 30
+                || (decode && (k % 32 != 0 || (dk = DecodeOnce(type, k, Math.Min(columns, DecodeOnceRows), weight)) == null)))
+                return base.GroupedWeightProduct(weight, groupRows, groups, x, run, exactRows);
+            ReadNow(x);
+            Tensor xc = x.IsContiguous() ? x : run.Keep(Ops.NewContiguous(x));             // [groups, columns, k]
+            var y = new Tensor(Allocator, DType.Float32, groups, columns, groupRows);
+            ((CudaStorage)y.Storage).EnsureDeviceCurrent();
+            ((CudaStorage)xc.Storage).EnsureDeviceCurrent();
+            long rowBytes = weight.Bytes / weight.Ne1;
+            IntPtr stream = cuda.Stream.Handle;
+            if (decode)
+            {
+                Tensor xq = QuantizedOnce(cuda, xc, (CudaStorage)xc.Storage, k, groups * columns);
+                cuda.Context.MakeCurrent();
+                long qRow = k / 32 * CudaKernels.Q81BlockBytes;
+                for (long g = 0; g < groups; g++)
+                    for (long first = 0; first < columns; first += DecodeOnceRows)
+                        dk.DenseQ81Rows(wPtr + (nint)(g * groupRows * rowBytes), Ptr(xq) + (nint)((g * columns + first) * qRow),
+                            Ptr(y) + (nint)((g * columns + first) * groupRows * sizeof(float)), type, (int)groupRows, (int)k, rowBytes,
+                            (int)Math.Min(DecodeOnceRows, columns - first), stream);
+            }
+            else
+            {
+                cuda.Context.MakeCurrent();
+                for (long g = 0; g < groups; g++)
+                    CudaQuantizedOps.RunResidentMatmul(cuda, cuda.Kernels, wPtr + (nint)(g * groupRows * rowBytes), type,
+                        Ptr(xc) + (nint)(g * columns * k * sizeof(float)), Ptr(y) + (nint)(g * columns * groupRows * sizeof(float)),
+                        (int)k, (int)groupRows, (int)columns);
+            }
+            ((CudaStorage)y.Storage).MarkDeviceModified();
+            GroupedProducts++;
+            return y;
+        }
+
+        /// <summary>Grouped products <see cref="GroupedWeightProduct"/> ran on its own kernels (tests, probes).</summary>
+        internal long GroupedProducts { get; private set; }
+
+        /// <summary>Tests: grouped products take the base's group-by-group products.</summary>
+        internal bool GroupedProductsDisabledForTests { get; set; }
+
+        /// <summary>
         /// A row block of a weight read alone (a draft head scoring the 151,643 ids of the Qwen2 base vocabulary out of
         /// Qwen3.8's 248,320) at decode size, on the decode-once kernels over the block's rows only. The whole product had
         /// read every row and the block was sliced from it: 975 us of each draft step against 600 for the block (Qwen3.8

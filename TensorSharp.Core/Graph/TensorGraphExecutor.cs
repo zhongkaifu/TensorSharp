@@ -604,6 +604,10 @@ namespace TensorSharp.Graph
             public IGraphWeight Weight { get; init; }
             public long FirstRow { get; init; }
             public long Rows { get; init; }
+            /// <summary>A whole weight reshaped into groups of its rows (<see cref="GraphOp.Reshape"/> of a weight to ggml extents
+            /// [inputs, rows a group, groups]): its product is each group's rows times that group's columns
+            /// (<see cref="GroupedWeightProduct"/>). Null for a plain weight.</summary>
+            public long[] WeightShape { get; init; }
             public int[] Ints { get; init; }
             /// <summary>Host values of an F32/F16 input (a mask's pattern is read from them).</summary>
             public float[] Floats { get; init; }
@@ -2499,9 +2503,19 @@ namespace TensorSharp.Graph
                     // on the host until read: MiniMax-H3-Image's [hidden, patch] PDD head, bound every step): the product reads it.
                     Value a = values[n.Srcs[0]];
                     if (a.Weight == null && a.Tensor == null) a = new Value { Tensor = T(0) };
+                    bool exactRows = Ip(0, 0) == GraphProductPrecision.ExactRows;
+                    // A weight reshaped into groups of its rows: each group's rows times its own columns.
+                    if (a.WeightShape is { } groups)
+                    {
+                        long[] nx = Ne(T(1));
+                        if (nx[0] != a.Weight.Ne0 || nx[2] != groups[2] || nx[3] != 1)
+                            throw new NotSupportedException($"product of a weight in {groups[2]} groups of [{a.Weight.Ne0}, {groups[1]}] with [{string.Join(",", nx)}]");
+                        _paths.Products++;
+                        return new Value { Tensor = run.Keep(GroupedWeightProduct(a.Weight, groups[1], groups[2], T(1), run, exactRows)) };
+                    }
                     // A product the program asks to reduce each column in one order whatever the columns beside it
                     // (GraphProductPrecision.ExactRows), where the executor has such a kernel; else its usual product.
-                    if (Ip(0, 0) == GraphProductPrecision.ExactRows && ExactRowsProduct(a, T(1), run) is { } exact)
+                    if (exactRows && ExactRowsProduct(a, T(1), run) is { } exact)
                         return new Value { Tensor = run.Keep(exact) };
                     Tensor y = MatMul(a, n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0);
                     return new Value { Tensor = y, Relaid = !y.IsContiguous() };
@@ -2518,6 +2532,12 @@ namespace TensorSharp.Graph
                     Ip(1, 0) == 4 ? Fp(1, 0f) : 0f));
                 case GraphOp.Reshape:
                 {
+                    // A whole 2-D weight reshaped into groups of its rows ([inputs, rows a group, groups]: DeepSeek's grouped output
+                    // LoRA as one batched product): kept a weight, its product taken group by group (GroupedWeightProduct).
+                    if (values[n.Srcs[0]] is { Weight: { } rw } src && src.FirstRow == 0 && src.Rows == rw.Ne1 && rw.Ne2 <= 1
+                        && n.Ip is { Length: >= 3 } shape && shape[0] == rw.Ne0 && shape[1] > 0 && shape[2] > 1 && shape[1] * shape[2] == rw.Ne1
+                        && (shape.Length < 4 || shape[3] == 1))
+                        return new Value { Weight = rw, FirstRow = 0, Rows = rw.Ne1, WeightShape = new[] { shape[0], shape[1], shape[2] } };
                     // A relaid row block (a packed product's column block, rows a pitch apart) reshaped within its rows stays
                     // a view of them, relaid too (Qwen3.8-27B's gated delta net copied its gate rows out of the in-projection's
                     // product here, 50 MB a layer for a 2K-row chunk, for a region that reads them where they are).
@@ -3055,6 +3075,42 @@ namespace TensorSharp.Graph
             var result = run.Keep(new Tensor(Allocator, DType.Float32, batches, n, m));
             Ops.AddmmBatch(result, 0, result, 1f, b3, a3t);
             return run.Keep(result.View(Sizes(stackalloc long[] { m, n, nb[2], nb[3] })));
+        }
+
+        /// <summary>
+        /// A weight in <paramref name="groups"/> groups of <paramref name="groupRows"/> rows times x [inputs, columns, groups] (ggml
+        /// extents; any strides): group g's rows [g groupRows, (g + 1) groupRows) times x's columns of group g, into a contiguous
+        /// [groupRows, columns, groups] (sizes [groups, columns, groupRows]). Each group's product is the product of its row block
+        /// over its columns alone (<see cref="QuantizedMatMulRows"/>, else the executor's whole product sliced), so the values
+        /// are those of the groups as weights of their own. <paramref name="exactRows"/>: the program asked each column's value
+        /// to be its own whatever the columns beside it (<see cref="GraphProductPrecision.ExactRows"/>). An executor with a
+        /// faster way overrides it.
+        /// </summary>
+        protected virtual Tensor GroupedWeightProduct(IGraphWeight weight, long groupRows, long groups, Tensor x, RunState run, bool exactRows)
+        {
+            long k = weight.Ne0, columns = Ne(x)[1];
+            if (PendingWrites && !x.IsContiguous()) BeforeRead(x);
+            using Tensor xc = Contig(x, run).View(groups, columns, k);
+            var y = new Tensor(Allocator, DType.Float32, groups, columns, groupRows);
+            for (long g = 0; g < groups; g++)
+            {
+                using Tensor xg = xc.Narrow(0, g, 1);
+                using Tensor x2 = xg.View(columns, k);
+                Tensor own = QuantizedMatMulRows(weight, x2, g * groupRows, groupRows);
+                Tensor block = own ?? QuantizedMatMul(weight, x2);
+                try
+                {
+                    using Tensor rows = own != null ? block.CopyRef() : block.Narrow(1, g * groupRows, groupRows);
+                    using Tensor yg = y.Narrow(0, g, 1);
+                    using Tensor y2 = yg.View(columns, groupRows);
+                    CopyInto(y2, rows);
+                }
+                finally
+                {
+                    block.Dispose();
+                }
+            }
+            return y;
         }
 
         /// <summary>A block of a quantized weight's rows (a packed projection split by a view).</summary>
