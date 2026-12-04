@@ -1009,7 +1009,7 @@ out of the mapping (56.9 s to ready, 129.3 GiB resident).
 | before S9 (d08f3148) | 71.3 s (ready 70.1: experts copied out of the mapping in the warm-up) | 59.9 s (ready 56.9) |
 | host RSS at 512 (anon) | 4.32 GiB (2.35) vs legacy 3.71-4.33 (1.24-1.75) | 3.85 (1.83) vs 5.0 (2.26) |
 | VRAM per GPU at 512 | 40870, 40135, 40357, 40923 vs 40996, 40183, 40409, 40989 | 42177, 41759, 40865, 41367 vs 40435, 39793, 40541, 41113 (+4.3/+4.9/+0.8/+0.6%) |
-| VRAM at 16,000 tokens | 41362, 40809, 40713, 41181 vs 43850, 42403, 40263, 40841 | (a12m, VM2) |
+| VRAM at 16,000 tokens | 41362, 40809, 40713, 41181 vs 43850, 42403, 40263, 40841 | pre-S5b (s9q has none of S5b's direct-CUDA work): 45239, 45273, 43017, 43507 vs 40435, 39793, 40541, 41113 (+5.8 to +13.8%; no OOM); pp16000 246 vs 627 tok/s, decode 12.9 vs 27.3. V4.1 attention on direct CUDA had no sparse bound (every visible compressed row under a mask, scores past the explicit-rows budget): S5b's lane, re-measured on its head and in final validation |
 | VRAM at C = 4 short (server) | 40450, 39745, 40415, 40973 vs 40784, 40387, 40961, 41539 | (a12m, VM2) |
 | C = 4 x ~10K concurrent prefills | no OOM; 44488, 42963, 41341, 41843 vs 44460, 43369, 41263, 41847 (s9c) | (a12m, VM2) |
 | a second 32K prefill in one process | legacy OOMs (cudaMalloc 2086 MiB on device 0 after run 1); the runtime's arm waits for S5's ggml_cuda fix on feature (its scratch merge with wip/dsv4-perf was void) | legacy 2 x 32K ok (577 tok/s); runtime: final validation |
@@ -1031,7 +1031,8 @@ prompt at that placement is x0.74 of the legacy's at 2,048 tokens (649 tok/s): t
 
 The other family (Qwen3.8-27B dense, qwen35, ggml_cuda on one A40; no non-DeepSeek MoE GGUF is on either VM): before (d08f3148 = the
 feature at d4b3fa7c on the GPU lanes) / after: ready 52.83 / 52.84 s, first token 53.28 / 53.27, VRAM 16490 / 16200 MiB, RSS 3.98 / 3.66
-GiB; the 422 weights went to one shared buffer, 8.0 GiB from the files in 1.3 s.
+GiB; the 422 weights went to one shared buffer, 8.0 GiB from the files in 1.3 s. On ggml_vulkan (one A40, s9q) it loads in 51.2 s (plan and file uploads
+4.2 s) and runs pp512 at 714 tok/s, decode 32.9 tok/s.
 
 Layer plans of V4.1 on four A40s (printed at load): default placement [0, 12) [12, 22) [22, 31) [31, 40) (unchanged); --n-cpu-moe 2
 [0, 13) [13, 23) [23, 32) [32, 40) (stacks weighed whole: [0, 12) [12, 22) [22, 31) [31, 40)); with the drafter [0, 14) [14, 24)
