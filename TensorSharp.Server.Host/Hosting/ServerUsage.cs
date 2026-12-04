@@ -86,8 +86,8 @@ namespace TensorSharp.Server.Host.Hosting
             ("Model", new[]
             {
                 new OptionHelp("--model <path>",
-                    "GGUF model to host at startup. Required for inference. Other options can start a model-less " +
-                    "status process, but /api/models/load cannot select a GGUF that was not supplied at startup.",
+                    "GGUF model or local Qwen4 Hugging Face safetensors snapshot to host at startup. " +
+                    "Inference uses the model selected at startup.",
                     "--model C:\\models\\gemma-4-E4B-it-Q8_0.gguf"),
                 new OptionHelp("--mmproj <path|none>",
                     "Multimodal projector: an mmproj GGUF, or - for the Gemma 4 family - a HuggingFace " +
@@ -275,7 +275,7 @@ namespace TensorSharp.Server.Host.Hosting
             {
                 new OptionHelp(TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " <a>",
                     "Activations of an NVFP4 model's prompt-row products: fp4 (the default, as llama.cpp: W4A4 on the FP4 " +
-                    "tensor cores of CC 12.x GPUs) or q8 (W4A8: 8-bit activations, as decode rows use; lower perplexity, " +
+                    "tensor cores of CC 12.x GPUs) or q8 (W4A8: 8-bit activations, the default decode precision, with lower perplexity and " +
                     "slower prompts). Takes effect on CC 12.x GPUs with --backend cuda and ggml_cuda; elsewhere prompt rows " +
                     "use 8-bit activations either way. Default: fp4.",
                     TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " q8"),

@@ -16,7 +16,7 @@ namespace InferenceWeb.Tests;
 /// </summary>
 internal static class SyntheticGguf
 {
-    public enum GgmlType { F32 = 0, F16 = 1, Q4_0 = 2, Q5_1 = 7, Q8_0 = 8, Q4_K = 12, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, BF16 = 30, MXFP4 = 39, Q2_0 = 42, PQ2_0 = 142 }
+    public enum GgmlType { F32 = 0, F16 = 1, Q4_0 = 2, Q5_1 = 7, Q8_0 = 8, Q4_K = 12, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, BF16 = 30, MXFP4 = 39, NVFP4 = 40, Q2_0 = 42, PQ2_0 = 142 }
 
     /// <summary>
     /// <paramref name="x"/> as Bonsai2's PQ2_0 (bonsai_quant.cpp): every 128 values along ne0 one F16 scale d and 32
@@ -66,6 +66,7 @@ internal static class SyntheticGguf
         GgmlType.IQ2_S => (256, 82),     // f16 d, qs[64] (32 grid bytes + 32 sign bytes), qh[8], scales[8]
         GgmlType.IQ1_S => (256, 50),     // f16 d, qs[32] grid bytes, u16 qh[8] (grid high bits, scale, delta sign)
         GgmlType.MXFP4 => (32, 17),      // u8 E8M0 exponent e, 16 bytes of 4-bit E2M1 codes
+        GgmlType.NVFP4 => (64, 36),      // four UE4M3 group scales, 32 bytes of E2M1 codes
         GgmlType.Q2_0 => (64, 18),       // f16 d, 16 bytes of 2-bit codes (d * (code - 1))
         _ => (1, 0),
     };
@@ -194,6 +195,18 @@ internal static class SyntheticGguf
                 // ggml's GGML_E8M0_TO_FP32_HALF; e jitters by one either side of the target.
                 int e = 128 + (int)MathF.Round(MathF.Log2(scale / 4.5f)) + (int)(rng.Next() % 3) - 1;
                 raw[b * bytesPerBlock] = (byte)Math.Clamp(e, 1, 254);
+                continue;
+            }
+            if (type == GgmlType.NVFP4)
+            {
+                for (int group = 0; group < 4; group++)
+                {
+                    float groupScale = scale / 2f * (0.75f + (rng.Next() >> 8) / 33554432f);
+                    int exponent = MathF.ILogB(groupScale);
+                    int code = exponent < -6 ? (int)MathF.Round(groupScale * 512f)
+                        : (exponent + 7) * 8 + (int)MathF.Round((MathF.ScaleB(groupScale, -exponent) - 1f) * 8f);
+                    raw[b * bytesPerBlock + group] = (byte)Math.Clamp(code, 0, 126);
+                }
                 continue;
             }
             long at = b * bytesPerBlock + (type == GgmlType.Q6_K ? bytesPerBlock - 2 : 0);

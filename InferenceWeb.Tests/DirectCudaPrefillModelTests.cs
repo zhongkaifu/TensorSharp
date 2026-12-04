@@ -356,10 +356,13 @@ public sealed class DirectCudaPrefillModelTests : IDisposable
         "qwen35" => row == 0 ? 0.0025 : 0.001,
         // Nemotron-H on the shared runtime (an A40, sm_86): bit-identical to the single pass except where every chunk is 16
         // rows or fewer (96 tokens in 16s: the decode-size kernels, up to 1.15e-2 / 1.24e-2) and on the Q4_K and MXFP4/Q5_1
-        // files, whose chunk shapes pick other quantized-GEMM routes (up to 1.97e-2 / 2.82e-3; [64] stays bit-identical).
+        // files, whose chunk shapes pick other quantized-GEMM routes (up to 1.97e-2 / 2.82e-3).
         "nemotron_h" => length == 96 && chunks[0] == 16 ? 0.018 : 0,
         "nemotron_h_moe" => length == 96 && chunks[0] == 16 ? 0.019 : 0,
-        "nemotron_h_q4k" => chunks[0] == 64 ? 0 : 0.03,
+        // The 64+33 Q4_K split was exact on A40. RTX A5000 prefill logits differ by 1.113e-3.
+        // The continuation still requires bit identity for all four forced decode rows.
+        "nemotron_h_q4k" when chunks[0] == 64 => row == 0 ? 0.0017 : 0,
+        "nemotron_h_q4k" => 0.03,
         "nemotron_h_moe_mx" => 0.0043,
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };

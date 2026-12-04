@@ -188,6 +188,8 @@ namespace
         // inside the graph (try_serve_gdn_decode, tsg_gdn_batch.h); a region the kernels do not take runs its ops.
         FUSED_DELTA_NET_DECODE_CONVS = 50, // GraphFusion.DeltaNetDecodeConvs
         FUSED_DELTA_NET_DECODE_SCANS = 51, // GraphFusion.DeltaNetDecodeScans
+        FUSED_DELTA_NET_DECODE_ACTIVATED_CONVS = 52, // GraphFusion.DeltaNetDecodeActivatedConvs
+        FUSED_DELTA_NET_DECODE_PACKED_SCANS = 53,    // GraphFusion.DeltaNetDecodePackedScans
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
@@ -661,13 +663,16 @@ namespace
         const bool one_projection = activation == 3;
         const bool route_up_scales = one_projection && nip > 3 && ip[3] != 0;
         const bool expert_biases = nip > 4 && ip[4] != 0;
+        const std::int64_t scale_mask = nip > 5 ? ip[5] : 0;
         if (activation != 0 && activation != 1 && activation != 2 && activation != 3)
             throw std::runtime_error("graph builder: host experts take activation 0 (SwiGLU), 1 (clamped SwiGLU), 2 (GeGLU) or 3 (relu(up)^2)");
         if (one_projection && fused_gate_up) throw std::runtime_error("graph builder: relu(up)^2 host experts have no fused gate|up stack");
         if (route_up_scales && ns < 7) throw std::runtime_error("graph builder: host experts' up scales are srcs[6]");
         if (expert_biases && (route_up_scales || fused_gate_up || ns < 9))
             throw std::runtime_error("graph builder: host experts' biases are srcs[6..8], beside separate gate and up stacks");
-        const int ahead_at = route_up_scales ? 7 : expert_biases ? 9 : 6;
+        if (scale_mask != 0 && (activation != 0 || fused_gate_up || expert_biases || ns < 9 || (scale_mask & ~7) != 0))
+            throw std::runtime_error("graph builder: host experts' outer scales are srcs[6..8], beside separate SwiGLU projections");
+        const int ahead_at = route_up_scales ? 7 : expert_biases || scale_mask != 0 ? 9 : 6;
         const std::int64_t n_ff = fused_gate_up ? gate->ne[1] / 2 : gate->ne[1], experts = gate->ne[2];
         auto boundary = [&](ggml_tensor* t) {
             if (!ggml_is_contiguous(t)) t = ggml_cont(ctx, t);
@@ -676,6 +681,7 @@ namespace
         };
         tsg::HostMoeSegment hm;
         hm.layer = nip > 0 ? static_cast<int>(ip[0]) : 0;
+        hm.q8_nvfp4_activations = g->q8_nvfp4_activations;
         auto& seam = g->seam_rows[{ n, T }];
         if (seam.first == nullptr)
         {
@@ -762,6 +768,16 @@ namespace
                     throw std::runtime_error("graph builder: host experts' biases are F32 weight leaves [rows, experts] with host data");
                 *bias[i] = static_cast<const float*>(leaf->data);
             }
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            if ((scale_mask & (1 << i)) == 0) continue;
+            Leaf* leaf = leaf_of(g, node_at(g, s[6 + i]));
+            if (leaf == nullptr || leaf->data == nullptr || leaf->role != LEAF_WEIGHT || leaf->tensor->type != GGML_TYPE_F32
+                || ggml_nelements(leaf->tensor) != experts || !ggml_is_contiguous(leaf->tensor))
+                throw std::runtime_error("graph builder: host experts' outer scales are F32 weight leaves with one value per expert");
+            leaf->host_only = true;
+            hm.expert_scales[i] = static_cast<const float*>(leaf->data);
         }
         hm.activation = activation;   // 0: silu(gate) * up; 1: ggml_swiglu_oai; 2: gelu(gate) * up; 3: relu(up)^2
         if (activation == 1)
@@ -1177,8 +1193,43 @@ namespace
                     return sel;
                 width = 0;
             }
-            ggml_tensor* fa = flash_attn_ext_guarded(ctx, "graph builder", src(a::SRC_Q), src(a::SRC_K), src(a::SRC_V), src(a::SRC_MASK),
-                                                     scale, fpar(a::FP_MAX_BIAS, a::FP_MAX_BIAS_DEFAULT),
+            ggml_tensor* q = src(a::SRC_Q);
+            ggml_tensor* k = src(a::SRC_K);
+            ggml_tensor* v = src(a::SRC_V);
+            ggml_tensor* mask = src(a::SRC_MASK);
+            const float max_bias = fpar(a::FP_MAX_BIAS, a::FP_MAX_BIAS_DEFAULT);
+#if defined(TSG_GGML_USE_CUDA)
+            // Upstream v1.1.1 selects stride-aware MMA for masked GQA at d=256 and ratio >4
+            // even below 8192 keys. Drop the provisional KV copies only once the actual attention
+            // operands establish the dispatcher conditions, including alignment of the views.
+            static const bool force_kv_copy = [] {
+                const char* option = std::getenv("TS_KV_FATTN_COPY");
+                return option != nullptr && std::strcmp(option, "force") == 0;
+            }();
+            const auto kv_view = [](ggml_tensor* tensor) {
+                return tensor->op == GGML_OP_CONT && std::strcmp(ggml_get_name(tensor), "tsg_kv_window_copy") == 0
+                    ? tensor->src[0] : tensor;
+            };
+            if (g_backend_type == BACKEND_TYPE_CUDA && !force_kv_copy && width <= 0 &&
+                max_bias == 0.0f && q->ne[0] == 256 && q->ne[1] == 1 && q->ne[3] == 1 &&
+                k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && k->ne[0] == 256 && v->ne[0] == 256 &&
+                k->ne[1] == v->ne[1] && k->ne[1] % kFlashAttnKvStride == 0 && k->ne[2] == v->ne[2] &&
+                q->ne[2] > 4 * k->ne[2] && mask != nullptr && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1)
+            {
+                ggml_tensor* raw_k = kv_view(k);
+                ggml_tensor* raw_v = kv_view(v);
+                const auto aligned = [](const ggml_tensor* tensor) {
+                    return tensor->nb[1] % 16 == 0 && tensor->nb[2] % 16 == 0 && tensor->nb[3] % 16 == 0;
+                };
+                if ((raw_k != k || raw_v != v) && aligned(q) && aligned(raw_k) && aligned(raw_v) && aligned(mask))
+                {
+                    k = raw_k;
+                    v = raw_v;
+                }
+            }
+#endif
+            ggml_tensor* fa = flash_attn_ext_guarded(ctx, "graph builder", q, k, v, mask,
+                                                     scale, max_bias,
                                                      fpar(a::FP_SOFTCAP, a::FP_SOFTCAP_DEFAULT), src(a::SRC_SINKS),
                                                      static_cast<ggml_prec>(ipar(a::IP_ACC_PRECISION, a::IP_ACC_PRECISION_DEFAULT)));
             if (width > 0 && fa->op == GGML_OP_FLASH_ATTN_EXT)
@@ -1334,6 +1385,7 @@ namespace
                                                   static_cast<int>(ipar(k::IP_QUERY_ROWS, k::IP_QUERY_ROWS_DEFAULT)),
                                                   static_cast<int>(ipar(k::IP_GQA_RATIO, k::IP_GQA_RATIO_DEFAULT)));
             if (w == nullptr) throw std::runtime_error("graph builder: kv window view failed");
+            if (w->op == GGML_OP_CONT) ggml_set_name(w, "tsg_kv_window_copy");
             return w;
         }
         default:
@@ -1807,13 +1859,26 @@ namespace
         return on;
     }
 
-    // A gated delta-net layer's decode step over several sequences (GraphFusion.DeltaNetDecodeConvs, DeltaNetDecodeScans) as
-    // one fused node each on ggml_cuda (tsg_gdn_batch.h): the sequences' windows or states are the region's inputs past the
-    // fixed ones, updated in place by the node. False runs the region's per-sequence ops (another backend, a shape the kernels
-    // do not take, more sequences than a node takes).
-    bool try_serve_gdn_decode(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    bool gdn_packed_decode_enabled()
     {
-        if (kind != FUSED_DELTA_NET_DECODE_CONVS && kind != FUSED_DELTA_NET_DECODE_SCANS) return false;
+        static const bool on = []() {
+            const char* e = std::getenv("TS_GGML_CUDA_GDN_PACKED_DECODE");
+            return e != nullptr && std::strcmp(e, "1") == 0;
+        }();
+        return on;
+    }
+
+    // A gated delta-net layer's decode step over several sequences as one node per stage on ggml_cuda. The windows and
+    // states follow the fixed inputs and are updated in place. The optional packed regions enclose the existing regions,
+    // so a backend or shape that declines them still gets the existing convolution and scan kernels when available.
+    bool try_serve_gdn_decode(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
+        const float* fp, int nfp, std::vector<ggml_tensor*>& results)
+    {
+        const bool activated = kind == FUSED_DELTA_NET_DECODE_ACTIVATED_CONVS;
+        const bool packed = kind == FUSED_DELTA_NET_DECODE_PACKED_SCANS;
+        if (!activated && !packed && kind != FUSED_DELTA_NET_DECODE_CONVS && kind != FUSED_DELTA_NET_DECODE_SCANS)
+            return false;
+        if ((activated || packed) && !gdn_packed_decode_enabled()) return false;
         if (g_backend_type != BACKEND_TYPE_CUDA || !gdn_decode_batch_enabled() || inkling_backend() == nullptr) return false;
         std::vector<ggml_tensor*> in(static_cast<std::size_t>(ns));
         for (int i = 0; i < ns; i++)
@@ -1828,7 +1893,7 @@ namespace
             return false;
         };
         tsg_gdn_batch b;
-        if (kind == FUSED_DELTA_NET_DECODE_CONVS)
+        if (activated || kind == FUSED_DELTA_NET_DECODE_CONVS)
         {
             // x [channels, n] (rows at any stride), kernel [taps, channels], then the windows [taps - 1, channels].
             if (ns < 4 || ns - 2 > TSG_GDN_BATCH_MAX) return false;
@@ -1845,7 +1910,36 @@ namespace
                 b.leaf[q] = w;
             }
             g->gdn_batches.push_back(b);
-            ggml_tensor* node = inkling_node(g, TSG_GDN_DECODE_CONVS, GGML_TYPE_F32, channels, n, 1, 1, { x, kern });
+            const auto cuda_kind = activated ? TSG_GDN_DECODE_ACTIVATED_CONVS : TSG_GDN_DECODE_CONVS;
+            ggml_tensor* node = inkling_node(g, cuda_kind, GGML_TYPE_F32, channels, n, 1, 1, { x, kern });
+            g->inkling_descs.back().cuda_compute = tsg_gdn_cuda_compute;
+            g->inkling_descs.back().object = &g->gdn_batches.back();
+            results = { node };
+            return true;
+        }
+        if (packed)
+        {
+            if (ns < 7 || ns - 5 > TSG_GDN_BATCH_MAX || nip != 4 || nfp != 1 || !std::isfinite(fp[0]) || fp[0] <= 0.0f)
+                return false;
+            const std::int64_t dk = ip[0], kHeads = ip[1], dv = ip[2], vHeads = ip[3], n = ns - 5;
+            if (!tsg_gdn_scan_supported(dk, dv) || kHeads < 1 || vHeads < kHeads || vHeads > INT32_MAX || vHeads % kHeads != 0)
+                return false;
+            ggml_tensor *qkv = in[0], *alpha = in[1], *beta = in[2], *dt = in[3], *decay = in[4];
+            for (ggml_tensor* t : { qkv, alpha, beta })
+                if (!rows(t) || t->ne[1] != n || t->ne[2] != 1 || t->ne[3] != 1) return false;
+            if (qkv->ne[0] != 2 * dk * kHeads + dv * vHeads || alpha->ne[0] != vHeads || beta->ne[0] != vHeads
+                || !f32_contiguous(dt) || !f32_contiguous(decay) || ggml_nelements(dt) != vHeads || ggml_nelements(decay) != vHeads)
+                return false;
+            b.n = static_cast<int>(n);
+            for (int i = 0; i < b.n; i++)
+            {
+                ggml_tensor* st = in[static_cast<std::size_t>(5 + i)];
+                if (!own_state(st) || ggml_nelements(st) != dk * dv * vHeads) return false;
+                b.leaf[i] = st;
+            }
+            g->gdn_batches.push_back(b);
+            ggml_tensor* node = inkling_node(g, TSG_GDN_DECODE_PACKED_SCANS, GGML_TYPE_F32, dv, vHeads, n, 1,
+                { qkv, alpha, beta, dt, decay }, static_cast<int>(kHeads), 0, 0, 0, fp[0]);
             g->inkling_descs.back().cuda_compute = tsg_gdn_cuda_compute;
             g->inkling_descs.back().object = &g->gdn_batches.back();
             results = { node };
@@ -2928,6 +3022,10 @@ namespace
             ggml_build_forward_expand(g->graph, hm.sel_ids);
             if (hold_ids != nullptr) ggml_build_forward_expand(g->graph, hold_ids);
             if (hm.pred_next != nullptr) ggml_build_forward_expand(g->graph, hm.pred_next);   // read at this pause
+            // Expand the views of the packed tier scale table before its matrix products. The CUDA expert fusion
+            // matches the resulting consecutive matmul, reshape, repeat, get_rows and multiply nodes.
+            for (ggml_tensor* view : hm.hot_scale_views)
+                if (view != nullptr) ggml_build_forward_expand(g->graph, view);
         }
         for (const Output& o : g->outputs) ggml_build_forward_expand(g->graph, o.tensor);
         // A greedy head's candidates and sums (its output reads them, not the node the program reads).
@@ -3823,7 +3921,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         std::string inkling_why;
         if (try_serve_inkling(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph, inkling_why)
             || try_serve_inkling_stage(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
-            || try_serve_gdn_decode(g, kind, srcs, nsrc, in_graph))
+            || try_serve_gdn_decode(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {
             DeviceRegion r;
             r.kind = kind;

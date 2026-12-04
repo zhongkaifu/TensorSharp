@@ -1,0 +1,96 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// Licensed under the BSD-3-Clause license in the repository root.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading.Tasks;
+using TensorSharp.Runtime;
+
+namespace TensorSharp.Models;
+
+/// <summary>The PLE lookup table stays sharded and file-backed in a Hugging Face snapshot.</summary>
+internal sealed class Qwen4HuggingFacePleTable
+{
+    private readonly record struct Shard(IntPtr Data, long LastRow);
+
+    private readonly Shard[] _shards;
+    private readonly int _width;
+    private readonly GgmlTensorType _type;
+    private readonly float[] _fp8Values;
+
+    internal Qwen4HuggingFacePleTable(GgufFile file)
+    {
+        var shards = new List<Shard>();
+        long rows = 0;
+        while (file.Tensors.TryGetValue(Qwen4HuggingFaceCheckpoint.PleShardPrefix + shards.Count, out var tensor))
+        {
+            if (!file.TryGetTensorDataPointer(tensor, out var pointer))
+                throw new InvalidOperationException("Qwen4 PLE tensor could not be mapped.");
+            _width = checked((int)tensor.Shape[0]);
+            _type = tensor.Type;
+            rows = checked(rows + (long)tensor.Shape[1]);
+            shards.Add(new Shard(pointer, rows));
+        }
+        if (shards.Count == 0) throw new InvalidDataException("Qwen4 PLE table is empty.");
+        _shards = shards.ToArray();
+        if (_type == GgmlTensorType.I8)
+        {
+            float factor = file.GetFloat32(Qwen4HuggingFaceCheckpoint.PleScaleKey);
+            _fp8Values = new float[256];
+            for (int i = 0; i < _fp8Values.Length; i++)
+                _fp8Values[i] = DecodeFp8((byte)i) * factor;
+        }
+    }
+
+    internal unsafe float[] ReadRows(int[] ids)
+    {
+        var output = new float[(long)ids.Length * _width];
+        foreach (int id in ids)
+            if (id < 0 || id >= _shards[^1].LastRow)
+                throw new InvalidDataException($"Qwen4 PLE row {id} is outside the table.");
+        if (ids.Length > 1)
+            Parallel.For(0, ids.Length, i => CopyRow(ids[i], output.AsSpan(i * _width, _width)));
+        else if (ids.Length == 1)
+            CopyRow(ids[0], output);
+        return output;
+    }
+
+    private unsafe void CopyRow(int id, Span<float> destination)
+    {
+        int low = 0, high = _shards.Length - 1;
+        while (low < high)
+        {
+            int mid = (low + high) / 2;
+            if (id < _shards[mid].LastRow) high = mid;
+            else low = mid + 1;
+        }
+        long row = id - (low == 0 ? 0 : _shards[low - 1].LastRow);
+        long index = row * _width;
+        byte* data = (byte*)_shards[low].Data;
+        if (_type == GgmlTensorType.I8)
+        {
+            byte* source = data + index;
+            for (int i = 0; i < _width; i++) destination[i] = _fp8Values[source[i]];
+            return;
+        }
+        fixed (float* output = destination)
+        {
+            if (_type == GgmlTensorType.BF16)
+                SafetensorsKernels.Bf16ToF32((ushort*)data + index, output, _width);
+            else if (_type == GgmlTensorType.F16)
+                SafetensorsKernels.F16ToF32((ushort*)data + index, output, _width);
+            else
+                new ReadOnlySpan<float>((float*)data + index, _width).CopyTo(destination);
+        }
+    }
+
+    private static float DecodeFp8(byte code)
+    {
+        int significand = code & 7;
+        int exponent = (code >> 3) & 15;
+        if (exponent == 15 && significand == 7) return float.NaN;
+        float magnitude = exponent == 0 ? MathF.ScaleB(significand, -9)
+            : MathF.ScaleB(1f + significand / 8f, exponent - 7);
+        return (code & 128) == 0 ? magnitude : -magnitude;
+    }
+}

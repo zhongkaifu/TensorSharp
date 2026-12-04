@@ -2,8 +2,8 @@
 
 [← back to model index](README.md) | [中文](qwen4_zh-cn.md)
 
-TensorSharp supports the Qwen4-35B-A3B GGUF architecture through the existing
-`Qwen4ExpRuntimeModel` shared decoder runtime. The production Qwen4 model and
+TensorSharp runs Qwen4-35B-A3B through the `Qwen4ExpRuntimeModel` shared decoder
+with GGUF or a local Hugging Face safetensors snapshot. The production Qwen4 model and
 the earlier [Qwen3.8-Flash-Next preview](qwen38-flash-next.md) both use
 `general.architecture = qwen4exp`; their weights, dimensions and companion files
 are different. Current source handles Qwen4's merged projection tensors,
@@ -45,6 +45,50 @@ and its projector is `mmproj-Qwen4-35B-A3B-Q8_0.gguf`. The inspected main-model
 header contains 40 blocks without an embedded NextN block; its separately
 published MTP sidecars use a different loading path. Do not transfer the
 embedded-MTP recipe or validation between packages solely by model name.
+
+## Hugging Face safetensors
+
+For the same checkpoint used by vLLM and SGLang, download the
+[RadixArk ModelOpt NVFP4 snapshot](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4).
+TensorSharp reads the local `config.json`, the tokenizer under `tokenizer-compat/`
+or at the snapshot root, and the indexed safetensors shards. Pass the snapshot
+directory, the index, or an indexed shard to `--model`.
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/qwen4-nvfp4
+MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
+  dotnet run --project TensorSharp.Server.Host -c Release -- \
+  --model models/qwen4-nvfp4 --backend ggml_cuda
+```
+
+The first load writes roughly 21 GB of derived weights for this snapshot.
+The official BF16 snapshot needs roughly 46 GB of derived weights.
+Later loads reuse the cache. Set `TENSORSHARP_HF_CACHE` to a writable location
+with that much free space. The default is the platform's local application
+data directory under `TensorSharp/huggingface`. The loader maps the remaining
+weights from the original safetensors, including the FP8 PLE table on the host.
+
+On `ggml_cuda`, routed NVFP4 experts keep their per-expert weight scales
+when host expert execution, streaming or accelerator tiers move the weights.
+For decode tuning, `TS_Q4E_HC_Q8=1` converts the BF16 down and up matrices of
+the hyper-connections to Q8_0 once at load. This reduces their device memory
+traffic and can change generated tokens.
+
+On Blackwell with `ggml_cuda`, `TS_Q4E_CUDA_NVFP4_DECODE=1` enables W4A4 for
+single-device Hugging Face NVFP4 decode batches of 9–16 requests with one
+token per request. Default decode and recurrent verification use W4A8.
+`--nvfp4-prompt-activations q8` requests W4A8 for those batches too.
+The process-wide `GGML_CUDA_MMQ_PREC` takes precedence. With the opt-in,
+generated tokens can depend on the number of requests sharing a decode step.
+
+`TS_GGML_CUDA_GDN_PACKED_DECODE=1` fuses the causal convolution with SiLU
+and prepares Q/K norms and gates inside the batched CUDA DeltaNet scan.
+The recurrent state remains FP32.
+
+This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
+checkpoints. Image and sampled-video input use the matching external GGUF
+projector. The official FP8 checkpoint uses a different text-weight format
+and the loader reports it as unsupported.
 
 ## CLI, server and TensorAgent
 

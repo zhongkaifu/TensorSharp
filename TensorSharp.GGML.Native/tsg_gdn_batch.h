@@ -32,6 +32,8 @@ enum tsg_gdn_kind : int32_t
     // kHeads, the output scaled by 1 / sqrt(dv)) on its state [dk, dv, vHeads] (ggml's transposed columns), updated in place.
     // The states are the desc object's leaves, in sequence order.
     TSG_GDN_DECODE_SCANS = 91,
+    TSG_GDN_DECODE_ACTIVATED_CONVS = 92,
+    TSG_GDN_DECODE_PACKED_SCANS = 93,
 };
 
 // The most sequences one node takes.

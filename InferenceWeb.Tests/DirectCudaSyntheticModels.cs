@@ -152,6 +152,7 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
     /// the default IQ3_S / IQ4_XS / Q8_0 mix quantizes activations and so amplifies tiny
     /// upstream differences into ~1e-2 output differences).</summary>
     public GgmlType? UniformWeightType { get; init; }
+    public GgmlType? ExpertWeightType { get; init; }
 
     /// <summary>NVFP4-style per-expert outer scales (ModelOpt's weight_scale_2, llama.cpp's "&lt;stack&gt;.scale" vector of
     /// one F32 an expert) for the expert stack named by its suffix ("ffn_gate_exps"), or null for none. Written as
@@ -225,9 +226,9 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
                 t.Add(Q8(p + "attn_output.weight", 0.04f, NumHeads * HeadDim, Hidden));
             }
             t.Add(Gen(p + "ffn_gate_inp.weight", 0.3f, Hidden, Experts));
-            t.AddRange(ScaledStack(p, "ffn_gate_exps", Typed(p + "ffn_gate_exps.weight", GgmlType.IQ3_S, 0.06f, Hidden, ExpertFf, Experts)));
-            t.AddRange(ScaledStack(p, "ffn_up_exps", Typed(p + "ffn_up_exps.weight", GgmlType.IQ3_S, 0.06f, Hidden, ExpertFf, Experts)));
-            t.AddRange(ScaledStack(p, "ffn_down_exps", Typed(p + "ffn_down_exps.weight", GgmlType.IQ4_XS, 0.06f, ExpertFf, Hidden, Experts)));
+            t.AddRange(ScaledStack(p, "ffn_gate_exps", Expert(p + "ffn_gate_exps.weight", GgmlType.IQ3_S, Hidden, ExpertFf)));
+            t.AddRange(ScaledStack(p, "ffn_up_exps", Expert(p + "ffn_up_exps.weight", GgmlType.IQ3_S, Hidden, ExpertFf)));
+            t.AddRange(ScaledStack(p, "ffn_down_exps", Expert(p + "ffn_down_exps.weight", GgmlType.IQ4_XS, ExpertFf, Hidden)));
             t.Add(Gen(p + "ffn_gate_inp_shexp.weight", 0.3f, Hidden));
             t.Add(Q8(p + "ffn_gate_shexp.weight", 0.06f, Hidden, SharedFf));
             t.Add(Q8(p + "ffn_up_shexp.weight", 0.06f, Hidden, SharedFf));
@@ -238,6 +239,10 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
     }
 
     private Tensor Q8(string name, float scale, params int[] dims) => Q8(Gen(name, scale, dims));
+
+    private Tensor Expert(string name, GgmlType fallbackType, int input, int output)
+        => ExpertWeightType is GgmlType type ? Blocks(name, type, 0.06f, input, output, Experts)
+            : Typed(name, fallbackType, 0.06f, input, output, Experts);
 
     /// <summary>An expert stack with its <see cref="ExpertScale"/>: a sidecar vector beside it, or folded into its values
     /// (needs float values: <see cref="UniformWeightType"/>).</summary>

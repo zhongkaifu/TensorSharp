@@ -457,6 +457,14 @@ namespace TensorSharp.Graph
         /// order. Result: [dv, vHeads, n]. An executor may run every sequence's in one dispatch, updating the states in place;
         /// each sequence's values are its op's.</summary>
         DeltaNetDecodeScans = 51,
+        /// <summary>DeltaNetDecodeConvs followed by SiLU over the packed QKV rows. The inner convolution region
+        /// remains available to executors that run the activation separately.</summary>
+        DeltaNetDecodeActivatedConvs = 52,
+        /// <summary>DeltaNetDecodeScans from packed, convolved QKV rows and untransformed gates. Inputs: QKV [dk * kHeads
+        /// * 2 + dv * vHeads, n], raw alpha and beta [vHeads, n], dt bias and decay coefficient [vHeads], then each
+        /// sequence's state [dk, dv, vHeads]. Ip: dk, kHeads, dv, vHeads. Fp: Q/K normalization epsilon. The fallback
+        /// prepares the Q/K norms and gates and runs DeltaNetDecodeScans.</summary>
+        DeltaNetDecodePackedScans = 53,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

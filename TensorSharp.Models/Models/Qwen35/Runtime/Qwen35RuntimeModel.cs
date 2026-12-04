@@ -51,7 +51,11 @@ namespace TensorSharp.Models
 
         public Qwen35RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             int layerSplitDegree = 1, string draftModelPath = null)
-            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
+            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, null) { }
+
+        private protected Qwen35RuntimeModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
+            int layerSplitDegree, string draftModelPath, GgufFile mappedCheckpoint)
+            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, mappedCheckpoint)
         {
             string arch = _gguf.GetString("general.architecture") ?? "qwen35";
             Config = new ModelConfig { Architecture = arch };

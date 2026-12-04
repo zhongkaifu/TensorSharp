@@ -2,8 +2,8 @@
 
 [← 返回模型索引](README_zh-cn.md) | [English](qwen4.md)
 
-TensorSharp 通过现有共享解码运行时 `Qwen4ExpRuntimeModel` 支持 Qwen4-35B-A3B
-GGUF 架构。正式版 Qwen4 与早期的 [Qwen3.8-Flash-Next 预览版](qwen38-flash-next_zh-cn.md)
+TensorSharp 通过共享解码运行时 `Qwen4ExpRuntimeModel` 加载 Qwen4-35B-A3B 的
+GGUF 或本地 Hugging Face safetensors 快照。正式版 Qwen4 与早期的 [Qwen3.8-Flash-Next 预览版](qwen38-flash-next_zh-cn.md)
 都使用 `general.architecture = qwen4exp`，但权重、模型尺寸与伴随文件不同。
 当前源码处理 Qwen4 的合并投影张量、`qwen4` 预分词器与紧凑的思考/模板格式。
 下面的预设记录了该模型在 Metal 与 CUDA 上的验证；本次文档更新没有重跑这些测量。
@@ -38,6 +38,40 @@ revision 为 `06c1bf24df22f0045948928730f4ac8169a81f30`。其 `Q2_K`、`Q4_K`、
 `mmproj-Qwen4-35B-A3B-Q8_0.gguf`。已检查的主模型头部包含 40 个块，没有内嵌
 NextN；该仓库另发的 MTP 伴随文件走另一条加载路径。不要仅凭模型名称就把内嵌
 MTP 的命令与验证结论移到另一套包上。
+
+## Hugging Face safetensors
+
+如需与 vLLM、SGLang 使用同一份权重，可下载
+[RadixArk ModelOpt NVFP4 快照](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)。
+TensorSharp 读取本地 `config.json`、根目录或 `tokenizer-compat/` 下的分词器，
+以及 safetensors 索引和分片。`--model` 可以指向快照目录、索引或索引中的任一分片。
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/qwen4-nvfp4
+MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
+  dotnet run --project TensorSharp.Server.Host -c Release -- \
+  --model models/qwen4-nvfp4 --backend ggml_cuda
+```
+
+该快照首次加载会写入约 21 GB 的派生权重，官方 BF16 快照约需 46 GB。
+后续加载会复用缓存。可以将
+`TENSORSHARP_HF_CACHE` 指向有足够空间的可写目录，默认使用平台的本地应用数据目录下的
+`TensorSharp/huggingface`。其余权重直接从原始 safetensors 映射，FP8 PLE 表在主机端按行读取。
+
+在 `ggml_cuda` 上，路由专家在 CPU 执行、流式加载或分层驻留时仍会应用各自的 NVFP4 权重缩放系数。
+`TS_Q4E_HC_Q8=1` 会在加载时将超连接的 BF16 down/up 矩阵转换一次为 Q8_0，
+以减少解码时的显存读取量。该选项可能改变生成的 token。
+
+在 Blackwell GPU 上使用单卡 `ggml_cuda` 加载 Hugging Face NVFP4 时，
+`TS_Q4E_CUDA_NVFP4_DECODE=1` 为每请求一步一个 token 的 9 至 16 路解码启用 W4A4。
+解码默认使用 W4A8，带循环状态快照的投机验证也使用 W4A8。`--nvfp4-prompt-activations q8` 会为这些解码批次请求 W4A8，
+进程级 `GGML_CUDA_MMQ_PREC` 优先。启用 W4A4 后，同一步参与解码的请求数可能影响生成的 token。
+
+`TS_GGML_CUDA_GDN_PACKED_DECODE=1` 将因果卷积与 SiLU 融合，并在批处理 CUDA
+DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
+
+此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
+外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。
 
 ## CLI、服务端与 TensorAgent
 

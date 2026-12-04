@@ -39,18 +39,33 @@ namespace TensorSharp.Models
     {
         private const string PleTable = "per_layer_token_embd.weight";
         private const float PleScoreFloor = 1e-6f;
+        private static readonly bool UseCudaNvfp4Decode =
+            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_NVFP4_DECODE") == "1";
 
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
 
+        /// <summary>Give CUDA's fused expert reduction the allocation dependencies of its inputs.</summary>
+        protected override bool GgmlCudaBackendFusions => true;
+
+        protected override bool UseNativeFp4BatchedDecode =>
+            UseCudaNvfp4Decode && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null;
+
         private PleSpec _ple;
+        private readonly Qwen4HuggingFacePleTable _huggingFacePleTable;
         private readonly Dictionary<int, Tensor> _pleTaps = new();
         private readonly Dictionary<int, float[]> _pleTapRows = new();   // read at load, before residency (PrepareLoadedWeights)
 
         public Qwen4ExpRuntimeModel(string ggufPath, BackendType backend, string draftModelPath = null, int layerSplitDegree = 1,
             int tpDegree = 1, ITensorParallelGroup tpGroup = null)
-            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath)
+            : this(ggufPath, backend, draftModelPath, layerSplitDegree, tpDegree, tpGroup, null) { }
+
+        internal Qwen4ExpRuntimeModel(string modelPath, BackendType backend, string draftModelPath, int layerSplitDegree,
+            int tpDegree, ITensorParallelGroup tpGroup, GgufFile mappedCheckpoint)
+            : base(modelPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, mappedCheckpoint)
         {
+            if (_gguf.Metadata.ContainsKey(Qwen4HuggingFaceCheckpoint.PleScaleKey))
+                _huggingFacePleTable = new Qwen4HuggingFacePleTable(_gguf);
             PleSpec ple = Ple;
             if (ple.Hc < 2)
             {
@@ -68,7 +83,7 @@ namespace TensorSharp.Models
                     Dispose();
                     throw new NotSupportedException($"{Config.Architecture}: PLE on attention layer {l} (the runtime keeps PLE state with a recurrent layer's).");
                 }
-            if (ple.Layers > 0 && !_quantWeights.ContainsKey(PleTable) && !_weights.ContainsKey(PleTable))
+            if (ple.Layers > 0 && _huggingFacePleTable == null && !_quantWeights.ContainsKey(PleTable) && !_weights.ContainsKey(PleTable))
             {
                 Dispose();
                 throw new NotSupportedException($"{Config.Architecture}: PLE layers without {PleTable}.");
@@ -328,6 +343,9 @@ namespace TensorSharp.Models
 
         /// <summary>The PLE table's rows are gathered on the host; the accelerator never binds it.</summary>
         protected override bool IsHostOnlyWeight(string name) => name == PleTable;
+
+        protected override bool ShouldLoadWeight(GgufTensorInfo info)
+            => !info.Name.StartsWith(Qwen4HuggingFaceCheckpoint.PleShardPrefix, StringComparison.Ordinal) && base.ShouldLoadWeight(info);
 
         /// <summary>DFlash2's encoder was trained on each tapped residual averaged over the hc streams
         /// (Qwen4ExpModel.DFlash.cs).</summary>
@@ -659,7 +677,8 @@ namespace TensorSharp.Models
         /// chunk's 65K table rows took 0.26 s of an M5 Pro's prompt step, beside 3.9 s of compute).</summary>
         public override void PrepareNextPrefillChunk(int[] tokens, int startPos)
         {
-            if (PlePrefetchDisabled || tokens == null || tokens.Length < 2 || !_quantWeights.ContainsKey(PleTable)) return;
+            if (PlePrefetchDisabled || tokens == null || tokens.Length < 2
+                || (_huggingFacePleTable == null && !_quantWeights.ContainsKey(PleTable))) return;
             _pleHint = ((int[])tokens.Clone(), startPos);
         }
 
@@ -730,6 +749,7 @@ namespace TensorSharp.Models
         /// <summary>The table rows of <paramref name="ids"/>, dequantized, [ids, head dim].</summary>
         private unsafe float[] ReadPleRows(int[] ids, ref byte[] packedBuffer)
         {
+            if (_huggingFacePleTable != null) return _huggingFacePleTable.ReadRows(ids);
             PleSpec p = Ple;
             var embedded = new float[(long)ids.Length * p.HeadDim];
             if (_quantWeights.TryGetValue(PleTable, out QuantizedWeight table))

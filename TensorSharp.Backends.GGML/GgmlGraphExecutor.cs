@@ -127,10 +127,14 @@ namespace TensorSharp.GGML
         public GgmlBackendType Backend { get; }
 
         private long _deltaNetDecodeRegionsServed;
+        private long _packedDeltaNetDecodeRegionsServed;
 
         /// <summary>The batched delta-net decode regions (<see cref="GraphFusion.DeltaNetDecodeConvs"/>,
         /// <see cref="GraphFusion.DeltaNetDecodeScans"/>) the plans compiled so far run as kernels instead of their ops.</summary>
         public long DeltaNetDecodeRegionsServed => Interlocked.Read(ref _deltaNetDecodeRegionsServed);
+
+        /// <summary>Decode regions that fuse SiLU or prepare Q/K and gates inside their kernels.</summary>
+        public long PackedDeltaNetDecodeRegionsServed => Interlocked.Read(ref _packedDeltaNetDecodeRegionsServed);
 
         public GraphCapabilities Capabilities { get; }
 
@@ -187,8 +191,11 @@ namespace TensorSharp.GGML
                             if (g.FusedBegin(n.Node, n.Srcs, n.Ip, n.Fp, out bool low))
                             {
                                 served++;
-                                if (n.Node is (int)GraphFusion.DeltaNetDecodeConvs or (int)GraphFusion.DeltaNetDecodeScans)
+                                if (n.Node is (int)GraphFusion.DeltaNetDecodeConvs or (int)GraphFusion.DeltaNetDecodeScans
+                                    or (int)GraphFusion.DeltaNetDecodeActivatedConvs or (int)GraphFusion.DeltaNetDecodePackedScans)
                                     Interlocked.Increment(ref _deltaNetDecodeRegionsServed);
+                                if (n.Node is (int)GraphFusion.DeltaNetDecodeActivatedConvs or (int)GraphFusion.DeltaNetDecodePackedScans)
+                                    Interlocked.Increment(ref _packedDeltaNetDecodeRegionsServed);
                             }
                             if (low) lowered++;
                             break;

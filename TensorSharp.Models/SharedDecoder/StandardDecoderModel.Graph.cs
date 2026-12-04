@@ -2741,6 +2741,9 @@ namespace TensorSharp.Models
         /// carry wide sums in BF16). Default: decode and verify steps only.</summary>
         protected virtual bool ExactTensorParallelSums => false;
 
+        /// <summary>Allow block-scaled FP4 activation kernels in wide single-token decode batches.</summary>
+        protected virtual bool UseNativeFp4BatchedDecode => false;
+
         /// <summary>Compiled per-rank plans by the ranks' combined signature (decode kinds replay), most recent first.</summary>
         private readonly Dictionary<(ulong, ulong), CachedGraph[]> _rankGraphCache = new();
         private readonly LinkedList<(ulong, ulong)> _rankGraphLru = new();
@@ -4045,7 +4048,7 @@ namespace TensorSharp.Models
             int output;
             if (IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts)
             {
-                if (scaled) throw new NotSupportedException(HostServedExpertScalesRefusal(layer));
+                if (scaled && !IsGgmlBackend) throw new NotSupportedException(HostServedExpertScalesRefusal(layer));
                 // The experts stay in host memory: the program pauses for them (and a registered accelerator tier
                 // runs the routes it holds).
                 int gateStack = step.Experts(p + "ffn_gate_exps.weight"), upStack = step.Experts(p + "ffn_up_exps.weight"),
@@ -4053,14 +4056,27 @@ namespace TensorSharp.Models
                 // The next offloaded layer's router and gate stack: the seam may read that layer's predicted misses
                 // into its tier while the accelerator works (Strata's read-ahead; the GGML plugin decides).
                 int next = layer + 1;
-                output = next < Config.NumLayers && _moeLayer[next] && IsExpertLayerOffloaded(next) && OwnsLayer(next)
-                         && StageOfLayer(next) == StageOfLayer(layer)
-                    ? step.Op(GraphOp.MoeHostExperts, stackalloc[]
+                Span<int> operands = stackalloc[] { x, selected, weights, gateStack, upStack, downStack, 0, 0, 0, 0, 0 };
+                int count = 6, scaleMask = 0;
+                if (scaled)
+                {
+                    string[] scaleNames = { p + "ffn_gate_exps.scale", p + "ffn_up_exps.scale", p + "ffn_down_exps.scale" };
+                    for (int projection = 0; projection < scaleNames.Length; projection++)
                     {
-                        x, selected, weights, gateStack, upStack, downStack,
-                        step.Weight(LayerName(next, "ffn_gate_inp.weight")), step.Experts(LayerName(next, "ffn_gate_exps.weight")),
-                    }, stackalloc long[] { layer })
-                    : step.Op(GraphOp.MoeHostExperts, stackalloc[] { x, selected, weights, gateStack, upStack, downStack }, stackalloc long[] { layer });
+                        string name = scaleNames[projection];
+                        bool hasScale = IsRoutedExpertScaleVector(name);
+                        operands[count++] = hasScale ? step.Weight(name) : gateStack;
+                        if (hasScale) scaleMask |= 1 << projection;
+                    }
+                }
+                if (next < Config.NumLayers && _moeLayer[next] && IsExpertLayerOffloaded(next) && OwnsLayer(next)
+                    && StageOfLayer(next) == StageOfLayer(layer))
+                {
+                    operands[count++] = step.Weight(LayerName(next, "ffn_gate_inp.weight"));
+                    operands[count++] = step.Experts(LayerName(next, "ffn_gate_exps.weight"));
+                }
+                output = step.Op(GraphOp.MoeHostExperts, operands[..count], scaleMask == 0
+                    ? stackalloc long[] { layer } : stackalloc long[] { layer, 0, 0, 0, 0, scaleMask });
             }
             else
             {
@@ -4078,12 +4094,19 @@ namespace TensorSharp.Models
                 if (scaled) down = ScaleRoutedExperts(step, down, p + "ffn_down_exps.scale", selected, k, rows, logits);
                 down = step.Op(GraphOp.Mul, down, weights);
                 long rowBytes = hidden * 4L;
-                output = -1;
+                // Expand the views before the adds so ggml can fuse the weighted expert sum.
+                // CUDA can also fuse the add chain when the weighted reduction doesn't match.
+                bool orderReduction = (_backend is BackendType.GgmlCuda or BackendType.GgmlMetal) && k is >= 2 and <= 8;
+                Span<int> slices = k <= 8 ? stackalloc int[k] : new int[k];
                 for (int j = 0; j < k; j++)
                 {
-                    int slice = step.View2(down, hidden, rows, rowBytes * k, j * rowBytes);
-                    output = output < 0 ? slice : step.Op(GraphOp.Add, output, slice);
+                    slices[j] = step.View2(down, hidden, rows, rowBytes * k, j * rowBytes);
+                    if (orderReduction) step.Effect(slices[j]);
                 }
+                output = slices[0];
+                for (int j = 1; j < k; j++)
+                    output = step.Op(GraphOp.Add, output, slices[j]);
+                if (orderReduction) step.Effect(output);
                 output = step.Cont(output);
                 if (region) step.EndFused(stackalloc[] { output });
             }
@@ -4147,9 +4170,8 @@ namespace TensorSharp.Models
 
         /// <summary>Why a layer whose experts carry outer scales cannot run at a host seam (<see cref="RefuseHostServedExpertScales"/>).</summary>
         private string HostServedExpertScalesRefusal(int layer)
-            => $"{Config.Architecture}: layer {layer}'s routed experts carry per-expert NVFP4 scales, which the host-expert seam " +
-               "(--n-cpu-moe, --cpu-moe, or an expert plan or tier for a model larger than the device) does not apply yet. " +
-               "Keep every expert on the accelerator: no --n-cpu-moe / --cpu-moe, on a device that holds them.";
+            => $"{Config.Architecture}: layer {layer} uses per-expert NVFP4 scales. " +
+               "Use a GGML backend for host-served layers with these scales (--n-cpu-moe, --cpu-moe, or expert tiering).";
 
         /// <summary>Whether this family's MoE layers are the shared emission's (<see cref="EmitMoe"/>), whose per-expert
         /// <c>.scale</c> vectors are NVFP4 outer scales. A family with its own expert recipe (<see cref="EmitFeedForward(GraphStep, int, int)"/>
@@ -4160,7 +4182,7 @@ namespace TensorSharp.Models
         /// <summary>A load whose plan puts an NVFP4-scaled expert layer on the host is refused before its first step, not at it.</summary>
         private protected void RefuseHostServedExpertScales()
         {
-            if (!SharedMoeEmission || !_anyMoe || GraphExecutor?.Capabilities.HostExperts != true) return;
+            if (IsGgmlBackend || !SharedMoeEmission || !_anyMoe || GraphExecutor?.Capabilities.HostExperts != true) return;
             for (int l = 0; l < Config.NumLayers; l++)
                 if (_moeLayer[l] && OwnsLayer(l) && IsExpertLayerOffloaded(l) && HasRoutedExpertScales(l))
                     throw new NotSupportedException(HostServedExpertScalesRefusal(l));
@@ -4270,11 +4292,12 @@ namespace TensorSharp.Models
                 bool decode, bool snapshots, bool record)
                 : base(record, model.FloatProductsForTests)
             {
-                // The model's --nvfp4-prompt-activations q8: every product of this step's NVFP4 weights quantizes its rows to
-                // 8 bits (the GGML executor asks ggml for it per product). A step of decode rows and verify windows does on
-                // ggml_cuda whatever the option (DecodeRowsTakeQ8Nvfp4Activations).
+                // An explicit precision choice applies to every step. The batched FP4 route needs one token per lane
+                // and no verification states. ggml chooses W4A4 where the device supports it.
+                bool nativeFp4Batch = model.UseNativeFp4BatchedDecode && !model._rankGraphs && model._mesh.Stages == 1 &&
+                    decode && !snapshots && rows == counts.Length && rows is >= 9 and <= 16;
                 if (model.Q8Nvfp4ActivationsOnGgml
-                    || (model.AppliesNvfp4PromptActivationsOnGgml && DecodeRowsTakeQ8Nvfp4Activations(model._backend, counts)))
+                    || (!nativeFp4Batch && model.AppliesNvfp4PromptActivationsOnGgml && DecodeRowsTakeQ8Nvfp4Activations(model._backend, counts)))
                     MarkQ8Nvfp4Activations();
                 // A family's opt-in to ggml-cuda's fusions' allocation dependencies (GgmlCudaBackendFusions).
                 if (model._backend == BackendType.GgmlCuda && model.GgmlCudaBackendFusions) MarkBackendFusions();

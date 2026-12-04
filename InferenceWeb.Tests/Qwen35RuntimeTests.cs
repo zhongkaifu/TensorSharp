@@ -2985,6 +2985,52 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [InlineData(BackendType.GgmlCuda)]
     public void RoutedExpertScaleSidecarsApplyOnCuda(BackendType backend) => AssertRoutedExpertScaleSidecarsApply(backend);
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void HostExpertScaleSidecarsApplyToPrefillAndDecode(bool tiered, bool nvfp4)
+    {
+        BackendType backend = TestGates.PinnedGgmlBackend;
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using var q8Prompt = Nvfp4PromptActivationsConfig.ForCurrentFlowInTests(Nvfp4PromptActivations.Q8);
+        static float Scale(string stack, int e) => stack switch
+        {
+            "ffn_gate_exps" => e % 2 == 0 ? 0.125f : 2f,
+            "ffn_up_exps" => e % 2 == 0 ? 0.5f : 2f,
+            _ => e % 3 == 0 ? 0.25f : 2f,
+        };
+        string path = new Qwen35MoeSyntheticModelBuilder
+        {
+            Layers = 4, UniformWeightType = SyntheticGguf.GgmlType.BF16, ExpertScale = Scale,
+            ExpertWeightType = nvfp4 ? SyntheticGguf.GgmlType.NVFP4 : null,
+        }.Write(Path.Combine(_dir, "offload-nvfp4-sidecars.gguf"));
+        int[] prompt = Enumerable.Range(0, 160).Select(i => 3 + (i * 11) % 200).ToArray();
+        List<float[]> Run(Qwen35RuntimeModel model) => new()
+        {
+            (float[])model.ForwardRefill(prompt).Clone(),
+            (float[])model.Forward(new[] { 7 }).Clone(),
+            (float[])model.Forward(new[] { 19 }).Clone(),
+        };
+        List<float[]> resident;
+        using (var model = Create(path, backend: backend)) resident = Run(model);
+
+        MoeCpuOffloadConfig.SetAllLayers();
+        using var offloaded = Create(path, backend: backend);
+        if (tiered)
+            Assert.True(offloaded.RegisterExpertTiersForTests(8, 0) > 0);
+        long hotBefore = TensorSharp.GGML.GgmlBasicOps.MoeOffloadCounters()[0];
+        List<float[]> actual = Run(offloaded);
+        if (tiered)
+            Assert.True(TensorSharp.GGML.GgmlBasicOps.MoeOffloadCounters()[0] > hotBefore);
+        for (int i = 0; i < actual.Count; i++)
+        {
+            double error = RelL2(actual[i], resident[i]);
+            Assert.True(error < 2e-2, $"{backend}, tiered={tiered}, NVFP4={nvfp4}, row {i}: relL2 {error:E2}");
+        }
+    }
+
     private void AssertRoutedExpertScaleSidecarsApply(BackendType backend)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
@@ -3040,23 +3086,42 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [InlineData(BackendType.GgmlCpu, false)]
     public void BatchedDecodeRegionOpsMatchPerSequenceOnGgmlCpu(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
 
-    private void AssertBatchedDecodeRegions(BackendType backend, bool packed)
+    /// <summary>Hold the batch width and projections fixed while comparing the packed and ordinary batched CUDA
+    /// convolution and recurrence. Run with TS_GGML_CUDA_GDN_PACKED_DECODE=1 to exercise the packed kernels.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PackedDecodeRegionsMatchOrdinaryBatchedCuda(bool packed)
+        => AssertBatchedDecodeRegions(BackendType.GgmlCuda, packed, comparePackedKernels: true);
+
+    private void AssertBatchedDecodeRegions(BackendType backend, bool packed, bool comparePackedKernels = false)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         // Four value heads on two key heads (value head h reads key head h mod 2), as the 35B-A3B's 32 on 16.
         string path = new Qwen35DenseSyntheticModelBuilder
         {
             Layers = 4, SsmVHeads = 4, UntiedOutput = true, GateProjectionType = packed ? null : SyntheticGguf.GgmlType.F32,
+            Transform = comparePackedKernels ? static (name, values) =>
+            {
+                if (!name.EndsWith(".ssm_conv1d.weight", StringComparison.Ordinal)) return null;
+                // Keep the projection types while making Q/K small enough for the L2 epsilon to affect the result.
+                const int qkTaps = 2 * Qwen35DenseSyntheticModelBuilder.SsmKHeads * Qwen35DenseSyntheticModelBuilder.SsmHeadDim
+                    * Qwen35DenseSyntheticModelBuilder.SsmConv;
+                for (int i = 0; i < qkTaps; i++) values[i] *= 0.001f;
+                return values;
+            } : null,
         }.Write(Path.Combine(_dir, packed ? "q35-batched-decode.gguf" : "q35-batched-decode-mixed.gguf"));
         const int sequences = 5, steps = 4;
-        List<float[]> Run(bool batched, out long served)
+        List<float[]> Run(bool batched, bool packDecode, out long served, out long packedServed)
         {
             using var model = Create(path, backend: backend);
             // The GGML executor is the backend's, shared by every model: the run's own count is the difference.
-            long ServedSoFar() => model.GraphExecutorForTests is TensorSharp.GGML.GgmlGraphExecutor ggml ? ggml.DeltaNetDecodeRegionsServed : 0;
-            long before = ServedSoFar();
+            var ggml = model.GraphExecutorForTests as TensorSharp.GGML.GgmlGraphExecutor;
+            long before = ggml?.DeltaNetDecodeRegionsServed ?? 0;
+            long packedBefore = ggml?.PackedDeltaNetDecodeRegionsServed ?? 0;
             model.BatchedDecodeRegionsDisabledForTests = !batched;
             model.BatchedDecodeRegionsForcedForTests = batched && backend != BackendType.GgmlCuda;
+            model.PackedDecodeRegionsDisabledForTests = !packDecode;
             var unified = (IUnifiedBatchModel)model;
             var ids = Enumerable.Range(0, sequences).Select(i => $"s{i}").ToArray();
             var length = new int[sequences];
@@ -3081,18 +3146,26 @@ public sealed class Qwen35RuntimeTests : IDisposable
                     length[i]++;
                 }
             }
-            served = ServedSoFar() - before;
+            served = (ggml?.DeltaNetDecodeRegionsServed ?? 0) - before;
+            packedServed = (ggml?.PackedDeltaNetDecodeRegionsServed ?? 0) - packedBefore;
             Assert.Equal(batched, model.BatchedDecodeLayersForTests > 0);   // the batched form was emitted (or not), every backend
             foreach (string id in ids) model.OnSequenceReleased(id);
             return rows;
         }
-        List<float[]> together = Run(true, out long served), apart = Run(false, out long servedApart);
-        Assert.Equal(apart.Count, together.Count);
+        List<float[]> together = Run(true, true, out long served, out long packedServed);
+        List<float[]> control = Run(comparePackedKernels, false, out long servedControl, out long packedControl);
+        Assert.Equal(control.Count, together.Count);
         double worst = 0;
-        for (int r = 0; r < apart.Count; r++) worst = Math.Max(worst, RelL2(together[r], apart[r]));
-        _output.WriteLine($"{backend}: {together.Count} rows, worst relL2 {worst:E2}, served {served}");
-        Assert.True(worst <= 1e-5, $"{backend}: batched decode against each sequence's own: relL2 {worst:E2}");
-        Assert.Equal(0, servedApart);
+        for (int r = 0; r < control.Count; r++) worst = Math.Max(worst, RelL2(together[r], control[r]));
+        _output.WriteLine($"{backend}: {together.Count} rows, worst relL2 {worst:E2}, served {served} ({packedServed} packed), control {servedControl}");
+        Assert.True(worst <= 1e-5, $"{backend}: batched decode against {(comparePackedKernels ? "ordinary batched decode" : "each sequence's own")}: relL2 {worst:E2}");
+        Assert.Equal(0, packedControl);
+        if (comparePackedKernels)
+        {
+            Assert.Equal(served, servedControl);
+            Assert.Equal(Environment.GetEnvironmentVariable("TS_GGML_CUDA_GDN_PACKED_DECODE") == "1" ? served : 0, packedServed);
+        }
+        else Assert.Equal(0, servedControl);
         // Each delta-net layer's convolutions and scans (three of the four layers), in every plan compiled.
         if (backend == BackendType.GgmlCuda) Assert.True(served >= 2 * 3 && served % 2 == 0, $"batched delta-net regions served: {served}");
         else Assert.Equal(0, served);

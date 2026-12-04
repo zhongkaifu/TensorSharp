@@ -348,6 +348,9 @@ namespace TensorSharp.Models
         /// <summary>Tests: the batched regions take their ops even where the executor serves them (their fallback).</summary>
         internal bool BatchedDecodeRegionsForcedForTests { get; set; }
 
+        /// <summary>Tests: keep the ordinary batched convolution and scan when comparing the packed decode kernels.</summary>
+        internal bool PackedDecodeRegionsDisabledForTests { get; set; }
+
         /// <summary>Tests: the layers emitted in the batched decode form.</summary>
         internal int BatchedDecodeLayersForTests { get; private set; }
 
@@ -707,8 +710,6 @@ namespace TensorSharp.Models
                 int z = packedRows ? step.Cont(step.View2(proj, v, n, nb1, channels * f)) : zAll;                // [v, n]
                 int betaRaw = packedRows ? step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v) * f)) : betaAll;
                 int alphaRaw = packedRows ? step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v + vHeads) * f)) : alphaAll;
-                int beta = step.Reshape(step.Op(GraphOp.Sigmoid, betaRaw), 1, vHeads, 1, n);
-                int g = step.Reshape(step.Op(GraphOp.Mul, step.Op(GraphOp.Softplus, step.Op(GraphOp.Add, alphaRaw, dt)), a), 1, vHeads, 1, n);
 
                 // The convolutions: each sequence's [window | row], its window advanced past the row.
                 var srcs = new int[2 + n];
@@ -716,6 +717,8 @@ namespace TensorSharp.Models
                 srcs[1] = convW;
                 for (int s = 0; s < n; s++)
                     srcs[2 + s] = step.State(((DeviceGdnState)step.SequenceState(s, layer)).Conv, GraphFormat.F32, convRows, channels);
+                bool packedDecode = !PackedDecodeRegionsDisabledForTests;
+                if (packedDecode) step.BeginFused(GraphFusion.DeltaNetDecodeActivatedConvs, srcs, stackalloc long[] { n });
                 step.BeginFused(GraphFusion.DeltaNetDecodeConvs, srcs, stackalloc long[] { n });
                 int convs = -1;
                 for (int s = 0; s < n; s++)
@@ -729,6 +732,17 @@ namespace TensorSharp.Models
                 step.EndFused(stackalloc[] { convs });
 
                 int conv = step.Op(GraphOp.Silu, convs);                                                         // [channels, n]
+                if (packedDecode) step.EndFused(stackalloc[] { conv });
+                srcs = new int[5 + n];
+                srcs[0] = conv; srcs[1] = alphaRaw; srcs[2] = betaRaw; srcs[3] = dt; srcs[4] = a;
+                for (int s = 0; s < n; s++)
+                    srcs[5 + s] = step.State(((DeviceGdnState)step.SequenceState(s, layer)).Ssm, GraphFormat.F32, dk, dv, vHeads);
+                if (packedDecode)
+                    step.BeginFused(GraphFusion.DeltaNetDecodePackedScans, srcs, stackalloc long[] { dk, kHeads, dv, vHeads },
+                        stackalloc[] { eps });
+
+                int beta = step.Reshape(step.Op(GraphOp.Sigmoid, betaRaw), 1, vHeads, 1, n);
+                int g = step.Reshape(step.Op(GraphOp.Mul, step.Op(GraphOp.Softplus, step.Op(GraphOp.Add, alphaRaw, dt)), a), 1, vHeads, 1, n);
                 int q4 = step.View4(conv, dk, kHeads, 1, n, dk * f, token, token, 0);
                 int k4 = step.View4(conv, dk, kHeads, 1, n, dk * f, token, token, qk * f);
                 int v4 = step.View4(conv, dv, vHeads, 1, n, dv * f, token, token, 2 * qk * f);
@@ -744,10 +758,7 @@ namespace TensorSharp.Models
                 k4 = step.L2Norm(k4, dk, eps);
 
                 // The scans: each sequence's delta-rule step on its own state.
-                srcs = new int[5 + n];
                 srcs[0] = q4; srcs[1] = k4; srcs[2] = v4; srcs[3] = g; srcs[4] = beta;
-                for (int s = 0; s < n; s++)
-                    srcs[5 + s] = step.State(((DeviceGdnState)step.SequenceState(s, layer)).Ssm, GraphFormat.F32, dk, dv, vHeads);
                 step.BeginFused(GraphFusion.DeltaNetDecodeScans, srcs, stackalloc long[] { n });
                 int scores = -1;
                 for (int s = 0; s < n; s++)
@@ -767,6 +778,7 @@ namespace TensorSharp.Models
                 }
                 scores = step.Reshape(scores, dv, vHeads, n);
                 step.EndFused(stackalloc[] { scores });
+                if (packedDecode) step.EndFused(stackalloc[] { scores });
 
                 int gated = GatedNorm(scores, step.Reshape(z, dv, vHeads, n));
                 return step.MatMul(LayerName(layer, "ssm_out.weight"), step.Reshape(gated, v, n));

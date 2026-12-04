@@ -93,10 +93,15 @@ namespace TensorSharp.Models
         /// <param name="layerSplitDegree">P, the number of whole-layer stages.</param>
         protected StandardDecoderModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
             int layerSplitDegree)
+            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, null) { }
+
+        private protected StandardDecoderModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
+            int layerSplitDegree, GgufFile mappedCheckpoint)
             : base(ggufPath, backend,
                 BaseTensorParallel(tpDegree, tpGroup, layerSplitDegree),
                 tpGroup,
-                tpGroup is ILayerSplitGroup ? 1 : IsHybrid(tpDegree, tpGroup, layerSplitDegree) ? 1 : layerSplitDegree)
+                tpGroup is ILayerSplitGroup ? 1 : IsHybrid(tpDegree, tpGroup, layerSplitDegree) ? 1 : layerSplitDegree,
+                openGguf: true, mappedCheckpoint: mappedCheckpoint)
         {
             _requestedStages = tpGroup is ILayerSplitGroup ? 1 : Math.Max(1, layerSplitDegree);
             _requestedTensorParallel = tpGroup is ILayerSplitGroup layers

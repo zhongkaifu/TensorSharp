@@ -189,7 +189,8 @@ namespace TensorSharp.Models.Architecture
         /// families are multimodal.
         /// </summary>
         public static string FindCompanionProjector(string architecture, string modelPath)
-            => string.IsNullOrEmpty(modelPath) ? null : FindProjectorIn(architecture, System.IO.Path.GetDirectoryName(modelPath));
+            => string.IsNullOrEmpty(modelPath) ? null : FindProjectorIn(architecture,
+                System.IO.Directory.Exists(modelPath) ? modelPath : System.IO.Path.GetDirectoryName(modelPath));
 
         /// <summary>
         /// The projector an <c>--mmproj</c> argument names. A file is used as given. A directory is
