@@ -25,6 +25,11 @@ namespace TensorSharp.Models
         private void BuildMesh(string executionIdentity)
         {
             int stages = _requestedStages, tp = _requestedTensorParallel;
+            // A node of multi-node tensor parallelism with one local rank: the per-rank graphs shard by local ranks (a mesh of one
+            // rank runs unsharded), so a family that runs only as graphs would hold every weight whole on every node.
+            if (tp == 1 && stages == 1 && LayerSplitGroup == null && _tpGroup is { NodeCount: > 1 } && RequiresGraphs)
+                throw new NotSupportedException($"{Config.Architecture}: multi-node tensor parallelism runs at least 2 ranks a node on " +
+                    "the shared runtime (this node has one). Give every node --tp 2 or more, or use a multi-node --layer-split.");
             // A distributed TP group shards by its GLOBAL degree; a stage group (local or a pipeline node's) by its own.
             bool distributedTp = tp > 1 && stages == 1 && LayerSplitGroup == null;
             int shardDegree = tp == 1 ? 1 : distributedTp ? GlobalTpDegree : tp;
@@ -70,6 +75,11 @@ namespace TensorSharp.Models
             {
                 if (_tpGroup == null || _tpGroup.Degree != tp)
                     throw new InvalidOperationException($"Tensor parallelism needs a group of {tp} devices.");
+                // The nodes of multi-node tensor parallelism agree on the model and its execution settings before any weight is
+                // loaded: a node that differs would take other steps and leave its peers in a collective.
+                if (distributedTp && _tpGroup is INestedTensorParallelGroup nested && _tpGroup.NodeCount > 1
+                    && !NodesAgree(nested, _tpGroup.NodeCount, $"{executionIdentity}|{_kvCacheDtype}|tp{tp}x{_tpGroup.NodeCount}"))
+                    throw new InvalidOperationException($"{Config.Architecture}: the tensor-parallel nodes have different model metadata or execution settings.");
                 _mesh = new DeviceMesh(1, tp, d => _tpGroup.GetAllocator(d), _tpGroup, null);
                 EnableRankGraphs(tp);
             }
@@ -88,6 +98,14 @@ namespace TensorSharp.Models
         private void EnableRankGraphs(int tp)
         {
             _rankGraphs = RankGraphsServe(tp);
+            // A family that runs only as graphs on a distributed group whose ranks this executor cannot run as per-rank graphs
+            // (the GGML executor's cross-node reduction is not connected yet): refused at load, not at its first step.
+            if (!_rankGraphs && RequiresGraphs && _tpGroup?.NodeCount > 1 && LayerSplitGroup == null)
+                throw new NotSupportedException($"{Config.Architecture}: multi-node tensor parallelism runs as per-rank graphs, which this " +
+                    "node cannot run (" + (MoeOffload.IsEnabled ? "host-offloaded experts"
+                        : ExecutorFor(_mesh.Allocator(0, 0)) is TensorSharp.Models.Graph.ManagedGraphExecutor ? "the family's ranks do not lower"
+                        : $"{ExecutorFor(_mesh.Allocator(0, 0))?.GetType().Name ?? "this backend"} reduces no ranks across nodes yet") +
+                    "). Use a multi-node --layer-split.");
             if (!_rankGraphs) return;
             IGraphExecutor lead = ExecutorFor(_mesh.Allocator(0, 0));
             _rankSumsCrossHost = lead is IRankedGraphExecutor ranked && ranked.RanksSumOnHost(tp, _mesh.Stages);
@@ -134,7 +152,7 @@ namespace TensorSharp.Models
 
         /// <summary>Whether the mesh's steps run as per-rank graphs: the family lowers a rank's shard, no layer's experts run on
         /// the host, and the executor runs ranks of <paramref name="tp"/> devices over the mesh's stages. The group is this
-        /// process's own devices: a local group, or a pipeline node's local devices (<see cref="OwnsTheMeshRanks"/>).</summary>
+        /// process's own devices, or this node's ranks of a distributed group (<see cref="DistributedRanksServe"/>).</summary>
         private bool RankGraphsServe(int tp)
             => GraphLoweringEnabled && AttentionLowers && RanksLower && !MoeOffload.IsEnabled
                && StepAdapter == null
@@ -145,13 +163,25 @@ namespace TensorSharp.Models
                        IRankedGraphExecutor ranked => ranked.RunsRanks(tp, _mesh.Stages) || LoopbackRanksServe(ranked, tp),
                        _ => false,
                    }
-                   : false);
+                   : DistributedRanksServe());
 
         /// <summary>Whether the mesh's ranks are this process's whole group: a local group's (its global degree is the mesh's,
         /// from offset 0), or a pipeline node's local devices (each stage's ranks reducing within the node).</summary>
         private bool OwnsTheMeshRanks => LayerSplitGroup != null
             ? _mesh.DeviceCount == LayerSplitGroup.Degree
             : GlobalTpDegree == _mesh.DeviceCount && TpRankOffset == 0;
+
+        /// <summary>
+        /// A distributed tensor-parallel group's ranks on this node (multi-node TP, D12): the weights shard by the group's global
+        /// degree from this node's offset (<see cref="GraphStep.ShardRank"/>), and each all-reduce sums the node's ranks and then
+        /// the nodes (<see cref="INestedTensorParallelGroup"/>: the local sum, the nodes' sums over the network in node order,
+        /// every rank given the total). On the managed executor the stage's collective is the group's own all-reduce
+        /// (<see cref="MeshCollective"/>). One stage only. (Direct CUDA's executor would take the same collective; its
+        /// distributed groups keep the per-op path until a CUDA box validates them.)
+        /// </summary>
+        private bool DistributedRanksServe()
+            => _mesh.Stages == 1 && LayerSplitGroup == null && _tpGroup is INestedTensorParallelGroup && _tpGroup.NodeCount > 1
+               && _tpGroup.Degree == _mesh.DeviceCount && ExecutorFor(_mesh.Allocator(0, 0)) is TensorSharp.Models.Graph.ManagedGraphExecutor;
 
         /// <summary>Loopback ranks (<see cref="GgmlContext.CreateLoopback"/>: ranks on ggml-cpu's or ggml-metal's one device, a
         /// group only tests and tools build): one stage's per-rank graphs as on a multi-device backend, every sum through host

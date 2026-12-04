@@ -20,9 +20,11 @@ namespace TensorSharp.Models
     public abstract partial class StandardDecoderModel : IUnifiedBatchModel, ISoloPrefillBudgetModel
     {
         /// <summary>The unified contract's own capability (D01): the load has per-request slots to batch over (a cache), and is
-        /// not a multi-node pipeline (which runs the serialized stage protocol, binding no request). The legacy
+        /// not a node of a multi-node placement: a multi-node pipeline runs the serialized stage protocol, binding no request, and
+        /// the workers of either placement mirror the driver's forwards (ModelBase), not the slot steps, which only the driver
+        /// would run (its first collective or stage hand-off would then wait on the workers for ever). The legacy
         /// <see cref="SupportsPerSequenceFusedForward"/> is derived from it, not the other way round.</summary>
-        public bool SupportsUnifiedBatching => _cacheK != null && LayerSplitGroup == null;
+        public bool SupportsUnifiedBatching => _cacheK != null && LayerSplitGroup == null && !(_tpGroup?.NodeCount > 1);
 
         /// <summary>How many released slots this model parks for reuse (TS_KV_HOLDER_POOL_MAX), taken when the model is
         /// constructed (D04: model-instance scope; TensorAgent's memory policy sets it before each load).</summary>
@@ -368,7 +370,7 @@ namespace TensorSharp.Models
         /// <summary>On executors that return greedy ids (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdOutputs"/>: the CUDA executor, GGML
         /// on discrete GPUs), a greedy step's head ends in a top-1 over each sequence's last row, read back as an id: a plain
         /// decode step had read back Qwen3.8's 248,320 logits (1 MB) and scanned them on the host.</summary>
-        public bool SupportsUnifiedGreedyIds => GraphGreedyIds && !_rankGraphs && _mesh.Stages == 1;
+        public bool SupportsUnifiedGreedyIds => GraphGreedyIds && !_rankGraphs && _mesh.Stages == 1 && !IsMultiNodePipeline;
 
         /// <summary>This model's graphs may end in greedy ids (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdOutputs"/>).</summary>
         private bool GraphGreedyIds => GraphExecutor?.Capabilities.GreedyIdOutputs == true || (GreedyIdHeadsForTests && GraphExecutor != null);
