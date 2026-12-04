@@ -127,10 +127,12 @@ try
     {
         if (parallel.IsLayerSplit)
         {
+            // As the server builds it (DistributedTensorParallel.CreateGroup): this node's --layer-split stages of --tp GPUs each,
+            // the nodes exchanging their shapes and measured capacities (the multi-node hybrid with --tp 2).
             ModelBase.ValidateDistributedLayerSplit(options["--model"], backend);
-            unownedGroup = new DistributedLayerSplitGroup(
-                ModelBase.CreateLocalLayerSplitGroup(backend, distributed.LocalDegree),
-                distributed.NodeId, distributed.PeerEndpoints);
+            ITensorParallelGroup local = ModelBase.CreateLocalStageGroup(backend, parallel.LayerSplitDegree, parallel.TpDegree);
+            unownedGroup = new DistributedLayerSplitGroup(local, distributed.NodeId, distributed.PeerEndpoints,
+                parallel.TpDegree, ModelBase.MeasureStageCapacity(local, backend, parallel.TpDegree));
         }
         else
         {

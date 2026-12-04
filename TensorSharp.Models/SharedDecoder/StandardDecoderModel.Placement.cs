@@ -338,8 +338,15 @@ namespace TensorSharp.Models
             if (info.Name == "token_embd.weight")
                 return LayerPlacement.IsFirst || (LayerPlacement.IsLast && (!_gguf.Tensors.ContainsKey("output.weight") || DrafterReadsTrunkEmbedding));
             if (info.Name.StartsWith("output", StringComparison.Ordinal)) return LayerPlacement.IsLast;
+            // A global weight only some layers read: the nodes that hold one of them load it (DeepSeek V4.1's 126 GB Engram table
+            // was copied into the memory of every node, the ones whose layers never read it too).
+            if (GlobalWeightReaders(info.Name) is { } readers) return Array.Exists(readers, l => LayerPlacement.Owns(PlacementLayer(l)));
             return true;
         }
+
+        /// <summary>The layers that read a weight outside every layer's block (<paramref name="name"/> without a layer prefix), or
+        /// null: every node of a multi-node pipeline loads it. Default: null.</summary>
+        protected virtual int[] GlobalWeightReaders(string name) => null;
 
         protected override int PreloadRankForWeight(string name)
         {

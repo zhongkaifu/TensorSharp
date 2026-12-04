@@ -90,6 +90,11 @@ namespace TensorSharp.Models
         protected override bool IsHostOnlyWeight(string name)
             => _engramOnHost && (name == Dsv41EngramData.CombinedTableName || name.EndsWith(".engram_embd.weight", StringComparison.Ordinal));
 
+        /// <summary>The combined Engram table is read by the Engram layers alone: a node of a multi-node pipeline that holds none of
+        /// them loads none of it.</summary>
+        protected override int[] GlobalWeightReaders(string name)
+            => name == Dsv41EngramData.CombinedTableName && _engram != null ? Array.ConvertAll(_engram.Layers, l => l.Id) : null;
+
         private void PrepareEngramWeights()
         {
             int n = Config.HiddenSize, hc = _hc;
