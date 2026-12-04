@@ -125,7 +125,7 @@ try
     var parallel = ModelParallelismOptions.Parse(parallelArgs);
     if (parallel.Distributed is { } distributed)
     {
-        if (parallel.IsLayerSplit)
+        if (parallel.IsDistributedPipeline)
         {
             // As the server builds it (DistributedTensorParallel.CreateGroup): this node's --layer-split stages of --tp GPUs each,
             // the nodes exchanging their shapes and measured capacities (the multi-node hybrid with --tp 2).
@@ -148,8 +148,9 @@ try
     ITensorParallelGroup? group = unownedGroup;
     unownedGroup = null; // ModelBase owns the supplied group from this point.
     report["load_seconds"] = timer.Elapsed.TotalSeconds;
-    int localDegree = parallel.IsLayerSplit ? parallel.LayerSplitDegree : parallel.TpDegree;
-    report["topology"] = new { mode = parallel.IsLayerSplit ? "layer_split" : "tensor_parallel",
+    bool wholeLayers = parallel.IsDistributedPipeline || parallel.IsLayerSplit || parallel.LayerSplitDegree > 1;
+    int localDegree = wholeLayers ? checked(parallel.LayerSplitDegree * parallel.TpDegree) : parallel.TpDegree;
+    report["topology"] = new { mode = wholeLayers ? parallel.TpDegree > 1 ? "hybrid" : "layer_split" : "tensor_parallel",
         local_degree = localDegree, global_degree = group?.GlobalDegree ?? localDegree,
         rank_offset = group?.GlobalRankOffset ?? 0, node_count = group?.NodeCount ?? 1 };
     report["vocab_size"] = model.Config.VocabSize;
