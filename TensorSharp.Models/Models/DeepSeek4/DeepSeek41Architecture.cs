@@ -40,6 +40,11 @@ namespace TensorSharp.Models
             Factory = c => DeepSeek4Architecture.CreateRuntimeModelForServing(CreateRuntimeModel, c),
             Serving = ServingContract.SharedRuntime(hasRoutedExperts: true),
             ProjectorFileHints = new[] { "deepseek41.vision.gguf" },
+            // Multi-node placements as graphs (stage S8b, D12): each node's whole-layer stages (the stage hand-off crosses the
+            // nodes), and per-rank graphs whose sums run on the node's ranks and then across the nodes (GGML's ranked run).
+            SupportsDistributedLayerSplit = true,
+            DistributedLayerSplitBackends = new[] { BackendType.GgmlCuda },
+            DistributedTensorParallelBackends = new[] { BackendType.GgmlCuda },
         };
 
         private static readonly ModelArchitectureDescriptor LegacyDescriptor = new()

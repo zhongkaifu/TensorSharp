@@ -650,6 +650,23 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         AssertBitEqual(output, $"qwen4exp qsa={qsa}: 2 nodes vs 2 local stages", local.ToList(), nodes.ToList());
     }
 
+    /// <summary>The serving seam's V4.1 descriptor (eng/validation/DeepSeekRuntimeHost) declares the multi-node placements on
+    /// ggml_cuda, the backend the relayed real-weight smoke ran (a whole-layer split and tensor parallelism over two nodes), and
+    /// no other; the legacy descriptor is unchanged.</summary>
+    [Fact]
+    public void TheRuntimeDescriptorDeclaresMultiNodeOnGgmlCuda()
+    {
+        var runtime = DeepSeek41Architecture.RuntimeDescriptorForTests;
+        runtime.Validate();
+        Assert.True(runtime.SupportsDistributedLayerSplit);
+        Assert.Equal(new[] { BackendType.GgmlCuda }, runtime.DistributedLayerSplitBackends);
+        Assert.Equal(new[] { BackendType.GgmlCuda }, runtime.DistributedTensorParallelBackends);
+        ModelBase.ValidateDistributedLayerSplit(runtime, BackendType.GgmlCuda);
+        ModelBase.ValidateDistributedTensorParallelism(runtime, BackendType.GgmlCuda);
+        Assert.Throws<NotSupportedException>(() => ModelBase.ValidateDistributedLayerSplit(runtime, BackendType.Cuda));
+        Assert.Throws<NotSupportedException>(() => ModelBase.ValidateDistributedTensorParallelism(runtime, BackendType.Cuda));
+    }
+
     private static IPEndPoint[] Endpoints(int count)
     {
         var listeners = Enumerable.Range(0, count).Select(_ => new TcpListener(IPAddress.Loopback, 0)).ToArray();
