@@ -26,6 +26,28 @@ public abstract partial class ModelBase
     /// another's state within a step keeps them together.</summary>
     protected virtual bool LayerCutAllowed(int layer) => true;
 
+    /// <summary>The weight bytes the whole-layer balance weighs: each layer's, the token embedding's (the first stage's) and the
+    /// head's (the last stage's: every other tensor, the embedding where the head is tied to it, and
+    /// <see cref="LastStageExtraBalanceBytes"/>). A tensor no device holds (<see cref="CountsInLayerBalance"/>) weighs nothing.
+    /// Every planner balances these, the hybrid's (stages of tensor-parallel ranks) as the whole-layer pipeline's.</summary>
+    protected (long[] Layers, long Embedding, long Head) WholeLayerBalance()
+    {
+        var bytes = new long[Config.NumLayers];
+        long embedding = 0, head = 0;
+        foreach (var info in _gguf.Tensors.Values)
+        {
+            if (!CountsInLayerBalance(info.Name)) continue;
+            long resident = IsQuantizedLinearWeight(info) ? _gguf.GetTensorByteCount(info) : checked(info.NumElements * 4);
+            if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
+                bytes[layer] = checked(bytes[layer] + resident);
+            else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);
+            else head = checked(head + resident);
+        }
+        if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
+        head = checked(head + LastStageExtraBalanceBytes);
+        return (bytes, embedding, head);
+    }
+
     protected void ConfigureLayerPlacement(string executionIdentity, bool balanceWeightBytes = false)
     {
         if (LayerSplitGroup == null && LayerSplitDegree <= 1) return;
@@ -35,21 +57,7 @@ public abstract partial class ModelBase
         LayerSplitTopology topology = RunsMixedNodeShapes ? LayerSplitGroup?.Topology : null;
         long[] bytes = null;
         long embedding = 0, head = 0;
-        if (balanceWeightBytes)
-        {
-            bytes = new long[Config.NumLayers];
-            foreach (var info in _gguf.Tensors.Values)
-            {
-                if (!CountsInLayerBalance(info.Name)) continue;
-                long resident = IsQuantizedLinearWeight(info) ? _gguf.GetTensorByteCount(info) : checked(info.NumElements * 4);
-                if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
-                    bytes[layer] = checked(bytes[layer] + resident);
-                else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);
-                else head = checked(head + resident);
-            }
-            if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
-            head = checked(head + LastStageExtraBalanceBytes);
-        }
+        if (balanceWeightBytes) (bytes, embedding, head) = WholeLayerBalance();
         // Every planner keeps the model's cut rule (LayerCutAllowed) on every boundary, between nodes as between a node's
         // stages: the topology planner and the even split used to drop it, so a node boundary could separate a KV-shared layer
         // from the layer whose K/V it reads.

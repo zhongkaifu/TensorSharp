@@ -96,7 +96,8 @@ namespace TensorSharp.Models
                 }
             Console.WriteLine(_mesh.Stages == 1
                 ? $"  Tensor parallelism: each of {tp} devices runs its shard of every step as a graph, in lockstep."
-                : $"  Hybrid parallelism: each of {_mesh.Stages} whole-layer stages runs its layers as per-rank graphs over its {tp} devices.");
+                : $"  Hybrid parallelism: each of {_mesh.Stages} whole-layer stages runs its layers as per-rank graphs over its {tp} devices " +
+                  $"({string.Join(", ", Enumerable.Range(0, _mesh.Stages).Select(s => $"stage {s}: {Enumerable.Range(0, Config.NumLayers).Count(l => _mesh.StageOf(l) == s)} layers"))}).");
         }
 
         /// <summary>
@@ -212,20 +213,12 @@ namespace TensorSharp.Models
                     $"must each divide by {degree}. Choose a --tp that divides them, or use --layer-split instead.");
         }
 
-        /// <summary>Whole-layer stages balanced by resident weight bytes (ModelBase's balancer).</summary>
+        /// <summary>Whole-layer stages balanced by resident weight bytes (ModelBase's balance: a host-only weight weighs nothing -
+        /// counted as the head's, the 1017's 126 GB host-gathered Engram table left the last of two stages 6.7 GB a GPU and the
+        /// first 72 GB).</summary>
         private LayerSplitPlan WeightedPlan(int stages)
         {
-            var bytes = new long[Config.NumLayers];
-            long embedding = 0, head = 0;
-            foreach (GgufTensorInfo info in _gguf.Tensors.Values)
-            {
-                long resident = IsQuantizedLinearWeight(info) ? _gguf.GetTensorByteCount(info) : checked(info.NumElements * 4);
-                if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
-                    bytes[layer] = checked(bytes[layer] + resident);
-                else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);
-                else head = checked(head + resident);
-            }
-            if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
+            (long[] bytes, long embedding, long head) = WholeLayerBalance();
             return LayerSplitPlan.CreateWeighted(bytes, stages, 0, 1, embedding, head, false, LayerCutAllowed);
         }
 
