@@ -20,6 +20,7 @@
 //   CENSUS r decode <counter>=<delta per step> ...
 //   SYNCS r prompt|decode <kind>=<count> ...   (with TS_CUDA_PROFILE=1: CudaProfileCounters' host<->device syncs)
 //   RESULT <name> <median> <min> <max>         (over the repeats)
+//   MARK <request> prompt_begin|prompt_end|decode_begin|decode_end <UTC ns>   (to cut a profiler's trace into the phases)
 // bench.sh runs it as an A/B between two trees on a quiet box; summarize.py tabulates a bench directory.
 using System.Collections;
 using System.Diagnostics;
@@ -86,15 +87,18 @@ int[] Prompt(int length, int which)
     {
         Dictionary<string, long> c0 = Census(model), s0 = Syncs();
         long a0 = GC.GetAllocatedBytesForCurrentThread();
+        Mark(id, "prompt_begin");
         long t0 = Stopwatch.GetTimestamp();
         if (!unified.TryForwardUnified(new[] { id }, new[] { prompt }, new[] { 0 }, logits))
             throw new InvalidOperationException("the prompt step declined");
         long t1 = Stopwatch.GetTimestamp();
+        Mark(id, "prompt_end");
         long a1 = GC.GetAllocatedBytesForCurrentThread();
         Dictionary<string, long> c1 = Census(model), s1 = Syncs();
         int token = ArgMax(logits[0]);
         var itl = new List<double>(steps);
         long a2 = GC.GetAllocatedBytesForCurrentThread();
+        Mark(id, "decode_begin");
         for (int i = 0; i < steps; i++)
         {
             long d0 = Stopwatch.GetTimestamp();
@@ -105,6 +109,7 @@ int[] Prompt(int length, int which)
             token = deviceIds ? next[0] : ArgMax(logits[0]);
             itl.Add((Stopwatch.GetTimestamp() - d0) * 1000.0 / Stopwatch.Frequency);
         }
+        Mark(id, "decode_end");
         long a3 = GC.GetAllocatedBytesForCurrentThread();
         Dictionary<string, long> c2 = Census(model), s2 = Syncs();
         return ((t1 - t0) * 1000.0 / Stopwatch.Frequency, itl, a1 - a0, a3 - a2, Delta(c0, c1), Delta(c1, c2), Delta(s0, s1), Delta(s1, s2));
@@ -114,6 +119,11 @@ int[] Prompt(int length, int which)
         unified.ReleaseSequenceState(id);
     }
 }
+
+// MARK lines: the request phases' wall clock (UTC ns since the epoch), so a profiler's trace (nsys's session start is UTC too)
+// can be cut into the prompt step and the decode steps.
+void Mark(string id, string phase)
+    => Console.WriteLine(string.Create(inv, $"MARK {id} {phase} {(DateTime.UtcNow - DateTime.UnixEpoch).Ticks * 100L}"));
 
 var warm = Stopwatch.StartNew();
 Request("warm", Prompt(warmPrompt, -1), 8);
