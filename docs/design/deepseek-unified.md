@@ -1,5 +1,15 @@
 # DeepSeek V4 / V4.1 on the unified runtime and tensor executors
 
+> **DeepSeek V4 was removed; this work now covers DeepSeek V4.1 only ([D16](#8-decisions), 2026-12-04).** The user ruled V4
+> (`deepseek4`, the V4-Flash-0731 checkpoints) a legacy model and asked for all of its code, options, configs and switches to
+> be deleted. Stage RV4 (`wip/dsv4-rm-v4`) removed its descriptor (a `deepseek4` GGUF is now refused at load, exit 2, naming
+> the removal and that V4.1 is supported), its chat protocol, its non-DSpark test cases, its preset, catalog entries and model
+> cards; stage S6 removes V4 DSpark (the `mtp.*` drafter, its fixture, goldens, tests and conversion), after which V4's
+> remaining synthetic fixture and frozen cases go. Only V4.1 (`deepseek41`, the 1017 included) moves onto the runtime. The
+> sections below keep the V4 design, measurements and stage history as the record; rows and gates that served V4 only are
+> marked "removed (D16)". V4 branches inside the legacy files V4.1 still runs on, inside the runtime base class
+> `DeepSeek4RuntimeModel` and in native code go with the legacy in S11.
+
 Status: design, plus stage S0's Mac part (synthetic fixtures and the legacy's outputs frozen per Mac lane,
 [§5](#5-the-legacy-baseline-stage-s0)). Written 2026-12-02 on `feature/deepseek-unified`, cut from `origin/main` b3eff80e.
 ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with `TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about
@@ -391,6 +401,9 @@ decode 34.4 at depth 2048; DSpark 55-60 tok/s at 80% acceptance; perplexity 2.48
 
 ## 6. Gates
 
+V4's lanes and gates were removed with V4 (D16); the rules below hold V4.1, and the V4 figures in them are the record the
+allowances were derived from.
+
 All logs, reports and snapshots go to the ignored `artifacts/` or `docs/validation/`; every report records ggml bb877c0c,
 the device, the driver and file sha256s; a skipped or unavailable scenario is reported as **not run**. Tests never set
 process environment variables; options vary through model seams.
@@ -517,7 +530,7 @@ lanes cpu/ggml_cpu/ggml_metal/MLX); "VM" = 4x A40 (real weights; ggml_cuda, cuda
 |---|---|---|---|---|---:|
 | **S0** Oracles | this design; synthetic fixtures + frozen goldens on the Mac lanes (done); real-weight legacy baselines + known failures (VM, running); the CUDA/Vulkan/linux-x64 synthetic lanes frozen with `freeze-deepseek-goldens.sh` | `docs/design/deepseek-unified.md`, `Dsv4SyntheticFixture.cs`, `DeepSeekGoldens.cs`, `Fixtures/DeepSeek/` | files byte-reproducible per lane (done on the Mac) | Mac + VM | 2 |
 | **S1** IR and runtime hooks | ops `HcComb/HcPre/HcPost`, `QuantRound`, `PoolMax1d`, `Argsort` kernels on tensor executors, inverse RoPE check; hooks `ValueIsKey`, `CompressedCacheRows` (+ second extra cache), `EmitRouter`, clamped SwiGLU kind, `MoeSelect` gating kinds; generalized row pruning (YOCO) | `TensorSharp.Core/Graph`, `ggml_ops_graph_builder.cpp` (+ custom quant node, Metal/Vulkan kernels), executors, `StandardDecoderModel*.cs` | op conformance per executor vs ggml CPU (bit-exact for `QuantRound`; 1e-6 for HC); every runtime family's digest unchanged (`RuntimeFamilyDigestTests`) | Mac (Vulkan kernel on VM) | 6 |
-| **S2** V4 text decoder | `DeepSeek4RuntimeModel` one device: HC, attention, CSA/HCA compressors + state rings, indexer, hash MoE, head mixer; behind a test seam (descriptor still builds legacy) | `Models/DeepSeek4/Runtime/` | §6.1 synthetic on cpu, ggml_cpu, ggml_metal, MLX (new lane); V4 real weights greedy/NLL on ggml_cuda (1 GPU + host experts if needed) | Mac + VM | 5 |
+| **S2** V4 text decoder (removed, D16: the class stays as V4.1's base until S11) | `DeepSeek4RuntimeModel` one device: HC, attention, CSA/HCA compressors + state rings, indexer, hash MoE, head mixer; behind a test seam (descriptor still builds legacy) | `Models/DeepSeek4/Runtime/` | §6.1 synthetic on cpu, ggml_cpu, ggml_metal, MLX (new lane); V4 real weights greedy/NLL on ggml_cuda (1 GPU + host experts if needed) | Mac + VM | 5 |
 | **S3** V4.1 text decoder | `DeepSeek41RuntimeModel`: delayed gates, ratio 1/2 compressors with KV/index-source sharing, candidate filter, `QuantRound` caches, Engram (host + device), YOCO | same | §6.1 synthetic incl. `@yoco`; real 1017 greedy/NLL/top-10 on ggml_cuda | Mac + VM | 6 |
 | **S4** Serving | slots, unified step, batched decode, prefix cache (`CanRewindPrimary`, lcm truncation, checkpoints, files), retention, concurrency; V4 truncation (new) | runtime + family | content independence (batched == alone), rewind == re-prefill, multi-turn thinking reuse >= legacy's per turn, c4 = sequential text | Mac + VM | 4 |
 | **S5** CUDA and performance | ggml_cuda fused regions (sparse MQA attention, compressors, HC, quant) only where faster; direct-CUDA executor kernels for every new op/fusion (from `Dsv4CudaEngine`); Vulkan (quant kernel), Metal sparse attention; graph cache by bytes | `ggml_ops_graph_builder.cpp`, `CudaGraphExecutor*.cs`, kernels (+PTX) | §6.2/6.3 on ggml_cuda, cuda, ggml_vulkan vs legacy (1 GPU + layer split 4); Metal/MLX synthetic speed recorded (no legacy Metal speed gate: D4) | VM (+ Mac) | 8 |
@@ -533,6 +546,8 @@ Total about **57 agent-days**; the VM is the bottleneck from S5 on (two 4x A40 b
 measures). Legacy stays reachable only through the oracle test seam between S10 and S11 (no user switch).
 
 ### 7.1 S1b and S2 status (Mac part)
+
+(S2's V4 family was removed with V4, D16; the S1b hooks and S2's shared mechanisms serve V4.1.)
 
 **S1b, the runtime hooks** (shared code; every existing family's program unchanged, `RuntimeFamilyDigestTests`):
 
@@ -889,7 +904,7 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | # | Decision | Recommendation (decided as recommended) |
 |---|---|---|
 | D1 | Raw ring geometry: the runtime's `128 + 512`-row rings (512-row prompt steps) or the legacy's `pad256(128 + ubatch)` with ubatch 256 (V4.1) / 1024 (V4) | **Measure in S5, choose per backend** (Glimmer D1's rule): keep the runtime's unless prefill is > 2% slower on a lane; a family hook sets the step width in a DEFAULT CHANGE commit |
-| D2 | V4 `--tp` (legacy refuses) | **Enable** through per-rank graphs (a SharedRuntime contract cannot declare less); validated in S8 on 4x A40 with the 0731 checkpoint |
+| D2 | V4 `--tp` (legacy refuses) | Removed (D16). Was: **Enable** through per-rank graphs (a SharedRuntime contract cannot declare less); validated in S8 on 4x A40 with the 0731 checkpoint |
 | D3 | V4.1 `--tp` changes from routed-experts-only TP to full per-rank TP | **Full TP**, gated against the legacy's `--tp 4` speed and its LS-vs-TP KLD; if the PCIe/SYS boxes make full TP slower than legacy's expert-only exchange, an expert-only placement is a runtime TP variant for every MoE family, not a DeepSeek switch |
 | D4 | Metal and MLX as new lanes (legacy: Metal behind a switch with arch ops on the CPU; MLX none) | **Yes, both**, with synthetic gates only: neither real checkpoint fits a 48 GB Mac (V4 0731 UD-Q2_K_XL is 97 GB). Optional real-weight proxy: the "1017-lite" layer subset (`eng/validation/dsv41-truncate-gguf.py`). Needs the Metal `QuantRound` kernel (S1) |
 | D5 | YOCO (legacy V4.1 default on, keep 140, approximate: ppl 2.4820 -> 2.4970, t = 4.85; pp8192 x1.67 with TP) | **Port it (S3) with the legacy's default and knob** (`TS_DSV41_YOCO_KEEP`, the one DeepSeek knob that survives: an algorithm parameter of this model, not a per-family copy of a generic concept); gates compare like with like. Flag the quality cost to the user as a separate default question |
@@ -897,12 +912,13 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | D7 | KV dtype | **F16 as legacy** (the V4.1 caches already hold FP8/FP4-rounded values); q8_0/q4_0 stay refused with the legacy's message; a follow-up may measure q8_0 for the raw ring |
 | D8 | Retired switches (§9) | **All DeepSeek switches retire through the removed-names registry** except `TS_DSV41_YOCO_KEEP` (D5); loader knobs shared with GLM get neutral names |
 | D9 | When legacy goes | **S11, after the S10 switch** (Glimmer D2); between them legacy is reachable only through the test seam |
-| D10 | Validation weights | V4.1-1017 UD-IQ2_XXS (+Q8_0 DSpark, mmproj BF16) and V4-0731 UD-Q2_K_XL (+DSpark) on the 4x A40 VMs (S0-VM); the Q4_K_M/Q2_K V4.1 checkpoints of 2026-09 are not on the VMs (8x A40 era) and are not re-run unless the user asks |
+| D10 | Validation weights | V4.1-1017 UD-IQ2_XXS (+Q8_0 DSpark, mmproj BF16) and V4-0731 UD-Q2_K_XL (+DSpark; removed, D16) on the 4x A40 VMs (S0-VM); the Q4_K_M/Q2_K V4.1 checkpoints of 2026-09 are not on the VMs (8x A40 era) and are not re-run unless the user asks |
 | D11 | Capabilities the legacy lacked (V4 TP and truncation/prefix rewind, `--n-cpu-moe` on `cuda`, continuous batching on `cpu`, V4.1 DSpark/YOCO on `cuda`, Metal/MLX, any batch width) | **Turn them on at S10**, each with its gate; a SharedRuntime contract cannot declare less |
 | D12 | V4.1 multi-node TP (legacy `TSGgml_Dsv4LoadModelDistributed`) | **Port onto the runtime's distributed groups if they cover graphs; otherwise declare a gap** (`MechanismSupport.None` with the reason) and ask the user: VM-to-VM TCP does not work here, so only a relayed correctness run is possible |
 | D13 | Legacy defects found in S0 (`LoadVisionEncoder` throws `ObjectDisposedException` on `cpu`/`cuda`; V4 on Metal/MLX not refused; the V4 model card claims `cuda` host experts the contract refuses) | **Do not fix the legacy** (it is the oracle and is deleted); the runtime is right by construction; record them in the doc |
 | D14 | `tensorsharp_dsv4_kernels` / `Dsv4Kernels` names after the deletion (they serve every MoE family on direct CUDA) | **Keep the module name** (a rename forces a PTX regeneration and touches 25 tests for no behaviour); rename the C# helper `Dsv4CudaEngine.Ptr` only |
 | D15 | Inkling 2's `FamilyBlockDrafter` vs the generalized shared drafter | **Leave Inkling 2 as is in this series**; move it onto the family-block backbone later if it fits (user rule: one implementation per algorithm) |
+| D16 (user, 2026-12-04) | DeepSeek V4 (`deepseek4`, the V4-Flash-0731 checkpoints) is a legacy model: "请直接删除所有关于这个模型的代码，选项，配置和开关" (delete all of its code, options, configs and switches) | **Deleted** (stage RV4). Only V4.1 (`deepseek41`, the 1017 included) migrates; V4.1's legacy goes in S11. Consequences: the `deepseek4` descriptor goes and `ModelArchitectureRegistry.RemovedArchitectures` refuses a `deepseek4` GGUF at load (exit 2, one line: V4 support removed, V4.1 supported; no fallback); V4's chat protocol and renderer (`ChatTemplate.RenderDeepSeek4`; `DeepSeek4OutputParser` keeps V4.1's DSML form only), every non-DSpark V4 test case, `config/deepseek-v4-flash-0731.json`, the TensorAgent catalog entry, the V4 rows of the regression / release catalogs, the V4 benchmark config and `docs/models/deepseek4*.md` go. V4 DSpark (the `mtp.*` drafter, `Dsv4DsparkFixture`, its goldens and tests, its conversion in `eng/dsv4-dspark-to-gguf.py`) is S6's to remove; its gates read V4's target fixture (`Dsv4SyntheticFixture`), the `v4` / `v4-f32` frozen cases and `DeepSeek4Architecture.CreateRuntimeModel`, which go with it. D2 and V4's lanes, gates and real-weight runs are void; S5, S5b, S6, S8 and S9 dropped V4. No switch retires: every `TS_DSV4_*` name is still read by V4.1's executors (§9). V4-only branches inside the legacy files V4.1 inherits, inside `DeepSeek4RuntimeModel*` (V4.1's base class) and in native code stay until S11 |
 
 **Taken in S3** (stage agent, for the coordinator's review):
 
@@ -1004,6 +1020,9 @@ Already removed and unchanged: `TS_DSV41_RETAINED_CACHE`, `TS_DSV4_BF16_MATVEC`,
 (DeepSeek section), `deepseek4*.md`, `deepseek41*.md`, `deepseek41_validation.md` (kept as a dated record),
 USAGE/FEATURES/MODEL_DOWNLOADS/PROJECT_STATUS/benchmarks/PAGED_ATTENTION/qwen38-flash-next (+ zh-cn).
 
+V4's removal (D16) retires no name: every `TS_DSV4_*` / `TS_DSV41_*` variable above is read by V4.1's executors, and no CLI
+flag was V4's own. RV4 swept the docs' V4 rows and deleted `deepseek4*.md` already.
+
 ## 10. Tests
 
 | Class(es) | Today | After |
@@ -1022,6 +1041,12 @@ USAGE/FEATURES/MODEL_DOWNLOADS/PROJECT_STATUS/benchmarks/PAGED_ATTENTION/qwen38-
 | `Dsv41SyntheticModelBuilder` | 1017-shaped in-process builder | **stay** (its `Encode` is used by Gemma 4 / MLX tests); becomes the runtime's 1017-shape fixture |
 | `ServingContractConformanceTests`, `SharedRuntimeConformanceTests`, `PrefixCacheFamilyCoverageTests`, `PrefixCacheContractConformanceTests.Models`, `KvStateFingerprintNonEmptyTests`, `TextLoraPlanTests`, `GgmlBackendPinGateTests`, `EnvVarMatrix` | lists | **edit at S10/S11** (remove from `LegacyBespokeFamilies`/`KnownGaps`, add the dedicated runtime suite) |
 | native `tests/dsv4*`, `tests/dsv41*` (22 files) | legacy native | **die** with the code; the quant vectors survive as `QuantRound` conformance |
+
+Removed with V4 (D16, stage RV4): `DeepSeek4ToolCallTests` (V4's DSML form), the `v4` / `v4-f32` rows of
+`DeepSeekRuntimeServingTests`, the V4 theories of `DeepSeek4RuntimeGoldensTests` (now a static holder of the section 6.1 gates
+the V4.1 classes and S6's DSpark gates run), the V4 legacy self-checks of `DeepSeekFrozenGoldensTests` (but V4 DSpark's), and
+the `deepseek4` rows of the conformance lists; `DeepSeek41ArchitectureTests.DeepSeekV4IsRefusedAtLoadAsRemoved` and a host
+process test hold the refusal. V4 DSpark's tests and the V4 golden data they read go with S6's removal of V4 DSpark.
 
 ## 11. Hardware, risks and open questions
 
