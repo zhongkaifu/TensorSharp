@@ -126,7 +126,8 @@ for (int pass = 1; pass <= passes; pass++)
         Console.WriteLine($"[dstf] pass {pass} {name}: {text.Length} tokens, drafted {run.Drafted} accepted {run.Accepted} " +
             $"({(run.Drafted > 0 ? (double)run.Accepted / run.Drafted : 0):F3}), verify steps {run.Steps.Count(s => s.K > 0)}, " +
             $"plain steps {run.Steps.Count(s => s.K == 0)}, target != text on {run.TargetDisagrees} rows (plain decode {run.PlainDisagrees}), graph builds " +
-            $"{run.Steps.Sum(s => Math.Max(0, s.Builds))} (cached {run.Cached})");
+            $"{run.Steps.Sum(s => Math.Max(0, s.Builds))} (cached {run.Cached}; first builds {run.Steps.Sum(s => Math.Max(0, s.Novel))}, " +
+            $"again {run.Steps.Sum(s => Math.Max(0, s.Again))}, cache clears {run.Clears} + {run.ClearsBefore} before the request)");
     }
 }
 int concurrent = int.Parse(Opt("--concurrent") ?? "1", CultureInfo.InvariantCulture);
@@ -200,6 +201,35 @@ static (int Builds, int Replays, int Cached) Graphs(ModelBase model)
     return (Prop("GraphBuilds"), Prop("GraphReplays"), cached);
 }
 
+// Which graphs came into the runtime decoder's cache since the last look: built for the first time in this process (a
+// signature never cached before) or built again (cached before, then evicted by the cache's bound or dropped by a clear of
+// the whole cache), and the clears in between (ClearGraphCache bumps _graphEpoch). Read by reflection; -1 on a legacy model.
+static (int Novel, int Again, int Clears) ObserveGraphKeys(ModelBase model)
+{
+    var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+    System.Collections.IDictionary? cache = null;
+    long epoch = -1;
+    for (Type? t = model.GetType(); t != null; t = t.BaseType)
+    {
+        cache ??= t.GetField("_graphCache", flags)?.GetValue(model) as System.Collections.IDictionary;
+        if (t.GetField("_graphEpoch", flags)?.GetValue(model) is long e) epoch = e;
+    }
+    if (cache == null) return (-1, -1, -1);
+    var now = new HashSet<(ulong, ulong)>();
+    foreach (object key in cache.Keys) now.Add(((ulong, ulong))key);
+    int novel = 0, again = 0;
+    foreach (var key in now)
+        if (!GraphKeys.Last.Contains(key))
+        {
+            if (GraphKeys.Seen.Add(key)) novel++;
+            else again++;
+        }
+    int clears = GraphKeys.Epoch < 0 || epoch < 0 ? 0 : (int)(epoch - GraphKeys.Epoch);
+    GraphKeys.Last = now;
+    GraphKeys.Epoch = epoch;
+    return (novel, again, clears);
+}
+
 static int ArgMax(float[] logits, int vocab)
 {
     int best = 0;
@@ -220,6 +250,8 @@ static CaseRun RunFused(ModelBase model, int[] prompt, int[] text, string id)
     var run = new CaseRun();
     var speculator = new BlockDraftSpeculator(spec, spec.DraftBlockSize, Gate.MaxDraft) { MinDraftProb = Gate.Value };
     using var exec = new SpeculativeExecution(spec, speculator) { AdaptiveSpeculation = false };
+    // Clears since the last request's last step (its release, the plain decode pass between): S8's per-request reset question.
+    run.ClearsBefore = Math.Max(0, ObserveGraphKeys(model).Clears);
     try
     {
         unified.EnsureSequenceSlot(id, prompt.Length + text.Length + 2 * spec.DraftBlockSize + 8);
@@ -242,6 +274,7 @@ static CaseRun RunFused(ModelBase model, int[] prompt, int[] text, string id)
             // Every row drawn is a text row: the window's last row draws text[at + k].
             int kMax = Math.Min(Gate.MaxDraft, text.Length - at - 1);
             var step = new Step { Position = position };
+            run.Clears += Math.Max(0, ObserveGraphKeys(model).Clears);
             var g0 = Graphs(model);
             using (batched.BeginBatchedSpeculation())
             {
@@ -282,6 +315,8 @@ static CaseRun RunFused(ModelBase model, int[] prompt, int[] text, string id)
             var g1 = Graphs(model);
             step.Builds = g1.Builds - g0.Builds;
             step.Replays = g1.Replays - g0.Replays;
+            (step.Novel, step.Again, step.Clears) = ObserveGraphKeys(model);
+            run.Clears += Math.Max(0, step.Clears);
             run.Cached = g1.Cached;
             run.Steps.Add(step);
         }
@@ -550,9 +585,12 @@ static object Summarize(string name, int[] prompt, int[] text, bool prefixOk, Ca
         target_disagrees = run.TargetDisagrees, plain_target_disagrees = run.PlainDisagrees, prefill_ms = run.PrefillMs,
         draft_ms = Median(steady.Select(s => s.DraftMs)), mean_draft_ms = steady.Count > 0 ? steady.Average(s => s.DraftMs) : double.NaN,
         by_window = byWindow, graph_builds = run.Steps.Sum(s => Math.Max(0, s.Builds)), graphs_cached = run.Cached,
+        graph_builds_first = run.Steps.Sum(s => Math.Max(0, s.Novel)), graph_builds_again = run.Steps.Sum(s => Math.Max(0, s.Again)),
+        graph_cache_clears = run.Clears, graph_cache_clears_before = run.ClearsBefore,
         plain_decode_ms = plainMs == null ? double.NaN : Median(plainMs.Skip(8)),
         steps = run.Steps.Select(s => new { p = s.Position, k = s.K, m = s.Accepted, d = s.Drafts, dms = Math.Round(s.DraftMs, 3),
-            fms = Math.Round(s.ForwardMs, 3), cms = Math.Round(s.CommitMs, 3), tms = Math.Round(s.TotalMs, 3), b = s.Builds, r = s.Replays }).ToArray(),
+            fms = Math.Round(s.ForwardMs, 3), cms = Math.Round(s.CommitMs, 3), tms = Math.Round(s.TotalMs, 3), b = s.Builds, r = s.Replays,
+            nb = s.Novel, ab = s.Again, cl = s.Clears }).ToArray(),
     };
 }
 
@@ -562,17 +600,24 @@ static class Gate
     public static int MaxDraft = 5;
 }
 
+static class GraphKeys
+{
+    public static readonly HashSet<(ulong, ulong)> Seen = new();
+    public static HashSet<(ulong, ulong)> Last = new();
+    public static long Epoch = -1;
+}
+
 sealed class CaseRun
 {
     public List<Step> Steps { get; } = new();
     public long Drafted, Accepted;
-    public int TargetDisagrees, Cached = -1, PlainDisagrees = -1;
+    public int TargetDisagrees, Cached = -1, PlainDisagrees = -1, Clears, ClearsBefore;
     public double PrefillMs;
 }
 
 sealed class Step
 {
-    public int Position, K, Accepted, Builds, Replays;
+    public int Position, K, Accepted, Builds, Replays, Novel = -1, Again = -1, Clears = -1;
     public int[] Drafts = Array.Empty<int>();
     public double DraftMs, ForwardMs, CommitMs, TotalMs;
 }
