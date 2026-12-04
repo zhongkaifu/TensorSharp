@@ -1680,8 +1680,10 @@ namespace
         if (kind != FUSED_SHARED_EXPERT_FORK && kind != FUSED_SHARED_EXPERT_JOIN) return false;
         if (g_backend_type != BACKEND_TYPE_CUDA || !g->replayable) return false;
         static const bool enabled = [] {
-            const char* value = std::getenv("TS_Q4E_CUDA_MOE_OVERLAP");
-            return value != nullptr && std::strcmp(value, "1") == 0;
+            const char* generic = std::getenv("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP");
+            const char* legacy = std::getenv("TS_Q4E_CUDA_MOE_OVERLAP");
+            return (generic != nullptr && std::strcmp(generic, "1") == 0)
+                || (legacy != nullptr && std::strcmp(legacy, "1") == 0);
         }();
         if (!enabled) return false;
         if (kind == FUSED_SHARED_EXPERT_JOIN)

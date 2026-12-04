@@ -189,6 +189,10 @@ namespace TensorSharp.Graph
         /// rewrites what it touches, and when the scope ends. Null where every run completes before it returns.</summary>
         IDisposable OverlapSteps() => null;
 
+        /// <summary>Whether to overlap a shared expert's unscaled BF16 SwiGLU with its routed experts during decode.
+        /// A model can qualify for the backend's legacy opt-in.</summary>
+        bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible) => false;
+
         /// <summary>Whether a model's whole-forward graphs may hold their K/V caches in <paramref name="kvFormat"/> (a
         /// <see cref="GraphFormat"/>) with <paramref name="keyDim"/>-wide keys and <paramref name="valueDim"/>-wide values: F32 and
         /// F16 always, the block-quantized Q8_0 and Q4_0 where every view and write addresses their blocks

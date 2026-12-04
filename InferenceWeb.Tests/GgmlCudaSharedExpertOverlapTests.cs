@@ -14,6 +14,21 @@ public sealed class GgmlCudaSharedExpertOverlapTests
 {
     private const int Hidden = 2048, FeedForward = 512;
 
+    private static bool GenericEnabled => Environment.GetEnvironmentVariable("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP") == "1";
+    private static bool LegacyEnabled => Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MOE_OVERLAP") == "1";
+
+    [Fact]
+    public void ExecutorAdmissionKeepsTheLegacyOptInScopedAndChecksTheShape()
+    {
+        var cuda = GgmlGraphExecutor.For(GgmlBackendType.Cuda);
+        Assert.Equal(GenericEnabled, cuda.TakesSharedExpertDecodeOverlap(16, Hidden, FeedForward, legacyEligible: false));
+        Assert.Equal(GenericEnabled || LegacyEnabled, cuda.TakesSharedExpertDecodeOverlap(16, Hidden, FeedForward, legacyEligible: true));
+        Assert.False(cuda.TakesSharedExpertDecodeOverlap(8, Hidden, FeedForward, legacyEligible: true));
+        Assert.False(cuda.TakesSharedExpertDecodeOverlap(16, Hidden * 2, FeedForward, legacyEligible: true));
+        Assert.False(cuda.TakesSharedExpertDecodeOverlap(16, Hidden, FeedForward * 2, legacyEligible: true));
+        Assert.False(GgmlGraphExecutor.For(GgmlBackendType.Cpu).TakesSharedExpertDecodeOverlap(16, Hidden, FeedForward, legacyEligible: true));
+    }
+
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData(8)]
     [InlineData(16)]
@@ -44,7 +59,7 @@ public sealed class GgmlCudaSharedExpertOverlapTests
         }
         long rowBytes = x.LongLength * sizeof(float);
         bool expectFork = backend == GgmlBackendType.Cuda && rows == 16 && CudaDevice.GetDevice(0).ComputeCapabilityMajor == 12
-            && Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MOE_OVERLAP") == "1";
+            && (GenericEnabled || LegacyEnabled);
 
         fixed (ushort* g = gate, u = up, d = down)
         fixed (float* input = x, reference = expected, output = actual)

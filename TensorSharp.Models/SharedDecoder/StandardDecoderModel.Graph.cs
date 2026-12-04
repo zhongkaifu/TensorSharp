@@ -4074,7 +4074,8 @@ namespace TensorSharp.Models
             step.RecordRouteOutputs(layer, ids, step.Output(step.Op(GraphOp.Cont, scores), (long)experts * rows));
         }
 
-        protected virtual bool UseSharedExpertDecodeOverlap => false;
+        /// <summary>Whether this model is covered by the legacy shared expert overlap switch.</summary>
+        protected virtual bool LegacySharedExpertDecodeOverlapEligible => false;
 
         private int EmitMoe(GraphStep step, int layer, int x)
         {
@@ -4088,10 +4089,13 @@ namespace TensorSharp.Models
             {
                 string gateWeight = p + "ffn_gate_shexp.weight", upWeight = p + "ffn_up_shexp.weight", downWeight = p + "ffn_down_shexp.weight";
                 bool beside = !ConcurrentRegionsDisabledForTests;
-                cudaOverlap = beside && UseSharedExpertDecodeOverlap && step.IsDecode && step.Rows == step.Sequences
-                    && step.Rows is >= 9 and <= 16 && step.Rank < 0 && LayerPlacement == null
-                    && StepAdapter == null && ProductTapPrefixesForTests == null && !AnyExpertLayerOffloaded()
-                    && IsUnscaledBf16(gateWeight) && IsUnscaledBf16(upWeight) && IsUnscaledBf16(downWeight);
+                cudaOverlap = beside && step.IsDecode && rows == step.Sequences && step.Rank < 0 && LayerPlacement == null
+                    && StepAdapter == null && ProductTapPrefixesForTests == null
+                    && IsUnscaledBf16(gateWeight, out QuantizedWeight gateMatrix) && gateMatrix.Ne0 == hidden
+                    && GraphExecutor.TakesSharedExpertDecodeOverlap(rows, hidden, gateMatrix.Ne1, LegacySharedExpertDecodeOverlapEligible)
+                    && IsUnscaledBf16(upWeight, out QuantizedWeight upMatrix) && upMatrix.Ne0 == hidden && upMatrix.Ne1 == gateMatrix.Ne1
+                    && IsUnscaledBf16(downWeight, out QuantizedWeight downMatrix) && downMatrix.Ne0 == gateMatrix.Ne1 && downMatrix.Ne1 == hidden
+                    && !AnyExpertLayerOffloaded();
                 if (cudaOverlap)
                     step.BeginFused(GraphFusion.SharedExpertFork, stackalloc[] { x, step.Weight(gateWeight), step.Weight(upWeight), step.Weight(downWeight) });
                 else if (beside)
@@ -4232,8 +4236,8 @@ namespace TensorSharp.Models
             return output;
         }
 
-        private bool IsUnscaledBf16(string name) =>
-            _quantWeights.TryGetValue(name, out QuantizedWeight weight) && weight.GgmlType == GraphFormat.BF16 && weight.Scale == 1.0f;
+        private bool IsUnscaledBf16(string name, out QuantizedWeight weight)
+            => _quantWeights.TryGetValue(name, out weight) && weight.GgmlType == GraphFormat.BF16 && weight.Scale == 1.0f;
 
         /// <summary>Whether a MoE layer's routed experts carry per-expert outer scales: NVFP4 sidecar vectors of one value an
         /// expert beside the gate, up or down stack (<see cref="ScaleRoutedExperts"/>).</summary>

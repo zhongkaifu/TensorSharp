@@ -45,8 +45,6 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_HC_READ") == "1";
         private static readonly bool UseCudaHcPipeline =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_HC_PIPELINE") == "1";
-        private static readonly bool UseCudaMoeOverlap =
-            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MOE_OVERLAP") == "1";
         private static readonly bool UseCudaBatchedPleConv =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_BATCHED_PLE_CONV") == "1";
         private static readonly bool UseCudaPleRefill =
@@ -65,8 +63,7 @@ namespace TensorSharp.Models
         protected override bool UseNativeFp4BatchedDecode =>
             UseCudaNvfp4Decode && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null;
 
-        protected override bool UseSharedExpertDecodeOverlap =>
-            UseCudaMoeOverlap && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null;
+        protected override bool LegacySharedExpertDecodeOverlapEligible => _huggingFacePleTable != null;
 
         private PleSpec _ple;
         private readonly Qwen4HuggingFacePleTable _huggingFacePleTable;

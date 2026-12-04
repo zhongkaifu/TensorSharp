@@ -208,6 +208,15 @@ namespace TensorSharp.GGML
             }
         }
 
+        private static readonly bool s_sharedExpertOverlap =
+            Environment.GetEnvironmentVariable("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP") == "1";
+        private static readonly bool s_legacySharedExpertOverlap =
+            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MOE_OVERLAP") == "1";
+
+        public bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible)
+            => Backend == GgmlBackendType.Cuda && (s_sharedExpertOverlap || (legacyEligible && s_legacySharedExpertOverlap))
+                && rows is >= 9 and <= 16 && hidden == 2048 && feedForward == 512;
+
         public IGraphPlan Compile(GraphProgram program)
         {
             ArgumentNullException.ThrowIfNull(program);
