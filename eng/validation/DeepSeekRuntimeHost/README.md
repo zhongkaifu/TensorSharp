@@ -25,6 +25,7 @@ dotnet $H --model $M --backend ggml_cuda --layer-split 4 --port 5120 --no-multi-
 dotnet $H cli --model $M --backend ggml_cuda --layer-split 4 --no-skills --multi-turn-jsonl turns.jsonl
 ```
 
-The first stderr line says which family loads. The legacy arm of an A/B is the shipped host itself
+The first stderr line says which family loads. On Linux and macOS, `kill -USR1 <pid>` prints one `[gcinfo]` line on stderr: the
+managed heap (`GC.GetGCMemoryInfo`) and the JIT's totals, for a host-memory breakdown beside `/proc/<pid>/smaps`. The legacy arm of an A/B is the shipped host itself
 (`dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll ...`), from the same build.
 `eng/validation/multiturn-reuse.py` and `parallel-multiturn-webui.py` drive either.
