@@ -72,8 +72,10 @@ namespace TensorSharp.Models
         /// too), as the legacy's buckets: the keys [raw | compressed] are then a whole number of ggml-cuda's flash-attention KV
         /// strides (its kernels for 512-wide heads take only such; the explicit F32 product it fell back to was the slow path), and
         /// a decode step's graph changes every 256 compressed rows, not every 16 (each change is a trace and a graph build).
+        /// Direct CUDA too: there each change is also a new recording of the stage's step (16-row buckets retraced and
+        /// re-recorded a V4.1 stage every 16 or 32 positions), and its sparse attention reads only the rows a mask keeps.
         /// </summary>
-        private protected int CompressedRowAlignment => _backend == BackendType.GgmlCuda ? 256 : 16;
+        private protected int CompressedRowAlignment => _backend is BackendType.GgmlCuda or BackendType.Cuda ? 256 : 16;
 
         /// <summary>The attention reads the raw cache's first cells in multiples of this many (all of a ring past its first lap):
         /// the keys a row attends then depend on its position, not on its slot's capacity (a 512-cell slot's linear cache and a
