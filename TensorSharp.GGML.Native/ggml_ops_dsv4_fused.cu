@@ -1761,6 +1761,42 @@ void tsg_cuda_fence_wait(void * fence)
     if (fence != nullptr) CUDA_CHECK(cudaEventSynchronize((cudaEvent_t) fence));
 }
 
+// One-shot graphs on a device share the backend's reused compute memory (alloc_graph_reuse_gallocr). A one-shot graph that
+// returned with its work queued (a kept-output stage), or whose kept output a hand-off copy still reads, marks its device:
+// the next one-shot graph's run there waits for that work before its inputs are uploaded into the same memory (an upload
+// goes through a stream the queued work is not ordered with).
+static std::mutex tsg_cuda_oneshot_mu;
+static cudaEvent_t tsg_cuda_oneshot_events[64] = {};
+static bool tsg_cuda_oneshot_marked[64] = {};
+
+void tsg_cuda_oneshot_mark(ggml_backend_t backend)
+{
+    int device = -1;
+    cudaStream_t stream = tsg_cuda_backend_stream(backend, &device);
+    if (device < 0 || device >= 64) return;
+    std::lock_guard<std::mutex> lk(tsg_cuda_oneshot_mu);
+    CUDA_CHECK(cudaSetDevice(device));
+    if (tsg_cuda_oneshot_events[device] == nullptr)
+        CUDA_CHECK(cudaEventCreateWithFlags(&tsg_cuda_oneshot_events[device], cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventRecord(tsg_cuda_oneshot_events[device], stream));
+    tsg_cuda_oneshot_marked[device] = true;
+}
+
+void tsg_cuda_oneshot_wait(ggml_backend_t backend)
+{
+    int device = -1;
+    tsg_cuda_backend_stream(backend, &device);
+    if (device < 0 || device >= 64) return;
+    cudaEvent_t e = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(tsg_cuda_oneshot_mu);
+        if (!tsg_cuda_oneshot_marked[device]) return;
+        e = tsg_cuda_oneshot_events[device];
+        tsg_cuda_oneshot_marked[device] = false;
+    }
+    CUDA_CHECK(cudaEventSynchronize(e));
+}
+
 void tsg_cuda_fence_free(void * fence)
 {
     if (fence != nullptr) cudaEventDestroy((cudaEvent_t) fence);
