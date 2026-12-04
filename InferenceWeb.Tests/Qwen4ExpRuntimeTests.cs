@@ -1083,6 +1083,23 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         Assert.True(group.AllReduceCount > 0, "the ranks never reduced");
     }
 
+    /// <summary>A family whose projections' inputs split on their quantization blocks over the ranks keeps the default layout:
+    /// no layer gathers, the down projections and the attention output split by their input columns, and the ranks' partial
+    /// sums answer as before (the gathered layout is taken only where an input does not split, or where a family keeps one
+    /// device's rows).</summary>
+    [Fact]
+    public void RanksWhoseInputsSplitKeepTheDefaultLayout()
+    {
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-tp-default.gguf"), indexerTopK: 64, qsa: false,
+            projectionType: SyntheticGguf.GgmlType.BF16, expertGateUpType: SyntheticGguf.GgmlType.BF16, expertDownType: SyntheticGguf.GgmlType.BF16);
+        using var model = new Qwen4ExpRuntimeModel(path, BackendType.Cpu, tpDegree: 2, tpGroup: new SimulatedDeviceGroup(2));
+        Assert.True(model.RunsRankGraphs);
+        Assert.Equal((0, 0), model.GatheredLayersForTests);
+        var downs = model.WeightShardPlan.Specs.Where(x => x.Role is WeightRole.ExpertDown or WeightRole.SharedExpertDown or WeightRole.AttentionOutput).ToArray();
+        Assert.NotEmpty(downs);
+        Assert.All(downs, x => Assert.Equal(WeightShardAxis.InputColumns, x.Axis));
+    }
+
     /// <summary>The gathered expert and attention-output layout (StandardDecoderModel.GatheredExperts.cs: the runtime takes it
     /// where a down projection's input does not split on its quantization blocks; forced here by the test seam) on another MoE
     /// family: its experts and attention output rows over gathered inputs, its recurrent mixers' outputs still summed, within

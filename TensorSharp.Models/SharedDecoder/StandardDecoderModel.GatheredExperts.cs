@@ -56,6 +56,11 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual bool TensorParallelKeepsOneDevicesRows => false;
 
+        /// <summary>Tests: the layers whose experts and whose attention output take the gathered layout.</summary>
+        internal (int Experts, int Attention) GatheredLayersForTests
+            => (_gatheredExperts == null ? 0 : Array.FindAll(_gatheredExperts, x => x).Length,
+                _gatheredAttention == null ? 0 : Array.FindAll(_gatheredAttention, x => x).Length);
+
         /// <summary>Whether <paramref name="layer"/>'s experts take the gathered layout (see the class summary).</summary>
         private protected bool GathersExperts(int layer) => _gatheredExperts != null && layer < _gatheredExperts.Length && _gatheredExperts[layer];
 
