@@ -41,10 +41,12 @@ namespace TensorSharp.Models
             Serving = ServingContract.SharedRuntime(hasRoutedExperts: true),
             ProjectorFileHints = new[] { "deepseek41.vision.gguf" },
             // Multi-node placements as graphs (stage S8b, D12): each node's whole-layer stages (the stage hand-off crosses the
-            // nodes), and per-rank graphs whose sums run on the node's ranks and then across the nodes (GGML's ranked run).
+            // nodes; with --tp, each stage a tensor-parallel group), on ggml_cuda, the backend the real-weight smoke ran. Multi-node
+            // tensor parallelism runs on the Mac's lanes (GGML's ranked run sums across the nodes) but had no real-weight run: each
+            // node holds the 1017's 126 GiB Engram table, and two nodes' copies do not fit the smoke's one VM, so it is not declared.
             SupportsDistributedLayerSplit = true,
             DistributedLayerSplitBackends = new[] { BackendType.GgmlCuda },
-            DistributedTensorParallelBackends = new[] { BackendType.GgmlCuda },
+            SupportsDistributedTensorParallel = false,
         };
 
         private static readonly ModelArchitectureDescriptor LegacyDescriptor = new()

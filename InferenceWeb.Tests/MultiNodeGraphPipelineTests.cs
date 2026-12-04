@@ -650,9 +650,9 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         AssertBitEqual(output, $"qwen4exp qsa={qsa}: 2 nodes vs 2 local stages", local.ToList(), nodes.ToList());
     }
 
-    /// <summary>The serving seam's V4.1 descriptor (eng/validation/DeepSeekRuntimeHost) declares the multi-node placements on
-    /// ggml_cuda, the backend the relayed real-weight smoke ran (a whole-layer split and tensor parallelism over two nodes), and
-    /// no other; the legacy descriptor is unchanged.</summary>
+    /// <summary>The serving seam's V4.1 descriptor (eng/validation/DeepSeekRuntimeHost) declares the multi-node layer split (and
+    /// its hybrid) on ggml_cuda, the backend the real-weight smoke ran, and no other; multi-node tensor parallelism, which had no
+    /// real-weight run, is not declared. The legacy descriptor is unchanged.</summary>
     [Fact]
     public void TheRuntimeDescriptorDeclaresMultiNodeOnGgmlCuda()
     {
@@ -660,11 +660,10 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         runtime.Validate();
         Assert.True(runtime.SupportsDistributedLayerSplit);
         Assert.Equal(new[] { BackendType.GgmlCuda }, runtime.DistributedLayerSplitBackends);
-        Assert.Equal(new[] { BackendType.GgmlCuda }, runtime.DistributedTensorParallelBackends);
+        Assert.False(runtime.SupportsDistributedTensorParallel);
         ModelBase.ValidateDistributedLayerSplit(runtime, BackendType.GgmlCuda);
-        ModelBase.ValidateDistributedTensorParallelism(runtime, BackendType.GgmlCuda);
         Assert.Throws<NotSupportedException>(() => ModelBase.ValidateDistributedLayerSplit(runtime, BackendType.Cuda));
-        Assert.Throws<NotSupportedException>(() => ModelBase.ValidateDistributedTensorParallelism(runtime, BackendType.Cuda));
+        Assert.Throws<NotSupportedException>(() => ModelBase.ValidateDistributedTensorParallelism(runtime, BackendType.GgmlCuda));
     }
 
     private static IPEndPoint[] Endpoints(int count)

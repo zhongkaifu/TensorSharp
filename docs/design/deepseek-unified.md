@@ -946,6 +946,10 @@ equal plain greedy within the lane's near-tie allowance (managed 0.1, ggml-cpu 5
 ggml-cpu processes == one device's engine token for token with the same reuse; it found a worker crash the managed lane could
 not (a slot's device copy asked the mesh for other nodes' layers, f4f43b7f). Not covered: the hybrid and vision on GGML nodes
 (ggml-cpu has one device; the vision request runs on the managed lane only), DSpark across multi-node TP (refused).
+Real-weight multi-node smoke: two processes on one 4-GPU VM over TCP loopback (node 0 on GPUs 0-1, node 1 on GPUs 2-3; a
+whole-layer split and the multi-node hybrid, each against one process on the same four GPUs); the VMs cannot reach each other,
+and the user kept that. Multi-node tensor parallelism is not in it: each node needs V4.1 1017's 126 GiB Engram table, and two
+copies do not fit one VM's 200 GB, so the serving-seam descriptor does not declare it (S8b-10).
 
 ## 8. Decisions
 
@@ -1043,7 +1047,7 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S8b-7 | DSpark across a multi-node layer split: the drafter on node 0 (the last stage); the nodes vote the drafter's targets and bytes before the layer plan; verifies and speculating prompts run as graphs on every node | the drafter's cut rule, balance bytes and YOCO rule change the plan: a node that weighed them alone split the layers otherwise |
 | S8b-8 | The server's batched verify and its commit are slot ops; a slot step's drafter-feature shape is mirrored so workers capture alike | the replay plan reads the request's captures; mirroring the shape keeps every node's rows the same without a per-step collective |
 | S8b-9 | Speculation across multi-node tensor parallelism is refused by name | the driver's drafter follows change its ranks' steps; mirroring them is not built (it hung before the refusal) |
-| S8b-10 | V4.1's serving-seam descriptor declares multi-node layer split and tensor parallelism on `ggml_cuda` only (coordinator decision 12-03) | declare only what the relayed real-weight smoke ran; S10 carries it into the switched descriptor |
+| S8b-10 | V4.1's serving-seam descriptor declares the multi-node layer split (and its hybrid) on `ggml_cuda` only; multi-node tensor parallelism is not declared (coordinator decision 12-03) | declare only what the real-weight smoke ran (two processes on one VM: two copies of the 126 GiB Engram table do not fit it for TP); S10 carries it into the switched descriptor |
 
 ## 9. Options and settings
 
