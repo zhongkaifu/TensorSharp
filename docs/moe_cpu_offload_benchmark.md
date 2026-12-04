@@ -5,6 +5,9 @@ same GGUF files, the same host, the same benchmark shape. Three mixture-of-exper
 models x five offload depths x two engines, plus a 150.7 GiB DeepSeek V4 Flash
 across two GPUs at three depths.
 
+> DeepSeek V4 support was removed from TensorSharp on 2026-12-04; its rows below
+> are kept as the dated record of this run.
+
 Prompts are **4,096 and 8,192 tokens** — the sizes a document, a code file or a
 long chat history actually arrives at. **Peak VRAM** is the per-process figure in
 MiB (lower is better); **pp4096** / **pp8192** are prefill and **tg128** decode

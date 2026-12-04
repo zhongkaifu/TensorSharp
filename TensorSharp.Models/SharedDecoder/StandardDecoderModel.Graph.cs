@@ -367,6 +367,115 @@ namespace TensorSharp.Models
 
         // Decode graphs (every sequence one row) are replayed while their trace matches.
         private const int GraphCacheEntries = 32;   // decode + verify widths x window buckets
+
+        /// <summary>
+        /// With a block drafter attached, the graphs each whole-layer stage keeps for replay (each stage's step is a graph of its
+        /// own on its own device), of which every one past <see cref="MinDrafterGraphCacheEntries"/> only while its device keeps
+        /// the memory budget's headroom free (<see cref="TrimGraphCache"/>): a speculating request cycles through a verify window
+        /// of every width beside the one-row step, and the drafter's programs. One budget of <see cref="GraphCacheEntries"/> for
+        /// every stage had held fewer graphs than a DSpark request steps through on a four-stage split, so the least used ones -
+        /// the one-row step a drafter that proposes nothing takes, the short verify windows - were evicted between uses and
+        /// traced and compiled again on each device: a step that built its graph cost 30-50 ms more than one that replayed it
+        /// (DeepSeek V4.1 1017 on 4 A40s, whose one-row DSpark step replayed costs what its plain decode step does).
+        /// </summary>
+        private const int DrafterGraphCacheEntries = 64;
+
+        /// <summary>The graphs a stage keeps with a block drafter however short its device is.</summary>
+        private const int MinDrafterGraphCacheEntries = 8;
+
+        /// <summary>Tests: the free and total bytes the graph cache's bound reads (<see cref="GraphCacheSpareBytes"/>) in place of
+        /// the stage's device's.</summary>
+        internal Func<(long Free, long Total)> GraphCacheDeviceMemoryForTests { get; set; }
+
+        /// <summary>Tests: the graphs stage <paramref name="stage"/> keeps for replay.</summary>
+        internal int CachedGraphsForTests(int stage)
+        {
+            int count = 0;
+            foreach (CachedGraph entry in _graphCache.Values)
+                if (entry.Stage == stage) count++;
+            return count;
+        }
+
+        /// <summary>
+        /// Bound the cached graphs once one was added on <paramref name="stage"/>, the least recently run going first. Without a
+        /// block drafter: <see cref="GraphCacheEntries"/> in all, as ever. With one: <see cref="DrafterGraphCacheEntries"/> of the
+        /// stage's own, and past <see cref="MinDrafterGraphCacheEntries"/> only while its device has spare bytes beside the memory
+        /// budget's headroom (<see cref="GpuMemoryBudget"/>): a replayable graph keeps its own compute memory on the device
+        /// (<see cref="GraphPlanCensus.ComputeBytes"/>), and a device without room for a step's allocation drops every cached
+        /// graph (<see cref="FreeGraphMemory"/>), so the graphs a stage keeps go first.
+        /// </summary>
+        private void TrimGraphCache(int stage)
+        {
+            if (!HasDFlash)
+            {
+                while (_graphLru.Count > GraphCacheEntries) EvictGraph(_graphLru.Last);
+                return;
+            }
+            int count = CachedGraphsForTests(stage);
+            long spare = count > MinDrafterGraphCacheEntries ? GraphCacheSpareBytes() : long.MaxValue;
+            for (LinkedListNode<(ulong, ulong)> node = _graphLru.Last;
+                 node != null && (count > DrafterGraphCacheEntries || (spare < 0 && count > MinDrafterGraphCacheEntries));)
+            {
+                LinkedListNode<(ulong, ulong)> newer = node.Previous;
+                CachedGraph entry = _graphCache[node.Value];
+                if (entry.Stage == stage)
+                {
+                    spare += entry.ComputeBytes;
+                    EvictGraph(node);
+                    count--;
+                }
+                node = newer;
+            }
+        }
+
+        /// <summary>
+        /// A request's slot finds no room: the graphs a block drafter's cache keeps past <see cref="MinDrafterGraphCacheEntries"/> a
+        /// stage go (the least recently run first), their compute memory with them - the cache grows into a device's spare room,
+        /// and a slot outranks the replays it buys (a second DSpark request at once on V4.1's 4 A40s had found its stage 880 MB
+        /// short). Returns the graphs dropped; nothing without a drafter.
+        /// </summary>
+        private int ReleaseDrafterGraphs()
+        {
+            if (!HasDFlash) return 0;
+            int dropped = 0;
+            var counts = new Dictionary<int, int>();
+            foreach (CachedGraph entry in _graphCache.Values) counts[entry.Stage] = counts.GetValueOrDefault(entry.Stage) + 1;
+            for (LinkedListNode<(ulong, ulong)> node = _graphLru.Last; node != null;)
+            {
+                LinkedListNode<(ulong, ulong)> newer = node.Previous;
+                int stage = _graphCache[node.Value].Stage;
+                if (counts[stage] > MinDrafterGraphCacheEntries)
+                {
+                    counts[stage]--;
+                    EvictGraph(node);
+                    dropped++;
+                }
+                node = newer;
+            }
+            return dropped;
+        }
+
+        /// <summary>The current stage's device's free bytes past the memory budget's headroom and reservations, below zero when the
+        /// device is already inside the headroom (<see cref="GpuMemoryBudget.SpareBytes"/> stops at zero, which the bound cannot
+        /// tell from a device with exactly no spare room); long.MaxValue where the backend keeps no device budget
+        /// (<see cref="GpuMemoryBudget.AppliesTo"/>) or the device cannot be read.</summary>
+        private long GraphCacheSpareBytes()
+        {
+            long free, total;
+            if (GraphCacheDeviceMemoryForTests is { } stand) (free, total) = stand();
+            else if (!GpuMemoryBudget.AppliesTo(_backend) || !GgmlBasicOps.TryGetDeviceMemoryInfo(out free, out total) || total <= 0)
+                return long.MaxValue;
+            long reserved = _activeStage == 0 ? GpuMemoryBudget.ReservedBytes(_backend, GpuMemoryBudget.GgmlDevice) : 0;
+            return free - GpuMemoryBudget.ResolveHeadroomBytes(total) - Math.Max(0, reserved);
+        }
+
+        private void EvictGraph(LinkedListNode<(ulong, ulong)> node)
+        {
+            _graphLru.Remove(node);
+            _graphCache.Remove(node.Value, out CachedGraph old);
+            old?.Dispose();
+        }
+
         private readonly Dictionary<(ulong, ulong), CachedGraph> _graphCache = new();
         private readonly LinkedList<(ulong, ulong)> _graphLru = new();
 
@@ -376,6 +485,16 @@ namespace TensorSharp.Models
             public required IGraphPlan Plan { get; init; }
             /// <summary>The step's results, in the order they were declared (GraphStep.Output).</summary>
             public float[][] Outputs => Plan.Outputs;
+            /// <summary>The whole-layer stage whose device the graph runs on (0 on one device).</summary>
+            public int Stage { get; set; }
+            /// <summary>The device bytes the graph keeps for its intermediates between runs (0 where its plan does not say, and
+            /// before its first run).</summary>
+            public long ComputeBytes => (Plan as IGraphPlanCensus)?.Census?.ComputeBytes ?? 0;
+
+            /// <summary>The sliding-window masks (their nodes) the built program reads; null where its step registered none. A
+            /// step that finds this graph by its signature (a hash-only trace: no program of its own, the same node numbers)
+            /// asks it which of its masks are read (<see cref="GraphStep.SlidingFloorInWindow"/>).</summary>
+            public HashSet<int> ReadNodes { get; init; }
 
             public void Dispose() => Plan.Dispose();
         }
@@ -1978,6 +2097,7 @@ namespace TensorSharp.Models
                     {
                         _graphLru.Remove(step.Signature);
                         _graphLru.AddFirst(step.Signature);
+                        step.AdoptReads(graph);
                         GraphReplays++;
                     }
                     else
@@ -1996,15 +2116,10 @@ namespace TensorSharp.Models
                     if (replayable)
                     {
                         var key = step.Signature;
+                        graph.Stage = _activeStage;
                         _graphCache[key] = graph;
                         _graphLru.AddFirst(key);
-                        while (_graphLru.Count > GraphCacheEntries)
-                        {
-                            var evict = _graphLru.Last.Value;
-                            _graphLru.RemoveLast();
-                            _graphCache.Remove(evict, out CachedGraph old);
-                            old?.Dispose();
-                        }
+                        TrimGraphCache(_activeStage);
                     }
                     else
                     {
@@ -3306,6 +3421,7 @@ namespace TensorSharp.Models
                     {
                         _rankGraphLru.Remove(key);
                         _rankGraphLru.AddFirst(key);
+                        for (int r = 0; r < ranks; r++) steps[r].AdoptReads(plans[r]);
                         GraphReplays++;
                     }
                     else
@@ -5267,16 +5383,69 @@ namespace TensorSharp.Models
             /// window's first cell, whose lower bound a recorded step would replay stale (<see cref="BandMask"/>). The floors
             /// rise by one a row, so the step's last row decides: a verify window recorded below the band whose last rows
             /// cross it would otherwise replay their floor as the first row's.</summary>
+            /// <remarks>Only a mask the built program reads counts: the runtime registers its band mask for every sliding layer
+            /// before the family's <see cref="EmitAttentionCore"/>, and a family that attends under masks of its own (DeepSeek
+            /// V4.1's, which follow the positions as refilled inputs) leaves it unread; its stale floor then reaches no kernel.
+            /// Before the program is built every mask counts.</remarks>
             internal bool SlidingFloorInWindow
             {
                 get
                 {
                     if (DeviceBandMasks) return false;   // the executor reads the bands where they are, at every run
-                    foreach (InputMeta m in _inputMeta)
-                        if (m.Kind == InputKind.DecodeMask && m.Band > 0 && m.Start + m.Count - m.Band > m.Offset) return true;
+                    for (int i = 0; i < _inputMeta.Count; i++)
+                    {
+                        InputMeta m = _inputMeta[i];
+                        if (m.Kind == InputKind.DecodeMask && m.Band > 0 && m.Start + m.Count - m.Band > m.Offset && ProgramReads(_inputs[i]))
+                            return true;
+                    }
                     return false;
                 }
             }
+
+            /// <summary>Whether the built program reads node <paramref name="node"/> (an op's or a region's operand, or what an
+            /// effect, output or alias names): this step's own program, or the program of the graph a hash-only trace found by
+            /// its signature (<see cref="AdoptReads"/>); true while neither is known.</summary>
+            private bool ProgramReads(int node) => (_adoptedReads ?? BuiltReads()) is not { } read || read.Contains(node);
+
+            /// <summary>The nodes this step's own program reads, or null before it is built.</summary>
+            private HashSet<int> BuiltReads()
+            {
+                GraphProgram program = Program;
+                if (program == null) return null;
+                if (!ReferenceEquals(_readNodesOf, program))
+                {
+                    var read = new HashSet<int>();
+                    foreach (GraphNode e in program.Entries)
+                    {
+                        if (e.Srcs != null) read.UnionWith(e.Srcs);
+                        if (e.Kind is not (GraphNodeKind.Leaf or GraphNodeKind.Op)) read.Add(e.Node);
+                    }
+                    _readNodes = read;
+                    _readNodesOf = program;
+                }
+                return _readNodes;
+            }
+
+            /// <summary>The sliding-window masks this step's program reads, which a graph built from it keeps
+            /// (<see cref="CachedGraph.ReadNodes"/>); null where the step registered none.</summary>
+            private HashSet<int> BandMaskReads()
+            {
+                HashSet<int> read = null;
+                for (int i = 0; i < _inputMeta.Count; i++)
+                    if (_inputMeta[i].Kind == InputKind.DecodeMask && _inputMeta[i].Band > 0)
+                    {
+                        read ??= new HashSet<int>();
+                        if (ProgramReads(_inputs[i])) read.Add(_inputs[i]);
+                    }
+                return read;
+            }
+
+            /// <summary>A hash-only trace that found <paramref name="graph"/> by its signature takes the masks its program read
+            /// (the same node numbers: the signature covers every node and operand).</summary>
+            internal void AdoptReads(CachedGraph graph) => _adoptedReads = graph?.ReadNodes;
+
+            private GraphProgram _readNodesOf;
+            private HashSet<int> _readNodes, _adoptedReads;
 
             /// <summary>A causal F16 mask [start + count, count] for a chunk of sequence <paramref name="sequence"/> (-1: any)
             /// continuing at <paramref name="start"/>.</summary>
@@ -5706,7 +5875,7 @@ namespace TensorSharp.Models
                 if (!_record) throw new InvalidOperationException("a hash-only trace cannot be built");
                 GraphProgram program = _b.ToProgram(replayable, reorder);
                 Program = program;
-                return new CachedGraph { Plan = _m.GraphExecutor.Compile(program) };
+                return new CachedGraph { Plan = _m.GraphExecutor.Compile(program), ReadNodes = BandMaskReads() };
             }
 
             /// <summary>Compile this rank's recorded program for rank <paramref name="rank"/> of its stage (<see cref="RankRunner"/>).</summary>
@@ -5715,7 +5884,7 @@ namespace TensorSharp.Models
                 if (!_record) throw new InvalidOperationException("a hash-only trace cannot be built");
                 GraphProgram program = _b.ToProgram(replayable, false);
                 Program = program;
-                return new CachedGraph { Plan = runner.Compile(program, rank) };
+                return new CachedGraph { Plan = runner.Compile(program, rank), ReadNodes = BandMaskReads() };
             }
 
             /// <summary>Run <paramref name="plan"/> on this step's inputs, counted in the <see cref="StepCensus"/>.</summary>

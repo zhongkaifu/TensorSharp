@@ -18,8 +18,9 @@ TensorSharp 为 V4.1 提供了**运行在 `ggml_cuda` 上的专用推理计算�
 [官方模型](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)声明的架构是
 `DeepseekV41ForCausalLM`。它的文本网络有 40 层、hidden size 5120、64 个 query head
 （每个 512 个分量）、384 个路由专家 top-6、一个共享专家，专家中间维为 2304，声明的
-上下文长度为 1,048,576 token。V4.1 与 V4 的差异会影响每一次前向，把 GGUF 的架构名
-改成 `deepseek4` 是无效的。
+上下文长度为 1,048,576 token。V4.1 与 DeepSeek V4 的差异会影响每一次前向，把 GGUF 的架构名
+改成 `deepseek4` 是无效的。TensorSharp 已于 2026-12-04 移除 DeepSeek V4（`deepseek4`）支持：
+`deepseek4` GGUF 在加载时会被拒绝，V4.1 是 TensorSharp 提供服务的 DeepSeek 家族。
 
 ## 下载修复后的 Q2_K/Q5_K 检查点
 
@@ -1149,9 +1150,8 @@ token 下每个分块耗时 35.3–35.7 / 36.9–37.2 / 38.9–39.1 ms，1024 �
 占比会继续增长：匹配前缀随对话增长，而需要重新前向的后缀始终只有一个回答那么长。两次
 回退都远超活动环（第 3 轮为 6,529 个位置），由检查点提供。
 
-回退被拒绝是正常结果而不是错误：调用方会 reset 并重新 prefill。普通 `deepseek4` 完全
-不做截断（它的压缩器块相互重叠，对齐 head 不足以保证正确），V4.1 的 direct CUDA 与纯 C#
-执行器也不做（它们没有检查点）。关闭 `--think` 时这一切都不需要：没有推理内容被丢弃，
+回退被拒绝是正常结果而不是错误：调用方会 reset 并重新 prefill。V4.1 的 direct CUDA 与纯 C#
+执行器完全不做截断（它们没有检查点）。关闭 `--think` 时这一切都不需要：没有推理内容被丢弃，
 渲染结果就是缓存的纯追加，复用无需回退。
 
 跨请求时，这种复用由 Radix 前缀缓存驱动——它是默认模式，CLI 与服务器走的都是这条路径。
@@ -1384,7 +1384,7 @@ CPU 后端与 CUDA 一样，直接读取内嵌的 Engram 元数据。下载当�
 `CUDA` 加载的——那会把一张 GPU 拉进一次明确要求纯 CPU 的运行里；现在，没有 ggml 注册
 名的后端会按名字被拒绝，而不是被硬着头皮尝试。
 
-`--backend cpu` 是纯 C# 执行器（`DeepSeek4CpuExecutor`），它如今除 V4 之外也实现了
+`--backend cpu` 是纯 C# 执行器（`DeepSeek4CpuExecutor`），它实现了
 V4.1 的计算图：比例 1 与比例 2 的压缩器、共享的压缩 cache 与索引器 cache、候选剪枝、
 Engram 表、延迟 hyper-connection 门控，以及训练好的 cache 量化。
 `InferenceWeb.Tests.Dsv41CpuExecutorTests` 以 atol=rtol=2e-5 把它对齐到
@@ -1440,7 +1440,7 @@ F16 与 F32 权重（cuBLAS 按行数选择内核）、旧的 Q4_0 到 Q5_1 类�
 
 该实现复用了原生的量化矩阵乘、`mul_mat_id`、注意力、hyper-connection 内核、
 per-sequence 槽位与计算图缓存。V4.1 的激活量化与候选过滤有专门的算子。它不调用纯 C#
-或直接 CUDA 的 V4 执行器。
+或直接 CUDA 执行器。
 
 有用的源码位置：
 
@@ -1456,8 +1456,8 @@ per-sequence 槽位与计算图缓存。V4.1 的激活量化与候选过滤有�
 ## 对话、工具与 JSON
 
 V4.1 使用显式 BOS 与 `<｜System｜>` 框架，以及带空格的 DSML 标签，例如
-`<｜DSML｜ calls>` 与 `<｜DSML｜ invoke name="tool">`。V4 不带空格的 DSML 格式与之
-不兼容。渲染器处理 system、user、developer、assistant 与 tool 历史；并行工具结果按其
+`<｜DSML｜ calls>` 与 `<｜DSML｜ invoke name="tool">`。已移除的 DeepSeek V4 不带空格的 DSML
+格式与之不兼容。渲染器处理 system、user、developer、assistant 与 tool 历史；并行工具结果按其
 来源调用 ID 重新排序。字符串型工具参数保留空白字符，未完成的 invoke 不会被派发。
 在完整的 DSML invoke 内部，解析器还接受在 Q2_K 上观察到的朴素 `<parameter name="...">`
 与 `</parameter>` 变体。无法识别或格式错误的参数标记会被拒绝，而不是被转换成空参数

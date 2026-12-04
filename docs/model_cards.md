@@ -13,7 +13,7 @@ matrix and feature comparison.
 Most cards begin with download pointers — checked Hugging Face repositories
 for most families, plus exact file sizes and SHA-256 hashes for the Bonsai2
 files — exact example filenames, and copy/paste
-`TensorSharp.Cli` and `TensorSharp.Server.Host` commands. The DeepSeek V4, GLM
+`TensorSharp.Cli` and `TensorSharp.Server.Host` commands. The GLM
 and MiniMax-H3 cards give their repositories further down, and the Muse-Glimmer
 and Hunyuan Dense cards link none; the
 [implementation matrix](models/README.md#implementation-matrix) lists
@@ -32,7 +32,6 @@ input.
 |---|---|---|---|---|
 | EmbeddingGemma 2 | `gemma-embedding2` | Bidirectional 8192-token embeddings for text/code and projector-backed images, audio and sampled video; 768/512/256/128 dimensions, six CPU/GPU execution routes with separate quality/performance scope | [Embedding guide](embeddings.md) | [嵌入指南](embeddings_zh-cn.md) |
 | BERT / XLM-R embeddings | `bert` | Snowflake Arctic Embed L v2.0 and MiniLM sentence embeddings; dedicated `--embeddings` service and OpenAI/Ollama APIs | [Embedding guide](embeddings.md) | [嵌入指南](embeddings_zh-cn.md) |
-| DeepSeek V4 Flash | `deepseek4` | Sparse-MoE text model with compressed attention; DSpark block speculative decoding via a separate `--draft-model` GGUF | [models/deepseek4.md](models/deepseek4.md) | [models/deepseek4_zh-cn.md](models/deepseek4_zh-cn.md) |
 | DeepSeek V4.1 Flash | `deepseek41` | Sparse-MoE text model on a dedicated native V4.1 graph, with Engram tables read straight from the GGUF and an optional image/video vision companion; serves on `ggml_cuda`, with `ggml_cpu` and `cpu` as correctness paths; an experimental `deepseek41-dspark` drafter loads via `--draft-model` | [models/deepseek41.md](models/deepseek41.md) | [models/deepseek41_zh-cn.md](models/deepseek41_zh-cn.md) |
 | GLM 5.x | `glm-dsa`, `glm_dsa`, `glm5next` | MoE text models with MLA and the DSA lightning indexer (GLM-5.2, GLM-5.3), with embedded NextN drafting under `--spec`; GLM-5.3-Flash (`glm5next`) is a KDA/MLA hybrid with image input | [models/glm.md](models/glm.md) | [models/glm_zh-cn.md](models/glm_zh-cn.md) |
 | Gemma 4 | `gemma4` | Dense and MoE text + image + video + audio chat, thinking, tools; MTP speculative decoding with a separate `gemma4-assistant` draft GGUF | [models/gemma4.md](models/gemma4.md) | [models/gemma4_zh-cn.md](models/gemma4_zh-cn.md) |

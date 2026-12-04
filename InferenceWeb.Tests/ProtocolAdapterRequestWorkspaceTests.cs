@@ -130,7 +130,7 @@ public sealed class ProtocolAdapterRequestWorkspaceTests : IDisposable
     [Theory]
     [InlineData("deepseek41", "json_object", 404)]
     [InlineData("deepseek41", "json_schema", 404)]
-    [InlineData("deepseek4", "json_object", 400)]
+    [InlineData("unknown-test-architecture", "json_object", 400)]
     [InlineData("qwen35", "json_schema", 404)]
     public async Task ThinkingJson_RequiresProtocolWithDelayedGrammar(string architecture, string format, int status)
     {
@@ -371,11 +371,11 @@ public sealed class ProtocolAdapterRequestWorkspaceTests : IDisposable
     [InlineData("deepseek41", "named", false, 404)]
     [InlineData("deepseek41", "none-unused-schema", false, 404)]
     // An unknown tool_choice is malformed on every family (OpenAI answers 400
-    // invalid_request_error), so V4 and V4.1 agree, streaming or not; only the
+    // invalid_request_error), so every family agrees, streaming or not; only the
     // schema grammar stays architecture-specific (qwen35 below reaches the
     // hosted-model guard). See OpenAIToolChoiceValidationTests for the rest.
-    [InlineData("deepseek4", "unknown-choice", false, 400)]
-    [InlineData("deepseek4", "unknown-choice", true, 400)]
+    [InlineData("qwen35", "unknown-choice", false, 400)]
+    [InlineData("qwen35", "unknown-choice", true, 400)]
     [InlineData("qwen35", "unsupported-schema", false, 404)]
     public async Task DeepSeek41ToolGrammar_ValidatesPoliciesBeforeStreamingOrModelGeneration(
         string architecture, string scenario, bool stream, int expectedStatus)

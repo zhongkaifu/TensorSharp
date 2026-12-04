@@ -234,12 +234,12 @@ class PlanTests(unittest.TestCase):
         # or validation evidence, and build_plan never opens the weight paths.
         cls.inventory_path = Path(__file__)
         targets = ('gemma4-e4b', 'gemma4-26b', 'gemma4-12b', 'gemma4-26b-qat',
-                   'nemotron35', 'muse-glimmer', 'qwen38-27b-nvfp4', 'deepseek4',
+                   'nemotron35', 'muse-glimmer', 'qwen38-27b-nvfp4',
                    'glm52', 'glm53', 'glm53-flash', 'qwen36-moe-mtp',
                    'hunyuan-dense', 'gptoss20b', 'qwen38')
         companions = ('gemma4-e4b-draft', 'gemma4-26b-draft', 'gemma4-12b-qat-draft',
                       'gemma4-26b-qat-draft', 'nemotron35-dspark', 'muse-dflash2',
-                      'qwen38-27b-dflash2', 'deepseek4-dspark')
+                      'qwen38-27b-dflash2')
         models = []
         for name in (*targets, *companions):
             size = (50 if name == 'qwen38' else 1) * 1024**3
@@ -268,14 +268,12 @@ class PlanTests(unittest.TestCase):
                     self.assertEqual(expected, command[command.index(flag) + 1])
                 self.assertNotIn('\\', command[1])
 
-    def test_drafter_catalog_retains_all_eight_companions_and_unavailable_flash_mtp(self):
+    def test_drafter_catalog_retains_all_seven_companions_and_unavailable_flash_mtp(self):
         rows = {row['id']: row for row in self.make()['drafters']}
-        self.assertEqual(13, len(rows))
+        self.assertEqual(12, len(rows))
         self.assertEqual(set(plans.DRAFTS), {key for key in rows if key in plans.DRAFTS})
         self.assertEqual('unavailable', rows['glm53-flash-embedded-mtp']['status'])
         self.assertNotIn('command', rows['glm53-flash-embedded-mtp'])
-        self.assertEqual('capacity-review-required', rows['deepseek4-dspark']['status'])
-        self.assertNotIn('command', rows['deepseek4-dspark'])
         for target in ('glm52', 'glm53'):
             self.assertIn('--enable-native-speculation', rows[target + '-embedded-mtp']['command_after_capacity_review'])
 

@@ -270,7 +270,7 @@ namespace TensorSharp.Models
         // ---------------------------------------------------------------- the family-block backbone
 
         /// <summary>
-        /// True for a drafter whose stages are the TARGET family's own blocks (DeepSeek V4 / V4.1 DSpark: hyper-connections, the
+        /// True for a drafter whose stages are the TARGET family's own blocks (DeepSeek V4.1 DSpark: hyper-connections, the
         /// family's attention over the drafter's ring and the block, its MoE), not the dense DFlash layer: the shared block
         /// drafter emits each stage with the family's block emission (StandardDecoderModel.FamilyBlockDraft.cs). Its context
         /// path is DFlash's (features -> <c>fc</c> = main_proj -> <c>enc.output_norm</c> = main_norm -> each stage's ring key),
@@ -279,8 +279,8 @@ namespace TensorSharp.Models
         /// </summary>
         public bool FamilyBlocks { get; private set; }
 
-        /// <summary>The family-block drafter's file layout: <c>deepseek4-dspark</c> (V4's <c>mtp.*</c> / <c>dspark.*</c>
-        /// spellings), <c>deepseek41-dspark</c>, or <c>dflash</c> (llama.cpp's export of the V4.1 1017 drafter); null otherwise.</summary>
+        /// <summary>The family-block drafter's file layout: <c>deepseek41-dspark</c> (its stages spelled <c>mtp.*</c> or
+        /// <c>dspark.*</c>) or <c>dflash</c> (llama.cpp's export of the V4.1 1017 drafter); null otherwise.</summary>
         public string FamilyLayout { get; private set; }
 
         /// <summary>A family-block drafter's routed experts per stage and the experts each row takes (its file's, else the
@@ -302,10 +302,10 @@ namespace TensorSharp.Models
         /// layouts it serves and how their target layers are named (<see cref="FromFamilyDrafter"/>).</summary>
         public sealed record FamilyShape
         {
-            /// <summary>The trunk's architecture (<c>deepseek4</c>, <c>deepseek41</c>); its <c>{arch}.dspark.*</c> keys describe a
-            /// <c>dflash</c> export's noise token and Markov rank.</summary>
+            /// <summary>The trunk's architecture (<c>deepseek41</c>); its <c>{arch}.dspark.*</c> keys describe a <c>dflash</c>
+            /// export's noise token and Markov rank.</summary>
             public required string TargetArchitecture { get; init; }
-            /// <summary>The drafter architectures the family serves ("" for a file with none).</summary>
+            /// <summary>The drafter architectures the family serves.</summary>
             public required string[] Layouts { get; init; }
             public required int HiddenSize { get; init; }
             public required int NumHeads { get; init; }
@@ -316,18 +316,12 @@ namespace TensorSharp.Models
             public required int HyperConnections { get; init; }
             public required int NumLayers { get; init; }
             public required int VocabSize { get; init; }
-            /// <summary>The trunk's experts a row takes: a drafter file that does not name its own uses it.</summary>
+            /// <summary>The trunk's experts a row takes.</summary>
             public required int ExpertsUsed { get; init; }
-            /// <summary>The drafter's target layers name layer OUTPUTS (V4: the stream entering the next layer, which the runtime
-            /// captures at id + 1); false: the stream entering the layer after its prologue (V4.1: the attention input after
-            /// Engram).</summary>
-            public required bool TargetsAreLayerOutputs { get; init; }
-            /// <summary>A drafter must record its own expert count and the experts a row takes (V4.1's); false: absent keys take
-            /// the trunk's (V4's exports).</summary>
-            public required bool DrafterRecordsExperts { get; init; }
         }
 
-        /// <summary>Whether <paramref name="draft"/> is a family-block drafter (a DeepSeek DSpark file in one of its layouts).</summary>
+        /// <summary>Whether <paramref name="draft"/> is a family-block drafter: a DeepSeek DSpark file in one of its layouts (V4's
+        /// <c>deepseek4-dspark</c> and unnamed exports among them, which a V4.1 target then refuses by name).</summary>
         public static bool IsFamilyBlockDrafter(GgufFile draft)
         {
             ArgumentNullException.ThrowIfNull(draft);
@@ -338,12 +332,13 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
-        /// A family-block drafter's configuration (DeepSeek DSpark, the legacy dsv4_scan_dspark's rules): the layout from its
-        /// architecture; block size, stage count, Markov rank, noise token, target layers and experts from its keys under any of
-        /// the published spellings (<c>dspark.*</c>, <c>deepseek4.dspark.*</c>; a <c>dflash</c> export's geometry under
-        /// <c>dflash.*</c> with its noise token and Markov rank from the target's <c>{arch}.dspark.*</c>, which must agree with
-        /// it). Refuses a layout the family does not serve, a geometry other than the trunk's and a bonus-anchor or multi-pass
-        /// export, naming why.
+        /// A family-block drafter's configuration (DeepSeek V4.1 DSpark, the legacy dsv4_scan_dspark's rules): the layout from its
+        /// architecture; block size, stage count, Markov rank, noise token, target layers and experts from its <c>dspark.*</c>
+        /// keys (a <c>dflash</c> export's geometry under <c>dflash.*</c> with its noise token and Markov rank from the target's
+        /// <c>{arch}.dspark.*</c>, which must agree with it). The target layers name the stream entering the layer after its
+        /// prologue (V4.1's attention input after Engram), which the runtime captures there. Refuses a layout the family does
+        /// not serve, a geometry other than the trunk's, a drafter that does not record its experts, and a bonus-anchor or
+        /// multi-pass export, naming why.
         /// </summary>
         public static DFlashConfig FromFamilyDrafter(GgufFile draft, GgufFile target, FamilyShape shape)
         {
@@ -353,7 +348,7 @@ namespace TensorSharp.Models
             if (Array.IndexOf(shape.Layouts, arch) < 0)
                 throw new NotSupportedException(
                     $"A '{(arch.Length == 0 ? "(no architecture)" : arch)}' drafter is not a {shape.TargetArchitecture} DSpark drafter " +
-                    $"(this target takes {string.Join(" or ", Array.ConvertAll(shape.Layouts, l => l.Length == 0 ? "an unnamed V4 export" : l))}).");
+                    $"(this target takes {string.Join(" or ", shape.Layouts)}).");
             bool dflash = arch == ArchName;
             string tp = shape.TargetArchitecture + ".dspark.";
             int U(string[] keys, int fallback)
@@ -370,7 +365,7 @@ namespace TensorSharp.Models
             }
             int TargetU(string key) => target != null && target.Metadata.ContainsKey(tp + key) ? (int)target.GetUint32(tp + key) : -1;
 
-            var cfg = new DFlashConfig { FamilyBlocks = true, FamilyLayout = arch.Length == 0 ? "deepseek4-dspark" : arch };
+            var cfg = new DFlashConfig { FamilyBlocks = true, FamilyLayout = arch };
             int[] targets;
             if (dflash)
             {
@@ -406,21 +401,16 @@ namespace TensorSharp.Models
             }
             else
             {
-                cfg.BlockSize = U(new[] { "dspark.block_size", "deepseek4.dspark.block_size" }, 0);
-                cfg.MarkovRank = U(new[] { "dspark.markov_rank", "deepseek4.dspark.markov_rank" }, 0);
-                cfg.MaskTokenId = U(new[] { "dspark.noise_token_id", "deepseek4.dspark.noise_token_id" }, -1);
-                cfg.NumLayers = U(new[] { "dspark.n_layers", "dspark.stage_count", "dspark.layer_count", "deepseek4.dspark.n_layers",
-                    "deepseek4.dspark.layer_count" }, 0);
-                targets = A("dspark.target_layer_ids", "dspark.target_layers", "deepseek4.dspark.target_layer_ids", "deepseek4.dspark.target_layers");
-                cfg.ExpertCount = U(new[] { "dspark.expert_count", "deepseek4.dspark.expert_count" }, 0);
-                cfg.ExpertsUsed = U(new[] { "dspark.expert_used_count", "deepseek4.dspark.expert_used_count" }, 0);
+                cfg.BlockSize = U(new[] { "dspark.block_size" }, 0);
+                cfg.MarkovRank = U(new[] { "dspark.markov_rank" }, 0);
+                cfg.MaskTokenId = U(new[] { "dspark.noise_token_id" }, -1);
+                cfg.NumLayers = U(new[] { "dspark.n_layers", "dspark.stage_count", "dspark.layer_count" }, 0);
+                targets = A("dspark.target_layer_ids", "dspark.target_layers");
+                cfg.ExpertCount = U(new[] { "dspark.expert_count" }, 0);
+                cfg.ExpertsUsed = U(new[] { "dspark.expert_used_count" }, 0);
             }
-            if (shape.DrafterRecordsExperts && (cfg.ExpertsUsed <= 0 || cfg.ExpertCount <= 0))
+            if (cfg.ExpertsUsed <= 0 || cfg.ExpertCount <= 0)
                 throw new NotSupportedException($"A {cfg.FamilyLayout} drafter must record its expert count and the experts a row takes.");
-            if (cfg.ExpertsUsed <= 0) cfg.ExpertsUsed = shape.ExpertsUsed;
-            if (cfg.ExpertCount <= 0 && cfg.ExpertsUsed > 0 && draft.Tensors.TryGetValue(StageTensor(draft, 0, "ffn_gate_exps.weight"), out GgufTensorInfo stack)
-                && stack.Shape.Length == 3)
-                cfg.ExpertCount = (int)stack.Shape[2];
             if (targets == null || targets.Length == 0 || cfg.BlockSize <= 0 || cfg.BlockSize > 64 || cfg.NumLayers <= 0 || cfg.NumLayers > 16
                 || cfg.MarkovRank <= 0 || cfg.MaskTokenId < 0 || cfg.MaskTokenId >= shape.VocabSize || cfg.ExpertCount <= 0
                 || cfg.ExpertsUsed > cfg.ExpertCount)
@@ -431,8 +421,7 @@ namespace TensorSharp.Models
                 if (targets[i] < 0 || targets[i] >= shape.NumLayers || (i > 0 && targets[i] <= targets[i - 1]))
                     throw new NotSupportedException($"The {cfg.FamilyLayout} drafter's target layers [{string.Join(",", targets)}] are not ascending layers of " +
                         $"the target's {shape.NumLayers}.");
-            // The runtime captures the stream entering a layer (NumLayers: leaving the stack): a layer's output is the next one's input.
-            cfg.TargetLayerIds = shape.TargetsAreLayerOutputs ? Array.ConvertAll(targets, t => t + 1) : (int[])targets.Clone();
+            cfg.TargetLayerIds = (int[])targets.Clone();
 
             cfg.HiddenSize = shape.HiddenSize;
             cfg.NumHeads = shape.NumHeads;
@@ -464,9 +453,8 @@ namespace TensorSharp.Models
         /// The name a family-block drafter's tensor takes in the model (null: not the drafter's): stage s's tensors as layer
         /// <paramref name="numLayers"/> + s of the stack (<c>blk.{NumLayers + s}.</c>, the trunk's own names, so the family's
         /// block emission reads them), the heads under <see cref="WeightPrefix"/>: <c>fc</c> (main_proj), <c>enc.output_norm</c>
-        /// (main_norm), <c>output_norm</c> (the drafter's norm), <c>markov_w1</c>/<c>markov_w2</c>, <c>conf_proj</c> and V4's
-        /// <c>hc_head_fn</c>/<c>_scale</c>/<c>_base</c>. Every published spelling maps (the ds4 builder's <c>mtp.*</c>, the
-        /// <c>dspark.*</c> exports, llama.cpp's dflash).
+        /// (main_norm), <c>output_norm</c> (the drafter's norm), <c>markov_w1</c>/<c>markov_w2</c> and <c>conf_proj</c>. Every
+        /// published spelling maps (the ds4 builder's <c>mtp.*</c>, the <c>dspark.*</c> exports, llama.cpp's dflash).
         /// </summary>
         public static string FamilyTensorName(string stored, int stages, int numLayers)
         {
@@ -487,7 +475,6 @@ namespace TensorSharp.Models
                     "markov_head.markov_w1.weight" => "markov_w1.weight",
                     "markov_head.markov_w2.weight" => "markov_w2.weight",
                     "confidence_head.proj.weight" => "conf_proj.weight",
-                    "hc_head_fn.weight" or "hc_head_scale.weight" or "hc_head_base.weight" => suffix,
                     _ => null,
                 };
                 return head != null ? WeightPrefix + head : $"blk.{numLayers + s}.{suffix}";
@@ -498,8 +485,7 @@ namespace TensorSharp.Models
                 "main_proj.weight" or "fc.weight" => WeightPrefix + "fc.weight",
                 "main_norm.weight" or "enc.output_norm.weight" => WeightPrefix + "enc.output_norm.weight",
                 "norm.weight" or "output_norm.weight" => WeightPrefix + "output_norm.weight",
-                "markov_w1.weight" or "markov_w2.weight" or "conf_proj.weight" or "hc_head_fn.weight" or "hc_head_scale.weight"
-                    or "hc_head_base.weight" => WeightPrefix + bare,
+                "markov_w1.weight" or "markov_w2.weight" or "conf_proj.weight" => WeightPrefix + bare,
                 "confidence_head.weight" => WeightPrefix + "conf_proj.weight",
                 _ => null,
             };

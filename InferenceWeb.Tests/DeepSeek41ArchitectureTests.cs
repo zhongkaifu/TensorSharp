@@ -59,15 +59,6 @@ public class DeepSeek41ArchitectureTests : IDisposable
             }
     }
 
-    /// <summary>Plain V4 keeps its defaults: 512 on the pure C# executor, 1024 elsewhere.</summary>
-    [Theory]
-    [InlineData(BackendType.Cpu, 512)]
-    [InlineData(BackendType.GgmlCuda, 1024)]
-    [InlineData(BackendType.GgmlCpu, 1024)]
-    [InlineData(BackendType.Cuda, 1024)]
-    public void V4PrefillWidthDefaultsAreUnchanged(BackendType backend, int expected)
-        => Assert.Equal(expected, DeepSeek4Model.ResolveNativeUbatch(false, backend, null, out _));
-
     /// <summary>A set value that is not a positive width is reported, not silently
     /// replaced -- and "-1" is not a way to spell the automatic choice, which is
     /// what leaving the variable unset means.</summary>
@@ -87,12 +78,43 @@ public class DeepSeek41ArchitectureTests : IDisposable
         Assert.NotNull(warning);
     }
 
+    /// <summary>
+    /// DeepSeek V4 (<c>deepseek4</c>) support was removed on 2026-12-04 (docs/design/deepseek-unified.md D16): no descriptor
+    /// claims the name, and a GGUF that declares it is refused at load with one reason that names the removal and the supported
+    /// DeepSeek V4.1, never as an unknown architecture and never by falling back to V4.1's descriptor.
+    /// </summary>
+    [Fact]
+    public void DeepSeekV4IsRefusedAtLoadAsRemoved()
+    {
+        Assert.False(ModelArchitectureRegistry.TryGet("deepseek4", out _));
+        Assert.DoesNotContain(BuiltInArchitectures.Descriptors,
+            d => d.Aliases.Contains("deepseek4", StringComparer.OrdinalIgnoreCase));
+        string dir = Path.Combine(Path.GetTempPath(), "ts-dsv4-removed-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "DeepSeek-V4-Flash-UD-Q2_K_XL-00001-of-00003.gguf");
+            SyntheticGguf.Write(path,
+                new List<SyntheticGguf.Kv> { new SyntheticGguf.Str { Key = "general.architecture", V = "deepseek4" } },
+                new List<SyntheticGguf.Tensor> { SyntheticGguf.Gen("token_embd.weight", 1f, 8, 4) });
+            var error = Assert.Throws<NotSupportedException>(() => ModelBase.Create(path, BackendType.Cpu));
+            Assert.Equal(ModelArchitectureRegistry.RemovedArchitectures["deepseek4"], error.Message);
+            Assert.StartsWith("DeepSeek V4 support was removed on 2026-12-04", error.Message);
+            Assert.Contains("DeepSeek V4.1 Flash (general.architecture 'deepseek41'", error.Message);
+            Assert.DoesNotContain("Unsupported architecture", error.Message);
+            Assert.True(ModelLoadRefusal.TryDescribe(error, out string reason), "the removal must be a load refusal (exit 2)");
+            Assert.DoesNotContain('\n', reason);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
     [Fact]
     public void DescriptorIsIndependentAndDeclaresTensorParallelismWithExplicitLayerSplit()
     {
         Assert.True(ModelArchitectureRegistry.TryGet("deepseek41", out var v41));
-        Assert.True(ModelArchitectureRegistry.TryGet("deepseek4", out var v4));
-        Assert.NotSame(v4, v41);
         Assert.True(v41.Serving.TensorParallel.IsSupportedOn(BackendType.GgmlCuda));
         Assert.True(v41.Serving.LayerSplit.IsSupportedOn(BackendType.GgmlCuda));
         Assert.Empty(v41.Serving.HybridParallel.Backends);
@@ -238,15 +260,6 @@ public class DeepSeek41ArchitectureTests : IDisposable
         finally { KvCacheDtypeConfig.RestoreForTests(restoreDtype, restoreExplicit); }
     }
 
-    /// <summary>The V4 message must not claim V4.1's trained cache quantization.</summary>
-    [Fact]
-    public void PlainV4RefusalDoesNotClaimTheV41CacheQuantization()
-    {
-        string message = DeepSeek4Architecture.BlockQuantizedKvCacheError("DeepSeek V4 (Flash)", KvCacheDtype.Q8_0, v41: false);
-        Assert.StartsWith("KV_CACHE_DTYPE=q8_0 is not supported by DeepSeek V4 (Flash)", message);
-        Assert.DoesNotContain("NVFP4", message);
-        Assert.Contains("Unset KV_CACHE_DTYPE or set it to f16", message);
-    }
 
     [Theory]
     [InlineData(KvCacheDtype.F16)]

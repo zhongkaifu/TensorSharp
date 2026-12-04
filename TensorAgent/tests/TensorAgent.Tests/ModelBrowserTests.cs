@@ -37,7 +37,6 @@ public sealed class ModelBrowserTests
     [InlineData(CatalogFamily.MuseGlimmer, "muse-glimmer", "Muse-Glimmer")]
     [InlineData(CatalogFamily.MiniMaxH3, "minimax-h3", "MiniMax H3")]
     [InlineData(CatalogFamily.Ltx25, "ltx", "LTX")]
-    [InlineData(CatalogFamily.DeepSeek4, "deepseek", "DeepSeek")]
     [InlineData(CatalogFamily.DeepSeek41, "deepseek", "DeepSeek")]
     [InlineData(CatalogFamily.Glm5, "glm", "GLM")]
     [InlineData(CatalogFamily.Nemotron, "nemotron", "Nemotron")]
@@ -118,7 +117,6 @@ public sealed class ModelBrowserTests
     {
         Assert.Contains(Results("mmproj"), model => model.Id == "qwen3.8-flash-next-iq1m");
         Assert.Contains(Results("speculative draft"), model => model.Id == "gemma-4-e4b-iq4xs");
-        Assert.Contains(Results("dspark"), model => model.Id == "deepseek-v4-flash-0731-q2kxl");
         Assert.Empty(Results("eagle3"));
         Assert.DoesNotContain(Results("draft"), model => model.Family == CatalogFamily.GptOss);
     }
