@@ -1016,10 +1016,15 @@ equal plain greedy within the lane's near-tie allowance (managed 0.1, ggml-cpu 5
 ggml-cpu processes == one device's engine token for token with the same reuse; it found a worker crash the managed lane could
 not (a slot's device copy asked the mesh for other nodes' layers, f4f43b7f). Not covered: the hybrid and vision on GGML nodes
 (ggml-cpu has one device; the vision request runs on the managed lane only), DSpark across multi-node TP (refused).
-Real-weight multi-node smoke: two processes on one 4-GPU VM over TCP loopback (node 0 on GPUs 0-1, node 1 on GPUs 2-3; a
-whole-layer split and the multi-node hybrid, each against one process on the same four GPUs); the VMs cannot reach each other,
-and the user kept that. Multi-node tensor parallelism is not in it: each node needs V4.1 1017's 126 GiB Engram table, and two
-copies do not fit one VM's 200 GB, so the serving-seam descriptor does not declare it (S8b-10).
+Real-weight multi-node smoke: two processes on one 4-GPU VM over TCP loopback; the VMs cannot reach each other, and the user
+kept that. V4.1 1017 UD-IQ2_XXS on ggml_cuda (VM1, tree b3cebb23, eng/validation/DeepSeek41DistributedProbe --family runtime):
+two nodes of two whole-layer stages (node 0 on GPUs 0-1, node 1 on GPUs 2-3) against `--layer-split 4` in one process - all 15
+logit vectors (a 22-token prefill, 4 decode steps, the prompt in 5-token chunks, 4 refills, a reset prefill) bit for bit, the
+same argmax at every step. Node 1 alone holds the Engram table (5f1b6e00; before it both nodes copied its 126 GiB). Not in the
+smoke: multi-node tensor parallelism (every node holds the Engram table; two copies do not fit one VM's 200 GB, so the
+serving-seam descriptor does not declare it, S8b-10) and the multi-node hybrid (its one-process control `--layer-split 2 --tp 2`
+fails at preload on four A40s, cudaMalloc out of memory in the rank graphs' residency, and the nodes' per-GPU footprint is the
+same). A relayed VM1 + VM2 attempt held one VM's GPU lock while waiting for the other's and was stopped (coordinator 12-03).
 
 ## 8. Decisions
 
