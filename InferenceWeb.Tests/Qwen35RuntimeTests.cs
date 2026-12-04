@@ -2848,12 +2848,12 @@ public sealed class Qwen35RuntimeTests : IDisposable
         using var model = Create(Fixture("dense"), backend: backend);
         const long gb = 1L << 30;
         const int device = 1 << 20;
-        model.DeviceMemoryProbe = () => (8 * gb, 64 * gb);   // 2 GB headroom
+        model.DeviceMemoryProbe = () => (8 * gb, 64 * gb);   // 2 GB headroom (1.33 GB on CUDA, SlotHeadroom)
         model.ReservationDeviceForTests = (backend, device);
         var unified = (IUnifiedBatchModel)model;
         Assert.Equal(0, unified.EnsureSequenceSlot("lone", 64));
         Assert.Equal(0, model.DeviceSlotDeficitBytes);
-        using (GpuMemoryBudget.Reserve(backend, device, "a vision tower", 7 * gb))
+        using (GpuMemoryBudget.Reserve(backend, device, "a vision tower", 7 * gb + 900 * (gb >> 10)))
         {
             Assert.True(model.DeviceSlotDeficitBytes >= gb, "the claim is what the device lacks of its headroom");
             Assert.Throws<TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException>(() => unified.EnsureSequenceSlot("second", 64));

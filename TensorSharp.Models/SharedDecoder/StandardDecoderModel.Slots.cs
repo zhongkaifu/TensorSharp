@@ -495,7 +495,7 @@ namespace TensorSharp.Models
         /// <summary>Device bytes a slot of <paramref name="capacity"/> tokens takes, with its margin; -1 before the first
         /// slot was measured.</summary>
         private long SlotDeviceBytes(int capacity)
-            => _slotStateBytes < 0 ? -1 : _slotBytesPerToken * capacity + _slotStateBytes + SlotExtraBytes;
+            => _slotStateBytes < 0 ? -1 : _slotBytesPerToken * capacity + _slotStateBytes + SlotMarginBytes;
 
         /// <summary>
         /// Whether device memory bounds how many requests hold slots: Metal's working set, one ggml_cuda GPU, or every GPU of
@@ -511,6 +511,20 @@ namespace TensorSharp.Models
 
         /// <summary>The device memory kept free beside the slots: the larger of 1 GB and 1/32 of it.</summary>
         private static long DeviceHeadroom(long totalBytes) => Math.Max(1L << 30, totalBytes / 32);
+
+        /// <summary>
+        /// What a new request's slot leaves free beside it (<see cref="DeviceHeadroom"/>), and the margin it is charged beside its
+        /// caches and states (<see cref="SlotExtraBytes"/>). On ggml_cuda both are smaller: 512 MB (or 1/48 of the device) and
+        /// 64 MB. The margins were Metal's, and on CUDA they guarded against ggml-cuda aborting on a full device. The graph
+        /// builder now refuses a run or an arena that would find the device short (ggml_ops_graph_builder.cpp: the step then
+        /// fails as a compute allocation and runs in smaller pieces). Under the 1 GB headroom and the 256 MB margin,
+        /// Qwen4-35B-A3B NVFP4 on a 24 GB A5000 (21.9 GB of weights) held 3 requests at once after 16K-token prompts: 188 tok/s
+        /// at 16 streams, where llama.cpp kept 16 slots on the same card.
+        /// </summary>
+        private long SlotHeadroom(long totalBytes) => _backend == BackendType.GgmlCuda ? Math.Max(512L << 20, totalBytes / 48) : DeviceHeadroom(totalBytes);
+
+        /// <inheritdoc cref="SlotHeadroom"/>
+        private long SlotMarginBytes => _backend == BackendType.GgmlCuda ? 64L << 20 : SlotExtraBytes;
 
         /// <summary>The device's free and total bytes (the GGML backend's report; tests substitute their own).</summary>
         internal Func<(long Free, long Total)?> DeviceMemoryProbe { get; set; } = GgmlDeviceMemory;
@@ -540,7 +554,7 @@ namespace TensorSharp.Models
         {
             if (needBytes <= 0 || DeviceMemoryProbe() is not { } memory) return 0;
             long reserved = GgmlReservedBytes;
-            long Short((long Free, long Total) m) => Math.Max(0, needBytes + DeviceHeadroom(m.Total) + reserved - m.Free);
+            long Short((long Free, long Total) m) => Math.Max(0, needBytes + SlotHeadroom(m.Total) + reserved - m.Free);
             long deficit = Short(memory);
             if (deficit > 0 && GgmlBasicOps.ReleaseKeptArenas() > 0 && DeviceMemoryProbe() is { } after)
                 deficit = Short(after);
@@ -566,8 +580,8 @@ namespace TensorSharp.Models
                 foreach (var (stage, rank, perToken, states) in _slotShares)
                 {
                     if (MeshDeviceMemory(stage, rank) is not { } m) continue;
-                    long need = perToken * capacity + states + SlotExtraBytes;
-                    worst = Math.Max(worst, need + DeviceHeadroom(m.Total) - m.Free);
+                    long need = perToken * capacity + states + SlotMarginBytes;
+                    worst = Math.Max(worst, need + SlotHeadroom(m.Total) - m.Free);
                 }
                 return worst;
             }

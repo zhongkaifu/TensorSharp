@@ -684,7 +684,7 @@ namespace TensorSharp.Models
             foreach (var (stage, rank, perToken, states) in _slotShares)
             {
                 if (MeshDeviceMemory(stage, rank) is not { } memory) return null;
-                if (memory.Free < count * (perToken * capacity + states + SlotExtraBytes) + DeviceHeadroom(memory.Total) + PromptStepBytes)
+                if (memory.Free < count * (perToken * capacity + states + SlotMarginBytes) + SlotHeadroom(memory.Total) + PromptStepBytes)
                     return false;
             }
             return true;
