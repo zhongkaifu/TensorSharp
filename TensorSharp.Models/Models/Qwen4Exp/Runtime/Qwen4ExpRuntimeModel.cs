@@ -51,6 +51,8 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_BATCHED_PLE_CONV") == "1";
         private static readonly bool UseCudaPleRefill =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PLE_REFILL") == "1";
+        private static readonly bool UseCudaPleUva =
+            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PLE_UVA") == "1";
 
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
@@ -109,6 +111,18 @@ namespace TensorSharp.Models
             if (_quantWeights.TryGetValue(PleTable, out QuantizedWeight table) && table.IsFileBacked && table.AdviseRandomAccess())
                 Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
                     $"  PLE n-gram table: {table.RawBytes / 1e9:F1} GB read on demand from the GGUF mapping (random-access advice)."));
+
+            // Register the opt-in table while loading the checkpoint so the first decode batch
+            // never has to wait for the entire mapping to be pinned.
+            if (UseCudaPleUva && OperatingSystem.IsLinux() && _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
+                && _huggingFacePleTable != null && !AnyExpertLayerOffloaded()
+                && ple is { Hidden: 2048, HeadDim: 128, Heads: 16 })
+            {
+                _pleUva = _huggingFacePleTable.TryCreateUva(_gguf, out string reason);
+                Console.WriteLine(_pleUva == null
+                    ? $"  Qwen4 CUDA PLE UVA unavailable: {reason}. Using host lookup."
+                    : "  Qwen4 CUDA PLE UVA: read-only table mapped for batched decode.");
+            }
         }
 
         // ---------------------------------------------------------------- configuration
@@ -476,6 +490,42 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- PLE
 
+        private GgmlPleUvaTable _pleUva;
+
+        private int EmitPleEmbedding(GraphStep step, int layer)
+        {
+            if (_pleUva != null && step.Degree == 1 && step.IsDecode && !step.RecurrentSnapshots
+                && _plePrefetch == null && step.Rows == step.Sequences
+                && step.Rows is >= 2 and <= 16)
+            {
+                var ids = new int[step.Rows * Ple.Heads];
+                void Refill()
+                {
+                    HashPleRows(step, layer, ids);
+                    _huggingFacePleTable.ValidateIds(ids);
+                }
+                Refill();
+                int input = step.InputI32(ids, ids.Length);
+                step.RefillOnAdvance(input, () => { Refill(); return true; });
+                step.BeginFused(GraphFusion.PleUvaLookup, stackalloc[] { input }, stackalloc[] { _pleUva.Id });
+                // The registered table supplies this result on CUDA. The native builder rejects an unserved region.
+                int result = step.Op(GraphOp.Cast, stackalloc[] { input }, stackalloc long[] { GraphFormat.F32 });
+                step.EndFused(stackalloc[] { result });
+                return result;
+            }
+
+            float[] gathered = GatherPleRows(step, layer);
+            int embedded = step.InputF32(gathered, Ple.Hidden, step.Rows);
+            bool refillInPlace = UseCudaPleRefill && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null && step.IsDecode;
+            step.RefillOnAdvance(embedded, () =>
+            {
+                float[] now = GatherPleRows(step, layer, refillInPlace ? gathered : null);
+                if (!ReferenceEquals(now, gathered)) Array.Copy(now, gathered, gathered.Length);
+                return true;
+            });
+            return embedded;
+        }
+
         private int EmitPle(GraphStep step, int layer, int stream)
         {
             PleSpec p = Ple;
@@ -483,17 +533,7 @@ namespace TensorSharp.Models
             long n = p.Hidden, width = p.StreamFloats;
             const long f = sizeof(float);
 
-            float[] gathered = GatherPleRows(step, layer);
-            int embedded = step.InputF32(gathered, n, rows);
-            bool refillInPlace = UseCudaPleRefill && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null && step.IsDecode;
-            // A decode step run again one position on gathers the new token's rows into the same input (its n-gram
-            // history moves as a trace's would).
-            step.RefillOnAdvance(embedded, () =>
-            {
-                float[] now = GatherPleRows(step, layer, refillInPlace ? gathered : null);
-                if (!ReferenceEquals(now, gathered)) Array.Copy(now, gathered, gathered.Length);
-                return true;
-            });
+            int embedded = EmitPleEmbedding(step, layer);
             int key = GroupedNorm(step, step.MatMul(LayerName(layer, "ple_key.weight"), embedded), rows, LayerName(layer, "ple_norm_key.weight"));
             int value = step.MatMul(LayerName(layer, "ple_value.weight"), embedded);                  // [n, rows]
             int query = GroupedNorm(step, stream, rows, LayerName(layer, "ple_norm_query.weight"));
@@ -753,13 +793,11 @@ namespace TensorSharp.Models
             return GgmlBasicOps.HostReadRows(table.Data, rowBytes, ids, packed) ? (long)packed : 0;
         }
 
-        private float[] GatherPleRows(GraphStep step, int layer, float[] destination = null)
+        private void HashPleRows(GraphStep step, int layer, int[] ids)
         {
-            PleSpec p = Ple;
             int[] tokens = StepTokens;
             if (tokens == null || tokens.Length != step.Rows)
                 throw new InvalidOperationException($"{Config.Architecture}: the PLE layer needs the step's {step.Rows} tokens.");
-            var ids = new int[(long)step.Rows * p.Heads];
             for (int s = 0; s < step.Sequences; s++)
             {
                 var state = (PleGdnState)step.SequenceState(s, layer);
@@ -771,6 +809,13 @@ namespace TensorSharp.Models
                 int seq = s;
                 ((PleGdnState)step.SequenceState(s, layer)).RecordPositions(step.Starts[s], step.Counts[s], i => step.RowPosition(seq, i));
             }
+        }
+
+        private float[] GatherPleRows(GraphStep step, int layer, float[] destination = null)
+        {
+            PleSpec p = Ple;
+            var ids = new int[(long)step.Rows * p.Heads];
+            HashPleRows(step, layer, ids);
             // A replayable step that misses the graph cache is emitted twice (its signature, then its recording).
             if (_pleLast is { } last && last.Ids.AsSpan().SequenceEqual(ids)) return last.Rows;
             float[] embedded = TakePrefetchedPleRows(step, ids)
@@ -1178,6 +1223,13 @@ namespace TensorSharp.Models
                 Free(PleTokens);
                 Free(PleConvHistory);
             }
+        }
+
+        protected override void ReleaseFamilyGraphResources()
+        {
+            _pleUva?.Dispose();
+            _pleUva = null;
+            base.ReleaseFamilyGraphResources();
         }
 
         public override void Dispose()

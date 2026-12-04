@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
+using TensorSharp.GGML;
 using TensorSharp.Runtime;
 
 namespace TensorSharp.Models;
@@ -48,9 +49,7 @@ internal sealed class Qwen4HuggingFacePleTable
         if (destination != null && destination.LongLength != elements)
             throw new ArgumentException("The PLE destination must hold exactly the requested rows.", nameof(destination));
         var output = destination ?? new float[elements];
-        foreach (int id in ids)
-            if (id < 0 || id >= _shards[^1].LastRow)
-                throw new InvalidDataException($"Qwen4 PLE row {id} is outside the table.");
+        ValidateIds(ids);
         // Decode refills already hold their destination. Walk their small batches directly on
         // the scheduling thread to avoid ThreadPool dispatch between successive graph launches.
         if (destination != null && ids.Length <= 256)
@@ -60,6 +59,55 @@ internal sealed class Qwen4HuggingFacePleTable
         else if (ids.Length == 1)
             CopyRow(ids[0], output);
         return output;
+    }
+
+    internal void ValidateIds(ReadOnlySpan<int> ids)
+    {
+        foreach (int id in ids)
+            if (id < 0 || id >= _shards[^1].LastRow)
+                throw new InvalidDataException($"Qwen4 PLE row {id} is outside the table.");
+    }
+
+    internal GgmlPleUvaTable TryCreateUva(GgufFile file, out string reason)
+    {
+        reason = "only width-128 FP8 PLE table mappings are supported";
+        if (_fp8Values == null || _width != 128) return null;
+
+        long available = MappedTableWarm.HostMemoryAvailable();
+        long maximumMappedBytes = checked(_shards[^1].LastRow * _width + 2L * Environment.SystemPageSize * _shards.Length);
+        if (available - MappedTableWarm.Headroom < maximumMappedBytes)
+        {
+            reason = "the mapped PLE table exceeds available host memory after reserving model headroom";
+            return null;
+        }
+
+        var regions = file.MappedRegions();
+        var shards = new IntPtr[_shards.Length];
+        var mappings = new IntPtr[_shards.Length];
+        var rows = new long[_shards.Length];
+        long previous = 0;
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            var shard = _shards[i];
+            shards[i] = shard.Data;
+            rows[i] = shard.LastRow - previous;
+            previous = shard.LastRow;
+            long bytes = checked(rows[i] * _width);
+            foreach (var region in regions)
+            {
+                if (region.Base == IntPtr.Zero || (ulong)shard.Data.ToInt64() < (ulong)region.Base.ToInt64()) continue;
+                long offset = shard.Data.ToInt64() - region.Base.ToInt64();
+                if (offset > region.Length || bytes > region.Length - offset) continue;
+                mappings[i] = region.Base;
+                break;
+            }
+            if (mappings[i] == IntPtr.Zero)
+            {
+                reason = "a PLE shard is outside its file mapping";
+                return null;
+            }
+        }
+        return GgmlPleUvaTable.TryCreate(shards, mappings, rows, _fp8Values, out reason);
     }
 
     private unsafe void CopyRow(int id, Span<float> destination)
@@ -91,7 +139,7 @@ internal sealed class Qwen4HuggingFacePleTable
         }
     }
 
-    private static float DecodeFp8(byte code)
+    internal static float DecodeFp8(byte code)
     {
         int significand = code & 7;
         int exponent = (code >> 3) & 15;

@@ -14,12 +14,17 @@ namespace InferenceWeb.Tests;
 public sealed class GgmlCudaBatchedPleConvTests
 {
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData(2)]
-    [InlineData(16)]
-    public void BatchedDilatedConvAdvancesEachSequenceHistory(int rows)
+    [InlineData(2, 128)]
+    [InlineData(16, 256)]
+    public void BatchedDilatedConvAdvancesEachSequenceHistory(int rows, int width)
     {
-        const int width = 256, taps = 4, dilation = 3, history = (taps - 1) * dilation;
+        const int taps = 4;
+        int dilation = width == 128 ? 2 : 3;
+        int history = (taps - 1) * dilation;
         const long f = sizeof(float);
+        // The small-history case has no ordinary graph consumer of its state. Each replay's output
+        // still proves the custom convolution used the right history and retained it for the next step.
+        bool readState = width * history * f >= 4096;
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         var graph = new GgmlGraph(128, replayable: true);
         var pins = new List<GCHandle>();
@@ -63,8 +68,9 @@ public sealed class GgmlCudaBatchedPleConvTests
             int result = graph.Op(GgmlGraphOp.Add, inputs[1], inputs[2]);
             graph.FusedEnd([result]);
             graph.Output(result, Pin(output), output.LongLength * f);
-            for (int s = 0; s < rows; s++)
-                graph.Output(inputs[s + 4], Pin(readHistory[s]), readHistory[s].LongLength * f);
+            if (readState)
+                for (int s = 0; s < rows; s++)
+                    graph.Output(inputs[s + 4], Pin(readHistory[s]), readHistory[s].LongLength * f);
 
             int[] runInputs = [inputs[0], inputs[1], inputs[2]];
             nint[] buffers = [Pin(normalized), Pin(gated), Pin(stream)];
@@ -90,7 +96,7 @@ public sealed class GgmlCudaBatchedPleConvTests
                     }
                     Array.Copy(past, width, past, 0, past.Length - width);
                     Array.Copy(normalized, s * width, past, past.Length - width, width);
-                    Assert.True(past.AsSpan().SequenceEqual(readHistory[s]), $"slot {s}, replay {replay}");
+                    if (readState) Assert.True(past.AsSpan().SequenceEqual(readHistory[s]), $"slot {s}, replay {replay}");
                 }
             }
         }

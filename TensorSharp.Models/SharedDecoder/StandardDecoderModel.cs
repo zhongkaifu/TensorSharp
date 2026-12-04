@@ -2003,6 +2003,9 @@ namespace TensorSharp.Models
             base.Dispose();
         }
 
+        /// <summary>Release family resources held by compiled graphs while model files are still mapped.</summary>
+        protected virtual void ReleaseFamilyGraphResources() { }
+
         private void ReleaseDecoderResources()
         {
             UnregisterDeviceRoomReclaimer();
@@ -2019,6 +2022,7 @@ namespace TensorSharp.Models
             _replicas.Clear();
             DisposeSlots();
             ClearGraphCache();
+            ReleaseFamilyGraphResources();
             ReleaseGraphBlockDraft();
             DisposeRecurrentStates();
             DropPendingMedia();

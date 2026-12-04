@@ -48,6 +48,7 @@
 #include "tsg_qsa_keys.h"
 #include "tsg_kv_store_batch.h"
 #include "tsg_cuda_greedy_head.h"
+#include "tsg_ple_uva.h"
 #endif
 #include <deque>
 
@@ -204,6 +205,7 @@ namespace
         FUSED_BATCHED_QSA_KEYS = 55,                // GraphFusion.BatchedQsaKeys
         FUSED_BATCHED_DECODE_KV_STORES = 56,        // GraphFusion.BatchedDecodeKvStores
         FUSED_BATCHED_PLE_CONV = 57,                // GraphFusion.BatchedPleConv
+        FUSED_PLE_UVA_LOOKUP = 60,                  // GraphFusion.PleUvaLookup
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
@@ -383,6 +385,7 @@ namespace
         std::deque<tsg_qsa_key_batch> qsa_key_batches;
         std::deque<tsg_kv_store_batch> kv_store_batches;
         int inkling_nodes = 0;
+        std::vector<std::shared_ptr<tsg_ple_uva_table>> ple_uva_tables;
         void* inkling_capture = nullptr;   // the whole run as one CUDA graph (tsg_inkling_compute)
         TsgSharedExpertOverlap* shared_expert_overlap = nullptr;
         std::unordered_map<ggml_tensor*, void*> shared_expert_forks;
@@ -2106,6 +2109,26 @@ namespace
         return true;
     }
 
+    bool try_serve_ple_uva(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
+        std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_PLE_UVA_LOOKUP || g_backend_type != BACKEND_TYPE_CUDA || ns != 1 || nip != 1
+            || inkling_backend() == nullptr) return false;
+        ggml_tensor* ids = node_at(g, s[0]);
+        if (ids == nullptr || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids)
+            || ids->ne[0] < 32 || ids->ne[0] > 256 || ids->ne[0] % 16 != 0 || ggml_nelements(ids) != ids->ne[0])
+            return false;
+        auto table = tsg_ple_uva_find(ip[0], graph_backend(g));
+        if (table == nullptr) return false;
+        g->ple_uva_tables.push_back(std::move(table));
+        ggml_tensor* node = inkling_node(g, TSG_PLE_UVA_LOOKUP, GGML_TYPE_F32, 2048, ids->ne[0] / 16, 1, 1, { ids });
+        auto& desc = g->inkling_descs.back();
+        desc.cuda_compute = tsg_ple_uva_compute;
+        desc.object = g->ple_uva_tables.back().get();
+        results = { node };
+        return true;
+    }
+
     bool try_serve_ple_conv(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
         std::vector<ggml_tensor*>& results)
     {
@@ -3467,6 +3490,11 @@ namespace
         if (g->serving >= 0 || !g->open_regions.empty()) { set_last_error("graph builder: a fused region is still open."); return false; }
 #if defined(TSG_GGML_USE_CUDA)
         if (!g->shared_expert_forks.empty()) { set_last_error("graph builder: a shared expert fork has no join."); return false; }
+        // The batched recurrent kernels reference their histories through descriptors. Keep those
+        // leaves live even when no ordinary graph operand needs them. The graph allocator then
+        // places small histories and histories whose persistent device allocation was declined.
+        for (const auto& batch : g->gdn_batches)
+            for (int s = 0; s < batch.n; s++) ggml_build_forward_expand(g->graph, batch.leaf[s]);
 #endif
         bind_regions(g);
         // Effects and host-expert pauses in program order: a pause's boundary tensors come before any node that
@@ -3743,6 +3771,36 @@ TSG_EXPORT void TSGgml_GraphFree(void* handle)
     if (g == nullptr) return;
     ScopedRank scope(g->rank);
     delete g;
+}
+
+// The model owns the mapped files until it has released all of its compiled graphs and this registration.
+TSG_EXPORT std::int64_t TSGgml_PleUvaCreate(const void* const* shards, const void* const* mappings,
+    const std::int64_t* rows, int count, const float* lut)
+{
+#if defined(TSG_GGML_USE_CUDA)
+    try
+    {
+        if (!ensure_backend() || g_backend_type != BACKEND_TYPE_CUDA || inkling_backend() == nullptr) return 0;
+        return tsg_ple_uva_create(g_backend, shards, mappings, rows, count, lut);
+    }
+    catch (const std::exception& ex)
+    {
+        set_last_error(ex.what());
+        return 0;
+    }
+#else
+    (void)shards; (void)mappings; (void)rows; (void)count; (void)lut;
+    return 0;
+#endif
+}
+
+TSG_EXPORT void TSGgml_PleUvaRelease(std::int64_t id)
+{
+#if defined(TSG_GGML_USE_CUDA)
+    tsg_ple_uva_release(id);
+#else
+    (void)id;
+#endif
 }
 
 // A leaf of `type` with `nd` extents; `data` is null only for an INPUT supplied per run.
@@ -4401,6 +4459,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_batched_qsa_keys(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_batched_decode_kv_stores(g, kind, srcs, nsrc, in_graph)
             || try_serve_gdn_output_norm(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
+            || try_serve_ple_uva(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_ple_conv(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_gdn_decode(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {
@@ -4429,6 +4488,8 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             return 1;
         }
 #endif
+        if (kind == FUSED_PLE_UVA_LOOKUP)
+            throw std::runtime_error("graph builder: the registered CUDA PLE lookup could not be served");
         std::vector<ggml_tensor*> lowered;
         if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
             || try_lower_dit_segments(g, kind, srcs, nsrc, ip, nip, fp, nfp, lowered))

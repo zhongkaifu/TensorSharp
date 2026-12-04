@@ -490,6 +490,9 @@ namespace TensorSharp.Graph
         /// <summary>Waits for a SharedExpertFork before reading its results. Inputs: shared expert output,
         /// routed expert output, and the original x. Result aliases the shared expert output.</summary>
         SharedExpertJoin = 59,
+        /// <summary>Qwen4 PLE CUDA lookup from a retained read-only FP8 table. The I32 input holds 16 row IDs per sequence.
+        /// Ip names the registered table. Result: F32 [2048, sequences]. Emitted only after table registration succeeds.</summary>
+        PleUvaLookup = 60,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

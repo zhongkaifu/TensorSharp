@@ -118,6 +118,10 @@ the kernel and stream organization used by SGLang for Qwen4.
   of a single-device CUDA Safetensors model to Q8_0 before loading them into
   device memory. This option changes projection precision and can change
   generated tokens. The recurrent state stays FP32.
+- `TS_Q4E_CUDA_PLE_UVA=1` page-locks the supported FP8 PLE Safetensors mappings
+  during model load on Linux, then uploads row IDs and looks up the rows on
+  the GPU for 2–16 single-token requests. The option uses pinned system RAM
+  for the table. If registration is unavailable, the runtime uses host lookup.
 
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF

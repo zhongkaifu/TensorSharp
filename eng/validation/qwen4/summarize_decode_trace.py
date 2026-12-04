@@ -54,6 +54,8 @@ def category(name):
         return "kv_cache_update"
     if "ple_decode_conv" in name:
         return "ple_short_convolution"
+    if "ple_uva_lookup" in name:
+        return "ple_embedding_lookup"
     if "greedy_head_tiles" in name or "greedy_head_merge" in name:
         return "greedy_reduction"
     if re.search(r"lightning_indexer|top_k_mask|qsa_index", name, re.IGNORECASE):

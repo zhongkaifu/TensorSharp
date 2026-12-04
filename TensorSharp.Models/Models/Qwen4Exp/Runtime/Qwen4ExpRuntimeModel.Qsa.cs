@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 
 using TensorSharp.Graph;
 
@@ -102,6 +103,12 @@ namespace TensorSharp.Models
         private readonly record struct QsaKeyWrite(int Rows, int Cache, int WriteRows, int Members, int Table, int LastRows,
             int Count, int Pools, int Capacity, bool MultiAxis);
 
+        private readonly record struct QsaPoolInputs(int Members, int Table, int LastRows, int Count, bool MultiAxis);
+
+        // Dense layers with the same ratio pool the same cells at the same positions. Keep one
+        // set of replay inputs per slot and ratio, including the inputs the ordinary fallback needs.
+        private readonly ConditionalWeakTable<GraphStep, Dictionary<(int Slot, int Ratio), QsaPoolInputs>> _batchedQsaPoolInputs = new();
+
         /// <summary>Every row's raw indexer key into its sequence's cache, and the blocks the step completes pooled into
         /// their last members' rows, dense or not: a selecting step reads every block's pooled key. At text positions the
         /// writes are one region (<see cref="GraphFusion.QsaKeys"/>), which an executor may run as one kernel (direct CUDA):
@@ -124,7 +131,7 @@ namespace TensorSharp.Models
                 inputs[1] = step.Weight(norm);
                 for (int s = 0; s < writes.Length; s++)
                 {
-                    var write = Prepare(s);
+                    var write = Prepare(s, sharePoolInputs: true);
                     writes[s] = write;
                     inputs[2 + 3 * s] = write.Cache;
                     inputs[3 + 3 * s] = write.WriteRows;
@@ -141,14 +148,26 @@ namespace TensorSharp.Models
             }
             for (int s = 0; s < step.Sequences; s++) EmitWrite(Prepare(s), effect: true);
 
-            QsaKeyWrite Prepare(int s)
+            QsaKeyWrite Prepare(int s, bool sharePoolInputs = false)
             {
                 int count = step.Counts[s], start = step.Starts[s];
                 Slot slot = step.Slots[s];
                 int cache = QsaCache(step, layer, s);
                 int rows = step.Sequences == 1 ? raw : step.View2(raw, d, count, d * f, step.First[s] * d * f);
                 int writeRows = step.WriteRows(start, count, s);
+                QsaPoolInputs pool;
+                if (sharePoolInputs)
+                {
+                    var shared = _batchedQsaPoolInputs.GetOrCreateValue(step);
+                    if (!shared.TryGetValue((s, ratio), out pool)) shared.Add((s, ratio), pool = PreparePoolInputs(s));
+                }
+                else pool = PreparePoolInputs(s);
+                return new QsaKeyWrite(rows, cache, writeRows, pool.Members, pool.Table, pool.LastRows, count, pool.Count,
+                    slot.Capacity, pool.MultiAxis);
+            }
 
+            QsaPoolInputs PreparePoolInputs(int s)
+            {
                 // The blocks to pool: those the step completes; a decode or verify step pools its last ceil(count /
                 // ratio) complete blocks (again where they were complete before: the same values), so its graph is the
                 // same at every position.
@@ -180,7 +199,7 @@ namespace TensorSharp.Models
                     step.RefillOnAdvance(tableInput, () => true);
                     step.RefillOnAdvance(lastInput, () => true);
                 }
-                return new QsaKeyWrite(rows, cache, writeRows, membersInput, tableInput, lastInput, count, n, slot.Capacity, multi);
+                return new QsaPoolInputs(membersInput, tableInput, lastInput, n, multi);
             }
 
             int EmitWrite(QsaKeyWrite plan, bool effect)

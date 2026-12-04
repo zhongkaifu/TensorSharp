@@ -93,6 +93,8 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
   logits 相等时选择较小的 token ID。
 - `TS_Q4E_CUDA_Q8_RECURRENT=1` 将单卡 CUDA Safetensors 模型中符合条件的 BF16 循环层投影先转换为
   Q8_0 再装入显存。此选项会改变投影精度，可能影响生成的 token。循环状态仍使用 FP32。
+- `TS_Q4E_CUDA_PLE_UVA=1` 在 Linux 加载模型时页锁定受支持的 FP8 PLE Safetensors 映射。2 至 16 路
+  单 token 解码只上传行 ID，由 GPU 查表。此选项使用页锁定的系统内存保存表；注册不可用时由主机查表。
 
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。
