@@ -347,6 +347,7 @@ namespace
         ggml_tensor* packed_span = nullptr;   // I8 over the whole device buffer
         std::uint8_t* packed_stage = nullptr;
         std::vector<std::uint8_t> packed_stage_pageable;   // where the device has no pinned host buffers
+        std::uint8_t* result_stage = nullptr;   // small CUDA replay results, owned by ephemeral
         std::vector<ggml_tensor*> effects;
         std::vector<BufferHandle> ephemeral;
         struct Alias { ggml_tensor* node; ggml_tensor* base; std::size_t offset; ggml_tensor* fallback; };
@@ -1087,6 +1088,55 @@ namespace
                 best = i;
             }
         return best;
+    }
+
+    template <typename Read>
+    void for_each_result(TsgGraph* g, Read read)
+    {
+        for (const Output& o : g->outputs)
+            if (o.data != nullptr) read(o.tensor, o.data, o.bytes);
+        for (GreedyHead& h : g->greedy)
+            if (h.out != nullptr)
+            {
+                read(h.ids, h.host_ids.data(), h.host_ids.size() * sizeof(std::int32_t));
+                read(h.values, h.host_values.data(), h.host_values.size() * sizeof(float));
+                read(h.sums, h.host_sums.data(), h.host_sums.size() * sizeof(float));
+            }
+    }
+
+    bool downloads_state(const Leaf& leaf)
+    {
+        return leaf.role == LEAF_STATE && leaf.uploaded && leaf.data != nullptr && leaf.tensor->buffer != nullptr;
+    }
+
+    void prepare_result_stage(TsgGraph* g)
+    {
+        if (g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || !g->host_moe.empty() || !g->tp_partials.empty() ||
+            g->dit_regions > 0 || g->wide_token_products)
+            return;
+        static const bool enabled = [] {
+            const char* opt = std::getenv("TS_GGML_CUDA_PINNED_RESULTS");
+            return opt != nullptr && std::strcmp(opt, "1") == 0;
+        }();
+        if (!enabled) return;
+        // Keep the existing download order for graphs that copy leaf state back to the host as well.
+        if (std::any_of(g->leaves.begin(), g->leaves.end(), downloads_state)) return;
+
+        constexpr std::size_t cap = 64 * 1024;
+        std::size_t total = 0;
+        for_each_result(g, [&total](const ggml_tensor*, void*, std::size_t bytes) {
+            if (total <= cap) total = bytes <= cap - total ? total + bytes : cap + 1;
+        });
+        if (total == 0 || total > cap) return;
+        ggml_backend_dev_t dev = ggml_backend_get_device(graph_backend(g));
+        ggml_backend_buffer_type_t host = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (host == nullptr) return;
+        BufferHandle stage(ggml_backend_buft_alloc_buffer(host, total));
+        // ggml-cuda may return a pageable CPU buffer when host pinning is disabled or unavailable.
+        if (stage.value == nullptr || ggml_backend_buffer_get_type(stage.value) != host) return;
+        auto* base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(stage.value));
+        g->ephemeral.push_back(std::move(stage));
+        g->result_stage = base;
     }
 
     // After a run (the device synchronized, the outputs downloaded): each I32 output to its F32 values, in place. The host
@@ -4690,6 +4740,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             return 0;
         }
         if (g->runs < kCudaCheckedRuns && !cuda_run_has_room()) return 0;
+        if (g->runs == 0) prepare_result_stage(g);
         g->runs++;
 
         // Device work queued by earlier calls may still read or write these host buffers.
@@ -4789,22 +4840,15 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             return 0;
         }
         bool host_results = false;
-        for (const Output& o : g->outputs)
-            if (o.data != nullptr)
-            {
-                ggml_backend_tensor_get_async(graph_backend(g), o.tensor, o.data, 0, o.bytes);
-                host_results = true;
-            }
-        for (GreedyHead& h : g->greedy)
-            if (h.out != nullptr)
-            {
-                ggml_backend_tensor_get_async(graph_backend(g), h.ids, h.host_ids.data(), 0, h.host_ids.size() * sizeof(std::int32_t));
-                ggml_backend_tensor_get_async(graph_backend(g), h.values, h.host_values.data(), 0, h.host_values.size() * sizeof(float));
-                ggml_backend_tensor_get_async(graph_backend(g), h.sums, h.host_sums.data(), 0, h.host_sums.size() * sizeof(float));
-                host_results = true;
-            }
+        std::size_t result_offset = 0;
+        for_each_result(g, [&](const ggml_tensor* tensor, void* data, std::size_t bytes) {
+            void* target = g->result_stage != nullptr ? g->result_stage + result_offset : data;
+            ggml_backend_tensor_get_async(graph_backend(g), tensor, target, 0, bytes);
+            result_offset += bytes;
+            host_results = true;
+        });
         for (const Leaf& leaf : g->leaves)
-            if (leaf.role == LEAF_STATE && leaf.uploaded && leaf.data != nullptr && leaf.tensor->buffer != nullptr)
+            if (downloads_state(leaf))
             {
                 ggml_backend_tensor_get_async(graph_backend(g), leaf.tensor, leaf.data, 0, leaf.bytes);
                 host_results = true;
@@ -4818,6 +4862,14 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             return 1;
         }
         sync_backend(graph_backend(g));
+        if (g->result_stage != nullptr)
+        {
+            result_offset = 0;
+            for_each_result(g, [&](const ggml_tensor*, void* data, std::size_t bytes) {
+                std::memcpy(data, g->result_stage + result_offset, bytes);
+                result_offset += bytes;
+            });
+        }
         int_outputs_to_float(g);
         resolve_greedy_heads(g, false);
         clear_last_error();
