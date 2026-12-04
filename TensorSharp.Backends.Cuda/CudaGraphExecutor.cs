@@ -2212,7 +2212,7 @@ namespace TensorSharp.Cuda
         {
             if (kind == GraphFusion.SigmoidGate) return TrySigmoidGate(inputs, results);
             if (kind == GraphFusion.SharedExpertGate) return TrySharedExpertGate(inputs, weights, results);
-            if (kind == GraphFusion.RoutedExperts) return TryRoutedExperts(inputs, weights, ip, results);
+            if (kind == GraphFusion.RoutedExperts) return TryRoutedExperts(inputs, weights, ip, fp, results);
             if (kind == GraphFusion.GegluRoutedExperts) return TryGegluRoutedExperts(inputs, weights, ip, results);
             if (kind == GraphFusion.OaiRoutedExperts) return TryOaiRoutedExperts(inputs, weights, ip, fp, results);
             if (kind == GraphFusion.SwigluFfn) return TrySwigluFfn(inputs, weights, ip, results);
@@ -4701,11 +4701,13 @@ namespace TensorSharp.Cuda
         /// routes on the host and runs each selected expert once over its rows. False (the region's ops run) for the
         /// unnormalized routing, members that are not resident, or a geometry the kernels do not take.
         /// </summary>
-        private bool TryRoutedExperts(Tensor[] inputs, IGraphWeight[] weights, long[] ip, Tensor[] results)
+        private bool TryRoutedExperts(Tensor[] inputs, IGraphWeight[] weights, long[] ip, float[] fp, Tensor[] results)
         {
-            if (ip == null || ip.Length < 2 || ip[1] != 1) return false;
-            // Another router than the softmax top K, or clamped experts (GraphMoeRoutingParams), runs as the region's ops.
-            if (ip.Length > 2) return false;
+            if (ip == null || ip.Length < 2) return false;
+            // Another router than the softmax top K, or clamped experts (GraphMoeRoutingParams): the direct engines' keyed
+            // selection and experts where they run it, else the region's ops.
+            if (ip.Length > 2) return TryRouterExperts(inputs, weights, ip, fp, results);
+            if (ip[1] != 1) return false;
             if (weights[2] is not IGraphExpertWeights gate || weights[3] is not IGraphExpertWeights up
                 || weights[4] is not IGraphExpertWeights down) return false;
             Tensor x = inputs[0], logits = inputs[1];
@@ -4738,6 +4740,127 @@ namespace TensorSharp.Cuda
             results[0] = output;
             return true;
         }
+
+        /// <summary>
+        /// A routed-experts region of another router than the softmax top K (<see cref="GraphMoeRoutingParams"/>: DeepSeek V4 /
+        /// V4.1's sqrt-softplus gating, a selection bias [E], the weights' scale, the clamped SwiGLU) on the direct DeepSeek
+        /// engine's kernels: ts_dsv4_moe_select_f32 (the top K of score + bias, the unbiased scores as the weights, renormalized
+        /// with the sum floored at 6.1035e-5 and scaled) and CudaMoe.Experts with the clamp, the selection and the experts the
+        /// legacy engine ran (Dsv4CudaEngine.MoeFfn). Decode steps and verify windows (up to <see cref="DecodeExpertRows"/>
+        /// rows) take the per-(token, expert) decode kernels through a scratch kept per geometry, so a recorded step replays
+        /// them and a row computes what it computes alone; a prompt chunk groups its slots by expert on the device. Nothing
+        /// is read back (the region's ops read the routes back three times a layer). False (the region's ops run) for given
+        /// routes (a hash layer's: not among the region's inputs), a bias per row, softmax gating, members that are not
+        /// resident, or a format or geometry the kernels do not take.
+        /// </summary>
+        private bool TryRouterExperts(Tensor[] inputs, IGraphWeight[] weights, long[] ip, float[] fp, Tensor[] results)
+        {
+            var cuda = (CudaAllocator)Allocator;
+            if (RouterExpertsDisabledForTests || ip.Length < 5 || fp == null || fp.Length < 2 || ip[GraphMoeRoutingParams.GivenRoutes] != 0
+                || cuda.Kernels == null) return false;
+            int gating = (GraphMoeGating)ip[GraphMoeRoutingParams.Gating] switch
+            {
+                GraphMoeGating.SqrtSoftplus => Dsv4Kernels.RouterSqrtSoftplus,
+                GraphMoeGating.Sigmoid => Dsv4Kernels.RouterSigmoid,
+                _ => -1,
+            };
+            if (gating < 0) return false;
+            if (weights[2] is not IGraphExpertWeights gate || weights[3] is not IGraphExpertWeights up
+                || weights[4] is not IGraphExpertWeights down) return false;
+            Tensor x = inputs[0], logits = inputs[1];
+            bool biased = ip[GraphMoeRoutingParams.SelectionBias] != 0;
+            Tensor bias = biased ? (inputs.Length > 5 ? inputs[5] : null) : null;
+            if (!AllF32OnDevice(x, logits) || !x.IsContiguous() || !logits.IsContiguous() || (biased && (!AllF32OnDevice(bias) || !bias.IsContiguous())))
+                return false;
+            int experts = (int)gate.Ne2, k = (int)ip[0], hidden = (int)gate.Ne0, ff = (int)gate.Ne1;
+            float scale = fp[GraphMoeRoutingParams.WeightScale], clamp = fp[GraphMoeRoutingParams.SwigluLimit];
+            if (up.Ne0 != hidden || up.Ne1 != ff || up.Ne2 != experts || down.Ne0 != ff || down.Ne1 != hidden || down.Ne2 != experts
+                || gate.Format != up.Format || hidden % 32 != 0 || ff % 32 != 0 || k < 1 || k > 16 || experts > 512 || k > experts
+                || (biased && bias.ElementCount() != experts) || !(clamp >= 0f)) return false;
+            long count = x.ElementCount() / hidden;
+            if (count < 1 || count > 65535 || x.ElementCount() != count * hidden || logits.ElementCount() != count * experts) return false;
+            int rows = (int)count;
+            // The module and the decode scratch are made on an uncaptured step: a recording binds what the unrecorded steps use.
+            if (_moeKernels == null && (_moeKernelsMissing || CudaGraphCapture.IsCapturing(cuda))) return false;
+            Dsv4Kernels dk = MoeKernels;
+            if (dk == null || !ChunkKernelsRead(dk, gate.Format) || !ChunkKernelsRead(dk, down.Format)) return false;
+            bool decode = rows <= DecodeExpertRows;
+            if (!decode && (CudaGraphCapture.IsCapturing(cuda) || !GroupedTakes(new[] { gate, up, down }, rows, hidden, ff))) return false;
+            Tensor gateTable = ExpertTable(gate), upTable = ExpertTable(up), downTable = ExpertTable(down);
+            if (gateTable == null || upTable == null || downTable == null) return false;
+            if (!TryExpertRowBytes(gate, out long gateRow) || !TryExpertRowBytes(up, out long upRow) || !TryExpertRowBytes(down, out long downRow))
+                return false;
+            RequireDevice(x, cuda.DeviceId, "input", 0);
+            RequireDevice(logits, cuda.DeviceId, "input", 1);
+            var owned = new List<Tensor>();
+            try
+            {
+                CudaMoeScratch s;
+                int slotRows;
+                if (decode)
+                {
+                    var shape = (experts, k, hidden, ff);
+                    if (!_decodeScratch.TryGetValue(shape, out s))
+                    {
+                        if (CudaGraphCapture.IsCapturing(cuda)) return false;
+                        s = new CudaMoeScratch((type, sizes) =>
+                        {
+                            var t = new Tensor(Allocator, type, sizes);
+                            ((CudaStorage)t.Storage).EnsureDeviceCurrent();
+                            _decodeScratchTensors.Add(t);
+                            return t;
+                        }, GroupedPerSlotMaxRows, experts, k, hidden, ff);
+                        _decodeScratch[shape] = s;
+                    }
+                    slotRows = GroupedPerSlotMaxRows;
+                }
+                else
+                {
+                    s = new CudaMoeScratch((type, sizes) =>
+                    {
+                        var t = new Tensor(Allocator, type, sizes);
+                        owned.Add(t);
+                        return t;
+                    }, rows, experts, k, hidden, ff);
+                    slotRows = rows;
+                }
+                using Tensor x2 = x.View(rows, hidden);
+                using Tensor logits2 = logits.View(rows, experts);
+                var output = new Tensor(Allocator, DType.Float32, rows, hidden);
+                foreach (Tensor t in new[] { x, logits, output, bias })
+                    if (t != null) ((CudaStorage)t.Storage).EnsureDeviceCurrent();
+                cuda.Context.MakeCurrent();
+                IntPtr stream = cuda.Stream.Handle;
+                var gw = new DeviceWeight { Type = gate.Format, Ne0 = hidden, Ne1 = ff, RowBytes = gateRow, Table = Ptr(gateTable) };
+                var uw = new DeviceWeight { Type = up.Format, Ne0 = hidden, Ne1 = ff, RowBytes = upRow, Table = Ptr(upTable) };
+                var dw = new DeviceWeight { Type = down.Format, Ne0 = ff, Ne1 = hidden, RowBytes = downRow, Table = Ptr(downTable) };
+                IntPtr biasPtr = biased ? Ptr(bias) : IntPtr.Zero;
+                int norm = ip[1] != 0 ? 1 : 0;
+                for (int first = 0; first < rows; first += slotRows)
+                {
+                    int n = Math.Min(slotRows, rows - first);
+                    using Tensor xs = x2.Narrow(0, first, n), ls = logits2.Narrow(0, first, n), outs = output.Narrow(0, first, n);
+                    dk.MoeSelect(ls, biasPtr, IntPtr.Zero, null, s.Sel, s.SelW, experts, k, norm, scale, n, stream, gating);
+                    CudaMoe.Experts(dk, cuda.Kernels, s, gw, uw, dw, xs, null, outs, n, k, experts, hidden, ff, clamp,
+                        GroupedPerSlotMaxRows, stream);
+                }
+                ((CudaStorage)output.Storage).MarkDeviceModified();
+                results[0] = output;
+                RouterExpertCalls++;
+                return true;
+            }
+            finally
+            {
+                // The kernels are queued on the allocator's stream: the scratch returns to its pool for later work there.
+                foreach (Tensor t in owned) t.Dispose();
+            }
+        }
+
+        /// <summary>Routed-expert regions of a non-default router <see cref="TryRouterExperts"/> served (tests, probes).</summary>
+        internal long RouterExpertCalls { get; private set; }
+
+        /// <summary>Tests: a non-default router's regions run as their ops (the reference <see cref="TryRouterExperts"/> is held to).</summary>
+        internal bool RouterExpertsDisabledForTests { get; set; }
 
         /// <summary>
         /// GPT-OSS's routed experts (<see cref="GraphFusion.OaiRoutedExperts"/>) on the MoE engine (CudaMoe): the router's top-K of
