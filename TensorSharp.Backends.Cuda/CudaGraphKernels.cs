@@ -20,7 +20,7 @@ namespace TensorSharp.Cuda
 
         /// <summary>TS_GRAPH_KERNELS_VERSION in tensorsharp_graph_kernels.cu: bump both together whenever a
         /// kernel is added or changes its signature.</summary>
-        public const int CurrentVersion = 39;
+        public const int CurrentVersion = 40;
 
         private readonly IntPtr _gatedDeltaNet, _gatedDeltaNetRows4, _gatedDeltaNetScan4, _gatedDeltaNetScan4Kda, _gdnCommit, _softplus, _sqrt, _topk, _topkWide, _argmaxPart, _argmaxMerge, _topkFewPart, _topkFewMerge, _getRows, _getRowsF16, _setRows, _lightningIndexer, _topkMask, _maskCells, _sumRows, _smallMatvec, _countRoutes, _binaryBcast, _hcNorm, _hcPartials, _hcPostPartials, _hcApply, _scaleSilu, _hcGateMix, _hcScatter, _f16ToF32, _f32ToF16, _routeSplit, _waitAdd, _stageCopy, _ssmConv, _ssmScan, _deltaNetPrep, _deltaNetPrepTiled, _gatedRmsNorm, _addRmsNorm, _addRmsNormReg, _sigmoidGate, _repackQ6kTiled, _ropeStrided, _sharedGate, _qsaScores, _qsaSelect, _qsaAttention, _qsaStorePool, _attnPrep, _ringAttn64, _ringAttn128, _ringAttnCombine, _setRowsQ8, _q8ToF32, _dflashConv, _geluErf, _q8WeightToF32;
         private readonly IntPtr[] _gemmQ6kTiled = new IntPtr[4];
@@ -32,6 +32,7 @@ namespace TensorSharp.Cuda
         private readonly IntPtr _deltaNetPrepSeqs, _gatedRmsNormSeqs, _cacheRowsSeqs, _deltaNetPrepSeqs2, _attnPrepSeqs;
         private readonly IntPtr _gdn8, _gdn8Scan, _gdn8ScanKda, _gdn8ScanSeqs, _gdn8ScanSeqsKda, _gdn8Commit;
         private readonly IntPtr _ringAttnLanes64, _ringAttnLanes128;
+        private readonly IntPtr _sinkAttnListedF16, _sinkAttnListedF32;
         private readonly int _multiprocessors;
 
         private CudaGraphKernels(CudaModule module) : base(module, CapsKernelName, CurrentVersion)
@@ -99,6 +100,15 @@ namespace TensorSharp.Cuda
             _lightningIndexer = module.GetFunction("ts_graph_lightning_indexer_f32");
             _topkMask = module.GetFunction("ts_graph_topk_mask_f32");
             _maskCells = module.GetFunction("ts_graph_mask_cells");
+            try
+            {
+                _sinkAttnListedF16 = module.GetFunction("ts_graph_sink_attn_listed_f16");
+                _sinkAttnListedF32 = module.GetFunction("ts_graph_sink_attn_listed_f32");
+            }
+            catch (CudaException ex) when (ex.ErrorCode == 500)
+            {
+                _sinkAttnListedF16 = _sinkAttnListedF32 = IntPtr.Zero;
+            }
             _sumRows = module.GetFunction("ts_graph_sum_rows_f32");
             _smallMatvec = module.GetFunction("ts_graph_small_matvec_f32");
             _countRoutes = module.GetFunction("ts_graph_count_routes");
@@ -789,6 +799,26 @@ namespace TensorSharp.Cuda
         {
             void** args = stackalloc void*[] { &mask, &cells, &count, &n };
             CudaDriverApi.cuLaunchKernel(_maskCells, (uint)rows, 1, 1, 1024, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        /// <summary>Whether the module has the sink attention over listed keys (<see cref="LaunchSinkAttentionListed"/>).</summary>
+        public bool TakesSinkAttentionListed => _sinkAttnListedF16 != IntPtr.Zero;
+
+        /// <summary>The most rows a <see cref="LaunchSinkAttentionListed"/> launch takes (its grid's y extent).</summary>
+        public const int SinkAttentionListedMaxRows = 65535;
+
+        /// <summary>
+        /// Attention with a sink logit per head over one shared K / V head's listed keys (<see cref="LaunchMaskCells"/>'s cells and
+        /// count of each row), each key's mask value added: q [rows, heads, d] at <paramref name="qRow"/> / <paramref name="qHead"/>
+        /// floats apart, k and v rows (F16 when <paramref name="half"/>, else F32) <paramref name="kPitch"/> / <paramref name="vPitch"/>
+        /// elements apart, mask [rows, nkv], out [rows, heads, d]. d a multiple of 32, at most 512.
+        /// </summary>
+        public void LaunchSinkAttentionListed(IntPtr q, IntPtr k, IntPtr v, IntPtr mask, IntPtr cells, IntPtr count, IntPtr sinks, IntPtr output,
+            int rows, int heads, int d, int nkv, long qRow, long qHead, long kPitch, long vPitch, float scale, bool half, IntPtr stream)
+        {
+            void** args = stackalloc void*[] { &q, &k, &v, &mask, &cells, &count, &sinks, &output, &heads, &d, &nkv, &qRow, &qHead, &kPitch, &vPitch, &scale };
+            CudaDriverApi.cuLaunchKernel(half ? _sinkAttnListedF16 : _sinkAttnListedF32, (uint)heads, (uint)rows, 1, 256, 1, 1, 0, stream,
+                (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
         /// <summary>ggml_top_k_mask over F32 (see the kernel's contract); <paramref name="score"/>, <paramref name="blocks"/>

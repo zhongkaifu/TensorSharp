@@ -421,12 +421,68 @@ namespace TensorSharp.Cuda
                 base.AddAttentionMask(scores, mask);
         }
 
-        /// <summary>A sink attention (a drafter's sink layers) on the generic products, after the held cache writes it may read.</summary>
+        /// <summary>A sink attention, after the held cache writes it may read: over one shared K / V head with an explicit mask
+        /// (DeepSeek V4.1's window and selection) on the listed keys (<see cref="TryListedSinkAttention"/>), else (a drafter's sink
+        /// layers, several KV heads) on the generic products.</summary>
         protected override Tensor FlashAttentionWithSinks(Tensor q, Tensor k, Tensor v, AttentionMask mask, float scale, Tensor sinks)
         {
             FlushHeldWrites();
+            if (TryListedSinkAttention(q, k, v, mask, scale, sinks, out Tensor listed)) return listed;
             return base.FlashAttentionWithSinks(q, k, v, mask, scale, sinks);
         }
+
+        /// <summary>
+        /// A sink attention whose rows keep a few of many keys of one shared K / V head (an explicit mask: DeepSeek V4.1's raw window
+        /// and its selection of compressed rows): each row's kept keys listed on the device (ts_graph_mask_cells, in column order),
+        /// then one block a head and row over its listed keys alone, each key's mask value added, the head's sink in the softmax,
+        /// all in F32 (ts_graph_sink_attn_listed: the legacy DeepSeek engine's ts_dsv4_attention_f32 arithmetic, the exact F32
+        /// attention V4.1 asks for). The generic products scored every query against every key of every head and joined the sink
+        /// column in copies of the whole score matrix (64 heads x a 2,048-row chunk x ~6,400 keys a layer). Nothing is read back,
+        /// so a recorded step replays it. False (the generic products run) for several KV heads, a value width other than the key's,
+        /// a width that is not a multiple of 32 up to 512, a mask that is not an explicit F32 one, or a module without the kernel.
+        /// </summary>
+        private bool TryListedSinkAttention(Tensor q, Tensor k, Tensor v, AttentionMask mask, float scale, Tensor sinks, out Tensor output)
+        {
+            output = null;
+            CudaGraphKernels kernels = Kernels;
+            if (ListedSinkAttentionDisabledForTests || kernels is not { TakesSinkAttentionListed: true } || !mask.HasTensor
+                || q.DimensionCount != 3 || k.DimensionCount != 3 || v.DimensionCount != 3 || k.Sizes[0] != 1 || v.Sizes[0] != 1)
+                return false;
+            int heads = (int)q.Sizes[0], nq = (int)q.Sizes[1], d = (int)q.Sizes[2], nkv = (int)k.Sizes[1];
+            if (d % 32 != 0 || d > 512 || k.Sizes[2] != d || v.Sizes[2] != d || v.Sizes[1] != nkv || nq < 1
+                || nq > CudaGraphKernels.SinkAttentionListedMaxRows || nkv < 1 || q.ElementType != DType.Float32 || q.Strides[2] != 1
+                || k.ElementType != v.ElementType || k.ElementType is not (DType.Float16 or DType.Float32) || k.Strides[2] != 1 || v.Strides[2] != 1
+                || q.Storage is not CudaStorage || k.Storage is not CudaStorage || v.Storage is not CudaStorage
+                || !AllF32OnDevice(sinks) || sinks.ElementCount() != heads)
+                return false;
+            bool half = k.ElementType == DType.Float16;
+            long kPitch = k.Strides[1], vPitch = v.Strides[1];
+            // The kernel reads a lane's dims of a 512-wide row in 16-byte loads.
+            long align = half ? 8 : 4;
+            if (d == 512 && (kPitch % align != 0 || vPitch % align != 0 || k.StorageOffset % align != 0 || v.StorageOffset % align != 0))
+                return false;
+            using Tensor m = Contiguous2(mask.Tensor, nq, nkv);
+            if (m == null) return false;
+            using Tensor sink = sinks.IsContiguous() ? sinks.CopyRef() : Ops.NewContiguous(sinks);
+            using var cells = new Tensor(Allocator, DType.Int32, (long)nq * nkv);
+            using var count = new Tensor(Allocator, DType.Int32, nq);
+            var result = new Tensor(Allocator, DType.Float32, nq, heads, d);
+            Launch(new[] { m, q, k, v, sink }, new[] { cells, count, result }, (kn, stream) =>
+            {
+                kn.LaunchMaskCells(Ptr(m), Ptr(cells), Ptr(count), nq, nkv, stream);
+                kn.LaunchSinkAttentionListed(Ptr(q), Ptr(k), Ptr(v), Ptr(m), Ptr(cells), Ptr(count), Ptr(sink), Ptr(result), nq, heads, d, nkv,
+                    q.Strides[1], q.Strides[0], kPitch, vPitch, scale, half, stream);
+            });
+            ListedSinkAttentions++;
+            output = result;
+            return true;
+        }
+
+        /// <summary>Sink attentions <see cref="TryListedSinkAttention"/> served (tests, probes).</summary>
+        internal long ListedSinkAttentions { get; private set; }
+
+        /// <summary>Tests: sink attentions run on the generic products (the reference the listed kernel is held to).</summary>
+        internal bool ListedSinkAttentionDisabledForTests { get; set; }
 
         /// <summary>
         /// Attention over cache windows with the per-op path's kernels: a decode row runs the GQA decode kernel

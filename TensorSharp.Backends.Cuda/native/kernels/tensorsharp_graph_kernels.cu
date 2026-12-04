@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include <float.h>
 
-#define TS_GRAPH_KERNELS_VERSION 39
+#define TS_GRAPH_KERNELS_VERSION 40
 
 extern "C" __global__ void ts_graph_caps(int* out)
 {
@@ -819,6 +819,158 @@ extern "C" __global__ void ts_graph_mask_cells(const float* __restrict__ mask, i
         __syncthreads();
     }
     if (threadIdx.x == 0) count[blockIdx.x] = (int)s_base;
+}
+
+// One key or value row's dims a lane owns (lane * dpl .. + dpl, dpl = D / 32 <= 16) as F32: two 16-byte loads a lane for 512
+// F16 dims (the legacy engine's reading), four for F32, scalar loads otherwise.
+__device__ __forceinline__ void ts_graph_lane_dims(const half* __restrict__ row, int lane, int dpl, float (&r)[16])
+{
+    const half* p = row + lane * dpl;
+    if (dpl == 16)
+    {
+        const int4 v0 = *(const int4*)p;
+        const int4 v1 = *(const int4*)(p + 8);
+        const half2* h0 = (const half2*)&v0;
+        const half2* h1 = (const half2*)&v1;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const float2 f0 = __half22float2(h0[j]);
+            const float2 f1 = __half22float2(h1[j]);
+            r[2 * j] = f0.x;
+            r[2 * j + 1] = f0.y;
+            r[8 + 2 * j] = f1.x;
+            r[8 + 2 * j + 1] = f1.y;
+        }
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) r[i] = i < dpl ? __half2float(p[i]) : 0.0f;
+}
+
+__device__ __forceinline__ void ts_graph_lane_dims(const float* __restrict__ row, int lane, int dpl, float (&r)[16])
+{
+    const float* p = row + lane * dpl;
+    if (dpl == 16)
+    {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const float4 v = *(const float4*)(p + 4 * j);
+            r[4 * j] = v.x;
+            r[4 * j + 1] = v.y;
+            r[4 * j + 2] = v.z;
+            r[4 * j + 3] = v.w;
+        }
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) r[i] = i < dpl ? p[i] : 0.0f;
+}
+
+// Attention with a sink logit per head over one shared K / V head's listed keys (ts_graph_mask_cells' cells and count of each
+// row), each key's mask value added to its score: a sparse attention whose rows keep a few of many keys (DeepSeek V4.1's
+// window and selection). The arithmetic of the legacy DeepSeek engine's ts_dsv4_attention_f32 (all F32: each of the 8 warps
+// takes every 8th key, its lanes the dims lane * D/32 .., an online softmax a warp, the warps merged with the sink); a row's
+// keys in column order. q [rows, H, D] at qRow / qHead floats apart, k and v rows kPitch / vPitch elements apart (v == k:
+// one load a key), mask [rows, nkv], out [rows, H, D] contiguous. Grid (H, rows), block 256; D a multiple of 32, at most 512.
+template <typename KT>
+__device__ __forceinline__ void ts_graph_sink_attn_listed(const float* __restrict__ q, const KT* __restrict__ k, const KT* __restrict__ v,
+    const float* __restrict__ mask, const int* __restrict__ cells, const int* __restrict__ count, const float* __restrict__ sinks,
+    float* __restrict__ out, int H, int D, int nkv, long long qRow, long long qHead, long long kPitch, long long vPitch, float scale)
+{
+    const int h = blockIdx.x, t = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, dpl = D >> 5;
+    const bool same = v == k && vPitch == kPitch;
+    const float* qr = q + t * qRow + h * qHead;
+    float qReg[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) qReg[i] = i < dpl ? qr[lane * dpl + i] : 0.0f;
+    const int n = count[t];
+    const int* list = cells + (size_t)t * nkv;
+    const float* mrow = mask + (size_t)t * nkv;
+    float m = -INFINITY, sum = 0.0f, acc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+    for (int i = warp; i < n; i += 8)
+    {
+        const int c = list[i];
+        float kReg[16], vReg[16];
+        ts_graph_lane_dims(k + c * kPitch, lane, dpl, kReg);
+        float part = 0.0f;
+#pragma unroll
+        for (int d = 0; d < 16; ++d) part += qReg[d] * kReg[d];
+        const float s = ts_graph_warp_sum(part) * scale + mrow[c];
+        if (s > m)
+        {
+            const float r = expf(m - s);
+            sum *= r;
+#pragma unroll
+            for (int d = 0; d < 16; ++d) acc[d] *= r;
+            m = s;
+        }
+        const float w = expf(s - m);
+        sum += w;
+        if (same)
+        {
+#pragma unroll
+            for (int d = 0; d < 16; ++d) acc[d] += w * kReg[d];
+        }
+        else
+        {
+            ts_graph_lane_dims(v + c * vPitch, lane, dpl, vReg);
+#pragma unroll
+            for (int d = 0; d < 16; ++d) acc[d] += w * vReg[d];
+        }
+    }
+    __shared__ float shAcc[8][512];
+    __shared__ float shM[8], shSum[8];
+#pragma unroll
+    for (int d = 0; d < 16; ++d)
+        if (d < dpl) shAcc[warp][lane * dpl + d] = acc[d];
+    if (lane == 0)
+    {
+        shM[warp] = m;
+        shSum[warp] = sum;
+    }
+    __syncthreads();
+    __shared__ float shTotM, shTotSum;
+    if (threadIdx.x == 0)
+    {
+        float M = sinks[h];
+        for (int w = 0; w < 8; ++w)
+            if (shM[w] > M) M = shM[w];
+        float S = expf(sinks[h] - M);
+        for (int w = 0; w < 8; ++w) S += shSum[w] * expf(shM[w] - M);
+        shTotM = M;
+        shTotSum = S;
+    }
+    __syncthreads();
+    const float M = shTotM, inv = 1.0f / shTotSum;
+    float* o = out + ((size_t)t * H + h) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x)
+    {
+        float x = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) x += shAcc[w][d] * expf(shM[w] - M);
+        o[d] = x * inv;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) ts_graph_sink_attn_listed_f16(const float* __restrict__ q, const half* __restrict__ k,
+    const half* __restrict__ v, const float* __restrict__ mask, const int* __restrict__ cells, const int* __restrict__ count,
+    const float* __restrict__ sinks, float* __restrict__ out, int H, int D, int nkv, long long qRow, long long qHead, long long kPitch,
+    long long vPitch, float scale)
+{
+    ts_graph_sink_attn_listed(q, k, v, mask, cells, count, sinks, out, H, D, nkv, qRow, qHead, kPitch, vPitch, scale);
+}
+
+extern "C" __global__ void __launch_bounds__(256) ts_graph_sink_attn_listed_f32(const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, const float* __restrict__ mask, const int* __restrict__ cells, const int* __restrict__ count,
+    const float* __restrict__ sinks, float* __restrict__ out, int H, int D, int nkv, long long qRow, long long qHead, long long kPitch,
+    long long vPitch, float scale)
+{
+    ts_graph_sink_attn_listed(q, k, v, mask, cells, count, sinks, out, H, D, nkv, qRow, qHead, kPitch, vPitch, scale);
 }
 
 // ggml_top_k_mask: out[r, c] = mask[r % maskRows, c] at the cells row r keeps, -inf elsewhere. Kept: each pick's cells
