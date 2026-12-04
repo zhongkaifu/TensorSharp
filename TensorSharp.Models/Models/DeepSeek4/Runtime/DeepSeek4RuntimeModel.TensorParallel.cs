@@ -4,6 +4,7 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
 using System.Collections.Generic;
 
 namespace TensorSharp.Models
@@ -47,6 +48,19 @@ namespace TensorSharp.Models
 
         /// <summary>Every rank's partial summed in F32, a prompt chunk's too.</summary>
         protected override bool ExactTensorParallelSums => true;
+
+        /// <summary>A group of the grouped output projection (<c>attn_output_a.{g}.weight</c>, a view of the checkpoint's) is read
+        /// by the rank whose heads it groups only: resident on that rank's device alone (the 1017's are 36 MB a layer, 1.4 GB on
+        /// every device if every rank kept every group).</summary>
+        protected override int RankReadingWeight(string name)
+        {
+            const string part = ".attn_output_a.";
+            int at = name.IndexOf(part, StringComparison.Ordinal);
+            if (at < 0 || !name.EndsWith(".weight", StringComparison.Ordinal) || Mesh is not { TensorParallel: > 1 } mesh) return -1;
+            int from = at + part.Length;
+            if (!int.TryParse(name.AsSpan(from, name.Length - ".weight".Length - from), out int group)) return -1;
+            return group / (_oGroups / mesh.TensorParallel);
+        }
 
         /// <summary>The output groups <paramref name="step"/> computes: every group on one device, a rank's share of them (its
         /// heads' groups, in order) under tensor parallelism.</summary>
