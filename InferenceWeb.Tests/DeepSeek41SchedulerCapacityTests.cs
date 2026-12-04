@@ -26,7 +26,6 @@ public sealed class DeepSeek41SchedulerCapacityTests : IDisposable
     [InlineData("deepseek41", true, false, true, 132)]
     [InlineData("DEEPSEEK41", true, false, true, 132)]
     [InlineData("deepseek41", true, false, false, 33)]
-    [InlineData("deepseek4", true, false, false, 33)]
     [InlineData("qwen35", true, false, false, 33)]
     [InlineData("deepseek41", false, false, true, 33)]
     [InlineData("deepseek41", true, true, true, 33)]

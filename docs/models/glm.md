@@ -167,7 +167,7 @@ has a separate distributed adapter for its hybrid KDA/MLA graph; see
 The native executor keeps every cache on the device, so a request's state is a
 native **slot** — a full set of per-layer MLA and indexer caches plus its own
 `n_past` — and binding a request to one is an active-slot switch that moves no
-KV bytes (`GlmDsaModel.PerSeqCache.cs`, the same contract DeepSeek V4 uses).
+KV bytes (`GlmDsaModel.PerSeqCache.cs`, the same contract DeepSeek V4.1 uses).
 Each slot's graphs are cached and captured independently, so concurrent
 requests replay their own captured CUDA graphs instead of rebuilding or
 replaying another request's baked cache addresses.
@@ -520,7 +520,7 @@ The host-side expert matmuls run on the executor's CPU worker pool. Its size is
 `TS_GLM_THREADS` (or min(cores, 32)) by default, and every usable CPU once
 `--n-cpu-moe` / `--cpu-moe` is on or no GPU is present; `--cpu-moe-threads N` then
 replaces it, on Linux as well, and a `TS_CPU_MOE_THREADS` exported before the
-process starts still wins over the flag — the same precedence as the DeepSeek V4
+process starts still wins over the flag — the same precedence as the DeepSeek V4.1
 executor. The load log prints the result as `[glm] CPU worker pool: threads=N,
 persistent=yes`.
 

@@ -48,7 +48,6 @@ namespace TensorSharp.Models.Architecture
             Inkling2Architecture.Descriptor,
             MuseGlimmerArchitecture.Descriptor,
             MuseSparkArchitecture.Descriptor,
-            DeepSeek4Architecture.Descriptor,
             DeepSeek41Architecture.Descriptor,
             GlmDsaArchitecture.Descriptor,
             GlmDsaArchitecture.FlashDescriptor,

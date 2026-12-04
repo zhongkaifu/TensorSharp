@@ -17,7 +17,7 @@ DRAFTS = {
     'gemma4-e4b-draft': 'gemma4-e4b', 'gemma4-26b-draft': 'gemma4-26b',
     'gemma4-12b-qat-draft': 'gemma4-12b', 'gemma4-26b-qat-draft': 'gemma4-26b-qat',
     'nemotron35-dspark': 'nemotron35', 'muse-dflash2': 'muse-glimmer',
-    'qwen38-27b-dflash2': 'qwen38-27b-nvfp4', 'deepseek4-dspark': 'deepseek4',
+    'qwen38-27b-dflash2': 'qwen38-27b-nvfp4',
 }
 MOE = {'gptoss20b', 'qwen36-moe-mtp', 'qwen35-35b', 'nemotron35',
        'nemotron-omni', 'gemma4-26b', 'gemma4-26b-qat', 'glm52', 'glm53', 'glm53-flash', 'qwen38'}
@@ -123,23 +123,7 @@ def build_plan(inventory, candidate_sha256, base, inventory_path, inventory_sha2
                     'Strict greedy tokens and finish reason match plain decode; preserve divergence as a failed parity gate.',
                     'Before/after native tokens and workload shapes match; warmed performance stays within the configured gate.'],
                 'scope': 'Solo learned drafting. Ngram tool/JSON rows do not imply learned-drafter composition; concurrency fallback is not engagement.'}
-        if target == 'deepseek4':
-            primary = primary_files(models[target])[0]
-            rows = str(base / 'results/native-complete/deepseek4-dspark/candidate.json')
-            item.update(status='capacity-review-required',
-                comparison='candidate plain-versus-draft only; original native baseline is not a qualified DeepSeek precision reference',
-                env={'CUDA_VISIBLE_DEVICES': '0,1,2', 'TENSORSHARP_TP_DEGREE': '1', 'TENSORSHARP_LAYER_SPLIT_DEGREE': '3'},
-                candidate_app=str(base / 'results/native-qualified-app/candidate'),
-                invocation_after_review=[str(base / 'dotnet/dotnet'), str(base / 'results/native-qualified-app/candidate/AgentTurnBench.dll'),
-                    '--model', primary['path'], '--backend', 'ggml_cuda', '--kv', 'f16', '--draft-model', draft['path'],
-                    '--scenarios', 'spec', '--spec-new', '256', '--warmup', '2', '--out', rows],
-                post_check=['{python}', str(base / 'repo/eng/validation/validate-speculative-rows.py'),
-                    '--rows', rows, '--output', rows + '.engagement.json'],
-                expected_native_sha256=candidate_sha256,
-                prerequisite='Prepare isolated candidate app, execute through checked_process with the pinned expected_native SHA, validate every measured draft row, and require actual 3-GPU layer placement. The raw invocation/post-check alone cannot qualify native binding or placement.',
-                unsupported_target='DeepSeek V4.1 refuses the V4 DSpark companion; this cell is V4 only.')
-        else:
-            item['command'] = command(target, 'gpu1-f16', 'spec,newchat,json', draft_id, draft['path'], True)
+        item['command'] = command(target, 'gpu1-f16', 'spec,newchat,json', draft_id, draft['path'], True)
         plan['drafters'].append(item)
     for target in ('qwen36-moe-mtp', 'qwen38-27b-nvfp4'):
         plan['drafters'].append({'id': target + '-embedded-mtp', 'target': target, 'status': 'prepared',

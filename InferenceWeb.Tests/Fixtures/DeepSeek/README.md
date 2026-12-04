@@ -7,6 +7,10 @@ Stage S0 of the unified-runtime migration (`docs/design/deepseek-unified.md`) fr
 runtime family can be held to them after the legacy code is deleted. `DeepSeekGoldens.cs` reads them and
 `DeepSeekFrozenGoldensTests` checks them.
 
+DeepSeek V4 (`deepseek4`) support was removed on 2026-12-04 (design D16). Its cases (`v4/*`, `v4-f32/*` on
+`Dsv4SyntheticFixture`) stay in the files only while stage S6's V4 DSpark gates read them (their drafter cases and the
+chunking spreads they are bounded by); they are deleted with V4 DSpark, and no legacy self-check runs the non-DSpark ones.
+
 * **Fixtures**, written in process at test time and held to the SHA-256 the outputs were frozen from:
   * `v4`: `Dsv4SyntheticFixture` (5 layers, compress ratios `[0, 4, 128, 4, 0]`: two CSA layers with the lightning indexer,
     one HCA layer, a hash-routed MoE layer, the hyper-connection head mixer);

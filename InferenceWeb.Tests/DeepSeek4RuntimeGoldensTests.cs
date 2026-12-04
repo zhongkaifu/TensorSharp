@@ -16,137 +16,33 @@ using Xunit.Abstractions;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// DeepSeek V4 on the shared decoder runtime (<see cref="DeepSeek4RuntimeModel"/>, stage S2 of docs/design/deepseek-unified.md)
-/// held to the legacy model's outputs frozen per lane in stage S0 (<see cref="DeepSeekGoldens"/>), per lane against that lane's
-/// frozen legacy (lanes are never compared with each other), with the gates of the design's section 6.1 and three allowances
-/// the measurements forced (each printed beside the design gate's own verdict):
+/// The section 6.1 gates of docs/design/deepseek-unified.md that hold a DeepSeek runtime family to the legacy model's outputs
+/// frozen per lane in stage S0 (<see cref="DeepSeekGoldens"/>), each lane against that lane's frozen legacy (lanes are never
+/// compared with each other): <see cref="VerifyCase"/> and its helpers, which the V4.1 classes and stage S6's DSpark gates run
+/// (<see cref="DeepSeek41RuntimeGoldensTests"/>, <see cref="DeepSeek41VisionRuntimeTests"/>, <see cref="DeepSeekRuntimeServingTests"/>,
+/// <see cref="DeepSeekRuntimeDsparkTests"/>). Stage S2 wrote them for DeepSeek V4, whose support was removed on 2026-12-04
+/// (design D16) with its runtime cases here; the class keeps its name until stage S11. The gates and the allowances the
+/// measurements forced (each printed beside the design gate's own verdict):
 /// <list type="bullet">
-/// <item>F32 fixture (<c>v4-f32</c>): every output within max(10 x the lane's legacy uneven-chunking spread, 1e-4) in relative
+/// <item>F32 fixtures (<c>-f32</c>): every output within max(10 x the lane's legacy uneven-chunking spread, 1e-4) in relative
 /// L2 and in largest difference over the largest frozen value - or, at an output where the legacy's own two CPU implementations
-/// (the managed executor and ggml_cpu) disagree by more, within twice their disagreement (the <c>sparse</c> case's last
-/// output: 1.41e-4 between the legacy's lanes, 1.43e-4 from the runtime);</item>
-/// <item>Q8_0 fixture (<c>v4</c>): the median output's relative L2 within the lane's legacy chunking spread; the argmax equal on
+/// (the managed executor and ggml_cpu) disagree by more, within twice their disagreement;</item>
+/// <item>Q8_0 fixtures: the median output's relative L2 within the lane's legacy chunking spread; the argmax equal on
 /// every output whose frozen top-2 margin is above the near-tie bound (2 x the spread x the largest logit); greedy tokens
 /// equal up to the first near-tie (teacher-forced on the frozen tokens, so the outputs after a parting still compare); at
 /// most two outputs or a tenth of them past 4x the spread (a router or indexer choice that flips inside the network, as
 /// every pair of the legacy's own lanes shows), none past 0.6. On the managed lane, whose legacy chunking spread is 0 by
 /// construction while any other implementation's Q8 activation rounding turns 1e-7 upstream into 1e-2 at the logits, the
 /// median gate is the runtime's distance from the exact arithmetic (dequantized weights times F32 rows) within 1.2x the
-/// legacy's (measured 1.06-1.16x: the shared executor takes integer Q8 dots for the prompt's expert groups where the legacy took
-/// float dots, DequantGroupMin);</item>
+/// legacy's (the shared executor takes integer Q8 dots for the prompt's expert groups where the legacy took float dots,
+/// DequantGroupMin);</item>
 /// <item>MLX (no legacy lane; its F32 products run at TF32 on M5): held to the managed lane's frozen values, F32 within twice
 /// the widest F32 distance between two frozen legacy lanes (2.1e-2), Q8_0 with the recorded cross-backend median 2.7e-2.</item>
 /// </list>
-/// The runtime's own chunking spread (the long prompt in one call against uneven calls) is measured per lane and printed, and
-/// a rewind within the compressors' reach is checked bit for bit against a fresh prefill.
 /// </summary>
-public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDisposable
+internal static class DeepSeek4RuntimeGoldensTests
 {
-    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-dsv4-runtime-" + Guid.NewGuid().ToString("N"));
-
-    public void Dispose()
-    {
-        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-    }
-
-    /// <summary>The V4 cases (the runtime family is V4's; V4.1 is stage S3's; DSpark's are DeepSeekRuntimeDsparkTests').</summary>
-    public static TheoryData<string> V4Cases()
-    {
-        var data = new TheoryData<string>();
-        foreach (var c in DeepSeekGoldens.Cases.Where(c => !DeepSeekGoldens.IsV41(c.Fixture) && !c.Drafter)) data.Add(c.Name);
-        return data;
-    }
-
     internal static DeepSeekGoldens.CaseSpec Spec(string name) => DeepSeekGoldens.Cases.Single(c => c.Name == name);
-
-    /// <summary>Runs <paramref name="script"/> on the runtime family over <paramref name="fixture"/>'s checkpoint on
-    /// <paramref name="backend"/>.</summary>
-    internal static (string FixtureSha, DeepSeekGoldens.Result Result) RunRuntime(string fixture, BackendType backend, string dir,
-        Func<ModelBase, DeepSeekGoldens.Result> script)
-    {
-        Directory.CreateDirectory(dir);
-        string path = DeepSeekGoldens.WriteFixture(fixture, dir);
-        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
-        using ModelBase model = DeepSeek4Architecture.CreateRuntimeModel(path, backend);
-        Assert.IsType<DeepSeek4RuntimeModel>(model);
-        return (MuseGlimmerGoldens.FileSha(path), script(model));
-    }
-
-    // ---------------------------------------------------------------- the lanes
-
-    [Theory]
-    [MemberData(nameof(V4Cases))]
-    public void RuntimeOnTheManagedBackendMatchesFrozenLegacy(string caseName) => Verify(BackendType.Cpu, caseName);
-
-    [GgmlTheory(BackendType.GgmlCpu)]
-    [MemberData(nameof(V4Cases))]
-    public void RuntimeOnGgmlCpuMatchesFrozenLegacy(string caseName) => Verify(BackendType.GgmlCpu, caseName);
-
-    [GgmlTheory(BackendType.GgmlMetal)]
-    [MemberData(nameof(V4Cases))]
-    public void RuntimeOnGgmlMetalMatchesFrozenLegacy(string caseName) => Verify(BackendType.GgmlMetal, caseName);
-
-    [GgmlTheory(BackendType.GgmlCuda)]
-    [MemberData(nameof(V4Cases))]
-    public void RuntimeOnGgmlCudaMatchesFrozenLegacy(string caseName) => Verify(BackendType.GgmlCuda, caseName);
-
-    [GgmlTheory(BackendType.GgmlVulkan)]
-    [MemberData(nameof(V4Cases))]
-    public void RuntimeOnGgmlVulkanMatchesFrozenLegacy(string caseName) => Verify(BackendType.GgmlVulkan, caseName);
-
-    /// <summary>The V4 cases the legacy direct-CUDA engine served (it refuses the F32 fixtures' F32 routed experts).</summary>
-    public static TheoryData<string> V4CasesOnDirectCuda()
-    {
-        var data = new TheoryData<string>();
-        foreach (var c in DeepSeekGoldens.Cases.Where(c => !DeepSeekGoldens.IsV41(c.Fixture) && !c.Drafter && c.RunsOn(BackendType.Cuda))) data.Add(c.Name);
-        return data;
-    }
-
-    [CudaTheory]
-    [MemberData(nameof(V4CasesOnDirectCuda))]
-    public void RuntimeOnDirectCudaMatchesFrozenLegacy(string caseName) => Verify(BackendType.Cuda, caseName);
-
-    /// <summary>MLX is a new lane (legacy had none): held to the managed lane's frozen outputs with the recorded cross-backend
-    /// expectation.</summary>
-    [MlxTheory]
-    [MemberData(nameof(V4Cases))]
-    public void RuntimeOnMlxMatchesFrozenLegacyWithinTheCrossBackendSpread(string caseName) => Verify(BackendType.Mlx, caseName);
-
-    /// <summary>The runtime's own chunking spread on each lane this process runs (printed; the gates may tighten from it).</summary>
-    [Theory]
-    [InlineData("cpu", "v4-f32")]
-    [InlineData("cpu", "v4")]
-    public void RuntimeChunkingSpreadOnTheManagedBackend(string backend, string fixture) => ReportChunkingSpread(DeepSeekGoldens.BackendTypeOf(backend), fixture);
-
-    [GgmlTheory(BackendType.GgmlCpu)]
-    [InlineData("v4-f32")]
-    [InlineData("v4")]
-    public void RuntimeChunkingSpreadOnGgmlCpu(string fixture) => ReportChunkingSpread(BackendType.GgmlCpu, fixture);
-
-    [GgmlTheory(BackendType.GgmlMetal)]
-    [InlineData("v4-f32")]
-    [InlineData("v4")]
-    public void RuntimeChunkingSpreadOnGgmlMetal(string fixture) => ReportChunkingSpread(BackendType.GgmlMetal, fixture);
-
-    [MlxTheory]
-    [InlineData("v4-f32")]
-    [InlineData("v4")]
-    public void RuntimeChunkingSpreadOnMlx(string fixture) => ReportChunkingSpread(BackendType.Mlx, fixture);
-
-    [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData("v4-f32")]
-    [InlineData("v4")]
-    public void RuntimeChunkingSpreadOnGgmlCuda(string fixture) => ReportChunkingSpread(BackendType.GgmlCuda, fixture);
-
-    [GgmlTheory(BackendType.GgmlVulkan)]
-    [InlineData("v4-f32")]
-    [InlineData("v4")]
-    public void RuntimeChunkingSpreadOnGgmlVulkan(string fixture) => ReportChunkingSpread(BackendType.GgmlVulkan, fixture);
-
-    [CudaTheory]
-    [InlineData("v4-f32")]
-    [InlineData("v4")]
-    public void RuntimeChunkingSpreadOnDirectCuda(string fixture) => ReportChunkingSpread(BackendType.Cuda, fixture);
 
     // ---------------------------------------------------------------- the gates
 
@@ -169,9 +65,6 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         }
         return worst;
     }
-
-    private void Verify(BackendType backend, string caseName)
-        => VerifyCase(output, backend, caseName, caseName, (fixture, b, script) => RunRuntime(fixture, b, _dir, script));
 
     /// <summary>A runtime family's run of a case's script on a backend: the fixture's SHA-256 and the outputs.</summary>
     internal delegate (string FixtureSha, DeepSeekGoldens.Result Result) RuntimeRun(string fixture, BackendType backend,
@@ -380,47 +273,6 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         return result;
     }
 
-    /// <summary>A rewind within the compressors' reach (their state rings reach as far as the raw rings: DeepSeekRuntimeServingTests
-    /// holds the far rewinds and the refusal past the reach) and the rows again leave the caches a fresh prefill of the same tokens
-    /// in the same calls leaves: the outputs after it are the fresh run's (the stale rows past the rewind are never read).</summary>
-    [Theory]
-    [InlineData("v4-f32")]
-    [InlineData("v4")]
-    public void RewindWithinTheCompressorsReachEqualsAFreshPrefill(string fixture)
-    {
-        int[] t = DeepSeekGoldens.Tokens(310, 0x85EBCA6Bu);
-        int[] extra = DeepSeekGoldens.Tokens(4, 0xC2B2AE35u);
-        DeepSeekGoldens.Result Run(ModelBase model, bool rewind)
-        {
-            model.ResetKVCache();
-            var outputs = new List<float[]>();
-            if (rewind)
-            {
-                model.Forward(t[..300]);
-                foreach (int e in extra) model.Forward(new[] { e });
-                Assert.True(model.TryTruncateKVCache(300), "the rewind to 300 was refused");
-                outputs.Add((float[])model.Forward(t[300..302]).Clone());
-            }
-            else
-            {
-                model.Forward(t[..300]);
-                outputs.Add((float[])model.Forward(t[300..302]).Clone());
-            }
-            for (int i = 302; i < 310; i++) outputs.Add((float[])model.Forward(new[] { t[i] }).Clone());
-            return new DeepSeekGoldens.Result(outputs);
-        }
-        var fresh = RunRuntime(fixture, BackendType.Cpu, _dir, m => Run(m, rewind: false)).Result;
-        var rewound = RunRuntime(fixture, BackendType.Cpu, _dir, m => Run(m, rewind: true)).Result;
-        double worst = 0;
-        for (int i = 0; i < fresh.Outputs.Count; i++)
-        {
-            var (l2, max) = MuseGlimmerGoldens.Distance(fresh.Outputs[i], rewound.Outputs[i]);
-            worst = Math.Max(worst, Math.Max(l2, max));
-        }
-        output.WriteLine($"{fixture}: rewind 304 -> 300 (after 4 other rows), then 10 rows, vs a fresh prefill: worst {worst:E3}");
-        Assert.True(worst <= 1e-6, $"{fixture}: the rewound cache answers {worst:E3} from a fresh one");
-    }
-
     internal static (int Top, float Margin) TopMargin(float[] row)
     {
         int top = DeepSeekGoldens.ArgMax(row);
@@ -438,26 +290,5 @@ public sealed class DeepSeek4RuntimeGoldensTests(ITestOutputHelper output) : IDi
         var outputs = new List<float[]> { (float[])model.Forward(t).Clone() };
         foreach (int token in frozenTokens) outputs.Add((float[])model.Forward(new[] { token }).Clone());
         return new DeepSeekGoldens.Result(outputs, frozenTokens);
-    }
-
-    private void ReportChunkingSpread(BackendType backend, string fixture)
-    {
-        var whole = RunRuntime(fixture, backend, _dir, Spec($"{fixture}/sparse").Script).Result;
-        var split = RunRuntime(fixture, backend, _dir, Spec($"{fixture}/steps-uneven").Script).Result;
-        int skip = split.Outputs.Count - whole.Outputs.Count;
-        double l2 = 0, max = 0;
-        int bitEqual = 0;
-        for (int i = 0; i < whole.Outputs.Count; i++)
-        {
-            var (a, b) = MuseGlimmerGoldens.Distance(whole.Outputs[i], split.Outputs[skip + i]);
-            l2 = Math.Max(l2, a);
-            max = Math.Max(max, b);
-            if (MuseGlimmerGoldens.Sha(whole.Outputs[i]) == MuseGlimmerGoldens.Sha(split.Outputs[skip + i])) bitEqual++;
-        }
-        string lane = DeepSeekGoldens.LaneKey(backend);
-        double legacy = backend == BackendType.Mlx || DeepSeekGoldens.Find($"{fixture}/sparse", lane) == null ? double.NaN
-            : LegacyChunkingSpread(lane, fixture);
-        output.WriteLine($"runtime chunking spread {fixture} on {lane}: worst relL2 {l2:E3}, largest difference {max:E3}, " +
-            $"{bitEqual}/{whole.Outputs.Count} bit-equal; legacy's {legacy:E3}");
     }
 }

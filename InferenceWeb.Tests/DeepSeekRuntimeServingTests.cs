@@ -5,7 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
-// DeepSeek V4 and V4.1 serving on the shared runtime (stage S4 of docs/design/deepseek-unified.md): the unified step's
+// DeepSeek V4.1 serving on the shared runtime (stage S4 of docs/design/deepseek-unified.md): the unified step's
 // per-request slots over every DeepSeek state (the raw rings, the compressed and indexer caches, the compressor rings, V4.1's
 // Engram history and a row replay's skipped spans), token-batched decode of any width, the slot engine's prompt chunks as calls
 // of V4.1's YOCO replay, rewinds as far as the rings reach, the prefix cache (truncation the model decides, prompt-end
@@ -43,8 +43,6 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     private StandardDecoderModel Create(string fixture, BackendType backend, bool yoco = false, int stages = 1, bool? engramOnHost = null)
     {
         string path = Fixture(fixture);
-        if (!DeepSeekGoldens.IsV41(fixture))
-            return (StandardDecoderModel)DeepSeek4Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: stages);
         DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
         DeepSeek41RuntimeModel.EngramOnHostForTests.Value = engramOnHost;
         try { return (StandardDecoderModel)DeepSeek41Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: stages); }
@@ -67,9 +65,9 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         _ => throw new ArgumentOutOfRangeException(nameof(executor)),
     };
 
-    /// <summary>A prompt long enough to cross the fixture's sparse budgets: V4's CSA selection (past 128 positions) and its
-    /// HCA rows; V4.1's ratio-1 selection (past 512) and its candidate filter (past 520).</summary>
-    private static int LongPrompt(string fixture) => DeepSeekGoldens.IsV41(fixture) ? 560 : 300;
+    /// <summary>A prompt long enough to cross the fixture's sparse budgets: V4.1's ratio-1 selection (past 512) and its
+    /// candidate filter (past 520).</summary>
+    private static int LongPrompt(string fixture) => 560;
 
     private static int[] Tokens(int count, uint seed) => DeepSeekGoldens.Tokens(count, seed);
 
@@ -82,7 +80,6 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// (class R, no truncation). A rewind reaches as far back on the compressed layers as on the raw rings: the 768-cell rings
     /// keep the 127 positions before a target and 641 rewound ones; one past that is refused.</summary>
     [Theory]
-    [InlineData("v4")]
     [InlineData("v41")]
     public void TheFamiliesServeOnSlotsAndRewindAsFarAsTheRings(string fixture)
     {
@@ -122,16 +119,13 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// filter included; then 12 fed decode tokens) has the same logits beside other requests as beside copies of itself, at
     /// every step. A leak between sequences (a slot's ring, compressed cache, compressor ring, Engram history, mask or selection
     /// read by another) fails this on every executor, whatever the executor's batched rows round like.
-    /// <para>On MLX a routed product whose routes the host gives (a prompt step past 16 rows; V4's hash-routed layer, whose routes
-    /// are the tokens') runs per expert over the rows routed to it, so a row's bits there depend on which experts its companions
-    /// picked (that product's shape), not on their values: the prompts are each a step of their own there and the decode steps
-    /// batched, bit for bit on V4.1 (every route read on the device) and within MLX's chunking spread on V4; the batched prompt
-    /// step is held to MLX's chunking spread.</para>
+    /// <para>On MLX a routed product whose routes the host gives (a prompt step past 16 rows) runs per expert over the rows
+    /// routed to it, so a row's bits there depend on which experts its companions picked (that product's shape), not on their
+    /// values: the prompts are each a step of their own there and the decode steps batched, bit for bit (every route read on the
+    /// device); the batched prompt step is held to MLX's chunking spread.</para>
     /// </summary>
     [Theory]
-    [InlineData("v4", "managed")]
     [InlineData("v41", "managed")]
-    [InlineData("v4", "ggml")]
     [InlineData("v41", "ggml")]
     public void ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItself(string fixture, string executor)
         => AssertRowsIndependentOfCompanions(fixture, BackendOf(executor), promptsApart: false);
@@ -139,7 +133,6 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// <summary>The same over two whole-layer stages (--layer-split, the VMs' placement) on the managed executor: each stage's
     /// graph runs every sequence's rows, V4.1's stage carry and KV-source mirrors per sequence.</summary>
     [Theory]
-    [InlineData("v4")]
     [InlineData("v41")]
     public void ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItselfOverStages(string fixture)
         => AssertRowsIndependentOfCompanions(fixture, BackendType.Cpu, promptsApart: false, stages: 2);
@@ -147,7 +140,6 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// <summary>The same over two whole-layer stages on ggml_cuda, a device each (the VMs' --layer-split): each stage's graph
     /// runs every sequence's rows with V4.1's stage carry and KV-source mirrors per sequence.</summary>
     [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
-    [InlineData("v4")]
     [InlineData("v41")]
     public void ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItselfOverCudaStages(string fixture)
         => AssertRowsIndependentOfCompanions(fixture, BackendType.GgmlCuda, promptsApart: false, stages: 2);
@@ -162,11 +154,10 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         => AssertRowsIndependentOfCompanions("v41", BackendOf(executor), promptsApart: false, stages: stages, engramOnHost: true);
 
     [MlxTheory]
-    [InlineData("v4")]
     [InlineData("v41")]
     public void ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItselfOnMlx(string fixture)
     {
-        AssertRowsIndependentOfCompanions(fixture, BackendType.Mlx, promptsApart: true, bound: DeepSeekGoldens.IsV41(fixture) ? 0 : MlxQ8ChunkingSpread);
+        AssertRowsIndependentOfCompanions(fixture, BackendType.Mlx, promptsApart: true, bound: 0);
         AssertRowsIndependentOfCompanions(fixture, BackendType.Mlx, promptsApart: false, bound: MlxQ8ChunkingSpread);
     }
 
@@ -236,11 +227,8 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// the design's F32 bound on the managed lane).
     /// </summary>
     [Theory]
-    [InlineData("v4-f32", "managed")]
     [InlineData("v41-f32", "managed")]
-    [InlineData("v4", "managed")]
     [InlineData("v41", "managed")]
-    [InlineData("v4", "ggml")]
     [InlineData("v41", "ggml")]
     [InlineData("v41-bf16", "managed")]
     [InlineData("v41-bf16", "ggml")]
@@ -297,7 +285,6 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// (S5's); the GPU lanes are held to ten times their chunking spread here, which only a wrong row would cross.
     /// </summary>
     [Theory]
-    [InlineData("v4")]
     [InlineData("v41")]
     [InlineData("v41-bf16")]
     public void ARowBesideAPromptChunkOrInShortBatchedPromptsAnswersAsAlone(string fixture)
@@ -395,15 +382,12 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// 16-row multiples, whatever the tensors hold).
     /// </summary>
     [Theory]
-    [InlineData("v4", "managed")]
     [InlineData("v41", "managed")]
-    [InlineData("v4", "ggml")]
     [InlineData("v41", "ggml")]
     public void CachesGrowingMidSequenceGiveThePresizedLogits(string fixture, string executor)
         => AssertGrowthIsExact(fixture, BackendOf(executor));
 
     [MlxTheory]
-    [InlineData("v4")]
     [InlineData("v41")]
     public void CachesGrowingMidSequenceGiveThePresizedLogitsOnMlx(string fixture) => AssertGrowthIsExact(fixture, BackendType.Mlx);
 
@@ -461,11 +445,7 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// near-tie where a backend's batched rows round apart from lone ones (the alone run's top-two gap at the parting).
     /// </summary>
     [Theory]
-    [InlineData("v4", "managed", 4)]
     [InlineData("v41", "managed", 4)]
-    [InlineData("v4", "ggml", 2)]
-    [InlineData("v4", "ggml", 4)]
-    [InlineData("v4", "ggml", 8)]
     [InlineData("v41", "ggml", 2)]
     [InlineData("v41", "ggml", 4)]
     [InlineData("v41", "ggml", 8)]
@@ -474,13 +454,11 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
 
     /// <summary>The same over two whole-layer stages on the managed executor (the VMs' --layer-split serving).</summary>
     [Theory]
-    [InlineData("v4", 4)]
     [InlineData("v41", 4)]
     public Task ConcurrentRequestsMatchSequentialOnesOverStages(string fixture, int concurrency)
         => AssertConcurrentMatchesSequential(fixture, BackendType.Cpu, concurrency, stages: 2);
 
     [MlxTheory]
-    [InlineData("v4", 4)]
     [InlineData("v41", 4)]
     public Task ConcurrentRequestsMatchSequentialOnesOnMlx(string fixture, int concurrency)
         => AssertConcurrentMatchesSequential(fixture, BackendType.Mlx, concurrency);
@@ -603,11 +581,8 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// and 8 decode steps. Exact prefill (V4.1's YOCO off), so the fresh run's calls are the rewound run's.
     /// </summary>
     [Theory]
-    [InlineData("v4", "managed")]
     [InlineData("v41", "managed")]
-    [InlineData("v4-f32", "managed")]
     [InlineData("v41-f32", "managed")]
-    [InlineData("v4", "ggml")]
     [InlineData("v41", "ggml")]
     public void RewindsAsFarAsTheRingsEqualAFreshPrefill(string fixture, string executor)
     {
@@ -830,10 +805,8 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// checkpoint file another model instance reads back - continues exactly as a fresh run of the same calls.
     /// </summary>
     [Theory]
-    [InlineData("v4", "managed", false)]
     [InlineData("v41", "managed", false)]
     [InlineData("v41", "managed", true)]
-    [InlineData("v4", "ggml", false)]
     [InlineData("v41", "ggml", true)]
     public void CheckpointsPastTheRingsContinueExactly(string fixture, string executor, bool yoco)
     {
@@ -844,7 +817,6 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     }
 
     [MlxTheory]
-    [InlineData("v4")]
     [InlineData("v41")]
     public void CheckpointsPastTheRingsContinueExactlyOnMlx(string fixture)
     {
@@ -916,12 +888,9 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// fixtures' products, and V4.1's YOCO replay, depend on them).
     /// </summary>
     [Theory]
-    [InlineData("v4", "managed", "plain", false)]
-    [InlineData("v4", "managed", "thinking", false)]
     [InlineData("v41", "managed", "plain", false)]
     [InlineData("v41", "managed", "thinking", false)]
     [InlineData("v41", "managed", "thinking", true)]
-    [InlineData("v4", "ggml", "thinking", false)]
     [InlineData("v41", "ggml", "thinking", true)]
     public Task FollowUpTurnsReuseTheirConversation(string fixture, string executor, string mode, bool yoco)
         => AssertMultiTurn(fixture, BackendOf(executor), mode == "thinking", yoco);
@@ -978,7 +947,6 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// its slot took at the last prompt boundary.
     /// </summary>
     [Theory]
-    [InlineData("v4", "ggml")]
     [InlineData("v41", "ggml")]
     public async Task AThinkingTurnPastTheRingsReachReusesItsPromptFromTheCheckpoint(string fixture, string executor)
     {
