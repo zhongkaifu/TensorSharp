@@ -44,6 +44,7 @@ namespace TensorSharp.Models
             public bool Spare;                     // made ahead of a request (no recordings bind it yet), see ReplenishSpareSlot
             public Tensor DraftCarry;              // the trunk's last followed row's stream (the next followed row's input)
             public long RetainedAt;                // when it entered the retained set (the oldest goes first under pressure)
+            public bool DeviceCopiesDropped;       // DropIdleSlotDeviceCopies dropped its device copies: its next graph uploads them again
             /// <summary>A block drafter's KV ring as a slot (StandardDecoderModel.BlockDraft.cs): no request owns it, it holds no
             /// recurrent state, and its steps' inputs are functions of their positions alone, so a step kept over it may run at
             /// any position (<see cref="GraphStep.TryRebase"/>).</summary>
@@ -494,7 +495,7 @@ namespace TensorSharp.Models
         /// <summary>Device bytes a slot of <paramref name="capacity"/> tokens takes, with its margin; -1 before the first
         /// slot was measured.</summary>
         private long SlotDeviceBytes(int capacity)
-            => _slotStateBytes < 0 ? -1 : _slotBytesPerToken * capacity + _slotStateBytes + SlotExtraBytes;
+            => _slotStateBytes < 0 ? -1 : _slotBytesPerToken * capacity + _slotStateBytes + SlotMarginBytes;
 
         /// <summary>
         /// Whether device memory bounds how many requests hold slots: Metal's working set, one ggml_cuda GPU, or every GPU of
@@ -510,6 +511,20 @@ namespace TensorSharp.Models
 
         /// <summary>The device memory kept free beside the slots: the larger of 1 GB and 1/32 of it.</summary>
         private static long DeviceHeadroom(long totalBytes) => Math.Max(1L << 30, totalBytes / 32);
+
+        /// <summary>
+        /// What a new request's slot leaves free beside it (<see cref="DeviceHeadroom"/>), and the margin it is charged beside its
+        /// caches and states (<see cref="SlotExtraBytes"/>). On ggml_cuda both are smaller: 512 MB (or 1/48 of the device) and
+        /// 64 MB. The margins were Metal's, and on CUDA they guarded against ggml-cuda aborting on a full device. The graph
+        /// builder now refuses a run or an arena that would find the device short (ggml_ops_graph_builder.cpp: the step then
+        /// fails as a compute allocation and runs in smaller pieces). Under the 1 GB headroom and the 256 MB margin,
+        /// Qwen4-35B-A3B NVFP4 on a 24 GB A5000 (21.9 GB of weights) held 3 requests at once after 16K-token prompts: 188 tok/s
+        /// at 16 streams, where llama.cpp kept 16 slots on the same card.
+        /// </summary>
+        private long SlotHeadroom(long totalBytes) => _backend == BackendType.GgmlCuda ? Math.Max(512L << 20, totalBytes / 48) : DeviceHeadroom(totalBytes);
+
+        /// <inheritdoc cref="SlotHeadroom"/>
+        private long SlotMarginBytes => _backend == BackendType.GgmlCuda ? 64L << 20 : SlotExtraBytes;
 
         /// <summary>The device's free and total bytes (the GGML backend's report; tests substitute their own).</summary>
         internal Func<(long Free, long Total)?> DeviceMemoryProbe { get; set; } = GgmlDeviceMemory;
@@ -539,7 +554,7 @@ namespace TensorSharp.Models
         {
             if (needBytes <= 0 || DeviceMemoryProbe() is not { } memory) return 0;
             long reserved = GgmlReservedBytes;
-            long Short((long Free, long Total) m) => Math.Max(0, needBytes + DeviceHeadroom(m.Total) + reserved - m.Free);
+            long Short((long Free, long Total) m) => Math.Max(0, needBytes + SlotHeadroom(m.Total) + reserved - m.Free);
             long deficit = Short(memory);
             if (deficit > 0 && GgmlBasicOps.ReleaseKeptArenas() > 0 && DeviceMemoryProbe() is { } after)
                 deficit = Short(after);
@@ -565,8 +580,8 @@ namespace TensorSharp.Models
                 foreach (var (stage, rank, perToken, states) in _slotShares)
                 {
                     if (MeshDeviceMemory(stage, rank) is not { } m) continue;
-                    long need = perToken * capacity + states + SlotExtraBytes;
-                    worst = Math.Max(worst, need + DeviceHeadroom(m.Total) - m.Free);
+                    long need = perToken * capacity + states + SlotMarginBytes;
+                    worst = Math.Max(worst, need + SlotHeadroom(m.Total) - m.Free);
                 }
                 return worst;
             }
@@ -624,6 +639,7 @@ namespace TensorSharp.Models
                             foreach (RecurrentState state in layer)
                                 if (state != null)
                                     foreach (Tensor t in state.HostTensors) InvalidateTensorDeviceCache(t);
+                slot.DeviceCopiesDropped = true;
                 dropped++;
             }
             if (dropped > 0) ClearGraphCache();
@@ -658,7 +674,12 @@ namespace TensorSharp.Models
         /// the scheduler re-queues). A lone request always gets its slot.</summary>
         private void EnsureDeviceRoomForSlot(string requestId, int capacity)
         {
-            if (!AdmitsSlotsByDeviceMemory || _slots == null || _slots.Count == 0 || (_slotPool?.Count ?? 0) > 0) return;
+            // A pooled slot whose device copies stand costs the device nothing; one whose copies were dropped uploads them again
+            // on its next graph, so it is admitted as a new slot is. Taken unchecked, such slots filled the device: Qwen4-35B-A3B
+            // on a 24 GB A5000, eight new requests after a 16K-token prompt took eight pooled slots, their uploads found no
+            // memory, and the first step failed and retried (1.7 s to the first token); a later wave aborted in ggml-cuda.
+            if (!AdmitsSlotsByDeviceMemory || _slots == null || _slots.Count == 0
+                || _slotPool?.Exists(p => !p.DeviceCopiesDropped) == true) return;
             long need = SlotDeviceBytes(capacity);
             long deficit = SlotDeficit(capacity);
             if (deficit > 0)
@@ -763,6 +784,7 @@ namespace TensorSharp.Models
             Slot pooled = _slotPool[pick];
             if (mustFit && pooled.Capacity < tokens) return null;
             _slotPool.RemoveAt(pick);
+            pooled.DeviceCopiesDropped = false;   // its next graph uploads what it binds
             pooled.Spare = false;
             pooled.Length = 0;
             pooled.DraftStart = 0;
@@ -1271,6 +1293,18 @@ namespace TensorSharp.Models
                     // The halves pass the same checks the whole did, so each runs or throws: none declines.
                     return ForwardPart(0, half) && ForwardPart(half, requestIds.Count - half);
                 }
+                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count == 1
+                                                              && chunks[0]?.Length >= 2 * MinMemoryPromptStepRows)
+                {
+                    // A lone prompt chunk whose compute buffer does not fit beside its slot (nothing of it ran: a graph's
+                    // build allocates before it runs) runs in quarter steps, and the prompt's later chunks take that size
+                    // (MemoryPromptStepCap). A 128K-token prompt of Qwen4-35B-A3B on a 24 GB A5000: its slot left no room
+                    // for a 4,096-row step's ~1 GB arena, and the request failed.
+                    FreeGraphMemory();
+                    int rows = Math.Max(MinMemoryPromptStepRows, chunks[0].Length / 4 / MinMemoryPromptStepRows * MinMemoryPromptStepRows);
+                    _memoryPromptStepCap = rows;
+                    return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, rows);
+                }
             }
 
             bool ForwardPart(int from, int count)
@@ -1413,6 +1447,16 @@ namespace TensorSharp.Models
             }
             return true;
         }
+
+        /// <summary>The fewest rows a lone prompt step is cut to when its compute does not fit (<see cref="MemoryPromptStepCap"/>).</summary>
+        private const int MinMemoryPromptStepRows = 256;
+
+        /// <summary>The rows a lone prompt's steps take after one of its chunks did not fit the device (0: none): the step
+        /// that ran in quarter steps sets it, the next prompt's first step clears it (PreferredSoloPrefillTokens).</summary>
+        private int _memoryPromptStepCap;
+
+        /// <summary>See <see cref="_memoryPromptStepCap"/>.</summary>
+        internal int MemoryPromptStepCap => _memoryPromptStepCap;
 
         /// <summary>Frees the device memory a step can do without: the cached graphs, the kept arenas and the idle slots'
         /// device copies.</summary>

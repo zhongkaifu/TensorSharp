@@ -442,6 +442,21 @@ namespace TensorSharp.Graph
         /// the same), K and V cast to F16, an F32-accumulated flash attention. A tensor executor serves it as the retired direct
         /// Wan DiT ran it: q and k rotated in place, then its attention (a streaming kernel, or chunked GEMMs past 100 GFLOP).</summary>
         PairRotaryAttention = 49,
+        /// <summary>Several sequences' one-row causal convolutions of one gated delta-net layer (a decode step of several
+        /// sequences, each on its own conv window): per sequence the concatenation of its window [taps - 1, channels] with its
+        /// row, the <see cref="GraphOp.SsmConv"/>, and the window advanced past the row (a copy of the concatenation's last
+        /// taps - 1 rows into the window, an effect); the sequences' results concatenated along the rows. Inputs: x
+        /// [channels, n] (each sequence's row, at any row stride), the kernel [taps, channels], then each sequence's window, in
+        /// order. Result: [channels, n] (no activation). An executor may run every sequence's in one dispatch, advancing the
+        /// windows in place.</summary>
+        DeltaNetDecodeConvs = 50,
+        /// <summary>Several sequences' one-row delta-rule steps of one gated delta-net layer (a decode step, each sequence on its
+        /// own state): per sequence its <see cref="GraphOp.GatedDeltaNet"/> over its row of q, k, v, g and beta and its state,
+        /// the new state copied back (an effect); the outputs side by side. Inputs: q, k [dk, kHeads, 1, n], v [dv, vHeads, 1,
+        /// n], g, beta [1, vHeads, 1, n] (each sequence's at any stride), then each sequence's state [dk, dv, vHeads], in
+        /// order. Result: [dv, vHeads, n]. An executor may run every sequence's in one dispatch, updating the states in place;
+        /// each sequence's values are its op's.</summary>
+        DeltaNetDecodeScans = 51,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

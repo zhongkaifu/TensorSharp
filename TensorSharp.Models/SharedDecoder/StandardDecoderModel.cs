@@ -713,6 +713,7 @@ namespace TensorSharp.Models
                 InitRecurrentStates();
                 if (IsGgmlBackend)
                     PlanExpertPlacement();
+                RefuseHostServedExpertScales();
                 StartHostWarm();
                 PreReplicateNormWeights();
                 Console.WriteLine($"  Placement: {_mesh.Describe()} (shared decoder runtime).");

@@ -1879,6 +1879,7 @@ namespace tsg
 
     // Free the cached reuse gallocr (called from TSGgml_Shutdown / backend reset).
     void free_reuse_gallocr();
+    long long release_moe_stream_gallocr();
     // Free every thread's cached prefill-attention and paged-attention sessions
     // (defined in ggml_ops_norm_attn.cpp and ggml_ops_paged_attention.cpp; called
     // from TSGgml_ClearHostBufferCache and TSGgml_Shutdown so their CUDA buffers

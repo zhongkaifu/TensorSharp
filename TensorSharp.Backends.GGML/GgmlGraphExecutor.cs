@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 using TensorSharp.Graph;
 
@@ -117,10 +118,19 @@ namespace TensorSharp.GGML
                 GreedyIdSuppression = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 // Inkling 2's attention as one TensorSharp kernel (tsg_cuda_inkling_fused.cu).
                 RelativeBiasAttention = backend == GgmlBackendType.Cuda,
+                // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu):
+                // Qwen4-35B-A3B's 16-stream step ran 10,800 kernels, most of them each sequence's own.
+                BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda,
             };
         }
 
         public GgmlBackendType Backend { get; }
+
+        private long _deltaNetDecodeRegionsServed;
+
+        /// <summary>The batched delta-net decode regions (<see cref="GraphFusion.DeltaNetDecodeConvs"/>,
+        /// <see cref="GraphFusion.DeltaNetDecodeScans"/>) the plans compiled so far run as kernels instead of their ops.</summary>
+        public long DeltaNetDecodeRegionsServed => Interlocked.Read(ref _deltaNetDecodeRegionsServed);
 
         public GraphCapabilities Capabilities { get; }
 
@@ -174,7 +184,12 @@ namespace TensorSharp.GGML
                         // device operation between graph segments, a diffusion-transformer region of a wide program on
                         // CUDA as the DiT offload's nodes inside the graph; any other builds its ops.
                         case GraphNodeKind.Fused:
-                            if (g.FusedBegin(n.Node, n.Srcs, n.Ip, n.Fp, out bool low)) served++;
+                            if (g.FusedBegin(n.Node, n.Srcs, n.Ip, n.Fp, out bool low))
+                            {
+                                served++;
+                                if (n.Node is (int)GraphFusion.DeltaNetDecodeConvs or (int)GraphFusion.DeltaNetDecodeScans)
+                                    Interlocked.Increment(ref _deltaNetDecodeRegionsServed);
+                            }
                             if (low) lowered++;
                             break;
                         case GraphNodeKind.FusedEnd: g.FusedEnd(n.Srcs); break;

@@ -1749,21 +1749,32 @@ namespace
             seq_len >= stream_threshold &&
             g_backend != nullptr;
 
-        if (stream_experts && p.post_expert_norm != nullptr)
+        // A step of at most this many rows runs on the host when its stream does not fit (below): the host takes a few
+        // hundred rows in about the time the stream would. A wider step (a prompt chunk) keeps streaming, and one
+        // whose arena does not fit fails as a compute allocation, which the runtime retries in smaller steps that do
+        // stream: on the host, a tiered 16K-token prompt took 34 s to its first token against 10 s streamed.
+        constexpr int kHostFallbackRows = 512;
+        const bool host_fallback = p.run_on_cpu && seq_len <= kHostFallbackRows;
+        if (stream_experts && (p.post_expert_norm != nullptr || host_fallback))
         {
-            // Spark evaluates an offloaded layer once on the pinned device
-            // (rank 0 under TP). Resident TP expert slices never enter this
-            // path. A complete expert stack plus scratch must fit even though
-            // uploads are filtered to the experts routed in this batch.
+            // A complete expert stack plus scratch must fit even though uploads
+            // are filtered to the experts routed in this batch; where it does
+            // not, the layer's rows run on the host. (Spark evaluates an
+            // offloaded layer once on the pinned device, rank 0 under TP.) Every
+            // family's short step is checked: Qwen4-35B-A3B UD-Q4_K_XL with
+            // 17 GB of resident experts on a 24 GB A5000 found no 480 MB for a
+            // 132-row step of four new requests, and the step failed them all.
             MoeStreamMemoryPlan plan;
             stream_experts = plan_moe_stream_memory(graph, plan);
             struct LastDecision { const char* reason = nullptr; std::size_t required = 0, reusable = 0; };
             static thread_local LastDecision last[TSG_MAX_DEVICES];
             auto& previous = last[tsg::g_active_rank];
-            if (previous.reason != plan.reason || previous.required != plan.required || previous.reusable != plan.reusable)
+            // Spark's every decision (its benchmark parses them); another family's only when its rows stay on the host.
+            const bool report = p.post_expert_norm != nullptr || !stream_experts;
+            if (report && (previous.reason != plan.reason || previous.required != plan.required || previous.reusable != plan.reusable))
             {
-                std::fprintf(stderr, "[muse-spark-stream] rank=%d rows=%d decision=%s reason=%s required=%zu free=%zu reusable=%zu\n",
-                    tsg::g_active_rank, seq_len, stream_experts ? "stream" : "cpu", plan.reason,
+                std::fprintf(stderr, "[%s] rank=%d rows=%d decision=%s reason=%s required=%zu free=%zu reusable=%zu\n",
+                    p.post_expert_norm != nullptr ? "muse-spark-stream" : "moe-stream", tsg::g_active_rank, seq_len, stream_experts ? "stream" : "cpu", plan.reason,
                     plan.required, plan.free, plan.reusable);
                 std::fflush(stderr);
                 previous = { plan.reason, plan.required, plan.reusable };
@@ -1913,6 +1924,15 @@ namespace
         // shared across ops but prefill is serialized under the GPU compute lock.
         // Falls back to per-call allocation when the backend has no reuse path.
         BufferHandle backend_buffer(nullptr);
+        // A streamed layer's expert stacks, input and routes are leaves this graph's allocator places (the prefetch's
+        // staging buffer aside): kept for the whole graph. Freed after their last read, the allocator put the following
+        // nodes over them, and ggml-cuda's fused gate/up/GLU MMQ kernel (one kernel for the three nodes) then wrote the
+        // GLU output over the gate stack while still reading it: ggml's fusion overlap check skips leaves, which it takes
+        // for weights in their own buffers. Qwen4-35B-A3B UD-IQ4_XS with --n-cpu-moe 20 on an A5000: every prompt of 128
+        // rows or more decoded NaN. Graph outputs are never freed, so nothing is placed over them.
+        if (stream_experts)
+            for (ggml_tensor* leaf : { hidden_t, gate_w, up_w, down_w, ids_t, weights_t })
+                if (leaf != nullptr) ggml_set_output(leaf);
         // A streamed offload graph runs BETWEEN two slices of the outer
         // whole-model graph, whose tensors are placed in the shared reuse
         // allocator; re-planning that allocator here would move them out from
@@ -1925,7 +1945,19 @@ namespace
             backend_buffer.value = ggml_backend_alloc_ctx_tensors(ctx, g_backend);
             if (backend_buffer.value == nullptr)
             {
-                set_last_error("MoE prefill: failed to allocate backend buffer for graph tensors.");
+                // A short step whose stream the plan let through but the device could not place (its free memory
+                // was not one piece): its rows on the host after all, as when the plan refuses it.
+                if (stream_experts && host_fallback)
+                {
+                    MoEFFNGraphParams on_host = p;
+                    on_host.allow_device_stream = false;
+                    return moe_ffn_prefill_graph_impl(on_host);
+                }
+                // A streamed prompt chunk: worded as the graph builder words a compute shortage, which the runtime
+                // retries in smaller steps (StandardDecoderModel.IsGraphAllocationFailure); any other step fails.
+                set_last_error(stream_experts
+                    ? "MoE prefill: failed to allocate the graph's compute memory (a streamed layer's experts and scratch)."
+                    : "MoE prefill: failed to allocate backend buffer for graph tensors.");
                 return 0;
             }
         }

@@ -931,6 +931,10 @@ namespace TensorSharp.Runtime
             // ones, and under what condition, is declared once per family in
             // ChatProtocolRegistry rather than as a chain of name comparisons here.
             var protocol = ChatProtocolRegistry.For(architecture);
+            // The request's level as this family's template reads it (ChatProtocol.TemplateReasoningEffort).
+            reasoningEffort = protocol?.TemplateReasoningEffort != null
+                ? protocol.TemplateReasoningEffort(reasoningEffort, enableThinking, template)
+                : protocol?.RendersXHighEffort == true ? reasoningEffort : ReasoningEffort.Collapse(reasoningEffort);
             // A developer message is a system message to every renderer that gives the
             // role no meaning of its own (see MapDeveloperRoleToSystem).
             List<ChatMessage> hardcodedMessages = protocol?.RendersDeveloperRole == true
@@ -1518,6 +1522,38 @@ namespace TensorSharp.Runtime
             return JsonSerializer.Serialize(fn);
         }
 
+        /// <summary>
+        /// True for Qwen4's template (Qwen4-35B-A3B, GGUF <c>qwen4exp</c>): its system turn opens with
+        /// <c>Reasoning effort is set to {effort}.</c> and it frames reasoning compactly (<c>&lt;think&gt;</c> /
+        /// <c>&lt;think&gt;&lt;/think&gt;</c>). Qwen3.8 Flash Next's template, the same architecture, does not.
+        /// </summary>
+        public static bool IsQwen4Template(string? template)
+            => template != null
+               && template.Contains("'Reasoning effort is set to ' + effort", StringComparison.Ordinal)
+               && template.Contains("'<|im_start|>tool\\n'", StringComparison.Ordinal);
+
+        /// <summary>
+        /// The <c>reasoning_effort</c> a qwen4exp template reads (<see cref="ChatProtocol.TemplateReasoningEffort"/>).
+        /// Qwen4's accepts xhigh / high / low / off and raises on anything else, and on a level that contradicts
+        /// <c>enable_thinking</c>: with thinking off it gets none (it renders <c>off</c> itself), with thinking on
+        /// <c>medium</c> reads as its default <c>high</c> and the others as they are. Flash Next's reads xhigh /
+        /// medium / low (high as xhigh), so the level passes as it is.
+        /// </summary>
+        public static string? Qwen4ExpTemplateReasoningEffort(string? level, bool enableThinking, string? template)
+        {
+            if (!IsQwen4Template(template))
+                return level;
+            if (!enableThinking)
+                return null;
+            return level?.Trim().ToLowerInvariant() switch
+            {
+                ReasoningEffort.Low => ReasoningEffort.Low,
+                ReasoningEffort.XHigh => ReasoningEffort.XHigh,
+                null or "" => null,
+                _ => ReasoningEffort.High,
+            };
+        }
+
         private static bool IsQwen35Family(string? architecture)
         {
             // Not Qwen3-VL (qwen3vl, qwen3vlmoe): its templates frame reasoning differently (see its ChatProtocol).
@@ -1761,6 +1797,8 @@ namespace TensorSharp.Runtime
             // what past turns look like. See ChatProtocol.RendersAssistantReasoning.
             bool passReasoning =
                 ChatProtocolRegistry.For(architecture)?.RendersAssistantReasoning ?? false;
+            bool passEveryTurnsReasoning =
+                passReasoning && ChatProtocolRegistry.For(architecture)?.RendersReasoningOfEveryTurn == true;
             bool isMuseSpark = ChatProtocolRegistry.For(architecture)?.Id == "muse-spark";
 
             BuildJinjaToolIds(messages, out string[][] callIds, out string?[] resultIds);
@@ -1793,7 +1831,7 @@ namespace TensorSharp.Runtime
                     dict["tool_call_id"] = resultIds[messageIndex]!;
                 if (passReasoning
                     && m.Role == "assistant"
-                    && m.ToolCalls is { Count: > 0 }
+                    && (m.ToolCalls is { Count: > 0 } || (passEveryTurnsReasoning && !string.IsNullOrEmpty(m.Thinking)))
                     && string.IsNullOrEmpty(m.RawToolCallReplayPlaceholder))
                 {
                     // The reasoning, plus a sentinel marking where it ENDS.

@@ -28,10 +28,14 @@ namespace TensorSharp.Runtime
         public const string Medium = "medium";
         public const string High = "high";
 
+        /// <summary>OpenAI's level above <see cref="High"/>. Qwen 3.8 and Qwen4 templates render it as a level of its
+        /// own; a family that renders no such line reads it as <see cref="High"/> (<see cref="Collapse"/>).</summary>
+        public const string XHigh = "xhigh";
+
         /// <summary>The level a request that names none renders at.</summary>
         public const string Default = Medium;
 
-        public static readonly string[] Levels = { Low, Medium, High };
+        public static readonly string[] Levels = { Low, Medium, High, XHigh };
 
         /// <summary>
         /// Canonical spelling of a level in <paramref name="level"/>, or false when
@@ -54,9 +58,15 @@ namespace TensorSharp.Runtime
             return false;
         }
 
-        /// <summary>The level to render, defaulting an absent or unknown one.</summary>
+        /// <summary>The level to render, defaulting an absent or unknown one (low, medium or high:
+        /// <see cref="XHigh"/> reads as <see cref="High"/>).</summary>
         public static string Resolve(string? level)
-            => TryNormalize(level, out string? known) && known != null ? known : Default;
+            => TryNormalize(level, out string? known) && known != null ? Collapse(known)! : Default;
+
+        /// <summary>The level as a template that knows only low / medium / high reads it: <see cref="XHigh"/> is
+        /// <see cref="High"/>, every other value as it is (null stays null).</summary>
+        public static string? Collapse(string? level)
+            => string.Equals(level, XHigh, StringComparison.OrdinalIgnoreCase) ? High : level;
 
         /// <summary>
         /// The level a request runs at: the one it named, else <see cref="Low"/> when it

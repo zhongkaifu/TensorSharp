@@ -66,7 +66,8 @@ namespace TensorSharp.Models
             Slot active = SnapshotActive();
             if (active.K == null || active.Length <= 0) return false;
             if (!RoomForSlotCopy(active, active.Length, mayEvict: true, needed: false, "a shared-prefix checkpoint")) return false;
-            _retainedSlots.Add(key, Retained(CopySlot(active, active.Length)));
+            if (TryCopySlotIfRoom(active, active.Length) is not { } copy) return false;
+            _retainedSlots.Add(key, Retained(copy));
             return true;
         }
 
@@ -178,6 +179,23 @@ namespace TensorSharp.Models
             finally { _slotMutationDepth--; }
         }
 
+        /// <summary>
+        /// A copy of <paramref name="source"/> the caller may do without (a prefix checkpoint, a retained end state), or null
+        /// when the device has no memory for it: the partial copy is freed and the checkpoint declined, where the copy's
+        /// failed allocation used to fail the request that was being checkpointed. A 128K-token prompt of Qwen4-35B-A3B on a
+        /// 24 GB A5000: its prompt-end checkpoint (a second 3.6 GB slot) did not fit after the prompt had run.
+        /// </summary>
+        private Slot TryCopySlotIfRoom(Slot source, int capacityTokens)
+        {
+            try { return CopySlot(source, capacityTokens); }
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            {
+                CheckpointsDeclinedForRoom++;
+                FreeGraphMemory();
+                return null;
+            }
+        }
+
         private Slot CopySlotCore(Slot source, int capacityTokens, bool runSlotFirst)
         {
             int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, capacityTokens));
@@ -195,8 +213,17 @@ namespace TensorSharp.Models
             slot.DraftStart = source.DraftStart;
             slot.DraftFollowed = -1;   // the copy has no carry
             slot.RopeDelta = source.RopeDelta;
-            if (TryCopySlotOnDevice(source, slot, targetBound: inPlace))
-                return slot;
+            try
+            {
+                if (TryCopySlotOnDevice(source, slot, targetBound: inPlace))
+                    return slot;
+            }
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            {
+                // The target's device copies did not fit: it is no one's slot, and half written.
+                DisposeSlot(slot);
+                throw;
+            }
             SyncToHost(source);
             // A fresh target where the executor keeps separate device copies: they are zero-filled on the device and the
             // copy writes the rows into them, as into a pooled slot. Dropped, the target's next graph uploaded every

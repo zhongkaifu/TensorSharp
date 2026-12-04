@@ -41,6 +41,9 @@ namespace TensorSharp.Models
         /// adds (A40, pp512: 5.8 ms of separate multiplies and 7 ms more adds over three prompts).</summary>
         protected override bool GgmlCudaBackendFusions => true;
 
+        /// <summary>GPT-OSS runs its own experts (clamped SwiGLU, biases).</summary>
+        protected override bool SharedMoeEmission => false;
+
         /// <summary>The routed experts over the normed rows <paramref name="x"/> [hidden, rows].</summary>
         protected override int EmitFeedForward(GraphStep step, int layer, int x)
         {

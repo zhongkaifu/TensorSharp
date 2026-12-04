@@ -153,6 +153,14 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
     /// upstream differences into ~1e-2 output differences).</summary>
     public GgmlType? UniformWeightType { get; init; }
 
+    /// <summary>NVFP4-style per-expert outer scales (ModelOpt's weight_scale_2, llama.cpp's "&lt;stack&gt;.scale" vector of
+    /// one F32 an expert) for the expert stack named by its suffix ("ffn_gate_exps"), or null for none. Written as
+    /// sidecars, or with <see cref="FoldExpertScales"/> multiplied into the stacks' values instead (exact for powers of two).</summary>
+    public Func<string, int, float> ExpertScale { get; init; }
+
+    /// <summary>With <see cref="ExpertScale"/>: the scales are multiplied into the expert stacks and no sidecar is written.</summary>
+    public bool FoldExpertScales { get; init; }
+
     public string Write(string path)
     {
         const string a = "qwen35moe";
@@ -217,9 +225,9 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
                 t.Add(Q8(p + "attn_output.weight", 0.04f, NumHeads * HeadDim, Hidden));
             }
             t.Add(Gen(p + "ffn_gate_inp.weight", 0.3f, Hidden, Experts));
-            t.Add(Typed(p + "ffn_gate_exps.weight", GgmlType.IQ3_S, 0.06f, Hidden, ExpertFf, Experts));
-            t.Add(Typed(p + "ffn_up_exps.weight", GgmlType.IQ3_S, 0.06f, Hidden, ExpertFf, Experts));
-            t.Add(Typed(p + "ffn_down_exps.weight", GgmlType.IQ4_XS, 0.06f, ExpertFf, Hidden, Experts));
+            t.AddRange(ScaledStack(p, "ffn_gate_exps", Typed(p + "ffn_gate_exps.weight", GgmlType.IQ3_S, 0.06f, Hidden, ExpertFf, Experts)));
+            t.AddRange(ScaledStack(p, "ffn_up_exps", Typed(p + "ffn_up_exps.weight", GgmlType.IQ3_S, 0.06f, Hidden, ExpertFf, Experts)));
+            t.AddRange(ScaledStack(p, "ffn_down_exps", Typed(p + "ffn_down_exps.weight", GgmlType.IQ4_XS, 0.06f, ExpertFf, Hidden, Experts)));
             t.Add(Gen(p + "ffn_gate_inp_shexp.weight", 0.3f, Hidden));
             t.Add(Q8(p + "ffn_gate_shexp.weight", 0.06f, Hidden, SharedFf));
             t.Add(Q8(p + "ffn_up_shexp.weight", 0.06f, Hidden, SharedFf));
@@ -230,6 +238,25 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
     }
 
     private Tensor Q8(string name, float scale, params int[] dims) => Q8(Gen(name, scale, dims));
+
+    /// <summary>An expert stack with its <see cref="ExpertScale"/>: a sidecar vector beside it, or folded into its values
+    /// (needs float values: <see cref="UniformWeightType"/>).</summary>
+    private IEnumerable<Tensor> ScaledStack(string prefix, string stack, Tensor weights)
+    {
+        yield return weights;
+        if (ExpertScale == null) yield break;
+        var scales = new float[Experts];
+        for (int e = 0; e < Experts; e++) scales[e] = ExpertScale(stack, e);
+        if (FoldExpertScales)
+        {
+            if (weights.Data == null) throw new InvalidOperationException("folding expert scales needs float values (UniformWeightType)");
+            long perExpert = weights.Data.LongLength / Experts;
+            for (int e = 0; e < Experts; e++)
+                for (long i = 0; i < perExpert; i++) weights.Data[e * perExpert + i] *= scales[e];
+            yield break;
+        }
+        yield return new Tensor { Name = prefix + stack + ".scale", Dims = new[] { (ulong)Experts }, Data = scales };
+    }
 
     private Tensor Q8(Tensor x)
     {

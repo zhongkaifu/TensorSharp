@@ -40,17 +40,19 @@ namespace TensorSharp.Server.RequestParsers
     {
         /// <summary>
         /// OpenAI's other levels, read as the nearest one a template renders. GPT-5
-        /// added <c>minimal</c> and <c>none</c> below <c>low</c> and <c>xhigh</c> above
-        /// <c>high</c>, and clients pass them through: pi sends <c>minimal</c> for its
-        /// lowest thinking level, which was a 400 here. The trained lines stop at
-        /// low/high (GPT-OSS cannot stop reasoning, so <c>none</c> is its shortest,
-        /// <c>low</c>, exactly as <c>"think": false</c> is).
+        /// added <c>minimal</c> and <c>none</c> below <c>low</c>, and clients pass them
+        /// through: pi sends <c>minimal</c> for its lowest thinking level, which was a 400
+        /// here. Qwen4's template names its no-reasoning level <c>off</c>, which is
+        /// <c>none</c>. GPT-OSS cannot stop reasoning, so <c>none</c> is its shortest,
+        /// <c>low</c>, exactly as <c>"think": false</c> is. <c>xhigh</c> is a level of its
+        /// own (<see cref="ReasoningEffort.XHigh"/>): the templates that do not render it
+        /// read it as <c>high</c> (<see cref="ReasoningEffort.Collapse"/>).
         /// </summary>
         private static readonly Dictionary<string, string> OpenAILevelAliases = new(StringComparer.OrdinalIgnoreCase)
         {
             ["none"] = ReasoningEffort.Low,
+            ["off"] = ReasoningEffort.Low,
             ["minimal"] = ReasoningEffort.Low,
-            ["xhigh"] = ReasoningEffort.High,
         };
 
         /// <summary>
@@ -86,13 +88,23 @@ namespace TensorSharp.Server.RequestParsers
                     return false;
                 }
             }
+            else if (TryGetKwargsEffort(body, out var kwarg))
+            {
+                if (kwarg.ValueKind == JsonValueKind.String)
+                    raw = kwarg.GetString();
+                else if (kwarg.ValueKind != JsonValueKind.Null)
+                {
+                    error = "chat_template_kwargs.reasoning_effort must be a string: one of \"low\", \"medium\" or \"high\".";
+                    return false;
+                }
+            }
 
             if (raw != null && OpenAILevelAliases.TryGetValue(raw.Trim(), out string? nearest))
                 raw = nearest;
             if (!ReasoningEffort.TryNormalize(raw, out string? level))
             {
-                error = $"reasoning_effort must be one of \"low\", \"medium\" or \"high\" " +
-                        $"(\"none\" and \"minimal\" read as low, \"xhigh\" as high; got \"{raw}\").";
+                error = $"reasoning_effort must be one of \"low\", \"medium\", \"high\" or \"xhigh\" " +
+                        $"(\"none\", \"off\" and \"minimal\" read as low; got \"{raw}\").";
                 return false;
             }
 
@@ -114,10 +126,24 @@ namespace TensorSharp.Server.RequestParsers
             if (!body.TryGetProperty("reasoning_effort", out value)
                 && !(body.TryGetProperty("reasoning", out JsonElement reasoning)
                      && reasoning.ValueKind == JsonValueKind.Object
-                     && reasoning.TryGetProperty("effort", out value)))
+                     && reasoning.TryGetProperty("effort", out value))
+                && !TryGetKwargsEffort(body, out value))
                 return null;
             string? raw = value.ValueKind == JsonValueKind.String ? value.GetString()?.Trim() : null;
             return string.IsNullOrEmpty(raw) ? null : raw;
+        }
+
+        /// <summary>
+        /// <c>chat_template_kwargs.reasoning_effort</c>: the spelling vLLM and SGLang clients use for templates that read
+        /// the level (Qwen4's), read as the flat field when the request sends neither of the OpenAI ones.
+        /// </summary>
+        private static bool TryGetKwargsEffort(JsonElement body, out JsonElement value)
+        {
+            value = default;
+            return body.ValueKind == JsonValueKind.Object
+                   && body.TryGetProperty(ThinkingSwitchParser.KwargsField, out JsonElement kwargs)
+                   && kwargs.ValueKind == JsonValueKind.Object
+                   && kwargs.TryGetProperty("reasoning_effort", out value);
         }
 
         /// <summary>
@@ -129,10 +155,11 @@ namespace TensorSharp.Server.RequestParsers
         public static bool AsksToReason(JsonElement body)
             => RequestedLevel(body) is string level && !IsNone(level);
 
-        /// <summary>True when the request names OpenAI's <c>none</c> level: do not reason.</summary>
+        /// <summary>True when the request names OpenAI's <c>none</c> level (Qwen4's <c>off</c>): do not reason.</summary>
         public static bool AsksNotToReason(JsonElement body)
             => RequestedLevel(body) is string level && IsNone(level);
 
-        private static bool IsNone(string level) => string.Equals(level, "none", StringComparison.OrdinalIgnoreCase);
+        private static bool IsNone(string level)
+            => string.Equals(level, "none", StringComparison.OrdinalIgnoreCase) || string.Equals(level, "off", StringComparison.OrdinalIgnoreCase);
     }
 }

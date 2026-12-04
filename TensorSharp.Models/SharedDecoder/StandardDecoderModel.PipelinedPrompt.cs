@@ -50,7 +50,7 @@ namespace TensorSharp.Models
         }
 
         /// <summary>Whether any layer's routed experts run on the host (a stage's graph then pauses for them).</summary>
-        private bool AnyExpertLayerOffloaded()
+        private protected bool AnyExpertLayerOffloaded()
         {
             if (!_anyMoe) return false;
             for (int l = 0; l < TotalLayers; l++)

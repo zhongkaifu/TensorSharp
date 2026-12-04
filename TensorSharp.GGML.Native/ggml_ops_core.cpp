@@ -1780,6 +1780,28 @@ namespace tsg
         }
     }
 
+    // Frees the MoE-offload streaming graphs' allocators (alloc_graph_moe_stream_gallocr) between steps, when a step or a
+    // new request's slot needs their memory; the next streamed prompt span grows one again. Their arena holds a whole
+    // layer's streamed expert stacks beside the span's intermediates (the stacks are graph outputs, never overlapped) and
+    // outlived the prompt: Qwen4-35B-A3B UD-Q4_K_XL with 9 host-served layers on a 24 GB A5000 had 17 MB free after a
+    // 16K-token prompt, and eight new requests' first decode step failed. Returns the bytes freed.
+    long long release_moe_stream_gallocr()
+    {
+        long long bytes = 0;
+        for (int r = 0; r < TSG_MAX_DEVICES; ++r)
+        {
+            auto& slot = g_moe_stream_gallocr_slots[r];
+            std::lock_guard<std::mutex> lock(slot.mutex);
+            if (slot.gallocr == nullptr) continue;
+            bytes += static_cast<long long>(ggml_gallocr_get_buffer_size(slot.gallocr, 0));
+            ggml_gallocr_free(slot.gallocr);
+            slot.gallocr = nullptr;
+            slot.backend = nullptr;
+            slot.last_logged_size = 0;
+        }
+        return bytes;
+    }
+
     // Allocate `graph`'s intermediates into a persistent, reused gallocr (grown on
     // demand). Returns false if the gallocr could not be created/allocated, in
     // which case the caller should fall back to its own gallocr or per-op path.

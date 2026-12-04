@@ -65,8 +65,21 @@ namespace TensorSharp.Models
                 BackendType.Cuda => CudaPromptStepTokens(remaining),
                 _ => 0,
             };
+            // A family whose prompt steps grow with the attention window caps them (FamilyPromptStepTokens), and a prompt
+            // one of whose chunks did not fit the device keeps the rows it then ran in (MemoryPromptStepCap).
+            if (start == 0) _memoryPromptStepCap = 0;
+            int family = remaining > 0 ? FamilyPromptStepTokens(start, remaining) : 0;
+            if (_memoryPromptStepCap > 0) family = family > 0 ? Math.Min(family, _memoryPromptStepCap) : _memoryPromptStepCap;
+            if (family > 0) own = Math.Min(remaining, own > 0 ? Math.Min(own, family) : family);
             return PipelinedSoloStep(remaining, own);
         }
+
+        /// <summary>
+        /// The rows a lone prompt's step at <paramref name="start"/> (with <paramref name="remaining"/> tokens left) should
+        /// take at most, where the family's step memory grows with the attention window as well as the rows; 0 for the
+        /// backend's or the scheduler's own step (default).
+        /// </summary>
+        protected virtual int FamilyPromptStepTokens(int start, int remaining) => 0;
 
         /// <summary>A lone prompt's step where it pipelines over whole-layer stages (StandardDecoderModel.PipelinedPrompt.cs).</summary>
         internal const int PipelinedSoloStepTokens = 8192;
@@ -648,6 +661,7 @@ namespace TensorSharp.Models
             _prefixCacheSink?.OnPayloadInvalidated(key, Runtime.Scheduling.PrefixCache.InvalidationReason.NativeSlotReclaimed);
             if (!ResetStatesInPlace(oldest.Recurrent)) ForgetGraphsOf(oldest);
             oldest.Spare = false;
+            oldest.DeviceCopiesDropped = false;
             oldest.Length = 0;
             oldest.DraftStart = 0;
             oldest.DraftFollowed = -1;
@@ -670,7 +684,7 @@ namespace TensorSharp.Models
             foreach (var (stage, rank, perToken, states) in _slotShares)
             {
                 if (MeshDeviceMemory(stage, rank) is not { } memory) return null;
-                if (memory.Free < count * (perToken * capacity + states + SlotExtraBytes) + DeviceHeadroom(memory.Total) + PromptStepBytes)
+                if (memory.Free < count * (perToken * capacity + states + SlotMarginBytes) + SlotHeadroom(memory.Total) + PromptStepBytes)
                     return false;
             }
             return true;
@@ -942,7 +956,8 @@ namespace TensorSharp.Models
                 return HolderPrefixCacheAdapter.TryCaptureCopy(this, requestId, payloadKey, out footprint);
             _retainedSlots ??= new Dictionary<string, Slot>(StringComparer.Ordinal);
             if (_retainedSlots.ContainsKey(payloadKey) || slot.Length <= 0 || !RoomForCheckpointCopy(slot)) return false;
-            _retainedSlots.Add(payloadKey, Retained(CopySlot(slot, slot.Length)));
+            if (TryCopySlotIfRoom(slot, slot.Length) is not { } copy) return false;
+            _retainedSlots.Add(payloadKey, Retained(copy));
             footprint = MeasureEndState(payloadKey);
             return true;
         }

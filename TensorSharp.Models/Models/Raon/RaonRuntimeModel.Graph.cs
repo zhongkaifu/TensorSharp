@@ -174,6 +174,9 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- the feed-forward
 
+        /// <summary>Raon runs its own feed-forward.</summary>
+        protected override bool SharedMoeEmission => false;
+
         /// <summary>SwiGLU over the fused <c>ffn_up</c> = [gate | up].</summary>
         protected override int EmitFeedForward(GraphStep step, int layer, int x)
         {

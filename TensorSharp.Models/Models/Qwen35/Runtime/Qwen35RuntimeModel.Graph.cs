@@ -341,6 +341,16 @@ namespace TensorSharp.Models
         /// region a layer (<see cref="GraphFusion.DeltaNetPreps"/>, <see cref="GraphFusion.GatedRmsNorms"/>).</summary>
         internal bool SequencePrepRegionsDisabledForTests { get; set; }
 
+        /// <summary>Tests: a decode step of several sequences takes the per-sequence form, not the batched regions
+        /// (<see cref="GraphFusion.DeltaNetDecodeConvs"/>, <see cref="GraphFusion.DeltaNetDecodeScans"/>).</summary>
+        internal bool BatchedDecodeRegionsDisabledForTests { get; set; }
+
+        /// <summary>Tests: the batched regions take their ops even where the executor serves them (their fallback).</summary>
+        internal bool BatchedDecodeRegionsForcedForTests { get; set; }
+
+        /// <summary>Tests: the layers emitted in the batched decode form.</summary>
+        internal int BatchedDecodeLayersForTests { get; private set; }
+
         protected override int EmitRecurrentMixer(GraphStep step, int layer, int normed)
         {
             const long f = sizeof(float);
@@ -395,6 +405,17 @@ namespace TensorSharp.Models
                 step.EndFused(stackalloc[] { gated });
                 return gated;
             }
+
+            // A decode step of several sequences, a row each, where the executor runs the sequences' convolutions and scans in
+            // one dispatch each (GraphCapabilities.BatchedDeltaNetDecode): the gates, the SiLU, the norms and the gated norm
+            // then run once over every row too. A graph that pauses for host experts runs its segments on the plain backend,
+            // which has no such kernels.
+            bool batched = (proj >= 0 || !isPacked) && step.Sequences > 1 && !step.RecurrentSnapshots && !InPlaceRecurrentState
+                && !BatchedDecodeRegionsDisabledForTests && step.Rows == step.Sequences
+                && (GraphExecutor?.Capabilities.BatchedDeltaNetDecode == true || BatchedDecodeRegionsForcedForTests)
+                && !AnyExpertLayerOffloaded();
+            for (int s = 0; batched && s < step.Sequences; s++) batched = step.Counts[s] == 1 && step.First[s] == s;
+            if (batched) return BatchedDecode();
 
             // Several sequences' verify windows (a batched verify): each sequence's scan waits until every sequence's inputs are
             // made, and the scans form one region (GraphFusion.DeltaNetScans) an executor may run in one dispatch, each
@@ -671,6 +692,85 @@ namespace TensorSharp.Models
             foreach (int part in parts)
                 output = output < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { output, part }, stackalloc long[] { 1 });
             return step.MatMul(LayerName(layer, "ssm_out.weight"), output);
+
+            // Every sequence's one row, from the packed projection [packed, n] or the four products of a checkpoint whose
+            // blocks are quantized apart (Qwen4-35B-A3B's), the sequences' convolutions and scans each one region
+            // (GraphFusion.DeltaNetDecodeConvs, DeltaNetDecodeScans) whose ops are the per-sequence form's.
+            int BatchedDecode()
+            {
+                BatchedDecodeLayersForTests++;
+                int n = step.Sequences;
+                long token = channels * f;
+                bool packedRows = proj >= 0;
+                long qkvPitch = packedRows ? nb1 : channels * f;
+                int qkvRows = packedRows ? step.View2(proj, channels, n, nb1, 0) : qkvAll;                      // [channels, n]
+                int z = packedRows ? step.Cont(step.View2(proj, v, n, nb1, channels * f)) : zAll;                // [v, n]
+                int betaRaw = packedRows ? step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v) * f)) : betaAll;
+                int alphaRaw = packedRows ? step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v + vHeads) * f)) : alphaAll;
+                int beta = step.Reshape(step.Op(GraphOp.Sigmoid, betaRaw), 1, vHeads, 1, n);
+                int g = step.Reshape(step.Op(GraphOp.Mul, step.Op(GraphOp.Softplus, step.Op(GraphOp.Add, alphaRaw, dt)), a), 1, vHeads, 1, n);
+
+                // The convolutions: each sequence's [window | row], its window advanced past the row.
+                var srcs = new int[2 + n];
+                srcs[0] = qkvRows;                                                                               // the rows in place
+                srcs[1] = convW;
+                for (int s = 0; s < n; s++)
+                    srcs[2 + s] = step.State(((DeviceGdnState)step.SequenceState(s, layer)).Conv, GraphFormat.F32, convRows, channels);
+                step.BeginFused(GraphFusion.DeltaNetDecodeConvs, srcs, stackalloc long[] { n });
+                int convs = -1;
+                for (int s = 0; s < n; s++)
+                {
+                    int row = step.Cont(step.View2(qkvRows, channels, 1, qkvPitch, s * qkvPitch));
+                    int convIn = step.Op(GraphOp.Concat, stackalloc[] { srcs[2 + s], step.Transpose(row) }, stackalloc long[] { 0 });
+                    int one = step.Op(GraphOp.SsmConv, convIn, convW);                                           // [channels, 1]
+                    step.Effect(step.Op(GraphOp.Cpy, step.View2(convIn, convRows, channels, (convRows + 1) * f, f), srcs[2 + s]));
+                    convs = convs < 0 ? one : step.Op(GraphOp.Concat, stackalloc[] { convs, one }, stackalloc long[] { 1 });
+                }
+                step.EndFused(stackalloc[] { convs });
+
+                int conv = step.Op(GraphOp.Silu, convs);                                                         // [channels, n]
+                int q4 = step.View4(conv, dk, kHeads, 1, n, dk * f, token, token, 0);
+                int k4 = step.View4(conv, dk, kHeads, 1, n, dk * f, token, token, qk * f);
+                int v4 = step.View4(conv, dv, vHeads, 1, n, dv * f, token, token, 2 * qk * f);
+                long vSeq = token;
+                if (!step.StridedInputs)
+                {
+                    q4 = step.Cont(q4);
+                    k4 = step.Cont(k4);
+                    v4 = step.Cont(v4);
+                    vSeq = v * f;
+                }
+                q4 = step.L2Norm(q4, dk, eps);                                                                   // [dk, kHeads, 1, n]
+                k4 = step.L2Norm(k4, dk, eps);
+
+                // The scans: each sequence's delta-rule step on its own state.
+                srcs = new int[5 + n];
+                srcs[0] = q4; srcs[1] = k4; srcs[2] = v4; srcs[3] = g; srcs[4] = beta;
+                for (int s = 0; s < n; s++)
+                    srcs[5 + s] = step.State(((DeviceGdnState)step.SequenceState(s, layer)).Ssm, GraphFormat.F32, dk, dv, vHeads);
+                step.BeginFused(GraphFusion.DeltaNetDecodeScans, srcs, stackalloc long[] { n });
+                int scores = -1;
+                for (int s = 0; s < n; s++)
+                {
+                    int qs = step.View4(q4, dk, kHeads, 1, 1, dk * f, qk * f, qk * f, s * qk * f);
+                    int ks = step.View4(k4, dk, kHeads, 1, 1, dk * f, qk * f, qk * f, s * qk * f);
+                    int vs = step.View4(v4, dv, vHeads, 1, 1, dv * f, vSeq, vSeq, s * vSeq);
+                    int gs = step.View4(g, 1, vHeads, 1, 1, f, vHeads * f, vHeads * f, s * vHeads * f);
+                    int bs = step.View4(beta, 1, vHeads, 1, 1, f, vHeads * f, vHeads * f, s * vHeads * f);
+                    int s4 = step.Reshape(srcs[5 + s], dk, dv, vHeads, 1);
+                    int gdn = step.Op(GraphOp.GatedDeltaNet, stackalloc[] { qs, ks, vs, gs, bs, s4 }, stackalloc long[] { 1 });
+                    int newState = step.Op(GraphOp.View, stackalloc[] { gdn },
+                        stackalloc long[] { 4, dk, dv, vHeads, 1, dk * f, dk * dv * f, dk * dv * vHeads * f, v * f });
+                    step.Effect(step.Op(GraphOp.Cpy, newState, s4));
+                    int one = step.Cont(step.View2(gdn, v, 1, v * f, 0));                                        // [v, 1]
+                    scores = scores < 0 ? one : step.Op(GraphOp.Concat, stackalloc[] { scores, one }, stackalloc long[] { 1 });
+                }
+                scores = step.Reshape(scores, dv, vHeads, n);
+                step.EndFused(stackalloc[] { scores });
+
+                int gated = GatedNorm(scores, step.Reshape(z, dv, vHeads, n));
+                return step.MatMul(LayerName(layer, "ssm_out.weight"), step.Reshape(gated, v, n));
+            }
         }
     }
 }
