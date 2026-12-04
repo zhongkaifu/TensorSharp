@@ -350,6 +350,86 @@ namespace TensorSharp.Models
 
         // Decode graphs (every sequence one row) are replayed while their trace matches.
         private const int GraphCacheEntries = 32;   // decode + verify widths x window buckets
+
+        /// <summary>
+        /// With a block drafter attached, the graphs each whole-layer stage keeps for replay (each stage's step is a graph of its
+        /// own on its own device), of which every one past <see cref="MinDrafterGraphCacheEntries"/> only while its device keeps
+        /// the memory budget's headroom free (<see cref="TrimGraphCache"/>): a speculating request cycles through a verify window
+        /// of every width beside the one-row step, and the drafter's programs. One budget of <see cref="GraphCacheEntries"/> for
+        /// every stage had held fewer graphs than a DSpark request steps through on a four-stage split, so the least used ones -
+        /// the one-row step a drafter that proposes nothing takes, the short verify windows - were evicted between uses and
+        /// traced and compiled again on each device: a step that built its graph cost 30-50 ms more than one that replayed it
+        /// (DeepSeek V4.1 1017 on 4 A40s, whose one-row DSpark step replayed costs what its plain decode step does).
+        /// </summary>
+        private const int DrafterGraphCacheEntries = 64;
+
+        /// <summary>The graphs a stage keeps with a block drafter however short its device is.</summary>
+        private const int MinDrafterGraphCacheEntries = 8;
+
+        /// <summary>Tests: the device's spare bytes the graph cache's bound reads (<see cref="GraphCacheSpareBytes"/>) in place of
+        /// the device's.</summary>
+        internal Func<long> GraphCacheSpareBytesForTests { get; set; }
+
+        /// <summary>Tests: the graphs stage <paramref name="stage"/> keeps for replay.</summary>
+        internal int CachedGraphsForTests(int stage)
+        {
+            int count = 0;
+            foreach (CachedGraph entry in _graphCache.Values)
+                if (entry.Stage == stage) count++;
+            return count;
+        }
+
+        /// <summary>
+        /// Bound the cached graphs once one was added on <paramref name="stage"/>, the least recently run going first. Without a
+        /// block drafter: <see cref="GraphCacheEntries"/> in all, as ever. With one: <see cref="DrafterGraphCacheEntries"/> of the
+        /// stage's own, and past <see cref="MinDrafterGraphCacheEntries"/> only while its device has spare bytes beside the memory
+        /// budget's headroom (<see cref="GpuMemoryBudget"/>): a replayable graph keeps its own compute memory on the device
+        /// (<see cref="GraphPlanCensus.ComputeBytes"/>), and a device without room for a step's allocation drops every cached
+        /// graph (<see cref="FreeGraphMemory"/>), so the graphs a stage keeps go first.
+        /// </summary>
+        private void TrimGraphCache(int stage)
+        {
+            if (!HasDFlash)
+            {
+                while (_graphLru.Count > GraphCacheEntries) EvictGraph(_graphLru.Last);
+                return;
+            }
+            int count = CachedGraphsForTests(stage);
+            long spare = count > MinDrafterGraphCacheEntries ? GraphCacheSpareBytes() : long.MaxValue;
+            for (LinkedListNode<(ulong, ulong)> node = _graphLru.Last;
+                 node != null && (count > DrafterGraphCacheEntries || (spare < 0 && count > MinDrafterGraphCacheEntries));)
+            {
+                LinkedListNode<(ulong, ulong)> newer = node.Previous;
+                CachedGraph entry = _graphCache[node.Value];
+                if (entry.Stage == stage)
+                {
+                    spare += entry.ComputeBytes;
+                    EvictGraph(node);
+                    count--;
+                }
+                node = newer;
+            }
+        }
+
+        /// <summary>The current stage's device's free bytes past the memory budget's headroom and reservations
+        /// (<see cref="GpuMemoryBudget.SpareBytes"/>); long.MaxValue where the backend keeps no device budget
+        /// (<see cref="GpuMemoryBudget.AppliesTo"/>) or the device cannot be read.</summary>
+        private long GraphCacheSpareBytes()
+        {
+            if (GraphCacheSpareBytesForTests is { } stand) return stand();
+            if (!GpuMemoryBudget.AppliesTo(_backend) || !GgmlBasicOps.TryGetDeviceMemoryInfo(out long free, out long total) || total <= 0)
+                return long.MaxValue;
+            long reserved = _activeStage == 0 ? GpuMemoryBudget.ReservedBytes(_backend, GpuMemoryBudget.GgmlDevice) : 0;
+            return GpuMemoryBudget.SpareBytes(free, total, reserved);
+        }
+
+        private void EvictGraph(LinkedListNode<(ulong, ulong)> node)
+        {
+            _graphLru.Remove(node);
+            _graphCache.Remove(node.Value, out CachedGraph old);
+            old?.Dispose();
+        }
+
         private readonly Dictionary<(ulong, ulong), CachedGraph> _graphCache = new();
         private readonly LinkedList<(ulong, ulong)> _graphLru = new();
 
@@ -359,6 +439,11 @@ namespace TensorSharp.Models
             public required IGraphPlan Plan { get; init; }
             /// <summary>The step's results, in the order they were declared (GraphStep.Output).</summary>
             public float[][] Outputs => Plan.Outputs;
+            /// <summary>The whole-layer stage whose device the graph runs on (0 on one device).</summary>
+            public int Stage { get; set; }
+            /// <summary>The device bytes the graph keeps for its intermediates between runs (0 where its plan does not say, and
+            /// before its first run).</summary>
+            public long ComputeBytes => (Plan as IGraphPlanCensus)?.Census?.ComputeBytes ?? 0;
 
             /// <summary>The sliding-window masks (their nodes) the built program reads; null where its step registered none. A
             /// step that finds this graph by its signature (a hash-only trace: no program of its own, the same node numbers)
@@ -1951,15 +2036,10 @@ namespace TensorSharp.Models
                     if (replayable)
                     {
                         var key = step.Signature;
+                        graph.Stage = _activeStage;
                         _graphCache[key] = graph;
                         _graphLru.AddFirst(key);
-                        while (_graphLru.Count > GraphCacheEntries)
-                        {
-                            var evict = _graphLru.Last.Value;
-                            _graphLru.RemoveLast();
-                            _graphCache.Remove(evict, out CachedGraph old);
-                            old?.Dispose();
-                        }
+                        TrimGraphCache(_activeStage);
                     }
                     else
                     {

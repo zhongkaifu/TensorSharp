@@ -11,6 +11,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using TensorSharp;
 using TensorSharp.Models;
+using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
 using Xunit;
 using Xunit.Abstractions;
@@ -489,6 +490,162 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [GgmlTheory(BackendType.GgmlCuda)]
     [MemberData(nameof(RejectionDrafters))]
     public void RejectionLeavesNoTraceOnGgmlCuda(string fixture, string layout) => RejectionLeavesNoTrace(BackendType.GgmlCuda, fixture, layout);
+
+    // ---------------------------------------------------------------- the steps replay their graphs
+
+    /// <summary>One teacher-forced DSpark request's steps on the engine's unified-slot path: each step's window rows, the drafts,
+    /// every row's greedy id (or its logits), and the graphs the step built.</summary>
+    private sealed record ForcedStep(int Position, int[] Window, int[] Drawn, float[] Logits, int Builds);
+
+    /// <summary>
+    /// A lone request's speculative steps as the engine's batched speculative step runs them
+    /// (BatchExecutor.TryBatchedSpeculativeDecode): the prompt through its slot with the drafter following it, then per step the
+    /// drafter's block under the server's gate, the verify window (the anchor alone when the drafter proposes nothing), the
+    /// commit of the anchor and of the drafts equal to <paramref name="text"/>, whose next token every row is forced to.
+    /// <paramref name="logits"/>: the sampled requests' verify (every row's logits) in place of the greedy one (an id a row).
+    /// </summary>
+    private static List<ForcedStep> ForcedSpeculation(StandardDecoderModel model, int[] prompt, int[] text, string id, bool logits)
+    {
+        var spec = (ISpeculativeModel)model;
+        var batched = (IBatchedSpeculativeTarget)model;
+        var unified = (IUnifiedBatchModel)model;
+        int vocab = model.Config.VocabSize, feat = spec.SpecFeatureSize;
+        var steps = new List<ForcedStep>();
+        var speculator = new BlockDraftSpeculator(spec, spec.DraftBlockSize, spec.DraftBlockSize);
+        using var exec = new SpeculativeExecution(spec, speculator) { AdaptiveSpeculation = false };
+        try
+        {
+            unified.EnsureSequenceSlot(id, prompt.Length + text.Length + 2 * spec.DraftBlockSize + 8);
+            exec.SeedCommitted(Array.Empty<int>());
+            spec.FollowPlainPrompt(id, prompt.Length);
+            Assert.True(unified.TryForwardUnified(new[] { id }, new[] { prompt }, new[] { 0 }, new[] { new float[vocab] }), "the prompt's step declined");
+            exec.CatchUp(prompt, 0);
+            var drafts = new List<int>();
+            int anchor = text[0], position = prompt.Length, at = 1;
+            while (at < text.Length)
+            {
+                int builds = model.GraphBuilds;
+                int[] window, drawn = null;
+                float[] rows = null;
+                int m = 0;
+                using (batched.BeginBatchedSpeculation())
+                {
+                    batched.BindDraftState(id);
+                    exec.ProposeForBatch(anchor, position, Math.Min(spec.DraftBlockSize, text.Length - at - 1), drafts);
+                    window = new[] { anchor }.Concat(drafts).ToArray();
+                    float[] features = batched.BatchedSpecVerifyKeepsDrafter ? null : new float[(long)window.Length * feat];
+                    if (logits)
+                    {
+                        rows = new float[(long)window.Length * vocab];
+                        Assert.True(batched.TryBatchedSpecVerifyLogits(new[] { id }, new[] { position }, window.Length, window, rows, features),
+                            $"the verify of {window.Length} rows at {position} declined");
+                    }
+                    else
+                    {
+                        drawn = new int[window.Length];
+                        Assert.True(batched.TryBatchedSpecVerify(new[] { id }, new[] { position }, window.Length, window, drawn, features),
+                            $"the verify of {window.Length} rows at {position} declined");
+                    }
+                    while (m < drafts.Count && drafts[m] == text[at + m]) m++;
+                    batched.CommitBatchedSpecVerify(new[] { id }, new[] { position }, new[] { m + 1 });
+                    batched.BindDraftState(id);
+                    exec.CommitBatch(anchor, position, drafts, m, features, 0, 0);
+                }
+                steps.Add(new ForcedStep(position, window, drawn, rows, model.GraphBuilds - builds));
+                anchor = text[at + m];
+                position += m + 1;
+                at += m + 1;
+            }
+        }
+        finally
+        {
+            batched.ReleaseDraftState(id);
+            unified.ReleaseSequenceState(id);
+        }
+        return steps;
+    }
+
+    /// <summary>
+    /// A speculating request's steps replay the graphs the decoder compiled for them, as plain decoding's do: the same
+    /// teacher-forced DSpark request a second time builds no graph - the one-row steps a drafter that proposes nothing takes
+    /// among them - and its rows equal the first request's bit for bit (whose steps compiled the graphs they ran), greedy
+    /// (an id a row) and sampled (every row's logits). Over two whole-layer stages on ggml_cuda: one budget for every stage
+    /// had held fewer graphs than a DSpark request steps through on a split, and its least used steps compiled again each time.
+    /// </summary>
+    private void StepsReplay(BackendType backend, int layerSplit)
+    {
+        using StandardDecoderModel model = Create("v41", DeepSeekGoldens.V41Drafter, backend, _dir, layerSplit: layerSplit);
+        Assert.Equal(layerSplit, model.Mesh.Stages);
+        int[] prompt = Prompts[0];
+        int[] text = DeepSeekGoldens.Tokens(48, 0x5EED11u);
+        foreach (bool logits in new[] { false, true })
+        {
+            string kind = logits ? "sampled" : "greedy";
+            List<ForcedStep> cold = ForcedSpeculation(model, prompt, text, kind + "-cold", logits);
+            List<ForcedStep> warm = ForcedSpeculation(model, prompt, text, kind + "-warm", logits);
+            output.WriteLine($"{backend} x{layerSplit} {kind}: {cold.Count} steps ({cold.Count(s => s.Window.Length == 1)} of one row), windows " +
+                $"[{string.Join(",", cold.Select(s => s.Window.Length))}]; graphs built {cold.Sum(s => s.Builds)} the first time, " +
+                $"{warm.Sum(s => s.Builds)} the second");
+            Assert.Contains(cold, s => s.Window.Length == 1);
+            Assert.Contains(cold, s => s.Window.Length > 2);
+            Assert.Equal(cold.Count, warm.Count);
+            for (int i = 0; i < cold.Count; i++)
+            {
+                Assert.Equal(cold[i].Window, warm[i].Window);
+                Assert.True(warm[i].Builds == 0, $"{kind} step {i} ({warm[i].Window.Length} rows at {warm[i].Position}) built {warm[i].Builds} graphs again");
+                if (logits)
+                    Assert.True(cold[i].Logits.AsSpan().SequenceEqual(warm[i].Logits), $"{kind} step {i}: the replayed rows differ from the compiled step's");
+                else
+                    Assert.Equal(cold[i].Drawn, warm[i].Drawn);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The graph cache's bound with a block drafter: a stage keeps up to 64 graphs while its device has spare bytes past the
+    /// memory budget's headroom, and 8 when it has none (the graphs keep their own compute memory there); a model without a
+    /// drafter keeps 32 in all, as before.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void TheGraphCacheIsBoundedByTheDevicesRoomWithADrafter()
+    {
+        int[] text = DeepSeekGoldens.Tokens(48, 0x5EED11u);
+        int Cached(StandardDecoderModel model, long? spare)
+        {
+            if (spare is { } bytes) model.GraphCacheSpareBytesForTests = () => bytes;
+            ForcedSpeculation(model, Prompts[0], text, "greedy", logits: false);
+            ForcedSpeculation(model, Prompts[0], text, "sampled", logits: true);
+            return model.CachedGraphsForTests(0);
+        }
+        int roomy, short_;
+        using (StandardDecoderModel model = Create("v41", DeepSeekGoldens.V41Drafter, BackendType.GgmlCpu, _dir))
+            roomy = Cached(model, long.MaxValue);
+        using (StandardDecoderModel model = Create("v41", DeepSeekGoldens.V41Drafter, BackendType.GgmlCpu, _dir))
+            short_ = Cached(model, -1);
+        int plain;
+        using (StandardDecoderModel model = Create("v41", null, BackendType.GgmlCpu, _dir))
+        {
+            model.GraphCacheSpareBytesForTests = () => -1;
+            var spec = (ISpeculativeTarget)model;
+            spec.SpecForward(Prompts[0], null, new float[model.Config.VocabSize], false);
+            // 600 decode rows: their graphs change with the compressed rows' view every 16 positions, more than 32 of them.
+            for (int i = 0; i < 600; i++) spec.SpecForward(new[] { text[i % text.Length] }, null, new float[model.Config.VocabSize], false);
+            plain = model.CachedGraphsForTests(0);
+        }
+        output.WriteLine($"cached graphs with the drafter: {roomy} with room, {short_} without; without a drafter (no room either): {plain}");
+        Assert.InRange(roomy, 33, 64);
+        Assert.Equal(8, short_);
+        Assert.Equal(32, plain);
+    }
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void DsparkStepsReplayTheirGraphsOnGgmlCpu() => StepsReplay(BackendType.GgmlCpu, 1);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void DsparkStepsReplayTheirGraphsOnGgmlMetal() => StepsReplay(BackendType.GgmlMetal, 1);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void DsparkStepsReplayTheirGraphsOverTwoStagesOnGgmlCuda() => StepsReplay(BackendType.GgmlCuda, 2);
 
     // ---------------------------------------------------------------- over whole-layer stages (the VMs' placement)
 
