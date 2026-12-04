@@ -267,30 +267,70 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
     }
 
     /// <summary>
-    /// The same long decode over ggml_cuda stages: the stage extra (a KV source's new rows for the later stages' mirrors) handed
-    /// on the devices is the host's hand-off, bit for bit. Open: V4.1 1017 over four ggml_cuda stages drifted from decode step
-    /// ~256 on with the extra on the devices, not with it through the host (the decode-heavy paired NLL), so the family keeps it
-    /// off (<see cref="DeepSeek41RuntimeModel.StageExtraOnDeviceForTests"/> turns it on here).
+    /// A KV source's rows passed on through a middle stage (the seven-layer span fixture over four stages: the ratio-1 source,
+    /// layer 2, shares its stage with the ratio-2 layer 1 and is read on the two stages after it): over a long decode the writer's
+    /// stage is traced again at its ratio-2 buckets while the middle stage (ratio 1 only) advances, and the last stage's mirror
+    /// rows must follow the run, not the writer's earlier trace. Bit-equal to one device on the managed CPU, the stage extra on
+    /// its (simulated) devices (V4.1 1017 over four ggml_cuda stages drifted from decode step ~256 on: KV source 20's rows).
     /// </summary>
-    [GgmlTheory(BackendType.GgmlCuda, Devices = 2,
-        Skip = "Open bug: V4.1's stage extra handed on the CUDA devices drifts over a long decode (StageExtraOnDevice off); this reproduces it")]
-    [InlineData(2)]
-    public void ALongDecodeHandsTheStageExtraOverOnGgmlCudaAsTheHostDoes(int stages)
+    [Fact]
+    public void KvSourceRowsPassedOnThroughAMiddleStageFollowTheRunOnTheManagedBackend()
     {
-        string census = "";
-        var host = RunRuntime("v41", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: stages,
-            prepare: m => m.StageHandOffOnHostForTests = true).Result;
-        DeepSeekGoldens.Result device;
+        var one = RunRuntime("v41-span", BackendType.Cpu, _dir, LongDecode, yoco: false).Result;
+        string layout = "", census = "";
+        DeepSeekGoldens.Result staged;
         DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = true;
+        // Stages 0 | 1-2 | 3-4 | 5-6 (as weights the balance splits evenly).
+        ModelBase.LayerBalanceBytesForTests.Value = new long[] { 3, 1, 2, 1, 2, 1, 2 };
         try
         {
-            device = RunRuntime("v41", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: stages,
-                inspect: m => census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}").Result;
+            staged = RunRuntime("v41-span", BackendType.Cpu, _dir, LongDecode, yoco: false, layerSplit: 4, inspect: m =>
+            {
+                layout = string.Join(",", Enumerable.Range(0, m.Config.NumLayers).Select(l => m.Mesh.StageOf(l)));
+                census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}";
+            }).Result;
         }
-        finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false; }
-        output.WriteLine(census);
-        AssertSameOutputs(host, device, $"{stages} ggml_cuda stages, the extra on the devices against through the host");
-        output.WriteLine($"{stages} ggml_cuda stages: {host.Outputs.Count} outputs bit-equal ({census})");
+        finally
+        {
+            DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false;
+            ModelBase.LayerBalanceBytesForTests.Value = null;
+        }
+        output.WriteLine($"stage of each layer: {layout}; {census}");
+        // The shape the check needs: the source (layer 2) on the stage of a ratio-2 layer (1), its readers 3..6 on two later stages.
+        var stageOf = layout.Split(',').Select(int.Parse).ToArray();
+        Assert.True(stageOf[1] == stageOf[2] && stageOf[3] > stageOf[2] && stageOf[6] > stageOf[3],
+            $"the planner's split ({layout}) does not pass layer 2's rows through a middle stage");
+        AssertSameOutputs(one, staged, "4 stages (layer 2's rows passed on) against one device");
+        output.WriteLine($"4 stages: {one.Outputs.Count} outputs bit-equal to one device");
+    }
+
+    /// <summary>
+    /// The span fixture's pass-on over four ggml_cuda stages: the stage extra handed on the devices (forced on here) is the host's
+    /// hand-off, bit for bit, over the long decode.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 4)]
+    [InlineData(4)]
+    public void KvSourceRowsPassedOnThroughAMiddleStageFollowTheRunOnGgmlCuda(int stages)
+    {
+        Assert.Equal(4, stages);
+        ModelBase.LayerBalanceBytesForTests.Value = new long[] { 3, 1, 2, 1, 2, 1, 2 };
+        string census = "";
+        try
+        {
+            var host = RunRuntime("v41-span", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: 4,
+                prepare: m => m.StageHandOffOnHostForTests = true).Result;
+            DeepSeekGoldens.Result device;
+            DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = true;
+            try
+            {
+                device = RunRuntime("v41-span", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: 4,
+                    inspect: m => census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}").Result;
+            }
+            finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false; }
+            AssertSameOutputs(host, device, "4 ggml_cuda stages, the extra on the devices against through the host");
+            output.WriteLine($"4 ggml_cuda stages: {host.Outputs.Count} outputs bit-equal ({census})");
+        }
+        finally { ModelBase.LayerBalanceBytesForTests.Value = null; }
     }
 
     // ---------------------------------------------------------------- rewinds, YOCO, Engram placement

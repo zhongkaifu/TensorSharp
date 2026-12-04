@@ -254,18 +254,19 @@ namespace TensorSharp.Models
         /// writes its mirrors and reads the candidate scores from the device copy without the host reading it.
         /// </summary>
         /// <remarks>
-        /// Off (the extra goes through the host) until an open bug is fixed: with the extra handed on the CUDA devices (ggml_cuda
-        /// and the direct-CUDA executor alike) a long decode drifts. V4.1 1017 over four ggml_cuda stages, decode-heavy paired NLL
-        /// against the legacy (2,303 prefilled, 2,304 decoded): x1.083, the signed dNLL per 256 decode steps rising to +0.10..+0.14
-        /// from step ~256 on; with the extra through the host x0.998, flat. The managed backend hands it on its devices bit-equal
-        /// to one device (ALongDecodeOverStagesMatchesOneDeviceOnTheManagedBackend), so the C# bookkeeping holds and the CUDA
-        /// executors' binding or carrying of the extra is suspect. Reproducer:
-        /// DeepSeek41RuntimeGoldensTests.ALongDecodeHandsTheStageExtraOverOnGgmlCudaAsTheHostDoes (through
+        /// Off (the extra goes through the host) until the device path is validated again on real weights. With the extra handed
+        /// on the devices a long decode had drifted: V4.1 1017 over four ggml_cuda stages, decode-heavy paired NLL against the
+        /// legacy (2,303 prefilled, 2,304 decoded): x1.083, the signed dNLL per 256 decode steps rising to +0.10..+0.14 from step
+        /// ~256 on; with the extra through the host x0.998, flat. The cause was the rows of a KV source passed on through a middle
+        /// stage (<see cref="EmitStageExtra"/>): the middle stage kept the writer's traced rows object, which stops moving once the
+        /// writer's stage is traced again at a compressed-row bucket of its own while the middle stage advances, so the last
+        /// stage wrote its mirror at stale rows. Reproducer, managed and ggml_cuda:
+        /// DeepSeek41RuntimeGoldensTests.KvSourceRowsPassedOnThroughAMiddleStageFollowTheRun* (through
         /// <see cref="StageExtraOnDeviceForTests"/>).
         /// </remarks>
         protected override bool StageExtraOnDevice => StageExtraOnDeviceForTests.Value;
 
-        /// <summary>Tests: the stage extra on the devices (<see cref="StageExtraOnDevice"/>, off while its CUDA drift is open).</summary>
+        /// <summary>Tests: the stage extra on the devices (<see cref="StageExtraOnDevice"/>, off until revalidated).</summary>
         internal static readonly AsyncLocal<bool> StageExtraOnDeviceForTests = new();
 
         /// <summary>A run of the stage extra's records: a KV source's rows for a sequence (<see cref="Rows"/>: their cache rows in
@@ -300,14 +301,35 @@ namespace TensorSharp.Models
             long blocks = 0;
             if (_receivedDevice is { } received)
             {
-                // What an earlier stage handed this one on the device for a stage after it: those records as they lie.
-                foreach (ExtraGroup g in received.Layout)
+                // What an earlier stage handed this one on the device for a stage after it: those records as they lie. Their rows
+                // are this stage's own objects, taken each run from the layout the stage received (below): the stage that wrote
+                // them may be traced again (a compressed-row bucket of its own ratios) while this one advances, and the rows of
+                // its earlier trace then stop moving; a later stage wrote its mirrors at those rows (V4.1 1017 over four ggml_cuda
+                // stages: KV source 20's rows passed on to the last stage, a decode drift from step ~256 on).
+                var passed = new List<(int Index, ExtraGroup Traced, RunRows Rows)>();
+                for (int index = 0; index < received.Layout.Count; index++)
                 {
+                    ExtraGroup g = received.Layout[index];
                     if (!ReadAfter(g.Source, stage)) continue;
                     parts.Add(step.Cont(step.View2(received.Node, width, g.Records, width * f, (long)g.Offset * width * f)));
-                    layout.Add(g with { Offset = (int)blocks });
+                    RunRows rows = g.Rows == null ? null : new RunRows { Rows = g.Rows.Rows, Follows = g.Rows.Follows };
+                    if (rows != null) passed.Add((index, g, rows));
+                    layout.Add(g with { Offset = (int)blocks, Rows = rows });
                     blocks += g.Records;
                 }
+                // An advanced step's rows of the groups it passes on: the received layout's of this run (a layout of another
+                // shape refuses the advance, and the step is traced).
+                if (passed.Count > 0 && MayAdvance(step))
+                    FollowRows(step, TracedThenRun(new int[1], () =>
+                    {
+                        foreach (var (index, traced, rows) in passed)
+                        {
+                            if (GroupOfRun(index, traced) is not { Rows: { } now }) return Array.Empty<int>();
+                            rows.Rows = now.Rows;
+                            rows.Follows = now.Follows;
+                        }
+                        return new int[1];
+                    }));
             }
             else
             {
