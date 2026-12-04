@@ -58,6 +58,9 @@ MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
 `TENSORSHARP_QWEN4_SNAPSHOT` 指向本地 RadixArk 快照目录。这份预设也适用于
 [TensorAgent 无界面启动器](../../TensorAgent/README.md#on-the-desktop-macos-and-windows)。
 
+预设名称中的 NVFP4 指 ModelOpt 权重。Blackwell 预设和长上下文设置均使用 F16 KV 缓存。
+TensorSharp 的 `q4_0` KV 选项使用 GGML 的另一种分块量化格式。
+
 该快照首次加载会写入约 21 GB 的派生权重，官方 BF16 快照约需 46 GB。
 后续加载会复用缓存。可以将
 `TENSORSHARP_HF_CACHE` 指向有足够空间的可写目录，默认使用平台的本地应用数据目录下的

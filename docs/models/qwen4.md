@@ -66,6 +66,10 @@ For concurrent text serving on a Linux Blackwell GPU, use the
 `TENSORSHARP_QWEN4_SNAPSHOT` set to the local RadixArk snapshot directory. The
 same file works with the [headless TensorAgent launcher](../../TensorAgent/README.md#on-the-desktop-macos-and-windows).
 
+The NVFP4 name describes the ModelOpt weights. The Blackwell preset and its
+long-context overlay both use an F16 KV cache. TensorSharp's `q4_0` KV option
+uses GGML's separate block-quantized format.
+
 The first load writes roughly 21 GB of derived weights for this snapshot.
 The official BF16 snapshot needs roughly 46 GB of derived weights.
 Later loads reuse the cache. Set `TENSORSHARP_HF_CACHE` to a writable location
