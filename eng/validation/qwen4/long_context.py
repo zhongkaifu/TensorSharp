@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Prepare, run and summarize single-request long-context benchmarks."""
+
+import argparse
+from contextlib import suppress
+import csv
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import time
+from urllib.request import urlopen
+
+from oai_bench import one_request
+
+
+WARMUP_PROMPT = "Write a short poem about the change of seasons."
+TAIL = "\n\nBased on the text above, write a detailed, numbered and well-organized summary."
+
+
+def save_json(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def prepare(args):
+    from tokenizers import Tokenizer
+
+    tokenizer = Tokenizer.from_file(str(args.tokenizer))
+    def count(text):
+        return len(tokenizer.encode(text, add_special_tokens=False).ids)
+    source = args.corpus.read_text(encoding="utf-8").strip()
+    if not source:
+        raise ValueError("The source corpus is empty.")
+    args.output.mkdir(parents=True, exist_ok=True)
+    source_tokens = count(source)
+    if source_tokens == 0:
+        raise ValueError("The tokenizer produced no source tokens.")
+    max_tokens = max(args.sizes)
+    copies = max(2, (max_tokens // source_tokens) + 2)
+    body = "\n\n".join(f"Part {part}\n{source}" for part in range(1, copies + 1))
+    while count(body) < max_tokens:
+        body += f"\n\nNext part\n{source}"
+
+    cases = []
+    for repeat in range(1, args.repeats + 1):
+        prefix = f"Benchmark document {repeat:03d}. Read the complete text carefully.\n\n"
+        full = prefix + body
+        tokens = tokenizer.encode(full, add_special_tokens=False)
+        tail_tokens = count(TAIL)
+        for target in sorted(set(args.sizes)):
+            # Use tokenizer offsets to cut at a token boundary. Encoding across
+            # the cut and instruction again accounts for a possible BPE merge.
+            cut_index = max(0, target - tail_tokens - 1)
+            for _ in range(8):
+                cut = tokens.offsets[cut_index][1]
+                prompt = full[:cut] + TAIL
+                actual = count(prompt)
+                if abs(actual - target) <= 2:
+                    break
+                cut_index += target - actual
+            if abs(actual - target) > 2:
+                raise ValueError(f"Cannot construct the {target}-token prompt (last estimate {actual}).")
+            filename = f"ctx{target}-r{repeat}.txt"
+            (args.output / filename).write_text(prompt, encoding="utf-8")
+            cases.append({"target_tokens": target, "payload_tokens": actual, "repeat": repeat,
+                          "file": filename, "sha256": digest(prompt)})
+    manifest = {"tokenizer_sha256": hashlib.sha256(args.tokenizer.read_bytes()).hexdigest(),
+                "corpus_sha256": digest(source), "corpus_tokens": source_tokens, "cases": cases}
+    save_json(args.output / "manifest.json", manifest)
+    print(f"Prepared {len(cases)} prompts in {args.output}", flush=True)
+    return 0
+
+
+def request_args(port, model, reasoning, timeout, output_tokens):
+    reasoning_values = {"reasoning_effort": "none"} if reasoning == "top" else {
+        "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"}}
+    return argparse.Namespace(base_url=f"http://127.0.0.1:{port}", model=model, timeout=timeout,
+                              max_tokens=output_tokens, temperature=0.0, top_p=1.0,
+                              top_k=None, seed=0, ignore_eos=True, include_usage=True,
+                              raw_completions=False, system=None, extra_body=json.dumps(reasoning_values),
+                              api_key=None, _n_prompts=1)
+
+
+def completion_status(raw, payload, target, output, tolerance):
+    if raw.get("error"):
+        return "request_failed", raw["error"]
+    prompt = raw.get("prompt_tokens")
+    observed = raw.get("completion_tokens")
+    details = (raw.get("usage") or {}).get("prompt_tokens_details") or {}
+    if not isinstance(prompt, int) or raw.get("tokens_from") != "usage":
+        return "usage_missing", "Engine did not return both authoritative prompt and completion usage."
+    if details.get("cached_tokens", 0):
+        return "cached_prompt", f"Engine reported {details['cached_tokens']} cached prompt tokens."
+    if abs(prompt - target) > tolerance or prompt + 2 < payload:
+        return "input_mismatch", f"Expected approximately {target} prompt tokens, engine reported {prompt}."
+    if observed != output or raw.get("finish_reason") != "length":
+        return "output_mismatch", f"Expected {output} output tokens and length finish, got {observed} and {raw.get('finish_reason')}."
+    if not raw.get("ttft_s") or not raw.get("decode_tok_s"):
+        return "timing_missing", "No measurable first-token/decode interval was present in the stream."
+    return "ok", None
+
+
+def run(args):
+    command = args.command[1:] if args.command and args.command[0] == "--" else args.command
+    if not command:
+        raise ValueError("Supply the server command after --.")
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    sizes = set(args.sizes) if args.sizes else None
+    cases = sorted((c for c in manifest["cases"] if sizes is None or c["target_tokens"] in sizes),
+                   key=lambda c: (c["target_tokens"], c["repeat"]))
+    if not cases:
+        raise ValueError("The manifest contains none of the requested context lengths.")
+    out = args.results / args.lane
+    out.mkdir(parents=True, exist_ok=False)
+    status = {"engine": args.engine, "lane": args.lane, "weights": args.weights,
+              "kv_dtype": args.kv_dtype, "revision": args.revision, "notes": args.notes,
+              "concurrency": 1, "context_limit": args.context_limit, "output_tokens": args.tokens,
+              "manifest_tokenizer_sha256": manifest.get("tokenizer_sha256"),
+              "manifest_corpus_sha256": manifest.get("corpus_sha256"),
+              "command": command, "started_utc": now(), "ready": False, "cases": []}
+    status_path = out / "status.json"
+    save_json(status_path, status)
+    manifest_directory = args.manifest.parent
+    server = None
+    monitor = None
+    device_log = None
+    stop = False
+    try:
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", args.port)) == 0:
+                raise RuntimeError(f"Port {args.port} already has a server.")
+        if args.sample_gpu:
+            device_log = (out / "device.csv").open("w", encoding="utf-8")
+            try:
+                monitor = subprocess.Popen(
+                    ["nvidia-smi", "--query-gpu=timestamp,memory.total,memory.used,utilization.gpu,temperature.gpu,clocks.sm",
+                     "--format=csv,nounits", "-l", "1"], stdout=device_log, stderr=subprocess.STDOUT)
+            except OSError as exc:
+                status["device_sampling_error"] = str(exc)
+        with (out / "server.log").open("w", encoding="utf-8") as log:
+            startup = time.monotonic()
+            server = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            while server.poll() is None and time.monotonic() - startup < args.startup_timeout:
+                try:
+                    with urlopen(f"http://127.0.0.1:{args.port}/v1/models", timeout=3) as response:
+                        model = json.load(response)["data"][0]["id"]
+                    break
+                except (OSError, ValueError, KeyError, IndexError):
+                    time.sleep(2)
+            else:
+                raise RuntimeError(f"Server did not start (exit code {server.poll()}); see server.log.")
+            status.update(ready=True, model=model, startup_s=time.monotonic() - startup)
+            save_json(status_path, status)
+            client = request_args(args.port, model, args.reasoning, args.timeout, args.tokens)
+            warmup = one_request(client, {"prompt": WARMUP_PROMPT, "max_tokens": 12}, -1)
+            save_json(out / "warmup.json", warmup)
+            if warmup.get("error"):
+                raise RuntimeError(f"Short warmup failed: {warmup['error']}")
+            for index, case in enumerate(cases):
+                result = dict(case)
+                target, payload = case["target_tokens"], case["payload_tokens"]
+                if server.poll() is not None:
+                    result.update(status="server_exited", reason=f"Server exited with code {server.poll()}; see server.log.")
+                elif payload + args.tokens > args.context_limit:
+                    result.update(status="context_not_configured", reason="Payload and requested output exceed this lane's configured context.")
+                else:
+                    text = (manifest_directory / case["file"]).read_text(encoding="utf-8")
+                    if digest(text) != case["sha256"]:
+                        raise ValueError(f"Prompt hash mismatch: {case['file']}")
+                    print(f"{args.lane}: {target} input tokens, repeat {case['repeat']}", flush=True)
+                    start = time.monotonic()
+                    raw = one_request(client, {"prompt": text}, index)
+                    result.update(wall_s=time.monotonic() - start, request=raw)
+                    kind, reason = completion_status(raw, payload, target, args.tokens, args.tolerance)
+                    result.update(status=kind, reason=reason)
+                    if kind == "ok":
+                        result.update(prompt_tokens=raw["prompt_tokens"], completion_tokens=raw["completion_tokens"],
+                                      ttft_s=raw["ttft_s"], effective_prefill_tok_s=raw["prompt_tokens"] / raw["ttft_s"],
+                                      decode_tok_s=raw["decode_tok_s"], e2e_s=raw.get("e2e_s"))
+                print(f"{args.lane}: {target} repeat {case['repeat']} {result['status']}", flush=True)
+                status["cases"].append(result)
+                save_json(status_path, status)
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        status["error"] = str(exc)
+        print(status["error"], file=sys.stderr, flush=True)
+    except KeyboardInterrupt:
+        status["error"] = "Lane interrupted."
+        stop = True
+    finally:
+        if server is not None:
+            status["server_exit_code_before_cleanup"] = server.poll()
+            with suppress(ProcessLookupError):
+                os.killpg(server.pid, signal.SIGTERM)
+            if server.poll() is None:
+                try:
+                    server.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(server.pid, signal.SIGKILL)
+                    server.wait()
+        if monitor is not None and monitor.poll() is None:
+            monitor.terminate()
+            try:
+                monitor.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                monitor.kill()
+                monitor.wait()
+        if device_log is not None:
+            device_log.close()
+        recorded = {(c["target_tokens"], c["repeat"]) for c in status["cases"]}
+        for case in cases:
+            if (case["target_tokens"], case["repeat"]) not in recorded:
+                status["cases"].append({**case, "status": "not_run", "reason": status.get("error", "Lane ended before request.")})
+        status["ended_utc"] = now()
+        save_json(status_path, status)
+    if stop:
+        return 130
+    return int(any(c["status"] != "ok" for c in status["cases"]))
+
+
+SUMMARY_FIELDS = ("prompt_tokens", "completion_tokens", "ttft_s", "effective_prefill_tok_s", "decode_tok_s", "e2e_s")
+
+
+def summarize(args):
+    rows = []
+    prompts = {}
+    protocol = None
+    tokenizer = None
+    for filename in args.status:
+        lane = json.loads(filename.read_text(encoding="utf-8"))
+        current_protocol = (lane["concurrency"], lane["output_tokens"])
+        if protocol is None:
+            protocol = current_protocol
+        if current_protocol != protocol:
+            raise ValueError(f"Different concurrency or output budget: {filename}.")
+        current_tokenizer = lane.get("manifest_tokenizer_sha256")
+        if current_tokenizer is not None:
+            if tokenizer is not None and current_tokenizer != tokenizer:
+                raise ValueError(f"Different prompt tokenizer: {filename}.")
+            tokenizer = current_tokenizer
+        for case in lane["cases"]:
+            key = (case["target_tokens"], case["repeat"])
+            if prompts.setdefault(key, case["sha256"]) != case["sha256"]:
+                raise ValueError(f"Different prompt bytes for context {key[0]}, repeat {key[1]}: {filename}.")
+        for target in sorted({c["target_tokens"] for c in lane["cases"]}):
+            cases = [c for c in lane["cases"] if c["target_tokens"] == target]
+            ok = [c for c in cases if c["status"] == "ok"]
+            row = {k: lane[k] for k in ("engine", "lane", "revision", "weights", "kv_dtype", "context_limit")}
+            row.update(target_tokens=target, passed=len(ok), attempts=len(cases),
+                       result="ok" if len(ok) == len(cases) else "partial" if ok else "unavailable",
+                       failures=sorted({f"{c['status']}: {c['reason']}" for c in cases if c["status"] != "ok"}))
+            for key in SUMMARY_FIELDS:
+                all_metrics = [c[key] for c in ok if c.get(key) is not None]
+                row[key] = statistics.median(all_metrics) if all_metrics else None
+            rows.append(row)
+    args.output.mkdir(parents=True, exist_ok=True)
+    save_json(args.output / "summary.json", rows)
+    with (args.output / "summary.csv").open("w", encoding="utf-8", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows({**r, "failures": " | ".join(r["failures"])} for r in rows)
+    if args.plot:
+        from matplotlib import pyplot as plt
+
+        sizes = sorted({row["target_tokens"] for row in rows})
+        plot, axes = plt.subplots(1, 3, figsize=(13.2, 4.7), layout="constrained")
+        metrics = [("ttft_s", "Time to first token (s)"),
+                   ("effective_prefill_tok_s", "Effective prefill (tokens/s)"),
+                   ("decode_tok_s", "Streamed decode (tokens/s)")]
+        lanes = list(dict.fromkeys(row["lane"] for row in rows))
+        for ax, (field, title) in zip(axes, metrics):
+            for lane in lanes:
+                chosen = {r["target_tokens"]: r[field] for r in rows if r["lane"] == lane}
+                ax.plot(sizes, [chosen.get(size) for size in sizes], marker="o", label=lane)
+            ax.set_title(title)
+            ax.set_xticks(sizes, [f"{s // 1024}K" for s in sizes])
+            ax.set_xlabel("Requested input tokens")
+            ax.grid(axis="y", alpha=0.25)
+        axes[0].legend(fontsize="small")
+        plot.suptitle("Single-request long-context benchmark · missing points did not complete")
+        plot.savefig(args.output / "long-context.png", dpi=180)
+        plot.savefig(args.output / "long-context.svg")
+        plt.close(plot)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="mode", required=True)
+    prep = sub.add_parser("prepare")
+    prep.add_argument("--tokenizer", type=Path, required=True, help="Local tokenizer.json for common prompt sizing.")
+    prep.add_argument("--corpus", type=Path, required=True)
+    prep.add_argument("--output", type=Path, required=True)
+    prep.add_argument("--sizes", type=int, nargs="+", default=[65536, 131072, 262144])
+    prep.add_argument("--repeats", type=int, default=2)
+    prep.set_defaults(invoke=prepare)
+    bench = sub.add_parser("run")
+    for key in ("engine", "lane", "weights", "kv-dtype", "revision"):
+        bench.add_argument(f"--{key}", required=True)
+    bench.add_argument("--notes", default="")
+    bench.add_argument("--port", type=int, default=23728)
+    bench.add_argument("--context-limit", type=int, required=True)
+    bench.add_argument("--manifest", type=Path, required=True)
+    bench.add_argument("--results", type=Path, required=True)
+    bench.add_argument("--sizes", type=int, nargs="+")
+    bench.add_argument("--tokens", type=int, default=128)
+    bench.add_argument("--reasoning", choices=["top", "kwargs"], default="kwargs")
+    bench.add_argument("--timeout", type=float, default=1800)
+    bench.add_argument("--startup-timeout", type=float, default=900)
+    bench.add_argument("--sample-gpu", action="store_true")
+    bench.add_argument("--tolerance", type=int, default=64, help="Allowed prompt template overhead relative to target.")
+    bench.add_argument("command", nargs=argparse.REMAINDER)
+    bench.set_defaults(invoke=run)
+    summary = sub.add_parser("summarize")
+    summary.add_argument("--status", type=Path, nargs="+", required=True)
+    summary.add_argument("--output", type=Path, required=True)
+    summary.add_argument("--plot", action="store_true")
+    summary.set_defaults(invoke=summarize)
+    args = parser.parse_args()
+    if args.mode == "prepare" and (args.repeats < 1 or min(args.sizes) < 256):
+        parser.error("Use positive repeats and input lengths of at least 256 tokens.")
+    if args.mode == "run":
+        if args.tokens < 2 or args.context_limit < 1 or args.tolerance < 0:
+            parser.error("Use at least two generated tokens, positive context and nonnegative tolerance.")
+
+        def interrupt_lane(_signo, _frame):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, interrupt_lane)
+    return args.invoke(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

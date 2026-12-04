@@ -6,6 +6,7 @@ same way, so the engines can be compared on equal terms. Standard-library Python
 
 | Tool | What it measures |
 | --- | --- |
+| `long_context.py` and `long_context_vm.sh` | 64K / 128K / 256K single-request ingest and generation, with strict usage checks, per-lane capacity and failure records, and optional plots. |
 | `oai_bench.py` | Streaming throughput and latency: TTFT, decode tok/s per stream, aggregate output tok/s, at a given concurrency. |
 | `quality_eval.py` | Greedy quality suites: sanity, GSM8K (first 50 test rows, `data/`), JSON schema output, tool calls, multi-turn recall, needle in a haystack (16K-128K tokens). |
 | `run_lane.py` | Starts one local server on Linux or macOS, waits for its OpenAI endpoint, runs the latency, concurrency, and quality suites, then stops its process group. |
@@ -73,3 +74,50 @@ each cycle starts at its graph's first recorded kernel. Otherwise the marker ker
 Inspect the positive graph-node count and named kernels in the result before drawing conclusions. Repeated nodes establish
 stable attribution for the observed work. Kernel duration sums can overlap on different streams. The activity union counts each
 covered GPU timestamp once. Time outside that union, including any profiler overhead, cannot establish CPU idle or GPU utilization.
+
+
+## 64K, 128K and 256K comparison
+
+Prepare one common prompt manifest with the local Qwen4 tokenizer and a text corpus. The VM commands below use the
+existing WikiText-derived 32K fixture, repeated with numbered sections. Use a larger corpus for distinct text throughout
+each prompt. Every engine gets the same text at each length and repeat. The tokenizer sizes the user message. The runner
+checks the engine's actual usage, including its chat template, and excludes missing usage, cached tokens, truncation,
+and early termination from successful measurements. Each request has 128 output tokens by default.
+
+```bash
+cd /workspace/pr448
+sglang-venv/bin/python ts/eng/validation/qwen4/long_context.py prepare \
+  --tokenizer models/qwen4-hf-nvfp4/tokenizer-compat/tokenizer.json \
+  --corpus prompts/ctx32k.txt --output long-context/prompts
+TS_REVISION=SERVER_COMMIT TS_HOST_BIN=/path/to/server/bin \
+  bash ts/eng/validation/qwen4/long_context_vm.sh tensorsharp ts-f16
+bash ts/eng/validation/qwen4/long_context_vm.sh llama llama-f16
+bash ts/eng/validation/qwen4/long_context_vm.sh vllm vllm-bf16
+bash ts/eng/validation/qwen4/long_context_vm.sh sglang sglang-bf16
+```
+
+Each lane acquires the shared GPU lock and records the server command, precision, revision, GPU samples, complete usage,
+and per-request failures under `/workspace/pr448/long-context/lanes`. Context capacity defaults to 262,400 tokens to
+leave room for template and generated tokens beyond 262,144 input tokens. An engine may fail startup or run out of
+memory at that cap. Keep its original lane artifacts and run a separate lower-capacity lane for the points it can serve.
+For example, this records 64K and 128K in a new vLLM lane, using a 131,328-token context cap.
+
+```bash
+BENCH_SIZES='65536 131072' \
+  bash ts/eng/validation/qwen4/long_context_vm.sh vllm vllm-bf16-cap128k 131328
+```
+
+`BENCH_PREFILL_CHUNK`, `BENCH_GPU_UTIL` and `BENCH_KV_DTYPE` select engine-specific settings. Use a distinct lane name
+for each configuration. TensorSharp, vLLM and SGLang use the same ModelOpt Safetensors checkpoint. The existing
+llama.cpp lane uses the separately quantized UD-IQ4_XS GGUF for the same model family.
+
+Report TTFT from the first emitted text delta. Effective prefill throughput divides the engine-reported input tokens by
+TTFT and includes request, parsing and streaming latency. Decode throughput uses output tokens after the first divided
+by the time from first to last text delta. The raw artifacts retain native timings when supplied. Medians use valid
+requests only and preserve the number of attempts and failure reasons. Add `--plot` when matplotlib is available.
+
+```bash
+python3 eng/validation/qwen4/long_context.py summarize \
+  --status docs/validation/qwen4-long-context/lanes/*/status.json \
+  --output docs/validation/qwen4-long-context/report --plot
+```

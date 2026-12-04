@@ -119,6 +119,7 @@ def one_request(args, item, idx):
     try:
         conn.request("POST", path, body=json.dumps(body).encode("utf-8"), headers=headers)
         resp = conn.getresponse()
+        rec["http_status"] = resp.status
         if resp.status != 200:
             rec["error"] = f"HTTP {resp.status}: {resp.read()[:500].decode('utf-8', 'replace')}"
             return rec
@@ -136,6 +137,10 @@ def one_request(args, item, idx):
                 ev = json.loads(data)
             except json.JSONDecodeError:
                 continue
+            if ev.get("error"):
+                error = ev["error"]
+                rec["error"] = str(error.get("message", error) if isinstance(error, dict) else error)[:500]
+                break
             now = time.perf_counter()
             if ev.get("usage"):
                 usage = ev["usage"]
