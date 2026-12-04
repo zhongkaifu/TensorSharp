@@ -2340,6 +2340,43 @@ namespace TensorSharp.GGML
             catch (EntryPointNotFoundException) { return 0; }
         }
 
+        /// <summary>Prompt-width offloaded layers streamed to a discrete device a group of experts at a time through a bounded
+        /// staging buffer (process total).</summary>
+        public static long MoeGroupedStreamCalls()
+        {
+            try { return GgmlNative.TSGgml_MoeGroupedStreamCalls(); }
+            catch (EntryPointNotFoundException) { return 0; }
+        }
+
+        /// <summary>Host bytes the host-expert streams hold page-locked on CUDA (process total): what a model gives back on
+        /// dispose, before its memory goes.</summary>
+        public static long HostPinnedBytes()
+        {
+            try { return GgmlNative.TSGgml_HostPinnedBytes(); }
+            catch (EntryPointNotFoundException) { return 0; }
+        }
+
+        /// <summary>
+        /// An offloaded layer's routed experts (SwiGLU split, clamped where <paramref name="swigluLimit"/> &gt; 0) for a batch,
+        /// as the graph runtime's host-expert seam evaluates them: on the active accelerator with the routed experts streamed
+        /// in from host memory at a prompt width, on the host below it. <paramref name="stagingBytes"/> &lt; 0: the whole
+        /// stacks staged at once; 0: the seam's own choice; &gt; 0: groups of experts within that many staged bytes. Row-major
+        /// <paramref name="hiddenIn"/> / <paramref name="hiddenOut"/> [seqLen, hiddenDim]; ids and weights [seqLen, nUsed].
+        /// </summary>
+        public static void MoeHostExperts(IntPtr hiddenIn, IntPtr hiddenOut, int seqLen, int hiddenDim, int nFf, int numExperts, int nUsed,
+            IntPtr selectedExperts, IntPtr routingWeights,
+            IntPtr gateData, int gateType, long gateNe0, long gateNe1, long gateTotalBytes,
+            IntPtr upData, int upType, long upNe0, long upNe1, long upTotalBytes,
+            IntPtr downData, int downType, long downNe0, long downNe1, long downTotalBytes,
+            float swigluLimit, long stagingBytes)
+        {
+            if (GgmlNative.TSGgml_MoEFFNHostExpertsF32(hiddenIn, hiddenOut, seqLen, hiddenDim, nFf, numExperts, nUsed,
+                    selectedExperts, routingWeights, gateData, gateType, gateNe0, gateNe1, gateTotalBytes,
+                    upData, upType, upNe0, upNe1, upTotalBytes, downData, downType, downNe0, downNe1, downTotalBytes,
+                    swigluLimit, stagingBytes) == 0)
+                throw new InvalidOperationException($"moe_host_experts failed: {GgmlNative.LastNativeError()}");
+        }
+
         /// <summary>Prompt-width offloaded layers whose experts ran on Strata's grouped GEMM at the seam, reading and writing
         /// the span graph's own tensors (process total; 0 off Metal).</summary>
         public static long MoeMmSeamLayers()

@@ -197,6 +197,13 @@ namespace TensorSharp.Models
 
         protected override string AttentionOutputWeight(int layer) => LayerName(layer, "attn_output_b.weight");
 
+        /// <summary>The kernel warm-up's prompt at the widest step this family's prompts take, its ring step (512 rows a
+        /// sequence; a layer split pipelines them in 256-row chunks), not the default 2048 tokens, which ran four such steps:
+        /// the graph allocators reach the step's shape and the kernels load at the first. The default took 3.4-3.8 s of a cold
+        /// start on four A40s (V4.1 / V4), where the legacy engines were ready 0.1-0.4 s after their weights.</summary>
+        protected override int GgmlPrefillChunkWarmupLength
+            => base.GgmlPrefillChunkWarmupLength is int width and >= 2 ? width : RingStepRowsInUse;
+
         protected override void RotateQueryKey(RankScope rank, int layer, ref Tensor q, ref Tensor k, TokenPositions positions)
             => throw new NotSupportedException($"{Family} runs whole-forward graphs only.");
 

@@ -64,7 +64,7 @@ namespace TensorSharp.Models
                 case ResourceClass.NativeSlot:
                     return GpuMemoryBudget.TryGetReservationSpareBytes(_backend, out long spare) ? Math.Max(0, spare) : -1;
                 case ResourceClass.HostKv:
-                    return ClampToMacMemory(HostSpareBytes());
+                    return ClampToHostSpare(HostSpareBytes());
                 default:
                     return -1;
             }
@@ -98,7 +98,7 @@ namespace TensorSharp.Models
         /// </summary>
         public long QueryHostMemoryDeficitBytes()
         {
-            long? spare = HostMemorySpareForTests != null ? HostMemorySpareForTests() : OperatingSystem.IsMacOS() ? UnifiedMemorySpareBytes() : null;
+            long? spare = HostMemorySpare();
             long host = spare is long s && s < 0 ? -s : 0;
             return Math.Max(host, DeviceMemoryDeficitBytes());
         }
@@ -106,6 +106,35 @@ namespace TensorSharp.Models
         /// <summary>Tests stand in for the host's spare memory (<see cref="UnifiedMemorySpareBytes"/>; null: not measured), so
         /// what a test's prefix cache keeps does not depend on what else the machine runs.</summary>
         internal Func<long?> HostMemorySpareForTests { get; set; }
+
+        /// <summary>Tests: the host's spare memory for the models a flow constructs and queries (<see cref="HostMemorySpareForTests"/>
+        /// wins), so a test opts its own engines into a memory-pressure path without touching another test's.</summary>
+        internal static readonly System.Threading.AsyncLocal<Func<long?>> HostMemorySpareOnFlowForTests = new();
+
+        /// <summary>The test assembly's stand-in for the host's spare memory, below the per-model and per-flow ones: set once
+        /// before any test runs (<see cref="UseHostMemorySpareDefaultForTests"/>), never changed afterwards, null in a product
+        /// process. On a Mac the prefix cache evicts retained turns whenever what macOS can give falls below its reserve
+        /// (<see cref="UnifiedMemorySpareBytes"/>), so every test asserting a follow-up's reuse failed whenever another program
+        /// held the memory ("the machine is 192 MiB short of memory; evicted ..., kept 0 MiB").</summary>
+        internal static Func<long?> HostMemorySpareDefaultForTests { get; private set; }
+
+        /// <summary>Sets <see cref="HostMemorySpareDefaultForTests"/>; a second call is refused (the default is not a knob tests
+        /// turn: a test that needs the pressure path sets the per-model or per-flow stand-in).</summary>
+        internal static void UseHostMemorySpareDefaultForTests(Func<long?> spare)
+        {
+            ArgumentNullException.ThrowIfNull(spare);
+            if (HostMemorySpareDefaultForTests != null)
+                throw new InvalidOperationException("The tests' host-memory default is set once, before any test runs.");
+            HostMemorySpareDefaultForTests = spare;
+        }
+
+        /// <summary>The host's spare memory as the prefix cache weighs it: a test's stand-in (the model's, its flow's, the test
+        /// assembly's), else what macOS can give beyond its reserve; null where not measured.</summary>
+        private long? HostMemorySpare()
+        {
+            Func<long?> stand = HostMemorySpareForTests ?? HostMemorySpareOnFlowForTests.Value ?? HostMemorySpareDefaultForTests;
+            return stand != null ? stand() : OperatingSystem.IsMacOS() ? UnifiedMemorySpareBytes() : null;
+        }
 
         /// <summary>
         /// Bytes the device is short of room for one more request's state beside a headroom, which the prefix
@@ -143,10 +172,11 @@ namespace TensorSharp.Models
             catch (EntryPointNotFoundException) { return null; }
         }
 
-        /// <summary>A host spare figure (-1 unknown) bounded, on macOS, by <see cref="UnifiedMemorySpareBytes"/>.</summary>
-        private static long ClampToMacMemory(long spare)
+        /// <summary>A host spare figure (-1 unknown) bounded by the host's spare memory (<see cref="HostMemorySpare"/>: on macOS
+        /// what it can give beyond its reserve, or a test's stand-in).</summary>
+        private long ClampToHostSpare(long spare)
         {
-            if (!OperatingSystem.IsMacOS() || UnifiedMemorySpareBytes() is not long mac) return spare;
+            if (HostMemorySpare() is not long mac) return spare;
             mac = Math.Max(0, mac);
             return spare < 0 ? mac : Math.Min(spare, mac);
         }

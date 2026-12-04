@@ -4128,6 +4128,12 @@ TSG_EXPORT int TSGgml_ReleaseHostRanges(const void* const* bases, const std::uin
     }
 }
 
+// Host bytes the host-expert streams hold page-locked (cudaHostRegister by host_pin_range), process total; 0 off CUDA.
+TSG_EXPORT long long TSGgml_HostPinnedBytes()
+{
+    return static_cast<long long>(tsg::host_pinned_bytes());
+}
+
 TSG_EXPORT int TSGgml_SyncHostBuffer(void* ptr, size_t size)
 {
     // Queued work (an overlapped graph step, Metal's lazy sync) may still write what this downloads.

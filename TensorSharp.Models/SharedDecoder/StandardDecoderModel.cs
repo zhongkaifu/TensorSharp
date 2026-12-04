@@ -771,11 +771,14 @@ namespace TensorSharp.Models
                 // its own layers), a single device from its loaded weights, as before.
                 if (multiDevice)
                     ApplyModelAlignedKvCacheDefaultFromMetadata();
+                var phases = System.Diagnostics.Stopwatch.StartNew();
                 BuildMesh(executionIdentity);
                 ValidateSharedKvStages();
+                double meshSeconds = phases.Elapsed.TotalSeconds;
                 LoadWeights();
                 FuseProjections();
                 DetectMoeLayers();
+                StartExpertPrefetch();
                 // Families reshape loaded weights here, while every host copy still exists:
                 // residency below may release them (direct and GGML CUDA preloads).
                 PrepareLoadedWeights();
@@ -786,7 +789,9 @@ namespace TensorSharp.Models
                 // A tensor executor's residency uploads every expert member the plan does not leave on the host.
                 if (!IsGgmlBackend)
                     PlanExpertPlacement();
+                double weightsSeconds = phases.Elapsed.TotalSeconds;
                 PrepareResidency();
+                double residencySeconds = phases.Elapsed.TotalSeconds;
 
                 int maxContext = ResolveConfiguredContextLength();
                 int initial = PrimaryCacheAllocationLength(InitialCacheLengthForTests.Value ?? ResolveInitialCacheAllocationLength(maxContext), maxContext);
@@ -794,16 +799,26 @@ namespace TensorSharp.Models
                     Console.WriteLine($"Initial {_backend} KV cache allocation: {initial} tokens (grows on demand up to {maxContext}).");
                 InitCaches(initial, maxContext);
                 InitRecurrentStates();
+                double cachesSeconds = phases.Elapsed.TotalSeconds;
                 if (IsGgmlBackend)
+                {
                     PlanExpertPlacement();
+                    UploadDeviceWeights();
+                }
+                double expertsSeconds = phases.Elapsed.TotalSeconds;
                 StartHostWarm();
                 PreReplicateNormWeights();
                 Console.WriteLine($"  Placement: {_mesh.Describe()} (shared decoder runtime).");
+                Console.WriteLine($"  Load phases: devices {meshSeconds:F1}s, weights mapped and read {weightsSeconds - meshSeconds:F1}s, " +
+                    $"resident {residencySeconds - weightsSeconds:F1}s, caches {cachesSeconds - residencySeconds:F1}s" +
+                    (expertsSeconds - cachesSeconds >= 0.05 ? $", plan and file uploads {expertsSeconds - cachesSeconds:F1}s" : "") +
+                    $", the rest {phases.Elapsed.TotalSeconds - expertsSeconds:F1}s.");
                 if (_mesh.Stages > 1 && _mesh.TensorParallel > 1)
                     Console.WriteLine($"  Stage collectives: {_mesh.DescribeCollectives()}.");
             }
             catch
             {
+                StopExpertPrefetch();
                 // A Bonsai2 load releases what it owns without virtual dispatch into a subclass whose constructor has
                 // not finished, and each object independently: a missing native reset export must neither hide the
                 // load error nor leak the transcoded weights and their registered transforms.

@@ -43,10 +43,43 @@ namespace TensorSharp.Models
         /// <summary>A weight the host reads and the accelerator never binds (Flash Next's PLE table).</summary>
         protected virtual bool IsHostOnlyWeight(string name) => false;
 
-        /// <remarks>Routed experts the explicit placement keeps in host memory still weigh: a prompt chunk streams a layer's
-        /// stack to its device (V4.1's two offloaded layers weighed as nothing left stage 0 no room for the 3.1 GB staging
-        /// buffer of a 2048-row chunk).</remarks>
-        protected override bool CountsInLayerBalance(string tensorName) => !IsHostOnlyWeight(tensorName);
+        /// <summary>Whether a host-only table the process can hold beside 6 GB more is copied into process memory on Linux
+        /// (<see cref="StartHostWarm"/>: Flash Next's PLE table, whose warmed pages a memory cgroup's page cache dropped for the
+        /// model's other files). A family whose tables are most of the host's memory keeps them mapped and warmed instead:
+        /// a copy is memory nothing can reclaim.</summary>
+        protected virtual bool CopiesHostOnlyTables => true;
+
+        /// <remarks>Routed experts the explicit placement keeps in host memory weigh what a prompt chunk puts on their
+        /// device: the whole stacks where the chunk stages them whole (weighed as nothing, V4.1's two offloaded layers left
+        /// stage 0 no room for the 3.1 GB staging buffer of a 2048-row chunk), the staging bound where the chunk streams them a
+        /// group of experts at a time (<see cref="StreamsHostExpertsInGroups"/>): weighed whole there, V4.1's 7.3 GB on stage 0
+        /// moved a layer onto stage 1 of four A40s, whose 1.1 GB left fitted no second DSpark request's slot where the legacy
+        /// served four at once.</remarks>
+        protected override long LayerBalanceBytes(string tensorName, long residentBytes)
+            => IsHostOnlyWeight(tensorName) ? 0
+                : _gguf == null ? residentBytes : ExpertBalanceBytes(_gguf.Tensors, tensorName, residentBytes, _backend, MoeOffload);
+
+        /// <summary>The bound of a group's stacks when a prompt chunk streams an offloaded layer's experts a group at a time
+        /// (ggml_ops_moe.cpp, kGroupedStagingBytes).</summary>
+        internal const long HostExpertGroupStagingBytes = 512L << 20;
+
+        /// <summary>What a tensor of a checkpoint (<paramref name="tensors"/>) weighs in the layer balance under
+        /// <paramref name="offload"/> on <paramref name="backend"/>: an offloaded expert stack whose layer streams its prompt chunks
+        /// a group of experts at a time (moe_ffn_stream_grouped_impl's layouts: ggml_cuda or ggml_vulkan, separate gate and up
+        /// stacks, no expert biases) weighs at most a third of <paramref name="stagingBytes"/> (a group's gate, up and down);
+        /// every other tensor its <paramref name="residentBytes"/>.</summary>
+        internal static long ExpertBalanceBytes(IReadOnlyDictionary<string, GgufTensorInfo> tensors, string tensorName, long residentBytes,
+            BackendType backend, MoeCpuOffloadPolicy offload, long stagingBytes = HostExpertGroupStagingBytes)
+        {
+            if (!offload.IsOffloadedExpertWeightName(tensorName) || backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan)
+                || !LayerSplitPlan.TryGetLayer(tensorName, out int layer))
+                return residentBytes;
+            string prefix = $"blk.{layer}.";
+            bool grouped = tensors.ContainsKey(prefix + "ffn_gate_exps.weight") && tensors.ContainsKey(prefix + "ffn_up_exps.weight")
+                && !tensors.ContainsKey(prefix + "ffn_gate_exps.bias") && !tensors.ContainsKey(prefix + "ffn_up_exps.bias")
+                && !tensors.ContainsKey(prefix + "ffn_down_exps.bias");
+            return grouped ? Math.Min(residentBytes, stagingBytes / 3) : residentBytes;
+        }
 
         /// <summary>The drafter named for this load lands on the head's stage (<see cref="_pendingDraftBytes"/>).</summary>
         protected override long LastStageExtraBalanceBytes => _pendingDraftBytes;
@@ -109,7 +142,7 @@ namespace TensorSharp.Models
                 // 4K prompt 7.1 s against 2.1 s, 0.5 s against 0.13 for a short one). Elsewhere the pages are warmed. The copy
                 // must leave room for the experts' page locks: beside 27.8 GB of them a 62 GB cgroup thrashed (a 16 GB card's 4K
                 // prompt 93 s against 7.2), where the page cache gives the table's cold rows up instead.
-                if (OperatingSystem.IsLinux() && available - locked - copyBytes >= q.RawBytes + HostTableCopyHeadroom)
+                if (CopiesHostOnlyTables && OperatingSystem.IsLinux() && available - locked - copyBytes >= q.RawBytes + HostTableCopyHeadroom)
                 {
                     copies.Add(q);
                     copyBytes += q.RawBytes;
@@ -352,8 +385,10 @@ namespace TensorSharp.Models
             var layerBytes = new long[n];
             for (int l = 0; l < n; l++)
                 layerBytes[l] = _moeLayer[l] ? LayerExpertBytes(l) : 0;
-            // The caches and float weights were filled on the host; their first device bindings are still to come.
-            long pending = checked(CacheBytes() + _pendingDraftBytes + DeviceBoundFloatBytes());
+            // The caches and float weights were filled on the host; their first device bindings are still to come, and the
+            // file-backed weights go up with the routed experts after this plan.
+            long pending = checked(CacheBytes() + _pendingDraftBytes + DeviceBoundFloatBytes()
+                + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank()));
             long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total), allExperts = 0;
             foreach (long b in layerBytes) allExperts += b;
             // Experts that fit beside everything else stay whole on the device: the plan's scratch reserve is Flash Next's
@@ -547,9 +582,10 @@ namespace TensorSharp.Models
                     long stageExperts = 0;
                     for (int l = from; l < to; l++)
                         stageExperts += layerBytes[l - from] = _moeLayer[l] ? LayerExpertBytes(l) : 0;
-                    // The stage's share of what binds on first use: its layers' caches, the float weights, the drafter on the last.
+                    // The stage's share of what binds on first use: its layers' caches, the float weights, the drafter on the
+                    // last; and its device's file-backed weights, which go up with the routed experts after this plan.
                     long pending = checked(CacheBytes() * (to - from) / Math.Max(1, n) + floatBytes / _mesh.Stages
-                        + (s == _mesh.Stages - 1 ? _pendingDraftBytes : 0));
+                        + (s == _mesh.Stages - 1 ? _pendingDraftBytes : 0) + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank()));
                     long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
                     if (stageExperts + pending + headroom <= free)
                         continue;
