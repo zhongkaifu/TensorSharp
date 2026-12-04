@@ -15,6 +15,28 @@ public sealed class GgmlCudaHcReadTests(ITestOutputHelper output)
     private const int Hidden = 2048, Groups = 4, Rank = 256, Width = Hidden * Groups;
     private const float Eps = 1e-6f;
 
+    private static bool Enabled(string option)
+        => (Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{option}")
+            ?? Environment.GetEnvironmentVariable($"TS_Q4E_CUDA_{option}")) == "1";
+
+    [Fact]
+    public void ExecutorAdmissionChecksShapeAndRequiresBothOptionsForScatter()
+    {
+        var cuda = GgmlGraphExecutor.For(GgmlBackendType.Cuda);
+        bool read = Enabled("HC_READ");
+        Assert.Equal(read, cuda.TakesDecodeHyperConnectionRead(9, Hidden, Groups, Rank));
+        Assert.Equal(read, cuda.TakesDecodeHyperConnectionRead(16, Hidden, Groups, Rank));
+        Assert.Equal(read && Enabled("HC_PIPELINE"), cuda.TakesDecodeHyperConnectionScatter(16, Hidden, Groups));
+        Assert.False(cuda.TakesDecodeHyperConnectionRead(8, Hidden, Groups, Rank));
+        Assert.False(cuda.TakesDecodeHyperConnectionRead(17, Hidden, Groups, Rank));
+        Assert.False(cuda.TakesDecodeHyperConnectionRead(16, Hidden, Groups, Rank / 2));
+        Assert.False(cuda.TakesDecodeHyperConnectionScatter(16, Hidden * 2, Groups));
+        Assert.False(cuda.TakesDecodeHyperConnectionScatter(16, Hidden, Groups * 2));
+        var cpu = GgmlGraphExecutor.For(GgmlBackendType.Cpu);
+        Assert.False(cpu.TakesDecodeHyperConnectionRead(16, Hidden, Groups, Rank));
+        Assert.False(cpu.TakesDecodeHyperConnectionScatter(16, Hidden, Groups));
+    }
+
     [CudaTheory(GgmlBackend = BackendType.GgmlCuda)]
     [InlineData(9, true, false)]
     [InlineData(16, true, false)]
@@ -25,9 +47,9 @@ public sealed class GgmlCudaHcReadTests(ITestOutputHelper output)
     public unsafe void CopiesTheIndependentHcReadOnReplay(int rows, bool decode, bool prepare)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
-        bool enabled = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_HC_READ") == "1";
+        bool enabled = Enabled("HC_READ");
         bool expectFusion = enabled && decode && rows <= 16 && CudaDevice.GetDevice(0).ComputeCapabilityMajor == 12;
-        bool expectPrepare = prepare && expectFusion && Environment.GetEnvironmentVariable("TS_Q4E_CUDA_HC_PIPELINE") == "1";
+        bool expectPrepare = prepare && expectFusion && Enabled("HC_PIPELINE");
 
         var random = new Random(448);
         float Value(float amplitude) => (random.NextSingle() * 2 - 1) * amplitude;

@@ -372,7 +372,8 @@ void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
     }
     auto* lo = reinterpret_cast<Bf16*>(buffer + lo_offset);
     static const bool async_tiles = [] {
-        const char* opt = std::getenv("TS_Q4E_CUDA_HC_ASYNC_TILES");
+        const char* opt = std::getenv("TS_GGML_CUDA_HC_ASYNC_TILES");
+        if (opt == nullptr) opt = std::getenv("TS_Q4E_CUDA_HC_ASYNC_TILES");
         return opt != nullptr && std::strcmp(opt, "1") == 0;
     }();
     const dim3 down_grid(rank / cols_per_cta, down_splits);

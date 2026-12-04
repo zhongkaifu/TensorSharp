@@ -80,7 +80,7 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 
 - `TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION=1` 在所有请求处于 QSA 稠密预算内时，每层用
   一次发射处理 2 至 16 个独立的 F16 KV 窗口。
-- `TS_Q4E_CUDA_HC_READ=1` 在 Blackwell 上用 BF16 张量核执行 9 至 16 路单 token
+- `TS_GGML_CUDA_HC_READ=1` 在 Blackwell 上用 BF16 张量核执行 9 至 16 路单 token
   解码的超连接读取。低秩投影的激活舍入到 BF16。
 - `TS_Q4E_CUDA_MOE_OVERLAP=1` 在 Blackwell 上以 CUDA 图捕获执行 9 至 16 路单
   token 解码时，将 BF16 共享专家与路由专家安排在不同流上。此路径适用专家常驻显存的配置。
@@ -91,8 +91,8 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
   这一路径可以独立于注意力内核使用。
 - `TS_GGML_CUDA_BATCHED_PLE_CONV=1` 批处理 CUDA 单 token 解码的 PLE 因果卷积、历史更新和残差。
   `TS_Q4E_CUDA_PLE_REFILL=1` 在回放时直接填充已有的 Safetensors PLE 输入缓冲区。
-- `TS_Q4E_CUDA_HC_PIPELINE=1` 在 `TS_Q4E_CUDA_HC_READ=1` 生效时，将超连接的散射与下一次
-  读取的归一化合并。`TS_Q4E_CUDA_HC_ASYNC_TILES=1` 为该路径预取 BF16 投影块。
+- `TS_GGML_CUDA_HC_PIPELINE=1` 在 `TS_GGML_CUDA_HC_READ=1` 生效时，将超连接的散射与下一次
+  读取的归一化合并。`TS_GGML_CUDA_HC_ASYNC_TILES=1` 为该路径预取 BF16 投影块。
 - `TS_GGML_CUDA_GDN_GATED_NORM=1` 融合批量解码中维度 128 的循环层输出归一化和门控。
 - `TS_GGML_CUDA_GREEDY_REDUCE=1` 在 CUDA 上归约大词表的贪心 logits，并将选中的 ID 回传给主机。
   logits 相等时选择较小的 token ID。

@@ -95,7 +95,7 @@ the kernel and stream organization used by SGLang for Qwen4.
 
 - `TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION=1` reads 2–16 independent F16 KV windows in
   one launch per layer, while all requests are within the dense QSA budget.
-- `TS_Q4E_CUDA_HC_READ=1` uses BF16 Tensor Cores for Blackwell
+- `TS_GGML_CUDA_HC_READ=1` uses BF16 Tensor Cores for Blackwell
   hyper-connection reads at 9–16 one-token rows. The low-rank projections
   round their activations to BF16.
 - `TS_Q4E_CUDA_MOE_OVERLAP=1` schedules the BF16 shared expert alongside the
@@ -111,9 +111,9 @@ the kernel and stream organization used by SGLang for Qwen4.
 - `TS_GGML_CUDA_BATCHED_PLE_CONV=1` batches the causal PLE convolution, history
   update, and residual for single-token CUDA decode. `TS_Q4E_CUDA_PLE_REFILL=1`
   refills the existing Safetensors PLE input buffer on replay.
-- `TS_Q4E_CUDA_HC_PIPELINE=1` combines hyper-connection scatter with the next
-  read's normalization when `TS_Q4E_CUDA_HC_READ=1` applies.
-  `TS_Q4E_CUDA_HC_ASYNC_TILES=1` prefetches its BF16 projection tiles.
+- `TS_GGML_CUDA_HC_PIPELINE=1` combines hyper-connection scatter with the next
+  read's normalization when `TS_GGML_CUDA_HC_READ=1` applies.
+  `TS_GGML_CUDA_HC_ASYNC_TILES=1` prefetches its BF16 projection tiles.
 - `TS_GGML_CUDA_GDN_GATED_NORM=1` fuses d128 recurrent output normalization
   and gating across the decode batch.
 - `TS_GGML_CUDA_GREEDY_REDUCE=1` reduces large-vocabulary greedy logits on

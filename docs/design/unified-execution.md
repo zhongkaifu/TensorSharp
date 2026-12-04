@@ -780,6 +780,10 @@ canonical cache blocks, the GGML CUDA executor can feed the existing TopK select
 attention. The family describes its selection and cache layout. The executor checks the tensor
 geometry and chooses the kernel.
 
+The GGML executor also owns admission and launch geometry for decode hyper-connection reads,
+scatter preparation and shared-expert overlap. Families supply their tensor operations,
+eligible weights, and where a later block can reuse a prepared read.
+
 Native Safetensors decoders register a `SafetensorsSnapshotAdapter` alongside their serving contract.
 The shared loader resolves directories, indices and shard paths, validates the load plan, and hands the
 opened layout to the registered factory. The model's adapter defines the translation for its checkpoint.

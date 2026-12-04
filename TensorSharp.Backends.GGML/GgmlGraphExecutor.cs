@@ -126,17 +126,17 @@ namespace TensorSharp.GGML
                 // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu):
                 // Qwen4-35B-A3B's 16-stream step ran 10,800 kernels, most of them each sequence's own.
                 BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda,
-                BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaPrefillEnabled("GDN_PREFILL"),
-                FlatDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaPrefillEnabled("GDN_PREFILL_NORM"),
-                SparsePrefillSelectedCells = backend == GgmlBackendType.Cuda && CudaPrefillEnabled("SPARSE_PREFILL"),
+                BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL"),
+                FlatDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL_NORM"),
+                SparsePrefillSelectedCells = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("SPARSE_PREFILL"),
                 SparseDecodeSelectedCells = backend == GgmlBackendType.Cuda
                     && Environment.GetEnvironmentVariable("TS_GGML_CUDA_SPARSE_DECODE") == "1",
-                PrefillRowJoin = backend == GgmlBackendType.Cuda && CudaPrefillEnabled("PREFILL_JOIN"),
+                PrefillRowJoin = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_JOIN"),
                 GreedyPromptIds = backend == GgmlBackendType.Cuda,
             };
         }
 
-        private static bool CudaPrefillEnabled(string feature)
+        private static bool CudaFeatureEnabled(string feature)
             => (Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{feature}")
                 ?? Environment.GetEnvironmentVariable($"TS_Q4E_CUDA_{feature}")) == "1";
 
@@ -221,6 +221,18 @@ namespace TensorSharp.GGML
         public bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible)
             => Backend == GgmlBackendType.Cuda && (s_sharedExpertOverlap || (legacyEligible && s_legacySharedExpertOverlap))
                 && rows is >= 9 and <= 16 && hidden == 2048 && feedForward == 512;
+
+        private static readonly bool s_hcRead = CudaFeatureEnabled("HC_READ");
+        private static readonly bool s_hcPipeline = CudaFeatureEnabled("HC_PIPELINE");
+
+        public bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank)
+            => lowRank == 256 && TakesDecodeHyperConnectionShape(rows, hidden, streams);
+
+        public bool TakesDecodeHyperConnectionScatter(int rows, int hidden, int streams)
+            => s_hcPipeline && TakesDecodeHyperConnectionShape(rows, hidden, streams);
+
+        private bool TakesDecodeHyperConnectionShape(int rows, int hidden, int streams)
+            => Backend == GgmlBackendType.Cuda && s_hcRead && rows is >= 9 and <= 16 && hidden == 2048 && streams == 4;
 
         public IGraphPlan Compile(GraphProgram program)
         {

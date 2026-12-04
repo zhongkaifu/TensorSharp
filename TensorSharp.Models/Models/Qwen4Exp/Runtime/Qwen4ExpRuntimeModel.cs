@@ -41,10 +41,6 @@ namespace TensorSharp.Models
         private const float PleScoreFloor = 1e-6f;
         private static readonly bool UseCudaNvfp4Decode =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_NVFP4_DECODE") == "1";
-        private static readonly bool UseCudaHcRead =
-            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_HC_READ") == "1";
-        private static readonly bool UseCudaHcPipeline =
-            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_HC_PIPELINE") == "1";
         private static readonly bool UseCudaBatchedPleConv =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_BATCHED_PLE_CONV") == "1";
         private static readonly bool UseCudaPleRefill =
@@ -339,7 +335,8 @@ namespace TensorSharp.Models
             bool region = (step.Rows > 1 || step.RegionsAtAnyWidth) && Unscaled(down) && Unscaled(up) && Unscaled(inject);
             if (region)
             {
-                bool decodeRows = CanUseCudaHcRead(step);
+                bool decodeRows = GraphExecutor?.TakesDecodeHyperConnectionRead(step.Rows, Ple.Hidden, Ple.Hc, Ple.HcLowRank) == true
+                    && CanUseHcDecodeRegion(step);
                 step.BeginFused(GraphFusion.HcRead, stackalloc[] { stream, step.Weight(norm), step.Weight(down), step.Weight(inject), step.Weight(up) },
                     stackalloc long[] { Ple.Hidden, Ple.Hc, Ple.HcLowRank, decodeRows ? 1 : 0 }, stackalloc[] { Config.Eps });
             }
@@ -350,16 +347,17 @@ namespace TensorSharp.Models
 
         private bool Unscaled(string weight) => !_quantWeights.TryGetValue(weight, out QuantizedWeight q) || q.Scale == 1.0f;
 
-        private bool CanUseCudaHcRead(GraphStep step)
-            => UseCudaHcRead && _backend == BackendType.GgmlCuda && step.IsDecode && !step.RecurrentSnapshots
-                && step.Rows == step.Sequences && step.Rows is >= 9 and <= 16 && step.Degree == 1 && !AnyExpertLayerOffloaded();
+        private bool CanUseHcDecodeRegion(GraphStep step)
+            => step.IsDecode && !step.RecurrentSnapshots && step.Rows == step.Sequences && step.Degree == 1
+                && !AnyExpertLayerOffloaded();
 
         private bool UnscaledBf16(string weight)
             => _quantWeights.TryGetValue(weight, out QuantizedWeight q) && q.Scale == 1.0f && q.GgmlType == GraphFormat.BF16;
 
         private string HcScatterNextRead(GraphStep step, int layer, BlockSite site)
         {
-            if (!UseCudaHcPipeline || !CanUseCudaHcRead(step)) return null;
+            if (GraphExecutor?.TakesDecodeHyperConnectionScatter(step.Rows, Ple.Hidden, Ple.Hc) != true || !CanUseHcDecodeRegion(step))
+                return null;
             bool sameLayer = site == BlockSite.Mixer;
             int nextLayer = sameLayer ? layer : layer + 1;
             if (nextLayer >= Config.NumLayers || !OwnsLayer(nextLayer) || (!sameLayer && Ple.IsPle[nextLayer])) return null;

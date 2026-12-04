@@ -2183,7 +2183,8 @@ namespace
     bool cuda_hc_read_enabled()
     {
         static const bool enabled = [] {
-            const char* opt = std::getenv("TS_Q4E_CUDA_HC_READ");
+            const char* opt = std::getenv("TS_GGML_CUDA_HC_READ");
+            if (opt == nullptr) opt = std::getenv("TS_Q4E_CUDA_HC_READ");
             return opt != nullptr && std::strcmp(opt, "1") == 0;
         }();
         return enabled;
@@ -2197,7 +2198,8 @@ namespace
             || ip[0] != hidden || ip[1] != groups || !cuda_hc_read_enabled())
             return false;
         static const bool enabled = [] {
-            const char* opt = std::getenv("TS_Q4E_CUDA_HC_PIPELINE");
+            const char* opt = std::getenv("TS_GGML_CUDA_HC_PIPELINE");
+            if (opt == nullptr) opt = std::getenv("TS_Q4E_CUDA_HC_PIPELINE");
             return opt != nullptr && std::strcmp(opt, "1") == 0;
         }();
         if (!enabled) return false;
