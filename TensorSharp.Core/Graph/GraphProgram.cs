@@ -198,8 +198,10 @@ namespace TensorSharp.Graph
         /// [idxDim, idxHeads, rows] (rotated), the indexer cache [2 idxDim, capacity], the attention's queries [d, heads, rows],
         /// the K and V caches [d, capacity, kvHeads] and the rows' KV indices [rows] (the rows the step wrote). Ip: R, picks,
         /// the window (the keys the mask spans), idxDim, idxHeads, heads, kvHeads, d, the attention's key bound (its kvMax).
-        /// Optional Ip[9] lets GGML CUDA use the region's existing selection for sparse prefill when the family guarantees
-        /// a plain causal mask, complete contiguous index blocks, and the current incomplete block as the tail.
+        /// Optional Ip[9] = 1 describes the canonical sparse-prefill layout. Rows are absolute cache positions,
+        /// block b maps in order to cells [b * ratio, (b + 1) * ratio), and the tail consists of the current
+        /// incomplete block up to the query position. The mask is plain causal, K/V are cache prefixes, and
+        /// the enclosed attention reads the region's query through permutation [0, 2, 1, 3].
         /// Fp: attention scale and indexer head weight. Result: attention [d, heads, rows].</summary>
         QsaAttention = 13,
         /// <summary>A sparse attention layer's indexer keys for one sequence's rows (Qwen 3.8's QSA): each row's raw key into

@@ -1760,6 +1760,8 @@ namespace
             || mask->type != GGML_TYPE_F16 || mask->ne[0] != r.window || mask->ne[1] != r.q->ne[2]
             || mask->ne[2] != 1 || mask->ne[3] != 1 || !std::isfinite(scale)
             || q->op != GGML_OP_PERMUTE || q->src[0] != r.q || q->ne[2] != r.q->ne[1]
+            || ggml_get_op_params_i32(q, 0) != 0 || ggml_get_op_params_i32(q, 1) != 2
+            || ggml_get_op_params_i32(q, 2) != 1 || ggml_get_op_params_i32(q, 3) != 3
             || k->ne[1] != r.window || v->ne[1] != r.window)
             return nullptr;
         auto is_cache_prefix = [](const ggml_tensor* window, const ggml_tensor* cache) {

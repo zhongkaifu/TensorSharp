@@ -774,6 +774,12 @@ four-query-head decoder can use the former with two KV heads. An executor that i
 enumerates its own buffers and alias keys and resets its own metadata. The graph's ordinary operations
 and the state's ordinary reset supply the fallback when the executor declines a request.
 
+Prompt graphs can also describe causal masks by their bounds. A capable executor materializes a mask
+on its compute stream only when the compiled graph reads it. For a sparse selection region with
+canonical cache blocks, the GGML CUDA executor can feed the existing TopK selection directly to
+attention. The family describes its selection and cache layout. The executor checks the tensor
+geometry and chooses the kernel.
+
 Native Safetensors decoders register a `SafetensorsSnapshotAdapter` alongside their serving contract.
 The shared loader resolves directories, indices and shard paths, validates the load plan, and hands the
 opened layout to the registered factory. The model's adapter defines the translation for its checkpoint.
