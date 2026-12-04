@@ -419,12 +419,13 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
     /// </summary>
     private readonly List<Task> _workerLoops = new();
 
-    private ModelBase StartDsparkNodes(string path, string draft, bool yoco, List<ModelBase> workers)
+    private ModelBase StartDsparkNodes(string path, string draft, bool yoco, List<ModelBase> workers, int ranks = 1)
     {
         IPEndPoint[] endpoints = Endpoints(2);
         ModelBase[] models = Task.WhenAll(Enumerable.Range(0, 2).Select(node => Task.Run(() =>
         {
-            var group = new DistributedLayerSplitGroup(new SimulatedDeviceGroup(1), node, endpoints, 1, 0);
+            // (ranks > 1: each node's stage a tensor-parallel group, the multi-node hybrid.)
+            var group = new DistributedLayerSplitGroup(new SimulatedDeviceGroup(ranks), node, endpoints, ranks, 0);
             try
             {
                 using var flow = Settings(yoco, null);
@@ -456,12 +457,13 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
     /// (the block drafter, and the trunk's scripted drafts), by the managed lane's near-tie allowance as on one device.
     /// </summary>
     [Theory]
-    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, false)]
-    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, true)]
-    [InlineData("v41", DeepSeekGoldens.V41Drafter, false)]
-    public void DsparkOnTheHeadNodeIsPlainGreedy(string fixture, string layout, bool yoco)
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, false, 1)]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, true, 1)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter, false, 1)]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, false, 2)]
+    public void DsparkOnTheHeadNodeIsPlainGreedy(string fixture, string layout, bool yoco, int ranks)
     {
-        string label = $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} 2 nodes";
+        string label = $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} 2 nodes x {ranks} rank(s)";
         string dir = Path.Combine(_dir, "dspark");
         Directory.CreateDirectory(dir);
         string path = DeepSeekGoldens.WriteFixture(fixture, Path.Combine(dir, fixture));
@@ -478,9 +480,9 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
             using (Settings(yoco, null))
             {
                 int[] prompt = DeepSeekGoldens.Tokens(22, 0x1000u + 7919u);
-                SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(() => StartDsparkNodes(path, draft, yoco, workers), label,
+                SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(() => StartDsparkNodes(path, draft, yoco, workers, ranks), label,
                     maxNew: 24, tieTolerance: 0.1, reference: Reference, prompt: prompt);
-                SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => StartDsparkNodes(path, draft, yoco, workers), label + " scripted",
+                SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => StartDsparkNodes(path, draft, yoco, workers, ranks), label + " scripted",
                     maxNew: 24, tieTolerance: 0.1, reference: Reference);
             }
             output.WriteLine($"{label}: speculative greedy over the nodes equals plain greedy on one device (block drafter and scripted drafts)");
@@ -504,12 +506,13 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
     /// requests at once, is the nodes' plain greedy, by the managed lane's near-tie allowance as on one device.
     /// </summary>
     [Theory]
-    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, false)]
-    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, true)]
-    [InlineData("v41", DeepSeekGoldens.V41Drafter, false)]
-    public async Task DsparkServedOverNodesIsPlainGreedy(string fixture, string layout, bool yoco)
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, false, 1)]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, true, 1)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter, false, 1)]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, false, 2)]
+    public async Task DsparkServedOverNodesIsPlainGreedy(string fixture, string layout, bool yoco, int ranks)
     {
-        string label = $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} served over 2 nodes";
+        string label = $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} served over 2 nodes x {ranks} rank(s)";
         string dir = Path.Combine(_dir, "dspark");
         Directory.CreateDirectory(dir);
         string path = DeepSeekGoldens.WriteFixture(fixture, Path.Combine(dir, fixture));
@@ -523,7 +526,7 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
                 {
                     Enabled = true, SpeculatorName = TensorSharp.Runtime.Speculative.SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0,
                 };
-                await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() => StartDsparkNodes(path, draft, yoco, workers), options,
+                await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() => StartDsparkNodes(path, draft, yoco, workers, ranks), options,
                     label, prompts: DsparkPrompts, nearTie: 0.1);
             }
             output.WriteLine($"{label}: served speculative greedy over the nodes equals their plain greedy (alone and three at once)");
