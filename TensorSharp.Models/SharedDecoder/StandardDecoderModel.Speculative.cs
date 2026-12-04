@@ -116,11 +116,17 @@ namespace TensorSharp.Models
             get
             {
                 if (FamilySpeculationRefusal is { } family) return family;
-                // The verify across nodes runs per op (SpecForwardDistributed); a node of a pipeline as graphs has no per-op
-                // stage protocol beside its graphs to run it with.
+                // A multi-node pipeline as graphs verifies as graphs on every node (SpecForwardOnGraphNodes), the drafter on the
+                // driver, which runs the last stage. A trunk draft layer's follow of the plain prompt is the driver's alone.
                 if (IsMultiNodePipeline && RunsNodeGraphs)
-                    return "speculative decoding across the nodes of a multi-node pipeline verifies per op, and this family's nodes run " +
-                        "whole-forward graphs (a graph verify across nodes is not built yet)";
+                {
+                    if (LayerPlacement is not { DriverRunsLastStage: true })
+                        return $"speculative decoding across nodes drafts on the driver, which must run the last stage " +
+                            $"({LayerSplitPlan.DriverStageVariable}=last, the default)";
+                    if (HasDraftLayer && !HasDFlash)
+                        return "a draft layer's follow of the plain prompt is not mirrored across the nodes of a multi-node pipeline";
+                    return null;
+                }
                 // The draft layer is not sharded, and per-rank graphs do not trace it.
                 // Per-rank graphs verify (each rank's recurrent states keep their window and commit on their device);
                 // the draft layer is not sharded, so a family loads none under tensor parallelism.
@@ -236,7 +242,8 @@ namespace TensorSharp.Models
             }
             if (IsMultiNodePipeline)
             {
-                SpecForwardDistributed(tokens, hAllOut, logitsOut, allLogitsRows);
+                if (RunsNodeGraphs) SpecForwardOnGraphNodes(tokens, hAllOut, logitsOut, allLogitsRows);
+                else SpecForwardDistributed(tokens, hAllOut, logitsOut, allLogitsRows);
                 return;
             }
             SettlePendingVerify();

@@ -57,6 +57,58 @@ namespace TensorSharp.Models
         /// or a node of a multi-node pipeline): a family's state that crosses stage boundaries applies.</summary>
         protected bool SplitsWholeLayers => _mesh is { Stages: > 1 } || IsMultiNodePipeline;
 
+        /// <summary>A family-block drafter's target layers (clamped to the stack's end) as the nodes of a multi-node pipeline
+        /// agreed them before the plan (<see cref="AgreeOnDrafterTargets"/>), whichever node was given the drafter; null without.</summary>
+        private int[] _nodeDraftTargets;
+
+        /// <summary>
+        /// A multi-node pipeline with a drafter drafts on the head's node, and every node plans what the drafter changes alike:
+        /// its bytes on the head's stage (any drafter: a node that weighed them alone split the layers otherwise), and for a
+        /// family-block drafter (DSpark), which must find every target layer on the head's node, no stage after its first target
+        /// and the row replay its targets allow. What any node was given (the driver's <c>--draft-model</c>) is voted to every
+        /// node before the layer plan.
+        /// </summary>
+        private void AgreeOnDrafterTargets()
+        {
+            if (!IsMultiNodePipeline || LayerSplitGroup is not INestedTensorParallelGroup nested) return;
+            // [target votes (the stack's layers and its end) | each node's drafter bytes in MiB at its id]: the drafter's bytes
+            // weigh on the head's stage in every node's plan, or the nodes would split the layers differently.
+            int nodes = LayerSplitGroup.NodeCount, votesAt = Config.NumLayers + 1;
+            var votes = new float[votesAt + nodes];
+            if (_pendingDraftTargets != null)
+                foreach (int target in _pendingDraftTargets) votes[Math.Clamp(target, 0, Config.NumLayers)] = 1;
+            votes[votesAt + LayerSplitGroup.NodeId] = (float)((_pendingDraftBytes + (1L << 20) - 1) >> 20);
+            nested.CrossNodeAllReduce(votes, votes.Length);
+            float mib = 0;
+            for (int n = 0; n < nodes; n++) mib = Math.Max(mib, votes[votesAt + n]);
+            if (mib > 0)
+            {
+                _pendingDraftBytes = (long)mib << 20;
+                // A drafter embeds its tokens with the trunk's table (DFlashEmbedding): the head's node loads it too.
+                DrafterReadsTrunkEmbedding = true;
+            }
+            var targets = new System.Collections.Generic.List<int>();
+            for (int l = 0; l < votesAt; l++)
+                if (votes[l] > 0) targets.Add(l);
+            if (targets.Count == 0) return;
+            _nodeDraftTargets = targets.ToArray();
+            if (_pendingDraftFirstLayer < 0) _pendingDraftFirstLayer = Math.Min(targets[0], Config.NumLayers - 1);
+        }
+
+        /// <summary>After the plan: a node that does not draft learns the drafter's targets (<see cref="DrafterReadsOnAnotherNode"/>).</summary>
+        private void DrafterTargetsAgreed()
+        {
+            if (_nodeDraftTargets != null && IsMultiNodePipeline && !DraftsOnThisNode)
+                DrafterReadsOnAnotherNode((int[])_nodeDraftTargets.Clone());
+        }
+
+        /// <summary>
+        /// A node of a multi-node pipeline that does not draft: the drafter the driver attaches reads <paramref name="targets"/>.
+        /// A family whose own choices follow the drafter (V4.1's row replay: off when a target is at or before its replay layer)
+        /// makes them here as the driver makes them when it attaches, so every node takes the same steps. Default: nothing.
+        /// </summary>
+        private protected virtual void DrafterReadsOnAnotherNode(int[] targets) { }
+
         /// <summary>Whether this node embeds the forward's rows (one process, or the node that runs the first stage).</summary>
         private bool EmbedsOnThisNode => !ReceivesNodeStage || !RunsNodeGraphs;
 

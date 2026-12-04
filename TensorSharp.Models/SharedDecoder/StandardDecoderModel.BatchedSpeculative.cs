@@ -27,10 +27,21 @@ namespace TensorSharp.Models
         /// (<see cref="SmallChunkRows"/>), which the executor narrows to the drafter's block; on a stack whose rows
         /// read their own experts, the sequences' share of <see cref="ExpertVerifyRowBudget"/> (at most
         /// <see cref="ExpertVerifySequenceRows"/> each), and below two rows each (0) the sequences decode plainly together.</summary>
+        private int _batchedSpecAcrossNodesNoted;
+
         public int BatchedSpecWindow(int sequences)
         {
             if (sequences < 1 || !SupportsUnifiedBatching || SpeculationRefusal != null || GraphUnsupportedReason() != null)
                 return 0;
+            if (SlotApiAcrossNodes)
+            {
+                // The engine's batched verify is not mirrored to the nodes: said once, the served requests decode plainly.
+                if (System.Threading.Interlocked.Exchange(ref _batchedSpecAcrossNodesNoted, 1) == 0)
+                    Console.Error.WriteLine($"[{Config.Architecture}] speculative decoding across the nodes of a multi-node placement runs " +
+                        "through the model's own verify (SpeculativeDecoder); the engine's batched verify is not mirrored to the nodes, so " +
+                        "served requests decode plainly");
+                return 0;
+            }
             if (sequences == 1 || !RowsReadTheirOwnExperts) return SmallChunkRows;
             int budget = ExpertVerifyRowsOverride > 0 ? ExpertVerifyRowsOverride : ExpertVerifyRowBudget;
             int perSequence = Math.Min(budget / sequences, ExpertVerifySequenceRowsOverride > 0 ? ExpertVerifySequenceRowsOverride : ExpertVerifySequenceRows);
@@ -195,7 +206,8 @@ namespace TensorSharp.Models
             held = null;
             int n = requestIds.Count;
             if (n == 0 || window < 1 || window > SmallChunkRows || tokens.Length < n * window || positions.Length != n
-                || _slots == null || HasPendingMedia || _pendingPositionTable != null || GraphUnsupportedReason() != null)
+                || _slots == null || HasPendingMedia || _pendingPositionTable != null || GraphUnsupportedReason() != null
+                || SlotApiAcrossNodes)
                 return false;
             RestorePrimaryCache();
             var slots = new Slot[n];

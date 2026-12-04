@@ -24,6 +24,14 @@ namespace TensorSharp.Models
     {
         private void BuildMesh(string executionIdentity)
         {
+            // A multi-node pipeline's nodes agree on a family-block drafter's targets before the plan (NodePipeline).
+            AgreeOnDrafterTargets();
+            BuildMeshForPlacement(executionIdentity);
+            DrafterTargetsAgreed();
+        }
+
+        private void BuildMeshForPlacement(string executionIdentity)
+        {
             int stages = _requestedStages, tp = _requestedTensorParallel;
             // A node of multi-node tensor parallelism with one local rank: the per-rank graphs shard by local ranks (a mesh of one
             // rank runs unsharded), so a family that runs only as graphs would hold every weight whole on every node.

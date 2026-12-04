@@ -405,6 +405,89 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         AssertSameService($"v41 serving over 2 nodes ({mode}{(yoco ? ", YOCO" : "")})", one, nodes, reuses: !yoco);
     }
 
+    // ---------------------------------------------------------------- DSpark on the head's node
+
+    /// <summary>
+    /// Nodes of a multi-node layer split in this process, whose driver (node 0, the last stage) is returned with the drafter
+    /// <paramref name="draft"/> attached (the other nodes are given none: the drafter's targets reach them before the plan);
+    /// the workers run their loops until the driver is disposed (its shutdown control), then end.
+    /// </summary>
+    private readonly List<Task> _workerLoops = new();
+
+    private ModelBase StartDsparkNodes(string path, string draft, bool yoco, List<ModelBase> workers)
+    {
+        IPEndPoint[] endpoints = Endpoints(2);
+        ModelBase[] models = Task.WhenAll(Enumerable.Range(0, 2).Select(node => Task.Run(() =>
+        {
+            var group = new DistributedLayerSplitGroup(new SimulatedDeviceGroup(1), node, endpoints, 1, 0);
+            try
+            {
+                using var flow = Settings(yoco, null);
+                return DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu, 1, group, 1, draftModelPath: node == 0 ? draft : null);
+            }
+            catch { group.Dispose(); throw; }
+        }))).WaitAsync(LoadDeadline).GetAwaiter().GetResult();
+        foreach (var m in models)
+        {
+            var family = (StandardDecoderModel)m;
+            output.WriteLine($"node layers [{family.LayerPlanForTests.FirstLayer}, {family.LayerPlanForTests.EndLayer}); graphs: {family.GraphRefusalForTests ?? "yes"}");
+        }
+        workers.AddRange(models.Skip(1));
+        foreach (ModelBase worker in models.Skip(1))
+            _workerLoops.Add(Task.Run(() =>
+            {
+                using var flow = Settings(yoco, null);
+                worker.RunDistributedWorkerLoop();
+            }));
+        models[0].BeginDistributedDriver();
+        Assert.True(((TensorSharp.Runtime.Speculative.ISpeculativeModel)models[0]).HasDraftHead, "the drafter did not attach on the driver");
+        return models[0];
+    }
+
+    /// <summary>
+    /// DSpark over a multi-node layer split (two nodes, the drafter on the driver, which runs the last stage and holds every
+    /// target layer): each verify window and each speculating prompt runs as graphs on both nodes (mirrored), the drafter's
+    /// features and ring follow on the driver, the commit and rewind mirrored; greedy speculation is plain greedy on one device
+    /// (the block drafter, and the trunk's scripted drafts), by the managed lane's near-tie allowance as on one device.
+    /// </summary>
+    [Theory]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, false)]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, true)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter, false)]
+    public void DsparkOnTheHeadNodeIsPlainGreedy(string fixture, string layout, bool yoco)
+    {
+        string label = $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} 2 nodes";
+        string dir = Path.Combine(_dir, "dspark");
+        Directory.CreateDirectory(dir);
+        string path = DeepSeekGoldens.WriteFixture(fixture, Path.Combine(dir, fixture));
+        string draft = DeepSeekGoldens.WriteDrafter(Path.Combine(dir, layout), layout);
+        ModelBase Reference()
+        {
+            using var flow = Settings(yoco, null);
+            try { return DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu); }
+            finally { DeepSeek41RuntimeModel.YocoKeepForTests.Value = null; }
+        }
+        var workers = new List<ModelBase>();
+        try
+        {
+            using (Settings(yoco, null))
+            {
+                int[] prompt = DeepSeekGoldens.Tokens(22, 0x1000u + 7919u);
+                SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(() => StartDsparkNodes(path, draft, yoco, workers), label,
+                    maxNew: 24, tieTolerance: 0.1, reference: Reference, prompt: prompt);
+                SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => StartDsparkNodes(path, draft, yoco, workers), label + " scripted",
+                    maxNew: 24, tieTolerance: 0.1, reference: Reference);
+            }
+            output.WriteLine($"{label}: speculative greedy over the nodes equals plain greedy on one device (block drafter and scripted drafts)");
+        }
+        finally
+        {
+            DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
+            try { Task.WhenAll(_workerLoops).Wait(TimeSpan.FromSeconds(30)); } catch (AggregateException) { }
+            foreach (ModelBase worker in workers) worker.Dispose();
+        }
+    }
+
     // ---------------------------------------------------------------- a non-DeepSeek family: gpt-oss
 
     private string GptOssFixture(string name, GptOssSyntheticModelBuilder builder = null)
