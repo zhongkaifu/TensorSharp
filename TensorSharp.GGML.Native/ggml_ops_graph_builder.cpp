@@ -395,8 +395,9 @@ namespace
         // CUDA stream capture cannot do, so such a graph is never captured.
         bool exact_products = false;
 #endif
-        // The last run returned with its work queued (it handed the host nothing: its rows went on as kept outputs): the next
-        // run of this graph waits for that run's staged-input upload (upload_fence) before it rewrites the block.
+        // The last run returned with its work queued (it handed the host nothing: its rows went on as kept outputs), or a hand-off
+        // copy out of a kept output of this replaying graph is queued: the next run of this graph waits for that work
+        // (upload_fence) before it rewrites its staged block or any other input.
         bool async_pending = false;
         void* upload_fence = nullptr;
         // A modulation or gated residual of this graph ran its ops because its segment table is not one the fused kernels
@@ -3670,6 +3671,13 @@ TSG_EXPORT void* TSGgml_GraphHandOff(void* handle, int output, int target_rank, 
         // A one-shot graph's kept output is in the device's shared compute memory: the next one-shot graph there waits for this
         // copy out of it before uploading into that memory.
         else if (!g->replayable) tsg_cuda_oneshot_mark(src);
+        else
+        {
+            // A graph that replays keeps its own memory, where the kept output may sit in an input's after the input's last
+            // read: its next run waits for this copy (not only for its own end) before its uploads rewrite that memory.
+            g->upload_fence = tsg_cuda_upload_fence(src, g->upload_fence);
+            g->async_pending = true;
+        }
         return rows;
 #else
         (void) g; (void) output; (void) target_rank; (void) path;
@@ -4326,6 +4334,16 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
                 return 0;
             }
             g->runs++;
+            // As TSGgml_GraphRun: work this graph left queued (its last run, a hand-off copy out of it) lands before its uploads.
+            if (g->async_pending)
+            {
+#if defined(TSG_GGML_USE_CUDA)
+                if (g_backend_type == BACKEND_TYPE_CUDA) tsg_cuda_fence_wait(g->upload_fence);
+                else
+#endif
+                    sync_backend(graph_backend(g));
+                g->async_pending = false;
+            }
 #if defined(TSG_GGML_USE_CUDA)
             if (g_backend_type == BACKEND_TYPE_CUDA && !g->replayable) tsg_cuda_oneshot_wait(graph_backend(g));
 #endif
