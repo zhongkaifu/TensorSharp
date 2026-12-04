@@ -100,18 +100,14 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
         output.WriteLine(DeepSeekGoldens.Check(frozen, name, sha, drafterSha, result, bytes, CrossDeviceBound, companionSha));
     }
 
+    /// <summary>The cases a backend's legacy self-check runs. DeepSeek V4's support was removed on 2026-12-04 (design D16): its
+    /// frozen non-DSpark cases stay in the files only as the chunking spreads stage S6's V4 DSpark gates read
+    /// (<see cref="DeepSeekRuntimeDsparkTests"/>, which S6 removes), so their legacy self-checks are gone.</summary>
     public static TheoryData<string> CasesOn(string backendName)
     {
         BackendType backend = DeepSeekGoldens.BackendTypeOf(backendName);
         var data = new TheoryData<string>();
-        foreach (var c in DeepSeekGoldens.Cases.Where(c => c.RunsOn(backend))) data.Add(c.Name);
-        return data;
-    }
-
-    public static TheoryData<string> V4CasesOnMetal()
-    {
-        var data = new TheoryData<string>();
-        foreach (var c in DeepSeekGoldens.Cases.Where(c => !DeepSeekGoldens.IsV41(c.Fixture) && c.RunsOn(BackendType.GgmlMetal))) data.Add(c.Name);
+        foreach (var c in DeepSeekGoldens.Cases.Where(c => c.RunsOn(backend) && (DeepSeekGoldens.IsV41(c.Fixture) || c.Drafter))) data.Add(c.Name);
         return data;
     }
 
@@ -132,20 +128,10 @@ public sealed class DeepSeekFrozenGoldensTests(ITestOutputHelper output) : IDisp
     [MemberData(nameof(CasesOn), "ggml_cpu")]
     public void LegacyOnGgmlCpuReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.GgmlCpu, Spec(caseName));
 
-    /// <summary>Legacy DeepSeek on ggml_metal keeps its managed side on a ggml_cpu context (the native engine opens Metal itself),
-    /// so it runs in a process pinned to ggml_cpu, not to ggml_metal, and only on a Mac: a Bench test. V4.1 also needs
+    /// <summary>Legacy DeepSeek V4.1 on ggml_metal keeps its managed side on a ggml_cpu context (the native engine opens Metal
+    /// itself), so it runs in a process pinned to ggml_cpu, not to ggml_metal, and only on a Mac: a Bench test. It also needs
     /// <c>TS_DSV41_ALLOW_NON_CUDA_GPU=1</c>, which tests may not set. The freeze writer ran every case there twice in one process;
     /// this is the second process.</summary>
-    [Trait("Category", "Bench")]
-    [GgmlTheory(BackendType.GgmlCpu)]
-    [MemberData(nameof(V4CasesOnMetal))]
-    public void LegacyV4OnGgmlMetalReproducesItsFrozenOutputs(string caseName)
-    {
-        Assert.True(OperatingSystem.IsMacOS(), "the ggml_metal lane runs on a Mac");
-        Verify(BackendType.GgmlMetal, Spec(caseName));
-    }
-
-    /// <summary>See <see cref="LegacyV4OnGgmlMetalReproducesItsFrozenOutputs"/>; run with <c>TS_DSV41_ALLOW_NON_CUDA_GPU=1</c>.</summary>
     [Trait("Category", "Bench")]
     [GgmlTheory(BackendType.GgmlCpu)]
     [MemberData(nameof(V41CasesOnMetal))]
