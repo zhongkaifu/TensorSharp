@@ -4324,10 +4324,16 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
             for (int r = 0; r < nranks; r++)
                 threads.emplace_back([&, r]()
                 {
-                    ScopedRank scope(base + r);
-                    tsg::TpRankPlan* one = plan_ptrs[static_cast<std::size_t>(r)];
-                    if (tsg::tp_execute_plans(&one, 1)) done[static_cast<std::size_t>(r)] = 1;
-                    else errors[static_cast<std::size_t>(r)] = tsg::g_last_error;
+                    // Nothing may leave the thread (an exception there would end the process).
+                    try
+                    {
+                        ScopedRank scope(base + r);
+                        tsg::TpRankPlan* one = plan_ptrs[static_cast<std::size_t>(r)];
+                        if (tsg::tp_execute_plans(&one, 1)) done[static_cast<std::size_t>(r)] = 1;
+                        else errors[static_cast<std::size_t>(r)] = tsg::g_last_error;
+                    }
+                    catch (const std::exception& ex) { errors[static_cast<std::size_t>(r)] = ex.what(); }
+                    catch (...) { errors[static_cast<std::size_t>(r)] = "an unknown exception"; }
                 });
             for (std::thread& t : threads) t.join();
             for (int r = 0; r < nranks; r++)
