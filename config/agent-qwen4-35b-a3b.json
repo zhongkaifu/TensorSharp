@@ -1,0 +1,134 @@
+{
+  // Qwen4-35B-A3B (UD-Q4_K_XL) as an AGENT -- Mixture-of-Experts, ~3B active
+  // params, so it decodes far faster than its 35B name suggests. Skills, skill
+  // scripts, network, code generation / editing / execution and package
+  // installs are all enabled.
+  //
+  //   TensorSharp.Cli         --config config/agent-qwen4-35b-a3b.json --chat
+  //   TensorSharp.Server.Host --config config/agent-qwen4-35b-a3b.json
+  //
+  // Every key here is read by BOTH hosts; CLI-only keys (--think, --tools,
+  // --system, --input, --output) are left out because the server refuses to
+  // start on an unknown option. Comments are the only way to annotate a
+  // config -- any non-reserved key becomes a command-line flag.
+  //
+  // Needs a 48 GB Apple Silicon Mac: the two shards are 36.2 GB, of which the
+  // engine reads the 11.5 GB per-layer-input n-gram table (shard 2) row by row
+  // from the file mapping and keeps the rest on the GPU. Chat-only setup, and
+  // the measurements: config/qwen4-35b-a3b.json.
+  //
+  // A missing model file downloads from "repo" into ${root}.
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-/Users/zhongkaifu/work/models}",
+    "root": "${modelRoot}/qwen4-35b-a3b/UD-Q4_K_XL",
+    "repo": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c",
+    "skillsRoot": "${TENSORSHARP_SKILLS:-/Users/zhongkaifu/work/TensorSharp/TensorAgent/skills}"
+  },
+
+  "backend": "ggml_metal",
+
+  // Generation cap, NOT the context window, and it sizes the up-front KV
+  // reservation (prompt + max_new_tokens). The window is env-only:
+  //   MAX_CONTEXT=131072 TensorSharp.Server.Host --config config/agent-qwen4-35b-a3b.json
+  "max-tokens": 16384,
+
+  // f16: only ten layers keep K/V (two 256-wide heads), about 20 KiB a token,
+  // so a long agent context stays small without a block-quantized cache (the
+  // runtime reads q8_0 and q4_0 in every layer too).
+  "kv-cache-dtype": "f16",
+  "continuous-batching": true,
+
+  // Pinned, or the two hosts disagree: the CLI's chat path overlays the GGUF's
+  // own general.sampling onto anything left unset, while the server falls to
+  // its built-in 0.8. These are the model card's thinking-mode settings (the
+  // template thinks unless a request turns it off); the card gives temperature
+  // 0.7, top-p 0.8 and "presence-penalty": 1.5 for thinking off.
+  "temperature": 1.0,
+  "top-k": 20,
+  "top-p": 0.95,
+  "min-p": 0,
+
+  // 1.0 = no repetition penalty, pinned so both hosts agree on every turn: the
+  // server starts at 1.1 and strips it only on turns that offer tools, while
+  // the CLI's chat path does not default it at all. A penalty window fights
+  // the indentation and closing delimiters of generated code.
+  "repeat-penalty": 1.0,
+
+  "model": {
+    "path": "${root}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "urls": ["${repo}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"],
+    "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+    "files": [
+      {
+        "path": "${root}/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "urls": ["${repo}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"],
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+
+  // ---- Agent Skills -------------------------------------------------------
+  // Without this the agent has zero skills here: the default roots -- every
+  // .agents/skills from the working directory up to the Git root, then a
+  // "skills" folder beside the binary -- hold none in this checkout. A path that
+  // does not exist is a fatal startup error.
+  "skills-dir": "${skillsRoot}",
+
+  // Run a skill's bundled scripts. Treat every enabled script as untrusted
+  // code: only known interpreters launch, without a shell, under Seatbelt.
+  "skills-allow-exec": true,
+
+  // Separate from the code-exec network switch below -- neither implies the
+  // other. This is the one the research and market-data skills need.
+  "skills-allow-network": true,
+
+  // The default; macOS has sandbox-exec so "required" confines rather than
+  // refuses. TS_SKILLS_SANDBOX overwrites this key rather than layering under
+  // it, so a stale export silently wins.
+  "skills-sandbox": "required",
+
+  // One shared budget for skill lookups AND shell/code rounds. Naming it
+  // cancels the automatic raise to 24, so it must be set above 24, not below.
+  "skills-max-rounds": 32,
+
+  // ---- Code generation, editing and execution -----------------------------
+  // read_file, apply_patch, write_file (new files only) and shell in one
+  // bounded model-to-tool loop, under Seatbelt. Do NOT add "code-exec-unconfined" on
+  // this Mac: it downgrades confinement to best-effort. Writes are confined to
+  // the session workspace and the home directory is unreadable, so the agent
+  // works in its workspace rather than in this repo.
+  "code-exec": true,
+
+  // Host-performed pip/npm installs into the session workspace, wheels only,
+  // install scripts disabled. Fixed 120 s install timeout with no operator
+  // lever, so large wheel sets will not land. Does not grant networking.
+  "code-exec-allow-install": true,
+
+  // Unrestricted host IP networking for every model-authored command --
+  // the broadest permission in this file. Do not use this config on a server
+  // reachable by people you do not trust.
+  "code-exec-allow-network": true,
+
+  // Raises the per-call DEFAULT from 120 s, at which a build or a full test run
+  // is killed mid-flight and the model retries blind. It does not widen the
+  // ceiling: a call may already ask for up to 600 s through timeout_ms, and
+  // only a value above 600 would move that.
+  "code-exec-timeout": 600,
+
+  // Truncated from the middle, head and tail kept -- the end of a test run is
+  // where the failure is.
+  "code-exec-max-output": 65536
+
+  // Not set, deliberately:
+  //   Speculative decoding. The MTP head is built into the trunk GGUF
+  //     ("spec": true turns it on), but on an M5 Pro it was within noise of
+  //     plain decode on short prompts (57.2 against 56.2 tok/s), and four
+  //     requests at once 116 against 115 tok/s in all.
+  //   "mmproj" -- the vision projector costs ~1.8 GB once loaded. If the agent
+  //     needs to read images, add
+  //       "mmproj": { "path": "${modelRoot}/qwen4-35b-a3b/mmproj-F16.gguf",
+  //                   "urls": ["${repo}/mmproj-F16.gguf"],
+  //                   "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6" }
+  //   "code-exec-shell" -- this Mac has only bash 3.2.57, so bash 4+ syntax
+  //     fails. "/bin/zsh" is the zero-install alternative.
+}

@@ -31,6 +31,7 @@ public sealed class ModelBrowserTests
     [InlineData(CatalogFamily.Qwen36, "qwen", "Qwen")]
     [InlineData(CatalogFamily.Qwen38, "qwen", "Qwen")]
     [InlineData(CatalogFamily.Qwen38FlashNext, "qwen", "Qwen")]
+    [InlineData(CatalogFamily.Qwen4, "qwen", "Qwen")]
     [InlineData(CatalogFamily.QwenImage, "qwen-image", "Qwen Image")]
     [InlineData(CatalogFamily.GptOss, "gpt-oss", "GPT-OSS")]
     [InlineData(CatalogFamily.Bonsai, "bonsai", "Bonsai")]

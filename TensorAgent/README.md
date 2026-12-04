@@ -338,6 +338,7 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 | LFM3-Omni 2B (Q4_K_M), experimental | text, image, video, audio in (no spoken replies yet) | download: 1,099,630,080-byte main GGUF + 506,842,528-byte projector (the files of [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json)) | 12 GB | `LiquidAI/LFM3-Omni-2B-GGUF` |
 | Qwen3.8 27B (UD-IQ3_XXS) | text; image and video with optional projector | download: 10,934,860,704-byte main GGUF; 931,146,432-byte BF16 projector and 1,143,006,816-byte DFlash2 Q4_K_M drafter optional (the files of [`qwen3.8-27b-metal-dflash2.json`](../config/qwen3.8-27b-metal-dflash2.json)) | 32 GB | `unsloth/Qwen3.8-27B-GGUF` + `z-lab/Qwen3.8-27B-DFlash2-GGUF` |
 | Muse-Glimmer 30B (UD-Q4_K_XL) | text; image with optional projector | download: 15,878,222,368-byte main GGUF; 2,051,685,088-byte projector optional | 32 GB | `unsloth/Muse-Glimmer-30B-GGUF` |
+| Qwen4 35B-A3B (UD-Q4_K_XL) | text; image with optional projector | download: two shards of 24,719,106,144 and 11,520,258,240 bytes (36.24 GB; the second is the n-gram table, read from SSD on demand); 899,283,200-byte projector optional (the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) | 48 GB | `unsloth/Qwen4-35B-A3B-GGUF` |
 | Qwen3.8 Flash Next (UD-Q2_K_XL) | text; images/video with optional projector | download: three shards of 10,946,624, 49,979,779,296 and 28,878,402,944 bytes (78.9 GB); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 48 GB | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen3.8 Flash Next (UD-IQ1_M) | text; images/video with optional projector | download: three shards of 10,946,624, 49,988,981,792 and 24,538,827,360 bytes (74.54 GB total); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 32 GB, experimental | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen-Image 2.1 (Q4_K_M) | text or a photo in, a picture out | download: 4,189,343,904-byte DiT + 5,027,784,800-byte Qwen3-VL-8B text encoder + 675,509,688-byte VAE + 1,159,029,824-byte vision projector | 24 GB | `Abiray/Qwen-Image-2.1-GGUF` + `Qwen/Qwen3-VL-8B-Instruct-GGUF` + `Comfy-Org/Qwen-Image-2.1` |
@@ -410,7 +411,7 @@ The list includes every entry, but only one that fits the device's memory tier
 can be loaded: an entry that needs more is shown greyed, marked "Too big" with both
 numbers, rather than hidden. Bonsai 2 27B needs the 16 GB tier, Qwen-Image 2.1 and its
 4-bit Turbo the 24 GB tier, Qwen3.8 27B, Muse-Glimmer 30B, the 8-bit Turbo, MiniMax-H3, the 4-bit
-MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Flash Next UD-Q2_K_XL and the
+MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Qwen4 35B-A3B, Flash Next UD-Q2_K_XL and the
 8-bit MiniMax-H3-Image the 48 GB tier. Larger entries
 use workstation tiers up to 512 GB; the card shows the requirement. Eligibility uses system RAM on both Mac and Windows;
 it does not certify every backend or device at that tier. For an installed model
@@ -1614,6 +1615,21 @@ ever read (see the [model card](../docs/models/qwen38-flash-next.md#larger-than-
   from the SSD (`CatalogTests.EachDesktopEntryFitsItsTierBesideMacOS`). At 32 GB the
   30.7 GB would leave too little for that cache, so the Q2 catalog entry retains its
   48 GB minimum system RAM tier.
+
+On 2026-12-04 Qwen4 35B-A3B (UD-Q4_K_XL, the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) joined
+the 48 GB tier, measured the same way on the same M5 Pro with the app's default q4_0 cache and `LeanCaches`:
+
+| Qwen4 35B-A3B (UD-Q4_K_XL) | |
+| --- | --- |
+| `chat-e2e.py`: fact, follow-up, new chat, story, thinking, shell, image | 7 of 7 |
+| load | 4.2 s; only the 23.0 GiB trunk is prefaulted, the 11.5 GB n-gram table is read from the SSD on demand |
+| plain decode in the app, ~7k-token prompts (the server's greedy benchmark at 4K) | 44.1-45.1 tok/s (51-52) |
+| speculative decoding in the app | n-gram: prose 0.97x, quoting the prompt 1.07x, quoting its own answer 1.42x |
+| prompt reuse, follow-up / new chat | 99.7% / 99.7% |
+| app footprint at its highest, beside the weights | 5.5 GB beside the 24.7 GB trunk |
+
+24.7 + 5.5 GB and about 5 GB for macOS is about 35 GB, so the entry needs 48 GB rather than 32. The GGUF's built-in MTP
+head is not a catalog draft file, so the app speculates with n-gram, as above.
 
 ## Layout
 
