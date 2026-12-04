@@ -71,7 +71,7 @@ public class SkillPayloadExampleTests : IDisposable
         ("qwen35",   (m, t) => ChatTemplate.RenderQwen35(m, true, enableThinking: true, tools: t)),
         ("nemotron_h_moe", (m, t) => ChatTemplate.RenderNemotron(m, true, tools: t)),
         ("glm-dsa",  (m, t) => ChatTemplate.RenderGlmDsa(m, true, tools: t)),
-        ("deepseek4", (m, t) => ChatTemplate.RenderDeepSeek4(m, true, tools: t)),
+        ("deepseek41", (m, t) => ChatTemplate.RenderDeepSeek41(m, true, tools: t)),
         ("mistral3", (m, t) => ChatTemplate.RenderMistral3(m, true)),
     };
 

@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Built against a tree's TensorSharp.Models (the legacy's and the runtime's are separate trees):
+         dotnet build -c Release -p:TsTree=/path/to/tree
+       The tree's prebuilt libGgmlOps is copied next to the tool; nothing native is built here. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>
+    <TensorSharpSkipMlxNative>true</TensorSharpSkipMlxNative>
+    <TsTree Condition="'$(TsTree)' == ''">$(MSBuildProjectDirectory)/../..</TsTree>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(TsTree)/TensorSharp.Models/TensorSharp.Models.csproj" />
+  </ItemGroup>
+  <Target Name="CopyGgmlNative" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Copy SourceFiles="$(TsTree)/TensorSharp.GGML.Native/build/libGgmlOps.so" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
+          Condition="Exists('$(TsTree)/TensorSharp.GGML.Native/build/libGgmlOps.so')" />
+    <Copy SourceFiles="$(TsTree)/TensorSharp.GGML.Native/build/libGgmlOps.dylib" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
+          Condition="Exists('$(TsTree)/TensorSharp.GGML.Native/build/libGgmlOps.dylib')" />
+  </Target>
+</Project>

@@ -11,7 +11,7 @@
 
 大多数卡片开头都列有下载入口（多数家族给出已核对的 Hugging Face 仓库；Bonsai2 文件另给出
 精确的文件大小与 SHA-256）、精确示例文件名，以及可复制的
-`TensorSharp.Cli` / `TensorSharp.Server.Host` 命令。DeepSeek V4、GLM 与 MiniMax-H3 卡片把仓库链接放在
+`TensorSharp.Cli` / `TensorSharp.Server.Host` 命令。GLM 与 MiniMax-H3 卡片把仓库链接放在
 正文靠后处，Muse-Glimmer 与 Hunyuan Dense 卡片没有给出仓库链接；Muse-Glimmer 的仓库见
 [实现矩阵](models/README_zh-cn.md#实现矩阵)。已验证的快速上手路径（见仓库
 [README](../README_zh-cn.md#快速开始)）是 TensorSharp 的 Gemma 4 E4B Q8_0
@@ -26,7 +26,6 @@
 |---|---|---|---|---|
 | EmbeddingGemma 2 | `gemma-embedding2` | 8192-token 双向嵌入；文本/代码及配套投影器上的图像、音频、抽样视频；768/512/256/128 维，六条 CPU/GPU 路径实现，质量与性能范围分别记录 | [嵌入指南](embeddings_zh-cn.md) | [Embedding guide](embeddings.md) |
 | BERT / XLM-R 嵌入 | `bert` | Snowflake Arctic Embed L v2.0 与 MiniLM 的文本句向量；独立 `--embeddings` 服务与 OpenAI/Ollama API | [嵌入指南](embeddings_zh-cn.md) | [Embedding guide](embeddings.md) |
-| DeepSeek V4 Flash | `deepseek4` | 带压缩注意力的稀疏 MoE 文本模型；通过独立 `--draft-model` GGUF 支持 DSpark 块级投机解码 | [models/deepseek4_zh-cn.md](models/deepseek4_zh-cn.md) | [models/deepseek4.md](models/deepseek4.md) |
 | DeepSeek V4.1 Flash | `deepseek41` | 运行在专用原生 V4.1 计算图上的稀疏 MoE 文本模型，Engram 表直接从 GGUF 读取，可选图像/视频视觉伴随文件；服务后端是 `ggml_cuda`，`ggml_cpu` 与 `cpu` 是正确性路径；可通过 `--draft-model` 加载实验性的 `deepseek41-dspark` 草稿器 | [models/deepseek41_zh-cn.md](models/deepseek41_zh-cn.md) | [models/deepseek41.md](models/deepseek41.md) |
 | GLM 5.x | `glm-dsa`、`glm_dsa`、`glm5next` | 带 MLA 与 DSA lightning indexer 的 MoE 文本模型（GLM-5.2、GLM-5.3），可用 `--spec` 启用内嵌 NextN 起草；GLM-5.3-Flash（`glm5next`）是 KDA/MLA 混合架构，支持图像输入 | [models/glm_zh-cn.md](models/glm_zh-cn.md) | [models/glm.md](models/glm.md) |
 | Gemma 4 | `gemma4` | 稠密与 MoE 的文本 + 图像 + 视频 + 音频对话，支持思维链与工具调用；通过独立 `gemma4-assistant` 草稿 GGUF 支持 MTP 投机解码 | [models/gemma4_zh-cn.md](models/gemma4_zh-cn.md) | [models/gemma4.md](models/gemma4.md) |

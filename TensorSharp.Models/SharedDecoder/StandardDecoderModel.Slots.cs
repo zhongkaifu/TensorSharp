@@ -545,8 +545,8 @@ namespace TensorSharp.Models
         }
 
         /// <summary>What the device lacks for <paramref name="needBytes"/> beside its headroom and the bytes reserved on it,
-        /// after the kept graph arenas are released and then the idle slots' device copies dropped (0 when it fits or is not
-        /// measured).</summary>
+        /// after the kept graph arenas are released, then the idle slots' device copies dropped, then the graphs a block drafter's
+        /// cache keeps past each stage's minimum (0 when it fits or is not measured).</summary>
         private long DeviceDeficit(long needBytes)
         {
             if (needBytes <= 0 || DeviceMemoryProbe() is not { } memory) return 0;
@@ -557,6 +557,8 @@ namespace TensorSharp.Models
                 deficit = Short(after);
             if (deficit > 0 && DropIdleSlotDeviceCopies() > 0 && DeviceMemoryProbe() is { } dropped)
                 deficit = Short(dropped);
+            if (deficit > 0 && ReleaseDrafterGraphs() > 0 && DeviceMemoryProbe() is { } released)
+                deficit = Short(released);
             return deficit;
         }
 
@@ -564,7 +566,8 @@ namespace TensorSharp.Models
         /// What the device shortest of room lacks for one more slot of <paramref name="capacity"/> cells beside its headroom
         /// (0 when every device fits it or none is measured yet). One device: <see cref="DeviceDeficit"/>. A mesh: every device
         /// that holds part of a slot (<see cref="_slotShares"/>: a stage's layers, a rank's heads) against its own free memory,
-        /// after the kept graph arenas are released and then the idle slots' device copies dropped. Before, a tensor-parallel or layer-split model gave every concurrent
+        /// after the kept graph arenas are released, then the idle slots' device copies dropped, then the graphs a block drafter's
+        /// cache keeps past each stage's minimum (<see cref="ReleaseDrafterGraphs"/>). Before, a tensor-parallel or layer-split model gave every concurrent
         /// request a slot, and a GPU that filled aborted the process inside ggml.
         /// </summary>
         private long SlotDeficit(int capacity)
@@ -586,6 +589,8 @@ namespace TensorSharp.Models
             if (deficit > 0 && IsGgmlBackend && GgmlBasicOps.ReleaseKeptArenas() > 0)
                 deficit = Worst();
             if (deficit > 0 && DropIdleSlotDeviceCopies() > 0)
+                deficit = Worst();
+            if (deficit > 0 && ReleaseDrafterGraphs() > 0)
                 deficit = Worst();
             return deficit;
         }

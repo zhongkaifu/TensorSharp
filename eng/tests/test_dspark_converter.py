@@ -156,11 +156,11 @@ class DSparkConverterTests(unittest.TestCase):
             self.assertEqual(0, result.returncode, result.stdout + result.stderr)
             return read_gguf(output)
 
-    def test_legacy_v4_artifact_still_converts(self):
-        metadata, tensors = self.convert(*fixture(False))
-        self.assertEqual("deepseek4-dspark", metadata["general.architecture"])
-        self.assertIn("mtp.1.hc_head_fn.weight", tensors)
-        self.assertEqual(39, tensors["mtp.0.ffn_gate_exps.weight"]["kind"])
+    def test_a_v4_checkpoint_is_refused(self):
+        # DeepSeek V4 support was removed (docs/design/deepseek-unified.md D16): its DSpark layout is no longer written.
+        config, tensors = fixture(False)
+        with self.assertRaisesRegex(ValueError, "not a DeepSeek V4.1 checkpoint"):
+            converter.resolve_dspark_config(config, tensors)
 
     def test_v41_nested_config_uses_draft_experts_and_distinct_architecture(self):
         metadata, tensors = self.convert(*fixture())
@@ -176,7 +176,7 @@ class DSparkConverterTests(unittest.TestCase):
         self.assertIn("mtp.1.markov_head.markov_w2.weight", tensors)
 
     def test_mxfp4_payload_preserves_source_nibble_values(self):
-        _, tensors = self.convert(*fixture(False))
+        _, tensors = self.convert(*fixture())
         tensor = tensors["mtp.0.ffn_gate_exps.weight"]
         blocks = np.frombuffer(tensor["payload"], np.uint8).reshape(-1, 17)
         self.assertTrue(np.all(blocks[:, 0] == 127))
@@ -184,7 +184,7 @@ class DSparkConverterTests(unittest.TestCase):
         np.testing.assert_array_equal(blocks[:, 1:], np.tile(expected, (32, 1)))
 
     def test_floating_experts_tag_actual_q8_payload(self):
-        _, tensors = self.convert(*fixture(False, "F32"))
+        _, tensors = self.convert(*fixture(expert_dtype="F32"))
         tensor = tensors["mtp.0.ffn_gate_exps.weight"]
         self.assertEqual(8, tensor["kind"])
         blocks = np.frombuffer(tensor["payload"], np.uint8).reshape(-1, 34)
@@ -195,20 +195,22 @@ class DSparkConverterTests(unittest.TestCase):
     def test_q2_k_tags_and_lengths(self):
         for dtype in ("I8", "F32"):
             with self.subTest(dtype=dtype):
-                _, tensors = self.convert(*fixture(False, dtype), "q2_k")
+                _, tensors = self.convert(*fixture(expert_dtype=dtype), "q2_k")
                 tensor = tensors["mtp.0.ffn_gate_exps.weight"]
                 self.assertEqual(10, tensor["kind"])
                 self.assertEqual(336, len(tensor["payload"]))
 
     def test_mixed_expert_encodings_are_rejected(self):
-        config, tensors = fixture(False)
+        raw, tensors = fixture()
+        config = converter.resolve_dspark_config(raw, tensors)[0]
         tensors["mtp.0.ffn.experts.1.w1.weight"] = (np.ones((2, 256), np.float32).tobytes(), "F32", [2, 256])
         with self.assertRaisesRegex(ValueError, "same shape and encoding"):
             converter.stage_tensors(MemoryTensors(tensors), converter.GgufWriter("unused"),
                                     0, config, "mxfp4", lambda _: None)
 
     def test_mismatched_expert_shapes_are_rejected(self):
-        config, tensors = fixture(False, "F32")
+        raw, tensors = fixture(expert_dtype="F32")
+        config = converter.resolve_dspark_config(raw, tensors)[0]
         tensors["mtp.0.ffn.experts.1.w1.weight"] = (np.ones((3, 256), np.float32).tobytes(), "F32", [3, 256])
         with self.assertRaisesRegex(ValueError, "same shape and encoding"):
             converter.stage_tensors(MemoryTensors(tensors), converter.GgufWriter("unused"),
