@@ -122,7 +122,7 @@ for (int pass = 1; pass <= passes; pass++)
         sw.Stop();
         run.PlainDisagrees = plainDisagrees;
         caseResults.Add(Summarize(name, prompt, text, prefixOk, run, plainMs, sw.Elapsed.TotalSeconds));
-        File.WriteAllText(outPath, JsonSerializer.Serialize(output));
+        File.WriteAllText(outPath, JsonSerializer.Serialize(output, JsonOut.Options));
         Console.WriteLine($"[dstf] pass {pass} {name}: {text.Length} tokens, drafted {run.Drafted} accepted {run.Accepted} " +
             $"({(run.Drafted > 0 ? (double)run.Accepted / run.Drafted : 0):F3}), verify steps {run.Steps.Count(s => s.K > 0)}, " +
             $"plain steps {run.Steps.Count(s => s.K == 0)}, target != text on {run.TargetDisagrees} rows (plain decode {run.PlainDisagrees}), graph builds " +
@@ -150,19 +150,19 @@ if (concurrent == 2 && fused)
         {
             // The engine would hold the second request until the first finished: two at once do not fit this placement.
             pairResults.Add(new { pair = $"{a.Name}+{b.Name}", refused = e.Message });
-            File.WriteAllText(outPath, JsonSerializer.Serialize(output));
+            File.WriteAllText(outPath, JsonSerializer.Serialize(output, JsonOut.Options));
             Console.WriteLine($"[dstf] concurrent {a.Name}+{b.Name}: no slot for the second request ({e.Message})");
             continue;
         }
         pairResults.Add(new { pair = $"{a.Name}+{b.Name}", requests = new[] { Summarize(a.Name, a.Prompt, a.Text, a.PrefixOk, runs[0], null, 0),
             Summarize(b.Name, b.Prompt, b.Text, b.PrefixOk, runs[1], null, 0) } });
-        File.WriteAllText(outPath, JsonSerializer.Serialize(output));
+        File.WriteAllText(outPath, JsonSerializer.Serialize(output, JsonOut.Options));
         Console.WriteLine($"[dstf] concurrent {a.Name}+{b.Name}: accepted {runs[0].Accepted}/{runs[0].Drafted} and {runs[1].Accepted}/{runs[1].Drafted}, " +
             $"steps {runs[0].Steps.Count}, graph builds {runs[0].Steps.Sum(s => Math.Max(0, s.Builds))}");
     }
 }
 output["complete"] = true;
-File.WriteAllText(outPath, JsonSerializer.Serialize(output));
+File.WriteAllText(outPath, JsonSerializer.Serialize(output, JsonOut.Options));
 return 0;
 
 static ModelBase CreateRuntime(string path, BackendType backend, int split, string drafter)
@@ -598,6 +598,24 @@ static class Gate
 {
     public static float Value = 0.35f;
     public static int MaxDraft = 5;
+}
+
+// A median of no steps (a window width a request never took, the plain decode --no-plain skips) is NaN: written as null.
+static class JsonOut
+{
+    public static readonly JsonSerializerOptions Options = new() { Converters = { new FiniteDoubles() } };
+
+    sealed class FiniteDoubles : System.Text.Json.Serialization.JsonConverter<double>
+    {
+        public override double Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+            => reader.TokenType == JsonTokenType.Null ? double.NaN : reader.GetDouble();
+
+        public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options)
+        {
+            if (double.IsFinite(value)) writer.WriteNumberValue(value);
+            else writer.WriteNullValue();
+        }
+    }
 }
 
 static class GraphKeys
