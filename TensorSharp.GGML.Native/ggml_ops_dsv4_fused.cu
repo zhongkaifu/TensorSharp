@@ -1639,6 +1639,65 @@ static void tsg_cuda_rows_sweep();
 // A pair of devices a stage's rows cross, as the direct-CUDA executor's CudaStageLink: peer to peer where both devices report
 // peer access and a round trip through it reads back what was written (the peer self-test), else through one reused
 // page-locked host buffer; either way ordered on the two devices' streams by events, the host waiting for nothing.
+// Released rows' buffers, kept for the next hand-off of their device (cudaFree synchronizes the device, and the next stage's
+// launch would wait behind it): by device, a few each.
+static std::mutex tsg_cuda_rows_pool_mu;
+static std::vector<std::pair<int, ggml_backend_buffer_t>> tsg_cuda_rows_pool;
+
+static ggml_backend_buffer_t tsg_cuda_rows_buffer(ggml_backend_t backend, int device, size_t bytes)
+{
+    {
+        std::lock_guard<std::mutex> lk(tsg_cuda_rows_pool_mu);
+        size_t best = SIZE_MAX;
+        int at = -1;
+        for (size_t i = 0; i < tsg_cuda_rows_pool.size(); i++)
+        {
+            const size_t size = ggml_backend_buffer_get_size(tsg_cuda_rows_pool[i].second);
+            if (tsg_cuda_rows_pool[i].first == device && size >= bytes && size < best) { best = size; at = int(i); }
+        }
+        if (at >= 0)
+        {
+            ggml_backend_buffer_t b = tsg_cuda_rows_pool[size_t(at)].second;
+            tsg_cuda_rows_pool.erase(tsg_cuda_rows_pool.begin() + at);
+            return b;
+        }
+    }
+    return ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), bytes);
+}
+
+static void tsg_cuda_rows_buffer_release(int device, ggml_backend_buffer_t buffer)
+{
+    std::lock_guard<std::mutex> lk(tsg_cuda_rows_pool_mu);
+    int mine = 0;
+    for (const auto & e : tsg_cuda_rows_pool) mine += e.first == device;
+    if (mine < 16) { tsg_cuda_rows_pool.emplace_back(device, buffer); return; }
+    ggml_backend_buffer_free(buffer);
+}
+
+// The end of a graph's staged-input upload (its pinned block): the graph's next run waits for it before it rewrites the
+// block, instead of synchronizing its device (whose stream may wait on the stage before it).
+void * tsg_cuda_upload_fence(ggml_backend_t backend, void * fence)
+{
+    int device = -1;
+    auto * cc = (ggml_backend_cuda_context *) backend->context;
+    device = cc->device;
+    CUDA_CHECK(cudaSetDevice(device));
+    cudaEvent_t e = (cudaEvent_t) fence;
+    if (e == nullptr) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventRecord(e, cc->stream(device, 0)));
+    return e;
+}
+
+void tsg_cuda_fence_wait(void * fence)
+{
+    if (fence != nullptr) CUDA_CHECK(cudaEventSynchronize((cudaEvent_t) fence));
+}
+
+void tsg_cuda_fence_free(void * fence)
+{
+    if (fence != nullptr) cudaEventDestroy((cudaEvent_t) fence);
+}
+
 struct tsg_cuda_link
 {
     int from = -1, to = -1;
@@ -1744,7 +1803,7 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
     auto * r = new tsg_cuda_rows();
     r->bytes = bytes;
     r->device = dst_device;
-    r->buffer = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(dst_backend), bytes);
+    r->buffer = tsg_cuda_rows_buffer(dst_backend, dst_device, bytes);
     if (r->buffer == nullptr)
     {
         delete r;
@@ -1831,7 +1890,7 @@ static void tsg_cuda_rows_destroy(tsg_cuda_rows * r)
     CUDA_CHECK(cudaSetDevice(r->device));
     if (r->read != nullptr) CUDA_CHECK(cudaEventDestroy(r->read));
     if (r->written != nullptr) CUDA_CHECK(cudaEventDestroy(r->written));
-    if (r->buffer != nullptr) ggml_backend_buffer_free(r->buffer);
+    if (r->buffer != nullptr) tsg_cuda_rows_buffer_release(r->device, r->buffer);
     delete r;
 }
 

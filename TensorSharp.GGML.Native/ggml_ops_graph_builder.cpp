@@ -72,6 +72,9 @@ void* tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor* src,
 bool tsg_cuda_rows_bind(void* rows, ggml_backend_t dst_backend, ggml_tensor* leaf);
 void tsg_cuda_rows_download(void* rows, void* host, size_t bytes);
 void tsg_cuda_rows_free(void* rows);
+void* tsg_cuda_upload_fence(ggml_backend_t backend, void* fence);
+void tsg_cuda_fence_wait(void* fence);
+void tsg_cuda_fence_free(void* fence);
 #endif
 
 namespace
@@ -390,8 +393,9 @@ namespace
         bool exact_products = false;
 #endif
         // The last run returned with its work queued (it handed the host nothing: its rows went on as kept outputs): the next
-        // run of this graph synchronizes its device before it rewrites the graph's staged inputs.
+        // run of this graph waits for that run's staged-input upload (upload_fence) before it rewrites the block.
         bool async_pending = false;
+        void* upload_fence = nullptr;
         // A modulation or gated residual of this graph ran its ops because its segment table is not one the fused kernels
         // take (more than tsg_h3_fused_max_segments(), or not on the host): MiniMax-H3's native DiT then builds the whole
         // block unfused, its BF16 SwiGLU-in-GEMM included, so a BF16 SwigluFfn is not served either.
@@ -418,6 +422,7 @@ namespace
                 host_read_barrier();
                 tsg_inkling_capture_free(inkling_capture);
             }
+            tsg_cuda_fence_free(upload_fence);
 #endif
             if (galloc != nullptr)
             {
@@ -4027,7 +4032,11 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         host_read_barrier();
         if (g->async_pending)
         {
-            sync_backend(graph_backend(g));
+#if defined(TSG_GGML_USE_CUDA)
+            if (g_backend_type == BACKEND_TYPE_CUDA) tsg_cuda_fence_wait(g->upload_fence);
+            else
+#endif
+                sync_backend(graph_backend(g));
             g->async_pending = false;
         }
         upload_run_inputs(g, inputs, input_data, input_bytes, ninputs);
@@ -4169,6 +4178,8 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         // stage's graph takes the rows on its device behind it (TSGgml_GraphHandOff), so the host launches it while this one runs.
         if (kept && !host_results && g_backend_type == BACKEND_TYPE_CUDA && g->host_moe.empty() && !graph_node_profile_enabled())
         {
+            // The staged inputs' upload was queued ahead of the graph: its end is where the block may be written again.
+            g->upload_fence = tsg_cuda_upload_fence(graph_backend(g), g->upload_fence);
             g->async_pending = true;
             clear_last_error();
             return 1;
