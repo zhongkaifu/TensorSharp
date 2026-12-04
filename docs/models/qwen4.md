@@ -144,6 +144,13 @@ the kernel and stream organization used by SGLang for Qwen4.
   directly during eligible single-GPU F16 KV prefill. It reuses the graph's
   QSA picks and causal tail. `TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` creates
   live causal masks on the device and skips masks that the lowered graph no longer reads.
+- `TS_GGML_CUDA_SPARSE_DECODE=1` passes the selected KV indices to GGML CUDA
+  during eligible single-stream F16 decode. `TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE=1`
+  reads the mapped F16 pooled keys directly and keeps FP32 index scores.
+
+For single-stream prompts up to 256K on Blackwell, pass the
+[long-context settings](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)
+as a second `--config` after the NVFP4 snapshot preset.
 
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF

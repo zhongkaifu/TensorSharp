@@ -1762,6 +1762,8 @@ TENSORSHARP_QWEN4_SNAPSHOT=/path/to/qwen4-nvfp4 \
 Open the `entryUrl` printed by the launcher. The snapshot directory resolves to
 its `model.safetensors.index.json`. The first model load may create a local weight
 cache. See the [Qwen4 download and cache instructions](../docs/models/qwen4.md#hugging-face-safetensors).
+For a single stream with prompts up to 256K, append a second `--config` pointing
+to the [long-context settings](../config/local/qwen4-35b-a3b-blackwell-long-context.json).
 The macOS and Windows MAUI apps continue to offer Qwen4 through the catalog's
 pinned GGUF entry.
 

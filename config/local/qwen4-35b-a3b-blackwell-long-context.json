@@ -1,0 +1,13 @@
+{
+  // Load after qwen4-35b-a3b-blackwell-nvfp4.json for single-stream long-context text serving.
+  "environment": {
+    "MAX_CONTEXT": "262400",
+    "TS_SCHED_MAX_RUNNING_SEQS": "1",
+    "TS_SCHED_MAX_BATCHED_TOKENS": "1024",
+    "TS_SCHED_SOLO_PREFILL_CHUNK": "1024",
+    "TS_GGML_CUDA_SPARSE_PREFILL": "1",
+    "TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS": "1",
+    "TS_GGML_CUDA_SPARSE_DECODE": "1",
+    "TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE": "1"
+  }
+}

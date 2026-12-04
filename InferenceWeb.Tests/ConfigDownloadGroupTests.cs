@@ -213,6 +213,22 @@ public sealed class ConfigDownloadGroupTests : IDisposable
         options = ServerOptionsBuilder.Build(expanded, _directory);
         Assert.Equal(model, options.StartupModelPath);
         Assert.Equal("ggml_cpu", options.DefaultBackend);
+
+        string longContext = Path.Combine(repo.FullName, "config", "local", "qwen4-35b-a3b-blackwell-long-context.json");
+        using var longContextDocument = JsonDocument.Parse(File.ReadAllText(longContext), new JsonDocumentOptions
+        {
+            CommentHandling = JsonCommentHandling.Skip,
+        });
+        foreach (var setting in longContextDocument.RootElement.GetProperty("environment").EnumerateObject())
+            env.Set(setting.Name, null);
+        expanded = ConfigFileArgs.Expand(["--config", preset, "--config", longContext], preview =>
+            Assert.Empty(preview.PendingDownloads));
+        options = ServerOptionsBuilder.Build(expanded, _directory);
+        Assert.Equal(_directory, options.StartupModelPath);
+        Assert.Equal("262400", Environment.GetEnvironmentVariable("MAX_CONTEXT"));
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_SCHED_MAX_RUNNING_SEQS"));
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_SPARSE_PREFILL"));
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_SPARSE_DECODE"));
     }
 
     private string Write(object config, string filename = "config.json")

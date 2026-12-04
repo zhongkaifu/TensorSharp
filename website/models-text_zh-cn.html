@@ -170,6 +170,7 @@ dotnet run --project TensorSharp.Server.Host -c Release -- \
     --backend ggml_metal --spec --max-tokens 512</code></pre>
   <p>图像与视频输入可使用同一 Unsloth revision 的 <code>mmproj-F16.gguf</code>，通过 <code>--mmproj</code> 显式指定；Qwen4 专用的聊天模板处理紧凑的 <code>&lt;think&gt;</code> 边界、独立的工具结果回合与 reasoning-effort 系统提示；输出解析支持 Qwen XML/JSON 工具调用。另一种下载来源为 <a href="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30" target="_blank" rel="noopener">ggml-org 官方 GGUF</a>，其 <code>Q4_K_M</code> 是三个分片，使用自己的 <code>mmproj-Qwen4-35B-A3B-Q8_0.gguf</code>；上面的内嵌 MTP 配方针对保留 NextN block 的 Unsloth 包。</p>
   <h4 id="qwen4-safetensors">Hugging Face Safetensors</h4>
+  <p>在 Linux Blackwell 上，可用本地 ModelOpt NVFP4 预设提供并发文本推理。最长 256K 的单流提示可通过第二个 <code>--config</code> 加载长上下文设置。 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/local/qwen4-35b-a3b-blackwell-nvfp4.json">NVFP4 预设</a> · <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/local/qwen4-35b-a3b-blackwell-long-context.json">长上下文设置</a></p>
   <p>TensorSharp 可直接从本地<a href="https://huggingface.co/Qwen/Qwen4-35B-A3B">官方 BF16 快照</a>或 <a href="https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4">RadixArk ModelOpt NVFP4 快照</a>加载 Qwen4 文本权重。请保留配置、分词器、索引和全部分片。<code>--model</code> 可指向目录、索引文件或索引内的任一分片。图像和采样视频输入使用匹配的 GGUF 投影器。</p>
   <pre><code>hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/qwen4-nvfp4
 
