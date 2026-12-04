@@ -3490,9 +3490,17 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>Each source copied into its slice of the result as it is: a strided view (a fused projection's column block)
-        /// takes no contiguous copy of its own first (28 concats of a Qwen3.8 Flash Next verify window took 94 kernels).</summary>
+        /// takes no contiguous copy of its own first (28 concats of a Qwen3.8 Flash Next verify window took 94 kernels). An F16
+        /// source beside an F32 one is widened first: an F16 input arrives here widened to F32 while a cast to F16 stays F16, so
+        /// a program that joins the two as one type (DeepSeek V4.1's decode mask: the raw cells' input mask and its gathered
+        /// rows' visibility cast to F16) reaches the executor with two.</summary>
         private Tensor Concat(Tensor a, Tensor b, int ggmlDim, RunState run)
         {
+            if (a.ElementType != b.ElementType && a.ElementType is DType.Float16 or DType.Float32 && b.ElementType is DType.Float16 or DType.Float32)
+            {
+                if (a.ElementType == DType.Float16) a = F32(a, run.Owned);
+                else b = F32(b, run.Owned);
+            }
             using Tensor r = Ops.Concat(null, 3 - ggmlDim, As4(a, run), As4(b, run));
             return r.View(Sizes(Ne(r)));
         }
