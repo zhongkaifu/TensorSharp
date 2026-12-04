@@ -369,6 +369,31 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         => Compare($"{caseName}{(yoco ? "@yoco" : "")} tp 2 x stages 2 on ggml_cuda", caseName, f => Run(caseName, BackendType.GgmlCuda, 1, yoco: yoco, forced: f),
             f => Run(caseName, BackendType.GgmlCuda, 2, stages: 2, yoco: yoco, forced: f));
 
+    /// <summary>Per-rank graphs whose weights cannot fit a device are refused at load, before any weight is uploaded, naming the
+    /// placement and the short device (the 1017 as --layer-split 2 --tp 2 had aborted part way through its preload); with room
+    /// on every device the same load is not refused. The devices' memory comes from the seam.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void RankGraphWeightsThatCannotFitAreRefusedAtLoad()
+    {
+        string path = WriteFixture("v41", 2);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
+        const long GiB = 1L << 30;
+        try
+        {
+            StandardDecoderModel.DeviceMemoryForTests.Value = d => d == 1 ? (64L << 10, 48 * GiB) : (40 * GiB, 48 * GiB);
+            var refused = Assert.Throws<ModelLoadRefusedException>(() => DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.GgmlCuda, 2, null, 1).Dispose());
+            output.WriteLine(refused.Message);
+            Assert.Contains("--tp 2 does not fit", refused.Message);
+            Assert.Contains("device 1 needs", refused.Message);
+            Assert.DoesNotContain("device 0 needs", refused.Message);
+
+            StandardDecoderModel.DeviceMemoryForTests.Value = _ => (40 * GiB, 48 * GiB);
+            using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.GgmlCuda, 2, null, 1);
+            Assert.Equal(2, ((StandardDecoderModel)model).Mesh.TensorParallel);
+        }
+        finally { StandardDecoderModel.DeviceMemoryForTests.Value = null; }
+    }
+
     /// <summary>The serving seam's descriptors (eng/validation/DeepSeekRuntimeHost) carry the shared runtime's contract: the
     /// placements the runtime serves (--tp, the hybrid, expert offload beside them) reach it through the real CLI and server;
     /// the legacy descriptor is unchanged.</summary>
