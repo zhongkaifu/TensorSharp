@@ -408,7 +408,7 @@ namespace TensorSharp.Models
         /// </summary>
         private void TrimGraphCache(int stage)
         {
-            if (!HasDFlash)
+            if (!KeepsDrafterGraphs)
             {
                 while (_graphLru.Count > GraphCacheEntries) EvictGraph(_graphLru.Last);
                 return;
@@ -430,6 +430,14 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>Whether the graph cache keeps a block drafter's graphs: a drafter is attached, or on a node of a multi-node
+        /// pipeline the nodes agreed on one the driver drafts with (the node's stages step through the same verify windows, and
+        /// a slot's admission releases them alike).</summary>
+        private bool KeepsDrafterGraphs => HasDFlash || _nodeDraftTargets != null;
+
+        /// <summary>Tests: <see cref="KeepsDrafterGraphs"/>.</summary>
+        internal bool KeepsDrafterGraphsForTests => KeepsDrafterGraphs;
+
         /// <summary>
         /// A request's slot finds no room: the graphs a block drafter's cache keeps past <see cref="MinDrafterGraphCacheEntries"/> a
         /// stage go (the least recently run first), their compute memory with them - the cache grows into a device's spare room,
@@ -438,7 +446,7 @@ namespace TensorSharp.Models
         /// </summary>
         private int ReleaseDrafterGraphs()
         {
-            if (!HasDFlash) return 0;
+            if (!KeepsDrafterGraphs) return 0;
             int dropped = 0;
             var counts = new Dictionary<int, int>();
             foreach (CachedGraph entry in _graphCache.Values) counts[entry.Stage] = counts.GetValueOrDefault(entry.Stage) + 1;

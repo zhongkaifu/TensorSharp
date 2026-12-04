@@ -438,6 +438,8 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
             var family = (StandardDecoderModel)m;
             output.WriteLine($"node layers [{family.LayerPlanForTests.FirstLayer}, {family.LayerPlanForTests.EndLayer}); graphs: {family.GraphRefusalForTests ?? "yes"}");
         }
+        // Every node keeps the drafter's graph cache (S6-13: a stage's graphs of every verify width), the workers too.
+        Assert.All(models, m => Assert.True(((StandardDecoderModel)m).KeepsDrafterGraphsForTests, "a node keeps no drafter graphs"));
         workers.AddRange(models.Skip(1));
         foreach (ModelBase worker in models.Skip(1))
             _workerLoops.Add(Task.Run(() =>
