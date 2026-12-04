@@ -98,15 +98,17 @@ public sealed class MultiNodeProcessTests(ITestOutputHelper output) : IDisposabl
     /// (TSGgml_GraphRunRankedDistributed); DeepSeek's gathered layout makes every exchange one value and zeros, so the nodes
     /// answer as four loopback ranks in one process bit for bit.
     /// </summary>
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void TensorParallelProcessesMatchLoopbackRanksOnGgmlCpu()
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TensorParallelProcessesMatchLoopbackRanksOnGgmlCpu(bool yoco)
     {
         const string caseName = "v41/decode";
         DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
         Directory.CreateDirectory(_dir);
         string path = Dsv41PrefillSplitFixture.Write(_dir, DeepSeekGoldens.V41OutputGain, quantized: true, outputGroups: 4);
         var nodes = new MultiNodeHarness.Spec(path, BackendType.GgmlCpu, "tp", new[] { 1, 1 }, new[] { 2, 2 },
-            MultiNodeHarness.LoopbackPeers(2), DeepSeekGoldens.CaseKvDtype, Yoco: false);
+            MultiNodeHarness.LoopbackPeers(2), DeepSeekGoldens.CaseKvDtype, Yoco: yoco);
         DeepSeekGoldens.Result local;
         using (MultiNodeHarness.Settings(nodes))
         {
@@ -135,8 +137,8 @@ public sealed class MultiNodeProcessTests(ITestOutputHelper output) : IDisposabl
         Assert.Equal(local.Outputs.Count, placed.Outputs.Count);
         for (int i = 0; i < local.Outputs.Count; i++)
             Assert.True(MuseGlimmerGoldens.Sha(local.Outputs[i]) == MuseGlimmerGoldens.Sha(placed.Outputs[i]),
-                $"{caseName} output {i}: relL2 {MuseGlimmerGoldens.Distance(local.Outputs[i], placed.Outputs[i]).RelL2:E3} from 4 loopback ranks");
-        output.WriteLine($"{caseName} on ggml_cpu, 2 processes x 2 loopback ranks: {local.Outputs.Count} outputs bit-equal to 4 loopback ranks in one process");
+                $"{caseName}{(yoco ? "@yoco" : "")} output {i}: relL2 {MuseGlimmerGoldens.Distance(local.Outputs[i], placed.Outputs[i]).RelL2:E3} from 4 loopback ranks");
+        output.WriteLine($"{caseName}{(yoco ? "@yoco" : "")} on ggml_cpu, 2 processes x 2 loopback ranks: {local.Outputs.Count} outputs bit-equal to 4 loopback ranks in one process");
     }
 
     /// <summary>
