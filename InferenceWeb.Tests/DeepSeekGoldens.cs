@@ -48,9 +48,13 @@ internal static class DeepSeekGoldens
     /// <summary>The fixtures: V4 and V4.1 with Q8_0 projections (the GGML lanes run them on their quantized-activation
     /// products, as real checkpoints), and the same values in F32 (<c>-f32</c>), where engines that agree in arithmetic agree to
     /// float rounding, so a later stage's bounds can be tight there.</summary>
-    internal static readonly string[] Fixtures = { "v4", "v41", "v4-f32", "v41-f32", "v41v" };
+    internal static readonly string[] Fixtures = { "v4", "v41", "v4-f32", "v41-f32", "v41-dflash", "v41-f32-dflash", "v41v" };
 
     internal static string Architecture(string fixture) => fixture.StartsWith("v41", StringComparison.Ordinal) ? "deepseek41" : "deepseek4";
+
+    /// <summary>The fixture whose weights (and frozen spreads) <paramref name="fixture"/> has: a <c>-dflash</c> variant differs in
+    /// metadata only.</summary>
+    internal static string WeightsFixture(string fixture) => fixture.EndsWith("-dflash", StringComparison.Ordinal) ? fixture[..^"-dflash".Length] : fixture;
 
     internal static bool IsV41(string fixture) => fixture.StartsWith("v41", StringComparison.Ordinal);
 
@@ -61,9 +65,12 @@ internal static class DeepSeekGoldens
         "v4-f32" => Dsv4SyntheticFixture.Write(dir, quantized: false),
         "v41" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain),
         "v41-f32" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false),
-        "v41v" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: true, vision: true),
+        // The v41 fixture with its record of a dflash-export drafter (deepseek41.dspark.*): metadata only, v41's weights.
+        "v41-dflash" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, dsparkTarget: true),
+        "v41-f32-dflash" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false, dsparkTarget: true),
         // Serving checks only (not a goldens fixture): the 1017's BF16 compressors and indexer projections.
         "v41-bf16" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, bf16Sparse: true),
+        "v41v" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: true, vision: true),
         _ => throw new ArgumentOutOfRangeException(nameof(fixture)),
     };
 
@@ -75,8 +82,26 @@ internal static class DeepSeekGoldens
     /// same, <see cref="Dsv4SyntheticFixture.OutputGain"/>).</summary>
     internal const float V41OutputGain = 0.25f;
 
-    /// <summary>The DSpark drafter of the V4.1 fixture.</summary>
-    internal static string WriteDrafter(string dir) => Dsv41DsparkFixture.Write(dir);
+    /// <summary>The DSpark drafters, by layout: V4.1's <c>deepseek41-dspark</c> (<see cref="Dsv41DsparkFixture"/>), V4's
+    /// <c>deepseek4-dspark</c> (<see cref="Dsv4DsparkFixture"/>) and the 1017's <c>dflash</c> export
+    /// (<see cref="Dsv41DflashFixture"/>, for the <c>v41-dflash</c> target).</summary>
+    internal const string V41Drafter = "deepseek41-dspark", V4Drafter = "deepseek4-dspark", DflashDrafter = "dflash";
+
+    /// <summary>The F32 drafters for the F32 targets (<c>-f32</c>: the same values unrounded; V4.1's deepseek41-dspark fixture is
+    /// F32 already).</summary>
+    internal const string V4DrafterF32 = "deepseek4-dspark-f32", DflashDrafterF32 = "dflash-f32";
+
+    internal static readonly string[] DrafterLayouts = { V41Drafter, V4Drafter, DflashDrafter, V4DrafterF32, DflashDrafterF32 };
+
+    internal static string WriteDrafter(string dir, string layout = V41Drafter) => layout switch
+    {
+        V41Drafter => Dsv41DsparkFixture.Write(dir),
+        V4Drafter => Dsv4DsparkFixture.Write(dir),
+        DflashDrafter => Dsv41DflashFixture.Write(dir),
+        V4DrafterF32 => Dsv4DsparkFixture.Write(dir, quantized: false),
+        DflashDrafterF32 => Dsv41DflashFixture.Write(dir, quantized: false),
+        _ => throw new ArgumentOutOfRangeException(nameof(layout)),
+    };
 
     /// <summary>The prompt that crosses every sparse budget: V4.1's ratio-1 indexer keeps 512 of 1,100 rows and its candidate
     /// filter (65 blocks of 8) prunes; V4's CSA layers select 32 of 150 compressed rows and its HCA layer has 4 rows.</summary>
@@ -88,10 +113,15 @@ internal static class DeepSeekGoldens
     /// (and, for DSpark, the drafter's confidences).</summary>
     internal sealed record Result(List<float[]> Outputs, int[] Tokens = null, float[] Extra = null);
 
-    /// <summary>A frozen case: the fixture, whether it loads the DSpark drafter, the lanes the legacy model serves it on, and the
-    /// script of calls over one cache.</summary>
+    /// <summary>A frozen case: the fixture, whether it loads a DSpark drafter (and which layout's), the lanes the legacy model
+    /// serves it on, the script of calls over one cache, a vision case's companion, and whether a DSpark case is frozen under
+    /// V4.1's YOCO default too (its drafter reads only layers after the replay layer, so the legacy keeps YOCO on with it).</summary>
     internal sealed record CaseSpec(string Name, string Fixture, bool Drafter, Func<BackendType, bool> RunsOn, Func<ModelBase, Result> Script,
-        Dsv41VisionFixture.Kind? Companion = null);
+        Dsv41VisionFixture.Kind? Companion = null, string DrafterLayout = V41Drafter, bool DrafterKeepsYoco = false)
+    {
+        /// <summary>Whether a V4.1 case is frozen twice on a GGML lane (exact, and as served by default).</summary>
+        public bool HasYocoVariant => IsV41(Fixture) && (!Drafter || DrafterKeepsYoco);
+    }
 
     private static bool Everywhere(BackendType _) => true;
     private static bool GgmlOnly(BackendType b) => b != BackendType.Cpu;
@@ -137,8 +167,30 @@ internal static class DeepSeekGoldens
         new("v41/steps-aligned", "v41", false, Everywhere, m => LongScript(m, "v41", new[] { 256, 512 })),
         new("v41/rewind", "v41", false, GgmlOnly, RewindScript),
         new("v41/greedy", "v41", false, Everywhere, GreedyScript),
-        new("v41/dspark", "v41", true, GgmlCpuOnly, DsparkScript),
-        new("v41/dspark-greedy", "v41", true, GgmlCpuOnly, DsparkGreedyScript),
+        new("v41/dspark", "v41", true, GgmlCpuOnly, m => DsparkScript(m, Dsv41DsparkFixture.BlockSize, 40)),
+        new("v41/dspark-greedy", "v41", true, GgmlCpuOnly, m => DsparkGreedyScript(m, Dsv41DsparkFixture.BlockSize)),
+        // Stage S6 (the runtime's DSpark): V4's drafter (the legacy native drafter on ggml_cpu through its test seam; the
+        // shipped model drafts V4 on ggml_cuda) and the 1017's dflash export (its targets after the YOCO replay layer, a
+        // 200-token prompt past YOCO's keep).
+        new("v4/dspark", "v4", true, GgmlCpuOnly, m => DsparkScript(m, Dsv4DsparkFixture.BlockSize, 40), DrafterLayout: V4Drafter),
+        new("v4/dspark-greedy", "v4", true, GgmlCpuOnly, m => DsparkGreedyScript(m, Dsv4DsparkFixture.BlockSize), DrafterLayout: V4Drafter),
+        new("v41/dflash", "v41-dflash", true, GgmlCpuOnly, m => DsparkScript(m, Dsv41DflashFixture.BlockSize, 200), DrafterLayout: DflashDrafter, DrafterKeepsYoco: true),
+        new("v41/dflash-greedy", "v41-dflash", true, GgmlCpuOnly, m => DsparkGreedyScript(m, Dsv41DflashFixture.BlockSize, 200), DrafterLayout: DflashDrafter,
+            DrafterKeepsYoco: true),
+        // The drafter alone, each block after a fresh prefill of a fixed context in one call: an engine's drafts after a verify
+        // follow its trunk's verify-call numerics (the legacy's ring row of a position written by a 6-row verify or a 1-row step
+        // is not the one a prompt call writes: 2e-2 chunking spread), so these hold the drafter where both engines read the
+        // same call.
+        new("v4/dspark-fresh", "v4", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv4DsparkFixture.BlockSize, 40), DrafterLayout: V4Drafter),
+        new("v41/dspark-fresh", "v41", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DsparkFixture.BlockSize, 40)),
+        new("v41/dflash-fresh", "v41-dflash", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DflashFixture.BlockSize, 200), DrafterLayout: DflashDrafter,
+            DrafterKeepsYoco: true),
+        // The same over the F32 targets and drafters, where engines that agree in arithmetic agree to float rounding: the drafter
+        // gate's strict lane (on Q8_0 the trunks' own ~2e-2 apart move the drafter's features, and its choices with them).
+        new("v4-f32/dspark-fresh", "v4-f32", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv4DsparkFixture.BlockSize, 40), DrafterLayout: V4DrafterF32),
+        new("v41-f32/dspark-fresh", "v41-f32", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DsparkFixture.BlockSize, 40)),
+        new("v41-f32/dflash-fresh", "v41-f32-dflash", true, GgmlCpuOnly, m => DsparkFreshScript(m, Dsv41DflashFixture.BlockSize, 200),
+            DrafterLayout: DflashDrafterF32, DrafterKeepsYoco: true),
         new("v4-f32/decode", "v4-f32", false, NotDirectCuda, DecodeScript),
         new("v4-f32/sparse", "v4-f32", false, NotDirectCuda, m => LongScript(m, "v4-f32", null)),
         new("v4-f32/steps-uneven", "v4-f32", false, NotDirectCuda, m => LongScript(m, "v4-f32", new[] { 37, 300 })),
@@ -248,13 +300,14 @@ internal static class DeepSeekGoldens
     /// <summary>Speculation by hand on the legacy drafter (<see cref="ISpeculativeModel"/>): each round drafts a block from the
     /// greedy anchor, verifies [anchor, drafts] in one call with every row's logits, accepts the drafts the verify rows' argmax
     /// confirm and rewinds the rest. Tokens: per round the anchor, the drafts and the accepted count; Extra: the confidences.</summary>
-    private static Result DsparkScript(ModelBase model)
+    internal static Result DsparkScript(ModelBase model, int blockSize, int promptTokens)
     {
         var spec = (ISpeculativeModel)model;
         Assert.True(spec.HasDraftHead, "the DSpark drafter did not attach");
         int block = spec.DraftBlockSize;
+        Assert.Equal(blockSize, block);
         int vocab = model.Config.VocabSize;
-        int[] prompt = Tokens(40, 0x6C8E9CF5u);
+        int[] prompt = Tokens(promptTokens, 0x6C8E9CF5u);
         model.ResetKVCache();
         var outputs = new List<float[]>();
         var hidden = new float[Math.Max(1, spec.SpecFeatureSize)];
@@ -290,15 +343,60 @@ internal static class DeepSeekGoldens
         return new Result(outputs, tokens.ToArray(), confidences.ToArray());
     }
 
+    /// <summary>The contexts of <see cref="DsparkFreshScript"/>: a prompt of <paramref name="promptTokens"/> tokens, then
+    /// <see cref="DsparkRounds"/> contexts each a few tokens longer (fixed ids, no model's choice); the anchor after each.</summary>
+    internal static (int[] Context, int Anchor)[] DsparkFreshContexts(int promptTokens)
+    {
+        int[] tail = Tokens(DsparkRounds * 6 + 1, 0x3C6EF372u);
+        var contexts = new (int[], int)[DsparkRounds];
+        int[] prompt = Tokens(promptTokens, 0x6C8E9CF5u);
+        for (int r = 0; r < DsparkRounds; r++)
+        {
+            int extra = r * 6 - r % 2;   // 0, 5, 12, 17, 24, 29
+            contexts[r] = (prompt.Concat(tail.Take(extra)).ToArray(), tail[extra]);
+        }
+        return contexts;
+    }
+
+    /// <summary>
+    /// The drafter after a fresh prefill: per context of <see cref="DsparkFreshContexts"/>, the cache reset, the context forwarded
+    /// in one speculative call (its last row's features the carry), then one block drafted from the anchor. Outputs: each
+    /// prefill's last logits; Tokens: each block's drafts; Extra: their confidences.
+    /// </summary>
+    internal static Result DsparkFreshScript(ModelBase model, int blockSize, int promptTokens)
+    {
+        var spec = (ISpeculativeModel)model;
+        Assert.True(spec.HasDraftHead, "the DSpark drafter did not attach");
+        Assert.Equal(blockSize, spec.DraftBlockSize);
+        int vocab = model.Config.VocabSize, feat = Math.Max(1, spec.SpecFeatureSize);
+        var outputs = new List<float[]>();
+        var tokens = new List<int>();
+        var confidences = new List<float>();
+        foreach (var (context, anchor) in DsparkFreshContexts(promptTokens))
+        {
+            model.ResetKVCache();
+            var carry = new float[feat];
+            var logits = new float[vocab];
+            spec.SpecForward(context, carry, logits, false);
+            outputs.Add(Keep(logits));
+            var drafts = new int[blockSize];
+            var conf = new float[blockSize];
+            Assert.Equal(blockSize, spec.DraftBlock(anchor, carry, context.Length, drafts, conf));
+            tokens.AddRange(drafts);
+            confidences.AddRange(conf);
+        }
+        return new Result(outputs, tokens.ToArray(), confidences.ToArray());
+    }
+
     internal const int DsparkGreedyTokens = 24;
 
     /// <summary>The shared block speculator (<see cref="SpeculativeDecoder"/>) over the legacy drafter: its output must be plain
     /// greedy (asserted here, against a plain run on the same model). Outputs: the plain run's logits; Tokens: the tokens, then
     /// drafted and accepted counts.</summary>
-    private static Result DsparkGreedyScript(ModelBase model)
+    internal static Result DsparkGreedyScript(ModelBase model, int blockSize, int promptTokens = 40)
     {
         var spec = (ISpeculativeModel)model;
-        int[] prompt = Tokens(40, 0x6C8E9CF5u);
+        int[] prompt = Tokens(promptTokens, 0x6C8E9CF5u);
         model.ResetKVCache();
         float[] last = Keep(model.Forward(prompt));
         var outputs = new List<float[]> { last };
@@ -316,7 +414,7 @@ internal static class DeepSeekGoldens
         var decoder = new SpeculativeDecoder(spec, new SpeculationOptions
         {
             Enabled = true, SpeculatorName = SpeculatorRegistry.Block,
-            MaxDraftTokens = Dsv41DsparkFixture.BlockSize - 1, MaxDraftTokensExplicit = true, MinDraftProb = 0f,
+            MaxDraftTokens = blockSize - 1, MaxDraftTokensExplicit = true, MinDraftProb = 0f,
         }) { AdaptiveSpeculation = false, PrefillChunkSize = 32 };
         List<int> speculative = decoder.GenerateGreedy(prompt, DsparkGreedyTokens, isStopToken: _ => false);
         Assert.True(decoder.TokensDrafted > 0, "the block speculator drafted nothing");
@@ -562,7 +660,7 @@ internal static class DeepSeekGoldens
         foreach (CaseSpec spec in Cases.Where(c => c.RunsOn(backend)))
         {
             yield return spec.Name;
-            if (HasYoco(backend) && IsV41(spec.Fixture) && !spec.Drafter)
+            if (HasYoco(backend) && spec.HasYocoVariant)
                 yield return spec.Name + YocoSuffix;
         }
     }

@@ -33,14 +33,23 @@ namespace TensorSharp.Models
         /// DFlash drafter's weights and ring). An MTP head loads with the trunk and is counted with it.</summary>
         private protected long _pendingDraftBytes;
 
+        /// <remarks>A family-block drafter's stages (layers past the stack's) keep their experts on the device whatever the
+        /// placement: --cpu-moe names every layer, and the legacy engines keep the drafter resident.</remarks>
         private protected override bool IsExpertLayerOffloaded(int layer)
-            => _expertOnHost == null ? MoeOffload.IsLayerOnCpu(layer)
-                : layer >= 0 && layer < _expertOnHost.Length && _expertOnHost[layer];
+            => !(HasFamilyDrafter && layer >= Config.NumLayers)
+               && (_expertOnHost == null ? MoeOffload.IsLayerOnCpu(layer)
+                   : layer >= 0 && layer < _expertOnHost.Length && _expertOnHost[layer]);
 
         /// <summary>A weight the host reads and the accelerator never binds (Flash Next's PLE table).</summary>
         protected virtual bool IsHostOnlyWeight(string name) => false;
 
+        /// <remarks>Routed experts the explicit placement keeps in host memory still weigh: a prompt chunk streams a layer's
+        /// stack to its device (V4.1's two offloaded layers weighed as nothing left stage 0 no room for the 3.1 GB staging
+        /// buffer of a 2048-row chunk).</remarks>
         protected override bool CountsInLayerBalance(string tensorName) => !IsHostOnlyWeight(tensorName);
+
+        /// <summary>The drafter named for this load lands on the head's stage (<see cref="_pendingDraftBytes"/>).</summary>
+        protected override long LastStageExtraBalanceBytes => _pendingDraftBytes;
 
         /// <summary>With host-served experts (offloaded or tiered layers) a 2048-token kernel warm-up routes to nearly every
         /// expert of every layer and streams them all (Qwen4ExpModel's rule): Flash Next's runtime warmed 2048 tokens in 638 s

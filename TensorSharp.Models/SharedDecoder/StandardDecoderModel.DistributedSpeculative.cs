@@ -60,7 +60,7 @@ namespace TensorSharp.Models
             int[] captureLayers = dflash && hAllOut != null ? DFlashSettings.TargetLayerIds : Array.Empty<int>();
             int flags = (allLogitsRows ? VerifyAllRows : 0)
                 | (!dflash && hAllOut != null ? VerifyCaptureFinal : 0)
-                | (_anyRecurrent && rows > 1 && rows <= SmallChunkRows ? VerifySnapshots : 0);
+                | (VerifyKeepsStateWindows && rows > 1 && rows <= SmallChunkRows ? VerifySnapshots : 0);
             var payload = new int[2 + captureLayers.Length + rows];
             payload[0] = flags;
             payload[1] = captureLayers.Length;
