@@ -829,9 +829,11 @@ static __global__ void tsg_rows_product_finish(float * out, int64_t count, int64
 
 // TSG_GRAPH_TOP_K: one block a row. The i0-th largest value's key by a radix select (four 8-bit passes over the row, the keys
 // ordered as the floats: sign-flipped bits), then every larger key and the first equal ones in column order, then a bitonic
-// sort of those picks by key (descending) and column (ascending). The picks' order is fixed by the row alone.
+// sort of those picks by key (descending) and column (ascending). The picks' order is fixed by the row alone. -0 and +0 are one
+// key: they compare equal as floats, so they tie (the lower column first) as in the stable order and ggml's argsort; with the
+// sign bit kept, +0 had come before every -0 (a selection whose k-th value is zero picked other columns).
 static __device__ __forceinline__ uint32_t tsg_top_k_key(float v) {
-    const uint32_t u = __float_as_uint(v);
+    const uint32_t u = v == 0.0f ? 0u : __float_as_uint(v);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
