@@ -129,16 +129,19 @@ if (catalogModel is null)
     Environment.SetEnvironmentVariable(EngineMemoryPolicy.KvCacheDtypeVariable, settings.KvCacheDtype);
     TensorSharp.Models.KvCacheDtypeConfig.ConfigureFromEnvironment();
 }
-// A local checkpoint bypasses UseModel's catalog policy, so apply the same desktop
-// cache policy explicitly rather than inheriting a phone budget from the shell.
-foreach (string variable in new[]
+// A configured local desktop checkpoint uses ConfigFileArgs' cache defaults and
+// inherited overrides. The bare launcher clears budget settings left by a phone run.
+if (profile.Count == 0)
 {
-    EngineMemoryPolicy.KvInitialTokensVariable,
-    EngineMemoryPolicy.KvGenerationReserveMaxVariable,
-    EngineMemoryPolicy.KvHolderPoolMaxVariable,
-    EngineMemoryPolicy.RetainedFusedCacheMaxVariable,
-})
-    Environment.SetEnvironmentVariable(variable, null);
+    foreach (string variable in new[]
+    {
+        EngineMemoryPolicy.KvInitialTokensVariable,
+        EngineMemoryPolicy.KvGenerationReserveMaxVariable,
+        EngineMemoryPolicy.KvHolderPoolMaxVariable,
+        EngineMemoryPolicy.RetainedFusedCacheMaxVariable,
+    })
+        Environment.SetEnvironmentVariable(variable, null);
+}
 SpeculationPolicy.PrepareLoad(settings, null);
 
 string backend = values.GetValueOrDefault("--backend", OperatingSystem.IsMacOS() ? "ggml_metal" : "ggml_cpu");
