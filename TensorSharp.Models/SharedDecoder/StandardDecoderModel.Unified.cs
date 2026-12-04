@@ -20,11 +20,12 @@ namespace TensorSharp.Models
     public abstract partial class StandardDecoderModel : IUnifiedBatchModel, ISoloPrefillBudgetModel
     {
         /// <summary>The unified contract's own capability (D01): the load has per-request slots to batch over (a cache), and is
-        /// not a node of a multi-node placement: a multi-node pipeline runs the serialized stage protocol, binding no request, and
-        /// the workers of either placement mirror the driver's forwards (ModelBase), not the slot steps, which only the driver
-        /// would run (its first collective or stage hand-off would then wait on the workers for ever). The legacy
+        /// not a node of a multi-node placement whose workers mirror only the driver's forwards (ModelBase): a per-op multi-node
+        /// pipeline runs the serialized stage protocol, binding no request, and slot steps only the driver ran would leave its
+        /// first collective or stage hand-off waiting on the workers. A node of a placement as graphs mirrors the slot API
+        /// (<see cref="SlotApiAcrossNodes"/>, StandardDecoderModel.NodeMirror.cs) and serves. The legacy
         /// <see cref="SupportsPerSequenceFusedForward"/> is derived from it, not the other way round.</summary>
-        public bool SupportsUnifiedBatching => _cacheK != null && LayerSplitGroup == null && !(_tpGroup?.NodeCount > 1);
+        public bool SupportsUnifiedBatching => _cacheK != null && ((LayerSplitGroup == null && !(_tpGroup?.NodeCount > 1)) || SlotApiAcrossNodes);
 
         /// <summary>How many released slots this model parks for reuse (TS_KV_HOLDER_POOL_MAX), taken when the model is
         /// constructed (D04: model-instance scope; TensorAgent's memory policy sets it before each load).</summary>
@@ -39,10 +40,14 @@ namespace TensorSharp.Models
         /// prompt): the slot is bound, truncated (attention caches rewind, a recurrent state only where a checkpoint is kept)
         /// and written back, so the primary cache stays as it was.</summary>
         public bool TryRewindSequenceState(string requestId, int tokens)
+            => MirrorSlotOp(SlotOpRewind, w => w.Int(tokens).Str(requestId), true, () => TryRewindSequenceStateHere(requestId, tokens));
+
+        private bool TryRewindSequenceStateHere(string requestId, int tokens)
         {
             if (!HasSequenceState(requestId)) return false;
             BindSequenceCache(requestId);
-            try { return TryTruncateKVCache(tokens); }
+            // (On nodes the rewind itself is the mirrored operation: the primary cache's truncation is not told to the workers.)
+            try { return SlotApiAcrossNodes ? TryTruncateKVCacheCore(tokens) : TryTruncateKVCache(tokens); }
             finally { RestorePrimaryCache(); }
         }
 
@@ -239,6 +244,11 @@ namespace TensorSharp.Models
         /// step.
         /// </summary>
         public int EnsureSequenceSlot(string requestId, int reserveTokens, int requiredTokens)
+            => MirrorSlotOp(SlotOpEnsure, w => w.Int(reserveTokens).Int(requiredTokens).Str(requestId),
+                vote: _slots == null || requestId == null || !_slots.ContainsKey(requestId),
+                () => EnsureSequenceSlotHere(requestId, reserveTokens, requiredTokens));
+
+        private int EnsureSequenceSlotHere(string requestId, int reserveTokens, int requiredTokens)
         {
             if (string.IsNullOrEmpty(requestId))
                 throw new ArgumentException("RequestId required", nameof(requestId));
@@ -331,7 +341,7 @@ namespace TensorSharp.Models
 
         /// <summary>Decode rows whose input is an embedding row and steps that return the last rows' final hidden rows serve
         /// wherever slot steps do (graphs on every executor, and the per-op layers).</summary>
-        public bool SupportsUnifiedRowIO => SupportsUnifiedBatching;
+        public bool SupportsUnifiedRowIO => SupportsUnifiedBatching && !SlotApiAcrossNodes;
 
         public bool TryForwardUnifiedRows(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts,
             float[][] inputRows, bool[] wantLogits, float[][] lastRowLogits, float[][] lastHidden)
@@ -528,6 +538,9 @@ namespace TensorSharp.Models
         }
 
         public float[] ForwardUnifiedMedia(string requestId, int[] tokens, int start)
+            => MirrorSlotOp(SlotOpMedia, w => w.Int(start).Str(requestId).Ints(tokens), false, () => ForwardUnifiedMediaHere(requestId, tokens, start));
+
+        private float[] ForwardUnifiedMediaHere(string requestId, int[] tokens, int start)
         {
             if (!_slots.ContainsKey(requestId))
                 throw new InvalidOperationException($"{requestId} has no slot.");
@@ -536,7 +549,9 @@ namespace TensorSharp.Models
             {
                 if (_cacheSeqLen != start)
                     throw new InvalidOperationException($"{requestId}: its slot holds {_cacheSeqLen} tokens, the chunk starts at {start}.");
-                return (float[])ForwardPrompt(tokens).Clone();
+                // (On nodes the operation is mirrored already: each node runs its forward itself.)
+                float[] logits = SlotApiAcrossNodes ? ForwardPromptOnThisNode(tokens) : ForwardPrompt(tokens);
+                return (float[])logits?.Clone();
             }
             finally
             {
@@ -557,6 +572,15 @@ namespace TensorSharp.Models
         /// seconds on a device near full) and its next turn, on the copy, recorded its windows again (issue #376).
         /// </summary>
         bool IPrefixCacheModel.TryCaptureDonate(string requestId, string payloadKey, int length, out PayloadFootprint footprint)
+        {
+            PayloadFootprint measured = default;
+            bool done = MirrorSlotOp(SlotOpCaptureDonate, w => w.Int(length).Str(requestId).Str(payloadKey), true,
+                () => TryCaptureDonateHere(requestId, payloadKey, length, out measured));
+            footprint = measured;
+            return done;
+        }
+
+        private bool TryCaptureDonateHere(string requestId, string payloadKey, int length, out PayloadFootprint footprint)
         {
             footprint = default;
             LastRetentionCopied = false;
@@ -912,7 +936,9 @@ namespace TensorSharp.Models
         /// </summary>
         public bool RunIdleSlice()
         {
-            if (GraphExecutor is not { Capabilities.SlotBoundRecordings: true } || _slotStateBytes < 0 || !SupportsUnifiedBatching)
+            // (Not on nodes: an idle slice is one node's own, which the others would not take.)
+            if (GraphExecutor is not { Capabilities.SlotBoundRecordings: true } || _slotStateBytes < 0 || !SupportsUnifiedBatching
+                || SlotApiAcrossNodes)
                 return false;
             if (TrimCacheWhenIdle()) return true;
             // A shared checkpoint's states first (StandardDecoderModel.RowShares.cs): the next prompt's end takes them. Not held
@@ -938,6 +964,15 @@ namespace TensorSharp.Models
         /// <summary>The request's own slot, whichever cache is active (a unified step leaves the primary active, and a
         /// checkpoint of it would be another request's state).</summary>
         bool IPrefixCacheModel.TryCaptureCopy(string requestId, string payloadKey, out PayloadFootprint footprint)
+        {
+            PayloadFootprint measured = default;
+            bool done = MirrorSlotOp(SlotOpCaptureCopy, w => w.Str(requestId).Str(payloadKey), true,
+                () => TryCaptureCopyHere(requestId, payloadKey, out measured));
+            footprint = measured;
+            return done;
+        }
+
+        private bool TryCaptureCopyHere(string requestId, string payloadKey, out PayloadFootprint footprint)
         {
             footprint = default;
             if (string.IsNullOrEmpty(requestId) || string.IsNullOrEmpty(payloadKey) || !SupportsPrefixCheckpoints) return false;

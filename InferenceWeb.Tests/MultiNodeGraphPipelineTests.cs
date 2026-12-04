@@ -307,6 +307,104 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         AssertBitEqual($"{caseName} 2 nodes x tp 2 (Engram row shares) vs one device", OneDevice(caseName, false, null, groups: 4), shared);
     }
 
+    // ---------------------------------------------------------------- serving over the nodes
+
+    /// <summary>What a serving script observed: each request's tokens and the prompt tokens its prefix cache reused.</summary>
+    private sealed record Served(List<int[]> Streams, List<int> Reused, long MultiSequenceSteps);
+
+    /// <summary>
+    /// The engine on the driver: three conversations at once (prompt chunks beside decode rows in batched steps over their
+    /// slots), then each conversation's follow-up turn at once (its history from the prefix cache: the slots the first turns
+    /// left, retained under the conversation's scope).
+    /// </summary>
+    private static Served ServeConversations(ModelBase model)
+    {
+        var cfg = new TensorSharp.Runtime.Scheduling.SchedulerConfig
+        {
+            MaxNumBatchedTokens = 512, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 128, NumBlocks = 512, BlockSize = 16,
+            EnablePrefixCaching = true, DecodeQuantumTokens = 2, StopRepetition = false,
+        };
+        const int conversations = 3, maxNew = 12;
+        int[][] prompts = Enumerable.Range(0, conversations).Select(c => DeepSeekGoldens.Tokens(new[] { 300, 90, 170 }[c], 0x51ED270Bu + (uint)c * 131u)
+            .Select(t => t is 1 ? 7 : t).ToArray()).ToArray();
+        var streams = new List<int[]>();
+        var reused = new List<int>();
+        // What the prefix cache keeps must not depend on what else the machine runs (its host memory deficit evicts).
+        model.HostMemorySpareForTests = () => null;
+        using (var engine = new TensorSharp.Runtime.Scheduling.InferenceEngine(model, cfg, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance))
+        {
+            for (int turn = 0; turn < 2; turn++)
+            {
+                var gate = new TensorSharp.Runtime.Scheduling.ComputeGate();
+                gate.Close();
+                engine.ComputeGate = gate;
+                var requests = prompts.Select((p, c) => new TensorSharp.Runtime.Scheduling.SequenceState($"c{c}t{turn}", p, maxNew, cfg.BlockSize,
+                    TensorSharp.Runtime.SamplingConfig.Greedy, cacheScope: $"conversation{c}")).ToArray();
+                var handles = requests.Select(r => engine.SubmitRequest(r)).ToArray();
+                gate.Open();
+                var done = Task.WhenAll(handles.Select(h => h.Completion)).WaitAsync(RunDeadline).GetAwaiter().GetResult();
+                engine.WhenStepSettledAsync().WaitAsync(RunDeadline).GetAwaiter().GetResult();
+                for (int c = 0; c < conversations; c++)
+                {
+                    int[] reply = requests[c].OutputTokens.ToArray();
+                    streams.Add(reply);
+                    reused.Add(done[c].PrefixCacheReusedTokens);
+                    // The next turn: the history, the reply and a new user message.
+                    prompts[c] = prompts[c].Concat(reply.Where(t => t != 1)).Concat(DeepSeekGoldens.Tokens(20, 0x2F1E3D5Cu + (uint)(turn * 7 + c))
+                        .Select(t => t is 1 ? 7 : t)).ToArray();
+                }
+            }
+        }
+        return new Served(streams, reused, ((StandardDecoderModel)model).MultiSequenceForwardCount);
+    }
+
+    private void AssertSameService(string label, Served one, Served nodes, bool reuses)
+    {
+        output.WriteLine($"{label}: one device reused [{string.Join(", ", one.Reused)}], {one.MultiSequenceSteps} batched steps; nodes reused " +
+            $"[{string.Join(", ", nodes.Reused)}], {nodes.MultiSequenceSteps} batched steps");
+        Assert.True(nodes.MultiSequenceSteps > 0, $"{label}: the driver never ran a batched step over several slots");
+        // (Under YOCO a follow-up turn reuses nothing, on one device too: the rows the replay skipped block the rewind.)
+        if (reuses) Assert.True(nodes.Reused.Skip(3).All(r => r > 0), $"{label}: a follow-up turn reused nothing");
+        Assert.Equal(one.Reused, nodes.Reused);
+        for (int i = 0; i < one.Streams.Count; i++)
+            Assert.True(one.Streams[i].SequenceEqual(nodes.Streams[i]),
+                $"{label} request {i}: [{string.Join(",", nodes.Streams[i])}] over the nodes, [{string.Join(",", one.Streams[i])}] on one device");
+        output.WriteLine($"{label}: {one.Streams.Count} streams identical to one device's");
+    }
+
+    /// <summary>
+    /// Serving over the nodes (the engine on the driver, the slot API mirrored to the workers: slots, batched steps, releases,
+    /// the prefix cache's retentions and adoptions): concurrent requests and follow-up turns that reuse their conversations
+    /// answer as one device's engine, token for token, with the same reuse. A multi-node layer split (exact prefill, and YOCO
+    /// at its default) and multi-node tensor parallelism.
+    /// </summary>
+    [Theory]
+    [InlineData("ls", false)]
+    [InlineData("ls", true)]
+    [InlineData("tp", false)]
+    public void ServingOverNodesMatchesOneDevice(string mode, bool yoco)
+    {
+        int groups = mode == "tp" ? 4 : 2;
+        DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec("v41/decode");
+        string path = Fixture(spec, groups);
+        Served one;
+        using (Settings(yoco, null))
+        {
+            try
+            {
+                using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu);
+                one = ServeConversations(model);
+            }
+            finally { DeepSeek41RuntimeModel.YocoKeepForTests.Value = null; }
+        }
+        Served nodes = mode == "tp"
+            ? RunNodes(path, 2, (node, endpoints) => new DistributedTensorParallelGroup(new SimulatedDeviceGroup(2), node, endpoints),
+                (p, group) => DeepSeek41Architecture.CreateRuntimeModel(p, BackendType.Cpu, 2, group), () => Settings(yoco, null), ServeConversations)
+            : RunNodes(path, 2, (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(1), node, endpoints, 1, 0),
+                (p, group) => DeepSeek41Architecture.CreateRuntimeModel(p, BackendType.Cpu, 1, group), () => Settings(yoco, null), ServeConversations);
+        AssertSameService($"v41 serving over 2 nodes ({mode}{(yoco ? ", YOCO" : "")})", one, nodes, reuses: !yoco);
+    }
+
     // ---------------------------------------------------------------- a non-DeepSeek family: gpt-oss
 
     private string GptOssFixture(string name, GptOssSyntheticModelBuilder builder = null)

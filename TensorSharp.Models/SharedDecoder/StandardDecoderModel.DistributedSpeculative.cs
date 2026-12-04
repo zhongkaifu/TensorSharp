@@ -204,6 +204,7 @@ namespace TensorSharp.Models
 
         protected override bool HandleModelControl(int op, int[] payload)
         {
+            if (HandleSlotControl(op, payload)) return true;   // the slot API on nodes (NodeMirror)
             switch (op)
             {
                 case SpecControlVerify:

@@ -2962,6 +2962,27 @@ namespace TensorSharp.Models
         private bool _forwardIsPrompt;
         protected bool ForwardIsPrompt => _forwardIsPrompt;
 
+        /// <summary>
+        /// A prompt forward that this node runs without telling the others: a model whose operation the driver already mirrored
+        /// to every node (<see cref="BroadcastModelControl"/>: the slot operation a prompt forward is part of) runs its forward
+        /// on each node itself. Otherwise as <see cref="ForwardPrompt(int[])"/> (a failure stops the nodes).
+        /// </summary>
+        protected float[] ForwardPromptOnThisNode(int[] tokens)
+        {
+            ThrowIfBackendFailed();
+            bool outer = _forwardIsPrompt;
+            _forwardIsPrompt = true;
+            try { return ForwardCore(tokens); }
+            catch (Exception symptom)
+            {
+                Exception failure = BackendHasFailed() ? BackendFailure(symptom) : symptom;
+                AbortDistributedExecution(failure);
+                if (!ReferenceEquals(failure, symptom)) throw failure;
+                throw;
+            }
+            finally { _forwardIsPrompt = outer; }
+        }
+
         /// <summary>A prompt chunk whose logits the caller will not read when <paramref name="morePromptFollows"/>
         /// (<see cref="IModelArchitecture.ForwardPrompt(int[], bool)"/>): a model that can skip them returns null.</summary>
         public float[] ForwardPrompt(int[] tokens, bool morePromptFollows)
