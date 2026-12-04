@@ -30,6 +30,8 @@ internal sealed class GptOssSyntheticModelBuilder
     public const int Vocab = 256;
 
     public int Layers { get; init; } = 4;
+    /// <summary>KV heads (2 by default; 4 lets four tensor-parallel ranks split them, as a multi-node test's).</summary>
+    public int KvHeads { get; init; } = NumKvHeads;
     public int Experts { get; init; } = 8;
     public int TopK { get; init; } = 4;
     public int ExpertFf { get; init; } = 288;
@@ -60,7 +62,7 @@ internal sealed class GptOssSyntheticModelBuilder
             new U32 { Key = $"{a}.embedding_length", V = Hidden },
             new U32 { Key = $"{a}.feed_forward_length", V = (uint)ExpertFf },
             new U32 { Key = $"{a}.attention.head_count", V = NumHeads },
-            new U32 { Key = $"{a}.attention.head_count_kv", V = NumKvHeads },
+            new U32 { Key = $"{a}.attention.head_count_kv", V = (uint)KvHeads },
             new Str { Key = $"{a}.rope.scaling.type", V = "yarn" },
             new F32 { Key = $"{a}.rope.scaling.factor", V = 32f },
             new U32 { Key = $"{a}.rope.scaling.original_context_length", V = 4096 },
@@ -77,7 +79,7 @@ internal sealed class GptOssSyntheticModelBuilder
         };
         AddByteTokenizer(kv, Vocab, bos: 1, eos: 2);
 
-        int qDim = NumHeads * HeadDim, kvDim = NumKvHeads * HeadDim;
+        int qDim = NumHeads * HeadDim, kvDim = KvHeads * HeadDim;
         var t = new List<Tensor>
         {
             Q8(Gen("token_embd.weight", 0.5f, Hidden, Vocab)),

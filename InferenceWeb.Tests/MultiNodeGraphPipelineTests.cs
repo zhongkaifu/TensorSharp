@@ -1,0 +1,395 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading.Tasks;
+using TensorSharp;
+using TensorSharp.Distributed;
+using TensorSharp.Models;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// Multi-node placements as whole-forward graphs on the unified runtime (docs/design/deepseek-unified.md §3.12, D12) on the
+/// managed backend: each node a model of its own over a TCP loopback group, every node in this process on its own task (as
+/// LayerSplitPipelineTests runs the per-op protocol), each node's devices simulated. The driver (node 0) answers as one device
+/// bit for bit:
+/// <list type="bullet">
+/// <item>the multi-node layer split (<see cref="DistributedLayerSplitGroup"/>, StandardDecoderModel.NodePipeline.cs): the nodes
+/// hand each other the residual stream, the family's stage carry and its stage extra (DeepSeek V4.1: the hyper-connection
+/// stream, delayed gates and crossing index groups' queries in the carry, KV-source rows for the later stages' mirrors in the
+/// extra; YOCO cut on the node that holds the replay layer);</item>
+/// <item>multi-node tensor parallelism (<see cref="DistributedTensorParallelGroup"/>): each node's ranks run their shards of the
+/// global degree as per-rank graphs, each all-reduce summed over the node's ranks and then over the nodes. DeepSeek's gathered
+/// layout makes every exchange one value and zeros, so the hierarchical sum is exact.</item>
+/// </list>
+/// </summary>
+public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-mn-graph-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    private static readonly TimeSpan LoadDeadline = TimeSpan.FromSeconds(120), RunDeadline = TimeSpan.FromSeconds(600);
+
+    /// <summary>The case's fixture with <paramref name="groups"/> output groups (4 global ranks need a group a head).</summary>
+    private string Fixture(DeepSeekGoldens.CaseSpec spec, int groups)
+    {
+        Directory.CreateDirectory(_dir);
+        if (groups == 2) return DeepSeekGoldens.WriteFixture(spec.Fixture, _dir);
+        return Dsv41PrefillSplitFixture.Write(_dir, DeepSeekGoldens.V41OutputGain, quantized: !spec.Fixture.EndsWith("-f32", StringComparison.Ordinal),
+            outputGroups: groups);
+    }
+
+    /// <summary>The flow's settings every node and the reference take: the case's KV dtype, YOCO and the Engram placement.</summary>
+    private static IDisposable Settings(bool yoco, bool? engramOnHost)
+    {
+        IDisposable flow = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
+        DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
+        DeepSeek41RuntimeModel.EngramOnHostForTests.Value = engramOnHost;
+        return flow;
+    }
+
+    /// <summary>One device's run of <paramref name="caseName"/> (the managed backend).</summary>
+    private DeepSeekGoldens.Result OneDevice(string caseName, bool yoco, int[] forced, int groups = 2)
+    {
+        DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
+        string path = Fixture(spec, groups);
+        using var _ = Settings(yoco, null);
+        try
+        {
+            using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu);
+            return forced != null ? DeepSeek4RuntimeGoldensTests.TeacherForcedGreedy(model, forced) : spec.Script(model);
+        }
+        finally
+        {
+            DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
+            DeepSeek41RuntimeModel.EngramOnHostForTests.Value = null;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="caseName"/>'s script on the driver of <paramref name="nodes"/> nodes in this process, node n's model made
+    /// by <paramref name="create"/> over the group <paramref name="group"/> makes for it (n, the nodes' endpoints).
+    /// </summary>
+    private DeepSeekGoldens.Result RunNodes(string caseName, int nodes, Func<int, IPEndPoint[], ITensorParallelGroup> group,
+        Func<string, ITensorParallelGroup, ModelBase> create, bool yoco, int[] forced, int groups = 2, bool? engramOnHost = null,
+        Action<StandardDecoderModel[]> inspect = null)
+    {
+        DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
+        return RunNodes(Fixture(spec, groups), nodes, group, create, () => Settings(yoco, engramOnHost),
+            driver => forced != null ? DeepSeek4RuntimeGoldensTests.TeacherForcedGreedy(driver, forced) : spec.Script(driver), inspect);
+    }
+
+    /// <summary>
+    /// <paramref name="script"/> on the driver of <paramref name="nodes"/> nodes in this process, each a model of the checkpoint at
+    /// <paramref name="path"/> made by <paramref name="create"/> over the group <paramref name="group"/> makes for it (n, the
+    /// nodes' endpoints), every node's flow under <paramref name="settings"/>.
+    /// </summary>
+    internal T RunNodes<T>(string path, int nodes, Func<int, IPEndPoint[], ITensorParallelGroup> group,
+        Func<string, ITensorParallelGroup, ModelBase> create, Func<IDisposable> settings, Func<ModelBase, T> script,
+        Action<StandardDecoderModel[]> inspect = null)
+    {
+        IPEndPoint[] endpoints = Endpoints(nodes);
+        ModelBase[] models = Task.WhenAll(Enumerable.Range(0, nodes).Select(node => Task.Run(() =>
+        {
+            ITensorParallelGroup g = group(node, endpoints);
+            try
+            {
+                using var flow = settings();
+                return create(path, g);
+            }
+            catch { g.Dispose(); throw; }
+        }))).WaitAsync(LoadDeadline).GetAwaiter().GetResult();
+        Task[] workers = Array.Empty<Task>();
+        try
+        {
+            foreach (var m in models)
+            {
+                var family = (StandardDecoderModel)m;
+                output.WriteLine(family.LayerPlanForTests is { } plan
+                    ? $"node layers [{plan.FirstLayer}, {plan.EndLayer}) over {family.Mesh.Stages} stage(s) of {family.Mesh.TensorParallel}; " +
+                      $"graphs: {family.GraphRefusalForTests ?? "yes"}"
+                    : $"node of {family.Mesh.TensorParallel} rank(s), rank graphs {family.RunsRankGraphs}; graphs: {family.GraphRefusalForTests ?? "yes"}");
+                Assert.Null(family.GraphRefusalForTests);
+            }
+            workers = models.Skip(1).Select(m => Task.Run(() =>
+            {
+                using var flow = settings();
+                m.RunDistributedWorkerLoop();
+            })).ToArray();
+            ModelBase driver = models[0];
+            driver.BeginDistributedDriver();
+            T result = Task.Run(() =>
+            {
+                using var flow = settings();
+                return script(driver);
+            }).WaitAsync(RunDeadline).GetAwaiter().GetResult();
+            inspect?.Invoke(models.Cast<StandardDecoderModel>().ToArray());
+            foreach (var m in models) Assert.True(((StandardDecoderModel)m).Census.Runs > 0, "a node ran no graph");
+            return result;
+        }
+        finally
+        {
+            // The driver's dispose releases the workers (the shutdown control), then they end their loops.
+            models[0].Dispose();
+            try { Task.WhenAll(workers).Wait(TimeSpan.FromSeconds(30)); } catch (AggregateException) { }
+            foreach (var m in models.Skip(1)) m.Dispose();
+        }
+    }
+
+    /// <summary>A multi-node layer split: one node per entry of <paramref name="shapes"/> ("stages x tp" each, e.g. "2x1,1x1";
+    /// node 0, the driver, runs the last stage).</summary>
+    private DeepSeekGoldens.Result LayerSplitNodes(string caseName, string shapes, bool yoco, int[] forced, Action<StandardDecoderModel[]> inspect = null)
+    {
+        int[][] nodeShapes = shapes.Split(',').Select(s => s.Split('x').Select(int.Parse).ToArray()).ToArray();
+        return RunNodes(caseName, nodeShapes.Length,
+            (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(nodeShapes[node][0] * nodeShapes[node][1]), node,
+                endpoints, nodeShapes[node][1], 0),
+            (path, group) => DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu, 1, group), yoco, forced, inspect: inspect);
+    }
+
+    /// <summary>Multi-node tensor parallelism: <paramref name="nodes"/> nodes of <paramref name="ranks"/> ranks each.</summary>
+    private DeepSeekGoldens.Result TensorParallelNodes(string caseName, int nodes, int ranks, bool yoco, int[] forced, int groups,
+        bool? engramOnHost = null, Action<StandardDecoderModel[]> inspect = null)
+        => RunNodes(caseName, nodes, (node, endpoints) => new DistributedTensorParallelGroup(new SimulatedDeviceGroup(ranks), node, endpoints),
+            (path, group) => DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu, ranks, group), yoco, forced, groups, engramOnHost, inspect);
+
+    private void AssertBitEqual(string label, DeepSeekGoldens.Result one, DeepSeekGoldens.Result nodes)
+    {
+        Assert.Equal(one.Outputs.Count, nodes.Outputs.Count);
+        for (int i = 0; i < one.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(one.Outputs[i]) == MuseGlimmerGoldens.Sha(nodes.Outputs[i]),
+                $"{label} output {i}: relL2 {MuseGlimmerGoldens.Distance(one.Outputs[i], nodes.Outputs[i]).RelL2:E3} from one device");
+        output.WriteLine($"{label}: {one.Outputs.Count} outputs bit-equal to one device");
+    }
+
+    // ---------------------------------------------------------------- the multi-node layer split
+
+    /// <summary>
+    /// Two to four nodes of single-device and two-stage nodes answer as one device bit for bit: the stream, the carry (delayed
+    /// gate, crossing index group's queries) and the stage extra (KV-source rows for the mirrors) cross the nodes as they cross
+    /// local stages; with YOCO, the node holding the replay layer cuts the rows and the later nodes run the kept rows.
+    /// </summary>
+    [Theory]
+    [InlineData("v41-f32/decode", "1x1,1x1", false)]
+    [InlineData("v41/decode", "1x1,1x1", false)]
+    [InlineData("v41/decode", "2x1,1x1", false)]
+    [InlineData("v41/decode", "1x1,1x1,1x1", false)]
+    [InlineData("v41/decode", "1x1,1x1,1x1,1x1", true)]
+    [InlineData("v41/decode", "2x1,2x1", true)]
+    [InlineData("v41/greedy", "1x1,1x1", false)]
+    [InlineData("v41/sparse", "1x1,1x1", false)]
+    [InlineData("v41/sparse", "1x1,1x1", true)]
+    [InlineData("v41/steps-uneven", "1x1,1x1", true)]
+    // The hybrid: every node's stages are tensor-parallel groups running per-rank graphs.
+    [InlineData("v41-f32/decode", "1x2,1x2", false)]
+    [InlineData("v41/decode", "2x2,1x2", false)]
+    [InlineData("v41/greedy", "1x2,1x2", false)]
+    [InlineData("v41/sparse", "1x2,1x2", true)]
+    public void LayerSplitNodesMatchOneDeviceOnTheManagedBackend(string caseName, string shapes, bool yoco)
+    {
+        bool hybrid = shapes.Split(',').Any(s => s.EndsWith("x2", StringComparison.Ordinal));
+        DeepSeekGoldens.Result one = OneDevice(caseName, yoco, null);
+        int[] forced = caseName.EndsWith("/greedy", StringComparison.Ordinal) ? one.Tokens : null;
+        long handOffs = 0;
+        int cuts = 0;
+        DeepSeekGoldens.Result nodes = LayerSplitNodes(caseName, shapes, yoco, forced, models =>
+        {
+            handOffs = models.Sum(m => m.Census.NodeHandOffs);
+            cuts = models.Sum(m => m.ReplayCutSteps);
+            if (hybrid) Assert.All(models, m => Assert.True(m.RunsRankGraphs, "a hybrid node's stages do not run per-rank graphs"));
+        });
+        Assert.True(handOffs > 0, "no stage crossed a node");
+        if (yoco) Assert.True(cuts > 0, "no node cut a step's rows (YOCO)");
+        AssertBitEqual($"{caseName}{(yoco ? "@yoco" : "")} nodes {shapes} (node hand-offs {handOffs}, replay cuts {cuts})", one, nodes);
+    }
+
+    /// <summary>
+    /// The candidate filter's mask across a node boundary: five single-layer nodes put the candidate source (layer 3) and its reader
+    /// (layer 4) on different nodes, and the long prompt passes the fixture's candidate threshold (520 compressed rows). Today
+    /// such a step is refused (S3-6) on one process's stages as on nodes; S5's carry of the mask (4b910c61, "the candidate filter
+    /// crosses stages") is not on the feature branch yet. When it lands, the mask rides the stage extra and this runs.
+    /// </summary>
+    [Fact(Skip = "Placeholder until S5's 4b910c61 (the candidate mask crosses stages) reaches feature/deepseek-unified (S3-6).")]
+    public void TheCandidateMaskCrossesNodes()
+    {
+        const string caseName = "v41/sparse";
+        DeepSeekGoldens.Result one = OneDevice(caseName, false, null);
+        DeepSeekGoldens.Result nodes = LayerSplitNodes(caseName, "1x1,1x1,1x1,1x1,1x1", false, null);
+        AssertBitEqual($"{caseName} over five single-layer nodes", one, nodes);
+    }
+
+    /// <summary>
+    /// One vision request over a multi-node layer split: the driver (the last stage) encodes and queues the image span; every node
+    /// takes its place and length (its prompt chunks, the image rows' visual router bias and Engram mask on its layers), the node
+    /// that embeds takes its rows; every node loads the companion's router biases for its own layers. Bit-equal to one device.
+    /// </summary>
+    [Theory]
+    [InlineData("v41v/image", "1x1,1x1")]
+    [InlineData("v41v/image-calls", "1x1,2x1")]
+    public void AVisionRequestOverNodesMatchesOneDevice(string caseName, string shapes)
+    {
+        DeepSeekGoldens.CaseSpec spec = DeepSeekGoldens.Cases.Single(c => c.Name == caseName);
+        DeepSeekGoldens.Result one = DeepSeek41VisionRuntimeTests.RunRuntime(BackendType.Cpu, _dir, spec.Companion.Value, spec.Script, yoco: true).Result;
+        string path = DeepSeekGoldens.WriteFixture("v41v", _dir);
+        string companion = DeepSeekGoldens.WriteCompanion(spec.Companion.Value, _dir);
+        int[][] nodeShapes = shapes.Split(',').Select(t => t.Split('x').Select(int.Parse).ToArray()).ToArray();
+        DeepSeekGoldens.Result nodes = RunNodes(path, nodeShapes.Length,
+            (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(nodeShapes[node][0] * nodeShapes[node][1]), node,
+                endpoints, nodeShapes[node][1], 0),
+            (p, group) =>
+            {
+                var model = (DeepSeek41RuntimeModel)DeepSeek41Architecture.CreateRuntimeModel(p, BackendType.Cpu, 1, group);
+                try { model.LoadVisionEncoder(companion); }
+                catch { model.Dispose(); throw; }
+                return model;
+            },
+            () => Settings(true, null),
+            driver =>
+            {
+                DeepSeek41VisionRuntimeTests.Register((DeepSeek41RuntimeModel)driver);
+                return spec.Script(driver);
+            },
+            models => Assert.True(models.Sum(m => m.Census.NodeHandOffs) > 0, "no stage crossed a node"));
+        AssertBitEqual($"{caseName}@yoco nodes {shapes}", one, nodes);
+    }
+
+    // ---------------------------------------------------------------- multi-node tensor parallelism
+
+    /// <summary>
+    /// Two nodes of two ranks (four global ranks over a 4-group fixture: each rank one head and its output group) answer as one
+    /// device bit for bit: every rank's shard is its global rank's, every exchange (the gathered layout's shares and rows, the
+    /// Engram rows) is one value and zeros, summed over the node's ranks and then the nodes.
+    /// </summary>
+    [Theory]
+    [InlineData("v41-f32/decode", false)]
+    [InlineData("v41/decode", false)]
+    [InlineData("v41/greedy", false)]
+    [InlineData("v41/sparse", true)]
+    public void TensorParallelNodesMatchOneDeviceOnTheManagedBackend(string caseName, bool yoco)
+    {
+        DeepSeekGoldens.Result one = OneDevice(caseName, yoco, null, groups: 4);
+        int[] forced = caseName.EndsWith("/greedy", StringComparison.Ordinal) ? one.Tokens : null;
+        DeepSeekGoldens.Result nodes = TensorParallelNodes(caseName, 2, 2, yoco, forced, groups: 4, inspect: models =>
+        {
+            foreach (var m in models) Assert.True(m.RunsRankGraphs, "a node's ranks do not run per-rank graphs");
+        });
+        AssertBitEqual($"{caseName}{(yoco ? "@yoco" : "")} 2 nodes x tp 2", one, nodes);
+    }
+
+    /// <summary>Engram under multi-node tensor parallelism: the device-gathered table is split by rows over the four global ranks
+    /// (each node holds its two ranks' shares, never the whole table) and answers as the host-gathered rows, bit for bit.</summary>
+    [Fact]
+    public void EngramRowSharesSpanTheNodes()
+    {
+        const string caseName = "v41/decode";
+        string table = Dsv41EngramData.TableName(1);
+        var residency = new List<(bool Sharded, bool Whole)>();
+        DeepSeekGoldens.Result shared = TensorParallelNodes(caseName, 2, 2, false, null, groups: 4, engramOnHost: false,
+            inspect: models => residency.AddRange(models.Select(m => m.WeightResidencyForTests(table))));
+        Assert.All(residency, r => Assert.True(r.Sharded && !r.Whole, $"a node holds the Engram table as {r}, not in row shares"));
+        DeepSeekGoldens.Result host = TensorParallelNodes(caseName, 2, 2, false, null, groups: 4, engramOnHost: true);
+        AssertBitEqual($"{caseName} 2 nodes x tp 2, Engram row shares vs host rows", host, shared);
+        AssertBitEqual($"{caseName} 2 nodes x tp 2 (Engram row shares) vs one device", OneDevice(caseName, false, null, groups: 4), shared);
+    }
+
+    // ---------------------------------------------------------------- a non-DeepSeek family: gpt-oss
+
+    private string GptOssFixture(string name, GptOssSyntheticModelBuilder builder = null)
+    {
+        Directory.CreateDirectory(_dir);
+        string path = Path.Combine(_dir, name + ".gguf");
+        return File.Exists(path) ? path : builder != null ? builder.Write(path) : GptOssLegacySynthetic.Get(name).Write(path);
+    }
+
+    private static IDisposable GptOssSettings() => KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+
+    private static void AssertBitEqual(ITestOutputHelper output, string label, List<float[]> one, List<float[]> placed)
+    {
+        Assert.Equal(one.Count, placed.Count);
+        for (int i = 0; i < one.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(one[i]) == MuseGlimmerGoldens.Sha(placed[i]),
+                $"{label} row {i}: relL2 {MuseGlimmerGoldens.Distance(one[i], placed[i]).RelL2:E3}");
+        output.WriteLine($"{label}: {one.Count} rows bit-equal");
+    }
+
+    /// <summary>
+    /// gpt-oss (a family that runs only as graphs: sinks, biases, a sliding window) through the same multi-node paths: a layer
+    /// split of two single-device nodes answers as one device bit for bit, and a hybrid of two nodes whose stage is a tensor-parallel
+    /// pair answers as the local hybrid (two stages of two ranks, the same sums) bit for bit.
+    /// </summary>
+    [Fact]
+    public void GptOssLayerSplitAndHybridNodesMatchTheirLocalPlacements()
+    {
+        GptOssLegacySynthetic.Case longCase = GptOssLegacySynthetic.Get("long"), tpCase = GptOssLegacySynthetic.Get("tp");
+        string longPath = GptOssFixture("long"), tpPath = GptOssFixture("tp");
+        List<float[]> one;
+        using (GptOssSettings())
+        using (var model = new GptOssRuntimeModel(longPath, BackendType.Cpu))
+            one = GptOssRuntimeTests.Script(model, longCase);
+        List<float[]> nodes = RunNodes(longPath, 2,
+            (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(1), node, endpoints, 1, 0),
+            (path, group) => new GptOssRuntimeModel(path, BackendType.Cpu, 1, group), GptOssSettings,
+            driver => GptOssRuntimeTests.Script(driver, longCase), models => Assert.True(models.Sum(m => m.Census.NodeHandOffs) > 0));
+        AssertBitEqual(output, "gpt-oss long: 2 nodes vs one device", one, nodes);
+
+        List<float[]> local;
+        using (GptOssSettings())
+        using (var model = new GptOssRuntimeModel(tpPath, BackendType.Cpu, 2, new SimulatedDeviceGroup(4), 2))
+            local = GptOssRuntimeTests.Script(model, tpCase);
+        List<float[]> hybrid = RunNodes(tpPath, 2,
+            (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(2), node, endpoints, 2, 0),
+            (path, group) => new GptOssRuntimeModel(path, BackendType.Cpu, 1, group), GptOssSettings,
+            driver => GptOssRuntimeTests.Script(driver, tpCase), models => Assert.All(models, m => Assert.True(m.RunsRankGraphs)));
+        AssertBitEqual(output, "gpt-oss tp: 2 nodes x (1 stage x tp 2) vs the local hybrid (2 stages x tp 2)", local, hybrid);
+    }
+
+    /// <summary>gpt-oss under multi-node tensor parallelism (two nodes of two ranks over a 4-KV-head fixture): answers as one device
+    /// within the family's bound for a reordered sum (its default layout's partials sum over the node's ranks, then the nodes).</summary>
+    [Fact]
+    public void GptOssTensorParallelNodesMatchOneDevice()
+    {
+        GptOssLegacySynthetic.Case c = GptOssLegacySynthetic.Get("tp");
+        string path = GptOssFixture("tp4kv", new GptOssSyntheticModelBuilder { SinkCenter = 2f, SinkSpread = 1f, ExpertFf = 512, KvHeads = 4 });
+        List<float[]> one;
+        using (GptOssSettings())
+        using (var model = new GptOssRuntimeModel(path, BackendType.Cpu))
+            one = GptOssRuntimeTests.Script(model, c);
+        List<float[]> nodes = RunNodes(path, 2,
+            (node, endpoints) => new DistributedTensorParallelGroup(new SimulatedDeviceGroup(2), node, endpoints),
+            (p, group) => new GptOssRuntimeModel(p, BackendType.Cpu, 2, group), GptOssSettings,
+            driver => GptOssRuntimeTests.Script(driver, c), models => Assert.All(models, m => Assert.True(m.RunsRankGraphs)));
+        Assert.Equal(one.Count, nodes.Count);
+        for (int i = 0; i < one.Count; i++)
+        {
+            double rel = MuseGlimmerGoldens.Distance(one[i], nodes[i]).RelL2;
+            output.WriteLine($"gpt-oss tp4kv: 2 nodes x tp 2 row {i}: relL2 {rel:E3}");
+            Assert.True(rel <= 0.025, $"gpt-oss 2 nodes x tp 2 row {i}: relL2 {rel:E3} from one device");
+        }
+    }
+
+    private static IPEndPoint[] Endpoints(int count)
+    {
+        var listeners = Enumerable.Range(0, count).Select(_ => new TcpListener(IPAddress.Loopback, 0)).ToArray();
+        try
+        {
+            foreach (var listener in listeners) listener.Start();
+            return listeners.Select(listener => (IPEndPoint)listener.LocalEndpoint).ToArray();
+        }
+        finally { foreach (var listener in listeners) listener.Stop(); }
+    }
+}
