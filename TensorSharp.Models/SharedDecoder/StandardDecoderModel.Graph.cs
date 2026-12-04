@@ -2356,10 +2356,11 @@ namespace TensorSharp.Models
                     if (gatheredAttention)
                     {
                         string projection = AttentionOutputWeight(layer);
-                        long share = ShardInputWidth(projection, 0) / ranks;
-                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, LayRankShare(steps[r], block[r], share, ranks));
+                        int degree = lead.Degree;   // every rank's over the nodes of a multi-node group
+                        long share = ShardInputWidth(projection, 0) / degree;
+                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, LayRankShare(steps[r], block[r], share, degree));
                         for (int r = 0; r < ranks; r++)
-                            block[r] = LayRankShare(steps[r], steps[r].MatMul(projection, block[r]), Config.HiddenSize / ranks, ranks);
+                            block[r] = LayRankShare(steps[r], steps[r].MatMul(projection, block[r]), Config.HiddenSize / degree, degree);
                     }
                     if (walk.SumsPartials)
                         for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
@@ -3931,12 +3932,12 @@ namespace TensorSharp.Models
             return AttentionProjectionsHaveBiases ? step.Op(GraphOp.Add, y, step.Weight(LayerName(layer, projection + ".bias"))) : y;
         }
 
-        /// <summary>The attention's output projection, plus its bias (<see cref="AttentionProjectionsHaveBiases"/>) once: on rank 0
-        /// of per-rank graphs, whose partials the all-reduce sums.</summary>
+        /// <summary>The attention's output projection, plus its bias (<see cref="AttentionProjectionsHaveBiases"/>) once: on global
+        /// rank 0 of per-rank graphs (a multi-node group's first node's), whose partials the all-reduce sums.</summary>
         private int AttentionOutputProjection(GraphStep step, int layer, int attn)
         {
             int y = step.MatMul(AttentionOutputWeight(layer), attn);
-            return AttentionProjectionsHaveBiases && step.Rank <= 0
+            return AttentionProjectionsHaveBiases && step.ShardRank == 0
                 ? step.Op(GraphOp.Add, y, step.Weight(LayerName(layer, "attn_output.bias")))
                 : y;
         }
@@ -4701,8 +4702,13 @@ namespace TensorSharp.Models
             /// block's walk gathers the shares over the ranks and projects the rank's output rows (the gathered layout).</summary>
             internal bool DefersOutputProjection { get; set; }
 
-            /// <summary>Ranks the step's heads and widths are split over (1 without a rank).</summary>
-            public int Degree => Rank < 0 ? 1 : _m._mesh.TensorParallel;
+            /// <summary>Ranks the step's heads and widths are split over (1 without a rank): the stage's tensor-parallel degree, or
+            /// a multi-node group's global degree (this process holding ranks [<see cref="ShardRank"/> - Rank, + its local ranks)).</summary>
+            public int Degree => Rank < 0 ? 1 : _m._shardDegree;
+
+            /// <summary>The step's rank among every rank its weights are sharded over (its local rank plus a multi-node group's
+            /// offset of this process's first rank); 0 without a rank.</summary>
+            public int ShardRank => Rank < 0 ? 0 : _m._shardRankOffset + Rank;
 
             public int Rows { get; private set; }
             public int Sequences => Slots.Length;

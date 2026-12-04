@@ -62,10 +62,11 @@ namespace TensorSharp.Models
         {
             const string part = ".attn_output_a.";
             int at = name.IndexOf(part, StringComparison.Ordinal);
-            if (at < 0 || !name.EndsWith(".weight", StringComparison.Ordinal) || Mesh is not { TensorParallel: > 1 } mesh) return -1;
+            if (at < 0 || !name.EndsWith(".weight", StringComparison.Ordinal) || Mesh is not { TensorParallel: > 1 }) return -1;
             int from = at + part.Length;
             if (!int.TryParse(name.AsSpan(from, name.Length - ".weight".Length - from), out int group)) return -1;
-            return group / (_oGroups / mesh.TensorParallel);
+            // The global rank holding the group, as this process's local rank (outside its ranks: another node's, none here).
+            return group / (_oGroups / ShardDegree) - ShardRankOffset;
         }
 
         /// <summary>The output groups <paramref name="step"/> computes: every group on one device, a rank's share of them (its
@@ -74,7 +75,7 @@ namespace TensorSharp.Models
         {
             if (step.Rank < 0) return (0, _oGroups);
             int each = _oGroups / step.Degree;
-            return (step.Rank * each, each);
+            return (step.ShardRank * each, each);   // a multi-node group's global rank
         }
     }
 }

@@ -69,8 +69,8 @@ namespace TensorSharp.Models
         {
             _gatheredExperts = null;
             _gatheredAttention = null;
-            if (!_rankGraphs || _mesh.TensorParallel < 2) return;
-            int degree = _mesh.TensorParallel;
+            if (!_rankGraphs || _shardDegree < 2) return;
+            int degree = _shardDegree;   // a multi-node group's global degree
             bool forced = GatheredExpertsForTests.Value || TensorParallelKeepsOneDevicesRows;
             // The attention: a family without projection biases (whose output bias joins once, on rank 0) and attention layers
             // the runtime projects (AttentionOutputWeight).
@@ -148,7 +148,7 @@ namespace TensorSharp.Models
         private GatheredMoe EmitGatheredMoeShares(GraphStep step, int layer, int x)
         {
             string p = LayerName(layer, "");
-            int rows = step.Rows, k = _expertsUsed, degree = step.Degree, rank = step.Rank;
+            int rows = step.Rows, k = _expertsUsed, degree = step.Degree, rank = step.ShardRank;
             ExpertRouter router = MoeRouter(layer);
             float limit = ExpertSwigluLimit(layer);
             int logits = step.MatMul(p + "ffn_gate_inp.weight", x);                                        // [E, rows]
@@ -163,7 +163,7 @@ namespace TensorSharp.Models
                 int up = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_up_exps.weight"), input, selected);
                 routed = ClampedSwiglu(step, gate, up, limit);                                            // [ff / T, K, rows]
             }
-            long share = RankExpertSet(p + "ffn_gate_exps.weight", rank)?.Ne1 ?? throw new NotSupportedException(
+            long share = RankExpertSet(p + "ffn_gate_exps.weight", step.Rank)?.Ne1 ?? throw new NotSupportedException(
                 $"{Config.Architecture} layer {layer}: the gathered expert layout needs the ranks' stacked expert slices.");
             int laid = LayShare(step, step.Reshape(step.Cont(routed), share * k, rows), share, k, rank, degree, rows);   // [ff K, rows]
             long sharedWidth = 0;
@@ -171,7 +171,7 @@ namespace TensorSharp.Models
             {
                 int sa = ClampedSwiglu(step, step.MatMul(p + "ffn_gate_shexp.weight", x), step.MatMul(p + "ffn_up_shexp.weight", x),
                     SharedExpertSwigluLimit(layer));                                                       // [ff_sh / T, rows]
-                long sharedShare = SharedExpertShareRows(p, rank);
+                long sharedShare = SharedExpertShareRows(p, step.Rank);
                 sharedWidth = sharedShare * degree;
                 laid = step.Op(GraphOp.Concat, stackalloc[] { laid, LayShare(step, step.Cont(sa), sharedShare, 1, rank, degree, rows) },
                     stackalloc long[] { 0 });
@@ -185,7 +185,7 @@ namespace TensorSharp.Models
         private int EmitGatheredMoeRows(GraphStep step, int layer, in GatheredMoe moe)
         {
             string p = LayerName(layer, "");
-            int rows = step.Rows, k = _expertsUsed, degree = step.Degree, rank = step.Rank, hidden = Config.HiddenSize;
+            int rows = step.Rows, k = _expertsUsed, degree = step.Degree, rank = step.ShardRank, hidden = Config.HiddenSize;
             const long f = sizeof(float);
             int act = step.Reshape(step.Cont(step.View2(moe.Activations, moe.RoutedWidth * k, rows, (moe.RoutedWidth * k + moe.SharedWidth) * f, 0)),
                 moe.RoutedWidth, k, rows);                                                                  // [ff, K, rows]
@@ -241,7 +241,7 @@ namespace TensorSharp.Models
         /// <summary><paramref name="x"/> [<paramref name="width"/>, rows] (a rank's share in rank order) laid at the step's rank's
         /// place in a [width · <paramref name="degree"/>, rows] tensor with zeros elsewhere.</summary>
         private static int LayRankShare(GraphStep step, int x, long width, int degree)
-            => LayShare(step, step.Cont(x), width, 1, step.Rank, degree, step.Rows);
+            => LayShare(step, step.Cont(x), width, 1, step.ShardRank, degree, step.Rows);
 
         /// <summary>The input width of a weight the ranks split by output rows (each rank's shard reads the whole input).</summary>
         private long ShardInputWidth(string name, int rank)

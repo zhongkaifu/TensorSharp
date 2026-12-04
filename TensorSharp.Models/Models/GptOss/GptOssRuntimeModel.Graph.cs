@@ -57,7 +57,7 @@ namespace TensorSharp.Models
             // The router and the device's experts are one region an executor may run on its MoE engine (direct CUDA's CudaMoe:
             // the routes stay on the device, so decode steps record); the others run its ops.
             bool region = !host && ForcedRoutesForTests == null && DeviceRoutesForTests == null;
-            bool downBias = step.Rank <= 0;
+            bool downBias = step.ShardRank == 0;   // once over the group: global rank 0 (a multi-node group's first node)
             if (region)
                 step.BeginFused(GraphFusion.OaiRoutedExperts, stackalloc[]
                 {

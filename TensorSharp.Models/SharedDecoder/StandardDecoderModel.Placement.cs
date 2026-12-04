@@ -625,7 +625,8 @@ namespace TensorSharp.Models
         {
             if (!_stackedExpertWeights.TryGetValue(name, out StackedExpertWeights w))
                 throw new NotSupportedException($"{Config.Architecture}: per-rank graphs on GGML need '{name}' as one stacked tensor.");
-            int degree = _mesh.TensorParallel, experts = w.NumExperts;
+            // A multi-node group shards by its global degree: this process keeps its local ranks' slices, from its offset on.
+            int ranks = _mesh.TensorParallel, degree = _shardDegree, offset = _shardRankOffset, experts = w.NumExperts;
             long ne0 = w.PerExpertNe0, ne1 = w.PerExpertNe1;
             long rowBytes = NativeDequant.RowSize(w.GgmlType, ne0), perExpert = rowBytes * ne1;
             var type = (GgmlTensorType)w.GgmlType;
@@ -636,11 +637,11 @@ namespace TensorSharp.Models
             long shardRowBytes = columns ? rowBytes : (ne0 / blockSize / degree) * typeSize;
             long shardBytes = checked(shardRowBytes * shardNe1 * experts);
             byte* src = (byte*)w.Data;
-            for (int r = 0; r < degree; r++)
+            for (int r = 0; r < ranks; r++)
             {
                 IntPtr buffer = QuantizedWeight.AllocateBuffer(shardBytes);
                 byte* dst = (byte*)buffer;
-                int rank = r;
+                int rank = offset + r;
                 System.Threading.Tasks.Parallel.For(0, experts, e =>
                 {
                     byte* from = src + e * perExpert;
@@ -820,7 +821,7 @@ namespace TensorSharp.Models
                 int reader = RankReadingWeight(kv.Key);
                 for (int r = 0; r < holders; r++)
                 {
-                    if (reader >= 0 && r != reader) continue;
+                    if (reader != -1 && r != reader) continue;
                     int device = _mesh.GlobalDevice(stage, r);
                     if (ggml) GgmlBasicOps.SetActiveRank(device);
                     if (Preload(weight, _mesh.Allocator(stage, r), ggml)) bytes[device] += weight.RawBytes;
@@ -838,9 +839,10 @@ namespace TensorSharp.Models
                     : $"  Device {d} (stage {d / ranks}, rank {d % ranks}): {bytes[d] / 1024 / 1024} MB of quantized weights resident.");
         }
 
-        /// <summary>The one tensor-parallel rank of a stage that reads the whole (unsharded) weight <paramref name="name"/>, or -1
-        /// where every rank does (the default): per-rank graphs make it resident on that rank's device only (DeepSeek's grouped
-        /// output projection: each rank reads its own heads' groups, kept as one weight a group).</summary>
+        /// <summary>The one tensor-parallel rank of a stage that reads the whole (unsharded) weight <paramref name="name"/> (this
+        /// process's local rank; outside [0, ranks): another node's rank, so none here), or -1 where every rank does (the default):
+        /// per-rank graphs make it resident on that rank's device only (DeepSeek's grouped output projection: each rank reads its
+        /// own heads' groups, kept as one weight a group).</summary>
         protected virtual int RankReadingWeight(string name) => -1;
 
         /// <summary>Per-rank graphs leave the whole untied head on the host (see <see cref="PrepareRankGraphResidency"/>).</summary>

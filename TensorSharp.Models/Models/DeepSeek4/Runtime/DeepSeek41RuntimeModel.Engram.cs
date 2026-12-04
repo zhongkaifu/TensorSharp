@@ -139,7 +139,7 @@ namespace TensorSharp.Models
             if (e < 0 || step.Rank < 0 || !EngramRowsSharded) return -1;
             int[] ids = EngramRows(step, layer, e);
             string table = _engramWeights[e].Table;
-            long share = _engramTableRows[table] / step.Degree, first = step.Rank * share;
+            long share = _engramTableRows[table] / step.Degree, first = step.ShardRank * share;
             var local = new int[ids.Length];
             var mine = new float[ids.Length];
             for (int i = 0; i < ids.Length; i++)
