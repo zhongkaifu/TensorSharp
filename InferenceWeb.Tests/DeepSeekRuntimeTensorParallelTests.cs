@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
 using Xunit;
 using Xunit.Abstractions;
@@ -29,8 +30,12 @@ namespace InferenceWeb.Tests;
 /// teacher-forced on the one device's tokens, its own choices equal up to the first near-tie (rank under 4, within 2 x 3e-2 x
 /// the largest logit) or flip), and the bit-equal outputs are reported.</para>
 /// </summary>
+[Collection(DeepSeekRuntimeTensorParallelTests.Serial)]
 public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output) : IDisposable
 {
+    /// <summary>Alone: GGML loopback ranks change the process's native tensor-parallel state (its rank backends and count).</summary>
+    public const string Serial = "DeepSeek runtime tensor parallelism (GGML loopback ranks)";
+
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-dsv4-tp-" + Guid.NewGuid().ToString("N"));
 
     public void Dispose()
@@ -66,21 +71,26 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         }
         try
         {
-            // Simulated devices on the managed backend; on a GGML GPU backend the session makes the group of its devices.
+            // Simulated devices on the managed backend; loopback ranks on ggml-metal / ggml-cpu's one device (the runtime's
+            // opt-in); on a GGML GPU backend the session makes the group of its devices.
             var group = tp * stages > 1 && backend == BackendType.Cpu ? new SimulatedDeviceGroup(tp * stages) : null;
+            using var loopback = tp > 1 && stages == 1 && backend is BackendType.GgmlMetal or BackendType.GgmlCpu
+                ? new GgmlTensorParallelGroup(GgmlContext.CreateLoopback(backend == BackendType.GgmlMetal ? GgmlBackendType.Metal : GgmlBackendType.Cpu, tp))
+                : null;
+            ITensorParallelGroup tpGroup = tp > 1 ? (ITensorParallelGroup)group ?? loopback : null;
             using ModelBase model = v41
-                ? DeepSeek41Architecture.CreateRuntimeModel(path, backend, tp, tp > 1 ? group : null, stages)
-                : DeepSeek4Architecture.CreateRuntimeModel(path, backend, tp, tp > 1 ? group : null, stages);
+                ? DeepSeek41Architecture.CreateRuntimeModel(path, backend, tp, tpGroup, stages)
+                : DeepSeek4Architecture.CreateRuntimeModel(path, backend, tp, tpGroup, stages);
             var family = (StandardDecoderModel)model;
             Assert.Equal(tp, family.Mesh.TensorParallel);
             Assert.Equal(stages, family.Mesh.Stages);
             if (tp > 1) Assert.True(family.RunsRankGraphs, $"{caseName}: tp {tp} x stages {stages} does not run per-rank graphs");
             DeepSeekGoldens.Result result = forced != null ? DeepSeek4RuntimeGoldensTests.TeacherForcedGreedy(model, forced) : spec.Script(model);
             inspect?.Invoke(family);
-            if (tp > 1 && group != null)
+            if (tp > 1 && (group != null || loopback != null))
             {
                 // (A hybrid's stages reduce over subgroups of the group, which count their own.)
-                if (stages == 1) Assert.True(group.AllReduceCount > 0, $"{caseName}: the ranks never reduced");
+                if (group != null && stages == 1) Assert.True(group.AllReduceCount > 0, $"{caseName}: the ranks never reduced");
                 AssertRankCopiesEqual(caseName, family);
             }
             return result;
@@ -263,6 +273,35 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         output.WriteLine($"{caseName} tp {tp}: {host.Outputs.Count} outputs bit-equal with the Engram table in row shares and gathered whole on the host");
     }
 
+    // ---------------------------------------------------------------- GGML loopback ranks (the Mac's one device)
+
+    /// <summary>--tp 2 / 4 as per-rank graphs over ggml-cpu's loopback ranks (GgmlContext.CreateLoopback: each rank a backend
+    /// instance on the one device, every sum through host memory) against one device of the same backend, by the class's rules:
+    /// the GGML graph builder's shapes and the ranked runs' segments and sums on the Mac, before a GPU box runs them.
+    /// <paramref name="exactRows"/>: the programs take a GGML GPU backend's exact float rows (their reshapes by the columns:
+    /// the vocabulary-split head once reshaped its last rows by the step's rows, ggml_reshape_3d's assert on ggml_cuda).
+    /// ggml-metal's loopback ranks cannot run V4.1's ranked graphs: its QuantRound and PoolMax1d nodes run in a ranked graph on
+    /// ggml_cuda only.</summary>
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("v41-f32/decode", 2, 2, true)]
+    [InlineData("v41/decode", 2, 2, true)]
+    [InlineData("v41/decode", 2, 2, false)]
+    [InlineData("v41/sparse", 2, 2, false)]
+    [InlineData("v41/greedy", 2, 2, false)]
+    [InlineData("v41-f32/sparse", 4, 4, true)]
+    [InlineData("v41/decode", 4, 4, false)]
+    public void RanksMatchOneDeviceOnGgmlCpuLoopbackRanks(string caseName, int tp, int groups, bool exactRows)
+    {
+        StandardDecoderModel.ExactFloatProductsForTests.Value = exactRows;
+        try
+        {
+            Compare($"{caseName} tp {tp} (groups {groups}){(exactRows ? " exact rows" : "")} on ggml_cpu loopback ranks", caseName,
+                f => Run(caseName, BackendType.GgmlCpu, 1, groups: groups, forced: f),
+                f => Run(caseName, BackendType.GgmlCpu, tp, groups: groups, forced: f));
+        }
+        finally { StandardDecoderModel.ExactFloatProductsForTests.Value = false; }
+    }
+
     // ---------------------------------------------------------------- ggml_cuda (the VM's 4 GPUs)
 
     /// <summary>--tp 2 / 4 on ggml_cuda's per-rank graphs (the ranks' plans run together, the partials summed on the devices or
@@ -328,3 +367,6 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         Assert.Contains("output groups", e.Message);
     }
 }
+
+[CollectionDefinition(DeepSeekRuntimeTensorParallelTests.Serial, DisableParallelization = true)]
+public sealed class DeepSeekRuntimeTensorParallelSerialCollection { }

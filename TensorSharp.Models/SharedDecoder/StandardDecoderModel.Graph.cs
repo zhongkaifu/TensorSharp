@@ -144,7 +144,12 @@ namespace TensorSharp.Models
 
         /// <summary>Whether this backend runs <see cref="ExactFloatRowProducts"/> as mat-vecs: the GGML GPU backends (the
         /// managed and GGML CPU products already keep F32).</summary>
-        private bool ExactFloatProductsHere => _backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan;
+        private bool ExactFloatProductsHere => _backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan
+                                               || (ExactFloatProductsForTests.Value && IsGgmlBackend);
+
+        /// <summary>Tests: a GGML CPU backend's programs take the exact float rows as a GGML GPU backend's do (their graph shapes,
+        /// on ggml-cpu's loopback ranks where ggml-metal's cannot run every family's ranked nodes).</summary>
+        internal static readonly System.Threading.AsyncLocal<bool> ExactFloatProductsForTests = new();
 
         /// <summary>
         /// Whether a step that reads only each sequence's last row (its logits or its final hidden row) runs the last layer's
@@ -2695,7 +2700,8 @@ namespace TensorSharp.Models
                     : step.Op(GraphOp.GetRows, final, step.ConstantInputI32((int[])last.Clone(), n));
                 if (r == 0 && request.LastRowHidden)
                     outputs.LastHiddenAt = 1 + step.Output(n == 1 && rows > 1 ? step.Op(GraphOp.Cont, selected) : selected, (long)hiddenSize * n);
-                outputs.RankLogits[r] = step.Output(EmitLogitTransform(step, step.MatMul(VocabHeadName, selected)), (long)_vocabHeadRows[r] * n);
+                // Over the n selected rows (not the step's rows: an exact float row product reshapes its input by them).
+                outputs.RankLogits[r] = step.Output(EmitLogitTransform(step, step.MatMul(VocabHeadName, selected, n)), (long)_vocabHeadRows[r] * n);
             }
         }
 
