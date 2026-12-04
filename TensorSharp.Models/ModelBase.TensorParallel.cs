@@ -97,6 +97,7 @@ namespace TensorSharp.Models
                     // are external views into its buffer. Disposing it here
                     // would leave the shards with dangling pointers.
                     colParallelOwners.Add(qw);
+                    _tpWholeOutputRows[name] = qw.Ne1;
                 }
                 else
                 {
@@ -184,6 +185,7 @@ namespace TensorSharp.Models
                 {
                     // Split along dim 0 (output dim).
                     long shardSize = w.Sizes[0] / globalTp;
+                    _tpWholeOutputRows[name] = w.Sizes[0];
                     for (int lr = 0; lr < tp; lr++)
                     {
                         int globalRank = rankOffset + lr;
@@ -312,6 +314,7 @@ namespace TensorSharp.Models
                 }
 
                 _tpQuantWeights[weightName] = shards;
+                _tpWholeOutputRows[weightName] = qw.Ne1;
                 RecordTpWeightScale(weightName, qw);
                 _quantWeights.Remove(weightName);
                 qw.Dispose();
@@ -338,6 +341,7 @@ namespace TensorSharp.Models
                 }
 
                 _tpWeights[weightName] = shards;
+                _tpWholeOutputRows[weightName] = w.Sizes[0];
                 RecordTpWeightScale(weightName, null);
                 _weights.Remove(weightName);
                 w.Dispose();
@@ -649,6 +653,7 @@ namespace TensorSharp.Models
                 _tpQuantWeights[fusedName] = quantShards;
             else
                 _tpWeights[fusedName] = shards;
+            _tpWholeOutputRows[fusedName] = segmentDims.Sum(d => (long)d);
 
             for (int s = 0; s < sourceNames.Length; s++)
             {

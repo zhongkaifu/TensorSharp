@@ -5753,6 +5753,10 @@ namespace TensorSharp.Models
             public int MatMul(string weight, int x, int columns)
             {
                 int y;
+                // A rank's rows of a weight the ranks split by output rows say the whole product's rows (MulMat's RowShareOf), so
+                // an executor whose product path depends on the output width takes the whole product's for them.
+                long whole = Rank >= 0 && _m._tpWholeOutputRows.TryGetValue(weight, out long wholeRows) ? wholeRows : 0;
+                ReadOnlySpan<long> share = whole > 0 ? stackalloc long[] { 0, 0, 0, whole } : default;
                 // A family's float weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each column as its
                 // own product (one batched mat-vec over F32 activations), where a product of several columns would run at reduced
                 // precision (ggml-cuda's TF32 / BF16 / F16 tiles, ggml-metal's and ggml-vulkan's matrix kernels over F16 tiles).
@@ -5760,9 +5764,9 @@ namespace TensorSharp.Models
                 // columns of the input): every rank's products in one device's precision.
                 if (columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
                     && _m.TryFloatMatrix(weight, out long inputs, out long outputs, Rank))
-                    y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), inputs, 1, columns)), outputs, columns);
+                    y = Reshape(Op(GraphOp.MulMat, stackalloc[] { Weight(weight), Reshape(Cont(x), inputs, 1, columns) }, share), outputs, columns);
                 else
-                    y = Op(GraphOp.MulMat, Weight(weight), x);
+                    y = Op(GraphOp.MulMat, stackalloc[] { Weight(weight), x }, share);
                 // A per-tensor sidecar scale (NVFP4's scale2); a rank's shard takes the one recorded when it was sharded (a
                 // column-parallel shard is a view without its own), as the per-op tensor-parallel linears do.
                 float scale = Rank >= 0 && _m._tpQuantWeights.ContainsKey(weight)

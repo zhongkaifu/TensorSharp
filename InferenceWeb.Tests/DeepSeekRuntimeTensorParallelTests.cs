@@ -207,6 +207,21 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             f => Run(caseName, BackendType.Cpu, tp, groups: groups, forced: f), bitForBit: true);
     }
 
+    /// <summary>The ranks answer as one device with x86's narrow dot threshold (64: a rank's 64 rows of a 256-row product would
+    /// take the dot path where one device's whole product takes the packed tile): each rank's product says the whole product's
+    /// rows (GraphOp.MulMat's RowShareOf) and takes its path. On an ARM64 host the threshold is 7, so the case above passes there
+    /// without the share; linux-x64 runs it at 64.</summary>
+    [Theory]
+    [InlineData("v41-f32/sparse", 4, 4)]
+    [InlineData("v41-f32/decode", 2, 2)]
+    public void RanksMatchOneDeviceWithX86sNarrowProducts(string caseName, int tp, int groups)
+    {
+        using var x86 = CpuSgemmRowShareTests.X86NarrowDot();
+        Compare($"{caseName} tp {tp} (groups {groups}) at x86's narrow dot threshold", caseName,
+            f => Run(caseName, BackendType.Cpu, 1, groups: groups, forced: f),
+            f => Run(caseName, BackendType.Cpu, tp, groups: groups, forced: f), bitForBit: true);
+    }
+
     /// <summary>YOCO (V4.1's row replay) runs on the ranks as on one device: every rank cuts its rows at the replay layer alike
     /// (the long prompt's steps are cut, as one device's).</summary>
     [Theory]

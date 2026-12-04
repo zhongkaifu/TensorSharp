@@ -13,6 +13,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using System.Threading;
 
 namespace TensorSharp.Cpu
 {
@@ -126,9 +127,23 @@ namespace TensorSharp.Cpu
         /// a negative value restores the per-kernel default).</summary>
         internal static int NarrowDotMaxN
         {
-            get => _dotMaxNOverride >= 0 ? _dotMaxNOverride : DefaultNarrowDotMaxN(_kernel);
+            get => NarrowDotMaxNForTests.Value is int forced ? forced
+                : _dotMaxNOverride >= 0 ? _dotMaxNOverride : DefaultNarrowDotMaxN(_kernel);
             set => _dotMaxNOverride = value;
         }
+
+        /// <summary>Tests: the widest N of the narrow dot path in this flow (null: the process's) - x86's 64 on an ARM64 host, say,
+        /// without touching the process-wide setting other tests read.</summary>
+        internal static readonly AsyncLocal<int?> NarrowDotMaxNForTests = new();
+
+        /// <summary>
+        /// The output width the narrow-dot-or-packed choice is taken for when it is not the product's own N (0: its own): a
+        /// tensor-parallel rank's rows of a product split by output rows (GraphOp.MulMat's RowShareOf) choose as the whole
+        /// product does, so each row sums in the whole product's order - the two paths round apart, and a rank's 64 rows of a
+        /// 256-row product took the dot path on x86 (its threshold is 64) where the whole took the packed tile. Set by the
+        /// executor around one product on the thread that runs it (the choice is made before any work is dispatched).
+        /// </summary>
+        [ThreadStatic] internal static int DecisionColumns;
 
         private static readonly int EnvKc = EnvInt("TS_CPU_SGEMM_KC");
         private static readonly int EnvMc = EnvInt("TS_CPU_SGEMM_MC");
@@ -208,7 +223,7 @@ namespace TensorSharp.Cpu
             double totalFlops = itemFlops * batch;
             int threads = allowParallel ? CpuParallel.DegreeOfParallelism : 1;
 
-            if (m > SkinnyMaxM && aColStride == 1 && bRowStride == 1 && n <= NarrowDotMaxN && k >= DotLanes(_kernel))
+            if (m > SkinnyMaxM && aColStride == 1 && bRowStride == 1 && Math.Max(n, DecisionColumns) <= NarrowDotMaxN && k >= DotLanes(_kernel))
             {
                 NarrowDot(batch, m, n, k, alpha, a, aBatchStride, aRowStride, b, bBatchStride, bColStride,
                     beta, c, cBatchStride, ldc, threads, totalFlops);

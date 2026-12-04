@@ -622,6 +622,7 @@ namespace TensorSharp.Models
                 _tpWeights[VocabHeadName] = shards;
             }
             _vocabHeadRows = counts;
+            _tpWholeOutputRows[VocabHeadName] = vocabRows;
             Console.WriteLine($"  {Config.Architecture}: the LM head is split by vocabulary over {ranks} ranks ({string.Join(" + ", counts)} rows).");
         }
 

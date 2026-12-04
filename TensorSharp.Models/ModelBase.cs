@@ -131,6 +131,10 @@ namespace TensorSharp.Models
         /// <summary>Per-GPU sharded F32 weights, keyed by weight name.</summary>
         protected readonly Dictionary<string, Tensor[]> _tpWeights = new();
 
+        /// <summary>The whole weight's output rows, keyed by the sharded weight's name, for a weight the ranks split by output rows
+        /// (each rank's product is its rows of the whole product's).</summary>
+        protected readonly Dictionary<string, long> _tpWholeOutputRows = new();
+
         /// <summary>Per-tensor weight scale of a SHARDED weight, keyed by the
         /// name the TP linears look it up by. Recorded when the shards are cut,
         /// because the shard itself may be a plain F32 <see cref="Tensor"/> with
