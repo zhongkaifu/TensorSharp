@@ -43,6 +43,10 @@ namespace TensorSharp.Models
                 _mesh = new DeviceMesh(LayerSplitDegree, tp, d => local.GetAllocator(d), local, LayerPlacement);
                 if (IsGgmlBackend)
                     GgmlBasicOps.TensorParallelSetGlobalGeometry(tp, 0);
+                // A family that runs only as graphs runs each stage's layers as per-rank graphs, as a local hybrid's (the node's
+                // stages hand the stream on over the network, NodePipeline); a family with per-op layers keeps the per-op
+                // stage protocol and its per-op tensor parallelism (GraphUnsupportedReason).
+                if (RequiresGraphs) EnableRankGraphs(tp);
             }
             else if (LayerSplitGroup != null || (stages > 1 && tp == 1))
             {
@@ -129,17 +133,25 @@ namespace TensorSharp.Models
         protected virtual bool RanksLower => !_anyRecurrent;
 
         /// <summary>Whether the mesh's steps run as per-rank graphs: the family lowers a rank's shard, no layer's experts run on
-        /// the host, and the group is this process's own devices (a distributed group's ranks of other nodes run the per-op
-        /// path's collectives); the executor runs ranks of <paramref name="tp"/> devices over the mesh's stages.</summary>
+        /// the host, and the executor runs ranks of <paramref name="tp"/> devices over the mesh's stages. The group is this
+        /// process's own devices: a local group, or a pipeline node's local devices (<see cref="OwnsTheMeshRanks"/>).</summary>
         private bool RankGraphsServe(int tp)
             => GraphLoweringEnabled && AttentionLowers && RanksLower && !MoeOffload.IsEnabled
-               && StepAdapter == null && GlobalTpDegree == _mesh.DeviceCount && TpRankOffset == 0
-               && ExecutorFor(_mesh.Allocator(0, 0)) switch
-               {
-                   TensorGraphExecutor => true,
-                   IRankedGraphExecutor ranked => ranked.RunsRanks(tp, _mesh.Stages) || LoopbackRanksServe(ranked, tp),
-                   _ => false,
-               };
+               && StepAdapter == null
+               && (OwnsTheMeshRanks
+                   ? ExecutorFor(_mesh.Allocator(0, 0)) switch
+                   {
+                       TensorGraphExecutor => true,
+                       IRankedGraphExecutor ranked => ranked.RunsRanks(tp, _mesh.Stages) || LoopbackRanksServe(ranked, tp),
+                       _ => false,
+                   }
+                   : false);
+
+        /// <summary>Whether the mesh's ranks are this process's whole group: a local group's (its global degree is the mesh's,
+        /// from offset 0), or a pipeline node's local devices (each stage's ranks reducing within the node).</summary>
+        private bool OwnsTheMeshRanks => LayerSplitGroup != null
+            ? _mesh.DeviceCount == LayerSplitGroup.Degree
+            : GlobalTpDegree == _mesh.DeviceCount && TpRankOffset == 0;
 
         /// <summary>Loopback ranks (<see cref="GgmlContext.CreateLoopback"/>: ranks on ggml-cpu's or ggml-metal's one device, a
         /// group only tests and tools build): one stage's per-rank graphs as on a multi-device backend, every sum through host

@@ -85,21 +85,33 @@ public abstract partial class ModelBase
                 throw new NotSupportedException("Layer split requires startup configuration agreement.");
             // Metadata and execution policy must agree before loading weights or entering a pipeline.
             // Deployment tooling also verifies checkpoint hashes outside timed inference.
-            var identity = new StringBuilder(executionIdentity);
-            identity.Append('|').Append(Config.NumLayers).Append('|').Append(Config.HiddenSize)
-                .Append('|').Append(Config.VocabSize).Append('|').Append(ResolveConfiguredContextLength())
-                .Append('|').Append(balanceWeightBytes).Append('|').Append(driverLast);
-            foreach (var entry in _gguf.Tensors.OrderBy(entry => entry.Key, StringComparer.Ordinal))
-                identity.Append('|').Append(entry.Key).Append(':').Append(entry.Value.Type)
-                    .Append(':').Append(string.Join(',', entry.Value.Shape));
-            byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(identity.ToString()));
-            var votes = new float[digest.Length * 8];
-            for (int bit = 0; bit < votes.Length; bit++) votes[bit] = (digest[bit / 8] >> (bit % 8)) & 1;
-            nested.CrossNodeAllReduce(votes, votes.Length);
-            for (int bit = 0; bit < votes.Length; bit++)
-                if (votes[bit] != (((digest[bit / 8] >> (bit % 8)) & 1) * LayerSplitGroup.NodeCount))
-                    throw new InvalidOperationException("Layer-split nodes have different model metadata or execution settings.");
+            if (!NodesAgree(nested, LayerSplitGroup.NodeCount, $"{executionIdentity}|{balanceWeightBytes}|{driverLast}"))
+                throw new InvalidOperationException("Layer-split nodes have different model metadata or execution settings.");
         }
+    }
+
+    /// <summary>
+    /// Whether every node of a multi-node group runs this checkpoint with the same <paramref name="executionIdentity"/> (the
+    /// model's metadata, context, tensors and the caller's execution settings), voted before any weight is loaded: a node that
+    /// differs would take other steps and leave its peers waiting in a collective. Each bit of the identity's digest is summed
+    /// over the nodes (exact F32 integers).
+    /// </summary>
+    protected bool NodesAgree(INestedTensorParallelGroup nested, int nodeCount, string executionIdentity)
+    {
+        var identity = new StringBuilder(executionIdentity);
+        identity.Append('|').Append(Config.NumLayers).Append('|').Append(Config.HiddenSize)
+            .Append('|').Append(Config.VocabSize).Append('|').Append(ResolveConfiguredContextLength());
+        foreach (var entry in _gguf.Tensors.OrderBy(entry => entry.Key, StringComparer.Ordinal))
+            identity.Append('|').Append(entry.Key).Append(':').Append(entry.Value.Type)
+                .Append(':').Append(string.Join(',', entry.Value.Shape));
+        byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(identity.ToString()));
+        var votes = new float[digest.Length * 8];
+        for (int bit = 0; bit < votes.Length; bit++) votes[bit] = (digest[bit / 8] >> (bit % 8)) & 1;
+        nested.CrossNodeAllReduce(votes, votes.Length);
+        for (int bit = 0; bit < votes.Length; bit++)
+            if (votes[bit] != (((digest[bit / 8] >> (bit % 8)) & 1) * nodeCount))
+                return false;
+        return true;
     }
 
     /// <summary>

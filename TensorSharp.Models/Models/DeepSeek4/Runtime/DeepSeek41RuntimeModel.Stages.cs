@@ -29,9 +29,12 @@ namespace TensorSharp.Models
     /// </summary>
     internal sealed partial class DeepSeek41RuntimeModel
     {
-        private bool Staged => Mesh is { Stages: > 1 };
+        /// <summary>Whole-layer stages here or over the nodes of a multi-node pipeline (whose stage boundaries carry the same).</summary>
+        private bool Staged => SplitsWholeLayers;
 
-        private int StageOf(int layer) => Mesh?.StageOf(layer) ?? 0;
+        /// <summary>The layer's stage, ordered over the pipeline (a layer of an earlier node before every local stage, of a later
+        /// node after them).</summary>
+        private int StageOf(int layer) => PipelineStageOf(layer);
 
         /// <summary>The layer of <paramref name="stage"/> holding the mirror of KV source <paramref name="source"/>'s caches: its
         /// first reader there (-1: the stage holds the source or none of its readers).</summary>

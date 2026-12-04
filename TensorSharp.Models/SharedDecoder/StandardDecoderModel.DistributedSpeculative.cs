@@ -227,6 +227,9 @@ namespace TensorSharp.Models
                         throw new InvalidOperationException($"Rewind to {payload[0]} of {_cacheSeqLen} rows.");
                     _cacheSeqLen = payload[0];
                     return true;
+                case NodeControlMedia:
+                    TakeNodeMedia(payload[0], payload[1]);
+                    return true;
                 default:
                     return base.HandleModelControl(op, payload);
             }

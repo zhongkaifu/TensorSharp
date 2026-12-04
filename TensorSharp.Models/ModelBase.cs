@@ -684,6 +684,11 @@ namespace TensorSharp.Models
             {
                 BackendType.GgmlCuda => GgmlBackendType.Cuda,
                 BackendType.GgmlVulkan => GgmlBackendType.Vulkan,
+                // ggml-cpu is one device: a node of one stage (a multi-node pipeline's numerics on any machine: the tests'
+                // nodes; the hosts take the GPU backends).
+                BackendType.GgmlCpu when localDegree <= 1 => GgmlBackendType.Cpu,
+                BackendType.GgmlCpu => throw new NotSupportedException(
+                    $"ggml_cpu is one device: a node of a multi-node --layer-split runs one stage there, not {localDegree}."),
                 _ => throw new NotSupportedException($"Distributed layer splitting is unavailable on {backend}."),
             };
             return new GgmlLayerSplitDevices(CreateGgmlContext(type, localDegree, enableCollectives: false));
@@ -2875,6 +2880,9 @@ namespace TensorSharp.Models
         private const int TpControlReset         = 3;
         private const int TpControlShutdown      = 4;
         private const int TpControlTruncate      = 5;
+        /// <summary>A prompt chunk's forward (<see cref="ForwardPrompt(int[])"/>): the workers run it as one too, so a model
+        /// that tells prompt rows from decode rows (<see cref="ForwardIsPrompt"/>) takes the same steps on every node.</summary>
+        private const int TpControlForwardPrompt = 6;
 
         /// <summary>First op number a model may use for its own mirrored operations
         /// (<see cref="BroadcastModelControl"/> / <see cref="HandleModelControl"/>).</summary>
@@ -2971,7 +2979,8 @@ namespace TensorSharp.Models
         public float[] Forward(int[] tokens)
         {
             ThrowIfBackendFailed();
-            if (_distributedDriver) DistributedControlGroup.BroadcastControl(TpControlForward, tokens);
+            if (_distributedDriver)
+                DistributedControlGroup.BroadcastControl(_forwardIsPrompt ? TpControlForwardPrompt : TpControlForward, tokens);
             float[] logits;
             bool loraAudit = OpenLoraForwardAudit();
             try
@@ -3143,6 +3152,11 @@ namespace TensorSharp.Models
                     switch (op)
                     {
                         case TpControlForward:       ForwardCore(payload); break;
+                        case TpControlForwardPrompt:
+                            _forwardIsPrompt = true;
+                            try { ForwardCore(payload); }
+                            finally { _forwardIsPrompt = false; }
+                            break;
                         case TpControlForwardRefill: ForwardRefillCore(payload); break;
                         case TpControlReset:         ResetKVCacheCore(); break;
                         case TpControlTruncate:      TruncateKVCacheCore(payload.Length > 0 ? payload[0] : 0); break;
