@@ -54,6 +54,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -64,6 +65,37 @@
 #include "tsg_graph_ops.g.h"
 
 using namespace tsg;
+
+#if defined(TSG_GGML_USE_CUDA)
+// A stage's kept rows on another device (ggml_ops_dsv4_fused.cu): copied behind the source stream, bound into a graph's input
+// on its stream, read back, released.
+void* tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor* src, ggml_backend_t dst_backend, int* path);
+bool tsg_cuda_rows_bind(void* rows, ggml_backend_t dst_backend, ggml_tensor* leaf);
+void tsg_cuda_rows_download(void* rows, void* host, size_t bytes);
+void tsg_cuda_rows_free(void* rows);
+void* tsg_cuda_upload_fence(ggml_backend_t backend, void* fence);
+void tsg_cuda_fence_wait(void* fence);
+void tsg_cuda_fence_free(void* fence);
+void tsg_cuda_oneshot_mark(ggml_backend_t backend);
+void tsg_cuda_oneshot_wait(ggml_backend_t backend);
+#endif
+
+namespace
+{
+    // Device rows a later graph's input takes on its device (TSGgml_DeviceRowsRegister): by the host bytes that stand for them
+    // (the managed tensor of the handed rows), so a run's input naming those bytes copies the rows device to device instead.
+    std::mutex g_device_rows_mu;
+    std::unordered_map<const void*, void*> g_device_rows;
+
+    void* device_rows_for(const void* host)
+    {
+        if (host == nullptr) return nullptr;
+        std::lock_guard<std::mutex> lk(g_device_rows_mu);
+        auto it = g_device_rows.find(host);
+        return it == g_device_rows.end() ? nullptr : it->second;
+    }
+
+}
 
 namespace
 {
@@ -97,6 +129,9 @@ namespace
         std::size_t bytes;
         // An I32 node (a top-k's ids): downloaded as is, then written over as F32 values (int_outputs_to_float).
         bool ints = false;
+        // Left on the device by the runs (TSGgml_GraphKeepOutputs): a layer split's stage rows the next stage's graph takes
+        // on its device (TSGgml_GraphHandOff), never downloaded.
+        bool kept = false;
     };
 
     // A greedy head (OP_TOP_K with ip[1] = 1: GraphCapabilities.GreedyIdOutputs): each row's largest logit, a tie to the
@@ -361,6 +396,11 @@ namespace
         // CUDA stream capture cannot do, so such a graph is never captured.
         bool exact_products = false;
 #endif
+        // The last run returned with its work queued (it handed the host nothing: its rows went on as kept outputs), or a hand-off
+        // copy out of a kept output of this replaying graph is queued: the next run of this graph waits for that work
+        // (upload_fence) before it rewrites its staged block or any other input.
+        bool async_pending = false;
+        void* upload_fence = nullptr;
         // A modulation or gated residual of this graph ran its ops because its segment table is not one the fused kernels
         // take (more than tsg_h3_fused_max_segments(), or not on the host): MiniMax-H3's native DiT then builds the whole
         // block unfused, its BF16 SwiGLU-in-GEMM included, so a BF16 SwigluFfn is not served either.
@@ -387,6 +427,7 @@ namespace
                 host_read_barrier();
                 tsg_inkling_capture_free(inkling_capture);
             }
+            tsg_cuda_fence_free(upload_fence);
 #endif
             if (galloc != nullptr)
             {
@@ -481,6 +522,11 @@ namespace
         return 4;
     }
 
+    // GraphProductPrecision.ExactRows (C#): a float weight's product whose every column is reduced in one fixed order, whatever
+    // the columns beside it (exact_rows_product).
+    constexpr int kExactRowsProduct = 11;
+    ggml_tensor* exact_rows_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
+
     /// w · x. A weight leaf (or a row block of one) whose host bytes carry a Bonsai2 PRISM transform
     /// (TSGgml_BonsaiRegisterWeight, keyed by those bytes) reads x rotated, as Qwen35Model's graphs do
     /// (tsg::bonsai_mul_mat); every product of one input under one transform shares the rotation. A decode-size product of
@@ -489,12 +535,13 @@ namespace
     /// the smallest precision x may be converted to inside it (ggml_prec_set_src on src[1]; 0: ggml's default). On ggml_cuda,
     /// whose supports_op refuses an F32 operand request (Ampere and newer), an F32 request runs as TensorSharp's exact F32
     /// product on the fused-op backend (tsg_matmul_require_f32: cuBLAS at full F32, the legacy DeepSeek V4.1 engines'
-    /// precise_matmul).
+    /// precise_matmul). ExactRows (prec = kExactRowsProduct) takes exact_rows_product.
 #if defined(TSG_GGML_USE_CUDA)
     ggml_backend_t inkling_backend();
 #endif
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0, int srcPrec = 0)
     {
+        if (prec == kExactRowsProduct) return exact_rows_product(g, w, x);
         if (srcPrec != 0)
         {
             // The product exactly as ggml runs it, with both precisions on it (a TensorSharp product, a mat-vec split or a
@@ -553,6 +600,29 @@ namespace
                 out = out == nullptr ? part : ggml_concat(g->ctx, out, part, 1);
             }
             return out;
+        }
+        // The same for a batch of quantized weight matrices (a weight leaf viewed [ne0, rows, batch], each batch its own
+        // columns: DeepSeek's grouped output LoRA): each matrix's decode rows in products of at most its mat-vec width.
+        if (row_invariant_decode() && decode_size(x->ne[1]) && w->ne[2] > 1 && x->ne[2] == w->ne[2] && x->ne[3] == 1 && w->ne[3] == 1
+            && ggml_is_quantized(w->type) && x->ne[1] > mat_vec_columns(w) && !tsg::bonsai_any_transform())
+        {
+            const ggml_tensor* base = w;
+            while (base->view_src != nullptr) base = base->view_src;
+            if (Leaf* leaf = leaf_of(g, base); leaf != nullptr && leaf->role == LEAF_WEIGHT)
+            {
+                const std::int64_t width = mat_vec_columns(w);
+                ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x);
+                ggml_tensor* out = nullptr;
+                for (std::int64_t c = 0; c < x->ne[1]; c += width)
+                {
+                    const std::int64_t n = std::min(width, x->ne[1] - c);
+                    ggml_tensor* part = ggml_mul_mat(g->ctx, w, ggml_view_3d(g->ctx, xc, x->ne[0], n, x->ne[2], xc->nb[1], xc->nb[2],
+                                                                             static_cast<std::size_t>(c) * xc->nb[1]));
+                    if (prec != 0) ggml_prec_set_acc(part, static_cast<ggml_prec>(prec));
+                    out = out == nullptr ? part : ggml_concat(g->ctx, out, part, 1);
+                }
+                return out;
+            }
         }
         ggml_tensor* r = weight_product_as_ggml(g, w, x);
         if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
@@ -1003,7 +1073,7 @@ namespace
     // ggml_metal TensorSharp's Metal kernels (tsg_metal_graph_ops.h) and ggml_vulkan the same CPU code on the host
     // (run_owned_offload). Refused where none of those is available.
     ggml_tensor* owned_node(TsgGraph* g, int kind, std::int64_t ne0, std::int64_t ne1, std::int64_t ne2, std::int64_t ne3,
-                            std::initializer_list<ggml_tensor*> args, int i0, const char* what)
+                            std::initializer_list<ggml_tensor*> args, int i0, const char* what, ggml_type type = GGML_TYPE_F32)
     {
         switch (g_backend_type)
         {
@@ -1040,9 +1110,43 @@ namespace
         int n = 0;
         for (ggml_tensor* t : args)
             if (t != nullptr) a[n++] = t;   // optional operands come last
-        ggml_tensor* out = ggml_custom_4d(g->ctx, GGML_TYPE_F32, ne0, ne1, ne2, ne3, a, n, tsg_dsv4_fused_cpu, GGML_N_TASKS_MAX, &d);
+        ggml_tensor* out = ggml_custom_4d(g->ctx, type, ne0, ne1, ne2, ne3, a, n, tsg_dsv4_fused_cpu, GGML_N_TASKS_MAX, &d);
         g->owned_nodes++;
         return out;
+    }
+
+    // A float weight's product at GraphProductPrecision.ExactRows: [K, N] · [K, C] -> [N, C], every column reduced in one order
+    // whatever C. ggml_cuda: TensorSharp's kernel (TSG_GRAPH_ROWS_PRODUCT on the fused-op backend: K in parts, fmaf lanes,
+    // fixed shuffle tree, the parts in order; a tile of columns reads each weight once). Elsewhere each column its own
+    // mat-vec (the batched [K, 1, C] product, which ggml's mat-vec kernels reduce per column; one column a plain product): the
+    // form the families emitted before the kernel, unchanged.
+    ggml_tensor* exact_rows_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
+    {
+        ggml_context* ctx = g->ctx;
+        const std::int64_t k = w->ne[0], n = w->ne[1], columns = ggml_nelements(x) / std::max<std::int64_t>(1, x->ne[0]);
+        if (x->ne[0] != k) throw std::runtime_error("graph builder: an exact-rows product's x is not [" + std::to_string(k) + ", columns]");
+#if defined(TSG_GGML_USE_CUDA)
+        const bool floating = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16;
+        if (g_backend_type == BACKEND_TYPE_CUDA && floating && w->ne[2] == 1 && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type)
+            && x->type == GGML_TYPE_F32)
+        {
+            ggml_tensor* xc = ggml_reshape_2d(ctx, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), k, columns);
+            const std::int64_t parts = tsg_rows_product_parts(k, TSG_ROWS_PRODUCT_PART);
+            ggml_tensor* out = owned_node(g, TSG_GRAPH_ROWS_PRODUCT, n * columns * (parts > 1 ? parts + 1 : 1), 1, 1, 1, { w, xc },
+                                          TSG_ROWS_PRODUCT_PART, "an exact-rows product");
+            return ggml_view_2d(ctx, out, n, columns, static_cast<std::size_t>(n) * sizeof(float), 0);
+        }
+        if (g_backend_type == BACKEND_TYPE_CUDA)
+        {
+            static std::atomic<bool> said{false};
+            warn_once(said, "an exact-rows product of a " + std::string(ggml_type_name(w->type)) + " weight runs each column as its own "
+                      "ggml mat-vec on ggml_cuda (TensorSharp's kernel takes F32, F16 and BF16 matrices): every column reads the whole weight");
+        }
+#endif
+        if (columns == 1) return weight_product(g, w, x, 0);
+        ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(ctx, x);
+        ggml_tensor* r = weight_product(g, w, ggml_reshape_3d(ctx, xc, k, 1, columns), 0);
+        return ggml_reshape_2d(ctx, r, n, columns);
     }
 
     bool is_owned_node(const ggml_tensor* t)
@@ -1408,7 +1512,31 @@ namespace
         case OP_RELU: need(1); return ggml_relu(ctx, src(0));
         case OP_SQR: need(1); return ggml_sqr(ctx, src(0));
         case OP_SQRT: need(1); return ggml_sqrt(ctx, src(0));
-        case OP_SWIGLU_SPLIT: need(2); return ggml_swiglu_split(ctx, src(0), src(1));
+        case OP_SWIGLU_SPLIT:
+        {
+            need(2);
+            ggml_tensor* gate = src(0);
+            ggml_tensor* up = src(1);
+#if defined(TSG_GGML_USE_CUDA)
+            // silu(min(gate, L)) * clamp(up, -L, L) (the IR's clamped SwiGLU: two Clamps, then SwigluSplit) as ggml's
+            // swiglu_clamp on ggml_cuda: the same arithmetic (fminf / fmaxf, then silu(gate) * up), and ggml-cuda fuses it with
+            // the gate and up products it reads (one mat-vec launch for both, the activation applied in it). The other
+            // backends keep the three ops (ggml-cpu's swiglu_clamp takes a scalar expf, its swiglu a vector one).
+            if (g_backend_type == BACKEND_TYPE_CUDA && gate->op == GGML_OP_CLAMP && up->op == GGML_OP_CLAMP)
+            {
+                float gl[2], ul[2];
+                std::memcpy(gl, gate->op_params, sizeof(gl));
+                std::memcpy(ul, up->op_params, sizeof(ul));
+                ggml_tensor* g0 = gate->src[0];
+                ggml_tensor* u0 = up->src[0];
+                if (std::isinf(gl[0]) && gl[0] < 0.0f && gl[1] > 0.0f && std::isfinite(gl[1]) && ul[1] == gl[1] && ul[0] == -gl[1]
+                    && g0->type == GGML_TYPE_F32 && u0->type == GGML_TYPE_F32 && ggml_are_same_shape(g0, u0)
+                    && ggml_is_contiguous_1(g0) && ggml_is_contiguous_1(u0))
+                    return ggml_swiglu_clamp(ctx, g0, u0, gl[1]);
+            }
+#endif
+            return ggml_swiglu_split(ctx, gate, up);
+        }
         case OP_GEGLU_SPLIT: need(2); return ggml_geglu_split(ctx, src(0), src(1));
         case OP_RESHAPE:
         {
@@ -1563,6 +1691,14 @@ namespace
             if (k == 1 && x->ne[0] > kTopOneArgmaxColumns && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)
                 && x->ne[2] == 1 && x->ne[3] == 1)
                 return ggml_reshape_2d(ctx, ggml_argmax(ctx, x), 1, x->ne[1]);
+#if defined(TSG_GGML_USE_CUDA)
+            // Wide rows, more than one: ggml-cuda's argsort takes CUB's segmented sort there, which reads a count back to the
+            // host and so waits for the device in the middle of the graph (a pipelined prompt's stages then run one after
+            // another). TensorSharp's top-k (TSG_GRAPH_TOP_K) keeps it on the device, in the stable descending order.
+            if (g_backend_type == BACKEND_TYPE_CUDA && inkling_backend() != nullptr && x->type == GGML_TYPE_F32
+                && ggml_is_contiguous(x) && x->ne[0] > 1024 && ggml_nrows(x) > 1 && k <= TSG_TOP_K_MAX && k <= x->ne[0])
+                return owned_node(g, TSG_GRAPH_TOP_K, k, x->ne[1], x->ne[2], x->ne[3], { x }, k, "a wide top-k", GGML_TYPE_I32);
+#endif
             return ggml_argsort_top_k(ctx, x, k);
         }
         case OP_SUM_ROWS: need(1); return ggml_sum_rows(ctx, src(0));
@@ -3512,6 +3648,112 @@ TSG_EXPORT int TSGgml_GraphOp(void* handle, int op, const int* srcs, int nsrc,
     }
 }
 
+// The outputs (by their TSGgml_GraphOutput order) the next runs leave on the device for TSGgml_GraphHandOff; the others are
+// downloaded as usual. n = 0 keeps none.
+TSG_EXPORT int TSGgml_GraphKeepOutputs(void* handle, const int* outputs, int n)
+{
+    auto* g = static_cast<TsgGraph*>(handle);
+    if (g == nullptr) { set_last_error("graph builder: no graph."); return 0; }
+    for (Output& o : g->outputs) o.kept = false;
+    for (int i = 0; i < n; i++)
+    {
+        if (outputs[i] < 0 || outputs[i] >= static_cast<int>(g->outputs.size()))
+        {
+            set_last_error("graph builder: a kept output index is out of range.");
+            return 0;
+        }
+        g->outputs[static_cast<std::size_t>(outputs[i])].kept = true;
+    }
+    return 1;
+}
+
+// A copy of kept output `output` of the graph's last run on device `target_rank`, ordered behind that run on the devices'
+// streams (the host waits for nothing): the handle a later run's input binds (TSGgml_DeviceRowsRegister). Null where the
+// backend has no device hand-off (ggml_cuda only) or the output is not kept. *path: how it moved (1 one device, 3 through the
+// link's page-locked buffer: GraphHandOffPath; never 2, peer to peer: the links do not enable peer access).
+TSG_EXPORT void* TSGgml_GraphHandOff(void* handle, int output, int target_rank, int* path)
+{
+    if (path != nullptr) *path = 0;
+    auto* g = static_cast<TsgGraph*>(handle);
+    try
+    {
+#if defined(TSG_GGML_USE_CUDA)
+        if (g == nullptr || g_backend_type != BACKEND_TYPE_CUDA || output < 0 || output >= static_cast<int>(g->outputs.size())
+            || !g->outputs[static_cast<std::size_t>(output)].kept || g->runs == 0)
+            return nullptr;
+        ggml_backend_t src = nullptr, dst = nullptr;
+        {
+            ScopedRank scope(g->rank);
+            if (!ensure_backend()) return nullptr;
+            src = graph_backend(g);
+        }
+        {
+            ScopedRank scope(target_rank);
+            if (!ensure_backend()) return nullptr;
+            dst = g_backend;
+        }
+        void* rows = tsg_cuda_rows_hand_off(src, g->outputs[static_cast<std::size_t>(output)].tensor, dst, path);
+        if (rows == nullptr) set_last_error("graph builder: no device memory for a stage's handed rows.");
+        // A one-shot graph's kept output is in the device's shared compute memory: the next one-shot graph there waits for this
+        // copy out of it before uploading into that memory.
+        else if (!g->replayable) tsg_cuda_oneshot_mark(src);
+        else
+        {
+            // A graph that replays keeps its own memory, where the kept output may sit in an input's after the input's last
+            // read: its next run waits for this copy (not only for its own end) before its uploads rewrite that memory.
+            g->upload_fence = tsg_cuda_upload_fence(src, g->upload_fence);
+            g->async_pending = true;
+        }
+        return rows;
+#else
+        (void) g; (void) output; (void) target_rank; (void) path;
+        return nullptr;
+#endif
+    }
+    catch (const std::exception& ex)
+    {
+        set_last_error(ex.what());
+        return nullptr;
+    }
+}
+
+// Runs whose input names `token` (host bytes) take `rows` instead, device to device (until unregistered).
+TSG_EXPORT int TSGgml_DeviceRowsRegister(void* rows, const void* token)
+{
+    if (rows == nullptr || token == nullptr) return 0;
+    std::lock_guard<std::mutex> lk(g_device_rows_mu);
+    g_device_rows[token] = rows;
+    return 1;
+}
+
+TSG_EXPORT void TSGgml_DeviceRowsUnregister(const void* token)
+{
+    std::lock_guard<std::mutex> lk(g_device_rows_mu);
+    g_device_rows.erase(token);
+}
+
+// The rows on the host (a read of a handed tensor): waits for their copy.
+TSG_EXPORT int TSGgml_DeviceRowsDownload(void* rows, void* host, std::int64_t bytes)
+{
+#if defined(TSG_GGML_USE_CUDA)
+    if (rows == nullptr || host == nullptr || bytes <= 0) return 0;
+    try { tsg_cuda_rows_download(rows, host, static_cast<std::size_t>(bytes)); return 1; }
+    catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
+#else
+    (void) rows; (void) host; (void) bytes;
+    return 0;
+#endif
+}
+
+TSG_EXPORT void TSGgml_DeviceRowsFree(void* rows)
+{
+#if defined(TSG_GGML_USE_CUDA)
+    if (rows != nullptr) tsg_cuda_rows_free(rows);
+#else
+    (void) rows;
+#endif
+}
+
 // The graph op schema this library was built from (tsg_graph_ops.g.h): the managed side compares it with its own
 // (TensorSharp.Graph.GraphOpSchema) when the GGML backend initializes and refuses a mismatch.
 TSG_EXPORT const char* TSGgml_GraphSchemaHash()
@@ -3788,11 +4030,20 @@ namespace
                 if (std::uint8_t* at = stage(leaf.tensor)) std::memcpy(at, resolve_upload_source(leaf.data), leaf.bytes);
                 else ggml_backend_tensor_set(leaf.tensor, resolve_upload_source(leaf.data), 0, leaf.bytes);
             }
+        std::vector<std::pair<ggml_tensor*, void*>> on_device;
         for (int i = 0; i < ninputs; i++)
         {
             ggml_tensor* t = node_at(g, inputs[i]);
             const std::size_t n = std::min(static_cast<std::size_t>(input_bytes[i]), ggml_nbytes(t));
             if (input_data[i] == nullptr || n == 0 || t->buffer == nullptr) continue;
+#if defined(TSG_GGML_USE_CUDA)
+            if (g_backend_type == BACKEND_TYPE_CUDA)
+                if (void* rows = device_rows_for(input_data[i]))
+                {
+                    on_device.emplace_back(t, rows);
+                    continue;
+                }
+#endif
             if (std::uint8_t* at = stage(t)) std::memcpy(at, input_data[i], n);
             else ggml_backend_tensor_set(t, input_data[i], 0, n);
         }
@@ -3815,13 +4066,21 @@ namespace
             if (!given && !h->filled)
                 throw std::runtime_error("graph builder: a served region's segment table input was not given");
         }
-        if (g->packed_span == nullptr) return;
-        // On CUDA the copy is queued on the stream the graph runs on, ahead of it; the block is written again only at a
-        // later run, after this one's end synchronized the device (a graph that replays always does).
-        if (g_backend_type == BACKEND_TYPE_CUDA && g->packed_stage_pageable.empty())
-            ggml_backend_tensor_set_async(graph_backend(g), g->packed_span, g->packed_stage, 0, ggml_nbytes(g->packed_span));
-        else
-            ggml_backend_tensor_set(g->packed_span, g->packed_stage, 0, ggml_nbytes(g->packed_span));
+        if (g->packed_span != nullptr)
+        {
+            // On CUDA the copy is queued on the stream the graph runs on, ahead of it; the block is written again only at a
+            // later run, after this one's end synchronized the device (a graph that replays always does).
+            if (g_backend_type == BACKEND_TYPE_CUDA && g->packed_stage_pageable.empty())
+                ggml_backend_tensor_set_async(graph_backend(g), g->packed_span, g->packed_stage, 0, ggml_nbytes(g->packed_span));
+            else
+                ggml_backend_tensor_set(g->packed_span, g->packed_stage, 0, ggml_nbytes(g->packed_span));
+        }
+#if defined(TSG_GGML_USE_CUDA)
+        // Handed rows after the staged block (which also spans their leaves), on the graph's stream behind their copy.
+        for (const auto& [t, rows] : on_device)
+            if (!tsg_cuda_rows_bind(rows, graph_backend(g), t))
+                throw std::runtime_error("graph builder: handed rows are not on this graph's device");
+#endif
     }
 }
 
@@ -3869,6 +4128,19 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
 
         // Device work queued by earlier calls may still read or write these host buffers.
         host_read_barrier();
+        if (g->async_pending)
+        {
+#if defined(TSG_GGML_USE_CUDA)
+            if (g_backend_type == BACKEND_TYPE_CUDA) tsg_cuda_fence_wait(g->upload_fence);
+            else
+#endif
+                sync_backend(graph_backend(g));
+            g->async_pending = false;
+        }
+#if defined(TSG_GGML_USE_CUDA)
+        // A one-shot graph's inputs go into the device's shared compute memory: queued work still in it lands first.
+        if (g_backend_type == BACKEND_TYPE_CUDA && !g->replayable) tsg_cuda_oneshot_wait(graph_backend(g));
+#endif
         upload_run_inputs(g, inputs, input_data, input_bytes, ninputs);
         if (g_backend_type == BACKEND_TYPE_CPU) tsg::cpu_pools_select(g_backend, g->product_rows);
         // Its computes (segments, profiled nodes) keep that pool (tsg::compute_graph would pick one per segment).
@@ -3986,13 +4258,16 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             set_last_error("graph builder: backend graph execution failed.");
             return 0;
         }
-        bool host_results = false;
+        bool host_results = false, kept = false;
         for (const Output& o : g->outputs)
-            if (o.data != nullptr)
+        {
+            kept |= o.kept;
+            if (o.data != nullptr && !o.kept)
             {
                 ggml_backend_tensor_get_async(graph_backend(g), o.tensor, o.data, 0, o.bytes);
                 host_results = true;
             }
+        }
         for (GreedyHead& h : g->greedy)
             if (h.out != nullptr)
             {
@@ -4007,6 +4282,19 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
                 ggml_backend_tensor_get_async(graph_backend(g), leaf.tensor, leaf.data, 0, leaf.bytes);
                 host_results = true;
             }
+#if defined(TSG_GGML_USE_CUDA)
+        // A stage whose rows go on as kept outputs and that hands the host nothing else returns with its work queued: the next
+        // stage's graph takes the rows on its device behind it (TSGgml_GraphHandOff), so the host launches it while this one runs.
+        if (kept && !host_results && g_backend_type == BACKEND_TYPE_CUDA && g->host_moe.empty() && !graph_node_profile_enabled())
+        {
+            // The staged inputs' upload was queued ahead of the graph: its end is where the block may be written again.
+            g->upload_fence = tsg_cuda_upload_fence(graph_backend(g), g->upload_fence);
+            g->async_pending = true;
+            if (!g->replayable) tsg_cuda_oneshot_mark(graph_backend(g));
+            clear_last_error();
+            return 1;
+        }
+#endif
         if (!host_results && !g->replayable && g->host_moe.empty() && !graph_node_profile_enabled()
             && g_overlap_steps.load(std::memory_order_acquire) > 0)
         {
@@ -4072,6 +4360,19 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
                 return 0;
             }
             g->runs++;
+            // As TSGgml_GraphRun: work this graph left queued (its last run, a hand-off copy out of it) lands before its uploads.
+            if (g->async_pending)
+            {
+#if defined(TSG_GGML_USE_CUDA)
+                if (g_backend_type == BACKEND_TYPE_CUDA) tsg_cuda_fence_wait(g->upload_fence);
+                else
+#endif
+                    sync_backend(graph_backend(g));
+                g->async_pending = false;
+            }
+#if defined(TSG_GGML_USE_CUDA)
+            if (g_backend_type == BACKEND_TYPE_CUDA && !g->replayable) tsg_cuda_oneshot_wait(graph_backend(g));
+#endif
             upload_run_inputs(g, inputs[r], input_data[r], input_bytes[r], ninputs[r]);
             tsg::TpRankPlan& plan = plans[static_cast<std::size_t>(r)];
             plan.backend = graph_backend(g);
@@ -4096,14 +4397,52 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
             plan.ar_layout = g->tp_layouts;
             if (!tsg::tp_plan_segments(plan, g->tp_partials)) return 0;
             for (const Output& o : g->outputs)
-                if (o.data != nullptr)
+                if (o.data != nullptr && !o.kept)
                     plan.extra_out.push_back({ o.tensor, o.data, static_cast<std::size_t>(o.bytes) });
             for (const Leaf& leaf : g->leaves)
                 if (leaf.role == LEAF_STATE && leaf.uploaded && leaf.data != nullptr && leaf.tensor->buffer != nullptr)
                     plan.extra_out.push_back({ leaf.tensor, leaf.data, leaf.bytes });
             plan_ptrs[static_cast<std::size_t>(r)] = &plan;
         }
-        if (!tsg::tp_execute_plans(plan_ptrs.data(), nranks)) return 0;
+        // Whole-layer stages (a pipelined prompt's wavefront: one segment a graph, nothing summed between the devices): each
+        // device's graph is submitted from a thread of its own. From one thread, a stage graph with more kernels than a
+        // device's launch queue holds kept the host waiting in cudaLaunchKernel on that device while the next stage's device
+        // had nothing yet (nsys, a 4K V4.1 prompt over four A40s: 2.75 s of 5.3 s in launches, the devices taking turns).
+        bool stages = nranks > 1 && g_backend_type == BACKEND_TYPE_CUDA;
+        for (int r = 0; r < nranks && stages; r++)
+        {
+            auto* g = static_cast<TsgGraph*>(handles[r]);
+            stages = plans[static_cast<std::size_t>(r)].seg_end.size() == 1 && g->tp_partials.empty() && g->host_moe.empty();
+        }
+        if (stages)
+        {
+            std::vector<std::string> errors(static_cast<std::size_t>(nranks));
+            std::vector<char> done(static_cast<std::size_t>(nranks), 0);
+            std::vector<std::thread> threads;
+            threads.reserve(static_cast<std::size_t>(nranks));
+            for (int r = 0; r < nranks; r++)
+                threads.emplace_back([&, r]()
+                {
+                    // Nothing may leave the thread (an exception there would end the process).
+                    try
+                    {
+                        ScopedRank scope(base + r);
+                        tsg::TpRankPlan* one = plan_ptrs[static_cast<std::size_t>(r)];
+                        if (tsg::tp_execute_plans(&one, 1)) done[static_cast<std::size_t>(r)] = 1;
+                        else errors[static_cast<std::size_t>(r)] = tsg::g_last_error;
+                    }
+                    catch (const std::exception& ex) { errors[static_cast<std::size_t>(r)] = ex.what(); }
+                    catch (...) { errors[static_cast<std::size_t>(r)] = "an unknown exception"; }
+                });
+            for (std::thread& t : threads) t.join();
+            for (int r = 0; r < nranks; r++)
+                if (!done[static_cast<std::size_t>(r)])
+                {
+                    set_last_error("stage " + std::to_string(r) + ": " + errors[static_cast<std::size_t>(r)]);
+                    return 0;
+                }
+        }
+        else if (!tsg::tp_execute_plans(plan_ptrs.data(), nranks)) return 0;
         for (int r = 0; r < nranks; r++)
         {
             auto* g = static_cast<TsgGraph*>(handles[r]);

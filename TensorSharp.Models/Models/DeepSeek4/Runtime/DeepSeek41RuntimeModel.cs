@@ -284,12 +284,21 @@ namespace TensorSharp.Models
             public readonly Dictionary<(int Layer, int Sequence), int> Selections = new();
             public readonly Dictionary<int, int> Candidates = new();
 
-            /// <summary>The KV-source writes: the source, the sequence, its cache rows, and the rows' compressed keys [head, n] and
-            /// indexer keys [indexer dim, n].</summary>
-            public readonly List<(int Source, int Sequence, int[] Rows, int Compressed, int Indexer)> Writes = new();
+            /// <summary>The selections' picks [top-k, count] (I32) by (index source, sequence).</summary>
+            public readonly Dictionary<(int Layer, int Sequence), int> Picks = new();
 
-            /// <summary>What the step's stage received (the stage extra; the carry's index part) and the last layer it emitted.</summary>
+            /// <summary>The candidate source's pooled block scores [blocks, count] by sequence, for the later stages of a layer split
+            /// whose index layers it masks (handed on with the stage extra, DeepSeek41RuntimeModel.Stages.cs).</summary>
+            public readonly Dictionary<int, (int Pooled, int Blocks)> Pooled = new();
+
+            /// <summary>The KV-source writes: the source, the sequence, its cache rows (at the step's current positions: an
+            /// advanced step asks again), and the rows' compressed keys [head, n] and indexer keys [indexer dim, n].</summary>
+            public readonly List<(int Source, int Sequence, int[] Rows, Func<int[]> RowsNow, int Compressed, int Indexer)> Writes = new();
+
+            /// <summary>What the step's stage received through the host (the stage extra) or on its device (the extra's input node
+            /// and layout); the carry's index part; and the last layer it emitted.</summary>
             public float[] ReceivedRows;
+            public (int Node, List<ExtraGroup> Layout)? ReceivedDevice;
             public int CarriedQueries = -1, CarriedWeights = -1, LastLayer = -1;
         }
 

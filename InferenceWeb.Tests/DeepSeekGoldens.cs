@@ -71,6 +71,8 @@ internal static class DeepSeekGoldens
         "v41-f32-dflash" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false, dsparkTarget: true),
         // Serving checks only (not a goldens fixture): the 1017's BF16 compressors and indexer projections.
         "v41-bf16" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, bf16Sparse: true),
+        // Layer-split checks only: seven layers whose ratio-1 KV source is read two stages on (Dsv41PrefillSplitFixture.Geometry.Span).
+        "v41-span" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, geometry: Dsv41PrefillSplitFixture.Geometry.Span),
         "v41v" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: true, vision: true),
         _ => throw new ArgumentOutOfRangeException(nameof(fixture)),
     };

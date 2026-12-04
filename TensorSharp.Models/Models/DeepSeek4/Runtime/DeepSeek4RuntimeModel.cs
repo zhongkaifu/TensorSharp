@@ -70,6 +70,8 @@ namespace TensorSharp.Models
 
         /// <summary>The hyper-connection scales (<c>hc_*_scale</c>, three each) on the host: they are ops' scalars.</summary>
         private protected readonly Dictionary<string, float[]> _hcScales = new();
+        // A block's pre and post gate scales a column ([hc] of scale[0], [hc] of scale[1]), made once.
+        private readonly Dictionary<string, float[]> _hcGateScales = new();
 
         /// <summary>
         /// What V4 and V4.1 read alike: the architecture, the hyper-connections, the one K=V head, the low-rank query and
@@ -282,6 +284,20 @@ namespace TensorSharp.Models
         {
             string name = LayerName(layer, "attn_output_a.weight");
             int groupDim = Config.NumHeads / _oGroups * _headDim;
+            // ggml_cuda, one device a stage: a quantized LoRA stays one weight (preloaded whole) for its one batched product
+            // (EmitAttentionOutput); tensor-parallel ranks and the other backends take the groups as weights of their own.
+            if (_backend == BackendType.GgmlCuda && Mesh.TensorParallel <= 1 && _quantWeights.TryGetValue(name, out QuantizedWeight whole))
+            {
+                // The loader keeps a 3-D tensor's second extent only ([group dim, rank]) over all its bytes: as one matrix it is
+                // [group dim, rank x groups] (the preload sizes the device tensor from these extents).
+                long wholeRows = whole.RawBytes / NativeDequant.RowSize(whole.GgmlType, whole.Ne0);
+                if (whole.Ne0 != groupDim || wholeRows != (long)_oLora * _oGroups)
+                    throw new NotSupportedException($"{Family}: {name} is [{whole.Ne0}, {wholeRows} rows], not [{groupDim}, {_oLora} x {_oGroups}].");
+                _quantWeights[name] = QuantizedWeight.CreateExternalView(whole.Data, whole.RawBytes, whole.GgmlType, whole.Ne0, wholeRows, whole);
+                _groupedOutputOwners.Add(whole);
+                _groupedOutputWhole.Add(layer);
+                return;
+            }
             if (_quantWeights.Remove(name, out QuantizedWeight q))
             {
                 long rows = q.RawBytes / NativeDequant.RowSize(q.GgmlType, q.Ne0);
@@ -313,6 +329,10 @@ namespace TensorSharp.Models
 
         private readonly List<QuantizedWeight> _groupedOutputOwners = new();
 
+        /// <summary>The layers whose quantized grouped output LoRA stays one weight ([group dim, rank x groups]) for its one
+        /// batched product (ggml_cuda, no tensor parallelism).</summary>
+        private readonly HashSet<int> _groupedOutputWhole = new();
+
         /// <summary>The hash layer's [vocab, K] expert ids (<c>ffn_gate_tid2eid</c>, I32).</summary>
         private unsafe int[] ReadTokenExperts(int layer)
         {
@@ -335,6 +355,7 @@ namespace TensorSharp.Models
             base.Dispose();
             foreach (QuantizedWeight q in _groupedOutputOwners) q.Dispose();
             _groupedOutputOwners.Clear();
+            _groupedOutputWhole.Clear();
         }
 
         // ---------------------------------------------------------------- hyper-connections
@@ -364,16 +385,23 @@ namespace TensorSharp.Models
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
             int rows = step.Rows, hc = _hc;
             int mixes = HcMixes(step, stream, LayerName(layer, $"hc_{part}_fn.weight"));                   // [(2 + hc) hc, rows]
-            float[] scale = _hcScales[LayerName(layer, $"hc_{part}_scale.weight")];
+            string scaleName = LayerName(layer, $"hc_{part}_scale.weight");
             int baseW = step.Weight(LayerName(layer, $"hc_{part}_base.weight"));
             const long f = sizeof(float);
             long width = (2 + hc) * hc;
-            int pre = step.View2(mixes, hc, rows, width * f, 0);
-            pre = step.Op(GraphOp.Add, step.Op(GraphOp.Scale, stackalloc[] { pre }, default, stackalloc[] { scale[0] }), step.View2(baseW, hc, 1, hc * f, 0));
-            pre = step.Op(GraphOp.ScaleBias, stackalloc[] { step.Op(GraphOp.Sigmoid, pre) }, default, stackalloc[] { 1f, _hcEps });
-            int post = step.View2(mixes, hc, rows, width * f, hc * f);
-            post = step.Op(GraphOp.Add, step.Op(GraphOp.Scale, stackalloc[] { post }, default, stackalloc[] { scale[1] }), step.View2(baseW, hc, 1, hc * f, hc * f));
-            post = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Sigmoid, post) }, default, stackalloc[] { 2f });
+            // The pre and post gates' logits (mixes [0, hc) and [hc, 2 hc)) together: each column times its gate's scale (the
+            // same product as scaling each gate alone), its base added, one sigmoid; then pre = sigmoid + eps, post = 2 sigmoid.
+            if (!_hcGateScales.TryGetValue(scaleName, out float[] gateScales))
+            {
+                float[] scale = _hcScales[scaleName];
+                gateScales = new float[2 * hc];
+                for (int i = 0; i < hc; i++) { gateScales[i] = scale[0]; gateScales[hc + i] = scale[1]; }
+                _hcGateScales[scaleName] = gateScales;
+            }
+            int gates = step.Op(GraphOp.Mul, step.View2(mixes, 2 * hc, rows, width * f, 0), step.ConstantInputF32(gateScales, 2 * hc, 1));
+            gates = step.Op(GraphOp.Sigmoid, step.Op(GraphOp.Add, gates, step.View2(baseW, 2 * hc, 1, 2 * hc * f, 0)));   // [2 hc, rows]
+            int pre = step.Op(GraphOp.ScaleBias, stackalloc[] { step.View2(gates, hc, rows, 2 * hc * f, 0) }, default, stackalloc[] { 1f, _hcEps });
+            int post = step.Op(GraphOp.Scale, stackalloc[] { step.View2(gates, hc, rows, 2 * hc * f, hc * f) }, default, stackalloc[] { 2f });
             int comb = HcComb(step, mixes, step.Weight(LayerName(layer, $"hc_{part}_scale.weight")), baseW);   // [hc, hc, rows]
             // The post gate and stream mix this block's input made, for its output (the context the runtime passes back).
             context = comb;
@@ -410,6 +438,30 @@ namespace TensorSharp.Models
             => new(GraphMoeGating.SqrtSoftplus, layer < _hashLayers ? null : LayerName(layer, "exp_probs_b.bias"),
                 GivenRoutes: layer < _hashLayers, WeightScale: _expertWeightsScale is 0f ? 1f : _expertWeightsScale);
 
+        /// <summary>ggml_cuda: ggml-cuda's fusions (its top-k MoE kernel, the GLU products, the experts' weighted sum) get the
+        /// allocation dependencies they need in prompt steps too.</summary>
+        protected override bool GgmlCudaBackendFusions => _backend == BackendType.GgmlCuda;
+
+        /// <summary>ggml_cuda: a pipelined prompt's chunks of 512 rows (a prompt step's most; the runtime's default is 256). A
+        /// chunk's routed-expert products spread its rows over 384 experts, top 6: at 256 rows a 4K V4.1 prompt ran 2,117 MMQ
+        /// products (the legacy's 512-row ubatches 1,108) for 0.8 s more of them on its two busy stages (nsys, four A40s).</summary>
+        protected override int PipelinedPromptChunkRows => _backend == BackendType.GgmlCuda ? 512 : 0;
+
+        /// <summary>
+        /// On ggml_cuda the route weights' chain goes into the graph before the experts that read the routes: ggml builds a graph
+        /// from its outputs depth-first, and the experts' products reach the routes first (softplus, sqrt, bias, argsort, view,
+        /// the experts...), so ggml-cuda's top-k MoE fusion, which matches llama.cpp's order (softplus, sqrt, reshape, bias,
+        /// argsort, view, get_rows, the normalization, the scale), never saw its chain. Not for a step whose rows rank with
+        /// their own biases ([E, rows]: V4.1's image rows): the fused kernel reads one bias a expert.
+        /// </summary>
+        protected override void EmitRouter(GraphStep step, int layer, int x, int logits, in ExpertRouter router, out int selected, out int weights)
+        {
+            base.EmitRouter(step, layer, x, logits, router, out selected, out weights);
+            if (_backend == BackendType.GgmlCuda && !router.GivenRoutes && !IsExpertLayerOffloaded(layer)
+                && !(step.InjectedRows is { } rows && Array.IndexOf(rows, true) >= 0))
+                step.Effect(weights);
+        }
+
         protected override float ExpertSwigluLimit(int layer) => ClampOf(_clampExp, layer);
 
         protected override float SharedExpertSwigluLimit(int layer) => ClampOf(_clampShared, layer);
@@ -417,20 +469,24 @@ namespace TensorSharp.Models
         /// <summary>A hash-routed layer's routes: each row's experts by its token id (<c>ffn_gate_tid2eid</c>).</summary>
         protected override int EmitGivenRoutes(GraphStep step, int layer)
         {
-            int[] tokens = StepTokens;
-            if (tokens == null || tokens.Length != step.Rows)
-                throw new NotSupportedException($"{Family} layer {layer} routes by token id and needs the step's {step.Rows} tokens.");
             int[] table = _tokenExperts[layer];
-            int k = ExpertsUsed, vocab = table.Length / k;
-            var ids = new int[(long)k * step.Rows];
-            for (int r = 0; r < step.Rows; r++)
+            int k = ExpertsUsed, vocab = table.Length / k, rows = step.Rows;
+            // An advanced decode step routes its new tokens (StepTokens is the step being run's).
+            return Follow(step, () =>
             {
-                int t = tokens[r];
-                if ((uint)t >= (uint)vocab)
-                    throw new InvalidOperationException($"{Family} layer {layer}: token {t} is outside the hash table's {vocab} rows.");
-                Array.Copy(table, (long)t * k, ids, (long)r * k, k);
-            }
-            return step.InputI32(ids, k, step.Rows);
+                int[] tokens = StepTokens;
+                if (tokens == null || tokens.Length != rows)
+                    throw new NotSupportedException($"{Family} layer {layer} routes by token id and needs the step's {rows} tokens.");
+                var ids = new int[(long)k * rows];
+                for (int r = 0; r < rows; r++)
+                {
+                    int t = tokens[r];
+                    if ((uint)t >= (uint)vocab)
+                        throw new InvalidOperationException($"{Family} layer {layer}: token {t} is outside the hash table's {vocab} rows.");
+                    Array.Copy(table, (long)t * k, ids, (long)r * k, k);
+                }
+                return ids;
+            }, k, rows);
         }
     }
 }

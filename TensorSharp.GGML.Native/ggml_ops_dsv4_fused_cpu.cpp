@@ -486,6 +486,57 @@ static void tsg_graph_cpu_pool_max(ggml_tensor * dst, const tsg_dsv4_fused_desc 
     }
 }
 
+// TSG_GRAPH_ROWS_PRODUCT's order on the host (the CUDA kernel's, bit for bit: fmaf in each lane, plain adds after).
+static inline float tsg_rows_weight(const char * w, int type, int64_t k)
+{
+    if (type == GGML_TYPE_F32) return ((const float *) w)[k];
+    if (type == GGML_TYPE_F16) return ggml_fp16_to_fp32(((const ggml_fp16_t *) w)[k]);
+    uint32_t bits = uint32_t(((const uint16_t *) w)[k]) << 16;
+    float v;
+    std::memcpy(&v, &bits, sizeof v);
+    return v;
+}
+
+static void tsg_graph_cpu_rows_product(ggml_tensor * dst, const tsg_dsv4_fused_desc * d, int ith, int nth)
+{
+    const ggml_tensor * w = dst->src[0], * x = dst->src[1];
+    const int64_t k = w->ne[0], n = w->ne[1], c = x->ne[1], part = d->i0;
+    GGML_ASSERT(part > 0 && x->ne[0] == k && x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16);
+    GGML_ASSERT(w->nb[0] == ggml_type_size(w->type) && ggml_is_contiguous(x) && ggml_is_contiguous(dst));
+    const int64_t parts = tsg_rows_product_parts(k, part);
+    GGML_ASSERT(ggml_nelements(dst) >= n * c * (parts > 1 ? parts + 1 : 1));
+    const float * xs = (const float *) x->data;
+    float * out = (float *) dst->data;
+    for (int64_t index = ith; index < n * c; index += nth)
+    {
+        const int64_t o = index % n, col = index / n;
+        const char * wr = (const char *) w->data + o * w->nb[1];
+        const float * xc = xs + col * k;
+        float total = 0.0f;
+        for (int64_t p = 0; p < parts; ++p)
+        {
+            const int64_t begin = p * part, end = std::min(k, begin + part);
+            float lane[32];
+            for (int l = 0; l < 32; ++l)
+            {
+                float acc = 0.0f;
+                for (int64_t i = begin + 2 * l; i < end; i += 64)
+                {
+                    acc = fmaf(tsg_rows_weight(wr, w->type, i), xc[i], acc);
+                    if (i + 1 < end) acc = fmaf(tsg_rows_weight(wr, w->type, i + 1), xc[i + 1], acc);
+                }
+                lane[l] = acc;
+            }
+            for (int shift = 16; shift > 0; shift /= 2)
+                for (int l = 0; l < shift; ++l) lane[l] = lane[l] + lane[l + shift];
+            if (parts > 1) out[n * c * (p + 1) + index] = lane[0];
+            total = p == 0 ? lane[0] : total + lane[0];
+        }
+        out[index] = total;
+    }
+}
+
 static void tsg_dsv41_cpu_candidate_mask(ggml_tensor * dst, const tsg_dsv4_fused_desc * d, int ith, int nth)
 {
     const ggml_tensor * scores = dst->src[0], * selected = dst->src[1];
@@ -518,6 +569,7 @@ void tsg_dsv4_fused_cpu(ggml_tensor * dst, int ith, int nth, void * userdata)
     // V4 kernels' single-worker behavior unchanged.
     if (d->kind == TSG_DSV41_FUSED_QUANT || d->kind == TSG_GRAPH_QUANT_ROUND) { tsg_dsv41_cpu_quant(dst, d, ith, nth); return; }
     if (d->kind == TSG_GRAPH_POOL_MAX_1D) { tsg_graph_cpu_pool_max(dst, d, ith, nth); return; }
+    if (d->kind == TSG_GRAPH_ROWS_PRODUCT) { tsg_graph_cpu_rows_product(dst, d, ith, nth); return; }
     if (d->kind == TSG_DSV41_CANDIDATE_SCORES) { tsg_dsv41_cpu_candidate_scores(dst, d, ith, nth); return; }
     if (d->kind == TSG_DSV41_CANDIDATE_MASK) { tsg_dsv41_cpu_candidate_mask(dst, d, ith, nth); return; }
     if (ith != 0) return;

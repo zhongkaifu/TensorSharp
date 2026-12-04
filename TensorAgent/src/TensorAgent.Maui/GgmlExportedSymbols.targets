@@ -68,6 +68,10 @@
     <ReferenceNativeSymbol Include="TSGgml_DequantizeToF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DeviceCopyCacheResidentBytes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DeviceMemoryInfo" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_DeviceRowsDownload" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_DeviceRowsFree" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_DeviceRowsRegister" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_DeviceRowsUnregister" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DirectReadRegister" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DirectReadSupported" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DirectReadUnregister" SymbolType="Function" />
@@ -185,6 +189,8 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphFree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphFusedBegin" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphFusedEnd" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphHandOff" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphKeepOutputs" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLeaf" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLeafIsResident" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphOp" SymbolType="Function" />

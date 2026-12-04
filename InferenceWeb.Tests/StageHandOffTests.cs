@@ -85,6 +85,23 @@ public sealed class StageHandOffTests : IDisposable
     public void HandingStageRowsOverOnTwoCudaGpusIsTheHostsHandOffBitForBit(string family, bool pipelined)
         => Compare(family, 2, pipelined, BackendType.Cuda);
 
+    /// <summary>On two GPUs through ggml_cuda: each stage's kept rows go to the next stage's device as a copy ordered on the two
+    /// devices' streams (TSGgml_GraphHandOff), which the next graph copies into its input; a stage that hands the host nothing
+    /// else returns with its work queued.</summary>
+    /// <remarks>
+    /// Every pair goes through the page-locked buffer (ggml_cuda's links never enable peer access); decode steps replay their
+    /// captured graphs natively (no recordings).</remarks>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [MemberData(nameof(CudaCases))]
+    public void HandingStageRowsOverOnTwoGgmlCudaGpusIsTheHostsHandOffBitForBit(string family, bool pipelined)
+        => Compare(family, 2, pipelined, BackendType.GgmlCuda);
+
+    /// <summary>The same over three ggml_cuda stages (two boundaries; Gemma 4's carry crossing both).</summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 3)]
+    [MemberData(nameof(CudaCases))]
+    public void HandingStageRowsOverOnThreeGgmlCudaGpusIsTheHostsHandOffBitForBit(string family, bool pipelined)
+        => Compare(family, 3, pipelined, BackendType.GgmlCuda);
+
     /// <summary>The same through the page-locked buffer on a pair that copies peer to peer (forced; elsewhere it is the path).</summary>
     [MultiCudaTheory(2)]
     [InlineData("mistral3", true)]
@@ -125,9 +142,10 @@ public sealed class StageHandOffTests : IDisposable
             Assert.Equal(0, d.SameDeviceHandOffBytes);
             if (staged) Assert.Equal(h.HostHandOffBytes, d.StagedHandOffBytes);
             // Decode steps record per stage and replay as they did: the replays' rows went over on the devices too (the
-            // mistral3 fixture's 16-value heads take no recorded attention, so its steps run as their plans).
+            // mistral3 fixture's 16-value heads take no recorded attention, so its steps run as their plans). (ggml_cuda's
+            // decode steps replay their captured graphs natively: no recordings.)
             Assert.Equal(host.RecordedReplays, device.RecordedReplays);
-            if (family != "mistral3") Assert.True(device.RecordedReplays > 0, "no stage's decode step replayed a recording");
+            if (family != "mistral3" && backend == BackendType.Cuda) Assert.True(device.RecordedReplays > 0, "no stage's decode step replayed a recording");
         }
         // Nothing ran on the host that the placement did not ask for.
         Assert.False(d.Paths.AnyFallback, d.Paths.LastFallback);

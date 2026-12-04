@@ -43,10 +43,14 @@
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"   // ggml_backend_cuda_context (stream access)
 
+#include <algorithm>
 #include <atomic>
+#include <climits>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 bool tsg_dsv4_cuda_supports_native_bf16(ggml_backend_t backend) {
     if (!ggml_backend_is_cuda(backend)) return false;
@@ -589,10 +593,399 @@ static __global__ void tsg_graph_pool_max_f32(const float * x, const int32_t * p
     output[index] = pins != nullptr && pins[row] >= 0 && block == pins[row] / block_size ? INFINITY : best;
 }
 
+// GraphOp.MulMat at GraphProductPrecision.ExactRows (TSG_GRAPH_ROWS_PRODUCT): y[o, c] = sum_k w[o, k] x[k, c] in one fixed
+// order whatever the columns (ggml_ops_dsv4_fused.h): K in parts (blockIdx.z); in a part lane l sums its pairs k = 2l, 2l + 1,
+// 2l + 64, ... with fmaf, the lanes then by shuffle-down halving; the parts' sums in order (tsg_rows_product_finish). A block
+// is 8 warps, each warp ROWS weight rows, over a tile of COLS columns staged in shared memory 64 inputs at a time: each
+// weight is read once a tile. ROWS and COLS only pick the launch, never the order (the tests compare widths bit for bit).
+static __device__ __forceinline__ float tsg_rows_load(const char * w, int type, int64_t k) {
+    if (type == GGML_TYPE_F32) return reinterpret_cast<const float *>(w)[k];
+    if (type == GGML_TYPE_F16) return __half2float(reinterpret_cast<const half *>(w)[k]);
+    return __uint_as_float(uint32_t(reinterpret_cast<const uint16_t *>(w)[k]) << 16);
+}
+
+template <int ROWS, int COLS>
+static __global__ __launch_bounds__(256) void tsg_rows_product_part(const char * w, size_t w_row, int type, const float * x,
+        float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
+    __shared__ float xs[COLS][64];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t row0 = (int64_t(blockIdx.x) * 8 + warp) * ROWS, col0 = int64_t(blockIdx.y) * COLS;
+    const int64_t begin = int64_t(blockIdx.z) * part, end = begin + part < k ? begin + part : k;
+    const int cols = c - col0 < COLS ? int(c - col0) : COLS;
+    float acc[ROWS][COLS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) acc[r][j] = 0.0f;
+    for (int64_t k0 = begin; k0 < end; k0 += 64) {
+        for (int i = threadIdx.x; i < COLS * 64; i += 256) {
+            const int j = i / 64, kk = i % 64;
+            xs[j][kk] = j < cols && k0 + kk < end ? x[(col0 + j) * k + k0 + kk] : 0.0f;
+        }
+        __syncthreads();
+        const int64_t at = k0 + 2 * lane;
+        const bool first = at < end, second = at + 1 < end;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int64_t row = row0 + r;
+            if (row >= n || !first) continue;
+            const char * wr = w + row * w_row;
+            const float w0 = tsg_rows_load(wr, type, at);
+            const float w1 = second ? tsg_rows_load(wr, type, at + 1) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                if (j >= cols) break;
+                acc[r][j] = fmaf(w0, xs[j][2 * lane], acc[r][j]);
+                if (second) acc[r][j] = fmaf(w1, xs[j][2 * lane + 1], acc[r][j]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) {
+            float v = acc[r][j];
+            for (int shift = 16; shift > 0; shift /= 2) v += __shfl_down_sync(0xffffffff, v, shift);
+            const int64_t row = row0 + r;
+            if (lane == 0 && row < n && j < cols) out[int64_t(blockIdx.z) * part_stride + (col0 + j) * n + row] = v;
+        }
+}
+
+// The same order for a few columns (decode rows): a warp a weight row and part, no shared tile (no barrier between the
+// lanes' steps), the columns read through the read-only cache, the lanes' loads unrolled ahead of their FMA chains. A lane's
+// pair is one load where K is even (a float2 of F32 weights, 32 bits of F16/BF16; the columns' pairs as float2); four rows a
+// block, so a product of few rows still spreads over the SMs.
+#define TSG_ROWS_NARROW_ROWS 4
+
+static __device__ __forceinline__ float2 tsg_rows_load_pair(const char * w, int type, int64_t k) {
+    if (type == GGML_TYPE_F32) return *reinterpret_cast<const float2 *>(w + k * 4);
+    const uint32_t bits = *reinterpret_cast<const uint32_t *>(w + k * 2);
+    if (type == GGML_TYPE_F16) {
+        const half2 h = *reinterpret_cast<const half2 *>(&bits);
+        return __half22float2(h);
+    }
+    return make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000u));
+}
+
+// A warp's sums over one part [begin, end) of weight row wr (a lane's fmaf chain over its pairs, then the shuffle tree): lane 0
+// holds each column's sum.
+template <int COLS, bool PAIRS>
+static __device__ __forceinline__ void tsg_rows_narrow_part(const char * wr, int type, const float * x, int64_t k, int64_t c,
+        int64_t begin, int64_t end, int lane, float (&acc)[COLS]) {
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) acc[j] = 0.0f;
+    if constexpr (PAIRS) {
+        // K even: every pair is whole (begin and the stride are even).
+        if (end - begin == 2048) {
+            // A whole part: the lane's 32 weight pairs loaded before its chain (all in flight at once; a lane's FMAs keep their
+            // order, so the same values). A decode step's 24 hyper-connection mixes over 20,480 inputs had taken 13 us a launch
+            // against the legacy's 7 at the loop's eight loads in flight.
+            float2 wv[32];
+#pragma unroll
+            for (int i = 0; i < 32; ++i) wv[i] = tsg_rows_load_pair(wr, type, begin + 2 * lane + 64 * i);
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                const int64_t at = begin + 2 * lane + 64 * i;
+#pragma unroll
+                for (int j = 0; j < COLS; ++j) {
+                    if (j >= c) break;
+                    const float2 xp = __ldg(reinterpret_cast<const float2 *>(x + j * k + at));
+                    acc[j] = fmaf(wv[i].x, xp.x, acc[j]);
+                    acc[j] = fmaf(wv[i].y, xp.y, acc[j]);
+                }
+            }
+        } else {
+#pragma unroll 8
+            for (int64_t at = begin + 2 * lane; at < end; at += 64) {
+                const float2 wp = tsg_rows_load_pair(wr, type, at);
+#pragma unroll
+                for (int j = 0; j < COLS; ++j) {
+                    if (j >= c) break;
+                    const float2 xp = __ldg(reinterpret_cast<const float2 *>(x + j * k + at));
+                    acc[j] = fmaf(wp.x, xp.x, acc[j]);
+                    acc[j] = fmaf(wp.y, xp.y, acc[j]);
+                }
+            }
+        }
+    } else {
+#pragma unroll 4
+        for (int64_t at = begin + 2 * lane; at < end; at += 64) {
+            const bool second = at + 1 < end;
+            const float w0 = tsg_rows_load(wr, type, at);
+            const float w1 = second ? tsg_rows_load(wr, type, at + 1) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                if (j >= c) break;
+                acc[j] = fmaf(w0, __ldg(x + j * k + at), acc[j]);
+                if (second) acc[j] = fmaf(w1, __ldg(x + j * k + at + 1), acc[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < COLS; ++j)
+        for (int shift = 16; shift > 0; shift /= 2) acc[j] += __shfl_down_sync(0xffffffff, acc[j], shift);
+}
+
+template <int COLS, bool PAIRS>
+static __global__ __launch_bounds__(32 * TSG_ROWS_NARROW_ROWS) void tsg_rows_product_narrow(const char * w, size_t w_row, int type,
+        const float * x, float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
+    const int lane = threadIdx.x & 31;
+    const int64_t row = int64_t(blockIdx.x) * TSG_ROWS_NARROW_ROWS + (threadIdx.x >> 5);
+    if (row >= n) return;   // the whole warp
+    const int64_t begin = int64_t(blockIdx.z) * part, end = begin + part < k ? begin + part : k;
+    float acc[COLS];
+    tsg_rows_narrow_part<COLS, PAIRS>(w + row * w_row, type, x, k, c, begin, end, lane, acc);
+#pragma unroll
+    for (int j = 0; j < COLS; ++j)
+        if (lane == 0 && j < c) out[int64_t(blockIdx.z) * part_stride + j * n + row] = acc[j];
+}
+
+// The same for a row of 2 to 16 parts in one launch: a block a weight row, warp p its part p, then the parts' sums in order
+// (tsg_rows_product_finish's: total = part 0, total = total + part p) by one thread a column. No second launch and no
+// partial sums through global memory (a decode step's 24 hyper-connection mixes over 20,480 inputs are 10 parts).
+template <int COLS, bool PAIRS>
+static __global__ __launch_bounds__(512) void tsg_rows_product_narrow_whole(const char * w, size_t w_row, int type,
+        const float * x, float * out, int64_t k, int64_t n, int64_t c, int64_t part) {
+    __shared__ float sums[16][COLS];
+    const int lane = threadIdx.x & 31, p = threadIdx.x >> 5, parts = blockDim.x >> 5;
+    const int64_t row = blockIdx.x;
+    const int64_t begin = int64_t(p) * part, end = begin + part < k ? begin + part : k;
+    float acc[COLS];
+    tsg_rows_narrow_part<COLS, PAIRS>(w + row * w_row, type, x, k, c, begin, end, lane, acc);
+    if (lane == 0)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) sums[p][j] = acc[j];
+    __syncthreads();
+    if (threadIdx.x < c) {
+        const int j = threadIdx.x;
+        float total = sums[0][j];
+        for (int q = 1; q < parts; ++q) total = total + sums[q][j];
+        out[int64_t(j) * n + row] = total;
+    }
+}
+
+// The tiled kernel where K is even (prompt columns): the tile's inputs as pairs (float2: a lane's pair one conflict-free
+// shared read), a lane's weight pairs one load a row, four rows a warp, so each shared pair feeds eight FMAs. The order is
+// tsg_rows_product_part's (a lane's fmaf chain over its pairs, the shuffle tree, the parts in order): the same values.
+template <int ROWS, int COLS>
+static __global__ __launch_bounds__(256) void tsg_rows_product_pairs(const char * w, size_t w_row, int type, const float * x,
+        float * out, int64_t k, int64_t n, int64_t c, int64_t part, int64_t part_stride) {
+    __shared__ float2 xs[COLS][32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t row0 = (int64_t(blockIdx.x) * 8 + warp) * ROWS, col0 = int64_t(blockIdx.y) * COLS;
+    const int64_t begin = int64_t(blockIdx.z) * part, end = begin + part < k ? begin + part : k;
+    const int cols = c - col0 < COLS ? int(c - col0) : COLS;
+    float acc[ROWS][COLS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) acc[r][j] = 0.0f;
+    for (int64_t k0 = begin; k0 < end; k0 += 64) {
+        for (int i = threadIdx.x; i < COLS * 32; i += 256) {
+            const int j = i / 32, l = i % 32;
+            const int64_t at = k0 + 2 * l;
+            xs[j][l] = j < cols && at < end ? *reinterpret_cast<const float2 *>(x + (col0 + j) * k + at) : make_float2(0.0f, 0.0f);
+        }
+        __syncthreads();
+        const int64_t at = k0 + 2 * lane;
+        if (at < end) {   // K even: the pair is whole
+            float2 wp[ROWS];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+                wp[r] = row0 + r < n ? tsg_rows_load_pair(w + (row0 + r) * w_row, type, at) : make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                if (j >= cols) break;
+                const float2 xp = xs[j][lane];
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    acc[r][j] = fmaf(wp[r].x, xp.x, acc[r][j]);
+                    acc[r][j] = fmaf(wp[r].y, xp.y, acc[r][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) {
+            float v = acc[r][j];
+            for (int shift = 16; shift > 0; shift /= 2) v += __shfl_down_sync(0xffffffff, v, shift);
+            const int64_t row = row0 + r;
+            if (lane == 0 && row < n && j < cols) out[int64_t(blockIdx.z) * part_stride + (col0 + j) * n + row] = v;
+        }
+}
+
+// The parts' sums in order (more than one part): out[i] = part 0 + part 1 + ... (the parts follow the product).
+static __global__ void tsg_rows_product_finish(float * out, int64_t count, int64_t parts) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float total = out[count + i];
+    for (int64_t p = 1; p < parts; ++p) total = total + out[count * (p + 1) + i];
+    out[i] = total;
+}
+
+// TSG_GRAPH_TOP_K: one block a row. The i0-th largest value's key by a radix select (four 8-bit passes over the row, the keys
+// ordered as the floats: sign-flipped bits), then every larger key and the first equal ones in column order, then a bitonic
+// sort of those picks by key (descending) and column (ascending). The picks' order is fixed by the row alone. -0 and +0 are one
+// key: they compare equal as floats, so they tie (the lower column first) as in the stable order and ggml's argsort; with the
+// sign bit kept, +0 had come before every -0 (a selection whose k-th value is zero picked other columns).
+static __device__ __forceinline__ uint32_t tsg_top_k_key(float v) {
+    const uint32_t u = v == 0.0f ? 0u : __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+static __global__ __launch_bounds__(1024) void tsg_graph_top_k(const float * x, int32_t * dst, int64_t ncols, int k) {
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int warp_eq[32];
+    __shared__ uint32_t s_prefix, s_remaining;
+    __shared__ unsigned int s_count;
+    __shared__ uint32_t keys[TSG_TOP_K_MAX];
+    __shared__ int32_t ids[TSG_TOP_K_MAX];
+    const float * row = x + int64_t(blockIdx.x) * ncols;
+    const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5, warps = nt >> 5;
+    uint32_t prefix = 0, mask = 0, remaining = uint32_t(k);
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += nt) hist[i] = 0;
+        __syncthreads();
+        for (int64_t c = tid; c < ncols; c += nt) {
+            const uint32_t key = tsg_top_k_key(row[c]);
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t above = 0;
+            int b = 255;
+            for (; b > 0; --b) {
+                if (above + hist[b] >= remaining) break;
+                above += hist[b];
+            }
+            s_prefix = prefix | (uint32_t(b) << shift);
+            s_remaining = remaining - above;
+        }
+        __syncthreads();
+        prefix = s_prefix;
+        remaining = s_remaining;
+        mask |= 0xFFu << shift;
+    }
+    // prefix is the i0-th largest key; take every larger key and the first `remaining` keys equal to it.
+    if (tid == 0) s_count = 0;
+    __syncthreads();
+    unsigned int equal_before = 0;
+    for (int64_t c0 = 0; c0 < ncols; c0 += nt) {
+        const int64_t c = c0 + tid;
+        const uint32_t key = c < ncols ? tsg_top_k_key(row[c]) : 0u;
+        const bool above = c < ncols && key > prefix, equal = c < ncols && key == prefix;
+        const unsigned int ballot = __ballot_sync(0xffffffffu, equal);
+        if (lane == 0) warp_eq[warp] = __popc(ballot);
+        __syncthreads();
+        unsigned int rank = equal_before + __popc(ballot & ((1u << lane) - 1u)), chunk = 0;
+        for (int w = 0; w < warps; ++w) {
+            if (w < warp) rank += warp_eq[w];
+            chunk += warp_eq[w];
+        }
+        if (above || (equal && rank < remaining)) {
+            const unsigned int at = atomicAdd(&s_count, 1u);
+            keys[at] = key;
+            ids[at] = int32_t(c);
+        }
+        equal_before += chunk;
+        __syncthreads();
+    }
+    int n = 1;
+    while (n < k) n <<= 1;
+    for (int i = k + tid; i < n; i += nt) { keys[i] = 0u; ids[i] = INT_MAX; }
+    __syncthreads();
+    // Bitonic: ascending in "comes first" (the larger key, then the lower column).
+    for (int size = 2; size <= n; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < n; i += nt) {
+                const int j = i ^ stride;
+                if (j <= i) continue;
+                const bool first_j = keys[j] > keys[i] || (keys[j] == keys[i] && ids[j] < ids[i]);
+                const bool up = (i & size) == 0;
+                if (up ? first_j : !first_j) {
+                    const uint32_t tk = keys[i]; keys[i] = keys[j]; keys[j] = tk;
+                    const int32_t ti = ids[i]; ids[i] = ids[j]; ids[j] = ti;
+                }
+            }
+            __syncthreads();
+        }
+    for (int i = tid; i < k; i += nt) dst[int64_t(blockIdx.x) * k + i] = ids[i];
+}
+
+// ROWS 0: the narrow kernel (COLS columns at most, one tile); else the tiled one.
+template <int ROWS, int COLS>
+static void tsg_rows_product_launch(const char * w, size_t w_row, int type, const float * x, float * out, int64_t k, int64_t n,
+        int64_t c, int64_t part, cudaStream_t stream) {
+    const int64_t parts = tsg_rows_product_parts(k, part);
+    // One part writes the product itself; more write theirs after it (out + n c (p + 1)) for the finish.
+    float * target = parts > 1 ? out + n * c : out;
+    if constexpr (ROWS == 0) {
+        // Pairs as one load where K is even (and the rows and columns are 8-byte aligned, as ggml's tensors are).
+        const bool pairs = k % 2 == 0 && w_row % 8 == 0 && (reinterpret_cast<uintptr_t>(w) & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 7) == 0;
+        if (parts > 1 && parts <= 16) {
+            if (pairs)
+                tsg_rows_product_narrow_whole<COLS, true><<<unsigned(n), unsigned(32 * parts), 0, stream>>>(w, w_row, type, x, out, k, n, c, part);
+            else
+                tsg_rows_product_narrow_whole<COLS, false><<<unsigned(n), unsigned(32 * parts), 0, stream>>>(w, w_row, type, x, out, k, n, c, part);
+            return;
+        }
+        const dim3 grid(unsigned((n + TSG_ROWS_NARROW_ROWS - 1) / TSG_ROWS_NARROW_ROWS), 1u, unsigned(parts));
+        if (pairs)
+            tsg_rows_product_narrow<COLS, true><<<grid, 32 * TSG_ROWS_NARROW_ROWS, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+        else
+            tsg_rows_product_narrow<COLS, false><<<grid, 32 * TSG_ROWS_NARROW_ROWS, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+    } else {
+        const bool pairs = k % 2 == 0 && w_row % 8 == 0 && (reinterpret_cast<uintptr_t>(w) & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 7) == 0;
+        if (pairs) {
+            constexpr int PR = 4, PC = 16;
+            const dim3 grid(unsigned((n + 8 * PR - 1) / (8 * PR)), unsigned((c + PC - 1) / PC), unsigned(parts));
+            tsg_rows_product_pairs<PR, PC><<<grid, 256, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+        } else {
+            const dim3 grid(unsigned((n + 8 * ROWS - 1) / (8 * ROWS)), unsigned((c + COLS - 1) / COLS), unsigned(parts));
+            tsg_rows_product_part<ROWS, COLS><<<grid, 256, 0, stream>>>(w, w_row, type, x, target, k, n, c, part, n * c);
+        }
+    }
+    if (parts > 1)
+        tsg_rows_product_finish<<<unsigned((n * c + 255) / 256), 256, 0, stream>>>(out, n * c, parts);
+}
+
 static void tsg_dsv4_fused_launch(const tsg_dsv4_fused_desc * d, ggml_tensor * dst, cudaStream_t stream)
 {
     switch (d->kind)
     {
+        case TSG_GRAPH_ROWS_PRODUCT:
+        {
+            const ggml_tensor * w = dst->src[0], * x = dst->src[1];
+            const int64_t k = w->ne[0], n = w->ne[1], c = x->ne[1], part = d->i0;
+            GGML_ASSERT(part > 0 && part % 64 == 0 && x->ne[0] == k && x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+            GGML_ASSERT(w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16);
+            GGML_ASSERT(w->nb[0] == ggml_type_size(w->type) && ggml_is_contiguous(x) && ggml_is_contiguous(dst));
+            const int64_t parts = tsg_rows_product_parts(k, part);
+            GGML_ASSERT(ggml_nelements(dst) >= n * c * (parts > 1 ? parts + 1 : 1));
+            if (n == 0 || c == 0) break;
+            const char * wd = (const char *) w->data;
+            const float * xd = (const float *) x->data;
+            float * out = (float *) dst->data;
+            // Decode-class columns: a warp a row and part, no tile; wider: two rows a warp over tiles of 16 or 32 columns.
+            if (c == 1)       tsg_rows_product_launch<0, 1>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
+            else if (c <= 4)  tsg_rows_product_launch<0, 4>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
+            else if (c <= 16) tsg_rows_product_launch<2, 16>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
+            else              tsg_rows_product_launch<2, 32>(wd, w->nb[1], w->type, xd, out, k, n, c, part, stream);
+        } break;
+        case TSG_GRAPH_TOP_K:
+        {
+            const ggml_tensor * src = dst->src[0];
+            const int64_t ncols = src->ne[0], rows = ggml_nrows(src);
+            const int k = d->i0;
+            GGML_ASSERT(k >= 1 && k <= TSG_TOP_K_MAX && k <= ncols && src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32);
+            GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst) && dst->ne[0] == k && ggml_nrows(dst) == rows);
+            if (rows > 0)
+                tsg_graph_top_k<<<(unsigned) rows, 1024, 0, stream>>>((const float *) src->data, (int32_t *) dst->data, ncols, k);
+        } break;
         case TSG_GRAPH_POOL_MAX_1D:
         {
             const ggml_tensor * src = dst->src[0], * pins = dst->src[1];
@@ -1277,4 +1670,305 @@ ggml_backend_t tsg_dsv4_fused_backend_init(ggml_backend_t cuda_backend)
 ggml_backend_t tsg_dsv4_fused_backend_try_init(ggml_backend_t cuda_backend)
 {
     return tsg_dsv4_fused_backend_create(cuda_backend, true);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A layer split's stage rows handed to the next stage's device without the host (the GGML executor's IGraphStageHandoff):
+// a buffer of the target device holding a copy of a graph's kept output, copied behind the source stream's work (a peer copy
+// between devices); the next graph's input leaf is then copied from it on its own stream. Nothing waits on the host, and the
+// source stream's later work waits for the copy (its compute buffer is reused by its next run).
+struct tsg_cuda_rows
+{
+    ggml_backend_buffer_t buffer = nullptr;
+    void * data = nullptr;
+    size_t bytes = 0;
+    int device = -1;
+    cudaEvent_t written = nullptr;   // the copy into `data` (recorded on the target stream)
+    cudaEvent_t read = nullptr;      // the last copy out of `data` into a graph's input (recorded on the target stream)
+};
+
+static cudaStream_t tsg_cuda_backend_stream(ggml_backend_t cuda_backend, int * device)
+{
+    auto * cc = (ggml_backend_cuda_context *) cuda_backend->context;
+    *device = cc->device;
+    return cc->stream(cc->device, 0);
+}
+
+static void tsg_cuda_rows_sweep();
+
+// A pair of devices a stage's rows cross: through one reused page-locked host buffer, ordered on the two devices' streams by
+// events, the host waiting for nothing (one device: a device copy). Peer access is never enabled for it: the peer self-test
+// it had run at the process's first hand-off (enable peer access both ways, a round trip, disable again on a failed one)
+// corrupted that first stage's results on the A40 VMs, whose virtualized pairs report peer access and fail the round trip
+// (Qwen 3.5 over two stages: NaN logits in 4 of 6 processes whose first CUDA work it was; 0 of 10 without the probe).
+// Released rows' buffers, kept for the next hand-off of their device (cudaFree synchronizes the device, and the next stage's
+// launch would wait behind it): by device, a few each.
+static std::mutex tsg_cuda_rows_pool_mu;
+static std::vector<std::pair<int, ggml_backend_buffer_t>> tsg_cuda_rows_pool;
+
+static ggml_backend_buffer_t tsg_cuda_rows_buffer(ggml_backend_t backend, int device, size_t bytes)
+{
+    {
+        std::lock_guard<std::mutex> lk(tsg_cuda_rows_pool_mu);
+        size_t best = SIZE_MAX;
+        int at = -1;
+        for (size_t i = 0; i < tsg_cuda_rows_pool.size(); i++)
+        {
+            const size_t size = ggml_backend_buffer_get_size(tsg_cuda_rows_pool[i].second);
+            if (tsg_cuda_rows_pool[i].first == device && size >= bytes && size < best) { best = size; at = int(i); }
+        }
+        if (at >= 0)
+        {
+            ggml_backend_buffer_t b = tsg_cuda_rows_pool[size_t(at)].second;
+            tsg_cuda_rows_pool.erase(tsg_cuda_rows_pool.begin() + at);
+            return b;
+        }
+    }
+    return ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), bytes);
+}
+
+static void tsg_cuda_rows_buffer_release(int device, ggml_backend_buffer_t buffer)
+{
+    std::lock_guard<std::mutex> lk(tsg_cuda_rows_pool_mu);
+    int mine = 0, smallest = -1;
+    for (size_t i = 0; i < tsg_cuda_rows_pool.size(); i++)
+    {
+        if (tsg_cuda_rows_pool[i].first != device) continue;
+        mine++;
+        if (smallest < 0 || ggml_backend_buffer_get_size(tsg_cuda_rows_pool[i].second)
+                                < ggml_backend_buffer_get_size(tsg_cuda_rows_pool[size_t(smallest)].second))
+            smallest = int(i);
+    }
+    if (mine < 16) { tsg_cuda_rows_pool.emplace_back(device, buffer); return; }
+    // Full: the smallest goes (a prompt's rows grow, and kept small buffers would make every larger one a new allocation).
+    if (ggml_backend_buffer_get_size(tsg_cuda_rows_pool[size_t(smallest)].second) < ggml_backend_buffer_get_size(buffer))
+        std::swap(tsg_cuda_rows_pool[size_t(smallest)].second, buffer);
+    ggml_backend_buffer_free(buffer);
+}
+
+// The end of a graph's staged-input upload (its pinned block): the graph's next run waits for it before it rewrites the
+// block, instead of synchronizing its device (whose stream may wait on the stage before it).
+void * tsg_cuda_upload_fence(ggml_backend_t backend, void * fence)
+{
+    int device = -1;
+    auto * cc = (ggml_backend_cuda_context *) backend->context;
+    device = cc->device;
+    CUDA_CHECK(cudaSetDevice(device));
+    cudaEvent_t e = (cudaEvent_t) fence;
+    if (e == nullptr) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventRecord(e, cc->stream(device, 0)));
+    return e;
+}
+
+void tsg_cuda_fence_wait(void * fence)
+{
+    if (fence != nullptr) CUDA_CHECK(cudaEventSynchronize((cudaEvent_t) fence));
+}
+
+// One-shot graphs on a device share the backend's reused compute memory (alloc_graph_reuse_gallocr). A one-shot graph that
+// returned with its work queued (a kept-output stage), or whose kept output a hand-off copy still reads, marks its device:
+// the next one-shot graph's run there waits for that work before its inputs are uploaded into the same memory (an upload
+// goes through a stream the queued work is not ordered with).
+static std::mutex tsg_cuda_oneshot_mu;
+static cudaEvent_t tsg_cuda_oneshot_events[64] = {};
+static bool tsg_cuda_oneshot_marked[64] = {};
+
+void tsg_cuda_oneshot_mark(ggml_backend_t backend)
+{
+    int device = -1;
+    cudaStream_t stream = tsg_cuda_backend_stream(backend, &device);
+    if (device < 0 || device >= 64) return;
+    std::lock_guard<std::mutex> lk(tsg_cuda_oneshot_mu);
+    CUDA_CHECK(cudaSetDevice(device));
+    if (tsg_cuda_oneshot_events[device] == nullptr)
+        CUDA_CHECK(cudaEventCreateWithFlags(&tsg_cuda_oneshot_events[device], cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventRecord(tsg_cuda_oneshot_events[device], stream));
+    tsg_cuda_oneshot_marked[device] = true;
+}
+
+void tsg_cuda_oneshot_wait(ggml_backend_t backend)
+{
+    int device = -1;
+    tsg_cuda_backend_stream(backend, &device);
+    if (device < 0 || device >= 64) return;
+    cudaEvent_t e = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(tsg_cuda_oneshot_mu);
+        if (!tsg_cuda_oneshot_marked[device]) return;
+        e = tsg_cuda_oneshot_events[device];
+        tsg_cuda_oneshot_marked[device] = false;
+    }
+    CUDA_CHECK(cudaEventSynchronize(e));
+}
+
+void tsg_cuda_fence_free(void * fence)
+{
+    if (fence != nullptr) cudaEventDestroy((cudaEvent_t) fence);
+}
+
+struct tsg_cuda_link
+{
+    int from = -1, to = -1;
+    bool peer = false;                // one device: a device copy, no staging buffer
+    cudaEvent_t produced = nullptr;   // on `from`: the rows (or their staged copy) are ready
+    cudaEvent_t consumed = nullptr;   // on `to`: the copy out of them is done (the source and the buffer may be reused)
+    void * staging = nullptr;
+    size_t staging_bytes = 0;
+    bool consumed_recorded = false;
+};
+
+static std::mutex tsg_cuda_links_mu;
+static std::vector<tsg_cuda_link *> tsg_cuda_links;
+
+static tsg_cuda_link * tsg_cuda_link_for(int from, int to)
+{
+    std::lock_guard<std::mutex> lk(tsg_cuda_links_mu);
+    for (tsg_cuda_link * l : tsg_cuda_links)
+        if (l->from == from && l->to == to) return l;
+    auto * l = new tsg_cuda_link();
+    l->from = from;
+    l->to = to;
+    l->peer = from == to;
+    CUDA_CHECK(cudaSetDevice(from));
+    CUDA_CHECK(cudaEventCreateWithFlags(&l->produced, cudaEventDisableTiming));
+    CUDA_CHECK(cudaSetDevice(to));
+    CUDA_CHECK(cudaEventCreateWithFlags(&l->consumed, cudaEventDisableTiming));
+    std::fprintf(stderr, "  Layer split (ggml_cuda): stage rows GPU %d -> GPU %d %s, ordered on the devices (no host wait).\n",
+                 from, to, from == to ? "within the device" : "through a page-locked host buffer");
+    tsg_cuda_links.push_back(l);
+    return l;
+}
+
+static void tsg_cuda_rows_sweep();
+
+// Returns the rows' copy on the target device; *path: 1 within one device, 2 peer to peer, 3 through the page-locked buffer
+// (GraphHandOffPath's values).
+void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * src, ggml_backend_t dst_backend, int * path)
+{
+    tsg_cuda_rows_sweep();
+    int src_device = -1, dst_device = -1;
+    cudaStream_t src_stream = tsg_cuda_backend_stream(src_backend, &src_device);
+    cudaStream_t dst_stream = tsg_cuda_backend_stream(dst_backend, &dst_device);
+    tsg_cuda_link * l = tsg_cuda_link_for(src_device, dst_device);
+    const size_t bytes = ggml_nbytes(src);
+    auto * r = new tsg_cuda_rows();
+    r->bytes = bytes;
+    r->device = dst_device;
+    r->buffer = tsg_cuda_rows_buffer(dst_backend, dst_device, bytes);
+    if (r->buffer == nullptr)
+    {
+        delete r;
+        return nullptr;
+    }
+    r->data = ggml_backend_buffer_get_base(r->buffer);
+    const bool staged = !l->peer;
+    if (staged && l->staging_bytes < bytes)
+    {
+        const size_t had = l->staging_bytes;
+        if (l->staging != nullptr)
+        {
+            if (l->consumed_recorded) { CUDA_CHECK(cudaSetDevice(dst_device)); CUDA_CHECK(cudaEventSynchronize(l->consumed)); }
+            CUDA_CHECK(cudaFreeHost(l->staging));
+            l->staging = nullptr;
+            l->staging_bytes = 0;
+        }
+        // Doubled (at least): a page-locked free waits for every device, and a prompt's growing rows otherwise paid it often.
+        const size_t want = std::max(bytes, 2 * had);
+        const size_t size = (want + (size_t(1) << 20) - 1) & ~((size_t(1) << 20) - 1);
+        CUDA_CHECK(cudaSetDevice(src_device));
+        CUDA_CHECK(cudaHostAlloc(&l->staging, size, cudaHostAllocPortable));
+        l->staging_bytes = size;
+    }
+    CUDA_CHECK(cudaSetDevice(src_device));
+    if (staged) CUDA_CHECK(cudaMemcpyAsync(l->staging, src->data, bytes, cudaMemcpyDeviceToHost, src_stream));
+    CUDA_CHECK(cudaEventRecord(l->produced, src_stream));
+    CUDA_CHECK(cudaSetDevice(dst_device));
+    CUDA_CHECK(cudaStreamWaitEvent(dst_stream, l->produced, 0));
+    if (staged) CUDA_CHECK(cudaMemcpyAsync(r->data, l->staging, bytes, cudaMemcpyHostToDevice, dst_stream));
+    else CUDA_CHECK(cudaMemcpyAsync(r->data, src->data, bytes, cudaMemcpyDeviceToDevice, dst_stream));
+    CUDA_CHECK(cudaEventRecord(l->consumed, dst_stream));
+    l->consumed_recorded = true;
+    CUDA_CHECK(cudaEventCreateWithFlags(&r->written, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventRecord(r->written, dst_stream));
+    // The source's later work (its graph's next run rewrites the rows; the next copy rewrites the staging buffer) waits.
+    CUDA_CHECK(cudaSetDevice(src_device));
+    CUDA_CHECK(cudaStreamWaitEvent(src_stream, l->consumed, 0));
+    if (path != nullptr) *path = src_device == dst_device ? 1 : 3;
+    return r;
+}
+
+bool tsg_cuda_rows_bind(void * rows, ggml_backend_t dst_backend, ggml_tensor * leaf)
+{
+    auto * r = static_cast<tsg_cuda_rows *>(rows);
+    int device = -1;
+    cudaStream_t stream = tsg_cuda_backend_stream(dst_backend, &device);
+    if (r == nullptr || leaf == nullptr || leaf->data == nullptr || device != r->device) return false;
+    const size_t bytes = std::min(r->bytes, ggml_nbytes(leaf));
+    CUDA_CHECK(cudaSetDevice(device));
+    CUDA_CHECK(cudaStreamWaitEvent(stream, r->written, 0));
+    CUDA_CHECK(cudaMemcpyAsync(leaf->data, r->data, bytes, cudaMemcpyDeviceToDevice, stream));
+    if (r->read == nullptr) CUDA_CHECK(cudaEventCreateWithFlags(&r->read, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventRecord(r->read, stream));
+    return true;
+}
+
+void tsg_cuda_rows_download(void * rows, void * host, size_t bytes)
+{
+    auto * r = static_cast<tsg_cuda_rows *>(rows);
+    CUDA_CHECK(cudaSetDevice(r->device));
+    CUDA_CHECK(cudaEventSynchronize(r->written));
+    CUDA_CHECK(cudaMemcpy(host, r->data, std::min(bytes, r->bytes), cudaMemcpyDeviceToHost));
+}
+
+// Rows released while their copies may still run: freed once their events complete (checked without waiting at the next
+// hand-off or release), so releasing the input of a stage just launched does not wait for the stage before it.
+static std::mutex tsg_cuda_rows_mu;
+static std::vector<tsg_cuda_rows *> tsg_cuda_rows_pending;
+
+static bool tsg_cuda_rows_done(const tsg_cuda_rows * r)
+{
+    CUDA_CHECK(cudaSetDevice(r->device));
+    for (cudaEvent_t e : { r->read, r->written })
+        if (e != nullptr)
+        {
+            const cudaError_t q = cudaEventQuery(e);
+            if (q == cudaErrorNotReady) return false;
+            CUDA_CHECK(q);
+        }
+    return true;
+}
+
+static void tsg_cuda_rows_destroy(tsg_cuda_rows * r)
+{
+    CUDA_CHECK(cudaSetDevice(r->device));
+    if (r->read != nullptr) CUDA_CHECK(cudaEventDestroy(r->read));
+    if (r->written != nullptr) CUDA_CHECK(cudaEventDestroy(r->written));
+    if (r->buffer != nullptr) tsg_cuda_rows_buffer_release(r->device, r->buffer);
+    delete r;
+}
+
+static void tsg_cuda_rows_sweep()
+{
+    std::lock_guard<std::mutex> lk(tsg_cuda_rows_mu);
+    for (size_t i = 0; i < tsg_cuda_rows_pending.size();)
+        if (tsg_cuda_rows_done(tsg_cuda_rows_pending[i]))
+        {
+            tsg_cuda_rows_destroy(tsg_cuda_rows_pending[i]);
+            tsg_cuda_rows_pending[i] = tsg_cuda_rows_pending.back();
+            tsg_cuda_rows_pending.pop_back();
+        }
+        else ++i;
+}
+
+void tsg_cuda_rows_free(void * rows)
+{
+    auto * r = static_cast<tsg_cuda_rows *>(rows);
+    if (r == nullptr) return;
+    if (tsg_cuda_rows_done(r)) tsg_cuda_rows_destroy(r);
+    else
+    {
+        std::lock_guard<std::mutex> lk(tsg_cuda_rows_mu);
+        tsg_cuda_rows_pending.push_back(r);
+    }
+    tsg_cuda_rows_sweep();
 }

@@ -66,7 +66,14 @@ namespace TensorSharp.Models
         /// holds, at most 2,048 rows: its products of prompt rows cost about the same at any rows, so 256-row chunks were slower
         /// than no pipeline, Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5 s), elsewhere <c>TS_PIPELINED_CHUNK</c> (256).</summary>
         private int PipelinedChunkTokens => PromptChunkTokensForTests
-            ?? (_backend == BackendType.Cuda && !PipelinedChunkChosen ? CudaPipelinedChunkRows : PipelinedChunkTokensDefault);
+            ?? (PipelinedChunkChosen ? PipelinedChunkTokensDefault
+                : PipelinedPromptChunkRows > 0 ? PipelinedPromptChunkRows
+                : _backend == BackendType.Cuda ? CudaPipelinedChunkRows : PipelinedChunkTokensDefault);
+
+        /// <summary>A family's rows of a pipelined prompt's chunks on its placement (0: the runtime's choice above), measured on
+        /// the device by the family: a mixture of many routed experts reads every expert's weights once a chunk, so wider
+        /// chunks can win where a dense stack's 256 do. <c>TS_PIPELINED_CHUNK</c> still overrides it.</summary>
+        protected virtual int PipelinedPromptChunkRows => 0;
 
         private readonly int _requestedTensorParallel;
         private readonly int _requestedStages;

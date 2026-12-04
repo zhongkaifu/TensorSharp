@@ -54,13 +54,18 @@ internal static class Dsv41PrefillSplitFixture
     public static readonly int[] IndexSources = { 1, 3, 4 };
 
     /// <summary>The fixture's layers: their compress ratios, the KV sources (layers with compressors; a layer reads the nearest
-    /// source of its ratio at or before it) and the index sources (layers with indexer queries). (S5's 8f0efc1e has the same record
-    /// with its own seven-layer Span; on merge both geometries stay.)</summary>
+    /// source of its ratio at or before it) and the index sources (layers with indexer queries).</summary>
     internal sealed record Geometry(int Layers, int[] Ratios, int[] KvSources, int[] IndexSources)
     {
         /// <summary>The five layers every goldens case uses.</summary>
         public static Geometry Default { get; } = new(Dsv41PrefillSplitFixture.Layers, Dsv41PrefillSplitFixture.Ratios,
             Dsv41PrefillSplitFixture.KvSources, Dsv41PrefillSplitFixture.IndexSources);
+
+        /// <summary>Seven layers where the ratio-1 KV source (layer 2) shares its stage with the ratio-2 one (layer 1) and is read
+        /// two stages on (layers 2 to 6; four stages split them 0 | 1-2 | 3-4 | 5-6), as the 1017's source 20 over four stages: its
+        /// rows go through a middle stage to the last one, and the writer's stage is traced again at its ratio-2 buckets while the
+        /// middle stage (ratio 1 only) advances.</summary>
+        public static Geometry Span { get; } = new(7, new[] { 0, 2, 1, 1, 1, 1, 1 }, new[] { 1, 2 }, new[] { 1, 2, 3, 5 });
 
         /// <summary>The 1017's last KV-source group in miniature (v41-hybspan): ratios [0,2,2,1,1,1,1], KV sources {1,3}, index
         /// sources {1,3,5,6}, candidate source 3. KV source 3 is read by layers 3..6 (the 1017's 20 by 20..39), index source 3 by
@@ -111,6 +116,7 @@ internal static class Dsv41PrefillSplitFixture
     {
         geometry ??= Geometry.Default;
         Directory.CreateDirectory(dir);
+        geometry ??= Geometry.Default;
         string name = outputGain == 1f ? "deepseek41-prefill-split" : $"deepseek41-prefill-split-gain{outputGain:0.###}";
         string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (vision ? "-vision" : "") + (bf16Sparse ? "-bf16sparse" : "")
             + (dsparkTarget ? "-dspark" : "") + (outputGroups == OGroups ? "" : $"-g{outputGroups}")

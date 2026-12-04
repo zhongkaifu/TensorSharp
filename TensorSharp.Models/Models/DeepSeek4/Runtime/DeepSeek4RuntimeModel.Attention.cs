@@ -65,10 +65,15 @@ namespace TensorSharp.Models
             _ => Array.Empty<ExtraCache>(),
         };
 
-        /// <summary>The attention reads the compressed rows in views of this many (padded past the visible ones, masked): the
-        /// caches hold whole multiples of it, so a short slot's view is a long one's (an HCA cache of a 512-cell slot held 4 rows,
-        /// and read 4 where a presized one read 16: other kernels' rounding).</summary>
-        private protected const int CompressedRowAlignment = 16;
+        /// <summary>
+        /// The attention reads the compressed rows in views of this many (padded past the visible ones, masked): the caches hold
+        /// whole multiples of it, so a short slot's view is a long one's (an HCA cache of a 512-cell slot held 4 rows, and read 4
+        /// where a presized one read 16: other kernels' rounding). On ggml_cuda 256 (the raw cells are read in multiples of 256
+        /// too), as the legacy's buckets: the keys [raw | compressed] are then a whole number of ggml-cuda's flash-attention KV
+        /// strides (its kernels for 512-wide heads take only such; the explicit F32 product it fell back to was the slow path), and
+        /// a decode step's graph changes every 256 compressed rows, not every 16 (each change is a trace and a graph build).
+        /// </summary>
+        private protected int CompressedRowAlignment => _backend == BackendType.GgmlCuda ? 256 : 16;
 
         /// <summary>The attention reads the raw cache's first cells in multiples of this many (all of a ring past its first lap):
         /// the keys a row attends then depend on its position, not on its slot's capacity (a 512-cell slot's linear cache and a
@@ -343,10 +348,14 @@ namespace TensorSharp.Models
             int kvType = KvCacheGraphType;
             // Every row's parts: the key part, and the score part plus the position embedding of the row's place in its block.
             int kvAll = step.MatMul(LayerName(layer, prefix + "_kv.weight"), x);                            // [cw, rows]
-            var places = new int[rows];
-            for (int s = 0; s < step.Sequences; s++)
-                for (int i = 0; i < step.Counts[s]; i++) places[step.First[s] + i] = (step.Starts[s] + i) % ratio;
-            int ape = step.Op(GraphOp.GetRows, step.Weight(LayerName(layer, prefix + "_ape.weight")), step.InputI32(places, rows));
+            int places = Follow(step, () =>
+            {
+                var values = new int[step.Rows];
+                for (int s = 0; s < step.Sequences; s++)
+                    for (int i = 0; i < step.Counts[s]; i++) values[step.First[s] + i] = (step.Starts[s] + i) % ratio;
+                return values;
+            });
+            int ape = step.Op(GraphOp.GetRows, step.Weight(LayerName(layer, prefix + "_ape.weight")), places);
             int scoreAll = step.Op(GraphOp.Add, step.MatMul(LayerName(layer, prefix + "_gate.weight"), x), ape);
             string norm = LayerName(layer, prefix + "_norm.weight");
 
@@ -358,40 +367,106 @@ namespace TensorSharp.Models
                     indexer ? state.IndexerScore : state.Score, ratio, head, overlap, out CompressorBlocks blocks);
                 if (pooled >= 0)
                 {
-                    int n = blocks.WriteRows.Length;
+                    int n = blocks.Blocks;
                     pooled = step.RmsNorm(pooled, norm);
-                    int rotated = RotateTail(step, step.Reshape(pooled, head, 1, n), head, 1, n, _ropeCompressed, step.InputI32(blocks.Positions, n));
+                    int rotated = RotateTail(step, step.Reshape(pooled, head, 1, n), head, 1, n, _ropeCompressed, blocks.Positions);
                     int cacheTensorRows = (int)ExtraCacheOf(slot.K, layer, cacheIndex, step.RankIndex).Sizes[1];
                     int cache = step.State(ExtraCacheOf(slot.K, layer, cacheIndex, step.RankIndex), kvType, head, cacheTensorRows, 1);
-                    step.Effect(step.Op(GraphOp.SetRows, cache, step.Reshape(rotated, head, n, 1), step.InputRows(blocks.WriteRows)));
+                    step.Effect(step.Op(GraphOp.SetRows, cache, step.Reshape(rotated, head, n, 1), blocks.WriteRows));
                 }
                 PersistCompressorRing(step, blocks);
             }
         }
 
-        /// <summary>What <see cref="PoolCompressorBlocks"/> made for one sequence: the cache rows and rotary positions of the blocks
-        /// the step completes, and the state ring's update (its joined source and the rows to keep).</summary>
-        private protected readonly record struct CompressorBlocks(int[] WriteRows, int[] Positions, int KvSource, int ScoreSource,
-            int KvState, int ScoreState, int Width, int[] KeepFrom, int[] KeepTo);
+        /// <summary>What <see cref="PoolCompressorBlocks"/> made for one sequence: the number of blocks it pools, the inputs of their
+        /// cache rows and rotary positions (and <see cref="RowsOf"/>, their cache rows at the step's current positions), and the
+        /// state ring's update (its joined source and the rows to keep).</summary>
+        private protected readonly record struct CompressorBlocks(int Blocks, int WriteRows, int Positions, Func<int[]> RowsOf,
+            int KvSource, int ScoreSource, int KvState, int ScoreState, int Width, int KeepFrom, int KeepTo);
+
+        /// <summary>
+        /// Where a sequence's compressor blocks come from in a step (<see cref="PoolCompressorBlocks"/>), at the sequence's current
+        /// position: the ring rows read before the step's (<see cref="RingRead"/>, a window's worth), the window rows of each block
+        /// into [ring rows | the empty row | the step's rows] (<see cref="Read"/>), each block's cache row and rotary position, and
+        /// the ring's update (the step's last rows: <see cref="KeepFrom"/> into ring rows <see cref="KeepTo"/>).
+        /// <para>A step of more rows pools the blocks it completes (positions p with (p + 1) mod ratio = 0). A one-row step pools
+        /// one block whatever its position: the window ending at its row, into the cache row of the block its row is in. Off a
+        /// boundary that row is not yet visible to any row (a row at p sees rows r &lt; (p + 1) / ratio, and p / ratio is not one
+        /// of them there), and the step that completes the block writes it again: the pool is the boundary step's at a boundary,
+        /// unread elsewhere. So every decode step has one graph between boundaries (an advance runs it at the next position).</para>
+        /// </summary>
+        private protected readonly record struct CompressorPlan(int Before, int[] RingRead, int[] Read, int[] WriteRows, int[] Positions,
+            int[] KeepFrom, int[] KeepTo)
+        {
+            public int Blocks => WriteRows.Length;
+        }
+
+        private protected static CompressorPlan PlanCompressor(GraphStep step, int s, int ratio, bool overlap, int ringRows)
+        {
+            int window = overlap ? 2 * ratio : ratio;
+            int count = step.Counts[s], start = step.Starts[s], end = start + count;
+            int rope = step.Slots[s].RopeDelta;
+            // A whole window's ring rows at every position (one graph from the first position on): rows of positions before the
+            // sequence's first read ring row 0 and are never used (their window rows are the empty row).
+            int before = window;
+            var ringRead = new int[before];
+            for (int i = 0; i < before; i++) ringRead[i] = Math.Max(0, start - before + i) % ringRows;
+            int RowOf(int position) => position < 0 ? before : position >= start ? before + 1 + position - start : position - (start - before);
+
+            // The blocks this step pools: those it completes (boundaries p with (p + 1) % ratio == 0 in [start, end)), or a one-row
+            // step's own (the window ending at its row).
+            int firstBoundary = (start + ratio) / ratio * ratio - 1;
+            int n = count == 1 ? 1 : firstBoundary < end ? (end - 1 - firstBoundary) / ratio + 1 : 0;
+            var writeRows = new int[n];
+            var positions = new int[n];
+            var read = new int[window * n];
+            for (int b = 0; b < n; b++)
+            {
+                int p = count == 1 ? start : firstBoundary + b * ratio;
+                writeRows[b] = p / ratio;
+                positions[b] = p + 1 - ratio + rope;
+                for (int w = 0; w < window; w++)
+                {
+                    int at = p + 1 - window + w;
+                    // Overlapping windows: the previous block's rows first (all blocks), then each block's own.
+                    int slotIndex = overlap ? (w < ratio ? b * ratio + w : n * ratio + b * ratio + w - ratio) : b * window + w;
+                    read[slotIndex] = RowOf(at);
+                }
+            }
+
+            // The step's rows into the ring (its last ring's worth; read from the joined source, after every read of the ring).
+            int kept = Math.Min(count, ringRows);
+            var from = new int[kept];
+            var to = new int[kept];
+            for (int i = 0; i < kept; i++)
+            {
+                int position = end - kept + i;
+                from[i] = RowOf(position);
+                to[i] = position % ringRows;
+            }
+            return new CompressorPlan(before, ringRead, read, writeRows, positions, from, to);
+        }
 
         /// <summary>
         /// Sequence <paramref name="s"/>'s compressor blocks over the step's key parts <paramref name="kvAll"/> and score parts
         /// <paramref name="scoreAll"/> ([width, rows]; width = 2 head on an overlapping window, else head) and its state ring
         /// (<paramref name="kvRing"/>, <paramref name="scoreRing"/>: earlier positions' parts, row q mod rows holding q's): each
-        /// block the step completes (position p with (p + 1) mod ratio = 0) is the softmax-weighted sum over its window per
-        /// dimension (overlapping: the previous block's first halves and its own second halves, 2 ratio rows; else its own ratio
-        /// rows). Returns the pooled rows [head, blocks] before any norm (-1: no block), and in <paramref name="blocks"/> their
-        /// cache rows (p / ratio) and rotary positions (the block's first position), and the ring's update, which
-        /// <see cref="PersistCompressorRing"/> emits once every read of the ring is.
+        /// block the step pools (<see cref="CompressorPlan"/>: those it completes, a one-row step's own) is the softmax-weighted
+        /// sum over its window per dimension (overlapping: the previous block's first halves and its own second halves, 2 ratio
+        /// rows; else its own ratio rows). Returns the pooled rows [head, blocks] before any norm (-1: no block), and in
+        /// <paramref name="blocks"/> their cache rows (p / ratio) and rotary positions (the block's first position), and the
+        /// ring's update, which <see cref="PersistCompressorRing"/> emits once every read of the ring is. Every input follows the
+        /// sequence's position on an advance.
         /// </summary>
         private protected int PoolCompressorBlocks(GraphStep step, int s, int kvAll, int scoreAll, Tensor kvRing, Tensor scoreRing, int ratio,
             int head, bool overlap, out CompressorBlocks blocks)
         {
             int window = overlap ? 2 * ratio : ratio, cw = (overlap ? 2 : 1) * head;
             const long f = sizeof(float);
-            int count = step.Counts[s], start = step.Starts[s];
+            int count = step.Counts[s];
             int ringRows = (int)kvRing.Sizes[0];
-            Slot slot = step.Slots[s];
+            CompressorPlan plan = PlanCompressor(step, s, ratio, overlap, ringRows);
+            CompressorPlan Now() => PlanCompressor(step, s, ratio, overlap, ringRows);
             // The row before every window's first block: no parts (zero values, -inf scores).
             var zeros = new float[cw];
             var minus = new float[cw];
@@ -403,57 +478,42 @@ namespace TensorSharp.Models
             int scoreRows = step.Sequences == 1 ? scoreAll : step.View2(scoreAll, cw, count, cw * f, step.First[s] * cw * f);
             // [the ring's rows of the positions just before the step (a window's worth: no block reads further back) | the empty
             // row | this step's rows]
-            int before = Math.Min(window, start);
+            int before = plan.Before;
             int kvSource = step.Op(GraphOp.Concat, stackalloc[] { zeroRow, step.Cont(kvRows) }, stackalloc long[] { 1 });
             int scoreSource = step.Op(GraphOp.Concat, stackalloc[] { minusRow, step.Cont(scoreRows) }, stackalloc long[] { 1 });
             if (before > 0)
             {
-                var ringRead = new int[before];
-                for (int i = 0; i < before; i++) ringRead[i] = (start - before + i) % ringRows;
-                int ringInput = step.InputI32(ringRead, before);
+                int ringInput = Follow(step, () => Now().RingRead);
                 kvSource = step.Op(GraphOp.Concat, stackalloc[] { step.Op(GraphOp.GetRows, kvState, ringInput), kvSource }, stackalloc long[] { 1 });
                 scoreSource = step.Op(GraphOp.Concat, stackalloc[] { step.Op(GraphOp.GetRows, scoreState, ringInput), scoreSource }, stackalloc long[] { 1 });
             }
-            int RowOf(int position) => position < 0 ? before : position >= start ? before + 1 + position - start : position - (start - before);
 
-            // The blocks this step completes: boundaries p with (p + 1) % ratio == 0 in [start, start + count).
-            int firstBoundary = (start + ratio) / ratio * ratio - 1, end = start + count;
-            int n = firstBoundary < end ? (end - 1 - firstBoundary) / ratio + 1 : 0;
-            int pooled = -1;
-            var writeRows = new int[n];
-            var positions = new int[n];
+            int n = plan.Blocks;
+            int pooled = -1, writeRows = -1, positions = -1;
             if (n > 0)
             {
-                var read = new int[window * n];
-                for (int b = 0; b < n; b++)
-                {
-                    int p = firstBoundary + b * ratio;
-                    writeRows[b] = p / ratio;
-                    positions[b] = p + 1 - ratio + slot.RopeDelta;
-                    for (int w = 0; w < window; w++)
-                    {
-                        int at = p + 1 - window + w;
-                        // Overlapping windows: the previous block's rows first (all blocks), then each block's own.
-                        int slotIndex = overlap ? (w < ratio ? b * ratio + w : n * ratio + b * ratio + w - ratio) : b * window + w;
-                        read[slotIndex] = RowOf(at);
-                    }
-                }
-                int readInput = step.InputI32(read, read.Length);
+                // The window rows of a step at another position are the same ones once the ring read is a whole window (a refill
+                // that finds them otherwise refuses the advance with the ring read's).
+                int readInput = Follow(step, () => Now().Read);
+                writeRows = FollowRows(step, () => Now().WriteRows);
+                positions = Follow(step, () => Now().Positions);
                 int kvRead = step.Op(GraphOp.GetRows, kvSource, readInput);                                 // [cw, window * blocks]
                 int scoreRead = step.Op(GraphOp.GetRows, scoreSource, readInput);
                 int values, scores;
                 if (overlap)
                 {
                     long m = (long)ratio * n;
+                    // The previous blocks' first halves and the blocks' own second halves, as [head, ratio, blocks] views of
+                    // the read rows (joined without copying each half out first).
                     values = step.Op(GraphOp.Concat, stackalloc[]
                     {
-                        step.Reshape(step.Cont(step.View2(kvRead, head, m, cw * f, 0)), head, ratio, n),
-                        step.Reshape(step.Cont(step.View2(kvRead, head, m, cw * f, m * cw * f + head * f)), head, ratio, n),
+                        step.View3(kvRead, head, ratio, n, cw * f, ratio * cw * f, 0),
+                        step.View3(kvRead, head, ratio, n, cw * f, ratio * cw * f, m * cw * f + head * f),
                     }, stackalloc long[] { 1 });
                     scores = step.Op(GraphOp.Concat, stackalloc[]
                     {
-                        step.Reshape(step.Cont(step.View2(scoreRead, head, m, cw * f, 0)), head, ratio, n),
-                        step.Reshape(step.Cont(step.View2(scoreRead, head, m, cw * f, m * cw * f + head * f)), head, ratio, n),
+                        step.View3(scoreRead, head, ratio, n, cw * f, ratio * cw * f, 0),
+                        step.View3(scoreRead, head, ratio, n, cw * f, ratio * cw * f, m * cw * f + head * f),
                     }, stackalloc long[] { 1 });
                 }
                 else
@@ -469,26 +529,17 @@ namespace TensorSharp.Models
             }
 
             // The step's rows into the ring (its last ring's worth; read from the joined source, after every read of the ring).
-            int kept = Math.Min(count, ringRows);
-            var from = new int[kept];
-            var to = new int[kept];
-            for (int i = 0; i < kept; i++)
-            {
-                int position = end - kept + i;
-                from[i] = RowOf(position);
-                to[i] = position % ringRows;
-            }
-            blocks = new CompressorBlocks(writeRows, positions, kvSource, scoreSource, kvState, scoreState, cw, from, to);
+            int keepFrom = Follow(step, () => Now().KeepFrom), keepTo = FollowRows(step, () => Now().KeepTo);
+            blocks = new CompressorBlocks(n, writeRows, positions, () => Now().WriteRows, kvSource, scoreSource, kvState, scoreState, cw,
+                keepFrom, keepTo);
             return pooled;
         }
 
         /// <summary>The state ring's update of <see cref="PoolCompressorBlocks"/>: the step's last window rows by position.</summary>
         private protected static void PersistCompressorRing(GraphStep step, in CompressorBlocks blocks)
         {
-            int kept = blocks.KeepFrom.Length;
-            int fromInput = step.InputI32(blocks.KeepFrom, kept), toInput = step.InputRows(blocks.KeepTo);
-            step.Effect(step.Op(GraphOp.SetRows, blocks.KvState, step.Op(GraphOp.GetRows, blocks.KvSource, fromInput), toInput));
-            step.Effect(step.Op(GraphOp.SetRows, blocks.ScoreState, step.Op(GraphOp.GetRows, blocks.ScoreSource, fromInput), toInput));
+            step.Effect(step.Op(GraphOp.SetRows, blocks.KvState, step.Op(GraphOp.GetRows, blocks.KvSource, blocks.KeepFrom), blocks.KeepTo));
+            step.Effect(step.Op(GraphOp.SetRows, blocks.ScoreState, step.Op(GraphOp.GetRows, blocks.ScoreSource, blocks.KeepFrom), blocks.KeepTo));
         }
 
         // ---------------------------------------------------------------- projections and rotary
@@ -535,13 +586,14 @@ namespace TensorSharp.Models
         private protected virtual int RoundKey(GraphStep step, int k) => k;
 
         /// <summary>x [d, heads, n] (contiguous) with its last rotary dims rotated at <paramref name="positions"/> (I32 [n]): the
-        /// rest as it is, the tail through ggml_rope_ext, joined again.</summary>
+        /// rest as it is, the tail through ggml_rope_ext, joined again. Both parts are read as strided views of x (as the legacy
+        /// engines read them): copying them out first cost two copy kernels a rotation (with many heads, the whole query again).</summary>
         private protected static int RotateTail(GraphStep step, int x, long d, long heads, long n, RotarySpec rope, int positions)
         {
             const long f = sizeof(float);
             long r = rope.Dims;
-            int rest = step.Cont(step.View3(x, d - r, heads, n, d * f, d * heads * f, 0));
-            int tail = step.Cont(step.View3(x, r, heads, n, d * f, d * heads * f, (d - r) * f));
+            int rest = step.View3(x, d - r, heads, n, d * f, d * heads * f, 0);
+            int tail = step.View3(x, r, heads, n, d * f, d * heads * f, (d - r) * f);
             return step.Op(GraphOp.Concat, stackalloc[] { rest, step.RopeAt(tail, rope, positions) }, stackalloc long[] { 0 });
         }
 
@@ -555,8 +607,8 @@ namespace TensorSharp.Models
         {
             const long f = sizeof(float);
             long r = rope.Dims;
-            int rest = step.Cont(step.View3(x, d - r, heads, n, d * f, d * heads * f, 0));
-            int tail = step.Cont(step.View3(x, r, heads, n, d * f, d * heads * f, (d - r) * f));
+            int rest = step.View3(x, d - r, heads, n, d * f, d * heads * f, 0);
+            int tail = step.View3(x, r, heads, n, d * f, d * heads * f, (d - r) * f);
             _pairSigns ??= Enumerable.Range(0, (int)r).Select(i => (i & 1) == 0 ? 1f : -1f).ToArray();
             int signs = step.ConstantInputF32(_pairSigns, r, 1, 1);
             int turned = step.RopeAt(step.Op(GraphOp.Mul, tail, signs), rope, step.Positions);
@@ -580,22 +632,46 @@ namespace TensorSharp.Models
             int keysAll = RawKeys(step, raw, cells, attended);
             int maskAll = RawMask(step, s, cells, attended);
             int visible = ratio == 0 ? 0 : end / ratio;
+            bool gathered = false;
             if (visible > 0)
             {
                 Tensor compressed = ExtraCacheOf(slot.K, layer, 0, step.RankIndex);
                 int compressedRows = (int)compressed.Sizes[1];
-                int padded = Math.Min(compressedRows, (visible + CompressedRowAlignment - 1) / CompressedRowAlignment * CompressedRowAlignment);
+                int padded = PaddedCompressedRows(compressedRows, end, ratio);
                 long rowBytes = RowBytes(kvType, _headDim);
                 int cache = step.State(compressed, kvType, _headDim, compressedRows, 1);
                 int rowsView = step.View3(cache, _headDim, padded, 1, rowBytes, rowBytes * padded, 0);
-                int compressedMask = CompressedMask(step, s, ratio, padded);
-                if (ratio == CsaRatio && visible > _indexerTopK)
-                    compressedMask = SelectRows(step, layer, s, compressedMask, padded);
-                keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, rowsView }, stackalloc long[] { 1 });
-                maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll, compressedMask }, stackalloc long[] { 0 });
+                int compressedMask = CompressedMask(step, s, ratio, padded, e => PaddedCompressedRows(compressedRows, e, ratio));
+                bool selects = ratio == CsaRatio && visible > _indexerTopK;
+                if (selects && GathersDecodeKeys(step, s))
+                {
+                    // A decode row past top-k on ggml_cuda: its selection's rows gathered after the raw cells (the legacy's KGATHER),
+                    // each with its visibility, instead of every compressed row concatenated under the selection's mask: the keys a
+                    // step copies and attends stop growing with the context. Every pick is live here (more rows are visible than
+                    // top-k, and each visible row's score is finite), so a pick's visibility is the selection mask's value at it.
+                    int topK = Math.Min(padded, _indexerTopK);
+                    int ids = step.Reshape(SelectPicks(step, layer, s, compressedMask, padded, out _), topK);
+                    int rows = step.Op(GraphOp.Cast, stackalloc[] { step.Op(GraphOp.GetRows, step.View2(cache, _headDim, padded, rowBytes, 0), ids) },
+                        stackalloc long[] { kvType });                                                         // [head, top-k]
+                    int seen = step.Op(GraphOp.GetRows, step.Reshape(compressedMask, 1, padded), ids);             // [1, top-k]
+                    keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, step.Reshape(rows, _headDim, topK, 1) }, stackalloc long[] { 1 });
+                    maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll,
+                        step.Op(GraphOp.Cast, stackalloc[] { step.Reshape(seen, topK, 1) }, stackalloc long[] { GraphFormat.F16 }) }, stackalloc long[] { 0 });
+                    gathered = true;
+                }
+                else
+                {
+                    if (selects) compressedMask = SelectRows(step, layer, s, compressedMask, padded);
+                    keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, rowsView }, stackalloc long[] { 1 });
+                    maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll, compressedMask }, stackalloc long[] { 0 });
+                }
             }
             bool promptChunk = step.PromptChunks && count > SmallChunkRows;
-            return step.FlashAttention(q, keysAll, keysAll, maskAll, scale, promptChunk: promptChunk,
+            // A selecting CSA layer's rows see at most the window and the top-k: on ggml_cuda that bound lets a prompt chunk's rows
+            // over a long window attend only those keys (ggml's sparse flash attention, from 4,096 keys on). A gathered decode row's
+            // keys are only those.
+            int kvMax = _backend == BackendType.GgmlCuda && !gathered && ratio == CsaRatio && visible > _indexerTopK ? _window + _indexerTopK : 0;
+            return step.FlashAttention(q, keysAll, keysAll, maskAll, scale, kvMax: kvMax, promptChunk: promptChunk,
                 sinks: step.Weight(LayerName(layer, "attn_sinks.weight")));
         }
 
@@ -616,8 +692,18 @@ namespace TensorSharp.Models
         private protected int RawMask(GraphStep step, int s, int cells, int attended, int floor = -1)
         {
             var masks = FrameOf(step).RawMasks;
-            int count = step.Counts[s], start = step.Starts[s], last = start + count - 1;
+            int count = step.Counts[s], start = step.Starts[s];
             if (masks.TryGetValue((s, cells, attended, start, count, floor), out int node)) return node;
+            // At another position: the cells its rows attend (another extent, another graph: the refill refuses), the same floor.
+            node = FollowF16(step, () => RawMaskValues(step.Starts[s], count, cells, AttendedRawCells(cells, step.Starts[s] + count), floor),
+                attended, count);
+            masks[(s, cells, attended, start, count, floor)] = node;
+            return node;
+        }
+
+        private ushort[] RawMaskValues(int start, int count, int cells, int attended, int floor)
+        {
+            int last = start + count - 1;
             var values = new ushort[(long)attended * count];
             Array.Fill(values, NegativeInfinityF16);
             for (int c = 0; c < attended; c++)
@@ -630,38 +716,62 @@ namespace TensorSharp.Models
                     if (held <= p && held > p - _window && held >= floor) values[(long)r * attended + c] = 0;
                 }
             }
-            node = step.InputF16(values, attended, count);
-            masks[(s, cells, attended, start, count, floor)] = node;
-            return node;
+            return values;
         }
 
         private protected const ushort NegativeInfinityF16 = 0xFC00;
 
-        /// <summary>The compressed rows' mask [padded, count]: a row at p sees compressed row r &lt; (p + 1) / ratio.</summary>
-        private protected static int CompressedMask(GraphStep step, int s, int ratio, int padded)
+        /// <summary>The compressed rows' mask [padded, count]: a row at p sees compressed row r &lt; (p + 1) / ratio. At another
+        /// position (an advance) the same rule over that position's bucket of rows (<paramref name="rowsOf"/>: the padded rows
+        /// for a step ending there; another bucket is another graph, the refill refuses).</summary>
+        private protected int CompressedMask(GraphStep step, int s, int ratio, int padded, Func<int, int> rowsOf)
         {
-            int count = step.Counts[s], start = step.Starts[s];
+            int count = step.Counts[s];
+            return FollowF16(step, () => CompressedMaskValues(step.Starts[s], count, ratio, rowsOf(step.Starts[s] + count)), padded, count);
+        }
+
+        private static ushort[] CompressedMaskValues(int start, int count, int ratio, int padded)
+        {
             var values = new ushort[(long)padded * count];
             for (int r = 0; r < count; r++)
             {
                 int seen = (start + r + 1) / ratio;
                 for (int c = 0; c < padded; c++) values[(long)r * padded + c] = c < seen ? (ushort)0 : NegativeInfinityF16;
             }
-            return step.InputF16(values, padded, count);
+            return values;
         }
 
+        /// <summary>The compressed rows a step ending at <paramref name="end"/> reads of a cache of <paramref name="cacheRows"/> rows
+        /// (its visible rows padded to <see cref="CompressedRowAlignment"/>).</summary>
+        private protected int PaddedCompressedRows(int cacheRows, int end, int ratio)
+            => Math.Min(cacheRows, (end / ratio + CompressedRowAlignment - 1) / CompressedRowAlignment * CompressedRowAlignment);
+
         /// <summary><see cref="CompressedMask"/> made once a step for every layer that reads it.</summary>
-        private protected int SharedCompressedMask(GraphStep step, int s, int ratio, int padded)
+        private protected int SharedCompressedMask(GraphStep step, int s, int ratio, int padded, int cacheRows)
         {
             var masks = FrameOf(step).CompressedMasks;
             var key = (s, ratio, padded, step.Starts[s], step.Counts[s]);
-            if (!masks.TryGetValue(key, out int node)) masks[key] = node = CompressedMask(step, s, ratio, padded);
+            if (!masks.TryGetValue(key, out int node))
+                masks[key] = node = CompressedMask(step, s, ratio, padded, e => PaddedCompressedRows(cacheRows, e, ratio));
             return node;
         }
 
         /// <summary>A CSA layer's selection past top-k: the lightning indexer's scores of the visible rows (the heads' rectified
         /// dot products with the indexer keys, weighted), its top-k, and the mask kept to those.</summary>
         private int SelectRows(GraphStep step, int layer, int s, int mask, int padded)
+        {
+            int picks = SelectPicks(step, layer, s, mask, padded, out int score);
+            return step.Op(GraphOp.TopKMask, stackalloc[] { mask, picks, score }, stackalloc long[] { 1, 0, 0 });
+        }
+
+        /// <summary>Whether sequence <paramref name="s"/>'s attention past top-k reads its selection's rows gathered: one decode row
+        /// on ggml_cuda (the legacy's KGATHER; the keys stop growing with the context). Elsewhere the selection masks every
+        /// compressed row (the frozen lanes' arithmetic).</summary>
+        private protected bool GathersDecodeKeys(GraphStep step, int s) => _backend == BackendType.GgmlCuda && step.Counts[s] == 1;
+
+        /// <summary>The lightning indexer's scores [padded, count] of sequence <paramref name="s"/>'s rows (in <paramref name="score"/>)
+        /// and each row's top-k picks of them [top-k, count] (I32).</summary>
+        private int SelectPicks(GraphStep step, int layer, int s, int mask, int padded, out int score)
         {
             LayerNodes nodes = NodesOf(step, layer);
             int count = step.Counts[s], first = step.First[s];
@@ -679,9 +789,8 @@ namespace TensorSharp.Models
             int cache = step.State(indexerCache, kvType, _indexerDim, indexerCache.Sizes[1], 1);
             int keys = step.Op(GraphOp.Cast, stackalloc[] { step.View3(cache, _indexerDim, 1, padded, rowBytes, rowBytes, 0) },
                 stackalloc long[] { GraphFormat.F32 });                                                    // [d, 1, padded]
-            int score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, mask });  // [padded, count]
-            int picks = RowPicks(step, score, Math.Min(padded, _indexerTopK));
-            return step.Op(GraphOp.TopKMask, stackalloc[] { mask, picks, score }, stackalloc long[] { 1, 0, 0 });
+            score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, mask });      // [padded, count]
+            return RowPicks(step, score, Math.Min(padded, _indexerTopK));
         }
 
         /// <summary>
@@ -708,6 +817,17 @@ namespace TensorSharp.Models
             int groupDim = Config.NumHeads / _oGroups * _headDim;
             const long f = sizeof(float);
             string name = LayerName(layer, "attn_output_a.weight");
+            if (_groupedOutputWhole.Contains(layer))
+            {
+                // ggml_cuda, a quantized LoRA, one device a stage (SplitGroupedOutput: never on tensor-parallel ranks): one batched
+                // product over the groups (the legacy's: the weight as [group dim, rank, groups], the heads as [group dim, rows,
+                // groups]), where a product, a copy and a join a group had cost three launches each (eight groups: 280 of a V4.1
+                // decode step's 723 mat-vecs and 280 of its joins).
+                int w = step.Reshape(step.Weight(name), groupDim, _oLora, _oGroups);
+                int grouped = step.Permute(step.Reshape(output, groupDim, _oGroups, rows), 0, 2, 1, 3);       // [group dim, rows, groups]
+                int low = step.Op(GraphOp.MulMat, w, grouped);                                                // [rank, rows, groups]
+                return step.Reshape(step.Cont(step.Permute(low, 0, 2, 1, 3)), (long)_oLora * _oGroups, rows);
+            }
             // A tensor-parallel rank's heads are whole groups (ShardingProblems): its groups' low-rank rows, which attn_output_b's
             // input-column shard of the rank reads.
             (int firstGroup, int groups) = RankGroups(step);

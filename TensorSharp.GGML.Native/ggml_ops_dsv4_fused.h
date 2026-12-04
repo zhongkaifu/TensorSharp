@@ -91,7 +91,27 @@ enum tsg_dsv4_fused_kind : int32_t
     // [ceil(ne0 / i0), rows...]: each block's maximum (fmaxf; a block of -inf stays -inf), the block holding column
     // pins[row] +inf (a negative pin pins nothing).
     TSG_GRAPH_POOL_MAX_1D       = 31,
+    // GraphOp.MulMat at GraphProductPrecision.ExactRows on ggml_cuda: a float weight src[0] [K, N] (F32, F16 or BF16,
+    // contiguous rows) times F32 columns src[1] [K, C] (contiguous) -> F32 1-D: the product [N, C] first, then (K over more
+    // than one part) the parts' products. Every output is reduced in one fixed order whatever C: K in parts of i0 values; in a
+    // part lane l of 32 sums its pairs k = 2l, 2l + 1, 2l + 64, 2l + 65, ... in order with fmaf, the lanes then by
+    // shuffle-down halving (16, 8, 4, 2, 1); the parts' sums in order. A column's value then does not depend on the columns
+    // beside it (a request's on its companions in a step), and a tile of columns reads each weight once
+    // (tsg_rows_product_order_f32 is the CPU reference of the same order).
+    TSG_GRAPH_ROWS_PRODUCT      = 32,
+    // GraphOp.TopK on ggml_cuda over wide rows (more than 1,024 columns, more than one row: where ggml's argsort takes CUB's
+    // segmented sort, which reads a count back to the host and so waits for the device mid-graph): F32 contiguous src[0]
+    // [ncols, rows] -> I32 [i0, rows], each row's i0 largest values' columns in descending order, equal values by column
+    // (the lower first: a stable descending sort's head). A radix select of the i0-th value, then a sort of the picks; no
+    // host round trip. i0 <= TSG_TOP_K_MAX.
+    TSG_GRAPH_TOP_K             = 33,
 };
+
+#define TSG_TOP_K_MAX 2048
+
+// TSG_GRAPH_ROWS_PRODUCT's part size (its i0) and the parts of K values.
+#define TSG_ROWS_PRODUCT_PART 2048
+static inline int64_t tsg_rows_product_parts(int64_t k, int64_t part) { return (k + part - 1) / part; }
 
 #define TSG_DSV4_FUSED_MAGIC 0x5453445356344655ull  // "TSDSV4FU"
 

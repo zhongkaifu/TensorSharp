@@ -167,6 +167,20 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph output failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>Leave outputs <paramref name="outputs"/> (by their <see cref="Output"/> order) on the device in the next runs
+        /// (empty: none): a layer split's stage rows for <see cref="HandOff"/>.</summary>
+        public void KeepOutputs(int[] outputs)
+        {
+            outputs ??= Array.Empty<int>();
+            if (GgmlNative.TSGgml_GraphKeepOutputs(Handle, outputs, outputs.Length) == 0)
+                throw new InvalidOperationException("ggml graph keep-outputs failed: " + GgmlBasicOps.LastNativeError());
+        }
+
+        /// <summary>A copy of kept output <paramref name="output"/> of the last run on device <paramref name="targetRank"/>, ordered
+        /// behind that run on the devices (the host waits for nothing); <see cref="IntPtr.Zero"/> where the backend cannot.
+        /// <paramref name="path"/>: 1 within one device, 2 peer to peer, 3 through the link's page-locked buffer.</summary>
+        public IntPtr HandOff(int output, int targetRank, out int path) => GgmlNative.TSGgml_GraphHandOff(Handle, output, targetRank, out path);
+
         /// <summary>Run <paramref name="node"/> for its side effect (a cache or state write).</summary>
         public void Effect(int node)
         {
@@ -325,6 +339,30 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphEffect(IntPtr graph, int node);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphKeepOutputs(IntPtr graph, int[] outputs, int n);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial IntPtr TSGgml_GraphHandOff(IntPtr graph, int output, int targetRank, out int path);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_DeviceRowsRegister(IntPtr rows, IntPtr token);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial void TSGgml_DeviceRowsUnregister(IntPtr token);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_DeviceRowsDownload(IntPtr rows, IntPtr host, long bytes);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial void TSGgml_DeviceRowsFree(IntPtr rows);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
