@@ -1913,6 +1913,15 @@ namespace
         // shared across ops but prefill is serialized under the GPU compute lock.
         // Falls back to per-call allocation when the backend has no reuse path.
         BufferHandle backend_buffer(nullptr);
+        // A streamed layer's expert stacks, input and routes are leaves this graph's allocator places (the prefetch's
+        // staging buffer aside): kept for the whole graph. Freed after their last read, the allocator put the following
+        // nodes over them, and ggml-cuda's fused gate/up/GLU MMQ kernel (one kernel for the three nodes) then wrote the
+        // GLU output over the gate stack while still reading it: ggml's fusion overlap check skips leaves, which it takes
+        // for weights in their own buffers. Qwen4-35B-A3B UD-IQ4_XS with --n-cpu-moe 20 on an A5000: every prompt of 128
+        // rows or more decoded NaN. Graph outputs are never freed, so nothing is placed over them.
+        if (stream_experts)
+            for (ggml_tensor* leaf : { hidden_t, gate_w, up_w, down_w, ids_t, weights_t })
+                if (leaf != nullptr) ggml_set_output(leaf);
         // A streamed offload graph runs BETWEEN two slices of the outer
         // whole-model graph, whose tensors are placed in the shared reuse
         // allocator; re-planning that allocator here would move them out from
