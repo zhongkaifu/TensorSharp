@@ -494,15 +494,17 @@ namespace TensorSharp.Models
                 if (overlap)
                 {
                     long m = (long)ratio * n;
+                    // The previous blocks' first halves and the blocks' own second halves, as [head, ratio, blocks] views of
+                    // the read rows (joined without copying each half out first).
                     values = step.Op(GraphOp.Concat, stackalloc[]
                     {
-                        step.Reshape(step.Cont(step.View2(kvRead, head, m, cw * f, 0)), head, ratio, n),
-                        step.Reshape(step.Cont(step.View2(kvRead, head, m, cw * f, m * cw * f + head * f)), head, ratio, n),
+                        step.View3(kvRead, head, ratio, n, cw * f, ratio * cw * f, 0),
+                        step.View3(kvRead, head, ratio, n, cw * f, ratio * cw * f, m * cw * f + head * f),
                     }, stackalloc long[] { 1 });
                     scores = step.Op(GraphOp.Concat, stackalloc[]
                     {
-                        step.Reshape(step.Cont(step.View2(scoreRead, head, m, cw * f, 0)), head, ratio, n),
-                        step.Reshape(step.Cont(step.View2(scoreRead, head, m, cw * f, m * cw * f + head * f)), head, ratio, n),
+                        step.View3(scoreRead, head, ratio, n, cw * f, ratio * cw * f, 0),
+                        step.View3(scoreRead, head, ratio, n, cw * f, ratio * cw * f, m * cw * f + head * f),
                     }, stackalloc long[] { 1 });
                 }
                 else
@@ -573,13 +575,14 @@ namespace TensorSharp.Models
         private protected virtual int RoundKey(GraphStep step, int k) => k;
 
         /// <summary>x [d, heads, n] (contiguous) with its last rotary dims rotated at <paramref name="positions"/> (I32 [n]): the
-        /// rest as it is, the tail through ggml_rope_ext, joined again.</summary>
+        /// rest as it is, the tail through ggml_rope_ext, joined again. Both parts are read as strided views of x (as the legacy
+        /// engines read them): copying them out first cost two copy kernels a rotation (with many heads, the whole query again).</summary>
         private protected static int RotateTail(GraphStep step, int x, long d, long heads, long n, RotarySpec rope, int positions)
         {
             const long f = sizeof(float);
             long r = rope.Dims;
-            int rest = step.Cont(step.View3(x, d - r, heads, n, d * f, d * heads * f, 0));
-            int tail = step.Cont(step.View3(x, r, heads, n, d * f, d * heads * f, (d - r) * f));
+            int rest = step.View3(x, d - r, heads, n, d * f, d * heads * f, 0);
+            int tail = step.View3(x, r, heads, n, d * f, d * heads * f, (d - r) * f);
             return step.Op(GraphOp.Concat, stackalloc[] { rest, step.RopeAt(tail, rope, positions) }, stackalloc long[] { 0 });
         }
 
@@ -593,8 +596,8 @@ namespace TensorSharp.Models
         {
             const long f = sizeof(float);
             long r = rope.Dims;
-            int rest = step.Cont(step.View3(x, d - r, heads, n, d * f, d * heads * f, 0));
-            int tail = step.Cont(step.View3(x, r, heads, n, d * f, d * heads * f, (d - r) * f));
+            int rest = step.View3(x, d - r, heads, n, d * f, d * heads * f, 0);
+            int tail = step.View3(x, r, heads, n, d * f, d * heads * f, (d - r) * f);
             _pairSigns ??= Enumerable.Range(0, (int)r).Select(i => (i & 1) == 0 ? 1f : -1f).ToArray();
             int signs = step.ConstantInputF32(_pairSigns, r, 1, 1);
             int turned = step.RopeAt(step.Op(GraphOp.Mul, tail, signs), rope, step.Positions);
