@@ -12,7 +12,6 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
-#include <mma.h>
 #include <math_constants.h>
 
 namespace
@@ -26,27 +25,9 @@ namespace
     constexpr int prefill_threads = 128;
     constexpr int picks_per_thread = 4;
     constexpr int index_heads = 4;
-    constexpr int score_warps = 4;
-    constexpr int score_tile = 16;
-    constexpr int score_keys = score_tile * score_warps;
-    constexpr int score_rows = score_tile;
-    constexpr float score_residual_scale = 4096.0f;
     constexpr int decode_score_warps = 8;
     constexpr int decode_keys_per_warp = 8;
     constexpr int decode_score_keys = decode_score_warps * decode_keys_per_warp;
-
-    __device__ float qsa_scalar_score(const float* query, const half* key, const float* weights)
-    {
-        float score = 0.0f;
-        for (int head = 0; head < index_heads; ++head)
-        {
-            float dot = 0.0f;
-            for (int c = 0; c < width; ++c)
-                dot = fmaf(query[head * width + c], __half2float(key[c]), dot);
-            score = fmaf(fmaxf(dot, 0.0f), weights[head], score);
-        }
-        return score;
-    }
 
     // A single index query has four F32 heads. Each warp scores eight pooled rows in
     // the order supplied by the row map. Widen the four F16 values per lane in registers,
@@ -93,115 +74,6 @@ namespace
         __syncthreads();
         if (tid < decode_score_keys && first + tid < pools)
             output[first + tid] = scores[tid] + __half2float(visibility[first + tid]);
-    }
-
-    // Score an original F16 KV view directly. Treat four heads of four consecutive queries
-    // as the sixteen rows of each MMA. Keep the query residual in a second F16 fragment
-    // with power-of-two scaling to preserve small F32 differences used by top-k.
-    __global__ void qsa_prefill_scores_mma(const float* query, const half* cache, const int32_t* key_rows,
-        const float* weights, const half* visibility, float* output, int rows, int pools, int64_t key_stride)
-    {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        namespace wmma = nvcuda::wmma;
-        __shared__ __align__(32) half q_hi[score_rows * index_heads][width];
-        __shared__ __align__(32) half q_lo[score_rows * index_heads][width];
-        __shared__ __align__(32) half k_tiles[score_warps][score_tile][score_tile];
-        __shared__ __align__(32) float scores[score_warps][score_tile][score_tile];
-        const int tid = threadIdx.x, warp = tid / warp_size, lane = tid % warp_size;
-        const int first_row = blockIdx.y * score_rows, first_key = blockIdx.x * score_keys;
-        bool needs_scalar = false;
-        for (int i = tid; i < score_rows * index_heads * width; i += blockDim.x)
-        {
-            const int matrix_row = i / width, c = i % width;
-            const int r = first_row + matrix_row / index_heads;
-            const float x = r < rows ? query[static_cast<int64_t>(first_row) * index_heads * width + i] : 0.0f;
-            // A rounded half residual scaled by 4096 fits for inputs up to this bound.
-            needs_scalar |= !isfinite(x) || fabsf(x) > score_residual_scale;
-            const half hi = __float2half_rn(x);
-            q_hi[matrix_row][c] = hi;
-            q_lo[matrix_row][c] = __float2half_rn((x - __half2float(hi)) * score_residual_scale);
-        }
-        if (__syncthreads_or(needs_scalar))
-        {
-            for (int i = tid; i < score_rows * score_keys; i += blockDim.x)
-            {
-                const int r = first_row + i / score_keys, p = first_key + i % score_keys;
-                if (r >= rows || p >= pools) continue;
-                const int64_t at = static_cast<int64_t>(r) * pools + p;
-                const half* key = cache + static_cast<int64_t>(key_rows[p]) * key_stride;
-                output[at] = qsa_scalar_score(query + static_cast<int64_t>(r) * index_heads * width, key,
-                    weights + r * index_heads) + __half2float(visibility[at]);
-            }
-            return;
-        }
-
-        constexpr int batches = score_rows * index_heads / score_tile;
-        using accumulator = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
-        accumulator products_hi[batches], products_lo[batches];
-        for (int b = 0; b < batches; ++b)
-        {
-            wmma::fill_fragment(products_hi[b], 0.0f);
-            wmma::fill_fragment(products_lo[b], 0.0f);
-        }
-
-        const int key_in_warp = lane / 2, col_in_tile = (lane % 2) * 8;
-        const int load_key = first_key + warp * score_tile + key_in_warp;
-        const half* key = load_key < pools ? cache + static_cast<int64_t>(key_rows[load_key]) * key_stride : nullptr;
-        for (int d = 0; d < width; d += score_tile)
-        {
-            // Two lanes stage one indexed key; the four query tiles reuse it.
-            const uint4 packed = key != nullptr ? *reinterpret_cast<const uint4*>(key + d + col_in_tile) : make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(&k_tiles[warp][key_in_warp][col_in_tile]) = packed;
-            __syncwarp();
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> k_fragment;
-            wmma::load_matrix_sync(k_fragment, &k_tiles[warp][0][0], score_tile);
-#pragma unroll
-            for (int b = 0; b < batches; ++b)
-            {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> q_fragment;
-                wmma::load_matrix_sync(q_fragment, &q_hi[b * score_tile][d], width);
-                wmma::mma_sync(products_hi[b], q_fragment, k_fragment, products_hi[b]);
-                wmma::load_matrix_sync(q_fragment, &q_lo[b * score_tile][d], width);
-                wmma::mma_sync(products_lo[b], q_fragment, k_fragment, products_lo[b]);
-            }
-            __syncwarp();
-        }
-
-#pragma unroll
-        for (int b = 0; b < batches; ++b)
-        {
-            for (int i = 0; i < products_hi[b].num_elements; ++i)
-                products_hi[b].x[i] = fmaf(products_lo[b].x[i], 1.0f / score_residual_scale, products_hi[b].x[i]);
-            wmma::store_matrix_sync(&scores[warp][0][0], products_hi[b], score_tile, wmma::mem_row_major);
-            __syncwarp();
-            for (int i = lane; i < score_tile * score_tile / index_heads; i += warp_size)
-            {
-                const int r = first_row + b * (score_tile / index_heads) + i / score_tile;
-                const int p = first_key + warp * score_tile + i % score_tile;
-                if (r >= rows || p >= pools) continue;
-                const float* weight = weights + r * index_heads;
-                float score = 0.0f;
-                bool finite = true;
-                for (int h = 0; h < index_heads; ++h)
-                {
-                    const float dot = scores[warp][(i / score_tile) * index_heads + h][i % score_tile];
-                    finite &= isfinite(dot);
-                    score = fmaf(fmaxf(dot, 0.0f), weight[h], score);
-                }
-                if (!finite)
-                {
-                    const half* row = cache + static_cast<int64_t>(key_rows[p]) * key_stride;
-                    score = qsa_scalar_score(query + static_cast<int64_t>(r) * index_heads * width, row, weight);
-                }
-                const int64_t at = static_cast<int64_t>(r) * pools + p;
-                output[at] = score + __half2float(visibility[at]);
-            }
-            __syncwarp();
-        }
-#else
-        (void)query; (void)cache; (void)key_rows; (void)weights; (void)visibility; (void)output;
-        (void)rows; (void)pools; (void)key_stride;
-#endif
     }
 
     // Retain exactly the upstream TopKMask's selected blocks, ordered by cell. The
@@ -388,26 +260,13 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
     const int cell_stride = desc->i0;
     if (desc->kind == TSG_CUDA_QSA_INDEX_SCORES)
     {
-        const int pools = static_cast<int>(dst->ne[0]), rows = static_cast<int>(dst->ne[1]);
-        const auto* query = static_cast<const float*>(dst->src[0]->data);
-        const auto* cache = static_cast<const half*>(dst->src[1]->data);
-        const auto* key_rows = static_cast<const int32_t*>(dst->src[2]->data);
-        const auto* weights = static_cast<const float*>(dst->src[3]->data);
-        const auto* visibility = static_cast<const half*>(dst->src[4]->data);
-        auto* scores = static_cast<float*>(dst->data);
-        const int64_t key_stride = static_cast<int64_t>(dst->src[1]->nb[1] / sizeof(half));
-        if (rows == 1)
-        {
-            const int blocks = (pools - 1) / decode_score_keys + 1;
-            qsa_decode_scores_vec<<<blocks, decode_score_warps * warp_size, 0, stream>>>(
-                query, cache, key_rows, weights, visibility, scores, pools, key_stride);
-        }
-        else
-        {
-            const dim3 grid((pools - 1) / score_keys + 1, (rows - 1) / score_rows + 1);
-            qsa_prefill_scores_mma<<<grid, score_warps * warp_size, 0, stream>>>(
-                query, cache, key_rows, weights, visibility, scores, rows, pools, key_stride);
-        }
+        GGML_ASSERT(dst->ne[1] == 1);
+        const int pools = static_cast<int>(dst->ne[0]);
+        qsa_decode_scores_vec<<<(pools - 1) / decode_score_keys + 1, decode_score_warps * warp_size, 0, stream>>>(
+            static_cast<const float*>(dst->src[0]->data), static_cast<const half*>(dst->src[1]->data),
+            static_cast<const int32_t*>(dst->src[2]->data), static_cast<const float*>(dst->src[3]->data),
+            static_cast<const half*>(dst->src[4]->data), static_cast<float*>(dst->data), pools,
+            static_cast<int64_t>(dst->src[1]->nb[1] / sizeof(half)));
     }
     else if (desc->kind == TSG_CUDA_QSA_COMPACT)
     {

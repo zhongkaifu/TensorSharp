@@ -199,7 +199,7 @@ namespace TensorSharp.Graph
         /// the K and V caches [d, capacity, kvHeads] and the rows' KV indices [rows] (the rows the step wrote). Ip: R, picks,
         /// the window (the keys the mask spans), idxDim, idxHeads, heads, kvHeads, d, the attention's key bound (its kvMax).
         /// In optional Ip[9], bit value 1 requests sparse prefill and bit value 4 requests indexed, one-row sparse decode.
-        /// Bit value 2 opts into the executor's index scoring over the cache's pooled rows without gathering them first.
+        /// Bit value 2 opts into scoring the mapped pooled keys directly during indexed decode.
         /// Both use the canonical layout. Rows are absolute cache positions,
         /// block b maps in order to cells [b * ratio, (b + 1) * ratio), and the tail consists of the current
         /// incomplete block up to the query position. The mask is plain causal, K/V are cache prefixes, and

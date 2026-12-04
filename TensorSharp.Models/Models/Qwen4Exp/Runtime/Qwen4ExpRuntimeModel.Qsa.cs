@@ -464,15 +464,25 @@ namespace TensorSharp.Models
             bool structuralVisibility = !step.IsDecode && !step.RecurrentSnapshots && step.UsesStructuralCausalMask(count);
             var visible = structuralVisibility ? null : new ushort[pools * count];
             var tail = new int[(ratio - 1) * count];      // row q's incomplete block's cells (out of range past them)
+            Array.Fill(cells, keys);
+            int previousComplete = 0;
             void Plan(int first)
             {
-                int complete = (first + count) / ratio;
-                for (int b = 0; b < pools; b++)
+                int complete = Math.Min(pools, (first + count) / ratio);
+                // Most decode steps only change the tail. Update the range that became complete or was rewound.
+                if (complete < previousComplete)
                 {
-                    pooledRows[b] = b < complete ? b * ratio + ratio - 1 : 0;
-                    for (int i = 0; i < ratio; i++)
-                        cells[b * ratio + i] = b < complete ? b * ratio + i : keys;
+                    Array.Clear(pooledRows, complete, previousComplete - complete);
+                    Array.Fill(cells, keys, complete * ratio, (previousComplete - complete) * ratio);
                 }
+                for (int b = previousComplete; b < complete; b++)
+                {
+                    int firstCell = b * ratio;
+                    pooledRows[b] = firstCell + ratio - 1;
+                    for (int i = 0; i < ratio; i++)
+                        cells[firstCell + i] = firstCell + i;
+                }
+                previousComplete = complete;
                 for (int r = 0; r < count; r++)
                 {
                     int p = first + r, tailStart = (p + 1) / ratio * ratio;

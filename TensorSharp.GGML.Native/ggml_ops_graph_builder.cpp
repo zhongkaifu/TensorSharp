@@ -1767,17 +1767,13 @@ namespace
                 || cache->ne[2] != ip[6] || cache->ne[3] != 1)
                 return;
         if (k->ne[1] != v->ne[1]) return;
-        static const bool mma_index_enabled = [] {
-            const char* option = std::getenv("TS_GGML_CUDA_QSA_INDEX_MMA");
-            return option != nullptr && std::strcmp(option, "1") == 0;
-        }();
         static const bool decode_index_enabled = [] {
             const char* option = std::getenv("TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE");
             return option != nullptr && std::strcmp(option, "1") == 0;
         }();
         g->qsa_selected = {static_cast<int>(g->open_regions.size()) + 1, static_cast<int>(ip[2]), static_cast<int>(ip[1]),
-            indexed_decode, q, k, v, pos, ip[3] == 128 && ip[4] == 4
-                && ((indexed_decode ? decode_index_enabled : mma_index_enabled) || (ip[9] & direct_index) != 0)};
+            indexed_decode, q, k, v, pos, indexed_decode && ip[3] == 128 && ip[4] == 4
+                && (decode_index_enabled || (ip[9] & direct_index) != 0)};
     }
 
     ggml_tensor* try_cuda_qsa_index_scores(TsgGraph* g, ggml_tensor* query, ggml_tensor* gathered,
