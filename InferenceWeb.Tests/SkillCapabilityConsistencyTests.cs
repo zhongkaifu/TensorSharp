@@ -101,7 +101,7 @@ public class SkillCapabilityConsistencyTests
     [InlineData("gpt-oss")]
     [InlineData("muse-glimmer")]
     [InlineData("nemotron_h_moe")]
-    [InlineData("deepseek4")]
+    [InlineData("deepseek41")]
     [InlineData("glm-dsa")]
     public void TheFamiliesThatCanDoTheRoundTrip_StillOfferTools(string architecture)
     {

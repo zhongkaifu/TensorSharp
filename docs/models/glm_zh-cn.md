@@ -139,7 +139,7 @@ KDA/MLA 计算图提供了独立的多节点适配器，见[多节点指南](../
 
 原生执行器把所有缓存都留在设备上，所以一个请求的状态就是一个原生 **slot** ——
 每层完整的一套 MLA 与 indexer 缓存，外加它自己的 `n_past`；把请求绑定到 slot 只是
-切换活动 slot，不搬运任何 KV 字节（`GlmDsaModel.PerSeqCache.cs`，与 DeepSeek V4
+切换活动 slot，不搬运任何 KV 字节（`GlmDsaModel.PerSeqCache.cs`，与 DeepSeek V4.1
 使用同一套契约）。每个 slot 的计算图独立缓存与捕获，因此并发请求各自重放自己那张
 已捕获的 CUDA 图，而不会重建、也不会重放别的请求里写死的缓存地址。
 
@@ -422,7 +422,7 @@ offload 与张量并行可以叠加：`--n-cpu-moe 30 --tp 2` 能正常加载，
 
 主机侧的专家矩阵乘运行在执行器的 CPU 工作线程池上。默认大小为 `TS_GLM_THREADS`（或 min(核数, 32)），
 开启 `--n-cpu-moe` / `--cpu-moe` 或没有 GPU 时改为全部可用 CPU；随后由 `--cpu-moe-threads N`
-取代（Linux 上同样生效），而在进程启动前导出的 `TS_CPU_MOE_THREADS` 仍优先于该参数——与 DeepSeek V4
+取代（Linux 上同样生效），而在进程启动前导出的 `TS_CPU_MOE_THREADS` 仍优先于该参数——与 DeepSeek V4.1
 执行器的优先级相同。加载日志会打印结果：`[glm] CPU worker pool: threads=N, persistent=yes`。
 
 ### 上下文长度

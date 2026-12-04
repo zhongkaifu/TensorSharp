@@ -96,8 +96,8 @@ public class DeepSeek4LoadStageDocumentationTests
 
         var expected = new Dictionary<string, string>
         {
-            ["docs/env_var_feature_matrix.md"] = "off for DeepSeek V4 / V4.1",
-            ["docs/env_var_feature_matrix_zh-cn.md"] = "DeepSeek V4 / V4.1 为关闭",
+            ["docs/env_var_feature_matrix.md"] = "off for DeepSeek V4.1",
+            ["docs/env_var_feature_matrix_zh-cn.md"] = "DeepSeek V4.1 为关闭",
         };
         foreach ((string matrix, string defaultText) in expected)
         {

@@ -9,25 +9,21 @@ using TensorSharp.Models.Architecture;
 
 namespace TensorSharp.Models
 {
-    /// <summary>DeepSeek V4 (Flash) architecture plug-in.</summary>
+    /// <summary>
+    /// What DeepSeek V4.1 (<see cref="DeepSeek41Architecture"/>) shares with the removed DeepSeek V4 descriptor: the serving seam
+    /// of the unified-runtime family and the KV cache dtype rules. DeepSeek V4 (<c>deepseek4</c>) itself is no longer an
+    /// architecture: its support was removed on 2026-12-04 (docs/design/deepseek-unified.md D16), and a <c>deepseek4</c> GGUF is
+    /// refused at load (<see cref="ModelArchitectureRegistry.RemovedArchitectures"/>).
+    /// </summary>
     internal static class DeepSeek4Architecture
     {
         /// <summary>
-        /// The V4 text decoder on the shared decoder runtime (<see cref="DeepSeek4RuntimeModel"/>, docs/design/deepseek-unified.md
-        /// stage S2). The descriptor's factory still builds the legacy <see cref="DeepSeek4Model"/> until the switch (stage S10);
-        /// tests and validation tools build the runtime family here.
-        /// </summary>
-        internal static ModelBase CreateRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1, string draftModelPath = null)
-            => new DeepSeek4RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath);
-
-        /// <summary>
-        /// The serving seam of the unified-runtime families before the switch: set by the eng tool that runs the real server and CLI
-        /// on them (eng/validation/DeepSeekRuntimeHost) before anything loads a model, it makes the V4 and V4.1 descriptors'
-        /// factories build <see cref="DeepSeek4RuntimeModel"/> / <see cref="DeepSeek41RuntimeModel"/> instead of the legacy models,
+        /// The serving seam of the unified-runtime family before the switch: set by the eng tool that runs the real server and CLI
+        /// on it (eng/validation/DeepSeekRuntimeHost) before anything loads a model, it makes the V4.1 descriptor's factory build
+        /// <see cref="DeepSeek41RuntimeModel"/> instead of the legacy model,
         /// so the serving gates of stage S4 (multi-turn prefix reuse, concurrency, identical resends) run through the real surfaces.
         /// No option, switch or environment variable sets it, and tests do not (they build the families through
-        /// <see cref="CreateRuntimeModel"/>). Stage S10 makes the runtime families the factories' and deletes this.
+        /// <see cref="DeepSeek41Architecture.CreateRuntimeModel"/>). Stage S10 makes the runtime family the factory's and deletes this.
         /// </summary>
         internal static volatile bool DescriptorBuildsTheRuntimeFamily;
 
@@ -36,30 +32,6 @@ namespace TensorSharp.Models
         internal static ModelBase CreateRuntimeModelForServing(Func<string, BackendType, int, ITensorParallelGroup, int, string, ModelBase> create,
             ModelCreateContext c)
             => create(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath);
-
-        public static ModelArchitectureDescriptor Descriptor { get; } = new()
-        {
-            Id = "deepseek4",
-            DisplayName = "DeepSeek V4 (Flash)",
-            Aliases = new[] { "deepseek4" },
-            Factory = c => DescriptorBuildsTheRuntimeFamily
-                ? CreateRuntimeModelForServing(CreateRuntimeModel, c)
-                : new DeepSeek4Model(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.DraftModelPath, c.LayerSplitDegree),
-            Serving = new ServingContract
-            {
-                Implementation = ServingImplementation.Bespoke,
-                Backends = new[] { BackendType.Cpu, BackendType.Cuda, BackendType.GgmlCpu, BackendType.GgmlCuda, BackendType.GgmlVulkan },
-                HasRoutedExperts = true,
-                ContinuousBatching = MechanismSupport.On(BackendType.Cuda, BackendType.GgmlCpu, BackendType.GgmlCuda, BackendType.GgmlVulkan)
-                    .ElsewhereGap("the pure-C# DeepSeek executor (--backend cpu) serves concurrent requests one at a time."),
-                TensorParallel = MechanismSupport.None(
-                    "deepseek4 (DeepSeek V4) places whole layers across local GPUs; it does not implement tensor parallelism. Use --layer-split N."),
-                LayerSplit = MechanismSupport.On(BackendType.GgmlCuda, BackendType.GgmlVulkan, BackendType.Cuda).KeepsBatching(),
-                HybridParallel = MechanismSupport.None("deepseek4 (DeepSeek V4) does not implement tensor parallelism, so it cannot combine it with --layer-split."),
-                ExpertOffload = MechanismSupport.On(BackendType.Cpu, BackendType.GgmlCpu, BackendType.GgmlCuda, BackendType.GgmlVulkan)
-                    .ElsewhereGap("the direct-CUDA DeepSeek engine keeps every routed expert in VRAM; use --backend ggml_cuda for --n-cpu-moe."),
-            },
-        };
 
         /// <summary>
         /// The K/V storage every DeepSeek V4 / V4.1 executor actually uses. The

@@ -1,5 +1,15 @@
 # DeepSeek V4 / V4.1 on the unified runtime and tensor executors
 
+> **DeepSeek V4 was removed; this work now covers DeepSeek V4.1 only ([D16](#8-decisions), 2026-12-04).** The user ruled V4
+> (`deepseek4`, the V4-Flash-0731 checkpoints) a legacy model and asked for all of its code, options, configs and switches to
+> be deleted. Stage RV4 (`wip/dsv4-rm-v4`) removed its descriptor (a `deepseek4` GGUF is now refused at load, exit 2, naming
+> the removal and that V4.1 is supported), its chat protocol, its non-DSpark test cases, its preset, catalog entries and model
+> cards; stage S6 removes V4 DSpark (the `mtp.*` drafter, its fixture, goldens, tests and conversion), after which V4's
+> remaining synthetic fixture and frozen cases go. Only V4.1 (`deepseek41`, the 1017 included) moves onto the runtime. The
+> sections below keep the V4 design, measurements and stage history as the record; rows and gates that served V4 only are
+> marked "removed (D16)". V4 branches inside the legacy files V4.1 still runs on, inside the runtime base class
+> `DeepSeek4RuntimeModel` and in native code go with the legacy in S11.
+
 Status: design, plus stage S0's Mac part (synthetic fixtures and the legacy's outputs frozen per Mac lane,
 [§5](#5-the-legacy-baseline-stage-s0)). Written 2026-12-02 on `feature/deepseek-unified`, cut from `origin/main` b3eff80e.
 ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with `TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about
@@ -391,6 +401,9 @@ decode 34.4 at depth 2048; DSpark 55-60 tok/s at 80% acceptance; perplexity 2.48
 
 ## 6. Gates
 
+V4's lanes and gates were removed with V4 (D16); the rules below hold V4.1, and the V4 figures in them are the record the
+allowances were derived from.
+
 All logs, reports and snapshots go to the ignored `artifacts/` or `docs/validation/`; every report records ggml bb877c0c,
 the device, the driver and file sha256s; a skipped or unavailable scenario is reported as **not run**. Tests never set
 process environment variables; options vary through model seams.
@@ -517,7 +530,7 @@ lanes cpu/ggml_cpu/ggml_metal/MLX); "VM" = 4x A40 (real weights; ggml_cuda, cuda
 |---|---|---|---|---|---:|
 | **S0** Oracles | this design; synthetic fixtures + frozen goldens on the Mac lanes (done); real-weight legacy baselines + known failures (VM, running); the CUDA/Vulkan/linux-x64 synthetic lanes frozen with `freeze-deepseek-goldens.sh` | `docs/design/deepseek-unified.md`, `Dsv4SyntheticFixture.cs`, `DeepSeekGoldens.cs`, `Fixtures/DeepSeek/` | files byte-reproducible per lane (done on the Mac) | Mac + VM | 2 |
 | **S1** IR and runtime hooks | ops `HcComb/HcPre/HcPost`, `QuantRound`, `PoolMax1d`, `Argsort` kernels on tensor executors, inverse RoPE check; hooks `ValueIsKey`, `CompressedCacheRows` (+ second extra cache), `EmitRouter`, clamped SwiGLU kind, `MoeSelect` gating kinds; generalized row pruning (YOCO) | `TensorSharp.Core/Graph`, `ggml_ops_graph_builder.cpp` (+ custom quant node, Metal/Vulkan kernels), executors, `StandardDecoderModel*.cs` | op conformance per executor vs ggml CPU (bit-exact for `QuantRound`; 1e-6 for HC); every runtime family's digest unchanged (`RuntimeFamilyDigestTests`) | Mac (Vulkan kernel on VM) | 6 |
-| **S2** V4 text decoder | `DeepSeek4RuntimeModel` one device: HC, attention, CSA/HCA compressors + state rings, indexer, hash MoE, head mixer; behind a test seam (descriptor still builds legacy) | `Models/DeepSeek4/Runtime/` | §6.1 synthetic on cpu, ggml_cpu, ggml_metal, MLX (new lane); V4 real weights greedy/NLL on ggml_cuda (1 GPU + host experts if needed) | Mac + VM | 5 |
+| **S2** V4 text decoder (removed, D16: the class stays as V4.1's base until S11) | `DeepSeek4RuntimeModel` one device: HC, attention, CSA/HCA compressors + state rings, indexer, hash MoE, head mixer; behind a test seam (descriptor still builds legacy) | `Models/DeepSeek4/Runtime/` | §6.1 synthetic on cpu, ggml_cpu, ggml_metal, MLX (new lane); V4 real weights greedy/NLL on ggml_cuda (1 GPU + host experts if needed) | Mac + VM | 5 |
 | **S3** V4.1 text decoder | `DeepSeek41RuntimeModel`: delayed gates, ratio 1/2 compressors with KV/index-source sharing, candidate filter, `QuantRound` caches, Engram (host + device), YOCO | same | §6.1 synthetic incl. `@yoco`; real 1017 greedy/NLL/top-10 on ggml_cuda | Mac + VM | 6 |
 | **S4** Serving | slots, unified step, batched decode, prefix cache (`CanRewindPrimary`, lcm truncation, checkpoints, files), retention, concurrency; V4 truncation (new) | runtime + family | content independence (batched == alone), rewind == re-prefill, multi-turn thinking reuse >= legacy's per turn, c4 = sequential text | Mac + VM | 4 |
 | **S5** CUDA and performance | ggml_cuda fused regions (sparse MQA attention, compressors, HC, quant) only where faster; direct-CUDA executor kernels for every new op/fusion (from `Dsv4CudaEngine`); Vulkan (quant kernel), Metal sparse attention; graph cache by bytes | `ggml_ops_graph_builder.cpp`, `CudaGraphExecutor*.cs`, kernels (+PTX) | §6.2/6.3 on ggml_cuda, cuda, ggml_vulkan vs legacy (1 GPU + layer split 4); Metal/MLX synthetic speed recorded (no legacy Metal speed gate: D4) | VM (+ Mac) | 8 |
@@ -533,6 +546,8 @@ Total about **57 agent-days**; the VM is the bottleneck from S5 on (two 4x A40 b
 measures). Legacy stays reachable only through the oracle test seam between S10 and S11 (no user switch).
 
 ### 7.1 S1b and S2 status (Mac part)
+
+(S2's V4 family was removed with V4, D16; the S1b hooks and S2's shared mechanisms serve V4.1.)
 
 **S1b, the runtime hooks** (shared code; every existing family's program unchanged, `RuntimeFamilyDigestTests`):
 
@@ -822,60 +837,115 @@ legacy-encoder modes go with the legacy (S11).
 
 | Piece | Where | What it does |
 |---|---|---|
-| Family-block backbone | `StandardDecoderModel.FamilyBlockDraft.cs`, `DFlashConfig.FromFamilyDrafter` / `FamilyShape` | G10's one implementation: a DSpark drafter whose stages are the target family's own blocks. The three layouts (`deepseek4-dspark`, `deepseek41-dspark`, the 1017's llama.cpp `dflash` export; every published key and tensor spelling, the export's noise token and Markov rank from the target's `{arch}.dspark.*` record) are parsed against the family's shape and refused, naming why, where they do not fit. The stages load through the trunk's loader as layers past the stack (`blk.{NumLayers + s}`), the heads under `dflash.`. Context rows: `fc` (`main_proj`) and `enc.output_norm` (`main_norm`) as DFlash's, then each stage's ring key from the family. The block: the family's stream input, each stage as the family's layer (block input / output, projections and rotary, attention over the window before the anchor plus the whole block, non-causal, the shared MoE at the drafter's expert counts), the family's head collapse, the drafter's norm, the shared Markov head and the confidence projection (`conf_proj` over [pre-norm row; w1[prev]]) |
+| Family-block backbone | `StandardDecoderModel.FamilyBlockDraft.cs`, `DFlashConfig.FromFamilyDrafter` / `FamilyShape` | G10's one implementation: a DSpark drafter whose stages are the target family's own blocks. V4.1's two layouts (`deepseek41-dspark`, its stages spelled `mtp.*` or `dspark.*`, and the 1017's llama.cpp `dflash` export, whose noise token and Markov rank come from the target's `{arch}.dspark.*` record) are parsed against the family's shape and refused, naming why, where they do not fit; V4's `deepseek4-dspark` left with V4 (a V4.1 target refuses it by name). The stages load through the trunk's loader as layers past the stack (`blk.{NumLayers + s}`), the heads under `dflash.`. Context rows: `fc` (`main_proj`) and `enc.output_norm` (`main_norm`) as DFlash's, then each stage's ring key from the family. The block: the family's stream input, each stage as the family's layer (block input / output, projections and rotary, attention over the window before the anchor plus the whole block, non-causal, the shared MoE at the drafter's expert counts), the family's head collapse, the drafter's norm, the shared Markov head and the confidence projection (`conf_proj` over [pre-norm row; w1[prev]]) |
 | Family hooks | `FamilyDrafterShape`, `PrepareFamilyDrafterWeights`, `EmitCaptureRow`, `EmitFamilyDraftKey`, `EmitFamilyDraftAttention`, `EmitFamilyDraftHeadInput`, `CapturesFollowLayerPrologue` | what a family declares; nothing DeepSeek-named in the shared code |
 | Verify over position-addressed states | `.Recurrent.cs` (`VerifyKeepsStateWindows`), `.RowReplay.cs` | states rewound by position (DeepSeek's compressor rings, the Engram history) take no verify snapshots (they had refused); a speculating request's prompt chunk is a row-replay call (V4.1's YOCO runs as the legacy's speculative forward did); a verify is never cut; a cut step's follow writes the kept rows |
 | Placement (Qwen 3.5 too) | `.FamilyBlockDraft.cs`, `.Placement.cs`, `ModelBase.LayerSplit.cs` | the drafter, its rings and heads on the head's stage of a whole-layer split (its follow tapped there). The whole-layer balance weighs a drafter named for the load on that stage (`LastStageExtraBalanceBytes`: its file and ring allowance) and keeps its first target layer there (no stage starts after it; a split that cannot is refused before any device memory). Routed experts the explicit placement keeps in host memory still weigh (a prompt chunk streams a layer's stack to the device: weighed as nothing, V4.1's two offloaded layers left stage 0 no room for the 3.1 GB staging buffer of a 2048-row chunk). Tensor parallelism and multi-node pipelines refused, named; the drafter stages' experts never offloaded. The balance change also moves Qwen 3.5's stages when a DFlash / DSpine drafter is named (it set `_pendingDraftBytes` already; e.g. Qwen3.8-27B UD-IQ3_XXS + DFlash2 at --layer-split 2: [0,38) [38,65) -> [0,42) [42,65)); without a drafter no plan changes. Checked on an A40 pair against main: decode 42.3 vs 42.5 tok/s, a greedy DFlash2 generation the same text at 69.0 vs 70.1 tok/s, peak VRAM 12.3 / 7.1 GB vs 11.3 / 7.9 GB, no OOM; the two-stage DFlash / DFlash2 tests pass on ggml_cuda |
 | Host experts with DeepSeek's clamped SwiGLU | `MoeHostExperts` activation 4 (fp[1] = the limit): `ggml_ops_graph_builder.cpp`, `ggml_ops_moe.cpp`, `ggml_ops_host_moe_decode.cpp` (`TSGgml_HostExpertRowsClamped`), `TensorGraphExecutor.HostExperts`, `IGraphExpertHost.ComputeClamped` | brief item 4 (the legacy's V4.1 DSpark placement is `--n-cpu-moe 2`): GGML's host segment computes it as activation 0 at `HostMoeSegment::swiglu_limit` (the decode kernel honoured it already; the general host evaluation and its prompt graph now clamp; Metal's grouped expert GEMM and the accelerator tiers decline a clamped layer); the tensor executors clamp their device routes and the expert host computes the rest; the CUDA executor's doorbell / staged paths have no clamps (generic path, one warning) |
 | Owned nodes beside host pauses on ggml_cuda | `TSGgml_GraphRun` | a graph holding TensorSharp's own nodes (V4.1's `QuantRound` / `PoolMax1d`, the exact F32 attention and products) runs its host-MoE segments on the fused-op backend (same stream); Metal and Vulkan still refuse such a graph, named |
 | Timing-free greedy schedule | `ISpeculativeTarget.SpecGreedyScheduleIsTimingFree`, `SpeculationGovernorFactory` | the coordinator's determinism gate: a qualified greedy request's own family-block drafter runs without the cost governor (whose wall-clock verdicts chose which steps verify, so the legacy's sends of one prompt emitted different texts); sampled requests, other heads and an explicit `TS_SPEC_ADAPTIVE` keep the governor |
+| Graph cache with a drafter | `StandardDecoderModel.Graph.cs` (`TrimGraphCache`, `ReleaseDrafterGraphs`), `GraphPlanCensus.ComputeBytes` (`TSGgml_GraphCensus` out[6]) | with a block drafter each whole-layer stage keeps up to 64 compiled graphs, those past 8 only while its device keeps the memory budget's headroom free (a replayable GGML graph keeps its own compute buffer there; the free bytes less the headroom, signed: a device already inside the headroom keeps 8), and a slot short of room releases them to 8 a stage; without a drafter 32 in all, as before. One budget of 32 for every stage held fewer graphs than a DSpark request steps through at --layer-split 4 (windows of 1-6 rows on every stage), so most DSpark steps traced and compiled their graphs again (S6-13) |
 
-**Family** (`DeepSeek4RuntimeModel.Dspark.cs`): features `hc_mean` of the streams (V4: layer outputs, captured entering the next
-layer; V4.1: attention inputs after Engram); ring keys `attn_kv` -> its norm -> the raw rotary at the rows' positions -> V4.1's
-FP8 round -> F16; attention with the sinks at the trunk's precision (V4.1 exact F32); head V4's `hc_head` mixer / V4.1's
-delayed-gate collapse; the stages' SwiGLU clamps the last layer's (the legacy padded them so). V4.1 keeps YOCO only where every
+**Family** (`DeepSeek4RuntimeModel.Dspark.cs`, V4.1 only since V4 left the project): features `hc_mean` of the streams at the
+target layers' attention inputs after Engram; ring keys `attn_kv` -> its norm -> the raw rotary at the rows' positions -> the
+FP8 round -> F16; attention with the sinks in exact F32 (the trunk's); head the delayed-gate collapse; the stages' SwiGLU clamps
+the last layer's (the legacy padded them so). V4.1 keeps YOCO only where every
 drafter target is after the replay layer (the legacy's `dsv41_yoco.h`; the 1017 drafter's targets 37-39 are, so YOCO stays on).
 
-**Gates on the Mac (synthetic, head 33dda60d; `DeepSeekRuntimeDsparkTests`, cpu pin 207 passed / 13 skipped, metal pin 193 /
-14, 0 failed):**
+**Gates on the Mac (synthetic; `DeepSeekRuntimeDsparkTests`; V4's rows left with V4 on 12-04):**
 
 | Gate | Result |
 |---|---|
-| Drafter vs the frozen legacy drafter (ggml_cpu; `*-fresh`: each block after a fresh one-call prefill) | F32 twins strict: V4 30/30 drafts equal, confidences 5.4e-7 from the frozen; V4.1 30/30, 6.6e-5; 1017 dflash 24/24, 2.5e-3 (trunk outputs 2-3e-4, inside S3's V4.1 F32 1.1e-3). Q8: V4.1 24/24 and 24/24, the 1017 dflash 21/23 and 25/27 equal before a parting at the drafter's own near-tie (Q8 trunks ~2e-2 apart move its features); outputs within the lanes' Q8 rules (V4 worst relL2 2.5e-2 vs the legacy's chunking spread 2.7e-2) |
-| The legacy's DSpark scripts (`dspark`, teacher-forced on the frozen anchors) | the first block after the prompt call: 4/4, 4/4, 5/5 drafts equal (V4's 0/1: the frozen call-shape); later rounds reported (the legacy's drafter state is call-shaped, S6-3); verify rows within the Q8 rules |
-| DSpark == the runtime's plain greedy (block drafter and scripted partial accepts, 24 tokens) | bit for bit on ggml_cpu, the managed executor (tie 0.1, S6-7), ggml_metal, MLX: V4, V4.1, 1017 dflash exact and YOCO |
+| Drafter vs the frozen legacy drafter (ggml_cpu; `*-fresh`: each block after a fresh one-call prefill) | F32 twins strict: V4.1 30/30 drafts equal, confidences 6.6e-5 from the frozen; 1017 dflash 24/24, 2.5e-3 (trunk outputs 2-3e-4, inside S3's V4.1 F32 1.1e-3). Q8: V4.1 24/24 and 24/24, the 1017 dflash 21/23 and 25/27 equal before a parting at the drafter's own near-tie (Q8 trunks ~2e-2 apart move its features); outputs within the lanes' Q8 rules |
+| The legacy's DSpark scripts (`dspark`, teacher-forced on the frozen anchors) | the first block after the prompt call: 4/4 and 5/5 drafts equal; later rounds reported (the legacy's drafter state is call-shaped, S6-3); verify rows within the Q8 rules |
+| DSpark == the runtime's plain greedy (block drafter and scripted partial accepts, 24 tokens) | ggml_cpu, the managed executor (tie 0.1, S6-7), ggml_metal, MLX: V4.1 and 1017 dflash, exact and YOCO |
 | Through the engine (1 and 3 requests at once: the batched verify) | equal on every Mac lane |
-| A rejection leaves no trace (a 6-row verify keeps 2 and rewinds vs a fresh prefill) | the next block equal and the next 6 decode rows bit for bit (ggml_metal V4 7.7e-6: Metal's matrix vs vector kernels, bound 1e-4) |
+| A rejection leaves no trace (a 6-row verify keeps 2 and rewinds) | against a run that rejected other drafts: bit for bit on every lane; against a fresh prefill: bit for bit where a row's arithmetic does not follow its call's width (ggml_cpu, the managed executor on arm64), within 1e-4 on ggml_metal |
+| The steps replay their graphs (a teacher-forced DSpark request run again on the engine's unified-slot path) | no graph built the second time, its rows bit for bit the first run's (greedy ids and sampled logits; ggml_cpu, ggml_metal; over two stages on ggml_cuda); with a drafter the cache keeps every graph a request steps through while the device has room, 8 a stage without room, and 32 in all without a drafter; a slot short of room releases the drafter's graphs to 8 a stage (S6-13) |
 | Over two whole-layer stages (managed) | plain greedy alone and through the engine; a target on an earlier stage refused, named |
-| Host experts with the clamped SwiGLU (clamp 0.5, binding: it moves every row by > 0.5) | host rows == device rows on ggml_cpu and managed (0 apart), ggml_metal V4 1.8-2.2e-3, MLX 1.6-2.6e-3 (one V4.1 route flip 5.1e-2); DSpark over host experts == plain greedy (managed, ggml_cpu, MLX); V4.1 + host experts on ggml_metal refused, named |
+| Host experts with the clamped SwiGLU (clamp 0.5, binding: it moves every row by > 0.5) | host rows == device rows on ggml_cpu and managed (0 apart), MLX 1.6-2.6e-3 (one route flip 5.1e-2); DSpark over host experts == plain greedy (managed, ggml_cpu, MLX); V4.1 + host experts on ggml_metal refused, named |
 | Timing-free greedy schedule | governor policy tests; the DSpark model declares it, the plain model does not |
 | Regression (targeted, merged head): DeepSeek classes, block drafter, digest, schema, every host-expert / offload test, vision | cpu 627 / 526 passed / 0 failed / 101 skipped; metal 627 / 542 / 0 / 85 |
+| Full suites (849b5a3f, Category!=Bench) | cpu 16,171: 14,842 passed, 0 failed, 1,329 skipped; metal 16,143: 14,773 / 0 / 1,370 (`BothHosts_DeepSeekV4Checkpoint_IsRefusedAsRemoved` failed first on host binaries built before the V4 removal, passed with the hosts rebuilt, with the other host-process classes) |
 
-**Real weights (VM; every request greedy on both arms, 256 tokens, the legacy's arms rerun greedy at the same placement; S4-Q6:
-DSpark text == plain greedy is information on real weights, the gate is run-to-run determinism):**
+**Real weights (VM1, V4.1 1017 UD-IQ2_XXS + its dspark Q8_0 drafter, ggml_cuda --layer-split 4 --n-cpu-moe 2 - the legacy's
+DSpark placement; every request greedy on both arms, 256 tokens; S4-Q6: DSpark text == plain greedy is information on real
+weights, the gate is run-to-run determinism). V4's column (VM2) left with V4; the S6 report keeps it:**
 
-| | V4.1 1017 (VM1, ggml_cuda ls4 --n-cpu-moe 2) | V4 0731 (VM2, ggml_cuda ls4; information: V4 left the project on 12-03, not a gate) |
-|---|---|---|
-| DSpark tok/s (acceptance) runtime / legacy: code | 36.8 (0.81) / 37.2 (0.80) | 55.3 (0.82) / 76.9 (0.81) |
-| prose | 24.6 (0.67) / 26.6 (0.75) | 28.5 (0.58) / 44.5 (0.62) |
-| quote-back | 35.4 (0.85) / 34.9 (0.85) | 52.8 (0.78) / 70.6 (0.79) |
-| Chinese | 24.8 (0.68) / 24.4 (0.63) | 29.8 (0.61) / 42.7 (0.57) |
-| random digits (S6's low-acceptance probe) | 25.6 (0.79) / 38.7 (0.86) | 51.0 (0.87) / 72.0 (0.84) |
-| plain greedy tok/s runtime / legacy | 23.7-24.1 / 21.2-21.7 | 22.1-27.0 / 39.9-40.1 |
-| DSpark / own plain, runtime / legacy | x1.03-1.53 / x1.12-1.81 | x1.25-2.37 / x1.07-1.92 (runtime/legacy x1.11-1.26) |
-| determinism: distinct texts of 7 sends a prompt, runtime / legacy | 1,1,1,1,1 / 2,4,1,5,2 | 1,1,1,1,1 / 1,3,1,4,1 |
-| DSpark == own plain greedy (information), runtime / legacy | 4/15 / 5/15 | 4/15 / 4/15 |
-| C=2 / C=4 aggregate, DSpark / plain, runtime / legacy | x0.74 / x0.56 ; x0.68 / x0.53 | x1.14 / x0.97 ; x0.66 / x0.50 |
+| | runtime / legacy |
+|---|---|
+| DSpark tok/s (acceptance) on each engine's own text: code | 36.8 (0.81) / 37.2 (0.80) |
+| prose | 24.6 (0.67) / 26.6 (0.75) |
+| quote-back | 35.4 (0.85) / 34.9 (0.85) |
+| Chinese | 24.8 (0.68) / 24.4 (0.63) |
+| random digits (S6's low-acceptance probe) | 25.6 (0.79) / 38.7 (0.86) |
+| plain greedy tok/s | 23.7-24.1 / 21.2-21.7 |
+| DSpark / own plain | x1.03-1.53 / x1.12-1.81 |
+| determinism: distinct texts of 7 sends a prompt | 1,1,1,1,1 / 2,4,1,5,2 |
+| DSpark == own plain greedy (information) | 4/15 / 5/15 |
+| C=2 / C=4 aggregate, DSpark / plain | x0.74 / x0.56 ; x0.68 / x0.53 |
 
-The engines' greedy texts differ, so acceptance follows the text (the legacy's digits answer falls into a ten-digit cycle after
-its first line; the runtime's stays varied). At equal tokens a verify the runtime's verify costs what the legacy's does (V4.1
-code: 92.6 vs 93.2 ms for 3.7-3.8 tokens); its gaps are a ~2-token verify (+10%), a plain step inside DSpark (51.7 ms against
-its own plain decode's 41.7: it does not run the recorded decode step; the legacy's 47.4 vs 46.0) and a draft (+1.6 ms) - S5's.
-On V4 the runtime's trunk decodes at 23 tok/s against the legacy's 40 (S5's open decode gap: a verify 70 vs 43 ms, a plain
-step 45 vs 25 ms), so DSpark is 0.64-0.75x the legacy's in absolute terms while its speedup over its own plain is 1.11-1.26x
-the legacy's; the runtime's draft is the faster (5.2-5.8 vs 9.2-12.6 ms). V4.1 with the drafter fits one 65,536-token slot on the 4 A40s (concurrent DSpark requests run one after another). V4.1
-partings from plain greedy at the first differing token (TeacherForcedNll, single rows): 4 under 0.05 nat, 5 under 0.6 (the
-verify rows' own spread, S0's tf B5), 2 above (prose 0.98, long_summary 1.31) - information under S4-Q6.
+The engines' greedy texts differ, so per-prompt speed on them is not a like-for-like gate (the legacy's digits answer falls
+into a ten-digit cycle after its first line, the runtime's stays varied): the gate is text-matched (below). V4.1 with the
+drafter fits one 65,536-token slot on the 4 A40s (concurrent DSpark requests run one after another). V4.1 partings from plain
+greedy at the first differing token (TeacherForcedNll, single rows): 4 under 0.05 nat, 5 under 0.6 (the verify rows' own
+spread, S0's tf B5), 2 above (prose 0.98, long_summary 1.31) - information under S4-Q6.
+
+**Text-matched DSpark gate (coordinator, 12-04; S6-10).** `eng/DsparkTeacherForced` forces each engine's speculation over the
+legacy's own DSpark outputs (the five prompts, rep 1 of the legacy's greedy DSpark run): the drafter proposes under the server's
+gate (0.35, 5 drafts), the verify runs as each engine's server runs it (the runtime on its unified per-request slots, the legacy
+on the linear trunk), every row draws the text's next token. VM1, ggml_cuda --layer-split 4 --n-cpu-moe 2, MAX_CONTEXT 65,536,
+second pass. The runtime drafted the same blocks, accepted the same drafts and drew the same rows at every step in every
+runtime arm below (VM2 too, any graph cache, 16- or 256-row compressed views), so acceptance is one table:
+
+| prompt | acceptance runtime / legacy | verify / plain steps | same drafts at common anchors | target argmax != text (runtime / legacy) |
+|---|---|---|---|---|
+| code | 187/221 = 0.846 / 186/219 = 0.849 | 68/0 vs 69/0 | 53 of 62 | 2 / 2 |
+| prose | 108/157 = 0.688 / 108/153 = 0.706 | 120/27 vs 119/28 | 107 of 115 | 13 / 5 |
+| quote-back | 109/127 = 0.858 / 108/127 = 0.850 | 42/0 vs 43/0 | 26 of 36 | 0 / 0 |
+| Chinese | 76/119 = 0.639 / 76/118 = 0.644 | 77/24 vs 76/25 | 71 of 75 | 8 / 5 |
+| random digits | 181/207 = 0.874 / 179/209 = 0.856 | 63/11 vs 64/12 | 43 of 49 | 4 / 0 |
+
+Acceptance over identical text agrees within 0.02 a prompt (-0.018 to +0.018) and the drafters' blocks are the same at 72-95% of
+the anchors both reach; where they part it is a draft deep in the block (code at 53: the fifth draft) or one token of a short
+one. A draft's own logit margin is not exposed, so those partings are not classified individually; the trunks' features differ
+by the engines' rounding (S3: within the lanes' rules).
+
+Graph builds (the runtime; the harness looks at the decoder's graph cache between steps: a first build is a signature not
+seen in the cache before, a build again one seen before, a clear `ClearGraphCache`'s epoch):
+
+| | 16-row views, 64 graphs a stage (f3fbb8d4: the byte bound never trimmed) | 16-row views, byte bound (849b5a3f) | 256-row views, byte bound (scratch: 849b5a3f with S5's ggml_cuda value) |
+|---|---|---|---|
+| builds, first request (all first builds) | 176 | 176 | 39 |
+| first builds over the five requests | 361 | 386 (the stage held at 8 drops some between looks) | 67 |
+| builds a request, second pass (all built before) | 107 / 113 / 82 / 137 / 74 | 107 / 132 / 82 / 137 / 92 | 1 / 8 / 13 / 6 / 3 |
+| cache clears inside / between the 20 requests (10 DSpark, 10 plain) | 0 / 0 | 0 / 0 | 0 / 0 |
+| graphs kept after a request | 256 (64 on each stage) | 200 (64, 8, 64, 64) | 57 (every signature on three stages; 8 on the second) |
+| peak VRAM MiB, GPU 0 / 1 / 2 / 3 of 46,068 | 41,918 / 44,797 / 42,123 / 40,033 | 41,918 / 43,937 / 42,125 / 40,033 | 41,504 / 43,915 / 41,471 / 39,501 |
+
+No build came from a cleared cache: these requests run on unified slots as the server's do and never reset the KV cache (the
+CLI's per-request `ResetKVCacheCore` clear, S8's, is not on this path), and no staging shortfall cleared it (S9's). With the
+16-row views a request's windows of 1-6 rows step through new signatures as their compressed views grow, more than 64 a stage
+over five requests, so every graph of the second pass was built again. With the 256-row views the five requests need at most 67
+in all, and what is built again is the second stage's: its device is inside the memory budget's headroom from the load on (43.5
+of 46.1 GB used), so the byte bound keeps 8 graphs there.
+
+Per step (median ms over the five prompts' steps past the first 8 positions; steps counted in parentheses):
+
+| step | head, 16-row views, all steps | 256-row views, all steps | 256-row views, steps that replayed | legacy | legacy / runtime (256, all) |
+|---|---|---|---|---|---|
+| the plain step inside DSpark (1 row) | 49.9 (58) | 39.1 (58) | 38.9 (52) | 34.6 (61) | x0.89 |
+| verify of 1 / 2 / 3 / 4 / 5 drafts | 54.5 / 81.1 / 96.4 / 119.0 / 103.6 | 50.9 / 62.3 / 75.5 / 89.3 / 93.5 (158 / 81 / 39 / 21 / 54) | 50.9 / 61.8 / 74.4 / 84.3 / 93.4 (155 / 73 / 36 / 16 / 51) | 45.5 / 56.0 / 65.9 / 75.8 / 82.9 (161 / 82 / 34 / 25 / 52) | x0.89 / 0.90 / 0.87 / 0.85 / 0.89 |
+| draft | 6.1 (411) | 6.7 (411) | 6.7 | 5.4 (415) | x0.81 |
+| plain decode (no drafter, reference) | 37.3-38.1 | | | 34.3-34.9 | x0.92 (16-row) |
+
+The per-step gate (>= x0.98 each) fails. With S5's 256-row views 28 of the 411 steps still build (the second stage's 8
+graphs), and the steps that replay run 9-11% behind the legacy's on the same VM (the draft 19%): plain step +4.3 ms, verify of 1-5 drafts
++5.4 / +5.8 / +8.5 / +8.5 / +10.5 ms, draft +1.3 ms (S5's kernel gaps; the 256-row views add 1.3 ms to a replayed one-row step
+and 0.65 ms to a draft against the 16-row views). The legacy's plain decode through the harness is 34.5 ms against 46 ms
+through its server (the legacy server's per-token cost outside the model), which is why the runtime's server decoded faster.
+A second DSpark request at once finds no slot on this placement, before and after the drafter's graphs are released (297 MB
+slot, 686 MB short beside the headroom after the release, 880 MB before): the engine runs it after the first.
 
 ### 7.7 S9 status: loading and memory (in progress: the VM quality, no-OOM, retention and cuda-suite runs are queued)
 
@@ -944,7 +1014,7 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | # | Decision | Recommendation (decided as recommended) |
 |---|---|---|
 | D1 | Raw ring geometry: the runtime's `128 + 512`-row rings (512-row prompt steps) or the legacy's `pad256(128 + ubatch)` with ubatch 256 (V4.1) / 1024 (V4) | **Measure in S5, choose per backend** (Glimmer D1's rule): keep the runtime's unless prefill is > 2% slower on a lane; a family hook sets the step width in a DEFAULT CHANGE commit |
-| D2 | V4 `--tp` (legacy refuses) | **Enable** through per-rank graphs (a SharedRuntime contract cannot declare less); validated in S8 on 4x A40 with the 0731 checkpoint |
+| D2 | V4 `--tp` (legacy refuses) | Removed (D16). Was: **Enable** through per-rank graphs (a SharedRuntime contract cannot declare less); validated in S8 on 4x A40 with the 0731 checkpoint |
 | D3 | V4.1 `--tp` changes from routed-experts-only TP to full per-rank TP | **Full TP**, gated against the legacy's `--tp 4` speed and its LS-vs-TP KLD; if the PCIe/SYS boxes make full TP slower than legacy's expert-only exchange, an expert-only placement is a runtime TP variant for every MoE family, not a DeepSeek switch |
 | D4 | Metal and MLX as new lanes (legacy: Metal behind a switch with arch ops on the CPU; MLX none) | **Yes, both**, with synthetic gates only: neither real checkpoint fits a 48 GB Mac (V4 0731 UD-Q2_K_XL is 97 GB). Optional real-weight proxy: the "1017-lite" layer subset (`eng/validation/dsv41-truncate-gguf.py`). Needs the Metal `QuantRound` kernel (S1) |
 | D5 | YOCO (legacy V4.1 default on, keep 140, approximate: ppl 2.4820 -> 2.4970, t = 4.85; pp8192 x1.67 with TP) | **Port it (S3) with the legacy's default and knob** (`TS_DSV41_YOCO_KEEP`, the one DeepSeek knob that survives: an algorithm parameter of this model, not a per-family copy of a generic concept); gates compare like with like. Flag the quality cost to the user as a separate default question |
@@ -952,12 +1022,13 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | D7 | KV dtype | **F16 as legacy** (the V4.1 caches already hold FP8/FP4-rounded values); q8_0/q4_0 stay refused with the legacy's message; a follow-up may measure q8_0 for the raw ring |
 | D8 | Retired switches (§9) | **All DeepSeek switches retire through the removed-names registry** except `TS_DSV41_YOCO_KEEP` (D5); loader knobs shared with GLM get neutral names |
 | D9 | When legacy goes | **S11, after the S10 switch** (Glimmer D2); between them legacy is reachable only through the test seam |
-| D10 | Validation weights | V4.1-1017 UD-IQ2_XXS (+Q8_0 DSpark, mmproj BF16) and V4-0731 UD-Q2_K_XL (+DSpark) on the 4x A40 VMs (S0-VM); the Q4_K_M/Q2_K V4.1 checkpoints of 2026-09 are not on the VMs (8x A40 era) and are not re-run unless the user asks |
+| D10 | Validation weights | V4.1-1017 UD-IQ2_XXS (+Q8_0 DSpark, mmproj BF16) and V4-0731 UD-Q2_K_XL (+DSpark; removed, D16) on the 4x A40 VMs (S0-VM); the Q4_K_M/Q2_K V4.1 checkpoints of 2026-09 are not on the VMs (8x A40 era) and are not re-run unless the user asks |
 | D11 | Capabilities the legacy lacked (V4 TP and truncation/prefix rewind, `--n-cpu-moe` on `cuda`, continuous batching on `cpu`, V4.1 DSpark/YOCO on `cuda`, Metal/MLX, any batch width) | **Turn them on at S10**, each with its gate; a SharedRuntime contract cannot declare less |
 | D12 | V4.1 multi-node TP (legacy `TSGgml_Dsv4LoadModelDistributed`) | **Port onto the runtime's distributed groups if they cover graphs; otherwise declare a gap** (`MechanismSupport.None` with the reason) and ask the user: VM-to-VM TCP does not work here, so only a relayed correctness run is possible |
 | D13 | Legacy defects found in S0 (`LoadVisionEncoder` throws `ObjectDisposedException` on `cpu`/`cuda`; V4 on Metal/MLX not refused; the V4 model card claims `cuda` host experts the contract refuses) | **Do not fix the legacy** (it is the oracle and is deleted); the runtime is right by construction; record them in the doc |
 | D14 | `tensorsharp_dsv4_kernels` / `Dsv4Kernels` names after the deletion (they serve every MoE family on direct CUDA) | **Keep the module name** (a rename forces a PTX regeneration and touches 25 tests for no behaviour); rename the C# helper `Dsv4CudaEngine.Ptr` only |
 | D15 | Inkling 2's `FamilyBlockDrafter` vs the generalized shared drafter | **Leave Inkling 2 as is in this series**; move it onto the family-block backbone later if it fits (user rule: one implementation per algorithm) |
+| D16 (user, 2026-12-04) | DeepSeek V4 (`deepseek4`, the V4-Flash-0731 checkpoints) is a legacy model: "请直接删除所有关于这个模型的代码，选项，配置和开关" (delete all of its code, options, configs and switches) | **Deleted** (stage RV4). Only V4.1 (`deepseek41`, the 1017 included) migrates; V4.1's legacy goes in S11. Consequences: the `deepseek4` descriptor goes and `ModelArchitectureRegistry.RemovedArchitectures` refuses a `deepseek4` GGUF at load (exit 2, one line: V4 support removed, V4.1 supported; no fallback); V4's chat protocol and renderer (`ChatTemplate.RenderDeepSeek4`; `DeepSeek4OutputParser` keeps V4.1's DSML form only), every non-DSpark V4 test case, `config/deepseek-v4-flash-0731.json`, the TensorAgent catalog entry, the V4 rows of the regression / release catalogs, the V4 benchmark config and `docs/models/deepseek4*.md` go. V4 DSpark (the `mtp.*` drafter, `Dsv4DsparkFixture`, its goldens and tests, its conversion in `eng/dsv4-dspark-to-gguf.py`) is S6's to remove; its gates read V4's target fixture (`Dsv4SyntheticFixture`), the `v4` / `v4-f32` frozen cases and `DeepSeek4Architecture.CreateRuntimeModel`, which go with it. D2 and V4's lanes, gates and real-weight runs are void; S5, S5b, S6, S8 and S9 dropped V4. No switch retires: every `TS_DSV4_*` name is still read by V4.1's executors (§9). V4-only branches inside the legacy files V4.1 inherits, inside `DeepSeek4RuntimeModel*` (V4.1's base class) and in native code stay until S11 |
 
 **Taken in S3** (stage agent, for the coordinator's review):
 
@@ -1010,15 +1081,16 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 |---|---|---|
 | S6-1 | A family-block drafter's stages are layers past the stack (`blk.{NumLayers + s}`), loaded, classified and emitted as the trunk's own | one block emission and one weight path for trunk and drafter (G10); the layer index is the only thing a hook needs to tell them apart; no DeepSeek-only drafter |
 | S6-2 | The drafter's ring is the shared F32 ring with the key as the value (DeepSeek's K=V), the block's keys written into the slots after the anchor; the mask is the window before the anchor plus the whole block, non-causal | the legacy's `build_dspark_*` attention, expressed with the shared ring and mask builders |
-| S6-3 | Drafter goldens: `*-fresh` cases (each block after a fresh one-call prefill of a fixed context) hold the drafter; the `dspark` cases' rounds after the first verify are reported, their verify rows gated by §6.1's Q8 rules; F32 twins hold the drafts strictly; V4's legacy drafter frozen on ggml_cpu through a test seam | the legacy's drafter state is call-shaped (its ring row of a position differs between a 6-row verify and a prompt call by its chunking spread, 2.2e-2 on ggml_cpu Q8, and the next block flips with it); the runtime's is call-independent on ggml_cpu, so only a fresh call is a common reference |
+| S6-3 | Drafter goldens: `*-fresh` cases (each block after a fresh one-call prefill of a fixed context) hold the drafter; the `dspark` cases' rounds after the first verify are reported, their verify rows gated by §6.1's Q8 rules; F32 twins hold the drafts strictly | the legacy's drafter state is call-shaped (its ring row of a position differs between a 6-row verify and a prompt call by its chunking spread, 2.2e-2 on ggml_cpu Q8, and the next block flips with it); the runtime's is call-independent on ggml_cpu, so only a fresh call is a common reference |
 | S6-4 | A verify over states rewound by position takes no snapshots | DeepSeek's compressor rings and Engram history keep every row by position (S4's class P): the kept prefix is a position rewind |
 | S6-5 | V4.1 keeps YOCO with a drafter whose targets are after the replay layer (the legacy's rule), a speculating prompt chunk is a row-replay call, a verify is never cut | the legacy's behaviour, and the real 1017 drafter (targets 37-39 > replay layer 20) keeps YOCO on |
 | S6-6 | The drafter runs on the head's stage of a whole-layer split, which the balance keeps for it: its bytes weigh there and no stage starts after its first target; TP and multi-node pipelines are refused, named | the real 1017 drafter (7.6 GB) left the last A40 no memory for its programs at the legacy's placement (every DSpark request failed: cudaMalloc on device 3) and, weighed there, could have pushed a target off it; carrying features across stages, and per-rank drafters, are S8's |
-| S6-7 | The managed lane's lossless tie is 0.1 of the largest logit | three V4 requests at once parted at their 20th token by 8.1e-2 (a route flip between a verify window's multi-row products and the decode rows on the managed executor); open for the coordinator |
+| S6-7 (coordinator: accepted 12-04, on this evidence) | The managed lane's lossless tie is 0.1 of the largest logit | the managed executor's multi-row products round apart from its one-row ones: on the V4.1 fixtures a 6-row verify window's rows are up to 2.2e-2 of the largest logit (relL2 1.9e-2) from the decode rows of the same tokens (5 prompts x 6 rows), and a near-tied route can flip on that. Over the checks' 24 tokens DSpark is plain greedy within the tie on every managed case. Past them (48 tokens, 5 prompts) two streams part at near-ties (the DSpark token the plain runner-up, 4.4e-3 and 1.35e-2) and one at 0.153 with a third token: there every window width of the runtime's one-call forward (1, 2, 4 or 6 rows after the 36-token context in one call) gives the DSpark token, and the decode-step context differs by 0.54 of the largest logit at that row - the context's call shape (one call vs 14 decode steps), not speculation, decides it; ggml_cpu (row-invariant products) parts the same streams only at near-ties (1.15e-2, 7.7e-3). The tie covers the checks' horizon; a longer managed stream follows its call shapes |
 | S6-8 | Host experts with DeepSeek's clamped SwiGLU are `MoeHostExperts` activation 4 (fp[1] the limit), computed by the host kernels at `swiglu_limit`; no accelerator tier serves a clamped layer | brief item 4: the legacy's V4.1 DSpark placement is `--n-cpu-moe 2`; the tiers' gated products have no clamps (as for GPT-OSS's activation 1) |
 | S6-9 | On ggml_cuda a graph with TensorSharp's own nodes and host-expert pauses runs its segments on the fused-op backend | the owned nodes (QuantRound, PoolMax1d, exact F32 attention / products) run only there; same stream, so the pauses' reads and writes stay ordered |
-| S6-10 (coordinator: accepted with conditions) | A qualified greedy request's family-block drafter runs without the cost governor (`SpecGreedyScheduleIsTimingFree`) | the coordinator's determinism gate: the governor's wall-clock verdicts choose which steps verify, and on the GPU lanes the text follows that choice (S0: identical schedules gave identical texts, the legacy's did not); sampled requests keep the governor. Conditions met: real-weight runs with it on (incl. a low-acceptance probe: the runtime's DSpark never fell below its own plain, x1.03 at worst), 7 sends a prompt identical on V4 and V4.1. Other families' greedy speculative text also follows the governor's timing on GGML GPUs; the flag stays opt-in (DeepSeek) - a follow-up question for the user |
-| S6-12 | Several V4 requests at once on ggml_cuda take a 0.35 tie in the synthetic engine check | their batched verify windows (18 rows, tiled quantized products) parted from the plain batch's decode rows at the 15th token by 0.295 of the largest logit inside a two-token repetition (a route flip of the fixture's Q8 noise); the solo stream is bit for bit there and rejected drafts leave no trace bit for bit on every lane; open, beside S6-7 |
+| S6-10 (coordinator: accepted with conditions) | A qualified greedy request's family-block drafter runs without the cost governor (`SpecGreedyScheduleIsTimingFree`) | the coordinator's determinism gate: the governor's wall-clock verdicts choose which steps verify, and on the GPU lanes the text follows that choice (S0: identical schedules gave identical texts, the legacy's did not); sampled requests keep the governor. Conditions: determinism met (7 sends a prompt identical on V4.1; the legacy 2/4/1/5/2 distinct), with it on the runtime's DSpark never fell below its own plain (x1.03 at worst, the low-acceptance probe included). The perf condition became text-matched on 12-04 (the engines' greedy texts differ, so per-prompt speed on them is not comparable): acceptance over the legacy's own texts equal within near-ties, and each step's cost (the plain step, a verify of k drafts, the draft) >= the legacy's x0.98 - see "Text-matched DSpark gate" in §7.6. Other families' greedy speculative text also follows the governor's timing on GGML GPUs; the flag stays opt-in (DeepSeek) - a follow-up question for the user |
+| S6-12 | (moot, 12-04: V4 left the project; its 0.35 engine tie on ggml_cuda went with V4's cases) | |
+| S6-13 | With a block drafter the decoder's graph cache keeps 64 graphs a whole-layer stage, those past 8 only while the stage's device keeps the memory budget's headroom free (a replayable GGML graph's compute bytes from its census; free less headroom and reservations, signed, so a device inside the headroom from the load keeps 8); a sequence slot short of room releases those graphs (down to 8 a stage) after the kept arenas and the idle slots' device copies, before it refuses. Without a drafter 32 in all, as before | the 12-04 diagnosis of the DSpark per-step gap: a DSpark request steps through a window of every width on every stage, and one budget of 32 for all stages evicted them between uses, so 60-70% of the steps traced and compiled their graphs again (+30-50 ms each; a replayed one-row step costs what plain decode does). Bounded by bytes because the cached graphs hold device memory (coordinator); on VM1 the kept graphs left a second concurrent request's slot 880 MB short until the slot admission released them |
 
 **Taken in S9** (stage agent, for the coordinator's review):
 
@@ -1072,6 +1144,9 @@ Already removed and unchanged: `TS_DSV41_RETAINED_CACHE`, `TS_DSV4_BF16_MATVEC`,
 (DeepSeek section), `deepseek4*.md`, `deepseek41*.md`, `deepseek41_validation.md` (kept as a dated record),
 USAGE/FEATURES/MODEL_DOWNLOADS/PROJECT_STATUS/benchmarks/PAGED_ATTENTION/qwen38-flash-next (+ zh-cn).
 
+V4's removal (D16) retires no name: every `TS_DSV4_*` / `TS_DSV41_*` variable above is read by V4.1's executors, and no CLI
+flag was V4's own. RV4 swept the docs' V4 rows and deleted `deepseek4*.md` already.
+
 ## 10. Tests
 
 | Class(es) | Today | After |
@@ -1090,6 +1165,12 @@ USAGE/FEATURES/MODEL_DOWNLOADS/PROJECT_STATUS/benchmarks/PAGED_ATTENTION/qwen38-
 | `Dsv41SyntheticModelBuilder` | 1017-shaped in-process builder | **stay** (its `Encode` is used by Gemma 4 / MLX tests); becomes the runtime's 1017-shape fixture |
 | `ServingContractConformanceTests`, `SharedRuntimeConformanceTests`, `PrefixCacheFamilyCoverageTests`, `PrefixCacheContractConformanceTests.Models`, `KvStateFingerprintNonEmptyTests`, `TextLoraPlanTests`, `GgmlBackendPinGateTests`, `EnvVarMatrix` | lists | **edit at S10/S11** (remove from `LegacyBespokeFamilies`/`KnownGaps`, add the dedicated runtime suite) |
 | native `tests/dsv4*`, `tests/dsv41*` (22 files) | legacy native | **die** with the code; the quant vectors survive as `QuantRound` conformance |
+
+Removed with V4 (D16, stage RV4): `DeepSeek4ToolCallTests` (V4's DSML form), the `v4` / `v4-f32` rows of
+`DeepSeekRuntimeServingTests`, the V4 theories of `DeepSeek4RuntimeGoldensTests` (now a static holder of the section 6.1 gates
+the V4.1 classes and S6's DSpark gates run), the V4 legacy self-checks of `DeepSeekFrozenGoldensTests` (but V4 DSpark's), and
+the `deepseek4` rows of the conformance lists; `DeepSeek41ArchitectureTests.DeepSeekV4IsRefusedAtLoadAsRemoved` and a host
+process test hold the refusal. V4 DSpark's tests and the V4 golden data they read go with S6's removal of V4 DSpark.
 
 ## 11. Hardware, risks and open questions
 

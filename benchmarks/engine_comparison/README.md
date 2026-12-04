@@ -325,7 +325,7 @@ and is not bound by it, so its column still fills in.
 scaling factor over the smallest degree that ran.
 
 Whole-layer placement uses the inference option **`--layer-split N`**. For
-example, `benchmark_config_deepseek4_layer.json` maps the harness's historical
+example, `benchmark_config_deepseek41.json` maps the harness's historical
 GPU-count selector `--tp N` to TensorSharp's `--layer-split N` and llama.cpp's
 `--split-mode layer`. These capacity measurements do not establish
 tensor-parallel scaling. The inference option `--tp N` now exclusively selects
@@ -383,7 +383,7 @@ matmul. `0` (the default) sends no thread count at all and leaves each engine's
 own default alone. For TensorSharp's shared host-MoE path that default is half
 the CPU parallelism the process can actually use, capped at 64 threads (all but
 one on hosts with at most 8), because sizing that pool near the CPU quota is a
-cliff rather than a slope. The native DeepSeek V4/V4.1 and GLM-5.x whole-model
+cliff rather than a slope. The native DeepSeek V4.1 and GLM-5.x whole-model
 executors instead use every CPU the process can use once `--n-cpu-moe` is set.
 The DeepSeek executor honours `--cpu-moe-threads`. The GLM-5.x executor reads
 only a `TS_CPU_MOE_THREADS` inherited from the environment the server was
@@ -834,12 +834,7 @@ python run_matrix.py --config benchmark_config_glm53_qwen38.json \
 The command launches TensorSharp with `--layer-split 8`. Layer split is
 single-node only; this matrix does not validate distributed layer splitting.
 
-DeepSeek V4 Flash now has a dedicated layer-placement configuration:
-
-```bash
-python run_matrix.py --config benchmark_config_deepseek4_layer.json --tp 4
-```
-
-It was removed from `benchmark_config_multigpu.json`, whose backend columns
-select tensor parallelism. With no placement flag the runtime serves one
-device.
+DeepSeek V4 Flash's layer-placement configuration
+(`benchmark_config_deepseek4_layer.json`) was removed with DeepSeek V4 support
+(2026-12-04); `benchmark_config_deepseek41.json` covers DeepSeek V4.1's layer
+split. With no placement flag the runtime serves one device.

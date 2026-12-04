@@ -14,8 +14,8 @@ namespace TensorSharp.Models
 {
     /// <summary>
     /// The shared block drafter's family-block backbone (docs/design/deepseek-unified.md G10): a DSpark drafter whose stages are
-    /// the TARGET family's own blocks (<see cref="DFlashConfig.FamilyBlocks"/>; DeepSeek V4's <c>deepseek4-dspark</c>, V4.1's
-    /// <c>deepseek41-dspark</c> and the 1017's <c>dflash</c> export), drafted by the same programs, rings, follows, verify and
+    /// the TARGET family's own blocks (<see cref="DFlashConfig.FamilyBlocks"/>; DeepSeek V4.1's <c>deepseek41-dspark</c>
+    /// and the 1017's <c>dflash</c> export), drafted by the same programs, rings, follows, verify and
     /// rewinds as a DFlash drafter (StandardDecoderModel.BlockDraft.cs), with three pieces of its own:
     ///
     ///   context  the feature rows (the family's capture rows at the drafter's target layers, joined) through <c>fc</c>

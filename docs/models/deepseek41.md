@@ -21,8 +21,10 @@ The [official model](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
 declares `DeepseekV41ForCausalLM`. Its text network has 40 layers, hidden size
 5120, 64 query heads with 512 components, 384 routed experts with top-6 routing,
 one shared expert, and a 2304-wide expert intermediate. It declares a
-1,048,576-token context. V4.1 differs from V4 in ways that affect every forward
-pass; changing the GGUF architecture name to `deepseek4` is invalid.
+1,048,576-token context. V4.1 differs from DeepSeek V4 in ways that affect every
+forward pass; changing the GGUF architecture name to `deepseek4` is invalid.
+TensorSharp removed DeepSeek V4 (`deepseek4`) support on 2026-12-04: a `deepseek4`
+GGUF is refused at load, and V4.1 is the DeepSeek family TensorSharp serves.
 
 ## Download the repaired Q2_K/Q5_K checkpoint
 
@@ -1720,11 +1722,8 @@ rewinds are far outside the live ring (6,529 positions for turn 3) and are serve
 by the checkpoint.
 
 A decline is a normal outcome, not an error: the caller resets and re-prefills,
-which is what happened for every turn before this existed. Plain `deepseek4`
-does not truncate at all - its compressor overlaps blocks, so a boundary still
-reads the previous block's state rows and aligning the head is not sufficient -
-and neither do V4.1's direct-CUDA and pure-C# executors, which have no
-checkpoint. `--think` off needs none of this: without the reasoning drop the
+which is what happened for every turn before this existed. V4.1's direct-CUDA
+and pure-C# executors do not truncate at all: they have no checkpoint. `--think` off needs none of this: without the reasoning drop the
 render is a pure extension of the cache and reuse needs no rewind.
 
 Across requests this reuse is driven by the radix prefix cache, the default mode
@@ -1911,8 +1910,8 @@ with a hardcoded `CUDA` until this path existed, which would have pulled a GPU
 into an explicitly CPU-only run; a backend with no ggml registry name is now
 refused by name instead of attempted.
 
-`--backend cpu` is the pure C# executor (`DeepSeek4CpuExecutor`), which now
-implements V4.1's graph as well as V4's: the compressors at ratios 1 and 2, the
+`--backend cpu` is the pure C# executor (`DeepSeek4CpuExecutor`), which
+implements V4.1's graph: the compressors at ratios 1 and 2, the
 shared compressed and indexer caches, candidate pruning, the Engram tables, the
 delayed hyper-connection gates and the trained cache quantization. It is held to
 `eng/dsv41-reference.py` at atol=rtol=2e-5 by
@@ -1987,7 +1986,7 @@ routed-expert outputs.
 The implementation reuses native quantized matrix multiplication,
 `mul_mat_id`, attention, hyper-connection kernels, per-sequence slots, and
 graph caching. V4.1 activation quantization and candidate filtering have
-dedicated operations. It does not call the pure C# or direct-CUDA V4 executor.
+dedicated operations. It does not call the pure C# or direct-CUDA executors.
 
 Useful source locations:
 
@@ -2003,8 +2002,8 @@ Useful source locations:
 ## Chat, tools, and JSON
 
 V4.1 uses explicit BOS and `<｜System｜>` framing, and spaced DSML tags such as
-`<｜DSML｜ calls>` and `<｜DSML｜ invoke name="tool">`. V4's unspaced DSML format
-is incompatible. The renderer handles system, user, developer, assistant, and
+`<｜DSML｜ calls>` and `<｜DSML｜ invoke name="tool">`. The removed DeepSeek V4's
+unspaced DSML format is incompatible. The renderer handles system, user, developer, assistant, and
 tool history; parallel tool results are reordered by their source call IDs.
 String tool arguments preserve whitespace, and incomplete invocations are not
 dispatched. Inside complete DSML invokes, the parser also accepts the plain
