@@ -947,60 +947,78 @@ through its server (the legacy server's per-token cost outside the model), which
 A second DSpark request at once finds no slot on this placement, before and after the drafter's graphs are released (297 MB
 slot, 686 MB short beside the headroom after the release, 880 MB before): the engine runs it after the first.
 
-### 7.7 S9 status: loading and memory (in progress: the VM quality, no-OOM, retention and cuda-suite runs are queued)
+### 7.7 S9 status: loading and memory (V4.1; S9's own gates on wip/dsv4-mem; the 32K arms wait for S5's ggml_cuda fix)
 
-**What the runtime did (d08f3148, measured cold on the legacy's VM per lane):** on `ggml_cuda` the routed-expert stacks were
-not uploaded at load: the first step that bound them copied them out of the GGUF mapping one stack after another (V4.1 1017:
-61 s of a 70 s start in the first warm-up decode step; V4 0731: 31.5 s), and the pages they faulted stayed mapped (V4: 86 GiB
-resident against the legacy's 2.2). Direct CUDA uploaded its 33,816 expert members one at a time out of the mapping (V4: 31.4 s
-against 10.4). V4.1's 125.9 GiB host Engram table was copied into anonymous memory (Flash Next's PLE rule): 185.6 GiB resident,
-the 200 GB cgroup at 186.3 before the first request.
+V4 0731 left the project on 12-04: every gate below is V4.1 1017 UD-IQ2_XXS, on `ggml_cuda --layer-split 4` (VM1) and direct
+CUDA `--layer-split 4` (VM2), against the legacy on the same VM, cold (model files evicted), `MAX_CONTEXT` 65536.
+
+**What the runtime did (d08f3148):** on `ggml_cuda` the routed-expert stacks were not uploaded at load: the first step that bound
+them copied them out of the GGUF mapping one stack after another (61 s of a 70 s start in the first warm-up decode step), and the
+pages they faulted stayed mapped. V4.1's 125.9 GiB host Engram table was copied into anonymous memory (Flash Next's PLE rule):
+185.6 GiB resident, the 200 GB cgroup at 186.3 before the first request. Direct CUDA uploaded its expert members one at a time
+out of the mapping (56.9 s to ready, 129.3 GiB resident).
 
 **Runtime (shared):**
 
 | Piece | Where | What it does |
 |---|---|---|
-| Weights from the files (GGML) | `ggml_ops_weight_files.cpp` (`TSGgml_PreloadWeightFiles`), `GgmlWeightFiles` | the legacy DeepSeek loader's algorithm without its model or variables: 64 MiB jobs sorted by file and offset, each of up to 16 readers one contiguous run by bytes (stealing from the back of the furthest-behind run), `pread` into its staging buffer, `ggml_backend_tensor_set` to the weight's rank; the copies are the host-buffer cache entries a graph's weight leaf binds (`try_bind_cached_tensor`), never written copies are dropped on failure; a device that cannot allocate is an error at load, a buffer past the device's limit keeps the host copy |
-| Weights from the files (direct CUDA) | `CudaQuantizedOps.PreloadQuantizedWeightsFromFiles` | the same on the CUDA executor: arena blocks reserved first, adjacent weights joined into 64 MiB reads into page-locked buffers, published only when all are written |
-| The shared loader | `ModelBase.PrepareCudaQuantizedWeightsForInference` (ggml_cuda, ggml_vulkan), `PrepareDirectCudaQuantizedWeightsForInference` | every file-backed weight it preloads goes through them (every family) |
-| Page-cache rule | `MappedTableWarm.DropsUploadedPageCache`, `decide_drop_cache` | an uploaded range's page cache is dropped exactly when upload + host-mapped bytes + 8 GiB exceed the host allowance (the cgroup limit): the legacy's automatic rule without `TS_DSV4_LOAD_DROP_CACHE` |
-| Experts resident at load | `StandardDecoderModel.UploadDeviceExperts` | after the GGML expert plan, every MoE layer left whole on its device has its stacks made resident on the layer's device from the files (expert tiers, host layers, TP and distributed splits keep their own residency) |
-| Expert prefetch during the load | `StandardDecoderModel.StartExpertPrefetch` | where the page cache keeps what the load reads, the device-bound stacks are read into it in the background from the moment the weights are mapped, so the upload after the plan follows it |
-| Host-only tables mapped or copied | `StandardDecoderModel.CopiesHostOnlyTables` | a family declares whether a host-only table is copied into process memory (Flash Next's PLE rule, unchanged) or stays a mapping warmed by parallel reads |
+| Weights from the files (GGML) | `ggml_ops_weight_files.cpp` (`TSGgml_PreloadWeightFiles`), `GgmlWeightFiles` | the legacy loader's algorithm without its model or variables: 64 MiB jobs sorted by file and offset, up to 16 readers each one contiguous run by bytes (stealing from the back of the furthest-behind run), `pread` (Windows: `_wfopen` + `fread_at`) into staging, `ggml_backend_tensor_set`; each device's new copies are slices of a few shared buffers (one per run up to the buffer type's limit); never-written copies are dropped on failure; a device that cannot allocate is an error at load |
+| Weights from the files (direct CUDA) | `CudaQuantizedOps.PreloadQuantizedWeightsFromFiles` | the same on the CUDA executor: arena blocks first, adjacent weights joined into 64 MiB reads into page-locked buffers, published only when all are written |
+| One upload batch | `ModelBase.DefersWeightFileUpload` / `UploadDeferredWeightFiles`, `StandardDecoderModel.UploadDeviceWeights` | on GGML (TP 1) the expert plan runs first (counting the file-backed weights still to go up as pending), then one batch takes every file-backed weight and every routed-expert stack its devices run (tiers, host layers, TP and distributed splits keep their own residency) |
+| Page-cache rule | `tsg_load_page_cache.h` (`tsg_files::decide_drop_cache`), `MappedTableWarm.DropsUploadedPageCache` | an uploaded range's page cache is dropped exactly when the whole load's upload + host-mapped bytes + 8 GiB exceed the host allowance (the cgroup limit): the legacy's automatic rule, Linux only (posix_fadvise), without `TS_DSV4_LOAD_DROP_CACHE` |
+| Expert prefetch | `StandardDecoderModel.StartExpertPrefetch` | the device-bound stacks read into the page cache in the background from the moment the weights are mapped, within what the page-cache rule keeps |
+| Host-only tables mapped or copied | `StandardDecoderModel.CopiesHostOnlyTables` | a family declares whether a host-only table is copied (Flash Next's PLE, unchanged) or stays a mapping warmed by parallel reads (V4.1's Engram) |
+| Host experts in expert groups | `ggml_ops_moe.cpp` (`moe_ffn_stream_grouped_impl`) | a prompt-width offloaded layer whose stacks exceed 512 MiB streams to a discrete device a group of experts at a time through one 512 MiB staging buffer a rank (rows gathered per route, each route's weighted output written to its row, the routes summed in the whole-stack graph's order); the whole stacks had been leaves of a persistent allocator, ~4.8 GiB more on each hosting stage |
+| Layer balance | `ModelBase.LayerBalanceBytes` / `LayerBalanceTable`, `StandardDecoderModel.ExpertBalanceBytes` | an offloaded stack that streams in groups weighs the group's staging, not its stack (whole stacks still weigh where a layout keeps the whole-stack graph); the plan is printed at load, with the resident-bytes plan where they differ |
+| Neutral headers | `tsg_file_reads.h`, `tsg_load_page_cache.h` | the shared loader's file reads and page-cache rule, TensorSharp-owned; `dsv4_exact_read.h` / `dsv4_file_warm.h` alias them until S11 |
+| Diagnostics | slot refusals; `ReportRequestGraphs`; `DeepSeekRuntimeHost` SIGUSR1 | a refused slot names the device short of room with its numbers (the first at Information); a request that lost the warm graphs says how many drops and builds; the validation host prints the managed heap and JIT totals on SIGUSR1 |
 
-**Family:** `DeepSeek41RuntimeModel.CopiesHostOnlyTables => false` (the Engram tables stay mapped, warmed in the background by
-`pread`, read through the mapping with random-access advice, as the legacy); `DeepSeek4RuntimeModel.GgmlPrefillChunkWarmupLength`
-= its ring step (512 rows) instead of 2,048 tokens.
+**Family:** `DeepSeek41RuntimeModel.CopiesHostOnlyTables => false`; `GgmlPrefillChunkWarmupLength` = the ring step (512 rows).
 
-**Measured (cold, page cache evicted, one bench run of 512 tokens; the lane's legacy VM; `MAX_CONTEXT` 65536):**
+**Measured (V4.1 1017, cold, the lane's legacy VM; runtime tree s9q = 9057284e, legacy = the frozen base):**
 
-| model, lane | arm | ready s | host RSS GiB (anon / file) | peak VRAM MiB per GPU |
-|---|---|---|---|---|
-| V4.1 1017, ggml_cuda ls4 | runtime before (d08f3148) | 70.1 | 185.6 (127.6 / 58.2) | 41132, 40355, 40507, 41031 |
-| | runtime after | 19.5 | 4.1 (2.2 / 1.5) | 41132, 40345, 40509, 41033 |
-| | legacy, Engram warmed before ready (S0's setting) | 26.05 | 3.7 (1.2 / 2.6) | 40996, 40183, 40409, 40989 |
-| | legacy, its default background warm | 15.5 | 4.3 (1.8 / 2.8) | 40996, 40183, 40409, 40989 |
-| | runtime after, Engram warmed before ready (`TS_HOST_WARM_WAIT=1`) | 28.8 | 5.0 (2.2 / 2.4) | 41132, 40351, 40509, 41033 |
-| V4 0731, ggml_cuda ls4 | runtime before | 32.6 | 86.9 (2.0 / 84.5) | 24388, 24439, 22985, 25071 |
-| | runtime after | 12.3-13.0 | 3.3 (2.4 / 0.6) | 24348, 24423, 22955, 25055 |
-| | legacy | 10.3 | 2.1 (1.2 / 0.5) | 24328, 23971, 22525, 24561 |
-| V4.1 1017, ggml_cuda ls4, 16,000 tokens | runtime after | 19.3 | 40.4 (2.3 / 38.3) | 41362, 40809, 40713, 41181 |
-| | legacy | 25.3 | 41.4 (1.2 / 40.0) | 43850, 42403, 40263, 40841 |
+| Gate | ggml_cuda ls4 (VM1) | direct CUDA ls4 (VM2) |
+|---|---|---|
+| S9-7 first token after a cold launch (ready + first 512-token prefill, each side its default Engram warm) | runtime 21.32 s (ready 18.79) vs legacy 22.47 / 23.97 (two runs, ready 15.5 / 16.3): x0.89-0.95 | runtime 23.36 s (ready 20.28) vs legacy 23.55 (ready 16.78): x0.99 |
+| before S9 (d08f3148) | 71.3 s (ready 70.1: experts copied out of the mapping in the warm-up) | 59.9 s (ready 56.9) |
+| host RSS at 512 (anon) | 4.32 GiB (2.35) vs legacy 3.71-4.33 (1.24-1.75) | 3.85 (1.83) vs 5.0 (2.26) |
+| VRAM per GPU at 512 | 40870, 40135, 40357, 40923 vs 40996, 40183, 40409, 40989 | 42177, 41759, 40865, 41367 vs 40435, 39793, 40541, 41113 (+4.3/+4.9/+0.8/+0.6%) |
+| VRAM at 16,000 tokens | 41362, 40809, 40713, 41181 vs 43850, 42403, 40263, 40841 | (a12m, VM2) |
+| VRAM at C = 4 short (server) | 40450, 39745, 40415, 40973 vs 40784, 40387, 40961, 41539 | (a12m, VM2) |
+| C = 4 x ~10K concurrent prefills | no OOM; 44488, 42963, 41341, 41843 vs 44460, 43369, 41263, 41847 (s9c) | (a12m, VM2) |
+| a second 32K prefill in one process | legacy OOMs (cudaMalloc 2086 MiB on device 0 after run 1); the runtime's arm waits for S5's ggml_cuda fix on feature (its scratch merge with wip/dsv4-perf was void) | legacy 2 x 32K ok (577 tok/s); runtime: final validation |
+| long decode (4K + 4K) | 41268, 40581, 40587, 41095 vs 44378, 42869, 40223, 40801; RSS 21.5 vs 24.3 | |
+| retention: 30 two-turn conversations | runtime reused every second turn (30 of 30), legacy 14 of 30; VRAM after 41088, 40327, 40725, 41241 vs 42162, 42309, 41627, 42207; RSS 21.8 vs 21.5 | (a12m, VM2) |
+| DSpark (drafter, --n-cpu-moe 2): concurrent requests | C=2 admitted at once: TTFT 0.67 / 0.67 s vs legacy 0.95 / 0.95, 30.9 vs 20.4 tok/s; peak 43646, 40559, 41409, 39495 vs 42088, 40359, 41687, 39717 (before: the second request waited, TTFT 11.8 s, GPU1 1142 MB free) | |
+| prompt with host experts (--n-cpu-moe 2), vs s9j | pp512 400/405 vs 409/410 (x0.983), pp2048 474/466 vs 479/472 (x0.988); peak 39614, 40489, 40877, 36371 (legacy 40682, 41689, 40733, 36243) | |
 
-Direct CUDA, V4 0731 ls4: ready 13.3 s, load 10.75 s (92 GB written from the files in 7.2 s; it was a 31.4 s load), RSS 2.6 GiB.
-VRAM equals the runtime's before on every lane measured (the same bytes resident; the eager experts are what the first step had
-bound) and is within 2% of the legacy's (V4 gc ls4 +0.1/+1.9/+1.9/+2.0%; V4.1 at 512 +0.3% at most; at 16,000 tokens and for four
-concurrent requests the runtime's is lower on the busiest GPU). Four concurrent ~9K-token prompts on V4.1 gc ls4: no OOM before S9 nor in
-the legacy (GPU0 peaks at 44.5 of 45.5 GB in both); the run after S9 is queued.
+Host memory (S9-8): after load the runtime's anonymous memory is 1.87 GiB against the legacy's 0.42: the .NET GC heap 0.82 vs 0.04 (758 MB
+of heap, 1.27 GB committed, server GC), native malloc 0.45 vs 0.25, other anonymous mappings 0.57 vs 0.10; GPU driver mappings 0.25 and
+JIT code 0.02 alike. Four concurrent requests add 0.43 GiB (legacy 0.56); 16,000 tokens add 0.10 (legacy 0). Under the amended gate
+(legacy + max(5%, 1.5 GiB)) every arm passes.
 
-**Gates not met (open decisions §8 S9-7, S9-8):** cold readiness like for like - V4 gc ls4 12.3-13.0 s against the legacy's
-10.3 (1.27x: 3.4 s outside the uploads against the legacy's 1.4, and the runtime's kernel warm-up 2.3 s against 0.1); V4.1 gc ls4
-19.5 s against the legacy's 15.5 when both warm Engram in the background (1.26x), 28.8 against 26.05 when both warm it before
-ready (1.11x; S0's frozen setting compares the runtime's 19.5 with 26.05). Host RSS at short contexts: the runtime process holds
-~1.0-1.2 GiB more anonymous memory (V4.1 pp512 4.1 against 3.7 GiB); at 16,000 tokens it is below the legacy's (40.4 against 41.4).
-**Open:** the V4.1 second-32K-prefill gate waits for S5's candidate filter across stages (4b910c61) on the feature branch.
+Prompt chunks of an offloaded layer: at --n-cpu-moe 2 the runtime prompts in 512-row chunks and streams each chunk's routed experts
+(170 of 384 a layer, ~1.8 GB) at 3.8-4.6 GB/s, about 0.4 s a call; the legacy runs those layers' experts on the ggml CPU backend.
+Running them on the runtime's CPU path instead is slower (pp512 292-325, pp2048 367-369 tok/s), so streaming stays. The runtime's
+prompt at that placement is x0.74 of the legacy's at 2,048 tokens (649 tok/s): the H2D rate and the stage-0 seam, not S9's staging.
 
+The other family (Qwen3.8-27B dense, qwen35, ggml_cuda on one A40; no non-DeepSeek MoE GGUF is on either VM): before (d08f3148 = the
+feature at d4b3fa7c on the GPU lanes) / after: ready 52.83 / 52.84 s, first token 53.28 / 53.27, VRAM 16490 / 16200 MiB, RSS 3.98 / 3.66
+GiB; the 422 weights went to one shared buffer, 8.0 GiB from the files in 1.3 s.
 
+Layer plans of V4.1 on four A40s (printed at load): default placement [0, 12) [12, 22) [22, 31) [31, 40) (unchanged); --n-cpu-moe 2
+[0, 13) [13, 23) [23, 32) [32, 40) (stacks weighed whole: [0, 12) [12, 22) [22, 31) [31, 40)); with the drafter [0, 14) [14, 24)
+[24, 33) [33, 40) (whole: [0, 13) [13, 24) [24, 33) [33, 40)).
+
+Platforms: the GGML readers open UTF-8 paths with `_wfopen` (`\\?\` past 248 characters) and read with `fread_at` on Windows; the
+page cache is dropped on Linux only (posix_fadvise), elsewhere kept, the log saying whether the rule would have dropped it; the host
+allowance is unknown off Linux, so the rule keeps the cache. The direct-CUDA readers use `RandomAccess` and call posix_fadvise on
+Linux only. CI's windows-latest job compiles the `_WIN32` path; macOS builds and its suites ran.
+
+**Open:** the runtime's second-32K arms (both lanes) wait for S5's ggml_cuda fix on feature; the direct-CUDA lane's peak VRAM at 512
+is +4.3-4.9% on two GPUs (within the gate, close to it); DeepSeek's prefill warm-up is a net loss on ggml_cuda ls4 (1.9 s for 0.3 s
+of the first request) and a gain on direct CUDA (0.85 s for 1.4 s), kept (S9-7 met either way); the runtime's prompt with host
+experts is below the legacy's (above).
 
 ## 8. Decisions
 
@@ -1102,8 +1120,13 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S9-4 | The load's page-cache rule is the legacy's automatic one (drop an uploaded range's cache when the whole load's upload + host-mapped bytes + 8 GiB exceed the host allowance), without `TS_DSV4_LOAD_DROP_CACHE` | D8 (no new switches; the variable retires with the legacy); judged over the whole load, as the legacy's single pass did |
 | S9-5 | Where the page cache keeps the load, the device-bound experts are read into it in the background from the moment the weights are mapped | the experts' upload only starts after the GGML plan; the prefetch lets it follow the disk instead of starting the disk: V4 0731 experts 6.7 -> 6.0-6.2 s; on V4.1, whose 126 GiB Engram table does not fit beside the experts, the first ~45 GiB |
 | S9-6 | DeepSeek's kernel warm-up prompt is its ring step (512 rows), not 2,048 tokens | the default ran four identical 512-row steps (3.4-3.8 s on four A40s); the allocators and kernels reach the step's shape at the first: 1.5-1.6 s instead of 3.4-3.8 |
-| S9-7 (open, for the coordinator) | Cold readiness is gated like for like: both arms warm V4.1's Engram table the same way (background, or before ready); the residue above x1.05 is the runtime's own start (3.4 s outside the uploads, the kernel warm-up) | proposed options: gate against S0's frozen setting; drop DeepSeek's prompt warm-up and/or the shared separate decode warm-up (every family's start: to be measured); plan GGML experts before the other weights so one file-upload batch takes every weight (~1 s, shared planner) |
-| S9-8 (open, for the coordinator) | The runtime process's ~1.0-1.2 GiB more anonymous memory than the legacy's at short contexts is its fixed overhead (managed weight objects, F32 copies, host-side caches), outside the memory gate's intent (the weights' and tables' residency) | the gate's +5% is relative and the legacy's process is 1.2-1.8 GiB anonymous; at 16,000 tokens the runtime is below the legacy |
+| S9-7 | Readiness is gated as cold launch to the first token of the first request (ready + the first 512-token prefill), page cache evicted, each side in its default Engram warm (background on both for V4.1), <= legacy x1.05; ready alone is reported beside it | coordinator 12-04: gating ready alone against S0's synchronous warm was rejected; measured x0.89-0.95 (gc ls4) and x0.99 (cuda ls4) |
+| S9-8 | The runtime process's ~1.45 GiB more anonymous memory is fixed overhead (the .NET GC heap +0.78, native malloc +0.20, other anonymous mappings +0.47); the host-memory gate is <= legacy + max(5%, 1.5 GiB) | coordinator 12-04, on the smaps + [gcinfo] breakdown; it does not grow faster than the legacy's with slots (C=4 +0.43 vs +0.56) or context (16K +0.10 vs 0) |
+| S9-9 | On GGML (TP 1) the expert plan runs before the file-backed weights' residency and one GgmlWeightFiles batch takes every weight; each device's new copies are slices of a few shared buffers | approved option (c): one pass as the legacy's; one allocation a weight had cost ~0.9 ms (0.7 s for 791 weights) |
+| S9-10 | The shared loader's file reads and page-cache rule are TensorSharp-owned (`tsg_file_reads.h`, `tsg_load_page_cache.h`); the dsv4 headers alias them until S11 | coordinator 12-04: no shared code depends on `dsv4_*` |
+| S9-11 | A prompt-width offloaded layer whose stacks exceed 512 MiB streams to a discrete device a group of experts at a time (routes compacted, each route's output written to its row, summed in the whole-stack order); every other layout keeps the whole-stack graph | the whole stacks had been leaves of a persistent allocator: ~4.8 GiB more on each hosting stage (legacy 0.45); measured x0.983 / x0.988 prompt at --n-cpu-moe 2 |
+| S9-12 | The layer balance weighs a tensor at what its device holds (`LayerBalanceBytes`): an offloaded stack that streams in groups weighs the group's staging, not its stack | weighed whole, V4.1's 7.3 GB of host experts put a layer on stage 1 of four A40s, whose 1.1 GB left fitted no second DSpark slot (the legacy served four); S8 builds its planner fix on it |
+| S9-13 | Tests: the host's spare memory a test's model sees is not the machine's (set once by the test assembly; a test opts into the pressure path per flow or per model) | on the Mac every reuse test failed with "reused 0" whenever other programs held the memory |
 
 ## 9. Options and settings
 
