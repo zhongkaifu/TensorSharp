@@ -3024,6 +3024,77 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.True(otherModel > 1e-2, $"{backend}: the scales must change the answer (relL2 {otherModel:E2} against no scales)");
     }
 
+    /// <summary>A decode step of several sequences, a row each, as the batched regions (GraphFusion.DeltaNetDecodeConvs,
+    /// GraphFusion.DeltaNetDecodeScans): every row's logits are the per-sequence form's. On ggml_cuda the regions run as two
+    /// kernels a layer (tsg_cuda_gdn_batch.cu, the windows and states advanced in place); on the CPU backends, forced, as their
+    /// ops. Each sequence is prefilled alone, then all of them decode together for a few steps (fixed tokens, so a near-tie
+    /// cannot steer the two runs apart).</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(BackendType.GgmlCuda)]
+    public void BatchedDecodeRegionsMatchPerSequenceOnCuda(BackendType backend) => AssertBatchedDecodeRegions(backend);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData(BackendType.GgmlCpu)]
+    public void BatchedDecodeRegionOpsMatchPerSequenceOnGgmlCpu(BackendType backend) => AssertBatchedDecodeRegions(backend);
+
+    [Fact]
+    public void BatchedDecodeRegionOpsMatchPerSequenceOnCpu() => AssertBatchedDecodeRegions(BackendType.Cpu);
+
+    private void AssertBatchedDecodeRegions(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        // Four value heads on two key heads (value head h reads key head h mod 2), as the 35B-A3B's 32 on 16.
+        string path = new Qwen35DenseSyntheticModelBuilder { Layers = 4, SsmVHeads = 4, UntiedOutput = true }
+            .Write(Path.Combine(_dir, "q35-batched-decode.gguf"));
+        const int sequences = 5, steps = 4;
+        List<float[]> Run(bool batched, out long served)
+        {
+            using var model = Create(path, backend: backend);
+            // The GGML executor is the backend's, shared by every model: the run's own count is the difference.
+            long ServedSoFar() => model.GraphExecutorForTests is TensorSharp.GGML.GgmlGraphExecutor ggml ? ggml.DeltaNetDecodeRegionsServed : 0;
+            long before = ServedSoFar();
+            model.BatchedDecodeRegionsDisabledForTests = !batched;
+            model.BatchedDecodeRegionsForcedForTests = batched && backend != BackendType.GgmlCuda;
+            var unified = (IUnifiedBatchModel)model;
+            var ids = Enumerable.Range(0, sequences).Select(i => $"s{i}").ToArray();
+            var length = new int[sequences];
+            var rows = new List<float[]>();
+            var one = new float[1][];
+            for (int i = 0; i < sequences; i++)
+            {
+                unified.EnsureSequenceSlot(ids[i], 64);
+                int[] prompt = Enumerable.Range(0, 5 + 3 * i).Select(t => 3 + (t * 31 + i * 17) % 240).ToArray();
+                Assert.True(unified.TryForwardUnified(new[] { ids[i] }, new[] { prompt }, new[] { 0 }, one));
+                rows.Add((float[])one[0].Clone());
+                length[i] = prompt.Length;
+            }
+            var all = new float[sequences][];
+            for (int t = 0; t < steps; t++)
+            {
+                int[][] tokens = Enumerable.Range(0, sequences).Select(i => new[] { 3 + (t * 13 + i * 7) % 240 }).ToArray();
+                Assert.True(unified.TryForwardUnified(ids, tokens, (int[])length.Clone(), all));
+                for (int i = 0; i < sequences; i++)
+                {
+                    rows.Add((float[])all[i].Clone());
+                    length[i]++;
+                }
+            }
+            served = ServedSoFar() - before;
+            foreach (string id in ids) model.OnSequenceReleased(id);
+            return rows;
+        }
+        List<float[]> together = Run(true, out long served), apart = Run(false, out long servedApart);
+        Assert.Equal(0, servedApart);
+        // Four layers' convolutions and scans a decode step, compiled at least once.
+        if (backend == BackendType.GgmlCuda) Assert.True(served >= 2 * 4, $"batched delta-net regions served: {served}");
+        else Assert.Equal(0, served);
+        Assert.Equal(apart.Count, together.Count);
+        double worst = 0;
+        for (int r = 0; r < apart.Count; r++) worst = Math.Max(worst, RelL2(together[r], apart[r]));
+        _output.WriteLine($"{backend}: {together.Count} rows, worst relL2 {worst:E2}, served {served}");
+        Assert.True(worst <= 1e-5, $"{backend}: batched decode against each sequence's own: relL2 {worst:E2}");
+    }
+
     /// <summary>A pooled slot whose device copies stand costs the device nothing, so a new request takes it without asking; one
     /// whose copies a shortage dropped uploads them again on its next graph, so a new request takes it only when the device
     /// has a new slot's room, else it waits (<see cref="TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException"/>).

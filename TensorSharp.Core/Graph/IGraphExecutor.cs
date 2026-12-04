@@ -102,6 +102,10 @@ namespace TensorSharp.Graph
         /// <summary>Serves <see cref="GraphFusion.InklingAttention"/> regions (a relative-bias attention whose keys are
         /// found from the positions: no mask, no distance index) as one kernel.</summary>
         public bool RelativeBiasAttention { get; init; }
+        /// <summary>Serves <see cref="GraphFusion.DeltaNetDecodeConvs"/> and <see cref="GraphFusion.DeltaNetDecodeScans"/>
+        /// regions (a gated delta-net layer's decode step over several sequences, each on its own window and state) as one
+        /// dispatch each. A family emits them only where this holds: as ops they cost more than its per-sequence form.</summary>
+        public bool BatchedDeltaNetDecode { get; init; }
     }
 
     /// <summary>A stable identity for a storage object, for program signatures of executors that bind

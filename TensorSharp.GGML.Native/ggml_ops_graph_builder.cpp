@@ -41,6 +41,7 @@
 #if defined(TSG_GGML_USE_CUDA)
 #include "ggml_ops_dsv4_fused.h"
 #include "tsg_inkling_fused.h"
+#include "tsg_gdn_batch.h"
 #endif
 #include <deque>
 
@@ -111,6 +112,7 @@ namespace
     // OP_TOP_K with k = 1 over rows wider than this takes ggml_argmax (see the lowering): a vocabulary, not a router.
     constexpr std::int64_t kTopOneArgmaxColumns = 4096;
 
+
     struct GreedyHead
     {
         ggml_tensor* logits = nullptr;   // [vocab, rows] F32: kept to the end of the run for a row's full read
@@ -176,6 +178,10 @@ namespace
         FUSED_INKLING_CONV_BATCH = 39,// GraphFusion.InklingConvBatch
         FUSED_INKLING_DRAFT_PICK = 40,// GraphFusion.InklingDraftPick
         FUSED_INKLING_REL_TABLE = 41, // GraphFusion.InklingRelTable
+        // A gated delta-net layer's decode step over several sequences, each on its own window and state, served on ggml_cuda
+        // inside the graph (try_serve_gdn_decode, tsg_gdn_batch.h); a region the kernels do not take runs its ops.
+        FUSED_DELTA_NET_DECODE_CONVS = 50, // GraphFusion.DeltaNetDecodeConvs
+        FUSED_DELTA_NET_DECODE_SCANS = 51, // GraphFusion.DeltaNetDecodeScans
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
@@ -349,6 +355,7 @@ namespace
         // not move): a graph holding any runs on the TensorSharp fused-op backend that wraps ggml-cuda.
         std::deque<tsg_dsv4_fused_desc> inkling_descs;
         std::deque<tsg_inkling_conv_batch> inkling_conv_batches;
+        std::deque<tsg_gdn_batch> gdn_batches;   // the batched delta-net nodes' sequences (try_serve_gdn_decode)
         int inkling_nodes = 0;
         void* inkling_capture = nullptr;   // the whole run as one CUDA graph (tsg_inkling_compute)
 #endif
@@ -1773,6 +1780,82 @@ namespace
         default:
             return false;
         }
+    }
+
+    // TS_GDN_DECODE_BATCH=0 runs the batched delta-net decode regions as their per-sequence ops (measuring, bisecting).
+    bool gdn_decode_batch_enabled()
+    {
+        static const bool on = []() { const char* e = std::getenv("TS_GDN_DECODE_BATCH"); return e == nullptr || std::strcmp(e, "0") != 0; }();
+        return on;
+    }
+
+    // A gated delta-net layer's decode step over several sequences (GraphFusion.DeltaNetDecodeConvs, DeltaNetDecodeScans) as
+    // one fused node each on ggml_cuda (tsg_gdn_batch.h): the sequences' windows or states are the region's inputs past the
+    // fixed ones, updated in place by the node. False runs the region's per-sequence ops (another backend, a shape the kernels
+    // do not take, more sequences than a node takes).
+    bool try_serve_gdn_decode(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_DELTA_NET_DECODE_CONVS && kind != FUSED_DELTA_NET_DECODE_SCANS) return false;
+        if (g_backend_type != BACKEND_TYPE_CUDA || !gdn_decode_batch_enabled() || inkling_backend() == nullptr) return false;
+        std::vector<ggml_tensor*> in(static_cast<std::size_t>(ns));
+        for (int i = 0; i < ns; i++)
+            if ((in[static_cast<std::size_t>(i)] = node_at(g, s[i])) == nullptr) return false;
+        auto rows = [](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float); };
+        // The node reads and writes the windows and states through its object, not as sources, so the allocator never
+        // places them: each must be a state leaf with bytes of its own (bound to its device copy when the graph is built).
+        auto own_state = [g](const ggml_tensor* t) {
+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return false;
+            for (const Leaf& leaf : g->leaves)
+                if (leaf.tensor == t) return leaf.role == LEAF_STATE && leaf.data != nullptr && !leaf.host_only && leaf.bytes >= 4096;
+            return false;
+        };
+        tsg_gdn_batch b;
+        if (kind == FUSED_DELTA_NET_DECODE_CONVS)
+        {
+            // x [channels, n] (rows at any stride), kernel [taps, channels], then the windows [taps - 1, channels].
+            if (ns < 4 || ns - 2 > TSG_GDN_BATCH_MAX) return false;
+            ggml_tensor *x = in[0], *kern = in[1];
+            const std::int64_t channels = x->ne[0], taps = kern->ne[0], n = ns - 2;
+            if (!rows(x) || x->ne[1] != n || x->ne[2] != 1 || x->ne[3] != 1 || !f32_contiguous(kern) || kern->ne[1] != channels
+                || taps < 2 || taps > 8)
+                return false;
+            b.n = static_cast<int>(n);
+            for (int q = 0; q < b.n; q++)
+            {
+                ggml_tensor* w = in[static_cast<std::size_t>(2 + q)];
+                if (!own_state(w) || w->ne[0] != taps - 1 || ggml_nelements(w) != (taps - 1) * channels) return false;
+                b.leaf[q] = w;
+            }
+            g->gdn_batches.push_back(b);
+            ggml_tensor* node = inkling_node(g, TSG_GDN_DECODE_CONVS, GGML_TYPE_F32, channels, n, 1, 1, { x, kern });
+            g->inkling_descs.back().cuda_compute = tsg_gdn_cuda_compute;
+            g->inkling_descs.back().object = &g->gdn_batches.back();
+            results = { node };
+            return true;
+        }
+        // q, k [dk, kHeads, 1, n], v [dv, vHeads, 1, n], g, beta [1, vHeads, 1, n], then the states [dk, dv, vHeads].
+        if (ns < 7 || ns - 5 > TSG_GDN_BATCH_MAX) return false;
+        ggml_tensor *q = in[0], *k = in[1], *v = in[2], *gate = in[3], *beta = in[4];
+        const std::int64_t dk = q->ne[0], kHeads = q->ne[1], dv = v->ne[0], vHeads = v->ne[1], n = ns - 5;
+        for (ggml_tensor* t : { q, k, v, gate, beta })
+            if (!rows(t) || t->ne[2] != 1 || t->ne[3] != n) return false;
+        if (!ggml_are_same_shape(q, k) || q->nb[1] != k->nb[1] || q->nb[3] != k->nb[3] || !tsg_gdn_scan_supported(dk, dv)
+            || kHeads < 1 || vHeads % kHeads != 0)
+            return false;
+        if (gate->ne[0] != 1 || gate->ne[1] != vHeads || !ggml_are_same_shape(gate, beta)) return false;
+        b.n = static_cast<int>(n);
+        for (int i = 0; i < b.n; i++)
+        {
+            ggml_tensor* st = in[static_cast<std::size_t>(5 + i)];
+            if (!own_state(st) || ggml_nelements(st) != dk * dv * vHeads) return false;
+            b.leaf[i] = st;
+        }
+        g->gdn_batches.push_back(b);
+        ggml_tensor* node = inkling_node(g, TSG_GDN_DECODE_SCANS, GGML_TYPE_F32, dv, vHeads, n, 1, { q, k, v, gate, beta });
+        g->inkling_descs.back().cuda_compute = tsg_gdn_cuda_compute;
+        g->inkling_descs.back().object = &g->gdn_batches.back();
+        results = { node };
+        return true;
     }
 
     // Inkling 2's attention region (GraphFusion.InklingAttention) as one fused node on ggml_cuda (tsg_inkling_fused.h);
@@ -3721,7 +3804,8 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         std::vector<ggml_tensor*> in_graph;
         std::string inkling_why;
         if (try_serve_inkling(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph, inkling_why)
-            || try_serve_inkling_stage(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
+            || try_serve_inkling_stage(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
+            || try_serve_gdn_decode(g, kind, srcs, nsrc, in_graph))
         {
             DeviceRegion r;
             r.kind = kind;

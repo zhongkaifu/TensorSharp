@@ -1,0 +1,180 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+//
+// A gated delta-net layer's decode step over several sequences at once (tsg_gdn_batch.h). The scan follows ggml-cuda's
+// gated_delta_net_cuda (MIT, ggml-org/ggml, gated_delta_net.cu) for one token and no KDA gate, with each sequence's state
+// read from and written back to its own tensor.
+
+#include "tsg_gdn_batch.h"
+
+#include <cuda_runtime.h>
+
+#include <cstring>
+
+#ifdef TSG_GGML_USE_CUDA
+#include "ggml_ops_dsv4_fused.h"
+
+#include "ggml-impl.h"
+#include "ggml-backend-impl.h"
+#include "ggml-cuda.h"
+#include "ggml-cuda/common.cuh"   // ggml_backend_cuda_context (device, stream), warp_reduce_sum
+
+namespace
+{
+    constexpr int kMaxTaps = 8;
+
+    struct ConvArgs
+    {
+        const float * x; long long x_row;     // [channels, n], x_row floats a row
+        const float * kw;                     // [taps, channels]
+        float * y;                            // [channels, n]
+        int channels, taps, n;
+        float * window[TSG_GDN_BATCH_MAX];    // [taps - 1, channels] each
+    };
+
+    // A thread a channel of a sequence's row: the convolution over [window | row], then the window advanced past the row.
+    // Each window element belongs to one thread, which reads it before it writes it.
+    __global__ void gdn_decode_conv(ConvArgs a)
+    {
+        const int c = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y;
+        if (c >= a.channels) return;
+        const int hist = a.taps - 1;
+        float * w = a.window[s] + (long long)c * hist;
+        const float * k = a.kw + (long long)c * a.taps;
+        const float xv = a.x[(long long)s * a.x_row + c];
+        float in[kMaxTaps];
+        for (int j = 0; j < hist; j++) in[j] = w[j];
+        in[hist] = xv;
+        float conv = 0.0f;
+        for (int j = 0; j < a.taps; j++) conv += in[j] * k[j];
+        a.y[(long long)s * a.channels + c] = conv;
+        for (int j = 0; j < hist; j++) w[j] = in[j + 1];
+    }
+
+    struct ScanArgs
+    {
+        const float * q; long long q_head, q_seq;
+        const float * k; long long k_head, k_seq;
+        const float * v; long long v_head, v_seq;
+        const float * g; long long g_head, g_seq;
+        const float * beta; long long b_head, b_seq;
+        float * y;                            // [dv, vHeads, n]
+        int k_heads, v_heads;
+        float scale;
+        float * state[TSG_GDN_BATCH_MAX];     // [dk, dv, vHeads] each, columns contiguous (M[col][i] = S[i][col])
+    };
+
+    constexpr int kColsPerWarp = 4;
+
+    // Grid (vHeads, n, columns / (kColsPerWarp * warps)), block (32, warps): as ggml's kernel, a warp split into kColsPerWarp
+    // segments, each owning one state column and reducing within itself.
+    template <int S_v>
+    __global__ void __launch_bounds__(32 * 4, 2) gdn_decode_scan(ScanArgs a)
+    {
+        constexpr int warp_size = 32;
+        constexpr int lanes_per_col = warp_size / kColsPerWarp;
+        constexpr int rows_per_lane = S_v / lanes_per_col;
+        const int h = blockIdx.x, s = blockIdx.y;
+        const int lane = threadIdx.x;
+        const int col_in_warp = lane / lanes_per_col;
+        const int lane_in_col = lane - col_in_warp * lanes_per_col;
+        const int col = (blockIdx.z * blockDim.y + threadIdx.y) * kColsPerWarp + col_in_warp;
+
+        const int hk = h % a.k_heads;
+        const float * q_t = a.q + (long long)s * a.q_seq + (long long)hk * a.q_head;
+        const float * k_t = a.k + (long long)s * a.k_seq + (long long)hk * a.k_head;
+        const float * v_t = a.v + (long long)s * a.v_seq + (long long)h * a.v_head;
+        const float g_val = expf(a.g[(long long)s * a.g_seq + (long long)h * a.g_head]);
+        const float beta_val = a.beta[(long long)s * a.b_seq + (long long)h * a.b_head];
+        float * state = a.state[s] + (long long)h * S_v * S_v + (long long)col * S_v;
+
+        float s_shard[rows_per_lane], k_reg[rows_per_lane], q_reg[rows_per_lane];
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++)
+        {
+            const int i = r * lanes_per_col + lane_in_col;
+            s_shard[r] = state[i];
+            k_reg[r] = k_t[i];
+            q_reg[r] = q_t[i];
+        }
+
+        // kv[col] = (S^T k)[col]
+        float kv_shard = 0.0f;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) kv_shard += s_shard[r] * k_reg[r];
+        const float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
+
+        // delta[col] = (v[col] - g kv[col]) beta; S[i][col] = g S[i][col] + k[i] delta[col]; y[col] = (S^T q)[col]
+        const float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
+        float attn_partial = 0.0f;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++)
+        {
+            s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
+            attn_partial += s_shard[r] * q_reg[r];
+        }
+        const float attn_col = warp_reduce_sum<lanes_per_col>(attn_partial);
+        if (lane_in_col == 0) a.y[((long long)s * a.v_heads + h) * S_v + col] = attn_col * a.scale;
+
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) state[r * lanes_per_col + lane_in_col] = s_shard[r];
+    }
+
+    long long floats(size_t bytes) { return (long long)(bytes / sizeof(float)); }
+    unsigned int blocks(long long n, int per) { return (unsigned int)((n + per - 1) / per); }
+}
+
+void tsg_gdn_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
+{
+    auto * context = static_cast<ggml_backend_cuda_context *>(backend->context);
+    CUDA_CHECK(cudaSetDevice(context->device));
+    const cudaStream_t stream = context->stream(context->device, 0);
+    ggml_custom_op_params params;
+    memcpy(&params, dst->op_params, sizeof(params));
+    const auto * d = static_cast<const tsg_dsv4_fused_desc *>(params.userdata);
+    const auto * b = static_cast<const tsg_gdn_batch *>(d->object);
+    for (int s = 0; s < b->n; s++) GGML_ASSERT(b->leaf[s]->data != nullptr && "a batched delta-net leaf without device memory");
+    switch (d->kind)
+    {
+        case TSG_GDN_DECODE_CONVS:
+        {
+            const ggml_tensor * x = dst->src[0], * kernel = dst->src[1];
+            ConvArgs a{};
+            a.x = (const float *)x->data; a.x_row = floats(x->nb[1]);
+            a.kw = (const float *)kernel->data;
+            a.y = (float *)dst->data;
+            a.channels = (int)x->ne[0]; a.taps = (int)kernel->ne[0]; a.n = b->n;
+            for (int s = 0; s < b->n; s++) a.window[s] = (float *)b->leaf[s]->data;
+            gdn_decode_conv<<<dim3(blocks(a.channels, 128), b->n), 128, 0, stream>>>(a);
+        } break;
+        case TSG_GDN_DECODE_SCANS:
+        {
+            const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * g = dst->src[3], * beta = dst->src[4];
+            ScanArgs a{};
+            a.q = (const float *)q->data; a.q_head = floats(q->nb[1]); a.q_seq = floats(q->nb[3]);
+            a.k = (const float *)k->data; a.k_head = floats(k->nb[1]); a.k_seq = floats(k->nb[3]);
+            a.v = (const float *)v->data; a.v_head = floats(v->nb[1]); a.v_seq = floats(v->nb[3]);
+            a.g = (const float *)g->data; a.g_head = floats(g->nb[1]); a.g_seq = floats(g->nb[3]);
+            a.beta = (const float *)beta->data; a.b_head = floats(beta->nb[1]); a.b_seq = floats(beta->nb[3]);
+            a.y = (float *)dst->data;
+            a.k_heads = (int)q->ne[1]; a.v_heads = (int)v->ne[1];
+            const int S_v = (int)v->ne[0];
+            a.scale = 1.0f / sqrtf((float)S_v);
+            for (int s = 0; s < b->n; s++) a.state[s] = (float *)b->leaf[s]->data;
+            // As ggml's launcher: four warps a CTA unless that leaves SMs without one.
+            const int nsm = ggml_cuda_info().devices[context->device].nsm;
+            int warps = 4;
+            while (warps > 1 && a.v_heads * b->n * (S_v / (kColsPerWarp * warps)) < nsm) warps /= 2;
+            const dim3 grid(a.v_heads, b->n, (S_v + kColsPerWarp * warps - 1) / (kColsPerWarp * warps));
+            gdn_decode_scan<128><<<grid, dim3(32, warps), 0, stream>>>(a);
+        } break;
+        default:
+            GGML_ABORT("tsg_gdn_cuda_compute: unknown kind %d", d->kind);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
