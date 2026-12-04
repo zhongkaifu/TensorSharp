@@ -14,6 +14,58 @@ public sealed class GgmlCudaQsaIndexScoresTests
     private const int Dim = 128, Heads = 4, Picks = 512, Pools = 2053, Capacity = Pools * 4;
 
     [GgmlFact(BackendType.GgmlCuda)]
+    public unsafe void StridedCompletePoolsGiveTheSamePrefillScores()
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        const int rows = 19, pools = 579, poolSize = 4;
+        var rng = new Random(453);
+        var query = new float[Dim * Heads * rows];
+        var weights = new float[Heads * rows];
+        var keys = new Half[Dim * 2 * (poolSize * pools + 7)];
+        var visible = new Half[rows * pools];
+        var keyRows = new int[pools];
+        for (int i = 0; i < query.Length; i++) query[i] = rng.NextSingle() - 0.5f;
+        for (int i = 0; i < weights.Length; i++) weights[i] = rng.NextSingle() - 0.5f;
+        for (int i = 0; i < keys.Length; i++) keys[i] = (Half)(rng.NextSingle() - 0.5f);
+        for (int i = 0; i < pools; i++) keyRows[i] = i * poolSize + poolSize - 1;
+        for (int row = 0; row < rows; row++)
+            Array.Fill(visible, Half.NegativeInfinity, (row + 1) * pools - rows + row, rows - row);
+
+        var expected = new float[rows * pools];
+        var actual = new float[expected.Length];
+        using var gathered = new GgmlGraph(32);
+        using var strided = new GgmlGraph(32);
+        int[] Build(GgmlGraph graph, bool view, nint output)
+        {
+            int q = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [Dim, Heads, rows], 0, 0);
+            int cache = graph.Leaf(GgmlLeafRole.Input, GgmlType.F16, [Dim * 2, keys.Length / (Dim * 2)], 0, 0);
+            int w = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [Heads, rows], 0, 0);
+            int mask = graph.Leaf(GgmlLeafRole.Input, GgmlType.F16, [pools, rows], 0, 0);
+            int map = graph.Leaf(GgmlLeafRole.Input, GgmlType.I32, [pools], 0, 0);
+            const long halfRow = Dim * sizeof(ushort), stride = 2 * halfRow;
+            int pooled = view
+                ? graph.Op(GgmlGraphOp.View, [cache], [3, Dim, 1, pools, halfRow, stride * poolSize, 0, stride * (poolSize - 1) + halfRow])
+                : graph.Op(GgmlGraphOp.Reshape, [graph.Op(GgmlGraphOp.GetRows,
+                    graph.Op(GgmlGraphOp.View, [cache], [2, Dim, keys.Length / (Dim * 2), 1, 1, stride, 0, 0, halfRow]), map)],
+                    [Dim, 1, pools]);
+            graph.Output(graph.Op(GgmlGraphOp.LightningIndexer, [q, pooled, w, mask]), output, (long)expected.Length * sizeof(float));
+            return [q, cache, w, mask, map];
+        }
+        fixed (float* q = query, w = weights, a = expected, b = actual)
+        fixed (Half* k = keys, v = visible)
+        fixed (int* map = keyRows)
+        {
+            nint[] data = [(nint)q, (nint)k, (nint)w, (nint)v, (nint)map];
+            long[] bytes = [query.LongLength * 4, keys.LongLength * 2, weights.LongLength * 4,
+                visible.LongLength * 2, keyRows.LongLength * 4];
+            Assert.True(gathered.Run(Build(gathered, false, (nint)a), data, bytes), GgmlBasicOps.LastNativeError());
+            Assert.True(strided.Run(Build(strided, true, (nint)b), data, bytes), GgmlBasicOps.LastNativeError());
+        }
+        Assert.Equal(expected, actual);
+        Assert.Equal(1L, gathered.Census()[1] - strided.Census()[1]);
+    }
+
+    [GgmlFact(BackendType.GgmlCuda)]
     public unsafe void MappedDecodeScoresAndTopKMatchTheGatheredKeys()
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);

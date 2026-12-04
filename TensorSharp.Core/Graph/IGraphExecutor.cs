@@ -113,6 +113,8 @@ namespace TensorSharp.Graph
         public bool FlatDeltaNetPrefill { get; init; }
         /// <summary>One-shot QSA prefill can pass its selected cell list directly to the attention kernel.</summary>
         public bool SparsePrefillSelectedCells { get; init; }
+        /// <summary>The prefill indexer can read a strided view of complete F16 key pools in cache order.</summary>
+        public bool StridedPrefillIndexKeys { get; init; }
         /// <summary>A one-row QSA decode can give its selected cache rows to indexed flash attention.</summary>
         public bool SparseDecodeSelectedCells { get; init; }
         /// <summary>Runs <see cref="GraphFusion.PrefillRowJoin"/> as a single dispatch.</summary>
