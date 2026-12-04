@@ -44,6 +44,12 @@ internal static class GgmlBackendTestInitializer
     [ModuleInitializer]
     internal static void Initialize()
     {
+        // A test's prefix cache keeps what its test retains whatever else the machine runs: on a Mac the prefix cache evicts
+        // retained turns whenever what macOS can give falls below its reserve, so every test asserting a follow-up's reuse
+        // failed while other programs held the memory. Set once, here; a test that exercises the pressure path stands in
+        // per model (ModelBase.HostMemorySpareForTests) or per flow (HostMemorySpareOnFlowForTests).
+        TensorSharp.Models.ModelBase.UseHostMemorySpareDefaultForTests(() => null);
+
         // This explicit fixture records production prompt/tokenizer behavior
         // without loading a native executor. The module initializer runs even
         // when vstest selects only that fixture, before its identity guard.

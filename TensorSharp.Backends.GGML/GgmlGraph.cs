@@ -385,6 +385,28 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphPreloadWeights(GgmlPreloadWeight* items, int count, string tag, int* uploaded);
+
+        [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_PreloadWeightFiles(GgmlFileWeight* items, int count, IntPtr* paths, int pathCount,
+            int threads, long mappedBytes, string tag, int* resident, int* uploaded, long* uploadedBytes, int* droppedCache);
+    }
+
+    /// <summary>One weight of TSGgml_PreloadWeightFiles (ggml_ops_weight_files.cpp's TSGgmlFileWeight): the key of its device
+    /// copy, its host bytes and their count, the ggml type and extents, the device slot that holds it, and the file (an index
+    /// into the call's paths; -1: written from the host bytes) and offset its bytes are at.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct GgmlFileWeight
+    {
+        public IntPtr Key;
+        public IntPtr Host;
+        public long Bytes;
+        public int Type;
+        public int Nd;
+        public fixed long Ne[4];
+        public int Rank;
+        public int Path;
+        public long Offset;
     }
 
     /// <summary>One weight of TSGgml_GraphPreloadWeights (ggml_ops_graph_builder.cpp's TSGgmlPreloadWeight): its host bytes,

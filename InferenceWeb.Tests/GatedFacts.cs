@@ -202,6 +202,14 @@ namespace InferenceWeb.Tests
             }
         }
 
+        /// <summary>
+        /// Skip reason for a test about the page locks the host-expert streams take (host_pin_range), or null to run: they are
+        /// taken only on Linux, where the process's pin budget is known (cgroup limit or MemTotal); elsewhere the budget is
+        /// zero and every stream copies pageable memory.
+        /// </summary>
+        public static string HostPageLocksSkip =>
+            OperatingSystem.IsLinux() ? null : "Requires Linux: the host-expert streams lock pages only where the pin budget is known.";
+
         public static string MlxSkip =>
             MlxAvailable.Value ? null : "Requires the MLX native backend.";
 
@@ -511,6 +519,14 @@ namespace InferenceWeb.Tests
             set { _fp4TensorCores = value; if (value) Skip ??= TestGates.Fp4TensorCoresSkip; }
         }
         private bool _fp4TensorCores;
+
+        /// <summary>The test counts the page locks the host-expert streams take; skips where they take none (<see cref="TestGates.HostPageLocksSkip"/>).</summary>
+        public bool HostPageLocks
+        {
+            get => _hostPageLocks;
+            set { _hostPageLocks = value; if (value) Skip ??= TestGates.HostPageLocksSkip; }
+        }
+        private bool _hostPageLocks;
     }
 
     /// <summary>
@@ -600,6 +616,14 @@ namespace InferenceWeb.Tests
             set { _fp4TensorCores = value; if (value) Skip ??= TestGates.Fp4TensorCoresSkip; }
         }
         private bool _fp4TensorCores;
+
+        /// <summary>The test counts the page locks the host-expert streams take; skips where they take none (<see cref="TestGates.HostPageLocksSkip"/>).</summary>
+        public bool HostPageLocks
+        {
+            get => _hostPageLocks;
+            set { _hostPageLocks = value; if (value) Skip ??= TestGates.HostPageLocksSkip; }
+        }
+        private bool _hostPageLocks;
     }
 
     /// <summary>
