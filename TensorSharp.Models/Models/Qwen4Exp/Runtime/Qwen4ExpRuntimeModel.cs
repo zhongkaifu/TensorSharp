@@ -317,16 +317,12 @@ namespace TensorSharp.Models
 
         protected override DeviceGdnState CreateDeviceGdnState(RankScope scope, int layer, int convRows, int channels, int vHeads, int dv, int dk)
         {
-            bool pleLayer = Ple.IsPle[layer];
-            bool lazyHostZero = UseCudaLazyRecurrentState && _backend == BackendType.GgmlCuda && OperatingSystem.IsLinux();
-            if (!pleLayer && !lazyHostZero)
+            if (!Ple.IsPle[layer])
                 return base.CreateDeviceGdnState(scope, layer, convRows, channels, vHeads, dv, dk);
 
             var executor = ExecutorFor(scope.Allocator);
-            int backingRows = WindowStateRows(executor);
-            return pleLayer
-                ? new PleGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk, Ple, backingRows, lazyHostZero)
-                : new DeviceGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk, backingRows, lazyHostZero);
+            return new PleGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk, Ple,
+                WindowStateRows(executor), EnableLazyHostStateZero);
         }
 
         /// <summary>The embedding's hc copies, stream c at elements [c·n, (c+1)·n) of a row.</summary>
@@ -1006,7 +1002,14 @@ namespace TensorSharp.Models
                 ResetTokenHistory();
             }
 
-            internal void ResetTokenHistory()
+            protected internal override int CachedResetTargetCount => _host ? base.CachedResetTargetCount + 1 : 0;
+
+            protected internal override (Tensor Tensor, bool ClearHost) CachedResetTarget(int index)
+                => index == base.CachedResetTargetCount ? (PleConv, true) : base.CachedResetTarget(index);
+
+            protected internal override void ResetHostMetadata() => ResetTokenHistory();
+
+            private void ResetTokenHistory()
             {
                 _count = _next = 0;
                 ClearRing();

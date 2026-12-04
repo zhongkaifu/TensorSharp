@@ -266,7 +266,7 @@ namespace TensorSharp.Models
                 foreach (Tensor t in new[] { Conv, Backing })
                 {
                     if (_host && (t.Storage.TakeAllocationZeroGuarantee()
-                        || (lazyHostZero && t.Storage is GgmlStorage ggml && ggml.TryZeroHostPages())))
+                        || (executor is IHostStateGraphExecutor hostState && hostState.TryZeroOwnedHostStorage(t.Storage, lazyHostZero))))
                         Invalidate(t);
                     else Clear(t);
                 }
@@ -439,6 +439,18 @@ namespace TensorSharp.Models
             }
 
             protected internal override IEnumerable<Tensor> HostTensors => new[] { Conv, Ssm, Backing };
+
+            protected internal override int CachedResetTargetCount => _host ? 3 : 0;
+
+            protected internal override (Tensor Tensor, bool ClearHost) CachedResetTarget(int index)
+                => index switch
+                {
+                    0 => (Conv, true),
+                    1 => (Backing, true),
+                    // This view may be bound independently. Its host bytes are in Backing.
+                    2 => (Ssm, false),
+                    _ => base.CachedResetTarget(index),
+                };
 
             protected internal override bool CanCopy => true;
 

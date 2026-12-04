@@ -20,9 +20,11 @@ namespace TensorSharp.GGML
     /// program keeps its graph and memory. Tensor parallelism runs each rank's program on its own device
     /// (<see cref="IRankedGraphExecutor"/>), the ranks' graphs together, reducing at their all-reduce nodes.
     /// </summary>
-    public sealed class GgmlGraphExecutor : IRankedGraphExecutor
+    public sealed class GgmlGraphExecutor : IRankedGraphExecutor, IHostStateGraphExecutor
     {
         private static readonly Dictionary<GgmlBackendType, GgmlGraphExecutor> s_executors = new();
+        private static readonly bool s_fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
+        private static readonly bool s_lazyRecurrentState = Environment.GetEnvironmentVariable("TS_GGML_CUDA_LAZY_REC_STATE") == "1";
 
         [ModuleInitializer]
         internal static void Register()
@@ -125,6 +127,16 @@ namespace TensorSharp.GGML
         }
 
         public GgmlBackendType Backend { get; }
+
+        public bool CanZeroCachedHostState(bool enabledForModel)
+            => Backend == GgmlBackendType.Cuda && (s_fastSlotReset || enabledForModel);
+
+        public bool TryZeroCachedHostState(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+            => Backend == GgmlBackendType.Cuda && GgmlBasicOps.TryZeroCachedCudaCopies(keys, lengths);
+
+        public bool TryZeroOwnedHostStorage(Storage storage, bool enabledForModel)
+            => (s_lazyRecurrentState || enabledForModel) && Backend == GgmlBackendType.Cuda
+                && storage is GgmlStorage ggml && ggml.TryZeroHostPages();
 
         private long _deltaNetDecodeRegionsServed;
         private long _packedDeltaNetDecodeRegionsServed;

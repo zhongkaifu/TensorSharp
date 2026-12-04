@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using TensorSharp.Graph;
 
 namespace TensorSharp.Models
 {
@@ -37,6 +38,16 @@ namespace TensorSharp.Models
                 Reset();
                 return false;
             }
+
+            /// <summary>Contiguous host F32 tensors and alias keys the executor must zero in place. Zero opts out.</summary>
+            protected internal virtual int CachedResetTargetCount => 0;
+
+            /// <summary>Only the owner of the host bytes clears them. A view may have a separate device copy under its key.</summary>
+            protected internal virtual (Tensor Tensor, bool ClearHost) CachedResetTarget(int index)
+                => throw new ArgumentOutOfRangeException(nameof(index));
+
+            /// <summary>Reinitialize model metadata after the device copies and their host buffers have been cleared.</summary>
+            protected internal virtual void ResetHostMetadata() { }
 
             /// <summary>Host tensors holding the state, which a whole-forward graph may update on
             /// the device; synced back before any host code reads them.</summary>
@@ -224,15 +235,60 @@ namespace TensorSharp.Models
                     foreach (RecurrentState s in layer) s?.Reset();
         }
 
-        /// <summary>Resets a slot's recurrent layers in a single operation when the family and backend support it.</summary>
-        protected virtual bool TryResetRecurrentStatesInPlace(RecurrentState[][] states) => false;
+        /// <summary>An additional model opt-in to batched clears of cached recurrent state.</summary>
+        protected virtual bool EnableCachedStateReset => false;
+
+        internal static unsafe bool TryResetCachedHostStates(IHostStateGraphExecutor executor, RecurrentState[][] states)
+        {
+            int count = 0;
+            foreach (RecurrentState[] layer in states)
+            {
+                if (layer == null) continue;
+                if (layer is not [RecurrentState state] || state.CachedResetTargetCount == 0) return false;
+                count += state.CachedResetTargetCount;
+            }
+            if (count == 0) return false;
+
+            var keys = new IntPtr[count];
+            var lengths = new long[count];
+            int index = 0;
+            foreach (RecurrentState[] layer in states)
+            {
+                if (layer == null) continue;
+                RecurrentState state = layer[0];
+                for (int i = 0; i < state.CachedResetTargetCount; i++)
+                {
+                    var (tensor, _) = state.CachedResetTarget(i);
+                    long elements = tensor.ElementCount();
+                    if (tensor.ElementType != DType.Float32 || !tensor.IsContiguous() || elements is <= 0 or > int.MaxValue)
+                        return false;
+                    keys[index] = TensorComputePrimitives.GetStoragePointer(tensor);
+                    lengths[index++] = elements * sizeof(float);
+                }
+            }
+            if (!executor.TryZeroCachedHostState(keys, lengths)) return false;
+
+            index = 0;
+            foreach (RecurrentState[] layer in states)
+            {
+                if (layer == null) continue;
+                RecurrentState state = layer[0];
+                for (int i = 0; i < state.CachedResetTargetCount; i++, index++)
+                    if (state.CachedResetTarget(i).ClearHost)
+                        new Span<float>((void*)keys[index], (int)(lengths[index] / sizeof(float))).Clear();
+                state.ResetHostMetadata();
+            }
+            return true;
+        }
 
         /// <summary><see cref="RecurrentState.ResetInPlace"/> for every state; false when any dropped its device copies.</summary>
         private bool ResetStatesInPlace(RecurrentState[][] states)
         {
             bool kept = true;
             if (states == null) return kept;
-            if (TryResetRecurrentStatesInPlace(states)) return true;
+            if (Mesh.IsSingleDevice && LayerSplitGroup == null && GraphExecutor is IHostStateGraphExecutor executor
+                && executor.CanZeroCachedHostState(EnableCachedStateReset) && TryResetCachedHostStates(executor, states))
+                return true;
             foreach (RecurrentState[] layer in states)
                 if (layer != null)
                     foreach (RecurrentState s in layer)

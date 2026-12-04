@@ -481,8 +481,14 @@ namespace TensorSharp.Models
 
         /// <summary>A layer's tensor state (a family adds what its layer keeps besides the recurrence).</summary>
         protected virtual DeviceGdnState CreateDeviceGdnState(RankScope scope, int layer, int convRows, int channels, int vHeads, int dv, int dk)
-            => new(scope.Allocator, ExecutorFor(scope.Allocator), HostPointer, convRows, channels, vHeads, dv, dk,
-                WindowStateRows(ExecutorFor(scope.Allocator)));
+        {
+            var executor = ExecutorFor(scope.Allocator);
+            return new DeviceGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk,
+                WindowStateRows(executor), EnableLazyHostStateZero);
+        }
+
+        /// <summary>An additional model opt-in to lazy zeroing of new recurrent host allocations.</summary>
+        protected virtual bool EnableLazyHostStateZero => false;
 
         /// <summary>The widest verify window that updates its states in place
         /// (<see cref="TensorSharp.Graph.GraphCapabilities.WindowStateInPlace"/>: MTP's windows and drafts of up to 8 rows), else 1 (a window
