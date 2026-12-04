@@ -390,6 +390,49 @@ public unsafe class CpuSgemmTests
         AssertGemm(x, wT, zeros, dot, 1f, 0f);
     }
 
+    /// <summary>
+    /// A row of a packed product rounds alike wherever the register tiles fall: rows of a 76-row product (its last 4 in an
+    /// edge tile on the 8-row kernels) equal the same rows of a 304-row product that stacks four such blocks (every row in a
+    /// full tile), bit for bit, with alpha != 1 over two K blocks and beta 0, 1 and 0.5 (the update a full tile fuses). The
+    /// edge tiles had merged with a separate multiply and add: on x86 a tensor-parallel rank's per-head attention rows
+    /// (DeepSeek V4.1, a 76-row prompt chunk) rounded apart from one device's stacked heads.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Kernels))]
+    public void ARowRoundsAlikeInAnEdgeTileAndAFullOne(string kernel)
+    {
+        using var _ = UseKernel(kernel);
+        const int rows = 76, blocks = 4, k = 512;
+        foreach (int n in new[] { 768, 200 })
+            foreach (float beta in new[] { 0f, 1f, 0.5f })
+            {
+                float alpha = 0.044194173f;
+                using Tensor a = Random(11, rows * blocks, k), b = Random(12, k, n), c0 = Random(13, rows * blocks, n);
+                float[] stacked = Product(a, 0, rows * blocks, b, c0, alpha, beta);
+                for (int block = 0; block < blocks; block++)
+                {
+                    float[] alone = Product(a, block * rows, rows, b, c0, alpha, beta);
+                    Assert.True(alone.AsSpan().SequenceEqual(stacked.AsSpan(block * rows * n, rows * n)),
+                        $"{kernel}, n {n}, beta {beta}: block {block}'s rows alone differ from the same rows stacked");
+                }
+            }
+    }
+
+    /// <summary>C[first..first+rows) of alpha A B + beta C0 through CpuSgemm.Gemm (row-major A [*, k], B [k, n]).</summary>
+    private static float[] Product(Tensor a, int first, int rows, Tensor b, Tensor c0, float alpha, float beta)
+    {
+        int k = (int)a.Sizes[1], n = (int)b.Sizes[1];
+        var c = new float[rows * n];
+        float* pa = (float*)CpuNativeHelpers.GetBufferStart(a) + (long)first * k, pb = (float*)CpuNativeHelpers.GetBufferStart(b);
+        float* pc0 = (float*)CpuNativeHelpers.GetBufferStart(c0) + (long)first * n;
+        fixed (float* pc = c)
+        {
+            Buffer.MemoryCopy(pc0, pc, c.Length * sizeof(float), c.Length * sizeof(float));
+            CpuSgemm.Gemm(rows, n, k, alpha, pa, k, 1, pb, n, 1, beta, pc, n);
+        }
+        return c;
+    }
+
     [Fact]
     public void KernelSelection_HonoursSupport()
     {

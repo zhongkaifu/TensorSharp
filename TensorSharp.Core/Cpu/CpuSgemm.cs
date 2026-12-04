@@ -402,10 +402,16 @@ namespace TensorSharp.Cpu
                                 }
                                 else
                                 {
-                                    // Edge tile: full register tile into scratch, then merge the
-                                    // valid part (panels are zero padded, so the rest is 0).
-                                    Micro(blk.Kind, kc, aPanel, bPanel, edge, NR, 1f, 0f);
-                                    MergeEdge(edge, NR, cTile, ldc, mr, nr, alpha, betaEff);
+                                    // Edge tile: the register tile runs on a scratch tile holding C's valid
+                                    // part, which then goes back, so the kernel's own update rounds it (a fused
+                                    // multiply-add on the AVX kinds) as a full tile's rows: a row's bits must not
+                                    // depend on whether its tile is full. Merged with a separate multiply and
+                                    // add, a tensor-parallel rank's per-head attention rows (76 a head: the last
+                                    // 4 in an edge tile) rounded apart from the same rows of one device's
+                                    // stacked heads (304: all in full tiles) on x86.
+                                    if (betaEff != 0f) CopyTile(cTile, ldc, edge, NR, mr, nr);
+                                    Micro(blk.Kind, kc, aPanel, bPanel, edge, NR, alpha, betaEff);
+                                    CopyTile(edge, NR, cTile, ldc, mr, nr);
                                 }
                             }
                         }
@@ -414,26 +420,12 @@ namespace TensorSharp.Cpu
             }
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        private static void MergeEdge(float* tmp, int tmpStride, float* c, long ldc, int mr, int nr, float alpha, float beta)
+        /// <summary>The <paramref name="rows"/> x <paramref name="cols"/> block at <paramref name="src"/> to <paramref name="dst"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void CopyTile(float* src, long srcStride, float* dst, long dstStride, int rows, int cols)
         {
-            for (int i = 0; i < mr; i++)
-            {
-                float* src = tmp + i * tmpStride;
-                float* dst = c + i * ldc;
-                if (beta == 0f)
-                {
-                    for (int j = 0; j < nr; j++) dst[j] = alpha * src[j];
-                }
-                else if (beta == 1f)
-                {
-                    for (int j = 0; j < nr; j++) dst[j] += alpha * src[j];
-                }
-                else
-                {
-                    for (int j = 0; j < nr; j++) dst[j] = alpha * src[j] + beta * dst[j];
-                }
-            }
+            for (int i = 0; i < rows; i++)
+                Buffer.MemoryCopy(src + i * srcStride, dst + i * dstStride, cols * sizeof(float), cols * sizeof(float));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
