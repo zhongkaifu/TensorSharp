@@ -926,8 +926,16 @@ namespace TensorSharp.Cuda
             int colsArg = cols;
             float epsArg = eps;
             void** args = stackalloc void*[] { &inputArg, &alphaArg, &betaArg, &outputArg, &rowsArg, &colsArg, &epsArg };
-            Launch(rmsNormF32, (uint)rows, 1, 1, BlockSize, 1, 1, 0, stream, args);
+            Launch(rmsNormF32, (uint)rows, 1, 1, RmsNormThreads(cols), 1, 1, 0, stream, args);
         }
+
+        /// <summary>A row norm's block: 256 threads, or 1,024 for rows of <see cref="RmsNormWideColumns"/> values and more (DeepSeek
+        /// V4.1's hyper-connection norm over 4 x 5,120 values a decode row: one 256-thread block took 25-30 us of the 1,024 a step
+        /// could have read it in). The wider block sums its row in another order (four times the warps' partials).</summary>
+        internal static int RmsNormThreads(int cols) => cols >= RmsNormWideColumns ? 1024 : BlockSize;
+
+        /// <summary>The row width from which a row norm takes the 1,024-thread block.</summary>
+        internal const int RmsNormWideColumns = 16384;
 
         // residual[row,i] += rms_norm(input[row], alpha)[i] — fused norm + residual add.
         public void LaunchRMSNormResidualAddF32(IntPtr input, IntPtr alpha, IntPtr residual, int rows, int cols, float eps, IntPtr stream)
