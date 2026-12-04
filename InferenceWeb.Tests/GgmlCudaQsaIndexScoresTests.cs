@@ -44,7 +44,7 @@ public sealed class GgmlCudaQsaIndexScoresTests
             int map = graph.Leaf(GgmlLeafRole.Input, GgmlType.I32, [pools], 0, 0);
             const long halfRow = Dim * sizeof(ushort), stride = 2 * halfRow;
             int pooled = view
-                ? graph.Op(GgmlGraphOp.View, [cache], [3, Dim, 1, pools, halfRow, stride * poolSize, 0, stride * (poolSize - 1) + halfRow])
+                ? graph.Op(GgmlGraphOp.View, [cache], [3, Dim, 1, pools, 1, halfRow, stride * poolSize, 0, stride * (poolSize - 1) + halfRow])
                 : graph.Op(GgmlGraphOp.Reshape, [graph.Op(GgmlGraphOp.GetRows,
                     graph.Op(GgmlGraphOp.View, [cache], [2, Dim, keys.Length / (Dim * 2), 1, 1, stride, 0, 0, halfRow]), map)],
                     [Dim, 1, pools]);
