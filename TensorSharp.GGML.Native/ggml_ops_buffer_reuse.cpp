@@ -289,9 +289,10 @@ namespace tsg
     }
 }
 
-// Frees the idle arenas every graph slot keeps for its next build (tsg::ReuseBufferType) and returns the bytes freed:
-// what a caller that is about to need device memory (a concurrent request's state on Metal) can get back first.
+// Frees the idle arenas every graph slot keeps for its next build (tsg::ReuseBufferType) and the MoE-offload streaming
+// graphs' allocator (tsg::release_moe_stream_gallocr), and returns the bytes freed: what a caller that is about to need
+// device memory (a concurrent request's state, a run's compute) can get back first. Called between steps.
 TSG_EXPORT long long TSGgml_ReleaseKeptArenas()
 {
-    return tsg::release_kept_arenas();
+    return tsg::release_kept_arenas() + tsg::release_moe_stream_gallocr();
 }

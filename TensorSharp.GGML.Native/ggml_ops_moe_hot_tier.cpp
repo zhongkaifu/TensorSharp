@@ -244,6 +244,18 @@ namespace tsg
             return e == nullptr || e[0] != '0';
         }
 
+        // A slot's bytes from the host mapping, one copy per page-locked registration piece (host_pin_split): a source
+        // that spans two registrations is rejected by cudaMemcpy (invalid argument), and ggml-cuda aborts the process.
+        // A prompt's streamed experts pin parts of the same mapping: a tier swap after a 16K-token prompt of
+        // Qwen4-35B-A3B UD-Q4_K_XL (tiered on a 24 GB A5000) aborted so.
+        void tier_set_from_host(ggml_tensor* view, const std::uint8_t* src, std::size_t offset, std::size_t bytes)
+        {
+            static thread_local std::vector<std::pair<std::size_t, std::size_t>> s_pieces;
+            host_pin_split(src, bytes, s_pieces);
+            for (const auto& piece : s_pieces)
+                ggml_backend_tensor_set(view, src + piece.first, offset + piece.first, piece.second);
+        }
+
         void tier_copy_expert(MoeHotTier& tier, int expert, int slot)
         {
             auto* base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(tier.buffer));
@@ -258,7 +270,7 @@ namespace tsg
                 view.data = base + tier.offset[p];
                 const auto* src = static_cast<const std::uint8_t*>(tier.source[p])
                     + static_cast<std::size_t>(expert) * tier.stride[p];
-                ggml_backend_tensor_set(&view, src, static_cast<std::size_t>(slot) * tier.stride[p], tier.stride[p]);
+                tier_set_from_host(&view, src, static_cast<std::size_t>(slot) * tier.stride[p], tier.stride[p]);
             }
         }
 
@@ -946,7 +958,7 @@ TSG_EXPORT int TSGgml_MoeHotTierRegister(
                 {
                     const auto* src = static_cast<const std::uint8_t*>(source[p])
                         + static_cast<std::size_t>(experts[s]) * tier->stride[p];
-                    ggml_backend_tensor_set(&view, src, static_cast<std::size_t>(s) * tier->stride[p], tier->stride[p]);
+                    tier_set_from_host(&view, src, static_cast<std::size_t>(s) * tier->stride[p], tier->stride[p]);
                     if (release_source) release_source_pages(src, tier->stride[p]);
                 }
             }
