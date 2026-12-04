@@ -22,13 +22,16 @@ public abstract partial class ModelBase
     /// four A40s no memory for its programs).</summary>
     protected virtual long LastStageExtraBalanceBytes => 0;
 
+    /// <summary>Tests: where else a whole-layer stage may not start in this flow (false: no cut there), so a test can place a
+    /// cut the planner's balance would not reach (inside a span a later stage reads).</summary>
+    internal static readonly System.Threading.AsyncLocal<Func<int, bool>> StageCutsForTests = new();
+
+    /// <summary>The cut rule every planner keeps: the model's (<see cref="LayerCutAllowed"/>) and a test's.</summary>
+    protected bool StageCutAllowed(int layer) => LayerCutAllowed(layer) && (StageCutsForTests.Value?.Invoke(layer) ?? true);
+
     /// <summary>Whether a whole-layer stage may start at <paramref name="layer"/> (default: any): a model whose layers read
     /// another's state within a step keeps them together.</summary>
     protected virtual bool LayerCutAllowed(int layer) => true;
-
-    /// <summary>Tests: the per-layer bytes a whole-layer split balances instead of the checkpoint's (null: the checkpoint's), the
-    /// embedding and head then weighing nothing: a check that needs its layers on given stages states them as weights.</summary>
-    internal static readonly System.Threading.AsyncLocal<long[]> LayerBalanceBytesForTests = new();
 
     protected void ConfigureLayerPlacement(string executionIdentity, bool balanceWeightBytes = false)
     {
@@ -54,23 +57,16 @@ public abstract partial class ModelBase
             if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
             head = checked(head + LastStageExtraBalanceBytes);
         }
-        if (LayerBalanceBytesForTests.Value is { } forced && forced.Length == Config.NumLayers)
-        {
-            bytes = (long[])forced.Clone();
-            embedding = 0;
-            head = 0;
-            balanceWeightBytes = true;
-        }
         // Every planner keeps the model's cut rule (LayerCutAllowed) on every boundary, between nodes as between a node's
         // stages: the topology planner and the even split used to drop it, so a node boundary could separate a KV-shared layer
         // from the layer whose K/V it reads.
         try
         {
             if (topology != null)
-                LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast, LayerCutAllowed);
+                LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast, StageCutAllowed);
             else if (balanceWeightBytes)
-                LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, LayerCutAllowed);
-            else LayerPlacement = LayerSplitPlan.CreateEven(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast, LayerCutAllowed);
+                LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, StageCutAllowed);
+            else LayerPlacement = LayerSplitPlan.CreateEven(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast, StageCutAllowed);
         }
         catch (ArgumentException e) when (e.ParamName == null)
         {
