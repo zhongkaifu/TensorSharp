@@ -1,6 +1,8 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 using System;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using TensorSharp;
 using TensorSharp.Cuda;
 using TensorSharp.GGML;
@@ -18,6 +20,41 @@ public sealed class GgmlCudaHcReadTests(ITestOutputHelper output)
     private static bool Enabled(string option)
         => (Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{option}")
             ?? Environment.GetEnvironmentVariable($"TS_Q4E_CUDA_{option}")) == "1";
+
+    [Fact]
+    public void ExecutorCapturesServingOptionsAfterTypeInitialization()
+    {
+        using var environment = new EnvScope();
+        environment.Set("TS_GGML_CUDA_HC_READ", "0");
+        environment.Set("TS_GGML_CUDA_HC_PIPELINE", "0");
+        environment.Set("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION", "0");
+        environment.Set("TS_GGML_CUDA_BATCHED_DECODE_ATTN", "0");
+        environment.Set("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP", "0");
+        RuntimeHelpers.RunClassConstructor(typeof(GgmlGraphExecutor).TypeHandle);
+        var before = FreshExecutor(GgmlBackendType.Cuda);
+
+        environment.Set("TS_GGML_CUDA_HC_READ", "1");
+        environment.Set("TS_GGML_CUDA_HC_PIPELINE", "1");
+        environment.Set("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION", "1");
+        environment.Set("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP", "1");
+        var after = FreshExecutor(GgmlBackendType.Cuda);
+
+        Check(before, false);
+        Check(after, true);
+        Check(FreshExecutor(GgmlBackendType.Cpu), false);
+
+        static GgmlGraphExecutor FreshExecutor(GgmlBackendType backend)
+            => (GgmlGraphExecutor)Activator.CreateInstance(typeof(GgmlGraphExecutor), BindingFlags.Instance | BindingFlags.NonPublic,
+                binder: null, args: [backend], culture: null)!;
+
+        static void Check(GgmlGraphExecutor executor, bool enabled)
+        {
+            Assert.Equal(enabled, executor.TakesDecodeHyperConnectionRead(16, Hidden, Groups, Rank));
+            Assert.Equal(enabled, executor.TakesDecodeHyperConnectionScatter(16, Hidden, Groups));
+            Assert.Equal(enabled, executor.TakesBatchedDenseDecodeAttention(16, 256, 256, 16, 2, GraphFormat.F16));
+            Assert.Equal(enabled, executor.TakesSharedExpertDecodeOverlap(16, Hidden, 512, legacyEligible: false));
+        }
+    }
 
     [Fact]
     public void ExecutorAdmissionChecksShapeAndRequiresBothOptionsForScatter()
