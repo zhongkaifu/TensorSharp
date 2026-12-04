@@ -121,3 +121,32 @@ python3 eng/validation/qwen4/long_context.py summarize \
   --status docs/validation/qwen4-long-context/lanes/*/status.json \
   --output docs/validation/qwen4-long-context/report --plot
 ```
+
+### Access-code retrieval
+
+Use a separate manifest and lane directory for retrieval. Each prompt contains three distinct synthetic access codes
+near 10%, 50%, and 90% of its input tokens. The manifest records each code's measured position and the complete
+prompt hash. All engines read the same prompts, with prefix reuse disabled. The request lets the engine stop naturally
+within the output budget. Scoring counts each exact, case-sensitive code appearing as a complete identifier in the
+visible answer. A completed response can recover zero codes. Failed requests and inputs with unverifiable context
+length are unavailable. This test measures retrieval of explicit facts from this corpus.
+
+```bash
+cd /workspace/pr448
+sglang-venv/bin/python ts/eng/validation/qwen4/long_context.py prepare --retrieval \
+  --tokenizer models/qwen4-hf-nvfp4/tokenizer-compat/tokenizer.json \
+  --corpus prompts/ctx32k.txt --output long-context/retrieval-prompts
+export BENCH_MANIFEST="$PWD/long-context/retrieval-prompts/manifest.json"
+export BENCH_RESULTS="$PWD/long-context/retrieval-lanes"
+TS_REVISION=SERVER_COMMIT TS_HOST_BIN=/path/to/server/bin \
+  bash ts/eng/validation/qwen4/long_context_vm.sh tensorsharp ts-retrieval-f16
+bash ts/eng/validation/qwen4/long_context_vm.sh llama llama-retrieval-f16
+bash ts/eng/validation/qwen4/long_context_vm.sh vllm vllm-retrieval-bf16
+bash ts/eng/validation/qwen4/long_context_vm.sh sglang sglang-retrieval-bf16
+python3 ts/eng/validation/qwen4/long_context.py summarize \
+  --status "$BENCH_RESULTS"/*/status.json --output long-context/retrieval-report --plot
+```
+
+Use the context cap and precision that successfully served each engine's throughput measurements. Include any
+failed attempts alongside successful lanes. The summary records the count recovered, the count actually graded,
+and the count expected from all attempted prompts.

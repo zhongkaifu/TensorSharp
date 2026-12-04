@@ -2,6 +2,7 @@
 """Prepare, run and summarize single-request long-context benchmarks."""
 
 import argparse
+from bisect import bisect_right
 from contextlib import suppress
 import csv
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import statistics
@@ -22,6 +24,11 @@ from oai_bench import one_request
 
 WARMUP_PROMPT = "Write a short poem about the change of seasons."
 TAIL = "\n\nBased on the text above, write a detailed, numbered and well-organized summary."
+RETRIEVAL_RECORDS = (("Orchid Archive", 10), ("Quartz Archive", 50), ("Cedar Archive", 90))
+RETRIEVAL_TAIL = (
+    "\n\nFind the access codes listed in the archive records above for Orchid Archive, "
+    "Quartz Archive, and Cedar Archive. Copy the three codes exactly, one per line, in that order."
+)
 
 
 def save_json(path, value):
@@ -38,6 +45,22 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def retrieval_source(document, offsets, target, repeat, corpus_hash):
+    inserts = []
+    needles = []
+    for record, percent in RETRIEVAL_RECORDS:
+        code = "ACCESS-" + digest(f"{corpus_hash}:{target}:{repeat}:{record}")[:10].upper()
+        offset = offsets[target * percent // 100][0]
+        line_end = document.rfind("\n", max(0, offset - 220), offset)
+        if line_end != -1:
+            offset = line_end
+        inserts.append((offset, f"\n\nArchive record for {record}. Access code: {code}.\n\n"))
+        needles.append({"record": record, "code": code})
+    for offset, insertion in reversed(inserts):
+        document = document[:offset] + insertion + document[offset:]
+    return document, needles
+
+
 def prepare(args):
     from tokenizers import Tokenizer
 
@@ -47,6 +70,7 @@ def prepare(args):
     source = args.corpus.read_text(encoding="utf-8").strip()
     if not source:
         raise ValueError("The source corpus is empty.")
+    corpus_hash = digest(source)
     args.output.mkdir(parents=True, exist_ok=True)
     source_tokens = count(source)
     if source_tokens == 0:
@@ -58,46 +82,71 @@ def prepare(args):
         body += f"\n\nNext part\n{source}"
 
     cases = []
+    tail = RETRIEVAL_TAIL if args.retrieval else TAIL
+    tail_tokens = count(tail)
     for repeat in range(1, args.repeats + 1):
         prefix = f"Benchmark document {repeat:03d}. Read the complete text carefully.\n\n"
         full = prefix + body
-        tokens = tokenizer.encode(full, add_special_tokens=False)
-        tail_tokens = count(TAIL)
+        full_tokens = tokenizer.encode(full, add_special_tokens=False)
         for target in sorted(set(args.sizes)):
+            document = full
+            offsets = full_tokens.offsets
+            needles = None
+            if args.retrieval:
+                # Distinct material at the start for every target and repeat.
+                heading = f"Archive file {target:06d}-{repeat:03d}.\n\n"
+                document, needles = retrieval_source(full, offsets, target, repeat, corpus_hash)
+                document = heading + document
+                offsets = tokenizer.encode(document, add_special_tokens=False).offsets
             # Use tokenizer offsets to cut at a token boundary. Encoding across
             # the cut and instruction again accounts for a possible BPE merge.
             cut_index = max(0, target - tail_tokens - 1)
             for _ in range(8):
-                cut = tokens.offsets[cut_index][1]
-                prompt = full[:cut] + TAIL
-                actual = count(prompt)
+                cut = offsets[cut_index][1]
+                prompt = document[:cut] + tail
+                encoded = tokenizer.encode(prompt, add_special_tokens=False)
+                actual = len(encoded.ids)
                 if abs(actual - target) <= 2:
                     break
                 cut_index += target - actual
             if abs(actual - target) > 2:
                 raise ValueError(f"Cannot construct the {target}-token prompt (last estimate {actual}).")
             filename = f"ctx{target}-r{repeat}.txt"
+            case = {"target_tokens": target, "payload_tokens": actual, "repeat": repeat,
+                    "file": filename, "sha256": digest(prompt)}
+            if needles is not None:
+                starts = [start for start, _ in encoded.offsets]
+                for needle, (_, percent) in zip(needles, RETRIEVAL_RECORDS):
+                    code = needle["code"]
+                    if prompt.count(code) != 1:
+                        raise ValueError(f"Expected one occurrence of {code} in the finished prompt.")
+                    position = bisect_right(starts, prompt.index(code)) - 1
+                    fraction = position / actual
+                    if abs(fraction - percent / 100) > 0.025:
+                        raise ValueError(f"Access code {code} is outside its expected position in {filename}.")
+                    needle.update(position_tokens=position, position_fraction=fraction)
+                case["needles"] = needles
             (args.output / filename).write_text(prompt, encoding="utf-8")
-            cases.append({"target_tokens": target, "payload_tokens": actual, "repeat": repeat,
-                          "file": filename, "sha256": digest(prompt)})
+            cases.append(case)
     manifest = {"tokenizer_sha256": hashlib.sha256(args.tokenizer.read_bytes()).hexdigest(),
-                "corpus_sha256": digest(source), "corpus_tokens": source_tokens, "cases": cases}
+                "corpus_sha256": corpus_hash, "corpus_tokens": source_tokens,
+                "protocol": "retrieval" if args.retrieval else "throughput", "cases": cases}
     save_json(args.output / "manifest.json", manifest)
     print(f"Prepared {len(cases)} prompts in {args.output}", flush=True)
     return 0
 
 
-def request_args(port, model, reasoning, timeout, output_tokens):
+def request_args(port, model, reasoning, timeout, output_tokens, ignore_eos):
     reasoning_values = {"reasoning_effort": "none"} if reasoning == "top" else {
         "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"}}
     return argparse.Namespace(base_url=f"http://127.0.0.1:{port}", model=model, timeout=timeout,
                               max_tokens=output_tokens, temperature=0.0, top_p=1.0,
-                              top_k=None, seed=0, ignore_eos=True, include_usage=True,
+                              top_k=None, seed=0, ignore_eos=ignore_eos, include_usage=True,
                               raw_completions=False, system=None, extra_body=json.dumps(reasoning_values),
                               api_key=None, _n_prompts=1)
 
 
-def completion_status(raw, payload, target, output, tolerance):
+def completion_status(raw, payload, target, output, tolerance, retrieval):
     if raw.get("error"):
         return "request_failed", raw["error"]
     prompt = raw.get("prompt_tokens")
@@ -109,6 +158,10 @@ def completion_status(raw, payload, target, output, tolerance):
         return "cached_prompt", f"Engine reported {details['cached_tokens']} cached prompt tokens."
     if abs(prompt - target) > tolerance or prompt + 2 < payload:
         return "input_mismatch", f"Expected approximately {target} prompt tokens, engine reported {prompt}."
+    if retrieval:
+        if not isinstance(observed, int) or not 0 <= observed <= output or raw.get("finish_reason") not in {"stop", "length"}:
+            return "output_mismatch", f"Expected a finished response of up to {output} tokens, got {observed} and {raw.get('finish_reason')}."
+        return "ok", None
     if observed != output or raw.get("finish_reason") != "length":
         return "output_mismatch", f"Expected {output} output tokens and length finish, got {observed} and {raw.get('finish_reason')}."
     if not raw.get("ttft_s") or not raw.get("decode_tok_s"):
@@ -116,11 +169,24 @@ def completion_status(raw, payload, target, output, tolerance):
     return "ok", None
 
 
+def grade_retrieval(content, needles):
+    scores = []
+    for needle in needles:
+        code = re.escape(needle["code"])
+        recovered = re.search(rf"(?<![\w-]){code}(?![\w-])", content) is not None
+        scores.append({**needle, "recovered": recovered})
+    return scores
+
+
 def run(args):
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if not command:
         raise ValueError("Supply the server command after --.")
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    protocol = manifest.get("protocol", "throughput")
+    if protocol not in {"throughput", "retrieval"}:
+        raise ValueError(f"Unknown prompt manifest protocol: {protocol}.")
+    retrieval = protocol == "retrieval"
     sizes = set(args.sizes) if args.sizes else None
     cases = sorted((c for c in manifest["cases"] if sizes is None or c["target_tokens"] in sizes),
                    key=lambda c: (c["target_tokens"], c["repeat"]))
@@ -131,6 +197,7 @@ def run(args):
     status = {"engine": args.engine, "lane": args.lane, "weights": args.weights,
               "kv_dtype": args.kv_dtype, "revision": args.revision, "notes": args.notes,
               "concurrency": 1, "context_limit": args.context_limit, "output_tokens": args.tokens,
+              "protocol": protocol,
               "manifest_tokenizer_sha256": manifest.get("tokenizer_sha256"),
               "manifest_corpus_sha256": manifest.get("corpus_sha256"),
               "command": command, "started_utc": now(), "ready": False, "cases": []}
@@ -167,7 +234,7 @@ def run(args):
                 raise RuntimeError(f"Server did not start (exit code {server.poll()}); see server.log.")
             status.update(ready=True, model=model, startup_s=time.monotonic() - startup)
             save_json(status_path, status)
-            client = request_args(args.port, model, args.reasoning, args.timeout, args.tokens)
+            client = request_args(args.port, model, args.reasoning, args.timeout, args.tokens, ignore_eos=not retrieval)
             warmup = one_request(client, {"prompt": WARMUP_PROMPT, "max_tokens": 12}, -1)
             save_json(out / "warmup.json", warmup)
             if warmup.get("error"):
@@ -187,12 +254,16 @@ def run(args):
                     start = time.monotonic()
                     raw = one_request(client, {"prompt": text}, index)
                     result.update(wall_s=time.monotonic() - start, request=raw)
-                    kind, reason = completion_status(raw, payload, target, args.tokens, args.tolerance)
+                    kind, reason = completion_status(raw, payload, target, args.tokens, args.tolerance, retrieval)
                     result.update(status=kind, reason=reason)
                     if kind == "ok":
-                        result.update(prompt_tokens=raw["prompt_tokens"], completion_tokens=raw["completion_tokens"],
-                                      ttft_s=raw["ttft_s"], effective_prefill_tok_s=raw["prompt_tokens"] / raw["ttft_s"],
-                                      decode_tok_s=raw["decode_tok_s"], e2e_s=raw.get("e2e_s"))
+                        result.update(prompt_tokens=raw["prompt_tokens"], completion_tokens=raw["completion_tokens"])
+                        if retrieval:
+                            scores = grade_retrieval(raw["content"], case["needles"])
+                            result.update(retrieval_scores=scores, retrieval_recovered=sum(s["recovered"] for s in scores))
+                        else:
+                            result.update(ttft_s=raw["ttft_s"], effective_prefill_tok_s=raw["prompt_tokens"] / raw["ttft_s"],
+                                          decode_tok_s=raw["decode_tok_s"], e2e_s=raw.get("e2e_s"))
                 print(f"{args.lane}: {target} repeat {case['repeat']} {result['status']}", flush=True)
                 status["cases"].append(result)
                 save_json(status_path, status)
@@ -244,11 +315,11 @@ def summarize(args):
     tokenizer = None
     for filename in args.status:
         lane = json.loads(filename.read_text(encoding="utf-8"))
-        current_protocol = (lane["concurrency"], lane["output_tokens"])
+        current_protocol = (lane.get("protocol", "throughput"), lane["concurrency"], lane["output_tokens"])
         if protocol is None:
             protocol = current_protocol
         if current_protocol != protocol:
-            raise ValueError(f"Different concurrency or output budget: {filename}.")
+            raise ValueError(f"Different protocol, concurrency or output budget: {filename}.")
         current_tokenizer = lane.get("manifest_tokenizer_sha256")
         if current_tokenizer is not None:
             if tokenizer is not None and current_tokenizer != tokenizer:
@@ -265,9 +336,16 @@ def summarize(args):
             row.update(target_tokens=target, passed=len(ok), attempts=len(cases),
                        result="ok" if len(ok) == len(cases) else "partial" if ok else "unavailable",
                        failures=sorted({f"{c['status']}: {c['reason']}" for c in cases if c["status"] != "ok"}))
-            for key in SUMMARY_FIELDS:
+            retrieval = protocol[0] == "retrieval"
+            for key in SUMMARY_FIELDS[:2] if retrieval else SUMMARY_FIELDS:
                 all_metrics = [c[key] for c in ok if c.get(key) is not None]
                 row[key] = statistics.median(all_metrics) if all_metrics else None
+            if retrieval:
+                recovered = sum(c["retrieval_recovered"] for c in ok)
+                graded = sum(len(c["needles"]) for c in ok)
+                row.update(retrieval_recovered=recovered if graded else None, retrieval_graded=graded,
+                           retrieval_expected=sum(len(c["needles"]) for c in cases),
+                           retrieval_accuracy=recovered / graded if graded else None)
             rows.append(row)
     args.output.mkdir(parents=True, exist_ok=True)
     save_json(args.output / "summary.json", rows)
@@ -276,28 +354,45 @@ def summarize(args):
         writer.writeheader()
         writer.writerows({**r, "failures": " | ".join(r["failures"])} for r in rows)
     if args.plot:
-        from matplotlib import pyplot as plt
+        plot_summary(rows, args.output, protocol[0] == "retrieval")
+    return 0
 
-        sizes = sorted({row["target_tokens"] for row in rows})
-        plot, axes = plt.subplots(1, 3, figsize=(13.2, 4.7), layout="constrained")
+
+def plot_summary(rows, output, retrieval):
+    from matplotlib import pyplot as plt
+    from matplotlib.ticker import PercentFormatter
+
+    sizes = sorted({row["target_tokens"] for row in rows})
+    if retrieval:
+        metrics = [("retrieval_accuracy", "Exact access codes recovered")]
+        filename = "long-context-retrieval"
+        headline = "Single-request retrieval · missing points did not complete"
+    else:
         metrics = [("ttft_s", "Time to first token (s)"),
                    ("effective_prefill_tok_s", "Effective prefill (tokens/s)"),
                    ("decode_tok_s", "Streamed decode (tokens/s)")]
-        lanes = list(dict.fromkeys(row["lane"] for row in rows))
-        for ax, (field, title) in zip(axes, metrics):
-            for lane in lanes:
-                chosen = {r["target_tokens"]: r[field] for r in rows if r["lane"] == lane}
-                ax.plot(sizes, [chosen.get(size) for size in sizes], marker="o", label=lane)
-            ax.set_title(title)
-            ax.set_xticks(sizes, [f"{s // 1024}K" for s in sizes])
-            ax.set_xlabel("Requested input tokens")
-            ax.grid(axis="y", alpha=0.25)
-        axes[0].legend(fontsize="small")
-        plot.suptitle("Single-request long-context benchmark · missing points did not complete")
-        plot.savefig(args.output / "long-context.png", dpi=180)
-        plot.savefig(args.output / "long-context.svg")
-        plt.close(plot)
-    return 0
+        filename = "long-context"
+        headline = "Single-request long-context benchmark · missing points did not complete"
+    plot, axes = plt.subplots(1, len(metrics), figsize=(max(6, 4.4 * len(metrics)), 4.7),
+                             layout="constrained", squeeze=False)
+    lanes = list(dict.fromkeys(row["lane"] for row in rows))
+    for ax, (field, title) in zip(axes[0], metrics):
+        for lane in lanes:
+            chosen = {r["target_tokens"]: r[field] for r in rows if r["lane"] == lane}
+            ax.plot(sizes, [chosen.get(size) for size in sizes], marker="o", label=lane)
+        ax.set_title(title)
+        ax.set_xticks(sizes, [f"{s // 1024}K" for s in sizes])
+        ax.set_xlabel("Requested input tokens")
+        ax.grid(axis="y", alpha=0.25)
+    if retrieval:
+        axes[0][0].set_yticks([0, 1 / 3, 2 / 3, 1])
+        axes[0][0].set_ylim(-0.05, 1.05)
+        axes[0][0].yaxis.set_major_formatter(PercentFormatter(1, decimals=0))
+    axes[0][0].legend(fontsize="small")
+    plot.suptitle(headline)
+    plot.savefig(output / f"{filename}.png", dpi=180)
+    plot.savefig(output / f"{filename}.svg")
+    plt.close(plot)
 
 
 def main():
@@ -308,7 +403,8 @@ def main():
     prep.add_argument("--corpus", type=Path, required=True)
     prep.add_argument("--output", type=Path, required=True)
     prep.add_argument("--sizes", type=int, nargs="+", default=[65536, 131072, 262144])
-    prep.add_argument("--repeats", type=int, default=2)
+    prep.add_argument("--repeats", type=int, help="Defaults to one for retrieval and two for throughput.")
+    prep.add_argument("--retrieval", action="store_true", help="Measure retrieval of three access codes instead of summarization throughput.")
     prep.set_defaults(invoke=prepare)
     bench = sub.add_parser("run")
     for key in ("engine", "lane", "weights", "kv-dtype", "revision"):
@@ -333,8 +429,12 @@ def main():
     summary.add_argument("--plot", action="store_true")
     summary.set_defaults(invoke=summarize)
     args = parser.parse_args()
-    if args.mode == "prepare" and (args.repeats < 1 or min(args.sizes) < 256):
-        parser.error("Use positive repeats and input lengths of at least 256 tokens.")
+    if args.mode == "prepare":
+        if args.repeats is None:
+            args.repeats = 1 if args.retrieval else 2
+        minimum = 4096 if args.retrieval else 256
+        if args.repeats < 1 or min(args.sizes) < minimum:
+            parser.error(f"Use positive repeats and input lengths of at least {minimum} tokens.")
     if args.mode == "run":
         if args.tokens < 2 or args.context_limit < 1 or args.tolerance < 0:
             parser.error("Use at least two generated tokens, positive context and nonnegative tolerance.")
