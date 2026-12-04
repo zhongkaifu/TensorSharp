@@ -866,6 +866,7 @@ drafter target is after the replay layer (the legacy's `dsv41_yoco.h`; the 1017 
 | Host experts with the clamped SwiGLU (clamp 0.5, binding: it moves every row by > 0.5) | host rows == device rows on ggml_cpu and managed (0 apart), MLX 1.6-2.6e-3 (one route flip 5.1e-2); DSpark over host experts == plain greedy (managed, ggml_cpu, MLX); V4.1 + host experts on ggml_metal refused, named |
 | Timing-free greedy schedule | governor policy tests; the DSpark model declares it, the plain model does not |
 | Regression (targeted, merged head): DeepSeek classes, block drafter, digest, schema, every host-expert / offload test, vision | cpu 627 / 526 passed / 0 failed / 101 skipped; metal 627 / 542 / 0 / 85 |
+| Full suites (849b5a3f, Category!=Bench) | cpu 16,171: 14,842 passed, 0 failed, 1,329 skipped; metal 16,143: 14,773 / 0 / 1,370 (`BothHosts_DeepSeekV4Checkpoint_IsRefusedAsRemoved` failed first on host binaries built before the V4 removal, passed with the hosts rebuilt, with the other host-process classes) |
 
 **Real weights (VM1, V4.1 1017 UD-IQ2_XXS + its dspark Q8_0 drafter, ggml_cuda --layer-split 4 --n-cpu-moe 2 - the legacy's
 DSpark placement; every request greedy on both arms, 256 tokens; S4-Q6: DSpark text == plain greedy is information on real
