@@ -66,6 +66,10 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
         Assert.All(ReadF32(checkpoint, "blk.1.indexer.q_norm.weight"), value => Assert.Equal(1.25f, value));
         Assert.Equal(new ulong[] { Hidden, HeadDim }, checkpoint.Tensors["blk.1.indexer.k_proj.weight"].Shape);
         Assert.Equal(new ulong[] { Hidden, HeadDim * 2 }, checkpoint.Tensors["blk.1.indexer.q_proj.weight"].Shape);
+        GgufTensorInfo sharedGate = checkpoint.Tensors["blk.0.ffn_gate_inp_shexp.weight"];
+        Assert.Equal(GgmlTensorType.BF16, sharedGate.Type);
+        Assert.Equal(new ulong[] { Hidden }, sharedGate.Shape);
+        Assert.False(ModelBase.ShouldStoreWeightQuantized(BackendType.GgmlCuda, sharedGate));
         var ple = new Qwen4HuggingFacePleTable(checkpoint);
         float[] pleRows = ple.ReadRows(new[] { 2, 0, 3, 1 });
         Assert.Equal(new[] { 3f, 1f, 4f, 2f }, Enumerable.Range(0, 4).Select(i => pleRows[i * 32]));
