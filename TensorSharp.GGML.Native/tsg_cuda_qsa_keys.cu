@@ -31,6 +31,9 @@ namespace
     constexpr int score_keys = score_tile * score_warps;
     constexpr int score_rows = score_tile;
     constexpr float score_residual_scale = 4096.0f;
+    constexpr int decode_score_warps = 8;
+    constexpr int decode_keys_per_warp = 8;
+    constexpr int decode_score_keys = decode_score_warps * decode_keys_per_warp;
 
     __device__ float qsa_scalar_score(const float* query, const half* key, const float* weights)
     {
@@ -43,6 +46,53 @@ namespace
             score = fmaf(fmaxf(dot, 0.0f), weights[head], score);
         }
         return score;
+    }
+
+    // A single index query has four F32 heads. Each warp scores eight pooled rows in
+    // the order supplied by the row map. Widen the four F16 values per lane in registers,
+    // keeping the ordinary indexer's FP32 products and warp reduction.
+    __global__ void qsa_decode_scores_vec(const float* query, const half* cache, const int32_t* key_rows,
+        const float* weights, const half* visibility, float* output, int pools, int64_t key_stride)
+    {
+        __shared__ __align__(16) float query_tile[index_heads * width];
+        __shared__ float scores[decode_score_keys];
+        const int tid = threadIdx.x, warp = tid / warp_size, lane = tid % warp_size;
+        const int first = blockIdx.x * decode_score_keys;
+        for (int i = tid; i < index_heads * width; i += blockDim.x)
+            query_tile[i] = query[i];
+        __syncthreads();
+
+        float4 q[index_heads];
+#pragma unroll
+        for (int head = 0; head < index_heads; ++head)
+            q[head] = *reinterpret_cast<const float4*>(&query_tile[head * width + lane * values_per_lane]);
+
+        for (int k = 0; k < decode_keys_per_warp; ++k)
+        {
+            const int local = warp * decode_keys_per_warp + k, pool = first + local;
+            if (pool >= pools) break;
+            const auto* key = reinterpret_cast<const half2*>(cache + static_cast<int64_t>(key_rows[pool]) * key_stride);
+            const float2 ab = __half22float2(key[lane * 2]), cd = __half22float2(key[lane * 2 + 1]);
+            float score = 0.0f;
+#pragma unroll
+            for (int head = 0; head < index_heads; ++head)
+            {
+                float dot = 0.0f;
+                ggml_cuda_mad(dot, q[head].x, ab.x);
+                ggml_cuda_mad(dot, q[head].y, ab.y);
+                ggml_cuda_mad(dot, q[head].z, cd.x);
+                ggml_cuda_mad(dot, q[head].w, cd.y);
+                dot = warp_reduce_sum<warp_size>(dot);
+                if (lane == 0)
+                    score += (dot > 0.0f ? dot : 0.0f) * weights[head];
+            }
+            if (lane == 0)
+                scores[local] = score;
+        }
+
+        __syncthreads();
+        if (tid < decode_score_keys && first + tid < pools)
+            output[first + tid] = scores[tid] + __half2float(visibility[first + tid]);
     }
 
     // Score an original F16 KV view directly. Treat four heads of four consecutive queries
@@ -336,15 +386,28 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
     std::memcpy(&params, dst->op_params, sizeof(params));
     const auto* desc = static_cast<const tsg_dsv4_fused_desc*>(params.userdata);
     const int cell_stride = desc->i0;
-    if (desc->kind == TSG_CUDA_QSA_PREFILL_SCORES)
+    if (desc->kind == TSG_CUDA_QSA_INDEX_SCORES)
     {
         const int pools = static_cast<int>(dst->ne[0]), rows = static_cast<int>(dst->ne[1]);
-        const dim3 grid((pools - 1) / score_keys + 1, (rows - 1) / score_rows + 1);
-        qsa_prefill_scores_mma<<<grid, score_warps * warp_size, 0, stream>>>(
-            static_cast<const float*>(dst->src[0]->data), static_cast<const half*>(dst->src[1]->data),
-            static_cast<const int32_t*>(dst->src[2]->data), static_cast<const float*>(dst->src[3]->data),
-            static_cast<const half*>(dst->src[4]->data), static_cast<float*>(dst->data),
-            rows, pools, static_cast<int64_t>(dst->src[1]->nb[1] / sizeof(half)));
+        const auto* query = static_cast<const float*>(dst->src[0]->data);
+        const auto* cache = static_cast<const half*>(dst->src[1]->data);
+        const auto* key_rows = static_cast<const int32_t*>(dst->src[2]->data);
+        const auto* weights = static_cast<const float*>(dst->src[3]->data);
+        const auto* visibility = static_cast<const half*>(dst->src[4]->data);
+        auto* scores = static_cast<float*>(dst->data);
+        const int64_t key_stride = static_cast<int64_t>(dst->src[1]->nb[1] / sizeof(half));
+        if (rows == 1)
+        {
+            const int blocks = (pools - 1) / decode_score_keys + 1;
+            qsa_decode_scores_vec<<<blocks, decode_score_warps * warp_size, 0, stream>>>(
+                query, cache, key_rows, weights, visibility, scores, pools, key_stride);
+        }
+        else
+        {
+            const dim3 grid((pools - 1) / score_keys + 1, (rows - 1) / score_rows + 1);
+            qsa_prefill_scores_mma<<<grid, score_warps * warp_size, 0, stream>>>(
+                query, cache, key_rows, weights, visibility, scores, rows, pools, key_stride);
+        }
     }
     else if (desc->kind == TSG_CUDA_QSA_COMPACT)
     {
