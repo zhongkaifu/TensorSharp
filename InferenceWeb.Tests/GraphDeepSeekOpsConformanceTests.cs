@@ -463,6 +463,8 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(1, 128, 6)]
     [InlineData(2, 512, 9)]
     [InlineData(2, 32, 1)]
+    [InlineData(2, 16, 3)]    // NVFP4 groups two a warp, the last warp part empty
+    [InlineData(0, 96, 3)]    // a last block of 128 lanes part empty
     public void QuantRound_Cuda(int mode, int width, int rows) => OnCuda(ex => CheckQuantRound(ex, "cuda", mode, width, rows), device: true);
 
     // ------------------------------------------------------------------ exact-rows products

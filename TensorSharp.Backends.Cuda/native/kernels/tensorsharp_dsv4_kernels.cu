@@ -7195,6 +7195,32 @@ extern "C" __global__ void ts_graph_quant_round_f32(
     }
 }
 
+// ts_graph_quant_round_f32 with a lane a value: a group's 32 (16: NVFP4, two groups a
+// warp) lanes take its maximum magnitude by xor shuffles (fmaxf from 0: a NaN passed
+// over, the order immaterial), then each lane rounds its own value as the thread a
+// group does, so the same bits. The thread a group read 32 values 128 bytes apart a
+// load (a decode row's [64 x 512] query: 9 us on an A40).
+extern "C" __global__ void ts_graph_quant_round_warp_f32(
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    const long long groups,
+    const int mode)
+{
+    TS_PDL_ENTRY();
+    const int len = ts_dsv41_quant_block(mode);
+    const long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const bool live = t < groups * len;
+    const float v = live ? ts_dsv41_bf16(x[t]) : 0.0f;
+    float amax = fmaxf(0.0f, fabsf(v));
+    for (int off = len >> 1; off > 0; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    if (!live)
+        return;
+    const float scale = ts_dsv41_quant_scale(amax, mode);
+    const float q = mode == 0 ? ts_dsv41_e4m3(__fdiv_rn(v, scale)) : ts_dsv41_e2m1(__fdiv_rn(v, scale));
+    y[t] = ts_dsv41_bf16(q * scale);
+}
+
 // GraphOp.PoolMax1d on the graph executor: one thread a (row, block) of
 // x [rows, width]: the block's maximum (fmaxf: a NaN is passed over, a block of
 // -inf stays -inf), +inf for the block holding column pins[row] (pins may be
