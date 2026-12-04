@@ -1,0 +1,169 @@
+# Qwen4-35B-A3B (`qwen4exp`)
+
+[← back to model index](README.md) | [中文](qwen4_zh-cn.md)
+
+TensorSharp supports the Qwen4-35B-A3B GGUF architecture through the existing
+`Qwen4ExpRuntimeModel` shared decoder runtime. The production Qwen4 model and
+the earlier [Qwen3.8-Flash-Next preview](qwen38-flash-next.md) both use
+`general.architecture = qwen4exp`; their weights, dimensions and companion files
+are different. Current source handles Qwen4's merged projection tensors,
+`qwen4` pre-tokenizer and compact reasoning/template framing. The presets below
+record model-specific Metal and CUDA validation; this documentation update did
+not re-run those measurements.
+
+## Model and downloads
+
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) is the
+Apache-2.0 multimodal MoE released on December 4, 2026. It accepts text, images
+and video and generates text. The publisher describes about 35B main parameters,
+3.8B active parameters per token and 20.5B PLE n-gram parameters. Its declared
+context window is 1,048,576 tokens; this is model metadata, not a tested
+TensorSharp context length. See the [official configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json).
+
+The primary recipe uses [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c)
+at revision `85a51187d937d87d799be9a10fa30732ee31432c`. Download both
+`UD-Q4_K_XL` shards, keep them together, and pass the first to `--model`.
+This package includes the NextN MTP block: its GGUF declares 41 blocks and
+`nextn_predict_layers = 1`, leaving 40 decoder blocks. Enable the embedded
+head with `--spec`; no separate `--draft-model` is needed.
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  --revision 85a51187d937d87d799be9a10fa30732ee31432c \
+  --include "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-*.gguf" \
+  --local-dir models/qwen4-35b-a3b
+```
+
+For image or sampled-video input, also download the matching `mmproj-F16.gguf`
+from that revision. Use Qwen4's own companion files; the Flash Next projector
+and draft head are separate artifacts.
+
+[ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30)
+is another distribution (revision `06c1bf24df22f0045948928730f4ac8169a81f30`).
+Its `Q2_K`, `Q4_K`, `Q4_K_M` and `Q8_0` main models each have three shards,
+and its projector is `mmproj-Qwen4-35B-A3B-Q8_0.gguf`. The inspected main-model
+header contains 40 blocks without an embedded NextN block; its separately
+published MTP sidecars use a different loading path. Do not transfer the
+embedded-MTP recipe or validation between packages solely by model name.
+
+## CLI, server and TensorAgent
+
+The checksum-pinned presets download their model shards and matching F16
+projector automatically:
+
+| Hardware / workflow | Preset | Model |
+|---|---|---|
+| Apple Silicon, 48 GB | [qwen4-35b-a3b.json](../../config/qwen4-35b-a3b.json) | `ggml_metal`, UD-Q4_K_XL, 36.2 GB in two shards |
+| NVIDIA, 24 GB GPU | [qwen4-35b-a3b-cuda.json](../../config/qwen4-35b-a3b-cuda.json) | `ggml_cuda`, UD-IQ4_XS, 32.0 GB in two shards |
+| Skills and code tools on Apple Silicon | [agent-qwen4-35b-a3b.json](../../config/agent-qwen4-35b-a3b.json) | UD-Q4_K_XL with the agent host configuration |
+
+Both model packages keep the 11.5 GB PLE n-gram table in the second shard.
+TensorSharp reads its rows from the file mapping on the host, without binding
+that table on the GPU. Total download size is therefore different from the
+resident accelerator-weight size.
+
+After the usual [native backend setup](../getting_started.md), run a text
+prompt with the Apple Silicon preset and embedded MTP:
+
+```bash
+echo "Explain how an n-gram embedding differs from an MoE expert." > prompt.txt
+dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- \
+  --config config/qwen4-35b-a3b.json --input prompt.txt --max-tokens 256 --spec
+```
+
+Serve browser chat and the OpenAI/Ollama-compatible APIs:
+
+```bash
+dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
+  --config config/qwen4-35b-a3b.json --max-tokens 512 --spec
+```
+
+On NVIDIA use `--config config/qwen4-35b-a3b-cuda.json`; its source build needs
+CUDA enabled. For a manual download, replace `--config` with `--model` pointing
+at the first shard, the desired `--backend`, and the matching `--mmproj` for
+media. The CLI accepts `--image`; the HTTP APIs accept image content parts and
+`video_url` sampled into frames. This model has no audio input or image/video
+generation path.
+
+TensorAgent offers **Qwen4 35B-A3B** from the 48 GB memory tier, using the Mac
+preset's pinned files and optional image projector. Its catalog uses the app's
+n-gram speculation policy; the CLI/server's embedded-MTP `--spec` setting is
+separate. See the [app guide](../../TensorAgent/README.md).
+
+The architecture registers `cpu`, `cuda`, `ggml_cpu`, `ggml_metal`, `ggml_cuda`
+and `ggml_vulkan`; `mlx` is refused. Recorded Qwen4 model validation below
+covers Metal and GGML CUDA, rather than every registered backend.
+
+## Architecture and execution
+
+The inspected main-model header contains:
+
+| Component | Qwen4-35B-A3B |
+|---|---|
+| Decoder | 40 blocks, hidden width 2048 |
+| Attention | 30 Gated DeltaNet blocks and 10 Qwen Sparse Attention blocks, every fourth block |
+| QSA | 16 query heads, 2 KV heads, head width 256; indexer top-k 2048, compression ratio 4 |
+| Experts | 256 routed, 8 selected per token, plus one shared expert; FFN width 512 |
+| Hyper-connections | 4 residual streams, low rank 256 |
+| PLE | Decoder block 1 (zero-based), n-gram size 3, 16 heads of width 128, convolution kernel 4 |
+| Position encoding | RoPE base 10,000,000, 64 rotary dimensions, media sections `[11, 11, 10, 0]` |
+
+The runtime reads these dimensions from GGUF rather than assuming Flash Next's
+48 layers or 512 experts. Each decoder block mixes the hyper-connection streams,
+runs GDN or gated QSA, applies its routed/shared experts and writes the results
+back to the streams. PLE gathers n-gram rows from the mapped GGUF table and adds
+its gated projection and convolution to the stream. QSA is dense through 2051
+cached cells and selects complete blocks past that budget.
+
+The shared runtime provides isolated request slots, continuous batching,
+prefix reuse/checkpoints, host expert offload and accelerator tiers. It also
+provides whole-layer placement (`--layer-split`) and per-rank tensor parallelism
+(`--tp`, on `cuda` / `ggml_cuda`), including hybrid placement. Memory use and
+speed depend on quantization, cache length, offload and hardware; Flash Next's
+measurements do not establish Qwen4 performance. Implementation details are in
+the [preview card](qwen38-flash-next.md#how-tensorsharp-runs-it),
+[`Qwen4ExpArchitecture`](../../TensorSharp.Models/Models/Qwen4Exp/Qwen4ExpArchitecture.cs)
+and [`Qwen4ExpRuntimeModel`](../../TensorSharp.Models/Models/Qwen4Exp/Runtime/Qwen4ExpRuntimeModel.cs).
+
+Thinking and Qwen XML/JSON tool calls use the `qwen4exp` chat protocol, which
+recognizes Qwen4's template separately from Flash Next's. It uses compact
+`<think>` / `<think></think>` generation suffixes, renders tool results as
+`role: "tool"` turns and preserves prior assistant reasoning as the template
+specifies.
+
+The API accepts `low`, `medium`, `high` and `xhigh` reasoning efforts. For
+Qwen4, `medium` renders as `high`; `xhigh` remains a distinct level. An `off`
+or `none` request asks for thinking off when no explicit thinking switch
+supersedes it. Both the flat `reasoning_effort` field and
+`chat_template_kwargs.reasoning_effort` are read (the flat field takes
+precedence). With neither a switch nor an effort, TensorSharp's endpoints
+start with thinking off, unlike the upstream template's thinking-on default.
+The repository's [Qwen4 chat protocol tests](../../InferenceWeb.Tests/Qwen4ChatProtocolTests.cs)
+compare the GGUF template with Hugging Face reference renders and check this
+deliberate default difference.
+
+## MTP and validation limits
+
+The primary Unsloth package contains the NextN MTP draft block. The runtime
+reads `nextn_predict_layers`, subtracts it from the decoder layer count, and
+loads the embedded draft block. The separate-head loader is used only
+when no embedded draft layer was found. Use `--spec` with the primary recipe
+above; this uses its embedded head.
+
+The presets record full-model checks performed on December 4, 2026:
+
+- [Metal UD-Q4_K_XL](../../config/qwen4-35b-a3b.json), M5 Pro with 48 GB: text and MTP measurements with 512-, 4K- and 16K-token prompts; the projector answered three of four image questions correctly.
+- [GGML CUDA UD-IQ4_XS](../../config/qwen4-35b-a3b-cuda.json), RTX A5000 with 24 GB: text, concurrent serving and single-stream MTP measurements; GSM8K scored 49 of the first 50 test questions.
+- [TensorAgent catalog entry](../../TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs): seven chat scenarios passed in the Debug Mac app on an M5 Pro, using the app's `q4_0` cache setting and the projector. This does not establish Windows or physical-iOS coverage.
+
+The [validation harness](../../eng/validation/qwen4/README.md) provides repeatable
+throughput, quality, multi-turn cache and tool-loop probes. The recorded checks
+have specific quants, devices, prompt lengths and recipes; image accuracy is
+not perfect, and they do not qualify every backend, multi-GPU/offload setup,
+video input or the declared 1M context. Flash Next measurements and synthetic
+runtime tests are separate evidence.
+
+This documentation update checked published/local GGUF metadata, repository
+revisions and the current loader/protocol/config source. It did not re-run
+full-weight inference, native builds, tests or benchmarks. No runtime or
+upstream ggml sources were changed by this documentation update.

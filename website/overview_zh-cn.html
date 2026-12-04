@@ -66,6 +66,7 @@
     <tr><td>缓存、批处理与多 GPU 如何组合？</td><td><a href="advanced_zh-cn.html">高级功能</a>与<a href="distributed_zh-cn.html">多 GPU / 多节点</a></td></tr>
   </tbody></table></div>
   <h2 id="status">先确认支持与验证边界</h2>
+  <p><a href="models-text_zh-cn.html#qwen4">Qwen4-35B-A3B</a> 发布版通过现有 <code>qwen4exp</code> 共享运行时接入；Unsloth 保留 NextN block 的 GGUF 用 <code>--spec</code> 启用内嵌 MTP，无需单独的 <code>--draft-model</code>。提供 Metal / CUDA 配置、Qwen4 专用聊天模板与 TensorAgent 48 GB 档条目；模型卡列出已记录的设备运行及验证范围。</p>
   <p>一种能力能被配置，不等于每个模型、量化、后端和设备都验证过。通用算子可以回退到 CPU；专用执行器有明确的要求，不支持的组合可能在加载时被拒绝。</p>
   <p>先查<a href="models_zh-cn.html#table">模型支持表</a>与<a href="backends_zh-cn.html#table">后端选择表</a>，再按目标工作负载阅读模型卡。<a href="architecture-reference_zh-cn.html#status">保留的能力与实现细节</a>列出了工具、安全、模态、缓存和多 GPU 的限定；<a href="architecture-reference_zh-cn.html#distribution">源码与发行版本说明</a>保留了原有分发信息。</p>
   <h2 id="business">商业价值</h2>

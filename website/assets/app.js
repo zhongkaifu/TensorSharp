@@ -37,7 +37,7 @@
       { page: "benchmarks",  label: { en: "Benchmarks & Testing", zh: "基准测试" } },
       { page: "api-reference", label: { en: "API Reference", zh: "API 参考" } },
       { page: "glossary",      label: { en: "Glossary & FAQ", zh: "术语表与 FAQ" } },
-      { page: "book",     label: { en: "TensorSharp Books", zh: "TensorSharp 配套图书" } },
+      { page: "book",     label: { en: "TensorSharp Book", zh: "TensorSharp 配套图书" } },
     ]},
   ];
 
@@ -50,7 +50,7 @@
       footOpen: "open", footNav: "navigate", footClose: "close",
       onThisPage: "On this page",
       copy: "Copy", copied: "Copied!",
-      menu: "Menu", theme: "Toggle theme", search: "Search", github: "GitHub", book: "Books",
+      menu: "Menu", theme: "Toggle theme", search: "Search", github: "GitHub", book: "Book",
       switchLabel: "中文", switchAria: "切换到中文 (Switch to Chinese)",
       noMatches: function (q) { return "No matches for “" + q + "”."; },
     },

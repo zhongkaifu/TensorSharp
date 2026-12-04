@@ -34,6 +34,7 @@ Media in the input column is content the model receives; the output column disti
 | [Gemma 4](gemma4.md) | Text, image, video, audio | Text | Conditional: matching projector for media. Start with the E4B Q8_0 native-GGML lane. |
 | [Qwen 3.5 / 3.6 / 3.8 27B](qwen35.md) | Text, image, video | Text | Conditional: NextN needs a GGUF retaining its draft block; check variant and backend. |
 | [Qwen3-VL](qwen3vl.md) | Text, image, video | Text | Conditional: media needs the matching projector (with its DeepStack mergers); media prompts run as whole-forward graphs. |
+| [Qwen4-35B-A3B](qwen4.md) | Text, image, sampled video | Text | Pinned Metal UD-Q4_K_XL and CUDA UD-IQ4_XS presets; embedded NextN MTP (`--spec`); recorded model/device and image-accuracy bounds in the card. |
 | [Qwen 3.8 Flash Next](qwen38-flash-next.md) | Text, image, video | Text | Conditional: memory placement, tensor parallelism and the separate MTP head depend on quantization/backend. |
 | [Bonsai2 27B](bonsai2.md) | Text, image with projector | Text | Conditional: single-device GGML only. Recorded Metal and bounded CPU checks do not qualify other devices. |
 | [GPT OSS](gptoss.md) | Text | Text | Implemented: thinking mode and tools. Speculation uses n-gram drafts or the separate gpt-oss-20b DFlash block drafter; check the card for backend and cache requirements. |

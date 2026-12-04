@@ -78,7 +78,7 @@ Shipped implementations:
 
 | Name | Class | Weights | Notes |
 | --- | --- | --- | --- |
-| `draft-head` | `DraftHeadSpeculator` | required | One token per pass, chaining its own hidden output: NextN/MTP embedded in the trunk (Qwen 3.6, Qwen 3.8 27B, GLM 5.2, GLM-5.3), Gemma 4's separate assistant GGUF, and Qwen 3.8 Flash Next's shared MTP head (a separate GGUF on `--draft-model`). EAGLE-shaped heads fit here unchanged. |
+| `draft-head` | `DraftHeadSpeculator` | required | One token per pass, chaining its own hidden output: NextN/MTP embedded in the trunk (Qwen 3.6, Qwen 3.8 27B, [Qwen4 Unsloth UD-Q4_K_XL](models/qwen4.md), GLM 5.2, GLM-5.3), Gemma 4's separate assistant GGUF, and Qwen 3.8 Flash Next's shared MTP head (a separate GGUF on `--draft-model`). EAGLE-shaped heads fit here unchanged. |
 | `block` | `BlockDraftSpeculator` | required | A whole block per pass with a confidence head: DeepSeek V4 DSpark, MiniMax-M3.1 DSpark (a `dflash` GGUF with a Markov head that its native executor loads with the target on a layer split; [card](models/minimax-m3.md#dspark-speculative-decoding)), DFlash and DFlash2 (Muse-Glimmer, Qwen 3.8), Nemotron 3.5 Lightning's DFlash and DSpark drafters on Nemotron-H ([card](models/nemotron.md#block-drafters-dflash--dspark)), and the gpt-oss-20b DFlash drafter on GPT-OSS ([card](models/gptoss.md#8-serving-mechanisms)). DeepSeek V4.1 DSpark is experimental: the loader accepts a `deepseek41-dspark` drafter on `ggml_cuda` / `ggml_cpu`; initial text/image HTTP probes with trained weights passed using two-GPU layer split on `ggml_cuda`; broad quality and throughput remain unqualified. |
 | `ngram` | `NGramSpeculator` | **none** | Suffix matching over the sequence's own tokens (prompt-lookup decoding). Needs no weights, but only runs on a model that can speculate at all (see [Adding a new model](#adding-a-new-model)): not on Mistral 3 or Hunyuan Dense, on MiniMax-M3.1 only on a layer split (not under `--tp`), and on DeepSeek V4 / V4.1 and Muse-Glimmer only while their drafter is loaded. |
 | `auto` | — | — | Default: use whatever drafter the checkpoint carries. A checkpoint without one declines, and the reason names `--spec-type ngram`. |
@@ -344,6 +344,20 @@ trunk's verify cannot reproduce its own decode (the legacy Nemotron-H model did,
 without `--spec` or `--draft-model`, and with `TS_SPEC` unset, they leave it off,
 and both hosts log one startup warning that says so (`Speculative decoding stays
 OFF: …`) rather than leaving only the engine's "off (not requested)" plan line.
+
+**Qwen4 embedded MTP.** The Unsloth `Qwen4-35B-A3B` `UD-Q4_K_XL` package at
+revision `85a51187d937d87d799be9a10fa30732ee31432c` includes its NextN block
+(41 blocks, `nextn_predict_layers = 1`). Keep both shards and point `--model`
+at `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`; enable MTP
+with `--spec`, without `--draft-model`. This documentation update checked
+metadata and loader selection, without re-running inference or benchmarks.
+The ggml-org distribution's separate sidecar follows its own format-validation
+path; it does not determine whether the embedded Unsloth package can speculate.
+The repository also provides [Apple Silicon](../config/qwen4-35b-a3b.json)
+(`UD-Q4_K_XL`) and [NVIDIA](../config/qwen4-35b-a3b-cuda.json) (`UD-IQ4_XS`)
+configurations; add `--spec` to enable their embedded heads. See the
+[Qwen4 model card](models/qwen4.md) for pinned downloads, CLI/server commands
+and validation scope.
 
 The historical `--mtp-spec`, `--no-mtp-spec`, `--mtp-draft`, `--mtp-pmin`,
 `--mtp-type` and `--mtp-draft-model` spellings (and the old `--spec-draft-model`,
