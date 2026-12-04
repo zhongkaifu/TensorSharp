@@ -480,6 +480,42 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         }
     }
 
+    // ---------------------------------------------------------------- Qwen3.8 Flash Next (qwen4exp)
+
+    private static readonly int[] Q4ePrompt = Enumerable.Range(0, 66).Select(i => 3 + (i * 37) % 240).ToArray();
+
+    /// <summary>A refill of the prompt in two calls, then four decode tokens: each forward's logits (the model is the caller's).</summary>
+    private static float[][] Q4eRows(ModelBase model)
+    {
+        model.ResetKVCache();
+        var rows = new List<float[]>();
+        model.ForwardRefill(Q4ePrompt[..33]);
+        rows.Add((float[])model.Forward(Q4ePrompt[33..]).Clone());
+        foreach (int token in new[] { 41, 9, 130, 77 }) rows.Add((float[])model.Forward(new[] { token }).Clone());
+        return rows.ToArray();
+    }
+
+    /// <summary>
+    /// Qwen3.8 Flash Next (a graph-only family whose multi-node pipeline ran its per-op layers before): two single-stage nodes run
+    /// their stages as graphs, the hyper-connection streams, the PLE layer's and the QSA layers' state crossing as on one
+    /// process's two stages, bit for bit.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Qwen4ExpNodesMatchItsLocalStages(bool qsa)
+    {
+        Directory.CreateDirectory(_dir);
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, $"q4e-{qsa}.gguf"), indexerTopK: 64, qsa: qsa);
+        float[][] local;
+        using (var model = new Qwen4ExpRuntimeModel(path, BackendType.Cpu, layerSplitDegree: 2))
+            local = Q4eRows(model);
+        float[][] nodes = RunNodes(path, 2, (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(1), node, endpoints, 1, 0),
+            (p, group) => new Qwen4ExpRuntimeModel(p, BackendType.Cpu, tpGroup: group), () => null, Q4eRows,
+            models => Assert.True(models.Sum(m => m.Census.NodeHandOffs) > 0, "no stage crossed a node"));
+        AssertBitEqual(output, $"qwen4exp qsa={qsa}: 2 nodes vs 2 local stages", local.ToList(), nodes.ToList());
+    }
+
     private static IPEndPoint[] Endpoints(int count)
     {
         var listeners = Enumerable.Range(0, count).Select(_ => new TcpListener(IPAddress.Loopback, 0)).ToArray();

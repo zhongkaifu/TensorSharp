@@ -5057,8 +5057,9 @@ namespace TensorSharp.Models
                 return node;
             }
 
-            /// <summary>Sequence s's recurrent state of (layer, rank 0).</summary>
-            internal RecurrentState SequenceState(int s, int layer) => Slots[s].Recurrent[layer][RankIndex];
+            /// <summary>Sequence s's recurrent state of (layer, this rank); null where this process holds none of the layer's (a
+            /// multi-node pipeline's other node's layer).</summary>
+            internal RecurrentState SequenceState(int s, int layer) => Slots[s].Recurrent?[layer]?[RankIndex];
 
             private int TensorLeaf(GraphLeafRole role, Tensor t, int type, ReadOnlySpan<long> ne)
                 => Leaf(role, type, ne, LeafIdentity(t), t.Storage.ByteLength, t);

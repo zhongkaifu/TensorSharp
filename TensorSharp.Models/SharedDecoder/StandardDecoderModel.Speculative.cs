@@ -116,6 +116,11 @@ namespace TensorSharp.Models
             get
             {
                 if (FamilySpeculationRefusal is { } family) return family;
+                // The verify across nodes runs per op (SpecForwardDistributed); a node of a pipeline as graphs has no per-op
+                // stage protocol beside its graphs to run it with.
+                if (IsMultiNodePipeline && RunsNodeGraphs)
+                    return "speculative decoding across the nodes of a multi-node pipeline verifies per op, and this family's nodes run " +
+                        "whole-forward graphs (a graph verify across nodes is not built yet)";
                 // The draft layer is not sharded, and per-rank graphs do not trace it.
                 // Per-rank graphs verify (each rank's recurrent states keep their window and commit on their device);
                 // the draft layer is not sharded, so a family loads none under tensor parallelism.
