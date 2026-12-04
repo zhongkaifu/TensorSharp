@@ -30,7 +30,8 @@ To run a full lane, place the long prompts in `PROMPTS` and give the server comm
 python3 eng/validation/qwen4/run_lane.py --engine tensorsharp --port 8080 --prompts PROMPTS \
   --results docs/validation/qwen4 --reasoning top -- \
   dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model MODEL \
-  --backend ggml_cuda --port 8080 --no-prefix-cache --no-spec --no-multi-agent --no-skills --repeat-penalty 1.0
+  --backend ggml_cuda --port 8080 --no-prefix-cache --no-spec --no-multi-agent --no-skills \
+  --repeat-penalty 1.0 --sampling-precedence request
 ```
 
 Typical runs (thinking off, greedy, fixed output length):
@@ -48,8 +49,11 @@ python3 eng/validation/qwen4/quality_eval.py --base-url http://127.0.0.1:5000 --
 python3 eng/validation/qwen4/scenarios.py --base-url http://127.0.0.1:5000 --model MODEL --out scenarios.json
 ```
 
-Run TensorSharp.Server.Host with `--no-multi-agent --no-skills --repeat-penalty 1.0` for comparisons: the other
-engines default to no repetition penalty. Keep results in the ignored `docs/validation/` or `artifacts/`.
+Run TensorSharp.Server.Host with `--no-multi-agent --no-skills --repeat-penalty 1.0 --sampling-precedence request`
+for comparisons. The other engines default to no repetition penalty. The request precedence lets the benchmark's explicit
+sampling values reach the sampler when a serving preset pins different values. For a greedy comparison, check the
+TensorSharp `chat.start` log for `sampling(temp=0,` on the measured requests. Keep results in the ignored
+`docs/validation/` or `artifacts/`.
 
 ## CUDA decode traces
 

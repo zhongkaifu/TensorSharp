@@ -34,7 +34,7 @@ case "$engine" in
              "TS_SCHED_SOLO_PREFILL_CHUNK=$block" "TS_KV_INITIAL_TOKENS=${TS_KV_INITIAL_TOKENS:-2048}"
              dotnet "$host_bin/TensorSharp.Server.Host.dll" --model "$hf" --backend ggml_cuda
              --host 127.0.0.1 --port "$port" --no-multi-agent --no-skills --no-prefix-cache --no-spec
-             --no-webui --kv-cache-dtype "$kv" --repeat-penalty 1.0)
+             --no-webui --kv-cache-dtype "$kv" --repeat-penalty 1.0 --sampling-precedence request)
         ;;
     llama)
         revision=$(git -C "$root/llama" rev-parse HEAD)

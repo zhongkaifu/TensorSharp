@@ -206,6 +206,9 @@ projections can change generated tokens. Set `TS_Q4E_CUDA_Q8_RECURRENT=0` to
 keep those projections at BF16. For the derived-weight cache and optional GGUF
 projector, see the [Qwen4 model card](../docs/models/qwen4.md#hugging-face-safetensors).
 
+When comparing engines with client-controlled sampling, add `--sampling-precedence request`.
+The serving preset otherwise pins its sampling values even when the request provides them.
+
 For a single stream with prompts up to 256K tokens, load the
 [long-context settings](local/qwen4-35b-a3b-blackwell-long-context.json) after
 the checkpoint preset by passing a second `--config`. This uses a 262,400-token
