@@ -57,6 +57,9 @@ namespace TensorSharp.Models
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
 
+        public override bool SupportsUnifiedGreedyPrefill =>
+            _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice && SupportsUnifiedGreedyIds;
+
         /// <summary>Give CUDA's fused expert reduction the allocation dependencies of its inputs.</summary>
         protected override bool GgmlCudaBackendFusions => true;
 

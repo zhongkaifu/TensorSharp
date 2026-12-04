@@ -122,6 +122,11 @@ the kernel and stream organization used by SGLang for Qwen4.
   during model load on Linux, then uploads row IDs and looks up the rows on
   the GPU for 2–16 single-token requests. The option uses pinned system RAM
   for the table. If registration is unavailable, the runtime uses host lookup.
+- `TS_Q4E_CUDA_FAST_SLOT_RESET=1` clears the cached CUDA copies of a recycled
+  slot's GDN and PLE states in place on a single GPU.
+- `TS_Q4E_CUDA_GREEDY_PREFILL=1` returns the selected first token from the
+  final multi-token prompt chunk for eligible single-GPU greedy requests.
+  The option applies with prefix caching and speculative decoding disabled.
 
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF
