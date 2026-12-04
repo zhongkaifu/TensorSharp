@@ -46,6 +46,7 @@ public sealed class GgmlCudaStructuralCausalMaskTests
             new CausalMaskInput(width, 7, rows, 9),
             new CausalMaskInput(width, 13, rows, 0),
             new CausalMaskInput(width, int.MaxValue - 3, rows, 17),
+            new CausalMaskInput(width, 6, rows, 0, blockSize: 4),
         };
         fixed (int* selected = indices)
         fixed (ushort* explicitMask = hostMask)

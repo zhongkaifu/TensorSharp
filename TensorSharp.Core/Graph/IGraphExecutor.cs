@@ -96,6 +96,7 @@ namespace TensorSharp.Graph
         public bool GreedyIdSuppression { get; init; }
         /// <summary>An F16 causal mask input may arrive as its pattern (a <see cref="CausalMaskInput"/> as the input's handle,
         /// no host bytes): the executor classifies it from the pattern and makes its values only for an op that reads them.
+        /// The pattern can describe token keys or keys over completed token blocks.
         /// The shared runtime gives prompt chunks' masks so (more rows than a verify window: never replayed, advanced or
         /// recorded); decode rows and verify windows keep their host values, which their advances move on.</summary>
         public bool StructuralCausalMasks { get; init; }

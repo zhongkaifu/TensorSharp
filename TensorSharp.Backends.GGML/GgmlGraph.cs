@@ -209,7 +209,7 @@ namespace TensorSharp.GGML
                 if (handle is CausalMaskInput) count++;
             if (count == 0 && !_hasCausalMasks) return true;
 
-            const int fields = 5;
+            const int fields = 6;
             Span<int> descriptors = count <= 32 ? stackalloc int[fields * count] : new int[fields * count];
             int at = 0;
             for (int i = 0; i < handles.Length; i++)
@@ -222,6 +222,7 @@ namespace TensorSharp.GGML
                 descriptors[at++] = mask.Count;
                 descriptors[at++] = mask.Start;
                 descriptors[at++] = mask.Floor;
+                descriptors[at++] = mask.BlockSize;
             }
             fixed (int* masks = descriptors)
             {

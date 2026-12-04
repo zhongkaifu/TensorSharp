@@ -4853,6 +4853,9 @@ namespace TensorSharp.Models
                 return node;
             }
 
+            internal bool UsesStructuralCausalMask(int count)
+                => count > SmallChunkRows && _m.GraphExecutor?.Capabilities.StructuralCausalMasks == true && !OpensCells;
+
             /// <summary>An F16 causal mask [window, count] of sequence <paramref name="sequence"/>: row q sees cache rows 0 ..
             /// start + q. A prompt chunk's (more rows than a verify window: never replayed, advanced or recorded) goes to an
             /// executor that takes <see cref="GraphCapabilities.StructuralCausalMasks"/> as its pattern, no host values: their
@@ -4864,13 +4867,13 @@ namespace TensorSharp.Models
                 var key = (window, start, count, sequence);
                 if (_chunkMasks.TryGetValue(key, out int cached)) return cached;
                 var pattern = new CausalMaskInput(window, start, count, FloorOf(sequence));
-                int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { window, count }, IntPtr.Zero, 0);
-                if (count > SmallChunkRows && _m.GraphExecutor?.Capabilities.StructuralCausalMasks == true && !OpensCells)
+                if (UsesStructuralCausalMask(count))
                 {
-                    AddInput(node, IntPtr.Zero, pattern.Values * sizeof(ushort), handle: pattern);
-                    (_structuralMasks ??= new())[node] = (window, start, count, sequence);
-                    return CacheMask(_chunkMasks, key, node);
+                    int structural = InputF16(pattern);
+                    (_structuralMasks ??= new())[structural] = (window, start, count, sequence);
+                    return CacheMask(_chunkMasks, key, structural);
                 }
+                int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { window, count }, IntPtr.Zero, 0);
                 var mask = GC.AllocateUninitializedArray<ushort>(checked((int)pattern.Values));   // the fill writes every cell
                 pattern.FillF16(mask);
                 OpenMediaCells(mask, window, start, count, sequence, p => p, fullAttention: true);

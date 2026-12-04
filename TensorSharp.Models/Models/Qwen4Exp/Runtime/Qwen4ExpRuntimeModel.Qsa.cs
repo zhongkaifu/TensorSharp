@@ -451,7 +451,8 @@ namespace TensorSharp.Models
             int pools = (keys + ratio - 1) / ratio;
             var pooledRows = new int[pools];              // the row holding a block's pooled key (padded blocks read row 0)
             var cells = new int[ratio * pools];           // the members a picked block keeps (padded: out of range)
-            var visible = new ushort[pools * count];      // 0 where row q sees all of block b, -inf elsewhere (F16)
+            bool structuralVisibility = !step.IsDecode && !step.RecurrentSnapshots && step.UsesStructuralCausalMask(count);
+            var visible = structuralVisibility ? null : new ushort[pools * count];
             var tail = new int[(ratio - 1) * count];      // row q's incomplete block's cells (out of range past them)
             void Plan(int first)
             {
@@ -465,11 +466,13 @@ namespace TensorSharp.Models
                 for (int r = 0; r < count; r++)
                 {
                     int p = first + r, tailStart = (p + 1) / ratio * ratio;
-                    // Visibility is a contiguous prefix of completed blocks.
-                    int visibleBlocks = Math.Min(pools, Math.Min(complete, (p + 1) / ratio));
-                    Span<ushort> maskRow = visible.AsSpan(r * pools, pools);
-                    maskRow[..visibleBlocks].Clear();
-                    maskRow[visibleBlocks..].Fill(0xFC00);
+                    if (visible != null)
+                    {
+                        int visibleBlocks = Math.Min(pools, (p + 1) / ratio);
+                        Span<ushort> maskRow = visible.AsSpan(r * pools, pools);
+                        maskRow[..visibleBlocks].Clear();
+                        maskRow[visibleBlocks..].Fill(0xFC00);
+                    }
                     for (int t = 0; t < ratio - 1; t++)
                         tail[r * (ratio - 1) + t] = tailStart + t <= p ? tailStart + t : keys;
                 }
@@ -478,11 +481,15 @@ namespace TensorSharp.Models
             int pooledInput = step.InputI32(pooledRows, pools);
             var weights = new float[heads * count];
             Array.Fill(weights, 1f / MathF.Sqrt(d));   // the reference's unweighted head sum, scaled
-            int visibleInput = step.InputF16(visible, pools, count);
+            int visibleInput = structuralVisibility
+                ? step.InputF16(new CausalMaskInput(pools, start, count, floor: 0, blockSize: ratio))
+                : step.InputF16(visible, pools, count);
             int cellsInput = step.InputI32(cells, cells.Length), tailInput = step.InputI32(tail, tail.Length);
             int seq = s;
             step.RefillOnAdvance(pooledInput, () => { Plan(step.Starts[seq]); return true; });
-            foreach (int input in new[] { visibleInput, cellsInput, tailInput }) step.RefillOnAdvance(input, () => true);
+            if (!structuralVisibility) step.RefillOnAdvance(visibleInput, () => true);
+            step.RefillOnAdvance(cellsInput, () => true);
+            step.RefillOnAdvance(tailInput, () => true);
             var plan = new QsaPlanInputs(pooledInput, cellsInput, visibleInput, tailInput, step.ConstantInputF32(weights, heads, count));
             _qsaPlans[(s, ratio, keys)] = plan;
             return plan;

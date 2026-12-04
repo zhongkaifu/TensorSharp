@@ -133,7 +133,7 @@ public sealed class StepCausalMaskTests : IDisposable
         var host = RunSelectingPrompt(() => new Qwen4ExpRuntimeModel(path, BackendType.Cpu), structural: false);
         var pattern = RunSelectingPrompt(() => new Qwen4ExpRuntimeModel(path, BackendType.Cpu), structural: true);
         Assert.Equal(0, host.Bound);
-        Assert.Equal(2, pattern.Bound);
+        Assert.Equal(4, pattern.Bound);
         Assert.Equal(pattern.Bound, pattern.Materialized);
         AssertSameLogits(host.Logits, pattern.Logits, "managed cpu, qsa selecting");
     }
@@ -169,7 +169,7 @@ public sealed class StepCausalMaskTests : IDisposable
         var host = RunSelectingPrompt(() => new Qwen4ExpRuntimeModel(path, BackendType.Cuda), structural: false);
         var pattern = RunSelectingPrompt(() => new Qwen4ExpRuntimeModel(path, BackendType.Cuda), structural: true);
         Assert.Equal(0, host.Bound);
-        Assert.Equal(2, pattern.Bound);
+        Assert.Equal(4, pattern.Bound);
         AssertSameLogits(host.Logits, pattern.Logits, "cuda, qsa selecting");
     }
 

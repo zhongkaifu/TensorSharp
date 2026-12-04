@@ -52,15 +52,16 @@ extern "C" bool tsg_cuda_fill_causal_mask_f16(
 }
 
 // CausalMaskInput writes the F16 bits of +0 and -inf, with one absolute floor for every row.
-static __global__ void tsg_fill_graph_causal_mask_f16_kernel(std::uint16_t* mask, int width, int start, int floor)
+static __global__ void tsg_fill_graph_causal_mask_f16_kernel(std::uint16_t* mask, int width, int start, int floor, int block_size)
 {
-    const std::int64_t last = static_cast<std::int64_t>(start) + blockIdx.x;
+    const std::int64_t end = static_cast<std::int64_t>(start) + blockIdx.x + 1;
+    const std::int64_t open = block_size == 1 ? end : end / block_size;
     auto* row = mask + static_cast<std::int64_t>(blockIdx.x) * width;
     for (std::int64_t col = threadIdx.x; col < width; col += blockDim.x)
-        row[col] = col >= floor && col <= last ? 0x0000 : 0xFC00;
+        row[col] = col >= floor && col < open ? 0x0000 : 0xFC00;
 }
 
-bool tsg_cuda_fill_graph_causal_mask_f16(ggml_backend_t backend, ggml_tensor* mask, int start, int floor)
+bool tsg_cuda_fill_graph_causal_mask_f16(ggml_backend_t backend, ggml_tensor* mask, int start, int floor, int block_size)
 {
     if (!ggml_backend_is_cuda(backend) || mask->data == nullptr || ggml_backend_buffer_is_host(mask->buffer))
         return false;
@@ -68,7 +69,7 @@ bool tsg_cuda_fill_graph_causal_mask_f16(ggml_backend_t backend, ggml_tensor* ma
     if (cudaSetDevice(context->device) != cudaSuccess) return false;
     const int width = static_cast<int>(mask->ne[0]), rows = static_cast<int>(mask->ne[1]);
     tsg_fill_graph_causal_mask_f16_kernel<<<rows, 256, 0, context->stream(context->device, 0)>>>(
-        static_cast<std::uint16_t*>(mask->data), width, start, floor);
+        static_cast<std::uint16_t*>(mask->data), width, start, floor, block_size);
     return cudaGetLastError() == cudaSuccess;
 }
 

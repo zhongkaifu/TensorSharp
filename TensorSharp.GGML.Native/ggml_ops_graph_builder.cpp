@@ -105,6 +105,7 @@ namespace
         ggml_tensor* tensor;
         int start;
         int floor;
+        int block_size;
     };
 
     struct Output
@@ -4436,7 +4437,7 @@ namespace
         {
             // A consumer lowered away (for example sparse QSA's dense mask) leaves no allocated tensor to fill.
             if (mask.tensor->buffer == nullptr) continue;
-            if (!tsg_cuda_fill_graph_causal_mask_f16(graph_backend(g), mask.tensor, mask.start, mask.floor))
+            if (!tsg_cuda_fill_graph_causal_mask_f16(graph_backend(g), mask.tensor, mask.start, mask.floor, mask.block_size))
             {
                 sync_backend(graph_backend(g));
                 throw std::runtime_error("graph builder: cannot fill a CUDA causal mask");
@@ -4446,7 +4447,7 @@ namespace
     }
 }
 
-// Structural F16 input descriptors for the next run, five ints each: node, width, rows, start, floor.
+// Structural F16 inputs, six ints each: node, width, rows, start, floor, tokens per key.
 TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count)
 {
     auto* g = static_cast<TsgGraph*>(handle);
@@ -4459,16 +4460,17 @@ TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count
 #if defined(TSG_GGML_USE_CUDA)
         if (g_backend_type == BACKEND_TYPE_CUDA && static_cast<std::size_t>(count) <= g->leaves.size())
         {
-            for (int i = 0; i < count; i++, specs += 5)
+            for (int i = 0; i < count; i++, specs += 6)
             {
                 ggml_tensor* t = node_at(g, specs[0]);
                 const Leaf* leaf = leaf_of(g, t);
+                const int block_size = specs[5];
                 if (leaf == nullptr || leaf->role != LEAF_INPUT || leaf->host_only || leaf->data != nullptr
                     || t->type != GGML_TYPE_F16 || !ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1
                     || specs[1] < 1 || specs[2] < 1 || t->ne[0] != specs[1] || t->ne[1] != specs[2]
-                    || specs[3] < 0 || specs[4] < 0)
+                    || specs[3] < 0 || specs[4] < 0 || block_size < 1)
                     throw std::runtime_error("graph builder: invalid CUDA causal mask input");
-                g->causal_masks.push_back({ t, specs[3], specs[4] });
+                g->causal_masks.push_back({ t, specs[3], specs[4], block_size });
             }
             return 1;
         }
