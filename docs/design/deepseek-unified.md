@@ -395,7 +395,7 @@ mmproj BF16) on both VMs, V4-Flash-0731 UD-Q2_K_XL (+ DSpark) on VM2; lanes `ggm
 `cuda`, `ggml_vulkan` (if it runs); greedy continuations, teacher-forced top-10, paired NLL (>= 20 chunks, ctx >= 4,608),
 images, DSpark lossless + acceptance, prefill/decode/TTFT at 512/4K/16K(/32K), server C = 1/2/4/8, multi-turn reuse, load
 time, memory, refusals, and main's known full-suite failures on the cuda and vulkan pins. Its report
-(`scratchpad/dsv4/vm-baseline-report.md`) supplies the CUDA numbers of [§6](#6-gates). Earlier records for context
+(a local validation record, kept outside the repository like `docs/validation/`) supplies the CUDA numbers of [§6](#6-gates). Earlier records for context
 (5x A40, 1017 UD-IQ2_XXS, 2026-10-23): pp512/2048/8192 353/464/443 tok/s layer split exact, 780/1047/1083 TP with YOCO;
 decode 34.4 at depth 2048; DSpark 55-60 tok/s at 80% acceptance; perplexity 2.4811 (ctx 4,608 x 10, exact).
 
