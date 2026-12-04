@@ -349,8 +349,10 @@ namespace TensorSharp.Models
             var layerBytes = new long[n];
             for (int l = 0; l < n; l++)
                 layerBytes[l] = _moeLayer[l] ? LayerExpertBytes(l) : 0;
-            // The caches and float weights were filled on the host; their first device bindings are still to come.
-            long pending = checked(CacheBytes() + _pendingDraftBytes + DeviceBoundFloatBytes());
+            // The caches and float weights were filled on the host; their first device bindings are still to come, and the
+            // file-backed weights go up with the routed experts after this plan.
+            long pending = checked(CacheBytes() + _pendingDraftBytes + DeviceBoundFloatBytes()
+                + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank()));
             long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total), allExperts = 0;
             foreach (long b in layerBytes) allExperts += b;
             // Experts that fit beside everything else stay whole on the device: the plan's scratch reserve is Flash Next's
@@ -544,9 +546,10 @@ namespace TensorSharp.Models
                     long stageExperts = 0;
                     for (int l = from; l < to; l++)
                         stageExperts += layerBytes[l - from] = _moeLayer[l] ? LayerExpertBytes(l) : 0;
-                    // The stage's share of what binds on first use: its layers' caches, the float weights, the drafter on the last.
+                    // The stage's share of what binds on first use: its layers' caches, the float weights, the drafter on the
+                    // last; and its device's file-backed weights, which go up with the routed experts after this plan.
                     long pending = checked(CacheBytes() * (to - from) / Math.Max(1, n) + floatBytes / _mesh.Stages
-                        + (s == _mesh.Stages - 1 ? _pendingDraftBytes : 0));
+                        + (s == _mesh.Stages - 1 ? _pendingDraftBytes : 0) + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank()));
                     long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
                     if (stageExperts + pending + headroom <= free)
                         continue;

@@ -430,11 +430,82 @@ namespace TensorSharp.Models
 
             if (fileWeights.Count > 0)
             {
-                GgmlWeightFilesResult uploaded = GgmlWeightFiles.Upload(fileWeights, filePaths, WeightFileReaderCount,
-                    HostMappedWeightBytes() + LaterDeviceUploadBytes(), Config?.Architecture ?? _backend.ToString());
-                for (int i = 0; i < fileNames.Count; i++)
+                _deferredWeightFiles = new DeferredWeightFiles(fileWeights, fileNames, filePaths, preloadedBytes, preloadedCount);
+                // A family that uploads more weights after its plan (a runtime family's routed experts) sends these with them,
+                // as one batch: its plan counts them as pending (DeferredWeightFileBytes).
+                if (!DefersWeightFileUpload)
+                    UploadDeferredWeightFiles(Array.Empty<GgmlWeightFile>(), Array.Empty<string>());
+                _cudaQuantWeightsPrepared = true;
+                return;
+            }
+
+            if (mappedHostViews == 0)
+                _gguf?.Dispose();
+            _cudaQuantWeightsPrepared = true;
+
+            if (preloadedCount > 0)
+                Console.WriteLine($"  Device-resident quantized weights: {preloadedBytes / 1024 / 1024} MB across {preloadedCount} tensors");
+        }
+
+        /// <summary>The file-backed weights the GGML preload has bound to no device yet (see <see cref="DefersWeightFileUpload"/>),
+        /// with what the preload already made resident by other routes.</summary>
+        private sealed record DeferredWeightFiles(List<GgmlWeightFile> Weights, List<string> Names, List<string> Paths,
+            long PreloadedBytes, int PreloadedCount);
+
+        private DeferredWeightFiles _deferredWeightFiles;
+
+        /// <summary>Whether the GGML preload leaves its file-backed weights for <see cref="UploadDeferredWeightFiles"/>, which a
+        /// family calls after its plan with the weights the plan places (one batch takes every weight: its readers run the
+        /// whole load's file ranges in file order, and the page-cache rule judges the whole load).</summary>
+        private protected virtual bool DefersWeightFileUpload => false;
+
+        /// <summary>The bytes the deferred file weights will take on device slot <paramref name="rank"/> (0 when none wait).</summary>
+        private protected long DeferredWeightFileBytes(int rank)
+        {
+            long bytes = 0;
+            if (_deferredWeightFiles != null)
+                foreach (GgmlWeightFile w in _deferredWeightFiles.Weights)
+                    if (w.Rank == rank) bytes += w.Bytes;
+            return bytes;
+        }
+
+        /// <summary>
+        /// Upload the deferred file weights and <paramref name="more"/> (whose <see cref="GgmlWeightFile.Path"/> index
+        /// <paramref name="morePaths"/>) in one <see cref="GgmlWeightFiles"/> batch; returns the batch's result for
+        /// <paramref name="more"/> alone (its <c>Resident</c> flags in their order), or null when there was nothing to upload.
+        /// A deferred weight its device did not take keeps its host copy (the host-gather fallbacks serve it); the others
+        /// release theirs unless the family retains them.
+        /// </summary>
+        private protected GgmlWeightFilesResult? UploadDeferredWeightFiles(IReadOnlyList<GgmlWeightFile> more, IReadOnlyList<string> morePaths)
+        {
+            DeferredWeightFiles deferred = _deferredWeightFiles;
+            _deferredWeightFiles = null;
+            if ((deferred == null || deferred.Weights.Count == 0) && more.Count == 0)
+                return null;
+            var weights = new List<GgmlWeightFile>(deferred?.Weights ?? new List<GgmlWeightFile>());
+            var paths = new List<string>(deferred?.Paths ?? new List<string>());
+            var pathIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < paths.Count; i++) pathIndex[paths[i]] = i;
+            foreach (GgmlWeightFile w in more)
+            {
+                int path = -1;
+                if (w.Path >= 0 && !pathIndex.TryGetValue(morePaths[w.Path], out path))
                 {
-                    string weightName = fileNames[i];
+                    pathIndex[morePaths[w.Path]] = path = paths.Count;
+                    paths.Add(morePaths[w.Path]);
+                }
+                weights.Add(w with { Path = path });
+            }
+            int first = deferred?.Weights.Count ?? 0;
+            GgmlWeightFilesResult uploaded = GgmlWeightFiles.Upload(weights, paths, WeightFileReaderCount, HostMappedWeightBytes(),
+                Config?.Architecture ?? _backend.ToString());
+            if (deferred != null)
+            {
+                long preloadedBytes = deferred.PreloadedBytes;
+                int preloadedCount = deferred.PreloadedCount;
+                for (int i = 0; i < deferred.Names.Count; i++)
+                {
+                    string weightName = deferred.Names[i];
                     QuantizedWeight qw = _quantWeights[weightName];
                     if (!uploaded.Resident[i])
                     {
@@ -448,21 +519,21 @@ namespace TensorSharp.Models
                     preloadedBytes += qw.RawBytes;
                     preloadedCount++;
                     if (!ShouldRetainCudaHostQuantWeight(weightName))
-                    {
-                        bool wasMappedView = qw.HasExternalHostView;
                         qw.ReleaseHostData();
-                        if (wasMappedView)
-                            mappedHostViews--;
-                    }
                 }
+                bool mapped = false;
+                foreach (QuantizedWeight qw in _quantWeights.Values)
+                    if (qw.HasExternalHostView) { mapped = true; break; }
+                if (!mapped && more.Count == 0)
+                    _gguf?.Dispose();
+                if (preloadedCount > 0)
+                    Console.WriteLine($"  Device-resident quantized weights: {preloadedBytes / 1024 / 1024} MB across {preloadedCount} tensors");
             }
-
-            if (mappedHostViews == 0)
-                _gguf?.Dispose();
-            _cudaQuantWeightsPrepared = true;
-
-            if (preloadedCount > 0)
-                Console.WriteLine($"  Device-resident quantized weights: {preloadedBytes / 1024 / 1024} MB across {preloadedCount} tensors");
+            var resident = new bool[more.Count];
+            long moreBytes = 0;
+            for (int i = 0; i < more.Count; i++)
+                if (resident[i] = uploaded.Resident[first + i]) moreBytes += more[i].Bytes;
+            return new GgmlWeightFilesResult(resident, resident.Count(r => r), moreBytes, uploaded.DroppedPageCache);
         }
 
         private void PrepareMlxQuantizedWeightsForInference()
@@ -872,10 +943,6 @@ namespace TensorSharp.Models
         /// <summary>What the model reads through its file mappings after the load (host-only tables, host experts): the room a
         /// load's page-cache rule leaves (<see cref="MappedTableWarm.DropsUploadedPageCache"/>).</summary>
         private protected virtual long HostMappedWeightBytes() => 0;
-
-        /// <summary>What the load uploads to its devices in a later batch of its own (a runtime family's routed experts after
-        /// its plan): the page-cache rule of an earlier batch judges the whole load, as the legacy loader's single pass did.</summary>
-        private protected virtual long LaterDeviceUploadBytes() => 0;
 
         /// <summary>Reader threads of a load's file uploads (the legacy DeepSeek loader's measured count).</summary>
         private protected static int WeightFileReaderCount => Math.Clamp(Environment.ProcessorCount, 1, 16);

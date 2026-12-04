@@ -230,9 +230,11 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
         ContextHandle ctx(ggml_init(params));
         if (ctx.value == nullptr) throw std::runtime_error(std::string(name) + ": the upload's context could not be made");
 
+        const auto bind_begin = std::chrono::steady_clock::now();
         std::vector<Upload> uploads;
         PendingCopies pending;
         std::vector<bool> ranks(static_cast<std::size_t>(devices), false);
+        std::vector<ggml_tensor*> tensors(static_cast<std::size_t>(count), nullptr);
         for (int i = 0; i < count; i++)
         {
             const TSGgmlFileWeight& w = items[i];
@@ -245,23 +247,112 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
             // A key that is not the host bytes resolves to them for any upload from the key (TSGgml_PreloadQuantizedWeight's
             // rule), registered before anything may hand the key to an op.
             if (w.key != w.host) register_cache_key(w.key, w.host, static_cast<std::size_t>(w.bytes));
-            ScopedRank scoped(w.rank);
-            if (!ensure_backend() || g_backend == nullptr) throw std::runtime_error(which + ": its device has no backend");
+            ggml_tensor* t = ggml_new_tensor(ctx.value, static_cast<ggml_type>(w.type), w.nd, w.ne);
+            if (t == nullptr) throw std::runtime_error(which + " could not be made");
+            if (w.bytes < 0 || static_cast<std::size_t>(w.bytes) < ggml_nbytes(t))
+                throw std::runtime_error(which + " has fewer host bytes than its tensor");
+            tensors[static_cast<std::size_t>(i)] = t;
             if (!ranks[static_cast<std::size_t>(w.rank)])
             {
+                ScopedRank scoped(w.rank);
+                if (!ensure_backend() || g_backend == nullptr) throw std::runtime_error(which + ": its device has no backend");
                 // A bind below may replace a cached buffer queued work still reads.
                 host_read_barrier();
                 ranks[static_cast<std::size_t>(w.rank)] = true;
             }
-            ggml_tensor* t = ggml_new_tensor(ctx.value, static_cast<ggml_type>(w.type), w.nd, w.ne);
-            if (t == nullptr) throw std::runtime_error(which + " could not be made");
+        }
+
+        // Each device's new copies as slices of a few shared buffers (one per run up to the buffer type's limit), the
+        // way TSGgml_ZeroDeviceCopies places a slot's caches: one allocation per weight cost DeepSeek V4 0731 ~0.9 ms
+        // each, 0.7 s for its 791 other weights over four A40s. A weight its device already holds, one past the limit
+        // alone and every weight under a device-copy budget take the per-weight bind below; so does a run whose buffer
+        // could not be allocated (that bind says whether the device is out of memory).
+        std::vector<bool> fresh(static_cast<std::size_t>(count), false);
+        int shared_buffers = 0;
+        for (int r = 0; r < devices; r++)
+        {
+            if (!ranks[static_cast<std::size_t>(r)]) continue;
+            ScopedRank scoped(r);
+            ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
+            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(g_backend);
+            if (dev == nullptr || buft == nullptr || !prefers_device_local_cache(dev)) continue;
+            const std::size_t alignment = std::max<std::size_t>(ggml_backend_buft_get_alignment(buft), 256);
+            const std::size_t max_size = ggml_backend_buft_get_max_size(buft);
+            auto align_up = [alignment](std::size_t v) { return (v + alignment - 1) / alignment * alignment; };
+            struct Group
+            {
+                std::size_t total = 0;
+                std::vector<std::pair<int, std::size_t>> members;   // item, offset
+            };
+            std::vector<int> candidates;
+            {
+                std::lock_guard<std::mutex> preloaded(g_preloaded_buffer_cache_mutex);
+                for (int i = 0; i < count; i++)
+                    if (items[i].rank == r && g_preloaded_buffer_cache.count(items[i].key) == 0) candidates.push_back(i);
+            }
+            std::vector<Group> groups;
+            {
+                std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+                if (g_device_copy_budget_bytes > 0) continue;
+                for (int i : candidates)
+                {
+                    if (g_host_buffer_cache.count(items[i].key) != 0) continue;
+                    const std::size_t size = align_up(ggml_backend_buft_get_alloc_size(buft, tensors[static_cast<std::size_t>(i)]));
+                    if (size > max_size) continue;
+                    if (groups.empty() || groups.back().total + size > max_size) groups.emplace_back();
+                    groups.back().members.emplace_back(i, groups.back().total);
+                    groups.back().total += size;
+                }
+            }
+            for (Group& g : groups)
+            {
+                ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, g.total);
+                if (buffer == nullptr)
+                {
+                    std::fprintf(stderr, "[%s] device slot %d could not allocate %.2f GiB for %zu weights in one buffer; "
+                        "each takes its own\n", name, r, static_cast<double>(g.total) / static_cast<double>(std::uint64_t{1} << 30),
+                        g.members.size());
+                    std::fflush(stderr);
+                    continue;
+                }
+                ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                shared_buffers++;
+                std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+                int owners = 0;
+                for (std::size_t m = 0; m < g.members.size(); m++)
+                {
+                    const auto [i, offset] = g.members[m];
+                    const std::size_t end = m + 1 < g.members.size() ? g.members[m + 1].second : g.total;
+                    CachedHostBuffer entry;
+                    entry.buffer = buffer;
+                    entry.bytes = ggml_nbytes(tensors[static_cast<std::size_t>(i)]);
+                    entry.buffer_size = end - offset;
+                    entry.mode = CachedBufferMode::DeviceCopy;
+                    entry.offset = offset;
+                    g_host_buffer_cache[items[i].key] = entry;
+                    g_device_copy_resident_bytes += static_cast<std::int64_t>(entry.buffer_size);
+                    // Unwritten until the reads below land: dropped again unless the upload completes.
+                    pending.keys.emplace_back(r, items[i].key);
+                    fresh[static_cast<std::size_t>(i)] = true;
+                    ++owners;
+                }
+                g_shared_buffer_refs[buffer] = owners;
+            }
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            const TSGgmlFileWeight& w = items[i];
+            ggml_tensor* t = tensors[static_cast<std::size_t>(i)];
             const std::size_t bytes = ggml_nbytes(t);
-            if (w.bytes < 0 || static_cast<std::size_t>(w.bytes) < bytes)
-                throw std::runtime_error(which + " has fewer host bytes than its tensor");
+            ScopedRank scoped(w.rank);
             bool needs = false;
             if (!try_bind_cached_tensor(g_backend, ggml_backend_get_device(g_backend), t, w.key, bytes, needs,
                     GGML_BACKEND_BUFFER_USAGE_WEIGHTS))
             {
+                const std::string which = std::string(name) + ": weight " + std::to_string(i);
+                if (fresh[static_cast<std::size_t>(i)])
+                    throw std::runtime_error(which + ": its slice of a shared device buffer could not be bound");
                 // Not taken: a buffer past the device's single-buffer limit (ggml-vulkan's maxBufferSize) or a device-copy
                 // budget leaves the weight to its graphs (the caller keeps its host bytes); anything else is the device
                 // out of memory, said here rather than at the first step that binds it.
@@ -278,10 +369,16 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
                 continue;
             }
             if (resident != nullptr) resident[i] = 1;
+            if (fresh[static_cast<std::size_t>(i)])
+            {
+                uploads.push_back({ t, &w, bytes });
+                continue;
+            }
             if (!needs) continue;
             pending.keys.emplace_back(w.rank, w.key);
             uploads.push_back({ t, &w, bytes });
         }
+        const double bind_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - bind_begin).count();
 
         std::vector<Job> jobs;
         std::uint64_t file_bytes = 0, copy_bytes = 0;
@@ -412,10 +509,11 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
         const double gib = static_cast<double>(file_bytes + copy_bytes) / static_cast<double>(std::uint64_t{1} << 30);
         if (!uploads.empty())
         {
-            std::fprintf(stderr, "[%s] %zu weights, %.1f GiB written to the devices from the model files in %.1fs "
-                "(%.1f GiB/s, %d readers); their page cache %s (%.1f GiB uploaded + %.1f GiB host-mapped + 8 GiB headroom "
-                "%s the %.1f GiB host allowance)\n", name, uploads.size(), gib, seconds, seconds > 0 ? gib / seconds : 0.0,
-                jobs.empty() ? 0 : readers, drop.drop ? "dropped" : "kept",
+            std::fprintf(stderr, "[%s] %zu weights bound in %.2fs (%d shared device buffers), %.1f GiB written to the devices "
+                "from the model files in %.1fs (%.1f GiB/s, %d readers); their page cache %s (%.1f GiB uploaded + %.1f GiB "
+                "host-mapped + 8 GiB headroom %s the %.1f GiB host allowance)\n", name, uploads.size(), bind_seconds,
+                shared_buffers, gib, seconds, seconds > 0 ? gib / seconds : 0.0, jobs.empty() ? 0 : readers,
+                drop.drop ? "dropped" : "kept",
                 static_cast<double>(file_bytes) / static_cast<double>(std::uint64_t{1} << 30),
                 static_cast<double>(std::max<std::int64_t>(mapped_bytes, 0)) / static_cast<double>(std::uint64_t{1} << 30),
                 !drop.allowance_known ? "against an unknown" : exceeds ? "exceed" : "fit",

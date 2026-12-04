@@ -796,7 +796,7 @@ namespace TensorSharp.Models
                 if (IsGgmlBackend)
                 {
                     PlanExpertPlacement();
-                    UploadDeviceExperts();
+                    UploadDeviceWeights();
                 }
                 double expertsSeconds = phases.Elapsed.TotalSeconds;
                 StartHostWarm();
@@ -804,7 +804,7 @@ namespace TensorSharp.Models
                 Console.WriteLine($"  Placement: {_mesh.Describe()} (shared decoder runtime).");
                 Console.WriteLine($"  Load phases: devices {meshSeconds:F1}s, weights mapped and read {weightsSeconds - meshSeconds:F1}s, " +
                     $"resident {residencySeconds - weightsSeconds:F1}s, caches {cachesSeconds - residencySeconds:F1}s" +
-                    (expertsSeconds - cachesSeconds >= 0.05 ? $", routed experts {expertsSeconds - cachesSeconds:F1}s" : "") +
+                    (expertsSeconds - cachesSeconds >= 0.05 ? $", plan and file uploads {expertsSeconds - cachesSeconds:F1}s" : "") +
                     $", the rest {phases.Elapsed.TotalSeconds - expertsSeconds:F1}s.");
                 if (_mesh.Stages > 1 && _mesh.TensorParallel > 1)
                     Console.WriteLine($"  Stage collectives: {_mesh.DescribeCollectives()}.");

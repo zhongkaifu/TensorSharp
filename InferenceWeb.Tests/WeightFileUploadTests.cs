@@ -12,6 +12,7 @@ using TensorSharp;
 using TensorSharp.Cuda;
 using TensorSharp.Cuda.Interop;
 using TensorSharp.GGML;
+using TensorSharp.Models;
 using Xunit;
 
 namespace InferenceWeb.Tests;
@@ -186,6 +187,36 @@ public sealed class WeightFileUploadTests : IDisposable
         finally
         {
             CudaQuantizedOps.ClearDeviceCache(allocator);
+        }
+    }
+
+    /// <summary>The runtime's load sends the routed experts with the other weights in one batch, and only those of the layers
+    /// the device runs: a layer whose experts run on the host (here <c>--n-cpu-moe 2</c>; the plan's own host layers take the
+    /// same test, IsExpertLayerOffloaded) keeps no device copy of them, every other layer holds its stacks before any step
+    /// ran.</summary>
+    [CudaFact(GgmlBackend = BackendType.GgmlCuda)]
+    public void TheLoadUploadsOnlyTheExpertsItsDevicesRun()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"ts-weight-files-moe-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        MoeCpuOffloadConfig.SetLayers(2);
+        try
+        {
+            string path = new Qwen35MoeSyntheticModelBuilder { Layers = 4, UniformWeightType = SyntheticGguf.GgmlType.BF16 }
+                .Write(Path.Combine(dir, "q35-moe.gguf"));
+            using var model = new Qwen35RuntimeModel(path, BackendType.GgmlCuda);
+            for (int layer = 0; layer < 4; layer++)
+            {
+                var stacks = model.LayerExpertStacksForTests(layer);
+                Assert.NotEmpty(stacks);
+                foreach ((IntPtr data, long bytes) in stacks)
+                    Assert.Equal(layer >= 2, GgmlBasicOps.HasResidentDeviceCopy(data, bytes));
+            }
+        }
+        finally
+        {
+            MoeCpuOffloadConfig.Reset();
+            try { Directory.Delete(dir, true); } catch (IOException) { }
         }
     }
 }
