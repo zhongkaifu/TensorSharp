@@ -6,7 +6,12 @@
 // hand-off and output counters around the prompt and around the decode steps. It reads the census by reflection so the same
 // source builds against trees that predate any counter (missing counters print as absent): run it from each tree and compare.
 //
-//   StageHandOffProbe MODEL [--backend cuda] [--stages 2] [--prompt P] [--decode D] [--repeats R] [--warm-prompt W] [--seed S]
+//   StageHandOffProbe MODEL [--backend cuda] [--stages 2] [--tp T] [--prompt P] [--decode D] [--repeats R] [--warm-prompt W] [--seed S]
+//                     [--deepseek-runtime]
+//
+// --tp T: T tensor-parallel ranks a stage (with --stages, the hybrid). --deepseek-runtime: a DeepSeek V4 / V4.1 GGUF loads as the
+// unified-runtime family (eng/validation/DeepSeekRuntimeHost's seam, set by reflection before the load) instead of the legacy
+// model. The census includes the tensor-parallel exchanges of GGML's ranked runs (RankExchanges, ... RankHostUpNs).
 //
 // Each repeat takes a fresh slot and its own pseudo-random prompt (no prefix reuse between repeats); one untimed warm-up
 // request of W prompt tokens and 8 decode steps runs first. Output lines (outputs belong in ignored artifacts/):
@@ -27,7 +32,7 @@ using TensorSharp.Runtime.Scheduling;
 
 if (args.Length < 1 || args[0].StartsWith("--", StringComparison.Ordinal))
 {
-    Console.Error.WriteLine("usage: StageHandOffProbe MODEL [--backend cuda] [--stages 2] [--prompt P] [--decode D] [--repeats R] [--warm-prompt W] [--seed S]");
+    Console.Error.WriteLine("usage: StageHandOffProbe MODEL [--backend cuda] [--stages 2] [--tp T] [--prompt P] [--decode D] [--repeats R] [--warm-prompt W] [--seed S] [--deepseek-runtime]");
     return 2;
 }
 string modelPath = args[0];
@@ -46,10 +51,15 @@ int stages = int.Parse(Arg("--stages", "2"), inv), promptTokens = int.Parse(Arg(
 int decodeSteps = int.Parse(Arg("--decode", "64"), inv), repeats = int.Parse(Arg("--repeats", "3"), inv);
 int warmPrompt = int.Parse(Arg("--warm-prompt", Math.Min(promptTokens, 256).ToString(inv)), inv), seed = int.Parse(Arg("--seed", "7"), inv);
 
-var placement = new ModelPlacementOptions { LayerSplitDegree = stages, LayerSplitRequested = stages > 1 };
+int tp = int.Parse(Arg("--tp", "1"), inv);
+if (args.Contains("--deepseek-runtime"))
+    (typeof(ModelBase).Assembly.GetType("TensorSharp.Models.DeepSeek4Architecture", throwOnError: true)!
+        .GetField("DescriptorBuildsTheRuntimeFamily", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
+        ?? throw new MissingFieldException("DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily")).SetValue(null, true);
+var placement = new ModelPlacementOptions { LayerSplitDegree = stages, LayerSplitRequested = stages > 1, TpDegree = tp };
 var load = Stopwatch.StartNew();
 using ModelBase model = ModelBase.Create(modelPath, backend, placement);
-Console.WriteLine(string.Create(inv, $"INFO loaded {Path.GetFileName(modelPath)} on {backend}, {stages} stage(s), in {load.Elapsed.TotalSeconds:F1} s"));
+Console.WriteLine(string.Create(inv, $"INFO loaded {Path.GetFileName(modelPath)} on {backend}, {stages} stage(s) x {tp} rank(s), in {load.Elapsed.TotalSeconds:F1} s"));
 if (model is not IUnifiedBatchModel unified || !unified.SupportsUnifiedBatching)
 {
     Console.Error.WriteLine($"{model.Config.Architecture} does not batch over slots (IUnifiedBatchModel)");
