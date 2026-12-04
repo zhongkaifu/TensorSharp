@@ -990,6 +990,7 @@ out of the mapping (56.9 s to ready, 129.3 GiB resident).
 | long decode (4K + 4K) | 41268, 40581, 40587, 41095 vs 44378, 42869, 40223, 40801; RSS 21.5 vs 24.3 | |
 | retention: 30 two-turn conversations | runtime reused every second turn (30 of 30), legacy 14 of 30; VRAM after 41088, 40327, 40725, 41241 vs 42162, 42309, 41627, 42207; RSS 21.8 vs 21.5 | (a12m, VM2) |
 | DSpark (drafter, --n-cpu-moe 2): concurrent requests | C=2 admitted at once: TTFT 0.67 / 0.67 s vs legacy 0.95 / 0.95, 30.9 vs 20.4 tok/s; peak 43646, 40559, 41409, 39495 vs 42088, 40359, 41687, 39717 (before: the second request waited, TTFT 11.8 s, GPU1 1142 MB free) | |
+| quality: paired NLL (wikitext-2, 20 x 4,608 tokens) vs the legacy's arm A | ppl 2.684071 vs 2.683904: ratio 1.00006, t = 0.06 (chunk max 0.0097), top-1 agreement 0.963 | |
 | prompt with host experts (--n-cpu-moe 2), vs s9j | pp512 400/405 vs 409/410 (x0.983), pp2048 474/466 vs 479/472 (x0.988); peak 39614, 40489, 40877, 36371 (legacy 40682, 41689, 40733, 36243) | |
 
 Host memory (S9-8): after load the runtime's anonymous memory is 1.87 GiB against the legacy's 0.42: the .NET GC heap 0.82 vs 0.04 (758 MB
