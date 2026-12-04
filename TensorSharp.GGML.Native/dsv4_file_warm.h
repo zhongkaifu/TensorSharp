@@ -49,6 +49,7 @@
 #pragma once
 
 #include "dsv4_exact_read.h"
+#include "tsg_load_page_cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -114,36 +115,10 @@ inline bool dsv4_host_expert_pin_requested(const char * value)
     return value && value[0] != '\0' && value[0] != '0';
 }
 
-// TS_DSV4_LOAD_DROP_CACHE policy for the weight upload: whether each consumed
-// chunk's page cache is released once the chunk is on the device.
-//   "0"   never drop (the behaviour before the automatic rule)
-//   other set value: atoi() != 0 drops, like before
-//   unset: drop only when the load cannot fit in the host allowance - the upload
-//          bytes, plus the host-mapped weights the later stages read, plus
-//          `headroom` - and keep the cache whenever the allowance is unknown (0).
-// Dropping unconditionally would make every reload of a GPU-resident checkpoint
-// cold, so the automatic rule only fires when the page cache would overflow.
-struct drop_cache_decision
-{
-    bool drop = false;
-    bool automatic = false;      // decided by the rule rather than by the variable
-    bool allowance_known = false;
-};
-
-inline drop_cache_decision decide_drop_cache(const char * value, uint64_t upload_bytes, uint64_t mapped_bytes,
-                                             uint64_t allowance, uint64_t headroom = 8 * file_warm_gib)
-{
-    drop_cache_decision d;
-    d.allowance_known = allowance > 0;
-    if (value && *value)
-    {
-        d.drop = std::atoi(value) != 0;
-        return d;
-    }
-    d.automatic = true;
-    d.drop = allowance > 0 && upload_bytes + mapped_bytes + headroom > allowance;
-    return d;
-}
+// TS_DSV4_LOAD_DROP_CACHE policy for the weight upload: the shared rule (tsg_load_page_cache.h), with the legacy's
+// variable as its override value.
+using tsg_files::drop_cache_decision;
+using tsg_files::decide_drop_cache;
 
 inline std::string describe_drop_cache(const drop_cache_decision & d, uint64_t upload_bytes, uint64_t mapped_bytes,
                                        uint64_t allowance, uint64_t headroom = 8 * file_warm_gib)

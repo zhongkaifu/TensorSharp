@@ -21,10 +21,10 @@
 // Page cache: a job's file pages are dropped once its bytes are on the device exactly when the upload, plus the host-
 // mapped bytes the model reads afterwards (host-only tables, host experts: the caller's `mapped_bytes`), plus 8 GiB do
 // not fit the host's memory allowance (the cgroup limit; page cache is charged to it), and kept otherwise and whenever
-// the allowance is unknown: the legacy loader's rule (dsv4_file_warm.h decide_drop_cache), without its variable.
+// the allowance is unknown: the legacy loader's rule (tsg_load_page_cache.h), without its variable.
 #include "ggml_ops_internal.h"
-#include "dsv4_exact_read.h"
-#include "dsv4_file_warm.h"
+#include "tsg_file_reads.h"
+#include "tsg_load_page_cache.h"
 #include "ggml_h3_weight_upload.h"
 #if defined(TSG_GGML_USE_CUDA)
 #include "ggml_ops_dit_offload.h"
@@ -43,9 +43,21 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(_WIN32)
+#include <string>
+#endif
 
 #if defined(__linux__)
 #include <fcntl.h>
+#endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 using namespace tsg;
@@ -110,6 +122,24 @@ namespace
             }
         }
     };
+
+    // A model file opened for reading. The managed side hands UTF-8 paths: on Windows they are widened (fopen would read
+    // them in the ANSI code page), with the extended-length prefix past MAX_PATH.
+    FILE* open_for_reading(const char* utf8)
+    {
+#if defined(_WIN32)
+        const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, nullptr, 0);
+        if (n <= 1) return nullptr;
+        std::wstring wide(static_cast<std::size_t>(n), L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, &wide[0], n) != n) return nullptr;
+        wide.resize(static_cast<std::size_t>(n) - 1);
+        if (wide.size() >= 248 && wide.size() > 2 && wide[1] == L':' && wide.compare(0, 4, L"\\\\?\\") != 0)
+            wide.insert(0, L"\\\\?\\");
+        return _wfopen(wide.c_str(), L"rb");
+#else
+        return std::fopen(utf8, "rb");
+#endif
+    }
 
     // The host's memory allowance (the cgroup limit, else physical memory), 0 when unknown.
     std::uint64_t host_allowance()
@@ -270,8 +300,16 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
         });
 
         const std::uint64_t allowance = host_allowance();
-        const tsg_dsv4::drop_cache_decision drop = tsg_dsv4::decide_drop_cache(nullptr, file_bytes,
+        tsg_files::drop_cache_decision drop = tsg_files::decide_drop_cache(nullptr, file_bytes,
             mapped_bytes > 0 ? static_cast<std::uint64_t>(mapped_bytes) : 0, allowance);
+#if !defined(__linux__)
+        // Only Linux drops a range's page cache (posix_fadvise DONTNEED): elsewhere the uploaded pages stay cached, and the
+        // OS gives them up under pressure as any clean page (macOS has whole-descriptor F_NOCACHE only; Windows none here).
+        const bool exceeds = drop.drop;
+        drop.drop = false;
+#else
+        const bool exceeds = drop.drop;
+#endif
 
         const auto begin = std::chrono::steady_clock::now();
         int readers = std::max(1, std::min(threads > 0 ? threads : 16, static_cast<int>(std::max<std::size_t>(jobs.size(), 1))));
@@ -298,23 +336,23 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
                     {
                         const Job& j = jobs[i];
                         FILE*& f = files[static_cast<std::size_t>(j.path)];
-                        if (f == nullptr && (f = std::fopen(paths[j.path], "rb")) == nullptr)
+                        if (f == nullptr && (f = open_for_reading(paths[j.path])) == nullptr)
                         {
                             fail(std::string(name) + ": cannot open " + paths[j.path] + " (" + std::strerror(errno) + ")");
                             break;
                         }
                         if (staging.size() < j.length) staging.resize(j.length);
                         const Upload& u = uploads[j.upload];
-                        const auto read = tsg_dsv4::read_range_exact(staging.data(), j.length, j.file_offset,
+                        const auto read = tsg_files::read_range_exact(staging.data(), j.length, j.file_offset,
                             [&](std::uint64_t offset, void* data, std::size_t length)
                             {
 #if defined(_WIN32)
-                                return tsg_dsv4::fread_at(f, offset, data, length);
+                                return tsg_files::fread_at(f, offset, data, length);
 #else
-                                return tsg_dsv4::pread_at(fileno(f), offset, data, length);
+                                return tsg_files::pread_at(fileno(f), offset, data, length);
 #endif
                             },
-                            [&](const tsg_dsv4::exact_read_retry& retry)
+                            [&](const tsg_files::exact_read_retry& retry)
                             {
                                 std::fprintf(stderr, "[%s] read retry %u/5 in %s at offset %llu: errno=%d (%s)\n", name,
                                     retry.number, paths[j.path], static_cast<unsigned long long>(retry.offset), retry.error,
@@ -323,7 +361,7 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
                         if (!read.ok)
                         {
                             fail(std::string(name) + ": " + paths[j.path] + ": " +
-                                tsg_dsv4::exact_read_failure(read, j.length, j.file_offset));
+                                tsg_files::exact_read_failure(read, j.length, j.file_offset));
                             break;
                         }
                         ggml_backend_tensor_set(u.tensor, staging.data(), j.tensor_offset, j.length);
@@ -380,7 +418,7 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
                 jobs.empty() ? 0 : readers, drop.drop ? "dropped" : "kept",
                 static_cast<double>(file_bytes) / static_cast<double>(std::uint64_t{1} << 30),
                 static_cast<double>(std::max<std::int64_t>(mapped_bytes, 0)) / static_cast<double>(std::uint64_t{1} << 30),
-                !drop.allowance_known ? "against an unknown" : drop.drop ? "exceed" : "fit",
+                !drop.allowance_known ? "against an unknown" : exceeds ? "exceed" : "fit",
                 static_cast<double>(allowance) / static_cast<double>(std::uint64_t{1} << 30));
             std::fflush(stderr);
         }
