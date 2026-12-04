@@ -38,7 +38,7 @@
   <table class="ref-table">
     <thead><tr><th>Flag</th><th>Description</th></tr></thead>
     <tbody>
-      <tr><td><code>--model &lt;path&gt;</code></td><td>Path to a GGUF model file (required).</td></tr>
+      <tr><td><code>--model &lt;path&gt;</code></td><td>Checkpoint path (required). Pass the first shard of a split GGUF. For supported Qwen4 Safetensors, pass a local snapshot directory, index or indexed shard. <a href="models-text.html#qwen4-safetensors">Qwen4 setup</a>.</td></tr>
       <tr><td><code>--input &lt;path&gt;</code></td><td>Text file containing the user prompt.</td></tr>
       <tr><td><code>--input-jsonl &lt;path&gt;</code></td><td>JSONL file with batch requests (one JSON per line).</td></tr>
       <tr><td><code>--multi-turn-jsonl &lt;path&gt;</code></td><td>JSONL for multi-turn chat simulation with KV-cache reuse.</td></tr>
@@ -125,7 +125,7 @@
   <table class="ref-table">
     <thead><tr><th>Flag</th><th>Description</th></tr></thead>
     <tbody>
-      <tr><td><code>--model &lt;path&gt;</code></td><td>GGUF file to host. Required at startup; a model-less process cannot select a GGUF through <code>/api/models/load</code>.</td></tr>
+      <tr><td><code>--model &lt;path&gt;</code></td><td>Model checkpoint to host (required for inference). Pass a GGUF file or a supported <a href="models-text.html#qwen4-safetensors">Qwen4 Safetensors snapshot directory, index or indexed shard</a>. A model-less process cannot select a local checkpoint through <code>/api/models/load</code>.</td></tr>
       <tr><td><code>--mmproj &lt;path|none&gt;</code></td><td>Explicit multimodal projector: an mmproj GGUF or, for the Gemma 4 family (DiffusionGemma included), a Hugging Face <code>.safetensors</code> vision-tower shard. A bare file name is resolved next to the model; <code>none</code> disables it. The server does not auto-detect it.</td></tr>
       <tr><td><code>--chat-template-file &lt;path&gt;</code></td><td>Jinja chat template that replaces the <code>--model</code> GGUF's <code>tokenizer.chat_template</code> (requires <code>--model</code>; not with <code>--embeddings</code>). Parsed at startup; applies to the <code>--model</code> file only, so a model loaded later through <code>/api/models/load</code> keeps its own template. See <a href="http-api.html#client-tool-loops">agent clients</a>.</td></tr>
       <tr><td><code>--embeddings</code> · <code>--embedding-threads &lt;N&gt;</code> · <code>--embedding-context-size &lt;N&gt;</code></td><td>Host a GGUF embedding encoder instead of a chat model (<code>/v1/embeddings</code>, <code>/api/embed</code>). Requires <code>--model</code>, forbids <code>--mmproj</code>, and runs on <code>cpu</code>, <code>ggml_cpu</code>, <code>ggml_metal</code> or <code>ggml_cuda</code>; the chat, Jev, image and video routes answer 400 in this mode, and an explicit <code>--backend</code> the machine lacks exits 2. See <a href="embeddings.html">Embeddings</a>.</td></tr>

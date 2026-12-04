@@ -390,7 +390,7 @@ option names carefully.
 
 | Option | Description |
 |---|---|
-| `--model <path>` | Path to a GGUF model file (required) |
+| `--model <path>` | Model checkpoint (required). For split GGUF, pass the first shard. For Qwen4 BF16 or ModelOpt NVFP4 Safetensors, pass the local snapshot directory, index or an indexed shard. [Qwen4 setup](docs/models/qwen4.md#hugging-face-safetensors) |
 | `--input <path>` | Text file containing the user prompt |
 | `--input-jsonl <path>` | JSONL file with batch requests (one JSON per line) |
 | `--multi-turn-jsonl <path>` | JSONL file for multi-turn chat simulation with KV cache reuse |
@@ -782,7 +782,7 @@ Running `TensorSharp.Server.Host` (`dotnet TensorSharp.Server.Host/bin/TensorSha
 
 | Option | Description |
 |---|---|
-| `--model <path>` | GGUF file to host (required for inference; when other options are passed without it, the server starts but `/api/models/load` will report no hosted model) |
+| `--model <path>` | Model checkpoint to host. For split GGUF, pass the first shard. For Qwen4 BF16 or ModelOpt NVFP4 Safetensors, pass the local snapshot directory, index or an indexed shard. Required for inference. With other options the server can start without it, and `/api/models/load` reports that no model is hosted. [Qwen4 setup](docs/models/qwen4.md#hugging-face-safetensors) |
 | `--mmproj <path>` | Multimodal projector: an mmproj GGUF, or — for the Gemma 4 family — a HuggingFace `.safetensors` shard holding the vision tower, for checkpoints published without an mmproj (DiffusionGemma's `model-00011-of-00011.safetensors`). Resolved relative to the model directory when only a filename is given; pass `none` to disable. Requires `--model`. A configured projector's download entry is skipped when `--mmproj` is given on the command line. |
 | `--chat-template-file <path>` | Jinja chat template that replaces the `--model` GGUF's `tokenizer.chat_template`, same spelling and meaning as on the CLI. Read and parsed at startup; a missing, empty or unparsable file is a configuration error (exit 1). Applies to the `--model` file only (a model loaded later through `/api/models/load` keeps its own template, and the load says so), so it requires `--model`; not with `--embeddings`. A config file can name it as `"chat-template-file"`, including as a download entry (`{"path": ..., "urls": [...]}`). Only the template text changes: the output parser, the tool-call format and BOS handling stay the model family's. See [Agent clients that run their own tools](TensorSharp.Server.Host/API_EXAMPLES.md#agent-clients-that-run-their-own-tools-pi-codex-opencode). |
 | `--embeddings` | Host a supported GGUF embedding encoder instead of a chat model (see [Embedding service](#embedding-service)). Requires `--model`; EmbeddingGemma 2 accepts `--mmproj` for media and backends `cpu`, `mlx`, `cuda`, `ggml_cpu`, `ggml_metal`, or `ggml_cuda`. BERT/XLM-R use CPU or GGML backends. The generation routes — chat, Responses, Ollama, `/v1/systemone`, and `/api/image-generate`, `/api/image-edit` and `/api/video-generate` with their `/stream` forms — answer 400 `This server hosts an embedding model. Use /v1/embeddings or /api/embed.` An explicit `--backend` this machine does not have exits 2 with `error: model load refused: Backend 'X' is not supported on this machine.` |

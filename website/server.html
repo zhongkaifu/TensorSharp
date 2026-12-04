@@ -16,7 +16,7 @@
 <main class="content" id="content">
   <div class="breadcrumb"><a href="index.html">Home</a> › Server &amp; Web UI</div>
   <h1>Server &amp; Web UI</h1>
-  <p class="lede"><code>TensorSharp.Server.Host</code> (built on the <code>TensorSharp.Server</code> library) is an ASP.NET Core app that hosts a single GGUF model and exposes a browser chat UI plus Ollama- and OpenAI-compatible REST APIs on the same port. The continuous-batching engine handles concurrency.</p>
+  <p class="lede"><code>TensorSharp.Server.Host</code> (built on the <code>TensorSharp.Server</code> library) is an ASP.NET Core app that hosts a single model checkpoint and exposes a browser chat UI plus Ollama- and OpenAI-compatible REST APIs on the same port. The continuous-batching engine handles concurrency.</p>
   <nav aria-label="Reading path"><ol>
     <li><a href="#start">Start a local server</a></li>
     <li><a href="#use">Use the browser or an API</a></li>
@@ -245,7 +245,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --host 127.0.0.1 
   <table>
     <thead><tr><th>Option</th><th>Description</th></tr></thead>
     <tbody>
-      <tr><td><code>--model &lt;path&gt;</code></td><td>GGUF file to host (required for inference).</td></tr>
+      <tr><td><code>--model &lt;path&gt;</code></td><td>Model checkpoint to host (required for inference). Pass a GGUF file or a supported <a href="models-text.html#qwen4-safetensors">Qwen4 Safetensors snapshot directory, index or indexed shard</a>.</td></tr>
       <tr><td><code>--mmproj &lt;path|none&gt;</code></td><td>Explicit multimodal projector: an mmproj GGUF, or — for the Gemma 4 family, DiffusionGemma included — a HuggingFace <code>.safetensors</code> shard holding the vision tower (<code>diffusiongemma-26B-A4B-it</code> is published without an mmproj). A bare filename resolves next to the model; pass <code>none</code> to disable it. Requires <code>--model</code>; there is no automatic projector scan.</td></tr>
       <tr><td><code>--embeddings</code> · <code>--embedding-threads &lt;N&gt;</code> · <code>--embedding-context-size &lt;N&gt;</code></td><td>Host a GGUF embedding encoder instead of a chat model (see <a href="#embeddings">Embedding service</a>); requires <code>--model</code>. Snowflake/MiniLM support <code>cpu</code>, <code>ggml_cpu</code>, <code>ggml_metal</code> and <code>ggml_cuda</code>; EmbeddingGemma 2 additionally implements direct <code>cuda</code>/<code>mlx</code> and accepts media through a matching <code>--mmproj</code>. Vulkan embeddings are unimplemented; availability does not establish all-backend media quality or performance parity. The generation routes (chat, Responses, Ollama, <code>/v1/systemone</code>, and <code>/api/image-generate</code>, <code>/api/image-edit</code>, <code>/api/video-generate</code> with their <code>/stream</code> forms) answer 400 <code>This server hosts an embedding model. Use /v1/embeddings or /api/embed.</code>; an explicit <code>--backend</code> this machine does not have exits 2 with <code>error: model load refused: Backend 'X' is not supported on this machine.</code> The other two set the encoder's CPU threads and its maximum tokens per input, and require <code>--embeddings</code>.</td></tr>
       <tr><td><code>--backend &lt;type&gt;</code></td><td>Default backend: <code>cpu</code>, <code>cuda</code>, <code>mlx</code>, <code>ggml_cpu</code>, <code>ggml_metal</code>, <code>ggml_cuda</code>, <code>ggml_vulkan</code> (default: <code>ggml_metal</code> on macOS, <code>ggml_cpu</code> elsewhere; env <code>BACKEND</code>).</td></tr>

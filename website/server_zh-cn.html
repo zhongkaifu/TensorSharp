@@ -16,7 +16,7 @@
 <main class="content" id="content">
   <div class="breadcrumb"><a href="index_zh-cn.html">首页</a> › 服务器与 Web UI</div>
   <h1>服务器与 Web UI</h1>
-  <p class="lede"><code>TensorSharp.Server.Host</code>（基于 <code>TensorSharp.Server</code> 库）是一个 ASP.NET Core 应用，托管单个 GGUF 模型，并在同一端口上暴露浏览器聊天 UI 以及兼容 Ollama 和 OpenAI 的 REST API。连续批处理引擎负责并发。</p>
+  <p class="lede"><code>TensorSharp.Server.Host</code>（基于 <code>TensorSharp.Server</code> 库）是一个 ASP.NET Core 应用，托管单个模型检查点，并在同一端口上暴露浏览器聊天 UI 以及兼容 Ollama 和 OpenAI 的 REST API。连续批处理引擎负责并发。</p>
   <nav aria-label="页面阅读路线"><ol>
     <li><a href="#start">启动本地服务器</a></li>
     <li><a href="#use">使用浏览器或 API</a></li>
@@ -245,7 +245,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --host 127.0.0.1 
   <table>
     <thead><tr><th>选项</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td><code>--model &lt;path&gt;</code></td><td>要托管的 GGUF 文件（推理必需）。</td></tr>
+      <tr><td><code>--model &lt;path&gt;</code></td><td>待托管的模型检查点（推理必需）。可传入 GGUF 文件，或受支持的 <a href="models-text_zh-cn.html#qwen4-safetensors">Qwen4 Safetensors 快照目录、索引或索引内的分片</a>。</td></tr>
       <tr><td><code>--mmproj &lt;path|none&gt;</code></td><td>显式多模态投影器：mmproj GGUF；对 Gemma 4 家族（包括 DiffusionGemma）也可以是存放视觉塔的 HuggingFace <code>.safetensors</code> 分片（<code>diffusiongemma-26B-A4B-it</code> 没有发布 mmproj）。只写文件名时相对于模型目录解析；传 <code>none</code> 可禁用。需要 <code>--model</code>；不会自动扫描投影器。</td></tr>
       <tr><td><code>--embeddings</code> · <code>--embedding-threads &lt;N&gt;</code> · <code>--embedding-context-size &lt;N&gt;</code></td><td>托管 GGUF 嵌入编码器而不是聊天模型（见<a href="#embeddings">嵌入服务</a>）；需要 <code>--model</code>。Snowflake/MiniLM 支持 <code>cpu</code>、<code>ggml_cpu</code>、<code>ggml_metal</code> 与 <code>ggml_cuda</code>；EmbeddingGemma 2 还实现了直连 <code>cuda</code>/<code>mlx</code>，并可通过匹配的 <code>--mmproj</code> 接收媒体。Vulkan 嵌入尚未实现；实现可用不代表所有后端的媒体质量或性能已验证一致。生成类路由（聊天、Responses、Ollama、<code>/v1/systemone</code>，以及 <code>/api/image-generate</code>、<code>/api/image-edit</code>、<code>/api/video-generate</code> 与它们的 <code>/stream</code> 形式）返回 400 <code>This server hosts an embedding model. Use /v1/embeddings or /api/embed.</code>；显式指定本机没有的 <code>--backend</code> 时以退出码 2 结束，并打印 <code>error: model load refused: Backend 'X' is not supported on this machine.</code>。后两个参数设置编码器的 CPU 线程数与每条输入的最大 token 数，且需要 <code>--embeddings</code>。</td></tr>
       <tr><td><code>--backend &lt;type&gt;</code></td><td>默认后端：<code>cpu</code>、<code>cuda</code>、<code>mlx</code>、<code>ggml_cpu</code>、<code>ggml_metal</code>、<code>ggml_cuda</code>、<code>ggml_vulkan</code>（默认：macOS 上为 <code>ggml_metal</code>，其他平台为 <code>ggml_cpu</code>；环境变量 <code>BACKEND</code>）。</td></tr>

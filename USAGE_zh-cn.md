@@ -334,7 +334,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --backend cu
 
 | 参数 | 说明 |
 |---|---|
-| `--model <path>` | GGUF 模型文件路径（必填） |
+| `--model <path>` | 模型检查点路径（必填）。分片 GGUF 指向第一片。Qwen4 BF16 或 ModelOpt NVFP4 Safetensors 指向本地快照目录、索引文件或索引内的分片。详见 [Qwen4 用法](docs/models/qwen4_zh-cn.md#hugging-face-safetensors)。 |
 | `--input <path>` | 包含用户提示词的文本文件 |
 | `--input-jsonl <path>` | JSONL 批量请求文件（每行一个 JSON） |
 | `--multi-turn-jsonl <path>` | 用于多轮对话模拟（含 KV 缓存复用）的 JSONL 文件 |
@@ -676,7 +676,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
 - 多轮聊天
 - 推理或回答过程中可发送新指令中断并调整回复；**停止** 可单独中止而不发送消息
 - 每个浏览器 Tab 独立的会话：每个 Tab 拥有自己的对话历史；KV block 由推理引擎统一管理
-- 通过 `--model` 显式托管单个 GGUF 模型
+- 通过 `--model` 显式托管单个模型检查点
 - 在需要时通过 `--mmproj` 显式托管多模态投影器
 - 完整上传文本和 PDF 文档，并可上传图像、视频和音频进行多模态推理（默认单文件上限 500 MB，见 `--upload-max-mb`）
 - 思维链/推理模式切换
@@ -703,7 +703,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
 
 | 参数 | 说明 |
 |---|---|
-| `--model <path>` | 需要托管的 GGUF 文件（推理时必填；如传入了其他参数但未指定该项，服务仍可启动，但 `/api/models/load` 会报告未加载模型） |
+| `--model <path>` | 待托管的模型检查点。分片 GGUF 指向第一片。Qwen4 BF16 或 ModelOpt NVFP4 Safetensors 指向本地快照目录、索引文件或索引内的分片。推理时必填。仅传入其他参数时服务仍可启动，`/api/models/load` 会报告未加载模型。详见 [Qwen4 用法](docs/models/qwen4_zh-cn.md#hugging-face-safetensors)。 |
 | `--mmproj <path>` | 多模态投影器：mmproj GGUF；对 Gemma 4 家族也可以是保存视觉塔的 HuggingFace `.safetensors` 分片，用于没有发布 mmproj 的检查点（DiffusionGemma 的 `model-00011-of-00011.safetensors`）。仅给文件名时按模型目录解析；传 `none` 可显式禁用。需要先指定 `--model`。命令行上给出 `--mmproj` 时，配置文件里投影器的下载条目会被跳过。 |
 | `--chat-template-file <path>` | 用 Jinja 聊天模板替换 `--model` GGUF 的 `tokenizer.chat_template`，写法与含义同 CLI。启动时读取并解析；文件不存在、为空或无法解析属于配置错误（退出码 1）。只作用于 `--model` 指定的文件（之后通过 `/api/models/load` 加载的模型保留自己的模板，加载时会说明），因此需要 `--model`；不能与 `--embeddings` 同用。配置文件中写作 `"chat-template-file"`，也可以是下载条目（`{"path": ..., "urls": [...]}`）。只有模板文本改变：输出解析器、工具调用格式和 BOS 处理仍沿用该模型族的。见[自带工具的智能体客户端](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#自带工具的智能体客户端picodexopencode)。 |
 | `--embeddings` | 托管 BERT/XLM-R GGUF 嵌入编码器而不是聊天模型（见[嵌入服务](#嵌入服务)）。需要 `--model`，且不接受 `--mmproj`；后端为 `cpu`、`ggml_cpu`、`ggml_metal` 或 `ggml_cuda`。生成类路由——聊天、Responses、Ollama、`/v1/systemone`，以及 `/api/image-generate`、`/api/image-edit`、`/api/video-generate` 与它们的 `/stream` 形式——返回 400 `This server hosts an embedding model. Use /v1/embeddings or /api/embed.`。显式指定本机没有的 `--backend` 时以退出码 2 结束，并打印 `error: model load refused: Backend 'X' is not supported on this machine.` |
