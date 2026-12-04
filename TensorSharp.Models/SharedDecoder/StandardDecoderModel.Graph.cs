@@ -411,6 +411,33 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>
+        /// A request's slot finds no room: the graphs a block drafter's cache keeps past <see cref="MinDrafterGraphCacheEntries"/> a
+        /// stage go (the least recently run first), their compute memory with them - the cache grows into a device's spare room,
+        /// and a slot outranks the replays it buys (a second DSpark request at once on V4.1's 4 A40s had found its stage 880 MB
+        /// short). Returns the graphs dropped; nothing without a drafter.
+        /// </summary>
+        private int ReleaseDrafterGraphs()
+        {
+            if (!HasDFlash) return 0;
+            int dropped = 0;
+            var counts = new Dictionary<int, int>();
+            foreach (CachedGraph entry in _graphCache.Values) counts[entry.Stage] = counts.GetValueOrDefault(entry.Stage) + 1;
+            for (LinkedListNode<(ulong, ulong)> node = _graphLru.Last; node != null;)
+            {
+                LinkedListNode<(ulong, ulong)> newer = node.Previous;
+                int stage = _graphCache[node.Value].Stage;
+                if (counts[stage] > MinDrafterGraphCacheEntries)
+                {
+                    counts[stage]--;
+                    EvictGraph(node);
+                    dropped++;
+                }
+                node = newer;
+            }
+            return dropped;
+        }
+
         /// <summary>The current stage's device's free bytes past the memory budget's headroom and reservations
         /// (<see cref="GpuMemoryBudget.SpareBytes"/>); long.MaxValue where the backend keeps no device budget
         /// (<see cref="GpuMemoryBudget.AppliesTo"/>) or the device cannot be read.</summary>

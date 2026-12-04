@@ -635,6 +635,27 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         Assert.InRange(plain, 9, 32);
     }
 
+    /// <summary>
+    /// A request's slot outranks the graphs a block drafter's cache keeps: with the device short of room for another slot, the
+    /// cache drops to its minimum (8 a stage) before the request is told to wait (ggml_metal, the device's reading stood in for).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void ASlotShortOfRoomReleasesTheDraftersCachedGraphs()
+    {
+        using StandardDecoderModel model = Create("v41", DeepSeekGoldens.V41Drafter, BackendType.GgmlMetal, _dir);
+        int[] text = DeepSeekGoldens.Tokens(32, 0x5EED11u);
+        ForcedSpeculation(model, Prompts[0], text, "warm", logits: false);
+        int warm = model.CachedGraphsForTests(0);
+        var unified = (IUnifiedBatchModel)model;
+        unified.EnsureSequenceSlot("held", 64);   // takes the pooled slot the warm request left
+        model.DeviceMemoryProbe = () => (0, 48L << 30);
+        Assert.Throws<SequenceSlotUnavailableException>(() => unified.EnsureSequenceSlot("next", 64));
+        int after = model.CachedGraphsForTests(0);
+        output.WriteLine($"cached graphs {warm} after a DSpark request, {after} once a slot found no room");
+        Assert.True(warm > 8, $"the request cached {warm} graphs");
+        Assert.Equal(8, after);
+    }
+
     [GgmlFact(BackendType.GgmlCpu)]
     public void DsparkStepsReplayTheirGraphsOnGgmlCpu() => StepsReplay(BackendType.GgmlCpu, 1);
 
