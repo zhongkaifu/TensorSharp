@@ -1668,9 +1668,19 @@ static ggml_backend_buffer_t tsg_cuda_rows_buffer(ggml_backend_t backend, int de
 static void tsg_cuda_rows_buffer_release(int device, ggml_backend_buffer_t buffer)
 {
     std::lock_guard<std::mutex> lk(tsg_cuda_rows_pool_mu);
-    int mine = 0;
-    for (const auto & e : tsg_cuda_rows_pool) mine += e.first == device;
+    int mine = 0, smallest = -1;
+    for (size_t i = 0; i < tsg_cuda_rows_pool.size(); i++)
+    {
+        if (tsg_cuda_rows_pool[i].first != device) continue;
+        mine++;
+        if (smallest < 0 || ggml_backend_buffer_get_size(tsg_cuda_rows_pool[i].second)
+                                < ggml_backend_buffer_get_size(tsg_cuda_rows_pool[size_t(smallest)].second))
+            smallest = int(i);
+    }
     if (mine < 16) { tsg_cuda_rows_pool.emplace_back(device, buffer); return; }
+    // Full: the smallest goes (a prompt's rows grow, and kept small buffers would make every larger one a new allocation).
+    if (ggml_backend_buffer_get_size(tsg_cuda_rows_pool[size_t(smallest)].second) < ggml_backend_buffer_get_size(buffer))
+        std::swap(tsg_cuda_rows_pool[size_t(smallest)].second, buffer);
     ggml_backend_buffer_free(buffer);
 }
 
@@ -1813,6 +1823,7 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
     const bool staged = !l->peer;
     if (staged && l->staging_bytes < bytes)
     {
+        const size_t had = l->staging_bytes;
         if (l->staging != nullptr)
         {
             if (l->consumed_recorded) { CUDA_CHECK(cudaSetDevice(dst_device)); CUDA_CHECK(cudaEventSynchronize(l->consumed)); }
@@ -1820,7 +1831,9 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
             l->staging = nullptr;
             l->staging_bytes = 0;
         }
-        const size_t size = (bytes + (size_t(1) << 20) - 1) & ~((size_t(1) << 20) - 1);
+        // Doubled (at least): a page-locked free waits for every device, and a prompt's growing rows otherwise paid it often.
+        const size_t want = std::max(bytes, 2 * had);
+        const size_t size = (want + (size_t(1) << 20) - 1) & ~((size_t(1) << 20) - 1);
         CUDA_CHECK(cudaSetDevice(src_device));
         CUDA_CHECK(cudaHostAlloc(&l->staging, size, cudaHostAllocPortable));
         l->staging_bytes = size;

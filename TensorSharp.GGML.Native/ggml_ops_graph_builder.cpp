@@ -54,6 +54,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -4280,7 +4281,39 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
                     plan.extra_out.push_back({ leaf.tensor, leaf.data, leaf.bytes });
             plan_ptrs[static_cast<std::size_t>(r)] = &plan;
         }
-        if (!tsg::tp_execute_plans(plan_ptrs.data(), nranks)) return 0;
+        // Whole-layer stages (a pipelined prompt's wavefront: one segment a graph, nothing summed between the devices): each
+        // device's graph is submitted from a thread of its own. From one thread, a stage graph with more kernels than a
+        // device's launch queue holds kept the host waiting in cudaLaunchKernel on that device while the next stage's device
+        // had nothing yet (nsys, a 4K V4.1 prompt over four A40s: 2.75 s of 5.3 s in launches, the devices taking turns).
+        bool stages = nranks > 1 && g_backend_type == BACKEND_TYPE_CUDA;
+        for (int r = 0; r < nranks && stages; r++)
+        {
+            auto* g = static_cast<TsgGraph*>(handles[r]);
+            stages = plans[static_cast<std::size_t>(r)].seg_end.size() == 1 && g->tp_partials.empty() && g->host_moe.empty();
+        }
+        if (stages)
+        {
+            std::vector<std::string> errors(static_cast<std::size_t>(nranks));
+            std::vector<char> done(static_cast<std::size_t>(nranks), 0);
+            std::vector<std::thread> threads;
+            threads.reserve(static_cast<std::size_t>(nranks));
+            for (int r = 0; r < nranks; r++)
+                threads.emplace_back([&, r]()
+                {
+                    ScopedRank scope(base + r);
+                    tsg::TpRankPlan* one = plan_ptrs[static_cast<std::size_t>(r)];
+                    if (tsg::tp_execute_plans(&one, 1)) done[static_cast<std::size_t>(r)] = 1;
+                    else errors[static_cast<std::size_t>(r)] = tsg::g_last_error;
+                });
+            for (std::thread& t : threads) t.join();
+            for (int r = 0; r < nranks; r++)
+                if (!done[static_cast<std::size_t>(r)])
+                {
+                    set_last_error("stage " + std::to_string(r) + ": " + errors[static_cast<std::size_t>(r)]);
+                    return 0;
+                }
+        }
+        else if (!tsg::tp_execute_plans(plan_ptrs.data(), nranks)) return 0;
         for (int r = 0; r < nranks; r++)
         {
             auto* g = static_cast<TsgGraph*>(handles[r]);
