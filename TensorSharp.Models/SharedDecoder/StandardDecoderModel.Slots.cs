@@ -545,8 +545,8 @@ namespace TensorSharp.Models
         }
 
         /// <summary>What the device lacks for <paramref name="needBytes"/> beside its headroom and the bytes reserved on it,
-        /// after the kept graph arenas are released and then the idle slots' device copies dropped (0 when it fits or is not
-        /// measured).</summary>
+        /// after the kept graph arenas are released, then the idle slots' device copies dropped, then the graphs a block drafter's
+        /// cache keeps past each stage's minimum (0 when it fits or is not measured).</summary>
         private long DeviceDeficit(long needBytes)
         {
             if (needBytes <= 0 || DeviceMemoryProbe() is not { } memory) return 0;
