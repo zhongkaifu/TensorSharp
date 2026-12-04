@@ -308,9 +308,9 @@ body[data-page="index"] #books { margin-top: 42px; }
 body[data-page="index"] .book-card { border-color: var(--border); background: var(--bg-soft); }
 
 /* ---------- Book ---------- */
-.books-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin: 22px 0 36px; }
+.books-grid { display: grid; grid-template-columns: 1fr; gap: 20px; margin: 22px 0 36px; }
 .book-card {
-  display: flex; flex-direction: column; gap: 24px; min-width: 0; padding: 26px;
+  display: flex; flex-direction: row; gap: 24px; min-width: 0; padding: 26px;
   border: 1px solid color-mix(in srgb, #0891b2 38%, var(--border)); border-radius: 18px;
   background: linear-gradient(150deg, color-mix(in srgb, #06b6d4 8%, var(--surface)), var(--surface));
 }
@@ -541,7 +541,7 @@ a.card:hover { border-color: var(--accent); text-decoration: none; transform: tr
   .home-feature-grid, .home-runtime-grid, .home-doc-grid { grid-template-columns: 1fr; }
   .home-feature, .home-path, .home-runtime-card { padding: 18px; }
   .model-overview { padding: 18px; }
-  .books-grid { grid-template-columns: 1fr; }
+  .book-card { flex-direction: column; }
   .shots-grid { grid-template-columns: 1fr; }
   .book-spotlight, .book-hero { grid-template-columns: 1fr; gap: 22px; padding: 22px; }
   .book-spotlight .book-cover-link { max-width: 160px; }

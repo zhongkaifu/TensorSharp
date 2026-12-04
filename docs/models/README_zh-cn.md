@@ -34,6 +34,7 @@
 | [Gemma 4](gemma4_zh-cn.md) | 文本、图像、视频、音频 | 文本 | 条件支持：媒体输入需要匹配投影器。可从 E4B Q8_0 原生 GGML 路径开始。 |
 | [Qwen 3.5 / 3.6 / 3.8 27B](qwen35_zh-cn.md) | 文本、图像、视频 | 文本 | 条件支持：NextN 需要保留草稿块的 GGUF；核对变体与后端。 |
 | [Qwen3-VL](qwen3vl_zh-cn.md) | 文本、图像、视频 | 文本 | 条件支持：媒体输入需要匹配的投影器（含 DeepStack 合并器）；媒体提示以整图前向运行。 |
+| [Qwen4-35B-A3B](qwen4_zh-cn.md) | 文本、图像、采样视频 | 文本 | 提供固定版本的 Metal UD-Q4_K_XL 与 CUDA UD-IQ4_XS 预设，内嵌 NextN MTP（`--spec`）；模型/设备与图像准确率的验证边界见卡片。 |
 | [Qwen 3.8 Flash Next](qwen38-flash-next_zh-cn.md) | 文本、图像、视频 | 文本 | 条件支持：内存放置、张量并行及独立 MTP 头取决于量化与后端。 |
 | [Bonsai2 27B](bonsai2_zh-cn.md) | 文本；图像需投影器 | 文本 | 条件支持：仅单设备 GGML。已记录的 Metal 与有限 CPU 检查不能覆盖其他设备。 |
 | [GPT OSS](gptoss_zh-cn.md) | 文本 | 文本 | 已实现：显式思考模式与工具。投机解码使用 n-gram 草稿或独立的 gpt-oss-20b DFlash 块级草稿器；后端与缓存要求见卡片。 |

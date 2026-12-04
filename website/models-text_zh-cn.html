@@ -149,6 +149,28 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/Qw
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --backend ggml_cuda --spec</code></pre>
   <p><strong>Qwen3.8-27B</strong> 是稠密模型，走同一个 <code>qwen35</code> 插件——例如 <a href="https://huggingface.co/unsloth/Qwen3.8-27B-GGUF" target="_blank" rel="noopener">unsloth/Qwen3.8-27B-GGUF</a> 的 <code>Qwen3.8-27B-UD-Q4_K_XL.gguf</code>，<code>config/agent-qwen3.8-27b.json</code> 按提交与 SHA-256 钉住该文件，它保留内嵌的 NextN 块，可用于 <code>--spec</code>。它还可以通过 <code>--draft-model</code> 挂上 <strong>DFlash2</strong> 块草稿模型（独立 GGUF：<a href="https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF" target="_blank" rel="noopener">z-lab/Qwen3.8-27B-DFlash2-GGUF</a>），挂上后它会取代 NextN 块。收益几乎完全取决于负载：在 RTX 3080 Laptop、UD-IQ3_XXS 上，自由散文快 1.14×，高度可预测的提示快 1.63×——详见 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwen35_zh-cn.md" target="_blank" rel="noopener">Qwen 3.5 卡片</a>第 12.4 节。</p>
 
+  <h3 id="qwen4">Qwen4-35B-A3B（发布版，混合 MoE，内嵌 MTP）</h3>
+  <p><strong>Qwen4</strong> 通过现有 <code>qwen4exp</code> 共享解码运行时接入，与下文的 Qwen 3.8 Flash Next 预览模型分别列出。发布版有 40 个主干层、hidden 2048、256 专家 top-8、GatedDeltaNet 与 Qwen Sparse Attention、PLE n-gram 嵌入和四路超连接。模型声明 1,048,576 token 上下文，实际可用长度受设备内存与配置约束。</p>
+  <p><strong>使用已校验的配置：</strong><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/qwen4-35b-a3b.json">Apple Silicon 配置</a>下载 <code>UD-Q4_K_XL</code> 两分片与 F16 投影器，适合 48 GB Mac；<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/qwen4-35b-a3b-cuda.json">NVIDIA 配置</a>使用 <code>UD-IQ4_XS</code>，已记录 RTX A5000 24 GB 的运行结果。两个配置都固定下载 revision 与 SHA-256。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/agent-qwen4-35b-a3b.json">智能体配置</a>另外开启技能与代码工具，使用前设置 <code>TENSORSHARP_MODELS</code> 与 <code>TENSORSHARP_SKILLS</code> 指向本机目录。</p>
+  <pre><code>dotnet run --project TensorSharp.Cli -c Release -- \
+    --config config/qwen4-35b-a3b.json --input prompt.txt
+
+dotnet run --project TensorSharp.Server.Host -c Release -- \
+    --config config/qwen4-35b-a3b-cuda.json --spec --spec-draft 2</code></pre>
+  <p><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c" target="_blank" rel="noopener">Unsloth 的 <code>UD-Q4_K_XL</code></a> 保留了内嵌 NextN/MTP block（GGUF 共 41 个 block，<code>nextn_predict_layers=1</code>）。下载全部两个分片，<code>--model</code> 指向第一片；用 <code>--spec</code> 启用内嵌 MTP，无需单独的 <code>--draft-model</code>。可按硬件将后端改为 <code>ggml_cuda</code>、<code>ggml_vulkan</code>、<code>ggml_cpu</code>、<code>cpu</code> 或 <code>cuda</code>，该模型族不提供 MLX 实现。</p>
+  <pre><code>hf download unsloth/Qwen4-35B-A3B-GGUF --revision 85a51187d937d87d799be9a10fa30732ee31432c \
+    --include "UD-Q4_K_XL/*" --local-dir models/qwen4
+
+dotnet run --project TensorSharp.Cli -c Release -- \
+    --model models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --backend ggml_metal --spec --input prompt.txt --max-tokens 128
+
+dotnet run --project TensorSharp.Server.Host -c Release -- \
+    --model models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --backend ggml_metal --spec --max-tokens 512</code></pre>
+  <p>图像与视频输入可使用同一 Unsloth revision 的 <code>mmproj-F16.gguf</code>，通过 <code>--mmproj</code> 显式指定；Qwen4 专用的聊天模板处理紧凑的 <code>&lt;think&gt;</code> 边界、独立的工具结果回合与 reasoning-effort 系统提示；输出解析支持 Qwen XML/JSON 工具调用。另一种下载来源为 <a href="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30" target="_blank" rel="noopener">ggml-org 官方 GGUF</a>，其 <code>Q4_K_M</code> 是三个分片，使用自己的 <code>mmproj-Qwen4-35B-A3B-Q8_0.gguf</code>；上面的内嵌 MTP 配方针对保留 NextN block 的 Unsloth 包。</p>
+  <p><strong>验证范围：</strong>当前配置记录了 M5 Pro / Metal 与 RTX A5000 / CUDA 的完整模型运行，TensorAgent 在 M5 Pro 上记录了聊天、思考、shell 与图像等七项场景通过。本次文档更新未重跑这些测试；这些记录也不代表所有后端、设备或模型声明的 1M 上下文都已验证。详见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwen4_zh-cn.md">Qwen4 模型卡片</a>。</p>
+
   <h3 id="qwen4exp">Qwen 3.8 Flash Next（混合 MoE，文本 + 图像/视频、思考、工具、MTP 头）</h3>
   <p>一个混合专家模型，GGUF 架构 id 为 <code>qwen4exp</code>：GatedDeltaNet 递归层与全注意力层交错（其中一部分还挂在 Qwen 稀疏注意力的索引器之后），一个 PLE n-gram 嵌入块，×4 的超连接流，以及 512 专家的 MoE。48 层，隐藏维度 2560，24 个 query 头 / 2 个 KV 头、head_dim 256，词表 248,320，每个 token 从 512 个专家里用 10 个，48 层中有 36 层带 GDN，PLE 在第 1 层。它在除 MLX 外的所有后端（包括 <code>cuda</code>）上运行于共享解码运行时（<code>Qwen4ExpRuntimeModel</code>）：每一步是<strong>一张图</strong>——嵌入、PLE、全部 48 层、最后的混合器与 LM 头——Metal 提示内核作为图段之间的设备操作，GGML 后端以新输入重放上一步的图。视觉走 Qwen3.5-VL 塔，使用 (T,H,W) IMRoPE 位置，因此多图提示与多轮图像会话都可用。只有新提示恰好是缓存前缀的延长时才会复用该前缀（GDN 递归无法回退）；由于 slot 保存了 M-RoPE 偏移和 QSA 单元的旋转位置，这种复用可以越过相同的图像或视频片段继续。并发请求运行在按请求的 slot 上——每个请求拥有自己的注意力 KV 与索引器 key、自己的 GDN 与 PLE 状态——并合并到同一步中，绑定请求只交换引用而不复制字节。思考可以开关，与 Qwen 3.5 相同：<code>--think</code> / <code>"think": true</code> 会打开 <code>&lt;think&gt;</code> 块，不开启时发布的模板会渲染一个已闭合的空块。</p>
   <div class="callout note"><div class="ic">🧰</div><p><strong>工具状态：</strong><code>qwen4exp</code> 通过 Qwen 3.5 解析器返回结构化工具调用——<code>&lt;tool_call&gt;</code> 块内可以是 XML 形式的 <code>&lt;function=…&gt;&lt;parameter=…&gt;</code>，也可以是 JSON，流式输出与开启思考时同样适用——因此客户端工具、内置 Agent Skills 与代码执行工具，以及服务端的<a href="agentic_zh-cn.html#sub-agents">子智能体委派</a>都会提供给它。2026-09-19 在三张 A40、UD-IQ4_XS 上验证：12 个通用工具调用用例全部通过，且每个都完成了一次工具结果往返；技能 / shell / 代码工作流的结果与仍失败的用例见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwen38-flash-next_zh-cn.md#工具调用与-agent-工作流" target="_blank" rel="noopener">模型卡</a>。</p></div>

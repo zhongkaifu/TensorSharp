@@ -1,0 +1,141 @@
+# Qwen4-35B-A3B（`qwen4exp`）
+
+[← 返回模型索引](README_zh-cn.md) | [English](qwen4.md)
+
+TensorSharp 通过现有共享解码运行时 `Qwen4ExpRuntimeModel` 支持 Qwen4-35B-A3B
+GGUF 架构。正式版 Qwen4 与早期的 [Qwen3.8-Flash-Next 预览版](qwen38-flash-next_zh-cn.md)
+都使用 `general.architecture = qwen4exp`，但权重、模型尺寸与伴随文件不同。
+当前源码处理 Qwen4 的合并投影张量、`qwen4` 预分词器与紧凑的思考/模板格式。
+下面的预设记录了该模型在 Metal 与 CUDA 上的验证；本次文档更新没有重跑这些测量。
+
+## 模型与下载
+
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) 于
+2026 年 12 月 4 日发布，采用 Apache-2.0 许可证。这是支持文本、图像与视频输入、
+输出文本的多模态 MoE。发布方说明其主模型约 35B 参数、每 token 激活约 3.8B，
+另有约 20.5B 的 PLE n-gram 参数。声明上下文为 1,048,576 token；这是模型元数据，
+并非 TensorSharp 已测得的上下文长度。详见[官方配置](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json)。
+
+首选示例使用 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c)，
+revision 为 `85a51187d937d87d799be9a10fa30732ee31432c`。
+下载 `UD-Q4_K_XL` 的两个分片，放在一起，并让 `--model` 指向第一片。
+这个包内嵌了 NextN MTP 块：GGUF 声明 41 个块，`nextn_predict_layers = 1`，
+即 40 个解码层与 1 个草稿层。用 `--spec` 启用内嵌头，无需独立 `--draft-model`。
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  --revision 85a51187d937d87d799be9a10fa30732ee31432c \
+  --include "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-*.gguf" \
+  --local-dir models/qwen4-35b-a3b
+```
+
+图像或采样视频输入还需下载该 revision 下匹配的 `mmproj-F16.gguf`。
+请使用 Qwen4 自己的伴随文件；Flash Next 的投影器和草稿头属于另一组产物。
+
+另一套发行是 [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30)，
+revision 为 `06c1bf24df22f0045948928730f4ac8169a81f30`。其 `Q2_K`、`Q4_K`、
+`Q4_K_M`、`Q8_0` 主模型各有三个分片，投影器是
+`mmproj-Qwen4-35B-A3B-Q8_0.gguf`。已检查的主模型头部包含 40 个块，没有内嵌
+NextN；该仓库另发的 MTP 伴随文件走另一条加载路径。不要仅凭模型名称就把内嵌
+MTP 的命令与验证结论移到另一套包上。
+
+## CLI、服务端与 TensorAgent
+
+带 SHA-256 校验的预设会自动下载模型分片与匹配的 F16 投影器：
+
+| 硬件 / 用途 | 预设 | 模型 |
+|---|---|---|
+| Apple Silicon，48 GB | [qwen4-35b-a3b.json](../../config/qwen4-35b-a3b.json) | `ggml_metal`，UD-Q4_K_XL，两分片共 36.2 GB |
+| NVIDIA，24 GB GPU | [qwen4-35b-a3b-cuda.json](../../config/qwen4-35b-a3b-cuda.json) | `ggml_cuda`，UD-IQ4_XS，两分片共 32.0 GB |
+| Apple Silicon 上的技能与代码工具 | [agent-qwen4-35b-a3b.json](../../config/agent-qwen4-35b-a3b.json) | UD-Q4_K_XL，附智能体宿主配置 |
+
+两套模型包的第二分片都是 11.5 GB 的 PLE n-gram 表。TensorSharp 在主机上从文件
+映射中读取需要的行，不把整张表绑定到 GPU，因此下载大小与加速器常驻权重大小不同。
+
+完成常规的[原生后端配置](../getting_started_zh-cn.md)后，通过 Apple Silicon
+预设运行文本提示并启用内嵌 MTP：
+
+```bash
+echo "解释 n-gram 嵌入与 MoE 专家的区别。" > prompt.txt
+dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- \
+  --config config/qwen4-35b-a3b.json --input prompt.txt --max-tokens 256 --spec
+```
+
+通过浏览器聊天和 OpenAI/Ollama 兼容 API 提供服务：
+
+```bash
+dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
+  --config config/qwen4-35b-a3b.json --max-tokens 512 --spec
+```
+
+NVIDIA 使用 `--config config/qwen4-35b-a3b-cuda.json`，从源码构建时需启用 CUDA。
+手动下载时，可用指向第一分片的 `--model`、所需的 `--backend` 与媒体输入匹配的
+`--mmproj` 替换 `--config`。CLI 接受 `--image`；HTTP API 接受图像内容与采样成帧
+的 `video_url`。该模型没有音频输入、图像生成或视频生成路径。
+
+TensorAgent 从 48 GB 内存档位提供 **Qwen4 35B-A3B**，使用 Mac 预设固定的模型
+文件与可选图像投影器。目录条目采用应用的 n-gram 投机策略，与 CLI/服务端通过
+`--spec` 启用的内嵌 MTP 设置分开。详见[应用指南](../../TensorAgent/README.md)。
+
+架构注册了 `cpu`、`cuda`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 与
+`ggml_vulkan`，拒绝 `mlx`。下文记录的 Qwen4 模型验证覆盖 Metal 与 GGML CUDA，
+不代表所有已注册后端都已验证。
+
+## 架构与执行
+
+已检查的主模型头部包含：
+
+| 组件 | Qwen4-35B-A3B |
+|---|---|
+| 解码器 | 40 层，隐藏宽度 2048 |
+| 注意力 | 30 个 Gated DeltaNet 层，10 个 Qwen Sparse Attention 层，每第四层为 QSA |
+| QSA | 16 个查询头、2 个 KV 头，头宽 256；索引器 top-k 为 2048，压缩比为 4 |
+| 专家 | 256 个路由专家，每 token 选 8 个，另有一个共享专家；FFN 宽度 512 |
+| 超连接 | 4 条残差流，低秩维度 256 |
+| PLE | 第 1 层（从 0 计数），n-gram 大小 3，16 个宽度 128 的头，卷积核 4 |
+| 位置编码 | RoPE 基数 10,000,000，64 个旋转维度，多模态分区 `[11, 11, 10, 0]` |
+
+运行时从 GGUF 读取这些尺寸，不假定它拥有 Flash Next 的 48 层或 512 个专家。
+每个解码层混合超连接流，运行 GDN 或门控 QSA，执行路由与共享专家，再写回各条流。
+PLE 从映射的 GGUF 表中读取 n-gram 行，把门控投影和卷积结果加入流。
+QSA 在缓存不超过 2051 个位置时使用稠密注意力，超出后选择完整块。
+
+共享运行时提供独立请求 slot、连续批处理、前缀复用与检查点、主机专家卸载及加速器
+专家分层；还提供整层放置（`--layer-split`）、按 rank 的张量并行（`--tp`，在
+`cuda` / `ggml_cuda` 上）及混合放置。内存与速度取决于量化、缓存长度、卸载和硬件；
+Flash Next 的测量不能代表 Qwen4 性能。实现细节见[预览版卡片](qwen38-flash-next_zh-cn.md)、
+[`Qwen4ExpArchitecture`](../../TensorSharp.Models/Models/Qwen4Exp/Qwen4ExpArchitecture.cs)
+与 [`Qwen4ExpRuntimeModel`](../../TensorSharp.Models/Models/Qwen4Exp/Runtime/Qwen4ExpRuntimeModel.cs)。
+
+思考和 Qwen XML/JSON 工具调用使用 `qwen4exp` 聊天协议；协议会区分 Qwen4 与
+Flash Next 的模板。Qwen4 使用紧凑的 `<think>` / `<think></think>` 生成后缀，
+把工具结果渲染为 `role: "tool"` 回合，并按模板约定保留此前的 assistant 思考。
+
+API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`medium`
+渲染为 `high`，`xhigh` 保持独立等级。若没有显式思考开关覆盖，`off` 或 `none`
+请求会关闭思考。顶层 `reasoning_effort` 与
+`chat_template_kwargs.reasoning_effort` 都可读取，顶层字段优先。既没有开关也没有
+等级时，TensorSharp 端点默认关闭思考，与上游模板默认开启思考的行为不同。
+仓库中的 [Qwen4 聊天协议测试](../../InferenceWeb.Tests/Qwen4ChatProtocolTests.cs)
+对照 Hugging Face 参考渲染检查 GGUF 模板，并检查这一有意保留的默认值差异。
+
+## MTP 与验证限制
+
+首选的 Unsloth 包内嵌 NextN MTP 草稿块。运行时读取 `nextn_predict_layers`，
+从解码层数中减去它，并加载内嵌草稿块。只有没有发现内嵌草稿层时才会进入独立头加载路径。
+请对上述首选示例使用 `--spec`，此时使用包内的草稿头。
+
+预设记录了 2026 年 12 月 4 日进行的完整模型检查：
+
+- [Metal UD-Q4_K_XL](../../config/qwen4-35b-a3b.json)，48 GB M5 Pro：文本与 MTP 测量覆盖 512、4K、16K token 提示；投影器正确回答了四个图像问题中的三个。
+- [GGML CUDA UD-IQ4_XS](../../config/qwen4-35b-a3b-cuda.json)，24 GB RTX A5000：文本、并发服务与单流 MTP 测量；GSM8K 前 50 个测试问题中答对 49 个。
+- [TensorAgent 目录条目](../../TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs)：M5 Pro 上的 Debug Mac 应用通过了七个聊天场景，使用应用的 `q4_0` 缓存设置与投影器。这不代表 Windows 或物理 iOS 设备已经验证。
+
+[验证工具](../../eng/validation/qwen4/README.md)提供可重复的吞吐、质量、多轮缓存
+和工具循环探针。已有检查有具体的量化、设备、提示长度和配方边界；图像准确率并非
+完美，也不能据此确认所有后端、多 GPU/卸载设置、视频输入或声明的 1M 上下文。
+Flash Next 测量与合成运行时测试属于另一组证据。
+
+本次文档更新检查了公开/本地 GGUF 元数据、仓库 revision 与当前的加载器、协议和
+配置源码，没有重跑完整权重推理、原生构建、测试或 benchmark。本次文档更新没有
+修改运行时代码或上游 ggml 源码。
