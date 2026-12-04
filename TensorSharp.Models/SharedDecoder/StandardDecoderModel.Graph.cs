@@ -5157,16 +5157,47 @@ namespace TensorSharp.Models
             /// window's first cell, whose lower bound a recorded step would replay stale (<see cref="BandMask"/>). The floors
             /// rise by one a row, so the step's last row decides: a verify window recorded below the band whose last rows
             /// cross it would otherwise replay their floor as the first row's.</summary>
+            /// <remarks>Only a mask the built program reads counts: the runtime registers its band mask for every sliding layer
+            /// before the family's <see cref="EmitAttentionCore"/>, and a family that attends under masks of its own (DeepSeek
+            /// V4.1's, which follow the positions as refilled inputs) leaves it unread; its stale floor then reaches no kernel.
+            /// Before the program is built every mask counts.</remarks>
             internal bool SlidingFloorInWindow
             {
                 get
                 {
                     if (DeviceBandMasks) return false;   // the executor reads the bands where they are, at every run
-                    foreach (InputMeta m in _inputMeta)
-                        if (m.Kind == InputKind.DecodeMask && m.Band > 0 && m.Start + m.Count - m.Band > m.Offset) return true;
+                    for (int i = 0; i < _inputMeta.Count; i++)
+                    {
+                        InputMeta m = _inputMeta[i];
+                        if (m.Kind == InputKind.DecodeMask && m.Band > 0 && m.Start + m.Count - m.Band > m.Offset && ProgramReads(_inputs[i]))
+                            return true;
+                    }
                     return false;
                 }
             }
+
+            /// <summary>Whether the built program reads node <paramref name="node"/> (an op's or a region's operand, or what an
+            /// effect, output or alias names); true while no program is built.</summary>
+            private bool ProgramReads(int node)
+            {
+                GraphProgram program = Program;
+                if (program == null) return true;
+                if (!ReferenceEquals(_readNodesOf, program))
+                {
+                    var read = new HashSet<int>();
+                    foreach (GraphNode e in program.Entries)
+                    {
+                        if (e.Srcs != null) read.UnionWith(e.Srcs);
+                        if (e.Kind is not (GraphNodeKind.Leaf or GraphNodeKind.Op)) read.Add(e.Node);
+                    }
+                    _readNodes = read;
+                    _readNodesOf = program;
+                }
+                return _readNodes.Contains(node);
+            }
+
+            private GraphProgram _readNodesOf;
+            private HashSet<int> _readNodes;
 
             /// <summary>A causal F16 mask [start + count, count] for a chunk of sequence <paramref name="sequence"/> (-1: any)
             /// continuing at <paramref name="start"/>.</summary>
