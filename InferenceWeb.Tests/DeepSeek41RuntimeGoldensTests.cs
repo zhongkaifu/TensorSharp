@@ -314,7 +314,8 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
     {
         Assert.Equal(4, stages);
         ModelBase.StageCutsForTests.Value = l => l is 1 or 3 or 5;
-        string census = "";
+        string census = "", layout = "";
+        long deviceHandOffs = 0, advances = 0;
         try
         {
             var host = RunRuntime("v41-span", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: 4,
@@ -323,12 +324,21 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
             DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = true;
             try
             {
-                device = RunRuntime("v41-span", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: 4,
-                    inspect: m => census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}").Result;
+                device = RunRuntime("v41-span", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: 4, inspect: m =>
+                {
+                    layout = string.Join(",", Enumerable.Range(0, m.Config.NumLayers).Select(l => m.Mesh.StageOf(l)));
+                    deviceHandOffs = m.Census.DeviceHandOffs;
+                    advances = m.DecodeAdvances;
+                    census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}";
+                }).Result;
             }
             finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = null; }
+            output.WriteLine($"stage of each layer: {layout}; {census}");
+            // The shape and the path the check needs: layer 2's rows passed through stage 2 on the devices, decode steps advanced.
+            Assert.Equal("0,1,1,2,2,3,3", layout);
+            Assert.True(deviceHandOffs > 0 && advances > 0, $"the device run handed nothing on its devices or advanced no step ({census})");
             AssertSameOutputs(host, device, "4 ggml_cuda stages, the extra on the devices against through the host");
-            output.WriteLine($"4 ggml_cuda stages: {host.Outputs.Count} outputs bit-equal ({census})");
+            output.WriteLine($"4 ggml_cuda stages: {host.Outputs.Count} outputs bit-equal");
         }
         finally { ModelBase.StageCutsForTests.Value = null; }
     }
