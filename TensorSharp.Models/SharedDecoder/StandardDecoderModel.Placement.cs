@@ -811,8 +811,11 @@ namespace TensorSharp.Models
                 if (!weight.HasHostData || !ShouldPreloadCudaQuantWeightToDevice(kv.Key) || kv.Key == "token_embd.weight") continue;
                 if (wholeHeadOnHost && kv.Key == "output.weight") continue;
                 int stage = StageOfWeight(kv.Key), holders = IsHeadWeight(kv.Key) ? 1 : ranks;
+                // A whole weight only one rank reads (RankReadingWeight) goes to that rank's device alone.
+                int reader = RankReadingWeight(kv.Key);
                 for (int r = 0; r < holders; r++)
                 {
+                    if (reader >= 0 && r != reader) continue;
                     int device = _mesh.GlobalDevice(stage, r);
                     if (ggml) GgmlBasicOps.SetActiveRank(device);
                     if (Preload(weight, _mesh.Allocator(stage, r), ggml)) bytes[device] += weight.RawBytes;
@@ -829,6 +832,11 @@ namespace TensorSharp.Models
                     ? $"  Rank {d}: {bytes[d] / 1024 / 1024} MB of quantized weights resident."
                     : $"  Device {d} (stage {d / ranks}, rank {d % ranks}): {bytes[d] / 1024 / 1024} MB of quantized weights resident.");
         }
+
+        /// <summary>The one tensor-parallel rank of a stage that reads the whole (unsharded) weight <paramref name="name"/>, or -1
+        /// where every rank does (the default): per-rank graphs make it resident on that rank's device only (DeepSeek's grouped
+        /// output projection: each rank reads its own heads' groups, kept as one weight a group).</summary>
+        protected virtual int RankReadingWeight(string name) => -1;
 
         /// <summary>Per-rank graphs leave the whole untied head on the host (see <see cref="PrepareRankGraphResidency"/>).</summary>
         internal bool WholeHeadStaysOnHost => _rankGraphs && _vocabHeadRows != null && DraftLayerCount <= 0;
