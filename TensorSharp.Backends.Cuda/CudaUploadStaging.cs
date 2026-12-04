@@ -25,8 +25,9 @@ namespace TensorSharp.Cuda
         /// mattering).</summary>
         internal const long MinBytes = 64 * 1024;
 
-        /// <summary>The ring's size; a larger upload goes through it in pieces of a quarter of it.</summary>
-        private const long RingBytes = 64L << 20;
+        /// <summary>The ring's size, its hard ceiling (one ring an allocator, page-locked with cuMemHostAlloc and freed with it: no
+        /// host range is registered); a larger upload goes through it in pieces of a quarter of it.</summary>
+        internal const long RingBytes = 64L << 20;
 
         private readonly CudaAllocator _allocator;
         private readonly object _sync = new();
@@ -35,6 +36,7 @@ namespace TensorSharp.Cuda
         private IntPtr _ring;
         private long _head;
         private bool _unavailable, _disposed;
+        private static int s_pinFailureWarned;
 
         internal CudaUploadStaging(CudaAllocator allocator) => _allocator = allocator;
 
@@ -55,10 +57,15 @@ namespace TensorSharp.Cuda
                 _allocator.Context.MakeCurrent();
                 if (_ring == IntPtr.Zero)
                 {
-                    if (CudaDriverApi.cuMemHostAlloc(out _ring, new UIntPtr((ulong)RingBytes), 0) != 0)
+                    int status = CudaDriverApi.cuMemHostAlloc(out _ring, new UIntPtr((ulong)RingBytes), 0);
+                    if (status != 0)
                     {
                         _ring = IntPtr.Zero;
                         _unavailable = true;
+                        if (System.Threading.Interlocked.Exchange(ref s_pinFailureWarned, 1) == 0)
+                            Console.Error.WriteLine($"WARNING: CUDA upload staging: the host refused {RingBytes >> 20} MiB of page-locked memory " +
+                                $"(CUDA error {status}); host uploads of {MinBytes >> 10} KiB and more go from pageable memory, each waiting for " +
+                                "its stream's earlier work (a pipelined prompt's stages then run one after another).");
                         return false;
                     }
                 }
