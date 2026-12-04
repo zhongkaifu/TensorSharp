@@ -8,6 +8,10 @@ Teacher forcing keeps inputs identical after a greedy near-tie. Its timings are
 diagnostics, not a throughput benchmark. A worker returning from its loop is
 recorded separately from a completed driver numerical run.
 
+`--family runtime` loads the GGUF as the unified-runtime family (`DeepSeek41RuntimeModel`, through the serving seam
+that `eng/validation/DeepSeekRuntimeHost` sets) instead of the legacy model, which `--family legacy` (the default) keeps
+until the descriptors switch. Give every node the same `--family`.
+
 For whole-layer placement, replace `--tp N` with `--layer-split N` on **both**
 nodes; retain the same `--tp-node-id` and `--tp-peers` arguments. `N` is the GPU
 count per node, including an explicit `--layer-split 1`. Run a matching local

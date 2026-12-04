@@ -18,7 +18,7 @@ try
     for (int i = 0; i < args.Length; i += 2)
         if (!options.TryAdd(args[i], args[i + 1])) throw new ArgumentException("Duplicate option: " + args[i]);
     var allowed = new HashSet<string> { "--model", "--tokens", "--text", "--output", "--weights-id", "--tp", "--layer-split",
-        "--tp-node-id", "--tp-peers", "--chunk", "--decode-count", "--backend" };
+        "--tp-node-id", "--tp-peers", "--chunk", "--decode-count", "--backend", "--family" };
     foreach (string key in options.Keys)
         if (!allowed.Contains(key)) throw new ArgumentException("Unknown option: " + key);
     foreach (string key in new[] { "--model", "--output", "--weights-id" })
@@ -32,7 +32,7 @@ catch (ArgumentException error)
     Console.Error.WriteLine(error.Message);
     Console.Error.WriteLine("Usage: DeepSeek41DistributedProbe --model MODEL.gguf (--tokens TOKENS.json | --text UTF8_TEXT_FILE) " +
         "--weights-id IMMUTABLE_ID --output FRESH_DIRECTORY [--tp 2 --tp-node-id 0 --tp-peers HOST:PORT,HOST:PORT] " +
-        "[--chunk 3 --decode-count 4 --backend ggml_cuda|ggml_cpu|cuda]");
+        "[--chunk 3 --decode-count 4 --backend ggml_cuda|ggml_cpu|cuda] [--family legacy|runtime]");
     return 2;
 }
 
@@ -110,6 +110,16 @@ try
         configured_threads = MoeCpuOffloadConfig.CpuThreads
     };
     report["requested_kv_cache_dtype"] = Environment.GetEnvironmentVariable("KV_CACHE_DTYPE");
+    // --family runtime: the GGUF loads as the unified-runtime family (DeepSeek41RuntimeModel) through the serving seam that
+    // eng/validation/DeepSeekRuntimeHost sets, instead of the legacy model (the descriptors switch at stage S10).
+    string family = options.GetValueOrDefault("--family", "legacy");
+    if (family is not ("legacy" or "runtime")) throw new ArgumentException("--family must be legacy or runtime.");
+    if (family == "runtime")
+        (typeof(ModelBase).Assembly.GetType("TensorSharp.Models.DeepSeek4Architecture", throwOnError: true)!
+            .GetField("DescriptorBuildsTheRuntimeFamily", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic
+                | System.Reflection.BindingFlags.Public)
+            ?? throw new MissingFieldException("DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily")).SetValue(null, true);
+    report["family"] = family;
     string[] parallelArgs = options.Where(pair => pair.Key is "--tp" or "--layer-split" or "--tp-node-id" or "--tp-peers")
         .SelectMany(pair => new[] { pair.Key, pair.Value }).ToArray();
     var parallel = ModelParallelismOptions.Parse(parallelArgs);
