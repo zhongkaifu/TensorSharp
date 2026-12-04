@@ -3643,8 +3643,8 @@ TSG_EXPORT int TSGgml_GraphKeepOutputs(void* handle, const int* outputs, int n)
 
 // A copy of kept output `output` of the graph's last run on device `target_rank`, ordered behind that run on the devices'
 // streams (the host waits for nothing): the handle a later run's input binds (TSGgml_DeviceRowsRegister). Null where the
-// backend has no device hand-off (ggml_cuda only) or the output is not kept. *path: how it moved (1 one device, 2 peer to
-// peer, 3 through the link's page-locked buffer: GraphHandOffPath), the direct-CUDA executor's rules (CudaStageLink).
+// backend has no device hand-off (ggml_cuda only) or the output is not kept. *path: how it moved (1 one device, 3 through the
+// link's page-locked buffer: GraphHandOffPath; never 2, peer to peer: the links do not enable peer access).
 TSG_EXPORT void* TSGgml_GraphHandOff(void* handle, int output, int target_rank, int* path)
 {
     if (path != nullptr) *path = 0;

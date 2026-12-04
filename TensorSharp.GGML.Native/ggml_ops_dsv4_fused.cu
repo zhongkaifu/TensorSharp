@@ -829,9 +829,11 @@ static __global__ void tsg_rows_product_finish(float * out, int64_t count, int64
 
 // TSG_GRAPH_TOP_K: one block a row. The i0-th largest value's key by a radix select (four 8-bit passes over the row, the keys
 // ordered as the floats: sign-flipped bits), then every larger key and the first equal ones in column order, then a bitonic
-// sort of those picks by key (descending) and column (ascending). The picks' order is fixed by the row alone.
+// sort of those picks by key (descending) and column (ascending). The picks' order is fixed by the row alone. -0 and +0 are one
+// key: they compare equal as floats, so they tie (the lower column first) as in the stable order and ggml's argsort; with the
+// sign bit kept, +0 had come before every -0 (a selection whose k-th value is zero picked other columns).
 static __device__ __forceinline__ uint32_t tsg_top_k_key(float v) {
-    const uint32_t u = __float_as_uint(v);
+    const uint32_t u = v == 0.0f ? 0u : __float_as_uint(v);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
@@ -1694,9 +1696,11 @@ static cudaStream_t tsg_cuda_backend_stream(ggml_backend_t cuda_backend, int * d
 
 static void tsg_cuda_rows_sweep();
 
-// A pair of devices a stage's rows cross, as the direct-CUDA executor's CudaStageLink: peer to peer where both devices report
-// peer access and a round trip through it reads back what was written (the peer self-test), else through one reused
-// page-locked host buffer; either way ordered on the two devices' streams by events, the host waiting for nothing.
+// A pair of devices a stage's rows cross: through one reused page-locked host buffer, ordered on the two devices' streams by
+// events, the host waiting for nothing (one device: a device copy). Peer access is never enabled for it: the peer self-test
+// it had run at the process's first hand-off (enable peer access both ways, a round trip, disable again on a failed one)
+// corrupted that first stage's results on the A40 VMs, whose virtualized pairs report peer access and fail the round trip
+// (Qwen 3.5 over two stages: NaN logits in 4 of 6 processes whose first CUDA work it was; 0 of 10 without the probe).
 // Released rows' buffers, kept for the next hand-off of their device (cudaFree synchronizes the device, and the next stage's
 // launch would wait behind it): by device, a few each.
 static std::mutex tsg_cuda_rows_pool_mu;
@@ -1805,7 +1809,7 @@ void tsg_cuda_fence_free(void * fence)
 struct tsg_cuda_link
 {
     int from = -1, to = -1;
-    bool peer = false;
+    bool peer = false;                // one device: a device copy, no staging buffer
     cudaEvent_t produced = nullptr;   // on `from`: the rows (or their staged copy) are ready
     cudaEvent_t consumed = nullptr;   // on `to`: the copy out of them is done (the source and the buffer may be reused)
     void * staging = nullptr;
@@ -1816,26 +1820,6 @@ struct tsg_cuda_link
 static std::mutex tsg_cuda_links_mu;
 static std::vector<tsg_cuda_link *> tsg_cuda_links;
 
-static bool tsg_cuda_peer_round_trip(int a, int b)
-{
-    const size_t n = 1 << 16;
-    std::vector<uint32_t> pattern(n), back(n, 0);
-    for (size_t i = 0; i < n; i++) pattern[i] = uint32_t(i * 2654435761u + uint32_t(a) * 97u + uint32_t(b));
-    void * da = nullptr, * db = nullptr;
-    bool ok = false;
-    if (cudaSetDevice(a) == cudaSuccess && cudaMalloc(&da, n * 4) == cudaSuccess && cudaSetDevice(b) == cudaSuccess
-        && cudaMalloc(&db, n * 4) == cudaSuccess)
-    {
-        ok = cudaSetDevice(a) == cudaSuccess && cudaMemcpy(da, pattern.data(), n * 4, cudaMemcpyHostToDevice) == cudaSuccess
-             && cudaMemcpyPeer(db, b, da, a, n * 4) == cudaSuccess && cudaSetDevice(b) == cudaSuccess
-             && cudaMemcpy(back.data(), db, n * 4, cudaMemcpyDeviceToHost) == cudaSuccess && back == pattern;
-    }
-    if (da != nullptr) { cudaSetDevice(a); cudaFree(da); }
-    if (db != nullptr) { cudaSetDevice(b); cudaFree(db); }
-    cudaGetLastError();
-    return ok;
-}
-
 static tsg_cuda_link * tsg_cuda_link_for(int from, int to)
 {
     std::lock_guard<std::mutex> lk(tsg_cuda_links_mu);
@@ -1844,50 +1828,13 @@ static tsg_cuda_link * tsg_cuda_link_for(int from, int to)
     auto * l = new tsg_cuda_link();
     l->from = from;
     l->to = to;
-    const char * why = "one device";
-    if (from != to)
-    {
-        const char * off = std::getenv("TENSORSHARP_TP_DISABLE_P2P");
-        int forward = 0, backward = 0;
-        if (off != nullptr && off[0] == '1') why = "TENSORSHARP_TP_DISABLE_P2P=1";
-        else if (cudaDeviceCanAccessPeer(&forward, from, to) != cudaSuccess || cudaDeviceCanAccessPeer(&backward, to, from) != cudaSuccess
-                 || forward != 1 || backward != 1)
-            why = "the devices report no peer access";
-        else
-        {
-            // Enable both ways (ggml-cuda may have already); only access this probe enabled is turned off again.
-            bool enabled[2] = { false, false };
-            bool failed = false;
-            const int pair[2] = { from, to };
-            for (int i = 0; i < 2 && !failed; i++)
-            {
-                cudaSetDevice(pair[i]);
-                const cudaError_t e = cudaDeviceEnablePeerAccess(pair[1 - i], 0);
-                if (e == cudaSuccess) enabled[i] = true;
-                else if (e != cudaErrorPeerAccessAlreadyEnabled) failed = true;
-                cudaGetLastError();
-            }
-            if (failed) why = "enabling peer access failed";
-            else if (tsg_cuda_peer_round_trip(from, to) && tsg_cuda_peer_round_trip(to, from))
-            {
-                l->peer = true;
-                why = "peer self-test passed";
-            }
-            else
-            {
-                why = "peer self-test failed";
-                for (int i = 0; i < 2; i++)
-                    if (enabled[i]) { cudaSetDevice(pair[i]); cudaDeviceDisablePeerAccess(pair[1 - i]); cudaGetLastError(); }
-            }
-        }
-    }
-    else l->peer = true;
+    l->peer = from == to;
     CUDA_CHECK(cudaSetDevice(from));
     CUDA_CHECK(cudaEventCreateWithFlags(&l->produced, cudaEventDisableTiming));
     CUDA_CHECK(cudaSetDevice(to));
     CUDA_CHECK(cudaEventCreateWithFlags(&l->consumed, cudaEventDisableTiming));
-    std::fprintf(stderr, "  Layer split (ggml_cuda): stage rows GPU %d -> GPU %d %s (%s), ordered on the devices (no host wait).\n",
-                 from, to, from == to ? "within the device" : l->peer ? "peer to peer" : "through a page-locked host buffer", why);
+    std::fprintf(stderr, "  Layer split (ggml_cuda): stage rows GPU %d -> GPU %d %s, ordered on the devices (no host wait).\n",
+                 from, to, from == to ? "within the device" : "through a page-locked host buffer");
     tsg_cuda_links.push_back(l);
     return l;
 }
@@ -1938,8 +1885,7 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
     CUDA_CHECK(cudaSetDevice(dst_device));
     CUDA_CHECK(cudaStreamWaitEvent(dst_stream, l->produced, 0));
     if (staged) CUDA_CHECK(cudaMemcpyAsync(r->data, l->staging, bytes, cudaMemcpyHostToDevice, dst_stream));
-    else if (src_device == dst_device) CUDA_CHECK(cudaMemcpyAsync(r->data, src->data, bytes, cudaMemcpyDeviceToDevice, dst_stream));
-    else CUDA_CHECK(cudaMemcpyPeerAsync(r->data, dst_device, src->data, src_device, bytes, dst_stream));
+    else CUDA_CHECK(cudaMemcpyAsync(r->data, src->data, bytes, cudaMemcpyDeviceToDevice, dst_stream));
     CUDA_CHECK(cudaEventRecord(l->consumed, dst_stream));
     l->consumed_recorded = true;
     CUDA_CHECK(cudaEventCreateWithFlags(&r->written, cudaEventDisableTiming));
@@ -1947,7 +1893,7 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
     // The source's later work (its graph's next run rewrites the rows; the next copy rewrites the staging buffer) waits.
     CUDA_CHECK(cudaSetDevice(src_device));
     CUDA_CHECK(cudaStreamWaitEvent(src_stream, l->consumed, 0));
-    if (path != nullptr) *path = src_device == dst_device ? 1 : staged ? 3 : 2;
+    if (path != nullptr) *path = src_device == dst_device ? 1 : 3;
     return r;
 }
 

@@ -305,10 +305,10 @@ namespace TensorSharp.GGML
             }
         }
 
-        /// <summary>ggml_cuda hands a whole-layer stage's kept rows to another device's stage without the host (TSGgml_GraphHandOff,
-        /// the direct-CUDA executor's CudaStageLink rules): peer to peer where the pair passes the peer self-test, else through
-        /// one reused page-locked buffer a pair, ordered on the two devices' streams; the next stage's graph copies them into
-        /// its input.</summary>
+        /// <summary>ggml_cuda hands a whole-layer stage's kept rows to another device's stage without the host (TSGgml_GraphHandOff):
+        /// through one reused page-locked buffer a pair (never peer to peer: the peer self-test that chose it corrupted the
+        /// process's first stage on virtualized pairs), ordered on the two devices' streams; the next stage's graph copies them
+        /// into its input.</summary>
         public bool HandsOffTo(IAllocator target) => Backend == GgmlBackendType.Cuda && target is GgmlAllocator;
 
         public Tensor HandOff(Tensor rows, IAllocator target, out GraphHandOffPath path)
