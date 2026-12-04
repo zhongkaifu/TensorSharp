@@ -399,7 +399,12 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         }
         Served nodes = mode == "tp"
             ? RunNodes(path, 2, (node, endpoints) => new DistributedTensorParallelGroup(new SimulatedDeviceGroup(2), node, endpoints),
-                (p, group) => DeepSeek41Architecture.CreateRuntimeModel(p, BackendType.Cpu, 2, group), () => Settings(yoco, null), ServeConversations)
+                (p, group) => DeepSeek41Architecture.CreateRuntimeModel(p, BackendType.Cpu, 2, group), () => Settings(yoco, null), model =>
+                {
+                    // Speculation across multi-node tensor parallelism is refused by name (its verify is not mirrored).
+                    Assert.Contains("multi-node tensor parallelism", ((StandardDecoderModel)model).SpeculationRefusal);
+                    return ServeConversations(model);
+                })
             : RunNodes(path, 2, (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(1), node, endpoints, 1, 0),
                 (p, group) => DeepSeek41Architecture.CreateRuntimeModel(p, BackendType.Cpu, 1, group), () => Settings(yoco, null), ServeConversations);
         AssertSameService($"v41 serving over 2 nodes ({mode}{(yoco ? ", YOCO" : "")})", one, nodes, reuses: !yoco);
@@ -479,6 +484,49 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
                     maxNew: 24, tieTolerance: 0.1, reference: Reference);
             }
             output.WriteLine($"{label}: speculative greedy over the nodes equals plain greedy on one device (block drafter and scripted drafts)");
+        }
+        finally
+        {
+            DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
+            try { Task.WhenAll(_workerLoops).Wait(TimeSpan.FromSeconds(30)); } catch (AggregateException) { }
+            foreach (ModelBase worker in workers) worker.Dispose();
+        }
+    }
+
+    /// <summary>Three prompts of the DSpark engine checks (DeepSeekRuntimeDsparkTests).</summary>
+    private static readonly int[][] DsparkPrompts = new uint[] { 1, 2, 5 }
+        .Select(seed => DeepSeekGoldens.Tokens(20 + (int)seed % 9, 0x1000u + seed * 7919u)).ToArray();
+
+    /// <summary>
+    /// DSpark served over a multi-node layer split (the engine on the driver, the drafter there): the prompt steps capture the
+    /// drafter's features on the driver while the workers capture alike (the same rows planned), each batched verify runs on
+    /// every node's slots and its commit with it (SlotOpVerify, SlotOpCommitVerify); speculative greedy, alone and three
+    /// requests at once, is the nodes' plain greedy, by the managed lane's near-tie allowance as on one device.
+    /// </summary>
+    [Theory]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, false)]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafter, true)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter, false)]
+    public async Task DsparkServedOverNodesIsPlainGreedy(string fixture, string layout, bool yoco)
+    {
+        string label = $"{fixture}+{layout} {(yoco ? "yoco" : "exact")} served over 2 nodes";
+        string dir = Path.Combine(_dir, "dspark");
+        Directory.CreateDirectory(dir);
+        string path = DeepSeekGoldens.WriteFixture(fixture, Path.Combine(dir, fixture));
+        string draft = DeepSeekGoldens.WriteDrafter(Path.Combine(dir, layout), layout);
+        var workers = new List<ModelBase>();
+        try
+        {
+            using (Settings(yoco, null))
+            {
+                var options = new TensorSharp.Runtime.Speculative.SpeculationOptions
+                {
+                    Enabled = true, SpeculatorName = TensorSharp.Runtime.Speculative.SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0,
+                };
+                await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() => StartDsparkNodes(path, draft, yoco, workers), options,
+                    label, prompts: DsparkPrompts, nearTie: 0.1);
+            }
+            output.WriteLine($"{label}: served speculative greedy over the nodes equals their plain greedy (alone and three at once)");
         }
         finally
         {

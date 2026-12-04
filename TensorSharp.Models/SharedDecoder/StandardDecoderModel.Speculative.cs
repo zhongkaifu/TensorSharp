@@ -127,6 +127,11 @@ namespace TensorSharp.Models
                         return "a draft layer's follow of the plain prompt is not mirrored across the nodes of a multi-node pipeline";
                     return null;
                 }
+                // Multi-node tensor parallelism as per-rank graphs: the verify (and the drafter's follows on the driver's ranks,
+                // which change what its steps run) is not mirrored to the other nodes' ranks.
+                if (SlotApiAcrossNodes)
+                    return "speculative decoding across the nodes of multi-node tensor parallelism is not mirrored to the other nodes' ranks " +
+                        "(a multi-node layer split speculates, the drafter on the driver)";
                 // The draft layer is not sharded, and per-rank graphs do not trace it.
                 // Per-rank graphs verify (each rank's recurrent states keep their window and commit on their device);
                 // the draft layer is not sharded, so a family loads none under tensor parallelism.

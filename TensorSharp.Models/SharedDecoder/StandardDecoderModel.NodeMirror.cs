@@ -27,7 +27,7 @@ namespace TensorSharp.Models
     public abstract partial class StandardDecoderModel
     {
         private const int SlotOpEnsure = TpControlModelFirst + 60;            // [vote, reserve, required, id]
-        private const int SlotOpForward = TpControlModelFirst + 61;           // [vote, wantLogits, n, (start, id, tokens) x n]
+        private const int SlotOpForward = TpControlModelFirst + 61;           // [vote, wantLogits, n, (start, id, tokens) x n, features?, (layers, rows x n)]
         private const int SlotOpRelease = TpControlModelFirst + 62;           // [vote, id]
         private const int SlotOpRewind = TpControlModelFirst + 63;            // [vote, tokens, id]
         private const int SlotOpRetain = TpControlModelFirst + 64;            // [vote, id, key]
@@ -40,6 +40,8 @@ namespace TensorSharp.Models
         private const int SlotOpMaterialize = TpControlModelFirst + 71;       // [vote, op, payload, target, tokens, target tokens, required, ends, consumable]
         private const int SlotOpConvertPrimary = TpControlModelFirst + 72;    // [vote, length, key]
         private const int SlotOpMedia = TpControlModelFirst + 73;             // [vote, start, id, tokens]
+        private const int SlotOpVerify = TpControlModelFirst + 74;            // [vote, window, n, (position, id) x n, tokens]
+        private const int SlotOpCommitVerify = TpControlModelFirst + 75;      // [vote, n, (position, kept, id) x n]
 
         /// <summary>Whether the slot API runs over the nodes: a node of a multi-node pipeline as graphs, or of multi-node tensor
         /// parallelism as per-rank graphs.</summary>
@@ -109,7 +111,7 @@ namespace TensorSharp.Models
         /// <summary>A worker's side of the mirrored slot operations.</summary>
         private bool HandleSlotControl(int op, int[] payload)
         {
-            if (op < SlotOpEnsure || op > SlotOpMedia) return false;
+            if (op < SlotOpEnsure || op > SlotOpCommitVerify) return false;
             var r = new ControlReader(payload);
             bool vote = r.Int() != 0;
             switch (op)
@@ -134,12 +136,26 @@ namespace TensorSharp.Models
                         ids[s] = r.Str();
                         chunks[s] = r.Ints();
                     }
+                    // The driver's drafter features: buffers of the same rows, so this node's step takes the same path and rows.
+                    var features = new float[n][];
+                    int[] layers = null;
+                    if (r.Int() != 0)
+                    {
+                        layers = r.Ints();
+                        for (int s = 0; s < n; s++)
+                            if (r.Int() is var rows and >= 0) features[s] = new float[(long)rows * layers.Length * Config.HiddenSize];
+                    }
                     RunSlotOp(vote, () =>
                     {
-                        bool ran = TryForwardSlots(ids, chunks, starts, new float[n][], null,
-                            wantLogits ? null : new SlotRowIO { Logits = false });
-                        if (ran) ReplenishSpareSlot(chunks);
-                        return ran;
+                        _mirroredFeatureLayers = layers;
+                        try
+                        {
+                            bool ran = TryForwardSlots(ids, chunks, starts, new float[n][], features,
+                                wantLogits ? null : new SlotRowIO { Logits = false });
+                            if (ran) ReplenishSpareSlot(chunks);
+                            return ran;
+                        }
+                        finally { _mirroredFeatureLayers = null; }
                     }, op);
                     break;
                 }
@@ -232,15 +248,77 @@ namespace TensorSharp.Models
                     RunSlotOp(vote, () => ForwardUnifiedMediaHere(id, tokens, start), op);
                     break;
                 }
+                case SlotOpVerify:
+                {
+                    int window = r.Int(), n = r.Int();
+                    var ids = new string[n];
+                    var positions = new int[n];
+                    for (int s = 0; s < n; s++)
+                    {
+                        positions[s] = r.Int();
+                        ids[s] = r.Str();
+                    }
+                    int[] tokens = r.Ints();
+                    RunSlotOp(vote, () => TryVerifySlotsHere(ids, positions, window, tokens, null, null, out _), op);
+                    break;
+                }
+                case SlotOpCommitVerify:
+                {
+                    int n = r.Int();
+                    var ids = new string[n];
+                    var positions = new int[n];
+                    var kept = new int[n];
+                    for (int s = 0; s < n; s++)
+                    {
+                        positions[s] = r.Int();
+                        kept[s] = r.Int();
+                        ids[s] = r.Str();
+                    }
+                    RunSlotOp(vote, () => { CommitBatchedSpecVerifyHere(ids, positions, kept); return true; }, op);
+                    break;
+                }
             }
             return true;
         }
 
-        /// <summary>A slot step's arguments for the workers (<see cref="SlotOpForward"/>).</summary>
-        private static void WriteSlotStep(ControlWriter w, IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, bool wantLogits)
+        /// <summary>A slot step's arguments for the workers (<see cref="SlotOpForward"/>), with the drafter features the driver
+        /// takes from it: the capture layers and each sequence's rows (-1: none), which the workers' steps capture alike (every
+        /// node then plans the same rows: a capture past the row replay's layer keeps every row).</summary>
+        private void WriteSlotStep(ControlWriter w, IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, bool wantLogits,
+            float[][] features)
         {
             w.Int(wantLogits ? 1 : 0).Int(requestIds.Count);
             for (int s = 0; s < requestIds.Count; s++) w.Int(starts[s]).Str(requestIds[s]).Ints(chunks[s] ?? Array.Empty<int>());
+            bool wants = features != null && Array.Exists(features, f => f != null);
+            w.Int(wants ? 1 : 0);
+            if (!wants) return;
+            if (!StepBlockFeatures)
+                throw new NotSupportedException($"{Config.Architecture}: a drafter's final-row features are not mirrored across the nodes.");
+            w.Ints(StepFeatureLayers);
+            for (int s = 0; s < requestIds.Count; s++)
+                w.Int(features[s] == null ? -1 : checked((int)(features[s].LongLength / StepFeatureSize)));
+        }
+
+        /// <summary>A worker's step of the driver's drafter features (<see cref="SlotOpForward"/>): the driver's capture layers,
+        /// which this node's steps take in place of its own drafter's (it has none); null elsewhere.</summary>
+        private int[] _mirroredFeatureLayers;
+
+        /// <summary>Whether a step's drafter features are layers' rows: the drafter's own, or on a worker the driver's.</summary>
+        private bool StepBlockFeatures => _mirroredFeatureLayers != null || HasBlockFeatures;
+
+        /// <summary>The layers a step's drafter features capture (<see cref="StepBlockFeatures"/>).</summary>
+        private int[] StepFeatureLayers => _mirroredFeatureLayers ?? BlockFeatureLayers;
+
+        /// <summary>A step's drafter feature row width.</summary>
+        private int StepFeatureSize => _mirroredFeatureLayers != null ? _mirroredFeatureLayers.Length * Config.HiddenSize : SpecFeatureSize;
+
+        /// <summary>A batched verify's arguments for the workers (<see cref="SlotOpVerify"/>).</summary>
+        private static void WriteSlotVerify(ControlWriter w, IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens)
+        {
+            int n = requestIds.Count;
+            w.Int(window).Int(n);
+            for (int s = 0; s < n; s++) w.Int(positions[s]).Str(requestIds[s]);
+            w.Ints(tokens.AsSpan(0, Math.Min(tokens.Length, checked(n * window))).ToArray());
         }
 
         /// <summary>A control op's payload: ints, strings ([length, UTF-16 units]) and int arrays ([length, values]).</summary>

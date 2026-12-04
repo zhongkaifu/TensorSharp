@@ -1284,7 +1284,7 @@ namespace TensorSharp.Models
         /// </remarks>
         private bool TryForwardSlots(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features = null, SlotRowIO rowIO = null)
-            => MirrorSlotOp(SlotOpForward, w => WriteSlotStep(w, requestIds, chunks, starts, rowIO?.Logits ?? true), false,
+            => MirrorSlotOp(SlotOpForward, w => WriteSlotStep(w, requestIds, chunks, starts, rowIO?.Logits ?? true, features), false,
                 () => TryForwardSlotsHere(requestIds, chunks, starts, outLogits, features, rowIO));
 
         private bool TryForwardSlotsHere(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
@@ -1360,7 +1360,7 @@ namespace TensorSharp.Models
         {
             // Drafter features come back round by round, into each sequence's buffer at its rows.
             bool wantsFeatures = features != null && Array.Exists(features, f => f != null);
-            int featureWidth = wantsFeatures ? SpecFeatureSize : 0;
+            int featureWidth = wantsFeatures ? StepFeatureSize : 0;
             int step = stepRows > 0 ? stepRows : _maxSequenceStepRows, n = requestIds.Count, rounds = 0;
             for (int s = 0; s < n; s++) rounds = Math.Max(rounds, ((chunks[s]?.Length ?? 0) + step - 1) / step);
             // A chunk whose rows its request's drafter follows (FollowPlainPrompt, FollowUnspeculatedPrompt) is followed in every
