@@ -318,6 +318,7 @@ namespace
         // Tensor-parallel partials (OP_ALLREDUCE) in program order: each ends a segment of TSGgml_GraphRunRanked, after
         // which the ranks sum it in place. A graph run alone (one rank) reads them as they are.
         std::vector<ggml_tensor*> tp_partials;
+        std::vector<tsg::TpExchangeLayout> tp_layouts;   // one a partial (GraphOp.AllReduce's layout parameters)
         // Effects and pauses in program order (kind 0: effects[i], 1: host_moe[i]): the graph is expanded in this
         // order, so a pause's boundary tensors precede everything that reads its result.
         std::vector<std::pair<int, int>> order;
@@ -1481,6 +1482,15 @@ namespace
             if (t->type != GGML_TYPE_F32) t = ggml_cast(ctx, t, GGML_TYPE_F32);
             else if (!ggml_is_contiguous(t)) t = ggml_cont(ctx, t);
             g->tp_partials.push_back(t);
+            // How the partials are laid out (a gather's shares, a broadcast's root), when the program says.
+            namespace a = slots::all_reduce;
+            tsg::TpExchangeLayout layout;
+            layout.width = ipar(a::IP_SHARE_WIDTH, a::IP_SHARE_WIDTH_DEFAULT);
+            layout.groups = ipar(a::IP_SHARE_GROUPS, a::IP_SHARE_GROUPS_DEFAULT);
+            layout.degree = static_cast<int>(ipar(a::IP_SHARE_DEGREE, a::IP_SHARE_DEGREE_DEFAULT));
+            layout.rank = static_cast<int>(ipar(a::IP_SHARE_RANK, a::IP_SHARE_RANK_DEFAULT));
+            layout.root = static_cast<int>(ipar(a::IP_ROOT, a::IP_ROOT_DEFAULT));
+            g->tp_layouts.push_back(layout);
             return t;
         }
         case OP_ROPE_MULTI:
@@ -4083,6 +4093,7 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
             plan.allreduce_f32 = exact_f32 != 0;
             plan.graph = g->graph;
             plan.ar_tensor = g->tp_partials;
+            plan.ar_layout = g->tp_layouts;
             if (!tsg::tp_plan_segments(plan, g->tp_partials)) return 0;
             for (const Output& o : g->outputs)
                 if (o.data != nullptr)

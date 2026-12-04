@@ -2393,19 +2393,23 @@ namespace TensorSharp.Models
                     }
                     // The gathered layout: the ranks' shares of what the output projection reads, summed, then each rank's
                     // rows of the projection (the sum below gathers them).
+                    long rowShares = 0;   // the block's partial is each rank's rows of the hidden size (a gather)
                     if (gatheredAttention)
                     {
                         string projection = AttentionOutputWeight(layer);
                         int degree = lead.Degree;   // every rank's over the nodes of a multi-node group
                         long share = ShardInputWidth(projection, 0) / degree;
-                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, LayRankShare(steps[r], block[r], share, degree));
-                        for (int r = 0; r < ranks; r++)
-                            block[r] = LayRankShare(steps[r], steps[r].MatMul(projection, block[r]), Config.HiddenSize / degree, degree);
+                        for (int r = 0; r < ranks; r++) block[r] = ExchangeShares(steps[r], block[r], share, 1, degree);
+                        rowShares = Config.HiddenSize / degree;
+                        for (int r = 0; r < ranks; r++)   // the rank's rows
+                            block[r] = steps[r].MatMul(projection, UnlayShares(steps[r], block[r], share, 1, degree));
                     }
                     if (walk.SumsPartials)
-                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
+                        for (int r = 0; r < ranks; r++)
+                            block[r] = rowShares > 0 ? ExchangeShares(steps[r], block[r], rowShares, 1, lead.Degree) : steps[r].Op(GraphOp.AllReduce, block[r]);
                     for (int r = 0; r < ranks; r++)
                     {
+                        if (rowShares > 0) block[r] = UnlayShares(steps[r], block[r], rowShares, 1, lead.Degree);
                         h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Mixer, context[r], block[r]);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.stream.mixer", h[r], width);
                     }
@@ -2434,13 +2438,18 @@ namespace TensorSharp.Models
                     }
                     if (gathered)
                     {
-                        for (int r = 0; r < ranks; r++) moe[r] = moe[r] with { Activations = steps[r].Op(GraphOp.AllReduce, moe[r].Activations) };
-                        for (int r = 0; r < ranks; r++) block[r] = EmitGatheredMoeRows(steps[r], layer, moe[r]);
+                        int[] summed = new int[ranks];
+                        for (int r = 0; r < ranks; r++) summed[r] = ExchangeMoeActivations(steps[r], layer, moe[r]);
+                        for (int r = 0; r < ranks; r++)   // the rank's rows
+                            block[r] = EmitGatheredMoeRows(steps[r], layer, moe[r] with { Activations = UnlayMoeActivations(steps[r], layer, moe[r], summed[r]) });
                     }
                     if (walk.SumsPartials)
-                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
+                        for (int r = 0; r < ranks; r++)
+                            block[r] = gathered ? ExchangeShares(steps[r], block[r], Config.HiddenSize / lead.Degree, 1, lead.Degree)
+                                : steps[r].Op(GraphOp.AllReduce, block[r]);
                     for (int r = 0; r < ranks; r++)
                     {
+                        if (gathered) block[r] = UnlayShares(steps[r], block[r], Config.HiddenSize / lead.Degree, 1, lead.Degree);
                         h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Ffn, context[r], block[r]);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.stream.ffn", h[r], width);
                     }
