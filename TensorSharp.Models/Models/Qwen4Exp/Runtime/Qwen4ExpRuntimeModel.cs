@@ -579,6 +579,7 @@ namespace TensorSharp.Models
         {
             ReadHyperConnectionsAsQ8_0();
             RequantizeDraftExperts();
+            RequantizeCudaRecurrentProjections();
             base.PrepareLoadedWeights();
             PleSpec p = Ple;
             for (int l = 0; l < Config.NumLayers; l++)

@@ -114,6 +114,10 @@ the kernel and stream organization used by SGLang for Qwen4.
 - `TS_GGML_CUDA_GREEDY_REDUCE=1` reduces large-vocabulary greedy logits on
   CUDA and copies the selected IDs back to the host. Equal logits choose the
   lowest token ID.
+- `TS_Q4E_CUDA_Q8_RECURRENT=1` converts eligible BF16 recurrent projections
+  of a single-device CUDA Safetensors model to Q8_0 before loading them into
+  device memory. This option changes projection precision and can change
+  generated tokens. The recurrent state stays FP32.
 
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF
