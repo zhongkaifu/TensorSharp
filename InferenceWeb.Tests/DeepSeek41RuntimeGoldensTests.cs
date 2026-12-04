@@ -333,6 +333,36 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
         finally { ModelBase.LayerBalanceBytesForTests.Value = null; }
     }
 
+    /// <summary>
+    /// The span fixture's pass-on over four direct-CUDA stages (a GPU each): the stage extra handed on the devices (forced on
+    /// here; CudaStageLink's copies, ordered on the devices' streams) is the host's hand-off, bit for bit, over the long decode.
+    /// V4.1 1017 over four A40s on direct CUDA had drifted as on ggml_cuda with the extra on the devices (paired NLL x1.124).
+    /// </summary>
+    [MultiCudaTheory(4)]
+    [InlineData(4)]
+    public void KvSourceRowsPassedOnThroughAMiddleStageFollowTheRunOnDirectCuda(int stages)
+    {
+        Assert.Equal(4, stages);
+        ModelBase.LayerBalanceBytesForTests.Value = new long[] { 3, 1, 2, 1, 2, 1, 2 };
+        string census = "";
+        try
+        {
+            var host = RunRuntime("v41-span", BackendType.Cuda, _dir, LongDecode, yoco: false, layerSplit: 4,
+                prepare: m => m.StageHandOffOnHostForTests = true).Result;
+            DeepSeekGoldens.Result device;
+            DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = true;
+            try
+            {
+                device = RunRuntime("v41-span", BackendType.Cuda, _dir, LongDecode, yoco: false, layerSplit: 4,
+                    inspect: m => census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}").Result;
+            }
+            finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = false; }
+            AssertSameOutputs(host, device, "4 direct-CUDA stages, the extra on the devices against through the host");
+            output.WriteLine($"4 direct-CUDA stages: {host.Outputs.Count} outputs bit-equal ({census})");
+        }
+        finally { ModelBase.LayerBalanceBytesForTests.Value = null; }
+    }
+
     // ---------------------------------------------------------------- rewinds, YOCO, Engram placement
 
     /// <summary>A rewind within the compressors' reach (ratio-2 pairs, the Engram history) and the rows again leave the caches a
