@@ -1749,13 +1749,19 @@ namespace
             seq_len >= stream_threshold &&
             g_backend != nullptr;
 
-        if (stream_experts)
+        // A step of at most this many rows runs on the host when its stream does not fit (below): the host takes a few
+        // hundred rows in about the time the stream would. A wider step (a prompt chunk) keeps streaming, and one
+        // whose arena does not fit fails as a compute allocation, which the runtime retries in smaller steps that do
+        // stream: on the host, a tiered 16K-token prompt took 34 s to its first token against 10 s streamed.
+        constexpr int kHostFallbackRows = 512;
+        const bool host_fallback = p.run_on_cpu && seq_len <= kHostFallbackRows;
+        if (stream_experts && (p.post_expert_norm != nullptr || host_fallback))
         {
             // A complete expert stack plus scratch must fit even though uploads
             // are filtered to the experts routed in this batch; where it does
             // not, the layer's rows run on the host. (Spark evaluates an
             // offloaded layer once on the pinned device, rank 0 under TP.) Every
-            // family's streamed layer is checked: Qwen4-35B-A3B UD-Q4_K_XL with
+            // family's short step is checked: Qwen4-35B-A3B UD-Q4_K_XL with
             // 17 GB of resident experts on a 24 GB A5000 found no 480 MB for a
             // 132-row step of four new requests, and the step failed them all.
             MoeStreamMemoryPlan plan;
@@ -1939,7 +1945,19 @@ namespace
             backend_buffer.value = ggml_backend_alloc_ctx_tensors(ctx, g_backend);
             if (backend_buffer.value == nullptr)
             {
-                set_last_error("MoE prefill: failed to allocate backend buffer for graph tensors.");
+                // A short step whose stream the plan let through but the device could not place (its free memory
+                // was not one piece): its rows on the host after all, as when the plan refuses it.
+                if (stream_experts && host_fallback)
+                {
+                    MoEFFNGraphParams on_host = p;
+                    on_host.allow_device_stream = false;
+                    return moe_ffn_prefill_graph_impl(on_host);
+                }
+                // A streamed prompt chunk: worded as the graph builder words a compute shortage, which the runtime
+                // retries in smaller steps (StandardDecoderModel.IsGraphAllocationFailure); any other step fails.
+                set_last_error(stream_experts
+                    ? "MoE prefill: failed to allocate the graph's compute memory (a streamed layer's experts and scratch)."
+                    : "MoE prefill: failed to allocate backend buffer for graph tensors.");
                 return 0;
             }
         }
