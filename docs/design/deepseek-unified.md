@@ -877,6 +877,46 @@ the legacy's; the runtime's draft is the faster (5.2-5.8 vs 9.2-12.6 ms). V4.1 w
 partings from plain greedy at the first differing token (TeacherForcedNll, single rows): 4 under 0.05 nat, 5 under 0.6 (the
 verify rows' own spread, S0's tf B5), 2 above (prose 0.98, long_summary 1.31) - information under S4-Q6.
 
+### 7.10 S8b status: multi-node on the unified runtime (D12)
+
+**Multi-node layer split as graphs** (`StandardDecoderModel.NodePipeline.cs`, hooks in `TryRunStagedGraphStep`): every node
+runs the driver's forward calls (ModelBase mirrors forward / prompt forward / refill / reset / truncate; the prompt flag now
+reaches the workers, `TpControlForwardPrompt`), so a node takes the one-process code path: the same prompt chunks, row replay
+calls and step shapes. A node runs its own local stages as graphs; a node boundary carries what a local stage boundary
+carries, as a header (rows, stream width, carry width, extra floats) and one body: the residual stream (V4.1: hc x hidden),
+the family's stage carry (V4.1: the delayed gate, a crossing index group's queries and weights) and its stage extra (V4.1:
+the KV sources' newly written rows for the later stages' mirrors). A row replay (YOCO) cuts on the node that holds the replay
+layer; later nodes run the kept rows. Only the first stage's node embeds; the head's node returns the logits, to node 0 when
+another node runs the head. A family compares stages over the pipeline with `PipelineStageOf` (another node's layer: before
+or after every local stage) and `SplitsWholeLayers` (V4.1's `Staged`/`StageOf` take them). Media: the driver's span reaches
+every node (place and length: prompt chunks, replay calls, V4.1's visual router bias and Engram mask), the embedding node its
+rows; every node loads the companion's router biases for its own layers. Graph-only families (`RequiresGraphs`: DeepSeek
+V4.1, gpt-oss, Qwen3.8 Flash Next; Gemma 4 and the others are not multi-node tested) run so; a family with per-op layers keeps the per-op stage protocol. A node
+whose stages are tensor-parallel groups runs them as per-rank graphs (the multi-node hybrid). Generic: no family code beyond
+the stage carry / extra hooks the local layer split already had.
+
+**Multi-node tensor parallelism on the managed executor** (`RankGraphsServe` -> `DistributedRanksServe`): a distributed group's
+local ranks run their shards of the global degree (S8's `ShardRank`, 818dd29e) as per-rank graphs; each stage collective is
+the group's hierarchical all-reduce (the node's ranks, then the nodes in node order). DeepSeek's gathered layout makes every
+exchange one value and zeros, so the sum is exact (Engram's row shares over the global ranks too). The nodes vote on the
+model and settings first. Refused at load, named: a graph-only family with one rank a node, and an executor that reduces no
+ranks across nodes yet (GGML: scope 3, after S8's exchange mechanics).
+
+**Serving over the nodes** (`StandardDecoderModel.NodeMirror.cs`): the driver mirrors every slot operation the engine drives
+(slots, slot steps, media forwards, releases, rewinds, the prefix cache's retain / discard / clone / rebind / capture /
+materialize / convert) to the workers before running it; after each operation that adds, drops or moves a slot the nodes vote
+on what they hold (a node whose own memory evicted a slot stops the group). Off across nodes: greedy ids, row IO, idle
+slices, checkpoint files, a node's own retry of a step that found no memory, speculation (its verify across nodes runs per
+op; a graph verify across nodes is scope 5).
+
+**Validation (Mac; artifacts/s8b in the worktree):** in-process nodes over TCP loopback (managed): V4.1 layer split 2-4
+nodes, two-stage nodes, YOCO, teacher-forced greedy, the hybrid, a vision request, TP 2 nodes x 2 ranks with YOCO and Engram
+row shares, serving (three conversations at once, then their follow-up turns from the prefix cache; layer split exact and
+YOCO, TP): bit for bit one device (serving: token for token, the same reuse); gpt-oss layer split == one device, hybrid ==
+the local hybrid bit for bit, TP within its reordered-sum bound; Qwen3.8 Flash Next nodes == its local stages bit for bit.
+One process a node (`dotnet InferenceWeb.Tests.dll multinode-worker`): ggml-cpu and managed layer splits bit for bit one
+device. The candidate mask across nodes is a skipped placeholder until S5's 4b910c61 reaches feature.
+
 ## 8. Decisions
 
 Decided by the coordinator on 2026-12-02/03 (binding for every stage): D1-D15 as recommended, with D3's fallback (an
@@ -964,6 +1004,12 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S6-9 | On ggml_cuda a graph with TensorSharp's own nodes and host-expert pauses runs its segments on the fused-op backend | the owned nodes (QuantRound, PoolMax1d, exact F32 attention / products) run only there; same stream, so the pauses' reads and writes stay ordered |
 | S6-10 (coordinator: accepted with conditions) | A qualified greedy request's family-block drafter runs without the cost governor (`SpecGreedyScheduleIsTimingFree`) | the coordinator's determinism gate: the governor's wall-clock verdicts choose which steps verify, and on the GPU lanes the text follows that choice (S0: identical schedules gave identical texts, the legacy's did not); sampled requests keep the governor. Conditions met: real-weight runs with it on (incl. a low-acceptance probe: the runtime's DSpark never fell below its own plain, x1.03 at worst), 7 sends a prompt identical on V4 and V4.1. Other families' greedy speculative text also follows the governor's timing on GGML GPUs; the flag stays opt-in (DeepSeek) - a follow-up question for the user |
 | S6-12 | Several V4 requests at once on ggml_cuda take a 0.35 tie in the synthetic engine check | their batched verify windows (18 rows, tiled quantized products) parted from the plain batch's decode rows at the 15th token by 0.295 of the largest logit inside a two-token repetition (a route flip of the fixture's Q8 noise); the solo stream is bit for bit there and rejected drafts leave no trace bit for bit on every lane; open, beside S6-7 |
+| S8b-1 | A multi-node pipeline of a graph-only family runs its nodes' stages as graphs; families with per-op layers keep the per-op stage protocol | D12: generic for graph-only families; the per-op families' multi-node verify is per op and validated as it is |
+| S8b-2 | A node boundary carries the local stage boundary's payload (stream, carry, stage extra) as header + one body; the replay cut is planned alike on every node | the local layer split's carry and mirrors were already exact; the nodes take the same steps because they run the same calls |
+| S8b-3 | Multi-node TP: managed executor first (hierarchical sum through `DistributedTensorParallelGroup`); one local rank a node refused for graph-only families; GGML after S8's exchange mechanics | the rank graphs shard by local ranks; a one-rank node would hold every weight whole (a silent replication) |
+| S8b-4 | Serving across nodes mirrors the slot API from the driver; the nodes vote on their slots after structural operations and stop on a difference | memory-driven evictions are per node; a node answering from other rows must not go unnoticed |
+| S8b-5 | Speculation on graph nodes is refused by name until a graph verify across nodes exists (scope 5) | the per-op distributed verify cannot run beside graph-only nodes |
+| S8b-6 | Mac multi-node tests: managed nodes in one process (TCP loopback), GGML nodes one process each (the test assembly's own entry point as the worker) | GGML's native state is per process |
 
 ## 9. Options and settings
 
