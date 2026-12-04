@@ -1010,7 +1010,7 @@ out of the mapping (56.9 s to ready, 129.3 GiB resident).
 | host RSS at 512 (anon) | 4.32 GiB (2.35) vs legacy 3.71-4.33 (1.24-1.75) | 3.85 (1.83) vs 5.0 (2.26) |
 | VRAM per GPU at 512 | 40870, 40135, 40357, 40923 vs 40996, 40183, 40409, 40989 | 42177, 41759, 40865, 41367 vs 40435, 39793, 40541, 41113 (+4.3/+4.9/+0.8/+0.6%) |
 | VRAM at 16,000 tokens | 41362, 40809, 40713, 41181 vs 43850, 42403, 40263, 40841 | pre-S5b (s9q has none of S5b's direct-CUDA work): 45239, 45273, 43017, 43507 vs 40435, 39793, 40541, 41113 (+5.8 to +13.8%; no OOM); pp16000 246 vs 627 tok/s, decode 12.9 vs 27.3. V4.1 attention on direct CUDA had no sparse bound (every visible compressed row under a mask, scores past the explicit-rows budget): S5b's lane, re-measured on its head and in final validation |
-| VRAM at C = 4 short (server) | 40450, 39745, 40415, 40973 vs 40784, 40387, 40961, 41539 | (a12m, VM2) |
+| VRAM at C = 4 short (server) | 40450, 39745, 40415, 40973 vs 40784, 40387, 40961, 41539 | 40893, 40271, 40885, 41417 vs 40829, 40515, 40899, 41485 (+0.2 / -0.6 / -0.0 / -0.2%); anon RSS 1.81 vs 2.32 GiB; pre-S5b aggregate 29.5 vs 59.0 tok/s |
 | C = 4 x ~10K concurrent prefills | no OOM; 44488, 42963, 41341, 41843 vs 44460, 43369, 41263, 41847 (s9c) | (a12m, VM2) |
 | a second 32K prefill in one process | legacy OOMs (cudaMalloc 2086 MiB on device 0 after run 1); the runtime's arm waits for S5's ggml_cuda fix on feature (its scratch merge with wip/dsv4-perf was void) | legacy 2 x 32K ok (577 tok/s); runtime: final validation |
 | long decode (4K + 4K) | 41268, 40581, 40587, 41095 vs 44378, 42869, 40223, 40801; RSS 21.5 vs 24.3 | |
