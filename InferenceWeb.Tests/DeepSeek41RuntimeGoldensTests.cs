@@ -343,7 +343,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
     public void KvSourceRowsPassedOnThroughAMiddleStageFollowTheRunOnDirectCuda(int stages)
     {
         Assert.Equal(4, stages);
-        ModelBase.LayerBalanceBytesForTests.Value = new long[] { 3, 1, 2, 1, 2, 1, 2 };
+        ModelBase.StageCutsForTests.Value = l => l is 1 or 3 or 5;
         string census = "";
         try
         {
@@ -360,7 +360,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
             AssertSameOutputs(host, device, "4 direct-CUDA stages, the extra on the devices against through the host");
             output.WriteLine($"4 direct-CUDA stages: {host.Outputs.Count} outputs bit-equal ({census})");
         }
-        finally { ModelBase.LayerBalanceBytesForTests.Value = null; }
+        finally { ModelBase.StageCutsForTests.Value = null; }
     }
 
     // ---------------------------------------------------------------- rewinds, YOCO, Engram placement
