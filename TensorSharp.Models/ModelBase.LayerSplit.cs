@@ -26,6 +26,10 @@ public abstract partial class ModelBase
     /// another's state within a step keeps them together.</summary>
     protected virtual bool LayerCutAllowed(int layer) => true;
 
+    /// <summary>Tests: the per-layer bytes a whole-layer split balances instead of the checkpoint's (null: the checkpoint's), the
+    /// embedding and head then weighing nothing: a check that needs its layers on given stages states them as weights.</summary>
+    internal static readonly System.Threading.AsyncLocal<long[]> LayerBalanceBytesForTests = new();
+
     protected void ConfigureLayerPlacement(string executionIdentity, bool balanceWeightBytes = false)
     {
         if (LayerSplitGroup == null && LayerSplitDegree <= 1) return;
@@ -49,6 +53,13 @@ public abstract partial class ModelBase
             }
             if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
             head = checked(head + LastStageExtraBalanceBytes);
+        }
+        if (LayerBalanceBytesForTests.Value is { } forced && forced.Length == Config.NumLayers)
+        {
+            bytes = (long[])forced.Clone();
+            embedding = 0;
+            head = 0;
+            balanceWeightBytes = true;
         }
         // Every planner keeps the model's cut rule (LayerCutAllowed) on every boundary, between nodes as between a node's
         // stages: the topology planner and the even split used to drop it, so a node boundary could separate a KV-shared layer
