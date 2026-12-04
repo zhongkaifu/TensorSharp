@@ -1093,8 +1093,293 @@ void tp_p2p_allreduce_free()
 {
     g_p2p.clear();
 }
+
+int tp_cuda_get_2d_async(ggml_backend_t backend, void* dst, std::size_t dpitch, const void* src, std::size_t spitch,
+                         std::size_t width, std::size_t height)
+{
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) return 0;
+    auto* ctx = static_cast<ggml_backend_cuda_context*>(backend->context);
+    int previous = 0;
+    const bool restore = cudaGetDevice(&previous) == cudaSuccess;
+    cudaError_t status = cudaSetDevice(ctx->device);
+    if (status == cudaSuccess)
+        status = cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToHost, ctx->stream());
+    if (restore) cudaSetDevice(previous);
+    if (status != cudaSuccess)
+    {
+        set_last_error(std::string("Tensor-parallel share download failed: ") + cudaGetErrorString(status));
+        return -1;
+    }
+    return 1;
+}
+
+// --- An exchange the devices drive through pinned host memory (no host wait) --------------------------------------------
+//
+// Where peer copies are not usable, a ranked step's exchanges went through the host: every rank's segment waited on, its
+// partial downloaded, the total summed or placed on the host, uploaded (tp_host_exchange) - a host wait every exchange,
+// 160 a V4.1 decode step. Here the devices order themselves with events instead and the host only queues the work: each
+// rank downloads its partial (a gather's share, a broadcast root's value) into pinned memory and records an event; every
+// rank waits for its peers' events and uploads what it needs (a gather's whole row block; a sum's peer partials, summed on
+// the device in rank order, the bits the host sum gives; a broadcast's value). Blocks alternate between two sets: a rank
+// writes a block only after every rank recorded that it finished reading that block's previous contents.
+namespace {
+
+__global__ void tp_pinned_sum_kernel(float* dst, P2pSources src, int nranks, int64_t n)
+{
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x)
+    {
+        float acc = src.p[0][i];
+        for (int k = 1; k < nranks; ++k) acc += src.p[k][i];
+        dst[i] = acc;
+    }
+}
+
+struct PinnedExchange
+{
+    int count = 0;
+    int devices[TSG_MAX_DEVICES] = {};
+    float* slot[2][TSG_MAX_DEVICES] = {};     // a rank's download (a sum's partial)
+    size_t slot_bytes[2][TSG_MAX_DEVICES] = {};
+    float* whole[2] = {};                     // a gather's or broadcast's tensor, every rank writing its part
+    size_t whole_bytes[2] = {};
+    cudaEvent_t ready[2][TSG_MAX_DEVICES] = {}, read[2][TSG_MAX_DEVICES] = {};
+    float* scratch[TSG_MAX_DEVICES] = {};     // a sum's peer partials on the rank's device
+    size_t scratch_bytes[TSG_MAX_DEVICES] = {};
+    unsigned parity = 0;
+    bool broken = false;
+
+    void clear()
+    {
+        int previous = 0;
+        const bool restore = cudaGetDevice(&previous) == cudaSuccess;
+        for (int r = 0; r < count; ++r)
+            if (cudaSetDevice(devices[r]) == cudaSuccess) cudaDeviceSynchronize();
+        for (int b = 0; b < 2; ++b)
+        {
+            for (int r = 0; r < count; ++r)
+            {
+                if (slot[b][r]) cudaFreeHost(slot[b][r]);
+                slot[b][r] = nullptr;
+                slot_bytes[b][r] = 0;
+                if (cudaSetDevice(devices[r]) == cudaSuccess)
+                {
+                    if (ready[b][r]) cudaEventDestroy(ready[b][r]);
+                    if (read[b][r]) cudaEventDestroy(read[b][r]);
+                }
+                ready[b][r] = read[b][r] = nullptr;
+            }
+            if (whole[b]) cudaFreeHost(whole[b]);
+            whole[b] = nullptr;
+            whole_bytes[b] = 0;
+        }
+        for (int r = 0; r < count; ++r)
+        {
+            if (scratch[r] && cudaSetDevice(devices[r]) == cudaSuccess) cudaFree(scratch[r]);
+            scratch[r] = nullptr;
+            scratch_bytes[r] = 0;
+        }
+        if (restore) cudaSetDevice(previous);
+        count = 0;
+        parity = 0;
+        broken = false;
+    }
+};
+
+PinnedExchange g_pinned;
+
+// Grow a pinned block (every queue drained first: a pending copy may read the old one).
+bool pinned_grow(PinnedExchange& s, float*& block, size_t& have, size_t need)
+{
+    if (block != nullptr && have >= need) return true;
+    int previous = 0;
+    const bool restore = cudaGetDevice(&previous) == cudaSuccess;
+    for (int r = 0; r < s.count; ++r)
+        if (cudaSetDevice(s.devices[r]) == cudaSuccess) cudaDeviceSynchronize();
+    if (restore) cudaSetDevice(previous);
+    if (block) cudaFreeHost(block);
+    block = nullptr;
+    have = 0;
+    const size_t want = need + need / 4;
+    if (cudaHostAlloc(reinterpret_cast<void**>(&block), want, cudaHostAllocPortable) != cudaSuccess)
+    {
+        block = nullptr;
+        cudaGetLastError();
+        return false;
+    }
+    have = want;
+    return true;
+}
+
+} // namespace
+
+int tp_pinned_exchange(ggml_backend_t* backends, ggml_tensor** nodes, int count, const TpExchangeLayout* layouts)
+{
+    if (count < 2 || count > TSG_MAX_DEVICES) return 0;
+    const int64_t n = ggml_nelements(nodes[0]);
+    int devices[TSG_MAX_DEVICES];
+    cudaStream_t streams[TSG_MAX_DEVICES];
+    for (int r = 0; r < count; ++r)
+    {
+        if (backends[r] == nullptr || !ggml_backend_is_cuda(backends[r]) || nodes[r] == nullptr || nodes[r]->type != GGML_TYPE_F32
+            || !ggml_is_contiguous(nodes[r]) || ggml_nelements(nodes[r]) != n)
+            return 0;
+        auto* ctx = static_cast<ggml_backend_cuda_context*>(backends[r]->context);
+        devices[r] = ctx->device;
+        streams[r] = ctx->stream();
+    }
+    if (n == 0) return 1;
+    PinnedExchange& s = g_pinned;
+    if (s.broken) return 0;
+    if (s.count != count || !std::equal(devices, devices + count, s.devices))
+    {
+        s.clear();
+        s.count = count;
+        std::copy(devices, devices + count, s.devices);
+    }
+    const size_t bytes = static_cast<size_t>(n) * sizeof(float);
+
+    // The layout (as tp_host_exchange reads it); a multi-node group's exchanges cross the nodes through the host instead.
+    int root = -1, local_root = -1;
+    bool gather = false;
+    int64_t width = 0, blocks = 0;
+    int degree = 0;
+    if (layouts != nullptr && layouts[0].root >= 0)
+    {
+        root = layouts[0].root;
+        for (int r = 0; r < count; ++r)
+        {
+            if (layouts[r].root != root) return 0;
+            if (layouts[r].rank == root) local_root = r;
+        }
+        if (local_root < 0) return 0;
+    }
+    else if (layouts != nullptr && layouts[0].width > 0)
+    {
+        width = layouts[0].width;
+        degree = layouts[0].degree;
+        const int64_t groups = std::max<int64_t>(1, layouts[0].groups), row = width * groups * degree;
+        if (degree != count || row <= 0 || n % row != 0) return 0;
+        blocks = n / row * groups;
+        for (int r = 0; r < count; ++r)
+            if (layouts[r].width != width || layouts[r].groups != layouts[0].groups || layouts[r].degree != degree
+                || layouts[r].rank < 0 || layouts[r].rank >= degree)
+                return 0;
+        gather = true;
+    }
+
+    int previous = 0;
+    const bool restore = cudaGetDevice(&previous) == cudaSuccess;
+    auto fail = [&](const char* what)
+    {
+        set_last_error(std::string("Tensor-parallel pinned exchange failed (") + what + "): " + cudaGetErrorString(cudaGetLastError()));
+        s.broken = true;
+        if (restore) cudaSetDevice(previous);
+        return -1;
+    };
+    const int b = static_cast<int>(s.parity & 1u);
+    // Every block and event before anything is queued (a failure leaves nothing half done).
+    if (gather || root >= 0)
+    {
+        if (!pinned_grow(s, s.whole[b], s.whole_bytes[b], bytes)) { if (restore) cudaSetDevice(previous); return 0; }
+    }
+    else
+        for (int r = 0; r < count; ++r)
+            if (!pinned_grow(s, s.slot[b][r], s.slot_bytes[b][r], bytes)) { if (restore) cudaSetDevice(previous); return 0; }
+    for (int r = 0; r < count; ++r)
+    {
+        if (cudaSetDevice(devices[r]) != cudaSuccess) return fail("device");
+        if (!s.ready[b][r] && cudaEventCreateWithFlags(&s.ready[b][r], cudaEventDisableTiming) != cudaSuccess) return fail("event");
+        if (!s.read[b][r] && cudaEventCreateWithFlags(&s.read[b][r], cudaEventDisableTiming) != cudaSuccess) return fail("event");
+        if (!gather && root < 0 && s.scratch_bytes[r] < bytes * static_cast<size_t>(count - 1))
+        {
+            cudaStreamSynchronize(streams[r]);
+            if (s.scratch[r]) cudaFree(s.scratch[r]);
+            s.scratch[r] = nullptr;
+            s.scratch_bytes[r] = 0;
+            if (cudaMalloc(reinterpret_cast<void**>(&s.scratch[r]), bytes * static_cast<size_t>(count - 1)) != cudaSuccess)
+                return fail("scratch");
+            s.scratch_bytes[r] = bytes * static_cast<size_t>(count - 1);
+        }
+    }
+    s.parity++;
+
+    // Downloads: each rank's part, once every rank finished reading what this block set held two exchanges ago.
+    for (int r = 0; r < count; ++r)
+    {
+        if (root >= 0 && r != local_root) continue;
+        if (cudaSetDevice(devices[r]) != cudaSuccess) return fail("device");
+        for (int k = 0; k < count; ++k)
+            if (k != r && cudaStreamWaitEvent(streams[r], s.read[b][k], 0) != cudaSuccess) return fail("wait read");
+        cudaError_t st;
+        if (gather)
+        {
+            const size_t share = static_cast<size_t>(width) * sizeof(float), pitch = share * static_cast<size_t>(degree);
+            const size_t at = static_cast<size_t>(layouts[r].rank) * share;
+            st = cudaMemcpy2DAsync(reinterpret_cast<char*>(s.whole[b]) + at, pitch, static_cast<const char*>(nodes[r]->data) + at, pitch,
+                                   share, static_cast<size_t>(blocks), cudaMemcpyDeviceToHost, streams[r]);
+        }
+        else if (root >= 0)
+            st = cudaMemcpyAsync(s.whole[b], nodes[r]->data, bytes, cudaMemcpyDeviceToHost, streams[r]);
+        else
+            st = cudaMemcpyAsync(s.slot[b][r], nodes[r]->data, bytes, cudaMemcpyDeviceToHost, streams[r]);
+        if (st != cudaSuccess) return fail("download");
+        if (cudaEventRecord(s.ready[b][r], streams[r]) != cudaSuccess) return fail("ready");
+    }
+    // Uploads: what each rank needs once its peers' parts are in.
+    for (int r = 0; r < count; ++r)
+    {
+        if (cudaSetDevice(devices[r]) != cudaSuccess) return fail("device");
+        if (root >= 0)
+        {
+            if (r != local_root)
+            {
+                if (cudaStreamWaitEvent(streams[r], s.ready[b][local_root], 0) != cudaSuccess
+                    || cudaMemcpyAsync(nodes[r]->data, s.whole[b], bytes, cudaMemcpyHostToDevice, streams[r]) != cudaSuccess)
+                    return fail("broadcast");
+            }
+        }
+        else if (gather)
+        {
+            for (int k = 0; k < count; ++k)
+                if (k != r && cudaStreamWaitEvent(streams[r], s.ready[b][k], 0) != cudaSuccess) return fail("wait ready");
+            // The whole block in one contiguous copy (its own share rewritten with the same bits): the peers' shares alone, as 2-D
+            // copies of share-wide rows, made a 512-row V4.1 prompt step three times slower (2 KB rows, three copies a rank).
+            if (cudaMemcpyAsync(nodes[r]->data, s.whole[b], bytes, cudaMemcpyHostToDevice, streams[r]) != cudaSuccess) return fail("gather");
+        }
+        else
+        {
+            P2pSources src = {};
+            int k_slot = 0;
+            for (int k = 0; k < count; ++k)
+            {
+                if (k == r) { src.p[k] = static_cast<const float*>(nodes[r]->data); continue; }
+                float* dst = s.scratch[r] + static_cast<size_t>(k_slot++) * static_cast<size_t>(n);
+                if (cudaStreamWaitEvent(streams[r], s.ready[b][k], 0) != cudaSuccess
+                    || cudaMemcpyAsync(dst, s.slot[b][k], bytes, cudaMemcpyHostToDevice, streams[r]) != cudaSuccess)
+                    return fail("sum upload");
+                src.p[k] = dst;
+            }
+            const int threads = 256;
+            const int grid = static_cast<int>(std::min<int64_t>((n + threads - 1) / threads, 4096));
+            tp_pinned_sum_kernel<<<grid, threads, 0, streams[r]>>>(static_cast<float*>(nodes[r]->data), src, count, n);
+            if (cudaGetLastError() != cudaSuccess) return fail("sum");
+        }
+        if (cudaEventRecord(s.read[b][r], streams[r]) != cudaSuccess) return fail("read");
+    }
+    if (restore) cudaSetDevice(previous);
+    return 1;
+}
+
+void tp_pinned_exchange_free()
+{
+    g_pinned.clear();
+}
+
 #else
 int tp_p2p_allreduce_f32(ggml_backend_t*, ggml_tensor**, int) { return 0; }
+int tp_cuda_get_2d_async(ggml_backend_t, void*, std::size_t, const void*, std::size_t, std::size_t, std::size_t) { return 0; }
+int tp_pinned_exchange(ggml_backend_t*, ggml_tensor**, int, const TpExchangeLayout*) { return 0; }
+void tp_pinned_exchange_free() {}
 void tp_p2p_allreduce_free() {}
 #endif
 
