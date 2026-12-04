@@ -1401,6 +1401,22 @@ namespace
         case OP_RESHAPE:
         {
             need(1);
+            // A reshape that does not keep the element count is the caller's shape bug: refuse it as the graph builder's error
+            // (the caller's exception names it) instead of ggml's assert ending the process.
+            if (nip >= 1 && nip <= 4)
+            {
+                std::int64_t count = 1;
+                std::string extents;
+                for (int i = 0; i < nip; i++)
+                {
+                    count *= ip[i];
+                    extents += (i > 0 ? " x " : "") + std::to_string(ip[i]);
+                }
+                if (count != ggml_nelements(src(0)))
+                    throw std::runtime_error("graph builder: a reshape of " + std::to_string(ggml_nelements(src(0))) + " elements ["
+                        + std::to_string(src(0)->ne[0]) + ", " + std::to_string(src(0)->ne[1]) + ", " + std::to_string(src(0)->ne[2]) + ", "
+                        + std::to_string(src(0)->ne[3]) + "] to " + extents + " (" + std::to_string(count) + ")");
+            }
             switch (nip)
             {
             case 1: return ggml_reshape_1d(ctx, src(0), ip[0]);
