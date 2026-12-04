@@ -156,15 +156,21 @@ namespace
 
     // Retain exactly the upstream TopKMask's selected blocks, ordered by cell. The
     // QSA region has a purely causal mask and its extra cells are the incomplete block.
-    __global__ void qsa_prefill_compact(const int32_t* picks, int pick_stride, int pick_count,
+    __global__ void qsa_compact_selected_cells(const int32_t* picks, int pick_stride, int pick_count,
         const float* scores, int score_stride, const int64_t* positions, int window,
         int32_t* output, int32_t* counts, int cell_stride)
     {
         const int row = blockIdx.x, tid = threadIdx.x;
         const int64_t position = positions[row];
+        auto* cells = output + static_cast<int64_t>(row) * cell_stride;
         if (position < 0 || position >= window)
         {
-            if (tid == 0) counts[row] = 0;
+            if (counts != nullptr)
+            {
+                if (tid == 0) counts[row] = 0;
+            }
+            else
+                for (int c = tid; c < cell_stride; c += blockDim.x) cells[c] = -1;
             return;
         }
         const int complete = static_cast<int>(position + 1) / ratio;
@@ -190,7 +196,6 @@ namespace
         __syncthreads();
         if (valid != 0) atomicAdd(&selected, valid);
         Sort(scratch).Sort(blocks);
-        auto* cells = output + static_cast<int64_t>(row) * cell_stride;
         for (int i = 0; i < picks_per_thread; ++i)
         {
             if (blocks[i] == invalid) break;
@@ -199,7 +204,19 @@ namespace
         }
         __syncthreads();
         if (tid < tail) cells[selected * ratio + tid] = complete * ratio + tid;
-        if (tid == 0) counts[row] = selected * ratio + tail;
+        const int n = selected * ratio + tail;
+        if (counts != nullptr)
+        {
+            if (tid == 0) counts[row] = n;
+        }
+        else
+            for (int c = n + tid; c < cell_stride; c += blockDim.x) cells[c] = -1;
+    }
+
+    __global__ void qsa_indexed_decode_mask(const int32_t* cells, std::uint16_t* mask, int count)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < count) mask[i] = cells[i] < 0 ? 0xFC00 : 0x0000;
     }
 
     struct QsaArgs
@@ -310,7 +327,7 @@ void tsg_qsa_keys_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
     CUDA_CHECK(cudaGetLastError());
 }
 
-void tsg_qsa_prefill_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
+void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
 {
     auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
     CUDA_CHECK(cudaSetDevice(context->device));
@@ -329,17 +346,25 @@ void tsg_qsa_prefill_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
             static_cast<const half*>(dst->src[4]->data), static_cast<float*>(dst->data),
             rows, pools, static_cast<int64_t>(dst->src[1]->nb[1] / sizeof(half)));
     }
-    else if (desc->kind == TSG_CUDA_QSA_PREFILL_COMPACT)
+    else if (desc->kind == TSG_CUDA_QSA_COMPACT)
     {
         const ggml_tensor* picks = dst->src[0];
         const ggml_tensor* scores = dst->src[1];
         const int rows = static_cast<int>(dst->ne[1]);
         auto* cells = static_cast<int32_t*>(dst->data);
-        qsa_prefill_compact<<<rows, prefill_threads, 0, stream>>>(static_cast<const int32_t*>(picks->data),
+        const bool indexed_decode = desc->i2 != 0;
+        qsa_compact_selected_cells<<<rows, prefill_threads, 0, stream>>>(static_cast<const int32_t*>(picks->data),
             static_cast<int>(picks->nb[1] / sizeof(int32_t)), static_cast<int>(picks->ne[0]),
             static_cast<const float*>(scores->data), static_cast<int>(scores->nb[1] / sizeof(float)),
             static_cast<const int64_t*>(dst->src[2]->data), desc->i1, cells,
-            cells + static_cast<int64_t>(rows) * cell_stride, cell_stride);
+            indexed_decode ? nullptr : cells + static_cast<int64_t>(rows) * cell_stride, cell_stride);
+    }
+    else if (desc->kind == TSG_CUDA_QSA_DECODE_MASK)
+    {
+        const int cells = static_cast<int>(dst->ne[0]);
+        constexpr int threads = 256;
+        qsa_indexed_decode_mask<<<(cells + threads - 1) / threads, threads, 0, stream>>>(
+            static_cast<const int32_t*>(dst->src[0]->data), static_cast<std::uint16_t*>(dst->data), cells);
     }
     else
     {

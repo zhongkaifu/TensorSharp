@@ -403,12 +403,13 @@ namespace
         {
             int depth = -1;
             int window = 0, picks = 0;
+            bool indexed_decode = false;
             ggml_tensor* q = nullptr;
             ggml_tensor* k = nullptr;
             ggml_tensor* v = nullptr;
             ggml_tensor* positions = nullptr;
             bool mma_index = false;
-        } qsa_prefill;
+        } qsa_selected;
         std::deque<tsg_kv_store_batch> kv_store_batches;
         int inkling_nodes = 0;
         std::vector<std::shared_ptr<tsg_ple_uva_table>> ple_uva_tables;
@@ -890,8 +891,8 @@ namespace
 #if defined(TSG_GGML_USE_CUDA)
     ggml_tensor* try_cuda_qsa_prefill_scores(TsgGraph* g, ggml_tensor* query, ggml_tensor* gathered,
                                            ggml_tensor* weights, ggml_tensor* visibility);
-    ggml_tensor* try_cuda_qsa_prefill(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
-                                    ggml_tensor* mask, float scale);
+    ggml_tensor* try_cuda_qsa_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                                                ggml_tensor* mask, float scale, ggml_prec precision, std::int64_t width);
 
     bool cuda_qsa_attention_hint(const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v,
                                 const ggml_tensor* mask, std::int64_t width)
@@ -1290,27 +1291,30 @@ namespace
             // does on TensorSharp's kernels, else densely.
             std::int64_t width = ipar(a::IP_KV_MAX, a::IP_KV_MAX_DEFAULT);
             const float scale = fpar(a::FP_SCALE, a::FP_SCALE_DEFAULT);
-            if (width > 0 && src(a::SRC_SINKS) == nullptr && src(a::SRC_Q)->ne[1] > 16)
-            {
-                bool keep_width = false;
-#if defined(TSG_GGML_USE_CUDA)
-                if (fpar(a::FP_MAX_BIAS, a::FP_MAX_BIAS_DEFAULT) == 0 && fpar(a::FP_SOFTCAP, a::FP_SOFTCAP_DEFAULT) == 0)
-                {
-                    if (ggml_tensor* sel = try_cuda_qsa_prefill(g, src(a::SRC_Q), src(a::SRC_K), src(a::SRC_V),
-                                                             src(a::SRC_MASK), scale))
-                        return sel;
-                    keep_width = cuda_qsa_attention_hint(src(a::SRC_Q), src(a::SRC_K), src(a::SRC_V), src(a::SRC_MASK), width);
-                }
-#endif
-                if (ggml_tensor* sel = try_selected_attention(g, src(a::SRC_Q), src(a::SRC_K), src(a::SRC_V), src(a::SRC_MASK), scale, width))
-                    return sel;
-                if (!keep_width) width = 0;
-            }
             ggml_tensor* q = src(a::SRC_Q);
             ggml_tensor* k = src(a::SRC_K);
             ggml_tensor* v = src(a::SRC_V);
             ggml_tensor* mask = src(a::SRC_MASK);
+            ggml_tensor* sinks = src(a::SRC_SINKS);
             const float max_bias = fpar(a::FP_MAX_BIAS, a::FP_MAX_BIAS_DEFAULT);
+            const float softcap = fpar(a::FP_SOFTCAP, a::FP_SOFTCAP_DEFAULT);
+            const auto precision = static_cast<ggml_prec>(ipar(a::IP_ACC_PRECISION, a::IP_ACC_PRECISION_DEFAULT));
+#if defined(TSG_GGML_USE_CUDA)
+            if (width > 0 && sinks == nullptr && max_bias == 0 && softcap == 0 && ipar(a::IP_BAND, a::IP_BAND_DEFAULT) == 0)
+                if (ggml_tensor* sel = try_cuda_qsa_selected_attention(g, q, k, v, mask, scale, precision, width))
+                    return sel;
+#endif
+            if (width > 0 && sinks == nullptr && q->ne[1] > 16)
+            {
+                bool keep_width = false;
+#if defined(TSG_GGML_USE_CUDA)
+                if (max_bias == 0 && softcap == 0)
+                    keep_width = cuda_qsa_attention_hint(q, k, v, mask, width);
+#endif
+                if (ggml_tensor* sel = try_selected_attention(g, q, k, v, mask, scale, width))
+                    return sel;
+                if (!keep_width) width = 0;
+            }
 #if defined(TSG_GGML_USE_CUDA)
             // Upstream v1.1.1 selects stride-aware MMA for masked GQA at d=256 and ratio >4
             // even below 8192 keys. Drop the provisional KV copies only once the actual attention
@@ -1342,9 +1346,7 @@ namespace
             }
 #endif
             ggml_tensor* fa = flash_attn_ext_guarded(ctx, "graph builder", q, k, v, mask,
-                                                     scale, max_bias,
-                                                     fpar(a::FP_SOFTCAP, a::FP_SOFTCAP_DEFAULT), src(a::SRC_SINKS),
-                                                     static_cast<ggml_prec>(ipar(a::IP_ACC_PRECISION, a::IP_ACC_PRECISION_DEFAULT)));
+                                                     scale, max_bias, softcap, sinks, precision);
             if (width > 0 && fa->op == GGML_OP_FLASH_ATTN_EXT)
                 ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<std::int32_t>(width));
             return fa;
@@ -1739,21 +1741,26 @@ namespace
         return out;
     }
 
-    void open_cuda_qsa_prefill(TsgGraph* g, const int* s, int ns, const std::int64_t* ip, int nip)
+    void open_cuda_qsa_selection(TsgGraph* g, const int* s, int ns, const std::int64_t* ip, int nip)
     {
-        constexpr std::int64_t selected_cells = 1, mma_index = 2;
-        if (g_backend_type != BACKEND_TYPE_CUDA || !g->host_moe.empty() || !g->tp_partials.empty() || g->replayable
-            || ns != 6 || nip != 10 || (ip[9] != selected_cells && ip[9] != (selected_cells | mma_index))
+        constexpr std::int64_t prefill_selected_cells = 1, mma_index = 2, decode_selected_cells = 4;
+        if (ns != 6 || nip != 10) return;
+        const auto selection = ip[9] & (prefill_selected_cells | decode_selected_cells);
+        if (selection != prefill_selected_cells && selection != decode_selected_cells) return;
+        const bool indexed_decode = selection == decode_selected_cells;
+        if (g_backend_type != BACKEND_TYPE_CUDA || !g->host_moe.empty() || !g->tp_partials.empty() || g->replayable != indexed_decode
             || ip[0] != 4 || ip[1] < 1 || ip[1] > 512 || ip[7] != 256
             || ip[2] <= ip[1] * ip[0] || ip[2] > INT_MAX || !tsg_dsv4_cuda_supports_native_bf16(graph_backend(g))
             || inkling_backend() == nullptr)
             return;
         ggml_tensor *q = node_at(g, s[2]), *k = node_at(g, s[3]), *v = node_at(g, s[4]), *pos = node_at(g, s[5]);
-        if (!f32_contiguous(q) || q->ne[0] != 256 || q->ne[1] != ip[5] || q->ne[2] <= 16 || q->ne[2] > 65535
+        if (!f32_contiguous(q) || q->ne[0] != 256 || q->ne[1] != ip[5]
+            || (indexed_decode ? q->ne[2] != 1 : q->ne[2] <= 16 || q->ne[2] > 65535)
             || q->ne[3] != 1 || q->view_offs % 16 != 0 || pos == nullptr || pos->type != GGML_TYPE_I64
             || !ggml_is_contiguous(pos) || ggml_nelements(pos) != q->ne[2] || ip[6] < 1 || ip[6] > 65535
             || ip[5] % ip[6] != 0 || ip[5] / ip[6] > 16)
             return;
+        if (indexed_decode && (ip[2] < 8192 || ip[5] / ip[6] != 8)) return;
         for (const ggml_tensor* cache : {k, v})
             if (cache == nullptr || cache->type != GGML_TYPE_F16 || !ggml_is_contiguous(cache) || cache->view_offs % 16 != 0
                 || cache->ne[0] != 256 || cache->ne[1] < ip[2] || cache->ne[1] > INT_MAX
@@ -1764,14 +1771,15 @@ namespace
             const char* option = std::getenv("TS_GGML_CUDA_QSA_INDEX_MMA");
             return option != nullptr && std::strcmp(option, "1") == 0;
         }();
-        g->qsa_prefill = {static_cast<int>(g->open_regions.size()) + 1, static_cast<int>(ip[2]), static_cast<int>(ip[1]), q, k, v, pos,
-            ip[3] == 128 && ip[4] == 4 && (mma_index_enabled || (ip[9] & mma_index) != 0)};
+        g->qsa_selected = {static_cast<int>(g->open_regions.size()) + 1, static_cast<int>(ip[2]), static_cast<int>(ip[1]),
+            indexed_decode, q, k, v, pos, !indexed_decode && ip[3] == 128 && ip[4] == 4
+                && (mma_index_enabled || (ip[9] & mma_index) != 0)};
     }
 
     ggml_tensor* try_cuda_qsa_prefill_scores(TsgGraph* g, ggml_tensor* query, ggml_tensor* gathered,
                                            ggml_tensor* weights, ggml_tensor* visibility)
     {
-        const auto& r = g->qsa_prefill;
+        const auto& r = g->qsa_selected;
         if (!r.mma_index || r.depth != static_cast<int>(g->open_regions.size()))
             return nullptr;
         const int64_t pools = (static_cast<int64_t>(r.window) + 3) / 4, rows = r.q->ne[2];
@@ -1800,14 +1808,15 @@ namespace
 
         ggml_tensor* scores = inkling_node(g, TSG_CUDA_QSA_PREFILL_SCORES, GGML_TYPE_F32, pools, rows, 1, 1,
             {query, key_cache, key_rows, weights, visibility});
-        g->inkling_descs.back().cuda_compute = tsg_qsa_prefill_cuda_compute;
+        g->inkling_descs.back().cuda_compute = tsg_qsa_selected_cuda_compute;
         ggml_set_name(scores, "tsg_qsa_mma_scores");
         return scores;
     }
 
-    ggml_tensor* try_cuda_qsa_prefill(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask, float scale)
+    ggml_tensor* try_cuda_qsa_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                                                ggml_tensor* mask, float scale, ggml_prec precision, std::int64_t width)
     {
-        const auto& r = g->qsa_prefill;
+        const auto& r = g->qsa_selected;
         if (r.depth != static_cast<int>(g->open_regions.size()) || mask == nullptr || mask->op != GGML_OP_TOP_K_MASK
             || mask->type != GGML_TYPE_F16 || mask->ne[0] != r.window || mask->ne[1] != r.q->ne[2]
             || mask->ne[2] != 1 || mask->ne[3] != 1 || !std::isfinite(scale)
@@ -1831,13 +1840,28 @@ namespace
             || scores->ne[2] != 1 || scores->ne[3] != 1
             || blocks == nullptr || blocks->ne[0] != 4 || tail == nullptr || tail->ne[0] != 3 || tail->ne[1] != rows)
             return nullptr;
-        const int stride = r.picks * 4 + 3;
-        auto* selected = inkling_node(g, TSG_CUDA_QSA_PREFILL_COMPACT, GGML_TYPE_I32, stride + 1, rows, 1, 1,
-            {picks, scores, r.positions}, stride, r.window);
-        g->inkling_descs.back().cuda_compute = tsg_qsa_prefill_cuda_compute;
+        const int capacity = r.picks * 4 + 3;
+        if (r.indexed_decode && width != capacity) return nullptr;
+        const int stride = r.indexed_decode ? GGML_PAD(capacity, kFlashAttnKvStride) : capacity;
+        const int prior_inkling_nodes = g->inkling_nodes;
+        auto* selected = inkling_node(g, TSG_CUDA_QSA_COMPACT, GGML_TYPE_I32, stride + !r.indexed_decode, rows, 1, 1,
+            {picks, scores, r.positions}, stride, r.window, r.indexed_decode ? 1 : 0);
+        g->inkling_descs.back().cuda_compute = tsg_qsa_selected_cuda_compute;
+        if (r.indexed_decode)
+        {
+            // The indexed MMA accepts one sorted list per query slice. It consumes a compact F16 mask and
+            // uses its ordinary stream-K launch; both operands have fixed shapes for graph replay.
+            auto* indexed_mask = inkling_node(g, TSG_CUDA_QSA_DECODE_MASK, GGML_TYPE_F16, stride, 1, 1, 1, {selected});
+            g->inkling_descs.back().cuda_compute = tsg_qsa_selected_cuda_compute;
+            auto* out = ggml_flash_attn_ext_rows(g->ctx, q, r.k, r.v, indexed_mask, selected, scale, 0.0f, 0.0f);
+            if (precision != GGML_PREC_UNDEFINED) ggml_prec_set_acc(out, precision);
+            if (ggml_backend_supports_op(graph_backend(g), out)) return out;
+            g->inkling_nodes = prior_inkling_nodes;
+            return nullptr;
+        }
         auto* out = inkling_node(g, TSG_CUDA_QSA_PREFILL_ATTN, GGML_TYPE_F32, 256, r.q->ne[1], rows, 1,
             {r.q, r.k, r.v, selected}, stride, 0, 0, 0, scale);
-        g->inkling_descs.back().cuda_compute = tsg_qsa_prefill_cuda_compute;
+        g->inkling_descs.back().cuda_compute = tsg_qsa_selected_cuda_compute;
         return out;
     }
 
@@ -4868,7 +4892,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         if (kind == FUSED_PLE_UVA_LOOKUP)
             throw std::runtime_error("graph builder: the registered CUDA PLE lookup could not be served");
 #if defined(TSG_GGML_USE_CUDA)
-        if (kind == FUSED_QSA_ATTENTION) open_cuda_qsa_prefill(g, srcs, nsrc, ip, nip);
+        if (kind == FUSED_QSA_ATTENTION) open_cuda_qsa_selection(g, srcs, nsrc, ip, nip);
 #endif
         std::vector<ggml_tensor*> lowered;
         if (try_lower_dit_attention(g, kind, srcs, nsrc, fp, nfp, lowered) || try_lower_lora_linear(g, kind, srcs, nsrc, ip, nip, lowered)
@@ -4915,7 +4939,7 @@ TSG_EXPORT int TSGgml_GraphFusedEnd(void* handle, const int* results, int nresul
         if (g == nullptr || g->built || g->open_regions.empty()) throw std::runtime_error("graph builder: no open fused region");
         const int region = g->open_regions.back();
 #if defined(TSG_GGML_USE_CUDA)
-        if (g->qsa_prefill.depth == static_cast<int>(g->open_regions.size())) g->qsa_prefill.depth = -1;
+        if (g->qsa_selected.depth == static_cast<int>(g->open_regions.size())) g->qsa_selected.depth = -1;
 #endif
         g->open_regions.pop_back();
         if (region >= 0 && region == g->serving)

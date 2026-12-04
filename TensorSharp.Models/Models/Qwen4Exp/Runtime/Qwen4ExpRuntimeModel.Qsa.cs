@@ -330,6 +330,8 @@ namespace TensorSharp.Models
 
         /// <summary>Rows up to which a step is a decode row or a verify window (the CUDA executor's window rows).</summary>
         private const int CudaWindowRows = 8;
+        private const int SparsePrefillSelectedCellsFlag = 1;
+        private const int SparseDecodeSelectedCellsFlag = 4;
 
         /// <summary>The indexer queries the open QsaAttention region read, for the selection's ops inside it.</summary>
         private (GraphStep Step, int Layer, int Sequence, int Query)? _regionQuery;
@@ -367,18 +369,26 @@ namespace TensorSharp.Models
             int pools = (attention.Window + ratio - 1) / ratio;
             int query = EmitIndexerQuery(step, layer, x, s);
             _regionQuery = (step, layer, s, query);
-            bool sparsePrefill = GraphExecutor?.Capabilities.SparsePrefillSelectedCells == true && Mesh.IsSingleDevice
-                && !RankGraphs && LayerSplitGroup == null && !AnyExpertLayerOffloaded() && !step.IsDecode
-                && !step.RecurrentSnapshots && step.Counts[s] > SmallChunkRows && SlidingWindow(layer) <= 0
-                && !step.BlockRows && step.MediaRows == null;
+            var capabilities = GraphExecutor?.Capabilities;
+            int selection = 0;
+            if ((capabilities?.SparsePrefillSelectedCells == true || capabilities?.SparseDecodeSelectedCells == true)
+                && Mesh.IsSingleDevice && !RankGraphs && LayerSplitGroup == null && !AnyExpertLayerOffloaded()
+                && !step.RecurrentSnapshots && SlidingWindow(layer) <= 0 && !step.BlockRows && step.MediaRows == null)
+            {
+                if (capabilities.SparsePrefillSelectedCells && !step.IsDecode && step.Counts[s] > SmallChunkRows)
+                    selection = SparsePrefillSelectedCellsFlag;
+                if (capabilities.SparseDecodeSelectedCells && step.IsDecode && step.Counts[s] == 1
+                    && step.Sequences == 1 && !step.Slots[s].DraftRing)
+                    selection = SparseDecodeSelectedCellsFlag;
+            }
             ReadOnlySpan<long> options = stackalloc long[]
             {
                 ratio, Math.Min(pools, q.TopK / ratio), attention.Window, q.Dim, q.Heads, attention.Heads, attention.KvHeads,
-                attention.HeadDim, AttentionKvMax(step, layer, s), 1,
+                attention.HeadDim, AttentionKvMax(step, layer, s), selection,
             };
             step.BeginFused(GraphFusion.QsaAttention,
                 stackalloc[] { query, QsaCache(step, layer, s), attention.Queries, attention.KCache, attention.VCache, attention.Rows },
-                sparsePrefill ? options : options[..9],
+                selection != 0 ? options : options[..9],
                 stackalloc[] { attention.Scale, 1f / MathF.Sqrt(q.Dim) });   // the plan's weights: the reference's head sum, scaled
             return true;
         }
