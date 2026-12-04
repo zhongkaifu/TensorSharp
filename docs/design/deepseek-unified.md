@@ -947,6 +947,32 @@ through its server (the legacy server's per-token cost outside the model), which
 A second DSpark request at once finds no slot on this placement, before and after the drafter's graphs are released (297 MB
 slot, 686 MB short beside the headroom after the release, 880 MB before): the engine runs it after the first.
 
+**S6-10 closed (12-04) on S9's balance.** The same measurement on a scratch merge of wip/dsv4-dspark e02c3d36 with
+wip/dsv4-mem 9057284e (S9: grouped staging of the offloaded experts, `LayerBalanceBytes`), the compressed-row views at 256
+rows (S5's ggml_cuda value), two passes and two requests at once (never committed; tfres/rtmem-vm1.json):
+
+| | runtime (scratch) | legacy |
+|---|---|---|
+| acceptance code / prose / quote-back / Chinese / digits | 0.847 / 0.695 / 0.831 / 0.655 / 0.862 | 0.849 / 0.706 / 0.850 / 0.644 / 0.856 |
+| graph builds a request, first pass / second pass | 39, 12, 6, 0, 0 / 0, 0, 0, 0, 0 (no step past the first 8 positions built: 0 of 410) | none (its own graph cache) |
+| graphs kept per stage (GPU 0 / 1 / 2 / 3) | 18 / 18 / 12 / 21: every signature, the second stage included | |
+| cache clears inside / between requests | 0 / 0 | |
+| two DSpark requests at once | admitted together, all three pairs (acceptance 188/222 + 106/151, 109/122 + 77/121, 180/206 + 188/224); 17-83 graphs built a request for the two-request windows | |
+| peak VRAM MiB, one request / two at once | 42,478 / 40,051 / 41,343 / 39,431; 42,794 / 40,595 / 41,643 / 39,733 of 46,068 | |
+| the plain step inside DSpark | 38.6 (61) | 34.6 (61), x0.90 |
+| verify of 1 / 2 / 3 / 4 / 5 drafts | 49.7 / 60.6 / 71.3 / 83.3 / 89.2 (150 / 86 / 35 / 20 / 58) | 45.5 / 56.0 / 65.9 / 75.8 / 82.9, x0.92 / 0.92 / 0.92 / 0.91 / 0.93 |
+| draft | 6.1 (349) | 5.4 (354), x0.90 |
+| plain decode (reference) | 38.2-38.9 | 34.3-34.9, x0.89-0.90 |
+
+Acceptance over the legacy's texts is within 0.02 a prompt (-0.019 to +0.011; the merge's drafts are not the head's - its
+prompt rows round differently with the offloaded experts staged in groups - and agree with the legacy's at 55/63, 103/114,
+32/41, 67/74, 45/50 common anchors). With the second device out of the headroom (40.1 GB, from 43.5 at load before S9's
+balance) the byte bound keeps every graph, so after the first requests no DSpark step builds, and a second request is
+admitted at once (S9 measured TTFT 0.67 / 0.67 s against the legacy's 0.95 and 30.9 against 20.4 tok/s aggregate). That
+closes S6-10's parts that are the drafter's and the cache's: acceptance, rebuilds, admission. Every step that remains runs
+4.0-7.5 ms (7-10%) behind the legacy's with nothing built: the trunk's verify and decode rows and the draft (+0.6 ms), handed
+to S5 (S6-14).
+
 ## 8. Decisions
 
 Decided by the coordinator on 2026-12-02/03 (binding for every stage): D1-D15 as recommended, with D3's fallback (an
@@ -1033,9 +1059,10 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S6-7 (coordinator: accepted 12-04, on this evidence) | The managed lane's lossless tie is 0.1 of the largest logit | the managed executor's multi-row products round apart from its one-row ones: on the V4.1 fixtures a 6-row verify window's rows are up to 2.2e-2 of the largest logit (relL2 1.9e-2) from the decode rows of the same tokens (5 prompts x 6 rows), and a near-tied route can flip on that. Over the checks' 24 tokens DSpark is plain greedy within the tie on every managed case. Past them (48 tokens, 5 prompts) two streams part at near-ties (the DSpark token the plain runner-up, 4.4e-3 and 1.35e-2) and one at 0.153 with a third token: there every window width of the runtime's one-call forward (1, 2, 4 or 6 rows after the 36-token context in one call) gives the DSpark token, and the decode-step context differs by 0.54 of the largest logit at that row - the context's call shape (one call vs 14 decode steps), not speculation, decides it; ggml_cpu (row-invariant products) parts the same streams only at near-ties (1.15e-2, 7.7e-3). The tie covers the checks' horizon; a longer managed stream follows its call shapes |
 | S6-8 | Host experts with DeepSeek's clamped SwiGLU are `MoeHostExperts` activation 4 (fp[1] the limit), computed by the host kernels at `swiglu_limit`; no accelerator tier serves a clamped layer | brief item 4: the legacy's V4.1 DSpark placement is `--n-cpu-moe 2`; the tiers' gated products have no clamps (as for GPT-OSS's activation 1) |
 | S6-9 | On ggml_cuda a graph with TensorSharp's own nodes and host-expert pauses runs its segments on the fused-op backend | the owned nodes (QuantRound, PoolMax1d, exact F32 attention / products) run only there; same stream, so the pauses' reads and writes stay ordered |
-| S6-10 (coordinator: accepted with conditions) | A qualified greedy request's family-block drafter runs without the cost governor (`SpecGreedyScheduleIsTimingFree`) | the coordinator's determinism gate: the governor's wall-clock verdicts choose which steps verify, and on the GPU lanes the text follows that choice (S0: identical schedules gave identical texts, the legacy's did not); sampled requests keep the governor. Conditions: determinism met (7 sends a prompt identical on V4.1; the legacy 2/4/1/5/2 distinct), with it on the runtime's DSpark never fell below its own plain (x1.03 at worst, the low-acceptance probe included). The perf condition became text-matched on 12-04 (the engines' greedy texts differ, so per-prompt speed on them is not comparable): acceptance over the legacy's own texts equal within near-ties, and each step's cost (the plain step, a verify of k drafts, the draft) >= the legacy's x0.98 - see "Text-matched DSpark gate" in §7.6. Other families' greedy speculative text also follows the governor's timing on GGML GPUs; the flag stays opt-in (DeepSeek) - a follow-up question for the user |
+| S6-10 (coordinator: accepted with conditions; closed 12-04, S6-14) | A qualified greedy request's family-block drafter runs without the cost governor (`SpecGreedyScheduleIsTimingFree`) | the coordinator's determinism gate: the governor's wall-clock verdicts choose which steps verify, and on the GPU lanes the text follows that choice (S0: identical schedules gave identical texts, the legacy's did not); sampled requests keep the governor. Conditions: determinism met (7 sends a prompt identical on V4.1; the legacy 2/4/1/5/2 distinct), with it on the runtime's DSpark never fell below its own plain (x1.03 at worst, the low-acceptance probe included). The perf condition became text-matched on 12-04 (the engines' greedy texts differ, so per-prompt speed on them is not comparable): acceptance over the legacy's own texts equal within near-ties, and each step's cost (the plain step, a verify of k drafts, the draft) >= the legacy's x0.98 - see "Text-matched DSpark gate" in §7.6. Other families' greedy speculative text also follows the governor's timing on GGML GPUs; the flag stays opt-in (DeepSeek) - a follow-up question for the user. Closed on S9's balance (S6-14): acceptance, rebuilds and admission met; the trunk's per-step gap is S5's |
 | S6-12 | (moot, 12-04: V4 left the project; its 0.35 engine tie on ggml_cuda went with V4's cases) | |
 | S6-13 | With a block drafter the decoder's graph cache keeps 64 graphs a whole-layer stage, those past 8 only while the stage's device keeps the memory budget's headroom free (a replayable GGML graph's compute bytes from its census; free less headroom and reservations, signed, so a device inside the headroom from the load keeps 8); a sequence slot short of room releases those graphs (down to 8 a stage) after the kept arenas and the idle slots' device copies, before it refuses. Without a drafter 32 in all, as before | the 12-04 diagnosis of the DSpark per-step gap: a DSpark request steps through a window of every width on every stage, and one budget of 32 for all stages evicted them between uses, so 60-70% of the steps traced and compiled their graphs again (+30-50 ms each; a replayed one-row step costs what plain decode does). Bounded by bytes because the cached graphs hold device memory (coordinator); on VM1 the kept graphs left a second concurrent request's slot 880 MB short until the slot admission released them |
+| S6-14 (coordinator, 12-04) | S6-10 closes on acceptance, rebuilds and admission; the per-step trunk gap goes to S5 | on S9's balance with 256-row views (§7.6, "S6-10 closed"): acceptance within 0.02 of the legacy's over its texts, no DSpark step builds after the first requests (18 / 18 / 12 / 21 graphs kept, the second stage included), two requests admitted at once. What remains is kernel speed with every graph replayed, S5's: the plain step 38.6 vs 34.6 ms, a verify of 1-5 drafts 49.7 / 60.6 / 71.3 / 83.3 / 89.2 vs 45.5 / 56.0 / 65.9 / 75.8 / 82.9 ms, the draft 6.1 vs 5.4 ms, plain decode 38.2-38.9 vs 34.3-34.9 ms (VM1, ggml_cuda --layer-split 4 --n-cpu-moe 2) |
 
 ## 9. Options and settings
 
