@@ -126,7 +126,7 @@ for (int pass = 1; pass <= passes; pass++)
         Console.WriteLine($"[dstf] pass {pass} {name}: {text.Length} tokens, drafted {run.Drafted} accepted {run.Accepted} " +
             $"({(run.Drafted > 0 ? (double)run.Accepted / run.Drafted : 0):F3}), verify steps {run.Steps.Count(s => s.K > 0)}, " +
             $"plain steps {run.Steps.Count(s => s.K == 0)}, target != text on {run.TargetDisagrees} rows (plain decode {run.PlainDisagrees}), graph builds " +
-            $"{run.Steps.Sum(s => Math.Max(0, s.Builds))} (cached {run.Cached}; first builds {run.Steps.Sum(s => Math.Max(0, s.Novel))}, " +
+            $"{run.Steps.Sum(s => Math.Max(0, s.Builds))} (cached {run.Cached} = stage:count {run.CachedByStage}; first builds {run.Steps.Sum(s => Math.Max(0, s.Novel))}, " +
             $"again {run.Steps.Sum(s => Math.Max(0, s.Again))}, cache clears {run.Clears} + {run.ClearsBefore} before the request)");
     }
 }
@@ -320,6 +320,7 @@ static CaseRun RunFused(ModelBase model, int[] prompt, int[] text, string id)
             run.Cached = g1.Cached;
             run.Steps.Add(step);
         }
+        run.CachedByStage = GraphKeys.ByStage(model);
     }
     finally
     {
@@ -587,6 +588,7 @@ static object Summarize(string name, int[] prompt, int[] text, bool prefixOk, Ca
         by_window = byWindow, graph_builds = run.Steps.Sum(s => Math.Max(0, s.Builds)), graphs_cached = run.Cached,
         graph_builds_first = run.Steps.Sum(s => Math.Max(0, s.Novel)), graph_builds_again = run.Steps.Sum(s => Math.Max(0, s.Again)),
         graph_cache_clears = run.Clears, graph_cache_clears_before = run.ClearsBefore,
+        graphs_cached_by_stage = run.CachedByStage,
         plain_decode_ms = plainMs == null ? double.NaN : Median(plainMs.Skip(8)),
         steps = run.Steps.Select(s => new { p = s.Position, k = s.K, m = s.Accepted, d = s.Drafts, dms = Math.Round(s.DraftMs, 3),
             fms = Math.Round(s.ForwardMs, 3), cms = Math.Round(s.CommitMs, 3), tms = Math.Round(s.TotalMs, 3), b = s.Builds, r = s.Replays,
@@ -620,6 +622,24 @@ static class JsonOut
 
 static class GraphKeys
 {
+    // The cached graphs a whole-layer stage keeps (CachedGraph.Stage), stage by stage: "64,8,64,64".
+    public static string ByStage(ModelBase model)
+    {
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+        for (Type? t = model.GetType(); t != null; t = t.BaseType)
+            if (t.GetField("_graphCache", flags)?.GetValue(model) is System.Collections.IDictionary cache)
+            {
+                var counts = new SortedDictionary<int, int>();
+                foreach (object entry in cache.Values)
+                {
+                    int stage = entry.GetType().GetProperty("Stage", flags)?.GetValue(entry) is int v ? v : -1;
+                    counts[stage] = counts.GetValueOrDefault(stage) + 1;
+                }
+                return string.Join(",", counts.Select(kv => $"{kv.Key}:{kv.Value}"));
+            }
+        return "";
+    }
+
     public static readonly HashSet<(ulong, ulong)> Seen = new();
     public static HashSet<(ulong, ulong)> Last = new();
     public static long Epoch = -1;
@@ -631,6 +651,7 @@ sealed class CaseRun
     public long Drafted, Accepted;
     public int TargetDisagrees, Cached = -1, PlainDisagrees = -1, Clears, ClearsBefore;
     public double PrefillMs;
+    public string CachedByStage = "";
 }
 
 sealed class Step
