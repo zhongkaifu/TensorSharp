@@ -5541,6 +5541,7 @@ namespace TensorSharp.Cuda
         protected override Tensor ExactRowsProduct(Value weight, Tensor x, RunState run)
         {
             var cuda = (CudaAllocator)Allocator;
+            if (weight.Weight is IGraphWeight { Format: GraphFormat.Q8_0 or Q6K } quantized) return ExactRowsQuantized(quantized, weight, x, run);
             CudaGraphKernels kernels = Kernels;
             if (ExactRowsDisabledForTests || kernels is not { TakesRowsProduct: true } || x.Storage is not CudaStorage || x.ElementType != DType.Float32)
                 return null;
@@ -5582,9 +5583,60 @@ namespace TensorSharp.Cuda
                 return head.View(sizes);
         }
 
+        private const int Q6K = 14;
+
+        /// <summary>
+        /// A Q8_0 or Q6_K weight's product at <see cref="GraphProductPrecision.ExactRows"/> (DeepSeek V4.1's Q8_0 and Q6_K
+        /// matrices, through the family's ExactFloatRowProducts declaration) over decode rows (up to 16: decode steps, several
+        /// sequences' steps, verify windows), on the legacy engine's own kernels: the shared routing's q8_1 kernels that compute
+        /// each row as a one-row call does (CudaQuantizedOps.TryResidentMatmulQ81: the Q8_0 vec and Q6_K dp4a kernels the legacy's
+        /// DenseMatMul takes with rowInvariant), over the step's q8_1 rows (quantized once). These products had taken the
+        /// decode-once dense kernels (nsys, V4.1 over four A40s: 0.9 ms a decode step slower in all than the legacy's; the bench's
+        /// decode 30.50 -> 30.80 tok/s). Null (the usual product) for more rows: a prompt's (MMQ up to 512 rows, then dequant + F16
+        /// GEMM, as the legacy's; S5b decision (1)(b)), a row block, a program with F32 or direct products, or a weight not
+        /// resident in ggml's blocks.
+        /// </summary>
+        private Tensor ExactRowsQuantized(IGraphWeight weight, Value value, Tensor x, RunState run)
+        {
+            var cuda = (CudaAllocator)Allocator;
+            long k = weight.Ne0, n = weight.Ne1;
+            if (ExactRowsDisabledForTests || FloatProducts || DirectProducts || cuda.Kernels == null || x.Storage is not CudaStorage
+                || x.ElementType != DType.Float32 || weight.Ne2 > 1 || (value.Rows != 0 && (value.FirstRow != 0 || value.Rows != n))
+                || k % 32 != 0 || k > int.MaxValue || n > int.MaxValue || x.Sizes[^1] != k || x.ElementCount() % k != 0
+                || weight.CacheKey == IntPtr.Zero)
+                return null;
+            long rows = x.ElementCount() / k;
+            if (rows > CudaKernels.Q80VecMaxRows) return null;
+            if (!CudaGraphCapture.IsCapturing(cuda))
+                CudaQuantizedOps.TryEnsureResident(cuda, weight.CacheKey, weight.Data, weight.Format, k, n, weight.Bytes, out _, out _);
+            if (!CudaQuantizedOps.TryGetResidentDevicePtr(cuda, weight.CacheKey, out IntPtr wPtr, out int type) || type != weight.Format
+                || !CudaQuantizedOps.ResidentMatmulTakesQ81(type, (int)k, (int)n, (int)rows))
+                return null;
+            ReadNow(x);
+            Tensor xc = x.IsContiguous() ? x : run.Keep(Ops.NewContiguous(x));
+            ((CudaStorage)xc.Storage).EnsureDeviceCurrent();
+            var y = new Tensor(Allocator, DType.Float32, rows, n);
+            ((CudaStorage)y.Storage).EnsureDeviceCurrent();
+            Tensor xq = QuantizedOnce(cuda, xc, (CudaStorage)xc.Storage, k, rows);
+            cuda.Context.MakeCurrent();
+            if (!CudaQuantizedOps.TryResidentMatmulQ81(cuda, wPtr, type, Ptr(xq), Ptr(y), (int)k, (int)n, (int)rows))
+            {
+                y.Dispose();
+                return null;
+            }
+            ((CudaStorage)y.Storage).MarkDeviceModified();
+            ExactRowsQuantizedProducts++;
+            long[] sizes = x.Sizes.ToArray();
+            sizes[^1] = n;
+            using (y)
+                return y.View(sizes);
+        }
+
         /// <summary>Products <see cref="ExactRowsProduct"/> ran (tests, probes).</summary>
         internal long ExactRowsProducts { get; private set; }
 
+        /// <summary>Q8_0 / Q6_K products <see cref="ExactRowsQuantized"/> ran on the legacy's kernels (tests, probes).</summary>
+        internal long ExactRowsQuantizedProducts { get; private set; }
 
         /// <summary>Tests: ExactRows products take the executor's usual products.</summary>
         internal bool ExactRowsDisabledForTests { get; set; }
