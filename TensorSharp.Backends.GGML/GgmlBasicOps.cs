@@ -2348,6 +2348,14 @@ namespace TensorSharp.GGML
             catch (EntryPointNotFoundException) { return 0; }
         }
 
+        /// <summary>Host bytes the host-expert streams hold page-locked on CUDA (process total): what a model gives back on
+        /// dispose, before its memory goes.</summary>
+        public static long HostPinnedBytes()
+        {
+            try { return GgmlNative.TSGgml_HostPinnedBytes(); }
+            catch (EntryPointNotFoundException) { return 0; }
+        }
+
         /// <summary>
         /// An offloaded layer's routed experts (SwiGLU split, clamped where <paramref name="swigluLimit"/> &gt; 0) for a batch,
         /// as the graph runtime's host-expert seam evaluates them: on the active accelerator with the routed experts streamed

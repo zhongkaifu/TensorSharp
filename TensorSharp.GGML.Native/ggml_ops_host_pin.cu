@@ -291,24 +291,35 @@ namespace tsg
     void host_pin_release_ranges(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& ranges)
     {
         std::lock_guard<std::mutex> lock(g_pin_mutex);
-        auto inside = [&](std::uintptr_t a)
+        // A registration goes when it OVERLAPS a released range, not only when it starts inside one: host_pin_range rounds
+        // the start down to a page, so a stack in a buffer the owner allocated (not page-aligned, unlike a mapping) is
+        // registered from before its first byte. Left registered, the pages outlive their memory: a later allocation at
+        // those addresses fails its next copy with cudaErrorInvalidValue. `ranges` is sorted and disjoint, so the last
+        // range starting before a registration's end is the only one that can reach back into it.
+        auto overlaps = [&](std::uintptr_t a, std::uintptr_t b)
         {
-            auto s = std::upper_bound(ranges.begin(), ranges.end(), std::make_pair(a, UINTPTR_MAX));
-            return s != ranges.begin() && a < std::prev(s)->second;
+            auto s = std::lower_bound(ranges.begin(), ranges.end(), std::make_pair(b, std::uintptr_t(0)));
+            return s != ranges.begin() && std::prev(s)->second > a;
         };
-        for (auto it = g_owned.begin(); it != g_owned.end();)
-        {
-            if (!inside(it->first)) { ++it; continue; }
-            cudaHostUnregister(reinterpret_cast<void*>(it->first));
-            cudaGetLastError();
-            it = g_owned.erase(it);
-        }
+        bool freed = false;
         for (auto it = g_pinned.begin(); it != g_pinned.end();)
         {
-            if (!inside(it->first)) { ++it; continue; }
-            g_pinned_bytes -= std::min<std::size_t>(g_pinned_bytes, static_cast<std::size_t>(it->second - it->first));
+            if (!overlaps(it->first, it->second)) { ++it; continue; }
+            // Only what this module registered is unregistered and counted (see register_locked).
+            auto owned = g_owned.find(it->first);
+            if (owned != g_owned.end())
+            {
+                cudaHostUnregister(reinterpret_cast<void*>(owned->first));
+                cudaGetLastError();
+                g_pinned_bytes -= std::min<std::size_t>(g_pinned_bytes, static_cast<std::size_t>(owned->second - owned->first));
+                g_owned.erase(owned);
+                freed = true;
+            }
             it = g_pinned.erase(it);
         }
+        // A budget stop (host_pin_range) was the whole process's; once bytes come back, the live models may pin again.
+        if (freed)
+            g_pin_disabled = false;
     }
 
     void host_pin_release_all()

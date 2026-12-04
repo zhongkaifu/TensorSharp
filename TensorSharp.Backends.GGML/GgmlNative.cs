@@ -2307,6 +2307,8 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static partial long TSGgml_MoeGroupedStreamCalls();
         [LibraryImport(DllName)]
+        internal static partial long TSGgml_HostPinnedBytes();
+        [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_MoEFFNHostExpertsF32(
             IntPtr hiddenIn, IntPtr hiddenOut, int seqLen, int hiddenDim, int nFf, int numExperts, int nUsed,
