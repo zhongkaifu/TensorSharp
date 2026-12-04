@@ -147,6 +147,28 @@ namespace TensorSharp.GGML
             => (s_lazyRecurrentState || enabledForModel) && Backend == GgmlBackendType.Cuda
                 && storage is GgmlStorage ggml && ggml.TryZeroHostPages();
 
+        private static readonly bool s_batchDecodeKvStores =
+            Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1"
+            || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1";
+        private static readonly bool s_batchDenseDecodeAttention =
+            Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION") == "1"
+            || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_ATTN") == "1";
+
+        public bool TakesBatchedDecodeKvStores(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)
+            => s_batchDecodeKvStores && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
+
+        public bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat)
+            => s_batchDenseDecodeAttention && heads == 16 && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
+
+        private bool TakesDecodeCacheShape(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)
+            => Backend == GgmlBackendType.Cuda && sequences is >= 2 and <= 16
+                && keyDim == 256 && valueDim == keyDim && kvHeads == 2 && kvFormat == GraphFormat.F16;
+
+        private long _batchedDecodeKvStoresServed;
+
+        /// <summary>Compiled cache-store regions served by the batched kernel.</summary>
+        public long BatchedDecodeKvStoresServed => Interlocked.Read(ref _batchedDecodeKvStoresServed);
+
         private long _deltaNetDecodeRegionsServed;
         private long _packedDeltaNetDecodeRegionsServed;
         private long _deltaNetPrefillRegionsServed;
@@ -216,6 +238,8 @@ namespace TensorSharp.GGML
                             if (g.FusedBegin(n.Node, n.Srcs, n.Ip, n.Fp, out bool low))
                             {
                                 served++;
+                                if (n.Node == (int)GraphFusion.BatchedDecodeKvStores)
+                                    Interlocked.Increment(ref _batchedDecodeKvStoresServed);
                                 if (n.Node is (int)GraphFusion.DeltaNetDecodeConvs or (int)GraphFusion.DeltaNetDecodeScans
                                     or (int)GraphFusion.DeltaNetDecodeActivatedConvs or (int)GraphFusion.DeltaNetDecodePackedScans)
                                     Interlocked.Increment(ref _deltaNetDecodeRegionsServed);

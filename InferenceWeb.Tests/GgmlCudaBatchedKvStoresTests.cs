@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using TensorSharp;
 using TensorSharp.GGML;
 using TensorSharp.Graph;
+using TensorSharp.Models;
 using Xunit;
 using Half = System.Half;
 
@@ -14,6 +15,41 @@ namespace InferenceWeb.Tests;
 public sealed class GgmlCudaBatchedKvStoresTests
 {
     private const int Dim = 256, Heads = 2, Width = Dim * Heads;
+
+    private static bool BatchedStoresEnabled
+        => Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1"
+            || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1";
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void FourQueryHeadsKeepIndependentSlotsOnGgmlCpu() => VerifySharedDecoder(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void FourQueryHeadsCanBatchKvStoresWithoutBatchedAttention() => VerifySharedDecoder(BackendType.GgmlCuda);
+
+    private static void VerifySharedDecoder(BackendType backend)
+    {
+        using var cacheFormat = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        string directory = Directory.CreateTempSubdirectory("ts-kv-store-").FullName;
+        try
+        {
+            var builder = new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3", KeyLength = Dim };
+            string model = builder.Write(Path.Combine(directory, "mistral3.gguf"));
+            var executor = GgmlGraphExecutor.For(backend == BackendType.GgmlCuda ? GgmlBackendType.Cuda : GgmlBackendType.Cpu);
+            long served = executor.BatchedDecodeKvStoresServed;
+            bool expectBatchedStores = backend == BackendType.GgmlCuda && BatchedStoresEnabled;
+            Assert.Equal(expectBatchedStores, executor.TakesBatchedDecodeKvStores(3, Dim, Dim, Heads, GraphFormat.F16));
+            Assert.False(executor.TakesBatchedDenseDecodeAttention(3, Dim, Dim, DenseDecoderSyntheticModelBuilder.NumHeads,
+                Heads, GraphFormat.F16));
+
+            SlotParity.AssertBatchedSlotsMatchAlone(() => new Mistral3Model(model, backend), 5e-3,
+                $"{backend} Mistral3 4Q/2KV F16 stores");
+            Assert.Equal(expectBatchedStores, executor.BatchedDecodeKvStoresServed > served);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData(2)]
@@ -75,7 +111,7 @@ public sealed class GgmlCudaBatchedKvStoresTests
             }
             graph.FusedEnd([effect]);
             graph.Effect(effect);
-            Assert.Equal(Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1", served);
+            Assert.Equal(BatchedStoresEnabled, served);
 
             for (int s = 0; s < slots.Length; s++)
             {

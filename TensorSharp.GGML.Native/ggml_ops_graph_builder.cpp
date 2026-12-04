@@ -2437,8 +2437,10 @@ namespace
         if (kind != FUSED_BATCHED_DENSE_DECODE_ATTENTION || g_backend_type != BACKEND_TYPE_CUDA || !g->replayable)
             return false;
         static const bool enabled = [] {
-            const char* value = std::getenv("TS_GGML_CUDA_BATCHED_DECODE_ATTN");
-            return value != nullptr && std::strcmp(value, "1") == 0;
+            const char* current = std::getenv("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION");
+            const char* legacy = std::getenv("TS_GGML_CUDA_BATCHED_DECODE_ATTN");
+            return (current != nullptr && std::strcmp(current, "1") == 0)
+                || (legacy != nullptr && std::strcmp(legacy, "1") == 0);
         }();
         if (!enabled || ns < 7 || (ns - 1) % 3 != 0 || nfp != 1 || !std::isfinite(fp[0]) || inkling_backend() == nullptr)
             return false;
@@ -2567,8 +2569,10 @@ namespace
         if (kind != FUSED_BATCHED_DECODE_KV_STORES || g_backend_type != BACKEND_TYPE_CUDA || !g->replayable)
             return false;
         static const bool enabled = [] {
-            const char* value = std::getenv("TS_GGML_CUDA_BATCHED_KV_STORES");
-            return value != nullptr && std::strcmp(value, "1") == 0;
+            const char* current = std::getenv("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES");
+            const char* legacy = std::getenv("TS_GGML_CUDA_BATCHED_KV_STORES");
+            return (current != nullptr && std::strcmp(current, "1") == 0)
+                || (legacy != nullptr && std::strcmp(legacy, "1") == 0);
         }();
         if (!enabled || ns < 8 || (ns - 2) % 3 != 0 || inkling_backend() == nullptr) return false;
         const int n = (ns - 2) / 3;

@@ -198,6 +198,13 @@ namespace TensorSharp.Graph
             => kvFormat is GraphFormat.F32 or GraphFormat.F16
                || (kvFormat is GraphFormat.Q8_0 or GraphFormat.Q4_0 && Capabilities.QuantizedKvCache);
 
+        /// <summary>Batch a linear cache update for one row per sequence. The keys and values have their own
+        /// state and a write index per sequence.</summary>
+        bool TakesBatchedDecodeKvStores(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat) => false;
+
+        /// <summary>Batch plain masked flash attention for one query row per sequence, without an attention sink.</summary>
+        bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat) => false;
+
         /// <summary>Host work to run while the device runs the next recorded step: after its launch, before anything waits for
         /// its outputs (a recorded step leaves the host idle for its whole run). False where the executor runs no recorded
         /// steps to hide it behind: the caller then does the work itself, or not at all.</summary>

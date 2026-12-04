@@ -346,21 +346,8 @@ namespace TensorSharp.Models
         /// <summary>QSA layers open their own region over a window's attention (<see cref="BeginWindowAttention"/>).</summary>
         protected override bool WindowAttentionHasRegion => true;
 
-        private static readonly bool BatchedDenseDecodeAttentionEnabled
-            = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_ATTN") == "1";
-        private static readonly bool BatchedDecodeKvStoresEnabled
-            = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1";
-
-        protected override bool TakesBatchedDenseDecodeAttention(GraphStep step, int layer)
-            => BatchedDenseDecodeAttentionEnabled && IsGgmlCudaDenseDecode(step);
-
-        protected override bool TakesBatchedDecodeKvStores(GraphStep step, int layer)
-            => BatchedDecodeKvStoresEnabled && IsGgmlCudaDenseDecode(step);
-
-        private bool IsGgmlCudaDenseDecode(GraphStep step)
+        protected override bool HasPlainDenseDecodeAttention(GraphStep step, int layer)
         {
-            if (_backend != BackendType.GgmlCuda || step.Degree != 1 || step.RecurrentSnapshots || step.PositionTable >= 0)
-                return false;
             for (int s = 0; s < step.Sequences; s++)
                 if (step.Starts[s] + step.Counts[s] > Ple.QsaBudget) return false;
             return true;
@@ -473,8 +460,11 @@ namespace TensorSharp.Models
                 for (int r = 0; r < count; r++)
                 {
                     int p = first + r, tailStart = (p + 1) / ratio * ratio;
-                    for (int b = 0; b < pools; b++)
-                        visible[r * pools + b] = b < complete && (b + 1) * ratio - 1 <= p ? (ushort)0 : (ushort)0xFC00;
+                    // Visibility is a contiguous prefix of completed blocks.
+                    int visibleBlocks = Math.Min(pools, Math.Min(complete, (p + 1) / ratio));
+                    Span<ushort> maskRow = visible.AsSpan(r * pools, pools);
+                    maskRow[..visibleBlocks].Clear();
+                    maskRow[visibleBlocks..].Fill(0xFC00);
                     for (int t = 0; t < ratio - 1; t++)
                         tail[r * (ratio - 1) + t] = tailStart + t <= p ? tailStart + t : keys;
                 }

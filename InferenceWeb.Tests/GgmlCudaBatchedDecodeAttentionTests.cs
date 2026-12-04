@@ -86,7 +86,8 @@ public sealed class GgmlCudaBatchedDecodeAttentionTests
             int batched = SeparateAttention();
             graph.FusedEnd([batched]);
             int separate = SeparateAttention();
-            Assert.Equal(Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_ATTN") == "1", served);
+            Assert.Equal(Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION") == "1"
+                || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_ATTN") == "1", served);
             graph.Output(batched, Pin(outputs), bytes[0]);
             graph.Output(separate, Pin(reference), bytes[0]);
             for (int step = 0; step < 3; step++)

@@ -770,6 +770,8 @@ namespace TensorSharp.Models
         /// <summary>Rows a step's attention products run as matrix-vector products at (ggml's mul_mv and mul_mv_ext kernels).</summary>
         private const int DecodeWideRows = 8;
 
+        protected override bool HasPlainDenseDecodeAttention(GraphStep step, int layer) => false;
+
         /// <summary>
         /// One sequence's attention in F32, as llama.cpp's non-flash path computes it: softmax(q·k * scale + each key's relative
         /// bias (B r - t)[distance] (distances outside [0, extent) take the zero row) + the plain mask) closed by a zero sink
