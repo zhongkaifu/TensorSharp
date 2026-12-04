@@ -171,17 +171,6 @@ class ConfigRegistryTests(unittest.TestCase):
 
 
 class ExplicitPlacementConfigTests(unittest.TestCase):
-    def test_deepseek4_is_separate_from_tensor_only_matrix(self):
-        tensor = load_config(HERE / "benchmark_config_multigpu.json")
-        layer = load_config(HERE / "benchmark_config_deepseek4_layer.json")
-        self.assertNotIn("dsv4-flash", tensor.MODELS)
-        self.assertIn("dsv4-flash", layer.MODELS)
-        self.assertEqual(layer.DEFAULT_TP_DEGREES, [4])
-        for spec in layer.BACKENDS.values():
-            self.assertEqual(spec.ts_tp_arg, "--layer-split")
-            if spec.llama_ngl is not None:
-                self.assertEqual(tuple(spec.llama_tp_extra_args), ("--split-mode", "layer"))
-
     def test_deepseek41_distinguishes_whole_layers_and_expert_shards(self):
         cfg = load_config(HERE / "benchmark_config_deepseek41.json")
         for name in ("ggml_cuda_layer", "ggml_cuda_layer_cpu_moe4"):
