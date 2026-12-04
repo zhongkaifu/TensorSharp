@@ -4950,7 +4950,9 @@ namespace TensorSharp.Models
                 if (Rank >= 0 && _m._mesh.TensorParallel > 1)
                 {
                     IGraphExpertWeights shard = _m.RankExpertSet(name, Rank) ?? throw Reject($"experts '{name}' have no shards for rank {Rank}");
-                    node = Leaf(GraphLeafRole.Weight, shard.Format, stackalloc long[] { shard.Ne0, shard.Ne1, shard.Ne2 }, shard.CacheKey,
+                    // ggml-cpu's ranks (loopback) read the slices' host bytes in place; a device's ranks their preloaded copy by key.
+                    IntPtr bound = _m._backend == BackendType.GgmlCpu ? shard.Data : shard.CacheKey;
+                    node = Leaf(GraphLeafRole.Weight, shard.Format, stackalloc long[] { shard.Ne0, shard.Ne1, shard.Ne2 }, bound,
                         shard.Bytes, shard);
                     _weights[name] = node;
                     return node;

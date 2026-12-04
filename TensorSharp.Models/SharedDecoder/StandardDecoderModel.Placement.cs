@@ -137,9 +137,17 @@ namespace TensorSharp.Models
                && ExecutorFor(_mesh.Allocator(0, 0)) switch
                {
                    TensorGraphExecutor => true,
-                   IRankedGraphExecutor ranked => ranked.RunsRanks(tp, _mesh.Stages),
+                   IRankedGraphExecutor ranked => ranked.RunsRanks(tp, _mesh.Stages) || LoopbackRanksServe(ranked, tp),
                    _ => false,
                };
+
+        /// <summary>Loopback ranks (<see cref="GgmlContext.CreateLoopback"/>: ranks on ggml-cpu's or ggml-metal's one device, a
+        /// group only tests and tools build): one stage's per-rank graphs as on a multi-device backend, every sum through host
+        /// memory, for their numerics. The ring geometry stays the one device's (a speed choice; the comparisons need the same
+        /// steps).</summary>
+        private bool LoopbackRanksServe(IRankedGraphExecutor ranked, int tp)
+            => _mesh.Stages == 1 && ranked is GgmlGraphExecutor ggml && FindGgmlContext(_tpGroup) is { IsLoopback: true }
+               && ggml.RunsLoopbackRanks(tp);
 
         /// <summary>A stage group's sum for per-rank graphs: the last rank's partial runs the group's all-reduce.</summary>
         private sealed class MeshCollective : IGraphCollective
@@ -768,7 +776,11 @@ namespace TensorSharp.Models
         /// </remarks>
         private void PrepareRankGraphResidency()
         {
-            bool ggml = _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan;
+            // ggml-metal's loopback ranks (one device's backend instances) make their copies as a multi-device backend's ranks
+            // do: their graphs read the rank stacks by device-cache key, which only a preload registers. ggml-cpu's read the
+            // host bytes in place (GraphStep.Experts).
+            bool ggml = _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan
+                        || (_backend == BackendType.GgmlMetal && FindGgmlContext(_tpGroup) is { IsLoopback: true });
             if (_backend != BackendType.Cuda && !ggml) return;   // host-memory devices (simulated groups): nothing to upload
             if (ggml) EnsureQuantBackendAvailable();
             int ranks = _mesh.TensorParallel, devices = _mesh.DeviceCount;
