@@ -7,7 +7,7 @@
 // source builds against trees that predate any counter (missing counters print as absent): run it from each tree and compare.
 //
 //   StageHandOffProbe MODEL [--backend cuda] [--stages 2] [--tp T] [--prompt P] [--decode D] [--repeats R] [--warm-prompt W] [--seed S]
-//                     [--deepseek-runtime]
+//                     [--deepseek-runtime] [--plain]
 //
 // --tp T: T tensor-parallel ranks a stage (with --stages, the hybrid). --deepseek-runtime: a DeepSeek V4 / V4.1 GGUF loads as the
 // unified-runtime family (eng/validation/DeepSeekRuntimeHost's seam, set by reflection before the load) instead of the legacy
@@ -21,11 +21,13 @@
 //   SYNCS r prompt|decode <kind>=<count> ...   (with TS_CUDA_PROFILE=1: CudaProfileCounters' host<->device syncs)
 //   RESULT <name> <median> <min> <max>         (over the repeats)
 //   MARK <request> prompt_begin|prompt_end|decode_begin|decode_end <UTC ns>   (to cut a profiler's trace into the phases)
+//   STEPS <request> <kinds> <ms> ...           (each decode step: r replayed or advanced, B built; its milliseconds)
 // bench.sh runs it as an A/B between two trees on a quiet box; summarize.py tabulates a bench directory.
 using System.Collections;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
+using System.Text;
 using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
@@ -53,6 +55,9 @@ int decodeSteps = int.Parse(Arg("--decode", "64"), inv), repeats = int.Parse(Arg
 int warmPrompt = int.Parse(Arg("--warm-prompt", Math.Min(promptTokens, 256).ToString(inv)), inv), seed = int.Parse(Arg("--seed", "7"), inv);
 
 int tp = int.Parse(Arg("--tp", "1"), inv);
+// --plain: the CLI's path (ModelBase.Forward over the model's own sequence, as --benchmark decodes) instead of the server's
+// slots (IUnifiedBatchModel).
+bool plain = args.Contains("--plain");
 if (args.Contains("--deepseek-runtime"))
     (typeof(ModelBase).Assembly.GetType("TensorSharp.Models.DeepSeek4Architecture", throwOnError: true)!
         .GetField("DescriptorBuildsTheRuntimeFamily", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
@@ -80,7 +85,8 @@ int[] Prompt(int length, int which)
 (double TtftMs, List<double> ItlMs, long PromptAlloc, long DecodeAlloc, Dictionary<string, long> PromptCensus, Dictionary<string, long> DecodeCensus,
     Dictionary<string, long> PromptSyncs, Dictionary<string, long> DecodeSyncs) Request(string id, int[] prompt, int steps)
 {
-    unified.EnsureSequenceSlot(id, prompt.Length + steps + 8);
+    if (plain) model.ResetKVCache();
+    else unified.EnsureSequenceSlot(id, prompt.Length + steps + 8);
     var logits = new float[1][];
     var next = new int[1];
     try
@@ -89,7 +95,8 @@ int[] Prompt(int length, int which)
         long a0 = GC.GetAllocatedBytesForCurrentThread();
         Mark(id, "prompt_begin");
         long t0 = Stopwatch.GetTimestamp();
-        if (!unified.TryForwardUnified(new[] { id }, new[] { prompt }, new[] { 0 }, logits))
+        if (plain) logits[0] = model.Forward(prompt);
+        else if (!unified.TryForwardUnified(new[] { id }, new[] { prompt }, new[] { 0 }, logits))
             throw new InvalidOperationException("the prompt step declined");
         long t1 = Stopwatch.GetTimestamp();
         Mark(id, "prompt_end");
@@ -97,18 +104,26 @@ int[] Prompt(int length, int which)
         Dictionary<string, long> c1 = Census(model), s1 = Syncs();
         int token = ArgMax(logits[0]);
         var itl = new List<double>(steps);
+        // Each decode step's kind (r: a replayed or advanced plan, B: built) and its milliseconds (STEPS line).
+        var kinds = new StringBuilder(steps);
+        int lastReplays = Counter(model, "GraphReplays");
         long a2 = GC.GetAllocatedBytesForCurrentThread();
         Mark(id, "decode_begin");
         for (int i = 0; i < steps; i++)
         {
             long d0 = Stopwatch.GetTimestamp();
-            bool ok = deviceIds
+            bool ok = plain ? (logits[0] = model.Forward(new[] { token })) != null
+                : deviceIds
                 ? unified.TryForwardUnifiedGreedy(new[] { id }, new[] { new[] { token } }, new[] { prompt.Length + i }, next)
                 : unified.TryForwardUnified(new[] { id }, new[] { new[] { token } }, new[] { prompt.Length + i }, logits);
             if (!ok) throw new InvalidOperationException($"decode step {i} declined");
-            token = deviceIds ? next[0] : ArgMax(logits[0]);
+            token = deviceIds && !plain ? next[0] : ArgMax(logits[0]);
             itl.Add((Stopwatch.GetTimestamp() - d0) * 1000.0 / Stopwatch.Frequency);
+            int replays = Counter(model, "GraphReplays");
+            kinds.Append(replays > lastReplays ? 'r' : 'B');
+            lastReplays = replays;
         }
+        Console.WriteLine(string.Create(inv, $"STEPS {id} {kinds} {string.Join(' ', itl.Select(v => v.ToString("F1", inv)))}"));
         Mark(id, "decode_end");
         long a3 = GC.GetAllocatedBytesForCurrentThread();
         Dictionary<string, long> c2 = Census(model), s2 = Syncs();
@@ -116,7 +131,7 @@ int[] Prompt(int length, int which)
     }
     finally
     {
-        unified.ReleaseSequenceState(id);
+        if (!plain) unified.ReleaseSequenceState(id);
     }
 }
 
@@ -216,6 +231,9 @@ static Dictionary<string, long> Census(object model)
         if (model.GetType().GetProperty(name, any)?.GetValue(model) is int i) result[name] = i;
     return result;
 }
+
+static int Counter(object model, string name)
+    => model.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(model) is int i ? i : 0;
 
 // CudaProfileCounters' host<->device syncs by kind (TS_CUDA_PROFILE=1), by reflection; empty without the profiler.
 static Dictionary<string, long> Syncs()
