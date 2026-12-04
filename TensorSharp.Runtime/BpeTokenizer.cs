@@ -189,7 +189,7 @@ namespace TensorSharp.Runtime
                 // Qwen3.5 keeps Unicode combining marks attached to letters and
                 // excludes them from the punctuation run. This matches llama.cpp's
                 // tokenizer.ggml.pre == "qwen35" pre-tokenizer exactly.
-                "qwen35" =>
+                "qwen35" or "qwen4" =>
                     @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
                 // DeepSeek V3/V4 family pre-tokenizer (llama.cpp DEEPSEEK3_LLM /
                 // JOYAI_LLM). Numbers and CJK are isolated in preceding passes.

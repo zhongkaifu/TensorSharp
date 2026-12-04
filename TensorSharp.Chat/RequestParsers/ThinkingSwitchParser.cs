@@ -90,7 +90,8 @@ namespace TensorSharp.Server.RequestParsers
                 List<string>? ignored = null;
                 foreach (JsonProperty property in kwargs.EnumerateObject())
                 {
-                    if (property.NameEquals(EnableThinkingKwarg)) continue;
+                    // reasoning_effort is read as the flat field (ReasoningEffortParser).
+                    if (property.NameEquals(EnableThinkingKwarg) || property.NameEquals("reasoning_effort")) continue;
                     (ignored ??= new List<string>()).Add(property.Name);
                 }
                 if (ignored != null) ignoredKwargs = ignored;

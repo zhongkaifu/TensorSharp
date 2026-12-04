@@ -370,7 +370,7 @@ public sealed class ClientToolLoopCompatibilityTests : IDisposable
     [Theory]
     [InlineData("{\"reasoning_effort\":\"minimal\"}", "low")]
     [InlineData("{\"reasoning_effort\":\"none\"}", "low")]
-    [InlineData("{\"reasoning_effort\":\"xhigh\"}", "high")]
+    [InlineData("{\"reasoning_effort\":\"xhigh\"}", "xhigh")]   // a level of its own; Harmony renders it as high (Collapse)
     [InlineData("{\"reasoning_effort\":\"MEDIUM\"}", "medium")]
     [InlineData("{\"chat_template_kwargs\":{\"enable_thinking\":false}}", "low")]
     [InlineData("{}", null)]

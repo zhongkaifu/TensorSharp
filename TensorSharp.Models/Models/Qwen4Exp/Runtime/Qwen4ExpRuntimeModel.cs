@@ -181,6 +181,7 @@ namespace TensorSharp.Models
             try
             {
                 if (file.IsSplit) throw new NotSupportedException("The shared qwen4exp MTP head must be a single GGUF file.");
+                file.SplitMergedProjections();
                 int layer = Qwen4ExpFormat.ValidateMtpHead(_gguf, file);
                 if (layer != Config.NumLayers)
                     throw new InvalidOperationException($"qwen4exp MTP block {layer} does not follow the {Config.NumLayers}-layer trunk.");

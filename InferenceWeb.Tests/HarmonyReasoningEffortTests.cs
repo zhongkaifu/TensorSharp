@@ -31,6 +31,8 @@ public class HarmonyReasoningEffortTests
         Assert.Contains("\nReasoning: medium\n\n", ChatTemplate.RenderHarmony(Ask), StringComparison.Ordinal);
         Assert.Contains("\nReasoning: low\n\n", ChatTemplate.RenderHarmony(Ask, reasoningEffort: "low"), StringComparison.Ordinal);
         Assert.Contains("\nReasoning: high\n\n", ChatTemplate.RenderHarmony(Ask, reasoningEffort: "High"), StringComparison.Ordinal);
+        // xhigh is parsed as a level of its own (Qwen 3.8 / Qwen4 render it); Harmony was trained on three.
+        Assert.Contains("\nReasoning: high\n\n", ChatTemplate.RenderHarmony(Ask, reasoningEffort: "xhigh"), StringComparison.Ordinal);
         // An unknown spelling never reaches the renderer (the adapters answer 400), but
         // the renderer itself falls back rather than printing garbage into the prompt.
         Assert.Contains("\nReasoning: medium\n\n", ChatTemplate.RenderHarmony(Ask, reasoningEffort: "max"), StringComparison.Ordinal);
@@ -84,7 +86,7 @@ public class HarmonyReasoningEffortTests
     // OpenAI's levels outside low..high read as the nearest one (pi sends "minimal").
     [InlineData("{\"reasoning\":{\"effort\":\"minimal\"}}", "low")]
     [InlineData("{\"reasoning_effort\":\"none\"}", "low")]
-    [InlineData("{\"reasoning_effort\":\"xhigh\"}", "high")]
+    [InlineData("{\"reasoning_effort\":\"xhigh\"}", "xhigh")]   // a level of its own; Harmony renders it as high (Collapse)
     public void Parser_ReadsBothSpellings_AndTheThinkFalseMapping(string body, string? expected)
     {
         using var doc = JsonDocument.Parse(body);

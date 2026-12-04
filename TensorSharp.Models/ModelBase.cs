@@ -547,7 +547,12 @@ namespace TensorSharp.Models
             }
 
             if (openGguf)
+            {
                 _gguf = new GgufFile(ggufPath);
+                // llama.cpp's merged projections ([attn_qkv | attn_gate], [ssm_beta | ssm_alpha], [hc_*_down | hc_*_inject])
+                // load as their parts, views of the merged rows: the families read the separate tensors.
+                _gguf.SplitMergedProjections();
+            }
             else
                 _externalModelFilePaths = Array.AsReadOnly(new[] { System.IO.Path.GetFullPath(ggufPath) });
         }
