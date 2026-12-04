@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Globalization;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -574,11 +575,20 @@ namespace TensorSharp.Models
             long Worst()
             {
                 long worst = 0;
+                _slotDeficitDetail = null;
                 foreach (var (stage, rank, perToken, states) in _slotShares)
                 {
                     if (MeshDeviceMemory(stage, rank) is not { } m) continue;
                     long need = perToken * capacity + states + SlotExtraBytes;
-                    worst = Math.Max(worst, need + DeviceHeadroom(m.Total) - m.Free);
+                    long shortBy = need + DeviceHeadroom(m.Total) - m.Free;
+                    if (shortBy > worst)
+                    {
+                        worst = shortBy;
+                        _slotDeficitDetail = string.Create(CultureInfo.InvariantCulture,
+                            $"device {_mesh.GlobalDevice(stage, rank)} (stage {stage}): {m.Free / 1048576.0:F0} MB free of {m.Total / 1048576.0:F0}, " +
+                            $"its share of the slot {need / 1048576.0:F0} MB ({perToken * capacity / 1048576.0:F0} cache, {states / 1048576.0:F0} states, " +
+                            $"{SlotExtraBytes / 1048576.0:F0} margin) and the headroom {DeviceHeadroom(m.Total) / 1048576.0:F0} MB");
+                    }
                 }
                 return worst;
             }
@@ -676,8 +686,12 @@ namespace TensorSharp.Models
             if (deficit > 0)
                 throw new SequenceSlotUnavailableException(
                     $"{Config.Architecture}: no device memory for another request's slot ({need / 1048576.0:F0} MB, " +
-                    $"{deficit / 1048576.0:F0} MB short beside the headroom); {requestId} waits for a running request to finish.");
+                    $"{deficit / 1048576.0:F0} MB short beside the headroom{(_slotDeficitDetail != null ? ": " + _slotDeficitDetail : "")}); " +
+                    $"{requestId} waits for a running request to finish.");
         }
+
+        /// <summary>The device a mesh's last <see cref="SlotDeficit"/> found shortest of room, with its numbers (null: none short).</summary>
+        private string _slotDeficitDetail;
 
         /// <summary>
         /// A fresh slot's graph-bound caches and states get their device copies zero-filled on the device, where the executor
