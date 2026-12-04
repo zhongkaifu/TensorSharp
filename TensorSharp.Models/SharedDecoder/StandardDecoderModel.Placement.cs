@@ -219,7 +219,7 @@ namespace TensorSharp.Models
         private LayerSplitPlan WeightedPlan(int stages)
         {
             (long[] bytes, long embedding, long head) = WholeLayerBalance();
-            return LayerSplitPlan.CreateWeighted(bytes, stages, 0, 1, embedding, head, false, LayerCutAllowed);
+            return LayerSplitPlan.CreateWeighted(bytes, stages, 0, 1, embedding, head, false, StageCutAllowed);
         }
 
         /// <summary>Every device of the mesh holds weight copies (its ranks' shards and replicas, its stages' layers), whichever

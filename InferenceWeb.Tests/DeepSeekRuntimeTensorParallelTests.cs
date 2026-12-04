@@ -50,21 +50,23 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     {
         if (groups == 2) return DeepSeekGoldens.WriteFixture(fixture, _dir);
         bool quantized = !fixture.EndsWith("-f32", StringComparison.Ordinal);
-        return Dsv41PrefillSplitFixture.Write(_dir, DeepSeekGoldens.V41OutputGain, quantized, outputGroups: groups);
+        return Dsv41PrefillSplitFixture.Write(_dir, DeepSeekGoldens.V41OutputGain, quantized, outputGroups: groups,
+            geometry: fixture.StartsWith("v41-hybspan", StringComparison.Ordinal) ? Dsv41PrefillSplitFixture.Geometry.HybridSpan : null);
     }
 
     /// <summary>Runs <paramref name="caseName"/>'s script on the runtime family over <paramref name="tp"/> simulated ranks a stage
     /// and <paramref name="stages"/> whole-layer stages (1 and 1: one device).</summary>
     private DeepSeekGoldens.Result Run(string caseName, BackendType backend, int tp, int stages = 1, bool yoco = false, int groups = 2,
-        Action<StandardDecoderModel> inspect = null, bool? engramOnHost = null, int[] forced = null)
+        Action<StandardDecoderModel> inspect = null, bool? engramOnHost = null, int[] forced = null, int cut = 0, string fixture = null)
     {
         DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
         Directory.CreateDirectory(_dir);
-        string path = WriteFixture(spec.Fixture, groups);
+        string path = WriteFixture(fixture ?? spec.Fixture, groups);
         using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
         Assert.True(DeepSeekGoldens.IsV41(spec.Fixture), $"{caseName}: V4.1 cases only (V4 left the project)");
         DeepSeek41RuntimeModel.YocoKeepForTests.Value = yoco ? null : 0;
         DeepSeek41RuntimeModel.EngramOnHostForTests.Value = engramOnHost;
+        ModelBase.StageCutsForTests.Value = cut > 0 ? layer => layer == cut : null;
         try
         {
             // Simulated devices on the managed backend; loopback ranks on ggml-metal / ggml-cpu's one device (the runtime's
@@ -78,6 +80,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             var family = (StandardDecoderModel)model;
             Assert.Equal(tp, family.Mesh.TensorParallel);
             Assert.Equal(stages, family.Mesh.Stages);
+            if (cut > 0) Assert.True(family.Mesh.StageOf(cut - 1) == 0 && family.Mesh.StageOf(cut) == 1, $"{caseName}: the stages do not start at layer {cut}");
             if (tp > 1) Assert.True(family.RunsRankGraphs, $"{caseName}: tp {tp} x stages {stages} does not run per-rank graphs");
             DeepSeekGoldens.Result result = forced != null ? DeepSeek4RuntimeGoldensTests.TeacherForcedGreedy(model, forced) : spec.Script(model);
             inspect?.Invoke(family);
@@ -93,6 +96,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         {
             DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
             DeepSeek41RuntimeModel.EngramOnHostForTests.Value = null;
+            ModelBase.StageCutsForTests.Value = null;
         }
     }
 
@@ -250,6 +254,32 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             f => Run(caseName, BackendType.Cpu, 2, stages: 2, yoco: yoco, forced: f), bitForBit: true);
     }
 
+    /// <summary>A whole-layer stage cut inside every span a later stage reads, as the 1017's --layer-split 2 --tp 2 cut at layer
+    /// 22 (inside YOCO's replay of layers 20..39, KV-source group 20, index group 20's readers 20..23 and layer 20's candidate
+    /// mask read by indexers 24..36), which sampled other tokens than --tp 4. On the hybspan fixture (the 1017's last group in
+    /// miniature: KV source 3 read by 3..6, index source 3 by 3..4, the candidate mask of 3 by indexers 5 and 6, YOCO replaying
+    /// 3..6) the cut at layer 4 falls inside all of them; on the plain fixture the cuts at 2 (KV group 1, index group 1) and 4
+    /// (KV group 3, the replay, the mask). The hybrid (tp 2) and the layer split alone (tp 1), each against one device bit for
+    /// bit (StageCutsForTests places the cut).</summary>
+    [Theory]
+    [InlineData("v41-f32/decode", 2, true, 4, true)]
+    [InlineData("v41-f32/decode", 1, true, 4, true)]
+    [InlineData("v41-f32/decode", 2, false, 4, true)]
+    [InlineData("v41/decode", 2, true, 4, true)]
+    [InlineData("v41/greedy", 2, true, 4, true)]
+    [InlineData("v41-f32/decode", 2, true, 5, true)]
+    [InlineData("v41-f32/decode", 2, true, 4, false)]
+    [InlineData("v41-f32/decode", 1, true, 4, false)]
+    [InlineData("v41-f32/decode", 2, true, 2, false)]
+    [InlineData("v41/decode", 2, true, 4, false)]
+    public void ACutInsideTheSpansALaterStageReadsMatchesOneDevice(string caseName, int tp, bool yoco, int cut, bool span)
+    {
+        string fixture = span ? DeepSeek4RuntimeGoldensTests.Spec(caseName).Fixture.Replace("v41", "v41-hybspan") : null;
+        Compare($"{caseName}{(span ? " (hybspan)" : "")}{(yoco ? "@yoco" : "")} tp {tp} x stages 2 cut at {cut}", caseName,
+            f => Run(caseName, BackendType.Cpu, 1, yoco: yoco, forced: f, fixture: fixture),
+            f => Run(caseName, BackendType.Cpu, tp, stages: 2, yoco: yoco, forced: f, cut: cut, fixture: fixture), bitForBit: true);
+    }
+
     /// <summary>
     /// Engram under tensor parallelism (design D6): a device-gathered table split by rows over the ranks, each rank gathering
     /// the rows it holds and zeros for the others, the shares summed, answers as the host-gathered rows every rank reads whole,
@@ -392,6 +422,45 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             Assert.Equal(2, ((StandardDecoderModel)model).Mesh.TensorParallel);
         }
         finally { StandardDecoderModel.DeviceMemoryForTests.Value = null; }
+    }
+
+    /// <summary>The cut inside the spans a later stage reads (<see cref="ACutInsideTheSpansALaterStageReadsMatchesOneDevice"/>)
+    /// on ggml_cuda: the hybrid over four GPUs and the layer split alone over two, against one GPU by the rules above.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("v41/decode", 2, true)]
+    [InlineData("v41/decode", 1, true)]
+    [InlineData("v41/greedy", 2, true)]
+    [InlineData("v41-f32/decode", 2, true)]
+    [InlineData("v41/decode", 2, false)]
+    [InlineData("v41/decode", 1, false)]
+    public void ACutInsideTheSpansALaterStageReadsMatchesOneDeviceOnGgmlCuda(string caseName, int tp, bool span)
+    {
+        string fixture = span ? DeepSeek4RuntimeGoldensTests.Spec(caseName).Fixture.Replace("v41", "v41-hybspan") : null;
+        Compare($"{caseName}{(span ? " (hybspan)" : "")}@yoco tp {tp} x stages 2 cut at 4 on ggml_cuda", caseName,
+            f => Run(caseName, BackendType.GgmlCuda, 1, yoco: true, forced: f, fixture: fixture),
+            f => Run(caseName, BackendType.GgmlCuda, tp, stages: 2, yoco: true, forced: f, cut: 4, fixture: fixture));
+    }
+
+    /// <summary>A placement's request after a KV reset (the CLI's and the benchmark's path: on ggml_cuda the reset keeps the
+    /// cached graphs where the device copies stay) answers bit for bit as its first request did.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("v41/decode", 2, 2, 4)]
+    [InlineData("v41/decode", 2, 2, 0)]
+    [InlineData("v41/decode", 1, 2, 4)]
+    [InlineData("v41/decode", 4, 1, 0)]
+    public void ARequestAfterAResetAnswersAsTheFirstOnGgmlCuda(string caseName, int tp, int stages, int cut)
+    {
+        DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
+        string fixture = cut > 0 ? spec.Fixture.Replace("v41", "v41-hybspan") : null;
+        DeepSeekGoldens.Result again = null;
+        // Four ranks need a whole output group each (the frozen fixtures have two).
+        DeepSeekGoldens.Result first = Run(caseName, BackendType.GgmlCuda, tp, stages, yoco: true, groups: Math.Max(2, tp), cut: cut,
+            fixture: fixture, inspect: m => again = spec.Script(m));
+        Assert.Equal(first.Outputs.Count, again.Outputs.Count);
+        for (int i = 0; i < first.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(first.Outputs[i]) == MuseGlimmerGoldens.Sha(again.Outputs[i]),
+                $"{caseName} tp {tp} x stages {stages} (cut {cut}): output {i} after the reset differs from the first request's " +
+                $"(relL2 {MuseGlimmerGoldens.Distance(first.Outputs[i], again.Outputs[i]).RelL2:E2})");
     }
 
     /// <summary>The serving seam's descriptors (eng/validation/DeepSeekRuntimeHost) carry the shared runtime's contract: the
