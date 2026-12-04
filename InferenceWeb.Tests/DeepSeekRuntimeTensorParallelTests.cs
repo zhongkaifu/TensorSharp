@@ -17,17 +17,17 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// DeepSeek V4 / V4.1 on the runtime under tensor parallelism (stage S8 of docs/design/deepseek-unified.md, G12): per-rank graphs
-/// over simulated device groups on the managed backend (each rank its own allocator; the all-reduces sum the ranks' partials),
-/// held to the one-device runtime on the synthetic fixtures. The query heads, the grouped output projection's groups, the
-/// routed and shared experts split; the hyper-connections, the K=V head, the compressors, the indexer (and V4.1's candidate
-/// filter and Engram) run whole on every rank, so every rank's copy of the caches and states is the same bit for bit.
-/// <para>The arithmetic the split changes is the order of the reduced sums (each rank's partial of the output projection and of
-/// the experts' down products, summed over the ranks): V4's F32 fixture answers as one device to that rounding (1e-4); V4.1's
-/// trained cache rounding turns it into bin flips, so its F32 fixture is held to the widest F32 distance between two of the
-/// legacy's own implementations (1.8e-2, S3 allowance 5); the Q8_0 fixtures within the families' rules for a reordered sum
-/// (design section 6.1: the Q8_0 median bound of 3e-2, and at most max(2, 10%) outputs past it where a router or indexer pick
-/// flips, none past 0.6); a greedy case teacher-forced on the one device's tokens, its own choices equal up to the first
-/// near-tie (rank under 4, within 2 x 3e-2 x the largest logit) or flip (one of those spikes).</para>
+/// over simulated device groups on the managed backend (each rank its own allocator; the all-reduces sum the ranks' shares),
+/// held to the one-device runtime on the synthetic fixtures. The query heads and the grouped output projection's groups split;
+/// the attention output and the routed and shared experts take the gathered layout (each rank's rows of their products over
+/// gathered inputs: no product split along its reduction); the hyper-connections, the K=V head, the compressors, the indexer
+/// (and V4.1's candidate filter and Engram) run whole on every rank. So on the managed backend the ranks answer as one device
+/// bit for bit (--tp 2 and 4, the hybrid, YOCO on the ranks), and every rank's copy of the caches is the same.
+/// <para>On ggml_cuda a product's kernel may follow the rows it computes (a shard has fewer output rows): there the rules for a
+/// reordered sum hold the ranks (V4 F32 1e-4; V4.1 F32 1.8e-2, the widest F32 distance between two of the legacy's own
+/// implementations, S3 allowance 5; Q8_0 the 3e-2 median and at most max(2, 10%) flips, none past 0.6; a greedy case
+/// teacher-forced on the one device's tokens, its own choices equal up to the first near-tie (rank under 4, within 2 x 3e-2 x
+/// the largest logit) or flip), and the bit-equal outputs are reported.</para>
 /// </summary>
 public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output) : IDisposable
 {
@@ -170,10 +170,20 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
 
     /// <summary>One device's run, then the placed run (a greedy case teacher-forced on the one device's tokens), judged by the
     /// class's rules.</summary>
-    private void Compare(string label, string caseName, Func<int[], DeepSeekGoldens.Result> one, Func<int[], DeepSeekGoldens.Result> placed)
+    private void Compare(string label, string caseName, Func<int[], DeepSeekGoldens.Result> one, Func<int[], DeepSeekGoldens.Result> placed,
+        bool bitForBit = false)
     {
         var reference = one(null);
         var result = placed(caseName.EndsWith("/greedy", StringComparison.Ordinal) ? reference.Tokens : null);
+        if (bitForBit)
+        {
+            Assert.Equal(reference.Outputs.Count, result.Outputs.Count);
+            for (int i = 0; i < reference.Outputs.Count; i++)
+                Assert.True(MuseGlimmerGoldens.Sha(reference.Outputs[i]) == MuseGlimmerGoldens.Sha(result.Outputs[i]),
+                    $"{label} output {i}: {MuseGlimmerGoldens.Distance(reference.Outputs[i], result.Outputs[i]).RelL2:E3} from one device");
+            output.WriteLine($"{label}: {reference.Outputs.Count} outputs bit-equal to one device");
+            return;
+        }
         AssertWithinTheRules(label, reference, result, caseName.Contains("-f32"), caseName.StartsWith("v41", StringComparison.Ordinal));
     }
 
@@ -197,7 +207,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     public void RanksMatchOneDeviceOnTheManagedBackend(string caseName, int tp, int groups)
     {
         Compare($"{caseName} tp {tp} (groups {groups})", caseName, f => Run(caseName, BackendType.Cpu, 1, groups: groups, forced: f),
-            f => Run(caseName, BackendType.Cpu, tp, groups: groups, forced: f));
+            f => Run(caseName, BackendType.Cpu, tp, groups: groups, forced: f), bitForBit: true);
     }
 
     /// <summary>YOCO (V4.1's row replay) runs on the ranks as on one device: every rank cuts its rows at the replay layer alike
@@ -210,7 +220,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     {
         int cutsOne = 0, cutsRanks = 0;
         Compare($"{caseName}@yoco tp 2", caseName, f => Run(caseName, BackendType.Cpu, 1, yoco: true, inspect: m => cutsOne = m.ReplayCutSteps, forced: f),
-            f => Run(caseName, BackendType.Cpu, 2, yoco: true, inspect: m => cutsRanks = m.ReplayCutSteps, forced: f));
+            f => Run(caseName, BackendType.Cpu, 2, yoco: true, inspect: m => cutsRanks = m.ReplayCutSteps, forced: f), bitForBit: true);
         output.WriteLine($"replay cuts: one device {cutsOne}, ranks {cutsRanks} (each rank's step counts)");
         Assert.True(cutsOne > 0 && cutsRanks >= cutsOne, $"{caseName}: the ranks cut {cutsRanks} steps, one device {cutsOne}");
     }
@@ -227,7 +237,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     public void HybridMatchesOneDeviceOnTheManagedBackend(string caseName, bool yoco)
     {
         Compare($"{caseName}{(yoco ? "@yoco" : "")} tp 2 x stages 2", caseName, f => Run(caseName, BackendType.Cpu, 1, yoco: yoco, forced: f),
-            f => Run(caseName, BackendType.Cpu, 2, stages: 2, yoco: yoco, forced: f));
+            f => Run(caseName, BackendType.Cpu, 2, stages: 2, yoco: yoco, forced: f), bitForBit: true);
     }
 
     /// <summary>

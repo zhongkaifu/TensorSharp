@@ -49,6 +49,12 @@ namespace TensorSharp.Models
         /// <summary>Every rank's partial summed in F32, a prompt chunk's too.</summary>
         protected override bool ExactTensorParallelSums => true;
 
+        /// <summary>The gathered layout on every layer (StandardDecoderModel.GatheredExperts.cs): each rank computes its rows of the
+        /// attention output and of the experts' products over gathered inputs, so the ranks answer as one device bit for bit
+        /// where the kernels' rows are the one device's (the legacy V4.1 TP was bit-identical to its layer split). The 1017's
+        /// IQ3_XXS down stacks (2,304 inputs: 9 blocks) could not split along their input over 2, 4 or 8 ranks anyway.</summary>
+        protected override bool TensorParallelKeepsOneDevicesRows => true;
+
         /// <summary>A group of the grouped output projection (<c>attn_output_a.{g}.weight</c>, a view of the checkpoint's) is read
         /// by the rank whose heads it groups only: resident on that rank's device alone (the 1017's are 36 MB a layer, 1.4 GB on
         /// every device if every rank kept every group).</summary>
