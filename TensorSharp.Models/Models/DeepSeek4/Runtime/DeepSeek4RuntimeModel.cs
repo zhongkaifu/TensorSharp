@@ -305,8 +305,15 @@ namespace TensorSharp.Models
             int groupDim = Config.NumHeads / _oGroups * _headDim;
             // ggml_cuda, one device a stage: a quantized LoRA stays one weight (preloaded whole) for its one batched product
             // (EmitAttentionOutput); tensor-parallel ranks and the other backends take the groups as weights of their own.
-            if (_backend == BackendType.GgmlCuda && Mesh.TensorParallel <= 1 && _quantWeights.ContainsKey(name))
+            if (_backend == BackendType.GgmlCuda && Mesh.TensorParallel <= 1 && _quantWeights.TryGetValue(name, out QuantizedWeight whole))
             {
+                // The loader keeps a 3-D tensor's second extent only ([group dim, rank]) over all its bytes: as one matrix it is
+                // [group dim, rank x groups] (the preload sizes the device tensor from these extents).
+                long wholeRows = whole.RawBytes / NativeDequant.RowSize(whole.GgmlType, whole.Ne0);
+                if (whole.Ne0 != groupDim || wholeRows != (long)_oLora * _oGroups)
+                    throw new NotSupportedException($"{Family}: {name} is [{whole.Ne0}, {wholeRows} rows], not [{groupDim}, {_oLora} x {_oGroups}].");
+                _quantWeights[name] = QuantizedWeight.CreateExternalView(whole.Data, whole.RawBytes, whole.GgmlType, whole.Ne0, wholeRows, whole);
+                _groupedOutputOwners.Add(whole);
                 _groupedOutputWhole.Add(layer);
                 return;
             }
