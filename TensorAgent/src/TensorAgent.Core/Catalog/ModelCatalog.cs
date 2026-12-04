@@ -356,6 +356,8 @@ public static partial class ModelCatalog
             License = ApacheLicense,
             Notes = "catalog.model.museGlimmer30b.notes",
         },
+        // Qwen4-35B-A3B at UD-Q4_K_XL (ModelCatalog.Qwen4.cs), for a 48 GB Mac.
+        Qwen4Moe(),
         new CatalogModel
         {
             // The fastest Flash Next on a 48 GB Mac (config/qwen3.8-flash-next.json): ISTA-DASLab's GSQ-RCO Q2_0 with

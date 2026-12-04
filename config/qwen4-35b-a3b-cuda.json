@@ -1,0 +1,62 @@
+{
+  // Qwen4-35B-A3B on NVIDIA (ggml_cuda): unsloth's UD-IQ4_XS plus the vision projector, every expert on one 24 GB
+  // GPU.
+  //   TensorSharp.Server.Host --config config/qwen4-35b-a3b-cuda.json
+  //
+  // Two gguf-split shards, 32.0 GB: the trunk with the experts (20.5 GB, on the GPU), then the 11.5 GB per-layer-input
+  // n-gram table, whose rows the engine gathers on the host from the file mapping (it never binds it on the GPU). The
+  // engine is pointed at the first shard and opens the second beside it by name.
+  //
+  // Measured on an RTX A5000 (24 GB), 2026-12-04, eng/validation/qwen4 (greedy, thinking off, 256-token answers):
+  // decode 104 tok/s after a 512-token prompt, 99.5 after 4K and 79 after 16K; 4, 8 and 16 streams at once 220, 307
+  // and 465 tok/s in all (llama.cpp on the same card and file: 216, 285 and 347). GSM8K 49 of 50.
+  // A GPU with less memory: add "n-cpu-moe": N to keep the first N layers' experts on the host.
+  // Apple Silicon: config/qwen4-35b-a3b.json.
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-../models}",
+    "root": "${modelRoot}/qwen4-35b-a3b",
+    // Sizes and SHA-256s read from the tree API at this revision on 2026-12-04, after the repository's history was
+    // squashed; the measurements above used files of the same sizes downloaded from main the day before.
+    "repo": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c"
+  },
+
+  "backend": "ggml_cuda",
+  "max-tokens": 4096,
+  "continuous-batching": true,
+
+  // The model card's thinking-mode settings (the template thinks unless a request turns it off; also the GGUF's
+  // general.sampling). For thinking off the card gives temperature 0.7, top-p 0.8 and "presence-penalty": 1.5.
+  "temperature": 1.0,
+  "top-k": 20,
+  "top-p": 0.95,
+  "min-p": 0,
+  "repeat-penalty": 1.0,
+
+  // f16, the cache every measurement above used: ten layers keep K/V (two 256-wide heads), about 20 KiB a token.
+  // The runtime also reads a q8_0 or q4_0 cache in every layer, QSA included.
+  "kv-cache-dtype": "f16",
+
+  "model": {
+    "path": "${root}/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+    "urls": ["${repo}/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"],
+    "sha256": "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+    "files": [
+      {
+        "path": "${root}/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        "urls": ["${repo}/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"],
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+  "mmproj": {
+    "path": "${root}/mmproj-F16.gguf",
+    "urls": ["${repo}/mmproj-F16.gguf"],
+    "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+  }
+
+  // MTP speculative decoding with the head built into the trunk GGUF (blk.40), for one user at a time:
+  //   "spec": true,
+  //   "spec-draft": 2
+  // On the A5000: 147.7 tok/s on one stream against 104 plain (llama.cpp's MTP 143.7). Not measured with concurrent
+  // requests on a 24 GB card, where the head's memory comes out of the room the batch needs.
+}
