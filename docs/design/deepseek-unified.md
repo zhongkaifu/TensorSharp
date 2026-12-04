@@ -947,6 +947,76 @@ through its server (the legacy server's per-token cost outside the model), which
 A second DSpark request at once finds no slot on this placement, before and after the drafter's graphs are released (297 MB
 slot, 686 MB short beside the headroom after the release, 880 MB before): the engine runs it after the first.
 
+### 7.8 S8 status: tensor parallelism and the hybrid on the runtime
+
+**Runtime (shared; every other family's programs, shard plans and residency are unchanged - each hook defaults to the old
+behaviour):**
+
+| Piece | Where | What it does |
+|---|---|---|
+| `ReplicatesKvHeads` | `StandardDecoderModel.cs`, `.Placement.cs` | a family keeps every KV head on every rank (DeepSeek's one K=V latent head, which no degree divides) |
+| the output projection's spec by `AttentionOutputWeight` | `.Placement.cs` (`DescribeStageWeights`) | DeepSeek's `attn_output_b` row-parallel like `attn_output.weight` |
+| exact float rows on ranks | `.Graph.cs` (`GraphStep.MatMul`) | a family's `ExactFloatRowProducts` holds on a rank for a weight the ranks read whole (HC mixes, router, compressors, indexer) |
+| row replay and stage extra on ranks | `.Graph.cs` (`EmitRankedStep`, `TryRunStagedGraphStep`) | YOCO cuts every rank's rows at the replay layer as one device's; the hybrid plans the replay over its stages and hands the kept rows on; a ranked span takes and hands on V4.1's stage extra (the KV sources' rows for the mirrors) |
+| a layer prologue the ranks sum | `.Graph.cs` (`EmitLayerProloguePartial`) | each rank's share, the AllReduce, then the prologue given the sum (V4.1's Engram row shares, D6) |
+| `FamilyShardSpecs`, `WeightRole.GatheredTable`, `RankReadingWeight` | `.Placement.cs`, `WeightShardSpec.cs` | a family's own weights its ranks split (the Engram tables by rows); a whole weight one rank reads is resident there only (the output groups) |
+| the gathered layout (`PlanGatheredExperts`, `TensorParallelKeepsOneDevicesRows`) | `.GatheredExperts.cs` | a MoE layer whose down projection's input does not split into whole quantization blocks over the ranks (the 1017's IQ3_XXS down, 9 blocks of 256) gathers the SwiGLU shares and each rank computes its output rows over the whole activation: the layer answers as one device; DeepSeek asks for it on every layer |
+| exchanges as contiguous blocks; the devices' pinned exchange (ggml-cuda) | `.Graph.cs` (`ExchangeShares` / `UnlayShares`), `ggml_ops_tp_probe.cu` | each rank's share one block, every rank's exchange emitted before any rank reads a sum; events order the devices, small exchanges take a ring of block sets (no read waits), a large gather uploads only the peers' blocks; state per device group (the hybrid's stage groups) |
+| `GraphOp.MulMat` ip `RowShareOf` | `graph-ops.json`, `TensorGraphExecutor.cs`, `CpuSgemm.cs` | a rank's rows of a product split by output rows take the whole product's narrow-dot-or-packed path on the managed CPU (x86's dot path starts at N <= 64) |
+| `CpuSgemm` edge tiles | `CpuSgemm.cs` | an edge tile runs the micro kernel on a scratch tile holding C (the kernel's fused update), so a row rounds alike in an edge and a full tile (x86; ARM64 unchanged) |
+| `WholeLayerBalance`, `StageCutAllowed` / `StageCutsForTests` | `ModelBase.LayerSplit.cs` | one weight balance for the layer split and the hybrid (a host-only weight weighs nothing); one cut rule every planner keeps, with a test seam that names cuts |
+| the rank-graph fit check | `.Placement.cs` (`RefuseRankGraphWeightsThatCannotFit`) | a device whose rank-graph weights exceed its free memory refuses the load before any upload (exit 2, the placement and the short devices named) |
+| a KV reset keeps the cached graphs | `StandardDecoderModel.cs` (`ResetKVCacheCore`) | where the caches and states kept their device copies (GgmlCuda K/V, Metal, Vulkan), as a pooled slot's next request replays them |
+
+**Family (`DeepSeek4RuntimeModel.TensorParallel.cs`; V4.1 through it):** `RanksLower`; `ReplicatesKvHeads`; `attn_q_b` by head
+blocks with the sinks; the grouped output projection by whole groups (a degree that does not divide the groups is refused),
+each group resident on its rank only; `TensorParallelKeepsOneDevicesRows`; `ExactTensorParallelSums`. The indexer is
+replicated. The Engram tables split by rows under TP where they are gathered on the device (D6), on the host otherwise (the
+1017's 126 GiB table) and always under the hybrid.
+
+**Speed (1017 UD-IQ2_XXS, 4x A40 without peer access, every sum host-staged; CLI bench, legacy `--tp 4` 697.6 / 977.8 /
+36.5):**
+
+| exchange mechanics | pp512 | pp4096 | decode |
+|---|---|---|---|
+| chunked host staging | 111.7 | 136.6 | 14.1 |
+| one host pass, pinned async | 468.3 | 502.9 | 16.2 |
+| shares straight into double-buffered totals | 555.0 | 638.9 | 17.4 |
+| devices drive the exchange (events) + block layout | 559.1 | 638.0 | 18.8 |
+| + ring of block sets, KV reset keeps graphs | 539.0 | | 36.6 |
+| + a large gather uploads only the peers' blocks | 612.8 | 696.7 | 37.4 |
+
+Prefill is still x0.88 / x0.71 of the legacy's; the re-measure on S5's kernels (ExactRows) is pending S5's green branch.
+
+**The hybrid (`--layer-split 2 --tp 2`).** Its own planner had counted the 126 GB host-gathered Engram table as the last
+stage's head bytes (stage 0 needed 71,932 MiB a GPU, stage 1 6,679); with the shared balance it plans 22 + 18 layers and holds
+38,731 / 39,881 MiB of weights a GPU (`--tp 4`: 39,660; peak device memory 41.0-41.7 GB vs 42.4-43.1). It was refused at load
+while one bench prompt (random tokens) sampled other tokens than `--tp 4`; those were near-ties (the same prompt parts `--tp 4`
+from `--layer-split 4`: first-row relL2 0.166, argmax 1248 vs 223), and on real text every placement answers alike (first-token
+relL2 to `--layer-split 4` without YOCO: `--tp 4` 0.066, the hybrid 0.092). The fixtures place the hybrid's cut inside every
+span a later stage reads (`v41-hybspan`, the 1017's last group in miniature): bit for bit against one device on the managed
+backend, within the TP rules on ggml_cuda.
+
+**Real-weight quality gate (S3-8's rule; 1017 UD-IQ2_XXS, ggml_cuda, paired teacher-forced NLL over wikitext-2, 20 chunks of
+4,608 = 46,080 scored tokens, YOCO default on every arm):**
+
+| candidate | reference | ppl | ratio | t | top-1 agreement | top-10 KL |
+|---|---|---|---|---|---|---|
+| runtime `--tp 4` | legacy `--tp 4` (S0 base-A, 2.68390) | 2.68655 | 1.00099 | 1.12 | 0.9615 | 0.0130 |
+| runtime `--layer-split 4` | legacy `--layer-split 4` (S0 base-A, 2.68390) | 2.68407 | 1.00006 | 0.06 | 0.9628 | 0.0127 |
+| runtime `--tp 4` | runtime `--layer-split 4` | 2.68655 | 1.00092 | 0.83 | 0.9627 | 0.0131 |
+| runtime hybrid (`--layer-split 2 --tp 2`) | runtime `--layer-split 4` | 2.68506 | 1.00037 | 0.27 | 0.9625 | 0.0131 |
+| (legacy's own chunking arm C) | legacy base-A | | 1.00146 | 0.73 | 0.9604 | 0.0129 |
+
+All pass (|t| < 2, ratio within 0.3%; the hybrid's top-10 agreement is the tp4-vs-ls4 bar's within 0.0002): the hybrid is
+served again on V4.1.
+
+**x86 managed TP (CI's linux-x64 lane):** two causes made the managed ranks answer apart from one device on x86 where ARM64
+was exact: a 64-row share of a 256-row product took CpuSgemm's narrow dot path (x86's threshold 64, ARM64's 7) where the whole
+took the packed tile (4.2e-3; `RowShareOf`), and a per-head attention product's edge rows merged without the fused update its
+full tiles use (4.2e-7; edge tiles). Both fixed; v41-f32 `--tp 4` is bit for bit on x86. The managed goldens on x86 keep their
+verdicts (622 / 626; the one failure, the legacy's v41/greedy, is S0's known x86 case with identical numbers before the change).
+
 ## 8. Decisions
 
 Decided by the coordinator on 2026-12-02/03 (binding for every stage): D1-D15 as recommended, with D3's fallback (an
@@ -1036,6 +1106,18 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S6-10 (coordinator: accepted with conditions) | A qualified greedy request's family-block drafter runs without the cost governor (`SpecGreedyScheduleIsTimingFree`) | the coordinator's determinism gate: the governor's wall-clock verdicts choose which steps verify, and on the GPU lanes the text follows that choice (S0: identical schedules gave identical texts, the legacy's did not); sampled requests keep the governor. Conditions: determinism met (7 sends a prompt identical on V4.1; the legacy 2/4/1/5/2 distinct), with it on the runtime's DSpark never fell below its own plain (x1.03 at worst, the low-acceptance probe included). The perf condition became text-matched on 12-04 (the engines' greedy texts differ, so per-prompt speed on them is not comparable): acceptance over the legacy's own texts equal within near-ties, and each step's cost (the plain step, a verify of k drafts, the draft) >= the legacy's x0.98 - see "Text-matched DSpark gate" in §7.6. Other families' greedy speculative text also follows the governor's timing on GGML GPUs; the flag stays opt-in (DeepSeek) - a follow-up question for the user |
 | S6-12 | (moot, 12-04: V4 left the project; its 0.35 engine tie on ggml_cuda went with V4's cases) | |
 | S6-13 | With a block drafter the decoder's graph cache keeps 64 graphs a whole-layer stage, those past 8 only while the stage's device keeps the memory budget's headroom free (a replayable GGML graph's compute bytes from its census; free less headroom and reservations, signed, so a device inside the headroom from the load keeps 8); a sequence slot short of room releases those graphs (down to 8 a stage) after the kept arenas and the idle slots' device copies, before it refuses. Without a drafter 32 in all, as before | the 12-04 diagnosis of the DSpark per-step gap: a DSpark request steps through a window of every width on every stage, and one budget of 32 for all stages evicted them between uses, so 60-70% of the steps traced and compiled their graphs again (+30-50 ms each; a replayed one-row step costs what plain decode does). Bounded by bytes because the cached graphs hold device memory (coordinator); on VM1 the kept graphs left a second concurrent request's slot 880 MB short until the slot admission released them |
+
+**Taken in S8** (stage agent, for the coordinator's review):
+
+| # | Decision | Why |
+|---|---|---|
+| S8-1 | The indexer is replicated on every rank, not split by heads | its top-k selection must be every rank's; split heads would need a gather before the top-k for a small layer |
+| S8-2 (coordinator) | DeepSeek takes the gathered layout on every layer (`TensorParallelKeepsOneDevicesRows`); other MoE families take it only where the down projection's input does not split into whole quantization blocks | one device's reduction order on every rank: TP answers as one device (managed fixtures bit for bit); the 1017 needs it anyway (IQ3_XXS down, 9 blocks of 256) |
+| S8-3 (coordinator) | A KV reset keeps the cached graphs where the device copies stay | the CLI's every request rebuilt its programs (decode 18.8 -> 36.6 tok/s on `--tp 4`); after a reset the steps answer bit for bit as a fresh build's |
+| S8-4 (coordinator) | A placement whose rank-graph weights exceed a device's free memory is refused at load (exit 2) | the hybrid had aborted part way through its preload with a CUDA out-of-memory |
+| S8-5 | The load planner checks the hybrid gap before the multi-node layer-split declaration | a node of tensor-parallel stages is the hybrid over nodes; a family's hybrid gap must refuse both forms alike |
+| S8-6 (coordinator: gate passed 12-04) | V4.1's hybrid is served after the paired NLL gate (the table in §7.8); ggml_cuda placements are compared by that gate, not bit for bit | `--tp 4` and `--layer-split 4` differ by relL2 0.07-0.17 on the first prompt row (ggml-cuda's kernels by shape); the managed fixtures hold every placement bit for bit |
+| S8-7 (coordinator) | x86 managed products: a rank's rows take the whole product's path (`RowShareOf`), and edge tiles round as full tiles | x86 CI compares the managed ranks with one device bit for bit, as ARM64 does |
 
 ## 9. Options and settings
 
