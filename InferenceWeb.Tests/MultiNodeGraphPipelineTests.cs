@@ -276,10 +276,10 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
 
     /// <summary>
     /// Two nodes of two ranks (four global ranks over a 4-group fixture: each rank one head and its output group) answer as four
-    /// ranks in one process bit for bit: every rank's shard is its global rank's, every exchange (the gathered layout's shares
-    /// and rows, the Engram rows) is one value and zeros, summed over the node's ranks and then the nodes. (Four ranks against
-    /// one device is S8's check, DeepSeekRuntimeTensorParallelTests: on linux-x64 a rank's narrower F32 products round apart
-    /// from one device's, 3.8e-4 relL2 here, where arm64's are the same bits.)
+    /// ranks in one process and as one device, bit for bit: every rank's shard is its global rank's, every exchange (the gathered
+    /// layout's shares and rows, the Engram rows) is one value and zeros, summed over the node's ranks and then the nodes. (One
+    /// device held on x86 once S8's RowShareOf and CpuSgemm edge-tile fixes made a rank's narrower products the whole's bits:
+    /// before them linux-x64 parted by 3.8e-4 relL2 here.)
     /// </summary>
     [Theory]
     [InlineData("v41-f32/decode", false)]
@@ -295,6 +295,7 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
             foreach (var m in models) Assert.True(m.RunsRankGraphs, "a node's ranks do not run per-rank graphs");
         });
         AssertBitEqual($"{caseName}{(yoco ? "@yoco" : "")} 2 nodes x tp 2 vs 4 ranks in one process", local, nodes, "4 local ranks");
+        AssertBitEqual($"{caseName}{(yoco ? "@yoco" : "")} 2 nodes x tp 2", OneDevice(caseName, yoco, forced, groups: 4), nodes);
     }
 
     /// <summary>Engram under multi-node tensor parallelism: the device-gathered table is split by rows over the four global ranks
