@@ -1,0 +1,156 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// Licensed under the BSD-3-Clause license in the repository root.
+//
+// A tiny DeepSeek V4.1 DSpark drafter in llama.cpp's `dflash` export layout (the layout of Unsloth's
+// dspark-DeepSeek-V4.1-Flash-1017 drafters, the migration's real-weight V4.1 drafter) for Dsv41PrefillSplitFixture's target
+// written with `dsparkTarget` (its `deepseek41.dspark.*` record: the noise token and the Markov rank a dflash export reads from
+// the target). `dflash.*` geometry keys, `blk.{s}.*` stage tensors, the heads under llama.cpp's DFlash names (`fc` =
+// main_proj, `enc.output_norm` = main_norm, `output_norm` = the drafter's norm, `markov_w1/w2`, `conf_proj`). Two V4.1 stages
+// whose MoE has 3 routed experts top-2 (the trunk has 4: a drafter's own expert counts) in MXFP4 (as the 1017 drafter's), Q8_0
+// projections, BF16 Markov tables, F32 elsewhere; block size 4, Markov rank 16. One target layer, 4: after the target's YOCO
+// replay layer (3), so the legacy keeps YOCO on with this drafter, as with the 1017's (targets 37-39 after replay layer 20).
+// Values are seeded noise that depends only on each tensor's name; Write is deterministic.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using static InferenceWeb.Tests.SyntheticGguf;
+
+namespace InferenceWeb.Tests;
+
+internal static class Dsv41DflashFixture
+{
+    public const int BlockSize = 4;
+    public const int Stages = 2;
+    public const int Experts = 3;
+    public const int ExpertsUsed = 2;
+    public const int MarkovRank = 16;
+    public const int NoiseToken = 251;
+    public static readonly int[] TargetLayers = { 4 };
+
+    /// <summary>The target's record of this drafter (<c>deepseek41.dspark.*</c>).</summary>
+    public static List<Kv> TargetMetadata() => new()
+    {
+        new U32 { Key = "deepseek41.dspark.block_size", V = BlockSize },
+        new U32 { Key = "deepseek41.dspark.noise_token_id", V = NoiseToken },
+        new I32Arr { Key = "deepseek41.dspark.target_layers", V = TargetLayers },
+        new U32 { Key = "deepseek41.dspark.markov_rank", V = MarkovRank },
+        new U32 { Key = "deepseek41.dspark.expert_count", V = Experts },
+        new U32 { Key = "deepseek41.dspark.expert_used_count", V = ExpertsUsed },
+    };
+
+    /// <summary>Writes the drafter into <paramref name="dir"/>; returns its path. <paramref name="quantized"/> false writes every
+    /// tensor F32 (its experts' F32 values seeded alike), for the F32 target.</summary>
+    public static string Write(string dir, bool quantized = true)
+    {
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, quantized ? "deepseek41-dflash-synthetic.gguf" : "deepseek41-dflash-synthetic-f32.gguf");
+        SyntheticGguf.Write(path, Metadata(), Tensors(quantized));
+        return path;
+    }
+
+    private static List<Kv> Metadata()
+    {
+        const string a = "dflash.";
+        return new List<Kv>
+        {
+            new Str { Key = "general.architecture", V = "dflash" },
+            new Str { Key = "general.name", V = "Synthetic DeepSeek V4.1 DSpark dflash export" },
+            new U32 { Key = a + "block_count", V = Stages },
+            new U32 { Key = a + "embedding_length", V = Dsv41PrefillSplitFixture.Hidden },
+            new U32 { Key = a + "feed_forward_length", V = Dsv41PrefillSplitFixture.ExpertFf },
+            new U32 { Key = a + "attention.head_count", V = Dsv41PrefillSplitFixture.Heads },
+            new U32 { Key = a + "attention.head_count_kv", V = 1 },
+            new U32 { Key = a + "attention.key_length", V = Dsv41PrefillSplitFixture.HeadDim },
+            new U32 { Key = a + "attention.value_length", V = Dsv41PrefillSplitFixture.HeadDim },
+            new U32 { Key = a + "attention.sliding_window", V = Dsv41PrefillSplitFixture.SlidingWindow },
+            new U32 { Key = a + "expert_count", V = Experts },
+            new U32 { Key = a + "expert_used_count", V = ExpertsUsed },
+            new U32 { Key = a + "expert_feed_forward_length", V = Dsv41PrefillSplitFixture.ExpertFf },
+            new U32 { Key = a + "attention.q_lora_rank", V = Dsv41PrefillSplitFixture.QLoraRank },
+            new U32 { Key = a + "attention.output_group_count", V = Dsv41PrefillSplitFixture.OGroups },
+            new U32 { Key = a + "attention.output_lora_rank", V = Dsv41PrefillSplitFixture.OLoraRank },
+            new U32 { Key = a + "rope.dimension_count", V = Dsv41PrefillSplitFixture.RopeDims },
+            new F32 { Key = a + "rope.freq_base", V = 10000f },
+            new F32 { Key = a + "attention.layer_norm_rms_epsilon", V = 1e-6f },
+            new I32Arr { Key = a + "attention.compress_ratios", V = new int[Stages] },
+            new U32 { Key = a + "expert_shared_count", V = 1 },
+            new F32 { Key = a + "expert_weights_scale", V = 1.5f },
+            new Bool { Key = a + "expert_weights_norm", V = true },
+            new U32 { Key = a + "expert_gating_func", V = 4 },
+            new F32Arr { Key = a + "swiglu_clamp_exp", V = new[] { 10f, 10f } },
+            new F32Arr { Key = a + "swiglu_clamp_shexp", V = new[] { 10f, 10f } },
+            new U32 { Key = a + "hyper_connection.count", V = Dsv41PrefillSplitFixture.Hc },
+            new U32 { Key = a + "hyper_connection.sinkhorn_iterations", V = 20 },
+            new F32 { Key = a + "hyper_connection.epsilon", V = 1e-6f },
+            new Bool { Key = a + "hyper_connection.single_pass", V = true },
+            new U32 { Key = a + "block_size", V = BlockSize },
+            new I32Arr { Key = a + "target_layers", V = TargetLayers },
+            new Bool { Key = a + "sample_from_anchor", V = true },
+            new Bool { Key = a + "has_confidence_head", V = true },
+        };
+    }
+
+    private static List<Tensor> Tensors(bool quantized)
+    {
+        const int hidden = Dsv41PrefillSplitFixture.Hidden, head = Dsv41PrefillSplitFixture.HeadDim;
+        const int heads = Dsv41PrefillSplitFixture.Heads, hc = Dsv41PrefillSplitFixture.Hc;
+        const int qRank = Dsv41PrefillSplitFixture.QLoraRank, oRank = Dsv41PrefillSplitFixture.OLoraRank;
+        const int groups = Dsv41PrefillSplitFixture.OGroups, ff = Dsv41PrefillSplitFixture.ExpertFf;
+        const int vocab = Dsv41PrefillSplitFixture.Vocab;
+        int mix = (2 + hc) * hc;
+        Tensor Normal(string name, float std, params int[] dims) => Gen(name, std * 1.7320508f, dims);
+        Tensor Float(string name, params int[] dims) => Normal(name, 1f / MathF.Sqrt(dims[0]), dims);
+        Tensor Proj(string name, params int[] dims)
+        {
+            Tensor t = Float(name, dims);
+            t.Type = quantized ? GgmlType.Q8_0 : GgmlType.F32;
+            return t;
+        }
+        Tensor Norm(string name, params int[] dims) => GenAround(name, 1f, 0.02f * 1.7320508f, dims);
+        Tensor Brain(string name, float std, params int[] dims)
+        {
+            Tensor t = Normal(name, std, dims);
+            t.Type = quantized ? GgmlType.BF16 : GgmlType.F32;
+            return t;
+        }
+        Tensor Expert(string name, params int[] dims)
+            => quantized ? Blocks(name, GgmlType.MXFP4, 1f / MathF.Sqrt(dims[0]), dims) : Float(name, dims);
+
+        var t = new List<Tensor>();
+        for (int s = 0; s < Stages; s++)
+        {
+            string p = $"blk.{s}.";
+            t.Add(Norm(p + "attn_norm.weight", hidden));
+            t.Add(Norm(p + "attn_q_a_norm.weight", qRank));
+            t.Add(Norm(p + "attn_kv_a_norm.weight", head));
+            t.Add(Normal(p + "attn_sinks.weight", 0.2f, heads));
+            t.Add(Proj(p + "attn_q_a.weight", hidden, qRank));
+            t.Add(Proj(p + "attn_q_b.weight", qRank, head * heads));
+            t.Add(Proj(p + "attn_kv.weight", hidden, head));
+            t.Add(Proj(p + "attn_output_a.weight", head * heads / groups, groups * oRank));
+            t.Add(Proj(p + "attn_output_b.weight", oRank * groups, hidden));
+            foreach (string part in new[] { "attn", "ffn" })
+            {
+                t.Add(Float(p + $"hc_{part}_fn.weight", hc * hidden, mix));
+                t.Add(new Tensor { Name = p + $"hc_{part}_scale.weight", Dims = new ulong[] { 3 }, Data = new[] { 0.25f, 0.35f, 0.3f } });
+                t.Add(Normal(p + $"hc_{part}_base.weight", 0.2f, mix));
+            }
+            t.Add(Norm(p + "ffn_norm.weight", hidden));
+            t.Add(Float(p + "ffn_gate_inp.weight", hidden, Experts));
+            t.Add(Normal(p + "exp_probs_b.bias", 0.1f, Experts));
+            t.Add(Expert(p + "ffn_gate_exps.weight", hidden, ff, Experts));
+            t.Add(Expert(p + "ffn_up_exps.weight", hidden, ff, Experts));
+            t.Add(Expert(p + "ffn_down_exps.weight", ff, hidden, Experts));
+            t.Add(Proj(p + "ffn_gate_shexp.weight", hidden, ff));
+            t.Add(Proj(p + "ffn_up_shexp.weight", hidden, ff));
+            t.Add(Proj(p + "ffn_down_shexp.weight", ff, hidden));
+        }
+        t.Add(Proj("fc.weight", hidden * TargetLayers.Length, hidden));
+        t.Add(Norm("enc.output_norm.weight", hidden));
+        t.Add(Norm("output_norm.weight", hidden));
+        t.Add(Brain("markov_w1.weight", 0.05f, MarkovRank, vocab));
+        t.Add(Brain("markov_w2.weight", 0.05f, MarkovRank, vocab));
+        t.Add(Normal("conf_proj.weight", 0.03f, hidden + MarkovRank, 1));
+        return t;
+    }
+}

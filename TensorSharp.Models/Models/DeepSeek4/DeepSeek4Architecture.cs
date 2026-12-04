@@ -18,8 +18,8 @@ namespace TensorSharp.Models
         /// tests and validation tools build the runtime family here.
         /// </summary>
         internal static ModelBase CreateRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1)
-            => new DeepSeek4RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree);
+            int layerSplitDegree = 1, string draftModelPath = null)
+            => new DeepSeek4RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath);
 
         /// <summary>
         /// The serving seam of the unified-runtime families before the switch: set by the eng tool that runs the real server and CLI
@@ -31,16 +31,11 @@ namespace TensorSharp.Models
         /// </summary>
         internal static volatile bool DescriptorBuildsTheRuntimeFamily;
 
-        /// <summary>The runtime family through the seam: a drafter is refused (DSpark on the runtime is stage S6's), never
-        /// dropped.</summary>
-        internal static ModelBase CreateRuntimeModelForServing(Func<string, BackendType, int, ITensorParallelGroup, int, ModelBase> create,
+        /// <summary>The runtime family through the seam, with its DSpark drafter (<c>--draft-model</c>) when one is given: the
+        /// shared block drafter's family-block backbone runs it (StandardDecoderModel.FamilyBlockDraft.cs).</summary>
+        internal static ModelBase CreateRuntimeModelForServing(Func<string, BackendType, int, ITensorParallelGroup, int, string, ModelBase> create,
             ModelCreateContext c)
-        {
-            if (!string.IsNullOrEmpty(c.DraftModelPath))
-                throw new NotSupportedException("DeepSeek on the shared decoder runtime does not speculate yet (DSpark arrives with stage S6): " +
-                    "run without --draft-model.");
-            return create(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree);
-        }
+            => create(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath);
 
         public static ModelArchitectureDescriptor Descriptor { get; } = new()
         {

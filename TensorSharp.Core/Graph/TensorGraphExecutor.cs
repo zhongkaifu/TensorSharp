@@ -2510,7 +2510,8 @@ namespace TensorSharp.Graph
                     return V(HostExperts(T(0), values[n.Srcs[1]], values[n.Srcs[2]], values[n.Srcs[3]],
                     values[n.Srcs[4]], values[n.Srcs[5]], (int)Ip(0, 0), run, (int)Ip(1, 0), Ip(2, 0) != 0,
                     Ip(3, 0) != 0 ? values[n.Srcs[6]] : default,
-                    Ip(4, 0) != 0 ? new ExpertBiases(T(6), T(7), T(8), Fp(0, 1.702f), Fp(1, 7f)) : null));
+                    Ip(4, 0) != 0 ? new ExpertBiases(T(6), T(7), T(8), Fp(0, 1.702f), Fp(1, 7f)) : null,
+                    Ip(1, 0) == 4 ? Fp(1, 0f) : 0f));
                 case GraphOp.Reshape:
                 {
                     // A relaid row block (a packed product's column block, rows a pitch apart) reshaped within its rows stays
@@ -3141,7 +3142,10 @@ namespace TensorSharp.Graph
         /// dropped after. Returns the weighted sum [rows, hidden].
         /// </summary>
         /// <param name="activation">0: silu(gate) * up; 2: gelu_tanh(gate) * up; 3: relu(up)^2, one projection (Nemotron-H:
-        /// the gate source names the up stack, as the up source does) (the op's ip[1]).</param>
+        /// the gate source names the up stack, as the up source does); 4: silu(gate) * up after DeepSeek V4.1's clamps at
+        /// <paramref name="clampLimit"/> (the op's ip[1]).</param>
+        /// <param name="clampLimit">Activation 4: the gate is clamped to (-inf, limit], the up product to [-limit, limit] (the
+        /// op's fp[1]).</param>
         /// <param name="fusedGateUp">The gate stack is one fused [gate | up] stack, gate the first half of each expert's rows
         /// (the op's ip[2]; its up source names the same stack).</param>
         /// <param name="upScales">Activation 3 with the op's ip[3] set: each route's scale of its up product, applied before the
@@ -3155,10 +3159,13 @@ namespace TensorSharp.Graph
         protected sealed record ExpertBiases(Tensor Gate, Tensor Up, Tensor Down, float Alpha, float Limit);
 
         protected virtual Tensor HostExperts(Tensor x, Value selected, Value weightValue, Value gateValue, Value upValue, Value downValue,
-            int layer, RunState run, int activation = 0, bool fusedGateUp = false, Value upScales = default, ExpertBiases biases = null)
+            int layer, RunState run, int activation = 0, bool fusedGateUp = false, Value upScales = default, ExpertBiases biases = null,
+            float clampLimit = 0f)
         {
             if ((activation == 1) != (biases != null))
                 throw new NotSupportedException("host experts take the clamped SwiGLU (activation 1) with the experts' biases only");
+            if (activation == 4 && (!(clampLimit > 0f) || fusedGateUp))
+                throw new NotSupportedException("host experts take DeepSeek's clamped SwiGLU (activation 4) at a limit > 0 over separate gate and up stacks");
             if (gateValue.Weight is not IGraphHostedExperts gate || upValue.Weight is not IGraphExpertWeights up
                 || downValue.Weight is not IGraphExpertWeights down)
                 throw new NotSupportedException("host experts need the model's expert host on their stacks");
@@ -3198,7 +3205,7 @@ namespace TensorSharp.Graph
             for (int i = 0; i < routes; i++) anyHost |= skip[i] == 0 && ids[i] >= 0;
 
             // The returned tensor is the caller's to keep (V keeps it); the pieces summed into it are this run's.
-            Tensor device = anyDevice ? DeviceExperts(xc, ids, weights, here, k, gate, up, down, host, layer, stream, run, activation, fusedGateUp, scales, biases) : null;
+            Tensor device = anyDevice ? DeviceExperts(xc, ids, weights, here, k, gate, up, down, host, layer, stream, run, activation, fusedGateUp, scales, biases, clampLimit) : null;
             if (!anyHost)
             {
                 if (device != null) return device;
@@ -3210,6 +3217,7 @@ namespace TensorSharp.Graph
             var output = new float[(long)rows * hidden];
             if (activation == 3 ? !host.ComputeReluSquared(layer, xs, ids, weights, scales, skip, rows, output)
                 : activation == 1 ? !host.ComputeOai(layer, xs, ids, weights, skip, rows, output, biases.Alpha, biases.Limit)
+                : activation == 4 ? !host.ComputeClamped(layer, xs, ids, weights, skip, rows, output, clampLimit)
                 : !host.Compute(layer, xs, ids, weights, skip, rows, output))
                 throw new NotSupportedException($"layer {layer}: the host's expert kernels do not cover these experts");
             var fromHost = new Tensor(Allocator, DType.Float32, rows, hidden);
@@ -3223,7 +3231,7 @@ namespace TensorSharp.Graph
         /// weighted, then every row's routes summed (a host route reads a zero row).</summary>
         private Tensor DeviceExperts(Tensor x, int[] ids, float[] weights, byte[] onDevice, int k, IGraphExpertWeights gate,
             IGraphExpertWeights up, IGraphExpertWeights down, IGraphExpertHost host, int layer, bool stream, RunState run,
-            int activation = 0, bool fusedGateUp = false, float[] upScales = null, ExpertBiases biases = null)
+            int activation = 0, bool fusedGateUp = false, float[] upScales = null, ExpertBiases biases = null, float clampLimit = 0f)
         {
             // Expert e's bias row of a stack's biases ([experts, width]) added to its rows' products [n, width].
             Tensor Biased(Tensor product, Tensor table, int e)
@@ -3274,6 +3282,12 @@ namespace TensorSharp.Graph
                 {
                     g = Biased(run.Keep(ExpertProduct(gate, e, xs)), biases?.Gate, e);
                     u = Biased(run.Keep(ExpertProduct(up, e, xs)), biases?.Up, e);
+                    if (activation == 4)
+                    {
+                        // DeepSeek V4.1's clamps (the device layers' GraphOp.Clamp pair), then silu(gate) * up.
+                        g = run.Keep(Ops.Clamp(null, g, float.NegativeInfinity, clampLimit));
+                        u = run.Keep(Ops.Clamp(null, u, -clampLimit, clampLimit));
+                    }
                 }
                 act ??= run.Keep(activation == 1 ? SwigluOai(g, u, biases.Alpha, biases.Limit, run)
                     : activation == 2 ? Ops.GELUMul(null, g, u) : Ops.SiLUMul(null, g, u));

@@ -26,11 +26,15 @@ internal static class SpeculationGovernorFactory
         bool fixedProfile = explicitAdaptive == null && qualifiedGreedy
             && block != null && ReferenceEquals(block.HeadIdentity, target)
             && k == 7 && speculator.MinDraftProb == 0 && target.SpecPrefersFixedCostGovernor;
+        // A target whose greedy text follows its speculation schedule (ISpeculativeTarget.SpecGreedyScheduleIsTimingFree): a
+        // qualified greedy request's own block drafter runs ungoverned, so the schedule follows the request, not the clock.
+        bool timingFree = !fixedProfile && explicitAdaptive == null && qualifiedGreedy
+            && block != null && ReferenceEquals(block.HeadIdentity, target) && target.SpecGreedyScheduleIsTimingFree;
         // Preserve the existing semantics: only explicit "0" disables; every
-        // other nonnull value enables. A null value permits this narrow default.
-        bool enabled = explicitAdaptive != null ? explicitAdaptive != "0" : !fixedProfile;
+        // other nonnull value enables. A null value permits these narrow defaults.
+        bool enabled = explicitAdaptive != null ? explicitAdaptive != "0" : !(fixedProfile || timingFree);
         string source = explicitAdaptive != null ? "explicit-TS_SPEC_ADAPTIVE"
-            : fixedProfile ? "qualified-fixed-cost-block-k7" : "legacy-default";
+            : fixedProfile ? "qualified-fixed-cost-block-k7" : timingFree ? "qualified-greedy-timing-free" : "legacy-default";
         return new(target, (object?)block?.HeadIdentity ?? target, speculator.GetType(), k,
             speculator.MinDraftProb, enabled, source);
     }
