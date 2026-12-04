@@ -512,6 +512,12 @@ struct encoder {
             // belong only to the allocation graph, so compute fusion stays intact.
             tsg_alloc_dependencies dependencies;
             tsg_collect_graph_optimize_dependencies(backend, g->gf, dependencies);
+            // A dependency past the graph's last node (null) keeps its tensors to the end (gallocr never reuses outputs).
+            if (auto open = dependencies.find(nullptr); open != dependencies.end()) {
+                for (auto * tensor : open->second)
+                    for (auto * storage = tensor; storage; storage = storage->view_src) ggml_set_output(storage);
+                dependencies.erase(open);
+            }
             if (!dependencies.empty()) {
                 size_t count = 0;
                 for (const auto & item : dependencies) count += (item.second.size() + GGML_MAX_SRC - 1) / GGML_MAX_SRC;

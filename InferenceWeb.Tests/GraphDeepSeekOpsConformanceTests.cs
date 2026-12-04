@@ -856,6 +856,53 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// DeepSeek V4.1's routing chain closing a ggml_cuda program that asks for the backend's fusions (GraphProgram.BackendFusions):
+    /// sqrt-softplus scores, the selection bias, the top 6 of 384, the picked scores normalized and scaled, in llama.cpp's node
+    /// order (the order the family's route-weights effect gives) and nothing after it. ggml-cuda's top-k MoE fusion keeps the
+    /// chain's inputs until the node after the chain, here past the graph's end: a V4.1 32K prompt on ggml_cuda failed there
+    /// ("a dependency on a node outside the graph"). The program runs, and its weights are the routing's (double reference), on
+    /// every GGML backend.
+    /// </summary>
+    [Fact]
+    public void RoutingChainClosingABackendFusionsProgramRuns()
+    {
+        const int experts = 384, k = 6, rows = 37;
+        const float scale = 2.5f;
+        IGraphExecutor ggml = Ggml();
+        var rng = new Random(384);
+        float[] logits = Normal(rng, (long)experts * rows, 2), bias = Normal(rng, experts, 0.05);
+        var g = new GraphProgramBuilder(record: true);
+        g.MarkBackendFusions();
+        int li = Input(g, GraphFormat.F32, experts, rows), bi = Input(g, GraphFormat.F32, experts);
+        int probs = g.Op(GraphOp.Sqrt, stackalloc[] { g.Op(GraphOp.Softplus, stackalloc[] { li }) });
+        int selected = g.Op(GraphOp.TopK, stackalloc[] { g.Op(GraphOp.Add, stackalloc[] { probs, bi }) }, stackalloc long[] { k });
+        int weights = g.Op(GraphOp.GetRows, stackalloc[] { g.Op(GraphOp.Reshape, stackalloc[] { probs }, stackalloc long[] { 1, experts, rows }), selected });
+        int picked = g.Op(GraphOp.Reshape, stackalloc[] { weights }, stackalloc long[] { k, rows });
+        int sum = g.Op(GraphOp.Clamp, stackalloc[] { g.Op(GraphOp.SumRows, stackalloc[] { picked }) }, default,
+            stackalloc[] { 6.103515625e-5f, float.PositiveInfinity });
+        weights = g.Op(GraphOp.Scale, stackalloc[] { g.Op(GraphOp.Reshape, stackalloc[] { g.Op(GraphOp.Div, stackalloc[] { picked, sum }) },
+            stackalloc long[] { 1, k, rows }) }, default, stackalloc[] { scale });
+        g.Output(weights, (long)k * rows);
+        float[] got = Run(ggml, g, (li, logits), (bi, bias))[0];
+        double worst = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            var p = new double[experts];
+            for (int e = 0; e < experts; e++)
+            {
+                double x = logits[(long)r * experts + e];
+                p[e] = Math.Sqrt(x > 20 ? x : Math.Log(1 + Math.Exp(x)));
+            }
+            int[] picks = Enumerable.Range(0, experts).OrderByDescending(e => p[e] + bias[e]).Take(k).ToArray();
+            double total = Math.Max(picks.Sum(e => p[e]), 6.103515625e-5);
+            for (int j = 0; j < k; j++)
+                worst = Math.Max(worst, Math.Abs(got[(long)r * k + j] - scale * p[picks[j]] / total) / (scale * p[picks[j]] / total));
+        }
+        output.WriteLine($"{GgmlName} routing chain closing a backend-fusions program: worst relative error {worst:E2}");
+        Assert.True(worst < 1e-5, $"{GgmlName}: the routing chain's weights are off the reference by {worst:E2}");
+    }
+
+    /// <summary>
     /// ggml_cuda's TopK over wide rows (more than 1,024 columns, more than one row: TensorSharp's TSG_GRAPH_TOP_K) against
     /// ggml's own argsort of the same rows (CUB's segmented sort there): the same columns, in the same order, wherever the
     /// values decide it (NaN first and -inf last as ggml's float keys order them, k up to every column, one pick); at exact

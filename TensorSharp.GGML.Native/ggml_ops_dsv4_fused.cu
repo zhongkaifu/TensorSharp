@@ -677,15 +677,35 @@ static __device__ __forceinline__ void tsg_rows_narrow_part(const char * wr, int
     for (int j = 0; j < COLS; ++j) acc[j] = 0.0f;
     if constexpr (PAIRS) {
         // K even: every pair is whole (begin and the stride are even).
-#pragma unroll 8
-        for (int64_t at = begin + 2 * lane; at < end; at += 64) {
-            const float2 wp = tsg_rows_load_pair(wr, type, at);
+        if (end - begin == 2048) {
+            // A whole part: the lane's 32 weight pairs loaded before its chain (all in flight at once; a lane's FMAs keep their
+            // order, so the same values). A decode step's 24 hyper-connection mixes over 20,480 inputs had taken 13 us a launch
+            // against the legacy's 7 at the loop's eight loads in flight.
+            float2 wv[32];
 #pragma unroll
-            for (int j = 0; j < COLS; ++j) {
-                if (j >= c) break;
-                const float2 xp = __ldg(reinterpret_cast<const float2 *>(x + j * k + at));
-                acc[j] = fmaf(wp.x, xp.x, acc[j]);
-                acc[j] = fmaf(wp.y, xp.y, acc[j]);
+            for (int i = 0; i < 32; ++i) wv[i] = tsg_rows_load_pair(wr, type, begin + 2 * lane + 64 * i);
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                const int64_t at = begin + 2 * lane + 64 * i;
+#pragma unroll
+                for (int j = 0; j < COLS; ++j) {
+                    if (j >= c) break;
+                    const float2 xp = __ldg(reinterpret_cast<const float2 *>(x + j * k + at));
+                    acc[j] = fmaf(wv[i].x, xp.x, acc[j]);
+                    acc[j] = fmaf(wv[i].y, xp.y, acc[j]);
+                }
+            }
+        } else {
+#pragma unroll 8
+            for (int64_t at = begin + 2 * lane; at < end; at += 64) {
+                const float2 wp = tsg_rows_load_pair(wr, type, at);
+#pragma unroll
+                for (int j = 0; j < COLS; ++j) {
+                    if (j >= c) break;
+                    const float2 xp = __ldg(reinterpret_cast<const float2 *>(x + j * k + at));
+                    acc[j] = fmaf(wp.x, xp.x, acc[j]);
+                    acc[j] = fmaf(wp.y, xp.y, acc[j]);
+                }
             }
         }
     } else {
@@ -721,13 +741,13 @@ static __global__ __launch_bounds__(32 * TSG_ROWS_NARROW_ROWS) void tsg_rows_pro
         if (lane == 0 && j < c) out[int64_t(blockIdx.z) * part_stride + j * n + row] = acc[j];
 }
 
-// The same for a row of 2 to 32 parts in one launch: a block a weight row, warp p its part p, then the parts' sums in order
+// The same for a row of 2 to 16 parts in one launch: a block a weight row, warp p its part p, then the parts' sums in order
 // (tsg_rows_product_finish's: total = part 0, total = total + part p) by one thread a column. No second launch and no
 // partial sums through global memory (a decode step's 24 hyper-connection mixes over 20,480 inputs are 10 parts).
 template <int COLS, bool PAIRS>
-static __global__ __launch_bounds__(1024) void tsg_rows_product_narrow_whole(const char * w, size_t w_row, int type,
+static __global__ __launch_bounds__(512) void tsg_rows_product_narrow_whole(const char * w, size_t w_row, int type,
         const float * x, float * out, int64_t k, int64_t n, int64_t c, int64_t part) {
-    __shared__ float sums[32][COLS];
+    __shared__ float sums[16][COLS];
     const int lane = threadIdx.x & 31, p = threadIdx.x >> 5, parts = blockDim.x >> 5;
     const int64_t row = blockIdx.x;
     const int64_t begin = int64_t(p) * part, end = begin + part < k ? begin + part : k;
@@ -904,7 +924,7 @@ static void tsg_rows_product_launch(const char * w, size_t w_row, int type, cons
     if constexpr (ROWS == 0) {
         // Pairs as one load where K is even (and the rows and columns are 8-byte aligned, as ggml's tensors are).
         const bool pairs = k % 2 == 0 && w_row % 8 == 0 && (reinterpret_cast<uintptr_t>(w) & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 7) == 0;
-        if (parts > 1 && parts <= 32) {
+        if (parts > 1 && parts <= 16) {
             if (pairs)
                 tsg_rows_product_narrow_whole<COLS, true><<<unsigned(n), unsigned(32 * parts), 0, stream>>>(w, w_row, type, x, out, k, n, c, part);
             else
