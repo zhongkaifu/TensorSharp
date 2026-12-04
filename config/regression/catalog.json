@@ -4365,11 +4365,12 @@
     {
       "id": "qwen4-35b-a3b-blackwell-long-context",
       "config": "config/local/qwen4-35b-a3b-blackwell-long-context.json",
-      "kind": "text",
+      "kind": "overlay",
       "family": "qwen4exp",
       "modalities": ["text"],
       "backends": ["ggml_cuda"],
       "scenarios": [],
+      "requires_configs": ["config/local/qwen4-35b-a3b-blackwell-nvfp4.json"],
       "source_evidence": [
         "config/local/qwen4-35b-a3b-blackwell-nvfp4.json",
         "config/local/qwen4-35b-a3b-blackwell-long-context.json",
