@@ -69,7 +69,7 @@ public abstract partial class ModelBase
             (name, resident) => LayerBalanceBytes(name, resident) <= 0 ? 0 : resident, LastStageExtraBalanceBytes);
         if (!whole.AsSpan().SequenceEqual(bytes) || wholeHead != head)
         {
-            LayerSplitPlan resident = LayerSplitPlan.CreateWeighted(whole, LayerSplitDegree, 0, 1, wholeEmbedding, wholeHead, driverLast, LayerCutAllowed);
+            LayerSplitPlan resident = LayerSplitPlan.CreateWeighted(whole, LayerSplitDegree, 0, 1, wholeEmbedding, wholeHead, driverLast, StageCutAllowed);
             line += $"; weighed at their resident bytes: {DescribeStages(resident)}";
         }
         Console.WriteLine(line + ".");
@@ -91,11 +91,9 @@ public abstract partial class ModelBase
     /// another's state within a step keeps them together.</summary>
     protected virtual bool LayerCutAllowed(int layer) => true;
 
-    /// <summary>The weight bytes the whole-layer balance weighs: each layer's, the token embedding's (the first stage's) and the
-    /// head's (the last stage's: every other tensor, the embedding where the head is tied to it, and
-    /// <see cref="LastStageExtraBalanceBytes"/>), each tensor at what the family weighs it (<see cref="LayerBalanceBytes"/>: a
-    /// tensor no device holds weighs nothing). Every planner balances these, the hybrid's (stages of tensor-parallel ranks) as
-    /// the whole-layer pipeline's.</summary>
+    /// <summary>The weights every whole-layer planner balances - the layer split's and the hybrid's (stages of tensor-parallel
+    /// ranks) alike: <see cref="LayerBalanceTable"/> over this checkpoint, each tensor at what <see cref="LayerBalanceBytes"/>
+    /// says (a weight no device holds weighs nothing), the last stage's extra with the head.</summary>
     protected (long[] Layers, long Embedding, long Head) WholeLayerBalance()
         => LayerBalanceTable(_gguf, Config.NumLayers, IsQuantizedLinearWeight, LayerBalanceBytes, LastStageExtraBalanceBytes);
 
