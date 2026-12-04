@@ -4004,9 +4004,11 @@ namespace TensorSharp.Models
                 if (beside) step.EndFused(stackalloc[] { shared });
             }
             int logits = step.MatMul(p + "ffn_gate_inp.weight", x);                                    // [E, rows]
+            // NVFP4 experts' outer scales (ScaleRoutedExperts) are graph ops the region's own kernels would skip.
+            bool scaled = HasRoutedExpertScales(layer);
             // Experts on the device: routing and experts are one region an executor may run with its own MoE kernels
             // (MLX keeps the top-K on the device instead of reading the logits back every layer).
-            bool region = !(IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts);
+            bool region = !(IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts) && !scaled;
             if (region)
                 step.BeginFused(GraphFusion.RoutedExperts, stackalloc[]
                 {
@@ -4043,6 +4045,7 @@ namespace TensorSharp.Models
             int output;
             if (IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts)
             {
+                if (scaled) throw new NotSupportedException(HostServedExpertScalesRefusal(layer));
                 // The experts stay in host memory: the program pauses for them (and a registered accelerator tier
                 // runs the routes it holds).
                 int gateStack = step.Experts(p + "ffn_gate_exps.weight"), upStack = step.Experts(p + "ffn_up_exps.weight"),
@@ -4067,9 +4070,12 @@ namespace TensorSharp.Models
                     step.RecordRoutes(step.Output(step.Op(GraphOp.Cont, selected), (long)k * rows), layer);   // the top-K is a view of the sort
                 int input = step.Reshape(x, hidden, 1, rows);
                 int gate = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_gate_exps.weight"), input, selected);
+                if (scaled) gate = ScaleRoutedExperts(step, gate, p + "ffn_gate_exps.scale", selected, k, rows, logits);
                 int up = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_up_exps.weight"), input, selected);
+                if (scaled) up = ScaleRoutedExperts(step, up, p + "ffn_up_exps.scale", selected, k, rows, logits);
                 int act = step.Op(GraphOp.SwigluSplit, gate, up);                                            // [ff, K, rows]
                 int down = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, selected); // [hidden, K, rows]
+                if (scaled) down = ScaleRoutedExperts(step, down, p + "ffn_down_exps.scale", selected, k, rows, logits);
                 down = step.Op(GraphOp.Mul, down, weights);
                 long rowBytes = hidden * 4L;
                 output = -1;
@@ -4079,7 +4085,7 @@ namespace TensorSharp.Models
                     output = output < 0 ? slice : step.Op(GraphOp.Add, output, slice);
                 }
                 output = step.Cont(output);
-                step.EndFused(stackalloc[] { output });
+                if (region) step.EndFused(stackalloc[] { output });
             }
 
             if (shared >= 0)
@@ -4099,6 +4105,59 @@ namespace TensorSharp.Models
                     output = step.Op(GraphOp.Add, output, shared);
             }
             return output;
+        }
+
+        /// <summary>Whether a MoE layer's routed experts carry per-expert outer scales: NVFP4 sidecar vectors of one value an
+        /// expert beside the gate, up or down stack (<see cref="ScaleRoutedExperts"/>).</summary>
+        private protected bool HasRoutedExpertScales(int layer)
+        {
+            string p = LayerName(layer, "");
+            return IsRoutedExpertScaleVector(p + "ffn_gate_exps.scale") || IsRoutedExpertScaleVector(p + "ffn_up_exps.scale")
+                || IsRoutedExpertScaleVector(p + "ffn_down_exps.scale");
+        }
+
+        private bool IsRoutedExpertScaleVector(string name)
+            => _numExperts > 0 && _weights.TryGetValue(name, out Tensor vector) && vector.ElementCount() == _numExperts;
+
+        /// <summary>
+        /// An expert product [n, K, rows] times each selected expert's outer scale, where the stack carries one. NVFP4 experts
+        /// (llama.cpp's conversion of a ModelOpt checkpoint) keep ModelOpt's weight_scale_2 as a per-expert F32 vector beside
+        /// the stack ("&lt;stack&gt;.scale", [E]), applied to the gate's and the up's products before the GLU and to the down's
+        /// before the routing weight, as llama.cpp's build_moe_ffn does. On the GGML backends the scales take that function's
+        /// form, the [1, E] vector repeated over the rows and gathered by the ids the product read: ggml-cuda runs it inside
+        /// the product's kernel, and with the gate's and the up's inside its fused gate/up/GLU kernel.
+        /// </summary>
+        private int ScaleRoutedExperts(GraphStep step, int product, string name, int selected, int k, int rows, int logits)
+        {
+            if (!IsRoutedExpertScaleVector(name)) return product;
+            int scales;
+            if (IsGgmlBackend)
+            {
+                int table = step.Op(GraphOp.Repeat, step.Reshape(step.Weight(name), 1, _numExperts, 1),
+                    step.Reshape(logits, 1, _numExperts, rows));                                                 // [1, E, rows]
+                scales = step.Op(GraphOp.GetRows, table, selected);                                              // [1, K, rows]
+            }
+            else
+            {
+                int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                        // the top-K views its sort
+                scales = step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(step.Weight(name), 1, _numExperts), ids), 1, k, rows);
+            }
+            return step.Op(GraphOp.Mul, product, scales);
+        }
+
+        /// <summary>Why a layer whose experts carry outer scales cannot run at a host seam (<see cref="RefuseHostServedExpertScales"/>).</summary>
+        private string HostServedExpertScalesRefusal(int layer)
+            => $"{Config.Architecture}: layer {layer}'s routed experts carry per-expert NVFP4 scales, which the host-expert seam " +
+               "(--n-cpu-moe, --cpu-moe, or an expert plan or tier for a model larger than the device) does not apply yet. " +
+               "Keep every expert on the accelerator: no --n-cpu-moe / --cpu-moe, on a device that holds them.";
+
+        /// <summary>A load whose plan puts an NVFP4-scaled expert layer on the host is refused before its first step, not at it.</summary>
+        private protected void RefuseHostServedExpertScales()
+        {
+            if (!_anyMoe || GraphExecutor?.Capabilities.HostExperts != true) return;
+            for (int l = 0; l < Config.NumLayers; l++)
+                if (_moeLayer[l] && OwnsLayer(l) && IsExpertLayerOffloaded(l) && HasRoutedExpertScales(l))
+                    throw new NotSupportedException(HostServedExpertScalesRefusal(l));
         }
 
         // ---------------------------------------------------------------- the step

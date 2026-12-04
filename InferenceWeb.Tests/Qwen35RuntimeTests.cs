@@ -2965,6 +2965,65 @@ public sealed class Qwen35RuntimeTests : IDisposable
         }
     }
 
+    /// <summary>NVFP4 experts' per-expert outer scales ("&lt;stack&gt;.scale" vectors, llama.cpp's conversion of a ModelOpt
+    /// checkpoint's weight_scale_2) apply: the gate's to its product before the activation, the up's and the down's through
+    /// the route's weight. With power-of-two scales, a model carrying them as sidecars answers as the same model with them
+    /// folded into its stacks (exactly), and not as the model without them. Before, the shared runtime read the vectors and
+    /// left them unapplied: Qwen4-35B-A3B's NVFP4 checkpoint would have run with every expert at the wrong magnitude.</summary>
+    [Fact]
+    public void RoutedExpertScaleSidecarsApplyOnCpu() => AssertRoutedExpertScaleSidecarsApply(BackendType.Cpu);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData(BackendType.GgmlCpu)]
+    public void RoutedExpertScaleSidecarsApplyOnGgmlCpu(BackendType backend) => AssertRoutedExpertScaleSidecarsApply(backend);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(BackendType.GgmlMetal)]
+    public void RoutedExpertScaleSidecarsApplyOnMetal(BackendType backend) => AssertRoutedExpertScaleSidecarsApply(backend);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(BackendType.GgmlCuda)]
+    public void RoutedExpertScaleSidecarsApplyOnCuda(BackendType backend) => AssertRoutedExpertScaleSidecarsApply(backend);
+
+    private void AssertRoutedExpertScaleSidecarsApply(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        static float Scale(string stack, int e) => stack switch
+        {
+            "ffn_gate_exps" => (e % 3) switch { 0 => 0.5f, 1 => 2f, _ => 4f },
+            "ffn_up_exps" => e % 2 == 0 ? 0.25f : 2f,
+            _ => (e % 4) switch { 0 => 1f, 1 => 0.5f, 2 => 2f, _ => 8f },
+        };
+        string scaled = new Qwen35MoeSyntheticModelBuilder { Layers = 4, UniformWeightType = SyntheticGguf.GgmlType.BF16, ExpertScale = Scale }
+            .Write(Path.Combine(_dir, "q35-moe-scaled.gguf"));
+        string folded = new Qwen35MoeSyntheticModelBuilder
+        {
+            Layers = 4, UniformWeightType = SyntheticGguf.GgmlType.BF16, ExpertScale = Scale, FoldExpertScales = true,
+        }.Write(Path.Combine(_dir, "q35-moe-folded.gguf"));
+        string plain = new Qwen35MoeSyntheticModelBuilder { Layers = 4, UniformWeightType = SyntheticGguf.GgmlType.BF16 }
+            .Write(Path.Combine(_dir, "q35-moe-unscaled.gguf"));
+        int[] prompt = Enumerable.Range(0, 23).Select(i => 3 + (i * 11) % 200).ToArray();
+        float[] Logits(string path)
+        {
+            using var model = Create(path, backend: backend);
+            var unified = (IUnifiedBatchModel)model;
+            unified.EnsureSequenceSlot("a", 64);
+            var rows = new float[1][];
+            Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { prompt }, new[] { 0 }, rows));
+            float[] last = (float[])rows[0].Clone();
+            Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { new[] { 7 } }, new[] { prompt.Length }, rows));
+            return last.Concat(rows[0]).ToArray();
+        }
+        float[] withSidecars = Logits(scaled), withFolded = Logits(folded), without = Logits(plain);
+        double sameModel = RelL2(withSidecars, withFolded), otherModel = RelL2(withSidecars, without);
+        // Powers of two: the folded stacks' products are the sidecar model's exact multiples, so a backend running both
+        // with the same kernels agrees to rounding. ggml-cuda does not: it runs the folded model's gate, up and GLU as one
+        // kernel, and the sidecar model's apart (its scale fusion takes NVFP4 and F8 stacks only), at BF16 activations.
+        double bound = backend == BackendType.GgmlCuda ? Math.Min(1e-2, otherModel / 20) : 1e-5;
+        Assert.True(sameModel <= bound, $"{backend}: sidecar scales against the folded stacks: relL2 {sameModel:E2} (bound {bound:E2})");
+        Assert.True(otherModel > 1e-2, $"{backend}: the scales must change the answer (relL2 {otherModel:E2} against no scales)");
+    }
+
     /// <summary>A pooled slot whose device copies stand costs the device nothing, so a new request takes it without asking; one
     /// whose copies a shortage dropped uploads them again on its next graph, so a new request takes it only when the device
     /// has a new slot's room, else it waits (<see cref="TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException"/>).
