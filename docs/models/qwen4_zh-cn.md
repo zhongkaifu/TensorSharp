@@ -54,7 +54,7 @@ MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
 ```
 
 在 Linux Blackwell GPU 上进行并发文本服务时，可使用
-[Blackwell NVFP4 预设](../../config/qwen4-35b-a3b-blackwell-nvfp4.json)，并将
+[Blackwell NVFP4 预设](../../config/local/qwen4-35b-a3b-blackwell-nvfp4.json)，并将
 `TENSORSHARP_QWEN4_SNAPSHOT` 指向本地 RadixArk 快照目录。这份预设也适用于
 [TensorAgent 无界面启动器](../../TensorAgent/README.md#on-the-desktop-macos-and-windows)。
 
@@ -78,7 +78,7 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 单卡 CUDA Safetensors 路径可以启用以下解码选项。这些选项参考 SGLang 的 Qwen4
 内核划分与流调度。
 
-- `TS_GGML_CUDA_BATCHED_DECODE_ATTN=1` 在所有请求处于 QSA 稠密预算内时，每层用
+- `TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION=1` 在所有请求处于 QSA 稠密预算内时，每层用
   一次发射处理 2 至 16 个独立的 F16 KV 窗口。
 - `TS_Q4E_CUDA_HC_READ=1` 在 Blackwell 上用 BF16 张量核执行 9 至 16 路单 token
   解码的超连接读取。低秩投影的激活舍入到 BF16。
@@ -87,9 +87,9 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 - `TS_GGML_CUDA_SHARED_EXPERT_GATE=1` 将共享专家的标量门控和路由输出的加法融合。
 - `TS_GGML_CUDA_BATCHED_QSA_KEYS=1` 在 QSA 稠密预算内，为 2 至 16 路单 token 文本请求
   批量写入 F16 索引器缓存并聚合最近完整块。此路径适用于维度 128、聚合比率 4 的索引器。
-- `TS_GGML_CUDA_BATCHED_KV_STORES=1` 为每步 2 至 16 路、维度 256、两个 KV 头的稠密解码
-  批量写入 F16 K/V 缓存。
-- `TS_Q4E_CUDA_BATCHED_PLE_CONV=1` 批处理 CUDA 单 token 解码的 PLE 因果卷积、历史更新和残差。
+- `TS_GGML_CUDA_BATCHED_DECODE_KV_STORES=1` 为每步 2 至 16 路、维度 256 的 F16 K/V 按索引批量写入缓存。
+  这一路径可以独立于注意力内核使用。
+- `TS_GGML_CUDA_BATCHED_PLE_CONV=1` 批处理 CUDA 单 token 解码的 PLE 因果卷积、历史更新和残差。
   `TS_Q4E_CUDA_PLE_REFILL=1` 在回放时直接填充已有的 Safetensors PLE 输入缓冲区。
 - `TS_Q4E_CUDA_HC_PIPELINE=1` 在 `TS_Q4E_CUDA_HC_READ=1` 生效时，将超连接的散射与下一次
   读取的归一化合并。`TS_Q4E_CUDA_HC_ASYNC_TILES=1` 为该路径预取 BF16 投影块。
@@ -109,6 +109,9 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 - `TS_GGML_CUDA_PREFILL_JOIN=1` 让 CUDA 执行器一次完成各请求不等长提示行的拼接。
   `TS_GGML_CUDA_GDN_PREFILL=1` 批量执行 2 至 16 路的 FP32 GDN 扫描，每路最多 63 个提示 token。
   `TS_GGML_CUDA_GDN_PREFILL_NORM=1` 可进一步对整批分数一次归一化。
+- `TS_GGML_CUDA_SPARSE_PREFILL=1` 让执行器在符合条件的单卡 F16 KV 预填充中直接读取选中的单元。
+  此路径复用原图的 QSA 选取结果及因果尾块。`TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` 在设备上生成
+  执行图仍会读取的因果掩码，并跳过无人读取的掩码。
 
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。

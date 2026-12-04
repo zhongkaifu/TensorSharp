@@ -83,7 +83,7 @@ notes="prefill max batch=$block; ${BENCH_NOTES:-}"
 if [[ $engine == tensorsharp ]]; then
     while IFS= read -r setting; do
         notes+=" $setting;"
-    done < <(env | LC_ALL=C sort | grep -E '^TS_(Q4E_|GGML_|SCHED_|KV_)' || true)
+    done < <(env | LC_ALL=C sort | grep -E '^TS_(Q4E_|GGML_|SCHED_|KV_|UNIFIED_)' || true)
 fi
 if [[ $engine == vllm && $kv == auto ]]; then kv="auto (model BF16)"; fi
 sizes=()

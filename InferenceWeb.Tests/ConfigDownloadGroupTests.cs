@@ -184,7 +184,7 @@ public sealed class ConfigDownloadGroupTests : IDisposable
         DirectoryInfo? repo = new(AppContext.BaseDirectory);
         while (repo != null && !File.Exists(Path.Combine(repo.FullName, "TensorSharp.slnx"))) repo = repo.Parent;
         Assert.NotNull(repo);
-        string preset = Path.Combine(repo.FullName, "config", "qwen4-35b-a3b-blackwell-nvfp4.json");
+        string preset = Path.Combine(repo.FullName, "config", "local", "qwen4-35b-a3b-blackwell-nvfp4.json");
         using var document = JsonDocument.Parse(File.ReadAllText(preset), new JsonDocumentOptions
         {
             CommentHandling = JsonCommentHandling.Skip,

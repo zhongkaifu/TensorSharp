@@ -4344,14 +4344,14 @@
     },
     {
       "id": "qwen4-35b-a3b-blackwell-nvfp4",
-      "config": "config/qwen4-35b-a3b-blackwell-nvfp4.json",
+      "config": "config/local/qwen4-35b-a3b-blackwell-nvfp4.json",
       "kind": "text",
       "family": "qwen4exp",
       "modalities": ["text"],
       "backends": ["ggml_cuda"],
       "scenarios": [],
       "source_evidence": [
-        "config/qwen4-35b-a3b-blackwell-nvfp4.json",
+        "config/local/qwen4-35b-a3b-blackwell-nvfp4.json",
         "docs/models/qwen4.md",
         "TensorSharp.Models/Models/Qwen4Exp/Qwen4HuggingFaceCheckpoint.cs"
       ],

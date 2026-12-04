@@ -377,11 +377,18 @@ def plot_summary(rows, output, retrieval):
                              layout="constrained", squeeze=False)
     lanes = list(dict.fromkeys(row["lane"] for row in rows))
     for ax, (field, title) in zip(axes[0], metrics):
-        for lane in lanes:
+        for lane_index, lane in enumerate(lanes):
             chosen = {r["target_tokens"]: r[field] for r in rows if r["lane"] == lane}
-            ax.plot(sizes, [chosen.get(size) for size in sizes], marker="o", label=lane)
+            if retrieval:
+                width = 0.8 / len(lanes)
+                offset = (lane_index - (len(lanes) - 1) / 2) * width
+                completed = [(i + offset, chosen[size]) for i, size in enumerate(sizes)
+                             if chosen.get(size) is not None]
+                ax.bar([x for x, _ in completed], [y for _, y in completed], width=width, label=lane)
+            else:
+                ax.plot(sizes, [chosen.get(size) for size in sizes], marker="o", label=lane)
         ax.set_title(title)
-        ax.set_xticks(sizes, [f"{s // 1024}K" for s in sizes])
+        ax.set_xticks(range(len(sizes)) if retrieval else sizes, [f"{s // 1024}K" for s in sizes])
         ax.set_xlabel("Requested input tokens")
         ax.grid(axis="y", alpha=0.25)
     if retrieval:

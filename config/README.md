@@ -188,14 +188,14 @@ Normal command-line option precedence is unchanged.
 
 ### Qwen4 ModelOpt NVFP4 on Blackwell
 
-Use [qwen4-35b-a3b-blackwell-nvfp4.json](qwen4-35b-a3b-blackwell-nvfp4.json)
+Use [qwen4-35b-a3b-blackwell-nvfp4.json](local/qwen4-35b-a3b-blackwell-nvfp4.json)
 with a local RadixArk Qwen4-35B-A3B-NVFP4 snapshot and one NVIDIA Blackwell GPU
 on Linux. The preset uses `ggml_cuda`, F16 KV and the short-concurrency CUDA
 settings. It reads an existing snapshot. From the repository root:
 
 ```bash
 TENSORSHARP_QWEN4_SNAPSHOT=/path/to/qwen4-nvfp4 \
-  TensorSharp.Server.Host --config config/qwen4-35b-a3b-blackwell-nvfp4.json
+  TensorSharp.Server.Host --config config/local/qwen4-35b-a3b-blackwell-nvfp4.json
 ````
 
 If the variable is unset, the host looks for `models/qwen4-nvfp4` relative

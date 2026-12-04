@@ -62,7 +62,7 @@ MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
 ```
 
 For concurrent text serving on a Linux Blackwell GPU, use the
-[Blackwell NVFP4 preset](../../config/qwen4-35b-a3b-blackwell-nvfp4.json) with
+[Blackwell NVFP4 preset](../../config/local/qwen4-35b-a3b-blackwell-nvfp4.json) with
 `TENSORSHARP_QWEN4_SNAPSHOT` set to the local RadixArk snapshot directory. The
 same file works with the [headless TensorAgent launcher](../../TensorAgent/README.md#on-the-desktop-macos-and-windows).
 
@@ -93,7 +93,7 @@ The recurrent state remains FP32.
 For the single-device CUDA Safetensors path, these decode options follow
 the kernel and stream organization used by SGLang for Qwen4.
 
-- `TS_GGML_CUDA_BATCHED_DECODE_ATTN=1` reads 2–16 independent F16 KV windows in
+- `TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION=1` reads 2–16 independent F16 KV windows in
   one launch per layer, while all requests are within the dense QSA budget.
 - `TS_Q4E_CUDA_HC_READ=1` uses BF16 Tensor Cores for Blackwell
   hyper-connection reads at 9–16 one-token rows. The low-rank projections
@@ -106,9 +106,9 @@ the kernel and stream organization used by SGLang for Qwen4.
 - `TS_GGML_CUDA_BATCHED_QSA_KEYS=1` batches raw F16 indexer-cache writes and
   pooling of the last complete block for 2–16 single-token text requests
   inside the dense QSA budget. It requires the d128, ratio-4 indexer.
-- `TS_GGML_CUDA_BATCHED_KV_STORES=1` batches F16 K/V cache writes for the
-  d256, two-KV-head dense decode path at 2–16 requests.
-- `TS_Q4E_CUDA_BATCHED_PLE_CONV=1` batches the causal PLE convolution, history
+- `TS_GGML_CUDA_BATCHED_DECODE_KV_STORES=1` batches indexed d256 F16 K/V writes
+  at 2–16 requests independently of the attention kernel.
+- `TS_GGML_CUDA_BATCHED_PLE_CONV=1` batches the causal PLE convolution, history
   update, and residual for single-token CUDA decode. `TS_Q4E_CUDA_PLE_REFILL=1`
   refills the existing Safetensors PLE input buffer on replay.
 - `TS_Q4E_CUDA_HC_PIPELINE=1` combines hyper-connection scatter with the next
@@ -140,6 +140,10 @@ the kernel and stream organization used by SGLang for Qwen4.
   CUDA executor. `TS_GGML_CUDA_GDN_PREFILL=1` groups FP32 scans of 2–16 GDN
   slots with up to 63 prompt tokens per slot. `TS_GGML_CUDA_GDN_PREFILL_NORM=1`
   can then normalize the entire score matrix in a single pass.
+- `TS_GGML_CUDA_SPARSE_PREFILL=1` lets the executor attend to selected cells
+  directly during eligible single-GPU F16 KV prefill. It reuses the graph's
+  QSA picks and causal tail. `TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` creates
+  live causal masks on the device and skips masks that the lowered graph no longer reads.
 
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF

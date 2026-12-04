@@ -1746,7 +1746,7 @@ Desktop results do not establish browser support on iOS.
 
 **Qwen4 Safetensors on Linux Blackwell.** The desktop host launcher can run
 TensorAgent Core and its loopback Web UI against a local ModelOpt NVFP4 snapshot.
-Use the same [Blackwell preset](../config/qwen4-35b-a3b-blackwell-nvfp4.json) as
+Use the same [Blackwell preset](../config/local/qwen4-35b-a3b-blackwell-nvfp4.json) as
 the server. The launcher imports its model path, backend, cache dtype, generation
 cap and environment defaults. Launcher flags can override those options and a
 supplied `--settings` file preserves its app settings, including per-request
@@ -1756,7 +1756,7 @@ sampling. Run from the repository root with a CUDA-enabled build and local weigh
 TENSORSHARP_QWEN4_SNAPSHOT=/path/to/qwen4-nvfp4 \
   dotnet run --project eng/validation/TensorAgentHost -c Release -- \
     --root artifacts/tensoragent-qwen4 --skills TensorAgent/skills \
-    --config config/qwen4-35b-a3b-blackwell-nvfp4.json
+    --config config/local/qwen4-35b-a3b-blackwell-nvfp4.json
 ````
 
 Open the `entryUrl` printed by the launcher. The snapshot directory resolves to
