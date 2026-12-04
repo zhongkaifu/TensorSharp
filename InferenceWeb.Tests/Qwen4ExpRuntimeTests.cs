@@ -1083,6 +1083,29 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         Assert.True(group.AllReduceCount > 0, "the ranks never reduced");
     }
 
+    /// <summary>The gathered expert and attention-output layout (StandardDecoderModel.GatheredExperts.cs: the runtime takes it
+    /// where a down projection's input does not split on its quantization blocks; forced here by the test seam) on another MoE
+    /// family: its experts and attention output rows over gathered inputs, its recurrent mixers' outputs still summed, within
+    /// the same bound as the default layout.</summary>
+    [Fact]
+    public void GatheredRankGraphsMatchOneDeviceOnTheManagedCpu()
+    {
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-tp-gathered.gguf"), indexerTopK: 64, qsa: true,
+            projectionType: SyntheticGguf.GgmlType.BF16, expertGateUpType: SyntheticGguf.GgmlType.BF16, expertDownType: SyntheticGguf.GgmlType.BF16);
+        var group = new SimulatedDeviceGroup(2);
+        StandardDecoderModel.GatheredExpertsForTests.Value = true;
+        try
+        {
+            AssertClose(Run(() => new Qwen4ExpRuntimeModel(path, BackendType.Cpu), chunkedPrompt: true),
+                Run(() => new Qwen4ExpRuntimeModel(path, BackendType.Cpu, tpDegree: 2, tpGroup: group), chunkedPrompt: true), 1e-4, "tp2 gathered");
+        }
+        finally
+        {
+            StandardDecoderModel.GatheredExpertsForTests.Value = false;
+        }
+        Assert.True(group.AllReduceCount > 0, "the ranks never reduced");
+    }
+
     /// <summary>The hybrid (--tp 2 --layer-split 2) on four simulated devices: every whole-layer stage runs its layers as
     /// per-rank graphs over its own pair, the stream (with the per-layer embeddings and hyper-connection streams) passing from
     /// stage to stage, and every row answers as one device's.</summary>

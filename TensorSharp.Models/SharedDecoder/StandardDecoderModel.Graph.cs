@@ -2334,15 +2334,28 @@ namespace TensorSharp.Models
                     for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
                 if (_hasMixer[layer])
                 {
+                    bool gatheredAttention = walk.SumsPartials && GathersAttentionOutput(layer);
                     for (int r = 0; r < ranks; r++)
                     {
                         int normed = EmitBlockInput(steps[r], layer, h[r], BlockSite.Mixer, out context[r]);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.in", normed, hiddenSize);
                         bool pruned = steps[r].RowsPruned;
+                        steps[r].DefersOutputProjection = gatheredAttention;
                         block[r] = _recurrentLayer[layer] ? EmitRecurrentMixer(steps[r], layer, normed) : EmitAttention(steps[r], layer, normed);
+                        steps[r].DefersOutputProjection = false;
                         // A row replay cut the step inside the mixer (ReplayCut): the stream follows.
                         if (!pruned && steps[r].RowsPruned) h[r] = steps[r].KeptRowsOf(h[r], width);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.out", block[r], hiddenSize);
+                    }
+                    // The gathered layout: the ranks' shares of what the output projection reads, summed, then each rank's
+                    // rows of the projection (the sum below gathers them).
+                    if (gatheredAttention)
+                    {
+                        string projection = AttentionOutputWeight(layer);
+                        long share = ShardInputWidth(projection, 0) / ranks;
+                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, LayRankShare(steps[r], block[r], share, ranks));
+                        for (int r = 0; r < ranks; r++)
+                            block[r] = LayRankShare(steps[r], steps[r].MatMul(projection, block[r]), Config.HiddenSize / ranks, ranks);
                     }
                     if (walk.SumsPartials)
                         for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
@@ -2361,12 +2374,23 @@ namespace TensorSharp.Models
                     }
                 if (_hasFfn[layer])
                 {
+                    // The gathered expert layout (GathersExperts): every rank's activation shares, their sum over the ranks, then
+                    // every rank's output rows (the block's sum below gathers them), each phase emitted for every rank before the
+                    // next reads a sum.
+                    bool gathered = walk.SumsPartials && GathersExperts(layer);
+                    Span<GatheredMoe> moe = gathered ? new GatheredMoe[ranks] : default;
                     for (int r = 0; r < ranks; r++)
                     {
                         int ffnIn = EmitBlockInput(steps[r], layer, h[r], BlockSite.Ffn, out context[r]);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.ffn.in", ffnIn, hiddenSize);
-                        block[r] = EmitFeedForward(steps[r], layer, ffnIn, context[r]);
-                        if (taps) TapNodeForTests(steps[r], $"L{layer}.ffn.out", block[r], hiddenSize);
+                        if (gathered) moe[r] = EmitGatheredMoeShares(steps[r], layer, ffnIn);
+                        else block[r] = EmitFeedForward(steps[r], layer, ffnIn, context[r]);
+                        if (taps && !gathered) TapNodeForTests(steps[r], $"L{layer}.ffn.out", block[r], hiddenSize);
+                    }
+                    if (gathered)
+                    {
+                        for (int r = 0; r < ranks; r++) moe[r] = moe[r] with { Activations = steps[r].Op(GraphOp.AllReduce, moe[r].Activations) };
+                        for (int r = 0; r < ranks; r++) block[r] = EmitGatheredMoeRows(steps[r], layer, moe[r]);
                     }
                     if (walk.SumsPartials)
                         for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
@@ -3874,7 +3898,8 @@ namespace TensorSharp.Models
                 step.EndFused(stackalloc[] { attn });
             }
             attn = EmitAttentionOutput(step, layer, x, attn);
-            return AttentionOutputProjection(step, layer, attn);
+            // The gathered layout (GathersAttentionOutput): the block's walk projects the ranks' gathered rows itself.
+            return step.DefersOutputProjection ? attn : AttentionOutputProjection(step, layer, attn);
         }
 
         /// <summary>The per-head attention sinks' leaf of <paramref name="layer"/> (<see cref="AttentionSinksWeight"/>; a rank's own
@@ -3988,7 +4013,8 @@ namespace TensorSharp.Models
             }
             if (parts != null) attn = JoinSequenceRows(step, parts);
             attn = EmitAttentionOutput(step, layer, x, attn);
-            return AttentionOutputProjection(step, layer, attn);
+            // The gathered layout (GathersAttentionOutput): the block's walk projects the ranks' gathered rows itself.
+            return step.DefersOutputProjection ? attn : AttentionOutputProjection(step, layer, attn);
         }
 
         /// <summary>
@@ -4407,32 +4433,51 @@ namespace TensorSharp.Models
         /// experts). [hidden, K, rows], before the route weights.
         /// </summary>
         private int EmitExactFloatExperts(GraphStep step, string p, int x, int selected, float limit)
+            => EmitExactFloatExpertDown(step, p, EmitExactFloatExpertActivations(step, p, x, selected, limit), selected);
+
+        /// <summary>The gate and up halves of <see cref="EmitExactFloatExperts"/>: each row's experts' (clamped) SwiGLU [ff, K, rows]
+        /// (a tensor-parallel rank's: its width share).</summary>
+        private int EmitExactFloatExpertActivations(GraphStep step, string p, int x, int selected, float limit)
         {
             int rows = step.Rows, k = _expertsUsed;
             long hidden = Config.HiddenSize;
-            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                       // I32 [K rows] (the top-K: a view)
-            // A tensor-parallel rank's stacks are its slices of every expert ([ne0, ne1 / T] gate and up, [ne0 / T, ne1] down).
-            (long Ne0, long Ne1, long Experts) Shape(string name)
-            {
-                if (step.Rank >= 0 && _mesh.TensorParallel > 1 && RankExpertSet(name, step.Rank) is RankExpertStack own)
-                    return (own.Ne0, own.Ne1, own.Ne2);
-                StackedExpertWeights w = _stackedExpertWeights[name];
-                return (w.PerExpertNe0, w.PerExpertNe1, w.NumExperts);
-            }
-            int Gathered(string name)
-            {
-                var (ne0, ne1, experts) = Shape(name);
-                int table = step.Reshape(step.Experts(name), ne0 * ne1, experts);
-                return step.Reshape(step.Op(GraphOp.GetRows, table, ids), ne0, ne1, k, rows);
-            }
             // Each row's input once per expert: [hidden, 1, K, rows].
             int one = step.Reshape(step.Cont(x), hidden, 1, 1, rows), input = one;
             for (int j = 1; j < k; j++) input = step.Op(GraphOp.Concat, new[] { input, one }, new long[] { 2 });
-            long ff = Shape(p + "ffn_gate_exps.weight").Ne1;
-            int gate = step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_gate_exps.weight"), input), ff, k, rows);
-            int up = step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_up_exps.weight"), input), ff, k, rows);
-            int act = step.Reshape(step.Cont(ClampedSwiglu(step, gate, up, limit)), ff, 1, k, rows);
-            return step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_down_exps.weight"), act), hidden, k, rows);
+            long ff = ExactExpertShape(step, p + "ffn_gate_exps.weight").Ne1;
+            int gate = step.Reshape(step.Op(GraphOp.MulMat, GatheredExpertMatrices(step, p + "ffn_gate_exps.weight", selected), input), ff, k, rows);
+            int up = step.Reshape(step.Op(GraphOp.MulMat, GatheredExpertMatrices(step, p + "ffn_up_exps.weight", selected), input), ff, k, rows);
+            return step.Reshape(step.Cont(ClampedSwiglu(step, gate, up, limit)), ff, k, rows);
+        }
+
+        /// <summary>The down half of <see cref="EmitExactFloatExperts"/> over the activations <paramref name="act"/> [ff, K, rows]:
+        /// [out, K, rows] (the hidden size; a rank's share of it in the gathered layout, its partial over its width otherwise).</summary>
+        private int EmitExactFloatExpertDown(GraphStep step, string p, int act, int selected)
+        {
+            int rows = step.Rows, k = _expertsUsed;
+            var (ne0, ne1, _) = ExactExpertShape(step, p + "ffn_down_exps.weight");
+            int input = step.Reshape(step.Cont(act), ne0, 1, k, rows);
+            return step.Reshape(step.Op(GraphOp.MulMat, GatheredExpertMatrices(step, p + "ffn_down_exps.weight", selected), input), ne1, k, rows);
+        }
+
+        /// <summary>A stacked expert weight's per-expert shape [ne0, ne1] and count: a tensor-parallel rank's slices of every expert
+        /// ([ne0, ne1 / T] gate and up; [ne0 / T, ne1] down, or [ne0, ne1 / T] in the gathered layout).</summary>
+        private (long Ne0, long Ne1, long Experts) ExactExpertShape(GraphStep step, string name)
+        {
+            if (step.Rank >= 0 && _mesh.TensorParallel > 1 && RankExpertSet(name, step.Rank) is RankExpertStack own)
+                return (own.Ne0, own.Ne1, own.Ne2);
+            StackedExpertWeights w = _stackedExpertWeights[name];
+            return (w.PerExpertNe0, w.PerExpertNe1, w.NumExperts);
+        }
+
+        /// <summary>Each row's K experts' matrices of <paramref name="name"/> gathered: [ne0, ne1, K, rows].</summary>
+        private int GatheredExpertMatrices(GraphStep step, string name, int selected)
+        {
+            int rows = step.Rows, k = _expertsUsed;
+            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                       // I32 [K rows] (the top-K: a view)
+            var (ne0, ne1, experts) = ExactExpertShape(step, name);
+            int table = step.Reshape(step.Experts(name), ne0 * ne1, experts);
+            return step.Reshape(step.Op(GraphOp.GetRows, table, ids), ne0, ne1, k, rows);
         }
 
         // ---------------------------------------------------------------- the step
@@ -4635,6 +4680,10 @@ namespace TensorSharp.Models
 
             /// <summary>The rank's index into per-rank arrays (0 without a rank).</summary>
             internal int RankIndex => Rank < 0 ? 0 : Rank;
+
+            /// <summary>The attention returns what its output projection reads (the rank's share, before the projection): the
+            /// block's walk gathers the shares over the ranks and projects the rank's output rows (the gathered layout).</summary>
+            internal bool DefersOutputProjection { get; set; }
 
             /// <summary>Ranks the step's heads and widths are split over (1 without a rank).</summary>
             public int Degree => Rank < 0 ? 1 : _m._mesh.TensorParallel;
