@@ -8,6 +8,7 @@
 inline constexpr int TSG_BATCHED_QSA_KEYS = 95;
 inline constexpr int TSG_CUDA_QSA_PREFILL_COMPACT = 109;
 inline constexpr int TSG_CUDA_QSA_PREFILL_ATTN = 110;
+inline constexpr int TSG_CUDA_QSA_PREFILL_SCORES = 112;
 inline constexpr int TSG_QSA_KEY_SEQUENCES = 16;
 
 struct tsg_qsa_key_batch

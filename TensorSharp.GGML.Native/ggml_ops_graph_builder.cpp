@@ -407,6 +407,7 @@ namespace
             ggml_tensor* k = nullptr;
             ggml_tensor* v = nullptr;
             ggml_tensor* positions = nullptr;
+            bool mma_index = false;
         } qsa_prefill;
         std::deque<tsg_kv_store_batch> kv_store_batches;
         int inkling_nodes = 0;
@@ -887,6 +888,8 @@ namespace
     ggml_tensor* try_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
                                         float scale, std::int64_t width);
 #if defined(TSG_GGML_USE_CUDA)
+    ggml_tensor* try_cuda_qsa_prefill_scores(TsgGraph* g, ggml_tensor* query, ggml_tensor* gathered,
+                                           ggml_tensor* weights, ggml_tensor* visibility);
     ggml_tensor* try_cuda_qsa_prefill(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                                     ggml_tensor* mask, float scale);
 
@@ -1377,6 +1380,10 @@ namespace
         case OP_LIGHTNING_INDEXER:
         {
             need(4);
+#if defined(TSG_GGML_USE_CUDA)
+            if (ggml_tensor* score = try_cuda_qsa_prefill_scores(g, src(0), src(1), src(2), src(3)))
+                return score;
+#endif
             ggml_tensor* li = ggml_lightning_indexer(ctx, src(0), src(1), src(2), src(3));
             ggml_backend_t backend = graph_backend(g);
             return backend == nullptr || ggml_backend_supports_op(backend, li)
@@ -1734,8 +1741,10 @@ namespace
 
     void open_cuda_qsa_prefill(TsgGraph* g, const int* s, int ns, const std::int64_t* ip, int nip)
     {
+        constexpr std::int64_t selected_cells = 1, mma_index = 2;
         if (g_backend_type != BACKEND_TYPE_CUDA || !g->host_moe.empty() || !g->tp_partials.empty() || g->replayable
-            || ns != 6 || nip != 10 || ip[9] != 1 || ip[0] != 4 || ip[1] < 1 || ip[1] > 512 || ip[7] != 256
+            || ns != 6 || nip != 10 || (ip[9] != selected_cells && ip[9] != (selected_cells | mma_index))
+            || ip[0] != 4 || ip[1] < 1 || ip[1] > 512 || ip[7] != 256
             || ip[2] <= ip[1] * ip[0] || ip[2] > INT_MAX || !tsg_dsv4_cuda_supports_native_bf16(graph_backend(g))
             || inkling_backend() == nullptr)
             return;
@@ -1751,7 +1760,49 @@ namespace
                 || cache->ne[2] != ip[6] || cache->ne[3] != 1)
                 return;
         if (k->ne[1] != v->ne[1]) return;
-        g->qsa_prefill = {static_cast<int>(g->open_regions.size()) + 1, static_cast<int>(ip[2]), static_cast<int>(ip[1]), q, k, v, pos};
+        static const bool mma_index_enabled = [] {
+            const char* option = std::getenv("TS_GGML_CUDA_QSA_INDEX_MMA");
+            return option != nullptr && std::strcmp(option, "1") == 0;
+        }();
+        g->qsa_prefill = {static_cast<int>(g->open_regions.size()) + 1, static_cast<int>(ip[2]), static_cast<int>(ip[1]), q, k, v, pos,
+            ip[3] == 128 && ip[4] == 4 && (mma_index_enabled || (ip[9] & mma_index) != 0)};
+    }
+
+    ggml_tensor* try_cuda_qsa_prefill_scores(TsgGraph* g, ggml_tensor* query, ggml_tensor* gathered,
+                                           ggml_tensor* weights, ggml_tensor* visibility)
+    {
+        const auto& r = g->qsa_prefill;
+        if (!r.mma_index || r.depth != static_cast<int>(g->open_regions.size()))
+            return nullptr;
+        const int64_t pools = (static_cast<int64_t>(r.window) + 3) / 4, rows = r.q->ne[2];
+        if (!f32_contiguous(query) || query->ne[0] != 128 || query->ne[1] != 4 || query->ne[2] != rows
+            || query->ne[3] != 1 || query->view_offs % sizeof(float) != 0
+            || !f32_contiguous(weights) || weights->ne[0] != 4 || weights->ne[1] != rows
+            || weights->ne[2] != 1 || weights->ne[3] != 1 || weights->view_offs % sizeof(float) != 0
+            || visibility == nullptr || visibility->type != GGML_TYPE_F16 || !ggml_is_contiguous(visibility)
+            || visibility->ne[0] != pools || visibility->ne[1] != rows || visibility->ne[2] != 1 || visibility->ne[3] != 1
+            || visibility->view_offs % sizeof(uint16_t) != 0
+            || gathered == nullptr || gathered->op != GGML_OP_RESHAPE || gathered->type != GGML_TYPE_F32
+            || gathered->ne[0] != 128 || gathered->ne[1] != 1 || gathered->ne[2] != pools || gathered->ne[3] != 1)
+            return nullptr;
+        ggml_tensor* gather = gathered->src[0];
+        if (gather == nullptr || gather->op != GGML_OP_GET_ROWS || gather->ne[0] != 128 || gather->ne[1] != pools
+            || gather->ne[2] != 1 || gather->ne[3] != 1)
+            return nullptr;
+        ggml_tensor* key_rows = gather->src[1], *key_cache = gather->src[0];
+        if (key_rows == nullptr || key_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(key_rows)
+            || key_rows->ne[0] != pools || key_rows->ne[1] != 1 || key_rows->ne[2] != 1 || key_rows->ne[3] != 1
+            || key_rows->view_offs % sizeof(int32_t) != 0
+            || key_cache == nullptr || key_cache->type != GGML_TYPE_F16 || key_cache->ne[0] != 128 || key_cache->ne[1] < 1
+            || key_cache->ne[2] != 1 || key_cache->ne[3] != 1 || key_cache->nb[0] != sizeof(uint16_t)
+            || key_cache->nb[1] < 128 * sizeof(uint16_t) || key_cache->nb[1] % 16 != 0 || key_cache->view_offs % 16 != 0)
+            return nullptr;
+
+        ggml_tensor* scores = inkling_node(g, TSG_CUDA_QSA_PREFILL_SCORES, GGML_TYPE_F32, pools, rows, 1, 1,
+            {query, key_cache, key_rows, weights, visibility});
+        g->inkling_descs.back().cuda_compute = tsg_qsa_prefill_cuda_compute;
+        ggml_set_name(scores, "tsg_qsa_mma_scores");
+        return scores;
     }
 
     ggml_tensor* try_cuda_qsa_prefill(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask, float scale)
