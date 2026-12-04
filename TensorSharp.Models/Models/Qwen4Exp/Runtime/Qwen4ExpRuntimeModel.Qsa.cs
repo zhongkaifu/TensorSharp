@@ -367,13 +367,18 @@ namespace TensorSharp.Models
             int pools = (attention.Window + ratio - 1) / ratio;
             int query = EmitIndexerQuery(step, layer, x, s);
             _regionQuery = (step, layer, s, query);
+            bool sparsePrefill = GraphExecutor?.Capabilities.SparsePrefillSelectedCells == true && Mesh.IsSingleDevice
+                && !RankGraphs && LayerSplitGroup == null && !AnyExpertLayerOffloaded() && !step.IsDecode
+                && !step.RecurrentSnapshots && step.Counts[s] > SmallChunkRows && SlidingWindow(layer) <= 0
+                && !step.BlockRows && step.MediaRows == null;
+            ReadOnlySpan<long> options = stackalloc long[]
+            {
+                ratio, Math.Min(pools, q.TopK / ratio), attention.Window, q.Dim, q.Heads, attention.Heads, attention.KvHeads,
+                attention.HeadDim, AttentionKvMax(step, layer, s), 1,
+            };
             step.BeginFused(GraphFusion.QsaAttention,
                 stackalloc[] { query, QsaCache(step, layer, s), attention.Queries, attention.KCache, attention.VCache, attention.Rows },
-                stackalloc long[]
-                {
-                    ratio, Math.Min(pools, q.TopK / ratio), attention.Window, q.Dim, q.Heads, attention.Heads, attention.KvHeads,
-                    attention.HeadDim, AttentionKvMax(step, layer, s),
-                },
+                sparsePrefill ? options : options[..9],
                 stackalloc[] { attention.Scale, 1f / MathF.Sqrt(q.Dim) });   // the plan's weights: the reference's head sum, scaled
             return true;
         }

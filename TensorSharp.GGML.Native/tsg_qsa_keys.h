@@ -6,6 +6,8 @@
 #include "ggml-backend.h"
 
 inline constexpr int TSG_BATCHED_QSA_KEYS = 95;
+inline constexpr int TSG_CUDA_QSA_PREFILL_COMPACT = 109;
+inline constexpr int TSG_CUDA_QSA_PREFILL_ATTN = 110;
 inline constexpr int TSG_QSA_KEY_SEQUENCES = 16;
 
 struct tsg_qsa_key_batch
@@ -26,3 +28,4 @@ struct tsg_qsa_key_batch
 };
 
 void tsg_qsa_keys_cuda_compute(ggml_tensor* dst, ggml_backend_t backend);
+void tsg_qsa_prefill_cuda_compute(ggml_tensor* dst, ggml_backend_t backend);

@@ -110,6 +110,8 @@ namespace TensorSharp.Graph
         public bool BatchedDeltaNetPrefill { get; init; }
         /// <summary>Prefill scans can return all score rows for a single contiguous gated normalization.</summary>
         public bool FlatDeltaNetPrefill { get; init; }
+        /// <summary>One-shot QSA prefill can pass its selected cell list directly to the attention kernel.</summary>
+        public bool SparsePrefillSelectedCells { get; init; }
         /// <summary>Runs <see cref="GraphFusion.PrefillRowJoin"/> as a single dispatch.</summary>
         public bool PrefillRowJoin { get; init; }
         /// <summary>One-shot prompt graphs can return exact greedy IDs for their final rows.</summary>
