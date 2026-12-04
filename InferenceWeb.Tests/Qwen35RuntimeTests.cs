@@ -3026,26 +3026,28 @@ public sealed class Qwen35RuntimeTests : IDisposable
 
     /// <summary>A decode step of several sequences, a row each, as the batched regions (GraphFusion.DeltaNetDecodeConvs,
     /// GraphFusion.DeltaNetDecodeScans): every row's logits are the per-sequence form's. On ggml_cuda the regions run as two
-    /// kernels a layer (tsg_cuda_gdn_batch.cu, the windows and states advanced in place); on the CPU backends, forced, as their
-    /// ops. Each sequence is prefilled alone, then all of them decode together for a few steps (fixed tokens, so a near-tie
-    /// cannot steer the two runs apart).</summary>
+    /// kernels a layer (tsg_cuda_gdn_batch.cu, the windows and states advanced in place); on ggml-cpu, forced, as their ops
+    /// (the managed CPU backend does not step sequences together this way). Each sequence is prefilled alone, then all of them decode together for a few steps (fixed tokens, so a near-tie
+    /// cannot steer the two runs apart). Packed: the in-projection one product; else its four blocks quantized apart, four
+    /// products (Qwen4-35B-A3B's GGUFs).</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData(BackendType.GgmlCuda)]
-    public void BatchedDecodeRegionsMatchPerSequenceOnCuda(BackendType backend) => AssertBatchedDecodeRegions(backend);
+    [InlineData(BackendType.GgmlCuda, true)]
+    [InlineData(BackendType.GgmlCuda, false)]
+    public void BatchedDecodeRegionsMatchPerSequenceOnCuda(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
 
     [GgmlTheory(BackendType.GgmlCpu)]
-    [InlineData(BackendType.GgmlCpu)]
-    public void BatchedDecodeRegionOpsMatchPerSequenceOnGgmlCpu(BackendType backend) => AssertBatchedDecodeRegions(backend);
+    [InlineData(BackendType.GgmlCpu, true)]
+    [InlineData(BackendType.GgmlCpu, false)]
+    public void BatchedDecodeRegionOpsMatchPerSequenceOnGgmlCpu(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
 
-    [Fact]
-    public void BatchedDecodeRegionOpsMatchPerSequenceOnCpu() => AssertBatchedDecodeRegions(BackendType.Cpu);
-
-    private void AssertBatchedDecodeRegions(BackendType backend)
+    private void AssertBatchedDecodeRegions(BackendType backend, bool packed)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         // Four value heads on two key heads (value head h reads key head h mod 2), as the 35B-A3B's 32 on 16.
-        string path = new Qwen35DenseSyntheticModelBuilder { Layers = 4, SsmVHeads = 4, UntiedOutput = true }
-            .Write(Path.Combine(_dir, "q35-batched-decode.gguf"));
+        string path = new Qwen35DenseSyntheticModelBuilder
+        {
+            Layers = 4, SsmVHeads = 4, UntiedOutput = true, GateProjectionType = packed ? null : SyntheticGguf.GgmlType.F32,
+        }.Write(Path.Combine(_dir, packed ? "q35-batched-decode.gguf" : "q35-batched-decode-mixed.gguf"));
         const int sequences = 5, steps = 4;
         List<float[]> Run(bool batched, out long served)
         {
@@ -3080,19 +3082,20 @@ public sealed class Qwen35RuntimeTests : IDisposable
                 }
             }
             served = ServedSoFar() - before;
+            Assert.Equal(batched, model.BatchedDecodeLayersForTests > 0);   // the batched form was emitted (or not), every backend
             foreach (string id in ids) model.OnSequenceReleased(id);
             return rows;
         }
         List<float[]> together = Run(true, out long served), apart = Run(false, out long servedApart);
-        Assert.Equal(0, servedApart);
-        // Four layers' convolutions and scans a decode step, compiled at least once.
-        if (backend == BackendType.GgmlCuda) Assert.True(served >= 2 * 4, $"batched delta-net regions served: {served}");
-        else Assert.Equal(0, served);
         Assert.Equal(apart.Count, together.Count);
         double worst = 0;
         for (int r = 0; r < apart.Count; r++) worst = Math.Max(worst, RelL2(together[r], apart[r]));
         _output.WriteLine($"{backend}: {together.Count} rows, worst relL2 {worst:E2}, served {served}");
         Assert.True(worst <= 1e-5, $"{backend}: batched decode against each sequence's own: relL2 {worst:E2}");
+        Assert.Equal(0, servedApart);
+        // Each delta-net layer's convolutions and scans (three of the four layers), in every plan compiled.
+        if (backend == BackendType.GgmlCuda) Assert.True(served >= 2 * 3 && served % 2 == 0, $"batched delta-net regions served: {served}");
+        else Assert.Equal(0, served);
     }
 
     /// <summary>A pooled slot whose device copies stand costs the device nothing, so a new request takes it without asking; one

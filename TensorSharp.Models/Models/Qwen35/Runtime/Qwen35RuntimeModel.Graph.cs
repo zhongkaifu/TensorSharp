@@ -348,6 +348,9 @@ namespace TensorSharp.Models
         /// <summary>Tests: the batched regions take their ops even where the executor serves them (their fallback).</summary>
         internal bool BatchedDecodeRegionsForcedForTests { get; set; }
 
+        /// <summary>Tests: the layers emitted in the batched decode form.</summary>
+        internal int BatchedDecodeLayersForTests { get; private set; }
+
         protected override int EmitRecurrentMixer(GraphStep step, int layer, int normed)
         {
             const long f = sizeof(float);
@@ -407,7 +410,7 @@ namespace TensorSharp.Models
             // one dispatch each (GraphCapabilities.BatchedDeltaNetDecode): the gates, the SiLU, the norms and the gated norm
             // then run once over every row too. A graph that pauses for host experts runs its segments on the plain backend,
             // which has no such kernels.
-            bool batched = proj >= 0 && step.Sequences > 1 && !step.RecurrentSnapshots && !InPlaceRecurrentState
+            bool batched = (proj >= 0 || !isPacked) && step.Sequences > 1 && !step.RecurrentSnapshots && !InPlaceRecurrentState
                 && !BatchedDecodeRegionsDisabledForTests && step.Rows == step.Sequences
                 && (GraphExecutor?.Capabilities.BatchedDeltaNetDecode == true || BatchedDecodeRegionsForcedForTests)
                 && !AnyExpertLayerOffloaded();
@@ -690,21 +693,26 @@ namespace TensorSharp.Models
                 output = output < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { output, part }, stackalloc long[] { 1 });
             return step.MatMul(LayerName(layer, "ssm_out.weight"), output);
 
-            // Every sequence's one row from the packed projection [packed, n], the sequences' convolutions and scans each one
-            // region (GraphFusion.DeltaNetDecodeConvs, DeltaNetDecodeScans) whose ops are the per-sequence form's.
+            // Every sequence's one row, from the packed projection [packed, n] or the four products of a checkpoint whose
+            // blocks are quantized apart (Qwen4-35B-A3B's), the sequences' convolutions and scans each one region
+            // (GraphFusion.DeltaNetDecodeConvs, DeltaNetDecodeScans) whose ops are the per-sequence form's.
             int BatchedDecode()
             {
+                BatchedDecodeLayersForTests++;
                 int n = step.Sequences;
                 long token = channels * f;
-                int z = step.Cont(step.View2(proj, v, n, nb1, channels * f));                                    // [v, n]
-                int betaRaw = step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v) * f));
-                int alphaRaw = step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v + vHeads) * f));
+                bool packedRows = proj >= 0;
+                long qkvPitch = packedRows ? nb1 : channels * f;
+                int qkvRows = packedRows ? step.View2(proj, channels, n, nb1, 0) : qkvAll;                      // [channels, n]
+                int z = packedRows ? step.Cont(step.View2(proj, v, n, nb1, channels * f)) : zAll;                // [v, n]
+                int betaRaw = packedRows ? step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v) * f)) : betaAll;
+                int alphaRaw = packedRows ? step.Cont(step.View2(proj, vHeads, n, nb1, (channels + v + vHeads) * f)) : alphaAll;
                 int beta = step.Reshape(step.Op(GraphOp.Sigmoid, betaRaw), 1, vHeads, 1, n);
                 int g = step.Reshape(step.Op(GraphOp.Mul, step.Op(GraphOp.Softplus, step.Op(GraphOp.Add, alphaRaw, dt)), a), 1, vHeads, 1, n);
 
                 // The convolutions: each sequence's [window | row], its window advanced past the row.
                 var srcs = new int[2 + n];
-                srcs[0] = step.View2(proj, channels, n, nb1, 0);                                                 // the rows in place
+                srcs[0] = qkvRows;                                                                               // the rows in place
                 srcs[1] = convW;
                 for (int s = 0; s < n; s++)
                     srcs[2 + s] = step.State(((DeviceGdnState)step.SequenceState(s, layer)).Conv, GraphFormat.F32, convRows, channels);
@@ -712,7 +720,7 @@ namespace TensorSharp.Models
                 int convs = -1;
                 for (int s = 0; s < n; s++)
                 {
-                    int row = step.Cont(step.View2(proj, channels, 1, nb1, s * nb1));
+                    int row = step.Cont(step.View2(qkvRows, channels, 1, qkvPitch, s * qkvPitch));
                     int convIn = step.Op(GraphOp.Concat, stackalloc[] { srcs[2 + s], step.Transpose(row) }, stackalloc long[] { 0 });
                     int one = step.Op(GraphOp.SsmConv, convIn, convW);                                           // [channels, 1]
                     step.Effect(step.Op(GraphOp.Cpy, step.View2(convIn, convRows, channels, (convRows + 1) * f, f), srcs[2 + s]));
