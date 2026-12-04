@@ -493,6 +493,12 @@ namespace TensorSharp.Graph
         /// <summary>Qwen4 PLE CUDA lookup from a retained read-only FP8 table. The I32 input holds 16 row IDs per sequence.
         /// Ip names the registered table. Result: F32 [2048, sequences]. Emitted only after table registration succeeds.</summary>
         PleUvaLookup = 60,
+        /// <summary>Join contiguous F32 row groups of the same width in sequence order.</summary>
+        PrefillRowJoin = 61,
+        /// <summary>Short prompt GDN scans with separate F32 state per sequence. Inputs repeat Q, K, V, scalar gate,
+        /// beta and live state for each sequence. Outputs are each sequence's score rows and the live states advance in place.
+        /// A trailing 1 after the sequence lengths asks for one flat result in sequence order.</summary>
+        DeltaNetPrefillScans = 62,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

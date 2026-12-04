@@ -171,7 +171,7 @@ namespace TensorSharp.Runtime.Scheduling
             UnifiedSplitsMixedSteps = !ReadFlag("TS_UNIFIED_MIXED_FORWARD", false),
             UnifiedPromptsApart = ReadFlag("TS_UNIFIED_PROMPTS_APART", false),
             UnifiedGreedyRows = ReadFlag("TS_UNIFIED_GREEDY_ROWS", true),
-            UnifiedGreedyPrefill = ReadFlag("TS_Q4E_CUDA_GREEDY_PREFILL", false),
+            UnifiedGreedyPrefill = ReadFlag("TS_UNIFIED_GREEDY_PREFILL", ReadFlag("TS_Q4E_CUDA_GREEDY_PREFILL", false)),
         };
 
         /// <summary>One-line summary of the non-default overrides in effect
@@ -192,7 +192,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (!UnifiedSplitsMixedSteps) parts.Add("TS_UNIFIED_MIXED_FORWARD=1");
             if (UnifiedPromptsApart) parts.Add("TS_UNIFIED_PROMPTS_APART=1");
             if (!UnifiedGreedyRows) parts.Add("TS_UNIFIED_GREEDY_ROWS=0");
-            if (UnifiedGreedyPrefill) parts.Add("TS_Q4E_CUDA_GREEDY_PREFILL=1");
+            if (UnifiedGreedyPrefill) parts.Add("TS_UNIFIED_GREEDY_PREFILL=1");
             return string.Join(", ", parts);
         }
 

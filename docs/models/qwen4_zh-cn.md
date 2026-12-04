@@ -100,11 +100,15 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
   Q8_0 再装入显存。此选项会改变投影精度，可能影响生成的 token。循环状态仍使用 FP32。
 - `TS_Q4E_CUDA_PLE_UVA=1` 在 Linux 加载模型时页锁定受支持的 FP8 PLE Safetensors 映射。2 至 16 路
   单 token 解码只上传行 ID，由 GPU 查表。此选项使用页锁定的系统内存保存表；注册不可用时由主机查表。
-- `TS_Q4E_CUDA_FAST_SLOT_RESET=1` 在单卡 CUDA 上原地清零复用槽的 GDN 和 PLE 状态副本。
-- `TS_Q4E_CUDA_LAZY_REC_STATE=1` 在 Linux 上为新分配的 CUDA 循环状态重置复用的主机匿名页，
+- `TS_Q4E_CUDA_PLE_UVA_PREFILL=1` 在表注册成功时，也为总计不超过 1,024 行的多请求预填充启用映射查表。
+- `TS_GGML_CUDA_FAST_SLOT_RESET=1` 在单卡 CUDA 上原地清零复用槽的 GDN 和 PLE 状态副本。
+- `TS_GGML_CUDA_LAZY_REC_STATE=1` 在 Linux 上为新分配的 CUDA 循环状态重置复用的主机匿名页，
   页内容在读取时按需归零。
-- `TS_Q4E_CUDA_GREEDY_PREFILL=1` 在单卡 CUDA 上为符合条件的贪心请求直接从最后一个多 token 提示块
+- `TS_UNIFIED_GREEDY_PREFILL=1` 在单卡 CUDA 上为符合条件的贪心请求直接从最后一个多 token 提示块
   返回首 token ID。此路径在关闭前缀缓存和投机解码时生效。
+- `TS_GGML_CUDA_PREFILL_JOIN=1` 让 CUDA 执行器一次完成各请求不等长提示行的拼接。
+  `TS_GGML_CUDA_GDN_PREFILL=1` 批量执行 2 至 16 路的 FP32 GDN 扫描，每路最多 63 个提示 token。
+  `TS_GGML_CUDA_GDN_PREFILL_NORM=1` 可进一步对整批分数一次归一化。
 
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。

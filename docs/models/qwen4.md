@@ -127,13 +127,19 @@ the kernel and stream organization used by SGLang for Qwen4.
   during model load on Linux, then uploads row IDs and looks up the rows on
   the GPU for 2–16 single-token requests. The option uses pinned system RAM
   for the table. If registration is unavailable, the runtime uses host lookup.
-- `TS_Q4E_CUDA_FAST_SLOT_RESET=1` clears the cached CUDA copies of a recycled
+- `TS_Q4E_CUDA_PLE_UVA_PREFILL=1` extends the mapped lookup to batches of prompts
+  with at most 1,024 total rows when the table is registered.
+- `TS_GGML_CUDA_FAST_SLOT_RESET=1` clears the cached CUDA copies of a recycled
   slot's GDN and PLE states in place on a single GPU.
-- `TS_Q4E_CUDA_LAZY_REC_STATE=1` resets reused anonymous CUDA host pages on
+- `TS_GGML_CUDA_LAZY_REC_STATE=1` resets reused anonymous CUDA host pages on
   Linux when allocating a new recurrent state. The pages read as zero on demand.
-- `TS_Q4E_CUDA_GREEDY_PREFILL=1` returns the selected first token from the
+- `TS_UNIFIED_GREEDY_PREFILL=1` returns the selected first token from the
   final multi-token prompt chunk for eligible single-GPU greedy requests.
   The option applies with prefix caching and speculative decoding disabled.
+- `TS_GGML_CUDA_PREFILL_JOIN=1` joins independent ragged prompt rows once on the
+  CUDA executor. `TS_GGML_CUDA_GDN_PREFILL=1` groups FP32 scans of 2–16 GDN
+  slots with up to 63 prompt tokens per slot. `TS_GGML_CUDA_GDN_PREFILL_NORM=1`
+  can then normalize the entire score matrix in a single pass.
 
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF

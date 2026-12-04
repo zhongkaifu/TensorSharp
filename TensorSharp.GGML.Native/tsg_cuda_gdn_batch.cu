@@ -27,6 +27,35 @@ namespace
 {
     constexpr int kMaxTaps = 8;
 
+    struct PrefillJoinArgs
+    {
+        const void* sources[TSG_PREFILL_ROW_JOIN_MAX];
+        void* output;
+        int sequences;
+        int first_block[TSG_PREFILL_ROW_JOIN_MAX];
+        int offsets[TSG_PREFILL_ROW_JOIN_MAX];
+        int lengths[TSG_PREFILL_ROW_JOIN_MAX];
+    };
+
+    template <typename T>
+    __global__ void prefill_row_join(PrefillJoinArgs a)
+    {
+        constexpr int elements = sizeof(T) / sizeof(float);
+        // Every block belongs to one source. A short source does not inherit the longest one's grid width.
+        const int block = blockIdx.x;
+        int sequence = 0, end = a.sequences;
+        while (sequence + 1 < end)
+        {
+            const int middle = (sequence + end) / 2;
+            if (block < a.first_block[middle]) end = middle;
+            else sequence = middle;
+        }
+        const int index = (block - a.first_block[sequence]) * blockDim.x + threadIdx.x;
+        if (index >= a.lengths[sequence] / elements) return;
+        auto* output = static_cast<T*>(a.output) + a.offsets[sequence] / elements;
+        output[index] = static_cast<const T*>(a.sources[sequence])[index];
+    }
+
     struct ConvArgs
     {
         const float * x; long long x_row;     // [channels, n], x_row floats a row
@@ -227,6 +256,20 @@ namespace
 
     long long floats(size_t bytes) { return (long long)(bytes / sizeof(float)); }
     unsigned int blocks(long long n, int per) { return (unsigned int)((n + per - 1) / per); }
+
+    template <typename T>
+    void launch_prefill_row_join(PrefillJoinArgs& args, cudaStream_t stream)
+    {
+        constexpr int threads = 256;
+        constexpr int elements = sizeof(T) / sizeof(float);
+        int grid = 0;
+        for (int s = 0; s < args.sequences; ++s)
+        {
+            args.first_block[s] = grid;
+            grid += blocks(args.lengths[s] / elements, threads);
+        }
+        prefill_row_join<T><<<grid, threads, 0, stream>>>(args);
+    }
 }
 
 void tsg_gdn_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
@@ -242,6 +285,27 @@ void tsg_gdn_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
         for (int s = 0; s < b->n; s++) GGML_ASSERT(b->leaf[s]->data != nullptr && "a batched delta-net leaf without device memory");
     switch (d->kind)
     {
+        case TSG_PREFILL_ROW_JOIN:
+        {
+            PrefillJoinArgs a{};
+            a.output = dst->data;
+            a.sequences = b->n;
+            const int width = static_cast<int>(dst->ne[0]);
+            std::uintptr_t alignment = reinterpret_cast<std::uintptr_t>(a.output);
+            int total = 0;
+            for (int s = 0; s < b->n; ++s)
+            {
+                a.sources[s] = b->leaf[s]->data;
+                a.offsets[s] = total;
+                a.lengths[s] = width * static_cast<int>(b->leaf[s]->ne[1]);
+                total += a.lengths[s];
+                alignment |= reinterpret_cast<std::uintptr_t>(a.sources[s]);
+            }
+            if (width % 4 == 0 && alignment % alignof(uint4) == 0)
+                launch_prefill_row_join<uint4>(a, stream);
+            else
+                launch_prefill_row_join<std::uint32_t>(a, stream);
+        } break;
         case TSG_PLE_DECODE_CONVS:
         {
             PleConvArgs a{};

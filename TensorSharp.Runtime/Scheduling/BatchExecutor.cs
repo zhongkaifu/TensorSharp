@@ -2429,7 +2429,8 @@ namespace TensorSharp.Runtime.Scheduling
                     {
                         RecordStepPhase(s_phaseIssue, started, stepRows);
                         long ticks = (Stopwatch.GetTimestamp() - started) / batch.Count;
-                        if (batch.Count >= 2) ReportBatchedFusedDecodeSuccess(batch.Count);
+                        if (batch.Count >= 2 && batch.TrueForAll(item => item.Sampled >= 0))
+                            ReportBatchedFusedDecodeSuccess(batch.Count);
                         for (int i = 0; i < batch.Count; i++)
                         {
                             var seq = batch[i].Work.Sequence;
@@ -2483,7 +2484,7 @@ namespace TensorSharp.Runtime.Scheduling
         }
 
         private static bool CanPickFirstTokenOnDevice(SequenceState sequence, int start, int rows)
-            // Keep single-row prompt tails out of the decoder's specialized all-greedy token input path.
+            // A single-row chunk shares the decode shape and has no explicit prompt marker in this forward.
             => rows > 1 && start + rows == sequence.PromptTokens.Count && sequence.MaxNewTokens > 0
                 && sequence.OutputTokens.Count == 0 && sequence.MediaSpans.Count == 0
                 && sequence.SamplingConfig.FirstTokenAllowList is not { Count: > 0 }

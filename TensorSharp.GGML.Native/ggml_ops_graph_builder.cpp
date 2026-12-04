@@ -49,6 +49,7 @@
 #include "tsg_kv_store_batch.h"
 #include "tsg_cuda_greedy_head.h"
 #include "tsg_ple_uva.h"
+#include "tsg_gdn_prefill.h"
 #endif
 #include <deque>
 
@@ -206,6 +207,8 @@ namespace
         FUSED_BATCHED_DECODE_KV_STORES = 56,        // GraphFusion.BatchedDecodeKvStores
         FUSED_BATCHED_PLE_CONV = 57,                // GraphFusion.BatchedPleConv
         FUSED_PLE_UVA_LOOKUP = 60,                  // GraphFusion.PleUvaLookup
+        FUSED_PREFILL_ROW_JOIN = 61,                // GraphFusion.PrefillRowJoin
+        FUSED_DELTA_NET_PREFILL_SCANS = 62,         // GraphFusion.DeltaNetPrefillScans
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
@@ -380,6 +383,8 @@ namespace
         std::deque<tsg_dsv4_fused_desc> inkling_descs;
         std::deque<tsg_inkling_conv_batch> inkling_conv_batches;
         std::deque<tsg_gdn_batch> gdn_batches;   // the batched delta-net nodes' sequences (try_serve_gdn_decode)
+        std::deque<tsg_gdn_batch> prefill_row_joins; // computed operands, expanded in graph order through their dependency edges
+        std::deque<tsg_gdn_prefill_batch> gdn_prefill_batches;
         std::unordered_map<ggml_tensor*, ggml_tensor*> hc_prepared_streams;   // residual view -> fused scatter buffer
         std::deque<tsg_decode_attention_batch> decode_attention_batches;
         std::deque<tsg_qsa_key_batch> qsa_key_batches;
@@ -2083,13 +2088,68 @@ namespace
         return on;
     }
 
+    bool try_serve_prefill_row_join(TsgGraph* g, int kind, const int* s, int ns, int nip, int nfp,
+        std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_PREFILL_ROW_JOIN || ns < 2 || ns > TSG_PREFILL_ROW_JOIN_MAX || nip != 0 || nfp != 0
+            || g_backend_type != BACKEND_TYPE_CUDA || !g->host_moe.empty() || !g->tp_partials.empty()
+            || inkling_backend() == nullptr)
+            return false;
+        tsg_gdn_batch batch;
+        batch.n = ns;
+        std::int64_t width = 0, rows = 0;
+        for (int i = 0; i < ns; ++i)
+        {
+            ggml_tensor* t = node_at(g, s[i]);
+            if (!f32_contiguous(t) || t->ne[0] < 1 || t->ne[0] > 32768 || t->ne[1] < 1 || t->ne[1] > 16384 - rows
+                || t->ne[2] != 1 || t->ne[3] != 1 || (i > 0 && t->ne[0] != width))
+                return false;
+            width = t->ne[0];
+            rows += t->ne[1];
+            batch.leaf[i] = t;
+        }
+
+        ggml_tensor* args[GGML_MAX_SRC] = {};
+        // ggml_custom_4d requires strictly fewer than GGML_MAX_SRC operands.
+        const int direct = ns < GGML_MAX_SRC ? ns : GGML_MAX_SRC - 2;
+        for (int i = 0; i < direct; ++i) args[i] = batch.leaf[i];
+        if (direct < ns)
+        {
+            // A view has no device work. Its edges make the extra sources run before the custom node.
+            auto* ready = ggml_view_1d(g->ctx, batch.leaf[direct], 1, 0);
+            for (int i = direct + 1; i < ns; ++i) ready->src[i - direct] = batch.leaf[i];
+            args[direct] = ready;
+        }
+
+        g->prefill_row_joins.push_back(batch);
+        auto& desc = g->inkling_descs.emplace_back();
+        desc.kind = TSG_PREFILL_ROW_JOIN;
+        desc.cuda_compute = tsg_gdn_cuda_compute;
+        desc.object = &g->prefill_row_joins.back();
+        auto* out = ggml_custom_4d(g->ctx, GGML_TYPE_F32, width, rows, 1, 1, args, std::min(ns, GGML_MAX_SRC - 1),
+            tsg_dsv4_fused_cpu, 1, &desc);
+        g->inkling_nodes++;
+        if (direct < ns)
+        {
+            // Keep every extra source's allocation live until the custom node has read it.
+            auto* joined = ggml_view_2d(g->ctx, out, width, rows, width * sizeof(float), 0);
+            for (int i = direct; i < ns; ++i) joined->src[1 + i - direct] = batch.leaf[i];
+            out = joined;
+        }
+        results = { out };
+        return true;
+    }
+
     bool try_serve_gdn_output_norm(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
         const float* fp, int nfp, std::vector<ggml_tensor*>& results)
     {
-        if (kind != FUSED_GATED_RMS_NORM || ns != 3 || nip != 1 || nfp != 1 ||
-            g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || !g->host_moe.empty() || !g->tp_partials.empty() ||
+        if (kind != FUSED_GATED_RMS_NORM || ns != 3 || (nip != 1 && nip != 2) || nfp != 1 ||
+            g_backend_type != BACKEND_TYPE_CUDA || !g->host_moe.empty() || !g->tp_partials.empty() ||
             ip[0] < 0 || ip[0] > 1 || !std::isfinite(fp[0]) || fp[0] <= 0.0f)
             return false;
+        const bool prefill = nip == 2;
+        if (prefill ? ip[1] != 1 : !g->replayable) return false;
+        const int max_rows = prefill ? TSG_GDN_PREFILL_MAX_SEQUENCES * TSG_GDN_PREFILL_MAX_TOKENS : TSG_GDN_BATCH_MAX;
         static const bool enabled = [] {
             const char* e = std::getenv("TS_GGML_CUDA_GDN_GATED_NORM");
             return e != nullptr && std::strcmp(e, "1") == 0;
@@ -2098,8 +2158,9 @@ namespace
         ggml_tensor *scores = node_at(g, s[0]), *gate = node_at(g, s[1]), *weight = node_at(g, s[2]);
         if (!f32_contiguous(scores) || !f32_contiguous(weight) || gate == nullptr || gate->type != GGML_TYPE_F32 ||
             scores->ne[0] != 128 || scores->ne[1] < 1 || scores->ne[1] > 64 ||
-            scores->ne[2] < 2 || scores->ne[2] > TSG_GDN_BATCH_MAX || scores->ne[3] != 1 ||
+            scores->ne[2] < 2 || scores->ne[2] > max_rows || scores->ne[3] != 1 ||
             ggml_nelements(weight) != 128 || !ggml_are_same_shape(scores, gate) || gate->nb[0] != sizeof(float) ||
+            (prefill && !ggml_is_contiguous(gate)) ||
             (gate->view_offs | gate->nb[1] | gate->nb[2]) % 16 != 0)
             return false;
         auto* out = inkling_node(g, TSG_GDN_DECODE_OUTPUT_NORM, GGML_TYPE_F32, 128, scores->ne[1], scores->ne[2], 1,
@@ -2116,7 +2177,7 @@ namespace
             || inkling_backend() == nullptr) return false;
         ggml_tensor* ids = node_at(g, s[0]);
         if (ids == nullptr || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids)
-            || ids->ne[0] < 32 || ids->ne[0] > 256 || ids->ne[0] % 16 != 0 || ggml_nelements(ids) != ids->ne[0])
+            || ids->ne[0] < 32 || ids->ne[0] > 16 * 1024 || ids->ne[0] % 16 != 0 || ggml_nelements(ids) != ids->ne[0])
             return false;
         auto table = tsg_ple_uva_find(ip[0], graph_backend(g));
         if (table == nullptr) return false;
@@ -2169,6 +2230,93 @@ namespace
         desc.cuda_compute = tsg_gdn_cuda_compute;
         desc.object = &g->gdn_batches.back();
         results = { out };
+        return true;
+    }
+
+    // No-op views on either side of the custom node order and hold descriptor inputs without
+    // retaining an entire layer's prepared rows to graph end. Each view can carry nine more sources.
+    ggml_tensor* gdn_prefill_operand_views(ggml_context* ctx, ggml_tensor* base, std::int64_t width,
+                                           const std::vector<ggml_tensor*>& operands)
+    {
+        for (std::size_t first = 0; first < operands.size(); first += GGML_MAX_SRC - 1)
+        {
+            base = ggml_view_1d(ctx, base, width, 0);
+            for (std::size_t i = 0; i < GGML_MAX_SRC - 1 && first + i < operands.size(); i++)
+                base->src[i + 1] = operands[first + i];
+        }
+        return base;
+    }
+
+    bool try_serve_gdn_prefill_scans(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
+                                     std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_DELTA_NET_PREFILL_SCANS || nip < 3 || g_backend_type != BACKEND_TYPE_CUDA ||
+            !g->host_moe.empty() || !g->tp_partials.empty() || inkling_backend() == nullptr) return false;
+        const auto n = ip[0];
+        if (n < 2 || n > TSG_GDN_PREFILL_MAX_SEQUENCES || ns != 6 * n) return false;
+        const bool flat = nip == n + 2 && ip[n + 1] == 1;
+        if (!flat && nip != n + 1) return false;
+        constexpr int width = TSG_GDN_PREFILL_STATE_WIDTH;
+        tsg_gdn_prefill_batch batch{};
+        batch.count = static_cast<int>(n);
+        int total_rows = 0;
+        std::vector<ggml_tensor*> operands;
+        operands.reserve(ns);
+        for (int i = 0; i < n; i++)
+        {
+            const auto count = ip[i + 1];
+            if (count < 1 || count > TSG_GDN_PREFILL_MAX_TOKENS) return false;
+            for (int j = 0; j < 6; j++)
+            {
+                ggml_tensor* t = node_at(g, s[6 * i + j]);
+                if (t == nullptr || t->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(t) || t->ne[3] != 1) return false;
+                operands.push_back(t);
+            }
+            const auto at = 6 * i;
+            ggml_tensor *q = operands[at], *k = operands[at + 1], *v = operands[at + 2];
+            ggml_tensor *gate = operands[at + 3], *beta = operands[at + 4], *state = operands[at + 5];
+            if (!i)
+            {
+                if (q->ne[1] < 1 || v->ne[1] > 64 || v->ne[1] < q->ne[1] || v->ne[1] % q->ne[1] != 0) return false;
+                batch.heads = static_cast<int>(v->ne[1]);
+                batch.key_heads = static_cast<int>(q->ne[1]);
+            }
+            if (q->ne[0] != width || q->ne[1] != batch.key_heads || q->ne[2] != count ||
+                !ggml_are_same_shape(q, k) || !ggml_are_same_stride(q, k) ||
+                v->ne[0] != width || v->ne[1] != batch.heads || v->ne[2] != count ||
+                gate->ne[0] != 1 || gate->ne[1] != batch.heads || gate->ne[2] != count ||
+                !ggml_are_same_shape(gate, beta) || !ggml_is_contiguous(gate) || !ggml_is_contiguous(beta) ||
+                state->ne[0] != width || state->ne[1] != width || state->ne[2] != batch.heads || !ggml_is_contiguous(state))
+                return false;
+            auto state_base = [](ggml_tensor* t) { return t->view_src != nullptr ? t->view_src : t; };
+            const ggml_tensor* backing = state_base(state);
+            const Leaf* leaf = leaf_of(g, backing);
+            if (leaf == nullptr || leaf->role != LEAF_STATE || leaf->data == nullptr || leaf->host_only) return false;
+            for (int j = 0; j < i; j++)
+                if (state_base(batch.sequences[j].state) == backing) return false;
+            batch.sequences[i] = { q, k, v, gate, beta, state, total_rows, static_cast<int>(count) };
+            total_rows += static_cast<int>(count);
+        }
+
+        g->gdn_prefill_batches.push_back(batch);
+        const std::int64_t row_width = width * batch.heads;
+        ggml_tensor* inputs = gdn_prefill_operand_views(g->ctx, operands.front(), 1, operands);
+        ggml_tensor* scan = inkling_node(g, TSG_GDN_PREFILL_SCANS, GGML_TYPE_F32, row_width, total_rows, 1, 1, { inputs });
+        auto& desc = g->inkling_descs.back();
+        desc.cuda_compute = tsg_gdn_prefill_cuda_compute;
+        desc.object = &g->gdn_prefill_batches.back();
+        ggml_tensor* held = gdn_prefill_operand_views(g->ctx, scan, row_width * total_rows, operands);
+        if (flat)
+        {
+            results = { ggml_view_2d(g->ctx, held, row_width, total_rows, row_width * sizeof(float), 0) };
+            return true;
+        }
+        for (int i = 0; i < batch.count; i++)
+        {
+            const auto& sequence = batch.sequences[i];
+            results.push_back(ggml_view_2d(g->ctx, held, row_width, sequence.count,
+                row_width * sizeof(float), row_width * sequence.first * sizeof(float)));
+        }
         return true;
     }
 
@@ -4458,9 +4606,11 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_batched_dense_decode_attention(g, kind, srcs, nsrc, fp, nfp, in_graph)
             || try_serve_batched_qsa_keys(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_batched_decode_kv_stores(g, kind, srcs, nsrc, in_graph)
+            || try_serve_prefill_row_join(g, kind, srcs, nsrc, nip, nfp, in_graph)
             || try_serve_gdn_output_norm(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_ple_uva(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_ple_conv(g, kind, srcs, nsrc, ip, nip, in_graph)
+            || try_serve_gdn_prefill_scans(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_gdn_decode(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {
             DeviceRegion r;

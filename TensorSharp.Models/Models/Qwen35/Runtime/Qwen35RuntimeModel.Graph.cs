@@ -354,6 +354,9 @@ namespace TensorSharp.Models
         /// <summary>Tests: the layers emitted in the batched decode form.</summary>
         internal int BatchedDecodeLayersForTests { get; private set; }
 
+        internal bool? CudaGdnPrefillForTests { get; set; }
+        internal bool? CudaGdnPrefillNormForTests { get; set; }
+
         protected override int EmitRecurrentMixer(GraphStep step, int layer, int normed)
         {
             const long f = sizeof(float);
@@ -400,10 +403,12 @@ namespace TensorSharp.Models
             long nb1 = packed * f;
 
             // y * rsqrt(mean(y^2) + eps) * w * gate(z), one region a backend may run as one kernel (GraphFusion.GatedRmsNorm).
-            int GatedNorm(int y, int zh, bool stridedGate = false)
+            int GatedNorm(int y, int zh, bool stridedGate = false, bool prefillNorm = false)
             {
                 bool sigmoid = MixerSigmoidGate;
-                step.BeginFused(GraphFusion.GatedRmsNorm, stackalloc[] { y, zh, ssmNorm }, stackalloc long[] { sigmoid ? 1 : 0 }, stackalloc[] { eps });
+                Span<long> normOptions = stackalloc long[] { sigmoid ? 1 : 0, 1 };
+                step.BeginFused(GraphFusion.GatedRmsNorm, stackalloc[] { y, zh, ssmNorm },
+                    normOptions[..(prefillNorm ? 2 : 1)], stackalloc[] { eps });
                 if (stridedGate) zh = step.Cont(zh);
                 int gated = step.Op(GraphOp.Mul, step.RmsNorm(y, ssmNorm, eps), step.Op(sigmoid ? GraphOp.Sigmoid : GraphOp.Silu, zh));
                 step.EndFused(stackalloc[] { gated });
@@ -425,6 +430,22 @@ namespace TensorSharp.Models
             // made, and the scans form one region (GraphFusion.DeltaNetScans) an executor may run in one dispatch, each
             // sequence's values its op's.
             bool scans = step.Sequences > 1 && step.RecurrentSnapshots && !DeltaNetScanRegionsDisabledForTests;
+            bool prefillScans = (CudaGdnPrefillForTests ?? (GraphExecutor?.Capabilities.BatchedDeltaNetPrefill == true))
+                && Mesh.IsSingleDevice && step.PromptChunks && step.Degree == 1
+                && step.Sequences is >= 2 and <= 16 && !step.RecurrentSnapshots && !InPlaceRecurrentState
+                && dk == 128 && dv == 128 && !AnyExpertLayerOffloaded();
+            for (int s = 0; prefillScans && s < step.Sequences; s++) prefillScans = step.Counts[s] is >= 1 and < 64;
+
+            // The separate gate projection is contiguous in step row order. Match that order in the flat scan output.
+            bool flatPrefill = prefillScans && (CudaGdnPrefillNormForTests ?? (GraphExecutor?.Capabilities.FlatDeltaNetPrefill == true))
+                && zAll >= 0 && vHeads is >= 1 and <= 64;
+            int flatRows = 0;
+            for (int s = 0; flatPrefill && s < step.Sequences; s++)
+            {
+                flatPrefill = step.First[s] == flatRows;
+                flatRows += step.Counts[s];
+            }
+            flatPrefill &= flatRows == step.Rows;
             // Every sequence a verify window read where the in-projection put it: the sequences' preps (each with its conv
             // history's copy) form one region, and so do their gated norms with the rows' concatenation
             // (GraphFusion.DeltaNetPreps, GraphFusion.GatedRmsNorms).
@@ -577,7 +598,7 @@ namespace TensorSharp.Models
 
                 // A prompt chunk's whole mixer, from its projections to the gated output, is one region a backend
                 // may run as one kernel (GraphFusion.DeltaNetPrompt: Metal's prompt-width delta-net kernels).
-                bool mixer = !keep && count > 1;
+                bool mixer = !prefillScans && !keep && count > 1;
                 if (mixer)
                     step.BeginFused(GraphFusion.DeltaNetPrompt, stackalloc[] { qkv, z, alphaRaw, betaRaw, convW, dt, a, ssmNorm, window, s4 },
                         stackalloc long[] { dk, kHeads, dv, vHeads, MixerSigmoidGate ? 1 : 0, _convKernel }, stackalloc[] { eps });
@@ -610,6 +631,11 @@ namespace TensorSharp.Models
                     waiting.Add((s, new[] { q4, k4, v4, g, beta, s4, saved }, state.BackingRows, Rest));
                     continue;
                 }
+                if (prefillScans)
+                {
+                    waiting.Add((s, new[] { q4, k4, v4, g, beta, s4 }, count, Rest));
+                    continue;
+                }
                 parts[s] = Rest(inPlaceWindow
                     ? step.Op(GraphOp.GatedDeltaNet,
                         stackalloc[] { q4, k4, v4, g, beta, s4, step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats) },
@@ -620,7 +646,7 @@ namespace TensorSharp.Models
                 // the norms are emitted as one region after every sequence's).
                 int Rest(int gdn)
                 {
-                    int scores = step.View2(gdn, v, count, v * f, 0);
+                    int scores = prefillScans ? gdn : step.View2(gdn, v, count, v * f, 0);
                     if (keep)
                     {
                         if (!inPlaceWindow)
@@ -632,10 +658,9 @@ namespace TensorSharp.Models
                         // (Together, the prep region wrote it.)
                         if (!together) step.Effect(step.Op(GraphOp.Cpy, convIn, HistoryView(state, count)));
                     }
-                    else
+                    else if (!prefillScans)
                     {
-                        int newState = step.Op(GraphOp.View, stackalloc[] { gdn },
-                            stackalloc long[] { 4, dk, dv, vHeads, 1, dk * f, dk * dv * f, dk * dv * vHeads * f, v * count * f });
+                        int newState = ScanState(gdn, count);
                         int copy = step.Op(GraphOp.Cpy, newState, s4);
                         if (viaBacking && count == 1)
                             // [outputs | state] of one row ends the backing: the recurrence updates the
@@ -656,21 +681,45 @@ namespace TensorSharp.Models
                     return step.Reshape(gated, v, count);
                 }
             }
+            int ScanState(int gdn, long count) => step.Op(GraphOp.View, stackalloc[] { gdn },
+                stackalloc long[] { 4, dk, dv, vHeads, 1, dk * f, dk * dv * f, (long)dk * dv * vHeads * f, v * count * f });
+
             if (waiting.Count > 0)
             {
                 var srcs = new List<int>(7 * waiting.Count);
-                var ip = new long[1 + waiting.Count];
+                var ip = new long[1 + waiting.Count + (flatPrefill ? 1 : 0)];
                 ip[0] = waiting.Count;
                 for (int w = 0; w < waiting.Count; w++)
                 {
                     srcs.AddRange(waiting[w].Srcs);
                     ip[1 + w] = waiting[w].Rows;
                 }
+                if (flatPrefill) ip[^1] = 1;
                 bool region = waiting.Count > 1;
-                if (region) step.BeginFused(GraphFusion.DeltaNetScans, srcs.ToArray(), ip);
+                if (region) step.BeginFused(prefillScans ? GraphFusion.DeltaNetPrefillScans : GraphFusion.DeltaNetScans, srcs.ToArray(), ip);
                 var scanned = new int[waiting.Count];
                 for (int w = 0; w < waiting.Count; w++)
-                    scanned[w] = step.Op(GraphOp.GatedDeltaNet, waiting[w].Srcs, stackalloc long[] { 0, waiting[w].Rows, 1 });
+                {
+                    var pending = waiting[w];
+                    if (prefillScans)
+                    {
+                        int scan = step.Op(GraphOp.GatedDeltaNet, pending.Srcs, stackalloc long[] { 1 });
+                        step.Effect(step.Op(GraphOp.Cpy, ScanState(scan, pending.Rows), pending.Srcs[5]));
+                        scanned[w] = step.View2(scan, v, pending.Rows, v * f, 0);
+                    }
+                    else
+                        scanned[w] = step.Op(GraphOp.GatedDeltaNet, pending.Srcs, stackalloc long[] { 0, pending.Rows, 1 });
+                }
+                if (flatPrefill)
+                {
+                    int joined = scanned[0];
+                    for (int w = 1; w < scanned.Length; w++)
+                        joined = step.Op(GraphOp.Concat, stackalloc[] { joined, scanned[w] }, stackalloc long[] { 1 });
+                    step.EndFused(stackalloc[] { joined });
+                    int normalized = GatedNorm(step.Reshape(joined, dv, vHeads, flatRows),
+                        step.Reshape(zAll, dv, vHeads, flatRows), prefillNorm: true);
+                    return step.MatMul(LayerName(layer, "ssm_out.weight"), step.Reshape(normalized, v, flatRows));
+                }
                 if (region) step.EndFused(scanned);
                 for (int w = 0; w < waiting.Count; w++)
                     parts[waiting[w].Sequence] = waiting[w].Then(scanned[w]);
@@ -692,9 +741,7 @@ namespace TensorSharp.Models
                 step.EndFused(stackalloc[] { joined });
                 return step.MatMul(LayerName(layer, "ssm_out.weight"), joined);
             }
-            int output = -1;
-            foreach (int part in parts)
-                output = output < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { output, part }, stackalloc long[] { 1 });
+            int output = JoinSequenceRows(step, parts);
             return step.MatMul(LayerName(layer, "ssm_out.weight"), output);
 
             // Every sequence's one row, from the packed projection [packed, n] or the four products of a checkpoint whose

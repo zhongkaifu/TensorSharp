@@ -18,9 +18,10 @@ public sealed class GgmlCudaPleUvaTests
     private const int Width = 128, Heads = 16;
 
     [PleUvaTheory]
-    [InlineData(2)]
-    [InlineData(16)]
-    public unsafe void CapturedLookupReplaysIdsAcrossReadOnlyShards(int sequences)
+    [InlineData(2, true)]
+    [InlineData(16, true)]
+    [InlineData(64, false)]
+    public unsafe void LookupReadsAcrossReadOnlyShards(int sequences, bool replayable)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         byte[] firstBytes = MakeFile(11);
@@ -41,18 +42,18 @@ public sealed class GgmlCudaPleUvaTests
         fixed (float* target = output)
         fixed (int* input = ids)
         {
-            using var graph = new GgmlGraph(1024, replayable: true);
+            using var graph = new GgmlGraph(1024, replayable);
             int indices = graph.Leaf(GgmlLeafRole.Input, GgmlType.I32, [ids.Length], nint.Zero, 0);
             Assert.True(graph.FusedBegin((int)GraphFusion.PleUvaLookup, [indices], [table!.Id], []));
             int gathered = graph.Op(GgmlGraphOp.Cast, [indices], [GgmlType.F32]);
             graph.FusedEnd([gathered]);
             graph.Output(gathered, (nint)target, output.LongLength * sizeof(float));
 
-            for (int replay = 0; replay < 4; replay++)
+            for (int replay = 0; replay < (replayable ? 4 : 1); replay++)
             {
                 for (int i = 0; i < ids.Length; i++) ids[i] = (i * 5 + replay * 7) % 12;
                 // A compiled graph retains the table even after the registration handle is closed.
-                if (replay == 1) table.Dispose();
+                if (replay == (replayable ? 1 : 0)) table.Dispose();
                 Assert.True(graph.Run([indices], [(nint)input], [ids.LongLength * sizeof(int)]), GgmlBasicOps.LastNativeError());
                 for (int i = 0; i < ids.Length; i++)
                 {

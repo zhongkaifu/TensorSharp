@@ -33,6 +33,65 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     // (the managed CPU) has no QSA layers at all.
     private string Fixture(bool qsa = true) => Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, $"q4e-{qsa}.gguf"), indexerTopK: 64, qsa: qsa);
 
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void RaggedShortGdnPrefillRetainsSequenceStatesOnCuda()
+        => AssertRaggedShortGdnPrefill(BackendType.GgmlCuda, expectServed: true);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void Qwen35UsesTheSharedRaggedShortGdnPrefillOnCuda()
+        => AssertRaggedShortGdnPrefill(BackendType.GgmlCuda, expectServed: true, qwen35: true);
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void RaggedShortGdnPrefillFallbackRetainsSequenceStatesOnCpu()
+        => AssertRaggedShortGdnPrefill(BackendType.GgmlCpu, expectServed: false);
+
+    private void AssertRaggedShortGdnPrefill(BackendType backend, bool expectServed, bool qwen35 = false)
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = qwen35
+            ? new Qwen35DenseSyntheticModelBuilder { Layers = 4, UntiedOutput = true, SsmVHeads = 4 }
+                .Write(Path.Combine(_dir, "qwen35-prefill.gguf"))
+            : Fixture();
+        int[][] counts =
+        {
+            new[] { 9, 14, 7, 12, 19 },
+            new[] { 1, 12, 3, 5, 17 },
+            new[] { 1, 1, 1, 1, 1 },
+            new[] { 64, 4, 3, 1, 7 },
+            new[] { 1, 1, 1, 1, 1 },
+        };
+        float[][] Run(bool batched, bool flat = false)
+        {
+            using Qwen35RuntimeModel model = qwen35 ? new Qwen35RuntimeModel(path, backend) : new Qwen4ExpRuntimeModel(path, backend);
+            model.CudaGdnPrefillForTests = batched;
+            model.CudaGdnPrefillNormForTests = flat;
+            var executor = Assert.IsType<GgmlGraphExecutor>(model.GraphExecutorForTests);
+            var unified = (TensorSharp.Runtime.Scheduling.IUnifiedBatchModel)model;
+            string[] ids = Enumerable.Range(0, counts[0].Length).Select(i => $"slot-{i}").ToArray();
+            foreach (string id in ids) unified.EnsureSequenceSlot(id, 128);
+            var logits = new float[ids.Length][];
+            var starts = new int[ids.Length];
+            var rows = new List<float[]>();
+            for (int step = 0; step < counts.Length; step++)
+            {
+                int[][] tokens = counts[step].Select((count, slot) => Enumerable.Range(0, count)
+                    .Select(i => 3 + (i * 19 + slot * 13 + starts[slot] * 29) % 240).ToArray()).ToArray();
+                long before = executor.DeltaNetPrefillRegionsServed;
+                Assert.True(unified.TryForwardUnified(ids, tokens, starts, logits));
+                long served = executor.DeltaNetPrefillRegionsServed - before;
+                if (batched && expectServed && step < 2) Assert.True(served > 0, $"prompt step {step} bypassed the batched GDN region");
+                else Assert.Equal(0, served);
+                rows.AddRange(logits.Select(row => (float[])row.Clone()));
+                for (int s = 0; s < starts.Length; s++) starts[s] += counts[step][s];
+            }
+            return rows.ToArray();
+        }
+
+        float[][] reference = Run(batched: false);
+        AssertClose(reference, Run(batched: true), 1e-6, $"{backend} ragged GDN prefill and continuation");
+        AssertClose(reference, Run(batched: true, flat: true), 1e-6, $"{backend} flat GDN prefill and continuation");
+    }
+
     /// <summary>Rows the deleted Qwen4ExpModel produced on these fixtures (Fixtures/Qwen4ExpLegacy).</summary>
     private static float[][] LegacyGolden(string name)
     {

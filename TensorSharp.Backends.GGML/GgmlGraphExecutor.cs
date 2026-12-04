@@ -23,6 +23,7 @@ namespace TensorSharp.GGML
     public sealed class GgmlGraphExecutor : IRankedGraphExecutor, IHostStateGraphExecutor
     {
         private static readonly Dictionary<GgmlBackendType, GgmlGraphExecutor> s_executors = new();
+
         private static readonly bool s_fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
         private static readonly bool s_lazyRecurrentState = Environment.GetEnvironmentVariable("TS_GGML_CUDA_LAZY_REC_STATE") == "1";
 
@@ -123,8 +124,16 @@ namespace TensorSharp.GGML
                 // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu):
                 // Qwen4-35B-A3B's 16-stream step ran 10,800 kernels, most of them each sequence's own.
                 BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda,
+                BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaPrefillEnabled("GDN_PREFILL"),
+                FlatDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaPrefillEnabled("GDN_PREFILL_NORM"),
+                PrefillRowJoin = backend == GgmlBackendType.Cuda && CudaPrefillEnabled("PREFILL_JOIN"),
+                GreedyPromptIds = backend == GgmlBackendType.Cuda,
             };
         }
+
+        private static bool CudaPrefillEnabled(string feature)
+            => (Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{feature}")
+                ?? Environment.GetEnvironmentVariable($"TS_Q4E_CUDA_{feature}")) == "1";
 
         public GgmlBackendType Backend { get; }
 
@@ -140,6 +149,7 @@ namespace TensorSharp.GGML
 
         private long _deltaNetDecodeRegionsServed;
         private long _packedDeltaNetDecodeRegionsServed;
+        private long _deltaNetPrefillRegionsServed;
 
         /// <summary>The batched delta-net decode regions (<see cref="GraphFusion.DeltaNetDecodeConvs"/>,
         /// <see cref="GraphFusion.DeltaNetDecodeScans"/>) the plans compiled so far run as kernels instead of their ops.</summary>
@@ -147,6 +157,9 @@ namespace TensorSharp.GGML
 
         /// <summary>Decode regions that fuse SiLU or prepare Q/K and gates inside their kernels.</summary>
         public long PackedDeltaNetDecodeRegionsServed => Interlocked.Read(ref _packedDeltaNetDecodeRegionsServed);
+
+        /// <summary>Short ragged prefill scan regions served by one kernel in compiled plans.</summary>
+        public long DeltaNetPrefillRegionsServed => Interlocked.Read(ref _deltaNetPrefillRegionsServed);
 
         public GraphCapabilities Capabilities { get; }
 
@@ -208,6 +221,8 @@ namespace TensorSharp.GGML
                                     Interlocked.Increment(ref _deltaNetDecodeRegionsServed);
                                 if (n.Node is (int)GraphFusion.DeltaNetDecodeActivatedConvs or (int)GraphFusion.DeltaNetDecodePackedScans)
                                     Interlocked.Increment(ref _packedDeltaNetDecodeRegionsServed);
+                                if (n.Node == (int)GraphFusion.DeltaNetPrefillScans)
+                                    Interlocked.Increment(ref _deltaNetPrefillRegionsServed);
                             }
                             if (low) lowered++;
                             break;

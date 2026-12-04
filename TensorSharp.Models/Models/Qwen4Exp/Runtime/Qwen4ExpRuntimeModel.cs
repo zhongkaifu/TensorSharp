@@ -53,12 +53,11 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PLE_REFILL") == "1";
         private static readonly bool UseCudaPleUva =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PLE_UVA") == "1";
+        private static readonly bool UseCudaPleUvaPrefill =
+            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PLE_UVA_PREFILL") == "1";
 
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
-
-        public override bool SupportsUnifiedGreedyPrefill =>
-            _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice && SupportsUnifiedGreedyIds;
 
         /// <summary>Give CUDA's fused expert reduction the allocation dependencies of its inputs.</summary>
         protected override bool GgmlCudaBackendFusions => true;
@@ -501,9 +500,11 @@ namespace TensorSharp.Models
 
         private int EmitPleEmbedding(GraphStep step, int layer)
         {
-            if (_pleUva != null && step.Degree == 1 && step.IsDecode && !step.RecurrentSnapshots
-                && _plePrefetch == null && step.Rows == step.Sequences
-                && step.Rows is >= 2 and <= 16)
+            bool batchedDecode = step.IsDecode && step.Rows == step.Sequences && step.Rows is >= 2 and <= 16;
+            bool batchedPrefill = UseCudaPleUvaPrefill && !step.IsDecode && step.Sequences > 1
+                && step.Rows is >= 2 and <= 1024 && _pleHint == null;
+            if (_pleUva != null && step.Degree == 1 && !step.RecurrentSnapshots && _plePrefetch == null
+                && (batchedDecode || batchedPrefill))
             {
                 var ids = new int[step.Rows * Ple.Heads];
                 void Refill()
@@ -572,6 +573,7 @@ namespace TensorSharp.Models
                     batchedInputs[s + 4] = step.State(((PleGdnState)step.SequenceState(s, layer)).PleConv, GraphFormat.F32, width, history);
                 step.BeginFused(GraphFusion.BatchedPleConv, batchedInputs, stackalloc long[] { p.Ngram });
             }
+            int[] convParts = TakesPrefillRowJoin(step) ? new int[step.Sequences] : null;
             int conv = -1;
             for (int s = 0; s < step.Sequences; s++)
             {
@@ -603,8 +605,10 @@ namespace TensorSharp.Models
                     int all = step.State(state.PleConvHistory, GraphFormat.F32, width, history + state.SnapshotCapacity);
                     step.Effect(step.Op(GraphOp.Cpy, padded, step.View2(all, width, history + count, width * f, 0)));
                 }
-                conv = conv < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { conv, part }, stackalloc long[] { 1 });
+                if (convParts != null) convParts[s] = part;
+                else conv = conv < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { conv, part }, stackalloc long[] { 1 });
             }
+            if (convParts != null) conv = JoinSequenceRows(step, convParts);
             int result = step.Op(GraphOp.Add, stream, step.Op(GraphOp.Add, gated, conv));
             if (batched) step.EndFused(stackalloc[] { result });
             return result;

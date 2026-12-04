@@ -106,6 +106,14 @@ namespace TensorSharp.Graph
         /// regions (a gated delta-net layer's decode step over several sequences, each on its own window and state) as one
         /// dispatch each. A family emits them only where this holds: as ops they cost more than its per-sequence form.</summary>
         public bool BatchedDeltaNetDecode { get; init; }
+        /// <summary>Runs <see cref="GraphFusion.DeltaNetPrefillScans"/> over ragged FP32 GDN states.</summary>
+        public bool BatchedDeltaNetPrefill { get; init; }
+        /// <summary>Prefill scans can return all score rows for a single contiguous gated normalization.</summary>
+        public bool FlatDeltaNetPrefill { get; init; }
+        /// <summary>Runs <see cref="GraphFusion.PrefillRowJoin"/> as a single dispatch.</summary>
+        public bool PrefillRowJoin { get; init; }
+        /// <summary>One-shot prompt graphs can return exact greedy IDs for their final rows.</summary>
+        public bool GreedyPromptIds { get; init; }
     }
 
     /// <summary>A stable identity for a storage object, for program signatures of executors that bind
