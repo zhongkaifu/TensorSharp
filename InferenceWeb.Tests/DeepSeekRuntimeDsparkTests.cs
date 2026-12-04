@@ -607,22 +607,25 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     public void TheGraphCacheIsBoundedByTheDevicesRoomWithADrafter()
     {
         int[] text = DeepSeekGoldens.Tokens(32, 0x5EED11u);
-        int Cached(StandardDecoderModel model, long? spare)
+        // A 48 GiB device: 40 GiB free is room; one MiB inside the budget's headroom (a sixteenth of the device) is none.
+        const long total = 48L << 30;
+        long inside = total / 16 - (1L << 20);
+        int Cached(StandardDecoderModel model, long free)
         {
-            if (spare is { } bytes) model.GraphCacheSpareBytesForTests = () => bytes;
+            model.GraphCacheDeviceMemoryForTests = () => (free, total);
             ForcedSpeculation(model, Prompts[0], text, "greedy", logits: false);
             ForcedSpeculation(model, Prompts[0], text, "sampled", logits: true);
             return model.CachedGraphsForTests(0);
         }
         int roomy, short_;
         using (StandardDecoderModel model = Create("v41", DeepSeekGoldens.V41Drafter, BackendType.GgmlCpu, _dir))
-            roomy = Cached(model, long.MaxValue);
+            roomy = Cached(model, 40L << 30);
         using (StandardDecoderModel model = Create("v41", DeepSeekGoldens.V41Drafter, BackendType.GgmlCpu, _dir))
-            short_ = Cached(model, -1);
+            short_ = Cached(model, inside);
         int plain;
         using (StandardDecoderModel model = Create("v41", null, BackendType.GgmlCpu, _dir))
         {
-            model.GraphCacheSpareBytesForTests = () => -1;
+            model.GraphCacheDeviceMemoryForTests = () => (inside, total);
             var spec = (ISpeculativeTarget)model;
             spec.SpecForward(Prompts[0], null, new float[model.Config.VocabSize], false);
             // 200 decode rows: their graphs change with the compressed rows' view every 16 positions.

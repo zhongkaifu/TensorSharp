@@ -366,9 +366,9 @@ namespace TensorSharp.Models
         /// <summary>The graphs a stage keeps with a block drafter however short its device is.</summary>
         private const int MinDrafterGraphCacheEntries = 8;
 
-        /// <summary>Tests: the device's spare bytes the graph cache's bound reads (<see cref="GraphCacheSpareBytes"/>) in place of
-        /// the device's.</summary>
-        internal Func<long> GraphCacheSpareBytesForTests { get; set; }
+        /// <summary>Tests: the free and total bytes the graph cache's bound reads (<see cref="GraphCacheSpareBytes"/>) in place of
+        /// the stage's device's.</summary>
+        internal Func<(long Free, long Total)> GraphCacheDeviceMemoryForTests { get; set; }
 
         /// <summary>Tests: the graphs stage <paramref name="stage"/> keeps for replay.</summary>
         internal int CachedGraphsForTests(int stage)
@@ -438,16 +438,18 @@ namespace TensorSharp.Models
             return dropped;
         }
 
-        /// <summary>The current stage's device's free bytes past the memory budget's headroom and reservations
-        /// (<see cref="GpuMemoryBudget.SpareBytes"/>); long.MaxValue where the backend keeps no device budget
+        /// <summary>The current stage's device's free bytes past the memory budget's headroom and reservations, below zero when the
+        /// device is already inside the headroom (<see cref="GpuMemoryBudget.SpareBytes"/> stops at zero, which the bound cannot
+        /// tell from a device with exactly no spare room); long.MaxValue where the backend keeps no device budget
         /// (<see cref="GpuMemoryBudget.AppliesTo"/>) or the device cannot be read.</summary>
         private long GraphCacheSpareBytes()
         {
-            if (GraphCacheSpareBytesForTests is { } stand) return stand();
-            if (!GpuMemoryBudget.AppliesTo(_backend) || !GgmlBasicOps.TryGetDeviceMemoryInfo(out long free, out long total) || total <= 0)
+            long free, total;
+            if (GraphCacheDeviceMemoryForTests is { } stand) (free, total) = stand();
+            else if (!GpuMemoryBudget.AppliesTo(_backend) || !GgmlBasicOps.TryGetDeviceMemoryInfo(out free, out total) || total <= 0)
                 return long.MaxValue;
             long reserved = _activeStage == 0 ? GpuMemoryBudget.ReservedBytes(_backend, GpuMemoryBudget.GgmlDevice) : 0;
-            return GpuMemoryBudget.SpareBytes(free, total, reserved);
+            return free - GpuMemoryBudget.ResolveHeadroomBytes(total) - Math.Max(0, reserved);
         }
 
         private void EvictGraph(LinkedListNode<(ulong, ulong)> node)
