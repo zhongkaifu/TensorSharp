@@ -621,6 +621,7 @@ namespace TensorSharp.Models
             int keysAll = RawKeys(step, raw, cells, attended);
             int maskAll = RawMask(step, s, cells, attended);
             int visible = ratio == 0 ? 0 : end / ratio;
+            bool gathered = false;
             if (visible > 0)
             {
                 Tensor compressed = ExtraCacheOf(slot.K, layer, 0, step.RankIndex);
@@ -630,16 +631,35 @@ namespace TensorSharp.Models
                 int cache = step.State(compressed, kvType, _headDim, compressedRows, 1);
                 int rowsView = step.View3(cache, _headDim, padded, 1, rowBytes, rowBytes * padded, 0);
                 int compressedMask = CompressedMask(step, s, ratio, padded, e => PaddedCompressedRows(compressedRows, e, ratio));
-                if (ratio == CsaRatio && visible > _indexerTopK)
-                    compressedMask = SelectRows(step, layer, s, compressedMask, padded);
-                keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, rowsView }, stackalloc long[] { 1 });
-                maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll, compressedMask }, stackalloc long[] { 0 });
+                bool selects = ratio == CsaRatio && visible > _indexerTopK;
+                if (selects && GathersDecodeKeys(step, s))
+                {
+                    // A decode row past top-k on ggml_cuda: its selection's rows gathered after the raw cells (the legacy's KGATHER),
+                    // each with its visibility, instead of every compressed row concatenated under the selection's mask: the keys a
+                    // step copies and attends stop growing with the context. Every pick is live here (more rows are visible than
+                    // top-k, and each visible row's score is finite), so a pick's visibility is the selection mask's value at it.
+                    int topK = Math.Min(padded, _indexerTopK);
+                    int ids = step.Reshape(SelectPicks(step, layer, s, compressedMask, padded, out _), topK);
+                    int rows = step.Op(GraphOp.Cast, stackalloc[] { step.Op(GraphOp.GetRows, step.View2(cache, _headDim, padded, rowBytes, 0), ids) },
+                        stackalloc long[] { kvType });                                                         // [head, top-k]
+                    int seen = step.Op(GraphOp.GetRows, step.Reshape(compressedMask, 1, padded), ids);             // [1, top-k]
+                    keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, step.Reshape(rows, _headDim, topK, 1) }, stackalloc long[] { 1 });
+                    maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll,
+                        step.Op(GraphOp.Cast, stackalloc[] { step.Reshape(seen, topK, 1) }, stackalloc long[] { GraphFormat.F16 }) }, stackalloc long[] { 0 });
+                    gathered = true;
+                }
+                else
+                {
+                    if (selects) compressedMask = SelectRows(step, layer, s, compressedMask, padded);
+                    keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, rowsView }, stackalloc long[] { 1 });
+                    maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll, compressedMask }, stackalloc long[] { 0 });
+                }
             }
             bool promptChunk = step.PromptChunks && count > SmallChunkRows;
-            // A selecting CSA layer's rows see at most the window and the top-k: on ggml_cuda that bound lets a decode row over a
-            // long window attend only those keys (ggml's sparse flash attention, from 4,096 keys on), as the legacy's gathered
-            // decode attended [raw | top-k] rows.
-            int kvMax = _backend == BackendType.GgmlCuda && ratio == CsaRatio && visible > _indexerTopK ? _window + _indexerTopK : 0;
+            // A selecting CSA layer's rows see at most the window and the top-k: on ggml_cuda that bound lets a prompt chunk's rows
+            // over a long window attend only those keys (ggml's sparse flash attention, from 4,096 keys on). A gathered decode row's
+            // keys are only those.
+            int kvMax = _backend == BackendType.GgmlCuda && !gathered && ratio == CsaRatio && visible > _indexerTopK ? _window + _indexerTopK : 0;
             return step.FlashAttention(q, keysAll, keysAll, maskAll, scale, kvMax: kvMax, promptChunk: promptChunk,
                 sinks: step.Weight(LayerName(layer, "attn_sinks.weight")));
         }
@@ -729,6 +749,19 @@ namespace TensorSharp.Models
         /// dot products with the indexer keys, weighted), its top-k, and the mask kept to those.</summary>
         private int SelectRows(GraphStep step, int layer, int s, int mask, int padded)
         {
+            int picks = SelectPicks(step, layer, s, mask, padded, out int score);
+            return step.Op(GraphOp.TopKMask, stackalloc[] { mask, picks, score }, stackalloc long[] { 1, 0, 0 });
+        }
+
+        /// <summary>Whether sequence <paramref name="s"/>'s attention past top-k reads its selection's rows gathered: one decode row
+        /// on ggml_cuda (the legacy's KGATHER; the keys stop growing with the context). Elsewhere the selection masks every
+        /// compressed row (the frozen lanes' arithmetic).</summary>
+        private protected bool GathersDecodeKeys(GraphStep step, int s) => _backend == BackendType.GgmlCuda && step.Counts[s] == 1;
+
+        /// <summary>The lightning indexer's scores [padded, count] of sequence <paramref name="s"/>'s rows (in <paramref name="score"/>)
+        /// and each row's top-k picks of them [top-k, count] (I32).</summary>
+        private int SelectPicks(GraphStep step, int layer, int s, int mask, int padded, out int score)
+        {
             LayerNodes nodes = NodesOf(step, layer);
             int count = step.Counts[s], first = step.First[s];
             const long f = sizeof(float);
@@ -745,9 +778,8 @@ namespace TensorSharp.Models
             int cache = step.State(indexerCache, kvType, _indexerDim, indexerCache.Sizes[1], 1);
             int keys = step.Op(GraphOp.Cast, stackalloc[] { step.View3(cache, _indexerDim, 1, padded, rowBytes, rowBytes, 0) },
                 stackalloc long[] { GraphFormat.F32 });                                                    // [d, 1, padded]
-            int score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, mask });  // [padded, count]
-            int picks = RowPicks(step, score, Math.Min(padded, _indexerTopK));
-            return step.Op(GraphOp.TopKMask, stackalloc[] { mask, picks, score }, stackalloc long[] { 1, 0, 0 });
+            score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, mask });      // [padded, count]
+            return RowPicks(step, score, Math.Min(padded, _indexerTopK));
         }
 
         /// <summary>

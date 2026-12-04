@@ -93,11 +93,6 @@ namespace TensorSharp.Models
         /// <summary>This step's selections' picks [top-k, count] (I32) by (index source, sequence).</summary>
         private readonly Dictionary<(int Layer, int Sequence), int> _picks = new();
 
-        /// <summary>Whether sequence <paramref name="s"/>'s attention past top-k reads its selection's rows gathered (one decode row
-        /// on ggml_cuda, as the legacy's KGATHER): the keys stop growing with the context; elsewhere the selection masks every
-        /// compressed row (the frozen lanes' arithmetic).</summary>
-        private bool GathersDecodeKeys(GraphStep step, int s) => _backend == BackendType.GgmlCuda && step.Counts[s] == 1;
-
         /// <summary>The candidate source's pooled block scores [blocks, count] by sequence, for the later stages of a layer split
         /// whose index layers it masks (handed on with the stage extra, DeepSeek41RuntimeModel.Stages.cs).</summary>
         private readonly Dictionary<int, (int Pooled, int Blocks)> _pooled = new();
