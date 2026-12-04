@@ -11,6 +11,7 @@ namespace tsg_hc_read
 {
     constexpr int kind = 96;
     constexpr int scatter_kind = 97;
+    constexpr int up_gemv_kind = 114;
     constexpr int hidden = 2048;
     constexpr int groups = 4;
     constexpr int rank = 256;

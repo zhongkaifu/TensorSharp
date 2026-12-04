@@ -38,6 +38,67 @@ public sealed class GgmlCudaHcReadTests(ITestOutputHelper output)
     }
 
     [CudaTheory(GgmlBackend = BackendType.GgmlCuda)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public unsafe void FusedUpGateMixMatchesOrdinaryGgmlOnReplay(int rows)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        bool hcOps = Environment.GetEnvironmentVariable("TS_GGML_HC_OPS")?.StartsWith('0') != true;
+        bool enabled = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_UP_GEMV") == "1" && hcOps;
+        bool fused = rows == 1 && enabled && CudaDevice.GetDevice(0).ComputeCapabilityMajor == 12;
+        var random = new Random(448);
+        float Value() => random.NextSingle() * 2 - 1;
+        var norm = new float[Width * rows];
+        var low = new float[Rank * rows];
+        var up = new ushort[Rank * Width];
+        for (int i = 0; i < up.Length; i++) up[i] = ToBf16(0.3f * Value());
+
+        using var control = new GgmlGraph(64, replayable: true);
+        using var candidate = new GgmlGraph(64, replayable: true);
+        int[] controlInputs = Build(control, wrapGate: true, out int controlMix);
+        int[] candidateInputs = Build(candidate, wrapGate: false, out int candidateMix);
+        var expected = new float[Hidden * rows];
+        var actual = new float[Hidden * rows];
+        fixed (float* n = norm, l = low, e = expected, a = actual)
+        fixed (ushort* u = up)
+        {
+            nint[] data = [(nint)n, (nint)u, (nint)l];
+            long[] bytes = [norm.LongLength * sizeof(float), up.LongLength * sizeof(ushort), low.LongLength * sizeof(float)];
+            control.Output(controlMix, (nint)e, expected.LongLength * sizeof(float));
+            candidate.Output(candidateMix, (nint)a, actual.LongLength * sizeof(float));
+            for (int run = 0; run < 4; run++)
+            {
+                for (int i = 0; i < norm.Length; i++) norm[i] = 2f * Value();
+                for (int i = 0; i < low.Length; i++) low[i] = 1.7f * Value();
+                Assert.True(control.Run(controlInputs, data, bytes), GgmlBasicOps.LastNativeError());
+                Assert.True(candidate.Run(candidateInputs, data, bytes), GgmlBasicOps.LastNativeError());
+                Assert.Equal(expected, actual);
+            }
+        }
+        Assert.Equal(fused ? 1L : 0L, control.Census()[1] - candidate.Census()[1]);
+
+        int[] Build(GgmlGraph graph, bool wrapGate, out int mix)
+        {
+            int x = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [Width, rows], 0, 0);
+            int w = graph.Leaf(GgmlLeafRole.Input, GgmlType.BF16, [Rank, Width], 0, 0);
+            int lo = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [Rank, rows], 0, 0);
+            int gate = graph.Op(GgmlGraphOp.MulMat, w, lo);
+            // A view preserves the upstream math while hiding the direct GEMV pattern on the control graph.
+            if (wrapGate)
+                gate = graph.Op(GgmlGraphOp.View, [gate], [2, Width, rows, 1, 1, Width * sizeof(float), 0, 0, 0]);
+            graph.FusedBegin((int)GraphFusion.HcMix, [x, gate], [Hidden, Groups], default);
+            int gated = graph.Op(GgmlGraphOp.Mul, x, graph.Op(GgmlGraphOp.Sigmoid, gate));
+            int Group(int group) => graph.Op(GgmlGraphOp.View, [gated],
+                [2, Hidden, rows, 1, 1, Width * sizeof(float), 0, 0, group * Hidden * sizeof(float)]);
+            int sum = Group(0);
+            for (int g = 1; g < Groups; g++) sum = graph.Op(GgmlGraphOp.Add, sum, Group(g));
+            mix = graph.Op(GgmlGraphOp.Scale, [sum], default, [1f / Groups]);
+            graph.FusedEnd([mix]);
+            return [x, w, lo];
+        }
+    }
+
+    [CudaTheory(GgmlBackend = BackendType.GgmlCuda)]
     [InlineData(9, true, false)]
     [InlineData(16, true, false)]
     [InlineData(16, false, false)]

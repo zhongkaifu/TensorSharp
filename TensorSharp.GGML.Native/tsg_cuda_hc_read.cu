@@ -34,6 +34,44 @@ namespace
     constexpr int up_chunk = 64;
     constexpr int vec = sizeof(int4) / sizeof(Bf16);
 
+    // Like vLLM's small-row HC up epilogue, keep the stream gates on chip and store only their mixed output.
+    // Keep ggml's 128-thread BF16-by-F32 GEMV reduction and the order of its separate gated mean.
+    constexpr int up_gemv_threads = rank / 2;
+    constexpr int up_gemv_warps = up_gemv_threads / warp;
+
+    __global__ void hc_up_gemv_mix(const float* norm, const float2* lo, const nv_bfloat162* weights, float* mixed)
+    {
+        const int col = blockIdx.x;
+        const int thread = threadIdx.x;
+        const float2 activation = lo[thread];
+        __shared__ float partial[groups][up_gemv_warps];
+
+#pragma unroll
+        for (int g = 0; g < groups; ++g)
+        {
+            const nv_bfloat162 weight = weights[(g * hidden + col) * up_gemv_threads + thread];
+            float dot = 0.0f;
+            ggml_cuda_mad(dot, weight.x, activation.x);
+            ggml_cuda_mad(dot, weight.y, activation.y);
+            dot = warp_reduce_sum<warp>(dot);
+            if (thread % warp == 0) partial[g][thread / warp] = dot;
+        }
+        __syncthreads();
+
+        if (thread < warp)
+        {
+            float sum = 0.0f;
+#pragma unroll
+            for (int g = 0; g < groups; ++g)
+            {
+                const float dot = warp_reduce_sum<warp>(thread < up_gemv_warps ? partial[g][thread] : 0.0f);
+                if (thread == 0)
+                    sum += norm[g * hidden + col] * (1.0f / (1.0f + expf(-dot)));
+            }
+            if (thread == 0) mixed[col] = (1.0f / groups) * sum;
+        }
+    }
+
     __device__ __forceinline__ float block_sum(float x, float* warp_sums)
     {
         const int t = threadIdx.x;
@@ -345,6 +383,14 @@ void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
     float* buffer = static_cast<float*>(dst->data);
     const auto f32 = [](const ggml_tensor* t) { return static_cast<const float*>(t->data); };
     const auto bf16 = [](const ggml_tensor* t) { return static_cast<const Bf16*>(t->data); };
+    if (d->kind == up_gemv_kind)
+    {
+        hc_up_gemv_mix<<<hidden, up_gemv_threads, 0, stream>>>(f32(dst->src[0]),
+            reinterpret_cast<const float2*>(dst->src[2]->data),
+            reinterpret_cast<const nv_bfloat162*>(dst->src[1]->data), buffer);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (d->kind == scatter_kind)
     {
         hc_norm_and_inject<true><<<dim3(max_rows, groups), threads, 0, stream>>>(f32(dst->src[0]), f32(dst->src[3]),

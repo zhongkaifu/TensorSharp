@@ -398,6 +398,8 @@ namespace
         std::deque<tsg_gdn_batch> prefill_row_joins; // computed operands, expanded in graph order through their dependency edges
         std::deque<tsg_gdn_prefill_batch> gdn_prefill_batches;
         std::unordered_map<ggml_tensor*, ggml_tensor*> hc_prepared_streams;   // residual view -> fused scatter buffer
+        struct HcUpGemv { ggml_tensor* mixed; ggml_tensor* norm; ggml_tensor* weights; ggml_tensor* lo; };
+        std::vector<HcUpGemv> hc_up_gemvs;
         std::deque<tsg_decode_attention_batch> decode_attention_batches;
         std::deque<tsg_qsa_key_batch> qsa_key_batches;
         struct
@@ -2268,6 +2270,57 @@ namespace
         return true;
     }
 
+    void plan_hc_up_gemv(TsgGraph* g, ggml_tensor* mixed, ggml_tensor* norm, ggml_tensor* gates,
+                         std::int64_t n, std::int64_t streams)
+    {
+        using namespace tsg_hc_read;
+        if (g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || n != hidden || streams != groups) return;
+        static const bool enabled = [] {
+            const char* opt = std::getenv("TS_GGML_CUDA_HC_UP_GEMV");
+            return opt != nullptr && std::strcmp(opt, "1") == 0;
+        }();
+        if (!enabled) return;
+
+        const auto vector = [](const ggml_tensor* t, int n) {
+            return f32_contiguous(t) && t->ne[0] == n && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1;
+        };
+        if (!vector(norm, width) || !vector(gates, width)) return;
+        // Row-invariant decode wraps the one-row product in a reshape with the same extents.
+        if (gates->op == GGML_OP_RESHAPE) gates = gates->src[0];
+        if (!vector(gates, width) || gates->op != GGML_OP_MUL_MAT ||
+            ggml_prec_get_acc(gates) != GGML_PREC_UNDEFINED || ggml_prec_get_src(gates, 0) != GGML_PREC_UNDEFINED ||
+            ggml_prec_get_src(gates, 1) != GGML_PREC_UNDEFINED)
+            return;
+        ggml_tensor* weights = gates->src[0];
+        ggml_tensor* lo = gates->src[1];
+        if (!vector(lo, rank) || lo->view_offs % (2 * sizeof(float)) != 0 ||
+            weights->type != GGML_TYPE_BF16 || !ggml_is_contiguous(weights) ||
+            weights->ne[0] != rank || weights->ne[1] != width || weights->ne[2] != 1 || weights->ne[3] != 1 ||
+            weights->view_offs % (2 * sizeof(ggml_bf16_t)) != 0)
+            return;
+        g->hc_up_gemvs.push_back({mixed, norm, weights, lo});
+    }
+
+    void lower_hc_up_gemvs(TsgGraph* g)
+    {
+        using namespace tsg_hc_read;
+        // Segmented graphs execute on ggml directly. Decide once all segments have been recorded.
+        if (g->hc_up_gemvs.empty() || !g->host_moe.empty() || !g->tp_partials.empty() || g->dit_regions > 0 ||
+            g->wide_token_products || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            !tsg_hc_read::supported(graph_backend(g)) || inkling_backend() == nullptr)
+            return;
+        for (const auto& [mixed, norm, weights, lo] : g->hc_up_gemvs)
+        {
+            auto* fused = inkling_node(g, up_gemv_kind, GGML_TYPE_F32, hidden, 1, 1, 1, {norm, weights, lo});
+            g->inkling_descs.back().cuda_compute = tsg_hc_read::compute;
+            // Preserve the existing result's identity for its consumers and replace only the operation.
+            mixed->op = fused->op;
+            std::memcpy(mixed->op_params, fused->op_params, sizeof(mixed->op_params));
+            std::copy_n(fused->src, GGML_MAX_SRC, mixed->src);
+        }
+        g->hc_up_gemvs.clear();
+    }
+
     // TS_GDN_DECODE_BATCH=0 runs the batched delta-net decode regions as their per-sequence ops (measuring, bisecting).
     bool gdn_decode_batch_enabled()
     {
@@ -3315,6 +3368,9 @@ namespace
             ggml_tensor* mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n, hc, T), ggml_reshape_3d(ctx, gates, n, hc, T),
                                                         1.0f / static_cast<float>(hc));
             if (!ggml_backend_supports_op(graph_backend(g), mixed)) return false;
+#if defined(TSG_GGML_USE_CUDA)
+            plan_hc_up_gemv(g, mixed, xn, gates, n, hc);
+#endif
             results = { mixed };
             return true;
         }
@@ -3869,6 +3925,7 @@ namespace
         if (g->serving >= 0 || !g->open_regions.empty()) { set_last_error("graph builder: a fused region is still open."); return false; }
 #if defined(TSG_GGML_USE_CUDA)
         if (!g->shared_expert_forks.empty()) { set_last_error("graph builder: a shared expert fork has no join."); return false; }
+        lower_hc_up_gemvs(g);
         // The batched recurrent kernels reference their histories through descriptors. Keep those
         // leaves live even when no ordinary graph operand needs them. The graph allocator then
         // places small histories and histories whose persistent device allocation was declined.
