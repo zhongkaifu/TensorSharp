@@ -4239,10 +4239,12 @@ namespace TensorSharp.Models
                 int stageTp = layers.StageTensorParallel;
                 if (tpDegree > 1 && tpDegree != stageTp)
                     throw new ArgumentException($"--tp {tpDegree} does not match the node's stages of {stageTp} GPU(s).");
-                ValidateDistributedLayerSplit(architecture, backend);
+                // Stages of tensor-parallel groups are the hybrid over nodes: the family's hybrid gap refuses it as it refuses the
+                // single-process hybrid, whatever it declares of multi-node layer splits.
                 if (stageTp > 1)
                     RequireMechanism(architecture, ServingMechanism.HybridParallel, backend, stageTp,
                         flag: $"--tp {stageTp} with a multi-node --layer-split", evidence: evidence);
+                ValidateDistributedLayerSplit(architecture, backend);
                 if (requestedLayerSplitDegree > 1 && requestedLayerSplitDegree != layers.LocalStages)
                     throw new ArgumentException("The layer-split degree must match the local device group.");
                 notes.Add(layers.Topology is { HasUniformShape: false } || stageTp > 1

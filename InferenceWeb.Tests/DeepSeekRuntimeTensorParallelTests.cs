@@ -412,11 +412,43 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             Assert.True(runtime.Serving.LayerSplit.IsSupportedOn(b), $"{runtime.Id}: --layer-split on {b}");
             Assert.False(runtime.Serving.HybridParallel.IsSupportedOn(b), $"{runtime.Id}: the hybrid on {b}");
         }
-        var refused = Assert.ThrowsAny<NotSupportedException>(() => ModelBase.RequireMechanism(runtime,
-            TensorSharp.Models.Architecture.ServingMechanism.HybridParallel, BackendType.GgmlCuda, 2, flag: "--tp 2 with --layer-split 2"));
+        // The hybrid in one process (--layer-split 2 --tp 2) and over nodes (a node's stages of two GPUs: --layer-split with --tp
+        // and --tp-node-id / --tp-peers) are refused by the load planner, before any device memory, with the same reason.
+        var refused = Assert.ThrowsAny<NotSupportedException>(() => ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 2, null, 2, null));
         output.WriteLine(refused.Message);
         Assert.Contains(DeepSeek41Architecture.HybridNotValidated, refused.Message);
+        using (var node = new StagesOfTwoGpus())
+        {
+            var overNodes = Assert.ThrowsAny<NotSupportedException>(() => ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 2, node, 1, null));
+            output.WriteLine(overNodes.Message);
+            Assert.Contains(DeepSeek41Architecture.HybridNotValidated, overNodes.Message);
+        }
+        Assert.Equal(LoadPlacementMode.LayerSplit, ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 1, null, 4, null).Placement);
+        Assert.Equal(LoadPlacementMode.TensorParallel, ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 4, null, 1, null).Placement);
         Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.Bespoke, legacy.Serving.Implementation);
+    }
+
+    /// <summary>One node of a multi-node layer split whose stages are two-GPU tensor-parallel groups; never connects.</summary>
+    private sealed class StagesOfTwoGpus : ILayerSplitGroup
+    {
+        private readonly SimulatedDeviceGroup _devices = new(2);
+        public int NodeId => 0;
+        public int StageTensorParallel => 2;
+        public LayerSplitTopology Topology => new(new[] { 1, 1 }, new[] { 2, 2 }, new[] { 1L, 1L });
+        public int Degree => _devices.Degree;
+        public bool IsActive => false;
+        public int GlobalDegree => 4;
+        public int GlobalRankOffset => 0;
+        public int NodeCount => 2;
+        public IAllocator GetAllocator(int rank) => _devices.GetAllocator(rank);
+        public void AllReduce(Tensor[] tensors) => throw new NotSupportedException();
+        public void Synchronize() { }
+        public void Barrier() { }
+        public void BroadcastControl(int op, int[] payload) => throw new NotSupportedException();
+        public (int op, int[] payload) ReceiveControl() => throw new NotSupportedException();
+        public void Send(float[] buffer, int count, int destination) => throw new NotSupportedException();
+        public void Receive(float[] buffer, int count, int source) => throw new NotSupportedException();
+        public void Dispose() => _devices.Dispose();
     }
 
     /// <summary>A degree that does not divide the output groups is refused with the reason, not run.</summary>
