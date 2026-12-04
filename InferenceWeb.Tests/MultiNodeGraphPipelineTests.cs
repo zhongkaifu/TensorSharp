@@ -662,8 +662,8 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
     }
 
     /// <summary>The serving seam's V4.1 descriptor (eng/validation/DeepSeekRuntimeHost) declares the multi-node layer split (and
-    /// its hybrid) on ggml_cuda, the backend the real-weight smoke ran, and no other; multi-node tensor parallelism, which had no
-    /// real-weight run, is not declared. The legacy descriptor is unchanged.</summary>
+    /// its hybrid) and multi-node tensor parallelism on ggml_cuda, the backend the real-weight smoke ran, and no other. The legacy
+    /// descriptor is unchanged.</summary>
     [Fact]
     public void TheRuntimeDescriptorDeclaresMultiNodeOnGgmlCuda()
     {
@@ -671,10 +671,12 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         runtime.Validate();
         Assert.True(runtime.SupportsDistributedLayerSplit);
         Assert.Equal(new[] { BackendType.GgmlCuda }, runtime.DistributedLayerSplitBackends);
-        Assert.False(runtime.SupportsDistributedTensorParallel);
+        Assert.True(runtime.SupportsDistributedTensorParallel);
+        Assert.Equal(new[] { BackendType.GgmlCuda }, runtime.DistributedTensorParallelBackends);
         ModelBase.ValidateDistributedLayerSplit(runtime, BackendType.GgmlCuda);
+        ModelBase.ValidateDistributedTensorParallelism(runtime, BackendType.GgmlCuda);
         Assert.Throws<NotSupportedException>(() => ModelBase.ValidateDistributedLayerSplit(runtime, BackendType.Cuda));
-        Assert.Throws<NotSupportedException>(() => ModelBase.ValidateDistributedTensorParallelism(runtime, BackendType.GgmlCuda));
+        Assert.Throws<NotSupportedException>(() => ModelBase.ValidateDistributedTensorParallelism(runtime, BackendType.Cuda));
     }
 
     private static IPEndPoint[] Endpoints(int count)

@@ -1188,14 +1188,19 @@ ggml-cpu processes == one device's engine token for token with the same reuse; i
 not (a slot's device copy asked the mesh for other nodes' layers, f4f43b7f). Not covered: the hybrid and vision on GGML nodes
 (ggml-cpu has one device; the vision request runs on the managed lane only), DSpark across multi-node TP (refused).
 Real-weight multi-node smoke: two processes on one 4-GPU VM over TCP loopback; the VMs cannot reach each other, and the user
-kept that. V4.1 1017 UD-IQ2_XXS on ggml_cuda (VM1, tree b3cebb23, eng/validation/DeepSeek41DistributedProbe --family runtime):
-two nodes of two whole-layer stages (node 0 on GPUs 0-1, node 1 on GPUs 2-3) against `--layer-split 4` in one process - all 15
-logit vectors (a 22-token prefill, 4 decode steps, the prompt in 5-token chunks, 4 refills, a reset prefill) bit for bit, the
-same argmax at every step. Node 1 alone holds the Engram table (5f1b6e00; before it both nodes copied its 126 GiB). Not in the
-smoke: multi-node tensor parallelism (every node holds the Engram table; two copies do not fit one VM's 200 GB, so the
-serving-seam descriptor does not declare it, S8b-10) and the multi-node hybrid (its one-process control `--layer-split 2 --tp 2`
-fails at preload on four A40s, cudaMalloc out of memory in the rank graphs' residency, and the nodes' per-GPU footprint is the
-same). A relayed VM1 + VM2 attempt held one VM's GPU lock while waiting for the other's and was stopped (coordinator 12-03).
+kept that. V4.1 1017 UD-IQ2_XXS on ggml_cuda (VM1, eng/validation/DeepSeek41DistributedProbe --family runtime), node 0 on GPUs
+0-1 and node 1 on GPUs 2-3, each arm against one process on the same four GPUs; all 15 logit vectors of every arm (a 22-token
+prefill, 4 decode steps, the prompt in 5-token chunks, 4 refills, a reset prefill) bit for bit, the same argmax at every step:
+- whole-layer split, 2 nodes x 2 stages vs `--layer-split 4` (tree b3cebb23, and again on the scratch tree below);
+- tensor parallelism, 2 nodes x 2 ranks vs `--tp 4` (scratch tree s8bs: wip/dsv4-mn 049c6cb0 + wip/dsv4-mem dfb45f6c, the
+  merge 3ef07929/0a29a2e8 made, with the descriptor's declaration): host memory a node peak RSS 95.5 / 94.1 GiB (anon 73.9 /
+  73.9, file 43.1 / 43.6) against one process's 184.6 (anon 145.0, file 79.4); the Engram table is one shared file mapping
+  (S9's 5c6d2b61); the container's cgroup peaked at 186.3 GiB in both (page cache included);
+- the hybrid, 2 nodes x (one stage of 2 ranks) vs `--layer-split 2 --tp 2` (same scratch tree, S8's hybrid fix in): node RSS 99.1
+  / 90.2 GiB (anon 75.4 / 71.4) against 185.0 (anon 144.1); node 0, holding no Engram layer, loads no table (5f1b6e00).
+Before S9's mapping, every node copied the 126 GiB table into anonymous memory, and two copies did not fit the VM (TP was
+undeclared until this run). A relayed VM1 + VM2 attempt held one VM's GPU lock while waiting for the other's and was stopped
+(coordinator 12-03).
 
 ## 8. Decisions
 
@@ -1314,7 +1319,7 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S8b-7 | DSpark across a multi-node layer split: the drafter on node 0 (the last stage); the nodes vote the drafter's targets and bytes before the layer plan; verifies and speculating prompts run as graphs on every node | the drafter's cut rule, balance bytes and YOCO rule change the plan: a node that weighed them alone split the layers otherwise |
 | S8b-8 | The server's batched verify and its commit are slot ops; a slot step's drafter-feature shape is mirrored so workers capture alike | the replay plan reads the request's captures; mirroring the shape keeps every node's rows the same without a per-step collective |
 | S8b-9 | Speculation across multi-node tensor parallelism is refused by name (a documented gap) | the driver's drafter follows change its ranks' steps; mirroring them is not built (it hung before the refusal). The legacy refused it too: `ValidateLoad` refused `--draft-model` on any multi-node group ("does not mirror DSpark operations") and `TSGgml_Dsv4LoadModelDistributed` loaded no drafter, so DSpark across a multi-node layer split is new |
-| S8b-10 | V4.1's serving-seam descriptor declares the multi-node layer split (and its hybrid) on `ggml_cuda` only; multi-node tensor parallelism is not declared (coordinator decision 12-03) | declare only what the real-weight smoke ran (two processes on one VM: two copies of the 126 GiB Engram table do not fit it for TP); S10 carries it into the switched descriptor |
+| S8b-10 | V4.1's serving-seam descriptor declares the multi-node layer split (and its hybrid) and multi-node tensor parallelism on `ggml_cuda` only (coordinator decisions 12-03 / 12-04) | declare only what the real-weight smoke ran: two processes on one VM, every arm bit for bit its one-process control (TP once S9's Engram mapping let two nodes share the table); S10 carries it into the switched descriptor |
 
 **Taken in S8** (stage agent, for the coordinator's review):
 
