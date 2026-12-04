@@ -39,6 +39,9 @@ namespace TensorSharp.Models
         SharedExpertDown,
         /// <summary>A recurrent mixer's projections, laid out by the family (<c>ShardRecurrentLayer</c>).</summary>
         RecurrentMixer,
+        /// <summary>A table whose rows a family gathers by id (DeepSeek V4.1's Engram), split by rows: each rank gathers the rows
+        /// it holds (the family's <c>FamilyShardSpecs</c>).</summary>
+        GatheredTable,
     }
 
     /// <summary>Along which axis a weight splits over tensor-parallel ranks (D06).</summary>

@@ -432,8 +432,13 @@ namespace TensorSharp.Models
                 specs.Add(new WeightShardSpec(p + "ffn_gate_exps.bias", WeightRole.ExpertBias, l, WeightShardAxis.OutputRows, WeightStorage.ExpertBias));
                 specs.Add(new WeightShardSpec(p + "ffn_up_exps.bias", WeightRole.ExpertBias, l, WeightShardAxis.OutputRows, WeightStorage.ExpertBias));
             }
+            specs.AddRange(FamilyShardSpecs(stage));
             return specs;
         }
+
+        /// <summary>The family's own weights <paramref name="stage"/>'s ranks split (beyond the layers' projections and experts the
+        /// runtime names): DeepSeek V4.1's device-gathered Engram tables by rows. Default: none.</summary>
+        protected virtual IEnumerable<WeightShardSpec> FamilyShardSpecs(int stage) => Array.Empty<WeightShardSpec>();
 
         /// <summary>
         /// Shards <paramref name="specs"/> with the helper each storage and axis takes: the vectors, fused projections, expert

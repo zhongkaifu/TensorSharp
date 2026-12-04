@@ -2311,7 +2311,19 @@ namespace TensorSharp.Models
                         outputs.Captures[c] = EmitCaptureOutput(lead, h[0], request, layer);
                 if (TapDFlashFollow(lead, h[0], layer, walk.DFlashTargets, walk.DFlashTaps))
                     EmitDFlashFollow(lead, walk.DFlashTaps, walk.DFlash);
-                for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
+                // A prologue whose value the ranks hold in shares (EmitLayerProloguePartial): every share, then every sum.
+                for (int r = 0; r < ranks; r++) block[r] = walk.SumsPartials ? EmitLayerProloguePartial(steps[r], layer, h[r]) : -1;
+                if (block[0] >= 0)
+                {
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        if (block[r] < 0) throw new InvalidOperationException($"{Config.Architecture} layer {layer}: rank {r} has no share of the prologue's sum.");
+                        block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
+                    }
+                    for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r], block[r]);
+                }
+                else
+                    for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
                 if (_hasMixer[layer])
                 {
                     for (int r = 0; r < ranks; r++)
@@ -3341,6 +3353,18 @@ namespace TensorSharp.Models
 
         /// <summary>What a layer adds to the residual stream before its blocks (Flash Next's PLE); default none.</summary>
         protected virtual int EmitLayerPrologue(GraphStep step, int layer, int stream) => stream;
+
+        /// <summary>
+        /// On a tensor-parallel rank's step: the rank's share of a value the layer's prologue sums over the ranks (DeepSeek V4.1's
+        /// Engram rows, each rank gathering the table rows it holds and zeros for the others), or -1 for none (the default). The
+        /// runtime sums every rank's share (<see cref="GraphOp.AllReduce"/>, the ranks' shares emitted before any sum, as a block's
+        /// partials) and hands the sum to <see cref="EmitLayerPrologue(GraphStep, int, int, int)"/>; every rank returns one or none.
+        /// </summary>
+        protected virtual int EmitLayerProloguePartial(GraphStep step, int layer, int stream) => -1;
+
+        /// <summary>The layer's prologue given the ranks' summed shares <paramref name="summed"/> of
+        /// <see cref="EmitLayerProloguePartial"/>. Default: <see cref="EmitLayerPrologue(GraphStep, int, int)"/>.</summary>
+        protected virtual int EmitLayerPrologue(GraphStep step, int layer, int stream, int summed) => EmitLayerPrologue(step, layer, stream);
 
         /// <summary>The width of the residual stream between layers and stages (several streams of the
         /// hidden size where a family keeps hyper-connections).</summary>
