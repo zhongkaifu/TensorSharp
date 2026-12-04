@@ -1292,6 +1292,7 @@ namespace TensorSharp.Models
 
         private void ClearGraphCache()
         {
+            if (_graphCache.Count > 0) GraphCacheClears++;
             _graphEpoch++;
             DropDecodeReplay();
             OnGraphCacheCleared();
@@ -1307,6 +1308,28 @@ namespace TensorSharp.Models
 
         /// <summary>Steps that replayed a cached graph (tests check decode replays).</summary>
         internal int GraphReplays { get; private set; }
+
+        /// <summary>Times a non-empty graph cache was dropped whole (<see cref="ClearGraphCache"/>); with <see cref="GraphBuilds"/>,
+        /// what <see cref="ReportRequestGraphs"/> says for a request that lost its warm graphs.</summary>
+        internal int GraphCacheClears { get; private set; }
+
+        private int _reportedGraphBuilds, _reportedGraphClears;
+
+        /// <summary>
+        /// When <paramref name="requestId"/> ends: if the graph cache was dropped whole since the last request ended, one line
+        /// with the graphs built meanwhile. On a tight device the GGML executors' cache went with every slot freed for room
+        /// (their plans bind host addresses, which a new allocation can reuse), and each request then rebuilt 102-143 graphs at
+        /// 30-50 ms a build (V4.1 with the DSpark drafter on four A40s); quiet where the cache survives.
+        /// </summary>
+        private void ReportRequestGraphs(string requestId)
+        {
+            int builds = GraphBuilds - _reportedGraphBuilds, clears = GraphCacheClears - _reportedGraphClears;
+            _reportedGraphBuilds = GraphBuilds;
+            _reportedGraphClears = GraphCacheClears;
+            if (clears > 0)
+                Console.WriteLine($"  [{Config.Architecture}] {requestId}: the graph cache was dropped {clears} time(s) since the last " +
+                    $"request ended; {builds} graph(s) built meanwhile.");
+        }
 
         /// <summary>
         /// Run one step as a whole-forward graph. <paramref name="hidden"/> is the embedded rows

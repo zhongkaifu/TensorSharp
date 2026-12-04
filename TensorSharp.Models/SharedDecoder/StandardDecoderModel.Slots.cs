@@ -1123,6 +1123,7 @@ namespace TensorSharp.Models
         {
             if (_slots == null || string.IsNullOrEmpty(requestId)) return;
             if (!_slots.TryGetValue(requestId, out Slot slot)) return;
+            if (requestId[0] != '\u0001') ReportRequestGraphs(requestId);
             DropReplaysOf(slot.K, slot.Recurrent);
             if (string.Equals(_activeKey, requestId, StringComparison.Ordinal)) DropReplaysOf(_cacheK, _recurrentPrimary);
             if (string.Equals(_activeKey, requestId, StringComparison.Ordinal))
