@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
+using TensorSharp.Models.Architecture;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Speculative;
 using TensorSharp.Server;
@@ -48,9 +49,11 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
         string requested = quantized ? Path.Combine(directory, "model-00002-of-00002.safetensors") : directory;
         ModelBase.ValidateCheckpointFiles(requested);
         Assert.False(Directory.Exists(Path.Combine(_directory, "cache")));
-        Assert.True(Qwen4HuggingFaceCheckpoint.TryResolve(requested, out string modelDirectory, out string source));
-        Assert.Equal(directory, modelDirectory);
-        using GgufFile checkpoint = Qwen4HuggingFaceCheckpoint.Open(modelDirectory, source);
+        var snapshot = Assert.IsType<SafetensorsSnapshot>(ModelArchitectureRegistry.ResolveSafetensorsSnapshot(requested));
+        Assert.Equal(directory, snapshot.Directory);
+        Assert.Equal(Path.GetFullPath(requested), snapshot.Source);
+        Assert.Equal("qwen4exp", snapshot.Architecture.Id);
+        using GgufFile checkpoint = snapshot.Adapter.OpenLayout(snapshot.Directory, snapshot.Source);
 
         Assert.Equal("qwen4exp", checkpoint.GetString("general.architecture"));
         Assert.Equal(quantized ? 3u : 2u, checkpoint.GetUint32("qwen4exp.block_count"));
@@ -102,7 +105,7 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
 
         string cache = Assert.Single(Directory.EnumerateFiles(Path.Combine(_directory, "cache")));
         DateTime cacheTime = File.GetLastWriteTimeUtc(cache);
-        using GgufFile reopened = Qwen4HuggingFaceCheckpoint.Open(modelDirectory, source);
+        using GgufFile reopened = snapshot.Adapter.OpenLayout(snapshot.Directory, snapshot.Source);
         Assert.Equal(cacheTime, File.GetLastWriteTimeUtc(cache));
         Assert.Equal(checkpoint.ReadTensorData(gate), reopened.ReadTensorData(reopened.Tensors[gate.Name]));
     }

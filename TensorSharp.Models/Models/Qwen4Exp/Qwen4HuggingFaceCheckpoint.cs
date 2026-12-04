@@ -32,32 +32,7 @@ internal sealed partial class Qwen4HuggingFaceCheckpoint
 
     private Qwen4HuggingFaceCheckpoint(SafetensorsModel weights) => _weights = weights;
 
-    internal static bool TryResolve(string path, out string directory, out string source)
-    {
-        directory = null;
-        source = null;
-        if (Directory.Exists(path))
-        {
-            directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-            source = directory;
-            if (!File.Exists(Path.Combine(directory, "config.json")))
-                throw new InvalidDataException($"Hugging Face model directory '{directory}' is missing config.json.");
-        }
-        else if (path != null && (path.EndsWith(".safetensors.index.json", StringComparison.OrdinalIgnoreCase)
-                            || path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase)))
-        {
-            directory = Path.GetDirectoryName(Path.GetFullPath(path));
-            if (!File.Exists(Path.Combine(directory, "config.json"))) return false;
-            source = Path.GetFullPath(path);
-        }
-        else return false;
-
-        using var config = ReadJson(Path.Combine(directory, "config.json"));
-        if (Text(config.RootElement, "model_type") is "qwen4_moe" or "qwen4_exp") return true;
-        if (!Directory.Exists(path) && !source.EndsWith(".index.json", StringComparison.OrdinalIgnoreCase)) return false;
-        throw new NotSupportedException($"Unsupported Hugging Face model_type '{Text(config.RootElement, "model_type")}'. " +
-            "TensorSharp's Hugging Face decoder loader supports Qwen4 MoE.");
-    }
+    internal static bool RecognizesConfig(JsonElement config) => Text(config, "model_type") is "qwen4_moe" or "qwen4_exp";
 
     internal static void ValidateFiles(string directory, string source)
     {

@@ -4161,8 +4161,8 @@ namespace TensorSharp.Models
         private static ModelBase CreateCore(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
             string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
         {
-            if (Qwen4HuggingFaceCheckpoint.TryResolve(ggufPath, out string directory, out string source))
-                return CreateQwen4HuggingFace(directory, source, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree);
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+                return CreateSafetensorsSnapshot(snapshot, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion);
 
             // A safetensors model file (a diffusion family's denoiser in its original tensor names, such as
             // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it from the header
@@ -4188,19 +4188,22 @@ namespace TensorSharp.Models
             return model;
         }
 
-        private static ModelBase CreateQwen4HuggingFace(string directory, string source, BackendType backend, int tpDegree,
-            ITensorParallelGroup tpGroup, string draftModelPath, int layerSplitDegree)
+        private static ModelBase CreateSafetensorsSnapshot(SafetensorsSnapshot snapshot, BackendType backend, int tpDegree,
+            ITensorParallelGroup tpGroup, string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
         {
-            if (backend == BackendType.Mlx) throw new NotSupportedException(Qwen4ExpArchitecture.MlxRefusal);
-            GgufFile checkpoint = Qwen4HuggingFaceCheckpoint.Open(directory, source);
+            var adapter = snapshot.Adapter;
+            var architecture = snapshot.Architecture;
+            adapter.ValidateBackend?.Invoke(backend);
+            GgufFile checkpoint = adapter.OpenLayout(snapshot.Directory, snapshot.Source);
             try
             {
-                var architecture = Qwen4ExpArchitecture.Descriptor;
                 ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree, checkpoint.Tensors.Keys);
                 foreach (string note in plan.Notes) Console.WriteLine(note);
                 if (plan.ExpertOffloadNote != null) Console.Error.WriteLine(plan.ExpertOffloadNote);
-                var model = new Qwen4ExpRuntimeModel(source, backend, draftModelPath, plan.LayerSplitDegree, plan.TpDegree,
-                    tpGroup, checkpoint);
+                var context = new ModelCreateContext(snapshot.Source, backend, checkpoint, plan.TpDegree, tpGroup,
+                    draftModelPath, plan.LayerSplitDegree) { Diffusion = diffusion };
+                architecture.ApplyNativeTunables?.Invoke(context);
+                ModelBase model = adapter.CreateModel(context, checkpoint);
                 checkpoint = null; // the runtime keeps the physical tensor mappings for its lifetime
                 try
                 {
@@ -4216,9 +4219,9 @@ namespace TensorSharp.Models
         /// <summary>Validate the model's physical headers without allocating a backend or materializing weights.</summary>
         public static void ValidateCheckpointFiles(string path)
         {
-            if (Qwen4HuggingFaceCheckpoint.TryResolve(path, out string directory, out string source))
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(path) is { } snapshot)
             {
-                Qwen4HuggingFaceCheckpoint.ValidateFiles(directory, source);
+                snapshot.Adapter.ValidateFiles(snapshot.Directory, snapshot.Source);
                 return;
             }
             if (ModelArchitectureRegistry.ResolveSafetensors(path) != null) return;
@@ -4230,9 +4233,9 @@ namespace TensorSharp.Models
         /// execution before callers allocate GPU ranks or connect to peer nodes.</summary>
         public static void ValidateDistributedTensorParallelism(string ggufPath, BackendType backend)
         {
-            if (Qwen4HuggingFaceCheckpoint.TryResolve(ggufPath, out _, out _))
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
             {
-                ValidateDistributedTensorParallelism(Qwen4ExpArchitecture.Descriptor, backend);
+                ValidateDistributedTensorParallelism(snapshot.Architecture, backend);
                 return;
             }
             if (ModelArchitectureRegistry.ResolveSafetensors(ggufPath) is { } claimed)
@@ -4267,9 +4270,9 @@ namespace TensorSharp.Models
         /// <summary>Reject unavailable stage executors before allocating GPUs or connecting peers.</summary>
         public static void ValidateDistributedLayerSplit(string ggufPath, BackendType backend)
         {
-            if (Qwen4HuggingFaceCheckpoint.TryResolve(ggufPath, out _, out _))
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
             {
-                ValidateDistributedLayerSplit(Qwen4ExpArchitecture.Descriptor, backend);
+                ValidateDistributedLayerSplit(snapshot.Architecture, backend);
                 return;
             }
             if (ModelArchitectureRegistry.ResolveSafetensors(ggufPath) is { } claimed)
