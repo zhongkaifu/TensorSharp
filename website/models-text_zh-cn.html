@@ -37,35 +37,12 @@ dotnet run --project TensorSharp.Server.Host -c Release --no-build -- --model mo
   <p>Apple Silicon 请省略 CUDA 环境变量并使用 <code>ggml_metal</code>；受支持的 Windows/Linux Vulkan GPU 请改为请求 <code>TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON</code> 并使用 <code>ggml_vulkan</code>。图像、视频或音频输入还需运行 <code>hf download ggml-org/gemma-4-E4B-it-GGUF mmproj-gemma-4-E4B-it-Q8_0.gguf --local-dir models</code>，并传入 <code>--mmproj models/mmproj-gemma-4-E4B-it-Q8_0.gguf</code>。服务端浏览器界面位于 <code>http://localhost:5000/</code>，存活检查为 <code>/health</code>。Windows PowerShell 与完整平台语法见<a href="getting-started_zh-cn.html#e4b-fast-lane">快速开始</a>。</p>
 
   <h3 id="deepseek41">DeepSeek V4.1 Flash 1017（文本、图像/视频、思考、工具）</h3>
-  <p>DeepSeek V4.1 有独立的计算图，包含压缩注意力、索引器、超连接与内嵌 Engram 特征，并不是把 V4 权重改名。最新选取的转换为 <code>unsloth/DeepSeek-V4.1-Flash-1017-GGUF</code>，<strong>UD-IQ2_XXS、六个分片</strong>，Hugging Face 修订 <code>60ad3651</code>。准确文件名、转换资格、启动设置与后端局限见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/deepseek41_zh-cn.md">当前模型卡</a>，不要套用旧检查点的数字。</p>
+  <p>DeepSeek V4.1 有独立的计算图，包含压缩注意力、索引器、超连接与内嵌 Engram 特征，并不是把 DeepSeek V4 权重改名（DeepSeek V4 支持已于 2026-12-04 移除，<code>deepseek4</code> GGUF 在加载时会被拒绝）。最新选取的转换为 <code>unsloth/DeepSeek-V4.1-Flash-1017-GGUF</code>，<strong>UD-IQ2_XXS、六个分片</strong>，Hugging Face 修订 <code>60ad3651</code>。准确文件名、转换资格、启动设置与后端局限见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/deepseek41_zh-cn.md">当前模型卡</a>，不要套用旧检查点的数字。</p>
   <p><code>ggml_cuda</code> 是服务后端；<code>--tp N</code> 与 <code>--layer-split N</code> 是不同的本地放置模式，吞吐取决于检查点与互连。托管 <code>cpu</code> 执行器属于正确性与可移植性路径，其 PyTorch 参照门槛覆盖小型合成模型，不构成完整检查点的 CPU 质量资格。图像与视频需要匹配的视觉伴随模型；音频会被拒绝。</p>
   <p><strong>2026-10-22–23 在五张 A40 上的记录：</strong>约 1.8K token 提示下，TP5 精确 prefill 为 563.9 tok/s，对照 llama.cpp 按层切分 174.6（3.23×）；默认近似 YOCO 路径为 960.5（5.50×）。上下文 32,768、并发 1、输出 256 token、贪心采样并关闭思考，预热后三次取中位数。这是内部 prefill 计时，不是客户端 TTFT。近似执行存在实测质量代价：困惑度为近似 2.4978、精确 2.4811、llama.cpp 2.4697。<a href="benchmarks_zh-cn.html#deepseek41">两种提示长度、精确/近似结果与局限 →</a></p>
 
-  <h3 id="deepseek4">DeepSeek V4 Flash（284B MoE，文本、思考、工具、DSpark）</h3>
-  <p>一个 284B 的专家混合模型，配备 128 token 的原始滑动窗口加块压缩注意力（官方宣称 1M 上下文）。它<em>不</em>走通用的逐算子前向：TensorSharp 通过三套专属的整模型执行器之一运行它 —— <code>--backend cuda</code>（Direct CUDA，不依赖 ggml）、<code>--backend ggml_cuda</code> / <code>ggml_vulkan</code>（原生 ggml），以及 <code>--backend cpu</code>（100% 纯 C#，零原生依赖）。GPU 执行器通过 <code>--layer-split N</code> 将整层放到 N 张本地 GPU，让大于单卡显存的模型也能运行。未配置放置方式时默认单设备；CPU 执行器从映射分片流式读取权重。</p>
-  <pre data-lang="bash"><code># Q8 档位约需 160 GB 权重 —— 显存不足时改用更小的量化子目录
-hf download unsloth/DeepSeek-V4-Flash-0731-GGUF --include "UD-Q8_K_XL/*" --local-dir models
-hf download bleysg/DeepSeek-V4-Flash-DSpark-drafter-GGUF DSpark-drafter-Q2K-Q8-0731.gguf --local-dir models
-
-# 普通 decode —— --model 指向第一个分片
-dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
-    --model models/UD-Q8_K_XL/DeepSeek-V4-Flash-0731-UD-Q8_K_XL-00001-of-00005.gguf \
-    --backend ggml_cuda --layer-split 4 --input prompt.txt --max-tokens 200
-
-# DSpark 块级投机解码（decode 约 1.3-1.4×，以贪心采样实测）
-dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
-    --model models/UD-Q8_K_XL/DeepSeek-V4-Flash-0731-UD-Q8_K_XL-00001-of-00005.gguf \
-    --backend ggml_cuda --layer-split 4 --draft-model models/DSpark-drafter-Q2K-Q8-0731.gguf \
-    --input prompt.txt --max-tokens 200 --temperature 0
-
-# 通过 HTTP 服务，4 张 GPU，开启投机
-dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll \
-    --model models/UD-Q8_K_XL/DeepSeek-V4-Flash-0731-UD-Q8_K_XL-00001-of-00005.gguf \
-    --backend ggml_cuda --layer-split 4 --draft-model models/DSpark-drafter-Q2K-Q8-0731.gguf</code></pre>
-  <p>DSpark 每步起草一整<em>块</em> token，主干用一次批量前向验证整块，因此贪心输出保持不变。无论在 CLI 还是服务端，每一行验证都用本次运行或该请求自己的采样器抽取，因此可与任意采样设置组合；使用重复 / 存在 / 频率惩罚时接受率会下降，因为起草的整块不经过惩罚。详见 <a href="advanced_zh-cn.html#dspark">DSpark 投机解码</a>。</p>
-
   <h3 id="glm">GLM 5.x（744B-A40B MoE，文本、思考、工具）</h3>
-  <p>一个 744B 的混合专家模型——256 个路由专家 top-8 加一个共享专家——建立在 <strong>DeepSeek 稀疏注意力</strong>之上：带权重吸收的多头潜在注意力（MLA），使得缓存每 token 每层只占一行 576 宽的数据，再加上一个"lightning indexer"决定每个 query 可以看到哪些历史 token（自报 1M 上下文）。与 DeepSeek V4 一样，它不走通用的逐算子前向：<code>--backend ggml_cuda</code> / <code>ggml_vulkan</code> / <code>ggml_cpu</code> / <code>ggml_metal</code> 走原生整模型 ggml 执行器，在 CUDA 或 Vulkan 上通过 <code>--layer-split N</code> 将 226 GiB 权重按层放到 N 张本地 GPU（默认单设备）；而 <code>--backend cpu</code>（100% 纯 C#、无原生依赖）与 <code>--backend cuda</code> 走托管逐算子路径。MLX 跑不了它。多分片 GGUF 由 <code>GgufFile</code> 自己读取，所以 <code>--model</code> 指向第一片即可。下面的命令面向 GLM-5.2；<strong>GLM-5.3</strong>（非 Flash）共用同一条 <code>glm-dsa</code> 加载路径，其配方在其后单独给出。</p>
+  <p>一个 744B 的混合专家模型——256 个路由专家 top-8 加一个共享专家——建立在 <strong>DeepSeek 稀疏注意力</strong>之上：带权重吸收的多头潜在注意力（MLA），使得缓存每 token 每层只占一行 576 宽的数据，再加上一个"lightning indexer"决定每个 query 可以看到哪些历史 token（自报 1M 上下文）。与 DeepSeek V4.1 一样，它不走通用的逐算子前向：<code>--backend ggml_cuda</code> / <code>ggml_vulkan</code> / <code>ggml_cpu</code> / <code>ggml_metal</code> 走原生整模型 ggml 执行器，在 CUDA 或 Vulkan 上通过 <code>--layer-split N</code> 将 226 GiB 权重按层放到 N 张本地 GPU（默认单设备）；而 <code>--backend cpu</code>（100% 纯 C#、无原生依赖）与 <code>--backend cuda</code> 走托管逐算子路径。MLX 跑不了它。多分片 GGUF 由 <code>GgufFile</code> 自己读取，所以 <code>--model</code> 指向第一片即可。下面的命令面向 GLM-5.2；<strong>GLM-5.3</strong>（非 Flash）共用同一条 <code>glm-dsa</code> 加载路径，其配方在其后单独给出。</p>
   <pre data-lang="bash"><code># UD-IQ2_XXS 这一档约 226 GiB（6 个分片）——想要更大或更小可换一个量化目录
 hf download unsloth/GLM-5.2-GGUF --include "UD-IQ2_XXS/*" --local-dir models
 
@@ -325,13 +302,12 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/di
   <p>通过 <a href="cli_zh-cn.html#examples">CLI</a>（<code>--image</code>、<code>--video</code>、<code>--audio</code>、<code>--pdf</code>）、<a href="server_zh-cn.html#webui">Web UI</a> 上传，或 <a href="http-api_zh-cn.html">HTTP API</a>（Ollama 用 base64 <code>images</code> 数组，OpenAI 用 <code>image_url</code> data URI）发送文件。数字版 PDF 会提取完整文本层并内联到提示中；扫描版 PDF 会转换为页面图像，需要支持视觉的模型。CLI 的 <code>--pdf</code> 仅用于一次性模式；CLI 与 Web UI 上传都由 <code>TS_PDF_MAX_PAGES</code> 限制页数（默认读取全部页）。</p>
 
   <h2 id="thinking">思考 / 推理模式</h2>
-  <p>具备思考能力的模型（Qwen 3.5/3.6、Qwen 3.8 Flash Next、Gemma 4、GPT OSS、Nemotron-H、DeepSeek V4、DeepSeek V4.1、GLM 5.x、Muse-Glimmer、Muse Spark、MiniMax-M3.1）会在最终答案前产生结构化的思维链。思考内容与可见回复分离，便于客户端显示或隐藏。</p>
+  <p>具备思考能力的模型（Qwen 3.5/3.6、Qwen 3.8 Flash Next、Gemma 4、GPT OSS、Nemotron-H、DeepSeek V4.1、GLM 5.x、Muse-Glimmer、Muse Spark、MiniMax-M3.1）会在最终答案前产生结构化的思维链。思考内容与可见回复分离，便于客户端显示或隐藏。</p>
   <ul>
     <li><strong>Qwen 3.5/3.6 / Nemotron-H</strong> —— <code>&lt;think&gt;…&lt;/think&gt;</code> 标签。关闭思考时，Nemotron-H Reasoning-128K 有时会在已闭合的 <code>&lt;think&gt;&lt;/think&gt;</code> 之后继续推理并自己写出 <code>&lt;/think&gt;</code>。若它从回复的前 2,048 个字符之内开始，这段文本会作为推理上报，而不是作为答案；更晚出现的闭合被当作答案文本，推理和字面的 <code>&lt;/think&gt;</code> 因此留在答案中，这是已知限制（<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/nemotron_zh-cn.md#12-输出解析器与聊天模板">详情</a>）。</li>
     <li><strong>Qwen 3.8 Flash Next</strong> —— 同样是 <code>&lt;think&gt;…&lt;/think&gt;</code> 标签，开关方式也相同：关闭思考时，发布的模板会渲染一个已闭合的空 <code>&lt;think&gt;&lt;/think&gt;</code> 块。</li>
     <li><strong>Gemma 4</strong> —— <code>&lt;|channel&gt;thought …&lt;channel|&gt;</code> 标签。</li>
     <li><strong>GPT OSS</strong> —— Harmony 格式：<code>&lt;|channel|&gt;analysis</code> 用于思考，<code>&lt;|channel|&gt;final</code> 用于答案。</li>
-    <li><strong>DeepSeek V4</strong> —— <code>&lt;think&gt;…&lt;/think&gt;</code> 标签；不显式开启思考时聊天模板会立即闭合该块，因此推理是按需启用的。</li>
     <li><strong>DeepSeek V4.1</strong> —— 同样的标签，但带有训练过的收尾转换：达到 <code>TS_THINKING_BUDGET</code> 时模型输出 <code>&lt;/think&gt;</code>，并在原有 <code>max_tokens</code> 之内写完答案。当输出额度不少于 512 token 时，预算默认取 75%。</li>
     <li><strong>GLM 5.x</strong> —— 同样是 <code>&lt;think&gt;…&lt;/think&gt;</code> 标签，也是按需开启：加 <code>--think</code> 会补上 <code>Reasoning Effort: Max</code> 系统行并留下一个未闭合的块由模型自己收尾，不加时提示里写的是空的 <code>&lt;think&gt;&lt;/think&gt;</code>。历史轮次的思考内容始终不会带进提示。<strong>GLM-5.3-Flash 则始终思考</strong>：系统行将 <code>reasoning_effort: "low"</code> / <code>"high"</code> 映射为 <code>Low</code> / <code>High</code>，省略或指定 <code>"medium"</code> 时使用 <code>Max</code>，生成提示总是打开 <code>&lt;think&gt;</code>，历史轮次的思考内容也会保留。</li>
     <li><strong>Muse-Glimmer</strong> —— 聊天模板输出的 <code>assistant to=self</code> 推理通道。</li>
@@ -349,8 +325,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/di
     <li><strong>Gemma 4</strong> —— <code>&lt;|tool_call&gt;call:function_name{args}&lt;tool_call|&gt;</code></li>
     <li><strong>GPT OSS (Harmony)</strong> —— 工具以 TypeScript 命名空间声明；调用在 commentary 通道发出。</li>
     <li><strong>MiniMax-M3.1</strong> —— 命名空间 XML：<code>]&lt;]minimax[&gt;[&lt;tool_call&gt;</code> 内每次调用一个 <code>&lt;invoke name="…"&gt;</code>，每个参数一个元素，按声明的 schema 推断类型。在 <code>/v1/chat/completions</code> 上，<code>tool_choice</code> 为 <code>required</code> 或指定函数时在 <code>&lt;/mm:think&gt;</code> 之后由语法强制，<code>parallel_tool_calls: false</code> 只允许一次调用。</li>
-    <li><strong>DeepSeek V4.1</strong> —— <em>带空格的</em> DSML（<code>&lt;｜DSML｜ calls&gt;</code>），与 V4 不带空格的格式不兼容。在 <code>/v1/chat/completions</code> 上，请求级语法在 token 层面强制约束声明的工具：<code>tool_choice</code> 的 auto / required / none / 指定函数，以及 <code>parallel_tool_calls: false</code> 都会被遵守；不支持的 schema 断言在生成前以 HTTP 400 拒绝。</li>
-    <li><strong>DeepSeek V4</strong> —— DSML 标记：系统提示词负责讲解语法并携带每个函数的 JSON schema，模型以 <code>&lt;｜DSML｜tool_calls&gt;&lt;｜DSML｜invoke name="NAME"&gt;&lt;｜DSML｜parameter name="key" string="true|false"&gt;value&lt;/｜DSML｜parameter&gt;…</code> 作答。</li>
+    <li><strong>DeepSeek V4.1</strong> —— <em>带空格的</em> DSML（<code>&lt;｜DSML｜ calls&gt;</code>），不是已移除的 DeepSeek V4 的无空格格式。在 <code>/v1/chat/completions</code> 上，请求级语法在 token 层面强制约束声明的工具：<code>tool_choice</code> 的 auto / required / none / 指定函数，以及 <code>parallel_tool_calls: false</code> 都会被遵守；不支持的 schema 断言在生成前以 HTTP 400 拒绝。</li>
     <li><strong>GLM 5.x</strong> —— 逐参数标签的 XML：<code>&lt;tool_call&gt;NAME&lt;arg_key&gt;k&lt;/arg_key&gt;&lt;arg_value&gt;v&lt;/arg_value&gt;…&lt;/tool_call&gt;</code>。函数名以裸文本紧跟在开标签之后，每个参数自成一组键值对；模板里用 <code>tojson</code> 渲染过的值会被解析回数字、数组与对象。</li>
     <li><strong>Muse-Glimmer</strong> —— 聊天模板声明的 ATEM XML 标记；解析器会把调用提取成同样的结构化 <code>tool_calls</code>。</li>
     <li><strong>Muse Spark</strong> —— 同样的 ATEM XML 调用，按 <code>to=</code> 接收方头部路由，另有一个 commentary 通道。</li>

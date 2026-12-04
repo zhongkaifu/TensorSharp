@@ -79,7 +79,6 @@ for lane in "${LANES[@]}"; do
             check self-ggml_cpu-yoco "FullyQualifiedName~LegacyOnGgmlCpuReproduces" TS_TEST_GGML_BACKEND=cpu
             check self-ggml_cpu-exact "FullyQualifiedName~LegacyOnGgmlCpuReproduces" TS_TEST_GGML_BACKEND=cpu TS_DSV41_YOCO_KEEP=0 ;;
         ggml_metal)
-            check self-ggml_metal-v4 "FullyQualifiedName~LegacyV4OnGgmlMetalReproduces" TS_TEST_GGML_BACKEND=cpu
             check self-ggml_metal-v41-yoco "FullyQualifiedName~LegacyV41OnGgmlMetalReproduces" TS_TEST_GGML_BACKEND=cpu TS_DSV41_ALLOW_NON_CUDA_GPU=1
             check self-ggml_metal-v41-exact "FullyQualifiedName~LegacyV41OnGgmlMetalReproduces" TS_TEST_GGML_BACKEND=cpu TS_DSV41_ALLOW_NON_CUDA_GPU=1 TS_DSV41_YOCO_KEEP=0 ;;
         *) echo "(no self-check written for ${lane} yet)" ;;

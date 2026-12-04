@@ -446,10 +446,13 @@ namespace TensorSharp.Graph
     /// that run a kernel (not a view, reshape, permute or transpose), and the leaves besides the inputs that every run copies to
     /// the device and back (ggml: states and weights placed in the graph's compute memory) with their bytes.
     /// </summary>
+    /// <param name="ComputeBytes">The device bytes the plan keeps for its intermediates between runs (a replayable GGML graph's own
+    /// compute allocator; 0 where unknown): the decoder's graph cache bounds its device memory by them.</param>
     public readonly record struct GraphPlanCensus(long Nodes, long Kernels, long LeafUploads, long LeafUploadBytes, long LeafDownloads,
-        long LeafDownloadBytes);
+        long LeafDownloadBytes, long ComputeBytes = 0);
 
-    /// <summary>A plan that reports its <see cref="GraphPlanCensus"/>. Read only by censuses: nothing the runtime decides.</summary>
+    /// <summary>A plan that reports its <see cref="GraphPlanCensus"/>. Read by censuses, and its compute bytes by the decoder's graph
+    /// cache (nothing else the runtime decides).</summary>
     public interface IGraphPlanCensus
     {
         /// <summary>One run's census, or null where the plan does not know it yet (a graph built on its first run).</summary>

@@ -105,7 +105,7 @@ public sealed class DeepSeek41VideoRequestTests : IDisposable
     {
         var uploads = new UploadStoragePolicy(_directory);
         using var json = Request("data:video/mp4;base64,AQID", "\"fps\":1,\"max_frames\":3");
-        Assert.Throws<JsonException>(() => ChatMessageParser.ParseOpenAI(json.RootElement, uploads, architecture: "deepseek4"));
+        Assert.Throws<JsonException>(() => ChatMessageParser.ParseOpenAI(json.RootElement, uploads, architecture: "gptoss"));
         Assert.Empty(_decoder.Requested);
     }
 

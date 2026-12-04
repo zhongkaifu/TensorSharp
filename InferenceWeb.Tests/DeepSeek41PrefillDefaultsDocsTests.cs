@@ -153,8 +153,6 @@ public class DeepSeek41PrefillDefaultsDocsTests
         Assert.Equal(256, DeepSeek4Model.ResolveNativeUbatch(true, BackendType.GgmlCpu, null, out _));
         Assert.Equal(256, DeepSeek4Model.ResolveNativeUbatch(true, BackendType.Cpu, null, out _));
         Assert.Equal(256, DeepSeek4Model.ResolveNativeUbatch(true, BackendType.Cuda, null, out _));
-        Assert.Equal(1024, DeepSeek4Model.ResolveNativeUbatch(false, BackendType.GgmlCuda, null, out _));
-        Assert.Equal(512, DeepSeek4Model.ResolveNativeUbatch(false, BackendType.Cpu, null, out _));
 
         string en = Row(Read("docs", "env_var_feature_matrix.md"), "TS_DSV4_UBATCH", "env_var_feature_matrix.md");
         string zh = Row(Read("docs", "env_var_feature_matrix_zh-cn.md"), "TS_DSV4_UBATCH", "env_var_feature_matrix_zh-cn.md");
@@ -164,8 +162,6 @@ public class DeepSeek41PrefillDefaultsDocsTests
         {
             Assert.Contains("[dsv4] prefill ubatch: N (auto; ...)", row);
             Assert.Contains("`256`", row);
-            Assert.Contains("`1024`", row);
-            Assert.Contains("`512`", row);
         }
         Assert.Contains("V4.1: auto on ggml GPU backends", en);
         Assert.Contains("used verbatim", en);

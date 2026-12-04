@@ -32,8 +32,8 @@ namespace TensorSharp.Models
     /// <c>ffn_gate_tid2eid[token]</c>), weights the picked scores renormalized and scaled by <c>expert_weights_scale</c>,
     /// SwiGLU clamped at <c>swiglu_clamp_exp</c> / <c>swiglu_clamp_shexp</c>, plus the shared expert.</item>
     /// </list>
-    /// Until the switch (stage S10) the descriptor builds the legacy model; tests build this one through
-    /// <see cref="DeepSeek4Architecture.CreateRuntimeModel"/>.
+    /// V4 left the project (D16): V4.1 (<see cref="DeepSeek41RuntimeModel"/>) is the one family built on this class; until the switch
+    /// (stage S10) its descriptor builds the legacy model and tests build it through <see cref="DeepSeek41Architecture.CreateRuntimeModel"/>.
     /// </summary>
     internal partial class DeepSeek4RuntimeModel : StandardDecoderModel
     {
@@ -72,32 +72,6 @@ namespace TensorSharp.Models
         private protected readonly Dictionary<string, float[]> _hcScales = new();
         // A block's pre and post gate scales a column ([hc] of scale[0], [hc] of scale[1]), made once.
         private readonly Dictionary<string, float[]> _hcGateScales = new();
-
-        internal DeepSeek4RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1, string draftModelPath = null)
-            : this(ggufPath, backend, "deepseek4", tpDegree, tpGroup, layerSplitDegree)
-        {
-            int layers = Config.NumLayers;
-            Refuse(Enumerable.Range(0, layers).FirstOrDefault(l => _ratios[l] is not (0 or CsaRatio or HcaRatio), -1) is var bad and >= 0
-                    ? $"compress ratio {_ratios[bad]} on layer {bad} (V4 has 0, {CsaRatio} and {HcaRatio})"
-                : _ratios.Take(layers).Contains(CsaRatio) && (_indexerHeads <= 0 || _indexerDim < _ropeDims || _indexerTopK <= 0)
-                    ? $"a lightning indexer of {_indexerHeads} heads of {_indexerDim} and top-k {_indexerTopK}"
-                : null);
-            int csa = _ratios.Take(layers).Count(r => r == CsaRatio), hca = _ratios.Take(layers).Count(r => r == HcaRatio);
-            Console.WriteLine($"Model: {Config.Architecture} ({Family}), Layers={layers} ({csa} CSA, {hca} HCA, {layers - csa - hca} raw), " +
-                $"Hidden={Config.HiddenSize}, Heads={Config.NumHeads} of {_headDim} (one K=V head), q rank {_qLora}, output " +
-                $"{_oGroups} groups of rank {_oLora}, Vocab={Config.VocabSize}");
-            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"  Hyper-connections: {_hc} streams, Sinkhorn {_sinkhornIters}, eps {_hcEps}; window {_window}; indexer " +
-                $"{_indexerHeads} heads of {_indexerDim}, top-k {_indexerTopK}; rotary {_ropeDims} dims (raw base {Config.RopeBase}, " +
-                $"compressed base {_compressBase}{(_yarnFactor > 0 ? $", YaRN x{_yarnFactor}" : "")}); hash-routed layers {_hashLayers}"));
-
-            // A drafter named for this load attaches after the placement, on the head's stage: the plan reserves it there.
-            PlanPendingDraftModel(draftModelPath);
-            InitializeDecoder(_headDim, _headDim, DecoderFingerprint());
-            AttachDraftModel(draftModelPath);
-            ClearPendingDraftModel();
-        }
 
         /// <summary>
         /// What V4 and V4.1 read alike: the architecture, the hyper-connections, the one K=V head, the low-rank query and

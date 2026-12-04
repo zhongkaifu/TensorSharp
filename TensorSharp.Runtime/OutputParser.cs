@@ -2246,46 +2246,31 @@ namespace TensorSharp.Runtime
     }
 
     // ========================================================================
-    // DeepSeek V4 Parser: <think>...</think> for reasoning, and DSML markup for
-    // tool calls:
-    //     <｜DSML｜tool_calls>
-    //     <｜DSML｜invoke name="get_weather">
-    //     <｜DSML｜parameter name="city" string="true">Paris</｜DSML｜parameter>
-    //     </｜DSML｜invoke>
-    //     </｜DSML｜tool_calls>
+    // DeepSeek V4.1's DSML parser (the base of DeepSeek41OutputParser): <think>...</think>
+    // for reasoning, and spaced DSML markup for tool calls:
+    //     <｜DSML｜ calls>
+    //     <｜DSML｜ invoke name="get_weather">
+    //     <｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>
+    //     </｜DSML｜ invoke>
+    //     </｜DSML｜ calls>
     // `string="true"` means the value is the raw text between the tags; anything
     // else is JSON. Multiple <invoke> blocks in one call block are parallel calls.
+    // (DeepSeek V4's unspaced `tool_calls` form went with V4's support, 2026-12-04.)
     // ========================================================================
 
-    public class DeepSeek4OutputParser : IOutputParser
+    public abstract class DeepSeek4OutputParser : IOutputParser
     {
         private enum State { Content, Thinking, ToolCalls }
 
         private const string ThinkOpen = "<think>";
         private const string ThinkClose = "</think>";
         private const string Dsml = "｜DSML｜";
-        private readonly string CallsOpen;
-        private readonly string CallsClose;
-        private readonly string _invokeOpen;
-        private readonly string _invokeClose;
-        private readonly string _paramOpen;
-        private readonly string _paramClose;
-        private readonly bool _deepSeek41;
+        private const string CallsOpen = "<" + Dsml + " calls>";
+        private const string CallsClose = "</" + Dsml + " calls>";
+        private const string InvokeOpen = "<" + Dsml + " invoke name=\"";
+        private const string InvokeClose = "</" + Dsml + " invoke>";
 
-        public DeepSeek4OutputParser() : this(false) { }
-
-        protected DeepSeek4OutputParser(bool deepSeek41)
-        {
-            _deepSeek41 = deepSeek41;
-            string space = deepSeek41 ? " " : "";
-            string calls = deepSeek41 ? " calls" : "tool_calls";
-            CallsOpen = "<" + Dsml + calls + ">";
-            CallsClose = "</" + Dsml + calls + ">";
-            _invokeOpen = "<" + Dsml + space + "invoke name=\"";
-            _invokeClose = "</" + Dsml + space + "invoke>";
-            _paramOpen = "<" + Dsml + space + "parameter name=\"";
-            _paramClose = "</" + Dsml + space + "parameter>";
-        }
+        private protected DeepSeek4OutputParser() { }
 
         private State _state;
         private readonly StringBuilder _buffer = new();
@@ -2431,97 +2416,30 @@ namespace TensorSharp.Runtime
             return result;
         }
 
-        /// <summary>Parse every complete `&lt;invoke&gt;` block in the body.</summary>
+        /// <summary>Parse every complete `&lt;invoke&gt;` block in the body; an incomplete one is never dispatched.</summary>
         private void ParseInvokes(string body, List<ToolCall> toolCalls)
         {
-            string invokeOpen = _invokeOpen;
-            string invokeClose = _invokeClose;
-            string paramOpen = _paramOpen;
-            string paramClose = _paramClose;
-
             int pos = 0;
             while (true)
             {
-                int start = body.IndexOf(invokeOpen, pos, StringComparison.Ordinal);
+                int start = body.IndexOf(InvokeOpen, pos, StringComparison.Ordinal);
                 if (start < 0)
                     break;
-                int nameEnd = body.IndexOf('"', start + invokeOpen.Length);
+                int nameEnd = body.IndexOf('"', start + InvokeOpen.Length);
                 if (nameEnd < 0)
                     break;
-                string name = body.Substring(start + invokeOpen.Length, nameEnd - start - invokeOpen.Length);
+                string name = body.Substring(start + InvokeOpen.Length, nameEnd - start - InvokeOpen.Length);
 
-                int end = body.IndexOf(invokeClose, nameEnd, StringComparison.Ordinal);
-                if (_deepSeek41)
-                {
-                    if (end < 0)
-                        break;
-                    int headerEnd = body.IndexOf('>', nameEnd + 1);
-                    if (name.Length > 0 && headerEnd >= 0 && headerEnd < end &&
-                        string.IsNullOrWhiteSpace(body.Substring(nameEnd + 1, headerEnd - nameEnd - 1)) &&
-                        DeepSeek41OutputParser.TryParseParameters(
-                            body.Substring(headerEnd + 1, end - headerEnd - 1), out var v41Args))
-                        toolCalls.Add(new ToolCall { Name = name, Arguments = v41Args, Index = _callIndex++ });
-                    pos = end + invokeClose.Length;
-                    continue;
-                }
-                string inner = end < 0 ? body.Substring(nameEnd) : body.Substring(nameEnd, end - nameEnd);
-
-                var args = new Dictionary<string, object?>();
-                int p = 0;
-                while (true)
-                {
-                    int pStart = inner.IndexOf(paramOpen, p, StringComparison.Ordinal);
-                    if (pStart < 0)
-                        break;
-                    int keyEnd = inner.IndexOf('"', pStart + paramOpen.Length);
-                    if (keyEnd < 0)
-                        break;
-                    string key = inner.Substring(pStart + paramOpen.Length, keyEnd - pStart - paramOpen.Length);
-
-                    // string="true|false" decides whether the value is raw text
-                    // or JSON; a missing attribute is treated as text.
-                    int tagEnd = inner.IndexOf('>', keyEnd);
-                    if (tagEnd < 0)
-                        break;
-                    string attrs = inner.Substring(keyEnd, tagEnd - keyEnd);
-                    bool isString = !attrs.Contains("string=\"false\"", StringComparison.Ordinal);
-
-                    int valEnd = inner.IndexOf(paramClose, tagEnd + 1, StringComparison.Ordinal);
-                    string raw = valEnd < 0
-                        ? inner.Substring(tagEnd + 1)
-                        : inner.Substring(tagEnd + 1, valEnd - tagEnd - 1);
-
-                    if (key.Length > 0)
-                        args[key] = isString ? raw.Trim() : ParseJsonValue(raw.Trim());
-
-                    if (valEnd < 0)
-                        break;
-                    p = valEnd + paramClose.Length;
-                }
-
-                if (name.Length > 0)
-                    toolCalls.Add(new ToolCall { Name = name, Arguments = args, Index = _callIndex++ });
-
+                int end = body.IndexOf(InvokeClose, nameEnd, StringComparison.Ordinal);
                 if (end < 0)
                     break;
-                pos = end + invokeClose.Length;
-            }
-        }
-
-        private static object? ParseJsonValue(string value)
-        {
-            if (value.Length == 0)
-                return value;
-            try
-            {
-                using var doc = JsonDocument.Parse(value);
-                return ChatMlOutputParser.JsonElementToObject(doc.RootElement);
-            }
-            catch (JsonException)
-            {
-                // The model labelled it non-string but did not write JSON; the
-                // text is still better than dropping the argument.
-                return value;
+                int headerEnd = body.IndexOf('>', nameEnd + 1);
+                if (name.Length > 0 && headerEnd >= 0 && headerEnd < end &&
+                    string.IsNullOrWhiteSpace(body.Substring(nameEnd + 1, headerEnd - nameEnd - 1)) &&
+                    DeepSeek41OutputParser.TryParseParameters(
+                        body.Substring(headerEnd + 1, end - headerEnd - 1), out var arguments))
+                    toolCalls.Add(new ToolCall { Name = name, Arguments = arguments, Index = _callIndex++ });
+                pos = end + InvokeClose.Length;
             }
         }
 

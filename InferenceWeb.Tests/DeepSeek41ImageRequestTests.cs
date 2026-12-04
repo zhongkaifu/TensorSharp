@@ -77,7 +77,6 @@ public sealed class DeepSeek41ImageRequestTests : IDisposable
     }
 
     [Theory]
-    [InlineData("deepseek4")]
     [InlineData("qwen35")]
     public void OtherArchitecturesKeepExistingRemoteImagePolicy(string architecture)
     {

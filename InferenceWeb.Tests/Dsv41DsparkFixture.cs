@@ -24,18 +24,19 @@ internal static class Dsv41DsparkFixture
     public const int NoiseToken = 250;
     public static readonly int[] TargetLayers = { 1, 3, 4 };
 
-    /// <summary>Writes the drafter into <paramref name="dir"/>; returns its path.</summary>
-    public static string Write(string dir)
+    /// <summary>Writes the drafter into <paramref name="dir"/>; returns its path. <paramref name="architecture"/> names another
+    /// layout over the same tensors (a target's refusal of a layout it does not serve).</summary>
+    public static string Write(string dir, string architecture = "deepseek41-dspark")
     {
         Directory.CreateDirectory(dir);
-        string path = Path.Combine(dir, "deepseek41-dspark-synthetic.gguf");
-        SyntheticGguf.Write(path, Metadata(), Tensors());
+        string path = Path.Combine(dir, architecture + "-synthetic.gguf");
+        SyntheticGguf.Write(path, Metadata(architecture), Tensors());
         return path;
     }
 
-    private static List<Kv> Metadata() => new()
+    private static List<Kv> Metadata(string architecture) => new()
     {
-        new Str { Key = "general.architecture", V = "deepseek41-dspark" },
+        new Str { Key = "general.architecture", V = architecture },
         new Str { Key = "general.name", V = "Synthetic DeepSeek V4.1 DSpark fixture" },
         new Str { Key = "dspark.target_architecture", V = "deepseek41" },
         new U32 { Key = "dspark.block_size", V = BlockSize },
