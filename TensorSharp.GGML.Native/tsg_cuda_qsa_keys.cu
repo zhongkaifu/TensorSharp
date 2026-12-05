@@ -9,10 +9,12 @@
 #include "../TensorSharp.Backends.Cuda/native/kernels/tensorsharp_graph_qsa_attention.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
+#include <cuda_bf16.h>
 #include <climits>
 #include <cstdint>
 #include <cstring>
 #include <math_constants.h>
+#include <mma.h>
 
 namespace
 {
@@ -28,6 +30,110 @@ namespace
     constexpr int decode_score_warps = 8;
     constexpr int decode_keys_per_warp = 8;
     constexpr int decode_score_keys = decode_score_warps * decode_keys_per_warp;
+    constexpr int index_mma_size = 16;
+    constexpr int bf16_index_rows = 32;
+    constexpr int bf16_index_pools = 64;
+    constexpr int bf16_index_threads = 512;
+
+    // Keep 128 query heads resident in shared memory while walking a range
+    // of pooled keys. Tensor Cores multiply BF16 inputs and accumulate F32.
+    __global__ void __launch_bounds__(bf16_index_threads) qsa_prefill_index_bf16(
+        const __nv_bfloat16* query, const __nv_bfloat16* key, const float* weights, const half* visibility,
+        float* output, int pools, int rows, int start, int floor, int block_size)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        using namespace nvcuda;
+        constexpr int vectors = width / 8;
+        constexpr int n_warps = bf16_index_threads / warp_size;
+        constexpr int heads_per_tile = bf16_index_rows * index_heads;
+        constexpr int warps_per_key_group = heads_per_tile / index_mma_size;
+        constexpr int row_heads_per_warp = index_mma_size / index_heads;
+        constexpr int scratch_bytes = bf16_index_pools * width * sizeof(__nv_bfloat16);
+        static_assert(scratch_bytes == n_warps * index_mma_size * index_mma_size * sizeof(float));
+        __shared__ __align__(32) __nv_bfloat16 query_tile[heads_per_tile * width];
+        __shared__ __align__(32) char scratch[scratch_bytes];
+        auto* key_tile = reinterpret_cast<__nv_bfloat16*>(scratch);
+        auto* warp_dots = reinterpret_cast<float*>(scratch) + (threadIdx.x / warp_size) * index_mma_size * index_mma_size;
+
+        const int row_base = blockIdx.x * bf16_index_rows;
+        const int warp = threadIdx.x / warp_size, lane = threadIdx.x % warp_size;
+        const int first_head = (warp % warps_per_key_group) * index_mma_size;
+        const int key_offset = (warp / warps_per_key_group) * 2 * index_mma_size;
+        const auto* query_vectors = reinterpret_cast<const uint4*>(query);
+        auto* staged_query = reinterpret_cast<uint4*>(query_tile);
+        for (int i = threadIdx.x; i < heads_per_tile * vectors; i += bf16_index_threads)
+        {
+            const int row = row_base + i / (vectors * index_heads);
+            staged_query[i] = row < rows ? query_vectors[static_cast<int64_t>(row_base) * index_heads * vectors + i]
+                                         : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        const int key_tiles = (pools - 1) / bf16_index_pools + 1;
+        const int tiles_per_split = (key_tiles - 1) / gridDim.y + 1;
+        const int first_tile = blockIdx.y * tiles_per_split;
+        const int last_tile = min(key_tiles, first_tile + tiles_per_split);
+        const auto* key_vectors = reinterpret_cast<const uint4*>(key);
+        auto* staged_keys = reinterpret_cast<uint4*>(key_tile);
+        for (int t = first_tile; t < last_tile; ++t)
+        {
+            const int pool_base = t * bf16_index_pools;
+            for (int i = threadIdx.x; i < bf16_index_pools * vectors; i += bf16_index_threads)
+            {
+                const int pool = pool_base + i / vectors;
+                staged_keys[i] = pool < pools ? key_vectors[static_cast<int64_t>(pool_base) * vectors + i]
+                                              : make_uint4(0, 0, 0, 0);
+            }
+            __syncthreads();
+
+            wmma::fragment<wmma::accumulator, index_mma_size, index_mma_size, index_mma_size, float> lo, hi;
+            wmma::fill_fragment(lo, 0.f);
+            wmma::fill_fragment(hi, 0.f);
+#pragma unroll
+            for (int d = 0; d < width; d += index_mma_size)
+            {
+                wmma::fragment<wmma::matrix_a, index_mma_size, index_mma_size, index_mma_size, __nv_bfloat16, wmma::row_major>
+                    k_lo, k_hi;
+                wmma::fragment<wmma::matrix_b, index_mma_size, index_mma_size, index_mma_size, __nv_bfloat16, wmma::col_major> q;
+                wmma::load_matrix_sync(k_lo, key_tile + key_offset * width + d, width);
+                wmma::load_matrix_sync(k_hi, key_tile + (key_offset + index_mma_size) * width + d, width);
+                wmma::load_matrix_sync(q, query_tile + first_head * width + d, width);
+                wmma::mma_sync(lo, k_lo, q, lo);
+                wmma::mma_sync(hi, k_hi, q, hi);
+            }
+            // The key tile is dead. Reuse its storage for each warp's
+            // transpose, so adjacent lanes read adjacent pool scores.
+            __syncthreads();
+#pragma unroll
+            for (int half_tile = 0; half_tile < 2; ++half_tile)
+            {
+                wmma::store_matrix_sync(warp_dots, half_tile == 0 ? lo : hi, index_mma_size, wmma::mem_col_major);
+                __syncwarp();
+#pragma unroll
+                for (int r = lane / index_mma_size; r < row_heads_per_warp; r += 2)
+                {
+                    const int row = row_base + first_head / index_heads + r;
+                    const int pool = pool_base + key_offset + half_tile * index_mma_size + lane % index_mma_size;
+                    if (row >= rows || pool >= pools) continue;
+                    float sum = 0.f;
+#pragma unroll
+                    for (int h = 0; h < index_heads; ++h)
+                    {
+                        const float d = warp_dots[(r * index_heads + h) * index_mma_size + lane % index_mma_size];
+                        sum += fmaxf(d, 0.f) * weights[row * index_heads + h];
+                    }
+                    const int64_t index = static_cast<int64_t>(row) * pools + pool;
+                    const int64_t open = block_size > 0 ? (static_cast<int64_t>(start) + row + 1) / block_size : 0;
+                    const float mask = block_size > 0 ? (pool >= floor && pool < open ? 0.f : -CUDART_INF_F)
+                                                      : __half2float(visibility[index]);
+                    output[index] = sum + mask;
+                }
+                __syncwarp();
+            }
+            __syncthreads();
+        }
+#endif
+    }
 
     // A single index query has four F32 heads. Each warp scores eight pooled rows in
     // the order supplied by the row map. Widen the four F16 values per lane in registers,
@@ -267,6 +373,19 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
             static_cast<const int32_t*>(dst->src[2]->data), static_cast<const float*>(dst->src[3]->data),
             static_cast<const half*>(dst->src[4]->data), static_cast<float*>(dst->data), pools,
             static_cast<int64_t>(dst->src[1]->nb[1] / sizeof(half)));
+    }
+    else if (desc->kind == TSG_CUDA_QSA_PREFILL_INDEX_BF16)
+    {
+        const int pools = static_cast<int>(dst->ne[0]), rows = static_cast<int>(dst->ne[1]);
+        const int row_blocks = (rows - 1) / bf16_index_rows + 1;
+        const int key_tiles = (pools - 1) / bf16_index_pools + 1;
+        const int target_ctas = 2 * ggml_cuda_info().devices[context->device].nsm;
+        int splits = 1;
+        while (splits < 64 && splits < key_tiles && row_blocks * splits < target_ctas) splits *= 2;
+        qsa_prefill_index_bf16<<<dim3(row_blocks, splits), bf16_index_threads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(dst->src[0]->data), static_cast<const __nv_bfloat16*>(dst->src[1]->data),
+            static_cast<const float*>(dst->src[2]->data), static_cast<const half*>(dst->src[3]->data),
+            static_cast<float*>(dst->data), pools, rows, desc->i0, desc->i1, desc->i2);
     }
     else if (desc->kind == TSG_CUDA_QSA_COMPACT)
     {

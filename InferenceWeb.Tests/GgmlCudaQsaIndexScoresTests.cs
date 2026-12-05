@@ -65,6 +65,66 @@ public sealed class GgmlCudaQsaIndexScoresTests
         Assert.Equal(1L, gathered.Census()[1] - strided.Census()[1]);
     }
 
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void Bf16PrefillPreservesMasksAndTopKForRepresentableOperands(bool structural)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        const string flag = "TS_GGML_CUDA_PREFILL_INDEX_BF16";
+        const int rows = 37, pools = 1057, picks = 64, poolSize = 4;
+        const long halfRow = Dim * sizeof(ushort), stride = 2 * halfRow;
+        var rng = new Random(131095);
+        var query = new float[Dim * Heads * rows];
+        var weights = new float[Heads * rows];
+        var keys = new Half[Dim * 2 * poolSize * pools];
+        var mask = new ushort[rows * pools];
+        // These dyadic values and their dots are exactly representable in the
+        // two score paths, isolating indexing and masks from BF16 rounding.
+        for (int i = 0; i < query.Length; ++i) query[i] = rng.Next(-32, 33) / 32f;
+        for (int i = 0; i < weights.Length; ++i) weights[i] = rng.Next(1, 9) / 8f;
+        for (int i = 0; i < keys.Length; ++i) keys[i] = (Half)(rng.Next(-32, 33) / 32f);
+        var pattern = new CausalMaskInput(pools, 4057, rows, floor: 10, blockSize: poolSize);
+        pattern.FillF16(mask);
+        if (!structural)
+            mask[17] = BitConverter.HalfToUInt16Bits((Half)(-0.125f));
+
+        var graph = new GraphProgramBuilder(record: true);
+        int qInput = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [Dim, Heads, rows], 0, 0);
+        int kInput = graph.Leaf(GraphLeafRole.Input, GraphFormat.F16, [Dim * 2, poolSize * pools], 0, 0);
+        int wInput = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [Heads, rows], 0, 0);
+        int mInput = graph.Leaf(GraphLeafRole.Input, GraphFormat.F16, [pools, rows], 0, 0);
+        int pooled = graph.Op(GraphOp.View, [kInput],
+            [3, Dim, 1, pools, 1, halfRow, stride * poolSize, 0, stride * (poolSize - 1) + halfRow]);
+        int indexer = graph.Op(GraphOp.LightningIndexer, [qInput, pooled, wInput, mInput]);
+        graph.Output(indexer, rows * pools);
+        graph.Output(graph.Op(GraphOp.Cont, [graph.Op(GraphOp.TopK, [indexer], [picks])]), rows * picks);
+        var program = graph.ToProgram(replayable: false, reorder: false);
+        var executor = GgmlGraphExecutor.For(GgmlBackendType.Cuda);
+        using var environment = new NativeEnvScope();
+        environment.Set(flag, "0");
+        using IGraphPlan control = executor.Compile(program);
+        environment.Set(flag, "1");
+        using IGraphPlan candidate = executor.Compile(program);
+        int[] inputs = [qInput, kInput, wInput, mInput];
+        long[] bytes = [query.LongLength * 4, keys.LongLength * 2, weights.LongLength * 4, mask.LongLength * 2];
+        fixed (float* q = query, w = weights)
+        fixed (Half* k = keys)
+        fixed (ushort* m = mask)
+        {
+            Assert.True(control.Run(inputs, [(nint)q, (nint)k, (nint)w, (nint)m], bytes), control.LastError);
+            Assert.True(candidate.Run(inputs, [(nint)q, (nint)k, (nint)w, structural ? 0 : (nint)m], bytes,
+                [null, null, null, structural ? pattern : null]), candidate.LastError);
+        }
+
+        long castCount = CudaDevice.GetDevice(0).ComputeCapabilityMajor >= 8 ? 2L : 0L;
+        Assert.Equal(castCount, ((IGraphPlanCensus)candidate).Census.Value.Kernels - ((IGraphPlanCensus)control).Census.Value.Kernels);
+        Assert.Equal(control.Outputs[0], candidate.Outputs[0]);
+        for (int row = 0; row < rows; ++row)
+            Assert.Equal(control.Outputs[1].Skip(row * picks).Take(picks).Order(),
+                candidate.Outputs[1].Skip(row * picks).Take(picks).Order());
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public unsafe void MappedDecodeScoresAndTopKMatchTheGatheredKeys()
     {

@@ -117,6 +117,8 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
   执行图仍会读取的因果掩码，并跳过无人读取的掩码。
 - `TS_GGML_CUDA_SPARSE_DECODE=1` 在符合条件的单流 F16 解码中，将选中的 KV 行索引交给 GGML CUDA。
   `TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE=1` 直接读取映射的 F16 池化键，索引得分仍使用 FP32。
+- `TS_GGML_CUDA_PREFILL_INDEX_BF16=1` 为符合条件的四头、128 维 QSA 预填充开启 Tensor Core 打分。
+  查询和索引键用 BF16，分数以 FP32 累加并交给原有 TopK。临界分数附近的选块可能随 BF16 舍入改变。
 
 在 32 GB 及以上显存的 Blackwell GPU 上处理最长 256K 的单流提示时，可在 NVFP4 快照预设后
 再用一个 `--config` 加载[长上下文设置](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)。

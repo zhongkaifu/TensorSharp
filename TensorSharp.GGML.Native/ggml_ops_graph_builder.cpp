@@ -403,6 +403,9 @@ namespace
         std::vector<HcUpGemv> hc_up_gemvs;
         std::deque<tsg_decode_attention_batch> decode_attention_batches;
         std::deque<tsg_qsa_key_batch> qsa_key_batches;
+        // The scorer can read structural mask bounds directly. Keep the
+        // original dependency for other consumers and materialized masks.
+        std::vector<std::pair<ggml_tensor*, tsg_dsv4_fused_desc*>> causal_indexers;
         struct
         {
             int depth = -1;
@@ -895,6 +898,8 @@ namespace
 #if defined(TSG_GGML_USE_CUDA)
     ggml_tensor* try_cuda_qsa_index_scores(TsgGraph* g, ggml_tensor* query, ggml_tensor* gathered,
                                          ggml_tensor* weights, ggml_tensor* visibility);
+    ggml_tensor* try_cuda_prefill_index_bf16(TsgGraph* g, ggml_tensor* query, ggml_tensor* key,
+                                              ggml_tensor* weights, ggml_tensor* visibility);
     ggml_tensor* try_cuda_qsa_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                                                 ggml_tensor* mask, float scale, ggml_prec precision, std::int64_t width);
 
@@ -1438,6 +1443,8 @@ namespace
 #if defined(TSG_GGML_USE_CUDA)
             if (ggml_tensor* score = try_cuda_qsa_index_scores(g, src(0), src(1), src(2), src(3)))
                 return score;
+            if (ggml_tensor* score = try_cuda_prefill_index_bf16(g, src(0), src(1), src(2), src(3)))
+                return score;
 #endif
             ggml_tensor* li = ggml_lightning_indexer(ctx, src(0), src(1), src(2), src(3));
             ggml_backend_t backend = graph_backend(g);
@@ -1864,6 +1871,45 @@ namespace
         g->inkling_descs.back().cuda_compute = tsg_qsa_selected_cuda_compute;
         ggml_set_name(scores, "tsg_qsa_index_scores");
         return scores;
+    }
+
+    ggml_tensor* try_cuda_prefill_index_bf16(TsgGraph* g, ggml_tensor* query, ggml_tensor* key,
+                                              ggml_tensor* weights, ggml_tensor* visibility)
+    {
+        if (g_backend_type != BACKEND_TYPE_CUDA || g->replayable || !g->host_moe.empty() || !g->tp_partials.empty()
+            || !f32_contiguous(query) || query->ne[0] != 128 || query->ne[1] != 4
+            || query->ne[2] < 32 || query->ne[2] > 65535 || query->ne[3] != 1 || query->view_offs % 16 != 0)
+            return nullptr;
+        const char* option = std::getenv("TS_GGML_CUDA_PREFILL_INDEX_BF16");
+        if (option == nullptr || std::strcmp(option, "1") != 0)
+            return nullptr;
+
+        const int64_t rows = query->ne[2];
+        if (key == nullptr || key->type != GGML_TYPE_F16 || key->ne[0] != 128 || key->ne[1] != 1
+            || key->ne[2] < 1024 || key->ne[2] > INT_MAX - 64 || key->ne[3] != 1
+            || key->nb[0] != sizeof(uint16_t) || key->nb[2] < 128 * sizeof(uint16_t)
+            || key->nb[2] % 32 != 0 || key->view_offs % 32 != 0
+            || !f32_contiguous(weights) || weights->ne[0] != 4 || weights->ne[1] != rows
+            || weights->ne[2] != 1 || weights->ne[3] != 1 || weights->view_offs % sizeof(float) != 0
+            || visibility == nullptr || visibility->type != GGML_TYPE_F16 || !ggml_is_contiguous(visibility)
+            || visibility->ne[0] != key->ne[2] || visibility->ne[1] != rows
+            || visibility->ne[2] != 1 || visibility->ne[3] != 1 || visibility->view_offs % sizeof(uint16_t) != 0)
+            return nullptr;
+
+        ggml_backend_t backend = graph_backend(g);
+        if (backend == nullptr || !tsg_dsv4_cuda_supports_native_bf16(backend) || inkling_backend() == nullptr)
+            return nullptr;
+        auto* q_bf16 = ggml_cast(g->ctx, query, GGML_TYPE_BF16);
+        auto* k_bf16 = ggml_cast(g->ctx, key, GGML_TYPE_BF16);
+        if (!ggml_backend_supports_op(backend, q_bf16) || !ggml_backend_supports_op(backend, k_bf16))
+            return nullptr;
+        auto* score = inkling_node(g, TSG_CUDA_QSA_PREFILL_INDEX_BF16, GGML_TYPE_F32, key->ne[2], rows, 1, 1,
+            {q_bf16, k_bf16, weights, visibility});
+        auto* desc = &g->inkling_descs.back();
+        desc->cuda_compute = tsg_qsa_selected_cuda_compute;
+        g->causal_indexers.emplace_back(visibility, desc);
+        ggml_set_name(score, "tsg_qsa_prefill_index_bf16");
+        return score;
     }
 
     ggml_tensor* try_cuda_qsa_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
@@ -4727,6 +4773,9 @@ TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count
         if (g == nullptr || count < 0 || (count > 0 && specs == nullptr))
             throw std::runtime_error("graph builder: invalid causal mask descriptors");
         g->causal_masks.clear();
+#if defined(TSG_GGML_USE_CUDA)
+        for (const auto& pair : g->causal_indexers) pair.second->i2 = 0;
+#endif
         if (count == 0) return 1;
 #if defined(TSG_GGML_USE_CUDA)
         if (g_backend_type == BACKEND_TYPE_CUDA && static_cast<std::size_t>(count) <= g->leaves.size())
@@ -4743,6 +4792,14 @@ TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count
                     throw std::runtime_error("graph builder: invalid CUDA causal mask input");
                 g->causal_masks.push_back({ t, specs[3], specs[4], block_size });
             }
+            for (const CausalMask& mask : g->causal_masks)
+                for (const auto& [tensor, desc] : g->causal_indexers)
+                    if (mask.tensor == tensor)
+                    {
+                        desc->i0 = mask.start;
+                        desc->i1 = mask.floor;
+                        desc->i2 = mask.block_size;
+                    }
             return 1;
         }
 #endif

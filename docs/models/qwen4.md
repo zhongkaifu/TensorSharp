@@ -151,6 +151,10 @@ the kernel and stream organization used by SGLang for Qwen4.
 - `TS_GGML_CUDA_SPARSE_DECODE=1` passes the selected KV indices to GGML CUDA
   during eligible single-stream F16 decode. `TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE=1`
   reads the mapped F16 pooled keys directly and keeps FP32 index scores.
+- `TS_GGML_CUDA_PREFILL_INDEX_BF16=1` opts into a Tensor Core scorer for eligible
+  four-head, 128-wide QSA prefill. It uses BF16 query and index-key operands,
+  accumulates FP32 scores, and feeds the existing TopK operation. BF16 rounding
+  can change which blocks are selected near the score cutoff.
 
 For single-stream prompts up to 256K on Blackwell GPUs with 32 GB or more, pass the
 [long-context settings](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)
