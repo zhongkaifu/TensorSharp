@@ -1943,8 +1943,19 @@ namespace
         if (r.indexed_decode && width != capacity) return nullptr;
         const int stride = r.indexed_decode ? GGML_PAD(capacity, kFlashAttnKvStride) : capacity;
         const int prior_inkling_nodes = g->inkling_nodes;
-        auto* selected = inkling_node(g, TSG_CUDA_QSA_COMPACT, GGML_TYPE_I32, stride + !r.indexed_decode, rows, 1, 1,
-            {picks, scores, r.positions}, stride, r.window, r.indexed_decode ? 1 : 0);
+        // The block-per-row selector pays off once the FP32 score matrix reaches 64 MiB.
+        constexpr int64_t minimum_score_elements = 16 * 1024 * 1024;
+        const bool large_selection = !r.indexed_decode && r.picks == 512 && rows >= 256 && scores->ne[0] >= 4096 &&
+            rows * scores->ne[0] >= minimum_score_elements && picks->op == GGML_OP_TOP_K && picks->src[0] == scores;
+        const char* top_k_option = large_selection ? std::getenv("TS_GGML_CUDA_QSA_PREFILL_TOP_K") : nullptr;
+        const bool fused_top_k = top_k_option != nullptr && std::strcmp(top_k_option, "1") == 0;
+        // Consume an unordered radix selection only inside this region. A generic TopK
+        // consumer still gets its original output and the decode graph keeps its fixed layout.
+        auto* selected = fused_top_k
+            ? inkling_node(g, TSG_CUDA_QSA_PREFILL_TOP_K, GGML_TYPE_I32, stride + 1, rows, 1, 1,
+                {scores, r.positions}, stride, r.window)
+            : inkling_node(g, TSG_CUDA_QSA_COMPACT, GGML_TYPE_I32, stride + !r.indexed_decode, rows, 1, 1,
+                {picks, scores, r.positions}, stride, r.window, r.indexed_decode ? 1 : 0);
         g->inkling_descs.back().cuda_compute = tsg_qsa_selected_cuda_compute;
         if (r.indexed_decode)
         {

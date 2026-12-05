@@ -2,6 +2,7 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 
 #include "tsg_qsa_keys.h"
+#include "tsg_cuda_qsa_topk.cuh"
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -386,6 +387,14 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
             static_cast<const __nv_bfloat16*>(dst->src[0]->data), static_cast<const __nv_bfloat16*>(dst->src[1]->data),
             static_cast<const float*>(dst->src[2]->data), static_cast<const half*>(dst->src[3]->data),
             static_cast<float*>(dst->data), pools, rows, desc->i0, desc->i1, desc->i2);
+    }
+    else if (desc->kind == TSG_CUDA_QSA_PREFILL_TOP_K)
+    {
+        const auto* scores = dst->src[0];
+        const int rows = static_cast<int>(dst->ne[1]);
+        tsg_qsa_topk::select512<<<rows, tsg_qsa_topk::threads, 0, stream>>>(
+            static_cast<const float*>(scores->data), static_cast<const int64_t*>(dst->src[1]->data),
+            static_cast<int32_t*>(dst->data), static_cast<int>(scores->ne[0]), desc->i1, cell_stride);
     }
     else if (desc->kind == TSG_CUDA_QSA_COMPACT)
     {

@@ -115,15 +115,19 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 - `TS_GGML_CUDA_SPARSE_PREFILL=1` 让执行器在符合条件的单卡 F16 KV 预填充中直接读取选中的单元。
   此路径复用原图的 QSA 选取结果及因果尾块。`TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` 在设备上生成
   执行图仍会读取的因果掩码，并跳过无人读取的掩码。
+- `TS_GGML_CUDA_QSA_PREFILL_TOP_K=1` 在符合条件的稀疏预填充中融合精确 TopK512 选块与可见
+  K/V 单元展开。触发条件为至少 256 个查询行、4,096 个分数列，且 FP32 分数矩阵达到 64 MiB。
+  临界分数相同时优先保留列号较小的候选。
 - `TS_GGML_CUDA_SPARSE_DECODE=1` 在符合条件的单流 F16 解码中，将选中的 KV 行索引交给 GGML CUDA。
   `TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE=1` 直接读取映射的 F16 池化键，索引得分仍使用 FP32。
 - `TS_GGML_CUDA_PREFILL_INDEX_BF16=1` 为符合条件的四头、128 维 QSA 预填充开启 Tensor Core 打分。
-  查询和索引键用 BF16，分数以 FP32 累加并交给原有 TopK。临界分数附近的选块可能随 BF16 舍入改变。
+  查询和索引键用 BF16，分数以 FP32 累加并交给 TopK。临界分数附近的选块可能随 BF16 舍入改变。
 
 在 32 GB 及以上显存的 Blackwell GPU 上处理最长 256K 的单流提示时，可在 NVFP4 快照预设后
 再用一个 `--config` 加载[长上下文设置](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)。
 该预设使用 4,096-token 预填充分块，融合 GDN 提示卷积与 Q/K 归一化，并让相邻的一对
-QSA 查询共享选中的 K/V 读取。符合条件的宽投影也会共享 BF16 激活转换。
+QSA 查询共享选中的 K/V 读取。该预设还开启 TopK512 选块与单元展开融合。符合条件的宽投影也会共享
+BF16 激活转换。
 
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。

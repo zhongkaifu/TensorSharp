@@ -214,9 +214,9 @@ For a single stream with prompts up to 256K tokens, load the
 the checkpoint preset by passing a second `--config`. This Blackwell preset
 targets GPUs with 32 GB or more and uses a 262,400-token context, 4,096-token
 prefill chunks, fused GDN prompt convolution and Q/K normalization, paired CUDA
-sparse prefill, and indexed decode. Wide projections can share their BF16
-activation conversion. The F16 KV cache starts at 2,048 tokens and grows with
-the request.
+sparse prefill with exact fused TopK selection, and indexed decode. Wide
+projections can share their BF16 activation conversion. The F16 KV cache starts
+at 2,048 tokens and grows with the request.
 
 The map can also turn on [OpenTelemetry export](../USAGE.md#telemetry-opentelemetry) for
 either host. An `OTEL_EXPORTER_OTLP_ENDPOINT` already in the process environment still wins;
