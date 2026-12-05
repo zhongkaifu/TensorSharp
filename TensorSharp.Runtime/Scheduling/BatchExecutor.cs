@@ -2331,6 +2331,8 @@ namespace TensorSharp.Runtime.Scheduling
                             CompleteUnified(seq, chunk.Length, -1, logits, Stopwatch.GetTimestamp() - started, results);
                             continue;
                         }
+                        // A request in its own slot gets the hint the primary cache's prompt does (BuildPrefillChunk).
+                        HintNextPrefillChunk(seq, chunk.Length);
                         batch.Add((work, chunk, start, -1, seq.StepDriver == null ? PromptConditionedDrafter(seq, start) : null, null));
                     }
                     else if (seq.StepDriver is { } driver)
@@ -4491,18 +4493,22 @@ namespace TensorSharp.Runtime.Scheduling
             }
 
             int[] chunk = PrefillTokens(seq, work);
-            // The prompt's next chunk, of the same width, as a hint: a model can prepare its host work while
-            // this chunk computes (IModelArchitecture.PrepareNextPrefillChunk; it checks the chunk it is given).
-            int nextStart = seq.NumComputedTokens + chunk.Length;
-            int nextLen = Math.Min(chunk.Length, seq.PromptTokens.Count - nextStart);
-            if (nextLen > 0)
-            {
-                var next = new int[nextLen];
-                for (int i = 0; i < nextLen; i++)
-                    next[i] = seq.TokenAt(nextStart + i);
-                _model.PrepareNextPrefillChunk(next, nextStart);
-            }
+            HintNextPrefillChunk(seq, chunk.Length);
             return chunk;
+        }
+
+        /// <summary>The prompt's chunk after the one of <paramref name="width"/> tokens about to run, of the same width, as a
+        /// hint: a model can prepare its host work while this chunk computes
+        /// (<see cref="IModelArchitecture.PrepareNextPrefillChunk"/>; it checks the chunk it is given).</summary>
+        private void HintNextPrefillChunk(SequenceState seq, int width)
+        {
+            int nextStart = seq.NumComputedTokens + width;
+            int nextLen = Math.Min(width, seq.PromptTokens.Count - nextStart);
+            if (nextLen <= 0) return;
+            var next = new int[nextLen];
+            for (int i = 0; i < nextLen; i++)
+                next[i] = seq.TokenAt(nextStart + i);
+            _model.PrepareNextPrefillChunk(next, nextStart);
         }
 
         private static int[] PrefillTokens(SequenceState seq, ScheduledSequenceWork work)
