@@ -4495,7 +4495,7 @@
         "dflash2-Qwen4-35B-A3B-Q8_0.gguf": 431124512
       },
       "notes": [
-        "Apply after the Qwen4 UD-IQ4_XS CUDA preset. The optional DFlash2 companion enables speculative decoding, and the overlay admits one active sequence by default.",
+        "Apply after the Qwen4 UD-IQ4_XS CUDA preset. The optional DFlash2 companion enables speculative decoding with continuous batching and the scheduler's usual admission limits.",
         "The inventory records the profile without scheduling automatic model qualification."
       ],
       "status": "configured"

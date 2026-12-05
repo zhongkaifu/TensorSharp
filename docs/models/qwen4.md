@@ -345,7 +345,7 @@ projector automatically:
 |---|---|---|
 | Apple Silicon, 48 GB | [qwen4-35b-a3b.json](../../config/qwen4-35b-a3b.json) | `ggml_metal`, UD-Q4_K_XL, 36.2 GB in two shards |
 | NVIDIA, 24 GB GPU | [qwen4-35b-a3b-cuda.json](../../config/qwen4-35b-a3b-cuda.json) | `ggml_cuda`, UD-IQ4_XS, 32.0 GB in two shards, concurrent serving |
-| NVIDIA, one active request | [local/qwen4-35b-a3b-cuda-dflash2.json](../../config/local/qwen4-35b-a3b-cuda-dflash2.json) | DFlash2 overlay for the NVIDIA preset |
+| NVIDIA, concurrent text | [local/qwen4-35b-a3b-cuda-dflash2.json](../../config/local/qwen4-35b-a3b-cuda-dflash2.json) | DFlash2 overlay for the NVIDIA preset |
 | Skills and code tools on Apple Silicon | [agent-qwen4-35b-a3b.json](../../config/agent-qwen4-35b-a3b.json) | UD-Q4_K_XL with the agent host configuration |
 
 The Apple Silicon and agent presets and the NVIDIA DFlash2 overlay download the
@@ -382,9 +382,12 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
 On NVIDIA use `--config config/qwen4-35b-a3b-cuda.json`. Its source build needs
 CUDA enabled. For DFlash2 add
 `--config config/local/qwen4-35b-a3b-cuda-dflash2.json` after the preset.
-The text overlay skips the vision projector and defaults to one active request
-and a 512-token initial KV allocation. To combine DFlash2 with vision, use the
-base preset and pass `--draft-model` for the companion. With the causal Qwen4
+The text overlay skips the vision projector and starts with a 512-token KV
+allocation. Continuous batching admits requests within the scheduler's token
+budget and available device memory. The scheduler defaults to a limit of 16
+active sequences. Set `TS_SCHED_MAX_RUNNING_SEQS` to change the limit.
+To combine DFlash2 with vision, use the base preset and pass `--draft-model`
+for the companion. With the causal Qwen4
 companion on one GGML CUDA GPU up to 24 GiB, the projector uploads its weights
 when it encodes media and releases idle device copies afterward. The runtime
 also reclaims reusable graph memory under pressure. The RTX PRO 4000 Blackwell

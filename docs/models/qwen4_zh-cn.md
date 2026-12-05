@@ -249,7 +249,7 @@ Qwen4 PLE 预读与保留末 token 的前缀场景，以及 GGML CUDA GDN。Dire
 |---|---|---|
 | Apple Silicon，48 GB | [qwen4-35b-a3b.json](../../config/qwen4-35b-a3b.json) | `ggml_metal`，UD-Q4_K_XL，两分片共 36.2 GB |
 | NVIDIA，24 GB GPU | [qwen4-35b-a3b-cuda.json](../../config/qwen4-35b-a3b-cuda.json) | `ggml_cuda`，UD-IQ4_XS，两分片共 32.0 GB，面向并发服务 |
-| NVIDIA，单活动请求 | [local/qwen4-35b-a3b-cuda-dflash2.json](../../config/local/qwen4-35b-a3b-cuda-dflash2.json) | 叠加在 NVIDIA 预设上的 DFlash2 配置 |
+| NVIDIA，并发文本 | [local/qwen4-35b-a3b-cuda-dflash2.json](../../config/local/qwen4-35b-a3b-cuda-dflash2.json) | 叠加在 NVIDIA 预设上的 DFlash2 配置 |
 | Apple Silicon 上的技能与代码工具 | [agent-qwen4-35b-a3b.json](../../config/agent-qwen4-35b-a3b.json) | UD-Q4_K_XL，附智能体宿主配置 |
 
 Apple Silicon、智能体预设及 NVIDIA DFlash2 叠加配置会下载可用的固定版本草稿。
@@ -279,7 +279,9 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
 
 NVIDIA 使用 `--config config/qwen4-35b-a3b-cuda.json`，从源码构建时需启用 CUDA。
 若要启用 DFlash2，在该预设后追加 `--config config/local/qwen4-35b-a3b-cuda-dflash2.json`。
-这个文本配置跳过视觉投影器，默认只允许一个活动请求，初始 KV 分配为 512 个 token。
+这个文本配置跳过视觉投影器，初始 KV 分配为 512 个 token。
+持续批处理调度器根据 token 预算和显存容量接纳并发请求。
+活动序列上限默认是 16 路，可通过 `TS_SCHED_MAX_RUNNING_SEQS` 调整。
 同时使用视觉和 DFlash2 时，使用基础预设，并通过 `--draft-model` 指定草稿文件。
 在不超过 24 GiB 的单卡 GGML CUDA 上使用 Qwen4 因果 DFlash2 时，视觉投影器在编码
 媒体时上传权重，并在空闲时释放设备副本。运行时也会在显存紧张时回收可重建的图内存。

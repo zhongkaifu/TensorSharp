@@ -2,7 +2,7 @@
   // Qwen4-35B-A3B on NVIDIA (ggml_cuda): unsloth's UD-IQ4_XS plus the vision projector, every expert on one 24 GB
   // GPU.
   //   TensorSharp.Server.Host --config config/qwen4-35b-a3b-cuda.json
-  // For DFlash2 text generation on one stream, layer config/local/qwen4-35b-a3b-cuda-dflash2.json after this preset.
+  // For concurrent DFlash2 text generation, layer config/local/qwen4-35b-a3b-cuda-dflash2.json after this preset.
   //
   // Two gguf-split shards, 32.0 GB: the trunk with the experts (20.5 GB, on the GPU), then the 11.5 GB per-layer-input
   // n-gram table, whose rows the engine gathers on the host from the file mapping (it never binds it on the GPU). The

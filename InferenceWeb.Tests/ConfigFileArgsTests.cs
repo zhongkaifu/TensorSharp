@@ -15,6 +15,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Server.Hosting;
 
 namespace InferenceWeb.Tests;
@@ -716,6 +717,32 @@ public class ConfigFileArgsTests : IDisposable
         using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path),
             new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
         Assert.False(doc.RootElement.TryGetProperty("no-skills", out _), $"{preset} turns Agent Skills off");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("4")]
+    public void Qwen4CudaDFlash2Overlay_UsesContinuousBatchingAdmission(string? configuredLimit)
+    {
+        string config = Path.Combine(RepoRoot(), "config");
+        using var environment = new NativeEnvScope();
+        environment.Set("TS_SCHED_MAX_RUNNING_SEQS", configuredLimit);
+        environment.Set("TS_KV_INITIAL_TOKENS", null);
+
+        string[] args = ConfigFileArgs.Expand([
+            "--config", Path.Combine(config, "qwen4-35b-a3b-cuda.json"),
+            "--config", Path.Combine(config, "local", "qwen4-35b-a3b-cuda-dflash2.json"),
+            "--model", "target.gguf", "--draft-model", "draft.gguf",
+        ], TextWriter.Null, interactiveProgress: false);
+
+        Assert.Contains("--continuous-batching", args);
+        Assert.Equal("none", args[Array.IndexOf(args, "--mmproj") + 1]);
+        Assert.Equal("512", Environment.GetEnvironmentVariable("TS_KV_INITIAL_TOKENS"));
+        Assert.Equal(configuredLimit, Environment.GetEnvironmentVariable("TS_SCHED_MAX_RUNNING_SEQS"));
+        var scheduler = SchedulerConfig.FromEnvironment();
+        Assert.Equal(configuredLimit == null ? SchedulerConfig.Default.MaxNumRunningSequences : 4,
+            scheduler.MaxNumRunningSequences);
+        Assert.True(scheduler.MaxNumRunningSequences > 1);
     }
 
     private static string RepoRoot()
