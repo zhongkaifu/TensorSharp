@@ -1471,7 +1471,20 @@ namespace TensorSharp.Models
             ClearGraphCache();
             if (IsGgmlBackend) GgmlBasicOps.ReleaseKeptArenas();
             DropIdleSlotDeviceCopies();
+            if (_backend == BackendType.GgmlCuda && HasDFlash)
+            {
+                // This runs between graph attempts, when a one-shot plan can no longer refer to the shared arena.
+                // The native run guard cannot free that arena while a plan bound to it is waiting to execute.
+                RunWhileOtherGgmlModelsAreIdle(() =>
+                {
+                    GgmlBasicOps.ReleaseReuseComputeBuffers();
+                    GgmlBasicOps.DFlashResetCaches();
+                });
+            }
         }
+
+        /// <summary>Make space for a cold projector on the same CUDA device as this model.</summary>
+        internal void ReclaimCudaGraphMemoryForVision() => FreeGraphMemory();
 
         /// <summary>A graph's build found no device memory for its compute buffer (ggml_ops_graph_builder.cpp).</summary>
         private static bool IsGraphAllocationFailure(Exception ex)

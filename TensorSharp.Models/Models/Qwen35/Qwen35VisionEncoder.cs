@@ -46,7 +46,19 @@ namespace TensorSharp.Models
         // Optional ModelBase reference for cooperative GpuComputeLock
         // yielding between encoder blocks. See Gemma4VisionEncoder.
         private ModelBase _hostModel;
-        public void SetHostModel(ModelBase model) => _hostModel = model;
+        private Qwen4ExpRuntimeModel _coldCudaTowerOwner;
+        private readonly object _residencyLock = new();
+        private int _mediaPreparations;
+        private bool _madeRoomForMedia;
+
+        public void SetHostModel(ModelBase model)
+        {
+            _hostModel = model;
+            _coldCudaTowerOwner = model is Qwen4ExpRuntimeModel { DFlashSettings.MixerInputTaps: true } qwen4
+                && qwen4.Mesh.IsSingleDevice && _allocator is GgmlAllocator { Context.BackendType: GgmlBackendType.Cuda }
+                && GgmlBasicOps.TryGetDeviceMemoryInfo(out _, out long total)
+                && total is > 0 and <= (24L << 30) ? qwen4 : null;
+        }
 
         /// <summary>Tests: stands in for the host model's <see cref="ModelBase.ServesExpertsFromHost"/>.</summary>
         internal bool? ServesExpertsFromHostForTests { get; set; }
@@ -54,6 +66,8 @@ namespace TensorSharp.Models
         /// <summary>The language model beside the tower runs past its device's memory (it serves routed experts from the
         /// host), so the tower's device copies come out of the memory those experts are read through.</summary>
         private bool HostModelServesExpertsFromHost => ServesExpertsFromHostForTests ?? _hostModel?.ServesExpertsFromHost ?? false;
+
+        private bool ReleasesIdleDeviceCopies => HostModelServesExpertsFromHost || _coldCudaTowerOwner != null;
 
         /// <summary>
         /// Drops the device copies the GGML ops keep of the tower's host tensors (its weights, their F16 and transposed
@@ -88,25 +102,58 @@ namespace TensorSharp.Models
         /// </summary>
         public void ReleaseDeviceCopiesWhenHostServesExperts()
         {
-            if (HostModelServesExpertsFromHost)
-                ReleaseDeviceCopies();
+            lock (_residencyLock)
+                if (_mediaPreparations == 0 && HostModelServesExpertsFromHost)
+                    ReleaseDeviceCopies();
+        }
+
+        // Preparations can interleave when an encode yields the GPU lock. Keep the mirrors until the last one finishes.
+        internal void BeginMediaPreparation()
+        {
+            lock (_residencyLock)
+                _mediaPreparations++;
+        }
+
+        internal void MakeRoomForUncachedMedia()
+        {
+            Qwen4ExpRuntimeModel owner = _coldCudaTowerOwner;
+            if (owner == null) return;
+            lock (owner.GpuComputeLock)
+            lock (_residencyLock)
+            {
+                if (_madeRoomForMedia) return;
+                owner.ReclaimCudaGraphMemoryForVision();
+                _madeRoomForMedia = true;
+            }
+        }
+
+        internal void EndMediaPreparation()
+        {
+            lock (_residencyLock)
+            {
+                if (--_mediaPreparations != 0) return;
+                _madeRoomForMedia = false;
+                if (ReleasesIdleDeviceCopies)
+                    ReleaseDeviceCopies();
+            }
         }
 
         /// <summary>
         /// Encode one small blank frame (a frame pair on a video-capable tower) so the first real request does not pay the
         /// tower's one-time device setup: on a CUDA server beside its language model, the first clip's encoder graphs took
         /// about 10 s more than the next clip's, and an image encoded first left 0.6 s of that. GGML GPU backends only;
-        /// TS_QWEN_VISION_WARMUP=0 skips it. Skipped beside a language model that serves experts from the host
-        /// (<see cref="HostModelServesExpertsFromHost"/>): the warm-up leaves the tower's device copies resident, and Qwen3.8
+        /// TS_QWEN_VISION_WARMUP=0 skips it. Towers that release their idle device copies also skip warm-up. The copies
+        /// outlived warm-up, and Qwen3.8
         /// Flash Next on a 48 GB M5 Pro (tiered experts read from the host) then had 1.4 GB less to page its experts
         /// through: after a 4K-token prompt and a long answer, four concurrent requests decoded 49 tok/s in all where a
-        /// fresh server decoded 69 (63 and 63 without the warm-up).
+        /// fresh server decoded 69 (63 and 63 without the warm-up). An idle projector also left too little memory for text
+        /// prefill after mixed-length DFlash2 requests on a 24 GiB CUDA device.
         /// </summary>
         public void WarmUp()
         {
             if (!_useNativeAttention || Environment.GetEnvironmentVariable("TS_QWEN_VISION_WARMUP") == "0"
                 || _allocator is not GgmlAllocator ggml || ggml.Context.BackendType == GgmlBackendType.Cpu
-                || HostModelServesExpertsFromHost)
+                || ReleasesIdleDeviceCopies)
                 return;
             int side = 4 * _patchSize * _spatialMergeSize;
             var frame = new float[3 * side * side];
