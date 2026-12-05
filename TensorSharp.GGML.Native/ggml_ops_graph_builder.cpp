@@ -1130,7 +1130,7 @@ namespace
         // Keep the existing download order for graphs that copy leaf state back to the host as well.
         if (std::any_of(g->leaves.begin(), g->leaves.end(), downloads_state)) return;
 
-        constexpr std::size_t cap = 64 * 1024;
+        static constexpr std::size_t cap = 64 * 1024;
         std::size_t total = 0;
         for_each_result(g, [&total](const ggml_tensor*, void*, std::size_t bytes) {
             if (total <= cap) total = bytes <= cap - total ? total + bytes : cap + 1;
