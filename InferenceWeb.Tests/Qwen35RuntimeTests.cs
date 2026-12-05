@@ -2862,6 +2862,39 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.Equal(0, unified.EnsureSequenceSlot("second", 64));
     }
 
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AnEmptyPooledReservationPrimesItsNewKvBeforeTheFirstGraph()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        using var model = Create(Fixture("dense"), backend: BackendType.GgmlCuda);
+        var unified = (IUnifiedBatchModel)model;
+        var rows = new float[1][];
+        Assert.Equal(0, unified.EnsureSequenceSlot("warm", 64));
+        Assert.True(unified.TryForwardUnified(["warm"], [new[] { 61, 62 }], [0], rows));
+        var recurrent = model.SlotStatesForTests("warm");
+        Assert.True(model.SlotCapacityForTests("warm") < 2048);
+        model.OnSequenceReleased("warm");
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+
+        Assert.Equal(0, unified.EnsureSequenceSlot("grown", 2048));
+        Assert.Equal(2048, model.SlotCapacityForTests("grown"));
+        Assert.Same(recurrent, model.SlotStatesForTests("grown"));
+        Tensor[] keys = model.SlotCachesForTests("grown").Where(entry => entry != null).SelectMany(entry => entry)
+            .Where(tensor => tensor != null).ToArray();
+        Assert.NotEmpty(keys);
+        foreach (Tensor key in keys)
+            Assert.Equal(key.Storage.ByteLength,
+                TensorSharp.GGML.GgmlBasicOps.CachedBufferBytes(TensorComputePrimitives.GetStoragePointer(key)));
+
+        int[][] prompt = [new[] { 71, 72, 73 }];
+        Assert.True(unified.TryForwardUnified(["grown"], prompt, [0], rows));
+        float[] grown = (float[])rows[0].Clone();
+        Assert.Equal(0, unified.EnsureSequenceSlot("fresh", 2048));
+        Assert.True(unified.TryForwardUnified(["fresh"], prompt, [0], rows));
+        Assert.Equal(grown.Select(BitConverter.SingleToInt32Bits).ToArray(),
+            rows[0].Select(BitConverter.SingleToInt32Bits).ToArray());
+    }
+
     /// <summary>A slot whose rows a graph left on the device grows there (new caches zero-filled on the device, the rows
     /// copied device to device) when a request's reservation passes its capacity, and decoding continues exactly as
     /// without the growth. Through the host it downloaded every row and uploaded them again.</summary>

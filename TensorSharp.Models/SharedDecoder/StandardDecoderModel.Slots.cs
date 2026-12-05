@@ -954,6 +954,10 @@ namespace TensorSharp.Models
                 slot.V = v;
                 slot.Capacity = capacity;
                 RepointDependents(oldK, slot);   // the grown caches hold every row the checkpoints share
+                // An empty pooled slot grew into all-zero caches. Prime only those new tensors after freeing the old
+                // mirrors, so binding the first graph does not upload the entire reservation from the host.
+                if (slot.Length == 0)
+                    PrimeDeviceCopies(new Slot { K = k, V = v, Capacity = capacity }, overwritten: false);
             }
             finally
             {
