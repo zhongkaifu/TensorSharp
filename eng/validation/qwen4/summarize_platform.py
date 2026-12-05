@@ -149,7 +149,7 @@ def generate(manifest, engines, source, output):
         ax.bar_label(bars, labels=counts, rotation=90, fontsize=7, padding=3)
     format_axis(ax, "Quality suite", "Share of cases passed", range(len(labels_quality)), labels_quality)
     ax.set_ylim(0, 1.22)
-    ax.legend(ncol=3, fontsize=8)
+    ax.legend(loc="lower center", bbox_to_anchor=(.5, 1.02), ncol=3, fontsize=8)
     save(fig, "quality")
 
     notes = [line for note in manifest.get("notes", []) for line in (note, "")]

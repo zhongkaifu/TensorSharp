@@ -147,6 +147,10 @@ namespace tsm
     // qsa_attn_encode's lists: idx I32 [width, T], each token's finite cells ascending, and cnt I32 [T].
     bool qsa_compact_encode(ggml_backend* backend, const ggml_tensor* mask, ggml_tensor* idx, ggml_tensor* cnt,
                             int T, int n_cells, int width);
+    // A compatible TOP_K_MASK can provide the same ordered cells from its inputs, without allocating its result.
+    bool qsa_compact_picks_supported(const ggml_tensor* selection);
+    bool qsa_compact_picks_encode(ggml_backend* backend, const ggml_tensor* selection, ggml_tensor* idx,
+                                  ggml_tensor* cnt, int width);
     // The narrowest window qsa_attn_supported takes, for tests (0: the default and TS_METAL_QSA_ATTN_MIN_CELLS).
     void qsa_attn_set_min_cells(int cells);
 

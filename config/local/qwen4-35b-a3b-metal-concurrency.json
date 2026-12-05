@@ -8,6 +8,7 @@
   "kv-cache-dtype": "f16",
   "environment": {
     "MAX_CONTEXT": "16384",
+    "TS_KV_INITIAL_TOKENS": "512",
     "TS_SCHED_MAX_RUNNING_SEQS": "16",
     "TS_SCHED_MAX_BATCHED_TOKENS": "4096",
     "TS_SCHED_NUM_BLOCKS": "64",

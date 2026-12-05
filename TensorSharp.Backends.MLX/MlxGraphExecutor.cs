@@ -38,11 +38,15 @@ namespace TensorSharp.MLX
         public MlxGraphExecutor(IAllocator allocator) : base(allocator)
         {
             bool deviceGreedy = Environment.GetEnvironmentVariable("TS_MLX_DEVICE_GREEDY") != "0";
+            bool sparseQsa = Environment.GetEnvironmentVariable("TS_MLX_SPARSE_QSA") == "1" && DeviceTopKAndMask
+                && Environment.GetEnvironmentVariable("TS_MLX_LIGHTNING_INDEXER") != "0";
             Capabilities = base.Capabilities with
             {
                 GreedyIdOutputs = deviceGreedy,
                 GreedyPromptIds = deviceGreedy,
                 StructuralCausalMasks = Environment.GetEnvironmentVariable("TS_MLX_STRUCTURAL_CAUSAL_MASKS") != "0",
+                SparsePrefillSelectedCells = sparseQsa,
+                SparseDecodeSelectedCells = sparseQsa && Environment.GetEnvironmentVariable("TS_MLX_SPARSE_QSA_DECODE") == "1",
             };
         }
 
@@ -86,7 +90,8 @@ namespace TensorSharp.MLX
 
         protected override bool Fuses(GraphFusion kind)
             => kind is GraphFusion.DeltaNetPrep or GraphFusion.GatedRmsNorm or GraphFusion.SwigluFfn or GraphFusion.RoutedExperts
-                or GraphFusion.GegluRoutedExperts or GraphFusion.FullAttention or GraphFusion.HeadRotary;
+                or GraphFusion.GegluRoutedExperts or GraphFusion.FullAttention or GraphFusion.HeadRotary
+                || (kind == GraphFusion.QsaAttention && Capabilities.SparsePrefillSelectedCells);
 
         /// <summary>The delta rule's prep and the gated norm after it as one Metal kernel each
         /// (MlxNative.GraphKernels).</summary>
@@ -97,6 +102,7 @@ namespace TensorSharp.MLX
             if (kind == GraphFusion.GegluRoutedExperts) return TryGegluRoutedExperts(inputs, weights, ip, results);
             if (kind == GraphFusion.FullAttention) return TryFullAttention(inputs, fp, results);
             if (kind == GraphFusion.HeadRotary) return TryHeadRotary(inputs, ip, fp, results);
+            if (kind == GraphFusion.QsaAttention) return TrySparseQsaAttention(inputs, ip, fp, results);
             foreach (Tensor t in inputs)
                 if (t == null || !(t.Storage is MlxStorage) || t.ElementType != DType.Float32) return false;
             float eps = fp != null && fp.Length > 0 ? fp[0] : 1e-6f;
@@ -628,6 +634,8 @@ namespace TensorSharp.MLX
                 for (int j = 0; j < k; j++) sum += w[r * k + j] = MathF.Exp(l[b + ids[r * k + j]] - top);
                 for (int j = 0; j < k; j++) w[r * k + j] = (float)(w[r * k + j] / sum);
             }
+
+            if (TrySortedExpertPrefill(x, ids, w, gate, up, down, k, rows, results)) return true;
 
             // Slots (row * k + j) grouped by expert; the pieces come back in that order and are put back in slot order.
             var byExpert = new List<int>[experts];

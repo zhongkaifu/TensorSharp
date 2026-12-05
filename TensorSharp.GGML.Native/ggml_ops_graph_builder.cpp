@@ -305,8 +305,12 @@ namespace
         case FUSED_HC_MIX:
             return { { IO_HC_XN, r.in[0] }, { IO_HC_G, r.in[1] }, { IO_HC_MIXED, r.results[0] } };
         case SELECTED_ATTENTION:
-            return { { IO_SEL_Q, r.in[0] }, { IO_SEL_MASK, r.in[3] }, { IO_SEL_IDX, r.results[0] }, { IO_SEL_CNT, r.results[1] },
-                     { IO_SEL_OUT, r.results[2] } };
+        {
+            std::vector<std::pair<IoRole, ggml_tensor*>> ops{ { IO_SEL_Q, r.in[0] }, { IO_SEL_IDX, r.results[0] },
+                { IO_SEL_CNT, r.results[1] }, { IO_SEL_OUT, r.results[2] } };
+            if (r.in[3] != nullptr) ops.emplace_back(IO_SEL_MASK, r.in[3]);
+            return ops;
+        }
         default:
             return {};
         }
@@ -1594,9 +1598,9 @@ namespace
             && t->type == type && ggml_is_contiguous(t);
     }
 
-    // A prompt chunk's flash attention under a selection's mask (every row at most `width` finite cells) over a wide
-    // window, as one device operation: the mask compacted into each row's cell list (tsm_qsa_compact), then the
-    // attention over those cells only (tsm_qsa_attn). Null where it does not apply.
+    // A prompt chunk's flash attention over a wide window, where each mask row leaves at most `width` finite cells.
+    // Compact the selection into ascending cell lists and run tsm_qsa_attn. When the mask is a TopKMask, its operands
+    // already specify the selection, so the compact pass can skip building the mask. Null where it does not apply.
     ggml_tensor* try_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
                                         float scale, std::int64_t width)
     {
@@ -1612,9 +1616,11 @@ namespace
                                      k->type, static_cast<int>(cells)))
             return nullptr;
         ggml_context* ctx = g->ctx;
+        const bool compact_picks = tsm::qsa_compact_picks_supported(mask);
+        ggml_tensor* mask_in = compact_picks ? mask->src[0] : mask;
         DeviceRegion r;
         r.kind = SELECTED_ATTENTION;
-        r.in = { ggml_cont(ctx, q), k, v, mask };   // the queries as the kernel reads them, [D, T, H]
+        r.in = { ggml_cont(ctx, q), k, v, compact_picks ? nullptr : mask };  // queries as the kernel reads them, [D, T, H]
         r.results = { ggml_new_tensor_2d(ctx, GGML_TYPE_I32, width, T), ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T),
                       ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, heads, T) };   // the flash attention's [D, H, T]
         ggml_tensor *qc = r.in[0], *idx = r.results[0], *cnt = r.results[1], *out = r.results[2];
@@ -1624,12 +1630,28 @@ namespace
         seg.layer = static_cast<int>(g->regions.size());
         seg.device_name = "selected attention";
         seg.seq_len = t;
-        // After the queries, the mask and this layer's cache writes (effects, expanded before in program order).
-        seg.device_inputs = { qc, mask, k, v };
+        // After the queries, the selection inputs and this layer's cache writes (effects, expanded before in program order).
+        seg.device_inputs = { qc, mask_in, k, v };
+        if (compact_picks)
+        {
+            // Like the host expert seam's router view, this no-op extends the operands' allocation lifetimes to the
+            // seam. The source queries already live in the seam buffer, so the marker itself needs no allocation.
+            auto* hold = ggml_view_1d(ctx, qc, 1, 0);
+            for (int i = 0; i < 5; ++i)
+                if (ggml_tensor* input = mask->src[i])
+                {
+                    hold->src[1 + i] = input;
+                    if (i > 0) seg.device_inputs.push_back(input);
+                }
+            seg.device_inputs.push_back(hold);
+        }
         seg.device_outputs = { idx, cnt, out };
-        seg.device_op = [qc, k, v, mask, idx, cnt, out, t, n_cells, w, n_head, n_head_kv, scale](ggml_backend_t backend) {
-            return tsm::qsa_compact_encode(backend, mask, idx, cnt, t, n_cells, w)
-                && tsm::qsa_attn_encode(backend, qc, k, v, idx, cnt, mask, out, t, n_head, n_head_kv, n_cells, w, scale);
+        seg.device_op = [qc, k, v, mask, mask_in, idx, cnt, out, t, n_cells, w, n_head, n_head_kv, scale, compact_picks]
+            (ggml_backend_t backend)
+        {
+            const bool compacted = compact_picks ? tsm::qsa_compact_picks_encode(backend, mask, idx, cnt, w)
+                : tsm::qsa_compact_encode(backend, mask, idx, cnt, t, n_cells, w);
+            return compacted && tsm::qsa_attn_encode(backend, qc, k, v, idx, cnt, mask_in, out, t, n_head, n_head_kv, n_cells, w, scale);
         };
         g->regions.push_back(std::move(r));
         g->host_moe.push_back(std::move(seg));

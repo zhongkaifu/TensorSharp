@@ -199,7 +199,8 @@ namespace TensorSharp.Graph
         /// [idxDim, idxHeads, rows] (rotated), the indexer cache [2 idxDim, capacity], the attention's queries [d, heads, rows],
         /// the K and V caches [d, capacity, kvHeads] and the rows' KV indices [rows] (the rows the step wrote). Ip: R, picks,
         /// the window (the keys the mask spans), idxDim, idxHeads, heads, kvHeads, d, the attention's key bound (its kvMax).
-        /// In optional Ip[9], bit value 1 requests sparse prefill and bit value 4 requests indexed, one-row sparse decode.
+        /// In optional Ip[9], bit value 1 requests sparse prefill and bit value 4 requests indexed attention for one canonical row,
+        /// whether it is a decode token or a prompt's final chunk and whether the graph replays.
         /// Bit value 2 opts into scoring the mapped pooled keys directly during indexed decode.
         /// Both use the canonical layout. Rows are absolute cache positions,
         /// block b maps in order to cells [b * ratio, (b + 1) * ratio), and the tail consists of the current

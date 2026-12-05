@@ -8,8 +8,7 @@ the earlier [Qwen3.8-Flash-Next preview](qwen38-flash-next.md) both use
 `general.architecture = qwen4exp`; their weights, dimensions and companion files
 are different. Current source handles Qwen4's merged projection tensors,
 `qwen4` pre-tokenizer and compact reasoning/template framing. The presets below
-record model-specific Metal and CUDA validation; this documentation update did
-not re-run those measurements.
+record model-specific Metal and CUDA validation for their stated checkpoints and settings.
 
 ## Model and downloads
 
@@ -250,6 +249,29 @@ the previous large-selection and mask paths. Real Qwen4 64K diagnostics produced
 the same 128 output token IDs as the previous host-selection path. These
 diagnostics do not change the public MLX loader policy.
 
+For GGML Metal prefill, the shared graph executor can expand a compatible
+`TopKMask` selection directly into sorted, deduplicated key lists. This skips
+materializing and scanning the selected mask, while retaining the original
+attention kernel and its accumulation order. `TS_METAL_QSA_COMPACT_PICKS=0`
+restores the mask-based compaction. All native code lives in TensorSharp; the
+fetched ggml dependency is unchanged.
+
+The MLX executor also reuses the exact F32 scoring kernel across growing matrix
+dimensions with the same argument layout, instead of compiling a new specialization at each context width.
+`TS_MLX_TILED_EXACT_MATMUL=1` opts into a tiled version that shares key loads across
+queries and retains each output's increasing-K FP32 fused multiply-add order.
+Both kernels are checked against sequential FP32 FMA, including partial tiles.
+Two experimental paths remain opt-in: `TS_MLX_SPARSE_QSA=1` enables selected-cell
+prefill, and `TS_MLX_SORTED_EXPERT_PREFILL=1` groups resident quantized expert routes
+for three sorted MLX quantized products before restoring the original route order
+and weighted sum. They implement shared graph regions and can be used by other
+models emitting the same contracts. Unsupported shapes or formats retain their
+existing operations. Indexed MLX decode requires both
+`TS_MLX_SPARSE_QSA=1` and `TS_MLX_SPARSE_QSA_DECODE=1`; it is not enabled by the
+prefill switch alone. Disabling the device TopK or LightningIndexer path also
+disables the sparse fusion.
+These experimental switches do not enable the public Qwen4 MLX loader.
+
 The Safetensors text loader covers Qwen4 MoE inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF
 projector. The official FP8 checkpoint uses a different text-weight format
@@ -387,10 +409,12 @@ and 256K input tokens, with separate C1/C4/C8/C16 serving measurements:
   used UD-IQ4_XS GGUF, so its different weight quantization limits quality comparisons.
 - On the 48 GB M5 Pro, TensorSharp `ggml_metal` and llama.cpp used the same
   Qwen4 UD-Q4_K_XL GGUF and F16 KV. The initial TensorSharp 256K run exhausted
-  Metal memory; a fresh process with 256-token prefill chunks, a 1 GB host
-  expert cache and unwired cache pages completed both performance and retrieval.
-  The [256K capacity overlay](../../config/local/qwen4-35b-a3b-metal-256k.json)
-  records those settings and a 128-token output limit.
+  Metal memory with a full-window idle primary cache. The current
+  [256K capacity overlay](../../config/local/qwen4-35b-a3b-metal-256k.json)
+  starts that cache at 512 tokens, uses 1,024-token prefill chunks and a 1 GB
+  unwired host expert cache, and limits output to 128 tokens. Each request still
+  reserves its prompt and output capacity within the unchanged 262,400-token
+  window. This configuration completed both performance and long retrieval.
   The separate concurrent profile above was measured with 534 input tokens.
 - MLX changes were checked with native executor tests and real Qwen4 diagnostics
   through the shared runtime, including 4K sparse-attention retrieval and a
