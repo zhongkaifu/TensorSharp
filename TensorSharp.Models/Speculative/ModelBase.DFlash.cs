@@ -223,6 +223,9 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual string DFlashDrafterRefusal => null;
 
+        /// <summary>Whether the target supports the trained mixer inputs of this causal DFlash2 companion.</summary>
+        private protected virtual bool AllowsCausalDFlash2(GgufFile draft) => false;
+
         /// <summary>True when a usable DFlash drafter is attached to this model.</summary>
         public bool HasDFlash => _hasDFlash;
 
@@ -265,7 +268,7 @@ namespace TensorSharp.Models
                 throw new System.IO.FileNotFoundException("DFlash drafter GGUF not found.", ggufPath);
 
             using var draft = new GgufFile(ggufPath);
-            var cfg = DFlashConfig.FromGguf(draft);
+            var cfg = DFlashConfig.FromGguf(draft, AllowsCausalDFlash2(draft));
             // A full-attention drafter attends the trunk's context through its ring (at most FullAttentionWindowCap rows).
             cfg.ServeFullAttention(MaxContextLength);
             if (cfg.FullAttention)

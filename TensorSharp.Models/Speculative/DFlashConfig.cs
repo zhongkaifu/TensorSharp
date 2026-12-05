@@ -245,6 +245,9 @@ namespace TensorSharp.Models
         /// llama.cpp context keeps the causal mask over the block's keys).</summary>
         public bool CausalBlock { get; private set; }
 
+        /// <summary>The admitted causal DFlash2 companion reads the target's prepared mixer inputs.</summary>
+        internal bool MixerInputTaps { get; private set; }
+
         /// <summary>dflash.dspine.version: the layout of a DSpine export (eng/dspine-to-gguf.py
         /// writes 1). 0 = not a DSpine drafter. DSpine (Tencent) is a DFlash block drafter with
         /// block-causal attention and a code bridge written into the residual stream after
@@ -301,7 +304,9 @@ namespace TensorSharp.Models
             => ((value + alignment - 1) / alignment) * alignment;
 
         /// <summary>Reads every "dflash.*" key from an opened drafter GGUF.</summary>
-        public static DFlashConfig FromGguf(GgufFile gguf)
+        public static DFlashConfig FromGguf(GgufFile gguf) => FromGguf(gguf, allowCausalDFlash2: false);
+
+        internal static DFlashConfig FromGguf(GgufFile gguf, bool allowCausalDFlash2)
         {
             ArgumentNullException.ThrowIfNull(gguf);
 
@@ -411,8 +416,9 @@ namespace TensorSharp.Models
             if (cfg.SwaPattern.Length == 0)
                 cfg.SwaPattern = Enumerable.Repeat(true, cfg.NumLayers).ToArray();
 
+            cfg.MixerInputTaps = cfg.CausalBlock && allowCausalDFlash2;
             cfg.ApplyDiagnosticOverrides();
-            cfg.ValidateSelfConsistent();
+            cfg.ValidateSelfConsistent(allowCausalDFlash2);
             return cfg;
         }
 
@@ -446,7 +452,7 @@ namespace TensorSharp.Models
         private static bool IsDisabled(string envVar)
             => string.Equals(Environment.GetEnvironmentVariable(envVar), "0", StringComparison.Ordinal);
 
-        private void ValidateSelfConsistent()
+        private void ValidateSelfConsistent(bool allowCausalDFlash2)
         {
             if (NumLayers <= 0)
                 throw new InvalidOperationException($"{ArchName}.block_count is missing or zero.");
@@ -501,6 +507,9 @@ namespace TensorSharp.Models
                     "DFlash selector needs selector_rank and selector_top_k together "
                     + $"(got {SelectorRank} / {SelectorTopK}).");
             }
+            if (!IsDSpine && CausalBlock && (HasConv || HasSelector) && !allowCausalDFlash2)
+                throw new NotSupportedException(
+                    $"A block-causal DFlash2 drafter ({ArchName}.attention.causal = true) requires a target that supports its capture format.");
             ValidateDSpine();
             if (SwaPattern.Length != NumLayers)
             {
@@ -528,18 +537,7 @@ namespace TensorSharp.Models
         /// </summary>
         private void ValidateDSpine()
         {
-            if (!IsDSpine)
-            {
-                // A block-causal DFlash drafter (the Nemotron-3.5 DSpark module): row i of the block sees rows 0 .. i, which
-                // the block's mask says; a DFlash2 selector or convolution was trained non-causal.
-                if (CausalBlock && (HasConv || HasSelector))
-                {
-                    throw new NotSupportedException(
-                        $"{ArchName}.attention.causal = true on a DFlash2 drafter (a selector or convolution): TensorSharp runs a "
-                        + "block-causal drafter as DSpine or as a plain or DSpark DFlash block.");
-                }
-                return;
-            }
+            if (!IsDSpine) return;
             if (DSpineVersion != SupportedDSpineVersion)
             {
                 throw new NotSupportedException(

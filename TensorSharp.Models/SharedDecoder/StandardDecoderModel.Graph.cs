@@ -2173,6 +2173,7 @@ namespace TensorSharp.Models
             int ranks = steps.Length, hiddenSize = Config.HiddenSize, width = StreamWidth;
             int tail = walk.Pruning.KvSharedTail ? KvSharedTailStart : -1;
             bool taps = walk.TapsForTests;
+            bool mixerInputCaptures = DFlashSettings is { MixerInputTaps: true };
             if (request.CaptureLayers.Length > 0)
             {
                 outputs.Captures = new int[request.CaptureLayers.Length];
@@ -2188,17 +2189,16 @@ namespace TensorSharp.Models
                         h[r] = EmitLastRows(steps[r], h[r], width);
                         steps[r].PruneToLastRows();
                     }
-                for (int c = 0; c < request.CaptureLayers.Length; c++)
-                    if (request.CaptureLayers[c] == layer)
-                        outputs.Captures[c] = EmitCaptureOutput(lead, h[0], request, layer);
-                if (TapDFlashFollow(lead, h[0], layer, walk.DFlashTargets, walk.DFlashTaps))
-                    EmitDFlashFollow(lead, walk.DFlashTaps, walk.DFlash);
+                if (!mixerInputCaptures)
+                    EmitBlockCaptures(lead, h[0], layer, request, walk, ref outputs);
                 for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
                 if (_hasMixer[layer])
                 {
                     for (int r = 0; r < ranks; r++)
                     {
                         int normed = EmitBlockInput(steps[r], layer, h[r], BlockSite.Mixer, out context[r]);
+                        if (r == 0 && mixerInputCaptures)
+                            EmitBlockCaptures(lead, normed, layer, request, walk, ref outputs, mixerInput: true);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.in", normed, hiddenSize);
                         block[r] = _recurrentLayer[layer] ? EmitRecurrentMixer(steps[r], layer, normed) : EmitAttention(steps[r], layer, normed);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.out", block[r], hiddenSize);
@@ -2237,6 +2237,16 @@ namespace TensorSharp.Models
                 }
                 for (int r = 0; r < ranks; r++) steps[r].Boundary(h[r]);
             }
+        }
+
+        private void EmitBlockCaptures(GraphStep step, int source, int layer, GraphRequest request, in BlockWalk walk,
+            ref StepOutputs outputs, bool mixerInput = false)
+        {
+            for (int c = 0; c < request.CaptureLayers.Length; c++)
+                if (request.CaptureLayers[c] == layer)
+                    outputs.Captures[c] = EmitCaptureOutput(step, source, request, layer, mixerInput);
+            if (TapDFlashFollow(step, source, layer, walk.DFlashTargets, walk.DFlashTaps, mixerInput))
+                EmitDFlashFollow(step, walk.DFlashTaps, walk.DFlash);
         }
 
         /// <summary>Whether this step runs the KV-shared tail on each sequence's last row only (<see cref="PrunesKvSharedRows"/>):
@@ -2291,7 +2301,7 @@ namespace TensorSharp.Models
 
         /// <summary>Tap the stream <paramref name="h"/> entering <paramref name="layer"/> (the stack's end at NumLayers) for
         /// the DFlash rings' follow where the drafter reads it; true when this tap completes the drafter's rows.</summary>
-        private bool TapDFlashFollow(GraphStep step, int h, int layer, int[] targets, int[] taps)
+        private bool TapDFlashFollow(GraphStep step, int h, int layer, int[] targets, int[] taps, bool mixerInput = false)
         {
             if (taps == null) return false;
             bool tapped = false;
@@ -2299,7 +2309,8 @@ namespace TensorSharp.Models
             for (int t = 0; t < targets.Length; t++)
             {
                 if (taps[t] >= 0 || (layer < Config.NumLayers ? targets[t] != layer : targets[t] < Config.NumLayers)) continue;
-                taps[t] = row = row >= 0 ? row : EmitCaptureRow(step, h);
+                if (row < 0) row = mixerInput ? h : EmitCaptureRow(step, h);
+                taps[t] = row;
                 tapped = true;
             }
             return tapped && Array.TrueForAll(taps, x => x >= 0);
@@ -3249,10 +3260,10 @@ namespace TensorSharp.Models
 
         /// <summary>A captured layer input as an output: every row's, or the step's last
         /// <see cref="GraphRequest.CaptureTail"/> rows' (copied out, so the rest is freed with the step).</summary>
-        private int EmitCaptureOutput(GraphStep step, int stream, GraphRequest request, int layer)
+        private int EmitCaptureOutput(GraphStep step, int stream, GraphRequest request, int layer, bool mixerInput = false)
         {
             int rows = step.Rows, hiddenSize = Config.HiddenSize;
-            int x = EmitCaptureRow(step, stream, layer);
+            int x = mixerInput ? stream : EmitCaptureRow(step, stream, layer);
             int tail = request.CaptureTail > 0 && request.CaptureTail < rows ? request.CaptureTail : rows;
             if (tail < rows)
                 x = step.Cont(step.View2(x, hiddenSize, tail, hiddenSize * 4L, (rows - tail) * (long)hiddenSize * 4));
@@ -4780,6 +4791,9 @@ namespace TensorSharp.Models
             internal bool CanUseDeviceByteLookup => _m.GraphExecutor.Capabilities.DeviceByteLookup
                 && (!_m.IsGgmlBackend || (_m.Mesh.IsSingleDevice && !_m.RankGraphs
                     && _m.LayerSplitGroup == null && !_m.AnyExpertLayerOffloaded()));
+
+            internal bool CanUseDeviceIq4NlLookup => _m.GraphExecutor.Capabilities.DeviceIq4NlLookup
+                && _m.Mesh.IsSingleDevice && !_m.RankGraphs && _m.LayerSplitGroup == null;
 
             /// <summary>Bind one packed byte buffer and expand it through a fixed table on the graph's executor.</summary>
             internal int InputByteLookup(int[] packed, float[] table, long width, long rows, out int input)

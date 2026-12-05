@@ -352,6 +352,14 @@ TensorSharp reads its rows from the file mapping on the host, without binding
 that table on the GPU. Total download size is therefore different from the
 resident accelerator-weight size.
 
+Set `TS_Q4E_PACKED_GGUF_PLE=1` to stage the requested IQ4_NL rows in their
+original block format during single-device `ggml_metal` or `ggml_cuda`
+prefill of at least 32 tokens. The shared graph expands them to FP32 with
+`GetRows`. A Qwen4-35B-A3B token stages 1,152 bytes of PLE data and one
+4-byte index in this mode, compared with 8,192 bytes of expanded data.
+The switch defaults off. The runtime also supports next-chunk prefetch
+with this representation.
+
 After the usual [native backend setup](../getting_started.md), run a text
 prompt with the Apple Silicon preset and embedded MTP:
 
@@ -447,13 +455,25 @@ The repository's [Qwen4 chat protocol tests](../../InferenceWeb.Tests/Qwen4ChatP
 compare the GGUF template with Hugging Face reference renders and check this
 deliberate default difference.
 
-## MTP and validation limits
+## Speculative decoding and validation limits
 
 The primary Unsloth package contains the NextN MTP draft block. The runtime
 reads `nextn_predict_layers`, subtracts it from the decoder layer count, and
 loads the embedded draft block. The separate-head loader is used only
 when no embedded draft layer was found. Use `--spec` with the primary recipe
 above; this uses its embedded head.
+
+To use the [Qwen4-35B-A3B DFlash2 companion GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d),
+pass `--draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf`. The draft
+graph uses causal attention within the block and reads the prepared mixer
+inputs at zero-based target layers 20, 24, 28, 32 and 36. The shared
+runtime verifies the draft tokens against the target. This companion defaults
+to four proposals per verify step and a cumulative confidence threshold of 0.35.
+Use `--spec-draft N` to set the proposal limit for a workload. Greedy text can
+vary when target verification runs in batches.
+Single-device loading skips the target's embedded MTP block when this companion
+is selected. With `ggml_cuda` on one GPU of at most 24 GiB, the default
+single-request prefill step is capped at 2,048 tokens with this drafter.
 
 The presets record full-model checks performed on December 4, 2026:
 

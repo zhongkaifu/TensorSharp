@@ -254,6 +254,11 @@ Qwen4 PLE 预读与保留末 token 的前缀场景，以及 GGML CUDA GDN。Dire
 两套模型包的第二分片都是 11.5 GB 的 PLE n-gram 表。TensorSharp 在主机上从文件
 映射中读取需要的行，不把整张表绑定到 GPU，因此下载大小与加速器常驻权重大小不同。
 
+设置 `TS_Q4E_PACKED_GGUF_PLE=1` 后，单设备 `ggml_metal` 或 `ggml_cuda` 对
+至少 32 个 token 的预填充步骤使用原始块格式暂存所需的 IQ4_NL 行，再由共享图
+的 `GetRows` 展开为 FP32。Qwen4-35B-A3B 每个 token 暂存 1,152 字节 PLE
+数据及 4 字节索引，展开后则需暂存 8,192 字节。开关默认关闭，也支持下一块的预取。
+
 完成常规的[原生后端配置](../getting_started_zh-cn.md)后，通过 Apple Silicon
 预设运行文本提示并启用内嵌 MTP：
 
@@ -333,11 +338,20 @@ API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`med
 仓库中的 [Qwen4 聊天协议测试](../../InferenceWeb.Tests/Qwen4ChatProtocolTests.cs)
 对照 Hugging Face 参考渲染检查 GGUF 模板，并检查这一有意保留的默认值差异。
 
-## MTP 与验证限制
+## 投机解码与验证限制
 
 首选的 Unsloth 包内嵌 NextN MTP 草稿块。运行时读取 `nextn_predict_layers`，
 从解码层数中减去它，并加载内嵌草稿块。只有没有发现内嵌草稿层时才会进入独立头加载路径。
 请对上述首选示例使用 `--spec`，此时使用包内的草稿头。
+
+要使用 [Qwen4-35B-A3B DFlash2 伴随 GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)，
+传入 `--draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf`。草稿图在块内使用
+因果注意力，并读取目标模型从零开始计数的第 20、24、28、32、36 层混合器输入。
+共享运行时用目标模型验证草稿 token。该草稿头默认每轮验证最多提出四个 token，
+累积置信度阈值为 0.35。可用 `--spec-draft N` 按负载设置草稿上限。批量验证时，
+贪婪解码的文本可能变化。单设备加载选择此草稿头时会跳过目标模型内嵌的 MTP 块。
+在显存不超过 24 GiB 的单张 `ggml_cuda` GPU 上，该草稿头默认将单请求的预填充块
+限制在 2,048 个 token 以内。
 
 预设记录了 2026 年 12 月 4 日进行的完整模型检查：
 

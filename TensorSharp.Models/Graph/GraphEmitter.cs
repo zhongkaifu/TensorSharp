@@ -199,6 +199,17 @@ namespace TensorSharp.Models.Graph
             return node;
         }
 
+        /// <summary>Bind prepacked rows in their original block format as a per-run input.</summary>
+        internal int InputQuantizedRows(byte[] values, int format, long width, long rows)
+        {
+            ArgumentNullException.ThrowIfNull(values);
+            if (values.LongLength != checked(NativeDequant.RowSize(format, width) * rows))
+                throw new ArgumentException("The packed input must contain exactly the declared rows.", nameof(values));
+            int node = Leaf(GraphLeafRole.Input, format, stackalloc long[] { width, rows }, IntPtr.Zero, 0);
+            RecordInput(node, Pin(values), values.LongLength, null, values);
+            return node;
+        }
+
         /// <summary>An F16 input [ne...] read from <paramref name="values"/> every run (a family's mask).</summary>
         public int InputF16(ushort[] values, params long[] ne)
         {

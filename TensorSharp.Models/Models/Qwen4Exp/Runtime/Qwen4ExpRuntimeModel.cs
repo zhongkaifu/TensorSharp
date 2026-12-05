@@ -54,6 +54,8 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_PACKED_BYTE_LOOKUP_PREFILL") == "1";
         private static readonly bool CoalescePlePrefill =
             Environment.GetEnvironmentVariable("TS_Q4E_PLE_COALESCE_PREFILL") == "1";
+        private static readonly bool UsePackedGgufPle =
+            Environment.GetEnvironmentVariable("TS_Q4E_PACKED_GGUF_PLE") == "1";
 
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
@@ -244,14 +246,44 @@ namespace TensorSharp.Models
         /// 33.9-34.1 tok/s; at the per-token default 0.15 four gave 33.7-34.0 twice and 19.6-20.1 twice.</summary>
         public override float SpecPreferredDraftGate => 0.5f;
 
-        /// <summary>DFlash blocks as Qwen4ExpModel verifies them: windows of up to six drafts, ended where the product of
-        /// the drafter's confidences falls below 0.5 (every verify row routes its own experts, and past QSA's dense budget
-        /// a row costs more). The dense hybrids' Metal tuning (five rows, no gate) drafted at 45% acceptance after a
-        /// 3.6K-token prompt and decoded 30.3-30.5 tok/s against Qwen4ExpModel's 31.8-31.9 at 68% (M5 Pro, UD-Q2_K_XL,
-        /// DFlash2 Q8_0).</summary>
-        public override int SpecPreferredDraftWindow => HasDFlash ? Math.Min(6, Math.Max(1, DFlashSettings.MaxDraftTokens)) : 3;
+        /// <summary>Qwen4-35B's causal DFlash2 uses the measured four-proposal window. Flash Next retains six:
+        /// each verify row routes its own experts, and rows past QSA's dense budget also run the indexer.</summary>
+        public override int SpecPreferredDraftWindow
+        {
+            get
+            {
+                if (!HasDFlash) return 3;
+                int preferredWindow = DFlashSettings.MixerInputTaps ? 4 : 6;
+                return Math.Clamp(DFlashSettings.MaxDraftTokens, 1, preferredWindow);
+            }
+        }
 
-        public override float SpecPreferredBlockGate => HasDFlash ? 0.5f : float.NaN;
+        public override float SpecPreferredBlockGate
+        {
+            get
+            {
+                if (!HasDFlash) return float.NaN;
+                return DFlashSettings.MixerInputTaps ? 0.35f : 0.5f;
+            }
+        }
+
+        private protected override bool AllowsCausalDFlash2(GgufFile draft)
+            => Config.HiddenSize == 2048 && Config.NumLayers == 40
+                && draft.GetString("general.base_model.0.repo_url") == "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+                && draft.GetUint32("dflash.conv_kernel_size", 0) == 2
+                && draft.GetUint32("dflash.conv_group_size", 0) == 16
+                && draft.GetUint32("dflash.selector_rank", 0) == 256
+                && draft.GetUint32("dflash.selector_top_k", 0) == 16
+                && draft.GetInt32Array("dflash.target_layers") is { } targets
+                && targets.AsSpan().SequenceEqual(stackalloc int[] { 20, 24, 28, 32, 36 });
+
+        private protected override bool UsesExternalBlockDrafterOnly(string draftModelPath)
+        {
+            string path = DFlashDraftFiles.Resolve(draftModelPath);
+            if (path == null) return false;
+            using var draft = new GgufFile(path);
+            return draft.GetBool("dflash.attention.causal", false) && AllowsCausalDFlash2(draft);
+        }
 
         /// <summary>Several sequences verify 6 rows in all: two sequences 3 rows each, three 2 each, four or more decode
         /// plainly together. Every row routes its own ten of 512 experts, so a verify costs about its rows, and the
@@ -539,15 +571,34 @@ namespace TensorSharp.Models
             if (usePacked && !step.IsDecode && !step.RecurrentSnapshots && step.Rows > 1
                 && _huggingFacePleTable is { SupportsPackedRows: true } hostTable)
             {
-                int[] packed = GatherPleRows(step, layer, packed: true).Packed;
+                int[] packed = GatherPleRows(step, layer, PleRowFormat.Fp8).Fp8Words;
                 int decoded = step.InputByteLookup(packed, hostTable.Fp8Lookup, Ple.Hidden, step.Rows, out int input);
                 step.RefillOnAdvance(input, () =>
                 {
-                    int[] now = GatherPleRows(step, layer, packed: true).Packed;
+                    int[] now = GatherPleRows(step, layer, PleRowFormat.Fp8).Fp8Words;
                     if (!ReferenceEquals(now, packed)) Array.Copy(now, packed, packed.Length);
                     return true;
                 });
                 return decoded;
+            }
+
+            const int iq4Nl = (int)GgmlTensorType.IQ4_NL;
+            if (UsePackedGgufPle && !step.IsDecode && !step.RecurrentSnapshots && step.Rows >= 32
+                && step.CanUseDeviceIq4NlLookup && _huggingFacePleTable == null && Ple.Hidden % 256 == 0 && Ple.HeadDim % 32 == 0
+                && _quantWeights.TryGetValue(PleTable, out QuantizedWeight table)
+                && table.GgmlType == iq4Nl && table.Ne0 == Ple.HeadDim)
+            {
+                byte[] packed = GatherPleRows(step, layer, PleRowFormat.Iq4Nl).Iq4NlBytes;
+                int input = step.InputQuantizedRows(packed, iq4Nl, Ple.Hidden, step.Rows);
+                int[] indices = new int[step.Rows];
+                for (int i = 0; i < indices.Length; i++) indices[i] = i;
+                step.RefillOnAdvance(input, () =>
+                {
+                    byte[] now = GatherPleRows(step, layer, PleRowFormat.Iq4Nl).Iq4NlBytes;
+                    if (!ReferenceEquals(now, packed)) Array.Copy(now, packed, packed.Length);
+                    return true;
+                });
+                return step.Op(GraphOp.GetRows, input, step.ConstantInputI32(indices, indices.Length));
             }
 
             float[] gathered = GatherPleRows(step, layer).Floats;
@@ -796,9 +847,12 @@ namespace TensorSharp.Models
         /// <summary>A prompt chunk's rows gathered while the chunk before it computed (<see cref="PrepareNextPrefillChunk"/>):
         /// the hashes it was gathered for and the rows, read on a worker.</summary>
         private sealed record PlePrefetch(int Start, int[] Ids, Task<PleRows> Rows);
-        private readonly record struct PleRows(float[] Floats, int[] Packed)
+        private enum PleRowFormat { Float, Fp8, Iq4Nl }
+
+        private readonly record struct PleRows(float[] Floats = null, int[] Fp8Words = null, byte[] Iq4NlBytes = null)
         {
-            public bool IsPacked => Packed != null;
+            public PleRowFormat Format => Fp8Words != null ? PleRowFormat.Fp8
+                : Iq4NlBytes != null ? PleRowFormat.Iq4Nl : PleRowFormat.Float;
         }
 
         private (int[] Tokens, int Start)? _pleHint;
@@ -861,15 +915,15 @@ namespace TensorSharp.Models
             }
         }
 
-        private PleRows GatherPleRows(GraphStep step, int layer, bool packed = false, float[] destination = null)
+        private PleRows GatherPleRows(GraphStep step, int layer, PleRowFormat format = PleRowFormat.Float, float[] destination = null)
         {
             PleSpec p = Ple;
             var ids = new int[(long)step.Rows * p.Heads];
             HashPleRows(step, layer, ids);
             // A replayable step that misses the graph cache is emitted twice (its signature, then its recording).
-            if (_pleLast is { } last && last.Rows.IsPacked == packed && last.Ids.AsSpan().SequenceEqual(ids)) return last.Rows;
-            PleRows embedded = TakePrefetchedPleRows(step, ids, packed)
-                ?? ReadPleInput(ids, packed, ref _plePackedRows, !step.IsDecode && !step.RecurrentSnapshots && step.Rows > step.Sequences, destination);
+            if (_pleLast is { } last && last.Rows.Format == format && last.Ids.AsSpan().SequenceEqual(ids)) return last.Rows;
+            PleRows embedded = TakePrefetchedPleRows(step, ids, format)
+                ?? ReadPleInput(ids, format, ref _plePackedRows, !step.IsDecode && !step.RecurrentSnapshots && step.Rows > step.Sequences, destination);
             _pleLast = (ids, embedded);
             if (step.Sequences == 1 && _pleHint is { } hint && hint.Start == step.Starts[0] + step.Counts[0])
             {
@@ -878,30 +932,34 @@ namespace TensorSharp.Models
                 var next = new int[(long)hint.Tokens.Length * p.Heads];
                 ((PleGdnState)step.SequenceState(0, layer)).PeekRows(hint.Tokens, hint.Start, next);
                 _plePrefetch?.Rows.Wait();
-                _plePrefetch = new PlePrefetch(hint.Start, next, Task.Run(() => ReadPleInput(next, packed, ref _plePrefetchPackedRows, prefill: true)));
+                _plePrefetch = new PlePrefetch(hint.Start, next, Task.Run(() => ReadPleInput(next, format, ref _plePrefetchPackedRows, prefill: true)));
             }
             return embedded;
         }
 
         /// <summary>The prefetched rows when this step is the hinted chunk or its start (the scheduler may hold a
         /// prompt's last token back), on the same history; null otherwise (a stale prefetch is dropped).</summary>
-        private PleRows? TakePrefetchedPleRows(GraphStep step, int[] ids, bool packed)
+        private PleRows? TakePrefetchedPleRows(GraphStep step, int[] ids, PleRowFormat format)
         {
             PlePrefetch prefetch = _plePrefetch;
             if (prefetch == null) return null;
             _plePrefetch = null;
             PleRows rows = prefetch.Rows.Result;
-            if (rows.IsPacked != packed || step.Sequences != 1 || step.Starts[0] != prefetch.Start || ids.Length > prefetch.Ids.Length
+            if (rows.Format != format || step.Sequences != 1 || step.Starts[0] != prefetch.Start || ids.Length > prefetch.Ids.Length
                 || !ids.AsSpan().SequenceEqual(prefetch.Ids.AsSpan(0, ids.Length)))
                 return null;
             PlePrefetchHitsForTests++;
             if (ids.Length == prefetch.Ids.Length) return rows;
             int n = checked(step.Rows * Ple.Hidden);
-            return packed ? new PleRows(null, rows.Packed.AsSpan(0, n / sizeof(int)).ToArray())
-                : new PleRows(rows.Floats.AsSpan(0, n).ToArray(), null);
+            return format switch
+            {
+                PleRowFormat.Fp8 => new PleRows(Fp8Words: rows.Fp8Words.AsSpan(0, n / sizeof(int)).ToArray()),
+                PleRowFormat.Iq4Nl => new PleRows(Iq4NlBytes: rows.Iq4NlBytes.AsSpan(0, rows.Iq4NlBytes.Length / prefetch.Ids.Length * ids.Length).ToArray()),
+                _ => new PleRows(rows.Floats.AsSpan(0, n).ToArray()),
+            };
         }
 
-        private PleRows ReadPleInput(int[] ids, bool packed, ref byte[] packedBuffer, bool prefill, float[] destination = null)
+        private PleRows ReadPleInput(int[] ids, PleRowFormat format, ref byte[] packedBuffer, bool prefill, float[] destination = null)
         {
             var plan = prefill && (CoalescePlePrefillForTests ?? CoalescePlePrefill) ? PleRowPlan.TryCreate(ids) : null;
             int[] readIds = plan?.UniqueIds ?? ids;
@@ -910,17 +968,49 @@ namespace TensorSharp.Models
                 Interlocked.Increment(ref _coalescedPleReads);
                 Interlocked.Add(ref _coalescedPleRowsSaved, ids.Length - readIds.Length);
             }
-            if (packed)
+            if (format == PleRowFormat.Fp8)
             {
                 int[] words = _huggingFacePleTable.ReadPackedRows(readIds, ids.Length);
                 plan?.Expand(words, Ple.HeadDim / sizeof(int));
-                return new PleRows(null, words);
+                return new PleRows(Fp8Words: words);
+            }
+            if (format == PleRowFormat.Iq4Nl)
+            {
+                QuantizedWeight table = _quantWeights[PleTable];
+                int rowBytes = checked((int)NativeDequant.RowSize(table.GgmlType, table.Ne0));
+                byte[] bytes = ReadPackedGgufPleRows(table, readIds, rowBytes, ids.Length);
+                plan?.Expand(bytes, rowBytes);
+                return new PleRows(Iq4NlBytes: bytes);
             }
             float[] rows = _huggingFacePleTable != null
                 ? _huggingFacePleTable.ReadRows(readIds, destination, ids.Length)
                 : ReadPleRows(readIds, ref packedBuffer, ids.Length);
             plan?.Expand(rows, Ple.HeadDim);
-            return new PleRows(rows, null);
+            return new PleRows(rows);
+        }
+
+        private unsafe byte[] ReadPackedGgufPleRows(QuantizedWeight table, int[] ids, int rowBytes, int outputRows)
+        {
+            byte[] result = GC.AllocateUninitializedArray<byte>(checked(outputRows * rowBytes));
+            fixed (byte* destination = result)
+            {
+                if (table.IsFileBacked && outputRows >= PleExplicitReadMinRows && !PleExplicitReadDisabled
+                    && GgmlBasicOps.HostReadRows(table.Data, rowBytes, ids, (IntPtr)destination))
+                    return result;
+
+                nint dst = (nint)destination;
+                void Row(int i)
+                {
+                    byte* source = (byte*)table.Data + (long)ids[i] * rowBytes;
+                    Buffer.MemoryCopy(source, (byte*)dst + (long)i * rowBytes, rowBytes, rowBytes);
+                }
+
+                if (table.IsFileBacked && ids.Length > 1)
+                    Parallel.For(0, ids.Length, Row);
+                else
+                    for (int i = 0; i < ids.Length; i++) Row(i);
+            }
+            return result;
         }
 
         /// <summary>The table rows of <paramref name="ids"/>, dequantized, [ids, head dim].</summary>

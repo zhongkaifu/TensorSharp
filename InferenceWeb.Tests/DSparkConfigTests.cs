@@ -212,9 +212,9 @@ namespace InferenceWeb.Tests
             finally { File.Delete(path); }
         }
 
-        /// <summary>A block-causal mask on a DFlash2 drafter (trained non-causal) is still refused.</summary>
+        /// <summary>A DFlash2 drafter with causal attention requires a compatible target.</summary>
         [Fact]
-        public void CausalBlockOnADFlash2Drafter_IsRefused()
+        public void CausalBlockOnADFlash2DrafterRequiresCompatibleTarget()
         {
             var g = BaseDraft(withMarkov: false, withSinks: false, withSwa: true, withSampleAnchor: false);
             g.AddBool("dflash.attention.causal", true);
@@ -226,6 +226,10 @@ namespace InferenceWeb.Tests
                 using var gguf = new GgufFile(path);
                 var ex = Assert.Throws<NotSupportedException>(() => DFlashConfig.FromGguf(gguf));
                 Assert.Contains("causal", ex.Message);
+                var cfg = DFlashConfig.FromGguf(gguf, allowCausalDFlash2: true);
+                Assert.True(cfg.CausalBlock);
+                Assert.True(cfg.HasSelector);
+                Assert.True(cfg.MixerInputTaps);
             }
             finally { File.Delete(path); }
         }

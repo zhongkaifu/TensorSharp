@@ -133,6 +133,7 @@ namespace TensorSharp.GGML
                 BindsHostPointers = true,
                 SeparateDeviceCopies = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 DeviceByteLookup = backend == GgmlBackendType.Cuda,
+                DeviceIq4NlLookup = metal || backend == GgmlBackendType.Cuda,
                 QuantizedKvCache = true,
                 // Routed experts in host memory run at a pause in the graph (ggml_ops_graph_builder.cpp).
                 HostExperts = true,
