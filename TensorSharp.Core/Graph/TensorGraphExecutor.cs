@@ -780,6 +780,15 @@ namespace TensorSharp.Graph
             /// <summary>A mask node's pattern, read once per step (every layer attends under it).</summary>
             public readonly Dictionary<(int, long), AttentionMask> Masks = new();
 
+            // Keep one route plan so a layer can share its permutation without retaining prompt buffers across layers.
+            internal ExpertRoutePlan ExpertRoutes;
+
+            internal void ClearExpertRoutes()
+            {
+                ExpertRoutes?.Dispose();
+                ExpertRoutes = null;
+            }
+
             /// <summary>Tensors that live until the step ends (caches several nodes read: uploaded inputs,
             /// rotary positions, masks); <see cref="Owned"/> is the current node's scratch.</summary>
             public readonly List<Tensor> Lasting = new();
@@ -963,6 +972,7 @@ namespace TensorSharp.Graph
                         else _boundaryPending[e.Node] = 0;
                         break;
                     case GraphNodeKind.Fused:
+                        Run.ClearExpertRoutes();
                         _regionInputs.Push(e.Srcs ?? Array.Empty<int>());
                         if (InRegion) _nested++;
                         else if (_x.ServesRegion((GraphFusion)e.Node) || _x.RunsConcurrently((GraphFusion)e.Node) || _x.RunsTogether((GraphFusion)e.Node)) _region = e;
@@ -1016,6 +1026,7 @@ namespace TensorSharp.Graph
                     Force(w.Node);
                     return;
                 }
+                Run.ClearExpertRoutes();
                 if (_x.TryAlias(Get(w.Node), Get(w.Srcs[0]), w.Bytes)) _x.AliasesInPlace++;
                 else
                 {
@@ -1166,6 +1177,7 @@ namespace TensorSharp.Graph
                 foreach (Tensor t in Run.Owned) t.Dispose();
                 foreach (Tensor t in Run.Lasting) t.Dispose();
                 foreach (Tensor t in Run.Products.Values) t.Dispose();
+                Run.ClearExpertRoutes();
                 Array.Clear(_nodes, 0, _count);
                 Array.Clear(_values, 0, _count);
                 Array.Clear(_state, 0, _count);
@@ -1372,6 +1384,7 @@ namespace TensorSharp.Graph
                 bool aliased = _freeing && _x.TakesAliasDestinations && !_x.AliasDestinationsDisabledForTests
                     && _live.Aliases.TryGetValue(node, out target)
                     && target.Leaf < node && _state[target.Leaf] == Done && _values[target.Leaf].Tensor != null;
+                if (aliased || n.Op is GraphOp.Cpy or GraphOp.SetRows) Run.ClearExpertRoutes();
                 if (aliased) _x._aliasTarget = (Get(target.Leaf), target.Offset);
                 // An add's first operand may take the result in place where the step reads it nowhere else (a product's
                 // output and its bias row).
@@ -3062,33 +3075,85 @@ namespace TensorSharp.Graph
             // An executor that reads the routes on the device runs them there (nothing read back: the ids may be a device top-K).
             if (ids.Ints == null && TryDeviceMatMulId(set, b, ids.Tensor, k, rows, run) is { } onDevice)
                 return onDevice;
-            int[] selected = Ints(ids);
             if (nb[2] != rows || (nb[1] != 1 && nb[1] != k)) throw new NotSupportedException("mul_mat_id input rows");
+            int stacked = (int)set.Ne2;
+            bool reuse = ReusesExpertRoutePlans && rows >= 32;
+            using ExpertRoutePlan temporary = reuse ? null : new ExpertRoutePlan(this, ids.Tensor, Ints(ids), stacked, rows * k);
+            ExpertRoutePlan plan = temporary;
+            if (reuse)
+            {
+                plan = run.ExpertRoutes;
+                if (plan == null || !plan.Matches(ids.Tensor, stacked))
+                {
+                    run.ClearExpertRoutes();
+                    run.ExpertRoutes = plan = new ExpertRoutePlan(this, ids.Tensor, Ints(ids), stacked, rows * k);
+                }
+            }
             Tensor bc = Contig(b, run);
             using Tensor b2 = bc.View(nb[1] * rows, nb[0]);
-
-            // The routes sorted by expert (counting sort, routes in order within an expert), their rows gathered once, every
-            // expert's product over its run of them (ExpertProducts), then back in route order.
-            int stacked = (int)set.Ne2, routes = rows * k;
-            var offsets = new int[stacked + 1];
-            for (int i = 0; i < routes; i++) offsets[selected[i] + 1]++;
-            for (int e = 0; e < stacked; e++) offsets[e + 1] += offsets[e];
-            var next = (int[])offsets.Clone();
-            var sourceRows = new int[routes];
-            var inverse = new int[routes];
-            for (int i = 0; i < routes; i++)
-            {
-                int at = next[selected[i]]++;
-                sourceRows[at] = nb[1] == 1 ? i / k : i;
-                inverse[i] = at;
-            }
-            Tensor idx = IntTensor(sourceRows, new long[] { routes }, run);
-            Tensor xs = run.Keep(Ops.IndexSelect(null, b2, idx));
-            Tensor sorted = run.Keep(ExpertProducts(set, xs, offsets, run));
-            Tensor order = IntTensor(inverse, new long[] { routes }, run);
-            Tensor flat = run.Keep(Ops.IndexSelect(null, sorted, order));
+            Tensor sorted = run.Keep(ExpertProducts(set, plan.Gather(b, b2, nb[1] == 1 ? k : 1), plan.Offsets, run));
+            Tensor flat = run.Keep(Ops.IndexSelect(null, sorted, plan.Order));
             return flat.View(rows, k, set.Ne1);
         }
+
+        /// <summary>A stable partition by expert. Gate and up can also share the gathered rows when their input is the same.</summary>
+        internal sealed class ExpertRoutePlan : IDisposable
+        {
+            private readonly TensorGraphExecutor _executor;
+            private readonly Tensor _ids;
+            private readonly int[] _sortedRoutes;
+            private Tensor _source, _gathered;
+
+            internal readonly int[] Offsets;
+            internal readonly Tensor Order;
+
+            internal ExpertRoutePlan(TensorGraphExecutor executor, Tensor ids, int[] selected, int experts, int routes)
+            {
+                _executor = executor;
+                _ids = ids;
+                Offsets = new int[experts + 1];
+                for (int route = 0; route < routes; route++) Offsets[selected[route] + 1]++;
+                for (int e = 0; e < experts; e++) Offsets[e + 1] += Offsets[e];
+                var next = (int[])Offsets.Clone();
+                var inverse = new int[routes];
+                _sortedRoutes = new int[routes];
+                for (int route = 0; route < routes; route++)
+                {
+                    int at = next[selected[route]]++;
+                    _sortedRoutes[at] = route;
+                    inverse[route] = at;
+                }
+                Order = _executor.NewIntTensor(inverse, new long[] { routes });
+            }
+
+            internal bool Matches(Tensor ids, int experts) => ReferenceEquals(_ids, ids) && Offsets.Length == experts + 1;
+
+            internal Tensor Gather(Tensor source, Tensor input, int routesPerInputRow)
+            {
+                if (ReferenceEquals(_source, source)) return _gathered;
+                _gathered?.Dispose();
+                _gathered = null;
+                _source = null;
+                int[] indices = _sortedRoutes;
+                if (routesPerInputRow != 1)
+                {
+                    indices = new int[_sortedRoutes.Length];
+                    for (int i = 0; i < indices.Length; i++) indices[i] = _sortedRoutes[i] / routesPerInputRow;
+                }
+                using Tensor index = _executor.NewIntTensor(indices, new long[] { indices.Length });
+                _gathered = Ops.IndexSelect(null, input, index);
+                _source = source;
+                return _gathered;
+            }
+
+            public void Dispose()
+            {
+                _gathered?.Dispose();
+                Order.Dispose();
+            }
+        }
+
+        protected virtual bool ReusesExpertRoutePlans => false;
 
         private static long[] Ids(Value v) => Ne(v.Tensor);
 

@@ -43,6 +43,48 @@ public class CudaBackendTests
         }, tensor.GetElementsAsFloat(16));
     }
 
+    [CudaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CudaTokenEmbeddingReadsCurrentRowsWithoutInvalidatingTheDeviceWeight(bool bf16)
+    {
+        using var model = new EmbeddingCheckoutProbe(bf16);
+        using Tensor rows = model.Lookup([2, 0, 2]);
+        if (model.Weight != null)
+            Assert.False(((CudaStorage)model.Weight.Storage).IsHostDirty);
+
+        // Consume the new host rows on-device, as the tensor executor does in prefill.
+        Ops.Mul(rows, rows, 3f);
+        Assert.Equal(new float[] { 60, 66, 72, 78, 0, 6, 12, 18, 60, 66, 72, 78 }, rows.GetElementsAsFloat(12));
+    }
+
+    private sealed class EmbeddingCheckoutProbe : ModelBase
+    {
+        public EmbeddingCheckoutProbe(bool bf16) : base(Path.Combine(Path.GetTempPath(), "tensor-embedding-probe.gguf"),
+            BackendType.Cuda, openGguf: false)
+        {
+            Config = new ModelConfig { Architecture = "embedding-probe", HiddenSize = 4, VocabSize = 3 };
+            if (bf16)
+            {
+                float[] values = [0, 2, 4, 6, 8, 10, 12, 14, 20, 22, 24, 26];
+                ushort[] bits = values.Select(value => (ushort)(BitConverter.SingleToUInt32Bits(value) >> 16)).ToArray();
+                _quantWeights["token_embd.weight"] = new QuantizedWeight(MemoryMarshal.AsBytes(bits.AsSpan()).ToArray(),
+                    (int)GgmlTensorType.BF16, Config.HiddenSize, Config.VocabSize);
+            }
+            else
+            {
+                Weight = Tensor.FromArray(_allocator, new float[,] { { 0, 1, 2, 3 }, { 4, 5, 6, 7 }, { 10, 11, 12, 13 } });
+                _weights["token_embd.weight"] = Weight;
+                Ops.Mul(Weight, Weight, 2f);
+            }
+        }
+
+        public Tensor Weight { get; }
+        public Tensor Lookup(int[] tokens) => Embedding(tokens);
+        protected override float[] ForwardCore(int[] tokens) => throw new NotSupportedException();
+        protected override void ResetKVCacheCore() { }
+    }
+
     /// <summary>
     /// A device copy into part of a storage whose host copy holds the newest writes (set from the host after the device's
     /// own -1s) keeps those writes outside the copied range: a contiguous row (the driver copy), a column of short rows (the

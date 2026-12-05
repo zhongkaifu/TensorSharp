@@ -1742,8 +1742,8 @@ namespace TensorSharp.Models
             if (embWeight.IsContiguous())
             {
                 var result = new Tensor(_allocator, DType.Float32, tokens.Length, dim);
-                float* embPtr = GetFloatPtr(embWeight);
-                float* dstPtr = GetFloatPtr(result);
+                float* embPtr = GetFloatPtrForRead(embWeight);
+                float* dstPtr = GetFloatPtrForOverwrite(result);
                 long rowBytes = dim * sizeof(float);
                 for (int i = 0; i < tokens.Length; i++)
                     Buffer.MemoryCopy(embPtr + (long)tokens[i] * dim, dstPtr + (long)i * dim, rowBytes, rowBytes);
@@ -2322,7 +2322,7 @@ namespace TensorSharp.Models
 
             long rowBytes = NativeDequant.RowSize(weight.GgmlType, weight.Ne0);
             var result = new Tensor(_allocator, DType.Float32, tokens.Length, dim);
-            float* dst = GetFloatPtr(result);
+            float* dst = GetFloatPtrForOverwrite(result);
             byte* basePtr = (byte*)weight.Data.ToPointer();
 
             for (int i = 0; i < tokens.Length; i++)

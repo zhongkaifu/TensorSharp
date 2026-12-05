@@ -32,7 +32,7 @@ namespace TensorSharp.Cuda
         private readonly IntPtr _deltaNetPrepSeqs, _gatedRmsNormSeqs, _cacheRowsSeqs, _deltaNetPrepSeqs2, _attnPrepSeqs;
         private readonly IntPtr _gdn8, _gdn8Scan, _gdn8ScanKda, _gdn8ScanSeqs, _gdn8ScanSeqsKda, _gdn8Commit;
         private readonly IntPtr _ringAttnLanes64, _ringAttnLanes128;
-        private readonly IntPtr _qsaPairAttention, _qsaSelect512, _qsaTiledScores;
+        private readonly IntPtr _qsaPairAttention, _qsaCoalescedAttention, _qsaSelect512, _qsaTiledScores;
         private readonly int _multiprocessors;
 
         private CudaGraphKernels(CudaModule module) : base(module, CapsKernelName, CurrentVersion)
@@ -184,6 +184,12 @@ namespace TensorSharp.Cuda
                 TakesQsaAttention = true;
                 try { _qsaPairAttention = module.GetFunction("ts_graph_qsa_attn_pair_f16_d256"); }
                 catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaPairAttention = IntPtr.Zero; }
+                CudaDriverApi.cuDeviceGetAttribute(out int qsaComputeMajor, CudaDriverApi.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device).ThrowOnError();
+                if (qsaComputeMajor == 12)
+                {
+                    try { _qsaCoalescedAttention = module.GetFunction("ts_graph_qsa_attn_coalesced_f16_d256"); }
+                    catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaCoalescedAttention = IntPtr.Zero; }
+                }
                 try { _qsaSelect512 = module.GetFunction("ts_graph_qsa_select_512_i32"); }
                 catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaSelect512 = IntPtr.Zero; }
                 try { _qsaTiledScores = module.GetFunction("ts_graph_qsa_scores_tiled_f32"); }
@@ -301,6 +307,9 @@ namespace TensorSharp.Cuda
         /// <summary>Whether this architecture and loaded image have the paired-query prompt kernel.</summary>
         public bool TakesQsaPairAttention => _qsaPairAttention != IntPtr.Zero;
 
+        /// <summary>Whether this SM12x image provides coalesced K/V staging for independent prompt rows.</summary>
+        public bool TakesQsaCoalescedAttention => _qsaCoalescedAttention != IntPtr.Zero;
+
         /// <summary>Whether the loaded image has the exact wide-prompt selector.</summary>
         public bool TakesQsaExactTopK => _qsaSelect512 != IntPtr.Zero;
 
@@ -363,9 +372,14 @@ namespace TensorSharp.Cuda
         /// wrote; out [rows][heads][256] F32. heads / kvHeads &lt;= <see cref="QsaAttentionMaxGroup"/>.</summary>
         public void LaunchQsaAttention(IntPtr q, IntPtr k, IntPtr v, IntPtr cells, IntPtr count, IntPtr output, int cap, int rows, int heads,
             int kvHeads, float scale, int cellStride, IntPtr stream)
+            => LaunchQsaAttention(q, k, v, cells, count, output, cap, rows, heads, kvHeads, scale, cellStride, stream, coalesced: false);
+
+        internal void LaunchQsaAttention(IntPtr q, IntPtr k, IntPtr v, IntPtr cells, IntPtr count, IntPtr output, int cap, int rows, int heads,
+            int kvHeads, float scale, int cellStride, IntPtr stream, bool coalesced)
         {
+            IntPtr kernel = coalesced && TakesQsaCoalescedAttention ? _qsaCoalescedAttention : _qsaAttention;
             void** args = stackalloc void*[] { &q, &k, &v, &cells, &count, &output, &cap, &heads, &kvHeads, &scale, &cellStride };
-            CudaDriverApi.cuLaunchKernel(_qsaAttention, (uint)kvHeads, (uint)rows, 1, 128, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+            CudaDriverApi.cuLaunchKernel(kernel, (uint)kvHeads, (uint)rows, 1, 128, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
         /// <summary>Attend pairs of prompt rows with eight query heads per KV head. The sorted cell lists hold complete

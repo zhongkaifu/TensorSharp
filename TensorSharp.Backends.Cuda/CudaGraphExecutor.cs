@@ -66,6 +66,8 @@ namespace TensorSharp.Cuda
         /// <summary>A recorded decode step reads its rotary positions from the device.</summary>
         protected override bool BroadcastsPositionsOnDevice => true;
 
+        protected override bool ReusesExpertRoutePlans { get; } = Environment.GetEnvironmentVariable("TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES") != "0";
+
         /// <summary>A step of several sequences keeps the NVFP4 matvec to <see cref="CudaFp4Kernels.MultiSequenceGemvRows"/> rows
         /// (<see cref="CudaAllocator.Nvfp4MatvecRows"/>); one sequence's step to <see cref="CudaFp4Kernels.GemvMaxRows"/>.</summary>
         public override int StepSequences
@@ -1657,8 +1659,12 @@ namespace TensorSharp.Cuda
                         Ptr(output), cap, count, heads, kvHeads, scale, stride, ratio, stream))
                         QsaPairAttentionRegions++;
                     else
+                    {
+                        bool coalesced = CoalescedQsaPrefill && k.TakesQsaCoalescedAttention && count >= 32 && group == 8;
                         k.LaunchQsaAttention(Ptr(q), Ptr(kc), Ptr(vc), Ptr(cells), Ptr(cellCount), Ptr(output), cap, count, heads,
-                            kvHeads, scale, stride, stream);
+                            kvHeads, scale, stride, stream, coalesced);
+                        if (coalesced) QsaCoalescedAttentionRegions++;
+                    }
                 });
             }
             else
@@ -1692,11 +1698,14 @@ namespace TensorSharp.Cuda
 
         internal bool PairedQsaPrefill { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_PAIR") == "1";
 
+        internal bool CoalescedQsaPrefill { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_COALESCED_KV") != "0";
+
         internal bool ExactQsaPrefillTopK { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_TOP_K") == "1";
 
         internal bool TiledQsaPrefillScores { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_TILED_SCORES") != "0";
 
         internal long QsaPairAttentionRegions { get; private set; }
+        internal long QsaCoalescedAttentionRegions { get; private set; }
 
         internal long QsaExactTopKRegions { get; private set; }
 

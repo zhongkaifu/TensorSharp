@@ -68,6 +68,32 @@ __device__ __forceinline__ void ts_graph_qsa_stage(__half (*sm)[TS_QSA_LDS], con
         dst[s * stride] = make_uint4((uint32_t)w[s].x, (uint32_t)w[s].y, (uint32_t)w[s].z, (uint32_t)w[s].w);
 }
 
+// Half a warp gathers contiguous 16-byte vectors from each cell. Preserve the original
+// shared tile and its cell order, including zero-filled cells in the final partial tile.
+__device__ __forceinline__ void ts_graph_qsa_stage_wide(__half (*sm)[TS_QSA_LDS], const __half* __restrict__ cache,
+    size_t head, const int* list, int base, int n, int lane)
+{
+    const int column = (lane & 15) * 8;
+#pragma unroll
+    for (int stripe = 0; stripe < 8; ++stripe)
+    {
+        const int row = (lane >> 4) + stripe * 2;
+        uint4* dst = reinterpret_cast<uint4*>(&sm[row][column]);
+        const int cell = base + row < n ? list[base + row] : -1;
+        if (cell >= 0)
+        {
+            const uint4* src = reinterpret_cast<const uint4*>(cache + (head + (size_t)cell) * TS_QSA_HD + column);
+            dst[0] = src[0];
+            dst[16] = src[16];
+        }
+        else
+        {
+            dst[0] = make_uint4(0, 0, 0, 0);
+            dst[16] = make_uint4(0, 0, 0, 0);
+        }
+    }
+}
+
 __device__ __forceinline__ int ts_graph_qsa_lower_block(const int* cells, int blocks, int cell)
 {
     int lo = 0;
@@ -151,7 +177,7 @@ struct TsQsaPairTiles
 };
 #endif
 
-template <bool Pair>
+template <bool Pair, bool WideGather = false>
 __device__ __forceinline__ void ts_graph_qsa_attn_mma_f16_d256_impl(
     const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc, const int* __restrict__ cells,
     const int* __restrict__ count, float* __restrict__ out, int cap, int heads, int kvHeads, float scale, int cellStride, int rows)
@@ -200,15 +226,18 @@ __device__ __forceinline__ void ts_graph_qsa_attn_mma_f16_d256_impl(
     {
         const int base = ch << 4;
         unsigned first_mask = 0, second_mask = 0;
-        int cell;
+        int cell = -1;
         if constexpr (Pair)
             cell = pair.next(lane >> 1, first_mask, second_mask);
-        else
+        else if constexpr (!WideGather)
         {
             const int pick = base + (lane & 15);
             cell = pick < n ? list[pick] : -1;
         }
-        ts_graph_qsa_stage<Pair>(sm, kc, head, cell, lane);
+        if constexpr (WideGather)
+            ts_graph_qsa_stage_wide(sm, kc, head, list, base, n, lane);
+        else
+            ts_graph_qsa_stage<Pair>(sm, kc, head, cell, lane);
         __syncwarp();
         float s[2][4] = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
 #pragma unroll
@@ -267,7 +296,10 @@ __device__ __forceinline__ void ts_graph_qsa_attn_mma_f16_d256_impl(
         const uint32_t pa[4] = { ts_graph_qsa_pack(pr[0][0], pr[0][1]), ts_graph_qsa_pack(pr[0][2], pr[0][3]),
                                  ts_graph_qsa_pack(pr[1][0], pr[1][1]), ts_graph_qsa_pack(pr[1][2], pr[1][3]) };
         __syncwarp();
-        ts_graph_qsa_stage<Pair>(sm, vc, head, cell, lane);
+        if constexpr (WideGather)
+            ts_graph_qsa_stage_wide(sm, vc, head, list, base, n, lane);
+        else
+            ts_graph_qsa_stage<Pair>(sm, vc, head, cell, lane);
         __syncwarp();
 #pragma unroll
         for (int dt = 0; dt < TS_QSA_HD / 8; dt += 2)
@@ -363,4 +395,12 @@ extern "C" __global__ void __launch_bounds__(TS_QSA_WARPS * 32) ts_graph_qsa_att
     const int* __restrict__ count, float* __restrict__ out, int cap, int heads, int kvHeads, float scale, int cellStride, int rows)
 {
     ts_graph_qsa_attn_mma_f16_d256_impl<true>(q, kc, vc, cells, count, out, cap, heads, kvHeads, scale, cellStride, rows);
+}
+
+// Keep the independent query tiles and their softmax order while coalescing the K/V gathers.
+extern "C" __global__ void __launch_bounds__(TS_QSA_WARPS * 32) ts_graph_qsa_attn_coalesced_f16_d256(
+    const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc, const int* __restrict__ cells,
+    const int* __restrict__ count, float* __restrict__ out, int cap, int heads, int kvHeads, float scale, int cellStride)
+{
+    ts_graph_qsa_attn_mma_f16_d256_impl<false, true>(q, kc, vc, cells, count, out, cap, heads, kvHeads, scale, cellStride, 0);
 }

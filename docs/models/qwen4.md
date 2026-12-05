@@ -186,6 +186,19 @@ rows when there are eight query heads per KV head. Set
 blocks, 512 picks, at least 256 rows and 4,096 columns, and a 64 MiB score
 matrix. Both options are scoped to sparse prompt steps.
 
+On SM12x, Direct CUDA gathers selected F16 K/V cells with contiguous lanes
+for independent query rows when there are at least 32 prompt rows and eight
+query heads per KV head. The kernel keeps the original floating-point casts
+and softmax reduction order. Set `TS_CUDA_QSA_PREFILL_COALESCED_KV=0` to use the
+original gather.
+
+Direct CUDA reuses the selected expert order and gathered gate/up input in
+steps of at least 32 rows. On Blackwell, eligible NVFP4 expert projections
+batch the activation quantization and grouped TMA launches. Short expert
+runs keep their existing kernels and per-expert scales still apply at their
+original graph operations. `TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0` and
+`TS_CUDA_NVFP4_GROUPED_EXPERTS=0` disable the two paths independently.
+
 On Apple Silicon, the MLX tensor executor can score `LightningIndexer` in
 FP32 on Metal. Published Qwen4 checkpoints use `--backend ggml_metal` for
 their mapped n-gram tables and supported expert formats.

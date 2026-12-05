@@ -301,6 +301,7 @@ public sealed class CudaQsaRegionKernelTests
     [InlineData(20, 16, 1, 3000, 2051)]  // a full tile of query heads, the real budget's cells
     [InlineData(12, 12, 1, 2100, 700)]   // twelve query heads of one KV head
     [InlineData(10, 8, 4, 400, 1)]       // rows of a single cell
+    [InlineData(37, 16, 2, 3300, 2051)]  // two KV heads with varying partial tiles
     public void PromptAttentionOverListedCellsMatchesTheReference(int rows, int heads, int kvHeads, int cap, int maxCells)
     {
         const int d = CudaGraphKernels.QsaAttentionHeadDim;
@@ -340,6 +341,17 @@ public sealed class CudaQsaRegionKernelTests
         allocator.Stream.Synchronize();
         Written(output);
         float[] got = output.GetElementsAsFloat(rows * heads * d);
+        if (kernels.TakesQsaCoalescedAttention)
+        {
+            kernels.LaunchQsaAttention(P(q), P(k), P(v), P(ct), P(nt), P(output), cap, rows, heads, kvHeads, scale, stride, stream,
+                coalesced: true);
+            allocator.Stream.Synchronize();
+            Written(output);
+            float[] coalesced = output.GetElementsAsFloat(got.Length);
+            for (int i = 0; i < got.Length; ++i)
+                if (BitConverter.SingleToInt32Bits(got[i]) != BitConverter.SingleToInt32Bits(coalesced[i]))
+                    Assert.Fail($"{i}: expected {got[i]:R}, coalesced K/V loads gave {coalesced[i]:R}");
+        }
 
         double num = 0, den = 0;
         for (int t = 0; t < rows; t++)
@@ -429,7 +441,8 @@ public sealed class CudaQsaRegionKernelTests
         var bytes = new long[inputs.Length];
         for (int enabled = 0; enabled < 2; ++enabled)
         {
-            using var executor = new CudaGraphExecutor(allocator) { PairedQsaPrefill = enabled != 0, TiledQsaPrefillScores = true };
+            using var executor = new CudaGraphExecutor(allocator)
+                { PairedQsaPrefill = enabled != 0, TiledQsaPrefillScores = true, CoalescedQsaPrefill = true };
             using IGraphPlan plan = executor.Compile(program);
             Assert.True(plan.Run(inputs, pointers, bytes, handles), plan.LastError);
             Assert.Equal(1L, executor.QsaAttentionRegions);
@@ -437,6 +450,8 @@ public sealed class CudaQsaRegionKernelTests
             Assert.Equal(tiled ? 1L : 0L, executor.QsaTiledScoreRegions);
             bool paired = enabled != 0 && kernels.TakesQsaPairAttention && rows > 8 && group == 8 && ratio == 4;
             Assert.Equal(paired ? 1L : 0L, executor.QsaPairAttentionRegions);
+            bool coalesced = !paired && kernels.TakesQsaCoalescedAttention && rows >= 32 && group == 8;
+            Assert.Equal(coalesced ? 1L : 0L, executor.QsaCoalescedAttentionRegions);
             results[enabled] = (float[])plan.Outputs[0].Clone();
         }
 

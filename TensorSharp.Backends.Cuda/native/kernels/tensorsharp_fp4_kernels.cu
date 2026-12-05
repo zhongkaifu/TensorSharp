@@ -907,6 +907,16 @@ struct alignas(64) TsFp4TmaMaps
     TsFp4TmaMap xCodes, xScales, wCodes, wScales;
 };
 
+struct alignas(64) TsFp4TmaOperand
+{
+    TsFp4TmaMap codes, scales;
+};
+
+struct TsFp4TmaExpertTile
+{
+    int expert, firstToken, endToken;
+};
+
 template <int BM, int STAGES>
 struct TsFp4TmaSmem
 {
@@ -974,8 +984,9 @@ __device__ __forceinline__ uint32_t ts_fp4_sw64(uint32_t addr) { return addr ^ (
 // operand, smem rows 0-63 and 64-127); a consumer warp's n8 tiles 0-3 are gate rows wn * 32 + 8j, tiles 4-7 the same
 // columns' up rows, so a column's gate and up meet in one thread. grid (activation tiles, ff / 64); ff % 64 == 0.
 template <int BM, int STAGES, bool SWIGLU = false>
-__device__ __forceinline__ void ts_fp4_gemm_w4a4_tma(const TsFp4TmaMaps& maps, int outDim, int k,
-    const float* __restrict__ rowScale, int m, float alpha, float* __restrict__ y)
+__device__ __forceinline__ void ts_fp4_gemm_w4a4_tma(const TsFp4TmaMap& xCodes, const TsFp4TmaMap& xScales,
+    const TsFp4TmaMap& wCodes, const TsFp4TmaMap& wScales, int outDim, int k,
+    const float* __restrict__ rowScale, int token0, int m, float alpha, float* __restrict__ y)
 {
     static_assert(BM == 128 || BM == 256, "token tile");
     static_assert(STAGES == 2 || STAGES == 3, "the two scale slots are rewritten at tile 2p + 4, after tile 2p + 1 is consumed");
@@ -983,7 +994,7 @@ __device__ __forceinline__ void ts_fp4_gemm_w4a4_tma(const TsFp4TmaMaps& maps, i
     constexpr int PRODUCERS = BM == 256 ? 128 : 32, WARP_M = BM / 4, MT = WARP_M / 16, NT = 8;
     extern __shared__ __align__(1024) uint8_t tmaSmem[];
     auto& sm = *reinterpret_cast<TsFp4TmaSmem<BM, STAGES>*>(tmaSmem);
-    const int token0 = blockIdx.x * BM, row0 = blockIdx.y * (SWIGLU ? 64 : 128), kTiles = k / 128;
+    const int row0 = blockIdx.y * (SWIGLU ? 64 : 128), kTiles = k / 128;
 
     if (threadIdx.x == 0)
     {
@@ -1011,16 +1022,16 @@ __device__ __forceinline__ void ts_fp4_gemm_w4a4_tma(const TsFp4TmaMaps& maps, i
                 ts_fp4_mbar_wait(&sm.empty[s], 1u ^ ((kt / STAGES) & 1u));
                 const bool scales = (kt & 1) == 0;
                 ts_fp4_mbar_expect(&sm.full[s], scales ? CODES + SCALES : CODES);
-                ts_fp4_tma_2d(sm.xc[s], &maps.xCodes, kt * 64, token0, &sm.full[s]);
-                ts_fp4_tma_2d(sm.wc[s], &maps.wCodes, kt * 64, row0, &sm.full[s]);
+                ts_fp4_tma_2d(sm.xc[s], &xCodes, kt * 64, token0, &sm.full[s]);
+                ts_fp4_tma_2d(sm.wc[s], &wCodes, kt * 64, row0, &sm.full[s]);
                 if constexpr (SWIGLU)
-                    ts_fp4_tma_2d(sm.wc[s] + 64 * 64, &maps.wCodes, kt * 64, outDim / 2 + row0, &sm.full[s]);
+                    ts_fp4_tma_2d(sm.wc[s] + 64 * 64, &wCodes, kt * 64, outDim / 2 + row0, &sm.full[s]);
                 if (scales)
                 {
-                    ts_fp4_tma_2d(sm.xs[(kt >> 1) & 1], &maps.xScales, (kt >> 1) * 16, token0, &sm.full[s]);
-                    ts_fp4_tma_2d(sm.ws[(kt >> 1) & 1], &maps.wScales, (kt >> 1) * 16, row0, &sm.full[s]);
+                    ts_fp4_tma_2d(sm.xs[(kt >> 1) & 1], &xScales, (kt >> 1) * 16, token0, &sm.full[s]);
+                    ts_fp4_tma_2d(sm.ws[(kt >> 1) & 1], &wScales, (kt >> 1) * 16, row0, &sm.full[s]);
                     if constexpr (SWIGLU)
-                        ts_fp4_tma_2d(sm.ws[(kt >> 1) & 1] + 64 * 16, &maps.wScales, (kt >> 1) * 16, outDim / 2 + row0, &sm.full[s]);
+                        ts_fp4_tma_2d(sm.ws[(kt >> 1) & 1] + 64 * 16, &wScales, (kt >> 1) * 16, outDim / 2 + row0, &sm.full[s]);
                 }
             }
         }
@@ -1140,11 +1151,28 @@ __device__ __forceinline__ void ts_fp4_gemm_w4a4_tma(const TsFp4TmaMaps& maps, i
     extern "C" __global__ __launch_bounds__(256 + (BM == 256 ? 128 : 32), 1) void NAME( \
         const __grid_constant__ TsFp4TmaMaps maps, int outDim, int k, const float* __restrict__ rowScale, int m, \
         float alpha, float* __restrict__ y) \
-    { ts_fp4_gemm_w4a4_tma<BM, STAGES, SWIGLU>(maps, outDim, k, rowScale, m, alpha, y); }
+    { ts_fp4_gemm_w4a4_tma<BM, STAGES, SWIGLU>(maps.xCodes, maps.xScales, maps.wCodes, maps.wScales, \
+        outDim, k, rowScale, blockIdx.x * BM, m, alpha, y); }
 TS_FP4_GEMM_TMA(ts_fp4_gemm_w4a4_tma256, 256, 3, false)
 TS_FP4_GEMM_TMA(ts_fp4_gemm_w4a4_tma128, 128, 3, false)
 TS_FP4_GEMM_TMA(ts_fp4_gemm_w4a4_tma256_swiglu, 256, 3, true)
 TS_FP4_GEMM_TMA(ts_fp4_gemm_w4a4_tma128_swiglu, 128, 3, true)
+
+// Route-ordered tiles have their own expert's weight descriptors and end token. Activations share two
+// descriptors across the dispatch. Loads past a run's end are harmless since each token's accumulator
+// is independent and the epilogue stores only rows belonging to this expert.
+#define TS_FP4_EXPERT_GEMM_TMA(NAME, BM) \
+    extern "C" __global__ __launch_bounds__(256 + (BM == 256 ? 128 : 32), 1) void NAME( \
+        const __grid_constant__ TsFp4TmaOperand activation, const TsFp4TmaOperand* weights, const TsFp4TmaExpertTile* tiles, \
+        int outDim, int k, const float* rowScale, float* y) \
+    { \
+        const TsFp4TmaExpertTile tile = tiles[blockIdx.x]; \
+        const TsFp4TmaOperand& expert = weights[tile.expert]; \
+        ts_fp4_gemm_w4a4_tma<BM, 3>(activation.codes, activation.scales, expert.codes, expert.scales, outDim, k, \
+            rowScale, tile.firstToken, tile.endToken, 1.0f, y); \
+    }
+TS_FP4_EXPERT_GEMM_TMA(ts_fp4_experts_w4a4_tma128, 128)
+TS_FP4_EXPERT_GEMM_TMA(ts_fp4_experts_w4a4_tma256, 256)
 
 /// Dynamic shared memory of the TMA GEMMs: [BM 256, BM 128] (three stages each).
 extern "C" __global__ void ts_fp4_gemm_tma_smem_bytes(int* out)

@@ -141,6 +141,15 @@ BF16 激活转换。
 `TS_CUDA_QSA_PREFILL_TOP_K=1` 为每块四个单元、选取 512 块的稀疏预填充启用精确 TopK，
 要求至少 256 行、4,096 列，且分数矩阵达到 64 MiB。这两个选项只作用于稀疏预填充。
 
+Direct CUDA 在 SM12x 上用连续的线程读取选中的 F16 K/V 单元，适用于至少 32 行、每个 KV 头
+对应八个查询头的独立查询。内核保留原有的浮点转换和 softmax 归约顺序。
+`TS_CUDA_QSA_PREFILL_COALESCED_KV=0` 可切回原有的读取方式。
+
+Direct CUDA 在至少 32 行的步骤中复用专家路由的顺序以及 gate/up 投影共用的输入。在 Blackwell
+上，符合条件的 NVFP4 专家投影会批量量化激活，并通过 TMA 分组发射。输入行数较少的专家沿用
+现有内核，各专家的缩放仍在原有图操作中应用。可以通过 `TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0`
+和 `TS_CUDA_NVFP4_GROUPED_EXPERTS=0` 分别关闭这两项优化。
+
 在 Apple Silicon 上，MLX 张量执行器可通过 Metal 计算 FP32 `LightningIndexer` 分数。
 公开的 Qwen4 检查点在 Mac 上使用 `--backend ggml_metal` 来读取映射的 n-gram 表和专家权重。
 
