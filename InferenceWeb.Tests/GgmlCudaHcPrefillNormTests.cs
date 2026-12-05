@@ -19,6 +19,7 @@ public sealed class GgmlCudaHcPrefillNormTests
     [InlineData(127, true)]
     [InlineData(128, true)]
     [InlineData(257, true)]
+    [InlineData(2048, true)]
     [InlineData(129, false)]
     public unsafe void FusedScatterAndNormMatchGgmlOnReplay(int rows, bool sameNorm)
     {

@@ -1,6 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 
+using System.Runtime.InteropServices;
 using TensorSharp;
 using TensorSharp.Cuda;
 using TensorSharp.GGML;
@@ -11,7 +12,7 @@ namespace InferenceWeb.Tests;
 
 public sealed class GgmlCudaQsaIndexScoresTests
 {
-    private const int Dim = 128, Heads = 4, Picks = 512, Pools = 2053, Capacity = Pools * 4;
+    private const int Dim = 128, Heads = 4, Picks = 512;
     private const string Bf16Flag = "TS_GGML_CUDA_PREFILL_INDEX_BF16";
     private const string PipelineFlag = "TS_GGML_CUDA_PREFILL_INDEX_PIPELINE";
 
@@ -189,35 +190,38 @@ public sealed class GgmlCudaQsaIndexScoresTests
         return graph.ToProgram(replayable: false, reorder: false);
     }
 
-    [GgmlFact(BackendType.GgmlCuda)]
-    public unsafe void MappedDecodeScoresAndTopKMatchTheGatheredKeys()
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(2053)]
+    [InlineData(32771)]
+    public unsafe void MappedDecodeScoresAndTopKMatchTheGatheredKeys(int pools)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        int capacity = pools * 4;
         var rng = new Random(448);
         var query = new float[Dim * Heads];
         var weights = new float[Heads];
-        var keys = new Half[Dim * 2 * Capacity];
-        var keyRows = new int[Pools];
-        var visibility = new Half[Pools];
-        for (int p = 0; p < Pools; ++p)
+        var keys = new Half[Dim * 2 * capacity];
+        var keyRows = new int[pools];
+        var visibility = new Half[pools];
+        for (int p = 0; p < pools; ++p)
         {
-            keyRows[p] = 4 * (p * 43 % Pools) + 3;
+            keyRows[p] = 4 * (p * 43 % pools) + 3;
             int start = keyRows[p] * 2 * Dim + Dim;
             for (int d = 0; d < Dim; ++d)
                 keys[start + d] = (Half)(rng.NextSingle() * 2 - 1);
-            visibility[p] = p >= Pools - 9 ? Half.NegativeInfinity : p % 31 == 0 ? (Half)(-0.125f) : (Half)0f;
+            visibility[p] = p >= pools - 9 ? Half.NegativeInfinity : p % 31 == 0 ? (Half)(-0.125f) : (Half)0f;
         }
         for (int i = 0; i < query.Length; ++i) query[i] = rng.NextSingle() * 2 - 1;
         for (int h = 0; h < Heads; ++h) weights[h] = rng.NextSingle() - 0.25f;
 
-        var expected = new float[Pools];
-        var actual = new float[Pools];
+        var expected = new float[pools];
+        var actual = new float[pools];
         var expectedIds = new float[Picks];
         var actualIds = new float[Picks];
         using var control = new GgmlGraph(64, replayable: true);
         using var lowered = new GgmlGraph(64, replayable: true);
-        int[] controlInputs = Build(control, false, out int controlScores, out int controlIds);
-        int[] loweredInputs = Build(lowered, true, out int loweredScores, out int loweredIds);
+        int[] controlInputs = Build(control, false, pools, out int controlScores, out int controlIds);
+        int[] loweredInputs = Build(lowered, true, pools, out int loweredScores, out int loweredIds);
         fixed (float* q = query, w = weights, cs = expected, ls = actual, ci = expectedIds, li = actualIds)
         fixed (Half* k = keys, m = visibility)
         fixed (int* indices = keyRows)
@@ -236,9 +240,10 @@ public sealed class GgmlCudaQsaIndexScoresTests
                 weights[run] += 0.25f;
                 Assert.True(control.Run(controlInputs, data, bytes), GgmlBasicOps.LastNativeError());
                 Assert.True(lowered.Run(loweredInputs, data, bytes), GgmlBasicOps.LastNativeError());
-                Assert.Equal(expected, actual);
+                Assert.True(MemoryMarshal.Cast<float, int>(expected.AsSpan())
+                    .SequenceEqual(MemoryMarshal.Cast<float, int>(actual.AsSpan())));
                 Assert.Equal(expectedIds, actualIds);
-                Assert.All(actual.AsSpan(Pools - 9).ToArray(), score => Assert.Equal(float.NegativeInfinity, score));
+                Assert.All(actual.AsSpan(pools - 9).ToArray(), score => Assert.Equal(float.NegativeInfinity, score));
             }
         }
 
@@ -247,25 +252,26 @@ public sealed class GgmlCudaQsaIndexScoresTests
         Assert.Equal(removed, control.Census()[1] - lowered.Census()[1]);
     }
 
-    private static int[] Build(GgmlGraph graph, bool enable, out int scores, out int picks)
+    private static int[] Build(GgmlGraph graph, bool enable, int pools, out int scores, out int picks)
     {
+        int capacity = pools * 4;
         int Input(int type, params long[] shape) => graph.Leaf(GgmlLeafRole.Input, type, shape, 0, 0);
         int query = Input(GgmlType.F32, Dim, Heads, 1);
-        int keys = Input(GgmlType.F16, 2 * Dim, Capacity);
-        int keyRows = Input(GgmlType.I32, Pools);
+        int keys = Input(GgmlType.F16, 2 * Dim, capacity);
+        int keyRows = Input(GgmlType.I32, pools);
         int weights = Input(GgmlType.F32, Heads, 1);
-        int visibility = Input(GgmlType.F16, Pools, 1);
+        int visibility = Input(GgmlType.F16, pools, 1);
         // The region declares the shape of a decoder's attention. The test evaluates its indexer and selection.
         int attentionQueries = Input(GgmlType.F32, 256, 16, 1);
-        int attentionKeys = Input(GgmlType.F16, 256, Capacity, 2);
-        int attentionValues = Input(GgmlType.F16, 256, Capacity, 2);
+        int attentionKeys = Input(GgmlType.F16, 256, capacity, 2);
+        int attentionValues = Input(GgmlType.F16, 256, capacity, 2);
         int positions = Input(GgmlType.I64, 1);
-        ReadOnlySpan<long> options = [4, Picks, Capacity, Dim, Heads, 16, 2, 256, Picks * 4 + 3, 6];
+        ReadOnlySpan<long> options = [4, Picks, capacity, Dim, Heads, 16, 2, 256, Picks * 4 + 3, 6];
         Assert.False(graph.FusedBegin((int)GraphFusion.QsaAttention, [query, keys, attentionQueries, attentionKeys,
             attentionValues, positions], enable ? options : options[..9], [1f / 16f, 1f / MathF.Sqrt(Dim)]));
-        int view = graph.Op(GgmlGraphOp.View, [keys], [2, Dim, Capacity, 1, 1, 2 * Dim * sizeof(ushort), 0, 0, Dim * sizeof(ushort)]);
+        int view = graph.Op(GgmlGraphOp.View, [keys], [2, Dim, capacity, 1, 1, 2 * Dim * sizeof(ushort), 0, 0, Dim * sizeof(ushort)]);
         int gathered = graph.Op(GgmlGraphOp.GetRows, view, keyRows);
-        int pooled = graph.Op(GgmlGraphOp.Reshape, [gathered], [Dim, 1, Pools]);
+        int pooled = graph.Op(GgmlGraphOp.Reshape, [gathered], [Dim, 1, pools]);
         scores = graph.Op(GgmlGraphOp.LightningIndexer, [query, pooled, weights, visibility]);
         picks = graph.Op(GgmlGraphOp.Cont, graph.Op(GgmlGraphOp.TopK, [scores], [Picks]));
         graph.FusedEnd([scores, picks]);

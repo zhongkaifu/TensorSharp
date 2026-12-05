@@ -99,12 +99,13 @@ public class MlxIQuantDecodeMatmulTests
     // rewrite left the scalar path intact and the two agree element for
     // element.
     [MlxTheory]
-    [InlineData((int)GgmlTensorType.IQ2_XXS)]
-    [InlineData((int)GgmlTensorType.IQ2_S)]
-    [InlineData((int)GgmlTensorType.IQ3_S)]
-    public void GetRows_MatchesManagedDequantReference(int ggmlType)
+    [InlineData((int)GgmlTensorType.IQ2_XXS, 512)]
+    [InlineData((int)GgmlTensorType.IQ2_S, 512)]
+    [InlineData((int)GgmlTensorType.IQ3_S, 512)]
+    [InlineData((int)GgmlTensorType.IQ4_NL, 96)]
+    [InlineData((int)GgmlTensorType.IQ4_NL, 2048)]
+    public void GetRows_MatchesManagedDequantReference(int ggmlType, int inDim)
     {
-        const int inDim = 512;
         const int outDim = 6;
         int[] rowIds = { 4, 0, 2, 2 };
         byte[] weights = CreateRows(ggmlType, outDim, inDim, seed: 0x91B7 + ggmlType);
@@ -129,7 +130,8 @@ public class MlxIQuantDecodeMatmulTests
                 ggmlType, inDim, outDim, weights.Length, indices));
 
             float[] actual = outputTensor.GetElementsAsFloat(rowIds.Length * inDim);
-            AssertClose($"{(GgmlTensorType)ggmlType} get_rows", expected, actual, 1e-6f);
+            AssertClose($"{(GgmlTensorType)ggmlType} get_rows", expected, actual,
+                ggmlType == (int)GgmlTensorType.IQ4_NL ? 0f : 1e-6f);
         }
         finally
         {
@@ -198,9 +200,10 @@ public class MlxIQuantDecodeMatmulTests
     /// </summary>
     private static byte[] CreateRows(int ggmlType, int rows, int cols, int seed)
     {
-        Assert.Equal(0, cols % QK_K);
-        int blocksPerRow = cols / QK_K;
-        int blockBytes = checked((int)ManagedQuantizedOps.RowSize(ggmlType, QK_K));
+        int blockElements = ggmlType == (int)GgmlTensorType.IQ4_NL ? 32 : QK_K;
+        Assert.Equal(0, cols % blockElements);
+        int blocksPerRow = cols / blockElements;
+        int blockBytes = checked((int)ManagedQuantizedOps.RowSize(ggmlType, blockElements));
         byte[] raw = new byte[(long)rows * blocksPerRow * blockBytes];
 
         // IQ2_XXS / IQ2_S / IQ3_S all start their super-block with the fp16

@@ -196,6 +196,53 @@ namespace
             output[first + tid] = scores[tid] + __half2float(visibility[first + tid]);
     }
 
+    struct alignas(8) DecodeKey4 { half2 ab, cd; };
+
+    // Each warp reads its query from cache and scores a small group of pooled keys without a CTA barrier.
+    // Interleave the four head reductions while keeping each dot's FMA sequence and XOR tree.
+    template<int warps, int keys_per_warp>
+    __global__ void qsa_decode_scores_tiled(const float4* query, const half* cache, const int32_t* key_rows,
+        const float* weights, const half* visibility, float* output, int pools, int64_t key_stride)
+    {
+        const int warp = threadIdx.x / warp_size, lane = threadIdx.x % warp_size;
+        const int first = (blockIdx.x * warps + warp) * keys_per_warp;
+        if (first >= pools) return;
+        float4 q[index_heads];
+#pragma unroll
+        for (int h = 0; h < index_heads; ++h)
+            q[h] = query[h * warp_size + lane];
+
+        for (int k = 0; k < keys_per_warp && first + k < pools; ++k)
+        {
+            const int pool = first + k;
+            const auto key = reinterpret_cast<const DecodeKey4*>(cache + static_cast<int64_t>(key_rows[pool]) * key_stride)[lane];
+            const float2 ab = __half22float2(key.ab), cd = __half22float2(key.cd);
+            float dots[index_heads] = {};
+#pragma unroll
+            for (int h = 0; h < index_heads; ++h)
+            {
+                ggml_cuda_mad(dots[h], q[h].x, ab.x);
+                ggml_cuda_mad(dots[h], q[h].y, ab.y);
+                ggml_cuda_mad(dots[h], q[h].z, cd.x);
+                ggml_cuda_mad(dots[h], q[h].w, cd.y);
+            }
+#pragma unroll
+            for (int offset = warp_size / 2; offset != 0; offset /= 2)
+#pragma unroll
+                for (int h = 0; h < index_heads; ++h)
+                    dots[h] += ggml_cuda_shfl_xor(dots[h], offset, warp_size);
+
+            if (lane == 0)
+            {
+                float score = 0.f;
+#pragma unroll
+                for (int h = 0; h < index_heads; ++h)
+                    score += (dots[h] > 0.f ? dots[h] : 0.f) * weights[h];
+                output[pool] = score + __half2float(visibility[pool]);
+            }
+        }
+    }
+
     // Retain exactly the upstream TopKMask's selected blocks, ordered by cell. The
     // QSA region has a purely causal mask and its extra cells are the incomplete block.
     __global__ void qsa_compact_selected_cells(const int32_t* picks, int pick_stride, int pick_count,
@@ -389,11 +436,34 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
     {
         GGML_ASSERT(dst->ne[1] == 1);
         const int pools = static_cast<int>(dst->ne[0]);
-        qsa_decode_scores_vec<<<(pools - 1) / decode_score_keys + 1, decode_score_warps * warp_size, 0, stream>>>(
-            static_cast<const float*>(dst->src[0]->data), static_cast<const half*>(dst->src[1]->data),
-            static_cast<const int32_t*>(dst->src[2]->data), static_cast<const float*>(dst->src[3]->data),
-            static_cast<const half*>(dst->src[4]->data), static_cast<float*>(dst->data), pools,
-            static_cast<int64_t>(dst->src[1]->nb[1] / sizeof(half)));
+        const auto query = static_cast<const float*>(dst->src[0]->data);
+        const auto cache = static_cast<const half*>(dst->src[1]->data);
+        const auto key_rows = static_cast<const int32_t*>(dst->src[2]->data);
+        const auto weights = static_cast<const float*>(dst->src[3]->data);
+        const auto mask = static_cast<const half*>(dst->src[4]->data);
+        const auto output = static_cast<float*>(dst->data);
+        const auto stride = static_cast<int64_t>(dst->src[1]->nb[1] / sizeof(half));
+        static const bool tiled = [] {
+            const char* option = std::getenv("TS_GGML_CUDA_QSA_DECODE_TILE");
+            return option == nullptr || std::strcmp(option, "0") != 0;
+        }();
+        const int cc = ggml_cuda_info().devices[context->device].cc;
+        if (tiled && cc >= GGML_CUDA_CC_BLACKWELL && cc < GGML_CUDA_CC_RUBIN && pools >= 2048
+            && reinterpret_cast<uintptr_t>(query) % alignof(float4) == 0
+            && reinterpret_cast<uintptr_t>(cache) % alignof(DecodeKey4) == 0
+            && stride % (sizeof(DecodeKey4) / sizeof(half)) == 0)
+        {
+            auto q = reinterpret_cast<const float4*>(query);
+            if (pools >= 32768)
+                qsa_decode_scores_tiled<8, 4><<<(pools - 1) / 32 + 1, 8 * warp_size, 0, stream>>>(
+                    q, cache, key_rows, weights, mask, output, pools, stride);
+            else
+                qsa_decode_scores_tiled<4, 2><<<(pools - 1) / 8 + 1, 4 * warp_size, 0, stream>>>(
+                    q, cache, key_rows, weights, mask, output, pools, stride);
+        }
+        else
+            qsa_decode_scores_vec<<<(pools - 1) / decode_score_keys + 1, decode_score_warps * warp_size, 0, stream>>>(
+                query, cache, key_rows, weights, mask, output, pools, stride);
     }
     else if (desc->kind == TSG_CUDA_QSA_PREFILL_INDEX_BF16)
     {

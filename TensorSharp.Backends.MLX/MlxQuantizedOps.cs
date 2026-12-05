@@ -1429,7 +1429,13 @@ namespace TensorSharp.MLX
             try
             {
                 indicesView = indicesStorage.CreateArrayView(indices);
-                if (ggmlType == (int)GgmlTensorType.IQ4_XS)
+                if (ggmlType == (int)GgmlTensorType.IQ4_NL)
+                {
+                    dequantized = MlxNative.Iq4NlGetRows(weight.Weight, indicesView, (int)indices.Sizes[0], (int)ne0);
+                    SetDeviceResult(result, dequantized);
+                    dequantized = default;
+                }
+                else if (ggmlType == (int)GgmlTensorType.IQ4_XS)
                 {
                     dequantized = MlxNative.Iq4XsGetRows(weight.Weight, indicesView, (int)indices.Sizes[0], (int)ne0);
                     SetDeviceResult(result, dequantized);

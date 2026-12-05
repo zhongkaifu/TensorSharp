@@ -37,9 +37,6 @@ namespace TensorSharp.Models
             => _expertOnHost == null ? MoeOffload.IsLayerOnCpu(layer)
                 : layer >= 0 && layer < _expertOnHost.Length && _expertOnHost[layer];
 
-        /// <summary>A weight the host reads and the accelerator never binds (Flash Next's PLE table).</summary>
-        protected virtual bool IsHostOnlyWeight(string name) => false;
-
         protected override bool CountsInLayerBalance(string tensorName) => !IsHostOnlyWeight(tensorName);
 
         /// <summary>With host-served experts (offloaded or tiered layers) a 2048-token kernel warm-up routes to nearly every

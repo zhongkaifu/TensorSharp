@@ -37,12 +37,15 @@ namespace
     // Match the contiguous F32 ggml scatter, 512-thread float4 RMSNorm, and subsequent gamma product.
     // Carry the rounded residual in registers between the two stores, so the norm never reloads it.
     constexpr int prefill_norm_threads = hidden / 4;
+    template<bool row_order>
     __global__ void hc_prefill_scatter_norm(const float4* __restrict__ residual, const float4* __restrict__ block,
         const float* __restrict__ inject, const float4* __restrict__ gamma, float4* __restrict__ streams,
         float4* __restrict__ normalized, float eps)
     {
         __shared__ float scratch[prefill_norm_threads / WARP_SIZE];
-        const int row = blockIdx.x, group = blockIdx.y, i = threadIdx.x;
+        const int row = row_order ? blockIdx.x / groups : blockIdx.x;
+        const int group = row_order ? blockIdx.x % groups : blockIdx.y;
+        const int i = threadIdx.x;
         const int offset = (row * groups + group) * prefill_norm_threads + i;
         const float4 b = block[row * prefill_norm_threads + i], res = residual[offset];
         const float p = 2.0f * (1.0f / (1.0f + expf(-((1.0f / groups) * inject[row * groups + group]))));
@@ -408,10 +411,22 @@ void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
     const auto bf16 = [](const ggml_tensor* t) { return static_cast<const Bf16*>(t->data); };
     if (d->kind == prefill_norm_kind)
     {
-        hc_prefill_scatter_norm<<<dim3(rows, groups), prefill_norm_threads, 0, stream>>>(
-            reinterpret_cast<const float4*>(f32(dst->src[0])), reinterpret_cast<const float4*>(f32(dst->src[1])),
-            f32(dst->src[2]), reinterpret_cast<const float4*>(f32(dst->src[3])), reinterpret_cast<float4*>(buffer),
-            reinterpret_cast<float4*>(buffer + rows * width), d->f0);
+        static const bool row_order = [] {
+            const char* option = std::getenv("TS_GGML_CUDA_HC_PREFILL_ROW_ORDER");
+            return option == nullptr || std::strcmp(option, "0") != 0;
+        }();
+        const auto residual = reinterpret_cast<const float4*>(f32(dst->src[0]));
+        const auto block = reinterpret_cast<const float4*>(f32(dst->src[1]));
+        const auto gamma = reinterpret_cast<const float4*>(f32(dst->src[3]));
+        const auto streams = reinterpret_cast<float4*>(buffer);
+        const auto normalized = reinterpret_cast<float4*>(buffer + rows * width);
+        // At wide prompt sizes, adjacent CTAs can reuse the same block output from L2.
+        if (row_order && rows >= 2048)
+            hc_prefill_scatter_norm<true><<<rows * groups, prefill_norm_threads, 0, stream>>>(
+                residual, block, f32(dst->src[2]), gamma, streams, normalized, d->f0);
+        else
+            hc_prefill_scatter_norm<false><<<dim3(rows, groups), prefill_norm_threads, 0, stream>>>(
+                residual, block, f32(dst->src[2]), gamma, streams, normalized, d->f0);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

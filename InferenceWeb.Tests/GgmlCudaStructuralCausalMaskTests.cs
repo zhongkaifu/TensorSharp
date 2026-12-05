@@ -1,5 +1,6 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
+using System.Runtime.InteropServices;
 using TensorSharp.GGML;
 using TensorSharp.Graph;
 
@@ -8,12 +9,25 @@ namespace InferenceWeb.Tests;
 public sealed class GgmlCudaStructuralCausalMaskTests
 {
     [Fact]
-    public void OnlyGgmlCudaOffersTheOptIn()
+    public unsafe void StructuralMaskCapabilitiesMatchTheirBackendConfiguration()
     {
         bool enabled = Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS") == "1";
         Assert.Equal(enabled, GgmlGraphExecutor.For(GgmlBackendType.Cuda).Capabilities.StructuralCausalMasks);
         Assert.False(GgmlGraphExecutor.For(GgmlBackendType.Cpu).Capabilities.StructuralCausalMasks);
-        Assert.False(GgmlGraphExecutor.For(GgmlBackendType.Metal).Capabilities.StructuralCausalMasks);
+        bool metalEnabled = OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS") != "0";
+        bool metalCapability = GgmlGraphExecutor.For(GgmlBackendType.Metal).Capabilities.StructuralCausalMasks;
+        bool metalSupported = false;
+        if (metalEnabled && GgmlBasicOps.IsNativeLibraryLoaded)
+        {
+            IntPtr bridge = NativeLibrary.Load(TestGates.MappedNativeGgmlOpsPath());
+            try
+            {
+                metalSupported = NativeLibrary.TryGetExport(bridge, "TSGgml_GraphMetalCausalMasksSupported", out IntPtr symbol)
+                    && ((delegate* unmanaged[Cdecl]<int>)symbol)() != 0;
+            }
+            finally { NativeLibrary.Free(bridge); }
+        }
+        Assert.Equal(metalSupported, metalCapability);
         Assert.False(GgmlGraphExecutor.For(GgmlBackendType.Vulkan).Capabilities.StructuralCausalMasks);
     }
 

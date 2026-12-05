@@ -37,9 +37,13 @@ namespace TensorSharp.MLX
 
         public MlxGraphExecutor(IAllocator allocator) : base(allocator)
         {
-            Capabilities = Environment.GetEnvironmentVariable("TS_MLX_DEVICE_GREEDY") == "0"
-                ? base.Capabilities
-                : base.Capabilities with { GreedyIdOutputs = true, GreedyPromptIds = true };
+            bool deviceGreedy = Environment.GetEnvironmentVariable("TS_MLX_DEVICE_GREEDY") != "0";
+            Capabilities = base.Capabilities with
+            {
+                GreedyIdOutputs = deviceGreedy,
+                GreedyPromptIds = deviceGreedy,
+                StructuralCausalMasks = Environment.GetEnvironmentVariable("TS_MLX_STRUCTURAL_CAUSAL_MASKS") != "0",
+            };
         }
 
         public override GraphCapabilities Capabilities { get; }
@@ -1148,6 +1152,23 @@ namespace TensorSharp.MLX
             finally
             {
                 foreach (var a in new[] { xa, sq, sum, norm, floor, denom, r }) MlxNative.FreeArray(a);
+            }
+        }
+
+        protected override Tensor Sqrt(Tensor x)
+        {
+            if (x.Storage is not MlxStorage || x.ElementType != DType.Float32) return base.Sqrt(x);
+            MlxNative.MlxArray source = default, result = default;
+            try
+            {
+                source = View(x);
+                result = MlxNative.Unary(MlxNative.MlxUnaryOp.Sqrt, source);
+                return Wrap(result, x.Sizes);
+            }
+            finally
+            {
+                MlxNative.FreeArray(source);
+                MlxNative.FreeArray(result);
             }
         }
 

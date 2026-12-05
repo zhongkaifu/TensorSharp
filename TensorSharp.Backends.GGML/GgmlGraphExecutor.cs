@@ -143,8 +143,14 @@ namespace TensorSharp.GGML
                 DeviceDraftTopK = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 // Suppressed tokens (a reply-token policy) as a mask the greedy head adds (GreedyHead).
                 GreedyIdSuppression = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
-                StructuralCausalMasks = backend == GgmlBackendType.Cuda
-                    && Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS") == "1",
+                StructuralCausalMasks = backend switch
+                {
+                    GgmlBackendType.Cuda => Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS") == "1",
+                    GgmlBackendType.Metal => OperatingSystem.IsMacOS()
+                        && Environment.GetEnvironmentVariable("TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS") != "0"
+                        && MetalCausalMasksSupported(),
+                    _ => false,
+                },
                 // Inkling 2's attention as one TensorSharp kernel (tsg_cuda_inkling_fused.cu).
                 RelativeBiasAttention = backend == GgmlBackendType.Cuda,
                 // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu):
@@ -169,6 +175,16 @@ namespace TensorSharp.GGML
         private static bool CudaFeatureEnabled(string feature)
             => (Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{feature}")
                 ?? Environment.GetEnvironmentVariable($"TS_Q4E_CUDA_{feature}")) == "1";
+
+        private static bool MetalCausalMasksSupported()
+        {
+            try { return GgmlNative.TSGgml_GraphMetalCausalMasksSupported() != 0; }
+            catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException)
+            {
+                // Older native bridges recognize structural masks only on CUDA. Keep the host-created masks with them.
+                return false;
+            }
+        }
 
         public GgmlBackendType Backend { get; }
 

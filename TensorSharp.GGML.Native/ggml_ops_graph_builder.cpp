@@ -4759,6 +4759,50 @@ TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int 
 // for INPUT leaves (or replace a leaf's host pointer for this run when it lives in compute memory).
 namespace
 {
+#if defined(TSG_GGML_USE_METAL)
+    void fill_causal_mask_rows(std::uint16_t* dest, std::size_t width, std::size_t first, std::size_t count, const CausalMask& mask)
+    {
+        const std::size_t floor = std::min(static_cast<std::size_t>(mask.floor), width);
+        for (std::size_t i = 0; i < count; i++, dest += width)
+        {
+            const std::size_t open = (static_cast<std::size_t>(mask.start) + first + i + 1) / mask.block_size;
+            const std::size_t end = std::clamp(open, floor, width);
+            std::fill_n(dest, floor, std::uint16_t(0xfc00));
+            std::fill(dest + floor, dest + end, std::uint16_t(0));
+            std::fill(dest + end, dest + width, std::uint16_t(0xfc00));
+        }
+    }
+
+    void upload_metal_causal_mask(ggml_backend_t backend, const CausalMask& mask)
+    {
+        static std::atomic<bool> device_failed{false};
+        const char* option = std::getenv("TS_GGML_METAL_CAUSAL_MASK_DEVICE");
+        if (!device_failed && (option == nullptr || std::strcmp(option, "0") != 0))
+        {
+            if (tsm::causal_mask_encode(backend, mask.tensor, mask.start, mask.floor, mask.block_size)) return;
+            if (!device_failed.exchange(true))
+                std::fprintf(stderr, "[Metal] Causal mask kernel unavailable. Filling subsequent masks on the host.\n");
+            clear_last_error();
+        }
+
+        const std::size_t width = mask.tensor->ne[0], rows = mask.tensor->ne[1];
+        if (ggml_backend_buffer_is_host(mask.tensor->buffer))
+        {
+            fill_causal_mask_rows(static_cast<std::uint16_t*>(mask.tensor->data), width, 0, rows, mask);
+            return;
+        }
+        const std::size_t row_bytes = width * sizeof(std::uint16_t);
+        const std::size_t batch = std::min(rows, std::max<std::size_t>(1, (1 << 20) / row_bytes));
+        std::vector<std::uint16_t> host(width * batch);
+        for (std::size_t first = 0; first < rows; first += batch)
+        {
+            const std::size_t count = std::min(batch, rows - first);
+            fill_causal_mask_rows(host.data(), width, first, count, mask);
+            ggml_backend_tensor_set(mask.tensor, host.data(), first * row_bytes, count * row_bytes);
+        }
+    }
+#endif
+
     // Leaves living in compute memory are uploaded every run, weights included: the allocator may reuse an input's
     // memory after its last use within the graph. A leaf nothing in the graph reads (the trace may emit more than the
     // outputs and effects need) has no memory. Then the step's inputs.
@@ -4825,7 +4869,24 @@ namespace
             }
         }
 #endif
+#if defined(TSG_GGML_USE_METAL)
+        if (g_backend_type == BACKEND_TYPE_METAL)
+            for (const CausalMask& mask : g->causal_masks)
+            {
+                if (mask.tensor->buffer == nullptr) continue;
+                upload_metal_causal_mask(graph_backend(g), mask);
+            }
+#endif
     }
+}
+
+TSG_EXPORT int TSGgml_GraphMetalCausalMasksSupported()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 // Structural F16 inputs, six ints each: node, width, rows, start, floor, tokens per key.
@@ -4841,8 +4902,15 @@ TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count
         for (const auto& pair : g->causal_indexers) pair.second->i2 = 0;
 #endif
         if (count == 0) return 1;
+#if defined(TSG_GGML_USE_CUDA) || defined(TSG_GGML_USE_METAL)
+        bool supported = false;
 #if defined(TSG_GGML_USE_CUDA)
-        if (g_backend_type == BACKEND_TYPE_CUDA && static_cast<std::size_t>(count) <= g->leaves.size())
+        supported |= g_backend_type == BACKEND_TYPE_CUDA;
+#endif
+#if defined(TSG_GGML_USE_METAL)
+        supported |= g_backend_type == BACKEND_TYPE_METAL;
+#endif
+        if (supported && static_cast<std::size_t>(count) <= g->leaves.size())
         {
             for (int i = 0; i < count; i++, specs += 6)
             {
@@ -4853,9 +4921,10 @@ TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count
                     || t->type != GGML_TYPE_F16 || !ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1
                     || specs[1] < 1 || specs[2] < 1 || t->ne[0] != specs[1] || t->ne[1] != specs[2]
                     || specs[3] < 0 || specs[4] < 0 || block_size < 1)
-                    throw std::runtime_error("graph builder: invalid CUDA causal mask input");
+                    throw std::runtime_error("graph builder: invalid structural causal mask input");
                 g->causal_masks.push_back({ t, specs[3], specs[4], block_size });
             }
+#if defined(TSG_GGML_USE_CUDA)
             for (const CausalMask& mask : g->causal_masks)
                 for (const auto& [tensor, desc] : g->causal_indexers)
                     if (mask.tensor == tensor)
@@ -4864,10 +4933,11 @@ TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count
                         desc->i1 = mask.floor;
                         desc->i2 = mask.block_size;
                     }
+#endif
             return 1;
         }
 #endif
-        throw std::runtime_error("graph builder: structural causal masks require GGML CUDA");
+        throw std::runtime_error("graph builder: structural causal masks require GGML CUDA or Metal");
     }
     catch (const std::exception& ex)
     {
