@@ -56,6 +56,8 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_Q4E_PLE_COALESCE_PREFILL") == "1";
         private static readonly bool UsePackedGgufPle =
             Environment.GetEnvironmentVariable("TS_Q4E_PACKED_GGUF_PLE") == "1";
+        private static readonly bool UseCudaPackedHcDecode =
+            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_HC_DECODE") == "1";
 
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
@@ -368,8 +370,10 @@ namespace TensorSharp.Models
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
             string norm = LayerName(layer, $"hc_{part}_norm.weight"), down = LayerName(layer, $"hc_{part}_down.weight"),
                 up = LayerName(layer, $"hc_{part}_up.weight"), inject = LayerName(layer, $"hc_{part}_inject.weight");
+            string packed = UseCudaPackedHcDecode ? LayerName(layer, $"hc_{part}_down_inject.weight") : null;
+            if (packed != null && !_quantWeights.ContainsKey(packed)) packed = null;
             // Backends can serve the whole hyper-connection read where the weights carry no per-tensor scale.
-            bool region = (step.Rows > 1 || step.RegionsAtAnyWidth) && Unscaled(down) && Unscaled(up) && Unscaled(inject);
+            bool region = packed == null && (step.Rows > 1 || step.RegionsAtAnyWidth) && Unscaled(down) && Unscaled(up) && Unscaled(inject);
             if (region)
             {
                 bool decodeRows = GraphExecutor?.TakesDecodeHyperConnectionRead(step.Rows, Ple.Hidden, Ple.Hc, Ple.HcLowRank) == true
@@ -377,7 +381,7 @@ namespace TensorSharp.Models
                 step.BeginFused(GraphFusion.HcRead, stackalloc[] { stream, step.Weight(norm), step.Weight(down), step.Weight(inject), step.Weight(up) },
                     stackalloc long[] { Ple.Hidden, Ple.Hc, Ple.HcLowRank, decodeRows ? 1 : 0 }, stackalloc[] { Config.Eps });
             }
-            int mixed = HcMix(step, stream, step.Rows, norm, down, up, inject, out context);
+            int mixed = HcMix(step, stream, step.Rows, norm, down, up, inject, out context, packed);
             if (region) step.EndFused(stackalloc[] { mixed, context });
             return mixed;
         }
@@ -471,13 +475,26 @@ namespace TensorSharp.Models
 
         /// <summary>The grouped norm, low-rank gate and stream mean: [n, rows], with the inject [hc, rows] when
         /// <paramref name="inject"/> is named.</summary>
-        private int HcMix(GraphStep step, int stream, int rows, string norm, string down, string up, string inject, out int injected)
+        private int HcMix(GraphStep step, int stream, int rows, string norm, string down, string up, string inject,
+            out int injected, string packedDownInject = null)
         {
             PleSpec p = Ple;
             int hc = p.Hc;
             long n = p.Hidden, width = p.StreamFloats;
             int xn = GroupedNorm(step, stream, rows, norm);
-            int lo = step.Op(GraphOp.Silu, step.Op(GraphOp.Scale, stackalloc[] { step.MatMul(down, xn) }, default, stackalloc[] { 1f / hc }));
+            // The paired GGUF rows share one activation quantization in ordinary single-row decode.
+            int projection = packedDownInject != null && step.IsDecode && !step.RecurrentSnapshots && rows == 1
+                ? step.MatMul(packedDownInject, xn) : -1;
+            int rank = p.HcLowRank;
+            long projectionStride = (rank + hc) * sizeof(float);
+            int downProduct;
+            if (projection >= 0)
+                downProduct = step.View2(projection, rank, rows, projectionStride, 0);
+            else if (packedDownInject != null)
+                downProduct = step.MatMulRows(packedDownInject, 0, rank, xn);
+            else
+                downProduct = step.MatMul(down, xn);
+            int lo = step.Op(GraphOp.Silu, step.Op(GraphOp.Scale, stackalloc[] { downProduct }, default, stackalloc[] { 1f / hc }));
             int gates = step.MatMul(up, lo);
             // A prompt chunk's block read mixes in one region a backend may run as one kernel (GraphFusion.HcMix: Metal's,
             // where the whole read cannot run fused); the output mixer's stays ops on Metal's prompt kernels, as
@@ -492,7 +509,11 @@ namespace TensorSharp.Models
                 mixed = step.Op(GraphOp.Add, mixed, step.View2(gated, n, rows, width * f, c * n * f));
             mixed = step.Op(GraphOp.Scale, stackalloc[] { mixed }, default, stackalloc[] { 1f / hc });
             if (region) step.EndFused(stackalloc[] { mixed });
-            injected = inject != null ? step.MatMul(inject, xn) : -1;
+            if (packedDownInject != null)
+                injected = projection >= 0 ? step.View2(projection, hc, rows, projectionStride, rank * f)
+                    : step.MatMulRows(packedDownInject, rank, hc, xn);
+            else
+                injected = inject != null ? step.MatMul(inject, xn) : -1;
             return mixed;
         }
 
@@ -710,6 +731,8 @@ namespace TensorSharp.Models
             ReadHyperConnectionsAsQ8_0();
             RequantizeDraftExperts();
             base.PrepareLoadedWeights();
+            if (UseCudaPackedHcDecode && _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice)
+                PackCudaHyperConnectionInputs();
             PleSpec p = Ple;
             for (int l = 0; l < Config.NumLayers; l++)
             {
@@ -717,6 +740,32 @@ namespace TensorSharp.Models
                 if (p.IsPle[l] && (_weights.ContainsKey(name) || _quantWeights.ContainsKey(name)))
                     _pleTapRows[l] = ReadPleTapRows(l);
             }
+        }
+
+        private void PackCudaHyperConnectionInputs()
+        {
+            PleSpec p = Ple;
+            int packedCount = 0;
+            string[] parts = ["attn", "ffn"];
+            for (int layer = 0; layer < Config.NumLayers; layer++)
+            foreach (string part in parts)
+            {
+                string prefix = LayerName(layer, $"hc_{part}_");
+                string down = prefix + "down.weight", inject = prefix + "inject.weight";
+                if (!_quantWeights.TryGetValue(down, out var downWeight) || !_quantWeights.TryGetValue(inject, out var injectWeight)
+                    || downWeight.GgmlType != GraphFormat.Q8_0 || downWeight.Ne0 != p.StreamFloats || downWeight.Ne1 != p.HcLowRank
+                    || injectWeight.Ne1 != p.Hc || downWeight.Scale != 1.0f || injectWeight.Scale != 1.0f
+                    || !QuantizedWeight.TryCreateConcatenatedView(out var packed, downWeight, injectWeight))
+                    continue;
+                _quantWeights.Add(prefix + "down_inject.weight", packed);
+                _quantWeights.Remove(down);
+                _quantWeights.Remove(inject);
+                downWeight.Dispose();
+                injectWeight.Dispose();
+                packedCount++;
+            }
+            if (packedCount > 0)
+                Console.WriteLine($"  Qwen4 CUDA packed hyper-connections: {packedCount} adjacent Q8_0 down/inject pairs.");
         }
 
         /// <summary>A hyper-connection mixer's down or up matrix (a layer's attn / ffn mixers, the output's, the MTP head's).</summary>

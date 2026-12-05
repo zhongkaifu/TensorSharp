@@ -217,6 +217,10 @@ namespace TensorSharp.Graph
         /// A model can qualify for the backend's legacy opt-in.</summary>
         bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible) => false;
 
+        /// <summary>Whether the executor overlaps an unscaled shared expert of the given weight format.</summary>
+        bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible, int weightFormat)
+            => weightFormat == GraphFormat.BF16 && TakesSharedExpertDecodeOverlap(rows, hidden, feedForward, legacyEligible);
+
         /// <summary>Whether the executor takes a hyper-connection read over one decode row per sequence.</summary>
         bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank) => false;
 

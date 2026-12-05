@@ -2055,13 +2055,15 @@ namespace
     {
         if (kind != FUSED_SHARED_EXPERT_FORK && kind != FUSED_SHARED_EXPERT_JOIN) return false;
         if (g_backend_type != BACKEND_TYPE_CUDA || !g->replayable) return false;
-        static const bool enabled = [] {
+        static const bool generic_enabled = [] {
             const char* generic = std::getenv("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP");
-            const char* legacy = std::getenv("TS_Q4E_CUDA_MOE_OVERLAP");
-            return (generic != nullptr && std::strcmp(generic, "1") == 0)
-                || (legacy != nullptr && std::strcmp(legacy, "1") == 0);
+            return generic != nullptr && std::strcmp(generic, "1") == 0;
         }();
-        if (!enabled) return false;
+        static const bool legacy_enabled = [] {
+            const char* legacy = std::getenv("TS_Q4E_CUDA_MOE_OVERLAP");
+            return legacy != nullptr && std::strcmp(legacy, "1") == 0;
+        }();
+        if (!generic_enabled && !legacy_enabled) return false;
         if (kind == FUSED_SHARED_EXPERT_JOIN)
         {
             if (count != 3) return false;
@@ -2082,23 +2084,27 @@ namespace
             return true;
         }
 
-        if (count != 4 || inkling_backend() == nullptr) return false;
+        if (count != 4 || tsg::g_device_count.load(std::memory_order_relaxed) != 1 || inkling_backend() == nullptr) return false;
         ggml_tensor *x = node_at(g, src[0]), *gate = node_at(g, src[1]), *up = node_at(g, src[2]), *down = node_at(g, src[3]);
         constexpr std::int64_t hidden = 2048, ff = 512;
-        if (!f32_contiguous(x) || x->ne[0] != hidden || x->ne[1] < 9 || x->ne[1] > 16
-            || x->ne[2] != 1 || x->ne[3] != 1) return false;
-        auto bf16_matrix = [](const ggml_tensor* w, std::int64_t in, std::int64_t out) {
-            return w != nullptr && w->type == GGML_TYPE_BF16 && w->ne[0] == in && w->ne[1] == out
+        if (!f32_contiguous(x) || x->ne[0] != hidden || x->ne[2] != 1 || x->ne[3] != 1 || gate == nullptr) return false;
+        const std::int64_t rows = x->ne[1];
+        const ggml_type format = gate->type;
+        const bool bf16 = format == GGML_TYPE_BF16 && rows >= 9 && rows <= 16;
+        const bool q8 = format == GGML_TYPE_Q8_0 && generic_enabled && rows == 1;
+        if (!bf16 && !q8) return false;
+        auto matrix = [format](const ggml_tensor* w, std::int64_t in, std::int64_t out) {
+            return w != nullptr && w->type == format && w->ne[0] == in && w->ne[1] == out
                 && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w);
         };
-        if (!bf16_matrix(gate, hidden, ff) || !bf16_matrix(up, hidden, ff) || !bf16_matrix(down, ff, hidden)) return false;
+        if (!matrix(gate, hidden, ff) || !matrix(up, hidden, ff) || !matrix(down, ff, hidden)) return false;
         if (g->shared_expert_overlap == nullptr)
             g->shared_expert_overlap = tsg_shared_expert_overlap_new(graph_backend(g));
         if (g->shared_expert_overlap == nullptr) return false;
         void* branch = tsg_shared_expert_overlap_add(g->shared_expert_overlap, x, gate, up, down);
         if (branch == nullptr) return false;
 
-        const std::int64_t rows = x->ne[1], scratch_rows = (3 * ff * rows + hidden - 1) / hidden;
+        const std::int64_t scratch_rows = (3 * ff * rows + hidden - 1) / hidden;
         ggml_tensor* fork = inkling_node(g, TSG_SHARED_EXPERT_FORK, GGML_TYPE_F32, hidden, rows + scratch_rows, 1, 1,
                                          { x, gate, up, down });
         auto& desc = g->inkling_descs.back();

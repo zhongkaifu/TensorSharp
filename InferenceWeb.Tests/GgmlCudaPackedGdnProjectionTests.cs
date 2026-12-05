@@ -15,14 +15,20 @@ public sealed class GgmlCudaPackedGdnProjectionTests
     [InlineData(256)]
     [InlineData(690)]
     [InlineData(1024)]
-    public unsafe void PackedQ8ProductMatchesTheFourSlicesAtPrefillWidths(int rows)
+    public void PackedQ8ProductMatchesTheFourSlicesAtPrefillWidths(int rows)
+        => CompareWithSlices(2048, [8192, 4096, 32, 32], rows, replayable: false);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PackedQ8HyperConnectionProductMatchesDownAndInjectInDecode()
+        => CompareWithSlices(8192, [256, 4], 1, replayable: true);
+
+    private static unsafe void CompareWithSlices(int inner, int[] widths, int rows, bool replayable)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
-        const int inner = 2048;
         const int blockBytes = 34;
-        const int rowBytes = inner / 32 * blockBytes;
-        int[] widths = [8192, 4096, 32, 32];
-        const int channels = 8192 + 4096 + 32 + 32;
+        int rowBytes = inner / 32 * blockBytes;
+        int channels = 0;
+        foreach (int width in widths) channels += width;
         var rng = new Random(404);
         var weights = new byte[channels * rowBytes];
         rng.NextBytes(weights);
@@ -39,7 +45,7 @@ public sealed class GgmlCudaPackedGdnProjectionTests
 
         // Product tiling may change FP32 addition order. Weight and activation formats
         // must stay the same, with each contiguous result matching its original projection.
-        using var graph = new GgmlGraph(128, replayable: false);
+        using var graph = new GgmlGraph(128, replayable);
         graph.MarkBackendFusions();
         var expected = new float[channels * rows];
         var packed = new float[expected.Length];
@@ -83,6 +89,6 @@ public sealed class GgmlCudaPackedGdnProjectionTests
                 }
             offset += width;
         }
-        Assert.InRange(maximumError, 0, 1e-5f);
+        Assert.InRange(maximumError, 0, replayable ? 0f : 1e-5f);
     }
 }

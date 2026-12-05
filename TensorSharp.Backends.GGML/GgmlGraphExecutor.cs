@@ -255,8 +255,15 @@ namespace TensorSharp.GGML
         }
 
         public bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible)
-            => Backend == GgmlBackendType.Cuda && (_sharedExpertOverlap || (legacyEligible && _legacySharedExpertOverlap))
-                && rows is >= 9 and <= 16 && hidden == 2048 && feedForward == 512;
+            => TakesSharedExpertDecodeOverlap(rows, hidden, feedForward, legacyEligible, GraphFormat.BF16);
+
+        public bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible, int weightFormat)
+            => Backend == GgmlBackendType.Cuda && hidden == 2048 && feedForward == 512 && (weightFormat switch
+            {
+                GraphFormat.BF16 => rows is >= 9 and <= 16 && (_sharedExpertOverlap || (legacyEligible && _legacySharedExpertOverlap)),
+                GraphFormat.Q8_0 => rows == 1 && _sharedExpertOverlap,
+                _ => false,
+            });
 
         public bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank)
             => lowRank == 256 && TakesDecodeHyperConnectionShape(rows, hidden, streams);

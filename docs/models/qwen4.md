@@ -393,6 +393,25 @@ media. The CLI accepts `--image`; the HTTP APIs accept image content parts and
 `video_url` sampled into frames. This model has no audio input or image/video
 generation path.
 
+Two startup options optimize ordinary GGUF decode on the tested Blackwell CUDA
+configuration. `TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` runs the Q8_0 shared expert
+alongside routed expert work in single-row decode with resident experts on one GPU.
+`TS_Q4E_CUDA_PACKED_HC_DECODE=1` keeps adjacent Q8_0
+hyper-connection down and injection rows in the same weight binding and reads
+them with one product in ordinary single-row decode. Other step shapes read
+their slices from the same weights. Both options are opt-in.
+
+With UD-IQ4_XS on an RTX PRO 4000 Blackwell, switching the options on and off
+in both orders increased single-stream decode by 5.4–5.7% at 87 input tokens
+and 4.9% at 4,119. The fixed output prefixes matched in all 12 pairs. The command
+below enables both options for ordinary text decoding.
+
+```bash
+TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1 TS_Q4E_CUDA_PACKED_HC_DECODE=1 \
+dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
+  --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
+```
+
 TensorAgent offers **Qwen4 35B-A3B** from the 48 GB memory tier, using the Mac
 preset's pinned files, optional image projector and optional DFlash2 companion.
 For an already installed model, download the draft from the Models list and

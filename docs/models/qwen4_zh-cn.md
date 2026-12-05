@@ -287,6 +287,23 @@ NVIDIA 使用 `--config config/qwen4-35b-a3b-cuda.json`，从源码构建时需�
 `--mmproj` 替换 `--config`。CLI 接受 `--image`；HTTP API 接受图像内容与采样成帧
 的 `video_url`。该模型没有音频输入、图像生成或视频生成路径。
 
+在实测的 Blackwell CUDA 配置上，可用两个启动选项加速 GGUF 普通解码。
+`TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` 让 Q8_0 共享专家与路由专家并行执行，
+适用于单 GPU 专家常驻的单行解码步骤。
+`TS_Q4E_CUDA_PACKED_HC_DECODE=1` 将相邻的 Q8_0 超连接 down 和 inject 权重
+保留在同一个绑定中，普通单行解码时做一次矩阵乘，其他形状继续读取各自的权重切片。
+两个选项均需显式启用。
+
+RTX PRO 4000 Blackwell 使用 UD-IQ4_XS 交叉对照时，两项同时启用使 87-token 输入的
+单流解码提升 5.4%–5.7%，4,119-token 输入提升 4.9%。12 组定长输出逐组一致。
+以下命令会启用两项普通文本解码优化。
+
+```bash
+TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1 TS_Q4E_CUDA_PACKED_HC_DECODE=1 \
+dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
+  --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
+```
+
 TensorAgent 从 48 GB 内存档位提供 **Qwen4 35B-A3B**，使用 Mac 预设固定的模型
 文件、可选图像投影器和可选 DFlash2 草稿。已有模型可以在模型列表中下载并加载草稿。
 成功挂载草稿且启用投机解码时，应用使用 DFlash2。没有草稿时仍可使用 n-gram 投机解码。
