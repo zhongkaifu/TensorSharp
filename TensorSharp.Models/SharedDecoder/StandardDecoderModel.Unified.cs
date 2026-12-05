@@ -344,9 +344,10 @@ namespace TensorSharp.Models
         /// wherever slot steps do (graphs on every executor, and the per-op layers).</summary>
         public bool SupportsUnifiedRowIO => SupportsUnifiedBatching;
 
-        /// <summary>Row I/O leaves the single-device prompt graph in use. Whole-layer stages use the ordinary
-        /// forward so their prompt chunks can pipeline.</summary>
-        public bool SupportsUnifiedPrefillWithoutLogits => SupportsUnifiedRowIO && _mesh.IsSingleDevice;
+        /// <summary>Keep the ordinary forward for pipelined prompt chunks and for families whose graphs prune
+        /// rows based on the head's outputs.</summary>
+        public bool SupportsUnifiedPrefillWithoutLogits => SupportsUnifiedRowIO && _mesh.IsSingleDevice
+            && !PrunesKvSharedRows && !PrunesLastLayerRows;
 
         public bool TryForwardUnifiedRows(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts,
             float[][] inputRows, bool[] wantLogits, float[][] lastRowLogits, float[][] lastHidden)
