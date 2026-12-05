@@ -90,13 +90,17 @@ public sealed partial class CudaNvfp4GroupedExpertsTests
     }
 
     [CudaTheory(Fp4TensorCores = true)]
-    [InlineData(512, false)]
-    [InlineData(2048, true)]
-    public void DevicePrefillKeepsEveryExpertDispatchBoundaryAndReplaysChangingRoutes(int width, bool capture)
+    [InlineData(512, false, 1)]
+    [InlineData(512, false, 2)]
+    [InlineData(2048, true, 1)]
+    [InlineData(2048, true, 2)]
+    public void DevicePrefillKeepsEveryExpertDispatchBoundaryAndReplaysChangingRoutes(int width, bool capture, int sequences)
     {
         const int output = 144, used = 1;
-        // All dispatch boundaries, an empty expert, partial tile, and both TMA tile widths.
-        int[] sizes = [0, 1, 3, 16, 17, 32, 33, 64, 65, 767, 768, 769];
+        // Both runtime policies (one sequence: 16 GEMV rows; several: 8), an empty expert,
+        // partial tile, and all short/TMA boundaries. In particular 9..16 must remain Q8
+        // in the first policy and use FP4 in the second, matching the individual products.
+        int[] sizes = [0, 1, 3, 7, 8, 9, 16, 17, 32, 33, 64, 65, 767, 768, 769];
         int rows = sizes.Sum(), experts = sizes.Length;
         var rng = new Random(8137);
         int[] routes = sizes.SelectMany((count, expert) => Enumerable.Repeat(expert, count)).ToArray();
@@ -145,15 +149,20 @@ public sealed partial class CudaNvfp4GroupedExpertsTests
             }
             bool Run(IGraphPlan plan) => plan.Run([x, scores], [IntPtr.Zero, IntPtr.Zero], [inputBytes, logitsBytes], [input, logits]);
             var expected = new List<float[]>();
-            using (var reference = new CudaGraphExecutor(allocator) { DeviceNvfp4Prefill = false, GroupedNvfp4Experts = false })
+            using (var reference = new CudaGraphExecutor(allocator)
+                { DeviceNvfp4Prefill = false, GroupedNvfp4Experts = false, StepSequences = sequences })
             using (IGraphPlan plan = reference.Compile(program))
+            {
+                Assert.Equal(sequences == 1 ? 16 : 8, allocator.Nvfp4MatvecRows);
                 for (int step = 0; step < 3; step++)
                 {
                     Load(step);
                     Assert.True(Run(plan), plan.LastError);
                     expected.Add((float[])plan.Outputs[0].Clone());
                 }
-            using var executor = new CudaGraphExecutor(allocator) { DeviceNvfp4Prefill = true };
+            }
+            using var executor = new CudaGraphExecutor(allocator) { DeviceNvfp4Prefill = true, StepSequences = sequences };
+            Assert.Equal(sequences == 1 ? 16 : 8, allocator.Nvfp4MatvecRows);
             using IGraphPlan candidate = executor.Compile(program);
             for (int step = 0; step < 3; step++)
             {

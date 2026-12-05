@@ -81,6 +81,7 @@ case "$engine" in
              --json-model-override-args '{"language_model_only":true}' --ple-offload-embedding
              --moe-runner-backend flashinfer_cutlass --kv-cache-dtype "$kv" --disable-shared-experts-fusion
              --disable-radix-cache --context-length "$limit" --max-total-tokens "$pool" --max-running-requests 1
+             --skip-server-warmup
              --mem-fraction-static "${BENCH_GPU_UTIL:-0.94}" --chunked-prefill-size "$block"
              --cuda-graph-max-bs-decode 1 --cuda-graph-max-bs-prefill "$block" --reasoning-parser qwen4
              --tool-call-parser qwen4 --model-loader-extra-config '{"enable_multithread_load":false}')
@@ -94,7 +95,7 @@ esac
 # Document the few external settings that affect the selected TensorSharp
 # routes. The runner also records the complete launched argument vector.
 notes="prefill max batch=$block; ${BENCH_NOTES:-}"
-if [[ $engine == sglang ]]; then notes+=" request context=$limit; KV pool tokens=$pool;"; fi
+if [[ $engine == sglang ]]; then notes+=" request context=$limit; KV pool tokens=$pool; background warmup disabled;"; fi
 if [[ $engine == tensorsharp ]]; then
     while IFS= read -r setting; do
         notes+=" $setting;"
