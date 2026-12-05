@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from statistics import median
 
-from summarize_comparison import METRICS, matched_protocol, read_lane
+from summarize_comparison import METRICS, matched_protocol, quality, read_lane
 
 
 def read(path):
@@ -23,7 +23,8 @@ def collect(manifest, directory):
     fingerprints = {}
     prompt_tokens = {}
     for spec in manifest["engines"]:
-        engine = dict(spec, short_directory=spec.get("short"), long={}, short={}, issues=[])
+        engine = dict(spec, short_directory=spec.get("short"), quality_directory=spec.get("quality"),
+                      long={}, short={}, quality=None, issues=[])
         for protocol in ("throughput", "retrieval"):
             observations = {}
             for filename in spec.get(protocol, []):
@@ -55,14 +56,34 @@ def collect(manifest, directory):
         folder = spec.get("short")
         if folder:
             for concurrency in manifest.get("concurrency", [1, 4, 8, 16]):
-                lane = read_lane(spec["name"], directory / folder, f"c{concurrency}")
+                lane = read_lane(spec["name"], directory / folder, f"c{concurrency}",
+                                 include_quality=not spec.get("quality"))
                 engine["short"][str(concurrency)] = lane
                 engine["issues"].extend(f"C{concurrency} {issue}" for issue in lane["issues"])
+        quality_folder = spec.get("quality")
+        if quality_folder:
+            try:
+                path = directory / quality_folder
+                status = read(path / "status.json")
+                if not status.get("ready"):
+                    raise ValueError("quality server unavailable")
+                engine["quality"] = quality(path, status)
+                for key, label in (("not_fully_run", "Incomplete quality cases"),
+                                   ("request_errors_in", "Quality request errors")):
+                    if engine["quality"][key]:
+                        engine["issues"].append(label + " in " + ", ".join(engine["quality"][key]))
+                if status.get("error"):
+                    engine["issues"].append(f'Quality server run error ({status["error"]})')
+            except (KeyError, TypeError, OSError, ValueError) as error:
+                engine["issues"].append(f"Quality unavailable ({error})")
+        else:
+            engine["quality"] = next((r["quality"] for r in engine["short"].values() if r["quality"]), None)
         engines.append(engine)
     for concurrency in manifest.get("concurrency", [1, 4, 8, 16]):
         lanes = [e["short"][str(concurrency)] for e in engines if str(concurrency) in e["short"]]
         matched_protocol(lanes, "throughput")
         matched_protocol(lanes, "quality")
+    matched_protocol([dict(engine=e["name"], quality=e["quality"]) for e in engines], "quality")
     return engines
 
 
@@ -108,8 +129,12 @@ def generate(manifest, engines, source, output):
             ("Seconds", "Prompt tokens/s", "Output tokens/s")):
         for e, color in zip(engines, colors):
             values = [metric(e, "throughput", s, name) for s in sizes]
-            ax.plot(range(len(sizes)), [math.nan if x is None else x for x in values],
-                    "o-", label=e["name"], color=color)
+            samples = [[case[name] for case in e["long"]["throughput"].get(s, [])
+                        if case["status"] == "ok" and case.get(name) is not None] for s in sizes]
+            errors = [[v - min(r) if r else 0 for v, r in zip(values, samples)],
+                      [max(r) - v if r else 0 for v, r in zip(values, samples)]]
+            ax.errorbar(range(len(sizes)), [math.nan if x is None else x for x in values], yerr=errors,
+                        fmt="o-", capsize=3, label=e["name"], color=color)
         format_axis(ax, title, unit, range(len(sizes)), labels)
         ax.set_ylim(bottom=0)
     axes[0].legend(fontsize=8)
@@ -140,8 +165,7 @@ def generate(manifest, engines, source, output):
     labels_quality = [x[0] for x in METRICS]
     width = .82 / len(engines)
     for i, (e, color) in enumerate(zip(engines, colors)):
-        quality = next((r["quality"] for r in e["short"].values() if r["quality"]), {})
-        scores = quality.get("scores", {})
+        scores = (e["quality"] or {}).get("scores", {})
         values = [scores[label][0] / scores[label][1] if label in scores else math.nan for label in labels_quality]
         bars = ax.bar([x + (i - (len(engines)-1)/2) * width for x in range(len(labels_quality))],
                       values, width=width, label=e["name"], color=color)
@@ -155,10 +179,12 @@ def generate(manifest, engines, source, output):
     notes = [line for note in manifest.get("notes", []) for line in (note, "")]
     lines = [f'# {manifest["title"]}', "", *notes,
              "长上下文数值取有效请求的中位数。有效 prefill = 实际输入 token 数 / TTFT，包含服务和流式传输开销。"
+             "长上下文误差棒表示保留的所有有效请求的最小至最大值，包含首条请求。"
              "decode 为首个至最后一个文本片段之间的输出速率。并发吞吐取各轮测量的中位数，"
-             "并发 TTFT 为各轮 p50 的中位数。并发吞吐误差棒表示实际轮次的最小至最大值，不是置信区间。"
-             "“—”表示没有可用测量；失败和跳过不计为通过。检索与格式分母仅含实际完成的请求，覆盖数单独列出。", "",
-             "| 引擎 | 输入目标 | TTFT 秒 | 有效 prefill tok/s | decode tok/s | 性能有效/尝试 | 检索命中 | 严格格式 | 检索有效/尝试 |",
+             "并发 TTFT 为各轮 p50 的中位数。并发吞吐误差棒表示实际轮次的最小至最大值；两种误差棒均不是置信区间。"
+             "“—”表示没有可用测量；失败和跳过不计为通过。有效/计划包含启动失败后未发送的计划请求，"
+             "不能把未运行项算成实际请求失败。检索与格式分母仅含实际完成的请求，覆盖数单独列出。", "",
+             "| 引擎 | 输入目标 | TTFT 秒 | 有效 prefill tok/s | decode tok/s | 性能有效/计划 | 检索命中 | 严格格式 | 检索有效/计划 |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for e in engines:
         for target, label in zip(sizes, labels):
@@ -186,8 +212,7 @@ def generate(manifest, engines, source, output):
     lines += ["", "| 引擎 | " + " | ".join(labels_quality) + " |",
               "|---|" + "---:|" * len(labels_quality)]
     for e in engines:
-        quality = next((r["quality"] for r in e["short"].values() if r["quality"]), {})
-        scores = quality.get("scores", {})
+        scores = (e["quality"] or {}).get("scores", {})
         counts = ["/".join(map(str, scores[label])) if label in scores else "—" for label in labels_quality]
         lines.append(f'| {e["name"]} | {" | ".join(counts)} |')
     lines += ["", "## 测量记录", ""]
@@ -195,6 +220,8 @@ def generate(manifest, engines, source, output):
         paths = [p for key in ("throughput", "retrieval") for p in e.get(key, [])]
         if e.get("short_directory"):
             paths.append(e["short_directory"] + "/status.json")
+        if e.get("quality_directory"):
+            paths.append(e["quality_directory"] + "/status.json")
         links = [f'[{Path(p).parent.name}]({os.path.relpath(source.parent / p, output)})' for p in paths]
         lines.append(f'- {e["name"]} · ' + " · ".join(links))
         for issue in e["issues"]:

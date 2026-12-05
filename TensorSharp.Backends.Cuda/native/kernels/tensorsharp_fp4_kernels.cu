@@ -42,7 +42,7 @@
 #define TS_FP4_NVFP4_BLOCK 64
 #define TS_FP4_NVFP4_BLOCK_BYTES 36
 
-#define TS_FP4_VERSION 9
+#define TS_FP4_VERSION 10
 
 __device__ __forceinline__ float ts_fp4_warp_sum(float v)
 {
@@ -181,10 +181,10 @@ extern "C" __global__ void ts_fp4_repack_nvfp4(
 template <int N, int R>
 __device__ __forceinline__ void ts_fp4_gemv_nvfp4(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, int outDim, int k,
-    const int8_t* __restrict__ xq, const float* __restrict__ xd, float alpha, float* __restrict__ y)
+    const int8_t* __restrict__ xq, const float* __restrict__ xd, float alpha, float* __restrict__ y, int outputTile = -1)
 {
     const int warpsPerBlock = blockDim.x >> 5;
-    const int r0 = (blockIdx.x * warpsPerBlock + (threadIdx.x >> 5)) * R;
+    const int r0 = ((outputTile < 0 ? blockIdx.x : outputTile) * warpsPerBlock + (threadIdx.x >> 5)) * R;
     const int lane = threadIdx.x & 31;
     if (r0 >= outDim)
         return;
@@ -1227,6 +1227,8 @@ TS_FP4_GEMM_TMA(ts_fp4_gemm_w4a4_tma128_swiglu, 128, 3, true)
     }
 TS_FP4_EXPERT_GEMM_TMA(ts_fp4_experts_w4a4_tma128, 128)
 TS_FP4_EXPERT_GEMM_TMA(ts_fp4_experts_w4a4_tma256, 256)
+
+#include "tensorsharp_fp4_prefill_routes.cuh"
 
 /// Dynamic shared memory of the TMA GEMMs: [BM 256, BM 128] (three stages each).
 extern "C" __global__ void ts_fp4_gemm_tma_smem_bytes(int* out)

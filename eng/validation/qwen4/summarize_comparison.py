@@ -92,7 +92,7 @@ def quality(lane, status):
     return {"protocol": protocol, "scores": scores, "not_fully_run": skipped, "request_errors_in": errors}
 
 
-def read_lane(name, folder, case):
+def read_lane(name, folder, case, *, include_quality=True):
     row = {"engine": name, "evidence": str(folder), "throughput": None, "quality": None, "issues": []}
     try:
         status = read_json(folder / "status.json")
@@ -104,8 +104,10 @@ def read_lane(name, folder, case):
     except (KeyError, TypeError, OSError, ValueError) as error:
         row["issues"].append(str(error))
         return row
-    for label, read in [("throughput", lambda: throughput(folder, status, case)),
-                        ("quality", lambda: quality(folder, status))]:
+    readers = [("throughput", lambda: throughput(folder, status, case))]
+    if include_quality:
+        readers.append(("quality", lambda: quality(folder, status)))
+    for label, read in readers:
         try:
             row[label] = read()
         except (KeyError, TypeError, OSError, ValueError) as error:

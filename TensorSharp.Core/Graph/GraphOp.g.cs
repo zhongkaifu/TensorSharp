@@ -237,6 +237,11 @@ namespace TensorSharp.Graph
         /// g = min(gate, limit) and u = clamp(up, -limit, limit), the result is g * sigmoid(alpha * g) * (u + 1).
         /// Schema: operands gate, up; fp [alpha], [limit] (bracketed slots may be left out).</summary>
         SwigluOai = 75,
+        /// <summary>Lookup a contiguous sequence of unsigned bytes in an F32 table of 256 values. Packed is I32 with
+        /// four bytes per word in least-significant-first order, rounded up for the last word. Result [Width, Rows] is
+        /// F32, with the selected entries copied without arithmetic. Schema: operands packed, table; ip width,
+        /// rows.</summary>
+        ByteLookup = 76,
     }
 
     /// <summary>An op's structure as the schema defines it: how many operands, integer and float parameters every
@@ -253,9 +258,9 @@ namespace TensorSharp.Graph
         /// <summary>The ABI hash of the schema's structure (codes, names, slots, bounds, defaults): the native bridge
         /// reports its own (TSGgml_GraphSchemaHash), and a mismatch is refused when the GGML backend
         /// initializes.</summary>
-        public const string Hash = "b76b50cec0ef614d";
+        public const string Hash = "1379698165e22fcd";
 
-        private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[76];
+        private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[77];
 
         static GraphOpSchema()
         {
@@ -324,6 +329,7 @@ namespace TensorSharp.Graph
             s_signatures[73] = new GraphOpSignature(GraphOp.CumSum, 1, 1, 0, 0, 0, 0);
             s_signatures[74] = new GraphOpSignature(GraphOp.SsmScan, 7, 7, 0, 1, 0, 0);
             s_signatures[75] = new GraphOpSignature(GraphOp.SwigluOai, 2, 2, 0, 0, 0, 2);
+            s_signatures[76] = new GraphOpSignature(GraphOp.ByteLookup, 2, 2, 2, 2, 0, 0);
         }
 
         /// <summary>Every op of the schema, in code order.</summary>
@@ -394,6 +400,7 @@ namespace TensorSharp.Graph
             GraphOp.CumSum,
             GraphOp.SsmScan,
             GraphOp.SwigluOai,
+            GraphOp.ByteLookup,
         };
 
         /// <summary>Whether <paramref name="op"/> is an op of the schema.</summary>
@@ -526,6 +533,8 @@ namespace TensorSharp.Graph
             (GraphOp.SsmScan, 'i') => "[statesKept]",
             (GraphOp.SwigluOai, 'o') => "gate, up",
             (GraphOp.SwigluOai, 'f') => "[alpha], [limit]",
+            (GraphOp.ByteLookup, 'o') => "packed, table",
+            (GraphOp.ByteLookup, 'i') => "width, rows",
             _ => "none",
         };
     }
@@ -1273,6 +1282,23 @@ namespace TensorSharp.Graph
                 public const float DefaultAlpha = 1.702f;
                 public const float DefaultLimit = 7f;
                 public const int MinCount = 0, MaxCount = 2;
+            }
+        }
+
+        /// <summary><see cref="GraphOp.ByteLookup"/>'s slots.</summary>
+        public static class ByteLookup
+        {
+            public static class Srcs
+            {
+                public const int Packed = 0;
+                public const int Table = 1;
+                public const int MinCount = 2, MaxCount = 2;
+            }
+            public static class Ip
+            {
+                public const int Width = 0;
+                public const int Rows = 1;
+                public const int MinCount = 2, MaxCount = 2;
             }
         }
     }
@@ -2174,6 +2200,18 @@ namespace TensorSharp.Graph
             if (nfp > 1) fp[1] = limit ?? 7f;
             fp = fp[..nfp];
             return e.Op(GraphOp.SwigluOai, srcs, default, fp);
+        }
+
+        /// <summary>Records <see cref="GraphOp.ByteLookup"/>.</summary>
+        public static int EmitByteLookup(this IGraphOpEmitter e, int packed, int table, long width, long rows)
+        {
+            Span<int> srcs = stackalloc int[2];
+            srcs[0] = packed;
+            srcs[1] = table;
+            Span<long> ip = stackalloc long[2];
+            ip[0] = width;
+            ip[1] = rows;
+            return e.Op(GraphOp.ByteLookup, srcs, ip, default);
         }
     }
 }

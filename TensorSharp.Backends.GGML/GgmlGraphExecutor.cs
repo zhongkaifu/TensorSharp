@@ -132,6 +132,7 @@ namespace TensorSharp.GGML
                 PaddedCacheAttention = metal || backend == GgmlBackendType.Cuda,
                 BindsHostPointers = true,
                 SeparateDeviceCopies = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
+                DeviceByteLookup = backend == GgmlBackendType.Cuda,
                 QuantizedKvCache = true,
                 // Routed experts in host memory run at a pause in the graph (ggml_ops_graph_builder.cpp).
                 HostExperts = true,
@@ -269,7 +270,9 @@ namespace TensorSharp.GGML
         private bool TakesDecodeHyperConnectionShape(int rows, int hidden, int streams)
             => Backend == GgmlBackendType.Cuda && _hcRead && rows is >= 9 and <= 16 && hidden == 2048 && streams == 4;
 
-        public IGraphPlan Compile(GraphProgram program)
+        public IGraphPlan Compile(GraphProgram program) => Compile(program, ranked: false);
+
+        private IGraphPlan Compile(GraphProgram program, bool ranked)
         {
             ArgumentNullException.ThrowIfNull(program);
             int maxNodes = Math.Max(1024, program.NodeCount + 64);
@@ -277,6 +280,7 @@ namespace TensorSharp.GGML
             var outputs = new List<float[]>();
             var pins = new List<GCHandle>();
             int served = 0, lowered = 0;
+            bool byteLookup = false, segmented = ranked || program.WideTokenProducts;
             try
             {
                 // The program's width is its own; the routes at that width are this backend's policy for its profile (D07).
@@ -289,7 +293,16 @@ namespace TensorSharp.GGML
                     switch (n.Kind)
                     {
                         case GraphNodeKind.Leaf: g.Leaf((GgmlLeafRole)(int)n.Role, n.Format, n.Ne, n.Data, n.Bytes); break;
-                        case GraphNodeKind.Op: g.Op((GgmlGraphOp)(int)n.Op, n.Srcs, n.Ip, n.Fp); break;
+                        case GraphNodeKind.Op:
+                            if (Backend == GgmlBackendType.Cuda)
+                            {
+                                byteLookup |= n.Op == GraphOp.ByteLookup;
+                                segmented |= n.Op is GraphOp.MoeHostExperts or GraphOp.AllReduce;
+                                if (byteLookup && segmented)
+                                    throw new NotSupportedException("GGML CUDA ByteLookup requires the single-device fused graph runner.");
+                            }
+                            g.Op((GgmlGraphOp)(int)n.Op, n.Srcs, n.Ip, n.Fp);
+                            break;
                         case GraphNodeKind.Effect: g.Effect(n.Node); break;
                         case GraphNodeKind.Alias: g.Alias(n.Node, n.Srcs[0], n.Bytes, n.Srcs[1]); break;
                         // A region the backend has a kernel for (Metal's prompt-width delta-net layers) runs as one
@@ -363,7 +376,7 @@ namespace TensorSharp.GGML
         {
             int previous = GgmlBasicOps.GetActiveRank();
             GgmlBasicOps.SetActiveRank(rank);
-            try { return Compile(program); }
+            try { return Compile(program, ranked: true); }
             finally { GgmlBasicOps.SetActiveRank(previous); }
         }
 

@@ -711,6 +711,13 @@ extern "C" __global__ void ts_graph_topk_wide_f32(const float* __restrict__ x, i
 // ggml_get_rows by device int32 indices into F32 rows: src [batches, rowsPerBatch, rowLen] (F32 or F16) with rows
 // rowPitch elements apart (a strided view's; batches > 1 only for packed rows), ids [batches, n];
 // out [batches, n, rowLen] = src[b, ids[b, i], :]. Launch: grid batches * n, block 256.
+extern "C" __global__ void ts_graph_byte_lookup_f32(const unsigned char* __restrict__ packed,
+    const unsigned int* __restrict__ table, unsigned int* __restrict__ output, int count)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) output[i] = table[packed[i]];
+}
+
 extern "C" __global__ void ts_graph_get_rows_f32(const float* __restrict__ src, const int* __restrict__ ids,
     float* __restrict__ out, int rowLen, int n, int rowsPerBatch, long long rowPitch)
 {

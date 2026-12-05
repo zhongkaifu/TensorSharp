@@ -138,5 +138,7 @@ namespace TensorSharp.GGML
         SsmScan = 74,
         /// <summary><see cref="TensorSharp.Graph.GraphOp.SwigluOai"/> (OP_SWIGLU_OAI).</summary>
         SwigluOai = 75,
+        /// <summary><see cref="TensorSharp.Graph.GraphOp.ByteLookup"/> (OP_BYTE_LOOKUP).</summary>
+        ByteLookup = 76,
     }
 }

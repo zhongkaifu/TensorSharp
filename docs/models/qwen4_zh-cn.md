@@ -209,6 +209,38 @@ MLX 加载入口的支持策略。
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。
 
+### 实验性 CUDA 预填充路径
+
+以下开关均默认关闭，实现位于共享张量图执行器，沿用快照权重和 KV 设置。分组专家与紧凑查表参考的固定版本分别是
+SGLang `b69214f35e86050e9e7663fefb0836c2b630b323` 和 Strata
+`f60fcb314f0e6e58f0609fbcd1b1e83eb263e800`。Strata 发布的 Balanced pack 使用不同的量化权重和单独的
+PLE 表，属于另一套模型配置。 [SGLang 版本](https://github.com/sgl-project/sglang/commit/b69214f35e86050e9e7663fefb0836c2b630b323) · [Strata 版本](https://github.com/Niko1221/Strata/tree/f60fcb314f0e6e58f0609fbcd1b1e83eb263e800) · [Strata 模型卡](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+
+- `TS_PACKED_BYTE_LOOKUP_PREFILL=1` 只传输本块需要的原始 FP8 PLE 行，GPU 使用已有的 256 项 FP32 表展开。
+  共享 `ByteLookup` 算子也提供 CPU 参考。符合条件且至少 32 行的 CUDA 预填充，每个输入 token 的表行传输量由
+  8 KiB 降为 2 KiB，另有每步的小查找表。此路径复用下一块预读，无需通过 UVA 注册整张表。较小的块、其他表类型，
+  以及采用主机专家暂停或分 rank 执行的 GGML 计划沿用浮点输入。Direct CUDA 的设备查表需要相应的已编译内核。
+- `TS_CUDA_NVFP4_DEVICE_PREFILL=1` 允许 Direct CUDA 对符合条件的常驻 NVFP4 专家直接按设备上的路由 ID 分组。
+  gate/up 可复用路由计划和已聚集、量化的输入。执行器按专家分组大小调用原有的 Q8 矩阵向量、split-K 或 TMA 内核。
+  输入布局、设备、激活量化设置或工作区超出适用范围时沿用原有调度。图保留专家外层缩放以及加权求和的原始路由顺序。
+  常规适用范围为 32–4,096 行预填充。附加开关 `TS_CUDA_NVFP4_DEVICE_PREFILL_SHORT=1` 也默认关闭，并依赖主开关；
+  仅当运行时确认输入行数多于序列数，且原有激活策略允许时，才扩展至 2–31 行。普通的每序列一行解码或缺少序列上下文时
+  沿用原调度。预填充尾块与推测验证窗口都可能符合这些条件。此扩展仍按每个专家的分组大小采用原有的 8/16 行 Q8 阈值
+  与 FP4 内核。本轮整模型验证禁用了推测解码，尚未评估多 token 推测验证。
+  请使用配套的托管构建和 SM120/SM121 FP4 fatbin，或使用 nvcc 重新构建 CUDA 内核。启动器要求 FP4 模块 v10，
+  加载 v9 时会拒绝该模块并采用可用的回退算子。
+
+RTX PRO 4500 Blackwell 上的 40 项特性测试全部通过，覆盖共享图 schema、替换输入后的 `ByteLookup` 逐位校验、
+Qwen4 PLE 预读与保留末 token 的前缀场景，以及 GGML CUDA GDN。Direct CUDA 使用更新后的字节输入和查找表进行
+捕获与重放。其中 7 项使用通用图模块的便携 compute_75 PTX，并在禁用 CUDA JIT 缓存后确认了实际文件读取。
+最初的 Direct CUDA 路由验证通过了 4 项定向测试以及包含它们的 16 项分组专家测试。随后扩展的测试集通过了
+35 项，覆盖短多行路由、两种逐专家 GEMV 阈值、保持原调度的纯解码以及动态捕获重放，均无跳过。
+扩展集包含早期用例，统计时不重复累加。
+
+[合成路由投影诊断](../../eng/validation/CudaNvfp4PrefillProbe/README.md)分别在 1,024 和 4,096 行下进行 7 组配对测量，
+逐位核对每个输出。计时范围是从路由器到单个专家投影及恢复行顺序的同步图执行。整模型吞吐和质量另行评估。
+此前 24 GiB Blackwell 设备上的 Direct CUDA 基线需要使用主机专家，其执行路径拒绝了每专家 NVFP4 缩放。
+
 ## CLI、服务端与 TensorAgent
 
 带 SHA-256 校验的预设会自动下载模型分片与匹配的 F16 投影器：

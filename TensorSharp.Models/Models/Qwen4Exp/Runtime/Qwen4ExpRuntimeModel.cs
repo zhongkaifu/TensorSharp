@@ -49,6 +49,8 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PLE_UVA") == "1";
         private static readonly bool UseCudaPleUvaPrefill =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PLE_UVA_PREFILL") == "1";
+        private static readonly bool UsePackedPlePrefill =
+            Environment.GetEnvironmentVariable("TS_PACKED_BYTE_LOOKUP_PREFILL") == "1";
 
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
@@ -530,12 +532,27 @@ namespace TensorSharp.Models
                 return result;
             }
 
-            float[] gathered = GatherPleRows(step, layer);
+            bool usePacked = PackedPlePrefillForTests ?? (UsePackedPlePrefill && step.Rows >= 32 && step.CanUseDeviceByteLookup);
+            if (usePacked && !step.IsDecode && !step.RecurrentSnapshots && step.Rows > 1
+                && _huggingFacePleTable is { SupportsPackedRows: true } hostTable)
+            {
+                int[] packed = GatherPleRows(step, layer, packed: true).Packed;
+                int decoded = step.InputByteLookup(packed, hostTable.Fp8Lookup, Ple.Hidden, step.Rows, out int input);
+                step.RefillOnAdvance(input, () =>
+                {
+                    int[] now = GatherPleRows(step, layer, packed: true).Packed;
+                    if (!ReferenceEquals(now, packed)) Array.Copy(now, packed, packed.Length);
+                    return true;
+                });
+                return decoded;
+            }
+
+            float[] gathered = GatherPleRows(step, layer).Floats;
             int embedded = step.InputF32(gathered, Ple.Hidden, step.Rows);
             bool refillInPlace = UseCudaPleRefill && _backend == BackendType.GgmlCuda && _huggingFacePleTable != null && step.IsDecode;
             step.RefillOnAdvance(embedded, () =>
             {
-                float[] now = GatherPleRows(step, layer, refillInPlace ? gathered : null);
+                float[] now = GatherPleRows(step, layer, destination: refillInPlace ? gathered : null).Floats;
                 if (!ReferenceEquals(now, gathered)) Array.Copy(now, gathered, gathered.Length);
                 return true;
             });
@@ -775,10 +792,14 @@ namespace TensorSharp.Models
 
         /// <summary>A prompt chunk's rows gathered while the chunk before it computed (<see cref="PrepareNextPrefillChunk"/>):
         /// the hashes it was gathered for and the rows, read on a worker.</summary>
-        private sealed record PlePrefetch(int Start, int[] Ids, Task<float[]> Rows);
+        private sealed record PlePrefetch(int Start, int[] Ids, Task<PleRows> Rows);
+        private readonly record struct PleRows(float[] Floats, int[] Packed)
+        {
+            public bool IsPacked => Packed != null;
+        }
 
         private (int[] Tokens, int Start)? _pleHint;
-        private (int[] Ids, float[] Rows)? _pleLast;
+        private (int[] Ids, PleRows Rows)? _pleLast;
         private PlePrefetch _plePrefetch;
 
         /// <summary>Prompt chunks that took the rows gathered while the chunk before them computed.</summary>
@@ -786,6 +807,9 @@ namespace TensorSharp.Models
 
         /// <summary>Test seam: gather every chunk's rows in place.</summary>
         internal bool PlePrefetchDisabled { get; set; }
+
+        /// <summary>Test seam: run either input representation on small CPU prompt steps.</summary>
+        internal bool? PackedPlePrefillForTests { get; set; }
 
         /// <summary>Test seam: fault a prompt's rows through the mapping instead of reading them explicitly.</summary>
         internal bool PleExplicitReadDisabled { get; set; }
@@ -829,15 +853,15 @@ namespace TensorSharp.Models
             }
         }
 
-        private float[] GatherPleRows(GraphStep step, int layer, float[] destination = null)
+        private PleRows GatherPleRows(GraphStep step, int layer, bool packed = false, float[] destination = null)
         {
             PleSpec p = Ple;
             var ids = new int[(long)step.Rows * p.Heads];
             HashPleRows(step, layer, ids);
             // A replayable step that misses the graph cache is emitted twice (its signature, then its recording).
-            if (_pleLast is { } last && last.Ids.AsSpan().SequenceEqual(ids)) return last.Rows;
-            float[] embedded = TakePrefetchedPleRows(step, ids)
-                ?? (destination == null ? ReadPleRows(ids, ref _plePackedRows) : _huggingFacePleTable.ReadRows(ids, destination));
+            if (_pleLast is { } last && last.Rows.IsPacked == packed && last.Ids.AsSpan().SequenceEqual(ids)) return last.Rows;
+            PleRows embedded = TakePrefetchedPleRows(step, ids, packed)
+                ?? ReadPleInput(ids, packed, ref _plePackedRows, destination);
             _pleLast = (ids, embedded);
             if (step.Sequences == 1 && _pleHint is { } hint && hint.Start == step.Starts[0] + step.Counts[0])
             {
@@ -846,29 +870,32 @@ namespace TensorSharp.Models
                 var next = new int[(long)hint.Tokens.Length * p.Heads];
                 ((PleGdnState)step.SequenceState(0, layer)).PeekRows(hint.Tokens, hint.Start, next);
                 _plePrefetch?.Rows.Wait();
-                _plePrefetch = new PlePrefetch(hint.Start, next, Task.Run(() => ReadPleRows(next, ref _plePrefetchPackedRows)));
+                _plePrefetch = new PlePrefetch(hint.Start, next, Task.Run(() => ReadPleInput(next, packed, ref _plePrefetchPackedRows)));
             }
             return embedded;
         }
 
         /// <summary>The prefetched rows when this step is the hinted chunk or its start (the scheduler may hold a
         /// prompt's last token back), on the same history; null otherwise (a stale prefetch is dropped).</summary>
-        private float[] TakePrefetchedPleRows(GraphStep step, int[] ids)
+        private PleRows? TakePrefetchedPleRows(GraphStep step, int[] ids, bool packed)
         {
             PlePrefetch prefetch = _plePrefetch;
             if (prefetch == null) return null;
             _plePrefetch = null;
-            float[] rows = prefetch.Rows.Result;
-            if (step.Sequences != 1 || step.Starts[0] != prefetch.Start || ids.Length > prefetch.Ids.Length
+            PleRows rows = prefetch.Rows.Result;
+            if (rows.IsPacked != packed || step.Sequences != 1 || step.Starts[0] != prefetch.Start || ids.Length > prefetch.Ids.Length
                 || !ids.AsSpan().SequenceEqual(prefetch.Ids.AsSpan(0, ids.Length)))
                 return null;
             PlePrefetchHitsForTests++;
-            long n = (long)step.Rows * Ple.Hidden;
-            if (n == rows.LongLength) return rows;
-            var leading = new float[n];
-            Array.Copy(rows, leading, n);
-            return leading;
+            if (ids.Length == prefetch.Ids.Length) return rows;
+            int n = checked(step.Rows * Ple.Hidden);
+            return packed ? new PleRows(null, rows.Packed.AsSpan(0, n / sizeof(int)).ToArray())
+                : new PleRows(rows.Floats.AsSpan(0, n).ToArray(), null);
         }
+
+        private PleRows ReadPleInput(int[] ids, bool packed, ref byte[] packedBuffer, float[] destination = null)
+            => packed ? new PleRows(null, _huggingFacePleTable.ReadPackedRows(ids))
+                : new PleRows(destination == null ? ReadPleRows(ids, ref packedBuffer) : _huggingFacePleTable.ReadRows(ids, destination), null);
 
         /// <summary>The table rows of <paramref name="ids"/>, dequantized, [ids, head dim].</summary>
         private unsafe float[] ReadPleRows(int[] ids, ref byte[] packedBuffer)

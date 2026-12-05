@@ -50,6 +50,8 @@
 #include "tsg_cuda_greedy_head.h"
 #include "tsg_ple_uva.h"
 #include "tsg_gdn_prefill.h"
+
+void tsg_cuda_byte_lookup(ggml_tensor* dst, ggml_backend_t backend);
 #endif
 #include <deque>
 
@@ -426,6 +428,7 @@ namespace
         } qsa_selected;
         std::deque<tsg_kv_store_batch> kv_store_batches;
         int inkling_nodes = 0;
+        bool uses_cuda_byte_lookup = false;
         std::vector<std::shared_ptr<tsg_ple_uva_table>> ple_uva_tables;
         void* inkling_capture = nullptr;   // the whole run as one CUDA graph (tsg_inkling_compute)
         TsgSharedExpertOverlap* shared_expert_overlap = nullptr;
@@ -903,6 +906,7 @@ namespace
     ggml_tensor* try_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
                                         float scale, std::int64_t width);
 #if defined(TSG_GGML_USE_CUDA)
+    ggml_backend_t inkling_backend();
     ggml_tensor* try_cuda_qsa_index_scores(TsgGraph* g, ggml_tensor* query, ggml_tensor* gathered,
                                          ggml_tensor* weights, ggml_tensor* visibility);
     ggml_tensor* try_cuda_prefill_index_bf16(TsgGraph* g, ggml_tensor* query, ggml_tensor* key,
@@ -1227,6 +1231,21 @@ namespace
         }
     }
 
+    void byte_lookup_cpu(ggml_tensor* dst, int ith, int nth, void*)
+    {
+        const auto* words = static_cast<const std::uint32_t*>(dst->src[0]->data);
+        const auto* table = static_cast<const float*>(dst->src[1]->data);
+        auto* output = static_cast<float*>(dst->data);
+        const auto count = ggml_nelements(dst);
+        const auto first = count * ith / nth;
+        const auto last = count * (ith + 1) / nth;
+        for (auto i = first; i < last; ++i)
+        {
+            const auto byte = (words[i / 4] >> (8 * (i % 4))) & 255u;
+            std::memcpy(output + i, table + byte, sizeof(float));
+        }
+    }
+
     ggml_tensor* build_op(TsgGraph* g, int op, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp)
     {
         ggml_context* ctx = g->ctx;
@@ -1480,6 +1499,37 @@ namespace
                 if (top_k_mask_unordered_picks() && backend != nullptr && ggml_backend_supports_op(backend, top)) picks = top;
             }
             return ggml_top_k_mask(ctx, src(0), picks, score, blocks, extra);
+        }
+        case OP_BYTE_LOOKUP:
+        {
+            need(2);
+            ggml_tensor* packed = src(0);
+            ggml_tensor* table = src(1);
+            namespace b = slots::byte_lookup;
+            const auto width = ipar(b::IP_WIDTH, 0);
+            const auto rows = ipar(b::IP_ROWS, 0);
+            if (width <= 0 || rows <= 0 || width > INT_MAX / rows || packed->type != GGML_TYPE_I32
+                || table->type != GGML_TYPE_F32 || ggml_nelements(table) != 256
+                || ggml_nelements(packed) != (width * rows + 3) / 4)
+                throw std::runtime_error("graph builder: ByteLookup requires packed I32 bytes and 256 F32 values for its output shape");
+            if (!ggml_is_contiguous(packed)) packed = ggml_cont(ctx, packed);
+            if (!ggml_is_contiguous(table)) table = ggml_cont(ctx, table);
+            ggml_tensor* inputs[] = { packed, table };
+            void* userdata = nullptr;
+#if defined(TSG_GGML_USE_CUDA)
+            if (g_backend_type == BACKEND_TYPE_CUDA && inkling_backend() != nullptr)
+            {
+                auto& desc = g->inkling_descs.emplace_back();
+                desc.cuda_compute = tsg_cuda_byte_lookup;
+                userdata = &desc;
+                ++g->inkling_nodes;
+                g->uses_cuda_byte_lookup = true;
+            }
+#endif
+            if (userdata == nullptr && g_backend_type != BACKEND_TYPE_CPU)
+                throw std::runtime_error("graph builder: ByteLookup requires the GGML CUDA or CPU backend");
+            return ggml_custom_4d(ctx, GGML_TYPE_F32, width, rows, 1, 1, inputs, 2,
+                                  byte_lookup_cpu, GGML_N_TASKS_MAX, userdata);
         }
         case OP_SSM_CONV: need(2); return ssm_conv_any(ctx, src(0), src(1));
         case OP_GATED_DELTA_NET: need(6); return ggml_gated_delta_net(ctx, src(0), src(1), src(2), src(3), src(4), src(5), ipar(0, 1));
@@ -4158,6 +4208,14 @@ namespace
 
     bool build(TsgGraph* g)
     {
+#if defined(TSG_GGML_USE_CUDA)
+        if (g->uses_cuda_byte_lookup && (!g->host_moe.empty() || !g->tp_partials.empty()
+                || g->dit_regions != 0 || g->wide_token_products || g->fast_convs != 0))
+        {
+            set_last_error("graph builder: CUDA ByteLookup requires the single-device fused graph runner.");
+            return false;
+        }
+#endif
         g->graph = ggml_new_graph_custom(g->ctx, graph_slots(g->max_nodes), false);
         if (g->graph == nullptr) { set_last_error("graph builder: graph allocation failed."); return false; }
         if (g->serving >= 0 || !g->open_regions.empty()) { set_last_error("graph builder: a fused region is still open."); return false; }
@@ -5187,6 +5245,13 @@ TSG_EXPORT int TSGgml_GraphRunRanked(void* const* handles, int nranks, const int
                 set_last_error("graph builder: a ranked run takes the graphs of consecutive devices in rank order, without host experts or DiT offload nodes.");
                 return 0;
             }
+#if defined(TSG_GGML_USE_CUDA)
+            if (g->uses_cuda_byte_lookup)
+            {
+                set_last_error("graph builder: CUDA ByteLookup requires the single-device fused graph runner.");
+                return 0;
+            }
+#endif
             ScopedRank scope(g->rank);
             if (!ensure_backend()) return 0;
             if (!g->built && !build(g)) return 0;

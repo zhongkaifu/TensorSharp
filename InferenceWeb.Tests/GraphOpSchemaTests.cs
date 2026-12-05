@@ -71,7 +71,7 @@ public sealed class GraphOpSchemaTests
         string json = File.ReadAllText(Path.Combine(RepoRoot(), GraphOpSchemaGenerator.SchemaPath));
         string hash = GraphOpSchemaGenerator.Parse(json).Hash;
         Assert.Equal(hash, GraphOpSchemaGenerator.Parse(json.Replace("\"doc\": \"ggml_exp.\"", "\"doc\": \"e to the x.\"")).Hash);
-        Assert.NotEqual(hash, GraphOpSchemaGenerator.Parse(json.Replace("\"name\": \"Exp\", \"code\": 19", "\"name\": \"Exp\", \"code\": 76")).Hash);
+        Assert.NotEqual(hash, GraphOpSchemaGenerator.Parse(json.Replace("\"name\": \"Exp\", \"code\": 19", "\"name\": \"Exp\", \"code\": 77")).Hash);
         Assert.NotEqual(hash, GraphOpSchemaGenerator.Parse(json.Replace("\"slots\": [\"S=1\"]", "\"slots\": [\"S=2\"]")).Hash);
     }
 

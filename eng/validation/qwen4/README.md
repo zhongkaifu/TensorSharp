@@ -121,8 +121,17 @@ bash ts/eng/validation/qwen4/long_context_vm.sh sglang sglang-bf16
 
 Each lane acquires the shared GPU lock and records the server command, precision, revision, GPU samples, complete usage,
 and per-request failures under `/workspace/pr448/long-context/lanes`. Context capacity defaults to 262,400 tokens to
-leave room for template and generated tokens beyond 262,144 input tokens. SGLang defaults to 270,336 tokens because
-its scheduler also needs spare pool pages. An engine may fail startup or run out of
+leave room for template and generated tokens beyond 262,144 input tokens. SGLang keeps that same request context
+limit and reserves a separate KV pool: the context limit plus the output budget and 512 page-reservation tokens,
+rounded up to 1,024 tokens (263,168 by default). `BENCH_SGLANG_KV_POOL_TOKENS` overrides the pool independently;
+the launched command and notes record both limits. Set a larger pool for nondefault page sizes or reservations.
+This separation also applies when passing a smaller context cap: a 16,407-token prompt and 128 fixed output
+tokens need 16,641 pool tokens under SGLang's 64-token-page admission rule, so a shared 16,640-token limit can
+leave the request waiting indefinitely. The launcher gives a 16,640-token context a 17,408-token pool.
+The SGLang lane also disables its background server warmup. `/v1/models` can respond before that warmup
+finishes, allowing its generation requests to overlap the measured workload. The harness's common short
+warmup still runs before the benchmark. Keep startup duration separate from request TTFT.
+An engine may fail startup or run out of
 memory at that cap. Keep its original lane artifacts and run a separate lower-capacity lane for the points it can serve.
 For example, this records 64K and 128K in a new vLLM lane, using a 131,328-token context cap.
 
@@ -175,6 +184,16 @@ Use the context cap and precision that successfully served each engine's through
 failed attempts alongside successful lanes. The summary records the count recovered, the count actually graded,
 and the count expected from all attempted prompts.
 
+To avoid repeating expensive model loading and kernel tuning, a `long_context.py run` throughput command may add
+`--retrieval-manifest /path/to/retrieval-prompts/manifest.json`. It runs the original throughput requests first, then
+natural-EOS retrieval at the same selected lengths on that server. The common short warmup runs once; no full prompt
+is added before the timed throughput. Retrieval gets its own `<lane>-retrieval/status.json`, with links to the shared
+server log, warmup and GPU samples. It has no second startup measurement. The GPU log covers the whole session;
+`throughput_ended_utc` marks the end of the throughput phase. A retrieval failure returns nonzero while preserving the
+original throughput cases. If server startup fails, `followup_started` remains false and no retrieval is attempted.
+Keep prefix reuse disabled and validate cached-token usage as with separate sessions. Protocol and cleanup tests run
+without a GPU using `python3 -m unittest eng/tests/test_qwen4_long_context.py -v`.
+
 ## Concurrent throughput and quality comparison
 
 Copy each `run_lane.py` lane directory with its `status.json`, `c16.json`, `c16.jsonl`,
@@ -200,6 +219,10 @@ For a combined platform report, write a manifest in the ignored evidence directo
 each engine may name several long-context lanes when capacity limits required separate runs. Use the same model and
 prompt manifests across engines. Record distinct quantizations, KV precision, engine revisions and unavailable backends
 in `notes`. Keep Mac and GPU reports separate, and include only the latest validated TensorSharp build in each chart.
+When quality ran in an independent server session, add a `quality` directory to the engine entry, alongside `short`.
+It must contain the original `run_lane.py` status and quality receipts. The report validates its protocol separately;
+it does not imply that a serial quality suite was repeated at every measured concurrency level. If omitted, quality
+continues to come from the `short` directory.
 
 ```json
 {
@@ -225,3 +248,10 @@ python3 eng/validation/qwen4/summarize_platform.py \
 The renderer rejects unfinished long lanes and mismatched prompts, token budgets or concurrent workloads. Missing or
 failed measurements remain explicit, and coverage counts accompany the quality scores. A successful rendering means
 the report was generated, not that all engines or scenarios passed. Charts are saved as both PNG and SVG.
+
+For cold-request diagnosis, `long_context.py run --sample-process` records Linux `/proc` fault, CPU, I/O and memory
+counters immediately before and after each measured request, including shared-server retrieval. These reads are
+outside request wall timing. Missing or denied counters are explicit; they are not zero. The sampled PID is the
+launched server process only, so use an unwrapped server command (not `nsys` or a launcher that forks the real server).
+Counters exclude child processes; global file-cache values are not attribution to that PID. Snapshots are not atomic,
+and deltas cover the complete request, not just prefill. Request UTC boundaries also align cases with GPU sampling.

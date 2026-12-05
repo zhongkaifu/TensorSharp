@@ -124,6 +124,9 @@
       "ip": { "slots": ["StatesKept=1"] },
       "doc": "Mamba-2's selective scan (ggml_ssm_scan with a scalar decay per head): srcs the states s [d_state, head_dim, n_head, n_seqs], x [head_dim, n_head, n_t, n_seqs], dt [n_head, n_t, n_seqs] (before its softplus), A [1, n_head], B and C [d_state, n_group, n_t, n_seqs] (head h reads group h / (n_head / n_group)) and ids (I32 [n_seqs]: the state slot each sequence starts from). Ip[0]: K, the states kept (1 or more). Per head and token: dt' = softplus(dt), state = state * exp(dt' A) + B (x dt'), y = state . C. Result, F32 and one-dimensional: y [head_dim, n_head, n_t, n_seqs], then K state slots [d_state, head_dim, n_head, n_seqs] each: slot 0 the state after the last token, slot j the state j tokens before it (a slot older than the tokens is left as it was). The D skip and the gate are the family's ops." },
     { "name": "SwigluOai", "code": 75, "native": "OP_SWIGLU_OAI", "srcs": ["gate", "up"], "fp": { "slots": ["Alpha=1.702", "Limit=7"] },
-      "doc": "GPT-OSS's clamped SwiGLU (ggml_swiglu_oai): srcs gate and up, of one shape. Fp: alpha, limit. With g = min(gate, limit) and u = clamp(up, -limit, limit), the result is g * sigmoid(alpha * g) * (u + 1)." }
+      "doc": "GPT-OSS's clamped SwiGLU (ggml_swiglu_oai): srcs gate and up, of one shape. Fp: alpha, limit. With g = min(gate, limit) and u = clamp(up, -limit, limit), the result is g * sigmoid(alpha * g) * (u + 1)." },
+    { "name": "ByteLookup", "code": 76, "native": "OP_BYTE_LOOKUP", "srcs": ["packed", "table"],
+      "ip": { "min": 2, "slots": ["Width", "Rows"] },
+      "doc": "Lookup a contiguous sequence of unsigned bytes in an F32 table of 256 values. Packed is I32 with four bytes per word in least-significant-first order, rounded up for the last word. Result [Width, Rows] is F32, with the selected entries copied without arithmetic." }
   ]
 }

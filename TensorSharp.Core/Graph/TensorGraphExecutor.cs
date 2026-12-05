@@ -93,7 +93,7 @@ namespace TensorSharp.Graph
 
         private static readonly HashSet<GraphOp> s_ops = new()
         {
-            GraphOp.GetRows, GraphOp.Add, GraphOp.Sub, GraphOp.Mul, GraphOp.Div, GraphOp.Scale, GraphOp.ScaleBias, GraphOp.RmsNorm,
+            GraphOp.GetRows, GraphOp.ByteLookup, GraphOp.Add, GraphOp.Sub, GraphOp.Mul, GraphOp.Div, GraphOp.Scale, GraphOp.ScaleBias, GraphOp.RmsNorm,
             GraphOp.L2Norm, GraphOp.MulMat, GraphOp.MulMatId, GraphOp.Silu, GraphOp.Sigmoid, GraphOp.Softplus,
             GraphOp.Exp, GraphOp.Neg, GraphOp.Tanh, GraphOp.Relu, GraphOp.SwigluSplit, GraphOp.Swiglu, GraphOp.Reshape,
             GraphOp.View, GraphOp.Permute, GraphOp.Transpose, GraphOp.Cont, GraphOp.Cast, GraphOp.Cpy, GraphOp.SetRows,
@@ -2588,6 +2588,16 @@ namespace TensorSharp.Graph
                     return values[n.Srcs[0]].Weight is { } table
                         ? V(QuantizedRows(table, values[n.Srcs[0]].FirstRow, values[n.Srcs[1]], run))
                         : V(GetRows(T(0), values[n.Srcs[1]], run));
+                case GraphOp.ByteLookup:
+                {
+                    Tensor packed = T(0), lookup = T(1);
+                    long width = Ip(0, 0), rows = Ip(1, 0);
+                    if (width <= 0 || rows <= 0 || width > int.MaxValue / rows
+                        || packed.ElementType != DType.Int32 || lookup.ElementType != DType.Float32
+                        || packed.ElementCount() != (width * rows + 3) / 4 || lookup.ElementCount() != 256)
+                        throw new ArgumentException("ByteLookup requires packed I32 bytes and 256 F32 values for its output shape.");
+                    return V(ByteLookup(Contig(packed, run), Contig(lookup, run), (int)width, (int)rows));
+                }
                 case GraphOp.Concat: return V(Concat(T(0), T(1), (int)Ip(0, 0), run));
                 case GraphOp.Conv2d:
                     return V(Conv2d(T(0), T(1), (int)Ip(0, 1), (int)Ip(1, 1), (int)Ip(2, 0), (int)Ip(3, 0), (int)Ip(4, 1), (int)Ip(5, 1), run));
@@ -3089,7 +3099,7 @@ namespace TensorSharp.Graph
             long[] nid = Ids(ids);
             int k = (int)nid[0], rows = (int)nid[1];
             // An executor that reads the routes on the device runs them there (nothing read back: the ids may be a device top-K).
-            if (ids.Ints == null && TryDeviceMatMulId(set, b, ids.Tensor, k, rows, run) is { } onDevice)
+            if (ids.Ints == null && TryDeviceMatMulId(set, b, ids.Tensor, k, rows, run, mayReduceSorted) is { } onDevice)
                 return onDevice;
             if (nb[2] != rows || (nb[1] != 1 && nb[1] != k)) throw new NotSupportedException("mul_mat_id input rows");
             int stacked = (int)set.Ne2;
@@ -3185,6 +3195,11 @@ namespace TensorSharp.Graph
         /// for the default, which reads the routes back, sorts them by expert and runs each expert's run of rows.
         /// </summary>
         protected virtual Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run) => null;
+
+        /// <summary>The device route can retain a private expert-ordered result for an immediately following weighted
+        /// reduction. Existing device implementations retain their public route-ordered result through the older hook.</summary>
+        protected virtual Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run,
+            bool mayReduceSorted) => TryDeviceMatMulId(set, b, ids, k, rows, run);
 
         /// <summary>
         /// The routed experts' products of a <see cref="GraphOp.MulMatId"/>: <paramref name="rows"/> [routes, Ne0] sorted by
@@ -3499,6 +3514,19 @@ namespace TensorSharp.Graph
         /// <summary>ggml_set_rows with the row ids on the device ([n] I32 or I64, every higher index of dst one block): false
         /// where this executor has no kernel for it (the ids are then read on the host).</summary>
         protected virtual bool TrySetRowsOnDevice(Tensor dst, Tensor src, Tensor ids) => false;
+
+        protected virtual Tensor ByteLookup(Tensor packed, Tensor table, int width, int rows)
+        {
+            int count = width * rows;
+            int[] words = packed.GetElementsAsInt((int)packed.ElementCount());
+            float[] lut = table.GetElementsAsFloat(256);
+            var values = new float[count];
+            for (int i = 0; i < count; ++i)
+                values[i] = lut[(byte)((uint)words[i / 4] >> (8 * (i % 4)))];
+            var output = new Tensor(Allocator, DType.Float32, rows, width);
+            try { output.SetElementsAsFloat(values); return output; }
+            catch { output.Dispose(); throw; }
+        }
 
         /// <summary>ggml_get_rows(a, ids): a [ne0, ne1, ne2, ne3], ids [n, ne2, ne3]: [ne0, n, ne2, ne3]; the ids are read
         /// on the host (executors with a gather kernel override it).</summary>

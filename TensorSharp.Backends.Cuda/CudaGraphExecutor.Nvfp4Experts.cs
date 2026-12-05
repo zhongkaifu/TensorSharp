@@ -25,9 +25,20 @@ namespace TensorSharp.Cuda
 
         protected override void BeforeTensorWrite(Tensor destination)
         {
+            if (_devicePrefillPlan?.Source != null && ReferenceEquals(_devicePrefillPlan.Source.Storage, destination.Storage))
+                _devicePrefillPlan.ForgetInput();
             if (destination.ElementType == DType.Int32)
+            {
                 _nvfp4SelectionExperts.Remove(destination.Storage);
+                if (_devicePrefillPlan != null && ReferenceEquals(_devicePrefillPlan.Ids.Storage, destination.Storage))
+                    ReleaseDevicePrefillPlan();
+            }
         }
+
+        protected override Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run,
+            bool mayReduceSorted)
+            => TryDeviceNvfp4Prefill(set, b, ids, k, rows, mayReduceSorted)
+                ?? TryDeviceMatMulId(set, b, ids, k, rows, run);
 
         protected override Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run)
         {
@@ -91,6 +102,7 @@ namespace TensorSharp.Cuda
 
         private void DisposeNvfp4ExpertGemvTables()
         {
+            DisposeDevicePrefillTables();
             foreach (Tensor table in _nvfp4ExpertGemvTables.Values) table.Dispose();
             _nvfp4ExpertGemvTables.Clear();
         }
