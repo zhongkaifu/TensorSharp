@@ -514,6 +514,11 @@ namespace TensorSharp.Graph
         /// [hc * n, rows], gamma [hc * n]. Ip: n, hc. Fp: eps. Result: F32 [hc * n, rows]. A preceding
         /// <see cref="HcScatter"/> may prepare this result with the same gamma and epsilon.</summary>
         HcNorm = 64,
+        /// <summary>Weighted sum of routed expert projections. Inputs: F32 projections [hidden, K, rows], router weights
+        /// [1, K, rows] and optional outer expert scales [1, K, rows]. Each route is multiplied by its outer scale first,
+        /// if present, then by its router weight. Products are rounded separately and added in route order, starting
+        /// with the first route. Result: F32 [hidden, rows].</summary>
+        MoeWeightedReduce = 65,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

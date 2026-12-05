@@ -31,6 +31,9 @@ namespace TensorSharp.Graph
         /// <inheritdoc cref="IGraphExecutor.StepSequences"/>
         public virtual int StepSequences { get; set; }
 
+        /// <inheritdoc cref="IGraphExecutor.TakesPrefillHyperConnectionNorm"/>
+        public virtual bool TakesPrefillHyperConnectionNorm(int rows, int hidden, int streams) => false;
+
         protected TensorGraphExecutor(IAllocator allocator)
             => Allocator = allocator ?? throw new ArgumentNullException(nameof(allocator));
 

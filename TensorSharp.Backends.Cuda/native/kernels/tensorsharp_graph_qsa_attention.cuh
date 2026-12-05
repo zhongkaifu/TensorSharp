@@ -70,7 +70,7 @@ __device__ __forceinline__ void ts_graph_qsa_stage(__half (*sm)[TS_QSA_LDS], con
 
 // Consecutive lanes gather contiguous 16-byte vectors from each cell. Preserve the shared
 // tile and its cell order, including zero-filled cells in the final partial tile.
-template <bool Pair>
+template <bool Pair, bool Async = false>
 __device__ __forceinline__ void ts_graph_qsa_stage_wide(__half (*sm)[TS_QSA_LDS], const __half* __restrict__ cache,
     size_t head, const int* list, int base, int n, int merged_cell, int lane)
 {
@@ -86,7 +86,21 @@ __device__ __forceinline__ void ts_graph_qsa_stage_wide(__half (*sm)[TS_QSA_LDS]
         // its ID before changing to the contiguous gather's lane ownership.
         const int cell = Pair ? __shfl_sync(0xffffffffu, merged_cell, 2 * row)
             : (base + row < n ? list[base + row] : -1);
-        if (cell >= 0)
+        if constexpr (Async)
+        {
+            const int bytes = cell >= 0 ? 16 : 0;
+            const uint4* src = reinterpret_cast<const uint4*>(
+                cache + (head + (size_t)(cell >= 0 ? cell : 0)) * TS_QSA_HD + column);
+#pragma unroll
+            for (int v = 0; v < 32 / lanes_per_cell; ++v)
+            {
+                const int offset = v * lanes_per_cell;
+                const auto shared_address = static_cast<unsigned>(__cvta_generic_to_shared(dst + offset));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
+                    :: "r"(shared_address), "l"(src + offset), "r"(bytes) : "memory");
+            }
+        }
+        else if (cell >= 0)
         {
             const uint4* src = reinterpret_cast<const uint4*>(cache + (head + (size_t)cell) * TS_QSA_HD + column);
 #pragma unroll
@@ -100,6 +114,8 @@ __device__ __forceinline__ void ts_graph_qsa_stage_wide(__half (*sm)[TS_QSA_LDS]
                 dst[v * lanes_per_cell] = make_uint4(0, 0, 0, 0);
         }
     }
+    if constexpr (Async)
+        asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
 __device__ __forceinline__ int ts_graph_qsa_lower_block(const int* cells, int blocks, int cell)
@@ -191,6 +207,11 @@ __device__ __forceinline__ void ts_graph_qsa_attn_mma_f16_d256_impl(
     const int* __restrict__ count, float* __restrict__ out, int cap, int heads, int kvHeads, float scale, int cellStride, int rows)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ == 1200
+    constexpr bool PrefetchValues = WideGather && !Pair;
+#else
+    constexpr bool PrefetchValues = false;
+#endif
     __shared__ __align__(16) __half smQ[16][TS_QSA_LDS];
     __shared__ __align__(16) __half smKV[TS_QSA_WARPS][16][TS_QSA_LDS];
     __shared__ float smM[TS_QSA_WARPS][16], smL[TS_QSA_WARPS][16], smInv[16];
@@ -257,6 +278,12 @@ __device__ __forceinline__ void ts_graph_qsa_attn_mma_f16_d256_impl(
             ts_graph_qsa_mma(s[0], a, b[0], b[1]);
             ts_graph_qsa_mma(s[1], a, b[2], b[3]);
         }
+        // The score MMA has consumed the K tile. Reuse its shared memory for V while computing softmax.
+        if constexpr (PrefetchValues)
+        {
+            __syncwarp();
+            ts_graph_qsa_stage_wide<Pair, true>(sm, vc, head, list, base, n, cell, lane);
+        }
         // Column 2 tig + (e & 1) of tile h is cell base + 8 h + 2 tig + (e & 1); e < 2 is head g, else g + 8.
 #pragma unroll
         for (int h = 0; h < 2; ++h)
@@ -303,11 +330,16 @@ __device__ __forceinline__ void ts_graph_qsa_attn_mma_f16_d256_impl(
         }
         const uint32_t pa[4] = { ts_graph_qsa_pack(pr[0][0], pr[0][1]), ts_graph_qsa_pack(pr[0][2], pr[0][3]),
                                  ts_graph_qsa_pack(pr[1][0], pr[1][1]), ts_graph_qsa_pack(pr[1][2], pr[1][3]) };
-        __syncwarp();
-        if constexpr (WideGather)
-            ts_graph_qsa_stage_wide<Pair>(sm, vc, head, list, base, n, cell, lane);
+        if constexpr (PrefetchValues)
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
         else
-            ts_graph_qsa_stage<Pair>(sm, vc, head, cell, lane);
+        {
+            __syncwarp();
+            if constexpr (WideGather)
+                ts_graph_qsa_stage_wide<Pair>(sm, vc, head, list, base, n, cell, lane);
+            else
+                ts_graph_qsa_stage<Pair>(sm, vc, head, cell, lane);
+        }
         __syncwarp();
 #pragma unroll
         for (int dt = 0; dt < TS_QSA_HD / 8; dt += 2)

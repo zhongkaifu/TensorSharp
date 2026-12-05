@@ -1074,21 +1074,8 @@ __device__ __forceinline__ void ts_graph_quantize_q8_1(float x, ts_graph_block_q
     }
 }
 
-// yq (null, or n % 32 == 0 and a block a multiple of 32 threads): y's rows also as q8_1.
-// injW (null, or hc <= 8): the read's injection weights [hc, hc * n] as F32; injPart[s * hc + o] is then this stream's slice of
-// the normed row dotted with row o's slice, which ts_graph_hc_gate_mix_f32 sums over the row's streams in order (the injection
-// logits without a product of their own: the Qwen3.8 engines' HcPartials fold them into the norm's pass the same way).
-extern "C" __global__ void ts_graph_hc_norm_f32(const float* __restrict__ x, const float* __restrict__ gamma, float* __restrict__ y,
-    int n, int hc, float eps, ts_graph_block_q8_1* __restrict__ yq, const float* __restrict__ injW, float* __restrict__ injPart)
+__device__ __forceinline__ float ts_graph_hc_norm_scale(float ss, int n, float eps, float* part)
 {
-    __shared__ float part[32];
-    __shared__ float ipart[32][8];
-    const size_t s = blockIdx.x;               // row * hc + stream
-    const float* xs = x + s * n;
-    const float* g = gamma + (s % hc) * n;
-    float ss = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-        ss += xs[i] * xs[i];
     for (int off = 16; off > 0; off >>= 1)
         ss += __shfl_xor_sync(0xffffffffu, ss, off);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
@@ -1101,23 +1088,11 @@ extern "C" __global__ void ts_graph_hc_norm_f32(const float* __restrict__ x, con
         if (threadIdx.x == 0) part[0] = t;
     }
     __syncthreads();
-    const float scale = rsqrtf(part[0] / n + eps);
-    const size_t slice = (s % hc) * (size_t)n, rowWidth = (size_t)hc * n;
-    float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-    {
-        const float v = xs[i] * scale * g[i];
-        y[s * n + i] = v;
-        if (yq != nullptr)
-            ts_graph_quantize_q8_1(v, yq + (s * n + i) / 32, threadIdx.x & 31);
-        if (injW != nullptr)
-        {
-#pragma unroll
-            for (int o = 0; o < 8; o++)
-                if (o < hc) acc[o] += v * injW[o * rowWidth + slice + i];
-        }
-    }
-    if (injW == nullptr) return;
+    return rsqrtf(part[0] / n + eps);
+}
+
+__device__ __forceinline__ void ts_graph_hc_norm_injection(const float* acc, float* injPart, float (*ipart)[8], size_t s, int hc)
+{
 #pragma unroll
     for (int o = 0; o < 8; o++)
     {
@@ -1135,6 +1110,87 @@ extern "C" __global__ void ts_graph_hc_norm_f32(const float* __restrict__ x, con
                 t += __shfl_xor_sync(0xffffffffu, t, off);
             if (threadIdx.x == 0) injPart[s * hc + o] = t;
         }
+}
+
+// yq (null, or n % 32 == 0 and a block a multiple of 32 threads): y's rows also as q8_1.
+// injW (null, or hc <= 8): the read's injection weights [hc, hc * n] as F32; injPart[s * hc + o] is then this stream's slice of
+// the normed row dotted with row o's slice, which ts_graph_hc_gate_mix_f32 sums over the row's streams in order (the injection
+// logits without a product of their own: the Qwen3.8 engines' HcPartials fold them into the norm's pass the same way).
+extern "C" __global__ void ts_graph_hc_norm_f32(const float* __restrict__ x, const float* __restrict__ gamma, float* __restrict__ y,
+    int n, int hc, float eps, ts_graph_block_q8_1* __restrict__ yq, const float* __restrict__ injW, float* __restrict__ injPart)
+{
+    __shared__ float part[32];
+    __shared__ float ipart[32][8];
+    const size_t s = blockIdx.x;               // row * hc + stream
+    const float* xs = x + s * n;
+    const float* g = gamma + (s % hc) * n;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        ss += xs[i] * xs[i];
+    const float scale = ts_graph_hc_norm_scale(ss, n, eps, part);
+    const size_t slice = (s % hc) * (size_t)n, rowWidth = (size_t)hc * n;
+    float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+    {
+        const float v = xs[i] * scale * g[i];
+        y[s * n + i] = v;
+        if (yq != nullptr)
+            ts_graph_quantize_q8_1(v, yq + (s * n + i) / 32, threadIdx.x & 31);
+        if (injW != nullptr)
+        {
+#pragma unroll
+            for (int o = 0; o < 8; o++)
+                if (o < hc) acc[o] += v * injW[o * rowWidth + slice + i];
+        }
+    }
+    if (injW != nullptr) ts_graph_hc_norm_injection(acc, injPart, ipart, s, hc);
+}
+
+__device__ __forceinline__ float ts_graph_hc_scatter_weight(float inject, int hc)
+{
+    return 2.f * (1.f / (1.f + expf(-inject * (1.f / hc))));
+}
+
+// A prompt-width scatter followed by the grouped F32 norm, with the same per-thread sums and warp tree as the separate norm.
+// Keep the rounded residual values in registers across the reduction and also write them for the graph's other readers.
+extern "C" __global__ void ts_graph_hc_scatter_norm_f32(const float* __restrict__ stream, const float* __restrict__ block,
+    const float* __restrict__ inject, const float* __restrict__ gamma, float* __restrict__ out, float* __restrict__ y,
+    const float* __restrict__ injW, float* __restrict__ injPart, float eps)
+{
+    constexpr int n = 2048, hc = 4, threads = 256;
+    __shared__ float part[threads / 32];
+    __shared__ float ipart[threads / 32][8];
+    __shared__ float scatterWeight;
+    const size_t s = blockIdx.x, row = s / hc, slice = (s % hc) * n, at = s * n;
+    if (threadIdx.x == 0) scatterWeight = ts_graph_hc_scatter_weight(inject[s], hc);
+    __syncthreads();
+    const float w = scatterWeight;
+    float values[n / threads];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < n / threads; j++)
+    {
+        const int i = j * threads + threadIdx.x;
+        const float v = stream[at + i] + block[row * n + i] * w;
+        values[j] = v;
+        out[at + i] = v;
+        ss += v * v;
+    }
+    const float scale = ts_graph_hc_norm_scale(ss, n, eps, part);
+    float acc[8] = { 0.f };
+#pragma unroll
+    for (int j = 0; j < n / threads; j++)
+    {
+        const int i = j * threads + threadIdx.x;
+        const float v = values[j] * scale * gamma[slice + i];
+        y[at + i] = v;
+        if (injW != nullptr)
+        {
+#pragma unroll
+            for (int o = 0; o < hc; o++) acc[o] += v * injW[o * hc * n + slice + i];
+        }
+    }
+    if (injW != nullptr) ts_graph_hc_norm_injection(acc, injPart, ipart, s, hc);
 }
 
 // The read's grouped norm at decode size in two passes over slices of 256 values (the Qwen3.8 engines' HcPartials and
@@ -1193,7 +1249,7 @@ extern "C" __global__ void ts_graph_hc_post_partials_f32(const float* __restrict
     const int slice = blockIdx.x, r = blockIdx.y, width = hc * n;
     const int j = slice * TS_GRAPH_HC_SLICE + threadIdx.x;
     const int c = j / n, i = j - c * n;
-    const float w = 2.f * (1.f / (1.f + expf(-inject[r * hc + c] * (1.f / hc))));
+    const float w = ts_graph_hc_scatter_weight(inject[r * hc + c], hc);
     const float v = stream[(size_t)r * width + j] + block[(size_t)r * n + i] * w;
     out[(size_t)r * width + j] = v;
     ts_graph_hc_partials_of(v, gamma, injW, partials, j, width, hc, slice, r, sh);
@@ -1854,6 +1910,33 @@ extern "C" __global__ void ts_graph_binary_bcast_f32(const float* __restrict__ a
     const long long j = (((b3 == 1 ? 0 : i3) * b2 + (b2 == 1 ? 0 : i2)) * b1 + (b1 == 1 ? 0 : i1)) * b0 + (b0 == 1 ? 0 : i0);
     const float x = a[i], y = b[j];
     out[i] = op == 0 ? x + y : op == 1 ? x - y : op == 2 ? x * y : x / y;
+}
+
+// A block covers adjacent output columns of a token. Each thread follows the graph's rounded products and ordered adds
+// without staging the scaled routes or repacking their views. The first product is the initial sum, including its sign of zero.
+extern "C" __global__ void ts_graph_moe_weighted_reduce_f32(const float* __restrict__ down,
+    const float* __restrict__ weights, const float* __restrict__ scales, float* __restrict__ out, int width, int routes, int rows)
+{
+    const unsigned int column = blockIdx.x * blockDim.x + threadIdx.x;
+    if (column >= (unsigned int)width)
+        return;
+    for (long long row = blockIdx.y; row < rows; row += gridDim.y)
+    {
+        const size_t base = (size_t)row * routes;
+        const float* projection = down + base * width + column;
+        float value = projection[0];
+        if (scales != nullptr)
+            value = __fmul_rn(value, scales[base]);
+        float sum = __fmul_rn(value, weights[base]);
+        for (int route = 1; route < routes; ++route)
+        {
+            value = projection[(size_t)route * width];
+            if (scales != nullptr)
+                value = __fmul_rn(value, scales[base + route]);
+            sum = __fadd_rn(sum, __fmul_rn(value, weights[base + route]));
+        }
+        out[(size_t)row * width + column] = sum;
+    }
 }
 
 // ggml_sqrt, elementwise over n contiguous floats.

@@ -28,11 +28,13 @@ namespace TensorSharp.Cuda
         private readonly IntPtr[] _gemmQ4k = new IntPtr[4];
         private readonly IntPtr[] _gemmQ6k = new IntPtr[4];
         private readonly IntPtr _setRowsHeads;
+        private readonly IntPtr _moeWeightedReduce;
         private readonly IntPtr _gdnScanSeqs, _gdnScanSeqsKda;
         private readonly IntPtr _deltaNetPrepSeqs, _gatedRmsNormSeqs, _cacheRowsSeqs, _deltaNetPrepSeqs2, _attnPrepSeqs;
         private readonly IntPtr _gdn8, _gdn8Scan, _gdn8ScanKda, _gdn8ScanSeqs, _gdn8ScanSeqsKda, _gdn8Commit;
         private readonly IntPtr _ringAttnLanes64, _ringAttnLanes128;
         private readonly IntPtr _qsaPairAttention, _qsaCoalescedAttention, _qsaSelect512, _qsaTiledScores, _qsaWideTiledScores;
+        private readonly IntPtr _hcScatterNorm;
         private readonly int _multiprocessors;
 
         private CudaGraphKernels(CudaModule module) : base(module, CapsKernelName, CurrentVersion)
@@ -104,6 +106,8 @@ namespace TensorSharp.Cuda
             _smallMatvec = module.GetFunction("ts_graph_small_matvec_f32");
             _countRoutes = module.GetFunction("ts_graph_count_routes");
             _binaryBcast = module.GetFunction("ts_graph_binary_bcast_f32");
+            try { _moeWeightedReduce = module.GetFunction("ts_graph_moe_weighted_reduce_f32"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _moeWeightedReduce = IntPtr.Zero; }
             _hcNorm = module.GetFunction("ts_graph_hc_norm_f32");
             _hcPartials = module.GetFunction("ts_graph_hc_partials_f32");
             _hcPostPartials = module.GetFunction("ts_graph_hc_post_partials_f32");
@@ -184,13 +188,15 @@ namespace TensorSharp.Cuda
                 TakesQsaAttention = true;
                 try { _qsaPairAttention = module.GetFunction("ts_graph_qsa_attn_pair_f16_d256"); }
                 catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaPairAttention = IntPtr.Zero; }
-                CudaDriverApi.cuDeviceGetAttribute(out int qsaComputeMajor, CudaDriverApi.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device).ThrowOnError();
-                if (qsaComputeMajor == 12)
+                CudaDriverApi.cuDeviceGetAttribute(out int computeMajor, CudaDriverApi.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device).ThrowOnError();
+                if (computeMajor == 12)
                 {
                     try { _qsaCoalescedAttention = module.GetFunction("ts_graph_qsa_attn_coalesced_f16_d256"); }
                     catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaCoalescedAttention = IntPtr.Zero; }
                     try { _qsaWideTiledScores = module.GetFunction("ts_graph_qsa_scores_wide_tiled_f32"); }
                     catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaWideTiledScores = IntPtr.Zero; }
+                    try { _hcScatterNorm = module.GetFunction("ts_graph_hc_scatter_norm_f32"); }
+                    catch (CudaException ex) when (ex.ErrorCode == 500) { _hcScatterNorm = IntPtr.Zero; }
                 }
                 try { _qsaSelect512 = module.GetFunction("ts_graph_qsa_select_512_i32"); }
                 catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaSelect512 = IntPtr.Zero; }
@@ -972,6 +978,16 @@ namespace TensorSharp.Cuda
             CudaDriverApi.cuLaunchKernel(_hcNorm, (uint)(rows * hc), 1, 1, threads, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
+        internal bool TakesHcScatterNorm => _hcScatterNorm != IntPtr.Zero;
+
+        /// <summary>The prompt-width scatter and grouped norm with their F32 outputs and optional injection partials.</summary>
+        public void LaunchHcScatterNorm(IntPtr streamIn, IntPtr block, IntPtr inject, IntPtr output, IntPtr gamma, IntPtr norm,
+            IntPtr injW, IntPtr injPart, int rows, float eps, IntPtr stream)
+        {
+            void** args = stackalloc void*[] { &streamIn, &block, &inject, &gamma, &output, &norm, &injW, &injPart, &eps };
+            CudaDriverApi.cuLaunchKernel(_hcScatterNorm, (uint)(rows * 4), 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
         /// <summary>Slices of 256 values <see cref="LaunchHcPartials"/> and <see cref="LaunchHcApply"/> split a stream into, and the
         /// floats each slice's partials take.</summary>
         public const int HcSlice = 256, HcPartialFloats = 9;
@@ -1088,6 +1104,17 @@ namespace TensorSharp.Cuda
             long a0 = na[0], a1 = na[1], a2 = na[2], b0 = nb[0], b1 = nb[1], b2 = nb[2], b3 = nb[3];
             void** args = stackalloc void*[] { &a, &b, &output, &n, &a0, &a1, &a2, &b0, &b1, &b2, &b3, &op };
             CudaDriverApi.cuLaunchKernel(_binaryBcast, (uint)((n + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        public bool TakesMoeWeightedReduce => _moeWeightedReduce != IntPtr.Zero;
+
+        public void LaunchMoeWeightedReduce(IntPtr down, IntPtr weights, IntPtr scales, IntPtr output, int width, int routes,
+            int rows, IntPtr stream)
+        {
+            const uint threads = 256;
+            void** args = stackalloc void*[] { &down, &weights, &scales, &output, &width, &routes, &rows };
+            CudaDriverApi.cuLaunchKernel(_moeWeightedReduce, (uint)(width - 1) / threads + 1, (uint)Math.Min(rows, 65535),
+                1, threads, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
         /// <summary>ggml_sqrt over <paramref name="n"/> contiguous floats.</summary>
