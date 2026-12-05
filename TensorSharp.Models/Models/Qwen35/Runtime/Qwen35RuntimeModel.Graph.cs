@@ -98,6 +98,8 @@ namespace TensorSharp.Models
         // Commit programs replay per (verify buffer, kept, rows): only copies, no inputs.
         private readonly System.Collections.Generic.Dictionary<(IntPtr, int, int), IGraphPlan> _commitGraphs = new();
 
+        internal int InjectedRecurrentCommitAllocationFailures { get; set; }
+
         protected override void OnGraphCacheCleared()
         {
             foreach (IGraphPlan g in _commitGraphs.Values) g.Dispose();
@@ -132,19 +134,37 @@ namespace TensorSharp.Models
                 EnterGraphStage(stage);
                 try
                 {
-                    if (!_commitGraphs.TryGetValue((key, kept, rows), out IGraphPlan g))
+                    try { RunRecurrentCommitGraph(key, kept, rows, stage, rank); }
+                    catch (InvalidOperationException ex) when (_backend == BackendType.GgmlCuda
+                        && Mesh.IsSingleDevice && IsGraphAllocationFailure(ex))
                     {
-                        g = CompileForDevice(BuildCommitProgram(kept, rows, stage, rank), stage, rank);
-                        _commitGraphs[(key, kept, rows)] = g;
+                        // The allocation guard fails before the commit graph writes state. The live slot still
+                        // owns its verify buffers. Reclaim scratch and rebuild this graph over the same rows.
+                        FreeGraphMemory();
+                        RunRecurrentCommitGraph(key, kept, rows, stage, rank);
                     }
-                    if (!g.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
-                        throw new InvalidOperationException($"{Config.Architecture} recurrent-state commit failed: {g.LastError}");
                 }
                 finally
                 {
                     EnterGraphStage(0);
                 }
             }
+        }
+
+        private void RunRecurrentCommitGraph(IntPtr key, int kept, int rows, int stage, int rank)
+        {
+            if (!_commitGraphs.TryGetValue((key, kept, rows), out IGraphPlan g))
+            {
+                g = CompileForDevice(BuildCommitProgram(kept, rows, stage, rank), stage, rank);
+                _commitGraphs[(key, kept, rows)] = g;
+            }
+            if (InjectedRecurrentCommitAllocationFailures > 0)
+            {
+                InjectedRecurrentCommitAllocationFailures--;
+                throw new InvalidOperationException($"{Config.Architecture} recurrent-state commit failed: graph builder: failed to allocate the graph's compute memory. (injected)");
+            }
+            if (!g.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
+                throw new InvalidOperationException($"{Config.Architecture} recurrent-state commit failed: {g.LastError}");
         }
 
         /// <summary>A per-op verify window is open on the active request's states (they settle it themselves).</summary>
