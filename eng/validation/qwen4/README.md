@@ -191,6 +191,10 @@ For a combined platform report, write a manifest in the ignored evidence directo
 each engine may name several long-context lanes when capacity limits required separate runs. Use the same model and
 prompt manifests across engines. Record distinct quantizations, KV precision, engine revisions and unavailable backends
 in `notes`. Keep Mac and GPU reports separate, and include only the latest validated TensorSharp build in each chart.
+When quality ran in an independent server session, add a `quality` directory to the engine entry, alongside `short`.
+It must contain the original `run_lane.py` status and quality receipts. The report validates its protocol separately;
+it does not imply that a serial quality suite was repeated at every measured concurrency level. If omitted, quality
+continues to come from the `short` directory.
 
 ```json
 {
