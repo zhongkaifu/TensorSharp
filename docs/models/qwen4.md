@@ -159,6 +159,10 @@ the kernel and stream organization used by SGLang for Qwen4.
   four-head, 128-wide QSA prefill. It uses BF16 query and index-key operands,
   accumulates FP32 scores, and feeds TopK. BF16 rounding
   can change which blocks are selected near the score cutoff.
+- `TS_GGML_CUDA_PREFILL_INDEX_PIPELINE=1` stages the next key tile while the
+  active tile is scored on eligible SM120 devices. It applies when the BF16
+  scorer is enabled and retains its score precision and TopK semantics.
+  The Blackwell long-context preset enables the pipeline.
 
 For single-stream prompts up to 256K on Blackwell GPUs with 32 GB or more, pass the
 [long-context settings](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)

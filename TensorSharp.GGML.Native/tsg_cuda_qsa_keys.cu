@@ -2,6 +2,7 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 
 #include "tsg_qsa_keys.h"
+#include "tsg_cuda_qsa_prefill_pipeline.cuh"
 #include "tsg_cuda_qsa_topk.cuh"
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml-impl.h"
@@ -10,9 +11,11 @@
 #include "../TensorSharp.Backends.Cuda/native/kernels/tensorsharp_graph_qsa_attention.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
+#include <algorithm>
 #include <cuda_bf16.h>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <math_constants.h>
 #include <mma.h>
@@ -380,13 +383,33 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
         const int pools = static_cast<int>(dst->ne[0]), rows = static_cast<int>(dst->ne[1]);
         const int row_blocks = (rows - 1) / bf16_index_rows + 1;
         const int key_tiles = (pools - 1) / bf16_index_pools + 1;
-        const int target_ctas = 2 * ggml_cuda_info().devices[context->device].nsm;
+        const auto& device = ggml_cuda_info().devices[context->device];
+        const int target_ctas = 2 * device.nsm;
         int splits = 1;
         while (splits < 64 && splits < key_tiles && row_blocks * splits < target_ctas) splits *= 2;
-        qsa_prefill_index_bf16<<<dim3(row_blocks, splits), bf16_index_threads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(dst->src[0]->data), static_cast<const __nv_bfloat16*>(dst->src[1]->data),
-            static_cast<const float*>(dst->src[2]->data), static_cast<const half*>(dst->src[3]->data),
-            static_cast<float*>(dst->data), pools, rows, desc->i0, desc->i1, desc->i2);
+        // Wide 4K-row prompts benefit from shorter, independently scheduled key ranges.
+        const int pipeline_splits = rows >= 4096 && pools >= 4096 ? std::max(splits, 8) : splits;
+        const auto* query = static_cast<const __nv_bfloat16*>(dst->src[0]->data);
+        const auto* key = static_cast<const __nv_bfloat16*>(dst->src[1]->data);
+        const auto* weights = static_cast<const float*>(dst->src[2]->data);
+        const auto* visibility = static_cast<const half*>(dst->src[3]->data);
+        auto* output = static_cast<float*>(dst->data);
+        const char* pipeline_option = std::getenv("TS_GGML_CUDA_PREFILL_INDEX_PIPELINE");
+        bool pipelined = device.cc == GGML_CUDA_CC_BLACKWELL && device.smpbo >= tsg_qsa_prefill_pipeline::shared_bytes &&
+            key_tiles > pipeline_splits && pipeline_option != nullptr && std::strcmp(pipeline_option, "1") == 0;
+        if (pipelined && cudaFuncSetAttribute(tsg_qsa_prefill_pipeline::score, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                tsg_qsa_prefill_pipeline::shared_bytes) != cudaSuccess)
+        {
+            (void)cudaGetLastError();
+            pipelined = false;
+        }
+        if (pipelined)
+            tsg_qsa_prefill_pipeline::score<<<dim3(row_blocks, pipeline_splits), bf16_index_threads,
+                tsg_qsa_prefill_pipeline::shared_bytes, stream>>>(query, key, weights, visibility, output, pools, rows,
+                    desc->i0, desc->i1, desc->i2);
+        else
+            qsa_prefill_index_bf16<<<dim3(row_blocks, splits), bf16_index_threads, 0, stream>>>(query, key, weights,
+                visibility, output, pools, rows, desc->i0, desc->i1, desc->i2);
     }
     else if (desc->kind == TSG_CUDA_QSA_PREFILL_TOP_K)
     {

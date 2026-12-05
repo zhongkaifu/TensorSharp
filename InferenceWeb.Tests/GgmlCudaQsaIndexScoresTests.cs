@@ -12,6 +12,8 @@ namespace InferenceWeb.Tests;
 public sealed class GgmlCudaQsaIndexScoresTests
 {
     private const int Dim = 128, Heads = 4, Picks = 512, Pools = 2053, Capacity = Pools * 4;
+    private const string Bf16Flag = "TS_GGML_CUDA_PREFILL_INDEX_BF16";
+    private const string PipelineFlag = "TS_GGML_CUDA_PREFILL_INDEX_PIPELINE";
 
     [GgmlFact(BackendType.GgmlCuda)]
     public unsafe void StridedCompletePoolsGiveTheSamePrefillScores()
@@ -71,9 +73,7 @@ public sealed class GgmlCudaQsaIndexScoresTests
     public unsafe void Bf16PrefillPreservesMasksAndTopKForRepresentableOperands(bool structural)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
-        const string flag = "TS_GGML_CUDA_PREFILL_INDEX_BF16";
         const int rows = 37, pools = 1057, picks = 64, poolSize = 4;
-        const long halfRow = Dim * sizeof(ushort), stride = 2 * halfRow;
         var rng = new Random(131095);
         var query = new float[Dim * Heads * rows];
         var weights = new float[Heads * rows];
@@ -89,24 +89,14 @@ public sealed class GgmlCudaQsaIndexScoresTests
         if (!structural)
             mask[17] = BitConverter.HalfToUInt16Bits((Half)(-0.125f));
 
-        var graph = new GraphProgramBuilder(record: true);
-        int qInput = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [Dim, Heads, rows], 0, 0);
-        int kInput = graph.Leaf(GraphLeafRole.Input, GraphFormat.F16, [Dim * 2, poolSize * pools], 0, 0);
-        int wInput = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [Heads, rows], 0, 0);
-        int mInput = graph.Leaf(GraphLeafRole.Input, GraphFormat.F16, [pools, rows], 0, 0);
-        int pooled = graph.Op(GraphOp.View, [kInput],
-            [3, Dim, 1, pools, 1, halfRow, stride * poolSize, 0, stride * (poolSize - 1) + halfRow]);
-        int indexer = graph.Op(GraphOp.LightningIndexer, [qInput, pooled, wInput, mInput]);
-        graph.Output(indexer, rows * pools);
-        graph.Output(graph.Op(GraphOp.Cont, [graph.Op(GraphOp.TopK, [indexer], [picks])]), rows * picks);
-        var program = graph.ToProgram(replayable: false, reorder: false);
+        var program = BuildPrefillProgram(rows, pools, picks, poolSize, out int[] inputs);
         var executor = GgmlGraphExecutor.For(GgmlBackendType.Cuda);
         using var environment = new NativeEnvScope();
-        environment.Set(flag, "0");
+        environment.Set(PipelineFlag, "0");
+        environment.Set(Bf16Flag, "0");
         using IGraphPlan control = executor.Compile(program);
-        environment.Set(flag, "1");
+        environment.Set(Bf16Flag, "1");
         using IGraphPlan candidate = executor.Compile(program);
-        int[] inputs = [qInput, kInput, wInput, mInput];
         long[] bytes = [query.LongLength * 4, keys.LongLength * 2, weights.LongLength * 4, mask.LongLength * 2];
         fixed (float* q = query, w = weights)
         fixed (Half* k = keys)
@@ -123,6 +113,80 @@ public sealed class GgmlCudaQsaIndexScoresTests
         for (int row = 0; row < rows; ++row)
             Assert.Equal(control.Outputs[1].Skip(row * picks).Take(picks).Order(),
                 candidate.Outputs[1].Skip(row * picks).Take(picks).Order());
+    }
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void PipelinedBf16PrefillMatchesUnpipelinedScoresAndTopK(bool structural)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        const int rows = 257, pools = 4161, picks = 64, poolSize = 4;
+        var rng = new Random(131096);
+        var query = new float[Dim * Heads * rows];
+        var weights = new float[Heads * rows];
+        var keys = new Half[Dim * 2 * poolSize * pools];
+        var mask = new ushort[rows * pools];
+        for (int i = 0; i < query.Length; ++i) query[i] = rng.NextSingle() * 2 - 1;
+        for (int i = 0; i < weights.Length; ++i) weights[i] = rng.NextSingle();
+        for (int pool = 0; pool < pools; ++pool)
+        {
+            int pooledOffset = ((pool + 1) * poolSize - 1) * Dim * 2 + Dim;
+            for (int d = 0; d < Dim; ++d) keys[pooledOffset + d] = (Half)(rng.NextSingle() * 2 - 1);
+        }
+        // The last query starts the final partial row tile, and the last columns
+        // include both visible and masked scores in the final key range.
+        var pattern = new CausalMaskInput(pools, (pools - 31) * poolSize, rows, floor: 19, blockSize: poolSize);
+        if (!structural)
+        {
+            pattern.FillF16(mask);
+            for (int row = 0; row < rows; ++row)
+                mask[row * pools + (row * 53 % (pools - 64)) + 32] = BitConverter.HalfToUInt16Bits((Half)(-0.125f));
+        }
+
+        var program = BuildPrefillProgram(rows, pools, picks, poolSize, out int[] inputs);
+        var executor = GgmlGraphExecutor.For(GgmlBackendType.Cuda);
+        using var environment = new NativeEnvScope();
+        environment.Set(Bf16Flag, "1");
+        long[] bytes = [query.LongLength * 4, keys.LongLength * 2, weights.LongLength * 4, mask.LongLength * 2];
+        fixed (float* q = query, w = weights)
+        fixed (Half* k = keys)
+        fixed (ushort* m = mask)
+        {
+            nint[] data = [(nint)q, (nint)k, (nint)w, structural ? 0 : (nint)m];
+            object?[] handles = [null, null, null, structural ? pattern : null];
+            environment.Set(PipelineFlag, "0");
+            using IGraphPlan control = executor.Compile(program);
+            Assert.True(control.Run(inputs, data, bytes, handles), control.LastError);
+            environment.Set(PipelineFlag, "1");
+            using IGraphPlan candidate = executor.Compile(program);
+            Assert.True(candidate.Run(inputs, data, bytes, handles), candidate.LastError);
+
+            // Both dispatches use the same shared graph contract, including
+            // fallback devices where the flag leaves the original scorer intact.
+            Assert.Equal(((IGraphPlanCensus)control).Census.Value.Kernels, ((IGraphPlanCensus)candidate).Census.Value.Kernels);
+            Assert.Equal(control.Outputs[0], candidate.Outputs[0]);
+            for (int row = 0; row < rows; ++row)
+                Assert.Equal(control.Outputs[1].Skip(row * picks).Take(picks).Order(),
+                    candidate.Outputs[1].Skip(row * picks).Take(picks).Order());
+        }
+    }
+
+    private static GraphProgram BuildPrefillProgram(int rows, int pools, int picks, int poolSize, out int[] inputs)
+    {
+        const long halfRow = Dim * sizeof(ushort), stride = 2 * halfRow;
+        var graph = new GraphProgramBuilder(record: true);
+        int query = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [Dim, Heads, rows], 0, 0);
+        int keys = graph.Leaf(GraphLeafRole.Input, GraphFormat.F16, [Dim * 2, poolSize * pools], 0, 0);
+        int weights = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [Heads, rows], 0, 0);
+        int mask = graph.Leaf(GraphLeafRole.Input, GraphFormat.F16, [pools, rows], 0, 0);
+        int pooled = graph.Op(GraphOp.View, [keys],
+            [3, Dim, 1, pools, 1, halfRow, stride * poolSize, 0, stride * (poolSize - 1) + halfRow]);
+        int indexer = graph.Op(GraphOp.LightningIndexer, [query, pooled, weights, mask]);
+        graph.Output(indexer, rows * pools);
+        graph.Output(graph.Op(GraphOp.Cont, [graph.Op(GraphOp.TopK, [indexer], [picks])]), rows * picks);
+        inputs = [query, keys, weights, mask];
+        return graph.ToProgram(replayable: false, reorder: false);
     }
 
     [GgmlFact(BackendType.GgmlCuda)]

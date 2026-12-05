@@ -122,6 +122,8 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
   `TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE=1` 直接读取映射的 F16 池化键，索引得分仍使用 FP32。
 - `TS_GGML_CUDA_PREFILL_INDEX_BF16=1` 为符合条件的四头、128 维 QSA 预填充开启 Tensor Core 打分。
   查询和索引键用 BF16，分数以 FP32 累加并交给 TopK。临界分数附近的选块可能随 BF16 舍入改变。
+- `TS_GGML_CUDA_PREFILL_INDEX_PIPELINE=1` 在符合条件的 SM120 设备上为 BF16 打分预取下一块键，
+  并行计算当前块。打分精度及 TopK 语义保持一致。Blackwell 长上下文预设默认开启此流水线。
 
 在 32 GB 及以上显存的 Blackwell GPU 上处理最长 256K 的单流提示时，可在 NVFP4 快照预设后
 再用一个 `--config` 加载[长上下文设置](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)。

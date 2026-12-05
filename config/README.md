@@ -217,6 +217,8 @@ prefill chunks, fused GDN prompt convolution and Q/K normalization, paired CUDA
 sparse prefill with exact fused TopK selection, and indexed decode. Wide
 projections can share their BF16 activation conversion. The F16 KV cache starts
 at 2,048 tokens and grows with the request.
+When BF16 QSA scoring is requested, this preset also enables asynchronous key
+tile staging on eligible RTX Blackwell devices.
 
 The map can also turn on [OpenTelemetry export](../USAGE.md#telemetry-opentelemetry) for
 either host. An `OTEL_EXPORTER_OTLP_ENDPOINT` already in the process environment still wins;
