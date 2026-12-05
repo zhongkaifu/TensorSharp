@@ -2467,7 +2467,16 @@ namespace TensorSharp.Runtime.Scheduling
                         return;
                     }
                 }
-                if (!model.TryForwardUnified(ids, tokens, starts, lastLogits, features))
+                // Intermediate text chunks advance their slots without making a token available to the sampler.
+                // Use row I/O only when the entire forward can omit the head. One final or public checkpoint chunk
+                // keeps the ordinary forward for all of its companions. Adapter forwards keep their audited head.
+                bool forwardedWithoutLogits = decoders == 0 && features == null && model.SupportsUnifiedPrefillWithoutLogits
+                    && !_stepAdapterActive && !Speculation.Enabled && !_cbDebug && !FirstTokenLogitsDump.IsArmed
+                    && batch.TrueForAll(item => item.Work.IsPrefill && item.Row == null && item.Work.Sequence.MediaSpans.Count == 0
+                        && MorePromptFollows(item.Work.Sequence, item.Start + item.Tokens.Length))
+                    && model.TryForwardUnifiedRows(ids, tokens, starts, new float[batch.Count][], new bool[batch.Count],
+                        lastLogits, new float[batch.Count][]);
+                if (!forwardedWithoutLogits && !model.TryForwardUnified(ids, tokens, starts, lastLogits, features))
                     throw new InvalidOperationException("the model declined a unified step whose slots it had prepared");
                 RecordStepPhase(s_phaseIssue, started, stepRows);
                 long ticksPerSequence = (Stopwatch.GetTimestamp() - started) / batch.Count;
@@ -2475,7 +2484,8 @@ namespace TensorSharp.Runtime.Scheduling
                 if (features != null)
                     CommitPromptFeatures(batch.ConvertAll(item => (item.Work.Sequence, item.Tokens, item.Start, item.Drafter)), features);
                 for (int i = 0; i < batch.Count; i++)
-                    CompleteUnified(batch[i].Work.Sequence, tokens[i].Length, batch[i].Sampled, lastLogits[i], ticksPerSequence, results);
+                    CompleteUnified(batch[i].Work.Sequence, tokens[i].Length, batch[i].Sampled,
+                        forwardedWithoutLogits ? null : lastLogits[i], ticksPerSequence, results);
             }
             catch (Exception ex)
             {

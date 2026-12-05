@@ -4191,7 +4191,10 @@ namespace TensorSharp.Models
                 if (scaled) up = ScaleRoutedExperts(step, up, p + "ffn_up_exps.scale", selected, k, rows, logits);
                 int act = step.Op(GraphOp.SwigluSplit, gate, up);                                            // [ff, K, rows]
                 int down = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, selected); // [hidden, K, rows]
-                if (scaled) down = ScaleRoutedExperts(step, down, p + "ffn_down_exps.scale", selected, k, rows, logits);
+                int scales = scaled ? GetRoutedExpertScales(step, p + "ffn_down_exps.scale", selected, k, rows, logits) : -1;
+                step.BeginFused(GraphFusion.MoeWeightedReduce, scales >= 0
+                    ? stackalloc[] { down, weights, scales } : stackalloc[] { down, weights });
+                if (scales >= 0) down = step.Op(GraphOp.Mul, down, scales);
                 down = step.Op(GraphOp.Mul, down, weights);
                 long rowBytes = hidden * 4L;
                 // Expand the views before the adds so ggml can fuse the weighted expert sum.
@@ -4208,6 +4211,7 @@ namespace TensorSharp.Models
                     output = step.Op(GraphOp.Add, output, slices[j]);
                 if (orderReduction) step.Effect(output);
                 output = step.Cont(output);
+                step.EndFused(stackalloc[] { output });
                 if (region) step.EndFused(stackalloc[] { output });
             }
 
@@ -4261,20 +4265,21 @@ namespace TensorSharp.Models
         /// </summary>
         private int ScaleRoutedExperts(GraphStep step, int product, string name, int selected, int k, int rows, int logits)
         {
-            if (!IsRoutedExpertScaleVector(name)) return product;
-            int scales;
+            int scales = GetRoutedExpertScales(step, name, selected, k, rows, logits);
+            return scales >= 0 ? step.Op(GraphOp.Mul, product, scales) : product;
+        }
+
+        private int GetRoutedExpertScales(GraphStep step, string name, int selected, int k, int rows, int logits)
+        {
+            if (!IsRoutedExpertScaleVector(name)) return -1;
             if (IsGgmlBackend)
             {
                 int table = step.Op(GraphOp.Repeat, step.Reshape(step.Weight(name), 1, _numExperts, 1),
                     step.Reshape(logits, 1, _numExperts, rows));                                                 // [1, E, rows]
-                scales = step.Op(GraphOp.GetRows, table, selected);                                              // [1, K, rows]
+                return step.Op(GraphOp.GetRows, table, selected);                                              // [1, K, rows]
             }
-            else
-            {
-                int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                        // the top-K views its sort
-                scales = step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(step.Weight(name), 1, _numExperts), ids), 1, k, rows);
-            }
-            return step.Op(GraphOp.Mul, product, scales);
+            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                            // the top-K views its sort
+            return step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(step.Weight(name), 1, _numExperts), ids), 1, k, rows);
         }
 
         /// <summary>Why a layer whose experts carry outer scales cannot run at a host seam (<see cref="RefuseHostServedExpertScales"/>).</summary>

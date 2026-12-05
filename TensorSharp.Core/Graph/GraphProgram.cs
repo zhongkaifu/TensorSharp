@@ -167,8 +167,9 @@ namespace TensorSharp.Graph
         HcRead = 6,
         /// <summary>A prompt chunk's hyper-connection scatter: the residual streams plus the block output in every stream,
         /// weighted by 2 * sigmoid(inject / hc). Inputs: the residual streams [hc * n, rows], the block output [n, rows]
-        /// and the read's injection weights [hc, rows]. Optional next-read inputs: gamma [hc * n] and projection
-        /// [hc * n, hc], with Fp eps. Ip: n, hc. Result: the residual streams [hc * n, rows].</summary>
+        /// and the read's injection weights [hc, rows]. Optional next-read inputs: gamma [hc * n] for a prepared
+        /// <see cref="HcNorm"/>, or gamma and projection [hc * n, hc] for a prepared decode read, with Fp eps.
+        /// Ip: n, hc. Result: the residual streams [hc * n, rows].</summary>
         HcScatter = 7,
         /// <summary>A prompt chunk's hyper-connection mix: the streams' mean of the normed rows gated by sigmoid of their
         /// gates. Inputs: the normed streams and the gates before their sigmoid, both [hc * n, rows]. Ip: n, hc. Result:
@@ -505,6 +506,19 @@ namespace TensorSharp.Graph
         /// beta and live state for each sequence. Outputs are each sequence's score rows and the live states advance in place.
         /// A trailing 1 after the sequence lengths asks for one flat result in sequence order.</summary>
         DeltaNetPrefillScans = 62,
+        /// <summary>Depthwise causal F32 convolution and SiLU over a prompt chunk. Inputs are activations
+        /// [channels, rows], preceding history [taps - 1, channels] and weights [taps, channels].
+        /// Outputs are [channels, rows] and the next history [taps - 1, channels]. No state is mutated.</summary>
+        PrefillCausalConvSilu = 63,
+        /// <summary>Normalize each of hc streams separately and multiply by its F32 gamma. Inputs: residual streams
+        /// [hc * n, rows], gamma [hc * n]. Ip: n, hc. Fp: eps. Result: F32 [hc * n, rows]. A preceding
+        /// <see cref="HcScatter"/> may prepare this result with the same gamma and epsilon.</summary>
+        HcNorm = 64,
+        /// <summary>Weighted sum of routed expert projections. Inputs: F32 projections [hidden, K, rows], router weights
+        /// [1, K, rows] and optional outer expert scales [1, K, rows]. Each route is multiplied by its outer scale first,
+        /// if present, then by its router weight. Products are rounded separately and added in route order, starting
+        /// with the first route. Result: F32 [hidden, rows].</summary>
+        MoeWeightedReduce = 65,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

@@ -899,6 +899,42 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         std::atomic<long long> g_gdn_prompt_count{0};
     }
 
+    bool causal_mask_encode(ggml_backend* backend, ggml_tensor* mask, int start, int floor, int block_size)
+    {
+        try
+        {
+            ggml_metal_device_t dev = metal_device(backend);
+            if (dev == nullptr) return false;
+            State& s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            @autoreleasepool
+            {
+                id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
+                ensure_library(s, device);
+                const std::uint32_t width = static_cast<std::uint32_t>(mask->ne[0]);
+                const std::uint32_t args[] = { width, static_cast<std::uint32_t>(start),
+                    static_cast<std::uint32_t>(floor), static_cast<std::uint32_t>(block_size) };
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (enc == nil) throw std::runtime_error("cannot create the causal mask encoder");
+                [enc setComputePipelineState:pipeline(s, "tsm_causal_mask_f16")];
+                bind(enc, tensor_id(mask), 0, 0);
+                [enc setBytes:&args length:sizeof(args) atIndex:1];
+                [enc dispatchThreads:MTLSizeMake((width + 3) / 4, static_cast<NSUInteger>(mask->ne[1]), 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+            }
+            return true;
+        }
+        catch (const std::exception& ex)
+        {
+            tsg::set_last_error(ex.what());
+            return false;
+        }
+    }
+
     bool gdn_prompt_supported(ggml_backend* backend, int head_k_dim, int head_v_dim, int h_k, int h_v, int d_conv)
     {
         const char* e = std::getenv("TS_METAL_GDN_PROMPT");

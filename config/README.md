@@ -191,7 +191,8 @@ Normal command-line option precedence is unchanged.
 Use [qwen4-35b-a3b-blackwell-nvfp4.json](local/qwen4-35b-a3b-blackwell-nvfp4.json)
 with a local RadixArk Qwen4-35B-A3B-NVFP4 snapshot and one NVIDIA Blackwell GPU
 on Linux. The preset uses `ggml_cuda`, F16 KV and the short-concurrency CUDA
-settings. It reads an existing snapshot. From the repository root:
+settings. The KV cache starts at 2,048 tokens per sequence and grows on demand.
+The preset reads an existing snapshot. From the repository root:
 
 ```bash
 TENSORSHARP_QWEN4_SNAPSHOT=/path/to/qwen4-nvfp4 \
@@ -205,11 +206,19 @@ projections can change generated tokens. Set `TS_Q4E_CUDA_Q8_RECURRENT=0` to
 keep those projections at BF16. For the derived-weight cache and optional GGUF
 projector, see the [Qwen4 model card](../docs/models/qwen4.md#hugging-face-safetensors).
 
+When comparing engines with client-controlled sampling, add `--sampling-precedence request`.
+The serving preset otherwise pins its sampling values even when the request provides them.
+
 For a single stream with prompts up to 256K tokens, load the
 [long-context settings](local/qwen4-35b-a3b-blackwell-long-context.json) after
-the checkpoint preset by passing a second `--config`. This uses a 262,400-token
-context, 1,024-token prefill chunks, and the CUDA sparse prefill and indexed decode
-paths. The KV cache starts at 2,048 tokens and grows with the request.
+the checkpoint preset by passing a second `--config`. This Blackwell preset
+targets GPUs with 32 GB or more and uses a 262,400-token context, 4,096-token
+prefill chunks, fused GDN prompt convolution and Q/K normalization, paired CUDA
+sparse prefill with exact fused TopK selection, and indexed decode. Wide
+projections can share their BF16 activation conversion. The F16 KV cache starts
+at 2,048 tokens and grows with the request.
+When BF16 QSA scoring is requested, this preset also enables asynchronous key
+tile staging on eligible RTX Blackwell devices.
 
 The map can also turn on [OpenTelemetry export](../USAGE.md#telemetry-opentelemetry) for
 either host. An `OTEL_EXPORTER_OTLP_ENDPOINT` already in the process environment still wins;

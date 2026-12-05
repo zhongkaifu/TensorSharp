@@ -34,6 +34,70 @@ namespace
     constexpr int up_chunk = 64;
     constexpr int vec = sizeof(int4) / sizeof(Bf16);
 
+    // Match the contiguous F32 ggml scatter, 512-thread float4 RMSNorm, and subsequent gamma product.
+    // Carry the rounded residual in registers between the two stores, so the norm never reloads it.
+    constexpr int prefill_norm_threads = hidden / 4;
+    template<bool row_order>
+    __global__ void hc_prefill_scatter_norm(const float4* __restrict__ residual, const float4* __restrict__ block,
+        const float* __restrict__ inject, const float4* __restrict__ gamma, float4* __restrict__ streams,
+        float4* __restrict__ normalized, float eps)
+    {
+        __shared__ float scratch[prefill_norm_threads / WARP_SIZE];
+        const int row = row_order ? blockIdx.x / groups : blockIdx.x;
+        const int group = row_order ? blockIdx.x % groups : blockIdx.y;
+        const int i = threadIdx.x;
+        const int offset = (row * groups + group) * prefill_norm_threads + i;
+        const float4 b = block[row * prefill_norm_threads + i], res = residual[offset];
+        const float p = 2.0f * (1.0f / (1.0f + expf(-((1.0f / groups) * inject[row * groups + group]))));
+        const float4 value = make_float4(b.x * p + res.x, b.y * p + res.y, b.z * p + res.z, b.w * p + res.w);
+        streams[offset] = value;
+        float squares = 0.0f;
+        squares += value.x * value.x + value.y * value.y + value.z * value.z + value.w * value.w;
+        const float sum = block_reduce<block_reduce_method::SUM, prefill_norm_threads>(squares, scratch);
+        const float scale = rsqrtf(sum / hidden + eps);
+        const float4 g = gamma[group * prefill_norm_threads + i];
+        normalized[offset] = make_float4((scale * value.x) * g.x, (scale * value.y) * g.y,
+            (scale * value.z) * g.z, (scale * value.w) * g.w);
+    }
+
+    // Like vLLM's small-row HC up epilogue, keep the stream gates on chip and store only their mixed output.
+    // Keep ggml's 128-thread BF16-by-F32 GEMV reduction and the order of its separate gated mean.
+    constexpr int up_gemv_threads = rank / 2;
+    constexpr int up_gemv_warps = up_gemv_threads / warp;
+
+    __global__ void hc_up_gemv_mix(const float* norm, const float2* lo, const nv_bfloat162* weights, float* mixed)
+    {
+        const int col = blockIdx.x;
+        const int thread = threadIdx.x;
+        const float2 activation = lo[thread];
+        __shared__ float partial[groups][up_gemv_warps];
+
+#pragma unroll
+        for (int g = 0; g < groups; ++g)
+        {
+            const nv_bfloat162 weight = weights[(g * hidden + col) * up_gemv_threads + thread];
+            float dot = 0.0f;
+            ggml_cuda_mad(dot, weight.x, activation.x);
+            ggml_cuda_mad(dot, weight.y, activation.y);
+            dot = warp_reduce_sum<warp>(dot);
+            if (thread % warp == 0) partial[g][thread / warp] = dot;
+        }
+        __syncthreads();
+
+        if (thread < warp)
+        {
+            float sum = 0.0f;
+#pragma unroll
+            for (int g = 0; g < groups; ++g)
+            {
+                const float dot = warp_reduce_sum<warp>(thread < up_gemv_warps ? partial[g][thread] : 0.0f);
+                if (thread == 0)
+                    sum += norm[g * hidden + col] * (1.0f / (1.0f + expf(-dot)));
+            }
+            if (thread == 0) mixed[col] = (1.0f / groups) * sum;
+        }
+    }
+
     __device__ __forceinline__ float block_sum(float x, float* warp_sums)
     {
         const int t = threadIdx.x;
@@ -345,6 +409,35 @@ void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
     float* buffer = static_cast<float*>(dst->data);
     const auto f32 = [](const ggml_tensor* t) { return static_cast<const float*>(t->data); };
     const auto bf16 = [](const ggml_tensor* t) { return static_cast<const Bf16*>(t->data); };
+    if (d->kind == prefill_norm_kind)
+    {
+        static const bool row_order = [] {
+            const char* option = std::getenv("TS_GGML_CUDA_HC_PREFILL_ROW_ORDER");
+            return option == nullptr || std::strcmp(option, "0") != 0;
+        }();
+        const auto residual = reinterpret_cast<const float4*>(f32(dst->src[0]));
+        const auto block = reinterpret_cast<const float4*>(f32(dst->src[1]));
+        const auto gamma = reinterpret_cast<const float4*>(f32(dst->src[3]));
+        const auto streams = reinterpret_cast<float4*>(buffer);
+        const auto normalized = reinterpret_cast<float4*>(buffer + rows * width);
+        // At wide prompt sizes, adjacent CTAs can reuse the same block output from L2.
+        if (row_order && rows >= 2048)
+            hc_prefill_scatter_norm<true><<<rows * groups, prefill_norm_threads, 0, stream>>>(
+                residual, block, f32(dst->src[2]), gamma, streams, normalized, d->f0);
+        else
+            hc_prefill_scatter_norm<false><<<dim3(rows, groups), prefill_norm_threads, 0, stream>>>(
+                residual, block, f32(dst->src[2]), gamma, streams, normalized, d->f0);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (d->kind == up_gemv_kind)
+    {
+        hc_up_gemv_mix<<<hidden, up_gemv_threads, 0, stream>>>(f32(dst->src[0]),
+            reinterpret_cast<const float2*>(dst->src[2]->data),
+            reinterpret_cast<const nv_bfloat162*>(dst->src[1]->data), buffer);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (d->kind == scatter_kind)
     {
         hc_norm_and_inject<true><<<dim3(max_rows, groups), threads, 0, stream>>>(f32(dst->src[0]), f32(dst->src[3]),

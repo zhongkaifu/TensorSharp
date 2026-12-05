@@ -219,6 +219,8 @@ namespace
         FUSED_PLE_UVA_LOOKUP = 60,                  // GraphFusion.PleUvaLookup
         FUSED_PREFILL_ROW_JOIN = 61,                // GraphFusion.PrefillRowJoin
         FUSED_DELTA_NET_PREFILL_SCANS = 62,         // GraphFusion.DeltaNetPrefillScans
+        FUSED_PREFILL_CAUSAL_CONV_SILU = 63,         // GraphFusion.PrefillCausalConvSilu
+        FUSED_HC_NORM = 64,                         // GraphFusion.HcNorm
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
@@ -346,6 +348,7 @@ namespace
         ggml_tensor* packed_span = nullptr;   // I8 over the whole device buffer
         std::uint8_t* packed_stage = nullptr;
         std::vector<std::uint8_t> packed_stage_pageable;   // where the device has no pinned host buffers
+        std::uint8_t* result_stage = nullptr;   // small CUDA replay results, owned by ephemeral
         std::vector<ggml_tensor*> effects;
         std::vector<BufferHandle> ephemeral;
         struct Alias { ggml_tensor* node; ggml_tensor* base; std::size_t offset; ggml_tensor* fallback; };
@@ -397,8 +400,15 @@ namespace
         std::deque<tsg_gdn_batch> prefill_row_joins; // computed operands, expanded in graph order through their dependency edges
         std::deque<tsg_gdn_prefill_batch> gdn_prefill_batches;
         std::unordered_map<ggml_tensor*, ggml_tensor*> hc_prepared_streams;   // residual view -> fused scatter buffer
+        struct HcPrefillNorm { ggml_tensor* gamma; ggml_tensor* normalized; float eps; };
+        std::unordered_map<ggml_tensor*, HcPrefillNorm> hc_prefill_norms;
+        struct HcUpGemv { ggml_tensor* mixed; ggml_tensor* norm; ggml_tensor* weights; ggml_tensor* lo; };
+        std::vector<HcUpGemv> hc_up_gemvs;
         std::deque<tsg_decode_attention_batch> decode_attention_batches;
         std::deque<tsg_qsa_key_batch> qsa_key_batches;
+        // The scorer can read structural mask bounds directly. Keep the
+        // original dependency for other consumers and materialized masks.
+        std::vector<std::pair<ggml_tensor*, tsg_dsv4_fused_desc*>> causal_indexers;
         struct
         {
             int depth = -1;
@@ -891,6 +901,8 @@ namespace
 #if defined(TSG_GGML_USE_CUDA)
     ggml_tensor* try_cuda_qsa_index_scores(TsgGraph* g, ggml_tensor* query, ggml_tensor* gathered,
                                          ggml_tensor* weights, ggml_tensor* visibility);
+    ggml_tensor* try_cuda_prefill_index_bf16(TsgGraph* g, ggml_tensor* query, ggml_tensor* key,
+                                              ggml_tensor* weights, ggml_tensor* visibility);
     ggml_tensor* try_cuda_qsa_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                                                 ggml_tensor* mask, float scale, ggml_prec precision, std::int64_t width);
 
@@ -1084,6 +1096,55 @@ namespace
                 best = i;
             }
         return best;
+    }
+
+    template <typename Read>
+    void for_each_result(TsgGraph* g, Read read)
+    {
+        for (const Output& o : g->outputs)
+            if (o.data != nullptr) read(o.tensor, o.data, o.bytes);
+        for (GreedyHead& h : g->greedy)
+            if (h.out != nullptr)
+            {
+                read(h.ids, h.host_ids.data(), h.host_ids.size() * sizeof(std::int32_t));
+                read(h.values, h.host_values.data(), h.host_values.size() * sizeof(float));
+                read(h.sums, h.host_sums.data(), h.host_sums.size() * sizeof(float));
+            }
+    }
+
+    bool downloads_state(const Leaf& leaf)
+    {
+        return leaf.role == LEAF_STATE && leaf.uploaded && leaf.data != nullptr && leaf.tensor->buffer != nullptr;
+    }
+
+    void prepare_result_stage(TsgGraph* g)
+    {
+        if (g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || !g->host_moe.empty() || !g->tp_partials.empty() ||
+            g->dit_regions > 0 || g->wide_token_products)
+            return;
+        static const bool enabled = [] {
+            const char* opt = std::getenv("TS_GGML_CUDA_PINNED_RESULTS");
+            return opt != nullptr && std::strcmp(opt, "1") == 0;
+        }();
+        if (!enabled) return;
+        // Keep the existing download order for graphs that copy leaf state back to the host as well.
+        if (std::any_of(g->leaves.begin(), g->leaves.end(), downloads_state)) return;
+
+        constexpr std::size_t cap = 64 * 1024;
+        std::size_t total = 0;
+        for_each_result(g, [&total](const ggml_tensor*, void*, std::size_t bytes) {
+            if (total <= cap) total = bytes <= cap - total ? total + bytes : cap + 1;
+        });
+        if (total == 0 || total > cap) return;
+        ggml_backend_dev_t dev = ggml_backend_get_device(graph_backend(g));
+        ggml_backend_buffer_type_t host = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (host == nullptr) return;
+        BufferHandle stage(ggml_backend_buft_alloc_buffer(host, total));
+        // ggml-cuda may return a pageable CPU buffer when host pinning is disabled or unavailable.
+        if (stage.value == nullptr || ggml_backend_buffer_get_type(stage.value) != host) return;
+        auto* base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(stage.value));
+        g->ephemeral.push_back(std::move(stage));
+        g->result_stage = base;
     }
 
     // After a run (the device synchronized, the outputs downloaded): each I32 output to its F32 values, in place. The host
@@ -1384,6 +1445,8 @@ namespace
             need(4);
 #if defined(TSG_GGML_USE_CUDA)
             if (ggml_tensor* score = try_cuda_qsa_index_scores(g, src(0), src(1), src(2), src(3)))
+                return score;
+            if (ggml_tensor* score = try_cuda_prefill_index_bf16(g, src(0), src(1), src(2), src(3)))
                 return score;
 #endif
             ggml_tensor* li = ggml_lightning_indexer(ctx, src(0), src(1), src(2), src(3));
@@ -1813,6 +1876,45 @@ namespace
         return scores;
     }
 
+    ggml_tensor* try_cuda_prefill_index_bf16(TsgGraph* g, ggml_tensor* query, ggml_tensor* key,
+                                              ggml_tensor* weights, ggml_tensor* visibility)
+    {
+        if (g_backend_type != BACKEND_TYPE_CUDA || g->replayable || !g->host_moe.empty() || !g->tp_partials.empty()
+            || !f32_contiguous(query) || query->ne[0] != 128 || query->ne[1] != 4
+            || query->ne[2] < 32 || query->ne[2] > 65535 || query->ne[3] != 1 || query->view_offs % 16 != 0)
+            return nullptr;
+        const char* option = std::getenv("TS_GGML_CUDA_PREFILL_INDEX_BF16");
+        if (option == nullptr || std::strcmp(option, "1") != 0)
+            return nullptr;
+
+        const int64_t rows = query->ne[2];
+        if (key == nullptr || key->type != GGML_TYPE_F16 || key->ne[0] != 128 || key->ne[1] != 1
+            || key->ne[2] < 1024 || key->ne[2] > INT_MAX - 64 || key->ne[3] != 1
+            || key->nb[0] != sizeof(uint16_t) || key->nb[2] < 128 * sizeof(uint16_t)
+            || key->nb[2] % 32 != 0 || key->view_offs % 32 != 0
+            || !f32_contiguous(weights) || weights->ne[0] != 4 || weights->ne[1] != rows
+            || weights->ne[2] != 1 || weights->ne[3] != 1 || weights->view_offs % sizeof(float) != 0
+            || visibility == nullptr || visibility->type != GGML_TYPE_F16 || !ggml_is_contiguous(visibility)
+            || visibility->ne[0] != key->ne[2] || visibility->ne[1] != rows
+            || visibility->ne[2] != 1 || visibility->ne[3] != 1 || visibility->view_offs % sizeof(uint16_t) != 0)
+            return nullptr;
+
+        ggml_backend_t backend = graph_backend(g);
+        if (backend == nullptr || !tsg_dsv4_cuda_supports_native_bf16(backend) || inkling_backend() == nullptr)
+            return nullptr;
+        auto* q_bf16 = ggml_cast(g->ctx, query, GGML_TYPE_BF16);
+        auto* k_bf16 = ggml_cast(g->ctx, key, GGML_TYPE_BF16);
+        if (!ggml_backend_supports_op(backend, q_bf16) || !ggml_backend_supports_op(backend, k_bf16))
+            return nullptr;
+        auto* score = inkling_node(g, TSG_CUDA_QSA_PREFILL_INDEX_BF16, GGML_TYPE_F32, key->ne[2], rows, 1, 1,
+            {q_bf16, k_bf16, weights, visibility});
+        auto* desc = &g->inkling_descs.back();
+        desc->cuda_compute = tsg_qsa_selected_cuda_compute;
+        g->causal_indexers.emplace_back(visibility, desc);
+        ggml_set_name(score, "tsg_qsa_prefill_index_bf16");
+        return score;
+    }
+
     ggml_tensor* try_cuda_qsa_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                                                 ggml_tensor* mask, float scale, ggml_prec precision, std::int64_t width)
     {
@@ -1844,8 +1946,19 @@ namespace
         if (r.indexed_decode && width != capacity) return nullptr;
         const int stride = r.indexed_decode ? GGML_PAD(capacity, kFlashAttnKvStride) : capacity;
         const int prior_inkling_nodes = g->inkling_nodes;
-        auto* selected = inkling_node(g, TSG_CUDA_QSA_COMPACT, GGML_TYPE_I32, stride + !r.indexed_decode, rows, 1, 1,
-            {picks, scores, r.positions}, stride, r.window, r.indexed_decode ? 1 : 0);
+        // The block-per-row selector pays off once the FP32 score matrix reaches 64 MiB.
+        constexpr int64_t minimum_score_elements = 16 * 1024 * 1024;
+        const bool large_selection = !r.indexed_decode && r.picks == 512 && rows >= 256 && scores->ne[0] >= 4096 &&
+            rows * scores->ne[0] >= minimum_score_elements && picks->op == GGML_OP_TOP_K && picks->src[0] == scores;
+        const char* top_k_option = large_selection ? std::getenv("TS_GGML_CUDA_QSA_PREFILL_TOP_K") : nullptr;
+        const bool fused_top_k = top_k_option != nullptr && std::strcmp(top_k_option, "1") == 0;
+        // Consume an unordered radix selection only inside this region. A generic TopK
+        // consumer still gets its original output and the decode graph keeps its fixed layout.
+        auto* selected = fused_top_k
+            ? inkling_node(g, TSG_CUDA_QSA_PREFILL_TOP_K, GGML_TYPE_I32, stride + 1, rows, 1, 1,
+                {scores, r.positions}, stride, r.window)
+            : inkling_node(g, TSG_CUDA_QSA_COMPACT, GGML_TYPE_I32, stride + !r.indexed_decode, rows, 1, 1,
+                {picks, scores, r.positions}, stride, r.window, r.indexed_decode ? 1 : 0);
         g->inkling_descs.back().cuda_compute = tsg_qsa_selected_cuda_compute;
         if (r.indexed_decode)
         {
@@ -2226,6 +2339,56 @@ namespace
         return true;
     }
 
+    bool hc_ops_disabled();
+
+    bool try_serve_hc_prefill_norm(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
+                                  const float* fp, int nfp, std::vector<ggml_tensor*>& results)
+    {
+        using namespace tsg_hc_read;
+        if ((kind != FUSED_HC_SCATTER && kind != FUSED_HC_NORM) || g_backend_type != BACKEND_TYPE_CUDA
+            || ns != (kind == FUSED_HC_SCATTER ? 4 : 2) || nip < 2 || nfp < 1 || ip[0] != hidden || ip[1] != groups
+            || !std::isfinite(fp[0]) || fp[0] <= 0.0f)
+            return false;
+        static const bool enabled = [] {
+            const char* opt = std::getenv("TS_GGML_CUDA_HC_PREFILL_NORM");
+            return opt == nullptr || std::strcmp(opt, "0") != 0;
+        }();
+        if (!enabled || hc_ops_disabled()) return false;
+
+        ggml_tensor* residual = node_at(g, s[0]);
+        if (kind == FUSED_HC_NORM)
+        {
+            auto it = g->hc_prefill_norms.find(residual);
+            if (it == g->hc_prefill_norms.end() || it->second.gamma != node_at(g, s[1]) || it->second.eps != fp[0])
+                return false;
+            results = { it->second.normalized };
+            return true;
+        }
+
+        ggml_tensor* block = node_at(g, s[1]);
+        ggml_tensor* inject = node_at(g, s[2]);
+        ggml_tensor* gamma = node_at(g, s[3]);
+        if (!f32_contiguous(residual) || !f32_contiguous(block) || !f32_contiguous(inject) || !f32_contiguous(gamma))
+            return false;
+        const auto rows = residual->ne[1];
+        if (rows < min_prefill_rows || rows > max_prefill_rows || residual->ne[0] != width || block->ne[0] != hidden
+            || block->ne[1] != rows || inject->ne[0] != groups || inject->ne[1] != rows || gamma->ne[0] != width || gamma->ne[1] != 1
+            || residual->view_offs % 16 != 0 || block->view_offs % 16 != 0 || gamma->view_offs % 16 != 0
+            || residual->ne[2] != 1 || residual->ne[3] != 1 || block->ne[2] != 1 || block->ne[3] != 1
+            || inject->ne[2] != 1 || inject->ne[3] != 1 || gamma->ne[2] != 1 || gamma->ne[3] != 1
+            || !tsg_hc_read::supported(graph_backend(g)) || inkling_backend() == nullptr)
+            return false;
+
+        ggml_tensor* node = inkling_node(g, prefill_norm_kind, GGML_TYPE_F32, width, rows * 2, 1, 1,
+            { residual, block, inject, gamma }, static_cast<int>(rows), 0, 0, 0, fp[0]);
+        g->inkling_descs.back().cuda_compute = tsg_hc_read::compute;
+        ggml_tensor* streams = ggml_view_2d(g->ctx, node, width, rows, node->nb[1], 0);
+        ggml_tensor* normalized = ggml_view_2d(g->ctx, node, width, rows, node->nb[1], rows * node->nb[1]);
+        g->hc_prefill_norms.emplace(streams, TsgGraph::HcPrefillNorm{gamma, normalized, fp[0]});
+        results = { streams };
+        return true;
+    }
+
     bool try_serve_hc_read(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
                            const float* fp, int nfp, std::vector<ggml_tensor*>& results)
     {
@@ -2265,6 +2428,57 @@ namespace
         results = { ggml_view_2d(g->ctx, node, hidden, rows, hidden * sizeof(float), 0),
             ggml_view_2d(g->ctx, node, groups, rows, groups * sizeof(float), inject_offset * sizeof(float)) };
         return true;
+    }
+
+    void plan_hc_up_gemv(TsgGraph* g, ggml_tensor* mixed, ggml_tensor* norm, ggml_tensor* gates,
+                         std::int64_t n, std::int64_t streams)
+    {
+        using namespace tsg_hc_read;
+        if (g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || n != hidden || streams != groups) return;
+        static const bool enabled = [] {
+            const char* opt = std::getenv("TS_GGML_CUDA_HC_UP_GEMV");
+            return opt != nullptr && std::strcmp(opt, "1") == 0;
+        }();
+        if (!enabled) return;
+
+        const auto vector = [](const ggml_tensor* t, int n) {
+            return f32_contiguous(t) && t->ne[0] == n && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1;
+        };
+        if (!vector(norm, width) || !vector(gates, width)) return;
+        // Row-invariant decode wraps the one-row product in a reshape with the same extents.
+        if (gates->op == GGML_OP_RESHAPE) gates = gates->src[0];
+        if (!vector(gates, width) || gates->op != GGML_OP_MUL_MAT ||
+            ggml_prec_get_acc(gates) != GGML_PREC_UNDEFINED || ggml_prec_get_src(gates, 0) != GGML_PREC_UNDEFINED ||
+            ggml_prec_get_src(gates, 1) != GGML_PREC_UNDEFINED)
+            return;
+        ggml_tensor* weights = gates->src[0];
+        ggml_tensor* lo = gates->src[1];
+        if (!vector(lo, rank) || lo->view_offs % (2 * sizeof(float)) != 0 ||
+            weights->type != GGML_TYPE_BF16 || !ggml_is_contiguous(weights) ||
+            weights->ne[0] != rank || weights->ne[1] != width || weights->ne[2] != 1 || weights->ne[3] != 1 ||
+            weights->view_offs % (2 * sizeof(ggml_bf16_t)) != 0)
+            return;
+        g->hc_up_gemvs.push_back({mixed, norm, weights, lo});
+    }
+
+    void lower_hc_up_gemvs(TsgGraph* g)
+    {
+        using namespace tsg_hc_read;
+        // Segmented graphs execute on ggml directly. Decide once all segments have been recorded.
+        if (g->hc_up_gemvs.empty() || !g->host_moe.empty() || !g->tp_partials.empty() || g->dit_regions > 0 ||
+            g->wide_token_products || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            !tsg_hc_read::supported(graph_backend(g)) || inkling_backend() == nullptr)
+            return;
+        for (const auto& [mixed, norm, weights, lo] : g->hc_up_gemvs)
+        {
+            auto* fused = inkling_node(g, up_gemv_kind, GGML_TYPE_F32, hidden, 1, 1, 1, {norm, weights, lo});
+            g->inkling_descs.back().cuda_compute = tsg_hc_read::compute;
+            // Preserve the existing result's identity for its consumers and replace only the operation.
+            mixed->op = fused->op;
+            std::memcpy(mixed->op_params, fused->op_params, sizeof(mixed->op_params));
+            std::copy_n(fused->src, GGML_MAX_SRC, mixed->src);
+        }
+        g->hc_up_gemvs.clear();
     }
 
     // TS_GDN_DECODE_BATCH=0 runs the batched delta-net decode regions as their per-sequence ops (measuring, bisecting).
@@ -2343,8 +2557,10 @@ namespace
             ip[0] < 0 || ip[0] > 1 || !std::isfinite(fp[0]) || fp[0] <= 0.0f)
             return false;
         const bool prefill = nip == 2;
-        if (prefill ? ip[1] != 1 : !g->replayable) return false;
-        const int max_rows = prefill ? TSG_GDN_PREFILL_MAX_SEQUENCES * TSG_GDN_PREFILL_MAX_TOKENS : TSG_GDN_BATCH_MAX;
+        const bool packed_prefill = prefill && ip[1] == 2;
+        if (prefill ? ip[1] != 1 && !packed_prefill : !g->replayable) return false;
+        const int max_rows = packed_prefill ? 4096 :
+            (prefill ? TSG_GDN_PREFILL_MAX_SEQUENCES * TSG_GDN_PREFILL_MAX_TOKENS : TSG_GDN_BATCH_MAX);
         static const bool enabled = [] {
             const char* e = std::getenv("TS_GGML_CUDA_GDN_GATED_NORM");
             return e != nullptr && std::strcmp(e, "1") == 0;
@@ -2355,11 +2571,11 @@ namespace
             scores->ne[0] != 128 || scores->ne[1] < 1 || scores->ne[1] > 64 ||
             scores->ne[2] < 2 || scores->ne[2] > max_rows || scores->ne[3] != 1 ||
             ggml_nelements(weight) != 128 || !ggml_are_same_shape(scores, gate) || gate->nb[0] != sizeof(float) ||
-            (prefill && !ggml_is_contiguous(gate)) ||
+            (prefill && !packed_prefill && !ggml_is_contiguous(gate)) ||
             (gate->view_offs | gate->nb[1] | gate->nb[2]) % 16 != 0)
             return false;
         auto* out = inkling_node(g, TSG_GDN_DECODE_OUTPUT_NORM, GGML_TYPE_F32, 128, scores->ne[1], scores->ne[2], 1,
-            { scores, gate, weight }, static_cast<int>(ip[0]), 0, 0, 0, fp[0]);
+            { scores, gate, weight }, static_cast<int>(ip[0]), packed_prefill ? 1 : 0, 0, 0, fp[0]);
         g->inkling_descs.back().cuda_compute = tsg_gdn_cuda_compute;
         results = { out };
         return true;
@@ -2425,6 +2641,44 @@ namespace
         desc.cuda_compute = tsg_gdn_cuda_compute;
         desc.object = &g->gdn_batches.back();
         results = { out };
+        return true;
+    }
+
+    bool try_serve_prefill_causal_conv(TsgGraph* g, int kind, const int* s, int ns, int nip, int nfp,
+                                       const std::int64_t* ip, const float* fp, std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_PREFILL_CAUSAL_CONV_SILU || ns != 3 || nip != nfp || nip > 1 ||
+            g_backend_type != BACKEND_TYPE_CUDA || g->replayable ||
+            !g->host_moe.empty() || !g->tp_partials.empty() || inkling_backend() == nullptr) return false;
+        ggml_tensor* input = node_at(g, s[0]);
+        ggml_tensor* history = node_at(g, s[1]);
+        ggml_tensor* weight = node_at(g, s[2]);
+        if (input == nullptr || input->type != GGML_TYPE_F32 || input->ne[2] != 1 || input->ne[3] != 1 ||
+            input->nb[0] != sizeof(float) || input->nb[1] % sizeof(float) != 0 ||
+            !f32_contiguous(history) || !f32_contiguous(weight)) return false;
+        const auto channels = input->ne[0], rows = input->ne[1], taps = weight->ne[0];
+        if (rows <= 16 || rows > 65535 || channels <= 0 || channels > INT_MAX ||
+            input->nb[1] < channels * sizeof(float) ||
+            (taps != 2 && taps != 3 && taps != 4 && taps != 5 && taps != 7 && taps != 9 && taps != 15) ||
+            weight->ne[1] != channels || weight->ne[2] != 1 || weight->ne[3] != 1 ||
+            history->ne[0] != taps - 1 || history->ne[1] != channels ||
+            history->ne[2] != 1 || history->ne[3] != 1) return false;
+        constexpr int head_width = TSG_GDN_PREFILL_STATE_WIDTH;
+        const std::int64_t normalized_heads = nip == 1 ? ip[0] : 0;
+        if (nip == 1 && (normalized_heads < 1 || normalized_heads >= channels / head_width ||
+            channels % head_width != 0 || (taps != 3 && taps != 4) || !std::isfinite(fp[0]) || fp[0] <= 0)) return false;
+        auto* out = inkling_node(g, TSG_PREFILL_CAUSAL_CONV_SILU, GGML_TYPE_F32, channels, rows + taps - 1, 1, 1,
+            { input, history, weight }, static_cast<int>(normalized_heads), 0, 0, 0, nfp ? fp[0] : 0.0f);
+        g->inkling_descs.back().cuda_compute = tsg_prefill_causal_conv_silu_cuda_compute;
+        const auto normalized_width = head_width * normalized_heads;
+        const auto remainder = channels - normalized_width;
+        results = {
+            ggml_view_2d(g->ctx, out, remainder, rows, remainder * sizeof(float), normalized_width * rows * sizeof(float)),
+            ggml_view_2d(g->ctx, out, taps - 1, channels, (taps - 1) * sizeof(float), channels * rows * sizeof(float)),
+        };
+        if (normalized_heads > 0)
+            results.push_back(ggml_view_3d(g->ctx, out, head_width, normalized_heads, rows, head_width * sizeof(float),
+                normalized_width * sizeof(float), 0));
         return true;
     }
 
@@ -3285,12 +3539,15 @@ namespace
             ggml_tensor* mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n, hc, T), ggml_reshape_3d(ctx, gates, n, hc, T),
                                                         1.0f / static_cast<float>(hc));
             if (!ggml_backend_supports_op(graph_backend(g), mixed)) return false;
+#if defined(TSG_GGML_USE_CUDA)
+            plan_hc_up_gemv(g, mixed, xn, gates, n, hc);
+#endif
             results = { mixed };
             return true;
         }
         // the residual streams [hc * n, T], the block output [n, T] and the read's inject before its 1/hc scale [hc, T];
         // ip n, hc. stream_c += out * 2 * sigmoid(inject_c / hc).
-        if (ns != 3 && ns != 5) return false;
+        if (ns < 3 || ns > 5) return false;
         ggml_tensor* res = node_at(g, s[0]);
         ggml_tensor* b = node_at(g, s[1]);
         ggml_tensor* inject = node_at(g, s[2]);
@@ -3832,6 +4089,51 @@ namespace
         }
     }
 
+#if defined(TSG_GGML_USE_CUDA)
+    // Wide BF16 matmuls on NVIDIA already round their F32 activation to BF16 in cuBLAS lowering.
+    // When several projections read the same rows, share that conversion in the graph allocator.
+    void share_prefill_bf16_inputs(TsgGraph* g)
+    {
+        const char* option = std::getenv("TS_GGML_CUDA_SHARE_PREFILL_BF16_CAST");
+        if (option == nullptr || std::strcmp(option, "1") != 0 || g->replayable || g->wide_token_products ||
+            !g->host_moe.empty() || !g->tp_partials.empty() || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") != nullptr || !tsg_dsv4_cuda_supports_native_bf16(graph_backend(g)))
+            return;
+
+        struct Products { ggml_tensor* first = nullptr; ggml_tensor* narrowed = nullptr; };
+        std::unordered_map<ggml_tensor*, Products> inputs;
+        for (ggml_tensor* node : g->nodes)
+        {
+            if (node == nullptr || node->op != GGML_OP_MUL_MAT || ggml_prec_get_acc(node) != GGML_PREC_UNDEFINED ||
+                ggml_prec_get_src(node, 0) != GGML_PREC_UNDEFINED || ggml_prec_get_src(node, 1) != GGML_PREC_UNDEFINED ||
+                ggml_get_op_params_i32(node, 1) != GGML_HINT_NONE)
+                continue;
+            ggml_tensor* w = node->src[0];
+            ggml_tensor* x = node->src[1];
+            if (w->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_F32 || x->ne[1] < 128 ||
+                w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
+                !ggml_is_contiguous(w) || !ggml_is_contiguous(x))
+                continue;
+
+            auto& pair = inputs[x];
+            if (pair.first == nullptr)
+            {
+                pair.first = node;
+                continue;
+            }
+            if (pair.first == node) continue;
+            if (pair.narrowed == nullptr)
+            {
+                auto* cast = ggml_cast(g->ctx, x, GGML_TYPE_BF16);
+                if (!ggml_backend_supports_op(graph_backend(g), cast)) continue;
+                pair.narrowed = cast;
+                pair.first->src[1] = cast;
+            }
+            node->src[1] = pair.narrowed;
+        }
+    }
+#endif
+
     bool build(TsgGraph* g)
     {
         g->graph = ggml_new_graph_custom(g->ctx, graph_slots(g->max_nodes), false);
@@ -3839,6 +4141,8 @@ namespace
         if (g->serving >= 0 || !g->open_regions.empty()) { set_last_error("graph builder: a fused region is still open."); return false; }
 #if defined(TSG_GGML_USE_CUDA)
         if (!g->shared_expert_forks.empty()) { set_last_error("graph builder: a shared expert fork has no join."); return false; }
+        lower_hc_up_gemvs(g);
+        share_prefill_bf16_inputs(g);
         // The batched recurrent kernels reference their histories through descriptors. Keep those
         // leaves live even when no ordinary graph operand needs them. The graph allocator then
         // places small histories and histories whose persistent device allocation was declined.
@@ -4455,6 +4759,50 @@ TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int 
 // for INPUT leaves (or replace a leaf's host pointer for this run when it lives in compute memory).
 namespace
 {
+#if defined(TSG_GGML_USE_METAL)
+    void fill_causal_mask_rows(std::uint16_t* dest, std::size_t width, std::size_t first, std::size_t count, const CausalMask& mask)
+    {
+        const std::size_t floor = std::min(static_cast<std::size_t>(mask.floor), width);
+        for (std::size_t i = 0; i < count; i++, dest += width)
+        {
+            const std::size_t open = (static_cast<std::size_t>(mask.start) + first + i + 1) / mask.block_size;
+            const std::size_t end = std::clamp(open, floor, width);
+            std::fill_n(dest, floor, std::uint16_t(0xfc00));
+            std::fill(dest + floor, dest + end, std::uint16_t(0));
+            std::fill(dest + end, dest + width, std::uint16_t(0xfc00));
+        }
+    }
+
+    void upload_metal_causal_mask(ggml_backend_t backend, const CausalMask& mask)
+    {
+        static std::atomic<bool> device_failed{false};
+        const char* option = std::getenv("TS_GGML_METAL_CAUSAL_MASK_DEVICE");
+        if (!device_failed && (option == nullptr || std::strcmp(option, "0") != 0))
+        {
+            if (tsm::causal_mask_encode(backend, mask.tensor, mask.start, mask.floor, mask.block_size)) return;
+            if (!device_failed.exchange(true))
+                std::fprintf(stderr, "[Metal] Causal mask kernel unavailable. Filling subsequent masks on the host.\n");
+            clear_last_error();
+        }
+
+        const std::size_t width = mask.tensor->ne[0], rows = mask.tensor->ne[1];
+        if (ggml_backend_buffer_is_host(mask.tensor->buffer))
+        {
+            fill_causal_mask_rows(static_cast<std::uint16_t*>(mask.tensor->data), width, 0, rows, mask);
+            return;
+        }
+        const std::size_t row_bytes = width * sizeof(std::uint16_t);
+        const std::size_t batch = std::min(rows, std::max<std::size_t>(1, (1 << 20) / row_bytes));
+        std::vector<std::uint16_t> host(width * batch);
+        for (std::size_t first = 0; first < rows; first += batch)
+        {
+            const std::size_t count = std::min(batch, rows - first);
+            fill_causal_mask_rows(host.data(), width, first, count, mask);
+            ggml_backend_tensor_set(mask.tensor, host.data(), first * row_bytes, count * row_bytes);
+        }
+    }
+#endif
+
     // Leaves living in compute memory are uploaded every run, weights included: the allocator may reuse an input's
     // memory after its last use within the graph. A leaf nothing in the graph reads (the trace may emit more than the
     // outputs and effects need) has no memory. Then the step's inputs.
@@ -4521,7 +4869,24 @@ namespace
             }
         }
 #endif
+#if defined(TSG_GGML_USE_METAL)
+        if (g_backend_type == BACKEND_TYPE_METAL)
+            for (const CausalMask& mask : g->causal_masks)
+            {
+                if (mask.tensor->buffer == nullptr) continue;
+                upload_metal_causal_mask(graph_backend(g), mask);
+            }
+#endif
     }
+}
+
+TSG_EXPORT int TSGgml_GraphMetalCausalMasksSupported()
+{
+#if defined(TSG_GGML_USE_METAL)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 // Structural F16 inputs, six ints each: node, width, rows, start, floor, tokens per key.
@@ -4533,9 +4898,19 @@ TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count
         if (g == nullptr || count < 0 || (count > 0 && specs == nullptr))
             throw std::runtime_error("graph builder: invalid causal mask descriptors");
         g->causal_masks.clear();
-        if (count == 0) return 1;
 #if defined(TSG_GGML_USE_CUDA)
-        if (g_backend_type == BACKEND_TYPE_CUDA && static_cast<std::size_t>(count) <= g->leaves.size())
+        for (const auto& pair : g->causal_indexers) pair.second->i2 = 0;
+#endif
+        if (count == 0) return 1;
+#if defined(TSG_GGML_USE_CUDA) || defined(TSG_GGML_USE_METAL)
+        bool supported = false;
+#if defined(TSG_GGML_USE_CUDA)
+        supported |= g_backend_type == BACKEND_TYPE_CUDA;
+#endif
+#if defined(TSG_GGML_USE_METAL)
+        supported |= g_backend_type == BACKEND_TYPE_METAL;
+#endif
+        if (supported && static_cast<std::size_t>(count) <= g->leaves.size())
         {
             for (int i = 0; i < count; i++, specs += 6)
             {
@@ -4546,13 +4921,23 @@ TSG_EXPORT int TSGgml_GraphCausalMasks(void* handle, const int* specs, int count
                     || t->type != GGML_TYPE_F16 || !ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1
                     || specs[1] < 1 || specs[2] < 1 || t->ne[0] != specs[1] || t->ne[1] != specs[2]
                     || specs[3] < 0 || specs[4] < 0 || block_size < 1)
-                    throw std::runtime_error("graph builder: invalid CUDA causal mask input");
+                    throw std::runtime_error("graph builder: invalid structural causal mask input");
                 g->causal_masks.push_back({ t, specs[3], specs[4], block_size });
             }
+#if defined(TSG_GGML_USE_CUDA)
+            for (const CausalMask& mask : g->causal_masks)
+                for (const auto& [tensor, desc] : g->causal_indexers)
+                    if (mask.tensor == tensor)
+                    {
+                        desc->i0 = mask.start;
+                        desc->i1 = mask.floor;
+                        desc->i2 = mask.block_size;
+                    }
+#endif
             return 1;
         }
 #endif
-        throw std::runtime_error("graph builder: structural causal masks require GGML CUDA");
+        throw std::runtime_error("graph builder: structural causal masks require GGML CUDA or Metal");
     }
     catch (const std::exception& ex)
     {
@@ -4603,6 +4988,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             return 0;
         }
         if (g->runs < kCudaCheckedRuns && !cuda_run_has_room()) return 0;
+        if (g->runs == 0) prepare_result_stage(g);
         g->runs++;
 
         // Device work queued by earlier calls may still read or write these host buffers.
@@ -4702,22 +5088,15 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             return 0;
         }
         bool host_results = false;
-        for (const Output& o : g->outputs)
-            if (o.data != nullptr)
-            {
-                ggml_backend_tensor_get_async(graph_backend(g), o.tensor, o.data, 0, o.bytes);
-                host_results = true;
-            }
-        for (GreedyHead& h : g->greedy)
-            if (h.out != nullptr)
-            {
-                ggml_backend_tensor_get_async(graph_backend(g), h.ids, h.host_ids.data(), 0, h.host_ids.size() * sizeof(std::int32_t));
-                ggml_backend_tensor_get_async(graph_backend(g), h.values, h.host_values.data(), 0, h.host_values.size() * sizeof(float));
-                ggml_backend_tensor_get_async(graph_backend(g), h.sums, h.host_sums.data(), 0, h.host_sums.size() * sizeof(float));
-                host_results = true;
-            }
+        std::size_t result_offset = 0;
+        for_each_result(g, [&](const ggml_tensor* tensor, void* data, std::size_t bytes) {
+            void* target = g->result_stage != nullptr ? g->result_stage + result_offset : data;
+            ggml_backend_tensor_get_async(graph_backend(g), tensor, target, 0, bytes);
+            result_offset += bytes;
+            host_results = true;
+        });
         for (const Leaf& leaf : g->leaves)
-            if (leaf.role == LEAF_STATE && leaf.uploaded && leaf.data != nullptr && leaf.tensor->buffer != nullptr)
+            if (downloads_state(leaf))
             {
                 ggml_backend_tensor_get_async(graph_backend(g), leaf.tensor, leaf.data, 0, leaf.bytes);
                 host_results = true;
@@ -4731,6 +5110,14 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             return 1;
         }
         sync_backend(graph_backend(g));
+        if (g->result_stage != nullptr)
+        {
+            result_offset = 0;
+            for_each_result(g, [&](const ggml_tensor*, void* data, std::size_t bytes) {
+                std::memcpy(data, g->result_stage + result_offset, bytes);
+                result_offset += bytes;
+            });
+        }
         int_outputs_to_float(g);
         resolve_greedy_heads(g, false);
         clear_last_error();
@@ -4855,6 +5242,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_inkling_stage(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_shared_expert_overlap(g, kind, srcs, nsrc, in_graph)
             || try_serve_hc_read(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
+            || try_serve_hc_prefill_norm(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_hc_scatter(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_batched_dense_decode_attention(g, kind, srcs, nsrc, fp, nfp, in_graph)
             || try_serve_batched_qsa_keys(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
@@ -4863,6 +5251,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_gdn_output_norm(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_ple_uva(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_ple_conv(g, kind, srcs, nsrc, ip, nip, in_graph)
+            || try_serve_prefill_causal_conv(g, kind, srcs, nsrc, nip, nfp, ip, fp, in_graph)
             || try_serve_gdn_prefill_scans(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_gdn_decode(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph))
         {

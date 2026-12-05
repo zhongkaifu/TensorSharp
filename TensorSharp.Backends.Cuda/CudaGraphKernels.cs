@@ -18,8 +18,8 @@ namespace TensorSharp.Cuda
         public const string PtxFileName = "tensorsharp_graph_kernels.ptx";
         public const string CapsKernelName = "ts_graph_caps";
 
-        /// <summary>TS_GRAPH_KERNELS_VERSION in tensorsharp_graph_kernels.cu: bump both together whenever a
-        /// kernel is added or changes its signature.</summary>
+        /// <summary>TS_GRAPH_KERNELS_VERSION in tensorsharp_graph_kernels.cu. Bump both for changes to the
+        /// required kernel interface. Optional kernels are probed by name.</summary>
         public const int CurrentVersion = 39;
 
         private readonly IntPtr _gatedDeltaNet, _gatedDeltaNetRows4, _gatedDeltaNetScan4, _gatedDeltaNetScan4Kda, _gdnCommit, _softplus, _sqrt, _topk, _topkWide, _argmaxPart, _argmaxMerge, _topkFewPart, _topkFewMerge, _getRows, _getRowsF16, _setRows, _lightningIndexer, _topkMask, _maskCells, _sumRows, _smallMatvec, _countRoutes, _binaryBcast, _hcNorm, _hcPartials, _hcPostPartials, _hcApply, _scaleSilu, _hcGateMix, _hcScatter, _f16ToF32, _f32ToF16, _routeSplit, _waitAdd, _stageCopy, _ssmConv, _ssmScan, _deltaNetPrep, _deltaNetPrepTiled, _gatedRmsNorm, _addRmsNorm, _addRmsNormReg, _sigmoidGate, _repackQ6kTiled, _ropeStrided, _sharedGate, _qsaScores, _qsaSelect, _qsaAttention, _qsaStorePool, _attnPrep, _ringAttn64, _ringAttn128, _ringAttnCombine, _setRowsQ8, _q8ToF32, _dflashConv, _geluErf, _q8WeightToF32;
@@ -28,10 +28,13 @@ namespace TensorSharp.Cuda
         private readonly IntPtr[] _gemmQ4k = new IntPtr[4];
         private readonly IntPtr[] _gemmQ6k = new IntPtr[4];
         private readonly IntPtr _setRowsHeads;
+        private readonly IntPtr _moeWeightedReduce, _moeWeightedReduceIndexed;
         private readonly IntPtr _gdnScanSeqs, _gdnScanSeqsKda;
         private readonly IntPtr _deltaNetPrepSeqs, _gatedRmsNormSeqs, _cacheRowsSeqs, _deltaNetPrepSeqs2, _attnPrepSeqs;
         private readonly IntPtr _gdn8, _gdn8Scan, _gdn8ScanKda, _gdn8ScanSeqs, _gdn8ScanSeqsKda, _gdn8Commit;
         private readonly IntPtr _ringAttnLanes64, _ringAttnLanes128;
+        private readonly IntPtr _qsaPairAttention, _qsaCoalescedAttention, _qsaSelect512, _qsaTiledScores, _qsaWideTiledScores;
+        private readonly IntPtr _hcScatterNorm;
         private readonly int _multiprocessors;
 
         private CudaGraphKernels(CudaModule module) : base(module, CapsKernelName, CurrentVersion)
@@ -103,6 +106,10 @@ namespace TensorSharp.Cuda
             _smallMatvec = module.GetFunction("ts_graph_small_matvec_f32");
             _countRoutes = module.GetFunction("ts_graph_count_routes");
             _binaryBcast = module.GetFunction("ts_graph_binary_bcast_f32");
+            try { _moeWeightedReduce = module.GetFunction("ts_graph_moe_weighted_reduce_f32"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _moeWeightedReduce = IntPtr.Zero; }
+            try { _moeWeightedReduceIndexed = module.GetFunction("ts_graph_moe_weighted_reduce_indexed_f32"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _moeWeightedReduceIndexed = IntPtr.Zero; }
             _hcNorm = module.GetFunction("ts_graph_hc_norm_f32");
             _hcPartials = module.GetFunction("ts_graph_hc_partials_f32");
             _hcPostPartials = module.GetFunction("ts_graph_hc_post_partials_f32");
@@ -181,6 +188,22 @@ namespace TensorSharp.Cuda
                 _qsaSelect = module.GetFunction("ts_graph_qsa_select_i32");
                 _qsaAttention = module.GetFunction("ts_graph_qsa_attn_mma_f16_d256");
                 TakesQsaAttention = true;
+                try { _qsaPairAttention = module.GetFunction("ts_graph_qsa_attn_pair_f16_d256"); }
+                catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaPairAttention = IntPtr.Zero; }
+                CudaDriverApi.cuDeviceGetAttribute(out int computeMajor, CudaDriverApi.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device).ThrowOnError();
+                if (computeMajor == 12)
+                {
+                    try { _qsaCoalescedAttention = module.GetFunction("ts_graph_qsa_attn_coalesced_f16_d256"); }
+                    catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaCoalescedAttention = IntPtr.Zero; }
+                    try { _qsaWideTiledScores = module.GetFunction("ts_graph_qsa_scores_wide_tiled_f32"); }
+                    catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaWideTiledScores = IntPtr.Zero; }
+                    try { _hcScatterNorm = module.GetFunction("ts_graph_hc_scatter_norm_f32"); }
+                    catch (CudaException ex) when (ex.ErrorCode == 500) { _hcScatterNorm = IntPtr.Zero; }
+                }
+                try { _qsaSelect512 = module.GetFunction("ts_graph_qsa_select_512_i32"); }
+                catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaSelect512 = IntPtr.Zero; }
+                try { _qsaTiledScores = module.GetFunction("ts_graph_qsa_scores_tiled_f32"); }
+                catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaTiledScores = IntPtr.Zero; }
                 // A block drafter's ring attention on the tensor cores (sm_80 as well).
                 _ringAttn64 = module.GetFunction("ts_graph_ring_attn_f16_d64");
                 _ringAttn128 = module.GetFunction("ts_graph_ring_attn_f16_d128");
@@ -291,6 +314,20 @@ namespace TensorSharp.Cuda
         /// and <see cref="LaunchQsaAttention"/>, whose sm_80 body is in it).</summary>
         public bool TakesQsaAttention { get; }
 
+        /// <summary>Whether this architecture and loaded image have the paired-query prompt kernel.</summary>
+        public bool TakesQsaPairAttention => _qsaPairAttention != IntPtr.Zero;
+
+        /// <summary>Whether this SM12x image provides coalesced K/V staging for independent prompt rows.</summary>
+        public bool TakesQsaCoalescedAttention => _qsaCoalescedAttention != IntPtr.Zero;
+
+        /// <summary>Whether the loaded image has the exact wide-prompt selector.</summary>
+        public bool TakesQsaExactTopK => _qsaSelect512 != IntPtr.Zero;
+
+        /// <summary>Whether the loaded image has the tiled FP32 prefill scorer.</summary>
+        public bool TakesQsaTiledScores => _qsaTiledScores != IntPtr.Zero;
+
+        internal bool TakesQsaWideTiledScores => _qsaWideTiledScores != IntPtr.Zero;
+
         /// <summary>The head width <see cref="LaunchQsaAttention"/> takes, and the query heads of a KV head (the rows of its
         /// 16-row mma tile).</summary>
         public const int QsaAttentionHeadDim = 256, QsaAttentionMaxGroup = 16;
@@ -309,6 +346,25 @@ namespace TensorSharp.Cuda
                 (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
+        /// <summary>Reuse FP32 query rows and their F16 pooled keys across a prefill tile. Each score keeps
+        /// the legacy scorer's accumulation order and row visibility.</summary>
+        public bool TryLaunchQsaTiledScores(IntPtr q, IntPtr cache, long cachePitch, IntPtr positions, IntPtr output, float weight,
+            int d, int heads, int rows, int pools, int ratio, IntPtr stream)
+            => TryLaunchQsaTiledScores(q, cache, cachePitch, positions, output, weight, d, heads, rows, pools, ratio, stream, wideTiles: true);
+
+        internal bool TryLaunchQsaTiledScores(IntPtr q, IntPtr cache, long cachePitch, IntPtr positions, IntPtr output, float weight,
+            int d, int heads, int rows, int pools, int ratio, IntPtr stream, bool wideTiles)
+        {
+            if (!TakesQsaTiledScores || d != 128 || heads != 4 || rows < 32 || pools < 512 || ratio != 4)
+                return false;
+            bool wide = wideTiles && TakesQsaWideTiledScores && rows >= 256 && pools >= 4096;
+            int keysPerTile = wide ? 64 : 32;
+            void** args = stackalloc void*[] { &q, &cache, &cachePitch, &positions, &output, &weight, &pools, &ratio, &rows };
+            CudaDriverApi.cuLaunchKernel(wide ? _qsaWideTiledScores : _qsaTiledScores, (uint)((pools - 1) / keysPerTile + 1), (uint)((rows - 1) / 4 + 1), 1,
+                256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+            return true;
+        }
+
         /// <summary>A QSA region's selection from its scores [rows][pools]: each row's attended cells, ascending, into
         /// cells [rows][<paramref name="cellStride"/>] (at least <see cref="QsaCellStride"/>) and their number into count [rows].</summary>
         public void LaunchQsaSelect(IntPtr scores, IntPtr positions, IntPtr cells, IntPtr count, int rows, int pools, int ratio, int picks,
@@ -318,14 +374,43 @@ namespace TensorSharp.Cuda
             CudaDriverApi.cuLaunchKernel(_qsaSelect, (uint)rows, 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
+        /// <summary>Run the exact coarse/refined TopK and cell expansion for wide prompts of 512 four-cell picks.</summary>
+        public bool TryLaunchQsaExactTopK(IntPtr scores, IntPtr positions, IntPtr cells, IntPtr count, int rows, int pools, int window,
+            int ratio, int picks, int cellStride, IntPtr stream)
+        {
+            if (!TakesQsaExactTopK || ratio != 4 || picks != 512 || rows < 256 || pools < 4096 || (long)rows * pools < 16 * 1024 * 1024)
+                return false;
+            void** args = stackalloc void*[] { &scores, &positions, &cells, &count, &pools, &window, &cellStride };
+            CudaDriverApi.cuLaunchKernel(_qsaSelect512, (uint)rows, 1, 1, 512, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+            return true;
+        }
+
         /// <summary>A QSA region's prompt rows over their selected cells on the tensor cores: q [rows][heads][256] F32 (16-byte
         /// aligned), the head-first F16 caches k, v [kvHeads][cap][256], the cells and counts <see cref="LaunchQsaSelect"/>
         /// wrote; out [rows][heads][256] F32. heads / kvHeads &lt;= <see cref="QsaAttentionMaxGroup"/>.</summary>
         public void LaunchQsaAttention(IntPtr q, IntPtr k, IntPtr v, IntPtr cells, IntPtr count, IntPtr output, int cap, int rows, int heads,
             int kvHeads, float scale, int cellStride, IntPtr stream)
+            => LaunchQsaAttention(q, k, v, cells, count, output, cap, rows, heads, kvHeads, scale, cellStride, stream, coalesced: false);
+
+        internal void LaunchQsaAttention(IntPtr q, IntPtr k, IntPtr v, IntPtr cells, IntPtr count, IntPtr output, int cap, int rows, int heads,
+            int kvHeads, float scale, int cellStride, IntPtr stream, bool coalesced)
         {
+            IntPtr kernel = coalesced && TakesQsaCoalescedAttention ? _qsaCoalescedAttention : _qsaAttention;
             void** args = stackalloc void*[] { &q, &k, &v, &cells, &count, &output, &cap, &heads, &kvHeads, &scale, &cellStride };
-            CudaDriverApi.cuLaunchKernel(_qsaAttention, (uint)kvHeads, (uint)rows, 1, 128, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+            CudaDriverApi.cuLaunchKernel(kernel, (uint)kvHeads, (uint)rows, 1, 128, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        /// <summary>Attend pairs of prompt rows with eight query heads per KV head. The sorted cell lists hold complete
+        /// four-cell blocks followed by their causal tail. Both rows keep their own softmax and output.</summary>
+        public bool TryLaunchQsaPairAttention(IntPtr q, IntPtr k, IntPtr v, IntPtr cells, IntPtr count, IntPtr output, int cap,
+            int rows, int heads, int kvHeads, float scale, int cellStride, int ratio, IntPtr stream)
+        {
+            if (!TakesQsaPairAttention || ratio != 4 || rows < 2 || kvHeads < 1 || heads != 8L * kvHeads)
+                return false;
+            void** args = stackalloc void*[] { &q, &k, &v, &cells, &count, &output, &cap, &heads, &kvHeads, &scale, &cellStride, &rows };
+            CudaDriverApi.cuLaunchKernel(_qsaPairAttention, (uint)kvHeads, (uint)((rows - 1) / 2 + 1), 1, 128, 1, 1, 0, stream,
+                (IntPtr)args, IntPtr.Zero).ThrowOnError();
+            return true;
         }
 
         /// <summary>Whether this image runs <see cref="LaunchRingAttention"/> (its sm_80 bodies are in it).</summary>
@@ -895,6 +980,16 @@ namespace TensorSharp.Cuda
             CudaDriverApi.cuLaunchKernel(_hcNorm, (uint)(rows * hc), 1, 1, threads, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
+        internal bool TakesHcScatterNorm => _hcScatterNorm != IntPtr.Zero;
+
+        /// <summary>The prompt-width scatter and grouped norm with their F32 outputs and optional injection partials.</summary>
+        public void LaunchHcScatterNorm(IntPtr streamIn, IntPtr block, IntPtr inject, IntPtr output, IntPtr gamma, IntPtr norm,
+            IntPtr injW, IntPtr injPart, int rows, float eps, IntPtr stream)
+        {
+            void** args = stackalloc void*[] { &streamIn, &block, &inject, &gamma, &output, &norm, &injW, &injPart, &eps };
+            CudaDriverApi.cuLaunchKernel(_hcScatterNorm, (uint)(rows * 4), 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
         /// <summary>Slices of 256 values <see cref="LaunchHcPartials"/> and <see cref="LaunchHcApply"/> split a stream into, and the
         /// floats each slice's partials take.</summary>
         public const int HcSlice = 256, HcPartialFloats = 9;
@@ -1011,6 +1106,27 @@ namespace TensorSharp.Cuda
             long a0 = na[0], a1 = na[1], a2 = na[2], b0 = nb[0], b1 = nb[1], b2 = nb[2], b3 = nb[3];
             void** args = stackalloc void*[] { &a, &b, &output, &n, &a0, &a1, &a2, &b0, &b1, &b2, &b3, &op };
             CudaDriverApi.cuLaunchKernel(_binaryBcast, (uint)((n + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        public bool TakesMoeWeightedReduce => _moeWeightedReduce != IntPtr.Zero;
+        public bool TakesIndexedMoeWeightedReduce => TakesMoeWeightedReduce && _moeWeightedReduceIndexed != IntPtr.Zero;
+
+        public void LaunchMoeWeightedReduce(IntPtr down, IntPtr weights, IntPtr scales, IntPtr output, int width, int routes,
+            int rows, IntPtr stream)
+        {
+            const uint threads = 256;
+            void** args = stackalloc void*[] { &down, &weights, &scales, &output, &width, &routes, &rows };
+            CudaDriverApi.cuLaunchKernel(_moeWeightedReduce, (uint)(width - 1) / threads + 1, (uint)Math.Min(rows, 65535),
+                1, threads, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        public void LaunchIndexedMoeWeightedReduce(IntPtr down, IntPtr order, IntPtr weights, IntPtr scales, IntPtr output,
+            int width, int routes, int rows, IntPtr stream)
+        {
+            const uint threads = 256;
+            void** args = stackalloc void*[] { &down, &order, &weights, &scales, &output, &width, &routes, &rows };
+            CudaDriverApi.cuLaunchKernel(_moeWeightedReduceIndexed, (uint)(width - 1) / threads + 1, (uint)Math.Min(rows, 65535),
+                1, threads, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
         /// <summary>ggml_sqrt over <paramref name="n"/> contiguous floats.</summary>

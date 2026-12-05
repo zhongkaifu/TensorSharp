@@ -327,8 +327,11 @@ namespace TensorSharp.Models
         /// <summary>Entries of a slot's K array: the layers' caches, then the extra key caches.</summary>
         private int CacheEntries => TotalLayers + _extraCacheLayer.Length;
 
+        /// <summary>The layer a cache entry belongs to, including the extra key caches.</summary>
+        private int CacheLayer(int entry) => entry < TotalLayers ? entry : _extraCacheLayer[entry - TotalLayers];
+
         /// <summary>The stage an entry of a slot's caches lives on.</summary>
-        private int CacheStage(int entry) => StageOfLayer(entry < TotalLayers ? entry : _extraCacheLayer[entry - TotalLayers]);
+        private int CacheStage(int entry) => StageOfLayer(CacheLayer(entry));
 
         /// <summary>Entry <paramref name="entry"/>'s cache tensor for one rank at <paramref name="capacity"/> cells (null where
         /// it has none: a recurrent layer, another node's layer, an extra cache's value side).</summary>

@@ -90,6 +90,8 @@ namespace TensorSharp.Graph
         /// row; an executor lowers it to whatever gives exactly those ids (GGML: each row's top candidates on the device,
         /// the lowest id of the largest taken on the host, a row whose candidates all tie read in full).</summary>
         public bool GreedyIdOutputs { get; init; }
+        /// <summary>The draft chain can read its top candidates and their logits without a host scan of the full vocabulary.</summary>
+        public bool DeviceDraftTopK { get; init; }
         /// <summary>A greedy head (<see cref="GreedyIdOutputs"/>) may take a second source, an F32 [vocab] mask of -0 (kept) and
         /// -inf (suppressed) added to every row before the pick: the ids are then the host argmax over the logits with the
         /// suppressed tokens' set to -inf, as TokenSampler sets them.</summary>
@@ -111,8 +113,21 @@ namespace TensorSharp.Graph
         public bool BatchedDeltaNetPrefill { get; init; }
         /// <summary>Prefill scans can return all score rows for a single contiguous gated normalization.</summary>
         public bool FlatDeltaNetPrefill { get; init; }
+        /// <summary>One-shot prompt graphs can run <see cref="GraphFusion.PrefillCausalConvSilu"/>
+        /// directly on the activation rows and the preceding history.</summary>
+        public bool PrefillCausalConvSilu { get; init; }
+
+        /// <summary>Fuse a leading group of 128-wide L2 norms into one-shot causal convolution.</summary>
+        public bool PrefillCausalConvL2Norm { get; init; }
+
+        /// <summary>Read a recurrent prompt's four Q8_0 projections from one packed product.</summary>
+        public bool PackedDeltaNetPrefillProjection { get; init; }
+        /// <summary>Read every sequence's recurrent projections from one packed product over a prompt batch.</summary>
+        public bool PackedRaggedDeltaNetPrefillProjection { get; init; }
         /// <summary>One-shot QSA prefill can pass its selected cell list directly to the attention kernel.</summary>
         public bool SparsePrefillSelectedCells { get; init; }
+        /// <summary>The prefill indexer can read a strided view of complete F16 key pools in cache order.</summary>
+        public bool StridedPrefillIndexKeys { get; init; }
         /// <summary>A one-row QSA decode can give its selected cache rows to indexed flash attention.</summary>
         public bool SparseDecodeSelectedCells { get; init; }
         /// <summary>Runs <see cref="GraphFusion.PrefillRowJoin"/> as a single dispatch.</summary>
@@ -203,6 +218,9 @@ namespace TensorSharp.Graph
 
         /// <summary>Whether a decode hyper-connection scatter prepares normalization and injection for its next read.</summary>
         bool TakesDecodeHyperConnectionScatter(int rows, int hidden, int streams) => false;
+
+        /// <summary>Whether a prompt hyper-connection scatter can prepare its next F32 grouped normalization.</summary>
+        bool TakesPrefillHyperConnectionNorm(int rows, int hidden, int streams) => false;
 
         /// <summary>Whether a model's whole-forward graphs may hold their K/V caches in <paramref name="kvFormat"/> (a
         /// <see cref="GraphFormat"/>) with <paramref name="keyDim"/>-wide keys and <paramref name="valueDim"/>-wide values: F32 and

@@ -11,11 +11,15 @@ namespace tsg_hc_read
 {
     constexpr int kind = 96;
     constexpr int scatter_kind = 97;
+    constexpr int up_gemv_kind = 114;
+    constexpr int prefill_norm_kind = 120;
     constexpr int hidden = 2048;
     constexpr int groups = 4;
     constexpr int rank = 256;
     constexpr int max_rows = 16;
     constexpr int min_rows = 9;
+    constexpr int min_prefill_rows = 128;
+    constexpr int max_prefill_rows = 4096;
     constexpr int width = hidden * groups;
     constexpr int down_chunk = 256;
     constexpr int down_splits = width / down_chunk;

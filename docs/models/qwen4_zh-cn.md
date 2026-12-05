@@ -58,6 +58,9 @@ MAX_CONTEXT=32768 TENSORSHARP_HF_CACHE="$PWD/models/tensorsharp-cache" \
 `TENSORSHARP_QWEN4_SNAPSHOT` 指向本地 RadixArk 快照目录。这份预设也适用于
 [TensorAgent 无界面启动器](../../TensorAgent/README.md#on-the-desktop-macos-and-windows)。
 
+预设名称中的 NVFP4 指 ModelOpt 权重。Blackwell 预设和长上下文设置均使用 F16 KV 缓存。
+TensorSharp 的 `q4_0` KV 选项使用 GGML 的另一种分块量化格式。
+
 该快照首次加载会写入约 21 GB 的派生权重，官方 BF16 快照约需 46 GB。
 后续加载会复用缓存。可以将
 `TENSORSHARP_HF_CACHE` 指向有足够空间的可写目录，默认使用平台的本地应用数据目录下的
@@ -112,11 +115,80 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 - `TS_GGML_CUDA_SPARSE_PREFILL=1` 让执行器在符合条件的单卡 F16 KV 预填充中直接读取选中的单元。
   此路径复用原图的 QSA 选取结果及因果尾块。`TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` 在设备上生成
   执行图仍会读取的因果掩码，并跳过无人读取的掩码。
+- `TS_GGML_CUDA_QSA_PREFILL_TOP_K=1` 在符合条件的稀疏预填充中融合精确 TopK512 选块与可见
+  K/V 单元展开。触发条件为至少 256 个查询行、4,096 个分数列，且 FP32 分数矩阵达到 64 MiB。
+  临界分数相同时优先保留列号较小的候选。
 - `TS_GGML_CUDA_SPARSE_DECODE=1` 在符合条件的单流 F16 解码中，将选中的 KV 行索引交给 GGML CUDA。
   `TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE=1` 直接读取映射的 F16 池化键，索引得分仍使用 FP32。
+- `TS_GGML_CUDA_PREFILL_INDEX_BF16=1` 为符合条件的四头、128 维 QSA 预填充开启 Tensor Core 打分。
+  查询和索引键用 BF16，分数以 FP32 累加并交给 TopK。临界分数附近的选块可能随 BF16 舍入改变。
+- `TS_GGML_CUDA_PREFILL_INDEX_PIPELINE=1` 在符合条件的 SM120 设备上为 BF16 打分预取下一块键，
+  并行计算当前块。打分精度及 TopK 语义保持一致。Blackwell 长上下文预设默认开启此流水线。
 
-在 Blackwell 上处理最长 256K 的单流提示时，可在 NVFP4 快照预设后再用一个 `--config` 加载
-[长上下文设置](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)。
+在 32 GB 及以上显存的 Blackwell GPU 上处理最长 256K 的单流提示时，可在 NVFP4 快照预设后
+再用一个 `--config` 加载[长上下文设置](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)。
+该预设使用 4,096-token 预填充分块，融合 GDN 提示卷积与 Q/K 归一化，并让相邻的一对
+QSA 查询共享选中的 K/V 读取。该预设还开启 TopK512 选块与单元展开融合。符合条件的宽投影也会共享
+BF16 激活转换。
+
+SM12x 上的宽超连接预填充将同一行的流分组相邻调度，以复用缓存中的块输出；
+`TS_GGML_CUDA_HC_PREFILL_ROW_ORDER=0` 保留原有的发射顺序。至少 2,048 个池化键的单行 QSA
+解码连续读取每组四个键元素，并交错计算独立的索引头，同时保留 FP32 点积与归约顺序。
+`TS_GGML_CUDA_QSA_DECODE_TILE=0` 可恢复原有内核。
+
+GGML CUDA 可在写回残差流时准备下一次分组 F32 超连接归一化，适用于四个宽度为 2,048 的流和
+128 至 4,096 个提示行。复用时会核对残差、gamma 和 epsilon。SM12x 上，每个 KV 头对应八个查询头的
+稀疏预填充也会使用连续线程读取选中的 F16 单元。`TS_GGML_CUDA_HC_PREFILL_NORM=0` 和
+`TS_GGML_CUDA_QSA_PREFILL_COALESCED_KV=0` 可分别关闭这两项优化。
+
+使用 `--backend cuda` 时，如果 CUDA 图模块包含分块 QSA 打分内核，张量执行器会在满足条件的
+提示步骤中启用它。要求至少 32 个查询行、512 个池化键、四个宽度为 128 的索引头，且每组池化键
+对应四个单元。内核复用 FP32 查询和 F16 池化键，并保留 FP32 累加顺序和因果掩码。
+在 SM12x 上，至少 256 个查询行和 4,096 个池化键的预填充使用 64 键分块，八线程组沿用同一
+FP32 归约树。可用 `TS_CUDA_QSA_PREFILL_WIDE_TILES=0` 保留 32 键分块，或用
+`TS_CUDA_QSA_PREFILL_TILED_SCORES=0` 切回原有打分内核。
+
+使用支持 SM80 及以上架构的 Direct CUDA 图模块时，可以通过
+`TS_CUDA_QSA_PREFILL_PAIR=1` 让两个提示行共享选中的 F16 K/V 读取，要求每个 KV 头对应八个查询头。
+`TS_CUDA_QSA_PREFILL_TOP_K=1` 为每块四个单元、选取 512 块的稀疏预填充启用精确 TopK，
+要求至少 256 行、4,096 列，且分数矩阵达到 64 MiB。这两个选项只作用于稀疏预填充。
+
+Direct CUDA 在 SM12x 上用连续的线程读取选中的 F16 K/V 单元，适用于至少 32 行、每个 KV 头
+对应八个查询头的独立查询。SM120 上，内核在计算 softmax 时预取选中的值，同时保留原有的浮点转换和归约顺序。
+`TS_CUDA_QSA_PREFILL_COALESCED_KV=0` 可切回原有的读取方式。符合条件的 SM12x 提示步骤还可在分组 F32
+归一化中复用前一次超连接的残差计算。`TS_CUDA_HC_PREFILL_NORM=0` 会独立执行两个操作。
+
+Direct CUDA 在至少 32 行的步骤中复用专家路由的顺序以及 gate/up 投影共用的输入。在 Blackwell
+上，符合条件的 NVFP4 专家投影会批量量化激活，并通过 TMA 分组发射。gate/up 投影在聚集行相同
+时复用量化结果。符合条件的中等大小专家投影共享 split-K 发射，并保留各投影的归约顺序。连续存储的 F32
+专家输出在一个内核中按原顺序完成下投影缩放、路由权重乘法和求和。`TS_CUDA_NVFP4_GROUPED_REUSE_INPUT=0`
+和 `TS_CUDA_NVFP4_GROUPED_SHORT=0`
+可分别关闭量化复用和 split-K 分组。`TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0` 与
+`TS_CUDA_NVFP4_GROUPED_EXPERTS=0` 分别控制路由复用和分组投影。
+
+共享图执行器还会识别只供 `MoeWeightedReduce` 使用的私有专家投影。Direct CUDA 通过逆排列直接
+读取按专家排序的投影，省去完整的行重排，并保留按 token 路由顺序的加权累加。普通读取、共享输出
+或不支持的布局仍物化原有顺序。`TS_CUDA_MOE_SORTED_REDUCE=0` 可关闭此优化。该接口属于张量
+执行器，其他输出相同图区域的模型可以直接复用。
+
+对于常驻 NVFP4 权重的小批专家步骤，Direct CUDA 可直接读取设备上的路由 ID，并复用原有的 Q8
+激活量化与 GEMV 运算，消除会中断 CUDA Graph 捕获的主机路由读回。只有最坏情况下的路由总数
+仍处于原有 matvec 行数上限内才会启用；更宽的 Qwen4 解码批次保留原有调度。
+`TS_CUDA_NVFP4_DEVICE_EXPERTS=0` 可恢复主机分组以便对照。
+
+在 Apple Silicon 上，MLX 张量执行器可通过 Metal 计算 FP32 `LightningIndexer` 分数。
+公开的 Qwen4 检查点在 Mac 上使用 `--backend ggml_metal` 来读取映射的 n-gram 表和专家权重。
+
+MLX 与 GGML Metal 可读取共享运行时的结构化因果掩码描述，在设备上生成掩码。
+`TS_MLX_STRUCTURAL_CAUSAL_MASKS=0` 或 `TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS=0` 可恢复主机
+生成方式。公共权重加载器将只在主机查表的权重排除在 MLX 提前加载和 mmap 页锁定之外；这项内存
+策略本身不代表 MLX 已支持生产 Qwen4。
+
+对原先回到主机排序的大尺寸选择，共享 MLX 执行器改用设备稳定排序，并在设备上生成
+选中单元的掩码。它保留主机对于并列分数、NaN、带符号零和无穷值的排序规则，现有窄路由
+内核保持不变。`TS_MLX_DEVICE_TOPK=0` 可恢复原有大尺寸选择与掩码路径。真实 Qwen4
+64K 诊断生成的 128 个 token ID 与原先主机选择路径完全一致；这些诊断不改变公开 MLX
+加载入口的支持策略。
 
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。
@@ -159,8 +231,14 @@ TensorAgent 从 48 GB 内存档位提供 **Qwen4 35B-A3B**，使用 Mac 预设�
 文件与可选图像投影器。目录条目采用应用的 n-gram 投机策略，与 CLI/服务端通过
 `--spec` 启用的内嵌 MTP 设置分开。详见[应用指南](../../TensorAgent/README.md)。
 
+在 48 GB Apple Silicon Mac 上提供并发文本服务时，可在模型预设后追加
+`--config config/local/qwen4-35b-a3b-metal-concurrency.json`。该实测配置使用 F16 KV、每请求 16K
+上下文、最多 16 路同时运行，以及共享的 16K token 池，使实测的 16 条 534-token 提示无需分两批
+准入。长上下文容量使用独立配置。TensorAgent 会通过已有后端自动使用共享 Metal 执行优化；
+应用的内存与缓存偏好独立于此服务端配置。
+
 架构注册了 `cpu`、`cuda`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 与
-`ggml_vulkan`，拒绝 `mlx`。下文记录的 Qwen4 模型验证覆盖 Metal 与 GGML CUDA，
+`ggml_vulkan`，拒绝 `mlx`。下文记录的 Qwen4 模型验证覆盖 GGML Metal、GGML CUDA 与 Direct CUDA，
 不代表所有已注册后端都已验证。
 
 ## 架构与执行
@@ -218,6 +296,22 @@ API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`med
 完美，也不能据此确认所有后端、多 GPU/卸载设置、视频输入或声明的 1M 上下文。
 Flash Next 测量与合成运行时测试属于另一组证据。
 
-本次文档更新检查了公开/本地 GGUF 元数据、仓库 revision 与当前的加载器、协议和
-配置源码，没有重跑完整权重推理、原生构建、测试或 benchmark。本次文档更新没有
-修改运行时代码或上游 ggml 源码。
+随后进行的共享执行器验证使用 Qwen4-35B-A3B，覆盖 64K、128K、256K 输入，
+并独立测量 C1/C4/C8/C16 并发服务：
+
+- 32 GB RTX PRO 4500 Blackwell 上，`ggml_cuda` 与 Direct `cuda` 使用和 vLLM、
+  SGLang 相同的 RadixArk NVFP4 Safetensors。llama.cpp 对照使用 UD-IQ4_XS GGUF，
+  权重量化不同，限制了跨引擎质量结论。
+- 48 GB M5 Pro 上，TensorSharp `ggml_metal` 与 llama.cpp 使用相同的 Qwen4
+  UD-Q4_K_XL GGUF 和 F16 KV。TensorSharp 首次 256K 运行耗尽 Metal 内存；
+  独立进程使用 256-token 预填充块、1 GB 主机专家缓存并关闭缓存页锁定后，完成性能与
+  检索测试。[256K 容量覆盖配置](../../config/local/qwen4-35b-a3b-metal-256k.json)
+  记录这些设置，并把输出上限设为 128 token。上面的独立并发配置使用实际 534-token 输入进行测量。
+- MLX 改动通过原生执行器测试与真实 Qwen4 的统一运行时诊断进行检查，包括 4K
+  稀疏注意力检索与同条件 64K 预填充、解码对照。公开 Qwen4 MLX 加载入口仍禁用，
+  这不是已支持的 MLX 服务配方。
+
+这些检查不能证明普遍的质量等价，也不代表性能已经达到 SGLang。生成的报告、轨迹与
+逐项结果保存在被忽略的 `docs/validation/`；可复用的对比渲染工具位于
+`eng/validation/qwen4/`。原生验证使用未修改的上游 ggml
+`bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`。不可用或跳过的设备、模型场景不计为通过。

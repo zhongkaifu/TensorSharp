@@ -2862,6 +2862,63 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.Equal(0, unified.EnsureSequenceSlot("second", 64));
     }
 
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("dense")]
+    [InlineData("dense-nextn")]
+    public void AnEmptyPooledReservationPrimesItsNewKvBeforeTheFirstGraph(string variant)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        using var model = Create(Fixture(variant), backend: BackendType.GgmlCuda);
+        var unified = (IUnifiedBatchModel)model;
+        var rows = new float[1][];
+        Assert.Equal(0, unified.EnsureSequenceSlot("warm", 64));
+        Assert.True(unified.TryForwardUnified(["warm"], [new[] { 61, 62 }], [0], rows));
+        var recurrent = model.SlotStatesForTests("warm");
+        Assert.True(model.SlotCapacityForTests("warm") < 2048);
+        model.OnSequenceReleased("warm");
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+
+        Assert.Equal(0, unified.EnsureSequenceSlot("grown", 2048));
+        Assert.Equal(2048, model.SlotCapacityForTests("grown"));
+        Assert.Same(recurrent, model.SlotStatesForTests("grown"));
+        Tensor[][] caches = model.SlotCachesForTests("grown");
+        int layers = model.Config.NumLayers;
+        Tensor[] keys = caches.Take(layers).Where(entry => entry != null).SelectMany(entry => entry)
+            .Where(tensor => tensor != null).ToArray();
+        Assert.NotEmpty(keys);
+        foreach (Tensor key in keys)
+            Assert.Equal(key.Storage.ByteLength, MirrorBytes(key));
+        bool follows = variant == "dense-nextn";
+        Tensor draft = follows ? Assert.Single(caches[layers]) : null;
+        if (follows) Assert.Equal(0, MirrorBytes(draft));
+
+        int[][] prompt = [Enumerable.Range(71, 20).ToArray()];
+        (int[] logits, int[] draftLogits) grown = Forward("grown");
+        if (follows) Assert.Equal(draft.Storage.ByteLength, MirrorBytes(draft));
+        Assert.Equal(0, unified.EnsureSequenceSlot("fresh", 2048));
+        (int[] logits, int[] draftLogits) fresh = Forward("fresh");
+        Assert.Equal(grown.logits, fresh.logits);
+        Assert.Equal(grown.draftLogits, fresh.draftLogits);
+
+        (int[] logits, int[] draftLogits) Forward(string id)
+        {
+            if (follows) model.FollowPlainPrompt(id, prompt[0].Length);
+            Assert.True(unified.TryForwardUnified([id], prompt, [0], rows));
+            int[] logits = rows[0].Select(BitConverter.SingleToInt32Bits).ToArray();
+            if (!follows) return (logits, Array.Empty<int>());
+            using var scope = model.BeginBatchedSpeculation();
+            model.BindDraftState(id);
+            var carry = new float[model.SpecFeatureSize];
+            Assert.True(model.TryTakeHeldCarry(prompt[0].Length, carry));
+            var draftLogits = new float[model.Config.VocabSize];
+            model.DraftStep(ArgMax(rows[0]), carry, prompt[0].Length, draftLogits, new float[carry.Length]);
+            return (logits, draftLogits.Select(BitConverter.SingleToInt32Bits).ToArray());
+        }
+
+        static long MirrorBytes(Tensor cache)
+            => TensorSharp.GGML.GgmlBasicOps.CachedBufferBytes(TensorComputePrimitives.GetStoragePointer(cache));
+    }
+
     /// <summary>A slot whose rows a graph left on the device grows there (new caches zero-filled on the device, the rows
     /// copied device to device) when a request's reservation passes its capacity, and decoding continues exactly as
     /// without the growth. Through the host it downloaded every row and uploaded them again.</summary>

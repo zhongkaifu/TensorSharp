@@ -158,6 +158,45 @@ public sealed class StepCausalMaskTests : IDisposable
         AssertSameLogits(host.Logits, pattern.Logits, "cuda");
     }
 
+    [MlxFact]
+    public void StructuralMasksOnMlxMatchDenseValuesWithoutMaterialization()
+    {
+        using IDisposable dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        using var env = new NativeEnvScope();
+        string path = Qwen35Fixture();
+        MaskRun Run(bool structural)
+        {
+            env.Set("TS_MLX_STRUCTURAL_CAUSAL_MASKS", structural ? "1" : "0");
+            return RunPromptChunks(() => new Qwen35RuntimeModel(path, BackendType.Mlx, 1, null, 1), structural);
+        }
+        var host = Run(false);
+        var pattern = Run(true);
+        Assert.Equal(0, host.Bound);
+        Assert.True(pattern.Bound >= 3, $"{pattern.Bound} structural masks bound");
+        Assert.Equal(0, pattern.Materialized);
+        Assert.Equal(host.MaskInputs, pattern.MaskInputs);
+        AssertSameLogits(host.Logits, pattern.Logits, "mlx");
+    }
+
+    [MlxFact]
+    public void StructuralMasksUnderQwen4QsaSelectionOnMlxMatchDenseValues()
+    {
+        using IDisposable dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        using var env = new NativeEnvScope();
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-sparse.gguf"), indexerTopK: 8, qsa: true);
+        MaskRun Run(bool structural)
+        {
+            env.Set("TS_MLX_STRUCTURAL_CAUSAL_MASKS", structural ? "1" : "0");
+            return RunSelectingPrompt(() => new Qwen4ExpRuntimeModel(path, BackendType.Mlx), structural);
+        }
+        var host = Run(false);
+        var pattern = Run(true);
+        Assert.Equal(0, host.Bound);
+        Assert.Equal(4, pattern.Bound);
+        Assert.Equal(pattern.Bound, pattern.Materialized);
+        AssertSameLogits(host.Logits, pattern.Logits, "mlx, qsa selecting");
+    }
+
     /// <summary>QSA past its budget on the CUDA executor (selecting prompt chunks of 23 and 17 rows, then decode rows):
     /// whatever reads the causal mask there (the selection region, or its ops' top-k mask over values made from the
     /// pattern), the logits are the host masks' bits.</summary>
@@ -179,13 +218,10 @@ public sealed class StepCausalMaskTests : IDisposable
     {
         var executor = Assert.IsAssignableFrom<TensorGraphExecutor>(model.GraphExecutorForTests);
         if (executor is ManagedGraphExecutor managed) managed.StructuralMasksForTests = structural;
-        else SetCudaStructural(executor, structural);
+        else if (executor is TensorSharp.Cuda.CudaGraphExecutor cuda) cuda.StructuralMasksForTests = structural;
         Assert.Equal(structural, executor.Capabilities.StructuralCausalMasks);
         return executor;
     }
-
-    private static void SetCudaStructural(TensorGraphExecutor executor, bool structural)
-        => Assert.IsType<TensorSharp.Cuda.CudaGraphExecutor>(executor).StructuralMasksForTests = structural;
 
     private static MaskRun RunPromptChunks(Func<StandardDecoderModel> create, bool structural, bool cudaChunks = false)
     {

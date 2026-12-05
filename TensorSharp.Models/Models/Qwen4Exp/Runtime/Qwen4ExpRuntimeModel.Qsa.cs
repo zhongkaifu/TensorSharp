@@ -419,11 +419,22 @@ namespace TensorSharp.Models
             int d = q.Dim, heads = q.Heads, kvType = KvCacheGraphType;
             Slot slot = step.Slots[s];
             int pools = (keys + ratio - 1) / ratio;
-            QsaPlanInputs plan = QsaPlanFor(step, s, ratio, keys, count, heads, d);
+            // At an exact cache boundary all rows in the pool table refer to a completed block.
+            // A single-device, one-shot prompt can pass those F16 keys as a view with no gather.
+            bool stridedKeys = GraphExecutor?.Capabilities.StridedPrefillIndexKeys == true
+                && kvType == GraphFormat.F16 && d == 128 && heads == 4 && ratio == 4
+                && Mesh.IsSingleDevice && !RankGraphs && LayerSplitGroup == null && !AnyExpertLayerOffloaded()
+                && !step.IsDecode && !step.RecurrentSnapshots && count > SmallChunkRows && step.FloorOf(s) == 0
+                && !step.BlockRows && step.PositionTable < 0 && step.MediaRows == null && keys == start + count
+                && keys % ratio == 0 && keys <= slot.Capacity;
+            QsaPlanInputs plan = QsaPlanFor(step, s, ratio, keys, count, heads, d, stridedKeys);
 
             // Each block's pooled key, from its last member's row (the cache's pooled half).
-            int pooledHalf = step.View2(QsaCache(step, layer, s), d, slot.Capacity, RowBytes(kvType, 2 * d), RowBytes(kvType, d));
-            int pooled = step.Reshape(step.Op(GraphOp.GetRows, pooledHalf, plan.PooledRows), d, 1, pools);
+            int cache = QsaCache(step, layer, s);
+            long halfRow = RowBytes(kvType, d), stride = RowBytes(kvType, 2 * d);
+            int pooled = stridedKeys
+                ? step.View3(cache, d, 1, pools, halfRow, stride * ratio, stride * (ratio - 1) + halfRow)
+                : step.Reshape(step.Op(GraphOp.GetRows, step.View2(cache, d, slot.Capacity, stride, halfRow), plan.PooledRows), d, 1, pools);
 
             // The rows' indexer queries (a QsaAttention region's, emitted before it opened), scored against every block.
             int query = _regionQuery is { } open && ReferenceEquals(open.Step, step) && open.Layer == layer && open.Sequence == s
@@ -444,22 +455,23 @@ namespace TensorSharp.Models
         private sealed record QsaPlanInputs(int PooledRows, int Cells, int Visible, int Tail, int Weights);
 
         private object _qsaPlanStep;
-        private readonly Dictionary<(int Sequence, int Ratio, int Keys), QsaPlanInputs> _qsaPlans = new();
+        private readonly Dictionary<(int Sequence, int Ratio, int Keys, bool StridedKeys), QsaPlanInputs> _qsaPlans = new();
 
-        private QsaPlanInputs QsaPlanFor(GraphStep step, int s, int ratio, int keys, int count, int heads, int d)
+        private QsaPlanInputs QsaPlanFor(GraphStep step, int s, int ratio, int keys, int count, int heads, int d, bool stridedKeys)
         {
             if (!ReferenceEquals(_qsaPlanStep, step))
             {
                 _qsaPlanStep = step;
                 _qsaPlans.Clear();
             }
-            if (_qsaPlans.TryGetValue((s, ratio, keys), out QsaPlanInputs shared)) return shared;
+            var key = (s, ratio, keys, stridedKeys);
+            if (_qsaPlans.TryGetValue(key, out QsaPlanInputs shared)) return shared;
             int start = step.Starts[s];
             // The plan: blocks over the window, complete ones holding cells, the rest padded and invisible. It follows the
             // rows' positions: run again one position on, a decode step refills it in place (the same graph: the window,
             // and so the blocks, unchanged).
             int pools = (keys + ratio - 1) / ratio;
-            var pooledRows = new int[pools];              // the row holding a block's pooled key (padded blocks read row 0)
+            var pooledRows = stridedKeys ? null : new int[pools];  // padded blocks read row 0
             var cells = new int[ratio * pools];           // the members a picked block keeps (padded: out of range)
             bool structuralVisibility = !step.IsDecode && !step.RecurrentSnapshots && step.UsesStructuralCausalMask(count);
             var visible = structuralVisibility ? null : new ushort[pools * count];
@@ -472,13 +484,13 @@ namespace TensorSharp.Models
                 // Most decode steps only change the tail. Update the range that became complete or was rewound.
                 if (complete < previousComplete)
                 {
-                    Array.Clear(pooledRows, complete, previousComplete - complete);
+                    if (pooledRows != null) Array.Clear(pooledRows, complete, previousComplete - complete);
                     Array.Fill(cells, keys, complete * ratio, (previousComplete - complete) * ratio);
                 }
                 for (int b = previousComplete; b < complete; b++)
                 {
                     int firstCell = b * ratio;
-                    pooledRows[b] = firstCell + ratio - 1;
+                    if (pooledRows != null) pooledRows[b] = firstCell + ratio - 1;
                     for (int i = 0; i < ratio; i++)
                         cells[firstCell + i] = firstCell + i;
                 }
@@ -498,7 +510,7 @@ namespace TensorSharp.Models
                 }
             }
             Plan(start);
-            int pooledInput = step.InputI32(pooledRows, pools);
+            int pooledInput = stridedKeys ? -1 : step.InputI32(pooledRows, pools);
             var weights = new float[heads * count];
             Array.Fill(weights, 1f / MathF.Sqrt(d));   // the reference's unweighted head sum, scaled
             int visibleInput = structuralVisibility
@@ -506,12 +518,15 @@ namespace TensorSharp.Models
                 : step.InputF16(visible, pools, count);
             int cellsInput = step.InputI32(cells, cells.Length), tailInput = step.InputI32(tail, tail.Length);
             int seq = s;
-            step.RefillOnAdvance(pooledInput, () => { Plan(step.Starts[seq]); return true; });
+            if (stridedKeys)
+                step.LimitAdvance(start, start, seq);
+            else
+                step.RefillOnAdvance(pooledInput, () => { Plan(step.Starts[seq]); return true; });
             if (!structuralVisibility) step.RefillOnAdvance(visibleInput, () => true);
             step.RefillOnAdvance(cellsInput, () => true);
             step.RefillOnAdvance(tailInput, () => true);
             var plan = new QsaPlanInputs(pooledInput, cellsInput, visibleInput, tailInput, step.ConstantInputF32(weights, heads, count));
-            _qsaPlans[(s, ratio, keys)] = plan;
+            _qsaPlans[key] = plan;
             return plan;
         }
     }

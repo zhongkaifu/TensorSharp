@@ -18,6 +18,7 @@
   // PLE UVA pins the FP8 table in host memory when the driver accepts the mapping.
   "environment": {
     "MAX_CONTEXT": "32768",
+    "TS_KV_INITIAL_TOKENS": "2048",
     "TS_Q4E_CUDA_NVFP4_DECODE": "1",
     "TS_GGML_CUDA_GDN_PACKED_DECODE": "1",
     "TS_GGML_CUDA_GDN_GATED_NORM": "1",

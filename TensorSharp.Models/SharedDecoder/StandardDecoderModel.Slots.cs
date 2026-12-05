@@ -699,7 +699,7 @@ namespace TensorSharp.Models
         /// primed nothing: on two ggml_cuda GPUs every request's clone of a 3.4K-token prefix uploaded its whole capacity
         /// (Qwen3.5-9B, about 160 MB) before its first token, ~50 ms more than on one GPU.
         /// </summary>
-        private void PrimeDeviceCopies(Slot slot, bool overwritten)
+        private void PrimeDeviceCopies(Slot slot, bool overwritten, bool includeDraft = true)
         {
             bool ranked = RankedSlotCopies, staged = _mesh.Stages > 1;
             if (!IsGgmlBackend || LayerSplitGroup != null || (_mesh.TensorParallel != 1 && !ranked)
@@ -739,7 +739,8 @@ namespace TensorSharp.Models
             {
                 if (caches == null) yield break;
                 for (int e = 0; e < caches.Length; e++)
-                    if (CacheStage(e) == stage && caches[e] is { } entry && rank < entry.Length && entry[rank] != null)
+                    if ((includeDraft || CacheLayer(e) < Config.NumLayers) && CacheStage(e) == stage
+                        && caches[e] is { } entry && rank < entry.Length && entry[rank] != null)
                         yield return entry[rank];
             }
 
@@ -954,6 +955,11 @@ namespace TensorSharp.Models
                 slot.V = v;
                 slot.Capacity = capacity;
                 RepointDependents(oldK, slot);   // the grown caches hold every row the checkpoints share
+                // An empty pooled slot grew into all-zero caches. Prime only those new tensors after freeing the old
+                // mirrors, so binding the first graph does not upload the entire reservation from the host.
+                // A draft head can bind its own zeroed host caches if a later graph needs them.
+                if (slot.Length == 0)
+                    PrimeDeviceCopies(new Slot { K = k, V = v, Capacity = capacity }, overwritten: false, includeDraft: false);
             }
             finally
             {

@@ -205,6 +205,7 @@ public sealed class ConfigDownloadGroupTests : IDisposable
         Assert.Equal("256", expanded[Array.IndexOf(expanded, "--max-tokens") + 1]);
         Assert.Equal("0", Environment.GetEnvironmentVariable("TS_Q4E_CUDA_Q8_RECURRENT"));
         Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_PREFILL_JOIN"));
+        Assert.Equal("2048", Environment.GetEnvironmentVariable("TS_KV_INITIAL_TOKENS"));
 
         string model = Path.Combine(_directory, "alternate.safetensors.index.json");
         string overlay = Write(new { backend = "ggml_cpu" }, "later.json");

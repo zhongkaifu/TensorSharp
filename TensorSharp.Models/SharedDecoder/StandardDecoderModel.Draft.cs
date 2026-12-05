@@ -266,10 +266,10 @@ namespace TensorSharp.Models
         /// ten values), and the chain stops after the first step below <paramref name="stopBelow"/> as the per-step loop did.
         /// </summary>
         public bool SupportsDraftChain => HasDraftLayer && !HasDFlash && !_rankGraphs && GraphUnsupportedReason() == null
-            && (GraphExecutor?.Capabilities.GreedyIdOutputs == true || DraftChainForTests);
+            && (GraphExecutor?.Capabilities.DeviceDraftTopK == true || DraftChainForTests);
 
         /// <summary>Tests run draft chains on the managed CPU, whose executor reads a top-k's ids back as their values but does
-        /// not advertise greedy id outputs (its top-k sorts each row on the host).</summary>
+        /// not advertise device draft top-k (its top-k scans each row on the host).</summary>
         internal bool DraftChainForTests { get; set; }
 
         public int DraftChain(int[] tokens, float[] hRows, int startPos, int maxTokens, int[] draftOut, float[] probOut, float stopBelow = 0f)

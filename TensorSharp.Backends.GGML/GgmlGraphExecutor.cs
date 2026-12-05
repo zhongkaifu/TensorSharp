@@ -24,8 +24,17 @@ namespace TensorSharp.GGML
     {
         private static readonly Dictionary<GgmlBackendType, GgmlGraphExecutor> s_executors = new();
 
-        private static readonly bool s_fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
-        private static readonly bool s_lazyRecurrentState = Environment.GetEnvironmentVariable("TS_GGML_CUDA_LAZY_REC_STATE") == "1";
+        // The module initializer only registers factories. Read serving options when the host creates the CUDA
+        // executor, after the CLI or server has applied its configuration defaults.
+        private readonly bool _fastSlotReset;
+        private readonly bool _lazyRecurrentState;
+        private readonly bool _batchDecodeKvStores;
+        private readonly bool _batchDenseDecodeAttention;
+        private readonly bool _sharedExpertOverlap;
+        private readonly bool _legacySharedExpertOverlap;
+        private readonly bool _hcRead;
+        private readonly bool _hcPipeline;
+        private readonly bool _hcPrefillNorm;
 
         [ModuleInitializer]
         internal static void Register()
@@ -77,6 +86,20 @@ namespace TensorSharp.GGML
         {
             Backend = backend;
             bool metal = backend == GgmlBackendType.Metal;
+            if (backend == GgmlBackendType.Cuda)
+            {
+                _fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
+                _lazyRecurrentState = Environment.GetEnvironmentVariable("TS_GGML_CUDA_LAZY_REC_STATE") == "1";
+                _batchDecodeKvStores = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1"
+                    || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1";
+                _batchDenseDecodeAttention = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION") == "1"
+                    || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_ATTN") == "1";
+                _sharedExpertOverlap = Environment.GetEnvironmentVariable("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP") == "1";
+                _legacySharedExpertOverlap = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MOE_OVERLAP") == "1";
+                _hcRead = CudaFeatureEnabled("HC_READ");
+                _hcPipeline = CudaFeatureEnabled("HC_PIPELINE");
+                _hcPrefillNorm = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_PREFILL_NORM") != "0";
+            }
             Capabilities = new GraphCapabilities
             {
                 // Metal and CUDA read row-contiguous strided views (the fused Qwen graphs rely on it).
@@ -117,10 +140,17 @@ namespace TensorSharp.GGML
                 // and scanned 8.2 M floats on the engine thread (B0 census, A40). Metal and the CPU read their logits in
                 // place, where the host's scan stays.
                 GreedyIdOutputs = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
+                DeviceDraftTopK = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 // Suppressed tokens (a reply-token policy) as a mask the greedy head adds (GreedyHead).
                 GreedyIdSuppression = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
-                StructuralCausalMasks = backend == GgmlBackendType.Cuda
-                    && Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS") == "1",
+                StructuralCausalMasks = backend switch
+                {
+                    GgmlBackendType.Cuda => Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS") == "1",
+                    GgmlBackendType.Metal => OperatingSystem.IsMacOS()
+                        && Environment.GetEnvironmentVariable("TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS") != "0"
+                        && MetalCausalMasksSupported(),
+                    _ => false,
+                },
                 // Inkling 2's attention as one TensorSharp kernel (tsg_cuda_inkling_fused.cu).
                 RelativeBiasAttention = backend == GgmlBackendType.Cuda,
                 // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu):
@@ -128,7 +158,13 @@ namespace TensorSharp.GGML
                 BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda,
                 BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL"),
                 FlatDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL_NORM"),
+                PrefillCausalConvSilu = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_CAUSAL_CONV"),
+                PrefillCausalConvL2Norm = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_CONV_L2_NORM"),
+                PackedDeltaNetPrefillProjection = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PACKED_PREFILL"),
+                PackedRaggedDeltaNetPrefillProjection = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PACKED_RAGGED_PREFILL"),
                 SparsePrefillSelectedCells = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("SPARSE_PREFILL"),
+                StridedPrefillIndexKeys = backend == GgmlBackendType.Cuda
+                    && Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRIDED_PREFILL_INDEX_KEYS") == "1",
                 SparseDecodeSelectedCells = backend == GgmlBackendType.Cuda
                     && Environment.GetEnvironmentVariable("TS_GGML_CUDA_SPARSE_DECODE") == "1",
                 PrefillRowJoin = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_JOIN"),
@@ -140,30 +176,33 @@ namespace TensorSharp.GGML
             => (Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{feature}")
                 ?? Environment.GetEnvironmentVariable($"TS_Q4E_CUDA_{feature}")) == "1";
 
+        private static bool MetalCausalMasksSupported()
+        {
+            try { return GgmlNative.TSGgml_GraphMetalCausalMasksSupported() != 0; }
+            catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException)
+            {
+                // Older native bridges recognize structural masks only on CUDA. Keep the host-created masks with them.
+                return false;
+            }
+        }
+
         public GgmlBackendType Backend { get; }
 
         public bool CanZeroCachedHostState(bool enabledForModel)
-            => Backend == GgmlBackendType.Cuda && (s_fastSlotReset || enabledForModel);
+            => Backend == GgmlBackendType.Cuda && (_fastSlotReset || enabledForModel);
 
         public bool TryZeroCachedHostState(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
             => Backend == GgmlBackendType.Cuda && GgmlBasicOps.TryZeroCachedCudaCopies(keys, lengths);
 
         public bool TryZeroOwnedHostStorage(Storage storage, bool enabledForModel)
-            => (s_lazyRecurrentState || enabledForModel) && Backend == GgmlBackendType.Cuda
+            => (_lazyRecurrentState || enabledForModel) && Backend == GgmlBackendType.Cuda
                 && storage is GgmlStorage ggml && ggml.TryZeroHostPages();
 
-        private static readonly bool s_batchDecodeKvStores =
-            Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1"
-            || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1";
-        private static readonly bool s_batchDenseDecodeAttention =
-            Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION") == "1"
-            || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_ATTN") == "1";
-
         public bool TakesBatchedDecodeKvStores(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)
-            => s_batchDecodeKvStores && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
+            => _batchDecodeKvStores && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
 
         public bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat)
-            => s_batchDenseDecodeAttention && heads == 16 && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
+            => _batchDenseDecodeAttention && heads == 16 && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
 
         private bool TakesDecodeCacheShape(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)
             => Backend == GgmlBackendType.Cuda && sequences is >= 2 and <= 16
@@ -213,26 +252,22 @@ namespace TensorSharp.GGML
             }
         }
 
-        private static readonly bool s_sharedExpertOverlap =
-            Environment.GetEnvironmentVariable("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP") == "1";
-        private static readonly bool s_legacySharedExpertOverlap =
-            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MOE_OVERLAP") == "1";
-
         public bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible)
-            => Backend == GgmlBackendType.Cuda && (s_sharedExpertOverlap || (legacyEligible && s_legacySharedExpertOverlap))
+            => Backend == GgmlBackendType.Cuda && (_sharedExpertOverlap || (legacyEligible && _legacySharedExpertOverlap))
                 && rows is >= 9 and <= 16 && hidden == 2048 && feedForward == 512;
-
-        private static readonly bool s_hcRead = CudaFeatureEnabled("HC_READ");
-        private static readonly bool s_hcPipeline = CudaFeatureEnabled("HC_PIPELINE");
 
         public bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank)
             => lowRank == 256 && TakesDecodeHyperConnectionShape(rows, hidden, streams);
 
         public bool TakesDecodeHyperConnectionScatter(int rows, int hidden, int streams)
-            => s_hcPipeline && TakesDecodeHyperConnectionShape(rows, hidden, streams);
+            => _hcPipeline && TakesDecodeHyperConnectionShape(rows, hidden, streams);
+
+        public bool TakesPrefillHyperConnectionNorm(int rows, int hidden, int streams)
+            => Backend == GgmlBackendType.Cuda && _hcPrefillNorm && rows is >= 128 and <= 4096
+                && hidden == 2048 && streams == 4;
 
         private bool TakesDecodeHyperConnectionShape(int rows, int hidden, int streams)
-            => Backend == GgmlBackendType.Cuda && s_hcRead && rows is >= 9 and <= 16 && hidden == 2048 && streams == 4;
+            => Backend == GgmlBackendType.Cuda && _hcRead && rows is >= 9 and <= 16 && hidden == 2048 && streams == 4;
 
         public IGraphPlan Compile(GraphProgram program)
         {
