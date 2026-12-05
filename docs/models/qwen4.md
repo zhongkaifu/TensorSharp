@@ -412,6 +412,14 @@ back to the streams. PLE gathers n-gram rows from the mapped GGUF table and adds
 its gated projection and convolution to the stream. QSA is dense through 2051
 cached cells and selects complete blocks past that budget.
 
+`TS_Q4E_PLE_COALESCE_PREFILL=1` enables an experimental host-side optimization for
+prompts with repeated n-grams. For a prefill chunk with at least 1,024 PLE row
+requests (64 tokens on this model), the runtime gathers each distinct row once
+if at least one eighth of the requests repeat a row. It restores token and head
+order before handing the input to the executor. This applies to GGUF and
+Safetensors host gathers, including next-chunk prefetch. Decode and device-mapped
+PLE lookups keep their existing paths. The option is off by default.
+
 The shared runtime provides isolated request slots, continuous batching,
 prefix reuse/checkpoints, host expert offload and accelerator tiers. It also
 provides whole-layer placement (`--layer-split`) and per-rank tensor parallelism

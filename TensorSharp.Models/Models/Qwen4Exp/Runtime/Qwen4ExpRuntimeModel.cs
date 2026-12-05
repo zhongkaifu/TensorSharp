@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
 using System.Threading.Tasks;
 using TensorSharp.GGML;
 using TensorSharp.Graph;
@@ -51,6 +52,8 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PLE_UVA_PREFILL") == "1";
         private static readonly bool UsePackedPlePrefill =
             Environment.GetEnvironmentVariable("TS_PACKED_BYTE_LOOKUP_PREFILL") == "1";
+        private static readonly bool CoalescePlePrefill =
+            Environment.GetEnvironmentVariable("TS_Q4E_PLE_COALESCE_PREFILL") == "1";
 
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
@@ -811,6 +814,11 @@ namespace TensorSharp.Models
         /// <summary>Test seam: run either input representation on small CPU prompt steps.</summary>
         internal bool? PackedPlePrefillForTests { get; set; }
 
+        internal bool? CoalescePlePrefillForTests { get; set; }
+        private long _coalescedPleReads, _coalescedPleRowsSaved;
+        internal long CoalescedPleReadsForTests => Interlocked.Read(ref _coalescedPleReads);
+        internal long CoalescedPleRowsSavedForTests => Interlocked.Read(ref _coalescedPleRowsSaved);
+
         /// <summary>Test seam: fault a prompt's rows through the mapping instead of reading them explicitly.</summary>
         internal bool PleExplicitReadDisabled { get; set; }
 
@@ -861,7 +869,7 @@ namespace TensorSharp.Models
             // A replayable step that misses the graph cache is emitted twice (its signature, then its recording).
             if (_pleLast is { } last && last.Rows.IsPacked == packed && last.Ids.AsSpan().SequenceEqual(ids)) return last.Rows;
             PleRows embedded = TakePrefetchedPleRows(step, ids, packed)
-                ?? ReadPleInput(ids, packed, ref _plePackedRows, destination);
+                ?? ReadPleInput(ids, packed, ref _plePackedRows, !step.IsDecode && !step.RecurrentSnapshots && step.Rows > step.Sequences, destination);
             _pleLast = (ids, embedded);
             if (step.Sequences == 1 && _pleHint is { } hint && hint.Start == step.Starts[0] + step.Counts[0])
             {
@@ -870,7 +878,7 @@ namespace TensorSharp.Models
                 var next = new int[(long)hint.Tokens.Length * p.Heads];
                 ((PleGdnState)step.SequenceState(0, layer)).PeekRows(hint.Tokens, hint.Start, next);
                 _plePrefetch?.Rows.Wait();
-                _plePrefetch = new PlePrefetch(hint.Start, next, Task.Run(() => ReadPleInput(next, packed, ref _plePrefetchPackedRows)));
+                _plePrefetch = new PlePrefetch(hint.Start, next, Task.Run(() => ReadPleInput(next, packed, ref _plePrefetchPackedRows, prefill: true)));
             }
             return embedded;
         }
@@ -893,16 +901,33 @@ namespace TensorSharp.Models
                 : new PleRows(rows.Floats.AsSpan(0, n).ToArray(), null);
         }
 
-        private PleRows ReadPleInput(int[] ids, bool packed, ref byte[] packedBuffer, float[] destination = null)
-            => packed ? new PleRows(null, _huggingFacePleTable.ReadPackedRows(ids))
-                : new PleRows(destination == null ? ReadPleRows(ids, ref packedBuffer) : _huggingFacePleTable.ReadRows(ids, destination), null);
+        private PleRows ReadPleInput(int[] ids, bool packed, ref byte[] packedBuffer, bool prefill, float[] destination = null)
+        {
+            var plan = prefill && (CoalescePlePrefillForTests ?? CoalescePlePrefill) ? PleRowPlan.TryCreate(ids) : null;
+            int[] readIds = plan?.UniqueIds ?? ids;
+            if (plan != null)
+            {
+                Interlocked.Increment(ref _coalescedPleReads);
+                Interlocked.Add(ref _coalescedPleRowsSaved, ids.Length - readIds.Length);
+            }
+            if (packed)
+            {
+                int[] words = _huggingFacePleTable.ReadPackedRows(readIds, ids.Length);
+                plan?.Expand(words, Ple.HeadDim / sizeof(int));
+                return new PleRows(null, words);
+            }
+            float[] rows = _huggingFacePleTable != null
+                ? _huggingFacePleTable.ReadRows(readIds, destination, ids.Length)
+                : ReadPleRows(readIds, ref packedBuffer, ids.Length);
+            plan?.Expand(rows, Ple.HeadDim);
+            return new PleRows(rows, null);
+        }
 
         /// <summary>The table rows of <paramref name="ids"/>, dequantized, [ids, head dim].</summary>
-        private unsafe float[] ReadPleRows(int[] ids, ref byte[] packedBuffer)
+        private unsafe float[] ReadPleRows(int[] ids, ref byte[] packedBuffer, int outputRows)
         {
-            if (_huggingFacePleTable != null) return _huggingFacePleTable.ReadRows(ids);
             PleSpec p = Ple;
-            var embedded = new float[(long)ids.Length * p.HeadDim];
+            var embedded = new float[(long)outputRows * p.HeadDim];
             if (_quantWeights.TryGetValue(PleTable, out QuantizedWeight table))
             {
                 int type = table.GgmlType, dim = p.HeadDim;
@@ -910,7 +935,7 @@ namespace TensorSharp.Models
                 // A row the page cache lacks is a read from disk: a prompt's rows are read explicitly and packed (one
                 // pread each on the native I/O team; as faults a 4096-token chunk's 65K rows took 1.1-3.1 s on an M5
                 // Pro), and the rows are dequantized concurrently, so a decode's 16 faults overlap (Qwen4ExpModel.Ple).
-                long packed = table.IsFileBacked && ids.Length >= PleExplicitReadMinRows && !PleExplicitReadDisabled
+                long packed = table.IsFileBacked && outputRows >= PleExplicitReadMinRows && !PleExplicitReadDisabled
                     ? ReadPleRowsPacked(table, ids, rowBytes, ref packedBuffer) : 0;
                 long source = packed != 0 ? packed : (long)table.Data;
                 fixed (float* dst = embedded)

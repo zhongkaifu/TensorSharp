@@ -44,9 +44,11 @@ internal sealed class Qwen4HuggingFacePleTable
         }
     }
 
-    internal float[] ReadRows(int[] ids, float[] destination = null)
+    internal float[] ReadRows(int[] ids, float[] destination = null, int? outputRows = null)
     {
-        long elements = (long)ids.Length * _width;
+        int capacity = outputRows ?? ids.Length;
+        ArgumentOutOfRangeException.ThrowIfLessThan(capacity, ids.Length);
+        long elements = (long)capacity * _width;
         if (destination != null && destination.LongLength != elements)
             throw new ArgumentException("The PLE destination must hold exactly the requested rows.", nameof(destination));
         var output = destination ?? new float[elements];
@@ -67,12 +69,14 @@ internal sealed class Qwen4HuggingFacePleTable
 
     internal bool SupportsPackedRows => _fp8Values != null && _width % sizeof(int) == 0 && BitConverter.IsLittleEndian;
 
-    internal unsafe int[] ReadPackedRows(int[] ids)
+    internal unsafe int[] ReadPackedRows(int[] ids, int? outputRows = null)
     {
         if (!SupportsPackedRows) throw new InvalidOperationException("This PLE table cannot supply packed FP8 rows.");
+        int capacity = outputRows ?? ids.Length;
+        ArgumentOutOfRangeException.ThrowIfLessThan(capacity, ids.Length);
         ValidateIds(ids);
         int wordsPerRow = _width / sizeof(int);
-        var words = new int[checked(ids.Length * wordsPerRow)];
+        var words = new int[checked(capacity * wordsPerRow)];
         Parallel.For(0, ids.Length, i =>
         {
             var (data, index) = RowLocation(ids[i]);

@@ -33,6 +33,43 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     // (the managed CPU) has no QSA layers at all.
     private string Fixture(bool qsa = true) => Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, $"q4e-{qsa}.gguf"), indexerTopK: 64, qsa: qsa);
 
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void CoalescedPlePrefillPreservesGgufPromptAndContinuation()
+    {
+        using var env = new EnvScope();
+        env.Set("MAX_CONTEXT", "320");
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "ple-rows.gguf"),
+            qsa: false, expertCount: 2, expertUsedCount: 1);
+        // Eight PLE heads per token. Include EOS resets and change the n-grams across the chunk boundary.
+        int[] first = Enumerable.Range(0, 128).Select(i => Prompt[i % Prompt.Length]).ToArray();
+        int[] next = Enumerable.Range(0, 130).Select(i => Decode[i % Decode.Length]).ToArray();
+
+        int[][] Run(bool coalesce)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCpu) { CoalescePlePrefillForTests = coalesce };
+            model.PrepareNextPrefillChunk(next, first.Length);
+            int[] firstLogits = Bits(model.ForwardRefill(first));
+            // A scheduler may hold the final token out of a prefetched chunk.
+            int[] secondLogits = Bits(model.Forward(next[..^1]));
+            Assert.Equal(1L, model.PlePrefetchHitsForTests);
+            long gathered = model.CoalescedPleReadsForTests;
+            if (coalesce) Assert.True(gathered >= 2, $"Expected reuse in the synchronous and prefetched gathers, got {gathered}.");
+            else Assert.Equal(0L, gathered);
+            int[] continuation = Bits(model.Forward([next[^1]]));
+            Assert.Equal(gathered, model.CoalescedPleReadsForTests);
+            return [firstLogits, secondLogits, continuation];
+        }
+
+        static int[] Bits(float[] logits)
+        {
+            Assert.All(logits, value => Assert.True(float.IsFinite(value)));
+            return logits.Select(BitConverter.SingleToInt32Bits).ToArray();
+        }
+
+        int[][] baseline = Run(false), candidate = Run(true);
+        for (int i = 0; i < baseline.Length; i++) Assert.Equal(baseline[i], candidate[i]);
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void RaggedShortGdnPrefillRetainsSequenceStatesOnCuda()
         => AssertRaggedShortGdnPrefill(BackendType.GgmlCuda, expectServed: true);
