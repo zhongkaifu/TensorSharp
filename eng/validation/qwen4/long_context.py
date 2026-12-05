@@ -3,7 +3,7 @@
 
 import argparse
 from bisect import bisect_right
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import csv
 from datetime import datetime, timezone
 import hashlib
@@ -178,7 +178,7 @@ def grade_retrieval(content, needles):
     return scores
 
 
-def run(args):
+def run(args, shared_server=None):
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if not command:
         raise ValueError("Supply the server command after --.")
@@ -192,6 +192,20 @@ def run(args):
                    key=lambda c: (c["target_tokens"], c["repeat"]))
     if not cases:
         raise ValueError("The manifest contains none of the requested context lengths.")
+    followup = getattr(args, "retrieval_manifest", None)
+    if followup:
+        document = json.loads(followup.read_text(encoding="utf-8"))
+        if retrieval or document.get("protocol") != "retrieval":
+            raise ValueError("--retrieval-manifest requires throughput followed by retrieval.")
+        for field in ("tokenizer_sha256", "corpus_sha256"):
+            if document.get(field) != manifest.get(field):
+                raise ValueError(f"Retrieval manifest differs in {field}.")
+        targets = {case["target_tokens"] for case in cases}
+        available = {case["target_tokens"] for case in document["cases"]}
+        if not targets <= available:
+            raise ValueError("Retrieval manifest does not cover all throughput lengths.")
+        if (args.results / (args.lane + "-retrieval")).exists():
+            raise ValueError("The follow-up retrieval lane already exists.")
     out = args.results / args.lane
     out.mkdir(parents=True, exist_ok=False)
     status = {"engine": args.engine, "lane": args.lane, "weights": args.weights,
@@ -201,6 +215,13 @@ def run(args):
               "manifest_tokenizer_sha256": manifest.get("tokenizer_sha256"),
               "manifest_corpus_sha256": manifest.get("corpus_sha256"),
               "command": command, "started_utc": now(), "ready": False, "cases": []}
+    if followup:
+        status.update(followup_retrieval_lane=args.lane + "-retrieval", followup_started=False)
+    if shared_server is not None:
+        status.update(shared_server_lane=shared_server[2].name,
+                      shared_server_log=os.path.relpath(shared_server[2] / "server.log", out),
+                      shared_warmup=os.path.relpath(shared_server[2] / "warmup.json", out),
+                      shared_device_log=os.path.relpath(shared_server[2] / "device.csv", out) if shared_server[3] else None)
     status_path = out / "status.json"
     save_json(status_path, status)
     manifest_directory = args.manifest.parent
@@ -209,9 +230,10 @@ def run(args):
     device_log = None
     stop = False
     try:
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", args.port)) == 0:
-                raise RuntimeError(f"Port {args.port} already has a server.")
+        if shared_server is None:
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", args.port)) == 0:
+                    raise RuntimeError(f"Port {args.port} already has a server.")
         if args.sample_gpu:
             device_log = (out / "device.csv").open("w", encoding="utf-8")
             try:
@@ -220,30 +242,39 @@ def run(args):
                      "--format=csv,nounits", "-l", "1"], stdout=device_log, stderr=subprocess.STDOUT)
             except OSError as exc:
                 status["device_sampling_error"] = str(exc)
-        with (out / "server.log").open("w", encoding="utf-8") as log:
-            startup = time.monotonic()
-            server = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-            while server.poll() is None and time.monotonic() - startup < args.startup_timeout:
-                try:
-                    with urlopen(f"http://127.0.0.1:{args.port}/v1/models", timeout=3) as response:
-                        model = json.load(response)["data"][0]["id"]
-                    break
-                except (OSError, ValueError, KeyError, IndexError):
-                    time.sleep(2)
+        log_context = (out / "server.log").open("w", encoding="utf-8") if shared_server is None else nullcontext()
+        with log_context as log:
+            if shared_server is not None:
+                server, model = shared_server[:2]
+                if server.poll() is not None:
+                    raise RuntimeError(f"Shared server exited with code {server.poll()}; see shared_server_log.")
             else:
-                raise RuntimeError(f"Server did not start (exit code {server.poll()}); see server.log.")
-            status.update(ready=True, model=model, startup_s=time.monotonic() - startup)
+                startup = time.monotonic()
+                server = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                while server.poll() is None and time.monotonic() - startup < args.startup_timeout:
+                    try:
+                        with urlopen(f"http://127.0.0.1:{args.port}/v1/models", timeout=3) as response:
+                            model = json.load(response)["data"][0]["id"]
+                        break
+                    except (OSError, ValueError, KeyError, IndexError):
+                        time.sleep(2)
+                else:
+                    raise RuntimeError(f"Server did not start (exit code {server.poll()}); see server.log.")
+                status["startup_s"] = time.monotonic() - startup
+            status.update(ready=True, model=model)
             save_json(status_path, status)
             client = request_args(args.port, model, args.reasoning, args.timeout, args.tokens, ignore_eos=not retrieval)
-            warmup = one_request(client, {"prompt": WARMUP_PROMPT, "max_tokens": 12}, -1)
-            save_json(out / "warmup.json", warmup)
-            if warmup.get("error"):
-                raise RuntimeError(f"Short warmup failed: {warmup['error']}")
+            if shared_server is None:
+                warmup = one_request(client, {"prompt": WARMUP_PROMPT, "max_tokens": 12}, -1)
+                save_json(out / "warmup.json", warmup)
+                if warmup.get("error"):
+                    raise RuntimeError(f"Short warmup failed: {warmup['error']}")
             for index, case in enumerate(cases):
                 result = dict(case)
                 target, payload = case["target_tokens"], case["payload_tokens"]
                 if server.poll() is not None:
-                    result.update(status="server_exited", reason=f"Server exited with code {server.poll()}; see server.log.")
+                    log_name = "shared_server_log" if shared_server is not None else "server.log"
+                    result.update(status="server_exited", reason=f"Server exited with code {server.poll()}; see {log_name}.")
                 elif payload + args.tokens > args.context_limit:
                     result.update(status="context_not_configured", reason="Payload and requested output exceed this lane's configured context.")
                 else:
@@ -267,6 +298,15 @@ def run(args):
                 print(f"{args.lane}: {target} repeat {case['repeat']} {result['status']}", flush=True)
                 status["cases"].append(result)
                 save_json(status_path, status)
+            if followup:
+                child = argparse.Namespace(**vars(args))
+                child.manifest, child.lane = followup, args.lane + "-retrieval"
+                child.retrieval_manifest, child.sample_gpu = None, False
+                child.sizes = sorted({case["target_tokens"] for case in cases})
+                status["followup_started"] = True
+                status["throughput_ended_utc"] = now()
+                save_json(status_path, status)
+                status["followup_exit_code"] = run(child, shared_server=(server, model, out, device_log is not None))
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
         status["error"] = str(exc)
         print(status["error"], file=sys.stderr, flush=True)
@@ -274,7 +314,7 @@ def run(args):
         status["error"] = "Lane interrupted."
         stop = True
     finally:
-        if server is not None:
+        if server is not None and shared_server is None:
             status["server_exit_code_before_cleanup"] = server.poll()
             with suppress(ProcessLookupError):
                 os.killpg(server.pid, signal.SIGTERM)
@@ -300,9 +340,10 @@ def run(args):
                 status["cases"].append({**case, "status": "not_run", "reason": status.get("error", "Lane ended before request.")})
         status["ended_utc"] = now()
         save_json(status_path, status)
-    if stop:
+    if stop or status.get("followup_exit_code") == 130:
         return 130
-    return int(any(c["status"] != "ok" for c in status["cases"]))
+    return int(bool(status.get("error") or status.get("followup_exit_code"))
+               or any(c["status"] != "ok" for c in status["cases"]))
 
 
 SUMMARY_FIELDS = ("prompt_tokens", "completion_tokens", "ttft_s", "effective_prefill_tok_s", "decode_tok_s", "e2e_s")
@@ -420,6 +461,8 @@ def main():
     bench.add_argument("--port", type=int, default=23728)
     bench.add_argument("--context-limit", type=int, required=True)
     bench.add_argument("--manifest", type=Path, required=True)
+    bench.add_argument("--retrieval-manifest", type=Path,
+                       help="After throughput, run retrieval on the same server into a separate <lane>-retrieval receipt.")
     bench.add_argument("--results", type=Path, required=True)
     bench.add_argument("--sizes", type=int, nargs="+")
     bench.add_argument("--tokens", type=int, default=128)

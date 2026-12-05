@@ -166,6 +166,16 @@ Use the context cap and precision that successfully served each engine's through
 failed attempts alongside successful lanes. The summary records the count recovered, the count actually graded,
 and the count expected from all attempted prompts.
 
+To avoid repeating expensive model loading and kernel tuning, a `long_context.py run` throughput command may add
+`--retrieval-manifest /path/to/retrieval-prompts/manifest.json`. It runs the original throughput requests first, then
+natural-EOS retrieval at the same selected lengths on that server. The common short warmup runs once; no full prompt
+is added before the timed throughput. Retrieval gets its own `<lane>-retrieval/status.json`, with links to the shared
+server log, warmup and GPU samples. It has no second startup measurement. The GPU log covers the whole session;
+`throughput_ended_utc` marks the end of the throughput phase. A retrieval failure returns nonzero while preserving the
+original throughput cases. If server startup fails, `followup_started` remains false and no retrieval is attempted.
+Keep prefix reuse disabled and validate cached-token usage as with separate sessions. Protocol and cleanup tests run
+without a GPU using `python3 -m unittest eng/tests/test_qwen4_long_context.py -v`.
+
 ## Concurrent throughput and quality comparison
 
 Copy each `run_lane.py` lane directory with its `status.json`, `c16.json`, `c16.jsonl`,
