@@ -248,9 +248,11 @@ Qwen4 PLE 预读与保留末 token 的前缀场景，以及 GGML CUDA GDN。Dire
 | 硬件 / 用途 | 预设 | 模型 |
 |---|---|---|
 | Apple Silicon，48 GB | [qwen4-35b-a3b.json](../../config/qwen4-35b-a3b.json) | `ggml_metal`，UD-Q4_K_XL，两分片共 36.2 GB |
-| NVIDIA，24 GB GPU | [qwen4-35b-a3b-cuda.json](../../config/qwen4-35b-a3b-cuda.json) | `ggml_cuda`，UD-IQ4_XS，两分片共 32.0 GB |
+| NVIDIA，24 GB GPU | [qwen4-35b-a3b-cuda.json](../../config/qwen4-35b-a3b-cuda.json) | `ggml_cuda`，UD-IQ4_XS，两分片共 32.0 GB，面向并发服务 |
+| NVIDIA，单活动请求 | [local/qwen4-35b-a3b-cuda-dflash2.json](../../config/local/qwen4-35b-a3b-cuda-dflash2.json) | 叠加在 NVIDIA 预设上的 DFlash2 配置 |
 | Apple Silicon 上的技能与代码工具 | [agent-qwen4-35b-a3b.json](../../config/agent-qwen4-35b-a3b.json) | UD-Q4_K_XL，附智能体宿主配置 |
 
+Apple Silicon、智能体预设及 NVIDIA DFlash2 叠加配置会下载可用的固定版本草稿。
 两套模型包的第二分片都是 11.5 GB 的 PLE n-gram 表。TensorSharp 在主机上从文件
 映射中读取需要的行，不把整张表绑定到 GPU，因此下载大小与加速器常驻权重大小不同。
 
@@ -260,32 +262,38 @@ Qwen4 PLE 预读与保留末 token 的前缀场景，以及 GGML CUDA GDN。Dire
 数据及 4 字节索引，展开后则需暂存 8,192 字节。开关默认关闭，也支持下一块的预取。
 
 完成常规的[原生后端配置](../getting_started_zh-cn.md)后，通过 Apple Silicon
-预设运行文本提示并启用内嵌 MTP：
+预设运行文本提示：
 
 ```bash
 echo "解释 n-gram 嵌入与 MoE 专家的区别。" > prompt.txt
 dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- \
-  --config config/qwen4-35b-a3b.json --input prompt.txt --max-tokens 256 --spec
+  --config config/qwen4-35b-a3b.json --input prompt.txt --max-tokens 256
 ```
 
 通过浏览器聊天和 OpenAI/Ollama 兼容 API 提供服务：
 
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
-  --config config/qwen4-35b-a3b.json --max-tokens 512 --spec
+  --config config/qwen4-35b-a3b.json --max-tokens 512
 ```
 
 NVIDIA 使用 `--config config/qwen4-35b-a3b-cuda.json`，从源码构建时需启用 CUDA。
+若要启用 DFlash2，在该预设后追加 `--config config/local/qwen4-35b-a3b-cuda-dflash2.json`。
+这个文本配置跳过视觉投影器，默认只允许一个活动请求，初始 KV 分配为 512 个 token。
+实测 24 GiB 卡上，同时加载视觉投影器和 DFlash2 时，处理一个 16K 请求后的混合负载会
+耗尽显存。并发服务或视觉输入使用基础预设。
+
 手动下载时，可用指向第一分片的 `--model`、所需的 `--backend` 与媒体输入匹配的
 `--mmproj` 替换 `--config`。CLI 接受 `--image`；HTTP API 接受图像内容与采样成帧
 的 `video_url`。该模型没有音频输入、图像生成或视频生成路径。
 
 TensorAgent 从 48 GB 内存档位提供 **Qwen4 35B-A3B**，使用 Mac 预设固定的模型
-文件与可选图像投影器。目录条目采用应用的 n-gram 投机策略，与 CLI/服务端通过
-`--spec` 启用的内嵌 MTP 设置分开。详见[应用指南](../../TensorAgent/README.md)。
+文件、可选图像投影器和可选 DFlash2 草稿。已有模型可以在模型列表中下载并加载草稿。
+成功挂载草稿且启用投机解码时，应用使用 DFlash2。没有草稿时仍可使用 n-gram 投机解码。
+详见[应用指南](../../TensorAgent/README.md)。
 
 在 48 GB Apple Silicon Mac 上提供并发文本服务时，可在模型预设后追加
-`--config config/local/qwen4-35b-a3b-metal-concurrency.json`。该实测配置使用 F16 KV、每请求 16K
+`--config config/local/qwen4-35b-a3b-metal-concurrency.json --no-spec`。该实测配置使用 F16 KV、每请求 16K
 上下文、最多 16 路同时运行，以及共享的 16K token 池，使实测的 16 条 534-token 提示无需分两批
 准入。长上下文容量使用独立配置。TensorAgent 会通过已有后端自动使用共享 Metal 执行优化；
 应用的内存与缓存偏好独立于此服务端配置。
@@ -340,12 +348,10 @@ API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`med
 
 ## 投机解码与验证限制
 
-首选的 Unsloth 包内嵌 NextN MTP 草稿块。运行时读取 `nextn_predict_layers`，
-从解码层数中减去它，并加载内嵌草稿块。只有没有发现内嵌草稿层时才会进入独立头加载路径。
-请对上述首选示例使用 `--spec`，此时使用包内的草稿头。
-
-要使用 [Qwen4-35B-A3B DFlash2 伴随 GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)，
-传入 `--draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf`。草稿图在块内使用
+Unsloth 目标模型内嵌 NextN MTP 草稿块。直接加载目标模型时，可传入 `--spec` 使用
+内嵌草稿，或传入 `--draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf` 使用预设中的
+[DFlash2 伴随 GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)。
+传入 `--no-spec` 可关闭投机解码并跳过预设的草稿下载。DFlash2 草稿图在块内使用
 因果注意力，并读取目标模型从零开始计数的第 20、24、28、32、36 层混合器输入。
 共享运行时用目标模型验证草稿 token。该草稿头默认每轮验证最多提出四个 token，
 累积置信度阈值为 0.35。可用 `--spec-draft N` 按负载设置草稿上限。批量验证时，
@@ -353,7 +359,11 @@ API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`med
 在显存不超过 24 GiB 的单张 `ggml_cuda` GPU 上，该草稿头默认将单请求的预填充块
 限制在 2,048 个 token 以内。
 
-预设记录了 2026 年 12 月 4 日进行的完整模型检查：
+DFlash2 的贪婪文本对照中，M5 Pro 的两组均通过 79/80 项，RTX PRO 4000 Blackwell
+的两组均通过 80/80 项，各设备的逐项评分与普通解码一致。M5 Pro 上的代码续写从
+39.2 提升到 61.5 tok/s，提速随提示变化。
+
+此前在 2026 年 12 月 4 日使用普通解码或内嵌 MTP 进行了完整模型检查：
 
 - [Metal UD-Q4_K_XL](../../config/qwen4-35b-a3b.json)，48 GB M5 Pro：文本与 MTP 测量覆盖 512、4K、16K token 提示；投影器正确回答了四个图像问题中的三个。
 - [GGML CUDA UD-IQ4_XS](../../config/qwen4-35b-a3b-cuda.json)，24 GB RTX A5000：文本、并发服务与单流 MTP 测量；GSM8K 前 50 个测试问题中答对 49 个。

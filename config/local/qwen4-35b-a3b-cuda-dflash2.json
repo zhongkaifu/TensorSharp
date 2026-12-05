@@ -1,0 +1,19 @@
+{
+  // Apply after config/qwen4-35b-a3b-cuda.json for text with DFlash2 on a single NVIDIA GPU.
+  // Skip the vision projector and limit admission to one active sequence by default to leave room on 24 GiB.
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-../../models}",
+    "draftRepo": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/resolve/968bfc9877f4b31a46abe753342e83eb85fb830d"
+  },
+  "environment": {
+    "TS_KV_INITIAL_TOKENS": "512",
+    "TS_SCHED_MAX_RUNNING_SEQS": "1"
+  },
+  "mmproj": "none",
+  "draft-model": {
+    "path": "${modelRoot}/qwen4-35b-a3b/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+    "urls": ["${draftRepo}/dflash2-Qwen4-35B-A3B-Q8_0.gguf"],
+    "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+    "optional": true
+  }
+}

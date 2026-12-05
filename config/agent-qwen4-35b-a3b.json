@@ -17,11 +17,12 @@
   // from the file mapping and keeps the rest on the GPU. Chat-only setup, and
   // the measurements: config/qwen4-35b-a3b.json.
   //
-  // A missing model file downloads from "repo" into ${root}.
+  // Missing trunk files download from "repo" into ${root}. The draft is shared with the service presets.
   "variables": {
     "modelRoot": "${TENSORSHARP_MODELS:-/Users/zhongkaifu/work/models}",
     "root": "${modelRoot}/qwen4-35b-a3b/UD-Q4_K_XL",
     "repo": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c",
+    "draftRepo": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/resolve/968bfc9877f4b31a46abe753342e83eb85fb830d",
     "skillsRoot": "${TENSORSHARP_SKILLS:-/Users/zhongkaifu/work/TensorSharp/TensorAgent/skills}"
   },
 
@@ -65,6 +66,15 @@
         "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
       }
     ]
+  },
+
+  // This companion enables DFlash2. The runtime defaults to four proposals and a 0.35 cumulative confidence gate.
+  // Pass --no-spec to skip the configured draft. Startup falls back to plain decoding if the draft is unavailable.
+  "draft-model": {
+    "path": "${modelRoot}/qwen4-35b-a3b/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+    "urls": ["${draftRepo}/dflash2-Qwen4-35B-A3B-Q8_0.gguf"],
+    "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+    "optional": true
   },
 
   // ---- Agent Skills -------------------------------------------------------
@@ -120,10 +130,6 @@
   "code-exec-max-output": 65536
 
   // Not set, deliberately:
-  //   Speculative decoding. The MTP head is built into the trunk GGUF
-  //     ("spec": true turns it on), but on an M5 Pro it was within noise of
-  //     plain decode on short prompts (57.2 against 56.2 tok/s), and four
-  //     requests at once 116 against 115 tok/s in all.
   //   "mmproj" -- the vision projector costs ~1.8 GB once loaded. If the agent
   //     needs to read images, add
   //       "mmproj": { "path": "${modelRoot}/qwen4-35b-a3b/mmproj-F16.gguf",

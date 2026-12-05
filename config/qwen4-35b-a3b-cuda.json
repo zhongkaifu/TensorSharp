@@ -2,6 +2,7 @@
   // Qwen4-35B-A3B on NVIDIA (ggml_cuda): unsloth's UD-IQ4_XS plus the vision projector, every expert on one 24 GB
   // GPU.
   //   TensorSharp.Server.Host --config config/qwen4-35b-a3b-cuda.json
+  // For DFlash2 text generation on one stream, layer config/local/qwen4-35b-a3b-cuda-dflash2.json after this preset.
   //
   // Two gguf-split shards, 32.0 GB: the trunk with the experts (20.5 GB, on the GPU), then the 11.5 GB per-layer-input
   // n-gram table, whose rows the engine gathers on the host from the file mapping (it never binds it on the GPU). The
@@ -54,7 +55,7 @@
     "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
   }
 
-  // MTP speculative decoding with the head built into the trunk GGUF (blk.40), for one user at a time:
+  // Embedded MTP is also available for one user at a time:
   //   "spec": true,
   //   "spec-draft": 2
   // On the A5000: 147.7 tok/s on one stream against 104 plain (llama.cpp's MTP 143.7). Not measured with concurrent

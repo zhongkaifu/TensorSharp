@@ -214,6 +214,7 @@
         "qwen3.8-flash-next-ud-q2_k_xl",
         "qwen4-35b-a3b",
         "qwen4-35b-a3b-cuda",
+        "qwen4-35b-a3b-cuda-dflash2",
         "qwen4-35b-a3b-blackwell-nvfp4",
         "qwen4-35b-a3b-blackwell-long-context",
         "qwen4-35b-a3b-metal-concurrency",
@@ -1199,7 +1200,8 @@
       "layout": "moe",
       "file_sizes": {
         "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": 24719106144,
-        "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": 11520258240
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": 11520258240,
+        "dflash2-Qwen4-35B-A3B-Q8_0.gguf": 431124512
       },
       "notes": [
         "Privileged host settings are never replayed automatically; use isolated fixture tools. Existing absolute skills/model defaults need explicit overrides."
@@ -4338,7 +4340,8 @@
       "file_sizes": {
         "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": 24719106144,
         "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": 11520258240,
-        "mmproj-F16.gguf": 899283200
+        "mmproj-F16.gguf": 899283200,
+        "dflash2-Qwen4-35B-A3B-Q8_0.gguf": 431124512
       },
       "notes": [
         "unsloth UD-Q4_K_XL (pinned 85a51187), two shards: the trunk and the 11.5 GB per-layer-input n-gram table the engine reads row by row on the host. The Apple Silicon preset and TensorAgent's qwen4-35b-a3b-q4kxl entry (48 GB tier); M5 Pro 48 GB, 2026-12-04: decode 54-56 tok/s after 512 prompt tokens, 4K TTFT 2.4-2.5 s. Files verified by size and sha256 against the publisher's API."
@@ -4470,6 +4473,30 @@
       },
       "notes": [
         "unsloth UD-IQ4_XS (pinned 85a51187), every expert on one 24 GB GPU. RTX A5000, 2026-12-04: decode 104 tok/s after 512 prompt tokens, 465 tok/s for 16 streams in all; files of the same sizes downloaded from main the day before."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-cuda-dflash2",
+      "config": "config/local/qwen4-35b-a3b-cuda-dflash2.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "requires_configs": ["config/qwen4-35b-a3b-cuda.json"],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-cuda-dflash2.json",
+        "config/regression/source-pins.json",
+        "docs/models/qwen4.md"
+      ],
+      "layout": "moe",
+      "file_sizes": {
+        "dflash2-Qwen4-35B-A3B-Q8_0.gguf": 431124512
+      },
+      "notes": [
+        "Apply after the Qwen4 UD-IQ4_XS CUDA preset. The optional DFlash2 companion enables speculative decoding, and the overlay admits one active sequence by default.",
+        "The inventory records the profile without scheduling automatic model qualification."
       ],
       "status": "configured"
     },

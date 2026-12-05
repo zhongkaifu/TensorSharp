@@ -343,8 +343,8 @@ TensorSharp.Server.Host --config config/gemma-4-26b-a4b.json
 | [`qwen3.8-flash-next-ud-q2_k_xl.json`](qwen3.8-flash-next-ud-q2_k_xl.json) | Qwen3.8 Flash Next (UD-Q2_K_XL, three shards) + vision + shared MTP head | The previous `ggml_metal` preset, for the UD-Q2_K_XL files |
 | [`qwen3.8-27b-metal-dflash2.json`](qwen3.8-27b-metal-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on Apple Silicon (`ggml_metal`), speculative decoding: 34.5 tok/s long-generation decode (21 plain), 49.7 after a 4K-token prompt, 39-52 on code and lists on an M5 Pro |
 | [`qwen3.8-27b-cuda-dflash2.json`](qwen3.8-27b-cuda-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on NVIDIA (`ggml_cuda`), speculative decoding: 155-178 tok/s long-generation decode (89-96 plain), 168-192 for four requests at once on an RTX 5090 |
-| [`qwen4-35b-a3b.json`](qwen4-35b-a3b.json) | Qwen4-35B-A3B (UD-Q4_K_XL, two shards) + vision | Multimodal MoE LLM on Apple Silicon (`ggml_metal`) for a 48 GB Mac: 54-56 tok/s decode after a 512-token prompt, 4K-token prompt TTFT 2.4-2.5 s on an M5 Pro. The 11.5 GB n-gram table (shard 2) is read from the SSD on demand. TensorAgent's `qwen4-35b-a3b-q4kxl` entry downloads the same files |
-| [`qwen4-35b-a3b-cuda.json`](qwen4-35b-a3b-cuda.json) | Qwen4-35B-A3B (UD-IQ4_XS, two shards) + vision | Multimodal MoE LLM on NVIDIA (`ggml_cuda`), every expert on one 24 GB GPU: 104 tok/s decode after a 512-token prompt and 465 tok/s for 16 streams on an RTX A5000; the built-in MTP head (`"spec": true`, `"spec-draft": 2`) gave 147.7 tok/s on one stream |
+| [`qwen4-35b-a3b.json`](qwen4-35b-a3b.json) | Qwen4-35B-A3B (UD-Q4_K_XL, two shards) + vision + DFlash2 Q8_0 | Multimodal MoE LLM on Apple Silicon (`ggml_metal`) for a 48 GB Mac. Plain decode measured 54-56 tok/s after a 512-token prompt, with 2.4-2.5 s TTFT at 4K on an M5 Pro. The 11.5 GB n-gram table (shard 2) is read from the SSD on demand |
+| [`qwen4-35b-a3b-cuda.json`](qwen4-35b-a3b-cuda.json) | Qwen4-35B-A3B (UD-IQ4_XS, two shards) + vision | Multimodal MoE LLM on NVIDIA (`ggml_cuda`). Plain decode on one RTX A5000 (24 GB) measured 104 tok/s after a 512-token prompt and 465 tok/s for 16 streams. Add [`local/qwen4-35b-a3b-cuda-dflash2.json`](local/qwen4-35b-a3b-cuda-dflash2.json) as a second config for DFlash2 text generation with one active sequence |
 | [`gemma-4-e4b.json`](gemma-4-e4b.json) | Gemma-4 E4B **uncensored** (TrevorJS's community build, Q8_0) + stock unsloth vision projector + AtomicChat MTP draft | Multimodal LLM |
 | [`gemma-4-12b.json`](gemma-4-12b.json) | Gemma-4 12B (QAT) + vision + MTP draft | Multimodal LLM |
 | [`gemma-4-26b-a4b.json`](gemma-4-26b-a4b.json) | Gemma-4 26B-A4B (MoE) + vision + MTP draft | Multimodal MoE LLM |
@@ -374,7 +374,7 @@ Notes:
   requests prefilling from position zero; retained-prefix and concurrent
   requests decode plainly. See the [model guide](../docs/models/qwen38-flash-next.md)
   for supported execution paths and measured limits.
-- **Speculative decoding** is lossless and works on **both** hosts — a key here
+- **Speculative decoding** verifies drafts with the target on **both** hosts. A key here
   becomes the matching flag, and `TensorSharp.Cli` honours every one of them.
   There is one spelling per option: `"spec"`, `"spec-type"`, `"spec-draft"`,
   `"spec-pmin"` and `"draft-model"` (the old `"mtp-*"` / `"spec-draft-model"`
@@ -388,8 +388,7 @@ Notes:
   diffusion, image, video and embedding configs do not decode token by token at all.
 - **The three `gemma-4-*.json` files speculate by default, on both hosts.**
   Naming their MTP `"draft-model"` turns speculation on, with no `"spec"` key
-  beside it. Pass `--no-spec` (or add `"no-spec": true`) to decode without it;
-  the draft file is still fetched.
+  beside it. Pass `--no-spec` or set `"no-spec": true` in a later config to skip the configured draft.
 - **Qwen-Image-2.1** ([`qwen-image-2.1.json`](qwen-image-2.1.json)): `--prompt "…"
   --output out.png` generates an image, and adding `--image in.png` edits it instead.
   Add `--mask selection.png` to edit the selected region of the first image while
@@ -692,7 +691,7 @@ TensorSharp.Server.Host --config config/agent-qwen3.8-27b.json
 |------|-------|----------------------|
 | [`agent-qwen3.8-27b.json`](agent-qwen3.8-27b.json) | Qwen3.8-27B (UD-Q4_K_XL, 16.4 GB) | Off — the embedded NextN head measured only ~1.04× |
 | [`agent-qwen3.6-35b-a3b.json`](agent-qwen3.6-35b-a3b.json) | Qwen3.6-35B-A3B MoE (UD-IQ2_XXS, 11 GB) | Off — MTP measured **2× slower** on this MoE |
-| [`agent-qwen4-35b-a3b.json`](agent-qwen4-35b-a3b.json) | Qwen4-35B-A3B MoE (UD-Q4_K_XL, 36.2 GB in two shards; a 48 GB Mac) | Off — the built-in MTP head measured within noise of plain decode (57.2 vs 56.2 tok/s on short prompts) |
+| [`agent-qwen4-35b-a3b.json`](agent-qwen4-35b-a3b.json) | Qwen4-35B-A3B MoE (UD-Q4_K_XL, 36.2 GB in two shards, for a 48 GB Mac) | Optional DFlash2 Q8_0 download, shared with the service presets. The runtime uses up to four proposals with a 0.35 cumulative confidence gate. Pass `--no-spec` to skip the configured draft |
 | [`agent-gemma-4-12b.json`](agent-gemma-4-12b.json) | Gemma-4 12B (QAT UD-Q4_K_XL, 6.3 GB) | **On** — MTP draft head, auto window 7 |
 | [`agent-gemma-4-26b-a4b.json`](agent-gemma-4-26b-a4b.json) | Gemma-4 26B-A4B MoE (QAT UD-Q4_K_XL, 13.3 GB) | Off — no Metal MoE measurement exists yet |
 

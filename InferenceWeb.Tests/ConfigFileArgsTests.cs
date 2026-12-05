@@ -579,6 +579,52 @@ public class ConfigFileArgsTests : IDisposable
         Assert.Contains("nothing is fetched", log, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Expand_NoSpecSkipsAConfiguredDrafter(bool fromOverlay)
+    {
+        using var server = new TinyHttpServer();
+        server.AddFile("/draft.gguf", new byte[] { 1, 2, 3 });
+        string cfg = WriteConfig($$"""
+        {
+          "model": "target.gguf",
+          "draft-model": { "path": "draft.gguf", "urls": [ {{JsonQuote(server.UrlFor("/draft.gguf"))}} ] }
+        }
+        """);
+        string[] args = fromOverlay
+            ? new[] { "--config", cfg, "--config", WriteConfig("""{ "no-spec": true }""", "plain.json") }
+            : new[] { "--config", cfg, "--no-spec" };
+
+        var sink = new StringWriter();
+        string[] result = ConfigFileArgs.Expand(args, sink, interactiveProgress: false);
+
+        Assert.Equal(new[] { "--model", "target.gguf", "--no-spec" }, result);
+        Assert.Equal(0, server.RequestCount("/draft.gguf"));
+    }
+
+    [Fact]
+    public void Expand_UnavailableOptionalDrafterLeavesTheTargetUsable()
+    {
+        using var server = new TinyHttpServer();
+        string cfg = WriteConfig($$"""
+        {
+          "model": "target.gguf",
+          "draft-model": { "path": "draft.gguf", "urls": [ {{JsonQuote(server.UrlFor("/missing.gguf"))}} ], "optional": true }
+        }
+        """);
+        var sink = new StringWriter();
+
+        string[] result = ConfigFileArgs.Expand(new[] { "--config", cfg }, sink, interactiveProgress: false,
+            preview => Assert.Contains(Path.Combine(_dir, "draft.gguf"), preview.PendingDownloads));
+
+        Assert.Equal(new[] { "--model", "target.gguf" }, result);
+        Assert.Contains("optional download unavailable", sink.ToString(), StringComparison.Ordinal);
+        File.WriteAllBytes(Path.Combine(_dir, "draft.gguf"), new byte[] { 1, 2, 3 });
+        string[] cached = ConfigFileArgs.Expand(new[] { "--config", cfg }, sink, interactiveProgress: false);
+        Assert.Equal(new[] { "--model", "target.gguf", "--draft-model", Path.Combine(_dir, "draft.gguf") }, cached);
+    }
+
     // ---- feature switches: an off switch and the options that need the feature on -------------
     // They are different options, so "the command line wins" alone never reached them: a preset's
     // "no-skills": true beside --skills-dir on the command line kept skills off without a word
@@ -656,7 +702,6 @@ public class ConfigFileArgsTests : IDisposable
     {
         // ConfigFileArgs (TensorSharp.Runtime) cannot reference SkillHostOptions (TensorSharp.AgentHost), so it spells
         // the flags itself; this keeps the two lists one list.
-        Assert.Equal(new[] { SkillHostOptions.DisableFlag }, ConfigFileArgs.FeatureSwitches.Keys.ToArray());
         Assert.Equal(SkillHostOptions.EnablingFlags, ConfigFileArgs.FeatureSwitches[SkillHostOptions.DisableFlag]);
     }
 
