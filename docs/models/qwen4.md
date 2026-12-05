@@ -416,10 +416,12 @@ and 256K input tokens, with separate C1/C4/C8/C16 serving measurements:
   reserves its prompt and output capacity within the unchanged 262,400-token
   window. This configuration completed both performance and long retrieval.
   The separate concurrent profile above was measured with 534 input tokens.
-- MLX changes were checked with native executor tests and real Qwen4 diagnostics
-  through the shared runtime, including 4K sparse-attention retrieval and a
-  matched 64K prefill/decode comparison. The
-  public Qwen4 MLX loader remains disabled; this is not a supported MLX serving recipe.
+- MLX changes were checked with 28 native executor tests and real Qwen4 diagnostics
+  through the shared runtime. The latest 64K/128K/256K internal runs completed
+  128 output tokens and recovered all three retrieval codes at each length.
+  The 64K retrieval still failed the strict three-line format check. These runs
+  do not cover HTTP serving quality or concurrency. The public Qwen4 MLX loader
+  remains disabled; this is not a supported MLX serving recipe.
 
 These checks do not establish general quality equivalence or performance parity
 with SGLang. Generated reports, traces and per-case outcomes stay in ignored
