@@ -211,9 +211,11 @@ The serving preset otherwise pins its sampling values even when the request prov
 
 For a single stream with prompts up to 256K tokens, load the
 [long-context settings](local/qwen4-35b-a3b-blackwell-long-context.json) after
-the checkpoint preset by passing a second `--config`. This uses a 262,400-token
-context, 1,024-token prefill chunks, and the CUDA sparse prefill and indexed decode
-paths. The KV cache starts at 2,048 tokens and grows with the request.
+the checkpoint preset by passing a second `--config`. This Blackwell preset
+targets GPUs with 32 GB or more and uses a 262,400-token context, 4,096-token
+prefill chunks, fused GDN prompt convolution and Q/K normalization, and the CUDA
+sparse prefill and indexed decode paths. The F16 KV cache starts at 2,048 tokens
+and grows with the request.
 
 The map can also turn on [OpenTelemetry export](../USAGE.md#telemetry-opentelemetry) for
 either host. An `OTEL_EXPORTER_OTLP_ENDPOINT` already in the process environment still wins;

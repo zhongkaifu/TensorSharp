@@ -152,9 +152,10 @@ the kernel and stream organization used by SGLang for Qwen4.
   during eligible single-stream F16 decode. `TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE=1`
   reads the mapped F16 pooled keys directly and keeps FP32 index scores.
 
-For single-stream prompts up to 256K on Blackwell, pass the
+For single-stream prompts up to 256K on Blackwell GPUs with 32 GB or more, pass the
 [long-context settings](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)
-as a second `--config` after the NVFP4 snapshot preset.
+as a second `--config` after the NVFP4 snapshot preset. It uses 4,096-token
+prefill chunks and fuses GDN prompt convolution with Q/K normalization.
 
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF
