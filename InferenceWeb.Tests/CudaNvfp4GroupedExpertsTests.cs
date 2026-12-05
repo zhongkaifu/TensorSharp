@@ -10,7 +10,7 @@ using Xunit;
 
 namespace InferenceWeb.Tests;
 
-public sealed class CudaNvfp4GroupedExpertsTests
+public sealed partial class CudaNvfp4GroupedExpertsTests
 {
     private const int Nvfp4 = 40;
 

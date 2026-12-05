@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using TensorSharp.GGML;
 using TensorSharp.Runtime;
@@ -61,6 +62,26 @@ internal sealed class Qwen4HuggingFacePleTable
         return output;
     }
 
+    // The same scale-adjusted table used by CopyRow and UVA. Bound as a read-only graph input.
+    internal float[] Fp8Lookup => _fp8Values;
+
+    internal bool SupportsPackedRows => _fp8Values != null && _width % sizeof(int) == 0 && BitConverter.IsLittleEndian;
+
+    internal unsafe int[] ReadPackedRows(int[] ids)
+    {
+        if (!SupportsPackedRows) throw new InvalidOperationException("This PLE table cannot supply packed FP8 rows.");
+        ValidateIds(ids);
+        int wordsPerRow = _width / sizeof(int);
+        var words = new int[checked(ids.Length * wordsPerRow)];
+        Parallel.For(0, ids.Length, i =>
+        {
+            var (data, index) = RowLocation(ids[i]);
+            var source = new ReadOnlySpan<byte>((byte*)data + index, _width);
+            source.CopyTo(MemoryMarshal.AsBytes(words.AsSpan(i * wordsPerRow, wordsPerRow)));
+        });
+        return words;
+    }
+
     internal void ValidateIds(ReadOnlySpan<int> ids)
     {
         foreach (int id in ids)
@@ -110,7 +131,7 @@ internal sealed class Qwen4HuggingFacePleTable
         return GgmlPleUvaTable.TryCreate(shards, mappings, rows, _fp8Values, out reason);
     }
 
-    private unsafe void CopyRow(int id, Span<float> destination)
+    private (IntPtr Data, long Index) RowLocation(int id)
     {
         int low = 0, high = _shards.Length - 1;
         while (low < high)
@@ -120,8 +141,13 @@ internal sealed class Qwen4HuggingFacePleTable
             else low = mid + 1;
         }
         long row = id - (low == 0 ? 0 : _shards[low - 1].LastRow);
-        long index = row * _width;
-        byte* data = (byte*)_shards[low].Data;
+        return (_shards[low].Data, row * _width);
+    }
+
+    private unsafe void CopyRow(int id, Span<float> destination)
+    {
+        var (address, index) = RowLocation(id);
+        var data = (byte*)address;
         if (_type == GgmlTensorType.I8)
         {
             byte* source = data + index;

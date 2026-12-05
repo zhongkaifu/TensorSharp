@@ -84,6 +84,8 @@ namespace TensorSharp.Graph
         /// the host by syncs; false where the device reads the host bytes themselves (Metal's shared buffers, the
         /// CPU), so a host copy of them moves nothing across.</summary>
         public bool SeparateDeviceCopies { get; init; }
+        /// <summary><see cref="GraphOp.ByteLookup"/> expands packed bytes on the device in an ordinary single-device graph.</summary>
+        public bool DeviceByteLookup { get; init; }
         /// <summary>A program may end in each row's greedy token (a top-1 over the logits, a tie to the lower id), read
         /// back as its F32 value: a greedy verify then reads an id a row instead of the vocabulary's logits. The head is
         /// <see cref="GraphOp.TopK"/> with Ip { 1, 1 } (k 1, greedy) read through a <see cref="GraphOp.Cont"/> as one float a

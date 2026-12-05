@@ -15,14 +15,14 @@ namespace TensorSharp.Cuda
     /// codes [rows][k/2] then UE4M3 scales [rows][k/16] (<see cref="Repack"/>): up to 16 rows run the q8 matvec, more the
     /// FP4 GEMMs (split over K for few rows, TMA-fed for prompt rows).
     /// </summary>
-    internal sealed unsafe class CudaFp4Kernels : CudaPrefillModule
+    internal sealed unsafe partial class CudaFp4Kernels : CudaPrefillModule
     {
         public const string PtxFileName = "tensorsharp_fp4_kernels.ptx";
         public const string CapsKernelName = "ts_fp4_caps";
 
         /// <summary>TS_FP4_VERSION in tensorsharp_fp4_kernels.cu. Bump both for changes to the required
         /// interface. The grouped kernels are probed by name.</summary>
-        public const int CurrentVersion = 9;
+        public const int CurrentVersion = 10;
 
         /// <summary>K values one GEMM stage takes: a planar matrix's row width must be a multiple of it.</summary>
         public const int StageK = 256;
@@ -129,6 +129,7 @@ namespace TensorSharp.Cuda
                 CudaDriverApi.cuFuncSetAttribute(_expertGemm32, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _smem32).ThrowOnError();
                 CudaDriverApi.cuFuncSetAttribute(_expertGemm64, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _smem64).ThrowOnError();
             }
+            InitializeDevicePrefill(module);
         }
 
         /// <summary>Whether the loaded image carries the FP4 tensor-core bodies (an sm_120a / sm_121a image).</summary>

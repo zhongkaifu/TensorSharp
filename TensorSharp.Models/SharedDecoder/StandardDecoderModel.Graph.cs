@@ -4776,6 +4776,18 @@ namespace TensorSharp.Models
             /// <summary>F32 values that stay what they are while the rows' positions move.</summary>
             internal int ConstantInputF32(float[] values, params long[] ne) => InputF32(values, InputKind.Constant, ne);
 
+            /// <summary>Use a packed lookup wherever the step's plan uses an executor that can expand it on the device.</summary>
+            internal bool CanUseDeviceByteLookup => _m.GraphExecutor.Capabilities.DeviceByteLookup
+                && (!_m.IsGgmlBackend || (_m.Mesh.IsSingleDevice && !_m.RankGraphs
+                    && _m.LayerSplitGroup == null && !_m.AnyExpertLayerOffloaded()));
+
+            /// <summary>Bind one packed byte buffer and expand it through a fixed table on the graph's executor.</summary>
+            internal int InputByteLookup(int[] packed, float[] table, long width, long rows, out int input)
+            {
+                input = InputI32(packed, packed.LongLength);
+                return this.EmitByteLookup(input, ConstantInputF32(table, 256), width, rows);
+            }
+
             private int InputF32(float[] values, InputKind kind, long[] ne)
             {
                 int node = Leaf(GraphLeafRole.Input, GraphFormat.F32, ne, IntPtr.Zero, 0);

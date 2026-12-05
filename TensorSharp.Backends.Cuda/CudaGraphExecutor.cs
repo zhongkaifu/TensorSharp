@@ -43,7 +43,9 @@ namespace TensorSharp.Cuda
         /// whose unwritten keys the attention stops before (<see cref="FlashAttention"/>), and record as one CUDA graph
         /// (<see cref="OpenDecodeCapture"/>). A prompt chunk's causal mask arrives as its pattern
         /// (<see cref="GraphCapabilities.StructuralCausalMasks"/>): the prompt kernels read only its keys and floor.</summary>
-        public override GraphCapabilities Capabilities => StructuralMasksForTests ? s_capabilities : s_hostMaskCapabilities;
+        public override GraphCapabilities Capabilities => Kernels is { TakesByteLookup: true }
+            ? (StructuralMasksForTests ? s_byteLookupCapabilities : s_hostMaskByteLookupCapabilities)
+            : (StructuralMasksForTests ? s_capabilities : s_hostMaskCapabilities);
 
         private readonly bool _hcPrefillNorm = Environment.GetEnvironmentVariable("TS_CUDA_HC_PREFILL_NORM") != "0";
 
@@ -64,6 +66,8 @@ namespace TensorSharp.Cuda
         };
 
         private static readonly GraphCapabilities s_hostMaskCapabilities = s_capabilities with { StructuralCausalMasks = false };
+        private static readonly GraphCapabilities s_byteLookupCapabilities = s_capabilities with { DeviceByteLookup = true };
+        private static readonly GraphCapabilities s_hostMaskByteLookupCapabilities = s_hostMaskCapabilities with { DeviceByteLookup = true };
 
         /// <summary>Tests: false gives prompt chunks' causal masks as host values, as before they arrived as their pattern.</summary>
         internal bool StructuralMasksForTests { get; set; } = true;
@@ -1158,6 +1162,20 @@ namespace TensorSharp.Cuda
             return new Value { Tensor = run.Keep(ids) };
         }
 
+        protected override Tensor ByteLookup(Tensor packed, Tensor table, int width, int rows)
+        {
+            if (Kernels is not { TakesByteLookup: true } || packed.Storage is not CudaStorage || table.Storage is not CudaStorage)
+                return base.ByteLookup(packed, table, width, rows);
+            var result = new Tensor(Allocator, DType.Float32, rows, width);
+            try
+            {
+                Launch(new[] { packed, table }, result,
+                    (k, stream) => k.LaunchByteLookup(Ptr(packed), Ptr(table), Ptr(result), width * rows, stream));
+                return result;
+            }
+            catch { result.Dispose(); throw; }
+        }
+
         /// <summary>ggml_get_rows of F32 or F16 rows (a strided view's read in place: a cache's half) by ids on the device (a
         /// top-k's selection, a recorded step's varying rows): gathered there, not read back.</summary>
         protected override Tensor GetRows(Tensor src, Value ids, RunState run)
@@ -1590,7 +1608,8 @@ namespace TensorSharp.Cuda
             ((CudaStorage)sel.Storage).MarkDeviceModified();
             ((CudaStorage)weights.Storage).MarkDeviceModified();
             // The device router always produces in-range IDs for this expert count, even on a non-finite softmax row.
-            if (DeviceNvfp4Experts && rows * k <= cuda.Nvfp4MatvecRows)
+            // Both decode GEMV and the opt-in prefill planner need that provenance before accepting device IDs.
+            if ((DeviceNvfp4Experts && rows * k <= cuda.Nvfp4MatvecRows) || DeviceNvfp4Prefill)
                 _nvfp4SelectionExperts.Add(sel.Storage, (int)experts);
             results[0] = sel;
             results[1] = weights;
@@ -4528,6 +4547,7 @@ namespace TensorSharp.Cuda
 
         protected override void EndRun()
         {
+            ReleaseDevicePrefillPlan();
             ReleaseGroupedNvfp4Input();
             DiscardExpertRowOrders();
             _nvfp4SelectionExperts.Clear();

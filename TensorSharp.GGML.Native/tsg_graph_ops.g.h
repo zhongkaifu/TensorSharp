@@ -11,7 +11,7 @@
 namespace tsg { namespace graph_schema {
 
 constexpr int kVersion = 1;
-constexpr const char* kHash = "b76b50cec0ef614d";
+constexpr const char* kHash = "1379698165e22fcd";
 
 enum TsgGraphOp : int
 {
@@ -80,6 +80,7 @@ enum TsgGraphOp : int
     OP_CUMSUM = 73,
     OP_SSM_SCAN = 74,               // srcs: s, x, dt, a, b, c, ids; ip: [states_kept]
     OP_SWIGLU_OAI = 75,             // srcs: gate, up; fp: [alpha], [limit]
+    OP_BYTE_LOOKUP = 76,            // srcs: packed, table; ip: width, rows
 };
 
 struct OpSignature
@@ -158,6 +159,7 @@ inline const OpSignature* signature(int op)
     case OP_CUMSUM: { static const OpSignature s{ "CumSum", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_SSM_SCAN: { static const OpSignature s{ "SsmScan", 7, 7, 0, 1, 0, 0 }; return &s; }
     case OP_SWIGLU_OAI: { static const OpSignature s{ "SwigluOai", 2, 2, 0, 0, 0, 2 }; return &s; }
+    case OP_BYTE_LOOKUP: { static const OpSignature s{ "ByteLookup", 2, 2, 2, 2, 0, 0 }; return &s; }
     default: return nullptr;
     }
 }
@@ -461,6 +463,12 @@ constexpr int SRC_GATE = 0;
 constexpr int SRC_UP = 1;
 constexpr int FP_ALPHA = 0; constexpr float FP_ALPHA_DEFAULT = 1.702f;
 constexpr int FP_LIMIT = 1; constexpr float FP_LIMIT_DEFAULT = 7.0f;
+}
+namespace byte_lookup {
+constexpr int SRC_PACKED = 0;
+constexpr int SRC_TABLE = 1;
+constexpr int IP_WIDTH = 0;
+constexpr int IP_ROWS = 1;
 }
 } // namespace slots
 

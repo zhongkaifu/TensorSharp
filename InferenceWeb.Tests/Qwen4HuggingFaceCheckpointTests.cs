@@ -78,6 +78,18 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
         Assert.Same(refilled, ple.ReadRows(new[] { 2, 0, 3, 1 }, refilled));
         Assert.Equal(pleRows, refilled);
         Assert.Throws<InvalidDataException>(() => ple.ReadRows(new[] { 4 }));
+        if (quantized)
+        {
+            Assert.True(ple.SupportsPackedRows);
+            int[] repeatedAcrossShards = [2, 0, 3, 1, 2];
+            int[] packed = ple.ReadPackedRows(repeatedAcrossShards);
+            float[] unpacked = Enumerable.Range(0, repeatedAcrossShards.Length * 32)
+                .Select(i => ple.Fp8Lookup[(byte)((uint)packed[i / 4] >> (8 * (i % 4)))]).ToArray();
+            Assert.Equal(ple.ReadRows(repeatedAcrossShards).Select(BitConverter.SingleToInt32Bits),
+                unpacked.Select(BitConverter.SingleToInt32Bits));
+            Assert.Throws<InvalidDataException>(() => ple.ReadPackedRows([1, 4]));
+        }
+        else Assert.False(ple.SupportsPackedRows);
 
         GgufTensorInfo gate = checkpoint.Tensors["blk.0.ffn_gate_exps.weight"];
         GgufTensorInfo up = checkpoint.Tensors["blk.0.ffn_up_exps.weight"];
@@ -135,6 +147,39 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
     {
         using ModelBase model = ModelBase.Create(Fixture(quantized: false), BackendType.GgmlMetal);
         AssertDecode(model, quantized: false);
+    }
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void PackedPlePrefetchKeepsThePrefixAndDeclinesTheWrongRepresentation()
+    {
+        string directory = Fixture(quantized: true);
+        int[] first = Enumerable.Range(0, 18).Select(i => i % 3).ToArray();
+        int[] second = Enumerable.Range(0, 19).Select(i => (i + 1) % 4).ToArray();
+        int[] third = [second[^1], 3, 0];
+        int[] fourth = Enumerable.Range(0, 18).Select(i => (i + third[^1]) % 3).ToArray();
+        var reference = Run(false);
+        var switched = Run(true);
+        Assert.Equal(3, reference.Hits);
+        Assert.Equal(1, switched.Hits);
+        for (int i = 0; i < reference.Logits.Count; i++)
+            Assert.Equal(reference.Logits[i].Select(BitConverter.SingleToInt32Bits), switched.Logits[i].Select(BitConverter.SingleToInt32Bits));
+
+        (List<float[]> Logits, long Hits) Run(bool packed)
+        {
+            using var model = ModelBase.Create(directory, BackendType.GgmlCpu);
+            var runtime = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+            runtime.PackedPlePrefillForTests = packed;
+            runtime.PrepareNextPrefillChunk(second, first.Length);
+            var logits = new List<float[]> { (float[])runtime.ForwardRefill(first).Clone() };
+            runtime.PrepareNextPrefillChunk(third, first.Length + second.Length - 1);
+            logits.Add((float[])runtime.Forward(second[..^1]).Clone());
+            runtime.PackedPlePrefillForTests = false;
+            runtime.PrepareNextPrefillChunk(fourth, first.Length + second.Length + third.Length - 2);
+            logits.Add((float[])runtime.Forward(third[..^1]).Clone());
+            runtime.PackedPlePrefillForTests = packed;
+            logits.Add((float[])runtime.Forward(fourth).Clone());
+            return (logits, runtime.PlePrefetchHitsForTests);
+        }
     }
 
     [GgmlFact(BackendType.GgmlCuda)]

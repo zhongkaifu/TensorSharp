@@ -35,6 +35,7 @@ namespace TensorSharp.Cuda
         private readonly IntPtr _ringAttnLanes64, _ringAttnLanes128;
         private readonly IntPtr _qsaPairAttention, _qsaCoalescedAttention, _qsaSelect512, _qsaTiledScores, _qsaWideTiledScores;
         private readonly IntPtr _hcScatterNorm;
+        private readonly IntPtr _byteLookup;
         private readonly int _multiprocessors;
 
         private CudaGraphKernels(CudaModule module) : base(module, CapsKernelName, CurrentVersion)
@@ -96,6 +97,8 @@ namespace TensorSharp.Cuda
             _topkFewMerge = module.GetFunction("ts_graph_topk_few_merge");
             _getRows = module.GetFunction("ts_graph_get_rows_f32");
             _getRowsF16 = module.GetFunction("ts_graph_get_rows_f16");
+            try { _byteLookup = module.GetFunction("ts_graph_byte_lookup_f32"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _byteLookup = IntPtr.Zero; }
             _setRows = module.GetFunction("ts_graph_set_rows_f32");
             try { _setRowsHeads = module.GetFunction("ts_graph_set_rows_heads_f32"); }
             catch (CudaException ex) when (ex.ErrorCode == 500) { _setRowsHeads = IntPtr.Zero; }
@@ -789,6 +792,16 @@ namespace TensorSharp.Cuda
             CudaDriverApi.cuLaunchKernel(_topkFewPart, (uint)slices, (uint)rows, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
             void** margs = stackalloc void*[] { &part, &ids, &picks, &k };
             CudaDriverApi.cuLaunchKernel(_topkFewMerge, (uint)rows, 1, 1, 256, 1, 1, 0, stream, (IntPtr)margs, IntPtr.Zero).ThrowOnError();
+        }
+
+        internal bool TakesByteLookup => _byteLookup != IntPtr.Zero;
+
+        internal void LaunchByteLookup(IntPtr packed, IntPtr table, IntPtr output, int count, IntPtr stream)
+        {
+            const int threads = 256;
+            void** args = stackalloc void*[] { &packed, &table, &output, &count };
+            CudaDriverApi.cuLaunchKernel(_byteLookup, (uint)((count - 1) / threads + 1), 1, 1, threads, 1, 1, 0, stream,
+                (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
         /// <summary>ggml_get_rows into F32 rows by device int32 ids: src [batches, rowsPerBatch, rowLen] (F32, or F16 when

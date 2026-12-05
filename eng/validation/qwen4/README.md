@@ -103,8 +103,14 @@ bash ts/eng/validation/qwen4/long_context_vm.sh sglang sglang-bf16
 
 Each lane acquires the shared GPU lock and records the server command, precision, revision, GPU samples, complete usage,
 and per-request failures under `/workspace/pr448/long-context/lanes`. Context capacity defaults to 262,400 tokens to
-leave room for template and generated tokens beyond 262,144 input tokens. SGLang defaults to 270,336 tokens because
-its scheduler also needs spare pool pages. An engine may fail startup or run out of
+leave room for template and generated tokens beyond 262,144 input tokens. SGLang keeps that same request context
+limit and reserves a separate KV pool: the context limit plus the output budget and 512 page-reservation tokens,
+rounded up to 1,024 tokens (263,168 by default). `BENCH_SGLANG_KV_POOL_TOKENS` overrides the pool independently;
+the launched command and notes record both limits. Set a larger pool for nondefault page sizes or reservations.
+This separation also applies when passing a smaller context cap: a 16,407-token prompt and 128 fixed output
+tokens need 16,641 pool tokens under SGLang's 64-token-page admission rule, so a shared 16,640-token limit can
+leave the request waiting indefinitely. The launcher gives a 16,640-token context a 17,408-token pool.
+An engine may fail startup or run out of
 memory at that cap. Keep its original lane artifacts and run a separate lower-capacity lane for the points it can serve.
 For example, this records 64K and 128K in a new vLLM lane, using a 131,328-token context cap.
 

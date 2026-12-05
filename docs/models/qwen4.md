@@ -255,6 +255,54 @@ checkpoints. Image and sampled-video input use the matching external GGUF
 projector. The official FP8 checkpoint uses a different text-weight format
 and the loader reports it as unsupported.
 
+### Experimental CUDA prefill paths
+
+Both switches default to off. The implementations use the shared tensor graph
+executor and keep the checkpoint's weights and KV settings. The reference
+revisions for the grouped expert and compact lookup work are SGLang
+`b69214f35e86050e9e7663fefb0836c2b630b323` and Strata
+`f60fcb314f0e6e58f0609fbcd1b1e83eb263e800`. Strata's published Balanced pack
+uses different quantized weights and a separate PLE table. It is a separate
+model configuration. [SGLang revision](https://github.com/sgl-project/sglang/commit/b69214f35e86050e9e7663fefb0836c2b630b323) · [Strata revision](https://github.com/Niko1221/Strata/tree/f60fcb314f0e6e58f0609fbcd1b1e83eb263e800) · [Strata model card](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+
+- `TS_PACKED_BYTE_LOOKUP_PREFILL=1` stages only the requested FP8 PLE rows as
+  packed bytes and expands them on the GPU using the existing 256-entry FP32
+  table. The shared `ByteLookup` op also has a CPU reference. On eligible
+  Qwen4 CUDA prefill chunks of at least 32 rows, each input token transfers
+  2 KiB of table rows instead of 8 KiB of expanded values, plus the small
+  lookup table per step. It reuses the runtime's next-chunk prefetch and works
+  without registering the full table for UVA. Small chunks, unsupported table
+  types and GGML plans that use host-expert pauses or ranked execution keep
+  the existing float staging path. Direct CUDA requires the corresponding
+  compiled kernel for device lookup.
+- `TS_CUDA_NVFP4_DEVICE_PREFILL=1` enables the Direct CUDA executor to group
+  recognized device router IDs for eligible resident NVFP4 expert products.
+  It reuses a route plan and can reuse gathered and quantized gate/up input.
+  The executor selects the existing Q8 matvec, split-K or TMA kernels by
+  expert group size. Other input layouts, unsupported devices, activations or
+  workspace sizes retain the existing executor selection. The graph preserves
+  expert outer scales and the original route order of the weighted sum.
+  Use the paired managed build and SM120/SM121 FP4 fatbin, or rebuild the
+  CUDA kernels with nvcc. The launchers expect FP4 module v10. They decline
+  a v9 FP4 image and use the available fallback products.
+
+On an RTX PRO 4500 Blackwell, 40 feature tests passed without skips. Coverage
+included the shared graph schema, bitwise `ByteLookup` checks with replacement
+inputs, the Qwen4 PLE prefetch and held-back prefix, and GGML CUDA GDN. The
+Direct CUDA `ByteLookup` test captured and replayed with updated packed inputs
+and lookup tables. Seven of the tests used the portable compute_75 PTX for
+the generic graph module, with the file read verified and CUDA's JIT cache
+disabled. All four targeted Direct CUDA routing cases and all 16 cases in the
+grouped-expert suite passed without skips. The broader run includes the four
+targeted cases.
+
+The [synthetic routed-projection diagnostic](../../eng/validation/CudaNvfp4PrefillProbe/README.md)
+compared 1,024 and 4,096 rows with seven measured pairs per shape. It checked
+every output bit and measured a synchronized graph from the router through
+one expert projection and row restoration. Whole-model throughput and quality
+are measured separately. On the earlier 24 GiB card, the full Direct CUDA
+baseline needed host experts, and their path rejected per-expert NVFP4 scales.
+
 ## CLI, server and TensorAgent
 
 The checksum-pinned presets download their model shards and matching F16
