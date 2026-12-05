@@ -6,7 +6,7 @@ TensorSharp 通过共享解码运行时 `Qwen4ExpRuntimeModel` 加载 Qwen4-35B-
 GGUF 或本地 Hugging Face safetensors 快照。正式版 Qwen4 与早期的 [Qwen3.8-Flash-Next 预览版](qwen38-flash-next_zh-cn.md)
 都使用 `general.architecture = qwen4exp`，但权重、模型尺寸与伴随文件不同。
 当前源码处理 Qwen4 的合并投影张量、`qwen4` 预分词器与紧凑的思考/模板格式。
-下面的预设记录了该模型在 Metal 与 CUDA 上的验证；本次文档更新没有重跑这些测量。
+下面的预设记录了指定检查点和配置在 Metal 与 CUDA 上的模型验证。
 
 ## 模型与下载
 
@@ -190,6 +190,22 @@ MLX 与 GGML Metal 可读取共享运行时的结构化因果掩码描述，在�
 64K 诊断生成的 128 个 token ID 与原先主机选择路径完全一致；这些诊断不改变公开 MLX
 加载入口的支持策略。
 
+GGML Metal 的共享图执行器可直接将兼容的 `TopKMask` 选择展开为按位置升序排列、去重后的
+键列表，省掉选中掩码的物化与扫描，仍使用原有注意力内核及累加顺序。
+`TS_METAL_QSA_COMPACT_PICKS=0` 可恢复先生成掩码再压缩的路径。新增原生代码均属于
+TensorSharp，未修改拉取的 ggml 依赖。
+
+MLX 执行器让参数布局相同的精确 F32 评分内核跨矩阵尺寸复用，避免上下文增长时反复编译专用版本。
+`TS_MLX_TILED_EXACT_MATMUL=1` 可选择分块实现，让多个查询共享键读取；每个输出仍按 K 递增顺序
+执行 FP32 融合乘加。两条路径均与顺序 FP32 FMA 比较，覆盖不完整分块。
+两条实验路径仍需显式开启：`TS_MLX_SPARSE_QSA=1` 启用选中单元预填充；
+`TS_MLX_SORTED_EXPERT_PREFILL=1` 将已驻留的量化专家路由分组，执行三次排序后的 MLX
+量化矩阵乘法，再恢复原路由顺序与加权归并。两者均实现共享图区域，同样的图契约可供其他模型
+复用，不支持的形状或格式保持原路径。索引式 MLX 解码需同时设置
+`TS_MLX_SPARSE_QSA=1` 和 `TS_MLX_SPARSE_QSA_DECODE=1`，单独启用预填充不会将其开启。
+关闭设备 TopK 或 LightningIndexer 路径时，也不会启用稀疏融合。这些实验开关不改变公开 Qwen4
+MLX 加载入口的支持策略。
+
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。
 
@@ -303,13 +319,15 @@ Flash Next 测量与合成运行时测试属于另一组证据。
   SGLang 相同的 RadixArk NVFP4 Safetensors。llama.cpp 对照使用 UD-IQ4_XS GGUF，
   权重量化不同，限制了跨引擎质量结论。
 - 48 GB M5 Pro 上，TensorSharp `ggml_metal` 与 llama.cpp 使用相同的 Qwen4
-  UD-Q4_K_XL GGUF 和 F16 KV。TensorSharp 首次 256K 运行耗尽 Metal 内存；
-  独立进程使用 256-token 预填充块、1 GB 主机专家缓存并关闭缓存页锁定后，完成性能与
-  检索测试。[256K 容量覆盖配置](../../config/local/qwen4-35b-a3b-metal-256k.json)
-  记录这些设置，并把输出上限设为 128 token。上面的独立并发配置使用实际 534-token 输入进行测量。
-- MLX 改动通过原生执行器测试与真实 Qwen4 的统一运行时诊断进行检查，包括 4K
-  稀疏注意力检索与同条件 64K 预填充、解码对照。公开 Qwen4 MLX 加载入口仍禁用，
-  这不是已支持的 MLX 服务配方。
+  UD-Q4_K_XL GGUF 和 F16 KV。TensorSharp 首次 256K 运行在闲置主缓存也按完整窗口分配时
+  耗尽 Metal 内存。当前 [256K 容量覆盖配置](../../config/local/qwen4-35b-a3b-metal-256k.json)
+  将初始主缓存设为 512 token，使用 1,024-token 预填充块、1 GB 未锁页的主机专家缓存和
+  128-token 输出上限，已完成性能与长检索测试。每个请求仍按提示和输出预留容量，
+  262,400-token 窗口上限不变。上面的独立并发配置使用实际 534-token 输入进行测量。
+- MLX 改动通过 28 项原生执行器测试与真实 Qwen4 的统一运行时诊断进行检查。
+  最新 64K/128K/256K 内部性能测试均完成 128 个输出 token，每档检索均找回三个代码；
+  64K 检索仍未通过严格三行格式检查。这些测试不覆盖 HTTP 服务质量或并发能力。
+  公开 Qwen4 MLX 加载入口仍禁用，这不是已支持的 MLX 服务配方。
 
 这些检查不能证明普遍的质量等价，也不代表性能已经达到 SGLang。生成的报告、轨迹与
 逐项结果保存在被忽略的 `docs/validation/`；可复用的对比渲染工具位于

@@ -11,6 +11,7 @@ same way, so the engines can be compared on equal terms. Standard-library Python
 | `quality_eval.py` | Greedy quality suites: sanity, GSM8K (first 50 test rows, `data/`), JSON schema output, tool calls, multi-turn recall, needle in a haystack (16K-128K tokens). |
 | `run_lane.py` | Starts one local server on Linux or macOS, waits for its OpenAI endpoint, runs the latency, concurrency, and quality suites, then stops its process group. |
 | `summarize_platform.py` | Combines matching long-context and concurrent receipts into one platform report with TTFT, prefill, decode, concurrency and quality charts. Requires matplotlib. |
+| `compare_quality.py` | Compares every graded case between two quality receipts. Missing coverage, new errors, or a previously passing check that fails cause a nonzero exit, even when aggregate scores are unchanged. |
 | `summarize_decode_trace.py` | Measures stable CUDA decode cycles in an Nsight Systems SQLite export, including kernel calls, launch geometry, duration, and gaps in observed GPU activity. |
 | `scenarios.py` | Multi-turn KV reuse (thinking off and on) and an agentic tool loop, read from `usage.prompt_tokens_details.cached_tokens`. |
 | `nonce_prompts.py` | Copies of a long prompt with a unique first line each, so TTFT never hits another request's prefix cache. |
@@ -55,6 +56,23 @@ for comparisons. The other engines default to no repetition penalty. The request
 sampling values reach the sampler when a serving preset pins different values. For a greedy comparison, check the
 TensorSharp `chat.start` log for `sampling(temp=0,` on the measured requests. Keep results in the ignored
 `docs/validation/` or `artifacts/`.
+
+On a shared Mac, serialize builds and all engines' benchmark processes with the same advisory lock:
+
+```bash
+python3 eng/validation/exclusive-resource.py --lock artifacts/mac-compute.lock --label qwen4-metal \
+  -- python3 eng/validation/qwen4/run_lane.py ...
+```
+
+Use that lock for native and managed builds too; unrelated desktop applications are outside its scope.
+Keep each measured application in its own output directory and retain its source and binary hashes with the results.
+
+Compare the same quality suite before and after a change, retaining response differences separately from graded failures:
+
+```bash
+python3 eng/validation/qwen4/compare_quality.py BASELINE/quality.json CANDIDATE/quality.json \
+  docs/validation/quality-regressions.json
+```
 
 ## CUDA decode traces
 

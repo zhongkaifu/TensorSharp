@@ -377,7 +377,9 @@ namespace TensorSharp.Models
             {
                 if (capabilities.SparsePrefillSelectedCells && !step.IsDecode && step.Counts[s] > SmallChunkRows)
                     selection = SparsePrefillSelectedCellsFlag;
-                if (capabilities.SparseDecodeSelectedCells && step.IsDecode && step.Counts[s] == 1
+                // Replayable executors retain their decode-only selection. A non-replaying executor
+                // has no IsDecode marker and can use the same indexed attention for a canonical row.
+                if (capabilities.SparseDecodeSelectedCells && (step.IsDecode || !capabilities.Replays) && step.Counts[s] == 1
                     && step.Sequences == 1 && !step.Slots[s].DraftRing)
                     selection = SparseDecodeSelectedCellsFlag;
             }

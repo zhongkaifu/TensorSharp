@@ -85,6 +85,78 @@ kernel void tsm_qsa_compact(device const half* mask [[buffer(0)]], device int* i
     if (tid == 0) cnt[t] = int(min(base, a.width));
 }
 
+struct TsmQsaCompactPicksArgs {
+    uint n_cells, width, n_top, n_pick, n_block, n_extra, words;
+    uint pick_stride, score_stride, block_stride, extra_stride;
+};
+
+static inline void tsm_qsa_keep_cell(threadgroup atomic_uint* kept, device const half* mask,
+                                     int cell, uint first, uint end) {
+    if (uint(cell) >= first && uint(cell) < end && isfinite(float(mask[cell]))) {
+        const uint offset = uint(cell) - first;
+        atomic_fetch_or_explicit(kept + offset / 32, 1u << (offset % 32), memory_order_relaxed);
+    }
+}
+
+// Expand the live picks of ggml's TopKMask directly into the ascending list consumed by attention.
+// The bitset deduplicates picks, overlapping blocks, and extra cells before the width is applied.
+kernel void tsm_qsa_compact_picks(device const half* mask [[buffer(0)]], device const int* picks [[buffer(1)]],
+                                 device const float* scores [[buffer(2)]], device const int* blocks [[buffer(3)]],
+                                 device const int* extra [[buffer(4)]], device int* idx [[buffer(5)]],
+                                 device int* cnt [[buffer(6)]], constant TsmQsaCompactPicksArgs& a [[buffer(7)]],
+                                 threadgroup atomic_uint* kept [[threadgroup(0)]],
+                                 uint t [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint sg_kept[kQsaThreads / 32];
+    device const half* mrow = mask + ulong(t) * a.n_cells;
+    device const int* prow = picks + ulong(t) * a.pick_stride;
+    device const float* srow = scores + ulong(t) * a.score_stride;
+    device const int* erow = extra + ulong(t) * a.extra_stride;
+    device int* irow = idx + ulong(t) * a.width;
+    uint base = 0;
+    for (uint first = 0; first < a.n_cells && base < a.width; first += a.words * 32) {
+        const uint end = min(a.n_cells, first + a.words * 32);
+        const uint words = (end - first + 31) / 32;
+        for (uint word = tid; word < words; word += kQsaThreads)
+            atomic_store_explicit(kept + word, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < a.n_top; i += kQsaThreads) {
+            const int pick = prow[i];
+            // Metal TopKMask keeps +inf scores and drops NaN and -inf.
+            if (uint(pick) >= a.n_pick || (a.score_stride && !(srow[pick] > -INFINITY))) continue;
+            if (a.n_block) {
+                device const int* block = blocks + ulong(pick) * a.block_stride;
+                for (uint j = 0; j < a.n_block; ++j) tsm_qsa_keep_cell(kept, mrow, block[j], first, end);
+            } else {
+                tsm_qsa_keep_cell(kept, mrow, pick, first, end);
+            }
+        }
+        for (uint i = tid; i < a.n_extra; i += kQsaThreads)
+            tsm_qsa_keep_cell(kept, mrow, erow[i], first, end);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint words_per_thread = (words + kQsaThreads - 1) / kQsaThreads;
+        const uint lo = min(uint(tid) * words_per_thread, words), hi = min(lo + words_per_thread, words);
+        uint mine = 0;
+        for (uint word = lo; word < hi; ++word) mine += popcount(atomic_load_explicit(kept + word, memory_order_relaxed));
+        uint before = base + simd_prefix_exclusive_sum(mine);
+        const uint sg_total = simd_sum(mine);
+        if (lane == 0) sg_kept[sg] = sg_total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint group = 0; group < kQsaThreads / 32; ++group) {
+            if (group < sg) before += sg_kept[group];
+            base += sg_kept[group];
+        }
+        for (uint word = lo; word < hi && before < a.width; ++word) {
+            uint bits = atomic_load_explicit(kept + word, memory_order_relaxed);
+            for (; bits && before < a.width; bits &= bits - 1)
+                irow[before++] = int(first + word * 32 + ctz(bits));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) cnt[t] = int(min(base, a.width));
+}
+
 // grid (T), 256 threads
 kernel void tsm_qsa_select(device const float* S [[buffer(0)]], device const int* cell_blocks [[buffer(1)]],
                            device const half* mask_in [[buffer(2)]], device half* mask_out [[buffer(3)]],
