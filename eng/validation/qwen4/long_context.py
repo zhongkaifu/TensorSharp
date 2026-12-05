@@ -45,6 +45,34 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def process_snapshot(pid):
+    """Optional Linux counters for this PID, not its children; reads are not atomic."""
+    result = {"pid": pid, "utc": now(), "monotonic_s": time.monotonic(), "available": False}
+    process = Path("/proc") / str(pid)
+    try:
+        # comm can contain spaces and parentheses; the remaining fields start at state (field 3).
+        fields = (process / "stat").read_text().rsplit(") ", 1)[1].split()
+        result.update(available=True, start_time_ticks=int(fields[19]),
+                      minor_faults=int(fields[7]), major_faults=int(fields[9]),
+                      user_cpu_ticks=int(fields[11]), system_cpu_ticks=int(fields[12]),
+                      clock_ticks_per_second=os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError) as error:
+        result["error"] = str(error)
+        return result
+    selections = (
+        (process / "io", "io_bytes_and_calls", {"rchar", "wchar", "syscr", "syscw", "read_bytes", "write_bytes"}),
+        (process / "status", "memory_kib", {"VmRSS", "VmHWM", "RssAnon", "RssFile", "RssShmem", "VmSwap"}),
+        (Path("/proc/meminfo"), "system_memory_kib", {"MemAvailable", "Cached", "SwapCached", "Dirty", "Writeback"}),
+    )
+    for path, name, keys in selections:
+        try:
+            values = dict(line.split(":", 1) for line in path.read_text().splitlines() if ":" in line)
+            result[name] = {key: int(values[key].split()[0]) for key in keys if key in values}
+        except (OSError, ValueError, IndexError) as error:
+            result.setdefault("partial_errors", {})[name] = str(error)
+    return result
+
+
 def retrieval_source(document, offsets, target, repeat, corpus_hash):
     inserts = []
     needles = []
@@ -262,6 +290,8 @@ def run(args, shared_server=None):
                     raise RuntimeError(f"Server did not start (exit code {server.poll()}); see server.log.")
                 status["startup_s"] = time.monotonic() - startup
             status.update(ready=True, model=model)
+            if args.sample_process:
+                status.update(server_pid=server.pid, process_sampling="Linux /proc, server PID only; no descendants")
             save_json(status_path, status)
             client = request_args(args.port, model, args.reasoning, args.timeout, args.tokens, ignore_eos=not retrieval)
             if shared_server is None:
@@ -282,9 +312,14 @@ def run(args, shared_server=None):
                     if digest(text) != case["sha256"]:
                         raise ValueError(f"Prompt hash mismatch: {case['file']}")
                     print(f"{args.lane}: {target} input tokens, repeat {case['repeat']}", flush=True)
+                    if args.sample_process:
+                        result["process_before"] = process_snapshot(server.pid)
+                    result["request_started_utc"] = now()
                     start = time.monotonic()
                     raw = one_request(client, {"prompt": text}, index)
-                    result.update(wall_s=time.monotonic() - start, request=raw)
+                    result.update(wall_s=time.monotonic() - start, request=raw, request_ended_utc=now())
+                    if args.sample_process:
+                        result["process_after"] = process_snapshot(server.pid)
                     kind, reason = completion_status(raw, payload, target, args.tokens, args.tolerance, retrieval)
                     result.update(status=kind, reason=reason)
                     if kind == "ok":
@@ -470,6 +505,8 @@ def main():
     bench.add_argument("--timeout", type=float, default=1800)
     bench.add_argument("--startup-timeout", type=float, default=900)
     bench.add_argument("--sample-gpu", action="store_true")
+    bench.add_argument("--sample-process", action="store_true",
+                       help="Record Linux /proc server-PID counters before/after each request, outside measured wall time.")
     bench.add_argument("--tolerance", type=int, default=64, help="Allowed prompt template overhead relative to target.")
     bench.add_argument("command", nargs=argparse.REMAINDER)
     bench.set_defaults(invoke=run)

@@ -195,7 +195,7 @@ MLX 与 GGML Metal 可读取共享运行时的结构化因果掩码描述，在�
 
 ### 实验性 CUDA 预填充路径
 
-两个开关均默认关闭，实现位于共享张量图执行器，沿用快照权重和 KV 设置。分组专家与紧凑查表参考的固定版本分别是
+以下开关均默认关闭，实现位于共享张量图执行器，沿用快照权重和 KV 设置。分组专家与紧凑查表参考的固定版本分别是
 SGLang `b69214f35e86050e9e7663fefb0836c2b630b323` 和 Strata
 `f60fcb314f0e6e58f0609fbcd1b1e83eb263e800`。Strata 发布的 Balanced pack 使用不同的量化权重和单独的
 PLE 表，属于另一套模型配置。 [SGLang 版本](https://github.com/sgl-project/sglang/commit/b69214f35e86050e9e7663fefb0836c2b630b323) · [Strata 版本](https://github.com/Niko1221/Strata/tree/f60fcb314f0e6e58f0609fbcd1b1e83eb263e800) · [Strata 模型卡](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
@@ -217,7 +217,9 @@ PLE 表，属于另一套模型配置。 [SGLang 版本](https://github.com/sgl-
 RTX PRO 4500 Blackwell 上的 40 项特性测试全部通过，覆盖共享图 schema、替换输入后的 `ByteLookup` 逐位校验、
 Qwen4 PLE 预读与保留末 token 的前缀场景，以及 GGML CUDA GDN。Direct CUDA 使用更新后的字节输入和查找表进行
 捕获与重放。其中 7 项使用通用图模块的便携 compute_75 PTX，并在禁用 CUDA JIT 缓存后确认了实际文件读取。
-Direct CUDA 路由的 4 项定向测试以及包含这 4 项的 16 项分组专家测试均通过。这些测试均无跳过。
+最初的 Direct CUDA 路由验证通过了 4 项定向测试以及包含它们的 16 项分组专家测试。随后扩展的测试集通过了
+35 项，覆盖短多行路由、两种逐专家 GEMV 阈值、保持原调度的纯解码以及动态捕获重放，均无跳过。
+扩展集包含早期用例，统计时不重复累加。
 
 [合成路由投影诊断](../../eng/validation/CudaNvfp4PrefillProbe/README.md)分别在 1,024 和 4,096 行下进行 7 组配对测量，
 逐位核对每个输出。计时范围是从路由器到单个专家投影及恢复行顺序的同步图执行。整模型吞吐和质量另行评估。

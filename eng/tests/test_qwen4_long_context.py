@@ -78,13 +78,15 @@ class LongContextTests(unittest.TestCase):
         path.write_text(json.dumps(document))
         return path
 
-    def launch(self, followup=True, fail=False):
+    def launch(self, followup=True, fail=False, sample_process=False):
         command = [sys.executable, str(HARNESS), "run", "--engine", "fake", "--lane", "test",
                    "--weights", "fixture", "--kv-dtype", "f16", "--revision", "fixture",
                    "--port", str(self.port), "--context-limit", "4352", "--manifest", str(self.throughput),
                    "--results", str(self.root / "results"), "--tokens", "128", "--timeout", "5", "--startup-timeout", "10"]
         if followup:
             command += ["--retrieval-manifest", str(self.retrieval)]
+        if sample_process:
+            command += ["--sample-process"]
         command += ["--", sys.executable, str(self.server), str(self.port), str(self.requests), str(int(fail))]
         result = subprocess.run(command, text=True, capture_output=True, timeout=25)
         with self.assertRaises((URLError, OSError)):
@@ -95,7 +97,7 @@ class LongContextTests(unittest.TestCase):
         return json.loads((self.root / "results" / lane / "status.json").read_text())
 
     def test_shared_server_keeps_protocols_separate_and_ordered(self):
-        result = self.launch()
+        result = self.launch(sample_process=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         requests = [json.loads(line) for line in self.requests.read_text().splitlines()]
         self.assertEqual(len([x for x in requests if "started" in x]), 1)
@@ -117,6 +119,21 @@ class LongContextTests(unittest.TestCase):
         self.assertFalse((self.root / "results/test-retrieval/warmup.json").exists())
         self.assertTrue((self.root / "results/test-retrieval" / child["shared_server_log"]).is_file())
         self.assertLessEqual(main["throughput_ended_utc"], child["started_utc"])
+        self.assertEqual(main["server_pid"], child["server_pid"])
+        for case in main["cases"] + child["cases"]:
+            before, after = case["process_before"], case["process_after"]
+            self.assertEqual(before["pid"], main["server_pid"])
+            self.assertLessEqual(before["utc"], case["request_started_utc"])
+            self.assertLessEqual(case["request_started_utc"], case["request_ended_utc"])
+            self.assertLessEqual(case["request_ended_utc"], after["utc"])
+            if sys.platform.startswith("linux"):
+                self.assertTrue(before["available"] and after["available"])
+                self.assertEqual(before["start_time_ticks"], after["start_time_ticks"])
+                for counter in ("minor_faults", "major_faults", "user_cpu_ticks", "system_cpu_ticks"):
+                    self.assertGreaterEqual(after[counter], before[counter])
+            else:
+                self.assertFalse(before["available"] or after["available"])
+                self.assertIn("error", before)
 
     def test_followup_failure_keeps_successful_throughput_and_returns_failure(self):
         result = self.launch(fail=True)
@@ -130,6 +147,8 @@ class LongContextTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.requests.read_text().splitlines()), 5)
         self.assertNotIn("followup_retrieval_lane", self.status())
+        self.assertNotIn("server_pid", self.status())
+        self.assertTrue(all("process_before" not in case for case in self.status()["cases"]))
         self.assertFalse((self.root / "results/test-retrieval").exists())
 
     def test_mismatched_tokenizer_rejected_before_startup(self):

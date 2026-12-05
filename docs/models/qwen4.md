@@ -257,7 +257,7 @@ and the loader reports it as unsupported.
 
 ### Experimental CUDA prefill paths
 
-Both switches default to off. The implementations use the shared tensor graph
+All switches below default to off. The implementations use the shared tensor graph
 executor and keep the checkpoint's weights and KV settings. The reference
 revisions for the grouped expert and compact lookup work are SGLang
 `b69214f35e86050e9e7663fefb0836c2b630b323` and Strata
@@ -301,9 +301,11 @@ inputs, the Qwen4 PLE prefetch and held-back prefix, and GGML CUDA GDN. The
 Direct CUDA `ByteLookup` test captured and replayed with updated packed inputs
 and lookup tables. Seven of the tests used the portable compute_75 PTX for
 the generic graph module, with the file read verified and CUDA's JIT cache
-disabled. All four targeted Direct CUDA routing cases and all 16 cases in the
-grouped-expert suite passed without skips. The broader run includes the four
-targeted cases.
+disabled. The initial Direct CUDA routing validation passed four targeted cases
+and a 16-case grouped-expert suite containing those cases. The expanded suite
+then passed 35 cases without skips, including short multirow routing, both
+per-expert GEMV thresholds, unchanged pure-decode dispatch and dynamic capture
+replay. The expanded suite includes the earlier targeted cases.
 
 The [synthetic routed-projection diagnostic](../../eng/validation/CudaNvfp4PrefillProbe/README.md)
 compared 1,024 and 4,096 rows with seven measured pairs per shape. It checked

@@ -230,3 +230,10 @@ python3 eng/validation/qwen4/summarize_platform.py \
 The renderer rejects unfinished long lanes and mismatched prompts, token budgets or concurrent workloads. Missing or
 failed measurements remain explicit, and coverage counts accompany the quality scores. A successful rendering means
 the report was generated, not that all engines or scenarios passed. Charts are saved as both PNG and SVG.
+
+For cold-request diagnosis, `long_context.py run --sample-process` records Linux `/proc` fault, CPU, I/O and memory
+counters immediately before and after each measured request, including shared-server retrieval. These reads are
+outside request wall timing. Missing or denied counters are explicit; they are not zero. The sampled PID is the
+launched server process only, so use an unwrapped server command (not `nsys` or a launcher that forks the real server).
+Counters exclude child processes; global file-cache values are not attribution to that PID. Snapshots are not atomic,
+and deltas cover the complete request, not just prefill. Request UTC boundaries also align cases with GPU sampling.
