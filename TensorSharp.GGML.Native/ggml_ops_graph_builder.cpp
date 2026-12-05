@@ -3979,6 +3979,51 @@ namespace
         }
     }
 
+#if defined(TSG_GGML_USE_CUDA)
+    // Wide BF16 matmuls on NVIDIA already round their F32 activation to BF16 in cuBLAS lowering.
+    // When several projections read the same rows, share that conversion in the graph allocator.
+    void share_prefill_bf16_inputs(TsgGraph* g)
+    {
+        const char* option = std::getenv("TS_GGML_CUDA_SHARE_PREFILL_BF16_CAST");
+        if (option == nullptr || std::strcmp(option, "1") != 0 || g->replayable || g->wide_token_products ||
+            !g->host_moe.empty() || !g->tp_partials.empty() || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") != nullptr || !tsg_dsv4_cuda_supports_native_bf16(graph_backend(g)))
+            return;
+
+        struct Products { ggml_tensor* first = nullptr; ggml_tensor* narrowed = nullptr; };
+        std::unordered_map<ggml_tensor*, Products> inputs;
+        for (ggml_tensor* node : g->nodes)
+        {
+            if (node == nullptr || node->op != GGML_OP_MUL_MAT || ggml_prec_get_acc(node) != GGML_PREC_UNDEFINED ||
+                ggml_prec_get_src(node, 0) != GGML_PREC_UNDEFINED || ggml_prec_get_src(node, 1) != GGML_PREC_UNDEFINED ||
+                ggml_get_op_params_i32(node, 1) != GGML_HINT_NONE)
+                continue;
+            ggml_tensor* w = node->src[0];
+            ggml_tensor* x = node->src[1];
+            if (w->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_F32 || x->ne[1] < 128 ||
+                w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
+                !ggml_is_contiguous(w) || !ggml_is_contiguous(x))
+                continue;
+
+            auto& pair = inputs[x];
+            if (pair.first == nullptr)
+            {
+                pair.first = node;
+                continue;
+            }
+            if (pair.first == node) continue;
+            if (pair.narrowed == nullptr)
+            {
+                auto* cast = ggml_cast(g->ctx, x, GGML_TYPE_BF16);
+                if (!ggml_backend_supports_op(graph_backend(g), cast)) continue;
+                pair.narrowed = cast;
+                pair.first->src[1] = cast;
+            }
+            node->src[1] = pair.narrowed;
+        }
+    }
+#endif
+
     bool build(TsgGraph* g)
     {
         g->graph = ggml_new_graph_custom(g->ctx, graph_slots(g->max_nodes), false);
@@ -3987,6 +4032,7 @@ namespace
 #if defined(TSG_GGML_USE_CUDA)
         if (!g->shared_expert_forks.empty()) { set_last_error("graph builder: a shared expert fork has no join."); return false; }
         lower_hc_up_gemvs(g);
+        share_prefill_bf16_inputs(g);
         // The batched recurrent kernels reference their histories through descriptors. Keep those
         // leaves live even when no ordinary graph operand needs them. The graph allocator then
         // places small histories and histories whose persistent device allocation was declined.

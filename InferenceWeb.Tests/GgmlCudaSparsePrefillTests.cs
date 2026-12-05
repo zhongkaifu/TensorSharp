@@ -17,8 +17,10 @@ public sealed class GgmlCudaSparsePrefillTests
     private const int Rows = 25, Ratio = 4, Picks = 512, Pools = Window / Ratio, First = 2035;
     private const float Scale = 1f / 16;
 
-    [GgmlFact(BackendType.GgmlCuda)]
-    public unsafe void SelectedPrefillMatchesDenseOverTheSamePicksAndTail()
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void SelectedPrefillMatchesDenseOverTheSamePicksAndTail(bool disjointNeighbors)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         var random = new Random(448);
@@ -43,7 +45,9 @@ public sealed class GgmlCudaSparsePrefillTests
             int complete = (position + 1) / Ratio;
             positions[r] = position;
             for (int b = 0; b < Pools; ++b)
-                scores[r * Pools + b] = b < complete ? random.NextSingle() : float.NegativeInfinity;
+                scores[r * Pools + b] = b < complete && (!disjointNeighbors || b % 2 == r % 2)
+                    ? random.NextSingle()
+                    : float.NegativeInfinity;
             for (int c = 0; c < Window; ++c) causal[r * Window + c] = c <= position ? (Half)0f : Half.NegativeInfinity;
             for (int t = 0; t < Ratio - 1; ++t)
                 tail[r * (Ratio - 1) + t] = complete * Ratio + t <= position ? complete * Ratio + t : Window;

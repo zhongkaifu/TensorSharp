@@ -155,7 +155,9 @@ the kernel and stream organization used by SGLang for Qwen4.
 For single-stream prompts up to 256K on Blackwell GPUs with 32 GB or more, pass the
 [long-context settings](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)
 as a second `--config` after the NVFP4 snapshot preset. It uses 4,096-token
-prefill chunks and fuses GDN prompt convolution with Q/K normalization.
+prefill chunks, fuses GDN prompt convolution with Q/K normalization, and shares
+selected K/V reads across pairs of adjacent QSA queries. Eligible wide
+projections share their BF16 activation conversion.
 
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF

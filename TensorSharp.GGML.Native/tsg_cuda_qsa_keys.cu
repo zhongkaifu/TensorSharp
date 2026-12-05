@@ -291,14 +291,28 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
     else
     {
         GGML_ASSERT(desc->kind == TSG_CUDA_QSA_PREFILL_ATTN);
+        static const bool pair_prefill = [] {
+            const char* option = std::getenv("TS_GGML_CUDA_QSA_PREFILL_PAIR");
+            return option != nullptr && std::strcmp(option, "1") == 0;
+        }();
+        const auto* q = static_cast<const float*>(dst->src[0]->data);
         const ggml_tensor* k = dst->src[1];
+        const auto* keys = static_cast<const half*>(k->data);
+        const auto* values = static_cast<const half*>(dst->src[2]->data);
         const int rows = static_cast<int>(dst->ne[2]);
+        const int cap = static_cast<int>(k->ne[1]);
+        const int heads = static_cast<int>(dst->ne[1]);
+        const int kv_heads = static_cast<int>(k->ne[2]);
         const auto* cells = static_cast<const int32_t*>(dst->src[3]->data);
-        ts_graph_qsa_attn_mma_f16_d256<<<dim3(k->ne[2], rows), 128, 0, stream>>>(
-            static_cast<const float*>(dst->src[0]->data), static_cast<const half*>(k->data),
-            static_cast<const half*>(dst->src[2]->data), cells, cells + static_cast<int64_t>(rows) * cell_stride,
-            static_cast<float*>(dst->data), static_cast<int>(k->ne[1]), static_cast<int>(dst->ne[1]),
-            static_cast<int>(k->ne[2]), desc->f0, cell_stride);
+        const auto* count = cells + static_cast<int64_t>(rows) * cell_stride;
+        auto* out = static_cast<float*>(dst->data);
+        constexpr int threads = TS_QSA_WARPS * 32;
+        if (pair_prefill && heads == 8 * kv_heads)
+            ts_graph_qsa_attn_pair_f16_d256<<<dim3(kv_heads, (rows + 1) / 2), threads, 0, stream>>>(
+                q, keys, values, cells, count, out, cap, heads, kv_heads, desc->f0, cell_stride, rows);
+        else
+            ts_graph_qsa_attn_mma_f16_d256<<<dim3(kv_heads, rows), threads, 0, stream>>>(
+                q, keys, values, cells, count, out, cap, heads, kv_heads, desc->f0, cell_stride);
     }
     CUDA_CHECK(cudaGetLastError());
 }

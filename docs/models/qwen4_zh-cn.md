@@ -120,7 +120,8 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 
 在 32 GB 及以上显存的 Blackwell GPU 上处理最长 256K 的单流提示时，可在 NVFP4 快照预设后
 再用一个 `--config` 加载[长上下文设置](../../config/local/qwen4-35b-a3b-blackwell-long-context.json)。
-该预设使用 4,096-token 预填充分块，并融合 GDN 提示卷积与 Q/K 归一化。
+该预设使用 4,096-token 预填充分块，融合 GDN 提示卷积与 Q/K 归一化，并让相邻的一对
+QSA 查询共享选中的 K/V 读取。符合条件的宽投影也会共享 BF16 激活转换。
 
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。
