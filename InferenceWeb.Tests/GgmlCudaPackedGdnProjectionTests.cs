@@ -5,6 +5,7 @@ using System;
 using System.Buffers.Binary;
 using TensorSharp;
 using TensorSharp.GGML;
+using TensorSharp.Runtime;
 using Xunit;
 
 namespace InferenceWeb.Tests;
@@ -22,11 +23,20 @@ public sealed class GgmlCudaPackedGdnProjectionTests
     public void PackedQ8HyperConnectionProductMatchesDownAndInjectInDecode()
         => CompareWithSlices(8192, [256, 4], 1, replayable: true);
 
-    private static unsafe void CompareWithSlices(int inner, int[] widths, int rows, bool replayable)
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PackedQ5KQkvAndGateMatchSeparateDecodeProducts()
+        => CompareWithSlices(2048, [8192, 4096], 1, replayable: true, (int)GgmlTensorType.Q5_K);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PackedQ8BetaAndAlphaMatchSeparateDecodeProducts()
+        => CompareWithSlices(2048, [32, 32], 1, replayable: true);
+
+    private static unsafe void CompareWithSlices(int inner, int[] widths, int rows, bool replayable, int format = GgmlType.Q8_0)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
-        const int blockBytes = 34;
-        int rowBytes = inner / 32 * blockBytes;
+        bool q5k = format == (int)GgmlTensorType.Q5_K;
+        int blockBytes = q5k ? 176 : 34;
+        int rowBytes = inner / (q5k ? 256 : 32) * blockBytes;
         int channels = 0;
         foreach (int width in widths) channels += width;
         var rng = new Random(404);
@@ -37,6 +47,9 @@ public sealed class GgmlCudaPackedGdnProjectionTests
             var scale = (System.Half)(0.001f + (block % 7) * 0.0001f);
             BinaryPrimitives.WriteUInt16LittleEndian(weights.AsSpan(block * blockBytes, sizeof(ushort)),
                 BitConverter.HalfToUInt16Bits(scale));
+            if (q5k)
+                BinaryPrimitives.WriteUInt16LittleEndian(weights.AsSpan(block * blockBytes + sizeof(ushort), sizeof(ushort)),
+                    BitConverter.HalfToUInt16Bits((System.Half)0.0002f));
         }
 
         var x = new float[inner * rows];
@@ -55,7 +68,7 @@ public sealed class GgmlCudaPackedGdnProjectionTests
             nint weightKey = (nint)weightData;
             try
             {
-                int weight = graph.Leaf(GgmlLeafRole.Weight, GgmlType.Q8_0, [inner, channels], weightKey, weights.LongLength);
+                int weight = graph.Leaf(GgmlLeafRole.Weight, format, [inner, channels], weightKey, weights.LongLength);
                 int inputLeaf = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [inner, rows], 0, x.LongLength * sizeof(float));
                 int first = 0;
                 foreach (int width in widths)

@@ -182,6 +182,7 @@ namespace TensorSharp.Models
                     int layer = l;
                     PackInProjection(layer, 1, 0, 1, _ => AllocatorForWeight($"blk.{layer}.attn_qkv.weight"));
                 }
+                PackCudaRecurrentDecodePairs();
             }
             RegisterBonsaiWeightTransforms(_headVDim, _numKHeads, _numVHeads);
         }
