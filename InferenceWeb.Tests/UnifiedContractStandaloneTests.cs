@@ -71,11 +71,15 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task UnifiedIntermediateChunksCanOmitLogitsAndMayDecline(bool decline)
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task UnifiedIntermediateChunksCanOmitLogitsAndMayDecline(bool supportsPrefillWithoutLogits, bool decline)
     {
-        var model = new UnifiedOnlyOracle { RowIO = true, DeclineRowIO = decline };
+        var model = new UnifiedOnlyOracle
+        {
+            RowIO = true, PrefillWithoutLogits = supportsPrefillWithoutLogits, DeclineRowIO = decline,
+        };
         using var engine = new InferenceEngine(model, Configuration(prefixCache: false), NullLogger.Instance);
         List<int> prompt = Tokens(192);
         var request = new SequenceState("prompt", prompt, 4, 8, SamplingConfig.Greedy, sharedPrefixTokens: 128);
@@ -84,8 +88,8 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
 
         Assert.Null(request.Error);
         Assert.Equal(Expected(prompt, request.MaxNewTokens), request.OutputTokens);
-        Assert.Equal(new[] { 64 }, model.LogitlessEnds);
-        Assert.Equal(decline, model.ScoredEnds.Contains(64));
+        Assert.Equal(supportsPrefillWithoutLogits ? new[] { 64 } : Array.Empty<int>(), model.LogitlessEnds);
+        Assert.Equal(!supportsPrefillWithoutLogits || decline, model.ScoredEnds.Contains(64));
         Assert.Contains(128, model.ScoredEnds);
         Assert.Contains(192, model.ScoredEnds);
     }
@@ -93,7 +97,7 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
     [Fact]
     public async Task UnifiedIntermediateChunkKeepsTheHeadBesideAFinalChunk()
     {
-        var model = new UnifiedOnlyOracle { RowIO = true };
+        var model = new UnifiedOnlyOracle { RowIO = true, PrefillWithoutLogits = true };
         var gate = new ComputeGate();
         gate.Close();
         using var engine = new InferenceEngine(model, Configuration(prefixCache: false), NullLogger.Instance) { ComputeGate = gate };
@@ -430,6 +434,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     internal bool LoseNextMaterializedState;
     internal Action<IReadOnlyList<string>>? BeforeForward;
     internal bool RowIO;
+    internal bool PrefillWithoutLogits;
     internal bool DeclineRowIO;
     internal List<int> LogitlessEnds { get; } = new();
     internal List<int> ScoredEnds { get; } = new();
@@ -489,6 +494,8 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
         => Forward(requestIds, tokens, starts, lastRowLogits, features, wantLogits: null);
 
     public bool SupportsUnifiedRowIO => RowIO;
+
+    public bool SupportsUnifiedPrefillWithoutLogits => RowIO && PrefillWithoutLogits;
 
     public bool TryForwardUnifiedRows(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts,
         float[]?[] inputRows, bool[] wantLogits, float[][] lastRowLogits, float[]?[] lastHidden)

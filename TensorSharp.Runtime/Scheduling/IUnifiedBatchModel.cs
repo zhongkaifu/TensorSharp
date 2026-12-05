@@ -101,6 +101,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// <see cref="ISequenceStepDriver"/> need it).</summary>
         bool SupportsUnifiedRowIO => false;
 
+        /// <summary>Whether an intermediate plain-text prompt chunk can omit its head via
+        /// <see cref="TryForwardUnifiedRows"/> with all logits and hidden outputs disabled, while retaining the
+        /// model's prefill execution path. Requires <see cref="SupportsUnifiedRowIO"/>.</summary>
+        bool SupportsUnifiedPrefillWithoutLogits => false;
+
         /// <summary>
         /// <see cref="TryForwardUnified"/> with per-request row input and output: <paramref name="inputRows"/>[s], when set,
         /// is decoded in place of the embedding of request s's LAST row (the model's embedding width, unscaled);
