@@ -122,7 +122,13 @@ def generate(manifest, engines, source, output):
             ("Concurrent output throughput", "Median time to first token"), ("Tokens/s", "Milliseconds")):
         for e, color in zip(engines, colors):
             values = [(e["short"].get(str(c), {}).get("throughput") or {}).get(field, math.nan) for c in concurrency]
-            ax.plot(range(len(concurrency)), values, "o-", label=e["name"], color=color)
+            if field == "output_tok_s":
+                ranges = [(e["short"].get(str(c), {}).get("throughput") or {}).get("round_output_tok_s", []) for c in concurrency]
+                errors = [[v - min(r) if r else 0 for v, r in zip(values, ranges)],
+                          [max(r) - v if r else 0 for v, r in zip(values, ranges)]]
+                ax.errorbar(range(len(concurrency)), values, yerr=errors, fmt="o-", capsize=3, label=e["name"], color=color)
+            else:
+                ax.plot(range(len(concurrency)), values, "o-", label=e["name"], color=color)
         format_axis(ax, title, unit, range(len(concurrency)), [str(c) for c in concurrency])
         ax.set_xlabel("Concurrent requests")
         ax.set_ylim(bottom=0)
@@ -146,10 +152,11 @@ def generate(manifest, engines, source, output):
     ax.legend(ncol=3, fontsize=8)
     save(fig, "quality")
 
-    lines = [f'# {manifest["title"]}', "", *manifest.get("notes", []), "",
+    notes = [line for note in manifest.get("notes", []) for line in (note, "")]
+    lines = [f'# {manifest["title"]}', "", *notes,
              "长上下文数值取有效请求的中位数。有效 prefill = 实际输入 token 数 / TTFT，包含服务和流式传输开销。"
              "decode 为首个至最后一个文本片段之间的输出速率。并发吞吐取各轮测量的中位数，"
-             "并发 TTFT 为各轮 p50 的中位数。"
+             "并发 TTFT 为各轮 p50 的中位数。并发吞吐误差棒表示实际轮次的最小至最大值，不是置信区间。"
              "“—”表示没有可用测量；失败和跳过不计为通过。检索与格式分母仅含实际完成的请求，覆盖数单独列出。", "",
              "| 引擎 | 输入目标 | TTFT 秒 | 有效 prefill tok/s | decode tok/s | 性能有效/尝试 | 检索命中 | 严格格式 | 检索有效/尝试 |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
@@ -168,12 +175,14 @@ def generate(manifest, engines, source, output):
                          f'{perf_valid}/{len(perf_cases)} | {f"{hits}/{total}" if total else "—"} | '
                          f'{f"{strict}/{len(valid)}" if valid else "—"} | {len(valid)}/{len(cases)} |')
     lines += ["", "[长上下文图](long-context.png) · [并发图](concurrency.png) · [质量图](quality.png)", "",
-              "| 引擎 | 并发 | 输出 tok/s | TTFT p50 毫秒 | 有效轮数 |", "|---|---:|---:|---:|---:|"]
+              "| 引擎 | 并发 | 输出 tok/s | 轮间范围 tok/s | TTFT p50 毫秒 | 有效轮数 |", "|---|---:|---:|---:|---:|---:|"]
     for e in engines:
         for c in concurrency:
             result = (e["short"].get(str(c), {}).get("throughput") or {})
+            rates = result.get("round_output_tok_s", [])
+            spread = f"{number(min(rates))}–{number(max(rates))}" if rates else "—"
             lines.append(f'| {e["name"]} | {c} | {number(result.get("output_tok_s"))} | '
-                         f'{number(result.get("ttft_ms"))} | {len(result.get("round_output_tok_s", []))} |')
+                         f'{spread} | {number(result.get("ttft_ms"))} | {len(rates)} |')
     lines += ["", "| 引擎 | " + " | ".join(labels_quality) + " |",
               "|---|" + "---:|" * len(labels_quality)]
     for e in engines:

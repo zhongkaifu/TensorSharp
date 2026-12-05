@@ -242,7 +242,15 @@ the device. Set `TS_MLX_STRUCTURAL_CAUSAL_MASKS=0` or `TS_GGML_METAL_STRUCTURAL_
 construction. The common weight loader excludes host-only lookup tables from MLX eager preload and mmap wiring;
 this memory policy does not by itself enable production Qwen4 on MLX.
 
-This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
+For large selections that previously sorted on the host, the shared MLX executor
+uses stable device sorting and builds the selected-cell mask on the device. It
+preserves the host ordering of equal scores, NaNs, signed zeros and infinities;
+existing narrow router kernels remain unchanged. `TS_MLX_DEVICE_TOPK=0` restores
+the previous large-selection and mask paths. Real Qwen4 64K diagnostics produced
+the same 128 output token IDs as the previous host-selection path. These
+diagnostics do not change the public MLX loader policy.
+
+The Safetensors text loader covers Qwen4 MoE inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF
 projector. The official FP8 checkpoint uses a different text-weight format
 and the loader reports it as unsupported.
@@ -300,7 +308,7 @@ through its existing backend; its memory and cache preferences remain independen
 
 The architecture registers `cpu`, `cuda`, `ggml_cpu`, `ggml_metal`, `ggml_cuda`
 and `ggml_vulkan`; `mlx` is refused. Recorded Qwen4 model validation below
-covers Metal and GGML CUDA, rather than every registered backend.
+covers GGML Metal, GGML CUDA and Direct CUDA, rather than every registered backend.
 
 ## Architecture and execution
 
@@ -385,7 +393,8 @@ and 256K input tokens, with separate C1/C4/C8/C16 serving measurements:
   records those settings and a 128-token output limit.
   The separate concurrent profile above was measured with 534 input tokens.
 - MLX changes were checked with native executor tests and real Qwen4 diagnostics
-  through the shared runtime, including a 4K sparse-attention retrieval. The
+  through the shared runtime, including 4K sparse-attention retrieval and a
+  matched 64K prefill/decode comparison. The
   public Qwen4 MLX loader remains disabled; this is not a supported MLX serving recipe.
 
 These checks do not establish general quality equivalence or performance parity

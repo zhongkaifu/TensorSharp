@@ -3771,13 +3771,17 @@ if (simd_id == 0) {
         }
 
         internal static MlxArray ConcatenateAxis(MlxArray first, MlxArray second, int axis)
+            => ConcatenateAxis([first, second], axis);
+
+        internal static MlxArray ConcatenateAxis(MlxArray[] arrays, int axis)
         {
-            if (!first.IsValid || !second.IsValid)
-                throw new ArgumentException("MLX concatenate inputs must be valid arrays.");
+            foreach (MlxArray array in arrays)
+                if (!array.IsValid)
+                    throw new ArgumentException("MLX concatenate inputs must be valid arrays.");
 
             return MlxWorker.Shared.Invoke(() =>
             {
-                MlxVectorArray inputs = CreateVectorArray(first, second);
+                MlxVectorArray inputs = CreateVectorArray(arrays);
                 try
                 {
                     MlxArray result;

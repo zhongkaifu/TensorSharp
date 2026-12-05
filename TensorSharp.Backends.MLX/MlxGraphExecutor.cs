@@ -348,6 +348,7 @@ namespace TensorSharp.MLX
         /// gathered products, one each, which read an expert's matrix once a route. A prompt chunk's many routes take the host's
         /// grouping instead (<see cref="TryRoutedExpertRows"/>: each expert once over its rows).</summary>
         private const int MaxDeviceRouteRows = 16;
+        private const int MaxDeviceRoutePicks = 64;
 
         /// <summary>
         /// The routes' products of one stack on the device: row r of the result [routes, set.Ne1] is expert ids[r]'s product with
@@ -384,17 +385,16 @@ namespace TensorSharp.MLX
         }
 
         /// <summary>
-        /// A router's top K on the device (2..64 picks of at most 4,096 columns, <see cref="MaxDeviceRouteRows"/> rows at most):
-        /// argpartition for the K largest, then those K ordered by value, largest first. The tensor executor's top K reads the
-        /// scores back and picks on the host, a GPU round trip a layer (Inkling 2 Mini on MLX: 48 a token). Exact ties are
-        /// ordered as MLX's sort leaves them. Vocabulary-wide top-1 has a separate device reduction.
+        /// A narrow router's top K on the device (2..64 picks of at most 4,096 columns, <see cref="MaxDeviceRouteRows"/> rows
+        /// at most): argpartition for the K largest, then those K ordered by value, largest first. Exact ties are ordered
+        /// as MLX's sort leaves them. Large selections and vocabulary-wide top-1 use their own device paths.
         /// </summary>
         protected override Value TopK(Tensor x, int k, RunState run)
         {
             long cols = x.Sizes[^1], rows = x.ElementCount() / Math.Max(1, cols);
             if (DirectProducts || x.Storage is not MlxStorage || x.ElementType != DType.Float32 || !x.IsContiguous()
-                || rows < 1 || rows > MaxDeviceRouteRows || k < 2 || k > 64 || k >= cols || cols > 4096)
-                return base.TopK(x, k, run);
+                || rows < 1 || rows > MaxDeviceRouteRows || k < 2 || k > MaxDeviceRoutePicks || k >= cols || cols > 4096)
+                return WideTopK(x, k, run) ?? base.TopK(x, k, run);
             MlxNative.MlxArray xa = default, x2 = default, neg = default, part = default, cand = default, candI = default, candNeg = default,
                 order = default, orderI = default, ids = default;
             try
