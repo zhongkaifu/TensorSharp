@@ -131,6 +131,14 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 QSA 查询共享选中的 K/V 读取。该预设还开启 TopK512 选块与单元展开融合。符合条件的宽投影也会共享
 BF16 激活转换。
 
+使用 `--backend cuda` 和支持 SM80 及以上架构的 CUDA 图模块时，可以通过
+`TS_CUDA_QSA_PREFILL_PAIR=1` 让两个提示行共享选中的 F16 K/V 读取，要求每个 KV 头对应八个查询头。
+`TS_CUDA_QSA_PREFILL_TOP_K=1` 为每块四个单元、选取 512 块的稀疏预填充启用精确 TopK，
+要求至少 256 行、4,096 列，且分数矩阵达到 64 MiB。这两个选项只作用于稀疏预填充。
+
+在 Apple Silicon 上，MLX 张量执行器可通过 Metal 计算 FP32 `LightningIndexer` 分数。
+公开的 Qwen4 检查点在 Mac 上使用 `--backend ggml_metal` 来读取映射的 n-gram 表和专家权重。
+
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。
 

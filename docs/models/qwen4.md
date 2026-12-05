@@ -172,6 +172,17 @@ selected K/V reads across pairs of adjacent QSA queries. It enables fused
 TopK512 selection and cell expansion. Eligible wide projections share their
 BF16 activation conversion.
 
+With `--backend cuda` and an SM80-or-newer CUDA graph image, set
+`TS_CUDA_QSA_PREFILL_PAIR=1` to share selected F16 K/V loads across two prompt
+rows when there are eight query heads per KV head. Set
+`TS_CUDA_QSA_PREFILL_TOP_K=1` for the exact wide-prompt selector with four-cell
+blocks, 512 picks, at least 256 rows and 4,096 columns, and a 64 MiB score
+matrix. Both options are scoped to sparse prompt steps.
+
+On Apple Silicon, the MLX tensor executor can score `LightningIndexer` in
+FP32 on Metal. Published Qwen4 checkpoints use `--backend ggml_metal` for
+their mapped n-gram tables and supported expert formats.
+
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF
 projector. The official FP8 checkpoint uses a different text-weight format

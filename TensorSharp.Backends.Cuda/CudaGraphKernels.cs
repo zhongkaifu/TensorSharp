@@ -32,6 +32,7 @@ namespace TensorSharp.Cuda
         private readonly IntPtr _deltaNetPrepSeqs, _gatedRmsNormSeqs, _cacheRowsSeqs, _deltaNetPrepSeqs2, _attnPrepSeqs;
         private readonly IntPtr _gdn8, _gdn8Scan, _gdn8ScanKda, _gdn8ScanSeqs, _gdn8ScanSeqsKda, _gdn8Commit;
         private readonly IntPtr _ringAttnLanes64, _ringAttnLanes128;
+        private readonly IntPtr _qsaPairAttention, _qsaSelect512;
         private readonly int _multiprocessors;
 
         private CudaGraphKernels(CudaModule module) : base(module, CapsKernelName, CurrentVersion)
@@ -181,6 +182,10 @@ namespace TensorSharp.Cuda
                 _qsaSelect = module.GetFunction("ts_graph_qsa_select_i32");
                 _qsaAttention = module.GetFunction("ts_graph_qsa_attn_mma_f16_d256");
                 TakesQsaAttention = true;
+                try { _qsaPairAttention = module.GetFunction("ts_graph_qsa_attn_pair_f16_d256"); }
+                catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaPairAttention = IntPtr.Zero; }
+                try { _qsaSelect512 = module.GetFunction("ts_graph_qsa_select_512_i32"); }
+                catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaSelect512 = IntPtr.Zero; }
                 // A block drafter's ring attention on the tensor cores (sm_80 as well).
                 _ringAttn64 = module.GetFunction("ts_graph_ring_attn_f16_d64");
                 _ringAttn128 = module.GetFunction("ts_graph_ring_attn_f16_d128");
@@ -291,6 +296,12 @@ namespace TensorSharp.Cuda
         /// and <see cref="LaunchQsaAttention"/>, whose sm_80 body is in it).</summary>
         public bool TakesQsaAttention { get; }
 
+        /// <summary>Whether this architecture and loaded image have the paired-query prompt kernel.</summary>
+        public bool TakesQsaPairAttention => _qsaPairAttention != IntPtr.Zero;
+
+        /// <summary>Whether the loaded image has the exact wide-prompt selector.</summary>
+        public bool TakesQsaExactTopK => _qsaSelect512 != IntPtr.Zero;
+
         /// <summary>The head width <see cref="LaunchQsaAttention"/> takes, and the query heads of a KV head (the rows of its
         /// 16-row mma tile).</summary>
         public const int QsaAttentionHeadDim = 256, QsaAttentionMaxGroup = 16;
@@ -318,6 +329,17 @@ namespace TensorSharp.Cuda
             CudaDriverApi.cuLaunchKernel(_qsaSelect, (uint)rows, 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
+        /// <summary>Run the exact coarse/refined TopK and cell expansion for wide prompts of 512 four-cell picks.</summary>
+        public bool TryLaunchQsaExactTopK(IntPtr scores, IntPtr positions, IntPtr cells, IntPtr count, int rows, int pools, int window,
+            int ratio, int picks, int cellStride, IntPtr stream)
+        {
+            if (!TakesQsaExactTopK || ratio != 4 || picks != 512 || rows < 256 || pools < 4096 || (long)rows * pools < 16 * 1024 * 1024)
+                return false;
+            void** args = stackalloc void*[] { &scores, &positions, &cells, &count, &pools, &window, &cellStride };
+            CudaDriverApi.cuLaunchKernel(_qsaSelect512, (uint)rows, 1, 1, 512, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+            return true;
+        }
+
         /// <summary>A QSA region's prompt rows over their selected cells on the tensor cores: q [rows][heads][256] F32 (16-byte
         /// aligned), the head-first F16 caches k, v [kvHeads][cap][256], the cells and counts <see cref="LaunchQsaSelect"/>
         /// wrote; out [rows][heads][256] F32. heads / kvHeads &lt;= <see cref="QsaAttentionMaxGroup"/>.</summary>
@@ -326,6 +348,19 @@ namespace TensorSharp.Cuda
         {
             void** args = stackalloc void*[] { &q, &k, &v, &cells, &count, &output, &cap, &heads, &kvHeads, &scale, &cellStride };
             CudaDriverApi.cuLaunchKernel(_qsaAttention, (uint)kvHeads, (uint)rows, 1, 128, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        /// <summary>Attend pairs of prompt rows with eight query heads per KV head. The sorted cell lists hold complete
+        /// four-cell blocks followed by their causal tail. Both rows keep their own softmax and output.</summary>
+        public bool TryLaunchQsaPairAttention(IntPtr q, IntPtr k, IntPtr v, IntPtr cells, IntPtr count, IntPtr output, int cap,
+            int rows, int heads, int kvHeads, float scale, int cellStride, int ratio, IntPtr stream)
+        {
+            if (!TakesQsaPairAttention || ratio != 4 || rows < 2 || kvHeads < 1 || heads != 8L * kvHeads)
+                return false;
+            void** args = stackalloc void*[] { &q, &k, &v, &cells, &count, &output, &cap, &heads, &kvHeads, &scale, &cellStride, &rows };
+            CudaDriverApi.cuLaunchKernel(_qsaPairAttention, (uint)kvHeads, (uint)((rows - 1) / 2 + 1), 1, 128, 1, 1, 0, stream,
+                (IntPtr)args, IntPtr.Zero).ThrowOnError();
+            return true;
         }
 
         /// <summary>Whether this image runs <see cref="LaunchRingAttention"/> (its sm_80 bodies are in it).</summary>

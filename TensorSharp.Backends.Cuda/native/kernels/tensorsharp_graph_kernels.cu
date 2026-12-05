@@ -2732,6 +2732,14 @@ extern "C" __global__ void __launch_bounds__(256) ts_graph_qsa_select_i32(const 
         count[r] = kept + t0;
 }
 
+#include "tensorsharp_qsa_topk.cuh"
+
+extern "C" __global__ void __launch_bounds__(tsg_qsa_topk::threads) ts_graph_qsa_select_512_i32(
+    const float* scores, const int32_t* positions, int32_t* cells, int32_t* counts, int pools, int window, int cell_stride)
+{
+    tsg_qsa_topk::select512_impl<false>(scores, positions, cells, counts, pools, window, cell_stride);
+}
+
 // A prompt's rows over their selected cells on tensor cores: ts_q4e_attention_mma_f32 (the direct engine's prompt attention)
 // on the head-first cache and without the output gate (the model's SigmoidGate region follows). A block of four warps takes
 // one (KV head, row): the group's query heads are the rows of a 16-row mma tile (G <= 16, the rest zero), the row's cells come

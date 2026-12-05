@@ -52,11 +52,12 @@ namespace tsg_qsa_topk
         uint32_t tie_limit;
     };
 
-    // Same IEEE ordering as ggml CUDA's many-row radix TopK. In particular,
-    // +0 sorts above -0, and a NaN can displace another raw TopK candidate.
+    // ggml ranks the raw row using IEEE bit order. Direct CUDA ranks only
+    // visible blocks and folds both signs of zero into the same order key.
+    template <bool RankRaw>
     __device__ __forceinline__ uint32_t ordered(float score)
     {
-        const uint32_t bits = __float_as_uint(score);
+        const uint32_t bits = !RankRaw && score == 0.0f ? 0u : __float_as_uint(score);
         return bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
     }
 
@@ -72,9 +73,12 @@ namespace tsg_qsa_topk
         return positive ? 128 + bin : 127 - bin;
     }
 
-    __device__ __forceinline__ bool visible(int column, uint32_t key, int complete)
+    template <bool RankRaw>
+    __device__ __forceinline__ bool keep_ranked(int column, uint32_t key, int complete)
     {
-        return column < complete && key > 0x007fffffu && key <= 0xff800000u;
+        if constexpr (RankRaw)
+            return column < complete && key > 0x007fffffu && key <= 0xff800000u;
+        return true; // Direct CUDA has already restricted the ranked interval.
     }
 
     __device__ __forceinline__ void count_digit(Workspace& work, int digit, bool include)
@@ -183,7 +187,7 @@ namespace tsg_qsa_topk
         __syncthreads();
     }
 
-    template <bool Staged, bool Tie>
+    template <bool RankRaw, bool Staged, bool Tie>
     __device__ __forceinline__ void refine(Workspace& work, const float* scores, int length)
     {
         const int starting_shift = Tie ? (31 - __clz(static_cast<uint32_t>(length - 1))) & ~7 : work.shift;
@@ -208,7 +212,7 @@ namespace tsg_qsa_topk
                 const int i = base + threadIdx.x;
                 Candidate value{};
                 if (i < size)
-                    value = Staged ? work.candidates[i] : Candidate{ordered(scores[i]), i};
+                    value = Staged ? work.candidates[i] : Candidate{ordered<RankRaw>(scores[i]), i};
                 const bool include = i < size && (Staged || bucket(value.key) == work.bucket) &&
                     (Tie ? value.key == prefix && (static_cast<uint32_t>(value.column) & tie_mask) == tie_prefix
                          : (value.key & mask) == prefix);
@@ -234,16 +238,15 @@ namespace tsg_qsa_topk
         }
     }
 
-    // Match TopK followed by QSA compaction: rank every raw score, keep lower
-    // columns at the boundary, then remove invisible picks and add the tail.
-    // Writes the active cells in numerical order and a count per row.
-    __global__ void select512(const float* scores, const int64_t* positions, int32_t* cells,
-                             int pools, int window, int cell_stride)
+    // Select up to 512 four-cell QSA blocks, keeping lower columns at the
+    // boundary. Each backend retains its ordering and visibility policy.
+    template <bool RankRaw, typename Positions>
+    __device__ __forceinline__ void select512_impl(const float* scores, const Positions* positions, int32_t* cells,
+        int32_t* counts, int pools, int window, int cell_stride)
     {
         __shared__ Workspace work;
         const int row = blockIdx.x, tid = threadIdx.x;
         const int64_t position = positions[row];
-        int32_t* counts = cells + static_cast<int64_t>(gridDim.x) * cell_stride;
         if (position < 0 || position >= window)
         {
             if (tid == 0) counts[row] = 0;
@@ -252,6 +255,17 @@ namespace tsg_qsa_topk
 
         const int complete = static_cast<int>(position + 1) / cells_per_pool;
         const int tail = static_cast<int>(position + 1) % cells_per_pool;
+        int32_t* out = cells + static_cast<int64_t>(row) * cell_stride;
+        if constexpr (!RankRaw)
+        {
+            if (complete <= width)
+            {
+                for (int cell = tid; cell <= position; cell += threads) out[cell] = cell;
+                if (tid == 0) counts[row] = static_cast<int>(position + 1);
+                return;
+            }
+        }
+        const int columns = RankRaw ? pools : complete;
         const float* row_scores = scores + static_cast<int64_t>(row) * pools;
         if (tid == 0)
         {
@@ -261,11 +275,11 @@ namespace tsg_qsa_topk
             work.tie_limit = 0xffffffffu;
         }
         clear_histogram(work);
-        for (int base = 0; base < pools; base += threads)
+        for (int base = 0; base < columns; base += threads)
         {
             const int column = base + tid;
-            const uint32_t key = column < pools ? ordered(row_scores[column]) : 0;
-            count_digit(work, bucket(key), column < pools);
+            const uint32_t key = column < columns ? ordered<RankRaw>(row_scores[column]) : 0;
+            count_digit(work, bucket(key), column < columns);
         }
 
         const int cutoff_bucket = select_digit<false>(work);
@@ -275,18 +289,18 @@ namespace tsg_qsa_topk
         if (staged || take_bucket)
         {
             uint32_t minimum = 0xffffffffu, maximum = 0;
-            for (int base = 0; base < pools; base += threads)
+            for (int base = 0; base < columns; base += threads)
             {
                 const int column = base + tid;
-                const uint32_t key = column < pools ? ordered(row_scores[column]) : 0;
+                const uint32_t key = column < columns ? ordered<RankRaw>(row_scores[column]) : 0;
                 const int digit = bucket(key);
-                const bool keep = column < pools && visible(column, key, complete) &&
+                const bool keep = column < columns && keep_ranked<RankRaw>(column, key, complete) &&
                     (take_bucket ? digit >= cutoff_bucket : digit > cutoff_bucket);
                 const int slot = reserve(&work.output_count, keep);
                 if (keep) work.winners[slot] = column;
                 if (staged)
                 {
-                    const bool stage = column < pools && digit == cutoff_bucket;
+                    const bool stage = column < columns && digit == cutoff_bucket;
                     const int offset = reserve(&work.staged_count, stage);
                     if (stage)
                     {
@@ -308,24 +322,24 @@ namespace tsg_qsa_topk
 
         if (!take_bucket)
         {
-            if (staged) refine<true, false>(work, row_scores, pools);
-            else refine<false, false>(work, row_scores, pools);
+            if (staged) refine<RankRaw, true, false>(work, row_scores, columns);
+            else refine<RankRaw, false, false>(work, row_scores, columns);
             if (work.rank < work.population)
             {
-                if (staged) refine<true, true>(work, row_scores, pools);
-                else refine<false, true>(work, row_scores, pools);
+                if (staged) refine<RankRaw, true, true>(work, row_scores, columns);
+                else refine<RankRaw, false, true>(work, row_scores, columns);
             }
-            const int size = staged ? work.staged_count : pools;
+            const int size = staged ? work.staged_count : columns;
             const uint32_t mask = work.mask, prefix = work.prefix, tie_limit = work.tie_limit;
             for (int base = 0; base < size; base += threads)
             {
                 const int i = base + tid;
                 Candidate value{};
-                if (i < size) value = staged ? work.candidates[i] : Candidate{ordered(row_scores[i]), i};
+                if (i < size) value = staged ? work.candidates[i] : Candidate{ordered<RankRaw>(row_scores[i]), i};
                 const int digit = bucket(value.key);
                 const uint32_t key = value.key & mask;
                 const bool take = key > prefix || (key == prefix && static_cast<uint32_t>(value.column) <= tie_limit);
-                const bool keep = i < size && visible(value.column, value.key, complete) &&
+                const bool keep = i < size && keep_ranked<RankRaw>(value.column, value.key, complete) &&
                     (staged ? take : digit > cutoff_bucket || (digit == cutoff_bucket && take));
                 const int slot = reserve(&work.output_count, keep);
                 if (keep) work.winners[slot] = value.column;
@@ -336,7 +350,6 @@ namespace tsg_qsa_topk
         const int count = work.output_count;
         int picked[1] = {tid < count ? work.winners[tid] : INT_MAX};
         SortColumns(work.sort).Sort(picked);
-        int32_t* out = cells + static_cast<int64_t>(row) * cell_stride;
         if (tid < count)
             for (int c = 0; c < cells_per_pool; ++c) out[tid * cells_per_pool + c] = picked[0] * cells_per_pool + c;
         if (tid < tail) out[count * cells_per_pool + tid] = complete * cells_per_pool + tid;

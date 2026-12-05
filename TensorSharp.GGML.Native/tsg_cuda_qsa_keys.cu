@@ -3,7 +3,7 @@
 
 #include "tsg_qsa_keys.h"
 #include "tsg_cuda_qsa_prefill_pipeline.cuh"
-#include "tsg_cuda_qsa_topk.cuh"
+#include "../TensorSharp.Backends.Cuda/native/kernels/tensorsharp_qsa_topk.cuh"
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -19,6 +19,16 @@
 #include <cstring>
 #include <math_constants.h>
 #include <mma.h>
+
+namespace tsg_qsa_topk
+{
+    // ggml ranks the full raw row and then compacts only visible winners.
+    __global__ void select512(const float* scores, const int64_t* positions, int32_t* cells, int pools, int window, int cell_stride)
+    {
+        select512_impl<true>(scores, positions, cells, cells + static_cast<int64_t>(gridDim.x) * cell_stride,
+            pools, window, cell_stride);
+    }
+}
 
 namespace
 {

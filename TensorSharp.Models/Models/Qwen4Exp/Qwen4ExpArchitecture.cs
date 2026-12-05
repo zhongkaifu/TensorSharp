@@ -23,8 +23,8 @@ namespace TensorSharp.Models
         /// with an Int32 overflow, deep inside weight loading.
         /// </summary>
         internal const string MlxRefusal =
-            "Qwen3.8-Flash-Next (qwen4exp) has no MLX implementation: its sparse-attention indexer, " +
-            "hyper-connections, n-gram embedding table and IQ2_XS/IQ3_XXS experts have no MLX kernels. " +
+            "Qwen3.8-Flash-Next (qwen4exp) checkpoints require mapped n-gram table access and expert formats " +
+            "including IQ2_XS/IQ3_XXS, which the MLX loader and executor do not yet support together. " +
             "On Apple silicon use --backend ggml_metal, which also reads the n-gram table and the " +
             "offloaded experts from the SSD on demand.";
 
@@ -40,7 +40,7 @@ namespace TensorSharp.Models
             DisplayName = "Qwen3.8-Flash-Next",
             Aliases = new[] { Qwen4ExpFormat.ArchitectureId },
             // The shared decoder runtime (Qwen4ExpRuntimeModel) serves every backend, --backend cuda included (its graphs
-            // run on the CUDA graph executor there). MLX has no kernels for this architecture and is refused up front.
+            // run on the CUDA graph executor there). MLX checkpoint loading is refused up front.
             Factory = c => c.Backend == BackendType.Mlx
                 ? throw new NotSupportedException(MlxRefusal)
                 : new Qwen4ExpRuntimeModel(c.GgufPath, c.Backend, c.DraftModelPath, c.LayerSplitDegree, c.TpDegree, c.TpGroup),

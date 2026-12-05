@@ -1633,13 +1633,26 @@ namespace TensorSharp.Cuda
             // The indexer cache's [raw | pooled] rows, 2 idxDim halves apart: the kernel reads each block's pooled half.
             Launch(new[] { query, indexCache, rows }, scores, (k, stream) => k.LaunchQsaScores(Ptr(query), Ptr(indexCache), 2L * idxDim, Ptr(rows),
                 Ptr(scores), weight, idxDim, idxHeads, count, pools, ratio, stream));
-            Launch(new[] { scores, rows }, new[] { cells, cellCount }, (k, stream) => k.LaunchQsaSelect(Ptr(scores), Ptr(rows), Ptr(cells),
-                Ptr(cellCount), count, pools, ratio, picks, stride, stream));
+            Launch(new[] { scores, rows }, new[] { cells, cellCount }, (k, stream) =>
+            {
+                if (prompt && ExactQsaPrefillTopK && k.TryLaunchQsaExactTopK(Ptr(scores), Ptr(rows), Ptr(cells), Ptr(cellCount), count,
+                    pools, window, ratio, picks, stride, stream))
+                    QsaExactTopKRegions++;
+                else
+                    k.LaunchQsaSelect(Ptr(scores), Ptr(rows), Ptr(cells), Ptr(cellCount), count, pools, ratio, picks, stride, stream);
+            });
             var output = new Tensor(Allocator, DType.Float32, count, heads, d);
             if (prompt)
             {
-                Launch(new[] { q, kc, vc, cells, cellCount }, output, (k, stream) => k.LaunchQsaAttention(Ptr(q), Ptr(kc), Ptr(vc), Ptr(cells),
-                    Ptr(cellCount), Ptr(output), cap, count, heads, kvHeads, scale, stride, stream));
+                Launch(new[] { q, kc, vc, cells, cellCount }, output, (k, stream) =>
+                {
+                    if (PairedQsaPrefill && k.TryLaunchQsaPairAttention(Ptr(q), Ptr(kc), Ptr(vc), Ptr(cells), Ptr(cellCount),
+                        Ptr(output), cap, count, heads, kvHeads, scale, stride, ratio, stream))
+                        QsaPairAttentionRegions++;
+                    else
+                        k.LaunchQsaAttention(Ptr(q), Ptr(kc), Ptr(vc), Ptr(cells), Ptr(cellCount), Ptr(output), cap, count, heads,
+                            kvHeads, scale, stride, stream);
+                });
             }
             else
             {
@@ -1669,6 +1682,14 @@ namespace TensorSharp.Cuda
 
         /// <summary>QSA selections and attentions run as <see cref="TryQsaAttention"/> (tests check the region engaged).</summary>
         internal long QsaAttentionRegions { get; private set; }
+
+        internal bool PairedQsaPrefill { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_PAIR") == "1";
+
+        internal bool ExactQsaPrefillTopK { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_TOP_K") == "1";
+
+        internal long QsaPairAttentionRegions { get; private set; }
+
+        internal long QsaExactTopKRegions { get; private set; }
 
         /// <summary>
         /// A QSA layer's indexer keys (<see cref="GraphFusion.QsaKeys"/>) in one launch (ts_graph_qsa_store_pool_f32): each row's
