@@ -215,7 +215,9 @@
         "qwen4-35b-a3b",
         "qwen4-35b-a3b-cuda",
         "qwen4-35b-a3b-blackwell-nvfp4",
-        "qwen4-35b-a3b-blackwell-long-context"
+        "qwen4-35b-a3b-blackwell-long-context",
+        "qwen4-35b-a3b-metal-concurrency",
+        "qwen4-35b-a3b-metal-256k"
       ]
     },
     {
@@ -4379,6 +4381,48 @@
       "layout": "moe",
       "notes": [
         "Load after the Blackwell NVFP4 checkpoint preset for single-stream long-context inference. The checkpoint is supplied locally."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-metal-concurrency",
+      "config": "config/local/qwen4-35b-a3b-metal-concurrency.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_metal"],
+      "scenarios": [],
+      "requires_configs": ["config/qwen4-35b-a3b.json"],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-metal-concurrency.json",
+        "docs/models/qwen4.md",
+        "eng/validation/qwen4/run_lane.py"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Apply after the Qwen4 UD-Q4_K_XL model preset. The M5 Pro 48 GB F16 KV measurement covered 16 concurrent requests with 534 input tokens and 128 output tokens per request across three rounds.",
+        "The inventory records the profile without scheduling automatic model qualification."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-metal-256k",
+      "config": "config/local/qwen4-35b-a3b-metal-256k.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_metal"],
+      "scenarios": [],
+      "requires_configs": ["config/qwen4-35b-a3b.json"],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-metal-256k.json",
+        "docs/models/qwen4.md",
+        "eng/validation/qwen4/long_context.py"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Apply after the Qwen4 UD-Q4_K_XL model preset for a single 256K input request. The M5 Pro 48 GB F16 KV run completed throughput and retrieval with 256-token prefill chunks, a 1 GB host expert cache, and no page locking for that cache.",
+        "The inventory records the profile without scheduling automatic model qualification."
       ],
       "status": "configured"
     },
