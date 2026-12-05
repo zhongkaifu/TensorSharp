@@ -280,26 +280,36 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
 NVIDIA 使用 `--config config/qwen4-35b-a3b-cuda.json`，从源码构建时需启用 CUDA。
 若要启用 DFlash2，在该预设后追加 `--config config/local/qwen4-35b-a3b-cuda-dflash2.json`。
 这个文本配置跳过视觉投影器，默认只允许一个活动请求，初始 KV 分配为 512 个 token。
-实测 24 GiB 卡上，同时加载视觉投影器和 DFlash2 时，处理一个 16K 请求后的混合负载会
-耗尽显存。并发服务或视觉输入使用基础预设。
+同时使用视觉和 DFlash2 时，使用基础预设，并通过 `--draft-model` 指定草稿文件。
+在不超过 24 GiB 的单卡 GGML CUDA 上使用 Qwen4 因果 DFlash2 时，视觉投影器在编码
+媒体时上传权重，并在空闲时释放设备副本。运行时也会在显存紧张时回收可重建的图内存。
+RTX PRO 4000 Blackwell 实测同时加载投影器和 DFlash2，完成了 16,407-token 输入请求
+以及随后的两路同时活跃的请求。
+
+因果 DFlash2 会按并发批次大小比较推测验证和每路只验证一个 token 的成本。
+Metal 上三路及以上的 Qwen4 解码默认走普通批处理。活跃请求降为一路或两路时，
+运行时可以继续使用草稿。
 
 手动下载时，可用指向第一分片的 `--model`、所需的 `--backend` 与媒体输入匹配的
 `--mmproj` 替换 `--config`。CLI 接受 `--image`；HTTP API 接受图像内容与采样成帧
 的 `video_url`。该模型没有音频输入、图像生成或视频生成路径。
 
-在实测的 Blackwell CUDA 配置上，可用两个启动选项加速 GGUF 普通解码。
+在实测的 Blackwell CUDA 配置上，可用三个启动选项加速 GGUF 普通解码。
 `TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` 让 Q8_0 共享专家与路由专家并行执行，
 适用于单 GPU 专家常驻的单行解码步骤。
 `TS_Q4E_CUDA_PACKED_HC_DECODE=1` 将相邻的 Q8_0 超连接 down 和 inject 权重
-保留在同一个绑定中，普通单行解码时做一次矩阵乘，其他形状继续读取各自的权重切片。
-两个选项均需显式启用。
+保留在同一个绑定中，普通单行解码时做一次矩阵乘。
+`TS_Q4E_CUDA_PACKED_GDN_DECODE=1` 在单行解码时将 Gated DeltaNet 的相邻 Q5_K QKV/gate
+矩阵和 Q8_0 beta/alpha 矩阵分别合并为一次矩阵乘。两种合并均沿用原始量化字节，
+其他步骤形状从同一个绑定中读取各自的权重切片，分别执行矩阵乘。
 
-RTX PRO 4000 Blackwell 使用 UD-IQ4_XS 交叉对照时，两项同时启用使 87-token 输入的
+RTX PRO 4000 Blackwell 使用 UD-IQ4_XS 交叉对照时，同时启用共享专家和超连接两项使 87-token 输入的
 单流解码提升 5.4%–5.7%，4,119-token 输入提升 4.9%。12 组定长输出逐组一致。
-以下命令会启用两项普通文本解码优化。
+以下命令还会为普通文本解码启用 Gated DeltaNet 选项。
 
 ```bash
 TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1 TS_Q4E_CUDA_PACKED_HC_DECODE=1 \
+TS_Q4E_CUDA_PACKED_GDN_DECODE=1 \
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
   --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
 ```

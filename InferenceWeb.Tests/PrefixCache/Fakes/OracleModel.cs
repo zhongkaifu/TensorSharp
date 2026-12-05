@@ -110,6 +110,8 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
     internal long SpareBytes { get; set; } = -1;
     /// <summary>What <see cref="QueryHostMemoryDeficitBytes"/> reports (0: the machine is not short).</summary>
     internal long HostMemoryDeficitBytes { get; set; }
+    internal long ReclaimableIdleScratchBytes { get; set; }
+    internal int IdleScratchReclaimAttempts { get; private set; }
     internal int PrimaryConversionCalls { get; private set; }
     internal List<(string Key, InvalidationReason Reason)> ReportedInvalidations { get; } = new();
     /// <summary>Token count of every <see cref="Forward"/> call, in order (the prefill steps a scheduler chose).</summary>
@@ -730,6 +732,15 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
     }
 
     public long QueryHostMemoryDeficitBytes() => HostMemoryDeficitBytes;
+
+    public bool TryReleaseIdleScratchForPrefixCache()
+    {
+        IdleScratchReclaimAttempts++;
+        if (ReclaimableIdleScratchBytes <= 0) return false;
+        HostMemoryDeficitBytes = Math.Max(0, HostMemoryDeficitBytes - ReclaimableIdleScratchBytes);
+        ReclaimableIdleScratchBytes = 0;
+        return true;
+    }
 
     // ------------------------------------------------------------------ IPrefixCacheModelDiagnostics
 

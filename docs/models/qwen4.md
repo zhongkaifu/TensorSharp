@@ -383,9 +383,18 @@ On NVIDIA use `--config config/qwen4-35b-a3b-cuda.json`. Its source build needs
 CUDA enabled. For DFlash2 add
 `--config config/local/qwen4-35b-a3b-cuda-dflash2.json` after the preset.
 The text overlay skips the vision projector and defaults to one active request
-and a 512-token initial KV allocation. On the tested 24 GiB card, keeping the
-projector loaded with DFlash2 exhausted GPU memory in a mixed workload after a
-16K request. Use the base preset for concurrent serving or vision.
+and a 512-token initial KV allocation. To combine DFlash2 with vision, use the
+base preset and pass `--draft-model` for the companion. With the causal Qwen4
+companion on one GGML CUDA GPU up to 24 GiB, the projector uploads its weights
+when it encodes media and releases idle device copies afterward. The runtime
+also reclaims reusable graph memory under pressure. The RTX PRO 4000 Blackwell
+passed a request with 16,407 input tokens followed by two active requests at
+once with the vision projector and DFlash2 both available.
+
+The causal DFlash2 runtime compares drafting and anchor-only decode for each
+eligible concurrent batch size. On Metal, three or more simultaneous Qwen4
+decode streams use ordinary batched decode by default. A lone stream or a pair
+can still draft as the number of active streams changes.
 
 For a manual download, replace `--config` with `--model` pointing
 at the first shard, the desired `--backend`, and the matching `--mmproj` for
@@ -393,21 +402,26 @@ media. The CLI accepts `--image`; the HTTP APIs accept image content parts and
 `video_url` sampled into frames. This model has no audio input or image/video
 generation path.
 
-Two startup options optimize ordinary GGUF decode on the tested Blackwell CUDA
+Three startup options optimize ordinary GGUF decode on the tested Blackwell CUDA
 configuration. `TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` runs the Q8_0 shared expert
 alongside routed expert work in single-row decode with resident experts on one GPU.
 `TS_Q4E_CUDA_PACKED_HC_DECODE=1` keeps adjacent Q8_0
 hyper-connection down and injection rows in the same weight binding and reads
-them with one product in ordinary single-row decode. Other step shapes read
-their slices from the same weights. Both options are opt-in.
+them with one product in ordinary single-row decode.
+`TS_Q4E_CUDA_PACKED_GDN_DECODE=1` also combines the adjacent Gated DeltaNet
+Q5_K QKV/gate rows and Q8_0 beta/alpha rows into two products for single-row
+decode. Both packing options keep the original quantized bytes. Other step
+shapes compute the separate products from the same weight binding.
 
-With UD-IQ4_XS on an RTX PRO 4000 Blackwell, switching the options on and off
+With UD-IQ4_XS on an RTX PRO 4000 Blackwell, switching the shared-expert and
+hyper-connection options on and off
 in both orders increased single-stream decode by 5.4–5.7% at 87 input tokens
 and 4.9% at 4,119. The fixed output prefixes matched in all 12 pairs. The command
-below enables both options for ordinary text decoding.
+below also enables the Gated DeltaNet option for ordinary text decoding.
 
 ```bash
 TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1 TS_Q4E_CUDA_PACKED_HC_DECODE=1 \
+TS_Q4E_CUDA_PACKED_GDN_DECODE=1 \
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
   --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
 ```
