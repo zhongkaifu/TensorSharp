@@ -282,6 +282,15 @@ model configuration. [SGLang revision](https://github.com/sgl-project/sglang/com
   expert group size. Other input layouts, unsupported devices, activations or
   workspace sizes retain the existing executor selection. The graph preserves
   expert outer scales and the original route order of the weighted sum.
+  The normal eligible range is 32–4,096 prompt rows. The additional
+  `TS_CUDA_NVFP4_DEVICE_PREFILL_SHORT=1` switch, also off by default and requiring
+  the main switch, admits 2–31 rows when the runtime identifies more rows than
+  sequences and the existing activation policy allows the product. Ordinary
+  one-row-per-sequence decode and unknown sequence contexts keep their existing
+  dispatch. Prefill tails and speculative verification windows can both meet
+  these guards. This extension uses the same per-expert 8/16-row Q8 thresholds
+  and existing FP4 kernels. Whole-model validation in this round disables
+  speculation; multi-token speculative verification has not been evaluated.
   Use the paired managed build and SM120/SM121 FP4 fatbin, or rebuild the
   CUDA kernels with nvcc. The launchers expect FP4 module v10. They decline
   a v9 FP4 image and use the available fallback products.

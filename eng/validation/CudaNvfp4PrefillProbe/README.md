@@ -6,6 +6,8 @@ It alternates the existing CPU route planner and the opt-in device route planner
 
 The timer covers graph dispatch, GPU router, route planning, gathering, activation quantization, one expert projection, row restoration and the final host wait. Weight/input uploads and output downloads for validation are outside the timer. Results are synchronized graph wall times, **not** CUDA-event kernel times, model TTFT, inference throughput or model-quality scores. CUDA graph capture is not used. Cold load, paging, KV cache, attention and the remaining model layers are outside this diagnostic.
 
+The product's `TS_CUDA_NVFP4_DEVICE_PREFILL=1` switch normally covers eligible 32–4,096-row groups. A separate `TS_CUDA_NVFP4_DEVICE_PREFILL_SHORT=1` switch extends it to 2–31 rows only when the shared runtime identifies more rows than sequences and the existing activation policy permits the product. Both default to off; the short extension requires the main switch. Ordinary one-row-per-sequence decode and unknown sequence contexts keep their existing dispatch. Prefill tails and speculative verification windows can both satisfy the guards. The per-expert Q8/FP4 arithmetic and module v10 kernels are unchanged. This probe's 1,024/4,096-row measurements do not measure that short extension; use the dedicated short-row/capture tests and paired full-model requests to validate it. Whole-model validation in this round disables speculation; multi-token speculative verification has not been evaluated.
+
 Build with the normal CUDA backend prerequisites and current TensorSharp CUDA images:
 
 ```sh

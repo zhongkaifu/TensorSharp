@@ -14,11 +14,13 @@ namespace InferenceWeb.Tests;
 public sealed partial class CudaNvfp4GroupedExpertsTests
 {
     [CudaTheory(Fp4TensorCores = true)]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void DevicePrefillPreservesRouteInputsOuterScalesAndDonatedReduction(bool readProjection)
+    [InlineData(false, 257)]
+    [InlineData(true, 257)]
+    [InlineData(false, 23)]
+    [InlineData(true, 23)]
+    public void DevicePrefillPreservesRouteInputsOuterScalesAndDonatedReduction(bool readProjection, int rows)
     {
-        const int width = 512, output = 128, rows = 257, used = 4, experts = 16;
+        const int width = 512, output = 128, used = 4, experts = 16;
         var rng = new Random(173);
         using var allocator = new CudaAllocator { Nvfp4PromptActivations = Nvfp4PromptActivations.Fp4 };
         using var input = new Tensor(allocator, DType.Float32, rows, used, width);
@@ -67,12 +69,17 @@ public sealed partial class CudaNvfp4GroupedExpertsTests
             GraphProgram program = graph.ToProgram(replayable: false, reorder: false);
             float[][] Run(bool device)
             {
-                using var executor = new CudaGraphExecutor(allocator) { DeviceNvfp4Prefill = device, ReduceSortedExpertProducts = device };
+                using var executor = new CudaGraphExecutor(allocator)
+                {
+                    DeviceNvfp4Prefill = device, DeviceNvfp4ShortPrefill = true, StepSequences = 1,
+                    ReduceSortedExpertProducts = device,
+                };
                 using IGraphPlan plan = executor.Compile(program);
                 Assert.True(plan.Run([x, scores, outer], [IntPtr.Zero, IntPtr.Zero, IntPtr.Zero],
                     [inputBytes, logitsBytes, scalesBytes], [input, logits, scales]), plan.LastError);
                 Assert.Equal(device ? 1L : 0L, executor.DeviceNvfp4PrefillProducts);
-                Assert.Equal(device && !readProjection ? 1L : 0L, executor.IndexedMoeWeightedReduceRegions);
+                // Row donation retains its existing 256-route cutoff, including short device plans.
+                Assert.Equal(device && !readProjection && rows * used >= 256 ? 1L : 0L, executor.IndexedMoeWeightedReduceRegions);
                 return plan.Outputs.Select(value => (float[])value.Clone()).ToArray();
             }
             float[][] expected = Run(false), actual = Run(true);
@@ -90,17 +97,96 @@ public sealed partial class CudaNvfp4GroupedExpertsTests
     }
 
     [CudaTheory(Fp4TensorCores = true)]
-    [InlineData(512, false, 1)]
-    [InlineData(512, false, 2)]
-    [InlineData(2048, true, 1)]
-    [InlineData(2048, true, 2)]
-    public void DevicePrefillKeepsEveryExpertDispatchBoundaryAndReplaysChangingRoutes(int width, bool capture, int sequences)
+    [InlineData(1, 1, false)]
+    [InlineData(2, 2, false)]
+    [InlineData(8, 8, false)]
+    [InlineData(16, 16, false)]
+    [InlineData(31, 31, false)]
+    [InlineData(2, 1, false)] // The existing activation policy keeps all 16 routes on the old matvec.
+    [InlineData(3, 1, true)]
+    [InlineData(9, 2, true)]
+    [InlineData(17, 1, true)]
+    [InlineData(23, 1, true)]
+    [InlineData(23, 2, true)]
+    [InlineData(31, 2, true)]
+    [InlineData(23, 0, false)] // No runtime sequence context: retain the old path.
+    public void ShortDevicePrefillKeepsRuntimePolicyAndPureDecodeUnchanged(int rows, int sequences, bool takesShort)
+    {
+        const int width = 512, output = 144, used = 8, experts = 16;
+        var rng = new Random(503);
+        using var allocator = new CudaAllocator { Nvfp4PromptActivations = Nvfp4PromptActivations.Fp4 };
+        Assert.True(allocator.Fp4Kernels?.HasDevicePrefill, "device prefill kernels were not built");
+        using var input = new Tensor(allocator, DType.Float32, rows, 1, width);
+        using var logits = new Tensor(allocator, DType.Float32, rows, experts);
+        input.SetElementsAsFloat(Enumerable.Range(0, rows * width).Select(_ => rng.NextSingle() * 2f - 1f).ToArray());
+        // Every chosen expert receives exactly rows inputs: 9 and 17 exercise both matvec cutoffs.
+        logits.SetElementsAsFloat(Enumerable.Range(0, rows * experts)
+            .Select(i => i % experts < used ? (float)(used - i % experts) : -8f).ToArray());
+        long inputBytes = input.ElementCount() * 4, logitsBytes = logits.ElementCount() * 4;
+        var weights = new ExpertWeight[experts];
+        try
+        {
+            for (int expert = 0; expert < experts; expert++)
+            {
+                byte[] data = CudaNvfp4MatmulTests.Nvfp4Rows(output, width, 812 + expert);
+                IntPtr address = Marshal.AllocHGlobal(data.Length);
+                weights[expert] = new ExpertWeight(address, width, output, data.Length);
+                Marshal.Copy(data, 0, address, data.Length);
+                CudaQuantizedOps.PreloadQuantizedWeight(allocator, address, address, Nvfp4, width, output, data.Length);
+            }
+            var stack = new ExpertStack(weights);
+            var graph = new GraphProgramBuilder(record: true);
+            int w = graph.Leaf(GraphLeafRole.Weight, Nvfp4, [width, output, experts], IntPtr.Zero, stack.Bytes, stack);
+            int x = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [width, 1, rows], IntPtr.Zero, inputBytes);
+            int scores = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [experts, rows], IntPtr.Zero, logitsBytes);
+            graph.BeginFused(GraphFusion.MoeSelect, [scores], [used, 0]);
+            int probabilities = graph.Op(GraphOp.SoftMaxExt, scores);
+            int ids = graph.Op(GraphOp.TopK, [probabilities], [used]);
+            int table = graph.Op(GraphOp.Reshape, [probabilities], [1, experts, rows]);
+            int routeWeights = graph.Op(GraphOp.GetRows, table, ids);
+            graph.EndFused([ids, routeWeights]);
+            graph.Output(graph.Op(GraphOp.MulMatId, [w, x, ids]), (long)rows * used * output);
+            GraphProgram program = graph.ToProgram(replayable: false, reorder: false);
+            float[] Run(bool shortPrefill)
+            {
+                using var executor = new CudaGraphExecutor(allocator)
+                {
+                    DeviceNvfp4Prefill = true, DeviceNvfp4ShortPrefill = shortPrefill, StepSequences = sequences,
+                };
+                using IGraphPlan plan = executor.Compile(program);
+                Assert.True(plan.Run([x, scores], [IntPtr.Zero, IntPtr.Zero], [inputBytes, logitsBytes], [input, logits]), plan.LastError);
+                Assert.Equal(shortPrefill && takesShort ? 1L : 0L, executor.DeviceNvfp4PrefillProducts);
+                return (float[])plan.Outputs[0].Clone();
+            }
+            float[] expected = Run(false), actual = Run(true);
+            Assert.Contains(expected, value => float.IsFinite(value) && value != 0f);
+            AssertBits(expected, actual);
+        }
+        finally
+        {
+            foreach (ExpertWeight weight in weights)
+            {
+                if (weight == null) continue;
+                CudaQuantizedOps.ReleaseQuantizedWeight(allocator, weight.CacheKey);
+                Marshal.FreeHGlobal(weight.Data);
+            }
+        }
+    }
+
+    [CudaTheory(Fp4TensorCores = true)]
+    [InlineData(512, false, 1, false)]
+    [InlineData(512, false, 2, false)]
+    [InlineData(2048, true, 1, false)]
+    [InlineData(2048, true, 2, false)]
+    [InlineData(512, true, 1, true)]
+    [InlineData(512, true, 2, true)]
+    public void DevicePrefillKeepsEveryExpertDispatchBoundaryAndReplaysChangingRoutes(int width, bool capture, int sequences, bool shortRows)
     {
         const int output = 144, used = 1;
         // Both runtime policies (one sequence: 16 GEMV rows; several: 8), an empty expert,
         // partial tile, and all short/TMA boundaries. In particular 9..16 must remain Q8
         // in the first policy and use FP4 in the second, matching the individual products.
-        int[] sizes = [0, 1, 3, 7, 8, 9, 16, 17, 32, 33, 64, 65, 767, 768, 769];
+        int[] sizes = shortRows ? [0, 1, 7, 15] : [0, 1, 3, 7, 8, 9, 16, 17, 32, 33, 64, 65, 767, 768, 769];
         int rows = sizes.Sum(), experts = sizes.Length;
         var rng = new Random(8137);
         int[] routes = sizes.SelectMany((count, expert) => Enumerable.Repeat(expert, count)).ToArray();
@@ -161,7 +247,8 @@ public sealed partial class CudaNvfp4GroupedExpertsTests
                     expected.Add((float[])plan.Outputs[0].Clone());
                 }
             }
-            using var executor = new CudaGraphExecutor(allocator) { DeviceNvfp4Prefill = true, StepSequences = sequences };
+            using var executor = new CudaGraphExecutor(allocator)
+                { DeviceNvfp4Prefill = true, DeviceNvfp4ShortPrefill = shortRows, StepSequences = sequences };
             Assert.Equal(sequences == 1 ? 16 : 8, allocator.Nvfp4MatvecRows);
             using IGraphPlan candidate = executor.Compile(program);
             for (int step = 0; step < 3; step++)

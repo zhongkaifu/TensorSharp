@@ -11,6 +11,7 @@ namespace TensorSharp.Cuda;
 public sealed partial class CudaGraphExecutor
 {
     internal bool DeviceNvfp4Prefill { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_NVFP4_DEVICE_PREFILL") == "1";
+    internal bool DeviceNvfp4ShortPrefill { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_NVFP4_DEVICE_PREFILL_SHORT") == "1";
     internal long DeviceNvfp4PrefillProducts { get; private set; }
     internal long DeviceNvfp4PrefillPlans { get; private set; }
     internal long DeviceNvfp4PrefillInputReuses { get; private set; }
@@ -60,11 +61,14 @@ public sealed partial class CudaGraphExecutor
 
     // Keep this in the generic MulMatId executor, rather than recognizing model names or layer numbers.
     // Unsupported formats, host-served weights, activation policies and geometry retain ExpertRoutePlan.
+    // Short multi-row steps require a known sequence context. Ordinary one-row-per-sequence decode
+    // retains its dispatch; prompt tails and speculative verify windows can satisfy this geometry.
     private Tensor TryDeviceNvfp4Prefill(IGraphExpertWeights set, Tensor input, Tensor ids, int used, int rows, bool mayReduceSorted)
     {
         var cuda = (CudaAllocator)Allocator;
         if (!DeviceNvfp4Prefill || DirectProducts || FloatProducts || set is IGraphHostedExperts || set.Format != 40
-            || rows is < 32 or > 4096 || used is < 1 or > 32 || set.Ne2 is < 1 or > 1024 || used > set.Ne2
+            || rows > 4096 || (rows < 32 && (!DeviceNvfp4ShortPrefill || rows < 2 || StepSequences < 1 || rows <= StepSequences))
+            || used is < 1 or > 32 || set.Ne2 is < 1 or > 1024 || used > set.Ne2
             || set.Ne0 is < 128 or > CudaFp4Kernels.MaxQuantRowFloats || set.Ne0 % 128 != 0
             || set.Ne1 is < 16 or > 32768 || set.Ne1 % 16 != 0 || !AllF32OnDevice(input) || !input.IsContiguous()
             || !DeviceInts(ids) || ids.StorageOffset != 0 || ids.ElementCount() != ids.Storage.ElementCount

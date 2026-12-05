@@ -129,8 +129,12 @@ def generate(manifest, engines, source, output):
             ("Seconds", "Prompt tokens/s", "Output tokens/s")):
         for e, color in zip(engines, colors):
             values = [metric(e, "throughput", s, name) for s in sizes]
-            ax.plot(range(len(sizes)), [math.nan if x is None else x for x in values],
-                    "o-", label=e["name"], color=color)
+            samples = [[case[name] for case in e["long"]["throughput"].get(s, [])
+                        if case["status"] == "ok" and case.get(name) is not None] for s in sizes]
+            errors = [[v - min(r) if r else 0 for v, r in zip(values, samples)],
+                      [max(r) - v if r else 0 for v, r in zip(values, samples)]]
+            ax.errorbar(range(len(sizes)), [math.nan if x is None else x for x in values], yerr=errors,
+                        fmt="o-", capsize=3, label=e["name"], color=color)
         format_axis(ax, title, unit, range(len(sizes)), labels)
         ax.set_ylim(bottom=0)
     axes[0].legend(fontsize=8)
@@ -175,8 +179,9 @@ def generate(manifest, engines, source, output):
     notes = [line for note in manifest.get("notes", []) for line in (note, "")]
     lines = [f'# {manifest["title"]}', "", *notes,
              "长上下文数值取有效请求的中位数。有效 prefill = 实际输入 token 数 / TTFT，包含服务和流式传输开销。"
+             "长上下文误差棒表示保留的所有有效请求的最小至最大值，包含首条请求。"
              "decode 为首个至最后一个文本片段之间的输出速率。并发吞吐取各轮测量的中位数，"
-             "并发 TTFT 为各轮 p50 的中位数。并发吞吐误差棒表示实际轮次的最小至最大值，不是置信区间。"
+             "并发 TTFT 为各轮 p50 的中位数。并发吞吐误差棒表示实际轮次的最小至最大值；两种误差棒均不是置信区间。"
              "“—”表示没有可用测量；失败和跳过不计为通过。检索与格式分母仅含实际完成的请求，覆盖数单独列出。", "",
              "| 引擎 | 输入目标 | TTFT 秒 | 有效 prefill tok/s | decode tok/s | 性能有效/尝试 | 检索命中 | 严格格式 | 检索有效/尝试 |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
