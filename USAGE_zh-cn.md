@@ -931,6 +931,7 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 | `TS_KV_GENERATION_RESERVE_MAX` | 限制单个请求预先保留的 K/V 中属于生成的那部分（提示词 + `max_new_tokens`）。不设它时，回复长度上限达到或超过上下文窗口，就会让每个请求预留整个窗口。超过上限后缓存按需增长。`0`（默认）表示不限制。 |
 | `TS_KV_HOLDER_POOL_MAX` | 释放后的按请求 holder 最多可停放多少个以备复用，而不是直接释放（默认 `64`）。每个停放中的 holder 都占着它完整的 K/V 分配。 |
 | `TS_MLX_MLOCK_GGUF` | 默认 `1`，通过 `mlock(2)` 把 GGUF mmap 区域钉在物理内存，避免前向之间被换出。设为 `0` 关闭（适用于进程 `memlock` rlimit 太低、或希望让 OS 自行管理分页的情况）。仅 MLX 后端。 |
+| `TS_MLX_DEVICE_GREEDY` | MLX 默认启用。符合条件的贪心步骤在 Metal 上将每行 logits 归约为 token ID。设置 `TS_UNIFIED_GREEDY_PREFILL=1` 时，也可用于最后一个预填充分块。设为 `0` 可改用主机选词。 |
 | `TS_MLX_MEMORY_LIMIT_MB` / `TS_MLX_CACHE_LIMIT_MB` / `TS_MLX_WIRED_LIMIT_MB` | 覆盖 MLX 分配器硬上限 / 空闲缓冲池上限 / wired 缓冲上限（兆字节）。分配器上限和 wired 上限默认为内存的 70%，并至少给 macOS 留出 min(8 GiB, 内存的四分之一)：wired 内存不会被换出，上限接近内存总量时 Mac 会卡死而不是让分配失败。空闲缓冲池上限默认 2048。 |
 | `TS_MLX_EVAL_EVERY_N_LAYERS` | 解码时定期触发 `mlx_async_eval` 的层间隔，用于让 GPU 计算和宿主端排队重叠。每个 MLX 模型有自己的默认值（Gemma 4 每 4 层，Qwen 3.5 每 16 层；Nemotron-H 运行整前向计算图，不读取该变量）；该变量为所有模型统一设置。支持处可设为 `0` 关闭。 |
 | `TENSORSHARP_MLX_LIBRARY` / `TENSORSHARP_MLX_LIBRARY_DIR` | 覆盖 `--backend mlx` 时 `libmlxc` 的搜索路径。 |

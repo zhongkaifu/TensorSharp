@@ -106,6 +106,57 @@ public sealed class CudaQsaRegionKernelTests
         Assert.Contains(want, float.IsNegativeInfinity);
     }
 
+    [CudaFact(NvccOutput = "tensorsharp_graph_kernels.fatbin", TensorCoreModule = "tensorsharp_graph_kernels")]
+    public void TiledPrefillScoresMatchTheLegacyBitsOnPartialTiles()
+    {
+        const int dim = 128, heads = 4, ratio = 4, pitch = 2 * dim + 8;
+        using var allocator = new CudaAllocator();
+        using CudaGraphKernels kernels = RegionKernels(allocator);
+        Assert.NotNull(kernels);
+        Assert.True(kernels.TakesQsaTiledScores, "the nvcc-built graph image has no tiled prefill scorer");
+        var rng = new Random(8704);
+        float[] Samples(int n) => Enumerable.Range(0, n).Select(_ => rng.NextSingle() * 2 - 1).ToArray();
+        foreach (var (rows, pools) in new[] { (37, 513), (64, 1025), (97, 1901) })
+        {
+            float[] q = Samples(rows * heads * dim);
+            float[] cache = Samples(pools * ratio * pitch);
+            // Position changes inside a tile, including windows with no visible pooled keys.
+            int[] positions = Enumerable.Range(0, rows).Select(row => (row % 9) switch
+            {
+                0 => -1,
+                1 => 2,
+                2 => pools * ratio - 1,
+                _ => (row * 173) % (pools * ratio),
+            }).ToArray();
+            q[(3 * heads + 1) * dim + 77] = float.NaN;
+            q[(4 * heads + 2) * dim + 37] = float.PositiveInfinity;
+            cache[(ratio - 1) * pitch + dim + 10] = float.NegativeInfinity;
+
+            using var c32 = Tensor.FromArray(allocator, cache);
+            using var c16 = new Tensor(allocator, DType.Float16, cache.Length);
+            using var qt = Tensor.FromArray(allocator, q);
+            using var pt = Tensor.FromArray(allocator, positions);
+            using var legacy = new Tensor(allocator, DType.Float32, rows * pools);
+            using var tiled = new Tensor(allocator, DType.Float32, rows * pools);
+            Upload(c32, c16, qt, pt, legacy, tiled);
+            IntPtr stream = allocator.Stream.Handle;
+            allocator.Context.MakeCurrent();
+            kernels.LaunchConvert(P(c32), P(c16), cache.Length, true, stream);
+            float weight = 1f / MathF.Sqrt(dim);
+            kernels.LaunchQsaScores(P(qt), P(c16), pitch, P(pt), P(legacy), weight, dim, heads, rows, pools, ratio, stream);
+            Assert.True(kernels.TryLaunchQsaTiledScores(P(qt), P(c16), pitch, P(pt), P(tiled), weight, dim, heads, rows, pools, ratio, stream));
+            allocator.Stream.Synchronize();
+            Written(legacy, tiled);
+
+            float[] expected = legacy.GetElementsAsFloat(rows * pools), actual = tiled.GetElementsAsFloat(rows * pools);
+            Assert.Contains(expected, value => float.IsFinite(value) && value > 0f);
+            Assert.All(actual.AsSpan(0, pools).ToArray(), value => Assert.True(float.IsNegativeInfinity(value)));
+            for (int i = 0; i < expected.Length; ++i)
+                if (BitConverter.SingleToInt32Bits(expected[i]) != BitConverter.SingleToInt32Bits(actual[i]))
+                    Assert.Fail($"{rows}x{pools}, row {i / pools}, key {i % pools}: legacy {expected[i]:R}, tiled {actual[i]:R}");
+        }
+    }
+
     /// <summary>Scores as the region's selection sees them: -inf past a row's visible blocks, the rest drawn as
     /// <paramref name="mode"/> says - 0 distinct values, 1 coarse values (many ties, many zeros: rectified sums), 2 one value.</summary>
     private static float[] Scores(Random rng, int[] pos, int pools, int ratio, int mode)
@@ -323,19 +374,20 @@ public sealed class CudaQsaRegionKernelTests
     }
 
     [CudaTheory(TensorCoreModule = "tensorsharp_graph_kernels")]
-    [InlineData(17, 8, 4)] // The last query has no partner.
-    [InlineData(18, 8, 4)]
-    [InlineData(17, 4, 4)]
-    [InlineData(17, 8, 2)]
-    [InlineData(1, 8, 4)] // Decode uses the existing flash path.
-    public void PairedQsaPrefillMatchesTheUnpairedGraph(int rows, int group, int ratio)
+    [InlineData(17, 8, 4, 256)] // The last query has no partner.
+    [InlineData(18, 8, 4, 256)]
+    [InlineData(17, 4, 4, 256)]
+    [InlineData(17, 8, 2, 256)]
+    [InlineData(1, 8, 4, 256)] // Decode uses the existing flash path.
+    [InlineData(37, 8, 4, 2052)] // This shape also admits tiled scoring.
+    public void PairedQsaPrefillMatchesTheUnpairedGraph(int rows, int group, int ratio, int window)
     {
-        const int dim = 256, idxDim = 128, idxHeads = 4, kvHeads = 2, window = 256, picks = 32;
+        const int dim = 256, idxDim = 128, idxHeads = 4, kvHeads = 2, picks = 32;
         int heads = kvHeads * group;
         var random = new Random(448 + rows);
         float[] Samples(int n) => Enumerable.Range(0, n).Select(_ => random.NextSingle() * 2 - 1).ToArray();
         float[] indexQuery = Samples(rows * idxHeads * idxDim), query = Samples(rows * heads * dim);
-        int[] positions = Positions(177, rows);
+        int[] positions = Positions(window - 79, rows);
         using var allocator = new CudaAllocator();
         using CudaGraphKernels kernels = RegionKernels(allocator);
         Assert.NotNull(kernels);
@@ -377,10 +429,12 @@ public sealed class CudaQsaRegionKernelTests
         var bytes = new long[inputs.Length];
         for (int enabled = 0; enabled < 2; ++enabled)
         {
-            using var executor = new CudaGraphExecutor(allocator) { PairedQsaPrefill = enabled != 0 };
+            using var executor = new CudaGraphExecutor(allocator) { PairedQsaPrefill = enabled != 0, TiledQsaPrefillScores = true };
             using IGraphPlan plan = executor.Compile(program);
             Assert.True(plan.Run(inputs, pointers, bytes, handles), plan.LastError);
             Assert.Equal(1L, executor.QsaAttentionRegions);
+            bool tiled = kernels.TakesQsaTiledScores && rows >= 32 && (window + ratio - 1) / ratio >= 512 && ratio == 4;
+            Assert.Equal(tiled ? 1L : 0L, executor.QsaTiledScoreRegions);
             bool paired = enabled != 0 && kernels.TakesQsaPairAttention && rows > 8 && group == 8 && ratio == 4;
             Assert.Equal(paired ? 1L : 0L, executor.QsaPairAttentionRegions);
             results[enabled] = (float[])plan.Outputs[0].Clone();

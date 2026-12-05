@@ -2599,6 +2599,115 @@ extern "C" __global__ void ts_graph_qsa_scores_f32(const float* __restrict__ q, 
         out[r * pools + j] = sum + 0.f;
 }
 
+// D128 / four-head prefill. Stage a 4-row query tile once and let each warp
+// score four pooled keys from registers. Each dot and head reduction follows
+// ts_graph_qsa_scores_f32's FP32 order. Tiles outside all four causal ends
+// only write the visibility mask. Launch: grid (ceil(pools/32), ceil(rows/4)), block 256.
+extern "C" __global__ void __launch_bounds__(256) ts_graph_qsa_scores_tiled_f32(const float* __restrict__ q,
+    const __half* __restrict__ cache, long long cachePitch, const int* __restrict__ pos,
+    float* __restrict__ out, float w, int pools, int ratio, int rows)
+{
+    constexpr int dim = 128, heads = 4, row_tile = 4, key_tile = 32, warps = 8;
+    constexpr int values_per_lane = dim / 32, keys_per_warp = key_tile / warps;
+    constexpr int query_width = heads * dim;
+    __shared__ float queries[row_tile][query_width];
+    __shared__ float scores[row_tile][key_tile];
+
+    const int first_row = blockIdx.y * row_tile, first_key = blockIdx.x * key_tile;
+    const int live_rows = min(row_tile, rows - first_row);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int visible[row_tile];
+    int max_visible = 0;
+#pragma unroll
+    for (int row = 0; row < row_tile; ++row)
+    {
+        const int end = row < live_rows ? pos[first_row + row] + 1 : 0;
+        // Four-token pools dominate prefill. Keep other ratios' integer rule.
+        visible[row] = ratio == 4 ? end / 4 : end / ratio;
+        max_visible = max(max_visible, visible[row]);
+    }
+
+    if (first_key >= max_visible)
+    {
+        if (threadIdx.x < row_tile * key_tile)
+        {
+            const int row = threadIdx.x / key_tile, key = first_key + threadIdx.x % key_tile;
+            if (row < live_rows && key < pools)
+                out[(size_t)(first_row + row) * pools + key] = -INFINITY;
+        }
+        return;
+    }
+
+    for (int i = threadIdx.x; i < live_rows * query_width; i += blockDim.x)
+        queries[i / query_width][i % query_width] = q[(size_t)first_row * query_width + i];
+
+    float key_values[keys_per_warp][values_per_lane] = {};
+#pragma unroll
+    for (int k = 0; k < keys_per_warp; ++k)
+    {
+        const int key = first_key + k * warps + warp;
+        if (key < max_visible && key < pools)
+        {
+            const __half* stored = cache + ((size_t)key * ratio + ratio - 1) * cachePitch + dim;
+#pragma unroll
+            for (int d = 0; d < values_per_lane; ++d)
+                key_values[k][d] = __half2float(stored[lane + 32 * d]);
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int row = 0; row < row_tile; ++row)
+    {
+        float sum[keys_per_warp] = {};
+        if (row < live_rows && first_key < visible[row])
+        {
+#pragma unroll
+            for (int h = 0; h < heads; ++h)
+            {
+                float query_values[values_per_lane];
+#pragma unroll
+                for (int d = 0; d < values_per_lane; ++d)
+                    query_values[d] = queries[row][h * dim + lane + 32 * d];
+#pragma unroll
+                for (int k = 0; k < keys_per_warp; ++k)
+                {
+                    const int key = first_key + k * warps + warp;
+                    if (key < visible[row] && key < pools)
+                    {
+                        float dot = 0.f;
+#pragma unroll
+                        for (int d = 0; d < values_per_lane; ++d)
+                            dot += query_values[d] * key_values[k][d];
+#pragma unroll
+                        for (int off = 16; off > 0; off >>= 1)
+                            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                        if (dot > 0.f) sum[k] += w * dot;
+                    }
+                }
+            }
+        }
+        if (lane == 0)
+        {
+#pragma unroll
+            for (int k = 0; k < keys_per_warp; ++k)
+            {
+                const int column = k * warps + warp;
+                scores[row][column] = first_key + column < visible[row] ? sum[k] + 0.f : -INFINITY;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < row_tile * key_tile)
+    {
+        const int row = threadIdx.x / key_tile, column = threadIdx.x % key_tile;
+        const int key = first_key + column;
+        if (row < live_rows && key < pools)
+            out[(size_t)(first_row + row) * pools + key] = scores[row][column];
+    }
+}
+
 // The region's selection: the cells each row attends, ascending - its `picks` best visible blocks whole (by score, a tie to
 // the lower block; every visible block when there are no more than picks), then its own incomplete tail block's cells up to
 // p. The cell list ts_graph_topk_wide_f32 (or ts_graph_topk_f32) over the scores, ts_graph_topk_mask_f32 over the step's plan

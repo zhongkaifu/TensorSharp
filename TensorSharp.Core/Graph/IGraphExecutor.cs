@@ -90,6 +90,8 @@ namespace TensorSharp.Graph
         /// row; an executor lowers it to whatever gives exactly those ids (GGML: each row's top candidates on the device,
         /// the lowest id of the largest taken on the host, a row whose candidates all tie read in full).</summary>
         public bool GreedyIdOutputs { get; init; }
+        /// <summary>The draft chain can read its top candidates and their logits without a host scan of the full vocabulary.</summary>
+        public bool DeviceDraftTopK { get; init; }
         /// <summary>A greedy head (<see cref="GreedyIdOutputs"/>) may take a second source, an F32 [vocab] mask of -0 (kept) and
         /// -inf (suppressed) added to every row before the pick: the ids are then the host argmax over the logits with the
         /// suppressed tokens' set to -inf, as TokenSampler sets them.</summary>

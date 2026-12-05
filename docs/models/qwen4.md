@@ -172,7 +172,14 @@ selected K/V reads across pairs of adjacent QSA queries. It enables fused
 TopK512 selection and cell expansion. Eligible wide projections share their
 BF16 activation conversion.
 
-With `--backend cuda` and an SM80-or-newer CUDA graph image, set
+With `--backend cuda`, the tensor executor uses the tiled QSA scorer when the
+CUDA graph image includes it and a prompt step has at least 32 rows and 512
+pooled keys, with four 128-wide index heads and four cells per pool. The scorer
+reuses FP32 queries and F16 pooled keys while preserving the FP32 accumulation
+order and causal mask. Set `TS_CUDA_QSA_PREFILL_TILED_SCORES=0` to use the
+original scorer.
+
+With an SM80-or-newer Direct CUDA graph image, set
 `TS_CUDA_QSA_PREFILL_PAIR=1` to share selected F16 K/V loads across two prompt
 rows when there are eight query heads per KV head. Set
 `TS_CUDA_QSA_PREFILL_TOP_K=1` for the exact wide-prompt selector with four-cell

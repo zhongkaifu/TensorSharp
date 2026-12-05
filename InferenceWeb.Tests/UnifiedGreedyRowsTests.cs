@@ -370,6 +370,16 @@ public sealed class UnifiedGreedyRowsTests : IDisposable
     public void GreedyRowsMatchTheLogitsStepOnDirectCuda(bool suppress)
         => AssertGreedyRowsMatchTheLogitsStep(BackendType.Cuda, greedyHeads: false, suppress);
 
+    [MlxTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GreedyRowsMatchTheLogitsStepOnMlx(bool suppress)
+    {
+        using var env = new NativeEnvScope();
+        env.Set("TS_MLX_DEVICE_GREEDY", "1");
+        AssertGreedyRowsMatchTheLogitsStep(BackendType.Mlx, greedyHeads: false, suppress);
+    }
+
     /// <summary>
     /// Eight requests of each traffic served by a shared-runtime model on <paramref name="backend"/>: with its greedy heads off
     /// (every token drawn from the logits on the host: the reference), with them on and greedy rows off (an all-greedy step's

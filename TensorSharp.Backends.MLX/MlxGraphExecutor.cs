@@ -35,7 +35,14 @@ namespace TensorSharp.MLX
             DeviceResidency.RegisterSynchronizer(typeof(MlxAllocator), _ => MlxBackend.Synchronize());
         }
 
-        public MlxGraphExecutor(IAllocator allocator) : base(allocator) { }
+        public MlxGraphExecutor(IAllocator allocator) : base(allocator)
+        {
+            Capabilities = Environment.GetEnvironmentVariable("TS_MLX_DEVICE_GREEDY") == "0"
+                ? base.Capabilities
+                : base.Capabilities with { GreedyIdOutputs = true, GreedyPromptIds = true };
+        }
+
+        public override GraphCapabilities Capabilities { get; }
 
         /// <summary>The residual add and the next RMSNorm as MLX's fused kernel (the per-op layer's
         /// TryAddRmsNorm).</summary>
@@ -376,8 +383,7 @@ namespace TensorSharp.MLX
         /// A router's top K on the device (2..64 picks of at most 4,096 columns, <see cref="MaxDeviceRouteRows"/> rows at most):
         /// argpartition for the K largest, then those K ordered by value, largest first. The tensor executor's top K reads the
         /// scores back and picks on the host, a GPU round trip a layer (Inkling 2 Mini on MLX: 48 a token). Exact ties are
-        /// ordered as MLX's sort leaves them, not to the lower column; vocabulary-wide picks (greedy and draft heads) stay on
-        /// the host.
+        /// ordered as MLX's sort leaves them. Vocabulary-wide top-1 has a separate device reduction.
         /// </summary>
         protected override Value TopK(Tensor x, int k, RunState run)
         {

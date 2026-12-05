@@ -2654,7 +2654,7 @@ namespace TensorSharp.Graph
                         Ops.Softmax(s, s);
                     return V(s);
                 }
-                case GraphOp.TopK: return TopK(Contig(T(0), run), (int)Ip(0, 1), run);
+                case GraphOp.TopK: return TopK(Contig(T(0), run), (int)Ip(0, 1), Ip(1, 0) != 0, run);
                 case GraphOp.SumRows: return V(SumRows(Contig(T(0), run)));
                 case GraphOp.SsmConv:
                 {
@@ -3636,6 +3636,9 @@ namespace TensorSharp.Graph
             TopKRows(v, rows, cols, k, picked);
             return new Value { Tensor = IntTensor(picked, Sizes(stackalloc long[] { k, rows }), run), Ints = picked };
         }
+
+        /// <summary>Top-k whose greedy-head marker permits the backend to implement the sampler's argmax.</summary>
+        protected virtual Value TopK(Tensor x, int k, bool greedyHead, RunState run) => TopK(x, k, run);
 
         /// <summary>Picks up to which a row is selected in one pass rather than sorted whole.</summary>
         internal const int TopKSelectionMax = 64;

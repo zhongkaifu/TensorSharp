@@ -49,7 +49,7 @@ namespace TensorSharp.Cuda
         {
             StridedViews = true, DecodeWindowRows = 256, Replays = true, IndexedCacheWrites = true, InPlaceStateAlias = true,
             WindowStateInPlace = true, WindowRegionsReadPackedRows = true, SequencePrepRegions = true, SlotBoundRecordings = true,
-            HostExperts = true, RecordsHostExperts = true, RegionsAtAnyWidth = true, GreedyIdOutputs = true,
+            HostExperts = true, RecordsHostExperts = true, RegionsAtAnyWidth = true, GreedyIdOutputs = true, DeviceDraftTopK = true,
             // A sliding-window layer's decode rows and verify windows list their band's cells on the device
             // (TrySparseDecodeAttention, the window rows' selection): their steps record past the window, where a band
             // classified on the host had kept every later step unrecorded (LFM3-1.7B Q4_K_M on an A40, interleaved: decode
@@ -1631,8 +1631,15 @@ namespace TensorSharp.Cuda
             using var cells = new Tensor(Allocator, DType.Int32, count, stride);
             using var cellCount = new Tensor(Allocator, DType.Int32, count);
             // The indexer cache's [raw | pooled] rows, 2 idxDim halves apart: the kernel reads each block's pooled half.
-            Launch(new[] { query, indexCache, rows }, scores, (k, stream) => k.LaunchQsaScores(Ptr(query), Ptr(indexCache), 2L * idxDim, Ptr(rows),
-                Ptr(scores), weight, idxDim, idxHeads, count, pools, ratio, stream));
+            Launch(new[] { query, indexCache, rows }, scores, (k, stream) =>
+            {
+                if (prompt && TiledQsaPrefillScores && k.TryLaunchQsaTiledScores(Ptr(query), Ptr(indexCache), 2L * idxDim, Ptr(rows),
+                    Ptr(scores), weight, idxDim, idxHeads, count, pools, ratio, stream))
+                    QsaTiledScoreRegions++;
+                else
+                    k.LaunchQsaScores(Ptr(query), Ptr(indexCache), 2L * idxDim, Ptr(rows), Ptr(scores), weight, idxDim, idxHeads,
+                        count, pools, ratio, stream);
+            });
             Launch(new[] { scores, rows }, new[] { cells, cellCount }, (k, stream) =>
             {
                 if (prompt && ExactQsaPrefillTopK && k.TryLaunchQsaExactTopK(Ptr(scores), Ptr(rows), Ptr(cells), Ptr(cellCount), count,
@@ -1687,9 +1694,13 @@ namespace TensorSharp.Cuda
 
         internal bool ExactQsaPrefillTopK { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_TOP_K") == "1";
 
+        internal bool TiledQsaPrefillScores { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_TILED_SCORES") != "0";
+
         internal long QsaPairAttentionRegions { get; private set; }
 
         internal long QsaExactTopKRegions { get; private set; }
+
+        internal long QsaTiledScoreRegions { get; private set; }
 
         /// <summary>
         /// A QSA layer's indexer keys (<see cref="GraphFusion.QsaKeys"/>) in one launch (ts_graph_qsa_store_pool_f32): each row's
