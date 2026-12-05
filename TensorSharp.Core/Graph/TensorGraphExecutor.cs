@@ -809,6 +809,7 @@ namespace TensorSharp.Graph
             public readonly int Count;
             public readonly int[] Uses;
             private readonly GraphNode[] _nodes;
+            private readonly HashSet<int> _expertProductsBeforeReduce = new();
 
             /// <summary>Each aliased node's state leaf and byte offset (<see cref="GraphNodeKind.Alias"/>): the session hands
             /// them to the node's op, which may write its result there (<see cref="AliasDestination"/>).</summary>
@@ -849,6 +850,9 @@ namespace TensorSharp.Graph
                             // rows) had been released by then.
                             foreach (int src in e.Srcs ?? Array.Empty<int>())
                                 if (src >= 0 && src < Count) Uses[src]++;
+                            if ((GraphFusion)e.Node == GraphFusion.MoeWeightedReduce && e.Srcs is { Length: > 0 }
+                                && e.Srcs[0] >= 0 && e.Srcs[0] < n && _nodes[e.Srcs[0]].Op == GraphOp.MulMatId)
+                                _expertProductsBeforeReduce.Add(e.Srcs[0]);
                             break;
                     }
                 }
@@ -856,6 +860,9 @@ namespace TensorSharp.Graph
 
             /// <summary>The template keeps <paramref name="node"/> to the end (an output, effect or alias reads it).</summary>
             public bool Pins(int node) => node < Count && Uses[node] >= Forever;
+
+            /// <summary>The expert projection is read by its weighted reduction and the region's ordinary multiply.</summary>
+            public bool ExpertProductFeedsReduce(int node) => Uses[node] == 2 && _expertProductsBeforeReduce.Contains(node);
 
             /// <summary>The streamed entry is the template's node (so its counts apply).</summary>
             public bool Matches(int node, in GraphNode e)
@@ -1394,7 +1401,8 @@ namespace TensorSharp.Graph
                 bool donates = !aliased && n.Op == GraphOp.Add && n.Srcs.Length == 2 && n.Srcs[0] != n.Srcs[1] && Donatable(n.Srcs[0], 1);
                 _x._donatesFirst = donates;
                 Value v;
-                try { v = _x.Eval(n, _values, Run); }
+                bool mayReduceSorted = !aliased && _freeing && n.Op == GraphOp.MulMatId && _live.ExpertProductFeedsReduce(node);
+                try { v = _x.Eval(n, _values, Run, mayReduceSorted); }
                 finally
                 {
                     if (aliased) _x._aliasTarget = default;
@@ -1816,6 +1824,9 @@ namespace TensorSharp.Graph
         /// without the alias's copy (the executor shares the result's memory); false runs the copy.</summary>
         protected virtual bool TryAlias(Tensor result, Tensor leaf, long offsetBytes) => false;
 
+        /// <summary>Notify the backend before a graph op may write into an existing tensor's storage.</summary>
+        protected virtual void BeforeTensorWrite(Tensor destination) { }
+
         private (Tensor Leaf, long Offset) _aliasTarget;
 
         /// <summary>Aliases whose op wrote its result in place, and those whose copy ran (tests).</summary>
@@ -1868,6 +1879,7 @@ namespace TensorSharp.Graph
             if (leaf == null || leaf.ElementType != DType.Float32 || !leaf.IsContiguous() || offset % sizeof(float) != 0) return null;
             long first = offset / sizeof(float);
             if (first + elements > leaf.ElementCount()) return null;
+            BeforeTensorWrite(leaf);
             return new Tensor(new[] { elements }, new[] { 1L }, leaf.Storage, leaf.StorageOffset + first);
         }
 
@@ -2435,7 +2447,7 @@ namespace TensorSharp.Graph
 
         // ================================================================ ops
 
-        private Value Eval(GraphNode n, Value[] values, RunState run)
+        private Value Eval(GraphNode n, Value[] values, RunState run, bool mayReduceSorted)
         {
             // A weight product's rows go to the executor unread when it finishes writes left for later to them itself.
             int productRows = n.Op == GraphOp.MulMat && ProductsFinishDeferredRows && values[n.Srcs[0]].Weight != null ? n.Srcs[1] : -1;
@@ -2515,7 +2527,7 @@ namespace TensorSharp.Graph
                     Tensor y = MatMul(a, n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0);
                     return new Value { Tensor = y, Relaid = !y.IsContiguous() };
                 }
-                case GraphOp.MulMatId: return V(MatMulId(values[n.Srcs[0]], T(1), values[n.Srcs[2]], run));
+                case GraphOp.MulMatId: return V(MatMulId(values[n.Srcs[0]], T(1), values[n.Srcs[2]], run, mayReduceSorted));
                 case GraphOp.MoeHostExperts:
                     // The placement keeps these experts in host memory: counted apart from fallbacks (GraphPathCounts).
                     _paths.HostExpertOps++;
@@ -2567,6 +2579,7 @@ namespace TensorSharp.Graph
                 case GraphOp.Cpy:
                 {
                     Tensor dst = T(1);
+                    BeforeTensorWrite(dst);
                     CopyInto(dst, Same(T(0), dst, run));
                     return new Value { Tensor = dst };
                 }
@@ -3069,7 +3082,7 @@ namespace TensorSharp.Graph
         protected virtual Tensor QuantizedMatMulRows(IGraphWeight weight, Tensor x, long firstRow, long rows) => null;
 
         /// <summary>ggml_mul_mat_id(as, b, ids): [as.ne1, K, rows], row (j, t) = expert ids[t, j] · b[t, j or 0].</summary>
-        private Tensor MatMulId(Value experts, Tensor b, Value ids, RunState run)
+        private Tensor MatMulId(Value experts, Tensor b, Value ids, RunState run, bool mayReduceSorted)
         {
             if (experts.Weight is not IGraphExpertWeights set) throw new NotSupportedException("mul_mat_id over weights that are not stacked experts");
             long[] nb = Ne(b);
@@ -3095,9 +3108,15 @@ namespace TensorSharp.Graph
             Tensor bc = Contig(b, run);
             using Tensor b2 = bc.View(nb[1] * rows, nb[0]);
             Tensor sorted = run.Keep(ExpertProducts(set, plan.Gather(b, b2, nb[1] == 1 ? k : 1), plan.Offsets, run));
-            Tensor flat = run.Keep(Ops.IndexSelect(null, sorted, plan.Order));
+            Tensor flat = RestoreExpertProductRows(sorted, plan.Order, mayReduceSorted);
+            if (!ReferenceEquals(flat, sorted)) run.Keep(flat);
             return flat.View(rows, k, set.Ne1);
         }
+
+        /// <summary>Restore an expert-sorted product to token and route order. A backend may defer the gather for a
+        /// following weighted reduction; every other reader must see the restored product.</summary>
+        protected virtual Tensor RestoreExpertProductRows(Tensor sorted, Tensor order, bool mayReduceSorted)
+            => Ops.IndexSelect(null, sorted, order);
 
         /// <summary>A stable partition by expert. Gate and up can also share the gathered rows when their input is the same.</summary>
         internal sealed class ExpertRoutePlan : IDisposable
@@ -3441,6 +3460,7 @@ namespace TensorSharp.Graph
         /// higher index.</summary>
         private Tensor SetRows(Tensor dst, Tensor src, Value ids, RunState run)
         {
+            BeforeTensorWrite(dst);
             // Rows only on the device (a recorded step's varying input): written there.
             if (ids.Ints == null && ids.Tensor != null && TrySetRowsOnDevice(dst, src, ids.Tensor)) return dst;
             int[] rows = Ints(ids);

@@ -282,6 +282,28 @@ TS_FP4_GEMV(14, TS_FP4_GEMV_ROWS(14))
 TS_FP4_GEMV(15, TS_FP4_GEMV_ROWS(15))
 TS_FP4_GEMV(16, TS_FP4_GEMV_ROWS(16))
 
+// Route slots stay in token order. A CTA selects its resident expert and activation on the device and applies exactly
+// the one-row GEMV, which uses the same block sums as every other GEMV row count.
+extern "C" __global__ void ts_fp4_experts_gemv_indexed(
+    const uint8_t* const* __restrict__ planes, const int* __restrict__ ids, const int8_t* __restrict__ xq,
+    const float* __restrict__ xd, float* __restrict__ y, int outDim, int k, int experts, int routes, int xRowsPerToken)
+{
+    const int slot = blockIdx.y, expert = ids[slot];
+    float* result = y + (long long)slot * outDim;
+    if ((unsigned int)expert >= (unsigned int)experts)
+    {
+        const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+        if ((threadIdx.x & 31) == 0 && row < outDim)
+            result[row] = 0.0f;
+        return;
+    }
+    const uint8_t* codes = planes[expert];
+    const uint8_t* scales = codes + (long long)outDim * (k >> 1);
+    const int input = xRowsPerToken == 1 ? slot / routes : slot;
+    ts_fp4_gemv_nvfp4<1, 1>(codes, scales, outDim, k, xq + (long long)input * k,
+        xd + (long long)input * (k >> 5), 1.0f, result);
+}
+
 /// Weight rows one warp of ts_fp4_gemv_nvfp4_<n> owns (the launcher sizes its grid by it).
 extern "C" __global__ void ts_fp4_gemv_rows_per_warp(int* out)
 {

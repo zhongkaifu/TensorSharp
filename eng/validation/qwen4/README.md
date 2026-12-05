@@ -10,6 +10,7 @@ same way, so the engines can be compared on equal terms. Standard-library Python
 | `oai_bench.py` | Streaming throughput and latency: TTFT, decode tok/s per stream, aggregate output tok/s, at a given concurrency. |
 | `quality_eval.py` | Greedy quality suites: sanity, GSM8K (first 50 test rows, `data/`), JSON schema output, tool calls, multi-turn recall, needle in a haystack (16K-128K tokens). |
 | `run_lane.py` | Starts one local server on Linux or macOS, waits for its OpenAI endpoint, runs the latency, concurrency, and quality suites, then stops its process group. |
+| `summarize_platform.py` | Combines matching long-context and concurrent receipts into one platform report with TTFT, prefill, decode, concurrency and quality charts. Requires matplotlib. |
 | `summarize_decode_trace.py` | Measures stable CUDA decode cycles in an Nsight Systems SQLite export, including kernel calls, launch geometry, duration, and gaps in observed GPU activity. |
 | `scenarios.py` | Multi-turn KV reuse (thinking off and on) and an agentic tool loop, read from `usage.prompt_tokens_details.cached_tokens`. |
 | `nonce_prompts.py` | Copies of a long prompt with a unique first line each, so TTFT never hits another request's prefix cache. |
@@ -176,3 +177,33 @@ python3 eng/validation/qwen4/summarize_comparison.py \
 The command writes Markdown and JSON, plus two PNG charts when matplotlib is
 available. It retains incomplete lanes with their error reasons and returns a
 nonzero status when evidence is missing or a lane had request errors.
+
+For a combined platform report, write a manifest in the ignored evidence directory. Paths are relative to the manifest;
+each engine may name several long-context lanes when capacity limits required separate runs. Use the same model and
+prompt manifests across engines. Record distinct quantizations, KV precision, engine revisions and unavailable backends
+in `notes`. Keep Mac and GPU reports separate, and include only the latest validated TensorSharp build in each chart.
+
+```json
+{
+  "title": "Qwen4 · platform and device",
+  "sizes": [65536, 131072, 262144],
+  "concurrency": [1, 4, 8, 16],
+  "notes": ["Describe the weights, precision, hardware and coverage here."],
+  "engines": [{
+    "name": "TensorSharp backend",
+    "throughput": ["long/throughput/status.json"],
+    "retrieval": ["long/retrieval/status.json"],
+    "short": "short/tensorsharp"
+  }]
+}
+```
+
+```bash
+python3 eng/validation/qwen4/summarize_platform.py \
+  --manifest docs/validation/qwen4/platform/manifest.json \
+  --output docs/validation/qwen4/platform/comparison
+```
+
+The renderer rejects unfinished long lanes and mismatched prompts, token budgets or concurrent workloads. Missing or
+failed measurements remain explicit, and coverage counts accompany the quality scores. A successful rendering means
+the report was generated, not that all engines or scenarios passed. Charts are saved as both PNG and SVG.

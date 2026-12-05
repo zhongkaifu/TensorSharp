@@ -28,7 +28,7 @@ namespace TensorSharp.Cuda
         private readonly IntPtr[] _gemmQ4k = new IntPtr[4];
         private readonly IntPtr[] _gemmQ6k = new IntPtr[4];
         private readonly IntPtr _setRowsHeads;
-        private readonly IntPtr _moeWeightedReduce;
+        private readonly IntPtr _moeWeightedReduce, _moeWeightedReduceIndexed;
         private readonly IntPtr _gdnScanSeqs, _gdnScanSeqsKda;
         private readonly IntPtr _deltaNetPrepSeqs, _gatedRmsNormSeqs, _cacheRowsSeqs, _deltaNetPrepSeqs2, _attnPrepSeqs;
         private readonly IntPtr _gdn8, _gdn8Scan, _gdn8ScanKda, _gdn8ScanSeqs, _gdn8ScanSeqsKda, _gdn8Commit;
@@ -108,6 +108,8 @@ namespace TensorSharp.Cuda
             _binaryBcast = module.GetFunction("ts_graph_binary_bcast_f32");
             try { _moeWeightedReduce = module.GetFunction("ts_graph_moe_weighted_reduce_f32"); }
             catch (CudaException ex) when (ex.ErrorCode == 500) { _moeWeightedReduce = IntPtr.Zero; }
+            try { _moeWeightedReduceIndexed = module.GetFunction("ts_graph_moe_weighted_reduce_indexed_f32"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _moeWeightedReduceIndexed = IntPtr.Zero; }
             _hcNorm = module.GetFunction("ts_graph_hc_norm_f32");
             _hcPartials = module.GetFunction("ts_graph_hc_partials_f32");
             _hcPostPartials = module.GetFunction("ts_graph_hc_post_partials_f32");
@@ -1107,6 +1109,7 @@ namespace TensorSharp.Cuda
         }
 
         public bool TakesMoeWeightedReduce => _moeWeightedReduce != IntPtr.Zero;
+        public bool TakesIndexedMoeWeightedReduce => TakesMoeWeightedReduce && _moeWeightedReduceIndexed != IntPtr.Zero;
 
         public void LaunchMoeWeightedReduce(IntPtr down, IntPtr weights, IntPtr scales, IntPtr output, int width, int routes,
             int rows, IntPtr stream)
@@ -1114,6 +1117,15 @@ namespace TensorSharp.Cuda
             const uint threads = 256;
             void** args = stackalloc void*[] { &down, &weights, &scales, &output, &width, &routes, &rows };
             CudaDriverApi.cuLaunchKernel(_moeWeightedReduce, (uint)(width - 1) / threads + 1, (uint)Math.Min(rows, 65535),
+                1, threads, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        public void LaunchIndexedMoeWeightedReduce(IntPtr down, IntPtr order, IntPtr weights, IntPtr scales, IntPtr output,
+            int width, int routes, int rows, IntPtr stream)
+        {
+            const uint threads = 256;
+            void** args = stackalloc void*[] { &down, &order, &weights, &scales, &output, &width, &routes, &rows };
+            CudaDriverApi.cuLaunchKernel(_moeWeightedReduceIndexed, (uint)(width - 1) / threads + 1, (uint)Math.Min(rows, 65535),
                 1, threads, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 

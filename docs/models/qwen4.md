@@ -172,6 +172,11 @@ selected K/V reads across pairs of adjacent QSA queries. It enables fused
 TopK512 selection and cell expansion. Eligible wide projections share their
 BF16 activation conversion.
 
+On SM12x, wide hyper-connection prefill schedules neighboring stream groups together to reuse the block output
+from cache; `TS_GGML_CUDA_HC_PREFILL_ROW_ORDER=0` keeps the previous launch order. Single-row QSA decode with
+at least 2,048 pooled keys uses coalesced four-value key loads and interleaves independent head calculations while
+preserving the FP32 dot and reduction order. `TS_GGML_CUDA_QSA_DECODE_TILE=0` restores the previous kernel.
+
 GGML CUDA can prepare the next grouped F32 hyper-connection normalization
 while it writes the residual streams. This applies to four 2,048-wide streams
 and 128–4,096 prompt rows. The prepare step matches the next normalization's
@@ -217,9 +222,25 @@ down projection scale, routing weight, and route sum in the original order.
 `TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0` and `TS_CUDA_NVFP4_GROUPED_EXPERTS=0`
 control route reuse and grouped projections.
 
+The shared graph executor also recognizes private expert projections consumed only by `MoeWeightedReduce`.
+Direct CUDA can read these projections in expert order through their inverse permutation, avoiding a full row restore.
+The weighted sum retains token-route accumulation order. Ordinary readers, shared outputs and unsupported layouts
+use the original materialized path. `TS_CUDA_MOE_SORTED_REDUCE=0` disables this optimization. The hook is part of
+the tensor executor and applies to other models emitting the same graph region.
+
+For small resident NVFP4 expert steps, Direct CUDA can consume device router IDs directly and reuse the original
+Q8 activation quantizer and GEMV arithmetic. This removes a host route readback that interrupts CUDA Graph capture.
+Admission requires the worst-case route count to fit the existing matvec limit; wider Qwen4 decode batches retain
+their original dispatch. `TS_CUDA_NVFP4_DEVICE_EXPERTS=0` restores host grouping for comparisons.
+
 On Apple Silicon, the MLX tensor executor can score `LightningIndexer` in
 FP32 on Metal. Published Qwen4 checkpoints use `--backend ggml_metal` for
 their mapped n-gram tables and supported expert formats.
+
+MLX and GGML Metal consume structural causal-mask descriptors from the shared runtime and construct the mask on
+the device. Set `TS_MLX_STRUCTURAL_CAUSAL_MASKS=0` or `TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS=0` to retain host
+construction. The common weight loader excludes host-only lookup tables from MLX eager preload and mmap wiring;
+this memory policy does not by itself enable production Qwen4 on MLX.
 
 This path covers Qwen4 MoE text inference with BF16 and ModelOpt NVFP4
 checkpoints. Image and sampled-video input use the matching external GGUF
@@ -269,6 +290,13 @@ TensorAgent offers **Qwen4 35B-A3B** from the 48 GB memory tier, using the Mac
 preset's pinned files and optional image projector. Its catalog uses the app's
 n-gram speculation policy; the CLI/server's embedded-MTP `--spec` setting is
 separate. See the [app guide](../../TensorAgent/README.md).
+
+For concurrent text serving on a 48 GB Apple Silicon Mac, add
+`--config config/local/qwen4-35b-a3b-metal-concurrency.json` after the model preset.
+This measured profile uses F16 KV, a 16K per-request context limit, up to 16 running sequences and a shared 16K
+token pool. It fits the tested 16-request batch of 534-token prompts without a second admission wave.
+Long-context capacity uses a separate configuration. TensorAgent receives the shared Metal execution improvements
+through its existing backend; its memory and cache preferences remain independent of this server profile.
 
 The architecture registers `cpu`, `cuda`, `ggml_cpu`, `ggml_metal`, `ggml_cuda`
 and `ggml_vulkan`; `mlx` is refused. Recorded Qwen4 model validation below
@@ -343,7 +371,26 @@ not perfect, and they do not qualify every backend, multi-GPU/offload setup,
 video input or the declared 1M context. Flash Next measurements and synthetic
 runtime tests are separate evidence.
 
-This documentation update checked published/local GGUF metadata, repository
-revisions and the current loader/protocol/config source. It did not re-run
-full-weight inference, native builds, tests or benchmarks. No runtime or
-upstream ggml sources were changed by this documentation update.
+The subsequent shared-executor validation used Qwen4-35B-A3B at 64K, 128K
+and 256K input tokens, with separate C1/C4/C8/C16 serving measurements:
+
+- On a 32 GB RTX PRO 4500 Blackwell, `ggml_cuda` and Direct `cuda` used the
+  same RadixArk NVFP4 Safetensors as vLLM and SGLang. The llama.cpp comparison
+  used UD-IQ4_XS GGUF, so its different weight quantization limits quality comparisons.
+- On the 48 GB M5 Pro, TensorSharp `ggml_metal` and llama.cpp used the same
+  Qwen4 UD-Q4_K_XL GGUF and F16 KV. The initial TensorSharp 256K run exhausted
+  Metal memory; a fresh process with 256-token prefill chunks, a 1 GB host
+  expert cache and unwired cache pages completed both performance and retrieval.
+  The [256K capacity overlay](../../config/local/qwen4-35b-a3b-metal-256k.json)
+  records those settings and a 128-token output limit.
+  The separate concurrent profile above was measured with 534 input tokens.
+- MLX changes were checked with native executor tests and real Qwen4 diagnostics
+  through the shared runtime, including a 4K sparse-attention retrieval. The
+  public Qwen4 MLX loader remains disabled; this is not a supported MLX serving recipe.
+
+These checks do not establish general quality equivalence or performance parity
+with SGLang. Generated reports, traces and per-case outcomes stay in ignored
+`docs/validation/`; the reusable comparison renderer lives in `eng/validation/qwen4/`.
+Native validation used unchanged upstream ggml revision
+`bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`. Device/model cases that were unavailable
+or skipped are not counted as passing.

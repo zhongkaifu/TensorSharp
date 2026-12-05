@@ -17,7 +17,7 @@ METRICS = (
     ("Multi-turn recall", "multiturn", "passed"),
     ("Retrieval", "niah", "passed"),
 )
-THROUGHPUT_FIELDS = ("num_requests", "max_tokens", "concurrency", "temperature", "top_p", "seed", "ignore_eos")
+THROUGHPUT_FIELDS = ("num_requests", "max_tokens", "concurrency", "temperature", "top_p", "seed", "ignore_eos", "repeat")
 QUALITY_FIELDS = ("suites", "sampling", "reasoning", "gsm8k_reasoning", "seed", "parallel", "gsm8k_n",
                   "gsm8k_max_tokens_off", "json_max_tokens", "tools_max_tokens", "multiturn_max_tokens",
                   "niah_lengths", "niah_max_tokens", "max_context")
@@ -76,14 +76,17 @@ def quality(lane, status):
         result = document["results"][suite]
         if suite == "gsm8k":
             result = result["off"]
-        if result["total"] != total or result.get("skipped_lengths"):
+        if result["total"] != total or len(result["items"]) != total or result.get("skipped_lengths"):
             skipped.append(label)
             continue
-        if any(record.get("error") or any(turn.get("error") for turn in record.get("turns", []))
-               for record in result["items"]):
+        def failed(record):
+            return bool(record.get("error") or any(turn.get("error") for turn in record.get("turns", [])))
+        if any(failed(record) for record in result["items"]):
             errors.append(label)
         passed = result[key]
-        if not 0 <= passed <= total:
+        item_key = {"gsm8k": "correct", "json": "schema_ok", "tools": "args_ok"}.get(suite, "pass")
+        observed = sum(record.get(item_key) is True and not failed(record) for record in result["items"])
+        if not 0 <= passed <= total or passed != observed:
             raise ValueError(f"invalid {label} score")
         scores[label] = [passed, total]
     return {"protocol": protocol, "scores": scores, "not_fully_run": skipped, "request_errors_in": errors}
@@ -96,6 +99,8 @@ def read_lane(name, folder, case):
         if not status["ready"]:
             raise ValueError("server did not become ready")
         row["model"] = status["model"]
+        if status.get("error"):
+            row["issues"].append(f'Server run error ({status["error"]})')
     except (KeyError, TypeError, OSError, ValueError) as error:
         row["issues"].append(str(error))
         return row

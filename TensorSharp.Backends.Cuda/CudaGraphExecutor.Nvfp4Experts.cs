@@ -16,8 +16,84 @@ namespace TensorSharp.Cuda
         internal long GroupedNvfp4ExpertProducts { get; private set; }
         internal long GroupedNvfp4InputReuses { get; private set; }
         internal long GroupedNvfp4ShortBatches { get; private set; }
+        internal bool DeviceNvfp4Experts { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_NVFP4_DEVICE_EXPERTS") != "0";
+        internal long DeviceNvfp4ExpertProducts { get; private set; }
 
         private (Tensor Source, Tensor Planes) _groupedNvfp4Input;
+        private readonly Dictionary<IGraphExpertWeights, Tensor> _nvfp4ExpertGemvTables = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<Storage, int> _nvfp4SelectionExperts = new(ReferenceEqualityComparer.Instance);
+
+        protected override void BeforeTensorWrite(Tensor destination)
+        {
+            if (destination.ElementType == DType.Int32)
+                _nvfp4SelectionExperts.Remove(destination.Storage);
+        }
+
+        protected override Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run)
+        {
+            var cuda = (CudaAllocator)Allocator;
+            // Even if every route picks the same expert, the original products must stay on the same matvec arithmetic.
+            if (!DeviceNvfp4Experts || DirectProducts || FloatProducts || set is IGraphHostedExperts || set.Format != 40
+                || rows is < 1 or > CudaFp4Kernels.GemvMaxRows || k is < 1 or > 32 || (long)rows * k > cuda.Nvfp4MatvecRows
+                || set.Ne2 is < 1 or > int.MaxValue || k > set.Ne2 || set.Ne1 is < 1 or > int.MaxValue
+                || !CudaFp4Kernels.TakesWidth(set.Ne0) || !AllF32OnDevice(b) || !b.IsContiguous() || !DeviceInts(ids)
+                || ids.StorageOffset != 0 || ids.ElementCount() != ids.Storage.ElementCount
+                || !_nvfp4SelectionExperts.TryGetValue(ids.Storage, out int selectedFrom) || selectedFrom != set.Ne2
+                || cuda.Fp4Kernels is not { HasIndexedExpertGemv: true } fp4)
+                return null;
+            long[] ne = Ne(b);
+            if (ne[0] != set.Ne0 || (ne[1] != 1 && ne[1] != k) || ne[2] != rows || ne[3] != 1 || ids.ElementCount() != (long)rows * k)
+                return null;
+            Tensor table = Nvfp4ExpertGemvTable(set, cuda);
+            if (table == null) return null;
+
+            int width = (int)set.Ne0, outputWidth = (int)set.Ne1, xRowsPerToken = (int)ne[1];
+            using var scratch = new Tensor(Allocator, DType.UInt8, CudaFp4Kernels.GemvScratchBytes(rows * xRowsPerToken, width));
+            var result = new Tensor(Allocator, DType.Float32, rows, k, outputWidth);
+            try
+            {
+                ReadNow(b);
+                Launch(new[] { table, ids, b }, new[] { result, scratch }, (_, stream) => fp4.IndexedExpertGemv(Ptr(table), Ptr(ids),
+                    Ptr(b), Ptr(scratch), Ptr(result), outputWidth, width, (int)set.Ne2, rows, k, xRowsPerToken, stream));
+                DeviceNvfp4ExpertProducts++;
+                return result;
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
+        }
+
+        private Tensor Nvfp4ExpertGemvTable(IGraphExpertWeights set, CudaAllocator cuda)
+        {
+            if (_nvfp4ExpertGemvTables.TryGetValue(set, out Tensor table)) return table;
+            if (CudaGraphCapture.IsCapturing(cuda)) return null;
+            var words = new int[checked((int)set.Ne2 * 2)];
+            for (int e = 0; e < set.Ne2; e++)
+            {
+                IGraphWeight member;
+                try { member = set.Expert(e); }
+                catch (NotSupportedException) { return null; }
+                if (member == null || member.Ne0 != set.Ne0 || member.Ne1 != set.Ne1 || member.Ne2 != 1
+                    || !CudaQuantizedOps.TryGetNvfp4Planes(cuda, member.CacheKey, member.Data, member.Format, member.Ne0,
+                        member.Ne1, member.Bytes, mayUpload: false, out IntPtr planes))
+                    return null;
+                long address = planes.ToInt64();
+                words[2 * e] = unchecked((int)address);
+                words[2 * e + 1] = unchecked((int)(address >> 32));
+            }
+            using var upload = new Tensor(Allocator, DType.Int32, words.Length);
+            upload.SetElementsAsInt(words);
+            ((CudaStorage)upload.Storage).EnsureDeviceCurrent();
+            return _nvfp4ExpertGemvTables[set] = upload.CopyRef();
+        }
+
+        private void DisposeNvfp4ExpertGemvTables()
+        {
+            foreach (Tensor table in _nvfp4ExpertGemvTables.Values) table.Dispose();
+            _nvfp4ExpertGemvTables.Clear();
+        }
 
         private void ReleaseGroupedNvfp4Input()
         {

@@ -131,6 +131,11 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 QSA 查询共享选中的 K/V 读取。该预设还开启 TopK512 选块与单元展开融合。符合条件的宽投影也会共享
 BF16 激活转换。
 
+SM12x 上的宽超连接预填充将同一行的流分组相邻调度，以复用缓存中的块输出；
+`TS_GGML_CUDA_HC_PREFILL_ROW_ORDER=0` 保留原有的发射顺序。至少 2,048 个池化键的单行 QSA
+解码连续读取每组四个键元素，并交错计算独立的索引头，同时保留 FP32 点积与归约顺序。
+`TS_GGML_CUDA_QSA_DECODE_TILE=0` 可恢复原有内核。
+
 GGML CUDA 可在写回残差流时准备下一次分组 F32 超连接归一化，适用于四个宽度为 2,048 的流和
 128 至 4,096 个提示行。复用时会核对残差、gamma 和 epsilon。SM12x 上，每个 KV 头对应八个查询头的
 稀疏预填充也会使用连续线程读取选中的 F16 单元。`TS_GGML_CUDA_HC_PREFILL_NORM=0` 和
@@ -161,8 +166,23 @@ Direct CUDA 在至少 32 行的步骤中复用专家路由的顺序以及 gate/u
 可分别关闭量化复用和 split-K 分组。`TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0` 与
 `TS_CUDA_NVFP4_GROUPED_EXPERTS=0` 分别控制路由复用和分组投影。
 
+共享图执行器还会识别只供 `MoeWeightedReduce` 使用的私有专家投影。Direct CUDA 通过逆排列直接
+读取按专家排序的投影，省去完整的行重排，并保留按 token 路由顺序的加权累加。普通读取、共享输出
+或不支持的布局仍物化原有顺序。`TS_CUDA_MOE_SORTED_REDUCE=0` 可关闭此优化。该接口属于张量
+执行器，其他输出相同图区域的模型可以直接复用。
+
+对于常驻 NVFP4 权重的小批专家步骤，Direct CUDA 可直接读取设备上的路由 ID，并复用原有的 Q8
+激活量化与 GEMV 运算，消除会中断 CUDA Graph 捕获的主机路由读回。只有最坏情况下的路由总数
+仍处于原有 matvec 行数上限内才会启用；更宽的 Qwen4 解码批次保留原有调度。
+`TS_CUDA_NVFP4_DEVICE_EXPERTS=0` 可恢复主机分组以便对照。
+
 在 Apple Silicon 上，MLX 张量执行器可通过 Metal 计算 FP32 `LightningIndexer` 分数。
 公开的 Qwen4 检查点在 Mac 上使用 `--backend ggml_metal` 来读取映射的 n-gram 表和专家权重。
+
+MLX 与 GGML Metal 可读取共享运行时的结构化因果掩码描述，在设备上生成掩码。
+`TS_MLX_STRUCTURAL_CAUSAL_MASKS=0` 或 `TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS=0` 可恢复主机
+生成方式。公共权重加载器将只在主机查表的权重排除在 MLX 提前加载和 mmap 页锁定之外；这项内存
+策略本身不代表 MLX 已支持生产 Qwen4。
 
 此路径支持 BF16 和 ModelOpt NVFP4 的 Qwen4 MoE 文本推理。图像与采样视频输入使用匹配的
 外部 GGUF 投影器。官方 FP8 快照使用另一种文本权重格式，加载时会报告不支持。
@@ -204,6 +224,12 @@ NVIDIA 使用 `--config config/qwen4-35b-a3b-cuda.json`，从源码构建时需�
 TensorAgent 从 48 GB 内存档位提供 **Qwen4 35B-A3B**，使用 Mac 预设固定的模型
 文件与可选图像投影器。目录条目采用应用的 n-gram 投机策略，与 CLI/服务端通过
 `--spec` 启用的内嵌 MTP 设置分开。详见[应用指南](../../TensorAgent/README.md)。
+
+在 48 GB Apple Silicon Mac 上提供并发文本服务时，可在模型预设后追加
+`--config config/local/qwen4-35b-a3b-metal-concurrency.json`。该实测配置使用 F16 KV、每请求 16K
+上下文、最多 16 路同时运行，以及共享的 16K token 池，使实测的 16 条 534-token 提示无需分两批
+准入。长上下文容量使用独立配置。TensorAgent 会通过已有后端自动使用共享 Metal 执行优化；
+应用的内存与缓存偏好独立于此服务端配置。
 
 架构注册了 `cpu`、`cuda`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 与
 `ggml_vulkan`，拒绝 `mlx`。下文记录的 Qwen4 模型验证覆盖 Metal 与 GGML CUDA，
@@ -264,6 +290,21 @@ API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`med
 完美，也不能据此确认所有后端、多 GPU/卸载设置、视频输入或声明的 1M 上下文。
 Flash Next 测量与合成运行时测试属于另一组证据。
 
-本次文档更新检查了公开/本地 GGUF 元数据、仓库 revision 与当前的加载器、协议和
-配置源码，没有重跑完整权重推理、原生构建、测试或 benchmark。本次文档更新没有
-修改运行时代码或上游 ggml 源码。
+随后进行的共享执行器验证使用 Qwen4-35B-A3B，覆盖 64K、128K、256K 输入，
+并独立测量 C1/C4/C8/C16 并发服务：
+
+- 32 GB RTX PRO 4500 Blackwell 上，`ggml_cuda` 与 Direct `cuda` 使用和 vLLM、
+  SGLang 相同的 RadixArk NVFP4 Safetensors。llama.cpp 对照使用 UD-IQ4_XS GGUF，
+  权重量化不同，限制了跨引擎质量结论。
+- 48 GB M5 Pro 上，TensorSharp `ggml_metal` 与 llama.cpp 使用相同的 Qwen4
+  UD-Q4_K_XL GGUF 和 F16 KV。TensorSharp 首次 256K 运行耗尽 Metal 内存；
+  独立进程使用 256-token 预填充块、1 GB 主机专家缓存并关闭缓存页锁定后，完成性能与
+  检索测试。[256K 容量覆盖配置](../../config/local/qwen4-35b-a3b-metal-256k.json)
+  记录这些设置，并把输出上限设为 128 token。上面的独立并发配置使用实际 534-token 输入进行测量。
+- MLX 改动通过原生执行器测试与真实 Qwen4 的统一运行时诊断进行检查，包括 4K
+  稀疏注意力检索。公开 Qwen4 MLX 加载入口仍禁用，这不是已支持的 MLX 服务配方。
+
+这些检查不能证明普遍的质量等价，也不代表性能已经达到 SGLang。生成的报告、轨迹与
+逐项结果保存在被忽略的 `docs/validation/`；可复用的对比渲染工具位于
+`eng/validation/qwen4/`。原生验证使用未修改的上游 ggml
+`bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`。不可用或跳过的设备、模型场景不计为通过。

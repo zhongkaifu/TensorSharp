@@ -14,19 +14,11 @@ namespace TensorSharp.Models
     /// embeddings, Qwen Sparse Attention and Gated DeltaNet over a 512-expert MoE.</summary>
     internal static class Qwen4ExpArchitecture
     {
-        /// <summary>
-        /// Why --backend mlx is refused, said before anything is mapped. The shared runtime's graphs
-        /// run on MLX's executor over small checkpoints (Qwen4ExpRuntimeTests), but the shipped
-        /// quants do not load there: their IQ2_XS / IQ3_XXS experts have no MLX kernels, and the
-        /// MLX loader would preload the 28.8 GB n-gram table (past its 2 GB wrap limit) and mlock
-        /// the experts that this model is meant to read from the SSD. It used to fail exactly there,
-        /// with an Int32 overflow, deep inside weight loading.
-        /// </summary>
+        /// <summary>The public loader's MLX admission policy. Diagnostics can construct the shared runtime directly
+        /// to validate MLX execution independently of the loader's supported serving profiles.</summary>
         internal const string MlxRefusal =
-            "Qwen3.8-Flash-Next (qwen4exp) checkpoints require mapped n-gram table access and expert formats " +
-            "including IQ2_XS/IQ3_XXS, which the MLX loader and executor do not yet support together. " +
-            "On Apple silicon use --backend ggml_metal, which also reads the n-gram table and the " +
-            "offloaded experts from the SSD on demand.";
+            "The public qwen4exp model loader declined --backend mlx. " +
+            "On Apple silicon use --backend ggml_metal for Qwen4 and Qwen3.8-Flash-Next checkpoints.";
 
         /// <summary>Every backend but MLX (<see cref="MlxRefusal"/>).</summary>
         private static readonly BackendType[] Backends =

@@ -1914,7 +1914,8 @@ extern "C" __global__ void ts_graph_binary_bcast_f32(const float* __restrict__ a
 
 // A block covers adjacent output columns of a token. Each thread follows the graph's rounded products and ordered adds
 // without staging the scaled routes or repacking their views. The first product is the initial sum, including its sign of zero.
-extern "C" __global__ void ts_graph_moe_weighted_reduce_f32(const float* __restrict__ down,
+template<bool INDEXED>
+__device__ __forceinline__ void ts_graph_moe_weighted_reduce(const float* __restrict__ down, const int* __restrict__ order,
     const float* __restrict__ weights, const float* __restrict__ scales, float* __restrict__ out, int width, int routes, int rows)
 {
     const unsigned int column = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1923,20 +1924,38 @@ extern "C" __global__ void ts_graph_moe_weighted_reduce_f32(const float* __restr
     for (long long row = blockIdx.y; row < rows; row += gridDim.y)
     {
         const size_t base = (size_t)row * routes;
-        const float* projection = down + base * width + column;
-        float value = projection[0];
+        const float* projection = down + (INDEXED ? 0 : base * width) + column;
+        size_t source = INDEXED ? (size_t)order[base] : 0;
+        float value = projection[source * width];
         if (scales != nullptr)
             value = __fmul_rn(value, scales[base]);
         float sum = __fmul_rn(value, weights[base]);
         for (int route = 1; route < routes; ++route)
         {
-            value = projection[(size_t)route * width];
+            size_t slot = base + route;
+            source = INDEXED ? (size_t)order[slot] : (size_t)route;
+            value = projection[source * width];
             if (scales != nullptr)
-                value = __fmul_rn(value, scales[base + route]);
-            sum = __fadd_rn(sum, __fmul_rn(value, weights[base + route]));
+                value = __fmul_rn(value, scales[slot]);
+            sum = __fadd_rn(sum, __fmul_rn(value, weights[slot]));
         }
         out[(size_t)row * width + column] = sum;
     }
+}
+
+extern "C" __global__ void ts_graph_moe_weighted_reduce_f32(const float* __restrict__ down,
+    const float* __restrict__ weights, const float* __restrict__ scales, float* __restrict__ out, int width, int routes, int rows)
+{
+    ts_graph_moe_weighted_reduce<false>(down, nullptr, weights, scales, out, width, routes, rows);
+}
+
+// Read the expert-sorted projection through the same inverse permutation IndexSelect would use. The route weights and
+// scales are already in token order, so even though the loads are mapped the reduction still adds the original route order.
+extern "C" __global__ void ts_graph_moe_weighted_reduce_indexed_f32(const float* __restrict__ down,
+    const int* __restrict__ order, const float* __restrict__ weights, const float* __restrict__ scales, float* __restrict__ out,
+    int width, int routes, int rows)
+{
+    ts_graph_moe_weighted_reduce<true>(down, order, weights, scales, out, width, routes, rows);
 }
 
 // ggml_sqrt, elementwise over n contiguous floats.

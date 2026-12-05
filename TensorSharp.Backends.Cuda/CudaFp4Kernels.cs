@@ -55,6 +55,7 @@ namespace TensorSharp.Cuda
         private readonly IntPtr _gemm32SwiGlu, _gemm64SwiGlu;
         private readonly IntPtr _expertTma128, _expertTma256;
         private readonly IntPtr _expertGemm32, _expertGemm64;
+        private readonly IntPtr _expertGemvIndexed;
         private readonly IntPtr _repack, _quantQ81, _quantNvfp4, _quantSwiGlu, _addRmsNorm, _gemm32, _gemm64, _gemm128, _tma256, _tma128, _tma256SwiGlu,
             _tma128SwiGlu, _getRows, _gemmW4A8, _quantQ81F16, _gemmW4A8Tma;
         private readonly IntPtr[] _gemv = new IntPtr[GemvMaxRows + 1];
@@ -90,6 +91,8 @@ namespace TensorSharp.Cuda
             catch (CudaException ex) when (ex.ErrorCode == 500) { _expertGemm32 = IntPtr.Zero; }
             try { _expertGemm64 = module.GetFunction("ts_fp4_experts_w4a4_64"); }
             catch (CudaException ex) when (ex.ErrorCode == 500) { _expertGemm64 = IntPtr.Zero; }
+            try { _expertGemvIndexed = module.GetFunction("ts_fp4_experts_gemv_indexed"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _expertGemvIndexed = IntPtr.Zero; }
             _tma256SwiGlu = module.GetFunction("ts_fp4_gemm_w4a4_tma256_swiglu");
             _tma128SwiGlu = module.GetFunction("ts_fp4_gemm_w4a4_tma128_swiglu");
             _gemm32SwiGlu = module.GetFunction("ts_fp4_gemm_w4a4_32_swiglu");
@@ -132,6 +135,7 @@ namespace TensorSharp.Cuda
         public bool HasTensorCores { get; }
         public bool HasGroupedTma => _expertTma128 != IntPtr.Zero && _expertTma256 != IntPtr.Zero;
         public bool HasGroupedShortGemm => _expertGemm32 != IntPtr.Zero && _expertGemm64 != IntPtr.Zero;
+        public bool HasIndexedExpertGemv => _expertGemvIndexed != IntPtr.Zero;
 
         public int MultiprocessorCount { get; }
 
@@ -208,6 +212,19 @@ namespace TensorSharp.Cuda
                 void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
                 Launch(_gemv[rows], CeilDiv(outDim, 4 * _gemvRows[rows]), 1, 1, 128, 0, stream, args);
             }
+        }
+
+        /// <summary>Run the ordinary Q8 activation quantizer and the same GEMV per route. The expert and activation row
+        /// for each route are chosen on the device. All possible per-expert counts must take GEMV in the ordinary path.</summary>
+        public void IndexedExpertGemv(IntPtr planes, IntPtr ids, IntPtr x, IntPtr scratch, IntPtr y, int outDim, int k,
+            int experts, int rows, int routes, int xRowsPerToken, IntPtr stream)
+        {
+            int inputRows = rows * xRowsPerToken;
+            IntPtr xq = scratch, xd = scratch + (nint)((long)inputRows * k);
+            void** quantize = stackalloc void*[] { &x, &xq, &xd, &k, &inputRows };
+            Launch(_quantQ81, CeilDiv((long)inputRows * (k / 32) * 32, Block), 1, 1, Block, 0, stream, quantize);
+            void** product = stackalloc void*[] { &planes, &ids, &xq, &xd, &y, &outDim, &k, &experts, &routes, &xRowsPerToken };
+            Launch(_expertGemvIndexed, CeilDiv(outDim, 4), (uint)(rows * routes), 1, 128, 0, stream, product);
         }
 
         /// <summary>Rows of the int8 W4A8 GEMM's tiles (<see cref="GemmW4A8"/> where TMA cannot take the matrix), activation and

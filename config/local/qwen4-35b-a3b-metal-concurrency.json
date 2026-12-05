@@ -1,0 +1,17 @@
+{
+  // Apply after config/qwen4-35b-a3b.json for concurrent text serving on a 48 GB Apple Silicon Mac.
+  // Measured with Qwen4 UD-Q4_K_XL on M5 Pro: 16 concurrent requests, 534 input tokens and 128 output tokens,
+  // three rounds, F16 KV. The 16K shared token pool admits that batch without a second admission wave.
+  // This is a 16K-per-request serving profile, not the separate 64K/128K/256K capacity configuration.
+  "backend": "ggml_metal",
+  "continuous-batching": true,
+  "kv-cache-dtype": "f16",
+  "environment": {
+    "MAX_CONTEXT": "16384",
+    "TS_SCHED_MAX_RUNNING_SEQS": "16",
+    "TS_SCHED_MAX_BATCHED_TOKENS": "4096",
+    "TS_SCHED_NUM_BLOCKS": "64",
+    "TS_SCHED_BLOCK_SIZE": "256",
+    "TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS": "1"
+  }
+}

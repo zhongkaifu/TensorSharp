@@ -1589,6 +1589,9 @@ namespace TensorSharp.Cuda
                 Dsv4Kernels.RouterSoftmax, keys: true);
             ((CudaStorage)sel.Storage).MarkDeviceModified();
             ((CudaStorage)weights.Storage).MarkDeviceModified();
+            // The device router always produces in-range IDs for this expert count, even on a non-finite softmax row.
+            if (DeviceNvfp4Experts && rows * k <= cuda.Nvfp4MatvecRows)
+                _nvfp4SelectionExperts.Add(sel.Storage, (int)experts);
             results[0] = sel;
             results[1] = weights;
             MoeSelectRegions++;
@@ -2098,7 +2101,7 @@ namespace TensorSharp.Cuda
 
         private readonly Dictionary<Storage, DeferredScatter> _deferredScatters = new(ReferenceEqualityComparer.Instance);
 
-        private bool AnyDeferred => _deferredNorms.Count > 0 || _deferredScatters.Count > 0;
+        private bool AnyDeferred => _deferredNorms.Count > 0 || _deferredScatters.Count > 0 || _expertRowOrders.Count > 0;
 
         private void TakeScatter(DeferredScatter d)
         {
@@ -2160,7 +2163,8 @@ namespace TensorSharp.Cuda
         /// <summary>The DiT regions that work in place on donated inputs: the gated residual (the residual stream) and the
         /// pair-rotary attention (its q and k).</summary>
         protected override bool TakesDonatedInputs(GraphFusion kind) =>
-            kind is GraphFusion.GatedResidual or GraphFusion.PairRotaryAttention;
+            kind is GraphFusion.GatedResidual or GraphFusion.PairRotaryAttention
+            || kind == GraphFusion.MoeWeightedReduce && ReduceSortedExpertProducts && Kernels is { TakesIndexedMoeWeightedReduce: true };
 
         /// <summary>ggml_sum_rows as one kernel (the CUDA reductions run on the host).</summary>
         protected override Tensor SumRows(Tensor x)
@@ -2470,7 +2474,8 @@ namespace TensorSharp.Cuda
 
         protected override bool ProductsFinishDeferredRows => true;
 
-        protected override bool RegionFinishesDeferredInputs(GraphFusion kind) => kind is GraphFusion.SwigluFfn or GraphFusion.HcRead;
+        protected override bool RegionFinishesDeferredInputs(GraphFusion kind) => kind is GraphFusion.SwigluFfn or GraphFusion.HcRead
+            || kind == GraphFusion.MoeWeightedReduce && _expertRowOrders.Count > 0;
 
         /// <summary>Scatters run with the next read's first pass (tests check the fusion engaged).</summary>
         internal long HcPostPartials { get; private set; }
@@ -2696,6 +2701,41 @@ namespace TensorSharp.Cuda
         /// <summary>Gated shared experts run as <see cref="TrySharedExpertGate"/> (tests check the region engaged).</summary>
         internal long SharedGateRegions { get; private set; }
 
+        internal bool ReduceSortedExpertProducts { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_MOE_SORTED_REDUCE") != "0";
+
+        private readonly Dictionary<Storage, (Tensor Order, long Width)> _expertRowOrders = new(ReferenceEqualityComparer.Instance);
+
+        protected override Tensor RestoreExpertProductRows(Tensor sorted, Tensor order, bool mayReduceSorted)
+        {
+            var cuda = (CudaAllocator)Allocator;
+            if (!mayReduceSorted || !ReduceSortedExpertProducts || Kernels is not { TakesIndexedMoeWeightedReduce: true }
+                || cuda.Stream != cuda.MainStream || !AllF32OnDevice(sorted) || !sorted.IsContiguous()
+                || sorted.DimensionCount != 2 || sorted.StorageOffset != 0
+                || !sorted.IsOwnerExclusive() || sorted.Sizes[0] < 256 || !DeviceInts(order))
+                return base.RestoreExpertProductRows(sorted, order, mayReduceSorted);
+
+            // The projection is private. Keep its sorted data in place and restore the public route order on any ordinary read.
+            _expertRowOrders.Add(sorted.Storage, (order.CopyRef(), sorted.Sizes[1]));
+            PendingWrites = true;
+            return sorted;
+        }
+
+        private void FinishExpertRowOrder(Tensor value, Tensor order, long width)
+        {
+            _expertRowOrders.Remove(value.Storage);
+            PendingWrites = _joins.Count > 0 || AnyDeferred;
+            using (order)
+            using (var flat = new Tensor(new[] { order.ElementCount(), width }, new[] { width, 1L }, value.Storage, 0))
+            using (Tensor restored = Ops.IndexSelect(null, flat, order))
+                Ops.Copy(flat, restored);
+        }
+
+        private void DiscardExpertRowOrders()
+        {
+            foreach (var pending in _expertRowOrders.Values) pending.Order.Dispose();
+            _expertRowOrders.Clear();
+        }
+
         private bool TryMoeWeightedReduce(Tensor[] inputs, Tensor[] results)
         {
             if (inputs.Length is not (2 or 3) || results.Length != 1 || Kernels is not { TakesMoeWeightedReduce: true }
@@ -2710,14 +2750,32 @@ namespace TensorSharp.Cuda
             if (rows is < 1 or > int.MaxValue || routes is < 1 or > int.MaxValue || width is < 1 or > int.MaxValue)
                 return false;
             var output = new Tensor(Allocator, DType.Float32, rows, width);
-            Launch(inputs, output, (k, stream) => k.LaunchMoeWeightedReduce(Ptr(down), Ptr(weights),
-                scales == null ? IntPtr.Zero : Ptr(scales), Ptr(output), (int)width, (int)routes, (int)rows, stream));
+            ReadNow(weights);
+            if (scales != null) ReadNow(scales);
+            if (RegionInputDonated(0) && down.StorageOffset == 0 && _expertRowOrders.TryGetValue(down.Storage, out var pending)
+                && pending.Width == width && pending.Order.ElementCount() == rows * routes)
+            {
+                Tensor[] reads = scales == null ? new[] { down, pending.Order, weights } : new[] { down, pending.Order, weights, scales };
+                Launch(reads, output, (k, stream) => k.LaunchIndexedMoeWeightedReduce(Ptr(down), Ptr(pending.Order), Ptr(weights),
+                    scales == null ? IntPtr.Zero : Ptr(scales), Ptr(output), (int)width, (int)routes, (int)rows, stream));
+                _expertRowOrders.Remove(down.Storage);
+                pending.Order.Dispose();
+                PendingWrites = _joins.Count > 0 || AnyDeferred;
+                IndexedMoeWeightedReduceRegions++;
+            }
+            else
+            {
+                ReadNow(down);
+                Launch(inputs, output, (k, stream) => k.LaunchMoeWeightedReduce(Ptr(down), Ptr(weights),
+                    scales == null ? IntPtr.Zero : Ptr(scales), Ptr(output), (int)width, (int)routes, (int)rows, stream));
+            }
             results[0] = output;
             MoeWeightedReduceRegions++;
             return true;
         }
 
         internal long MoeWeightedReduceRegions { get; private set; }
+        internal long IndexedMoeWeightedReduceRegions { get; private set; }
 
         /// <summary>Gated attention outputs run as <see cref="TrySigmoidGate"/> (tests check the region engaged).</summary>
         internal long SigmoidGateRegions { get; private set; }
@@ -4255,6 +4313,8 @@ namespace TensorSharp.Cuda
         {
             var cuda = (CudaAllocator)Allocator;
             ReleaseGroupedNvfp4Input();
+            DiscardExpertRowOrders();
+            DisposeNvfp4ExpertGemvTables();
             if (_onLaunching != null) cuda.RecordedStepLaunching -= _onLaunching;
             _onLaunching = null;
             if (_onTradeBoundary != null) cuda.RecordedStepLaunched -= _onTradeBoundary;
@@ -4455,6 +4515,8 @@ namespace TensorSharp.Cuda
                 FinishDeferred(d, t);
             else if (_deferredScatters.Count > 0 && _deferredScatters.TryGetValue(t.Storage, out DeferredScatter ds))
                 FinishScatter(ds);
+            else if (_expertRowOrders.TryGetValue(storage, out var expert))
+                FinishExpertRowOrder(t, expert.Order, expert.Width);
         }
 
         /// <summary>The doorbell sums join; deferred norms stay deferred (an output that reads one finishes it).</summary>
@@ -4467,6 +4529,8 @@ namespace TensorSharp.Cuda
         protected override void EndRun()
         {
             ReleaseGroupedNvfp4Input();
+            DiscardExpertRowOrders();
+            _nvfp4SelectionExperts.Clear();
             foreach (Tensor t in _quantized.Values) t.Dispose();
             _quantized.Clear();
             foreach ((Tensor q, Tensor d) in _splitQuantized.Values)
