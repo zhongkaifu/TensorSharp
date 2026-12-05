@@ -55,7 +55,7 @@ namespace TensorSharp.Runtime.Speculative
         /// verdict restores the full probe the next time speculation is doubted.
         /// </summary>
         private const int ReprobeSpecSteps = 3;
-        private int ProbeStepsThisRound => _consecutiveLosses > 0 ? ReprobeSpecSteps : ProbeSpecSteps;
+        private int ProbeStepsThisRound => _consecutiveLosses > 0 ? ReprobeSpecSteps : _probeSpecSteps;
 
         /// <summary>Plain steps measured per round, for the baseline to compare against.</summary>
         private const int CalibrationPlainSteps = 3;
@@ -146,6 +146,26 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         private const double SpecWinMargin = 1.15;
 
+        private readonly int _anchorTokens = 1;
+        private readonly double _winMargin = SpecWinMargin;
+        private readonly int _probeSpecSteps = ProbeSpecSteps;
+        private readonly int _firstParkInterval = FirstParkInterval;
+
+        public SpeculationCostGovernor() { }
+
+        internal SpeculationCostGovernor(int batchWidth, double winMargin)
+        {
+            _anchorTokens = batchWidth;
+            _winMargin = winMargin;
+            // Three Qwen4 lanes have only a one-draft window each. On Metal,
+            // a probe step costs over twice its anchor-only step and emits less than twice its tokens.
+            if (batchWidth >= 3)
+            {
+                _probeSpecSteps = 4;
+                _firstParkInterval = 64;
+            }
+        }
+
         // Ratio of SUMS, not a mean of per-step rates. A speculative step emits
         // between 1 and MaxDraftTokens+1 tokens; normalising each step to ms/token
         // BEFORE averaging weights a fully-rejected step (1 token, full step cost)
@@ -234,13 +254,13 @@ namespace TensorSharp.Runtime.Speculative
         /// acceptance and still ran 122 of its 135 steps plain because a 128-step
         /// park was still counting down. Cap what is left at the first park
         /// interval so the new turn re-probes (three speculative steps) within its
-        /// first thirty-two; the losses already counted keep the backoff, so a
+        /// first park interval; the losses already counted keep the backoff, so a
         /// pairing that keeps losing still parks longer each time.
         /// </summary>
         public void NewSequence()
         {
-            if (_parkedRemaining > FirstParkInterval)
-                _parkedRemaining = FirstParkInterval;
+            if (_parkedRemaining > _firstParkInterval)
+                _parkedRemaining = _firstParkInterval;
             // The backoff was earned on the previous turn's text too. Kept at one
             // loss - so the re-probe stays the short one - it restarts at the first
             // interval: with it left at five, one noisy three-step re-probe on a quote
@@ -333,7 +353,7 @@ namespace TensorSharp.Runtime.Speculative
                     {
                         // Judged on the long-run evidence the window has just been added to, not on the window alone.
                         SpecMsPerToken = EvidenceSpecMs;
-                        if (SpecMsPerToken > EvidencePlainMs * SpecWinMargin)
+                        if (SpecMsPerToken > EvidencePlainMs * _winMargin)
                         {
                             // The win stopped being one: park with the usual backoff.
                             _specWins = false;
@@ -341,7 +361,7 @@ namespace TensorSharp.Runtime.Speculative
                             _wideWin = false;
                             Losses++;
                             _consecutiveLosses++;
-                            _parkedRemaining = Math.Min(ParkedProbeInterval, FirstParkInterval << Math.Min(_consecutiveLosses - 1, 5));
+                            _parkedRemaining = Math.Min(ParkedProbeInterval, _firstParkInterval << Math.Min(_consecutiveLosses - 1, 5));
                             _recheckRemaining = 0;
                             ResetRound();
                         }
@@ -366,7 +386,7 @@ namespace TensorSharp.Runtime.Speculative
                 SpecMsPerToken = MsPerToken(_specTicks, _specTokens);
                 // Nothing accepted in the first ZeroAcceptProbeSteps measured steps: a
                 // loss, and the rest of the probe would only confirm it.
-                if (_specSamples == ZeroAcceptProbeSteps && _specTokens == _specSamples
+                if (_specSamples == ZeroAcceptProbeSteps && _specTokens == (long)_specSamples * _anchorTokens
                     && _specSamples < ProbeStepsThisRound)
                 {
                     _specWins = false;
@@ -374,7 +394,7 @@ namespace TensorSharp.Runtime.Speculative
                     _wideWin = false;
                     Losses++;
                     _consecutiveLosses++;
-                    _parkedRemaining = Math.Min(ParkedProbeInterval, FirstParkInterval << Math.Min(_consecutiveLosses - 1, 5));
+                    _parkedRemaining = Math.Min(ParkedProbeInterval, _firstParkInterval << Math.Min(_consecutiveLosses - 1, 5));
                     _recheckRemaining = 0;
                     ResetRound();
                     return;
@@ -402,13 +422,13 @@ namespace TensorSharp.Runtime.Speculative
             // A win on either the round (worst sample trimmed) or the long-run evidence: a short re-probe that lands on
             // an unlucky stretch does not overrule the steps before it, and a real loss shows in both.
             double plainMs = MsPerToken(_plainTicks, _plainTokens);
-            _specWins = specMs <= plainMs * SpecWinMargin
-                || (EvidenceSpecMs > 0 && EvidencePlainMs > 0 && EvidenceSpecMs <= EvidencePlainMs * SpecWinMargin);
+            _specWins = specMs <= plainMs * _winMargin
+                || (EvidenceSpecMs > 0 && EvidencePlainMs > 0 && EvidenceSpecMs <= EvidencePlainMs * _winMargin);
             if (_specWins) Wins++; else Losses++;
             _consecutiveLosses = _specWins ? 0 : _consecutiveLosses + 1;
             _parkedRemaining = _specWins
                 ? 0
-                : Math.Min(ParkedProbeInterval, FirstParkInterval << Math.Min(_consecutiveLosses - 1, 5));
+                : Math.Min(ParkedProbeInterval, _firstParkInterval << Math.Min(_consecutiveLosses - 1, 5));
             // A wide win (on the round and the evidence) holds longer each time it is confirmed; anything else starts over.
             _wideWin = _specWins && specMs * WideWinFactor <= plainMs
                 && EvidenceSpecMs > 0 && EvidenceSpecMs * WideWinFactor <= EvidencePlainMs;

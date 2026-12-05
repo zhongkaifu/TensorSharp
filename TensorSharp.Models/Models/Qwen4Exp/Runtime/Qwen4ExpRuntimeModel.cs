@@ -296,6 +296,14 @@ namespace TensorSharp.Models
         /// two requests 125 but its three 134; 12 and 16 its four 115-119.</summary>
         protected override int ExpertVerifyRowBudget => 6;
 
+        public override bool BatchedSpecCostGovernor => HasDFlash && DFlashSettings.MixerInputTaps
+            && _backend is BackendType.GgmlCuda or BackendType.GgmlMetal;
+
+        // With three Metal lanes, the one-draft verify took over twice as long as an anchor-only step,
+        // even though accepting every draft can at most double its tokens.
+        protected override int ExpertVerifyLaneLimit => _backend == BackendType.GgmlMetal && BatchedSpecCostGovernor
+            ? 2 : base.ExpertVerifyLaneLimit;
+
         protected override string[] DraftLayerWeights =>
             new[] { "nextn.eh_proj.weight", "nextn.enorm.weight", "nextn.hnorm.weight", "attn_output.weight", "nextn.hc_head_norm.weight" };
 

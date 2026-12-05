@@ -1165,6 +1165,7 @@ namespace TensorSharp.Runtime.Scheduling
             _specPrefixReuseDeclineWarned = false;
             _sharedGovernor = null;   // a new policy is measured afresh
             _sharedGovernorProfile = null;
+            _batchedSpecGovernors.Clear();
         }
 
         private static readonly bool _cbDebug =
@@ -3529,6 +3530,16 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Tests: each batched verify as the trunk ran it (<see cref="BatchedVerifyRecord"/>).</summary>
         internal Action<BatchedVerifyRecord>? SpecVerifyObserverForTests { get; set; }
 
+        // Cost per emitted token depends on how many lanes share the trunk sweep and whether they read full logits.
+        private readonly Dictionary<(int Width, bool Sampled), BatchedSpecGovernor> _batchedSpecGovernors = new();
+
+        private sealed class BatchedSpecGovernor(int width)
+        {
+            // The same number of anchors supplies the baseline on every step, so a sustained small loss is measurable.
+            internal readonly SpeculationCostGovernor Cost = new(width, winMargin: 1.03);
+            internal string[] Requests = Array.Empty<string>();
+        }
+
         /// <summary>
         /// One speculative step for SEVERAL decoding sequences on their per-request
         /// holders: each drafts a window with its own drafter state, the trunk
@@ -3614,6 +3625,9 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 var seq = decodeWork[i].Sequence;
                 peeked[i] = ctxs[i].PendingNextToken >= 0 ? PendingVerifyDraw(seq, ctxs[i].PendingNextToken) : PeekPendingOrSample(seq);
+                // Peeking at host logits consumes a sampling draw. If verify declines, the ordinary
+                // path must forward this draw instead of advancing the request's RNG a second time.
+                PublishDrawnToken(seq, peeked[i]);
                 if (IsStop(seq, peeked[i]) || seq.OutputTokens.Count + 1 >= seq.MaxNewTokens)
                     (ending ??= new()).Add((seq, ctxs[i], peeked[i]));
             }
@@ -3649,6 +3663,19 @@ namespace TensorSharp.Runtime.Scheduling
             // A step serving one sequence is its solo decode step, which the cost governor judges (SpeculativeExecution.
             // BeginSoloBatchStep): a step it declines verifies the anchor alone, and the step's time is its sample.
             bool solo = n == 1;
+            BatchedSpecGovernor? batchGovernor = null;
+            // The original lane count chose the window. A step dropping ending lanes keeps that cap and
+            // should not inform the governor for the smaller, normally wider group.
+            if (!solo && ending == null && batched.BatchedSpecCostGovernor && batched.BatchedSpecExactWindow
+                && !Speculation.GovernorDisabledForTests && SpeculationCostGovernor.AdaptiveEnvironmentSnapshot != "0")
+            {
+                var key = (n, sampledVerify);
+                if (!_batchedSpecGovernors.TryGetValue(key, out batchGovernor))
+                    _batchedSpecGovernors.Add(key, batchGovernor = new BatchedSpecGovernor(n));
+                if (!decodeWork.Exists(work => Array.IndexOf(batchGovernor.Requests, work.Sequence.RequestId) >= 0))
+                    batchGovernor.Cost.NewSequence();
+            }
+            bool batchAllows = batchGovernor?.Cost.AllowsSpeculation() ?? true;
             for (int i = 0; i < n; i++)
             {
                 var seq = decodeWork[i].Sequence;
@@ -3657,7 +3684,8 @@ namespace TensorSharp.Runtime.Scheduling
                 requestIds[i] = seq.RequestId;
                 positions[i] = prev;
                 anchors[i] = peeked[i];
-                bool governorAllows = !solo || ctx.Exec.BeginSoloBatchStep();
+                if (batchGovernor != null) ctx.Exec.ResetBatchStepDrafted();
+                bool governorAllows = solo ? ctx.Exec.BeginSoloBatchStep() : batchAllows;
                 // Same window caps as the solo step: the token budget after the anchor,
                 // the blocks the scheduler reserved, no window from a stop token, and
                 // none from a token the repetition guard is about to stop at.
@@ -3813,16 +3841,8 @@ namespace TensorSharp.Runtime.Scheduling
             for (int i = 0; i < n; i++)
             {
                 var seq = decodeWork[i].Sequence;
-                var ctx = ctxs[i];
-                if (ctx.PendingNextToken >= 0)
-                {
-                    ctx.PendingNextToken = -1;
-                    seq.PendingDeviceToken = null;
-                }
-                else
-                {
-                    TakePendingOrSample(seq);
-                }
+                ctxs[i].PendingNextToken = -1;
+                seq.PendingDeviceToken = null;
                 seq.AppendOutputToken(anchors[i]);
             }
             // Each sequence's drafts against its own rows. A sequence's acceptance touches only its own state (output,
@@ -3930,6 +3950,11 @@ namespace TensorSharp.Runtime.Scheduling
             long flushShare = (Timestamp() - tFlush) / n;
             for (int i = 0; i < n; i++)
                 ctxs[i].Exec.AddBatchCatchUp(flushShare, drafts[i].Count > 0);
+            if (batchGovernor != null)
+            {
+                batchGovernor.Requests = requestIds;
+                batchGovernor.Cost.Record(Array.Exists(ctxs, ctx => ctx.Exec.BatchStepDrafted), kept.Sum(), Timestamp() - started);
+            }
             if (ending != null)
                 foreach (var (seq, ctx, anchor) in ending)
                     EmitEndingAnchor(seq, ctx, anchor, results);
@@ -3940,7 +3965,8 @@ namespace TensorSharp.Runtime.Scheduling
                 long done = Timestamp();
                 Console.Error.WriteLine(
                     $"[batched-spec] n={n} window={window} kept=[{string.Join(",", kept)}] draft={Ms(drafted - started):F1} " +
-                    $"verify={Ms(verified - drafted):F1} commit={Ms(committed - verified):F1} drafter={Ms(done - committed):F1} ms");
+                    $"verify={Ms(verified - drafted):F1} commit={Ms(committed - verified):F1} drafter={Ms(done - committed):F1} ms" +
+                    (batchGovernor == null ? "" : $" batch-governor={batchGovernor.Cost.Wins}/{batchGovernor.Cost.Losses} parked={batchGovernor.Cost.ParkedSteps}"));
             }
             return true;
         }
@@ -4010,15 +4036,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// sequence on it, with the cache one row short of the output.</summary>
         private void EmitEndingAnchor(SequenceState seq, SpecSeqContext ctx, int anchor, List<SequenceStepResult> results)
         {
-            if (ctx.PendingNextToken >= 0)
-            {
-                ctx.PendingNextToken = -1;
-                seq.PendingDeviceToken = null;
-            }
-            else
-            {
-                TakePendingOrSample(seq);
-            }
+            ctx.PendingNextToken = -1;
+            seq.PendingDeviceToken = null;
             seq.AppendOutputToken(anchor);
             seq.LastLogits = null;
             if (!seq.FirstTokenAt.HasValue)
