@@ -199,15 +199,19 @@ matrix. Both options are scoped to sparse prompt steps.
 On SM12x, Direct CUDA gathers selected F16 K/V cells with contiguous lanes
 for independent query rows when there are at least 32 prompt rows and eight
 query heads per KV head. The kernel keeps the original floating-point casts
-and softmax reduction order. Set `TS_CUDA_QSA_PREFILL_COALESCED_KV=0` to use the
-original gather.
+and softmax reduction order. On SM120 it stages selected values during the
+softmax calculation. Set `TS_CUDA_QSA_PREFILL_COALESCED_KV=0` to use the original
+gather. The Direct CUDA executor also reuses a preceding hyper-connection
+scatter in the F32 grouped norm on eligible SM12x prompt steps. Set
+`TS_CUDA_HC_PREFILL_NORM=0` to run the two operations independently.
 
 Direct CUDA reuses the selected expert order and gathered gate/up input in
 steps of at least 32 rows. On Blackwell, eligible NVFP4 expert projections
 batch activation quantization and grouped TMA launches. Gate/up projections
 reuse the quantized input when they share the same gathered rows. Eligible
 medium expert products share split-K launches while preserving each product's
-reduction order. Per-expert scales apply at their original graph operations.
+reduction order. For contiguous F32 expert outputs, one kernel applies the
+down projection scale, routing weight, and route sum in the original order.
 `TS_CUDA_NVFP4_GROUPED_REUSE_INPUT=0` controls activation reuse and
 `TS_CUDA_NVFP4_GROUPED_SHORT=0` controls grouped split-K dispatch.
 `TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0` and `TS_CUDA_NVFP4_GROUPED_EXPERTS=0`

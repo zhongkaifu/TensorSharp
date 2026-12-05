@@ -149,13 +149,15 @@ FP32 归约树。可用 `TS_CUDA_QSA_PREFILL_WIDE_TILES=0` 保留 32 键分块�
 要求至少 256 行、4,096 列，且分数矩阵达到 64 MiB。这两个选项只作用于稀疏预填充。
 
 Direct CUDA 在 SM12x 上用连续的线程读取选中的 F16 K/V 单元，适用于至少 32 行、每个 KV 头
-对应八个查询头的独立查询。内核保留原有的浮点转换和 softmax 归约顺序。
-`TS_CUDA_QSA_PREFILL_COALESCED_KV=0` 可切回原有的读取方式。
+对应八个查询头的独立查询。SM120 上，内核在计算 softmax 时预取选中的值，同时保留原有的浮点转换和归约顺序。
+`TS_CUDA_QSA_PREFILL_COALESCED_KV=0` 可切回原有的读取方式。符合条件的 SM12x 提示步骤还可在分组 F32
+归一化中复用前一次超连接的残差计算。`TS_CUDA_HC_PREFILL_NORM=0` 会独立执行两个操作。
 
 Direct CUDA 在至少 32 行的步骤中复用专家路由的顺序以及 gate/up 投影共用的输入。在 Blackwell
 上，符合条件的 NVFP4 专家投影会批量量化激活，并通过 TMA 分组发射。gate/up 投影在聚集行相同
-时复用量化结果。符合条件的中等大小专家投影共享 split-K 发射，并保留各投影的归约顺序。各专家的缩放
-仍在原有图操作中应用。`TS_CUDA_NVFP4_GROUPED_REUSE_INPUT=0` 和 `TS_CUDA_NVFP4_GROUPED_SHORT=0`
+时复用量化结果。符合条件的中等大小专家投影共享 split-K 发射，并保留各投影的归约顺序。连续存储的 F32
+专家输出在一个内核中按原顺序完成下投影缩放、路由权重乘法和求和。`TS_CUDA_NVFP4_GROUPED_REUSE_INPUT=0`
+和 `TS_CUDA_NVFP4_GROUPED_SHORT=0`
 可分别关闭量化复用和 split-K 分组。`TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0` 与
 `TS_CUDA_NVFP4_GROUPED_EXPERTS=0` 分别控制路由复用和分组投影。
 
