@@ -220,6 +220,7 @@ namespace
         FUSED_PREFILL_ROW_JOIN = 61,                // GraphFusion.PrefillRowJoin
         FUSED_DELTA_NET_PREFILL_SCANS = 62,         // GraphFusion.DeltaNetPrefillScans
         FUSED_PREFILL_CAUSAL_CONV_SILU = 63,         // GraphFusion.PrefillCausalConvSilu
+        FUSED_HC_NORM = 64,                         // GraphFusion.HcNorm
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
@@ -399,6 +400,8 @@ namespace
         std::deque<tsg_gdn_batch> prefill_row_joins; // computed operands, expanded in graph order through their dependency edges
         std::deque<tsg_gdn_prefill_batch> gdn_prefill_batches;
         std::unordered_map<ggml_tensor*, ggml_tensor*> hc_prepared_streams;   // residual view -> fused scatter buffer
+        struct HcPrefillNorm { ggml_tensor* gamma; ggml_tensor* normalized; float eps; };
+        std::unordered_map<ggml_tensor*, HcPrefillNorm> hc_prefill_norms;
         struct HcUpGemv { ggml_tensor* mixed; ggml_tensor* norm; ggml_tensor* weights; ggml_tensor* lo; };
         std::vector<HcUpGemv> hc_up_gemvs;
         std::deque<tsg_decode_attention_batch> decode_attention_batches;
@@ -2336,6 +2339,56 @@ namespace
         return true;
     }
 
+    bool hc_ops_disabled();
+
+    bool try_serve_hc_prefill_norm(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
+                                  const float* fp, int nfp, std::vector<ggml_tensor*>& results)
+    {
+        using namespace tsg_hc_read;
+        if ((kind != FUSED_HC_SCATTER && kind != FUSED_HC_NORM) || g_backend_type != BACKEND_TYPE_CUDA
+            || ns != (kind == FUSED_HC_SCATTER ? 4 : 2) || nip < 2 || nfp < 1 || ip[0] != hidden || ip[1] != groups
+            || !std::isfinite(fp[0]) || fp[0] <= 0.0f)
+            return false;
+        static const bool enabled = [] {
+            const char* opt = std::getenv("TS_GGML_CUDA_HC_PREFILL_NORM");
+            return opt == nullptr || std::strcmp(opt, "0") != 0;
+        }();
+        if (!enabled || hc_ops_disabled()) return false;
+
+        ggml_tensor* residual = node_at(g, s[0]);
+        if (kind == FUSED_HC_NORM)
+        {
+            auto it = g->hc_prefill_norms.find(residual);
+            if (it == g->hc_prefill_norms.end() || it->second.gamma != node_at(g, s[1]) || it->second.eps != fp[0])
+                return false;
+            results = { it->second.normalized };
+            return true;
+        }
+
+        ggml_tensor* block = node_at(g, s[1]);
+        ggml_tensor* inject = node_at(g, s[2]);
+        ggml_tensor* gamma = node_at(g, s[3]);
+        if (!f32_contiguous(residual) || !f32_contiguous(block) || !f32_contiguous(inject) || !f32_contiguous(gamma))
+            return false;
+        const auto rows = residual->ne[1];
+        if (rows < min_prefill_rows || rows > max_prefill_rows || residual->ne[0] != width || block->ne[0] != hidden
+            || block->ne[1] != rows || inject->ne[0] != groups || inject->ne[1] != rows || gamma->ne[0] != width || gamma->ne[1] != 1
+            || residual->view_offs % 16 != 0 || block->view_offs % 16 != 0 || gamma->view_offs % 16 != 0
+            || residual->ne[2] != 1 || residual->ne[3] != 1 || block->ne[2] != 1 || block->ne[3] != 1
+            || inject->ne[2] != 1 || inject->ne[3] != 1 || gamma->ne[2] != 1 || gamma->ne[3] != 1
+            || !tsg_hc_read::supported(graph_backend(g)) || inkling_backend() == nullptr)
+            return false;
+
+        ggml_tensor* node = inkling_node(g, prefill_norm_kind, GGML_TYPE_F32, width, rows * 2, 1, 1,
+            { residual, block, inject, gamma }, static_cast<int>(rows), 0, 0, 0, fp[0]);
+        g->inkling_descs.back().cuda_compute = tsg_hc_read::compute;
+        ggml_tensor* streams = ggml_view_2d(g->ctx, node, width, rows, node->nb[1], 0);
+        ggml_tensor* normalized = ggml_view_2d(g->ctx, node, width, rows, node->nb[1], rows * node->nb[1]);
+        g->hc_prefill_norms.emplace(streams, TsgGraph::HcPrefillNorm{gamma, normalized, fp[0]});
+        results = { streams };
+        return true;
+    }
+
     bool try_serve_hc_read(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
                            const float* fp, int nfp, std::vector<ggml_tensor*>& results)
     {
@@ -3494,7 +3547,7 @@ namespace
         }
         // the residual streams [hc * n, T], the block output [n, T] and the read's inject before its 1/hc scale [hc, T];
         // ip n, hc. stream_c += out * 2 * sigmoid(inject_c / hc).
-        if (ns != 3 && ns != 5) return false;
+        if (ns < 3 || ns > 5) return false;
         ggml_tensor* res = node_at(g, s[0]);
         ggml_tensor* b = node_at(g, s[1]);
         ggml_tensor* inject = node_at(g, s[2]);
@@ -5119,6 +5172,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_inkling_stage(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_shared_expert_overlap(g, kind, srcs, nsrc, in_graph)
             || try_serve_hc_read(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
+            || try_serve_hc_prefill_norm(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_hc_scatter(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_batched_dense_decode_attention(g, kind, srcs, nsrc, fp, nfp, in_graph)
             || try_serve_batched_qsa_keys(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)

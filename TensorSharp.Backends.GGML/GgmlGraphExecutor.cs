@@ -34,6 +34,7 @@ namespace TensorSharp.GGML
         private readonly bool _legacySharedExpertOverlap;
         private readonly bool _hcRead;
         private readonly bool _hcPipeline;
+        private readonly bool _hcPrefillNorm;
 
         [ModuleInitializer]
         internal static void Register()
@@ -97,6 +98,7 @@ namespace TensorSharp.GGML
                 _legacySharedExpertOverlap = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MOE_OVERLAP") == "1";
                 _hcRead = CudaFeatureEnabled("HC_READ");
                 _hcPipeline = CudaFeatureEnabled("HC_PIPELINE");
+                _hcPrefillNorm = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_PREFILL_NORM") != "0";
             }
             Capabilities = new GraphCapabilities
             {
@@ -243,6 +245,10 @@ namespace TensorSharp.GGML
 
         public bool TakesDecodeHyperConnectionScatter(int rows, int hidden, int streams)
             => _hcPipeline && TakesDecodeHyperConnectionShape(rows, hidden, streams);
+
+        public bool TakesPrefillHyperConnectionNorm(int rows, int hidden, int streams)
+            => Backend == GgmlBackendType.Cuda && _hcPrefillNorm && rows is >= 128 and <= 4096
+                && hidden == 2048 && streams == 4;
 
         private bool TakesDecodeHyperConnectionShape(int rows, int hidden, int streams)
             => Backend == GgmlBackendType.Cuda && _hcRead && rows is >= 9 and <= 16 && hidden == 2048 && streams == 4;

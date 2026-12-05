@@ -32,7 +32,7 @@ namespace TensorSharp.Cuda
         private readonly IntPtr _deltaNetPrepSeqs, _gatedRmsNormSeqs, _cacheRowsSeqs, _deltaNetPrepSeqs2, _attnPrepSeqs;
         private readonly IntPtr _gdn8, _gdn8Scan, _gdn8ScanKda, _gdn8ScanSeqs, _gdn8ScanSeqsKda, _gdn8Commit;
         private readonly IntPtr _ringAttnLanes64, _ringAttnLanes128;
-        private readonly IntPtr _qsaPairAttention, _qsaCoalescedAttention, _qsaSelect512, _qsaTiledScores;
+        private readonly IntPtr _qsaPairAttention, _qsaCoalescedAttention, _qsaSelect512, _qsaTiledScores, _qsaWideTiledScores;
         private readonly int _multiprocessors;
 
         private CudaGraphKernels(CudaModule module) : base(module, CapsKernelName, CurrentVersion)
@@ -189,6 +189,8 @@ namespace TensorSharp.Cuda
                 {
                     try { _qsaCoalescedAttention = module.GetFunction("ts_graph_qsa_attn_coalesced_f16_d256"); }
                     catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaCoalescedAttention = IntPtr.Zero; }
+                    try { _qsaWideTiledScores = module.GetFunction("ts_graph_qsa_scores_wide_tiled_f32"); }
+                    catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaWideTiledScores = IntPtr.Zero; }
                 }
                 try { _qsaSelect512 = module.GetFunction("ts_graph_qsa_select_512_i32"); }
                 catch (CudaException ex) when (ex.ErrorCode == 500) { _qsaSelect512 = IntPtr.Zero; }
@@ -316,6 +318,8 @@ namespace TensorSharp.Cuda
         /// <summary>Whether the loaded image has the tiled FP32 prefill scorer.</summary>
         public bool TakesQsaTiledScores => _qsaTiledScores != IntPtr.Zero;
 
+        internal bool TakesQsaWideTiledScores => _qsaWideTiledScores != IntPtr.Zero;
+
         /// <summary>The head width <see cref="LaunchQsaAttention"/> takes, and the query heads of a KV head (the rows of its
         /// 16-row mma tile).</summary>
         public const int QsaAttentionHeadDim = 256, QsaAttentionMaxGroup = 16;
@@ -338,11 +342,17 @@ namespace TensorSharp.Cuda
         /// the legacy scorer's accumulation order and row visibility.</summary>
         public bool TryLaunchQsaTiledScores(IntPtr q, IntPtr cache, long cachePitch, IntPtr positions, IntPtr output, float weight,
             int d, int heads, int rows, int pools, int ratio, IntPtr stream)
+            => TryLaunchQsaTiledScores(q, cache, cachePitch, positions, output, weight, d, heads, rows, pools, ratio, stream, wideTiles: true);
+
+        internal bool TryLaunchQsaTiledScores(IntPtr q, IntPtr cache, long cachePitch, IntPtr positions, IntPtr output, float weight,
+            int d, int heads, int rows, int pools, int ratio, IntPtr stream, bool wideTiles)
         {
             if (!TakesQsaTiledScores || d != 128 || heads != 4 || rows < 32 || pools < 512 || ratio != 4)
                 return false;
+            bool wide = wideTiles && TakesQsaWideTiledScores && rows >= 256 && pools >= 4096;
+            int keysPerTile = wide ? 64 : 32;
             void** args = stackalloc void*[] { &q, &cache, &cachePitch, &positions, &output, &weight, &pools, &ratio, &rows };
-            CudaDriverApi.cuLaunchKernel(_qsaTiledScores, (uint)((pools - 1) / 32 + 1), (uint)((rows - 1) / 4 + 1), 1,
+            CudaDriverApi.cuLaunchKernel(wide ? _qsaWideTiledScores : _qsaTiledScores, (uint)((pools - 1) / keysPerTile + 1), (uint)((rows - 1) / 4 + 1), 1,
                 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
             return true;
         }

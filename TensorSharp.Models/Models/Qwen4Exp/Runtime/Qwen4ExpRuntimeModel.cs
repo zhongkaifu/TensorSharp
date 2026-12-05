@@ -354,17 +354,17 @@ namespace TensorSharp.Models
         private bool UnscaledBf16(string weight)
             => _quantWeights.TryGetValue(weight, out QuantizedWeight q) && q.Scale == 1.0f && q.GgmlType == GraphFormat.BF16;
 
-        private string HcScatterNextRead(GraphStep step, int layer, BlockSite site)
+        private string HcNextRead(int layer, BlockSite site)
         {
-            if (GraphExecutor?.TakesDecodeHyperConnectionScatter(step.Rows, Ple.Hidden, Ple.Hc) != true || !CanUseHcDecodeRegion(step))
-                return null;
             bool sameLayer = site == BlockSite.Mixer;
             int nextLayer = sameLayer ? layer : layer + 1;
             if (nextLayer >= Config.NumLayers || !OwnsLayer(nextLayer) || (!sameLayer && Ple.IsPle[nextLayer])) return null;
-            string prefix = LayerName(nextLayer, sameLayer ? "hc_ffn_" : "hc_attn_");
-            return UnscaledBf16(prefix + "down.weight") && UnscaledBf16(prefix + "up.weight")
-                && UnscaledBf16(prefix + "inject.weight") ? prefix : null;
+            return LayerName(nextLayer, sameLayer ? "hc_ffn_" : "hc_attn_");
         }
+
+        private bool CanPrepareHcPrefillNorm(GraphStep step)
+            => !step.IsDecode && !step.RecurrentSnapshots && step.Degree == 1 && Mesh.IsSingleDevice
+                && GraphExecutor?.TakesPrefillHyperConnectionNorm(step.Rows, Ple.Hidden, Ple.Hc) == true;
 
         /// <summary>stream_c += output * 2 * sigmoid(inject_c / hc).</summary>
         protected override int EmitBlockOutput(GraphStep step, int layer, int stream, BlockSite site, int context, int output)
@@ -378,12 +378,19 @@ namespace TensorSharp.Models
             bool region = rows > 1 || HcRegionsAtAnyWidth(step);
             if (region)
             {
-                string next = HcScatterNextRead(step, layer, site);
-                if (next == null)
-                    step.BeginFused(GraphFusion.HcScatter, stackalloc[] { stream, block, context }, stackalloc long[] { p.Hidden, hc });
-                else
+                bool prefill = CanPrepareHcPrefillNorm(step);
+                bool decode = !prefill && CanUseHcDecodeRegion(step)
+                    && GraphExecutor?.TakesDecodeHyperConnectionScatter(step.Rows, p.Hidden, hc) == true;
+                string next = prefill || decode ? HcNextRead(layer, site) : null;
+                if (next != null && prefill)
+                    step.BeginFused(GraphFusion.HcScatter, stackalloc[] { stream, block, context, step.Weight(next + "norm.weight") },
+                        stackalloc long[] { p.Hidden, hc }, stackalloc[] { Config.Eps });
+                else if (next != null && UnscaledBf16(next + "down.weight") && UnscaledBf16(next + "up.weight")
+                    && UnscaledBf16(next + "inject.weight"))
                     step.BeginFused(GraphFusion.HcScatter, stackalloc[] { stream, block, context, step.Weight(next + "norm.weight"),
                         step.Weight(next + "inject.weight") }, stackalloc long[] { p.Hidden, hc }, stackalloc[] { Config.Eps });
+                else
+                    step.BeginFused(GraphFusion.HcScatter, stackalloc[] { stream, block, context }, stackalloc long[] { p.Hidden, hc });
             }
             int w = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Sigmoid, step.Op(GraphOp.Scale, stackalloc[] { context }, default, stackalloc[] { 1f / hc })) },
                 default, stackalloc[] { 2f });
@@ -462,10 +469,16 @@ namespace TensorSharp.Models
         private int GroupedNorm(GraphStep step, int x, int rows, string weight)
         {
             PleSpec p = Ple;
+            bool prepared = CanPrepareHcPrefillNorm(step);
+            if (prepared)
+                step.BeginFused(GraphFusion.HcNorm, stackalloc[] { x, step.Weight(weight) },
+                    stackalloc long[] { p.Hidden, p.Hc }, stackalloc[] { Config.Eps });
             int perStream = step.Op(GraphOp.RmsNorm, stackalloc[] { step.Reshape(step.Cont(x), p.Hidden, p.Hc, rows) }, default, stackalloc[] { Config.Eps });
-            if (IsGgmlBackend)
-                return step.Reshape(step.Op(GraphOp.Mul, perStream, step.Reshape(step.Weight(weight), p.Hidden, p.Hc)), p.StreamFloats, rows);
-            return step.Op(GraphOp.Mul, step.Reshape(perStream, p.StreamFloats, rows), step.Weight(weight));
+            int normed = IsGgmlBackend
+                ? step.Reshape(step.Op(GraphOp.Mul, perStream, step.Reshape(step.Weight(weight), p.Hidden, p.Hc)), p.StreamFloats, rows)
+                : step.Op(GraphOp.Mul, step.Reshape(perStream, p.StreamFloats, rows), step.Weight(weight));
+            if (prepared) step.EndFused(stackalloc[] { normed });
+            return normed;
         }
 
         /// <summary>The hyper-connection mix and scatter open their regions at every width: on the GGML backends, whose

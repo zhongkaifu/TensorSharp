@@ -114,9 +114,11 @@ public sealed class CudaQsaRegionKernelTests
         using CudaGraphKernels kernels = RegionKernels(allocator);
         Assert.NotNull(kernels);
         Assert.True(kernels.TakesQsaTiledScores, "the nvcc-built graph image has no tiled prefill scorer");
+        if (CudaDevice.GetDevice(allocator.DeviceId).ComputeCapabilityMajor == 12)
+            Assert.True(kernels.TakesQsaWideTiledScores, "the nvcc-built SM12x graph image has no wide tiled prefill scorer");
         var rng = new Random(8704);
         float[] Samples(int n) => Enumerable.Range(0, n).Select(_ => rng.NextSingle() * 2 - 1).ToArray();
-        foreach (var (rows, pools) in new[] { (37, 513), (64, 1025), (97, 1901) })
+        foreach (var (rows, pools) in new[] { (37, 513), (64, 1025), (97, 1901), (259, 4109) })
         {
             float[] q = Samples(rows * heads * dim);
             float[] cache = Samples(pools * ratio * pitch);
@@ -137,23 +139,28 @@ public sealed class CudaQsaRegionKernelTests
             using var qt = Tensor.FromArray(allocator, q);
             using var pt = Tensor.FromArray(allocator, positions);
             using var legacy = new Tensor(allocator, DType.Float32, rows * pools);
+            using var narrow = new Tensor(allocator, DType.Float32, rows * pools);
             using var tiled = new Tensor(allocator, DType.Float32, rows * pools);
-            Upload(c32, c16, qt, pt, legacy, tiled);
+            Upload(c32, c16, qt, pt, legacy, narrow, tiled);
             IntPtr stream = allocator.Stream.Handle;
             allocator.Context.MakeCurrent();
             kernels.LaunchConvert(P(c32), P(c16), cache.Length, true, stream);
             float weight = 1f / MathF.Sqrt(dim);
             kernels.LaunchQsaScores(P(qt), P(c16), pitch, P(pt), P(legacy), weight, dim, heads, rows, pools, ratio, stream);
+            Assert.True(kernels.TryLaunchQsaTiledScores(P(qt), P(c16), pitch, P(pt), P(narrow), weight, dim, heads, rows, pools, ratio, stream,
+                wideTiles: false));
             Assert.True(kernels.TryLaunchQsaTiledScores(P(qt), P(c16), pitch, P(pt), P(tiled), weight, dim, heads, rows, pools, ratio, stream));
             allocator.Stream.Synchronize();
-            Written(legacy, tiled);
+            Written(legacy, narrow, tiled);
 
             float[] expected = legacy.GetElementsAsFloat(rows * pools), actual = tiled.GetElementsAsFloat(rows * pools);
+            float[] narrowScores = narrow.GetElementsAsFloat(rows * pools);
             Assert.Contains(expected, value => float.IsFinite(value) && value > 0f);
             Assert.All(actual.AsSpan(0, pools).ToArray(), value => Assert.True(float.IsNegativeInfinity(value)));
             for (int i = 0; i < expected.Length; ++i)
-                if (BitConverter.SingleToInt32Bits(expected[i]) != BitConverter.SingleToInt32Bits(actual[i]))
-                    Assert.Fail($"{rows}x{pools}, row {i / pools}, key {i % pools}: legacy {expected[i]:R}, tiled {actual[i]:R}");
+                if (BitConverter.SingleToInt32Bits(expected[i]) != BitConverter.SingleToInt32Bits(actual[i])
+                    || BitConverter.SingleToInt32Bits(expected[i]) != BitConverter.SingleToInt32Bits(narrowScores[i]))
+                    Assert.Fail($"{rows}x{pools}, row {i / pools}, key {i % pools}: legacy {expected[i]:R}, tiled {actual[i]:R}, 32-key tile {narrowScores[i]:R}");
         }
     }
 

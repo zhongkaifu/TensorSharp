@@ -68,28 +68,36 @@ __device__ __forceinline__ void ts_graph_qsa_stage(__half (*sm)[TS_QSA_LDS], con
         dst[s * stride] = make_uint4((uint32_t)w[s].x, (uint32_t)w[s].y, (uint32_t)w[s].z, (uint32_t)w[s].w);
 }
 
-// Half a warp gathers contiguous 16-byte vectors from each cell. Preserve the original
-// shared tile and its cell order, including zero-filled cells in the final partial tile.
+// Consecutive lanes gather contiguous 16-byte vectors from each cell. Preserve the shared
+// tile and its cell order, including zero-filled cells in the final partial tile.
+template <bool Pair>
 __device__ __forceinline__ void ts_graph_qsa_stage_wide(__half (*sm)[TS_QSA_LDS], const __half* __restrict__ cache,
-    size_t head, const int* list, int base, int n, int lane)
+    size_t head, const int* list, int base, int n, int merged_cell, int lane)
 {
-    const int column = (lane & 15) * 8;
+    constexpr int lanes_per_cell = Pair ? 8 : 16;
+    constexpr int cells_per_warp = 32 / lanes_per_cell;
+    const int column = (lane % lanes_per_cell) * 8;
 #pragma unroll
-    for (int stripe = 0; stripe < 8; ++stripe)
+    for (int stripe = 0; stripe < 16 / cells_per_warp; ++stripe)
     {
-        const int row = (lane >> 4) + stripe * 2;
+        const int row = lane / lanes_per_cell + stripe * cells_per_warp;
         uint4* dst = reinterpret_cast<uint4*>(&sm[row][column]);
-        const int cell = base + row < n ? list[base + row] : -1;
+        // The paired merge assigns one cell to each adjacent lane pair. Read
+        // its ID before changing to the contiguous gather's lane ownership.
+        const int cell = Pair ? __shfl_sync(0xffffffffu, merged_cell, 2 * row)
+            : (base + row < n ? list[base + row] : -1);
         if (cell >= 0)
         {
             const uint4* src = reinterpret_cast<const uint4*>(cache + (head + (size_t)cell) * TS_QSA_HD + column);
-            dst[0] = src[0];
-            dst[16] = src[16];
+#pragma unroll
+            for (int v = 0; v < 32 / lanes_per_cell; ++v)
+                dst[v * lanes_per_cell] = src[v * lanes_per_cell];
         }
         else
         {
-            dst[0] = make_uint4(0, 0, 0, 0);
-            dst[16] = make_uint4(0, 0, 0, 0);
+#pragma unroll
+            for (int v = 0; v < 32 / lanes_per_cell; ++v)
+                dst[v * lanes_per_cell] = make_uint4(0, 0, 0, 0);
         }
     }
 }
@@ -235,7 +243,7 @@ __device__ __forceinline__ void ts_graph_qsa_attn_mma_f16_d256_impl(
             cell = pick < n ? list[pick] : -1;
         }
         if constexpr (WideGather)
-            ts_graph_qsa_stage_wide(sm, kc, head, list, base, n, lane);
+            ts_graph_qsa_stage_wide<Pair>(sm, kc, head, list, base, n, cell, lane);
         else
             ts_graph_qsa_stage<Pair>(sm, kc, head, cell, lane);
         __syncwarp();
@@ -297,7 +305,7 @@ __device__ __forceinline__ void ts_graph_qsa_attn_mma_f16_d256_impl(
                                  ts_graph_qsa_pack(pr[1][0], pr[1][1]), ts_graph_qsa_pack(pr[1][2], pr[1][3]) };
         __syncwarp();
         if constexpr (WideGather)
-            ts_graph_qsa_stage_wide(sm, vc, head, list, base, n, lane);
+            ts_graph_qsa_stage_wide<Pair>(sm, vc, head, list, base, n, cell, lane);
         else
             ts_graph_qsa_stage<Pair>(sm, vc, head, cell, lane);
         __syncwarp();

@@ -1636,7 +1636,7 @@ namespace TensorSharp.Cuda
             Launch(new[] { query, indexCache, rows }, scores, (k, stream) =>
             {
                 if (prompt && TiledQsaPrefillScores && k.TryLaunchQsaTiledScores(Ptr(query), Ptr(indexCache), 2L * idxDim, Ptr(rows),
-                    Ptr(scores), weight, idxDim, idxHeads, count, pools, ratio, stream))
+                    Ptr(scores), weight, idxDim, idxHeads, count, pools, ratio, stream, WideQsaPrefillTiles))
                     QsaTiledScoreRegions++;
                 else
                     k.LaunchQsaScores(Ptr(query), Ptr(indexCache), 2L * idxDim, Ptr(rows), Ptr(scores), weight, idxDim, idxHeads,
@@ -1703,6 +1703,8 @@ namespace TensorSharp.Cuda
         internal bool ExactQsaPrefillTopK { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_TOP_K") == "1";
 
         internal bool TiledQsaPrefillScores { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_TILED_SCORES") != "0";
+
+        internal bool WideQsaPrefillTiles { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_WIDE_TILES") != "0";
 
         internal long QsaPairAttentionRegions { get; private set; }
         internal long QsaCoalescedAttentionRegions { get; private set; }
@@ -4198,6 +4200,7 @@ namespace TensorSharp.Cuda
         public void Dispose()
         {
             var cuda = (CudaAllocator)Allocator;
+            ReleaseGroupedNvfp4Input();
             if (_onLaunching != null) cuda.RecordedStepLaunching -= _onLaunching;
             _onLaunching = null;
             if (_onTradeBoundary != null) cuda.RecordedStepLaunched -= _onTradeBoundary;
@@ -4409,6 +4412,7 @@ namespace TensorSharp.Cuda
 
         protected override void EndRun()
         {
+            ReleaseGroupedNvfp4Input();
             foreach (Tensor t in _quantized.Values) t.Dispose();
             _quantized.Clear();
             foreach ((Tensor q, Tensor d) in _splitQuantized.Values)

@@ -680,11 +680,12 @@ __device__ __forceinline__ void ts_fp4_cp8(void* dst, const void* src, bool vali
 #endif
 }
 
-template <int BN, int WM, int WN, int STAGES, int BK = TS_FP4_BK, bool COLS_FAST = false>
+template <int BN, int WM, int WN, int STAGES, int BK = TS_FP4_BK>
 __device__ __forceinline__ void ts_fp4_gemm_w4a4(
     const uint8_t* __restrict__ wCodes, const uint8_t* __restrict__ wScales, int outDim, int k,
     const uint8_t* __restrict__ xCodes, const uint8_t* __restrict__ xScales, const float* __restrict__ rowScale,
-    int m, float alpha, float* __restrict__ y, float* __restrict__ partial, int* __restrict__ counters)
+    int m, float alpha, float* __restrict__ y, float* __restrict__ partial, int* __restrict__ counters,
+    int row0, int col0, int split, int splits, int tile)
 {
     static_assert(WM * WN == 8, "eight warps");
     constexpr int WROWS = TS_FP4_BM / WM, WCOLS = BN / WN;
@@ -696,14 +697,9 @@ __device__ __forceinline__ void ts_fp4_gemm_w4a4(
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp % WM, wn = warp / WM;
-    // COLS_FAST: activation tiles vary fastest across the grid, so the CTAs in flight share
-    // weight tiles in L2 (otherwise a weight matrix larger than L2 streams from memory once per
-    // activation tile): +8% at 2048 rows, -2% at 128 or fewer.
-    const int row0 = (COLS_FAST ? blockIdx.y : blockIdx.x) * TS_FP4_BM, col0 = (COLS_FAST ? blockIdx.x : blockIdx.y) * BN;
-    const int splits = gridDim.z;
     const int stagesTotal = k / BK;
     const int perSplit = (stagesTotal + splits - 1) / splits;
-    const int sBegin = blockIdx.z * perSplit;
+    const int sBegin = split * perSplit;
     const int sEnd = min(stagesTotal, sBegin + perSplit);
     const int nStages = max(0, sEnd - sBegin);
     const long long wRowBytes = k / 2, wScaleBytes = k / 16;
@@ -820,7 +816,7 @@ __device__ __forceinline__ void ts_fp4_gemm_w4a4(
                 }
         return;
     }
-    float* mine = partial + (long long)blockIdx.z * m * outDim;
+    float* mine = partial + (long long)split * m * outDim;
 #pragma unroll
     for (int i = 0; i < MT; ++i)
 #pragma unroll
@@ -836,7 +832,6 @@ __device__ __forceinline__ void ts_fp4_gemm_w4a4(
     __threadfence();
     __syncthreads();
     __shared__ int last;
-    const int tile = blockIdx.y * gridDim.x + blockIdx.x;
     if (tid == 0)
         last = atomicAdd(counters + tile, 1) == splits - 1;
     __syncthreads();
@@ -867,13 +862,50 @@ __device__ __forceinline__ void ts_fp4_gemm_w4a4(
         const uint8_t* __restrict__ wCodes, const uint8_t* __restrict__ wScales, int outDim, int k, \
         const uint8_t* __restrict__ xCodes, const uint8_t* __restrict__ xScales, const float* __restrict__ rowScale, \
         int m, float alpha, float* __restrict__ y, float* __restrict__ partial, int* __restrict__ counters) \
-    { ts_fp4_gemm_w4a4<BN, WM, WN, STAGES, TS_FP4_BK, COLS_FAST>(wCodes, wScales, outDim, k, xCodes, xScales, rowScale, m, \
-        alpha, y, partial, counters); }
+    { ts_fp4_gemm_w4a4<BN, WM, WN, STAGES>(wCodes, wScales, outDim, k, xCodes, xScales, rowScale, m, \
+        alpha, y, partial, counters, (COLS_FAST ? blockIdx.y : blockIdx.x) * TS_FP4_BM, \
+        (COLS_FAST ? blockIdx.x : blockIdx.y) * BN, blockIdx.z, gridDim.z, blockIdx.y * gridDim.x + blockIdx.x); }
 
 // grid (weight tiles, activation tiles, splits); the 128-row kernel takes (activation tiles, weight tiles, splits).
 TS_FP4_GEMM(ts_fp4_gemm_w4a4_32, 32, 8, 1, 3, false)
 TS_FP4_GEMM(ts_fp4_gemm_w4a4_64, 64, 4, 2, 3, false)
 TS_FP4_GEMM(ts_fp4_gemm_w4a4_128, 128, 4, 2, 2, true)
+
+struct TsFp4ShortExpert
+{
+    const uint8_t* weights;
+    int first;
+    int rows;
+    int scratchRow;
+    int padding;
+};
+
+// Each expert fits one activation tile. The grouped launch gives its CTA the same K partition and
+// reduction order as an independent product, with disjoint partials and counters for each expert.
+template <int BN, int WM, int WN>
+__device__ __forceinline__ void ts_fp4_short_experts(const TsFp4ShortExpert* experts, int outDim, int k,
+    const uint8_t* xCodes, const uint8_t* xScales, const float* rowScale, float* y, float* partial, int* counters)
+{
+    const TsFp4ShortExpert e = experts[blockIdx.y];
+    const int splits = gridDim.z;
+    if (splits > 1)
+    {
+        partial += (long long)e.scratchRow * splits * outDim;
+        counters += blockIdx.y * gridDim.x;
+    }
+    const long long xBase = (long long)e.first * k;
+    ts_fp4_gemm_w4a4<BN, WM, WN, 3>(e.weights, e.weights + (long long)outDim * k / 2, outDim, k,
+        xCodes + xBase / 2, xScales + xBase / 16, rowScale + e.first, e.rows, 1.0f,
+        y + (long long)e.first * outDim, partial, counters, blockIdx.x * TS_FP4_BM, 0, blockIdx.z, splits, blockIdx.x);
+}
+
+#define TS_FP4_SHORT_EXPERTS(NAME, BN, WM, WN) \
+    extern "C" __global__ __launch_bounds__(256) void NAME(const TsFp4ShortExpert* experts, int outDim, int k, \
+        const uint8_t* xCodes, const uint8_t* xScales, const float* rowScale, float* y, float* partial, int* counters) \
+    { ts_fp4_short_experts<BN, WM, WN>(experts, outDim, k, xCodes, xScales, rowScale, y, partial, counters); }
+
+TS_FP4_SHORT_EXPERTS(ts_fp4_experts_w4a4_32, 32, 8, 1)
+TS_FP4_SHORT_EXPERTS(ts_fp4_experts_w4a4_64, 64, 4, 2)
 
 /// Dynamic shared memory of ts_fp4_gemm_w4a4_<bn>, by bn (32, 64, 128).
 extern "C" __global__ void ts_fp4_gemm_smem_bytes(int* out)

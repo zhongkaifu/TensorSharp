@@ -219,6 +219,9 @@ namespace TensorSharp.Graph
         /// <summary>Whether a decode hyper-connection scatter prepares normalization and injection for its next read.</summary>
         bool TakesDecodeHyperConnectionScatter(int rows, int hidden, int streams) => false;
 
+        /// <summary>Whether a prompt hyper-connection scatter can prepare its next F32 grouped normalization.</summary>
+        bool TakesPrefillHyperConnectionNorm(int rows, int hidden, int streams) => false;
+
         /// <summary>Whether a model's whole-forward graphs may hold their K/V caches in <paramref name="kvFormat"/> (a
         /// <see cref="GraphFormat"/>) with <paramref name="keyDim"/>-wide keys and <paramref name="valueDim"/>-wide values: F32 and
         /// F16 always, the block-quantized Q8_0 and Q4_0 where every view and write addresses their blocks

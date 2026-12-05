@@ -2708,6 +2708,129 @@ extern "C" __global__ void __launch_bounds__(256) ts_graph_qsa_scores_tiled_f32(
     }
 }
 
+// Each eight-lane group scores two keys at a time. It computes the old warp's lanes i, i + 8, i + 16,
+// and i + 24 on lane i, finishing the same XOR-16 and XOR-8 reductions in registers before the remaining
+// three shuffles. Separate paths for fully visible and partial tiles keep the hot interior free of mask checks.
+template <bool fully_visible>
+__device__ __forceinline__ void ts_qsa_score_wide_tile(const float (&queries)[4][512],
+    const float (&key_values)[2][4][4], const int (&visible)[4], float (&scores)[4][64],
+    int first_key, int live_rows, int pools, int lane, int group, unsigned mask, float w)
+{
+#pragma unroll
+    for (int row = 0; row < 4; ++row)
+    {
+        float sum[2] = {};
+        if (fully_visible || (row < live_rows && first_key < visible[row]))
+        {
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+            {
+                float query_values[4][4];
+#pragma unroll
+                for (int d = 0; d < 4; ++d)
+                {
+#pragma unroll
+                    for (int part = 0; part < 4; ++part)
+                        query_values[d][part] = queries[row][h * 128 + lane + 8 * part + 32 * d];
+                }
+#pragma unroll
+                for (int k = 0; k < 2; ++k)
+                {
+                    const int key = first_key + k * 32 + group;
+                    if (fully_visible || (key < visible[row] && key < pools))
+                    {
+                        float partial[4] = {};
+#pragma unroll
+                        for (int d = 0; d < 4; ++d)
+                        {
+#pragma unroll
+                            for (int part = 0; part < 4; ++part)
+                                partial[part] += query_values[d][part] * key_values[k][d][part];
+                        }
+                        float dot = (partial[0] + partial[2]) + (partial[1] + partial[3]);
+#pragma unroll
+                        for (int off = 4; off > 0; off >>= 1)
+                            dot += __shfl_xor_sync(mask, dot, off, 8);
+                        if (dot > 0.f) sum[k] += w * dot;
+                    }
+                }
+            }
+        }
+        if (lane == 0)
+        {
+#pragma unroll
+            for (int k = 0; k < 2; ++k)
+            {
+                const int column = k * 32 + group;
+                scores[row][column] = fully_visible || first_key + column < visible[row] ? sum[k] + 0.f : -INFINITY;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) ts_graph_qsa_scores_wide_tiled_f32(const float* __restrict__ q,
+    const __half* __restrict__ cache, long long cachePitch, const int* __restrict__ pos,
+    float* __restrict__ out, float w, int pools, int ratio, int rows)
+{
+    __shared__ float queries[4][512];
+    __shared__ float scores[4][64];
+
+    const int first_row = blockIdx.y * 4, first_key = blockIdx.x * 64;
+    const int live_rows = min(4, rows - first_row);
+    const int lane = threadIdx.x & 7, group = threadIdx.x >> 3;
+    const unsigned mask = 0xffu << ((threadIdx.x & 31) & ~7u);
+    int visible[4];
+    int max_visible = 0, min_visible = pools;
+#pragma unroll
+    for (int row = 0; row < 4; ++row)
+    {
+        const int end = row < live_rows ? pos[first_row + row] + 1 : 0;
+        visible[row] = ratio == 4 ? end / 4 : end / ratio;
+        max_visible = max(max_visible, visible[row]);
+        min_visible = min(min_visible, visible[row]);
+    }
+
+    const int row = threadIdx.x >> 6, column = threadIdx.x & 63;
+    const int key = first_key + column;
+    if (first_key >= max_visible)
+    {
+        if (row < live_rows && key < pools)
+            out[(size_t)(first_row + row) * pools + key] = -INFINITY;
+        return;
+    }
+
+    for (int i = threadIdx.x; i < live_rows * 512; i += blockDim.x)
+        queries[i / 512][i % 512] = q[(size_t)first_row * 512 + i];
+
+    float key_values[2][4][4] = {};
+#pragma unroll
+    for (int k = 0; k < 2; ++k)
+    {
+        const int pool = first_key + k * 32 + group;
+        if (pool < max_visible && pool < pools)
+        {
+            const __half* stored = cache + ((size_t)pool * ratio + ratio - 1) * cachePitch + 128;
+#pragma unroll
+            for (int d = 0; d < 4; ++d)
+            {
+#pragma unroll
+                for (int part = 0; part < 4; ++part)
+                    key_values[k][d][part] = __half2float(stored[lane + 8 * part + 32 * d]);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (first_key + 64 <= min_visible)
+        ts_qsa_score_wide_tile<true>(queries, key_values, visible, scores, first_key, live_rows, pools, lane, group, mask, w);
+    else
+        ts_qsa_score_wide_tile<false>(queries, key_values, visible, scores, first_key, live_rows, pools, lane, group, mask, w);
+    __syncthreads();
+
+    if (row < live_rows && key < pools)
+        out[(size_t)(first_row + row) * pools + key] = scores[row][column];
+}
+
 // The region's selection: the cells each row attends, ascending - its `picks` best visible blocks whole (by score, a tie to
 // the lower block; every visible block when there are no more than picks), then its own incomplete tail block's cells up to
 // p. The cell list ts_graph_topk_wide_f32 (or ts_graph_topk_f32) over the scores, ts_graph_topk_mask_f32 over the step's plan

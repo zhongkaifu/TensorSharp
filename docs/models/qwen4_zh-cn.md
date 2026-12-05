@@ -131,10 +131,17 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
 QSA 查询共享选中的 K/V 读取。该预设还开启 TopK512 选块与单元展开融合。符合条件的宽投影也会共享
 BF16 激活转换。
 
+GGML CUDA 可在写回残差流时准备下一次分组 F32 超连接归一化，适用于四个宽度为 2,048 的流和
+128 至 4,096 个提示行。复用时会核对残差、gamma 和 epsilon。SM12x 上，每个 KV 头对应八个查询头的
+稀疏预填充也会使用连续线程读取选中的 F16 单元。`TS_GGML_CUDA_HC_PREFILL_NORM=0` 和
+`TS_GGML_CUDA_QSA_PREFILL_COALESCED_KV=0` 可分别关闭这两项优化。
+
 使用 `--backend cuda` 时，如果 CUDA 图模块包含分块 QSA 打分内核，张量执行器会在满足条件的
 提示步骤中启用它。要求至少 32 个查询行、512 个池化键、四个宽度为 128 的索引头，且每组池化键
 对应四个单元。内核复用 FP32 查询和 F16 池化键，并保留 FP32 累加顺序和因果掩码。
-`TS_CUDA_QSA_PREFILL_TILED_SCORES=0` 可切回原有打分内核。
+在 SM12x 上，至少 256 个查询行和 4,096 个池化键的预填充使用 64 键分块，八线程组沿用同一
+FP32 归约树。可用 `TS_CUDA_QSA_PREFILL_WIDE_TILES=0` 保留 32 键分块，或用
+`TS_CUDA_QSA_PREFILL_TILED_SCORES=0` 切回原有打分内核。
 
 使用支持 SM80 及以上架构的 Direct CUDA 图模块时，可以通过
 `TS_CUDA_QSA_PREFILL_PAIR=1` 让两个提示行共享选中的 F16 K/V 读取，要求每个 KV 头对应八个查询头。
@@ -146,9 +153,11 @@ Direct CUDA 在 SM12x 上用连续的线程读取选中的 F16 K/V 单元，适�
 `TS_CUDA_QSA_PREFILL_COALESCED_KV=0` 可切回原有的读取方式。
 
 Direct CUDA 在至少 32 行的步骤中复用专家路由的顺序以及 gate/up 投影共用的输入。在 Blackwell
-上，符合条件的 NVFP4 专家投影会批量量化激活，并通过 TMA 分组发射。输入行数较少的专家沿用
-现有内核，各专家的缩放仍在原有图操作中应用。可以通过 `TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0`
-和 `TS_CUDA_NVFP4_GROUPED_EXPERTS=0` 分别关闭这两项优化。
+上，符合条件的 NVFP4 专家投影会批量量化激活，并通过 TMA 分组发射。gate/up 投影在聚集行相同
+时复用量化结果。符合条件的中等大小专家投影共享 split-K 发射，并保留各投影的归约顺序。各专家的缩放
+仍在原有图操作中应用。`TS_CUDA_NVFP4_GROUPED_REUSE_INPUT=0` 和 `TS_CUDA_NVFP4_GROUPED_SHORT=0`
+可分别关闭量化复用和 split-K 分组。`TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0` 与
+`TS_CUDA_NVFP4_GROUPED_EXPERTS=0` 分别控制路由复用和分组投影。
 
 在 Apple Silicon 上，MLX 张量执行器可通过 Metal 计算 FP32 `LightningIndexer` 分数。
 公开的 Qwen4 检查点在 Mac 上使用 `--backend ggml_metal` 来读取映射的 n-gram 表和专家权重。

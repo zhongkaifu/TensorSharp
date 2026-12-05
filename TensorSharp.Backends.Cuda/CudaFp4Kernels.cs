@@ -54,6 +54,7 @@ namespace TensorSharp.Cuda
 
         private readonly IntPtr _gemm32SwiGlu, _gemm64SwiGlu;
         private readonly IntPtr _expertTma128, _expertTma256;
+        private readonly IntPtr _expertGemm32, _expertGemm64;
         private readonly IntPtr _repack, _quantQ81, _quantNvfp4, _quantSwiGlu, _addRmsNorm, _gemm32, _gemm64, _gemm128, _tma256, _tma128, _tma256SwiGlu,
             _tma128SwiGlu, _getRows, _gemmW4A8, _quantQ81F16, _gemmW4A8Tma;
         private readonly IntPtr[] _gemv = new IntPtr[GemvMaxRows + 1];
@@ -85,6 +86,10 @@ namespace TensorSharp.Cuda
             catch (CudaException ex) when (ex.ErrorCode == 500) { _expertTma128 = IntPtr.Zero; }
             try { _expertTma256 = module.GetFunction("ts_fp4_experts_w4a4_tma256"); }
             catch (CudaException ex) when (ex.ErrorCode == 500) { _expertTma256 = IntPtr.Zero; }
+            try { _expertGemm32 = module.GetFunction("ts_fp4_experts_w4a4_32"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _expertGemm32 = IntPtr.Zero; }
+            try { _expertGemm64 = module.GetFunction("ts_fp4_experts_w4a4_64"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _expertGemm64 = IntPtr.Zero; }
             _tma256SwiGlu = module.GetFunction("ts_fp4_gemm_w4a4_tma256_swiglu");
             _tma128SwiGlu = module.GetFunction("ts_fp4_gemm_w4a4_tma128_swiglu");
             _gemm32SwiGlu = module.GetFunction("ts_fp4_gemm_w4a4_32_swiglu");
@@ -116,11 +121,17 @@ namespace TensorSharp.Cuda
                 CudaDriverApi.cuFuncSetAttribute(_expertTma128, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _smemTma128).ThrowOnError();
                 CudaDriverApi.cuFuncSetAttribute(_expertTma256, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _smemTma256).ThrowOnError();
             }
+            if (HasGroupedShortGemm)
+            {
+                CudaDriverApi.cuFuncSetAttribute(_expertGemm32, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _smem32).ThrowOnError();
+                CudaDriverApi.cuFuncSetAttribute(_expertGemm64, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _smem64).ThrowOnError();
+            }
         }
 
         /// <summary>Whether the loaded image carries the FP4 tensor-core bodies (an sm_120a / sm_121a image).</summary>
         public bool HasTensorCores { get; }
         public bool HasGroupedTma => _expertTma128 != IntPtr.Zero && _expertTma256 != IntPtr.Zero;
+        public bool HasGroupedShortGemm => _expertGemm32 != IntPtr.Zero && _expertGemm64 != IntPtr.Zero;
 
         public int MultiprocessorCount { get; }
 
@@ -456,6 +467,16 @@ namespace TensorSharp.Cuda
             bool wide = tileRows == 256;
             Launch(wide ? _expertTma256 : _expertTma128, (uint)tileCount, CeilDiv(outDim, TileRows), 1,
                 wide ? 384 : 288, wide ? _smemTma256 : _smemTma128, stream, args);
+        }
+
+        /// <summary>Run one activation tile per expert. Each expert uses the same split as its individual GEMM.</summary>
+        internal void GroupedShortGemm(IntPtr descriptors, int experts, int tileColumns, int outDim, int k, IntPtr xCodes,
+            IntPtr xScales, IntPtr rowScale, IntPtr y, IntPtr partial, IntPtr counters, int splits, IntPtr stream)
+        {
+            void** args = stackalloc void*[] { &descriptors, &outDim, &k, &xCodes, &xScales, &rowScale, &y, &partial, &counters };
+            bool wide = tileColumns == 64;
+            Launch(wide ? _expertGemm64 : _expertGemm32, CeilDiv(outDim, TileRows), (uint)experts, (uint)splits,
+                Block, wide ? _smem64 : _smem32, stream, args);
         }
 
         private static void EncodeTma(byte* map, IntPtr address, long columns, long rows, uint boxColumns, uint boxRows, int swizzle)

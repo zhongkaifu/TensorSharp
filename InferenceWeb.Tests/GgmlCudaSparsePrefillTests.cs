@@ -19,11 +19,16 @@ public sealed class GgmlCudaSparsePrefillTests
     private const float Scale = 1f / 16;
 
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData(false)]
-    [InlineData(true)]
-    public unsafe void SelectedPrefillMatchesDenseOverTheSamePicksAndTail(bool disjointNeighbors)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public unsafe void SelectedPrefillMatchesDenseOverTheSamePicksAndTail(bool disjointNeighbors, bool pair)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        using var environment = new NativeEnvScope();
+        environment.Set("TS_GGML_CUDA_QSA_PREFILL_PAIR", pair ? "1" : "0");
+        environment.Set("TS_GGML_CUDA_QSA_PREFILL_COALESCED_KV", "0");
         var random = new Random(448);
         var queries = new float[Rows * Heads * Dim];
         var keys = new Half[KvHeads * Capacity * Dim];
@@ -56,16 +61,19 @@ public sealed class GgmlCudaSparsePrefillTests
 
         var expected = new float[queries.Length];
         var actual = new float[queries.Length];
+        var coalesced = new float[queries.Length];
         var declined = new float[queries.Length];
         using var baseline = new GgmlGraph(64);
         using var enabled = new GgmlGraph(64);
+        using var optimized = new GgmlGraph(64);
         using var unsupported = new GgmlGraph(64);
         int[] baselineInputs = Build(baseline, false, Dim, out int baselineOutput);
         int[] enabledInputs = Build(enabled, true, Dim, out int enabledOutput);
+        int[] optimizedInputs = Build(optimized, true, Dim, out int optimizedOutput);
         int[] unsupportedInputs = Build(unsupported, true, 128, out int unsupportedOutput);
         long[] bytes = [queries.LongLength * 4, keys.LongLength * 2, values.LongLength * 2, positions.LongLength * 8,
             scores.LongLength * 4, causal.LongLength * 2, blocks.LongLength * 4, tail.LongLength * 4];
-        fixed (float* q = queries, s = scores, control = expected, selected = actual, fallback = declined)
+        fixed (float* q = queries, s = scores, control = expected, selected = actual, fast = coalesced, fallback = declined)
         fixed (Half* k = keys, v = values, m = causal)
         fixed (long* p = positions)
         fixed (int* b = blocks, t = tail)
@@ -73,15 +81,19 @@ public sealed class GgmlCudaSparsePrefillTests
             nint[] inputs = [(nint)q, (nint)k, (nint)v, (nint)p, (nint)s, (nint)m, (nint)b, (nint)t];
             baseline.Output(baselineOutput, (nint)control, bytes[0]);
             enabled.Output(enabledOutput, (nint)selected, bytes[0]);
+            optimized.Output(optimizedOutput, (nint)fast, bytes[0]);
             unsupported.Output(unsupportedOutput, (nint)fallback, bytes[0]);
             Assert.True(baseline.Run(baselineInputs, inputs, bytes), GgmlBasicOps.LastNativeError());
             Assert.True(enabled.Run(enabledInputs, inputs, bytes), GgmlBasicOps.LastNativeError());
             Assert.True(unsupported.Run(unsupportedInputs, inputs, bytes), GgmlBasicOps.LastNativeError());
+            environment.Set("TS_GGML_CUDA_QSA_PREFILL_COALESCED_KV", "1");
+            Assert.True(optimized.Run(optimizedInputs, inputs, bytes), GgmlBasicOps.LastNativeError());
         }
         for (int i = 0; i < expected.Length; ++i)
         {
             Assert.Equal(expected[i], declined[i]);
             Assert.InRange(MathF.Abs(expected[i] - actual[i]), 0f, 0.001f);
+            Assert.Equal(BitConverter.SingleToInt32Bits(actual[i]), BitConverter.SingleToInt32Bits(coalesced[i]));
         }
         // The compact list and sparse attention replace the mask, dense attention and two explicit KV copies.
         long removed = CudaDevice.GetDevice(0).ComputeCapabilityMajor >= 8 ? 2L : 0L;

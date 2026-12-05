@@ -34,12 +34,13 @@ public sealed class CudaNvfp4GroupedExpertsTests
     }
 
     [CudaTheory(Fp4TensorCores = true)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public void MixedExpertSizesMatchIndividualProductsBitForBit(int inputRowsPerToken)
+    [InlineData(2048, 1)]
+    [InlineData(2048, 2)]
+    [InlineData(512, 2)]
+    public void MixedExpertSizesMatchIndividualProductsBitForBit(int width, int inputRowsPerToken)
     {
-        const int width = 2048, output = 144, used = 2;
-        int[] sizes = [0, 3, 23, 41, 65, 91, 130, 773];
+        const int output = 144, used = 2;
+        int[] sizes = [0, 3, 19, 23, 29, 31, 35, 41, 53, 64, 65, 91, 130, 774];
         int total = sizes.Sum(), tokens = total / used;
         var rng = new Random(773);
         int[] routes = sizes.SelectMany((count, expert) => Enumerable.Repeat(expert, count)).ToArray();
@@ -67,29 +68,47 @@ public sealed class CudaNvfp4GroupedExpertsTests
             using var ids = new Tensor(allocator, DType.Int32, tokens, used);
             ids.SetElementsAsInt(routes);
             var stack = new ExpertStack(weights);
+            var upStack = new ExpertStack(weights.Reverse().ToArray());
             var graph = new GraphProgramBuilder(record: true);
             int w = graph.Leaf(GraphLeafRole.Weight, Nvfp4, [width, output, stack.Ne2], IntPtr.Zero, stack.Bytes, stack);
+            int u = graph.Leaf(GraphLeafRole.Weight, Nvfp4, [width, output, upStack.Ne2], IntPtr.Zero, upStack.Bytes, upStack);
             int x = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [width, inputRowsPerToken, tokens], IntPtr.Zero,
                 activations.LongLength * sizeof(float));
             int r = graph.Leaf(GraphLeafRole.Input, GraphFormat.I32, [used, tokens], IntPtr.Zero, routes.LongLength * sizeof(int));
             graph.Output(graph.Op(GraphOp.MulMatId, [w, x, r]), (long)total * output);
+            graph.Output(graph.Op(GraphOp.MulMatId, [u, x, r]), (long)total * output);
             GraphProgram program = graph.ToProgram(replayable: false, reorder: false);
 
-            float[] Run(bool grouped)
+            float[][] Run(bool grouped, bool reuse)
             {
-                using var executor = new CudaGraphExecutor(allocator) { GroupedNvfp4Experts = grouped };
+                using var executor = new CudaGraphExecutor(allocator)
+                {
+                    GroupedNvfp4Experts = grouped, ReuseGroupedNvfp4Input = reuse, GroupedNvfp4ShortGemm = grouped,
+                };
                 using IGraphPlan plan = executor.Compile(program);
-                Assert.True(plan.Run([x, r], [IntPtr.Zero, IntPtr.Zero], [activations.LongLength * sizeof(float), routes.LongLength * sizeof(int)],
-                    [input, ids]), plan.LastError);
-                Assert.Equal(grouped ? 1L : 0L, executor.GroupedNvfp4ExpertProducts);
-                return (float[])plan.Outputs[0].Clone();
+                float[][] saved = new float[4][];
+                for (int step = 0; step < 2; step++)
+                {
+                    input.SetElementsAsFloat(activations.Cast<float>().Select(value => step == 0 ? value : -value).ToArray());
+                    Assert.True(plan.Run([x, r], [IntPtr.Zero, IntPtr.Zero], [activations.LongLength * sizeof(float), routes.LongLength * sizeof(int)],
+                        [input, ids]), plan.LastError);
+                    saved[step * 2] = (float[])plan.Outputs[0].Clone();
+                    saved[step * 2 + 1] = (float[])plan.Outputs[1].Clone();
+                }
+                Assert.Equal(grouped ? 4L : 0L, executor.GroupedNvfp4ExpertProducts);
+                Assert.Equal(grouped && reuse ? 2L : 0L, executor.GroupedNvfp4InputReuses);
+                Assert.Equal(grouped && allocator.Fp4Kernels!.HasGroupedShortGemm ? 8L : 0L, executor.GroupedNvfp4ShortBatches);
+                return saved;
             }
 
-            float[] expected = Run(false), actual = Run(true);
-            Assert.Contains(expected, value => float.IsFinite(value) && value != 0f);
-            for (int i = 0; i < expected.Length; i++)
-                if (BitConverter.SingleToInt32Bits(expected[i]) != BitConverter.SingleToInt32Bits(actual[i]))
-                    Assert.Fail($"route {i / output}, expert {routes[i / output]}, column {i % output}: {expected[i]:R} vs {actual[i]:R}");
+            float[][] expected = Run(grouped: false, reuse: false);
+            float[][] actual = Run(grouped: true, reuse: true);
+            Assert.Contains(expected[0], value => float.IsFinite(value) && value != 0f);
+            for (int sample = 0; sample < expected.Length; sample++)
+                for (int i = 0; i < expected[sample].Length; i++)
+                    if (BitConverter.SingleToInt32Bits(expected[sample][i]) != BitConverter.SingleToInt32Bits(actual[sample][i]))
+                        Assert.Fail($"sample {sample}, route {i / output}, expert {routes[i / output]}, column {i % output}: " +
+                            $"{expected[sample][i]:R} vs {actual[sample][i]:R}");
         }
         finally
         {

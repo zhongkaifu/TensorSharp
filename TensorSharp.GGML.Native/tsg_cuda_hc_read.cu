@@ -34,6 +34,29 @@ namespace
     constexpr int up_chunk = 64;
     constexpr int vec = sizeof(int4) / sizeof(Bf16);
 
+    // Match the contiguous F32 ggml scatter, 512-thread float4 RMSNorm, and subsequent gamma product.
+    // Carry the rounded residual in registers between the two stores, so the norm never reloads it.
+    constexpr int prefill_norm_threads = hidden / 4;
+    __global__ void hc_prefill_scatter_norm(const float4* __restrict__ residual, const float4* __restrict__ block,
+        const float* __restrict__ inject, const float4* __restrict__ gamma, float4* __restrict__ streams,
+        float4* __restrict__ normalized, float eps)
+    {
+        __shared__ float scratch[prefill_norm_threads / WARP_SIZE];
+        const int row = blockIdx.x, group = blockIdx.y, i = threadIdx.x;
+        const int offset = (row * groups + group) * prefill_norm_threads + i;
+        const float4 b = block[row * prefill_norm_threads + i], res = residual[offset];
+        const float p = 2.0f * (1.0f / (1.0f + expf(-((1.0f / groups) * inject[row * groups + group]))));
+        const float4 value = make_float4(b.x * p + res.x, b.y * p + res.y, b.z * p + res.z, b.w * p + res.w);
+        streams[offset] = value;
+        float squares = 0.0f;
+        squares += value.x * value.x + value.y * value.y + value.z * value.z + value.w * value.w;
+        const float sum = block_reduce<block_reduce_method::SUM, prefill_norm_threads>(squares, scratch);
+        const float scale = rsqrtf(sum / hidden + eps);
+        const float4 g = gamma[group * prefill_norm_threads + i];
+        normalized[offset] = make_float4((scale * value.x) * g.x, (scale * value.y) * g.y,
+            (scale * value.z) * g.z, (scale * value.w) * g.w);
+    }
+
     // Like vLLM's small-row HC up epilogue, keep the stream gates on chip and store only their mixed output.
     // Keep ggml's 128-thread BF16-by-F32 GEMV reduction and the order of its separate gated mean.
     constexpr int up_gemv_threads = rank / 2;
@@ -383,6 +406,15 @@ void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
     float* buffer = static_cast<float*>(dst->data);
     const auto f32 = [](const ggml_tensor* t) { return static_cast<const float*>(t->data); };
     const auto bf16 = [](const ggml_tensor* t) { return static_cast<const Bf16*>(t->data); };
+    if (d->kind == prefill_norm_kind)
+    {
+        hc_prefill_scatter_norm<<<dim3(rows, groups), prefill_norm_threads, 0, stream>>>(
+            reinterpret_cast<const float4*>(f32(dst->src[0])), reinterpret_cast<const float4*>(f32(dst->src[1])),
+            f32(dst->src[2]), reinterpret_cast<const float4*>(f32(dst->src[3])), reinterpret_cast<float4*>(buffer),
+            reinterpret_cast<float4*>(buffer + rows * width), d->f0);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (d->kind == up_gemv_kind)
     {
         hc_up_gemv_mix<<<hidden, up_gemv_threads, 0, stream>>>(f32(dst->src[0]),

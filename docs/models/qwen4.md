@@ -172,12 +172,22 @@ selected K/V reads across pairs of adjacent QSA queries. It enables fused
 TopK512 selection and cell expansion. Eligible wide projections share their
 BF16 activation conversion.
 
+GGML CUDA can prepare the next grouped F32 hyper-connection normalization
+while it writes the residual streams. This applies to four 2,048-wide streams
+and 128–4,096 prompt rows. The prepare step matches the next normalization's
+residual, gamma and epsilon. On SM12x, eligible sparse prompt steps with eight
+query heads per KV head also use contiguous lanes to gather the selected F16
+cell vectors. `TS_GGML_CUDA_HC_PREFILL_NORM=0` and
+`TS_GGML_CUDA_QSA_PREFILL_COALESCED_KV=0` control these optimizations independently.
+
 With `--backend cuda`, the tensor executor uses the tiled QSA scorer when the
 CUDA graph image includes it and a prompt step has at least 32 rows and 512
 pooled keys, with four 128-wide index heads and four cells per pool. The scorer
 reuses FP32 queries and F16 pooled keys while preserving the FP32 accumulation
-order and causal mask. Set `TS_CUDA_QSA_PREFILL_TILED_SCORES=0` to use the
-original scorer.
+order and causal mask. On SM12x, prompt steps with at least 256 rows and
+4,096 pooled keys use 64-key tiles with eight-lane groups that preserve the
+same FP32 reduction tree. Set `TS_CUDA_QSA_PREFILL_WIDE_TILES=0` to retain
+32-key tiles or `TS_CUDA_QSA_PREFILL_TILED_SCORES=0` to use the original scorer.
 
 With an SM80-or-newer Direct CUDA graph image, set
 `TS_CUDA_QSA_PREFILL_PAIR=1` to share selected F16 K/V loads across two prompt
@@ -194,10 +204,14 @@ original gather.
 
 Direct CUDA reuses the selected expert order and gathered gate/up input in
 steps of at least 32 rows. On Blackwell, eligible NVFP4 expert projections
-batch the activation quantization and grouped TMA launches. Short expert
-runs keep their existing kernels and per-expert scales still apply at their
-original graph operations. `TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0` and
-`TS_CUDA_NVFP4_GROUPED_EXPERTS=0` disable the two paths independently.
+batch activation quantization and grouped TMA launches. Gate/up projections
+reuse the quantized input when they share the same gathered rows. Eligible
+medium expert products share split-K launches while preserving each product's
+reduction order. Per-expert scales apply at their original graph operations.
+`TS_CUDA_NVFP4_GROUPED_REUSE_INPUT=0` controls activation reuse and
+`TS_CUDA_NVFP4_GROUPED_SHORT=0` controls grouped split-K dispatch.
+`TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES=0` and `TS_CUDA_NVFP4_GROUPED_EXPERTS=0`
+control route reuse and grouped projections.
 
 On Apple Silicon, the MLX tensor executor can score `LightningIndexer` in
 FP32 on Metal. Published Qwen4 checkpoints use `--backend ggml_metal` for

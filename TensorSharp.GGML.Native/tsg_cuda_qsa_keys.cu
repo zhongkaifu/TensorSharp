@@ -261,6 +261,13 @@ namespace
         if (i < count) mask[i] = cells[i] < 0 ? 0xFC00 : 0x0000;
     }
 
+    __global__ void __launch_bounds__(TS_QSA_WARPS * 32) qsa_paired_coalesced_f16_d256(
+        const float* q, const half* keys, const half* values, const int* cells, const int* count,
+        float* out, int cap, int heads, int kv_heads, float scale, int stride, int rows)
+    {
+        ts_graph_qsa_attn_mma_f16_d256_impl<true, true>(q, keys, values, cells, count, out, cap, heads, kv_heads, scale, stride, rows);
+    }
+
     struct QsaArgs
     {
         struct Slot
@@ -452,10 +459,8 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
     else
     {
         GGML_ASSERT(desc->kind == TSG_CUDA_QSA_PREFILL_ATTN);
-        static const bool pair_prefill = [] {
-            const char* option = std::getenv("TS_GGML_CUDA_QSA_PREFILL_PAIR");
-            return option != nullptr && std::strcmp(option, "1") == 0;
-        }();
+        const char* pair_option = std::getenv("TS_GGML_CUDA_QSA_PREFILL_PAIR");
+        const bool pair_prefill = pair_option != nullptr && std::strcmp(pair_option, "1") == 0;
         const auto* q = static_cast<const float*>(dst->src[0]->data);
         const ggml_tensor* k = dst->src[1];
         const auto* keys = static_cast<const half*>(k->data);
@@ -468,9 +473,23 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
         const auto* count = cells + static_cast<int64_t>(rows) * cell_stride;
         auto* out = static_cast<float*>(dst->data);
         constexpr int threads = TS_QSA_WARPS * 32;
+        const int cc = ggml_cuda_info().devices[context->device].cc;
+        const char* coalesced_option = std::getenv("TS_GGML_CUDA_QSA_PREFILL_COALESCED_KV");
+        const bool coalesced = cc >= GGML_CUDA_CC_BLACKWELL && cc < GGML_CUDA_CC_BLACKWELL + 100
+            && heads == 8 * kv_heads && (coalesced_option == nullptr || std::strcmp(coalesced_option, "0") != 0);
         if (pair_prefill && heads == 8 * kv_heads)
-            ts_graph_qsa_attn_pair_f16_d256<<<dim3(kv_heads, (rows + 1) / 2), threads, 0, stream>>>(
-                q, keys, values, cells, count, out, cap, heads, kv_heads, desc->f0, cell_stride, rows);
+        {
+            const dim3 grid(kv_heads, (rows + 1) / 2);
+            if (coalesced)
+                qsa_paired_coalesced_f16_d256<<<grid, threads, 0, stream>>>(
+                    q, keys, values, cells, count, out, cap, heads, kv_heads, desc->f0, cell_stride, rows);
+            else
+                ts_graph_qsa_attn_pair_f16_d256<<<grid, threads, 0, stream>>>(
+                    q, keys, values, cells, count, out, cap, heads, kv_heads, desc->f0, cell_stride, rows);
+        }
+        else if (coalesced)
+            ts_graph_qsa_attn_coalesced_f16_d256<<<dim3(kv_heads, rows), threads, 0, stream>>>(
+                q, keys, values, cells, count, out, cap, heads, kv_heads, desc->f0, cell_stride);
         else
             ts_graph_qsa_attn_mma_f16_d256<<<dim3(kv_heads, rows), threads, 0, stream>>>(
                 q, keys, values, cells, count, out, cap, heads, kv_heads, desc->f0, cell_stride);
