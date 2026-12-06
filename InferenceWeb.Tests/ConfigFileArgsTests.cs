@@ -728,6 +728,7 @@ public class ConfigFileArgsTests : IDisposable
         using var environment = new NativeEnvScope();
         environment.Set("TS_SCHED_MAX_RUNNING_SEQS", configuredLimit);
         environment.Set("TS_KV_INITIAL_TOKENS", null);
+        environment.Set("TS_GGML_CUDA_PREFILL_CAUSAL_CONV", null);
 
         string[] args = ConfigFileArgs.Expand([
             "--config", Path.Combine(config, "qwen4-35b-a3b-cuda.json"),
@@ -738,6 +739,7 @@ public class ConfigFileArgsTests : IDisposable
         Assert.Contains("--continuous-batching", args);
         Assert.Equal("none", args[Array.IndexOf(args, "--mmproj") + 1]);
         Assert.Equal("512", Environment.GetEnvironmentVariable("TS_KV_INITIAL_TOKENS"));
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_PREFILL_CAUSAL_CONV"));
         Assert.Equal(configuredLimit, Environment.GetEnvironmentVariable("TS_SCHED_MAX_RUNNING_SEQS"));
         var scheduler = SchedulerConfig.FromEnvironment();
         Assert.Equal(configuredLimit == null ? SchedulerConfig.Default.MaxNumRunningSequences : 4,
