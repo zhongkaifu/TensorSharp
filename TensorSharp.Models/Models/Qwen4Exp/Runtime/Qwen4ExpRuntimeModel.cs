@@ -809,6 +809,7 @@ namespace TensorSharp.Models
             base.PrepareLoadedWeights();
             if ((UseCudaPackedHcDecode || _useCudaPackedHcVerify) && _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice)
                 PackCudaHyperConnectionInputs();
+            PrepareCudaQ6GreedyScreen();
             PleSpec p = Ple;
             for (int l = 0; l < Config.NumLayers; l++)
             {
@@ -816,6 +817,54 @@ namespace TensorSharp.Models
                 if (p.IsPle[l] && (_weights.ContainsKey(name) || _quantWeights.ContainsKey(name)))
                     _pleTapRows[l] = ReadPleTapRows(l);
             }
+        }
+
+        private const string Q6GreedyScreenWeight = "output_q6_greedy_screen.weight";
+        private bool _q6GreedyScreenPrepared;
+
+        private void PrepareCudaQ6GreedyScreen()
+        {
+            if (Environment.GetEnvironmentVariable("TS_GGML_CUDA_Q6_GREEDY_SCREEN") != "1"
+                || _backend != BackendType.GgmlCuda || !Mesh.IsSingleDevice || LayerSplitGroup != null
+                || LayerPlacement != null || AnyExpertLayerOffloaded() || BonsaiHadamard != null
+                || !_quantWeights.TryGetValue("output.weight", out var output) || !output.HasHostData
+                || output.GgmlType != (int)GgmlTensorType.Q6_K || output.Ne0 != 2048 || output.Ne1 != 248320
+                || output.Scale != 1f || _quantWeights.ContainsKey(Q6GreedyScreenWeight))
+                return;
+
+            long bytes = GgmlBasicOps.Q6GreedyScreenBytes();
+            if (bytes == 0) return;
+            IntPtr packed = IntPtr.Zero;
+            try
+            {
+                packed = QuantizedWeight.AllocateBuffer(bytes);
+                if (packed == IntPtr.Zero || !GgmlBasicOps.PackQ6GreedyScreen(output.Data, output.RawBytes, packed, bytes))
+                    return;
+                _quantWeights.Add(Q6GreedyScreenWeight, new QuantizedWeight(packed, bytes, (int)GgmlTensorType.I8, bytes, 1));
+                packed = IntPtr.Zero;
+                _q6GreedyScreenPrepared = true;
+            }
+            catch (OutOfMemoryException)
+            {
+                // The optional plane can be omitted while the original output weight remains usable.
+            }
+            finally
+            {
+                if (packed != IntPtr.Zero) QuantizedWeight.FreeBuffer(packed);
+            }
+        }
+
+        protected override bool TryEmitUnmaskedGreedyHead(GraphStep step, int logits, out int ids)
+        {
+            ids = -1;
+            if (!_q6GreedyScreenPrepared || !step.IsDecode || step.RecurrentSnapshots || step.Rows != 1
+                || step.Sequences != 1 || step.Rank >= 0 || StepAdapter != null || ProductTapPrefixesForTests != null
+                || _quantWeights[Q6GreedyScreenWeight].DevicePreloadTooLarge)
+                return false;
+            step.BeginFused(GraphFusion.Q6ScreenedGreedy, stackalloc[] { logits, step.Weight(Q6GreedyScreenWeight) });
+            ids = step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { 1, 1 });
+            step.EndFused(stackalloc[] { ids });
+            return true;
         }
 
         private void PackCudaHyperConnectionInputs()

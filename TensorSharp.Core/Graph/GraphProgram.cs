@@ -530,6 +530,9 @@ namespace TensorSharp.Graph
         /// <summary>The two packed gated-delta projections read the same input row. Inputs: F32 activation,
         /// Q5_K [QKV | gate] weights, and Q8_0 [beta | alpha] weights. Results: the two F32 products.</summary>
         SharedGdnDecodeProjections = 69,
+        /// <summary>Exact greedy selection over a Q6_K projection using a losslessly prepared screening plane.
+        /// Inputs: the ordinary logits node and the packed screening weights. Result: one I32 token ID.</summary>
+        Q6ScreenedGreedy = 70,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

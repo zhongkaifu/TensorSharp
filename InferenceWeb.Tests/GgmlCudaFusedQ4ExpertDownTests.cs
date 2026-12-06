@@ -16,6 +16,7 @@ namespace InferenceWeb.Tests;
 public sealed class GgmlCudaFusedQ4ExpertDownTests
 {
     private const string Flag = "TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN";
+    private const string GateUpFlag = "TS_GGML_CUDA_C1_IQ4_GATE_UP";
     private const int Inner = 512, Hidden = 2048, Experts = 256, Routes = 8;
     private const int Q4BlockBytes = 144;
 
@@ -78,16 +79,113 @@ public sealed class GgmlCudaFusedQ4ExpertDownTests
         }
     }
 
-    private static int[] Build(GgmlGraph graph, int rows, int idsPitch, nint expertBytes, long expertSize, nint outputBuffer, bool lowered)
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public unsafe void Iq4GateUpMatchesGgmlBeforeOrderedReduction(int rows)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        CudaDevice device = CudaDevice.GetDevice(0);
+        bool expectFusion = CudaDevice.GetDeviceCount() == 1 && device.ComputeCapabilityMajor == 12
+            && device.ComputeCapabilityMinor == 0;
+        using var env = new NativeEnvScope();
+        var rng = new Random(3269);
+        const int iq4BlockBytes = 136, idsPitch = Experts;
+
+        byte[] MakeWeights(int blocks, int blockBytes, bool secondScale)
+        {
+            var data = new byte[blocks * blockBytes];
+            rng.NextBytes(data);
+            for (int block = 0; block < blocks; block++)
+            {
+                WriteScale(data, block * blockBytes, (System.Half)(0.000007f * (1 + block % 13)));
+                if (secondScale) WriteScale(data, block * blockBytes + sizeof(ushort), (System.Half)(0.000009f * (1 + block % 5)));
+            }
+            return data;
+        }
+
+        byte[] gate = MakeWeights(Hidden / 256 * Inner * Experts, iq4BlockBytes, false);
+        byte[] up = MakeWeights(Hidden / 256 * Inner * Experts, iq4BlockBytes, false);
+        byte[] down = MakeWeights(Inner / 256 * Hidden * Experts, Q4BlockBytes, true);
+        var activation = new float[Hidden * rows];
+        var ids = new int[idsPitch * rows];
+        var routingWeights = new float[Routes * rows];
+        var expected = new float[Hidden * rows];
+        var actual = new float[expected.Length];
+        fixed (byte* gateData = gate, upData = up, downData = down)
+        fixed (int* selection = ids)
+        fixed (float* x = activation, routeInput = routingWeights, referenceResult = expected, result = actual)
+        {
+            nint gateKey = (nint)gateData, upKey = (nint)upData, downKey = (nint)downData;
+            try
+            {
+                using var reference = new GgmlGraph(128, replayable: true);
+                using var candidate = new GgmlGraph(128, replayable: true);
+                env.Set(Flag, "1");
+                env.Set(GateUpFlag, "0");
+                int[] referenceInputs = Build(reference, rows, idsPitch, downKey, down.LongLength, (nint)referenceResult, expectFusion,
+                    gateKey, upKey, gate.LongLength);
+                env.Set(GateUpFlag, "1");
+                int[] candidateInputs = Build(candidate, rows, idsPitch, downKey, down.LongLength, (nint)result, expectFusion,
+                    gateKey, upKey, gate.LongLength);
+                nint[] pointers = [(nint)x, (nint)selection, (nint)routeInput];
+                long[] bytes = [activation.LongLength * sizeof(float), ids.LongLength * sizeof(int), routingWeights.LongLength * sizeof(float)];
+                for (int replay = 0; replay < 4; replay++)
+                {
+                    for (int i = 0; i < activation.Length; i++) activation[i] = rng.NextSingle() - 0.5f;
+                    Array.Clear(activation, replay * 32, 32);
+                    activation[replay * 32] = -0.0f;
+                    Array.Fill(ids, -1);
+                    for (int token = 0; token < rows; token++)
+                        for (int route = 0; route < Routes; route++)
+                        {
+                            ids[token * idsPitch + route] = (route + replay * 51 + token * 4) % Experts;
+                            routingWeights[token * Routes + route] = rng.NextSingle() / Routes;
+                        }
+                    Assert.True(reference.Run(referenceInputs, pointers, bytes), GgmlBasicOps.LastNativeError());
+                    Assert.True(candidate.Run(candidateInputs, pointers, bytes), GgmlBasicOps.LastNativeError());
+                    Assert.True(MemoryMarshal.AsBytes(expected.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(actual.AsSpan())),
+                        $"IQ4_XS gate/up changed the ordered expert output at width {rows}, replay {replay}.");
+                    if (replay == 0)
+                        Assert.Equal(expectFusion && rows == 1 ? 1L : 0L, reference.Census()[1] - candidate.Census()[1]);
+                }
+            }
+            finally
+            {
+                GgmlBasicOps.InvalidateHostBuffer(gateKey);
+                GgmlBasicOps.InvalidateHostBuffer(upKey);
+                GgmlBasicOps.InvalidateHostBuffer(downKey);
+            }
+        }
+    }
+
+    private static int[] Build(GgmlGraph graph, int rows, int idsPitch, nint expertBytes, long expertSize, nint outputBuffer, bool lowered,
+        nint gateKey = 0, nint upKey = 0, long gateUpBytes = 0)
     {
         graph.MarkBackendFusions();
-        int gate = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [Inner, Routes, rows], 0, Inner * Routes * rows * sizeof(float));
-        int up = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [Inner, Routes, rows], 0, Inner * Routes * rows * sizeof(float));
         int idInput = graph.Leaf(GgmlLeafRole.Input, GgmlType.I32, [idsPitch, rows], 0, idsPitch * rows * sizeof(int));
         int ids = graph.Op(GgmlGraphOp.View, [idInput], [2, Routes, rows, 1, 1, idsPitch * sizeof(int), 0, 0, 0]);
         int weights = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [1, Routes, rows], 0, Routes * rows * sizeof(float));
         int experts = graph.Leaf(GgmlLeafRole.Weight, (int)GgmlTensorType.Q4_K, [Inner, Hidden, Experts], expertBytes, expertSize);
-        int activation = graph.Op(GgmlGraphOp.SwigluSplit, gate, up);
+        int activation;
+        int[] inputNodes;
+        if (gateKey != 0)
+        {
+            int x = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [Hidden, 1, rows], 0, Hidden * rows * sizeof(float));
+            int gateStack = graph.Leaf(GgmlLeafRole.Weight, (int)GgmlTensorType.IQ4_XS, [Hidden, Inner, Experts], gateKey, gateUpBytes);
+            int upStack = graph.Leaf(GgmlLeafRole.Weight, (int)GgmlTensorType.IQ4_XS, [Hidden, Inner, Experts], upKey, gateUpBytes);
+            int projectedGate = graph.Op(GgmlGraphOp.MulMatId, gateStack, x, ids);
+            int projectedUp = graph.Op(GgmlGraphOp.MulMatId, upStack, x, ids);
+            activation = graph.Op(GgmlGraphOp.SwigluSplit, projectedGate, projectedUp);
+            inputNodes = [x, idInput, weights];
+        }
+        else
+        {
+            int gate = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [Inner, Routes, rows], 0, Inner * Routes * rows * sizeof(float));
+            int up = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [Inner, Routes, rows], 0, Inner * Routes * rows * sizeof(float));
+            activation = graph.Op(GgmlGraphOp.SwigluSplit, gate, up);
+            inputNodes = [gate, up, idInput, weights];
+        }
         int down = graph.Op(GgmlGraphOp.MulMatId, experts, activation, ids);
         Assert.Equal(lowered, graph.FusedBegin((int)GraphFusion.MoeWeightedReduce, [down, weights], [1], []));
         int weighted = graph.Op(GgmlGraphOp.Mul, down, weights);
@@ -105,7 +203,7 @@ public sealed class GgmlCudaFusedQ4ExpertDownTests
         int output = graph.Op(GgmlGraphOp.Cont, sum);
         graph.FusedEnd([output]);
         graph.Output(output, outputBuffer, Hidden * rows * sizeof(float));
-        return [gate, up, idInput, weights];
+        return inputNodes;
     }
 
     private static void FillInputs(float[] gate, float[] up, int[] ids, float[] weights, int rows, int idsPitch, Random rng, int replay)

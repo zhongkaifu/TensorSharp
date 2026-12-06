@@ -2565,9 +2565,19 @@ namespace TensorSharp.Models
         private int GreedyHead(GraphStep step, int logits, GraphRequest request)
         {
             if (request.Suppression is not { } suppression)
+            {
+                if (request.LogitRows == null && TryEmitUnmaskedGreedyHead(step, logits, out int screened))
+                    return screened;
                 return step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { 1, 1 });
+            }
             step.Mix(unchecked((long)suppression.Digest));
             return step.Op(GraphOp.TopK, stackalloc[] { logits, step.ConstantInputF32(suppression.Mask, Config.VocabSize) }, stackalloc long[] { 1, 1 });
+        }
+
+        protected virtual bool TryEmitUnmaskedGreedyHead(GraphStep step, int logits, out int ids)
+        {
+            ids = -1;
+            return false;
         }
 
         /// <summary>What one per-rank step traces on a stage's tensor-parallel group: decoder layers [<see cref="From"/>,

@@ -45,6 +45,7 @@
 #include "tsg_shared_expert_overlap.h"
 #include "tsg_cuda_hc_read.h"
 #include "tsg_gdn_shared_projection.h"
+#include "tsg_cuda_q6_greedy_screen.h"
 #include "tsg_decode_attention.h"
 #include "tsg_qsa_keys.h"
 #include "tsg_kv_store_batch.h"
@@ -230,6 +231,7 @@ namespace
         FUSED_DFLASH_SELECTOR_TOP16 = 66,           // GraphFusion.DFlashSelectorTop16
         FUSED_HC_THIN_Q6_UP = 68,                  // GraphFusion.HcThinQ6Up
         FUSED_SHARED_GDN_DECODE_PROJECTIONS = 69,  // GraphFusion.SharedGdnDecodeProjections
+        FUSED_Q6_SCREENED_GREEDY = 70,            // GraphFusion.Q6ScreenedGreedy
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
@@ -1903,7 +1905,13 @@ namespace
             || !ggml_is_contiguous(pos) || ggml_nelements(pos) != q->ne[2] || ip[6] < 1 || ip[6] > 65535
             || ip[5] % ip[6] != 0 || ip[5] / ip[6] > 16)
             return;
-        if (indexed_decode && (ip[2] < 8192 || ip[5] / ip[6] != 8)) return;
+        if (indexed_decode)
+        {
+            // Shorter windows can benefit from avoiding the dense mask and pooled-key copy too.
+            const char* short_window = ip[2] < 8192 ? std::getenv("TS_GGML_CUDA_QSA_SHORT_DECODE_WINDOW") : nullptr;
+            const int minimum_window = short_window != nullptr && std::strcmp(short_window, "1") == 0 ? 4096 : 8192;
+            if (ip[2] < minimum_window || ip[5] / ip[6] != 8) return;
+        }
         for (const ggml_tensor* cache : {k, v})
             if (cache == nullptr || cache->type != GGML_TYPE_F16 || !ggml_is_contiguous(cache) || cache->view_offs % 16 != 0
                 || cache->ne[0] != 256 || cache->ne[1] < ip[2] || cache->ne[1] > INT_MAX
@@ -2505,6 +2513,44 @@ namespace
         return true;
     }
 
+    bool try_serve_q6_screened_greedy(TsgGraph* g, int kind, const int* s, int ns, int nip, int nfp,
+                                     std::vector<ggml_tensor*>& results)
+    {
+        constexpr int hidden = 2048, vocabulary = 248320, screened_kind = 127;
+        if (kind != FUSED_Q6_SCREENED_GREEDY || ns != 2 || nip != 0 || nfp != 0 || g_backend_type != BACKEND_TYPE_CUDA
+            || !g->replayable || g->wide_token_products || row_invariant_decode() || !g->host_moe.empty() || !g->tp_partials.empty()
+            || tsg::g_device_count.load(std::memory_order_relaxed) != 1 || inkling_backend() == nullptr
+            || !tsg_cuda_q6_greedy_screen_supported(graph_backend(g))) return false;
+        const char* enabled = std::getenv("TS_GGML_CUDA_Q6_GREEDY_SCREEN");
+        if (enabled == nullptr || std::strcmp(enabled, "1") != 0) return false;
+
+        auto* logits = node_at(g, s[0]);
+        auto* packed = node_at(g, s[1]);
+        if (!f32_contiguous(logits) || logits->op != GGML_OP_MUL_MAT || logits->ne[0] != vocabulary
+            || ggml_nelements(logits) != vocabulary || ggml_get_op_params_i32(logits, 1) != GGML_HINT_NONE
+            || ggml_prec_get_acc(logits) != GGML_PREC_UNDEFINED || ggml_prec_get_src(logits, 1) != GGML_PREC_UNDEFINED
+            || packed == nullptr || packed->type != GGML_TYPE_I8 || !ggml_is_contiguous(packed)
+            || ggml_nbytes(packed) != tsg_cuda_q6_greedy_screen_bytes()) return false;
+        auto* weight = logits->src[0];
+        auto* activation = logits->src[1];
+        const auto resident_weight = [&](const ggml_tensor* tensor) {
+            const Leaf* leaf = leaf_of(g, tensor);
+            return leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only;
+        };
+        if (weight == nullptr || weight->type != GGML_TYPE_Q6_K || !ggml_is_contiguous(weight)
+            || weight->ne[0] != hidden || weight->ne[1] != vocabulary || weight->ne[2] != 1 || weight->ne[3] != 1
+            || !f32_contiguous(activation) || activation->ne[0] != hidden || ggml_nelements(activation) != hidden
+            || !resident_weight(weight) || !resident_weight(packed)
+            || !tsg_cuda_q6_greedy_screen_supported(graph_backend(g), weight, activation)) return false;
+
+        auto* out = inkling_node(g, screened_kind, GGML_TYPE_I32, tsg_cuda_q6_greedy_screen_slots(), 1, 1, 1,
+            {weight, activation, packed});
+        ggml_set_name(out, "tsg_q6_screened_greedy");
+        g->inkling_descs.back().cuda_compute = tsg_cuda_q6_greedy_screen_compute;
+        results = { ggml_view_2d(g->ctx, out, 1, 1, sizeof(std::int32_t), 0) };
+        return true;
+    }
+
     bool try_serve_hc_thin_q6_up(TsgGraph* g, int kind, const int* s, int ns, int nip, int nfp,
                                  std::vector<ggml_tensor*>& results)
     {
@@ -2792,6 +2838,40 @@ namespace
         Leaf* leaf = leaf_of(g, experts);
         if (leaf == nullptr || leaf->role != LEAF_WEIGHT || leaf->host_only || inkling_backend() == nullptr ||
             !supports(graph_backend(g), experts, input, ids)) return false;
+
+        auto default_product = [](const ggml_tensor* product) {
+            return ggml_get_op_params_i32(product, 1) == GGML_HINT_NONE && ggml_prec_get_acc(product) == GGML_PREC_UNDEFINED
+                && ggml_prec_get_src(product, 1) == GGML_PREC_UNDEFINED;
+        };
+        const char* gate_up_enabled = std::getenv("TS_GGML_CUDA_C1_IQ4_GATE_UP");
+        if (rows == 1 && gate_up_enabled != nullptr && std::strcmp(gate_up_enabled, "1") == 0
+            && ggml_get_op_params_i32(input, 1) == 0 && default_product(down))
+        {
+            auto matches_projection = [&](ggml_tensor* product) {
+                if (!f32_contiguous(product) || product->op != GGML_OP_MUL_MAT_ID || product->src[2] != ids
+                    || !ggml_are_same_shape(product, input) || !default_product(product)) return false;
+                auto* stack = product->src[0];
+                if (stack == nullptr || stack->type != GGML_TYPE_IQ4_XS || !ggml_is_contiguous(stack)
+                    || stack->ne[0] != hidden || stack->ne[1] != inner || stack->ne[2] != expert_count || stack->ne[3] != 1)
+                    return false;
+                const Leaf* weights_leaf = leaf_of(g, stack);
+                return weights_leaf != nullptr && weights_leaf->role == LEAF_WEIGHT && !weights_leaf->host_only;
+            };
+            auto* gate = input->src[0];
+            auto* up = input->src[1];
+            if (matches_projection(gate) && matches_projection(up) && gate->src[1] == up->src[1])
+            {
+                auto* activation = gate->src[1];
+                if (f32_contiguous(activation) && activation->ne[0] == hidden && ggml_nelements(activation) == hidden)
+                {
+                    auto* q8 = inkling_node(g, quantize_kind, GGML_TYPE_I8, hidden / q8_values * q8_bytes, 1, 1, 1, { activation });
+                    g->inkling_descs.back().cuda_compute = quantize;
+                    input = inkling_node(g, c1_gate_up_kind, GGML_TYPE_F32, inner, routes, 1, 1,
+                        { gate->src[0], up->src[0], q8, ids });
+                    g->inkling_descs.back().cuda_compute = gate_up;
+                }
+            }
+        }
 
         auto* quantized = inkling_node(g, quantize_kind, GGML_TYPE_I8, scratch_bytes(rows), 1, 1, 1, { input });
         g->inkling_descs.back().cuda_compute = quantize;
@@ -5444,6 +5524,28 @@ extern "C" void TSGgml_GraphReleaseDeviceIo()
     g_device_io.clear();
 }
 
+TSG_EXPORT std::int64_t TSGgml_Q6GreedyScreenBytes()
+{
+#if defined(TSG_GGML_USE_CUDA)
+    if (g_backend_type == BACKEND_TYPE_CUDA && tsg::g_device_count.load(std::memory_order_relaxed) == 1
+        && ensure_backend() && tsg_cuda_q6_greedy_screen_supported(g_backend))
+        return static_cast<std::int64_t>(tsg_cuda_q6_greedy_screen_bytes());
+#endif
+    return 0;
+}
+
+TSG_EXPORT int TSGgml_Q6GreedyScreenPack(const void* raw, std::int64_t raw_bytes, void* packed, std::int64_t packed_bytes)
+{
+#if defined(TSG_GGML_USE_CUDA)
+    if (raw_bytes > 0 && packed_bytes > 0)
+        return tsg_cuda_q6_greedy_screen_pack(raw, static_cast<std::size_t>(raw_bytes), packed,
+            static_cast<std::size_t>(packed_bytes)) ? 1 : 0;
+#else
+    (void) raw; (void) raw_bytes; (void) packed; (void) packed_bytes;
+#endif
+    return 0;
+}
+
 // A fused region of GraphFusion `kind` over `srcs` begins: 1 when a device operation computes it (its ops, effects and
 // aliases up to the matching TSGgml_GraphFusedEnd are then numbered but not built), 2 when the backend lowers it to graph
 // nodes of its own (GraphFusion.DitAttention: the ops are numbered but not built either), 0 when its ops are built. A
@@ -5478,6 +5580,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_prefill_row_join(g, kind, srcs, nsrc, nip, nfp, in_graph)
             || try_serve_gdn_output_norm(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_dflash_selector_top16(g, kind, srcs, nsrc, nip, nfp, in_graph)
+            || try_serve_q6_screened_greedy(g, kind, srcs, nsrc, nip, nfp, in_graph)
             || try_serve_q4_expert_down(g, kind, srcs, nsrc, ip, nip, nfp, in_graph)
             || try_serve_ple_uva(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_ple_conv(g, kind, srcs, nsrc, ip, nip, in_graph)

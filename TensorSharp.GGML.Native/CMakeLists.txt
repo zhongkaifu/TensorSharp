@@ -477,6 +477,7 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
             PROPERTIES COMPILE_OPTIONS "-Xcompiler=/Zc:preprocessor")
     endif()
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_greedy_head.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q6_greedy_screen.cu)
     # MiniMax-H3's wide Q4_K projections on cuBLAS BF16 (tsg_cuda_q4k_gemm.cu).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q4k_gemm.cu)
     # MiniMax-H3's fused DiT stages: attention prep, modulation, gated residual (tsg_cuda_h3_fused.cu).
