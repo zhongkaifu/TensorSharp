@@ -13,6 +13,7 @@ namespace tsg_hc_read
     constexpr int scatter_kind = 97;
     constexpr int up_gemv_kind = 114;
     constexpr int prefill_norm_kind = 120;
+    constexpr int thin_q6_up_kind = 124;
     constexpr int hidden = 2048;
     constexpr int groups = 4;
     constexpr int rank = 256;
@@ -41,5 +42,7 @@ namespace tsg_hc_read
     constexpr int scatter_buffer_floats = scatter_norm_offset + max_rows * width / 2;
 
     bool supported(ggml_backend_t backend);
+    bool thin_q6_up_supported(ggml_backend_t backend);
+    int thin_q6_up_floats(int tokens);
     void compute(ggml_tensor* dst, ggml_backend_t backend);
 }

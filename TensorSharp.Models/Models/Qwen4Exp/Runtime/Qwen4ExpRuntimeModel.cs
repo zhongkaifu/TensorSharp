@@ -59,6 +59,8 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_Q4E_PACKED_GGUF_PLE") == "1";
         private static readonly bool UseCudaPackedHcDecode =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_HC_DECODE") == "1";
+        private readonly bool _cudaThinQ6HcUp = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_THIN_Q6_HC_UP") == "1";
+        private readonly bool _cudaThinQ6HcUpBatched = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_THIN_Q6_HC_UP_BATCHED") == "1";
         private readonly bool _useCudaPackedHcVerify =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_HC_VERIFY") == "1";
 
@@ -562,7 +564,13 @@ namespace TensorSharp.Models
             else
                 downProduct = step.MatMul(down, xn);
             int lo = step.Op(GraphOp.Silu, step.Op(GraphOp.Scale, stackalloc[] { downProduct }, default, stackalloc[] { 1f / hc }));
+            bool thinQ6 = (rows == 1 ? _cudaThinQ6HcUp : (rows is 2 or 4) && _cudaThinQ6HcUpBatched)
+                && _backend == BackendType.GgmlCuda && CanUseHcDecodeRegion(step)
+                && Mesh.IsSingleDevice && LayerSplitGroup == null && LayerPlacement == null && BonsaiHadamard == null
+                && StepAdapter == null && ProductTapPrefixesForTests == null && Unscaled(up);
+            if (thinQ6) step.BeginFused(GraphFusion.HcThinQ6Up, stackalloc[] { lo, step.Weight(up) });
             int gates = step.MatMul(up, lo);
+            if (thinQ6) step.EndFused(stackalloc[] { gates });
             // A prompt chunk's block read mixes in one region a backend may run as one kernel (GraphFusion.HcMix: Metal's,
             // where the whole read cannot run fused); the output mixer's stays ops on Metal's prompt kernels, as
             // Qwen4ExpModel ran it (ip[2] = 1: lowered, never served). On the GGML backends every width's mix is one

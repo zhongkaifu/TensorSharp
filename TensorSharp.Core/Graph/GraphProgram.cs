@@ -524,6 +524,12 @@ namespace TensorSharp.Graph
         /// <summary>Largest 16 DFlash2 selector logits per row in descending radix order, then ascending token ID.
         /// Input: F32 logits [vocabulary, rows]. Result: I32 token IDs [16, rows].</summary>
         DFlashSelectorTop16 = 66,
+        /// <summary>Hyper-connection up projection for one, two, or four rows. Inputs: F32 low-rank activation and Q6_K matrix.
+        /// Result: F32 projected gates.</summary>
+        HcThinQ6Up = 68,
+        /// <summary>The two packed gated-delta projections read the same input row. Inputs: F32 activation,
+        /// Q5_K [QKV | gate] weights, and Q8_0 [beta | alpha] weights. Results: the two F32 products.</summary>
+        SharedGdnDecodeProjections = 69,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

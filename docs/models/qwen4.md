@@ -405,7 +405,7 @@ media. The CLI accepts `--image`; the HTTP APIs accept image content parts and
 `video_url` sampled into frames. This model has no audio input or image/video
 generation path.
 
-Three startup options optimize ordinary GGUF decode on the tested Blackwell CUDA
+These startup options optimize ordinary GGUF decode on the tested Blackwell CUDA
 configuration. `TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` runs the Q8_0 shared expert
 alongside routed expert work in single-row decode with resident experts on one GPU.
 `TS_Q4E_CUDA_PACKED_HC_DECODE=1` keeps adjacent Q8_0
@@ -416,17 +416,41 @@ Q5_K QKV/gate rows and Q8_0 beta/alpha rows into two products for single-row
 decode. Both packing options keep the original quantized bytes. Other step
 shapes compute the separate products from the same weight binding.
 
+`TS_Q4E_CUDA_THIN_Q6_HC_UP=1` lets the GGML CUDA executor process two output
+rows per warp in each qualifying single-row Q6_K hyper-connection up projection
+on SM120. It uses the original Q8_1 activation quantization and Q6_K dot product.
+`TS_Q4E_CUDA_THIN_Q6_HC_UP_BATCHED=1` selects the two- or four-row kernels
+that reuse the same Q6_K weights across the decode rows.
+`TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN=1` lets the executor fuse a resident Q4_K
+routed-expert down projection with its ordered reduction on SM120 for one or two
+decode rows. It preserves the original MMVQ quantization and expert sum order.
+
+`TS_Q4E_CUDA_SHARE_GDN_ACTIVATION=1` lets a compatible packed Q5_K QKV/gate
+projection and packed Q8_0 beta/alpha projection share one Q8_1 activation.
+It requires packed recurrent projections and one decode row on SM120. The
+shared activation is an independent option for measuring this projection shape.
+`TS_GGML_CUDA_CAPTURE_BATCHED_DECODE=1` requests whole-forward capture for
+eligible one-token-per-request CUDA batches. Capture uses the warmed plan's
+actual KV and recurrent-state bindings. It is independent of the decode overlay.
+
 With UD-IQ4_XS on an RTX PRO 4000 Blackwell, switching the shared-expert and
 hyper-connection options on and off
 in both orders increased single-stream decode by 5.4–5.7% at 87 input tokens
-and 4.9% at 4,119. The fixed output prefixes matched in all 12 pairs. The command
-below also enables the Gated DeltaNet option for ordinary text decoding.
+and 4.9% at 4,119. The fixed output prefixes matched in all 12 pairs. The
+[ordinary decode overlay](../../config/local/qwen4-35b-a3b-cuda-plain-decode.json)
+enables the packed projections, shared-expert overlap and shape-specific kernels
+for GGUF inference. The earlier single-row kernels and packing changes raised
+decode from 105.9 to 116.3 tok/s at 4K input and from 102.3 to 110.4 tok/s at
+64K input in paired F16 KV runs with 512 output tokens. Each pair produced
+identical output bytes.
+With 4K input and 128 output tokens, adding the C1/C2 routed-expert kernel and
+the batch-specific Q6_K kernels raised C2 decode from 88.9 to 93.4 tok/s per
+stream. The median four-request decode step fell from 15.5 to 14.9 ms.
 
 ```bash
-TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1 TS_Q4E_CUDA_PACKED_HC_DECODE=1 \
-TS_Q4E_CUDA_PACKED_GDN_DECODE=1 \
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
-  --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
+  --config config/qwen4-35b-a3b-cuda.json \
+  --config config/local/qwen4-35b-a3b-cuda-plain-decode.json --no-spec --mmproj none
 ```
 
 The CUDA DFlash2 preset can also use opt-in execution changes.

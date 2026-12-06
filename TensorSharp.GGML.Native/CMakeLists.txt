@@ -462,9 +462,10 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_inkling_fused.cu tsg_cuda_graph_keys.cu)
     # A gated delta-net layer's decode step over several sequences (tsg_cuda_gdn_batch.cu), launched the same way.
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_gdn_batch.cu tsg_cuda_ple_uva.cu tsg_cuda_byte_lookup.cu)
-    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_gdn_prefill.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_gdn_prefill.cu tsg_cuda_gdn_shared_projection.cu)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_shared_expert_overlap.cu)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_hc_read.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q4_expert_down.cu)
     # ggml-cuda's graph table as ggml-cuda sees it (its directory alone defines GGML_CUDA_USE_GRAPHS; GGML_CUDA_GRAPHS is on).
     set_source_files_properties(tsg_cuda_graph_keys.cu PROPERTIES COMPILE_DEFINITIONS GGML_CUDA_USE_GRAPHS)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_decode_attention.cu)

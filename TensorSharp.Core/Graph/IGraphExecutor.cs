@@ -261,13 +261,17 @@ namespace TensorSharp.Graph
         /// bits vary. Set around a draft step's runs, its recordings' included.</summary>
         bool Drafting { get => false; set { } }
 
+        /// <summary>A decode-shaped step forwards one token per live request. An executor may choose a whole-forward
+        /// replay if it can retain the program's exact state bindings.</summary>
+        bool BatchedTokenDecode { get => false; set { } }
+
         /// <summary>The sequences of the steps run now (0: not said). Set around a step's runs, its recordings' included: an
         /// executor whose row-invariant products cost more past a few rows keeps them for the rows of one sequence's window
         /// (several sequences' rows past them take its multi-row products, as they did before).</summary>
         int StepSequences { get => 0; set { } }
 
-        /// <summary>The run attributes in effect (<see cref="Drafting"/>, <see cref="StepSequences"/>) as one value.</summary>
-        GraphRunContext RunContext => new(Drafting, StepSequences);
+        /// <summary>The run attributes in effect as one value.</summary>
+        GraphRunContext RunContext => new(Drafting, StepSequences) { BatchedTokenDecode = BatchedTokenDecode };
 
         /// <summary>Runs the steps of the returned scope under <paramref name="context"/> and restores the context before it when
         /// the scope ends (D07: an explicit, immutable run context instead of each caller setting and restoring the
@@ -277,6 +281,7 @@ namespace TensorSharp.Graph
             GraphRunContext previous = RunContext;
             Drafting = context.Drafting;
             StepSequences = context.StepSequences;
+            BatchedTokenDecode = context.BatchedTokenDecode;
             return new GraphRunScope(this, previous);
         }
     }
@@ -284,7 +289,10 @@ namespace TensorSharp.Graph
     /// <summary>The attributes of the steps an executor runs now (D07): whether they are a drafter's
     /// (<see cref="IGraphExecutor.Drafting"/>) and how many sequences they carry (<see cref="IGraphExecutor.StepSequences"/>,
     /// 0: not said). Immutable; entered for a scope with <see cref="IGraphExecutor.EnterRun"/>.</summary>
-    public readonly record struct GraphRunContext(bool Drafting, int StepSequences);
+    public readonly record struct GraphRunContext(bool Drafting, int StepSequences)
+    {
+        public bool BatchedTokenDecode { get; init; }
+    }
 
     /// <summary>The scope of a <see cref="GraphRunContext"/> (<see cref="IGraphExecutor.EnterRun"/>): disposing it restores the
     /// context that was in effect before.</summary>
@@ -304,6 +312,7 @@ namespace TensorSharp.Graph
             if (_executor == null) return;
             _executor.Drafting = _previous.Drafting;
             _executor.StepSequences = _previous.StepSequences;
+            _executor.BatchedTokenDecode = _previous.BatchedTokenDecode;
         }
     }
 

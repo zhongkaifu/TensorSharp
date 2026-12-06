@@ -36,6 +36,10 @@ namespace TensorSharp.GGML
         private readonly bool _hcRead;
         private readonly bool _hcPipeline;
         private readonly bool _hcPrefillNorm;
+        private readonly bool _captureBatchedDecode;
+
+        /// <inheritdoc cref="IGraphExecutor.BatchedTokenDecode"/>
+        public bool BatchedTokenDecode { get; set; }
 
         [ModuleInitializer]
         internal static void Register()
@@ -101,6 +105,7 @@ namespace TensorSharp.GGML
                 _hcRead = CudaFeatureEnabled("HC_READ");
                 _hcPipeline = CudaFeatureEnabled("HC_PIPELINE");
                 _hcPrefillNorm = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_PREFILL_NORM") != "0";
+                _captureBatchedDecode = Environment.GetEnvironmentVariable("TS_GGML_CUDA_CAPTURE_BATCHED_DECODE") == "1";
             }
             Capabilities = new GraphCapabilities
             {
@@ -321,7 +326,8 @@ namespace TensorSharp.GGML
         {
             ArgumentNullException.ThrowIfNull(program);
             int maxNodes = Math.Max(1024, program.NodeCount + 64);
-            var g = new GgmlGraph(maxNodes, program.Replayable, program.Reorder && Capabilities.ConcurrencyReorder);
+            bool wholeCudaReplay = _captureBatchedDecode && BatchedTokenDecode && program.Replayable && !ranked;
+            var g = new GgmlGraph(maxNodes, program.Replayable, program.Reorder && Capabilities.ConcurrencyReorder, wholeCudaReplay);
             var outputs = new List<float[]>();
             var pins = new List<GCHandle>();
             int served = 0, lowered = 0;

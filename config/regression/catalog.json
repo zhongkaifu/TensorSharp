@@ -214,6 +214,7 @@
         "qwen3.8-flash-next-ud-q2_k_xl",
         "qwen4-35b-a3b",
         "qwen4-35b-a3b-cuda",
+        "qwen4-35b-a3b-cuda-plain-decode",
         "qwen4-35b-a3b-cuda-dflash2",
         "qwen4-35b-a3b-cuda-dflash2-long-context",
         "qwen4-35b-a3b-blackwell-nvfp4",
@@ -4474,6 +4475,27 @@
       },
       "notes": [
         "unsloth UD-IQ4_XS (pinned 85a51187), every expert on one 24 GB GPU. RTX A5000, 2026-12-04: decode 104 tok/s after 512 prompt tokens, 465 tok/s for 16 streams in all; files of the same sizes downloaded from main the day before."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-cuda-plain-decode",
+      "config": "config/local/qwen4-35b-a3b-cuda-plain-decode.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "requires_configs": ["config/qwen4-35b-a3b-cuda.json"],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-cuda-plain-decode.json",
+        "docs/models/qwen4.md",
+        "eng/validation/qwen4/long_context.py"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Apply after the Qwen4 CUDA model preset for ordinary GGUF text decode. The overlay enables packed projections, shared-expert overlap, and shape-specific SM120 projection and routed-expert kernels.",
+        "The inventory records the profile without scheduling automatic model qualification."
       ],
       "status": "configured"
     },

@@ -400,6 +400,7 @@ namespace TensorSharp.Models
             /// the prompt entry points (<see cref="PromptStep"/>), never for a verify window, a re-forward of generated rows or
             /// a draft step.</summary>
             public bool PromptChunks { get; init; }
+            public bool BatchedTokenDecode { get; init; }
             public PackedPromptEmbedding PackedEmbedding { get; init; }
 
             /// <summary>What the request changes in the emitted program (a streamed step's template key).</summary>
@@ -1484,6 +1485,10 @@ namespace TensorSharp.Models
                 LastRowLogits = wantLogits, GreedyIds = greedy, Suppression = greedy ? _greedySuppressed : null, LogitRows = logitRows,
                 PositionTable = positionTable, FollowDraft = follow, DraftRows = draftRows,
                 FollowDFlash = dflash, LastRowHidden = wantHidden, PromptChunks = MarksPromptChunks(prompt, counts),
+                // The slot forward also serves prompt tails, which use the same decode-shaped graph for one row.
+                BatchedTokenDecode = wantLogits && follow == DraftFollow.None && dflash == null && positionTable == null
+                    && counts.Length >= 2 && Array.TrueForAll(counts, static count => count == 1)
+                    && Array.TrueForAll(starts, static start => start > 0),
                 PackedEmbedding = packedEmbedding,
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, starts, request, out GraphResult result))
@@ -1584,7 +1589,8 @@ namespace TensorSharp.Models
             {
                 graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
                     step => EmitStep(step, hidden, request), out outputs, out owned, shape: request.Shape,
-                    advanceHidden: request.PositionTable == null ? hidden : null, followDFlash: request.FollowDFlash);
+                    advanceHidden: request.PositionTable == null ? hidden : null, followDFlash: request.FollowDFlash,
+                    batchedTokenDecode: request.BatchedTokenDecode);
             }
             catch (InvalidOperationException ex) when (request.PackedEmbedding != null && IsGraphAllocationFailure(ex))
             {
@@ -1886,14 +1892,15 @@ namespace TensorSharp.Models
         private protected CachedGraph RunTraced(int rows, Slot[] slots, int[] first, int[] counts, int[] starts, bool replayable,
             bool snapshots, int attentionFloor, Func<GraphStep, StepOutputs> emit, out StepOutputs outputs, out bool owned,
             bool deviceOutputs = false, string shape = null, Tensor advanceHidden = null, Tensor[] advanceInputs = null,
-            int[] attentionFloors = null, DFlashFollowPlan followDFlash = null)
+            int[] attentionFloors = null, DFlashFollowPlan followDFlash = null, bool batchedTokenDecode = false)
         {
             // The rows from each start on are written: the checkpoints sharing them past it go first (StandardDecoderModel.RowShares.cs).
             PrepareWrites(slots, starts);
             // A drafter's steps (IGraphExecutor.Drafting): its proposals are verified, so its products may take kernels whose
             // last bits vary (the direct engines ran their drafters' Q4_K products on the int8 tensor cores).
             using (GraphExecutor.EnterRun(new GraphRunContext(
-                       Drafting: shape != null && shape.StartsWith(DraftShapePrefix, StringComparison.Ordinal), StepSequences: counts.Length)))
+                       Drafting: shape != null && shape.StartsWith(DraftShapePrefix, StringComparison.Ordinal), StepSequences: counts.Length)
+                   { BatchedTokenDecode = batchedTokenDecode }))
                 return RunTracedAs(rows, slots, first, counts, starts, replayable, snapshots, attentionFloor, emit, out outputs, out owned,
                     deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash);
         }
@@ -4338,8 +4345,15 @@ namespace TensorSharp.Models
                 int act = step.Op(GraphOp.SwigluSplit, gate, up);                                            // [ff, K, rows]
                 int down = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, selected); // [hidden, K, rows]
                 int scales = scaled ? GetRoutedExpertScales(step, p + "ffn_down_exps.scale", selected, k, rows, logits) : -1;
+                // The MMVQ path matches the ordinary CUDA decode reduction. Other placements
+                // and steps retain the original graph, including the separate per-expert scales.
+                bool residentCudaDecode = _backend == BackendType.GgmlCuda && step.IsDecode && !step.RecurrentSnapshots
+                    && rows == step.Sequences && rows is >= 1 and <= 2 && hidden == 2048 && k == 8 && !scaled
+                    && Mesh.IsSingleDevice && step.Rank < 0 && LayerSplitGroup == null && LayerPlacement == null
+                    && !AnyExpertLayerOffloaded();
                 step.BeginFused(GraphFusion.MoeWeightedReduce, scales >= 0
-                    ? stackalloc[] { down, weights, scales } : stackalloc[] { down, weights });
+                    ? stackalloc[] { down, weights, scales } : stackalloc[] { down, weights },
+                    residentCudaDecode ? stackalloc long[] { 1 } : default);
                 if (scales >= 0) down = step.Op(GraphOp.Mul, down, scales);
                 down = step.Op(GraphOp.Mul, down, weights);
                 long rowBytes = hidden * 4L;

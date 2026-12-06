@@ -459,6 +459,8 @@ namespace TensorSharp.Models
         internal bool? CudaGdnPackedRaggedPrefillForTests { get; set; }
         internal int PackedRaggedPrefillLayersForTests { get; private set; }
 
+        private readonly bool _shareCudaGdnActivation = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION") == "1";
+
         protected override int EmitRecurrentMixer(GraphStep step, int layer, int normed)
         {
             const long f = sizeof(float);
@@ -503,9 +505,27 @@ namespace TensorSharp.Models
             int proj = -1, qkvAll = -1, zAll = -1, betaAll = -1, alphaAll = -1;
             if (!isPacked)
             {
-                // Mixed formats stay separate. Adjacent GGUF pairs can share activation quantization for one decode row.
-                (qkvAll, zAll) = ProjectionPair(QkvGateName(layer), "attn_qkv.weight", "attn_gate.weight", channels, v);
-                (betaAll, alphaAll) = ProjectionPair(BetaAlphaName(layer), "ssm_beta.weight", "ssm_alpha.weight", vHeads, vHeads);
+                string qkvGate = QkvGateName(layer), betaAlpha = BetaAlphaName(layer);
+                // After pair packing, the Q5_K and Q8_0 projections still quantize the same row separately.
+                if (_shareCudaGdnActivation && this is Qwen4ExpRuntimeModel && _backend == BackendType.GgmlCuda
+                    && step.IsDecode && step.Rows == 1 && step.Sequences == 1 && !step.RecurrentSnapshots && step.Rank < 0
+                    && Mesh.IsSingleDevice && LayerSplitGroup == null && LayerPlacement == null && !AnyExpertLayerOffloaded()
+                    && StepAdapter == null && BonsaiHadamard == null && ProductTapPrefixesForTests == null
+                    && _quantWeights.TryGetValue(qkvGate, out var qkvScale) && qkvScale.Scale == 1.0f
+                    && _quantWeights.TryGetValue(betaAlpha, out var betaScale) && betaScale.Scale == 1.0f)
+                {
+                    step.BeginFused(GraphFusion.SharedGdnDecodeProjections,
+                        stackalloc[] { normed, step.Weight(qkvGate), step.Weight(betaAlpha) });
+                    int qkvProduct = step.MatMul(qkvGate, normed), betaProduct = step.MatMul(betaAlpha, normed);
+                    step.EndFused(stackalloc[] { qkvProduct, betaProduct });
+                    (qkvAll, zAll) = SplitProjection(qkvProduct, channels, v);
+                    (betaAll, alphaAll) = SplitProjection(betaProduct, vHeads, vHeads);
+                }
+                else
+                {
+                    (qkvAll, zAll) = ProjectionPair(qkvGate, "attn_qkv.weight", "attn_gate.weight", channels, v);
+                    (betaAll, alphaAll) = ProjectionPair(betaAlpha, "ssm_beta.weight", "ssm_alpha.weight", vHeads, vHeads);
+                }
             }
             else if (split)
             {
@@ -530,10 +550,12 @@ namespace TensorSharp.Models
                     return (step.MatMul(LayerName(layer, first), normed), step.MatMul(LayerName(layer, second), normed));
                 if (!step.IsDecode || step.RecurrentSnapshots || step.Rows != 1)
                     return (step.MatMulRows(name, 0, firstRows, normed), step.MatMulRows(name, firstRows, secondRows, normed));
-                int product = step.MatMul(name, normed);
-                return (step.View2(product, firstRows, 1, firstRows * f, 0),
-                    step.View2(product, secondRows, 1, secondRows * f, firstRows * f));
+                return SplitProjection(step.MatMul(name, normed), firstRows, secondRows);
             }
+
+            (int First, int Second) SplitProjection(int product, long firstRows, long secondRows)
+                => (step.View2(product, firstRows, 1, firstRows * f, 0),
+                    step.View2(product, secondRows, 1, secondRows * f, firstRows * f));
 
             // The beta sigmoid needs dense input. Copy the narrow block once, then take each sequence's rows from it.
             if (packedPrefill) betaAll = step.Cont(step.View2(proj, vHeads, step.Rows, nb1, (channels + v) * f));

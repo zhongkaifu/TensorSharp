@@ -296,7 +296,7 @@ Metal 上三路及以上的 Qwen4 解码默认走普通批处理。活跃请求�
 `--mmproj` 替换 `--config`。CLI 接受 `--image`；HTTP API 接受图像内容与采样成帧
 的 `video_url`。该模型没有音频输入、图像生成或视频生成路径。
 
-在实测的 Blackwell CUDA 配置上，可用三个启动选项加速 GGUF 普通解码。
+在实测的 Blackwell CUDA 配置上，可用下列启动选项加速 GGUF 普通解码。
 `TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` 让 Q8_0 共享专家与路由专家并行执行，
 适用于单 GPU 专家常驻的单行解码步骤。
 `TS_Q4E_CUDA_PACKED_HC_DECODE=1` 将相邻的 Q8_0 超连接 down 和 inject 权重
@@ -305,15 +305,29 @@ Metal 上三路及以上的 Qwen4 解码默认走普通批处理。活跃请求�
 矩阵和 Q8_0 beta/alpha 矩阵分别合并为一次矩阵乘。两种合并均沿用原始量化字节，
 其他步骤形状从同一个绑定中读取各自的权重切片，分别执行矩阵乘。
 
+`TS_Q4E_CUDA_THIN_Q6_HC_UP=1` 让 GGML CUDA 执行器在 SM120 单行解码中，
+每个 warp 处理 Q6_K 超连接 up 投影的两个输出行，沿用原始 Q8_1 激活量化和 Q6_K 点积。
+`TS_Q4E_CUDA_THIN_Q6_HC_UP_BATCHED=1` 为双行和四行解码选择跨行复用 Q6_K 权重的内核。
+`TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN=1` 在 SM120 单行或双行解码时，将显存常驻的 Q4_K
+路由专家下投影与有序加权归并融合，沿用原始 MMVQ 量化和专家求和顺序。
+
+`TS_Q4E_CUDA_SHARE_GDN_ACTIVATION=1` 可让符合形状的 Q5_K QKV/gate 和 Q8_0 beta/alpha
+两组打包投影共用一次 Q8_1 激活量化。该独立选项需要启用循环投影打包，适用于 SM120 解码单行。
+`TS_GGML_CUDA_CAPTURE_BATCHED_DECODE=1` 可为符合条件的每请求一个 token 的 CUDA 批次请求整步捕获。
+捕获使用预热后的计划及其实际 KV 和循环状态绑定。该选项可独立于普通解码设置启用。
+
 RTX PRO 4000 Blackwell 使用 UD-IQ4_XS 交叉对照时，同时启用共享专家和超连接两项使 87-token 输入的
 单流解码提升 5.4%–5.7%，4,119-token 输入提升 4.9%。12 组定长输出逐组一致。
-以下命令还会为普通文本解码启用 Gated DeltaNet 选项。
+[普通解码设置](../../config/local/qwen4-35b-a3b-cuda-plain-decode.json)为 GGUF 推理开启投影打包、共享专家并行和按形状选择的内核。
+此前的单行内核和打包优化在同一 GPU 使用 F16 KV、固定生成 512 token 的配对测试中，
+将 4K 输入的解码从 105.9 提升到 116.3 tok/s，64K 输入从 102.3 提升到 110.4 tok/s。每组输出均逐字节一致。
+使用 4K 输入、128 个输出 token 时，加入路由专家和批量 Q6_K 内核后，双路解码每路从 88.9 提升到 93.4 tok/s，
+四路活跃时的单步解码中位耗时从 15.5 降到 14.9 毫秒。
 
 ```bash
-TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1 TS_Q4E_CUDA_PACKED_HC_DECODE=1 \
-TS_Q4E_CUDA_PACKED_GDN_DECODE=1 \
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
-  --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
+  --config config/qwen4-35b-a3b-cuda.json \
+  --config config/local/qwen4-35b-a3b-cuda-plain-decode.json --no-spec --mmproj none
 ```
 
 CUDA DFlash2 还可以单独启用以下执行优化。
