@@ -3780,7 +3780,12 @@ namespace TensorSharp.Runtime.Scheduling
             for (int i = 0; i < n; i++)
                 longest = Math.Max(longest, drafts[i].Count);
             if (batched.BatchedSpecExactWindow)
-                window = 1 + longest;
+            {
+                int requiredRows = 1 + longest;
+                // Anchor-only probes still measure the ordinary one-row graph. Padded rows can be executed but never accepted.
+                window = requiredRows == 1 ? 1 : Math.Clamp(batched.SelectBatchedVerifyWindow(requiredRows, window, positions),
+                    requiredRows, window);
+            }
             else if (window > NarrowBatchedWindow && 1 + longest <= NarrowBatchedWindow)
                 window = NarrowBatchedWindow;
             var tokens = new int[n * window];

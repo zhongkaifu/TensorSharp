@@ -635,6 +635,10 @@ namespace TensorSharp.Runtime.Speculative
         /// one-row decode 40).</summary>
         bool BatchedSpecExactWindow => false;
 
+        /// <summary>Select a reusable graph width for a multi-row verify. The scheduler limits padding to its
+        /// reserved window and still accepts only the real proposals and their anchor.</summary>
+        int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions) => requiredRows;
+
         /// <summary>Measure the entire multi-request step against verifying only its anchors. Requires exact windows.</summary>
         bool BatchedSpecCostGovernor => false;
 

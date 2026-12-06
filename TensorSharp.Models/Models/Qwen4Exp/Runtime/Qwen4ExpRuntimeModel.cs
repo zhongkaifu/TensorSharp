@@ -264,6 +264,7 @@ namespace TensorSharp.Models
         }
 
         private readonly bool _reserveVerifyWindow = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW") == "1";
+        private readonly bool _useVerifyWindowTiers = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_WINDOW_TIERS") == "1";
         internal int? InitialVerifySnapshotCapacityForTests { get; set; }
 
         protected override int InitialVerifySnapshotCapacity
@@ -313,6 +314,16 @@ namespace TensorSharp.Models
         /// M5 Pro (ggml_metal, DFlash2) 56-57 / 62-63 / 68-69 -> 55-56 / 61-63 / 79-82. A budget of 4 or 5 gave the A40's
         /// two requests 125 but its three 134; 12 and 16 its four 115-119.</summary>
         protected override int ExpertVerifyRowBudget => 6;
+
+        public override int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
+        {
+            // Long-context CUDA DFlash2 can amortize the cold builds of widths 2 and 4 over the width 3 and 5 plans.
+            if (_useVerifyWindowTiers && _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
+                && HasDFlash && DFlashSettings is { CausalBlock: true, MixerInputTaps: true }
+                && positions.Length == 1 && positions[0] >= Ple.QsaBudget && requiredRows is 2 or 4)
+                return Math.Min(reservedRows, requiredRows + 1);
+            return requiredRows;
+        }
 
         public override bool BatchedSpecCostGovernor => HasDFlash && DFlashSettings.MixerInputTaps
             && _backend is BackendType.GgmlCuda or BackendType.GgmlMetal;

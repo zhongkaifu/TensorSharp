@@ -205,7 +205,11 @@ public partial class SpeculativeExecutionTests
         public long CommitCost { get; set; }
         public int BatchedVerifies { get; private set; }
         public bool BatchedSpecCostGovernor { get; set; }
-        public bool BatchedSpecExactWindow => BatchedSpecCostGovernor;
+        public int VerifyPadding { get; set; }
+        public int FreeVerifyRows { get; set; } = 1 << 20;
+        public bool BatchedSpecExactWindow => BatchedSpecCostGovernor || VerifyPadding > 0;
+        public int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
+            => requiredRows + VerifyPadding;
         public bool SupportsBatchedSpecLogits { get; set; }
         public bool DeclineSampledVerify { get; set; }
         public bool SpecTrunkFollowsBoundCache => true;
@@ -213,7 +217,7 @@ public partial class SpeculativeExecutionTests
         public int Length(string requestId) => _lengths[requestId];
         public int BatchedSpecWindow(int sequences) => 5;
         public int FusedCacheSeqLen(string requestId) => _lengths[requestId];
-        public int FusedCacheFreeRows(string requestId) => 1 << 20;
+        public int FusedCacheFreeRows(string requestId) => FreeVerifyRows;
         public IDisposable BeginBatchedSpeculation() => new Scope();
         public void BindDraftState(string requestId) { }
         public void ReleaseDraftState(string requestId) { }
@@ -252,6 +256,51 @@ public partial class SpeculativeExecutionTests
         {
             public void Dispose() { }
         }
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void BatchedVerifyPaddingRespectsReservedRowsAndCommitsOnlyRealDrafts(int reservedRows)
+    {
+        const int promptLen = 6;
+        const string id = "padded-verify";
+        var model = new FakeBatchedSpeculativeModel { ResumesAfterGap = true, VerifyPadding = 3, FreeVerifyRows = reservedRows };
+        model.LowConfidencePositions.Add(promptLen + 2);
+        var options = new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead, MaxDraftTokens = 4, MaxDraftTokensExplicit = true,
+            MinDraftProb = 0.5f,
+        };
+        var pool = new BlockPool(64, BlockSize, BlockSize * 4);
+        var scheduler = new ContinuousBatchScheduler(new SchedulerConfig { Speculation = options }, pool);
+        var executor = new BatchExecutor(model, pool, scheduler);
+        var verifies = new List<BatchedVerifyRecord>();
+        executor.SpecVerifyObserverForTests = verifies.Add;
+        var seq = new SequenceState(id, Enumerable.Range(1, promptLen).ToList(), 64, BlockSize, SamplingConfig.Greedy);
+        foreach (var block in pool.AllocateNew(8)!) seq.BlockTable.AppendBlock(block);
+        seq.AdvanceComputedTokens(promptLen);
+        seq.Status = SequenceStatus.Running;
+        seq.PendingDeviceToken = model.ExpectedNext(promptLen - 1);
+        seq.PendingDevicePosition = promptLen;
+        model.Start(id, promptLen);
+        var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (int i = 0; i < 2; i++)
+        {
+            var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
+            var results = new List<SequenceStepResult>();
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.Null(Assert.Single(results).Error);
+        }
+
+        Assert.Equal(1, verifies[0].Window); // calibration still runs the one-row graph
+        Assert.Equal(reservedRows, verifies[1].Window);
+        Assert.Equal(2, Assert.Single(verifies[1].Kept));
+        if (reservedRows == 3) Assert.Equal(verifies[1].Tokens[1], verifies[1].Tokens[2]);
+        Assert.Equal(promptLen + 3, model.Length(id));
+        Assert.Equal(1, seq.SpecStats.TokensDrafted);
+        Assert.Equal(1, seq.SpecStats.TokensAccepted);
+        Assert.Empty(model.ProtocolViolations);
     }
 
     [Fact]

@@ -66,8 +66,11 @@ namespace TensorSharp.Models
         /// rows read mostly different experts, where a small pool (8 and 2) is read whole by a few rows.</summary>
         private bool RowsReadTheirOwnExperts => _anyMoe && _numExperts >= 16 * _expertsUsed;
 
-        /// <summary>Verify graphs replay per width, so a window is never padded past the longest draft.</summary>
+        /// <summary>Verify graphs can replay at the actual window width.</summary>
         public bool BatchedSpecExactWindow => true;
+
+        public virtual int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
+            => requiredRows;
 
         public virtual bool BatchedSpecCostGovernor => false;
 
