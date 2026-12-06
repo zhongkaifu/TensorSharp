@@ -326,7 +326,8 @@ namespace TensorSharp.Graph
         RingAttentionLanes = 26,
         /// <summary>Several sequences' attentions of one layer (a batched verify's windows, each over its own caches): the
         /// sequences' cache writes and attention ops, which read the region's inputs and each sequence's own caches alone.
-        /// Inputs: the step's q, k and v. Results: each sequence's attention [heads * dv, its rows], in order. An executor may run
+        /// Inputs: the step's q, k and v, or just q when a preceding region wrote the caches. Results: each sequence's
+        /// attention [heads * dv, its rows], in order. An executor may run
         /// the region's ops at its end and launch the sequences' attention kernels together (each sequence's values its ops');
         /// any other computes the ops in place.</summary>
         SequenceAttentions = 27,

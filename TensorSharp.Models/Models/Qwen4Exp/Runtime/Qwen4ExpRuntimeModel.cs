@@ -265,7 +265,12 @@ namespace TensorSharp.Models
 
         private readonly string _reserveVerifyWindow = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW");
         private readonly string _useVerifyWindowTiers = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_WINDOW_TIERS");
+        private readonly bool _replayVerifyPrefix = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX") == "1";
         internal int? InitialVerifySnapshotCapacityForTests { get; set; }
+        internal bool? ReplayVerifyPrefixForTests { get; set; }
+
+        protected override bool SavesVerifyInputsForReplay => _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
+            && (ReplayVerifyPrefixForTests ?? _replayVerifyPrefix);
 
         private bool CudaCausalDFlashVerify => _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
             && HasDFlash && DFlashSettings is { CausalBlock: true, MixerInputTaps: true };
@@ -285,6 +290,9 @@ namespace TensorSharp.Models
             => ActiveRecurrentStates().OfType<DeviceGdnState>()
                 .Select(state => (state.SnapshotCapacity, state.Verify, state.ConvHistory, (state as PleGdnState)?.PleConvHistory))
                 .ToArray();
+
+        internal long VerifyStateBytesForTests()
+            => ActiveRecurrentStates().OfType<DeviceGdnState>().Sum(state => state.SpecBufferBytes);
 
         public override float SpecPreferredBlockGate
         {
@@ -405,7 +413,7 @@ namespace TensorSharp.Models
 
             var executor = ExecutorFor(scope.Allocator);
             return new PleGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk, Ple,
-                WindowStateRows(executor), EnableLazyHostStateZero);
+                WindowStateRows(executor), EnableLazyHostStateZero, SavesVerifyInputsForReplay);
         }
 
         /// <summary>The embedding's hc copies, stream c at elements [c·n, (c+1)·n) of a row.</summary>
@@ -1177,8 +1185,8 @@ namespace TensorSharp.Models
             private readonly int[] _ring = new int[4 * PositionRing];
 
             public PleGdnState(IAllocator allocator, IGraphExecutor executor, Func<Tensor, IntPtr> hostPointer,
-                int convRows, int channels, int vHeads, int dv, int dk, PleSpec p, int backingRows, bool lazyHostZero)
-                : base(allocator, executor, hostPointer, convRows, channels, vHeads, dv, dk, backingRows, lazyHostZero)
+                int convRows, int channels, int vHeads, int dv, int dk, PleSpec p, int backingRows, bool lazyHostZero, bool replaysVerifyPrefix)
+                : base(allocator, executor, hostPointer, convRows, channels, vHeads, dv, dk, backingRows, lazyHostZero, replaysVerifyPrefix)
             {
                 _p = p;
                 _tokens = new int[p.Ngram - 1];

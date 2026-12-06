@@ -4,8 +4,11 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System.Runtime.InteropServices;
+
 using TensorSharp;
 using TensorSharp.Models;
+using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
 
 namespace InferenceWeb.Tests;
@@ -46,6 +49,83 @@ public sealed class GraphBlockDraftTests : IDisposable
 
     private const int Cycles = 24;
     private const double ConfidenceTolerance = 1e-3, RingTolerance = 1e-4;
+
+    [Fact]
+    public void VerifyFollowRetracesItsReassignedRingOnCpu() => VerifyFollowRetracesItsReassignedRing(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void VerifyFollowRetracesItsReassignedRingOnMetal() => VerifyFollowRetracesItsReassignedRing(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void VerifyFollowRetracesItsReassignedRingOnGgmlCuda() => VerifyFollowRetracesItsReassignedRing(BackendType.GgmlCuda);
+
+    [CudaFact]
+    public void VerifyFollowRetracesItsReassignedRingOnDirectCuda() => VerifyFollowRetracesItsReassignedRing(BackendType.Cuda);
+
+    private void VerifyFollowRetracesItsReassignedRing(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var files = Files("qwen35", "dflash2");
+        string[] ids = ["a", "b"];
+        int[][] prompts = [[40, 41, 42, 43, 44, 45, 46, 47], [49, 48, 47, 46, 45, 44, 43, 42]];
+        const int window = 3;
+        int[] committed = [2, 1];
+
+        List<(int First, float[] Values)> Run(bool trace)
+        {
+            using StandardDecoderModel model = Create(files, backend);
+            model.DecodeAdvanceDisabled = trace;
+            int[] positions = [prompts[0].Length, prompts[1].Length];
+            Assert.True(model.BatchedSpecVerifyKeepsDrafter);
+            var unified = (IUnifiedBatchModel)model;
+            foreach (string id in ids) unified.EnsureSequenceSlot(id, 64);
+            Assert.True(unified.TryForwardUnified(ids, prompts, [0, 0], new float[ids.Length][]));
+            var state = new List<(int First, float[] Values)>();
+            for (int step = 0; step < 4; step++)
+            {
+                // Another request takes A's old ring while the same A and B trunk slots continue.
+                if (step == 2)
+                {
+                    Assert.Equal(2, model.DFlashRingCountForTests);
+                    model.ReleaseDraftState(ids[0]);
+                    model.BindDFlashRing("other");
+                    model.BindDFlashRing(null);
+                    Assert.Null(model.DFlashRingRunForTests(ids[0]));
+                }
+
+                int[] tokens = Enumerable.Range(60 + step * 6, 6).ToArray();
+                int before = model.WindowAdvances;
+                var logits = new float[tokens.Length * model.Config.VocabSize];
+                Assert.True(model.TryBatchedSpecVerifyLogits(ids, positions, window, tokens, logits, features: null));
+                model.CommitBatchedSpecVerify(ids, positions, committed);
+                Assert.Equal(step + 1, model.VerifyFollows);
+                Assert.Equal(step < 2 ? 2 : 3, model.DFlashRingCountForTests);
+                int advances = model.WindowAdvances - before;
+                Assert.True(advances == (trace ? 0 : step % 2), $"{backend} step {step}: advanced {advances} times");
+                state.Add((0, logits));
+                foreach (string id in ids)
+                    for (int layer = 0; layer < model.DFlashSettings.NumLayers; layer++)
+                    {
+                        var (k, v) = model.DFlashRingContextForTests(id, layer, out int first);
+                        Assert.NotEmpty(k);
+                        state.Add((first, k));
+                        state.Add((first, v));
+                    }
+                for (int s = 0; s < ids.Length; s++) positions[s] += committed[s];
+            }
+            return state;
+        }
+
+        var expected = Run(trace: true);
+        var actual = Run(trace: false);
+        Assert.Equal(expected.Count, actual.Count);
+        for (int i = 0; i < actual.Count; i++)
+        {
+            Assert.Equal(expected[i].First, actual[i].First);
+            Assert.True(MemoryMarshal.Cast<float, int>(expected[i].Values.AsSpan())
+                .SequenceEqual(MemoryMarshal.Cast<float, int>(actual[i].Values.AsSpan())), $"{backend} tensor {i} differs");
+        }
+    }
 
     /// <remarks>"dspark" is the Nemotron-3.5 DSpark module's layout (a Markov head chained on the device, per-head attention
     /// sinks, a block-causal mask, a bonus anchor, a target past the trunk's stack); "dflash-yarn" the DFlash module's (no

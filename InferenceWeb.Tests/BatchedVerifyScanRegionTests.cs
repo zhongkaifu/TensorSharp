@@ -211,6 +211,58 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
     public void AutomaticVerifyPlansRequireASingleLongSparseWindow(int sequences, int position, int qsaBudget, bool expected)
         => Assert.Equal(expected, Qwen4ExpRuntimeModel.UsesLongVerifyPlans(sequences, position, qsaBudget));
 
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void CudaReplayOfAcceptedPrefixMatchesRecurrentSnapshots(int sequences)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-verify-replay.gguf"),
+            indexerTopK: 8, indexerHeads: 4);
+        (int Width, int Keep)[] windows = [(3, 1), (5, 5), (9, 4), (16, 1), (16, 12), (16, 16), (3, 2)];
+
+        (List<float[]> Logits, long StateBytes) Run(bool replay)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda) { ReplayVerifyPrefixForTests = replay };
+            var unified = (IUnifiedBatchModel)model;
+            var verifier = (IBatchedSpeculativeTarget)model;
+            string[] ids = Enumerable.Range(0, sequences).Select(lane => $"r{lane}").ToArray();
+            int[] positions = Enumerable.Range(0, sequences).Select(lane => Prompts[lane]).ToArray();
+            var last = new float[sequences][];
+            foreach (string id in ids) Assert.Equal(0, unified.EnsureSequenceSlot(id, 256));
+            Assert.True(unified.TryForwardUnified(ids, positions.Select((count, lane) => Prompt(lane, count)).ToArray(), new int[sequences], last));
+            int vocab = model.Config.VocabSize;
+            var logits = new List<float[]>();
+            for (int step = 0; step < windows.Length; step++)
+            {
+                var (width, keep) = windows[step];
+                int[] tokens = Enumerable.Range(0, sequences).SelectMany(lane => Prompt(lane + step, width)).ToArray();
+                int[] kept = Enumerable.Range(0, sequences).Select(lane => lane == 0 ? keep : width + 1 - keep).ToArray();
+                var rows = new float[sequences * width * vocab];
+                Assert.True(verifier.TryBatchedSpecVerifyLogits(ids, positions, width, tokens, rows, null));
+                verifier.CommitBatchedSpecVerify(ids, positions, kept);
+                for (int lane = 0; lane < sequences; lane++) positions[lane] += kept[lane];
+                logits.Add(rows);
+            }
+            Assert.True(unified.TryForwardUnified(ids, ids.Select((_, lane) => Prompt(lane + 1, 1)).ToArray(), positions, last));
+            logits.AddRange(last.Select(row => (float[])row.Clone()));
+            Assert.False(model.BindSequenceCache(ids[0]));
+            long bytes = model.VerifyStateBytesForTests();
+            Assert.All(model.VerifySnapshotBuffersForTests(), buffer => Assert.Equal(replay, buffer.Verify == null));
+            model.RestorePrimaryCache();
+            foreach (string id in ids) unified.ReleaseSequenceState(id);
+            return (logits, bytes);
+        }
+
+        var baseline = Run(false);
+        var candidate = Run(true);
+        Assert.True(candidate.StateBytes < baseline.StateBytes, $"{candidate.StateBytes} vs. {baseline.StateBytes} bytes");
+        for (int step = 0; step < baseline.Logits.Count; step++)
+            Assert.True(MemoryMarshal.Cast<float, int>(baseline.Logits[step].AsSpan())
+                .SequenceEqual(MemoryMarshal.Cast<float, int>(candidate.Logits[step].AsSpan())),
+                $"verify/commit changed the bits of logits at step {step}");
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void CudaReservedVerifyWindowReusesSnapshotsAcrossWidths()
     {

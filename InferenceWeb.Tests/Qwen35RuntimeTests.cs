@@ -10,6 +10,7 @@
 // mechanism - tensor parallelism, whole-layer stages, their hybrid, continuous batching -
 // holds for a recurrent stack as it does for attention-only ones. Devices are simulated
 // (SimulatedDeviceGroup), so this is functional evidence, not GPU evidence.
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging.Abstractions;
 
 using TensorSharp;
@@ -1544,6 +1545,66 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [InlineData("moe")]
     public void AdvancedDecodeStepsMatchTracedOnesOnTheManagedExecutor(string variant)
         => AssertAdvancedDecodeMatchesTraced(variant, path => Create(path, backend: BackendType.Cpu));
+
+    [Fact]
+    public void InterleavedDecodePlansKeepBothSlotAffinitiesOnCpu()
+        => AssertInterleavedDecodePlanAffinities(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void InterleavedDecodePlansKeepBothSlotAffinitiesOnMetal()
+        => AssertInterleavedDecodePlanAffinities(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void InterleavedDecodePlansKeepBothSlotAffinitiesOnCuda()
+        => AssertInterleavedDecodePlanAffinities(BackendType.GgmlCuda);
+
+    private void AssertInterleavedDecodePlanAffinities(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string path = Fixture("dense");
+        const int rounds = 8;
+        string[] ids = ["b", "a"];
+        int[] prompt = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray();
+
+        (List<float[]> Logits, int Advances, int AfterRelease) Run(bool singleAffinity)
+        {
+            using var model = Create(path, backend: backend);
+            model.SingleDecodeAffinityForTests = singleAffinity;
+            var unified = (IUnifiedBatchModel)model;
+            var logits = new float[1][];
+            foreach (string id in ids)
+            {
+                unified.EnsureSequenceSlot(id, 128);
+                Assert.True(unified.TryForwardUnified([id], [prompt], [0], logits));
+            }
+
+            var trace = new List<float[]>();
+            int before = model.DecodeAdvances;
+            for (int t = 0; t < rounds; t++)
+                foreach (string id in ids)
+                {
+                    Assert.True(unified.TryForwardUnified([id], [[80 + t]], [prompt.Length + t], logits));
+                    trace.Add((float[])logits[0].Clone());
+                }
+            int advance = model.DecodeAdvances - before;
+            model.OnSequenceReleased("a");
+            before = model.DecodeAdvances;
+            Assert.True(unified.TryForwardUnified(["b"], [[92]], [prompt.Length + rounds], logits));
+            trace.Add((float[])logits[0].Clone());
+            return (trace, advance, model.DecodeAdvances - before);
+        }
+
+        var previous = Run(singleAffinity: true);
+        var retained = Run(singleAffinity: false);
+        Assert.Equal(0, previous.Advances);
+        Assert.Equal(2 * (rounds - 1), retained.Advances);
+        Assert.Equal(0, previous.AfterRelease);
+        Assert.Equal(1, retained.AfterRelease);
+        Assert.Equal(previous.Logits.Count, retained.Logits.Count);
+        for (int i = 0; i < retained.Logits.Count; i++)
+            Assert.True(MemoryMarshal.Cast<float, int>(previous.Logits[i].AsSpan())
+                .SequenceEqual(MemoryMarshal.Cast<float, int>(retained.Logits[i].AsSpan())), $"logits differ at step {i}");
+    }
 
     /// <summary>The same on direct CUDA, where a lone request's advanced steps are recorded as one CUDA graph and
     /// replayed (attention length and cache write row read on the device): every logit is still the traced step's.</summary>

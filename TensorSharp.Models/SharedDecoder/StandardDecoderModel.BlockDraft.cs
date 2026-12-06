@@ -163,6 +163,7 @@ namespace TensorSharp.Models
         private protected override void OnDFlashRingDisposing(Tensor[] ringK)
         {
             if (_dflashRingSlots == null || !_dflashRingSlots.Remove(ringK, out Slot slot)) return;
+            if (GraphsKeyedByIdentity) ForgetDFlashFollowGraphsOf(ringK);
             ForgetGraphsOf(slot);
         }
 
@@ -329,7 +330,7 @@ namespace TensorSharp.Models
         private bool DFlashSelfCatchUp => HasDFlash && !DFlashSelfCatchUpDisabledForTests && GraphBlockDraftRefusal() == null;
 
         /// <summary>Which sequences of a trunk step write their rows into a ring, and which rows.</summary>
-        private sealed class DFlashFollowPlan
+        private protected sealed class DFlashFollowPlan
         {
             /// <summary>Whose ring each sequence's rows go to (null: the bound ring).</summary>
             public required string[] Requests { get; init; }
@@ -347,6 +348,31 @@ namespace TensorSharp.Models
             /// <summary>A batched verify's windows (StandardDecoderModel.VerifyFollow.cs): every row of each following
             /// sequence's window goes into its ring at its position, the rows' inputs refilled as the step advances.</summary>
             public bool Windows { get; init; }
+
+            /// <summary>Each lane still writes to the same rings and carry. The layers' arrays belong to their ring for its lifetime.</summary>
+            public static bool SameBindings(DFlashFollowPlan a, DFlashFollowPlan b)
+            {
+                if (ReferenceEquals(a, b)) return true;
+                if (a == null || b == null || a.RingK.Length != b.RingK.Length) return false;
+                for (int s = 0; s < a.RingK.Length; s++)
+                    if (!ReferenceEquals(a.RingK[s], b.RingK[s]) || !ReferenceEquals(a.RingV[s], b.RingV[s])
+                        || !ReferenceEquals(a.Carry[s], b.Carry[s])) return false;
+                return true;
+            }
+
+            public bool BindsRing(Tensor[] ringK) => Array.Exists(RingK, k => ReferenceEquals(k, ringK));
+
+            /// <summary>The CUDA recording keeps these targets live and marks them device-written after every launch.</summary>
+            public void AddWrittenTensors(List<Tensor> written)
+            {
+                for (int s = 0; s < RingK.Length; s++)
+                {
+                    if (RingK[s] == null) continue;
+                    written.AddRange(RingK[s]);
+                    written.AddRange(RingV[s]);
+                    if (Carry[s] != null) written.Add(Carry[s]);
+                }
+            }
 
             /// <summary>What the plan changes in the emitted program.</summary>
             public string Key
@@ -462,6 +488,9 @@ namespace TensorSharp.Models
         /// </summary>
         private void EmitDFlashFollow(GraphStep step, int[] taps, DFlashFollowPlan plan)
         {
+            // Register rings also used only by a trunk graph so their disposal invalidates its bindings.
+            for (int s = 0; s < plan.RingK.Length; s++)
+                if (plan.RingK[s] != null) DFlashRingSlotOf(plan.RingK[s], plan.RingV[s]);
             if (plan.Windows)
             {
                 EmitDFlashVerifyFollow(step, taps, plan);

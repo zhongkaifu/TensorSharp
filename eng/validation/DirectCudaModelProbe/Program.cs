@@ -41,6 +41,7 @@ BackendType backend = Value("backend", "cuda") switch
 int prefill = Number("prefill-tokens", 64), decode = Number("decode-tokens", 64);
 int warmups = Number("warmup", 2, 0), iterations = Number("iterations", 5);
 int maxNew = Number("max-new", 128), maxContext = Number("max-context", 1024);
+bool verifyReplay = options.ContainsKey("verify-widths");
 bool runQuality = !synthetic && Value("quality", "true") == "true";
 if (synthetic)
 {
@@ -51,7 +52,7 @@ if (synthetic)
         expertCount: Number("synthetic-experts", Qwen4ExpSyntheticModelBuilder.Experts),
         expertUsedCount: Number("synthetic-experts-used", Qwen4ExpSyntheticModelBuilder.ExpertsUsed));
 }
-if (prefill + decode > maxContext) throw new ArgumentException("Prompt plus decode exceeds max-context.");
+if (!verifyReplay && prefill + decode > maxContext) throw new ArgumentException("Prompt plus decode exceeds max-context.");
 Environment.SetEnvironmentVariable("MAX_CONTEXT", maxContext.ToString());
 foreach (string name in SpeculativeNames()) Environment.SetEnvironmentVariable(name, null);
 if (options.TryGetValue("moe-cpu-layers", out string? offload))
@@ -60,9 +61,14 @@ if (options.TryGetValue("moe-cpu-layers", out string? offload))
     else MoeCpuOffloadConfig.SetLayers(int.Parse(offload, System.Globalization.CultureInfo.InvariantCulture));
 }
 var timer = Stopwatch.StartNew();
-using var model = ModelBase.Create(modelPath, backend);
+using var model = ModelBase.Create(modelPath, backend, draftModelPath: verifyReplay ? options.GetValueOrDefault("draft-model") : null);
 timer.Stop();
 double loadMs = timer.Elapsed.TotalMilliseconds;
+if (verifyReplay)
+{
+    VerificationReplay.Run(model, backend, options, prefill, maxContext, loadMs, output);
+    return 0;
+}
 
 // Read the existing allocator only for diagnostics. Do not create a second CUDA
 // context, which would change memory pressure and invalidate the measurement.

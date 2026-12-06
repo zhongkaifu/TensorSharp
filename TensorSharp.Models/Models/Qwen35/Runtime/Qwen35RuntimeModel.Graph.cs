@@ -255,7 +255,7 @@ namespace TensorSharp.Models
                 DeviceGdnState state = layers[i].State;
                 plan[i] = CommitLayerOf(g, state, kept, rows);
                 region &= state.VHeads == first.VHeads && KeyHeads(state) == KeyHeads(first) && state.BackingRows == first.BackingRows
-                    && state.ConvRows == first.ConvRows && state.Channels == first.Channels;
+                    && state.ConvRows == first.ConvRows && state.Channels == first.Channels && !state.ReplaysVerifyPrefix;
                 CommitLayer c = plan[i];
                 inputs[5 * i] = c.Source;
                 inputs[5 * i + 1] = c.Target;
@@ -299,6 +299,12 @@ namespace TensorSharp.Models
             int cap = state.SnapshotCapacity, convRows = state.ConvRows, channels = state.Channels;
             int history = GraphLeaf(g, state.ConvHistory, convRows + cap, channels);
             int conv = GraphLeaf(g, state.Conv, convRows, channels);
+            if (state.ReplaysVerifyPrefix)
+            {
+                int live = GraphLeaf(g, state.Ssm, _headKDim, _headVDim, state.VHeads);
+                int saved = GraphLeaf(g, state.SavedInputs, state.SavedInputFloats);
+                return new CommitLayer(live, live, saved, history, conv, -1, 0, 0);
+            }
             if (state.WindowInPlace(rows))
             {
                 // The window left the live state as it was and saved its inputs: the kept rows step again on that state, in
@@ -325,7 +331,16 @@ namespace TensorSharp.Models
             const long f = sizeof(float);
             long stateFloats = state.StateFloats, stateBytes = stateFloats * f;
             int convRows = state.ConvRows, channels = state.Channels;
-            if (state.WindowInPlace(rows))
+            if (state.ReplaysVerifyPrefix)
+            {
+                var (q, k, v, gate, beta) = ReadSavedVerifyInputs(g, state, kept, c.Inputs);
+                // Two output slots select the same CUDA recurrence family as the snapshotting verify.
+                int gdn = g.Op(GraphOp.GatedDeltaNet, stackalloc[] { q, k, v, gate, beta, c.Target }, stackalloc long[] { 2 });
+                int newest = g.Op(GraphOp.View, stackalloc[] { gdn },
+                    stackalloc long[] { 1, stateFloats, 1, 1, 1, stateBytes, 0, 0, kept * state.RowFloats * f });
+                g.Effect(g.Op(GraphOp.Cpy, newest, g.Op(GraphOp.Reshape, stackalloc[] { c.Target }, stackalloc long[] { stateFloats })));
+            }
+            else if (state.WindowInPlace(rows))
                 EmitWindowRestep(g, state, kept, c.Target, c.Inputs);
             else
             {
@@ -353,22 +368,28 @@ namespace TensorSharp.Models
         {
             const long f = sizeof(float);
             int dk = _headKDim, dv = _headVDim, vHeads = state.VHeads, rows = state.BackingRows;
-            int kHeads = (int)((state.Channels - (long)vHeads * dv) / (2L * dk));
             long stateFloats = state.StateFloats;
             int before = g.Op(GraphOp.View, stackalloc[] { backing },
                 stackalloc long[] { 4, dk, dv, vHeads, 1, dk * f, dk * dv * f, stateFloats * f, state.StateOffset * f });
-            // Planar regions of `rows` tokens: q | k [rows, kHeads, dk], v [rows, vHeads, dv], gates | betas [rows, vHeads].
-            long qkRegion = (long)rows * kHeads * dk * f, vRegion = (long)rows * vHeads * dv * f, gRegion = (long)rows * vHeads * f;
-            int Region(long width, long heads, long at) => g.Op(GraphOp.View, stackalloc[] { inputs },
-                stackalloc long[] { 4, width, heads, kept, 1, width * f, width * heads * f, width * heads * kept * f, at });
-            int q = Region(dk, kHeads, 0), k = Region(dk, kHeads, qkRegion), v = Region(dv, vHeads, 2 * qkRegion);
-            int gate = Region(1, vHeads, 2 * qkRegion + vRegion), beta = Region(1, vHeads, 2 * qkRegion + vRegion + gRegion);
+            var (q, k, v, gate, beta) = ReadSavedVerifyInputs(g, state, kept, inputs);
             int gdn = g.Op(GraphOp.GatedDeltaNet, stackalloc[] { q, k, v, gate, beta, before }, stackalloc long[] { 1, 0, 1 });
             long total = state.RowFloats * kept + stateFloats, at = (rows - kept) * state.RowFloats * f;
             int fallback = g.Op(GraphOp.Cpy,
                 g.Op(GraphOp.View, stackalloc[] { gdn }, stackalloc long[] { 1, total, 1, 1, 1, total * f, 0, 0, 0 }),
                 g.Op(GraphOp.View, stackalloc[] { backing }, stackalloc long[] { 1, total, 1, 1, 1, total * f, 0, 0, at }));
             g.Alias(gdn, backing, at, fallback);
+        }
+
+        private (int Q, int K, int V, int Gate, int Beta) ReadSavedVerifyInputs(GraphProgramBuilder g, DeviceGdnState state, int kept, int inputs)
+        {
+            const long f = sizeof(float);
+            int dk = _headKDim, dv = _headVDim, vHeads = state.VHeads, rows = state.SavedInputRows;
+            int kHeads = (int)((state.Channels - (long)vHeads * dv) / (2L * dk));
+            long qkBytes = (long)rows * kHeads * dk * f, vBytes = (long)rows * vHeads * dv * f, gateBytes = (long)rows * vHeads * f;
+            int Region(long width, long heads, long offset) => g.Op(GraphOp.View, stackalloc[] { inputs },
+                stackalloc long[] { 4, width, heads, kept, 1, width * f, width * heads * f, width * heads * kept * f, offset });
+            return (Region(dk, kHeads, 0), Region(dk, kHeads, qkBytes), Region(dv, vHeads, 2 * qkBytes),
+                Region(1, vHeads, 2 * qkBytes + vBytes), Region(1, vHeads, 2 * qkBytes + vBytes + gateBytes));
         }
 
         /// <summary>Tests: commits run as their ops, not as a <see cref="GraphFusion.DeltaNetCommit"/> region.</summary>
@@ -760,11 +781,28 @@ namespace TensorSharp.Models
                 // The verify buffer binds before the recurrence, so an executor can write the window's result there in place.
                 int verify = -1, cap = 0;
                 bool inPlaceWindow = keep && viaBacking && state.WindowInPlace(count);
+                bool replayPrefix = keep && state.ReplaysVerifyPrefix;
                 if (keep)
                 {
                     if (EnsureVerifyBuffers(state, count, step, s)) NoteGraphBindingsChanged();
                     cap = state.SnapshotCapacity;
-                    if (!inPlaceWindow) verify = step.State(state.Verify, GraphFormat.F32, cap * (state.RowFloats + stateFloats));
+                    if (!inPlaceWindow && !replayPrefix) verify = step.State(state.Verify, GraphFormat.F32, cap * (state.RowFloats + stateFloats));
+                }
+                if (replayPrefix)
+                {
+                    int saved = step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats);
+                    long qkBytes = (long)cap * kHeads * dk * f, vBytes = (long)cap * v * f, gateBytes = (long)cap * vHeads * f;
+                    void Save(int source, long dim, long heads, long offset)
+                    {
+                        int target = step.View4(saved, dim, heads, count, 1,
+                            dim * f, dim * heads * f, dim * heads * count * f, offset);
+                        step.Effect(step.Op(GraphOp.Cpy, source, target));
+                    }
+                    Save(q4, dk, kHeads, 0);
+                    Save(k4, dk, kHeads, qkBytes);
+                    Save(v4, dv, vHeads, 2 * qkBytes);
+                    Save(g, 1, vHeads, 2 * qkBytes + vBytes);
+                    Save(beta, 1, vHeads, 2 * qkBytes + vBytes + gateBytes);
                 }
                 if (scans && inPlaceWindow)
                 {
@@ -781,7 +819,8 @@ namespace TensorSharp.Models
                     ? step.Op(GraphOp.GatedDeltaNet,
                         stackalloc[] { q4, k4, v4, g, beta, s4, step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats) },
                         stackalloc long[] { 0, state.BackingRows, 1 })
-                    : step.Op(GraphOp.GatedDeltaNet, stackalloc[] { q4, k4, v4, g, beta, s4 }, stackalloc long[] { keep ? count : 1 }));
+                    : step.Op(GraphOp.GatedDeltaNet, stackalloc[] { q4, k4, v4, g, beta, s4 },
+                        stackalloc long[] { replayPrefix ? 2 : keep ? count : 1 }));
 
                 // The sequence's recurrence's result on: its window's history, its gated output (together, the norm's operands:
                 // the norms are emitted as one region after every sequence's).
@@ -790,7 +829,7 @@ namespace TensorSharp.Models
                     int scores = prefillScans ? gdn : step.View2(gdn, v, count, v * f, 0);
                     if (keep)
                     {
-                        if (!inPlaceWindow)
+                        if (!inPlaceWindow && !replayPrefix)
                         {
                             long total = v * count + stateFloats * count;
                             int fallback = step.Op(GraphOp.Cpy, step.View2(gdn, total, 1, total * f, 0), step.View2(verify, total, 1, total * f, 0));
