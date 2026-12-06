@@ -2499,7 +2499,9 @@ namespace
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant_decode() ||
             tsg::g_device_count.load(std::memory_order_relaxed) != 1 || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const char* enabled = std::getenv("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION");
-        if (enabled == nullptr || std::strcmp(enabled, "1") != 0) return false;
+        const char* q5_matvec = std::getenv("TS_Q4E_CUDA_GDN_Q5_MATVEC");
+        const bool use_q5_matvec = q5_matvec != nullptr && std::strcmp(q5_matvec, "1") == 0;
+        if (!use_q5_matvec && (enabled == nullptr || std::strcmp(enabled, "1") != 0)) return false;
 
         using namespace tsg_gdn_shared_projection;
         auto* input = node_at(g, s[0]);
@@ -2515,7 +2517,8 @@ namespace
             !weight_matches(qkv, GGML_TYPE_Q5_K, qkv_channels) || !weight_matches(beta, GGML_TYPE_Q8_0, beta_channels) ||
             !supports(graph_backend(g), input, qkv, beta) || inkling_backend() == nullptr) return false;
 
-        auto* out = inkling_node(g, kind_id, GGML_TYPE_F32, buffer_floats(), 1, 1, 1, { input, qkv, beta });
+        auto* out = inkling_node(g, kind_id, GGML_TYPE_F32, buffer_floats(), 1, 1, 1, { input, qkv, beta },
+            0, use_q5_matvec ? 1 : 0);
         g->inkling_descs.back().cuda_compute = compute;
         results = { ggml_view_2d(g->ctx, out, qkv_channels, 1, qkv_channels * sizeof(float), 0),
             ggml_view_2d(g->ctx, out, beta_channels, 1, beta_channels * sizeof(float), qkv_channels * sizeof(float)) };
@@ -3087,8 +3090,13 @@ namespace
         const bool packed = kind == FUSED_DELTA_NET_DECODE_PACKED_SCANS;
         if (!activated && !packed && kind != FUSED_DELTA_NET_DECODE_CONVS && kind != FUSED_DELTA_NET_DECODE_SCANS)
             return false;
-        if ((activated || packed) && !gdn_packed_decode_enabled()) return false;
         if (g_backend_type != BACKEND_TYPE_CUDA || !gdn_decode_batch_enabled() || inkling_backend() == nullptr) return false;
+        const char* c1_option = std::getenv("TS_Q4E_CUDA_GDN_C1_BATCH");
+        const int min_sequences = c1_option != nullptr && std::strcmp(c1_option, "1") == 0 && g->replayable
+            && !g->wide_token_products && !row_invariant_decode() && g->host_moe.empty() && g->tp_partials.empty()
+            && tsg::g_device_count.load(std::memory_order_relaxed) == 1 ? 1 : 2;
+        const bool single = min_sequences == 1 && ns == (activated ? 3 : 6);
+        if ((activated || packed) && !single && !gdn_packed_decode_enabled()) return false;
         std::vector<ggml_tensor*> in(static_cast<std::size_t>(ns));
         for (int i = 0; i < ns; i++)
             if ((in[static_cast<std::size_t>(i)] = node_at(g, s[i])) == nullptr) return false;
@@ -3105,7 +3113,7 @@ namespace
         if (activated || kind == FUSED_DELTA_NET_DECODE_CONVS)
         {
             // x [channels, n] (rows at any stride), kernel [taps, channels], then the windows [taps - 1, channels].
-            if (ns < 4 || ns - 2 > TSG_GDN_BATCH_MAX) return false;
+            if (ns < 2 + min_sequences || ns - 2 > TSG_GDN_BATCH_MAX) return false;
             ggml_tensor *x = in[0], *kern = in[1];
             const std::int64_t channels = x->ne[0], taps = kern->ne[0], n = ns - 2;
             if (!rows(x) || x->ne[1] != n || x->ne[2] != 1 || x->ne[3] != 1 || !f32_contiguous(kern) || kern->ne[1] != channels
@@ -3128,7 +3136,7 @@ namespace
         }
         if (packed)
         {
-            if (ns < 7 || ns - 5 > TSG_GDN_BATCH_MAX || nip != 4 || nfp != 1 || !std::isfinite(fp[0]) || fp[0] <= 0.0f)
+            if (ns < 5 + min_sequences || ns - 5 > TSG_GDN_BATCH_MAX || nip != 4 || nfp != 1 || !std::isfinite(fp[0]) || fp[0] <= 0.0f)
                 return false;
             const std::int64_t dk = ip[0], kHeads = ip[1], dv = ip[2], vHeads = ip[3], n = ns - 5;
             if (!tsg_gdn_scan_supported(dk, dv) || kHeads < 1 || vHeads < kHeads || vHeads > INT32_MAX || vHeads % kHeads != 0)
@@ -3155,7 +3163,7 @@ namespace
             return true;
         }
         // q, k [dk, kHeads, 1, n], v [dv, vHeads, 1, n], g, beta [1, vHeads, 1, n], then the states [dk, dv, vHeads].
-        if (ns < 7 || ns - 5 > TSG_GDN_BATCH_MAX) return false;
+        if (ns < 5 + min_sequences || ns - 5 > TSG_GDN_BATCH_MAX) return false;
         ggml_tensor *q = in[0], *k = in[1], *v = in[2], *gate = in[3], *beta = in[4];
         const std::int64_t dk = q->ne[0], kHeads = q->ne[1], dv = v->ne[0], vHeads = v->ne[1], n = ns - 5;
         for (ggml_tensor* t : { q, k, v, gate, beta })

@@ -16,10 +16,13 @@ namespace InferenceWeb.Tests;
 public sealed class GgmlCudaSharedGdnProjectionTests
 {
     private const string Flag = "TS_Q4E_CUDA_SHARE_GDN_ACTIVATION";
+    private const string MatvecFlag = "TS_Q4E_CUDA_GDN_Q5_MATVEC";
     private const int Hidden = 2048, QkvChannels = 12288, BetaChannels = 64;
 
-    [GgmlFact(BackendType.GgmlCuda)]
-    public unsafe void PackedQ5AndQ8ProductsMatchSeparateCudaMatvecsOnReplay()
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void PackedQ5AndQ8ProductsMatchSeparateCudaMatvecsOnReplay(bool specializedMatvec)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         CudaDevice device = CudaDevice.GetDevice(0);
@@ -41,8 +44,9 @@ public sealed class GgmlCudaSharedGdnProjectionTests
                 using var reference = new GgmlGraph(64, replayable: true);
                 using var candidate = new GgmlGraph(64, replayable: true);
                 env.Set(Flag, "0");
+                env.Set(MatvecFlag, "0");
                 int referenceInput = Build(reference, q5Key, q5.LongLength, q8Key, q8.LongLength, (nint)referenceResult, false);
-                env.Set(Flag, "1");
+                env.Set(specializedMatvec ? MatvecFlag : Flag, "1");
                 int candidateInput = Build(candidate, q5Key, q5.LongLength, q8Key, q8.LongLength, (nint)candidateResult, expectFusion);
                 for (int run = 0; run < 5; run++)
                 {

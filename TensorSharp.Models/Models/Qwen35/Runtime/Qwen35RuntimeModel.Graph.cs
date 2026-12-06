@@ -461,7 +461,9 @@ namespace TensorSharp.Models
         internal bool? CudaVerifyContiguousConvForTests { get; set; }
         internal int VerifyContiguousConvLayersForTests { get; private set; }
 
-        private readonly bool _shareCudaGdnActivation = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION") == "1";
+        private readonly bool _cudaC1GdnDecode = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_GDN_C1_BATCH") == "1";
+        private readonly bool _shareCudaGdnActivation = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION") == "1"
+            || Environment.GetEnvironmentVariable("TS_Q4E_CUDA_GDN_Q5_MATVEC") == "1";
         private readonly bool _cudaVerifyContiguousConv = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_CONTIGUOUS_CONV") == "1";
 
         protected override int EmitRecurrentMixer(GraphStep step, int layer, int normed)
@@ -577,11 +579,15 @@ namespace TensorSharp.Models
                 return gated;
             }
 
-            // A decode step of several sequences, a row each, where the executor runs the sequences' convolutions and scans in
+            // A decode step with one row per sequence, where the executor runs the sequences' convolutions and scans in
             // one dispatch each (GraphCapabilities.BatchedDeltaNetDecode): the gates, the SiLU, the norms and the gated norm
             // then run once over every row too. A graph that pauses for host experts runs its segments on the plain backend,
             // which has no such kernels.
-            bool batched = (proj >= 0 || !isPacked) && step.Sequences > 1 && !step.RecurrentSnapshots && !InPlaceRecurrentState
+            bool singleCudaDecode = _cudaC1GdnDecode && this is Qwen4ExpRuntimeModel && _backend == BackendType.GgmlCuda
+                && step.IsDecode && step.Sequences == 1 && step.Rank < 0 && Mesh.IsSingleDevice
+                && LayerSplitGroup == null && LayerPlacement == null && dk == 128 && dv == 128 && _convKernel == 4;
+            bool batched = (proj >= 0 || !isPacked) && (step.Sequences > 1 || singleCudaDecode)
+                && !step.RecurrentSnapshots && !InPlaceRecurrentState
                 && !BatchedDecodeRegionsDisabledForTests && step.Rows == step.Sequences
                 && (GraphExecutor?.Capabilities.BatchedDeltaNetDecode == true || BatchedDecodeRegionsForcedForTests)
                 && !AnyExpertLayerOffloaded();

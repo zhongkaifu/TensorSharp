@@ -95,7 +95,7 @@ namespace
 
     // A thread a channel of a sequence's row: the convolution over [window | row], then the window advanced past the row.
     // Each window element belongs to one thread, which reads it before it writes it.
-    template <bool Activate>
+    template <bool Activate, bool Exact = false>
     __global__ void gdn_decode_conv(ConvArgs a)
     {
         const int c = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y;
@@ -109,7 +109,8 @@ namespace
         in[hist] = xv;
         float conv = 0.0f;
         for (int j = 0; j < a.taps; j++) conv += in[j] * k[j];
-        if constexpr (Activate) conv /= 1.0f + expf(-conv);
+        if constexpr (Exact) conv = __fadd_rn(conv, 0.0f);
+        if constexpr (Activate) conv = ggml_cuda_op_silu_single(conv);
         a.y[(long long)s * a.channels + c] = conv;
         for (int j = 0; j < hist; j++) w[j] = in[j + 1];
     }
@@ -163,7 +164,7 @@ namespace
 
     // Grid (vHeads, n, columns / (kColsPerWarp * warps)), block (32, warps): as ggml's kernel, a warp split into kColsPerWarp
     // segments, each owning one state column and reducing within itself.
-    template <int S_v, bool Packed>
+    template <int S_v, bool Packed, bool Exact = false>
     __global__ void __launch_bounds__(32 * 4, 2) gdn_decode_scan(ScanArgs a)
     {
         constexpr int warp_size = 32;
@@ -195,13 +196,25 @@ namespace
                     const int i = lane * values_per_lane + r;
                     q_vals[r] = q_t[i];
                     k_vals[r] = k_t[i];
-                    q_sq += q_vals[r] * q_vals[r];
-                    k_sq += k_vals[r] * k_vals[r];
+                    if constexpr (!Exact)
+                    {
+                        q_sq += q_vals[r] * q_vals[r];
+                        k_sq += k_vals[r] * k_vals[r];
+                    }
+                }
+                if constexpr (Exact)
+                {
+                    static_assert(values_per_lane == 4);
+                    // Preserve the grouping of the vectorized ggml RMSNorm feeding this single-row scan.
+                    q_sq += q_vals[0] * q_vals[0] + q_vals[1] * q_vals[1] + q_vals[2] * q_vals[2] + q_vals[3] * q_vals[3];
+                    k_sq += k_vals[0] * k_vals[0] + k_vals[1] * k_vals[1] + k_vals[2] * k_vals[2] + k_vals[3] * k_vals[3];
                 }
                 // GraphEmitter.L2Norm uses RMSNorm(eps / d) followed by a scale of 1 / sqrt(d).
                 const float eps = a.norm_eps / S_v;
-                const float q_scale = rsqrtf(warp_reduce_sum<warp_size>(q_sq) / S_v + eps);
-                const float k_scale = rsqrtf(warp_reduce_sum<warp_size>(k_sq) / S_v + eps);
+                const float q_mean = warp_reduce_sum<warp_size>(q_sq) / S_v;
+                const float k_mean = warp_reduce_sum<warp_size>(k_sq) / S_v;
+                const float q_scale = rsqrtf(Exact ? __fadd_rn(q_mean, eps) : q_mean + eps);
+                const float k_scale = rsqrtf(Exact ? __fadd_rn(k_mean, eps) : k_mean + eps);
 #pragma unroll
                 for (int r = 0; r < values_per_lane; r++)
                 {
@@ -213,7 +226,8 @@ namespace
                 {
                     const float alpha = a.g[(long long)s * a.g_seq + h] + a.dt[h];
                     const float softplus = alpha > 20.0f ? alpha : log1pf(expf(alpha));
-                    gate[0] = expf(a.decay[h] * softplus);
+                    const float log_decay = Exact ? __fmul_rn(a.decay[h], softplus) : a.decay[h] * softplus;
+                    gate[0] = expf(log_decay);
                     gate[1] = 1.0f / (1.0f + expf(-a.beta[(long long)s * a.b_seq + h]));
                 }
             }
@@ -356,8 +370,14 @@ void tsg_gdn_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
             a.channels = (int)x->ne[0]; a.taps = (int)kernel->ne[0]; a.n = b->n;
             for (int s = 0; s < b->n; s++) a.window[s] = (float *)b->leaf[s]->data;
             const dim3 grid(blocks(a.channels, 128), b->n);
+            const bool exact = b->n == 1;
             if (d->kind == TSG_GDN_DECODE_ACTIVATED_CONVS)
-                gdn_decode_conv<true><<<grid, 128, 0, stream>>>(a);
+            {
+                if (exact) gdn_decode_conv<true, true><<<grid, 128, 0, stream>>>(a);
+                else gdn_decode_conv<true><<<grid, 128, 0, stream>>>(a);
+            }
+            else if (exact)
+                gdn_decode_conv<false, true><<<grid, 128, 0, stream>>>(a);
             else
                 gdn_decode_conv<false><<<grid, 128, 0, stream>>>(a);
         } break;
@@ -403,7 +423,10 @@ void tsg_gdn_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
             while (warps > 1 && a.v_heads * b->n * (S_v / (kColsPerWarp * warps)) < nsm) warps /= 2;
             const dim3 grid(a.v_heads, b->n, (S_v + kColsPerWarp * warps - 1) / (kColsPerWarp * warps));
             if (packed)
-                gdn_decode_scan<128, true><<<grid, dim3(32, warps), 0, stream>>>(a);
+            {
+                if (b->n == 1) gdn_decode_scan<128, true, true><<<grid, dim3(32, warps), 0, stream>>>(a);
+                else gdn_decode_scan<128, true><<<grid, dim3(32, warps), 0, stream>>>(a);
+            }
             else
                 gdn_decode_scan<128, false><<<grid, dim3(32, warps), 0, stream>>>(a);
         } break;

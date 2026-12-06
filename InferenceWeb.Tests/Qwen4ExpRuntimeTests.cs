@@ -71,6 +71,45 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     }
 
     [GgmlFact(BackendType.GgmlCuda)]
+    public void SingleSlotGdnRegionsPreserveQwen4DecodeAndContinuation()
+    {
+        const string option = "TS_Q4E_CUDA_GDN_C1_BATCH";
+        using var env = new NativeEnvScope();
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture();
+
+        float[][] Run(bool fused)
+        {
+            env.Set(option, fused ? "1" : "0");
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda);
+            var executor = Assert.IsType<GgmlGraphExecutor>(model.GraphExecutorForTests);
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            string[] ids = ["c1"];
+            unified.EnsureSequenceSlot(ids[0], 64);
+            var logits = new float[1][];
+            var output = new List<float[]>();
+            int position = 0;
+            long before = executor.DeltaNetDecodeRegionsServed;
+            long packedBefore = executor.PackedDeltaNetDecodeRegionsServed;
+            foreach (int[] input in new[] { Prompt }.Concat(Decode.Select(token => new[] { token })))
+            {
+                Assert.True(unified.TryForwardUnified(ids, [input], [position], logits));
+                if (position == 0) Assert.Equal(before, executor.DeltaNetDecodeRegionsServed);
+                output.Add((float[])logits[0].Clone());
+                position += input.Length;
+            }
+            Assert.Equal(fused, executor.DeltaNetDecodeRegionsServed > before);
+            Assert.Equal(fused, executor.PackedDeltaNetDecodeRegionsServed > packedBefore);
+            return output.ToArray();
+        }
+
+        float[][] reference = Run(false), candidate = Run(true);
+        AssertClose(reference, candidate, 1e-5, "C1 Qwen4 CUDA GDN regions");
+        Assert.Equal(reference.Select(row => Array.IndexOf(row, row.Max())),
+            candidate.Select(row => Array.IndexOf(row, row.Max())));
+    }
+
+    [GgmlFact(BackendType.GgmlCuda)]
     public void RaggedShortGdnPrefillRetainsSequenceStatesOnCuda()
         => AssertRaggedShortGdnPrefill(BackendType.GgmlCuda, expectServed: true);
 
