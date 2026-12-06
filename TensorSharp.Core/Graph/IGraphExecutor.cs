@@ -132,6 +132,8 @@ namespace TensorSharp.Graph
         public bool SparsePrefillSelectedCells { get; init; }
         /// <summary>The prefill indexer can read a strided view of complete F16 key pools in cache order.</summary>
         public bool StridedPrefillIndexKeys { get; init; }
+        /// <summary>A QSA verify can score F16 pooled keys in place with a strided view of the index cache.</summary>
+        public bool StridedVerifyIndexKeys { get; init; }
         /// <summary>A one-row QSA decode can give its selected cache rows to indexed flash attention.</summary>
         public bool SparseDecodeSelectedCells { get; init; }
         /// <summary>Runs <see cref="GraphFusion.PrefillRowJoin"/> as a single dispatch.</summary>

@@ -167,6 +167,8 @@ namespace TensorSharp.GGML
                 SparsePrefillSelectedCells = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("SPARSE_PREFILL"),
                 StridedPrefillIndexKeys = backend == GgmlBackendType.Cuda
                     && Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRIDED_PREFILL_INDEX_KEYS") == "1",
+                StridedVerifyIndexKeys = backend is GgmlBackendType.Cuda or GgmlBackendType.Metal
+                    && Environment.GetEnvironmentVariable("TS_GGML_STRIDED_VERIFY_INDEX_KEYS") != "0",
                 SparseDecodeSelectedCells = backend == GgmlBackendType.Cuda
                     && Environment.GetEnvironmentVariable("TS_GGML_CUDA_SPARSE_DECODE") == "1",
                 PrefillRowJoin = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_JOIN"),

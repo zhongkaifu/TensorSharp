@@ -113,6 +113,32 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
         return apart;
     }
 
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void CudaStridedQsaVerifyPreservesRejectedAndKeptRows() => CheckStridedQsaVerify(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void MetalStridedQsaVerifyPreservesRejectedAndKeptRows() => CheckStridedQsaVerify(BackendType.GgmlMetal);
+
+    private void CheckStridedQsaVerify(BackendType backend)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-strided-verify.gguf"),
+            indexerTopK: 8, indexerHeads: 4);
+        int[] lanes = [0, 1, 3];
+        (List<float[]>[] Rows, long Bytes) Measure(bool strided)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, backend) { StridedVerifyIndexKeysDisabledForTests = !strided };
+            var rows = Run(model, lanes);
+            Assert.Equal(Kept.Length, model.BatchedSpecVerifySteps);
+            return (rows, model.Census.InputBytes);
+        }
+
+        var gathered = Measure(strided: false);
+        var strided = Measure(strided: true);
+        Assert.True(strided.Bytes < gathered.Bytes, $"expected fewer pooled-key indices, saw {strided.Bytes} vs {gathered.Bytes} bytes");
+        for (int i = 0; i < lanes.Length; i++) Assert.Equal(0, Apart(gathered.Rows[i], strided.Rows[i]));
+    }
+
     /// <summary>Over an F16 cache and a q8_0 one, which the flash window kernels read (an F32 cache takes the generic attention).</summary>
     [CudaTheory]
     [InlineData(KvCacheDtype.F16)]
