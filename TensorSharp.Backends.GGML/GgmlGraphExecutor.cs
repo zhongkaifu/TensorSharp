@@ -28,6 +28,7 @@ namespace TensorSharp.GGML
         // executor, after the CLI or server has applied its configuration defaults.
         private readonly bool _fastSlotReset;
         private readonly bool _lazyRecurrentState;
+        private bool _residentStateCopy;
         private readonly bool _batchDecodeKvStores;
         private readonly bool _batchDenseDecodeAttention;
         private readonly bool _sharedExpertOverlap;
@@ -90,6 +91,7 @@ namespace TensorSharp.GGML
             {
                 _fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
                 _lazyRecurrentState = Environment.GetEnvironmentVariable("TS_GGML_CUDA_LAZY_REC_STATE") == "1";
+                _residentStateCopy = Environment.GetEnvironmentVariable("TS_GGML_CUDA_RESIDENT_STATE_COMMIT") != "0";
                 _batchDecodeKvStores = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1"
                     || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1";
                 _batchDenseDecodeAttention = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION") == "1"
@@ -201,6 +203,30 @@ namespace TensorSharp.GGML
         public bool TryZeroOwnedHostStorage(Storage storage, bool enabledForModel)
             => (_lazyRecurrentState || enabledForModel) && Backend == GgmlBackendType.Cuda
                 && storage is GgmlStorage ggml && ggml.TryZeroHostPages();
+
+        public bool CanCopyResidentF32State => _residentStateCopy;
+
+        public bool TryCopyResidentF32State(ReadOnlySpan<ResidentF32StateCopy> copies)
+        {
+            if (!CanCopyResidentF32State || copies.IsEmpty) return false;
+            Span<GgmlNative.ResidentF32Copy> native = copies.Length <= 128
+                ? stackalloc GgmlNative.ResidentF32Copy[copies.Length] : new GgmlNative.ResidentF32Copy[copies.Length];
+            for (int i = 0; i < copies.Length; i++)
+            {
+                ref readonly ResidentF32StateCopy copy = ref copies[i];
+                if (copy.Source.ElementType != DType.Float32 || copy.Target.ElementType != DType.Float32
+                    || copy.Source.Storage is not GgmlStorage || copy.Target.Storage is not GgmlStorage)
+                    return false;
+                native[i] = new(TensorComputePrimitives.GetStoragePointer(copy.Source), TensorComputePrimitives.GetStoragePointer(copy.Target),
+                    copy.SourceOffset, copy.TargetOffset, copy.RowBytes, copy.Rows, copy.SourceStride, copy.TargetStride);
+            }
+            try { return GgmlNative.TryCopyResidentF32State(native); }
+            catch (EntryPointNotFoundException)
+            {
+                _residentStateCopy = false;
+                return false;
+            }
+        }
 
         public bool TakesBatchedDecodeKvStores(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)
             => _batchDecodeKvStores && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);

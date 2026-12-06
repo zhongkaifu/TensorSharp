@@ -335,10 +335,18 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- verify windows
 
-        protected override void CommitHostVerify(int kept, int rows)
+        protected override bool UsesResidentStateCommit => true;
+
+        protected override void CommitHostVerifyState(RecurrentState state, int kept)
         {
-            foreach (RecurrentState state in ActiveRecurrentStates())
-                if (state is PleGdnState ple) ple.CommitVerify(kept);
+            if (state is PleGdnState ple) ple.CommitVerify(kept);
+        }
+
+        protected override void AddResidentCommitExtras(List<ResidentF32StateCopy> copies, DeviceGdnState state, int kept)
+        {
+            if (state is not PleGdnState { PleConvHistory: { } source } ple || Ple.ConvHistory == 0) return;
+            long rowBytes = (long)Ple.StreamFloats * sizeof(float);
+            copies.Add(new(source, ple.PleConv, kept * rowBytes, 0, rowBytes, Ple.ConvHistory, rowBytes, rowBytes));
         }
 
         /// <summary>The PLE conv window after the kept rows, from the verify's conv history.</summary>

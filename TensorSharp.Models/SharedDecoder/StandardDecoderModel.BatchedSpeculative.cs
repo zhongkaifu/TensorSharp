@@ -387,18 +387,31 @@ namespace TensorSharp.Models
             RestorePrimaryCache();
             try
             {
-                // The rings first: their kept rows (the verify wrote them, or the features it returned are written now).
-                CommitKeptVerify(requestIds, positions, kept);
-                for (int i = 0; i < requestIds.Count; i++)
+                var slots = new Slot[requestIds.Count];
+                for (int i = 0; i < slots.Length; i++)
                 {
                     if (!_slots.TryGetValue(requestIds[i], out Slot slot))
                         throw new InvalidOperationException($"{requestIds[i]} has no slot to commit.");
                     int rows = slot.VerifyRows;
                     if (kept[i] < 1 || (rows > 0 && kept[i] > rows) || slot.Length < positions[i] + kept[i])
                         throw new ArgumentOutOfRangeException(nameof(kept), $"{requestIds[i]} kept {kept[i]} rows of its window.");
+                    slots[i] = slot;
+                }
+                // The rings first: their kept rows (the verify wrote them, or the features it returned are written now).
+                CommitKeptVerify(requestIds, positions, kept);
+                bool committed = TryCommitRecurrentBatch(slots, kept);
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    Slot slot = slots[i];
                     slot.Length = positions[i] + kept[i];
+                    int rows = slot.VerifyRows;
                     if (rows <= 1) continue;
                     slot.VerifyRows = 0;
+                    if (committed)
+                    {
+                        slot.DeviceDirty = true;
+                        continue;
+                    }
                     BindSequenceCache(requestIds[i]);   // the commit sets the active request's states
                     CommitRecurrentPrefix(kept[i], rows);
                 }
@@ -408,5 +421,9 @@ namespace TensorSharp.Models
                 RestorePrimaryCache();
             }
         }
+
+        /// <summary>Settle the pending recurrent states in one executor call where the model can describe them as a batch.
+        /// A decline leaves every slot's recurrent state for the usual per-slot commit.</summary>
+        private protected virtual bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept) => false;
     }
 }

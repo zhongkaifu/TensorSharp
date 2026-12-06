@@ -119,6 +119,27 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
     [GgmlFact(BackendType.GgmlMetal)]
     public void MetalStridedQsaVerifyPreservesRejectedAndKeptRows() => CheckStridedQsaVerify(BackendType.GgmlMetal);
 
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ResidentSnapshotCommitMatchesThePerSlotGraphs()
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-resident-commit.gguf"),
+            indexerTopK: 8, indexerHeads: 4);
+        int[] lanes = [0, 1, 2, 3];
+        List<float[]>[] perSlot;
+        using (var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda) { ResidentStateCommitDisabledForTests = true })
+        {
+            perSlot = Run(model, lanes);
+            Assert.Equal(0, model.ResidentStateCommitBatches);
+        }
+        using (var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda))
+        {
+            var batched = Run(model, lanes);
+            Assert.Equal(Kept.Length, model.ResidentStateCommitBatches);
+            for (int i = 0; i < lanes.Length; i++) Assert.Equal(0, Apart(perSlot[i], batched[i]));
+        }
+    }
+
     private void CheckStridedQsaVerify(BackendType backend)
     {
         using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);

@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using TensorSharp.GGML;
 
 using TensorSharp.Graph;
@@ -97,8 +98,56 @@ namespace TensorSharp.Models
 
         // Commit programs replay per (verify buffer, kept, rows): only copies, no inputs.
         private readonly System.Collections.Generic.Dictionary<(IntPtr, int, int), IGraphPlan> _commitGraphs = new();
+        private List<ResidentF32StateCopy> _residentCommitCopies;
 
         internal int InjectedRecurrentCommitAllocationFailures { get; set; }
+        internal bool ResidentStateCommitDisabledForTests { get; set; }
+        internal int ResidentStateCommitBatches { get; private set; }
+
+        protected virtual bool UsesResidentStateCommit => false;
+
+        private protected override bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept)
+        {
+            if (!UsesResidentStateCommit || !TensorRecurrence || !Mesh.IsSingleDevice || RankGraphs || LayerSplitGroup != null || InPlaceRecurrentState
+                || ResidentStateCommitDisabledForTests || InjectedRecurrentCommitAllocationFailures > 0
+                || GraphExecutor is not IHostStateGraphExecutor { CanCopyResidentF32State: true } executor)
+                return false;
+
+            // A verify has already materialized the recurrent snapshots. The scheduler's different keep lengths
+            // select byte ranges of those same buffers, rather than specializing a commit graph for each length.
+            const long f = sizeof(float);
+            var copies = _residentCommitCopies ??= new List<ResidentF32StateCopy>();
+            try
+            {
+                for (int s = 0; s < slots.Length; s++)
+                {
+                    int rows = slots[s].VerifyRows;
+                    if (rows <= 1) continue;
+                    for (int layer = 0; layer < Config.NumLayers; layer++)
+                    {
+                        if (!_isRecurrent[layer] || !OwnsLayer(layer)) continue;
+                        if (slots[s].Recurrent?[layer]?[0] is not DeviceGdnState { Verifying: false } state
+                            || state.ConvHistory == null || state.Verify == null || state.WindowInPlace(rows))
+                            return false;
+                        long stateBytes = state.StateFloats * f;
+                        copies.Add(new(state.Verify, state.Ssm, SnapshotOffset(state, kept[s], rows) * f, 0,
+                            stateBytes, 1, stateBytes, stateBytes));
+                        long convBytes = state.ConvRows * f;
+                        copies.Add(new(state.ConvHistory, state.Conv, kept[s] * f, 0,
+                            convBytes, state.Channels, (state.ConvRows + rows) * f, convBytes));
+                        AddResidentCommitExtras(copies, state, kept[s]);
+                    }
+                }
+                if (copies.Count == 0 || !executor.TryCopyResidentF32State(CollectionsMarshal.AsSpan(copies))) return false;
+                for (int s = 0; s < slots.Length; s++)
+                    if (slots[s].VerifyRows > 1)
+                        foreach (RecurrentState[] layer in slots[s].Recurrent)
+                            if (layer?[0] is { } state) CommitHostVerifyState(state, kept[s]);
+                ResidentStateCommitBatches++;
+                return true;
+            }
+            finally { copies.Clear(); }
+        }
 
         protected override void OnGraphCacheCleared()
         {
@@ -261,11 +310,14 @@ namespace TensorSharp.Models
             }
             // Result layout [rows' outputs | state after the last row | state 1 row before | ...].
             int verify = GraphLeaf(g, state.Verify, cap * (state.RowFloats + stateFloats));
-            long from = state.RowFloats * rows + (rows - kept) * stateFloats;
+            long from = SnapshotOffset(state, kept, rows);
             return InPlaceRecurrentState
                 ? new CommitLayer(verify, GraphLeaf(g, state.Backing, state.StateOffset + stateFloats), verify, history, conv, 0, from, state.StateOffset)
                 : new CommitLayer(verify, GraphLeaf(g, state.Ssm, _headKDim, _headVDim, state.Ssm.Sizes[0]), verify, history, conv, 0, from, 0);
         }
+
+        private static long SnapshotOffset(DeviceGdnState state, int kept, int rows)
+            => state.RowFloats * rows + (rows - kept) * state.StateFloats;
 
         /// <summary>A layer's commit ops over its leaves; returns the conv window's write.</summary>
         private int EmitCommitLayer(GraphProgramBuilder g, DeviceGdnState state, in CommitLayer c, int kept, int rows)
@@ -338,12 +390,19 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>A family's host-side state settled by a verify that kept <paramref name="kept"/> of its
-        /// <paramref name="rows"/> (0: none, the state before the window stays).</summary>
-        protected virtual void CommitHostVerify(int kept, int rows) { }
+        /// <summary>Settle a family's host-side state after the active request kept part of a verify window.</summary>
+        protected virtual void CommitHostVerify(int kept, int rows)
+        {
+            foreach (RecurrentState state in ActiveRecurrentStates()) CommitHostVerifyState(state, kept);
+        }
+
+        /// <summary>Settle one host-side state after a verify kept <paramref name="kept"/> rows (0 keeps the prior state).</summary>
+        protected virtual void CommitHostVerifyState(RecurrentState state, int kept) { }
 
         /// <summary>What else the commit program copies for a layer's state (a family's extra histories).</summary>
         protected virtual void EmitCommitExtras(GraphProgramBuilder g, int layer, DeviceGdnState state, int kept, int rows) { }
+
+        protected virtual void AddResidentCommitExtras(List<ResidentF32StateCopy> copies, DeviceGdnState state, int kept) { }
 
         protected int GraphLeaf(GraphProgramBuilder g, Tensor t, params long[] ne)
             => g.Leaf(GraphLeafRole.State, GraphFormat.F32, ne, StateIdentity(t), t.Storage.ByteLength, handle: t);
