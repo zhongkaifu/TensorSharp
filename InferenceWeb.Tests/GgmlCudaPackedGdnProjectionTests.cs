@@ -35,6 +35,8 @@ public sealed class GgmlCudaPackedGdnProjectionTests
         => CompareWithSlices(8192, [256, 4], rows, replayable: true, packedOutputViews: true);
 
     [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(3)]
+    [InlineData(5)]
     [InlineData(6)]
     [InlineData(7)]
     [InlineData(8)]
@@ -48,6 +50,18 @@ public sealed class GgmlCudaPackedGdnProjectionTests
     [GgmlFact(BackendType.GgmlCuda)]
     public void PackedQ8BetaAndAlphaMatchSeparateDecodeProducts()
         => CompareWithSlices(2048, [32, 32], 1, replayable: true);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(3)]
+    [InlineData(5)]
+    public void PackedQ5KQkvAndGateVerifyRawProductsMatchSeparateProducts(int rows)
+        => CompareWithSlices(2048, [8192, 4096], rows, replayable: true, (int)GgmlTensorType.Q5_K, rawBits: true);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(3)]
+    [InlineData(5)]
+    public void PackedQ8BetaAndAlphaVerifyRawProductsMatchSeparateProducts(int rows)
+        => CompareWithSlices(2048, [32, 32], rows, replayable: true, rawBits: true);
 
     private static unsafe void CompareWithSlices(int inner, int[] widths, int rows, bool replayable, int format = GgmlType.Q8_0,
         bool packedOutputViews = false, bool rawBits = false)

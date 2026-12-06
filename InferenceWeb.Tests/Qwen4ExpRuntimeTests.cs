@@ -33,6 +33,47 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     // (the managed CPU) has no QSA layers at all.
     private string Fixture(bool qsa = true) => Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, $"q4e-{qsa}.gguf"), indexerTopK: 64, qsa: qsa);
 
+    [Theory]
+    [InlineData(512)]
+    [InlineData(256)]
+    public void UnifiedPrefillAllocationFallbackLearnsTheLargestSuccessfulHalf(int fits)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture();
+        using var recovering = new Qwen4ExpRuntimeModel(path, BackendType.Cpu);
+        using var reference = new Qwen4ExpRuntimeModel(path, BackendType.Cpu);
+        string[] ids = ["prompt"];
+        const int firstRows = 1024, nextRows = 640;
+        int[] tokens = Enumerable.Range(0, firstRows + nextRows).Select(i => Prompt[i % Prompt.Length]).ToArray();
+        recovering.EnsureSequenceSlot(ids[0], tokens.Length);
+        reference.EnsureSequenceSlot(ids[0], tokens.Length);
+
+        var attempts = new List<int>();
+        recovering.ForwardAllocationFailureForTests = (_, rows) =>
+        {
+            int width = Assert.Single(rows);
+            attempts.Add(width);
+            return width > fits;
+        };
+
+        var actual = new float[1][];
+        var expected = new float[1][];
+        void CheckForward(int start, int end)
+        {
+            Assert.True(recovering.TryForwardUnified(ids, [tokens[start..end]], [start], actual));
+            for (int at = start; at < end; at += fits)
+                Assert.True(reference.TryForwardUnified(ids, [tokens[at..Math.Min(at + fits, end)]], [at], expected));
+            Assert.Equal(expected[0], actual[0]);
+        }
+
+        CheckForward(0, firstRows);
+        Assert.Equal(fits == 512 ? [1024, 1024, 512, 512] : new[] { 1024, 1024, 512, 512, 256, 256, 256, 256 }, attempts);
+        attempts.Clear();
+
+        CheckForward(firstRows, tokens.Length);
+        Assert.Equal(fits == 512 ? [512, 128] : new[] { 256, 256, 128 }, attempts);
+    }
+
     [GgmlFact(BackendType.GgmlCpu)]
     public void CoalescedPlePrefillPreservesGgufPromptAndContinuation()
     {

@@ -2488,8 +2488,9 @@ namespace TensorSharp.Runtime.Scheduling
                 // Intermediate text chunks advance their slots without making a token available to the sampler.
                 // Use row I/O only when the entire forward can omit the head. One final or public checkpoint chunk
                 // keeps the ordinary forward for all of its companions. Adapter forwards keep their audited head.
+                // Self-following drafters keep their registered prompt rows through row I/O as well.
                 bool forwardedWithoutLogits = !canonical && decoders == 0 && features == null && model.SupportsUnifiedPrefillWithoutLogits
-                    && !_stepAdapterActive && !Speculation.Enabled && !_cbDebug && !FirstTokenLogitsDump.IsArmed
+                    && !_stepAdapterActive && !_cbDebug && !FirstTokenLogitsDump.IsArmed
                     && batch.TrueForAll(item => item.Work.IsPrefill && item.Row == null && item.Work.Sequence.MediaSpans.Count == 0
                         && MorePromptFollows(item.Work.Sequence, item.Start + item.Tokens.Length))
                     && model.TryForwardUnifiedRows(ids, tokens, starts, new float[batch.Count][], new bool[batch.Count],
