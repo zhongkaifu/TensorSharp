@@ -25,16 +25,17 @@ namespace TensorSharp.Models
 
         /// <summary>The widest window a verify takes per sequence: the rows a step writes by index and replays
         /// (<see cref="SmallChunkRows"/>), which the executor narrows to the drafter's block; on a stack whose rows
-        /// read their own experts, the sequences' share of <see cref="ExpertVerifyRowBudget"/> (at most
-        /// <see cref="ExpertVerifySequenceRows"/> each), and below two rows each (0) the sequences decode plainly together.</summary>
+        /// read their own experts, the sequences' share of <see cref="ExpertVerifyRowBudget"/>, subject to the model's
+        /// per-sequence bounds. Below two rows each (0) the sequences decode plainly together.</summary>
         public int BatchedSpecWindow(int sequences)
         {
             if (sequences < 1 || !SupportsUnifiedBatching || SpeculationRefusal != null || GraphUnsupportedReason() != null)
                 return 0;
             if (sequences == 1 || !RowsReadTheirOwnExperts) return SmallChunkRows;
-            if (ExpertVerifyRowsOverride == 0 && sequences > ExpertVerifyLaneLimit) return 0;
-            int budget = ExpertVerifyRowsOverride > 0 ? ExpertVerifyRowsOverride : ExpertVerifyRowBudget;
-            int perSequence = Math.Min(budget / sequences, ExpertVerifySequenceRowsOverride > 0 ? ExpertVerifySequenceRowsOverride : ExpertVerifySequenceRows);
+            int budgetShare = ExpertVerifyRowsOverride > 0
+                ? ExpertVerifyRowsOverride / sequences
+                : Math.Max(ExpertVerifyRowBudget / sequences, ExpertVerifyMinimumSequenceRows);
+            int perSequence = Math.Min(budgetShare, ExpertVerifySequenceRowsOverride > 0 ? ExpertVerifySequenceRowsOverride : ExpertVerifySequenceRows);
             return perSequence < 2 ? 0 : perSequence;
         }
 
@@ -49,7 +50,8 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual int ExpertVerifyRowBudget => 8;
 
-        protected virtual int ExpertVerifyLaneLimit => int.MaxValue;
+        /// <summary>The minimum window per sequence under the model's default expert verify budget.</summary>
+        protected virtual int ExpertVerifyMinimumSequenceRows => 0;
 
         /// <summary>The most rows of <see cref="ExpertVerifyRowBudget"/> one sequence of several takes.</summary>
         protected virtual int ExpertVerifySequenceRows => int.MaxValue;
@@ -75,6 +77,8 @@ namespace TensorSharp.Models
             => requiredRows;
 
         public virtual bool BatchedSpecCostGovernor => false;
+
+        public virtual int CanonicalGreedyPrefillChunk => 0;
 
         public int FusedCacheSeqLen(string requestId)
         {

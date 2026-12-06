@@ -186,6 +186,15 @@ Names cannot be empty, contain `=` or control characters; values cannot contain
 NUL. A map does not download files and never becomes an `--environment` argument.
 Normal command-line option precedence is unchanged.
 
+### Qwen4 GGUF single-stream decode on CUDA
+
+For greedy text decoding on a single SM120 GPU, layer the [ordinary decode settings](local/qwen4-35b-a3b-cuda-plain-decode.json)
+and then the [C1 settings](local/qwen4-35b-a3b-cuda-plain-c1.json) over the
+[Qwen4 GGUF CUDA preset](qwen4-35b-a3b-cuda.json). The last layer enables the
+fused shared-expert gate, stable QSA selection and exact Q6_K output screening.
+Screening uses about 217 MiB of additional GPU weight memory.
+See the [launch command and measured cases](../docs/models/qwen4.md#single-stream-gguf-cuda-decode).
+
 ### Qwen4 ModelOpt NVFP4 on Blackwell
 
 Use [qwen4-35b-a3b-blackwell-nvfp4.json](local/qwen4-35b-a3b-blackwell-nvfp4.json)

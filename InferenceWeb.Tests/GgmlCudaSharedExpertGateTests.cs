@@ -2,7 +2,9 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
 using TensorSharp;
+using TensorSharp.Cuda;
 using TensorSharp.GGML;
 using TensorSharp.Graph;
 using Xunit;
@@ -56,6 +58,78 @@ public sealed class GgmlCudaSharedExpertGateTests
                     Assert.InRange(MathF.Abs(separateOutput[i] - fusedOutput[i]), 0f, 2e-6f);
                 for (int i = 0; i < x.Length; i++) x[i] *= -0.8f;
             }
+        }
+    }
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public unsafe void ExactC1GatePreservesMmvfAndOrderedJoin(int rows, bool c1Region)
+    {
+        const int hidden = 2048;
+        const string flag = "TS_GGML_CUDA_C1_SHARED_EXPERT_GATE";
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        CudaDevice device = CudaDevice.GetDevice(0);
+        bool admitted = c1Region && rows == 1 && CudaDevice.GetDeviceCount() == 1
+            && device.ComputeCapabilityMajor == 12 && device.ComputeCapabilityMinor == 0;
+        using var env = new NativeEnvScope();
+        env.Set("TS_GGML_CUDA_SHARED_EXPERT_GATE", "0");
+        var random = new Random(4479);
+        var routed = new float[hidden * rows];
+        var shared = new float[routed.Length];
+        var activation = new float[routed.Length];
+        var expected = new float[routed.Length];
+        var actual = new float[routed.Length];
+        float[] weight = Enumerable.Range(0, hidden).Select(_ => random.NextSingle() - 0.5f).ToArray();
+        long rowBytes = routed.LongLength * sizeof(float);
+        long weightBytes = weight.LongLength * sizeof(float);
+
+        int[] Build(GgmlGraph graph, nint weightKey, nint output, bool expectFused)
+        {
+            graph.MarkBackendFusions();
+            int Input() => graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [hidden, rows], 0, rowBytes);
+            int r = Input(), s = Input(), x = Input();
+            int w = graph.Leaf(GgmlLeafRole.Weight, GgmlType.F32, [hidden, 1], weightKey, weightBytes);
+            Assert.Equal(expectFused, graph.FusedBegin((int)GraphFusion.SharedExpertGate, [r, s, x, w], c1Region ? [1] : [], []));
+            int gate = graph.Op(GgmlGraphOp.Sigmoid, graph.Op(GgmlGraphOp.MulMat, w, x));
+            int joined = graph.Op(GgmlGraphOp.Add, r, graph.Op(GgmlGraphOp.Mul, s, gate));
+            graph.FusedEnd([joined]);
+            graph.Output(joined, output, rowBytes);
+            return [r, s, x];
+        }
+
+        fixed (float* r = routed, s = shared, x = activation, w = weight, a = expected, b = actual)
+        {
+            nint weightKey = (nint)w;
+            try
+            {
+                using var reference = new GgmlGraph(32, replayable: true);
+                using var candidate = new GgmlGraph(32, replayable: true);
+                env.Set(flag, "0");
+                int[] referenceInputs = Build(reference, weightKey, (nint)a, false);
+                env.Set(flag, "1");
+                int[] candidateInputs = Build(candidate, weightKey, (nint)b, admitted);
+                nint[] values = [(nint)r, (nint)s, (nint)x];
+                long[] sizes = [rowBytes, rowBytes, rowBytes];
+                foreach (float amplitude in new[] { 1f, -0.001f, -16f, 64f, 0f })
+                {
+                    for (int i = 0; i < routed.Length; i++)
+                    {
+                        activation[i] = amplitude * (random.NextSingle() - 0.5f);
+                        routed[i] = random.NextSingle() - 0.5f;
+                        shared[i] = random.NextSingle() - 0.5f;
+                    }
+                    routed[0] = -0.0f;
+                    shared[0] = +0.0f;
+                    Assert.True(reference.Run(referenceInputs, values, sizes), GgmlBasicOps.LastNativeError());
+                    Assert.True(candidate.Run(candidateInputs, values, sizes), GgmlBasicOps.LastNativeError());
+                    Assert.True(MemoryMarshal.AsBytes(expected.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(actual.AsSpan())),
+                        $"Shared expert gate changed output bits at amplitude {amplitude} for {rows} rows.");
+                }
+                Assert.Equal(admitted ? 3L : 0L, reference.Census()[1] - candidate.Census()[1]);
+            }
+            finally { GgmlBasicOps.InvalidateHostBuffer(weightKey); }
         }
     }
 }

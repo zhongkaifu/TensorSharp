@@ -12,6 +12,7 @@ inline constexpr int TSG_CUDA_QSA_DECODE_MASK = 111;
 inline constexpr int TSG_CUDA_QSA_INDEX_SCORES = 112;
 inline constexpr int TSG_CUDA_QSA_PREFILL_INDEX_BF16 = 118;
 inline constexpr int TSG_CUDA_QSA_PREFILL_TOP_K = 119;
+inline constexpr int TSG_CUDA_QSA_DECODE_STABLE_TOP_K = 128;
 inline constexpr int TSG_QSA_KEY_SEQUENCES = 16;
 
 struct tsg_qsa_key_batch
@@ -33,3 +34,4 @@ struct tsg_qsa_key_batch
 
 void tsg_qsa_keys_cuda_compute(ggml_tensor* dst, ggml_backend_t backend);
 void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend);
+bool tsg_qsa_decode_stable_top_k_supported(ggml_backend_t backend, int64_t pools);

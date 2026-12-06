@@ -757,6 +757,44 @@ public class ConfigFileArgsTests : IDisposable
         Assert.True(scheduler.MaxNumRunningSequences > 1);
     }
 
+    [Theory]
+    [InlineData(null, null, "1", "11264", null)]
+    [InlineData("0", null, "16", "65536", "1")]
+    [InlineData("0", "ggml_cpu", "4", "131072", null)]
+    public void Qwen4CudaPlainC1Overlay_RespectsExplicitSettings(
+        string? kernelOverride, string? backendOverride, string concurrency, string context, string? parity)
+    {
+        string config = Path.Combine(RepoRoot(), "config");
+        string ordinary = Path.Combine(config, "local", "qwen4-35b-a3b-cuda-plain-decode.json");
+        string[] c1Flags = ["TS_GGML_CUDA_Q6_GREEDY_SCREEN", "TS_GGML_CUDA_C1_SHARED_EXPERT_GATE",
+            "TS_GGML_CUDA_QSA_DECODE_STABLE_TOP_K"];
+        using var environment = new NativeEnvScope();
+        using var plain = JsonDocument.Parse(File.ReadAllText(ordinary), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
+        foreach (JsonProperty entry in plain.RootElement.GetProperty("environment").EnumerateObject())
+            environment.Set(entry.Name, null);
+        foreach (string flag in c1Flags) environment.Set(flag, kernelOverride);
+        environment.Set("TS_SCHED_MAX_RUNNING_SEQS", concurrency);
+        environment.Set("MAX_CONTEXT", context);
+        environment.Set("TS_QWEN4_CUDA_GREEDY_PARITY", parity);
+
+        string[] backendArgs = backendOverride == null ? [] : ["--backend", backendOverride];
+        string[] args = ConfigFileArgs.Expand([
+            "--config", Path.Combine(config, "qwen4-35b-a3b-cuda.json"),
+            "--config", ordinary,
+            "--config", Path.Combine(config, "local", "qwen4-35b-a3b-cuda-plain-c1.json"),
+            "--model", "target.gguf", "--mmproj", "none", "--no-spec",
+            ..backendArgs,
+        ], TextWriter.Null, interactiveProgress: false);
+
+        Assert.Equal(backendOverride ?? "ggml_cuda", args[Array.IndexOf(args, "--backend") + 1]);
+        Assert.Contains("--no-spec", args);
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_SPARSE_DECODE"));
+        Assert.All(c1Flags, flag => Assert.Equal(kernelOverride ?? "1", Environment.GetEnvironmentVariable(flag)));
+        Assert.Equal(concurrency, Environment.GetEnvironmentVariable("TS_SCHED_MAX_RUNNING_SEQS"));
+        Assert.Equal(context, Environment.GetEnvironmentVariable("MAX_CONTEXT"));
+        Assert.Equal(parity, Environment.GetEnvironmentVariable("TS_QWEN4_CUDA_GREEDY_PARITY"));
+    }
+
     private static string RepoRoot()
     {
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)

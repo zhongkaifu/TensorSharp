@@ -215,6 +215,7 @@
         "qwen4-35b-a3b",
         "qwen4-35b-a3b-cuda",
         "qwen4-35b-a3b-cuda-plain-decode",
+        "qwen4-35b-a3b-cuda-plain-c1",
         "qwen4-35b-a3b-cuda-dflash2",
         "qwen4-35b-a3b-cuda-dflash2-long-context",
         "qwen4-35b-a3b-blackwell-nvfp4",
@@ -4495,6 +4496,30 @@
       "layout": "moe",
       "notes": [
         "Apply after the Qwen4 CUDA model preset for ordinary GGUF text decode. The overlay enables packed projections, shared-expert overlap, and shape-specific SM120 projection and routed-expert kernels.",
+        "The inventory records the profile without scheduling automatic model qualification."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-cuda-plain-c1",
+      "config": "config/local/qwen4-35b-a3b-cuda-plain-c1.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "requires_configs": [
+        "config/qwen4-35b-a3b-cuda.json",
+        "config/local/qwen4-35b-a3b-cuda-plain-decode.json"
+      ],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-cuda-plain-c1.json",
+        "docs/models/qwen4.md",
+        "InferenceWeb.Tests/ConfigFileArgsTests.cs"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Fused shared-expert gating, stable QSA selection on CCCL 3.2.0, and optional Q6_K output screening for greedy text decode on a single SM120 device. Screening uses about 217 MiB more weight memory.",
         "The inventory records the profile without scheduling automatic model qualification."
       ],
       "status": "configured"

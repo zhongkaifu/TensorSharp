@@ -280,12 +280,11 @@ namespace
         bool in_graph = false;
     };
 
-    // The IO buffer's roles: each operand a kind's operation keeps there, one region per role (every region of the
-    // kind reuses it; different kinds never share one).
+    // The IO buffer's scratch roles: one region per role, reused by that kind's operations.
     enum IoRole
     {
         IO_GDN_QKV, IO_GDN_Z, IO_GDN_ALPHA, IO_GDN_BETA, IO_GDN_Y, IO_HC_MIXED, IO_HC_INJECT,
-        IO_SEL_Q, IO_SEL_MASK, IO_SEL_IDX, IO_SEL_CNT, IO_SEL_OUT,
+        IO_SEL_Q, IO_SEL_MASK, IO_SEL_IDX, IO_SEL_CNT,
         // The residual streams a prompt's hyper-connection scatters read and write, alternating between two regions
         // (a scatter reads one and writes the other: the version it reads is still the hyper-connection read's input),
         // and the block output each scatter adds.
@@ -318,7 +317,7 @@ namespace
         case SELECTED_ATTENTION:
         {
             std::vector<std::pair<IoRole, ggml_tensor*>> ops{ { IO_SEL_Q, r.in[0] }, { IO_SEL_IDX, r.results[0] },
-                { IO_SEL_CNT, r.results[1] }, { IO_SEL_OUT, r.results[2] } };
+                { IO_SEL_CNT, r.results[1] } };
             if (r.in[3] != nullptr) ops.emplace_back(IO_SEL_MASK, r.in[3]);
             return ops;
         }
@@ -2034,18 +2033,23 @@ namespace
         if (r.indexed_decode && width != capacity) return nullptr;
         const int stride = r.indexed_decode ? GGML_PAD(capacity, kFlashAttnKvStride) : capacity;
         const int prior_inkling_nodes = g->inkling_nodes;
+        const bool ranks_scores = r.picks == 512 && picks->op == GGML_OP_TOP_K && picks->src[0] == scores;
         // The block-per-row selector pays off once the FP32 score matrix reaches 64 MiB.
         constexpr int64_t minimum_score_elements = 16 * 1024 * 1024;
-        const bool large_selection = !r.indexed_decode && r.picks == 512 && rows >= 256 && scores->ne[0] >= 4096 &&
-            rows * scores->ne[0] >= minimum_score_elements && picks->op == GGML_OP_TOP_K && picks->src[0] == scores;
-        const char* top_k_option = large_selection ? std::getenv("TS_GGML_CUDA_QSA_PREFILL_TOP_K") : nullptr;
-        const bool fused_top_k = top_k_option != nullptr && std::strcmp(top_k_option, "1") == 0;
-        // Consume an unordered radix selection only inside this region. A generic TopK
-        // consumer still gets its original output and the decode graph keeps its fixed layout.
-        auto* selected = fused_top_k
-            ? inkling_node(g, TSG_CUDA_QSA_PREFILL_TOP_K, GGML_TYPE_I32, stride + 1, rows, 1, 1,
-                {scores, r.positions}, stride, r.window)
-            : inkling_node(g, TSG_CUDA_QSA_COMPACT, GGML_TYPE_I32, stride + !r.indexed_decode, rows, 1, 1,
+        const bool large_selection = !r.indexed_decode && rows >= 256 && scores->ne[0] >= 4096 &&
+            rows * scores->ne[0] >= minimum_score_elements;
+        const char* prefill_top_k = ranks_scores && large_selection ? std::getenv("TS_GGML_CUDA_QSA_PREFILL_TOP_K") : nullptr;
+        const char* decode_top_k = ranks_scores && r.indexed_decode ? std::getenv("TS_GGML_CUDA_QSA_DECODE_STABLE_TOP_K") : nullptr;
+        ggml_tensor* selected;
+        if (decode_top_k != nullptr && std::strcmp(decode_top_k, "1") == 0
+            && tsg_qsa_decode_stable_top_k_supported(graph_backend(g), scores->ne[0]))
+            selected = inkling_node(g, TSG_CUDA_QSA_DECODE_STABLE_TOP_K, GGML_TYPE_I32, stride, 1, 1, 1,
+                {scores, r.positions}, stride, r.window);
+        else if (prefill_top_k != nullptr && std::strcmp(prefill_top_k, "1") == 0)
+            selected = inkling_node(g, TSG_CUDA_QSA_PREFILL_TOP_K, GGML_TYPE_I32, stride + 1, rows, 1, 1,
+                {scores, r.positions}, stride, r.window);
+        else
+            selected = inkling_node(g, TSG_CUDA_QSA_COMPACT, GGML_TYPE_I32, stride + !r.indexed_decode, rows, 1, 1,
                 {picks, scores, r.positions}, stride, r.window, r.indexed_decode ? 1 : 0);
         g->inkling_descs.back().cuda_compute = tsg_qsa_selected_cuda_compute;
         if (r.indexed_decode)
@@ -2132,15 +2136,16 @@ namespace
         return true;
     }
 
-    bool try_serve_shared_expert_gate(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    bool try_serve_shared_expert_gate(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
+                                      std::vector<ggml_tensor*>& results)
     {
         if (kind != FUSED_SHARED_EXPERT_GATE || ns != 4 || !g->replayable || g_backend_type != BACKEND_TYPE_CUDA)
             return false;
-        static const bool enabled = [] {
-            const char* option = std::getenv("TS_GGML_CUDA_SHARED_EXPERT_GATE");
-            return option != nullptr && std::strcmp(option, "1") == 0;
-        }();
-        if (!enabled || inkling_backend() == nullptr) return false;
+        const char* legacy = std::getenv("TS_GGML_CUDA_SHARED_EXPERT_GATE");
+        const char* c1 = nip == 1 && ip != nullptr && ip[0] == 1 ? std::getenv("TS_GGML_CUDA_C1_SHARED_EXPERT_GATE") : nullptr;
+        const bool allow_legacy = legacy != nullptr && std::strcmp(legacy, "1") == 0;
+        const bool allow_exact = c1 != nullptr && std::strcmp(c1, "1") == 0;
+        if ((!allow_legacy && !allow_exact) || inkling_backend() == nullptr) return false;
         ggml_tensor* routed = node_at(g, s[0]);
         ggml_tensor* shared = node_at(g, s[1]);
         ggml_tensor* x = node_at(g, s[2]);
@@ -2152,8 +2157,14 @@ namespace
             !ggml_are_same_shape(x, routed) || !ggml_are_same_shape(x, shared) ||
             weight->ne[0] != hidden || ggml_nelements(weight) != hidden)
             return false;
+        const Leaf* leaf = allow_exact ? leaf_of(g, weight) : nullptr;
+        const bool exact = allow_exact && hidden == 2048 && rows == 1 && x->view_offs % (2 * sizeof(float)) == 0
+            && leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && !row_invariant_decode()
+            && g->backend_fusions && !g->wide_token_products && g->host_moe.empty() && g->tp_partials.empty()
+            && tsg::g_device_count.load(std::memory_order_relaxed) == 1 && tsg_shared_expert_gate_exact_c1_supported(graph_backend(g));
+        if (!exact && !allow_legacy) return false;
         results = { inkling_node(g, TSG_SHARED_EXPERT_GATE, GGML_TYPE_F32, hidden, rows, 1, 1,
-            { routed, shared, x, weight }) };
+            { routed, shared, x, weight }, exact ? 1 : 0) };
         return true;
     }
 
@@ -4284,7 +4295,62 @@ namespace
 #endif
     }
 
-    // The served regions' operands into the IO buffer: one region per role, which every region of the kind reuses.
+    // Concurrent prompt lanes' selected-attention outputs stay live until their rows are joined. Place them
+    // after the shared scratch, reusing slots only once the preceding output's consumers have run.
+    void plan_selected_outputs(TsgGraph* g, std::vector<std::pair<ggml_tensor*, std::size_t>>& bindings)
+    {
+        std::unordered_map<const ggml_tensor*, std::size_t> last_use;
+        for (const DeviceRegion& r : g->regions)
+            if (r.kind == SELECTED_ATTENTION) last_use.emplace(r.results[2], 0);
+        if (last_use.empty()) return;
+
+        auto use = [&](const ggml_tensor* t, std::size_t segment) {
+            if (t == nullptr) return;
+            if (t->view_src != nullptr) t = t->view_src;
+            if (auto it = last_use.find(t); it != last_use.end()) it->second = std::max(it->second, segment);
+        };
+        const std::size_t seams = g->host_moe.size();
+        int node = 0;
+        for (std::size_t seg = 0; seg <= seams; seg++)
+        {
+            for (; node < g->seg_end[seg]; node++)
+            {
+                const ggml_tensor* op = ggml_graph_node(g->graph, node);
+                use(op->view_src, seg);
+                for (const ggml_tensor* src : op->src) use(src, seg);
+            }
+            if (seg == seams) break;
+            const tsg::HostMoeSegment& hm = g->host_moe[seg];
+            // The graph nodes in this segment run before its seam. An operand read by the seam itself must
+            // stay separate from what the same seam writes.
+            for (const ggml_tensor* input : hm.device_inputs) use(input, seg + 1);
+            for (const ggml_tensor* input : { hm.moe_in, hm.sel_ids, hm.weights, hm.verify_gpu, hm.up_scales, hm.pred_next })
+                use(input, seg + 1);
+        }
+        for (const Output& o : g->outputs) use(o.tensor, seams);
+        for (const GreedyHead& h : g->greedy)
+            for (const ggml_tensor* t : { h.logits, h.mask, h.ids, h.values, h.sums }) use(t, seams);
+        for (const ggml_tensor* t : g->tp_partials) use(t, seams);
+
+        std::vector<std::size_t> slot_live_until;
+        for (std::size_t seg = 0; seg < seams; seg++)
+            for (ggml_tensor* t : g->host_moe[seg].device_outputs)
+            {
+                const auto it = last_use.find(t);
+                if (it == last_use.end()) continue;
+                const auto free = std::find_if(slot_live_until.begin(), slot_live_until.end(),
+                    [seg](std::size_t end) { return end <= seg; });
+                const std::size_t slot = static_cast<std::size_t>(free - slot_live_until.begin());
+                const std::size_t end = std::max(it->second, seg + 1);
+                if (free == slot_live_until.end()) slot_live_until.push_back(end);
+                else *free = end;
+                bindings.emplace_back(t, slot);
+            }
+        if (bindings.size() != last_use.size())
+            throw std::runtime_error("graph builder: selected attention outputs do not match their device operations");
+    }
+
+    // The served regions' operands into the IO buffer, shared by role for scratch or by live interval for results.
     void bind_regions(TsgGraph* g)
     {
         if (g->regions.empty()) return;
@@ -4299,6 +4365,20 @@ namespace
             off[role] = bytes;
             bytes += size[role];
         }
+        std::vector<std::pair<ggml_tensor*, std::size_t>> selected_outputs;
+        plan_selected_outputs(g, selected_outputs);
+        std::vector<std::size_t> selected_offsets;
+        for (const auto& [t, slot] : selected_outputs)
+        {
+            if (slot == selected_offsets.size()) selected_offsets.push_back(0);
+            selected_offsets[slot] = std::max(selected_offsets[slot], aligned(ggml_nbytes(t)));
+        }
+        for (std::size_t& offset : selected_offsets)
+        {
+            const std::size_t length = offset;
+            offset = bytes;
+            bytes += length;
+        }
         if (bytes == 0) return;   // regions served inside the graph only
         g->io = device_io(graph_backend(g), bytes);
         auto* base = static_cast<char*>(ggml_backend_buffer_get_base(g->io->buf));
@@ -4306,6 +4386,9 @@ namespace
             for (const auto& [role, t] : io_operands(r))
                 if (ggml_backend_tensor_alloc(g->io->buf, t, base + off[role]) != GGML_STATUS_SUCCESS)
                     throw std::runtime_error("graph builder: binding a device operation's operand failed");
+        for (const auto& [t, slot] : selected_outputs)
+            if (ggml_backend_tensor_alloc(g->io->buf, t, base + selected_offsets[slot]) != GGML_STATUS_SUCCESS)
+                throw std::runtime_error("graph builder: binding a selected attention output failed");
     }
 
     // ggml-cpu (ggml_ops_cpu_graph.h): weights only products read go into its repacked layout, and the graph's widest
@@ -4473,7 +4556,6 @@ namespace
         for (const auto& batch : g->gdn_batches)
             for (int s = 0; s < batch.n; s++) ggml_build_forward_expand(g->graph, batch.leaf[s]);
 #endif
-        bind_regions(g);
         // Effects and host-expert pauses in program order: a pause's boundary tensors come before any node that
         // reads its result (moe_out has no producer, so nothing else orders them).
         for (const auto& [kind, index] : g->order)
@@ -4669,6 +4751,7 @@ namespace
         (void) fallbacks;
         if (!g->host_moe.empty() && !tsg::host_moe_build_segment_ends(g->graph, g->host_moe, g->seg_end, "graph builder"))
             return false;
+        bind_regions(g);
         pack_run_inputs(g);
 
         // Once the graph is allocated (an output flag set before would keep the node's memory to the graph's end): no
@@ -5602,7 +5685,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         std::vector<ggml_tensor*> in_graph;
         std::string inkling_why;
         if (try_serve_inkling(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph, inkling_why)
-            || try_serve_shared_expert_gate(g, kind, srcs, nsrc, in_graph)
+            || try_serve_shared_expert_gate(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_inkling_stage(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_shared_expert_overlap(g, kind, srcs, nsrc, in_graph)
             || try_serve_hc_read(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)

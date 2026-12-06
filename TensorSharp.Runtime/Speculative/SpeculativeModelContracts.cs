@@ -645,6 +645,10 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>Measure the entire multi-request step against verifying only its anchors. Requires exact windows.</summary>
         bool BatchedSpecCostGovernor => false;
 
+        /// <summary>Use isolated, fixed-size prompt chunks and the ordinary one-row target arithmetic for greedy
+        /// verification. Draft proposals can still be batched. Zero retains the model's fast serving paths.</summary>
+        int CanonicalGreedyPrefillChunk => 0;
+
         /// <summary>
         /// Forward <paramref name="tokens"/> ([sequences * window], sequence-major:
         /// each sequence's anchor then its drafts, padded) at

@@ -73,10 +73,9 @@ namespace TensorSharp.Models
             public int PendingStart, PendingCount;
         }
 
-        /// <summary>Rings beyond the model's own (81 MB each on Qwen3.8-27B's DFlash2).
-        /// More concurrent speculating requests than this steal the least recently
-        /// used ring, which costs the loser its drafting context, never correctness.</summary>
-        private const int MaxDFlashRequestRings = 8;
+        /// <summary>Rings beyond the model's own. When all rings are owned, another request may take the least recently
+        /// used ring and start its own drafting context.</summary>
+        private protected virtual int MaxPooledDFlashRings => 8;
 
         private DFlashRing _dflashModelRing;
         private DFlashRing _dflashActiveRing;
@@ -368,7 +367,7 @@ namespace TensorSharp.Models
             // conversation whose cached prefix is gone is never continued. On Qwen3.8-27B DFlash2 the long-turn reproducer of
             // issue #383 had grown the pool to nine 81 MiB rings, most of them for the server's warm-up chats and for
             // conversations the prefix cache had evicted, beside two retained conversations.
-            if (chosen == null && (_dflashRingPool?.Count ?? 0) < MaxDFlashRequestRings
+            if (chosen == null && (_dflashRingPool?.Count ?? 0) < MaxPooledDFlashRings
                 && (!AnyKeptDFlashRing() || (KeptDFlashRingCount() < KeptContextsWorthARing && RoomForDFlashRing(DFlashRingBytes))))
             {
                 chosen = AllocateDFlashRing();

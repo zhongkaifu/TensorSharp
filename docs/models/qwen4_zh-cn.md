@@ -330,6 +330,28 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
   --config config/local/qwen4-35b-a3b-cuda-plain-decode.json --no-spec --mmproj none
 ```
 
+在单张 SM120 GPU 上，单路贪心解码可在普通解码设置之后叠加
+[C1 设置](../../config/local/qwen4-35b-a3b-cuda-plain-c1.json)。
+它将符合条件的单 token 解码行的共享专家投影、Sigmoid、缩放和相加合并执行，同时开启精确的
+Q6_K 输出筛选，后者额外占用约 217 MiB 权重显存。可能胜出的候选继续用原始 Q6_K 算术评分，
+同分时取 token ID 较小的候选。CCCL 3.2.0 上，当 QSA 池化键数在 1,025–4,096 之间时，
+同一个内核按 ggml 的 CUB 稳定顺序排序，并压紧选中的缓存行。请求需将温度设为零。
+
+```bash
+TS_SCHED_MAX_RUNNING_SEQS=1 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
+  --config config/qwen4-35b-a3b-cuda.json \
+  --config config/local/qwen4-35b-a3b-cuda-plain-decode.json \
+  --config config/local/qwen4-35b-a3b-cuda-plain-c1.json \
+  --no-spec --mmproj none --sampling-precedence request
+```
+
+在 RTX PRO 4000 Blackwell 上使用 UD-IQ4_XS 和 F16 KV，对三条 10,047–10,048 token
+的提示各测两轮，关闭推测解码和前缀缓存。输出 64 和 256 token 时，解码中位数从上一版
+调优构建的 151.96 和 153.61 提升到 154.13 和 155.09 tok/s。同条件下 Strata 0.2.28
+为 152.39 和 150.80 tok/s。TensorSharp 两档首 token 延迟中位数均为 2.04 秒，Strata
+为 2.89 秒。TensorSharp 的 14 组配对输出逐字节一致，包括两条自然结束的留出题，答对数
+保持 14/14。两版 TensorSharp 的采样显存峰值均为 21,460 MiB。
+
 CUDA DFlash2 还可以单独启用以下执行优化。
 `TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` 在首次验证分配循环状态时预留首选短窗口容量，
 首次遇到五行验证时可继续使用同一组缓冲区，保留已录制的其他宽度的图。收益在 64K 单路解码测到，测试通过

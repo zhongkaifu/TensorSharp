@@ -395,9 +395,14 @@ passed a request with 16,407 input tokens followed by two active requests at
 once with the vision projector and DFlash2 both available.
 
 The causal DFlash2 runtime compares drafting and anchor-only decode for each
-eligible concurrent batch size. On Metal, three or more simultaneous Qwen4
-decode streams use ordinary batched decode by default. A lone stream or a pair
-can still draft as the number of active streams changes.
+eligible concurrent batch size. With the default verify budget, three or more
+simultaneous Qwen4 decode streams can each verify one draft token per step.
+The cost governor can temporarily pause drafting for a batch size when its
+measurements favor anchor-only decode.
+
+On Metal, the selected-cell attention used in long prompts keeps each concurrent
+request's output live until the batched attention graph consumes it. Ordinary
+decoding, MTP, and DFlash2 all use this prompt path.
 
 For a manual download, replace `--config` with `--model` pointing
 at the first shard, the desired `--backend`, and the matching `--mmproj` for
@@ -452,6 +457,36 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
   --config config/qwen4-35b-a3b-cuda.json \
   --config config/local/qwen4-35b-a3b-cuda-plain-decode.json --no-spec --mmproj none
 ```
+
+#### Single-stream GGUF CUDA decode
+
+For greedy decoding on a single SM120 GPU, add the
+[C1 overlay](../../config/local/qwen4-35b-a3b-cuda-plain-c1.json) after the
+ordinary decode overlay. It fuses the shared-expert projection, sigmoid, scale,
+and addition for eligible single-token rows. It also enables exact Q6_K output
+screening with about 217 MiB of additional GPU weight memory. Scores that could
+win are evaluated with the original Q6_K arithmetic and the usual lowest-token-ID
+tie rule. With CCCL 3.2.0 and 1,025–4,096 pooled QSA keys, one kernel ranks the
+scores with ggml's stable CUB ordering and compacts the selected cache rows.
+Send a temperature of zero with each request.
+
+```bash
+TS_SCHED_MAX_RUNNING_SEQS=1 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
+  --config config/qwen4-35b-a3b-cuda.json \
+  --config config/local/qwen4-35b-a3b-cuda-plain-decode.json \
+  --config config/local/qwen4-35b-a3b-cuda-plain-c1.json \
+  --no-spec --mmproj none --sampling-precedence request
+```
+
+On an RTX PRO 4000 Blackwell with UD-IQ4_XS and F16 KV, two sweeps over three
+10,047–10,048-token prompts ran with speculation and prefix caching disabled.
+Median decode for 64 and 256 output tokens reached 154.13 and 155.09 tok/s,
+up from 151.96 and 153.61 on the earlier tuned TensorSharp build. Strata 0.2.28
+measured 152.39 and 150.80 tok/s in the same conditions. TensorSharp median
+TTFT was 2.04 s for either length, and Strata took 2.89 s. All 14 TensorSharp
+pairs, including two held-out prompts that ended naturally, matched byte for
+byte and preserved every correct answer. Both TensorSharp builds peaked at
+21,460 MiB of sampled VRAM.
 
 The CUDA DFlash2 preset can also use opt-in execution changes.
 `TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` reserves the preferred short recurrent
@@ -555,9 +590,9 @@ deliberate default difference.
 
 ## Speculative decoding and validation limits
 
-The Unsloth target also contains an embedded NextN MTP draft block. When loading
-the target directly, pass `--spec` to use that head, or
-`--draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf` to use the
+The Unsloth target contains an embedded NextN MTP draft block. When loading the
+target directly, select it with `--spec --spec-type draft-head`. Use
+`--spec --spec-type block --draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf` for the
 [DFlash2 companion](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)
 that the presets use. Pass `--no-spec` to disable speculative decoding and skip
 the preset's draft download. The DFlash2
@@ -565,11 +600,20 @@ graph uses causal attention within the block and reads the prepared mixer
 inputs at zero-based target layers 20, 24, 28, 32 and 36. The shared
 runtime verifies the draft tokens against the target. This companion defaults
 to four proposals per verify step and a cumulative confidence threshold of 0.35.
-Use `--spec-draft N` to set the proposal limit for a workload. Greedy text can
-vary when target verification runs in batches.
+Use `--spec-draft N` to set the proposal limit for a workload.
 Single-device loading skips the target's embedded MTP block when this companion
 is selected. With `ggml_cuda` on one GPU of at most 24 GiB, the default
 single-request prefill step is capped at 2,048 tokens with this drafter.
+
+For exact greedy comparisons on single-device Qwen4-35B-A3B `ggml_cuda`, use
+`TS_QWEN4_CUDA_GREEDY_PARITY=1` for ordinary decoding, MTP, and DFlash2. Start
+each run with the same cache dtype and pass `--no-prefix-cache` for fresh-prompt
+comparisons. Each request uses isolated prefill chunks of up to 1,024 tokens
+and the target evaluates one row at a time. Drafts still use the selected
+drafter and each accepted draft matches the target's one-row greedy choice.
+This trades away multi-row target verification and batched target decoding.
+The default fast paths can choose different greedy tokens as prefill chunk
+boundaries and verify widths change.
 
 With the DFlash2 companion, paired greedy text tests matched the plain-decoding
 grades on both the M5 Pro (79 of 80 cases passed in each lane) and the RTX PRO
