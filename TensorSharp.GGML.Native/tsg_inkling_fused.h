@@ -104,7 +104,7 @@ bool tsg_inkling_attention_supported(int d, int dv, int heads, int kv_heads);
 
 // A replayable graph's whole run as one CUDA graph (unless TS_INKLING_CAPTURE=0): `warmup` runs go to the fused-op
 // backend as they are, the next is captured on cuda_backend's stream and every later one replays it; ggml-cuda's own
-// capture is off for the runs it is handed (tsg_cuda_disable_graphs). The fused-op backend otherwise submits a decode step as many
+// capture is off for the runs inside the capture scope. The fused-op backend otherwise submits a decode step as many
 // ggml-cuda runs split at the fused nodes, which the host takes longer to issue than the device to run. A capture that
 // fails leaves the graph running as it is. The state is the graph's (made by _new, freed by _free).
 void * tsg_inkling_capture_new();

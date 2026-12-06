@@ -66,8 +66,13 @@ namespace TensorSharp.Models
         /// rows read mostly different experts, where a small pool (8 and 2) is read whole by a few rows.</summary>
         private bool RowsReadTheirOwnExperts => _anyMoe && _numExperts >= 16 * _expertsUsed;
 
-        /// <summary>Verify graphs replay per width, so a window is never padded past the longest draft.</summary>
+        /// <summary>Verify graphs can replay at the actual window width.</summary>
         public bool BatchedSpecExactWindow => true;
+
+        public virtual int BatchedSpecSuffixDraftTokens => 0;
+
+        public virtual int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
+            => requiredRows;
 
         public virtual bool BatchedSpecCostGovernor => false;
 
@@ -315,7 +320,7 @@ namespace TensorSharp.Models
         /// logits and, for each sequence that asked (<paramref name="features"/>[s] not null), its rows' drafter
         /// features, row-major [rows][feature width].</summary>
         private bool TryRunCapturingGraph(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
-            float[][] outLogits, float[][] features)
+            float[][] outLogits, float[][] features, PackedPromptEmbedding packed = null)
         {
             bool dflash = HasBlockFeatures;
             int feat0 = SpecFeatureSize;
@@ -330,6 +335,7 @@ namespace TensorSharp.Models
                 CaptureTail = tail,
                 // A unified step: prompt chunks and decode tokens, as the plain unified step marks them.
                 PromptChunks = MarksPromptChunks(true, counts),
+                PackedEmbedding = packed,
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, (int[])starts.Clone(), request, out GraphResult result))
                 return false;
@@ -387,18 +393,31 @@ namespace TensorSharp.Models
             RestorePrimaryCache();
             try
             {
-                // The rings first: their kept rows (the verify wrote them, or the features it returned are written now).
-                CommitKeptVerify(requestIds, positions, kept);
-                for (int i = 0; i < requestIds.Count; i++)
+                var slots = new Slot[requestIds.Count];
+                for (int i = 0; i < slots.Length; i++)
                 {
                     if (!_slots.TryGetValue(requestIds[i], out Slot slot))
                         throw new InvalidOperationException($"{requestIds[i]} has no slot to commit.");
                     int rows = slot.VerifyRows;
                     if (kept[i] < 1 || (rows > 0 && kept[i] > rows) || slot.Length < positions[i] + kept[i])
                         throw new ArgumentOutOfRangeException(nameof(kept), $"{requestIds[i]} kept {kept[i]} rows of its window.");
+                    slots[i] = slot;
+                }
+                // The rings first: their kept rows (the verify wrote them, or the features it returned are written now).
+                CommitKeptVerify(requestIds, positions, kept);
+                bool committed = TryCommitRecurrentBatch(slots, kept);
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    Slot slot = slots[i];
                     slot.Length = positions[i] + kept[i];
+                    int rows = slot.VerifyRows;
                     if (rows <= 1) continue;
                     slot.VerifyRows = 0;
+                    if (committed)
+                    {
+                        slot.DeviceDirty = true;
+                        continue;
+                    }
                     BindSequenceCache(requestIds[i]);   // the commit sets the active request's states
                     CommitRecurrentPrefix(kept[i], rows);
                 }
@@ -408,5 +427,9 @@ namespace TensorSharp.Models
                 RestorePrimaryCache();
             }
         }
+
+        /// <summary>Settle the pending recurrent states in one executor call where the model can describe them as a batch.
+        /// A decline leaves every slot's recurrent state for the usual per-slot commit.</summary>
+        private protected virtual bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept) => false;
     }
 }

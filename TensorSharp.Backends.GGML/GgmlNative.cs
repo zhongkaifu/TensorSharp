@@ -2577,6 +2577,23 @@ internal enum GgmlIndexReductionOp
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_ZeroCachedCudaCopies(IntPtr* keys, long* lengths, int count);
 
+        [StructLayout(LayoutKind.Sequential)]
+        internal readonly record struct ResidentF32Copy(IntPtr Source, IntPtr Target, long SourceOffset, long TargetOffset,
+            long RowBytes, long Rows, long SourceStride, long TargetStride);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CopyResidentF32State(ResidentF32Copy* copies, int count);
+
+        internal static unsafe bool TryCopyResidentF32State(ReadOnlySpan<ResidentF32Copy> copies)
+        {
+            int result;
+            fixed (ResidentF32Copy* p = copies)
+                result = TSGgml_CopyResidentF32State(p, copies.Length);
+            if (result < 0) throw new InvalidOperationException("GGML resident state copy failed: " + GgmlBasicOps.LastNativeError());
+            return result == 1;
+        }
+
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_CopyDeviceCopyRanges(

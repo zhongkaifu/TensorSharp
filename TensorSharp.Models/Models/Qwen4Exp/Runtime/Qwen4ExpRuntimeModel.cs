@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using TensorSharp.GGML;
@@ -58,6 +59,11 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_Q4E_PACKED_GGUF_PLE") == "1";
         private static readonly bool UseCudaPackedHcDecode =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_HC_DECODE") == "1";
+        private readonly bool _cudaThinQ6HcUp = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_THIN_Q6_HC_UP") == "1";
+        private readonly bool _cudaThinQ6HcUpBatched = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_THIN_Q6_HC_UP_BATCHED") == "1";
+        private readonly bool _cudaDecodeScatterNorm = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_DECODE_SCATTER_NORM") == "1";
+        private readonly bool _useCudaPackedHcVerify =
+            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_HC_VERIFY") == "1";
 
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
@@ -260,6 +266,43 @@ namespace TensorSharp.Models
             }
         }
 
+        private readonly string _reserveVerifyWindow = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW");
+        private readonly string _useVerifyWindowTiers = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_WINDOW_TIERS");
+        private readonly bool _replayVerifyPrefix = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX") == "1";
+        private readonly bool _suffixDraft = Environment.GetEnvironmentVariable("TS_Q4E_DFLASH_SUFFIX_DRAFT") == "1";
+        internal int? InitialVerifySnapshotCapacityForTests { get; set; }
+        internal bool? ReplayVerifyPrefixForTests { get; set; }
+
+        protected override bool SavesVerifyInputsForReplay => _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
+            && (ReplayVerifyPrefixForTests ?? _replayVerifyPrefix);
+
+        private bool SingleDeviceCausalDFlash => Mesh.IsSingleDevice && HasDFlash
+            && DFlashSettings is { CausalBlock: true, MixerInputTaps: true };
+
+        private bool CudaCausalDFlashVerify => _backend == BackendType.GgmlCuda && SingleDeviceCausalDFlash;
+
+        public override int BatchedSpecSuffixDraftTokens => _suffixDraft
+            && (_backend is BackendType.GgmlCuda or BackendType.GgmlMetal) && SingleDeviceCausalDFlash ? 8 : 0;
+
+        internal static bool UsesLongVerifyPlans(int sequences, int position, long qsaBudget)
+            => sequences == 1 && position >= 65536 && position >= qsaBudget;
+
+        protected override int ResolveInitialVerifySnapshotCapacity(int sequences, int position)
+            => _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
+                ? InitialVerifySnapshotCapacityForTests
+                    ?? (CudaCausalDFlashVerify && (_reserveVerifyWindow == "1"
+                        || (_reserveVerifyWindow == null && UsesLongVerifyPlans(sequences, position, Ple.QsaBudget)))
+                        ? Math.Max(4, SpecPreferredDraftWindow + 1) : 0)
+                : 0;
+
+        internal (int Capacity, Tensor Verify, Tensor ConvHistory, Tensor PleHistory)[] VerifySnapshotBuffersForTests()
+            => ActiveRecurrentStates().OfType<DeviceGdnState>()
+                .Select(state => (state.SnapshotCapacity, state.Verify, state.ConvHistory, (state as PleGdnState)?.PleConvHistory))
+                .ToArray();
+
+        internal long VerifyStateBytesForTests()
+            => ActiveRecurrentStates().OfType<DeviceGdnState>().Sum(state => state.SpecBufferBytes);
+
         public override float SpecPreferredBlockGate
         {
             get
@@ -295,6 +338,16 @@ namespace TensorSharp.Models
         /// M5 Pro (ggml_metal, DFlash2) 56-57 / 62-63 / 68-69 -> 55-56 / 61-63 / 79-82. A budget of 4 or 5 gave the A40's
         /// two requests 125 but its three 134; 12 and 16 its four 115-119.</summary>
         protected override int ExpertVerifyRowBudget => 6;
+
+        public override int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
+        {
+            // Long-context CUDA DFlash2 can amortize the cold builds of widths 2 and 4 over the width 3 and 5 plans.
+            if (requiredRows is 2 or 4 && CudaCausalDFlashVerify && positions.Length == 1
+                && (_useVerifyWindowTiers == "1" && positions[0] >= Ple.QsaBudget
+                    || _useVerifyWindowTiers == null && UsesLongVerifyPlans(positions.Length, positions[0], Ple.QsaBudget)))
+                return Math.Min(reservedRows, requiredRows + 1);
+            return requiredRows;
+        }
 
         public override bool BatchedSpecCostGovernor => HasDFlash && DFlashSettings.MixerInputTaps
             && _backend is BackendType.GgmlCuda or BackendType.GgmlMetal;
@@ -335,10 +388,18 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- verify windows
 
-        protected override void CommitHostVerify(int kept, int rows)
+        protected override bool UsesResidentStateCommit => true;
+
+        protected override void CommitHostVerifyState(RecurrentState state, int kept)
         {
-            foreach (RecurrentState state in ActiveRecurrentStates())
-                if (state is PleGdnState ple) ple.CommitVerify(kept);
+            if (state is PleGdnState ple) ple.CommitVerify(kept);
+        }
+
+        protected override void AddResidentCommitExtras(List<ResidentF32StateCopy> copies, DeviceGdnState state, int kept)
+        {
+            if (state is not PleGdnState { PleConvHistory: { } source } ple || Ple.ConvHistory == 0) return;
+            long rowBytes = (long)Ple.StreamFloats * sizeof(float);
+            copies.Add(new(source, ple.PleConv, kept * rowBytes, 0, rowBytes, Ple.ConvHistory, rowBytes, rowBytes));
         }
 
         /// <summary>The PLE conv window after the kept rows, from the verify's conv history.</summary>
@@ -361,7 +422,7 @@ namespace TensorSharp.Models
 
             var executor = ExecutorFor(scope.Allocator);
             return new PleGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk, Ple,
-                WindowStateRows(executor), EnableLazyHostStateZero);
+                WindowStateRows(executor), EnableLazyHostStateZero, SavesVerifyInputsForReplay);
         }
 
         /// <summary>The embedding's hc copies, stream c at elements [c·n, (c+1)·n) of a row.</summary>
@@ -378,7 +439,7 @@ namespace TensorSharp.Models
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
             string norm = LayerName(layer, $"hc_{part}_norm.weight"), down = LayerName(layer, $"hc_{part}_down.weight"),
                 up = LayerName(layer, $"hc_{part}_up.weight"), inject = LayerName(layer, $"hc_{part}_inject.weight");
-            string packed = UseCudaPackedHcDecode ? LayerName(layer, $"hc_{part}_down_inject.weight") : null;
+            string packed = UseCudaPackedHcDecode || _useCudaPackedHcVerify ? LayerName(layer, $"hc_{part}_down_inject.weight") : null;
             if (packed != null && !_quantWeights.ContainsKey(packed)) packed = null;
             // Backends can serve the whole hyper-connection read where the weights carry no per-tensor scale.
             bool region = packed == null && (step.Rows > 1 || step.RegionsAtAnyWidth) && Unscaled(down) && Unscaled(up) && Unscaled(inject);
@@ -411,9 +472,13 @@ namespace TensorSharp.Models
             return LayerName(nextLayer, sameLayer ? "hc_ffn_" : "hc_attn_");
         }
 
-        private bool CanPrepareHcPrefillNorm(GraphStep step)
-            => !step.IsDecode && !step.RecurrentSnapshots && step.Degree == 1 && Mesh.IsSingleDevice
-                && GraphExecutor?.TakesPrefillHyperConnectionNorm(step.Rows, Ple.Hidden, Ple.Hc) == true;
+        private bool CanPrepareHcScatterNorm(GraphStep step)
+            => step.IsDecode
+                ? _cudaDecodeScatterNorm && _backend == BackendType.GgmlCuda && step.Rows == 1 && CanUseHcDecodeRegion(step)
+                    && Mesh.IsSingleDevice && LayerSplitGroup == null && LayerPlacement == null
+                    && Ple.Hidden == 2048 && Ple.Hc == 4 && StepAdapter == null && ProductTapPrefixesForTests == null
+                : !step.RecurrentSnapshots && step.Degree == 1 && Mesh.IsSingleDevice
+                    && GraphExecutor?.TakesPrefillHyperConnectionNorm(step.Rows, Ple.Hidden, Ple.Hc) == true;
 
         /// <summary>stream_c += output * 2 * sigmoid(inject_c / hc).</summary>
         protected override int EmitBlockOutput(GraphStep step, int layer, int stream, BlockSite site, int context, int output)
@@ -427,11 +492,11 @@ namespace TensorSharp.Models
             bool region = rows > 1 || HcRegionsAtAnyWidth(step);
             if (region)
             {
-                bool prefill = CanPrepareHcPrefillNorm(step);
-                bool decode = !prefill && CanUseHcDecodeRegion(step)
+                bool prepareNorm = CanPrepareHcScatterNorm(step);
+                bool decode = !prepareNorm && CanUseHcDecodeRegion(step)
                     && GraphExecutor?.TakesDecodeHyperConnectionScatter(step.Rows, p.Hidden, hc) == true;
-                string next = prefill || decode ? HcNextRead(layer, site) : null;
-                if (next != null && prefill)
+                string next = prepareNorm || decode ? HcNextRead(layer, site) : null;
+                if (next != null && prepareNorm)
                     step.BeginFused(GraphFusion.HcScatter, stackalloc[] { stream, block, context, step.Weight(next + "norm.weight") },
                         stackalloc long[] { p.Hidden, hc }, stackalloc[] { Config.Eps });
                 else if (next != null && UnscaledBf16(next + "down.weight") && UnscaledBf16(next + "up.weight")
@@ -490,9 +555,10 @@ namespace TensorSharp.Models
             int hc = p.Hc;
             long n = p.Hidden, width = p.StreamFloats;
             int xn = GroupedNorm(step, stream, rows, norm);
-            // The paired GGUF rows share one activation quantization in ordinary single-row decode.
-            int projection = packedDownInject != null && step.IsDecode && !step.RecurrentSnapshots && rows == 1
-                ? step.MatMul(packedDownInject, xn) : -1;
+            // The adjacent Q8_0 rows share one activation quantization when a single product serves both outputs.
+            bool packedDecode = UseCudaPackedHcDecode && step.IsDecode && !step.RecurrentSnapshots && rows == 1;
+            bool packedVerify = _useCudaPackedHcVerify && step.IsVerification && step.Sequences == 2 && rows is >= 4 and <= 8;
+            int projection = packedDownInject != null && (packedDecode || packedVerify) ? step.MatMul(packedDownInject, xn) : -1;
             int rank = p.HcLowRank;
             long projectionStride = (rank + hc) * sizeof(float);
             int downProduct;
@@ -503,7 +569,13 @@ namespace TensorSharp.Models
             else
                 downProduct = step.MatMul(down, xn);
             int lo = step.Op(GraphOp.Silu, step.Op(GraphOp.Scale, stackalloc[] { downProduct }, default, stackalloc[] { 1f / hc }));
+            bool thinQ6 = (rows == 1 ? _cudaThinQ6HcUp : (rows is 2 or 4) && _cudaThinQ6HcUpBatched)
+                && _backend == BackendType.GgmlCuda && CanUseHcDecodeRegion(step)
+                && Mesh.IsSingleDevice && LayerSplitGroup == null && LayerPlacement == null && BonsaiHadamard == null
+                && StepAdapter == null && ProductTapPrefixesForTests == null && Unscaled(up);
+            if (thinQ6) step.BeginFused(GraphFusion.HcThinQ6Up, stackalloc[] { lo, step.Weight(up) });
             int gates = step.MatMul(up, lo);
+            if (thinQ6) step.EndFused(stackalloc[] { gates });
             // A prompt chunk's block read mixes in one region a backend may run as one kernel (GraphFusion.HcMix: Metal's,
             // where the whole read cannot run fused); the output mixer's stays ops on Metal's prompt kernels, as
             // Qwen4ExpModel ran it (ip[2] = 1: lowered, never served). On the GGML backends every width's mix is one
@@ -517,6 +589,7 @@ namespace TensorSharp.Models
                 mixed = step.Op(GraphOp.Add, mixed, step.View2(gated, n, rows, width * f, c * n * f));
             mixed = step.Op(GraphOp.Scale, stackalloc[] { mixed }, default, stackalloc[] { 1f / hc });
             if (region) step.EndFused(stackalloc[] { mixed });
+            // The first consumers scale contiguous rows in both views, and CUDA's fused scatter reads the row stride.
             if (packedDownInject != null)
                 injected = projection >= 0 ? step.View2(projection, hc, rows, projectionStride, rank * f)
                     : step.MatMulRows(packedDownInject, rank, hc, xn);
@@ -535,7 +608,7 @@ namespace TensorSharp.Models
         private int GroupedNorm(GraphStep step, int x, int rows, string weight)
         {
             PleSpec p = Ple;
-            bool prepared = CanPrepareHcPrefillNorm(step);
+            bool prepared = CanPrepareHcScatterNorm(step);
             if (prepared)
                 step.BeginFused(GraphFusion.HcNorm, stackalloc[] { x, step.Weight(weight) },
                     stackalloc long[] { p.Hidden, p.Hc }, stackalloc[] { Config.Eps });
@@ -709,7 +782,7 @@ namespace TensorSharp.Models
                     step.Effect(step.Op(GraphOp.Cpy, step.View2(padded, width, history, width * f, (long)count * width * f), past));
                 else if (history > 0)
                 {
-                    if (state.EnsureSpecBuffers(count)) NoteGraphBindingsChanged();
+                    if (EnsureVerifyBuffers(state, count, step, s)) NoteGraphBindingsChanged();
                     int all = step.State(state.PleConvHistory, GraphFormat.F32, width, history + state.SnapshotCapacity);
                     step.Effect(step.Op(GraphOp.Cpy, padded, step.View2(all, width, history + count, width * f, 0)));
                 }
@@ -739,8 +812,9 @@ namespace TensorSharp.Models
             ReadHyperConnectionsAsQ8_0();
             RequantizeDraftExperts();
             base.PrepareLoadedWeights();
-            if (UseCudaPackedHcDecode && _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice)
+            if ((UseCudaPackedHcDecode || _useCudaPackedHcVerify) && _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice)
                 PackCudaHyperConnectionInputs();
+            PrepareCudaQ6GreedyScreen();
             PleSpec p = Ple;
             for (int l = 0; l < Config.NumLayers; l++)
             {
@@ -748,6 +822,54 @@ namespace TensorSharp.Models
                 if (p.IsPle[l] && (_weights.ContainsKey(name) || _quantWeights.ContainsKey(name)))
                     _pleTapRows[l] = ReadPleTapRows(l);
             }
+        }
+
+        private const string Q6GreedyScreenWeight = "output_q6_greedy_screen.weight";
+        private bool _q6GreedyScreenPrepared;
+
+        private void PrepareCudaQ6GreedyScreen()
+        {
+            if (Environment.GetEnvironmentVariable("TS_GGML_CUDA_Q6_GREEDY_SCREEN") != "1"
+                || _backend != BackendType.GgmlCuda || !Mesh.IsSingleDevice || LayerSplitGroup != null
+                || LayerPlacement != null || AnyExpertLayerOffloaded() || BonsaiHadamard != null
+                || !_quantWeights.TryGetValue("output.weight", out var output) || !output.HasHostData
+                || output.GgmlType != (int)GgmlTensorType.Q6_K || output.Ne0 != 2048 || output.Ne1 != 248320
+                || output.Scale != 1f || _quantWeights.ContainsKey(Q6GreedyScreenWeight))
+                return;
+
+            long bytes = GgmlBasicOps.Q6GreedyScreenBytes();
+            if (bytes == 0) return;
+            IntPtr packed = IntPtr.Zero;
+            try
+            {
+                packed = QuantizedWeight.AllocateBuffer(bytes);
+                if (packed == IntPtr.Zero || !GgmlBasicOps.PackQ6GreedyScreen(output.Data, output.RawBytes, packed, bytes))
+                    return;
+                _quantWeights.Add(Q6GreedyScreenWeight, new QuantizedWeight(packed, bytes, (int)GgmlTensorType.I8, bytes, 1));
+                packed = IntPtr.Zero;
+                _q6GreedyScreenPrepared = true;
+            }
+            catch (OutOfMemoryException)
+            {
+                // The optional plane can be omitted while the original output weight remains usable.
+            }
+            finally
+            {
+                if (packed != IntPtr.Zero) QuantizedWeight.FreeBuffer(packed);
+            }
+        }
+
+        protected override bool TryEmitUnmaskedGreedyHead(GraphStep step, int logits, out int ids)
+        {
+            ids = -1;
+            if (!_q6GreedyScreenPrepared || !step.IsDecode || step.RecurrentSnapshots || step.Rows != 1
+                || step.Sequences != 1 || step.Rank >= 0 || StepAdapter != null || ProductTapPrefixesForTests != null
+                || _quantWeights[Q6GreedyScreenWeight].DevicePreloadTooLarge)
+                return false;
+            step.BeginFused(GraphFusion.Q6ScreenedGreedy, stackalloc[] { logits, step.Weight(Q6GreedyScreenWeight) });
+            ids = step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { 1, 1 });
+            step.EndFused(stackalloc[] { ids });
+            return true;
         }
 
         private void PackCudaHyperConnectionInputs()
@@ -1131,8 +1253,8 @@ namespace TensorSharp.Models
             private readonly int[] _ring = new int[4 * PositionRing];
 
             public PleGdnState(IAllocator allocator, IGraphExecutor executor, Func<Tensor, IntPtr> hostPointer,
-                int convRows, int channels, int vHeads, int dv, int dk, PleSpec p, int backingRows, bool lazyHostZero)
-                : base(allocator, executor, hostPointer, convRows, channels, vHeads, dv, dk, backingRows, lazyHostZero)
+                int convRows, int channels, int vHeads, int dv, int dk, PleSpec p, int backingRows, bool lazyHostZero, bool replaysVerifyPrefix)
+                : base(allocator, executor, hostPointer, convRows, channels, vHeads, dv, dk, backingRows, lazyHostZero, replaysVerifyPrefix)
             {
                 _p = p;
                 _tokens = new int[p.Ngram - 1];
@@ -1161,9 +1283,9 @@ namespace TensorSharp.Models
 
             protected internal override long SpecBufferBytes => base.SpecBufferBytes + (PleConvHistory?.Storage.ByteLength ?? 0);
 
-            public override bool EnsureSpecBuffers(int rows)
+            internal override bool EnsureSpecBuffers(int rows, int initialCapacity)
             {
-                bool grown = base.EnsureSpecBuffers(rows);
+                bool grown = base.EnsureSpecBuffers(rows, initialCapacity);
                 if (!grown && PleConvHistory != null) return false;
                 Free(PleConvHistory);
                 PleConvHistory = new Tensor(PleConv.Allocator, DType.Float32, Math.Max(1, _p.ConvHistory) + SnapshotCapacity, _p.StreamFloats);

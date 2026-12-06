@@ -13,20 +13,30 @@ namespace InferenceWeb.Tests;
 public sealed class GgmlCudaHcPrefillNormTests
 {
     private const int Hidden = 2048, Groups = 4, Width = Hidden * Groups;
+    private const int InjectionStart = 256;
+    private const string DecodeFlag = "TS_GGML_CUDA_HC_DECODE_SCATTER_NORM";
     private const float Epsilon = 1e-6f;
 
     [CudaTheory(GgmlBackend = BackendType.GgmlCuda)]
-    [InlineData(127, true)]
-    [InlineData(128, true)]
-    [InlineData(257, true)]
-    [InlineData(2048, true)]
-    [InlineData(129, false)]
-    public unsafe void FusedScatterAndNormMatchGgmlOnReplay(int rows, bool sameNorm)
+    [InlineData(1, true, true)]
+    [InlineData(1, false, true)]
+    [InlineData(1, true, false)]
+    [InlineData(127, true, false)]
+    [InlineData(128, true, false)]
+    [InlineData(257, true, false)]
+    [InlineData(2048, true, false)]
+    [InlineData(129, false, false)]
+    public unsafe void FusedScatterAndNormMatchGgmlOnReplay(int rows, bool sameNorm, bool decode)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
-        bool expectScatter = rows >= 128 && CudaDevice.GetDevice(0).ComputeCapabilityMajor == 12
-            && Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_PREFILL_NORM") != "0"
+        using var environment = new NativeEnvScope();
+        environment.Set(DecodeFlag, decode ? "1" : "0");
+        CudaDevice device = CudaDevice.GetDevice(0);
+        bool expectScatter = device.ComputeCapabilityMajor == 12
+            && (rows == 1 ? decode && device.ComputeCapabilityMinor == 0 && CudaDevice.GetDeviceCount() == 1
+                : rows >= 128 && Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_PREFILL_NORM") != "0")
             && Environment.GetEnvironmentVariable("TS_GGML_HC_OPS")?.StartsWith('0') != true;
+        int injectionWidth = rows == 1 ? InjectionStart + Groups : Groups;
         using var reference = new GgmlGraph(64, replayable: true);
         using var candidate = new GgmlGraph(64, replayable: true);
         int[] referenceInputs = Build(reference, optimized: false, out int referenceScatter, out int referenceNorm);
@@ -34,7 +44,7 @@ public sealed class GgmlCudaHcPrefillNormTests
 
         var residual = new float[rows * Width];
         var block = new float[rows * Hidden];
-        var injection = new float[rows * Groups];
+        var injection = new float[rows * injectionWidth];
         var gamma = new float[Width];
         var before = new float[residual.Length];
         var after = new float[residual.Length];
@@ -74,7 +84,9 @@ public sealed class GgmlCudaHcPrefillNormTests
         {
             graph.MarkBackendFusions();
             int Input(params long[] ne) => graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, ne, 0, 0);
-            int src = Input(Width, rows), b = Input(Hidden, rows), inject = Input(Groups, rows), gamma = Input(Width);
+            int src = Input(Width, rows), b = Input(Hidden, rows), injectionBuffer = Input(injectionWidth, rows), gamma = Input(Width);
+            int inject = rows == 1 ? graph.Op(GgmlGraphOp.View, [injectionBuffer],
+                [2, Groups, 1, 1, 1, injectionWidth * sizeof(float), 0, 0, InjectionStart * sizeof(float)]) : injectionBuffer;
             int Reshape(int n, params long[] ne) => graph.Op(GgmlGraphOp.Reshape, [n], ne);
             int Scale(int n, float value) => graph.Op(GgmlGraphOp.Scale, [n], [], [value]);
 
@@ -93,7 +105,7 @@ public sealed class GgmlCudaHcPrefillNormTests
             int scaledRows = graph.Op(GgmlGraphOp.RmsNorm, [grouped], [], [eps]);
             norm = Reshape(graph.Op(GgmlGraphOp.Mul, scaledRows, Reshape(gamma, Hidden, Groups)), Width, rows);
             graph.FusedEnd([norm]);
-            return [src, b, inject, gamma];
+            return [src, b, injectionBuffer, gamma];
         }
     }
 }

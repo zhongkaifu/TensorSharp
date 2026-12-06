@@ -66,8 +66,9 @@ namespace TensorSharp.Models
         public int BatchDraftBlockWidth => HasDFlash ? (BatchedBlockDraftRefusal() == null ? DFlashSettings.MaxDraftTokens : 0)
             : BatchedBlockDraftDisabledForTests ? 0 : FamilyDrafter?.BatchDraftWidth ?? 0;
 
-        /// <summary>A family drafter that drafts only what narrower blocks hold (the windows' drafts).</summary>
-        public bool BatchDraftTakesNarrowBlocks => !HasDFlash && FamilyDrafter?.DraftsNarrowBatches == true;
+        /// <summary>A causal drafter can omit rows beyond the longest verify window. Neither its attention,
+        /// convolution nor candidate selector reads those rows to produce the prefix.</summary>
+        public bool BatchDraftTakesNarrowBlocks => HasDFlash ? DraftBlockIsCausal : FamilyDrafter?.DraftsNarrowBatches == true;
 
         /// <summary>The lanes of the block program being run: a kept step refills each lane's mask from its ring's map and
         /// the selector's anchors from here.</summary>
@@ -77,8 +78,8 @@ namespace TensorSharp.Models
         /// <summary>
         /// One block for each of <paramref name="requestIds"/> in one program, each over its own ring: lane i's anchor
         /// <paramref name="anchors"/>[i] at <paramref name="positions"/>[i], its carried feature row <paramref name="carries"/>[i]
-        /// (the features of the position before the anchor) written into its ring first. Fills each lane's whole block before
-        /// any gate. False, with nothing drafted, when the program does not run here, a lane has no ring of its own or the
+        /// (the features of the position before the anchor) written into its ring first. Fills each lane's supported block
+        /// width before any gate. False, with nothing drafted, when the program does not run here, a lane has no ring of its own or the
         /// step finds no device memory for its compute buffer: the caller then drafts each request on its own (which writes
         /// the carried rows again).
         /// </summary>
@@ -95,10 +96,13 @@ namespace TensorSharp.Models
             }
             if (m < 1 || BatchedBlockDraftRefusal() != null) return false;
             DFlashConfig cfg = DFlashSettings;
-            int gamma = cfg.MaxDraftTokens, b = gamma + 1, feat = cfg.FeatureSize;
+            int gamma = DraftBlockIsCausal ? Math.Min(cfg.MaxDraftTokens, tokensOut[0].Length) : cfg.MaxDraftTokens;
+            if (gamma < 1) throw new ArgumentException("A draft block must hold at least one proposal.", nameof(tokensOut));
+            bool narrowed = gamma < cfg.MaxDraftTokens;
             for (int j = 0; j < m; j++)
-                if (tokensOut[j].Length < gamma || confOut[j].Length < gamma)
+                if (tokensOut[j].Length < gamma || confOut[j].Length < gamma || (narrowed && tokensOut[j].Length != gamma))
                     throw new ArgumentException($"Lane {j} cannot take a {gamma}-token block.", nameof(tokensOut));
+            int b = gamma + 1, feat = cfg.FeatureSize;
             DFlashLaneRing[] lanes = PrepareDFlashLaneRings(requestIds, positions);
             if (lanes == null) return false;
             // The lanes whose rings do not hold their carried row yet (a batched verify writes its kept rows into the rings,

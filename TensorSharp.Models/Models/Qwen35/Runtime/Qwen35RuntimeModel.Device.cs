@@ -24,6 +24,18 @@ namespace TensorSharp.Models
     {
         private bool DeviceRecurrence => IsGgmlBackend;
 
+        /// <summary>Exact capacity to reserve when first building a recurrent verify window, or zero for geometric growth.</summary>
+        protected virtual int InitialVerifySnapshotCapacity => 0;
+
+        /// <summary>The initial verify capacity for a step's lane count and position.</summary>
+        protected virtual int ResolveInitialVerifySnapshotCapacity(int sequences, int position) => InitialVerifySnapshotCapacity;
+
+        private protected bool EnsureVerifyBuffers(DeviceGdnState state, int rows, GraphStep step, int sequence)
+        {
+            int capacity = ResolveInitialVerifySnapshotCapacity(step.Sequences, step.Starts[sequence]);
+            return capacity == 0 ? state.EnsureSpecBuffers(rows) : state.EnsureSpecBuffers(rows, capacity);
+        }
+
         /// <summary>The recurrence runs as program nodes over tensor-held states (every backend with a
         /// graph executor on one shard; GGML's per-rank native block under tensor parallelism).</summary>
         private bool TensorRecurrence => DeviceRecurrence || ((ShardDegree == 1 || RankGraphs) && GraphExecutor != null);
@@ -241,7 +253,8 @@ namespace TensorSharp.Models
             private readonly Tensor[] _graphTensors;
 
             public DeviceGdnState(IAllocator allocator, IGraphExecutor executor, Func<Tensor, IntPtr> hostPointer,
-                int convRows, int channels, int vHeads, int dv, int dk, int backingRows = 1, bool lazyHostZero = false)
+                int convRows, int channels, int vHeads, int dv, int dk, int backingRows = 1, bool lazyHostZero = false,
+                bool replaysVerifyPrefix = false)
             {
                 _hostPointer = hostPointer;
                 _executor = executor;
@@ -257,6 +270,7 @@ namespace TensorSharp.Models
                 RowFloats = (long)vHeads * dv;
                 VHeads = vHeads;
                 BackingRows = Math.Max(1, backingRows);
+                ReplaysVerifyPrefix = replaysVerifyPrefix;
                 Backing = new Tensor(allocator, DType.Float32, StateOffset + (long)vHeads * dv * dk);
                 using (Tensor tail = Backing.Narrow(0, StateOffset, (long)vHeads * dv * dk))
                     Ssm = tail.View(vHeads, dv, dk);
@@ -289,20 +303,23 @@ namespace TensorSharp.Models
             public Tensor ConvHistory { get; private set; }
             public int SnapshotCapacity { get; private set; }
 
-            /// <summary>Where a window of up to <see cref="BackingRows"/> rows leaves the state as it was: its scan inputs (the
-            /// planar regions of <see cref="SavedInputFloats"/>), from which the commit steps the kept rows on the state.</summary>
+            /// <summary>Scan input planes saved by verification. The commit steps the kept rows on the live state.</summary>
             public Tensor SavedInputs { get; private set; }
 
-            /// <summary>A <paramref name="rows"/>-row verify window leaves the live state as it was and saves its inputs, the
-            /// commit stepping the kept rows on it in place (else it keeps a state after each row in <see cref="Verify"/>).</summary>
-            public bool WindowInPlace(int rows) => BackingRows > 1 && rows <= BackingRows;
+            /// <summary>Keep scan inputs instead of materializing every recurrent snapshot during verification.</summary>
+            public bool ReplaysVerifyPrefix { get; }
+
+            /// <summary>The commit can advance a <paramref name="rows"/>-row window directly on <see cref="Backing"/>.</summary>
+            public bool WindowInPlace(int rows) => !ReplaysVerifyPrefix && BackingRows > 1 && rows <= BackingRows;
 
             /// <summary>What a commit after a <paramref name="rows"/>-row window reads (null: no window ran on this state).</summary>
-            public Tensor CommitSource(int rows) => ConvHistory == null ? null : WindowInPlace(rows) ? SavedInputs : Verify;
+            public Tensor CommitSource(int rows)
+                => ConvHistory == null ? null : (WindowInPlace(rows) || ReplaysVerifyPrefix ? SavedInputs : Verify);
 
             /// <summary>Floats of a window's saved scan inputs: q and k [rows, kHeads, dk], v [rows, vHeads, dv], the gates
-            /// and the betas [rows, vHeads], each a region of <see cref="BackingRows"/> rows (the conv channels are q|k|v).</summary>
-            public long SavedInputFloats => BackingRows * ((long)Channels + 2L * VHeads);
+            /// and the betas [rows, vHeads], each a region of <see cref="SavedInputRows"/> rows (the conv channels are q|k|v).</summary>
+            public int SavedInputRows => ReplaysVerifyPrefix ? SnapshotCapacity : BackingRows;
+            public long SavedInputFloats => SavedInputRows * ((long)Channels + 2L * VHeads);
 
             /// <summary>A retained slot drops its verify buffers: [rows | states] for up to SnapshotCapacity rows is
             /// several GB on a 27B DFlash2 slot, which the prefix cache's budget did not see (a 24 GB A5000 ran out of
@@ -340,21 +357,30 @@ namespace TensorSharp.Models
                 => (Verify?.Storage.ByteLength ?? 0) + (ConvHistory?.Storage.ByteLength ?? 0) + (SavedInputs?.Storage.ByteLength ?? 0);
 
             /// <summary>Room for a <paramref name="rows"/>-row verify; true when the buffers moved.</summary>
-            public virtual bool EnsureSpecBuffers(int rows)
+            public virtual bool EnsureSpecBuffers(int rows) => EnsureSpecBuffers(rows, 0);
+
+            internal virtual bool EnsureSpecBuffers(int rows, int initialCapacity)
             {
                 bool moved = false;
                 if (rows > SnapshotCapacity)
                 {
-                    int capacity = 4;
+                    // The first few verify widths may use a shorter window than the draft's preferred one.
+                    // Reserve them together without rounding up if the model supplies an initial capacity.
+                    int capacity = SnapshotCapacity == 0 && initialCapacity >= rows ? initialCapacity : 4;
                     while (capacity < rows) capacity *= 2;
                     Free(Verify);
                     Free(ConvHistory);
                     Verify = null;
+                    if (ReplaysVerifyPrefix)
+                    {
+                        Free(SavedInputs);
+                        SavedInputs = null;
+                    }
                     ConvHistory = new Tensor(_allocator, DType.Float32, Channels, ConvRows + capacity);
                     SnapshotCapacity = capacity;
                     moved = true;
                 }
-                if (WindowInPlace(rows))
+                if (WindowInPlace(rows) || ReplaysVerifyPrefix)
                 {
                     if (SavedInputs == null)
                     {

@@ -15,6 +15,7 @@
 #include "bonsai_quant.h"
 #include "ggml_ops_graph_optimize.h"
 #include "ggml_ops_cuda_launch_policy.h"
+#include "tsg_cuda_resident_copy.h"
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #endif
@@ -4490,6 +4491,119 @@ TSG_EXPORT int TSGgml_ZeroCachedCudaCopies(void* const* keys, const std::int64_t
     catch (...) { return 0; }
 #else
     (void)keys; (void)lengths; (void)count;
+    return 0;
+#endif
+}
+
+// Apply a list of state slices to mirrors already held by the CUDA cache. A decline (0)
+// leaves every destination alone, so the caller can run its original commit program.
+// Once any launch is attempted, a failure (-1) is fatal to that commit.
+TSG_EXPORT int TSGgml_CopyResidentF32State(const TsgResidentF32Copy* copies, int count)
+{
+#if defined(TSG_GGML_USE_CUDA) && defined(GGML_USE_CUDA)
+    constexpr int MaxCopies = 512;
+    ggml_backend_t backend = g_backend;
+    if (copies == nullptr || count <= 0 || count > MaxCopies || backend == nullptr
+        || tsg::g_device_count.load(std::memory_order_acquire) != 1 || !ggml_backend_is_cuda(backend))
+        return 0;
+    bool attempted = false;
+    try
+    {
+        const std::uint64_t errors = g_ggml_error_count.load(std::memory_order_acquire);
+        const bool drained = tsg::host_read_barrier();
+        const auto type = ggml_backend_get_default_buffer_type(backend);
+        std::array<TsgCudaResidentF32Copy, MaxCopies> resolved;
+        struct AddressRange { std::uintptr_t begin, end; };
+        std::array<AddressRange, MaxCopies> reads, writes;
+        std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+        auto resolve = [type](void* key, std::int64_t offset, std::uint64_t row_bytes, std::uint64_t rows,
+                             std::int64_t stride, AddressRange& range) {
+            if (key == nullptr || offset < 0 || stride < 0 || offset % 4 != 0 || stride % 4 != 0
+                || (rows > 1 && static_cast<std::uint64_t>(stride) < row_bytes))
+                return false;
+            const auto it = g_host_buffer_cache.find(key);
+            if (it == g_host_buffer_cache.end()) return false;
+            const auto& entry = it->second;
+            if (entry.mode != tsg::CachedBufferMode::DeviceCopy || entry.buffer == nullptr
+                || ggml_backend_buffer_get_type(entry.buffer) != type)
+                return false;
+
+            const std::size_t size = ggml_backend_buffer_get_size(entry.buffer);
+            if (entry.offset > size) return false;
+            const std::uint64_t bytes = std::min(entry.bytes, size - entry.offset);
+            const auto start = static_cast<std::uint64_t>(offset);
+            if (start > bytes || row_bytes > bytes - start
+                || (rows > 1 && rows - 1 > (bytes - start - row_bytes) / static_cast<std::uint64_t>(stride)))
+                return false;
+
+            const auto base = reinterpret_cast<std::uintptr_t>(tsg::cached_buffer_addr(entry));
+            const std::uint64_t extent = start + (rows - 1) * static_cast<std::uint64_t>(stride) + row_bytes;
+            if (base == 0 || base % 4 != 0 || extent > std::numeric_limits<std::uintptr_t>::max() - base)
+                return false;
+            range = { base + static_cast<std::uintptr_t>(start), base + static_cast<std::uintptr_t>(extent) };
+            return true;
+        };
+        auto overlaps = [](const AddressRange& a, const AddressRange& b) {
+            return a.begin < b.end && b.begin < a.end;
+        };
+        for (int i = 0; i < count; ++i)
+        {
+            const auto& copy = copies[i];
+            if (copy.row_bytes <= 0 || copy.row_bytes % 4 != 0 || copy.rows <= 0) return 0;
+            const auto width = static_cast<std::uint64_t>(copy.row_bytes);
+            const auto rows = static_cast<std::uint64_t>(copy.rows);
+            if (!resolve(copy.source, copy.source_offset, width, rows, copy.source_stride, reads[i])
+                || !resolve(copy.target, copy.target_offset, width, rows, copy.target_stride, writes[i])
+                || overlaps(reads[i], writes[i]))
+                return 0;
+            for (int j = 0; j < i; ++j)
+                if (overlaps(writes[j], reads[i]) || overlaps(reads[j], writes[i]) || overlaps(writes[j], writes[i]))
+                    return 0;
+
+            const auto* source = reinterpret_cast<const char*>(reads[i].begin);
+            auto* target = reinterpret_cast<char*>(writes[i].begin);
+            if (rows == 1 || (copy.source_stride == copy.row_bytes && copy.target_stride == copy.row_bytes))
+                resolved[i] = { source, target, width * rows, 1, 0, 0 };
+            else
+                resolved[i] = { source, target, width, rows, static_cast<std::uint64_t>(copy.source_stride),
+                    static_cast<std::uint64_t>(copy.target_stride) };
+        }
+
+        // All ranges belong to the active device's default CUDA buffer type. Use its
+        // ordinal from a resident pointer and order against any work on ggml's stream.
+        if (!drained) tsg::sync_backend(backend);
+        if (g_ggml_error_count.load(std::memory_order_acquire) != errors) return 0;
+        cudaPointerAttributes attributes{};
+        int previous = -1;
+        if (cudaPointerGetAttributes(&attributes, resolved[0].source) != cudaSuccess
+            || (attributes.type != cudaMemoryTypeDevice && attributes.type != cudaMemoryTypeManaged)
+            || attributes.device < 0 || cudaGetDevice(&previous) != cudaSuccess)
+            return 0;
+        const bool switched = attributes.device != previous;
+        if (switched && cudaSetDevice(attributes.device) != cudaSuccess) return 0;
+
+        attempted = true;
+        const cudaError_t status = tsg_cuda_copy_resident_f32(resolved.data(), count);
+        const cudaError_t restored = switched ? cudaSetDevice(previous) : cudaSuccess;
+        if (status != cudaSuccess || restored != cudaSuccess)
+        {
+            g_backend_compute_failed.store(true, std::memory_order_release);
+            set_last_error(std::string("CUDA resident state copy failed: ")
+                + cudaGetErrorString(status == cudaSuccess ? restored : status));
+            return -1;
+        }
+        clear_last_error();
+        return 1;
+    }
+    catch (...)
+    {
+        if (!attempted) return 0;
+        g_backend_compute_failed.store(true, std::memory_order_release);
+        set_last_error("CUDA resident state copy failed after launch.");
+        return -1;
+    }
+#else
+    (void)copies; (void)count;
     return 0;
 #endif
 }

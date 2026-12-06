@@ -1138,6 +1138,7 @@ namespace TensorSharp.Models
             }
             _slots.Remove(requestId);
             _fittedReservations?.Remove(requestId);
+            _memoryPromptStepCaps?.Remove(requestId);
             RecycleSlot(slot);
             LogDeviceHoldings($"{requestId} released");
         }
@@ -1167,6 +1168,7 @@ namespace TensorSharp.Models
             _retainedSlots.Add(key, Retained(slot));
             _slots.Remove(requestId);
             _fittedReservations?.Remove(requestId);
+            _memoryPromptStepCaps?.Remove(requestId);
             return true;
         }
 
@@ -1226,6 +1228,7 @@ namespace TensorSharp.Models
             _spareBuild = null;
             _slots = _retainedSlots = null;
             _fittedReservations = null;
+            _memoryPromptStepCaps = null;
             ClearGraphCache();
             _slotPool = null;
         }
@@ -1278,6 +1281,10 @@ namespace TensorSharp.Models
             NoteEngineThread();
             ForgetDeferredGraphs();
             if (SlotInvariantChecksForTests) CheckSlotShareInvariants();
+            if (_memoryPromptStepCaps != null && requestIds.Count == chunks.Count)
+                for (int s = 0; s < requestIds.Count; s++)
+                    if (chunks[s]?.Length > MemoryPromptStepRows(requestIds[s]))
+                        return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO);
             if (TryForwardSlotPromptPipelined(requestIds, chunks, starts, outLogits, features, rowIO)) return true;
             // A lone prompt step the model chose for its pipeline (PreferredSoloPrefillTokens) that did not pipeline runs in the
             // steps it would have had: its activations were sized for one chunk at a time.
@@ -1303,12 +1310,14 @@ namespace TensorSharp.Models
                                                               && chunks[0]?.Length >= 2 * MinMemoryPromptStepRows)
                 {
                     // A lone prompt chunk whose compute buffer does not fit beside its slot (nothing of it ran: a graph's
-                    // build allocates before it runs) runs in quarter steps, and the prompt's later chunks take that size
-                    // (MemoryPromptStepCap). A 128K-token prompt of Qwen4-35B-A3B on a 24 GB A5000: its slot left no room
-                    // for a 4,096-row step's ~1 GB arena, and the request failed.
+                    // build allocates before it runs) runs in quarter steps. The request keeps that bound even when the
+                    // operator chose an explicit scheduler step size. Other requests keep their own widths.
                     FreeGraphMemory();
                     int rows = Math.Max(MinMemoryPromptStepRows, chunks[0].Length / 4 / MinMemoryPromptStepRows * MinMemoryPromptStepRows);
-                    _memoryPromptStepCap = rows;
+                    if (_useLearnedPromptStepCaps)
+                        (_memoryPromptStepCaps ??= new Dictionary<string, int>(StringComparer.Ordinal))[requestIds[0]] = rows;
+                    else
+                        _legacyMemoryPromptStepCap = rows;
                     return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, rows);
                 }
             }
@@ -1349,7 +1358,15 @@ namespace TensorSharp.Models
             bool wantsFeatures = features != null && Array.Exists(features, f => f != null);
             int featureWidth = wantsFeatures ? SpecFeatureSize : 0;
             int step = stepRows > 0 ? stepRows : _maxSequenceStepRows, n = requestIds.Count, rounds = 0;
-            for (int s = 0; s < n; s++) rounds = Math.Max(rounds, ((chunks[s]?.Length ?? 0) + step - 1) / step);
+            var widths = new int[n];
+            var pieces = new int[n];
+            for (int s = 0; s < n; s++)
+            {
+                widths[s] = Math.Min(step, MemoryPromptStepRows(requestIds[s]));
+                if (chunks[s] is { Length: > 0 } tokens)
+                    pieces[s] = (tokens.Length - 1) / widths[s] + 1;
+                rounds = Math.Max(rounds, pieces[s]);
+            }
             // A chunk whose rows its request's drafter follows (FollowPlainPrompt, FollowUnspeculatedPrompt) is followed in every
             // round: registered once for the chunk, the registration the first round took left the later rounds' rows out of
             // the drafter, so a Muse-Glimmer prompt past 512 rows reached its DFlash ring as its first 512 (the prompt's tail
@@ -1390,18 +1407,18 @@ namespace TensorSharp.Models
                     var hidden = new List<float[]>();
                     for (int s = 0; s < n; s++)
                     {
-                        int at = round * step, length = chunks[s]?.Length ?? 0;
-                        if (at >= length) continue;
-                        bool last = at + step >= length;
+                        if (round >= pieces[s]) continue;
+                        int width = widths[s], at = round * width, length = chunks[s].Length;
+                        bool last = round + 1 == pieces[s];
                         ids.Add(requestIds[s]);
-                        parts.Add(chunks[s].AsSpan(at, Math.Min(step, length - at)).ToArray());
+                        parts.Add(chunks[s].AsSpan(at, Math.Min(width, length - at)).ToArray());
                         partStarts.Add(starts[s] + at);
                         owners.Add(s);
                         inputRows.Add(last ? rowIO?.InputRows?[s] : null);
                         hidden.Add(last ? rowIO?.Hidden?[s] : null);
                     }
                     bool anyLast = false;
-                    foreach (int o in owners) anyLast |= (round + 1) * step >= chunks[o].Length;
+                    foreach (int o in owners) anyLast |= round + 1 == pieces[o];
                     var roundRowIO = rowIO == null
                         ? overlap != null && !anyLast ? new SlotRowIO { Logits = false } : null
                         : new SlotRowIO
@@ -1431,7 +1448,7 @@ namespace TensorSharp.Models
                             float[] all = features[owners[i]], part = roundFeatures[i];
                             if (all == null || part == null) continue;
                             int length = chunks[owners[i]].Length, held = (int)Math.Min(length, all.LongLength / featureWidth);
-                            int at = round * step, firstHeld = length - held;
+                            int at = round * widths[owners[i]], firstHeld = length - held;
                             for (int r = 0; r < parts[i].Length; r++)
                             {
                                 int row = at + r - firstHeld;
@@ -1439,7 +1456,7 @@ namespace TensorSharp.Models
                             }
                         }
                     for (int i = 0; i < owners.Count; i++)
-                        if ((round + 1) * step >= chunks[owners[i]].Length) outLogits[owners[i]] = logits[i];
+                        if (round + 1 == pieces[owners[i]]) outLogits[owners[i]] = logits[i];
                 }
             }
             finally
@@ -1454,15 +1471,17 @@ namespace TensorSharp.Models
             return true;
         }
 
-        /// <summary>The fewest rows a lone prompt step is cut to when its compute does not fit (<see cref="MemoryPromptStepCap"/>).</summary>
+        /// <summary>The fewest rows a lone prompt step is cut to when its compute does not fit.</summary>
         private const int MinMemoryPromptStepRows = 256;
 
-        /// <summary>The rows a lone prompt's steps take after one of its chunks did not fit the device (0: none): the step
-        /// that ran in quarter steps sets it, the next prompt's first step clears it (PreferredSoloPrefillTokens).</summary>
-        private int _memoryPromptStepCap;
+        private readonly bool _useLearnedPromptStepCaps = Environment.GetEnvironmentVariable("TS_PREFILL_LEARNED_STEP_CAP") != "0";
+        private int _legacyMemoryPromptStepCap;
 
-        /// <summary>See <see cref="_memoryPromptStepCap"/>.</summary>
-        internal int MemoryPromptStepCap => _memoryPromptStepCap;
+        /// <summary>Learned prompt step bounds for live requests. A retained prefix carries no bound to its next owner.</summary>
+        private Dictionary<string, int> _memoryPromptStepCaps;
+
+        private int MemoryPromptStepRows(string requestId)
+            => requestId != null && _memoryPromptStepCaps?.TryGetValue(requestId, out int rows) == true ? rows : int.MaxValue;
 
         /// <summary>Frees the device memory a step can do without: the cached graphs, the kept arenas and the idle slots'
         /// device copies.</summary>
@@ -1492,6 +1511,7 @@ namespace TensorSharp.Models
 
         /// <summary>Forwards over several requests that fail as a graph's compute allocation would, before running (tests).</summary>
         internal int InjectedForwardAllocationFailures { get; set; }
+        internal Func<IReadOnlyList<string>, int[], bool> ForwardAllocationFailureForTests { get; set; }
 
         /// <summary>
         /// A step's per-request row input and output (<see cref="IUnifiedBatchModel.TryForwardUnifiedRows"/>): the rows that
@@ -1563,6 +1583,8 @@ namespace TensorSharp.Models
                 EnsureSlotCapacity(slots[s], required, wanted: WantedCells(requestIds[s], required));
             }
             PrepareWrites(slots, starts);   // the graph step's RunTraced does it too; the per-op layers below need it here
+            if (ForwardAllocationFailureForTests?.Invoke(requestIds, counts) == true)
+                throw new InvalidOperationException($"{Config.Architecture} graph step failed: graph builder: failed to allocate the graph's compute memory. (injected)");
             if (n > 1 && InjectedForwardAllocationFailures > 0)
             {
                 InjectedForwardAllocationFailures--;
@@ -1592,9 +1614,14 @@ namespace TensorSharp.Models
             bool[] aside = null;
             try
             {
-                embedded = EmbedStep(flatTokens);
-                InjectRows(embedded, rowIO, lastRows);
                 bool capture = rowIO == null && ((features != null && Array.Exists(features, f => f != null)) || CaptureLayersForTests != null);
+                PackedPromptEmbedding packed = rowIO?.InputRows == null && MarksPromptChunks(true, counts)
+                    ? PreparePackedPromptEmbedding(flatTokens) : null;
+                if (packed == null)
+                {
+                    embedded = EmbedStep(flatTokens);
+                    InjectRows(embedded, rowIO, lastRows);
+                }
                 // A lone speculating request's prompt chunk hands the draft layer its rows, and every speculating request's
                 // chunk its DFlash ring's (FollowPlainPrompt); a request that does not speculate, its ring's where one is free
                 // (FollowUnspeculatedPrompt).
@@ -1603,10 +1630,10 @@ namespace TensorSharp.Models
                     ? PlanDraftFollow(slots[0], starts[0], null) : DraftFollow.None;
                 float[] draftRows = follow != DraftFollow.None ? PrepareDraftFollow(slots[0], chunks[0], media: false) : null;
                 DFlashFollowPlan dflash = promptEnds == null ? null : PlanDFlashFollow(requestIds.ToArray(), starts, counts, promptEnds, aside);
-                if (capture ? TryRunCapturingGraph(embedded, slots, queryStart, counts, starts, outLogits, features)
+                if (capture ? TryRunCapturingGraph(embedded, slots, queryStart, counts, starts, outLogits, features, packed)
                     : RunFollowingDFlash(ref dflash, plan => TryRunGraph(embedded, slots, queryStart, counts, (int[])starts.Clone(),
                           wantLogits: rowIO?.Logits ?? true, out float[][] graphLogits, rowIO?.Hidden, follow: follow, draftRows: draftRows, dflash: plan, prompt: true,
-                          slotOwnedLogits: true)
+                          slotOwnedLogits: true, packedEmbedding: packed)
                           && CopyLogits(graphLogits, outLogits)))
                 {
                     BatchedForwardCount++;

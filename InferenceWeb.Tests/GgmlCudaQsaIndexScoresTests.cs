@@ -17,10 +17,22 @@ public sealed class GgmlCudaQsaIndexScoresTests
     private const string PipelineFlag = "TS_GGML_CUDA_PREFILL_INDEX_PIPELINE";
 
     [GgmlFact(BackendType.GgmlCuda)]
-    public unsafe void StridedCompletePoolsGiveTheSamePrefillScores()
+    public void StridedCompletePoolsGiveTheSamePrefillScores() => CompareStridedScores(GgmlBackendType.Cuda, rows: 19, replay: false);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(2)]
+    [InlineData(5)]
+    public void StridedVerifyScoresReplayAcrossPoolBoundaries(int rows) => CompareStridedScores(GgmlBackendType.Cuda, rows, replay: true);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(2)]
+    [InlineData(5)]
+    public void MetalStridedVerifyScoresReplayAcrossPoolBoundaries(int rows) => CompareStridedScores(GgmlBackendType.Metal, rows, replay: true);
+
+    private static unsafe void CompareStridedScores(GgmlBackendType backend, int rows, bool replay)
     {
-        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
-        const int rows = 19, pools = 579, poolSize = 4;
+        GgmlBasicOps.EnsureBackendAvailable(backend);
+        const int pools = 579, poolSize = 4;
         var rng = new Random(453);
         var query = new float[Dim * Heads * rows];
         var weights = new float[Heads * rows];
@@ -29,15 +41,28 @@ public sealed class GgmlCudaQsaIndexScoresTests
         var keyRows = new int[pools];
         for (int i = 0; i < query.Length; i++) query[i] = rng.NextSingle() - 0.5f;
         for (int i = 0; i < weights.Length; i++) weights[i] = rng.NextSingle() - 0.5f;
-        for (int i = 0; i < keys.Length; i++) keys[i] = (Half)(rng.NextSingle() - 0.5f);
-        for (int i = 0; i < pools; i++) keyRows[i] = i * poolSize + poolSize - 1;
-        for (int row = 0; row < rows; row++)
-            Array.Fill(visible, Half.NegativeInfinity, (row + 1) * pools - rows + row, rows - row);
+        void Fill(int start)
+        {
+            for (int i = 0; i < keys.Length; i++) keys[i] = (Half)(rng.NextSingle() - 0.5f);
+            int complete = (start + rows) / poolSize;
+            for (int i = 0; i < pools; i++)
+            {
+                int last = i * poolSize + poolSize - 1;
+                keyRows[i] = i < complete ? last : 0;
+                if (i >= complete) Array.Fill(keys, Half.NaN, last * (2 * Dim) + Dim, Dim);
+            }
+            for (int row = 0; row < rows; row++)
+            {
+                int visiblePools = (start + row + 1) / poolSize;
+                visible.AsSpan(row * pools, visiblePools).Clear();
+                visible.AsSpan(row * pools + visiblePools, pools - visiblePools).Fill(Half.NegativeInfinity);
+            }
+        }
 
         var expected = new float[rows * pools];
         var actual = new float[expected.Length];
-        using var gathered = new GgmlGraph(32);
-        using var strided = new GgmlGraph(32);
+        using var gathered = new GgmlGraph(32, replayable: replay);
+        using var strided = new GgmlGraph(32, replayable: replay);
         int[] Build(GgmlGraph graph, bool view, nint output)
         {
             int q = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [Dim, Heads, rows], 0, 0);
@@ -61,10 +86,17 @@ public sealed class GgmlCudaQsaIndexScoresTests
             nint[] data = [(nint)q, (nint)k, (nint)w, (nint)v, (nint)map];
             long[] bytes = [query.LongLength * 4, keys.LongLength * 2, weights.LongLength * 4,
                 visible.LongLength * 2, keyRows.LongLength * 4];
-            Assert.True(gathered.Run(Build(gathered, false, (nint)a), data, bytes), GgmlBasicOps.LastNativeError());
-            Assert.True(strided.Run(Build(strided, true, (nint)b), data, bytes), GgmlBasicOps.LastNativeError());
+            int[] gatherInputs = Build(gathered, false, (nint)a), strideInputs = Build(strided, true, (nint)b);
+            const int boundary = (pools - 4) * poolSize;
+            int[] starts = replay ? [boundary - 2, boundary, boundary + 3, boundary - 2] : [pools * poolSize - rows];
+            foreach (int start in starts)
+            {
+                Fill(start);
+                Assert.True(gathered.Run(gatherInputs, data, bytes), GgmlBasicOps.LastNativeError());
+                Assert.True(strided.Run(strideInputs, data, bytes), GgmlBasicOps.LastNativeError());
+                Assert.Equal(expected, actual);
+            }
         }
-        Assert.Equal(expected, actual);
         Assert.Equal(1L, gathered.Census()[1] - strided.Census()[1]);
     }
 

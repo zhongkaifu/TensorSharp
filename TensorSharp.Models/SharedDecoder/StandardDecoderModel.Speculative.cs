@@ -221,6 +221,11 @@ namespace TensorSharp.Models
             // A buffer smaller than every row's DFlash features takes the last row's: the step returns only that row.
             bool lastFeatureRow = dflash && hAllOut != null && hAllOut.LongLength < (long)rows * BlockFeatureSize;
             TokenPositions positions = BeginRotaryPositions(start, rows);
+            bool media = _pendingMedia.Count > 0;
+            string graphUnsupported = GraphUnsupportedReason();
+            bool prompt = MarksPromptChunks(_promptScope && !allLogitsRows, new[] { rows });
+            PackedPromptEmbedding packed = graphUnsupported == null && prompt && !media && positions.Table == null
+                ? PreparePackedPromptEmbedding(tokens) : null;
             var request = new GraphRequest
             {
                 PositionTable = positions.Table,
@@ -230,17 +235,17 @@ namespace TensorSharp.Models
                 CaptureTail = lastFeatureRow ? 1 : 0,
                 CaptureFinal = !dflash && hAllOut != null,
                 RecurrentSnapshots = _anyRecurrent && rows > 1 && rows <= SmallChunkRows,
-                PromptChunks = MarksPromptChunks(_promptScope && !allLogitsRows, new[] { rows }),
+                PromptChunks = prompt,
+                PackedEmbedding = packed,
             };
-            if (GraphUnsupportedReason() != null)
+            if (graphUnsupported != null)
             {
                 if (SpeculationRefusal is { } refusal) throw new NotSupportedException(refusal);
                 SpecForwardPerOp(tokens, hAllOut, logitsOut, allLogitsRows, request, positions);
                 return;
             }
-            bool media = _pendingMedia.Count > 0;
-            Tensor hidden = EmbedStep(tokens);
-            InjectMedia(hidden, start);
+            Tensor hidden = packed == null ? EmbedStep(tokens) : null;
+            if (hidden != null) InjectMedia(hidden, start);
             // A forward that is not a verify hands the draft layer its rows (DraftSelfCatchUp) when it continues the ones the
             // layer followed (the step that captures the carry after a followed prompt), or from position 0 when the caller
             // takes only the last row's features (a prompt chunk through a context that leaves the catch-up to the trunk:
@@ -250,13 +255,7 @@ namespace TensorSharp.Models
             if (follow == DraftFollow.FromStart && hAllOut.LongLength >= (long)rows * DraftFeatureWidth) follow = DraftFollow.None;
             if (follow != DraftFollow.None)
             {
-                request = new GraphRequest
-                {
-                    PositionTable = request.PositionTable, AllRowLogits = request.AllRowLogits, LastRowLogits = request.LastRowLogits,
-                    CaptureLayers = request.CaptureLayers, CaptureTail = request.CaptureTail, CaptureFinal = request.CaptureFinal,
-                    RecurrentSnapshots = request.RecurrentSnapshots, PromptChunks = request.PromptChunks,
-                    FollowDraft = follow, DraftRows = PrepareDraftFollow(active, tokens, media),
-                };
+                request = request with { FollowDraft = follow, DraftRows = PrepareDraftFollow(active, tokens, media) };
                 _draftCarry = active.DraftCarry;
             }
             // A DFlash drafter's ring takes the rows of a forward whose caller reads only the last row's features (a prompt
@@ -279,7 +278,7 @@ namespace TensorSharp.Models
             }
             finally
             {
-                hidden.Dispose();
+                hidden?.Dispose();
                 _forwardSw.Stop();
             }
             _cacheDeviceDirty = true;

@@ -1,0 +1,22 @@
+{
+  // Apply after config/qwen4-35b-a3b-cuda.json for ordinary GGUF decoding.
+  // Validated at concurrency 1, 2 and 4 on an RTX PRO 4000 Blackwell with UD-IQ4_XS and F16 KV.
+  // Indexed QSA decode applies to eligible single-stream windows of at least 4096 cells, measured at 4K and 16K.
+  // The IQ4_XS gate/up kernel applies to eligible single-stream layers with Q4_K expert down on SM120.
+  "environment": {
+    "TS_GGML_CUDA_SHARED_EXPERT_OVERLAP": "1",
+    "TS_Q4E_CUDA_PACKED_HC_DECODE": "1",
+    "TS_Q4E_CUDA_PACKED_GDN_DECODE": "1",
+    "TS_Q4E_CUDA_GDN_Q5_MATVEC": "1",
+    "TS_Q4E_CUDA_GDN_C1_BATCH": "1",
+    "TS_Q4E_CUDA_THIN_Q6_HC_UP": "1",
+    "TS_Q4E_CUDA_THIN_Q6_HC_UP_BATCHED": "1",
+    "TS_GGML_CUDA_HC_Q6_FUSED_PREPARE": "1",
+    "TS_GGML_CUDA_HC_DECODE_SCATTER_NORM": "1",
+    "TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN": "1",
+    "TS_GGML_CUDA_C1_IQ4_GATE_UP": "1",
+    "TS_GGML_CUDA_SPARSE_DECODE": "1",
+    "TS_GGML_CUDA_QSA_DECODE_DIRECT_SCORE": "1",
+    "TS_GGML_CUDA_QSA_SHORT_DECODE_WINDOW": "1"
+  }
+}

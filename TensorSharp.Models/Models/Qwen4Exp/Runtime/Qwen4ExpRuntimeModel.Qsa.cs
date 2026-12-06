@@ -337,6 +337,8 @@ namespace TensorSharp.Models
         /// <see cref="GraphFusion.QsaAttention"/> region.</summary>
         internal bool QsaRegionDisabledForTests { get; set; }
 
+        internal bool StridedVerifyIndexKeysDisabledForTests { get; set; }
+
         /// <summary>Rows up to which a step is a decode row or a verify window (the CUDA executor's window rows).</summary>
         private const int CudaWindowRows = 8;
         private const int SparsePrefillSelectedCellsFlag = 1;
@@ -430,14 +432,19 @@ namespace TensorSharp.Models
             int d = q.Dim, heads = q.Heads, kvType = KvCacheGraphType;
             Slot slot = step.Slots[s];
             int pools = (keys + ratio - 1) / ratio;
-            // At an exact cache boundary all rows in the pool table refer to a completed block.
-            // A single-device, one-shot prompt can pass those F16 keys as a view with no gather.
-            bool stridedKeys = GraphExecutor?.Capabilities.StridedPrefillIndexKeys == true
-                && kvType == GraphFormat.F16 && d == 128 && heads == 4 && ratio == 4
+            bool canViewKeys = kvType == GraphFormat.F16 && d == 128 && heads == 4 && ratio == 4
                 && Mesh.IsSingleDevice && !RankGraphs && LayerSplitGroup == null && !AnyExpertLayerOffloaded()
-                && !step.IsDecode && !step.RecurrentSnapshots && count > SmallChunkRows && step.FloorOf(s) == 0
-                && !step.BlockRows && step.PositionTable < 0 && step.MediaRows == null && keys == start + count
-                && keys % ratio == 0 && keys <= slot.Capacity;
+                && step.FloorOf(s) == 0 && !step.BlockRows && step.PositionTable < 0 && step.MediaRows == null;
+            // A verify scores the pooled rows directly in the slot's cache, as Strata does. Unfinished or rejected
+            // blocks stay invisible to each query. The fixed view can replay as the window advances across pool boundaries.
+            var capabilities = GraphExecutor?.Capabilities;
+            bool stridedVerify = canViewKeys && !StridedVerifyIndexKeysDisabledForTests && capabilities?.StridedVerifyIndexKeys == true
+                && step.RecurrentSnapshots && start >= Ple.QsaBudget && (long)pools * ratio <= slot.Capacity;
+            // One-shot prompt selection uses a view only when all the blocks finish inside the chunk.
+            bool stridedPrefill = canViewKeys && capabilities?.StridedPrefillIndexKeys == true
+                && !step.IsDecode && !step.RecurrentSnapshots && count > SmallChunkRows
+                && keys == start + count && keys % ratio == 0 && keys <= slot.Capacity;
+            bool stridedKeys = stridedVerify || stridedPrefill;
             QsaPlanInputs plan = QsaPlanFor(step, s, ratio, keys, count, heads, d, stridedKeys);
 
             // Each block's pooled key, from its last member's row (the cache's pooled half).
@@ -529,13 +536,11 @@ namespace TensorSharp.Models
                 : step.InputF16(visible, pools, count);
             int cellsInput = step.InputI32(cells, cells.Length), tailInput = step.InputI32(tail, tail.Length);
             int seq = s;
-            if (stridedKeys)
-                step.LimitAdvance(start, start, seq);
-            else
-                step.RefillOnAdvance(pooledInput, () => { Plan(step.Starts[seq]); return true; });
+            if (stridedKeys && !step.RecurrentSnapshots) step.LimitAdvance(start, start, seq);
+            step.RefillOnAdvance(stridedKeys ? tailInput : pooledInput, () => { Plan(step.Starts[seq]); return true; });
             if (!structuralVisibility) step.RefillOnAdvance(visibleInput, () => true);
             step.RefillOnAdvance(cellsInput, () => true);
-            step.RefillOnAdvance(tailInput, () => true);
+            if (!stridedKeys) step.RefillOnAdvance(tailInput, () => true);
             var plan = new QsaPlanInputs(pooledInput, cellsInput, visibleInput, tailInput, step.ConstantInputF32(weights, heads, count));
             _qsaPlans[key] = plan;
             return plan;

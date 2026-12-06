@@ -163,6 +163,7 @@ namespace TensorSharp.Models
         private protected override void OnDFlashRingDisposing(Tensor[] ringK)
         {
             if (_dflashRingSlots == null || !_dflashRingSlots.Remove(ringK, out Slot slot)) return;
+            if (GraphsKeyedByIdentity) ForgetDFlashFollowGraphsOf(ringK);
             ForgetGraphsOf(slot);
         }
 
@@ -204,6 +205,11 @@ namespace TensorSharp.Models
                     replayable: keep <= SmallChunkRows, snapshots: false, attentionFloor: 0,
                     step => EmitDFlashInject(step, features, keep), out _, out owned,
                     shape: DFlashInjectShape, advanceInputs: new[] { features });
+            }
+            catch (InvalidOperationException e) when (_backend == BackendType.GgmlCuda && IsGraphAllocationFailure(e))
+            {
+                DeclineDraftingAfterGraphAllocation(e.Message);
+                return true;
             }
             catch (Exception e) when (e is NotSupportedException or InvalidOperationException)
             {
@@ -324,7 +330,7 @@ namespace TensorSharp.Models
         private bool DFlashSelfCatchUp => HasDFlash && !DFlashSelfCatchUpDisabledForTests && GraphBlockDraftRefusal() == null;
 
         /// <summary>Which sequences of a trunk step write their rows into a ring, and which rows.</summary>
-        private sealed class DFlashFollowPlan
+        private protected sealed class DFlashFollowPlan
         {
             /// <summary>Whose ring each sequence's rows go to (null: the bound ring).</summary>
             public required string[] Requests { get; init; }
@@ -342,6 +348,31 @@ namespace TensorSharp.Models
             /// <summary>A batched verify's windows (StandardDecoderModel.VerifyFollow.cs): every row of each following
             /// sequence's window goes into its ring at its position, the rows' inputs refilled as the step advances.</summary>
             public bool Windows { get; init; }
+
+            /// <summary>Each lane still writes to the same rings and carry. The layers' arrays belong to their ring for its lifetime.</summary>
+            public static bool SameBindings(DFlashFollowPlan a, DFlashFollowPlan b)
+            {
+                if (ReferenceEquals(a, b)) return true;
+                if (a == null || b == null || a.RingK.Length != b.RingK.Length) return false;
+                for (int s = 0; s < a.RingK.Length; s++)
+                    if (!ReferenceEquals(a.RingK[s], b.RingK[s]) || !ReferenceEquals(a.RingV[s], b.RingV[s])
+                        || !ReferenceEquals(a.Carry[s], b.Carry[s])) return false;
+                return true;
+            }
+
+            public bool BindsRing(Tensor[] ringK) => Array.Exists(RingK, k => ReferenceEquals(k, ringK));
+
+            /// <summary>The CUDA recording keeps these targets live and marks them device-written after every launch.</summary>
+            public void AddWrittenTensors(List<Tensor> written)
+            {
+                for (int s = 0; s < RingK.Length; s++)
+                {
+                    if (RingK[s] == null) continue;
+                    written.AddRange(RingK[s]);
+                    written.AddRange(RingV[s]);
+                    if (Carry[s] != null) written.Add(Carry[s]);
+                }
+            }
 
             /// <summary>What the plan changes in the emitted program.</summary>
             public string Key
@@ -457,6 +488,9 @@ namespace TensorSharp.Models
         /// </summary>
         private void EmitDFlashFollow(GraphStep step, int[] taps, DFlashFollowPlan plan)
         {
+            // Register rings also used only by a trunk graph so their disposal invalidates its bindings.
+            for (int s = 0; s < plan.RingK.Length; s++)
+                if (plan.RingK[s] != null) DFlashRingSlotOf(plan.RingK[s], plan.RingV[s]);
             if (plan.Windows)
             {
                 EmitDFlashVerifyFollow(step, taps, plan);
@@ -560,6 +594,12 @@ namespace TensorSharp.Models
                     }
                 }
                 if (outputs.Trace != null) LastDFlashTraceForTests = ReadDFlashTrace(graph, outputs.Trace, gamma);
+            }
+            catch (InvalidOperationException e) when (_backend == BackendType.GgmlCuda && IsGraphAllocationFailure(e))
+            {
+                // Temporary compute pressure belongs to this request. Later prompts can still use graph following.
+                DeclineDraftingAfterGraphAllocation(e.Message);
+                return 0;
             }
             catch (Exception e) when (e is NotSupportedException or InvalidOperationException)
             {
@@ -840,7 +880,7 @@ namespace TensorSharp.Models
             if (lanes > 1) return EmitDFlashSelectorLanes(step, rows, gamma, lanes, anchors);
             int logits = step.MatMul(DFlashTargetOutputWeightName, rows);                                                  // [vocab, gamma]
             trace?.Add(step.Output(logits, (long)vocab * gamma));
-            int cand = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { k }));      // I32 [k, gamma]
+            int cand = EmitDFlashSelectorCandidates(step, logits, vocab, gamma, k);                                         // I32 [k, gamma]
             int unary = EmitDFlashUnaryTransform(step,
                 step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(logits, 1, vocab, gamma), cand), k, gamma));
             int flat = step.Reshape(cand, (long)k * gamma);
@@ -894,6 +934,18 @@ namespace TensorSharp.Models
             return unary;
         }
 
+        private readonly bool _cudaDFlashSelectorTop16 = Environment.GetEnvironmentVariable("TS_GGML_CUDA_DFLASH_SELECTOR_TOP16") == "1";
+
+        private int EmitDFlashSelectorCandidates(GraphStep step, int logits, int vocab, int rows, int k)
+        {
+            bool fused = _cudaDFlashSelectorTop16 && _backend == BackendType.GgmlCuda &&
+                vocab == 248320 && rows is >= 1 and <= 8 && k == 16;
+            if (fused) step.BeginFused(GraphFusion.DFlashSelectorTop16, stackalloc[] { logits });
+            int candidates = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { k }));
+            if (fused) step.EndFused(stackalloc[] { candidates });
+            return candidates;
+        }
+
         /// <summary>
         /// <see cref="EmitDFlashSelector"/>'s walk for several requests' blocks at once: the lattice of every lane's position e
         /// is one contiguous block of the position-major rows, its predecessor rows gathered by each lane's choice at e - 1
@@ -907,7 +959,7 @@ namespace TensorSharp.Models
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
             int logits = step.MatMul(DFlashTargetOutputWeightName, rows);                                                  // [vocab, n]
-            int cand = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { k }));      // I32 [k, n]
+            int cand = EmitDFlashSelectorCandidates(step, logits, vocab, n, k);                                             // I32 [k, n]
             int unary = EmitDFlashUnaryTransform(step,
                 step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(logits, 1, vocab, n), cand), k, n));
             int flat = step.Reshape(cand, (long)k * n);

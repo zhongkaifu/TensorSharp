@@ -1,12 +1,15 @@
 {
   // Apply after config/qwen4-35b-a3b-cuda.json for text with DFlash2 on a single NVIDIA GPU.
   // Skip the vision projector to leave room for concurrent sequence slots on 24 GiB.
+  // For long single-stream requests, also apply qwen4-35b-a3b-cuda-dflash2-long-context.json.
   "variables": {
     "modelRoot": "${TENSORSHARP_MODELS:-../../models}",
     "draftRepo": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/resolve/968bfc9877f4b31a46abe753342e83eb85fb830d"
   },
   "environment": {
-    "TS_KV_INITIAL_TOKENS": "512"
+    "TS_KV_INITIAL_TOKENS": "512",
+    "TS_GGML_CUDA_PREFILL_CAUSAL_CONV": "1",
+    "TS_GGML_CUDA_DFLASH_SELECTOR_TOP16": "1"
   },
   "mmproj": "none",
   "draft-model": {

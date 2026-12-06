@@ -2846,8 +2846,17 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
     const bool profile = tsg_inkling_event_profile_enabled();
     // A graph ggml-cuda would run with a stream synchronize in it (an expert product on its host-sorted fallback) is never
     // captured: the synchronize fails the capture inside ggml-cuda, which aborts the process rather than returning.
-    if (c != nullptr && c->runs == 0 && !c->failed && !tsg_cuda_graph_capturable(cuda_backend, graph)) c->failed = true;
-    if (c != nullptr && !c->failed && c->exec == nullptr)
+    if (c != nullptr && c->runs == 0 && c->exec == nullptr && !c->failed && !tsg_cuda_graph_capturable(cuda_backend, graph))
+        c->failed = true;
+    if (c == nullptr || c->failed || c->runs < warmup)
+    {
+        if (c != nullptr) c->runs++;
+        return ggml_backend_graph_compute_async(fused_backend, graph);
+    }
+    auto * context = static_cast<ggml_backend_cuda_context *>(cuda_backend->context);
+    CUDA_CHECK(cudaSetDevice(context->device));
+    const cudaStream_t stream = context->stream(context->device, 0);
+    if (c->exec == nullptr)
     {
         // The runs ggml-cuda is handed start at the graph's first node and after each fused node: none captures itself, so
         // the capture below records their kernels (ggml-cuda would otherwise begin a capture on the capturing stream).
@@ -2860,18 +2869,7 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
             if (profile || (!fused && after_fused)) keys.push_back(graph->nodes[i]);
             after_fused = fused;
         }
-        tsg_cuda_disable_graphs(cuda_backend, keys.data(), (int)keys.size());
-    }
-    if (c == nullptr || c->failed || c->runs < warmup)
-    {
-        if (c != nullptr) c->runs++;
-        return ggml_backend_graph_compute_async(fused_backend, graph);
-    }
-    auto * context = static_cast<ggml_backend_cuda_context *>(cuda_backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
-    const cudaStream_t stream = context->stream(context->device, 0);
-    if (c->exec == nullptr)
-    {
+        TsgCudaGraphCaptureScope nested_capture(cuda_backend, keys);
         if (profile)
         {
             c->events.resize((size_t)graph->n_nodes + 1);
@@ -2884,6 +2882,7 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
         {
             (void)cudaGetLastError();
             c->failed = true;
+            nested_capture.restore();
             return ggml_backend_graph_compute_async(fused_backend, graph);
         }
         ggml_status st = GGML_STATUS_SUCCESS;
@@ -2900,6 +2899,7 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
         else
             st = ggml_backend_graph_compute_async(fused_backend, graph);
         const cudaError_t e = cudaStreamEndCapture(stream, &g);
+        nested_capture.restore();
         if (st != GGML_STATUS_SUCCESS || e != cudaSuccess || g == nullptr
             || cudaGraphInstantiate(&c->exec, g, 0) != cudaSuccess)
         {

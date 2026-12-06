@@ -720,24 +720,36 @@ public class ConfigFileArgsTests : IDisposable
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData("4")]
-    public void Qwen4CudaDFlash2Overlay_UsesContinuousBatchingAdmission(string? configuredLimit)
+    [InlineData(null, false)]
+    [InlineData("4", false)]
+    [InlineData("4", true)]
+    public void Qwen4CudaDFlash2Overlay_UsesContinuousBatchingAdmission(string? configuredLimit, bool longContext)
     {
         string config = Path.Combine(RepoRoot(), "config");
         using var environment = new NativeEnvScope();
+        string[] sparsePrefill = ["TS_GGML_CUDA_SPARSE_PREFILL", "TS_GGML_CUDA_QSA_PREFILL_PAIR",
+            "TS_GGML_CUDA_QSA_PREFILL_TOP_K", "TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS"];
         environment.Set("TS_SCHED_MAX_RUNNING_SEQS", configuredLimit);
         environment.Set("TS_KV_INITIAL_TOKENS", null);
+        environment.Set("TS_GGML_CUDA_PREFILL_CAUSAL_CONV", null);
+        foreach (string flag in sparsePrefill) environment.Set(flag, null);
+        environment.Set("TS_GGML_CUDA_DFLASH_SELECTOR_TOP16", null);
 
+        string[] longContextArgs = longContext
+            ? ["--config", Path.Combine(config, "local", "qwen4-35b-a3b-cuda-dflash2-long-context.json")] : [];
         string[] args = ConfigFileArgs.Expand([
             "--config", Path.Combine(config, "qwen4-35b-a3b-cuda.json"),
             "--config", Path.Combine(config, "local", "qwen4-35b-a3b-cuda-dflash2.json"),
+            ..longContextArgs,
             "--model", "target.gguf", "--draft-model", "draft.gguf",
         ], TextWriter.Null, interactiveProgress: false);
 
         Assert.Contains("--continuous-batching", args);
         Assert.Equal("none", args[Array.IndexOf(args, "--mmproj") + 1]);
         Assert.Equal("512", Environment.GetEnvironmentVariable("TS_KV_INITIAL_TOKENS"));
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_PREFILL_CAUSAL_CONV"));
+        Assert.All(sparsePrefill, flag => Assert.Equal(longContext ? "1" : null, Environment.GetEnvironmentVariable(flag)));
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_DFLASH_SELECTOR_TOP16"));
         Assert.Equal(configuredLimit, Environment.GetEnvironmentVariable("TS_SCHED_MAX_RUNNING_SEQS"));
         var scheduler = SchedulerConfig.FromEnvironment();
         Assert.Equal(configuredLimit == null ? SchedulerConfig.Default.MaxNumRunningSequences : 4,
