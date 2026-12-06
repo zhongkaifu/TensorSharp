@@ -344,44 +344,100 @@ projector automatically:
 | Hardware / workflow | Preset | Model |
 |---|---|---|
 | Apple Silicon, 48 GB | [qwen4-35b-a3b.json](../../config/qwen4-35b-a3b.json) | `ggml_metal`, UD-Q4_K_XL, 36.2 GB in two shards |
-| NVIDIA, 24 GB GPU | [qwen4-35b-a3b-cuda.json](../../config/qwen4-35b-a3b-cuda.json) | `ggml_cuda`, UD-IQ4_XS, 32.0 GB in two shards |
+| NVIDIA, 24 GB GPU | [qwen4-35b-a3b-cuda.json](../../config/qwen4-35b-a3b-cuda.json) | `ggml_cuda`, UD-IQ4_XS, 32.0 GB in two shards, concurrent serving |
+| NVIDIA, concurrent text | [local/qwen4-35b-a3b-cuda-dflash2.json](../../config/local/qwen4-35b-a3b-cuda-dflash2.json) | DFlash2 overlay for the NVIDIA preset |
 | Skills and code tools on Apple Silicon | [agent-qwen4-35b-a3b.json](../../config/agent-qwen4-35b-a3b.json) | UD-Q4_K_XL with the agent host configuration |
 
-Both model packages keep the 11.5 GB PLE n-gram table in the second shard.
+The Apple Silicon and agent presets and the NVIDIA DFlash2 overlay download the
+pinned companion when available. Both model packages keep the 11.5 GB PLE
+n-gram table in the second shard.
 TensorSharp reads its rows from the file mapping on the host, without binding
 that table on the GPU. Total download size is therefore different from the
 resident accelerator-weight size.
 
+Set `TS_Q4E_PACKED_GGUF_PLE=1` to stage the requested IQ4_NL rows in their
+original block format during single-device `ggml_metal` or `ggml_cuda`
+prefill of at least 32 tokens. The shared graph expands them to FP32 with
+`GetRows`. A Qwen4-35B-A3B token stages 1,152 bytes of PLE data and one
+4-byte index in this mode, compared with 8,192 bytes of expanded data.
+The switch defaults off. The runtime also supports next-chunk prefetch
+with this representation.
+
 After the usual [native backend setup](../getting_started.md), run a text
-prompt with the Apple Silicon preset and embedded MTP:
+prompt with the Apple Silicon preset:
 
 ```bash
 echo "Explain how an n-gram embedding differs from an MoE expert." > prompt.txt
 dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- \
-  --config config/qwen4-35b-a3b.json --input prompt.txt --max-tokens 256 --spec
+  --config config/qwen4-35b-a3b.json --input prompt.txt --max-tokens 256
 ```
 
 Serve browser chat and the OpenAI/Ollama-compatible APIs:
 
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
-  --config config/qwen4-35b-a3b.json --max-tokens 512 --spec
+  --config config/qwen4-35b-a3b.json --max-tokens 512
 ```
 
-On NVIDIA use `--config config/qwen4-35b-a3b-cuda.json`; its source build needs
-CUDA enabled. For a manual download, replace `--config` with `--model` pointing
+On NVIDIA use `--config config/qwen4-35b-a3b-cuda.json`. Its source build needs
+CUDA enabled. For DFlash2 add
+`--config config/local/qwen4-35b-a3b-cuda-dflash2.json` after the preset.
+The text overlay skips the vision projector and starts with a 512-token KV
+allocation. Continuous batching admits requests within the scheduler's token
+budget and available device memory. The scheduler defaults to a limit of 16
+active sequences. Set `TS_SCHED_MAX_RUNNING_SEQS` to change the limit.
+To combine DFlash2 with vision, use the base preset and pass `--draft-model`
+for the companion. With the causal Qwen4
+companion on one GGML CUDA GPU up to 24 GiB, the projector uploads its weights
+when it encodes media and releases idle device copies afterward. The runtime
+also reclaims reusable graph memory under pressure. The RTX PRO 4000 Blackwell
+passed a request with 16,407 input tokens followed by two active requests at
+once with the vision projector and DFlash2 both available.
+
+The causal DFlash2 runtime compares drafting and anchor-only decode for each
+eligible concurrent batch size. On Metal, three or more simultaneous Qwen4
+decode streams use ordinary batched decode by default. A lone stream or a pair
+can still draft as the number of active streams changes.
+
+For a manual download, replace `--config` with `--model` pointing
 at the first shard, the desired `--backend`, and the matching `--mmproj` for
 media. The CLI accepts `--image`; the HTTP APIs accept image content parts and
 `video_url` sampled into frames. This model has no audio input or image/video
 generation path.
 
+Three startup options optimize ordinary GGUF decode on the tested Blackwell CUDA
+configuration. `TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` runs the Q8_0 shared expert
+alongside routed expert work in single-row decode with resident experts on one GPU.
+`TS_Q4E_CUDA_PACKED_HC_DECODE=1` keeps adjacent Q8_0
+hyper-connection down and injection rows in the same weight binding and reads
+them with one product in ordinary single-row decode.
+`TS_Q4E_CUDA_PACKED_GDN_DECODE=1` also combines the adjacent Gated DeltaNet
+Q5_K QKV/gate rows and Q8_0 beta/alpha rows into two products for single-row
+decode. Both packing options keep the original quantized bytes. Other step
+shapes compute the separate products from the same weight binding.
+
+With UD-IQ4_XS on an RTX PRO 4000 Blackwell, switching the shared-expert and
+hyper-connection options on and off
+in both orders increased single-stream decode by 5.4–5.7% at 87 input tokens
+and 4.9% at 4,119. The fixed output prefixes matched in all 12 pairs. The command
+below also enables the Gated DeltaNet option for ordinary text decoding.
+
+```bash
+TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1 TS_Q4E_CUDA_PACKED_HC_DECODE=1 \
+TS_Q4E_CUDA_PACKED_GDN_DECODE=1 \
+dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
+  --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
+```
+
 TensorAgent offers **Qwen4 35B-A3B** from the 48 GB memory tier, using the Mac
-preset's pinned files and optional image projector. Its catalog uses the app's
-n-gram speculation policy; the CLI/server's embedded-MTP `--spec` setting is
-separate. See the [app guide](../../TensorAgent/README.md).
+preset's pinned files, optional image projector and optional DFlash2 companion.
+For an already installed model, download the draft from the Models list and
+load it there. The app uses DFlash2 when the companion attaches and speculative
+decoding is enabled. It can use n-gram drafting without the companion. See the
+[app guide](../../TensorAgent/README.md).
 
 For concurrent text serving on a 48 GB Apple Silicon Mac, add
-`--config config/local/qwen4-35b-a3b-metal-concurrency.json` after the model preset.
+`--config config/local/qwen4-35b-a3b-metal-concurrency.json --no-spec` after the model preset.
 This measured profile uses F16 KV, a 16K per-request context limit, up to 16 running sequences and a shared 16K
 token pool. It fits the tested 16-request batch of 534-token prompts without a second admission wave.
 Long-context capacity uses a separate configuration. TensorAgent receives the shared Metal execution improvements
@@ -412,6 +468,14 @@ back to the streams. PLE gathers n-gram rows from the mapped GGUF table and adds
 its gated projection and convolution to the stream. QSA is dense through 2051
 cached cells and selects complete blocks past that budget.
 
+`TS_Q4E_PLE_COALESCE_PREFILL=1` enables an experimental host-side optimization for
+prompts with repeated n-grams. For a prefill chunk with at least 1,024 PLE row
+requests (64 tokens on this model), the runtime gathers each distinct row once
+if at least one eighth of the requests repeat a row. It restores token and head
+order before handing the input to the executor. This applies to GGUF and
+Safetensors host gathers, including next-chunk prefetch. Decode and device-mapped
+PLE lookups keep their existing paths. The option is off by default.
+
 The shared runtime provides isolated request slots, continuous batching,
 prefix reuse/checkpoints, host expert offload and accelerator tiers. It also
 provides whole-layer placement (`--layer-split`) and per-rank tensor parallelism
@@ -439,15 +503,30 @@ The repository's [Qwen4 chat protocol tests](../../InferenceWeb.Tests/Qwen4ChatP
 compare the GGUF template with Hugging Face reference renders and check this
 deliberate default difference.
 
-## MTP and validation limits
+## Speculative decoding and validation limits
 
-The primary Unsloth package contains the NextN MTP draft block. The runtime
-reads `nextn_predict_layers`, subtracts it from the decoder layer count, and
-loads the embedded draft block. The separate-head loader is used only
-when no embedded draft layer was found. Use `--spec` with the primary recipe
-above; this uses its embedded head.
+The Unsloth target also contains an embedded NextN MTP draft block. When loading
+the target directly, pass `--spec` to use that head, or
+`--draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf` to use the
+[DFlash2 companion](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)
+that the presets use. Pass `--no-spec` to disable speculative decoding and skip
+the preset's draft download. The DFlash2
+graph uses causal attention within the block and reads the prepared mixer
+inputs at zero-based target layers 20, 24, 28, 32 and 36. The shared
+runtime verifies the draft tokens against the target. This companion defaults
+to four proposals per verify step and a cumulative confidence threshold of 0.35.
+Use `--spec-draft N` to set the proposal limit for a workload. Greedy text can
+vary when target verification runs in batches.
+Single-device loading skips the target's embedded MTP block when this companion
+is selected. With `ggml_cuda` on one GPU of at most 24 GiB, the default
+single-request prefill step is capped at 2,048 tokens with this drafter.
 
-The presets record full-model checks performed on December 4, 2026:
+With the DFlash2 companion, paired greedy text tests matched the plain-decoding
+grades on both the M5 Pro (79 of 80 cases passed in each lane) and the RTX PRO
+4000 Blackwell (80 of 80). On the M5 Pro the code fixture increased from 39.2 to
+61.5 decoded tokens/s. The speedup varied with the prompt.
+
+Earlier full-model checks on December 4, 2026 used plain decoding or embedded MTP:
 
 - [Metal UD-Q4_K_XL](../../config/qwen4-35b-a3b.json), M5 Pro with 48 GB: text and MTP measurements with 512-, 4K- and 16K-token prompts; the projector answered three of four image questions correctly.
 - [GGML CUDA UD-IQ4_XS](../../config/qwen4-35b-a3b-cuda.json), RTX A5000 with 24 GB: text, concurrent serving and single-stream MTP measurements; GSM8K scored 49 of the first 50 test questions.

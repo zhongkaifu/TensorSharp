@@ -648,7 +648,7 @@ public sealed class CatalogTests
     public void EveryDraftTuningHasTheDraftFileItWasMeasuredWithAndValuesTheEngineAccepts()
     {
         CatalogModel[] tuned = ModelCatalog.BuiltIn.Where(m => m.DraftTuning is not null).ToArray();
-        Assert.Equal(new[] { "qwen3.8-27b-iq3xxs" }, tuned.Select(m => m.Id));
+        Assert.Equal(new[] { "qwen3.8-27b-iq3xxs", "qwen4-35b-a3b-q4kxl" }, tuned.Select(m => m.Id));
         foreach (CatalogModel m in tuned)
         {
             Assert.Contains(m.Files, f => f.Role == CatalogFileRole.Draft);

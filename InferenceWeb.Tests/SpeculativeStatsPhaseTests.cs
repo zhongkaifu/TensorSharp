@@ -204,6 +204,10 @@ public partial class SpeculativeExecutionTests
         private readonly Dictionary<string, int> _lengths = new(StringComparer.Ordinal);
         public long CommitCost { get; set; }
         public int BatchedVerifies { get; private set; }
+        public bool BatchedSpecCostGovernor { get; set; }
+        public bool BatchedSpecExactWindow => BatchedSpecCostGovernor;
+        public bool SupportsBatchedSpecLogits { get; set; }
+        public bool DeclineSampledVerify { get; set; }
         public bool SpecTrunkFollowsBoundCache => true;
         public void Start(string requestId, int length) => _lengths[requestId] = length;
         public int Length(string requestId) => _lengths[requestId];
@@ -226,6 +230,15 @@ public partial class SpeculativeExecutionTests
                     Array.Fill(features, positions[i] + r + 1, (i * window + r) * HiddenSize, HiddenSize);
                 }
             return true;
+        }
+
+        public bool TryBatchedSpecVerifyLogits(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
+            float[] logits, float[] features)
+        {
+            if (DeclineSampledVerify) return false;
+            // Every token is equally likely, making skipped RNG draws observable.
+            Array.Clear(logits);
+            return TryBatchedSpecVerify(requestIds, positions, window, tokens, new int[tokens.Length], features);
         }
 
         public void CommitBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int[] kept)

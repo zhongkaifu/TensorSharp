@@ -1466,15 +1466,28 @@ namespace TensorSharp.Models
 
         /// <summary>Frees the device memory a step can do without: the cached graphs, the kept arenas and the idle slots'
         /// device copies.</summary>
-        private void FreeGraphMemory()
+        private protected void FreeGraphMemory()
         {
             ClearGraphCache();
             if (IsGgmlBackend) GgmlBasicOps.ReleaseKeptArenas();
             DropIdleSlotDeviceCopies();
+            if (_backend == BackendType.GgmlCuda && HasDFlash)
+            {
+                // This runs between graph attempts, when a one-shot plan can no longer refer to the shared arena.
+                // The native run guard cannot free that arena while a plan bound to it is waiting to execute.
+                RunWhileOtherGgmlModelsAreIdle(() =>
+                {
+                    GgmlBasicOps.ReleaseReuseComputeBuffers();
+                    GgmlBasicOps.DFlashResetCaches();
+                });
+            }
         }
 
+        /// <summary>Make space for a cold projector on the same CUDA device as this model.</summary>
+        internal void ReclaimCudaGraphMemoryForVision() => FreeGraphMemory();
+
         /// <summary>A graph's build found no device memory for its compute buffer (ggml_ops_graph_builder.cpp).</summary>
-        private static bool IsGraphAllocationFailure(Exception ex)
+        private protected static bool IsGraphAllocationFailure(Exception ex)
             => ex.Message.Contains("failed to allocate the graph's compute memory", StringComparison.Ordinal);
 
         /// <summary>Forwards over several requests that fail as a graph's compute allocation would, before running (tests).</summary>

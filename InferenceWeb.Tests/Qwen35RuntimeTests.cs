@@ -2326,6 +2326,41 @@ public sealed class Qwen35RuntimeTests : IDisposable
         }, options, $"qwen35 dense, {failures} verify allocation failures");
     }
 
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void VerifyCommitAllocationFailureRetriesTheSameSnapshotsOnCuda()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string path = Fixture("dense");
+        string[] ids = ["a", "b"];
+        int[][] prompts = [[40, 41, 42, 43, 44], [50, 51, 52, 53, 54, 55]];
+        int[] positions = prompts.Select(prompt => prompt.Length).ToArray();
+        int[] kept = [1, 3];
+
+        float[][] Run(int failures)
+        {
+            using var model = Create(path, backend: BackendType.GgmlCuda);
+            IUnifiedBatchModel unified = model;
+            IBatchedSpeculativeTarget verifier = model;
+            foreach (string id in ids) unified.EnsureSequenceSlot(id, 512);
+            var logits = new float[ids.Length][];
+            Assert.True(unified.TryForwardUnified(ids, prompts, [0, 0], logits));
+            Assert.True(verifier.TryBatchedSpecVerify(ids, positions, 4,
+                [60, 61, 62, 63, 70, 71, 72, 73], new int[8], features: null));
+
+            model.InjectedRecurrentCommitAllocationFailures = failures;
+            verifier.CommitBatchedSpecVerify(ids, positions, kept);
+            Assert.Equal(0, model.InjectedRecurrentCommitAllocationFailures);
+            int[] starts = [positions[0] + kept[0], positions[1] + kept[1]];
+            Assert.True(unified.TryForwardUnified(ids, [[80], [81]], starts, logits));
+            return logits;
+        }
+
+        var control = Run(0);
+        var recovered = Run(1);
+        for (int i = 0; i < ids.Length; i++)
+            Assert.Equal(control[i], recovered[i]);
+    }
+
     /// <summary>A unified step over several requests whose graph finds no device memory for its compute buffer is
     /// retried once after the cached graphs are freed, then run as two halves of its requests: the requests get the
     /// streams of an unhindered run, where the failure used to fail them all.</summary>

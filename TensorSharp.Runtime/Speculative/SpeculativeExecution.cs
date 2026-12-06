@@ -785,7 +785,7 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         public bool BeginSoloBatchStep()
         {
-            _batchStepDrafted = false;
+            ResetBatchStepDrafted();
             bool allows = Governor.AllowsSpeculation();
             if (!allows && Governor.IsParked)
                 Stats.ParkedSteps++;
@@ -800,6 +800,8 @@ namespace TensorSharp.Runtime.Speculative
 
         // Whether this step's drafter ran (ProposeForBatch, AcceptBatchDraft, AcceptBatchChain): a solo step's governor sample.
         private bool _batchStepDrafted;
+        internal bool BatchStepDrafted => _batchStepDrafted;
+        internal void ResetBatchStepDrafted() => _batchStepDrafted = false;
 
         /// <summary>True when this execution's drafts can come from a block drafted for
         /// several sequences in one pass (<see cref="IBatchedSpeculativeTarget.TryDraftBatch"/>).</summary>

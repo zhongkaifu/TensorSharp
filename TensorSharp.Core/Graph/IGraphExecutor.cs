@@ -86,6 +86,8 @@ namespace TensorSharp.Graph
         public bool SeparateDeviceCopies { get; init; }
         /// <summary><see cref="GraphOp.ByteLookup"/> expands packed bytes on the device in an ordinary single-device graph.</summary>
         public bool DeviceByteLookup { get; init; }
+        /// <summary>Supports an IQ4_NL input leaf consumed by GetRows with FP32 output and a width divisible by 256.</summary>
+        public bool DeviceIq4NlLookup { get; init; }
         /// <summary>A program may end in each row's greedy token (a top-1 over the logits, a tie to the lower id), read
         /// back as its F32 value: a greedy verify then reads an id a row instead of the vocabulary's logits. The head is
         /// <see cref="GraphOp.TopK"/> with Ip { 1, 1 } (k 1, greedy) read through a <see cref="GraphOp.Cont"/> as one float a
@@ -214,6 +216,10 @@ namespace TensorSharp.Graph
         /// <summary>Whether to overlap a shared expert's unscaled BF16 SwiGLU with its routed experts during decode.
         /// A model can qualify for the backend's legacy opt-in.</summary>
         bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible) => false;
+
+        /// <summary>Whether the executor overlaps an unscaled shared expert of the given weight format.</summary>
+        bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible, int weightFormat)
+            => weightFormat == GraphFormat.BF16 && TakesSharedExpertDecodeOverlap(rows, hidden, feedForward, legacyEligible);
 
         /// <summary>Whether the executor takes a hyper-connection read over one decode row per sequence.</summary>
         bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank) => false;

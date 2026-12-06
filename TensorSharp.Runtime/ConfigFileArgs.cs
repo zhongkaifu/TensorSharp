@@ -124,13 +124,14 @@ namespace TensorSharp.Runtime
         // sides are different options, so "the command line wins" alone never reached them: a preset's
         // "no-skills": true beside --skills-dir on the command line kept skills off without a word. Here the
         // winning source (the command line, else the later file) decides the feature, and the other side's file
-        // entries are dropped and reported like any overridden entry. Within one source both sides is a mistake
-        // the option reader refuses (SkillHostOptions.Parse). The names are SkillHostOptions' flags, in
-        // TensorSharp.AgentHost, which this assembly does not reference; ConfigFileArgsTests keeps them in step.
+        // entries are dropped and reported like any overridden entry. Within one source, both sides reach the
+        // option reader, which applies its own rules. ConfigFileArgsTests keeps the skill spellings in step with
+        // SkillHostOptions in TensorSharp.AgentHost.
         internal static readonly IReadOnlyDictionary<string, string[]> FeatureSwitches =
             new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
             {
                 ["--no-skills"] = new[] { "--skills-dir", "--skill", "--skills-allow-exec", "--skills-allow-network" },
+                ["--no-spec"] = new[] { "--spec", "--draft-model" },
             };
 
         // The other side of a feature switch: for its off switch, the options that need it on; for one of those, the off switch.
@@ -692,8 +693,11 @@ namespace TensorSharp.Runtime
 
                 case JsonValueKind.Object:
                     // Downloadable-file spec: { "path": ..., "urls": [...] }.
-                    output.Add(flag);
-                    output.Add(ResolveDownloadSpec(configPath, configDirectory, variables, key, value, context));
+                    if (ResolveDownloadSpec(configPath, configDirectory, variables, key, value, context) is { } path)
+                    {
+                        output.Add(flag);
+                        output.Add(path);
+                    }
                     break;
 
                 case JsonValueKind.Array:
@@ -735,8 +739,11 @@ namespace TensorSharp.Runtime
                     output.Add(element.GetRawText());
                     break;
                 case JsonValueKind.Object:
-                    output.Add(flag);
-                    output.Add(ResolveDownloadSpec(configPath, configDirectory, variables, key, element, context));
+                    if (ResolveDownloadSpec(configPath, configDirectory, variables, key, element, context) is { } path)
+                    {
+                        output.Add(flag);
+                        output.Add(path);
+                    }
                     break;
                 default:
                     throw new ArgumentException(
@@ -749,7 +756,7 @@ namespace TensorSharp.Runtime
         /// this class's conventions (a LoRA plug-in config, say): <c>"variables"</c> and
         /// <c>${name}</c> substitution, paths relative to the document, and a download spec
         /// object fetched (and hash-checked) when the file is missing. A plain string is a path.
-        /// Returns null when the document has no such key.
+        /// Returns null when the entry is absent or its optional file is unavailable.
         /// </summary>
         /// <exception cref="ArgumentException">The document or the entry is malformed.</exception>
         /// <exception cref="FileNotFoundException">The file is missing and no URL names it.</exception>
@@ -809,7 +816,7 @@ namespace TensorSharp.Runtime
         /// config file's directory so a config and its models can travel together.
         /// An optional file is skipped if it has no source or every source fails.
         /// </summary>
-        private static string ResolveDownloadSpec(
+        private static string? ResolveDownloadSpec(
             string configPath,
             string? configDirectory,
             VariableResolver variables,
@@ -860,7 +867,9 @@ namespace TensorSharp.Runtime
                     context.Log.WriteLine($"[model-download] {file.Key}: optional download unavailable; continuing without it ({ex.Message})");
                 }
             }
-            return files[0].Path;
+            DownloadFile primary = files[0];
+            return primary.Optional && !File.Exists(primary.Path) && (!context.Preview || primary.Urls.Count == 0)
+                ? null : primary.Path;
         }
 
         private sealed record DownloadFile(string Key, string Path, List<string> Urls, string? Sha256, bool Optional);

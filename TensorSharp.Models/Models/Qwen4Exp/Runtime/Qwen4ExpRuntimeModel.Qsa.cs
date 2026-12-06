@@ -10,6 +10,7 @@ using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
 
+using TensorSharp.GGML;
 using TensorSharp.Graph;
 
 namespace TensorSharp.Models
@@ -279,12 +280,20 @@ namespace TensorSharp.Models
         protected override int FamilyPromptStepTokens(int start, int remaining)
         {
             if (!IsGgmlBackend || _backend == BackendType.GgmlMetal) return 0;
+            int cap = 4096;
+            if (_backend == BackendType.GgmlCuda && DFlashSettings is { MixerInputTaps: true }
+                && Mesh.IsSingleDevice && GgmlBasicOps.TryGetDeviceMemoryInfo(out _, out long totalBytes)
+                && totalBytes is > 0 and <= 24L * 1024 * 1024 * 1024)
+            {
+                // Leave room for the drafter and the target's verify graphs on a 24 GiB card.
+                cap = 2048;
+            }
             int ratio = 0;
             for (int l = 0; l < Config.NumLayers && ratio == 0; l++) ratio = QsaRatio(l);
-            long window = (long)start + Math.Min(remaining, 4096);
-            if (ratio <= 0 || window <= Ple.QsaBudget) return 0;
+            long window = (long)start + Math.Min(remaining, cap);
+            if (ratio <= 0 || window <= Ple.QsaBudget) return cap == 4096 ? 0 : cap;
             long rows = QsaPromptSelectionBytes * 2 / (7 * window);
-            return (int)Math.Clamp(rows / 256 * 256, 256, 4096);
+            return (int)Math.Clamp(rows / 256 * 256, 256, cap);
         }
 
         /// <summary>Tests: a step's indexer keys are written and pooled by their ops, not as a

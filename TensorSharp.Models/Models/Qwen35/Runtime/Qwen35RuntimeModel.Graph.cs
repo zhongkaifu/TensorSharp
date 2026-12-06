@@ -98,6 +98,8 @@ namespace TensorSharp.Models
         // Commit programs replay per (verify buffer, kept, rows): only copies, no inputs.
         private readonly System.Collections.Generic.Dictionary<(IntPtr, int, int), IGraphPlan> _commitGraphs = new();
 
+        internal int InjectedRecurrentCommitAllocationFailures { get; set; }
+
         protected override void OnGraphCacheCleared()
         {
             foreach (IGraphPlan g in _commitGraphs.Values) g.Dispose();
@@ -132,19 +134,37 @@ namespace TensorSharp.Models
                 EnterGraphStage(stage);
                 try
                 {
-                    if (!_commitGraphs.TryGetValue((key, kept, rows), out IGraphPlan g))
+                    try { RunRecurrentCommitGraph(key, kept, rows, stage, rank); }
+                    catch (InvalidOperationException ex) when (_backend == BackendType.GgmlCuda
+                        && Mesh.IsSingleDevice && IsGraphAllocationFailure(ex))
                     {
-                        g = CompileForDevice(BuildCommitProgram(kept, rows, stage, rank), stage, rank);
-                        _commitGraphs[(key, kept, rows)] = g;
+                        // The allocation guard fails before the commit graph writes state. The live slot still
+                        // owns its verify buffers. Reclaim scratch and rebuild this graph over the same rows.
+                        FreeGraphMemory();
+                        RunRecurrentCommitGraph(key, kept, rows, stage, rank);
                     }
-                    if (!g.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
-                        throw new InvalidOperationException($"{Config.Architecture} recurrent-state commit failed: {g.LastError}");
                 }
                 finally
                 {
                     EnterGraphStage(0);
                 }
             }
+        }
+
+        private void RunRecurrentCommitGraph(IntPtr key, int kept, int rows, int stage, int rank)
+        {
+            if (!_commitGraphs.TryGetValue((key, kept, rows), out IGraphPlan g))
+            {
+                g = CompileForDevice(BuildCommitProgram(kept, rows, stage, rank), stage, rank);
+                _commitGraphs[(key, kept, rows)] = g;
+            }
+            if (InjectedRecurrentCommitAllocationFailures > 0)
+            {
+                InjectedRecurrentCommitAllocationFailures--;
+                throw new InvalidOperationException($"{Config.Architecture} recurrent-state commit failed: graph builder: failed to allocate the graph's compute memory. (injected)");
+            }
+            if (!g.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
+                throw new InvalidOperationException($"{Config.Architecture} recurrent-state commit failed: {g.LastError}");
         }
 
         /// <summary>A per-op verify window is open on the active request's states (they settle it themselves).</summary>
@@ -403,11 +423,9 @@ namespace TensorSharp.Models
             int proj = -1, qkvAll = -1, zAll = -1, betaAll = -1, alphaAll = -1;
             if (!isPacked)
             {
-                // The projections as they were quantized (mixed types are not packed).
-                qkvAll = step.MatMul(LayerName(layer, "attn_qkv.weight"), normed);
-                zAll = step.MatMul(LayerName(layer, "attn_gate.weight"), normed);
-                betaAll = step.MatMul(LayerName(layer, "ssm_beta.weight"), normed);
-                alphaAll = step.MatMul(LayerName(layer, "ssm_alpha.weight"), normed);
+                // Mixed formats stay separate. Adjacent GGUF pairs can share activation quantization for one decode row.
+                (qkvAll, zAll) = ProjectionPair(QkvGateName(layer), "attn_qkv.weight", "attn_gate.weight", channels, v);
+                (betaAll, alphaAll) = ProjectionPair(BetaAlphaName(layer), "ssm_beta.weight", "ssm_alpha.weight", vHeads, vHeads);
             }
             else if (split)
             {
@@ -425,6 +443,18 @@ namespace TensorSharp.Models
             int convW = step.TensorWeight(_deviceConvW[layer][step.RankIndex], _convKernel, channels);
             int ssmNorm = step.TensorWeight(step.Replicated(_deviceSsmNorm[layer]));
             long nb1 = packed * f;
+
+            (int First, int Second) ProjectionPair(string name, string first, string second, long firstRows, long secondRows)
+            {
+                if (!_quantWeights.ContainsKey(name))
+                    return (step.MatMul(LayerName(layer, first), normed), step.MatMul(LayerName(layer, second), normed));
+                if (!step.IsDecode || step.RecurrentSnapshots || step.Rows != 1)
+                    return (step.MatMulRows(name, 0, firstRows, normed), step.MatMulRows(name, firstRows, secondRows, normed));
+                int product = step.MatMul(name, normed);
+                return (step.View2(product, firstRows, 1, firstRows * f, 0),
+                    step.View2(product, secondRows, 1, secondRows * f, firstRows * f));
+            }
+
             // The beta sigmoid needs dense input. Copy the narrow block once, then take each sequence's rows from it.
             if (packedPrefill) betaAll = step.Cont(step.View2(proj, vHeads, step.Rows, nb1, (channels + v) * f));
 

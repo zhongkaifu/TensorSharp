@@ -5,6 +5,7 @@ using System;
 using System.Buffers.Binary;
 using TensorSharp;
 using TensorSharp.GGML;
+using TensorSharp.Runtime;
 using Xunit;
 
 namespace InferenceWeb.Tests;
@@ -15,14 +16,29 @@ public sealed class GgmlCudaPackedGdnProjectionTests
     [InlineData(256)]
     [InlineData(690)]
     [InlineData(1024)]
-    public unsafe void PackedQ8ProductMatchesTheFourSlicesAtPrefillWidths(int rows)
+    public void PackedQ8ProductMatchesTheFourSlicesAtPrefillWidths(int rows)
+        => CompareWithSlices(2048, [8192, 4096, 32, 32], rows, replayable: false);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PackedQ8HyperConnectionProductMatchesDownAndInjectInDecode()
+        => CompareWithSlices(8192, [256, 4], 1, replayable: true);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PackedQ5KQkvAndGateMatchSeparateDecodeProducts()
+        => CompareWithSlices(2048, [8192, 4096], 1, replayable: true, (int)GgmlTensorType.Q5_K);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PackedQ8BetaAndAlphaMatchSeparateDecodeProducts()
+        => CompareWithSlices(2048, [32, 32], 1, replayable: true);
+
+    private static unsafe void CompareWithSlices(int inner, int[] widths, int rows, bool replayable, int format = GgmlType.Q8_0)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
-        const int inner = 2048;
-        const int blockBytes = 34;
-        const int rowBytes = inner / 32 * blockBytes;
-        int[] widths = [8192, 4096, 32, 32];
-        const int channels = 8192 + 4096 + 32 + 32;
+        bool q5k = format == (int)GgmlTensorType.Q5_K;
+        int blockBytes = q5k ? 176 : 34;
+        int rowBytes = inner / (q5k ? 256 : 32) * blockBytes;
+        int channels = 0;
+        foreach (int width in widths) channels += width;
         var rng = new Random(404);
         var weights = new byte[channels * rowBytes];
         rng.NextBytes(weights);
@@ -31,6 +47,9 @@ public sealed class GgmlCudaPackedGdnProjectionTests
             var scale = (System.Half)(0.001f + (block % 7) * 0.0001f);
             BinaryPrimitives.WriteUInt16LittleEndian(weights.AsSpan(block * blockBytes, sizeof(ushort)),
                 BitConverter.HalfToUInt16Bits(scale));
+            if (q5k)
+                BinaryPrimitives.WriteUInt16LittleEndian(weights.AsSpan(block * blockBytes + sizeof(ushort), sizeof(ushort)),
+                    BitConverter.HalfToUInt16Bits((System.Half)0.0002f));
         }
 
         var x = new float[inner * rows];
@@ -39,7 +58,7 @@ public sealed class GgmlCudaPackedGdnProjectionTests
 
         // Product tiling may change FP32 addition order. Weight and activation formats
         // must stay the same, with each contiguous result matching its original projection.
-        using var graph = new GgmlGraph(128, replayable: false);
+        using var graph = new GgmlGraph(128, replayable);
         graph.MarkBackendFusions();
         var expected = new float[channels * rows];
         var packed = new float[expected.Length];
@@ -49,7 +68,7 @@ public sealed class GgmlCudaPackedGdnProjectionTests
             nint weightKey = (nint)weightData;
             try
             {
-                int weight = graph.Leaf(GgmlLeafRole.Weight, GgmlType.Q8_0, [inner, channels], weightKey, weights.LongLength);
+                int weight = graph.Leaf(GgmlLeafRole.Weight, format, [inner, channels], weightKey, weights.LongLength);
                 int inputLeaf = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, [inner, rows], 0, x.LongLength * sizeof(float));
                 int first = 0;
                 foreach (int width in widths)
@@ -83,6 +102,6 @@ public sealed class GgmlCudaPackedGdnProjectionTests
                 }
             offset += width;
         }
-        Assert.InRange(maximumError, 0, 1e-5f);
+        Assert.InRange(maximumError, 0, replayable ? 0f : 1e-5f);
     }
 }

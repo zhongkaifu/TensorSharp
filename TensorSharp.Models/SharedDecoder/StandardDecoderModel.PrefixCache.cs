@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
+using TensorSharp.GGML;
 using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace TensorSharp.Models
@@ -63,6 +64,22 @@ namespace TensorSharp.Models
 
         public long QuerySpareBytes(ResourceClass cls) => QueryPrefixCacheSpareBytes(cls);
         public void QuerySpareBytes(long[] perClass) => QueryPrefixCacheSpareBytes(perClass);
+
+        public bool TryReleaseIdleScratchForPrefixCache()
+        {
+            if (_backend != BackendType.GgmlMetal || DFlashSettings is not { MixerInputTaps: true }
+                || _allocator is not GgmlAllocator ggml)
+                return false;
+
+            // Metal's idle verify/prefill arenas and retained K/V compete for the same unified memory.
+            // Try the reusable scratch while the worker is between steps, before giving up a conversation.
+            long released = 0;
+            RunWhileOtherGgmlModelsAreIdle(() =>
+            {
+                released = GgmlBasicOps.ReleaseKeptArenas() + ggml.Context.ReleasePooledMemory();
+            });
+            return released > 0;
+        }
 
         // ---------------------------------------------------------------- end states
 

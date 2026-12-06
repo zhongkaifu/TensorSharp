@@ -32,6 +32,7 @@ namespace TensorSharp.Models
             if (sequences < 1 || !SupportsUnifiedBatching || SpeculationRefusal != null || GraphUnsupportedReason() != null)
                 return 0;
             if (sequences == 1 || !RowsReadTheirOwnExperts) return SmallChunkRows;
+            if (ExpertVerifyRowsOverride == 0 && sequences > ExpertVerifyLaneLimit) return 0;
             int budget = ExpertVerifyRowsOverride > 0 ? ExpertVerifyRowsOverride : ExpertVerifyRowBudget;
             int perSequence = Math.Min(budget / sequences, ExpertVerifySequenceRowsOverride > 0 ? ExpertVerifySequenceRowsOverride : ExpertVerifySequenceRows);
             return perSequence < 2 ? 0 : perSequence;
@@ -47,6 +48,8 @@ namespace TensorSharp.Models
         /// A40 decoded 23.6 tok/s each against the engine's 37.0.
         /// </summary>
         protected virtual int ExpertVerifyRowBudget => 8;
+
+        protected virtual int ExpertVerifyLaneLimit => int.MaxValue;
 
         /// <summary>The most rows of <see cref="ExpertVerifyRowBudget"/> one sequence of several takes.</summary>
         protected virtual int ExpertVerifySequenceRows => int.MaxValue;
@@ -65,6 +68,8 @@ namespace TensorSharp.Models
 
         /// <summary>Verify graphs replay per width, so a window is never padded past the longest draft.</summary>
         public bool BatchedSpecExactWindow => true;
+
+        public virtual bool BatchedSpecCostGovernor => false;
 
         public int FusedCacheSeqLen(string requestId)
         {

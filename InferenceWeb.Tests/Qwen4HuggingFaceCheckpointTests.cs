@@ -149,6 +149,64 @@ public sealed class Qwen4HuggingFaceCheckpointTests : IDisposable
         AssertDecode(model, quantized: false);
     }
 
+    [Fact]
+    public void CoalescedPleSkipsSmallOrMostlyUniqueRequestsAndPreservesFloatBits()
+    {
+        Assert.Null(Qwen4ExpRuntimeModel.PleRowPlan.TryCreate(new int[32]));
+        int[] unique = Enumerable.Range(0, 2048).ToArray();
+        Assert.Null(Qwen4ExpRuntimeModel.PleRowPlan.TryCreate(unique));
+        unique[1] = unique[0]; // One repeated row does not justify expanding the whole request.
+        Assert.Null(Qwen4ExpRuntimeModel.PleRowPlan.TryCreate(unique));
+
+        // Half the reads repeat, though each quarter's first 64 rows are distinct across all four quarters.
+        int[] distant = Enumerable.Range(0, 1024).Concat(Enumerable.Range(0, 1024).Select(i => (i + 192) % 1024)).ToArray();
+        var distantPlan = Assert.IsType<Qwen4ExpRuntimeModel.PleRowPlan>(Qwen4ExpRuntimeModel.PleRowPlan.TryCreate(distant));
+        Assert.Equal(1024, distantPlan.UniqueIds.Length);
+
+        int[] order = [2, 2, 0, 2, 1, 3, 1];
+        int[] ids = Enumerable.Range(0, 2048).Select(i => order[i % order.Length]).ToArray();
+        var plan = Assert.IsType<Qwen4ExpRuntimeModel.PleRowPlan>(Qwen4ExpRuntimeModel.PleRowPlan.TryCreate(ids));
+        Assert.Equal(4, plan.UniqueIds.Length);
+        Assert.Equal(ids.Length, plan.RequestedRows);
+        int[] patterns = [unchecked((int)0x80000000), 0, 0x7FC00011, unchecked((int)0xFFC00022)];
+        const int width = 3;
+        int Bits(int row, int column) => patterns[(row + column) % patterns.Length];
+        var buffer = new float[ids.Length * width];
+        for (int i = 0; i < plan.UniqueIds.Length; i++)
+            for (int j = 0; j < width; j++) buffer[i * width + j] = BitConverter.Int32BitsToSingle(Bits(plan.UniqueIds[i], j));
+        plan.Expand(buffer, width);
+        Assert.Equal(ids.SelectMany(row => Enumerable.Range(0, width).Select(j => Bits(row, j))),
+            buffer.Select(BitConverter.SingleToInt32Bits));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CoalescedPleRestoresShardedRowsInOrder(bool fp8)
+    {
+        string directory = Fixture(quantized: fp8);
+        var snapshot = Assert.IsType<SafetensorsSnapshot>(ModelArchitectureRegistry.ResolveSafetensorsSnapshot(directory));
+        using GgufFile checkpoint = snapshot.Adapter.OpenLayout(snapshot.Directory, snapshot.Source);
+        var table = new Qwen4HuggingFacePleTable(checkpoint);
+        // Revisit both shards before seeing every distinct row, so forward in-place replication would destroy live rows.
+        int[] order = [3, 3, 0, 2, 3, 0, 1];
+        int[] ids = Enumerable.Range(0, 2048).Select(i => order[i % order.Length]).ToArray();
+        var plan = Assert.IsType<Qwen4ExpRuntimeModel.PleRowPlan>(Qwen4ExpRuntimeModel.PleRowPlan.TryCreate(ids));
+        const int width = 32;
+
+        float[] expected = table.ReadRows(ids);
+        float[] refilled = new float[ids.Length * width];
+        Assert.Same(refilled, table.ReadRows(plan.UniqueIds, refilled, outputRows: plan.RequestedRows));
+        plan.Expand(refilled, width);
+        Assert.Equal(expected.Select(BitConverter.SingleToInt32Bits), refilled.Select(BitConverter.SingleToInt32Bits));
+        if (fp8)
+        {
+            int[] packed = table.ReadPackedRows(plan.UniqueIds, outputRows: plan.RequestedRows);
+            plan.Expand(packed, width / sizeof(int));
+            Assert.Equal(table.ReadPackedRows(ids), packed);
+        }
+    }
+
     [GgmlFact(BackendType.GgmlCpu)]
     public void PackedPlePrefetchKeepsThePrefixAndDeclinesTheWrongRepresentation()
     {

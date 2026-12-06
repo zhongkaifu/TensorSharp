@@ -15,6 +15,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Server.Hosting;
 
 namespace InferenceWeb.Tests;
@@ -579,6 +580,52 @@ public class ConfigFileArgsTests : IDisposable
         Assert.Contains("nothing is fetched", log, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Expand_NoSpecSkipsAConfiguredDrafter(bool fromOverlay)
+    {
+        using var server = new TinyHttpServer();
+        server.AddFile("/draft.gguf", new byte[] { 1, 2, 3 });
+        string cfg = WriteConfig($$"""
+        {
+          "model": "target.gguf",
+          "draft-model": { "path": "draft.gguf", "urls": [ {{JsonQuote(server.UrlFor("/draft.gguf"))}} ] }
+        }
+        """);
+        string[] args = fromOverlay
+            ? new[] { "--config", cfg, "--config", WriteConfig("""{ "no-spec": true }""", "plain.json") }
+            : new[] { "--config", cfg, "--no-spec" };
+
+        var sink = new StringWriter();
+        string[] result = ConfigFileArgs.Expand(args, sink, interactiveProgress: false);
+
+        Assert.Equal(new[] { "--model", "target.gguf", "--no-spec" }, result);
+        Assert.Equal(0, server.RequestCount("/draft.gguf"));
+    }
+
+    [Fact]
+    public void Expand_UnavailableOptionalDrafterLeavesTheTargetUsable()
+    {
+        using var server = new TinyHttpServer();
+        string cfg = WriteConfig($$"""
+        {
+          "model": "target.gguf",
+          "draft-model": { "path": "draft.gguf", "urls": [ {{JsonQuote(server.UrlFor("/missing.gguf"))}} ], "optional": true }
+        }
+        """);
+        var sink = new StringWriter();
+
+        string[] result = ConfigFileArgs.Expand(new[] { "--config", cfg }, sink, interactiveProgress: false,
+            preview => Assert.Contains(Path.Combine(_dir, "draft.gguf"), preview.PendingDownloads));
+
+        Assert.Equal(new[] { "--model", "target.gguf" }, result);
+        Assert.Contains("optional download unavailable", sink.ToString(), StringComparison.Ordinal);
+        File.WriteAllBytes(Path.Combine(_dir, "draft.gguf"), new byte[] { 1, 2, 3 });
+        string[] cached = ConfigFileArgs.Expand(new[] { "--config", cfg }, sink, interactiveProgress: false);
+        Assert.Equal(new[] { "--model", "target.gguf", "--draft-model", Path.Combine(_dir, "draft.gguf") }, cached);
+    }
+
     // ---- feature switches: an off switch and the options that need the feature on -------------
     // They are different options, so "the command line wins" alone never reached them: a preset's
     // "no-skills": true beside --skills-dir on the command line kept skills off without a word
@@ -656,7 +703,6 @@ public class ConfigFileArgsTests : IDisposable
     {
         // ConfigFileArgs (TensorSharp.Runtime) cannot reference SkillHostOptions (TensorSharp.AgentHost), so it spells
         // the flags itself; this keeps the two lists one list.
-        Assert.Equal(new[] { SkillHostOptions.DisableFlag }, ConfigFileArgs.FeatureSwitches.Keys.ToArray());
         Assert.Equal(SkillHostOptions.EnablingFlags, ConfigFileArgs.FeatureSwitches[SkillHostOptions.DisableFlag]);
     }
 
@@ -671,6 +717,32 @@ public class ConfigFileArgsTests : IDisposable
         using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path),
             new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
         Assert.False(doc.RootElement.TryGetProperty("no-skills", out _), $"{preset} turns Agent Skills off");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("4")]
+    public void Qwen4CudaDFlash2Overlay_UsesContinuousBatchingAdmission(string? configuredLimit)
+    {
+        string config = Path.Combine(RepoRoot(), "config");
+        using var environment = new NativeEnvScope();
+        environment.Set("TS_SCHED_MAX_RUNNING_SEQS", configuredLimit);
+        environment.Set("TS_KV_INITIAL_TOKENS", null);
+
+        string[] args = ConfigFileArgs.Expand([
+            "--config", Path.Combine(config, "qwen4-35b-a3b-cuda.json"),
+            "--config", Path.Combine(config, "local", "qwen4-35b-a3b-cuda-dflash2.json"),
+            "--model", "target.gguf", "--draft-model", "draft.gguf",
+        ], TextWriter.Null, interactiveProgress: false);
+
+        Assert.Contains("--continuous-batching", args);
+        Assert.Equal("none", args[Array.IndexOf(args, "--mmproj") + 1]);
+        Assert.Equal("512", Environment.GetEnvironmentVariable("TS_KV_INITIAL_TOKENS"));
+        Assert.Equal(configuredLimit, Environment.GetEnvironmentVariable("TS_SCHED_MAX_RUNNING_SEQS"));
+        var scheduler = SchedulerConfig.FromEnvironment();
+        Assert.Equal(configuredLimit == null ? SchedulerConfig.Default.MaxNumRunningSequences : 4,
+            scheduler.MaxNumRunningSequences);
+        Assert.True(scheduler.MaxNumRunningSequences > 1);
     }
 
     private static string RepoRoot()

@@ -50,9 +50,20 @@ public sealed class Qwen4CatalogTests
             (projector.FileName, projector.Bytes, projector.Sha256));
         Assert.Contains(Pin + "mmproj-F16.gguf", projector.Url);
         Assert.True(projector.Optional);
-        // The MTP head is inside the trunk, and the app speculates only with an entry's own draft file.
-        Assert.DoesNotContain(model.Files, f => f.Role == CatalogFileRole.Draft);
-        Assert.Null(model.DraftTuning);
+    }
+
+    [Fact]
+    public void ItOffersThePinnedDFlash2CompanionWithMeasuredTuning()
+    {
+        CatalogModel model = Model;
+        CatalogFile draft = Assert.Single(model.Files, f => f.Role == CatalogFileRole.Draft);
+        Assert.Equal(("dflash2-Qwen4-35B-A3B-Q8_0.gguf", 431_124_512L,
+                "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a"),
+            (draft.FileName, draft.Bytes, draft.Sha256));
+        Assert.Equal("https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/resolve/968bfc9877f4b31a46abe753342e83eb85fb830d/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+            draft.Url);
+        Assert.True(draft.Optional);
+        Assert.Equal(new CatalogDraftTuning(4, 0.35f), model.DraftTuning);
     }
 
     [Fact]

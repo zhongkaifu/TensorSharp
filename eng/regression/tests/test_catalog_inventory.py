@@ -1,4 +1,5 @@
 """Source-linked guards: added configs/architectures must not vanish from coverage."""
+from collections import defaultdict
 import json
 from pathlib import Path
 import re
@@ -101,6 +102,7 @@ class CatalogInventoryTests(unittest.TestCase):
     def test_publisher_metadata_pins_match_new_family_presets(self):
         receipt = json.loads((REPO / "config/regression/source-pins.json").read_text(encoding="utf-8"))
         seen = set()
+        pinned_by_config = defaultdict(set)
         for source in receipt["repositories"]:
             self.assertRegex(source["revision"], r"^[0-9a-f]{40}$")
             self.assertRegex(source["metadata_sha256"], r"^[0-9a-f]{64}$")
@@ -112,11 +114,15 @@ class CatalogInventoryTests(unittest.TestCase):
             preset = next(row for row in self.presets.values() if row["config"] == source["config"])
             self.assertEqual(source["architecture"], preset["family"])
             resolved = read_config(REPO / source["config"], REPO / "models", environ={})
-            pinned = {Path(row["path"]).name: row for row in source["files"]}
-            self.assertEqual(set(pinned), {file.path.name for file in resolved.files})
+            files = {file.path.name: file for file in resolved.files}
+            pinned = pinned_by_config[source["config"]]
             shards = []
-            for file in resolved.files:
-                expected = pinned[file.path.name]
+            for expected in source["files"]:
+                name = Path(expected["path"]).name
+                self.assertNotIn(name, pinned, source["config"])
+                self.assertIn(name, files, source["config"])
+                pinned.add(name)
+                file = files[name]
                 self.assertEqual(expected["sha256"], file.sha256)
                 self.assertEqual(expected["size_bytes"], preset["file_sizes"][file.path.name])
                 self.assertEqual(("https://huggingface.co/" + source["repository"] + "/resolve/" +
@@ -128,6 +134,9 @@ class CatalogInventoryTests(unittest.TestCase):
                 self.assertTrue(all(total == shards[0][1] for number, total in shards))
                 self.assertEqual(list(range(1, shards[0][1] + 1)), sorted(number for number, total in shards))
             seen.add(preset["family"])
+        for config, pinned in pinned_by_config.items():
+            resolved = read_config(REPO / config, REPO / "models", environ={})
+            self.assertEqual(pinned, {file.path.name for file in resolved.files}, config)
         self.assertEqual({"muse-glimmer", "muse-spark", "minimax-m3", "qwen35", "qwen4exp"}, seen)
 
     def test_flash_next_iq1m_is_a_distinct_complete_quantization(self):

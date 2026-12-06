@@ -109,6 +109,37 @@ public sealed class ParallelConversationReuseTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IdleScratchReclaimUsesMeasuredDeficitBeforeEvictingHolders(bool enoughScratch)
+    {
+        const long shortBy = long.MaxValue / 4;
+        OracleModel? oracle = null;
+        int[][] reuse = await RunAsync("R", 2, (model, turn) =>
+        {
+            oracle = model;
+            if (turn == 0)
+            {
+                model.ReclaimableIdleScratchBytes = enoughScratch ? shortBy : shortBy / 2;
+                return;
+            }
+
+            if (turn == 1)
+            {
+                Assert.Equal(0, model.IdleScratchReclaimAttempts);
+                model.HostMemoryDeficitBytes = shortBy;
+            }
+        });
+
+        Assert.True(oracle!.IdleScratchReclaimAttempts > 0);
+        Assert.All(reuse[1], tokens =>
+        {
+            if (enoughScratch) Assert.True(tokens > 0);
+            else Assert.Equal(0, tokens);
+        });
+    }
+
     private static long CachedBytes(InferenceEngine engine)
     {
         ResourceVector c = engine.RadixCache!.Tree.Cached;
