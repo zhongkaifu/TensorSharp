@@ -55,9 +55,8 @@
     "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
   }
 
-  // Embedded MTP is also available for one user at a time:
+  // To select embedded MTP, enable speculation without an external draft model:
   //   "spec": true,
   //   "spec-draft": 2
-  // On the A5000: 147.7 tok/s on one stream against 104 plain (llama.cpp's MTP 143.7). Not measured with concurrent
-  // requests on a 24 GB card, where the head's memory comes out of the room the batch needs.
+  // On one A5000 stream: 147.7 tok/s with MTP, 104 plain and 143.7 with llama.cpp MTP.
 }

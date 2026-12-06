@@ -279,6 +279,10 @@ namespace TensorSharp.Models
         private bool SingleDeviceCausalDFlash => Mesh.IsSingleDevice && HasDFlash
             && DFlashSettings is { CausalBlock: true, MixerInputTaps: true };
 
+        private protected override int MaxPooledDFlashRings => SingleDeviceCausalDFlash
+            ? Math.Max(base.MaxPooledDFlashRings, PrivateHolderCount - 1)
+            : base.MaxPooledDFlashRings;
+
         private bool CudaCausalDFlashVerify => _backend == BackendType.GgmlCuda && SingleDeviceCausalDFlash;
 
         public override int BatchedSpecSuffixDraftTokens => _suffixDraft
@@ -330,14 +334,11 @@ namespace TensorSharp.Models
             return draft.GetBool("dflash.attention.causal", false) && AllowsCausalDFlash2(draft);
         }
 
-        /// <summary>Several sequences verify 6 rows in all: two sequences 3 rows each, three 2 each, four or more decode
-        /// plainly together. Every row routes its own ten of 512 experts, so a verify costs about its rows, and the
-        /// default 8 (two 4 each, three or four 2 each) verified rows that a sequence's drafts rarely kept. Aggregate
-        /// tok/s at 2 / 3 / 4 concurrent requests, budget 8 -> 6 (two servers each, each the median of two waves, 400-
-        /// and 300-token answers): A40 (--backend cuda, MTP) 106-110 / 142-143 / 156-159 -> 114-124 / 137-144 / 156-158;
-        /// M5 Pro (ggml_metal, DFlash2) 56-57 / 62-63 / 68-69 -> 55-56 / 61-63 / 79-82. A budget of 4 or 5 gave the A40's
-        /// two requests 125 but its three 134; 12 and 16 its four 115-119.</summary>
+        /// <summary>Keep the verify window narrow when the rows route different experts: a pair gets three rows
+        /// each, and larger batches get an anchor and one proposal per sequence.</summary>
         protected override int ExpertVerifyRowBudget => 6;
+
+        protected override int ExpertVerifyMinimumSequenceRows => 2;
 
         public override int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
         {
@@ -351,11 +352,6 @@ namespace TensorSharp.Models
 
         public override bool BatchedSpecCostGovernor => HasDFlash && DFlashSettings.MixerInputTaps
             && _backend is BackendType.GgmlCuda or BackendType.GgmlMetal;
-
-        // With three Metal lanes, the one-draft verify took over twice as long as an anchor-only step,
-        // even though accepting every draft can at most double its tokens.
-        protected override int ExpertVerifyLaneLimit => _backend == BackendType.GgmlMetal && BatchedSpecCostGovernor
-            ? 2 : base.ExpertVerifyLaneLimit;
 
         protected override string[] DraftLayerWeights =>
             new[] { "nextn.eh_proj.weight", "nextn.enorm.weight", "nextn.hnorm.weight", "attn_output.weight", "nextn.hc_head_norm.weight" };

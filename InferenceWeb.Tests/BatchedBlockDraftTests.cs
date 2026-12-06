@@ -167,6 +167,25 @@ public sealed class BatchedBlockDraftTests : IDisposable
     [InlineData("qwen4exp", "dflash2", BackendType.Cpu)]
     public Task EngineLanesDraftAsEachRequest(string family, string variant, BackendType backend) => EngineDraftsAsEachRequest(family, variant, backend);
 
+    [Theory]
+    [InlineData(4)]
+    [InlineData(8)]
+    public async Task Qwen4CausalDraftsVerifyEveryConcurrentLaneAndMatchPlain(int concurrency)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-wide.gguf"), indexerTopK: 16,
+            qsa: true, expertCount: 64, expertUsedCount: 4);
+        string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "causal.gguf"), blockSize: 5,
+            layers: 2, slidingWindow: 16, causal: true);
+        int[][] prompts = Enumerable.Range(0, concurrency)
+            .Select(lane => Enumerable.Range(0, 18 + lane).Select(i => 32 + (lane * 13 + i * 7) % 53).ToArray())
+            .ToArray();
+        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0 };
+        await SpeculativeRuntimeChecks.AssertBatchedBlockDraftsDraftAsEachRequest(
+            () => new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft), options, $"Qwen4 causal DFlash C{concurrency}",
+            prompts: prompts, requireFullBatch: true);
+    }
+
     /// <summary>The engine's step with the rings kept by the verify's commit from the features the verify returned to the
     /// model (where its program cannot follow), and by the contexts' catch-ups (as before the verify kept them): the same
     /// streams and drafts.</summary>

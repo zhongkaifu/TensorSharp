@@ -395,9 +395,14 @@ passed a request with 16,407 input tokens followed by two active requests at
 once with the vision projector and DFlash2 both available.
 
 The causal DFlash2 runtime compares drafting and anchor-only decode for each
-eligible concurrent batch size. On Metal, three or more simultaneous Qwen4
-decode streams use ordinary batched decode by default. A lone stream or a pair
-can still draft as the number of active streams changes.
+eligible concurrent batch size. With the default verify budget, three or more
+simultaneous Qwen4 decode streams can each verify one draft token per step.
+The cost governor can temporarily pause drafting for a batch size when its
+measurements favor anchor-only decode.
+
+On Metal, the selected-cell attention used in long prompts keeps each concurrent
+request's output live until the batched attention graph consumes it. Ordinary
+decoding, MTP, and DFlash2 all use this prompt path.
 
 For a manual download, replace `--config` with `--model` pointing
 at the first shard, the desired `--backend`, and the matching `--mmproj` for
@@ -555,9 +560,9 @@ deliberate default difference.
 
 ## Speculative decoding and validation limits
 
-The Unsloth target also contains an embedded NextN MTP draft block. When loading
-the target directly, pass `--spec` to use that head, or
-`--draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf` to use the
+The Unsloth target contains an embedded NextN MTP draft block. When loading the
+target directly, select it with `--spec --spec-type draft-head`. Use
+`--spec --spec-type block --draft-model /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf` for the
 [DFlash2 companion](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)
 that the presets use. Pass `--no-spec` to disable speculative decoding and skip
 the preset's draft download. The DFlash2

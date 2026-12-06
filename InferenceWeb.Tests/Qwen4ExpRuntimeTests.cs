@@ -260,11 +260,10 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         AssertClose(expected, actual, 2e-2, "mlx");
     }
 
-    /// <summary>Where each row reads its own experts (64 routed, 4 a row), several sequences' verify windows share six
-    /// rows (Qwen4ExpRuntimeModel.ExpertVerifyRowBudget: two sequences 3 each, three 2, four or more decode plainly: 0); a
-    /// lone sequence, and a pool a few rows read whole (16 routed, 4 a row), keep the whole window.</summary>
+    /// <summary>Where each row reads its own experts (64 routed, 4 a row), each concurrent sequence keeps a window of
+    /// at least two rows. A lone sequence, and a pool a few rows read whole (16 routed, 4 a row), keep the whole window.</summary>
     [Fact]
-    public void BatchedVerifyWindowsShareSixRowsWhereRowsReadTheirOwnExperts()
+    public void BatchedVerifyWindowsKeepOneProposalPerSequenceAtHigherConcurrency()
     {
         string wide = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-64x4.gguf"), qsa: false, expertCount: 64, expertUsedCount: 4);
         string small = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-16x4.gguf"), qsa: false);
@@ -282,8 +281,9 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
             Assert.Equal(whole, batched.BatchedSpecWindow(1));
             Assert.Equal(3, batched.BatchedSpecWindow(2));
             Assert.Equal(2, batched.BatchedSpecWindow(3));
-            Assert.Equal(0, batched.BatchedSpecWindow(4));
-            Assert.Equal(0, batched.BatchedSpecWindow(5));
+            Assert.Equal(2, batched.BatchedSpecWindow(4));
+            Assert.Equal(2, batched.BatchedSpecWindow(8));
+            Assert.Equal(2, batched.BatchedSpecWindow(16));
         }
     }
 
