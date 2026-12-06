@@ -1307,6 +1307,7 @@ namespace TensorSharp.Models
                     return ForwardPart(0, half) && ForwardPart(half, requestIds.Count - half);
                 }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count == 1
+                                                              && CanonicalGreedyPrefillChunk == 0
                                                               && chunks[0]?.Length >= 2 * MinMemoryPromptStepRows)
                 {
                     // A lone prompt chunk whose compute buffer does not fit beside its slot (nothing of it ran: a graph's

@@ -130,6 +130,33 @@ internal static class SpeculativeRuntimeChecks
         }
     }
 
+    public static async Task AssertCanonicalGreedySpeculationMatchesPlain(Func<ModelBase> create, SpeculationOptions speculation)
+    {
+        var prompts = EnginePrompts;
+        const int maxNew = 24;
+        int[][] plain = await ServeAsync(create, prompts, null, maxNew, verifySteps: null);
+        var served = new List<SequenceState>();
+        var records = new List<BatchedVerifyRecord>();
+        int[][] drafted = await ServeAsync(create, prompts, speculation, maxNew, verifySteps: null,
+            served: served, verifyObserver: records.Add);
+
+        Assert.NotEmpty(records);
+        Assert.All(records, record =>
+        {
+            Assert.Single(record.Ids);
+            Assert.Equal(1, record.Window);
+            Assert.Equal(1, Assert.Single(record.Kept));
+        });
+        Assert.All(served, seq => Assert.True(seq.SpecStats?.TokensDrafted > 0));
+        Assert.True(served.Sum(seq => seq.SpecStats.TokensAccepted) > 0);
+        for (int i = 0; i < prompts.Length; i++)
+        {
+            Assert.Equal(plain[i], drafted[i]);
+            int[][] isolated = await ServeAsync(create, new[] { prompts[i] }, null, maxNew, verifySteps: null);
+            Assert.Equal(isolated[0], drafted[i]);
+        }
+    }
+
     /// <summary>
     /// The first decode step after a prompt drafts, through the engine's unified step (one request, its prompt in 16-token
     /// chunks read on the plain path, the trunk keeping the drafter in step): the drafter hands the step the carry it took

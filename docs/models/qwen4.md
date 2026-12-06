@@ -570,11 +570,20 @@ graph uses causal attention within the block and reads the prepared mixer
 inputs at zero-based target layers 20, 24, 28, 32 and 36. The shared
 runtime verifies the draft tokens against the target. This companion defaults
 to four proposals per verify step and a cumulative confidence threshold of 0.35.
-Use `--spec-draft N` to set the proposal limit for a workload. Greedy text can
-vary when target verification runs in batches.
+Use `--spec-draft N` to set the proposal limit for a workload.
 Single-device loading skips the target's embedded MTP block when this companion
 is selected. With `ggml_cuda` on one GPU of at most 24 GiB, the default
 single-request prefill step is capped at 2,048 tokens with this drafter.
+
+For exact greedy comparisons on single-device Qwen4-35B-A3B `ggml_cuda`, use
+`TS_QWEN4_CUDA_GREEDY_PARITY=1` for ordinary decoding, MTP, and DFlash2. Start
+each run with the same cache dtype and pass `--no-prefix-cache` for fresh-prompt
+comparisons. Each request uses isolated prefill chunks of up to 1,024 tokens
+and the target evaluates one row at a time. Drafts still use the selected
+drafter and each accepted draft matches the target's one-row greedy choice.
+This trades away multi-row target verification and batched target decoding.
+The default fast paths can choose different greedy tokens as prefill chunk
+boundaries and verify widths change.
 
 With the DFlash2 companion, paired greedy text tests matched the plain-decoding
 grades on both the M5 Pro (79 of 80 cases passed in each lane) and the RTX PRO

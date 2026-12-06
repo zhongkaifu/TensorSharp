@@ -78,6 +78,8 @@ namespace TensorSharp.Models
 
         public virtual bool BatchedSpecCostGovernor => false;
 
+        public virtual int CanonicalGreedyPrefillChunk => 0;
+
         public int FusedCacheSeqLen(string requestId)
         {
             if (string.IsNullOrEmpty(requestId)) return -1;

@@ -2141,7 +2141,8 @@ namespace TensorSharp.Runtime.Scheduling
             var prepared = new List<ScheduledSequenceWork>(output.ScheduledWork.Count);
             int kvReserveMax = StepOptions.KvGenerationReserveMax;
             // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream.
-            int verifySlack = SpeculationEnabledThisStep && _model is IBatchedSpeculativeTarget verifier ? verifier.BatchedSpecWindow(1) : 0;
+            int verifySlack = _model is IBatchedSpeculativeTarget verifier
+                && (SpeculationEnabledThisStep || verifier.CanonicalGreedyPrefillChunk > 0) ? verifier.BatchedSpecWindow(1) : 0;
             foreach (var work in output.ScheduledWork)
             {
                 var seq = work.Sequence;
@@ -2300,6 +2301,19 @@ namespace TensorSharp.Runtime.Scheduling
         private void ForwardUnifiedWork(IUnifiedBatchModel model, List<ScheduledSequenceWork> prepared, HashSet<string>? skip,
             List<SequenceStepResult> results)
         {
+            bool canonical = _model is IBatchedSpeculativeTarget { CanonicalGreedyPrefillChunk: > 0 };
+            if (canonical && prepared.Count > 1)
+            {
+                var single = new List<ScheduledSequenceWork>(1) { prepared[0] };
+                foreach (var work in prepared)
+                {
+                    if (skip?.Contains(work.Sequence.RequestId) == true) continue;
+                    single[0] = work;
+                    ForwardUnifiedWork(model, single, null, results);
+                }
+                return;
+            }
+
             HashSet<string>? handled = skip;
             var batch = new List<(ScheduledSequenceWork Work, int[] Tokens, int Start, int Sampled, SpecSeqContext? Drafter, float[]? Row)>(prepared.Count);
             var injector = _model.MultimodalInjector;
@@ -2424,7 +2438,7 @@ namespace TensorSharp.Runtime.Scheduling
                 IReadOnlyList<int>? suppressed = null;
                 bool greedyPrefill = StepOptions.UnifiedGreedyPrefill && model.SupportsUnifiedGreedyPrefill &&
                     RadixCache == null && !Speculation.Enabled && !_cbDebug;
-                if (features == null && model.SupportsUnifiedGreedyIds && !FirstTokenLogitsDump.IsArmed
+                if (!canonical && features == null && model.SupportsUnifiedGreedyIds && !FirstTokenLogitsDump.IsArmed
                     && batch.TrueForAll(item =>
                         (item.Sampled >= 0 || (greedyPrefill && CanPickFirstTokenOnDevice(item.Work.Sequence, item.Start, item.Tokens.Length)))
                         && GreedyOnDevice(item.Work.Sequence.GetOrCreateSampler(), model, ref suppressed)))
@@ -2450,7 +2464,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // Some requests draw as above and others from their logits (a sampled request among greedy ones, or greedy
                 // requests whose suppressed tokens differ): the step's one forward picks the largest group's tokens on the
                 // device and reads back the logits of the others only, each of which draws from its own as before.
-                if (features == null && StepOptions.UnifiedGreedyRows && model.SupportsUnifiedGreedyRows && !FirstTokenLogitsDump.IsArmed
+                if (!canonical && features == null && StepOptions.UnifiedGreedyRows && model.SupportsUnifiedGreedyRows && !FirstTokenLogitsDump.IsArmed
                     && GreedyRows(batch, model, out bool[] greedyRows, out IReadOnlyList<int>? rowSuppressed))
                 {
                     var next = new int[batch.Count];
@@ -2474,7 +2488,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // Intermediate text chunks advance their slots without making a token available to the sampler.
                 // Use row I/O only when the entire forward can omit the head. One final or public checkpoint chunk
                 // keeps the ordinary forward for all of its companions. Adapter forwards keep their audited head.
-                bool forwardedWithoutLogits = decoders == 0 && features == null && model.SupportsUnifiedPrefillWithoutLogits
+                bool forwardedWithoutLogits = !canonical && decoders == 0 && features == null && model.SupportsUnifiedPrefillWithoutLogits
                     && !_stepAdapterActive && !Speculation.Enabled && !_cbDebug && !FirstTokenLogitsDump.IsArmed
                     && batch.TrueForAll(item => item.Work.IsPrefill && item.Row == null && item.Work.Sequence.MediaSpans.Count == 0
                         && MorePromptFollows(item.Work.Sequence, item.Start + item.Tokens.Length))
@@ -3543,6 +3557,43 @@ namespace TensorSharp.Runtime.Scheduling
             internal string[] Requests = Array.Empty<string>();
         }
 
+        private CanonicalVerifyRow? _canonicalVerifyRow;
+
+        private sealed class CanonicalVerifyRow(IBatchedSpeculativeTarget target, int featureSize)
+        {
+            private readonly string[] _id = new string[1];
+            private readonly int[] _position = new int[1];
+            private readonly int[] _token = new int[1];
+            private readonly int[] _kept = { 1 };
+            private readonly float[]? _features = featureSize == 0 ? null : new float[featureSize];
+            private float[]? _logits;
+
+            internal int FeatureSize => featureSize;
+            internal long ForwardTicks { get; set; }
+
+            internal int Draw(string id, int position, int token, float[]? features, long featureOffset,
+                int vocab, Func<long> timestamp, Action<BatchedVerifyRecord>? observer)
+            {
+                _id[0] = id;
+                _position[0] = position;
+                _token[0] = token;
+                long started = timestamp();
+                if (!target.TryBatchedSpecVerifyLogits(_id, _position, 1, _token, _features!, ref _logits, vocab, out float[] row))
+                    throw new InvalidOperationException("The target declined a canonical verify row.");
+                ForwardTicks += timestamp() - started;
+                int best = 0;
+                for (int v = 1; v < vocab; v++)
+                    if (row[v] > row[best]) best = v;
+
+                target.CommitBatchedSpecVerify(_id, _position, _kept);
+                if (_features != null)
+                    Array.Copy(_features, 0, features!, featureOffset, featureSize);
+                observer?.Invoke(new BatchedVerifyRecord(new[] { id }, new[] { position }, 1,
+                    new[] { token }, new[] { 1 }, new[] { best }, null, vocab));
+                return best;
+            }
+        }
+
         private static bool TryProposeSuffix(SpecSeqContext ctx, int anchor, int position, int width, List<int> drafts)
         {
             const int match = 16;
@@ -3589,6 +3640,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (_model is not ISpeculativeTarget spec || _model is not IBatchedSpeculativeTarget batched
                 || !spec.SpeculationProfitable || !spec.SpecTrunkFollowsBoundCache)
                 return false;
+            bool canonical = batched.CanonicalGreedyPrefillChunk > 0;
             int window = batched.BatchedSpecWindow(n);
             if (window < 2)
                 return false;
@@ -3603,7 +3655,7 @@ namespace TensorSharp.Runtime.Scheduling
                     return false;
                 if (!seq.GetOrCreateSampler().IsPlainGreedyArgmax)
                 {
-                    if (!batched.SupportsBatchedSpecLogits)
+                    if (!batched.SupportsBatchedSpecLogits || canonical)
                         return false;
                     sampledVerify = true;
                 }
@@ -3858,13 +3910,13 @@ namespace TensorSharp.Runtime.Scheduling
             int vocab = _model.Config.VocabSize;
             // The rows' logits, where the model holds them when it can (each row is drawn once, in place).
             float[]? rowLogits = null;
-            if (sampledVerify)
+            if (!canonical && sampledVerify)
             {
                 if (!batched.TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, rowFeatures!,
                         ref _batchedSpecLogits, (long)n * window * vocab, out rowLogits))
                     return false;
             }
-            else if (!batched.TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, rowFeatures!))
+            else if (!canonical && !batched.TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, rowFeatures!))
             {
                 if (suffix) ctxs[0].NextSuffixProbe = positions[0] + suffixWidth;
                 return false;
@@ -3890,6 +3942,17 @@ namespace TensorSharp.Runtime.Scheduling
             var kept = new int[n];
             var accepted = new List<int>[n];
             var nexts = new int[n];
+            // The canonical path verifies only rows already accepted by the ordinary target. It uses the
+            // same one-row geometry regardless of the number of proposals or concurrent requests.
+            CanonicalVerifyRow? canonicalRow = null;
+            if (canonical)
+            {
+                int width = rowFeatures == null ? 0 : feat;
+                if (_canonicalVerifyRow == null || _canonicalVerifyRow.FeatureSize != width)
+                    _canonicalVerifyRow = new CanonicalVerifyRow(batched, width);
+                canonicalRow = _canonicalVerifyRow;
+                canonicalRow.ForwardTicks = 0;
+            }
             // The anchors, in order: each sequence's pending draw, or a draw from its logits.
             for (int i = 0; i < n; i++)
             {
@@ -3912,7 +3975,13 @@ namespace TensorSharp.Runtime.Scheduling
                 int Draw(int row)
                 {
                     if (!sampledVerify)
-                        return RowDraw(seq, drawn[i * window + row]);
+                    {
+                        int index = i * window + row;
+                        if (canonicalRow != null)
+                            drawn[index] = canonicalRow.Draw(requestIds[i], positions[i] + row, tokens[index],
+                                rowFeatures, (long)index * feat, vocab, Timestamp, SpecVerifyObserverForTests);
+                        return RowDraw(seq, drawn[index]);
+                    }
                     // The row in place: the draw may write it (a masked token), and nothing reads it after.
                     var buf = new Span<float>(rowLogits!, checked((int)(((long)i * window + row) * vocab)), vocab);
                     var sampler = seq.GetOrCreateSampler();
@@ -3958,14 +4027,22 @@ namespace TensorSharp.Runtime.Scheduling
                     Accept(i);
             }
 
-            batched.CommitBatchedSpecVerify(requestIds, positions, kept);
+            if (!canonical)
+            {
+                batched.CommitBatchedSpecVerify(requestIds, positions, kept);
+                SpecVerifyObserverForTests?.Invoke(new BatchedVerifyRecord((string[])requestIds.Clone(), (int[])positions.Clone(), window,
+                    (int[])tokens.Clone(), (int[])kept.Clone(), sampledVerify ? null : (int[])drawn.Clone(), sampledVerify ? rowLogits : null, vocab));
+            }
             if (suffix && kept[0] - 1 < suffixWidth / 2)
                 ctxs[0].NextSuffixProbe = positions[0] + suffixWidth;
-            SpecVerifyObserverForTests?.Invoke(new BatchedVerifyRecord((string[])requestIds.Clone(), (int[])positions.Clone(), window,
-                (int[])tokens.Clone(), (int[])kept.Clone(), sampledVerify ? null : (int[])drawn.Clone(), sampledVerify ? rowLogits : null, vocab));
             long committed = Timestamp();
             // The anchors' and rows' draws, the acceptance and the trunk's commit of the kept rows.
             long commitTicks = committed - verified;
+            if (canonicalRow != null)
+            {
+                verifyTicks += canonicalRow.ForwardTicks;
+                commitTicks -= canonicalRow.ForwardTicks;
+            }
 
             long ticksPerSequence = (Timestamp() - started) / n;
             for (int i = 0; i < n; i++)
@@ -4020,7 +4097,8 @@ namespace TensorSharp.Runtime.Scheduling
                 long done = Timestamp();
                 Console.Error.WriteLine(
                     $"[batched-spec] n={n} window={window} kept=[{string.Join(",", kept)}] draft={Ms(drafted - started):F1} " +
-                    $"verify={Ms(verified - drafted):F1} commit={Ms(committed - verified):F1} drafter={Ms(done - committed):F1} ms" +
+                    $"verify={Ms(verifyTicks):F1} commit={Ms(commitTicks):F1} drafter={Ms(done - committed):F1} ms" +
+                    (canonical ? " canonical-row=1" : "") +
                     (suffix ? " suffix=1" : "") +
                     (batchGovernor == null ? "" : $" batch-governor={batchGovernor.Cost.Wins}/{batchGovernor.Cost.Losses} parked={batchGovernor.Cost.ParkedSteps}"));
             }

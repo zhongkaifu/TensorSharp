@@ -109,6 +109,15 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Let <paramref name="policy"/> size a lone prompt's prefill steps.</summary>
         public void SetSoloPrefillPolicy(ISoloPrefillBudgetModel? policy) => _soloPrefillPolicy = policy;
 
+        internal int CanonicalPrefillChunk { get; private set; }
+
+        internal void SetCanonicalPrefillChunk(int tokens)
+        {
+            int besideDecodes = Math.Max(1, _cfg.MaxNumBatchedTokens - _cfg.MaxNumRunningSequences);
+            int mixedCap = _cfg.MixedStepPrefillBudget > 0 ? _cfg.MixedStepPrefillBudget : besideDecodes;
+            CanonicalPrefillChunk = Math.Min(tokens, Math.Min(besideDecodes, mixedCap));
+        }
+
 
         /// <summary>
         /// Cut a prefill chunk at the sequence's public checkpoint boundaries when the chunk
@@ -450,10 +459,7 @@ namespace TensorSharp.Runtime.Scheduling
                     prefillCandidatesRemaining, soloPrefillCap);
                 if (noContention) SoloPrefillStep(seq, promptUncomputed, ref cap, ref tokenBudget);
                 int desired = Math.Min(promptUncomputed, cap);
-                int want = Math.Min(desired, Math.Min(tokenBudget, mixedPrefillLeft));
-                want = RunTinyRemainder(seq, want, desired, tokenBudget);
-                want = AlignRecurrentPrefillBoundary(seq, want, promptUncomputed);
-                want = AlignSharedPrefixBoundary(seq, want);
+                int want = PrefillTokensForStep(seq, desired, promptUncomputed, tokenBudget, mixedPrefillLeft);
                 if (want <= 0)
                 {
                     _nextPrefillRequestId = MixedPrefillResumePoint(seq, firstPrefillServed, firstPrefillTokens, mixedPrefillLeft);
@@ -596,10 +602,7 @@ namespace TensorSharp.Runtime.Scheduling
                         Math.Max(1, prefillCandidatesRemaining), soloPrefillCap);
                     if (noContention) SoloPrefillStep(seq, promptUncomputed, ref cap, ref tokenBudget);
                     desired = Math.Min(promptUncomputed, cap);
-                    want = Math.Min(desired, Math.Min(tokenBudget, mixedPrefillLeft));
-                    want = RunTinyRemainder(seq, want, desired, tokenBudget);
-                    want = AlignRecurrentPrefillBoundary(seq, want, promptUncomputed);
-                    want = AlignSharedPrefixBoundary(seq, want);
+                    want = PrefillTokensForStep(seq, desired, promptUncomputed, tokenBudget, mixedPrefillLeft);
                 }
                 if (want <= 0) break;
 
@@ -761,6 +764,8 @@ namespace TensorSharp.Runtime.Scheduling
             int candidatesRemaining,
             int soloPrefillCap)
         {
+            if (CanonicalPrefillChunk > 0)
+                return CanonicalPrefillChunk;
             if (noContention)
                 return soloPrefillCap;
             if (hasActiveDecode)
@@ -773,6 +778,17 @@ namespace TensorSharp.Runtime.Scheduling
             if (tokenBudget % candidatesRemaining != 0)
                 evenShare++;
             return Math.Max(1, evenShare);
+        }
+
+        private int PrefillTokensForStep(SequenceState seq, int desired, int promptUncomputed, int tokenBudget, int mixedPrefillLeft)
+        {
+            int available = Math.Min(tokenBudget, mixedPrefillLeft);
+            if (CanonicalPrefillChunk > 0)
+                return desired <= available ? desired : 0;
+
+            int want = RunTinyRemainder(seq, Math.Min(desired, available), desired, tokenBudget);
+            want = AlignRecurrentPrefillBoundary(seq, want, promptUncomputed);
+            return AlignSharedPrefixBoundary(seq, want);
         }
 
         /// <summary>Move the prefill that received only a partial quantum last

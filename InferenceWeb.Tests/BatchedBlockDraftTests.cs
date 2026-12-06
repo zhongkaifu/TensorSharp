@@ -186,6 +186,37 @@ public sealed class BatchedBlockDraftTests : IDisposable
             prompts: prompts, requireFullBatch: true);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Qwen4CanonicalGreedyDraftsUseTheSameRowsAsPlain(bool dflash)
+        => CheckQwen4CanonicalGreedyDrafts(BackendType.Cpu, dflash);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Qwen4CanonicalGreedyDraftsUseTheSameRowsAsPlainOnGgmlCuda(bool dflash)
+        => CheckQwen4CanonicalGreedyDrafts(BackendType.GgmlCuda, dflash);
+
+    private async Task CheckQwen4CanonicalGreedyDrafts(BackendType backend, bool dflash)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "target.gguf"), indexerTopK: 16, qsa: true);
+        string draft = Path.Combine(_dir, "draft.gguf");
+        draft = dflash
+            ? Qwen4ExpSyntheticModelBuilder.WriteDFlash(draft, blockSize: 5, layers: 2, slidingWindow: 16)
+            : Qwen4ExpSyntheticModelBuilder.WriteMtp(draft, indexerTopK: 16);
+        var options = new SpeculationOptions
+        {
+            Enabled = true,
+            SpeculatorName = dflash ? SpeculatorRegistry.Block : SpeculatorRegistry.DraftHead,
+            MaxDraftTokens = 3,
+            MinDraftProb = 0,
+        };
+        await SpeculativeRuntimeChecks.AssertCanonicalGreedySpeculationMatchesPlain(
+            () => new Qwen4ExpRuntimeModel(target, backend, draft) { CanonicalGreedyPrefillChunkForTests = 16 }, options);
+    }
+
     /// <summary>The engine's step with the rings kept by the verify's commit from the features the verify returned to the
     /// model (where its program cannot follow), and by the contexts' catch-ups (as before the verify kept them): the same
     /// streams and drafts.</summary>

@@ -270,8 +270,14 @@ namespace TensorSharp.Models
         private readonly string _useVerifyWindowTiers = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_WINDOW_TIERS");
         private readonly bool _replayVerifyPrefix = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX") == "1";
         private readonly bool _suffixDraft = Environment.GetEnvironmentVariable("TS_Q4E_DFLASH_SUFFIX_DRAFT") == "1";
+        private readonly bool _canonicalGreedy = Environment.GetEnvironmentVariable("TS_QWEN4_CUDA_GREEDY_PARITY") == "1";
         internal int? InitialVerifySnapshotCapacityForTests { get; set; }
         internal bool? ReplayVerifyPrefixForTests { get; set; }
+        internal int? CanonicalGreedyPrefillChunkForTests { get; set; }
+
+        public override int CanonicalGreedyPrefillChunk => CanonicalGreedyPrefillChunkForTests
+            ?? (_canonicalGreedy && _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice && LayerSplitGroup == null
+                && Config.HiddenSize == 2048 && Config.NumLayers == 40 ? 1024 : 0);
 
         protected override bool SavesVerifyInputsForReplay => _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
             && (ReplayVerifyPrefixForTests ?? _replayVerifyPrefix);
