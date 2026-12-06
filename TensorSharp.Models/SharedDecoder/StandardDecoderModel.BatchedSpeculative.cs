@@ -69,6 +69,8 @@ namespace TensorSharp.Models
         /// <summary>Verify graphs can replay at the actual window width.</summary>
         public bool BatchedSpecExactWindow => true;
 
+        public virtual int BatchedSpecSuffixDraftTokens => 0;
+
         public virtual int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
             => requiredRows;
 

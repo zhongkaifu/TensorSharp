@@ -207,6 +207,9 @@ namespace TensorSharp.Runtime.Scheduling
             // the sequence's next output token (re-sampling from LastLogits
             // would bias toward the drafts); -1 when no draw is pending.
             public int PendingNextToken = -1;
+            public NGramSpeculator? SuffixLookup;
+            public int IndexedSuffixTokens;
+            public int NextSuffixProbe;
         }
 
         public BatchExecutor(
@@ -3540,6 +3543,34 @@ namespace TensorSharp.Runtime.Scheduling
             internal string[] Requests = Array.Empty<string>();
         }
 
+        private static bool TryProposeSuffix(SpecSeqContext ctx, int anchor, int position, int width, List<int> drafts)
+        {
+            const int match = 16;
+            if (position < match + width || position < ctx.NextSuffixProbe)
+                return false;
+
+            NGramSpeculator lookup = ctx.SuffixLookup ??= new NGramSpeculator(width, match, match);
+            // The request retains the committed prefix even when concurrent plain steps ran outside this verifier.
+            int start = ctx.IndexedSuffixTokens;
+            if (start > position)
+            {
+                lookup.Reset();
+                start = 0;
+            }
+            if (start < position)
+            {
+                var tokens = new int[position - start];
+                for (int i = 0; i < tokens.Length; i++) tokens[i] = ctx.Seq.TokenAt(start + i);
+                lookup.Commit(tokens, null, start);
+                ctx.IndexedSuffixTokens = position;
+            }
+
+            if (lookup.Propose(new DraftContext { Position = position, LastToken = anchor, MaxTokens = width }, drafts) == width)
+                return true;
+            drafts.Clear();
+            return false;
+        }
+
         /// <summary>
         /// One speculative step for SEVERAL decoding sequences on their per-request
         /// holders: each drafts a window with its own drafter state, the trunk
@@ -3598,7 +3629,11 @@ namespace TensorSharp.Runtime.Scheduling
             int laneBudget = 0;
             foreach (var ctx in ctxs)
                 laneBudget = Math.Max(laneBudget, ctx.Exec.MaxDraftTokens);
-            window = Math.Min(window, 1 + laneBudget);
+            int suffixWidth = n == 1 ? batched.BatchedSpecSuffixDraftTokens : 0;
+            if (suffixWidth > 0 && (sampledVerify || ctxs[0].Seq.MediaSpans.Count > 0 || !batched.BatchedSpecExactWindow
+                || !batched.BatchedSpecVerifyKeepsDrafter || !ctxs[0].Exec.SupportsBatchDraft))
+                suffixWidth = 0;
+            window = Math.Min(window, 1 + Math.Max(laneBudget, suffixWidth));
             // Every sequence's window, padding included, must fit its cache without growth.
             for (int i = 0; i < n; i++)
                 window = Math.Min(window, batched.FusedCacheFreeRows(decodeWork[i].Sequence.RequestId));
@@ -3706,6 +3741,16 @@ namespace TensorSharp.Runtime.Scheduling
                 kMaxes[i] = kMax;
             }
 
+            bool suffix = false;
+            if (suffixWidth > laneBudget && kMaxes[0] >= suffixWidth && spec.MaxContextLength - positions[0] - 2 >= suffixWidth)
+            {
+                long probe = Timestamp();
+                suffix = TryProposeSuffix(ctxs[0], anchors[0], positions[0], suffixWidth, drafts[0]);
+                ctxs[0].Exec.NoteBatchSuffixProbe(suffix, Timestamp() - probe);
+            }
+            if (!suffix)
+                window = Math.Min(window, 1 + laneBudget);
+
             // Draft every sequence's block in one pass when the drafter can; otherwise
             // (or if the batched pass declines) one draft per sequence. Per-token draft
             // heads chain in one pass the same way, and a sequence that cannot join that
@@ -3713,7 +3758,7 @@ namespace TensorSharp.Runtime.Scheduling
             bool draftedTogether = false;
             bool[]? chained = null;
             int blockWidth = batched.BatchDraftBlockWidth;
-            if (blockWidth > 0)
+            if (!suffix && blockWidth > 0)
             {
                 var lanes = new List<int>(n);
                 var carries = new List<float[]>(n);
@@ -3766,7 +3811,7 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 chained = TryBatchedDraftChain(batched, ctxs, requestIds, anchors, positions, kMaxes, drafts, Timestamp);
             }
-            if (!draftedTogether)
+            if (!suffix && !draftedTogether)
             {
                 for (int i = 0; i < n; i++)
                 {
@@ -3820,7 +3865,10 @@ namespace TensorSharp.Runtime.Scheduling
                     return false;
             }
             else if (!batched.TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, rowFeatures!))
+            {
+                if (suffix) ctxs[0].NextSuffixProbe = positions[0] + suffixWidth;
                 return false;
+            }
             long verified = Timestamp();
             // The verify forward alone: each sequence's draft is counted where it ran (ProposeForBatch, AcceptBatchDraft,
             // AcceptBatchChain). Measured from the step's start, it had counted the draft twice.
@@ -3911,6 +3959,8 @@ namespace TensorSharp.Runtime.Scheduling
             }
 
             batched.CommitBatchedSpecVerify(requestIds, positions, kept);
+            if (suffix && kept[0] - 1 < suffixWidth / 2)
+                ctxs[0].NextSuffixProbe = positions[0] + suffixWidth;
             SpecVerifyObserverForTests?.Invoke(new BatchedVerifyRecord((string[])requestIds.Clone(), (int[])positions.Clone(), window,
                 (int[])tokens.Clone(), (int[])kept.Clone(), sampledVerify ? null : (int[])drawn.Clone(), sampledVerify ? rowLogits : null, vocab));
             long committed = Timestamp();
@@ -3971,6 +4021,7 @@ namespace TensorSharp.Runtime.Scheduling
                 Console.Error.WriteLine(
                     $"[batched-spec] n={n} window={window} kept=[{string.Join(",", kept)}] draft={Ms(drafted - started):F1} " +
                     $"verify={Ms(verified - drafted):F1} commit={Ms(committed - verified):F1} drafter={Ms(done - committed):F1} ms" +
+                    (suffix ? " suffix=1" : "") +
                     (batchGovernor == null ? "" : $" batch-governor={batchGovernor.Cost.Wins}/{batchGovernor.Cost.Losses} parked={batchGovernor.Cost.ParkedSteps}"));
             }
             return true;

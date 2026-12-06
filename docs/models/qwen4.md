@@ -429,7 +429,7 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
   --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
 ```
 
-The CUDA DFlash2 preset can also use two opt-in execution changes.
+The CUDA DFlash2 preset can also use opt-in execution changes.
 `TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` reserves the preferred short recurrent
 window when verification first allocates its state buffers. When the first
 five-row window arrives, the verifier keeps the existing buffers and previously
@@ -440,6 +440,14 @@ speculation and therefore change the sequence of decode and verify kernels.
 `TS_Q4E_CUDA_PACKED_HC_VERIFY=1` combines the adjacent Q8_0 hyper-connection
 down and injection projections in two-sequence verify steps with four to eight
 rows in total.
+
+`TS_Q4E_DFLASH_SUFFIX_DRAFT=1` can replace a DFlash2 proposal with eight tokens
+from an exact 16-token suffix match in the same request. It is off by
+default and applies to single-stream greedy text on a single GGML CUDA or Metal
+device. A complete
+match uses a nine-row target verify. Other steps use the configured DFlash2
+draft limit. On CUDA, `TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX=1` can reduce GPU memory when
+using the wider window by replaying the accepted recurrent prefix during commit.
 
 `TS_PACKED_PROMPT_EMBEDDING=1` stages the selected token embedding rows
 in their stored format for eligible single-device GGML prompt chunks. The

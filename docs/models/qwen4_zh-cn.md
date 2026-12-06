@@ -316,13 +316,18 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
   --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
 ```
 
-CUDA DFlash2 还可以单独启用两项执行优化。
+CUDA DFlash2 还可以单独启用以下执行优化。
 `TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` 在首次验证分配循环状态时预留首选短窗口容量，
 首次遇到五行验证时可继续使用同一组缓冲区，保留已录制的其他宽度的图。收益在 64K 单路解码测到，测试通过
 `TS_SPEC_ADAPTIVE=0` 固定验证调度。使用自适应策略时，验证加速可能改变暂停推测的时机，
 从而改变普通解码和验证内核的执行顺序。
 `TS_Q4E_CUDA_PACKED_HC_VERIFY=1` 在双路、合计四至八行的验证步中合并相邻的 Q8_0
 超连接 down 和 inject 投影。
+
+`TS_Q4E_DFLASH_SUFFIX_DRAFT=1` 可在同一请求的历史中精确匹配 16 个 token 的后缀，
+取出紧随其后的八个 token 作为草稿。该选项默认关闭，适用于单设备 GGML CUDA 或 Metal 上的单路贪心文本解码。
+有完整候选时，目标模型验证九行。其余步骤按当前 DFlash2 草稿上限执行。
+CUDA 上可以同时使用 `TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX=1`，在提交时重放已接受的循环前缀以减少显存。
 
 `TS_PACKED_PROMPT_EMBEDDING=1` 让符合条件的单设备 GGML 提示块按原始格式传入已选嵌入行，
 在 decoder 计算图内将它们展开为 F32。CUDA 的 Q5_K 和 Metal 的 IQ4_NL 路径均使用原权重，

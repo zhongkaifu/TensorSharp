@@ -639,6 +639,9 @@ namespace TensorSharp.Runtime.Speculative
         /// reserved window and still accepts only the real proposals and their anchor.</summary>
         int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions) => requiredRows;
 
+        /// <summary>Width of a complete suffix proposal that can replace a single greedy request's learned block.</summary>
+        int BatchedSpecSuffixDraftTokens => 0;
+
         /// <summary>Measure the entire multi-request step against verifying only its anchors. Requires exact windows.</summary>
         bool BatchedSpecCostGovernor => false;
 

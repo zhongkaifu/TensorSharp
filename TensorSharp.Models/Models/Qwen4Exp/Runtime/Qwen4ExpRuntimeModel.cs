@@ -266,14 +266,20 @@ namespace TensorSharp.Models
         private readonly string _reserveVerifyWindow = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW");
         private readonly string _useVerifyWindowTiers = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_WINDOW_TIERS");
         private readonly bool _replayVerifyPrefix = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX") == "1";
+        private readonly bool _suffixDraft = Environment.GetEnvironmentVariable("TS_Q4E_DFLASH_SUFFIX_DRAFT") == "1";
         internal int? InitialVerifySnapshotCapacityForTests { get; set; }
         internal bool? ReplayVerifyPrefixForTests { get; set; }
 
         protected override bool SavesVerifyInputsForReplay => _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
             && (ReplayVerifyPrefixForTests ?? _replayVerifyPrefix);
 
-        private bool CudaCausalDFlashVerify => _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
-            && HasDFlash && DFlashSettings is { CausalBlock: true, MixerInputTaps: true };
+        private bool SingleDeviceCausalDFlash => Mesh.IsSingleDevice && HasDFlash
+            && DFlashSettings is { CausalBlock: true, MixerInputTaps: true };
+
+        private bool CudaCausalDFlashVerify => _backend == BackendType.GgmlCuda && SingleDeviceCausalDFlash;
+
+        public override int BatchedSpecSuffixDraftTokens => _suffixDraft
+            && (_backend is BackendType.GgmlCuda or BackendType.GgmlMetal) && SingleDeviceCausalDFlash ? 8 : 0;
 
         internal static bool UsesLongVerifyPlans(int sequences, int position, long qsaBudget)
             => sequences == 1 && position >= 65536 && position >= qsaBudget;

@@ -207,7 +207,9 @@ public partial class SpeculativeExecutionTests
         public bool BatchedSpecCostGovernor { get; set; }
         public int VerifyPadding { get; set; }
         public int FreeVerifyRows { get; set; } = 1 << 20;
-        public bool BatchedSpecExactWindow => BatchedSpecCostGovernor || VerifyPadding > 0;
+        public int BatchedSpecSuffixDraftTokens { get; set; }
+        public bool BatchedSpecExactWindow => BatchedSpecCostGovernor || VerifyPadding > 0 || BatchedSpecSuffixDraftTokens > 0;
+        public bool BatchedSpecVerifyKeepsDrafter => PrefillSelfCatchUp;
         public int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
             => requiredRows + VerifyPadding;
         public bool SupportsBatchedSpecLogits { get; set; }
@@ -215,7 +217,7 @@ public partial class SpeculativeExecutionTests
         public bool SpecTrunkFollowsBoundCache => true;
         public void Start(string requestId, int length) => _lengths[requestId] = length;
         public int Length(string requestId) => _lengths[requestId];
-        public int BatchedSpecWindow(int sequences) => 5;
+        public int BatchedSpecWindow(int sequences) => sequences == 1 ? Math.Max(5, 1 + BatchedSpecSuffixDraftTokens) : 5;
         public int FusedCacheSeqLen(string requestId) => _lengths[requestId];
         public int FusedCacheFreeRows(string requestId) => FreeVerifyRows;
         public IDisposable BeginBatchedSpeculation() => new Scope();
@@ -231,7 +233,8 @@ public partial class SpeculativeExecutionTests
                 for (int r = 0; r < window; r++)
                 {
                     drawn[i * window + r] = ExpectedNext(positions[i] + r);
-                    Array.Fill(features, positions[i] + r + 1, (i * window + r) * HiddenSize, HiddenSize);
+                    if (features != null)
+                        Array.Fill(features, positions[i] + r + 1, (i * window + r) * HiddenSize, HiddenSize);
                 }
             return true;
         }
@@ -256,6 +259,85 @@ public partial class SpeculativeExecutionTests
         {
             public void Dispose() { }
         }
+    }
+
+    [Theory]
+    [InlineData(16, 0)]
+    [InlineData(16, 2)]
+    [InlineData(16, 8)]
+    [InlineData(8, 8)]
+    public void BatchedSuffixVerifyRequiresLongMatchAndResumesBlockDraft(int matchingTokens, int acceptedSuffix)
+    {
+        const int matchWidth = 16, suffixWidth = 8, blockWidth = 4;
+        const string id = "suffix-verify";
+        int[] tail = Enumerable.Range(1, matchWidth - 1).ToArray();
+        int position = tail.Length * 2 + suffixWidth + 2;
+        var model = new FakeBatchedSpeculativeModel
+        {
+            BlockDraftSize = blockWidth, BatchedSpecSuffixDraftTokens = suffixWidth, ResumesAfterGap = true,
+            PrefillSelfCatchUp = true, CarryOnDevice = true,
+        };
+        int anchor = model.ExpectedNext(position - 1);
+        var previousContinuation = Enumerable.Range(position, suffixWidth).Select(model.ExpectedNext).ToArray();
+        if (acceptedSuffix < suffixWidth)
+            previousContinuation[acceptedSuffix] = (previousContinuation[acceptedSuffix] + 1) % VocabSize;
+        // The pending anchor completes a match with the earlier occurrence of the tail.
+        int[] earlier = (int[])tail.Clone();
+        if (matchingTokens < matchWidth)
+            earlier[matchWidth - matchingTokens - 1] = 47;
+        var prompt = earlier.Append(anchor).Concat(previousContinuation).Append(63).Concat(tail).ToList();
+        Assert.Equal(position, prompt.Count);
+        var options = new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = blockWidth,
+            MaxDraftTokensExplicit = true, GovernorDisabledForTests = true,
+        };
+        var pool = new BlockPool(64, BlockSize, BlockSize * 4);
+        var scheduler = new ContinuousBatchScheduler(new SchedulerConfig { Speculation = options }, pool);
+        var executor = new BatchExecutor(model, pool, scheduler);
+        var verifies = new List<BatchedVerifyRecord>();
+        executor.SpecVerifyObserverForTests = verifies.Add;
+        var seq = new SequenceState(id, prompt, 64, BlockSize, SamplingConfig.Greedy);
+        foreach (var block in pool.AllocateNew(8)!) seq.BlockTable.AppendBlock(block);
+        seq.AdvanceComputedTokens(position);
+        seq.Status = SequenceStatus.Running;
+        seq.PendingDeviceToken = anchor;
+        seq.PendingDevicePosition = position;
+        model.Start(id, position);
+
+        var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        void Step()
+        {
+            var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
+            var results = new List<SequenceStepResult>();
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.Null(Assert.Single(results).Error);
+        }
+
+        Step();
+        bool usesSuffix = matchingTokens == matchWidth;
+        int firstDrafts = usesSuffix ? suffixWidth : blockWidth;
+        int firstAccepted = usesSuffix ? acceptedSuffix : blockWidth;
+        int firstBlockCalls = usesSuffix ? 0 : 1;
+        var firstVerify = Assert.Single(verifies);
+        Assert.Equal(firstDrafts + 1, firstVerify.Window);
+        Assert.Equal(previousContinuation[..firstDrafts], firstVerify.Tokens[1..]);
+        Assert.Equal(1 + firstAccepted, Assert.Single(firstVerify.Kept));
+        Assert.Equal(firstBlockCalls, model.BlockDraftCalls);
+        Assert.Equal(((long)firstDrafts, (long)firstAccepted), (seq.SpecStats.TokensDrafted, seq.SpecStats.TokensAccepted));
+        Assert.Equal(model.ExpectedNext(position + firstAccepted), seq.PendingDeviceToken);
+        Assert.Equal(position + 1 + firstAccepted, model.Length(id));
+
+        Step();
+        Assert.Equal(blockWidth + 1, verifies[1].Window);
+        Assert.Equal(blockWidth + 1, Assert.Single(verifies[1].Kept));
+        Assert.Equal(firstBlockCalls + 1, model.BlockDraftCalls);
+        Assert.Equal(((long)firstDrafts + blockWidth, (long)firstAccepted + blockWidth),
+            (seq.SpecStats.TokensDrafted, seq.SpecStats.TokensAccepted));
+        int emitted = 1 + firstAccepted + 1 + blockWidth;
+        Assert.Equal(Enumerable.Range(position - 1, emitted).Select(model.ExpectedNext), seq.OutputTokens);
+        Assert.Equal(position + emitted, model.Length(id));
+        Assert.Empty(model.ProtocolViolations);
     }
 
     [Theory]
