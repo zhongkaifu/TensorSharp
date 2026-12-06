@@ -205,6 +205,11 @@ namespace TensorSharp.Models
                     step => EmitDFlashInject(step, features, keep), out _, out owned,
                     shape: DFlashInjectShape, advanceInputs: new[] { features });
             }
+            catch (InvalidOperationException e) when (_backend == BackendType.GgmlCuda && IsGraphAllocationFailure(e))
+            {
+                DeclineDraftingAfterGraphAllocation(e.Message);
+                return true;
+            }
             catch (Exception e) when (e is NotSupportedException or InvalidOperationException)
             {
                 DeclineGraphBlockDraft(e);
@@ -560,6 +565,12 @@ namespace TensorSharp.Models
                     }
                 }
                 if (outputs.Trace != null) LastDFlashTraceForTests = ReadDFlashTrace(graph, outputs.Trace, gamma);
+            }
+            catch (InvalidOperationException e) when (_backend == BackendType.GgmlCuda && IsGraphAllocationFailure(e))
+            {
+                // Temporary compute pressure belongs to this request. Later prompts can still use graph following.
+                DeclineDraftingAfterGraphAllocation(e.Message);
+                return 0;
             }
             catch (Exception e) when (e is NotSupportedException or InvalidOperationException)
             {
