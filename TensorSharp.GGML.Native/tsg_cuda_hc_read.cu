@@ -15,6 +15,7 @@
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/quantize.cuh"
+#include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/vecdotq.cuh"
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml-impl.h"
@@ -41,6 +42,22 @@ namespace
     constexpr int thin_q6_rows_per_block = thin_q6_warps * warp / thin_q6_group;
     constexpr int thin_q6_padded_rank = GGML_PAD(rank, MATRIX_ROW_PADDING);
     static_assert(rank == QK_K && warp == 2 * thin_q6_group && width % thin_q6_rows_per_block == 0);
+
+    __global__ void hc_thin_q6_prepare(const float* input, block_q8_1* quantized)
+    {
+        const int i = threadIdx.x;
+        const int lane = i % QK8_1;
+        // Match ggml's scale with +0 bias, SiLU, and the stock Q8_1 rounding and reductions.
+        const float x = ggml_cuda_op_silu_single(fmaf(input[i], 1.0f / groups, 0.0f));
+        const float amax = warp_reduce_max<QK8_1>(fabsf(x));
+        const float d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(x / d);
+        const int sum = warp_reduce_sum<QK8_1>(static_cast<int>(q));
+        auto& block = quantized[i / QK8_1];
+        block.qs[lane] = q;
+        if (lane == 0) block.ds = make_half2(d, d * sum);
+        // Single-row thin Q6 reads exactly these rank/QK8_1 blocks. The padded tail is unused.
+    }
 
     __global__ void hc_thin_q6_up(const block_q6_K* weights, const block_q8_1* activation, float* output)
     {
@@ -469,9 +486,12 @@ void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
         const auto* input = dst->src[0];
         const int tokens = static_cast<int>(input->ne[1]);
         auto* quantized = reinterpret_cast<block_q8_1*>(buffer + width * tokens);
-        quantize_row_q8_1_cuda(f32(input), quantized, rank,
-            input->nb[1] / sizeof(float), input->nb[2] / sizeof(float), input->nb[3] / sizeof(float),
-            thin_q6_padded_rank, tokens, 1, 1, stream);
+        if (d->i1 != 0)
+            hc_thin_q6_prepare<<<1, rank, 0, stream>>>(f32(input), quantized);
+        else
+            quantize_row_q8_1_cuda(f32(input), quantized, rank,
+                input->nb[1] / sizeof(float), input->nb[2] / sizeof(float), input->nb[3] / sizeof(float),
+                thin_q6_padded_rank, tokens, 1, 1, stream);
         const auto* weights = static_cast<const block_q6_K*>(dst->src[1]->data);
         constexpr int blocks = width / thin_q6_rows_per_block;
         const dim3 threads(warp, thin_q6_warps);

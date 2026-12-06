@@ -61,6 +61,7 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_HC_DECODE") == "1";
         private readonly bool _cudaThinQ6HcUp = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_THIN_Q6_HC_UP") == "1";
         private readonly bool _cudaThinQ6HcUpBatched = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_THIN_Q6_HC_UP_BATCHED") == "1";
+        private readonly bool _cudaDecodeScatterNorm = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_DECODE_SCATTER_NORM") == "1";
         private readonly bool _useCudaPackedHcVerify =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_HC_VERIFY") == "1";
 
@@ -471,9 +472,13 @@ namespace TensorSharp.Models
             return LayerName(nextLayer, sameLayer ? "hc_ffn_" : "hc_attn_");
         }
 
-        private bool CanPrepareHcPrefillNorm(GraphStep step)
-            => !step.IsDecode && !step.RecurrentSnapshots && step.Degree == 1 && Mesh.IsSingleDevice
-                && GraphExecutor?.TakesPrefillHyperConnectionNorm(step.Rows, Ple.Hidden, Ple.Hc) == true;
+        private bool CanPrepareHcScatterNorm(GraphStep step)
+            => step.IsDecode
+                ? _cudaDecodeScatterNorm && _backend == BackendType.GgmlCuda && step.Rows == 1 && CanUseHcDecodeRegion(step)
+                    && Mesh.IsSingleDevice && LayerSplitGroup == null && LayerPlacement == null
+                    && Ple.Hidden == 2048 && Ple.Hc == 4 && StepAdapter == null && ProductTapPrefixesForTests == null
+                : !step.RecurrentSnapshots && step.Degree == 1 && Mesh.IsSingleDevice
+                    && GraphExecutor?.TakesPrefillHyperConnectionNorm(step.Rows, Ple.Hidden, Ple.Hc) == true;
 
         /// <summary>stream_c += output * 2 * sigmoid(inject_c / hc).</summary>
         protected override int EmitBlockOutput(GraphStep step, int layer, int stream, BlockSite site, int context, int output)
@@ -487,11 +492,11 @@ namespace TensorSharp.Models
             bool region = rows > 1 || HcRegionsAtAnyWidth(step);
             if (region)
             {
-                bool prefill = CanPrepareHcPrefillNorm(step);
-                bool decode = !prefill && CanUseHcDecodeRegion(step)
+                bool prepareNorm = CanPrepareHcScatterNorm(step);
+                bool decode = !prepareNorm && CanUseHcDecodeRegion(step)
                     && GraphExecutor?.TakesDecodeHyperConnectionScatter(step.Rows, p.Hidden, hc) == true;
-                string next = prefill || decode ? HcNextRead(layer, site) : null;
-                if (next != null && prefill)
+                string next = prepareNorm || decode ? HcNextRead(layer, site) : null;
+                if (next != null && prepareNorm)
                     step.BeginFused(GraphFusion.HcScatter, stackalloc[] { stream, block, context, step.Weight(next + "norm.weight") },
                         stackalloc long[] { p.Hidden, hc }, stackalloc[] { Config.Eps });
                 else if (next != null && UnscaledBf16(next + "down.weight") && UnscaledBf16(next + "up.weight")
@@ -603,7 +608,7 @@ namespace TensorSharp.Models
         private int GroupedNorm(GraphStep step, int x, int rows, string weight)
         {
             PleSpec p = Ple;
-            bool prepared = CanPrepareHcPrefillNorm(step);
+            bool prepared = CanPrepareHcScatterNorm(step);
             if (prepared)
                 step.BeginFused(GraphFusion.HcNorm, stackalloc[] { x, step.Weight(weight) },
                     stackalloc long[] { p.Hidden, p.Hc }, stackalloc[] { Config.Eps });

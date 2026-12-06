@@ -2443,13 +2443,13 @@ namespace
             || ns != (kind == FUSED_HC_SCATTER ? 4 : 2) || nip < 2 || nfp < 1 || ip[0] != hidden || ip[1] != groups
             || !std::isfinite(fp[0]) || fp[0] <= 0.0f)
             return false;
-        static const bool enabled = [] {
+        static const bool prefill_enabled = [] {
             const char* opt = std::getenv("TS_GGML_CUDA_HC_PREFILL_NORM");
             return opt == nullptr || std::strcmp(opt, "0") != 0;
         }();
-        if (!enabled || hc_ops_disabled()) return false;
-
+        if (hc_ops_disabled()) return false;
         ggml_tensor* residual = node_at(g, s[0]);
+        if (residual == nullptr) return false;
         if (kind == FUSED_HC_NORM)
         {
             auto it = g->hc_prefill_norms.find(residual);
@@ -2465,7 +2465,16 @@ namespace
         if (!f32_contiguous(residual) || !f32_contiguous(block) || !f32_contiguous(inject) || !f32_contiguous(gamma))
             return false;
         const auto rows = residual->ne[1];
-        if (rows < min_prefill_rows || rows > max_prefill_rows || residual->ne[0] != width || block->ne[0] != hidden
+        if (rows == 1)
+        {
+            const char* option = std::getenv("TS_GGML_CUDA_HC_DECODE_SCATTER_NORM");
+            if (option == nullptr || std::strcmp(option, "1") != 0 || !g->replayable || g->wide_token_products
+                || row_invariant_decode() || !g->host_moe.empty() || !g->tp_partials.empty()
+                || tsg::g_device_count.load(std::memory_order_relaxed) != 1
+                || !thin_q6_up_supported(graph_backend(g))) return false;
+        }
+        else if (!prefill_enabled || rows < min_prefill_rows || rows > max_prefill_rows) return false;
+        if (residual->ne[0] != width || block->ne[0] != hidden
             || block->ne[1] != rows || inject->ne[0] != groups || inject->ne[1] != rows || gamma->ne[0] != width || gamma->ne[1] != 1
             || residual->view_offs % 16 != 0 || block->view_offs % 16 != 0 || gamma->view_offs % 16 != 0
             || residual->ne[2] != 1 || residual->ne[3] != 1 || block->ne[2] != 1 || block->ne[3] != 1
@@ -2569,7 +2578,26 @@ namespace
         if (leaf == nullptr || leaf->role != LEAF_WEIGHT || leaf->host_only || weight->type != GGML_TYPE_Q6_K ||
             weight->ne[0] != rank || weight->ne[1] != width || weight->ne[2] != 1 || weight->ne[3] != 1 ||
             !ggml_is_contiguous(weight) || !thin_q6_up_supported(graph_backend(g)) || inkling_backend() == nullptr) return false;
-        auto* out = inkling_node(g, thin_q6_up_kind, GGML_TYPE_F32, thin_q6_up_floats(static_cast<int>(tokens)), 1, 1, 1, { input, weight });
+        bool fused_prepare = false;
+        if (tokens == 1 && input->op == GGML_OP_UNARY && ggml_get_unary_op(input) == GGML_UNARY_OP_SILU)
+        {
+            const char* prepare = std::getenv("TS_GGML_CUDA_HC_Q6_FUSED_PREPARE");
+            auto* scaled = input->src[0];
+            if (prepare != nullptr && std::strcmp(prepare, "1") == 0 && scaled != nullptr && scaled->op == GGML_OP_SCALE)
+            {
+                float parameters[2];
+                std::memcpy(parameters, scaled->op_params, sizeof(parameters));
+                auto* unscaled = scaled->src[0];
+                if (parameters[0] == 1.0f / groups && parameters[1] == 0.0f && !std::signbit(parameters[1])
+                    && f32_contiguous(unscaled) && ggml_are_same_shape(unscaled, input))
+                {
+                    fused_prepare = true;
+                    input = unscaled;
+                }
+            }
+        }
+        auto* out = inkling_node(g, thin_q6_up_kind, GGML_TYPE_F32, thin_q6_up_floats(static_cast<int>(tokens)), 1, 1, 1,
+            { input, weight }, 0, fused_prepare ? 1 : 0);
         g->inkling_descs.back().cuda_compute = compute;
         results = { ggml_view_2d(g->ctx, out, width, tokens, width * sizeof(float), 0) };
         return true;
