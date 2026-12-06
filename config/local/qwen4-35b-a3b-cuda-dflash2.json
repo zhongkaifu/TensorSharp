@@ -7,7 +7,8 @@
   },
   "environment": {
     "TS_KV_INITIAL_TOKENS": "512",
-    "TS_GGML_CUDA_PREFILL_CAUSAL_CONV": "1"
+    "TS_GGML_CUDA_PREFILL_CAUSAL_CONV": "1",
+    "TS_GGML_CUDA_DFLASH_SELECTOR_TOP16": "1"
   },
   "mmproj": "none",
   "draft-model": {

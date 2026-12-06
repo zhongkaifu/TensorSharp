@@ -469,9 +469,11 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     set_source_files_properties(tsg_cuda_graph_keys.cu PROPERTIES COMPILE_DEFINITIONS GGML_CUDA_USE_GRAPHS)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_decode_attention.cu)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_qsa_keys.cu tsg_cuda_kv_store_batch.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_dflash_top16.cu)
     if (MSVC)
-        # tsg_cuda_qsa_keys.cu includes CUB, whose headers refuse cl.exe's traditional preprocessor.
-        set_source_files_properties(tsg_cuda_qsa_keys.cu PROPERTIES COMPILE_OPTIONS "-Xcompiler=/Zc:preprocessor")
+        # These sources include CUB, whose headers refuse cl.exe's traditional preprocessor.
+        set_source_files_properties(tsg_cuda_qsa_keys.cu tsg_cuda_dflash_top16.cu
+            PROPERTIES COMPILE_OPTIONS "-Xcompiler=/Zc:preprocessor")
     endif()
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_greedy_head.cu)
     # MiniMax-H3's wide Q4_K projections on cuBLAS BF16 (tsg_cuda_q4k_gemm.cu).

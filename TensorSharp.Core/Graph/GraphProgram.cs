@@ -520,6 +520,9 @@ namespace TensorSharp.Graph
         /// if present, then by its router weight. Products are rounded separately and added in route order, starting
         /// with the first route. Result: F32 [hidden, rows].</summary>
         MoeWeightedReduce = 65,
+        /// <summary>Largest 16 DFlash2 selector logits per row in descending radix order, then ascending token ID.
+        /// Input: F32 logits [vocabulary, rows]. Result: I32 token IDs [16, rows].</summary>
+        DFlashSelectorTop16 = 66,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

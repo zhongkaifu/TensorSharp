@@ -50,6 +50,7 @@
 #include "tsg_cuda_greedy_head.h"
 #include "tsg_ple_uva.h"
 #include "tsg_gdn_prefill.h"
+#include "tsg_dflash_top16.h"
 
 void tsg_cuda_byte_lookup(ggml_tensor* dst, ggml_backend_t backend);
 #endif
@@ -223,6 +224,7 @@ namespace
         FUSED_DELTA_NET_PREFILL_SCANS = 62,         // GraphFusion.DeltaNetPrefillScans
         FUSED_PREFILL_CAUSAL_CONV_SILU = 63,         // GraphFusion.PrefillCausalConvSilu
         FUSED_HC_NORM = 64,                         // GraphFusion.HcNorm
+        FUSED_DFLASH_SELECTOR_TOP16 = 66,           // GraphFusion.DFlashSelectorTop16
         SELECTED_ATTENTION = 100,     // a prompt chunk's flash attention under a selection's mask (no region: the op)
     };
 
@@ -2676,6 +2678,26 @@ namespace
         desc.cuda_compute = tsg_ple_uva_compute;
         desc.object = g->ple_uva_tables.back().get();
         results = { node };
+        return true;
+    }
+
+    bool try_serve_dflash_selector_top16(TsgGraph* g, int kind, const int* s, int ns, int nip, int nfp,
+                                         std::vector<ggml_tensor*>& results)
+    {
+        if (kind != FUSED_DFLASH_SELECTOR_TOP16 || ns != 1 || nip != 0 || nfp != 0 ||
+            g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products ||
+            tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            !g->host_moe.empty() || !g->tp_partials.empty()) return false;
+        const char* enabled = std::getenv("TS_GGML_CUDA_DFLASH_SELECTOR_TOP16");
+        if (enabled == nullptr || std::strcmp(enabled, "1") != 0) return false;
+        auto* logits = node_at(g, s[0]);
+        using namespace tsg_dflash_top16;
+        if (!f32_contiguous(logits) || logits->ne[0] != vocabulary || logits->ne[1] < 1 || logits->ne[1] > max_rows ||
+            logits->ne[2] != 1 || logits->ne[3] != 1 || inkling_backend() == nullptr) return false;
+        const auto rows = logits->ne[1];
+        auto* out = inkling_node(g, tsg_dflash_top16::kind, GGML_TYPE_I32, storage_indices_per_row * rows, 1, 1, 1, { logits });
+        g->inkling_descs.back().cuda_compute = compute;
+        results = { ggml_view_2d(g->ctx, out, picks, rows, picks * sizeof(std::int32_t), 0) };
         return true;
     }
 
@@ -5342,6 +5364,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
             || try_serve_batched_decode_kv_stores(g, kind, srcs, nsrc, in_graph)
             || try_serve_prefill_row_join(g, kind, srcs, nsrc, nip, nfp, in_graph)
             || try_serve_gdn_output_norm(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
+            || try_serve_dflash_selector_top16(g, kind, srcs, nsrc, nip, nfp, in_graph)
             || try_serve_ple_uva(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_ple_conv(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_prefill_causal_conv(g, kind, srcs, nsrc, nip, nfp, ip, fp, in_graph)
