@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using TensorSharp;
 using TensorSharp.Models;
 
 namespace InferenceWeb.Tests;
@@ -23,6 +24,19 @@ public class DFlashInjectDeclineTests
     {
         // Never called: the tests build only the drafter's request state, without a GGUF or a backend.
         public DeclineTestModel() : base("", BackendType.Cpu) { }
+
+        public int FailedInjectPosition { get; set; }
+
+        private protected override bool TryGraphDFlashInject(float[] rows, int rowOffset, int count, int startPos)
+        {
+            if (startPos == FailedInjectPosition)
+                DeclineDraftingAfterGraphAllocation("failed to allocate the graph's compute memory");
+            return true;
+        }
+
+        public bool PrepareLaneRings() => PrepareDFlashLaneRings(new[] { "a", "b" }, new[] { 10, 10 }) != null;
+
+        public bool CanFollowRing(string requestId) => DFlashRingOf(requestId).K != null;
     }
 
     private static DeclineTestModel ModelOn(BackendType backend)
@@ -97,6 +111,54 @@ public class DFlashInjectDeclineTests
         Assert.All(results, Assert.False);
         Assert.False(model.DFlashDraftingDeclined);
         Assert.Equal(0, warnings);
+    }
+
+    [Fact]
+    public void OnlyCudaAllocationFailuresInThePerOpInjectDeclineDrafting()
+    {
+        const string allocationFailure = "Native GGML RmsNorm failed. allocating CUDA0 buffer: cudaMalloc failed: out of memory";
+        var cuda = ModelOn(BackendType.GgmlCuda);
+        var metal = ModelOn(BackendType.GgmlMetal);
+        Assert.False(cuda.DeclineDraftingAfterPerOpInjectAllocation("RmsNorm: invalid tensor shape"));
+        Assert.False(cuda.DFlashDraftingDeclined);
+        Assert.False(metal.DeclineDraftingAfterPerOpInjectAllocation(allocationFailure));
+        Assert.False(metal.DFlashDraftingDeclined);
+        Assert.True(cuda.DeclineDraftingAfterPerOpInjectAllocation(allocationFailure));
+        Assert.True(cuda.DFlashDraftingDeclined);
+        cuda.ReleaseDFlashRing("request-with-failed-inject");
+        Assert.False(cuda.DFlashDraftingDeclined);
+    }
+
+    [Fact]
+    public void AFailedQueuedInjectStopsBatchDraftBeforeAnyCarryIsRecorded()
+    {
+        var model = ModelOn(BackendType.GgmlCuda);
+        object first = Ring("a", declined: false), second = Ring("b", declined: false);
+        var pool = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(RingType))!;
+        pool.Add(second);
+        foreach (object ring in new[] { first, second })
+        {
+            RingType.GetField("K")!.SetValue(ring, Array.Empty<Tensor>());
+            RingType.GetField("Filled")!.SetValue(ring, 6);
+        }
+        RingType.GetField("PendingRows")!.SetValue(second, new float[] { 1 });
+        RingType.GetField("PendingStart")!.SetValue(second, 5);
+        RingType.GetField("PendingCount")!.SetValue(second, 1);
+        typeof(ModelBase).GetField("_hasDFlash", Instance)!.SetValue(model, true);
+        typeof(ModelBase).GetField("_dflashRingK", Instance)!.SetValue(model, Array.Empty<Tensor>());
+        typeof(ModelBase).GetField("_dflashRingFilled", Instance)!.SetValue(model, 6);
+        typeof(ModelBase).GetField("_dflashModelRing", Instance)!.SetValue(model, first);
+        typeof(ModelBase).GetField("_dflashActiveRing", Instance)!.SetValue(model, first);
+        typeof(ModelBase).GetField("_dflashRingPool", Instance)!.SetValue(model, pool);
+        model.FailedInjectPosition = 5;
+
+        Assert.False(model.PrepareLaneRings());
+        Assert.False(Declined(first));
+        Assert.True(Declined(second));
+        Assert.Equal(6, RingType.GetField("Filled")!.GetValue(first));
+        Assert.Same(first, typeof(ModelBase).GetField("_dflashActiveRing", Instance)!.GetValue(model));
+        Assert.False(model.CanFollowRing("b"));
+        Assert.Same(first, typeof(ModelBase).GetField("_dflashActiveRing", Instance)!.GetValue(model));
     }
 
     [Fact]

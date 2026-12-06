@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using TensorSharp.GGML;
 
 using TensorSharp.Graph;
@@ -97,8 +98,56 @@ namespace TensorSharp.Models
 
         // Commit programs replay per (verify buffer, kept, rows): only copies, no inputs.
         private readonly System.Collections.Generic.Dictionary<(IntPtr, int, int), IGraphPlan> _commitGraphs = new();
+        private List<ResidentF32StateCopy> _residentCommitCopies;
 
         internal int InjectedRecurrentCommitAllocationFailures { get; set; }
+        internal bool ResidentStateCommitDisabledForTests { get; set; }
+        internal int ResidentStateCommitBatches { get; private set; }
+
+        protected virtual bool UsesResidentStateCommit => false;
+
+        private protected override bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept)
+        {
+            if (!UsesResidentStateCommit || !TensorRecurrence || !Mesh.IsSingleDevice || RankGraphs || LayerSplitGroup != null || InPlaceRecurrentState
+                || ResidentStateCommitDisabledForTests || InjectedRecurrentCommitAllocationFailures > 0
+                || GraphExecutor is not IHostStateGraphExecutor { CanCopyResidentF32State: true } executor)
+                return false;
+
+            // A verify has already materialized the recurrent snapshots. The scheduler's different keep lengths
+            // select byte ranges of those same buffers, rather than specializing a commit graph for each length.
+            const long f = sizeof(float);
+            var copies = _residentCommitCopies ??= new List<ResidentF32StateCopy>();
+            try
+            {
+                for (int s = 0; s < slots.Length; s++)
+                {
+                    int rows = slots[s].VerifyRows;
+                    if (rows <= 1) continue;
+                    for (int layer = 0; layer < Config.NumLayers; layer++)
+                    {
+                        if (!_isRecurrent[layer] || !OwnsLayer(layer)) continue;
+                        if (slots[s].Recurrent?[layer]?[0] is not DeviceGdnState { Verifying: false } state
+                            || state.ConvHistory == null || state.Verify == null || state.WindowInPlace(rows))
+                            return false;
+                        long stateBytes = state.StateFloats * f;
+                        copies.Add(new(state.Verify, state.Ssm, SnapshotOffset(state, kept[s], rows) * f, 0,
+                            stateBytes, 1, stateBytes, stateBytes));
+                        long convBytes = state.ConvRows * f;
+                        copies.Add(new(state.ConvHistory, state.Conv, kept[s] * f, 0,
+                            convBytes, state.Channels, (state.ConvRows + rows) * f, convBytes));
+                        AddResidentCommitExtras(copies, state, kept[s]);
+                    }
+                }
+                if (copies.Count == 0 || !executor.TryCopyResidentF32State(CollectionsMarshal.AsSpan(copies))) return false;
+                for (int s = 0; s < slots.Length; s++)
+                    if (slots[s].VerifyRows > 1)
+                        foreach (RecurrentState[] layer in slots[s].Recurrent)
+                            if (layer?[0] is { } state) CommitHostVerifyState(state, kept[s]);
+                ResidentStateCommitBatches++;
+                return true;
+            }
+            finally { copies.Clear(); }
+        }
 
         protected override void OnGraphCacheCleared()
         {
@@ -206,7 +255,7 @@ namespace TensorSharp.Models
                 DeviceGdnState state = layers[i].State;
                 plan[i] = CommitLayerOf(g, state, kept, rows);
                 region &= state.VHeads == first.VHeads && KeyHeads(state) == KeyHeads(first) && state.BackingRows == first.BackingRows
-                    && state.ConvRows == first.ConvRows && state.Channels == first.Channels;
+                    && state.ConvRows == first.ConvRows && state.Channels == first.Channels && !state.ReplaysVerifyPrefix;
                 CommitLayer c = plan[i];
                 inputs[5 * i] = c.Source;
                 inputs[5 * i + 1] = c.Target;
@@ -250,6 +299,12 @@ namespace TensorSharp.Models
             int cap = state.SnapshotCapacity, convRows = state.ConvRows, channels = state.Channels;
             int history = GraphLeaf(g, state.ConvHistory, convRows + cap, channels);
             int conv = GraphLeaf(g, state.Conv, convRows, channels);
+            if (state.ReplaysVerifyPrefix)
+            {
+                int live = GraphLeaf(g, state.Ssm, _headKDim, _headVDim, state.VHeads);
+                int saved = GraphLeaf(g, state.SavedInputs, state.SavedInputFloats);
+                return new CommitLayer(live, live, saved, history, conv, -1, 0, 0);
+            }
             if (state.WindowInPlace(rows))
             {
                 // The window left the live state as it was and saved its inputs: the kept rows step again on that state, in
@@ -261,11 +316,14 @@ namespace TensorSharp.Models
             }
             // Result layout [rows' outputs | state after the last row | state 1 row before | ...].
             int verify = GraphLeaf(g, state.Verify, cap * (state.RowFloats + stateFloats));
-            long from = state.RowFloats * rows + (rows - kept) * stateFloats;
+            long from = SnapshotOffset(state, kept, rows);
             return InPlaceRecurrentState
                 ? new CommitLayer(verify, GraphLeaf(g, state.Backing, state.StateOffset + stateFloats), verify, history, conv, 0, from, state.StateOffset)
                 : new CommitLayer(verify, GraphLeaf(g, state.Ssm, _headKDim, _headVDim, state.Ssm.Sizes[0]), verify, history, conv, 0, from, 0);
         }
+
+        private static long SnapshotOffset(DeviceGdnState state, int kept, int rows)
+            => state.RowFloats * rows + (rows - kept) * state.StateFloats;
 
         /// <summary>A layer's commit ops over its leaves; returns the conv window's write.</summary>
         private int EmitCommitLayer(GraphProgramBuilder g, DeviceGdnState state, in CommitLayer c, int kept, int rows)
@@ -273,7 +331,16 @@ namespace TensorSharp.Models
             const long f = sizeof(float);
             long stateFloats = state.StateFloats, stateBytes = stateFloats * f;
             int convRows = state.ConvRows, channels = state.Channels;
-            if (state.WindowInPlace(rows))
+            if (state.ReplaysVerifyPrefix)
+            {
+                var (q, k, v, gate, beta) = ReadSavedVerifyInputs(g, state, kept, c.Inputs);
+                // Two output slots select the same CUDA recurrence family as the snapshotting verify.
+                int gdn = g.Op(GraphOp.GatedDeltaNet, stackalloc[] { q, k, v, gate, beta, c.Target }, stackalloc long[] { 2 });
+                int newest = g.Op(GraphOp.View, stackalloc[] { gdn },
+                    stackalloc long[] { 1, stateFloats, 1, 1, 1, stateBytes, 0, 0, kept * state.RowFloats * f });
+                g.Effect(g.Op(GraphOp.Cpy, newest, g.Op(GraphOp.Reshape, stackalloc[] { c.Target }, stackalloc long[] { stateFloats })));
+            }
+            else if (state.WindowInPlace(rows))
                 EmitWindowRestep(g, state, kept, c.Target, c.Inputs);
             else
             {
@@ -301,22 +368,28 @@ namespace TensorSharp.Models
         {
             const long f = sizeof(float);
             int dk = _headKDim, dv = _headVDim, vHeads = state.VHeads, rows = state.BackingRows;
-            int kHeads = (int)((state.Channels - (long)vHeads * dv) / (2L * dk));
             long stateFloats = state.StateFloats;
             int before = g.Op(GraphOp.View, stackalloc[] { backing },
                 stackalloc long[] { 4, dk, dv, vHeads, 1, dk * f, dk * dv * f, stateFloats * f, state.StateOffset * f });
-            // Planar regions of `rows` tokens: q | k [rows, kHeads, dk], v [rows, vHeads, dv], gates | betas [rows, vHeads].
-            long qkRegion = (long)rows * kHeads * dk * f, vRegion = (long)rows * vHeads * dv * f, gRegion = (long)rows * vHeads * f;
-            int Region(long width, long heads, long at) => g.Op(GraphOp.View, stackalloc[] { inputs },
-                stackalloc long[] { 4, width, heads, kept, 1, width * f, width * heads * f, width * heads * kept * f, at });
-            int q = Region(dk, kHeads, 0), k = Region(dk, kHeads, qkRegion), v = Region(dv, vHeads, 2 * qkRegion);
-            int gate = Region(1, vHeads, 2 * qkRegion + vRegion), beta = Region(1, vHeads, 2 * qkRegion + vRegion + gRegion);
+            var (q, k, v, gate, beta) = ReadSavedVerifyInputs(g, state, kept, inputs);
             int gdn = g.Op(GraphOp.GatedDeltaNet, stackalloc[] { q, k, v, gate, beta, before }, stackalloc long[] { 1, 0, 1 });
             long total = state.RowFloats * kept + stateFloats, at = (rows - kept) * state.RowFloats * f;
             int fallback = g.Op(GraphOp.Cpy,
                 g.Op(GraphOp.View, stackalloc[] { gdn }, stackalloc long[] { 1, total, 1, 1, 1, total * f, 0, 0, 0 }),
                 g.Op(GraphOp.View, stackalloc[] { backing }, stackalloc long[] { 1, total, 1, 1, 1, total * f, 0, 0, at }));
             g.Alias(gdn, backing, at, fallback);
+        }
+
+        private (int Q, int K, int V, int Gate, int Beta) ReadSavedVerifyInputs(GraphProgramBuilder g, DeviceGdnState state, int kept, int inputs)
+        {
+            const long f = sizeof(float);
+            int dk = _headKDim, dv = _headVDim, vHeads = state.VHeads, rows = state.SavedInputRows;
+            int kHeads = (int)((state.Channels - (long)vHeads * dv) / (2L * dk));
+            long qkBytes = (long)rows * kHeads * dk * f, vBytes = (long)rows * vHeads * dv * f, gateBytes = (long)rows * vHeads * f;
+            int Region(long width, long heads, long offset) => g.Op(GraphOp.View, stackalloc[] { inputs },
+                stackalloc long[] { 4, width, heads, kept, 1, width * f, width * heads * f, width * heads * kept * f, offset });
+            return (Region(dk, kHeads, 0), Region(dk, kHeads, qkBytes), Region(dv, vHeads, 2 * qkBytes),
+                Region(1, vHeads, 2 * qkBytes + vBytes), Region(1, vHeads, 2 * qkBytes + vBytes + gateBytes));
         }
 
         /// <summary>Tests: commits run as their ops, not as a <see cref="GraphFusion.DeltaNetCommit"/> region.</summary>
@@ -338,12 +411,19 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>A family's host-side state settled by a verify that kept <paramref name="kept"/> of its
-        /// <paramref name="rows"/> (0: none, the state before the window stays).</summary>
-        protected virtual void CommitHostVerify(int kept, int rows) { }
+        /// <summary>Settle a family's host-side state after the active request kept part of a verify window.</summary>
+        protected virtual void CommitHostVerify(int kept, int rows)
+        {
+            foreach (RecurrentState state in ActiveRecurrentStates()) CommitHostVerifyState(state, kept);
+        }
+
+        /// <summary>Settle one host-side state after a verify kept <paramref name="kept"/> rows (0 keeps the prior state).</summary>
+        protected virtual void CommitHostVerifyState(RecurrentState state, int kept) { }
 
         /// <summary>What else the commit program copies for a layer's state (a family's extra histories).</summary>
         protected virtual void EmitCommitExtras(GraphProgramBuilder g, int layer, DeviceGdnState state, int kept, int rows) { }
+
+        protected virtual void AddResidentCommitExtras(List<ResidentF32StateCopy> copies, DeviceGdnState state, int kept) { }
 
         protected int GraphLeaf(GraphProgramBuilder g, Tensor t, params long[] ne)
             => g.Leaf(GraphLeafRole.State, GraphFormat.F32, ne, StateIdentity(t), t.Storage.ByteLength, handle: t);
@@ -378,6 +458,11 @@ namespace TensorSharp.Models
         internal bool? CudaGdnPrefillNormForTests { get; set; }
         internal bool? CudaGdnPackedRaggedPrefillForTests { get; set; }
         internal int PackedRaggedPrefillLayersForTests { get; private set; }
+        internal bool? CudaVerifyContiguousConvForTests { get; set; }
+        internal int VerifyContiguousConvLayersForTests { get; private set; }
+
+        private readonly bool _shareCudaGdnActivation = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION") == "1";
+        private readonly bool _cudaVerifyContiguousConv = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_CONTIGUOUS_CONV") == "1";
 
         protected override int EmitRecurrentMixer(GraphStep step, int layer, int normed)
         {
@@ -423,9 +508,27 @@ namespace TensorSharp.Models
             int proj = -1, qkvAll = -1, zAll = -1, betaAll = -1, alphaAll = -1;
             if (!isPacked)
             {
-                // Mixed formats stay separate. Adjacent GGUF pairs can share activation quantization for one decode row.
-                (qkvAll, zAll) = ProjectionPair(QkvGateName(layer), "attn_qkv.weight", "attn_gate.weight", channels, v);
-                (betaAll, alphaAll) = ProjectionPair(BetaAlphaName(layer), "ssm_beta.weight", "ssm_alpha.weight", vHeads, vHeads);
+                string qkvGate = QkvGateName(layer), betaAlpha = BetaAlphaName(layer);
+                // After pair packing, the Q5_K and Q8_0 projections still quantize the same row separately.
+                if (_shareCudaGdnActivation && this is Qwen4ExpRuntimeModel && _backend == BackendType.GgmlCuda
+                    && step.IsDecode && step.Rows == 1 && step.Sequences == 1 && !step.RecurrentSnapshots && step.Rank < 0
+                    && Mesh.IsSingleDevice && LayerSplitGroup == null && LayerPlacement == null && !AnyExpertLayerOffloaded()
+                    && StepAdapter == null && BonsaiHadamard == null && ProductTapPrefixesForTests == null
+                    && _quantWeights.TryGetValue(qkvGate, out var qkvScale) && qkvScale.Scale == 1.0f
+                    && _quantWeights.TryGetValue(betaAlpha, out var betaScale) && betaScale.Scale == 1.0f)
+                {
+                    step.BeginFused(GraphFusion.SharedGdnDecodeProjections,
+                        stackalloc[] { normed, step.Weight(qkvGate), step.Weight(betaAlpha) });
+                    int qkvProduct = step.MatMul(qkvGate, normed), betaProduct = step.MatMul(betaAlpha, normed);
+                    step.EndFused(stackalloc[] { qkvProduct, betaProduct });
+                    (qkvAll, zAll) = SplitProjection(qkvProduct, channels, v);
+                    (betaAll, alphaAll) = SplitProjection(betaProduct, vHeads, vHeads);
+                }
+                else
+                {
+                    (qkvAll, zAll) = ProjectionPair(qkvGate, "attn_qkv.weight", "attn_gate.weight", channels, v);
+                    (betaAll, alphaAll) = ProjectionPair(betaAlpha, "ssm_beta.weight", "ssm_alpha.weight", vHeads, vHeads);
+                }
             }
             else if (split)
             {
@@ -450,10 +553,12 @@ namespace TensorSharp.Models
                     return (step.MatMul(LayerName(layer, first), normed), step.MatMul(LayerName(layer, second), normed));
                 if (!step.IsDecode || step.RecurrentSnapshots || step.Rows != 1)
                     return (step.MatMulRows(name, 0, firstRows, normed), step.MatMulRows(name, firstRows, secondRows, normed));
-                int product = step.MatMul(name, normed);
-                return (step.View2(product, firstRows, 1, firstRows * f, 0),
-                    step.View2(product, secondRows, 1, secondRows * f, firstRows * f));
+                return SplitProjection(step.MatMul(name, normed), firstRows, secondRows);
             }
+
+            (int First, int Second) SplitProjection(int product, long firstRows, long secondRows)
+                => (step.View2(product, firstRows, 1, firstRows * f, 0),
+                    step.View2(product, secondRows, 1, secondRows * f, firstRows * f));
 
             // The beta sigmoid needs dense input. Copy the narrow block once, then take each sequence's rows from it.
             if (packedPrefill) betaAll = step.Cont(step.View2(proj, vHeads, step.Rows, nb1, (channels + v) * f));
@@ -568,8 +673,17 @@ namespace TensorSharp.Models
                 }
                 else
                 {
-                    // ggml_concat writes a contiguous result, so it reads the transposed view directly.
-                    convIn = step.Op(GraphOp.Concat, stackalloc[] { window, step.Transpose(qkv) }, stackalloc long[] { 0 });
+                    int channelsByTime = step.Transpose(qkv);
+                    // The tiled CUDA copy makes the narrow verify rows contiguous for ggml's contiguous concat kernel.
+                    if ((CudaVerifyContiguousConvForTests ?? _cudaVerifyContiguousConv)
+                        && this is Qwen4ExpRuntimeModel && _backend == BackendType.GgmlCuda
+                        && Mesh.IsSingleDevice && step.Rank < 0 && LayerPlacement == null && !AnyExpertLayerOffloaded()
+                        && step.Sequences == 1 && step.IsVerification && count is 3 or 5)
+                    {
+                        channelsByTime = step.Cont(channelsByTime);
+                        if (CudaVerifyContiguousConvForTests == true) VerifyContiguousConvLayersForTests++;
+                    }
+                    convIn = step.Op(GraphOp.Concat, stackalloc[] { window, channelsByTime }, stackalloc long[] { 0 });
                     conv = step.Op(GraphOp.Silu, step.Op(GraphOp.SsmConv, convIn, convW));
                 }
                 // Q, K, V as [head, heads, tokens, 1] views of the conv output; where the backend reads
@@ -617,7 +731,7 @@ namespace TensorSharp.Models
                     var state = (DeviceGdnState)step.SequenceState(s, layer);
                     operands[s] = Operands(s);
                     windows[s] = step.State(state.Conv, GraphFormat.F32, convRows, channels);
-                    if (state.EnsureSpecBuffers(step.Counts[s])) NoteGraphBindingsChanged();
+                    if (EnsureVerifyBuffers(state, step.Counts[s], step, s)) NoteGraphBindingsChanged();
                     histories[s] = HistoryView(state, step.Counts[s]);
                     saved &= state.WindowInPlace(step.Counts[s]) && state.SavedInputs != null;
                     if (saved) planes[s] = step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats);
@@ -701,11 +815,28 @@ namespace TensorSharp.Models
                 // The verify buffer binds before the recurrence, so an executor can write the window's result there in place.
                 int verify = -1, cap = 0;
                 bool inPlaceWindow = keep && viaBacking && state.WindowInPlace(count);
+                bool replayPrefix = keep && state.ReplaysVerifyPrefix;
                 if (keep)
                 {
-                    if (state.EnsureSpecBuffers(count)) NoteGraphBindingsChanged();
+                    if (EnsureVerifyBuffers(state, count, step, s)) NoteGraphBindingsChanged();
                     cap = state.SnapshotCapacity;
-                    if (!inPlaceWindow) verify = step.State(state.Verify, GraphFormat.F32, cap * (state.RowFloats + stateFloats));
+                    if (!inPlaceWindow && !replayPrefix) verify = step.State(state.Verify, GraphFormat.F32, cap * (state.RowFloats + stateFloats));
+                }
+                if (replayPrefix)
+                {
+                    int saved = step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats);
+                    long qkBytes = (long)cap * kHeads * dk * f, vBytes = (long)cap * v * f, gateBytes = (long)cap * vHeads * f;
+                    void Save(int source, long dim, long heads, long offset)
+                    {
+                        int target = step.View4(saved, dim, heads, count, 1,
+                            dim * f, dim * heads * f, dim * heads * count * f, offset);
+                        step.Effect(step.Op(GraphOp.Cpy, source, target));
+                    }
+                    Save(q4, dk, kHeads, 0);
+                    Save(k4, dk, kHeads, qkBytes);
+                    Save(v4, dv, vHeads, 2 * qkBytes);
+                    Save(g, 1, vHeads, 2 * qkBytes + vBytes);
+                    Save(beta, 1, vHeads, 2 * qkBytes + vBytes + gateBytes);
                 }
                 if (scans && inPlaceWindow)
                 {
@@ -722,7 +853,8 @@ namespace TensorSharp.Models
                     ? step.Op(GraphOp.GatedDeltaNet,
                         stackalloc[] { q4, k4, v4, g, beta, s4, step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats) },
                         stackalloc long[] { 0, state.BackingRows, 1 })
-                    : step.Op(GraphOp.GatedDeltaNet, stackalloc[] { q4, k4, v4, g, beta, s4 }, stackalloc long[] { keep ? count : 1 }));
+                    : step.Op(GraphOp.GatedDeltaNet, stackalloc[] { q4, k4, v4, g, beta, s4 },
+                        stackalloc long[] { replayPrefix ? 2 : keep ? count : 1 }));
 
                 // The sequence's recurrence's result on: its window's history, its gated output (together, the norm's operands:
                 // the norms are emitted as one region after every sequence's).
@@ -731,7 +863,7 @@ namespace TensorSharp.Models
                     int scores = prefillScans ? gdn : step.View2(gdn, v, count, v * f, 0);
                     if (keep)
                     {
-                        if (!inPlaceWindow)
+                        if (!inPlaceWindow && !replayPrefix)
                         {
                             long total = v * count + stateFloats * count;
                             int fallback = step.Op(GraphOp.Cpy, step.View2(gdn, total, 1, total * f, 0), step.View2(verify, total, 1, total * f, 0));

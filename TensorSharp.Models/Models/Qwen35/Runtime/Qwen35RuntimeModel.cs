@@ -490,8 +490,10 @@ namespace TensorSharp.Models
         {
             var executor = ExecutorFor(scope.Allocator);
             return new DeviceGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk,
-                WindowStateRows(executor), EnableLazyHostStateZero);
+                WindowStateRows(executor), EnableLazyHostStateZero, SavesVerifyInputsForReplay);
         }
+
+        protected virtual bool SavesVerifyInputsForReplay => false;
 
         /// <summary>An additional model opt-in to lazy zeroing of new recurrent host allocations.</summary>
         protected virtual bool EnableLazyHostStateZero => false;

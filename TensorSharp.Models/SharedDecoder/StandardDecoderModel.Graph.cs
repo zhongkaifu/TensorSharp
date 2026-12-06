@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 using TensorSharp.GGML;
 
@@ -326,8 +327,38 @@ namespace TensorSharp.Models
             public void Dispose() => Plan.Dispose();
         }
 
-        /// <summary>What a step returns besides advancing the caches.</summary>
-        private sealed class GraphRequest
+        private sealed record PackedPromptEmbedding(byte[] Data, int Format, int Rows);
+
+        private readonly bool _usePackedPromptEmbedding =
+            Environment.GetEnvironmentVariable("TS_PACKED_PROMPT_EMBEDDING") == "1";
+
+        /// <summary>Stage only the selected rows at their original bit width. The same device plan expands them and
+        /// consumes the resulting F32 embedding, so no device-resident copy of the entire vocabulary is required.</summary>
+        private unsafe PackedPromptEmbedding PreparePackedPromptEmbedding(int[] tokens)
+        {
+            if (!_usePackedPromptEmbedding || tokens.Length < 128 || !_mesh.IsSingleDevice || _rankGraphs || StepAdapter != null
+                || !_quantWeights.TryGetValue("token_embd.weight", out QuantizedWeight table) || !table.HasHostData
+                || table.Ne0 != Config.HiddenSize || table.HasBonsaiEmbeddingInverse
+                || GraphExecutor?.TakesPackedPromptEmbedding(table.GgmlType, table.Ne0) != true)
+                return null;
+            foreach (int token in tokens)
+                if (token < 0 || token >= table.Ne1)
+                    throw new ArgumentOutOfRangeException(nameof(tokens), "A token is outside the embedding table.");
+
+            long rowBytes = NativeDequant.RowSize(table.GgmlType, table.Ne0);
+            byte[] data = GC.AllocateUninitializedArray<byte>(checked((int)(rowBytes * tokens.Length)));
+            fixed (byte* destination = data)
+            {
+                nint host = table.Data, upload = (nint)destination;
+                Parallel.For(0, tokens.Length, row =>
+                    Buffer.MemoryCopy((byte*)host + tokens[row] * rowBytes, (byte*)upload + row * rowBytes, rowBytes, rowBytes));
+            }
+            BeginEmbeddingStep(tokens);
+            return new PackedPromptEmbedding(data, table.GgmlType, tokens.Length);
+        }
+
+        /// <summary>What a step receives and returns besides advancing the caches.</summary>
+        private sealed record GraphRequest
         {
             /// <summary>Logits of each sequence's last row, or of every row.</summary>
             public bool LastRowLogits { get; init; } = true;
@@ -369,6 +400,8 @@ namespace TensorSharp.Models
             /// the prompt entry points (<see cref="PromptStep"/>), never for a verify window, a re-forward of generated rows or
             /// a draft step.</summary>
             public bool PromptChunks { get; init; }
+            public bool BatchedTokenDecode { get; init; }
+            public PackedPromptEmbedding PackedEmbedding { get; init; }
 
             /// <summary>What the request changes in the emitted program (a streamed step's template key).</summary>
             public string Shape =>
@@ -377,16 +410,11 @@ namespace TensorSharp.Models
                 + (LogitRows != null ? ":l" + string.Join(".", LogitRows) : "") + (LastRowHidden ? ":h" : "")
                 + (FollowDraft == DraftFollow.None ? "" : $":f{(int)FollowDraft}{(DraftRows != null ? "e" : "")}")
                 + (FollowDFlash == null ? "" : $":df{FollowDFlash.Key}")
-                + (PromptChunks ? ":p" : "");
+                + (PromptChunks ? ":p" : "")
+                + (PackedEmbedding != null ? ":e" : "");
 
             /// <summary>This request with the DFlash rings' follow <paramref name="plan"/> (null: none).</summary>
-            public GraphRequest WithDFlashFollow(DFlashFollowPlan plan) => new()
-            {
-                LastRowLogits = LastRowLogits, AllRowLogits = AllRowLogits, GreedyIds = GreedyIds, Suppression = Suppression, LogitRows = LogitRows,
-                CaptureLayers = CaptureLayers, CaptureTail = CaptureTail, CaptureFinal = CaptureFinal, LastRowHidden = LastRowHidden, RecurrentSnapshots = RecurrentSnapshots,
-                PositionTable = PositionTable, FollowDraft = FollowDraft, DraftRows = DraftRows, FollowDFlash = plan,
-                PromptChunks = PromptChunks,
-            };
+            public GraphRequest WithDFlashFollow(DFlashFollowPlan plan) => this with { FollowDFlash = plan };
         }
 
         /// <summary>Whether a step of these per-sequence row <paramref name="counts"/> forwarding prompt tokens marks its
@@ -516,6 +544,8 @@ namespace TensorSharp.Models
             public int RingOwners;
             /// <summary>The storages the step reads and writes in place (each slot's caches and recurrent states), as kept.</summary>
             public object[] Bound;
+            /// <summary>The ordered ring bindings outside the trunk slots that a DFlash follow writes.</summary>
+            public DFlashFollowPlan FollowDFlash;
             /// <summary>The weights the step's adapter applied when it was traced (<see cref="ModelBase.StepLoraStamps"/>; null
             /// for base), stamped for the forward audit each time it runs again.</summary>
             public int[] LoraStamps;
@@ -529,14 +559,32 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>The kept decode step of each shape (a layer-split step keeps one a stage).</summary>
-        private readonly Dictionary<string, DecodeReplay> _decodeReplays = new(StringComparer.Ordinal);
+        /// <summary>The two most recent slot bindings of a decode shape, newest first. Alternating requests whose
+        /// slot buffers stay put can advance both plans without tracing again on each change.</summary>
+        private readonly Dictionary<string, List<DecodeReplay>> _decodeReplays = new(StringComparer.Ordinal);
+        internal bool SingleDecodeAffinityForTests { get; set; }
         private long _graphEpoch;   // bumped whenever cached graphs are dropped
 
-        private void KeepDecodeReplay(GraphStep step, CachedGraph graph, StepOutputs outputs, Slot[] slots, int[] starts,
-            int floor, string shape)
+        private DecodeReplay FindDecodeReplay(string shape, Slot[] slots, DFlashFollowPlan followDFlash)
         {
-            DropDecodeReplay(shape);
+            if (!_decodeReplays.TryGetValue(shape ?? "", out List<DecodeReplay> entries)) return null;
+            foreach (DecodeReplay replay in entries)
+            {
+                if (replay.Slots.Length != slots.Length) continue;
+                bool matches = true;
+                for (int s = 0; s < slots.Length && matches; s++)
+                    matches = ReferenceEquals(replay.K[s], slots[s].K) && ReferenceEquals(replay.V[s], slots[s].V)
+                        && ReferenceEquals(replay.Recurrent[s], slots[s].Recurrent);
+                if (matches && DFlashFollowPlan.SameBindings(replay.FollowDFlash, followDFlash)) return replay;
+            }
+            return null;
+        }
+
+        private DecodeReplay KeepDecodeReplay(GraphStep step, CachedGraph graph, StepOutputs outputs, Slot[] slots, int[] starts,
+            int floor, string shape, DFlashFollowPlan followDFlash)
+        {
+            DecodeReplay previous = FindDecodeReplay(shape, slots, followDFlash);
+            if (previous != null) DropDecodeReplay(previous);
             step.OwnPositions();
             int n = slots.Length;
             var r = new DecodeReplay
@@ -545,6 +593,7 @@ namespace TensorSharp.Models
                 K = new Tensor[n][][], V = new Tensor[n][][], Recurrent = new RecurrentState[n][][], Capacity = new int[n], RopeDelta = new int[n],
                 Starts = (int[])starts.Clone(), Floor = floor, Floors = (int[])step.AttentionFloors?.Clone(), Shape = shape, Epoch = _graphEpoch,
                 Bindings = System.Threading.Interlocked.Read(ref RecurrentState.BindingChanges), LoraStamps = StepLoraStamps(),
+                FollowDFlash = followDFlash,
             };
             for (int s = 0; s < n; s++)
             {
@@ -557,7 +606,12 @@ namespace TensorSharp.Models
             r.Stamp = BindingStamp(r.Recurrent);
             r.Bound = BoundStorages(slots);
             if (n == 1 && slots[0].DraftRing) r.RingOwners = slots[0].DraftRingOwners;
-            _decodeReplays[shape ?? ""] = r;
+            string key = shape ?? "";
+            if (!_decodeReplays.TryGetValue(key, out List<DecodeReplay> entries))
+                _decodeReplays.Add(key, entries = new List<DecodeReplay>(2));
+            entries.Insert(0, r);
+            if (entries.Count > (SingleDecodeAffinityForTests ? 1 : 2)) DropDecodeReplay(entries[^1]);
+            return r;
         }
 
         /// <summary>
@@ -588,11 +642,12 @@ namespace TensorSharp.Models
 
         private void DropDecodeReplay()
         {
-            foreach (DecodeReplay r in _decodeReplays.Values)
-            {
-                r.DisposeCapture();
-                r.Step.Dispose();
-            }
+            foreach (List<DecodeReplay> entries in _decodeReplays.Values)
+                foreach (DecodeReplay r in entries)
+                {
+                    r.DisposeCapture();
+                    r.Step.Dispose();
+                }
             _decodeReplays.Clear();
             DisposeParkedRecordings();
         }
@@ -612,11 +667,12 @@ namespace TensorSharp.Models
                     if ((k != null && ReferenceEquals(ks[s], k)) || (recurrent != null && ReferenceEquals(rs[s], recurrent))) return true;
                 return false;
             }
-            List<string> drop = null;
-            foreach (var (shape, r) in _decodeReplays)
-                if (Binds(r.K, r.Recurrent)) (drop ??= new List<string>()).Add(shape);
+            List<DecodeReplay> drop = null;
+            foreach (List<DecodeReplay> entries in _decodeReplays.Values)
+                foreach (DecodeReplay r in entries)
+                    if (Binds(r.K, r.Recurrent)) (drop ??= new List<DecodeReplay>()).Add(r);
             if (drop != null)
-                foreach (string shape in drop) DropDecodeReplay(shape, park);
+                foreach (DecodeReplay replay in drop) DropDecodeReplay(replay, park);
             foreach (int stage in new List<int>(_rankedReplays.Keys))
                 if (Binds(_rankedReplays[stage].K, _rankedReplays[stage].Recurrent)) DropRankedReplay(stage);
         }
@@ -632,12 +688,13 @@ namespace TensorSharp.Models
                 _capturesDroppedReported = true;
                 Console.Error.WriteLine($"[{Config.Architecture}] the device could not hold another recorded step: the recordings were dropped (their steps run unrecorded until they record again).");
             }
-            foreach (DecodeReplay r in _decodeReplays.Values)
-                if (r.Capture != null)
-                {
-                    r.DisposeCapture();
-                    r.Advances = 0;
-                }
+            foreach (List<DecodeReplay> entries in _decodeReplays.Values)
+                foreach (DecodeReplay r in entries)
+                    if (r.Capture != null)
+                    {
+                        r.DisposeCapture();
+                        r.Advances = 0;
+                    }
             DisposeParkedRecordings();
         }
 
@@ -647,14 +704,21 @@ namespace TensorSharp.Models
             var shapes = new List<string>();
             foreach (string shape in _decodeReplays.Keys)
                 if (shape.EndsWith(key, StringComparison.Ordinal)) shapes.Add(shape);
-            foreach (string shape in shapes) DropDecodeReplay(shape, park: false);
+            foreach (string shape in shapes)
+            {
+                List<DecodeReplay> entries = _decodeReplays[shape];
+                while (entries.Count > 0) DropDecodeReplay(entries[^1], park: false);
+            }
         }
 
-        /// <summary>Drop the kept step of <paramref name="shape"/>; its recording parks (<see cref="_parkedRecordings"/>) unless
+        /// <summary>Drop the kept step <paramref name="r"/>; its recording parks (<see cref="_parkedRecordings"/>) unless
         /// what it binds changed (<paramref name="park"/> false).</summary>
-        private void DropDecodeReplay(string shape, bool park = true)
+        private void DropDecodeReplay(DecodeReplay r, bool park = true)
         {
-            if (!_decodeReplays.Remove(shape ?? "", out DecodeReplay r)) return;
+            string key = r.Shape ?? "";
+            List<DecodeReplay> entries = _decodeReplays[key];
+            entries.Remove(r);
+            if (entries.Count == 0) _decodeReplays.Remove(key);
             if (park) ParkOrDisposeCapture(r);
             else DisposeRecording(r.DisposeCapture);
             r.Step.Dispose();
@@ -667,6 +731,7 @@ namespace TensorSharp.Models
             public Tensor[] Outputs;
             public object[] Bound;
             public (ulong, ulong) Structure;
+            public DFlashFollowPlan FollowDFlash;
 
             public void Dispose()
             {
@@ -708,6 +773,7 @@ namespace TensorSharp.Models
                 _parkedRecordings[r.Signature] = new ParkedRecording
                 {
                     Capture = r.Capture, Outputs = r.CaptureOutputs, Bound = r.Bound, Structure = r.Structure,
+                    FollowDFlash = r.FollowDFlash,
                 };
                 _parkedLru.AddFirst(r.Signature);
                 r.Capture = null;
@@ -781,6 +847,23 @@ namespace TensorSharp.Models
             if (drop != null) foreach (var signature in drop) DisposeParked(signature);
         }
 
+        /// <summary>A followed ring is about to be freed. The replay and recording also bind it outside their trunk slots.</summary>
+        private void ForgetDFlashFollowGraphsOf(Tensor[] ringK)
+        {
+            List<DecodeReplay> replays = null;
+            foreach (List<DecodeReplay> entries in _decodeReplays.Values)
+                foreach (DecodeReplay replay in entries)
+                    if (replay.FollowDFlash?.BindsRing(ringK) == true) (replays ??= new()).Add(replay);
+            if (replays != null)
+                foreach (DecodeReplay replay in replays) DropDecodeReplay(replay, park: false);
+
+            List<(ulong, ulong)> recordings = null;
+            foreach (var (signature, recording) in _parkedRecordings)
+                if (recording.FollowDFlash?.BindsRing(ringK) == true) (recordings ??= new()).Add(signature);
+            if (recordings != null)
+                foreach (var signature in recordings) DisposeParked(signature);
+        }
+
         /// <summary>Whether cached plans bind their state leaves by object identity (GraphIdentity), which a freed tensor never
         /// has again; an executor that binds host addresses can see a freed buffer's address come back.</summary>
         private bool GraphsKeyedByIdentity => GraphExecutor != null && !GraphExecutor.Capabilities.BindsHostPointers;
@@ -835,25 +918,27 @@ namespace TensorSharp.Models
         /// A traced decode step whose plan has a parked recording over the same slot: kept as its shape's step with that
         /// recording, and run as it (no eager run, no recording). False leaves the step to the caller, nothing run.
         /// </summary>
-        private bool TryRunParked(GraphStep step, CachedGraph graph, StepOutputs outputs, Slot[] slots, int[] starts, int floor, string shape)
+        private bool TryRunParked(GraphStep step, CachedGraph graph, StepOutputs outputs, Slot[] slots, int[] starts, int floor,
+            string shape, DFlashFollowPlan followDFlash)
         {
             // The shape's kept step of this plan (a draft step back a position after a rejection) parks its recording first.
-            if (_decodeReplays.TryGetValue(shape ?? "", out DecodeReplay current) && current.Signature == step.Signature)
-                DropDecodeReplay(shape);
+            DecodeReplay current = FindDecodeReplay(shape, slots, followDFlash);
+            if (current != null && current.Signature == step.Signature)
+                DropDecodeReplay(current);
             ParkedRecording p;
             if (_parkedRecordings.Remove(step.Signature, out p))
             {
                 _parkedLru.Remove(step.Signature);
-                if (!SameBound(p.Bound, slots))
+                if (!SameBound(p.Bound, slots) || !DFlashFollowPlan.SameBindings(p.FollowDFlash, followDFlash))
                 {
                     p.Dispose();
                     return false;
                 }
             }
-            else if ((p = TakeRelocated(step, slots)) == null)
+            // Relocation keeps the destination trunk slot alive; a follow also writes the drafter's rings.
+            else if (followDFlash != null || (p = TakeRelocated(step, slots)) == null)
                 return false;
-            KeepDecodeReplay(step, graph, outputs, slots, starts, floor, shape);
-            DecodeReplay r = _decodeReplays[shape ?? ""];
+            DecodeReplay r = KeepDecodeReplay(step, graph, outputs, slots, starts, floor, shape, followDFlash);
             r.Capture = p.Capture;
             r.CaptureOutputs = p.Outputs;
             r.Advances = 1;
@@ -875,7 +960,7 @@ namespace TensorSharp.Models
             bool any = false;
             // The least recently parked first: the most recent is likelier to serve its own slot again.
             for (LinkedListNode<(ulong, ulong)> n = _parkedLru.Last; n != null; n = n.Previous)
-                if (_parkedRecordings[n.Value].Structure == step.StructuralSignature)
+                if (_parkedRecordings[n.Value] is { FollowDFlash: null } recording && recording.Structure == step.StructuralSignature)
                 {
                     found = n.Value;
                     any = true;
@@ -1087,6 +1172,7 @@ namespace TensorSharp.Models
                         sequences[s] = own;
                         written.AddRange(own);
                     }
+                    r.FollowDFlash?.AddWrittenTensors(written);
                     bool recorded = r.Capture.CaptureAndLaunch(() => r.Step.Run(cached.Plan), attends, writeRows, sequences, written);
                     if (!recorded)
                     {
@@ -1188,12 +1274,12 @@ namespace TensorSharp.Models
         /// rewritten in place (positions, write rows, masks, the embedded rows); the cached graph's signature is the
         /// one the trace would compute. A trace was ~2% of a decode step (Qwen3.6-35B-A3B on an M5 Pro: 0.28 of 15 ms).
         /// </summary>
-        private bool TryAdvanceDecode(Slot[] slots, int[] starts, int floor, int[] floors, string shape, Tensor[] hidden,
+        private bool TryAdvanceDecode(Slot[] slots, int[] starts, int floor, int[] floors, string shape, Tensor[] hidden, DFlashFollowPlan followDFlash,
             out CachedGraph graph, out StepOutputs outputs)
         {
             graph = null;
             outputs = default;
-            DecodeReplay r = _decodeReplays.GetValueOrDefault(shape ?? "");
+            DecodeReplay r = FindDecodeReplay(shape, slots, followDFlash);
             if (r == null || r.Epoch != _graphEpoch || r.Floor != floor || !SameFloors(r.Floors, floors) || r.Shape != shape
                 || r.Slots.Length != slots.Length)
                 return false;
@@ -1203,7 +1289,7 @@ namespace TensorSharp.Models
             bool ring = Array.TrueForAll(slots, slot => slot.DraftRing);
             if (!ring && BindingsChanged(r.Bindings, r.Stamp, r.Recurrent))
             {
-                DropDecodeReplay(shape, park: false);
+                DropDecodeReplay(r, park: false);
                 return false;
             }
             // Every sequence moves on by its own positions: one for decode steps, a verify window's accepted rows and one (a
@@ -1222,7 +1308,7 @@ namespace TensorSharp.Models
             }
             if (!SameBound(r.Bound, slots))
             {
-                DropDecodeReplay(shape, park: false);
+                DropDecodeReplay(r, park: false);
                 return false;
             }
             // A step over the ring runs at a position behind its last one too (a new request's on the model's ring: the step,
@@ -1231,10 +1317,16 @@ namespace TensorSharp.Models
             if (!_graphCache.TryGetValue(r.Signature, out CachedGraph cached) || !ReferenceEquals(cached, r.Graph)
                 || !(rebase ? r.Step.TryRebase(hidden, starts) : r.Step.TryAdvance(hidden, deltas)))
             {
-                DropDecodeReplay(shape);
+                DropDecodeReplay(r);
                 return false;
             }
             Array.Copy(starts, r.Starts, starts.Length);
+            List<DecodeReplay> entries = _decodeReplays[shape ?? ""];
+            if (!ReferenceEquals(entries[0], r))
+            {
+                entries.Remove(r);
+                entries.Insert(0, r);
+            }
             _graphLru.Remove(r.Signature);
             _graphLru.AddFirst(r.Signature);
             if (ring && slots.Length == 1 && r.RingOwners != slots[0].DraftRingOwners)
@@ -1374,7 +1466,8 @@ namespace TensorSharp.Models
         /// step forwards prompt tokens (<see cref="GraphRequest.PromptChunks"/>, <see cref="MarksPromptChunks"/>).</summary>
         private bool TryRunGraph(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             bool wantLogits, out float[][] logits, float[][] lastHidden, int[] positionTable = null, DraftFollow follow = DraftFollow.None,
-            float[] draftRows = null, DFlashFollowPlan dflash = null, bool prompt = false, bool slotOwnedLogits = false)
+            float[] draftRows = null, DFlashFollowPlan dflash = null, bool prompt = false, bool slotOwnedLogits = false,
+            PackedPromptEmbedding packedEmbedding = null)
         {
             logits = null;
             bool greedy = wantLogits && _greedyLastRows && GraphGreedyIds;
@@ -1392,6 +1485,11 @@ namespace TensorSharp.Models
                 LastRowLogits = wantLogits, GreedyIds = greedy, Suppression = greedy ? _greedySuppressed : null, LogitRows = logitRows,
                 PositionTable = positionTable, FollowDraft = follow, DraftRows = draftRows,
                 FollowDFlash = dflash, LastRowHidden = wantHidden, PromptChunks = MarksPromptChunks(prompt, counts),
+                // The slot forward also serves prompt tails, which use the same decode-shaped graph for one row.
+                BatchedTokenDecode = wantLogits && follow == DraftFollow.None && dflash == null && positionTable == null
+                    && counts.Length >= 2 && Array.TrueForAll(counts, static count => count == 1)
+                    && Array.TrueForAll(starts, static start => start > 0),
+                PackedEmbedding = packedEmbedding,
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, starts, request, out GraphResult result))
                 return false;
@@ -1477,16 +1575,37 @@ namespace TensorSharp.Models
                 return false;
             }
 
-            int rows = (int)hidden.Sizes[0];
-            bool replayable = true;
+            int rows = request.PackedEmbedding?.Rows ?? (int)hidden.Sizes[0];
+            bool replayable = request.PackedEmbedding == null;
             foreach (int c in counts) replayable &= c <= SmallChunkRows;
             if (_mesh.Stages > 1)
                 return TryRunStagedGraphStep(hidden, slots, first, counts, starts, request, replayable, out result);
             if (_rankGraphs)
                 return TryRunRankedGraphStep(hidden, null, slots, first, counts, starts, request, WholeStack, out result);
-            CachedGraph graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
-                step => EmitStep(step, hidden, request), out StepOutputs outputs, out bool owned, shape: request.Shape,
-                advanceHidden: request.PositionTable == null ? hidden : null);
+            CachedGraph graph;
+            StepOutputs outputs;
+            bool owned;
+            try
+            {
+                graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
+                    step => EmitStep(step, hidden, request), out outputs, out owned, shape: request.Shape,
+                    advanceHidden: request.PositionTable == null ? hidden : null, followDFlash: request.FollowDFlash,
+                    batchedTokenDecode: request.BatchedTokenDecode);
+            }
+            catch (InvalidOperationException ex) when (request.PackedEmbedding != null && IsGraphAllocationFailure(ex))
+            {
+                // Expansion adds a temporary tensor to the device plan. If its compute buffer does not fit,
+                // retry the same step with the ordinary F32 input. The failed allocation wrote no state.
+                FreeGraphMemory();
+                graph = null;
+                outputs = default;
+                owned = false;
+            }
+            if (graph == null && request.PackedEmbedding != null)
+            {
+                using Tensor fallback = Embedding(StepTokens);
+                return TryRunGraphStep(fallback, slots, first, counts, starts, request with { PackedEmbedding = null }, out result);
+            }
             if (graph == null) return false;
             CountDeviceRoutes(graph, outputs);
             HandOverDeviceRoutes(graph, outputs, starts, counts);
@@ -1563,7 +1682,8 @@ namespace TensorSharp.Models
                     CachedGraph graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
                         step => EmitStep(step, stageInput, request, from, to, last, stageCarry), out StepOutputs outputs, out bool owned,
                         shape: $"{request.Shape}|stage{s}", advanceHidden: request.PositionTable == null ? stageInput : null,
-                        advanceInputs: request.PositionTable == null && stageCarry != null ? new[] { stageInput, stageCarry } : null);
+                        advanceInputs: request.PositionTable == null && stageCarry != null ? new[] { stageInput, stageCarry } : null,
+                        followDFlash: request.FollowDFlash);
                     if (graph == null)
                     {
                         if (s == 0) return false;
@@ -1772,21 +1892,22 @@ namespace TensorSharp.Models
         private protected CachedGraph RunTraced(int rows, Slot[] slots, int[] first, int[] counts, int[] starts, bool replayable,
             bool snapshots, int attentionFloor, Func<GraphStep, StepOutputs> emit, out StepOutputs outputs, out bool owned,
             bool deviceOutputs = false, string shape = null, Tensor advanceHidden = null, Tensor[] advanceInputs = null,
-            int[] attentionFloors = null)
+            int[] attentionFloors = null, DFlashFollowPlan followDFlash = null, bool batchedTokenDecode = false)
         {
             // The rows from each start on are written: the checkpoints sharing them past it go first (StandardDecoderModel.RowShares.cs).
             PrepareWrites(slots, starts);
             // A drafter's steps (IGraphExecutor.Drafting): its proposals are verified, so its products may take kernels whose
             // last bits vary (the direct engines ran their drafters' Q4_K products on the int8 tensor cores).
             using (GraphExecutor.EnterRun(new GraphRunContext(
-                       Drafting: shape != null && shape.StartsWith(DraftShapePrefix, StringComparison.Ordinal), StepSequences: counts.Length)))
+                       Drafting: shape != null && shape.StartsWith(DraftShapePrefix, StringComparison.Ordinal), StepSequences: counts.Length)
+                   { BatchedTokenDecode = batchedTokenDecode }))
                 return RunTracedAs(rows, slots, first, counts, starts, replayable, snapshots, attentionFloor, emit, out outputs, out owned,
-                    deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors);
+                    deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash);
         }
 
         private CachedGraph RunTracedAs(int rows, Slot[] slots, int[] first, int[] counts, int[] starts, bool replayable,
             bool snapshots, int attentionFloor, Func<GraphStep, StepOutputs> emit, out StepOutputs outputs, out bool owned,
-            bool deviceOutputs, string shape, Tensor advanceHidden, Tensor[] advanceInputs, int[] attentionFloors)
+            bool deviceOutputs, string shape, Tensor advanceHidden, Tensor[] advanceInputs, int[] attentionFloors, DFlashFollowPlan followDFlash)
         {
             GraphStep step = null;
             CachedGraph graph = null;
@@ -1802,7 +1923,8 @@ namespace TensorSharp.Models
                 && counts[0] <= MaxAdvancedWindowRows && Array.TrueForAll(counts, c => c == counts[0]) && (counts[0] > 1 || !snapshots);
             string replayShape = advance && (counts[0] > 1 || snapshots) ? $"{shape}|w{counts[0]}|{(snapshots ? "s" : "")}" : shape;
             if (StepAdapter != null) replayShape += StepLoraKey;
-            if (advance && TryAdvanceDecode(slots, starts, attentionFloor, attentionFloors, replayShape, advancing, out graph, out outputs))
+            if (advance && TryAdvanceDecode(slots, starts, attentionFloor, attentionFloors, replayShape, advancing, followDFlash,
+                    out graph, out outputs))
                 return graph;
             try
             {
@@ -1888,7 +2010,7 @@ namespace TensorSharp.Models
 
                 // A decode step whose plan an earlier request recorded over this slot replays that recording.
                 if (advance && !owned && step.Advanceable && (_parkedRecordings.Count > 0 || _decodeReplays.ContainsKey(replayShape ?? ""))
-                    && TryRunParked(step, graph, outputs, slots, starts, attentionFloor, replayShape))
+                    && TryRunParked(step, graph, outputs, slots, starts, attentionFloor, replayShape, followDFlash))
                 {
                     step = null;   // the kept step owns it now
                     GraphRuns++;
@@ -1901,8 +2023,7 @@ namespace TensorSharp.Models
                 // request starts and every 256 positions one more step (~1.5% of a Qwen3.8 Flash Next MTP reply on an A40).
                 if (advance && !owned && step.Advanceable && kind == null && GraphExecutor is IDecodeCaptureExecutor)
                 {
-                    KeepDecodeReplay(step, graph, outputs, slots, starts, attentionFloor, replayShape);
-                    DecodeReplay kept = _decodeReplays[replayShape ?? ""];
+                    DecodeReplay kept = KeepDecodeReplay(step, graph, outputs, slots, starts, attentionFloor, replayShape, followDFlash);
                     step = null;   // the kept step owns it now
                     if (!TryRunRecorded(kept, graph, slots, starts)) RunUnrecorded(kept, graph);
                     GraphRuns++;
@@ -1920,7 +2041,7 @@ namespace TensorSharp.Models
                 foreach (Slot slot in slots) slot.DeviceDirty = true;
                 if (advance && !owned && step.Advanceable)
                 {
-                    KeepDecodeReplay(step, graph, outputs, slots, starts, attentionFloor, replayShape);
+                    KeepDecodeReplay(step, graph, outputs, slots, starts, attentionFloor, replayShape, followDFlash);
                     step = null;   // the replay owns it now
                 }
                 return graph;
@@ -2048,7 +2169,19 @@ namespace TensorSharp.Models
             int n = step.Sequences, rows = step.Rows, hiddenSize = Config.HiddenSize, width = StreamWidth;
             var outputs = new StepOutputs { Logits = -1, Final = -1, Hidden = -1 };
             // The first stage widens the embedded rows into the residual stream; later stages receive it.
-            int embedded = from == 0 ? step.HiddenInput(hidden, hiddenSize, rows) : -1;
+            int embedded = -1;
+            if (from == 0)
+            {
+                if (request.PackedEmbedding is { } packed)
+                {
+                    int input = step.InputQuantizedRows(packed.Data, packed.Format, hiddenSize, rows);
+                    var indices = new int[rows];
+                    for (int i = 0; i < rows; i++) indices[i] = i;
+                    embedded = step.Op(GraphOp.GetRows, input, step.ConstantInputI32(indices, rows));
+                }
+                else
+                    embedded = step.HiddenInput(hidden, hiddenSize, rows);
+            }
             int h = from == 0 ? EmitStreamInput(step, embedded) : step.HiddenInput(hidden, width, rows);
             // A later stage takes what the family carries beside the stream (Gemma 4's per-layer embeddings).
             if (from > 0 && StageCarryWidth > 0)
@@ -2432,9 +2565,19 @@ namespace TensorSharp.Models
         private int GreedyHead(GraphStep step, int logits, GraphRequest request)
         {
             if (request.Suppression is not { } suppression)
+            {
+                if (request.LogitRows == null && TryEmitUnmaskedGreedyHead(step, logits, out int screened))
+                    return screened;
                 return step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { 1, 1 });
+            }
             step.Mix(unchecked((long)suppression.Digest));
             return step.Op(GraphOp.TopK, stackalloc[] { logits, step.ConstantInputF32(suppression.Mask, Config.VocabSize) }, stackalloc long[] { 1, 1 });
+        }
+
+        protected virtual bool TryEmitUnmaskedGreedyHead(GraphStep step, int logits, out int ids)
+        {
+            ids = -1;
+            return false;
         }
 
         /// <summary>What one per-rank step traces on a stage's tensor-parallel group: decoder layers [<see cref="From"/>,
@@ -3579,7 +3722,7 @@ namespace TensorSharp.Models
             for (int s = 0; together && s < n; s++)
                 together = Indexed(step.Counts[s]) && !RingWrapped(layer, step.Starts[s], step.Counts[s])
                     && !(step.PromptChunks && step.Counts[s] > SmallChunkRows);
-            if (together) step.BeginFused(GraphFusion.SequenceAttentions, stackalloc[] { q, k, v });
+            if (together) step.BeginFused(GraphFusion.SequenceAttentions, preps ? stackalloc[] { q } : stackalloc[] { q, k, v });
             for (int s = 0; s < n; s++)
             {
                 int count = step.Counts[s], start = step.Starts[s];
@@ -3588,8 +3731,9 @@ namespace TensorSharp.Models
                 // This sequence's rows are a prompt chunk (a mixed step marks only its prompt sequences' attention).
                 bool promptChunk = step.PromptChunks && count > SmallChunkRows;
                 int qs = n == 1 ? q : step.View3(q, d, heads, count, d * f, d * heads * f, firstRow * d * heads * f);
-                int ks = n == 1 ? k : step.View3(k, d, kvHeads, count, d * f, d * kvHeads * f, firstRow * d * kvHeads * f);
-                int vs = n == 1 ? v : step.View3(v, dv, kvHeads, count, dv * f, dv * kvHeads * f, firstRow * dv * kvHeads * f);
+                // The multi-sequence prep already stored these rows. Its only graph result is q.
+                int ks = preps ? -1 : n == 1 ? k : step.View3(k, d, kvHeads, count, d * f, d * kvHeads * f, firstRow * d * kvHeads * f);
+                int vs = preps ? -1 : n == 1 ? v : step.View3(v, dv, kvHeads, count, dv * f, dv * kvHeads * f, firstRow * dv * kvHeads * f);
                 // Under a prep region the queries are read past its end only (its result): their view follows it.
                 int qPerm = prep ? -1 : step.Permute(qs, 0, 2, 1, 3);
                 // [d, heads, count] -> [d, count, heads]; one row is the same bytes either way. Rows written by index are read
@@ -3599,8 +3743,12 @@ namespace TensorSharp.Models
                 // (FreshRowViews; not past a ring's first lap, whose runs address the rows' contiguous copies).
                 bool wrapped = RingWrapped(layer, start, count);
                 bool indexedRows = Indexed(count) || (freshViews && !wrapped);
-                int kFresh = count == 1 ? step.Reshape(ks, d, 1, kvHeads) : indexedRows ? step.Permute(ks, 0, 2, 1, 3) : step.Cont(step.Permute(ks, 0, 2, 1, 3));
-                int vFresh = count == 1 ? step.Reshape(vs, dv, 1, kvHeads) : indexedRows ? step.Permute(vs, 0, 2, 1, 3) : step.Cont(step.Permute(vs, 0, 2, 1, 3));
+                int kFresh = -1, vFresh = -1;
+                if (!preps)
+                {
+                    kFresh = count == 1 ? step.Reshape(ks, d, 1, kvHeads) : indexedRows ? step.Permute(ks, 0, 2, 1, 3) : step.Cont(step.Permute(ks, 0, 2, 1, 3));
+                    vFresh = count == 1 ? step.Reshape(vs, dv, 1, kvHeads) : indexedRows ? step.Permute(vs, 0, 2, 1, 3) : step.Cont(step.Permute(vs, 0, 2, 1, 3));
+                }
 
                 // The layer's cells: a sliding-window layer's ring (StandardDecoderModel.SlidingRings.cs) holds at most its own.
                 int cap = CacheCells(layer, slot.Capacity);
@@ -4207,8 +4355,15 @@ namespace TensorSharp.Models
                 int act = step.Op(GraphOp.SwigluSplit, gate, up);                                            // [ff, K, rows]
                 int down = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, selected); // [hidden, K, rows]
                 int scales = scaled ? GetRoutedExpertScales(step, p + "ffn_down_exps.scale", selected, k, rows, logits) : -1;
+                // The MMVQ path matches the ordinary CUDA decode reduction. Other placements
+                // and steps retain the original graph, including the separate per-expert scales.
+                bool residentCudaDecode = _backend == BackendType.GgmlCuda && step.IsDecode && !step.RecurrentSnapshots
+                    && rows == step.Sequences && rows is >= 1 and <= 2 && hidden == 2048 && k == 8 && !scaled
+                    && Mesh.IsSingleDevice && step.Rank < 0 && LayerSplitGroup == null && LayerPlacement == null
+                    && !AnyExpertLayerOffloaded();
                 step.BeginFused(GraphFusion.MoeWeightedReduce, scales >= 0
-                    ? stackalloc[] { down, weights, scales } : stackalloc[] { down, weights });
+                    ? stackalloc[] { down, weights, scales } : stackalloc[] { down, weights },
+                    residentCudaDecode ? stackalloc long[] { 1 } : default);
                 if (scales >= 0) down = step.Op(GraphOp.Mul, down, scales);
                 down = step.Op(GraphOp.Mul, down, weights);
                 long rowBytes = hidden * 4L;
@@ -4620,6 +4775,8 @@ namespace TensorSharp.Models
             internal bool PromptChunks { get; set; }
             /// <summary>Keep the recurrent state after every row (a verify window).</summary>
             public bool RecurrentSnapshots { get; }
+            /// <summary>A verify window, excluding short prompt chunks that also save recurrent states.</summary>
+            public bool IsVerification => RecurrentSnapshots && !_m._promptScope;
             /// <summary>Cache rows below this are masked out (a draft layer that resumed after a gap).</summary>
             public int AttentionFloor { get; init; }
             /// <summary>Each sequence's floor in place of <see cref="AttentionFloor"/> (a batched draft step's lanes, whose

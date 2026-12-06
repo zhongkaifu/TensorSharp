@@ -70,6 +70,8 @@ public partial class QuantizedWeight
             GgmlBonsai.UnregisterWeight(key);
     }
 
+    internal bool HasBonsaiEmbeddingInverse => _bonsaiInverse;
+
     internal void InverseBonsaiEmbeddingRow(Span<float> row)
     {
         if (_bonsaiInverse)

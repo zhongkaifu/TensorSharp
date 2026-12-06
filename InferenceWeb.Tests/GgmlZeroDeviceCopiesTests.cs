@@ -8,6 +8,7 @@ using System;
 using System.Runtime.InteropServices;
 using TensorSharp;
 using TensorSharp.GGML;
+using TensorSharp.Graph;
 
 namespace InferenceWeb.Tests;
 
@@ -24,6 +25,42 @@ public sealed class GgmlZeroDeviceCopiesTests
 
     [GgmlFact(BackendType.GgmlVulkan)]
     public void VulkanSlicesOfASharedBufferBehaveAsSeparateCopies() => Verify(GgmlBackendType.Vulkan);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ResidentStateCopiesValidateTheEntireBatchBeforeWriting()
+    {
+        var allocator = new GgmlAllocator(new GgmlContext([0], GgmlBackendType.Cuda), 0);
+        using var source = new Tensor(allocator, DType.Float32, 16);
+        using var target = new Tensor(allocator, DType.Float32, 16);
+        using var absent = new Tensor(allocator, DType.Float32, 16);
+        const int bytes = 16 * sizeof(float);
+        IntPtr sourceKey = TensorComputePrimitives.GetStoragePointer(source);
+        IntPtr targetKey = TensorComputePrimitives.GetStoragePointer(target);
+        IntPtr absentKey = TensorComputePrimitives.GetStoragePointer(absent);
+        IHostStateGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Cuda);
+
+        Assert.True(GgmlBasicOps.ZeroDeviceCopies([sourceKey, targetKey], [bytes, bytes]));
+        for (int i = 0; i < bytes; i++) Marshal.WriteByte(sourceKey, i, (byte)(i + 1));
+        GgmlBasicOps.UploadHostBufferRanges(sourceKey, [0L], [bytes]);
+        var copy = new ResidentF32StateCopy(source, target, 4, 8, 8, 3, 16, 12);
+        Assert.False(executor.TryCopyResidentF32State([copy, copy with { Target = absent }]));
+        Assert.Equal(0L, GgmlBasicOps.CachedBufferBytes(absentKey));
+        Assert.False(executor.TryCopyResidentF32State([copy, copy with { TargetOffset = 12 }]));
+        GgmlBasicOps.SyncHostBufferRanges(targetKey, [0L], [bytes]);
+        AssertBytes(targetKey, bytes, _ => 0, "a declined batch changed the first destination");
+
+        Fill(targetKey, bytes, 0xAA);
+        Assert.True(executor.TryCopyResidentF32State([copy]));
+        AssertBytes(targetKey, bytes, _ => 0xAA, "the copy changed host memory before synchronization");
+        GgmlBasicOps.SyncHostBufferRanges(targetKey, [0L], [bytes]);
+        AssertBytes(targetKey, bytes, i => i switch
+        {
+            >= 8 and < 16 => (byte)(i - 3),
+            >= 20 and < 28 => (byte)(i + 1),
+            >= 32 and < 40 => (byte)(i + 5),
+            _ => 0,
+        }, "the strided device copy changed the wrong bytes");
+    }
 
     private static void Verify(GgmlBackendType backend)
     {

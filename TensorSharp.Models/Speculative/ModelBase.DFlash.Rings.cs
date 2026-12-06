@@ -54,8 +54,8 @@ namespace TensorSharp.Models
             /// (<see cref="KeepDFlashRing"/>); null when it keeps none. Only a ring no request holds keeps one.</summary>
             public string KeptFor;
             public long LastUsed;
-            /// <summary>A fused inject failed for the request on this ring: its context is incomplete, and the request
-            /// decodes without drafts (ModelBase.DFlash.cs, DFlashEncodeAndInject). Cleared when the ring changes hands.</summary>
+            /// <summary>A drafter allocation or inject failed for the request on this ring. The request decodes without
+            /// drafts, and the decline is cleared when the ring changes hands.</summary>
             public bool DraftingDeclined;
             /// <summary>The trunk's feature row of position <see cref="CarryEnd"/> - 1, which a followed prompt's last step
             /// wrote on the device (StandardDecoderModel.BlockDraft.cs), or null before any; <see cref="CarryEnd"/> is -1 once
@@ -160,17 +160,22 @@ namespace TensorSharp.Models
             if (requestId == null || !_hasDFlash || _dflashRingK == null)
             {
                 FlushBoundDFlashRows();
-                return (_dflashRingK, _dflashRingV, _dflashRingFilled, EnsureDFlashRingCarry());
+                return DFlashDraftingDeclined ? default : (_dflashRingK, _dflashRingV, _dflashRingFilled, EnsureDFlashRingCarry());
             }
             EnsureDFlashRingObjects();
             DFlashRing previous = _dflashActiveRing;
             if (!TryBindDFlashRing(requestId, mayTake))
                 return (null, null, 0, null);
-            // The trunk's step writes rows after the ones the ring holds queued.
-            FlushBoundDFlashRows();
-            (Tensor[] K, Tensor[] V, int Filled, Tensor Carry) ring = (_dflashRingK, _dflashRingV, _dflashRingFilled, EnsureDFlashRingCarry());
-            SelectDFlashRing(previous);
-            return ring;
+            try
+            {
+                // The trunk's step writes rows after the ones the ring holds queued.
+                FlushBoundDFlashRows();
+                return DFlashDraftingDeclined ? default : (_dflashRingK, _dflashRingV, _dflashRingFilled, EnsureDFlashRingCarry());
+            }
+            finally
+            {
+                SelectDFlashRing(previous);
+            }
         }
 
         /// <summary>The bound ring's feature row [<see cref="DFlashConfig.FeatureSize"/>] a followed prompt's last step writes

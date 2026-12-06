@@ -70,7 +70,7 @@ namespace TensorSharp.Graph
     /// <summary>Element formats of leaves: GGUF's tensor type ids (the formats weights arrive in).</summary>
     public static class GraphFormat
     {
-        public const int F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8, I32 = 26, I64 = 27, BF16 = 30;
+        public const int F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8, Q5_K = 13, IQ4_NL = 20, I32 = 26, I64 = 27, BF16 = 30;
     }
 
     /// <summary>
@@ -326,7 +326,8 @@ namespace TensorSharp.Graph
         RingAttentionLanes = 26,
         /// <summary>Several sequences' attentions of one layer (a batched verify's windows, each over its own caches): the
         /// sequences' cache writes and attention ops, which read the region's inputs and each sequence's own caches alone.
-        /// Inputs: the step's q, k and v. Results: each sequence's attention [heads * dv, its rows], in order. An executor may run
+        /// Inputs: the step's q, k and v, or just q when a preceding region wrote the caches. Results: each sequence's
+        /// attention [heads * dv, its rows], in order. An executor may run
         /// the region's ops at its end and launch the sequences' attention kernels together (each sequence's values its ops');
         /// any other computes the ops in place.</summary>
         SequenceAttentions = 27,
@@ -520,6 +521,18 @@ namespace TensorSharp.Graph
         /// if present, then by its router weight. Products are rounded separately and added in route order, starting
         /// with the first route. Result: F32 [hidden, rows].</summary>
         MoeWeightedReduce = 65,
+        /// <summary>Largest 16 DFlash2 selector logits per row in descending radix order, then ascending token ID.
+        /// Input: F32 logits [vocabulary, rows]. Result: I32 token IDs [16, rows].</summary>
+        DFlashSelectorTop16 = 66,
+        /// <summary>Hyper-connection up projection for one, two, or four rows. Inputs: F32 low-rank activation and Q6_K matrix.
+        /// Result: F32 projected gates.</summary>
+        HcThinQ6Up = 68,
+        /// <summary>The two packed gated-delta projections read the same input row. Inputs: F32 activation,
+        /// Q5_K [QKV | gate] weights, and Q8_0 [beta | alpha] weights. Results: the two F32 products.</summary>
+        SharedGdnDecodeProjections = 69,
+        /// <summary>Exact greedy selection over a Q6_K projection using a losslessly prepared screening plane.
+        /// Inputs: the ordinary logits node and the packed screening weights. Result: one I32 token ID.</summary>
+        Q6ScreenedGreedy = 70,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);

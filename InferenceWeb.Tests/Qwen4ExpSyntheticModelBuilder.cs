@@ -67,7 +67,8 @@ internal static class Qwen4ExpSyntheticModelBuilder
         GgmlType? matrixNormType = null, bool qsa = true, int expertCount = Experts, int expertUsedCount = ExpertsUsed,
         int hiddenSize = Hidden, bool q4kxlExperts = false, bool tiedOutput = false, GgmlType? expertDownType = null,
         float expertDownGain = 0.25f, GgmlType? expertGateUpType = null, int expertFf = ExpertFf, GgmlType routerType = GgmlType.F32,
-        GgmlType projectionType = GgmlType.Q8_0, GgmlType recurrentGateType = GgmlType.F32)
+        GgmlType projectionType = GgmlType.Q8_0, GgmlType recurrentGateType = GgmlType.F32, int indexerHeads = IndexerHeads,
+        bool packedHcInputs = false, GgmlType embeddingType = GgmlType.Q8_0)
     {
         if (expertCount < 1 || expertUsedCount < 1 || expertUsedCount > expertCount)
             throw new System.ArgumentOutOfRangeException(nameof(expertUsedCount), "Expert counts must be positive, and selected experts cannot exceed total experts.");
@@ -126,8 +127,9 @@ internal static class Qwen4ExpSyntheticModelBuilder
             return conv;
         }
 
-        var embd = Gen("token_embd.weight", 1.0f, hiddenSize, Vocab);
-        embd.Type = GgmlType.Q8_0;
+        var embd = embeddingType is GgmlType.IQ4_NL or GgmlType.Q5_K ? Blocks("token_embd.weight", embeddingType, 1.0f, hiddenSize, Vocab)
+            : Gen("token_embd.weight", 1.0f, hiddenSize, Vocab);
+        embd.Type = embeddingType;
         t.Add(embd);
         if (!tiedOutput)
             t.Add(Blocks("output.weight", GgmlType.Q6_K, 1.2f / System.MathF.Sqrt(hiddenSize), hiddenSize, Vocab));
@@ -145,9 +147,13 @@ internal static class Qwen4ExpSyntheticModelBuilder
             foreach (string part in new[] { "attn", "ffn" })
             {
                 t.Add(Norm(p + $"hc_{part}_norm.weight", hcDim));
-                t.Add(Proj(p + $"hc_{part}_down.weight", hcDim, HcLowRank));
+                if (packedHcInputs)
+                    t.Add(Proj(p + $"hc_{part}_down_inject.weight", hcDim, HcLowRank + Hc, GgmlType.Q8_0));
+                else
+                    t.Add(Proj(p + $"hc_{part}_down.weight", hcDim, HcLowRank));
                 t.Add(Proj(p + $"hc_{part}_up.weight", HcLowRank, hcDim));
-                t.Add(Gen(p + $"hc_{part}_inject.weight", 1.5f / System.MathF.Sqrt(hcDim), hcDim, Hc));
+                if (!packedHcInputs)
+                    t.Add(Gen(p + $"hc_{part}_inject.weight", 1.5f / System.MathF.Sqrt(hcDim), hcDim, Hc));
             }
 
             if (IsRecurrent(il))
@@ -172,7 +178,7 @@ internal static class Qwen4ExpSyntheticModelBuilder
                 t.Add(Norm(p + "attn_k_norm.weight", HeadDim));
                 t.Add(Proj(p + "attn_output.weight", Heads * HeadDim, hiddenSize, gain: OutGain));
                 t.Add(Proj(p + "indexer.k_proj.weight", hiddenSize, IndexerDim, GgmlType.BF16));
-                t.Add(Proj(p + "indexer.q_proj.weight", hiddenSize, IndexerHeads * IndexerDim, GgmlType.BF16));
+                t.Add(Proj(p + "indexer.q_proj.weight", hiddenSize, indexerHeads * IndexerDim, GgmlType.BF16));
                 t.Add(Norm(p + "indexer.k_norm.weight", IndexerDim));
                 t.Add(Norm(p + "indexer.q_norm.weight", IndexerDim));
             }
@@ -216,14 +222,15 @@ internal static class Qwen4ExpSyntheticModelBuilder
         }
 
         var kv = Metadata(Layers, indexerTopK, contextLength, qsa, expertCount, expertUsedCount, hiddenSize, expertFf,
-            pleHeadDim, pleConvKernel, ssmConvKernel);
+            pleHeadDim, pleConvKernel, ssmConvKernel, indexerHeads);
         SyntheticGguf.Write(path, kv, t);
         return path;
     }
 
     /// <summary>The checkpoint's metadata, <paramref name="blockCount"/> blocks (a NextN file counts its block).</summary>
     private static List<Kv> Metadata(int blockCount, int indexerTopK, int contextLength, bool qsa, int expertCount,
-        int expertUsedCount, int hiddenSize, int expertFf, int pleHeadDim, int pleConvKernel, int ssmConvKernel)
+        int expertUsedCount, int hiddenSize, int expertFf, int pleHeadDim, int pleConvKernel, int ssmConvKernel,
+        int indexerHeads = IndexerHeads)
     {
         const int valueDim = StateSize * VHeads;
         const string a = "qwen4exp.";
@@ -258,7 +265,7 @@ internal static class Qwen4ExpSyntheticModelBuilder
             new U32 { Key = a + "rope.dimension_count", V = RopeDims },
             new U32 { Key = a + "hyper_connection.count", V = Hc },
             new U32 { Key = a + "hyper_connection.low_rank", V = HcLowRank },
-            new U32 { Key = a + "attention.indexer.head_count", V = IndexerHeads },
+            new U32 { Key = a + "attention.indexer.head_count", V = (uint)indexerHeads },
             new U32 { Key = a + "attention.indexer.key_length", V = IndexerDim },
             new U32 { Key = a + "attention.indexer.top_k", V = (uint)indexerTopK },
             new I32Arr { Key = a + "attention.compress_ratios", V = qsa ? ratios : new int[blockCount] },

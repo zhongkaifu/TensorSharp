@@ -44,9 +44,14 @@ namespace TensorSharp.GGML
         /// <param name="reorder">Let the backend reorder nodes for concurrency (ggml-metal's graph
         /// optimizer); a family opts in where it measures faster.</param>
         public GgmlGraph(int maxNodes, bool replayable = false, bool reorder = false)
+            : this(maxNodes, replayable, reorder, wholeCudaReplay: false) { }
+
+        internal GgmlGraph(int maxNodes, bool replayable, bool reorder, bool wholeCudaReplay)
         {
             GgmlNative.EnsureGraphSchema();
-            _handle = GgmlNative.TSGgml_GraphCreate(maxNodes, replayable ? 1 : 0, reorder ? 1 : 0);
+            const int Replayable = 1, PreferWholeCudaReplay = 2;
+            int replayFlags = replayable ? Replayable | (wholeCudaReplay ? PreferWholeCudaReplay : 0) : 0;
+            _handle = GgmlNative.TSGgml_GraphCreate(maxNodes, replayFlags, reorder ? 1 : 0);
             if (_handle == IntPtr.Zero)
                 throw new InvalidOperationException("ggml graph creation failed: " + GgmlBasicOps.LastNativeError());
         }

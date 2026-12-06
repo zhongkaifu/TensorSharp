@@ -10,6 +10,7 @@
 // mechanism - tensor parallelism, whole-layer stages, their hybrid, continuous batching -
 // holds for a recurrent stack as it does for attention-only ones. Devices are simulated
 // (SimulatedDeviceGroup), so this is functional evidence, not GPU evidence.
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging.Abstractions;
 
 using TensorSharp;
@@ -1545,6 +1546,66 @@ public sealed class Qwen35RuntimeTests : IDisposable
     public void AdvancedDecodeStepsMatchTracedOnesOnTheManagedExecutor(string variant)
         => AssertAdvancedDecodeMatchesTraced(variant, path => Create(path, backend: BackendType.Cpu));
 
+    [Fact]
+    public void InterleavedDecodePlansKeepBothSlotAffinitiesOnCpu()
+        => AssertInterleavedDecodePlanAffinities(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void InterleavedDecodePlansKeepBothSlotAffinitiesOnMetal()
+        => AssertInterleavedDecodePlanAffinities(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void InterleavedDecodePlansKeepBothSlotAffinitiesOnCuda()
+        => AssertInterleavedDecodePlanAffinities(BackendType.GgmlCuda);
+
+    private void AssertInterleavedDecodePlanAffinities(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string path = Fixture("dense");
+        const int rounds = 8;
+        string[] ids = ["b", "a"];
+        int[] prompt = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray();
+
+        (List<float[]> Logits, int Advances, int AfterRelease) Run(bool singleAffinity)
+        {
+            using var model = Create(path, backend: backend);
+            model.SingleDecodeAffinityForTests = singleAffinity;
+            var unified = (IUnifiedBatchModel)model;
+            var logits = new float[1][];
+            foreach (string id in ids)
+            {
+                unified.EnsureSequenceSlot(id, 128);
+                Assert.True(unified.TryForwardUnified([id], [prompt], [0], logits));
+            }
+
+            var trace = new List<float[]>();
+            int before = model.DecodeAdvances;
+            for (int t = 0; t < rounds; t++)
+                foreach (string id in ids)
+                {
+                    Assert.True(unified.TryForwardUnified([id], [[80 + t]], [prompt.Length + t], logits));
+                    trace.Add((float[])logits[0].Clone());
+                }
+            int advance = model.DecodeAdvances - before;
+            model.OnSequenceReleased("a");
+            before = model.DecodeAdvances;
+            Assert.True(unified.TryForwardUnified(["b"], [[92]], [prompt.Length + rounds], logits));
+            trace.Add((float[])logits[0].Clone());
+            return (trace, advance, model.DecodeAdvances - before);
+        }
+
+        var previous = Run(singleAffinity: true);
+        var retained = Run(singleAffinity: false);
+        Assert.Equal(0, previous.Advances);
+        Assert.Equal(2 * (rounds - 1), retained.Advances);
+        Assert.Equal(0, previous.AfterRelease);
+        Assert.Equal(1, retained.AfterRelease);
+        Assert.Equal(previous.Logits.Count, retained.Logits.Count);
+        for (int i = 0; i < retained.Logits.Count; i++)
+            Assert.True(MemoryMarshal.Cast<float, int>(previous.Logits[i].AsSpan())
+                .SequenceEqual(MemoryMarshal.Cast<float, int>(retained.Logits[i].AsSpan())), $"logits differ at step {i}");
+    }
+
     /// <summary>The same on direct CUDA, where a lone request's advanced steps are recorded as one CUDA graph and
     /// replayed (attention length and cache write row read on the device): every logit is still the traced step's.</summary>
     [CudaTheory]
@@ -2379,6 +2440,66 @@ public sealed class Qwen35RuntimeTests : IDisposable
             return hindered;
         }, $"qwen35 dense, {failures} forward allocation failures");
         Assert.Equal(0, hindered.InjectedForwardAllocationFailures);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PrefillKeepsLearnedComputeBoundForOnlyTheLiveRequest(bool retain)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture("dense");
+        using var model = Create(path);
+        using var control = Create(path);
+        IUnifiedBatchModel unified = model, expected = control;
+        foreach (string id in new[] { "a", "b" })
+        {
+            unified.EnsureSequenceSlot(id, 2048);
+            expected.EnsureSequenceSlot(id, 2048);
+        }
+
+        var attempts = new List<string>();
+        int failures = 2;
+        model.ForwardAllocationFailureForTests = (ids, rows) =>
+        {
+            attempts.Add(string.Join(",", ids.Select((id, s) => $"{id}:{rows[s]}")));
+            if (failures == 0 || ids.Count != 1 || ids[0] != "a" || rows[0] != 512) return false;
+            failures--;
+            return true;
+        };
+        int[] a = Enumerable.Range(0, 512).Select(i => 8 + i % 31).ToArray();
+        int[] b = Enumerable.Range(0, 512).Select(i => 48 + i % 37).ToArray();
+        var actual = new float[1][];
+        var reference = new float[1][];
+        Assert.True(unified.TryForwardUnified(["a"], [a], [0], actual));
+        Assert.True(expected.TryForwardUnified(["a"], [a[..256]], [0], reference));
+        Assert.True(expected.TryForwardUnified(["a"], [a[256..]], [256], reference));
+        Assert.Equal(reference[0], actual[0]);
+        Assert.Equal(new[] { "a:512", "a:512", "a:256", "a:256" }, attempts);
+        attempts.Clear();
+
+        var mixed = new float[2][];
+        var mixedReference = new float[2][];
+        Assert.True(unified.TryForwardUnified(["a", "b"], [a, b], [512, 0], mixed));
+        Assert.True(expected.TryForwardUnified(["a", "b"], [a[..256], b], [512, 0], mixedReference));
+        Assert.True(expected.TryForwardUnified(["a"], [a[256..]], [768], reference));
+        Assert.Equal(reference[0], mixed[0]);
+        Assert.Equal(mixedReference[1], mixed[1]);
+        Assert.Equal(new[] { "a:256,b:512", "a:256" }, attempts);
+        attempts.Clear();
+
+        if (retain)
+        {
+            Assert.True(model.RetainSequenceCacheAs("a", "kept-a"));
+            Assert.True(model.TryRebindRetainedCache("kept-a", "a"));
+        }
+        else
+        {
+            unified.ReleaseSequenceState("a");
+            unified.EnsureSequenceSlot("a", 2048);
+        }
+        Assert.True(unified.TryForwardUnified(["a"], [a], [retain ? 1024 : 0], actual));
+        Assert.Equal(new[] { "a:512" }, attempts);
     }
 
     /// <summary>The NextN layer's draft chains of several requests run as one draft-layer forward a step over their slots

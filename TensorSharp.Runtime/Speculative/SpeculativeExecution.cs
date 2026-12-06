@@ -803,6 +803,12 @@ namespace TensorSharp.Runtime.Speculative
         internal bool BatchStepDrafted => _batchStepDrafted;
         internal void ResetBatchStepDrafted() => _batchStepDrafted = false;
 
+        internal void NoteBatchSuffixProbe(bool proposed, long ticks)
+        {
+            _batchStepDrafted |= proposed;
+            Stats.DraftTicks += ticks;
+        }
+
         /// <summary>True when this execution's drafts can come from a block drafted for
         /// several sequences in one pass (<see cref="IBatchedSpeculativeTarget.TryDraftBatch"/>).</summary>
         public bool SupportsBatchDraft => NeedsHidden && _speculator is BlockDraftSpeculator;

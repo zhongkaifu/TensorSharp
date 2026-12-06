@@ -14,6 +14,9 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/quantize.cuh"
+#include "ggml-cuda/unary.cuh"
+#include "ggml-cuda/vecdotq.cuh"
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml-impl.h"
 
@@ -33,6 +36,61 @@ namespace
     constexpr int cols_per_cta = 2 * tile;
     constexpr int up_chunk = 64;
     constexpr int vec = sizeof(int4) / sizeof(Bf16);
+
+    constexpr int thin_q6_group = QI6_K / VDR_Q6_K_Q8_1_MMVQ;
+    constexpr int thin_q6_warps = 4;
+    constexpr int thin_q6_rows_per_block = thin_q6_warps * warp / thin_q6_group;
+    constexpr int thin_q6_padded_rank = GGML_PAD(rank, MATRIX_ROW_PADDING);
+    static_assert(rank == QK_K && warp == 2 * thin_q6_group && width % thin_q6_rows_per_block == 0);
+
+    __global__ void hc_thin_q6_prepare(const float* input, block_q8_1* quantized)
+    {
+        const int i = threadIdx.x;
+        const int lane = i % QK8_1;
+        // Match ggml's scale with +0 bias, SiLU, and the stock Q8_1 rounding and reductions.
+        const float x = ggml_cuda_op_silu_single(fmaf(input[i], 1.0f / groups, 0.0f));
+        const float amax = warp_reduce_max<QK8_1>(fabsf(x));
+        const float d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(x / d);
+        const int sum = warp_reduce_sum<QK8_1>(static_cast<int>(q));
+        auto& block = quantized[i / QK8_1];
+        block.qs[lane] = q;
+        if (lane == 0) block.ds = make_half2(d, d * sum);
+        // Single-row thin Q6 reads exactly these rank/QK8_1 blocks. The padded tail is unused.
+    }
+
+    __global__ void hc_thin_q6_up(const block_q6_K* weights, const block_q8_1* activation, float* output)
+    {
+        const int lane = threadIdx.x % thin_q6_group;
+        const int group = threadIdx.y * (warp / thin_q6_group) + threadIdx.x / thin_q6_group;
+        const int row = blockIdx.x * thin_q6_rows_per_block + group;
+        const int packed_index = lane * VDR_Q6_K_Q8_1_MMVQ;
+        // Stock small-K MMVQ reads one K block in the lower half of warp zero. Its
+        // other contributions are +0 before the same XOR tree within those 16 lanes.
+        float part = __fadd_rn(0.0f, vec_dot_q6_K_q8_1(weights, activation, row, packed_index));
+        part = warp_reduce_sum<thin_q6_group>(part);
+        if (lane == row % thin_q6_warps) output[row] = part;
+    }
+
+    template<int tokens>
+    __global__ void hc_thin_q6_up_batched(const block_q6_K* weights, const block_q8_1* activations, float* output)
+    {
+        constexpr int blocks_per_activation = thin_q6_padded_rank / QK8_1;
+        constexpr int stock_rows_per_block = 2;
+        const int lane = threadIdx.x % thin_q6_group;
+        const int group = threadIdx.y * (warp / thin_q6_group) + threadIdx.x / thin_q6_group;
+        const int row = blockIdx.x * thin_q6_rows_per_block + group;
+        const int packed_index = lane * VDR_Q6_K_Q8_1_MMVQ;
+        // Each activation retains the stock MMVQ tree and its own independent output.
+        // C2/C4 stock MMVQ stores from lanes 0 and 1 for its two channels per block.
+#pragma unroll
+        for (int t = 0; t < tokens; ++t)
+        {
+            float part = __fadd_rn(0.0f, vec_dot_q6_K_q8_1(weights, activations + t * blocks_per_activation, row, packed_index));
+            part = warp_reduce_sum<thin_q6_group>(part);
+            if (lane == row % stock_rows_per_block) output[t * width + row] = part;
+        }
+    }
 
     // Match the contiguous F32 ggml scatter, 512-thread float4 RMSNorm, and subsequent gamma product.
     // Carry the rounded residual in registers between the two stores, so the norm never reloads it.
@@ -397,6 +455,20 @@ bool tsg_hc_read::supported(ggml_backend_t backend)
         && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
 }
 
+bool tsg_hc_read::thin_q6_up_supported(ggml_backend_t backend)
+{
+    if (!supported(backend)) return false;
+    const auto* context = static_cast<const ggml_backend_cuda_context*>(backend->context);
+    return ggml_cuda_info().devices[context->device].cc == GGML_CUDA_CC_BLACKWELL;
+}
+
+int tsg_hc_read::thin_q6_up_floats(int tokens)
+{
+    constexpr int bytes = thin_q6_padded_rank / QK8_1 * sizeof(block_q8_1);
+    static_assert(bytes % sizeof(float) == 0);
+    return tokens * (width + bytes / sizeof(float));
+}
+
 void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
 {
     ggml_custom_op_params params;
@@ -409,6 +481,26 @@ void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
     float* buffer = static_cast<float*>(dst->data);
     const auto f32 = [](const ggml_tensor* t) { return static_cast<const float*>(t->data); };
     const auto bf16 = [](const ggml_tensor* t) { return static_cast<const Bf16*>(t->data); };
+    if (d->kind == thin_q6_up_kind)
+    {
+        const auto* input = dst->src[0];
+        const int tokens = static_cast<int>(input->ne[1]);
+        auto* quantized = reinterpret_cast<block_q8_1*>(buffer + width * tokens);
+        if (d->i1 != 0)
+            hc_thin_q6_prepare<<<1, rank, 0, stream>>>(f32(input), quantized);
+        else
+            quantize_row_q8_1_cuda(f32(input), quantized, rank,
+                input->nb[1] / sizeof(float), input->nb[2] / sizeof(float), input->nb[3] / sizeof(float),
+                thin_q6_padded_rank, tokens, 1, 1, stream);
+        const auto* weights = static_cast<const block_q6_K*>(dst->src[1]->data);
+        constexpr int blocks = width / thin_q6_rows_per_block;
+        const dim3 threads(warp, thin_q6_warps);
+        if (tokens == 1) hc_thin_q6_up<<<blocks, threads, 0, stream>>>(weights, quantized, buffer);
+        else if (tokens == 2) hc_thin_q6_up_batched<2><<<blocks, threads, 0, stream>>>(weights, quantized, buffer);
+        else hc_thin_q6_up_batched<4><<<blocks, threads, 0, stream>>>(weights, quantized, buffer);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (d->kind == prefill_norm_kind)
     {
         static const bool row_order = [] {

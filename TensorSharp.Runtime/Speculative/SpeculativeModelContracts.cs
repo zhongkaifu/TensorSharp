@@ -592,7 +592,8 @@ namespace TensorSharp.Runtime.Speculative
         /// own drafter state: <paramref name="anchors"/>[i] is sequence i's next token
         /// at <paramref name="positions"/>[i], <paramref name="carries"/>[i] its carried
         /// feature row. Fills each <paramref name="tokensOut"/>[i] / <paramref name="confOut"/>[i]
-        /// with the drafter's full proposal block, before any gate. False when the
+        /// with the drafter's proposal block, before any gate. If <see cref="BatchDraftTakesNarrowBlocks"/> is true,
+        /// the caller can use the same shorter buffer length for every sequence. False when the
         /// drafter cannot batch; the caller then drafts per sequence.
         /// </summary>
         bool TryDraftBatch(IReadOnlyList<string> requestIds, int[] anchors, float[][] carries, int[] positions,
@@ -633,6 +634,13 @@ namespace TensorSharp.Runtime.Speculative
         /// (Qwen3.8-Flash-Next MTP on ggml_metal: a 4-row window for a step that drafted nothing cost 100 ms, the
         /// one-row decode 40).</summary>
         bool BatchedSpecExactWindow => false;
+
+        /// <summary>Select a reusable graph width for a multi-row verify. The scheduler limits padding to its
+        /// reserved window and still accepts only the real proposals and their anchor.</summary>
+        int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions) => requiredRows;
+
+        /// <summary>Width of a complete suffix proposal that can replace a single greedy request's learned block.</summary>
+        int BatchedSpecSuffixDraftTokens => 0;
 
         /// <summary>Measure the entire multi-request step against verifying only its anchors. Requires exact windows.</summary>
         bool BatchedSpecCostGovernor => false;

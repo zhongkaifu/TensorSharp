@@ -772,10 +772,15 @@ namespace TensorSharp.Models
 
         private Tensor EmbedStep(int[] tokens)
         {
+            BeginEmbeddingStep(tokens);
+            return Embedding(tokens);
+        }
+
+        private void BeginEmbeddingStep(int[] tokens)
+        {
             StepTokens = tokens;
             _mediaRows = null;   // the media rows a forward opens its masks for are its own (InjectMedia)
             _injectedRows = null;
-            return Embedding(tokens);
         }
 
         // A layer without ffn_gate_up runs ffn_gate and ffn_up as two products on every path (graph
@@ -1126,9 +1131,12 @@ namespace TensorSharp.Models
                 EnterStage(0);
                 long t0 = Stopwatch.GetTimestamp();
                 bool media = _pendingMedia.Count > 0;
-                Tensor hidden = EmbedStep(tokens);
+                bool prompt = ForwardIsPrompt || _promptScope;
+                PackedPromptEmbedding packed = prompt && !media && positions.Table == null
+                    ? PreparePackedPromptEmbedding(tokens) : null;
+                Tensor hidden = packed == null ? EmbedStep(tokens) : null;
                 _embTicks += Stopwatch.GetTimestamp() - t0;
-                InjectMedia(hidden, start);
+                if (hidden != null) InjectMedia(hidden, start);
                 // A speculating request's prompt chunk hands the draft layer, or the DFlash drafter's ring, its rows
                 // (FollowPlainPrompt).
                 Slot active = SnapshotActive();
@@ -1144,9 +1152,9 @@ namespace TensorSharp.Models
                 // A driven request's media prompt also returns its last final hidden row (ForwardUnifiedMediaRows).
                 float[][] lastHidden = wantLogits && _promptHiddenOut != null ? new[] { _promptHiddenOut } : null;
                 if (RunFollowingDFlash(ref dflash, plan => TryRunGraph(hidden, new[] { active }, new[] { 0 }, new[] { seqLen }, new[] { start },
-                        wantLogits, out graphLogits, lastHidden, positions.Table, follow, draftRows, plan, prompt: ForwardIsPrompt || _promptScope)))
+                        wantLogits, out graphLogits, lastHidden, positions.Table, follow, draftRows, plan, prompt: prompt, packedEmbedding: packed)))
                 {
-                    hidden.Dispose();
+                    hidden?.Dispose();
                     _cacheDeviceDirty = true;
                     _cacheSeqLen += seqLen;
                     if (follow != DraftFollow.None)
@@ -1160,6 +1168,7 @@ namespace TensorSharp.Models
                 SyncActiveToHost();
                 ClearGraphCache();
 
+                hidden ??= EmbedStep(tokens);
                 hidden = RunLayers(hidden, positions, batch: null);
                 float[] logits = null;
                 if (wantLogits)
@@ -1198,21 +1207,16 @@ namespace TensorSharp.Models
             {
                 TokenPositions positions = BeginRotaryPositions(start, rows);
                 EnterStage(0);
+                PackedPromptEmbedding packed = positions.Table == null ? PreparePackedPromptEmbedding(tokens) : null;
                 var request = new GraphRequest
                 {
                     PositionTable = positions.Table, AllRowLogits = true, PromptChunks = MarksPromptChunks(true, new[] { rows }),
+                    PackedEmbedding = packed,
                 };
-                Tensor hidden = EmbedStep(tokens);
+                using Tensor hidden = packed == null ? EmbedStep(tokens) : null;
                 GraphResult result;
-                try
-                {
-                    if (!TryRunGraphStep(hidden, new[] { SnapshotActive() }, new[] { 0 }, new[] { rows }, new[] { start }, request, out result))
-                        throw new NotSupportedException($"{Config.Architecture}: this scored prompt chunk did not run as a graph.");
-                }
-                finally
-                {
-                    hidden.Dispose();
-                }
+                if (!TryRunGraphStep(hidden, new[] { SnapshotActive() }, new[] { 0 }, new[] { rows }, new[] { start }, request, out result))
+                    throw new NotSupportedException($"{Config.Architecture}: this scored prompt chunk did not run as a graph.");
                 _cacheDeviceDirty = true;
                 _cacheSeqLen += rows;
                 return result.Logits;

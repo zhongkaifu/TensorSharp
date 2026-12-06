@@ -1,12 +1,12 @@
 # Qwen4-35B-A3B validation harness
 
-Client-side tools that measure any OpenAI-compatible server (TensorSharp.Server.Host, llama-server, vLLM, SGLang) the
-same way, so the engines can be compared on equal terms. Standard-library Python only, except `make_ctx_prompts.py`
-(needs `tokenizers`).
+Client-side tools that measure OpenAI-compatible servers with the same requests and timing. Prompt generation uses
+`tokenizers` and charts use `matplotlib`. The HTTP clients use standard-library Python.
 
 | Tool | What it measures |
 | --- | --- |
-| `long_context.py` and `long_context_vm.sh` | 64K / 128K / 256K single-request ingest and generation, with strict usage checks, per-lane capacity and failure records, and optional plots. |
+| `long_context.py` and `long_context_vm.sh` | Long-context ingest, generation, and exact retrieval with strict usage checks and per-lane capacity records. The Python runner supports concurrent waves. |
+| `plot_context_matrix.py` | TTFT and per-stream decode by hardware, context size, and offered concurrency, plus retrieval and run coverage. |
 | `oai_bench.py` | Streaming throughput and latency: TTFT, decode tok/s per stream, aggregate output tok/s, at a given concurrency. |
 | `quality_eval.py` | Greedy quality suites: sanity, GSM8K (first 50 test rows, `data/`), JSON schema output, tool calls, multi-turn recall, needle in a haystack (16K-128K tokens). |
 | `run_lane.py` | Starts one local server on Linux or macOS, waits for its OpenAI endpoint, runs the latency, concurrency, and quality suites, then stops its process group. |
@@ -25,6 +25,21 @@ python3 eng/validation/qwen4/make_ctx_prompts.py wikitext-2-raw/wiki.test.raw to
 ```
 
 then rename the outputs to `ctx512.txt`, `ctx4k.txt`, `ctx16k.txt`, `ctx32k.txt`.
+
+For a speculative comparison, prepare the same throughput and retrieval manifests for every engine and keep generated
+receipts under `docs/validation/` or `artifacts/`. Use `--repeats 4` with `long_context.py prepare` for one wave of four
+clients. Use `--concurrency 4 --batches 1` with `long_context.py run` to launch the four distinct prompts together. Set
+`--context-limit` to the configured **per-request** window including template and output space. Disable server prefix
+caching and record the target quantization, KV dtype, draft method, actual draft counts, and any CPU offloading. The
+throughput lane requires the full output budget and server-provided token counts. With `--retrieval-manifest`, the runner
+then grades three exact codes per prompt on the same server using new input and normal EOS handling.
+
+`plot_context_matrix.py --matrix MATRIX.json --output OUTPUT` reads the selected `status.json` receipts from paths
+relative to `MATRIX.json`. The matrix defines `sizes`, `concurrency`, and `platforms`. Each platform maps engine labels
+to `speculation` and `receipts` (a list of glob patterns). Use `blocked` for an engine-wide limitation and
+`blocked_concurrency` for a map of specific concurrency widths to reasons. Select one qualified receipt per cell and
+verify actual speculation from the receipt and server log. The CSV includes end-to-end aggregate output, TTFT p90,
+and client-observed decode overlap.
 
 To run a full lane, place the long prompts in `PROMPTS` and give the server command after `--`.
 
