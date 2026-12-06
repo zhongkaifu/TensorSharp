@@ -11,6 +11,7 @@
 #include "../TensorSharp.Backends.Cuda/native/kernels/tensorsharp_graph_qsa_attention.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include <algorithm>
 #include <cuda_bf16.h>
 #include <climits>
@@ -40,6 +41,10 @@ namespace
 
     constexpr int prefill_threads = 128;
     constexpr int picks_per_thread = 4;
+    constexpr int decode_compact_window = prefill_threads * 32 * ratio;
+    constexpr int decode_top_k = prefill_threads * picks_per_thread;
+    constexpr int decode_sort_items = 32;
+    constexpr int decode_sort_pools = prefill_threads * decode_sort_items;
     constexpr int index_heads = 4;
     constexpr int decode_score_warps = 8;
     constexpr int decode_keys_per_warp = 8;
@@ -302,6 +307,103 @@ namespace
             for (int c = n + tid; c < cell_stride; c += blockDim.x) cells[c] = -1;
     }
 
+    using DecodeCellScan = cub::BlockScan<int, prefill_threads>;
+
+    __device__ __forceinline__ void emit_decode_cells(unsigned int blocks, int complete, int tail,
+        int32_t* cells, int cell_stride, bool aligned, DecodeCellScan::TempStorage& scratch)
+    {
+        static_assert(ratio == 4);
+        const int tid = threadIdx.x;
+        int offset, selected;
+        DecodeCellScan(scratch).ExclusiveSum(__popc(blocks), offset, selected);
+        for (; blocks != 0; blocks &= blocks - 1)
+        {
+            const int block = tid * 32 + __ffs(blocks) - 1;
+            const int first = block * ratio;
+            if (aligned)
+                reinterpret_cast<int4*>(cells)[offset] = make_int4(first, first + 1, first + 2, first + 3);
+            else
+                for (int c = 0; c < ratio; ++c) cells[offset * ratio + c] = first + c;
+            ++offset;
+        }
+        if (tid < tail) cells[selected * ratio + tid] = complete * ratio + tid;
+        for (int c = selected * ratio + tail + tid; c < cell_stride; c += blockDim.x) cells[c] = -1;
+    }
+
+    // TopK returns distinct block IDs. For a short enough cache, a bit per ID and
+    // a prefix sum emit the same sorted cells without sorting the 512 picks.
+    __global__ void qsa_compact_decode_cells(const int32_t* picks, int pick_count, const float* scores,
+        const int64_t* positions, int window, int32_t* cells, int cell_stride)
+    {
+        const int tid = threadIdx.x;
+        const int64_t position = positions[0];
+        if (position < 0 || position >= window)
+        {
+            for (int c = tid; c < cell_stride; c += blockDim.x) cells[c] = -1;
+            return;
+        }
+        const int complete = static_cast<int>(position + 1) / ratio;
+        const int tail = static_cast<int>(position + 1) % ratio;
+        __shared__ unsigned int picked[prefill_threads];
+        picked[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < pick_count; i += blockDim.x)
+        {
+            const int pick = picks[i];
+            if (pick >= 0 && pick < complete && scores[pick] > -CUDART_INF_F)
+                atomicOr(&picked[pick / 32], 1u << (pick % 32));
+        }
+        __syncthreads();
+
+        __shared__ DecodeCellScan::TempStorage scratch;
+        emit_decode_cells(picked[tid], complete, tail, cells, cell_stride, true, scratch);
+    }
+
+    __global__ void qsa_decode_stable_top_k(const float* scores, const int64_t* positions, int pools,
+        int window, int32_t* cells, int cell_stride)
+    {
+        const int tid = threadIdx.x;
+        const int64_t position = positions[0];
+        if (position < 0 || position >= window)
+        {
+            for (int c = tid; c < cell_stride; c += blockDim.x) cells[c] = -1;
+            return;
+        }
+        const int complete = static_cast<int>(position + 1) / ratio;
+        const int tail = static_cast<int>(position + 1) % ratio;
+        using Sort = cub::BlockRadixSort<float, prefill_threads, decode_sort_items, int>;
+        __shared__ union
+        {
+            Sort::TempStorage sort;
+            DecodeCellScan::TempStorage scan;
+        } scratch;
+        __shared__ unsigned int picked[prefill_threads];
+
+        // Match CUB DeviceRadixSort's stable descending order from ascending
+        // column IDs, including its equivalence of the two signs of zero.
+        float keys[decode_sort_items];
+        int columns[decode_sort_items];
+        for (int i = 0; i < decode_sort_items; ++i)
+        {
+            const int column = tid * decode_sort_items + i;
+            columns[i] = column;
+            keys[i] = column < pools ? scores[column] : -CUDART_INF_F;
+        }
+        Sort(scratch.sort).SortDescendingBlockedToStriped(keys, columns);
+        picked[tid] = 0;
+        __syncthreads();
+        // As in the unfused graph, invalid winners use up rank positions.
+        for (int i = 0; i < decode_top_k / prefill_threads; ++i)
+        {
+            const int column = columns[i];
+            if (column < complete && keys[i] > -CUDART_INF_F)
+                atomicOr(&picked[column / 32], 1u << (column % 32));
+        }
+        __syncthreads();
+        const bool aligned = reinterpret_cast<uintptr_t>(cells) % alignof(int4) == 0;
+        emit_decode_cells(picked[tid], complete, tail, cells, cell_stride, aligned, scratch.scan);
+    }
+
     __global__ void qsa_indexed_decode_mask(const int32_t* cells, std::uint16_t* mask, int count)
     {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -393,6 +495,30 @@ namespace
         for (int i = args.rotary_dims + lane; i < width; i += warp_size)
             pooled[i] = __float2half_rn(normalized[i]);
     }
+}
+
+bool tsg_qsa_decode_stable_top_k_supported(ggml_backend_t backend, int64_t pools)
+{
+#if defined(GGML_CUDA_USE_CUB) && CCCL_VERSION == 3002000
+    // The pinned ggml calls stable CUB argsort for eligible single rows with
+    // this CCCL. A different build can choose an unordered DeviceTopK instead.
+#ifdef GGML_CUDA_TOP_K_NROWS_THRESHOLD
+    if (GGML_CUDA_TOP_K_NROWS_THRESHOLD < 1) return false;
+#endif
+#ifdef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
+    if (pools <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC) return false;
+#endif
+#ifdef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT
+    if (pools > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT) return false;
+#endif
+    if (backend == nullptr || pools <= 1024 || pools > decode_sort_pools) return false;
+    const auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
+    return ggml_cuda_info().devices[context->device].cc == GGML_CUDA_CC_BLACKWELL;
+#else
+    (void)backend;
+    (void)pools;
+    return false;
+#endif
 }
 
 void tsg_qsa_keys_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
@@ -506,6 +632,13 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
             static_cast<const float*>(scores->data), static_cast<const int64_t*>(dst->src[1]->data),
             static_cast<int32_t*>(dst->data), static_cast<int>(scores->ne[0]), desc->i1, cell_stride);
     }
+    else if (desc->kind == TSG_CUDA_QSA_DECODE_STABLE_TOP_K)
+    {
+        const auto* scores = dst->src[0];
+        qsa_decode_stable_top_k<<<1, prefill_threads, 0, stream>>>(static_cast<const float*>(scores->data),
+            static_cast<const int64_t*>(dst->src[1]->data), static_cast<int>(scores->ne[0]), desc->i1,
+            static_cast<int32_t*>(dst->data), cell_stride);
+    }
     else if (desc->kind == TSG_CUDA_QSA_COMPACT)
     {
         const ggml_tensor* picks = dst->src[0];
@@ -513,11 +646,22 @@ void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
         const int rows = static_cast<int>(dst->ne[1]);
         auto* cells = static_cast<int32_t*>(dst->data);
         const bool indexed_decode = desc->i2 != 0;
-        qsa_compact_selected_cells<<<rows, prefill_threads, 0, stream>>>(static_cast<const int32_t*>(picks->data),
-            static_cast<int>(picks->nb[1] / sizeof(int32_t)), static_cast<int>(picks->ne[0]),
-            static_cast<const float*>(scores->data), static_cast<int>(scores->nb[1] / sizeof(float)),
-            static_cast<const int64_t*>(dst->src[2]->data), desc->i1, cells,
-            indexed_decode ? nullptr : cells + static_cast<int64_t>(rows) * cell_stride, cell_stride);
+        if (indexed_decode && desc->i1 <= decode_compact_window && picks->op == GGML_OP_TOP_K && picks->src[0] == scores
+            && reinterpret_cast<uintptr_t>(cells) % alignof(int4) == 0
+            && ggml_cuda_info().devices[context->device].cc == GGML_CUDA_CC_BLACKWELL)
+        {
+            qsa_compact_decode_cells<<<1, prefill_threads, 0, stream>>>(static_cast<const int32_t*>(picks->data),
+                static_cast<int>(picks->ne[0]), static_cast<const float*>(scores->data),
+                static_cast<const int64_t*>(dst->src[2]->data), desc->i1, cells, cell_stride);
+        }
+        else
+        {
+            qsa_compact_selected_cells<<<rows, prefill_threads, 0, stream>>>(static_cast<const int32_t*>(picks->data),
+                static_cast<int>(picks->nb[1] / sizeof(int32_t)), static_cast<int>(picks->ne[0]),
+                static_cast<const float*>(scores->data), static_cast<int>(scores->nb[1] / sizeof(float)),
+                static_cast<const int64_t*>(dst->src[2]->data), desc->i1, cells,
+                indexed_decode ? nullptr : cells + static_cast<int64_t>(rows) * cell_stride, cell_stride);
+        }
     }
     else if (desc->kind == TSG_CUDA_QSA_DECODE_MASK)
     {

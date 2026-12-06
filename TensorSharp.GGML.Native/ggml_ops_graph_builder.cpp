@@ -2033,18 +2033,23 @@ namespace
         if (r.indexed_decode && width != capacity) return nullptr;
         const int stride = r.indexed_decode ? GGML_PAD(capacity, kFlashAttnKvStride) : capacity;
         const int prior_inkling_nodes = g->inkling_nodes;
+        const bool ranks_scores = r.picks == 512 && picks->op == GGML_OP_TOP_K && picks->src[0] == scores;
         // The block-per-row selector pays off once the FP32 score matrix reaches 64 MiB.
         constexpr int64_t minimum_score_elements = 16 * 1024 * 1024;
-        const bool large_selection = !r.indexed_decode && r.picks == 512 && rows >= 256 && scores->ne[0] >= 4096 &&
-            rows * scores->ne[0] >= minimum_score_elements && picks->op == GGML_OP_TOP_K && picks->src[0] == scores;
-        const char* top_k_option = large_selection ? std::getenv("TS_GGML_CUDA_QSA_PREFILL_TOP_K") : nullptr;
-        const bool fused_top_k = top_k_option != nullptr && std::strcmp(top_k_option, "1") == 0;
-        // Consume an unordered radix selection only inside this region. A generic TopK
-        // consumer still gets its original output and the decode graph keeps its fixed layout.
-        auto* selected = fused_top_k
-            ? inkling_node(g, TSG_CUDA_QSA_PREFILL_TOP_K, GGML_TYPE_I32, stride + 1, rows, 1, 1,
-                {scores, r.positions}, stride, r.window)
-            : inkling_node(g, TSG_CUDA_QSA_COMPACT, GGML_TYPE_I32, stride + !r.indexed_decode, rows, 1, 1,
+        const bool large_selection = !r.indexed_decode && rows >= 256 && scores->ne[0] >= 4096 &&
+            rows * scores->ne[0] >= minimum_score_elements;
+        const char* prefill_top_k = ranks_scores && large_selection ? std::getenv("TS_GGML_CUDA_QSA_PREFILL_TOP_K") : nullptr;
+        const char* decode_top_k = ranks_scores && r.indexed_decode ? std::getenv("TS_GGML_CUDA_QSA_DECODE_STABLE_TOP_K") : nullptr;
+        ggml_tensor* selected;
+        if (decode_top_k != nullptr && std::strcmp(decode_top_k, "1") == 0
+            && tsg_qsa_decode_stable_top_k_supported(graph_backend(g), scores->ne[0]))
+            selected = inkling_node(g, TSG_CUDA_QSA_DECODE_STABLE_TOP_K, GGML_TYPE_I32, stride, 1, 1, 1,
+                {scores, r.positions}, stride, r.window);
+        else if (prefill_top_k != nullptr && std::strcmp(prefill_top_k, "1") == 0)
+            selected = inkling_node(g, TSG_CUDA_QSA_PREFILL_TOP_K, GGML_TYPE_I32, stride + 1, rows, 1, 1,
+                {scores, r.positions}, stride, r.window);
+        else
+            selected = inkling_node(g, TSG_CUDA_QSA_COMPACT, GGML_TYPE_I32, stride + !r.indexed_decode, rows, 1, 1,
                 {picks, scores, r.positions}, stride, r.window, r.indexed_decode ? 1 : 0);
         g->inkling_descs.back().cuda_compute = tsg_qsa_selected_cuda_compute;
         if (r.indexed_decode)
@@ -2131,15 +2136,16 @@ namespace
         return true;
     }
 
-    bool try_serve_shared_expert_gate(TsgGraph* g, int kind, const int* s, int ns, std::vector<ggml_tensor*>& results)
+    bool try_serve_shared_expert_gate(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip,
+                                      std::vector<ggml_tensor*>& results)
     {
         if (kind != FUSED_SHARED_EXPERT_GATE || ns != 4 || !g->replayable || g_backend_type != BACKEND_TYPE_CUDA)
             return false;
-        static const bool enabled = [] {
-            const char* option = std::getenv("TS_GGML_CUDA_SHARED_EXPERT_GATE");
-            return option != nullptr && std::strcmp(option, "1") == 0;
-        }();
-        if (!enabled || inkling_backend() == nullptr) return false;
+        const char* legacy = std::getenv("TS_GGML_CUDA_SHARED_EXPERT_GATE");
+        const char* c1 = nip == 1 && ip != nullptr && ip[0] == 1 ? std::getenv("TS_GGML_CUDA_C1_SHARED_EXPERT_GATE") : nullptr;
+        const bool allow_legacy = legacy != nullptr && std::strcmp(legacy, "1") == 0;
+        const bool allow_exact = c1 != nullptr && std::strcmp(c1, "1") == 0;
+        if ((!allow_legacy && !allow_exact) || inkling_backend() == nullptr) return false;
         ggml_tensor* routed = node_at(g, s[0]);
         ggml_tensor* shared = node_at(g, s[1]);
         ggml_tensor* x = node_at(g, s[2]);
@@ -2151,8 +2157,14 @@ namespace
             !ggml_are_same_shape(x, routed) || !ggml_are_same_shape(x, shared) ||
             weight->ne[0] != hidden || ggml_nelements(weight) != hidden)
             return false;
+        const Leaf* leaf = allow_exact ? leaf_of(g, weight) : nullptr;
+        const bool exact = allow_exact && hidden == 2048 && rows == 1 && x->view_offs % (2 * sizeof(float)) == 0
+            && leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && !row_invariant_decode()
+            && g->backend_fusions && !g->wide_token_products && g->host_moe.empty() && g->tp_partials.empty()
+            && tsg::g_device_count.load(std::memory_order_relaxed) == 1 && tsg_shared_expert_gate_exact_c1_supported(graph_backend(g));
+        if (!exact && !allow_legacy) return false;
         results = { inkling_node(g, TSG_SHARED_EXPERT_GATE, GGML_TYPE_F32, hidden, rows, 1, 1,
-            { routed, shared, x, weight }) };
+            { routed, shared, x, weight }, exact ? 1 : 0) };
         return true;
     }
 
@@ -5673,7 +5685,7 @@ TSG_EXPORT int TSGgml_GraphFusedBegin(void* handle, int kind, const int* srcs, i
         std::vector<ggml_tensor*> in_graph;
         std::string inkling_why;
         if (try_serve_inkling(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph, inkling_why)
-            || try_serve_shared_expert_gate(g, kind, srcs, nsrc, in_graph)
+            || try_serve_shared_expert_gate(g, kind, srcs, nsrc, ip, nip, in_graph)
             || try_serve_inkling_stage(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)
             || try_serve_shared_expert_overlap(g, kind, srcs, nsrc, in_graph)
             || try_serve_hc_read(g, kind, srcs, nsrc, ip, nip, fp, nfp, in_graph)

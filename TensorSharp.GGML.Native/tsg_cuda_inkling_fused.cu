@@ -76,13 +76,25 @@ namespace
     }
 
     // Fuse the scalar shared-expert projection and output join, as in SGLang's Qwen2MoE decode path.
+    template<bool exact_c1>
     __global__ void shared_expert_gate(const float* __restrict__ routed, const float* __restrict__ shared,
         const float* __restrict__ x, const float* __restrict__ weight, float* __restrict__ output, int hidden)
     {
         const size_t row = static_cast<size_t>(blockIdx.x) * hidden;
         float dot = 0.0f;
-        for (int i = threadIdx.x; i < hidden; i += blockDim.x)
-            dot = fmaf(x[row + i], weight[i], dot);
+        if constexpr (exact_c1)
+        {
+            // The pinned SM120 MMVF uses 256 threads and consumes adjacent pairs in each lane.
+            const auto* x_pairs = reinterpret_cast<const float2*>(x + row);
+            const auto* weight_pairs = reinterpret_cast<const float2*>(weight);
+            for (int i = threadIdx.x; i < hidden / 2; i += blockDim.x)
+                ggml_cuda_mad(dot, weight_pairs[i], x_pairs[i]);
+        }
+        else
+        {
+            for (int i = threadIdx.x; i < hidden; i += blockDim.x)
+                dot = fmaf(x[row + i], weight[i], dot);
+        }
         __shared__ float scratch[32];
         block_sums(&dot, 1, scratch);
         const float gate = sigmoidf_ref(dot);
@@ -2391,6 +2403,14 @@ int64_t tsg_inkling_experts_fp4_workspace_bytes(int64_t k, int64_t experts, int6
     return (group_ints * 4 + 15) / 16 * 16 + ((3 * tiles + 1) * 4 + 15) / 16 * 16 + (activations * 4 + 15) / 16 * 16 + activations * a_row;
 }
 
+bool tsg_shared_expert_gate_exact_c1_supported(ggml_backend_t backend)
+{
+    if (backend == nullptr) return false;
+    auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
+    const auto& device = ggml_cuda_info().devices[context->device];
+    return device.cc == GGML_CUDA_CC_BLACKWELL && device.warp_size == 32;
+}
+
 void tsg_inkling_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
 {
     auto * context = static_cast<ggml_backend_cuda_context *>(backend->context);
@@ -2403,10 +2423,17 @@ void tsg_inkling_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
     {
         case TSG_SHARED_EXPERT_GATE:
         {
-            shared_expert_gate<<<static_cast<unsigned int>(dst->ne[1]), 256, 0, stream>>>(
-                static_cast<const float*>(dst->src[0]->data), static_cast<const float*>(dst->src[1]->data),
-                static_cast<const float*>(dst->src[2]->data), static_cast<const float*>(dst->src[3]->data),
-                static_cast<float*>(dst->data), static_cast<int>(dst->ne[0]));
+            const auto* routed = static_cast<const float*>(dst->src[0]->data);
+            const auto* shared = static_cast<const float*>(dst->src[1]->data);
+            const auto* x = static_cast<const float*>(dst->src[2]->data);
+            const auto* weight = static_cast<const float*>(dst->src[3]->data);
+            auto* output = static_cast<float*>(dst->data);
+            const auto rows = static_cast<unsigned int>(dst->ne[1]);
+            const auto hidden = static_cast<int>(dst->ne[0]);
+            if (d->i0 != 0)
+                shared_expert_gate<true><<<rows, 256, 0, stream>>>(routed, shared, x, weight, output, hidden);
+            else
+                shared_expert_gate<false><<<rows, 256, 0, stream>>>(routed, shared, x, weight, output, hidden);
         } break;
         case TSG_INKLING_CLIP:
         {

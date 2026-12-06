@@ -458,6 +458,36 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
   --config config/local/qwen4-35b-a3b-cuda-plain-decode.json --no-spec --mmproj none
 ```
 
+#### Single-stream GGUF CUDA decode
+
+For greedy decoding on a single SM120 GPU, add the
+[C1 overlay](../../config/local/qwen4-35b-a3b-cuda-plain-c1.json) after the
+ordinary decode overlay. It fuses the shared-expert projection, sigmoid, scale,
+and addition for eligible single-token rows. It also enables exact Q6_K output
+screening with about 217 MiB of additional GPU weight memory. Scores that could
+win are evaluated with the original Q6_K arithmetic and the usual lowest-token-ID
+tie rule. With CCCL 3.2.0 and 1,025–4,096 pooled QSA keys, one kernel ranks the
+scores with ggml's stable CUB ordering and compacts the selected cache rows.
+Send a temperature of zero with each request.
+
+```bash
+TS_SCHED_MAX_RUNNING_SEQS=1 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- \
+  --config config/qwen4-35b-a3b-cuda.json \
+  --config config/local/qwen4-35b-a3b-cuda-plain-decode.json \
+  --config config/local/qwen4-35b-a3b-cuda-plain-c1.json \
+  --no-spec --mmproj none --sampling-precedence request
+```
+
+On an RTX PRO 4000 Blackwell with UD-IQ4_XS and F16 KV, two sweeps over three
+10,047–10,048-token prompts ran with speculation and prefix caching disabled.
+Median decode for 64 and 256 output tokens reached 154.13 and 155.09 tok/s,
+up from 151.96 and 153.61 on the earlier tuned TensorSharp build. Strata 0.2.28
+measured 152.39 and 150.80 tok/s in the same conditions. TensorSharp median
+TTFT was 2.04 s for either length, and Strata took 2.89 s. All 14 TensorSharp
+pairs, including two held-out prompts that ended naturally, matched byte for
+byte and preserved every correct answer. Both TensorSharp builds peaked at
+21,460 MiB of sampled VRAM.
+
 The CUDA DFlash2 preset can also use opt-in execution changes.
 `TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` reserves the preferred short recurrent
 window when verification first allocates its state buffers. When the first

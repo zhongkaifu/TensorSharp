@@ -93,6 +93,8 @@ bool tsg_inkling_experts_fp4(enum ggml_type type, int64_t k, int64_t m);
 int64_t tsg_inkling_experts_fp4_workspace_bytes(int64_t k, int64_t experts, int64_t used, int64_t rows, int64_t activations);
 
 #ifdef TSG_GGML_USE_CUDA
+bool tsg_shared_expert_gate_exact_c1_supported(ggml_backend_t backend);
+
 // Launch an Inkling node on cuda_backend's stream (the desc's cuda_compute hook).
 void tsg_inkling_cuda_compute(struct ggml_tensor * dst, ggml_backend_t cuda_backend);
 

@@ -1,0 +1,8 @@
+{
+  // Apply after qwen4-35b-a3b-cuda.json and qwen4-35b-a3b-cuda-plain-decode.json for greedy decode on one SM120 GPU.
+  "environment": {
+    "TS_GGML_CUDA_Q6_GREEDY_SCREEN": "1",
+    "TS_GGML_CUDA_C1_SHARED_EXPERT_GATE": "1",
+    "TS_GGML_CUDA_QSA_DECODE_STABLE_TOP_K": "1"
+  }
+}
