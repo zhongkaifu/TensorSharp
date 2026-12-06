@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Prepare, run and summarize single-request long-context benchmarks."""
+"""Prepare, run and summarize long-context benchmarks."""
 
 import argparse
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 import csv
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ import socket
 import statistics
 import subprocess
 import sys
+from threading import Barrier
 import time
 from urllib.request import urlopen
 
@@ -43,6 +45,17 @@ def digest(text):
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def stop_server(server):
+    with suppress(ProcessLookupError):
+        os.killpg(server.pid, signal.SIGTERM)
+    try:
+        server.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError):
+            os.killpg(server.pid, signal.SIGKILL)
+        server.wait()
 
 
 def process_snapshot(pid):
@@ -220,6 +233,20 @@ def run(args, shared_server=None):
                    key=lambda c: (c["target_tokens"], c["repeat"]))
     if not cases:
         raise ValueError("The manifest contains none of the requested context lengths.")
+    waves = []
+    for target in sorted({case["target_tokens"] for case in cases}):
+        selected = [case for case in cases if case["target_tokens"] == target]
+        if args.batches is not None:
+            count = args.batches * args.concurrency
+            if len(selected) < count:
+                raise ValueError(f"Need {count} distinct prompts at context {target}; found {len(selected)}.")
+            selected = selected[:count]
+        if len(selected) % args.concurrency:
+            raise ValueError(f"Context {target} has an incomplete concurrency wave; use --batches.")
+        if len({case['sha256'] for case in selected}) != len(selected):
+            raise ValueError(f"Context {target} has duplicate prompts.")
+        waves.extend(selected[i:i + args.concurrency] for i in range(0, len(selected), args.concurrency))
+    cases = [case for wave in waves for case in wave]
     followup = getattr(args, "retrieval_manifest", None)
     if followup:
         document = json.loads(followup.read_text(encoding="utf-8"))
@@ -238,7 +265,7 @@ def run(args, shared_server=None):
     out.mkdir(parents=True, exist_ok=False)
     status = {"engine": args.engine, "lane": args.lane, "weights": args.weights,
               "kv_dtype": args.kv_dtype, "revision": args.revision, "notes": args.notes,
-              "concurrency": 1, "context_limit": args.context_limit, "output_tokens": args.tokens,
+              "concurrency": args.concurrency, "context_limit": args.context_limit, "output_tokens": args.tokens,
               "protocol": protocol,
               "manifest_tokenizer_sha256": manifest.get("tokenizer_sha256"),
               "manifest_corpus_sha256": manifest.get("corpus_sha256"),
@@ -299,39 +326,65 @@ def run(args, shared_server=None):
                 save_json(out / "warmup.json", warmup)
                 if warmup.get("error"):
                     raise RuntimeError(f"Short warmup failed: {warmup['error']}")
-            for index, case in enumerate(cases):
-                result = dict(case)
-                target, payload = case["target_tokens"], case["payload_tokens"]
+            for wave_index, wave in enumerate(waves):
+                target = wave[0]["target_tokens"]
+                reason = None
                 if server.poll() is not None:
                     log_name = "shared_server_log" if shared_server is not None else "server.log"
-                    result.update(status="server_exited", reason=f"Server exited with code {server.poll()}; see {log_name}.")
-                elif payload + args.tokens > args.context_limit:
-                    result.update(status="context_not_configured", reason="Payload and requested output exceed this lane's configured context.")
+                    kind, reason = "server_exited", f"Server exited with code {server.poll()}; see {log_name}."
+                elif any(case["payload_tokens"] + args.tokens > args.context_limit for case in wave):
+                    kind, reason = "context_not_configured", "Payload and requested output exceed this lane's configured context."
+                if reason:
+                    results = [{**case, "status": kind, "reason": reason, "wave": wave_index} for case in wave]
                 else:
-                    text = (manifest_directory / case["file"]).read_text(encoding="utf-8")
-                    if digest(text) != case["sha256"]:
-                        raise ValueError(f"Prompt hash mismatch: {case['file']}")
-                    print(f"{args.lane}: {target} input tokens, repeat {case['repeat']}", flush=True)
-                    if args.sample_process:
-                        result["process_before"] = process_snapshot(server.pid)
-                    result["request_started_utc"] = now()
-                    start = time.monotonic()
-                    raw = one_request(client, {"prompt": text}, index)
-                    result.update(wall_s=time.monotonic() - start, request=raw, request_ended_utc=now())
-                    if args.sample_process:
-                        result["process_after"] = process_snapshot(server.pid)
-                    kind, reason = completion_status(raw, payload, target, args.tokens, args.tolerance, retrieval)
-                    result.update(status=kind, reason=reason)
-                    if kind == "ok":
-                        result.update(prompt_tokens=raw["prompt_tokens"], completion_tokens=raw["completion_tokens"])
-                        if retrieval:
-                            scores = grade_retrieval(raw["content"], case["needles"])
-                            result.update(retrieval_scores=scores, retrieval_recovered=sum(s["recovered"] for s in scores))
-                        else:
-                            result.update(ttft_s=raw["ttft_s"], effective_prefill_tok_s=raw["prompt_tokens"] / raw["ttft_s"],
-                                          decode_tok_s=raw["decode_tok_s"], e2e_s=raw.get("e2e_s"))
-                print(f"{args.lane}: {target} repeat {case['repeat']} {result['status']}", flush=True)
-                status["cases"].append(result)
+                    prompts = []
+                    for case in wave:
+                        prompt = (manifest_directory / case["file"]).read_text(encoding="utf-8")
+                        if digest(prompt) != case["sha256"]:
+                            raise ValueError(f"Prompt hash mismatch: {case['file']}")
+                        prompts.append(prompt)
+                    print(f"{args.lane}: {target} input tokens, {len(wave)} simultaneous requests", flush=True)
+                    before = process_snapshot(server.pid) if args.sample_process else None
+                    started = now()
+                    barrier = Barrier(len(wave))
+
+                    def request(position):
+                        barrier.wait()
+                        return one_request(client, {"prompt": prompts[position]}, wave_index * args.concurrency + position)
+
+                    if len(wave) == 1:
+                        responses = [request(0)]
+                    else:
+                        with ThreadPoolExecutor(max_workers=len(wave)) as workers:
+                            try:
+                                responses = list(workers.map(request, range(len(wave))))
+                            except (Exception, KeyboardInterrupt):
+                                # Release workers still waiting for peers and close live connections before joining them.
+                                barrier.abort()
+                                stop_server(server)
+                                raise
+                    ended = now()
+                    after = process_snapshot(server.pid) if args.sample_process else None
+                    results = []
+                    for case, raw in zip(wave, responses):
+                        kind, reason = completion_status(raw, case["payload_tokens"], target, args.tokens, args.tolerance, retrieval)
+                        result = {**case, "wave": wave_index, "wall_s": raw.get("e2e_s"), "request": raw,
+                                  "request_started_utc": started, "request_ended_utc": ended,
+                                  "status": kind, "reason": reason}
+                        if args.sample_process:
+                            result.update(process_before=before, process_after=after)
+                        if kind == "ok":
+                            result.update(prompt_tokens=raw["prompt_tokens"], completion_tokens=raw["completion_tokens"],
+                                          ttft_s=raw["ttft_s"], decode_tok_s=raw["decode_tok_s"], e2e_s=raw["e2e_s"])
+                            if raw["ttft_s"]:
+                                result["effective_prefill_tok_s"] = raw["prompt_tokens"] / raw["ttft_s"]
+                            if retrieval:
+                                scores = grade_retrieval(raw["content"], case["needles"])
+                                result.update(retrieval_scores=scores, retrieval_recovered=sum(s["recovered"] for s in scores))
+                        results.append(result)
+                for result in results:
+                    print(f"{args.lane}: {target} repeat {result['repeat']} {result['status']}", flush=True)
+                status["cases"].extend(results)
                 save_json(status_path, status)
             if followup:
                 child = argparse.Namespace(**vars(args))
@@ -351,15 +404,7 @@ def run(args, shared_server=None):
     finally:
         if server is not None and shared_server is None:
             status["server_exit_code_before_cleanup"] = server.poll()
-            with suppress(ProcessLookupError):
-                os.killpg(server.pid, signal.SIGTERM)
-            if server.poll() is None:
-                try:
-                    server.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    with suppress(ProcessLookupError):
-                        os.killpg(server.pid, signal.SIGKILL)
-                    server.wait()
+            stop_server(server)
         if monitor is not None and monitor.poll() is None:
             monitor.terminate()
             try:
@@ -501,6 +546,8 @@ def main():
     bench.add_argument("--results", type=Path, required=True)
     bench.add_argument("--sizes", type=int, nargs="+")
     bench.add_argument("--tokens", type=int, default=128)
+    bench.add_argument("--concurrency", type=int, default=1, help="Clients launched together at each context length.")
+    bench.add_argument("--batches", type=int, help="Waves per context length, using distinct manifest prompts.")
     bench.add_argument("--reasoning", choices=["top", "kwargs"], default="kwargs")
     bench.add_argument("--timeout", type=float, default=1800)
     bench.add_argument("--startup-timeout", type=float, default=900)
@@ -525,6 +572,8 @@ def main():
     if args.mode == "run":
         if args.tokens < 2 or args.context_limit < 1 or args.tolerance < 0:
             parser.error("Use at least two generated tokens, positive context and nonnegative tolerance.")
+        if args.concurrency < 1 or (args.batches is not None and args.batches < 1):
+            parser.error("Concurrency and batch count must be positive.")
 
         def interrupt_lane(_signo, _frame):
             raise KeyboardInterrupt

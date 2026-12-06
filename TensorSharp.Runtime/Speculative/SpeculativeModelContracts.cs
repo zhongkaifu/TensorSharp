@@ -592,7 +592,8 @@ namespace TensorSharp.Runtime.Speculative
         /// own drafter state: <paramref name="anchors"/>[i] is sequence i's next token
         /// at <paramref name="positions"/>[i], <paramref name="carries"/>[i] its carried
         /// feature row. Fills each <paramref name="tokensOut"/>[i] / <paramref name="confOut"/>[i]
-        /// with the drafter's full proposal block, before any gate. False when the
+        /// with the drafter's proposal block, before any gate. If <see cref="BatchDraftTakesNarrowBlocks"/> is true,
+        /// the caller can use the same shorter buffer length for every sequence. False when the
         /// drafter cannot batch; the caller then drafts per sequence.
         /// </summary>
         bool TryDraftBatch(IReadOnlyList<string> requestIds, int[] anchors, float[][] carries, int[] positions,
