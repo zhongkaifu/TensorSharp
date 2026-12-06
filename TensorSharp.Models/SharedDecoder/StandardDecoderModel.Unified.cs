@@ -993,7 +993,8 @@ namespace TensorSharp.Models
                 CheckpointsDeclinedForRoom++;
                 return false;
             }
-            if (GraphExecutor?.Capabilities.SlotBoundRecordings != true) return true;
+            if (GraphExecutor?.Capabilities.SlotBoundRecordings != true)
+                return RoomForUnmanagedSlotCopy(slot, slot.Length, mayEvict: true, needed: false);
             int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, slot.Length));
             if (_slotPool != null && _slotPool.Exists(p => p.Capacity >= capacity)) return true;
             if (RoomForTwoSlots(capacity) != false) return true;

@@ -708,7 +708,7 @@ namespace TensorSharp.Models
         private bool RoomForSlotCopy(Slot source, int capacityTokens, bool mayEvict, bool needed, string what, out int copyCapacity)
         {
             copyCapacity = capacityTokens;
-            if (!DeviceRoomManaged) return true;
+            if (!DeviceRoomManaged) return RoomForUnmanagedSlotCopy(source, capacityTokens, mayEvict, needed);
             int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, capacityTokens));
             if (_slotPool?.Exists(p => p.Capacity >= capacity) == true) return true;
             long bytes = SlotBytesEstimate(capacity);
@@ -724,6 +724,39 @@ namespace TensorSharp.Models
             }
             return EnsureDeviceRoom(bytes, RunningSlots(source), RoomUse.Slot, mayEvict, what, CacheBlockBytes(capacity))
                 || (needed && EnsureDeviceRoom(bytes, RunningSlots(source), RoomUse.SlotFloor, mayEvict, what, CacheBlockBytes(capacity)));
+        }
+
+        /// <summary>
+        /// <see cref="RoomForSlotCopy(Slot, int, bool, bool, string, out int)"/> on one device whose memory admits slots but
+        /// which this model does not manage (<see cref="AdmitsSlotsByDeviceMemory"/>: ggml_cuda, Metal). An optional copy (a
+        /// prompt-end checkpoint) is made only where the device has its bytes beside the headroom, after finished
+        /// conversations other than the source are released, the oldest first; a needed one is made as before. Unchecked,
+        /// the copy was made on a full device, or allocated and zero-filled on the host before its device copies were
+        /// refused: a 157K-token prompt of Qwen4-35B-A3B beside two earlier conversations spent 3-7 s between its first and
+        /// second token on the copy, and 4-22 s on one it then declined.
+        /// </summary>
+        private bool RoomForUnmanagedSlotCopy(Slot source, int capacityTokens, bool mayEvict, bool needed)
+        {
+            if (needed || !AdmitsSlotsByDeviceMemory || !_mesh.IsSingleDevice) return true;
+            int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, capacityTokens));
+            if (_slotPool?.Exists(p => p.Capacity >= capacity) == true) return true;
+            long bytes = SlotDeviceBytes(capacity);
+            if (bytes <= 0) return true;
+            bool Fits() => DeviceMemoryProbe() is not { } m || m.Free >= bytes + SlotHeadroom(m.Total) + GgmlReservedBytes;
+            if (Fits()) return true;
+            if (mayEvict && _retainedSlots != null)
+            {
+                foreach (var (key, slot) in _retainedSlots.OrderBy(kv => kv.Value.RetainedAt).ToList())
+                {
+                    if (ReferenceEquals(slot, source) || InAnyShare(slot)) continue;
+                    _retainedSlots.Remove(key);
+                    DisposeSlot(slot);
+                    _prefixCacheSink?.OnPayloadInvalidated(key, InvalidationReason.NativeSlotReclaimed);
+                    if (Fits()) return true;
+                }
+            }
+            CheckpointsDeclinedForRoom++;
+            return false;
         }
 
         // ---------------------------------------------------------------- the allocator's reclaimer

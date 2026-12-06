@@ -3982,7 +3982,15 @@ namespace
                 // ggml reports system memory for unified-memory devices and when
                 // GGML_CUDA_ENABLE_UNIFIED_MEMORY is set; a virtual device id
                 // ("<bus id>-vN") shares its GPU. Leave all of those to ggml.
-                if (props.type == GGML_BACKEND_DEVICE_TYPE_GPU && props.device_id != nullptr
+                // On Windows ggml has no such report: an integrated device gets the same
+                // cudaMemGetInfo reading a discrete one does, system memory counted in,
+                // so it is corrected by its adapter's own memory below as well.
+#if defined(_WIN32)
+                const bool measured = props.type == GGML_BACKEND_DEVICE_TYPE_GPU || props.type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+#else
+                const bool measured = props.type == GGML_BACKEND_DEVICE_TYPE_GPU;
+#endif
+                if (measured && props.device_id != nullptr
                     && std::strstr(props.device_id, "-v") == nullptr
                     && std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") == nullptr
                     && cudaDeviceGetByPCIBusId(&resolved, props.device_id) != cudaSuccess)

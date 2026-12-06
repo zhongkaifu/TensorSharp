@@ -127,6 +127,37 @@ public sealed class DeviceRoomTests : IDisposable
         Continue(model, "run");
     }
 
+    /// <summary>On one ggml_cuda device, whose memory this model reads but does not manage, a prompt-end checkpoint's copy
+    /// is made only where the device has room beside its headroom: the oldest conversation the prefix cache keeps is
+    /// released for it, and it is declined where releasing them makes no room (the copy was made unchecked, on a device
+    /// already full).</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ACheckpointCopyOnGgmlCudaIsMadeOnlyWhereTheDeviceHasRoom()
+    {
+        using Qwen35RuntimeModel model = Create(BackendType.GgmlCuda);
+        var sink = new RecordingPayloadSink();
+        var cache = (IPrefixCacheModel)model;
+        cache.AttachPrefixCache(sink);
+        model.DeviceMemoryProbe = () => (16 * GB, 16 * GB);
+        foreach (string key in new[] { "k0", "k1" })
+        {
+            Prompt(model, key);
+            Assert.True(model.RetainSequenceCacheAs(key, key));
+        }
+        Prompt(model, "run");
+        model.DeviceMemoryProbe = () => (model.RetainedPayloadKeys.Count <= 1 ? 8 * GB : GB / 8, 16 * GB);
+
+        Assert.True(cache.TryCaptureCopy("run", "checkpoint", out _));
+        Assert.Equal(new[] { ("k0", InvalidationReason.NativeSlotReclaimed) }, sink.Reports);
+        Assert.Equal(new[] { "checkpoint", "k1" }, model.RetainedPayloadKeys.OrderBy(k => k, StringComparer.Ordinal));
+        Assert.Equal(0, model.CheckpointsDeclinedForRoom);
+
+        model.DeviceMemoryProbe = () => (GB / 8, 16 * GB);
+        Assert.False(cache.TryCaptureCopy("run", "checkpoint2", out _));
+        Assert.Equal(1, model.CheckpointsDeclinedForRoom);
+        Continue(model, "run");
+    }
+
     /// <summary>A new request whose slot does not fit waits beside a running one (the scheduler re-queues it); alone, it is
     /// refused with the numbers before any of it runs where its slot does not fit beside the headroom, and runs where it does
     /// (narrower prompt steps, decode that records only where it finds room).</summary>
