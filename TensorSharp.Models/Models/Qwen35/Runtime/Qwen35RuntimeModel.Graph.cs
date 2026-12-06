@@ -458,8 +458,11 @@ namespace TensorSharp.Models
         internal bool? CudaGdnPrefillNormForTests { get; set; }
         internal bool? CudaGdnPackedRaggedPrefillForTests { get; set; }
         internal int PackedRaggedPrefillLayersForTests { get; private set; }
+        internal bool? CudaVerifyContiguousConvForTests { get; set; }
+        internal int VerifyContiguousConvLayersForTests { get; private set; }
 
         private readonly bool _shareCudaGdnActivation = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION") == "1";
+        private readonly bool _cudaVerifyContiguousConv = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_CONTIGUOUS_CONV") == "1";
 
         protected override int EmitRecurrentMixer(GraphStep step, int layer, int normed)
         {
@@ -670,8 +673,17 @@ namespace TensorSharp.Models
                 }
                 else
                 {
-                    // ggml_concat writes a contiguous result, so it reads the transposed view directly.
-                    convIn = step.Op(GraphOp.Concat, stackalloc[] { window, step.Transpose(qkv) }, stackalloc long[] { 0 });
+                    int channelsByTime = step.Transpose(qkv);
+                    // The tiled CUDA copy makes the narrow verify rows contiguous for ggml's contiguous concat kernel.
+                    if ((CudaVerifyContiguousConvForTests ?? _cudaVerifyContiguousConv)
+                        && this is Qwen4ExpRuntimeModel && _backend == BackendType.GgmlCuda
+                        && Mesh.IsSingleDevice && step.Rank < 0 && LayerPlacement == null && !AnyExpertLayerOffloaded()
+                        && step.Sequences == 1 && step.IsVerification && count is 3 or 5)
+                    {
+                        channelsByTime = step.Cont(channelsByTime);
+                        if (CudaVerifyContiguousConvForTests == true) VerifyContiguousConvLayersForTests++;
+                    }
+                    convIn = step.Op(GraphOp.Concat, stackalloc[] { window, channelsByTime }, stackalloc long[] { 0 });
                     conv = step.Op(GraphOp.Silu, step.Op(GraphOp.SsmConv, convIn, convW));
                 }
                 // Q, K, V as [head, heads, tokens, 1] views of the conv output; where the backend reads

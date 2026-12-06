@@ -263,6 +263,83 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
                 $"verify/commit changed the bits of logits at step {step}");
     }
 
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    public void CudaContiguousVerifyConvPreservesRowsAndContinuation(int sequences, bool greedy)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-verify-contiguous-conv.gguf"),
+            indexerTopK: 8, indexerHeads: 4);
+
+        (List<float[]> Logits, List<int[]> Drawn) Run(bool contiguous)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda)
+            {
+                CudaVerifyContiguousConvForTests = contiguous,
+            };
+            var unified = (IUnifiedBatchModel)model;
+            var verifier = (IBatchedSpeculativeTarget)model;
+            string[] ids = Enumerable.Range(0, sequences).Select(s => $"r{s}").ToArray();
+            int[] positions = Prompts[..sequences];
+            var last = new float[sequences][];
+            foreach (string id in ids) Assert.Equal(0, unified.EnsureSequenceSlot(id, 256));
+            Assert.True(unified.TryForwardUnified(ids, positions.Select((count, s) => Prompt(s, count)).ToArray(), new int[sequences], last));
+            Assert.Equal(0, model.VerifyContiguousConvLayersForTests);
+            if (greedy) Assert.True(unified.SupportsUnifiedGreedyIds);
+
+            int vocab = model.Config.VocabSize;
+            var logits = new List<float[]>();
+            var drawn = new List<int[]>();
+            (int Width, int Keep)[] windows = [(3, 2), (5, 5)];
+            foreach (var (width, keep) in windows)
+            {
+                int[] tokens = Enumerable.Range(0, sequences).SelectMany(s => Prompt(s + width, width)).ToArray();
+                int[] kept = Enumerable.Range(0, sequences).Select(s => s == 0 ? keep : width + 1 - keep).ToArray();
+                for (int s = 0; s < sequences; s++) tokens[s * width] = ArgMax(last[s]);
+
+                int before = model.VerifyContiguousConvLayersForTests;
+                int[] targetIds = new int[sequences * width];
+                if (greedy)
+                    Assert.True(verifier.TryBatchedSpecVerify(ids, positions, width, tokens, targetIds, null));
+                else
+                {
+                    var rows = new float[sequences * width * vocab];
+                    Assert.True(verifier.TryBatchedSpecVerifyLogits(ids, positions, width, tokens, rows, null));
+                    logits.Add(rows);
+                    for (int row = 0; row < targetIds.Length; row++) targetIds[row] = ArgMax(rows.AsSpan(row * vocab, vocab));
+                }
+                int afterVerify = model.VerifyContiguousConvLayersForTests;
+                if (contiguous && sequences == 1) Assert.True(afterVerify > before, $"W{width} used the original convolution layout");
+                else Assert.Equal(0, afterVerify);
+                drawn.Add(targetIds);
+
+                verifier.CommitBatchedSpecVerify(ids, positions, kept);
+                var next = new int[sequences][];
+                for (int s = 0; s < sequences; s++)
+                {
+                    next[s] = [targetIds[s * width + kept[s] - 1]];
+                    positions[s] += kept[s];
+                }
+                Assert.True(unified.TryForwardUnified(ids, next, positions, last));
+                Assert.Equal(afterVerify, model.VerifyContiguousConvLayersForTests);
+                for (int s = 0; s < sequences; s++) positions[s]++;
+                logits.AddRange(last.Select(row => (float[])row.Clone()));
+            }
+            foreach (string id in ids) unified.ReleaseSequenceState(id);
+            return (logits, drawn);
+        }
+
+        var baseline = Run(false);
+        var candidate = Run(true);
+        for (int i = 0; i < baseline.Drawn.Count; i++) Assert.Equal(baseline.Drawn[i], candidate.Drawn[i]);
+        for (int i = 0; i < baseline.Logits.Count; i++)
+            Assert.True(MemoryMarshal.Cast<float, int>(baseline.Logits[i].AsSpan())
+                .SequenceEqual(MemoryMarshal.Cast<float, int>(candidate.Logits[i].AsSpan())),
+                $"verify/commit changed the bits of logits at output {i}");
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void CudaReservedVerifyWindowReusesSnapshotsAcrossWidths()
     {
