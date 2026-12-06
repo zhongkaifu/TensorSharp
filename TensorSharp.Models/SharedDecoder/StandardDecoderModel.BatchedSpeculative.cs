@@ -315,7 +315,7 @@ namespace TensorSharp.Models
         /// logits and, for each sequence that asked (<paramref name="features"/>[s] not null), its rows' drafter
         /// features, row-major [rows][feature width].</summary>
         private bool TryRunCapturingGraph(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
-            float[][] outLogits, float[][] features)
+            float[][] outLogits, float[][] features, PackedPromptEmbedding packed = null)
         {
             bool dflash = HasBlockFeatures;
             int feat0 = SpecFeatureSize;
@@ -330,6 +330,7 @@ namespace TensorSharp.Models
                 CaptureTail = tail,
                 // A unified step: prompt chunks and decode tokens, as the plain unified step marks them.
                 PromptChunks = MarksPromptChunks(true, counts),
+                PackedEmbedding = packed,
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, (int[])starts.Clone(), request, out GraphResult result))
                 return false;

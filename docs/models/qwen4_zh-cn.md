@@ -316,6 +316,18 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
   --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
 ```
 
+CUDA DFlash2 还可以单独启用两项执行优化。
+`TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` 在首次验证分配循环状态时预留首选短窗口容量，
+首次遇到五行验证时可继续使用同一组缓冲区，保留已录制的其他宽度的图。收益在 64K 单路解码测到，测试通过
+`TS_SPEC_ADAPTIVE=0` 固定验证调度。使用自适应策略时，验证加速可能改变暂停推测的时机，
+从而改变普通解码和验证内核的执行顺序。
+`TS_Q4E_CUDA_PACKED_HC_VERIFY=1` 在双路、合计四至八行的验证步中合并相邻的 Q8_0
+超连接 down 和 inject 投影。
+
+`TS_PACKED_PROMPT_EMBEDDING=1` 让符合条件的单设备 GGML 提示块按原始格式传入已选嵌入行，
+在 decoder 计算图内将它们展开为 F32。CUDA 的 Q5_K 和 Metal 的 IQ4_NL 路径均使用原权重，
+省去在设备端另驻留整张嵌入表。
+
 TensorAgent 从 48 GB 内存档位提供 **Qwen4 35B-A3B**，使用 Mac 预设固定的模型
 文件、可选图像投影器和可选 DFlash2 草稿。已有模型可以在模型列表中下载并加载草稿。
 成功挂载草稿且启用投机解码时，应用使用 DFlash2。没有草稿时仍可使用 n-gram 投机解码。

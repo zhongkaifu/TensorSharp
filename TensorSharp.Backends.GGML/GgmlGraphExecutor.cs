@@ -296,6 +296,15 @@ namespace TensorSharp.GGML
         public bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank)
             => lowRank == 256 && TakesDecodeHyperConnectionShape(rows, hidden, streams);
 
+        public bool TakesPackedPromptEmbedding(int format, long width)
+            => format switch
+            {
+                GraphFormat.IQ4_NL => Capabilities.DeviceIq4NlLookup && width % 256 == 0,
+                GraphFormat.Q5_K => Backend == GgmlBackendType.Cuda && width % 256 == 0,
+                GraphFormat.F16 or GraphFormat.BF16 or GraphFormat.Q8_0 => Backend == GgmlBackendType.Cuda,
+                _ => false,
+            };
+
         public bool TakesDecodeHyperConnectionScatter(int rows, int hidden, int streams)
             => _hcPipeline && TakesDecodeHyperConnectionShape(rows, hidden, streams);
 

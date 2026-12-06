@@ -429,6 +429,24 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
   --config config/qwen4-35b-a3b-cuda.json --no-spec --mmproj none
 ```
 
+The CUDA DFlash2 preset can also use two opt-in execution changes.
+`TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW=1` reserves the preferred short recurrent
+window when verification first allocates its state buffers. When the first
+five-row window arrives, the verifier keeps the existing buffers and previously
+recorded graph widths. The measured benefit was in 64K single-stream decode with
+`TS_SPEC_ADAPTIVE=0` used to hold the verification schedule fixed. Under
+adaptive scheduling, shorter step times can change when the governor parks
+speculation and therefore change the sequence of decode and verify kernels.
+`TS_Q4E_CUDA_PACKED_HC_VERIFY=1` combines the adjacent Q8_0 hyper-connection
+down and injection projections in two-sequence verify steps with four to eight
+rows in total.
+
+`TS_PACKED_PROMPT_EMBEDDING=1` stages the selected token embedding rows
+in their stored format for eligible single-device GGML prompt chunks. The
+decoder graph expands them to F32 on the device. For the tested CUDA Q5_K and
+Metal IQ4_NL embeddings, this uses the original weights and avoids an extra
+device copy of the full embedding table.
+
 TensorAgent offers **Qwen4 35B-A3B** from the 48 GB memory tier, using the Mac
 preset's pinned files, optional image projector and optional DFlash2 companion.
 For an already installed model, download the draft from the Models list and

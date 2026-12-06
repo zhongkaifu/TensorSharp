@@ -4,6 +4,8 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System.Runtime.InteropServices;
+
 using TensorSharp;
 using TensorSharp.Cuda;
 using TensorSharp.Models;
@@ -119,6 +121,67 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
     [GgmlFact(BackendType.GgmlMetal)]
     public void MetalStridedQsaVerifyPreservesRejectedAndKeptRows() => CheckStridedQsaVerify(BackendType.GgmlMetal);
 
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void PackedQ8HyperConnectionVerifyPreservesMixedKeptRows(int window)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        using var env = new EnvScope();
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-packed-hc-verify.gguf"),
+            indexerTopK: 8, indexerHeads: 4, packedHcInputs: true);
+        const string packedProduct = "blk.0.hc_attn_down_inject.weight";
+        string[] ids = ["first", "second"];
+        List<float[]> Measure(bool packed)
+        {
+            env.Set("TS_Q4E_CUDA_PACKED_HC_VERIFY", packed ? "1" : "0");
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda)
+            {
+                CaptureLayersForTests = [],
+                ProductTapPrefixesForTests = [packedProduct],
+            };
+            var unified = (IUnifiedBatchModel)model;
+            var batched = (IBatchedSpeculativeTarget)model;
+            var output = new float[1][];
+            var rows = new List<float[]>();
+            int[] lengths = [21, 30];
+            for (int lane = 0; lane < ids.Length; lane++)
+            {
+                Assert.Equal(0, unified.EnsureSequenceSlot(ids[lane], 256));
+                Assert.True(unified.TryForwardUnified([ids[lane]], [Prompt(lane, lengths[lane])], [0], output));
+                Assert.DoesNotContain(packedProduct, model.ProductCapturesForTests.Keys);
+                rows.Add((float[])output[0].Clone());
+            }
+            var solo = new float[window * model.Config.VocabSize];
+            Assert.True(batched.TryBatchedSpecVerifyLogits([ids[0]], [lengths[0]], window, Prompt(0, window), solo, null));
+            Assert.DoesNotContain(packedProduct, model.ProductCapturesForTests.Keys);
+            batched.CommitBatchedSpecVerify([ids[0]], [lengths[0]], [1]);
+            lengths[0]++;
+            rows.Add(solo);
+            for (int replay = 0; replay < 2; replay++)
+            {
+                int[] first = [8 + replay, 13, 18, 23];
+                int[] second = [25 + replay, 42, 55, 61];
+                int[] tokens = first.Take(window).Concat(second.Take(window)).ToArray();
+                var verify = new float[tokens.Length * model.Config.VocabSize];
+                Assert.True(batched.TryBatchedSpecVerifyLogits(ids, lengths, window, tokens, verify, null));
+                Assert.Equal(packed, model.ProductCapturesForTests.ContainsKey(packedProduct));
+                rows.Add(verify);
+                int[] kept = replay == 0 ? [1, window] : [window, 1];
+                batched.CommitBatchedSpecVerify(ids, lengths, kept);
+                for (int lane = 0; lane < ids.Length; lane++) lengths[lane] += kept[lane];
+            }
+            for (int lane = 0; lane < ids.Length; lane++)
+            {
+                Assert.True(unified.TryForwardUnified([ids[lane]], [[46 + lane]], [lengths[lane]], output));
+                rows.Add((float[])output[0].Clone());
+            }
+            return rows;
+        }
+        Assert.Equal(0, Apart(Measure(packed: false), Measure(packed: true)));
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void ResidentSnapshotCommitMatchesThePerSlotGraphs()
     {
@@ -138,6 +201,94 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
             Assert.Equal(Kept.Length, model.ResidentStateCommitBatches);
             for (int i = 0; i < lanes.Length; i++) Assert.Equal(0, Apart(perSlot[i], batched[i]));
         }
+    }
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void CudaReservedVerifyWindowReusesSnapshotsAcrossWidths()
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-reserved-verify.gguf"),
+            indexerTopK: 8, indexerHeads: 4);
+        (int Width, int Keep)[] windows = [(3, 2), (5, 3), (3, 1), (6, 4)];
+
+        List<float[]> RunWindows(int reserve, int[] capacities, bool reuseAtFive)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda)
+            {
+                InitialVerifySnapshotCapacityForTests = reserve,
+            };
+            var unified = (IUnifiedBatchModel)model;
+            var batched = (IBatchedSpeculativeTarget)model;
+            string[] ids = ["r0"];
+            int position = Prompts[0];
+            int vocab = model.Config.VocabSize;
+            var logits = new float[1][];
+            Assert.Equal(0, unified.EnsureSequenceSlot(ids[0], 256));
+            Assert.True(unified.TryForwardUnified(ids, [Prompt(0, position)], [0], logits));
+
+            (int Capacity, Tensor Verify, Tensor ConvHistory, Tensor PleHistory)[] Snapshots()
+            {
+                Assert.False(model.BindSequenceCache(ids[0])); // Bind the existing slot to inspect its owned buffers.
+                try { return model.VerifySnapshotBuffersForTests(); }
+                finally { model.RestorePrimaryCache(); }
+            }
+
+            var snapshots = Snapshots();
+            Assert.NotEmpty(snapshots);
+            Assert.All(snapshots, s =>
+            {
+                Assert.Equal(0, s.Capacity);
+                Assert.Null(s.Verify);
+                Assert.Null(s.ConvHistory);
+                Assert.Null(s.PleHistory);
+            });
+
+            var outputs = new List<float[]> { (float[])logits[0].Clone() };
+            int next = ArgMax(logits[0]);
+            for (int step = 0; step < windows.Length; step++)
+            {
+                var (width, keep) = windows[step];
+                int[] tokens = Prompt(step, width);
+                tokens[0] = next;
+                var rows = new float[width * vocab];
+                Assert.True(batched.TryBatchedSpecVerifyLogits(ids, [position], width, tokens, rows, null));
+                batched.CommitBatchedSpecVerify(ids, [position], [keep]);
+
+                var current = Snapshots();
+                Assert.Equal(snapshots.Length, current.Length);
+                Assert.Single(current, s => s.PleHistory != null);
+                Assert.All(current, s =>
+                {
+                    Assert.Equal(capacities[step], s.Capacity);
+                    Assert.NotNull(s.Verify);
+                    Assert.NotNull(s.ConvHistory);
+                });
+                if (step == 1)
+                    for (int layer = 0; layer < current.Length; layer++)
+                    {
+                        Assert.Equal(reuseAtFive, ReferenceEquals(snapshots[layer].Verify, current[layer].Verify));
+                        Assert.Equal(reuseAtFive, ReferenceEquals(snapshots[layer].ConvHistory, current[layer].ConvHistory));
+                        if (current[layer].PleHistory != null)
+                            Assert.Equal(reuseAtFive, ReferenceEquals(snapshots[layer].PleHistory, current[layer].PleHistory));
+                    }
+                snapshots = current;
+                outputs.Add(rows);
+                next = ArgMax(rows.AsSpan((keep - 1) * vocab, vocab));
+                position += keep;
+            }
+            Assert.True(unified.TryForwardUnified(ids, [new[] { next }], [position], logits));
+            outputs.Add((float[])logits[0].Clone());
+            model.OnSequenceReleased(ids[0]);
+            return outputs;
+        }
+
+        var geometric = RunWindows(0, [4, 8, 8, 8], reuseAtFive: false);
+        var reserved = RunWindows(5, [5, 5, 5, 8], reuseAtFive: true);
+        Assert.Equal(geometric.Count, reserved.Count);
+        for (int i = 0; i < geometric.Count; i++)
+            Assert.True(MemoryMarshal.Cast<float, int>(geometric[i].AsSpan())
+                .SequenceEqual(MemoryMarshal.Cast<float, int>(reserved[i].AsSpan())),
+                $"verify/commit changed the bits of logits at step {i}");
     }
 
     private void CheckStridedQsaVerify(BackendType backend)

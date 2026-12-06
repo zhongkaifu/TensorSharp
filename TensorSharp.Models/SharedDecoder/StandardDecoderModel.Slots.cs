@@ -1592,9 +1592,14 @@ namespace TensorSharp.Models
             bool[] aside = null;
             try
             {
-                embedded = EmbedStep(flatTokens);
-                InjectRows(embedded, rowIO, lastRows);
                 bool capture = rowIO == null && ((features != null && Array.Exists(features, f => f != null)) || CaptureLayersForTests != null);
+                PackedPromptEmbedding packed = rowIO?.InputRows == null && MarksPromptChunks(true, counts)
+                    ? PreparePackedPromptEmbedding(flatTokens) : null;
+                if (packed == null)
+                {
+                    embedded = EmbedStep(flatTokens);
+                    InjectRows(embedded, rowIO, lastRows);
+                }
                 // A lone speculating request's prompt chunk hands the draft layer its rows, and every speculating request's
                 // chunk its DFlash ring's (FollowPlainPrompt); a request that does not speculate, its ring's where one is free
                 // (FollowUnspeculatedPrompt).
@@ -1603,10 +1608,10 @@ namespace TensorSharp.Models
                     ? PlanDraftFollow(slots[0], starts[0], null) : DraftFollow.None;
                 float[] draftRows = follow != DraftFollow.None ? PrepareDraftFollow(slots[0], chunks[0], media: false) : null;
                 DFlashFollowPlan dflash = promptEnds == null ? null : PlanDFlashFollow(requestIds.ToArray(), starts, counts, promptEnds, aside);
-                if (capture ? TryRunCapturingGraph(embedded, slots, queryStart, counts, starts, outLogits, features)
+                if (capture ? TryRunCapturingGraph(embedded, slots, queryStart, counts, starts, outLogits, features, packed)
                     : RunFollowingDFlash(ref dflash, plan => TryRunGraph(embedded, slots, queryStart, counts, (int[])starts.Clone(),
                           wantLogits: rowIO?.Logits ?? true, out float[][] graphLogits, rowIO?.Hidden, follow: follow, draftRows: draftRows, dflash: plan, prompt: true,
-                          slotOwnedLogits: true)
+                          slotOwnedLogits: true, packedEmbedding: packed)
                           && CopyLogits(graphLogits, outLogits)))
                 {
                     BatchedForwardCount++;

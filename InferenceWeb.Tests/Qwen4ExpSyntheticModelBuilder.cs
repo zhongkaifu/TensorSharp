@@ -67,7 +67,8 @@ internal static class Qwen4ExpSyntheticModelBuilder
         GgmlType? matrixNormType = null, bool qsa = true, int expertCount = Experts, int expertUsedCount = ExpertsUsed,
         int hiddenSize = Hidden, bool q4kxlExperts = false, bool tiedOutput = false, GgmlType? expertDownType = null,
         float expertDownGain = 0.25f, GgmlType? expertGateUpType = null, int expertFf = ExpertFf, GgmlType routerType = GgmlType.F32,
-        GgmlType projectionType = GgmlType.Q8_0, GgmlType recurrentGateType = GgmlType.F32, int indexerHeads = IndexerHeads)
+        GgmlType projectionType = GgmlType.Q8_0, GgmlType recurrentGateType = GgmlType.F32, int indexerHeads = IndexerHeads,
+        bool packedHcInputs = false, GgmlType embeddingType = GgmlType.Q8_0)
     {
         if (expertCount < 1 || expertUsedCount < 1 || expertUsedCount > expertCount)
             throw new System.ArgumentOutOfRangeException(nameof(expertUsedCount), "Expert counts must be positive, and selected experts cannot exceed total experts.");
@@ -126,8 +127,9 @@ internal static class Qwen4ExpSyntheticModelBuilder
             return conv;
         }
 
-        var embd = Gen("token_embd.weight", 1.0f, hiddenSize, Vocab);
-        embd.Type = GgmlType.Q8_0;
+        var embd = embeddingType is GgmlType.IQ4_NL or GgmlType.Q5_K ? Blocks("token_embd.weight", embeddingType, 1.0f, hiddenSize, Vocab)
+            : Gen("token_embd.weight", 1.0f, hiddenSize, Vocab);
+        embd.Type = embeddingType;
         t.Add(embd);
         if (!tiedOutput)
             t.Add(Blocks("output.weight", GgmlType.Q6_K, 1.2f / System.MathF.Sqrt(hiddenSize), hiddenSize, Vocab));
@@ -145,9 +147,13 @@ internal static class Qwen4ExpSyntheticModelBuilder
             foreach (string part in new[] { "attn", "ffn" })
             {
                 t.Add(Norm(p + $"hc_{part}_norm.weight", hcDim));
-                t.Add(Proj(p + $"hc_{part}_down.weight", hcDim, HcLowRank));
+                if (packedHcInputs)
+                    t.Add(Proj(p + $"hc_{part}_down_inject.weight", hcDim, HcLowRank + Hc, GgmlType.Q8_0));
+                else
+                    t.Add(Proj(p + $"hc_{part}_down.weight", hcDim, HcLowRank));
                 t.Add(Proj(p + $"hc_{part}_up.weight", HcLowRank, hcDim));
-                t.Add(Gen(p + $"hc_{part}_inject.weight", 1.5f / System.MathF.Sqrt(hcDim), hcDim, Hc));
+                if (!packedHcInputs)
+                    t.Add(Gen(p + $"hc_{part}_inject.weight", 1.5f / System.MathF.Sqrt(hcDim), hcDim, Hc));
             }
 
             if (IsRecurrent(il))

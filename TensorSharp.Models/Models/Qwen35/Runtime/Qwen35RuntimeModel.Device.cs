@@ -24,6 +24,15 @@ namespace TensorSharp.Models
     {
         private bool DeviceRecurrence => IsGgmlBackend;
 
+        /// <summary>Exact capacity to reserve when first building a recurrent verify window, or zero for geometric growth.</summary>
+        protected virtual int InitialVerifySnapshotCapacity => 0;
+
+        private protected bool EnsureVerifyBuffers(DeviceGdnState state, int rows)
+        {
+            int capacity = InitialVerifySnapshotCapacity;
+            return capacity == 0 ? state.EnsureSpecBuffers(rows) : state.EnsureSpecBuffers(rows, capacity);
+        }
+
         /// <summary>The recurrence runs as program nodes over tensor-held states (every backend with a
         /// graph executor on one shard; GGML's per-rank native block under tensor parallelism).</summary>
         private bool TensorRecurrence => DeviceRecurrence || ((ShardDegree == 1 || RankGraphs) && GraphExecutor != null);
@@ -340,12 +349,16 @@ namespace TensorSharp.Models
                 => (Verify?.Storage.ByteLength ?? 0) + (ConvHistory?.Storage.ByteLength ?? 0) + (SavedInputs?.Storage.ByteLength ?? 0);
 
             /// <summary>Room for a <paramref name="rows"/>-row verify; true when the buffers moved.</summary>
-            public virtual bool EnsureSpecBuffers(int rows)
+            public virtual bool EnsureSpecBuffers(int rows) => EnsureSpecBuffers(rows, 0);
+
+            internal virtual bool EnsureSpecBuffers(int rows, int initialCapacity)
             {
                 bool moved = false;
                 if (rows > SnapshotCapacity)
                 {
-                    int capacity = 4;
+                    // The first few verify widths may use a shorter window than the draft's preferred one.
+                    // Reserve them together without rounding up if the model supplies an initial capacity.
+                    int capacity = SnapshotCapacity == 0 && initialCapacity >= rows ? initialCapacity : 4;
                     while (capacity < rows) capacity *= 2;
                     Free(Verify);
                     Free(ConvHistory);

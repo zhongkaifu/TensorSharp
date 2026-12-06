@@ -223,6 +223,9 @@ namespace TensorSharp.Graph
         bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible, int weightFormat)
             => weightFormat == GraphFormat.BF16 && TakesSharedExpertDecodeOverlap(rows, hidden, feedForward, legacyEligible);
 
+        /// <summary>Expands selected embedding rows from their stored format to F32 inside a prompt graph.</summary>
+        bool TakesPackedPromptEmbedding(int format, long width) => false;
+
         /// <summary>Whether the executor takes a hyper-connection read over one decode row per sequence.</summary>
         bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank) => false;
 

@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 using TensorSharp.GGML;
 
@@ -326,8 +327,38 @@ namespace TensorSharp.Models
             public void Dispose() => Plan.Dispose();
         }
 
-        /// <summary>What a step returns besides advancing the caches.</summary>
-        private sealed class GraphRequest
+        private sealed record PackedPromptEmbedding(byte[] Data, int Format, int Rows);
+
+        private readonly bool _usePackedPromptEmbedding =
+            Environment.GetEnvironmentVariable("TS_PACKED_PROMPT_EMBEDDING") == "1";
+
+        /// <summary>Stage only the selected rows at their original bit width. The same device plan expands them and
+        /// consumes the resulting F32 embedding, so no device-resident copy of the entire vocabulary is required.</summary>
+        private unsafe PackedPromptEmbedding PreparePackedPromptEmbedding(int[] tokens)
+        {
+            if (!_usePackedPromptEmbedding || tokens.Length < 128 || !_mesh.IsSingleDevice || _rankGraphs || StepAdapter != null
+                || !_quantWeights.TryGetValue("token_embd.weight", out QuantizedWeight table) || !table.HasHostData
+                || table.Ne0 != Config.HiddenSize || table.HasBonsaiEmbeddingInverse
+                || GraphExecutor?.TakesPackedPromptEmbedding(table.GgmlType, table.Ne0) != true)
+                return null;
+            foreach (int token in tokens)
+                if (token < 0 || token >= table.Ne1)
+                    throw new ArgumentOutOfRangeException(nameof(tokens), "A token is outside the embedding table.");
+
+            long rowBytes = NativeDequant.RowSize(table.GgmlType, table.Ne0);
+            byte[] data = GC.AllocateUninitializedArray<byte>(checked((int)(rowBytes * tokens.Length)));
+            fixed (byte* destination = data)
+            {
+                nint host = table.Data, upload = (nint)destination;
+                Parallel.For(0, tokens.Length, row =>
+                    Buffer.MemoryCopy((byte*)host + tokens[row] * rowBytes, (byte*)upload + row * rowBytes, rowBytes, rowBytes));
+            }
+            BeginEmbeddingStep(tokens);
+            return new PackedPromptEmbedding(data, table.GgmlType, tokens.Length);
+        }
+
+        /// <summary>What a step receives and returns besides advancing the caches.</summary>
+        private sealed record GraphRequest
         {
             /// <summary>Logits of each sequence's last row, or of every row.</summary>
             public bool LastRowLogits { get; init; } = true;
@@ -369,6 +400,7 @@ namespace TensorSharp.Models
             /// the prompt entry points (<see cref="PromptStep"/>), never for a verify window, a re-forward of generated rows or
             /// a draft step.</summary>
             public bool PromptChunks { get; init; }
+            public PackedPromptEmbedding PackedEmbedding { get; init; }
 
             /// <summary>What the request changes in the emitted program (a streamed step's template key).</summary>
             public string Shape =>
@@ -377,16 +409,11 @@ namespace TensorSharp.Models
                 + (LogitRows != null ? ":l" + string.Join(".", LogitRows) : "") + (LastRowHidden ? ":h" : "")
                 + (FollowDraft == DraftFollow.None ? "" : $":f{(int)FollowDraft}{(DraftRows != null ? "e" : "")}")
                 + (FollowDFlash == null ? "" : $":df{FollowDFlash.Key}")
-                + (PromptChunks ? ":p" : "");
+                + (PromptChunks ? ":p" : "")
+                + (PackedEmbedding != null ? ":e" : "");
 
             /// <summary>This request with the DFlash rings' follow <paramref name="plan"/> (null: none).</summary>
-            public GraphRequest WithDFlashFollow(DFlashFollowPlan plan) => new()
-            {
-                LastRowLogits = LastRowLogits, AllRowLogits = AllRowLogits, GreedyIds = GreedyIds, Suppression = Suppression, LogitRows = LogitRows,
-                CaptureLayers = CaptureLayers, CaptureTail = CaptureTail, CaptureFinal = CaptureFinal, LastRowHidden = LastRowHidden, RecurrentSnapshots = RecurrentSnapshots,
-                PositionTable = PositionTable, FollowDraft = FollowDraft, DraftRows = DraftRows, FollowDFlash = plan,
-                PromptChunks = PromptChunks,
-            };
+            public GraphRequest WithDFlashFollow(DFlashFollowPlan plan) => this with { FollowDFlash = plan };
         }
 
         /// <summary>Whether a step of these per-sequence row <paramref name="counts"/> forwarding prompt tokens marks its
@@ -1374,7 +1401,8 @@ namespace TensorSharp.Models
         /// step forwards prompt tokens (<see cref="GraphRequest.PromptChunks"/>, <see cref="MarksPromptChunks"/>).</summary>
         private bool TryRunGraph(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             bool wantLogits, out float[][] logits, float[][] lastHidden, int[] positionTable = null, DraftFollow follow = DraftFollow.None,
-            float[] draftRows = null, DFlashFollowPlan dflash = null, bool prompt = false, bool slotOwnedLogits = false)
+            float[] draftRows = null, DFlashFollowPlan dflash = null, bool prompt = false, bool slotOwnedLogits = false,
+            PackedPromptEmbedding packedEmbedding = null)
         {
             logits = null;
             bool greedy = wantLogits && _greedyLastRows && GraphGreedyIds;
@@ -1392,6 +1420,7 @@ namespace TensorSharp.Models
                 LastRowLogits = wantLogits, GreedyIds = greedy, Suppression = greedy ? _greedySuppressed : null, LogitRows = logitRows,
                 PositionTable = positionTable, FollowDraft = follow, DraftRows = draftRows,
                 FollowDFlash = dflash, LastRowHidden = wantHidden, PromptChunks = MarksPromptChunks(prompt, counts),
+                PackedEmbedding = packedEmbedding,
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, starts, request, out GraphResult result))
                 return false;
@@ -1477,16 +1506,36 @@ namespace TensorSharp.Models
                 return false;
             }
 
-            int rows = (int)hidden.Sizes[0];
-            bool replayable = true;
+            int rows = request.PackedEmbedding?.Rows ?? (int)hidden.Sizes[0];
+            bool replayable = request.PackedEmbedding == null;
             foreach (int c in counts) replayable &= c <= SmallChunkRows;
             if (_mesh.Stages > 1)
                 return TryRunStagedGraphStep(hidden, slots, first, counts, starts, request, replayable, out result);
             if (_rankGraphs)
                 return TryRunRankedGraphStep(hidden, null, slots, first, counts, starts, request, WholeStack, out result);
-            CachedGraph graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
-                step => EmitStep(step, hidden, request), out StepOutputs outputs, out bool owned, shape: request.Shape,
-                advanceHidden: request.PositionTable == null ? hidden : null);
+            CachedGraph graph;
+            StepOutputs outputs;
+            bool owned;
+            try
+            {
+                graph = RunTraced(rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, 0,
+                    step => EmitStep(step, hidden, request), out outputs, out owned, shape: request.Shape,
+                    advanceHidden: request.PositionTable == null ? hidden : null);
+            }
+            catch (InvalidOperationException ex) when (request.PackedEmbedding != null && IsGraphAllocationFailure(ex))
+            {
+                // Expansion adds a temporary tensor to the device plan. If its compute buffer does not fit,
+                // retry the same step with the ordinary F32 input. The failed allocation wrote no state.
+                FreeGraphMemory();
+                graph = null;
+                outputs = default;
+                owned = false;
+            }
+            if (graph == null && request.PackedEmbedding != null)
+            {
+                using Tensor fallback = Embedding(StepTokens);
+                return TryRunGraphStep(fallback, slots, first, counts, starts, request with { PackedEmbedding = null }, out result);
+            }
             if (graph == null) return false;
             CountDeviceRoutes(graph, outputs);
             HandOverDeviceRoutes(graph, outputs, starts, counts);
@@ -2048,7 +2097,19 @@ namespace TensorSharp.Models
             int n = step.Sequences, rows = step.Rows, hiddenSize = Config.HiddenSize, width = StreamWidth;
             var outputs = new StepOutputs { Logits = -1, Final = -1, Hidden = -1 };
             // The first stage widens the embedded rows into the residual stream; later stages receive it.
-            int embedded = from == 0 ? step.HiddenInput(hidden, hiddenSize, rows) : -1;
+            int embedded = -1;
+            if (from == 0)
+            {
+                if (request.PackedEmbedding is { } packed)
+                {
+                    int input = step.InputQuantizedRows(packed.Data, packed.Format, hiddenSize, rows);
+                    var indices = new int[rows];
+                    for (int i = 0; i < rows; i++) indices[i] = i;
+                    embedded = step.Op(GraphOp.GetRows, input, step.ConstantInputI32(indices, rows));
+                }
+                else
+                    embedded = step.HiddenInput(hidden, hiddenSize, rows);
+            }
             int h = from == 0 ? EmitStreamInput(step, embedded) : step.HiddenInput(hidden, width, rows);
             // A later stage takes what the family carries beside the stream (Gemma 4's per-layer embeddings).
             if (from > 0 && StageCarryWidth > 0)
@@ -4620,6 +4681,8 @@ namespace TensorSharp.Models
             internal bool PromptChunks { get; set; }
             /// <summary>Keep the recurrent state after every row (a verify window).</summary>
             public bool RecurrentSnapshots { get; }
+            /// <summary>A verify window, excluding short prompt chunks that also save recurrent states.</summary>
+            public bool IsVerification => RecurrentSnapshots && !_m._promptScope;
             /// <summary>Cache rows below this are masked out (a draft layer that resumed after a gap).</summary>
             public int AttentionFloor { get; init; }
             /// <summary>Each sequence's floor in place of <see cref="AttentionFloor"/> (a batched draft step's lanes, whose
