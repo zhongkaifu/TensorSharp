@@ -263,14 +263,21 @@ namespace TensorSharp.Models
             }
         }
 
-        private readonly bool _reserveVerifyWindow = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW") == "1";
-        private readonly bool _useVerifyWindowTiers = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_WINDOW_TIERS") == "1";
+        private readonly string _reserveVerifyWindow = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW");
+        private readonly string _useVerifyWindowTiers = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_WINDOW_TIERS");
         internal int? InitialVerifySnapshotCapacityForTests { get; set; }
 
-        protected override int InitialVerifySnapshotCapacity
+        private bool CudaCausalDFlashVerify => _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
+            && HasDFlash && DFlashSettings is { CausalBlock: true, MixerInputTaps: true };
+
+        internal static bool UsesLongVerifyPlans(int sequences, int position, long qsaBudget)
+            => sequences == 1 && position >= 65536 && position >= qsaBudget;
+
+        protected override int ResolveInitialVerifySnapshotCapacity(int sequences, int position)
             => _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
                 ? InitialVerifySnapshotCapacityForTests
-                    ?? (_reserveVerifyWindow && HasDFlash && DFlashSettings is { CausalBlock: true, MixerInputTaps: true }
+                    ?? (CudaCausalDFlashVerify && (_reserveVerifyWindow == "1"
+                        || (_reserveVerifyWindow == null && UsesLongVerifyPlans(sequences, position, Ple.QsaBudget)))
                         ? Math.Max(4, SpecPreferredDraftWindow + 1) : 0)
                 : 0;
 
@@ -318,9 +325,9 @@ namespace TensorSharp.Models
         public override int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
         {
             // Long-context CUDA DFlash2 can amortize the cold builds of widths 2 and 4 over the width 3 and 5 plans.
-            if (_useVerifyWindowTiers && _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
-                && HasDFlash && DFlashSettings is { CausalBlock: true, MixerInputTaps: true }
-                && positions.Length == 1 && positions[0] >= Ple.QsaBudget && requiredRows is 2 or 4)
+            if (requiredRows is 2 or 4 && CudaCausalDFlashVerify && positions.Length == 1
+                && (_useVerifyWindowTiers == "1" && positions[0] >= Ple.QsaBudget
+                    || _useVerifyWindowTiers == null && UsesLongVerifyPlans(positions.Length, positions[0], Ple.QsaBudget)))
                 return Math.Min(reservedRows, requiredRows + 1);
             return requiredRows;
         }
@@ -748,7 +755,7 @@ namespace TensorSharp.Models
                     step.Effect(step.Op(GraphOp.Cpy, step.View2(padded, width, history, width * f, (long)count * width * f), past));
                 else if (history > 0)
                 {
-                    if (EnsureVerifyBuffers(state, count)) NoteGraphBindingsChanged();
+                    if (EnsureVerifyBuffers(state, count, step, s)) NoteGraphBindingsChanged();
                     int all = step.State(state.PleConvHistory, GraphFormat.F32, width, history + state.SnapshotCapacity);
                     step.Effect(step.Op(GraphOp.Cpy, padded, step.View2(all, width, history + count, width * f, 0)));
                 }

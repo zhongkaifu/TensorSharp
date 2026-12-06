@@ -2381,6 +2381,66 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.Equal(0, hindered.InjectedForwardAllocationFailures);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PrefillKeepsLearnedComputeBoundForOnlyTheLiveRequest(bool retain)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture("dense");
+        using var model = Create(path);
+        using var control = Create(path);
+        IUnifiedBatchModel unified = model, expected = control;
+        foreach (string id in new[] { "a", "b" })
+        {
+            unified.EnsureSequenceSlot(id, 2048);
+            expected.EnsureSequenceSlot(id, 2048);
+        }
+
+        var attempts = new List<string>();
+        int failures = 2;
+        model.ForwardAllocationFailureForTests = (ids, rows) =>
+        {
+            attempts.Add(string.Join(",", ids.Select((id, s) => $"{id}:{rows[s]}")));
+            if (failures == 0 || ids.Count != 1 || ids[0] != "a" || rows[0] != 512) return false;
+            failures--;
+            return true;
+        };
+        int[] a = Enumerable.Range(0, 512).Select(i => 8 + i % 31).ToArray();
+        int[] b = Enumerable.Range(0, 512).Select(i => 48 + i % 37).ToArray();
+        var actual = new float[1][];
+        var reference = new float[1][];
+        Assert.True(unified.TryForwardUnified(["a"], [a], [0], actual));
+        Assert.True(expected.TryForwardUnified(["a"], [a[..256]], [0], reference));
+        Assert.True(expected.TryForwardUnified(["a"], [a[256..]], [256], reference));
+        Assert.Equal(reference[0], actual[0]);
+        Assert.Equal(new[] { "a:512", "a:512", "a:256", "a:256" }, attempts);
+        attempts.Clear();
+
+        var mixed = new float[2][];
+        var mixedReference = new float[2][];
+        Assert.True(unified.TryForwardUnified(["a", "b"], [a, b], [512, 0], mixed));
+        Assert.True(expected.TryForwardUnified(["a", "b"], [a[..256], b], [512, 0], mixedReference));
+        Assert.True(expected.TryForwardUnified(["a"], [a[256..]], [768], reference));
+        Assert.Equal(reference[0], mixed[0]);
+        Assert.Equal(mixedReference[1], mixed[1]);
+        Assert.Equal(new[] { "a:256,b:512", "a:256" }, attempts);
+        attempts.Clear();
+
+        if (retain)
+        {
+            Assert.True(model.RetainSequenceCacheAs("a", "kept-a"));
+            Assert.True(model.TryRebindRetainedCache("kept-a", "a"));
+        }
+        else
+        {
+            unified.ReleaseSequenceState("a");
+            unified.EnsureSequenceSlot("a", 2048);
+        }
+        Assert.True(unified.TryForwardUnified(["a"], [a], [retain ? 1024 : 0], actual));
+        Assert.Equal(new[] { "a:512" }, attempts);
+    }
+
     /// <summary>The NextN layer's draft chains of several requests run as one draft-layer forward a step over their slots
     /// (each lane's final-normed row chained, where qwen4exp chains its stream): each lane drafts what its own chain does,
     /// on the managed CPU through the test seam and on the CUDA executor.</summary>

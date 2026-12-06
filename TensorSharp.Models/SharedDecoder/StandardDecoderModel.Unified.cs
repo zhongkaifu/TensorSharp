@@ -65,11 +65,15 @@ namespace TensorSharp.Models
                 BackendType.Cuda => CudaPromptStepTokens(remaining),
                 _ => 0,
             };
-            // A family whose prompt steps grow with the attention window caps them (FamilyPromptStepTokens), and a prompt
-            // one of whose chunks did not fit the device keeps the rows it then ran in (MemoryPromptStepCap).
-            if (start == 0) _memoryPromptStepCap = 0;
+            // A family whose prompt steps grow with the attention window caps them (FamilyPromptStepTokens).
+            // Limits learned from failed steps are enforced against each request when its rows are forwarded.
             int family = remaining > 0 ? FamilyPromptStepTokens(start, remaining) : 0;
-            if (_memoryPromptStepCap > 0) family = family > 0 ? Math.Min(family, _memoryPromptStepCap) : _memoryPromptStepCap;
+            if (!_useLearnedPromptStepCaps)
+            {
+                if (start == 0) _legacyMemoryPromptStepCap = 0;
+                if (_legacyMemoryPromptStepCap > 0)
+                    family = family > 0 ? Math.Min(family, _legacyMemoryPromptStepCap) : _legacyMemoryPromptStepCap;
+            }
             if (family > 0) own = Math.Min(remaining, own > 0 ? Math.Min(own, family) : family);
             return PipelinedSoloStep(remaining, own);
         }

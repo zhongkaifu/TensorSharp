@@ -676,7 +676,7 @@ namespace TensorSharp.Models
                     var state = (DeviceGdnState)step.SequenceState(s, layer);
                     operands[s] = Operands(s);
                     windows[s] = step.State(state.Conv, GraphFormat.F32, convRows, channels);
-                    if (EnsureVerifyBuffers(state, step.Counts[s])) NoteGraphBindingsChanged();
+                    if (EnsureVerifyBuffers(state, step.Counts[s], step, s)) NoteGraphBindingsChanged();
                     histories[s] = HistoryView(state, step.Counts[s]);
                     saved &= state.WindowInPlace(step.Counts[s]) && state.SavedInputs != null;
                     if (saved) planes[s] = step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats);
@@ -762,7 +762,7 @@ namespace TensorSharp.Models
                 bool inPlaceWindow = keep && viaBacking && state.WindowInPlace(count);
                 if (keep)
                 {
-                    if (EnsureVerifyBuffers(state, count)) NoteGraphBindingsChanged();
+                    if (EnsureVerifyBuffers(state, count, step, s)) NoteGraphBindingsChanged();
                     cap = state.SnapshotCapacity;
                     if (!inPlaceWindow) verify = step.State(state.Verify, GraphFormat.F32, cap * (state.RowFloats + stateFloats));
                 }

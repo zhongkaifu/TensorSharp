@@ -27,9 +27,12 @@ namespace TensorSharp.Models
         /// <summary>Exact capacity to reserve when first building a recurrent verify window, or zero for geometric growth.</summary>
         protected virtual int InitialVerifySnapshotCapacity => 0;
 
-        private protected bool EnsureVerifyBuffers(DeviceGdnState state, int rows)
+        /// <summary>The initial verify capacity for a step's lane count and position.</summary>
+        protected virtual int ResolveInitialVerifySnapshotCapacity(int sequences, int position) => InitialVerifySnapshotCapacity;
+
+        private protected bool EnsureVerifyBuffers(DeviceGdnState state, int rows, GraphStep step, int sequence)
         {
-            int capacity = InitialVerifySnapshotCapacity;
+            int capacity = ResolveInitialVerifySnapshotCapacity(step.Sequences, step.Starts[sequence]);
             return capacity == 0 ? state.EnsureSpecBuffers(rows) : state.EnsureSpecBuffers(rows, capacity);
         }
 

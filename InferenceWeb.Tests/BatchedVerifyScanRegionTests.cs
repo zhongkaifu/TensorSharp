@@ -203,6 +203,14 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(1, 65535, 2051, false)]
+    [InlineData(1, 65536, 2051, true)]
+    [InlineData(1, 65536, 66000, false)]
+    [InlineData(2, 65536, 2051, false)]
+    public void AutomaticVerifyPlansRequireASingleLongSparseWindow(int sequences, int position, int qsaBudget, bool expected)
+        => Assert.Equal(expected, Qwen4ExpRuntimeModel.UsesLongVerifyPlans(sequences, position, qsaBudget));
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void CudaReservedVerifyWindowReusesSnapshotsAcrossWidths()
     {
