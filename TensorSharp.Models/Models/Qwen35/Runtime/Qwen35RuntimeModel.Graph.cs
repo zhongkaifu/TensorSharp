@@ -465,6 +465,7 @@ namespace TensorSharp.Models
         private readonly bool _shareCudaGdnActivation = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION") == "1"
             || Environment.GetEnvironmentVariable("TS_Q4E_CUDA_GDN_Q5_MATVEC") == "1";
         private readonly bool _cudaVerifyContiguousConv = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_CONTIGUOUS_CONV") == "1";
+        private readonly bool _cudaPackedSoloVerify = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_GDN_SOLO_VERIFY") == "1";
 
         protected override int EmitRecurrentMixer(GraphStep step, int layer, int normed)
         {
@@ -507,6 +508,10 @@ namespace TensorSharp.Models
                 && prefillWeight.GgmlType == (int)GgmlTensorType.Q8_0 && prefillWeight.Scale == 1.0f;
             if (packedPrefill && packedRagged) PackedRaggedPrefillLayersForTests++;
             bool split = !isPacked || (step.Rows > step.Sequences && !windowViews && !packedPrefill);
+            bool packedSoloVerify = _cudaPackedSoloVerify && this is Qwen4ExpRuntimeModel && _backend == BackendType.GgmlCuda
+                && step.IsVerification && step.Sequences == 1 && step.Rows is >= 2 and <= 5 && step.Rank < 0
+                && Mesh.IsSingleDevice && LayerSplitGroup == null && LayerPlacement == null && !AnyExpertLayerOffloaded()
+                && StepAdapter == null && BonsaiHadamard == null && ProductTapPrefixesForTests == null;
             int proj = -1, qkvAll = -1, zAll = -1, betaAll = -1, alphaAll = -1;
             if (!isPacked)
             {
@@ -530,6 +535,7 @@ namespace TensorSharp.Models
                 {
                     (qkvAll, zAll) = ProjectionPair(qkvGate, "attn_qkv.weight", "attn_gate.weight", channels, v);
                     (betaAll, alphaAll) = ProjectionPair(betaAlpha, "ssm_beta.weight", "ssm_alpha.weight", vHeads, vHeads);
+                    if (packedSoloVerify) zAll = step.Cont(zAll);
                 }
             }
             else if (split)
@@ -553,14 +559,18 @@ namespace TensorSharp.Models
             {
                 if (!_quantWeights.ContainsKey(name))
                     return (step.MatMul(LayerName(layer, first), normed), step.MatMul(LayerName(layer, second), normed));
-                if (!step.IsDecode || step.RecurrentSnapshots || step.Rows != 1)
+                if (!packedSoloVerify && (!step.IsDecode || step.RecurrentSnapshots || step.Rows != 1))
                     return (step.MatMulRows(name, 0, firstRows, normed), step.MatMulRows(name, firstRows, secondRows, normed));
                 return SplitProjection(step.MatMul(name, normed), firstRows, secondRows);
             }
 
             (int First, int Second) SplitProjection(int product, long firstRows, long secondRows)
-                => (step.View2(product, firstRows, 1, firstRows * f, 0),
-                    step.View2(product, secondRows, 1, secondRows * f, firstRows * f));
+            {
+                long stride = (firstRows + secondRows) * f;
+                return step.Rows == 1
+                    ? (step.View2(product, firstRows, 1, firstRows * f, 0), step.View2(product, secondRows, 1, secondRows * f, firstRows * f))
+                    : (step.View2(product, firstRows, step.Rows, stride, 0), step.View2(product, secondRows, step.Rows, stride, firstRows * f));
+            }
 
             // The beta sigmoid needs dense input. Copy the narrow block once, then take each sequence's rows from it.
             if (packedPrefill) betaAll = step.Cont(step.View2(proj, vHeads, step.Rows, nb1, (channels + v) * f));

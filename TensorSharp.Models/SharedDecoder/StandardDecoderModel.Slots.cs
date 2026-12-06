@@ -1311,10 +1311,10 @@ namespace TensorSharp.Models
                                                               && chunks[0]?.Length >= 2 * MinMemoryPromptStepRows)
                 {
                     // A lone prompt chunk whose compute buffer does not fit beside its slot (nothing of it ran: a graph's
-                    // build allocates before it runs) runs in quarter steps. The request keeps that bound even when the
-                    // operator chose an explicit scheduler step size. Other requests keep their own widths.
+                    // build allocates before it runs) halves its width. A half that still does not fit can split again.
+                    // The request keeps the resulting bound even with an explicit scheduler step size.
                     FreeGraphMemory();
-                    int rows = Math.Max(MinMemoryPromptStepRows, chunks[0].Length / 4 / MinMemoryPromptStepRows * MinMemoryPromptStepRows);
+                    int rows = chunks[0].Length / 2 / MinMemoryPromptStepRows * MinMemoryPromptStepRows;
                     if (_useLearnedPromptStepCaps)
                         (_memoryPromptStepCaps ??= new Dictionary<string, int>(StringComparer.Ordinal))[requestIds[0]] = rows;
                     else

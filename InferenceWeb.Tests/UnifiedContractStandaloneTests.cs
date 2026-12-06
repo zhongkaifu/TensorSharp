@@ -22,6 +22,7 @@ using TensorSharp.Models;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Scheduling.PrefixCache;
+using TensorSharp.Runtime.Speculative;
 using TensorSharp.Server;
 
 namespace InferenceWeb.Tests;
@@ -37,10 +38,11 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
     }
 
-    private static SchedulerConfig Configuration(bool prefixCache = true) => new()
+    private static SchedulerConfig Configuration(bool prefixCache = true, bool speculationEnabled = false) => new()
     {
         BlockSize = 8, NumBlocks = 256, MaxNumBatchedTokens = 64, MaxNumRunningSequences = 4,
         MaxPrefillChunkSize = 16, SoloPrefillChunkSize = 64, EnablePrefixCaching = prefixCache, StopRepetition = false,
+        Speculation = new SpeculationOptions { Enabled = speculationEnabled },
     };
 
     private static List<int> Tokens(int count, int start = 1) => Enumerable.Range(start, count).ToList();
@@ -71,16 +73,19 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    public async Task UnifiedIntermediateChunksCanOmitLogitsAndMayDecline(bool supportsPrefillWithoutLogits, bool decline)
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public async Task UnifiedIntermediateChunksCanOmitLogitsAndMayDecline(
+        bool supportsPrefillWithoutLogits, bool decline, bool speculationEnabled)
     {
         var model = new UnifiedOnlyOracle
         {
             RowIO = true, PrefillWithoutLogits = supportsPrefillWithoutLogits, DeclineRowIO = decline,
         };
-        using var engine = new InferenceEngine(model, Configuration(prefixCache: false), NullLogger.Instance);
+        using var engine = new InferenceEngine(model, Configuration(prefixCache: false, speculationEnabled: speculationEnabled), NullLogger.Instance);
         List<int> prompt = Tokens(192);
         var request = new SequenceState("prompt", prompt, 4, 8, SamplingConfig.Greedy, sharedPrefixTokens: 128);
 

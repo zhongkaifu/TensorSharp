@@ -1,10 +1,14 @@
 {
   // Apply after qwen4-35b-a3b-cuda-dflash2.json for long single-stream text on CUDA with F16 KV.
   // The sparse prefill path was measured with 64K prompts on an RTX PRO 4000 Blackwell 24 GB.
+  // Keep the scan inputs for accepted-prefix replay to leave room for the prefill compute buffer.
   "environment": {
     "TS_GGML_CUDA_SPARSE_PREFILL": "1",
     "TS_GGML_CUDA_QSA_PREFILL_PAIR": "1",
     "TS_GGML_CUDA_QSA_PREFILL_TOP_K": "1",
-    "TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS": "1"
+    "TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS": "1",
+    "TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX": "1",
+    "TS_Q4E_CUDA_PACKED_HC_SOLO_VERIFY": "1",
+    "TS_Q4E_CUDA_PACKED_GDN_SOLO_VERIFY": "1"
   }
 }

@@ -64,6 +64,8 @@ namespace TensorSharp.Models
         private readonly bool _cudaDecodeScatterNorm = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_DECODE_SCATTER_NORM") == "1";
         private readonly bool _useCudaPackedHcVerify =
             Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_HC_VERIFY") == "1";
+        private readonly bool _useCudaPackedHcSoloVerify =
+            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_HC_SOLO_VERIFY") == "1";
 
         /// <summary>Qwen 3.5's text LoRA is not validated through the hyper-connection, PLE and QSA layers: refused.</summary>
         protected override bool SupportsTextLora => false;
@@ -559,7 +561,9 @@ namespace TensorSharp.Models
             int xn = GroupedNorm(step, stream, rows, norm);
             // The adjacent Q8_0 rows share one activation quantization when a single product serves both outputs.
             bool packedDecode = UseCudaPackedHcDecode && step.IsDecode && !step.RecurrentSnapshots && rows == 1;
-            bool packedVerify = _useCudaPackedHcVerify && step.IsVerification && step.Sequences == 2 && rows is >= 4 and <= 8;
+            bool packedVerify = step.IsVerification && (
+                _useCudaPackedHcVerify && step.Sequences == 2 && rows is >= 4 and <= 8
+                || _useCudaPackedHcSoloVerify && CudaCausalDFlashVerify && step.Sequences == 1 && rows is >= 2 and <= 5);
             int projection = packedDownInject != null && (packedDecode || packedVerify) ? step.MatMul(packedDownInject, xn) : -1;
             int rank = p.HcLowRank;
             long projectionStride = (rank + hc) * sizeof(float);

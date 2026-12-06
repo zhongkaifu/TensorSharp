@@ -606,6 +606,57 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("qwen4exp", "dflash2")]
     public Task FirstDecodeStepAfterThePromptDrafts(string family, string variant) => FirstDecodeStepDrafts(family, variant, BackendType.Cpu);
 
+    [Fact]
+    public void Qwen4DFlash2FollowsALogitlessPromptChunk()
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e.gguf"));
+        string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "causal.gguf"),
+            blockSize: 5, layers: 2, slidingWindow: 16, causal: true);
+        using var scored = new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft);
+        using var logitless = new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft);
+        Assert.True(logitless.DFlashSettings.CausalBlock);
+        const string request = "prompt";
+        const int chunk = 16;
+        string[] ids = [request];
+        int[] prompt = Enumerable.Range(40, 24).ToArray();
+        foreach (StandardDecoderModel model in new[] { scored, logitless })
+        {
+            Assert.True(model.DraftSelfCatchUp);
+            model.EnsureSequenceSlot(request, 48);
+            model.FollowPlainPrompt(request, prompt.Length);
+        }
+
+        Assert.True(logitless.SupportsUnifiedPrefillWithoutLogits);
+        var scoredLogits = new float[1][];
+        var logitlessLogits = new float[1][];
+        Assert.True(scored.TryForwardUnified(ids, [prompt[..chunk]], [0], scoredLogits));
+        Assert.True(logitless.TryForwardUnifiedRows(ids, [prompt[..chunk]], [0], [null], [false], logitlessLogits, [null]));
+        Assert.NotNull(scoredLogits[0]);
+        Assert.Null(logitlessLogits[0]);
+        Assert.Equal(1, logitless.GraphDFlashFollows);
+        var run = logitless.DFlashRingRunForTests(request);
+        Assert.True(run.HasValue);
+        Assert.Equal(chunk, run.Value.Filled);
+        Assert.Equal(scored.DFlashRingRunForTests(request), run);
+        for (int layer = 0; layer < logitless.DFlashSettings.NumLayers; layer++)
+        {
+            var (expectedK, expectedV) = scored.DFlashRingContextForTests(request, layer, out int expectedFirst);
+            var (actualK, actualV) = logitless.DFlashRingContextForTests(request, layer, out int actualFirst);
+            Assert.Equal(expectedFirst, actualFirst);
+            Assert.Equal(expectedK, actualK);
+            Assert.Equal(expectedV, actualV);
+        }
+
+        foreach (StandardDecoderModel model in new[] { scored, logitless })
+            model.FollowPlainPrompt(request, prompt.Length);
+        Assert.True(scored.TryForwardUnified(ids, [prompt[chunk..]], [chunk], scoredLogits));
+        Assert.True(logitless.TryForwardUnified(ids, [prompt[chunk..]], [chunk], logitlessLogits));
+        Assert.Equal(scoredLogits[0], logitlessLogits[0]);
+        Assert.Equal(2, logitless.GraphDFlashFollows);
+        Assert.Null(logitless.GraphBlockDraftDeclineReason);
+    }
+
     /// <summary>The same on the direct CUDA backend (the CUDA graph executor), where the prompt's steps must stay exactly
     /// the plain ones for the speculating streams to be plain decoding's.</summary>
     [CudaTheory]
