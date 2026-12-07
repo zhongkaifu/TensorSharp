@@ -64,7 +64,6 @@ public abstract partial class StandardDecoderModel
             || reserveTokens <= promptTokens || draftTokens < 1)
             return 0;
         int maxWindow = Math.Min(Math.Min(slotWindow, MaxAdvancedWindowRows), 1 + Math.Min(draftTokens, SpeculationOptions.MaxAllowedDraftTokens));
-        // Widths shrink by at least one per committed dummy token, so the widest step writes furthest.
         maxWindow = Math.Min(maxWindow, reserveTokens - promptTokens);
         if (maxWindow < 2) return 0;
 
@@ -74,18 +73,35 @@ public abstract partial class StandardDecoderModel
         for (int width = 2; width <= maxWindow; width++)
             widths.Add(Math.Clamp(target.SelectBatchedVerifyWindow(width, maxWindow, position), width, maxWindow));
 
+        int required = Math.Min(reserveTokens, (int)Math.Min(int.MaxValue, (long)promptTokens + 1 + slotWindow));
+        int passesPerWidth = GraphExecutor.Capabilities.VerifyCaptureWarmupPasses;
+        var passes = new List<int>(widths.Count);
+        foreach (int width in widths)
+        {
+            // A single pass commits one row. The next width decreases by at least one, so putting a repeat here
+            // cannot leave any remaining width without space for its first pass.
+            int end = promptTokens + passes.Count + width;
+            passes.Add(width);
+            for (int pass = 1; pass < passesPerWidth && end < reserveTokens && SameVerifyWarmupBucket(width, end); pass++)
+            {
+                passes.Add(width);
+                end++;
+            }
+            required = Math.Max(required, end);
+        }
+
         const string key = "\u0001warm-verify";
         string[] ids = [key];
         int safeToken = Config.VocabSize > 1 ? 1 : 0;
         var clock = Stopwatch.StartNew();
         int refusals = SlotRefusals;
         int completed = 0;
+        int repeated = 0;
         bool pooled = false;
         bool warmup = _inWarmup;
         _inWarmup = true;
         try
         {
-            int required = Math.Min(reserveTokens, (int)Math.Min(int.MaxValue, (long)promptTokens + 1 + slotWindow));
             EnsureSequenceSlot(key, reserveTokens, required);
             if (!PrefillVerifyWarmup(ids, promptTokens, safeToken)) return 0;
 
@@ -95,7 +111,8 @@ public abstract partial class StandardDecoderModel
             float[] features = target.BatchedSpecVerifyKeepsDrafter ? null : new float[(long)maxWindow * SpecFeatureSize];
             using var scope = target.BeginBatchedSpeculation();
             target.BindDraftState(key);
-            foreach (int width in widths)
+            int previousWidth = 0;
+            foreach (int width in passes)
             {
                 // Draft-head serving can reserve the configured window at first use. Run widest first so no following
                 // warmup width grows the snapshot allocation even on models that size it on demand.
@@ -109,7 +126,9 @@ public abstract partial class StandardDecoderModel
                 finally { _warmingSpeculativeVerifier = false; }
                 target.CommitBatchedSpecVerify(ids, position, [1]);
                 position[0]++;
-                completed++;
+                if (width == previousWidth) repeated++;
+                else completed++;
+                previousWidth = width;
             }
         }
         catch (SequenceSlotUnavailableException) { }
@@ -131,9 +150,19 @@ public abstract partial class StandardDecoderModel
                 _inWarmup = warmup;
                 ResetForwardTiming();
             }
-            Console.WriteLine($"    Speculative verify warmup ({promptTokens} prompt tokens, {completed}/{widths.Count} widths, pooled={pooled}): {clock.ElapsedMilliseconds} ms");
+            string repeats = repeated > 0 ? $", {repeated} additional capture passes" : "";
+            Console.WriteLine($"    Speculative verify warmup ({promptTokens} prompt tokens, {completed}/{widths.Count} widths, pooled={pooled}): {clock.ElapsedMilliseconds} ms{repeats}");
         }
         return pooled ? completed : 0;
+    }
+
+    private bool SameVerifyWarmupBucket(int width, int end)
+    {
+        int bucket = DecodeWindowStep;
+        if ((end - 1) / bucket != end / bucket) return false;
+        int[] counts = [width], before = [end - width], after = [end - width + 1];
+        return EmissionVariant(counts, before) == EmissionVariant(counts, after)
+            && RingWrapVariant(counts, before) == RingWrapVariant(counts, after);
     }
 
     private bool PrefillVerifyWarmup(string[] ids, int promptTokens, int safeToken)

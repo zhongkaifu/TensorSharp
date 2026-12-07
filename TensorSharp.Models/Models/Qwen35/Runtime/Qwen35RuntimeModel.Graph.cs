@@ -747,7 +747,7 @@ namespace TensorSharp.Models
                     var state = (DeviceGdnState)step.SequenceState(s, layer);
                     operands[s] = Operands(s);
                     windows[s] = step.State(state.Conv, GraphFormat.F32, convRows, channels);
-                    if (EnsureVerifyBuffers(state, step.Counts[s], step, s)) NoteGraphBindingsChanged();
+                    EnsureVerifyBuffers(state, step.Counts[s], step, s);
                     histories[s] = HistoryView(state, step.Counts[s]);
                     saved &= state.WindowInPlace(step.Counts[s]) && state.SavedInputs != null;
                     if (saved) planes[s] = step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats);
@@ -834,7 +834,7 @@ namespace TensorSharp.Models
                 bool replayPrefix = keep && state.ReplaysVerifyPrefix;
                 if (keep)
                 {
-                    if (EnsureVerifyBuffers(state, count, step, s)) NoteGraphBindingsChanged();
+                    EnsureVerifyBuffers(state, count, step, s);
                     cap = state.SnapshotCapacity;
                     // The recurrence writes the entire used prefix of this scratch before commit can read it.
                     if (!inPlaceWindow && !replayPrefix)

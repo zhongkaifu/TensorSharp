@@ -48,6 +48,8 @@ namespace TensorSharp.Graph
         public bool ConcurrencyReorder { get; init; }
         /// <summary>The bucket a decode step's padded attention window grows by (a window's programs replay).</summary>
         public int DecodeWindowRows { get; init; } = 256;
+        /// <summary>Consecutive runs of a verify plan needed to warm its native capture, when prewarming is requested.</summary>
+        public int VerifyCaptureWarmupPasses { get; init; } = 1;
         /// <summary>Prompt chunks write K/V by row index (no copy into a strided cache view).</summary>
         public bool IndexedCacheWrites { get; init; }
         /// <summary>A prompt chunk that attends its own fresh K/V rows takes them as the permuted views of its projections: it
