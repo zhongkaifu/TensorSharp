@@ -69,6 +69,8 @@ ENV TENSORSHARP_GGML_NATIVE_BUILD_PARALLEL_LEVEL=${GGML_BUILD_JOBS}
 WORKDIR /src
 # Managed and packaging edits must not invalidate the expensive CUDA compilation.
 COPY --from=source /TensorSharp.GGML.Native/ TensorSharp.GGML.Native/
+# GGML's QSA CUDA source includes these headers from the sibling CUDA backend.
+COPY --from=source /TensorSharp.Backends.Cuda/native/kernels/tensorsharp_qsa_topk.cuh /TensorSharp.Backends.Cuda/native/kernels/tensorsharp_graph_qsa_attention.cuh TensorSharp.Backends.Cuda/native/kernels/
 COPY --from=source /eng/fetch-ggml.sh /eng/fetch-cudnn.sh /eng/fetch-vulkan-toolchain.sh eng/
 RUN bash TensorSharp.GGML.Native/build-linux.sh --cuda --no-vulkan -DGGML_NATIVE=OFF \
         -DTENSORSHARP_GGML_NATIVE_ENABLE_NCCL=OFF \
