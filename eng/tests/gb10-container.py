@@ -1,7 +1,8 @@
 """Check the GB10 build gate and real Docker context filtering, without CUDA or a GPU."""
 
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +14,29 @@ dockerfile_bytes = DOCKERFILE.read_bytes()
 assert b"\r\n" not in dockerfile_bytes, "Docker RUN heredocs must retain LF line endings"
 for name in ("package-gb10.sh", "verify-gb10-release.sh"):
     assert b"\r\n" not in (ROOT / "eng" / name).read_bytes(), f"{name}: shell scripts must retain LF line endings"
+# Check the early build layer, not the full checkout copied after compilation.
+dockerfile = dockerfile_bytes.decode("utf-8")
+early, native_build, after = dockerfile.partition("RUN bash TensorSharp.GGML.Native/build-linux.sh")
+assert native_build and "COPY --from=source / ." in after
+qsa_source = (ROOT / "TensorSharp.GGML.Native/tsg_cuda_qsa_keys.cu").read_text(encoding="utf-8")
+shared_headers = sorted(set(re.findall(
+    r'^\s*#\s*include\s*"\.\./(TensorSharp\.Backends\.Cuda/[^"]+)"',
+    qsa_source, flags=re.MULTILINE,
+)))
+assert shared_headers, "expected QSA to share CUDA backend headers"
+early_copies = [
+    line.split()[2:] for line in early.splitlines()
+    if line.startswith("COPY --from=source ")
+]
+for header in shared_headers:
+    assert (ROOT / header).is_file(), header
+    dest = str(PurePosixPath(header).parent) + "/"
+    assert any(
+        "/" + header in sources and target == dest
+        for *sources, target in early_copies
+    ), f"GB10 must copy {header} to {dest} before compiling GGML CUDA"
+print("PASS: shared QSA CUDA headers are staged before native compilation")
+
 bash = shutil.which("bash")
 if bash is None:
     raise SystemExit("The GB10 container check requires Bash on PATH.")
@@ -48,7 +72,7 @@ for build, target, system, cuda, error in [
         assert result.returncode != 0 and error in result.stderr, result.stderr
 print("PASS: native ARM64/CUDA 13 gate; no GPU probe")
 
-included = [
+included = shared_headers + [
     "TensorSharp.Models/Models/LocalEdit.cs",
     "TensorSharp.GGML.Native/build-linux.sh",
     "TensorSharp.GGML.Native/build-windows.ps1",
