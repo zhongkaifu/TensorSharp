@@ -836,7 +836,9 @@ namespace TensorSharp.Models
                 {
                     if (EnsureVerifyBuffers(state, count, step, s)) NoteGraphBindingsChanged();
                     cap = state.SnapshotCapacity;
-                    if (!inPlaceWindow && !replayPrefix) verify = step.State(state.Verify, GraphFormat.F32, cap * (state.RowFloats + stateFloats));
+                    // The recurrence writes the entire used prefix of this scratch before commit can read it.
+                    if (!inPlaceWindow && !replayPrefix)
+                        verify = step.OverwrittenState(state.Verify, GraphFormat.F32, cap * (state.RowFloats + stateFloats));
                 }
                 if (replayPrefix)
                 {

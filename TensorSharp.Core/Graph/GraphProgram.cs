@@ -65,6 +65,8 @@ namespace TensorSharp.Graph
         State = 1,
         /// <summary>Per-run values (activations, positions, masks, write indices).</summary>
         Input = 2,
+        /// <summary>State scratch. This program writes every byte that its consumers will read, including reads by later programs.</summary>
+        OverwrittenState = 3,
     }
 
     /// <summary>Element formats of leaves: GGUF's tensor type ids (the formats weights arrive in).</summary>
@@ -742,7 +744,7 @@ namespace TensorSharp.Graph
             Mix(1); Mix((int)role); Mix(format); Mix(ne);
             if (role != GraphLeafRole.Input)
             {
-                _signatureOnly = role == GraphLeafRole.State;
+                _signatureOnly = role is GraphLeafRole.State or GraphLeafRole.OverwrittenState;
                 Mix(data.ToInt64());
                 _signatureOnly = false;
                 Mix(bytes);

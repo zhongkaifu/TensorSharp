@@ -4915,10 +4915,16 @@ namespace TensorSharp.Models
                 => Rank >= 0 || _m._mesh.Stages > 1 ? _m.Replica(t, _m._activeStage, RankIndex) : t;
 
             /// <summary>Read-write state the graph updates in place (a slot's cache or recurrent state).</summary>
-            public int State(Tensor t, int type, params long[] ne)
+            public int State(Tensor t, int type, params long[] ne) => BindState(GraphLeafRole.State, t, type, ne);
+
+            /// <summary>Scratch state that this program writes before any consumer reads it.</summary>
+            internal int OverwrittenState(Tensor t, int type, params long[] ne)
+                => BindState(GraphLeafRole.OverwrittenState, t, type, ne);
+
+            private int BindState(GraphLeafRole role, Tensor t, int type, ReadOnlySpan<long> ne)
             {
                 if (_states.TryGetValue(t, out int node)) return node;
-                node = TensorLeaf(GraphLeafRole.State, t, type, ne);
+                node = TensorLeaf(role, t, type, ne);
                 _states[t] = node;
                 _stateOrder.Add(t);
                 return node;

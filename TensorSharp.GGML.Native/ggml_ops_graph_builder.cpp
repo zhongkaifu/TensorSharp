@@ -88,6 +88,7 @@ namespace
         LEAF_WEIGHT = 0,
         LEAF_STATE = 1,
         LEAF_INPUT = 2,
+        LEAF_OVERWRITTEN_STATE = 3,
     };
 
     // The op codes, their operand / parameter slots and the schema hash are generated from
@@ -104,6 +105,7 @@ namespace
         bool uploaded;   // bound to compute memory: uploaded every run (and downloaded after, for STATE)
         bool host_only = false;                        // read from host memory at a host-expert pause, never bound
         bool repacked = false;                         // ggml-cpu: bound to its CPU_REPACK copy (ggml_ops_cpu_graph.h)
+        bool overwritten = false;                      // any bytes read from this state are written by the graph first
     };
 
     struct CausalMask
@@ -4683,7 +4685,9 @@ namespace
                 bool needs_upload = false;
                 if (try_bind_cached_tensor(g_backend, dev, leaf.tensor, leaf.data, leaf.bytes, needs_upload, usage))
                 {
-                    if (needs_upload)
+                    // The verify result's used prefix is filled in place, then read by the commit.
+                    // A new device binding for this scratch does not need its host contents.
+                    if (needs_upload && !(leaf.overwritten && g_backend_type == BACKEND_TYPE_CUDA))
                     {
                         // An overlapped step still running may read the device copy this rewrites (TSGgml_GraphOverlapSteps).
                         host_read_barrier();
@@ -4867,6 +4871,9 @@ TSG_EXPORT void TSGgml_PleUvaRelease(std::int64_t id)
 #endif
 }
 
+// Allows a managed graph to lower its overwritten state to ordinary state with a legacy bridge.
+TSG_EXPORT int TSGgml_GraphSupportsOverwrittenState() { return 1; }
+
 // A leaf of `type` with `nd` extents; `data` is null only for an INPUT supplied per run.
 TSG_EXPORT int TSGgml_GraphLeaf(void* handle, int role, int type, int nd, const std::int64_t* ne,
                                 void* data, std::int64_t bytes)
@@ -4880,7 +4887,9 @@ TSG_EXPORT int TSGgml_GraphLeaf(void* handle, int role, int type, int nd, const 
         if (t == nullptr) throw std::runtime_error("graph builder: leaf allocation failed");
         if (static_cast<std::size_t>(bytes) < ggml_nbytes(t) && data != nullptr)
             throw std::runtime_error("graph builder: leaf host buffer is smaller than its tensor");
-        g->leaves.push_back({ t, data, data != nullptr ? ggml_nbytes(t) : 0, role, true });
+        const bool overwritten = role == LEAF_OVERWRITTEN_STATE;
+        g->leaves.push_back({ t, data, data != nullptr ? ggml_nbytes(t) : 0,
+                              overwritten ? LEAF_STATE : role, true, false, false, overwritten });
         if (role == LEAF_INPUT) ggml_set_input(t);
         return push(g, t);
     }

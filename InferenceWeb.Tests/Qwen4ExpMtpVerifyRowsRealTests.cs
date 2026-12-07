@@ -10,7 +10,8 @@ using Xunit.Abstractions;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// Opt-in, on the real Qwen3.8 Flash Next (TS_TEST_QWEN4EXP_MODEL) with its shared MTP head (TS_TEST_QWEN4EXP_MTP), on
+/// Opt-in, on real Qwen4-family weights (TS_TEST_QWEN4EXP_MODEL), using an embedded MTP head or the separately supplied
+/// shared head (TS_TEST_QWEN4EXP_MTP), on
 /// TS_TEST_QWEN4EXP_BACKEND (default <c>cuda</c>): each prompt served through the engine plainly and with the MTP head (the
 /// cost governor off, so every step speculates and the run does not depend on the machine's timing), then the MTP stream
 /// teacher-forced through plain one-row decode. Reported: where the streams part and the plain model's margin there, the
@@ -24,12 +25,47 @@ public sealed class Qwen4ExpMtpVerifyRowsRealTests(ITestOutputHelper output)
 {
     private const int MaxNew = 160;
 
+    [ModelFact("TS_TEST_QWEN4_35B_MODEL", GgmlBackend = BackendType.GgmlCuda)]
+    public async Task Qwen435BEmbeddedMtpMatchesCanonicalGreedy()
+    {
+        string path = Environment.GetEnvironmentVariable("TS_TEST_QWEN4_35B_MODEL")!;
+        using var env = new EnvScope();
+        env.Set("MAX_CONTEXT", "8192");
+        env.ClearSpeculationVars();
+        env.Set("TS_QWEN4_CUDA_GREEDY_PARITY", "1");
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda);
+        Assert.Equal(1024, model.CanonicalGreedyPrefillChunk);
+
+        int[] prompt = Chat(model, string.Concat(Enumerable.Repeat(
+            "The harbor clock marks the end of each shift. The log records each boat and the state of the tide.\n", 128)) +
+            "Continue this harbor log as a short story about the first boat to arrive after midnight.");
+        Assert.InRange(prompt.Length, 1025, 8000);
+        const int maxNew = 128;
+        Served plain = await Serve(model, prompt, null, maxNew, ignoreEos: true);
+        Served drafted = await Serve(model, prompt, Mtp(4), maxNew, ignoreEos: true);
+
+        Assert.Null(plain.Stats);
+        Assert.Equal(0, plain.Completion.PrefixCacheReusedTokens);
+        Assert.Equal(0, drafted.Completion.PrefixCacheReusedTokens);
+        Assert.Equal("max_tokens", plain.Completion.FinishReason);
+        Assert.Equal(plain.Completion.FinishReason, drafted.Completion.FinishReason);
+        Assert.Equal(maxNew, plain.Tokens.Length);
+        Assert.Equal(plain.Tokens, drafted.Tokens);
+        var stats = Assert.IsType<SpeculationStats>(drafted.Stats);
+        Assert.True(stats.TokensDrafted > 0 && stats.TokensAccepted > 0 && stats.VerifySteps > 0,
+            "The embedded MTP head must propose and accept drafts.");
+        output.WriteLine($"{prompt.Length} prompt tokens, {maxNew} identical output tokens, " +
+            $"{stats.TokensAccepted}/{stats.TokensDrafted} drafts accepted in {stats.VerifySteps} verify steps.");
+    }
+
     [ModelFact("TS_TEST_QWEN4EXP_MODEL")]
     public async Task TheMtpStreamAgainstPlainOneRowDecode()
     {
         string path = Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_MODEL")!;
-        string mtp = Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_MTP");
-        Assert.False(string.IsNullOrEmpty(mtp) || !File.Exists(mtp), "TS_TEST_QWEN4EXP_MTP must name the shared MTP head's GGUF");
+        string? mtp = Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_MTP");
+        if (!string.IsNullOrEmpty(mtp))
+            Assert.True(File.Exists(mtp), "TS_TEST_QWEN4EXP_MTP must name the shared MTP head's GGUF");
         BackendType backend = (Environment.GetEnvironmentVariable("TS_TEST_QWEN4EXP_BACKEND") ?? "cuda") switch
         {
             "ggml_cuda" => BackendType.GgmlCuda,
@@ -39,26 +75,24 @@ public sealed class Qwen4ExpMtpVerifyRowsRealTests(ITestOutputHelper output)
         using var env = new EnvScope();
         env.Set("MAX_CONTEXT", "32768");
         env.ClearSpeculationVars();
+        env.Set("TS_QWEN4_CUDA_GREEDY_PARITY", "0");
         using var model = new Qwen4ExpRuntimeModel(path, backend, draftModelPath: mtp);
-        int[] Chat(string user) => model.Tokenizer.Encode(
-            "<|im_start|>user\n" + user + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", addSpecial: false).ToArray();
         var prompts = new (string Name, int[] Ids)[]
         {
-            ("sky", Chat("Explain in a few sentences why the sky is blue, then list three common misconceptions about it.")),
-            ("code", Chat("Write a Python function that merges two sorted lists into one sorted list, with a short docstring and two tests.")),
-            ("zh", Chat("请用三段话介绍光合作用的过程和意义。")),
+            ("sky", Chat(model, "Explain in a few sentences why the sky is blue, then list three common misconceptions about it.")),
+            ("code", Chat(model, "Write a Python function that merges two sorted lists into one sorted list, with a short docstring and two tests.")),
+            ("zh", Chat(model, "请用三段话介绍光合作用的过程和意义。")),
         };
-        var speculation = new SpeculationOptions
-        {
-            Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead, MaxDraftTokens = 3, MinDraftProb = 0.5f, GovernorDisabledForTests = true,
-        };
+        SpeculationOptions speculation = Mtp(3);
         int vocab = model.Config.VocabSize;
         var failures = new List<string>();
         foreach ((string name, int[] prompt) in prompts)
         {
-            (int[] plain, _) = await Serve(model, prompt, null);
-            (int[] drafted, List<BatchedVerifyRecord> steps) = await Serve(model, prompt, speculation);
-            (int[] again, _) = await Serve(model, prompt, speculation);
+            int[] plain = (await Serve(model, prompt, null, MaxNew)).Tokens;
+            Served mtpRun = await Serve(model, prompt, speculation, MaxNew);
+            int[] drafted = mtpRun.Tokens;
+            List<BatchedVerifyRecord> steps = mtpRun.Steps;
+            int[] again = (await Serve(model, prompt, speculation, MaxNew)).Tokens;
             int d = 0;
             while (d < plain.Length && d < drafted.Length && plain[d] == drafted[d]) d++;
 
@@ -104,6 +138,18 @@ public sealed class Qwen4ExpMtpVerifyRowsRealTests(ITestOutputHelper output)
         Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
 
+    private static int[] Chat(ModelBase model, string user) => model.Tokenizer.Encode(
+        "<|im_start|>user\n" + user + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", addSpecial: false).ToArray();
+
+    private static SpeculationOptions Mtp(int maxDraft) => new()
+    {
+        Enabled = true,
+        SpeculatorName = SpeculatorRegistry.DraftHead,
+        MaxDraftTokens = maxDraft,
+        MinDraftProb = 0.5f,
+        GovernorDisabledForTests = true,
+    };
+
     private static (int Best, double Gap) Pick(float[] logits, int vocab, int token)
     {
         int best = 0;
@@ -113,7 +159,9 @@ public sealed class Qwen4ExpMtpVerifyRowsRealTests(ITestOutputHelper output)
         return (best, (double)logits[best] - logits[token]);
     }
 
-    private static async Task<(int[] Tokens, List<BatchedVerifyRecord> Steps)> Serve(ModelBase model, int[] prompt, SpeculationOptions speculation)
+    private sealed record Served(int[] Tokens, List<BatchedVerifyRecord> Steps, InferenceCompletion Completion, SpeculationStats? Stats);
+
+    private static async Task<Served> Serve(ModelBase model, int[] prompt, SpeculationOptions? speculation, int maxNew, bool ignoreEos = false)
     {
         var cfg = new SchedulerConfig
         {
@@ -139,11 +187,16 @@ public sealed class Qwen4ExpMtpVerifyRowsRealTests(ITestOutputHelper output)
                 };
             lock (steps) steps.Add(record);
         };
-        var seq = new SequenceState("probe", prompt, MaxNew, cfg.BlockSize, SamplingConfig.Greedy);
-        var handle = engine.SubmitRequest(seq);
+        var sampling = SamplingConfig.Greedy;
+        sampling.IgnoreEos = ignoreEos;
+        if (ignoreEos)
+            sampling.StopRepetition = false;
+        var seq = new SequenceState("probe", prompt, maxNew, cfg.BlockSize, sampling);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+        var handle = engine.SubmitRequest(seq, timeout.Token);
         var tokens = new List<int>();
-        await foreach (int t in handle.Tokens.ReadAllAsync()) tokens.Add(t);
-        await handle.Completion.WaitAsync(TimeSpan.FromMinutes(10));
-        return (tokens.ToArray(), steps);
+        await foreach (int t in handle.Tokens.ReadAllAsync(timeout.Token)) tokens.Add(t);
+        var completion = await handle.Completion.WaitAsync(timeout.Token);
+        return new Served(tokens.ToArray(), steps, completion, seq.SpecStats);
     }
 }
