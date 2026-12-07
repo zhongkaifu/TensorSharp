@@ -163,10 +163,6 @@ namespace TensorSharp.Models
             return TryVerifySlots(requestIds, positions, window, tokens, null, features, out _, drawn);
         }
 
-        bool IBatchedSpeculativeTarget.TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window,
-            int[] tokens, int[] drawn, float[] features, int reservedRows)
-            => TryVerifySlots(requestIds, positions, window, tokens, null, features, out _, drawn, reservedRows);
-
         public bool TryBatchedSpecVerifyLogits(IReadOnlyList<string> requestIds, int[] positions, int window,
             int[] tokens, float[] logits, float[] features)
             => TryVerifySlots(requestIds, positions, window, tokens, logits, features, out _);
@@ -177,31 +173,23 @@ namespace TensorSharp.Models
             int[] tokens, float[] features, ref float[] scratch, long scratchLength, out float[] logits)
             => TryVerifySlots(requestIds, positions, window, tokens, null, features, out logits);
 
-        bool IBatchedSpeculativeTarget.TryBatchedSpecVerifyLogits(IReadOnlyList<string> requestIds, int[] positions, int window,
-            int[] tokens, float[] features, ref float[] scratch, long scratchLength, out float[] logits, int reservedRows)
-            => TryVerifySlots(requestIds, positions, window, tokens, null, features, out logits, reservedRows: reservedRows);
-
-        /// <summary>The target's initial snapshot capacity for a scheduled verify, or zero for its existing allocation policy.</summary>
-        protected virtual int ResolveBatchedVerifySnapshotCapacity(int sequences, int reservedRows) => 0;
-
         /// <summary>
         /// <see cref="TryVerifySlotsOnce"/>, retried once after the cached graphs and kept arenas are freed when the
         /// verify's graph finds no device memory for its compute buffer (nothing ran), and declined (false) when it still
         /// finds none: the step then decodes its sequences plainly. Failed, it failed every request it carried (four
         /// Qwen3.8-27B DFlash2 streams on a 24 GB GPU, where Qwen35Model serves them).
         /// </summary>
-        private bool TryVerifySlots(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
-            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut = null, int reservedRows = 0)
+        private protected bool TryVerifySlots(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
+            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut = null, int capacity = 0)
         {
-            int capacity = window > 1 && reservedRows >= window
-                ? ResolveBatchedVerifySnapshotCapacity(requestIds.Count, reservedRows) : 0;
             try
             {
                 if (!TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut, capacity)) return false;
                 ReplenishSpareSlot();
                 return true;
             }
-            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            catch (Exception ex) when (ex is VerifySnapshotReservationException
+                || (ex is InvalidOperationException && IsGraphAllocationFailure(ex)))
             {
                 FreeGraphMemory();
                 // The failed plan ran no rows. Release the advisory buffers before retrying the same width.
@@ -215,6 +203,9 @@ namespace TensorSharp.Models
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again)) { held = null; return false; }
             }
         }
+
+        private protected sealed class VerifySnapshotReservationException(OutOfMemoryException inner)
+            : Exception("Could not reserve initial verify snapshot buffers.", inner);
 
         /// <summary>Verifies that fail as a graph's compute allocation would, before running (tests).</summary>
         internal int InjectedVerifyAllocationFailures { get; set; }
