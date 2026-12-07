@@ -179,22 +179,33 @@ namespace TensorSharp.Models
         /// finds none: the step then decodes its sequences plainly. Failed, it failed every request it carried (four
         /// Qwen3.8-27B DFlash2 streams on a 24 GB GPU, where Qwen35Model serves them).
         /// </summary>
-        private bool TryVerifySlots(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
-            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut = null)
+        private protected bool TryVerifySlots(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
+            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut = null, int capacity = 0)
         {
             try
             {
-                if (!TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut)) return false;
+                if (!TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut, capacity)) return false;
                 ReplenishSpareSlot();
                 return true;
             }
-            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            catch (Exception ex) when (ex is VerifySnapshotReservationException
+                || (ex is InvalidOperationException && IsGraphAllocationFailure(ex)))
             {
                 FreeGraphMemory();
-                try { return TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut); }
+                // The failed plan ran no rows. Release the advisory buffers before retrying the same width.
+                int retryCapacity = 0;
+                if (capacity > window && _slots.TryGetValue(requestIds[0], out Slot slot) && slot.VerifyRows == 0)
+                {
+                    ReleaseWindowBuffers(slot);
+                    retryCapacity = window;
+                }
+                try { return TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut, retryCapacity); }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again)) { held = null; return false; }
             }
         }
+
+        private protected sealed class VerifySnapshotReservationException(OutOfMemoryException inner)
+            : Exception("Could not reserve initial verify snapshot buffers.", inner);
 
         /// <summary>Verifies that fail as a graph's compute allocation would, before running (tests).</summary>
         internal int InjectedVerifyAllocationFailures { get; set; }
@@ -204,7 +215,7 @@ namespace TensorSharp.Models
         /// state after each row (settled by the commit). Without <paramref name="logitsOut"/> or <paramref name="idsOut"/>,
         /// <paramref name="held"/> is the graph's own output array, rows first.</summary>
         private bool TryVerifySlotsOnce(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
-            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut = null)
+            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut, int capacity)
         {
             held = null;
             int n = requestIds.Count;
@@ -258,16 +269,12 @@ namespace TensorSharp.Models
                 CaptureLayers = HasBlockFeatures && (featuresOut != null || keptFeatures != null) ? BlockFeatureLayers : Array.Empty<int>(),
                 CaptureFinal = !HasBlockFeatures && featuresOut != null,
                 RecurrentSnapshots = _anyRecurrent && window > 1,
+                InitialVerifySnapshotCapacity = capacity,
                 FollowDraft = follow,
                 DraftRows = follow != DraftFollow.None ? PrepareDraftFollow(slots[0], flat, media: false) : null,
             };
             // The follow's program returns no features (the rings take them); where it does not run, the step captures them.
-            GraphRequest following = ringFollow == null ? null : new GraphRequest
-            {
-                LastRowLogits = request.LastRowLogits, AllRowLogits = request.AllRowLogits, GreedyIds = request.GreedyIds,
-                CaptureLayers = Array.Empty<int>(), CaptureFinal = request.CaptureFinal, RecurrentSnapshots = request.RecurrentSnapshots,
-                FollowDraft = request.FollowDraft, DraftRows = request.DraftRows,
-            };
+            GraphRequest following = ringFollow == null ? null : request with { CaptureLayers = Array.Empty<int>() };
             Tensor hidden = EmbedStep(flat);
             GraphResult result = null;
             _forwardSw.Start();

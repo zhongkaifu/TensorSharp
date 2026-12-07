@@ -205,10 +205,13 @@ public partial class SpeculativeExecutionTests
         public long CommitCost { get; set; }
         public int BatchedVerifies { get; private set; }
         public bool BatchedSpecCostGovernor { get; set; }
+        public bool ExactVerifyWindow { get; set; }
+        public int SoloVerifyRows { get; set; } = 5;
+        public List<int> VerifyReservations { get; } = new();
         public int VerifyPadding { get; set; }
         public int FreeVerifyRows { get; set; } = 1 << 20;
         public int BatchedSpecSuffixDraftTokens { get; set; }
-        public bool BatchedSpecExactWindow => BatchedSpecCostGovernor || VerifyPadding > 0 || BatchedSpecSuffixDraftTokens > 0;
+        public bool BatchedSpecExactWindow => ExactVerifyWindow || BatchedSpecCostGovernor || VerifyPadding > 0 || BatchedSpecSuffixDraftTokens > 0;
         public bool BatchedSpecVerifyKeepsDrafter => PrefillSelfCatchUp;
         public int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
             => requiredRows + VerifyPadding;
@@ -217,12 +220,19 @@ public partial class SpeculativeExecutionTests
         public bool SpecTrunkFollowsBoundCache => true;
         public void Start(string requestId, int length) => _lengths[requestId] = length;
         public int Length(string requestId) => _lengths[requestId];
-        public int BatchedSpecWindow(int sequences) => sequences == 1 ? Math.Max(5, 1 + BatchedSpecSuffixDraftTokens) : 5;
+        public int BatchedSpecWindow(int sequences) => sequences == 1 ? Math.Max(SoloVerifyRows, 1 + BatchedSpecSuffixDraftTokens) : 5;
         public int FusedCacheSeqLen(string requestId) => _lengths[requestId];
         public int FusedCacheFreeRows(string requestId) => FreeVerifyRows;
         public IDisposable BeginBatchedSpeculation() => new Scope();
         public void BindDraftState(string requestId) { }
         public void ReleaseDraftState(string requestId) { }
+
+        bool IBatchedSpeculativeTarget.TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window,
+            int[] tokens, int[] drawn, float[] features, int reservedRows)
+        {
+            VerifyReservations.Add(reservedRows);
+            return TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, features);
+        }
 
         public bool TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens, int[] drawn,
             float[] features)
@@ -382,6 +392,60 @@ public partial class SpeculativeExecutionTests
         Assert.Equal(promptLen + 3, model.Length(id));
         Assert.Equal(1, seq.SpecStats.TokensDrafted);
         Assert.Equal(1, seq.SpecStats.TokensAccepted);
+        Assert.Empty(model.ProtocolViolations);
+    }
+
+    [Theory]
+    [InlineData(3, 16, 64, 4096, 4)]
+    [InlineData(4, 16, 64, 4096, 5)]
+    [InlineData(5, 16, 64, 4096, 6)]
+    [InlineData(5, 2, 64, 4096, 2)]
+    [InlineData(5, 16, 4, 4096, 3)]
+    [InlineData(5, 16, 64, 11, 3)]
+    [InlineData(64, 16, 64, 4096, 16)]
+    public void BatchedDraftHeadReservesResolvedLimitWithoutWideningVerify(int draftLimit, int freeVerifyRows,
+        int maxNewTokens, int maxContext, int expectedReservation)
+    {
+        const int promptLen = 6;
+        const string id = "dynamic-verify-reservation";
+        var model = new FakeBatchedSpeculativeModel
+        {
+            ResumesAfterGap = true, ExactVerifyWindow = true, SoloVerifyRows = 16,
+            FreeVerifyRows = freeVerifyRows, ContextLimit = maxContext,
+        };
+        model.LowConfidencePositions.Add(promptLen + 2);
+        var options = new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead, MaxDraftTokens = draftLimit,
+            MaxDraftTokensExplicit = true, MinDraftProb = 0.5f, GovernorDisabledForTests = true,
+        };
+        var pool = new BlockPool(64, BlockSize, BlockSize * 4);
+        var scheduler = new ContinuousBatchScheduler(new SchedulerConfig { Speculation = options }, pool);
+        var executor = new BatchExecutor(model, pool, scheduler);
+        var verifies = new List<BatchedVerifyRecord>();
+        executor.SpecVerifyObserverForTests = verifies.Add;
+        var seq = new SequenceState(id, Enumerable.Range(1, promptLen).ToList(), maxNewTokens, BlockSize, SamplingConfig.Greedy);
+        foreach (var block in pool.AllocateNew(8)!) seq.BlockTable.AppendBlock(block);
+        seq.AdvanceComputedTokens(promptLen);
+        seq.Status = SequenceStatus.Running;
+        seq.PendingDeviceToken = model.ExpectedNext(promptLen - 1);
+        seq.PendingDevicePosition = promptLen;
+        model.Start(id, promptLen);
+
+        var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
+        for (int i = 0; i < 2; i++)
+        {
+            var results = new List<SequenceStepResult>();
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.Null(Assert.Single(results).Error);
+        }
+
+        Assert.Equal(new[] { 0, expectedReservation }, model.VerifyReservations);
+        Assert.Equal(new[] { 1, 2 }, verifies.Select(v => v.Window));
+        Assert.Equal(new[] { 1, 2 }, verifies.Select(v => Assert.Single(v.Kept)));
+        Assert.Equal(Enumerable.Range(promptLen - 1, 3).Select(model.ExpectedNext), seq.OutputTokens);
+        Assert.Equal(promptLen + 3, model.Length(id));
         Assert.Empty(model.ProtocolViolations);
     }
 

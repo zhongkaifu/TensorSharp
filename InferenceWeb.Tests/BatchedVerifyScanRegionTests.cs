@@ -428,6 +428,122 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
                 $"verify/commit changed the bits of logits at step {i}");
     }
 
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(4, false, false)]
+    [InlineData(5, false, false)]
+    [InlineData(6, false, false)]
+    [InlineData(5, true, false)]
+    [InlineData(16, false, false)]
+    [InlineData(5, false, true)]
+    public void CudaEffectiveMtpVerifyWindowReservesSnapshotsAcrossWidths(int reservedRows, bool greedyFirst, bool retrySmaller)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-effective-mtp-verify.gguf"),
+            indexerTopK: 8, indexerHeads: 4);
+        int wideWindow = Math.Min(reservedRows, 9);
+        (int Width, int Keep)[] windows = [(2, 1), (2, 1), (wideWindow, wideWindow - 1), (3, 1), (2, 2)];
+
+        List<int[]> RunWindows(bool useReservation)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda)
+            {
+                MtpVerifySnapshotReservationForTests = true,
+            };
+            var unified = (IUnifiedBatchModel)model;
+            var batched = (IBatchedSpeculativeTarget)model;
+            string[] ids = ["r0"];
+            int position = Prompts[0];
+            int vocab = model.Config.VocabSize;
+            var logits = new float[1][];
+            float[]? scratch = null;
+            Assert.Equal(0, unified.EnsureSequenceSlot(ids[0], 256));
+            Assert.True(unified.TryForwardUnified(ids, [Prompt(0, position)], [0], logits));
+
+            (int Capacity, Tensor Verify, Tensor ConvHistory, Tensor PleHistory)[] Snapshots()
+            {
+                Assert.False(model.BindSequenceCache(ids[0]));
+                try { return model.VerifySnapshotBuffersForTests(); }
+                finally { model.RestorePrimaryCache(); }
+            }
+
+            var snapshots = Snapshots();
+            Assert.NotEmpty(snapshots);
+            Assert.All(snapshots, state => Assert.Equal(0, state.Capacity));
+            var outputs = new List<int[]> { MemoryMarshal.Cast<float, int>(logits[0].AsSpan()).ToArray() };
+            int next = ArgMax(logits[0]);
+            int capacity = useReservation ? Math.Min(reservedRows, 8) : 4;
+            for (int step = 0; step < windows.Length; step++)
+            {
+                var (width, keep) = windows[step];
+                int[] positions = [position];
+                int[] tokens = Prompt(step, width);
+                tokens[0] = next;
+                // A failed second W2 already has larger buffers from the first W2. The retry can release them.
+                bool retry = useReservation && retrySmaller && step == 1;
+                if (retry) model.InjectedVerifyAllocationFailures = 1;
+                if (greedyFirst && step == 0)
+                {
+                    var drawn = new int[width];
+                    Assert.True(useReservation
+                        ? batched.TryBatchedSpecVerify(ids, positions, width, tokens, drawn, null, reservedRows)
+                        : batched.TryBatchedSpecVerify(ids, positions, width, tokens, drawn, null));
+                    outputs.Add(drawn);
+                    next = drawn[keep - 1];
+                }
+                else
+                {
+                    int logitCount = width * vocab;
+                    float[] rows;
+                    Assert.True(useReservation
+                        ? batched.TryBatchedSpecVerifyLogits(ids, positions, width, tokens, null, ref scratch, logitCount, out rows, reservedRows)
+                        : batched.TryBatchedSpecVerifyLogits(ids, positions, width, tokens, null, ref scratch, logitCount, out rows));
+                    Assert.Null(scratch);
+                    // Borrowed logits may be overwritten by the next graph run.
+                    outputs.Add(MemoryMarshal.Cast<float, int>(rows.AsSpan(0, logitCount)).ToArray());
+                    next = ArgMax(rows.AsSpan((keep - 1) * vocab, vocab));
+                }
+
+                Assert.Equal(0, model.InjectedVerifyAllocationFailures);
+                Assert.Equal(position + width, batched.FusedCacheSeqLen(ids[0]));
+                if (step == 0)
+                    Assert.Throws<ArgumentOutOfRangeException>(() => batched.CommitBatchedSpecVerify(ids, positions, [width + 1]));
+                batched.CommitBatchedSpecVerify(ids, positions, [keep]);
+                position += keep;
+                Assert.Equal(position, batched.FusedCacheSeqLen(ids[0]));
+
+                var current = Snapshots();
+                Assert.Equal(snapshots.Length, current.Length);
+                Assert.Single(current, state => state.PleHistory != null);
+                bool grew = width > capacity;
+                if (retry) capacity = width;
+                else if (grew) capacity = width <= 8 ? 8 : 16;
+                for (int layer = 0; layer < current.Length; layer++)
+                {
+                    Assert.Equal(capacity, current[layer].Capacity);
+                    Assert.NotNull(current[layer].Verify);
+                    Assert.NotNull(current[layer].ConvHistory);
+                    if (step == 0) continue;
+                    bool reuse = !grew && !retry;
+                    Assert.Equal(reuse, ReferenceEquals(snapshots[layer].Verify, current[layer].Verify));
+                    Assert.Equal(reuse, ReferenceEquals(snapshots[layer].ConvHistory, current[layer].ConvHistory));
+                    if (current[layer].PleHistory != null)
+                        Assert.Equal(reuse, ReferenceEquals(snapshots[layer].PleHistory, current[layer].PleHistory));
+                }
+                snapshots = current;
+            }
+
+            Assert.True(unified.TryForwardUnified(ids, [new[] { next }], [position], logits));
+            outputs.Add(MemoryMarshal.Cast<float, int>(logits[0].AsSpan()).ToArray());
+            model.OnSequenceReleased(ids[0]);
+            return outputs;
+        }
+
+        var baseline = RunWindows(useReservation: false);
+        var reserved = RunWindows(useReservation: true);
+        Assert.Equal(baseline.Count, reserved.Count);
+        for (int i = 0; i < baseline.Count; i++) Assert.Equal(baseline[i], reserved[i]);
+    }
+
     private void CheckStridedQsaVerify(BackendType backend)
     {
         using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);

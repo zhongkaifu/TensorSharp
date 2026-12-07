@@ -12,6 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using TensorSharp.GGML;
 using TensorSharp.Graph;
+using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
 {
@@ -37,7 +38,7 @@ namespace TensorSharp.Models
     /// Speculation (the MTP head, DFlash / DFlash2 drafters), expert offload and tiers are the shared runtime's, on
     /// whichever backend's executor runs the graphs.
     /// </summary>
-    public sealed partial class Qwen4ExpRuntimeModel : Qwen35RuntimeModel
+    public sealed partial class Qwen4ExpRuntimeModel : Qwen35RuntimeModel, IBatchedSpeculativeTarget
     {
         private const string PleTable = "per_layer_token_embd.weight";
         private const float PleScoreFloor = 1e-6f;
@@ -274,6 +275,7 @@ namespace TensorSharp.Models
         private readonly bool _suffixDraft = Environment.GetEnvironmentVariable("TS_Q4E_DFLASH_SUFFIX_DRAFT") == "1";
         private readonly bool _canonicalGreedy = Environment.GetEnvironmentVariable("TS_QWEN4_CUDA_GREEDY_PARITY") == "1";
         internal int? InitialVerifySnapshotCapacityForTests { get; set; }
+        internal bool MtpVerifySnapshotReservationForTests { get; set; }
         internal bool? ReplayVerifyPrefixForTests { get; set; }
         internal int? CanonicalGreedyPrefillChunkForTests { get; set; }
 
@@ -299,13 +301,35 @@ namespace TensorSharp.Models
         internal static bool UsesLongVerifyPlans(int sequences, int position, long qsaBudget)
             => sequences == 1 && position >= 65536 && position >= qsaBudget;
 
+        bool IBatchedSpeculativeTarget.TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window,
+            int[] tokens, int[] drawn, float[] features, int reservedRows)
+            => TryVerifySlots(requestIds, positions, window, tokens, null, features, out _, drawn,
+                ResolveMtpVerifySnapshotCapacity(requestIds.Count, window, reservedRows));
+
+        bool IBatchedSpeculativeTarget.TryBatchedSpecVerifyLogits(IReadOnlyList<string> requestIds, int[] positions, int window,
+            int[] tokens, float[] features, ref float[] scratch, long scratchLength, out float[] logits, int reservedRows)
+            => TryVerifySlots(requestIds, positions, window, tokens, null, features, out logits,
+                capacity: ResolveMtpVerifySnapshotCapacity(requestIds.Count, window, reservedRows));
+
+        private int ResolveMtpVerifySnapshotCapacity(int sequences, int window, int reservedRows)
+        {
+            if (_backend != BackendType.GgmlCuda || !Mesh.IsSingleDevice || sequences != 1 || window <= 1 || reservedRows < window)
+                return 0;
+            if (!MtpVerifySnapshotReservationForTests && (_reserveVerifyWindow == "0" || HasDFlash
+                || Config.HiddenSize != 2048 || Config.NumLayers != 40 || !HasDraftLayer))
+                return 0;
+            // Keep the replayable widths on one allocation. Wider windows can still grow their buffers when used.
+            return Math.Min(reservedRows, MaxAdvancedWindowRows);
+        }
+
         protected override int ResolveInitialVerifySnapshotCapacity(int sequences, int position)
-            => _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice
-                ? InitialVerifySnapshotCapacityForTests
-                    ?? (CudaCausalDFlashVerify && (_reserveVerifyWindow == "1"
-                        || (_reserveVerifyWindow == null && UsesLongVerifyPlans(sequences, position, Ple.QsaBudget)))
-                        ? Math.Max(4, SpecPreferredDraftWindow + 1) : 0)
-                : 0;
+        {
+            if (_backend != BackendType.GgmlCuda || !Mesh.IsSingleDevice) return 0;
+            if (InitialVerifySnapshotCapacityForTests is int capacity) return capacity;
+            return CudaCausalDFlashVerify && (_reserveVerifyWindow == "1"
+                || (_reserveVerifyWindow == null && UsesLongVerifyPlans(sequences, position, Ple.QsaBudget)))
+                ? Math.Max(4, SpecPreferredDraftWindow + 1) : 0;
+        }
 
         internal (int Capacity, Tensor Verify, Tensor ConvHistory, Tensor PleHistory)[] VerifySnapshotBuffersForTests()
             => ActiveRecurrentStates().OfType<DeviceGdnState>()
