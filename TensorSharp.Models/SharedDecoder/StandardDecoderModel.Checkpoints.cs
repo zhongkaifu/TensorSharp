@@ -88,9 +88,32 @@ namespace TensorSharp.Models
             // prefills its prompt instead of running out of memory part way through the copy.
             int capacity = Math.Max(source.Length, requiredContextTokens);
             if (!RoomForSlotCopy(source, capacity, mayEvict: true, needed: true, "a clone of a cached prefix", out int copyCapacity)) return false;
-            _slots.Add(newRequestId, CopySlot(source, copyCapacity));
+            // A copy that finds no device memory for its program is tried again once the cached graphs, the kept arenas and
+            // the idle slots' device copies are freed (the source's among them: the copy then goes through the host), and
+            // declined where that made no room: the request prefills its prompt. The failure had failed the request: a
+            // conversation's next turn after long prompts had filled a ggml_cuda device.
+            Slot copy;
+            try { copy = CopySlot(source, copyCapacity); }
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            {
+                FreeGraphMemory();
+                try { copy = CopySlot(source, copyCapacity); }
+                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again))
+                {
+                    FreeGraphMemory();
+                    ClonesDeclinedForRoom++;
+                    return false;
+                }
+            }
+            _slots.Add(newRequestId, copy);
             return true;
         }
+
+        /// <summary>Clones of a cached prefix declined because their copy found no device memory (tests).</summary>
+        internal int ClonesDeclinedForRoom { get; private set; }
+
+        /// <summary>Slot copies that fail as a copy program's compute allocation would, before copying (tests).</summary>
+        internal int InjectedSlotCopyAllocationFailures { get; set; }
 
         /// <summary>The retained slot can be copied (<see cref="CopySlot"/> reads its bytes wherever they are current).</summary>
         public bool SettleForCopy(string payloadKey)
@@ -173,6 +196,11 @@ namespace TensorSharp.Models
         /// where they are) before a spare.</param>
         private Slot CopySlot(Slot source, int capacityTokens, bool runSlotFirst = false)
         {
+            if (InjectedSlotCopyAllocationFailures > 0)
+            {
+                InjectedSlotCopyAllocationFailures--;
+                throw new InvalidOperationException($"{Config.Architecture} slot copy failed: graph builder: failed to allocate the graph's compute memory. (injected)");
+            }
             SlotCopies++;
             _slotMutationDepth++;
             try { return CopySlotCore(source, capacityTokens, runSlotFirst); }

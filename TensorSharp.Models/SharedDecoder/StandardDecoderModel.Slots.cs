@@ -419,13 +419,40 @@ namespace TensorSharp.Models
         /// size.</summary>
         private Slot NewSlot(int reserveTokens = 0)
         {
+            int fresh = AlignedSlotCapacity(Math.Max(Math.Max(1, reserveTokens), Math.Min(FreshSlotTokens, Math.Max(1, _maxContextLength))));
+            ReleasePooledSlotsWithoutUploadRoom(fresh);
             if (TakePooledSlot(reserveTokens, mustFit: false) is { } pooled)
             {
                 if (!ResetStatesInPlace(pooled.Recurrent))
                     ClearGraphCache();
                 return pooled;
             }
-            return FreshSlot(AlignedSlotCapacity(Math.Max(Math.Max(1, reserveTokens), Math.Min(FreshSlotTokens, Math.Max(1, _maxContextLength)))));
+            return FreshSlot(fresh);
+        }
+
+        /// <summary>Pooled slots released rather than uploaded whole for a much smaller request (tests).</summary>
+        internal int PooledSlotsReleasedForUploadRoom { get; private set; }
+
+        /// <summary>
+        /// A pooled slot whose device copies were dropped uploads its whole capacity again on its next graph, whatever the
+        /// request that takes it needs. On one ggml device whose memory admits slots, such a slot of at least twice the
+        /// <paramref name="fresh"/> slot the request would otherwise get is released, so the request gets a slot of its own
+        /// size. The device's free memory does not show what such a slot will take: its upload waits for the request's first
+        /// graph, so requests admitted together each saw the same room. After two 157K-token Qwen4-35B-A3B prompts, four
+        /// concurrent 50-token requests ran on slots of 157K-160K cells (4.4 GB each), three of which did not fit beside the
+        /// weights, and every request failed at its first step for want of graph memory.
+        /// </summary>
+        private void ReleasePooledSlotsWithoutUploadRoom(int fresh)
+        {
+            if (DeviceRoomManaged || !AdmitsSlotsByDeviceMemory || !_mesh.IsSingleDevice || _slotPool == null) return;
+            for (int i = _slotPool.Count - 1; i >= 0; i--)
+            {
+                Slot pooled = _slotPool[i];
+                if (!pooled.DeviceCopiesDropped || pooled.Capacity / 2 < fresh) continue;
+                _slotPool.RemoveAt(i);
+                DisposeSlot(pooled);
+                PooledSlotsReleasedForUploadRoom++;
+            }
         }
 
         /// <summary>A new empty slot of <paramref name="capacity"/> cells (zeroed caches, reset states).</summary>

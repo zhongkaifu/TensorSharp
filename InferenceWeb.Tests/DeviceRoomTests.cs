@@ -158,6 +158,54 @@ public sealed class DeviceRoomTests : IDisposable
         Continue(model, "run");
     }
 
+    /// <summary>On one ggml_cuda device a pooled slot whose device copies stand is taken by a smaller request as it is; one
+    /// whose copies were dropped would upload its whole capacity again, so it is released and the request gets a slot of
+    /// its own size (short requests ran on the pooled slots of long prompts, whose uploads filled the device).</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ADroppedPooledSlotIsNotUploadedWholeForASmallerRequestOnGgmlCuda()
+    {
+        using Qwen35RuntimeModel model = Create(BackendType.GgmlCuda);
+        var unified = (IUnifiedBatchModel)model;
+
+        Prompt(model, "long", reserve: 8192);
+        int large = model.SlotCapacityForTests("long").Value;
+        model.OnSequenceReleased("long");
+        Assert.Equal(0, unified.EnsureSequenceSlot("standing", 64));
+        Assert.Equal(large, model.SlotCapacityForTests("standing"));
+        Assert.Equal(0, model.PooledSlotsReleasedForUploadRoom);
+
+        model.OnSequenceReleased("standing");
+        model.ReclaimCudaGraphMemoryForVision();   // drops the idle slots' device copies
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+        Prompt(model, "short");
+        Assert.True(model.SlotCapacityForTests("short") <= large / 2, $"{model.SlotCapacityForTests("short")} of {large} cells");
+        Assert.Equal(1, model.PooledSlotsReleasedForUploadRoom);
+        Assert.Equal(0, model.SlotPoolForTests.Pooled);
+        Continue(model, "short");
+    }
+
+    /// <summary>A clone of a cached prefix whose copy finds no device memory is tried again after the graph memory is freed,
+    /// and declined where it still finds none (the request prefills its prompt); the failure had failed the request.</summary>
+    [Fact]
+    public void ACloneWhoseCopyFindsNoGraphMemoryIsRetriedThenDeclined()
+    {
+        using Qwen35RuntimeModel model = Create();
+        Prompt(model, "k0");
+        Assert.True(model.RetainSequenceCacheAs("k0", "k0"));
+
+        model.InjectedSlotCopyAllocationFailures = 1;
+        Assert.True(model.TryCloneRetainedCache("k0", "retried"));
+        Assert.True(model.HasFusedSequenceCache("retried"));
+        Assert.Equal(0, model.ClonesDeclinedForRoom);
+        Continue(model, "retried");
+
+        model.InjectedSlotCopyAllocationFailures = 2;
+        Assert.False(model.TryCloneRetainedCache("k0", "declined"));
+        Assert.False(model.HasFusedSequenceCache("declined"));
+        Assert.Equal(1, model.ClonesDeclinedForRoom);
+        Assert.Equal(new[] { "k0" }, model.RetainedPayloadKeys);
+    }
+
     /// <summary>A new request whose slot does not fit waits beside a running one (the scheduler re-queues it); alone, it is
     /// refused with the numbers before any of it runs where its slot does not fit beside the headroom, and runs where it does
     /// (narrower prompt steps, decode that records only where it finds room).</summary>
