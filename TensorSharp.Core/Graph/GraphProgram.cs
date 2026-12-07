@@ -65,12 +65,14 @@ namespace TensorSharp.Graph
         State = 1,
         /// <summary>Per-run values (activations, positions, masks, write indices).</summary>
         Input = 2,
+        /// <summary>State scratch. This program writes every byte that its consumers will read, including reads by later programs.</summary>
+        OverwrittenState = 3,
     }
 
     /// <summary>Element formats of leaves: GGUF's tensor type ids (the formats weights arrive in).</summary>
     public static class GraphFormat
     {
-        public const int F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8, Q5_K = 13, IQ4_NL = 20, I32 = 26, I64 = 27, BF16 = 30;
+        public const int F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, I32 = 26, I64 = 27, BF16 = 30;
     }
 
     /// <summary>
@@ -519,7 +521,8 @@ namespace TensorSharp.Graph
         /// <summary>Weighted sum of routed expert projections. Inputs: F32 projections [hidden, K, rows], router weights
         /// [1, K, rows] and optional outer expert scales [1, K, rows]. Each route is multiplied by its outer scale first,
         /// if present, then by its router weight. Products are rounded separately and added in route order, starting
-        /// with the first route. Result: F32 [hidden, rows].</summary>
+        /// with the first route. Result: F32 [hidden, rows]. GGML CUDA can fuse the product into its native reduction
+        /// for eligible resident experts, with Ip[0] = 1 for decode and 2 for speculative verification.</summary>
         MoeWeightedReduce = 65,
         /// <summary>Largest 16 DFlash2 selector logits per row in descending radix order, then ascending token ID.
         /// Input: F32 logits [vocabulary, rows]. Result: I32 token IDs [16, rows].</summary>
@@ -742,7 +745,7 @@ namespace TensorSharp.Graph
             Mix(1); Mix((int)role); Mix(format); Mix(ne);
             if (role != GraphLeafRole.Input)
             {
-                _signatureOnly = role == GraphLeafRole.State;
+                _signatureOnly = role is GraphLeafRole.State or GraphLeafRole.OverwrittenState;
                 Mix(data.ToInt64());
                 _signatureOnly = false;
                 Mix(bytes);

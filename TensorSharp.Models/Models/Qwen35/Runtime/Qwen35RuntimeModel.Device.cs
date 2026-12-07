@@ -30,17 +30,22 @@ namespace TensorSharp.Models
         /// <summary>The initial verify capacity for a step's lane count and position.</summary>
         protected virtual int ResolveInitialVerifySnapshotCapacity(int sequences, int position) => InitialVerifySnapshotCapacity;
 
-        private protected bool EnsureVerifyBuffers(DeviceGdnState state, int rows, GraphStep step, int sequence)
+        private protected void EnsureVerifyBuffers(DeviceGdnState state, int rows, GraphStep step, int sequence)
         {
+            bool hadBuffers = state.SnapshotCapacity > 0;
             int capacity = step.InitialVerifySnapshotCapacity;
-            if (capacity > rows && state.SnapshotCapacity == 0)
+            if (capacity > rows && !hadBuffers)
             {
-                try { return state.EnsureSpecBuffers(rows, capacity); }
+                try { state.EnsureSpecBuffers(rows, capacity); }
                 catch (OutOfMemoryException ex) { throw new VerifySnapshotReservationException(ex); }
+                return;
             }
             if (capacity == 0)
                 capacity = ResolveInitialVerifySnapshotCapacity(step.Sequences, step.Starts[sequence]);
-            return capacity == 0 ? state.EnsureSpecBuffers(rows) : state.EnsureSpecBuffers(rows, capacity);
+            bool moved = capacity == 0 ? state.EnsureSpecBuffers(rows) : state.EnsureSpecBuffers(rows, capacity);
+            // First allocation cannot invalidate a graph's existing addresses. Keep other slots' plans, including
+            // warmed verify widths, when a new slot speculates for the first time.
+            if (hadBuffers && moved) NoteGraphBindingsChanged();
         }
 
         /// <summary>The recurrence runs as program nodes over tensor-held states (every backend with a

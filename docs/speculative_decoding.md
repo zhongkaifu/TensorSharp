@@ -377,6 +377,30 @@ probability over its top-10 logits), `0.35` for a block drafter (the CUMULATIVE
 prefix probability, so the same number is far stricter), `0` for n-gram (where it
 scales the required match length instead).
 
+### Startup verifier warmup
+
+Set `TS_SPEC_VERIFY_WARMUP=prompt:reservation` to prime the singleton greedy
+verifier for a representative prompt on a replay-capable tensor executor.
+For a 4,119-token prompt with a 4,327-token total K/V reservation, set
+`TS_SPEC_VERIFY_WARMUP=4119:4327`. The reservation includes scheduler slack.
+The warmup follows the configured draft window and runs the normal verification
+and commit for each width on a pooled slot. This supports MTP and block
+drafters such as DFlash2 on the unified runtime.
+
+The option is off by default. It adds a dummy prefill and keeps plans and
+their buffers in memory at startup. A later request can reuse a plan when
+its slot bindings and attention window match. A different shape, or a slot
+reclaimed under memory pressure, builds its own plan. The
+`Speculative verifier reused warmed N-row plan` log confirms actual reuse.
+Measure startup duration separately from request latency.
+
+On GGML CUDA, `TS_GGML_CUDA_FUSED_VERIFY_EXPERT_DOWN=1` allows verification
+graphs to fuse the Q4_K expert down projection with its ordered, route-weighted
+reduction. The runtime uses the existing on-device expert selection. The
+executor checks the GPU, resident weight layout and row count before taking
+this path. Unsupported quantizations, widths and expert placements use the
+ordinary verifier graph.
+
 ### The per-request stats line
 
 A request that speculated logs one line when it finishes:

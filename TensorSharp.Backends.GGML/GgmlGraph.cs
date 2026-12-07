@@ -20,6 +20,8 @@ namespace TensorSharp.GGML
         State = 1,
         /// <summary>Per-run values supplied to <see cref="GgmlGraph.Run"/>.</summary>
         Input = 2,
+        /// <summary>Read-write state whose used bytes are produced by this program before they are read.</summary>
+        OverwrittenState = 3,
     }
 
     /// <summary>ggml tensor types used by graph leaves (ggml.h's enum ggml_type).</summary>
@@ -38,6 +40,11 @@ namespace TensorSharp.GGML
     {
         private IntPtr _handle;
         private bool _hasCausalMasks;
+        private static readonly Lazy<bool> s_overwrittenState = new(() =>
+        {
+            try { return GgmlNative.TSGgml_GraphSupportsOverwrittenState() != 0; }
+            catch (EntryPointNotFoundException) { return false; }
+        });
 
         /// <param name="replayable">True for a graph run more than once (it then keeps its own
         /// compute memory); false borrows the backend's shared compute memory for one run.</param>
@@ -109,6 +116,8 @@ namespace TensorSharp.GGML
 
         public unsafe int Leaf(GgmlLeafRole role, int type, ReadOnlySpan<long> ne, IntPtr data, long bytes)
         {
+            if (role == GgmlLeafRole.OverwrittenState && !s_overwrittenState.Value)
+                role = GgmlLeafRole.State;
             fixed (long* pne = ne)
                 return Check(GgmlNative.TSGgml_GraphLeaf(Handle, (int)role, type, ne.Length, pne, data, bytes), "leaf");
         }
@@ -346,6 +355,10 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphLeaf(IntPtr graph, int role, int type, int nd, long* ne, IntPtr data, long bytes);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphSupportsOverwrittenState();
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

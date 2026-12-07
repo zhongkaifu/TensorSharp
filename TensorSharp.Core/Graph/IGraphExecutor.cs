@@ -48,6 +48,8 @@ namespace TensorSharp.Graph
         public bool ConcurrencyReorder { get; init; }
         /// <summary>The bucket a decode step's padded attention window grows by (a window's programs replay).</summary>
         public int DecodeWindowRows { get; init; } = 256;
+        /// <summary>Consecutive runs of a verify plan needed to warm its native capture, when prewarming is requested.</summary>
+        public int VerifyCaptureWarmupPasses { get; init; } = 1;
         /// <summary>Prompt chunks write K/V by row index (no copy into a strided cache view).</summary>
         public bool IndexedCacheWrites { get; init; }
         /// <summary>A prompt chunk that attends its own fresh K/V rows takes them as the permuted views of its projections: it
@@ -201,6 +203,10 @@ namespace TensorSharp.Graph
         /// results discarded, so whatever a product of that many rows loads at its first launch (a library's kernels the driver
         /// loads lazily) is loaded before a request's step runs it. False where the executor does nothing.</summary>
         bool WarmProducts(IGraphWeight weight, IReadOnlyList<int> rows) => false;
+
+        /// <summary>Minimum retained state-leaf size for a draft chain with an exact device embedding lookup.
+        /// Zero when the executor cannot retain the chain between plans or match the host lookup.</summary>
+        int DraftChainStateMinimumBytes(int embeddingFormat, long embeddingWidth) => 0;
 
         /// <summary>Whether decode rows and short chunks over a K/V cache of <paramref name="kvFormat"/> with
         /// <paramref name="headDim"/>-wide heads may attend their slot's whole capacity as their padded window: the executor's

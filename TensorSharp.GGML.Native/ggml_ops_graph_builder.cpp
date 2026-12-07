@@ -88,6 +88,7 @@ namespace
         LEAF_WEIGHT = 0,
         LEAF_STATE = 1,
         LEAF_INPUT = 2,
+        LEAF_OVERWRITTEN_STATE = 3,
     };
 
     // The op codes, their operand / parameter slots and the schema hash are generated from
@@ -104,6 +105,7 @@ namespace
         bool uploaded;   // bound to compute memory: uploaded every run (and downloaded after, for STATE)
         bool host_only = false;                        // read from host memory at a host-expert pause, never bound
         bool repacked = false;                         // ggml-cpu: bound to its CPU_REPACK copy (ggml_ops_cpu_graph.h)
+        bool overwritten = false;                      // any bytes read from this state are written by the graph first
     };
 
     struct CausalMask
@@ -2852,11 +2854,12 @@ namespace
     bool try_serve_q4_expert_down(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, int nfp,
                                   std::vector<ggml_tensor*>& results)
     {
-        if (kind != FUSED_MOE_WEIGHTED_REDUCE || ns != 2 || nip != 1 || ip[0] != 1 || nfp != 0 ||
+        if (kind != FUSED_MOE_WEIGHTED_REDUCE || ns != 2 || nip != 1 || (ip[0] != 1 && ip[0] != 2) || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || !g->backend_fusions || g->wide_token_products ||
             row_invariant_decode() || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
             !g->host_moe.empty() || !g->tp_partials.empty()) return false;
-        const char* enabled = std::getenv("TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN");
+        const bool verify = ip[0] == 2;
+        const char* enabled = std::getenv(verify ? "TS_GGML_CUDA_FUSED_VERIFY_EXPERT_DOWN" : "TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN");
         if (enabled == nullptr || std::strcmp(enabled, "1") != 0) return false;
         const char* disable_fusion = std::getenv("GGML_CUDA_DISABLE_FUSION");
         if (disable_fusion != nullptr && std::atoi(disable_fusion) != 0) return false;
@@ -2873,7 +2876,7 @@ namespace
             !f32_contiguous(input) || input->op != GGML_OP_GLU || ggml_get_glu_op(input) != GGML_GLU_OP_SWIGLU ||
             input->ne[0] != inner || input->ne[1] != routes || input->ne[3] != 1) return false;
         const auto rows = input->ne[2];
-        if (rows < 1 || rows > 2 || ids == nullptr || ids->type != GGML_TYPE_I32 ||
+        if (rows < (verify ? 2 : 1) || (!verify && rows > 2) || ids == nullptr || ids->type != GGML_TYPE_I32 ||
             ids->ne[0] != routes || ids->ne[1] != rows || ids->ne[2] != 1 || ids->ne[3] != 1 ||
             ids->nb[0] != sizeof(std::int32_t) || ids->nb[1] < routes * sizeof(std::int32_t) || ids->nb[1] % sizeof(std::int32_t) != 0 ||
             weights->ne[0] != 1 || weights->ne[1] != routes || weights->ne[2] != rows || weights->ne[3] != 1) return false;
@@ -2885,6 +2888,7 @@ namespace
             return ggml_get_op_params_i32(product, 1) == GGML_HINT_NONE && ggml_prec_get_acc(product) == GGML_PREC_UNDEFINED
                 && ggml_prec_get_src(product, 1) == GGML_PREC_UNDEFINED;
         };
+        if (verify && !default_product(down)) return false;
         const char* gate_up_enabled = std::getenv("TS_GGML_CUDA_C1_IQ4_GATE_UP");
         if (rows == 1 && gate_up_enabled != nullptr && std::strcmp(gate_up_enabled, "1") == 0
             && ggml_get_op_params_i32(input, 1) == 0 && default_product(down))
@@ -4683,7 +4687,9 @@ namespace
                 bool needs_upload = false;
                 if (try_bind_cached_tensor(g_backend, dev, leaf.tensor, leaf.data, leaf.bytes, needs_upload, usage))
                 {
-                    if (needs_upload)
+                    // The verify result's used prefix is filled in place, then read by the commit.
+                    // A new device binding for this scratch does not need its host contents.
+                    if (needs_upload && !(leaf.overwritten && g_backend_type == BACKEND_TYPE_CUDA))
                     {
                         // An overlapped step still running may read the device copy this rewrites (TSGgml_GraphOverlapSteps).
                         host_read_barrier();
@@ -4867,6 +4873,9 @@ TSG_EXPORT void TSGgml_PleUvaRelease(std::int64_t id)
 #endif
 }
 
+// Allows a managed graph to lower its overwritten state to ordinary state with a legacy bridge.
+TSG_EXPORT int TSGgml_GraphSupportsOverwrittenState() { return 1; }
+
 // A leaf of `type` with `nd` extents; `data` is null only for an INPUT supplied per run.
 TSG_EXPORT int TSGgml_GraphLeaf(void* handle, int role, int type, int nd, const std::int64_t* ne,
                                 void* data, std::int64_t bytes)
@@ -4880,7 +4889,9 @@ TSG_EXPORT int TSGgml_GraphLeaf(void* handle, int role, int type, int nd, const 
         if (t == nullptr) throw std::runtime_error("graph builder: leaf allocation failed");
         if (static_cast<std::size_t>(bytes) < ggml_nbytes(t) && data != nullptr)
             throw std::runtime_error("graph builder: leaf host buffer is smaller than its tensor");
-        g->leaves.push_back({ t, data, data != nullptr ? ggml_nbytes(t) : 0, role, true });
+        const bool overwritten = role == LEAF_OVERWRITTEN_STATE;
+        g->leaves.push_back({ t, data, data != nullptr ? ggml_nbytes(t) : 0,
+                              overwritten ? LEAF_STATE : role, true, false, false, overwritten });
         if (role == LEAF_INPUT) ggml_set_input(t);
         return push(g, t);
     }

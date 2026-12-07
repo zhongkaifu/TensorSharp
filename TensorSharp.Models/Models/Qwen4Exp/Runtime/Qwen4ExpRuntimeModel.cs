@@ -812,7 +812,7 @@ namespace TensorSharp.Models
                     step.Effect(step.Op(GraphOp.Cpy, step.View2(padded, width, history, width * f, (long)count * width * f), past));
                 else if (history > 0)
                 {
-                    if (EnsureVerifyBuffers(state, count, step, s)) NoteGraphBindingsChanged();
+                    EnsureVerifyBuffers(state, count, step, s);
                     int all = step.State(state.PleConvHistory, GraphFormat.F32, width, history + state.SnapshotCapacity);
                     step.Effect(step.Op(GraphOp.Cpy, padded, step.View2(all, width, history + count, width * f, 0)));
                 }

@@ -16,6 +16,7 @@ namespace InferenceWeb.Tests;
 public sealed class GgmlCudaFusedQ4ExpertDownTests
 {
     private const string Flag = "TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN";
+    private const string VerifyFlag = "TS_GGML_CUDA_FUSED_VERIFY_EXPERT_DOWN";
     private const string GateUpFlag = "TS_GGML_CUDA_C1_IQ4_GATE_UP";
     private const int Inner = 512, Hidden = 2048, Experts = 256, Routes = 8;
     private const int Q4BlockBytes = 144;
@@ -25,12 +26,28 @@ public sealed class GgmlCudaFusedQ4ExpertDownTests
     [InlineData(2, 256)]
     [InlineData(4, 256)]
     [InlineData(5, 256)]
-    public unsafe void MatchesOrderedGgmlReductionWithChangingRoutes(int rows, int idsPitch)
+    public void MatchesOrderedGgmlReductionWithChangingRoutes(int rows, int idsPitch)
+        => CheckOrderedGgmlReduction(rows, idsPitch, verify: false);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public void VerifyWidthsMatchOrderedGgmlReductionWithChangingRoutes(int rows)
+        => CheckOrderedGgmlReduction(rows, Experts, verify: true);
+
+    private static unsafe void CheckOrderedGgmlReduction(int rows, int idsPitch, bool verify)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         CudaDevice device = CudaDevice.GetDevice(0);
-        bool expectFusion = rows <= 2 && CudaDevice.GetDeviceCount() == 1 && device.ComputeCapabilityMajor == 12
+        bool supportedWidth = verify ? rows is >= 2 and <= 8 : rows <= 2;
+        bool expectFusion = supportedWidth && CudaDevice.GetDeviceCount() == 1 && device.ComputeCapabilityMajor == 12
             && device.ComputeCapabilityMinor == 0;
+        string flag = verify ? VerifyFlag : Flag;
         using var env = new NativeEnvScope();
         var rng = new Random(1407);
         var stacked = new byte[Inner / 256 * Hidden * Experts * Q4BlockBytes];
@@ -56,10 +73,12 @@ public sealed class GgmlCudaFusedQ4ExpertDownTests
             {
                 using var reference = new GgmlGraph(128, replayable: true);
                 using var candidate = new GgmlGraph(128, replayable: true);
-                env.Set(Flag, "0");
-                int[] referenceInputs = Build(reference, rows, idsPitch, weightKey, stacked.LongLength, (nint)referenceResult, false);
-                env.Set(Flag, "1");
-                int[] candidateInputs = Build(candidate, rows, idsPitch, weightKey, stacked.LongLength, (nint)result, expectFusion);
+                env.Set(flag, "0");
+                int[] referenceInputs = Build(reference, rows, idsPitch, weightKey, stacked.LongLength, (nint)referenceResult, false,
+                    verify: verify);
+                env.Set(flag, "1");
+                int[] candidateInputs = Build(candidate, rows, idsPitch, weightKey, stacked.LongLength, (nint)result, expectFusion,
+                    verify: verify);
                 nint[] pointers = [(nint)gateInput, (nint)upInput, (nint)selection, (nint)routeInput];
                 long[] bytes = [gate.LongLength * sizeof(float), up.LongLength * sizeof(float),
                     ids.LongLength * sizeof(int), routingWeights.LongLength * sizeof(float)];
@@ -160,7 +179,7 @@ public sealed class GgmlCudaFusedQ4ExpertDownTests
     }
 
     private static int[] Build(GgmlGraph graph, int rows, int idsPitch, nint expertBytes, long expertSize, nint outputBuffer, bool lowered,
-        nint gateKey = 0, nint upKey = 0, long gateUpBytes = 0)
+        nint gateKey = 0, nint upKey = 0, long gateUpBytes = 0, bool verify = false)
     {
         graph.MarkBackendFusions();
         int idInput = graph.Leaf(GgmlLeafRole.Input, GgmlType.I32, [idsPitch, rows], 0, idsPitch * rows * sizeof(int));
@@ -187,7 +206,7 @@ public sealed class GgmlCudaFusedQ4ExpertDownTests
             inputNodes = [gate, up, idInput, weights];
         }
         int down = graph.Op(GgmlGraphOp.MulMatId, experts, activation, ids);
-        Assert.Equal(lowered, graph.FusedBegin((int)GraphFusion.MoeWeightedReduce, [down, weights], [1], []));
+        Assert.Equal(lowered, graph.FusedBegin((int)GraphFusion.MoeWeightedReduce, [down, weights], [verify ? 2 : 1], []));
         int weighted = graph.Op(GgmlGraphOp.Mul, down, weights);
         Span<int> slices = stackalloc int[Routes];
         for (int route = 0; route < Routes; ++route)

@@ -130,6 +130,9 @@ namespace TensorSharp.GGML
                 // Metal's concurrency reorder (+8% decode on Qwen 3.5 A3B).
                 ConcurrencyReorder = metal,
                 DecodeWindowRows = metal ? 64 : 256,
+                // CUDA capture starts on the second call with identical graph properties.
+                VerifyCaptureWarmupPasses = backend == GgmlBackendType.Cuda
+                    && Environment.GetEnvironmentVariable("TS_SPEC_VERIFY_WARMUP_PASSES") == "2" ? 2 : 1,
                 // ggml-metal's tensor-API flash attention takes F16 K/V in windows of 64 only: a 1.8K prompt's
                 // attention took 110 ms over F32 fresh rows of exact length, 51 ms over the padded cache window (M5 Pro).
                 // ggml-cuda groups a KV head's queries only over K whose length is a multiple of 256: over exact-length
@@ -321,6 +324,12 @@ namespace TensorSharp.GGML
             => Backend == GgmlBackendType.Cuda && _hcRead && rows is >= 9 and <= 16 && hidden == 2048 && streams == 4;
 
         public IGraphPlan Compile(GraphProgram program) => Compile(program, ranked: false);
+
+        public int DraftChainStateMinimumBytes(int embeddingFormat, long embeddingWidth)
+            // Match retained-state admission in TSGgml_GraphBuild. These GET_ROWS kernels match host dequantization.
+            => Backend == GgmlBackendType.Cuda && embeddingWidth % 256 == 0
+                && embeddingFormat is GraphFormat.Q8_0 or GraphFormat.IQ4_NL or GraphFormat.Q5_K or GraphFormat.Q6_K
+                ? 4096 : 0;
 
         private IGraphPlan Compile(GraphProgram program, bool ranked)
         {
