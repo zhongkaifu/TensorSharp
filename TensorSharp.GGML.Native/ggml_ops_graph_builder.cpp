@@ -2854,11 +2854,12 @@ namespace
     bool try_serve_q4_expert_down(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, int nfp,
                                   std::vector<ggml_tensor*>& results)
     {
-        if (kind != FUSED_MOE_WEIGHTED_REDUCE || ns != 2 || nip != 1 || ip[0] != 1 || nfp != 0 ||
+        if (kind != FUSED_MOE_WEIGHTED_REDUCE || ns != 2 || nip != 1 || (ip[0] != 1 && ip[0] != 2) || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || !g->backend_fusions || g->wide_token_products ||
             row_invariant_decode() || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
             !g->host_moe.empty() || !g->tp_partials.empty()) return false;
-        const char* enabled = std::getenv("TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN");
+        const bool verify = ip[0] == 2;
+        const char* enabled = std::getenv(verify ? "TS_GGML_CUDA_FUSED_VERIFY_EXPERT_DOWN" : "TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN");
         if (enabled == nullptr || std::strcmp(enabled, "1") != 0) return false;
         const char* disable_fusion = std::getenv("GGML_CUDA_DISABLE_FUSION");
         if (disable_fusion != nullptr && std::atoi(disable_fusion) != 0) return false;
@@ -2875,7 +2876,7 @@ namespace
             !f32_contiguous(input) || input->op != GGML_OP_GLU || ggml_get_glu_op(input) != GGML_GLU_OP_SWIGLU ||
             input->ne[0] != inner || input->ne[1] != routes || input->ne[3] != 1) return false;
         const auto rows = input->ne[2];
-        if (rows < 1 || rows > 2 || ids == nullptr || ids->type != GGML_TYPE_I32 ||
+        if (rows < (verify ? 2 : 1) || (!verify && rows > 2) || ids == nullptr || ids->type != GGML_TYPE_I32 ||
             ids->ne[0] != routes || ids->ne[1] != rows || ids->ne[2] != 1 || ids->ne[3] != 1 ||
             ids->nb[0] != sizeof(std::int32_t) || ids->nb[1] < routes * sizeof(std::int32_t) || ids->nb[1] % sizeof(std::int32_t) != 0 ||
             weights->ne[0] != 1 || weights->ne[1] != routes || weights->ne[2] != rows || weights->ne[3] != 1) return false;
@@ -2887,6 +2888,7 @@ namespace
             return ggml_get_op_params_i32(product, 1) == GGML_HINT_NONE && ggml_prec_get_acc(product) == GGML_PREC_UNDEFINED
                 && ggml_prec_get_src(product, 1) == GGML_PREC_UNDEFINED;
         };
+        if (verify && !default_product(down)) return false;
         const char* gate_up_enabled = std::getenv("TS_GGML_CUDA_C1_IQ4_GATE_UP");
         if (rows == 1 && gate_up_enabled != nullptr && std::strcmp(gate_up_enabled, "1") == 0
             && ggml_get_op_params_i32(input, 1) == 0 && default_product(down))

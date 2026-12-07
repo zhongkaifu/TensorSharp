@@ -521,7 +521,8 @@ namespace TensorSharp.Graph
         /// <summary>Weighted sum of routed expert projections. Inputs: F32 projections [hidden, K, rows], router weights
         /// [1, K, rows] and optional outer expert scales [1, K, rows]. Each route is multiplied by its outer scale first,
         /// if present, then by its router weight. Products are rounded separately and added in route order, starting
-        /// with the first route. Result: F32 [hidden, rows].</summary>
+        /// with the first route. Result: F32 [hidden, rows]. GGML CUDA can fuse the product into its native reduction
+        /// for eligible resident experts, with Ip[0] = 1 for decode and 2 for speculative verification.</summary>
         MoeWeightedReduce = 65,
         /// <summary>Largest 16 DFlash2 selector logits per row in descending radix order, then ascending token ID.
         /// Input: F32 logits [vocabulary, rows]. Result: I32 token IDs [16, rows].</summary>

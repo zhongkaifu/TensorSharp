@@ -321,6 +321,7 @@ namespace TensorSharp.Models
         internal sealed class CachedGraph : IDisposable
         {
             public required IGraphPlan Plan { get; init; }
+            internal int WarmedVerifyWidth { get; set; }
             /// <summary>The step's results, in the order they were declared (GraphStep.Output).</summary>
             public float[][] Outputs => Plan.Outputs;
 
@@ -1608,6 +1609,14 @@ namespace TensorSharp.Models
                 return TryRunGraphStep(fallback, slots, first, counts, starts, request with { PackedEmbedding = null }, out result);
             }
             if (graph == null) return false;
+            if (_warmingSpeculativeVerifier)
+                graph.WarmedVerifyWidth = rows;
+            else if (graph.WarmedVerifyWidth > 0)
+            {
+                VerifyWarmupReuses++;
+                Console.WriteLine($"    Speculative verifier reused warmed {graph.WarmedVerifyWidth}-row plan at token {starts[0]}");
+                graph.WarmedVerifyWidth = 0;
+            }
             CountDeviceRoutes(graph, outputs);
             HandOverDeviceRoutes(graph, outputs, starts, counts);
             if (_productTaps != null)
@@ -4357,15 +4366,17 @@ namespace TensorSharp.Models
                 int act = step.Op(GraphOp.SwigluSplit, gate, up);                                            // [ff, K, rows]
                 int down = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, selected); // [hidden, K, rows]
                 int scales = scaled ? GetRoutedExpertScales(step, p + "ffn_down_exps.scale", selected, k, rows, logits) : -1;
-                // The MMVQ path matches the ordinary CUDA decode reduction. Other placements
-                // and steps retain the original graph, including the separate per-expert scales.
-                bool residentCudaDecode = _backend == BackendType.GgmlCuda && step.IsDecode && !step.RecurrentSnapshots
-                    && rows == step.Sequences && rows is >= 1 and <= 2 && hidden == 2048 && k == 8 && !scaled
-                    && Mesh.IsSingleDevice && step.Rank < 0 && LayerSplitGroup == null && LayerPlacement == null
-                    && !AnyExpertLayerOffloaded();
+                // A resident CUDA executor can fuse an MMVQ expert projection with the ordered sum
+                // for token decode or a verification window. It checks the weights and kernel width.
+                int fusedProjection = step.IsVerification && rows > 1 ? 2
+                    : step.IsDecode && !step.RecurrentSnapshots && rows == step.Sequences && rows is >= 1 and <= 2 ? 1 : 0;
+                if (fusedProjection != 0 && (_backend != BackendType.GgmlCuda || hidden != 2048 || k != 8 || scaled
+                    || !Mesh.IsSingleDevice || step.Rank >= 0 || LayerSplitGroup != null || LayerPlacement != null
+                    || AnyExpertLayerOffloaded()))
+                    fusedProjection = 0;
                 step.BeginFused(GraphFusion.MoeWeightedReduce, scales >= 0
                     ? stackalloc[] { down, weights, scales } : stackalloc[] { down, weights },
-                    residentCudaDecode ? stackalloc long[] { 1 } : default);
+                    fusedProjection != 0 ? stackalloc long[] { fusedProjection } : default);
                 if (scales >= 0) down = step.Op(GraphOp.Mul, down, scales);
                 down = step.Op(GraphOp.Mul, down, weights);
                 long rowBytes = hidden * 4L;
