@@ -5437,10 +5437,19 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         }
         if (!g->host_moe.empty())
         {
-            // Accelerator segments and host-expert pauses in turn (the outputs are read below).
-            if (!tsg::host_moe_execute_segments(g->graph, g->host_moe, g->seg_end, "graph builder", graph_backend(g)))
+            // Accelerator segments and host-expert pauses in turn (the outputs are read below). A graph that also holds
+            // fused nodes - a QSA model's selecting prompt chunk (Qwen4-35B-A3B past its sparse-attention budget), Inkling
+            // 2's kernels - runs its segments on the fused-op backend, which launches those nodes between ggml-cuda runs:
+            // ggml-cuda alone cannot execute them and aborts on the first one ("op not supported ... (CUSTOM)").
+            ggml_backend_t segment_backend = graph_backend(g);
+#if defined(TSG_GGML_USE_CUDA)
+            if (g->inkling_nodes > 0 && g_backend_type == BACKEND_TYPE_CUDA)
+                if (ggml_backend_t fused = inkling_backend())
+                    segment_backend = fused;
+#endif
+            if (!tsg::host_moe_execute_segments(g->graph, g->host_moe, g->seg_end, "graph builder", segment_backend))
             {
-                sync_backend(graph_backend(g));
+                sync_backend(segment_backend);
                 return 0;
             }
         }
