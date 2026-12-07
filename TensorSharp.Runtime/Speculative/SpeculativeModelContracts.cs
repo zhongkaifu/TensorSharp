@@ -661,6 +661,11 @@ namespace TensorSharp.Runtime.Speculative
         bool TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window,
             int[] tokens, int[] drawn, float[] features);
 
+        /// <summary>The same forward with a capacity hint for the first verify buffers. Only <paramref name="window"/> rows execute.</summary>
+        internal bool TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window,
+            int[] tokens, int[] drawn, float[] features, int reservedRows)
+            => TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, features);
+
         /// <summary>Advance sequence i of the last verify by <c>kept[i]</c> tokens
         /// (1 .. window). Throws when the caches may be partially advanced.</summary>
         void CommitBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int[] kept);
@@ -702,5 +707,10 @@ namespace TensorSharp.Runtime.Speculative
             logits = scratch;
             return TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, scratch, features);
         }
+
+        /// <summary>The held-logit forward with an initial buffer capacity hint. Zero keeps the target's usual allocation.</summary>
+        internal bool TryBatchedSpecVerifyLogits(IReadOnlyList<string> requestIds, int[] positions, int window,
+            int[] tokens, float[] features, ref float[]? scratch, long scratchLength, out float[] logits, int reservedRows)
+            => TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, features, ref scratch, scratchLength, out logits);
     }
 }

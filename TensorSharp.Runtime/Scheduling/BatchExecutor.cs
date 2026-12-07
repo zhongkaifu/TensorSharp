@@ -3877,6 +3877,11 @@ namespace TensorSharp.Runtime.Scheduling
             int longest = 0;
             for (int i = 0; i < n; i++)
                 longest = Math.Max(longest, drafts[i].Count);
+            // Size the draft-head buffers from the request's resolved limit. The actual verify uses the proposals below.
+            int reservedRows = n == 1 && ending == null && longest > 0 && ctxs[0].Exec.SupportsBatchChain
+                ? Math.Min(window, Math.Min(ctxs[0].Seq.MaxNewTokens - ctxs[0].Seq.OutputTokens.Count,
+                    spec.MaxContextLength - positions[0] - 1))
+                : 0;
             if (batched.BatchedSpecExactWindow)
             {
                 int requiredRows = 1 + longest;
@@ -3914,10 +3919,10 @@ namespace TensorSharp.Runtime.Scheduling
             if (!canonical && sampledVerify)
             {
                 if (!batched.TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, rowFeatures!,
-                        ref _batchedSpecLogits, (long)n * window * vocab, out rowLogits))
+                        ref _batchedSpecLogits, (long)n * window * vocab, out rowLogits, reservedRows))
                     return false;
             }
-            else if (!canonical && !batched.TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, rowFeatures!))
+            else if (!canonical && !batched.TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, rowFeatures!, reservedRows))
             {
                 if (suffix) ctxs[0].NextSuffixProbe = positions[0] + suffixWidth;
                 return false;

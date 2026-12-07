@@ -385,6 +385,7 @@ namespace TensorSharp.Models
             public bool LastRowHidden { get; init; }
             /// <summary>Keep the recurrent state after every row (a verify the accept count rewinds).</summary>
             public bool RecurrentSnapshots { get; init; }
+            public int InitialVerifySnapshotCapacity { get; init; }
             /// <summary>Flat (T, H, W) rotary positions of a single sequence's rows (multi-axis rotary).</summary>
             public int[] PositionTable { get; init; }
             /// <summary>The draft layer takes the step's rows as the trunk finishes them (<see cref="EmitDraftFollow"/>).</summary>
@@ -486,7 +487,7 @@ namespace TensorSharp.Models
         internal bool DecodeAdvanceDisabled { get; set; }
 
         /// <summary>The widest verify window a sequence advances (and records) instead of tracing each time.</summary>
-        private const int MaxAdvancedWindowRows = 8;
+        private protected const int MaxAdvancedWindowRows = 8;
 
         /// <summary>What else, beyond the rows, counts and outputs, decides what a step emits: a family whose graph
         /// depends on where its sequences are (QSA selects past its budget) names it, so a streamed step never frees
@@ -2166,6 +2167,7 @@ namespace TensorSharp.Models
         {
             _productTaps = CaptureLayersForTests != null ? new Dictionary<string, int>(StringComparer.Ordinal) : null;
             step.PromptChunks = request.PromptChunks;
+            step.InitialVerifySnapshotCapacity = request.InitialVerifySnapshotCapacity;
             int n = step.Sequences, rows = step.Rows, hiddenSize = Config.HiddenSize, width = StreamWidth;
             var outputs = new StepOutputs { Logits = -1, Final = -1, Hidden = -1 };
             // The first stage widens the embedded rows into the residual stream; later stages receive it.
@@ -4778,6 +4780,8 @@ namespace TensorSharp.Models
             internal bool PromptChunks { get; set; }
             /// <summary>Keep the recurrent state after every row (a verify window).</summary>
             public bool RecurrentSnapshots { get; }
+            /// <summary>Advisory initial allocation for the snapshot buffers. The step still executes its own row counts.</summary>
+            internal int InitialVerifySnapshotCapacity { get; set; }
             /// <summary>A verify window, excluding short prompt chunks that also save recurrent states.</summary>
             public bool IsVerification => RecurrentSnapshots && !_m._promptScope;
             /// <summary>Cache rows below this are masked out (a draft layer that resumed after a gap).</summary>

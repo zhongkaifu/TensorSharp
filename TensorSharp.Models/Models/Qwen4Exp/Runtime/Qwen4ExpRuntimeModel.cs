@@ -12,7 +12,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using TensorSharp.GGML;
 using TensorSharp.Graph;
-using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
 {
@@ -270,12 +269,12 @@ namespace TensorSharp.Models
         }
 
         private readonly string _reserveVerifyWindow = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_RESERVE_VERIFY_WINDOW");
-        private readonly bool _requestedFourMtpDrafts = RequestedFourMtpDrafts();
         private readonly string _useVerifyWindowTiers = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_WINDOW_TIERS");
         private readonly bool _replayVerifyPrefix = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX") == "1";
         private readonly bool _suffixDraft = Environment.GetEnvironmentVariable("TS_Q4E_DFLASH_SUFFIX_DRAFT") == "1";
         private readonly bool _canonicalGreedy = Environment.GetEnvironmentVariable("TS_QWEN4_CUDA_GREEDY_PARITY") == "1";
         internal int? InitialVerifySnapshotCapacityForTests { get; set; }
+        internal bool MtpVerifySnapshotReservationForTests { get; set; }
         internal bool? ReplayVerifyPrefixForTests { get; set; }
         internal int? CanonicalGreedyPrefillChunkForTests { get; set; }
 
@@ -301,30 +300,23 @@ namespace TensorSharp.Models
         internal static bool UsesLongVerifyPlans(int sequences, int position, long qsaBudget)
             => sequences == 1 && position >= 65536 && position >= qsaBudget;
 
-        private static bool RequestedFourMtpDrafts()
+        protected override int ResolveBatchedVerifySnapshotCapacity(int sequences, int reservedRows)
         {
-            if (!int.TryParse(Environment.GetEnvironmentVariable(SpeculationEnvVars.Draft), NumberStyles.Integer,
-                CultureInfo.InvariantCulture, out int drafts) || drafts != 4)
-                return false;
-            string type = Environment.GetEnvironmentVariable(SpeculationEnvVars.Type)?.Trim();
-            return string.IsNullOrEmpty(type) || string.Equals(type, SpeculatorRegistry.Auto, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(type, SpeculatorRegistry.DraftHead, StringComparison.OrdinalIgnoreCase);
+            if (_backend != BackendType.GgmlCuda || !Mesh.IsSingleDevice || sequences != 1) return 0;
+            if (!MtpVerifySnapshotReservationForTests && (_reserveVerifyWindow == "0" || HasDFlash
+                || Config.HiddenSize != 2048 || Config.NumLayers != 40 || !HasDraftLayer))
+                return 0;
+            // Keep the replayable widths on one allocation. Wider windows can still grow their buffers when used.
+            return Math.Min(reservedRows, MaxAdvancedWindowRows);
         }
 
         protected override int ResolveInitialVerifySnapshotCapacity(int sequences, int position)
         {
             if (_backend != BackendType.GgmlCuda || !Mesh.IsSingleDevice) return 0;
             if (InitialVerifySnapshotCapacityForTests is int capacity) return capacity;
-            if (CudaCausalDFlashVerify && (_reserveVerifyWindow == "1"
-                || (_reserveVerifyWindow == null && UsesLongVerifyPlans(sequences, position, Ple.QsaBudget))))
-                return Math.Max(4, SpecPreferredDraftWindow + 1);
-
-            // A lone Qwen4-35B MTP request can verify four drafts and an anchor. The default
-            // four-row allocation grows on the first five-row step and invalidates the
-            // CUDA graphs already built for the smaller widths in this request. Reserve the
-            // extra row for the four-draft profile; the default three drafts fit four rows.
-            return sequences == 1 && (_reserveVerifyWindow == "1" || (_reserveVerifyWindow == null && _requestedFourMtpDrafts))
-                && Config.HiddenSize == 2048 && Config.NumLayers == 40 && !HasDFlash && HasDraftLayer ? 5 : 0;
+            return CudaCausalDFlashVerify && (_reserveVerifyWindow == "1"
+                || (_reserveVerifyWindow == null && UsesLongVerifyPlans(sequences, position, Ple.QsaBudget)))
+                ? Math.Max(4, SpecPreferredDraftWindow + 1) : 0;
         }
 
         internal (int Capacity, Tensor Verify, Tensor ConvHistory, Tensor PleHistory)[] VerifySnapshotBuffersForTests()

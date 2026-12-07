@@ -32,7 +32,9 @@ namespace TensorSharp.Models
 
         private protected bool EnsureVerifyBuffers(DeviceGdnState state, int rows, GraphStep step, int sequence)
         {
-            int capacity = ResolveInitialVerifySnapshotCapacity(step.Sequences, step.Starts[sequence]);
+            int capacity = step.InitialVerifySnapshotCapacity;
+            if (capacity == 0)
+                capacity = ResolveInitialVerifySnapshotCapacity(step.Sequences, step.Starts[sequence]);
             return capacity == 0 ? state.EnsureSpecBuffers(rows) : state.EnsureSpecBuffers(rows, capacity);
         }
 
