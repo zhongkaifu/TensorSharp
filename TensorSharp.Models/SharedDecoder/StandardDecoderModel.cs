@@ -2029,6 +2029,7 @@ namespace TensorSharp.Models
             _replicas.Clear();
             DisposeSlots();
             ClearGraphCache();
+            ReleaseDraftChainState();
             ReleaseFamilyGraphResources();
             ReleaseGraphBlockDraft();
             DisposeRecurrentStates();

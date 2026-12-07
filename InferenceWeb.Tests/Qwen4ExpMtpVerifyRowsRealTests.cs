@@ -59,6 +59,58 @@ public sealed class Qwen4ExpMtpVerifyRowsRealTests(ITestOutputHelper output)
             $"{stats.TokensAccepted}/{stats.TokensDrafted} drafts accepted in {stats.VerifySteps} verify steps.");
     }
 
+    [ModelFact("TS_TEST_QWEN4_35B_MODEL", GgmlBackend = BackendType.GgmlCuda)]
+    public async Task Qwen435BMtpDraftPipelineMatchesReference()
+    {
+        const string deviceSetting = "TS_Q4E_CUDA_MTP_DEVICE_CHAIN";
+        string path = Environment.GetEnvironmentVariable("TS_TEST_QWEN4_35B_MODEL")!;
+        using var env = new EnvScope();
+        env.Set("MAX_CONTEXT", "8192");
+        env.ClearSpeculationVars();
+        env.Set("TS_QWEN4_CUDA_GREEDY_PARITY", "0");
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+
+        var reference = await Run(device: false);
+        var candidate = await Run(device: true);
+        Assert.Equal(0, reference.DeviceSteps);
+        Assert.True(candidate.DeviceSteps > 0, "The candidate must execute device-resident draft continuations.");
+
+        foreach ((Served control, Served optimized) in reference.Requests.Zip(candidate.Requests))
+        {
+            Assert.Equal(128, optimized.Tokens.Length);
+            Assert.Equal(control.Tokens, optimized.Tokens);
+            Assert.Equal(control.Completion.FinishReason, optimized.Completion.FinishReason);
+            var controlStats = Assert.IsType<SpeculationStats>(control.Stats);
+            var optimizedStats = Assert.IsType<SpeculationStats>(optimized.Stats);
+            Assert.True(optimizedStats.TokensAccepted > 0);
+            Assert.Equal(controlStats.TokensDrafted, optimizedStats.TokensDrafted);
+            Assert.Equal(controlStats.TokensAccepted, optimizedStats.TokensAccepted);
+            Assert.Equal(control.Steps.Count, optimized.Steps.Count);
+            foreach ((BatchedVerifyRecord before, BatchedVerifyRecord after) in control.Steps.Zip(optimized.Steps))
+            {
+                Assert.Equal(before.Window, after.Window);
+                Assert.Equal(before.Positions, after.Positions);
+                Assert.Equal(before.Tokens, after.Tokens);
+                Assert.Equal(before.Kept, after.Kept);
+            }
+        }
+        output.WriteLine($"Two exact 128-token MTP streams and verify traces, {candidate.DeviceSteps} device continuation steps.");
+
+        async Task<(Served[] Requests, int DeviceSteps)> Run(bool device)
+        {
+            env.Set(deviceSetting, device ? "1" : "0");
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda);
+            string records = string.Concat(Enumerable.Repeat(
+                "The weather station records wind, pressure and visibility at six each morning. The archive keeps the oldest entries first.\n",
+                128));
+            int[] prose = Chat(model, records + "Continue the journal with a story about the station's final observation.");
+            int[] code = Chat(model, "Write a Python function that merges overlapping sorted intervals and include three unit tests.");
+            Served proseRun = await Serve(model, prose, Mtp(4), 128, ignoreEos: true);
+            Served codeRun = await Serve(model, code, Mtp(4), 128, ignoreEos: true);
+            return ([proseRun, codeRun], model.DeviceDraftChainSteps);
+        }
+    }
+
     [ModelFact("TS_TEST_QWEN4EXP_MODEL")]
     public async Task TheMtpStreamAgainstPlainOneRowDecode()
     {

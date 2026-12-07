@@ -72,7 +72,7 @@ namespace TensorSharp.Graph
     /// <summary>Element formats of leaves: GGUF's tensor type ids (the formats weights arrive in).</summary>
     public static class GraphFormat
     {
-        public const int F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8, Q5_K = 13, IQ4_NL = 20, I32 = 26, I64 = 27, BF16 = 30;
+        public const int F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, I32 = 26, I64 = 27, BF16 = 30;
     }
 
     /// <summary>

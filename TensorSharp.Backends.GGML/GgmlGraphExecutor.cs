@@ -325,6 +325,12 @@ namespace TensorSharp.GGML
 
         public IGraphPlan Compile(GraphProgram program) => Compile(program, ranked: false);
 
+        public int DraftChainStateMinimumBytes(int embeddingFormat, long embeddingWidth)
+            // Match retained-state admission in TSGgml_GraphBuild. These GET_ROWS kernels match host dequantization.
+            => Backend == GgmlBackendType.Cuda && embeddingWidth % 256 == 0
+                && embeddingFormat is GraphFormat.Q8_0 or GraphFormat.IQ4_NL or GraphFormat.Q5_K or GraphFormat.Q6_K
+                ? 4096 : 0;
+
         private IGraphPlan Compile(GraphProgram program, bool ranked)
         {
             ArgumentNullException.ThrowIfNull(program);

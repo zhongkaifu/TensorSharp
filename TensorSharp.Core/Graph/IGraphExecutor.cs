@@ -204,6 +204,10 @@ namespace TensorSharp.Graph
         /// loads lazily) is loaded before a request's step runs it. False where the executor does nothing.</summary>
         bool WarmProducts(IGraphWeight weight, IReadOnlyList<int> rows) => false;
 
+        /// <summary>Minimum retained state-leaf size for a draft chain with an exact device embedding lookup.
+        /// Zero when the executor cannot retain the chain between plans or match the host lookup.</summary>
+        int DraftChainStateMinimumBytes(int embeddingFormat, long embeddingWidth) => 0;
+
         /// <summary>Whether decode rows and short chunks over a K/V cache of <paramref name="kvFormat"/> with
         /// <paramref name="headDim"/>-wide heads may attend their slot's whole capacity as their padded window: the executor's
         /// kernels then compute, from the rows' written length (read on the device when the step is recorded), what the window

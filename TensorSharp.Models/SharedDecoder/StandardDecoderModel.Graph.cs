@@ -2122,6 +2122,7 @@ namespace TensorSharp.Models
         internal struct StepOutputs
         {
             public int Logits, Final, Hidden;
+            public int DraftChainToken;
             /// <summary>The output of the sequences' last final-normed rows, plus one (0: none), so every construction that
             /// does not set it means none.</summary>
             public int LastHiddenAt;

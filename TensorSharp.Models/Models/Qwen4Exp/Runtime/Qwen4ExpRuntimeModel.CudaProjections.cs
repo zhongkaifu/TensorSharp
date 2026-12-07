@@ -6,6 +6,9 @@ namespace TensorSharp.Models;
 
 public sealed partial class Qwen4ExpRuntimeModel
 {
+    protected override bool DeviceDraftChainEnabled { get; } =
+        Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MTP_DEVICE_CHAIN") == "1";
+
     protected override bool UseCudaPackedRecurrentDecode =>
         Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_GDN_DECODE") == "1";
 
