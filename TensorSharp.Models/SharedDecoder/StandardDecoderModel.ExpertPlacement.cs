@@ -46,7 +46,7 @@ namespace TensorSharp.Models
             => _expertOnHost != null && Array.IndexOf(_expertOnHost, true) >= 0 ? 64 : base.GgmlPrefillChunkWarmupLength;
 
         /// <summary>The experts each layer's accelerator tier holds (null: no tiers).</summary>
-        private int[][] _tierExperts;
+        private int[][] _placedTierExperts;
 
         private System.Threading.Tasks.Task _hostWarm;
         private System.Threading.CancellationTokenSource _hostWarmCancel;
@@ -67,7 +67,7 @@ namespace TensorSharp.Models
             // page-locked after the warm instead (below).
             List<(IntPtr Pointer, long Bytes)> stacks = HostExpertRuns();
             bool packed = stacks.Count > 0
-                && TryPackHostExperts(available, (l, e) => _tierExperts?[l] is { } tier && Array.IndexOf(tier, e) >= 0);
+                && TryPackHostExperts(available, (l, e) => _placedTierExperts?[l] is { } tier && Array.IndexOf(tier, e) >= 0);
             if (available <= 0) return;
             // The copies or the locks take the same memory: what the warm reads and copies must leave them room. A cgroup's
             // available figure counts its reclaimable page cache, so the warm had filled it beside the locks: on a 62 GB cgroup
@@ -216,7 +216,7 @@ namespace TensorSharp.Models
             for (int l = 0; l < Config.NumLayers; l++)
             {
                 if (!_expertOnHost[l] || !TryGetLayerExperts(l, out _, out _, out _)) continue;
-                var held = new HashSet<int>(_tierExperts?[l] ?? Array.Empty<int>());
+                var held = new HashSet<int>(_placedTierExperts?[l] ?? Array.Empty<int>());
                 ReadOnlySpan<ulong> counts = _routingProfile != null && _routingProfile.CoversLayers(new[] { l }) ? _routingProfile.Counts(l) : default;
                 for (int e = 0; e < _numExperts; e++)
                     if (!held.Contains(e)) order.Add((counts.IsEmpty ? 0 : counts[e], l, e));
@@ -272,7 +272,7 @@ namespace TensorSharp.Models
             for (int l = 0; l < Config.NumLayers; l++)
             {
                 if (!IsExpertLayerOffloaded(l) || !TryGetLayerExperts(l, out var gate, out var up, out var down)) continue;
-                var held = new HashSet<int>(_tierExperts?[l] ?? Array.Empty<int>());
+                var held = new HashSet<int>(_placedTierExperts?[l] ?? Array.Empty<int>());
                 foreach (StackedExpertWeights w in new[] { gate, up, down })
                 {
                     if (w == null || w.Data == IntPtr.Zero) continue;
@@ -473,12 +473,12 @@ namespace TensorSharp.Models
             _tierRouteCoverage = ranked == moeLayers.Count ? TierRouteCoverage(moeLayers, tiers) : 0;
             _expertOnHost = new bool[n];
             foreach (int l in moeLayers) _expertOnHost[l] = true;
-            _tierExperts = new int[n][];
+            _placedTierExperts = new int[n][];
             long held = 0;
             for (int l = 0; l < n; l++)
             {
-                _tierExperts[l] = tiers[l] ?? Array.Empty<int>();
-                held += _tierExperts[l].Length * expertBytes[l];
+                _placedTierExperts[l] = tiers[l] ?? Array.Empty<int>();
+                held += _placedTierExperts[l].Length * expertBytes[l];
             }
             Console.WriteLine($"[moe-offload] {Config.Architecture} (tiered): every MoE layer's routed experts run through the " +
                 $"expert host; the device keeps each layer's most-routed experts ({Gb(held)} of {Gb(budget)}), " +
@@ -510,7 +510,7 @@ namespace TensorSharp.Models
         /// <summary>Whether a tensor executor uploads expert <paramref name="expert"/> of <paramref name="layer"/> at
         /// residency: a resident layer's experts, and an offloaded layer's tier.</summary>
         private bool PreloadsExpert(int layer, int expert)
-            => !IsExpertLayerOffloaded(layer) || (_tierExperts?[layer] is { } tier && Array.IndexOf(tier, expert) >= 0);
+            => !IsExpertLayerOffloaded(layer) || (_placedTierExperts?[layer] is { } tier && Array.IndexOf(tier, expert) >= 0);
 
         /// <summary>
         /// A layer split on discrete GPUs: each stage keeps the experts of its trailing layers that fit its own device's
@@ -661,7 +661,7 @@ namespace TensorSharp.Models
             long windowBudget = explicitIo ? ioBudget - ioBudget / 8 : 0;
             int[][] tiers = profiled ? _routingProfile.SelectTiers(expertBytes, budget) : new int[n][];
             for (int l = 0; l < n; l++) tiers[l] ??= Array.Empty<int>();
-            _tierExperts = tiers;
+            _placedTierExperts = tiers;
             long tierBytes = 0;
             foreach (int l in moeLayers) tierBytes += (long)tiers[l].Length * expertBytes[l];
             windowBudget = Math.Min(windowBudget, Math.Max(0, deviceExpertBytes - tierBytes));

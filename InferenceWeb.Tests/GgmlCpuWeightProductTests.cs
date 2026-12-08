@@ -162,7 +162,7 @@ public sealed class GgmlCpuWeightProductTests
         foreach ((int first, int count) in products)
         {
             int src = count == M ? wl
-                : b.Op(GraphOp.View, stackalloc[] { wl }, stackalloc long[] { 2, K, count, 1, 1, rowBytes, 0, 0, first * rowBytes });
+                : b.Op(GraphOp.View, [wl], [2, K, count, 1, 1, rowBytes, 0, 0, first * rowBytes]);
             b.Output(b.Op(GraphOp.MulMat, src, xl), (long)count * n);
         }
         if (gather != null)

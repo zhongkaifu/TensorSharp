@@ -18,6 +18,7 @@ namespace TensorSharp.MLX
     /// </summary>
     public sealed partial class MlxGraphExecutor : TensorGraphExecutor
     {
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2255", Justification = "Registers the backend when its assembly loads.")]
         [ModuleInitializer]
         internal static void Register()
         {

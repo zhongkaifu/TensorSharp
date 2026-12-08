@@ -109,7 +109,7 @@ namespace TensorSharp.Graph
 
         /// <summary>Where <paramref name="layer"/>'s host experts live when they are packed in page-locked host memory the
         /// device can address (<see cref="HostExpertCopies"/>), or null: each at its place in its stack's mapping.</summary>
-        HostExpertCopies Copies(int layer) => null;
+        HostExpertCopies? Copies(int layer) => null;
     }
 
     /// <summary>

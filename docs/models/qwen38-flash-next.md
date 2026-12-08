@@ -642,7 +642,7 @@ speed of verifying each row with the one-token kernels on code. Greedy text then
 plain decode and depends on the verify widths the governor chose; CPU and CUDA keep the exact
 rows (speculative text bit-identical to plain greedy). A partial acceptance no longer restores the
 recurrent state and re-forwards the kept rows (~60 ms each): the verify span keeps every
-row's GDN conv/SSM state (upstream `ggml_gated_delta_net`'s per-row snapshots) and PLE conv
+row's GDN conv/SSM state (the `GatedDeltaNet` graph op's per-row snapshots) and PLE conv
 history, and the accepted row is copied into the live state (NInfer's ReplaySSM idea; by
 `memcpy` where the state is host-visible, by one device copy graph on `ggml_cuda` and
 `ggml_vulkan`, and by the old rollback on a layer split whose state spans devices). With the exact verify rows the

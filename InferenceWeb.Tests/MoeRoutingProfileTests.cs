@@ -147,7 +147,7 @@ public sealed class MoeRoutingProfileTests : IDisposable
     [InlineData("-1", null)]
     [InlineData("abc", null)]
     [InlineData(null, null)]
-    public void BudgetOverrides_ParseGigabytes(string value, long? expected)
+    public void BudgetOverrides_ParseGigabytes(string? value, long? expected)
     {
         Assert.Equal(expected, ModelBase.ExpertTierBudgetOverride(value));
         Assert.Equal(expected, ModelBase.HostExpertIoBudgetOverride(value));
@@ -163,7 +163,7 @@ public sealed class MoeRoutingProfileTests : IDisposable
     [InlineData("-0.1", ModelBase.DefaultWindowShare)]
     [InlineData("abc", ModelBase.DefaultWindowShare)]
     [InlineData(null, ModelBase.DefaultWindowShare)]
-    public void WindowShare_ParsesAFraction(string value, double expected)
+    public void WindowShare_ParsesAFraction(string? value, double expected)
         => Assert.Equal(expected, ModelBase.WindowShare(value));
 
     /// <summary>

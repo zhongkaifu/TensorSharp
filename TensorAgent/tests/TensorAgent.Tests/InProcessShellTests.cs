@@ -612,10 +612,9 @@ public sealed class InProcessShellTests : IDisposable
     }
 
     [Fact]
-    public void ArgvRunsOneCommandWithoutParsing()
+    public async Task ArgvRunsOneCommandWithoutParsing()
     {
-        ExecutionResult result = _shell.RunArgvAsync(new[] { "echo", "a b", "$notexpanded" }, Context(), CancellationToken.None)
-            .GetAwaiter().GetResult();
+        ExecutionResult result = await _shell.RunArgvAsync(new[] { "echo", "a b", "$notexpanded" }, Context(), CancellationToken.None);
         Assert.Equal(0, result.ExitCode);
         Assert.Equal("a b $notexpanded\n", result.Stdout);
     }

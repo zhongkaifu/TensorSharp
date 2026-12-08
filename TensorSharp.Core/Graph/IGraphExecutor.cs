@@ -219,7 +219,7 @@ namespace TensorSharp.Graph
         /// the host traces and builds the next step while the device runs this one (a prompt's steps of one sequence, as
         /// llama.cpp's scheduler overlaps a prompt's ubatches): the work is waited for before anything reads, releases or
         /// rewrites what it touches, and when the scope ends. Null where every run completes before it returns.</summary>
-        IDisposable OverlapSteps() => null;
+        IDisposable? OverlapSteps() => null;
 
         /// <summary>Whether to overlap a shared expert's unscaled BF16 SwiGLU with its routed experts during decode.
         /// A model can qualify for the backend's legacy opt-in.</summary>
@@ -374,7 +374,7 @@ namespace TensorSharp.Graph
     /// host bytes and byte counts.</summary>
     /// <summary>A plan run's inputs: each input node's host bytes and, for executors that bind tensors by object, its handle
     /// (null where the step bound none).</summary>
-    public readonly record struct GraphRunInputs(int[] Nodes, IntPtr[] Data, long[] Bytes, object[] Handles = null);
+    public readonly record struct GraphRunInputs(int[] Nodes, IntPtr[] Data, long[] Bytes, object[]? Handles = null);
 
     /// <summary>
     /// An executor whose compiled plans of one tensor-parallel step run together: plan r, compiled on rank r, runs

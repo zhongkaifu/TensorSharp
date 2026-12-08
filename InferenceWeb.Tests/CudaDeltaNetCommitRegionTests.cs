@@ -212,7 +212,7 @@ public sealed class CudaDeltaNetCommitRegionTests
                 int Region(long width, long heads, long at) => View(g, c.Inputs, 4, width, heads, kept, 1, width * f, width * heads * f, width * heads * kept * f, at);
                 int q = Region(s, kHeads, 0), k = Region(s, kHeads, qkRegion), v = Region(s, vHeads, 2 * qkRegion);
                 int gate = Region(1, vHeads, 2 * qkRegion + vRegion), beta = Region(1, vHeads, 2 * qkRegion + vRegion + gRegion);
-                int gdn = g.Op(GraphOp.GatedDeltaNet, stackalloc[] { q, k, v, gate, beta, before }, stackalloc long[] { 1, 0, 1 });
+                int gdn = g.Op(GraphOp.GatedDeltaNet, [q, k, v, gate, beta, before], [1, 0, 1]);
                 long total = rowFloats * kept + stateFloats, at = (BackingRows - kept) * rowFloats * f;
                 int fallback = g.Op(GraphOp.Cpy, View(g, gdn, 1, total, 1, 1, 1, total * f, 0, 0, 0), View(g, c.Target, 1, total, 1, 1, 1, total * f, 0, 0, at));
                 g.Alias(gdn, c.Target, at, fallback);

@@ -192,7 +192,7 @@ public sealed class KnowledgeIntegrationTests : IDisposable
         Assert.Equal(JsonValueKind.Number, nextPreview.GetProperty("previousChunkIndex").ValueKind);
         Assert.False(nextPreview.GetProperty("truncated").GetBoolean());
         Assert.Equal(JsonValueKind.Null, preview.GetProperty("inlineContentType").ValueKind);
-        using var missingVersion = await _client.GetAsync(route + "/preview");
+        using var missingVersion = await _client!.GetAsync(route + "/preview");
         Assert.Equal(HttpStatusCode.BadRequest, missingVersion.StatusCode);
         using var source = await _client.GetAsync(route + "/source?version=1&inline=1");
         Assert.Equal("attachment", source.Content.Headers.ContentDisposition!.DispositionType);
@@ -435,10 +435,10 @@ public sealed class KnowledgeIntegrationTests : IDisposable
         Assert.Equal(3, first.GetProperty("total").GetInt32());
         Assert.Equal(2, first.GetProperty("documents").GetArrayLength());
         Assert.Equal(2, first.GetProperty("nextOffset").GetInt32());
-        var last = await _client.GetFromJsonAsync<JsonElement>(path + "?offset=2&limit=2");
+        var last = await _client!.GetFromJsonAsync<JsonElement>(path + "?offset=2&limit=2");
         Assert.Single(last.GetProperty("documents").EnumerateArray());
         Assert.Equal(JsonValueKind.Null, last.GetProperty("nextOffset").ValueKind);
-        using var invalid = await _client.GetAsync(path + "?limit=201");
+        using var invalid = await _client!.GetAsync(path + "?limit=201");
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
     }
 

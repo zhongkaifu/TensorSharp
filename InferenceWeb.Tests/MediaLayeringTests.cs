@@ -142,8 +142,8 @@ public class MediaLayeringTests
         // The process-only guide transform is shared with the Mac app, without
         // pulling any OpenCV/Magick source into either Apple target or enabling
         // process spawning on the phone.
-        XElement sharedTransform = Assert.Single(doc.Descendants("Compile").Where(c =>
-            ((string?)c.Attribute("Include") ?? string.Empty).Replace('\\', '/') == "Media/Desktop/FfmpegImageConditioning.cs"));
+        XElement sharedTransform = Assert.Single(doc.Descendants("Compile"), c =>
+            ((string?)c.Attribute("Include") ?? string.Empty).Replace('\\', '/') == "Media/Desktop/FfmpegImageConditioning.cs");
         Assert.Equal("'$(TargetPlatformIdentifier)' == 'maccatalyst'",
             (string?)sharedTransform.Parent?.Attribute("Condition"));
     }

@@ -37,7 +37,7 @@ public sealed class MiniMaxH3CatalogTests
     [Fact]
     public void OneEntryContainsBothCheckpointsAndAllInputModalities()
     {
-        Assert.Single(ModelCatalog.BuiltIn.Where(model => model.Family == CatalogFamily.MiniMaxH3));
+        Assert.Single(ModelCatalog.BuiltIn, model => model.Family == CatalogFamily.MiniMaxH3);
         Assert.Equal(CatalogFamily.MiniMaxH3, Model.Family);
         Assert.Equal(CatalogArchitectureKind.Diffusion, Model.Kind);
         Assert.True(Model.IsVideoGenerator);

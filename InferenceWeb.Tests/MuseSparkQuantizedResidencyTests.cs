@@ -78,7 +78,7 @@ public sealed class MuseSparkQuantizedResidencyTests : IDisposable
             var residentBefore = Resident(keys, ranks);
             foreach (string name in requiredTrunk)
             {
-                WeightKey key = Assert.Single(keys.Where(key => key.Scope == "trunk" && key.Name == name));
+                WeightKey key = Assert.Single(keys, key => key.Scope == "trunk" && key.Name == name);
                 Assert.True(key.Bytes >= 4096, $"Fixture key {name} must reach the native cache threshold.");
                 int expectedRank = split == 2 && (name == "output.weight" || name.StartsWith("blk.1.", StringComparison.Ordinal)) ? 1 : 0;
                 Assert.Equal([expectedRank], residentBefore.Where(item => item.Key == key.Key).Select(item => item.Rank));

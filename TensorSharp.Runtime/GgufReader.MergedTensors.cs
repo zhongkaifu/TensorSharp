@@ -26,7 +26,7 @@ public partial class GgufFile
     /// </summary>
     public int SplitMergedProjections()
     {
-        string arch = GetString("general.architecture");
+        string? arch = GetString("general.architecture");
         if (string.IsNullOrEmpty(arch)) return 0;
         uint inner = GetUint32($"{arch}.ssm.inner_size");
         uint valueHeads = GetUint32($"{arch}.ssm.time_step_rank");
@@ -54,7 +54,7 @@ public partial class GgufFile
             Tensors.Remove(name);
             Register(first, info, firstRows, info.Offset);
             Register(second, info, secondRows, info.Offset + firstRows * rowBytes);
-            if (_tensorOwner.Remove(name, out GgufFile owner))
+            if (_tensorOwner.Remove(name, out var owner))
             {
                 _tensorOwner[first] = owner;
                 _tensorOwner[second] = owner;

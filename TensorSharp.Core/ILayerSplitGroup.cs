@@ -22,7 +22,7 @@ public interface ILayerSplitGroup : ITensorParallelGroup
 
     /// <summary>Every node's shape as the nodes agreed at startup; null when the group does not exchange shapes
     /// (every node is then assumed to have this node's).</summary>
-    LayerSplitTopology Topology => null;
+    LayerSplitTopology? Topology => null;
 
     /// <summary>Send exactly <paramref name="count"/> lossless 32-bit words.</summary>
     void Send(float[] buffer, int count, int destination);

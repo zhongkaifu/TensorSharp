@@ -317,9 +317,9 @@ public sealed class MiniMaxM3ModelTests : IDisposable
 
         var forwarded = new HashSet<string>(MiniMaxM3Model.NativeOptionNames, StringComparer.Ordinal);
         Assert.Equal(MiniMaxM3Model.NativeOptionNames.Length, forwarded.Count);   // no name listed twice
-        Assert.Empty(read.Where(n => !forwarded.Contains(n) && !MiniMaxM3Model.NativeLoadArgumentNames.Contains(n)));
-        Assert.Empty(MiniMaxM3Model.NativeOptionNames.Where(n => !read.Contains(n)));
-        Assert.Empty(MiniMaxM3Model.NativeLoadArgumentNames.Where(n => !read.Contains(n) || forwarded.Contains(n)));
+        Assert.DoesNotContain(read, n => !forwarded.Contains(n) && !MiniMaxM3Model.NativeLoadArgumentNames.Contains(n));
+        Assert.DoesNotContain(MiniMaxM3Model.NativeOptionNames, n => !read.Contains(n));
+        Assert.DoesNotContain(MiniMaxM3Model.NativeLoadArgumentNames, n => !read.Contains(n) || forwarded.Contains(n));
     }
 
     private sealed class PrefaultProbe : MiniMaxM3Model

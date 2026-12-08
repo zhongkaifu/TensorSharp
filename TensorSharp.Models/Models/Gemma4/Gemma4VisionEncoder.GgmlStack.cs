@@ -13,6 +13,8 @@ public partial class Gemma4VisionEncoder
     private readonly object _ggmlVisionStackSync = new();
     private bool _ggmlVisionStackDisposed, _lastGgmlVisionStackUsed;
 
+    internal bool LastGgmlVisionStackUsed => _lastGgmlVisionStackUsed;
+
     private bool TryGgmlVisionStack(ref Tensor hidden, int numPatches, Rope2DCache rope)
     {
         _lastGgmlVisionStackUsed=false;

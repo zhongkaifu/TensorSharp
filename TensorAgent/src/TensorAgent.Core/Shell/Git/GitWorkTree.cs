@@ -106,6 +106,7 @@ internal static class GitWorkTree
     /// </summary>
     public static int ModeOf(string realPath)
     {
+        if (OperatingSystem.IsWindows()) return GitFileMode.Regular;
         try
         {
             UnixFileMode mode = File.GetUnixFileMode(realPath);
@@ -382,6 +383,7 @@ internal static class GitWorkTree
         if (new FileInfo(real).LinkTarget != null)
             File.Delete(real);
         File.WriteAllBytes(real, content);
+        if (OperatingSystem.IsWindows()) return;
         try
         {
             File.SetUnixFileMode(

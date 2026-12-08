@@ -41,6 +41,7 @@ namespace TensorSharp.GGML
         /// <inheritdoc cref="IGraphExecutor.BatchedTokenDecode"/>
         public bool BatchedTokenDecode { get; set; }
 
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2255", Justification = "Registers the backend when its assembly loads.")]
         [ModuleInitializer]
         internal static void Register()
         {

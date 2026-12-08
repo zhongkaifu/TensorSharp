@@ -25,7 +25,7 @@ namespace InferenceWeb.Tests;
 /// layout and token rows. Its velocities against the legacy denoiser's, frozen before stage S10 deleted it, are
 /// <see cref="MiniMaxH3ImageFrozenLegacyTests"/>'.
 /// </summary>
-public sealed class MiniMaxH3ImageDenoiserTests(ITestOutputHelper output)
+public sealed class MiniMaxH3ImageDenoiserTests
 {
     private const int F32 = MiniMaxH3ImageFixture.F32, BF16 = MiniMaxH3ImageFixture.BF16, Q8_0 = MiniMaxH3ImageFixture.Q8_0,
         Q4_K = MiniMaxH3ImageFixture.Q4_K;

@@ -106,7 +106,7 @@ public class TcpSymmetricAllReduceTests
     }
 
     [Fact]
-    public void SizesAroundTheInlineLimitInterleaveWithOtherOperations()
+    public async Task SizesAroundTheInlineLimitInterleaveWithOtherOperations()
     {
         const int limit = 4096;
         var nodes = Connect(2, Options(TcpAllReduceAlgorithm.Symmetric, limit));
@@ -136,7 +136,7 @@ public class TcpSymmetricAllReduceTests
                     Assert.Equal(new[] { length, -length }, control.Result.payload);
                 }
             });
-            Assert.True(work.Wait(TimeSpan.FromSeconds(60)));
+            await work.WaitAsync(TimeSpan.FromSeconds(60));
         }
         finally { foreach (var node in nodes) node.Dispose(); }
     }
@@ -159,7 +159,7 @@ public class TcpSymmetricAllReduceTests
     [Theory]
     [InlineData(TcpAllReduceAlgorithm.Star, 32768, TcpAllReduceAlgorithm.Symmetric, 32768)]
     [InlineData(TcpAllReduceAlgorithm.Symmetric, 32768, TcpAllReduceAlgorithm.Symmetric, 16384)]
-    public void MismatchedTransportSettingsFailTheHandshake(
+    public async Task MismatchedTransportSettingsFailTheHandshake(
         TcpAllReduceAlgorithm algorithm0, int inline0, TcpAllReduceAlgorithm algorithm1, int inline1)
     {
         var endpoints = Endpoints(2);
@@ -171,9 +171,9 @@ public class TcpSymmetricAllReduceTests
             using var node = new TcpCommunicator(rank, endpoints, TimeSpan.FromSeconds(60),
                 TimeSpan.FromSeconds(5), null, o);
         }))).ToArray();
-        Assert.True(Task.WaitAll(tasks, TimeSpan.FromSeconds(20)));
-        Assert.All(tasks, t => Assert.Contains("TENSORSHARP_TP_ALLREDUCE",
-            Assert.IsType<InvalidOperationException>(t.Result).Message));
+        var errors = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.All(errors, error => Assert.Contains("TENSORSHARP_TP_ALLREDUCE",
+            Assert.IsType<InvalidOperationException>(error).Message));
     }
 
     [Fact]

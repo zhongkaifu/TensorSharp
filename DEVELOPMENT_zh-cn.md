@@ -58,6 +58,14 @@ macOS 上的应用工作负载检查与构建依次选择 `DOTNET_ROOT/dotnet`�
 
 应用的构建只从解决方案构建的命令行继承配置与 `-p:TensorSharpSkipGgmlNative`，并会在自身属性不同时重新构建其引用的引擎项目，因此改变这些项目编译方式的开关（例如 `-p:Version=...`）会在其输出中被覆盖；此类构建请排除应用。只有命令行的解决方案构建会构建该应用：`-graph` 构建与 Visual Studio 自身的解决方案构建都不会。需要签名的真机构建仍使用 `build-device.sh` 与 `deploy-device.sh`。
 
+若要单独检查解决方案的编译器与分析器警告，并构建当前主机支持的原生后端，运行：
+
+```bash
+dotnet build TensorSharp.slnx -c Release --no-incremental -warnaserror -p:TensorSharpSkipTensorAgentApp=true
+```
+
+此命令不验证独立的 MAUI 应用构建。构建应用时仍应保留工作负载、模拟器依赖和 Apple SDK 的诊断信息。
+
 ### 构建单独应用
 
 ```bash

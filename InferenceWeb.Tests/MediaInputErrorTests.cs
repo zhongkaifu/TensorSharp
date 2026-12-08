@@ -151,7 +151,7 @@ public sealed class MediaInputErrorTests : IDisposable
     [InlineData(null, "caff", ".caf")]
     [InlineData(null, "ID3", ".mp3")]
     [InlineData("unknown", "????", ".mp3")]
-    public void AnAudioUploadKeepsItsContainersExtension(string format, string head, string expected)
+    public void AnAudioUploadKeepsItsContainersExtension(string? format, string head, string expected)
     {
         byte[] data = Encoding.ASCII.GetBytes(head.PadRight(32, '\0'));
         Assert.Equal(expected, ChatMessageParser.AudioExtension(format, data));

@@ -251,7 +251,7 @@ public sealed class SkillCatalogVisibilityTests
         SkillToolResult result = SkillTools.Execute(new ToolCall
         {
             Name = SkillTools.ReadToolName,
-            Arguments = new Dictionary<string, object>
+            Arguments = new Dictionary<string, object?>
             {
                 ["skill"] = "market-data",
                 ["path"] = "SKILL.md",

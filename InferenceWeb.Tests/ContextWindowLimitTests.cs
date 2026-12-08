@@ -205,7 +205,7 @@ public sealed class ContextWindowLimitTests : IDisposable
     [InlineData(null, HostExitCodes.Success)]
     [InlineData("flag", HostExitCodes.ConfigurationError)]
     [InlineData("context", HostExitCodes.ConfigurationError)]
-    public void EveryExitTheCliHandlesLeavesTheSameWay(string failure, int exitCode)
+    public void EveryExitTheCliHandlesLeavesTheSameWay(string? failure, int exitCode)
     {
         // The way out is where Linux ggml-vulkan skips the C++ static destructors (_exit),
         // which otherwise race the NVIDIA driver's threads and segfault. Only a normal return

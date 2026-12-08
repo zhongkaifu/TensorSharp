@@ -374,7 +374,7 @@ public sealed class ClientToolLoopCompatibilityTests : IDisposable
     [InlineData("{\"reasoning_effort\":\"MEDIUM\"}", "medium")]
     [InlineData("{\"chat_template_kwargs\":{\"enable_thinking\":false}}", "low")]
     [InlineData("{}", null)]
-    public void ReasoningEffort_ReadsOpenAIsOtherLevelsAsTheNearestOne(string json, string expected)
+    public void ReasoningEffort_ReadsOpenAIsOtherLevelsAsTheNearestOne(string json, string? expected)
     {
         Assert.True(ReasoningEffortParser.TryParse(Body(json), out string effort, out string error), error);
         Assert.Equal(expected, effort);

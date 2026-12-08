@@ -435,7 +435,7 @@ namespace TensorSharp.Runtime.Speculative
                 // Token k pairs with the features of the token before it (see PrefillStep).
                 Array.Copy(_pendingH!, 0, _chunkH!, 0, _hidden);
                 if (n > 1)
-                    Array.Copy(rows, 0, _chunkH!, _hidden, (long)(n - 1) * _hidden);
+                    Array.Copy(rows!, 0, _chunkH!, _hidden, (long)(n - 1) * _hidden);
                 _speculator.Commit(chunk, _chunkH, startPos);
             }
             Array.Copy(_lastRowH!, 0, _pendingH!, 0, _hidden);
@@ -827,7 +827,7 @@ namespace TensorSharp.Runtime.Speculative
             maxTokens = Math.Min(Math.Min(kMax, MaxDraftTokens), _model.MaxContextLength - position - 2);
             if (!SupportsBatchDraft || maxTokens <= 0 || !EnsureCarry(position))
                 return false;
-            carry = _pendingH;
+            carry = _pendingH!;
             return true;
         }
 

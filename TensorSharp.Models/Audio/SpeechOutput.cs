@@ -51,10 +51,10 @@ namespace TensorSharp.Models.Audio
         public SpeechReplyMode Mode { get; init; } = SpeechReplyMode.Interleaved;
 
         /// <summary>A voice of <see cref="ISpeechOutputModel.SpeechVoices"/>, or null for the default.</summary>
-        public string Voice { get; init; }
+        public string? Voice { get; init; }
 
         /// <summary>The speech's language code, or null.</summary>
-        public string Language { get; init; }
+        public string? Language { get; init; }
 
         /// <summary>The speech sampler's seed, or null for a random one.</summary>
         public uint? Seed { get; init; }

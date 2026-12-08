@@ -53,11 +53,11 @@ namespace TensorSharp.Cpu
             zero = false;
             if (bytes >= MinRecycledBytes)
                 lock (_gate)
-                    if (_free.TryGetValue(bytes, out Stack<IntPtr> stack) && stack.Count > 0)
+                    if (_free.TryGetValue(bytes, out var stack) && stack.Count > 0)
                     {
                         IntPtr buffer = stack.Pop();
                         _retained -= bytes;
-                        for (LinkedListNode<(IntPtr Buffer, long Bytes)> n = _order.Last; n != null; n = n.Previous)
+                        for (var n = _order.Last; n != null; n = n.Previous)
                             if (n.Value.Buffer == buffer)
                             {
                                 _order.Remove(n);
@@ -106,7 +106,7 @@ namespace TensorSharp.Cpu
                     _retained -= oldBytes;
                     Free(old);
                 }
-                if (!_free.TryGetValue(bytes, out Stack<IntPtr> bucket)) _free[bytes] = bucket = new Stack<IntPtr>();
+                if (!_free.TryGetValue(bytes, out var bucket)) _free[bytes] = bucket = new Stack<IntPtr>();
                 bucket.Push(buffer);
                 _order.AddLast((buffer, bytes));
                 _retained += bytes;

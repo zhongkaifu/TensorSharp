@@ -221,7 +221,7 @@ namespace TensorSharp.Server
             return true;
         }
 
-        public void LoadModel(string modelPath, string mmProjPath, string backendStr)
+        public void LoadModel(string modelPath, string? mmProjPath, string backendStr)
         {
             _logger.LogInformation(LogEventIds.ModelLoadStarted,
                 "Loading model {ModelFile} (mmproj={MmProjFile}, backend={Backend}, fullPath={ModelPath}, mmprojPath={MmProjPath})",

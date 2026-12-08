@@ -32,10 +32,10 @@ namespace TensorSharp.Server.ProtocolAdapters;
 internal sealed class SpeechReplyRequest
 {
     public SpeechReplyMode Mode { get; init; }
-    public string Voice { get; init; }
-    public string Language { get; init; }
+    public string? Voice { get; init; }
+    public string? Language { get; init; }
     /// <summary>"wav" or "pcm16" (16-bit little-endian mono).</summary>
-    public string Format { get; init; }
+    public string? Format { get; init; }
     public uint? Seed { get; init; }
     public float? Temperature { get; init; }
 
@@ -50,7 +50,7 @@ internal sealed class SpeechReplyRequest
     /// <c>format</c> (<c>wav</c> or <c>pcm16</c>; a stream is <c>pcm16</c>, as OpenAI's), and TensorSharp's
     /// <c>language</c>, <c>seed</c>, <c>temperature</c> (the speech's).
     /// </summary>
-    public static SpeechReplyRequest Parse(JsonElement body, bool stream, out string error)
+    public static SpeechReplyRequest? Parse(JsonElement body, bool stream, out string? error)
     {
         error = null;
         bool hasModalities = body.TryGetProperty("modalities", out JsonElement modalities) && modalities.ValueKind != JsonValueKind.Null;
@@ -68,7 +68,7 @@ internal sealed class SpeechReplyRequest
         bool text = false, speech = false;
         foreach (JsonElement m in modalities.EnumerateArray())
         {
-            string value = m.ValueKind == JsonValueKind.String ? m.GetString() : null;
+            string? value = m.ValueKind == JsonValueKind.String ? m.GetString() : null;
             if (value == "text") text = true;
             else if (value == "audio") speech = true;
             else
@@ -87,7 +87,7 @@ internal sealed class SpeechReplyRequest
             error = "audio must be an object: {\"voice\": ..., \"format\": \"wav\" | \"pcm16\"}.";
             return null;
         }
-        string voice = null, format = null, language = null;
+        string? voice = null, format = null, language = null;
         uint? seed = null;
         float? temperature = null;
         if (hasAudio)
@@ -141,7 +141,7 @@ internal sealed class SpeechReplyRequest
 
     /// <summary>Why the loaded model cannot give this reply (null: it can): it does not speak, its speech decoder is not
     /// loaded, or the voice is not one of its.</summary>
-    public string Refusal(ISpeechOutputModel speaker, string architecture)
+    public string? Refusal(ISpeechOutputModel? speaker, string architecture)
     {
         if (speaker == null) return $"The loaded model ({architecture ?? "none"}) has no speech output: ask for modalities [\"text\"].";
         if (!speaker.HasSpeechOutput) return speaker.SpeechOutputUnavailableReason;
@@ -219,7 +219,7 @@ public sealed partial class OpenAIChatAdapter
                             AudioChunk(requestId, new { data = Convert.ToBase64String(TensorSharp.Models.Lfm3.Lfm3SpeechAudio.Pcm16(samples)) }),
                             ctx.RequestAborted).ConfigureAwait(false);
                     else
-                        pcm.AddRange(samples);
+                        pcm!.AddRange(samples);
                 }
                 if (!string.IsNullOrEmpty(update.Piece))
                 {
@@ -250,9 +250,9 @@ public sealed partial class OpenAIChatAdapter
             await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
             return;
         }
-        float[] all = pcm.ToArray();
+        float[] all = pcm!.ToArray();
         byte[] data = speech.Format == "wav" ? TensorSharp.Models.Lfm3.Lfm3SpeechAudio.Wav(all, rate) : TensorSharp.Models.Lfm3.Lfm3SpeechAudio.Pcm16(all);
-        var message = new Dictionary<string, object>
+        var message = new Dictionary<string, object?>
         {
             ["role"] = "assistant",
             ["content"] = null,
@@ -406,7 +406,7 @@ public sealed partial class OpenAIChatAdapter
         }
 
         /// <summary>The whole reply's <c>message.audio</c>, or null when nothing was spoken.</summary>
-        public object WholeAudio(SpeechReplyStore.Entry entry)
+        public object? WholeAudio(SpeechReplyStore.Entry entry)
         {
             if (Transcript.Length == 0) return null;
             float[] all = Pcm.ToArray();
@@ -418,7 +418,7 @@ public sealed partial class OpenAIChatAdapter
     }
 
     /// <summary>A streamed chunk whose delta carries <c>audio</c> (OpenAI's audio deltas).</summary>
-    private object AudioChunk(string requestId, object audio, string role = null) => new
+    private object AudioChunk(string requestId, object audio, string? role = null) => new
     {
         id = requestId,
         @object = "chat.completion.chunk",
@@ -429,8 +429,8 @@ public sealed partial class OpenAIChatAdapter
             new
             {
                 index = 0,
-                delta = role != null ? (object)new { role, content = (string)null, audio } : new { audio },
-                finish_reason = (string)null,
+                delta = role != null ? (object)new { role, content = (string?)null, audio } : new { audio },
+                finish_reason = (string?)null,
             },
         },
     };

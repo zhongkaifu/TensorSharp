@@ -94,7 +94,7 @@ public sealed class AudioAdapter
             }
             var result = await RunAsync<ISpeechRecognitionModel, TranscriptionResult>(m => m.Transcribe(audio, options)).ConfigureAwait(false);
             if (result.Error != null) return result.Error;
-            string body = TranscriptFormats.Render(result.Value, format, words);
+            string body = TranscriptFormats.Render(result.Value!, format, words);
             return Results.Text(body, TranscriptFormats.ContentType(format));
         }
         finally
@@ -117,7 +117,7 @@ public sealed class AudioAdapter
                 return await LlmSpeechAsync(req, root, speaker).ConfigureAwait(false);
             if (_svc.Model is not ISpeechSynthesisModel)
                 return Error(400, "The loaded model is not a speech synthesis model (load a Kokoro GGUF, or LFM3-Omni with its mmproj).");
-            string input = Str(root, "input");
+            string? input = Str(root, "input");
             if (string.IsNullOrWhiteSpace(input))
                 return Error(400, "input is required.");
             string format = Str(root, "response_format") ?? "wav";
@@ -135,11 +135,11 @@ public sealed class AudioAdapter
                 return Error(400, "speed must be between 0.25 and 4.");
             var result = await RunAsync<ISpeechSynthesisModel, DecodedAudio>(m => m.Synthesize(input, options)).ConfigureAwait(false);
             if (result.Error != null) return result.Error;
-            return AudioResult(result.Value, format);
+            return AudioResult(result.Value!, format);
         }
     }
 
-    private static string FirstPresent(JsonElement root, params string[] names)
+    private static string? FirstPresent(JsonElement root, params string[] names)
     {
         foreach (string name in names)
             if (root.TryGetProperty(name, out var v) && v.ValueKind != JsonValueKind.Null) return name;
@@ -160,12 +160,12 @@ public sealed class AudioAdapter
     {
         if (!speaker.HasSpeechOutput)
             return Error(400, speaker.SpeechOutputUnavailableReason ?? "The loaded model has no speech output.");
-        string input = Str(root, "input");
+        string? input = Str(root, "input");
         if (string.IsNullOrWhiteSpace(input))
             return Error(400, "input is required.");
         if (root.TryGetProperty("voice", out var voiceProp) && voiceProp.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
             return Error(400, $"voice must be a string naming one of the model's voices ({string.Join(", ", speaker.SpeechVoices)}).");
-        string voice = Str(root, "voice");
+        string? voice = Str(root, "voice");
         if (voice != null && !speaker.IsSpeechVoice(voice))
             return Error(400, $"voice '{voice}' is not one of the loaded model's voices: {string.Join(", ", speaker.SpeechVoices)} " +
                              "(case does not matter). OpenAI clients send 'alloy' by default: name one of these instead.");
@@ -176,7 +176,7 @@ public sealed class AudioAdapter
         if (root.TryGetProperty("speed", out var sp) && sp.ValueKind != JsonValueKind.Null
             && (sp.ValueKind != JsonValueKind.Number || sp.GetDouble() != 1.0))
             return Error(400, "speed must be 1: the loaded model has no speaking-rate control.");
-        string streamFormat = Str(root, "stream_format");
+        string? streamFormat = Str(root, "stream_format");
         if (streamFormat is not (null or "audio" or "sse"))
             return Error(400, "stream_format must be \"audio\" or \"sse\".");
         bool stream = streamFormat != null || (root.TryGetProperty("stream", out var st) && st.ValueKind == JsonValueKind.True);
@@ -369,10 +369,10 @@ public sealed class AudioAdapter
             return Error(400, "response_format must be wav or pcm.");
         var result = await RunAsync<IMusicGenerationModel, DecodedAudio>(m => m.GenerateMusic(request)).ConfigureAwait(false);
         if (result.Error != null) return result.Error;
-        return AudioResult(result.Value, format);
+        return AudioResult(result.Value!, format);
     }
 
-    private static string Str(JsonElement root, string name) =>
+    private static string? Str(JsonElement root, string name) =>
         root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     private static IResult AudioResult(DecodedAudio audio, string format)
@@ -391,7 +391,7 @@ public sealed class AudioAdapter
         return Results.File(pcm, "audio/pcm");
     }
 
-    private readonly record struct Outcome<T>(T Value, IResult Error);
+    private readonly record struct Outcome<T>(T? Value, IResult? Error);
 
     /// <summary>Run <paramref name="work"/> on the loaded model off the request thread, holding a use of
     /// the model and its compute lock; the model's refusals become 400s and its failures 500s.</summary>

@@ -515,7 +515,7 @@ public sealed class CompoundSkillIntentRouterTests : IDisposable
         // The compact route measured 6,186 bytes: the selection preamble with its
         // handoff guidance, the catalog lines and the research-to-PPTX workflow.
         // Inlining either body would add another 13 KB, which this bound still catches.
-        int promptBytes = Encoding.UTF8.GetByteCount(messages[0].Content);
+        int promptBytes = Encoding.UTF8.GetByteCount(Assert.IsType<string>(messages[0].Content));
         Assert.True(promptBytes < 7_000,
             $"The compact route used {promptBytes} prompt bytes; it should not approach the 26 KB skill bodies.");
     }

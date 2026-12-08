@@ -460,9 +460,10 @@ public sealed class OllamaAdapter
                     skillPlan.Prompt.Catalog.Count, skillPlan.ToolsOffered);
         }
 
-        messages = await knowledge.PrepareAsync(ctx, messages, skillPlan?.ToolsOffered == true, ollama: true,
+        var preparedMessages = await knowledge.PrepareAsync(ctx, messages, skillPlan?.ToolsOffered == true, ollama: true,
             completeDocumentFits: candidate => _svc.KnowledgePromptFits(candidate, maxTokens, ollamaTools2, ollamaThink)).ConfigureAwait(false);
-        if (messages == null) return;
+        if (preparedMessages == null) return;
+        messages = preparedMessages;
 
         if (stream)
         {

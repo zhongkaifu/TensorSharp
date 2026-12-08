@@ -382,7 +382,7 @@ namespace TensorSharp.Server
             set => _engineHost.SchedulerConfigOverride = value;
         }
 
-        public void LoadModel(string modelPath, string mmProjPath, string backendStr)
+        public void LoadModel(string modelPath, string? mmProjPath, string backendStr)
             => LoadModelCore(modelPath, mmProjPath, backendStr, startupLoad: false);
 
         internal void LoadStartupModel(string modelPath, string mmProjPath, string backendStr)

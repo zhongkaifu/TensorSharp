@@ -58,6 +58,14 @@ A missing workload skips the app, and a missing simulator prerequisite skips tha
 
 The app's build takes only the configuration and `-p:TensorSharpSkipGgmlNative` from the solution build's command line, and it rebuilds the engine projects it references wherever its own properties differ, so a switch that changes how those compile (for example `-p:Version=...`) is undone in their outputs; leave the app out of such builds. Only the command-line solution build builds the app: a `-graph` build and Visual Studio's own solution build do not. Device builds, which need signing, stay with `build-device.sh` and `deploy-device.sh`.
 
+To check compiler and analyzer warnings in the platform-neutral solution and build the native backends available on this host, run:
+
+```bash
+dotnet build TensorSharp.slnx -c Release --no-incremental -warnaserror -p:TensorSharpSkipTensorAgentApp=true
+```
+
+This command does not validate the separate MAUI app build. Keep its workload, simulator prerequisites, and Apple SDK diagnostics visible when building that app.
+
 ### Build individual applications
 
 ```bash

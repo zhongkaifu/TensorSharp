@@ -138,7 +138,7 @@ namespace TensorSharp.Models
                 string p = $"v.blk.{i}";
                 x = b.Add(x, Attention(b, Norm(b, x, p + ".ln1"), p, tokens));
                 NetValue up = b.Linear(Norm(b, x, p + ".ln2"), p + ".ffn_up.weight", Bias(p + ".ffn_up"));
-                NetValue act = _useGelu ? b.Op(GraphOp.Gelu, stackalloc[] { b.Cont(up) }, stackalloc long[] { up.Ne0, up.Ne1 }) : b.Relu(up);
+                NetValue act = _useGelu ? b.Op(GraphOp.Gelu, [b.Cont(up)], [up.Ne0, up.Ne1]) : b.Relu(up);
                 x = b.Add(x, b.Linear(act, p + ".ffn_down.weight", Bias(p + ".ffn_down")));
             }
             if (Has("v.post_ln.weight")) x = Norm(b, x, "v.post_ln");

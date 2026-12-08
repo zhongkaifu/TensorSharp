@@ -64,6 +64,7 @@ namespace TensorSharp.Cuda
         private readonly List<KernelNode> _kernels = new();
         private readonly List<MemsetNode> _memsets = new();
         private readonly List<MemcpyNode> _memcpys = new();
+        private int _maxKernelArguments = 1;
         private long[] _applied;   // the bases the instantiation points at now (the origin's at first)
 
         /// <summary>Why the graph cannot move (null when it can).</summary>
@@ -162,7 +163,10 @@ namespace TensorSharp.Cuda
                     if (Find(BitConverter.ToInt64(buffer, offset + w), out Site site, offset + w)) sites.Add(site);
             }
             if (sites.Count > 0)
+            {
+                _maxKernelArguments = Math.Max(_maxKernelArguments, layout.Length);
                 _kernels.Add(new KernelNode { Handle = node, Params = p, Buffer = buffer, Layout = layout, Sites = sites.ToArray() });
+            }
             return null;
         }
 
@@ -218,6 +222,8 @@ namespace TensorSharp.Cuda
             bool same = true;
             for (int i = 0; i < bases.Count && same; i++) same = bases[i] == _applied[i];
             if (same) return true;
+            // Each synchronous driver call copies a node's parameters before the pointer table is reused.
+            IntPtr* args = stackalloc IntPtr[_maxKernelArguments];
             foreach (KernelNode k in _kernels)
             {
                 byte[] buffer = (byte[])k.Buffer.Clone();
@@ -225,7 +231,6 @@ namespace TensorSharp.Cuda
                     BitConverter.TryWriteBytes(buffer.AsSpan(s.Offset, 8), bases[s.Range] + s.Delta);
                 fixed (byte* bytes = buffer)
                 {
-                    var args = stackalloc IntPtr[Math.Max(1, k.Layout.Length)];
                     for (int i = 0; i < k.Layout.Length; i++) args[i] = (IntPtr)(bytes + k.Layout[i].Offset);
                     CudaKernelNodeParams p = k.Params;
                     p.KernelParams = (IntPtr)args;

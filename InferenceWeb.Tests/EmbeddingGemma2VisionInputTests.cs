@@ -36,8 +36,7 @@ public sealed class EmbeddingGemma2VisionInputTests
         var allocator = new GgmlAllocator(new GgmlContext([0], GgmlBackendType.Cuda), 0);
         const int width = 96, height = 96;
         const long blockMatrixBytes = 576L * 1024 * 1024;
-        static bool UsedStack(Gemma4VisionEncoder encoder) => (bool)typeof(Gemma4VisionEncoder)
-            .GetField("_lastGgmlVisionStackUsed", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(encoder)!;
+        static bool UsedStack(Gemma4VisionEncoder encoder) => encoder.LastGgmlVisionStackUsed;
         float[] pixels = Enumerable.Range(0, width * height * 3).Select(i => (i % 251) / 250f).ToArray();
         // The suite serializes native tests. Start with an empty cache and
         // force a one-byte ceiling to exercise streaming refusal.

@@ -55,7 +55,7 @@ public sealed partial class Ltx25DenoiserTests
             var expected = fresh.Forward(At(Input(reference), later.VideoSigma, later.AudioSigma));
             Assert.Equal(expected.VideoVelocity, reused.VideoVelocity);
             Assert.Equal(expected.AudioVelocity, reused.AudioVelocity);
-            Assert.True(first.VideoVelocity.Zip(reused.VideoVelocity).Any(pair => pair.First != pair.Second));
+            Assert.Contains(first.VideoVelocity.Zip(reused.VideoVelocity), pair => pair.First != pair.Second);
         }
         var again = model.Forward(Input(reference));
         Assert.Equal(1, model.Compiles);
@@ -94,7 +94,7 @@ public sealed partial class Ltx25DenoiserTests
         var shifted = model.Forward(input);
         Equal(Floats(changed, "videoVelocity"), shifted.VideoVelocity, 2e-5, "changed video coordinates");
         Equal(Floats(changed, "audioVelocity"), shifted.AudioVelocity, 2e-5, "changed cross-stream coordinates");
-        Assert.True(first.VideoVelocity.Zip(shifted.VideoVelocity).Any(pair => Math.Abs(pair.First - pair.Second) > 1e-5));
+        Assert.Contains(first.VideoVelocity.Zip(shifted.VideoVelocity), pair => Math.Abs(pair.First - pair.Second) > 1e-5);
         model.ReleaseDevice();
         var rebuilt = model.Forward(Input(original));
         Equal(first.VideoVelocity, rebuilt.VideoVelocity, 1e-6, "rebuilt video");
@@ -159,7 +159,7 @@ public sealed partial class Ltx25DenoiserTests
     [InlineData("{\"transformer\":{\"timestep_scale_multiplier\":500,\"av_ca_timestep_scale_multiplier\":250}}", 500f, 250f)]
     // No config at all: the values every published LTX 2.5 checkpoint declares.
     [InlineData(null, 1000f, 1000f)]
-    public void TimestepMultipliersFollowCheckpointConfig(string json, float timestep, float crossGate)
+    public void TimestepMultipliersFollowCheckpointConfig(string? json, float timestep, float crossGate)
     {
         var (actualTimestep, actualCrossGate) = Ltx25Config.Multipliers(json);
         Assert.Equal(timestep, actualTimestep);

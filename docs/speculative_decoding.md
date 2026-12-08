@@ -799,10 +799,14 @@ Three changes, all in the fused verify kernel and its Qwen 3.5 caller, removed
 that (`ggml_ops_qwen35_verify.cpp`, `Qwen35Model.GatedDeltaNet.cs`):
 
 1. **The verify keeps one recurrent-state snapshot per row.**
-   `ggml_gated_delta_net` already takes a snapshot count and emits the last K
+   The TensorSharp `GatedDeltaNet` graph op takes a snapshot count and emits the last K
    per-token states; the conv state after row *m* is a window of a tensor the
    graph already builds. The state a rollback wants is therefore never
    recomputed - it is slot `N-1-accepted`.
+
+   On GGML, single-snapshot graph nodes use `ggml_gated_delta_net_ext`. That API
+   fixes the count at one, so TensorSharp retains the older GGML entry point
+   for callers that explicitly request more than one snapshot.
 
 2. **A snapshot is committed into the live state on the DEVICE.** Every cached
    verify graph binds its `*_state_in` from one shared device buffer, so writing

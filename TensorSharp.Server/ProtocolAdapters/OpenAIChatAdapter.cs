@@ -170,7 +170,7 @@ public sealed partial class OpenAIChatAdapter
         }
         var samplingConfig = SamplingConfigParser.ParseOpenAI(body, _options.SamplingDefaults);
         // A spoken reply (modalities with "audio"): settled before anything else is prepared.
-        SpeechReplyRequest speech = SpeechReplyRequest.Parse(body, stream, out string speechError);
+        SpeechReplyRequest? speech = SpeechReplyRequest.Parse(body, stream, out string? speechError);
         speechError ??= speech?.Refusal(_svc.SpeechOutputModel, _svc.Architecture);
         if (speechError != null)
         {
@@ -246,7 +246,7 @@ public sealed partial class OpenAIChatAdapter
         // a structured reply (JSON) is not something to say.
         if (speech != null)
         {
-            string conflict = body.TryGetProperty("response_format", out var rf) && rf.ValueKind != JsonValueKind.Null ? "response_format"
+            string? conflict = body.TryGetProperty("response_format", out var rf) && rf.ValueKind != JsonValueKind.Null ? "response_format"
                 : null;
             if (conflict != null)
             {

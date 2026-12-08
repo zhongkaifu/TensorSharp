@@ -352,7 +352,7 @@ namespace TensorSharp.Models
                 var state = (ShortConvState)step.SequenceState(s, layer);
                 int window = step.State(state.Conv, GraphFormat.F32, convRows, channels);
                 // ggml_concat writes a contiguous result, so it reads the transposed products directly.
-                int convIn = step.Op(GraphOp.Concat, stackalloc[] { window, step.Transpose(bx) }, stackalloc long[] { 0 });   // [R + count, C]
+                int convIn = step.Op(GraphOp.Concat, [window, step.Transpose(bx)], [0]);   // [R + count, C]
                 int conv = step.Op(GraphOp.SsmConv, convIn, kernel);                                                   // [C, count]
                 long pitch = (convRows + count) * f;
                 if (step.RecurrentSnapshots && count > 1)
@@ -374,7 +374,7 @@ namespace TensorSharp.Models
                     continue;
                 }
                 int y = step.Op(GraphOp.Mul, c, conv);
-                output = output < 0 ? y : step.Op(GraphOp.Concat, stackalloc[] { output, y }, stackalloc long[] { 1 });
+                output = output < 0 ? y : step.Op(GraphOp.Concat, [output, y], [1]);
             }
             if (hoisted) output = step.Op(GraphOp.Mul, cRows, JoinSequenceRows(step, convs));                         // [C, rows]
             return step.MatMul(outProj, output);
@@ -477,12 +477,12 @@ namespace TensorSharp.Models
                         foreach (ShortConvState state in states)
                         {
                             int r = state.ConvRows, c = state.Channels;
-                            int history = g.Leaf(GraphLeafRole.State, GraphFormat.F32, stackalloc long[] { r + state.SnapshotCapacity, c },
+                            int history = g.Leaf(GraphLeafRole.State, GraphFormat.F32, [r + state.SnapshotCapacity, c],
                                 StateLeafIdentity(state.ConvHistory), state.ConvHistory.Storage.ByteLength, handle: state.ConvHistory);
-                            int window = g.Leaf(GraphLeafRole.State, GraphFormat.F32, stackalloc long[] { r, c },
+                            int window = g.Leaf(GraphLeafRole.State, GraphFormat.F32, [r, c],
                                 StateLeafIdentity(state.Conv), state.Conv.Storage.ByteLength, handle: state.Conv);
                             int accepted = g.Op(GraphOp.View, stackalloc[] { history },
-                                stackalloc long[] { 2, r, c, 1, 1, (r + rows) * f, 0, 0, kept * f });
+                                [2, r, c, 1, 1, (r + rows) * f, 0, 0, kept * f]);
                             g.Effect(g.Op(GraphOp.Cpy, accepted, window));
                         }
                         plan = CompileForDevice(g.ToProgram(replayable: true, reorder: false), stage, rank);

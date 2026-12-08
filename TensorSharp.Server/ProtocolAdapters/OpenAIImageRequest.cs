@@ -54,7 +54,7 @@ internal sealed record OpenAIImageRequest(JsonElement Parameters, int Count, boo
         {
             switch (property.Value.ValueKind)
             {
-                case JsonValueKind.String: values[property.Name] = property.Value.GetString(); break;
+                case JsonValueKind.String: values[property.Name] = property.Value.GetString()!; break;
                 case JsonValueKind.Number: values[property.Name] = property.Value.GetRawText(); break;
                 case JsonValueKind.Null: break;
                 default:
@@ -77,13 +77,13 @@ internal sealed record OpenAIImageRequest(JsonElement Parameters, int Count, boo
                 if (Mapped.Contains(name)) throw Invalid($"{name} must have one value.");
                 continue;
             }
-            values[name] = value[0];
+            values[name] = value[0]!;
         }
         return FromFields(values);
     }
 
     /// <summary>The reference images of an edit form, in part order (<c>image</c> or <c>image[]</c>), and its mask.</summary>
-    internal static (IReadOnlyList<IFormFile> Images, IFormFile Mask) FilesOf(IFormCollection form, long maxFileBytes)
+    internal static (IReadOnlyList<IFormFile> Images, IFormFile? Mask) FilesOf(IFormCollection form, long maxFileBytes)
     {
         ArgumentNullException.ThrowIfNull(form);
         IFormFile[] images = form.Files.Where(f => f.Name is "image" or "image[]").ToArray();
@@ -108,11 +108,11 @@ internal sealed record OpenAIImageRequest(JsonElement Parameters, int Count, boo
     private static OpenAIImageRequest FromFields(IReadOnlyDictionary<string, string> values)
     {
         var fields = new Dictionary<string, object>();
-        if (!values.TryGetValue("prompt", out string prompt) || string.IsNullOrWhiteSpace(prompt))
+        if (!values.TryGetValue("prompt", out var prompt) || string.IsNullOrWhiteSpace(prompt))
             throw Invalid("prompt is required.");
         fields["prompt"] = prompt;
 
-        if (values.TryGetValue("size", out string size) && !string.IsNullOrWhiteSpace(size)
+        if (values.TryGetValue("size", out var size) && !string.IsNullOrWhiteSpace(size)
             && !size.Equals("auto", StringComparison.OrdinalIgnoreCase))
         {
             string[] parts = size.Trim().Split('x', 'X');
@@ -126,7 +126,7 @@ internal sealed record OpenAIImageRequest(JsonElement Parameters, int Count, boo
         }
 
         long seed = 0;
-        if (values.TryGetValue("seed", out string seedText))
+        if (values.TryGetValue("seed", out var seedText))
         {
             if (!long.TryParse(seedText, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out seed))
                 throw Invalid("seed must be an integer.");
@@ -134,34 +134,34 @@ internal sealed record OpenAIImageRequest(JsonElement Parameters, int Count, boo
         }
 
         int count = 1;
-        if (values.TryGetValue("n", out string countText)
+        if (values.TryGetValue("n", out var countText)
             && (!int.TryParse(countText, NumberStyles.None, CultureInfo.InvariantCulture, out count) || count < 1 || count > MaxCount))
             throw Invalid($"n must be an integer from 1 to {MaxCount}.");
 
-        if (values.TryGetValue("num_inference_steps", out string steps))
+        if (values.TryGetValue("num_inference_steps", out var steps))
         {
             if (!int.TryParse(steps, NumberStyles.None, CultureInfo.InvariantCulture, out int s))
                 throw Invalid("num_inference_steps must be a nonnegative integer.");
             fields["steps"] = s;
         }
-        if (values.TryGetValue("guidance_scale", out string cfg))
+        if (values.TryGetValue("guidance_scale", out var cfg))
         {
             if (!float.TryParse(cfg, NumberStyles.Float, CultureInfo.InvariantCulture, out float c))
                 throw Invalid("guidance_scale must be a number.");
             fields["cfg"] = c;
         }
-        if (values.TryGetValue("negative_prompt", out string negative) && !string.IsNullOrWhiteSpace(negative))
+        if (values.TryGetValue("negative_prompt", out var negative) && !string.IsNullOrWhiteSpace(negative))
             fields["negativePrompt"] = negative;
 
         bool base64 = false;
-        if (values.TryGetValue("response_format", out string format))
+        if (values.TryGetValue("response_format", out var format))
             base64 = format switch
             {
                 "b64_json" => true,
                 "url" => false,
                 _ => throw Invalid("response_format must be url or b64_json."),
             };
-        if (values.TryGetValue("output_format", out string output) && !output.Equals("png", StringComparison.OrdinalIgnoreCase))
+        if (values.TryGetValue("output_format", out var output) && !output.Equals("png", StringComparison.OrdinalIgnoreCase))
             throw Invalid("output_format must be png.");
 
         JsonElement parameters = JsonSerializer.SerializeToElement(fields);

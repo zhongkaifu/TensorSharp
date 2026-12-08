@@ -513,10 +513,10 @@ namespace TensorSharp.Models
                     foreach (int tap in taps)
                     {
                         int rows = step.View2(tap, hidden, nb, hidden * f, (long)(firstRow + b0) * hidden * f);
-                        x = x < 0 ? rows : step.Op(GraphOp.Concat, stackalloc[] { x, rows }, stackalloc long[] { 0 });
+                        x = x < 0 ? rows : step.Op(GraphOp.Concat, [x, rows], [0]);
                     }
                     int part = step.MatMul(prefix + "fc.weight", x);
-                    g = g < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { g, part }, stackalloc long[] { 1 });
+                    g = g < 0 ? part : step.Op(GraphOp.Concat, [g, part], [1]);
                     (lastBlock, lastRows) = (x, nb);
                 }
                 if (plan.Carry[s] != null)
@@ -535,7 +535,7 @@ namespace TensorSharp.Models
                 {
                     // The encoder's row of zero features is zeros, and so are its K and V.
                     g = step.Op(GraphOp.Concat, stackalloc[] { step.ConstantInputF32(new float[cfg.HiddenSize], cfg.HiddenSize, 1), g },
-                        stackalloc long[] { 1 });
+                        [1]);
                     firstPos--;
                     written++;
                 }
@@ -786,7 +786,7 @@ namespace TensorSharp.Models
                     term = step.Op(GraphOp.Add, step.Op(GraphOp.Mul, shifted, channels), step.Op(GraphOp.Mul, shifted, delta));
                     term = step.Reshape(term, hidden, n);                                                               // rows t .. b
                     if (t > 0)
-                        term = step.Op(GraphOp.Concat, stackalloc[] { step.View2(zeros, hidden, t, hidden * f, 0), term }, stackalloc long[] { 1 });
+                        term = step.Op(GraphOp.Concat, [step.View2(zeros, hidden, t, hidden * f, 0), term], [1]);
                 }
                 else
                 {
@@ -799,7 +799,7 @@ namespace TensorSharp.Models
                     term = step.Reshape(term, hidden, n, lanes);                                                        // each lane's rows t .. b
                     if (t > 0)
                         term = step.Op(GraphOp.Concat, stackalloc[] { step.View3(zeros, hidden, t, lanes, hidden * f, t * hidden * f, 0), term },
-                            stackalloc long[] { 1 });
+                            [1]);
                 }
                 result = result < 0 ? term : step.Op(GraphOp.Add, result, term);
             }
@@ -851,7 +851,7 @@ namespace TensorSharp.Models
                 if (w2Bias >= 0) bias = step.Op(GraphOp.Add, bias, w2Bias);
                 int col = step.Op(GraphOp.Add, step.View2(logits, vocab, 1, vocab * f, e * vocab * f), bias);
                 int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { col }, default, stackalloc[] { 1f, 0f });
-                int best = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { col }, stackalloc long[] { 1 }));       // I32 [1, 1]
+                int best = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, [col], [1]));       // I32 [1, 1]
                 outputs[e] = step.Output(EmitDFlashTokenIds(step, step.Reshape(best, 1)), 1);
                 outputs[drafts + e] = step.Output(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, vocab), best), 1);
                 prev = step.Reshape(best, 1);
@@ -907,7 +907,7 @@ namespace TensorSharp.Models
                 int m = step.Op(GraphOp.Mul, pred, step.View2(projected, rank, 1, rank * f, (long)e * rank * f));
                 int transition = step.Op(GraphOp.MulMat, step.View2(successors, rank, k, rank * f, (long)e * k * rank * f), m);   // [k, 1]
                 int score = step.Op(GraphOp.Add, step.View2(unary, k, 1, k * f, (long)e * k * f), transition);
-                chosen = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { score }, stackalloc long[] { 1 }));          // I32 [1, 1]
+                chosen = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, [score], [1]));          // I32 [1, 1]
                 int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { score }, default, stackalloc[] { 1f, 0f });
                 outputs[e] = step.Output(step.Op(GraphOp.GetRows, step.View2(candIds, 1, k, f, (long)e * k * f), chosen), 1);
                 outputs[gamma + e] = step.Output(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, k), chosen), 1);
@@ -981,7 +981,7 @@ namespace TensorSharp.Models
                 int transition = step.Op(GraphOp.MulMat,
                     step.View3(successors, rank, k, lanes, rank * f, k * rank * f, e * block * rank * f), m);              // [k, 1, lanes]
                 int score = step.Reshape(step.Op(GraphOp.Add, step.View3(unary, k, 1, lanes, k * f, k * f, e * block * f), transition), k, lanes);
-                chosen = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { score }, stackalloc long[] { 1 }));          // I32 [1, lanes]
+                chosen = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, [score], [1]));          // I32 [1, lanes]
                 int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { score }, default, stackalloc[] { 1f, 0f });
                 outputs[e] = step.Output(step.Op(GraphOp.GetRows, step.View3(candIds, 1, k, lanes, f, k * f, e * block * f), chosen), lanes);
                 outputs[gamma + e] = step.Output(step.Op(GraphOp.GetRows, step.Reshape(probs, 1, k, lanes), chosen), lanes);

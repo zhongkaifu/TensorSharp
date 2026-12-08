@@ -1244,7 +1244,7 @@ public sealed class AgentAppHostTests : IDisposable
                 new ToolCall
                 {
                     Name = SkillToolNames.WriteFile,
-                    Arguments = new Dictionary<string, object>(StringComparer.Ordinal)
+                    Arguments = new Dictionary<string, object?>(StringComparer.Ordinal)
                     {
                         ["path"] = "unblocked.txt",
                         ["content"] = "other workspace ran\n",
@@ -1307,7 +1307,7 @@ public sealed class AgentAppHostTests : IDisposable
             new ToolCall
             {
                 Name = "shell",
-                Arguments = new Dictionary<string, object>(StringComparer.Ordinal)
+                Arguments = new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
                     ["command"] = command,
                 },
@@ -1400,7 +1400,7 @@ public sealed class AgentAppHostTests : IDisposable
     private static ToolCall ShellCall(string command) => new()
     {
         Name = SkillToolNames.Shell,
-        Arguments = new Dictionary<string, object>(StringComparer.Ordinal)
+        Arguments = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["command"] = command,
         },
