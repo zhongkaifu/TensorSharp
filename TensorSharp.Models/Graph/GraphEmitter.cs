@@ -21,7 +21,7 @@ namespace TensorSharp.Models.Graph
     /// diffusion runtime's denoiser and VAE programs both build on it, so the two runtimes record programs the same
     /// way and every executor plugin runs either.
     /// </summary>
-    public class GraphEmitter : IDisposable
+    public class GraphEmitter : IDisposable, IGraphOpEmitter
     {
         private readonly IGraphExecutor _executor;
         private protected readonly GraphProgramBuilder _b;
@@ -35,6 +35,13 @@ namespace TensorSharp.Models.Graph
         /// <summary>A trace for <paramref name="executor"/>: it says how leaves bind (host bytes or objects) and
         /// compiles the program. <paramref name="record"/> false keeps only the signature (a plan lookup).</summary>
         public GraphEmitter(IGraphExecutor executor, bool record = true) : this(record)
+        {
+            _executor = executor ?? throw new ArgumentNullException(nameof(executor));
+        }
+
+        /// <summary>As <see cref="GraphEmitter(IGraphExecutor, bool)"/>, the program's block-format products keeping their
+        /// activations in F32 when <paramref name="floatProducts"/> (<see cref="GraphProgram.FloatProducts"/>).</summary>
+        public GraphEmitter(IGraphExecutor executor, bool record, bool floatProducts) : this(record, floatProducts)
         {
             _executor = executor ?? throw new ArgumentNullException(nameof(executor));
         }
@@ -88,9 +95,21 @@ namespace TensorSharp.Models.Graph
         /// <summary>The ops up to <see cref="EndFused"/> are a region of <paramref name="kind"/> (see
         /// <see cref="GraphFusion"/>): an executor with its kernel computes the results in one dispatch.</summary>
         public void BeginFused(GraphFusion kind, ReadOnlySpan<int> inputs, ReadOnlySpan<long> ip = default, ReadOnlySpan<float> fp = default)
-            => _b.BeginFused(kind, inputs, ip, fp);
+        {
+            _openRegions++;
+            _b.BeginFused(kind, inputs, ip, fp);
+        }
 
-        public void EndFused(ReadOnlySpan<int> results) => _b.EndFused(results);
+        private int _openRegions;
+
+        /// <summary>Whether a region (<see cref="BeginFused"/>) is open: its ops' results are not read after it.</summary>
+        public bool InFusedRegion => _openRegions > 0;
+
+        public void EndFused(ReadOnlySpan<int> results)
+        {
+            _openRegions--;
+            _b.EndFused(results);
+        }
 
         /// <summary>Write <paramref name="node"/>'s result in place inside the state leaf
         /// <paramref name="baseLeaf"/> at <paramref name="offset"/> bytes; where the base is not
@@ -103,8 +122,8 @@ namespace TensorSharp.Models.Graph
 
         // ---- leaves
 
-        private protected int Leaf(GraphLeafRole role, int type, ReadOnlySpan<long> ne, IntPtr data, long bytes, GraphSplit split = null, object handle = null)
-            => _b.Leaf(role, type, ne, data, bytes, split, handle);
+        private protected int Leaf(GraphLeafRole role, int type, ReadOnlySpan<long> ne, IntPtr data, long bytes, object handle = null)
+            => _b.Leaf(role, type, ne, data, bytes, handle);
 
         /// <summary>A weight held in a block layout (<see cref="IGraphWeight"/>): bound by its device-cache key.</summary>
         public int Weight(IGraphWeight weight)
@@ -112,21 +131,21 @@ namespace TensorSharp.Models.Graph
             ArgumentNullException.ThrowIfNull(weight);
             IntPtr key = weight.CacheKey != IntPtr.Zero ? weight.CacheKey : weight.Data;
             ReadOnlySpan<long> ne = weight.Ne2 > 1 ? stackalloc long[] { weight.Ne0, weight.Ne1, weight.Ne2 } : stackalloc long[] { weight.Ne0, weight.Ne1 };
-            return Leaf(GraphLeafRole.Weight, weight.Format, ne, key, weight.Bytes, null, weight);
+            return Leaf(GraphLeafRole.Weight, weight.Format, ne, key, weight.Bytes, weight);
         }
 
         /// <summary>Read-only model bytes of <paramref name="format"/> at a host address (a mapped file's tensor, a
         /// family constant), with the given extents. An executor that binds host pointers keeps its device copy under
         /// <paramref name="data"/>; <paramref name="handle"/> is what an executor binding objects reads.</summary>
         public int HostWeight(int format, ReadOnlySpan<long> ne, IntPtr data, long bytes, object handle = null)
-            => Leaf(GraphLeafRole.Weight, format, ne, data, bytes, null, handle);
+            => Leaf(GraphLeafRole.Weight, format, ne, data, bytes, handle);
 
         /// <summary>An F32 tensor (device constants, norms) as a read-only leaf.</summary>
         public virtual int TensorWeight(Tensor t, params long[] ne)
             => TensorLeaf(GraphLeafRole.Weight, t, GraphFormat.F32, ne.Length == 0 ? Extents(t) : ne);
 
-        private protected int TensorLeaf(GraphLeafRole role, Tensor t, int type, ReadOnlySpan<long> ne, GraphSplit split = null)
-            => Leaf(role, type, ne, LeafIdentity(t), t.Storage.ByteLength, split, t);
+        private protected int TensorLeaf(GraphLeafRole role, Tensor t, int type, ReadOnlySpan<long> ne)
+            => Leaf(role, type, ne, LeafIdentity(t), t.Storage.ByteLength, t);
 
         /// <summary>A tensor leaf's bytes for an executor that binds host memory, else a stable identity
         /// (a device storage's host pointer would sync it every step).</summary>
@@ -180,11 +199,30 @@ namespace TensorSharp.Models.Graph
             return node;
         }
 
+        /// <summary>Bind prepacked rows in their original block format as a per-run input.</summary>
+        internal int InputQuantizedRows(byte[] values, int format, long width, long rows)
+        {
+            ArgumentNullException.ThrowIfNull(values);
+            if (values.LongLength != checked(NativeDequant.RowSize(format, width) * rows))
+                throw new ArgumentException("The packed input must contain exactly the declared rows.", nameof(values));
+            int node = Leaf(GraphLeafRole.Input, format, stackalloc long[] { width, rows }, IntPtr.Zero, 0);
+            RecordInput(node, Pin(values), values.LongLength, null, values);
+            return node;
+        }
+
         /// <summary>An F16 input [ne...] read from <paramref name="values"/> every run (a family's mask).</summary>
         public int InputF16(ushort[] values, params long[] ne)
         {
             int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, ne, IntPtr.Zero, 0);
             RecordInput(node, Pin(values), values.LongLength * sizeof(ushort), null, values);
+            return node;
+        }
+
+        /// <summary>An F16 input mask described by its causal pattern, with no host array.</summary>
+        internal int InputF16(CausalMaskInput mask)
+        {
+            int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { mask.Width, mask.Count }, IntPtr.Zero, 0);
+            RecordInput(node, IntPtr.Zero, mask.Values * sizeof(ushort), mask, null);
             return node;
         }
 
@@ -209,6 +247,35 @@ namespace TensorSharp.Models.Graph
             GCHandle handle = GCHandle.Alloc(values, GCHandleType.Pinned);
             _pins.Add(handle);
             return handle.AddrOfPinnedObject();
+        }
+
+        /// <summary>Emit depthwise causal convolution and SiLU. With <paramref name="normalizedHeads"/> the
+        /// leading 128-wide heads are L2 normalized and returned separately from the activated remainder.
+        /// The caller decides whether to commit the next history.</summary>
+        public (int Output, int NextHistory, int Normalized) PrefillCausalConvSilu(int rows, int history, int weights,
+            long channels, long count, long historyRows, int normalizedHeads = 0, float eps = 0)
+        {
+            const int headWidth = 128;
+            const int f = sizeof(float);
+            bool normalize = normalizedHeads > 0;
+            ReadOnlySpan<long> options = stackalloc long[] { normalizedHeads };
+            ReadOnlySpan<float> parameters = stackalloc float[] { eps };
+            BeginFused(GraphFusion.PrefillCausalConvSilu, stackalloc[] { rows, history, weights },
+                options[..(normalize ? 1 : 0)], parameters[..(normalize ? 1 : 0)]);
+            int input = Op(GraphOp.Concat, stackalloc[] { history, Transpose(rows) }, stackalloc long[] { 0 });
+            int output = Op(GraphOp.Silu, Op(GraphOp.SsmConv, input, weights));
+            int nextHistory = View2(input, historyRows, channels, (historyRows + count) * f, count * f);
+            int normalized = -1;
+            if (normalize)
+            {
+                normalized = L2Norm(View3(output, headWidth, normalizedHeads, count, headWidth * f, channels * f, 0),
+                    headWidth, eps);
+                long prefix = (long)normalizedHeads * headWidth;
+                output = Cont(View2(output, channels - prefix, count, channels * f, prefix * f));
+            }
+            ReadOnlySpan<int> results = stackalloc[] { output, nextHistory, normalized };
+            EndFused(results[..(normalize ? 3 : 2)]);
+            return (output, nextHistory, normalized);
         }
 
         // ---- layout
@@ -278,9 +345,11 @@ namespace TensorSharp.Models.Graph
         /// <param name="band">A sliding-window layer's window (ip[3]; ip[2] is then the rows' kind, see
         /// <see cref="GraphAttentionRows"/>) where the executor reads such masks on the device
         /// (<see cref="GraphCapabilities.BandMasksOnDevice"/>), 0 elsewhere.</param>
-        public int FlashAttention(int q, int k, int v, int mask, float scale, int kvMax = 0, bool promptChunk = false, int band = 0)
+        /// <param name="sinks">An F32 [heads] node of per-head attention sinks (one extra logit in each query's softmax,
+        /// ggml_flash_attn_ext_add_sinks), or -1; it needs a mask.</param>
+        public int FlashAttention(int q, int k, int v, int mask, float scale, int kvMax = 0, bool promptChunk = false, int band = 0, int sinks = -1)
         {
-            Span<int> srcs = stackalloc[] { q, k, v, mask };
+            if (sinks >= 0 && mask < 0) throw new ArgumentException("Attention sinks ride after the mask operand.", nameof(sinks));
             // ip[2] only on a prompt chunk's op or a device band's (GraphAttentionRows), ip[3] only on a device band's: every
             // other op keeps the ip, bytes and signature it had.
             long rows = promptChunk ? GraphAttentionRows.PromptChunk : GraphAttentionRows.Unsaid;
@@ -288,7 +357,12 @@ namespace TensorSharp.Models.Graph
                 : promptChunk ? stackalloc long[] { 10, Math.Max(kvMax, 0), rows }
                 : kvMax > 0 ? stackalloc long[] { 10, kvMax } : stackalloc long[] { 10 };
             ObserveAttention(ip, band);
-            return Op(GraphOp.FlashAttnExt, mask >= 0 ? srcs : srcs[..3], ip, stackalloc[] { scale, 0f, 0f });
+            // The schema's typed emitter, given exactly the slots the forms above carry (a trailing slot left null is left out).
+            return this.EmitFlashAttnExt(q, k, v, mask, sinks >= 0 ? sinks : -1, accPrecision: 10,
+                kvMax: ip.Length > GraphOpParams.FlashAttnExt.Ip.KvMax ? ip[GraphOpParams.FlashAttnExt.Ip.KvMax] : null,
+                rowsKind: ip.Length > GraphOpParams.FlashAttnExt.Ip.RowsKind ? rows : null,
+                band: ip.Length > GraphOpParams.FlashAttnExt.Ip.Band ? band : null,
+                scale: scale, maxBias: 0f, softcap: 0f);
         }
 
         /// <summary>Called with every attention op's ip (and its device band, 0 for none) before it is emitted.</summary>
@@ -300,18 +374,29 @@ namespace TensorSharp.Models.Graph
         /// whole image (<see cref="GraphProgramBuilder.MarkWideTokenProducts"/>). Call it before the first entry.</summary>
         public void MarkWideTokenProducts() => _b.MarkWideTokenProducts();
 
+        /// <summary>A wide program with its family's measured tuning as a key (<see cref="GraphProgram.WideTokenProfile"/>): what
+        /// it means on a backend is that backend's lowering policy, which the family registered with it.</summary>
+        public void MarkWideTokenProducts(GraphWideTokenProfile profile) => _b.MarkWideTokenProducts(profile);
+
+        /// <summary>The program's NVFP4 products quantize their activation rows to 8 bits
+        /// (<see cref="GraphProgramBuilder.MarkQ8Nvfp4Activations"/>). Call it before the first entry.</summary>
+        public void MarkQ8Nvfp4Activations() => _b.MarkQ8Nvfp4Activations();
+
+        /// <summary>The program carries <see cref="GraphProgram.BackendFusions"/>; before the first entry.</summary>
+        public void MarkBackendFusions() => _b.MarkBackendFusions();
+
         /// <summary>The recorded program (see <see cref="GraphProgramBuilder.ToProgram"/>).</summary>
-        public GraphProgram ToProgram(bool replayable, bool reorder = false, int[] tensorParallelRanks = null)
+        public GraphProgram ToProgram(bool replayable, bool reorder = false)
         {
             if (!_b.Recording) throw new InvalidOperationException("a hash-only trace records no program");
-            return Program = _b.ToProgram(replayable, reorder, tensorParallelRanks);
+            return Program = _b.ToProgram(replayable, reorder);
         }
 
         /// <summary>Compile the recorded program with <see cref="Executor"/>.</summary>
         public IGraphPlan Compile(bool replayable, bool reorder = false) => Executor.Compile(ToProgram(replayable, reorder));
 
         /// <summary>This trace's per-run inputs, for a run of several plans together.</summary>
-        public GraphRunInputs RunInputs() => new(_inputs.ToArray(), _inputData.ToArray(), _inputBytes.ToArray());
+        public GraphRunInputs RunInputs() => new(_inputs.ToArray(), _inputData.ToArray(), _inputBytes.ToArray(), _inputHandles.ToArray());
 
         /// <summary>Run <paramref name="plan"/> (compiled from this trace or one of the same signature) on this trace's inputs.</summary>
         public virtual bool Run(IGraphPlan plan) => plan.Run(CollectionsMarshal.AsSpan(_inputs), CollectionsMarshal.AsSpan(_inputData),

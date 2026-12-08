@@ -325,6 +325,9 @@ public sealed class Dsv4ExpertKernelTests
             (int)GgmlTensorType.Q5_K => (176, new[] { 0, 2 }),
             (int)GgmlTensorType.Q6_K => (210, new[] { 208 }),
             (int)GgmlTensorType.Q8_0 => (34, new[] { 0 }),
+            (int)GgmlTensorType.Q4_0 => (18, new[] { 0 }),
+            (int)GgmlTensorType.Q5_0 => (22, new[] { 0 }),
+            (int)GgmlTensorType.Q2_0 => (18, new[] { 0 }),   // 64 values: an F16 scale, 16 bytes of 2-bit codes
             (int)GgmlTensorType.IQ3_S => (110, new[] { 0 }),
             (int)GgmlTensorType.IQ4_NL => (18, new[] { 0 }),
             (int)GgmlTensorType.IQ4_XS => (136, new[] { 0 }),

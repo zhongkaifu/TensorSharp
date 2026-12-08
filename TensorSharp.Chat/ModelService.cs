@@ -335,6 +335,29 @@ namespace TensorSharp.Server
         }
 
         /// <summary>
+        /// The model placement the host resolved (<c>--tp</c>, <c>--layer-split</c>, <c>--tp-node-id</c>, <c>--tp-peers</c>,
+        /// then the environment): handed to every load (<see cref="ModelLifecycleService.Placement"/>). Null reads the
+        /// environment at each load. Set it before <see cref="LoadModel"/>.
+        /// </summary>
+        public ModelPlacementOptions? Placement
+        {
+            get => _lifecycle.Placement;
+            set => _lifecycle.Placement = value;
+        }
+
+        /// <summary>
+        /// The diffusion load options the host resolved (companions, checkpoint declaration, LoRA plug-ins and image request
+        /// defaults, from its flags, then the environment): handed to every load
+        /// (<see cref="ModelLifecycleService.Diffusion"/>), where the model keeps them as its snapshot. Null reads the
+        /// environment at each load. Set it before <see cref="LoadModel"/>.
+        /// </summary>
+        public TensorSharp.Models.DiffusionLoadOptions? Diffusion
+        {
+            get => _lifecycle.Diffusion;
+            set => _lifecycle.Diffusion = value;
+        }
+
+        /// <summary>
         /// The operator's <c>--chat-template-file</c> and the model it applies to (the
         /// host's <c>--model</c>); see <see cref="ModelLifecycleService.ChatTemplateOverride"/>.
         /// Read at load time: set it before <see cref="LoadModel"/>.
@@ -391,6 +414,7 @@ namespace TensorSharp.Server
                 _lifecycle.LoadModel(modelPath, mmProjPath, backendStr);
                 telemetry.Loaded(_lifecycle.Architecture, _lifecycle.LoadedBackend,
                     _lifecycle.LoadedTensorParallelDegree, _lifecycle.LoadedLayerSplitDegree);
+                telemetry.DraftHead(_lifecycle.LoadedDraftHeadKind, _lifecycle.LoadedDraftHeadFile);
             }
             catch (Exception ex)
             {

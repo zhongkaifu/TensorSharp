@@ -29,24 +29,24 @@ namespace InferenceWeb.Tests
         public void SchedulerSigmasMatchFlowShiftFormula()
         {
             // shift*s/(1+(shift-1)*s) over s = linspace(1, 1/N, N), N=4, shift=3
-            var sch = new WanScheduler(4, 3.0f);
-            Assert.Equal(5, sch.Sigmas.Length);
-            Assert.Equal(1.0f, sch.Sigmas[0], 5);        // s=1 -> 1
-            Assert.Equal(0.9f, sch.Sigmas[1], 5);        // s=0.75 -> 2.25/2.5
-            Assert.Equal(0.75f, sch.Sigmas[2], 5);       // s=0.5 -> 1.5/2
-            Assert.Equal(0.5f, sch.Sigmas[3], 5);        // s=0.25 -> 0.75/1.5
-            Assert.Equal(0f, sch.Sigmas[4], 5);
-            Assert.Equal(1000f, sch.Timesteps[0], 3);
+            var (sigmas, timesteps) = WanSchedule.Euler(4, 3.0f);
+            Assert.Equal(5, sigmas.Length);
+            Assert.Equal(1.0f, sigmas[0], 5);        // s=1 -> 1
+            Assert.Equal(0.9f, sigmas[1], 5);        // s=0.75 -> 2.25/2.5
+            Assert.Equal(0.75f, sigmas[2], 5);       // s=0.5 -> 1.5/2
+            Assert.Equal(0.5f, sigmas[3], 5);        // s=0.25 -> 0.75/1.5
+            Assert.Equal(0f, sigmas[4], 5);
+            Assert.Equal(1000f, timesteps[0], 3);
         }
 
         [Fact]
         public void SchedulerEulerStepMovesTowardVelocity()
         {
-            var sch = new WanScheduler(2, 3.0f);
+            var (sigmas, _) = WanSchedule.Euler(2, 3.0f);
             var x = new float[] { 1f, -1f };
             var v = new float[] { 2f, 2f };
-            float dt = sch.Sigmas[1] - sch.Sigmas[0];   // negative
-            sch.Step(x, v, 0);
+            float dt = sigmas[1] - sigmas[0];   // negative
+            new TensorSharp.Models.SharedDiffusion.EulerFlowSampler().Step(x, v, sigmas[0], sigmas[1]);
             Assert.Equal(1f + dt * 2f, x[0], 5);
             Assert.Equal(-1f + dt * 2f, x[1], 5);
         }
@@ -85,9 +85,9 @@ namespace InferenceWeb.Tests
             var latent = new float[16 * lt * lh * lw];
             for (int i = 0; i < latent.Length; i++) latent[i] = (float)rng.NextDouble();
             var tokens = new float[latent.Length];
-            WanVideoPipeline.Patchify(latent, tokens, lt, lh, lw, 16, 64, 0);
+            WanLayout.Patchify(latent, tokens, lt, lh, lw, 16, 64, 0);
             var back = new float[latent.Length];
-            WanVideoPipeline.Unpatchify(tokens, back, lt, lh, lw, 16, 64);
+            WanLayout.Unpatchify(tokens, back, lt, lh, lw, 16, 64);
             Assert.Equal(latent, back);
         }
 
@@ -100,9 +100,9 @@ namespace InferenceWeb.Tests
             var latent = new float[48 * lt * lh * lw];
             for (int i = 0; i < latent.Length; i++) latent[i] = (float)rng.NextDouble();
             var tokens = new float[latent.Length];
-            WanVideoPipeline.Patchify(latent, tokens, lt, lh, lw, 48, 192, 0);
+            WanLayout.Patchify(latent, tokens, lt, lh, lw, 48, 192, 0);
             var back = new float[latent.Length];
-            WanVideoPipeline.Unpatchify(tokens, back, lt, lh, lw, 48, 192);
+            WanLayout.Unpatchify(tokens, back, lt, lh, lw, 48, 192);
             Assert.Equal(latent, back);
         }
 
@@ -116,7 +116,7 @@ namespace InferenceWeb.Tests
             // channel c=3, position (h=1, w=0) => kh=1, kw=0 of token 0
             latent[3 * (lh * lw) + 1 * lw + 0] = 42f;
             var tokens = new float[latent.Length];
-            WanVideoPipeline.Patchify(latent, tokens, lt, lh, lw, 16, 64, 0);
+            WanLayout.Patchify(latent, tokens, lt, lh, lw, 16, 64, 0);
             Assert.Equal(42f, tokens[0 + 2 * 1 + 4 * 3]);
         }
 
@@ -129,7 +129,7 @@ namespace InferenceWeb.Tests
             var cond = new float[20 * lt * lh * lw];
             cond[0] = 7f;                       // mask channel 0 at (h=0, w=0)
             var tokens = new float[144];
-            WanVideoPipeline.Patchify(cond, tokens, lt, lh, lw, 20, 80, 0);
+            WanLayout.Patchify(cond, tokens, lt, lh, lw, 20, 80, 0);
             var full = new float[144];
             Array.Copy(tokens, 0, full, 64, 80);
             Assert.Equal(7f, full[64 + 0]);     // feature kw=0,kh=0 of global channel 16
@@ -143,7 +143,7 @@ namespace InferenceWeb.Tests
         [InlineData(1, 16)]
         [InlineData(479, 480)]
         public void SnapDimRoundsToSixteen(int input, int expected)
-            => Assert.Equal(expected, WanVideoPipeline.SnapDim(input));
+            => Assert.Equal(expected, WanLayout.SnapDim(input));
 
         [Theory]
         [InlineData(1, 1)]
@@ -152,7 +152,7 @@ namespace InferenceWeb.Tests
         [InlineData(30, 33)]
         [InlineData(16, 17)]
         public void SnapFramesRoundsToVaeTemporalGrid(int input, int expected)
-            => Assert.Equal(expected, WanVideoPipeline.SnapFrames(input));
+            => Assert.Equal(expected, WanLayout.SnapFrames(input));
 
         // ---- degenerate-decode guard ------------------------------------------
 
@@ -169,7 +169,7 @@ namespace InferenceWeb.Tests
             // Every frame a single colour = the Metal tensor-API VAE corruption.
             var frames = new[] { MakeFrame(8, 8, _ => 0f), MakeFrame(8, 8, _ => 0f), MakeFrame(8, 8, _ => 0f) };
             var ex = Assert.Throws<InvalidOperationException>(
-                () => WanVideoPipeline.AssertFramesAreNotDegenerate(frames));
+                () => WanLayout.AssertFramesAreNotDegenerate(frames));
             Assert.Contains("TS_WAN_METAL_TENSOR_API=0", ex.Message);
         }
 
@@ -178,14 +178,14 @@ namespace InferenceWeb.Tests
         {
             var frames = new[] { MakeFrame(8, 8, _ => float.NaN), MakeFrame(8, 8, _ => float.NaN) };
             Assert.Throws<InvalidOperationException>(
-                () => WanVideoPipeline.AssertFramesAreNotDegenerate(frames));
+                () => WanLayout.AssertFramesAreNotDegenerate(frames));
         }
 
         [Fact]
         public void RealDecodeIsAccepted()
         {
             var frames = new[] { MakeFrame(8, 8, i => (i % 97) / 97f), MakeFrame(8, 8, i => (i % 53) / 53f) };
-            WanVideoPipeline.AssertFramesAreNotDegenerate(frames);   // must not throw
+            WanLayout.AssertFramesAreNotDegenerate(frames);   // must not throw
         }
 
         [Fact]
@@ -198,7 +198,7 @@ namespace InferenceWeb.Tests
                 MakeFrame(8, 8, i => (i % 97) / 97f), MakeFrame(8, 8, i => (i % 53) / 53f),
                 MakeFrame(8, 8, i => (i % 31) / 31f), MakeFrame(8, 8, _ => 0f),
             };
-            WanVideoPipeline.AssertFramesAreNotDegenerate(frames);
+            WanLayout.AssertFramesAreNotDegenerate(frames);
         }
 
         // ---- DiT GGUF probe ----------------------------------------------------
@@ -327,7 +327,7 @@ namespace InferenceWeb.Tests
         public void GuidanceCacheOffRunsBothPassesEveryStep(int stride)
         {
             for (int i = 0; i < 50; i++)
-                Assert.True(WanVideoPipeline.UsesUncondPass(i, 50, stride));
+                Assert.True(WanLayout.UsesUncondPass(i, 50, stride));
         }
 
         [Theory]
@@ -338,7 +338,7 @@ namespace InferenceWeb.Tests
         {
             int uncond = 0;
             for (int i = 0; i < steps; i++)
-                if (WanVideoPipeline.UsesUncondPass(i, steps, stride)) uncond++;
+                if (WanLayout.UsesUncondPass(i, steps, stride)) uncond++;
             Assert.Equal(expected, uncond);
         }
 
@@ -348,12 +348,12 @@ namespace InferenceWeb.Tests
             const int steps = 50, stride = 4;
             // The steps that decide structure (the first few) and the one that
             // produces the final latent must never run on a stale guidance delta.
-            for (int i = 0; i < WanVideoPipeline.CfgCacheWarmup; i++)
-                Assert.True(WanVideoPipeline.UsesUncondPass(i, steps, stride));
-            Assert.True(WanVideoPipeline.UsesUncondPass(steps - 1, steps, stride));
+            for (int i = 0; i < WanLayout.CfgCacheWarmup; i++)
+                Assert.True(WanLayout.UsesUncondPass(i, steps, stride));
+            Assert.True(WanLayout.UsesUncondPass(steps - 1, steps, stride));
             // ... and something in the middle must actually be skipped, or the
             // cache would be a no-op.
-            Assert.False(WanVideoPipeline.UsesUncondPass(WanVideoPipeline.CfgCacheWarmup + 1, steps, stride));
+            Assert.False(WanLayout.UsesUncondPass(WanLayout.CfgCacheWarmup + 1, steps, stride));
         }
 
         // ---- progress / ETA formatting ----------------------------------------
@@ -364,7 +364,7 @@ namespace InferenceWeb.Tests
         [InlineData(432, "~7m 12s")]
         [InlineData(3840, "~1h 04m")]
         public void FormatEtaIsHumanReadable(double seconds, string expected)
-            => Assert.Equal(expected, WanVideoPipeline.FormatEta(seconds));
+            => Assert.Equal(expected, WanLayout.FormatEta(seconds));
 
         // ---- RoPE -------------------------------------------------------------
 
@@ -400,23 +400,24 @@ namespace InferenceWeb.Tests
             // (prediction_type="flow_prediction", use_flow_sigmas=True, flow_shift=8,
             // solver_order=2), 10 steps over x0 = cos(i+1) with the deterministic
             // fake model v = sin(0.7*x + 0.3*k) + 0.1*x.
-            var sch = new WanUniPCScheduler(10, 8.0f);
-            Assert.Equal(0.999999f, sch.Sigmas[0], 5);
-            Assert.Equal(0.9863164f, sch.Sigmas[1], 5);
-            Assert.Equal(0.4730704f, sch.Sigmas[9], 5);
-            Assert.Equal(0f, sch.Sigmas[10], 5);
-            Assert.Equal(999f, sch.Timesteps[0]);
-            Assert.Equal(986f, sch.Timesteps[1]);
-            Assert.Equal(473f, sch.Timesteps[9]);
+            var (sigmas, timesteps) = WanSchedule.UniPC(10, 8.0f);
+            Assert.Equal(0.999999f, sigmas[0], 5);
+            Assert.Equal(0.9863164f, sigmas[1], 5);
+            Assert.Equal(0.4730704f, sigmas[9], 5);
+            Assert.Equal(0f, sigmas[10], 5);
+            Assert.Equal(999f, timesteps[0]);
+            Assert.Equal(986f, timesteps[1]);
+            Assert.Equal(473f, timesteps[9]);
 
             int n = 8;
             var x = new float[n];
             for (int i = 0; i < n; i++) x[i] = MathF.Cos(i + 1);
-            for (int k = 0; k < sch.Steps; k++)
+            var sampler = new TensorSharp.Models.SharedDiffusion.UniPCFlowSampler();
+            for (int k = 0; k < 10; k++)
             {
                 var v = new float[n];
                 for (int i = 0; i < n; i++) v[i] = MathF.Sin(x[i] * 0.7f + k * 0.3f) + 0.1f * x[i];
-                x = sch.Step(x, v);
+                sampler.Step(x, v, sigmas[k], sigmas[k + 1]);
             }
             float[] expected = { 0.038064f, -1.197444f, -1.761833f, -1.445976f, -0.329927f, 0.685251f, 0.361508f, -0.886314f };
             for (int i = 0; i < n; i++)
@@ -430,10 +431,10 @@ namespace InferenceWeb.Tests
         public void SinusoidIsCosThenSin()
         {
             var dst = new float[256];
-            WanDiT.FillSinusoid(dst, 0f);
+            WanLayout.FillSinusoid(dst, 0f);
             for (int i = 0; i < 128; i++) Assert.Equal(1f, dst[i], 5);       // cos(0)
             for (int i = 128; i < 256; i++) Assert.Equal(0f, dst[i], 5);     // sin(0)
-            WanDiT.FillSinusoid(dst, 1000f);
+            WanLayout.FillSinusoid(dst, 1000f);
             Assert.Equal(MathF.Cos(1000f), dst[0], 3);
             Assert.Equal(MathF.Sin(1000f), dst[128], 3);
             // freq j: 10000^(-j/128)

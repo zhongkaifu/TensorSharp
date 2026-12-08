@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TensorSharp — 面向 .NET 的本地 AI 推理引擎</title>
-  <meta name="description" content="使用 TensorSharp 在本地运行 GGUF 模型：C#/.NET 推理、文本与多模态聊天、图像与视频生成、嵌入、智能体、CLI、Web UI 和兼容 API。">
+  <meta name="description" content="使用 TensorSharp 在本地运行 GGUF 模型及受支持的 Safetensors 检查点：C#/.NET 推理、文本与多模态聊天、图像与视频生成、嵌入、智能体、CLI、Web UI 和兼容 API。">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
   <script>try{var t=localStorage.getItem('ts-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.classList.toggle('dark',t==='dark');}catch(e){}</script>
@@ -17,7 +17,7 @@
 
   <section class="hero hero-home home-hero" aria-labelledby="home-title">
     <div>
-      <span class="pill">C# · .NET 10 · GGUF · 本地推理</span>
+      <span class="pill">C# · .NET 10 · GGUF · Safetensors · 本地推理</span>
       <h1 id="home-title">TensorSharp</h1>
       <p class="home-tagline">本地 AI，原生 .NET。</p>
       <p class="lede">用同一个 <strong>C# 推理引擎</strong>运行文本与多模态模型、生成图像和视频，并构建智能体工作流。通过 CLI、浏览器聊天、兼容 Ollama 与 OpenAI 的 API，或你自己的 .NET 应用使用它。</p>
@@ -142,6 +142,7 @@
       <ul class="model-links">
         <li><a href="models-text_zh-cn.html#gemma4-fast-lane">Gemma 4</a></li>
         <li><a href="models-text_zh-cn.html#qwen35">Qwen 3.5 / 3.6 / 3.8 27B</a></li>
+        <li><a href="models-text_zh-cn.html#qwen4">Qwen4-35B-A3B</a></li>
         <li><a href="models-text_zh-cn.html#qwen4exp">Qwen 3.8 Flash Next</a></li>
         <li><a href="models-text_zh-cn.html#deepseek4">DeepSeek V4 Flash</a></li>
         <li><a href="models-text_zh-cn.html#deepseek41">DeepSeek V4.1 Flash</a></li>
@@ -196,11 +197,6 @@
         <a class="home-card-link" href="distributed_zh-cn.html">查看扩展支持范围 →</a>
       </article>
     </div>
-    <aside class="home-benchmarks" aria-labelledby="benchmarks">
-      <h3 id="benchmarks">可核查的性能数据</h3>
-      <p>近期记录：DeepSeek V4.1 Flash 1017 在五张 A40 上，约 1.8K 提示的精确 TP5 prefill 为参照的 3.23×；Muse Spark 在十张 A40 上，单请求 TP decode 为对应参照模式的 1.40×。模型、量化与计时方法不同；查看完整条件及默认近似 YOCO 的质量代价。</p>
-      <a class="home-card-link" href="benchmarks_zh-cn.html#head-to-head">查看测量结果与方法 →</a>
-    </aside>
   </section>
 
   <section class="home-section" aria-labelledby="explore">
@@ -221,7 +217,7 @@
 
   <section aria-labelledby="books">
     <h2 id="books">配套图书</h2>
-    <p>Zhongkai Fu 所著的两本书，将 TensorSharp 源码串联为循序渐进的实现路线。</p>
+    <p>通过 Zhongkai Fu 的配套图书，沿着 TensorSharp 与 TensorAgent 源码学习 Qwen 推理引擎和智能体运行时。</p>
     <div class="books-grid">
       <article class="book-card" aria-labelledby="book-B0HJQ4VQ31-title">
         <a class="book-cover-link" href="https://www.amazon.com/dp/B0HJQ4VQ31" target="_blank" rel="noopener">
@@ -238,29 +234,9 @@
           </div>
         </div>
       </article>
-      <article class="book-card" aria-labelledby="book-B0H9P44QZZ-title">
-        <a class="book-cover-link" href="https://www.amazon.com/dp/B0H9P44QZZ" target="_blank" rel="noopener">
-          <img class="book-cover" src="assets/from-tensors-to-tokens-cover.jpg" alt="Zhongkai Fu 所著《From Tensors to Tokens: Building a Multimodal LLM Inference Engine from Scratch with TensorSharp and Gemma 4 E4B》封面" width="1000" height="1430" loading="lazy">
-        </a>
-        <div class="book-card-copy">
-          <p class="book-kicker">Gemma 4 · 多模态推理</p>
-          <h3 id="book-B0H9P44QZZ-title">From Tensors to Tokens</h3>
-          <p class="book-subtitle">Building a Multimodal LLM Inference Engine from Scratch with TensorSharp and Gemma 4 E4B</p>
-          <p>以 Gemma 4 E4B 为具体示例，使用 C# 与 .NET 构建多模态推理引擎，从张量存储、GGUF、量化和分词走向图像、视频与音频输入，并通过数值验证、缓存和批处理理解正确性与性能。</p>
-          <div class="btn-row">
-            <a class="btn" href="https://www.amazon.com/dp/B0H9P44QZZ" target="_blank" rel="noopener">在 Amazon 购买 ↗</a>
-            <a class="btn secondary" href="book_zh-cn.html#why-read">了解本书 →</a>
-          </div>
-        </div>
-      </article>
     </div>
   </section>
 
-  <section class="home-support" aria-labelledby="support">
-    <h2 id="support">支持项目</h2>
-    <p>TensorSharp 与 TensorAgent 免费提供。如果它们对你有帮助，一杯咖啡可以支持后续开发。</p>
-    <a href="https://buymeacoffee.com/zhongkaifu" target="_blank" rel="noopener"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" width="180" height="50" loading="lazy"></a>
-  </section>
 
 </main>
 </body>

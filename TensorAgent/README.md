@@ -9,7 +9,8 @@ document work, **Qwen-Image 2.1 image generation and editing**, and **MiniMax-H3
 and LTX 2.5 video generation with audio**. Choose a model for the task and use the same composer, saved chats
 and artifact links. Image edits support painted selections, protected pixels,
 original/result comparison and fourteen optional LoRA plug-ins; MiniMax-H3 clips take two
-optional Turbo plug-ins. The interface is available in [eight languages](#languages).
+optional Turbo plug-ins, and Wan 2.2's base TI2V 5B and I2V A14B checkpoints a 4-step speed
+plug-in each. The interface is available in [eight languages](#languages).
 
 **Personal knowledge:** open **Menu → Knowledge** to upload documents, datasets,
 media or nested folders, and import saved chats with available attachments and produced
@@ -244,10 +245,20 @@ plus prompt/KV reuse when reported and a stopped/truncated marker when applicabl
 Those statistics are saved with the conversation and return when it is reopened;
 image/video turns do not show the placeholder zero-token counters.
 
+While an answer streams, the chat follows it only while you are at the bottom. Scroll up
+(a drag, a wheel, a key) and it stays where you put it for the rest of the answer, with
+a **↓** button above the composer to jump back to the newest line; coming back to the
+bottom by hand follows again too. The answer paints at most once per display frame, and
+only the paragraph still being written is redrawn, so a long reply costs no more to
+show at its end than at its start (a spoken reply's audio is queued as it arrives, before
+any of that). The bundled Web UI follows the reader the same way.
+
 **Spoken replies.** With a model that speaks loaded (LFM3-Omni and its projector, which carries
 the speech decoder), the composer shows a **Speak replies** switch and, when the model has more
 than one, a voice picker. A reply sent with it on is spoken while it is written: the page plays the
-speech chunks as they arrive (the audio starts from the tap that sends, as WebKit requires) and
+speech chunks as they arrive (the audio starts from the tap that sends, as WebKit requires; a reply
+plays as playback, so the iPhone's Silent mode does not mute it and other audio pauses until the reply
+has played, and it resumes after a call, Siri or a trip to the background interrupts it) and
 **Stop speaking** silences it; the finished reply keeps a player and **Save audio**, which goes
 through the app's save picker like a picture's **Download**. The WAV is saved with the conversation
 and plays again when it is reopened, and the next turn carries the reply back by its id, so the
@@ -327,6 +338,7 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 | LFM3-Omni 2B (Q4_K_M), experimental | text, image, video, audio in (no spoken replies yet) | download: 1,099,630,080-byte main GGUF + 506,842,528-byte projector (the files of [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json)) | 12 GB | `LiquidAI/LFM3-Omni-2B-GGUF` |
 | Qwen3.8 27B (UD-IQ3_XXS) | text; image and video with optional projector | download: 10,934,860,704-byte main GGUF; 931,146,432-byte BF16 projector and 1,143,006,816-byte DFlash2 Q4_K_M drafter optional (the files of [`qwen3.8-27b-metal-dflash2.json`](../config/qwen3.8-27b-metal-dflash2.json)) | 32 GB | `unsloth/Qwen3.8-27B-GGUF` + `z-lab/Qwen3.8-27B-DFlash2-GGUF` |
 | Muse-Glimmer 30B (UD-Q4_K_XL) | text; image with optional projector | download: 15,878,222,368-byte main GGUF; 2,051,685,088-byte projector optional | 32 GB | `unsloth/Muse-Glimmer-30B-GGUF` |
+| Qwen4 35B-A3B (UD-Q4_K_XL) | text; image with optional projector | download: two shards of 24,719,106,144 and 11,520,258,240 bytes (36.24 GB; the second is the n-gram table, read from SSD on demand); 899,283,200-byte projector optional (the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) | 48 GB | `unsloth/Qwen4-35B-A3B-GGUF` |
 | Qwen3.8 Flash Next (UD-Q2_K_XL) | text; images/video with optional projector | download: three shards of 10,946,624, 49,979,779,296 and 28,878,402,944 bytes (78.9 GB); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 48 GB | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen3.8 Flash Next (UD-IQ1_M) | text; images/video with optional projector | download: three shards of 10,946,624, 49,988,981,792 and 24,538,827,360 bytes (74.54 GB total); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 32 GB, experimental | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen-Image 2.1 (Q4_K_M) | text or a photo in, a picture out | download: 4,189,343,904-byte DiT + 5,027,784,800-byte Qwen3-VL-8B text encoder + 675,509,688-byte VAE + 1,159,029,824-byte vision projector | 24 GB | `Abiray/Qwen-Image-2.1-GGUF` + `Qwen/Qwen3-VL-8B-Instruct-GGUF` + `Comfy-Org/Qwen-Image-2.1` |
@@ -399,7 +411,7 @@ The list includes every entry, but only one that fits the device's memory tier
 can be loaded: an entry that needs more is shown greyed, marked "Too big" with both
 numbers, rather than hidden. Bonsai 2 27B needs the 16 GB tier, Qwen-Image 2.1 and its
 4-bit Turbo the 24 GB tier, Qwen3.8 27B, Muse-Glimmer 30B, the 8-bit Turbo, MiniMax-H3, the 4-bit
-MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Flash Next UD-Q2_K_XL and the
+MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Qwen4 35B-A3B, Flash Next UD-Q2_K_XL and the
 8-bit MiniMax-H3-Image the 48 GB tier. Larger entries
 use workstation tiers up to 512 GB; the card shows the requirement. Eligibility uses system RAM on both Mac and Windows;
 it does not certify every backend or device at that tier. For an installed model
@@ -460,12 +472,12 @@ HEIC/HEIF photos use a full-resolution PNG for editing and comparison while thei
 small preview remains in the attachment list. Reattach older HEIC/HEIF uploads if
 the editor asks for a full-resolution source.
 
-**LoRA plug-ins.** With a compatible Qwen-Image 2.1 model (or MiniMax-H3, see below) loaded, the **LoRA plug-ins**
+**LoRA plug-ins.** With a compatible Qwen-Image 2.1 model (or MiniMax-H3 or Wan 2.2, see below) loaded, the **LoRA plug-ins**
 button above the message box opens its compatible adapters in one tap. The model details
 sheet keeps the same shortcut; both hide when the loaded model has no supported LoRAs.
 The existing side menu is unchanged. Search filters the list locally, and the composer
-shows the selected adapters. The catalog contains fourteen Qwen-Image LoRAs, two MiniMax-H3 Turbo plug-ins and MiniMax-H3-Image's pDMD 2-step (linoyts; pictures and edits in 2 steps at about 1 MP, the area a turn then asks for; the engine's other MiniMax-H3-Image configs, akhaliq's ComfyUI conversion and a style adapter, are for the CLI and server only, decision D7). Each is pinned to a commit and a SHA-256 in `LoraCatalog` and downloaded on its
-own, 80-680 MB (1.38 GB for MiniMax-H3's), into `Library/Caches/TensorAgent/loras/<id>/`. A switch turns one on, a
+shows the selected adapters. The catalog contains fourteen Qwen-Image LoRAs, two MiniMax-H3 Turbo plug-ins, MiniMax-H3-Image's pDMD 2-step (linoyts; pictures and edits in 2 steps at about 1 MP, the area a turn then asks for; the engine's other MiniMax-H3-Image configs, akhaliq's ComfyUI conversion and a style adapter, are for the CLI and server only, decision D7) and Wan 2.2's Turbo 4-Step and Lightning 4-Step. Each is pinned to a commit and a SHA-256 in `LoraCatalog` and downloaded on its
+own, 80-680 MB (1.38 GB for MiniMax-H3's, 332 MB for Wan's Turbo and 2.45 GB for its Lightning pair), into `Library/Caches/TensorAgent/loras/<id>/`. A switch turns one on, a
 slider sets the strength of a style or an edit (10-150%), and Remove deletes the files and
 turns it off. Speed plug-ins (Viggle Turbo, 6 steps; Pruna 8-Step; Pruna 5-Step; Fun-Acc
 4-Step) replace the model's 40 steps with their own schedule, so only one can be on and
@@ -581,6 +593,30 @@ LightX2V Turbo 8-Step… step 3 of 8"). One can be on at a time, beside any Qwen
 plug-in. They were trained at 768p; a photo turn stays on the compact canvas above. The
 4-step plug-in's schedule is inferred (the publisher states none for that version) until it
 is validated. No app timings with them are recorded yet.
+
+**Wan 2.2 speed plug-ins.** The LoRA sheet offers the base **Wan 2.2 TI2V 5B** entry
+**Turbo 4-Step** (Kijai's rank-64 extraction of the TI2V 5B Turbo distillation,
+`Kijai/WanVideo_comfy`, 332 MB; its publisher states no license) and the base **Wan 2.2 I2V
+A14B** entry **Lightning 4-Step** (`lightx2v/Wan2.2-Lightning`, Seko-V1, Apache-2.0).
+Lightning is a pair, one adapter for each of the model's two experts: one switch downloads
+both files (1.23 GB each) and applies both, each with the engine config that names its
+expert (`config/lora/wan-2.2-i2v-a14b-lightning-high.json` and `-low.json`). Either makes a
+clip in 4 steps with guidance off, instead of 50 (TI2V 5B) or 40 (A14B) steps with CFG: the
+recipe in the engine's own config. Chat sends Wan no steps or CFG, so that recipe applies.
+Studio follows the same choice; it defaults its steps and guidance to the recipe and still
+lets a request change them, as for a distilled checkpoint. The plug-ins run unmerged and cost
+6-13% a step on an A40 against the same checkpoint without them
+([the Wan card](../docs/models/wan.md#lora-plug-ins)). The catalog's merged **TI2V 5B Turbo**
+and **I2V A14B LightX2V** entries need no plug-in and are faster, so the sheet offers them
+none. A choice made for another Wan entry sits out the clip and says why ("Turbo 4-Step sits
+out: Wan 2.2 TI2V 5B Turbo is step-distilled already"; "Lightning 4-Step sits out: made for
+Wan 2.2 I2V A14B"). Turbo and Lightning never share a model, so both can be on, each applying
+to its own model's clips. On an A40 (ggml `bb877c0`), the specs the app's own planner
+(`LoraSelection.Plan`) hands the engine from its store make the same frames, bit for bit, as
+the CLI's config spelling, on `ggml_cuda` and `cuda`. That covers TI2V 5B Q8_0 with Turbo at
+1280×704×49 (t2v and i2v) and I2V A14B Q4_K_M with Lightning at 640×384×17 (i2v), each in 4
+steps. They are the frames the engine's LoRA validation measured. No run in the app's own
+window (iPhone, iPad, Mac or Windows) is recorded, and Metal is not validated.
 
 **LTX 2.5.** The experimental **LTX 2.5 Distilled** entry uses the same composer,
 saved chat and inline video/audio result. Its default preview is 17 frames at 24 fps,
@@ -698,7 +734,14 @@ legitimately repetitive structure), the reply limit was hundreds of thousands of
 tokens, and a loop never reaches end-of-sequence. The engine now watches every
 generation for an exact loop — a unit of at most 64 tokens, repeated at least eight
 times and over at least 128 tokens — and ends it with the finish reason
-`repetition` (`RepetitionGuard`). A tool-calling turn then tells the model what
+`repetition` (`RepetitionGuard`). A loop can also have a long unit. On
+TensorSharp.Server, LFM3-Omni 2B wrote an `apply_patch` file that repeated one
+16-line block 520 times, 115,498 tokens in 17 minutes. With the phone's
+262,144-token limit that would be hours. So a block of up to 4,096 tokens counts
+too, once the copies are identical for at least 4,096 tokens and number at least
+four. Output that repeats its structure but changes something in every copy is
+never stopped: CSV rows, tables, lists, getters, sections with the same headings.
+A tool-calling turn then tells the model what
 repeated and how often, runs nothing from that round, and lets it try once more,
 differently; a plain answer ends with a one-line note instead of a wall of the
 same phrase.
@@ -925,7 +968,10 @@ whose attention cannot read a block-quantized cache, and Qwen3.8 Flash Next, who
 reads only F16/F32 K/V, use FP16 whatever it says); the
 tool timeout (10 to 600 s in steps of 10, 120 by default); "Show reasoning by default"
 (off); "Speculative decoding" (on, applied to the running engine from the next
-reply — see "Speculative decoding" below); "Download over cellular" (off); and "Include optional files", the
+reply — see "Speculative decoding" below); "Faster edits with small photos" (off: with it on, a
+MiniMax-H3-Image edit asks for a 512-pixel reference floor, so a reference photo smaller than 1024
+pixels keeps close to its own size; much faster, at some risk to the result — see
+docs/models/minimax-h3-image.md, Reference floor); "Download over cellular" (off); and "Include optional files", the
 projector and draft head (on). The reply limit and tool timeout apply at once, like the
 sandbox switches. Four settings have no control and can be set only in `settings.json`
 or through `POST /api/agent/settings`: `networkHosts`, a host allow-list for the
@@ -1494,7 +1540,8 @@ rather than 24 (`CatalogTests.EachDesktopEntryFitsItsTierBesideMacOS`). That fit
 because the engine now hands the denoiser and both VAEs back before the next clip's text
 encoder runs; it used to keep all three device-resident between clips. Measured on a
 quiet machine, two identical clips from words per arm: peak wired memory 19.1 GB by
-default against 33.3 GB with `TS_H3_KEEP_RESIDENT=1` (the old behaviour, reached in the
+default against 33.3 GB with `TS_H3_KEEP_RESIDENT=1` (the old behaviour, a switch since
+removed, reached in the
 second clip's text phase), for 1.3 s more text conditioning on the second clip (2.8 s
 against 1.5 s). The clips took 151.4 and 148.9 s against 148.4 and 147.4 s, about 1%
 apart and inside the 3 s by which the identical first clips differed between the arms.
@@ -1568,6 +1615,21 @@ ever read (see the [model card](../docs/models/qwen38-flash-next.md#larger-than-
   from the SSD (`CatalogTests.EachDesktopEntryFitsItsTierBesideMacOS`). At 32 GB the
   30.7 GB would leave too little for that cache, so the Q2 catalog entry retains its
   48 GB minimum system RAM tier.
+
+On 2026-12-04 Qwen4 35B-A3B (UD-Q4_K_XL, the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) joined
+the 48 GB tier, measured the same way on the same M5 Pro with the app's default q4_0 cache and `LeanCaches`:
+
+| Qwen4 35B-A3B (UD-Q4_K_XL) | |
+| --- | --- |
+| `chat-e2e.py`: fact, follow-up, new chat, story, thinking, shell, image | 7 of 7 |
+| load | 4.2 s; only the 23.0 GiB trunk is prefaulted, the 11.5 GB n-gram table is read from the SSD on demand |
+| plain decode in the app, ~7k-token prompts (the server's greedy benchmark at 4K) | 44.1-45.1 tok/s (51-52) |
+| speculative decoding in the app | n-gram: prose 0.97x, quoting the prompt 1.07x, quoting its own answer 1.42x |
+| prompt reuse, follow-up / new chat | 99.7% / 99.7% |
+| app footprint at its highest, beside the weights | 5.5 GB beside the 24.7 GB trunk |
+
+24.7 + 5.5 GB and about 5 GB for macOS is about 35 GB, so the entry needs 48 GB rather than 32. The GGUF's built-in MTP
+head is not a catalog draft file, so the app speculates with n-gram, as above.
 
 ## Layout
 
@@ -1681,6 +1743,29 @@ It writes its loopback URL and authentication cookie to
 `artifacts/tensoragent-browser/connection.json`. The browser-workflow validator
 (`eng/validation/validate-browser-skill.py`) accepts that file via `--connection`.
 Desktop results do not establish browser support on iOS.
+
+**Qwen4 Safetensors on Linux Blackwell.** The desktop host launcher can run
+TensorAgent Core and its loopback Web UI against a local ModelOpt NVFP4 snapshot.
+Use the same [Blackwell preset](../config/local/qwen4-35b-a3b-blackwell-nvfp4.json) as
+the server. The launcher imports its model path, backend, cache dtype, generation
+cap and environment defaults. Launcher flags can override those options and a
+supplied `--settings` file preserves its app settings, including per-request
+sampling. Run from the repository root with a CUDA-enabled build and local weights.
+
+```sh
+TENSORSHARP_QWEN4_SNAPSHOT=/path/to/qwen4-nvfp4 \
+  dotnet run --project eng/validation/TensorAgentHost -c Release -- \
+    --root artifacts/tensoragent-qwen4 --skills TensorAgent/skills \
+    --config config/local/qwen4-35b-a3b-blackwell-nvfp4.json
+````
+
+Open the `entryUrl` printed by the launcher. The snapshot directory resolves to
+its `model.safetensors.index.json`. The first model load may create a local weight
+cache. See the [Qwen4 download and cache instructions](../docs/models/qwen4.md#hugging-face-safetensors).
+For a single stream with prompts up to 256K, append a second `--config` pointing
+to the [long-context settings](../config/local/qwen4-35b-a3b-blackwell-long-context.json).
+The macOS and Windows MAUI apps continue to offer Qwen4 through the catalog's
+pinned GGUF entry.
 
 **The transcript is the host's, and it carries the attachments.** The Web UI keeps
 its history in the page and nowhere else; on a phone the app is suspended and killed

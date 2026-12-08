@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -15,6 +16,10 @@ public abstract partial class ModelBase
     /// <summary>Whether a tensor's bytes weigh in the whole-layer balance: a weight no device holds (Flash Next's 28.8 GB
     /// PLE table, read from the mapping) does not - counted as the head's, it left the last of two A40s 10 of 48 layers.</summary>
     protected virtual bool CountsInLayerBalance(string tensorName) => true;
+
+    /// <summary>Whether a whole-layer stage may start at <paramref name="layer"/> (default: any): a model whose layers read
+    /// another's state within a step keeps them together.</summary>
+    protected virtual bool LayerCutAllowed(int layer) => true;
 
     protected void ConfigureLayerPlacement(string executionIdentity, bool balanceWeightBytes = false)
     {
@@ -39,11 +44,22 @@ public abstract partial class ModelBase
             }
             if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
         }
-        if (topology != null)
-            LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast);
-        else if (balanceWeightBytes)
-            LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast);
-        else LayerPlacement = new LayerSplitPlan(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast);
+        // Every planner keeps the model's cut rule (LayerCutAllowed) on every boundary, between nodes as between a node's
+        // stages: the topology planner and the even split used to drop it, so a node boundary could separate a KV-shared layer
+        // from the layer whose K/V it reads.
+        try
+        {
+            if (topology != null)
+                LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast, LayerCutAllowed);
+            else if (balanceWeightBytes)
+                LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, LayerCutAllowed);
+            else LayerPlacement = LayerSplitPlan.CreateEven(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast, LayerCutAllowed);
+        }
+        catch (ArgumentException e) when (e.ParamName == null)
+        {
+            // No legal split: refused before any device memory is spent, naming the layers that must stay together.
+            throw new ModelLoadRefusedException($"{Config.Architecture}: the layer split cannot be placed. {e.Message}");
+        }
         if (topology is { IsUniform: false })
             Console.WriteLine($"  Layer plan over nodes of different shapes: this node (pipeline position {LayerPlacement.StageIndex}) " +
                 $"owns layers [{LayerPlacement.FirstLayer}, {LayerPlacement.EndLayer}) of {Config.NumLayers}.");
@@ -52,7 +68,10 @@ public abstract partial class ModelBase
         if (LayerSplitGroup == null && _backend == BackendType.Cuda) RefuseLayerSplitPastTheCudaDevices();
         _layerAllocators = new IAllocator[LayerSplitDegree];
         for (int rank = 0; rank < _layerAllocators.Length; rank++)
+        {
             _layerAllocators[rank] = LayerSplitGroup?.GetAllocator(rank * stageDevices) ?? CreateLayerDeviceAllocator(rank);
+            ApplyNvfp4PromptActivations(_layerAllocators[rank]);
+        }
 
         if (LayerSplitGroup != null)
         {
@@ -84,7 +103,7 @@ public abstract partial class ModelBase
     /// </summary>
     private void RefuseLayerSplitPastTheCudaDevices()
     {
-        int[] devices = ParseDeviceIds(LayerSplitDegree, "TENSORSHARP_LAYER_SPLIT_DEVICES");
+        int[] devices = Placement.DeviceIds(LayerSplitDegree, collectives: false);
         int visible = TensorSharp.Cuda.CudaDevice.GetDeviceCount();
         if (devices.Max() >= visible)
             throw new ModelLoadRefusedException(
@@ -92,21 +111,48 @@ public abstract partial class ModelBase
                 "(CUDA_VISIBLE_DEVICES and TENSORSHARP_LAYER_SPLIT_DEVICES choose them).");
     }
 
-    /// <summary>The allocator for local device <paramref name="rank"/> of a whole-layer split:
-    /// the GGML context's rank, a direct-CUDA device (TENSORSHARP_LAYER_SPLIT_DEVICES picks
-    /// which), or, on the managed cpu backend, a separate host "device" (functional placement
-    /// for tests; never a performance mode).</summary>
-    private IAllocator CreateLayerDeviceAllocator(int rank) => _backend switch
-    {
-        BackendType.Cpu => rank == 0 ? _allocator : new TensorSharp.Cpu.CpuAllocator(BlasEnum.DotNet),
-        BackendType.Cuda => rank == 0 ? _allocator
-            : new TensorSharp.Cuda.CudaAllocator(ParseDeviceIds(LayerSplitDegree, "TENSORSHARP_LAYER_SPLIT_DEVICES")[rank]),
-        BackendType.Mlx => throw new NotSupportedException("The mlx backend exposes one device; whole-layer placement needs several."),
-        _ => new GgmlAllocator(_ggmlContext, rank),
-    };
+    /// <summary>The allocator for local device <paramref name="rank"/> of a whole-layer split, from the model's backend session
+    /// (D05: its provider makes it, and the session owns and retires what it made): the GGML context's rank, a direct-CUDA
+    /// device (TENSORSHARP_LAYER_SPLIT_DEVICES picks which, from this model's placement), or, on the managed cpu backend, a
+    /// separate host "device" (functional placement for tests; never a performance mode).</summary>
+    private IAllocator CreateLayerDeviceAllocator(int rank)
+        => _backendSession.StageAllocator(new Backends.StageAllocatorRequest(rank, LayerSplitDegree, Placement));
+
+    /// <summary>The device ordinal each local whole-layer stage runs on (direct CUDA, GGML; -1 for a host "device"); empty
+    /// without a split (a test seam: a stage placed on the wrong card gives the right outputs).</summary>
+    internal int[] LayerDeviceIdsForTests() => _layerAllocators == null ? Array.Empty<int>()
+        : Array.ConvertAll(_layerAllocators, allocator => allocator switch
+        {
+            TensorSharp.Cuda.CudaAllocator cuda => cuda.DeviceId,
+            GgmlAllocator ggml => ggml.DeviceId,
+            _ => -1,
+        });
 
     /// <summary>The allocator of local layer-split device <paramref name="rank"/> (rank 0 when unsplit).</summary>
     protected IAllocator LayerDeviceAllocator(int rank) => _layerAllocators == null ? _allocator : _layerAllocators[rank];
+
+    /// <summary>
+    /// The local devices of <c>--layer-split N</c> for a family that places its own blocks (a diffusion denoiser's whole-block
+    /// stages, <see cref="SharedDiffusion.DenoiserStages"/>) and has no decoder layer plan: one allocator a stage, the same
+    /// devices <see cref="ConfigureLayerPlacement"/> gives a decoder (the GGML context's ranks, the direct-CUDA devices
+    /// TENSORSHARP_LAYER_SPLIT_DEVICES names), made by the backend session's provider and retired with the session (the
+    /// family never disposes them). Null without a split. A multi-node pipeline is refused: its stage protocol carries a
+    /// decoder's activations.
+    /// </summary>
+    protected IReadOnlyList<IAllocator> StageDeviceAllocators()
+    {
+        if (LayerSplitDegree <= 1 && LayerSplitGroup == null) return null;
+        if (LayerSplitGroup != null)
+            throw new NotSupportedException($"{GetType().Name} splits its blocks over this process's devices only, not over nodes.");
+        if (_layerAllocators == null)
+        {
+            if (_backend == BackendType.Cuda) RefuseLayerSplitPastTheCudaDevices();
+            var allocators = new IAllocator[LayerSplitDegree];
+            for (int rank = 0; rank < allocators.Length; rank++) allocators[rank] = CreateLayerDeviceAllocator(rank);
+            _layerAllocators = allocators;
+        }
+        return _layerAllocators;
+    }
 
     protected IAllocator LayerAllocator(int layer) => LayerPlacement == null
         ? _allocator : _layerAllocators[LayerPlacement.LocalRank(layer)];

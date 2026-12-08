@@ -104,15 +104,14 @@ namespace TensorSharp.Models.MiniMaxH3Image
             contract.Apply(_family.DefaultRecipe);   // the structural checks a run makes
         }
 
-        /// <summary>The plug-ins the host published (TS_LORAS), the ones this model takes. Configuration mistakes are load
-        /// refusals (one line), not crashes.</summary>
+        /// <summary>The plug-ins of the load's options (the host's --lora, or TS_LORAS), the ones this model takes.
+        /// Configuration mistakes are load refusals (one line), not crashes.</summary>
         private void ApplyInheritedLoras()
         {
             try
             {
                 // TS_LORAS may also carry another family's plug-ins; the host names what this model skips.
-                var specs = LoraCliFlags.FromJson(Environment.GetEnvironmentVariable(LoraCliFlags.EnvironmentVariable))
-                    .Where(AcceptsLora).ToList();
+                var specs = DiffusionOptions.ReadLoras().Where(AcceptsLora).ToList();
                 if (specs.Count > 0) SetLoras(specs);
             }
             catch (Exception e) when (e is ArgumentException or System.Text.Json.JsonException or FormatException or

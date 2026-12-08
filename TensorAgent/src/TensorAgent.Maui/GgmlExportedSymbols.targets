@@ -21,7 +21,7 @@
     with SIGABRT inside load_aot_module, before any managed code runs. Measured on
     device.
 
-    Names carry no leading underscore: the linker adds one for -u. Native source export manifest; 388 symbols.
+    Names carry no leading underscore: the linker adds one for -u.
     Test-only exports (inside #if defined(TSG_GGML_TEST_HOOKS) or TSG_GGML_TEST_DIAGNOSTICS
     blocks) are left out: only the native test build compiles them, and a name listed here
     becomes a -u link root, so one the device archive lacks fails the Release link.
@@ -51,6 +51,7 @@
     <ReferenceNativeSymbol Include="TSGgml_Conv2dF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CopyDeviceCopyRanges" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CopyF32" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CopyResidentF32State" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CpuPoolThreads" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CpuRepacksWeights" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CrossEntropyLossBackwardF32" SymbolType="Function" />
@@ -68,11 +69,6 @@
     <ReferenceNativeSymbol Include="TSGgml_DequantizeToF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DeviceCopyCacheResidentBytes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DeviceMemoryInfo" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_DiffusionDecodeLayer" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_DiffusionLmHead" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_DiffusionLmHeadSample" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_DiffusionModelDecode" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_DiffusionPrefillAttentionF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DirectReadRegister" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DirectReadSupported" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DirectReadUnregister" SymbolType="Function" />
@@ -115,8 +111,9 @@
     <ReferenceNativeSymbol Include="TSGgml_EmbeddingLoad" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_EmbeddingTokenRows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_EnsureDeviceCopyFromHost" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_FlashAttnDecodeF32" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_FastConvQueuedOverride" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FlashAttnFallbackCount" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_FlashAttnSupported" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedActMulF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedActMulSplitF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedFFNActProjectQuantF32" SymbolType="Function" />
@@ -124,7 +121,6 @@
     <ReferenceNativeSymbol Include="TSGgml_FusedGemma4VisionBlockF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedGemma4VisionBlockF32PreciseCuda" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedGemma4VisionBlockF32PreciseMetal" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_FusedMatMulQuantAddF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedOutProjFFNQuantF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedOutProjNormRouterQuantF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedPleBlockQuantF32" SymbolType="Function" />
@@ -140,22 +136,6 @@
     <ReferenceNativeSymbol Include="TSGgml_Gemma4AudioConformerStackF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Gemma4AudioDepthwiseF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Gemma4AudioSscpF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4DraftStep" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4LayerPrefill" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4MoEGEGLUResidualF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4MoELayerDecode" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4MoEModelDecode" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4MoEModelDecodeBatched" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4MoEModelVerify" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4MoEReleaseVerifyTpGraphs" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4MoEResetDecodeCache" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4ModelDecode" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4ModelDecodeBatched" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4ModelVerify" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4ReleaseVerifyTpGraphs" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4ResetBatchedDecodeCache" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4ResetDecodeCache" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4ResetMoEBatchedDecodeCache" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Gemma4VisionStackF32PreciseCuda" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetActiveDevice" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetAsyncCompute" SymbolType="Function" />
@@ -166,6 +146,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GetLastError" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetMuseSparkCpuMoeScratchState" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetMuseSparkKv2DUploadPairs" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GetRowInvariantDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetRowsQuantF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetTensorParallelDegree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetVulkanDeviceCount" SymbolType="Function" />
@@ -198,35 +179,30 @@
     <ReferenceNativeSymbol Include="TSGgml_GlmTakeReclaimedSlots" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmVisionEncoderF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmVocabSize" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GptOssAttentionLayerPrefill" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GptOssInvalidateKvCache" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GptOssModelDecode" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GptOssModelDecodeBatched" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GptOssModelDecodeTP" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GptOssModelPrefill" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GptOssModelPrefillTP" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GptOssResetBatchedDecodeCache" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GptOssResetDecodeCache" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GptOssSyncKvCacheToHost" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphAlias" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphCausalMasks" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphCensus" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphCreate" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GraphCreateTp" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphEffect" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphFree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphFusedBegin" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphFusedEnd" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLeaf" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLeafIsResident" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GraphLeafSplit" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphMetalCausalMasksSupported" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphOp" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphSchemaHash" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphSchemaVersion" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphOutput" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphOverlapSteps" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphPreloadWeights" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphRun" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphRunRanked" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphShape" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphSupportsOverwrittenState" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphWideTokenProducts" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphWideTokenRoutes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphQ8Nvfp4Activations" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GreedyFullRows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HasBackendFailure" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HasResidentDeviceCopy" SymbolType="Function" />
@@ -237,6 +213,10 @@
     <ReferenceNativeSymbol Include="TSGgml_HostExpertIoStats" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostExpertIoUnregister" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostExpertRows" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostExpertRowsAct" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostExpertRowsOai" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphBackendFusions" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostExpertRowsReluSquared" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostReadBarrier" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostReadRows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_IndexReductionF32" SymbolType="Function" />
@@ -249,7 +229,6 @@
     <ReferenceNativeSymbol Include="TSGgml_IsMetalAvailable" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MiniMaxH3AudioVaeDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MiniMaxH3AudioVaeEncode" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_MiniMaxH3DitForward" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MiniMaxH3TextEncode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MiniMaxH3VideoVaeDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MiniMaxH3VideoVaeEncode" SymbolType="Function" />
@@ -284,10 +263,8 @@
     <ReferenceNativeSymbol Include="TSGgml_MiniMaxM3Ubatch" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MiniMaxM3VisionHeadF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MiniMaxM3VocabSize" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_MoEExpertsForwardF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoEExpertsSwiGLUForwardF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoEExpertsSwiGLUResidualF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_MoEFFNPrefillRouteScaledF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoEFFNPrefillSwiGLUQuantF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeHotTierRegister" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeHotTierRelease" SymbolType="Function" />
@@ -337,31 +314,21 @@
     <ReferenceNativeSymbol Include="TSGgml_MuseSparkTakeReclaimedSlots" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MuseSparkUbatch" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MuseSparkVocabSize" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_NemotronMamba2BatchedStepF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_NemotronMamba2DecodeClear" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_NemotronMamba2DecodeF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_NemotronMamba2DecodeReadState" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_NemotronMamba2PrefillClear" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_NemotronMamba2PrefillF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_NormF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_NormGradF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PagedAttentionForward" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_PagedAttentionForwardDevice" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_PagedAttentionForwardDeviceWithSinks" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_PagedAttentionForwardWithSinks" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_PleUvaCreate" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_PleUvaRelease" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PrefaultHostSpans" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PreloadQuantizedWeight" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_Q6GreedyScreenBytes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_Q6GreedyScreenPack" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Qwen21VisionEncoderF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Qwen35GdnDropTpGraphs" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Qwen35GdnLayerTP" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Qwen35VisionEncoderF32" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_Qwen35VisionEncoderMergedBatchF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Qwen35VisionEncoderMergedF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_QwenImage21Forward" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_QwenImage21ForwardTp" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_QwenImage21GetPrefixCacheInfo" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_QwenImage21ReleasePrefixCache" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_QwenImage21ReleasePrefixCaches" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_QwenImage21ResetForwardCache" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_QwenTeTrunk" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_QwenVaeAttention" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_QwenVaeRun" SymbolType="Function" />
@@ -370,7 +337,6 @@
     <ReferenceNativeSymbol Include="TSGgml_RegisterOffloadable" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RegisterPinnedHostBuffer" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReleaseFusedFfnTpGraphs" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_ReleaseFusedMatmulAddTpGraphs" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReleaseReuseComputeBuffers" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RoPEExF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RoPEExFreqFactorsF32" SymbolType="Function" />
@@ -384,6 +350,7 @@
     <ReferenceNativeSymbol Include="TSGgml_SetHostMoeThreads" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SetNativeEnvironmentVariable" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SetOffloadableBudget" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_SetRowInvariantDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SetVulkanDeviceIndex" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Shutdown" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SoftmaxF32" SymbolType="Function" />
@@ -408,11 +375,10 @@
     <ReferenceNativeSymbol Include="TSGgml_UnregisterPinnedHostBuffer" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_UploadHostBufferRanges" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_UploadToDeviceCopyRanges" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_WanDitForward" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_WanResetForwardCache" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_WanT5Encode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_WanVaeDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_WanVaeEncode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ZeroDeviceCopies" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_ZeroCachedCudaCopies" SymbolType="Function" />
   </ItemGroup>
 </Project>

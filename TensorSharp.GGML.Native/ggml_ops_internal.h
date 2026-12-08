@@ -273,6 +273,12 @@ namespace tsg
         // The sidecar must be released before backend replacement/teardown.
         ggml_backend_t spark_float32_backend = nullptr;
         std::mutex spark_float32_mutex;
+        // Inkling 2's fused-op backend over this rank's ggml-cuda backend (made at its first use; null where it cannot
+        // be made, and not asked again until the backend is released). One per rank, released with the backend as the
+        // Spark sidecar is: a layer split runs each stage's graphs on its own rank's backend.
+        ggml_backend_t inkling_fused_backend = nullptr;
+        bool inkling_fused_made = false;
+        std::mutex inkling_fused_mutex;
         // Index into the ggml device list this slot was initialized from
         // (== the CUDA/Vulkan ordinal). -1 until initialized.
         int device_index = -1;
@@ -398,6 +404,19 @@ namespace tsg
         return base != nullptr ? static_cast<char*>(base) + entry.offset : nullptr;
     }
 
+    // --diffusion-products int8 on ggml_metal keeps a weight's int8 rows by the weight's data address (tsg_metal_w8a8.h):
+    // a device copy (or zero-copy wrap) about to be freed drops the rows kept for weights inside it.
+#if defined(TSG_GGML_USE_METAL)
+    void metal_wide_int8_forget_range(const void* base, std::size_t bytes);
+#else
+    inline void metal_wide_int8_forget_range(const void*, std::size_t) {}
+#endif
+    inline void note_device_copy_freeing(ggml_backend_buffer_t buffer)
+    {
+        if (buffer != nullptr)
+            metal_wide_int8_forget_range(ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
+    }
+
     // Free a host-cache entry's buffer, or drop its share of a shared one (the
     // last share frees it). Caller holds host_buffer_cache_mutex.
     inline void release_cached_buffer_locked(CachedHostBuffer& entry)
@@ -410,11 +429,15 @@ namespace tsg
             if (--shared->second <= 0)
             {
                 g_shared_buffer_refs.erase(shared);
+                note_device_copy_freeing(entry.buffer);
                 ggml_backend_buffer_free(entry.buffer);
             }
         }
         else
+        {
+            note_device_copy_freeing(entry.buffer);
             ggml_backend_buffer_free(entry.buffer);
+        }
         entry.buffer = nullptr;
     }
 
@@ -854,6 +877,9 @@ namespace tsg
     // The TP communicator mutex serializes these calls and teardown.
     int tp_cuda_allreduce_f32(ggml_backend_t* backends, ggml_tensor** tensors, int count);
     void tp_cuda_allreduce_f32_free();
+    // TensorSharp's exact F32 all-reduce over peer memory (no NCCL): 1 summed, 0 not usable here (nothing queued), -1 failed.
+    int tp_p2p_allreduce_f32(ggml_backend_t* backends, ggml_tensor** tensors, int count);
+    void tp_p2p_allreduce_free();
 
     // Behavioural check that peer copies between the given devices actually
     // deliver data (some hosts advertise P2P that never completes). 1 = ok,
@@ -938,8 +964,15 @@ namespace tsg
         const float* gate_bias = nullptr;
         const float* up_bias = nullptr;
         const float* down_bias = nullptr;
+        // The SwiGLU projections' outer scales in original expert order, one vector per stack.
+        std::array<const float*, 3> expert_scales{};
+
+        bool has_expert_scales() const { return expert_scales[0] || expert_scales[1] || expert_scales[2]; }
 
         int activation = 0;          // tsg MoE activation enum (see moe_ffn_host_experts)
+        // activation 3 only (relu(up)^2, the up projection in the gate slot): each route's scale of its up product,
+        // applied before the square (F32 [n_used, seq], read back with the weights; Nemotron-H's NVFP4 experts). Null: none.
+        ggml_tensor* up_scales = nullptr;
         float oai_alpha = 1.702f;
         float oai_limit = 7.0f;
         // activation 0 only: > 0 clamps before silu(gate) * up as DeepSeek V4.1 does
@@ -950,6 +983,7 @@ namespace tsg
         int n_used = 0;
         int seq_len = 1;             // 1 for autoregressive decode, C for DiffusionGemma blocks
         bool independent_decode_rows = false; // preserve scalar expert arithmetic in a decode batch
+        bool q8_nvfp4_activations = false;
         int hidden = 0;
         int n_ff = 0;
 
@@ -981,6 +1015,8 @@ namespace tsg
         struct MoeHotTier* hot_tier = nullptr;
         ggml_tensor* hot_slot = nullptr;
         ggml_tensor* hot_weight = nullptr;
+        ggml_tensor* hot_scales = nullptr; // F32 [1, slots, 3], outer scales in current slot order
+        std::array<ggml_tensor*, 3> hot_scale_views{};
         // Verify-width overlap (host_moe_build_hot_part with overlap_routes > 0):
         // up to hot_b window misses a row are read in the background while the
         // accelerator computes the routes it already holds, and computed after a
@@ -1009,8 +1045,9 @@ namespace tsg
 
         // A device operation in place of host experts (no host work, no transfers): the cut follows the last of
         // device_inputs in graph order, and device_op encodes its work on the accelerator's queue right after that
-        // segment is submitted, before the next one, which reads what it writes (ggml_ops_qwen4exp.cpp's prompt GDN
-        // layers on TensorSharp's Metal kernels). False with set_last_error on a failure.
+        // segment is submitted, before the next one, which reads what it writes (the graph builder's prompt-width GDN,
+        // hyper-connection and selected-attention operations on TensorSharp's Metal kernels). False with set_last_error on
+        // a failure.
         std::function<bool(ggml_backend_t)> device_op;
         const char* device_name = "device op";   // what TS_GGML_NODE_PROFILE's prompt-pass report calls it
         std::vector<ggml_tensor*> device_inputs;
@@ -1162,6 +1199,9 @@ namespace tsg
     {
         // Optional TensorSharp wrapper sharing this rank's underlying device stream.
         ggml_backend_t backend = nullptr;
+        // The device this plan runs on, or -1 for its rank index. A ranked run's plans are one group's: consecutive
+        // devices from plans[0]'s (a hybrid placement's stage of devices [first, first + ranks) inside the context).
+        int device = -1;
         // Some upstream device collectives compress large F32 tensors to BF16.
         // Precision-sensitive graph families require exact F32 transport instead.
         bool allreduce_f32 = false;
@@ -1192,6 +1232,7 @@ namespace tsg
         void clear()
         {
             backend = nullptr;
+            device = -1;
             allreduce_f32 = false;
             graph = nullptr;
             seg_end.clear();
@@ -1213,8 +1254,11 @@ namespace tsg
     // the builder did not emit.
     bool tp_plan_segments(TpRankPlan& plan, const std::vector<ggml_tensor*>& boundary);
 
-    // Run one segmented graph per rank. `plans[r]` must describe rank r and all
-    // ranks must agree on the segment count. Returns false (with the last error
+    // Run one segmented graph per rank. `plans[r]` must describe rank r of the
+    // group (device plans[0]->device + r, or rank r of the context when the
+    // plans carry no device) and all ranks must agree on the segment count. A
+    // group of devices other than the context's whole set reduces through host
+    // staging: the context's collective spans all of its devices. Returns false (with the last error
     // set) when a submission or a collective fails.
     /// Cross-node AllReduce hook: sums `data` element-wise across every node
     /// of the cluster and leaves the result in place on all of them. Returns
@@ -1278,7 +1322,14 @@ namespace tsg
         // experts are never left resident either way). False under tensor
         // parallelism, which needs the single host evaluation over the unsharded
         // stack. See moe_offload_stream_batch_threshold.
-        bool allow_device_stream = true);
+        bool allow_device_stream = true,
+        // activation 3 only: each route's scale of its up product before the
+        // square, F32 [seq_len, n_used] as routing_weights; null for none.
+        const float* route_up_scales = nullptr,
+        const std::array<const float*, 3>& expert_scales = {}, bool q8_nvfp4_activations = false);
+
+    ggml_tensor* apply_moe_expert_scale(ggml_context* ctx, ggml_tensor* product,
+        ggml_tensor* scales, ggml_tensor* ids);
 
     // ------------------------------------------------------------------
     // Host page-locking for the streamed-expert path (see ggml_ops_host_pin.cu)
@@ -1415,6 +1466,10 @@ namespace tsg
         bool (*wants)(const ggml_tensor* node, void* ctx) = nullptr;
         bool (*run)(ggml_tensor* node, void* ctx) = nullptr;
         void* ctx = nullptr;
+        // run encodes its work on the backend's own queue behind what is already submitted (ggml-metal: the queue and the
+        // buffers' hazard tracking order it): the stretches between offloaded nodes are then submitted without a wait and
+        // nothing waits before run. The caller synchronizes, and waits for run's own work, when the graph is done.
+        bool queued = false;
     };
     // A GGML_OP_FLASH_ATTN_EXT node on cuDNN's fused SDPA (ggml_cuda with cuDNN; see
     // ggml_ops_minimax_h3.cpp): whether cuDNN can take the node (F32 Q, F16 K/V, no
@@ -1451,7 +1506,10 @@ namespace tsg
     // Upstream CONV_2D uses op_params[0..6]. TensorSharp's vendor dispatch
     // reserves the next word to prohibit reduced-precision conversion.
     constexpr int k_conv_full_precision_param = 7;
-    ggml_status graph_compute_fast_conv(ggml_cgraph* graph, const char* tag);
+    // With `queued` on ggml_metal (the graph builder's programs: MiniMax-H3-Image's VAE encoder), the stretches and the
+    // convolutions are submitted without a wait between them and the graph is waited for once at its end (unprofiled runs;
+    // TS_MPS_CONV_QUEUED=0 keeps the synchronous loop). The same kernels over the same operands either way.
+    ggml_status graph_compute_fast_conv(ggml_cgraph* graph, const char* tag, bool queued = false);
 
     // ------------------------------------------------------------------
     // Whole-model kernel phase timer (TS_GGML_PHASE_TIMING)
@@ -1514,9 +1572,9 @@ namespace tsg
 
     // Execute `graph` as the alternating accelerator/host sequence described
     // above. `seg_end` must come from host_moe_build_segment_ends. `backend`
-    // runs the accelerator segments; null means g_backend. A kernel that
-    // computes its graph on a wrapper backend (the qwen4exp span's precise
-    // CUDA backend) passes that one, so the slices see the same kernels.
+    // runs the accelerator segments; null means g_backend. A graph computed on
+    // a wrapper backend (the graph builder's graph_backend) passes that one, so
+    // the slices see the same kernels.
     bool host_moe_execute_segments(
         ggml_cgraph* graph,
         const std::vector<HostMoeSegment>& segments,
@@ -1553,8 +1611,11 @@ namespace tsg
     // (seq_len > 1, biases, fused gate_up, another activation, a type without
     // CPU dot traits); the caller then keeps the graph path. TS_HOST_MOE_DECODE=0
     // turns it off for A/B runs.
+    // Activation 3 (relu(s up)^2 over one projection, the up rows in the gate slot): `up_scales` holds each
+    // route's s ([seq_len, n_used] as weights), null for 1.
     bool host_moe_decode_experts(const HostMoeSegment& hm, const float* x, const std::int32_t* ids,
-                                 const float* weights, float* out, const std::uint8_t* skip = nullptr);
+                                 const float* weights, float* out, const std::uint8_t* skip = nullptr,
+                                 const float* up_scales = nullptr);
     // Bounded independent decode rows (1..8), one team dispatch per layer.
     // Dot products and expert summation order remain identical to solo decode.
     // Unsupported input returns false without writing any output row.
@@ -1570,7 +1631,7 @@ namespace tsg
     };
     bool host_moe_decode_experts_rows(const HostMoeSegment& hm, const float* x, const std::int32_t* ids,
                                      const float* weights, float* out, const std::uint8_t* skip = nullptr,
-                                     const HostMoePrefetch* ahead = nullptr);
+                                     const HostMoePrefetch* ahead = nullptr, const float* up_scales = nullptr);
     void prefetch_mapped_ranges(const std::uint8_t* base,
                                const std::vector<std::pair<std::size_t, std::size_t>>& ranges);
     void host_moe_decode_release();
@@ -1612,6 +1673,8 @@ namespace tsg
     // Free the cached reuse buffer (called from TSGgml_Shutdown).
     void free_reuse_compute_buffer();
 
+    // Free the active rank's fused-op sidecars (the Spark F32 backend and Inkling 2's fused-op backend) before its backend
+    // is replaced or freed; the plural form frees every rank's.
     void free_spark_float32_backend();
     void free_spark_float32_backends();
 
@@ -1827,6 +1890,7 @@ namespace tsg
 
     // Free the cached reuse gallocr (called from TSGgml_Shutdown / backend reset).
     void free_reuse_gallocr();
+    long long release_moe_stream_gallocr();
     // Free every thread's cached prefill-attention and paged-attention sessions
     // (defined in ggml_ops_norm_attn.cpp and ggml_ops_paged_attention.cpp; called
     // from TSGgml_ClearHostBufferCache and TSGgml_Shutdown so their CUDA buffers
@@ -1947,9 +2011,6 @@ namespace tsg
         }
         bool still_bound() const { return held && epoch == cached_buffer_epoch(); }
     };
-    // Retire Qwen-Image-2.1 graphs before an immutable weight is changed/freed.
-    void qwen_image21_invalidate_weight(const void* data);
-
     // The host memory one owner releases (TSGgml_ReleaseHostRanges): a model's GGUF mappings, its memory pool's blocks,
     // buffers it allocated. Spans [begin, end), sorted and merged, so contains() is a binary search.
     struct HostRanges
@@ -1980,7 +2041,6 @@ namespace tsg
         }
     };
     // Per-module halves of TSGgml_ReleaseHostRanges: drop what each keeps keyed inside the ranges.
-    void qwen_image21_invalidate_ranges(const HostRanges& ranges);
     void moe_hot_tier_drop_ranges(const HostRanges& ranges);
 
     // allow_unified_weight: when true the prefers_device_local_cache gate is
@@ -1992,9 +2052,6 @@ namespace tsg
         void* data, std::size_t bytes, bool cacheable,
         ggml_backend_buffer_t& out_buffer,
         bool allow_unified_weight = false);
-
-    bool try_peek_cached_device_copy(const void* data, std::size_t bytes,
-                                     ggml_backend_buffer_t& out_buffer, void*& out_addr);
 
     // THE KEY, AND THE CALLER'S DUTY. A cached device copy (and its initialised
     // flag and bound address) is keyed by the address of the host bytes and their

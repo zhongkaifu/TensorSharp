@@ -151,6 +151,36 @@
       ]
     },
     {
+      "id": "qwen3vl",
+      "aliases": [
+        "qwen3vl",
+        "qwen3vlmoe"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "layout": "dense_or_moe",
+      "notes": "Qwen3-VL dense and MoE on the shared decoder runtime (DeepStack, interleaved M-RoPE); the model's mmproj is required for media.",
+      "source_evidence": [
+        "TensorSharp.Models/Models/Qwen3VL/Qwen3VLArchitecture.cs",
+        "docs/models/qwen3vl.md"
+      ],
+      "configuration_status": "missing_preset",
+      "gap_reason": "No config/ preset ships for this family yet; it runs from --model with the flags in its model doc, so no regression preset can plan it.",
+      "presets": []
+    },
+    {
       "id": "qwen4exp",
       "aliases": [
         "qwen4exp"
@@ -169,19 +199,82 @@
         "video"
       ],
       "layout": "moe",
-      "notes": "MLX refused. The MTP shared head runs on every served backend's runtime; f16/f32 KV only; cpu is a correctness path. No automatic disk-offload capacity claim.",
+      "notes": "MLX refused. The MTP shared head runs on every served backend's runtime; f16/f32 KV only; cpu is a correctness path. No automatic disk-offload capacity claim. Qwen4-35B-A3B (config/qwen4-35b-a3b*.json) is this architecture too.",
       "source_evidence": [
         "TensorSharp.Models/Models/Qwen4Exp/Qwen4ExpArchitecture.cs",
         "docs/models/qwen38-flash-next.md"
       ],
       "configuration_status": "configured",
       "presets": [
+        "agent-qwen4-35b-a3b",
         "qwen3.8-flash-next",
         "qwen3.8-flash-next-cuda",
         "qwen3.8-flash-next-iq1_m",
         "qwen3.8-flash-next-mtp",
-        "qwen3.8-flash-next-ud-q2_k_xl"
+        "qwen3.8-flash-next-ud-q2_k_xl",
+        "qwen4-35b-a3b",
+        "qwen4-35b-a3b-cuda",
+        "qwen4-35b-a3b-cuda-plain-decode",
+        "qwen4-35b-a3b-cuda-plain-c1",
+        "qwen4-35b-a3b-cuda-dflash2",
+        "qwen4-35b-a3b-cuda-dflash2-long-context",
+        "qwen4-35b-a3b-blackwell-nvfp4",
+        "qwen4-35b-a3b-blackwell-long-context",
+        "qwen4-35b-a3b-metal-concurrency",
+        "qwen4-35b-a3b-metal-256k"
       ]
+    },
+    {
+      "id": "inkling2",
+      "aliases": [
+        "inkling2",
+        "inkling2_loop"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "mlx"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "layout": "moe",
+      "notes": "Looped mixture of experts on the shared runtime: whole-forward graphs on one device; --tp, --layer-split and expert offload are declared gaps.",
+      "source_evidence": [
+        "TensorSharp.Models/Models/Inkling2/Inkling2Architecture.cs",
+        "docs/design/inkling2-on-shared-runtime.md"
+      ],
+      "configuration_status": "missing_preset",
+      "gap_reason": "No config/ preset ships for this family yet; it runs from --model with the flags in its design doc, so no regression preset can plan it.",
+      "presets": []
+    },
+    {
+      "id": "raon1nano",
+      "aliases": [
+        "raon1nano"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "layout": "dense",
+      "notes": "KRAFTON Raon-1 nano on the shared decoder runtime as whole-forward graphs; --layer-split on ggml_cuda and ggml_vulkan, --tp a declared gap.",
+      "source_evidence": [
+        "TensorSharp.Models/Models/Raon/RaonArchitecture.cs",
+        "docs/models/raon.md"
+      ],
+      "configuration_status": "missing_preset",
+      "gap_reason": "No config/ preset ships for this family yet; it runs from --model with the flags in its model doc, so no regression preset can plan it.",
+      "presets": []
     },
     {
       "id": "gptoss",
@@ -264,9 +357,9 @@
       "layout": "dense",
       "notes": "Only Qwen-Image 2.1; earlier models refused. Direct CUDA/MLX refused. Requires dedicated VAE and Qwen3-VL encoder.",
       "source_evidence": [
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md",
-        "TensorSharp.Models/Models/QwenImage/QwenImageArchitecture.cs"
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21Architecture.cs"
       ],
       "configuration_status": "configured",
       "presets": [
@@ -378,6 +471,9 @@
       ],
       "configuration_status": "configured",
       "presets": [
+        "lora-wan-2.2-i2v-a14b-lightning-high",
+        "lora-wan-2.2-i2v-a14b-lightning-low",
+        "lora-wan-2.2-ti2v-5b-turbo",
         "wan-video-i2v-a14b",
         "wan-video-ti2v-5b-turbo",
         "wan-video-ti2v-5b"
@@ -1061,6 +1157,55 @@
         "docs/models/qwen35.md"
       ],
       "layout": "moe",
+      "notes": [
+        "Privileged host settings are never replayed automatically; use isolated fixture tools. Existing absolute skills/model defaults need explicit overrides."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "agent-qwen4-35b-a3b",
+      "config": "config/agent-qwen4-35b-a3b.json",
+      "kind": "agent",
+      "family": "qwen4exp",
+      "modalities": [
+        "text"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "cli_thinking",
+        "cli_tools",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured",
+        "server_tools",
+        "server_agents"
+      ],
+      "source_evidence": [
+        "config/agent-qwen4-35b-a3b.json",
+        "TensorSharp.Models/Models/Qwen4Exp/Qwen4ExpArchitecture.cs",
+        "TensorSharp.Models/Models/Qwen4Exp/Runtime/Qwen4ExpRuntimeModel.cs",
+        "eng/validation/qwen4/README.md"
+      ],
+      "layout": "moe",
+      "file_sizes": {
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": 24719106144,
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": 11520258240,
+        "dflash2-Qwen4-35B-A3B-Q8_0.gguf": 431124512
+      },
       "notes": [
         "Privileged host settings are never replayed automatically; use isolated fixture tools. Existing absolute skills/model defaults need explicit overrides."
       ],
@@ -2282,7 +2427,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-anime-consistency.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2311,7 +2456,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-casual-phone.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2340,7 +2485,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-detail-enhancer.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2369,7 +2514,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-film-stills.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2398,7 +2543,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-fix.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2427,7 +2572,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-fun-acc-4step.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2456,7 +2601,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-grainscape.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2485,7 +2630,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-natural-exposure.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2514,7 +2659,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-object-mover.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2543,7 +2688,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-object-remover.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2572,7 +2717,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-pruna-5step.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2601,7 +2746,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-pruna-8step.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2630,7 +2775,7 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-viggle-turbo.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
@@ -2659,12 +2804,105 @@
       ],
       "source_evidence": [
         "config/lora/qwen-image-2.1-voxel-style.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md"
       ],
       "layout": "dense",
       "requires_configs": [
         "config/qwen-image-2.1.json"
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "lora-wan-2.2-i2v-a14b-lightning-high",
+      "config": "config/lora/wan-2.2-i2v-a14b-lightning-high.json",
+      "kind": "plugin",
+      "family": "wan",
+      "modalities": [
+        "adapter"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda"
+      ],
+      "scenarios": [
+        "lora"
+      ],
+      "source_evidence": [
+        "config/lora/wan-2.2-i2v-a14b-lightning-high.json",
+        "TensorSharp.Models/Models/WanVideo/WanLoraSet.cs",
+        "docs/models/wan.md",
+        "TensorAgent/src/TensorAgent.Core/Catalog/LoraCatalog.cs"
+      ],
+      "layout": "dense_or_two_expert",
+      "notes": [
+        "Adapts the base Wan2.2-I2V-A14B experts (QuantStack Q4_K_M HighNoise/LowNoise); pass both halves. config/wan-video-i2v-a14b.json loads jayn7's merged lightx2v pair, a different 4-step distillation, and takes no Lightning."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "lora-wan-2.2-i2v-a14b-lightning-low",
+      "config": "config/lora/wan-2.2-i2v-a14b-lightning-low.json",
+      "kind": "plugin",
+      "family": "wan",
+      "modalities": [
+        "adapter"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda"
+      ],
+      "scenarios": [
+        "lora"
+      ],
+      "source_evidence": [
+        "config/lora/wan-2.2-i2v-a14b-lightning-low.json",
+        "TensorSharp.Models/Models/WanVideo/WanLoraSet.cs",
+        "docs/models/wan.md",
+        "TensorAgent/src/TensorAgent.Core/Catalog/LoraCatalog.cs"
+      ],
+      "layout": "dense_or_two_expert",
+      "notes": [
+        "Adapts the base Wan2.2-I2V-A14B experts (QuantStack Q4_K_M HighNoise/LowNoise); pass both halves. config/wan-video-i2v-a14b.json loads jayn7's merged lightx2v pair, a different 4-step distillation, and takes no Lightning."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "lora-wan-2.2-ti2v-5b-turbo",
+      "config": "config/lora/wan-2.2-ti2v-5b-turbo.json",
+      "kind": "plugin",
+      "family": "wan",
+      "modalities": [
+        "adapter"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda"
+      ],
+      "scenarios": [
+        "lora"
+      ],
+      "source_evidence": [
+        "config/lora/wan-2.2-ti2v-5b-turbo.json",
+        "TensorSharp.Models/Models/WanVideo/WanLoraSet.cs",
+        "docs/models/wan.md",
+        "TensorAgent/src/TensorAgent.Core/Catalog/LoraCatalog.cs"
+      ],
+      "layout": "dense_or_two_expert",
+      "requires_configs": [
+        "config/wan-video-ti2v-5b.json"
       ],
       "status": "configured"
     },
@@ -3374,7 +3612,7 @@
       ],
       "source_evidence": [
         "config/qwen-image-2.1-turbo.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md",
         "TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.cs"
       ],
@@ -3412,7 +3650,7 @@
       ],
       "source_evidence": [
         "config/qwen-image-2.1.json",
-        "TensorSharp.Models/Models/QwenImage/QwenImageModel.cs",
+        "TensorSharp.Models/Models/QwenImage21/QwenImage21DiffusionModel.cs",
         "docs/models/qwenimage21.md",
         "TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.cs"
       ],
@@ -4060,6 +4298,279 @@
         "MLX is refused by this architecture. Direct cuda is not automatically qualified for this quant: CudaMoe does not decode IQ1_M expert tensors and metadata-only verification does not reveal this mixed checkpoint's tensor layouts. Qualify those layouts before expanding this preset's backend matrix.",
         "Optional matching BF16 projector is required for image/video fixtures. No learned draft or offload policy is enabled by this config."
       ]
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "config": "config/qwen4-35b-a3b.json",
+      "kind": "text",
+      "family": "qwen4exp",
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "cli_thinking",
+        "cli_tools",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured",
+        "server_tools",
+        "cli_image"
+      ],
+      "source_evidence": [
+        "config/qwen4-35b-a3b.json",
+        "TensorSharp.Models/Models/Qwen4Exp/Qwen4ExpArchitecture.cs",
+        "TensorSharp.Models/Models/Qwen4Exp/Runtime/Qwen4ExpRuntimeModel.cs",
+        "eng/validation/qwen4/README.md",
+        "TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Qwen4.cs"
+      ],
+      "layout": "moe",
+      "file_sizes": {
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": 24719106144,
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": 11520258240,
+        "mmproj-F16.gguf": 899283200,
+        "dflash2-Qwen4-35B-A3B-Q8_0.gguf": 431124512
+      },
+      "notes": [
+        "unsloth UD-Q4_K_XL (pinned 85a51187), two shards: the trunk and the 11.5 GB per-layer-input n-gram table the engine reads row by row on the host. The Apple Silicon preset and TensorAgent's qwen4-35b-a3b-q4kxl entry (48 GB tier); M5 Pro 48 GB, 2026-12-04: decode 54-56 tok/s after 512 prompt tokens, 4K TTFT 2.4-2.5 s. Files verified by size and sha256 against the publisher's API."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-blackwell-nvfp4",
+      "config": "config/local/qwen4-35b-a3b-blackwell-nvfp4.json",
+      "kind": "text",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-blackwell-nvfp4.json",
+        "docs/models/qwen4.md",
+        "TensorSharp.Models/Models/Qwen4Exp/Qwen4HuggingFaceCheckpoint.cs"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Linux Blackwell short-concurrency preset. The operator supplies a local RadixArk ModelOpt NVFP4 snapshot directory via TENSORSHARP_QWEN4_SNAPSHOT. The regression runner has no artifact manifest for this external snapshot."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-blackwell-long-context",
+      "config": "config/local/qwen4-35b-a3b-blackwell-long-context.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "requires_configs": ["config/local/qwen4-35b-a3b-blackwell-nvfp4.json"],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-blackwell-nvfp4.json",
+        "config/local/qwen4-35b-a3b-blackwell-long-context.json",
+        "eng/validation/qwen4/long_context_vm.sh"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Load after the Blackwell NVFP4 checkpoint preset for single-stream long-context inference. The checkpoint is supplied locally."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-metal-concurrency",
+      "config": "config/local/qwen4-35b-a3b-metal-concurrency.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_metal"],
+      "scenarios": [],
+      "requires_configs": ["config/qwen4-35b-a3b.json"],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-metal-concurrency.json",
+        "docs/models/qwen4.md",
+        "eng/validation/qwen4/run_lane.py"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Apply after the Qwen4 UD-Q4_K_XL model preset. The M5 Pro 48 GB F16 KV measurement covered 16 concurrent requests with 534 input tokens and 128 output tokens per request across three rounds.",
+        "The inventory records the profile without scheduling automatic model qualification."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-metal-256k",
+      "config": "config/local/qwen4-35b-a3b-metal-256k.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_metal"],
+      "scenarios": [],
+      "requires_configs": ["config/qwen4-35b-a3b.json"],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-metal-256k.json",
+        "docs/models/qwen4.md",
+        "eng/validation/qwen4/long_context.py"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Apply after the Qwen4 UD-Q4_K_XL model preset for a single 256K input request. The M5 Pro 48 GB F16 KV run completed throughput and retrieval with 256-token prefill chunks, a 1 GB host expert cache, and no page locking for that cache.",
+        "The inventory records the profile without scheduling automatic model qualification."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-cuda",
+      "config": "config/qwen4-35b-a3b-cuda.json",
+      "kind": "text",
+      "family": "qwen4exp",
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "backends": [
+        "ggml_cuda"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "cli_thinking",
+        "cli_tools",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured",
+        "server_tools",
+        "cli_image"
+      ],
+      "source_evidence": [
+        "config/qwen4-35b-a3b-cuda.json",
+        "TensorSharp.Models/Models/Qwen4Exp/Qwen4ExpArchitecture.cs",
+        "TensorSharp.Models/Models/Qwen4Exp/Runtime/Qwen4ExpRuntimeModel.cs",
+        "eng/validation/qwen4/README.md"
+      ],
+      "layout": "moe",
+      "file_sizes": {
+        "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": 20516282464,
+        "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf": 11520258240,
+        "mmproj-F16.gguf": 899283200
+      },
+      "notes": [
+        "unsloth UD-IQ4_XS (pinned 85a51187), every expert on one 24 GB GPU. RTX A5000, 2026-12-04: decode 104 tok/s after 512 prompt tokens, 465 tok/s for 16 streams in all; files of the same sizes downloaded from main the day before."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-cuda-plain-decode",
+      "config": "config/local/qwen4-35b-a3b-cuda-plain-decode.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "requires_configs": ["config/qwen4-35b-a3b-cuda.json"],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-cuda-plain-decode.json",
+        "docs/models/qwen4.md",
+        "eng/validation/qwen4/long_context.py"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Apply after the Qwen4 CUDA model preset for ordinary GGUF text decode. The overlay enables packed projections, shared-expert overlap, and shape-specific SM120 projection and routed-expert kernels.",
+        "The inventory records the profile without scheduling automatic model qualification."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-cuda-plain-c1",
+      "config": "config/local/qwen4-35b-a3b-cuda-plain-c1.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "requires_configs": [
+        "config/qwen4-35b-a3b-cuda.json",
+        "config/local/qwen4-35b-a3b-cuda-plain-decode.json"
+      ],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-cuda-plain-c1.json",
+        "docs/models/qwen4.md",
+        "InferenceWeb.Tests/ConfigFileArgsTests.cs"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Fused shared-expert gating, stable QSA selection on CCCL 3.2.0, and optional Q6_K output screening for greedy text decode on a single SM120 device. Screening uses about 217 MiB more weight memory.",
+        "The inventory records the profile without scheduling automatic model qualification."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-cuda-dflash2",
+      "config": "config/local/qwen4-35b-a3b-cuda-dflash2.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "requires_configs": ["config/qwen4-35b-a3b-cuda.json"],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-cuda-dflash2.json",
+        "config/regression/source-pins.json",
+        "docs/models/qwen4.md"
+      ],
+      "layout": "moe",
+      "file_sizes": {
+        "dflash2-Qwen4-35B-A3B-Q8_0.gguf": 431124512
+      },
+      "notes": [
+        "Apply after the Qwen4 UD-IQ4_XS CUDA preset. The optional DFlash2 companion enables speculative decoding with continuous batching and the scheduler's usual admission limits.",
+        "The inventory records the profile without scheduling automatic model qualification."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "qwen4-35b-a3b-cuda-dflash2-long-context",
+      "config": "config/local/qwen4-35b-a3b-cuda-dflash2-long-context.json",
+      "kind": "overlay",
+      "family": "qwen4exp",
+      "modalities": ["text"],
+      "backends": ["ggml_cuda"],
+      "scenarios": [],
+      "requires_configs": [
+        "config/qwen4-35b-a3b-cuda.json",
+        "config/local/qwen4-35b-a3b-cuda-dflash2.json"
+      ],
+      "source_evidence": [
+        "config/local/qwen4-35b-a3b-cuda-dflash2-long-context.json",
+        "InferenceWeb.Tests/ConfigFileArgsTests.cs",
+        "eng/validation/qwen4/long_context.py"
+      ],
+      "layout": "moe",
+      "notes": [
+        "Apply after the Qwen4 CUDA preset and DFlash2 overlay for long single-stream text requests with F16 KV.",
+        "The sparse prefill options were measured with 64K prompts on an RTX PRO 4000 Blackwell 24 GB. The inventory records the profile without scheduling automatic model qualification."
+      ],
+      "status": "configured"
     },
     {
       "id": "server-basic",
@@ -5125,7 +5636,7 @@
         "eng/regression/speculation.py",
         "benchmarks/AgentTurnBench/Program.cs",
         "eng/validation/validate-speculative-rows.py",
-        "TensorSharp.Models/Models/Gemma4/Gemma4Model.Speculative.cs",
+        "TensorSharp.Models/SharedDecoder/StandardDecoderModel.Speculative.cs",
         "TensorSharp.Models/Models/MuseSpark/MuseSparkModel.Speculative.cs",
         "TensorSharp.Models/Models/MiniMaxM3/MiniMaxM3Model.Speculative.cs"
       ],

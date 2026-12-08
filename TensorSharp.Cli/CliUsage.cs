@@ -57,9 +57,8 @@ namespace TensorSharp.Cli
             ("Model and prompt input", new[]
             {
                 new OptionHelp("--model <path>",
-                    "GGUF model to load. Required for every mode except --list-gpus and --test-templates. " +
-                    "Quantized (e.g. Q8_0, Q4_K_M) and F16/BF16 GGUFs are supported; the architecture is read " +
-                    "from the file. Default: none.",
+                    "GGUF model or a local Qwen4 Hugging Face safetensors snapshot. " +
+                    "Required for every mode except --list-gpus and --test-templates. Default: none.",
                     "--model gemma-4-E4B-it-Q8_0.gguf"),
                 new OptionHelp("--input <file>",
                     "UTF-8 text file with the prompt. Default: a built-in demo prompt (\"What is 1+1?\"); when an " +
@@ -165,8 +164,11 @@ namespace TensorSharp.Cli
                     "where a package comes from (--index-url, " +
                     "-i, --find-links, --registry, a URL requirement) is refused by name, and so is an " +
                     "installer the host cannot perform (gem, cargo); -r requirements.txt is read and each " +
-                    "line validated. Only prebuilt wheels are installed and install scripts never run " +
-                    "(pip --only-binary=:all:, npm --ignore-scripts). Also what lets a skill script's missing " +
+                    "line validated. npm install scripts never run (--ignore-scripts). pip installs prebuilt wheels; " +
+                    "only on macOS, where the install's sandbox confines writes and holds the network to the " +
+                    "package index, does it also build a pure-Python package that publishes no wheel " +
+                    "(--prefer-binary, every compiler variable pointed at `false`); elsewhere --only-binary=:all:. " +
+                    "Also what lets a skill script's missing " +
                     "dependency be installed automatically instead of just failing. Requires --code-exec. " +
                     "Default: off (TS_CODE_EXEC_ALLOW_INSTALL env var overrides).",
                     "--code-exec --code-exec-allow-install"),
@@ -473,10 +475,10 @@ namespace TensorSharp.Cli
                     "proposing what followed, so it is strong on summarizing, editing, translating, repetitive " +
                     "structured output and agentic loops, where the answer quotes the prompt. It still needs a " +
                     "model that can verify a draft window in one pass: the Qwen 3.5 family, Gemma 4, GLM-5.x, " +
-                    "Muse-Glimmer and Qwen 3.8 Flash Next take it without a drafter (Gemma 4 on the ggml_* and cuda " +
+                    "Muse-Glimmer, Nemotron-H and Qwen 3.8 Flash Next take it without a drafter (Gemma 4 on the ggml_* and cuda " +
                     "backends, Qwen 3.8 Flash Next on ggml_* only); DeepSeek V4 / V4.1 only " +
                     "with their drafter loaded; GPT-OSS, Mistral 3 and " +
-                    "Hunyuan Dense have no speculative path, and Nemotron-H refuses every speculator - those " +
+                    "Hunyuan Dense have no speculative path - those " +
                     "decode without speculation. Env: TS_SPEC_TYPE.",
                     "--spec --spec-type ngram --spec-draft 8"),
                 new OptionHelp("--spec-draft <N>",
@@ -576,6 +578,15 @@ namespace TensorSharp.Cli
                     "overrides).",
                     "--kv-cache-dtype q8_0"),
             }),
+            ("NVFP4 models", new[]
+            {
+                new OptionHelp(TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " <a>",
+                    "Activations of an NVFP4 model's prompt-row products: fp4 (the default, as llama.cpp: W4A4 on the FP4 " +
+                    "tensor cores of CC 12.x GPUs) or q8 (W4A8: 8-bit activations, the default decode precision, with lower perplexity and " +
+                    "slower prompts). Takes effect on CC 12.x GPUs with --backend cuda and ggml_cuda; elsewhere prompt rows " +
+                    "use 8-bit activations either way. Default: fp4.",
+                    TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " q8"),
+            }),
             ("Prompt attention (--backend cuda)", new[]
             {
                 new OptionHelp(TensorSharp.Graph.PromptAttentionConfig.Flag + " <p>",
@@ -587,13 +598,14 @@ namespace TensorSharp.Cli
                     "(an already-set value is used when the flag is absent).",
                     TensorSharp.Graph.PromptAttentionConfig.Flag + " f16"),
             }),
-            ("Diffusion products (--backend ggml_cuda)", new[]
+            ("Diffusion products (--backend ggml_cuda, ggml_metal)", new[]
             {
                 new OptionHelp(TensorSharp.Graph.DiffusionProductsConfig.Flag + " <p>",
-                    "Arithmetic of a diffusion model's wide weight products on --backend ggml_cuda (MiniMax-H3-Image, " +
-                    "MiniMax-H3 video, Qwen-Image 2.1): bf16 (the default: the products as stored, BF16 and Q4_K on cuBLAS " +
-                    "BF16), int8 (the DiT's projections on int8 tensor cores, each weight row and token rounded to 8 bits: " +
-                    "faster, and it changes the picture) or int8-all (int8 plus the VAE decoders' F16 projections). Other " +
+                    "Arithmetic of a diffusion model's wide weight products on --backend ggml_cuda and ggml_metal (an " +
+                    "M5-class GPU) (MiniMax-H3-Image, MiniMax-H3 video, Qwen-Image 2.1): bf16 (the default: the " +
+                    "products as stored, BF16 and Q4_K on cuBLAS BF16), int8 (the DiT's projections on int8 tensor cores, " +
+                    "or on Metal the M5 GPU's tensor API, each weight row and token rounded to 8 bits: faster, and it " +
+                    "changes the picture) or int8-all (int8 plus the VAE decoders' F16 projections, ggml_cuda only). Other " +
                     "backends run the products as stored. Config key diffusion-products; sets TS_DIFFUSION_PRODUCTS (an " +
                     "already-set value is used when the flag is absent). Replaces TS_H3_INT8_MATMUL.",
                     TensorSharp.Graph.DiffusionProductsConfig.Flag + " int8"),
@@ -737,6 +749,15 @@ namespace TensorSharp.Cli
                 new OptionHelp("--mask-crop-padding <pixels>",
                     "Context around the selected crop, in source pixels (0-16384). Default: 64.",
                     "--mask-crop-padding 96"),
+                new OptionHelp("--mask-preserve-source-alpha",
+                    "Keep the first image's alpha exactly while the selection's color is edited (the silhouette does not change). " +
+                    "Hidden RGB under fully transparent pixels never reaches the model. Requires --mask; not with " +
+                    "--mask-foreground-matte. Default: off.",
+                    "--mask edit.png --mask-preserve-source-alpha"),
+                new OptionHelp("--mask-foreground-matte <file>",
+                    "An opaque grayscale image the first image's size whose gray level becomes the output alpha inside the selection " +
+                    "(white opaque, black transparent). Requires --mask; not with --mask-preserve-source-alpha. Default: none.",
+                    "--mask edit.png --mask-foreground-matte coverage.png"),
                 new OptionHelp("--keep-source-size",
                     "Qwen-Image-2.1 or MiniMax-H3-Image edit: return the first --image's exact width and height, so an edit of an edit keeps " +
                     "its size. Sampling uses about the image's own area at about its aspect ratio (Qwen-Image-2.1: at least " +
@@ -744,6 +765,21 @@ namespace TensorSharp.Cli
                     "megapixels), and the result is resized to the source. Cannot be combined with --width/--height. Masked " +
                     "edits keep the source size without it. Default: off (the automatic size).",
                     "--image photo.png --keep-source-size"),
+                new OptionHelp("--reference-floor <pixels>",
+                    "MiniMax-H3-Image edit: the short side below which the --image pictures are scaled up before the text encoder " +
+                    "and the VAE read them (256-1024). A picture smaller than 1024 then keeps its own size down to this floor, " +
+                    "which makes an edit with small reference photos much faster (fewer rows in the text encoder and the " +
+                    "denoiser) at some risk to the result: the model was trained on 1024-pixel references. 512 is the tested " +
+                    "value. Other models refuse it. Default: unset (1024, MiniMax's own).",
+                    "--image room.png --image teapot-448.png --reference-floor 512"),
+                new OptionHelp("--reuse-reference-kv",
+                    "MiniMax-H3-Image edit, approximate: compute the --image pictures' attention keys and values at the first step " +
+                    "only, and have every later step compute only the prompt's and the new picture's rows against them. The first " +
+                    "step is unchanged; a later one costs about its share of the rows, at some risk to the result, and the kept " +
+                    "keys and values take about 1.4 MB of device memory a reference row (1,024 rows a 1024x1024 picture; declined " +
+                    "with a message when they do not fit). ggml_cuda, ggml_metal and ggml_cpu on one device; other models and " +
+                    "setups refuse it. Default: off.",
+                    "--image room.png --image teapot.png --lora config/lora/minimax-h3-image-pdmd-2step.json --reuse-reference-kv"),
                 new OptionHelp("--lora <path>",
                     "LoRA plug-in for Qwen-Image-2.1 or MiniMax-H3 (FL2VA): a TensorSharp plug-in config .json from " +
                     "config/lora/ (downloads its weights on first use and brings its strength and sampling recipe), or for " +
@@ -1059,7 +1095,7 @@ namespace TensorSharp.Cli
 
         public static void PrintUsage(TextWriter writer)
         {
-            writer.WriteLine("Usage: TensorSharp.Cli --model <path.gguf> [options]");
+            writer.WriteLine("Usage: TensorSharp.Cli --model <path> [options]");
             writer.WriteLine();
             writer.WriteLine("Runs local LLM inference from the terminal: single-shot generation, interactive chat,");
             writer.WriteLine("multimodal input (image/audio/video/PDF), JSONL batches, image generation and editing, and benchmarks.");

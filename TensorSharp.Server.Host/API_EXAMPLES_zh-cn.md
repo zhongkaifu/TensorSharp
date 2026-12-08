@@ -84,7 +84,7 @@ OpenAI / Ollama 响应附加 `knowledge_sources`、`knowledge_citation_repairs`�
 | Agent 式代码执行 | `--code-exec` 会为支持工具调用的模型族加入进程内执行的 `shell`、`read_file`、`write_file` 与 `apply_patch`。Web UI 每个聊天会话保留一个工作区；每个 OpenAI/Ollama HTTP 请求在内部轮次间使用私有工作区，响应结束后由服务删除。联网与安装软件包是相互独立且默认关闭的权限。 |
 | 子智能体 | 在 `/v1/chat/completions`、`/v1/responses`、`/api/chat/ollama` 与 Web UI `/api/chat` 上，对能渲染工具声明且有工具解析器的模型族（Mistral 3、Hunyuan Dense 与 DiffusionGemma 除外）默认开启。模型可以调用 `spawn_agent`、`wait_agent`、`send_input`、`close_agent` 与 `list_agents`；子智能体由服务端在进程内用同一个已加载模型运行；`explorer` 与 `reviewer` 子智能体只读，`worker` 只有在服务启动时传入 `--agents-allow-worker-tools` 时才获得父级的可写工具。`--no-multi-agent` 为整个服务关闭委派，`"multi_agent": false` 为单个请求关闭。见[子智能体](#子智能体multi_agent)。 |
 | 自带工具的智能体客户端 | 请求声明了 `tools`，或其消息里已有工具调用与工具结果，即视为客户端自己运行工具循环（pi、Codex、opencode）。这类请求不会得到服务端的任何工具（技能目录、技能工具、代码执行工具、子智能体工具），除非请求明确要求：技能用 `"skills": [...]` 或 `"skills_discovery": true`（在 `--code-exec` 下也随之提供代码工具），委派用 `"multi_agent": true`。请求指定的知识库集合仍然生效。Web UI 不受影响。见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)。 |
-| 文本 LoRA 适配器 | 只从 `--loras-dir` 加载（启动时加载顶层的每个适配器，运行时再通过 `POST /v1/loras` 加载；未配置该目录时返回 403），同时最多 32 个；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（仅单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`；其他情况返回 400）。见[文本模型 LoRA 适配器](#文本模型-lora-适配器lorav1loras)。 |
+| 文本 LoRA 适配器 | 只从 `--loras-dir` 加载（启动时加载顶层的每个适配器，运行时再通过 `POST /v1/loras` 加载；未配置该目录时返回 403），同时最多 32 个；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（仅单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`、`qwen35` / `qwen35moe`；其他情况返回 400）。见[文本模型 LoRA 适配器](#文本模型-lora-适配器lorav1loras)。 |
 | 结构化输出 | OpenAI `response_format` 支持 `text`、`json_object`、`json_schema`，`/v1/chat/completions` 在解码时用 JSON 语法约束它们；`response_format`（`json_object` / `json_schema`）不能与 `tools` 同时使用；只有声明了推理结束位置的模型家族（GPT-OSS、DeepSeek V4.1、Qwen 3.8 Flash Next、GLM-5.3-Flash、Gemma 4、Nemotron-H、Muse-Glimmer、Muse Spark）允许与 `think` 同时使用 |
 
 > **网络安全：**服务监听 `0.0.0.0:5000`，没有 API Key 身份验证或内置 TLS。
@@ -1247,10 +1247,11 @@ curl http://127.0.0.1:5000/v1/systemone \
 
 已加载的文本 LoRA 适配器在 `/v1/chat/completions` 或 `/v1/responses` 上用
 `"lora": "<名称>"` 按请求选择，只作用于该请求；省略、`null` 或 `"none"` 表示基础模型。
-只有单设备、`cpu`/`ggml_cpu`/`ggml_cuda`/`cuda` 后端上的 `nemotron_h`、`mistral3` 与
-`hunyuan-dense` 模型族会应用适配器（Nemotron 应用于路由专家之外的所有投影：Mamba2 的
+只有单设备、`cpu`/`ggml_cpu`/`ggml_cuda`/`cuda` 后端上的 `nemotron_h`、`mistral3`、
+`hunyuan-dense` 与 `qwen35` / `qwen35moe`（Qwen 3.5、3.6 与 3.8）模型族会应用适配器（Nemotron 应用于路由专家之外的所有投影：Mamba2 的
 `ssm_in`/`ssm_out`、注意力 q/k/v/output、dense 的 `ffn_up`/`ffn_down`、共享专家、latent 的
-`ffn_latent_down`/`ffn_latent_up`、路由器和 LM head）。其他模型、后端或多 GPU 模式、未知名称，
+`ffn_latent_down`/`ffn_latent_up`、路由器和 LM head；Qwen 应用于全注意力层的
+q/k/v/output、dense 的 `ffn_gate`/`ffn_up`/`ffn_down` 与独立（untied）的 LM head，不应用于 Gated DeltaNet 层的投影和专家）。其他模型、后端或多 GPU 模式、未知名称，
 或含有已加载模型无法应用的模块（例如路由专家 `*_exps`）的适配器，都会在任何流式输出之前返回 400；
 适配器绝不会只应用一部分。
 
@@ -1778,6 +1779,9 @@ curl -X POST http://localhost:5000/api/image-edit \
 - 尺寸：`width`/`height`（32 的倍数，最多 2000 万像素），或 `keepSourceSize`（`<Picture 1>` 的精确尺寸），
   或按 `<Picture 1>` 的宽高比取 `targetArea` 面积（默认 2048×2048 的面积）。小于 2048×2048 的尺寸会像 MiniMax
   官方流程那样，先在同宽高比、2048×2048 面积的画布上采样，再缩放回请求的尺寸。
+- `referenceFloor`（可选，256–1024）：图片在送入编码器之前，短边低于该值时才放大（不设置时为 MiniMax 自己的 1024）。更小的图片保持自身尺寸，最低到该值，带小参考图的编辑明显更快，但结果可能受影响；测试过的值是 512。`/api/models` 在 `image.referenceFloor` 中给出模型接受的范围（`{ "min": 256, "max": 1024 }`；不接受该字段的模型为 null，并以 400 拒绝）。见 [docs/models/minimax-h3-image_zh-cn.md](../docs/models/minimax-h3-image_zh-cn.md)。
+- `reuseReferenceKv`（可选，近似，`true`/`false`）：图片的注意力键值只在第一步计算，之后每一步只计算提示词和新图片的行，每步耗时约与其行数成比例，但结果可能受影响。保存的键值每个参考图行约占 1.4 MB 设备内存；放不下时该请求不复用键值并记录原因。`/api/models` 在 `image.reuseReferenceKv` 中给出是否支持（已加载模型及其后端支持时为 true：单设备上的 ggml_cuda、ggml_metal 或 ggml_cpu）；其他情况以及 `/api/image-generate` 会以 400 拒绝该字段。见 [docs/models/minimax-h3-image_zh-cn.md](../docs/models/minimax-h3-image_zh-cn.md)。
+- `reuseTextEncoderKv`（可选，近似，`true`/`false`）：服务端为最近的编辑保留文本编码器中图片各行的键值，给出相同图片（或相同的前几张图片）的编辑只计算其提示词的行。在 `ggml_metal` 上，凡是保留的行能得到与重新编码完全相同比特的地方，不设此字段也会复用（条件编码与输出图片逐字节相同）；设置该字段后，不满足这一条件的行也会复用。在 `ggml_cuda` 与 `ggml_cpu` 上没有逐比特相同的复用，只有带该字段的编辑才会复用（并保留自己的行）。保留的行位于主机内存（每个图片行 0.4 MB：三张图约 1.25 GiB；最多两次编辑、2 GiB）。`/api/models` 在 `image.reuseTextEncoderKv` 中给出是否支持（已加载模型及其后端支持时为 true：GGML 后端，不包括 `--backend cuda`）；其他情况以及 `/api/image-generate` 会以 400 拒绝该字段。见 [docs/models/minimax-h3-image_zh-cn.md](../docs/models/minimax-h3-image_zh-cn.md)。
 - `seed` 按 MiniMax 的顺序从同一个 CPU torch 生成器依次抽取：每张参考图的 VAE 采样、目标图的噪声、每张参考图的噪声。
 - 以下请求在任何计算之前即被拒绝并说明原因：超过 16 张参考图、参考图某边小于 32 像素（400），以及参考图使文本编码
   或去噪一步所需显存超过设备空闲显存的编辑（507，与设备容纳不下的任何请求相同；消息会给出行数并建议减少参考图数量或缩小参考图）。
@@ -1794,6 +1798,12 @@ curl -N -X POST http://localhost:5000/api/image-edit/stream \
        "maskPath": "<selection.png from /api/upload>", "maskFeather": 8, "keepSourceSize": true,
        "prompt": "Hang the brass lamp from <Picture 2> above the door of <Picture 1>, inside the selected area.", "seed": 42}'
 ```
+
+对带 alpha 的图片，`"maskPreserveSourceAlpha": true` 精确保留其 alpha（重新着色而不改变轮廓），
+`"maskForegroundMattePath": "<coverage.png from /api/upload>"` 让选区内的 alpha 取自一张与图片同尺寸的不透明灰度 PNG
+（黑为透明、白为不透明）。二者都需要遮罩且互斥；matte 只有 JSON 字段，multipart 接受 `maskPreserveSourceAlpha`。
+文件在完全透明像素下存储的 RGB 不会进入模型。Qwen-Image-2.1 的 VAE 是 RGBA，普通掩码编辑本身就会编辑 alpha
+（[透明图片](../docs/models/qwenimage21_zh-cn.md#透明图片)）。
 
 ### OpenAI 图像路由（`/v1/images/generations`、`/v1/images/edits`）
 

@@ -33,6 +33,7 @@ public sealed class Dsv4DenseRowInvarianceTests
     private const int IQ3_XXS = (int)GgmlTensorType.IQ3_XXS, IQ3_S = (int)GgmlTensorType.IQ3_S;
     private const int IQ4_NL = (int)GgmlTensorType.IQ4_NL, IQ4_XS = (int)GgmlTensorType.IQ4_XS;
     private const int MXFP4 = (int)GgmlTensorType.MXFP4, BF16 = (int)GgmlTensorType.BF16;
+    private const int Q2_0 = (int)GgmlTensorType.Q2_0, Q4_0 = (int)GgmlTensorType.Q4_0, Q5_0 = (int)GgmlTensorType.Q5_0;
     private const int MaxRows = Dsv4CudaEngine.MaxBatchedDecodeRows;
 
     private readonly ITestOutputHelper _output;
@@ -71,6 +72,17 @@ public sealed class Dsv4DenseRowInvarianceTests
     // whole super-blocks.
     [InlineData(IQ4_NL, 640, 2560)]
     [InlineData(Q8_0, 640, 2560)]
+    // Flash Next's hyper-connection mixers as Q8_0 copies (TS_Q4E_HC_Q8=1, the CUDA preset): the 4 x 2560 streams down to
+    // the 320-wide bottleneck and back up.
+    [InlineData(Q8_0, 10240, 320)]
+    [InlineData(Q8_0, 320, 10240)]
+    // Flash Next's ISTA Q2_0 file: the shared experts (2560 -> 640 gate / up, 640 -> 2560 down, in Q2_0, Q4_0 and Q5_0
+    // across its layers) and the PLE key projection (2560 -> 10240, Q2_0).
+    [InlineData(Q2_0, 2560, 640)]
+    [InlineData(Q2_0, 640, 2560)]
+    [InlineData(Q2_0, 2560, 10240)]
+    [InlineData(Q4_0, 640, 2560)]
+    [InlineData(Q5_0, 640, 2560)]
     [InlineData(IQ4_XS, 5120, 512)]
     [InlineData(MXFP4, 5120, 512)]
     public void EveryRowOfABatchedCall_IsTheOneRowCallBitForBit(int ggmlType, int inDim, int outDim)

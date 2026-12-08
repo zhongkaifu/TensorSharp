@@ -100,6 +100,8 @@ public enum CatalogFamily
     /// <summary>MiniMax-H3-Image: pictures and edits from MiniMax-H3's DiT without its audio stream.
     /// A family of its own, not <see cref="MiniMaxH3"/>: it makes pictures, not clips, and reads another VAE.</summary>
     MiniMaxH3Image,
+    /// <summary>Qwen4: Qwen4-35B-A3B, on the architecture of <see cref="Qwen38FlashNext"/> (qwen4exp).</summary>
+    Qwen4,
 }
 
 /// <summary>Dense or mixture-of-experts.</summary>

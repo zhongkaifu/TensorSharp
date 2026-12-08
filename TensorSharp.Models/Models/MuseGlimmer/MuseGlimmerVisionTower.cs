@@ -16,8 +16,8 @@ namespace TensorSharp.Models
 {
     /// <summary>
     /// The vision tower of the <c>muse-glimmer</c> projector type, which Muse-Glimmer and Muse Spark both load: preprocessed
-    /// pixels in, one row of the language model's embedding width per merged 2 x 2 patch block out. The multimodal injector
-    /// takes it (<see cref="ModelMultimodalInjector.ProcessMuseGlimmerHistory"/>); <see cref="MuseGlimmerVisionTower"/> is the
+    /// pixels in, one row of the language model's embedding width per merged 2 x 2 patch block out. The family's prompt
+    /// expansion takes it (<see cref="MuseGlimmerMultimodalPrompt.ProcessMuseGlimmerHistory"/>); <see cref="MuseGlimmerVisionTower"/> is the
     /// graph program every executor runs (the legacy per-op tower, its oracle until stage S9, was deleted then).
     /// </summary>
     public interface IMuseGlimmerVisionTower : IDisposable
@@ -133,9 +133,10 @@ namespace TensorSharp.Models
                 // and F16 products left the rows at cosine 0.9975 (worst row 0.94) on a 448 x 168 image, the F32 copies give
                 // 1.0000000. The managed executor keeps its integer dot: F32 copies there took 2.2x its time (448 x 224 on 28
                 // cores, 9.0 s against 4.1 s) for 1 - cosine 9e-4 to the F32 rows; the tests' F32 reference tower sets
-                // Graph.FloatProducts itself. GGML and MLX do not read the flag.
+                // Graph.FloatProducts itself. GGML does not read the flag; MLX would widen its half-activation products, so the
+                // tower keeps MLX's own products there as before.
                 Graph = new NetworkGraph(Weights, executor, "muse-glimmer vision tower") { MaxCachedPlans = MaxParts };
-                Graph.FloatProducts = Graph.Executor is not ManagedGraphExecutor;
+                Graph.FloatProducts = Graph.Executor is not (ManagedGraphExecutor or MlxGraphExecutor);
                 _materializesAttention = Graph.Executor is TensorGraphExecutor && Graph.Executor is not MlxGraphExecutor;
                 _metal = backend == BackendType.GgmlMetal;
                 ReservedComputeBytes = ComputeBytes((long)MaxTokens * MergeSize * MergeSize);

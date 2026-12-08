@@ -434,7 +434,7 @@ public sealed class LoraEndpointTests : IDisposable
         var error = await ErrorOf(response);
         string message = error.GetProperty("message").GetString()!;
         Assert.StartsWith("LoRA adapter 'a.safetensors' could not be loaded: ", message);
-        Assert.Contains("nemotron_h, mistral3 and hunyuan-dense", message);
+        Assert.Contains("nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe", message);
         Assert.Equal("lora_not_applicable", error.GetProperty("code").GetString());
         Assert.Equal(new[] { "blk.{0}.attn_output.weight" },
             error.GetProperty("unsupported_modules").EnumerateArray().Select(m => m.GetString()).ToArray());
@@ -485,7 +485,7 @@ public sealed class LoraEndpointTests : IDisposable
         var error = await ErrorOf(response);
         Assert.Equal("invalid_request_error", error.GetProperty("type").GetString());
         Assert.Equal("lora_not_applicable", error.GetProperty("code").GetString());
-        Assert.Contains(supportsLora ? target + " (not a weight of the loaded model)" : "nemotron_h, mistral3 and hunyuan-dense",
+        Assert.Contains(supportsLora ? target + " (not a weight of the loaded model)" : "nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe",
             error.GetProperty("message").GetString());
         Assert.Equal(new[] { target },
             error.GetProperty("unsupported_modules").EnumerateArray().Select(m => m.GetString()).ToArray());

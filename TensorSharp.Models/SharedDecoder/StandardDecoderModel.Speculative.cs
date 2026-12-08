@@ -132,9 +132,9 @@ namespace TensorSharp.Models
 
         public bool SpeculationProfitable => SpeculationRefusal == null;
 
-        public int SpecFeatureSize => HasDFlash ? DFlashSettings.FeatureSize : DraftFeatureWidth;
+        public int SpecFeatureSize => HasBlockFeatures ? BlockFeatureSize : DraftFeatureWidth;
 
-        public int SpecPrefillChunkSize => HasDFlash ? DFlashPrefillChunkSize : 0;
+        public int SpecPrefillChunkSize => HasDFlash ? DFlashPrefillChunkSize : FamilyDrafter?.PrefillChunkCap ?? 0;
 
         /// <summary>The bound slot is the active cache, so a verify runs on whichever request is bound.</summary>
         public bool SpecTrunkFollowsBoundCache => true;
@@ -156,7 +156,7 @@ namespace TensorSharp.Models
         /// elsewhere and for other drafters. Attention-only stacks take the speculator's own default.
         /// </summary>
         public virtual int SpecPreferredDraftWindow => !_anyRecurrent ? 0
-            : !HasDFlash ? 3
+            : !HasBlockFeatures ? 3
             : _backend == BackendType.GgmlCuda ? 7
             : _backend == BackendType.GgmlMetal ? 5
             : _backend == BackendType.Cuda ? 0 : 3;
@@ -217,30 +217,35 @@ namespace TensorSharp.Models
             int rows = tokens.Length, start = _cacheSeqLen, hiddenSize = Config.HiddenSize;
             EnsureCacheCapacity(checked(start + rows));
             PrepareWrite(_cacheK, start);
-            bool dflash = HasDFlash;
+            bool dflash = HasBlockFeatures;
             // A buffer smaller than every row's DFlash features takes the last row's: the step returns only that row.
-            bool lastFeatureRow = dflash && hAllOut != null && hAllOut.LongLength < (long)rows * DFlashSettings.FeatureSize;
+            bool lastFeatureRow = dflash && hAllOut != null && hAllOut.LongLength < (long)rows * BlockFeatureSize;
             TokenPositions positions = BeginRotaryPositions(start, rows);
+            bool media = _pendingMedia.Count > 0;
+            string graphUnsupported = GraphUnsupportedReason();
+            bool prompt = MarksPromptChunks(_promptScope && !allLogitsRows, new[] { rows });
+            PackedPromptEmbedding packed = graphUnsupported == null && prompt && !media && positions.Table == null
+                ? PreparePackedPromptEmbedding(tokens) : null;
             var request = new GraphRequest
             {
                 PositionTable = positions.Table,
                 AllRowLogits = allLogitsRows,
                 LastRowLogits = !allLogitsRows,
-                CaptureLayers = dflash && hAllOut != null ? DFlashSettings.TargetLayerIds : Array.Empty<int>(),
+                CaptureLayers = dflash && hAllOut != null ? BlockFeatureLayers : Array.Empty<int>(),
                 CaptureTail = lastFeatureRow ? 1 : 0,
                 CaptureFinal = !dflash && hAllOut != null,
                 RecurrentSnapshots = _anyRecurrent && rows > 1 && rows <= SmallChunkRows,
-                PromptChunks = MarksPromptChunks(_promptScope && !allLogitsRows, new[] { rows }),
+                PromptChunks = prompt,
+                PackedEmbedding = packed,
             };
-            if (GraphUnsupportedReason() != null)
+            if (graphUnsupported != null)
             {
                 if (SpeculationRefusal is { } refusal) throw new NotSupportedException(refusal);
                 SpecForwardPerOp(tokens, hAllOut, logitsOut, allLogitsRows, request, positions);
                 return;
             }
-            bool media = _pendingMedia.Count > 0;
-            Tensor hidden = EmbedStep(tokens);
-            InjectMedia(hidden, start);
+            Tensor hidden = packed == null ? EmbedStep(tokens) : null;
+            if (hidden != null) InjectMedia(hidden, start);
             // A forward that is not a verify hands the draft layer its rows (DraftSelfCatchUp) when it continues the ones the
             // layer followed (the step that captures the carry after a followed prompt), or from position 0 when the caller
             // takes only the last row's features (a prompt chunk through a context that leaves the catch-up to the trunk:
@@ -250,13 +255,7 @@ namespace TensorSharp.Models
             if (follow == DraftFollow.FromStart && hAllOut.LongLength >= (long)rows * DraftFeatureWidth) follow = DraftFollow.None;
             if (follow != DraftFollow.None)
             {
-                request = new GraphRequest
-                {
-                    PositionTable = request.PositionTable, AllRowLogits = request.AllRowLogits, LastRowLogits = request.LastRowLogits,
-                    CaptureLayers = request.CaptureLayers, CaptureTail = request.CaptureTail, CaptureFinal = request.CaptureFinal,
-                    RecurrentSnapshots = request.RecurrentSnapshots, PromptChunks = request.PromptChunks,
-                    FollowDraft = follow, DraftRows = PrepareDraftFollow(active, tokens, media),
-                };
+                request = request with { FollowDraft = follow, DraftRows = PrepareDraftFollow(active, tokens, media) };
                 _draftCarry = active.DraftCarry;
             }
             // A DFlash drafter's ring takes the rows of a forward whose caller reads only the last row's features (a prompt
@@ -279,7 +278,7 @@ namespace TensorSharp.Models
             }
             finally
             {
-                hidden.Dispose();
+                hidden?.Dispose();
                 _forwardSw.Stop();
             }
             _cacheDeviceDirty = true;
@@ -385,9 +384,9 @@ namespace TensorSharp.Models
         {
             if (hAllOut == null || hAllOut.LongLength == 0) return;
             int hiddenSize = Config.HiddenSize;
-            if (HasDFlash)
+            if (HasBlockFeatures)
             {
-                int feat = DFlashSettings.FeatureSize;
+                int feat = BlockFeatureSize;
                 bool all = hAllOut.LongLength >= (long)rows * feat;
                 if (!all && hAllOut.LongLength < feat)
                     throw new ArgumentException($"DFlash hidden capture buffer holds {hAllOut.LongLength} floats; one feature row needs {feat}.", nameof(hAllOut));
@@ -461,6 +460,7 @@ namespace TensorSharp.Models
             WarmVerifyWidths();
             WarmDFlashFollowProducts();
             WarmPooledSlot();
+            WarmConfiguredSpeculativeVerifier();
         }
 
         /// <summary>
@@ -551,7 +551,7 @@ namespace TensorSharp.Models
         private void WarmPooledSlot()
         {
             if (!SupportsUnifiedBatching || GraphUnsupportedReason() != null || _mesh.Stages > 1
-                || ExecutionOptions.FromEnvironment().KvHolderPoolMax <= 0)
+                || _holderPoolMax <= 0)
                 return;
             string[] keys = SupportsPrefixCheckpoints ? new[] { "\u0001warm-slot", "\u0001warm-checkpoint" } : new[] { "\u0001warm-slot" };
             int safeToken = Config.VocabSize > 1 ? 1 : 0;
@@ -584,24 +584,33 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- the draft head
 
-        public DraftHeadKind DraftHeadKind => HasDFlash ? DraftHeadKind.Block : HasDraftLayer ? DraftHeadKind.PerToken : DraftHeadKind.None;
+        public DraftHeadKind DraftHeadKind => HasDFlash || FamilyDrafter != null ? DraftHeadKind.Block
+            : HasDraftLayer || FamilyTokenDrafter != null ? DraftHeadKind.PerToken : DraftHeadKind.None;
 
-        public int DraftBlockSize => HasDFlash ? DFlashSettings.MaxDraftTokens : 0;
+        public int DraftBlockSize => HasDFlash ? DFlashSettings.MaxDraftTokens : FamilyDrafter?.DraftTokens ?? 0;
 
         public bool DraftBlockIsCausal => HasDFlash && DFlashSettings.CausalBlock;
 
         public int DraftContextRows => HasDFlash && DFlashRingRows > 0 ? DFlashRingRows : int.MaxValue;
 
         public int DraftBlock(int lastToken, float[] hPrev, int position, int[] draftOut, float[] confOut)
-            => DFlashPropose(lastToken, hPrev, position, draftOut, confOut);
+            => FamilyDrafter is { } family ? family.DraftBlock(lastToken, hPrev, position, draftOut, confOut)
+                : DFlashPropose(lastToken, hPrev, position, draftOut, confOut);
 
         public void DraftCatchUp(int[] tokens, float[] hRows, int startPos)
         {
+            if (FamilyDrafter is { } family)
+            {
+                family.CatchUp(tokens, hRows, startPos);
+                return;
+            }
             if (HasDFlash)
             {
                 DFlashCommit(tokens, hRows, startPos);
                 return;
             }
+            // A family token drafter keeps no rows: the trunk's caches are its context.
+            if (FamilyTokenDrafter != null) return;
             if (!HasDraftLayer) throw new InvalidOperationException($"{Config.Architecture} has no draft head.");
             DraftLayerCatchUp(tokens, hRows, startPos);
         }

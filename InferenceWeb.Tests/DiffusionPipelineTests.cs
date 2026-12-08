@@ -9,7 +9,11 @@
 // The diffusion runtime's pipeline on a fake family (no weights, no native code): the phases and their order, the
 // request's noise stream and its order of draws, the Euler loop, guidance, the sampling contract, masked edits,
 // previews, cancellation and residency. The fake's arithmetic is simple enough to redo here independently.
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using TensorSharp.Models.MiniMaxH3Image;
 using TensorSharp.Models.QwenImage;
+using TensorSharp.Models.QwenImage21;
 using TensorSharp.Models.SharedDiffusion;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling.Diffusion;
@@ -42,16 +46,29 @@ public sealed class DiffusionPipelineTests
     {
         private readonly FakeComponent _c = new(family, "conditioner", family.Bytes.Conditioner, family.Bytes.ConditionWork);
         public long WeightBytes => _c.WeightBytes;
-        public long WorkingBytes(DiffusionWorkload w) => _c.WorkingBytes(w);
+        public long WorkingBytes(DiffusionWorkload w)
+        {
+            WorkloadTextReuse = w.ReuseTextEncoderKv;
+            return _c.WorkingBytes(w);
+        }
         public void ReleaseDevice() => _c.ReleaseDevice();
         public void ReleaseWorkspace() => _c.ReleaseWorkspace();
         public void Dispose() => _c.Dispose();
 
-        public ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, CancellationToken ct)
+        /// <summary>Each encode's <see cref="DiffusionRequest.ReuseTextEncoderKv"/>, and the last workload's.</summary>
+        public List<bool> TextReuse { get; } = new();
+        public bool WorkloadTextReuse { get; private set; }
+
+        public ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, CancellationToken ct) =>
+            Encode(prompt, pictures, false, ct);
+
+        /// <summary>An encode asked for the approximate reuse says its rows are approximate (as one that reused rows would).</summary>
+        public ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, bool reuseTextEncoderKv, CancellationToken ct)
         {
             family.Events.Add($"condition '{prompt}' {pictures.Count}");
+            TextReuse.Add(reuseTextEncoderKv);
             // One row of width 2: the prompt's length and the pictures' count, so branches differ.
-            return new ConditioningSet(new[] { prompt.Length * 0.25f, pictures.Count }, 1, 2);
+            return new ConditioningSet(new[] { prompt.Length * 0.25f, pictures.Count }, 1, 2) { Approximate = reuseTextEncoderKv };
         }
     }
 
@@ -60,12 +77,20 @@ public sealed class DiffusionPipelineTests
         private readonly FakeComponent _c = new(family, "denoiser", family.Bytes.Denoiser, family.Bytes.DenoiseWork);
         private float[] _buffer;
         public long WeightBytes => _c.WeightBytes;
-        public long WorkingBytes(DiffusionWorkload w) => _c.WorkingBytes(w);
+        public long WorkingBytes(DiffusionWorkload w)
+        {
+            WorkloadReuse = w.ReuseReferenceKv;
+            return _c.WorkingBytes(w);
+        }
         public void ReleaseDevice() => _c.ReleaseDevice();
         public void ReleaseWorkspace() => _c.ReleaseWorkspace();
         public void Dispose() => _c.Dispose();
         public DenoiserCaps Caps { get; } = new();
         public List<StepState> Steps { get; } = new();
+
+        /// <summary>Each step's <see cref="DenoiseStepInputs.ReuseReferenceKv"/>, and the last workload's.</summary>
+        public List<bool> Reuse { get; } = new();
+        public bool WorkloadReuse { get; private set; }
 
         /// <summary>Thrown by the next step (once): a backend failure inside the denoise.</summary>
         public Exception FailNext { get; set; }
@@ -79,6 +104,7 @@ public sealed class DiffusionPipelineTests
             }
             family.Events.Add($"step {inputs.Step.Index}");
             Steps.Add(inputs.Step);
+            Reuse.Add(inputs.ReuseReferenceKv);
             // Its own buffer, rewritten by every call, as a graph plan's outputs are.
             if (_buffer?.Length != inputs.Latent.Length) _buffer = new float[inputs.Latent.Length];
             for (int k = 0; k < _buffer.Length; k++)
@@ -100,9 +126,12 @@ public sealed class DiffusionPipelineTests
         public LatentTensor LastDecoded { get; private set; }
         public int Previews { get; private set; }
 
+        public List<RgbImage> Encoded { get; } = new();
+
         public LatentPosterior Encode(RgbImage image, CancellationToken ct)
         {
             family.Events.Add($"encode {image.Width}x{image.Height}");
+            Encoded.Add(image);
             LatentShape shape = family.Geometry.LatentOf(image.Width, image.Height);
             var mean = new float[shape.Count];
             for (int c = 0; c < shape.Channels; c++)
@@ -157,6 +186,12 @@ public sealed class DiffusionPipelineTests
         public PresentedImage ForVision(RgbImage image, int index) => new(image, index);
         public RgbImage ForVae(RgbImage image, int index) => image;
 
+        public RgbImage ForVae(RgbImage image, int index, DiffusionCanvas canvas, DiffusionRequest request)
+        {
+            if (request.ReferenceFloor is int floor) family.Events.Add($"reference floor {floor}");
+            return image;
+        }
+
         public LatentRef FromPosterior(LatentPosterior posterior, int index, INoiseSource noise)
         {
             family.Events.Add($"posterior {index}");
@@ -195,6 +230,9 @@ public sealed class DiffusionPipelineTests
             LatentChannels = 2, VaeFactor = 4, Patch = 1, SizeMultiple = 8, DefaultWidth = 32, DefaultHeight = 16, MaxReferences = 2,
         };
         public DiffusionGuidance Guidance { get; init; } = DiffusionGuidance.None;
+        public (int Min, int Max)? ReferenceFloorRange { get; init; }
+        public bool ReusesReferenceKv { get; init; }
+        public bool ReusesTextEncoderKv { get; init; }
         public SamplingRecipe DefaultRecipe { get; init; } = new()
         {
             Schedule = DiffusionSchedule.ComfySimpleOverGrid, Steps = 3, Grid = new[] { 1f, 0.7f, 0.3f, 0f }, Heads = HeadPolicy.GridInterval,
@@ -205,6 +243,15 @@ public sealed class DiffusionPipelineTests
         public IDenoiser CreateDenoiser(DiffusionLoad load) { Created++; return Denoiser = new FakeDenoiser(this); }
         public IVaeCodec CreateVae(DiffusionLoad load) { Created++; return Vae = new FakeVae(this); }
         public INoiseSource Noise(long seed) => new RecordingNoise(this, seed);
+
+        /// <summary>The pictures each request's noise was keyed to.</summary>
+        public List<RgbImage[]> NoisePictures { get; } = new();
+
+        public INoiseSource Noise(DiffusionRequest request)
+        {
+            NoisePictures.Add(request.References.Select(r => r.Image).ToArray());
+            return Noise(request.Seed);
+        }
 
         public DiffusionCanvas ResolveCanvas(DiffusionRequest request, EditMask mask)
         {
@@ -425,6 +472,195 @@ public sealed class DiffusionPipelineTests
         Assert.NotEqual(t2i.Vae.LastDecoded.Data, edit.Vae.LastDecoded.Data);
     }
 
+    // ---- work a later request presents again
+
+    private static DiffusionRequest Edit(string prompt, long seed, params RgbImage[] pictures) => new()
+    {
+        Prompt = prompt, Seed = seed, References = pictures.Select(p => new DiffusionReference(p)).ToArray(),
+    };
+
+    [Fact]
+    public void ARepeatedEditReusesItsConditioningAndPosteriorsAndDrawsTheSameBits()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f), b = Picture(8, 16, (_, y) => y * .02f);
+        var family = new FakeFamily();
+        using var pipeline = Pipeline(family);
+        DiffusionResult first = pipeline.Run(Edit("edit", 5, a, b));
+        Assert.False(first.Timings.ReusedConditioning);
+        Assert.Equal((0, 2), (first.Timings.ReusedEncodes, first.Timings.RanEncodes));
+        family.Events.Clear();
+
+        // Another seed: the stream's draws are the request's own, the encodes are not repeated.
+        DiffusionResult second = pipeline.Run(Edit("edit", 6, a, b));
+        Assert.DoesNotContain(family.Events, e => e.StartsWith("condition", StringComparison.Ordinal) || e.StartsWith("encode", StringComparison.Ordinal));
+        Assert.Equal(new[] { "posterior 0", "noise 16", "posterior 1", "noise 16", "noise 64" }, family.Events.Take(5));
+        Assert.True(second.Timings.ReusedConditioning);
+        Assert.Equal((2, 0), (second.Timings.ReusedEncodes, second.Timings.RanEncodes));
+        Assert.Equal(1, second.Timings.ConditioningRows);
+
+        // The same bits as a pipeline that never saw the first request.
+        var fresh = new FakeFamily();
+        using var other = Pipeline(fresh);
+        other.Run(Edit("edit", 6, a, b));
+        Assert.Equal(Bits(fresh.Vae.LastDecoded.Data), Bits(family.Vae.LastDecoded.Data));
+        Assert.Equal((1, 1L, 2, 2L), pipeline.MemoStats);
+    }
+
+    [Fact]
+    public void ANewPromptOrPictureEncodesOnlyWhatChanged()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f), b = Picture(8, 16, (_, y) => y * .02f);
+        RgbImage c = Picture(8, 16, (_, y) => y * .03f);
+        var family = new FakeFamily();
+        using var pipeline = Pipeline(family);
+        pipeline.Run(Edit("edit", 5, a, b));
+
+        family.Events.Clear();
+        pipeline.Run(Edit("another edit", 5, a, b));
+        Assert.Contains("condition 'another edit' 2", family.Events);
+        Assert.DoesNotContain(family.Events, e => e.StartsWith("encode", StringComparison.Ordinal));
+
+        // A new second picture: its own encode; the first picture's posterior is the memo's, and the conditioning (whose
+        // pictures changed) is encoded again.
+        family.Events.Clear();
+        DiffusionResult result = pipeline.Run(Edit("edit", 5, a, c));
+        Assert.Contains("condition 'edit' 2", family.Events);
+        Assert.Equal(new[] { "encode 8x16" }, family.Events.Where(e => e.StartsWith("encode", StringComparison.Ordinal)));
+        Assert.Equal((1, 1), (result.Timings.ReusedEncodes, result.Timings.RanEncodes));
+    }
+
+    [Fact]
+    public void AMemoHandsOutCopiesAndKeepsItsBounds()
+    {
+        var memo = new LruMemo<float[]>(2, 64, v => v.LongLength * sizeof(float), v => (float[])v.Clone());
+        float[] kept = { 1f, 2f };
+        memo.Add("a", kept);
+        kept[0] = 9f;                                   // the caller's array is not the memo's
+        Assert.True(memo.TryGet("a", out float[] got));
+        got[1] = 7f;                                    // nor is what it hands out
+        Assert.True(memo.TryGet("a", out float[] again));
+        Assert.Equal(new[] { 1f, 2f }, again);
+        memo.Add("b", new float[4]);
+        memo.Add("c", new float[4]);                    // three entries: the least recent ("a") goes
+        Assert.False(memo.TryGet("a", out _));
+        memo.Add("d", new float[17]);                   // larger than the byte bound alone: not kept
+        Assert.False(memo.TryGet("d", out _));
+        Assert.Equal(2, memo.Count);
+        Assert.NotEqual(ContentKey.Of(Picture(8, 8, (_, _) => 0f)), ContentKey.Of(Picture(8, 8, (x, _) => x == 7 ? 1e-7f : 0f)));
+        Assert.NotEqual(ContentKey.Of("p", new[] { "x", "y" }), ContentKey.Of("p", new[] { "y", "x" }));
+    }
+
+    [Fact]
+    public void OnlyAFamilyWithAReferenceFloorTakesOneWithinItsRange()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f);
+        DiffusionRequest Asking(int floor) => new() { Prompt = "edit", Seed = 5, References = new[] { new DiffusionReference(a) }, ReferenceFloor = floor };
+        var plain = new FakeFamily();
+        using (var p = Pipeline(plain))
+        {
+            var error = Assert.Throws<ArgumentException>(() => p.Run(Asking(512)));
+            Assert.Equal("Fake scales its references by its own rules; it takes no reference floor.", error.Message);
+            Assert.Empty(plain.Events);
+        }
+
+        var family = new FakeFamily { ReferenceFloorRange = (256, 1024) };
+        using var pipeline = Pipeline(family);
+        var low = Assert.Throws<ArgumentException>(() => pipeline.Run(Asking(128)));
+        Assert.Equal("Fake's reference floor must be between 256 and 1024 pixels (its own is 1024); got 128.", low.Message);
+        Assert.Throws<ArgumentException>(() => pipeline.Run(Asking(1100)));
+        Assert.Empty(family.Events);
+        pipeline.Run(Asking(512));
+        Assert.Equal("reference floor 512", family.Events[0]);
+    }
+
+    /// <summary>The approximate reference key/value reuse is an opt-in only a family that declares it takes, for an edit:
+    /// every step's inputs and the denoise's workload carry it; the default carries nothing.</summary>
+    [Fact]
+    public void OnlyAFamilyThatReusesReferenceKeysTakesTheRequestAndEveryStepCarriesIt()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f);
+        DiffusionRequest Asking(bool pictures) => new()
+        {
+            Prompt = "edit", Seed = 5, ReuseReferenceKv = true,
+            References = pictures ? new[] { new DiffusionReference(a) } : Array.Empty<DiffusionReference>(),
+        };
+        var plain = new FakeFamily();
+        using (var p = Pipeline(plain))
+        {
+            var error = Assert.Throws<ArgumentException>(() => p.Run(Asking(true)));
+            Assert.Equal("Fake takes no reference key/value reuse; every step computes every row.", error.Message);
+            Assert.Empty(plain.Events);
+        }
+
+        var family = new FakeFamily { ReusesReferenceKv = true };
+        using var pipeline = Pipeline(family);
+        var none = Assert.Throws<ArgumentException>(() => pipeline.Run(Asking(false)));
+        Assert.Equal("Fake's reference key/value reuse keeps an edit's reference pictures; this request has none.", none.Message);
+        Assert.Empty(family.Events);
+        pipeline.Run(Asking(true));
+        Assert.Equal(3, family.Denoiser.Reuse.Count);
+        Assert.All(family.Denoiser.Reuse, Assert.True);
+        Assert.True(family.Denoiser.WorkloadReuse);
+
+        family.Denoiser.Reuse.Clear();
+        pipeline.Run(new DiffusionRequest { Prompt = "edit", Seed = 5, References = new[] { new DiffusionReference(a) } });
+        Assert.All(family.Denoiser.Reuse, Assert.False);
+        Assert.False(family.Denoiser.WorkloadReuse);
+    }
+
+    /// <summary>The approximate text-encoder key/value reuse is an opt-in only a family that declares it takes, for an edit:
+    /// the encode and the condition's workload carry it, the default carries nothing.</summary>
+    [Fact]
+    public void OnlyAFamilyThatReusesTextEncoderKeysTakesTheRequestAndTheEncodeCarriesIt()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f);
+        DiffusionRequest Asking(bool pictures, string prompt = "edit") => new()
+        {
+            Prompt = prompt, Seed = 5, ReuseTextEncoderKv = true,
+            References = pictures ? new[] { new DiffusionReference(a) } : Array.Empty<DiffusionReference>(),
+        };
+        var plain = new FakeFamily();
+        using (var p = Pipeline(plain))
+        {
+            var error = Assert.Throws<ArgumentException>(() => p.Run(Asking(true)));
+            Assert.Equal("Fake takes no text-encoder key/value reuse.", error.Message);
+            Assert.Empty(plain.Events);
+        }
+
+        var family = new FakeFamily { ReusesTextEncoderKv = true };
+        using var pipeline = Pipeline(family);
+        var none = Assert.Throws<ArgumentException>(() => pipeline.Run(Asking(false)));
+        Assert.Equal("Fake's text-encoder key/value reuse keeps an edit's pictures' rows; this request has none.", none.Message);
+        Assert.Empty(family.Events);
+        pipeline.Run(Asking(true));
+        Assert.Equal(new[] { true }, family.Conditioner.TextReuse);
+        Assert.True(family.Conditioner.WorkloadTextReuse);
+
+        pipeline.Run(new DiffusionRequest { Prompt = "another", Seed = 5, References = new[] { new DiffusionReference(a) } });
+        Assert.Equal(new[] { true, false }, family.Conditioner.TextReuse);
+        Assert.False(family.Conditioner.WorkloadTextReuse);
+    }
+
+    /// <summary>A conditioning the approximate reuse made is kept apart: a request without the opt-in encodes its prompt and
+    /// pictures again (the fresh bits), one with it takes either, the exact one first.</summary>
+    [Fact]
+    public void AnApproximateConditioningIsNotHandedToARequestWithoutTheOptIn()
+    {
+        RgbImage a = Picture(16, 8, (x, y) => x * .01f);
+        DiffusionRequest Edit(bool reuse) => new()
+        {
+            Prompt = "edit", Seed = 5, ReuseTextEncoderKv = reuse, References = new[] { new DiffusionReference(a) },
+        };
+        var family = new FakeFamily { ReusesTextEncoderKv = true };
+        using var pipeline = Pipeline(family);
+        Assert.False(pipeline.Run(Edit(true)).Timings.ReusedConditioning);
+        Assert.True(pipeline.Run(Edit(true)).Timings.ReusedConditioning);
+        Assert.False(pipeline.Run(Edit(false)).Timings.ReusedConditioning);   // the approximate one is not its
+        Assert.True(pipeline.Run(Edit(false)).Timings.ReusedConditioning);
+        Assert.True(pipeline.Run(Edit(true)).Timings.ReusedConditioning);     // the exact one now
+        Assert.Equal(new[] { true, false }, family.Conditioner.TextReuse);
+    }
+
     // ---- guidance and contracts
 
     [Fact]
@@ -509,6 +745,83 @@ public sealed class DiffusionPipelineTests
             for (int x = 16; x < 32; x++)
                 for (int c = 0; c < 3; c++)
                     Assert.Equal(source.Pixels[(y * 32 + x) * 3 + c], result.Image.Pixels[(y * 32 + x) * 3 + c]);
+    }
+
+    /// <summary>
+    /// A transparent edit presents its references without the hidden RGB of fully transparent pixels, to the encoders and
+    /// to the noise alike: flattened over gray for an RGB VAE, as RGBA with gray under alpha 0 for an RGBA VAE. Two sources
+    /// that differ only there give the same picture; a default edit still hands the caller's pictures to the noise.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATransparentEditPresentsItsReferencesWithoutHiddenRgb(bool vaeHasAlpha)
+    {
+        RgbImage Source(float hidden)
+        {
+            var pixels = new float[32 * 16 * 3];
+            var alpha = new float[32 * 16];
+            for (int y = 0; y < 16; y++)
+                for (int x = 0; x < 32; x++)
+                {
+                    int i = y * 32 + x;
+                    alpha[i] = x < 8 ? 0f : x < 12 ? .5f : 1f;
+                    for (int c = 0; c < 3; c++) pixels[i * 3 + c] = x < 8 ? hidden : (x + y + c) / 64f;
+                }
+            return new RgbImage(32, 16, pixels, alpha);
+        }
+        RgbImage mask = Picture(32, 16, (x, _) => x < 16 ? 1f : 0f);
+        RgbImage other = Picture(16, 16, (x, y) => (x * y) / 256f);
+        var runs = new List<(FakeFamily Family, DiffusionResult Result, RgbImage Source)>();
+        foreach (float hidden in new[] { 0f, 1f })
+        {
+            var family = new FakeFamily { Geometry = new FakeFamily().Geometry with { VaeHasAlpha = vaeHasAlpha } };
+            using var pipeline = Pipeline(family);
+            RgbImage source = Source(hidden);
+            runs.Add((family, pipeline.Run(new DiffusionRequest
+            {
+                Prompt = "repaint", Seed = 5,
+                References = new[] { new DiffusionReference(source), new DiffusionReference(other) },
+                Mask = new EditMaskOptions { Mask = mask, PreserveSourceAlpha = true },
+            }), source));
+        }
+        foreach (var (family, _, source) in runs)
+        {
+            RgbImage keyed = Assert.Single(family.NoisePictures)[0];
+            Assert.Same(other, family.NoisePictures[0][1]);
+            Assert.Equal((32, 16), (keyed.Width, keyed.Height));
+            Assert.Equal(.5f, keyed.Pixels[0]);
+            if (vaeHasAlpha) Assert.Same(source.Alpha, keyed.Alpha);
+            else Assert.Null(keyed.Alpha);
+            Assert.All(family.Vae.Encoded, image => Assert.Equal(vaeHasAlpha && image.Width == 32, image.Alpha != null));
+        }
+        Assert.Equal(Bits(runs[0].Family.NoisePictures[0][0].Pixels), Bits(runs[1].Family.NoisePictures[0][0].Pixels));
+        Assert.Equal(runs[0].Family.Vae.Encoded.Count, runs[1].Family.Vae.Encoded.Count);
+        for (int i = 0; i < runs[0].Family.Vae.Encoded.Count; i++)
+            Assert.Equal(Bits(runs[0].Family.Vae.Encoded[i].Pixels), Bits(runs[1].Family.Vae.Encoded[i].Pixels));
+        // Visible pixels and the alpha agree; hidden pixels keep their own source's RGB.
+        RgbImage a = runs[0].Result.Image, b = runs[1].Result.Image;
+        Assert.Equal(runs[0].Source.Alpha, a.Alpha);
+        Assert.Equal(a.Alpha, b.Alpha);
+        for (int i = 0; i < a.Alpha.Length; i++)
+            for (int c = 0; c < 3; c++)
+                if (a.Alpha[i] > 0) Assert.Equal(a.Pixels[i * 3 + c], b.Pixels[i * 3 + c]);
+                else Assert.Equal((runs[0].Source.Pixels[i * 3 + c], runs[1].Source.Pixels[i * 3 + c]), (a.Pixels[i * 3 + c], b.Pixels[i * 3 + c]));
+
+        // The default edit is unchanged: the encoders and the noise get the caller's pictures.
+        var plain = new FakeFamily { Geometry = new FakeFamily().Geometry with { VaeHasAlpha = vaeHasAlpha } };
+        using (var pipeline = Pipeline(plain))
+        {
+            RgbImage source = Source(1f);
+            pipeline.Run(new DiffusionRequest
+            {
+                Prompt = "repaint", Seed = 5,
+                References = new[] { new DiffusionReference(source) },
+                Mask = new EditMaskOptions { Mask = mask },
+            });
+            Assert.Same(source, Assert.Single(plain.NoisePictures)[0]);
+            Assert.Same(source, Assert.Single(plain.Vae.Encoded));
+        }
     }
 
     [Fact]
@@ -609,6 +922,64 @@ public sealed class DiffusionPipelineTests
         Assert.ThrowsAny<OperationCanceledException>(() => pipeline.Run(new DiffusionRequest(), new CancellationToken(canceled: true)));
         Assert.DoesNotContain(family.Events, e => e.StartsWith("condition") || e.StartsWith("noise"));
     }
+
+    // ---- cancellation through the image models: a request's token (QwenImageParams.CancellationToken) reaches the runtime
+
+    /// <summary>
+    /// Qwen-Image-2.1 (no constructor ran, its pipeline the fake family's): a token cancelled during step 1 stops the picture
+    /// before step 2, from the token alone (the step callback does not throw), and the phase workspaces are released.
+    /// </summary>
+    [Fact]
+    public void AQwenImagePictureCancelledDuringAStepStopsBeforeTheNextAndReleasesTheWorkspaces()
+    {
+        var family = new FakeFamily();
+        QwenImage21DiffusionModel model = QwenImage21TurboTests.ModelOf(QwenImageVariant.Base, backend: BackendType.GgmlMetal);
+        SetField(typeof(QwenImage21DiffusionModel), model, "_pipeline", Pipeline(family));
+        ACancelDuringStepOneStopsBeforeStepTwo(family, p => model.GenerateImage("a cat", p));
+    }
+
+    /// <summary>MiniMax-H3-Image, the same: the token reaches its pipeline.</summary>
+    [Fact]
+    public void AMiniMaxH3ImagePictureCancelledDuringAStepStopsBeforeTheNextAndReleasesTheWorkspaces()
+    {
+        var family = new FakeFamily();
+        var model = (MiniMaxH3ImageDiffusionModel)RuntimeHelpers.GetUninitializedObject(typeof(MiniMaxH3ImageDiffusionModel));
+        // What the constructor would have set; the pipeline runs the fake family.
+        SetField(typeof(MiniMaxH3ImageDiffusionModel), model, "_family", new MiniMaxH3ImageFamily(MiniMaxH3ImageSampling.ReleaseSigmas));
+        SetField(typeof(MiniMaxH3ImageDiffusionModel), model, "_generationLock", new object());
+        SetField(typeof(MiniMaxH3ImageDiffusionModel), model, "_adapters", AdapterSet.Empty);
+        SetField(typeof(MiniMaxH3ImageDiffusionModel), model, "_pipeline", Pipeline(family));
+        ACancelDuringStepOneStopsBeforeStepTwo(family, p => model.GenerateImage("a cat", p));
+    }
+
+    private static void ACancelDuringStepOneStopsBeforeStepTwo(FakeFamily family, Func<QwenImageParams, RgbImage> run)
+    {
+        using var cancel = new CancellationTokenSource();
+        var steps = new List<int>();
+        var p = new QwenImageParams
+        {
+            CancellationToken = cancel.Token,
+            // Only cancels: a host's step callback used to have to throw to stop a picture.
+            OnStep = (step, _, _) => { steps.Add(step); if (step == 1) cancel.Cancel(); },
+        };
+        Assert.ThrowsAny<OperationCanceledException>(() => run(p));
+        Assert.Equal(new[] { 1 }, steps);
+        Assert.Equal(new[] { "step 0" }, family.Events.Where(e => e.StartsWith("step")).ToArray());
+        Assert.DoesNotContain("decode", family.Events);
+        Assert.Contains("release denoiser workspace", family.Events);
+        Assert.Contains("release conditioner workspace", family.Events);
+        // The weights stay resident, and the model goes on serving.
+        Assert.DoesNotContain("release denoiser", family.Events);
+        family.Events.Clear();
+        RgbImage next = run(new QwenImageParams());
+        Assert.Equal(3, family.Events.Count(e => e.StartsWith("step")));
+        Assert.Contains("decode", family.Events);
+        Assert.Equal((32, 16), (next.Width, next.Height));
+    }
+
+    private static void SetField(Type owner, object target, string field, object value) =>
+        (owner.GetField(field, BindingFlags.Instance | BindingFlags.NonPublic) ?? throw new MissingFieldException(owner.Name, field))
+            .SetValue(target, value);
 
     // ---- residency
 

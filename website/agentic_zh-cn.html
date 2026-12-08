@@ -73,7 +73,8 @@
   <p>同一个 <code>AgentAppHost</code> 也能运行在 macOS、Linux 与 Windows 上。在这些平台上，<code>AgentExecutionMode.Auto</code>（或 <code>Process</code>）会以原生进程、在桌面 OS 沙箱中运行命令与技能脚本，而不是使用内嵌运行时。设置了 <code>networkHosts</code> 白名单时，这一桌面后端会拒绝需要联网的启动，而不是放宽它无法强制执行的访问范围。</p>
   <h3 id="desktop">Mac 与 Windows 上的 TensorAgent</h3>
   <p><a href="tensoragent_zh-cn.html#install-macos">macOS 安装</a> · <a href="tensoragent_zh-cn.html#install-windows">Windows 安装</a> · <a href="tensoragent_zh-cn.html#first-run">选择第一个模型</a> · <a href="tensoragent_zh-cn.html#tools">配置代码与浏览器工具</a></p>
-  <p>同一个项目构建 Mac Catalyst 与 Windows WinUI 桌面 TensorAgent，共享页面、会话、技能与可搜索的模型家族目录。当前目录共 41 个条目，包含较大的 Gemma/Qwen、Muse-Glimmer、GPT OSS、Nemotron、Mistral、Hunyuan、LFM3、DiffusionGemma、DeepSeek 与 GLM，以及 Qwen-Image 2.1/Turbo、LTX 2.5 Distilled 和两个 MiniMax-H3 检查点。系统内存档位决定是否可加载，新增条目大多仍为实验性；元数据、哈希与容量检查不能证明所有模型/设备推理通过。Qwen-Image 2.1 Turbo 提供 AD-Q4_K（24 GB）与 Q8_0（32 GB）两种固定 8 步条目。Qwen3.8 Flash Next 提供 48 GB 的 UD-Q2_K_XL 和实验性 32 GB UD-IQ1_M 条目，使用映射 n-gram/专家权重按需读取；实际性能取决于内存、GPU 与 SSD。</p>
+  <p>同一个项目构建 Mac Catalyst 与 Windows WinUI 桌面 TensorAgent，共享页面、会话、技能与可搜索的模型家族目录。当前目录共 44 个条目，包含较大的 Gemma/Qwen、Muse-Glimmer、GPT OSS、Nemotron、Mistral、Hunyuan、LFM3、DiffusionGemma、DeepSeek 与 GLM，以及 Qwen-Image 2.1/Turbo、LTX 2.5 Distilled 和两个 MiniMax-H3 检查点。系统内存档位决定是否可加载，新增条目大多仍为实验性；元数据、哈希与容量检查不能证明所有模型/设备推理通过。Qwen-Image 2.1 Turbo 提供 AD-Q4_K（24 GB）与 Q8_0（32 GB）两种固定 8 步条目。Qwen3.8 Flash Next 提供 48 GB 的 UD-Q2_K_XL 和实验性 32 GB UD-IQ1_M 条目，使用映射 n-gram/专家权重按需读取；实际性能取决于内存、GPU 与 SSD。</p>
+  <p>Qwen4 35B-A3B 的 <code>UD-Q4_K_XL</code> 条目位于 48 GB 档，使用可选的 F16 投影器读取图像；应用默认使用 n-gram 推测，而 CLI/服务端可以用 <code>--spec</code> 启用内嵌 MTP。<a href="tensoragent_zh-cn.html#catalog">目录与应用验证范围 →</a></p>
   <p>桌面使用 <code>GgmlOps</code>（Mac 为 <code>ggml_metal</code>，Windows 按构建/设备能力选择后端）。代码与浏览器技能运行真实进程；Mac 使用 Seatbelt，Windows 需启用<strong>不使用沙箱运行</strong>。后台窗口中的生成继续运行，工作期间阻止 App Nap 与闲置睡眠。缓存按目录预算分配，lean-cache 条目采用保守分配；较早一次 Qwen3.8 27B 测量中，应用内存从 18.8 GB 降到 8.8 GB。在 M5 Pro / Gemma 4 E2B 上，Mac 应用的解码速度与同一份 CoreCLR 宿主代码相差不到 3%，首 token 约晚 60 毫秒；这是特定模型/设备的测量。2026-10-01 的 Windows x64 / RTX 3080 Laptop Debug 与 Release 检查覆盖特定聊天、文件、代码、合成视觉、取消与恢复，不覆盖目录下载、原生选择器、音视频生成、所有模型/后端或长时间运行。确切记录见 TensorAgent README。</p>
   <figure class="page-shot">
     <img src="assets/screenshots/tensoragent-mac.png" alt="Mac 上的 TensorAgent：Qwen-Image 2.1 将 TensorSharp 横幅背景改为深蓝色星空并保留文字，结果下方提供比较原图和再次编辑按钮" width="3018" height="1900" loading="lazy">
@@ -108,13 +109,13 @@
   <p><code>--skills-dir</code>（可重复）或 <code>TS_SKILLS_DIR</code> 显式指定技能根目录。两者都未给出时，CLI 与服务端会从当前工作目录向上直到 Git 仓库根目录，依次查找每个已存在的 <code>.agents/skills</code> 目录（离得最近的优先；不在仓库内时只检查当前工作目录），另外还有二进制文件旁边的 <code>skills</code> 目录（不存在时自动创建）。CLI 最后才查找这个目录。在服务端，它同时是上传目录，因此总会被扫描，而且最先扫描：同名时上传的技能优先；即使用 <code>--skills-dir</code> 或 <code>TS_SKILLS_DIR</code> 替换了 <code>.agents/skills</code> 默认根，它也仍在列表中。个人或全局技能目录绝不会被隐式导入。</p>
 
   <h3 id="find-skills">发现、检查并安装社区技能</h3>
-  <p>内置 <code>find-skills</code> 使用共享 .NET 工具搜索 skills.sh、检查公开 GitHub 包，并安装检查过的固定提交；发现/安装不需要 Node、Git 或子进程。TensorAgent 开启 <strong>Network</strong>，服务端设置 <code>--skills-allow-network</code>；当前请求还必须能访问 <code>find-skills</code>。显式空技能选择会关闭这些工具。</p>
+  <p>内置 <code>find-skills</code> 使用共享 .NET 工具搜索 skills.sh，把公开 GitHub 包固定到一个提交安装，并在同一轮中使用；发现/安装不需要 Node、Git 或子进程。TensorAgent 开启 <strong>Network</strong>，服务端设置 <code>--skills-allow-network</code>；请求还须能访问 <code>find-skills</code>（默认可以）。显式空技能选择会关闭这些工具。<strong>默认行为：</strong>找到合适技能后直接安装并使用，无需用户另行要求安装；网络开关即关闭方式。</p>
   <div class="table-scroll"><table><thead><tr><th>工具</th><th>行为</th></tr></thead><tbody>
-    <tr><td><code>skills_search(query, owner?)</code></td><td>返回包标识、来源、链接与安装次数；安装次数不证明质量。</td></tr>
-    <tr><td><code>skills_inspect(package)</code></td><td>获取固定提交的说明、兼容性、许可与文件清单，不执行仓库代码。</td></tr>
-    <tr><td><code>skills_install(package, revision?)</code></td><td>仅安装同请求检查过的提交，不覆盖同名技能；需要宿主的可写安装目录。</td></tr>
+    <tr><td><code>skills_search(query, owner?)</code></td><td>每条结果给出包名、安装次数、<code>status</code> 和下一步的确切调用：<code>skills_install(package="…")</code>，已安装时为 <code>skills_read</code>。安装次数不证明质量。</td></tr>
+    <tr><td><code>skills_inspect(package)</code></td><td>可选：获取固定提交的说明、兼容性、许可与文件清单，不执行仓库代码。</td></tr>
+    <tr><td><code>skills_install(package, revision?)</code></td><td>自行检查并按单个提交安装，返回 <code>Installed owner/repo@name from &lt;url&gt; @ &lt;commit&gt;</code>、能否在本机运行、说明内容（作为第三方工具输出）与下一步调用。已安装的包直接复用，重名时安装为 <code>&lt;owner&gt;-&lt;name&gt;</code>，失效条目会给出搜索结果中的下一个。</td></tr>
   </tbody></table></div>
-  <p>包名使用 <code>owner/repository@manifest-name</code>。服务端与 TensorAgent 配置可写注册表；CLI 默认只读，提供搜索/检查。安装请求立即获得新技能，其他活跃请求保留原范围；后续请求再通过普通发现获得它。安装本身不授予代码/脚本执行权限，外部依赖仍可能不可用。</p>
+  <p>包名使用 <code>owner/repository@manifest-name</code>。压缩包必须带有固定提交的 ID；来源会被记录并显示在技能页和对话中。中心技能的文本绝不进入系统提示词。安装不执行任何代码；脚本只能经沙盒中的 <code>skills_run</code> 运行，它会先安装 PEP 723 内联依赖，技能自带的 <code>uv run {baseDir}/scripts/…</code> 命令也按 <code>skills_run</code> 执行。iOS 上需要外部程序或编译型包的技能会被拒绝，返回 <code>Cannot run on iOS: …</code> 及下一个可尝试的结果。每轮最多新安装两个技能。其他智能体的工具名（<code>WebSearch</code>、<code>Bash</code>、<code>Read</code> 等）会映射到本机的调用；只有说明、没有脚本的中心技能会被告知当前数据从哪里获取；重复的搜索、工作区未变时重复的 shell 命令或已失败的调用，直接返回第一次的结果。CLI 默认注册表只读，提供搜索/检查。</p>
   <p>当前共享包共 <strong>17</strong> 个，新增 <code>find-skills</code>、<code>grill-me</code>、<code>grill-with-docs</code>、<code>tdd</code> 与 <code>handoff</code>。静态兼容性检查判定 15 个适合进程内移动宿主；<code>playwright</code> 与 <code>web-artifacts-builder</code> 不进入移动目录。静态判定与成功安装都不是模型任务质量证明：Gemma 4 E4B Q8 的受控 macOS Metal 工作流为 3/4 完整任务通过，一个 HTML 按钮语义失败；没有原生 GUI、Windows 或真实 iOS 的全工作流结论。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/agent_skills.md">协议、审计来源与验证限制 →</a></p>
 
   <h2 id="code-tools">四个代码工具，默认关闭</h2>
@@ -167,7 +168,7 @@
     <tbody>
       <tr><td><code>--code-exec-allow-network</code></td><td>关闭</td><td>让所有模型生成命令使用不受域名过滤的宿主 IP 网络，包括 LAN / loopback 服务。</td></tr>
       <tr><td><code>--skills-allow-network</code></td><td>关闭</td><td>只为已经获准执行的技能脚本开放网络；不会影响 <code>shell</code>。</td></tr>
-      <tr><td><code>--code-exec-allow-install</code></td><td>关闭</td><td>允许宿主代为执行可识别的 pip / npm 安装。宿主读取并校验包名，只用预构建 wheel / 禁用 npm 脚本，并从模型命令中移除安装部分。</td></tr>
+      <tr><td><code>--code-exec-allow-install</code></td><td>关闭</td><td>允许宿主代为执行可识别的 pip / npm 安装。宿主读取并校验包名，只用预构建 wheel（macOS 上另可在沙盒中构建纯 Python 源码包）/ 禁用 npm 脚本，并从模型命令中移除安装部分。</td></tr>
     </tbody>
   </table>
   </div>

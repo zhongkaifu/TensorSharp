@@ -78,9 +78,9 @@ Shipped implementations:
 
 | Name | Class | Weights | Notes |
 | --- | --- | --- | --- |
-| `draft-head` | `DraftHeadSpeculator` | required | One token per pass, chaining its own hidden output: NextN/MTP embedded in the trunk (Qwen 3.6, Qwen 3.8 27B, GLM 5.2, GLM-5.3), Gemma 4's separate assistant GGUF, and Qwen 3.8 Flash Next's shared MTP head (a separate GGUF on `--draft-model`). EAGLE-shaped heads fit here unchanged. |
-| `block` | `BlockDraftSpeculator` | required | A whole block per pass with a confidence head: DeepSeek V4 DSpark, MiniMax-M3.1 DSpark (a `dflash` GGUF with a Markov head that its native executor loads with the target on a layer split; [card](models/minimax-m3.md#dspark-speculative-decoding)), DFlash and DFlash2 (Muse-Glimmer, Qwen 3.8). DeepSeek V4.1 DSpark is experimental: the loader accepts a `deepseek41-dspark` drafter on `ggml_cuda` / `ggml_cpu`; initial text/image HTTP probes with trained weights passed using two-GPU layer split on `ggml_cuda`; broad quality and throughput remain unqualified. |
-| `ngram` | `NGramSpeculator` | **none** | Suffix matching over the sequence's own tokens (prompt-lookup decoding). Needs no weights, but only runs on a model that can speculate at all (see [Adding a new model](#adding-a-new-model)): not on GPT-OSS, Mistral 3 or Hunyuan Dense, never on Nemotron-H, on MiniMax-M3.1 only on a layer split (not under `--tp`), and on DeepSeek V4 / V4.1 and Muse-Glimmer only while their drafter is loaded. |
+| `draft-head` | `DraftHeadSpeculator` | required | One token per pass, chaining its own hidden output: NextN/MTP embedded in the trunk (Qwen 3.6, Qwen 3.8 27B, [Qwen4 Unsloth UD-Q4_K_XL](models/qwen4.md), GLM 5.2, GLM-5.3), Gemma 4's separate assistant GGUF, and Qwen 3.8 Flash Next's shared MTP head (a separate GGUF on `--draft-model`). EAGLE-shaped heads fit here unchanged. |
+| `block` | `BlockDraftSpeculator` | required | A whole block per pass with a confidence head: DeepSeek V4 DSpark, MiniMax-M3.1 DSpark (a `dflash` GGUF with a Markov head that its native executor loads with the target on a layer split; [card](models/minimax-m3.md#dspark-speculative-decoding)), DFlash and DFlash2 (Muse-Glimmer, Qwen 3.8), Nemotron 3.5 Lightning's DFlash and DSpark drafters on Nemotron-H ([card](models/nemotron.md#block-drafters-dflash--dspark)), and the gpt-oss-20b DFlash drafter on GPT-OSS ([card](models/gptoss.md#8-serving-mechanisms)). DeepSeek V4.1 DSpark is experimental: the loader accepts a `deepseek41-dspark` drafter on `ggml_cuda` / `ggml_cpu`; initial text/image HTTP probes with trained weights passed using two-GPU layer split on `ggml_cuda`; broad quality and throughput remain unqualified. |
+| `ngram` | `NGramSpeculator` | **none** | Suffix matching over the sequence's own tokens (prompt-lookup decoding). Needs no weights, but only runs on a model that can speculate at all (see [Adding a new model](#adding-a-new-model)): not on Mistral 3 or Hunyuan Dense, on MiniMax-M3.1 only on a layer split (not under `--tp`), and on DeepSeek V4 / V4.1 and Muse-Glimmer only while their drafter is loaded. |
 | `auto` | — | — | Default: use whatever drafter the checkpoint carries. A checkpoint without one declines, and the reason names `--spec-type ngram`. |
 
 ### Layer 3 — the weights (`IDraftHead`)
@@ -300,10 +300,11 @@ One caveat worth stating: some models' `SpecForward` is not drafter-independent
 — DeepSeek V4 / V4.1 share the fused verify kernel with their drafter
 and refuse to run without it. Those report `SpeculationProfitable` as false when
 no drafter is loaded, so weight-free speculation is declined rather than
-crashed. Qwen 3.5/3.6/3.8, GLM 5.2, GLM-5.3, GLM-5.3-Flash, Qwen 3.8 Flash Next and Gemma 4 have
+crashed. Qwen 3.5/3.6/3.8, GLM 5.2, GLM-5.3, GLM-5.3-Flash, Qwen 3.8 Flash Next, Gemma 4 and GPT-OSS have
 drafter-independent trunks and accept `--spec-type ngram` on any checkpoint,
 within each trunk's own backend gate: Gemma 4 on the ggml backends (`ggml_cpu`
-included) and on `cuda`, Qwen 3.8 Flash Next on every backend it loads on, and
+included) and on `cuda`, Qwen 3.8 Flash Next on every backend it loads on, GPT-OSS
+on every backend, and
 GLM-5.3-Flash where its recurrent-state rollback is available (for
 GLM-5.3-Flash it is the only drafter: its NextN block is not built, and its KDA
 recurrent state is snapshotted and restored the way Qwen's GDN state is - see
@@ -314,15 +315,15 @@ filled when a speculator asks for it. TensorAgent ships the assistant GGUF as an
 optional download, so this is what makes speculation reachable there at all.)
 
 Families that do not implement `ISpeculativeTarget` have no speculative trunk
-for any algorithm, n-gram included: GPT-OSS, Mistral 3 and Hunyuan Dense
+for any algorithm, n-gram included: Mistral 3 and Hunyuan Dense
 decode plainly whatever `--spec` or `--spec-type` says.
 
 A model can also refuse speculation outright. `ISpeculativeTarget.SpeculationRefusal`
 is a correctness verdict, not a speed one: a non-null reason makes the planner,
 `SpeculatorRegistry.Create`, the CLI and the draft-head loader all decline, the
 engine logs the reason once, and every request decodes plainly. Use it when the
-trunk's verify cannot reproduce its own decode (see
-[Nemotron-H refuses speculation](#nemotron-h-refuses-speculation)); use
+trunk's verify cannot reproduce its own decode (the legacy Nemotron-H model did, see
+[Nemotron-H: from a refusal to the shared runtime](#nemotron-h-refuses-speculation)); use
 `SpeculationProfitable` when it only would not pay.
 
 ## Operator surface
@@ -344,6 +345,20 @@ without `--spec` or `--draft-model`, and with `TS_SPEC` unset, they leave it off
 and both hosts log one startup warning that says so (`Speculative decoding stays
 OFF: …`) rather than leaving only the engine's "off (not requested)" plan line.
 
+**Qwen4 embedded MTP.** The Unsloth `Qwen4-35B-A3B` `UD-Q4_K_XL` package at
+revision `85a51187d937d87d799be9a10fa30732ee31432c` includes its NextN block
+(41 blocks, `nextn_predict_layers = 1`). Keep both shards and point `--model`
+at `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`; enable MTP
+with `--spec`, without `--draft-model`. This documentation update checked
+metadata and loader selection, without re-running inference or benchmarks.
+The ggml-org distribution's separate sidecar follows its own format-validation
+path; it does not determine whether the embedded Unsloth package can speculate.
+The repository also provides [Apple Silicon](../config/qwen4-35b-a3b.json)
+(`UD-Q4_K_XL`) and [NVIDIA](../config/qwen4-35b-a3b-cuda.json) (`UD-IQ4_XS`)
+configurations; add `--spec` to enable their embedded heads. See the
+[Qwen4 model card](models/qwen4.md) for pinned downloads, CLI/server commands
+and validation scope.
+
 The historical `--mtp-spec`, `--no-mtp-spec`, `--mtp-draft`, `--mtp-pmin`,
 `--mtp-type` and `--mtp-draft-model` spellings (and the old `--spec-draft-model`,
 `--spec-draft-n-max` and `--spec-draft-conf-min` aliases) have been removed: each fails
@@ -361,6 +376,30 @@ its own default rather than sharing one: `0.15` for a per-token head (top-1
 probability over its top-10 logits), `0.35` for a block drafter (the CUMULATIVE
 prefix probability, so the same number is far stricter), `0` for n-gram (where it
 scales the required match length instead).
+
+### Startup verifier warmup
+
+Set `TS_SPEC_VERIFY_WARMUP=prompt:reservation` to prime the singleton greedy
+verifier for a representative prompt on a replay-capable tensor executor.
+For a 4,119-token prompt with a 4,327-token total K/V reservation, set
+`TS_SPEC_VERIFY_WARMUP=4119:4327`. The reservation includes scheduler slack.
+The warmup follows the configured draft window and runs the normal verification
+and commit for each width on a pooled slot. This supports MTP and block
+drafters such as DFlash2 on the unified runtime.
+
+The option is off by default. It adds a dummy prefill and keeps plans and
+their buffers in memory at startup. A later request can reuse a plan when
+its slot bindings and attention window match. A different shape, or a slot
+reclaimed under memory pressure, builds its own plan. The
+`Speculative verifier reused warmed N-row plan` log confirms actual reuse.
+Measure startup duration separately from request latency.
+
+On GGML CUDA, `TS_GGML_CUDA_FUSED_VERIFY_EXPERT_DOWN=1` allows verification
+graphs to fuse the Q4_K expert down projection with its ordered, route-weighted
+reduction. The runtime uses the existing on-device expert selection. The
+executor checks the GPU, resident weight layout and row count before taking
+this path. Unsupported quantizations, widths and expert placements use the
+ordinary verifier graph.
 
 ### The per-request stats line
 
@@ -924,7 +963,7 @@ plain decoding, and AgentTurnBench's streams diverged from plain greedy at token
 10 of 192 (spec prompt, n-gram and draft head alike, on CUDA and Metal) and at
 token 88 of 96 over a checkpoint clone; the stale context also cost acceptance
 (n-gram 57% before, 89% after, 67.9 -> 100.8 tok/s against 46.5 plain on an A40).
-`Gemma4Model.SwaSlotsToRestore` now restores every saved row only when the kept
+The legacy `Gemma4Model.SwaSlotsToRestore` (removed with that model in 2026-11) restored every saved row only when the kept
 prefix will be re-forwarded (`acceptedRows < verifyRows`) and nothing on a full
 acceptance. `Gemma4SwaVerifyRestoreTests` pins the rule;
 `Gemma4SwaRollbackExactnessTests.AcceptedDraftWindow_LeavesTheNextDecodeExact`
@@ -960,7 +999,7 @@ drafts 12, a 13-row verify that crosses into the large-batch GEMM on purpose (se
 `--spec-draft` still wins.
 
 Two more things were hiding in the 8-row verify, both found with the phase
-counters (`TS_GMTP_PROFILE=1`) on the real TensorAgent host path:
+counters (`TS_GMTP_PROFILE=1`, removed with the legacy Gemma 4 model in 2026-11) on the real TensorAgent host path:
 
 - **The per-op tail.** After the fused kernel the trunk ran the output norm, a
   262K-vocab LM-head matmul over the 8 rows and the tanh softcap as separate ops
@@ -1403,8 +1442,8 @@ The culprit is the per-row recurrent-state snapshot path. Turning the snapshots 
 them on diverges. Nine rows
 is also where ggml's 2..8-row matvec kernels give way to the large-batch path,
 which is the same boundary Gemma 4 already avoids for speed
-(`Gemma4Model.SpecPreferredDraftWindow`: 7, or 2 for a dense, mostly IQ4_XS
-checkpoint on `ggml_metal`).
+(the legacy `Gemma4Model.SpecPreferredDraftWindow`: 7, or 2 for a dense, mostly IQ4_XS
+checkpoint on `ggml_metal`; that model was removed in 2026-11).
 
 **The default on `ggml_cuda` is not affected.** `Qwen35Model.SpecPreferredDraftWindow` is at most 7
 on a recurrent trunk (a DFlash drafter on `ggml_cuda`; 3 otherwise), and a preferred window
@@ -1455,12 +1494,41 @@ expensive part was always the host round trip, not the copy.
 `BackendType.Cuda` already has that path (`MtpSnapshotRecurrentStateCudaDevice`);
 ggml_cuda does not.
 
-## Nemotron-H refuses speculation
+<a id="nemotron-h-refuses-speculation"></a>
+## Nemotron-H: from a refusal to the shared runtime
 
-The 2026-09-16 campaign ran Nemotron 3.5 Lightning (`nemotron_h_moe`, MXFP4_MOE)
-with its DSpark drafter: no draft was ever accepted, every solo greedy request
-differed from the same request without the drafter, and decode ran at 0.55x.
-Measured in-process on one A40 (`ggml_cuda`), one question at a time:
+Nemotron-H speculates on the shared decoder runtime (`NemotronRuntimeModel`) with n-gram drafts, with the Nemotron 3.5
+MTP head (the trunk's NextN block, or an MTP GGUF via `--draft-model`), and with Nemotron 3.5 Lightning's published
+DFlash and DSpark block drafters (`--draft-model`). One graph lowering serves its decode steps and its
+verify windows, so they run the same attention and MoE code. The Mamba-2 layers keep every verify row's scan state (the
+K snapshots of `ggml_ssm_scan`) and conv history, and committing an accepted prefix copies that row's state into the
+live one. Measured on Nemotron 3.5 Lightning (Q4_0, `ggml_cuda`, one A40):
+- The MTP head accepted 64.5-85.7 % of its 3-token drafts and decoded 1.12-1.24x as fast as plain decoding.
+- n-gram drafts ran at 0.95-1.03x.
+- Verify windows matched the plain steps' argmax on 24/24 rows, and on 24/24 and 23/24 rows with rewinds.
+
+A speculative stream follows plain greedy decoding up to the GPU batch-shape near-ties every family has: MTP streams
+parted where plain decoding's top two logits were 0.06-0.19 apart (see [what greedy parity
+delivers](#what-greedy-parity-delivers)).
+
+The DFlash and DSpark drafters run as the runtime's block-draft graph programs on every executor:
+- **DSpark.** Its Markov head is chained on the device. Its attention sinks are the attention op's fifth operand
+  (`ggml_flash_attn_ext_add_sinks` on GGML; a sink column of the softmax on the tensor executors). Its block is causal,
+  and its bonus anchor leaves 7 drafts in an 8-row block.
+- **DFlash.** It attends the whole history, which is served with a window of the trunk's context (at most 8,192
+  positions), and its rotary is YaRN-scaled.
+
+On Lightning Q4_0, the acceptance length (accepted + verifies) / verifies was:
+- DSpark: 2.8-6.2 on `ggml_cuda` and 2.8-5.6 on `cuda`, decoding at 0.85-1.52x and 1.03-1.58x of plain decoding;
+- DFlash: 1.7-3.5, at 0.74-1.22x.
+
+NVIDIA reports 3.75 and 3.16 at draft length 7. A verify of 8 rows on this MoE trunk costs about three decode steps,
+which bounds the speed-up. Details: [Nemotron-H](models/nemotron.md#block-drafters-dflash--dspark).
+
+The legacy per-op `NemotronModel` refused speculation, and the record of why follows. The 2026-09-16 campaign ran
+Nemotron 3.5 Lightning (`nemotron_h_moe`, MXFP4_MOE) with its DSpark drafter. No draft was ever accepted, every solo
+greedy request differed from the same request without the drafter, and decode ran at 0.55x. Measured in-process on one
+A40 (`ggml_cuda`), one question at a time:
 
 | Question | Result |
 | --- | --- |
@@ -1469,11 +1537,9 @@ Measured in-process on one A40 (`ggml_cuda`), one question at a time:
 | Do verify rows equal plain decoding? | No: 0.2-0.8 per row for a 4- or 8-row verify. Running the MoE row by row leaves 0.2-0.5; running MoE **and** attention row by row makes it exact (the Mamba-2 multi-row scan is already exact). |
 | What does an exact verify cost? | 116 ms for 4 rows row by row (4.1x a 28 ms plain step); the batched verify is 187 ms; one DSpark block is 70 ms per-op. |
 
-So an exact verify costs as much as decoding its rows one at a time, before the
-drafter runs, and an inexact one changes the output. `NemotronModel` therefore
-reports `SpeculationRefusal` (both `nemotron_h` and `nemotron_h_moe` share the
-attention half of the mismatch), refuses DFlash/DSpark drafters before reading
-the file, and serves plain decoding with a one-time warning.
+So in the legacy model an exact verify cost as much as decoding its rows one at a time, before the drafter ran, and an
+inexact one changed the output. It reported `SpeculationRefusal`, refused DFlash/DSpark drafters before reading the
+file, and served plain decoding with a one-time warning.
 
 The drafter had its own bug, in shared code: DFlash's attention-sink path added
 the per-head sink to the post-softmax attention weights. A sink is a logit that
@@ -1481,10 +1547,20 @@ joins the softmax denominator (`ggml_soft_max_add_sinks`, gpt-oss); adding it
 afterwards spread tens of units of attention mass evenly over a ~1000-key window.
 With teacher forcing on the trunk's own greedy tokens, the first draft matched the
 next token 0 of 47 times before the fix and 17 of 47 after it. Later block
-positions stay weak (mean accepted prefix 0.45-0.57 depending on in-block
-causality and on the bonus-anchor reading, where NVIDIA reports 3.75 of 7 on
-SPEED-Bench), so more of this drafter is still unverified; that matters again
-only if the trunk gets a bit-exact verify.
+positions stayed weak (mean accepted prefix 0.45-0.57, where NVIDIA reports 3.75
+of 7 on SPEED-Bench).
+
+The shared runtime found four more faults in how the export was read:
+- The loader probed `blk.0.attn_sinks`, but the export names the sinks
+  `blk.N.attn_sinks.weight`, so the sinks were silently dropped.
+- `dflash.sample_from_anchor` is stored as a bool, which the string read took for
+  a missing key, so it ran as true. That made row 0 a draft instead of the bonus
+  anchor.
+- The block's causal mask was not applied.
+- The encoder's last target, 52 on a 52-layer trunk, is the stream leaving the
+  stack, which the loader refused.
+
+With these fixed, the acceptance lengths above follow.
 
 ## Measuring it
 
@@ -1501,8 +1577,8 @@ other half of the A/B.
 TensorAgent use — with the conversation shapes an agent produces and reports,
 per request, the tokens per prefill step, TTFT, prefill and decode rates and the
 speculative counters; it compares every speculative stream against plain greedy
-token for token. `TS_GMTP_PROFILE=1` prints the Gemma 4 verify's phase timing
-(embed+PLE / kernel / norm+head+copy), `TS_SPEC_DRAFT=N` sets the window.
+token for token. `TS_SPEC_DRAFT=N` sets the window (the legacy Gemma 4 model's `TS_GMTP_PROFILE` phase timing went
+with it in 2026-11).
 
 Final Mac numbers on the TensorAgent host path (M5 Pro, ggml_metal, the phone's
 settings, a 5k-token system prompt, greedy; `benchmarks/TensorAgentTtftBench

@@ -25,22 +25,6 @@ namespace TensorSharp.Models
         private void BuildMesh(string executionIdentity)
         {
             int stages = _requestedStages, tp = _requestedTensorParallel;
-            if (tp > 1 && stages == 1 && LayerSplitGroup == null && _tpGroup is GgmlTensorParallelGroup && GraphTensorParallelism)
-            {
-                // Tensor parallelism as whole-forward graphs on ggml's meta device: the model is laid
-                // out as on one device (global heads, unsharded weights), and each graph's weight and
-                // state leaves are spread over the ranks by their split (GraphWeightSplit).
-                ValidateShardable(tp);
-                _graphTpRanks = Enumerable.Range(0, tp).ToArray();
-                _shardDegree = 1;
-                _shardRankOffset = 0;
-                _localHeads = Config.NumHeads;
-                _localKvHeads = Config.NumKVHeads;
-                IAllocator rank0 = _tpGroup.GetAllocator(0);
-                _mesh = new DeviceMesh(1, 1, _ => rank0, null, null);
-                Console.WriteLine($"  Tensor parallelism: whole-forward graphs over {tp} GPUs (ggml's meta device).");
-                return;
-            }
             // A distributed TP group shards by its GLOBAL degree; a stage group (local or a pipeline node's) by its own.
             bool distributedTp = tp > 1 && stages == 1 && LayerSplitGroup == null;
             int shardDegree = tp == 1 ? 1 : distributedTp ? GlobalTpDegree : tp;
@@ -76,26 +60,14 @@ namespace TensorSharp.Models
                 // geometry; every collective here spans one stage's T devices.
                 if (IsGgmlBackend)
                     GgmlBasicOps.TensorParallelSetGlobalGeometry(tp, 0);
+                EnableRankGraphs(tp);
             }
             else if (tp > 1)
             {
                 if (_tpGroup == null || _tpGroup.Degree != tp)
                     throw new InvalidOperationException($"Tensor parallelism needs a group of {tp} devices.");
                 _mesh = new DeviceMesh(1, tp, d => _tpGroup.GetAllocator(d), _tpGroup, null);
-                _rankGraphs = RankGraphsServe(tp);
-                _rankSumsCrossHost = _rankGraphs && ExecutorFor(_mesh.Allocator(0, 0)) is IRankedGraphExecutor ranked && ranked.RanksSumOnHost(tp);
-                if (_rankGraphs)
-                {
-                    // A streaming executor sums each partial as the last rank hands it in; a compiling one (GGML) runs
-                    // the ranks' plans together, pausing at every all-reduce (IRankedGraphExecutor).
-                    if (ExecutorFor(_mesh.Allocator(0, 0)) is TensorGraphExecutor)
-                    {
-                        var collective = new MeshCollective(_mesh, 0);
-                        for (int r = 0; r < tp; r++)
-                            ((TensorGraphExecutor)ExecutorFor(_mesh.Allocator(0, r))).JoinCollective(collective, r);
-                    }
-                    Console.WriteLine($"  Tensor parallelism: each of {tp} devices runs its shard of every step as a graph, in lockstep.");
-                }
+                EnableRankGraphs(tp);
             }
             else
             {
@@ -103,20 +75,47 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>Ranks of tensor-parallel graphs (ggml's meta device), or null.</summary>
-        private int[] _graphTpRanks;
+        /// <summary>
+        /// Per-rank graphs for a local mesh of <paramref name="tp"/> ranks a stage (<see cref="_rankGraphs"/>): one stage's
+        /// group (tensor parallelism), or every stage's of a hybrid placement. GGML's executor runs the stage's plans together,
+        /// pausing at every all-reduce (IRankedGraphExecutor); the tensor executors run each rank's own plan in lockstep, the
+        /// stage's last rank to reach an all-reduce summing every partial (a collective a stage, TensorGraphExecutor.RunRanked).
+        /// </summary>
+        private void EnableRankGraphs(int tp)
+        {
+            _rankGraphs = RankGraphsServe(tp);
+            if (!_rankGraphs) return;
+            IGraphExecutor lead = ExecutorFor(_mesh.Allocator(0, 0));
+            _rankSumsCrossHost = lead is IRankedGraphExecutor ranked && ranked.RanksSumOnHost(tp, _mesh.Stages);
+            if (lead is TensorGraphExecutor)
+                for (int s = 0; s < _mesh.Stages; s++)
+                {
+                    var collective = new MeshCollective(_mesh, s);
+                    for (int r = 0; r < tp; r++)
+                        ((TensorGraphExecutor)ExecutorFor(_mesh.Allocator(s, r))).JoinCollective(collective, r);
+                }
+            Console.WriteLine(_mesh.Stages == 1
+                ? $"  Tensor parallelism: each of {tp} devices runs its shard of every step as a graph, in lockstep."
+                : $"  Hybrid parallelism: each of {_mesh.Stages} whole-layer stages runs its layers as per-rank graphs over its {tp} devices.");
+        }
 
         /// <summary>
-        /// Tensor parallelism as each rank's own program (direct CUDA, and the managed executor of a simulated group):
-        /// every rank traces its shard of the step on its device's executor, the ranks' nodes interleaved block by block
-        /// (TryRunRankedGraphStep); each block's partial is summed by <see cref="GraphOp.AllReduce"/> before it joins the
-        /// rank's copy of the residual stream. Routed experts are sharded like the dense feed-forwards (each expert's
-        /// width), not spread whole over the ranks as the per-op path does, so such a model runs only as these graphs.
+        /// Tensor parallelism as each rank's own program (every executor that lowers the shared decoder: GGML's, direct CUDA's
+        /// and the managed executor of a simulated group, all as compiled plans that replay and advance a decode step): every
+        /// rank traces its shard of the step for its device, the ranks' nodes interleaved block by block, and the ranks' plans
+        /// run together from one all-reduce to the next (TryRunRankedGraphStep, RankRunner); each block's partial is summed by
+        /// <see cref="GraphOp.AllReduce"/> before it joins the rank's copy of the residual stream. A hybrid placement runs each
+        /// whole-layer stage so over its own group, the stream passing from stage to stage (TryRunStagedGraphStep). Routed
+        /// experts are sharded like the dense feed-forwards (each expert's width), not spread whole over the ranks as the
+        /// per-op path does, so such a model runs only as these graphs.
         /// </summary>
         private bool _rankGraphs;
 
         /// <summary>Whether this model's tensor-parallel steps run as per-rank graphs (see <see cref="_rankGraphs"/>).</summary>
         protected bool RankGraphs => _rankGraphs;
+
+        /// <summary>Tests: whether the placement's steps run as per-rank graphs (tensor parallelism, or every stage of a hybrid).</summary>
+        internal bool RunsRankGraphs => _rankGraphs;
 
         /// <summary>Per-rank graphs whose all-reduces go through host memory (<see cref="IRankedGraphExecutor.RanksSumOnHost"/>):
         /// every step pays a host round trip a reduction, two a layer.</summary>
@@ -129,13 +128,16 @@ namespace TensorSharp.Models
         /// state); default: families without recurrent layers, whose blocks the runtime emits.</summary>
         protected virtual bool RanksLower => !_anyRecurrent;
 
+        /// <summary>Whether the mesh's steps run as per-rank graphs: the family lowers a rank's shard, no layer's experts run on
+        /// the host, and the group is this process's own devices (a distributed group's ranks of other nodes run the per-op
+        /// path's collectives); the executor runs ranks of <paramref name="tp"/> devices over the mesh's stages.</summary>
         private bool RankGraphsServe(int tp)
-            => GraphLoweringEnabled && GraphRotary != null && RanksLower && !MoeCpuOffloadConfig.IsEnabled
-               && StepAdapter == null && GlobalTpDegree == tp && TpRankOffset == 0
+            => GraphLoweringEnabled && AttentionLowers && RanksLower && !MoeOffload.IsEnabled
+               && StepAdapter == null && GlobalTpDegree == _mesh.DeviceCount && TpRankOffset == 0
                && ExecutorFor(_mesh.Allocator(0, 0)) switch
                {
                    TensorGraphExecutor => true,
-                   IRankedGraphExecutor ranked => ranked.RunsRanks(tp),
+                   IRankedGraphExecutor ranked => ranked.RunsRanks(tp, _mesh.Stages),
                    _ => false,
                };
 
@@ -181,23 +183,15 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>
-        /// Tensor parallelism runs as whole-forward graphs on ggml's meta device: the family lowers
-        /// (rotary, mixers) and no layer keeps its experts on the host; recurrent stacks wait for
-        /// their state splits. Opt-in (TS_GRAPH_TENSOR_PARALLEL=1) until validated on GPUs with peer
-        /// access: on MIG slices without it (the 2026-11-10 lab VM) the meta device's internal
-        /// all-reduce faults in flash attention or hangs, and --tp keeps the per-op path.
-        /// </summary>
-        private bool GraphTensorParallelism
-            => GraphRotary != null && !_anyRecurrent && !MoeCpuOffloadConfig.IsEnabled
-               && Environment.GetEnvironmentVariable("TS_GRAPH_TENSOR_PARALLEL") == "1";
-
         private void ValidateShardable(int degree)
         {
             if (degree <= 1) return;
             var problems = new List<string>();
             if (Config.NumHeads % degree != 0) problems.Add($"{Config.NumHeads} attention heads");
             if (Config.NumKVHeads % degree != 0) problems.Add($"{Config.NumKVHeads} KV heads");
+            // Layers of their own KV head count (Gemma 4's global layers) split them too.
+            foreach (int kv in _layerKvHeads.Distinct())
+                if (kv != Config.NumKVHeads && kv % degree != 0) problems.Add($"{kv} KV heads of some layers");
             if (Config.IntermediateSize > 0 && Config.IntermediateSize % degree != 0) problems.Add($"FFN width {Config.IntermediateSize}");
             problems.AddRange(ShardingProblems(degree));
             if (problems.Count > 0)
@@ -220,7 +214,26 @@ namespace TensorSharp.Models
                 else head = checked(head + resident);
             }
             if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
-            return LayerSplitPlan.CreateWeighted(bytes, stages, 0, 1, embedding, head, false);
+            return LayerSplitPlan.CreateWeighted(bytes, stages, 0, 1, embedding, head, false, LayerCutAllowed);
+        }
+
+        /// <summary>Every device of the mesh holds weight copies (its ranks' shards and replicas, its stages' layers), whichever
+        /// group or stage list its allocators came from.</summary>
+        protected override void CollectWeightDevices(List<IAllocator> devices)
+        {
+            base.CollectWeightDevices(devices);
+            if (_mesh == null) return;
+            for (int stage = 0; stage < _mesh.Stages; stage++)
+                for (int rank = 0; rank < _mesh.TensorParallel; rank++)
+                    devices.Add(_mesh.Allocator(stage, rank));
+        }
+
+        /// <summary>A KV-shared layer attends its source's operands of the same step: no stage starts between them.</summary>
+        protected override bool LayerCutAllowed(int layer)
+        {
+            for (int l = layer; l < Config.NumLayers; l++)
+                if (SharesKv(l) && KvSourceOf(l) < layer) return false;
+            return true;
         }
 
         // ---------------------------------------------------------------- weight ownership
@@ -278,62 +291,246 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- sharding
 
+        /// <summary>The weight layout this load sharded under (D06), or null without tensor parallelism.</summary>
+        public WeightShardPlan WeightShardPlan { get; private set; }
+
         /// <summary>
-        /// Shard every layer's projections for its stage's tensor-parallel group, with the
-        /// existing (tested) sharding helpers bound to that group in turn: column-parallel
-        /// Q/K/V and gate/up (segment-aware when fused), row-parallel attention output and down.
+        /// Shard every layer's projections for its stage's tensor-parallel group (D06): the stage's layout is first stated as
+        /// <see cref="WeightShardSpec"/>s (<see cref="DescribeStageWeights"/>: column-parallel Q/K/V and gate/up, segment-aware
+        /// when fused, row-parallel attention output and down, routed and shared experts, the vectors that follow a
+        /// column-parallel output), then applied by the existing (tested) sharding helpers bound to that group in turn.
         /// </summary>
         private void ShardForMesh()
         {
+            var plan = new WeightShardPlan();
             for (int stage = 0; stage < _mesh.Stages; stage++)
             {
                 using IDisposable bound = BindTensorParallelGroup(_mesh.Group(stage));
-                var columns = new List<string>();
-                var rows = new List<string>();
-                for (int l = 0; l < Config.NumLayers; l++)
+                List<WeightShardSpec> specs = DescribeStageWeights(stage);
+                ApplyShardSpecs(specs, stage);
+                foreach (WeightShardSpec spec in specs) plan.Add(spec);
+                if (stage == _mesh.Stages - 1) ShardHeadByVocab();
+            }
+            WeightShardPlan = plan;
+        }
+
+        /// <summary>Where a weight ended up after sharding, for the descriptor tests: per rank, whole, or not loaded.</summary>
+        internal (bool Sharded, bool Whole) WeightResidencyForTests(string name)
+            => (_tpWeights.ContainsKey(name) || _tpQuantWeights.ContainsKey(name), _weights.ContainsKey(name) || _quantWeights.ContainsKey(name));
+
+        /// <summary>The tensor-parallel layout of the layers <paramref name="stage"/> owns, in the order it is applied.</summary>
+        internal List<WeightShardSpec> DescribeStageWeights(int stage)
+        {
+            var specs = new List<WeightShardSpec>();
+            void Matrix(string name, WeightRole role, int layer, WeightShardAxis axis, bool pattern = false)
+                => specs.Add(new WeightShardSpec(name, role, layer, axis, WeightStorage.Matrix, IsPattern: pattern));
+            void Vector(string name, WeightRole role, int layer, params int[] segments)
+                => specs.Add(new WeightShardSpec(name, role, layer, WeightShardAxis.OutputRows, WeightStorage.Vector, segments));
+            for (int l = 0; l < Config.NumLayers; l++)
+            {
+                if (!OwnsLayer(l) || _mesh.StageOf(l) != stage) continue;
+                string p = $"blk.{l}.";
+                int qRows = Config.NumHeads * KeyDimOf(l) * (GatedAttentionOutput ? 2 : 1);
+                int kRows = KvHeadsOf(l) * KeyDimOf(l), vRows = KvHeadsOf(l) * ValueDimOf(l);
+                if (!HasMixer(l)) { }   // a feed-forward layer (LayerHasMixer)
+                else if (_recurrentLayer[l])
+                    specs.Add(new WeightShardSpec(p + "*", WeightRole.RecurrentMixer, l, WeightShardAxis.FamilyDefined, WeightStorage.FamilyOwned));
+                else if (_qkvFused[l])
                 {
-                    if (!OwnsLayer(l) || _mesh.StageOf(l) != stage) continue;
-                    string p = $"blk.{l}.";
-                    int qRows = Config.NumHeads * _keyDim * (GatedAttentionOutput ? 2 : 1);
-                    if (_recurrentLayer[l])
-                        ShardRecurrentLayer(l);
-                    else if (_qkvFused[l])
-                        ShardConcatenatedColumnParallel(p + "attn_qkv.weight",
-                            qRows, Config.NumKVHeads * _keyDim, Config.NumKVHeads * _valueDim);
-                    else
-                        columns.AddRange(new[] { p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight" });
-                    if (!_recurrentLayer[l])
-                        columns.AddRange(HeadParallelLayerWeights(l));   // per-head rows, in the query's head blocks
-                    if (_gateUpFused[l])
-                        ShardFusedGateUpColumnParallel(p + "ffn_gate_up.weight");
-                    else
-                        columns.AddRange(new[] { p + "ffn_gate.weight", p + "ffn_up.weight" });
-                    if (!_recurrentLayer[l])
-                        rows.Add(p + "attn_output.weight");
-                    rows.Add(p + "ffn_down.weight");
-                    if (_rankGraphs && _moeLayer[l])
+                    specs.Add(new WeightShardSpec(p + "attn_qkv.weight", WeightRole.AttentionQkv, l, WeightShardAxis.OutputRows,
+                        WeightStorage.Matrix, new[] { qRows, kRows, vRows }));
+                    // The fused [q | k | v] bias (FuseProjectionBiases): each rank's blocks of the three, as its product's rows.
+                    if (AttentionProjectionsHaveBiases) Vector(p + "attn_qkv.bias", WeightRole.AttentionQkv, l, qRows, kRows, vRows);
+                }
+                else if (SharesKv(l))
+                {
+                    Matrix(p + "attn_q.weight", WeightRole.AttentionQuery, l, WeightShardAxis.OutputRows);   // a KV-shared layer projects its queries only
+                    if (AttentionProjectionsHaveBiases) Vector(p + "attn_q.bias", WeightRole.AttentionQuery, l, qRows);
+                }
+                else
+                {
+                    Matrix(p + "attn_q.weight", WeightRole.AttentionQuery, l, WeightShardAxis.OutputRows);
+                    Matrix(p + "attn_k.weight", WeightRole.AttentionKey, l, WeightShardAxis.OutputRows);
+                    Matrix(p + "attn_v.weight", WeightRole.AttentionValue, l, WeightShardAxis.OutputRows);
+                    if (AttentionProjectionsHaveBiases)
                     {
-                        // Each routed expert and the shared expert split by their width, like a dense feed-forward:
-                        // every rank runs every selected expert's slice. GGML's mul_mat_id reads one stacked tensor, so
-                        // there each rank gets its own stack; other executors take the members one at a time.
-                        if (IsGgmlBackend)
-                        {
-                            ShardStackedExperts(p + "ffn_gate_exps.weight", columns: true, stage);
-                            ShardStackedExperts(p + "ffn_up_exps.weight", columns: true, stage);
-                            ShardStackedExperts(p + "ffn_down_exps.weight", columns: false, stage);
-                        }
-                        else
-                        {
-                            columns.AddRange(new[] { p + "ffn_gate_exps.", p + "ffn_up_exps." });
-                            rows.Add(p + "ffn_down_exps.");
-                        }
-                        columns.AddRange(new[] { p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight" });
-                        rows.Add(p + "ffn_down_shexp.weight");
+                        Vector(p + "attn_q.bias", WeightRole.AttentionQuery, l, qRows);
+                        Vector(p + "attn_k.bias", WeightRole.AttentionKey, l, kRows);
+                        Vector(p + "attn_v.bias", WeightRole.AttentionValue, l, vRows);
                     }
                 }
-                ShardWeightsForTensorParallelism(columns, rows);
-                if (_mesh.Stages == 1) ShardHeadByVocab();
+                if (IsAttentionLayer(l))
+                {
+                    foreach (string perHead in HeadParallelLayerWeights(l))   // per-head rows, in the query's head blocks
+                        Matrix(perHead, WeightRole.AttentionPerHead, l, WeightShardAxis.OutputRows, pattern: true);
+                    // Per-head attention sinks: a rank's own heads, as its queries.
+                    if (AttentionSinksWeight(l) is { } sinks) Vector(sinks, WeightRole.AttentionSinks, l, Config.NumHeads);
+                    Matrix(p + "attn_output.weight", WeightRole.AttentionOutput, l, WeightShardAxis.InputColumns);
+                }
+                if (!HasFeedForward(l)) continue;   // a mixer layer (LayerHasFeedForward)
+                if (_gateUpFused[l])
+                    specs.Add(new WeightShardSpec(p + "ffn_gate_up.weight", WeightRole.FeedForwardGateUp, l, WeightShardAxis.OutputRows,
+                        WeightStorage.Matrix, Halves: true));
+                else
+                {
+                    Matrix(p + "ffn_gate.weight", WeightRole.FeedForwardGate, l, WeightShardAxis.OutputRows);
+                    Matrix(p + "ffn_up.weight", WeightRole.FeedForwardUp, l, WeightShardAxis.OutputRows);
+                }
+                Matrix(p + "ffn_down.weight", WeightRole.FeedForwardDown, l, WeightShardAxis.InputColumns);
+                if (!(_rankGraphs && _moeLayer[l])) continue;
+                // Each routed expert and the shared expert split by their width, like a dense feed-forward: every rank runs
+                // every selected expert's slice. GGML's mul_mat_id reads one stacked tensor, so there each rank gets its own
+                // stack; other executors take the members one at a time. A fused [gate | up] stack (Gemma 4's
+                // ffn_gate_up_exps) splits each half by the ranks, so a rank's slice of an expert is [gate_r | up_r].
+                bool fusedExperts = _stackedExpertWeights.ContainsKey(p + "ffn_gate_up_exps.weight");
+                void Stack(string name, WeightRole role, WeightShardAxis axis, bool halves = false)
+                    => specs.Add(new WeightShardSpec(name, role, l, axis, WeightStorage.ExpertStack, Halves: halves));
+                void Members(string prefix, WeightRole role, WeightShardAxis axis, bool halves = false)
+                {
+                    // The members by name: the prefix would take the per-expert scales (ffn_up_exps.scale), read whole.
+                    foreach (string member in _stackedExpertMemberNames.Where(n => n.StartsWith(prefix, StringComparison.Ordinal)))
+                        specs.Add(new WeightShardSpec(member, role, l, axis, WeightStorage.ExpertMember, Halves: halves));
+                }
+                if (IsGgmlBackend)
+                {
+                    if (fusedExperts)
+                        Stack(p + "ffn_gate_up_exps.weight", WeightRole.ExpertGateUp, WeightShardAxis.OutputRows, halves: true);
+                    else
+                    {
+                        // Experts without a gate (Nemotron-H's ReLU^2 experts) split their up stack alone.
+                        if (_stackedExpertWeights.ContainsKey(p + "ffn_gate_exps.weight"))
+                            Stack(p + "ffn_gate_exps.weight", WeightRole.ExpertGate, WeightShardAxis.OutputRows);
+                        Stack(p + "ffn_up_exps.weight", WeightRole.ExpertUp, WeightShardAxis.OutputRows);
+                    }
+                    Stack(p + "ffn_down_exps.weight", WeightRole.ExpertDown, WeightShardAxis.InputColumns);
+                }
+                else if (fusedExperts)
+                {
+                    Members(p + "ffn_gate_up_exps.", WeightRole.ExpertGateUp, WeightShardAxis.OutputRows, halves: true);
+                    Members(p + "ffn_down_exps.", WeightRole.ExpertDown, WeightShardAxis.InputColumns);
+                }
+                else
+                {
+                    // Gate and up members in the order the loader recorded them (one pass over both prefixes).
+                    foreach (string member in _stackedExpertMemberNames.Where(n => n.StartsWith(p + "ffn_gate_exps.", StringComparison.Ordinal)
+                        || n.StartsWith(p + "ffn_up_exps.", StringComparison.Ordinal)))
+                        specs.Add(new WeightShardSpec(member, member.StartsWith(p + "ffn_gate_exps.", StringComparison.Ordinal)
+                            ? WeightRole.ExpertGate : WeightRole.ExpertUp, l, WeightShardAxis.OutputRows, WeightStorage.ExpertMember));
+                    Members(p + "ffn_down_exps.", WeightRole.ExpertDown, WeightShardAxis.InputColumns);
+                }
+                Matrix(p + "ffn_gate_shexp.weight", WeightRole.SharedExpertGate, l, WeightShardAxis.OutputRows);
+                Matrix(p + "ffn_up_shexp.weight", WeightRole.SharedExpertUp, l, WeightShardAxis.OutputRows);
+                Matrix(p + "ffn_down_shexp.weight", WeightRole.SharedExpertDown, l, WeightShardAxis.InputColumns);
+                // Per-expert biases of the gate and up rows (GPT-OSS's ffn_{gate,up}_exps.bias, [E, ff]): each rank's slice of
+                // every expert's width, as its stacks'. The down bias stays whole: a family adds it on rank 0 only.
+                specs.Add(new WeightShardSpec(p + "ffn_gate_exps.bias", WeightRole.ExpertBias, l, WeightShardAxis.OutputRows, WeightStorage.ExpertBias));
+                specs.Add(new WeightShardSpec(p + "ffn_up_exps.bias", WeightRole.ExpertBias, l, WeightShardAxis.OutputRows, WeightStorage.ExpertBias));
             }
+            return specs;
+        }
+
+        /// <summary>
+        /// Shards <paramref name="specs"/> with the helper each storage and axis takes: the vectors, fused projections, expert
+        /// stacks and family-owned layouts as they come, the plain column- and row-parallel matrices together at the end.
+        /// </summary>
+        private void ApplyShardSpecs(IReadOnlyList<WeightShardSpec> specs, int stage)
+        {
+            var columns = new List<string>();
+            var rows = new List<string>();
+            foreach (WeightShardSpec spec in specs)
+            {
+                switch (spec.Storage)
+                {
+                    case WeightStorage.FamilyOwned:
+                        ShardRecurrentLayer(spec.Layer);
+                        break;
+                    case WeightStorage.Vector:
+                        ShardVectorSegments(spec.Name, spec.Segments.ToArray());
+                        break;
+                    case WeightStorage.ExpertStack:
+                        ShardStackedExperts(spec.Name, columns: spec.Axis == WeightShardAxis.OutputRows, stage, halves: spec.Halves);
+                        break;
+                    case WeightStorage.ExpertBias:
+                        ShardExpertBiasColumns(spec.Name);
+                        break;
+                    case WeightStorage.Matrix or WeightStorage.ExpertMember when spec.Segments != null:
+                        ShardConcatenatedColumnParallel(spec.Name, spec.Segments.ToArray());
+                        break;
+                    case WeightStorage.Matrix or WeightStorage.ExpertMember when spec.Halves:
+                        ShardFusedGateUpColumnParallel(spec.Name);
+                        break;
+                    case WeightStorage.Matrix or WeightStorage.ExpertMember:
+                        (spec.Axis == WeightShardAxis.OutputRows ? columns : rows).Add(spec.Name);
+                        break;
+                }
+            }
+            ShardWeightsForTensorParallelism(columns, rows);
+        }
+
+        /// <summary>
+        /// A one-dimensional F32 weight whose values follow a column-parallel projection's output rows (a bias, the per-head
+        /// attention sinks), the concatenation of <paramref name="segments"/>: rank r keeps its slice of each segment, in order,
+        /// on its own device (no-op where the weight is absent or the group is not tensor-parallel).
+        /// </summary>
+        private void ShardVectorSegments(string name, params int[] segments)
+        {
+            if (!IsTensorParallel || !_weights.TryGetValue(name, out Tensor w)) return;
+            int ranks = TpDegree, degree = GlobalTpDegree, offset = TpRankOffset;
+            long total = 0;
+            foreach (int segment in segments)
+            {
+                if (segment % degree != 0)
+                    throw new NotSupportedException($"{Config.Architecture}: '{name}' ({segment} values) does not split over {degree} ranks.");
+                total += segment;
+            }
+            if (w.ElementCount() != total)
+                throw new InvalidOperationException($"{Config.Architecture}: '{name}' holds {w.ElementCount()} values, {total} expected.");
+            float[] all = w.GetElementsAsFloat((int)total);
+            var shards = new Tensor[ranks];
+            for (int r = 0; r < ranks; r++)
+            {
+                var part = new float[total / degree];
+                int at = 0, written = 0;
+                foreach (int segment in segments)
+                {
+                    int width = segment / degree;
+                    Array.Copy(all, at + (offset + r) * width, part, written, width);
+                    written += width;
+                    at += segment;
+                }
+                shards[r] = new Tensor(_tpGroup.GetAllocator(r), DType.Float32, part.Length);
+                shards[r].SetElementsAsFloat(part);
+                HostWritten(shards[r]);
+            }
+            _tpWeights[name] = shards;
+            _weights.Remove(name);
+            w.Dispose();
+        }
+
+        /// <summary>Per-expert F32 biases [E, ff] (ggml [ff, E]) of a column-parallel expert stack: rank r keeps columns
+        /// [r ff / T, (r + 1) ff / T) of every expert's row, as its slice of the stack's output rows (no-op where absent).</summary>
+        private void ShardExpertBiasColumns(string name)
+        {
+            if (!IsTensorParallel || !_weights.TryGetValue(name, out Tensor w) || w.DimensionCount != 2) return;
+            int ranks = TpDegree, degree = GlobalTpDegree, offset = TpRankOffset;
+            int experts = (int)w.Sizes[0], width = (int)w.Sizes[1];
+            if (width % degree != 0)
+                throw new NotSupportedException($"{Config.Architecture}: '{name}' ({width} values an expert) does not split over {degree} ranks.");
+            float[] all = w.GetElementsAsFloat(experts * width);
+            int slice = width / degree;
+            var shards = new Tensor[ranks];
+            for (int r = 0; r < ranks; r++)
+            {
+                var part = new float[experts * slice];
+                for (int e = 0; e < experts; e++)
+                    Array.Copy(all, e * width + (offset + r) * slice, part, e * slice, slice);
+                shards[r] = new Tensor(_tpGroup.GetAllocator(r), DType.Float32, experts, slice);
+                shards[r].SetElementsAsFloat(part);
+                HostWritten(shards[r]);
+            }
+            _tpWeights[name] = shards;
+            _weights.Remove(name);
+            w.Dispose();
         }
 
         /// <summary>The per-rank vocabulary slices of the LM head on per-rank graphs (each rank's rows, in rank order).</summary>
@@ -406,7 +603,9 @@ namespace TensorSharp.Models
         /// <paramref name="stage"/>: each expert's output rows [r·ne1/T, (r+1)·ne1/T) (<paramref name="columns"/>, gate and
         /// up), or each row's input blocks [r·ne0/T, ...) (down, split on quantization-block boundaries).
         /// </summary>
-        private unsafe void ShardStackedExperts(string name, bool columns, int stage)
+        /// <param name="halves">A fused [gate | up] stack: each expert's two halves split apart, rank r's slice its gate rows
+        /// then its up rows (output rows [r·h/T, (r+1)·h/T) of each half of h rows).</param>
+        private unsafe void ShardStackedExperts(string name, bool columns, int stage, bool halves = false)
         {
             if (!_stackedExpertWeights.TryGetValue(name, out StackedExpertWeights w))
                 throw new NotSupportedException($"{Config.Architecture}: per-rank graphs on GGML need '{name}' as one stacked tensor.");
@@ -415,7 +614,7 @@ namespace TensorSharp.Models
             long rowBytes = NativeDequant.RowSize(w.GgmlType, ne0), perExpert = rowBytes * ne1;
             var type = (GgmlTensorType)w.GgmlType;
             long blockSize = GgufFile.GetBlockSize(type), typeSize = GgufFile.GetTypeSize(type);
-            if (columns ? ne1 % degree != 0 : (ne0 / blockSize) % degree != 0)
+            if (columns ? ne1 % (halves ? 2 * degree : degree) != 0 : (ne0 / blockSize) % degree != 0)
                 throw new NotSupportedException($"{Config.Architecture}: '{name}' ({ne0} x {ne1}) does not split over {degree} ranks.");
             long shardNe0 = columns ? ne0 : ne0 / degree, shardNe1 = columns ? ne1 / degree : ne1;
             long shardRowBytes = columns ? rowBytes : (ne0 / blockSize / degree) * typeSize;
@@ -430,7 +629,13 @@ namespace TensorSharp.Models
                 {
                     byte* from = src + e * perExpert;
                     byte* to = dst + e * shardRowBytes * shardNe1;
-                    if (columns)
+                    if (columns && halves)
+                    {
+                        long half = ne1 / 2, slice = shardNe1 / 2;
+                        Buffer.MemoryCopy(from + rank * slice * rowBytes, to, slice * rowBytes, slice * rowBytes);
+                        Buffer.MemoryCopy(from + (half + rank * slice) * rowBytes, to + slice * rowBytes, slice * rowBytes, slice * rowBytes);
+                    }
+                    else if (columns)
                         Buffer.MemoryCopy(from + rank * shardNe1 * rowBytes, to, shardRowBytes * shardNe1, shardRowBytes * shardNe1);
                     else
                         for (long j = 0; j < ne1; j++)
@@ -469,8 +674,6 @@ namespace TensorSharp.Models
 
         private void PrepareResidency()
         {
-            // Tensor-parallel graphs upload each weight's slices to the meta device on first use.
-            if (_graphTpRanks != null) return;
             if (_mesh.TensorParallel == 1)
             {
                 // One device, or whole layers: the single-device preload places each weight on
@@ -478,13 +681,12 @@ namespace TensorSharp.Models
                 PrepareCudaQuantizedWeightsForInference();
                 return;
             }
-            if (_mesh.Stages == 1 && LayerSplitGroup == null)
-            {
-                if (_rankGraphs) PrepareRankGraphResidency();
-                else PrepareCudaQuantizedWeightsForInferenceTP();
-                return;
-            }
-            PrepareHybridResidency();
+            if (_rankGraphs)
+                PrepareRankGraphResidency();
+            else if (_mesh.Stages == 1 && LayerSplitGroup == null)
+                PrepareCudaQuantizedWeightsForInferenceTP();
+            else
+                PrepareHybridResidency();
         }
 
         /// <summary>
@@ -535,9 +737,10 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
-        /// Per-rank graphs: each shard onto its rank's device, and every replicated weight onto every rank (each rank's
-        /// executor finds a weight under its own allocator); the head stays on rank 0, which runs it. Host copies of the
-        /// replicated weights are kept (the per-op embedding and sampling read them); the shards' are released.
+        /// Per-rank graphs: each shard onto its rank's device, and every replicated weight onto every rank of the stage that
+        /// reads it (each rank's executor finds a weight under its own device); the head stays on the last stage's rank 0,
+        /// which runs it. Host copies of the replicated weights are kept (the per-op embedding and sampling read them); the
+        /// shards' are released.
         /// </summary>
         /// <remarks>
         /// Where every rank holds its vocabulary slice of the head (<see cref="ShardHeadByVocab"/>), the whole head is not
@@ -551,59 +754,69 @@ namespace TensorSharp.Models
             bool ggml = _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan;
             if (_backend != BackendType.Cuda && !ggml) return;   // host-memory devices (simulated groups): nothing to upload
             if (ggml) EnsureQuantBackendAvailable();
-            int ranks = _mesh.TensorParallel;
-            long[] bytes = new long[ranks];
-            var resident = new HashSet<QuantizedWeight>[ranks];
-            for (int r = 0; r < ranks; r++) resident[r] = new HashSet<QuantizedWeight>(ReferenceEqualityComparer.Instance);
-            void PreloadShards(int r)
+            int ranks = _mesh.TensorParallel, devices = _mesh.DeviceCount;
+            long[] bytes = new long[devices];
+            var resident = new HashSet<QuantizedWeight>[devices];
+            for (int d = 0; d < devices; d++) resident[d] = new HashSet<QuantizedWeight>(ReferenceEqualityComparer.Instance);
+            void PreloadShards(int stage, int r)
             {
+                int device = _mesh.GlobalDevice(stage, r);
                 foreach (var kv in _tpQuantWeights)
                 {
                     QuantizedWeight shard = kv.Value[r];
-                    if (!shard.HasHostData || !ShouldPreloadCudaQuantWeightToDevice(kv.Key)) continue;
-                    if (Preload(shard, _mesh.Allocator(0, r), ggml))
+                    if (StageOfWeight(kv.Key) != stage || !shard.HasHostData || !ShouldPreloadCudaQuantWeightToDevice(kv.Key)) continue;
+                    if (Preload(shard, _mesh.Allocator(stage, r), ggml))
                     {
-                        bytes[r] += shard.RawBytes;
-                        resident[r].Add(shard);
+                        bytes[device] += shard.RawBytes;
+                        resident[device].Add(shard);
                     }
                 }
             }
-            // A ggml preload lands on the calling thread's active rank: one thread, rank by rank.
-            if (ggml)
-                for (int r = 0; r < ranks; r++)
-                {
-                    GgmlBasicOps.SetActiveRank(_mesh.GlobalDevice(0, r));
-                    PreloadShards(r);
-                    // The rank's expert stacks (each its own copy, read whole by its graph's mul_mat_id).
-                    foreach (var ((_, device), stack) in _rankStacks)
-                        if (device == _mesh.GlobalDevice(0, r) && stack.Stack.HasHostData && Preload(stack.Stack, null, ggml: true))
-                        {
-                            bytes[r] += stack.Bytes;
-                            stack.Stack.ReleaseHostData();
-                        }
-                }
-            else
-                _mesh.RunPerRank(0, PreloadShards);
+            for (int stage = 0; stage < _mesh.Stages; stage++)
+            {
+                int s = stage;
+                // A ggml preload lands on the calling thread's active rank: one thread, device by device.
+                if (ggml)
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        int device = _mesh.GlobalDevice(s, r);
+                        GgmlBasicOps.SetActiveRank(device);
+                        PreloadShards(s, r);
+                        // The rank's expert stacks (each its own copy, read whole by its graph's mul_mat_id).
+                        foreach (var ((_, holder), stack) in _rankStacks)
+                            if (holder == device && stack.Stack.HasHostData && Preload(stack.Stack, null, ggml: true))
+                            {
+                                bytes[device] += stack.Bytes;
+                                stack.Stack.ReleaseHostData();
+                            }
+                    }
+                else
+                    _mesh.RunPerRank(s, r => PreloadShards(s, r));
+            }
             bool wholeHeadOnHost = WholeHeadStaysOnHost;
             foreach (var kv in _quantWeights)
             {
                 QuantizedWeight weight = kv.Value;
                 if (!weight.HasHostData || !ShouldPreloadCudaQuantWeightToDevice(kv.Key) || kv.Key == "token_embd.weight") continue;
                 if (wholeHeadOnHost && kv.Key == "output.weight") continue;
-                int holders = IsHeadWeight(kv.Key) ? 1 : ranks;
+                int stage = StageOfWeight(kv.Key), holders = IsHeadWeight(kv.Key) ? 1 : ranks;
                 for (int r = 0; r < holders; r++)
                 {
-                    if (ggml) GgmlBasicOps.SetActiveRank(_mesh.GlobalDevice(0, r));
-                    if (Preload(weight, _mesh.Allocator(0, r), ggml)) bytes[r] += weight.RawBytes;
+                    int device = _mesh.GlobalDevice(stage, r);
+                    if (ggml) GgmlBasicOps.SetActiveRank(device);
+                    if (Preload(weight, _mesh.Allocator(stage, r), ggml)) bytes[device] += weight.RawBytes;
                 }
             }
             if (ggml) GgmlBasicOps.SetActiveRank(0);
             // Only a shard its rank holds gives up its host copy (another is read from the host).
             foreach (var kv in _tpQuantWeights)
                 for (int r = 0; r < kv.Value.Length; r++)
-                    if (resident[r].Contains(kv.Value[r]) && !ShouldRetainCudaHostQuantWeight(kv.Key)) kv.Value[r].ReleaseHostData();
-            for (int r = 0; r < bytes.Length; r++)
-                Console.WriteLine($"  Rank {r}: {bytes[r] / 1024 / 1024} MB of quantized weights resident.");
+                    if (resident[_mesh.GlobalDevice(StageOfWeight(kv.Key), r)].Contains(kv.Value[r]) && !ShouldRetainCudaHostQuantWeight(kv.Key))
+                        kv.Value[r].ReleaseHostData();
+            for (int d = 0; d < bytes.Length; d++)
+                Console.WriteLine(_mesh.Stages == 1
+                    ? $"  Rank {d}: {bytes[d] / 1024 / 1024} MB of quantized weights resident."
+                    : $"  Device {d} (stage {d / ranks}, rank {d % ranks}): {bytes[d] / 1024 / 1024} MB of quantized weights resident.");
         }
 
         /// <summary>Per-rank graphs leave the whole untied head on the host (see <see cref="PrepareRankGraphResidency"/>).</summary>

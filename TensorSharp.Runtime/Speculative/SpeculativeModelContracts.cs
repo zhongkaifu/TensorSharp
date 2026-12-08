@@ -592,7 +592,8 @@ namespace TensorSharp.Runtime.Speculative
         /// own drafter state: <paramref name="anchors"/>[i] is sequence i's next token
         /// at <paramref name="positions"/>[i], <paramref name="carries"/>[i] its carried
         /// feature row. Fills each <paramref name="tokensOut"/>[i] / <paramref name="confOut"/>[i]
-        /// with the drafter's full proposal block, before any gate. False when the
+        /// with the drafter's proposal block, before any gate. If <see cref="BatchDraftTakesNarrowBlocks"/> is true,
+        /// the caller can use the same shorter buffer length for every sequence. False when the
         /// drafter cannot batch; the caller then drafts per sequence.
         /// </summary>
         bool TryDraftBatch(IReadOnlyList<string> requestIds, int[] anchors, float[][] carries, int[] positions,
@@ -600,6 +601,10 @@ namespace TensorSharp.Runtime.Speculative
 
         /// <summary>Width of the proposal block <see cref="TryDraftBatch"/> fills per sequence.</summary>
         int BatchDraftBlockWidth => 0;
+
+        /// <summary>Whether <see cref="TryDraftBatch"/> takes blocks narrower than <see cref="BatchDraftBlockWidth"/> (the
+        /// drafts the step's windows can verify) and drafts only that many.</summary>
+        bool BatchDraftTakesNarrowBlocks => false;
 
         /// <summary>Whether <see cref="TryDraftChainBatch"/> runs the per-token draft head chains
         /// (<see cref="IDraftHead.DraftChain"/>) of several sequences in one pass.</summary>
@@ -630,6 +635,20 @@ namespace TensorSharp.Runtime.Speculative
         /// one-row decode 40).</summary>
         bool BatchedSpecExactWindow => false;
 
+        /// <summary>Select a reusable graph width for a multi-row verify. The scheduler limits padding to its
+        /// reserved window and still accepts only the real proposals and their anchor.</summary>
+        int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions) => requiredRows;
+
+        /// <summary>Width of a complete suffix proposal that can replace a single greedy request's learned block.</summary>
+        int BatchedSpecSuffixDraftTokens => 0;
+
+        /// <summary>Measure the entire multi-request step against verifying only its anchors. Requires exact windows.</summary>
+        bool BatchedSpecCostGovernor => false;
+
+        /// <summary>Use isolated, fixed-size prompt chunks and the ordinary one-row target arithmetic for greedy
+        /// verification. Draft proposals can still be batched. Zero retains the model's fast serving paths.</summary>
+        int CanonicalGreedyPrefillChunk => 0;
+
         /// <summary>
         /// Forward <paramref name="tokens"/> ([sequences * window], sequence-major:
         /// each sequence's anchor then its drafts, padded) at
@@ -641,6 +660,11 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         bool TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window,
             int[] tokens, int[] drawn, float[] features);
+
+        /// <summary>The same forward with a capacity hint for the first verify buffers. Only <paramref name="window"/> rows execute.</summary>
+        internal bool TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window,
+            int[] tokens, int[] drawn, float[] features, int reservedRows)
+            => TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, features);
 
         /// <summary>Advance sequence i of the last verify by <c>kept[i]</c> tokens
         /// (1 .. window). Throws when the caches may be partially advanced.</summary>
@@ -683,35 +707,10 @@ namespace TensorSharp.Runtime.Speculative
             logits = scratch;
             return TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, scratch, features);
         }
-    }
 
-    /// <summary>
-    /// A batched trunk that can run one sequence's prompt chunk inside its next
-    /// <see cref="IBatchedSpeculativeTarget.TryBatchedSpecVerify"/>: one forward over the
-    /// chunk's rows and the verify windows, so the verify reads no weights of its own.
-    /// </summary>
-    public interface IMixedStepPrefillTarget
-    {
-        /// <summary>
-        /// Stage <paramref name="tokens"/> of <paramref name="requestId"/> at
-        /// <paramref name="position"/> (its cache length) for the next batched verify. The
-        /// chunk takes the media rows queued since the last forward (queue them for its slice
-        /// first). <paramref name="whole"/>: the chunk must run whole (it ends the prompt or a
-        /// checkpoint); otherwise the trunk may run only a prefix of it. False when the chunk
-        /// cannot ride a verify; its media is then dropped, as it is when no verify runs it.
-        /// </summary>
-        bool StageMixedPrefill(string requestId, int[] tokens, int position, bool whole);
-
-        /// <summary>
-        /// End the staged chunk: true with the tokens a verify ran (a prefix of the chunk) and
-        /// its last row's logits; false when no verify ran it (nothing advanced). Throws when the
-        /// forward that carried it failed after writing its cache.
-        /// </summary>
-        bool TakeMixedPrefill(string requestId, out int tokensRun, out float[]? logits);
-
-        /// <summary>The prompt tokens a step that also decodes should carry
-        /// (<see cref="Scheduling.SchedulerConfig.MixedStepPrefillBudget"/>) when the configuration
-        /// does not set it; 0 leaves it unbounded.</summary>
-        int PreferredMixedStepPrefillTokens => 0;
+        /// <summary>The held-logit forward with an initial buffer capacity hint. Zero keeps the target's usual allocation.</summary>
+        internal bool TryBatchedSpecVerifyLogits(IReadOnlyList<string> requestIds, int[] positions, int window,
+            int[] tokens, float[] features, ref float[]? scratch, long scratchLength, out float[] logits, int reservedRows)
+            => TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, features, ref scratch, scratchLength, out logits);
     }
 }

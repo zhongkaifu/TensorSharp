@@ -233,6 +233,8 @@ public sealed class WebUiAdapter
     internal static (JsonElement Parameters, IReadOnlyList<IFormFile> Images, IFormFile Mask) ParseImageEditForm(
         IFormCollection form, long maxFileBytes)
     {
+        if (form.ContainsKey("maskForegroundMattePath") || form.Files.GetFiles("foregroundMatte").Count > 0)
+            throw new WebUiRequestRejectedException(400, new { error = "Send maskForegroundMattePath via the JSON image-edit route." });
         var masks = form.Files.GetFiles("mask");
         if (masks.Count > 1)
             throw new WebUiRequestRejectedException(400, new { error = "Only one mask file is allowed; it applies to the first image." });
@@ -252,7 +254,7 @@ public sealed class WebUiAdapter
                 if (values.Count != 1) throw new WebUiRequestRejectedException(400, new { error = $"{name} must have one value." });
                 fields[name] = values[0];
             }
-        foreach (string name in new[] { "steps", "cfg", "seed", "targetArea", "width", "height", "keepSourceSize", "maskInvert", "maskFeather", "maskCrop", "maskCropPadding" })
+        foreach (string name in new[] { "steps", "cfg", "seed", "targetArea", "width", "height", "keepSourceSize", "referenceFloor", "reuseReferenceKv", "reuseTextEncoderKv", "maskInvert", "maskFeather", "maskCrop", "maskCropPadding", "maskPreserveSourceAlpha" })
             if (form.TryGetValue(name, out var values))
             {
                 if (values.Count != 1) throw new WebUiRequestRejectedException(400, new { error = $"{name} must have one value." });

@@ -40,10 +40,10 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
     /// <summary>Every family on the shared runtime, with its synthetic fixture. A family that
     /// declares <c>ServingContract.SharedRuntime</c> must appear here
     /// (<see cref="ServingContractConformanceTests.EverySharedRuntimeFamilyHasAConformanceFixture"/>).</summary>
-    public static TheoryData<string> Families => new() { "mistral3", "hunyuan-dense" };
+    public static TheoryData<string> Families => new() { "mistral3", "hunyuan-dense", "qwen3vl" };
 
     /// <summary>The family ids in <see cref="Families"/>.</summary>
-    public static readonly string[] FamilyIds = { "mistral3", "hunyuan-dense" };
+    public static readonly string[] FamilyIds = { "mistral3", "hunyuan-dense", "qwen3vl" };
 
     /// <summary>Shared-runtime families the script here cannot drive, with the suite that proves the
     /// same mechanisms on the family's own synthetic fixtures. A recurrent stack rewinds only to its
@@ -57,11 +57,23 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         ["muse-glimmer"] = typeof(MuseGlimmerRuntimeConformanceTests),
         // Inkling 2 keeps short-conv state on every layer; it declares its placements and expert offload as gaps.
         ["inkling2"] = typeof(Inkling2RuntimeTests),
+        // Raon's RDA layers rewind only to their length or to zero; it declares its placements as gaps.
+        ["raon1nano"] = typeof(RaonRuntimeTests),
+        // Gemma 4's fixtures are its own (per-layer embeddings, KV sharing, two head widths, fused GeGLU experts).
+        ["gemma4"] = typeof(Gemma4RuntimeTests),
+        // DiffusionGemma's canvas steps (block rows over the prompt's cache) on the Gemma 4 backbone; it does not decode.
+        ["diffusion-gemma"] = typeof(DiffusionGemmaRuntimeTests),
+        // Nemotron-H's Mamba-2 layers rewind only to their length or to zero; its fixtures mix Mamba-2, attention and FFN blocks.
+        ["nemotron_h"] = typeof(NemotronRuntimeTests),
+        // GPT-OSS's fixtures are its own (sinks, biased projections, MXFP4 experts with biases, alternating sliding windows).
+        ["gptoss"] = typeof(GptOssRuntimeTests),
+        // Qwen3.8-Flash-Next's checkpoint is its own (hyper-connections, the PLE n-gram layer, QSA, Gated DeltaNet, shared-expert MoE).
+        ["qwen4exp"] = typeof(Qwen4ExpRuntimeConformanceTests),
     };
 
     /// <summary>Shared-runtime families that run whole-forward graphs only (StandardDecoderModel.RequiresGraphs): their
     /// dedicated suite has no per-op path to compare the graphs with. A family leaves the list when it gains one.</summary>
-    public static readonly IReadOnlySet<string> GraphOnlyFamilies = new HashSet<string>(StringComparer.Ordinal) { "inkling2" };
+    public static readonly IReadOnlySet<string> GraphOnlyFamilies = new HashSet<string>(StringComparer.Ordinal) { "inkling2", "raon1nano", "gemma4", "diffusion-gemma", "nemotron_h", "gptoss", "qwen4exp" };
 
     /// <summary>The mechanism test of routed experts on the host, which a dedicated suite of a dense family (no routed experts)
     /// does not declare.</summary>
@@ -84,7 +96,7 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
     public static TheoryData<string, int, int> Placements()
     {
         var data = new TheoryData<string, int, int>();
-        foreach (string family in new[] { "mistral3", "hunyuan-dense" })
+        foreach (string family in new[] { "mistral3", "hunyuan-dense", "qwen3vl" })
         {
             data.Add(family, 2, 1);
             data.Add(family, 1, 2);
@@ -103,6 +115,12 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
             Architecture = "hunyuan-dense", PreTokenizer = "hunyuan-dense", IncludeMistralControlTokens = false,
             IncludeQkNorms = true, RopeBase = 10000f, LayerCount = Layers, KeyLength = keyLength,
         },
+        // Qwen3-VL MoE text (its DeepStack and M-RoPE media paths are Qwen3VLRuntimeTests'): routed experts, QK-norm.
+        "qwen3vl" => new DenseDecoderSyntheticModelBuilder
+        {
+            Architecture = "qwen3vlmoe", PreTokenizer = "qwen2", IncludeMistralControlTokens = false,
+            IncludeQkNorms = true, RopeBase = 10000f, LayerCount = Layers, KeyLength = keyLength, MoeExperts = 4, MoeTopK = 2,
+        },
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     }).Write(Path.Combine(_dir, $"{family}-{keyLength}.gguf"));
 
@@ -113,6 +131,7 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         {
             "mistral3" => new Mistral3Model(path, backend, tp, group, stages),
             "hunyuan-dense" => new HunyuanDenseModel(path, backend, tp, group, stages),
+            "qwen3vl" => new Qwen3VLModel(path, backend, tp, group, stages),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
     }
@@ -121,32 +140,8 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
     /// reference: the pinned GGML backend (ggml_cpu by default; ggml_metal, ggml_cuda or
     /// ggml_vulkan in their lanes), so the runtime's backend fast paths (fused SwiGLU FFN,
     /// fused softmax, native paged attention) are covered wherever the suite runs.</summary>
-    /// <summary>Tensor parallelism over two GGML devices as whole-forward graphs on ggml's meta device:
-    /// the same logits as one device (partial sums reduce in another order), decode replays, and
-    /// speculation.</summary>
-    [GgmlTheory(BackendType.GgmlCuda, Devices = 2, Skip = "Tensor-parallel graphs are opt-in (TS_GRAPH_TENSOR_PARALLEL=1) until validated on " +
-        "GPUs with peer access; on MIG slices the meta device's all-reduce faults or hangs.")]
-    [MemberData(nameof(Families))]
-    public void TensorParallelGraphsMatchOneDevice(string family)
-    {
-        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
-        // Head dim 64: ggml-cuda's flash attention has no kernel for the default 16, and a
-        // tensor-parallel graph refuses the explicit-ops fallback.
-        string path = Fixture(family, keyLength: 64);
-        List<float[]> single;
-        using (var one = Create(family, path, 1, 1, BackendType.GgmlCuda))
-            single = Script(one);
-        using ModelBase tp = CreateGgmlTensorParallel(family, path);
-        List<float[]> actual = Script(tp);
-        var sdm = Assert.IsAssignableFrom<StandardDecoderModel>(tp);
-        Assert.True(sdm.GraphRuns > 0 && sdm.GraphReplays > 0, $"{family}: tensor parallelism did not run as replayed graphs");
-        for (int i = 0; i < single.Count; i++)
-            Assert.True(RelL2(actual[i], single[i]) <= 5e-3, $"{family} tp2 graphs row {i}: relL2 {RelL2(actual[i], single[i]):E2}");
-        SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => CreateGgmlTensorParallel(family, path), $"{family} tp2", tieTolerance: 1e-2);
-    }
-
-    /// <summary>Tensor parallelism over two ggml_cuda GPUs as per-rank graphs run together (the default; the meta-device
-    /// graphs above are opt-in): the same logits as one device, decode replays, and speculation.</summary>
+    /// <summary>Tensor parallelism over two ggml_cuda GPUs as per-rank graphs run together: the same logits as one device,
+    /// decode replays, and speculation.</summary>
     [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
     [MemberData(nameof(Families))]
     public void RankGraphsOnGgmlMatchOneDevice(string family) => AssertRankGraphsMatchOneDevice(family, BackendType.GgmlCuda);
@@ -178,13 +173,15 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
             tieTolerance: 1e-2);
     }
 
-    /// <summary>Speculation on per-rank graphs over two simulated devices matches plain greedy decoding.</summary>
+    /// <summary>Speculation on per-rank graphs matches plain greedy decoding: over two simulated devices, and over the
+    /// hybrid's two stages of two (each stage's verify windows as per-rank graphs on its own group).</summary>
     [Theory]
     [MemberData(nameof(Families))]
     public void SpeculationOnRankGraphsMatchesPlainGreedy(string family)
     {
         string path = Fixture(family);
         SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => Create(family, path, 2, 1), $"{family} tp2");
+        SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => Create(family, path, 2, 2), $"{family} tp2 x stages2");
     }
 
     /// <summary>A GGML tensor-parallel group of two (the model builds it: no group is passed).</summary>
@@ -192,6 +189,7 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
     {
         "mistral3" => new Mistral3Model(path, backend, 2, null, 1),
         "hunyuan-dense" => new HunyuanDenseModel(path, backend, 2, null, 1),
+        "qwen3vl" => new Qwen3VLModel(path, backend, 2, null, 1),
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };
 
@@ -245,11 +243,16 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         // fixtures, ggml_cpu below 1e-6. The runtime reproduces those outputs bit for bit
         // (MLX hunyuan-dense within 3e-7: its add+norm now uses MLX's fused kernel). ggml-cuda's
         // flash attention converts F32 K/V to F16 inside the kernel: 1.2e-3 (hunyuan-dense, RTX PRO
-        // 6000, 2026-11-10); an F16 cache (the default) stores what it reads.
+        // 6000, 2026-11-10); an F16 cache (the default) stores what it reads. ggml-metal runs a
+        // product of more than 16 rows (the 17-token prompt) in its matrix kernel, which stages both
+        // operands as F16 (kernel_mul_mm_f32_f32); the prompt rows and the K/V they write then sit
+        // 9.0e-4 (mistral3), 9.1e-4 (hunyuan-dense) and 1.05e-3 (qwen3vl) from the managed reference
+        // (M5 Pro, 2026-12-02, the same with ggml cd6d2b75 to v1.1.1). Fed in chunks of 8 tokens,
+        // which ggml-metal multiplies in F32, the same script stays within 6e-7 on every row.
         double tolerance = backend switch
         {
             BackendType.Mlx => 5e-3,
-            BackendType.GgmlCuda => 2.5e-3,
+            BackendType.GgmlCuda or BackendType.GgmlMetal => 2.5e-3,
             _ => 1e-3,
         };
         for (int i = 0; i < reference.Count; i++)
@@ -290,9 +293,17 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         // kernels may pick a different matmul for one row than for several.
         // ggml_cuda and ggml_vulkan pick different matmul kernels for one row than for several and
         // round their activations differently: measured 1.4e-3 / 2.2e-3 on an RTX PRO 6000 (ggml_cuda,
-        // 2026-11-10), 1.25e-3 on an A40 (ggml_vulkan, hunyuan-dense, 2026-11-12).
-        double tolerance = backend == BackendType.Cpu ? 1e-6
-            : backend is BackendType.Mlx or BackendType.GgmlCuda or BackendType.GgmlVulkan ? 5e-3 : 1e-3;
+        // 2026-11-10), 1.25e-3 on an A40 (ggml_vulkan, hunyuan-dense, 2026-11-12). ggml_metal multiplies
+        // the batched prompt's 38 rows in its F16-staged matrix kernels and a 6- or 13-row prompt alone in
+        // F32 (CompareBackend): the batched prompt rows sit 9.5e-4 (mistral3), 8.8e-4 (hunyuan-dense) and
+        // 1.10e-3 (qwen3vl) from the rows alone, and as far from the managed reference (M5 Pro, 2026-12-02).
+        double tolerance = backend switch
+        {
+            BackendType.Cpu => 1e-6,
+            BackendType.Mlx or BackendType.GgmlCuda or BackendType.GgmlVulkan => 5e-3,
+            BackendType.GgmlMetal => 2.5e-3,
+            _ => 1e-3,
+        };
         SlotParity.AssertBatchedSlotsMatchAlone(() => Create(family, path, tp, stages, backend), tolerance,
             $"{family} tp={tp} stages={stages} {backend}");
     }
@@ -430,6 +441,10 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         AssertPlacement(decoder, tp, stages);
 
         List<float[]> actual = Script(placed);
+        // Every tensor-parallel placement runs as per-rank graphs, a hybrid's on every stage's group: the runtime's one
+        // lowering of the family, whatever the mesh.
+        if (tp > 1)
+            Assert.True(decoder.RunsRankGraphs && decoder.GraphRuns > 0, $"{family} tp={tp} stages={stages}: the per-rank graphs did not run");
         // Whole-layer stages run the very same ops on another allocator: exact. Tensor
         // parallelism splits each row-parallel sum into per-rank partials, which changes
         // only the summation order.
@@ -438,6 +453,31 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         {
             double rel = RelL2(actual[i], reference[i]);
             Assert.True(rel <= tolerance, $"{family} tp={tp} stages={stages} row {i}: relL2 {rel:E2} > {tolerance:E0}");
+        }
+    }
+
+    /// <summary>The tensor executors' compiled per-rank plans in lockstep (TensorGraphExecutor.RunRanked: direct CUDA's
+    /// decode steps that advance) answer as one device, as the streamed ranks do: every step of the script so.</summary>
+    [Theory]
+    [InlineData("mistral3", 2, 1)]
+    [InlineData("qwen3vl", 2, 1)]
+    [InlineData("mistral3", 2, 2)]
+    public void CompiledRankPlansMatchOneDevice(string family, int tp, int stages)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture(family);
+        List<float[]> reference;
+        using (var single = Create(family, path, 1, 1))
+            reference = Script(single);
+        using var placed = Create(family, path, tp, stages);
+        var decoder = Assert.IsAssignableFrom<StandardDecoderModel>(placed);
+        decoder.CompiledRankedStepsForTests = true;
+        List<float[]> actual = Script(placed);
+        Assert.True(decoder.RunsRankGraphs && decoder.GraphRuns > 0, $"{family} tp={tp} stages={stages}: the per-rank plans did not run");
+        for (int i = 0; i < reference.Count; i++)
+        {
+            double rel = RelL2(actual[i], reference[i]);
+            Assert.True(rel <= 1e-4, $"{family} tp={tp} stages={stages} compiled row {i}: relL2 {rel:E2}");
         }
     }
 
@@ -463,6 +503,8 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         Assert.Equal(tp * stages, stageAllocators.SelectMany(s => s).Distinct().Count());
     }
 
+    /// <summary>Managed CPU ranks in every placement, including when the process pins GGML
+    /// to a GPU backend. Real-device rank graphs have separately gated tests above.</summary>
     [Theory]
     [MemberData(nameof(Placements))]
     public Task ConcurrentRequestsAreBatchedInEveryPlacement(string family, int tp, int stages)
@@ -472,7 +514,14 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
     [MemberData(nameof(Families))]
     public Task ConcurrentRequestsAreBatchedOnOneDevice(string family) => RunConcurrentRequests(family, 1, 1);
 
-    private async Task RunConcurrentRequests(string family, int tp, int stages)
+    [Fact]
+    public Task ConcurrentRequestsAreBatchedWhenTheSubmitterPauses()
+        => RunConcurrentRequests("mistral3", 2, 1, ConcurrentAdmission.PauseAfterFirstSubmission);
+
+    private enum ConcurrentAdmission { Together, PauseAfterFirstSubmission }
+
+    private async Task RunConcurrentRequests(string family, int tp, int stages,
+        ConcurrentAdmission admission = ConcurrentAdmission.Together)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         string path = Fixture(family);
@@ -485,7 +534,7 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         };
 
         // Reference: greedy decode, one prompt at a time, on one device.
-        var expected = new List<int[]>();
+        var expected = new List<(int[] Tokens, bool StoppedAtEos)>();
         using (var reference = Create(family, path, 1, 1))
         {
             foreach (int[] prompt in prompts)
@@ -500,11 +549,14 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
                     if (reference.Tokenizer.EosTokenIds.Contains(token)) break;
                     if (i + 1 < maxNewTokens) logits = reference.Forward(new[] { token });
                 }
-                expected.Add(produced.ToArray());
+                expected.Add((produced.ToArray(), reference.Tokenizer.IsEos(produced[^1])));
             }
         }
 
         using var model = Create(family, path, tp, stages);
+        Assert.Equal(BackendType.Cpu, model.BackendSession.Backend);
+        Assert.Null(model.BackendSession.NativeContext);
+        if (tp > 1) Assert.IsType<SimulatedDeviceGroup>(model.BackendSession.TensorParallelGroup);
         var batched = Assert.IsAssignableFrom<IBatchedPagedModel>(model);
         Assert.True(batched.SupportsPerSequenceFusedForward, "continuous batching must survive every local placement");
         var caps = ExecutionCapabilities.FromModel(model);
@@ -519,26 +571,64 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
             BlockSize = 16,
             EnablePrefixCaching = true,
             DecodeQuantumTokens = 2,
+            // The reference stops only at EOS or maxNewTokens, not on the serving loop guard.
+            StopRepetition = false,
         };
-        using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
-        var handles = prompts.Select((p, i) => engine.SubmitRequest(
-            new SequenceState($"req{i}", p, maxNewTokens, cfg.BlockSize, SamplingConfig.Greedy))).ToList();
+        // SubmitRequest wakes an already-running worker. Sequential calls alone do not
+        // guarantee overlap when the producer is descheduled. Hold its first step until
+        // every request has been queued; the separate staggered case exercises late arrivals.
+        var gate = new ComputeGate();
+        gate.Close();
+        using var engine = new InferenceEngine(model, cfg, NullLogger.Instance) { ComputeGate = gate };
+        var schedule = new List<string>();
+        int maxScheduledRequests = 0;
+        engine.ScheduledForTests = output =>
+        {
+            maxScheduledRequests = Math.Max(maxScheduledRequests, output.ScheduledWork.Count);
+            schedule.Add(string.Join(", ", output.ScheduledWork.Select(w =>
+                $"{w.Sequence.RequestId}@{w.StartPosition}+{w.NumScheduledTokens}:{(w.IsPrefill ? "prefill" : "decode")}")));
+        };
+
+        var handles = new List<InferenceRequestHandle>();
+        for (int i = 0; i < prompts.Count; i++)
+        {
+            handles.Add(engine.SubmitRequest(
+                new SequenceState($"req{i}", prompts[i], maxNewTokens, cfg.BlockSize, SamplingConfig.Greedy)));
+            if (i != 0) continue;
+            if (admission == ConcurrentAdmission.PauseAfterFirstSubmission)
+            {
+                // A worker observed waiting is an actual handshake, not a guessed sleep.
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                while (engine.StepsHeldByGate == 0)
+                    await Task.Delay(1, timeout.Token);
+                Assert.Equal(0, engine.TotalStepsRun);
+            }
+        }
+        gate.Open();
         var outputs = await Task.WhenAll(handles.Select(async h =>
         {
             var tokens = new List<int>();
             await foreach (int t in h.Tokens.ReadAllAsync())
                 tokens.Add(t);
-            await h.Completion;
-            return tokens.ToArray();
+            return (Tokens: tokens.ToArray(), Completion: await h.Completion);
         })).WaitAsync(TimeSpan.FromMinutes(2));
+        // Completion is published before the step's final cleanup. Read model counters
+        // and the worker-owned schedule only after that cleanup has finished.
+        await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(20));
 
-        Assert.True(((StandardDecoderModel)model).BatchedForwardCount > 0,
-            "the engine must serve these requests in batched steps over their slots, not one at a time");
+        string scenario = $"{family} backend=Cpu simulated-tp={tp} stages={stages} admission={admission}";
+        string trace = $"{scenario}; schedule: {string.Join(" | ", schedule)}";
+        // BatchedForwardCount also counts singleton slot forwards, so it cannot on its
+        // own establish that requests overlapped in this test.
+        Assert.True(maxScheduledRequests >= 2, $"no scheduler step contained concurrent requests; {trace}");
+        Assert.True(((StandardDecoderModel)model).BatchedForwardCount > 0, $"no slot forward ran; {trace}");
+        Assert.True(((StandardDecoderModel)model).MultiSequenceForwardCount > 0,
+            $"no completed forward served multiple requests together; {trace}");
         for (int i = 0; i < prompts.Count; i++)
         {
-            int n = Math.Min(outputs[i].Length, expected[i].Length);
-            Assert.True(n > 0, $"request {i} produced nothing");
-            Assert.Equal(expected[i].Take(n), outputs[i].Take(n));
+            SharedRuntimeOutputAssertions.AssertComplete(expected[i].Tokens, expected[i].StoppedAtEos,
+                outputs[i].Tokens, outputs[i].Completion, $"req{i}; {trace}");
+            Assert.Equal(expected[i].Tokens, handles[i].Sequence.OutputTokens);
         }
     }
 

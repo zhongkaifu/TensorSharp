@@ -120,12 +120,17 @@ namespace TensorSharp.AgentHost.Skills
         /// answered.
         /// </para>
         /// </param>
+        /// <param name="context">
+        /// The request's tool context, whose provided tools (<see cref="SkillToolContext.OfferProvidedTools"/>)
+        /// are this host's to answer too; null when there is none.
+        /// </param>
         public static void Partition(
             IEnumerable<ToolCall?>? calls,
             IReadOnlyCollection<ToolFunction>? clientTools,
             out List<ToolCall> builtIn,
             out List<ToolCall> client,
-            out List<ToolCall> unknown)
+            out List<ToolCall> unknown,
+            SkillToolContext? context = null)
         {
             builtIn = new List<ToolCall>();
             client = new List<ToolCall>();
@@ -157,7 +162,7 @@ namespace TensorSharp.AgentHost.Skills
                 // it here would be running something else entirely.
                 if (theirs != null && call.Name != null && theirs.Contains(call.Name))
                     client.Add(call);
-                else if (IsBuiltInTool(call.Name))
+                else if (IsBuiltInTool(call.Name) || context?.IsProvidedTool(call.Name) == true)
                     builtIn.Add(call);
                 else if (theirs == null)
                     client.Add(call);
@@ -439,6 +444,34 @@ namespace TensorSharp.AgentHost.Skills
         /// <summary>Answer a code-execution call, or say why this host will not.</summary>
         private static SkillToolResult ExecuteCode(ToolCall call, SkillToolContext context, Action<string>? onOutput)
         {
+            // A skill's own `uv run {baseDir}/scripts/x.py` line, typed into the shell: run it
+            // as the skill script it is (SkillCommandTranslation says why the shell cannot).
+            if (context.ScriptRunner != null
+                && string.Equals(SkillToolNames.CanonicalName(call.Name), SkillToolNames.Shell, StringComparison.Ordinal)
+                && call.Arguments != null
+                && call.Arguments.TryGetValue("command", out object? rawCommand)
+                && SkillCommandTranslation.TryTranslate(
+                    CodeExec.ShellCommand.ReadCommand(rawCommand), context, out var translated))
+            {
+                var run = new ToolCall
+                {
+                    Name = RunToolName,
+                    Arguments = new Dictionary<string, object>
+                    {
+                        ["skill"] = translated.Skill.Id,
+                        ["path"] = translated.Path,
+                        ["args"] = translated.Arguments.ToArray(),
+                    },
+                };
+                if (translated.Packages.Count > 0)
+                    run.Arguments["packages"] = string.Join(",", translated.Packages);
+                SkillToolResult ran = ExecuteRun(run, context, onOutput);
+                string how = "Ran this as " + RunToolName + "(skill=\"" + translated.Skill.Id + "\", path=\""
+                    + translated.Path + "\"): this host runs a skill's scripts itself, with the dependencies the "
+                    + "script declares installed first.\n\n";
+                return ran with { Content = (ran.Ok ? how : "Error: " + how) + StripErrorPrefix(ran.Content) };
+            }
+
             if (context.CodeRunner is not { } runner)
             {
                 return SkillToolResult.Failure(
@@ -456,9 +489,129 @@ namespace TensorSharp.AgentHost.Skills
                     skillDirectories.Add(skill.RootDirectory);
             }
 
-            return runner.Execute(
+            SkillToolResult shell = runner.Execute(
                 call, context.CodeInputFiles, onOutput, context.Workspace, skillDirectories);
+            // `python3 research.py …` typed after reading a skill's script: the working
+            // directory is not the skill's, so the file is not there. Name the exact call.
+            if (SkillCommandTranslation.TryFindMissingSkillScript(ReadString(call, "command"), context, out var missing))
+            {
+                shell = shell with
+                {
+                    Content = shell.Content + "\n\n[TensorSharp host] " + missing.Written + " is not in this conversation's working "
+                        + "directory: it is the '" + missing.Skill.Id + "' skill's script " + missing.Path + ". Run it with "
+                        + RunToolName + "(skill=\"" + missing.Skill.Id + "\", path=\"" + missing.Path + "\", args="
+                        + JsonSerializer.Serialize(missing.Arguments, ReadableArguments) + ").",
+                };
+            }
+            // `import research` after reading research/scripts/research.py: the runner installs
+            // nothing for a skill's script (ShellRunner), and this names how it does run.
+            else if (TensorSharp.AgentHost.CodeExec.CodeDiagnostics.TryFindMissingModule(shell.Content, out _, out string module)
+                && ImportedSkillScript(module, context) is { } imported)
+            {
+                shell = shell with
+                {
+                    Content = shell.Content + "\n\n[TensorSharp host] " + module + " is the '" + imported.Skill.Id
+                        + "' skill's script " + imported.Path + ", not a module to import. Run it with "
+                        + RunCallFor(imported.Skill, imported.Path, context) + ".",
+                };
+            }
+            return shell;
         }
+
+        /// <summary>The one reachable skill script named <c>module.py</c>, or null when none or several are.</summary>
+        private static (Skill Skill, string Path)? ImportedSkillScript(string module, SkillToolContext context)
+        {
+            if (module.Length == 0 || module.Contains('.'))
+                return null;
+            (Skill, string)[] matches = context.Reachable
+                .SelectMany(skill => skill.Files
+                    .Where(file => file.Kind == SkillFileKind.Script
+                        && string.Equals(Path.GetFileName(file.Path), module + ".py", SkillPathGuard.PathComparison))
+                    .Select(file => (skill, file.Path)))
+                .ToArray();
+            return matches.Length == 1 ? matches[0] : null;
+        }
+
+        /// <summary>
+        /// The call that runs <paramref name="path"/> of <paramref name="skill"/>: the skill's
+        /// declared <c>provides-call</c> when it names that script, otherwise the plain
+        /// <c>skills_run</c> with the arguments left to fill in.
+        /// </summary>
+        internal static string RunCallFor(Skill skill, string path, SkillToolContext context)
+        {
+            if (skill.Manifest.Metadata.TryGetValue("provides-call", out string? declared)
+                && declared.Contains("path=\"" + path + "\"", StringComparison.Ordinal))
+                return FillCall(declared.Trim(), context);
+            return RunToolName + "(skill=\"" + skill.Id + "\", path=\"" + path + "\", args=[\"<arguments>\"])";
+        }
+
+        /// <summary>
+        /// The filled declared call (<c>provides-call</c>) of the skill <paramref name="skillName"/>
+        /// when it names the script <paramref name="path"/>, or null.
+        /// </summary>
+        private static string? DeclaredCallFor(string? skillName, string? path, SkillToolContext context)
+        {
+            if (string.IsNullOrWhiteSpace(skillName) || string.IsNullOrWhiteSpace(path)
+                || !context.TryResolve(skillName, out Skill? skill, out _) || skill == null)
+                return null;
+            string relative = StripSkillPrefix(path, skill.Id);
+            return skill.Manifest.Metadata.TryGetValue("provides-call", out string? declared)
+                && declared.Contains("path=\"" + relative + "\"", StringComparison.Ordinal)
+                    ? FillCall(declared.Trim(), context)
+                    : null;
+        }
+
+        /// <summary>The most characters of the user's request a filled call carries.</summary>
+        internal const int MaxFilledRequestChars = 300;
+
+        /// <summary>A placeholder argument of a declared call, such as <c>"&lt;question&gt;"</c>, quotes included.</summary>
+        private static readonly System.Text.RegularExpressions.Regex CallPlaceholder = new(
+            "\"<[A-Za-z][A-Za-z0-9 _-]{0,40}>\"", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        /// <summary>
+        /// A skill's declared call (<c>provides-call</c>) with its placeholder arguments filled
+        /// with the user's latest message, so the call can be copied as it is. A small model
+        /// copied <c>args=["&lt;question&gt;", ...]</c> verbatim, and the research script
+        /// searched the web for the word "question". Unchanged when the turn's request is
+        /// unknown.
+        /// </summary>
+        internal static string FillCall(string declared, SkillToolContext context)
+        {
+            if (RequestText(context.UserRequest) is not { } request)
+                return declared;
+            string json = JsonSerializer.Serialize(request, ReadableArguments);
+            return CallPlaceholder.Replace(declared, _ => json);
+        }
+
+        /// <summary>The placeholder arguments of a declared call, without their quotes.</summary>
+        internal static IReadOnlyList<string> PlaceholdersOf(string declared) =>
+            CallPlaceholder.Matches(declared).Select(match => match.Value.Trim('"')).Distinct(StringComparer.Ordinal).ToArray();
+
+        /// <summary>
+        /// The user's request as one argument: whitespace collapsed, at most
+        /// <see cref="MaxFilledRequestChars"/> characters (cut at a word, never inside a
+        /// surrogate pair), or null when there is none.
+        /// </summary>
+        internal static string? RequestText(string? request)
+        {
+            if (string.IsNullOrWhiteSpace(request))
+                return null;
+            string text = string.Join(" ", request.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            if (text.Length > MaxFilledRequestChars)
+            {
+                int end = text.LastIndexOf(' ', MaxFilledRequestChars);
+                if (end <= 0)
+                    end = char.IsHighSurrogate(text[MaxFilledRequestChars - 1]) ? MaxFilledRequestChars - 1 : MaxFilledRequestChars;
+                text = text.Substring(0, end);
+            }
+            return text.Trim();
+        }
+
+        /// <summary>Arguments as a model types them: no \u0022 for a quote, no \uXXXX for a non-ASCII letter.</summary>
+        private static readonly JsonSerializerOptions ReadableArguments = new()
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        };
 
         /// <param name="onToolOutput">
         /// Live tap for a tool that runs a process: called per stdout/stderr line while
@@ -502,6 +655,9 @@ namespace TensorSharp.AgentHost.Skills
                     // code tool is one edit, in the place that already holds the names.
                     _ when SkillToolNames.IsCodeTool(call.Name) =>
                         ExecuteCode(call, context, onToolOutput),
+
+                    _ when context.ProvidedToolNamed(call.Name) is { } provided =>
+                        provided.Execute(call, context, onToolOutput),
 
                     _ => SkillToolResult.Failure($"'{call.Name}' is not a tool this host answers."),
                 };
@@ -604,6 +760,17 @@ namespace TensorSharp.AgentHost.Skills
                 return SkillToolResult.Failure($"Cannot read '{path}' from skill '{skill.Id}': {error}");
 
             var sb = new StringBuilder();
+            // A skill's script read in place of running it: a small model asked for the
+            // provided call's path with skills_read, got 12 KB of source, and typed the script
+            // into the shell. Say first, before the source, how it runs.
+            if (content.OffsetBytes == 0 && context.ScriptRunner != null
+                && Skill.ClassifyFile(content.Path) == SkillFileKind.Script
+                && SkillCompatibility.Assess(skill, SkillHostProfile.From(context)).CanRun)
+            {
+                sb.Append("[TensorSharp host] ").Append(content.Path).Append(" is the '").Append(skill.Id)
+                  .Append("' skill's script, to run, not instructions to read: run it with ")
+                  .Append(RunCallFor(skill, content.Path, context)).Append(". Its source follows.\n\n");
+            }
             sb.Append("Skill: ").Append(skill.Id).Append('\n');
             sb.Append("File: ").Append(content.Path).Append('\n');
             if (content.Truncated || content.OffsetBytes > 0)
@@ -633,6 +800,9 @@ namespace TensorSharp.AgentHost.Skills
                 AppendBundledFileIndex(sb, skill);
                 if (context.ScriptRunner != null)
                     AppendHostExecutionGuidance(sb, skill);
+                AppendForeignToolGuidance(sb, skill, context);
+                if (CurrentFactsNote(skill, context) is { } facts)
+                    sb.Append("\n\n[TensorSharp host note; not part of SKILL.md]\n").Append(facts).Append('\n');
             }
 
             return SkillToolResult.Success(sb.ToString(), skill.Id, content.Path);
@@ -672,6 +842,121 @@ namespace TensorSharp.AgentHost.Skills
         }
 
         /// <summary>
+        /// A skill written for another agent names that agent's tools — <c>allowed-tools:
+        /// WebSearch, WebFetch, Read, Bash</c> — which do not exist here. Say which of this
+        /// host's tools does each job, as a call, so the model does not wait for a tool it was
+        /// never given (a hub research skill asking for WebSearch is where a small model
+        /// stalled). Only tools this conversation actually has are named.
+        /// </summary>
+        private static void AppendForeignToolGuidance(StringBuilder sb, Skill skill, SkillToolContext context)
+        {
+            IReadOnlyList<string> named = skill.Manifest.AllowedTools;
+            if (named.Count == 0)
+                return;
+            bool code = context.CodeRunner?.CanRun == true;
+            string? ProvidedBy(string tool) => ProvidedCall(tool, context);
+            var lines = new List<string>();
+            var unavailable = new List<string>();
+            // The specification separates allowed-tools with spaces; authors also use commas.
+            foreach (string tool in named.Take(32)
+                .SelectMany(raw => raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                .Select(raw => raw.Split('(')[0].Trim())
+                .Where(raw => raw.Length > 0))
+            {
+                string? equivalent = tool switch
+                {
+                    "Bash" or "Shell" or "Glob" or "Grep" or "LS" when code => SkillToolNames.Shell,
+                    "Read" when code => SkillToolNames.ReadFile,
+                    "Write" when code => SkillToolNames.WriteFile,
+                    "Edit" or "MultiEdit" when code => SkillToolNames.EditFile,
+                    _ when tool.StartsWith("mcp__", StringComparison.Ordinal)
+                        && tool.Contains("web", StringComparison.OrdinalIgnoreCase) => ProvidedBy("WebFetch"),
+                    _ => ProvidedBy(tool),
+                };
+                if (IsHostToolName(tool))
+                    continue;
+                if (equivalent != null)
+                    lines.Add(tool + " -> " + equivalent);
+                else
+                    unavailable.Add(tool);
+            }
+            if (lines.Count == 0 && unavailable.Count == 0)
+                return;
+            sb.Append("\n\n[TensorSharp host tools; not part of SKILL.md]\n")
+              .Append("This skill names tools of another agent. Do each of those steps with this host's tool instead:\n");
+            foreach (string line in lines.Distinct())
+                sb.Append("  ").Append(line).Append('\n');
+            if (unavailable.Count > 0)
+                sb.Append("  Not available here: ").Append(string.Join(", ", unavailable.Distinct()))
+                  .Append(". Do those steps yourself, or skip them, and carry on.\n");
+        }
+
+        /// <summary>
+        /// The call that stands in for another agent's tool here, or null. A reachable skill
+        /// declares it: metadata <c>provides-tools</c> names the tools, <c>provides-call</c> the
+        /// exact call (the bundled research skill provides WebSearch and WebFetch). Needs skill
+        /// scripts to be runnable, since the call is a skills_run.
+        /// </summary>
+        internal static string? ProvidedCall(string tool, SkillToolContext context)
+        {
+            if (context.ScriptRunner == null)
+                return null;
+            SkillHostProfile? host = null;
+            foreach (Skill provider in context.Reachable)
+            {
+                if (provider.Manifest.Metadata.TryGetValue("provides-tools", out string? tools)
+                    && provider.Manifest.Metadata.TryGetValue("provides-call", out string? providedCall)
+                    && tools.Split(',').Any(t => string.Equals(t.Trim(), tool, StringComparison.Ordinal)))
+                {
+                    // Only a provider that can run here: on iOS a call that needs a program
+                    // or a compiled package would be advice the model cannot follow.
+                    host ??= SkillHostProfile.From(context);
+                    if (SkillCompatibility.Assess(provider, host).CanRun)
+                        return FillCall(providedCall.Trim(), context);
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// For a hub skill that ships no scripts: it is instructions, and instructions hold no
+        /// current figures. Says where current ones come from in this conversation — the host's
+        /// web search call — or that none can be checked here. A confident answer built on
+        /// invented prices is the failure this exists for (an instructions-only stock skill
+        /// was followed with figures the model made up while the web search was available).
+        /// </summary>
+        internal static string? CurrentFactsNote(Skill skill, SkillToolContext context)
+        {
+            if (skill.Source == null || skill.Files.Any(f => f.Kind == SkillFileKind.Script))
+                return null;
+            return CurrentFactsNote(context);
+        }
+
+        /// <summary>
+        /// The same note for a hub package inspected but not installed: its files are listed
+        /// by path. A small model inspected an instructions-only stock skill and answered with
+        /// prices it made up.
+        /// </summary>
+        internal static string? CurrentFactsNote(SkillPackageInspection inspection, SkillToolContext context) =>
+            inspection.Files.Any(path => Skill.ClassifyFile(path) == SkillFileKind.Script) ? null : CurrentFactsNote(context);
+
+        private static string CurrentFactsNote(SkillToolContext context)
+        {
+            string? search = ProvidedCall("WebSearch", context);
+            return search != null
+                ? "This skill ships no scripts and no data source, so it holds no current figures (prices, rates, "
+                  + "news, dates). If the request needs any, get them with " + search + " and cite the sources that "
+                  + "returns; do not state such figures from memory."
+                : "This skill ships no scripts and no data source, and this conversation has no web search tool, so "
+                  + "current figures (prices, rates, news, dates) cannot be checked here: if the request needs any, say "
+                  + "so instead of stating them.";
+        }
+
+        private static bool IsHostToolName(string tool) =>
+            IsBuiltInTool(tool) || string.Equals(SkillToolNames.CanonicalName(tool), tool, StringComparison.Ordinal)
+                && SkillToolNames.IsCodeTool(tool);
+
+        /// <summary>
         /// The skill's bundled files, appended to a <c>SKILL.md</c> read so the model
         /// knows what it may open without guessing a path. Paths and sizes only — the
         /// contents are the next tier and are fetched on demand.
@@ -699,6 +984,9 @@ namespace TensorSharp.AgentHost.Skills
             }
         }
 
+        private static string StripErrorPrefix(string? content) =>
+            content != null && content.StartsWith("Error: ", StringComparison.Ordinal) ? content.Substring(7) : content ?? string.Empty;
+
         /// <summary>Most bundled files named in one activation. A long tail helps nobody.</summary>
         private const int MaxIndexedFiles = 40;
 
@@ -713,11 +1001,22 @@ namespace TensorSharp.AgentHost.Skills
 
             string? skillName = ReadString(call, "skill");
             string? path = ReadString(call, "path") ?? ReadString(call, "script");
-            IReadOnlyList<string>? canonicalArgs =
-                ReadRunArgumentList(call, "args", context.CodeInputFiles);
-            IReadOnlyList<string>? aliasedArgs = canonicalArgs is { Count: > 0 }
-                ? null
-                : ReadRunArgumentList(call, "arguments", context.CodeInputFiles);
+            IReadOnlyList<string>? canonicalArgs;
+            IReadOnlyList<string>? aliasedArgs;
+            try
+            {
+                canonicalArgs = ReadRunArgumentList(call, "args", context.CodeInputFiles);
+                aliasedArgs = canonicalArgs is { Count: > 0 }
+                    ? null
+                    : ReadRunArgumentList(call, "arguments", context.CodeInputFiles);
+            }
+            catch (Exception ex) when (ex is FormatException or ArgumentException
+                && DeclaredCallFor(skillName, path, context) is { } wellFormed)
+            {
+                // Unparseable args (["Nvidia", "--out" "--notes.md"], a missing comma) for a
+                // script the skill declares a call for: end with that call, well formed and filled.
+                return SkillToolResult.Failure(ex.Message + " For this script: " + wellFormed + ".");
+            }
             IReadOnlyList<string> args = canonicalArgs is { Count: > 0 }
                 ? canonicalArgs
                 : aliasedArgs is { Count: > 0 }
@@ -731,7 +1030,39 @@ namespace TensorSharp.AgentHost.Skills
                 return SkillToolResult.Failure(resolveError!);
 
             path = StripSkillPrefix(path!, skill!.Id);
-            return context.ScriptRunner.Run(skill, path, args, onOutput, ReadPackagesArgument(call));
+            // A skill with nothing to run: say what it is and what to do instead, rather than
+            // "'.md' files cannot be run" (a small model ran SKILL.md itself, twice).
+            // Only for a hub skill or a Markdown path: a host's own test or fake runner may
+            // run a skill whose script is not on disk.
+            if (!skill.Files.Any(f => f.Kind == SkillFileKind.Script)
+                && (skill.Source != null || path!.EndsWith(".md", StringComparison.OrdinalIgnoreCase)))
+            {
+                return SkillToolResult.Failure($"'{skill.Id}' ships no scripts, so there is nothing to run: its SKILL.md is "
+                    + "instructions to carry out with this conversation's other tools."
+                    + (CurrentFactsNote(skill, context) is { } facts ? " " + facts : string.Empty));
+            }
+            // A placeholder of the skill's declared call passed as it is ("<question>"): the
+            // script would work on that word. Nothing runs; the answer is the call filled in.
+            if (skill.Manifest.Metadata.TryGetValue("provides-call", out string? declaredCall)
+                && PlaceholdersOf(declaredCall) is { Count: > 0 } placeholders
+                && args.FirstOrDefault(argument => placeholders.Contains(argument.Trim(), StringComparer.Ordinal)) is { } left)
+            {
+                return SkillToolResult.Failure($"'args' still holds the placeholder {left.Trim()} from the call, so nothing was run. "
+                    + (RequestText(context.UserRequest) != null
+                        ? "Run it with the request itself: " + FillCall(declaredCall.Trim(), context) + "."
+                        : "Put the request itself in its place."));
+            }
+            args = SplitJoinedOptions(args, out IReadOnlyList<string> joined);
+            SkillToolResult ran = context.ScriptRunner.Run(skill, path, args, onOutput, ReadPackagesArgument(call));
+            if (joined.Count == 0)
+                return ran;
+            // Said, so the model learns the shape: one array element per argument.
+            return ran with
+            {
+                Content = ran.Content + "\n\n[TensorSharp host] Each of " + string.Join(", ", joined.Select(j => JsonSerializer.Serialize(j, ReadableArguments)))
+                    + " was split into an option and its value, two arguments: give each argument its own array element, "
+                    + "as in " + JsonSerializer.Serialize(SplitJoinedOptions(new[] { joined[0] }), ReadableArguments) + ".",
+            };
         }
 
         /// <summary>
@@ -772,6 +1103,49 @@ namespace TensorSharp.AgentHost.Skills
 
             return ReadArgumentList(call, name);
         }
+
+        /// <summary>
+        /// An option and its value written as one element of an argument array —
+        /// <c>args=["Nvidia stock", "--out notes.md"]</c> — split back into the two arguments
+        /// a command line would have given. No option name holds whitespace, so such an
+        /// element cannot have been meant as one argument; argparse read it as a missing
+        /// <c>--out</c>, and a small model repeated the same call until the turn ended.
+        /// An element with <c>=</c> in its option part (<c>--title=A B</c>) is left whole.
+        /// </summary>
+        internal static IReadOnlyList<string> SplitJoinedOptions(IReadOnlyList<string> arguments) =>
+            SplitJoinedOptions(arguments, out _);
+
+        /// <param name="arguments">The script's arguments.</param>
+        /// <param name="joined">The elements that were split, as they were given.</param>
+        internal static IReadOnlyList<string> SplitJoinedOptions(IReadOnlyList<string> arguments, out IReadOnlyList<string> joined)
+        {
+            List<string>? split = null;
+            List<string>? given = null;
+            for (int i = 0; i < arguments.Count; i++)
+            {
+                // Only the first whitespace after a bare option token: the rest stays one value
+                // ("--title My Report" -> "--title", "My Report"). A quote or '=' before that
+                // whitespace, or no whitespace at all, keeps the element whole.
+                System.Text.RegularExpressions.Match option = JoinedOption.Match(arguments[i]);
+                if (option.Success)
+                {
+                    split ??= arguments.Take(i).ToList();
+                    (given ??= new List<string>()).Add(arguments[i]);
+                    split.Add(option.Groups[1].Value);
+                    split.Add(option.Groups[2].Value);
+                }
+                else
+                {
+                    split?.Add(arguments[i]);
+                }
+            }
+            joined = (IReadOnlyList<string>?)given ?? Array.Empty<string>();
+            return split ?? arguments;
+        }
+
+        private static readonly System.Text.RegularExpressions.Regex JoinedOption = new(
+            @"^(--?[A-Za-z][\w-]*)\s+(\S.*?)\s*$",
+            System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
         /// <summary>
         /// The optional <c>packages</c> argument of <see cref="RunToolName"/>: a
@@ -815,9 +1189,28 @@ namespace TensorSharp.AgentHost.Skills
         /// a skill may legitimately ship a dotfile.
         /// </para>
         /// </summary>
+        /// <summary>
+        /// Placeholders other agents' skills write for "this skill's directory" in a script
+        /// path ("uv run {baseDir}/scripts/x.py"). A path inside a skill is already relative
+        /// to it here, so the placeholder is dropped.
+        /// </summary>
+        private static readonly string[] SkillDirectoryPlaceholders =
+        {
+            "{baseDir}/", "{basedir}/", "{skillDir}/", "${CLAUDE_SKILL_DIR}/", "$CLAUDE_SKILL_DIR/",
+            "${SKILL_DIR}/", "$SKILL_DIR/", "${SKILL_ROOT}/", "$SKILL_ROOT/", "{SKILL_DIR}/",
+        };
+
         private static string StripSkillPrefix(string path, string skillId)
         {
             string normalized = path.Replace('\\', '/').Trim();
+            foreach (string placeholder in SkillDirectoryPlaceholders)
+            {
+                if (normalized.StartsWith(placeholder, StringComparison.Ordinal))
+                {
+                    normalized = normalized.Substring(placeholder.Length);
+                    break;
+                }
+            }
             while (normalized.StartsWith("./", StringComparison.Ordinal))
                 normalized = normalized.Substring(2);
 
@@ -1018,6 +1411,37 @@ namespace TensorSharp.AgentHost.Skills
         /// <summary>Network discovery and installation explicitly enabled for this request.</summary>
         public SkillMarketplaceSession? Marketplace { get; init; }
 
+        /// <summary>
+        /// The user's latest message, as written, set by the tool loop when a turn starts. A tool
+        /// reads it only to tell what the user asked for by name (an exact hub package), never
+        /// to guess intent; null when the host's loop does not set it.
+        /// </summary>
+        public string? UserRequest { get; set; }
+
+        private IReadOnlyList<ProvidedTool> _provided = Array.Empty<ProvidedTool>();
+
+        /// <summary>
+        /// Declare the tools the reachable skills provide (<see cref="ProvidedTool"/>) for this
+        /// request, under names none of <paramref name="takenNames"/> has; empty when skill
+        /// scripts cannot run here or no reachable skill that runs here declares one.
+        /// </summary>
+        public IReadOnlyList<ToolFunction> OfferProvidedTools(IEnumerable<string?> takenNames)
+        {
+            _provided = ProvidedTool.For(this, takenNames.Where(n => !string.IsNullOrEmpty(n)).Select(n => n!));
+            return _provided.Select(tool => tool.Declare()).ToArray();
+        }
+
+        /// <summary>Whether <paramref name="name"/> is one of this request's provided tools.</summary>
+        public bool IsProvidedTool(string? name) => ProvidedToolNamed(name) != null;
+
+        internal ProvidedTool? ProvidedToolNamed(string? name) =>
+            name == null ? null : _provided.FirstOrDefault(tool => string.Equals(tool.Name, name, StringComparison.Ordinal));
+
+        /// <summary>The latest user message with text in <paramref name="messages"/>, or null.</summary>
+        public static string? LatestUserText(IEnumerable<ChatMessage>? messages) =>
+            messages?.LastOrDefault(m => m != null && string.Equals(m.Role, "user", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(m.Content))?.Content;
+
         /// <summary>Grant only the skill this request installed; never rescan another request's scope.</summary>
         internal void GrantInstalled(Skill skill)
         {
@@ -1076,9 +1500,28 @@ namespace TensorSharp.AgentHost.Skills
                     error = null;
                     return true;
                 }
+                // A hub package this request installed, named by its selector rather than
+                // by the id it was installed as.
+                if (Marketplace?.TryInstalledAs(key, out string installedId) == true
+                    && _byId.TryGetValue(installedId, out skill))
+                {
+                    error = null;
+                    return true;
+                }
             }
 
             skill = null;
+            // A skills_search result is not an installed skill. Say how to install it — the
+            // generic "no such skill" answer here is what left a model that had found the
+            // right skill with no way to use it.
+            if (Marketplace?.FindHit(key) is { } hit)
+            {
+                error = Marketplace.CanInstall
+                    ? $"'{key}' is a skills_search result, not an installed skill. Install it first with "
+                      + SkillMarketplaceTools.InstallCall(hit.Package) + "; that returns its instructions."
+                    : $"'{key}' is a skills_search result, and this host's skill library is read-only, so it cannot be installed here.";
+                return false;
+            }
             error = Reachable.Count == 0
                 ? $"No skill called '{key}' is available; this conversation has no skills."
                 : $"No skill called '{key}' is available. Available skills: "

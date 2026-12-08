@@ -299,8 +299,9 @@ hidden ─► narrow(seq_len-1) if prefill
 3. Pad to a multiple of `patch_size`.
 4. Normalize with the CLIP default mean / std.
 
-The multimodal injector (`ProcessMistral3History` in
-`ModelMultimodalInjector.cs`) walks the chat history, runs the encoder once
+The family's prompt expansion (`ProcessMistral3History` in
+`Models/Mistral3/Mistral3MultimodalPrompt.cs`, run on the multimodal injector's
+shared caches and spans) walks the chat history, runs the encoder once
 per unique image, and queues a `PreparedEmbeddingSpan` so the embeddings
 land at the right positions in the prompt before `Forward()`.
 

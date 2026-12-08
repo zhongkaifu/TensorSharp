@@ -6,7 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
 // Per-request sequence slots for the server's continuous-batching engine
-// (the DeepSeek V4 analogue of Gemma4Model.PerSeqCache / Qwen35Model.PerSeqCache).
+// (the DeepSeek V4 analogue of Qwen35Model.PerSeqCache).
 //
 // DSV4's whole-model executors (the native ggml one and the direct-CUDA engine)
 // own every cache on the device (raw SWA rings, CSA/HCA compressed-K caches,
@@ -119,6 +119,11 @@ namespace TensorSharp.Models
         /// the direct-CUDA executors have them; the pure-C# CPU executor stays
         /// on the serial per-sequence path.</summary>
         public bool SupportsPerSequenceFusedForward => _slotExecutor != null;
+
+        /// <summary>Whether each request's whole state lives in the executor's native slot, so the scheduler's block pool only
+        /// tracks reservations (<see cref="IBatchedPagedModel.UsesNativeSequenceSlots"/>): V4.1's slots do
+        /// (<see cref="DeepSeek41Model"/>); V4 keeps the shared pool's semantics.</summary>
+        public virtual bool UsesNativeSequenceSlots => false;
 
         public bool HasFusedSequenceCache(string requestId)
         {

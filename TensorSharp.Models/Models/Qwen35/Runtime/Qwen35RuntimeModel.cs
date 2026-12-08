@@ -51,7 +51,11 @@ namespace TensorSharp.Models
 
         public Qwen35RuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             int layerSplitDegree = 1, string draftModelPath = null)
-            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
+            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath, null) { }
+
+        private protected Qwen35RuntimeModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
+            int layerSplitDegree, string draftModelPath, GgufFile mappedCheckpoint)
+            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, mappedCheckpoint)
         {
             string arch = _gguf.GetString("general.architecture") ?? "qwen35";
             Config = new ModelConfig { Architecture = arch };
@@ -76,9 +80,11 @@ namespace TensorSharp.Models
             // The NextN/MTP block drafts on one device, the last of this process's whole-layer stages, (unsharded) on
             // rank 0 of a tensor-parallel group, or on the last stage of a multi-node pipeline, which the driver runs.
             bool drafts = tpGroup == null || tpGroup is ILayerSplitGroup || tpGroup.NodeCount == 1;
-            _draftLayers = drafts ? Math.Min(nextn, 1) : 0;
+            _externalBlockDraftOnly = tpGroup == null && tpDegree == 1 && layerSplitDegree == 1
+                && UsesExternalBlockDrafterOnly(draftModelPath);
+            _draftLayers = drafts && !_externalBlockDraftOnly ? Math.Min(nextn, 1) : 0;
             // A family whose MTP head ships as its own file (--draft-model): its layer loads as the draft layer.
-            if (_draftLayers == 0 && drafts && OpenSeparateDraftHead(draftModelPath) is { } head)
+            if (_draftLayers == 0 && drafts && !_externalBlockDraftOnly && OpenSeparateDraftHead(draftModelPath) is { } head)
             {
                 _draftLayers = 1;
                 _separateDraftHead = head;
@@ -143,6 +149,9 @@ namespace TensorSharp.Models
         /// <c>--draft-model</c> then names a DFlash / DFlash2 / DSpine drafter. Called before the caches exist.</summary>
         protected virtual GgufFile OpenSeparateDraftHead(string draftModelPath) => null;
 
+        /// <summary>Whether the explicitly selected block drafter replaces the embedded MTP layer on one device.</summary>
+        private protected virtual bool UsesExternalBlockDrafterOnly(string draftModelPath) => false;
+
         private GgufFile _separateDraftHead;
 
         protected override bool IsRecurrentLayer(int layer) => _isRecurrent[layer];
@@ -154,6 +163,7 @@ namespace TensorSharp.Models
         /// the rotated weights, fused QKV and gate/up included (the GGML graph builder rotates their inputs).</summary>
         protected override void PrepareLoadedWeights()
         {
+            RequantizeCudaRecurrentProjections();
             // Coefficient vectors a converter stored as matrices ([n, 1]; an hc norm as [n, hc]) bind as the flat vectors
             // the graph multiplies by.
             foreach (string name in new List<string>(_weights.Keys))
@@ -172,6 +182,7 @@ namespace TensorSharp.Models
                     int layer = l;
                     PackInProjection(layer, 1, 0, 1, _ => AllocatorForWeight($"blk.{layer}.attn_qkv.weight"));
                 }
+                PackCudaRecurrentDecodePairs();
             }
             RegisterBonsaiWeightTransforms(_headVDim, _numKHeads, _numVHeads);
         }
@@ -203,8 +214,9 @@ namespace TensorSharp.Models
                 yield return $"{_numKHeads} Gated DeltaNet key heads";
         }
 
-        /// <summary>The MTP draft block (layers past the decoder stack) is not loaded.</summary>
+        /// <summary>The number of decoder layers reserved for MTP after the trunk.</summary>
         private readonly int _draftLayers;
+        private readonly bool _externalBlockDraftOnly;
 
         protected override int DraftLayerCount => _draftLayers;
 
@@ -447,15 +459,13 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>A draft head's verify windows (up to four rows: three drafts and the anchor) keep each recurrent layer's
-        /// output and state after every row (DeviceGdnState's verify buffers): 456 MB on Qwen3.8 Flash Next, which an
-        /// offloaded plan had handed to the expert tiers (an RTX PRO 6000 slice then ran out of memory in a verify).</summary>
+        /// <summary>Reserve recurrent snapshots for the usual verify window, including its anchor, before sizing expert tiers.</summary>
         protected override long SpeculationReserveBytes
         {
             get
             {
-                if (_draftLayers == 0) return 0;
-                const int rows = 4;
+                if (_draftLayers == 0 && !_externalBlockDraftOnly) return 0;
+                int rows = _externalBlockDraftOnly ? 5 : 4;
                 int channels = 2 * _numKHeads * _headKDim + _numVHeads * _headVDim;
                 long perLayer = rows * ((long)_numVHeads * _headVDim + (long)_numVHeads * _headVDim * _headKDim) * sizeof(float)
                     + (long)channels * (_convKernel - 1 + rows) * sizeof(float);
@@ -477,8 +487,16 @@ namespace TensorSharp.Models
 
         /// <summary>A layer's tensor state (a family adds what its layer keeps besides the recurrence).</summary>
         protected virtual DeviceGdnState CreateDeviceGdnState(RankScope scope, int layer, int convRows, int channels, int vHeads, int dv, int dk)
-            => new(scope.Allocator, ExecutorFor(scope.Allocator), HostPointer, convRows, channels, vHeads, dv, dk,
-                WindowStateRows(ExecutorFor(scope.Allocator)));
+        {
+            var executor = ExecutorFor(scope.Allocator);
+            return new DeviceGdnState(scope.Allocator, executor, HostPointer, convRows, channels, vHeads, dv, dk,
+                WindowStateRows(executor), EnableLazyHostStateZero, SavesVerifyInputsForReplay);
+        }
+
+        protected virtual bool SavesVerifyInputsForReplay => false;
+
+        /// <summary>An additional model opt-in to lazy zeroing of new recurrent host allocations.</summary>
+        protected virtual bool EnableLazyHostStateZero => false;
 
         /// <summary>The widest verify window that updates its states in place
         /// (<see cref="TensorSharp.Graph.GraphCapabilities.WindowStateInPlace"/>: MTP's windows and drafts of up to 8 rows), else 1 (a window

@@ -233,7 +233,18 @@ button.primary:hover { background: var(--accent-hover); }
   display: flex;
   flex-direction: column;
   gap: 16px;
+  /* Only the reader and the page scroll the chat: no anchoring adjustments of the browser's own. */
+  overflow-anchor: none;
 }
+
+/* Back to the newest line, while the reader is above it during an answer. */
+#jump-to-latest {
+  position: absolute; right: var(--layout-gutter); top: -52px; z-index: 5;
+  width: 40px; height: 40px; border-radius: 50%;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  font-size: 20px; line-height: 1; cursor: pointer; box-shadow: 0 2px 10px rgba(0, 0, 0, .25);
+}
+#jump-to-latest[hidden] { display: none; }
 
 .message {
   display: flex;
@@ -432,6 +443,7 @@ button.primary:hover { background: var(--accent-hover); }
 }
 
 #input-area {
+  position: relative;
   padding: 16px var(--layout-gutter);
   background: var(--surface);
   border-top: 1px solid var(--border);
@@ -1346,11 +1358,12 @@ button.primary:hover { background: var(--accent-hover); }
   <div id="chat-container">
     <div class="empty-state" id="empty-state">
       <a class="brand-home" href="https://tensorsharp.ai" target="_blank" rel="noopener" title="Visit tensorsharp.ai"><div class="big-wordmark" aria-label="TensorSharp">TensorSharp</div></a>
-      <p>Start TensorSharp.Server with <code>--model &lt;path.gguf&gt; --backend &lt;type&gt; [--mmproj &lt;path&gt;] [--max-tokens 20000]</code>, then refresh this page.</p>
+      <p>Start TensorSharp.Server with <code>--model &lt;checkpoint-path&gt; --backend &lt;type&gt; [--mmproj &lt;path&gt;] [--max-tokens 20000]</code>, then refresh this page. The path can be a GGUF file or a supported Qwen4 Safetensors snapshot.</p>
     </div>
   </div>
 
   <div id="input-area">
+    <button id="jump-to-latest" type="button" hidden title="Jump to the latest" aria-label="Jump to the latest">&#x2193;</button>
     <div class="attachments" id="attachments"></div>
     <div class="attachments" id="skill-chips"></div>
     <div class="model-switcher" id="model-switcher">
@@ -1459,18 +1472,58 @@ function isChatNearBottom() {
   return chatContainer.scrollHeight - chatContainer.scrollTop - chatContainer.clientHeight <= autoScrollThreshold;
 }
 
+// The chat follows its newest line while the reader is at the bottom, and stops the moment they scroll away -- by
+// touch, wheel or key -- until they come back to the bottom or click the arrow. It used to decide on every scroll
+// event, its own included, that "within 32 px of the bottom" meant following, so a short scroll up during an answer
+// was taken back on the next frame and the chat shook under the reader.
+let chatTouching = false;
+let chatInputAt = 0;
+let chatScrolledTo = -1;
+const jumpToLatest = document.getElementById('jump-to-latest');
+
+function paintJumpToLatest() {
+  if (jumpToLatest) jumpToLatest.hidden = shouldAutoScroll || isChatNearBottom();
+}
+
 function updateAutoScrollState() {
-  shouldAutoScroll = isChatNearBottom();
+  if (chatContainer.scrollTop === chatScrolledTo) return; // this page's own, or the content growing under it
+  chatScrolledTo = -1;
+  // The reader's own scroll (or its momentum): nothing else turns following back on.
+  if (chatTouching || Date.now() - chatInputAt < 1500) shouldAutoScroll = isChatNearBottom();
+  paintJumpToLatest();
 }
 
 function scrollChatToBottom(force = false) {
-  if (force || shouldAutoScroll) {
+  // Never under a finger: a drag or its glide is the reader's.
+  if (force || (shouldAutoScroll && !chatTouching)) {
     chatContainer.scrollTop = chatContainer.scrollHeight;
+    chatScrolledTo = chatContainer.scrollTop;
     shouldAutoScroll = true;
   }
+  paintJumpToLatest();
 }
 
 chatContainer.addEventListener('scroll', updateAutoScrollState);
+chatContainer.addEventListener('touchstart', () => { chatTouching = true; chatInputAt = Date.now(); }, { passive: true });
+chatContainer.addEventListener('touchmove', () => { chatInputAt = Date.now(); shouldAutoScroll = false; paintJumpToLatest(); }, { passive: true });
+for (const end of ['touchend', 'touchcancel']) {
+  chatContainer.addEventListener(end, () => {
+    chatTouching = false;
+    chatInputAt = Date.now();
+    if (isChatNearBottom()) shouldAutoScroll = true;
+    paintJumpToLatest();
+  }, { passive: true });
+}
+chatContainer.addEventListener('wheel', e => {
+  chatInputAt = Date.now();
+  if (e.deltaY < 0) { shouldAutoScroll = false; paintJumpToLatest(); }
+}, { passive: true });
+document.addEventListener('keydown', e => {
+  if (!['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(e.key)) return;
+  const tag = e.target && e.target.tagName;
+  if (tag !== 'TEXTAREA' && tag !== 'INPUT' && tag !== 'SELECT') chatInputAt = Date.now();
+});
+if (jumpToLatest) jumpToLatest.addEventListener('click', () => { chatTouching = false; scrollChatToBottom(true); });
 
 messageInput.addEventListener('keydown', e => {
   // Enter can confirm an IME candidate; only submit after composition has ended.
@@ -1497,7 +1550,7 @@ function renderEmptyState() {
     chatContainer.innerHTML = `
       <div class="empty-state" id="empty-state">
         <a class="brand-home" href="https://tensorsharp.ai" target="_blank" rel="noopener" title="Visit tensorsharp.ai"><div class="big-wordmark" aria-label="TensorSharp">TensorSharp</div></a>
-        <p>Start TensorSharp.Server with <code>--model &lt;path.gguf&gt; --backend &lt;type&gt; [--mmproj &lt;path&gt;] [--max-tokens 20000]</code>, then refresh this page.</p>
+        <p>Start TensorSharp.Server with <code>--model &lt;checkpoint-path&gt; --backend &lt;type&gt; [--mmproj &lt;path&gt;] [--max-tokens 20000]</code>, then refresh this page. The path can be a GGUF file or a supported Qwen4 Safetensors snapshot.</p>
       </div>`;
     return;
   }
@@ -1946,7 +1999,8 @@ function renderAttachments() {
       if (att.maskPath) {
         const status = document.createElement('span');
         status.className = 'image-selection-status';
-        status.textContent = att === activeImageEditTarget ? 'Outside selection protected' : 'Selection saved';
+        status.textContent = (att === activeImageEditTarget ? 'Outside selection protected' : 'Selection saved')
+          + (att.maskPreserveSourceAlpha ? ' · keeps transparency' : att.maskForegroundMattePath ? ' · matte transparency' : '');
         controls.appendChild(status);
       }
       attachmentHost.appendChild(controls);
@@ -2068,6 +2122,22 @@ function imageTakesMasks() {
   return currentImageCaps ? !!currentImageCaps.supportsMask : isImageModel();
 }
 
+// The transparency a selection asks for: the source's own alpha kept, a matte's, or (neither) the model's.
+function setSelectionTransparency(target, from) {
+  delete target.maskPreserveSourceAlpha; delete target.maskForegroundMattePath;
+  if (from && from.maskPreserveSourceAlpha) target.maskPreserveSourceAlpha = true;
+  else if (from && from.maskForegroundMattePath) target.maskForegroundMattePath = from.maskForegroundMattePath;
+}
+
+async function uploadSelectionFile(blob, name, failure) {
+  const form = new FormData();
+  form.append('file', blob, name);
+  const response = await fetch('/api/upload', { method: 'POST', body: form });
+  const uploaded = await response.json();
+  if (!response.ok || !uploaded.ok || !uploaded.file) throw new Error(uploaded.error || failure);
+  return uploaded.file;
+}
+
 async function selectImageArea(att) {
   if (isGenerating || pendingUploadCount) return;
   pendingUploadCount++;
@@ -2078,22 +2148,27 @@ async function selectImageArea(att) {
     const selection = await TensorSharpMaskEditor.open({
       sourceUrl: att.editUrl || uploadUrlForAttachment(att),
       maskUrl: att.maskPath ? uploadUrlForAttachment({ file: att.maskPath }) : null,
-      maskFeather: att.maskFeather || 0, maskCrop: !!att.maskCrop
+      maskFeather: att.maskFeather || 0, maskCrop: !!att.maskCrop,
+      maskPreserveSourceAlpha: !!att.maskPreserveSourceAlpha,
+      maskForegroundMattePath: att.maskForegroundMattePath || null
     });
     if (!selection || !pendingAttachments.includes(att)) return;
     if (selection.remove) {
       delete att.maskPath; delete att.maskFeather; delete att.maskCrop;
+      setSelectionTransparency(att, null);
       if (att === activeImageEditTarget) activeImageEditTarget = null;
     } else {
-      const form = new FormData();
-      form.append('file', selection.blob, 'selection.png');
-      const response = await fetch('/api/upload', { method: 'POST', body: form });
-      const uploaded = await response.json();
-      if (!response.ok || !uploaded.ok || !uploaded.file) throw new Error(uploaded.error || 'Selection upload failed');
+      const maskPath = await uploadSelectionFile(selection.blob, 'selection.png', 'Selection upload failed');
+      // A new matte is uploaded with the selection; none chosen keeps the saved one.
+      let mattePath = selection.transparency === 'matte' ? att.maskForegroundMattePath || null : null;
+      if (selection.transparency === 'matte' && selection.matteFile)
+        mattePath = await uploadSelectionFile(selection.matteFile, 'matte.png', 'Matte upload failed');
       if (!pendingAttachments.includes(att)) return;
-      att.maskPath = uploaded.file;
+      att.maskPath = maskPath;
       att.maskFeather = selection.maskFeather;
       att.maskCrop = selection.maskCrop;
+      setSelectionTransparency(att, { maskPreserveSourceAlpha: selection.transparency === 'preserve',
+        maskForegroundMattePath: mattePath });
       // Commit the source change only after its mask is uploaded. Other saved
       // selections stay with their photos; only the first photo's mask is sent.
       const targetIndex = pendingAttachments.indexOf(att);
@@ -2360,6 +2435,17 @@ function buildSkillRow(sk, idx, selected) {
   meta.textContent = metaParts.join(' · ');
   body.appendChild(meta);
 
+  // A skill installed from the skill hub says whose repository, at which commit.
+  const source = sk && sk.source && typeof sk.source.package === 'string' ? sk.source : null;
+  if (source) {
+    const from = document.createElement('div');
+    from.className = 'skill-meta';
+    from.textContent = 'From the skill hub: ' + source.package + ' @ ' + String(source.revision || '').slice(0, 12)
+      + (source.renamed_from ? ' · renamed from ' + source.renamed_from : '');
+    if (typeof source.url === 'string' && source.url.startsWith('https://github.com/')) from.title = source.url;
+    body.appendChild(from);
+  }
+
   const warnings = (sk && Array.isArray(sk.warnings)) ? sk.warnings : [];
   warnings.forEach(w => {
     const warn = document.createElement('div');
@@ -2535,7 +2621,7 @@ function activityLabel(tool, phase) {
     case 'skills_run':  return writing ? 'Preparing skill run…' : 'Running skill…';
     case 'skills_search': return writing ? 'Preparing skill search…' : 'Searching community skills…';
     case 'skills_inspect': return writing ? 'Preparing skill inspection…' : 'Inspecting skill requirements…';
-    case 'skills_install': return writing ? 'Preparing skill installation…' : 'Installing inspected skill…';
+    case 'skills_install': return writing ? 'Preparing skill installation…' : 'Installing skill…';
     case 'wait_agent':  return writing ? 'Preparing to wait for sub-agents…' : 'Waiting for sub-agents…';
     default: {
       const name = tool ? String(tool).replace(/_/g, ' ') : 'operation';
@@ -3032,12 +3118,12 @@ async function sendMessage() {
   const text = messageInput.value.trim();
   if (!text && pendingAttachments.length === 0) return;
   if (!currentLoadedModel) {
-    alert('No model is configured. Restart TensorSharp.Server with --model <path.gguf> --backend <type>.');
+    alert('No model is configured. Restart TensorSharp.Server with --model <checkpoint-path> --backend <type>.');
     return;
   }
 
   // Inside the click: the only moment a browser lets a spoken reply start playing.
-  primeSpeechPlayback();
+  primeSpeechPlayback(true);
   const userContent = text || describeAttachments();
   const msg = { role: 'user', content: userContent };
 
@@ -3115,6 +3201,7 @@ async function sendMessage() {
     msg.maskMode = 'grayscale';
     msg.maskFeather = editSource.maskFeather || 0;
     msg.maskCrop = !!editSource.maskCrop;
+    setSelectionTransparency(msg, editSource);
   }
   if (videoFilePaths.length > 0) msg.videoFilePaths = videoFilePaths;
   if (audioPaths.length > 0) msg.audioPaths = audioPaths;
@@ -3145,6 +3232,7 @@ async function sendMessage() {
         stored.maskPath = att.maskPath;
         stored.maskFeather = att.maskFeather || 0;
         stored.maskCrop = !!att.maskCrop;
+        setSelectionTransparency(stored, att);
       }
       return stored;
     });
@@ -3250,7 +3338,9 @@ async function runImageEdit(userMsg, bubbleText, statsDiv, generation) {
       body: JSON.stringify({ imagePaths: editImages,
         prompt: userMsg.content || '', keepSourceSize: editing || undefined,
         maskPath: userMsg.maskPath, maskMode: userMsg.maskMode,
-        maskFeather: userMsg.maskFeather, maskCrop: userMsg.maskCrop }),
+        maskFeather: userMsg.maskFeather, maskCrop: userMsg.maskCrop,
+        maskPreserveSourceAlpha: userMsg.maskPreserveSourceAlpha || undefined,
+        maskForegroundMattePath: userMsg.maskForegroundMattePath || undefined }),
       signal: generation.controller.signal
     });
     ensureCurrentGeneration(generation);
@@ -3331,9 +3421,12 @@ function addImageEditActions(host, img, userMsg, resultUrl) {
     // Keep the original canvas and its selection together for reproducible retries.
     const attachments = (userMsg.attachments || [source]).filter(att => att.mediaType === 'image')
       .map(att => ({ ...att }));
-    if (userMsg.maskPath && attachments.length) Object.assign(attachments[0], {
-      maskPath: userMsg.maskPath, maskFeather: userMsg.maskFeather, maskCrop: userMsg.maskCrop
-    });
+    if (userMsg.maskPath && attachments.length) {
+      Object.assign(attachments[0], {
+        maskPath: userMsg.maskPath, maskFeather: userMsg.maskFeather, maskCrop: userMsg.maskCrop
+      });
+      setSelectionTransparency(attachments[0], userMsg);
+    }
     pendingAttachments = attachments;
     activeImageEditTarget = userMsg.maskPath ? attachments[0] : null;
     messageInput.value = userMsg.content || '';
@@ -3684,7 +3777,12 @@ async function requestAssistantResponse() {
   if (spokenTurn && speechAudioContext) {
     // One reply speaks at a time: a newer one silences what is left of the one before it.
     if (activeLiveSpeech) activeLiveSpeech.stop();
-    liveSpeech = activeLiveSpeech = createLiveSpeech(speechAudioContext, playing => { liveSpeechButton().hidden = !playing; });
+    const player = createLiveSpeech(speechAudioContext, playing => { liveSpeechButton().hidden = !playing; }, () => {
+      // Heard to the end (or stopped): the user's other audio may come back, unless a newer reply is speaking.
+      if (activeLiveSpeech && activeLiveSpeech !== player && activeLiveSpeech.speaking) return;
+      releaseSpeechPlayback();
+    });
+    liveSpeech = activeLiveSpeech = player;
   }
 
   let fullText = '';
@@ -3824,6 +3922,8 @@ async function requestAssistantResponse() {
           if (data.skill_step) {
             if (data.skill_step === 'skills_install' && data.ok === true) {
               loadSkillsRoster();
+              // Every install is shown in the turn: which package, from where, at which commit.
+              if (typeof data.detail === 'string' && data.detail) appendTurnNotice(assistDiv, 'Installed ' + data.detail);
             }
             // Completion metadata is intentionally not rendered as a history.
             // Keep only user-facing output files; call execution is logged
@@ -3853,7 +3953,7 @@ async function requestAssistantResponse() {
             appendTurnNotice(speechBubble, data.notice);
           }
           if (data.audio) {
-            if (liveSpeech) liveSpeech.push(data.audio, data.sampleRate);
+            if (liveSpeech) { setSpeechSession('playback'); wakeSpeechPlayback(); liveSpeech.push(data.audio, data.sampleRate); }
           }
           if (data.token) {
             fullText += data.token;
@@ -3959,6 +4059,8 @@ async function requestAssistantResponse() {
       isGenerating = false;
       setSendButtonState(queuedResponseRequested);
     }
+    // No more chunks: the reply gives the audio back once what it scheduled has played (now, if it made none).
+    if (liveSpeech) liveSpeech.end(); else releaseSpeechPlayback();
     const indicator = assistDiv.querySelector('.typing-indicator');
     if (indicator) indicator.remove();
     finishGeneration();
@@ -4189,15 +4291,55 @@ function speechRequestField() {
 let speechAudioContext = null;
 let activeLiveSpeech = null;
 
-/** Create or resume the AudioContext inside a user gesture, so live chunks may play. */
-function primeSpeechPlayback() {
+/**
+ * Ask the browser to play this page's sound as playback ('playback') or as it chooses ('auto'). WebKit plays Web
+ * Audio under the ambient audio-session category, which an iPhone's Silent mode mutes, while an <audio> element plays
+ * as media: on a phone set to silent the live chunks were inaudible and only the finished reply's player was heard.
+ * The Audio Session API (navigator.audioSession, WebKit) asks for playback; other browsers lack it and this does
+ * nothing. Playback does not mix (it pauses the user's music), so it is asked for from the Send click and with each
+ * chunk of a spoken reply, and given back once that reply's audio has played (releaseSpeechPlayback).
+ */
+function setSpeechSession(type) {
+  const session = navigator.audioSession;
+  if (!session) return;
+  try { if (session.type !== type) session.type = type; } catch (e) { console.warn('Audio session type not set:', e); }
+}
+
+/**
+ * Resume the AudioContext when it is not running ('suspended', or WebKit's 'interrupted' by a call, Siri or the tab
+ * going to the background while a reply is spoken): a chunk scheduled on a context that is not running is never heard.
+ * Outside a gesture a browser that wants one keeps it suspended until the next tap.
+ */
+function wakeSpeechPlayback() {
+  const context = speechAudioContext;
+  if (!context || context.state === 'running' || context.state === 'closed') return;
+  try { Promise.resolve(context.resume()).catch(() => {}); } catch {}
+}
+
+/**
+ * The spoken replies are over for now: give the category back and let the context rest, so the browser can end its
+ * audio session and the user's other audio comes back. Not while a reply is still sounding or being generated.
+ */
+function releaseSpeechPlayback() {
+  if (activeLiveSpeech && activeLiveSpeech.speaking) return;
+  if (isGenerating && speechRequested()) return;
+  setSpeechSession('auto');
+  const context = speechAudioContext;
+  if (context && context.state === 'running' && context.suspend) {
+    try { Promise.resolve(context.suspend()).catch(() => {}); } catch {}
+  }
+}
+
+/** Create or resume the AudioContext inside a user gesture, so live chunks may play; the Send click (forReply) also
+ * asks for playback. The toggle primes it without: an idle context must not pause the user's music. */
+function primeSpeechPlayback(forReply) {
   if (!speechRequested()) return null;
   const Context = window.AudioContext || window.webkitAudioContext;
   if (!Context) return null;
+  if (forReply) setSpeechSession('playback');
   try {
     if (!speechAudioContext || speechAudioContext.state === 'closed') speechAudioContext = new Context();
-    // 'suspended', or WebKit's 'interrupted' after the tab was in the background.
-    if (speechAudioContext.state !== 'running') speechAudioContext.resume();
+    wakeSpeechPlayback();
   } catch (e) {
     console.warn('Spoken replies cannot play live in this browser:', e);
     speechAudioContext = null;
@@ -4207,6 +4349,7 @@ function primeSpeechPlayback() {
 
 function onSpeechToggle() {
   primeSpeechPlayback();
+  if (!speechRequested()) setSpeechSession('auto');
   updateSpeechControl();
 }
 
@@ -4229,12 +4372,24 @@ function pcm16ToFloats(base64) {
  * up with generation), so the reply is heard as one stream. stop() silences what is
  * scheduled and drops what comes after.
  */
-function createLiveSpeech(context, onState) {
+function createLiveSpeech(context, onState, onDrained) {
   const sources = new Set();
   let nextAt = 0;
   let stopped = false;
+  let ended = false;
+  let drained = false;
+  // Once, when the reply has ended (end() or stop()) and nothing it scheduled is still sounding.
+  const drain = () => {
+    if (drained || !ended || sources.size) return;
+    drained = true;
+    if (onDrained) onDrained();
+  };
   return {
     get stopped() { return stopped; },
+    /** Whether some of the reply is still scheduled to sound. */
+    get speaking() { return !stopped && sources.size > 0; },
+    /** The reply's request is over: no more chunks will come. */
+    end() { ended = true; drain(); },
     push(base64, sampleRate) {
       if (stopped || !context || !base64 || !(sampleRate > 0)) return;
       const samples = pcm16ToFloats(base64);
@@ -4250,7 +4405,7 @@ function createLiveSpeech(context, onState) {
       sources.add(source);
       source.onended = () => {
         sources.delete(source);
-        if (sources.size === 0) onState(false);
+        if (sources.size === 0) { onState(false); drain(); }
       };
       onState(true);
     },
@@ -4259,6 +4414,8 @@ function createLiveSpeech(context, onState) {
       sources.forEach(source => { try { source.stop(); } catch {} });
       sources.clear();
       onState(false);
+      ended = true;
+      drain();
     }
   };
 }

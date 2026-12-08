@@ -224,25 +224,26 @@ namespace InferenceWeb.Tests
             float[] ctx = ReadF32("dit_ctx.bin");               // [512, 4096] token-major
 
             using var gguf = new GgufFile(Ti2vGguf);
-            using var dit = new WanDiT(gguf);
-            Assert.Equal(48, dit.InDim);
-            var x = new float[(long)dit.InTok * seq];
-            WanVideoPipeline.Patchify(xLat, x, T, Hh, Ww, 48, dit.InTok, 0);
+            // The runtime's denoiser on the GGML backend the process pins (the retired WanDiT's graph, node for node).
+            using var dit = new WanTransformer(gguf, TestGates.PinnedGgmlBackend, null, null);
+            Assert.Equal(48, dit.Weights.InDim);
+            var x = new float[(long)dit.Weights.InTok * seq];
+            WanLayout.Patchify(xLat, x, T, Hh, Ww, 48, dit.Weights.InTok, 0);
             var rope = WanRope.Build(T, hLen, wLen);
 
             // (a) uniform timestep 500
-            float[] v = dit.Predict(x, ctx, 500f, rope, seq);
+            float[] v = dit.Predict(x, ctx, 500f, rope, seq, 0, 0f, null);
             var vLat = new float[xLat.Length];
-            WanVideoPipeline.Unpatchify(v, vLat, T, Hh, Ww, 48, dit.OutTok);
+            WanLayout.Unpatchify(v, vLat, T, Hh, Ww, 48, dit.Weights.OutTok);
             double cosU = Cosine(vLat, ReadF32("dit_v_uniform.bin"));
             Assert.True(cosU > 0.995,
                 $"TI2V-5B DiT (uniform t) cosine vs diffusers = {cosU:F6} (want > 0.995); " +
                 $"x[{Stat(x)}] v[{Stat(v)}]");
 
             // (b) per-token: frame-0 tokens at t=0, the rest at t=500 (i2v conditioning)
-            float[] vm = dit.Predict(x, ctx, 500f, rope, seq, s0, 0f);
+            float[] vm = dit.Predict(x, ctx, 500f, rope, seq, s0, 0f, null);
             var vmLat = new float[xLat.Length];
-            WanVideoPipeline.Unpatchify(vm, vmLat, T, Hh, Ww, 48, dit.OutTok);
+            WanLayout.Unpatchify(vm, vmLat, T, Hh, Ww, 48, dit.Weights.OutTok);
             double cosM = Cosine(vmLat, ReadF32("dit_v_masked.bin"));
             _output.WriteLine($"[wan-oracle] TI2V-5B DiT cosine vs diffusers: uniform={cosU:F6} masked={cosM:F6}");
             Assert.True(cosM > 0.995, $"TI2V-5B DiT (masked t) cosine vs diffusers = {cosM:F6} (want > 0.995)");

@@ -6,7 +6,7 @@
 
 [English](README.md) | [中文](README_zh-cn.md)
 
-**TensorSharp 是在本地运行 GGUF 模型的 .NET 10 推理引擎。** 在 Windows、macOS 或 Linux 上，通过 CLI、浏览器聊天或兼容 Ollama/OpenAI 的 API 使用，也可直接集成到自己的 .NET 应用中。可选择纯托管 C# CPU 内核或原生 CUDA、Metal、Vulkan 后端，具体支持取决于模型。
+**TensorSharp 是在本地运行 GGUF 模型及受支持的 Safetensors 检查点的 .NET 10 推理引擎。** 在 Windows、macOS 或 Linux 上，通过 CLI、浏览器聊天或兼容 Ollama/OpenAI 的 API 使用，也可直接集成到自己的 .NET 应用中。可选择纯托管 C# CPU 内核或原生 CUDA、Metal、Vulkan 后端，具体支持取决于模型。
 
 当前源码涵盖文本与推理、多模态输入、嵌入、图像生成与编辑、带音频的视频、个人知识库，以及带代码工具的 Agent Skills。TensorSharp 也为 iPhone、iPad、Mac 和 Windows 上的本地应用 [TensorAgent](TensorAgent/README.md) 提供引擎。可直接从下文开始，或查看[项目状态](docs/PROJECT_STATUS_zh-cn.md)中的能力与验证限制。
 
@@ -19,28 +19,28 @@
 
 - **本地模型，多种入口。** 同一引擎用于 CLI、浏览器聊天及兼容 Ollama/OpenAI 的 API，支持纯托管 CPU 与原生加速后端。
 - **文本与多模态模型。** 支持稠密与 MoE GGUF 模型、推理、图像 / 音频输入和文档问答。各模型家族的能力见[支持的模型](docs/supported_models_zh-cn.md)。
+- **Qwen4 支持。** Qwen4-35B-A3B 支持 GGUF，也可直接加载本地 Hugging Face Safetensors 快照中的 BF16 或 ModelOpt NVFP4 文本权重。详见[模型下载、CLI / 服务端用法与验证范围](docs/models/qwen4_zh-cn.md)。
 - **嵌入与媒体生成。** [EmbeddingGemma 2](docs/embeddings_zh-cn.md) 提供文本 / 代码嵌入及可选的图像、音频和视频输入；[Qwen-Image-2.1 与 Turbo](docs/models/qwenimage21_zh-cn.md) 支持图像生成与蒙版编辑；[MiniMax-H3-Image](docs/models/minimax-h3-image_zh-cn.md)支持最高约 16 MP 的文生图；[LTX 2.5 Distilled](docs/models/ltx-2.5_zh-cn.md)（48 kHz）与 [MiniMax-H3](docs/models/minimax-h3_zh-cn.md)（32 kHz）支持视频与立体声音频联合生成。
 - **高效服务。** 连续批处理与分页、Radix 前缀共享 KV 缓存默认开启；支持的模型还可使用投机解码与多 GPU 放置。详见[功能说明](FEATURES_zh-cn.md)。
 - **可选的 OpenTelemetry 遥测。** 服务端与 CLI 可以导出聊天、嵌入、工具调用、模型加载、图像与视频生成以及 Video Studio 任务的 trace、指标和日志，通过 OTLP 发送，或直接发往 Azure Application Insights。默认关闭；除非显式开启，提示词与输出都不会进入导出数据。详见[遥测](USAGE_zh-cn.md#遥测opentelemetry)与[现成的后端示例](examples/opentelemetry/README.md)（英文）。
 - **Agent Skills 与代码工具。** `TensorSharp.AgentHost` 提供文件、shell 和文档工作流。[17 个随附技能](docs/agent_skills.md)（英文）涵盖研究、文档、TDD、设计访谈与交接；开启联网后，`find-skills` 可搜索、检查并安装更多技能。服务端与 TensorAgent 聊天还支持[有界子智能体委派](docs/multi_agent.md)（英文），子智能体拥有私有工作区并默认只读。
 - **个人知识库。** [上传文件或嵌套目录，导入已保存聊天及其附件和产物](docs/knowledge-system_zh-cn.md)。按聊天选择集合，检索带页码 / 行号 / 时间位置的引用片段、预览原件，或让代码智能体打开完整数据集。默认使用本地 BM25，可选 GGUF 嵌入提供语义搜索；兼容的媒体模型可索引图像、音频和采样视频。提取状态与警告显示覆盖边界。
 - **生成中追加指令。** CLI、服务端 Web UI 和 TensorAgent 在推理或回答时都可提交新指令；后续回答使用对话、已有部分输出与新指导。仍可单独停止当前生成。
-- **最新已记录的对比。** 五张 A40 上的 [DeepSeek V4.1 Flash 1017](docs/models/deepseek41_zh-cn.md) 与十张 A40 上的 [Muse Spark](docs/models/muse-spark_zh-cn.md) 均有针对具体工作负载的 llama.cpp 对比。在匹配的约 1.8K DeepSeek 提示上，精确 TP5 prefill 为参照速率的 3.23 倍；默认近似 YOCO 为 5.50 倍，并存在已测得的质量取舍。准确设置、较慢单元与局限见[性能数据](docs/benchmarks_zh-cn.md)。
 - **TensorAgent 应用。** 在手机和桌面进行本地聊天、使用附件与技能并保存工作。详见 [Mac / Windows 安装指南](docs/tensoragent_desktop_zh-cn.md)与[应用验证范围](TensorAgent/README.md)。
 
 ## 配合书籍学习
 
-| Qwen 推理与智能体运行时 | Gemma 4 与多模态推理 |
-|---|---|
-| <a href="https://www.amazon.com/dp/B0HJQ4VQ31"><img src="website/assets/building-llm-inference-engines-cover.jpg" alt="Building LLM Inference Engines and Agentic Runtimes from Scratch: Qwen Dense and MoE Models with TensorSharp and TensorAgent" width="190"></a> | <a href="https://www.amazon.com/dp/B0H9P44QZZ"><img src="website/assets/from-tensors-to-tokens-cover.jpg" alt="From Tensors to Tokens: Building a Multimodal LLM Inference Engine from Scratch with TensorSharp and Gemma 4 E4B" width="190"></a> |
-| **[Building LLM Inference Engines and Agentic Runtimes from Scratch: Qwen Dense and MoE Models with TensorSharp and TensorAgent](https://www.amazon.com/dp/B0HJQ4VQ31)** | **[From Tensors to Tokens: Building a Multimodal LLM Inference Engine from Scratch with TensorSharp and Gemma 4 E4B](https://www.amazon.com/dp/B0H9P44QZZ)** |
-| 使用 C# 构建 Qwen 稠密/MoE 推理与受控智能体工作流。从张量、分词、注意力、专家路由、量化和缓存，逐步走向 GPU 加速、多模态执行、工具、技能、沙箱代码执行，以及 TensorSharp 和 TensorAgent 的桌面与移动端部署。 | 以 Gemma 4 E4B 为例，用 C#/.NET 构建多模态推理引擎。从张量、GGUF 模型加载、量化与分词，走向文本、图像、视频和音频执行，并结合 TensorSharp 源码理解正确性检查与服务优化。 |
-| **[在 Amazon 购买](https://www.amazon.com/dp/B0HJQ4VQ31)** | **[在 Amazon 购买](https://www.amazon.com/dp/B0H9P44QZZ)** |
+**Qwen 推理与智能体运行时**
 
-**[查看两本书的介绍与仓库伴读路线](docs/BOOK_zh-cn.md)**
+<p align="center">
+  <a href="https://www.amazon.com/dp/B0HJQ4VQ31"><img src="website/assets/building-llm-inference-engines-cover.jpg" alt="Building LLM Inference Engines and Agentic Runtimes from Scratch: Qwen Dense and MoE Models with TensorSharp and TensorAgent" width="190"></a>
+</p>
 
-<p align="center"><a href="https://buymeacoffee.com/zhongkaifu"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="50"></a><br>
-<sub>TensorSharp/TensorAgent is free. If you like it, a coffee keeps the work on it going.</sub></p>
+**[Building LLM Inference Engines and Agentic Runtimes from Scratch: Qwen Dense and MoE Models with TensorSharp and TensorAgent](https://www.amazon.com/dp/B0HJQ4VQ31)**
+
+使用 C# 构建 Qwen 稠密/MoE 推理与受控智能体工作流。从张量、分词、注意力、专家路由、量化和缓存，逐步走向 GPU 加速、多模态执行、工具、技能、沙箱代码执行，以及 TensorSharp 和 TensorAgent 的桌面与移动端部署。
+
+**[在 Amazon 购买](https://www.amazon.com/dp/B0HJQ4VQ31)** · **[查看书籍介绍与仓库伴读路线](docs/BOOK_zh-cn.md)**
 
 ## 快速开始
 
@@ -99,7 +99,7 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
 
 ## 支持的模型家族一览
 
-- **文本、推理与多模态 LLM：** [DeepSeek V4 Flash](docs/models/deepseek4_zh-cn.md) / [V4.1 Flash](docs/models/deepseek41_zh-cn.md)、[GLM 5.x](docs/models/glm_zh-cn.md)、[Gemma 4](docs/models/gemma4_zh-cn.md)、[Qwen 3.5 / 3.6 / 3.8 27B](docs/models/qwen35_zh-cn.md)、[Qwen 3.8 Flash Next](docs/models/qwen38-flash-next_zh-cn.md)、[Bonsai2](docs/models/bonsai2_zh-cn.md)（Qwen 家族）、[GPT OSS](docs/models/gptoss_zh-cn.md)、[Nemotron-H](docs/models/nemotron_zh-cn.md)、[Mistral 3](docs/models/mistral3_zh-cn.md)、[Hunyuan Dense](docs/models/hunyuan-dense_zh-cn.md)、[LFM3 / LFM3-Omni](docs/models/lfm3_zh-cn.md)、[Muse-Glimmer](docs/models/muse-glimmer_zh-cn.md)、[Muse Spark](docs/models/muse-spark_zh-cn.md)（816B MoE，多 GPU）与 [MiniMax-M3.1-Flash](docs/models/minimax-m3_zh-cn.md)（428B MoE，多 GPU）。
+- **文本、推理与多模态 LLM：** [Qwen4-35B-A3B](docs/models/qwen4_zh-cn.md)、[DeepSeek V4 Flash](docs/models/deepseek4_zh-cn.md) / [V4.1 Flash](docs/models/deepseek41_zh-cn.md)、[GLM 5.x](docs/models/glm_zh-cn.md)、[Gemma 4](docs/models/gemma4_zh-cn.md)、[Qwen 3.5 / 3.6 / 3.8 27B](docs/models/qwen35_zh-cn.md)、[Qwen 3.8 Flash Next](docs/models/qwen38-flash-next_zh-cn.md)、[Bonsai2](docs/models/bonsai2_zh-cn.md)（Qwen 家族）、[GPT OSS](docs/models/gptoss_zh-cn.md)、[Nemotron-H](docs/models/nemotron_zh-cn.md)、[Mistral 3](docs/models/mistral3_zh-cn.md)、[Hunyuan Dense](docs/models/hunyuan-dense_zh-cn.md)、[Raon-1 nano](docs/models/raon_zh-cn.md)、[LFM3 / LFM3-Omni](docs/models/lfm3_zh-cn.md)、[Muse-Glimmer](docs/models/muse-glimmer_zh-cn.md)、[Muse Spark](docs/models/muse-spark_zh-cn.md)（816B MoE，多 GPU）与 [MiniMax-M3.1-Flash](docs/models/minimax-m3_zh-cn.md)（428B MoE，多 GPU）。
 - **文本扩散：** [DiffusionGemma](docs/models/diffusiongemma_zh-cn.md)，包含 `/v1/systemone` 上的 [Jev 类型化判定](docs/models/jev_zh-cn.md)（支持文本、图像、上传文档、抽样视频帧，以及通过已配置 ASR 配套服务得到的语音转录）。
 - **图像生成/编辑与视频生成：** [Qwen-Image-2.1](docs/models/qwenimage21_zh-cn.md)、[MiniMax-H3-Image](docs/models/minimax-h3-image_zh-cn.md)、[LTX 2.5 Distilled（视频 + 48 kHz 立体声音频）](docs/models/ltx-2.5_zh-cn.md)、[MiniMax-H3（视频 + 立体声音频）](docs/models/minimax-h3_zh-cn.md) 与 [Wan 2.1 / 2.2](docs/models/wan_zh-cn.md)。
 - **嵌入：** [EmbeddingGemma 2](docs/embeddings_zh-cn.md)，包括文本 / 代码及可选的图像、音频、视频输入；以及 Snowflake Arctic Embed L v2.0、all-MiniLM-L6-v2 等 BERT / XLM-R 编码器。
@@ -107,7 +107,7 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
 
 各模型的后端、模态、功能支持与验证覆盖范围不同，详见[支持的模型](docs/supported_models_zh-cn.md)各表、[模型卡片](docs/models/README_zh-cn.md)及[嵌入指南](docs/embeddings_zh-cn.md)。
 
-TensorAgent 当前目录包含 41 个条目，按可搜索的模型家族分组，并支持内存档位与已下载过滤；其中包括实验性 48 GB 内存档位的 LTX 2.5 Distilled、4 位和 8 位 Qwen-Image-2.1 Turbo、十四款图像 LoRA 插件，以及两个 MiniMax-H3 Turbo 提速插件。扩展目录包含实验性条目，其内存档位与应用 / 设备行为尚未全部实测。Qwen3.8 Flash Next 使用 SSD 支持的权重路径；Q2 包已在 48 GB Mac 上测量，IQ1_M 另有 Windows 目录宿主验证。多 GPU 的 `--layer-split` 与 `--tp` 是独立选项，支持范围和性能取决于架构与量化格式。验证范围见 [TensorAgent 说明](TensorAgent/README.md#what-has-not-been-verified)（英文）与模型卡片。更新后的 Release Binaries 工作流会在新发布中提供桌面安装包，历史发布可能不包含这些资源。
+TensorAgent 当前目录包含 44 个条目，按可搜索的模型家族分组，并支持内存档位与已下载过滤；其中包括 48 GB 档位的 Qwen4-35B-A3B、实验性 48 GB 内存档位的 LTX 2.5 Distilled、4 位和 8 位 Qwen-Image-2.1 Turbo、十四款图像 LoRA 插件，以及两个 MiniMax-H3 Turbo 提速插件。扩展目录包含实验性条目，其内存档位与应用 / 设备行为尚未全部实测。Qwen3.8 Flash Next 使用 SSD 支持的权重路径；Q2 包已在 48 GB Mac 上测量，IQ1_M 另有 Windows 目录宿主验证。多 GPU 的 `--layer-split` 与 `--tp` 是独立选项，支持范围和性能取决于架构与量化格式。验证范围见 [TensorAgent 说明](TensorAgent/README.md#what-has-not-been-verified)（英文）与模型卡片。更新后的 Release Binaries 工作流会在新发布中提供桌面安装包，历史发布可能不包含这些资源。
 
 ## 实际运行效果
 
@@ -126,29 +126,6 @@ TensorAgent 当前目录包含 41 个条目，按可搜索的模型家族分组�
 
 每次运行具体做了什么，见[实际运行截图](docs/showcase_zh-cn.md)。
 
-## 性能数据
-
-**2026-10-23** 核对的最新已记录对比。DeepSeek V4.1 Flash 1017 于 10 月 22–23 日在**五张 A40 46 GB** 上测量；Muse Spark 的**十张 A40** 报告于 10 月 22 日更新，未记录确切测量日期。两者的模型和工作负载不同，不能合并为引擎的通用加速比。
-
-| 模型 / 放置方式 / 工作负载 | TensorSharp tok/s | llama.cpp tok/s | 比值 |
-|---|---:|---:|---:|
-| DeepSeek 1017，TP5，约 1.8K prefill，**精确** | 563.9 | 174.6 | **3.23×** |
-| DeepSeek 1017，TP5，约 1.8K prefill，**默认近似 YOCO** | 960.5 | 174.6 | **5.50×** |
-| DeepSeek 1017，TP5，约 7.3K prefill，**精确** | 549.7 | 225.7 | **2.44×** |
-| DeepSeek 1017，TP5，约 7.3K prefill，**默认近似 YOCO** | 1,000.7 | 225.7 | **4.43×** |
-| Muse Spark，层切分 10，4,075 token prefill | 999.7 | 483.2 | **2.07×** |
-| Muse Spark，层切分 10，15,767 token prefill | 1,346.8 | 826.1 | **1.63×** |
-| Muse Spark，TP10，单请求 decode | 22.63 | 16.19 | **1.40×** |
-| Muse Spark，TP10，四请求聚合输出 | 45.73 | 24.49 | **1.87×** |
-
-**DeepSeek：** UD-IQ2_XXS、32,768 token 上下文、单请求、256 个输出 token、贪心且关闭思考；prefill 使用服务内部计时，并非 HTTP TTFT。TensorSharp TP5 对比参照引擎所支持的层切分。默认 YOCO 是近似计算：wikitext-2 困惑度为 2.4978，精确 prefill 为 2.4811，llama.cpp 为 2.4697。**5.50× 仅适用于约 1.8K 的近似 prefill 单元**，不代表 decode 或引擎的通用性能。[模型、方法与来源](docs/models/deepseek41_zh-cn.md#unsloth-的-deepseek-v41-flash-1017-gguf)。
-
-**Muse Spark：** UD-IQ3_XXS、32,768 token 上下文、F16 KV、贪心且关闭思考；比较对应放置模式，长提示 prefill 输出上限为 32 token，短提示 decode 与并发请求为 256 token。Prefill 按未缓存提示 token 数除以流式 TTFT 计算。层切分的 decode 略慢：16.69 对 16.79 tok/s（0.99×）。该主机 P2P 不可用，llama.cpp 张量切分未启用 NCCL，而 TensorSharp 使用 NCCL，因此 TP 对比受此限制。[完整报告](docs/perf/muse-spark-vs-llama-cpp.md)。
-
-方法、重复次数、质量取舍与构建限制见[性能数据](docs/benchmarks_zh-cn.md)。这里没有声称进行了新一轮基准，也不能据此验证所有后端或已发布的二进制。
-
-八张 A40 GPU 上的 MiniMax-M3.1-Flash（2026-10-24 测量，与上表分开）：[与 llama.cpp 的对比](docs/benchmarks_zh-cn.md#八张-a40-上的-minimax-m31-flash)。
-
 ## 文档
 
 初次使用？上面几节足以让你跑起来。其余均为详细参考：
@@ -156,10 +133,9 @@ TensorAgent 当前目录包含 41 个条目，按可搜索的模型家族分组�
 | 文档 | 内容 |
 |---|---|
 | [TensorAgent 桌面版用户指南](docs/tensoragent_desktop_zh-cn.md) | Mac / Windows 下载、DMG / PKG / MSI / ZIP 安装、模型配置、首次聊天、附件、技能、更新与故障排查 |
-| [TensorSharp 与 TensorAgent 书籍指南](docs/BOOK_zh-cn.md) | 《Building LLM Inference Engines and Agentic Runtimes from Scratch》与《From Tensors to Tokens》：书籍介绍、Amazon 链接与仓库伴读路线 |
+| [TensorSharp 与 TensorAgent 书籍指南](docs/BOOK_zh-cn.md) | 《Building LLM Inference Engines and Agentic Runtimes from Scratch》：Qwen 推理、智能体运行时、Amazon 链接与仓库伴读路线 |
 | [快速上手指南](docs/getting_started_zh-cn.md) | 完整的首次运行指南：各平台的 .NET SDK、所有后端、多 GPU 与多节点运行、NVIDIA DGX Spark、嵌入服务、后端选择与提速 |
 | [支持的模型](docs/supported_models_zh-cn.md) | 已实现的模型家族与实际验证范围：示例 GGUF、模态、思维链、工具与投机解码 |
-| [性能数据](docs/benchmarks_zh-cn.md) | 最新 DeepSeek 1017 与 Muse Spark 对比，含近似计算、质量及构建限制 |
 | [实际运行截图](docs/showcase_zh-cn.md) | CLI、Web UI，以及 iPhone 与 Mac 上的 TensorAgent 的实际运行截图，及每次运行做了什么 |
 | [模型下载](MODEL_DOWNLOADS_zh-cn.md) | 各模型 `huggingface-cli` 下载 + 运行速查（量化档位、投影器、伴随文件） |
 | [使用方法](USAGE_zh-cn.md) | 完整 CLI 参考（选项、交互式 REPL、JSONL 批处理）、服务端托管、日志、HTTP API 示例、后端与环境变量矩阵 |
@@ -174,8 +150,7 @@ TensorAgent 当前目录包含 41 个条目，按可搜索的模型家族分组�
 | [浏览器自动化技能（Playwright）](docs/playwright_agent.md)（英文） | 运行内置的 `playwright` 技能（经 `skills_run` 通过 `@playwright/cli` 驱动浏览器）：所需参数、macOS 上的 Chromium 沙箱配置、账号交接，以及 TensorAgent 桌面托管（不支持 iOS） |
 | [投机解码](docs/speculative_decoding.md)（英文） | 三层设计（模型适配层 / 算法 / 草稿权重）、已内置的 `auto` / `draft-head` / `block` / `ngram` 四种算法，以及新增一种算法需要写什么 |
 | [环境变量功能矩阵](docs/env_var_feature_matrix_zh-cn.md) | 哪些高影响运行时开关影响哪些模型、后端与提示类型 |
-| [Muse Spark 对比 llama.cpp](docs/perf/muse-spark-vs-llama-cpp.md) | 816B MoE 在十块 A40 GPU 上的按层切分与张量并行测试：测试环境、逐场景结果、teacher-forced 质量与对比的局限 |
-| [测试 / 基准矩阵运行器](TensorSharp.TestMatrix/README_zh-cn.md) | 扫描 model × backend × feature × env-var 组合并生成回归报告 |
+| [测试矩阵运行器](TensorSharp.TestMatrix/README_zh-cn.md) | 扫描 model × backend × feature × env-var 组合并生成回归报告 |
 | [本地自动化回归部署指南](docs/local-regression.zh-CN.md) | 按机器配置规划模型和后端、校验下载、执行场景并生成诊断与复现报告 |
 | [服务端 API 示例](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md) | 完整的 curl 与 Python 示例 |
 

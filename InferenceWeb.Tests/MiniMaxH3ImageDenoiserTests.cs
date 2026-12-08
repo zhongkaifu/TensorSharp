@@ -201,7 +201,7 @@ public sealed class MiniMaxH3ImageDenoiserTests(ITestOutputHelper output)
         for (int c = 0; c < 24; c++)
             for (int i = 0; i < 48; i++)
                 hwc[i * 24 + c] = chw[c * 48 + i];
-        Assert.Equal(MiniMaxH3DiT.PatchifyVideo(hwc, 1, 6, 8, 24), rows);
+        Assert.Equal(MiniMaxH3Latents.PatchifyVideo(hwc, 1, 6, 8, 24), rows);
         Assert.Equal(chw, family.FromRows(rows, shape).Data);
         // A per-cell mask in the rows' layout: every value of a token carries its own cell's weight.
         float[] cells = Enumerable.Range(0, 48).Select(i => (float)i).ToArray();
@@ -218,14 +218,14 @@ public sealed class MiniMaxH3ImageDenoiserTests(ITestOutputHelper output)
     {
         var family = new MiniMaxH3ImageFamily(MiniMaxH3ImageSampling.ReleaseSigmas);
         var image = new TensorSharp.Models.QwenImage.RgbImage(32, 32, new float[32 * 32 * 3]);
-        // Edits are taken (MiniMaxH3ImageEditTests), masked ones on the source's own canvas.
+        // Edits are taken (MiniMaxH3ImageEditTests), masked ones on the source's own canvas and at its own size.
         Assert.Equal(new DiffusionCanvas((2048, 2048), (1024, 1024)), family.ResolveCanvas(new DiffusionRequest
         {
             Prompt = "x",
             References = new[] { new DiffusionReference(image) },
         }, null));
         EditMask mask = EditMask.Create(new EditMaskOptions { Mask = image }, image);
-        Assert.Equal(new DiffusionCanvas((2048, 2048), (32, 32)), family.ResolveCanvas(new DiffusionRequest
+        Assert.Equal(new DiffusionCanvas((32, 32), (32, 32)), family.ResolveCanvas(new DiffusionRequest
         {
             Prompt = "x",
             References = new[] { new DiffusionReference(image) },

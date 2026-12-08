@@ -287,7 +287,23 @@ namespace TensorSharp.Models
 
         /// <summary>Whether layer <paramref name="layer"/>'s routed experts run at a host seam (the
         /// family's offload plan; <c>--n-cpu-moe</c> / <c>--cpu-moe</c> by default).</summary>
-        private protected virtual bool IsExpertLayerOffloaded(int layer) => MoeCpuOffloadConfig.IsLayerOnCpu(layer);
+        private protected virtual bool IsExpertLayerOffloaded(int layer) => MoeOffload.IsLayerOnCpu(layer);
+
+        /// <summary>
+        /// Whether any layer's routed experts run at a host seam (offloaded or tiered layers): the model runs past its
+        /// accelerator's memory, and what else stays resident beside it (a vision tower's device copies) comes out of the
+        /// memory its host experts are read through.
+        /// </summary>
+        internal bool ServesExpertsFromHost
+        {
+            get
+            {
+                if (Config == null) return false;
+                for (int l = 0; l < Config.NumLayers; l++)
+                    if (IsExpertLayerOffloaded(l)) return true;
+                return false;
+            }
+        }
 
         /// <summary>Test hook: the native routing counters of layer <paramref name="layer"/>.</summary>
         internal ulong[] RoutingCountsForTests(int layer)

@@ -452,6 +452,8 @@ namespace TensorSharp.Cli
             var imageMask = new ImageMaskCliOptions();
             var audioCli = new AudioCliOptions();   // --language, --voice, --lyrics, ... (audio models)
             bool keepSourceSize = false;   // Qwen-Image-2.1 edit: return the first --image's exact size
+            int? referenceFloor = null;    // MiniMax-H3-Image edit: --reference-floor (the short side references are scaled up to)
+            bool reuseReferenceKv = false; // MiniMax-H3-Image edit: --reuse-reference-kv (approximate, for speed)
             string audioPath = null;
             string videoPath = null;
             string mmProjPath = null;
@@ -507,6 +509,8 @@ namespace TensorSharp.Cli
             string qwenImageVaePath = null;
             string qwenImageVlPath = null;
             string qwenImageMmprojPath = null;
+            // --diffusion-products, the last one given: claimed for the process once the arguments are read.
+            TensorSharp.Graph.DiffusionProductsPath? diffusionProductsFlag = null;
             // Wan text-to-video knobs.
             int videoFrames = 0;       // 0 = model default (33)
             int videoFps = 0;          // 0 = model default (16)
@@ -558,8 +562,12 @@ namespace TensorSharp.Cli
                     case "--mask-invert":
                     case "--mask-feather":
                     case "--mask-crop":
+                    case "--mask-preserve-source-alpha":
+                    case "--mask-foreground-matte":
                     case "--mask-crop-padding": imageMask.Read(args, ref i); break;
                     case "--keep-source-size": keepSourceSize = true; break;
+                    case "--reference-floor": referenceFloor = ParseReferenceFloor(args[++i]); break;
+                    case "--reuse-reference-kv": reuseReferenceKv = true; break;
                     case "--prompt": editPrompt = args[++i]; break;
                     case "--cfg": cfgScale = float.Parse(args[++i]); cfgScaleSet = true; break;
                     case "--qwen-image-vae": qwenImageVaePath = args[++i]; break;
@@ -699,6 +707,15 @@ namespace TensorSharp.Cli
                                     TensorSharp.Graph.DiffusionProductsConfig.Flag, productsStr));
                             TensorSharp.Runtime.NativeEnvironment.Set(TensorSharp.Graph.DiffusionProductsConfig.EnvironmentVariable,
                                 TensorSharp.Graph.DiffusionProductsConfig.Name(products));
+                            diffusionProductsFlag = products;
+                            break;
+                        }
+                    case Nvfp4PromptActivationsConfig.OptionName:
+                        {
+                            string value = args[++i];
+                            if (!Nvfp4PromptActivationsConfig.TryParse(value, out Nvfp4PromptActivations activations))
+                                throw new ArgumentException(Nvfp4PromptActivationsConfig.Refusal(value));
+                            Nvfp4PromptActivationsConfig.Set(activations);
                             break;
                         }
                     case "--kv-cache-dtype":
@@ -749,11 +766,16 @@ namespace TensorSharp.Cli
                 }
             }
 
+            // The placement is resolved once (flags, then the environment, then the defaults) and handed to the loader
+            // (D04): it is not published into the environment for other modules to read back.
             var parallelism = TensorSharp.Distributed.ModelParallelismOptions.Parse(parallelismArgs.ToArray());
-            parallelism.ApplyEnvironment();
             int tpDegree = parallelism.TpDegree;
             imageMask.Validate(imagePathList.Count);
             ValidateKeepSourceSize(keepSourceSize, imagePathList.Count, imageWidth, imageHeight);
+            if (referenceFloor != null && imagePathList.Count == 0)
+                throw new ArgumentException("--reference-floor requires --image; it sets the size of the reference pictures' copies.");
+            if (reuseReferenceKv && imagePathList.Count == 0)
+                throw new ArgumentException("--reuse-reference-kv requires --image; it keeps an edit's reference pictures.");
 
             // `--mmproj none` is the server's spelling for "no projector", and a config
             // file's keys ARE flags: without this the CLI handed "none" to LoadProjectors
@@ -778,14 +800,19 @@ namespace TensorSharp.Cli
                 Environment.ExitCode = HostExitCodes.ConfigurationError;
                 return;
             }
-            // Likewise TS_DIFFUSION_PRODUCTS (--diffusion-products), and an int8 route asked of a backend without one.
+            // Likewise TS_DIFFUSION_PRODUCTS (--diffusion-products), and an int8 route asked of a backend without one. The
+            // flag's choice is the process's (the native products latch it at their first product, D04): claimed here, so a
+            // load that finds another value says who chose this one.
             try
             {
+                if (diffusionProductsFlag is { } claimedProducts)
+                    TensorSharp.Graph.DiffusionProductsConfig.Claim(claimedProducts, "TensorSharp.Cli's " +
+                        TensorSharp.Graph.DiffusionProductsConfig.Flag);
                 string ignored = TensorSharp.Graph.DiffusionProductsConfig.IgnoredOn(
                     TensorSharp.Graph.DiffusionProductsConfig.FromEnvironment(), backendStr);
                 if (ignored != null) Console.Error.WriteLine(ignored);
             }
-            catch (ArgumentException ex)
+            catch (Exception ex) when (ex is ArgumentException or ProcessSettingConflictException)
             {
                 Console.Error.WriteLine("Configuration error: " + ex.Message);
                 Environment.ExitCode = HostExitCodes.ConfigurationError;
@@ -950,7 +977,7 @@ namespace TensorSharp.Cli
                 modelPath = candidates.FirstOrDefault(File.Exists);
             }
 
-            if (modelPath == null || !File.Exists(modelPath))
+            if (modelPath == null || (!File.Exists(modelPath) && !Directory.Exists(modelPath)))
             {
                 _log.LogError(LogEventIds.CliFailed,
                 "Model file not found: {ModelPath}", modelPath ?? "(none)");
@@ -958,10 +985,12 @@ namespace TensorSharp.Cli
                 // missing model from a finished run.
                 Console.Error.WriteLine(ModelLoadRefusal.FormatErrorLine(
                     $"model file not found: {modelPath ?? "(no --model given)"}. " +
-                    "Usage: TensorSharp.Cli --model <path.gguf> [options]; --help lists every option."));
+                    "Usage: TensorSharp.Cli --model <path> [options]; --help lists every option."));
                 Environment.ExitCode = HostExitCodes.ModelLoadRefused;
                 return;
             }
+            if (Directory.Exists(modelPath))
+                modelPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(modelPath));
 
             BackendType backend = backendStr switch
             {
@@ -999,30 +1028,31 @@ namespace TensorSharp.Cli
                 }
             }
 
-            // Qwen-Image-2.1: let the operator override the companion files that
-            // QwenImageModel otherwise resolves from a same-directory scan. These
-            // are translated into the env vars QwenImageModel reads (the existing
-            // override mechanism) and validated here so a typo fails fast instead
-            // of silently falling back to the directory scan.
-            ApplyQwenImageCompanionOverride("--qwen-image-vae", "TS_QWEN_IMAGE_VAE", qwenImageVaePath);
-            ApplyQwenImageCompanionOverride("--qwen-image-vl", "TS_QWEN_IMAGE_TE", qwenImageVlPath);
-            ApplyQwenImageCompanionOverride("--qwen-image-mmproj", "TS_QWEN_IMAGE_MMPROJ", qwenImageMmprojPath);
-
-            // Video generation: companion overrides. Each path is published under both the
-            // generic TS_VIDEO_* name and the historical TS_WAN_* one, so WanVideoModel keeps
-            // reading exactly what it always did while new models read the generic names.
-            ApplyVideoCompanionOverride("--video-vae", videoVaePath, "TS_VIDEO_VAE");
-            ApplyVideoCompanionOverride("--video-text-encoder", videoTextEncoderPath, "TS_VIDEO_TEXT_ENCODER");
-            ApplyVideoCompanionOverride("--video-dit2", videoDit2Path, "TS_VIDEO_DIT2");
-            ApplyVideoCompanionOverride("--audio-vae", videoAudioVaePath, "TS_VIDEO_AUDIO_VAE");
-            ApplyVideoCompanionOverride("--video-upscaler", videoUpscalerPath, "TS_VIDEO_UPSCALER");
-            ApplyVideoCompanionOverride("--video-diffusion-vae", videoDiffusionVaePath, "TS_VIDEO_DIFFUSION_VAE");
+            // What a diffusion model is loaded with besides its weights and placement (D04: model-instance scope), resolved
+            // once like the placement: each flag, else its variable, else the default. It is handed to the loader, not
+            // published into the environment for the model to read back.
+            TensorSharp.Models.DiffusionLoadOptions diffusionOptions = TensorSharp.Models.DiffusionLoadOptions.FromEnvironment();
+            // Qwen-Image-2.1: the operator can name the companion files that QwenImage21DiffusionModel otherwise resolves
+            // from a same-directory scan, validated here so a typo fails fast instead of silently falling back to the scan.
+            // Video generation: the same for the video models' companions.
+            diffusionOptions = diffusionOptions with
+            {
+                QwenImageVae = QwenImageCompanionOverride("--qwen-image-vae", qwenImageVaePath) ?? diffusionOptions.QwenImageVae,
+                QwenImageTextEncoder = QwenImageCompanionOverride("--qwen-image-vl", qwenImageVlPath) ?? diffusionOptions.QwenImageTextEncoder,
+                QwenImageMmproj = QwenImageCompanionOverride("--qwen-image-mmproj", qwenImageMmprojPath) ?? diffusionOptions.QwenImageMmproj,
+                VideoVae = VideoCompanionOverride("--video-vae", videoVaePath) ?? diffusionOptions.VideoVae,
+                VideoTextEncoder = VideoCompanionOverride("--video-text-encoder", videoTextEncoderPath) ?? diffusionOptions.VideoTextEncoder,
+                VideoDit2 = VideoCompanionOverride("--video-dit2", videoDit2Path) ?? diffusionOptions.VideoDit2,
+                VideoAudioVae = VideoCompanionOverride("--audio-vae", videoAudioVaePath) ?? diffusionOptions.VideoAudioVae,
+                VideoUpscaler = VideoCompanionOverride("--video-upscaler", videoUpscalerPath) ?? diffusionOptions.VideoUpscaler,
+                VideoDiffusionVae = VideoCompanionOverride("--video-diffusion-vae", videoDiffusionVaePath) ?? diffusionOptions.VideoDiffusionVae,
+            };
 
             // --qwen-image-variant declares which Qwen-Image-2.1 checkpoint the GGUF holds
-            // (Turbo samples its own 8-step schedule); QwenImageModel reads it at load.
+            // (Turbo samples its own 8-step schedule); QwenImage21DiffusionModel takes it at load.
             if (qwenImageVariant is { } variant)
             {
-                Environment.SetEnvironmentVariable(QwenImageVariantFlag.EnvironmentVariable, QwenImageVariantFlag.Name(variant));
+                diffusionOptions = diffusionOptions with { QwenImageVariant = QwenImageVariantFlag.Name(variant) };
                 _log.LogInformation(LogEventIds.HostConfiguration, "Qwen-Image-2.1 variant declared: {Variant}",
                     QwenImageVariantFlag.Name(variant));
             }
@@ -1032,10 +1062,10 @@ namespace TensorSharp.Cli
             // architecture first, so a text model, a foreign plug-in or a sampling flag a
             // MiniMax-H3 plug-in's recipe contradicts is refused before a plug-in downloads
             // its weights or the model loads, and nothing is applied silently. TS_LORAS counts
-            // only when the command line names no plug-in (it is replaced below); its entries
-            // the model will skip are named in a warning. The variant declaration is checked
-            // against the same probe: it means nothing to another model.
-            string declaredVariant = Environment.GetEnvironmentVariable(QwenImageVariantFlag.EnvironmentVariable);
+            // only when the command line names no plug-in (the load options' list is replaced
+            // below); its entries the model will skip are named in a warning. The variant
+            // declaration is checked against the same probe: it means nothing to another model.
+            string declaredVariant = diffusionOptions.QwenImageVariant;
             string inheritedLoras = Environment.GetEnvironmentVariable(LoraCliFlags.EnvironmentVariable);
             if (loraSpecs.Count > 0 || !string.IsNullOrWhiteSpace(declaredVariant) || !string.IsNullOrWhiteSpace(inheritedLoras))
             {
@@ -1086,7 +1116,7 @@ namespace TensorSharp.Cli
                         Environment.ExitCode = HostExitCodes.ConfigurationError;
                         return;
                     }
-                    Environment.SetEnvironmentVariable(LoraCliFlags.EnvironmentVariable, LoraCliFlags.ToJson(loraSpecs));
+                    diffusionOptions = diffusionOptions.WithLoras(loraSpecs);
                     _log.LogInformation(LogEventIds.HostConfiguration, "LoRA plug-ins: {Loras}", LoraCliFlags.Describe(loraSpecs));
                 }
             }
@@ -1140,8 +1170,9 @@ namespace TensorSharp.Cli
                     tpDegree = parallelism.IsDistributedPipeline ? 1 : localDegree;
                 }
 
-                createdModel = ModelBase.Create(modelPath, backend, tpDegree, tpGroup, draftModelPath,
-                    layerSplitDegree: parallelism.LayerSplitDegree);
+                createdModel = ModelBase.Create(modelPath, backend,
+                    parallelism.Placement with { TpDegree = tpDegree, LayerSplitDegree = parallelism.LayerSplitDegree },
+                    tpGroup, draftModelPath, diffusionOptions);
             }
             catch (Exception ex) when (ModelLoadRefusal.TryDescribe(ex, out string loadRefusal))
             {
@@ -1174,6 +1205,8 @@ namespace TensorSharp.Cli
             imageMask.ValidateModel(model is TensorSharp.Models.QwenImage.IImageGenerationModel { SupportsEditMask: true });
             if (keepSourceSize && model is not TensorSharp.Models.QwenImage.IImageGenerationModel { SupportsImageEdit: true })
                 throw new ArgumentException("--keep-source-size requires an image model that edits (Qwen-Image-2.1, MiniMax-H3-Image).");
+            ValidateReferenceFloor(referenceFloor, model as TensorSharp.Models.QwenImage.IImageGenerationModel);
+            ValidateReuseReferenceKv(reuseReferenceKv, model as TensorSharp.Models.QwenImage.IImageGenerationModel);
 
             // Speculator weights that ship as their own file (Gemma 4's
             // gemma4-assistant draft head, named with --draft-model) attach
@@ -1253,7 +1286,7 @@ namespace TensorSharp.Cli
                 }
                 string outPath = outputFile ?? (imagePathList.Count == 0 ? "generated.png" : "edited.png");
                 RunImageEdit(model, imageModel, imagePathList, prompt, outPath, diffusionStepsSet ? diffusionSteps : 0, cfgScaleSet ? cfgScale : 0f, diffusionSeed, imageWidth, imageHeight,
-                    negativePrompt, imageMask, keepSourceSize);
+                    negativePrompt, imageMask, keepSourceSize, referenceFloor, reuseReferenceKv);
                 return;
             }
 
@@ -1442,7 +1475,10 @@ namespace TensorSharp.Cli
                     skillOptions,
                     selectedSkills,
                     codeRunner,
-                    codeWorkspace);
+                    codeWorkspace)
+                {
+                    DiffusionOptions = diffusionOptions,
+                };
                 if (!string.IsNullOrEmpty(systemPrompt))
                     session.SetInitialSystemPrompt(systemPrompt);
                 session.PrefixCacheEnabled = !noPrefixCache;
@@ -2509,17 +2545,48 @@ namespace TensorSharp.Cli
                 throw new ArgumentException("--keep-source-size cannot be combined with --width/--height; it returns the first image's own size.");
         }
 
+        /// <summary>--reference-floor's value: a whole number of pixels (the model checks its range).</summary>
+        internal static int ParseReferenceFloor(string value)
+        {
+            if (!int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int floor))
+                throw new ArgumentException($"--reference-floor takes a whole number of pixels (for example 512), not '{value}'.");
+            return floor;
+        }
+
+        /// <summary>--reference-floor is MiniMax-H3-Image's: a model that does not take one (or one outside its range) is
+        /// refused once the model is known, before any picture is read.</summary>
+        internal static void ValidateReferenceFloor(int? floor, TensorSharp.Models.QwenImage.IImageGenerationModel model)
+        {
+            if (floor is not int value) return;
+            if (model?.ReferenceFloorRange is not { } range)
+                throw new ArgumentException("--reference-floor requires an image model that takes one (MiniMax-H3-Image); " +
+                                            $"{model?.ImageModelFamily ?? "this model"} scales its references by its own rules.");
+            if (value < range.Min || value > range.Max)
+                throw new ArgumentException($"--reference-floor must be between {range.Min} and {range.Max} pixels " +
+                                            $"({range.Max} is the model's own); got {value}.");
+        }
+
+        /// <summary>--reuse-reference-kv is MiniMax-H3-Image's: a model that does not take it is refused once the model is
+        /// known, before any picture is read.</summary>
+        internal static void ValidateReuseReferenceKv(bool reuse, TensorSharp.Models.QwenImage.IImageGenerationModel model)
+        {
+            if (!reuse) return;
+            if (model is not { ReusesReferenceKv: true })
+                throw new ArgumentException("--reuse-reference-kv requires an image model that takes it (MiniMax-H3-Image); " +
+                                            $"{model?.ImageModelFamily ?? "this model"} computes every row every step.");
+        }
+
         static void RunImageEdit(ModelBase model, TensorSharp.Models.QwenImage.IImageGenerationModel imageModel,
             IReadOnlyList<string> imagePaths, string prompt, string outputPath, int steps, float cfgScale, int seed,
             int width = 0, int height = 0, string negativePrompt = null, ImageMaskCliOptions imageMask = null,
-            bool keepSourceSize = false)
+            bool keepSourceSize = false, int? referenceFloor = null, bool reuseReferenceKv = false)
         {
             foreach (var path in imagePaths)
             {
                 if (!File.Exists(path))
                     throw new ArgumentException($"Input image not found: {path}");
             }
-            Console.WriteLine(imageModel is TensorSharp.Models.QwenImage.QwenImageModel
+            Console.WriteLine(imageModel is TensorSharp.Models.QwenImage21.QwenImage21DiffusionModel
                 ? "=== Qwen-Image-2.1 ===" : $"=== {imageModel.ImageModelFamily} ===");
             for (int i = 0; i < imagePaths.Count; i++)
                 Console.WriteLine($"  input{(imagePaths.Count > 1 ? $" {i + 1}" : "  ")}: {imagePaths[i]}");
@@ -2538,6 +2605,8 @@ namespace TensorSharp.Cli
                 Height = height,
                 NegativePrompt = negativePrompt ?? " ",
                 KeepSourceSize = keepSourceSize,
+                ReferenceFloor = referenceFloor,
+                ReuseReferenceKv = reuseReferenceKv,
             };
             imageMask?.Apply(p);
             if (p.Mask != null)
@@ -2546,6 +2615,10 @@ namespace TensorSharp.Cli
                 Console.WriteLine($"  explicit output size {width}x{height}");
             if (keepSourceSize)
                 Console.WriteLine($"  keeping the source size {inputs[0].Width}x{inputs[0].Height}");
+            if (referenceFloor is int floor)
+                Console.WriteLine($"  reference floor {floor}: references keep their own size down to a {floor}-pixel short side");
+            if (reuseReferenceKv)
+                Console.WriteLine("  reference KV reuse: the steps after the first reuse the reference pictures' keys and values (approximate)");
             // The same generate_image span and duration metric the server records, named after the
             // model file. Nothing is current in the CLI, so the picture is the root of its own trace.
             using var image = TensorSharp.Models.QwenImage.ImageGenerationTelemetry.Start(
@@ -2553,6 +2626,9 @@ namespace TensorSharp.Cli
                     model.ModelFilePaths is { Count: > 0 } files ? files[0] : null),
                 CliTelemetry.BackendOf(model), generate: inputs.Count == 0);
             image.SetRequest(prompt, p, inputs.Count);
+            // Ctrl+C stops the picture at its next phase, step or VAE tile row; a second one quits at once.
+            using var interrupt = new CliMediaInterrupt();
+            p.CancellationToken = interrupt.Token;
             p.OnStep = (_, total, _) => image.RecordStep(total);
             var sw = Stopwatch.StartNew();
             TensorSharp.Models.QwenImage.RgbImage output;
@@ -2561,6 +2637,13 @@ namespace TensorSharp.Cli
                 output = inputs.Count == 0 ? imageModel.GenerateImage(prompt, p) : imageModel.EditImage(prompt, inputs, p);
                 sw.Stop();
                 TensorSharp.Models.QwenImage.ImageIO.SavePng(outputPath, output);
+            }
+            catch (OperationCanceledException) when (interrupt.Interrupted)
+            {
+                image.MarkCancelled();
+                Console.Error.WriteLine($"Cancelled after {sw.Elapsed.TotalSeconds:F1}s; nothing was saved.");
+                Environment.ExitCode = HostExitCodes.Interrupted;
+                return;
             }
             catch (RequestRefusedException ex)
             {
@@ -2674,9 +2757,27 @@ namespace TensorSharp.Cli
                 TensorSharp.Runtime.Telemetry.GenAiRequestTelemetry.ModelNameFromPath(
                     model is ModelBase loaded && loaded.ModelFilePaths is { Count: > 0 } files ? files[0] : null),
                 CliTelemetry.BackendOf(model), p, prompt);
+            // Ctrl+C stops the clip at its next phase or step (LTX 2.5 and MiniMax-H3 take the token; every model's step
+            // report checks it); a second one quits at once.
+            using var interrupt = new CliMediaInterrupt();
+            p.CancellationToken = interrupt.Token;
+            p.OnStep = (_, _) => interrupt.Token.ThrowIfCancellationRequested();
             var sw = Stopwatch.StartNew();
-            var video = TensorSharp.Models.Video.VideoGenerationTelemetry.Generate(model, prompt, p, clip,
-                TensorSharp.Runtime.Telemetry.TensorSharpTelemetry.LogsExported ? _log : null);
+            TensorSharp.Models.WanVideo.GeneratedVideo video;
+            try
+            {
+                // The helper records the cancellation on the clip.
+                video = TensorSharp.Models.Video.VideoGenerationTelemetry.Generate(model, prompt, p, clip,
+                    TensorSharp.Runtime.Telemetry.TensorSharpTelemetry.LogsExported ? _log : null);
+            }
+            catch (OperationCanceledException) when (interrupt.Interrupted)
+            {
+                Console.Error.WriteLine($"Cancelled after {sw.Elapsed.TotalSeconds:F1}s; nothing was saved.");
+                Environment.ExitCode = HostExitCodes.Interrupted;
+                return;
+            }
+            // The export has no step to stop at: Ctrl+C ends the process during it, as it always did.
+            interrupt.Dispose();
             // Ends when this method returns, once the frames and the WAV sidecar are written.
             using var export = CliVideoExport.Start(clip, outputPath, video.Frames?.Length ?? 0);
             sw.Stop();
@@ -4209,37 +4310,36 @@ namespace TensorSharp.Cli
             Console.WriteLine("Select one with: --backend ggml_vulkan --gpu-device <index>");
         }
 
-        // Publish a companion-network path under every env var that consumes it. Video
-        // models read a generic TS_VIDEO_* name; Wan predates that and reads TS_WAN_*, so
-        // both are set and neither model needs to know about the other's naming.
-        static void ApplyVideoCompanionOverride(string flag, string path, string envVar)
+        /// <summary>
+        /// The full path a video companion-network flag names (for the load options, <see cref="TensorSharp.Models.DiffusionLoadOptions"/>),
+        /// or null when the flag was not given. Validates the path exists so a typo fails fast at startup.
+        /// </summary>
+        static string VideoCompanionOverride(string flag, string path)
         {
             if (string.IsNullOrWhiteSpace(path))
-                return;
+                return null;
             if (!File.Exists(path))
                 throw new FileNotFoundException($"{flag} file not found: {path}", path);
             string full = Path.GetFullPath(path);
-            Environment.SetEnvironmentVariable(envVar, full);
             _log.LogInformation(LogEventIds.HostConfiguration,
                 "Video companion override {Flag} -> {Path}", flag, full);
+            return full;
         }
 
         /// <summary>
-        /// Translate a Qwen-Image-2.1 companion-file CLI flag into the env var
-        /// QwenImageModel reads (its existing override mechanism). Validates the
-        /// path exists so a typo fails fast at startup rather than silently
-        /// falling back to the same-directory scan and surfacing as a confusing
-        /// "companion not found" later.
+        /// The full path a Qwen-Image-2.1 companion-file flag names (for the load options), or null when the flag was not
+        /// given. Validates the path exists so a typo fails fast at startup rather than silently falling back to the
+        /// same-directory scan and surfacing as a confusing "companion not found" later.
         /// </summary>
-        static void ApplyQwenImageCompanionOverride(string flag, string envVar, string path)
+        static string QwenImageCompanionOverride(string flag, string path)
         {
             if (string.IsNullOrWhiteSpace(path))
-                return;
+                return null;
             if (!File.Exists(path))
                 throw new FileNotFoundException($"{flag} file not found: {path}", path);
-            Environment.SetEnvironmentVariable(envVar, Path.GetFullPath(path));
             _log.LogInformation(LogEventIds.HostConfiguration,
                 "Qwen-Image companion override {Flag} -> {Path}", flag, Path.GetFullPath(path));
+            return Path.GetFullPath(path);
         }
 
         private static double Median(double[] values)

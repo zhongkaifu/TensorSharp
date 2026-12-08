@@ -104,6 +104,8 @@ namespace TensorSharp.MLX
             Tensor topIndices,
             Tensor routeWeights)
         {
+            // routerLogits [R, E]; topIndices [R * K] (row r's K at r * K, in no particular order); routeWeights [R, K] in the
+            // same order: each row's top K logits, softmaxed over those K (the renormalized softmax of the K).
             if (routerLogits == null || topIndices == null || routeWeights == null)
                 return false;
             if (routerLogits.Storage is not MlxStorage
@@ -114,15 +116,13 @@ namespace TensorSharp.MLX
                 || topIndices.ElementType != DType.Int32
                 || routeWeights.ElementType != DType.Float32)
                 return false;
-            if (routerLogits.DimensionCount != 2 || routerLogits.Sizes[0] != 1)
+            if (routerLogits.DimensionCount != 2 || routeWeights.DimensionCount != 2)
                 return false;
-            if (topIndices.DimensionCount != 1) return false;
-            if (routeWeights.DimensionCount != 2 || routeWeights.Sizes[0] != 1)
-                return false;
-            int K = checked((int)topIndices.Sizes[0]);
+            int rows = checked((int)routerLogits.Sizes[0]);
             int numExperts = checked((int)routerLogits.Sizes[1]);
-            if (K <= 0 || K >= numExperts) return false;
-            if (routeWeights.Sizes[1] != K) return false;
+            int K = checked((int)routeWeights.Sizes[1]);
+            if (rows <= 0 || K <= 0 || K >= numExperts || routeWeights.Sizes[0] != rows || topIndices.ElementCount() != (long)rows * K)
+                return false;
 
             return MlxWorker.Shared.Invoke(() =>
             {
@@ -130,8 +130,8 @@ namespace TensorSharp.MLX
                 MlxNative.MlxArray neg = default;
                 MlxNative.MlxArray partIdx = default;
                 MlxNative.MlxArray topIdx2d = default;
-                MlxNative.MlxArray topIdx1d = default;
-                MlxNative.MlxArray topIdx1dInt = default;
+                MlxNative.MlxArray topIdxInt = default;
+                MlxNative.MlxArray topIdxFlat = default;
                 MlxNative.MlxArray topLogits = default;
                 MlxNative.MlxArray softmaxed = default;
                 try
@@ -139,26 +139,23 @@ namespace TensorSharp.MLX
                     logitsView = GetView(routerLogits);
                     // Negate so argpartition's "k smallest" gives top-K largest.
                     neg = MlxNative.Unary(MlxNative.MlxUnaryOp.Neg, logitsView);
-                    // [1, numExperts] uint32 — first K positions are top-K largest.
+                    // [R, numExperts] uint32 — each row's first K positions are its top-K largest.
                     partIdx = MlxNative.ArgPartitionAxis(neg, K - 1, axis: 1);
-                    // Slice first K → [1, K]
                     topIdx2d = MlxNative.Slice(
                         partIdx,
                         starts: new[] { 0, 0 },
-                        stops: new[] { 1, K },
+                        stops: new[] { rows, K },
                         strides: new[] { 1, 1 });
-                    // Reshape to [K] for the batched MoE kernel.
-                    topIdx1d = MlxNative.Reshape(topIdx2d, new[] { K });
-                    // Cast uint32 → int32 (the batched kernel expects int32 indices).
-                    topIdx1dInt = MlxNative.Astype(topIdx1d, DType.Int32);
-                    // Gather the top-K logits and softmax them (normalized within
-                    // the K selected experts — matches the Qwen3.5 _normTopKProb
-                    // host-side semantics).
-                    topLogits = MlxNative.TakeAxis(logitsView, topIdx1dInt, axis: 1);
+                    // Cast uint32 → int32 (the batched kernels expect int32 indices).
+                    topIdxInt = MlxNative.Astype(topIdx2d, DType.Int32);
+                    // Gather each row's top-K logits and softmax them (normalized within the K selected experts — matches
+                    // the Qwen3.5 _normTopKProb host-side semantics).
+                    topLogits = MlxNative.TakeAlongAxis(logitsView, topIdxInt, axis: 1);
                     softmaxed = MlxNative.SoftmaxLastAxis(topLogits);
+                    topIdxFlat = MlxNative.Reshape(topIdxInt, new[] { rows * K });
 
-                    SetDeviceResult(topIndices, topIdx1dInt);
-                    topIdx1dInt = default;
+                    SetDeviceResult(topIndices, topIdxFlat);
+                    topIdxFlat = default;
                     SetDeviceResult(routeWeights, softmaxed);
                     softmaxed = default;
                     return true;
@@ -173,8 +170,8 @@ namespace TensorSharp.MLX
                     MlxNative.FreeArray(neg);
                     MlxNative.FreeArray(partIdx);
                     MlxNative.FreeArray(topIdx2d);
-                    MlxNative.FreeArray(topIdx1d);
-                    MlxNative.FreeArray(topIdx1dInt);
+                    MlxNative.FreeArray(topIdxInt);
+                    MlxNative.FreeArray(topIdxFlat);
                     MlxNative.FreeArray(topLogits);
                     MlxNative.FreeArray(softmaxed);
                 }
@@ -534,153 +531,6 @@ namespace TensorSharp.MLX
             {
                 MlxNative.FreeArray(gateUpView);
                 MlxNative.FreeArray(output);
-            }
-        }
-
-        /// <summary>
-        /// Fused clamped-SwiGLU (the GPT-OSS "swiglu_oai" variant) over separate
-        /// gate / up matrices with the per-expert gate/up bias rows gathered by
-        /// expert id inside the kernel:
-        ///   g = gate[r,c] + gateBias[experts[r], c];  u = up[r,c] + upBias[experts[r], c]
-        ///   out[r,c] = min(g,limit) * sigmoid(alpha * min(g,limit)) * (clamp(u,-limit,limit) + 1)
-        /// One dispatch replaces {2 bias-row gathers, 2 adds, min/clamp/sigmoid
-        /// chain, mul} in the batched MoE FFN path.
-        /// </summary>
-        public static bool TrySwiGluOaiGatherBias(
-            Tensor result, Tensor gate, Tensor up,
-            Tensor gateBias, Tensor upBias, Tensor expertIndices,
-            float alpha, float limit)
-        {
-            if (!CanUseResult(result)
-                || !CanUseResult(gate)
-                || !CanUseResult(up)
-                || !CanUseResult(gateBias)
-                || !CanUseResult(upBias)
-                || !CanUseInt32Vector(expertIndices)
-                || result.DimensionCount != 2
-                || gate.DimensionCount != 2
-                || up.DimensionCount != 2
-                || gateBias.DimensionCount != 2
-                || upBias.DimensionCount != 2
-                || result.Sizes[0] != gate.Sizes[0]
-                || result.Sizes[1] != gate.Sizes[1]
-                || up.Sizes[0] != gate.Sizes[0]
-                || up.Sizes[1] != gate.Sizes[1]
-                || gateBias.Sizes[1] != gate.Sizes[1]
-                || upBias.Sizes[0] != gateBias.Sizes[0]
-                || upBias.Sizes[1] != gateBias.Sizes[1]
-                || expertIndices.Sizes[0] != gate.Sizes[0])
-            {
-                return false;
-            }
-
-            int rows = checked((int)gate.Sizes[0]);
-            int dim = checked((int)gate.Sizes[1]);
-            MlxNative.MlxArray gateView = default;
-            MlxNative.MlxArray upView = default;
-            MlxNative.MlxArray gateBiasView = default;
-            MlxNative.MlxArray upBiasView = default;
-            MlxNative.MlxArray expertsView = default;
-            MlxNative.MlxArray output = default;
-            try
-            {
-                gateView = GetView(gate);
-                upView = GetView(up);
-                gateBiasView = GetView(gateBias);
-                upBiasView = GetView(upBias);
-                expertsView = GetView(expertIndices);
-                output = MlxNative.SwigluOaiGatherBias(
-                    gateView, upView, gateBiasView, upBiasView, expertsView, alpha, limit, rows, dim);
-                SetDeviceResult(result, output);
-                output = default;
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-            finally
-            {
-                MlxNative.FreeArray(gateView);
-                MlxNative.FreeArray(upView);
-                MlxNative.FreeArray(gateBiasView);
-                MlxNative.FreeArray(upBiasView);
-                MlxNative.FreeArray(expertsView);
-                MlxNative.FreeArray(output);
-            }
-        }
-
-        /// <summary>
-        /// Routing-weighted MoE combine with fused per-expert down-bias gather
-        /// and unsort. <paramref name="downRows"/> holds the [N*K, D] expert
-        /// down-projection rows in expert-sorted pair order (the order the
-        /// sorted gather_qmm path produces); <paramref name="invOrder"/> maps
-        /// original pair p = n*K+k to its sorted row. Writes
-        ///   output[n, d] = Σ_k routeWeights[n*K+k] *
-        ///       (downRows[invOrder[n*K+k], d] + downBias[expertsSorted[invOrder[n*K+k]], d])
-        /// overwriting <paramref name="output"/> entirely. Pass
-        /// <paramref name="downBias"/> = null to skip the bias term.
-        /// </summary>
-        public static bool TryMoeBiasWeightedSum(
-            Tensor output, Tensor downRows, Tensor downBias,
-            Tensor expertsSorted, Tensor invOrder, Tensor routeWeights, int expertsPerToken)
-        {
-            bool hasBias = downBias != null;
-            if (!CanUseResult(output)
-                || !CanUseResult(downRows)
-                || (hasBias && (!CanUseResult(downBias) || downBias.DimensionCount != 2 || downBias.Sizes[1] != output.Sizes[1]))
-                || !CanUseInt32Vector(expertsSorted)
-                || !CanUseInt32Vector(invOrder)
-                || !CanUseResult(routeWeights)
-                || output.DimensionCount != 2
-                || downRows.DimensionCount != 2
-                || routeWeights.DimensionCount != 1
-                || expertsPerToken <= 0
-                || downRows.Sizes[0] != output.Sizes[0] * expertsPerToken
-                || downRows.Sizes[1] != output.Sizes[1]
-                || expertsSorted.Sizes[0] != downRows.Sizes[0]
-                || invOrder.Sizes[0] != downRows.Sizes[0]
-                || routeWeights.Sizes[0] != downRows.Sizes[0])
-            {
-                return false;
-            }
-
-            int n = checked((int)output.Sizes[0]);
-            int dim = checked((int)output.Sizes[1]);
-            MlxNative.MlxArray downView = default;
-            MlxNative.MlxArray biasView = default;
-            MlxNative.MlxArray expertsView = default;
-            MlxNative.MlxArray invOrderView = default;
-            MlxNative.MlxArray weightsView = default;
-            MlxNative.MlxArray result = default;
-            try
-            {
-                downView = GetView(downRows);
-                // The kernel signature always binds a down_bias buffer; without
-                // a bias the rows array doubles as an (unread) placeholder.
-                biasView = hasBias ? GetView(downBias) : GetView(downRows);
-                expertsView = GetView(expertsSorted);
-                invOrderView = GetView(invOrder);
-                weightsView = GetView(routeWeights);
-                result = MlxNative.MoeBiasWeightedSum(
-                    downView, biasView, hasBias, expertsView, invOrderView, weightsView,
-                    n, expertsPerToken, dim);
-                SetDeviceResult(output, result);
-                result = default;
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-            finally
-            {
-                MlxNative.FreeArray(downView);
-                MlxNative.FreeArray(biasView);
-                MlxNative.FreeArray(expertsView);
-                MlxNative.FreeArray(invOrderView);
-                MlxNative.FreeArray(weightsView);
-                MlxNative.FreeArray(result);
             }
         }
 
@@ -2187,85 +2037,6 @@ namespace TensorSharp.MLX
                 numHeads, numKVHeads, seqLen, kvLen, headDim,
                 seqLen == 1 ? string.Empty : "causal",
                 scale);
-        }
-
-        /// <summary>
-        /// Decode attention with per-head attention sinks (GPT-OSS family).
-        /// Replaces the host-CPU <see cref="ModelBase.AttentionDecodePureCS"/>
-        /// path for MLX backend so K/V cache stays on device. Sinks must
-        /// be an MLX-backed <see cref="DType.Float32"/> tensor of shape
-        /// [numHeads]. Sliding-window attention is supported via
-        /// <paramref name="slidingWindow"/> &gt; 0; pass 0 for full causal.
-        /// </summary>
-        public static bool TryDecodeAttentionWithSinks(
-            Tensor result,
-            Tensor qFlat,
-            Tensor kCache,
-            Tensor vCache,
-            Tensor sinks,
-            int numHeads,
-            int numKVHeads,
-            int headDim,
-            int cacheLen,
-            int kvLen,
-            int slidingWindow,
-            float scale)
-        {
-            if (result == null || qFlat == null || kCache == null || vCache == null || sinks == null)
-                return false;
-            if (!CanUseAttentionTensor(qFlat) || !CanUseAttentionTensor(kCache)
-                || !CanUseAttentionTensor(vCache) || !CanUseAttentionTensor(sinks))
-                return false;
-            if (qFlat.ElementCount() != (long)numHeads * headDim)
-                return false;
-            if (sinks.ElementType != DType.Float32
-                || sinks.DimensionCount != 1
-                || sinks.Sizes[0] != numHeads)
-                return false;
-            if (kvLen <= 0 || kvLen > cacheLen)
-                return false;
-            if (numHeads % numKVHeads != 0)
-                return false;
-            if (headDim > 256)   // matches kernel HeadDim cap
-                return false;
-
-            int attendStart = (slidingWindow > 0 && kvLen > slidingWindow)
-                ? kvLen - slidingWindow
-                : 0;
-            int attendEnd = kvLen;
-
-            MlxNative.MlxArray qView = default;
-            MlxNative.MlxArray kView = default;
-            MlxNative.MlxArray vView = default;
-            MlxNative.MlxArray sinksView = default;
-            MlxNative.MlxArray output = default;
-            try
-            {
-                qView = GetView(qFlat);
-                kView = GetView(kCache);
-                vView = GetView(vCache);
-                sinksView = GetView(sinks);
-
-                output = MlxNative.DecodeAttentionWithSinks(
-                    qView, kView, vView, sinksView,
-                    numHeads, numKVHeads, headDim,
-                    cacheLen, attendStart, attendEnd, scale);
-                SetDeviceResult(result, output);
-                output = default;
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-            finally
-            {
-                MlxNative.FreeArray(qView);
-                MlxNative.FreeArray(kView);
-                MlxNative.FreeArray(vView);
-                MlxNative.FreeArray(sinksView);
-                MlxNative.FreeArray(output);
-            }
         }
 
         public static bool TryDecodeAttention(

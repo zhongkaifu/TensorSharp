@@ -15,6 +15,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Server.Hosting;
 
 namespace InferenceWeb.Tests;
@@ -579,6 +580,52 @@ public class ConfigFileArgsTests : IDisposable
         Assert.Contains("nothing is fetched", log, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Expand_NoSpecSkipsAConfiguredDrafter(bool fromOverlay)
+    {
+        using var server = new TinyHttpServer();
+        server.AddFile("/draft.gguf", new byte[] { 1, 2, 3 });
+        string cfg = WriteConfig($$"""
+        {
+          "model": "target.gguf",
+          "draft-model": { "path": "draft.gguf", "urls": [ {{JsonQuote(server.UrlFor("/draft.gguf"))}} ] }
+        }
+        """);
+        string[] args = fromOverlay
+            ? new[] { "--config", cfg, "--config", WriteConfig("""{ "no-spec": true }""", "plain.json") }
+            : new[] { "--config", cfg, "--no-spec" };
+
+        var sink = new StringWriter();
+        string[] result = ConfigFileArgs.Expand(args, sink, interactiveProgress: false);
+
+        Assert.Equal(new[] { "--model", "target.gguf", "--no-spec" }, result);
+        Assert.Equal(0, server.RequestCount("/draft.gguf"));
+    }
+
+    [Fact]
+    public void Expand_UnavailableOptionalDrafterLeavesTheTargetUsable()
+    {
+        using var server = new TinyHttpServer();
+        string cfg = WriteConfig($$"""
+        {
+          "model": "target.gguf",
+          "draft-model": { "path": "draft.gguf", "urls": [ {{JsonQuote(server.UrlFor("/missing.gguf"))}} ], "optional": true }
+        }
+        """);
+        var sink = new StringWriter();
+
+        string[] result = ConfigFileArgs.Expand(new[] { "--config", cfg }, sink, interactiveProgress: false,
+            preview => Assert.Contains(Path.Combine(_dir, "draft.gguf"), preview.PendingDownloads));
+
+        Assert.Equal(new[] { "--model", "target.gguf" }, result);
+        Assert.Contains("optional download unavailable", sink.ToString(), StringComparison.Ordinal);
+        File.WriteAllBytes(Path.Combine(_dir, "draft.gguf"), new byte[] { 1, 2, 3 });
+        string[] cached = ConfigFileArgs.Expand(new[] { "--config", cfg }, sink, interactiveProgress: false);
+        Assert.Equal(new[] { "--model", "target.gguf", "--draft-model", Path.Combine(_dir, "draft.gguf") }, cached);
+    }
+
     // ---- feature switches: an off switch and the options that need the feature on -------------
     // They are different options, so "the command line wins" alone never reached them: a preset's
     // "no-skills": true beside --skills-dir on the command line kept skills off without a word
@@ -656,7 +703,6 @@ public class ConfigFileArgsTests : IDisposable
     {
         // ConfigFileArgs (TensorSharp.Runtime) cannot reference SkillHostOptions (TensorSharp.AgentHost), so it spells
         // the flags itself; this keeps the two lists one list.
-        Assert.Equal(new[] { SkillHostOptions.DisableFlag }, ConfigFileArgs.FeatureSwitches.Keys.ToArray());
         Assert.Equal(SkillHostOptions.EnablingFlags, ConfigFileArgs.FeatureSwitches[SkillHostOptions.DisableFlag]);
     }
 
@@ -671,6 +717,83 @@ public class ConfigFileArgsTests : IDisposable
         using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path),
             new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
         Assert.False(doc.RootElement.TryGetProperty("no-skills", out _), $"{preset} turns Agent Skills off");
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("4", false)]
+    [InlineData("4", true)]
+    public void Qwen4CudaDFlash2Overlay_UsesContinuousBatchingAdmission(string? configuredLimit, bool longContext)
+    {
+        string config = Path.Combine(RepoRoot(), "config");
+        using var environment = new NativeEnvScope();
+        string[] longContextFlags = ["TS_GGML_CUDA_SPARSE_PREFILL", "TS_GGML_CUDA_QSA_PREFILL_PAIR",
+            "TS_GGML_CUDA_QSA_PREFILL_TOP_K", "TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS", "TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX",
+            "TS_Q4E_CUDA_PACKED_HC_SOLO_VERIFY", "TS_Q4E_CUDA_PACKED_GDN_SOLO_VERIFY"];
+        environment.Set("TS_SCHED_MAX_RUNNING_SEQS", configuredLimit);
+        environment.Set("TS_KV_INITIAL_TOKENS", null);
+        environment.Set("TS_GGML_CUDA_PREFILL_CAUSAL_CONV", null);
+        foreach (string flag in longContextFlags) environment.Set(flag, null);
+        environment.Set("TS_GGML_CUDA_DFLASH_SELECTOR_TOP16", null);
+
+        string[] longContextArgs = longContext
+            ? ["--config", Path.Combine(config, "local", "qwen4-35b-a3b-cuda-dflash2-long-context.json")] : [];
+        string[] args = ConfigFileArgs.Expand([
+            "--config", Path.Combine(config, "qwen4-35b-a3b-cuda.json"),
+            "--config", Path.Combine(config, "local", "qwen4-35b-a3b-cuda-dflash2.json"),
+            ..longContextArgs,
+            "--model", "target.gguf", "--draft-model", "draft.gguf",
+        ], TextWriter.Null, interactiveProgress: false);
+
+        Assert.Contains("--continuous-batching", args);
+        Assert.Equal("none", args[Array.IndexOf(args, "--mmproj") + 1]);
+        Assert.Equal("512", Environment.GetEnvironmentVariable("TS_KV_INITIAL_TOKENS"));
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_PREFILL_CAUSAL_CONV"));
+        Assert.All(longContextFlags, flag => Assert.Equal(longContext ? "1" : null, Environment.GetEnvironmentVariable(flag)));
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_DFLASH_SELECTOR_TOP16"));
+        Assert.Equal(configuredLimit, Environment.GetEnvironmentVariable("TS_SCHED_MAX_RUNNING_SEQS"));
+        var scheduler = SchedulerConfig.FromEnvironment();
+        Assert.Equal(configuredLimit == null ? SchedulerConfig.Default.MaxNumRunningSequences : 4,
+            scheduler.MaxNumRunningSequences);
+        Assert.True(scheduler.MaxNumRunningSequences > 1);
+    }
+
+    [Theory]
+    [InlineData(null, null, "1", "11264", null)]
+    [InlineData("0", null, "16", "65536", "1")]
+    [InlineData("0", "ggml_cpu", "4", "131072", null)]
+    public void Qwen4CudaPlainC1Overlay_RespectsExplicitSettings(
+        string? kernelOverride, string? backendOverride, string concurrency, string context, string? parity)
+    {
+        string config = Path.Combine(RepoRoot(), "config");
+        string ordinary = Path.Combine(config, "local", "qwen4-35b-a3b-cuda-plain-decode.json");
+        string[] c1Flags = ["TS_GGML_CUDA_Q6_GREEDY_SCREEN", "TS_GGML_CUDA_C1_SHARED_EXPERT_GATE",
+            "TS_GGML_CUDA_QSA_DECODE_STABLE_TOP_K"];
+        using var environment = new NativeEnvScope();
+        using var plain = JsonDocument.Parse(File.ReadAllText(ordinary), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
+        foreach (JsonProperty entry in plain.RootElement.GetProperty("environment").EnumerateObject())
+            environment.Set(entry.Name, null);
+        foreach (string flag in c1Flags) environment.Set(flag, kernelOverride);
+        environment.Set("TS_SCHED_MAX_RUNNING_SEQS", concurrency);
+        environment.Set("MAX_CONTEXT", context);
+        environment.Set("TS_QWEN4_CUDA_GREEDY_PARITY", parity);
+
+        string[] backendArgs = backendOverride == null ? [] : ["--backend", backendOverride];
+        string[] args = ConfigFileArgs.Expand([
+            "--config", Path.Combine(config, "qwen4-35b-a3b-cuda.json"),
+            "--config", ordinary,
+            "--config", Path.Combine(config, "local", "qwen4-35b-a3b-cuda-plain-c1.json"),
+            "--model", "target.gguf", "--mmproj", "none", "--no-spec",
+            ..backendArgs,
+        ], TextWriter.Null, interactiveProgress: false);
+
+        Assert.Equal(backendOverride ?? "ggml_cuda", args[Array.IndexOf(args, "--backend") + 1]);
+        Assert.Contains("--no-spec", args);
+        Assert.Equal("1", Environment.GetEnvironmentVariable("TS_GGML_CUDA_SPARSE_DECODE"));
+        Assert.All(c1Flags, flag => Assert.Equal(kernelOverride ?? "1", Environment.GetEnvironmentVariable(flag)));
+        Assert.Equal(concurrency, Environment.GetEnvironmentVariable("TS_SCHED_MAX_RUNNING_SEQS"));
+        Assert.Equal(context, Environment.GetEnvironmentVariable("MAX_CONTEXT"));
+        Assert.Equal(parity, Environment.GetEnvironmentVariable("TS_QWEN4_CUDA_GREEDY_PARITY"));
     }
 
     private static string RepoRoot()

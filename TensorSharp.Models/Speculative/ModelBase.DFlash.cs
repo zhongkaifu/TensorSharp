@@ -121,7 +121,12 @@ namespace TensorSharp.Models
         // DSpark only (the Nemotron-3.5 attention-sink module); absent in a
         // plain DFlash / DFlash2 file.
         private protected const int DfAttnSinks = 15;
-        private protected const int DfLayerNameCount = 16;
+        // Optional projection biases (the gpt-oss-20b DFlash drafter's attn_{q,k,v,output}.bias); null where the file has none.
+        private protected const int DfAttnQBias = 16;
+        private protected const int DfAttnKBias = 17;
+        private protected const int DfAttnVBias = 18;
+        private protected const int DfAttnOutputBias = 19;
+        private protected const int DfLayerNameCount = 20;
 
         /// <summary>
         /// Default prompt-prefill chunk the speculative executor should use, and
@@ -218,6 +223,9 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual string DFlashDrafterRefusal => null;
 
+        /// <summary>Whether the target supports the trained mixer inputs of this causal DFlash2 companion.</summary>
+        private protected virtual bool AllowsCausalDFlash2(GgufFile draft) => false;
+
         /// <summary>True when a usable DFlash drafter is attached to this model.</summary>
         public bool HasDFlash => _hasDFlash;
 
@@ -232,10 +240,22 @@ namespace TensorSharp.Models
         /// Loads the DFlash drafter GGUF and attaches it to this target model. Its
         /// tensors are merged into the shared weight dictionaries under the
         /// "dflash." prefix so the existing matmul/norm machinery serves them (the
-        /// same trick Gemma4Model.LoadMtpDraftTensors uses with "mtp."); the drafter
+        /// same trick the gemma4-assistant loader uses with "mtp."); the drafter
         /// borrows the TARGET's token_embd.weight and output.weight, which the file
         /// does not carry.
         /// </summary>
+        /// <summary><paramref name="y"/> [rows, width] plus the drafter's bias <paramref name="bias"/> [width] on every row, in place
+        /// (no bias: unchanged).</summary>
+        private Tensor DFlashBiased(Tensor y, string bias)
+        {
+            if (bias == null) return y;
+            Tensor b = _weights[bias];
+            using Tensor row = b.View(1, b.ElementCount());
+            using Tensor spread = row.Expand(y.Sizes);
+            Ops.Add(y, y, spread);
+            return y;
+        }
+
         public void LoadDFlashDraftWeights(string ggufPath)
         {
             // A trunk that cannot verify a draft window bit-exactly refuses every
@@ -248,7 +268,11 @@ namespace TensorSharp.Models
                 throw new System.IO.FileNotFoundException("DFlash drafter GGUF not found.", ggufPath);
 
             using var draft = new GgufFile(ggufPath);
-            var cfg = DFlashConfig.FromGguf(draft);
+            var cfg = DFlashConfig.FromGguf(draft, AllowsCausalDFlash2(draft));
+            // A full-attention drafter attends the trunk's context through its ring (at most FullAttentionWindowCap rows).
+            cfg.ServeFullAttention(MaxContextLength);
+            if (cfg.FullAttention)
+                Console.WriteLine($"  DFlash: the drafter attends the whole history; served with a window of {cfg.SlidingWindow} positions (its ring's).");
 
             if (cfg.HiddenSize != Config.HiddenSize)
             {
@@ -257,7 +281,9 @@ namespace TensorSharp.Models
             }
             foreach (int lid in cfg.TargetLayerIds)
             {
-                if (lid < 0 || lid >= Config.NumLayers)
+                // Id NumLayers is the input of the layer past the stack: the stream leaving it, before the final norm (the
+                // Nemotron-3.5 modules' last target), which a model whose steps capture it there takes.
+                if (lid < 0 || lid > Config.NumLayers || (lid == Config.NumLayers && !DFlashTapsStackOutput))
                 {
                     throw new InvalidOperationException(
                         $"DFlash target layer {lid} is outside the target's {Config.NumLayers} layers.");
@@ -295,7 +321,12 @@ namespace TensorSharp.Models
                     names[DfFfnConvBase] = p + "ffn_conv_base";
                     names[DfFfnConvProj] = p + "ffn_conv_proj.weight";
                 }
-                names[DfAttnSinks] = p + "attn_sinks";
+                // llama.cpp's name (blk.N.attn_sinks.weight), or the bare one an earlier export wrote.
+                names[DfAttnSinks] = _weights.ContainsKey(p + "attn_sinks.weight") ? p + "attn_sinks.weight" : p + "attn_sinks";
+                names[DfAttnQBias] = _weights.ContainsKey(p + "attn_q.bias") ? p + "attn_q.bias" : null;
+                names[DfAttnKBias] = _weights.ContainsKey(p + "attn_k.bias") ? p + "attn_k.bias" : null;
+                names[DfAttnVBias] = _weights.ContainsKey(p + "attn_v.bias") ? p + "attn_v.bias" : null;
+                names[DfAttnOutputBias] = _weights.ContainsKey(p + "attn_output.bias") ? p + "attn_output.bias" : null;
                 _dflashLayerNames[il] = names;
             }
 
@@ -321,8 +352,8 @@ namespace TensorSharp.Models
                 }
             }
 
-            _dflashCaptureSlot = new int[Config.NumLayers];
-            for (int l = 0; l < Config.NumLayers; l++)
+            _dflashCaptureSlot = new int[Config.NumLayers + 1];
+            for (int l = 0; l <= Config.NumLayers; l++)
                 _dflashCaptureSlot[l] = -1;
             for (int i = 0; i < cfg.TargetLayerIds.Length; i++)
                 _dflashCaptureSlot[cfg.TargetLayerIds[i]] = i;
@@ -352,7 +383,7 @@ namespace TensorSharp.Models
         /// <summary>
         /// Merges every tensor of the drafter GGUF into the shared weight
         /// dictionaries under the "dflash." prefix. Byte-for-byte the same shape as
-        /// Gemma4Model.LoadMtpDraftTensors (which uses "mtp."), minus the
+        /// the gemma4-assistant loader's (Gemma4RuntimeModel.LoadAssistantTensors, "mtp."), minus the
         /// converter-spelling normalization DFlash does not need: the drafter's
         /// tensor names are already the final ones.
         /// </summary>
@@ -362,6 +393,8 @@ namespace TensorSharp.Models
             {
                 var info = kv.Value;
                 string name = DFlashConfig.WeightPrefix + info.Name;
+                if (!dspine && TryKeepDFlashOwnEmbedding(draft, info))
+                    continue;
                 if (dspine && KeepDSpineRaw(info))
                 {
                     LoadDSpineRawTensor(draft, info, name);
@@ -422,6 +455,39 @@ namespace TensorSharp.Models
                     _weights[name] = tensor;
                 }
             }
+        }
+
+        /// <summary>
+        /// The drafter's own token embedding (its file's token_embd.weight, which llama.cpp's dflash graph reads before the
+        /// target's): kept in the file's encoding on the host, a block's few rows dequantized per draft
+        /// (<see cref="DFlashEmbedding"/>). Loaded as an F32 tensor it had put the Nemotron-3.5 drafters' BF16 [2688, 131072]
+        /// table on the device as 1.4 GB next to the target's, where nothing read it.
+        /// </summary>
+        private IntPtr _dflashOwnEmbd;
+        private int _dflashOwnEmbdType;
+        private long _dflashOwnEmbdRowBytes;
+        private int _dflashOwnEmbdRows;
+
+        private bool TryKeepDFlashOwnEmbedding(GgufFile draft, GgufTensorInfo info)
+        {
+            if (info.Name != "token_embd.weight" || info.Shape.Length != 2 || (long)info.Shape[0] != Config.HiddenSize
+                || info.Type is not (GgmlTensorType.BF16 or GgmlTensorType.F16 or GgmlTensorType.F32))
+                return false;
+            long bytes = draft.GetTensorByteCount(info);
+            FreeDFlashOwnEmbedding();
+            _dflashOwnEmbd = QuantizedWeight.AllocateBuffer(bytes);
+            draft.ReadTensorDataToNative(info, _dflashOwnEmbd, bytes);
+            _dflashOwnEmbdType = (int)info.Type;
+            _dflashOwnEmbdRows = (int)info.Shape[1];
+            _dflashOwnEmbdRowBytes = bytes / _dflashOwnEmbdRows;
+            return true;
+        }
+
+        private void FreeDFlashOwnEmbedding()
+        {
+            if (_dflashOwnEmbd == IntPtr.Zero) return;
+            QuantizedWeight.FreeBuffer(_dflashOwnEmbd);
+            _dflashOwnEmbd = IntPtr.Zero;
         }
 
         /// <summary>
@@ -578,6 +644,11 @@ namespace TensorSharp.Models
             return true;
         }
 
+        /// <summary>True when this model's steps capture a drafter's target past the stack (id Config.NumLayers: the stream
+        /// leaving the last layer), as the shared runtime's graphs and its distributed verify do. The per-op families capture
+        /// layer inputs only.</summary>
+        private protected virtual bool DFlashTapsStackOutput => false;
+
         /// <summary>The target's LM head, which the drafter borrows. A model that
         /// keeps its head somewhere other than "output.weight"/"token_embd.weight"
         /// overrides this.</summary>
@@ -589,6 +660,7 @@ namespace TensorSharp.Models
         /// <see cref="Dispose"/>; only the rings are ours.</summary>
         private protected void DisposeDFlash()
         {
+            FreeDFlashOwnEmbedding();
             DisposeDSpine();
             DisposeDFlashRingPool();
             if (_dflashSubHead != IntPtr.Zero)
@@ -705,15 +777,22 @@ namespace TensorSharp.Models
             if (_dflashFusedInjectFailed && DeclineDraftingAfterFailedInject(GgmlBasicOps.LastNativeError()))
                 return;
 
-            EnsureDFlashRingHostSynchronized();
-            using Tensor g = DFlashEncode(hRows, rowOffset, n);
-            DFlashInjectKv(g, n, startPos);
+            try
+            {
+                EnsureDFlashRingHostSynchronized();
+                using Tensor g = DFlashEncode(hRows, rowOffset, n);
+                DFlashInjectKv(g, n, startPos);
+            }
+            catch (InvalidOperationException e) when (DeclineDraftingAfterPerOpInjectAllocation(e.Message))
+            {
+                // Only the optional drafter's ring is incomplete. The target's prefill has already run.
+            }
         }
 
         /// <summary>
-        /// PASS A+B as the runtime's graph program (StandardDecoderModel.BlockDraft.cs): true when it wrote the
-        /// ring and its bookkeeping, false when the model does not run the drafter as graphs, in which case the
-        /// fused or per-op inject runs. Same arguments as <see cref="DFlashEncodeAndInject"/>.
+        /// PASS A+B as the runtime's graph program (StandardDecoderModel.BlockDraft.cs): true when it wrote the ring or
+        /// stopped drafting for this request. False lets the fused or per-op inject run.
+        /// Same arguments as <see cref="DFlashEncodeAndInject"/>.
         /// </summary>
         private protected virtual bool TryGraphDFlashInject(float[] hRows, int rowOffset, int n, int startPos) => false;
 
@@ -733,6 +812,17 @@ namespace TensorSharp.Models
         /// Elsewhere this returns false and the per-op inject runs.
         /// </summary>
         internal bool DeclineDraftingAfterFailedInject(string nativeError)
+            => DeclineDFlashDrafting("context inject", nativeError);
+
+        internal bool DeclineDraftingAfterPerOpInjectAllocation(string nativeError)
+            => _backend == BackendType.GgmlCuda
+                && nativeError.Contains("cudaMalloc failed: out of memory", StringComparison.Ordinal)
+                && DeclineDraftingAfterFailedInject(nativeError);
+
+        private protected void DeclineDraftingAfterGraphAllocation(string nativeError)
+            => DeclineDFlashDrafting("graph allocation", nativeError);
+
+        private bool DeclineDFlashDrafting(string operation, string nativeError)
         {
             if (_backend != BackendType.GgmlCuda && _backend != BackendType.GgmlVulkan)
                 return false;
@@ -740,7 +830,7 @@ namespace TensorSharp.Models
             if (!_dflashInjectDeclineWarned)
             {
                 _dflashInjectDeclineWarned = true;
-                Console.Error.WriteLine($"[dflash] the drafter's context inject failed on {_backend} ({nativeError}); " +
+                Console.Error.WriteLine($"[dflash] the drafter's {operation} failed on {_backend} ({nativeError}); " +
                     "this request decodes without drafts. Further failures are not reported.");
             }
             return true;
@@ -752,7 +842,7 @@ namespace TensorSharp.Models
         private bool _dflashInjectDeclineWarned;
         private bool _dflashModelDraftingDeclined;
 
-        /// <summary>The bound request stopped drafting after a failed inject (DFlashRing.DraftingDeclined; the
+        /// <summary>The bound request stopped drafting after a drafter failure (DFlashRing.DraftingDeclined; the
         /// model-level flag when no ring object is bound, cleared when a request releases its draft state).</summary>
         internal bool DFlashDraftingDeclined
         {
@@ -782,13 +872,15 @@ namespace TensorSharp.Models
             // the reference's ring[start_pos % win] = kv(main_x).
             long t0 = s_dflashTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             DFlashEncodeAndInject(hPrev, 0, 1, position - 1);
+            if (DFlashDraftingDeclined) return 0;
             long t1 = s_dflashTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
             // A plain DFlash block needs one extra row for the anchor (row 0 is the
-            // anchor's own prediction and is discarded). A Markov drafter is the
+            // anchor's own prediction and is discarded), and so does a Markov drafter
+            // with a bonus anchor. A Markov drafter that samples from the anchor is the
             // opposite: the anchor's row IS its first draft, so the block width
             // equals the number of drafts.
-            int b = _dflash.MarkovRank > 0
+            int b = _dflash.DraftsFromAnchorRow
                 ? Math.Min(_dflash.BlockSize, draftOut.Length)
                 : Math.Min(_dflash.BlockSize, draftOut.Length + 1);
             int drafted = DFlashDraftBlockCore(lastToken, position, b, draftOut, confOut);
@@ -885,8 +977,8 @@ namespace TensorSharp.Models
             {
                 string[] names = _dflashLayerNames[il];
 
-                Tensor k = LinearForward(g, names[DfAttnK]);
-                Tensor v = LinearForward(g, names[DfAttnV]);
+                Tensor k = DFlashBiased(LinearForward(g, names[DfAttnK]), names[DfAttnKBias]);
+                Tensor v = DFlashBiased(LinearForward(g, names[DfAttnV]), names[DfAttnVBias]);
 
                 k = DFlashHeadNorm(k, _weights[names[DfAttnKNorm]], kvHeads, n, hd);
                 k = DFlashRoPE(k, kvHeads, n, hd, positions);
@@ -931,6 +1023,8 @@ namespace TensorSharp.Models
         private unsafe int DFlashDraftBlockCore(int anchorToken, int position, int b, int[] draftOut, float[] confOut)
         {
             FlushBoundDFlashRows();
+            if (DFlashDraftingDeclined)
+                return 0;
             int graph = TryGraphDFlashDraftBlock(anchorToken, position, b, draftOut, confOut);
             if (graph >= 0)
                 return graph;
@@ -970,9 +1064,9 @@ namespace TensorSharp.Models
                 if (cfg.HasConv)
                     h = DFlashConvPrepare(h, b, names[DfAttnConvProj], names[DfAttnConvBase], out attnFinishDelta);
 
-                Tensor q = LinearForward(h, names[DfAttnQ]);
-                Tensor k = LinearForward(h, names[DfAttnK]);
-                Tensor v = LinearForward(h, names[DfAttnV]);
+                Tensor q = DFlashBiased(LinearForward(h, names[DfAttnQ]), names[DfAttnQBias]);
+                Tensor k = DFlashBiased(LinearForward(h, names[DfAttnK]), names[DfAttnKBias]);
+                Tensor v = DFlashBiased(LinearForward(h, names[DfAttnV]), names[DfAttnVBias]);
                 h.Dispose();
 
                 q = DFlashHeadNorm(q, _weights[names[DfAttnQNorm]], heads, b, hd);
@@ -986,7 +1080,7 @@ namespace TensorSharp.Models
                 k.Dispose();
                 v.Dispose();
 
-                Tensor attnOut = LinearForward(attn, names[DfAttnOutput]);
+                Tensor attnOut = DFlashBiased(LinearForward(attn, names[DfAttnOutput]), names[DfAttnOutputBias]);
                 attn.Dispose();
 
                 if (attnFinishDelta != null)
@@ -1058,9 +1152,9 @@ namespace TensorSharp.Models
         /// draft per position with the Markov head (llama.cpp's
         /// build_dspark_markov_head, sglang's VanillaMarkov):
         ///
-        ///     bias_i = w2 @ w1[prev_i]      prev_0 = anchor, prev_{i+1} = argmax(col_i)
-        ///     col_i  = base_i + bias_i      (or base_i unbiased when the anchor row
-        ///                                    is a sample_from_anchor=false "bonus")
+        ///     bias_i = w2 @ w1[prev_i]      prev_first = anchor, prev_{i+1} = argmax(col_i)
+        ///     col_i  = base_i + bias_i      (first = 0; with a sample_from_anchor=false
+        ///                                    "bonus" anchor first = 1: row 0 is no draft)
         ///     draft_i = argmax(col_i)
         ///
         /// The acceptance estimate of position i is the softmax probability of its
@@ -1110,37 +1204,27 @@ namespace TensorSharp.Models
                 _dflashMarkovScratch = new float[vocab];
             float[] col = _dflashMarkovScratch;
 
+            // A bonus anchor (sample_from_anchor = false): row 0 is the anchor's own slot, neither biased nor a draft;
+            // drafting starts at row 1 with the chain seeded by the anchor (llama.cpp's i_draft_beg).
+            int first = cfg.SampleFromAnchor ? 0 : 1;
             int prev = anchorToken < 0 ? 0 : anchorToken;
             var prevEmb = new Tensor(_allocator, DType.Float32, 1, rank);
             float* pep = GetFloatPtr(prevEmb);
             try
             {
-                for (int i = 0; i < b; i++)
+                for (int i = first; i < b; i++)
                 {
                     float* row = lp + (long)i * vocab;
-                    bool biased = cfg.SampleFromAnchor || i > 0;
-                    if (biased)
-                    {
-                        // prevEmb = w1[prev] (the last draft token's embedding).
-                        Buffer.MemoryCopy(w1p + (long)prev * rank, pep, (long)rank * 4, (long)rank * 4);
-                        InvalidateTensorDeviceCache(prevEmb);
+                    // prevEmb = w1[prev] (the last draft token's embedding).
+                    Buffer.MemoryCopy(w1p + (long)prev * rank, pep, (long)rank * 4, (long)rank * 4);
+                    InvalidateTensorDeviceCache(prevEmb);
 
-                        using (Tensor biasT = LinearForward(prevEmb, w2Key))
-                        {
-                            // bias = w2 @ w1[prev] + then col = base row + bias.
-                            float* bias = GetFloatPtr(biasT);
-                            for (int c = 0; c < vocab; c++)
-                                col[c] = row[c] + bias[c];
-                        }
-                    }
-                    else
+                    using (Tensor biasT = LinearForward(prevEmb, w2Key))
                     {
-                        // sample_from_anchor=false: row 0 is the bonus anchor, its
-                        // own (unbiased) prediction, and the chain starts from the
-                        // anchor token again for row 1 (llama.cpp leaves prev alone
-                        // for the bonus row).
-                        fixed (float* colp = col)
-                            Buffer.MemoryCopy(row, colp, (long)vocab * 4, (long)vocab * 4);
+                        // bias = w2 @ w1[prev] + then col = base row + bias.
+                        float* bias = GetFloatPtr(biasT);
+                        for (int c = 0; c < vocab; c++)
+                            col[c] = row[c] + bias[c];
                     }
 
                     int best = 0;
@@ -1159,12 +1243,10 @@ namespace TensorSharp.Models
                     for (int c = 0; c < vocab; c++)
                         sum += Math.Exp(col[c] - bestVal);
 
-                    draftOut[i] = best;
-                    if (confOut != null && i < confOut.Length)
-                        confOut[i] = (float)(1.0 / sum);
-
-                    if (biased && i + 1 < b)
-                        prev = best;
+                    draftOut[i - first] = best;
+                    if (confOut != null && i - first < confOut.Length)
+                        confOut[i - first] = (float)(1.0 / sum);
+                    prev = best;
                 }
             }
             finally
@@ -1172,7 +1254,7 @@ namespace TensorSharp.Models
                 prevEmb.Dispose();
                 logits.Dispose();
             }
-            return b;
+            return b - first;
         }
 
         private static unsafe int DFlashArgmaxRow(float* row, int n, out float best)
@@ -1284,17 +1366,20 @@ namespace TensorSharp.Models
         /// <paramref name="position"/> + s; cached column c holds position
         /// <paramref name="winStart"/> + c and is masked when
         /// (position + s) - (winStart + c) &gt;= n_swa. The block's own b columns
-        /// are never masked -- attention inside the block is non-causal.
+        /// are never masked when attention inside the block is non-causal; a
+        /// block-causal drafter (<see cref="DFlashConfig.CausalBlock"/>) masks the
+        /// block columns past each query's own slot.
         /// </summary>
         private unsafe void DFlashApplyWindowMask(Tensor scores, int b, int groupSize, int kvHeads,
             int w, int total, int position, int winStart)
         {
-            if (w <= 0)
+            bool causal = _dflash.CausalBlock;
+            if (w <= 0 && !causal)
                 return;
 
             int swa = _dflash.SlidingWindow;
             Span<int> widths = stackalloc int[b];
-            bool any = false;
+            bool any = causal;
             for (int s = 0; s < b; s++)
             {
                 int width = position + s - swa - winStart + 1;
@@ -1318,6 +1403,8 @@ namespace TensorSharp.Models
                         int width = widths[j % b];
                         if (width > 0)
                             Array.Fill(mask, float.NegativeInfinity, (int)(((long)g * rowsPerGroup + j) * total), width);
+                        if (causal && j % b < b - 1)
+                            Array.Fill(mask, float.NegativeInfinity, (int)(((long)g * rowsPerGroup + j) * total + w + j % b + 1), b - 1 - j % b);
                     }
                 using Tensor maskT = new Tensor(_allocator, DType.Float32, kvHeads, rowsPerGroup, total);
                 maskT.SetElementsAsFloat(mask);
@@ -1333,6 +1420,8 @@ namespace TensorSharp.Models
                     int width = widths[j % b];
                     if (width > 0)
                         new Span<float>(groupScores + (long)j * total, width).Fill(float.NegativeInfinity);
+                    if (causal && j % b < b - 1)
+                        new Span<float>(groupScores + (long)j * total + w + j % b + 1, b - 1 - j % b).Fill(float.NegativeInfinity);
                 }
             }
             InvalidateTensorDeviceCache(scores);
@@ -1811,8 +1900,24 @@ namespace TensorSharp.Models
             return sum > 0 ? (float)(Math.Exp(row[index] - max) / sum) : 0f;
         }
 
-        private protected Tensor DFlashEmbedding(int[] ids)
+        private protected unsafe Tensor DFlashEmbedding(int[] ids)
         {
+            if (_dflashOwnEmbd != IntPtr.Zero)
+            {
+                int dim = Config.HiddenSize;
+                var values = new float[(long)ids.Length * dim];
+                fixed (float* dst = values)
+                    for (int i = 0; i < ids.Length; i++)
+                    {
+                        if ((uint)ids[i] >= (uint)_dflashOwnEmbdRows)
+                            throw new ArgumentOutOfRangeException(nameof(ids), ids[i], $"token id past the drafter's {_dflashOwnEmbdRows} embedding rows");
+                        ManagedQuantizedOps.DequantizeToFloat32Native(_dflashOwnEmbdType, _dflashOwnEmbd + (nint)(ids[i] * _dflashOwnEmbdRowBytes),
+                            (IntPtr)(dst + (long)i * dim), dim);
+                    }
+                var own = new Tensor(_allocator, DType.Float32, ids.Length, dim);
+                own.SetElementsAsFloat(values);
+                return own;
+            }
             Tensor rows = Embedding(ids);
             if (_quantWeights.TryGetValue("token_embd.weight", out var weight) && weight.Scale != 1f)
                 Ops.Mul(rows, rows, weight.Scale);
@@ -1901,10 +2006,13 @@ namespace TensorSharp.Models
             using var posTensor = CreateIntTensorOn(data.Storage.Allocator, rowPositions, totalRows);
 
             using var reshaped = data.View(1, rows, numHeads, headDim);
-            Tensor result = Ops.RoPEEx(
-                null, reshaped, posTensor, headDim, DFlashConfig.RopeTypeNeoX, 0,
-                _dflash.RopeBase, 1.0f,
-                0.0f, 1.0f, 0.0f, 0.0f);
+            // YaRN where the drafter's file scales its rotary (the Nemotron-3.5 DFlash module), as llama.cpp's build_rope.
+            DFlashConfig c = _dflash;
+            Tensor result = c.HasYarn
+                ? Ops.RoPEEx(null, reshaped, posTensor, headDim, DFlashConfig.RopeTypeNeoX, c.RopeOriginalContext,
+                    c.RopeBase, c.RopeFreqScale, c.YarnExtFactor, c.YarnAttnFactor, c.YarnBetaFast, c.YarnBetaSlow)
+                : Ops.RoPEEx(null, reshaped, posTensor, headDim, DFlashConfig.RopeTypeNeoX, 0,
+                    c.RopeBase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
             data.Dispose();
             Tensor flat = result.View(rows, (long)numHeads * headDim);

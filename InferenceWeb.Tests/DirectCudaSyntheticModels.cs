@@ -42,6 +42,10 @@ internal sealed class GptOssSyntheticModelBuilder
     public float SinkCenter { get; init; }
     public float SinkSpread { get; init; } = 0.5f;
 
+    /// <summary>Layers whose V projection stays F32 while Q and K are Q8_0 (unsloth's gpt-oss requants quantize the three
+    /// with different types): such a layer cannot fuse its projections. None by default.</summary>
+    public Func<int, bool> F32Values { get; init; } = _ => false;
+
     /// <summary>The sink setting the direct-CUDA model tests use (see DirectCudaPrefillModelTests).</summary>
     public static GptOssSyntheticModelBuilder SensitiveSinks() => new() { SinkCenter = 2f, SinkSpread = 1f };
 
@@ -88,7 +92,8 @@ internal sealed class GptOssSyntheticModelBuilder
             t.Add(Gen(p + "attn_q.bias", 0.05f, qDim));
             t.Add(Q8(Gen(p + "attn_k.weight", 0.06f, Hidden, kvDim)));
             t.Add(Gen(p + "attn_k.bias", 0.05f, kvDim));
-            t.Add(Q8(Gen(p + "attn_v.weight", 0.06f, Hidden, kvDim)));
+            Tensor v = Gen(p + "attn_v.weight", 0.06f, Hidden, kvDim);
+            t.Add(F32Values(l) ? v : Q8(v));
             t.Add(Gen(p + "attn_v.bias", 0.05f, kvDim));
             t.Add(Q8(Gen(p + "attn_output.weight", 0.04f, qDim, Hidden)));
             t.Add(Gen(p + "attn_output.bias", 0.05f, Hidden));
@@ -147,6 +152,15 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
     /// the default IQ3_S / IQ4_XS / Q8_0 mix quantizes activations and so amplifies tiny
     /// upstream differences into ~1e-2 output differences).</summary>
     public GgmlType? UniformWeightType { get; init; }
+    public GgmlType? ExpertWeightType { get; init; }
+
+    /// <summary>NVFP4-style per-expert outer scales (ModelOpt's weight_scale_2, llama.cpp's "&lt;stack&gt;.scale" vector of
+    /// one F32 an expert) for the expert stack named by its suffix ("ffn_gate_exps"), or null for none. Written as
+    /// sidecars, or with <see cref="FoldExpertScales"/> multiplied into the stacks' values instead (exact for powers of two).</summary>
+    public Func<string, int, float> ExpertScale { get; init; }
+
+    /// <summary>With <see cref="ExpertScale"/>: the scales are multiplied into the expert stacks and no sidecar is written.</summary>
+    public bool FoldExpertScales { get; init; }
 
     public string Write(string path)
     {
@@ -212,9 +226,9 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
                 t.Add(Q8(p + "attn_output.weight", 0.04f, NumHeads * HeadDim, Hidden));
             }
             t.Add(Gen(p + "ffn_gate_inp.weight", 0.3f, Hidden, Experts));
-            t.Add(Typed(p + "ffn_gate_exps.weight", GgmlType.IQ3_S, 0.06f, Hidden, ExpertFf, Experts));
-            t.Add(Typed(p + "ffn_up_exps.weight", GgmlType.IQ3_S, 0.06f, Hidden, ExpertFf, Experts));
-            t.Add(Typed(p + "ffn_down_exps.weight", GgmlType.IQ4_XS, 0.06f, ExpertFf, Hidden, Experts));
+            t.AddRange(ScaledStack(p, "ffn_gate_exps", Expert(p + "ffn_gate_exps.weight", GgmlType.IQ3_S, Hidden, ExpertFf)));
+            t.AddRange(ScaledStack(p, "ffn_up_exps", Expert(p + "ffn_up_exps.weight", GgmlType.IQ3_S, Hidden, ExpertFf)));
+            t.AddRange(ScaledStack(p, "ffn_down_exps", Expert(p + "ffn_down_exps.weight", GgmlType.IQ4_XS, ExpertFf, Hidden)));
             t.Add(Gen(p + "ffn_gate_inp_shexp.weight", 0.3f, Hidden));
             t.Add(Q8(p + "ffn_gate_shexp.weight", 0.06f, Hidden, SharedFf));
             t.Add(Q8(p + "ffn_up_shexp.weight", 0.06f, Hidden, SharedFf));
@@ -225,6 +239,29 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
     }
 
     private Tensor Q8(string name, float scale, params int[] dims) => Q8(Gen(name, scale, dims));
+
+    private Tensor Expert(string name, GgmlType fallbackType, int input, int output)
+        => ExpertWeightType is GgmlType type ? Blocks(name, type, 0.06f, input, output, Experts)
+            : Typed(name, fallbackType, 0.06f, input, output, Experts);
+
+    /// <summary>An expert stack with its <see cref="ExpertScale"/>: a sidecar vector beside it, or folded into its values
+    /// (needs float values: <see cref="UniformWeightType"/>).</summary>
+    private IEnumerable<Tensor> ScaledStack(string prefix, string stack, Tensor weights)
+    {
+        yield return weights;
+        if (ExpertScale == null) yield break;
+        var scales = new float[Experts];
+        for (int e = 0; e < Experts; e++) scales[e] = ExpertScale(stack, e);
+        if (FoldExpertScales)
+        {
+            if (weights.Data == null) throw new InvalidOperationException("folding expert scales needs float values (UniformWeightType)");
+            long perExpert = weights.Data.LongLength / Experts;
+            for (int e = 0; e < Experts; e++)
+                for (long i = 0; i < perExpert; i++) weights.Data[e * perExpert + i] *= scales[e];
+            yield break;
+        }
+        yield return new Tensor { Name = prefix + stack + ".scale", Dims = new[] { (ulong)Experts }, Data = scales };
+    }
 
     private Tensor Q8(Tensor x)
     {
@@ -401,9 +438,41 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
             t.Add(W(Gen(p + "ffn_down.weight", 0.05f, Ff, Width)));
         }
         if (Prism) ApplyPrism(kv, t);
+        if (Transform != null)
+        {
+            if (Prism) throw new InvalidOperationException("Transform rewrites the checkpoint's weights, which a PRISM file stores rotated.");
+            foreach (Tensor x in t)
+            {
+                if (x.Data == null) continue;
+                float[] stored = x.Type switch
+                {
+                    GgmlType.F32 => x.Data,
+                    GgmlType.F16 => Array.ConvertAll(x.Data, v => (float)(Half)v),
+                    GgmlType.BF16 => Array.ConvertAll(x.Data, v =>
+                    {
+                        uint u = BitConverter.SingleToUInt32Bits(v);
+                        u += 0x7FFF + ((u >> 16) & 1);
+                        return BitConverter.UInt32BitsToSingle(u & 0xFFFF0000u);
+                    }),
+                    _ => null,
+                };
+                if (stored == null) continue;
+                float[] rewritten = Transform(x.Name, stored);
+                if (rewritten == null) continue;
+                x.Data = rewritten;
+                x.Type = GgmlType.F32;
+            }
+        }
         SyntheticGguf.Write(path, kv, t);
         return path;
     }
+
+    /// <summary>
+    /// Rewrite tensors before they are written (a LoRA test's merged-weights twin): called with each tensor's name and its
+    /// values as the file would store them (F16 and BF16 rounded), it returns the values to write, or null to keep them. A
+    /// rewritten tensor is stored as F32, so the twin holds exactly what it was given.
+    /// </summary>
+    public Func<string, float[], float[]> Transform { get; init; }
 
     /// <summary>A type for the Gated DeltaNet's beta/alpha projections that differs from
     /// <see cref="WeightType"/> (mixed-quant checkpoints mix the in-projection's types); null keeps
@@ -439,6 +508,8 @@ internal sealed class Gemma4MoeSyntheticModelBuilder
     public int TopK { get; init; } = 4;
     public int ExpertFf { get; init; } = 96;
     public int SlidingWindow { get; init; } = 32;
+    /// <summary>The global layers' KV heads (default <see cref="GlobalKvHeads"/>; two lets them split over two ranks).</summary>
+    public int GlobalKvHeadCount { get; init; } = GlobalKvHeads;
     /// <summary>Scale of the (tied) token embedding. Gemma multiplies the embedding by sqrt(hidden)
     /// before the first layer, so at the default 0.5 the embedding row dominates the residual
     /// stream through all six layers and the next-token argmax depends almost only on the last
@@ -456,6 +527,16 @@ internal sealed class Gemma4MoeSyntheticModelBuilder
     /// one token whatever the context).</summary>
     public bool UntiedOutput { get; init; }
 
+    /// <summary>Write a DiffusionGemma file (architecture <c>diffusion-gemma</c>) on this backbone: a canvas of
+    /// <see cref="CanvasLength"/> rows, a mask token, the self-conditioning MLP and each layer's encoder scale.</summary>
+    public bool Diffusion { get; init; }
+
+    /// <summary>The DiffusionGemma canvas length (<see cref="Diffusion"/>).</summary>
+    public int CanvasLength { get; init; } = 16;
+
+    /// <summary>The DiffusionGemma mask token (<see cref="Diffusion"/>).</summary>
+    public const int MaskToken = 3;
+
     /// <summary>A file whose greedy continuation depends on the history, not only on the last
     /// token: global layers only (with the sliding window the default decode is D3 and repeats
     /// nothing), an untied head, a small embedding and a stronger attention output. Measured: the
@@ -471,11 +552,11 @@ internal sealed class Gemma4MoeSyntheticModelBuilder
 
     public string Write(string path)
     {
-        const string a = "gemma4";
+        string a = Diffusion ? "diffusion-gemma" : "gemma4";
         int layers = Pattern.Length;
         var kvHeads = new int[layers];
         for (int l = 0; l < layers; l++)
-            kvHeads[l] = Pattern[l] ? LocalKvHeads : GlobalKvHeads;
+            kvHeads[l] = Pattern[l] ? LocalKvHeads : GlobalKvHeadCount;
         var kv = new List<Kv>
         {
             new Str { Key = "general.architecture", V = a },
@@ -504,6 +585,11 @@ internal sealed class Gemma4MoeSyntheticModelBuilder
             new U32 { Key = $"{a}.rope.dimension_count_swa", V = LocalHeadDim },
         };
         AddByteTokenizer(kv, Vocab, bos: 1, eos: 2);
+        if (Diffusion)
+        {
+            kv.Add(new U32 { Key = "diffusion.canvas_length", V = (uint)CanvasLength });
+            kv.Add(new U32 { Key = "tokenizer.ggml.mask_token_id", V = MaskToken });
+        }
 
         // Proportional RoPE: the first quarter of the global head's frequency pairs rotate,
         // the rest are pinned by a 1e30 divisor (the 26B's rope_freqs.weight).
@@ -518,12 +604,19 @@ internal sealed class Gemma4MoeSyntheticModelBuilder
         };
         if (UntiedOutput)
             t.Add(GptOssSyntheticModelBuilder.Q8(Gen("output.weight", 0.08f, Hidden, Vocab)));
+        if (Diffusion)
+        {
+            t.Add(GenAround("self_cond_pre_norm.weight", 1f, 0.1f, Hidden));
+            t.Add(Blocks("self_cond_gate.weight", GgmlType.Q4_0, 0.06f, Hidden, DenseFf));
+            t.Add(Blocks("self_cond_up.weight", GgmlType.Q4_0, 0.06f, Hidden, DenseFf));
+            t.Add(Blocks("self_cond_down.weight", GgmlType.Q4_0, 0.06f, DenseFf, Hidden));
+        }
         for (int l = 0; l < layers; l++)
         {
             string p = $"blk.{l}.";
             bool local = Pattern[l];
             int hd = local ? LocalHeadDim : GlobalHeadDim;
-            int kvh = local ? LocalKvHeads : GlobalKvHeads;
+            int kvh = local ? LocalKvHeads : GlobalKvHeadCount;
             t.Add(GenAround(p + "attn_norm.weight", 1f, 0.1f, Hidden));
             t.Add(Blocks(p + "attn_q.weight", GgmlType.Q4_0, 0.06f, Hidden, NumHeads * hd));
             t.Add(Blocks(p + "attn_k.weight", GgmlType.Q4_0, 0.06f, Hidden, kvh * hd));
@@ -555,6 +648,8 @@ internal sealed class Gemma4MoeSyntheticModelBuilder
             t.Add(Blocks(p + "ffn_down_exps.weight", GgmlType.Q4_0, 0.06f, ExpertFf, Hidden, Experts));
             t.Add(GenAround(p + "ffn_down_exps.scale", 1f, 0.02f, Experts));
             t.Add(new Tensor { Name = p + "layer_output_scale.weight", Dims = new[] { 1UL }, Data = new[] { local ? 0.95f : 0.9f } });
+            if (Diffusion)
+                t.Add(new Tensor { Name = p + "enc_layer_output_scale.weight", Dims = new[] { 1UL }, Data = new[] { local ? 0.85f : 0.8f } });
         }
         SyntheticGguf.Write(path, kv, t);
         return path;

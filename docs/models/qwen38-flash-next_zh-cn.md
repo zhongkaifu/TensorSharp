@@ -52,7 +52,7 @@ PLE n-gram 嵌入块、×4 hyper-connection 流以及 512 专家的 MoE。GGUF �
 - 带加速器 tier 的主机专家：独立显存上同样会收集路由 profile，下次加载时把每层最常路由的专家留在显存中。
 - 投机解码：经 `--draft-model mtp-*.gguf` 使用共享 MTP 头，或使用 DFlash2 drafter。
 
-该模型族的 `--tp` 与 `--layer-split` 是互斥的放置方式，二者的混合会被拒绝。
+`--tp T --layer-split P` 运行运行时的混合放置：每个整层阶段在自己的 T 个设备上以按 rank 的计算图运行其层（Qwen4ExpRuntimeTests.HybridRankGraphsMatchOneDeviceOnTheManagedCpu，只在模拟设备上覆盖过）。
 
 视觉沿用 Qwen3.5-VL 塔，位置用 (T,H,W) IMRoPE，支持多图与多轮图像会话。
 
@@ -92,6 +92,26 @@ erf 选项已随旧实现移除。见[图像验证指南](../../eng/validation/q
 - 在两张 A40 上用 55 token 的提示生成 128 个 token 时，运行时的首个 token 在 345-398 ms 到达，对 517 ms，整个回答
   约早 60 ms 完成，但 decode 速率为 54.4 对 57.1 tok/s（尚未解决）。
 - `Qwen4ExpModel` 在合成 fixture 上的 golden（`InferenceWeb.Tests/Fixtures/Qwen4ExpLegacy`）约束运行时的数值结果。
+
+### 运行时在 M5 Pro 上的验证，2026-11-30
+
+Apple Silicon 预设（`config/qwen3.8-flash-next.json`：GSQ-RCO `Q2_0` 加 DFlash2 草稿模型，`ggml_metal`），48 GB M5 Pro，ggml `bb877c0c`：
+
+- **质量。** 六个贪心提示（事实、算术、中文、代码、有序列表、3K token 的大海捞针）全部答对，`main` 与本分支输出逐字节相同。经服务端（`eng/qwen38-engine-bench.py`）：短对话、JSON object 与 schema、单个与并行工具调用、多轮（每轮缓存 2.8-3.0K token，后续轮 TTFT 0.42-0.66 s）、长生成以及 2 / 4 路并发均通过；图像用例两次中有一次把 7319 读成 7219；`quality_tasks` 失败，即 2-bit 模型已知的求和错误。
+- **服务端速度**，专家层固定为 22.4 GB（`TS_MOE_HOT_TIER_GB`，覆盖 93% 的已记录路由）：长生成 decode 代码 55-67 tok/s、散文 36-41、复述段落 26-30；4.86K token 提示的首 token 5.4-5.7 s；2 路并发合计 36-39 tok/s，4 路 43-47（已移除的引擎 2026-11-09 测得 55-56）。`main` 测得相同结果。
+- **专家层大小取决于加载时 macOS 能给出的内存。** 只有 24.4 GB 时（其他工作留下 7 GB 压缩内存），规划器保留 11.2 GB 专家、覆盖 74% 路由，4 路并发为 34-38 tok/s。
+- **`--benchmark`**（512 token 提示，128 个固定 token，无草稿模型）：794 / 38.4 tok/s。llama.cpp master `77783978` 在相同文件上 `llama-bench --n-cpu-moe 32`（随机 token，路由不同）：318 / 26.8。
+- **经符号链接访问的模型**（Hugging Face 快照、由链接组成的目录）曾按链接本身计算大小：路由档案的标识把两个分片记为 262 字节，加载因而只用窗口专家槽（decode 29 对 33 tok/s，needle 提示 4.8 对 3.2 s）。模型文件现在穿过链接计算大小（`ModelFileLength`）。
+- `--backend mlx` 仍然拒绝：66 GB 文件放在 48 GB 的 Mac 上，且索引器、超连接与 n-gram 表都没有 MLX kernel。
+- **长请求之后的并发（已修复）。** 刚启动的服务端 4 路并发合计 66-69 tok/s，同一进程跑过 4K token 提示和长回答之后降到 49-51（2 路：57 -> 42）。2026-11-09 的代码（已移除的引擎）两种情况都是 63。二分查找定位到引起它的提交：Qwen-VL 视觉塔加载时的预热（0abb5235，2026-11-23）让投影器权重一直绑定在 GPU 上，这 1.4 GB 常驻（wired）内存是纯文本服务端从未用过的，它占用了主机专家读取所用的内存。现在当语言模型从主机内存提供专家时，视觉塔跳过预热，并在每个请求的图片编码完成后释放设备副本：4 路并发刚启动时 66.0，跑过图片、4K token 提示和长回答之后 67.3（2 路 56.8 与 55.6）；第一张图片的首 token 0.87 s，有预热时为 1.06-1.16 s。`--mmproj none` 测得相同结果（65.8 / 68.6）。之后多个序列共用 6 行 verify，而不是 8 行（`Qwen4ExpRuntimeModel.ExpertVerifyRowBudget`；四个及以上一起普通解码）：4 路刚启动 82.0、之后 81.6（2 路 57.3 与 55.1）；预设基准 2 路合计 43-50 tok/s，4 路 63-64（上文为 36-39 与 43-47）。
+
+### 在 A40 上的验证，2026-11-30
+
+NVIDIA 预设（`config/qwen3.8-flash-next-cuda.json`：同样的 `Q2_0` 分片加 MTP 头，`--backend cuda`），单张 A40 48 GB（sm_86，CUDA 13.2），50 GB 主机内存，ggml `bb877c0c`，`eng/qwen38-engine-bench.py`，每项两次：
+
+- **速度。** 长生成 decode 代码 141-151 tok/s、散文 107-117、复述 103-110；4.86K token 提示首 token 1.84-1.94 s，之后 105 tok/s；18.7K 提示 7.4-7.5 s，之后 109-116。2 路并发合计 93-101 tok/s，4 路 135-144。llama.cpp master `77783978` 在同一第一分片上（`llama-bench -fa 1`，无投机解码）：1,654 / 74.0 tok/s。
+- **并发。** 两路合计只与单路相当是模型本身的代价，不是性能回归：每个 verify 行都路由到 512 个专家中自己的 10 个，所以一步的耗时与行数大致成正比（单序列 4 行窗口 19.5 ms 得 2.6 个 token，两个序列共 8 行 31.7 ms 得 4.4 个）。被运行时取代的直连 CUDA 引擎（main `038fb303`，其 GGML 库不带 CUDA 构建）在同样的提示上单路 101 tok/s、2 路 93、4 路 139；运行时为 99、109、158。现在多个序列共用 6 行 verify，而不是 8 行（`Qwen4ExpRuntimeModel.ExpertVerifyRowBudget`：两个序列各 3 行，三个各 2 行，四个及以上一起普通解码）：2 路 118 tok/s，4 路 162（预设基准为 102-104 与 142-143），跑过 4K 与 16K 提示之后不变。
+- **质量。** 短对话、JSON、工具调用、多轮（每轮缓存 2.9-3.0K token）、长生成与并发用例均通过，并发答案全部正确；`quality_tasks` 与 Mac 上一样因 2-bit 模型的求和错误而失败。
 
 > **历史章节。** 下文描述 GGML 后端的带日期章节记录的是 `Qwen4ExpModel`，它已于 2026-11-13 移除，包括其 token span、arena、保留 holder、单 token verify 行 kernel 与专家缓存。其 GGML 专属开关随之移除（verify 行 kernel 与行提交、arena decode、QSA 池缓存与稀疏注意力、显式按层切分、PLE 预取、Metal 融合、erf 视觉 merger 与保留缓存预算），专家缓存的 `TS_HOST_MOE_EXPERT_CACHE_*` 以及调试 dump 也一并移除；下文按作用描述这些开关。现在设置这些开关会让服务端或 CLI 在启动时报错退出并给出移除说明。`--backend cuda` 过去加载的直连 CUDA 引擎（`Qwen4ExpCudaModel`，即 Q4e kernel）随后也已移除；下文关于它的章节同样是历史记录，其开关现在会让服务端或 CLI 在启动时报错退出（见[单卡放不下专家时的直接 CUDA 引擎](#单卡放不下专家时的直接-cuda-引擎2026-11-07)）。
 > 不带日期的章节描述运行时的行为；其中引用的 2026-11-13 之前的数据测于已移除的实现。
@@ -172,7 +192,8 @@ MP4、WebM 或 MOV data URI（不会抓取远程 URL）：
   不再多包一对分隔符——为每对一个 `<t seconds><|vision_start|><|video_pad|>…<|vision_end|>` 块，
   `t` 是该对的平均源时间（保留一位小数）。由于帧对的标签丢失了两帧各自的时间（且 `max_frames`
   上限可能选中不相邻的帧），这些块之前会有一行文本
-  `Sampled video frame times in chronological order: 0, 1, 2 seconds.`，列出全部采样源时间；逐对的
+  `Sampled video frame times in chronological order: 0, 1, 2 seconds.`，列出全部采样源时间，精确到毫秒（`0.471`，
+  而不是按探测帧率算出的 `0.47124812030075186`）；逐对的
   视觉 token 布局不变。一条消息里的两个 `video_url` part 渲染成两段片段。同一条消息里的静态图保留
   各自的 `<|image_pad|>` span，按附件顺序排列。
 - **编码缓存。** 帧对的 embedding 以两帧路径加片段尺寸为键缓存，任一帧文件的大小或时间戳变化
@@ -622,7 +643,7 @@ Qwen/MoE 回归通过 CUDA 327 项（跳过 17）和 CPU 319 项（跳过 22）�
 `-ncmoe 12` 为 466.14 / 18.84。
 
 `--backend cuda` 在 CUDA 图执行器上运行共享运行时，与 `ggml_cuda` 一样接受 `--n-cpu-moe` / `--cpu-moe`（主机专家）、
-`--tp N` 与 `--layer-split N`（`--tp` 与 `--layer-split` 同时使用会被拒绝，`--tp` 下的主机专家也会被拒绝）；这些尚未在 GPU 上测量。
+`--tp N`、`--layer-split N` 及其混合（`--tp` 下的主机专家会被拒绝）；这些尚未在 GPU 上测量。
 `--tp` 切分什么、拒绝什么见[多 GPU](#多-gpu)。
 
 **历史：已移除的直连 CUDA 引擎。** 在 2026-11 移除之前，`--backend cuda` 加载自己的直连引擎（`Qwen4ExpCudaModel`）。
@@ -1706,7 +1727,7 @@ ggml 路径通过页缓存读取 host 专家与 PLE n-gram 表。在本机的网
 
 ## 多 GPU
 
-两种放置方式都由共享运行时提供，且对该模型族是互斥模式：`--tp` 与 `--layer-split` 同时使用会被拒绝。
+两种放置方式及其混合（`--tp T --layer-split P`，每个阶段的层在自己的 T 个设备上以按 rank 的计算图运行）都由共享运行时提供。
 
 - **`--tp N`** 在 `cuda` 与 `ggml_cuda`（ggml 的融合张量并行 all-reduce 可用时）上运行 per-rank 图。ggml 的图执行器只在
   CUDA 上运行按 rank 的图，而该模型族没有逐算子路径，所以 `ggml_vulkan` 上没有 `--tp`。每个 rank 追踪每一步中自己的分片：注意力与
@@ -1726,6 +1747,12 @@ ggml 路径通过页缓存读取 host 专家与 PLE n-gram 表。在本机的网
 `RankGraphsMatchOneDeviceOnTheManagedCpu`、`RankGraphsSelectTheSameQsaBlocksAsOneDevice`）以及两张 CUDA GPU 上
 （`StagesOnTwoGpusMatchOneGpu`、`RankGraphsOnTwoGpusMatchOneGpu`、`HostExpertsOnTwoGpuStagesMatchOneGpu`）都与单设备
 结果一致。`eng/ForcedLogitProbe` 在固定相同 token 历史下比较完整模型 logits，避免早期贪心分歧掩盖后续 decode 的数值误差。
+
+在两张 RTX PRO 4000 Blackwell（各 24 GB，PCIe，无 NCCL；`Q2_0` 预设，`MAX_CONTEXT=16384`、`TS_Q4E_HC_Q8=1`、
+`TS_Q4E_MTP_EXPERTS=q2_0`；512/128，取两次最佳）上实测：`ggml_cuda --tp 2` 预填 1,935 tok/s、解码 73.5 tok/s，
+5,130 token 的提示词预填 4.0 s（两段层切分为 3.4 s）。该模型族对所有部分和做精确求和，没有 NCCL 时每 32,764 个浮点数
+调用一次集合通信（该提示词需 18.4 s），直到 TensorSharp 的对等内存精确 all-reduce 接管较宽的部分和。直接 CUDA 的数据、
+张量并行解码步的录制以及这些数字的演变见 [unified-execution.md](../design/unified-execution.md)（英文）第 9.6 与 9.7 节。
 
 **历史：`Qwen4ExpModel` 的张量并行。** 已移除的实现在 `ggml_cuda` 的 `--tp` 下只切分 FFN：gate/up 产生本地中间通道，
 以 FP32 汇集后由 down 计算互不重叠的输出行；注意力、GDN、QSA 与 PLE 复制运行，输出头在 rank 0。它要求固定几种
@@ -1856,7 +1883,7 @@ MTP 在两个场景中均实际达到验证宽度 8，并覆盖拒绝回滚。�
 
 `--backend cuda` 通过共享解码运行时（`Qwen4ExpRuntimeModel`）服务该模型族，其图运行在 CUDA 图执行器上。服务契约与
 `ggml_cuda` 上的运行时相同：每个请求有自己的 slot，运行中请求的 decode 步一起执行，`--tp N` 运行 per-rank 图，
-`--layer-split N` 按整层放置，`--n-cpu-moe` / `--cpu-moe` 把路由专家交给主机；`--tp` 与 `--layer-split` 同时使用会被拒绝。
+`--layer-split N` 按整层放置，`--n-cpu-moe` / `--cpu-moe` 把路由专家交给主机；`--tp T --layer-split P` 让每个阶段在自己的组上运行按 rank 的计算图。
 预设为 `config/qwen3.8-flash-next-cuda.json`，其中的 `TS_Q4E_HC_Q8` 与 `TS_Q4E_MTP_EXPERTS` 由运行时读取。自直连引擎移除后，
 这条路径尚未在 GPU 上测量，本卡中的数字都不描述它。已移除的直连引擎（`Qwen4ExpCudaModel`）在 2026-11-07 至 11-12
 的服务测量（两张 H100 NVL 上的 sequence slot、批量 decode 图与双 decode 通道）作为历史记录保留在

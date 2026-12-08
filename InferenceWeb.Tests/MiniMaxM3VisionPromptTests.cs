@@ -26,7 +26,7 @@ namespace InferenceWeb.Tests
         {
             // ]~b]user\n ]<]image[>[ Describe [e~[
             var tokens = new List<int> { 200034, 200019, 10, Image, 11, 12, 200020 };
-            List<int> expanded = ModelMultimodalInjector.ExpandMiniMaxM3ImageTokens(
+            List<int> expanded = MiniMaxM3MultimodalPrompt.ExpandMiniMaxM3ImageTokens(
                 tokens, Image, Start, End, new[] { 3 }, out int[] firstRows);
 
             Assert.Equal(new[] { 200034, 200019, 10, Start, Image, Image, Image, End, 11, 12, 200020 }, expanded);
@@ -37,7 +37,7 @@ namespace InferenceWeb.Tests
         public void TwoImages_GetTheirOwnCountsAndPositions()
         {
             var tokens = new List<int> { 1, Image, 2, Image };
-            List<int> expanded = ModelMultimodalInjector.ExpandMiniMaxM3ImageTokens(
+            List<int> expanded = MiniMaxM3MultimodalPrompt.ExpandMiniMaxM3ImageTokens(
                 tokens, Image, Start, End, new[] { 2, 4 }, out int[] firstRows);
 
             Assert.Equal(new[] { 1, Start, Image, Image, End, 2, Start, Image, Image, Image, Image, End }, expanded);
@@ -53,7 +53,7 @@ namespace InferenceWeb.Tests
         public void AdjacentImages_EachGetAWrapper()
         {
             var tokens = new List<int> { Image, Image };
-            List<int> expanded = ModelMultimodalInjector.ExpandMiniMaxM3ImageTokens(
+            List<int> expanded = MiniMaxM3MultimodalPrompt.ExpandMiniMaxM3ImageTokens(
                 tokens, Image, Start, End, new[] { 1, 1 }, out int[] firstRows);
             Assert.Equal(new[] { Start, Image, End, Start, Image, End }, expanded);
             Assert.Equal(new[] { 1, 4 }, firstRows);
@@ -63,7 +63,7 @@ namespace InferenceWeb.Tests
         public void AlreadyBracketedPlaceholder_GainsNoSecondWrapper()
         {
             var tokens = new List<int> { 7, Start, Image, End, 8 };
-            List<int> expanded = ModelMultimodalInjector.ExpandMiniMaxM3ImageTokens(
+            List<int> expanded = MiniMaxM3MultimodalPrompt.ExpandMiniMaxM3ImageTokens(
                 tokens, Image, Start, End, new[] { 2 }, out int[] firstRows);
             Assert.Equal(new[] { 7, Start, Image, Image, End, 8 }, expanded);
             Assert.Equal(new[] { 2 }, firstRows);
@@ -72,11 +72,11 @@ namespace InferenceWeb.Tests
         [Fact]
         public void PlaceholderAndImageCountsMustAgree()
         {
-            Assert.Throws<InvalidOperationException>(() => ModelMultimodalInjector.ExpandMiniMaxM3ImageTokens(
+            Assert.Throws<InvalidOperationException>(() => MiniMaxM3MultimodalPrompt.ExpandMiniMaxM3ImageTokens(
                 new List<int> { Image, Image }, Image, Start, End, new[] { 4 }, out _));
-            Assert.Throws<InvalidOperationException>(() => ModelMultimodalInjector.ExpandMiniMaxM3ImageTokens(
+            Assert.Throws<InvalidOperationException>(() => MiniMaxM3MultimodalPrompt.ExpandMiniMaxM3ImageTokens(
                 new List<int> { Image }, Image, Start, End, new[] { 4, 4 }, out _));
-            Assert.Throws<ArgumentOutOfRangeException>(() => ModelMultimodalInjector.ExpandMiniMaxM3ImageTokens(
+            Assert.Throws<ArgumentOutOfRangeException>(() => MiniMaxM3MultimodalPrompt.ExpandMiniMaxM3ImageTokens(
                 new List<int> { Image }, Image, Start, End, new[] { 0 }, out _));
         }
 
@@ -86,7 +86,7 @@ namespace InferenceWeb.Tests
             var tokens = Enumerable.Range(0, 50).ToList();
             tokens[10] = Image;
             tokens[30] = Image;
-            List<int> expanded = ModelMultimodalInjector.ExpandMiniMaxM3ImageTokens(
+            List<int> expanded = MiniMaxM3MultimodalPrompt.ExpandMiniMaxM3ImageTokens(
                 tokens, Image, Start, End, new[] { 540, 576 }, out _);
             Assert.Equal(50 - 2 + (540 + 2) + (576 + 2), expanded.Count);
         }

@@ -28,7 +28,7 @@ namespace TensorSharp.Runtime
     /// The <c>--lora</c>, <c>--lora-scale</c> and <c>--lora-config</c> options shared by
     /// <c>TensorSharp.Cli</c> and <c>TensorSharp.Server</c>, and the environment channel
     /// (<see cref="EnvironmentVariable"/>) through which both hosts hand the parsed list to
-    /// the model that applies them (Qwen-Image-2.1 or MiniMax-H3).
+    /// the model that applies them (Qwen-Image-2.1, MiniMax-H3, MiniMax-H3-Image or Wan).
     /// </summary>
     /// <remarks>
     /// <c>--lora</c> may repeat; each one starts a new plug-in. <c>--lora-scale</c> and
@@ -132,8 +132,12 @@ namespace TensorSharp.Runtime
         /// adapter whose <c>"sampling"</c> fixes its steps, sigmas, head policy, guidance and generation floor.</summary>
         public const string MiniMaxH3ImagePluginType = "minimax-h3-image-lora";
 
+        /// <summary>The <c>"type"</c> of a Wan LoRA plug-in config: its weights (a ComfyUI, PEFT, kohya or diffusers Wan LoRA) and
+        /// strength. Bare <c>.safetensors</c> weights are taken too.</summary>
+        public const string WanPluginType = "wan-lora";
+
         /// <summary>Every TensorSharp plug-in config type, one per model family that takes LoRA plug-ins.</summary>
-        public static readonly IReadOnlyList<string> PluginTypes = new[] { QwenImagePluginType, MiniMaxH3PluginType, MiniMaxH3ImagePluginType };
+        public static readonly IReadOnlyList<string> PluginTypes = new[] { QwenImagePluginType, MiniMaxH3PluginType, MiniMaxH3ImagePluginType, WanPluginType };
 
         /// <summary>
         /// The TensorSharp plug-in config that <paramref name="spec"/> is selected by:

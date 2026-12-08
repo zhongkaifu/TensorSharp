@@ -93,8 +93,8 @@ public sealed class MultimodalEmbeddingCacheRaceTests : IDisposable
         public void LoadVisionEncoder(string path) => throw new NotSupportedException();
         public void SetVisionEmbeddings(Tensor embeddings, int position) => embeddings.Dispose();
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> tokens)
-            => Expand(injector, history, tokens);
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> tokens)
+            => Expand((ModelMultimodalInjector)context, history, tokens);
         protected override float[] ForwardCore(int[] tokens) => throw new NotSupportedException();
         protected override void ResetKVCacheCore() { }
     }

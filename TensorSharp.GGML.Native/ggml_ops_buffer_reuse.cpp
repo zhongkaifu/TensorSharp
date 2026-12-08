@@ -20,7 +20,7 @@
 // 16K prompt's arena (4-5 GB) took the server down. So before a new buffer of 512 MB or more is made, the working set
 // must hold it and a headroom: the kept arenas of every reusing type go first, then the quarter of headroom, and when
 // it still does not fit the allocation fails. The span builders report that as "failed to allocate graph tensors" and
-// prefill the prompt again in halves (Qwen4ExpModel.ForwardInSpans), as a failed allocation on CUDA always did.
+// prefill the prompt again in smaller steps, as a failed allocation on CUDA always did.
 #include "ggml_ops_internal.h"
 #include "ggml-backend-impl.h"
 
@@ -87,6 +87,25 @@ namespace tsg
         {
             return std::max<std::size_t>(std::size_t(1) << 30, total_bytes / 32);
         }
+
+        // Free and total memory of a CUDA device, or false elsewhere.
+        bool cuda_free_bytes(ggml_backend_buffer_type_t inner, std::size_t& free_bytes, std::size_t& total_bytes)
+        {
+            ggml_backend_dev_t dev = inner != nullptr ? inner->device : nullptr;
+            if (dev == nullptr) return false;
+            const char* name = ggml_backend_dev_name(dev);
+            if (name == nullptr || std::strncmp(name, "CUDA", 4) != 0) return false;
+            free_bytes = 0; total_bytes = 0;
+            ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+            return total_bytes > 0;
+        }
+
+        // What a CUDA graph arena leaves free for what ggml-cuda allocates outside the allocator: cudaGraphInstantiate
+        // (a decode step's executable graph), cuBLAS workspaces and the driver. An arena that would leave less is refused,
+        // so the step fails as an allocation (the runtime frees and retries, then runs it in smaller pieces) instead of
+        // ggml-cuda aborting the process when the graph it captured cannot be instantiated. Qwen4-35B-A3B UD-IQ4_XS on a
+        // 24 GB A5000 (20.2 GB loaded) under 16 streams after a 16K prompt: cudaGraphInstantiate out of memory, abort.
+        constexpr std::size_t kCudaFloor = std::size_t(256) << 20;
 
         void reuse_free_locked(ReuseBufferType* type)
         {
@@ -176,6 +195,23 @@ namespace tsg
                     }
                 }
             }
+            if (cuda_free_bytes(type->inner, free_bytes, total_bytes))
+            {
+                // Idle kept arenas go first once the device falls under the headroom; past the floor the arena is refused.
+                if (free_bytes < want + metal_headroom(total_bytes))
+                {
+                    release_kept_arenas();
+                    cuda_free_bytes(type->inner, free_bytes, total_bytes);
+                    if (free_bytes < want + kCudaFloor) want = size;
+                    if (free_bytes < size + kCudaFloor)
+                    {
+                        std::fprintf(stderr, "[ts] a %.1f MB graph arena would leave the CUDA device under %.0f MB free (%.1f MB free "
+                                     "of %.1f MB); the graph is refused so it runs in smaller pieces.\n",
+                                     size / 1048576.0, kCudaFloor / 1048576.0, free_bytes / 1048576.0, total_bytes / 1048576.0);
+                        return nullptr;
+                    }
+                }
+            }
             ggml_backend_buffer_t inner = ggml_backend_buft_alloc_buffer(type->inner, want);
             if (inner == nullptr && want != size) inner = ggml_backend_buft_alloc_buffer(type->inner, size);
             if (inner == nullptr) return nullptr;
@@ -253,9 +289,10 @@ namespace tsg
     }
 }
 
-// Frees the idle arenas every graph slot keeps for its next build (tsg::ReuseBufferType) and returns the bytes freed:
-// what a caller that is about to need device memory (a concurrent request's state on Metal) can get back first.
+// Frees the idle arenas every graph slot keeps for its next build (tsg::ReuseBufferType) and the MoE-offload streaming
+// graphs' allocator (tsg::release_moe_stream_gallocr), and returns the bytes freed: what a caller that is about to need
+// device memory (a concurrent request's state, a run's compute) can get back first. Called between steps.
 TSG_EXPORT long long TSGgml_ReleaseKeptArenas()
 {
-    return tsg::release_kept_arenas();
+    return tsg::release_kept_arenas() + tsg::release_moe_stream_gallocr();
 }

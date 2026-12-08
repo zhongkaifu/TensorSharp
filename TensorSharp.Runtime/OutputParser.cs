@@ -1436,6 +1436,8 @@ namespace TensorSharp.Runtime
         private readonly StringBuilder _buffer = new();
         private bool _thinkingEnabled;
         private bool _needsChannelNameStrip;
+        // Whether any content was surfaced in this turn, by this or an earlier Add.
+        private bool _emittedContent;
 
         // How much of the in-progress tool-call body has been surfaced as
         // ParsedOutput.ToolCallText. The buffer itself is kept whole until the call
@@ -1467,6 +1469,7 @@ namespace TensorSharp.Runtime
             _buffer.Clear();
             _thinkingEnabled = enableThinking;
             _needsChannelNameStrip = false;
+            _emittedContent = false;
             _state = State.CollectingContent;
             _toolReportedChars = 0;
             _callIndex = 0;
@@ -1507,8 +1510,9 @@ namespace TensorSharp.Runtime
                             && (tcIdx < 0 || strayCloseIdx < tcIdx))
                         {
                             string thought = buf.Substring(0, strayCloseIdx);
-                            // The model may re-emit the channel name it is closing.
-                            if (thought.StartsWith("thought\n", StringComparison.Ordinal))
+                            // The model may re-emit the channel name it is closing, even
+                            // twice (DiffusionGemma: "thought\nthought\n<channel|>").
+                            while (thought.StartsWith("thought\n", StringComparison.Ordinal))
                                 thought = thought.Substring(8);
                             string after = buf.Substring(strayCloseIdx + 10).TrimStart();
                             _buffer.Clear();
@@ -1529,7 +1533,13 @@ namespace TensorSharp.Runtime
                             string after = buf.Substring(chIdx + 10);
                             _buffer.Clear();
                             _buffer.Append(after);
-                            if (before.Length > 0) contentSb.Append(before);
+                            // The bare channel name ahead of the turn's first opener is the
+                            // name re-emitted, not an answer: DiffusionGemma writes
+                            // "thought\n<|channel>thought\n<channel|>Answer", which came back
+                            // as "thoughtAnswer". Only while nothing was surfaced as content.
+                            bool channelName = contentSb.Length == 0 && !_emittedContent
+                                && before.Trim() == "thought";
+                            if (before.Length > 0 && !channelName) contentSb.Append(before);
                             _state = State.CollectingThinking;
                             _needsChannelNameStrip = true;
                             keepParsing = true;
@@ -1664,6 +1674,7 @@ namespace TensorSharp.Runtime
                 }
             }
 
+            _emittedContent |= contentSb.Length > 0;
             result.Content = contentSb.ToString();
             result.Thinking = thinkingSb.ToString();
             result.ToolCalls = toolCalls.Count > 0 ? toolCalls : null;

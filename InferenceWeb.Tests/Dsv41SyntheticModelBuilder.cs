@@ -551,7 +551,7 @@ internal static class Dsv41SyntheticModelBuilder
     /// <summary>The bytes of <paramref name="data"/> (rows of <paramref name="rowWidth"/>) stored as
     /// <paramref name="ggmlType"/>: F32 and BF16 directly, Q8_0 exactly as ggml's quantize_row_q8_0 does,
     /// and the K and IQ formats through ggml's own quantizers.</summary>
-    private static byte[] Encode(int ggmlType, float[] data, int rowWidth)
+    internal static byte[] Encode(int ggmlType, float[] data, int rowWidth)
     {
         switch (ggmlType)
         {
@@ -592,6 +592,9 @@ internal static class Dsv41SyntheticModelBuilder
             IQ3_XXS => (98, true),
             IQ1_S => (50, true),
             IQ2_S => (82, true),
+            21 => (110, true),   // IQ3_S (the down experts of the UD IQ2_XXS quants)
+            2 => (144, false),   // Q4_0 (MLX's stacked-expert tests)
+            12 => (144, false),  // Q4_K
             _ => throw new ArgumentOutOfRangeException(nameof(ggmlType), $"no fixture encoder for ggml type {ggmlType}"),
         };
         if (rowWidth % 256 != 0 || data.Length % rowWidth != 0)

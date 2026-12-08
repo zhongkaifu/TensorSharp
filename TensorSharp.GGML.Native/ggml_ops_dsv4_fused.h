@@ -60,9 +60,7 @@ enum tsg_dsv4_fused_kind : int32_t
     // Unmasked F32 vision attention. Inputs [D,N,H,B], output [D,H,N,B].
     // Cooperatively stage K/V tiles across queries; softmax stays F32.
     TSG_ATTN_VISION_F32         = 24,
-    // Qwen4Exp prefill: sum_k round(expert[k] * route[k]) in expert order.
-    // Separate F32 multiplies/adds match its materialized upstream graph.
-    TSG_Q4E_EXPERT_REDUCE       = 25,
+    // 25: retired (the removed Qwen4Exp engine's prefill expert reduce); the number is not reused.
     // V4.1 routed-MoE tensor parallelism: src x[embedding,tokens],
     // weights[1,used,tokens], ids I32[used,tokens] -> dst[embedding,tokens].
     // `object` is the TP executor's layer; on the CUDA backend the node is
@@ -78,6 +76,10 @@ enum tsg_dsv4_fused_kind : int32_t
     // TSG_ATTN_VISION_F32 on tensor cores: F16 Q/K/V operands, F32 scores,
     // softmax and output. Same inputs and output layout.
     TSG_ATTN_VISION_MMA         = 28,
+    // A vision-tower linear on tensor cores (tsg_linear_f16): src F16 w [K, N], F32 x [K, T] -> dst F32 1-D, the
+    // [N, T] product followed by the F16 copy of x it multiplies. CUDA runs desc.cuda_compute (cuBLAS, F32
+    // accumulation); the CPU backend runs the node's own F32 reference.
+    TSG_VISION_LINEAR_F16       = 29,
 };
 
 #define TSG_DSV4_FUSED_MAGIC 0x5453445356344655ull  // "TSDSV4FU"
@@ -87,6 +89,7 @@ struct tsg_dsv4_fused_desc
     uint64_t magic = TSG_DSV4_FUSED_MAGIC;
     int32_t  kind = 0;
     int32_t  i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+    int32_t  i4 = 0, i5 = 0;   // kinds that need more integers (Inkling 2's attention)
     float    f0 = 0.0f, f1 = 0.0f;
     // TSG_DSV41_TP_MOE only. Function pointers keep the fused backend free of
     // a link dependency on the TP executor. Neither hook lets an exception out

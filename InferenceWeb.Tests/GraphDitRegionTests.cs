@@ -200,7 +200,8 @@ public sealed class GraphDitRegionTests(ITestOutputHelper output)
         Assert.Equal(0, served);
         Check(name, got, want, c.Products ? Math.Max(c.Tolerance, env.ProductTolerance) : c.Tolerance);
         if (!env.Ggml) return;
-        // Off ggml_cuda a wide program serves nothing and computes the same bytes.
+        // Off ggml_cuda a wide program serves nothing (ggml_metal lowers the modulations and residuals to its segment nodes,
+        // GraphDitSegmentNodeTests) and computes the same bytes.
         float[] wide = Run(env, c, wide: true, out int wideServed, out _);
         Assert.Equal(0, wideServed);
         Assert.Equal(got, wide);

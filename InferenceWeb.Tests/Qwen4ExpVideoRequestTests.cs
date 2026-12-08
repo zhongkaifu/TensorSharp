@@ -11,7 +11,7 @@ using TensorSharp.Server.RequestParsers;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// Ordered video-frame input for Qwen 3.8 Flash Next (<c>qwen4exp</c>): the OpenAI
+/// Ordered video-frame input for the Qwen-VL families (Qwen 3.8 Flash Next <c>qwen4exp</c>, Qwen 3.5 / 3.6 <c>qwen35</c>, Qwen3-VL <c>qwen3vl</c>): the OpenAI
 /// <c>video_url</c> part is sampled into timed frames, the prompt renders them as the
 /// Qwen3-VL video layout (one <c>&lt;|video_pad|&gt;</c> block per temporal pair, each
 /// labelled with its time), and the injector's prompt layout
@@ -41,8 +41,12 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
         if (Directory.Exists(_directory)) Directory.Delete(_directory, true);
     }
 
-    [Fact]
-    public void OpenAiVideo_IsAcceptedForQwen4ExpAndRendersTimedPairsOncePerClip()
+    [Theory]
+    [InlineData("qwen4exp")]
+    [InlineData("qwen35")]
+    [InlineData("qwen35moe")]
+    [InlineData("qwen3vlmoe")]
+    public void OpenAiVideo_IsAcceptedForQwenVLFamiliesAndRendersTimedPairsOncePerClip(string architecture)
     {
         var uploads = new UploadStoragePolicy(_directory);
         using var json = JsonDocument.Parse("""
@@ -52,7 +56,7 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
               {"type":"image_url","image_url":{"url":"data:image/png;base64,Ag=="}},
               {"type":"text","text":"Describe the numbered frames in time order."}]}]
             """);
-        var message = Assert.Single(ChatMessageParser.ParseOpenAI(json.RootElement, uploads, architecture: "qwen4exp"));
+        var message = Assert.Single(ChatMessageParser.ParseOpenAI(json.RootElement, uploads, architecture: architecture));
         Assert.True(message.IsVideo);
         Assert.Equal(new[] { 0, 2, 4 }, _decoder.Requested);
         Assert.Equal(5, message.ImagePaths!.Count);
@@ -69,7 +73,7 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
             + "<0.0 seconds>" + Start + VideoPad + End
             + "<1.0 seconds>" + Start + VideoPad + End
             + "<2.0 seconds>" + Start + VideoPad + End;
-        string content = ChatTemplate.InjectMultimodalTokens(new() { message }, "qwen4exp")[0].Content!;
+        string content = ChatTemplate.InjectMultimodalTokens(new() { message }, architecture)[0].Content!;
         Assert.StartsWith(Image + clip + Image + "Describe the numbered frames", content);
         Assert.Equal(3, Count(content, VideoPad));
         Assert.Equal(2, Count(content, QwenVideoFrames.ImagePad));
@@ -130,17 +134,18 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
     }
 
     [Fact]
-    public void Qwen35_StillRefusesVideoUrlRatherThanSilentlyDroppingIt()
+    public void AProtocolThatDoesNotSampleVideoStillRefusesVideoUrl()
     {
         var uploads = new UploadStoragePolicy(_directory);
         using var json = JsonDocument.Parse("""
             [{"role":"user","content":[
               {"type":"video_url","video_url":{"url":"data:video/mp4;base64,AQID","fps":1,"max_frames":2}}]}]
             """);
-        Assert.Throws<JsonException>(() => ChatMessageParser.ParseOpenAI(json.RootElement, uploads, architecture: "qwen35"));
+        Assert.False(ChatProtocolRegistry.For("hunyuan-dense")!.CapsVideoFrames);
+        Assert.Throws<JsonException>(() => ChatMessageParser.ParseOpenAI(json.RootElement, uploads, architecture: "hunyuan-dense"));
         Assert.Empty(_decoder.Requested);
-        Assert.True(ChatProtocolRegistry.For("qwen4exp")!.CapsVideoFrames);
-        Assert.False(ChatProtocolRegistry.For("qwen35")!.CapsVideoFrames);
+        foreach (string qwen in new[] { "qwen4exp", "qwen35", "qwen35moe", "qwen3next", "qwen3vl", "qwen3vlmoe" })
+            Assert.True(ChatProtocolRegistry.For(qwen)!.CapsVideoFrames, qwen);
     }
 
     [Theory]
@@ -229,6 +234,30 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
     }
 
     [Fact]
+    public void FrameTimesLineListsEachTimeToTheMillisecond()
+    {
+        // A camera clip's probed rate (avg_frame_rate 266000/15669, 16.98 fps) sampled every eighth frame at
+        // 2 fps, as MediaHelper times them: index / rate, whose round-trip digits run to seventeen places.
+        const double rate = 266000.0 / 15669.0;
+        var times = new List<double?> { 0, 8 / rate, 16 / rate, 24 / rate, 1234.56789 };
+        var message = new ChatMessage
+        {
+            Role = "user", IsVideo = true,
+            ImagePaths = times.Select((_, i) => $"f{i}.png").ToList(),
+            ImageTimestamps = times,
+        };
+        var sb = new StringBuilder();
+        QwenVideoFrames.AppendPlaceholders(message, sb);
+        Assert.StartsWith("Sampled video frame times in chronological order: 0, 0.471, 0.942, 1.414, 1234.568 seconds.\n",
+            sb.ToString());
+        // The pairs and their labels still come from the exact times: 0 and 0.471 s pair, labelled 0.2.
+        Assert.Contains("<0.2 seconds>" + Start + VideoPad + End, sb.ToString());
+        Assert.Equal(new QwenVideoFrames.Group(0, 1, 4 / rate), QwenVideoFrames.Layout(message)[0].Groups![0]);
+        Assert.Equal("0.5", QwenVideoFrames.FormatFrameTime(0.5));
+        Assert.Equal("2", QwenVideoFrames.FormatFrameTime(2.0004));
+    }
+
+    [Fact]
     public void Layout_RejectsNegativeOrNonFiniteFrameTimes()
     {
         var message = new ChatMessage
@@ -251,10 +280,10 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
         var tokens = new List<int> { 7, 8, 7, videoPad, 9, 8, 7, videoPad, 9, 9, 5 };
         var spans = new[]
         {
-            new ModelMultimodalInjector.QwenVLVisionSpan(videoPad, 6, 2, 3),
-            new ModelMultimodalInjector.QwenVLVisionSpan(videoPad, 6, 2, 3),
+            new QwenVLMultimodalPrompt.QwenVLVisionSpan(videoPad, 6, 2, 3),
+            new QwenVLMultimodalPrompt.QwenVLVisionSpan(videoPad, 6, 2, 3),
         };
-        var (expanded, positions, starts) = ModelMultimodalInjector.LayoutQwenVLPrompt(tokens, spans, pads);
+        var (expanded, positions, starts) = QwenVLMultimodalPrompt.LayoutQwenVLPrompt(tokens, spans, pads);
 
         Assert.Equal(new[] { 7, 8, 7, videoPad, videoPad, videoPad, videoPad, videoPad, videoPad, 9, 8, 7,
             videoPad, videoPad, videoPad, videoPad, videoPad, videoPad, 9, 9, 5 }, expanded);
@@ -288,10 +317,10 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
         var tokens = new List<int> { imagePad, 1, videoPad, 2 };
         var spans = new[]
         {
-            new ModelMultimodalInjector.QwenVLVisionSpan(imagePad, 4, 2, 2),
-            new ModelMultimodalInjector.QwenVLVisionSpan(videoPad, 1, 1, 1),
+            new QwenVLMultimodalPrompt.QwenVLVisionSpan(imagePad, 4, 2, 2),
+            new QwenVLMultimodalPrompt.QwenVLVisionSpan(videoPad, 1, 1, 1),
         };
-        var (expanded, positions, starts) = ModelMultimodalInjector.LayoutQwenVLPrompt(tokens, spans, pads);
+        var (expanded, positions, starts) = QwenVLMultimodalPrompt.LayoutQwenVLPrompt(tokens, spans, pads);
         Assert.Equal(new[] { imagePad, imagePad, imagePad, imagePad, 1, videoPad, 2 }, expanded);
         Assert.Equal(new[] { 0, 5 }, starts);
         Assert.Equal(new[] { 0,0,0, 0,0,1, 0,1,0, 0,1,1, 2,2,2, 3,3,3, 4,4,4 }, positions);
@@ -302,11 +331,11 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
     {
         const int imagePad = 100, videoPad = 101;
         var pads = new HashSet<int> { imagePad, videoPad };
-        var video = new[] { new ModelMultimodalInjector.QwenVLVisionSpan(videoPad, 1, 1, 1) };
+        var video = new[] { new QwenVLMultimodalPrompt.QwenVLVisionSpan(videoPad, 1, 1, 1) };
         Assert.Throws<InvalidOperationException>(() =>
-            ModelMultimodalInjector.LayoutQwenVLPrompt(new List<int> { imagePad }, video, pads));
+            QwenVLMultimodalPrompt.LayoutQwenVLPrompt(new List<int> { imagePad }, video, pads));
 
-        var (expanded, positions, starts) = ModelMultimodalInjector.LayoutQwenVLPrompt(new List<int> { 5, 6 }, video, pads);
+        var (expanded, positions, starts) = QwenVLMultimodalPrompt.LayoutQwenVLPrompt(new List<int> { 5, 6 }, video, pads);
         Assert.Equal(new[] { 5, 6 }, expanded);
         Assert.Equal(new[] { -1 }, starts);
         Assert.Equal(new[] { 0,0,0, 1,1,1 }, positions);
@@ -319,6 +348,40 @@ public sealed class Qwen4ExpVideoRequestTests : IDisposable
              i = text.IndexOf(needle, i + needle.Length, StringComparison.Ordinal))
             count++;
         return count;
+    }
+
+    [Fact]
+    public void TheSameClipAgainReusesItsSampledFramesUntilTheyAreGone()
+    {
+        var uploads = new UploadStoragePolicy(_directory);
+        static JsonDocument Request(int fps) => JsonDocument.Parse(
+            "[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,AQIDBA==\"," +
+            $"\"fps\":{fps},\"max_frames\":3}}}},{{\"type\":\"text\",\"text\":\"What happens?\"}}]}}]");
+        ChatMessage Parse(int fps)
+        {
+            using var json = Request(fps);
+            return Assert.Single(ChatMessageParser.ParseOpenAI(json.RootElement, uploads, architecture: "qwen3vlmoe"));
+        }
+
+        ChatMessage first = Parse(1);
+        Assert.Equal(new[] { 0, 2, 4 }, _decoder.Requested);
+        ChatMessage again = Parse(1);
+        // A follow-up turn resends the clip: its frames come back without another decode.
+        Assert.Equal(new[] { 0, 2, 4 }, _decoder.Requested);
+        Assert.Equal(first.ImagePaths, again.ImagePaths);
+        Assert.Equal(first.ImageTimestamps, again.ImageTimestamps);
+        Assert.Equal(first.VideoFilePaths, again.VideoFilePaths);
+        Assert.True(again.IsVideo);
+
+        // Other sampling is another clip.
+        Parse(2);
+        Assert.Equal(6, _decoder.Requested.Count);
+
+        // Frames a cleanup removed are sampled again.
+        File.Delete(first.ImagePaths![0]);
+        ChatMessage resampled = Parse(1);
+        Assert.Equal(9, _decoder.Requested.Count);
+        Assert.All(resampled.ImagePaths!, path => Assert.True(File.Exists(path)));
     }
 
     private sealed class FakeDecoder : IVideoDecoder

@@ -58,6 +58,67 @@ namespace TensorSharp.Cuda
             return true;
         }
 
+        /// <summary>
+        /// Multi-head attention over token-major q [sq, heads * headDim] and k, v [sk, heads * headDim] (an additive bias
+        /// [heads, sq, sk] optional: T5's relative positions, added after the scale), as the direct Wan engines route it: past
+        /// 100 GFLOP an unbiased attention takes the chunked per-head GEMMs on IEEE-half operands (<see cref="ChunkedAttention"/>,
+        /// about 3.6x the streaming kernel's rate on a 14K-token self-attention); below, the streaming F32 kernel
+        /// (<see cref="TryAttention"/>), else the vision kernel for a square unbiased one, else the chunked GEMMs in F32.
+        /// </summary>
+        public static void Attention(Tensor result, Tensor q, Tensor k, Tensor v, Tensor bias, int heads, int sq, int sk, int headDim,
+            float scale)
+        {
+            long attnFlop = 4L * sq * sk * heads * headDim;
+            bool preferGemm = bias == null && attnFlop > 100_000_000_000L;
+            if (!preferGemm && TryAttention(result, q, k, v, bias, heads, sq, sk, headDim, scale)) return;
+            if (!preferGemm && bias == null && sq == sk && CudaFusedOps.TryVisionAttention(result, q, k, v, heads, sq, headDim, scale)) return;
+            ChunkedAttention(result, q, k, v, bias, heads, sq, sk, headDim, scale, halfOperands: preferGemm);
+        }
+
+        /// <summary>
+        /// The chunked per-head GEMM + softmax attention of the direct Wan engines on CUDA: per head, q's rows in chunks of at most
+        /// 64M scores, scale q k^T (+ bias), the row softmax, then the product with v written into the head's columns of
+        /// <paramref name="result"/>. <paramref name="halfOperands"/> runs both GEMMs on IEEE-half operands
+        /// (<see cref="CudaHalfOperandGemm"/>), the long-sequence route chosen for speed; scores, softmax and output stay F32.
+        /// </summary>
+        public static void ChunkedAttention(Tensor result, Tensor q, Tensor k, Tensor v, Tensor bias, int heads, int sq, int sk,
+            int headDim, float scale, bool halfOperands)
+        {
+            const long budget = 64L << 20;   // score elements per chunk
+            int qChunk = (int)Math.Max(1, Math.Min(sq, budget / Math.Max(1, sk)));
+            for (int h = 0; h < heads; h++)
+            {
+                using var kNv = k.Narrow(1, (long)h * headDim, headDim);
+                using var kh = Ops.NewContiguous(kNv);                 // [sk, hd]
+                using var khT = kh.Transpose();                        // [hd, sk]
+                using var vNv = v.Narrow(1, (long)h * headDim, headDim);
+                using var vh = Ops.NewContiguous(vNv);                 // [sk, hd]
+                for (int q0 = 0; q0 < sq; q0 += qChunk)
+                {
+                    int qn = Math.Min(qChunk, sq - q0);
+                    using var qRows = q.Narrow(0, q0, qn);
+                    using var qNv = qRows.Narrow(1, (long)h * headDim, headDim);
+                    using var qh = Ops.NewContiguous(qNv);             // [qn, hd]
+                    using var scores = new Tensor(result.Allocator, DType.Float32, qn, sk);
+                    if (!halfOperands || !CudaHalfOperandGemm.TryAddmm(scores, 0f, scores, scale, qh, khT))
+                        Ops.Addmm(scores, 0f, scores, scale, qh, khT);
+                    if (bias != null)
+                    {
+                        using var bSel = bias.Select(0, h);            // [sq, sk]
+                        using var bh = bSel.Narrow(0, q0, qn);
+                        Ops.Add(scores, scores, bh);
+                    }
+                    Ops.Softmax(scores, scores);
+                    using var oh = new Tensor(result.Allocator, DType.Float32, qn, headDim);
+                    if (!halfOperands || !CudaHalfOperandGemm.TryAddmm(oh, 0f, oh, 1f, scores, vh))
+                        Ops.Addmm(oh, 0f, oh, 1f, scores, vh);
+                    using var oRows = result.Narrow(0, q0, qn);
+                    using var dst = oRows.Narrow(1, (long)h * headDim, headDim);
+                    Ops.Copy(dst, oh);
+                }
+            }
+        }
+
         /// <summary>In-place interleaved-pair RoPE over x [seq, heads*headDim] with
         /// pair-duplicated [seq, headDim] cos/sin tables.</summary>
         public static bool TryRopeInterleaved(Tensor x, Tensor cos, Tensor sin, int heads, int seq, int headDim)

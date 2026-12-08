@@ -151,28 +151,52 @@ public sealed class LoraStore
     /// </summary>
     /// <param name="lora">An installed plug-in.</param>
     /// <param name="strength">The strength to apply; a speed plug-in is always used at its own.</param>
+    /// <remarks>A plug-in of several adapters (<see cref="CatalogLora.ExtraParts"/>) is handed as
+    /// <see cref="SpecsFor"/>; this is its first.</remarks>
     public LoraSpec SpecFor(CatalogLora lora, float strength)
     {
         ArgumentNullException.ThrowIfNull(lora);
         string? config = null;
-        if (lora.RecipeConfig is not null)
-            config = MaterializeRecipe(lora);
+        if (lora.RecipeConfig is { } recipe)
+            config = MaterializeRecipe(lora, recipe);
         else if (lora.ConfigFile is { } name)
             config = Path.Combine(DirectoryFor(lora), name);
-        float scale = lora.StrengthAdjustable ? strength : lora.DefaultStrength;
-        return new LoraSpec(PathFor(lora, lora.Weights), scale, config);
+        return new LoraSpec(PathFor(lora, lora.Weights), ScaleOf(lora, strength), config);
     }
 
     /// <summary>
-    /// Write the engine's plug-in config for <paramref name="lora"/> (embedded in this
-    /// assembly) beside its weights, unless the same text is already there, and return its path.
-    /// The engine reads only its schedule and strength when it is handed as a config; its
-    /// download entry, which points into the repository's model tree, is not used.
+    /// Every adapter the engine is handed for this plug-in, at one strength: <see cref="SpecFor"/>, then each of its
+    /// <see cref="CatalogLora.ExtraParts"/> with its own config (Wan 2.2 A14B's Lightning: the high-noise expert's half,
+    /// then the low-noise one's).
     /// </summary>
-    private string MaterializeRecipe(CatalogLora lora)
+    /// <param name="lora">An installed plug-in.</param>
+    /// <param name="strength">The strength to apply; a speed plug-in is always used at its own.</param>
+    public IReadOnlyList<LoraSpec> SpecsFor(CatalogLora lora, float strength)
     {
-        string path = Path.Combine(DirectoryFor(lora), lora.RecipeConfig!);
-        string text = LoraCatalog.RecipeText(lora);
+        ArgumentNullException.ThrowIfNull(lora);
+        var specs = new List<LoraSpec> { SpecFor(lora, strength) };
+        foreach (LoraPart part in lora.ExtraParts)
+        {
+            LoraFile weights = lora.Files.FirstOrDefault(f => f.FileName == part.WeightsFile)
+                ?? throw new InvalidOperationException($"{lora.Id} has no file {part.WeightsFile}.");
+            specs.Add(new LoraSpec(PathFor(lora, weights), ScaleOf(lora, strength), MaterializeRecipe(lora, part.RecipeConfig)));
+        }
+        return specs;
+    }
+
+    private static float ScaleOf(CatalogLora lora, float strength) => lora.StrengthAdjustable ? strength : lora.DefaultStrength;
+
+    /// <summary>
+    /// Write the engine's plug-in config <paramref name="name"/> for <paramref name="lora"/> (embedded
+    /// in this assembly) beside its weights, unless the same text is already there, and return its path.
+    /// The engine reads only what it declares beside the weights (its schedule and strength, a Wan
+    /// plug-in's expert) when it is handed as a config; its download entry, which points into the
+    /// repository's model tree, is not used.
+    /// </summary>
+    private string MaterializeRecipe(CatalogLora lora, string name)
+    {
+        string path = Path.Combine(DirectoryFor(lora), name);
+        string text = LoraCatalog.RecipeText(name);
         lock (RecipeGate)
         {
             if (!File.Exists(path) || File.ReadAllText(path) != text)

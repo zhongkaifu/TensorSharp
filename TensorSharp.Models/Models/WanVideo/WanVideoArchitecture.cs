@@ -18,23 +18,16 @@ namespace TensorSharp.Models.WanVideo
             Id = "wan",
             DisplayName = "Wan video",
             Aliases = new[] { "wan", "wan2.1", "wan2.2" },
-            Factory = c => new WanVideoModel(c.GgufPath, c.Backend),
+            Factory = c => new WanVideoModel(c.GgufPath, c.Backend, c.Diffusion),
             ApplyNativeTunables = ApplyMetalTunables,
-            // The factory never passes the degree or group on, so without this
-            // declaration --tp N was dropped in silence and a distributed group
-            // was left waiting on collectives this rank never issues.
-            Serving = new ServingContract
-            {
-                Implementation = ServingImplementation.Bespoke,
-                Backends = new[] { BackendType.Cpu, BackendType.GgmlCpu, BackendType.GgmlMetal, BackendType.GgmlCuda, BackendType.GgmlVulkan },
-                Autoregressive = false,
-                HasRoutedExperts = false,
-                ContinuousBatching = MechanismSupport.NotApplicable("generates media, not decode steps; requests are serialized by its pipeline"),
-                TensorParallel = MechanismSupport.None("wan has no tensor-parallel path; it runs on one GPU and extra GPUs stay idle."),
-                LayerSplit = MechanismSupport.None("wan has no layer-split path; it runs on one GPU and extra GPUs stay idle."),
-                HybridParallel = MechanismSupport.None("wan has no multi-GPU placement to combine."),
-                ExpertOffload = MechanismSupport.NotApplicable("no routed experts"),
-            },
+            // A clip runs on the shared diffusion runtime's video pipeline (DiffusionVideoPipeline with WanFamily): the DiT on the
+            // GGML graph executor (ggml_cuda, ggml_metal, ggml_vulkan, ggml_cpu) or the tensor executors (cuda, cpu). It runs on
+            // one device; --tp and --layer-split are refused before any weight is read.
+            Serving = ServingContract.SharedDiffusionRuntime(
+                new[] { BackendType.Cpu, BackendType.Cuda, BackendType.GgmlCpu, BackendType.GgmlMetal, BackendType.GgmlCuda, BackendType.GgmlVulkan },
+                tensorParallelGap: "wan has no tensor-parallel path; it runs on one GPU and extra GPUs stay idle.",
+                layerSplitGap: "wan has no layer-split path; it runs on one GPU and extra GPUs stay idle."),
+            LoraPluginType = TensorSharp.Runtime.LoraCliFlags.WanPluginType,
         };
 
         /// <summary>Process-wide ggml-metal switch this family needs set before its

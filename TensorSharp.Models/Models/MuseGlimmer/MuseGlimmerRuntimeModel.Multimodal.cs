@@ -15,9 +15,9 @@ namespace TensorSharp.Models
 {
     /// <summary>
     /// Muse-Glimmer's image input on the shared runtime. The vision tower is <see cref="MuseGlimmerVisionTower"/> (graph
-    /// programs on this model's executor), loaded from the mmproj. The injector lays the prompt out: each <c>&lt;|patch|&gt;</c>
-    /// becomes <c>&lt;|image_start|&gt;</c>, the image's rows and <c>&lt;|image_end|&gt;</c>
-    /// (<see cref="ModelMultimodalInjector.ProcessMuseGlimmerHistory(IMuseGlimmerVisionTower, List{ChatMessage}, List{int})"/>,
+    /// programs on this model's executor), loaded from the mmproj. The family's expansion lays the prompt out on the injector's
+    /// shared machinery: each <c>&lt;|patch|&gt;</c> becomes <c>&lt;|image_start|&gt;</c>, the image's rows and <c>&lt;|image_end|&gt;</c>
+    /// (<see cref="MuseGlimmerMultimodalPrompt.ProcessMuseGlimmerHistory"/>,
     /// llama.cpp's mtmd layout, shared with Muse Spark). The rows enter the forward through
     /// <see cref="StandardDecoderModel.QueueMedia"/>: written over their filler rows in the embedded stream before the
     /// weightless input norm (<see cref="EmitStreamInput"/>, <see cref="ApplyStreamInput"/>), which so runs over the merged
@@ -55,8 +55,8 @@ namespace TensorSharp.Models
         public void SetVisionEmbeddings(Tensor embeddings, int insertPosition) => QueueMedia(embeddings, insertPosition);
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> inputTokens)
-            => injector.ProcessMuseGlimmerHistory(VisionTower, history, inputTokens);
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
+            => MuseGlimmerMultimodalPrompt.ProcessMuseGlimmerHistory(context, this, VisionTower, history, inputTokens);
 
         private void DisposeVisionTower()
         {

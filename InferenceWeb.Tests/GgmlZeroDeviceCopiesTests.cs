@@ -8,6 +8,7 @@ using System;
 using System.Runtime.InteropServices;
 using TensorSharp;
 using TensorSharp.GGML;
+using TensorSharp.Graph;
 
 namespace InferenceWeb.Tests;
 
@@ -24,6 +25,42 @@ public sealed class GgmlZeroDeviceCopiesTests
 
     [GgmlFact(BackendType.GgmlVulkan)]
     public void VulkanSlicesOfASharedBufferBehaveAsSeparateCopies() => Verify(GgmlBackendType.Vulkan);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ResidentStateCopiesValidateTheEntireBatchBeforeWriting()
+    {
+        var allocator = new GgmlAllocator(new GgmlContext([0], GgmlBackendType.Cuda), 0);
+        using var source = new Tensor(allocator, DType.Float32, 16);
+        using var target = new Tensor(allocator, DType.Float32, 16);
+        using var absent = new Tensor(allocator, DType.Float32, 16);
+        const int bytes = 16 * sizeof(float);
+        IntPtr sourceKey = TensorComputePrimitives.GetStoragePointer(source);
+        IntPtr targetKey = TensorComputePrimitives.GetStoragePointer(target);
+        IntPtr absentKey = TensorComputePrimitives.GetStoragePointer(absent);
+        IHostStateGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Cuda);
+
+        Assert.True(GgmlBasicOps.ZeroDeviceCopies([sourceKey, targetKey], [bytes, bytes]));
+        for (int i = 0; i < bytes; i++) Marshal.WriteByte(sourceKey, i, (byte)(i + 1));
+        GgmlBasicOps.UploadHostBufferRanges(sourceKey, [0L], [bytes]);
+        var copy = new ResidentF32StateCopy(source, target, 4, 8, 8, 3, 16, 12);
+        Assert.False(executor.TryCopyResidentF32State([copy, copy with { Target = absent }]));
+        Assert.Equal(0L, GgmlBasicOps.CachedBufferBytes(absentKey));
+        Assert.False(executor.TryCopyResidentF32State([copy, copy with { TargetOffset = 12 }]));
+        GgmlBasicOps.SyncHostBufferRanges(targetKey, [0L], [bytes]);
+        AssertBytes(targetKey, bytes, _ => 0, "a declined batch changed the first destination");
+
+        Fill(targetKey, bytes, 0xAA);
+        Assert.True(executor.TryCopyResidentF32State([copy]));
+        AssertBytes(targetKey, bytes, _ => 0xAA, "the copy changed host memory before synchronization");
+        GgmlBasicOps.SyncHostBufferRanges(targetKey, [0L], [bytes]);
+        AssertBytes(targetKey, bytes, i => i switch
+        {
+            >= 8 and < 16 => (byte)(i - 3),
+            >= 20 and < 28 => (byte)(i + 1),
+            >= 32 and < 40 => (byte)(i + 5),
+            _ => 0,
+        }, "the strided device copy changed the wrong bytes");
+    }
 
     private static void Verify(GgmlBackendType backend)
     {
@@ -68,6 +105,7 @@ public sealed class GgmlZeroDeviceCopiesTests
                 GgmlBasicOps.SyncHostBufferRanges(keys[2], new[] { 0L }, new[] { sizes[2] });
                 AssertBytes(keys[1], sizes[1], _ => 0, "key 1 zero-filled again");
                 AssertBytes(keys[2], sizes[2], _ => 0x5A, "key 2 beside a zero fill");
+                if (backend == GgmlBackendType.Cuda) VerifyCachedCudaReset(keys, sizes);
             }
 
             // Released one at a time, the other slices stay readable until their own release.
@@ -86,6 +124,36 @@ public sealed class GgmlZeroDeviceCopiesTests
                 Assert.Equal(0, GgmlBasicOps.CachedBufferBytes(key));
                 Marshal.FreeHGlobal(key);
             }
+        }
+    }
+
+    private static void VerifyCachedCudaReset(IntPtr[] keys, long[] sizes)
+    {
+        Fill(keys[0], sizes[0], 0xC7);
+        GgmlBasicOps.UploadHostBufferRanges(keys[0], [0L], [sizes[0]]);
+        Assert.False(GgmlBasicOps.TryZeroCachedCudaCopies([keys[0], keys[2]], [sizes[0], sizes[2] + 1]));
+        GgmlBasicOps.SyncHostBufferRanges(keys[0], [0L], [sizes[0]]);
+        AssertBytes(keys[0], sizes[0], _ => 0xC7, "bad range leaves the earlier slice unchanged");
+
+        IntPtr absent = Marshal.AllocHGlobal(4);
+        try
+        {
+            Fill(keys[3], sizes[3], 0x6E);
+            GgmlBasicOps.UploadHostBufferRanges(keys[3], [0L], [sizes[3]]);
+            Assert.True(GgmlBasicOps.TryZeroCachedCudaCopies([keys[0], absent, keys[3]], [sizes[0], 4L, sizes[3]]));
+            Assert.Equal(0, GgmlBasicOps.CachedBufferBytes(absent));
+            AssertBytes(keys[0], sizes[0], _ => 0xC7, "clearing a device copy does not rewrite the host");
+            GgmlBasicOps.SyncHostBufferRanges(keys[0], [0L], [sizes[0]]);
+            GgmlBasicOps.SyncHostBufferRanges(keys[2], [0L], [sizes[2]]);
+            GgmlBasicOps.SyncHostBufferRanges(keys[3], [0L], [sizes[3]]);
+            AssertBytes(keys[0], sizes[0], _ => 0, "first cleared slice");
+            AssertBytes(keys[2], sizes[2], _ => 0x5A, "unrelated slice survives the reset");
+            AssertBytes(keys[3], sizes[3], _ => 0, "last cleared slice");
+        }
+        finally
+        {
+            GgmlBasicOps.InvalidateHostBuffer(absent);
+            Marshal.FreeHGlobal(absent);
         }
     }
 

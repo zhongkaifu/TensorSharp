@@ -457,6 +457,7 @@ namespace
         const float* gate_bias = nullptr;
         const float* up_bias = nullptr;
         const float* down_bias = nullptr;
+        std::array<const float*, 3> expert_scales{};
 
         // Optional f32 [seq_len, n_used] multiplier on the single expert projection of
         // the ReLU-squared activation, applied to the matmul output BEFORE the
@@ -503,6 +504,7 @@ namespace
         // over the UNSHARDED expert stack and the ranks differ only in where
         // the single result lands (HostMoeSegment::tp_reduced).
         bool allow_device_stream = true;
+        bool q8_nvfp4_activations = false;
     };
 
     // MoE CPU offload: the batch size at or above which an offloaded layer is
@@ -1066,10 +1068,18 @@ namespace
         ggml_tensor* up_bias_t = nullptr;
         ggml_tensor* down_bias_t = nullptr;
         ggml_tensor* route_up_scale_t = nullptr;
+        std::array<ggml_tensor*, 3> expert_scales{};
         std::int64_t gate_bias_dim = 0;
         std::size_t hidden_bytes = 0;
         float* out_buffer_ptr = nullptr;
     };
+
+    void upload_expert_scales(const std::array<ggml_tensor*, 3>& tensors, const MoEFFNGraphParams& p)
+    {
+        for (std::size_t i = 0; i < tensors.size(); ++i)
+            if (tensors[i] != nullptr)
+                ggml_backend_tensor_set(tensors[i], p.expert_scales[i], 0, ggml_nbytes(tensors[i]));
+    }
 
     int moe_ffn_execute_on_cpu(
         ggml_context* ctx,
@@ -1173,6 +1183,7 @@ namespace
             ggml_backend_tensor_set(b.route_up_scale_t, p.route_up_scales, 0,
                 static_cast<std::size_t>(p.seq_len) *
                 static_cast<std::size_t>(p.n_used) * sizeof(float));
+        upload_expert_scales(b.expert_scales, p);
 
         if (b.post_expert_norm_t != nullptr)
             ggml_backend_tensor_set(b.post_expert_norm_t, p.post_expert_norm, 0,
@@ -1432,6 +1443,14 @@ namespace
         }
         ggml_tensor* route_up_scale_t = p.route_up_scales != nullptr
             ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, seq_len) : nullptr;
+        std::array<ggml_tensor*, 3> expert_scales{};
+        for (std::size_t i = 0; i < expert_scales.size(); ++i)
+        {
+            if (p.expert_scales[i] == nullptr) continue;
+            expert_scales[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, num_experts);
+            ggml_set_input(expert_scales[i]);
+            ggml_set_output(expert_scales[i]);
+        }
 
         // Optional per-expert biases. ggml_add_id consumes a 2D [bias_dim, num_experts]
         // f32 tensor and adds bias[:, ids[u, t]] to result[:, u, t].
@@ -1595,6 +1614,8 @@ namespace
             set_last_error("MoE prefill: failed to build gate/up projections.");
             return 0;
         }
+        gate_proj = tsg::apply_moe_expert_scale(ctx, gate_proj, expert_scales[0], ids_t);
+        up_proj = tsg::apply_moe_expert_scale(ctx, up_proj, expert_scales[1], ids_t);
 
         ggml_tensor* activated = nullptr;
         switch (activation_type)
@@ -1637,6 +1658,7 @@ namespace
             set_last_error("MoE prefill: ggml_mul_mat_id(down) failed.");
             return 0;
         }
+        down_proj = tsg::apply_moe_expert_scale(ctx, down_proj, expert_scales[2], ids_t);
 
         if (down_bias_t != nullptr)
         {
@@ -1678,9 +1700,8 @@ namespace
             // Gemma 4 MoE post-aggregation chain:
             //   residual += rms_norm(moe_out, eps) * post_ffw_norm_2.weight
             //
-            // Mirrors the Gemma4Model.cs MoEForward + RMSNormOp + Ops.Add
-            // sequence (`moeOut → postMoeNormed → mlpOut += postMoeNormed`)
-            // but as one fused graph dispatch instead of three. The RMSNorm
+            // The MoE output, its RMSNorm and the residual add (`moeOut → postMoeNormed →
+            // mlpOut += postMoeNormed`) as one fused graph dispatch instead of three. The RMSNorm
             // reduces along ne0 (hidden_dim per token) which is exactly the
             // unweighted RMSNorm Gemma 4 expects on the MoE output before
             // the post_ffw_norm_2 weighted scale.
@@ -1735,6 +1756,18 @@ namespace
         }
         ggml_build_forward_expand(graph, output);
 
+        if (p.q8_nvfp4_activations)
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i)
+            {
+                ggml_tensor* node = ggml_graph_node(graph, i);
+                if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_NVFP4
+                    && !ggml_prec_set_src(node, GGML_PREC_Q8, 1))
+                {
+                    set_last_error("MoE prefill: an NVFP4 product refused the q8 activation precision.");
+                    return 0;
+                }
+            }
+
         // --- MoE CPU offload: host compute, or accelerator with streamed experts ---
         // An offloaded layer never gets a PERMANENT device copy of its experts.
         // How it is evaluated still depends on the batch: at decode the host
@@ -1748,23 +1781,32 @@ namespace
             p.allow_device_stream &&
             stream_threshold > 0 &&
             seq_len >= stream_threshold &&
-            g_backend != nullptr;
+            dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
 
-        if (stream_experts && p.post_expert_norm != nullptr)
+        // The host takes a few hundred rows in about the time the stream would. On a wider step, first try streaming
+        // smaller batches of this layer's expert work when the full batch does not fit.
+        constexpr int kHostFallbackRows = 512;
+        const bool host_fallback = p.run_on_cpu && seq_len <= kHostFallbackRows;
+        if (stream_experts && (p.post_expert_norm != nullptr || host_fallback))
         {
-            // Spark evaluates an offloaded layer once on the pinned device
-            // (rank 0 under TP). Resident TP expert slices never enter this
-            // path. A complete expert stack plus scratch must fit even though
-            // uploads are filtered to the experts routed in this batch.
+            // A complete expert stack plus scratch must fit even though uploads
+            // are filtered to the experts routed in this batch; where it does
+            // not, the layer's rows run on the host. (Spark evaluates an
+            // offloaded layer once on the pinned device, rank 0 under TP.) Every
+            // family's short step is checked: Qwen4-35B-A3B UD-Q4_K_XL with
+            // 17 GB of resident experts on a 24 GB A5000 found no 480 MB for a
+            // 132-row step of four new requests, and the step failed them all.
             MoeStreamMemoryPlan plan;
             stream_experts = plan_moe_stream_memory(graph, plan);
             struct LastDecision { const char* reason = nullptr; std::size_t required = 0, reusable = 0; };
             static thread_local LastDecision last[TSG_MAX_DEVICES];
             auto& previous = last[tsg::g_active_rank];
-            if (previous.reason != plan.reason || previous.required != plan.required || previous.reusable != plan.reusable)
+            // Spark's every decision (its benchmark parses them); another family's only when its rows stay on the host.
+            const bool report = p.post_expert_norm != nullptr || !stream_experts;
+            if (report && (previous.reason != plan.reason || previous.required != plan.required || previous.reusable != plan.reusable))
             {
-                std::fprintf(stderr, "[muse-spark-stream] rank=%d rows=%d decision=%s reason=%s required=%zu free=%zu reusable=%zu\n",
-                    tsg::g_active_rank, seq_len, stream_experts ? "stream" : "cpu", plan.reason,
+                std::fprintf(stderr, "[%s] rank=%d rows=%d decision=%s reason=%s required=%zu free=%zu reusable=%zu\n",
+                    p.post_expert_norm != nullptr ? "muse-spark-stream" : "moe-stream", tsg::g_active_rank, seq_len, stream_experts ? "stream" : "cpu", plan.reason,
                     plan.required, plan.free, plan.reusable);
                 std::fflush(stderr);
                 previous = { plan.reason, plan.required, plan.reusable };
@@ -1787,6 +1829,7 @@ namespace
             b.up_bias_t = up_bias_t;
             b.down_bias_t = down_bias_t;
             b.route_up_scale_t = route_up_scale_t;
+            b.expert_scales = expert_scales;
             b.gate_bias_dim = gate_bias_dim;
             b.hidden_bytes = hidden_bytes;
             b.out_buffer_ptr = residual_mode ? residual_in_out : hidden_out;
@@ -1914,6 +1957,15 @@ namespace
         // shared across ops but prefill is serialized under the GPU compute lock.
         // Falls back to per-call allocation when the backend has no reuse path.
         BufferHandle backend_buffer(nullptr);
+        // A streamed layer's expert stacks, input and routes are leaves this graph's allocator places (the prefetch's
+        // staging buffer aside): kept for the whole graph. Freed after their last read, the allocator put the following
+        // nodes over them, and ggml-cuda's fused gate/up/GLU MMQ kernel (one kernel for the three nodes) then wrote the
+        // GLU output over the gate stack while still reading it: ggml's fusion overlap check skips leaves, which it takes
+        // for weights in their own buffers. Qwen4-35B-A3B UD-IQ4_XS with --n-cpu-moe 20 on an A5000: every prompt of 128
+        // rows or more decoded NaN. Graph outputs are never freed, so nothing is placed over them.
+        if (stream_experts)
+            for (ggml_tensor* leaf : { hidden_t, gate_w, up_w, down_w, ids_t, weights_t })
+                if (leaf != nullptr) ggml_set_output(leaf);
         // A streamed offload graph runs BETWEEN two slices of the outer
         // whole-model graph, whose tensors are placed in the shared reuse
         // allocator; re-planning that allocator here would move them out from
@@ -1926,6 +1978,34 @@ namespace
             backend_buffer.value = ggml_backend_alloc_ctx_tensors(ctx, g_backend);
             if (backend_buffer.value == nullptr)
             {
+                if (stream_experts)
+                {
+                    if (host_fallback)
+                    {
+                        MoEFFNGraphParams on_host = p;
+                        on_host.allow_device_stream = false;
+                        return moe_ffn_prefill_graph_impl(on_host);
+                    }
+                    // The preceding segment has already written KV and recurrent state. Shrink only this layer's
+                    // token-independent expert work, reusing the input and routes the segment already produced.
+                    const int batch = std::max(kHostFallbackRows, seq_len / 4);
+                    for (int row = 0; row < seq_len; row += batch)
+                    {
+                        MoEFFNGraphParams part = p;
+                        const std::size_t values = static_cast<std::size_t>(row) * hidden_dim;
+                        const std::size_t routes = static_cast<std::size_t>(row) * n_used;
+                        part.seq_len = std::min(batch, seq_len - row);
+                        part.hidden_in += values;
+                        if (residual_mode) part.residual_in_out += values;
+                        else part.hidden_out += values;
+                        part.selected_experts += routes;
+                        part.routing_weights += routes;
+                        if (p.route_up_scales != nullptr) part.route_up_scales += routes;
+                        if (!moe_ffn_prefill_graph_impl(part)) return 0;
+                        host_read_barrier();
+                    }
+                    return 1;
+                }
                 set_last_error("MoE prefill: failed to allocate backend buffer for graph tensors.");
                 return 0;
             }
@@ -2014,6 +2094,7 @@ namespace
             ggml_backend_tensor_set(route_up_scale_t, p.route_up_scales, 0,
                 static_cast<std::size_t>(seq_len) *
                 static_cast<std::size_t>(n_used) * sizeof(float));
+        upload_expert_scales(expert_scales, p);
 
         // Per-expert biases: small (n_experts × ffn_dim or hidden_dim × 4 bytes).
         // Upload directly from the caller's host arrays each call.
@@ -2044,7 +2125,7 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
         if (stream_experts && standalone_mode && activation_type == 0 && up_w != nullptr && !fused_gate_up
             && !single_projection_activation && gate_bias_t == nullptr && up_bias_t == nullptr && down_bias_t == nullptr
-            && post_expert_norm_t == nullptr && route_up_scale_t == nullptr
+            && post_expert_norm_t == nullptr && route_up_scale_t == nullptr && !expert_scales[0] && !expert_scales[1] && !expert_scales[2]
             && tsm::moe_mm_supported(g_backend, gate_type, up_type, down_type, hidden_dim, n_ff, num_experts, n_used))
         {
             experts_on_tsm = tsm::moe_mm_encode(g_backend, hidden_t, ids_t, weights_t, gate_w, up_w, down_w, hidden_out_t,
@@ -2129,11 +2210,9 @@ namespace
         float oai_limit,
         int run_on_cpu,
         const float* post_expert_norm = nullptr,
-        float post_expert_norm_eps = 1e-8f,
-        const float* route_up_scales = nullptr)
+        float post_expert_norm_eps = 1e-8f)
     {
         MoEFFNGraphParams p;
-        p.route_up_scales = route_up_scales;
         p.post_expert_norm = post_expert_norm;
         p.post_expert_norm_eps = post_expert_norm_eps;
         p.hidden_in = hidden_in;
@@ -2172,8 +2251,8 @@ namespace
         // RunPerRank, where every rank would stream its own copy of the
         // same unsharded expert layer to its own device at once. A single
         // device is the case that matters here — it is the path GPT-OSS
-        // and Nemotron-H take at prefill (no fused whole-model prefill
-        // graph, hence no seam), and leaving it host-only cost gpt-oss-20b
+        // takes at prefill (no fused whole-model prefill graph, hence no
+        // seam), and leaving it host-only cost gpt-oss-20b
         // 4-10x against llama.cpp on every offloaded prefill.
         p.allow_device_stream =
             tsg::g_device_count.load(std::memory_order_acquire) <= 1;
@@ -2189,85 +2268,21 @@ namespace
         return moe_ffn_prefill_graph_impl(p);
     }
 
-    // Residual-fused variant: invokes the unified graph builder in residual
-    // mode so the caller's residual buffer ends up containing
-    // `residual + rms_norm(moe_out, eps) * post_norm_w` after one graph
-    // dispatch. Designed for Gemma 4 MoE which routes every layer through
-    // dense_FFN + post_norm_1 + (MoE_FFN -> post_norm_2 -> add). The kernel
-    // collapses the post_norm_2 + add into the same dispatch as the MoE FFN.
-    int gemma4_moe_geglu_residual_f32_impl(
-        float* hidden_in,
-        float* residual_in_out,
-        const float* post_norm_w,
-        float post_norm_eps,
-        int seq_len,
-        int hidden_dim,
-        int n_ff,
-        int num_experts,
-        int n_used,
-        const std::int32_t* selected_experts,
-        const float* routing_weights,
-        void* gate_data, int gate_type, std::int64_t gate_ne0, std::int64_t gate_ne1, std::int64_t gate_total_bytes,
-        void* up_data,   int up_type,   std::int64_t up_ne0,   std::int64_t up_ne1,   std::int64_t up_total_bytes,
-        void* down_data, int down_type, std::int64_t down_ne0, std::int64_t down_ne1, std::int64_t down_total_bytes,
-        const float* gate_bias,
-        const float* up_bias,
-        const float* down_bias,
-        int activation_type,
-        float oai_alpha,
-        float oai_limit,
-        int run_on_cpu)
-    {
-        MoEFFNGraphParams p;
-        p.hidden_in = hidden_in;
-        p.residual_in_out = residual_in_out;
-        p.post_norm_w = post_norm_w;
-        p.post_norm_eps = post_norm_eps;
-        p.seq_len = seq_len;
-        p.hidden_dim = hidden_dim;
-        p.n_ff = n_ff;
-        p.num_experts = num_experts;
-        p.n_used = n_used;
-        p.selected_experts = selected_experts;
-        p.routing_weights = routing_weights;
-        p.gate_data = gate_data;
-        p.gate_type = gate_type;
-        p.gate_ne0 = gate_ne0;
-        p.gate_ne1 = gate_ne1;
-        p.gate_total_bytes = gate_total_bytes;
-        p.up_data = up_data;
-        p.up_type = up_type;
-        p.up_ne0 = up_ne0;
-        p.up_ne1 = up_ne1;
-        p.up_total_bytes = up_total_bytes;
-        p.down_data = down_data;
-        p.down_type = down_type;
-        p.down_ne0 = down_ne0;
-        p.down_ne1 = down_ne1;
-        p.down_total_bytes = down_total_bytes;
-        p.gate_bias = gate_bias;
-        p.up_bias = up_bias;
-        p.down_bias = down_bias;
-        p.activation_type = activation_type;
-        p.oai_alpha = oai_alpha;
-        p.oai_limit = oai_limit;
-        p.run_on_cpu = run_on_cpu != 0;
-        // The per-op entry points may stream their experts too, but ONLY
-        // outside tensor parallelism: under TP they are driven through
-        // RunPerRank, where every rank would stream its own copy of the
-        // same unsharded expert layer to its own device at once. A single
-        // device is the case that matters here — it is the path GPT-OSS
-        // and Nemotron-H take at prefill (no fused whole-model prefill
-        // graph, hence no seam), and leaving it host-only cost gpt-oss-20b
-        // 4-10x against llama.cpp on every offloaded prefill.
-        p.allow_device_stream =
-            tsg::g_device_count.load(std::memory_order_acquire) <= 1;
-        return moe_ffn_prefill_graph_impl(p);
-    }
 } // namespace
 
 namespace tsg
 {
+    ggml_tensor* apply_moe_expert_scale(ggml_context* ctx, ggml_tensor* product,
+        ggml_tensor* scales, ggml_tensor* ids)
+    {
+        if (scales == nullptr) return product;
+        // Keep the reshape, repeat and gather adjacent to the product for ggml CUDA's scaled NVFP4 fusion.
+        const auto experts = ggml_nelements(scales);
+        ggml_tensor* table = ggml_reshape_3d(ctx, scales, 1, experts, 1);
+        ggml_tensor* rows = ggml_repeat_4d(ctx, table, 1, experts, ids->ne[1], 1);
+        return ggml_mul(ctx, product, ggml_get_rows(ctx, rows, ids));
+    }
+
     int moe_stream_rows_threshold() { return moe_offload_stream_batch_threshold(); }
     bool moe_stage_prefetch_enabled() { return stage_prefetch_enabled_impl(); }
     void moe_stage_prefetch_start(const HostMoeSegment& hm) { stage_prefetch_start_impl(hm); }
@@ -2319,7 +2334,9 @@ namespace tsg
         void* down_data, int down_type, std::int64_t down_ne0, std::int64_t down_ne1, std::int64_t down_bytes,
         const float* gate_bias, const float* up_bias, const float* down_bias,
         int activation_type, float oai_alpha, float oai_limit,
-        bool allow_device_stream)
+        bool allow_device_stream,
+        const float* route_up_scales,
+        const std::array<const float*, 3>& expert_scales, bool q8_nvfp4_activations)
     {
         MoEFFNGraphParams p;
         // The graph builder takes a mutable input pointer because the
@@ -2357,6 +2374,9 @@ namespace tsg
         p.oai_limit = oai_limit;
         p.run_on_cpu = true;
         p.allow_device_stream = allow_device_stream;
+        p.route_up_scales = route_up_scales;
+        p.expert_scales = expert_scales;
+        p.q8_nvfp4_activations = q8_nvfp4_activations;
         return moe_ffn_prefill_graph_impl(p) != 0;
     }
 
@@ -2506,6 +2526,11 @@ namespace tsg
             {
                 const int i_v = host_moe_graph_node_index(graph, hm.verify_gpu);
                 if (i_v + 1 > cut) cut = i_v + 1;
+            }
+            if (hm.up_scales != nullptr)   // read back with the weights
+            {
+                const int i_s = host_moe_graph_node_index(graph, hm.up_scales);
+                if (i_s + 1 > cut) cut = i_s + 1;
             }
             if (hm.pred_next != nullptr)   // the read-ahead's guess is read at this seam: it precedes the cut
             {
@@ -2665,13 +2690,24 @@ namespace tsg
                 cold.up_data,   cold.up_type,   cold.up_ne0,   cold.up_ne1,   cold.up_bytes,
                 cold.down_data, cold.down_type, cold.down_ne0, cold.down_ne1, cold.down_bytes,
                 cold.gate_bias, cold.up_bias, cold.down_bias,
-                cold.activation, cold.oai_alpha, cold.oai_limit, allow_device_stream);
+                cold.activation, cold.oai_alpha, cold.oai_limit, allow_device_stream, nullptr, cold.expert_scales,
+                cold.q8_nvfp4_activations);
             if (ok) host_read_barrier();
             return ok;
         }
 
         ggml_backend_tensor_get(hm.moe_in, s_moe_in.data(), 0, act_count * sizeof(float));
         ggml_backend_tensor_get(hm.weights, s_weights.data(), 0, route_count * sizeof(float));
+        // The one-projection relu(up)^2 experts' per-route up scales: only the general host evaluation applies them (the
+        // decode kernels take activations 0 and 2, so they decline these segments).
+        static thread_local std::vector<float> s_up_scales;
+        const float* up_scales = nullptr;
+        if (hm.up_scales != nullptr)
+        {
+            s_up_scales.resize(route_count);
+            ggml_backend_tensor_get(hm.up_scales, s_up_scales.data(), 0, route_count * sizeof(float));
+            up_scales = s_up_scales.data();
+        }
 
         if (staged != nullptr)
         {
@@ -2680,11 +2716,12 @@ namespace tsg
             staged->weights = s_weights.data();
         }
 
-        if (host_moe_decode_experts(hm, s_moe_in.data(), s_ids.data(), s_weights.data(), out.data()))
+        if (host_moe_decode_experts(hm, s_moe_in.data(), s_ids.data(), s_weights.data(), out.data(), nullptr, up_scales))
             return true;
         if (hm.independent_decode_rows && hm.seq_len > 1)
         {
-            if (host_moe_decode_experts_rows(hm, s_moe_in.data(), s_ids.data(), s_weights.data(), out.data()))
+            if (host_moe_decode_experts_rows(hm, s_moe_in.data(), s_ids.data(), s_weights.data(), out.data(), nullptr, nullptr,
+                    up_scales))
                 return true;
             // Concurrent decode rows have independent routing and must retain
             // the solo expert dot products. A multi-token prefill kernel can
@@ -2695,7 +2732,8 @@ namespace tsg
             for (int i = 0; i < hm.seq_len; ++i)
                 if (!host_moe_decode_experts(row, s_moe_in.data() + (size_t)i * hm.hidden,
                     s_ids.data() + (size_t)i * hm.n_used, s_weights.data() + (size_t)i * hm.n_used,
-                    out.data() + (size_t)i * hm.hidden)) { all_rows = false; break; }
+                    out.data() + (size_t)i * hm.hidden, nullptr,
+                    up_scales != nullptr ? up_scales + (size_t)i * hm.n_used : nullptr)) { all_rows = false; break; }
             if (all_rows) return true;
         }
 
@@ -2709,7 +2747,7 @@ namespace tsg
             hm.down_data, hm.down_type, hm.down_ne0, hm.down_ne1, hm.down_bytes,
             hm.gate_bias, hm.up_bias, hm.down_bias,
             hm.activation, hm.oai_alpha, hm.oai_limit,
-            allow_device_stream);
+            allow_device_stream, up_scales, hm.expert_scales, hm.q8_nvfp4_activations);
         // A batch that took the device stream publishes its result through
         // finalize_compute_with_download, which on Metal with async compute only
         // QUEUES a blit into `out`. The seam reads `out` as soon as this returns
@@ -2737,7 +2775,7 @@ namespace tsg
         if (stream_from <= 0 || hm.seq_len < stream_from) return false;
         if (hm.hot_tier != nullptr || hm.verify_gpu != nullptr || hm.tp_reduced != 0 || hm.activation != 0
             || hm.swiglu_limit > 0.0f || hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr
-            || hm.down_bias != nullptr)
+            || hm.down_bias != nullptr || hm.has_expert_scales())
             return false;
         const std::int64_t T = hm.seq_len, acts = static_cast<std::int64_t>(hm.hidden) * T;
         const std::int64_t routes = static_cast<std::int64_t>(hm.n_used) * T;
@@ -3340,7 +3378,6 @@ extern "C"
     //                          1 = swiglu_oai (gpt-oss clamped variant). Uses
     //                              oai_alpha and oai_limit.
     //                          2 = gelu(gate) * up (Gemma 4 MoE GEGLU split).
-    //                          3 = relu(up)^2 (Nemotron-H MoE).
     TSG_EXPORT int TSGgml_MoEFFNPrefillSwiGLUQuantF32(
         float* hidden_in,
         float* hidden_out,
@@ -3416,126 +3453,4 @@ extern "C"
         catch (...) { set_last_error("Unknown error in Muse Spark MoE."); return 0; }
     }
 
-    // TSGgml_MoEFFNPrefillSwiGLUQuantF32 plus route_up_scales: f32 [seq_len, n_used],
-    // one multiplier per route on the single ReLU-squared projection, applied to the
-    // matmul output before the activation (MoEFFNGraphParams::route_up_scales).
-    // Nemotron's NVFP4 experts need it: their per-expert scale2 must be applied
-    // before the squaring. A separate ABI keeps every existing caller unchanged.
-    TSG_EXPORT int TSGgml_MoEFFNPrefillRouteScaledF32(
-        float* hidden_in, float* hidden_out, int seq_len, int hidden_dim, int n_ff,
-        int num_experts, int n_used, const std::int32_t* selected_experts, const float* routing_weights,
-        void* gate_data, int gate_type, std::int64_t gate_ne0, std::int64_t gate_ne1, std::int64_t gate_total_bytes,
-        void* up_data, int up_type, std::int64_t up_ne0, std::int64_t up_ne1, std::int64_t up_total_bytes,
-        void* down_data, int down_type, std::int64_t down_ne0, std::int64_t down_ne1, std::int64_t down_total_bytes,
-        const float* gate_bias, const float* up_bias, const float* down_bias,
-        int activation_type, float oai_alpha, float oai_limit, int run_on_cpu,
-        const float* route_up_scales)
-    {
-        try
-        {
-            if (route_up_scales == nullptr)
-            {
-                set_last_error("MoE prefill: route_up_scales is required by this entry point.");
-                return 0;
-            }
-            return moe_ffn_prefill_swiglu_quant_f32_impl(
-                hidden_in, hidden_out, seq_len, hidden_dim, n_ff,
-                num_experts, n_used, selected_experts, routing_weights,
-                gate_data, gate_type, gate_ne0, gate_ne1, gate_total_bytes,
-                up_data, up_type, up_ne0, up_ne1, up_total_bytes,
-                down_data, down_type, down_ne0, down_ne1, down_total_bytes,
-                gate_bias, up_bias, down_bias, activation_type, oai_alpha, oai_limit,
-                run_on_cpu, nullptr, 1e-8f, route_up_scales);
-        }
-        catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
-        catch (...) { set_last_error("Unknown error in route-scaled MoE prefill."); return 0; }
-    }
-
-    // Gemma 4 MoE residual-fused GEGLU kernel.
-    //
-    // Computes the standard MoE FFN body PLUS the post_ffw_norm_2 RMSNorm
-    // (with weighted scale post_norm_w) PLUS the residual add into the
-    // dense-FFN-output buffer in a SINGLE GGML graph dispatch:
-    //
-    //   moe_out      = moe_ffn(hidden_in, gate, up, down, ids, weights)   [batched mul_mat_id]
-    //   moe_normed   = rms_norm(moe_out, eps) * post_norm_w
-    //   residual_in_out += moe_normed                                     [in-place residual]
-    //
-    // Saves two device dispatches per MoE layer (the standalone RMSNorm and
-    // the standalone Add) versus the previous TryMoEFusedGEGLU + RMSNorm +
-    // Add sequence in C#. Mirrors the analogous Qwen 3.5 single-token kernel
-    // TSGgml_MoEExpertsSwiGLUResidual which folds the routed-expert + shared-
-    // expert + residual into one graph submission.
-    //
-    // hidden_in (in):           [seq_len, hidden_dim] F32 contiguous - the MoE
-    //                           input (pre_ffw_norm_2 output of the residual
-    //                           stream in Gemma 4 MoE layers).
-    // residual_in_out (in/out): [seq_len, hidden_dim] F32 contiguous - the
-    //                           dense FFN output that the kernel adds the
-    //                           normed MoE result to. The kernel writes the
-    //                           sum back over the same buffer.
-    // post_norm_w (in):         [hidden_dim] F32 - the post_ffw_norm_2.weight
-    //                           tensor.
-    // post_norm_eps:            RMSNorm epsilon (ModelConfig.Eps in C#).
-    // selected_experts:         i32 [seq_len, n_used] in row-major layout.
-    // routing_weights:          f32 [seq_len, n_used] in row-major layout.
-    //                           Per-expert post-down scales (Gemma 4's
-    //                           ffn_down_exps.scale) must be folded into
-    //                           these by the caller before the call.
-    // gate / up / down weights: per-expert stacked quantized blocks, identical
-    //                           layout to TSGgml_MoEFFNPrefillSwiGLUQuantF32.
-    //                           up_data == nullptr signals a fused gate_up
-    //                           weight (gate_ne1 = 2 * n_ff) - the kernel
-    //                           splits internally.
-    // activation_type:          MoE GLU activation. For Gemma 4 MoE this is
-    //                           always 2 (GEGLU split = gelu(gate) * up); the
-    //                           parameter is passed through for symmetry with
-    //                           the standalone kernel and to leave room for
-    //                           future variants without an ABI change.
-    TSG_EXPORT int TSGgml_Gemma4MoEGEGLUResidualF32(
-        float* hidden_in,
-        float* residual_in_out,
-        const float* post_norm_w,
-        float post_norm_eps,
-        int seq_len,
-        int hidden_dim,
-        int n_ff,
-        int num_experts,
-        int n_used,
-        const std::int32_t* selected_experts,
-        const float* routing_weights,
-        void* gate_data, int gate_type, std::int64_t gate_ne0, std::int64_t gate_ne1, std::int64_t gate_total_bytes,
-        void* up_data,   int up_type,   std::int64_t up_ne0,   std::int64_t up_ne1,   std::int64_t up_total_bytes,
-        void* down_data, int down_type, std::int64_t down_ne0, std::int64_t down_ne1, std::int64_t down_total_bytes,
-        const float* gate_bias,
-        const float* up_bias,
-        const float* down_bias,
-        int activation_type,
-        float oai_alpha,
-        float oai_limit,
-        int run_on_cpu)
-    {
-        try
-        {
-            return gemma4_moe_geglu_residual_f32_impl(
-                hidden_in, residual_in_out, post_norm_w, post_norm_eps,
-                seq_len, hidden_dim, n_ff,
-                num_experts, n_used, selected_experts, routing_weights,
-                gate_data, gate_type, gate_ne0, gate_ne1, gate_total_bytes,
-                up_data,   up_type,   up_ne0,   up_ne1,   up_total_bytes,
-                down_data, down_type, down_ne0, down_ne1, down_total_bytes,
-                gate_bias, up_bias, down_bias,
-                activation_type, oai_alpha, oai_limit, run_on_cpu);
-        }
-        catch (const std::exception& ex)
-        {
-            set_last_error(ex.what());
-            return 0;
-        }
-        catch (...)
-        {
-            set_last_error("Unknown error in Gemma 4 MoE GEGLU residual kernel.");
-            return 0;
-        }
-    }
 }

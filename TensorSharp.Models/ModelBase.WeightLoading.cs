@@ -452,20 +452,43 @@ namespace TensorSharp.Models
                     mappedHostViews++;
             }
 
+            // Routed-expert stacks in one of MLX's own layouts, on a model whose tensor executor runs its experts from the
+            // stack (PreloadsExpertStacksOnMlx): ONE device copy of each stack, made here in place of its members' copies. A
+            // decode row's gathered products and a prompt's per-expert slices read it; the members' host views are released.
+            var expertStacks = new List<(StackedExpertWeights Stack, QuantizedWeight[] Members)>();
+            var servedByStack = new HashSet<string>(StringComparer.Ordinal);
+            if (!offloadEnabled && PreloadsExpertStacksOnMlx)
+            {
+                foreach (var (stackName, stacked) in _stackedExpertWeights)
+                {
+                    if (!MlxQuantizedOps.IsStackedExpertFormat(stacked.GgmlType)) continue;
+                    string baseName = stackName.EndsWith(".weight", StringComparison.Ordinal) ? stackName[..^7] : stackName;
+                    var members = new QuantizedWeight[stacked.NumExperts];
+                    bool all = true;
+                    for (int e = 0; e < members.Length && all; e++)
+                    {
+                        string memberName = $"{baseName}.{e}.weight";
+                        all = _quantWeights.TryGetValue(memberName, out members[e]) && members[e].HasHostData
+                            && ShouldPreloadMlxQuantWeightToDevice(memberName, members[e]);
+                    }
+                    if (!all) continue;
+                    expertStacks.Add((stacked, members));
+                    for (int e = 0; e < members.Length; e++) servedByStack.Add($"{baseName}.{e}.weight");
+                }
+            }
+
             foreach (var kv in _quantWeights)
             {
                 string weightName = kv.Key;
                 QuantizedWeight qw = kv.Value;
-                if (!qw.HasHostData)
+                if (!qw.HasHostData || servedByStack.Contains(weightName))
                     continue;
 
-                // Skip weights the model serves device-resident by another route
-                // (e.g. MoE per-expert views covered by a stacked-experts MLX
-                // weight built for mlx_gather_qmm). Preloading them here would
-                // put a second, redundant copy of every expert byte in unified
-                // memory. The host view is left intact so the per-expert
-                // fallback can still lazily upload on first use if the batched
-                // path ever refuses at runtime.
+                // Skip weights the model keeps off the device or serves by another
+                // route (e.g. the routed experts of a host-offloaded layer).
+                // Preloading them here would put a second, redundant copy of the
+                // bytes in unified memory. The host view is left intact so a
+                // per-op path can still lazily upload them on first use.
                 if (!ShouldPreloadMlxQuantWeightToDevice(weightName, qw))
                     continue;
 
@@ -571,6 +594,26 @@ namespace TensorSharp.Models
                 }
             }
 
+            var repackedStacks = new HashSet<StackedExpertWeights>();
+            foreach (var (stacked, members) in expertStacks)
+            {
+                MlxQuantizedOps.PreloadQuantizedWeight(mlxAllocator, stacked.CacheKey, stacked.Data, stacked.GgmlType,
+                    stacked.PerExpertNe0, stacked.PerExpertNe1 * stacked.NumExperts, stacked.TotalRawBytes);
+                if (MlxQuantizedOps.PreloadDuplicatesHostMemory(stacked.GgmlType, stacked.TotalRawBytes))
+                    repackedStacks.Add(stacked);
+                preloadedBytes += stacked.TotalRawBytes;
+                preloadedCount++;
+                foreach (QuantizedWeight member in members)
+                {
+                    bool wasMappedView = member.HasExternalHostView;
+                    member.ReleaseHostData();
+                    if (wasMappedView)
+                        mappedHostViews--;
+                }
+            }
+            if (expertStacks.Count > 0)
+                Console.WriteLine($"  MLX routed experts: {expertStacks.Count} stacks device-resident as one copy each (gathered decode products).");
+
             // Stacked-experts views are lazily uploaded by the batched-MoE matmul
             // path (no explicit preload). Register them as offloadable so any
             // repack-kernel batched-MoE uploads are governed by the LRU. For
@@ -580,7 +623,7 @@ namespace TensorSharp.Models
             if (offloadEnabled)
             {
                 foreach (var stacked in _stackedExpertWeights.Values)
-                    MoeExpertOffload.RegisterOffloadable(stacked.Data);
+                    MoeExpertOffload.RegisterOffloadable(stacked.CacheKey);
             }
 
             if (regroupedQ6KCount > 0)
@@ -615,24 +658,23 @@ namespace TensorSharp.Models
                 // into device buffers had their pages released above, and locking
                 // the whole file would fault them back in and wire them twice.
                 var retained = new List<(IntPtr, long)>();
-                foreach (QuantizedWeight weight in _quantWeights.Values)
+                foreach (var (name, weight) in _quantWeights)
                 {
-                    if (weight.HasExternalHostView)
+                    if (weight.HasExternalHostView && !IsHostOnlyWeight(name))
                         retained.Add((weight.Data, weight.RawBytes));
                 }
                 foreach (StackedExpertWeights stacked in _stackedExpertWeights.Values)
                 {
-                    if (stacked.IsExternalView)
+                    if (stacked.IsExternalView && !repackedStacks.Contains(stacked))
                         retained.Add((stacked.Data, stacked.TotalRawBytes));
                 }
-                bool locked = _gguf.TryLockRanges(retained);
-                if (locked)
+                if (retained.Count > 0 && _gguf.TryLockRanges(retained))
                 {
                     Console.WriteLine(
                         $"  GGUF mmap pinned via mlock: {_gguf.LockedRangeBytes / 1024 / 1024} MB still read from the file " +
                         "(set TS_MLX_MLOCK_GGUF=0 to disable).");
                 }
-                else
+                else if (retained.Count > 0)
                 {
                     Console.WriteLine(
                         $"  GGUF mlock failed (errno={_gguf.LastLockError}); inference may swap under memory pressure. " +
@@ -753,11 +795,11 @@ namespace TensorSharp.Models
         /// </summary>
         private void EnableHostExpertIoForCpuMoe()
         {
-            if (!MoeCpuOffloadConfig.IsEnabled || _gguf == null || _hostExpertIoBases != null)
+            if (!MoeOffload.IsEnabled || _gguf == null || _hostExpertIoBases != null)
                 return;
             long hostBytes = 0;
             foreach (var kv in _stackedExpertWeights)
-                if (MoeCpuOffloadConfig.IsOffloadedExpertWeightName(kv.Key))
+                if (MoeOffload.IsOffloadedExpertWeightName(kv.Key))
                     hostBytes += kv.Value.TotalRawBytes;
             if (hostBytes <= 0)
                 return;
@@ -771,7 +813,7 @@ namespace TensorSharp.Models
                 long reserve = Math.Max(8L << 30, ram / 6);
                 long modelBytes = 0;
                 foreach (string f in _gguf.FilePaths)
-                    try { modelBytes += new System.IO.FileInfo(f).Length; } catch (System.IO.IOException) { }
+                    try { modelBytes += TensorSharp.Runtime.ModelFileLength.Of(f); } catch (System.IO.IOException) { }
                 if (ram <= 0 || modelBytes <= ram - reserve)
                     return;                                   // fits: the page cache serves it
                 budget = Math.Min(hostBytes, Math.Max(0, (ram - reserve - (modelBytes - hostBytes)) / 4 * 3));
@@ -850,29 +892,39 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
-        /// Refuse, before uploading any of them, quantized weights that cannot fit the device's
-        /// free memory. The direct cuda backend keeps the whole model on one device: GLM-5.3-Flash
-        /// (~180 GB) on a 45 GB A40 uploaded for minutes and then aborted the process on a CUDA
-        /// out-of-memory with a core dump. Only the weights are counted, so a model that could fit
-        /// is never refused here; a later out-of-memory stays the genuine error it is.
+        /// Refuse, before uploading any of them, quantized weights that cannot fit their devices' free memory: each device
+        /// is asked for its own share (one device holds the whole model; a layer split's GPUs each hold their layers',
+        /// AllocatorForWeight). GLM-5.3-Flash (~180 GB) on a 45 GB A40 uploaded for minutes and then aborted the process on
+        /// a CUDA out-of-memory with a core dump. Only the weights are counted, so a model that could fit is never refused
+        /// here; a later out-of-memory stays the genuine error it is. Every weight used to be counted against the first
+        /// device, so a layer split of a model no one GPU holds (Qwen3.8-Flash-Next's 35 GB of weights over two 24 GB GPUs)
+        /// was refused.
         /// </summary>
         private void RefuseQuantizedWeightsThatCannotFit(CudaAllocator allocator)
         {
             // What the preload uploads: a model that leaves weights in host memory (planned expert offload) is not
             // refused for them.
-            long needed = 0;
+            var needed = new Dictionary<CudaAllocator, long>();
             foreach (var (name, qw) in _quantWeights)
                 if (qw.HasHostData && CudaQuantizedOps.SupportsQuantizedType(qw.GgmlType) && ShouldPreloadDirectCudaWeight(name))
-                    needed += qw.RawBytes;
-            long free, total;
-            try { (free, total) = allocator.GetMemoryInfo(); }
-            catch (Exception) { return; }   // unknown: the upload itself decides
-            if (needed <= free)
-                return;
-            throw new ModelLoadRefusedException(
-                $"the model's quantized weights need {needed >> 20} MiB of device memory and the CUDA device has " +
-                $"{free >> 20} MiB free of {total >> 20} MiB. The cuda backend keeps the whole model on one device; " +
-                "use --backend ggml_cuda (with --layer-split N or --tp N for several GPUs) or a smaller quantization.");
+                {
+                    CudaAllocator owner = AllocatorForWeight(name) as CudaAllocator ?? allocator;
+                    needed[owner] = needed.GetValueOrDefault(owner) + qw.RawBytes;
+                }
+            foreach (var (owner, bytes) in needed)
+            {
+                long free, total;
+                try { (free, total) = owner.GetMemoryInfo(); }
+                catch (Exception) { continue; }   // unknown: the upload itself decides
+                if (bytes <= free)
+                    continue;
+                throw new ModelLoadRefusedException(
+                    $"the model's quantized weights need {bytes >> 20} MiB of CUDA device {owner.DeviceId}'s memory and it has " +
+                    $"{free >> 20} MiB free of {total >> 20} MiB" +
+                    (needed.Count == 1 ? ". The cuda backend keeps the whole model on that device; use --layer-split N or --tp N " +
+                        "for several GPUs, " : "; ") +
+                    "use --backend ggml_cuda or a smaller quantization.");
+            }
         }
 
         // TS_GGML_RETAIN_HOST_WEIGHTS=1 keeps every quantized weight's host copy
@@ -915,20 +967,28 @@ namespace TensorSharp.Models
         protected virtual bool ShouldPreloadDirectCudaWeight(string weightName) => true;
 
         protected virtual bool ShouldPreloadCudaQuantWeightToDevice(string weightName)
-            => !MoeCpuOffloadConfig.IsOffloadedExpertWeightName(weightName);
+            => !MoeOffload.IsOffloadedExpertWeightName(weightName);
 
         /// <summary>
         /// Per-weight veto for the eager MLX quantized preload
         /// (<see cref="PrepareMlxQuantizedWeightsForInference"/>). Models whose
-        /// MLX forward serves a weight device-resident by another route (e.g.
-        /// routed experts through a stacked-experts <c>mlx_gather_qmm</c>
-        /// weight) override this to return false for those names, avoiding a
-        /// second full copy of the bytes in unified memory. Skipped weights
+        /// MLX forward keeps a weight off the device or serves it by another route
+        /// (e.g. the routed experts of a host-offloaded layer) override this to
+        /// return false for those names, avoiding a second full copy of the
+        /// bytes in unified memory. Skipped weights
         /// keep their host data, so any per-op fallback still lazily uploads
         /// them on first use.
         /// </summary>
         protected virtual bool ShouldPreloadMlxQuantWeightToDevice(string weightName, QuantizedWeight weight)
-            => true;
+            => !IsHostOnlyWeight(weightName);
+
+        /// <summary>A weight the host reads on demand without binding it to an accelerator.</summary>
+        protected virtual bool IsHostOnlyWeight(string name) => false;
+
+        /// <summary>Whether this model's MLX execution runs routed experts in MLX's own quantized layouts from one device copy
+        /// of each stack (the shared runtime's tensor executor: gathered decode products, a prompt's per-expert slices), so the
+        /// loader preloads the stacks in place of their members. Default: no (the members' own copies).</summary>
+        protected virtual bool PreloadsExpertStacksOnMlx => false;
 
         protected bool CanUseGgmlQuantizedGetRows(int ggmlType)
         {
@@ -1132,9 +1192,9 @@ namespace TensorSharp.Models
             if (_backend != BackendType.Mlx)
                 return false;
 
-            foreach (QuantizedWeight weight in _quantWeights.Values)
+            foreach (var (name, weight) in _quantWeights)
             {
-                if (!MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
+                if (!IsHostOnlyWeight(name) && !MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
                     return true;
             }
 
@@ -1147,9 +1207,9 @@ namespace TensorSharp.Models
                 return 0;
 
             long bytes = 0;
-            foreach (QuantizedWeight weight in _quantWeights.Values)
+            foreach (var (name, weight) in _quantWeights)
             {
-                if (!MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
+                if (!IsHostOnlyWeight(name) && !MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
                     bytes += weight.RawBytes;
             }
 
@@ -1162,9 +1222,9 @@ namespace TensorSharp.Models
                 return 0;
 
             long bytes = 0;
-            foreach (QuantizedWeight weight in _quantWeights.Values)
+            foreach (var (name, weight) in _quantWeights)
             {
-                if (MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
+                if (ShouldPreloadMlxQuantWeightToDevice(name, weight) && MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
                     bytes += weight.RawBytes;
             }
 

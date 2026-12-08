@@ -67,8 +67,10 @@ namespace TensorSharp.Cuda
         [RegisterOpStorageType("abs", typeof(CudaStorage))]
         public static Tensor Abs(Tensor result, Tensor src) => Unary("abs", result, src);
 
+        /// <summary>-x as x * -1 on the device's scalar kernel (the same value for every number; there is no negation kernel,
+        /// and the element-by-element host fallback took a device round trip a call).</summary>
         [RegisterOpStorageType("neg", typeof(CudaStorage))]
-        public static Tensor Neg(Tensor result, Tensor src) => Unary("neg", result, src);
+        public static Tensor Neg(Tensor result, Tensor src) => Scalar("mulv", result, src, -1f, CudaScalarOp.Mul);
 
         [RegisterOpStorageType("sign", typeof(CudaStorage))]
         public static Tensor Sign(Tensor result, Tensor src) => Unary("sign", result, src);
@@ -387,6 +389,27 @@ namespace TensorSharp.Cuda
                 return writeTarget;
 
             return CudaCpuFallback.InvokeTensor("rope", writeTarget, writeTarget, src, seqLen, rowOffset);
+        }
+
+        [RegisterOpStorageType("cumsum", typeof(CudaStorage))]
+        public static Tensor CumSum(Tensor result, Tensor src)
+        {
+            // No device kernel: nothing on the direct CUDA backend runs a scan on its hot path (DiffusionGemma samples on
+            // the host there, as it always has), so the host copy keeps the op correct for any graph that uses it.
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, src, true, src.Sizes);
+            return CudaCpuFallback.InvokeTensor("cumsum", writeTarget, writeTarget, src);
+        }
+
+        [RegisterOpStorageType("rope_ex_ff", typeof(CudaStorage))]
+        public static Tensor RoPEExFactors(Tensor result, Tensor src, Tensor positions, Tensor freqFactors, int ropeDim, int mode,
+            int originalContextLength, float freqBase, float freqScale, float extFactor, float attnFactor, float betaFast, float betaSlow)
+        {
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, src, true, src.Sizes);
+            if (CudaKernelOps.TryRoPEExFactors(writeTarget, src, positions, freqFactors, ropeDim, mode, originalContextLength,
+                    freqBase, freqScale, extFactor, attnFactor, betaFast, betaSlow))
+                return writeTarget;
+            return CudaCpuFallback.InvokeTensor("rope_ex_ff", writeTarget, writeTarget, src, positions, freqFactors, ropeDim, mode,
+                originalContextLength, freqBase, freqScale, extFactor, attnFactor, betaFast, betaSlow);
         }
 
         [RegisterOpStorageType("rope_ex", typeof(CudaStorage))]

@@ -20,6 +20,7 @@ public sealed class CatalogTests
             "lfm3-omni-2b-q4km",
             "qwen3.8-27b-iq3xxs",
             "muse-glimmer-30b-q4kxl",
+            "qwen4-35b-a3b-q4kxl",
             "qwen3.8-flash-next-gsq-q2-0",
             "qwen3.8-flash-next-q2kxl",
             "qwen3.8-flash-next-iq1m",
@@ -81,7 +82,8 @@ public sealed class CatalogTests
                 else
                 {
                     Assert.StartsWith("https://huggingface.co/", f.Url);
-                    Assert.Matches(@"/resolve/(main|[0-9a-f]{40})/[^\s]+$", f.Url);
+                    // A commit, never a branch (EveryDownloadIsPinnedToACommit).
+                    Assert.Matches(@"/resolve/[0-9a-f]{12,40}/[^\s]+$", f.Url);
                 }
                 // A size read from a pointer file (~130 bytes) instead of the object is the
                 // mistake this catches. Loose tokenizer files are genuinely small - MiniMax-H3's
@@ -113,6 +115,85 @@ public sealed class CatalogTests
             Assert.NotEmpty(m.License);
         }
     }
+
+    /// <summary>
+    /// Every Hugging Face URL of both catalogs (each model's files, companions and drafters, each LoRA plug-in's
+    /// files, and the license pages shown before a download) names a commit, never a branch. A branch moves under
+    /// the hash the catalog verifies: ggml-org re-uploaded the Gemma 4 E2B and E4B files on 2026-11-08 and
+    /// 2026-11-12, and from then on a fresh install of those entries from <c>resolve/main</c> got other bytes and
+    /// failed its sha256 check.
+    /// </summary>
+    [Fact]
+    public void EveryDownloadIsPinnedToACommit()
+    {
+        var urls = new List<(string Owner, string Url)>();
+        foreach (CatalogModel m in ModelCatalog.BuiltIn)
+        {
+            urls.AddRange(m.Files.Where(f => f.Url.Length > 0).Select(f => ($"{m.Id}/{f.FileName}", f.Url)));
+            if (m.LicenseTerms is { } terms)
+                urls.Add(($"{m.Id} license", terms.Url));
+        }
+        foreach (CatalogLora lora in LoraCatalog.BuiltIn)
+        {
+            urls.AddRange(lora.Files.Select(f => ($"lora {lora.Id}/{f.FileName}", f.Url)));
+            if (lora.LicenseTerms is { } terms)
+                urls.Add(($"lora {lora.Id} license", terms.Url));
+        }
+
+        // Both catalogs are walked: a phone entry's weights, a desktop entry's later shard, and a plug-in.
+        Assert.Contains(urls, u => u.Owner == "gemma-4-e2b-q8/gemma-4-E2B-it-Q8_0.gguf");
+        Assert.Contains(urls, u => u.Owner == "qwen3.8-flash-next-iq1m/Qwen3.8-Flash-Next-UD-IQ1_M-00003-of-00003.gguf");
+        Assert.Contains(urls, u => u.Owner.StartsWith("lora ", StringComparison.Ordinal));
+        string[] unpinned = urls.Where(u => !IsPinnedHuggingFaceUrl(u.Url)).Select(u => $"{u.Owner}: {u.Url}").ToArray();
+        Assert.True(unpinned.Length == 0, "not pinned to a commit:\n" + string.Join("\n", unpinned));
+    }
+
+    /// <summary>
+    /// The catalog's source names no branch either, in a URL no entry lists today (a helper, a constant), where
+    /// <see cref="EveryDownloadIsPinnedToACommit"/> cannot see it. An interpolated revision is checked there.
+    /// </summary>
+    [Fact]
+    public void CatalogSourceNamesNoBranch()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "TensorSharp.slnx"))) directory = directory.Parent;
+        Assert.NotNull(directory);
+        string catalog = Path.Combine(directory!.FullName, "TensorAgent", "src", "TensorAgent.Core", "Catalog");
+        string[] sources = Directory.GetFiles(catalog, "*.cs");
+        Assert.Contains(sources, s => Path.GetFileName(s) == "ModelCatalog.cs");
+
+        var unpinned = new List<string>();
+        foreach (string source in sources)
+        {
+            foreach (Match m in Regex.Matches(File.ReadAllText(source), @"huggingface\.co/[^\s""]*?/(?:resolve|blob)/(?<rev>[^/\s""]+)/"))
+            {
+                string rev = m.Groups["rev"].Value;
+                if (!rev.StartsWith('{') && !Regex.IsMatch(rev, "^[0-9a-f]{12,40}$"))
+                    unpinned.Add($"{Path.GetFileName(source)}: {m.Value}");
+            }
+        }
+        Assert.True(unpinned.Count == 0, "not pinned to a commit:\n" + string.Join("\n", unpinned));
+    }
+
+    [Theory]
+    [InlineData("https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/6938c58e698502037401a5f19f6905f2fb2f7dee/gemma-4-E2B-it-Q8_0.gguf", true)]
+    [InlineData("https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/6938c58e6985/gemma-4-E2B-it-Q8_0.gguf", true)]
+    [InlineData("https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6/UD-IQ1_M/x.gguf", true)]
+    [InlineData("https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/8ced60068623def5b74b4d10558117cb61d6482d/LICENSE", true)]
+    [InlineData("https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q8_0.gguf", false)]
+    [InlineData("https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE", false)]
+    [InlineData("https://huggingface.co/unsloth/MiniMax-H3-GGUF/resolve/refs%2Fpr%2F7/vae/x.safetensors", false)]
+    [InlineData("https://huggingface.co/o/r/resolve/v1.0/x.gguf", false)]
+    // A short id below 12 digits can become ambiguous as a repository grows; commit ids are lower-case hex.
+    [InlineData("https://huggingface.co/o/r/resolve/6938c58e698/x.gguf", false)]
+    [InlineData("https://huggingface.co/o/r/resolve/6938C58E698502037401A5F19F6905F2FB2F7DEE/x.gguf", false)]
+    [InlineData("https://huggingface.co/o/r/resolve/6938c58e698502037401a5f19f6905f2fb2f7dee/", false)]
+    [InlineData("https://example.com/o/r/resolve/6938c58e698502037401a5f19f6905f2fb2f7dee/x.gguf", false)]
+    public void APinIsACommitNeverABranch(string url, bool pinned) => Assert.Equal(pinned, IsPinnedHuggingFaceUrl(url));
+
+    /// <summary>A Hugging Face file URL at a commit: 12 to 40 lower-case hex digits, as a commit id is written.</summary>
+    private static bool IsPinnedHuggingFaceUrl(string url) =>
+        Regex.IsMatch(url, @"^https://huggingface\.co/[^/\s]+/[^/\s]+/(?:resolve|blob)/[0-9a-f]{12,40}/[^\s]+$");
 
     [Fact]
     public void ProjectorsAreDistinctFromWeights()
@@ -233,6 +314,7 @@ public sealed class CatalogTests
     {
         "qwen3.8-27b-iq3xxs",
         "muse-glimmer-30b-q4kxl",
+        "qwen4-35b-a3b-q4kxl",
         "qwen3.8-flash-next-gsq-q2-0",
         "qwen3.8-flash-next-q2kxl",
         "qwen3.8-flash-next-iq1m",
@@ -275,6 +357,7 @@ public sealed class CatalogTests
     [InlineData("qwen3.8-flash-next-gsq-q2-0", 48)]
     [InlineData("qwen3.8-flash-next-q2kxl", 48)]
     [InlineData("qwen3.8-flash-next-iq1m", 32)]
+    [InlineData("qwen4-35b-a3b-q4kxl", 48)]
     public void TheDesktopTiersHoldTheModelsNoPhoneCanRunWell(string id, int tier)
     {
         CatalogModel model = Assert.IsType<CatalogModel>(ModelCatalog.Find(id));
@@ -302,6 +385,7 @@ public sealed class CatalogTests
             ["qwen3.8-flash-next-gsq-q2-0"] = 48,
             ["qwen3.8-flash-next-q2kxl"] = 48,
             ["qwen3.8-flash-next-iq1m"] = 32,
+            ["qwen4-35b-a3b-q4kxl"] = 48,
         };
         foreach (CatalogModel m in ModelCatalog.BuiltIn.Where(m => m.WeightsPagedFromDiskBytes != 0))
         {
@@ -357,7 +441,8 @@ public sealed class CatalogTests
         ["qwen-image-2.1-turbo-q5ks"] = (4.50, 14.43, "an edit at 1248x832, 8 steps (maximum CLI peak footprint of two runs)"),
         ["qwen-image-2.1-turbo-q8-0"] = (7.64, 15.14, "an edit at 1248x832, 8 steps (maximum CLI peak footprint of two runs)"),
         // The largest stage is the 18.2 GB text encoder: the denoiser and the VAEs kept from the
-        // previous clip are taken off the device before it runs (MiniMaxH3Pipeline), and wired
+        // previous clip are taken off the device before it runs (on ggml_metal each of them releases
+        // after its phase on the diffusion runtime's video pipeline), and wired
         // memory peaked at 20 GB with the decode (denoiser + video VAE) on top of the system's.
         // A photo (keyframe or reference) is what takes the footprint to its highest: the
         // video VAE's encoder converts its kernels to F32 in managed memory.
@@ -381,6 +466,10 @@ public sealed class CatalogTests
         // chat-e2e.py's text scenarios (fact, follow, newchat, long, think, tool) in three runs, less the 24.1-26.0 GB
         // of expert slots the engine copies into Metal memory, which are counted as resident weights with the dense ones.
         ["qwen3.8-flash-next-gsq-q2-0"] = (29.65, 7.0, "chat-e2e.py's text scenarios in the Mac app, phys_footprint_peak less the expert slots"),
+        // Measured 2026-12-04 in the Debug Mac app: the files are the trunk (shard 1), which loading prefaults and Metal
+        // keeps resident; the n-gram table (shard 2) is read row by row from the mapping. phys_footprint_peak over
+        // chat-e2e.py's seven scenarios with the projector, on the app's default q4_0 cache.
+        ["qwen4-35b-a3b-q4kxl"] = (24.72, 5.53, "chat-e2e.py's seven scenarios with the projector in the Mac app, phys_footprint_peak"),
     };
 
     // IQ1_M's 32 GB tier was validated on Windows with 16 GB CUDA VRAM and SSD paging.
@@ -420,6 +509,18 @@ public sealed class CatalogTests
         _ => tier * 1.073741824 * 0.75,
     };
 
+    /// <summary>
+    /// The n-gram table each Mac-measured entry that pages weights reads a few rows of per token, so none of it has to
+    /// stay cached: Qwen3.8 Flash Next's 28.8 GB table and Qwen4's 11.5 GB one (shard 2 of every Qwen4 GGUF, which pages
+    /// nothing else).
+    /// </summary>
+    private static readonly Dictionary<string, long> NgramTableBytes = new()
+    {
+        ["qwen3.8-flash-next-gsq-q2-0"] = 28_800_138_240,
+        ["qwen3.8-flash-next-q2kxl"] = 28_800_138_240,
+        ["qwen4-35b-a3b-q4kxl"] = 11_520_258_240,
+    };
+
     [Fact]
     public void EachDesktopEntryFitsItsTierBesideMacOS()
     {
@@ -438,7 +539,8 @@ public sealed class CatalogTests
                 Assert.Equal(model.ResidentWeightsBytes / 1e9, files, 2);
                 Assert.True(need <= model.MinDeviceMemoryGB,
                     $"{id} needs about {need:F1} GB resident ({how}) but is offered from {model.MinDeviceMemoryGB} GB");
-                double pagedExperts = (model.WeightsPagedFromDiskBytes - 28_800_138_240) / 1e9;
+                Assert.True(NgramTableBytes.TryGetValue(id, out long table), $"{id} names no n-gram table");
+                double pagedExperts = (model.WeightsPagedFromDiskBytes - table) / 1e9;
                 Assert.True(model.MinDeviceMemoryGB - need >= pagedExperts / 3,
                     $"{id} leaves {model.MinDeviceMemoryGB - need:F1} GB of page cache for {pagedExperts:F1} GB of paged experts");
                 Assert.Equal(tiers.Max(), model.MinDeviceMemoryGB);
@@ -546,7 +648,7 @@ public sealed class CatalogTests
     public void EveryDraftTuningHasTheDraftFileItWasMeasuredWithAndValuesTheEngineAccepts()
     {
         CatalogModel[] tuned = ModelCatalog.BuiltIn.Where(m => m.DraftTuning is not null).ToArray();
-        Assert.Equal(new[] { "qwen3.8-27b-iq3xxs" }, tuned.Select(m => m.Id));
+        Assert.Equal(new[] { "qwen3.8-27b-iq3xxs", "qwen4-35b-a3b-q4kxl" }, tuned.Select(m => m.Id));
         foreach (CatalogModel m in tuned)
         {
             Assert.Contains(m.Files, f => f.Role == CatalogFileRole.Draft);
@@ -766,6 +868,8 @@ public sealed class CatalogTests
         "lfm3-omni-2b-q4km",
         "minimax-h3-image-q4km",
         "minimax-h3-image-q8-0",
+        // Added 2026-12-04.
+        "qwen4-35b-a3b-q4kxl",
     };
 
     /// <summary>

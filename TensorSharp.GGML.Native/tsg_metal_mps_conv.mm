@@ -44,6 +44,11 @@
 #import <Metal/Metal.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-backend-impl.h"
+#include "ggml-metal.h"
+#include "ggml-metal/ggml-metal-device.h"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -88,6 +93,9 @@ struct MpsState
     // the convolution itself costs.
     id<MTLBuffer> bufX = nil, bufW = nil, bufY = nil;
     std::size_t capX = 0, capW = 0, capY = 0;
+
+    // The last convolution committed on ggml-metal's queue (tsg_mps_conv2d_tensors_queued).
+    id<MTLCommandBuffer> last = nil;
 };
 
 MpsState& state()
@@ -120,6 +128,49 @@ id<MTLBuffer> ensure_buffer(MpsState& s, id<MTLBuffer> __strong& buf, std::size_
     return buf;
 }
 
+// The compiled graph of one convolution shape (made on first use and kept).
+MpsState::Entry* graph_for(MpsState& s, int kw, int kh, int ic, int oc, int W, int H, int T, int stride, int pad, int wIsF16)
+{
+    MpsState::Key key{ kw, kh, ic, oc, stride, pad, W, H, T, wIsF16 };
+    auto it = s.cache.find(key);
+    if (it == s.cache.end())
+    {
+        MPSGraph* g = [MPSGraph new];
+        // ggml [W,H,C,T] == NCHW(T,C,H,W); ggml [KW,KH,IC,OC] == OIHW(OC,IC,KH,KW).
+        MPSShape* xs = @[ @(T), @(ic), @(H), @(W) ];
+        MPSShape* ws = @[ @(oc), @(ic), @(kh), @(kw) ];
+        MPSGraphTensor* xt = [g placeholderWithShape:xs dataType:MPSDataTypeFloat32 name:@"x"];
+        const MPSDataType wdt = wIsF16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
+        MPSGraphTensor* wt = [g placeholderWithShape:ws dataType:wdt name:@"w"];
+        MPSGraphConvolution2DOpDescriptor* d =
+            [MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:stride strideInY:stride
+                                                       dilationRateInX:1 dilationRateInY:1
+                                                                groups:1
+                                                           paddingLeft:pad paddingRight:pad
+                                                            paddingTop:pad paddingBottom:pad
+                                                          paddingStyle:MPSGraphPaddingStyleExplicit
+                                                            dataLayout:MPSGraphTensorNamedDataLayoutNCHW
+                                                         weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
+        if (d == nil) return nullptr;
+        // Match the precision ggml would have used for this node: an F16
+        // kernel means ggml lowered through an F16 im2col, so convolve in F16
+        // and hand back F32; an F32 kernel (Qwen-Image's VAE) stays F32
+        // end to end. Either way this is a drop-in for the node it replaces.
+        MPSGraphTensor* yt;
+        if (wIsF16)
+        {
+            MPSGraphTensor* xh = [g castTensor:xt toType:MPSDataTypeFloat16 name:@"xh"];
+            MPSGraphTensor* yh = [g convolution2DWithSourceTensor:xh weightsTensor:wt descriptor:d name:nil];
+            yt = [g castTensor:yh toType:MPSDataTypeFloat32 name:@"y"];
+        }
+        else
+        {
+            yt = [g convolution2DWithSourceTensor:xt weightsTensor:wt descriptor:d name:nil];
+        }
+        it = s.cache.emplace(key, MpsState::Entry{ g, xt, wt, yt }).first;
+    }
+    return &it->second;
+}
 } // namespace
 
 extern "C" {
@@ -163,45 +214,9 @@ bool tsg_mps_conv2d(
         std::memcpy(bx.contents, x, nx);
         std::memcpy(bw.contents, w, nw);
 
-        MpsState::Key key{ kw, kh, ic, oc, stride, pad, W, H, T, wIsF16 };
-        auto it = s.cache.find(key);
-        if (it == s.cache.end())
-        {
-            MPSGraph* g = [MPSGraph new];
-            // ggml [W,H,C,T] == NCHW(T,C,H,W); ggml [KW,KH,IC,OC] == OIHW(OC,IC,KH,KW).
-            MPSShape* xs = @[ @(T), @(ic), @(H), @(W) ];
-            MPSShape* ws = @[ @(oc), @(ic), @(kh), @(kw) ];
-            MPSGraphTensor* xt = [g placeholderWithShape:xs dataType:MPSDataTypeFloat32 name:@"x"];
-            const MPSDataType wdt = wIsF16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
-            MPSGraphTensor* wt = [g placeholderWithShape:ws dataType:wdt name:@"w"];
-            MPSGraphConvolution2DOpDescriptor* d =
-                [MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:stride strideInY:stride
-                                                           dilationRateInX:1 dilationRateInY:1
-                                                                    groups:1
-                                                               paddingLeft:pad paddingRight:pad
-                                                                paddingTop:pad paddingBottom:pad
-                                                              paddingStyle:MPSGraphPaddingStyleExplicit
-                                                                dataLayout:MPSGraphTensorNamedDataLayoutNCHW
-                                                             weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
-            if (d == nil) return false;
-            // Match the precision ggml would have used for this node: an F16
-            // kernel means ggml lowered through an F16 im2col, so convolve in F16
-            // and hand back F32; an F32 kernel (Qwen-Image's VAE) stays F32
-            // end to end. Either way this is a drop-in for the node it replaces.
-            MPSGraphTensor* yt;
-            if (wIsF16)
-            {
-                MPSGraphTensor* xh = [g castTensor:xt toType:MPSDataTypeFloat16 name:@"xh"];
-                MPSGraphTensor* yh = [g convolution2DWithSourceTensor:xh weightsTensor:wt descriptor:d name:nil];
-                yt = [g castTensor:yh toType:MPSDataTypeFloat32 name:@"y"];
-            }
-            else
-            {
-                yt = [g convolution2DWithSourceTensor:xt weightsTensor:wt descriptor:d name:nil];
-            }
-            it = s.cache.emplace(key, MpsState::Entry{ g, xt, wt, yt }).first;
-        }
-        MpsState::Entry& e = it->second;
+        MpsState::Entry* entry = graph_for(s, kw, kh, ic, oc, W, H, T, stride, pad, wIsF16);
+        if (entry == nullptr) return false;
+        MpsState::Entry& e = *entry;
 
         MPSGraphTensorData* xd = [[MPSGraphTensorData alloc] initWithMTLBuffer:bx
                                                                         shape:@[ @(T), @(ic), @(H), @(W) ]
@@ -222,6 +237,134 @@ bool tsg_mps_conv2d(
         std::memcpy(dst, by.contents, ny);
         return true;
     }
+}
+
+// The MTLBuffer and offset ggml-metal keeps `t` in, or false when it is not in one of the process backend's Metal
+// buffers (tsm_moe.mm reads tensors the same way, through ggml-metal's own header; ggml stays unchanged).
+static bool metal_buffer_of(ggml_backend_t backend, const ggml_tensor* t, ggml_metal_buffer_id& id)
+{
+    ggml_backend_buffer_t buffer = t->view_src != nullptr ? t->view_src->buffer : t->buffer;
+    if (backend == nullptr || buffer == nullptr || buffer->buft == nullptr) return false;
+    if (!ggml_backend_dev_supports_buft(ggml_backend_get_device(backend), buffer->buft)) return false;
+    id = ggml_metal_buffer_get_id(static_cast<ggml_metal_buffer_t>(buffer->context), t);
+    return id.metal != nullptr;
+}
+
+static MPSGraphTensorData* ndarray_data(id<MTLBuffer> buffer, std::size_t offset, MPSDataType type, NSArray<NSNumber*>* shape)
+    API_AVAILABLE(macos(13.0), ios(16.0))
+{
+    MPSNDArrayDescriptor* desc = [MPSNDArrayDescriptor descriptorWithDataType:type shape:shape];
+    if (desc == nil) return nil;
+    // ggml's rows are packed; an MPSNDArray pads its rows unless asked not to (and then reads past ggml's tensor).
+    desc.preferPackedRows = YES;
+    MPSNDArray* array = [[MPSNDArray alloc] initWithBuffer:buffer offset:offset descriptor:desc];
+    if (array == nil) return nil;
+    return [[MPSGraphTensorData alloc] initWithMPSNDArray:array];
+}
+
+// tsg_mps_conv2d on the operands where ggml-metal holds them: the kernel [KW,KH,IC,OC] (F16 or F32), the activation
+// [W,H,IC,T] F32 and the result [OW,OH,OC,T] F32 bound as MPSNDArrays over ggml's own buffers, so nothing is staged
+// through the host (a 256-pixel tile's first-level activation is 33.5 MB each way; staging cost more than its
+// convolution). The same compiled graph, so the same values as the staged path. The caller has synchronized ggml's
+// queue; the run waits for its own. False when an operand is not in a Metal buffer or the OS lacks MPSNDArray
+// offsets (the caller then stages).
+bool tsg_mps_conv2d_tensors(ggml_backend_t backend, const ggml_tensor* kern, const ggml_tensor* act, ggml_tensor* dst,
+                            int stride, int pad)
+{
+    if (@available(macOS 13.0, iOS 16.0, *))
+    {
+        if (kern == nullptr || act == nullptr || dst == nullptr) return false;
+        const bool f16 = kern->type == GGML_TYPE_F16;
+        const int kw = (int) kern->ne[0], kh = (int) kern->ne[1], ic = (int) kern->ne[2], oc = (int) kern->ne[3];
+        const int W = (int) act->ne[0], H = (int) act->ne[1], T = (int) act->ne[3];
+        const int OW = (int) dst->ne[0], OH = (int) dst->ne[1];
+        ggml_metal_buffer_id kb{}, ab{}, ob{};
+        if (!metal_buffer_of(backend, kern, kb) || !metal_buffer_of(backend, act, ab) || !metal_buffer_of(backend, dst, ob))
+            return false;
+        MpsState& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+        if (!ensure_device(s)) return false;
+        @autoreleasepool {
+            MpsState::Entry* entry = graph_for(s, kw, kh, ic, oc, W, H, T, stride, pad, f16 ? 1 : 0);
+            if (entry == nullptr) return false;
+            MPSGraphTensorData* xd = ndarray_data((__bridge id<MTLBuffer>) ab.metal, ab.offs, MPSDataTypeFloat32,
+                                                  @[ @(T), @(ic), @(H), @(W) ]);
+            MPSGraphTensorData* wd = ndarray_data((__bridge id<MTLBuffer>) kb.metal, kb.offs,
+                                                  f16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32, @[ @(oc), @(ic), @(kh), @(kw) ]);
+            MPSGraphTensorData* yd = ndarray_data((__bridge id<MTLBuffer>) ob.metal, ob.offs, MPSDataTypeFloat32,
+                                                  @[ @(T), @(oc), @(OH), @(OW) ]);
+            if (xd == nil || wd == nil || yd == nil) return false;
+            [entry->graph runWithMTLCommandQueue:s.queue
+                                           feeds:@{ entry->x : xd, entry->w : wd }
+                                targetOperations:nil
+                               resultsDictionary:@{ entry->y : yd }];
+            return true;
+        }
+    }
+    return false;
+}
+
+// tsg_mps_conv2d_tensors encoded on ggml-metal's own command queue behind the work already submitted there, and committed
+// without a wait: the graph's next stretch is queued behind it (the queue and the buffers' hazard tracking order the
+// two), so the device does not idle between a stretch, the host's encode of the convolution and the next stretch. The same
+// compiled graph over the same operands, so the same values. tsg_mps_conv2d_queued_finish waits for the last one.
+bool tsg_mps_conv2d_tensors_queued(ggml_backend_t backend, const ggml_tensor* kern, const ggml_tensor* act, ggml_tensor* dst,
+                                   int stride, int pad)
+{
+    if (@available(macOS 13.0, iOS 16.0, *))
+    {
+        if (kern == nullptr || act == nullptr || dst == nullptr) return false;
+        if (backend == nullptr || !ggml_backend_is_metal(backend)) return false;
+        const bool f16 = kern->type == GGML_TYPE_F16;
+        const int kw = (int) kern->ne[0], kh = (int) kern->ne[1], ic = (int) kern->ne[2], oc = (int) kern->ne[3];
+        const int W = (int) act->ne[0], H = (int) act->ne[1], T = (int) act->ne[3];
+        const int OW = (int) dst->ne[0], OH = (int) dst->ne[1];
+        ggml_metal_buffer_id kb{}, ab{}, ob{};
+        if (!metal_buffer_of(backend, kern, kb) || !metal_buffer_of(backend, act, ab) || !metal_buffer_of(backend, dst, ob))
+            return false;
+        MpsState& s = state();
+        std::lock_guard<std::mutex> lock(s.mu);
+        if (!ensure_device(s)) return false;
+        ggml_metal_device_t dev = static_cast<ggml_metal_device_t>(ggml_backend_get_device(backend)->context);
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev);
+        if (queue == nil || queue.device != s.device) return false;
+        @autoreleasepool {
+            MpsState::Entry* entry = graph_for(s, kw, kh, ic, oc, W, H, T, stride, pad, f16 ? 1 : 0);
+            if (entry == nullptr) return false;
+            MPSGraphTensorData* xd = ndarray_data((__bridge id<MTLBuffer>) ab.metal, ab.offs, MPSDataTypeFloat32,
+                                                  @[ @(T), @(ic), @(H), @(W) ]);
+            MPSGraphTensorData* wd = ndarray_data((__bridge id<MTLBuffer>) kb.metal, kb.offs,
+                                                  f16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32, @[ @(oc), @(ic), @(kh), @(kw) ]);
+            MPSGraphTensorData* yd = ndarray_data((__bridge id<MTLBuffer>) ob.metal, ob.offs, MPSDataTypeFloat32,
+                                                  @[ @(T), @(oc), @(OH), @(OW) ]);
+            if (xd == nil || wd == nil || yd == nil) return false;
+            MPSCommandBuffer* cb = [MPSCommandBuffer commandBufferFromCommandQueue:queue];
+            [entry->graph encodeToCommandBuffer:cb
+                                          feeds:@{ entry->x : xd, entry->w : wd }
+                               targetOperations:nil
+                              resultsDictionary:@{ entry->y : yd }
+                            executionDescriptor:nil];
+            [cb commit];
+            s.last = cb.rootCommandBuffer;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Waits for the last queued convolution; false when it failed on the device.
+bool tsg_mps_conv2d_queued_finish(void)
+{
+    MpsState& s = state();
+    id<MTLCommandBuffer> last = nil;
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        last = s.last;
+        s.last = nil;
+    }
+    if (last == nil) return true;
+    [last waitUntilCompleted];
+    return last.status != MTLCommandBufferStatusError;
 }
 
 // Drop every cached graph and staging buffer (called when the VAE hands back its

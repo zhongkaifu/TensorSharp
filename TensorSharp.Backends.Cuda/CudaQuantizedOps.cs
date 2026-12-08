@@ -539,6 +539,17 @@ namespace TensorSharp.Cuda
             EnsureWeight(allocator, cacheKey, IntPtr.Zero, ggmlType, ne0, ne1, rawBytes, upload);
         }
 
+        /// <summary>The resident weight copies <paramref name="allocator"/>'s device holds (a test seam: what a retiring model
+        /// leaves on each rank).</summary>
+        internal static int ResidentWeightCount(CudaAllocator allocator)
+        {
+            int count = 0;
+            lock (Sync)
+                foreach (CacheKey key in Cache.Keys)
+                    if (ReferenceEquals(key.Allocator, allocator)) count++;
+            return count;
+        }
+
         public static void ReleaseQuantizedWeight(CudaAllocator allocator, IntPtr cacheKey)
         {
             if (allocator == null || cacheKey == IntPtr.Zero)
@@ -904,7 +915,9 @@ namespace TensorSharp.Cuda
         /// <summary>
         /// result[rows, outDim] = input[rows, inDim] W^T for an NVFP4 matrix in the planar layout: up to 16 rows (decode steps,
         /// verify windows) on the q8 matvec; more quantized to NVFP4 and multiplied on the FP4 tensor cores, TMA-fed from 65
-        /// rows, otherwise through the cp.async GEMM split over K (up to 64 rows) as far as one wave of CTAs.
+        /// rows, otherwise through the cp.async GEMM split over K (up to 64 rows) as far as one wave of CTAs. Under the model's
+        /// <see cref="Nvfp4PromptActivations.Q8"/> the rows past the matvec's keep its q8_1 activations instead, on the W4A8
+        /// GEMM (<see cref="CudaFp4Kernels.GemmW4A8"/>).
         /// </summary>
         private static void RunNvfp4Planar(CudaAllocator allocator, IntPtr planes, IntPtr inputPtr, IntPtr resultPtr, int inDim,
             int outDim, int rows)
@@ -923,6 +936,12 @@ namespace TensorSharp.Cuda
                         resultPtr + (nint)((long)first * outDim * sizeof(float)), stream);
                 return;
             }
+            if (allocator.Nvfp4PromptActivations == Nvfp4PromptActivations.Q8)
+            {
+                fp4.GemmW4A8(planes, outDim, inDim, inputPtr, rows, EnsureQ81Scratch(allocator, CudaFp4Kernels.W4A8ScratchBytes(rows, inDim)),
+                    resultPtr, stream);
+                return;
+            }
             var (codes, scales, rowScale) = Fp4Activations(allocator, rows, inDim);
             fp4.Quantize(inputPtr, codes, scales, rowScale, inDim, rows, stream);
             RunNvfp4PlanarGemm(allocator, fp4, planes, codes, scales, rowScale, resultPtr, inDim, outDim, rows);
@@ -936,7 +955,7 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>The FP4 tensor-core product of NVFP4 activation planes already quantized and a planar matrix.</summary>
-        private static void RunNvfp4PlanarGemm(CudaAllocator allocator, CudaFp4Kernels fp4, IntPtr planes, IntPtr codes, IntPtr scales,
+        internal static void RunNvfp4PlanarGemm(CudaAllocator allocator, CudaFp4Kernels fp4, IntPtr planes, IntPtr codes, IntPtr scales,
             IntPtr rowScale, IntPtr resultPtr, int inDim, int outDim, int rows)
         {
             IntPtr stream = allocator.Stream.Handle;
@@ -966,7 +985,7 @@ namespace TensorSharp.Cuda
         {
             if (ggmlType != 40 || !CudaKernelOps.TryGetContiguousRows(result, out CudaStorage resultStorage, out IntPtr resultPtr, out int rows, out int cols)
                 || !CudaKernelOps.TryGetContiguousRows(gateUp, out CudaStorage inputStorage, out IntPtr inputPtr, out int inputRows, out int inputCols)
-                || rows != inputRows || cols != ne1 || inputCols != 2 * ne0 || rows <= resultStorage.AllocatorImpl.Nvfp4MatvecRows
+                || rows != inputRows || cols != ne1 || inputCols != 2 * ne0 || !resultStorage.AllocatorImpl.Nvfp4ActivationRows(rows)
                 || result.ElementType != DType.Float32 || gateUp.ElementType != DType.Float32)
                 return false;
             CudaAllocator allocator = resultStorage.AllocatorImpl;
@@ -997,7 +1016,7 @@ namespace TensorSharp.Cuda
         internal static bool TryAddmmNvfp4Planes(Tensor result, IntPtr planes, int outDim, int k, Nvfp4ActivationWriter quantize)
         {
             if (!CudaKernelOps.TryGetContiguousRows(result, out CudaStorage resultStorage, out IntPtr resultPtr, out int rows, out int cols)
-                || cols != outDim || rows <= resultStorage.AllocatorImpl.Nvfp4MatvecRows || result.ElementType != DType.Float32
+                || cols != outDim || !resultStorage.AllocatorImpl.Nvfp4ActivationRows(rows) || result.ElementType != DType.Float32
                 || !CudaFp4Kernels.TakesWidth(k))
                 return false;
             CudaAllocator allocator = resultStorage.AllocatorImpl;
@@ -1029,7 +1048,7 @@ namespace TensorSharp.Cuda
             if (ggmlType != 40 || !CudaKernelOps.TryGetContiguousRows(result, out CudaStorage resultStorage, out IntPtr resultPtr, out int rows, out int cols)
                 || !CudaKernelOps.TryGetContiguousRows(input, out CudaStorage inputStorage, out IntPtr inputPtr, out int inputRows, out int inputCols)
                 || rows != inputRows || 2L * cols != ne1 || inputCols != ne0
-                || rows <= resultStorage.AllocatorImpl.Nvfp4MatvecRows
+                || !resultStorage.AllocatorImpl.Nvfp4ActivationRows(rows)
                 || result.ElementType != DType.Float32 || input.ElementType != DType.Float32)
                 return false;
             CudaAllocator allocator = resultStorage.AllocatorImpl;

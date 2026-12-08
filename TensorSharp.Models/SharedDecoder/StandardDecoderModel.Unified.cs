@@ -19,7 +19,33 @@ namespace TensorSharp.Models
     /// </summary>
     public abstract partial class StandardDecoderModel : IUnifiedBatchModel, ISoloPrefillBudgetModel
     {
-        public bool SupportsUnifiedBatching => SupportsPerSequenceFusedForward;
+        /// <summary>The unified contract's own capability (D01): the load has per-request slots to batch over (a cache), and is
+        /// not a multi-node pipeline (which runs the serialized stage protocol, binding no request). The legacy
+        /// <see cref="SupportsPerSequenceFusedForward"/> is derived from it, not the other way round.</summary>
+        public bool SupportsUnifiedBatching => _cacheK != null && LayerSplitGroup == null;
+
+        /// <summary>How many released slots this model parks for reuse (TS_KV_HOLDER_POOL_MAX), taken when the model is
+        /// constructed (D04: model-instance scope; TensorAgent's memory policy sets it before each load).</summary>
+        private readonly int _holderPoolMax = ExecutionOptions.FromEnvironment().KvHolderPoolMax;
+
+        // ---------------------------------------------------------------- ISequenceStateStore
+
+        /// <summary>Whether <paramref name="requestId"/> has a slot (one it ran on, or one a restored prefix made).</summary>
+        public bool HasSequenceState(string requestId) => HasFusedSequenceCache(requestId);
+
+        /// <summary>Rewinds the request's slot to its first <paramref name="tokens"/> tokens (a reused slot adopted past the
+        /// prompt): the slot is bound, truncated (attention caches rewind, a recurrent state only where a checkpoint is kept)
+        /// and written back, so the primary cache stays as it was.</summary>
+        public bool TryRewindSequenceState(string requestId, int tokens)
+        {
+            if (!HasSequenceState(requestId)) return false;
+            BindSequenceCache(requestId);
+            try { return TryTruncateKVCache(tokens); }
+            finally { RestorePrimaryCache(); }
+        }
+
+        /// <summary>Frees the request's slot (a slot the prefix cache retained is no longer the request's).</summary>
+        public void ReleaseSequenceState(string requestId) => OnSequenceReleased(requestId);
 
         /// <summary>A lone prompt's step on MLX, in tokens (see <see cref="PreferredSoloPrefillTokens"/>).</summary>
         private const int MlxPromptStepTokens = 512;
@@ -32,12 +58,80 @@ namespace TensorSharp.Models
         /// 8.99 s at 31 GB). Elsewhere the scheduler's own steps (0).
         /// </summary>
         public int PreferredSoloPrefillTokens(int start, int remaining)
-            => _backend switch
+        {
+            int own = _backend switch
             {
                 BackendType.Mlx => Math.Min(remaining, MlxPromptStepTokens),
                 BackendType.Cuda => CudaPromptStepTokens(remaining),
                 _ => 0,
             };
+            // A family whose prompt steps grow with the attention window caps them (FamilyPromptStepTokens).
+            // Limits learned from failed steps are enforced against each request when its rows are forwarded.
+            int family = remaining > 0 ? FamilyPromptStepTokens(start, remaining) : 0;
+            if (!_useLearnedPromptStepCaps)
+            {
+                if (start == 0) _legacyMemoryPromptStepCap = 0;
+                if (_legacyMemoryPromptStepCap > 0)
+                    family = family > 0 ? Math.Min(family, _legacyMemoryPromptStepCap) : _legacyMemoryPromptStepCap;
+            }
+            if (family > 0) own = Math.Min(remaining, own > 0 ? Math.Min(own, family) : family);
+            return PipelinedSoloStep(remaining, own);
+        }
+
+        /// <summary>
+        /// The rows a lone prompt's step at <paramref name="start"/> (with <paramref name="remaining"/> tokens left) should
+        /// take at most, where the family's step memory grows with the attention window as well as the rows; 0 for the
+        /// backend's or the scheduler's own step (default).
+        /// </summary>
+        protected virtual int FamilyPromptStepTokens(int start, int remaining) => 0;
+
+        /// <summary>A lone prompt's step where it pipelines over whole-layer stages (StandardDecoderModel.PipelinedPrompt.cs).</summary>
+        internal const int PipelinedSoloStepTokens = 8192;
+
+        /// <summary>The rows a lone prompt step the model chose for its pipeline runs in when it does not pipeline after all
+        /// (a request's LoRA, say): the step it would have had (0: none chosen).</summary>
+        private int _pipelinedSoloFallbackRows;
+
+        /// <summary>The scheduler's own lone-prompt step (0 until the engine attaches the policy).</summary>
+        private int _schedulerSoloStepTokens;
+
+        public void UseSchedulerSoloStep(int tokens) => _schedulerSoloStepTokens = Math.Max(0, tokens);
+
+        /// <summary>The chunk rows direct CUDA's next pipelined prompt step takes (its lone prompt step, fitted to the device's
+        /// room by <see cref="CudaPromptStepTokens"/>; 0 until one was).</summary>
+        private int _cudaPipelinedChunk;
+
+        private int CudaPipelinedChunkRows => _cudaPipelinedChunk > 0 ? _cudaPipelinedChunk : _cudaPromptRows > 0 ? _cudaPromptRows : MaxCudaPromptStepRows;
+
+        /// <summary>
+        /// Where a lone prompt pipelines over the stages, it asks for steps of <see cref="PipelinedSoloStepTokens"/> (Muse Spark's
+        /// rule: a remainder of at most a quarter step joins the step before it), each step's chunks the pipeline's: the stages
+        /// fill and drain once a step, so the scheduler's 4,096-row steps (and direct CUDA's 2,048) each left a stage idle for
+        /// a chunk at either end, and on direct CUDA a step that is itself one chunk does not pipeline at all. On direct CUDA the
+        /// chunks are the step <paramref name="own"/> it fitted to the device's room. Else <paramref name="own"/>; and so once
+        /// a prompt was followed (a draft layer or DFlash ring takes its rows, and such a step does not pipeline): the engine
+        /// registers that only when it speculates, after the step is chosen, so the first such step runs in the steps it would
+        /// have had (the fallback in TryForwardSlots). Qwen3.8-27B carries an MTP layer and serves without speculation unless
+        /// asked: declined for the layer alone, its 5,131-token prompt over two ggml_cuda stages took 6.68 s in 4,096-row
+        /// steps against 6.43 s in one.
+        /// </summary>
+        private int PipelinedSoloStep(int remaining, int own)
+        {
+            _pipelinedSoloFallbackRows = 0;
+            if (remaining <= 0 || _promptsFollowed || _backend == BackendType.Mlx) return own;
+            if (_backend == BackendType.Cuda)
+            {
+                if (own <= 0) return own;   // the remainder fits one step of its own
+                _cudaPipelinedChunk = own;
+            }
+            int step = Math.Min(remaining, PipelinedSoloStepTokens);
+            int rest = remaining - step;
+            if (rest > 0 && rest <= PipelinedSoloStepTokens / 4) step = remaining;
+            if (step <= own || !PipelinesPrompt(step - 1)) return own;
+            // The step it would have had: its own, else the scheduler's (the refill's chunk where no engine said).
+            _pipelinedSoloFallbackRows = own > 0 ? own : _schedulerSoloStepTokens > 0 ? _schedulerSoloStepTokens : PromptChunkTokens;
+            return step;
+        }
 
         /// <summary>Device memory a direct-CUDA prompt step keeps beside its rows' activations (cuBLAS workspace, the
         /// dequantized-weight and activation scratch).</summary>
@@ -234,6 +328,14 @@ namespace TensorSharp.Models
         /// <summary>Tests: a request's slot grows in place as before.</summary>
         internal bool PooledSlotMoveDisabledForTests { get; set; }
 
+        /// <summary>A lone request's step may take the step's own logits buffer (<see cref="IUnifiedBatchModel.LendsLoneLogits"/>):
+        /// a copy into its slot's row was a vocabulary per token, 66-93 us of Qwen3.5's 248,320 logits on a Xeon host, 2-3% of a
+        /// Qwen3.5-0.8B sampled decode step on an A40 (2.7 ms).</summary>
+        public bool LendsLoneLogits { get; set; }
+
+        /// <summary>Lone slot forwards whose logits were the step's own buffer, not a copy (tests).</summary>
+        internal int LentLogitsForwards { get; private set; }
+
         public bool TryForwardUnified(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, float[][] lastRowLogits,
             float[][] features = null)
         {
@@ -245,6 +347,11 @@ namespace TensorSharp.Models
         /// <summary>Decode rows whose input is an embedding row and steps that return the last rows' final hidden rows serve
         /// wherever slot steps do (graphs on every executor, and the per-op layers).</summary>
         public bool SupportsUnifiedRowIO => SupportsUnifiedBatching;
+
+        /// <summary>Keep the ordinary forward for pipelined prompt chunks and for families whose graphs prune
+        /// rows based on the head's outputs.</summary>
+        public bool SupportsUnifiedPrefillWithoutLogits => SupportsUnifiedRowIO && _mesh.IsSingleDevice
+            && !PrunesKvSharedRows && !PrunesLastLayerRows;
 
         public bool TryForwardUnifiedRows(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts,
             float[][] inputRows, bool[] wantLogits, float[][] lastRowLogits, float[][] lastHidden)
@@ -280,16 +387,58 @@ namespace TensorSharp.Models
             finally { _promptHiddenOut = null; }
         }
 
-        /// <summary>On executors that return greedy ids (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdOutputs"/>: the CUDA executor, GGML
-        /// on discrete GPUs), a greedy step's head ends in a top-1 over each sequence's last row, read back as an id: a plain
+        /// <summary>On executors that return greedy ids (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdOutputs"/>),
+        /// a greedy step's head ends in a top-1 over each sequence's last row, read back as an id: a plain
         /// decode step had read back Qwen3.8's 248,320 logits (1 MB) and scanned them on the host.</summary>
         public bool SupportsUnifiedGreedyIds => GraphGreedyIds && !_rankGraphs && _mesh.Stages == 1;
 
-        /// <summary>This model's graphs may end in greedy ids (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdOutputs"/>) - except
-        /// tensor-parallel graphs on ggml's meta device, whose head reads its logits.</summary>
-        private bool GraphGreedyIds => GraphExecutor?.Capabilities.GreedyIdOutputs == true && _graphTpRanks == null;
+        public bool SupportsUnifiedGreedyPrefill => SupportsUnifiedGreedyIds && _mesh.IsSingleDevice
+            && GraphExecutor?.Capabilities.GreedyPromptIds == true;
+
+        /// <summary>This model's graphs may end in greedy ids (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdOutputs"/>).</summary>
+        private bool GraphGreedyIds => GraphExecutor?.Capabilities.GreedyIdOutputs == true || (GreedyIdHeadsForTests && GraphExecutor != null);
+
+        /// <summary>Tests: graphs end in greedy ids on an executor that lowers the greedy head without declaring it (GGML's CPU and
+        /// Metal backends run ggml_ops_graph_builder.cpp's GreedyHead, mask included; the managed executor's top-1, without the
+        /// mask), so the greedy steps' heads run where the suites run.</summary>
+        internal bool GreedyIdHeadsForTests { get; set; }
 
         public bool TryForwardUnifiedGreedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, int[] nextTokens)
+            => ForwardGreedy(requestIds, tokens, starts, null, nextTokens, null);
+
+        /// <summary>A step of some greedy requests and some that read their logits runs wherever an all-greedy step does.</summary>
+        public bool SupportsUnifiedGreedyRows => SupportsUnifiedGreedyIds;
+
+        public bool TryForwardUnifiedGreedyRows(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, bool[] greedy,
+            int[] nextTokens, float[][] lastRowLogits, IReadOnlyList<int> suppressed = null)
+        {
+            int n = requestIds.Count;
+            if (greedy == null || nextTokens == null || lastRowLogits == null || greedy.Length != n || nextTokens.Length != n || lastRowLogits.Length != n)
+                throw new ArgumentException("one greedy flag, next token and logits entry a request");
+            if (suppressed is { Count: > 0 } && !SupportsUnifiedGreedySuppression) return false;
+            // The slots whose requests take an id. A slot of the step outside the set reads its logits back: one this lookup did
+            // not find is drawn from them below, where a request that wants logits never gets an id in their place.
+            var greedySlots = new HashSet<Slot>(ReferenceEqualityComparer.Instance);
+            for (int s = 0; s < n; s++)
+                if (greedy[s] && _slots != null && _slots.TryGetValue(requestIds[s], out Slot slot)) greedySlots.Add(slot);
+            _greedySlots = greedySlots;
+            _greedySuppressed = suppressed is { Count: > 0 } ? SuppressionMask(suppressed) : null;
+            try { return ForwardGreedy(requestIds, tokens, starts, greedy, nextTokens, lastRowLogits); }
+            finally
+            {
+                _greedySlots = null;
+                _greedySuppressed = null;
+            }
+        }
+
+        /// <summary>
+        /// The forward of a greedy step: the graph steps' last-row heads end in a top-1 (<see cref="_greedyLastRows"/>) over the
+        /// rows of <see cref="_greedySlots"/> (null: every row), whose ids go to <paramref name="nextTokens"/>; where
+        /// <paramref name="greedy"/>[s] is false, request s's logits go to <paramref name="lastRowLogits"/>[s]. A greedy row that
+        /// came back as logits (a step off the graphs) takes their first largest, as the device picks it.
+        /// </summary>
+        private bool ForwardGreedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, bool[] greedy, int[] nextTokens,
+            float[][] lastRowLogits)
         {
             var logits = new float[requestIds.Count][];
             _greedyLastRows = SupportsUnifiedGreedyIds;
@@ -302,9 +451,17 @@ namespace TensorSharp.Models
                 _greedyLastRows = false;
             }
             ReplenishSpareSlot(tokens);
+            int vocab = Config.VocabSize;
             for (int s = 0; s < logits.Length; s++)
             {
                 float[] row = logits[s];
+                if (greedy != null && !greedy[s])
+                {
+                    if (row == null || row.Length != vocab)
+                        throw new InvalidOperationException($"{Config.Architecture}: request {requestIds[s]} of a greedy-rows step came back without its logits.");
+                    lastRowLogits[s] = row;
+                    continue;
+                }
                 if (row.Length == 1)
                 {
                     nextTokens[s] = (int)row[0];   // the id as its F32 value (exact below 2^24)
@@ -323,12 +480,29 @@ namespace TensorSharp.Models
             return true;
         }
 
-        /// <summary>Set while <see cref="TryForwardUnifiedGreedy(IReadOnlyList{string}, IReadOnlyList{int[]}, int[], int[])"/> runs: the graph steps' last-row heads end in a top-1.</summary>
+        /// <summary>Set while a greedy step runs (<see cref="ForwardGreedy"/>): the graph steps' last-row heads end in a top-1.</summary>
         private bool _greedyLastRows;
+
+        /// <summary>Set while <see cref="TryForwardUnifiedGreedyRows"/> runs: the slots whose rows take an id; the step's other
+        /// slots read their logits back beside them (<see cref="GraphRequest.LogitRows"/>). Null while every row takes one.</summary>
+        private HashSet<Slot> _greedySlots;
+
+        /// <summary>The sequences of a greedy step over <paramref name="slots"/> that read their logits back
+        /// (<see cref="GraphRequest.LogitRows"/>): those outside <see cref="_greedySlots"/>, in sequence order; null where every
+        /// sequence takes an id.</summary>
+        private int[] LogitRowsOf(Slot[] slots)
+        {
+            if (_greedySlots == null) return null;
+            List<int> rows = null;
+            for (int s = 0; s < slots.Length; s++)
+                if (!_greedySlots.Contains(slots[s])) (rows ??= new List<int>()).Add(s);
+            return rows?.ToArray();
+        }
 
         /// <summary>Executors whose greedy heads take a suppression mask (<see cref="TensorSharp.Graph.GraphCapabilities.GreedyIdSuppression"/>)
         /// pick for samplers that suppress tokens (LFM3-Omni's text replies never draw its media placeholders) on the device too.</summary>
-        public bool SupportsUnifiedGreedySuppression => SupportsUnifiedGreedyIds && GraphExecutor.Capabilities.GreedyIdSuppression;
+        public bool SupportsUnifiedGreedySuppression => SupportsUnifiedGreedyIds
+            && (GraphExecutor.Capabilities.GreedyIdSuppression || (GreedyIdHeadsForTests && IsGgmlBackend));
 
         public bool TryForwardUnifiedGreedy(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, int[] nextTokens,
             IReadOnlyList<int> suppressed)
@@ -353,6 +527,8 @@ namespace TensorSharp.Models
             public float[] Mask;
             /// <summary>The ids' digest: a plan's signature names the mask it was traced with.</summary>
             public string Key;
+            /// <summary><see cref="Key"/>'s value, mixed into the plan's signature (<see cref="GreedyHead"/>).</summary>
+            public ulong Digest;
         }
 
         /// <summary>The mask of <paramref name="suppressed"/>, one kept for the model (a reply-token policy suppresses the same
@@ -371,7 +547,7 @@ namespace TensorSharp.Models
                 if ((uint)id < (uint)vocab) values[id] = float.NegativeInfinity;
                 h = (h ^ (uint)id) * 1099511628211UL;
             }
-            return _suppressionMask = new GreedySuppression { Ids = ids, Mask = values, Key = h.ToString("X16") };
+            return _suppressionMask = new GreedySuppression { Ids = ids, Mask = values, Key = h.ToString("X16"), Digest = h };
         }
 
         public float[] ForwardUnifiedMedia(string requestId, int[] tokens, int start)
@@ -497,6 +673,7 @@ namespace TensorSharp.Models
             _prefixCacheSink?.OnPayloadInvalidated(key, Runtime.Scheduling.PrefixCache.InvalidationReason.NativeSlotReclaimed);
             if (!ResetStatesInPlace(oldest.Recurrent)) ForgetGraphsOf(oldest);
             oldest.Spare = false;
+            oldest.DeviceCopiesDropped = false;
             oldest.Length = 0;
             oldest.DraftStart = 0;
             oldest.DraftFollowed = -1;
@@ -518,13 +695,8 @@ namespace TensorSharp.Models
             if (_slotShares == null || _slotShares.Length == 0) return null;
             foreach (var (stage, rank, perToken, states) in _slotShares)
             {
-                long free, total;
-                if (SlotDeviceMemoryForTests?.Invoke(_mesh.GlobalDevice(stage, rank)) is { } stand)
-                    (free, total) = stand;
-                else if (_mesh.Allocator(stage, rank) is not IDeviceMemoryInfo memory || memory.SharesHostMemory
-                    || !memory.TryGetDeviceMemory(out free, out total))
-                    return null;
-                if (free < count * (perToken * capacity + states + SlotExtraBytes) + DeviceHeadroom(total) + PromptStepBytes)
+                if (MeshDeviceMemory(stage, rank) is not { } memory) return null;
+                if (memory.Free < count * (perToken * capacity + states + SlotMarginBytes) + SlotHeadroom(memory.Total) + PromptStepBytes)
                     return false;
             }
             return true;
@@ -701,7 +873,7 @@ namespace TensorSharp.Models
         {
             if (_spareBuild == null)
             {
-                if (_slotStateBytes < 0 || (_slotPool?.Count ?? 0) >= Math.Min(SlotPoolMax, ExecutionOptions.FromEnvironment().KvHolderPoolMax))
+                if (_slotStateBytes < 0 || (_slotPool?.Count ?? 0) >= Math.Min(SlotPoolMax, _holderPoolMax))
                     return false;
                 if (RoomForTwoSlots(capacity) != true)
                 {
@@ -748,7 +920,7 @@ namespace TensorSharp.Models
         internal int SpareSlotsMade { get; private set; }
 
         /// <summary>Slots in the pool, and how many it keeps at most (tests).</summary>
-        internal (int Pooled, int Cap) SlotPoolForTests => (_slotPool?.Count ?? 0, Math.Min(SlotPoolMax, ExecutionOptions.FromEnvironment().KvHolderPoolMax));
+        internal (int Pooled, int Cap) SlotPoolForTests => (_slotPool?.Count ?? 0, Math.Min(SlotPoolMax, _holderPoolMax));
 
         // The device had no room for an idle spare: none is tried again until a slot is given back.
         private bool _idleSpareRefused;
@@ -771,7 +943,7 @@ namespace TensorSharp.Models
             // next request's prompt end came with no states made.
             if (BuildSpareCheckpointStates()) return true;
             if (_sparePending || _idleSpareRefused) return false;
-            int cap = Math.Min(SlotPoolMax, ExecutionOptions.FromEnvironment().KvHolderPoolMax);
+            int cap = Math.Min(SlotPoolMax, _holderPoolMax);
             if (_spareBuild == null && (_slotPool?.Count ?? 0) >= cap) return false;
             int capacity = _spareBuild?.Capacity ?? SpareCapacity;
             if (_spareBuild == null && RoomForTwoSlots(capacity) != true)
@@ -796,7 +968,8 @@ namespace TensorSharp.Models
                 return HolderPrefixCacheAdapter.TryCaptureCopy(this, requestId, payloadKey, out footprint);
             _retainedSlots ??= new Dictionary<string, Slot>(StringComparer.Ordinal);
             if (_retainedSlots.ContainsKey(payloadKey) || slot.Length <= 0 || !RoomForCheckpointCopy(slot)) return false;
-            _retainedSlots.Add(payloadKey, Retained(CopySlot(slot, slot.Length)));
+            if (TryCopySlotIfRoom(slot, slot.Length) is not { } copy) return false;
+            _retainedSlots.Add(payloadKey, Retained(copy));
             footprint = MeasureEndState(payloadKey);
             return true;
         }
@@ -824,7 +997,8 @@ namespace TensorSharp.Models
                 CheckpointsDeclinedForRoom++;
                 return false;
             }
-            if (GraphExecutor?.Capabilities.SlotBoundRecordings != true) return true;
+            if (GraphExecutor?.Capabilities.SlotBoundRecordings != true)
+                return RoomForUnmanagedSlotCopy(slot, slot.Length, mayEvict: true, needed: false);
             int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, slot.Length));
             if (_slotPool != null && _slotPool.Exists(p => p.Capacity >= capacity)) return true;
             if (RoomForTwoSlots(capacity) != false) return true;

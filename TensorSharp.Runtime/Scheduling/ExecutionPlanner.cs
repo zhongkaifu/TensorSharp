@@ -34,6 +34,30 @@ namespace TensorSharp.Runtime.Scheduling
     /// </summary>
     public static class ExecutionPlanner
     {
+        /// <summary>
+        /// The admission plan of a request (D01): which state route its state is stored and read on, and so which reused
+        /// states it can resume (a slot is read only by the per-request route, a paged end state only by the batched route).
+        /// The step plan (<see cref="PlanStep"/>) then picks each step's path under it; both read the same capabilities and
+        /// options, so what admission reuses is what execution can read. The prefix cache coordinator consumes this plan
+        /// instead of predicting the route itself.
+        /// </summary>
+        public static AdmissionPlan PlanAdmission(ExecutionCapabilities caps, ExecutionOptions options)
+        {
+            System.ArgumentNullException.ThrowIfNull(caps);
+            System.ArgumentNullException.ThrowIfNull(options);
+            bool batchedEnabled = !options.BatchedPathDisabled;
+            // A unified model reads every request's slot, whatever the per-sequence switches say (PlanStep's Unified branch).
+            if (caps.SupportsUnifiedBatching)
+                return new AdmissionPlan(AdmissionRoute.Slots, BatchedPagedOnMiss: false, BatchedPagedTakesMedia: false,
+                    PagedEndStatesReadable: false, SlotEndStatesReadable: true);
+            bool perSequence = batchedEnabled && options.PerSeqFusedEnabled && caps.SupportsBatchedPagedAttention
+                && caps.SupportsPerSequenceFusedForward;
+            bool batchedPaged = batchedEnabled && caps.BatchedForwardAvailable;
+            return new AdmissionPlan(perSequence ? AdmissionRoute.Slots : AdmissionRoute.Primary,
+                BatchedPagedOnMiss: !perSequence && batchedPaged, BatchedPagedTakesMedia: caps.SupportsBatchedMultimodal,
+                PagedEndStatesReadable: batchedPaged, SlotEndStatesReadable: perSequence);
+        }
+
         public static ExecutionPlan PlanStep(
             ExecutionCapabilities caps,
             ExecutionOptions options,
@@ -79,14 +103,16 @@ namespace TensorSharp.Runtime.Scheduling
                     // Neither the drafters nor the verify trunks apply a request adapter,
                     // so an adapter step decodes plainly (see BatchExecutor's arming gate).
                     rejections.Add(new ExecutionPathRejection(
-                        ExecutionPathKind.SpeculativePerSequence, "a LoRA adapter is active for this step"));
+                        ExecutionPathKind.SpeculativePerSequence, "a LoRA adapter is active for this step",
+                        SpeculationDeclineReason.Adapter));
                 }
                 else if (!caps.SupportsSpeculativeTrunk)
                 {
                     rejections.Add(new ExecutionPathRejection(
                         ExecutionPathKind.SpeculativePerSequence,
                         "requested (--spec) but this architecture has no speculative trunk "
-                        + "(it cannot verify a draft window in one pass)"));
+                        + "(it cannot verify a draft window in one pass)",
+                        SpeculationDeclineReason.NoTrunk));
                 }
                 else if (!caps.HasDraftHead
                          && SpeculatorRegistry.RequiresDraftHead(config.Speculation.SpeculatorName))
@@ -94,14 +120,16 @@ namespace TensorSharp.Runtime.Scheduling
                     rejections.Add(new ExecutionPathRejection(
                         ExecutionPathKind.SpeculativePerSequence,
                         $"requested (--spec) but the loaded weights have no draft head; "
-                        + $"--spec-type {SpeculatorRegistry.NGram} needs none"));
+                        + $"--spec-type {SpeculatorRegistry.NGram} needs none",
+                        SpeculationDeclineReason.NoDraftHead));
                 }
                 else if (caps.SpeculationRefusal != null)
                 {
                     speculationRefusal = caps.SpeculationRefusal;
                     rejections.Add(new ExecutionPathRejection(
                         ExecutionPathKind.SpeculativePerSequence,
-                        "refused by the model: " + caps.SpeculationRefusal));
+                        "refused by the model: " + caps.SpeculationRefusal,
+                        SpeculationDeclineReason.RefusedByModel));
                 }
                 else if (!caps.SpeculationProfitable)
                 {
@@ -110,24 +138,29 @@ namespace TensorSharp.Runtime.Scheduling
                     mtpUnprofitable = true;
                     rejections.Add(new ExecutionPathRejection(
                         ExecutionPathKind.SpeculativePerSequence,
-                        "speculation unprofitable on this backend; serving standard decode"));
+                        "speculation unprofitable on this backend; serving standard decode",
+                        SpeculationDeclineReason.Unprofitable));
                 }
                 else
                 {
                     // Linear-trunk speculation requires the per-sequence route.
                     if (!solo)
                         rejections.Add(new ExecutionPathRejection(
-                            ExecutionPathKind.SpeculativePerSequence, "multi-sequence step"));
+                            ExecutionPathKind.SpeculativePerSequence, "multi-sequence step",
+                            SpeculationDeclineReason.MultiSequence));
                     else if (features.SoloKvInPagedStorage)
                         rejections.Add(new ExecutionPathRejection(
-                            ExecutionPathKind.SpeculativePerSequence, "sequence K/V lives in paged storage; linear cache would be empty"));
+                            ExecutionPathKind.SpeculativePerSequence, "sequence K/V lives in paged storage; linear cache would be empty",
+                            SpeculationDeclineReason.PagedStorage));
                     else if (features.SoloHasPendingMultimodal && !features.SoloIsDecode
                              && !caps.SupportsSpeculativeMultimodalPrefill)
                         rejections.Add(new ExecutionPathRejection(
-                            ExecutionPathKind.SpeculativePerSequence, "pending multimodal embeddings need Forward's inject hook"));
+                            ExecutionPathKind.SpeculativePerSequence, "pending multimodal embeddings need Forward's inject hook",
+                            SpeculationDeclineReason.PendingMultimodal));
                     else if (fusedResident)
                         rejections.Add(new ExecutionPathRejection(
-                            ExecutionPathKind.SpeculativePerSequence, "sequence lives in a per-request fused cache (the fused path speculates on it itself when the trunk follows the bound holder)"));
+                            ExecutionPathKind.SpeculativePerSequence, "sequence lives in a per-request fused cache (the fused path speculates on it itself when the trunk follows the bound holder)",
+                            SpeculationDeclineReason.FusedCache));
                     else
                     {
                         candidates.Add(ExecutionPathKind.SpeculativePerSequence); // terminal
@@ -149,8 +182,8 @@ namespace TensorSharp.Runtime.Scheduling
                 if (!wanted)
                 {
                     // Solo never-fused sequences intentionally fall through to
-                    // the N=1 fast path / batched path — not a rejection worth
-                    // logging.
+                    // the batched path / per-sequence route — not a rejection
+                    // worth logging.
                 }
                 else if (!options.PerSeqFusedEnabled)
                 {
@@ -171,34 +204,14 @@ namespace TensorSharp.Runtime.Scheduling
                 return Build(candidates, rejections, mtpUnprofitable, speculationRefusal);
             }
 
-            // ---- Batched paged path (with the N=1 fused fast path in front) ----
+            // ---- Batched paged path ----
             if (batchedEnabled && batchedImpl && multimodalCount == 0 && features.SequenceCount > 0)
             {
-                if (solo)
-                {
-                    if (!caps.SupportsLinearKvMigration)
-                        rejections.Add(new ExecutionPathRejection(
-                            ExecutionPathKind.SingleSequenceFused,
-                            "model cannot migrate linear KV to paged storage (a second request would corrupt attention)"));
-                    else if (features.SoloKvInPagedStorage)
-                        rejections.Add(new ExecutionPathRejection(
-                            ExecutionPathKind.SingleSequenceFused, "sequence K/V already committed to paged storage"));
-                    else if (features.SoloRequiresOwnershipSwap
-                        && (!caps.SupportsKvStateSnapshot || !caps.SupportsCrossSequenceKvReuse))
-                        rejections.Add(new ExecutionPathRejection(
-                            ExecutionPathKind.SingleSequenceFused,
-                            "ownership swap required but model lacks a reusable KV snapshot"));
-                    else
-                    {
-                        candidates.Add(ExecutionPathKind.SingleSequenceFused); // terminal
-                        return Build(candidates, rejections, mtpUnprofitable, speculationRefusal);
-                    }
-                }
-
                 if (caps.BatchedForwardAvailable)
                 {
-                    // Declinable: linear→paged migration may fail, or the model
-                    // may refuse this specific batch (NotSupportedException).
+                    // Declinable: a sequence whose K/V lives only in the linear
+                    // cache goes to the per-sequence route, and the model may
+                    // refuse this specific batch (NotSupportedException).
                     candidates.Add(ExecutionPathKind.BatchedPaged);
                 }
                 else
@@ -237,6 +250,11 @@ namespace TensorSharp.Runtime.Scheduling
         {
             var sb = new StringBuilder();
 
+            // The unified contract serves every step on its own (PlanStep's first branch): the legacy paths below are not
+            // reached for such a model.
+            sb.Append("unified execution contract: ")
+                .Append(caps.SupportsUnifiedBatching ? "serving (every step one batched forward over per-request slots)" : "not served")
+                .Append('\n');
             sb.Append("batched paged attention: ");
             if (!caps.SupportsBatchedPagedAttention)
                 sb.Append("unavailable (model does not implement IBatchedPagedModel)");
@@ -258,14 +276,6 @@ namespace TensorSharp.Runtime.Scheduling
                 sb.Append(options.BatchedFusedDecodeEnabled
                     ? "available (+ token-batched fused decode)"
                     : "available");
-
-            sb.Append("\nN=1 single-sequence fused fast path: ");
-            if (!caps.SupportsBatchedPagedAttention)
-                sb.Append("n/a (no batched contract)");
-            else if (!caps.SupportsLinearKvMigration)
-                sb.Append("unavailable (no linear->paged KV migration)");
-            else
-                sb.Append("available");
 
             sb.Append("\nSpeculative decoding: ");
             if (!config.Speculation.Enabled)
@@ -322,7 +332,7 @@ namespace TensorSharp.Runtime.Scheduling
         {
             // A plan whose last candidate can decline would leave the step
             // unserved; PerSequence never declines, SpeculativePerSequence /
-            // PerSequenceFused / SingleSequenceFused / MixedMultimodalSplit
+            // PerSequenceFused / MixedMultimodalSplit
             // are terminal by construction.
             if (candidates.Count == 0 || candidates[^1] == ExecutionPathKind.BatchedPaged)
             {

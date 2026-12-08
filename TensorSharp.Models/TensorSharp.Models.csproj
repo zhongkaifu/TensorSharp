@@ -23,19 +23,25 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="InferenceWeb.Tests" />
+    <InternalsVisibleTo Include="Ltx25LatentProbe" />
     <InternalsVisibleTo Include="QwenImage21CompanionProbe" />
+    <InternalsVisibleTo Include="QwenImage21DenoiserAB" />
     <InternalsVisibleTo Include="CpuQuantBench" />
     <InternalsVisibleTo Include="WanVideoBench" />
     <InternalsVisibleTo Include="CpuFloatBench" />
-    <InternalsVisibleTo Include="QwenImageDiTBench" />
     <InternalsVisibleTo Include="QwenImageStagesBench" />
     <InternalsVisibleTo Include="QwenImageMaskBench" />
     <InternalsVisibleTo Include="Lfm3Probe" />
     <InternalsVisibleTo Include="LongContextQualityProbe" />
     <InternalsVisibleTo Include="MuseGlimmerKvGrowProbe" />
+    <InternalsVisibleTo Include="Gemma4RuntimeAB" />
+    <InternalsVisibleTo Include="NemotronRuntimeAB" />
+    <InternalsVisibleTo Include="GptOssRuntimeAB" />
     <InternalsVisibleTo Include="MuseGlimmerF32Reference" />
     <InternalsVisibleTo Include="GdnDriftProbe" />
     <InternalsVisibleTo Include="MiniMaxH3ImageAB" />
+    <InternalsVisibleTo Include="MiniMaxH3DitProbe" />
+    <InternalsVisibleTo Include="MiniMaxH3DenoiserAB" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\TensorSharp.Core\TensorSharp.Core.csproj" />

@@ -143,6 +143,78 @@ public sealed class MaskedImageTurnsTests
         Assert.Contains("mask.png", loaded.ReferencedUploads);
     }
 
+    /// <summary>
+    /// A transparent picture's selection: keeping its alpha, or a matte from the uploads, reaches the
+    /// image model with the selection, and the picture's frame records it so another version keeps it.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASelectionsTransparencyReachesTheModelAndIsRecorded(bool matte)
+    {
+        string root = Path.Combine(Path.GetTempPath(), "masked-turns-" + Guid.NewGuid().ToString("N")[..8]);
+        string uploads = Path.Combine(root, "uploads");
+        Directory.CreateDirectory(uploads);
+        try
+        {
+            var (chat, model) = ImageTurnsTests.ChatWithPictureModel(root, uploads, 2048L * 2048);
+            var alpha = new float[64 * 48];
+            for (int i = 0; i < alpha.Length; i++) alpha[i] = i % 64 < 16 ? 0f : 1f;
+            File.WriteAllBytes(Path.Combine(uploads, "sticker.png"),
+                ImageIO.EncodePng(new RgbImage(64, 48, Enumerable.Repeat(0.5f, 64 * 48 * 3).ToArray(), alpha)));
+            File.WriteAllBytes(Path.Combine(uploads, "selection.png"),
+                ImageIO.EncodePng(new RgbImage(64, 48, Enumerable.Range(0, 64 * 48 * 3).Select(i => i / 3 % 64 < 32 ? 1f : 0f).ToArray())));
+            File.WriteAllBytes(Path.Combine(uploads, "matte.png"),
+                ImageIO.EncodePng(new RgbImage(64, 48, Enumerable.Range(0, 64 * 48 * 3).Select(i => i / 3 % 64 < 24 ? 1f : 0.25f).ToArray())));
+            string setting = matte ? "\"maskForegroundMattePath\":\"matte.png\"" : "\"maskPreserveSourceAlpha\":true";
+            using JsonDocument body = JsonDocument.Parse("""
+                {"sessionId":"s1","messages":[
+                  {"role":"user","content":"recolor the selected area","stillImagePaths":["sticker.png"],
+                   "maskPath":"selection.png","maskMode":"grayscale","maskFeather":0,
+                """ + setting + "}]}");
+            var frames = new List<JsonElement>();
+            await foreach (object frame in ImageTurns.StreamAsync(chat, body.RootElement, ImageTurns.Planner.For(chat, uploads), CancellationToken.None))
+                frames.Add(JsonSerializer.SerializeToElement(frame));
+
+            var call = Assert.Single(model.Calls);
+            Assert.NotNull(call.P.Mask);
+            Assert.Equal(!matte, call.P.PreserveSourceAlpha);
+            if (matte)
+            {
+                Assert.Equal((64, 48), (call.P.ForegroundMatte.Width, call.P.ForegroundMatte.Height));
+                Assert.Equal(0.25f, call.P.ForegroundMatte.Pixels[(10 * 64 + 40) * 3], 2);
+            }
+            else Assert.Null(call.P.ForegroundMatte);
+            JsonElement recorded = Assert.Single(frames, f => f.TryGetProperty("imageUrl", out _)).GetProperty("imageMask");
+            if (matte) Assert.Equal("matte.png", recorded.GetProperty("maskForegroundMattePath").GetString());
+            else Assert.True(recorded.GetProperty("maskPreserveSourceAlpha").GetBoolean());
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public void SavedConversationKeepsTheSelectionsTransparencyAndProtectsTheMatte()
+    {
+        var message = new StoredMessage
+        {
+            StillImagePaths = ["sticker.png"], MaskPath = "mask.png", MaskForegroundMattePath = "matte.png",
+            Attachments = [new StoredAttachment { File = "sticker.png", MediaType = "image", MaskPath = "mask.png", MaskForegroundMattePath = "matte.png" }],
+            ImageMask = new StoredImageMask { MaskPath = "mask.png", MaskPreserveSourceAlpha = true },
+        };
+        string json = JsonSerializer.Serialize(message);
+        var loaded = JsonSerializer.Deserialize<StoredMessage>(json)!;
+        Assert.Equal("matte.png", loaded.MaskForegroundMattePath);
+        Assert.Equal("matte.png", Assert.Single(loaded.Attachments!).MaskForegroundMattePath);
+        Assert.True(loaded.ImageMask!.MaskPreserveSourceAlpha);
+        Assert.Contains("matte.png", loaded.ReferencedUploads);
+        // An ordinary selection's message is saved as before: no new null fields.
+        Assert.DoesNotContain("maskPreserveSourceAlpha\":null", JsonSerializer.Serialize(new StoredMessage { MaskPath = "mask.png" }));
+        Assert.DoesNotContain("maskForegroundMattePath", JsonSerializer.Serialize(new StoredMessage { MaskPath = "mask.png" }));
+    }
+
     [Fact]
     public void SavedConversationRetainsTheFullResolutionEditSourceAndUnavailableReason()
     {

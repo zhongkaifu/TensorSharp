@@ -583,7 +583,7 @@ public sealed class ContextWindowLimitTests : IDisposable
         }
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> tokens)
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> tokens)
         {
             int pictures = history.Sum(m => m.ImagePaths?.Count ?? 0);
             var expanded = new List<int>(tokens);

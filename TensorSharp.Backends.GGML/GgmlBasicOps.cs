@@ -15,21 +15,6 @@ using TensorSharp.Cpu;
 
 namespace TensorSharp.GGML
 {
-    // Per-sequence descriptor for the batched Nemotron Mamba2 native step.
-    // Mirrors NemoMamba2BatchedSeqDesc in ggml_ops_mamba2.cpp; 32 bytes on 64-bit.
-    // No write-index field because the Mamba2 conv state is a FIFO (memmove
-    // by one row per token), not a ring buffer.
-    [StructLayout(LayoutKind.Sequential)]
-    public struct NemoMamba2BatchedSeqDesc
-    {
-        public int    SeqStart;
-        public int    SeqLen;
-        public int    Pad0;
-        public int    Pad1;
-        public IntPtr ConvState;   // float* — [(dConv-1) * xbcSize]
-        public IntPtr SsmState;    // float* — [nHead * headDim * dState]
-    }
-
     [OpsClass]
     public partial class GgmlBasicOps
     {
@@ -44,10 +29,11 @@ namespace TensorSharp.GGML
             // Float16 KV-cache initialization path. The F16 KV cache is always allocated
             // contiguous (head, seqLen, headDim) by the model, so we fill it as a flat
             // ushort[]. value=0 is the common reset case which becomes a plain memset.
+            // A contiguous range of rows (a cache head's written cells, narrowed) fills the same way from its first element.
             if (result.ElementType == DType.Float16)
             {
-                if (!IsContiguousNonNarrowed(result))
-                    throw new NotSupportedException("Fill on Float16 GGML tensors requires a contiguous, non-narrowed tensor (used for KV-cache reset).");
+                if (!IsContiguousView(result))
+                    throw new NotSupportedException("Fill on Float16 GGML tensors requires a contiguous tensor or row range (used for KV-cache reset).");
                 ushort halfBits = System.BitConverter.HalfToUInt16Bits((System.Half)value);
                 ushort* halfBuffer = (ushort*)GetBufferStart(result);
                 long elementCount = result.ElementCount();
@@ -631,7 +617,10 @@ namespace TensorSharp.GGML
         /// The quantized weight data is stored in native GGUF format with GGML type.
         /// ne0 = inDim (shared dimension), ne1 = outDim.
         /// </summary>
-        public static void AddmmQuant(Tensor result, Tensor m1, IntPtr weightData, int ggmlType, long ne0, long ne1, long rawBytes)
+        /// <param name="q8Nvfp4Activations">An NVFP4 product quantizes its activation rows to 8 bits (the model's
+        /// <see cref="Nvfp4PromptActivations.Q8"/>): ggml is asked for it per product, as for a program's.</param>
+        public static void AddmmQuant(Tensor result, Tensor m1, IntPtr weightData, int ggmlType, long ne0, long ne1, long rawBytes,
+            bool q8Nvfp4Activations = false)
         {
             if (result.DimensionCount != 2 || m1.DimensionCount != 2)
                 throw new ArgumentException("AddmmQuant requires 2D tensors for result and m1.");
@@ -658,7 +647,7 @@ namespace TensorSharp.GGML
             if (result.Storage is GgmlStorage resultStorage)
                 GgmlNative.SetActiveRankIfUnpinned(resultStorage.DeviceId);
 
-            GgmlNative.AddmmQuant(resultView, m1View, weightData, ggmlType, ne0, ne1, rawBytes);
+            GgmlNative.AddmmQuant(resultView, m1View, weightData, ggmlType, ne0, ne1, rawBytes, q8Nvfp4Activations);
         }
 
         /// <summary>Number of GPUs the given GGML backend can address.</summary>
@@ -742,34 +731,6 @@ namespace TensorSharp.GGML
             GgmlNative.FusedRmsNormMatMulQuant(resultView, inputView, normPtr, normCount, eps,
                 weightData, ggmlType, ne0, ne1, rawBytes);
         }
-
-        /// <summary>
-        /// Fused quantized MatMul + Add in a single GPU dispatch.
-        /// residual += matmul(input, quantWeight)
-        /// </summary>
-        public static void FusedMatMulQuantAdd(Tensor residual, Tensor input,
-            IntPtr weightData, int ggmlType, long ne0, long ne1, long rawBytes,
-            int tpDegree = 1, IntPtr[] tpPlanOut = null)
-        {
-            if (residual.DimensionCount != 2 || input.DimensionCount != 2)
-                throw new ArgumentException("FusedMatMulQuantAdd requires 2D tensors.");
-            if (input.ElementType != DType.Float32 || residual.ElementType != DType.Float32)
-                throw new ArgumentException("FusedMatMulQuantAdd requires Float32 tensors.");
-            if (!HasNativeBufferStorage(input) || !HasNativeBufferStorage(residual))
-                throw new ArgumentException("FusedMatMulQuantAdd requires native-backed tensors.");
-
-            if (!TryCreateStandardView(residual, out GgmlTensorView2D residualView)
-                || !TryCreateRawView(input, out GgmlTensorView2D inputView))
-                throw new NotSupportedException("FusedMatMulQuantAdd requires supported layouts.");
-
-            GgmlNative.FusedMatMulQuantAdd(residualView, inputView,
-                weightData, ggmlType, ne0, ne1, rawBytes, tpDegree, tpPlanOut);
-        }
-
-        /// <summary>
-        /// Release every rank's parked tensor-parallel matmul+add graph.
-        /// </summary>
-        public static void ReleaseFusedMatmulAddTpGraphs() => GgmlNative.ReleaseFusedMatmulAddTpGraphs();
 
         /// <summary>Prepare Q/K from packed [Q|K|V|gate] rows in one graph.
         /// Learned per-head RMS scales precede optional interleaved RoPE. KV storage is unchanged.</summary>
@@ -1284,10 +1245,21 @@ namespace TensorSharp.GGML
             }
         }
 
+        /// <summary>Qwen3-VL's DeepStack mergers for <see cref="Qwen35VisionEncoderMerged"/>: the tap blocks (ascending) and
+        /// each tap's post-merge LayerNorm and fc1 / fc2, at the final merger's widths.</summary>
+        public sealed record VisionDeepStackTaps(int[] Blocks, Tensor[] LnW, Tensor[] LnB, Tensor[] Fc1W, Tensor[] Fc1B,
+            Tensor[] Fc2W, Tensor[] Fc2B);
+
         /// <summary>
         /// The whole Qwen3.5-family encoder plus its post-LN spatial merger as one
         /// graph: writes the projected [merged, out] rows into <paramref name="merged"/>.
         /// <paramref name="hidden"/> is the encoder input and is not written back.
+        /// With <paramref name="deepStack"/> the same graph also runs Qwen3-VL's DeepStack mergers after their blocks, and
+        /// <paramref name="merged"/> takes [merged, out * (1 + taps)] rows: the final merger's, then each tap's.
+        /// With <paramref name="ropePositions"/> (4 per patch: row, column, row, column) the rotary is ggml's vision rope
+        /// at <paramref name="ropeTheta"/> instead of the cos/sin tables, and <paramref name="images"/> &gt; 1 stacks that
+        /// many same-sized images of <paramref name="numPatches"/> rows each in <paramref name="hidden"/> (attention stays
+        /// within an image); false when the backend cannot batch them, so the caller encodes one at a time.
         /// </summary>
         public static unsafe bool Qwen35VisionEncoderMerged(
             Tensor hidden, Tensor merged, float eps, float attnScale,
@@ -1297,8 +1269,23 @@ namespace TensorSharp.GGML
             Tensor[] outW, Tensor[] outB, Tensor[] ln2W, Tensor[] ln2B,
             Tensor[] upW, Tensor[] upB, Tensor[] downW, Tensor[] downB, bool geluErf,
             Tensor postLnW, Tensor postLnB, Tensor fc1W, Tensor fc1B, Tensor fc2W, Tensor fc2B,
-            int mergeUnit, bool mergerGeluErf)
+            int mergeUnit, bool mergerGeluErf, VisionDeepStackTaps deepStack = null,
+            int images = 1, int[] ropePositions = null, float ropeTheta = 10000f)
         {
+            if (images < 1 || (images > 1 && ropePositions == null) || hidden.Sizes[0] != (long)images * numPatches)
+                return false;
+            if (deepStack != null)
+            {
+                int taps = deepStack.Blocks.Length;
+                if (taps < 1 || taps > GgmlNative.VisionDeepStackArgs.Max)
+                    return false;
+                foreach (Tensor[] set in new[] { deepStack.LnW, deepStack.LnB, deepStack.Fc1B, deepStack.Fc2B })
+                    if (set.Length != taps || Array.Exists(set, t => t == null || t.ElementType != DType.Float32 || !t.IsContiguous()))
+                        return false;
+                foreach (Tensor[] set in new[] { deepStack.Fc1W, deepStack.Fc2W })
+                    if (set.Length != taps || Array.Exists(set, t => t == null || t.ElementType != qkvW[0].ElementType || !t.IsContiguous()))
+                        return false;
+            }
             if (!HasNativeBufferStorage(hidden) || !HasNativeBufferStorage(merged))
                 return false;
             if (!TryCreateStandardView(hidden, out GgmlTensorView2D hiddenView)
@@ -1350,6 +1337,40 @@ namespace TensorSharp.GGML
             };
             fixed (float* cosPtr = cosTable, sinPtr = sinTable)
             {
+                if (deepStack != null || ropePositions != null)
+                {
+                    GgmlNative.VisionDeepStackArgs? taps = null;
+                    if (deepStack != null)
+                    {
+                        var ds = new GgmlNative.VisionDeepStackArgs
+                        {
+                            StructBytes = Marshal.SizeOf<GgmlNative.VisionDeepStackArgs>(),
+                            Count = deepStack.Blocks.Length,
+                        };
+                        for (int i = 0; i < deepStack.Blocks.Length; i++)
+                            ds.Set(i, deepStack.Blocks[i], GetBufferStart(deepStack.LnW[i]), GetBufferStart(deepStack.LnB[i]),
+                                GetBufferStart(deepStack.Fc1W[i]), GetBufferStart(deepStack.Fc1B[i]),
+                                GetBufferStart(deepStack.Fc2W[i]), GetBufferStart(deepStack.Fc2B[i]));
+                        taps = ds;
+                    }
+                    return GgmlNative.Qwen35VisionEncoderMergedBatch(hiddenView, mergedView, args, taps,
+                        images, ropePositions, ropeTheta,
+                        blockCount, eps, attnScale, numPatches, numHeads, headDim, halfDim,
+                        (IntPtr)cosPtr, (IntPtr)sinPtr,
+                        Ptrs(ln1W), Ptrs(ln1B), Ptrs(qkvW), Ptrs(qkvB),
+                        Ptrs(outW), Ptrs(outB), Ptrs(ln2W), Ptrs(ln2B),
+                        Ptrs(upW), Ptrs(upB), Ptrs(downW), Ptrs(downB),
+                        (int)ln1W[0].ElementCount(),
+                        (int)qkvW[0].Sizes[qkvW[0].DimensionCount - 1], (int)qkvW[0].Sizes[0],
+                        qkvW[0].ElementCount() * linearBytes, (int)qkvB[0].ElementCount(),
+                        (int)outW[0].Sizes[outW[0].DimensionCount - 1], (int)outW[0].Sizes[0],
+                        outW[0].ElementCount() * linearBytes, (int)outB[0].ElementCount(),
+                        (int)upW[0].Sizes[upW[0].DimensionCount - 1], (int)upW[0].Sizes[0],
+                        upW[0].ElementCount() * linearBytes, (int)upB[0].ElementCount(),
+                        (int)downW[0].Sizes[downW[0].DimensionCount - 1], (int)downW[0].Sizes[0],
+                        downW[0].ElementCount() * linearBytes, (int)downB[0].ElementCount(), geluErf,
+                        linear == DType.Float16 ? 1 : 0);
+                }
                 return GgmlNative.Qwen35VisionEncoderMerged(hiddenView, mergedView, args,
                     blockCount, eps, attnScale, numPatches, numHeads, headDim, halfDim,
                     (IntPtr)cosPtr, (IntPtr)sinPtr,
@@ -1498,44 +1519,6 @@ namespace TensorSharp.GGML
             }
 
             GgmlNative.GetRowsQuant(resultView, weightData, ggmlType, ne0, ne1, rawBytes, indexTensor);
-        }
-
-        /// <summary>
-        /// Batched MoE expert forward: processes all selected experts in a single GGML graph.
-        /// For each expert: up_proj -> relu_squared -> down_proj -> scale(route_weight) -> accumulate.
-        /// Reduces N*2 GPU dispatches to 1 per MoE layer.
-        /// </summary>
-        public static void MoEExpertsForward(Tensor result, Tensor input,
-            int numExperts, IntPtr[] upDataPtrs, IntPtr[] downDataPtrs,
-            int upGgmlType, long upNe0, long upNe1, long upRawBytesEach,
-            int downGgmlType, long downNe0, long downNe1, long downRawBytesEach,
-            float[] routeWeights, float[] upScales = null)
-        {
-            if (result.DimensionCount != 2 || input.DimensionCount != 2)
-                throw new ArgumentException("MoEExpertsForward requires 2D tensors.");
-            if (!HasNativeBufferStorage(input) || !HasNativeBufferStorage(result))
-                throw new ArgumentException("MoEExpertsForward requires tensors backed by native CPU-accessible storage.");
-
-            if (!TryCreateStandardView(result, out GgmlTensorView2D resultView)
-                || !TryCreateRawView(input, out GgmlTensorView2D inputView))
-            {
-                throw new NotSupportedException("MoEExpertsForward requires tensors with supported row-contiguous layouts.");
-            }
-
-            // Route to the GPU that owns the result, exactly like AddmmQuant: this
-            // is a direct native entry point, so it never passes through
-            // OpRegistry.PreInvokeHook and would otherwise run on whatever rank the
-            // calling thread was last left on. The expert weight caches are per
-            // rank, so a call on the wrong rank misses every preloaded shard.
-            // Yields to an active RunPerRank pin, and is a no-op on one device.
-            if (result.Storage is GgmlStorage resultStorage)
-                GgmlNative.SetActiveRankIfUnpinned(resultStorage.DeviceId);
-
-            GgmlNative.MoEExpertsForward(resultView, inputView, numExperts,
-                upDataPtrs, downDataPtrs,
-                upGgmlType, upNe0, upNe1, upRawBytesEach,
-                downGgmlType, downNe0, downNe1, downRawBytesEach,
-                routeWeights, upScales);
         }
 
         /// <summary>
@@ -1752,6 +1735,10 @@ namespace TensorSharp.GGML
             => GgmlNative.DownloadDeviceCopyRanges(srcKey, dst, srcOffsets, dstOffsets, lengths);
         public static void UploadHostBufferRanges(IntPtr ptr, ReadOnlySpan<long> offsets, ReadOnlySpan<long> lengths)
             => GgmlNative.UploadHostBufferRanges(ptr, offsets, lengths);
+
+        /// <summary>Clears existing single-device CUDA mirrors in place, without allocating mirrors for absent keys.</summary>
+        public static bool TryZeroCachedCudaCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+            => GgmlNative.TryZeroCachedCudaCopies(keys, lengths);
         public static bool CopyDeviceCopyRanges(IntPtr srcKey, long srcBytes, IntPtr dstKey, long dstBytes,
             ReadOnlySpan<long> srcOffsets, ReadOnlySpan<long> dstOffsets, ReadOnlySpan<long> lengths, bool zeroDestination)
             => GgmlNative.CopyDeviceCopyRanges(srcKey, srcBytes, dstKey, dstBytes, srcOffsets, dstOffsets, lengths, zeroDestination);
@@ -1791,6 +1778,13 @@ namespace TensorSharp.GGML
         private static readonly IntPtr ZeroCopySource = Marshal.AllocHGlobal(1);
         public static long CachedBufferBytes(IntPtr key) => GgmlNative.CachedBufferBytes(key);
         public static void SetAsyncCompute(bool enabled) => GgmlNative.SetAsyncCompute(enabled);
+
+        /// <summary>Decode-size ggml-cuda steps compute every row as its one-row step does (opt-in, it costs throughput:
+        /// <see cref="GgmlNative.SetRowInvariantDecode"/>).</summary>
+        public static void SetRowInvariantDecode(bool enabled) => GgmlNative.SetRowInvariantDecode(enabled);
+
+        /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on.</summary>
+        public static bool GetRowInvariantDecode() => GgmlNative.GetRowInvariantDecode();
         public static bool GetAsyncCompute() => GgmlNative.GetAsyncCompute();
 
         /// <summary>
@@ -1805,6 +1799,14 @@ namespace TensorSharp.GGML
 
         public static void HostReadBarrier() => GgmlNative.HostReadBarrier();
         public static bool CanInitializeBackend(GgmlBackendType backendType) => GgmlNative.CanInitialize(backendType);
+
+        /// <summary>The graph op schema the native bridge was built from (TSGgml_GraphSchemaHash / Version): it must equal
+        /// TensorSharp.Graph.GraphOpSchema's, which <see cref="EnsureBackendAvailable"/> checks.</summary>
+        public static (string Hash, int Version) NativeGraphSchema() => GgmlNative.NativeGraphSchema();
+
+        /// <summary>Applies the process-scope native tunables a tensor-parallel load of <paramref name="tpDegree"/> ranks
+        /// needs before its backend initializes (TS_GGML_TP_CUDA_GRAPHS=0: ggml-cuda's graph capture off).</summary>
+        public static void ApplyTensorParallelProcessTunables(int tpDegree) => GgmlNative.ApplyTensorParallelCudaGraphTunable(tpDegree);
         public static void EnsureBackendAvailable(GgmlBackendType backendType) => GgmlNative.EnsureAvailable(backendType);
 
         /// <summary>Env var (read at Vulkan backend init) selecting the Vulkan device index.</summary>
@@ -1913,46 +1915,6 @@ namespace TensorSharp.GGML
         };
 
         /// <summary>
-        /// Single-token flash attention decode kernel. Reads Q/K/V (post-norm, post-RoPE) for
-        /// the new query position, appends K/V to the persistent KV cache at <paramref name="position"/>,
-        /// and runs ggml_flash_attn_ext on the device against the populated portion of the cache.
-        ///
-        /// All input/output tensors must be F32 contiguous. Q, K, V, and the output are laid out
-        /// as (heads, head_dim) in row-major order (i.e. head-contiguous). The KV caches use the
-        /// usual layout (kv_heads, max_seq_len, head_dim).
-        /// </summary>
-        public static void FlashAttnDecode(Tensor q, Tensor k, Tensor v,
-            Tensor kCache, Tensor vCache, Tensor output,
-            int numHeads, int numKvHeads, int headDim,
-            int maxSeqLen, int position, float scale)
-        {
-            if (q == null || k == null || v == null || kCache == null || vCache == null || output == null)
-                throw new ArgumentNullException("Flash attention decode requires non-null Q/K/V/cache/output tensors.");
-            if (q.ElementType != DType.Float32 || k.ElementType != DType.Float32 || v.ElementType != DType.Float32 ||
-                output.ElementType != DType.Float32)
-                throw new ArgumentException("Flash attention decode requires F32 Q/K/V/output tensors.");
-            if (!IsSupportedKvCacheDType(kCache.ElementType))
-                throw new ArgumentException("Flash attention decode requires an F32, F16, Q8_0 or Q4_0 K cache tensor.");
-            if (vCache.ElementType != kCache.ElementType)
-                throw new ArgumentException("Flash attention decode requires K and V caches to share an element type.");
-
-            IntPtr qPtr = GetBufferStart(q);
-            IntPtr kPtr = GetBufferStart(k);
-            IntPtr vPtr = GetBufferStart(v);
-            IntPtr kcPtr = GetBufferStart(kCache);
-            IntPtr vcPtr = GetBufferStart(vCache);
-            IntPtr outPtr = GetBufferStart(output);
-
-            int kvGgmlType = KvCacheGgmlTypeId(kCache.ElementType);
-
-            GgmlNative.FlashAttnDecode(
-                qPtr, kPtr, vPtr,
-                kcPtr, vcPtr, outPtr,
-                numHeads, numKvHeads, headDim,
-                maxSeqLen, position, scale, kvGgmlType);
-        }
-
-        /// <summary>
         /// Native batched paged-attention forward. Public wrapper around
         /// <see cref="GgmlNative.PagedAttentionForward(float[], float[], float[], float[], int[], int[], int[], int[], int[], int, int, int, int, int, int, float)"/>.
         /// Takes the paged K/V buffer as a flat row-major float[] (layout
@@ -1987,136 +1949,11 @@ namespace TensorSharp.GGML
                 blockSize, scale, slidingWindow);
         }
 
-        /// <summary>Native paged-attention forward with per-head attention
-        /// sinks (gpt-oss style). Pass null for <paramref name="sinksData"/>
-        /// to degenerate to the regular paged attention.</summary>
-        public static void PagedAttentionForwardWithSinks(
-            float[] qData,
-            float[] pagedKData,
-            float[] pagedVData,
-            float[] outData,
-            int[] queryStartLoc,
-            int[] seqLens,
-            int[] positions,
-            int[] blockTableFlat,
-            int[] blockTableOffsets,
-            int numSeqs,
-            int numTokens,
-            int numHeads,
-            int numKvHeads,
-            int headDim,
-            int blockSize,
-            float scale,
-            int slidingWindow,
-            float[] sinksData)
-        {
-            GgmlNative.PagedAttentionForwardWithSinks(
-                qData, pagedKData, pagedVData, outData,
-                queryStartLoc, seqLens, positions,
-                blockTableFlat, blockTableOffsets,
-                numSeqs, numTokens, numHeads, numKvHeads, headDim,
-                blockSize, scale, slidingWindow, sinksData);
-        }
-
-        /// <summary>GPU-resident paged-attention forward. Q and OUT are
-        /// passed as <see cref="IntPtr"/> into existing backend storage
-        /// (typically <c>tensor.Storage.PtrAtElement(tensor.StorageOffset)</c>
-        /// for a GGML-backed <see cref="Tensor"/>). The kernel zero-copy
-        /// binds them to backend buffers so no host-side memcpy / sync
-        /// happens for Q or OUT, eliminating the per-layer queue drain that
-        /// <c>q.GetElementsAsFloat()</c> would otherwise force on the
-        /// Gemma 4 batched path. K/V paged buffers stay as host arrays.
-        /// </summary>
-        public static void PagedAttentionForwardDevice(
-            IntPtr qData,
-            float[] pagedKData,
-            float[] pagedVData,
-            IntPtr outData,
-            int[] queryStartLoc,
-            int[] seqLens,
-            int[] positions,
-            int[] blockTableFlat,
-            int[] blockTableOffsets,
-            int numSeqs,
-            int numTokens,
-            int numHeads,
-            int numKvHeads,
-            int headDim,
-            int blockSize,
-            float scale,
-            int slidingWindow = 0)
-        {
-            GgmlNative.PagedAttentionForwardDevice(
-                qData, pagedKData, pagedVData, outData,
-                queryStartLoc, seqLens, positions,
-                blockTableFlat, blockTableOffsets,
-                numSeqs, numTokens, numHeads, numKvHeads, headDim,
-                blockSize, scale, slidingWindow);
-        }
-
-        /// <summary>GPU-resident paged-attention forward with per-head
-        /// attention sinks. Pass <c>null</c> for <paramref name="sinksData"/>
-        /// to match <see cref="PagedAttentionForwardDevice"/>.</summary>
-        public static void PagedAttentionForwardDeviceWithSinks(
-            IntPtr qData,
-            float[] pagedKData,
-            float[] pagedVData,
-            IntPtr outData,
-            int[] queryStartLoc,
-            int[] seqLens,
-            int[] positions,
-            int[] blockTableFlat,
-            int[] blockTableOffsets,
-            int numSeqs,
-            int numTokens,
-            int numHeads,
-            int numKvHeads,
-            int headDim,
-            int blockSize,
-            float scale,
-            int slidingWindow,
-            float[] sinksData)
-        {
-            GgmlNative.PagedAttentionForwardDeviceWithSinks(
-                qData, pagedKData, pagedVData, outData,
-                queryStartLoc, seqLens, positions,
-                blockTableFlat, blockTableOffsets,
-                numSeqs, numTokens, numHeads, numKvHeads, headDim,
-                blockSize, scale, slidingWindow, sinksData);
-        }
-
-        /// <summary>
-        /// Runs one entire Gemma 4 MoE transformer block (attention + dense
-        /// shared FFN + in-graph-routed experts + all norms/residuals) as a
-        /// single fused GGML graph on the device for decode (seqLen == 1).
-        /// Replaces ~18-20 per-op dispatches per MoE layer, each of which would
-        /// otherwise allocate/free a Metal buffer and synchronise. Throws on
-        /// failure (caller falls back to the per-op TransformerBlock path).
-        /// </summary>
-        public static void Gemma4MoELayerDecode(in Gemma4MoELayerDecodeArgs args)
-        {
-            GgmlNative.Gemma4MoELayerDecode(in args);
-        }
-
-        /// <summary>Fused DiffusionGemma decode layer (whole layer in one GGML graph). Returns false
-        /// without throwing when the backend can't run it, so the caller falls back to the per-op path.</summary>
-        public static bool TryDiffusionDecodeLayer(in DiffusionDecodeLayerArgs args)
-        {
-            return GgmlNative.TryDiffusionDecodeLayer(in args);
-        }
-
         /// <summary>Whole UMT5-XXL text-encoder forward (24 layers, per-layer relative attention
         /// bias) in ONE resident-weight ggml graph: token ids in, final hidden states out.</summary>
         public static bool TryWanT5Encode(in WanT5EncodeArgs args)
         {
             return GgmlNative.TryWanT5Encode(in args);
-        }
-
-        /// <summary>Whole Wan DiT forward (one denoising-step velocity prediction) in ONE
-        /// resident-weight ggml graph; persistent + CUDA-graph-captured per shape on CUDA.</summary>
-        public static bool TryWanDitForward(in WanDitForwardArgs args)
-        {
-            return GgmlNative.TryWanDitForward(in args);
         }
 
         /// <summary>Whole Wan causal 3D video-VAE decode in ONE ggml graph (temporal chunks
@@ -2137,12 +1974,6 @@ namespace TensorSharp.GGML
         public static bool TryMiniMaxH3TextEncode(in H3TextEncodeArgs args)
         {
             return GgmlNative.TryMiniMaxH3TextEncode(in args);
-        }
-
-        /// <summary>One MiniMax-H3 diffusion step in ONE ggml graph.</summary>
-        public static bool TryMiniMaxH3DitForward(in H3DitForwardArgs args)
-        {
-            return GgmlNative.TryMiniMaxH3DitForward(in args);
         }
 
         /// <summary>Single-frame MiniMax-H3 video VAE encode in ONE ggml graph.</summary>
@@ -2209,170 +2040,11 @@ namespace TensorSharp.GGML
             return GgmlNative.TryQwenVaeRun(in args);
         }
 
-        /// <summary>Fused DiffusionGemma lm_head tail (output_norm + lm_head + softcap) in one GGML graph.</summary>
-        public static bool TryDiffusionLmHead(
-            IntPtr hidden, int hiddenSize, int canvasLen,
-            IntPtr outputNormW, IntPtr lmHeadW, int lmHeadType, long lmHeadNe0, long lmHeadNe1, long lmHeadBytes,
-            IntPtr logitsOut, int vocab, float eps, float finalLogitSoftcap)
-        {
-            return GgmlNative.TryDiffusionLmHead(hidden, hiddenSize, canvasLen, outputNormW,
-                lmHeadW, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes, logitsOut, vocab, eps, finalLogitSoftcap);
-        }
-
-        /// <summary>Fused DiffusionGemma lm_head + on-device sample (CUDA only). Computes argmax/entropy/
-        /// multinomial sample/top-K on the device logits and returns only the small per-position outputs.
-        /// Returns false (caller falls back to the host lm_head + sampler) on non-CUDA / failure.</summary>
-        public static bool TryDiffusionLmHeadSample(
-            IntPtr hidden, int hiddenSize, int canvasLen,
-            IntPtr outputNormW, IntPtr lmHeadW, int lmHeadType, long lmHeadNe0, long lmHeadNe1, long lmHeadBytes,
-            int vocab, float eps, float finalLogitSoftcap,
-            float invTemp, IntPtr uHost, int topK,
-            IntPtr argmaxOut, IntPtr entropyOut, IntPtr sampledOut, IntPtr topTokensOut, IntPtr topProbsOut)
-        {
-            return GgmlNative.TryDiffusionLmHeadSample(hidden, hiddenSize, canvasLen, outputNormW,
-                lmHeadW, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes, vocab, eps, finalLogitSoftcap,
-                invTemp, uHost, topK, argmaxOut, entropyOut, sampledOut, topTokensOut, topProbsOut);
-        }
-
-        /// <summary>Fused DiffusionGemma whole-model decode (all layers + lm_head in one graph). Returns
-        /// false without throwing when the backend can't run it, so the caller falls back.</summary>
-        public static bool TryDiffusionModelDecode(
-            DiffusionDecodeLayerArgs[] layers, int numLayers,
-            IntPtr hidden, int hiddenSize, int canvasLen, int promptLen,
-            IntPtr outputNormW, IntPtr lmHeadW, int lmHeadType, long lmHeadNe0, long lmHeadNe1, long lmHeadBytes,
-            IntPtr logitsOut, int vocab, float finalLogitSoftcap)
-        {
-            return GgmlNative.TryDiffusionModelDecode(layers, numLayers, hidden, hiddenSize, canvasLen, promptLen,
-                outputNormW, lmHeadW, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes, logitsOut, vocab, finalLogitSoftcap);
-        }
-
-        /// <summary>
-        /// Model-wide MoE decode: runs every layer (attention + dense FFN +
-        /// in-graph MoE experts) as ONE GGML graph, dispatched/synchronised once
-        /// per token instead of once per layer. Amortises the per-layer graph
-        /// build / Metal encode / sync so the GPU stays saturated. Throws on
-        /// failure (caller falls back to the per-layer path).
-        /// </summary>
-        public static void Gemma4MoEModelDecode(Gemma4MoELayerDecodeArgs[] layers, int numLayers, IntPtr hidden, int hiddenSize, int position)
-        {
-            GgmlNative.Gemma4MoEModelDecode(layers, numLayers, hidden, hiddenSize, position);
-        }
-
-        /// <summary>Folded variant: appends final-norm + lm_head + (tanh) softcap to
-        /// the captured graph, writing logits[vocab] to <paramref name="logits"/> so
-        /// the whole token is one CUDA-graph replay (no separate lm_head dispatch
-        /// disturbing the captured decode graph).</summary>
-        public static void Gemma4MoEModelDecode(Gemma4MoELayerDecodeArgs[] layers, int numLayers, IntPtr hidden, int hiddenSize, int position,
-            IntPtr logits, int vocabSize, IntPtr lmHead, int lmHeadType, long lmHeadNe0, long lmHeadNe1, long lmHeadBytes,
-            IntPtr finalNorm, float logitSoftcap,
-            int tpDegree = 1, IntPtr[] tpPlanOut = null)
-        {
-            GgmlNative.Gemma4MoEModelDecode(layers, numLayers, hidden, hiddenSize, position,
-                logits, vocabSize, lmHead, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes, finalNorm, logitSoftcap,
-                tpDegree, tpPlanOut);
-        }
-
-        /// <summary>True token-batched MoE decode (N concurrent sequences in one
-        /// captured graph). Returns false when the native kernel declines.</summary>
-        public static bool Gemma4MoEModelDecodeBatched(Gemma4MoELayerDecodeArgs[] layers, int numLayers, int nSeqs,
-            IntPtr hidden, IntPtr[] kCacheArr, IntPtr[] vCacheArr, int[] positions,
-            IntPtr logits, int vocabSize, IntPtr lmHead, int lmHeadType, long lmHeadNe0, long lmHeadNe1, long lmHeadBytes,
-            IntPtr finalNorm, float logitSoftcap)
-            => GgmlNative.Gemma4MoEModelDecodeBatched(layers, numLayers, nSeqs, hidden, kCacheArr, vCacheArr, positions,
-                logits, vocabSize, lmHead, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes, finalNorm, logitSoftcap);
-
-        public static void Gemma4ResetMoEBatchedDecodeCache() => GgmlNative.Gemma4ResetMoEBatchedDecodeCache();
-
-
-        /// <summary>Drop the persistent Gemma4 decode-graph cache (call before any
-        /// prefill and on KV reset/grow so the next fused decode rebuilds against
-        /// the current ggml-cuda pool / KV-buffer state).</summary>
-        public static void Gemma4ResetDecodeCache() => GgmlNative.Gemma4ResetDecodeCache();
-
-        public static void Gemma4ResetBatchedDecodeCache() => GgmlNative.Gemma4ResetBatchedDecodeCache();
-
-        /// <summary>Drop the persistent Gemma4 MoE whole-model decode-graph cache
-        /// (CUDA-graph-captured). Call before any prefill and on KV reset/grow so the
-        /// next fused MoE decode rebuilds + re-captures against the current
-        /// ggml-cuda pool / KV-buffer state.</summary>
-        public static void Gemma4MoEResetDecodeCache() => GgmlNative.Gemma4MoEResetDecodeCache();
-
-        /// <summary>Whole GPT-OSS transformer for one token as a single graph
-        /// dispatch (all layers + MoE + folded final norm/LM head). Returns false
-        /// when the kernel refuses the shape so the caller falls back to the
-        /// per-layer path.</summary>
-        public static bool TryGptOssModelDecode(
-            GptOssLayerDecodeArgs[] layers, int numLayers, IntPtr hidden, int hiddenSize, int position,
-            IntPtr logits, int vocabSize, IntPtr lmHead, int lmHeadType,
-            long lmHeadNe0, long lmHeadNe1, long lmHeadBytes, IntPtr finalNorm)
-            => GgmlNative.TryGptOssModelDecode(layers, numLayers, hidden, hiddenSize, position,
-                logits, vocabSize, lmHead, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes, finalNorm);
-
-        /// <summary>Whole GPT-OSS prefill in tensor-parallel plan mode.</summary>
-        public static bool TryGptOssModelPrefillTP(
-            GptOssLayerDecodeArgs[] layers, int numLayers, IntPtr hidden, int hiddenSize,
-            int numTokens, int startPos, IntPtr logits, int vocabSize, IntPtr lmHead, int lmHeadType,
-            long lmHeadNe0, long lmHeadNe1, long lmHeadBytes, IntPtr finalNorm,
-            int tpDegree, IntPtr[] tpPlanOut)
-            => GgmlNative.TryGptOssModelPrefillTP(layers, numLayers, hidden, hiddenSize, numTokens,
-                startPos, logits, vocabSize, lmHead, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes,
-                finalNorm, tpDegree, tpPlanOut);
-
         /// <summary>Publish the whole group's tensor-parallel geometry (total rank
         /// count, this process's global rank offset) so the kernels shard experts
         /// by the cluster rather than by the local device count.</summary>
         public static void TensorParallelSetGlobalGeometry(int globalDegree, int rankOffset)
             => GgmlNative.TensorParallelSetGlobalGeometry(globalDegree, rankOffset);
-
-        /// <summary>Same graph in tensor-parallel plan mode: returns this rank's
-        /// plan instead of executing, for TensorParallelExecutePlans to drive.</summary>
-        public static bool TryGptOssModelDecodeTP(
-            GptOssLayerDecodeArgs[] layers, int numLayers, IntPtr hidden, int hiddenSize, int position,
-            IntPtr logits, int vocabSize, IntPtr lmHead, int lmHeadType,
-            long lmHeadNe0, long lmHeadNe1, long lmHeadBytes, IntPtr finalNorm,
-            int tpDegree, IntPtr[] tpPlanOut)
-            => GgmlNative.TryGptOssModelDecodeTP(layers, numLayers, hidden, hiddenSize, position,
-                logits, vocabSize, lmHead, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes, finalNorm,
-                tpDegree, tpPlanOut);
-
-        /// <summary>TRUE token-batched GPT-OSS decode: one token for each of N
-        /// concurrent sequences in one fused graph, each sequence against its own
-        /// per-request KV cache (see ggml_ops_gptoss_batched.cpp).</summary>
-        public static bool TryGptOssModelDecodeBatched(
-            GptOssLayerDecodeArgs[] layers, int numLayers, int nSeqs, IntPtr hidden,
-            IntPtr[] kCaches, IntPtr[] vCaches, int[] cacheSizes, int[] positions,
-            IntPtr logits, int vocabSize, IntPtr lmHead, int lmHeadType,
-            long lmHeadNe0, long lmHeadNe1, long lmHeadBytes, IntPtr finalNorm,
-            IntPtr sampled, bool wantLogits)
-            => GgmlNative.TryGptOssModelDecodeBatched(layers, numLayers, nSeqs, hidden,
-                kCaches, vCaches, cacheSizes, positions,
-                logits, vocabSize, lmHead, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes, finalNorm,
-                sampled, wantLogits);
-
-        /// <summary>Whole GPT-OSS transformer over a prompt chunk as a single
-        /// graph dispatch (all layers + MoE + folded final norm/LM head over the
-        /// last token). Returns false when the kernel refuses the shape so the
-        /// caller falls back to the per-layer path.</summary>
-        public static bool TryGptOssModelPrefill(
-            GptOssLayerDecodeArgs[] layers, int numLayers, IntPtr hidden, int hiddenSize,
-            int numTokens, int startPos,
-            IntPtr logits, int vocabSize, IntPtr lmHead, int lmHeadType,
-            long lmHeadNe0, long lmHeadNe1, long lmHeadBytes, IntPtr finalNorm)
-            => GgmlNative.TryGptOssModelPrefill(layers, numLayers, hidden, hiddenSize, numTokens, startPos,
-                logits, vocabSize, lmHead, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes, finalNorm);
-
-        /// <summary>Drop the persistent GPT-OSS whole-model decode-graph cache.
-        /// Call before any prefill and on KV reset/grow.</summary>
-        public static void GptOssResetDecodeCache() => GgmlNative.GptOssResetDecodeCache();
-
-        /// <summary>Drop the token-batched GPT-OSS decode state (arena + slot
-        /// graphs). Survives prefills by design; call on model teardown.</summary>
-        public static void GptOssResetBatchedDecodeCache() => GgmlNative.GptOssResetBatchedDecodeCache();
-
-        /// <summary>Copy the device-resident GPT-OSS KV rows back into the host
-        /// mirror (the fused decode graph never does so per token).</summary>
-        public static void GptOssSyncKvCacheToHost(IntPtr kCache, IntPtr vCache, int cacheSize, int rows)
-            => GgmlNative.GptOssSyncKvCacheToHost(kCache, vCache, cacheSize, rows);
 
         /// <summary>
         /// One tensor-parallel rank's GatedDeltaNet block over N tokens: input
@@ -2410,80 +2082,6 @@ namespace TensorSharp.GGML
         }
 
         /// <summary>
-        /// Run the entire Gemma4 MoE transformer over <paramref name="numTokens"/>
-        /// tokens (the MTP verify batch) as ONE GGML graph — the multi-token sibling
-        /// of <see cref="Gemma4MoEModelDecode"/>. Reuses the same per-layer descriptor
-        /// array; writes the per-row layer-stack hidden state (pre output_norm) back
-        /// into <paramref name="hidden"/>. Returns false when the kernel cannot handle
-        /// the shape (caller falls back to the per-op verify).
-        /// </summary>
-        public static bool Gemma4MoEModelVerify(Gemma4MoELayerDecodeArgs[] layers, int numLayers, IntPtr hidden, int hiddenSize, int startPos, int numTokens,
-            byte[] mmIsExcept = null, int tpDegree = 1, IntPtr[] tpPlanOut = null)
-        {
-            return GgmlNative.Gemma4MoEModelVerify(layers, numLayers, hidden, hiddenSize, startPos, numTokens, mmIsExcept, tpDegree, tpPlanOut);
-        }
-
-        /// <summary>Release every rank's parked tensor-parallel MoE verify graph.</summary>
-        public static void Gemma4MoEReleaseVerifyTpGraphs() => GgmlNative.Gemma4MoEReleaseVerifyTpGraphs();
-
-        public static void Gemma4LayerPrefill(
-            IntPtr hiddenData, int hiddenSize, int seqLen,
-            IntPtr attnNormW,
-            IntPtr qkvW, int qkvType, long qkvNe0, long qkvNe1, long qkvBytes,
-            IntPtr qNormW, IntPtr kNormW,
-            IntPtr oW, int oType, long oNe0, long oNe1, long oBytes,
-            IntPtr postAttnNormW,
-            IntPtr ffnNormW,
-            IntPtr guW, int guType, long guNe0, long guNe1, long guBytes,
-            IntPtr downW, int downType, long downNe0, long downNe1, long downBytes,
-            IntPtr postFfnNormW,
-            IntPtr kCacheData, IntPtr vCacheData,
-            int numHeads, int kvHeads, int headDim,
-            int cacheSize, int startPos,
-            int isLocal, int slidingWindow,
-            float ropeBase, int ropeDims,
-            IntPtr ropeFreqFactors, int freqFactorsLen,
-            float layerScalar, float eps,
-            IntPtr swaPrevK = default, IntPtr swaPrevV = default, int prevWindowLen = 0,
-            IntPtr pleInputData = default, int pleDim = 0,
-            IntPtr pleGateW = default, int pleGateType = 0, long pleGateNe0 = 0, long pleGateNe1 = 0, long pleGateBytes = 0,
-            IntPtr pleProjW = default, int pleProjType = 0, long pleProjNe0 = 0, long pleProjNe1 = 0, long pleProjBytes = 0,
-            IntPtr plePostNormW = default,
-            IntPtr freshKOut = default, IntPtr freshVOut = default,
-            int isShared = 0,
-            IntPtr donorK = default, IntPtr donorV = default, int donorKvLen = 0,
-            int kvCacheType = 0)
-        {
-            GgmlNative.Gemma4LayerPrefill(
-                hiddenData, hiddenSize, seqLen,
-                attnNormW,
-                qkvW, qkvType, qkvNe0, qkvNe1, qkvBytes,
-                qNormW, kNormW,
-                oW, oType, oNe0, oNe1, oBytes,
-                postAttnNormW,
-                ffnNormW,
-                guW, guType, guNe0, guNe1, guBytes,
-                downW, downType, downNe0, downNe1, downBytes,
-                postFfnNormW,
-                kCacheData, vCacheData,
-                numHeads, kvHeads, headDim,
-                cacheSize, startPos,
-                isLocal, slidingWindow,
-                ropeBase, ropeDims,
-                ropeFreqFactors, freqFactorsLen,
-                layerScalar, eps,
-                swaPrevK, swaPrevV, prevWindowLen,
-                pleInputData, pleDim,
-                pleGateW, pleGateType, pleGateNe0, pleGateNe1, pleGateBytes,
-                pleProjW, pleProjType, pleProjNe0, pleProjNe1, pleProjBytes,
-                plePostNormW,
-                freshKOut, freshVOut,
-                isShared,
-                donorK, donorV, donorKvLen,
-                kvCacheType);
-        }
-
-        /// <summary>
         /// Fused multi-token prefill attention. Runs Q*K^T → causal mask → softmax → *V as
         /// a single GGML graph on the device (Metal/CUDA/CPU), eliminating ~5 separate C# → GGML
         /// round trips. Supports GQA and optional sliding window.
@@ -2502,17 +2100,6 @@ namespace TensorSharp.GGML
             int numHeads, int numKvHeads, int headDim,
             int seqLen, int kvLen,
             int maskStartPos, int slidingWindow, float scale, int inputFormat = 0)
-            => FusedPrefillAttention(q, k, v, output, numHeads, numKvHeads, headDim,
-                seqLen, kvLen, maskStartPos, slidingWindow, scale, inputFormat, false);
-
-        /// <summary>Fused prefill variant retaining the original per-op attention's default
-        /// matmul precision and exact sequence extent when <paramref name="matchPerOpPrecision"/>
-        /// is true. The original public overload and native ABI remain unchanged.</summary>
-        public static void FusedPrefillAttention(Tensor q, Tensor k, Tensor v, Tensor output,
-            int numHeads, int numKvHeads, int headDim,
-            int seqLen, int kvLen,
-            int maskStartPos, int slidingWindow, float scale, int inputFormat,
-            bool matchPerOpPrecision)
         {
             if (q == null) throw new ArgumentNullException(nameof(q));
             if (k == null) throw new ArgumentNullException(nameof(k));
@@ -2536,7 +2123,7 @@ namespace TensorSharp.GGML
                 qPtr, kPtr, vPtr, outPtr,
                 numHeads, numKvHeads, headDim,
                 seqLen, kvLen,
-                maskStartPos, slidingWindow, scale, inputFormat, matchPerOpPrecision);
+                maskStartPos, slidingWindow, scale, inputFormat);
         }
 
         /// <summary>
@@ -2573,55 +2160,6 @@ namespace TensorSharp.GGML
                 numHeads, numKvHeads, headDim,
                 seqLen, kvLen, kvCacheLen,
                 maskStartPos, slidingWindow, scale, museSpark2DUploads);
-        }
-
-        /// <summary>
-        /// Fused GPT-OSS attention layer prefill: full attention block (input
-        /// RMSNorm + fused QKV (+bias) + RoPE + KV-cache append +
-        /// causal/SWA mask + softmax-with-sinks + attention + output projection
-        /// (+bias) + residual add) as a single GGML graph dispatch per layer.
-        ///
-        /// Replaces the ~10 separate per-op submissions on the per-op GPT-OSS
-        /// prefill path (each its own Metal command buffer). Mirrors the
-        /// llama.cpp graph in src/models/openai-moe-iswa.cpp and the existing
-        /// TSGgml_Gemma4LayerPrefill template.
-        /// </summary>
-        public static void GptOssAttentionLayerPrefill(
-            IntPtr hiddenData, int hiddenSize, int seqLen,
-            IntPtr attnNormW,
-            IntPtr qkvW, int qkvType, long qkvNe0, long qkvNe1, long qkvBytes,
-            IntPtr qkvB,
-            int isQkvFused,
-            IntPtr kW, int kType, long kNe0, long kNe1, long kBytes,
-            IntPtr kB,
-            IntPtr vW, int vType, long vNe0, long vNe1, long vBytes,
-            IntPtr vB,
-            IntPtr oW, int oType, long oNe0, long oNe1, long oBytes,
-            IntPtr oB,
-            IntPtr kCacheData, IntPtr vCacheData,
-            int numHeads, int kvHeads, int headDim,
-            int cacheSize, int startPos,
-            int isSwa, int slidingWindow,
-            IntPtr sinksData,
-            float ropeBase, float ropeFreqScale, int ropeDims,
-            int originalContextLength,
-            int kvCacheType, float eps)
-        {
-            GgmlNative.GptOssAttentionLayerPrefill(
-                hiddenData, hiddenSize, seqLen,
-                attnNormW,
-                qkvW, qkvType, qkvNe0, qkvNe1, qkvBytes, qkvB, isQkvFused,
-                kW, kType, kNe0, kNe1, kBytes, kB,
-                vW, vType, vNe0, vNe1, vBytes, vB,
-                oW, oType, oNe0, oNe1, oBytes, oB,
-                kCacheData, vCacheData,
-                numHeads, kvHeads, headDim,
-                cacheSize, startPos,
-                isSwa, slidingWindow,
-                sinksData,
-                ropeBase, ropeFreqScale, ropeDims,
-                originalContextLength,
-                kvCacheType, eps);
         }
 
         /// <summary>Test probe of the TensorSharp Metal grouped expert kernels (tsm/tsm_moe.mm): one layer's held routes
@@ -2937,6 +2475,31 @@ namespace TensorSharp.GGML
             => GgmlNative.TSGgml_HostExpertRows(gate, up, down, gateType, upType, downType, numExperts, hidden, nFf, nUsed, rows,
                 x, ids, weights, skip, output) != 0;
 
+        /// <summary><see cref="HostExpertRows(IntPtr, IntPtr, IntPtr, int, int, int, int, int, int, int, int, float*, int*, float*, byte*, float*)"/>
+        /// with the activation (0: silu(gate) * up; 2: gelu_tanh(gate) * up) and, when <paramref name="up"/> is zero, a fused
+        /// [gate | up] stack in <paramref name="gate"/> (2 <paramref name="nFf"/> rows an expert, gate first).</summary>
+        public static unsafe bool HostExpertRows(IntPtr gate, IntPtr up, IntPtr down, int gateType, int upType, int downType,
+            int numExperts, int hidden, int nFf, int nUsed, int rows, float* x, int* ids, float* weights, byte* skip, float* output,
+            int activation)
+            => GgmlNative.TSGgml_HostExpertRowsAct(gate, up, down, gateType, upType, downType, numExperts, hidden, nFf, nUsed, rows,
+                x, ids, weights, skip, output, activation) != 0;
+
+        /// <summary>GPT-OSS's biased experts on the host: (gate x + gate bias) and (up x + up bias), ggml_swiglu_oai at
+        /// <paramref name="alpha"/> and <paramref name="limit"/>, then down plus its bias, weighted (ggml's CPU evaluation of an
+        /// offloaded layer). Biases F32 [experts, nFf] (gate, up) and [experts, hidden] (down); a skipped slot adds nothing.</summary>
+        public static unsafe bool HostExpertRowsOai(IntPtr gate, IntPtr up, IntPtr down, int gateType, int upType, int downType,
+            int numExperts, int hidden, int nFf, int nUsed, int rows, float* x, int* ids, float* weights, byte* skip, float* output,
+            float* gateBias, float* upBias, float* downBias, float alpha, float limit)
+            => GgmlNative.TSGgml_HostExpertRowsOai(gate, up, down, gateType, upType, downType, numExperts, hidden, nFf, nUsed, rows,
+                x, ids, weights, skip, output, gateBias, upBias, downBias, alpha, limit) != 0;
+
+        /// <summary>The same for one-projection experts (Nemotron-H): relu(s up x)^2, then down, <paramref name="upScales"/>
+        /// each route's s ([rows, nUsed] as the weights; null for 1).</summary>
+        public static unsafe bool HostExpertRowsReluSquared(IntPtr up, IntPtr down, int upType, int downType, int numExperts, int hidden,
+            int nFf, int nUsed, int rows, float* x, int* ids, float* weights, float* upScales, byte* skip, float* output)
+            => GgmlNative.TSGgml_HostExpertRowsReluSquared(up, down, upType, downType, numExperts, hidden, nFf, nUsed, rows,
+                x, ids, weights, upScales, skip, output) != 0;
+
         public static void HostExpertIoUnregister(IntPtr baseAddress) => GgmlNative.TSGgml_HostExpertIoUnregister(baseAddress);
 
         /// <summary>True when weight uploads can read a registered file directly instead of
@@ -3007,471 +2570,6 @@ namespace TensorSharp.GGML
                 alphaView, betaView, stateView, gatedOutView,
                 dtBiasData, aLogData, ssmNormWData,
                 chunkSize, eps, gateMode);
-        }
-
-        /// <summary>
-        /// Batched per-token Nemotron Mamba2 step. Runs all (sequence, token)
-        /// pairs in the batched decode/prefill step in one native call,
-        /// indexing each sequence's persistent conv FIFO + SSM state via the
-        /// <see cref="NemoMamba2BatchedSeqDesc"/> entries.
-        /// </summary>
-        public static void NemotronMamba2BatchedStep(
-            NemoMamba2BatchedSeqDesc[] seqs,
-            int numTokens,
-            IntPtr packedBatched,
-            int dInProjTotal,
-            int dInner, int dState, int nHead, int headDim, int nGroup, int dConv,
-            IntPtr convWt, IntPtr convBias, IntPtr dtBias, IntPtr aLog,
-            IntPtr dData, IntPtr ssmNormW,
-            float eps,
-            IntPtr outBatched)
-        {
-            if (seqs == null || seqs.Length == 0)
-                throw new ArgumentException("seqs must be non-empty.", nameof(seqs));
-            if (packedBatched == IntPtr.Zero || outBatched == IntPtr.Zero)
-                throw new ArgumentException("packedBatched and outBatched must be non-null.");
-
-            GgmlNative.NemotronMamba2BatchedStep(
-                seqs, numTokens, packedBatched, dInProjTotal,
-                dInner, dState, nHead, headDim, nGroup, dConv,
-                convWt, convBias, dtBias, aLog, dData, ssmNormW,
-                eps, outBatched);
-        }
-
-        /// <summary>
-        /// Native Nemotron Mamba2 prefill core. Runs the causal conv, SSM scan, gate,
-        /// and optional group RMSNorm as one GGML graph, updating the recurrent states
-        /// in place.
-        /// </summary>
-        public static unsafe void NemotronMamba2Prefill(
-            Tensor projected,
-            Tensor hiddenOut,
-            float[] convState,
-            float[] ssmState,
-            IntPtr convWeightData,
-            IntPtr convBiasData,
-            IntPtr dtBiasData,
-            IntPtr aData,
-            IntPtr dData,
-            IntPtr ssmNormData,
-            int dInner,
-            int dState,
-            int nHead,
-            int headDim,
-            int nGroup,
-            int dConv,
-            float eps)
-        {
-            if (projected == null || hiddenOut == null)
-                throw new ArgumentNullException(nameof(projected), "projected and hiddenOut must be non-null.");
-            if (convState == null || ssmState == null)
-                throw new ArgumentNullException(nameof(convState), "convState and ssmState must be non-null.");
-            if (convWeightData == IntPtr.Zero || dtBiasData == IntPtr.Zero || aData == IntPtr.Zero)
-                throw new ArgumentException("convWeightData, dtBiasData, and aData must be non-null pointers.");
-
-            if (!TryCreateStandardView(projected, out GgmlTensorView2D projectedView)
-                || !TryCreateStandardView(hiddenOut, out GgmlTensorView2D hiddenOutView))
-            {
-                throw new NotSupportedException("NemotronMamba2Prefill requires Float32 tensors with row-contiguous 2D layouts.");
-            }
-
-            fixed (float* convStatePtr = convState)
-            fixed (float* ssmStatePtr = ssmState)
-            {
-                GgmlNative.NemotronMamba2Prefill(
-                    projectedView,
-                    hiddenOutView,
-                    (IntPtr)convStatePtr,
-                    convState.Length,
-                    (IntPtr)ssmStatePtr,
-                    ssmState.Length,
-                    convWeightData,
-                    convBiasData,
-                    dtBiasData,
-                    aData,
-                    dData,
-                    ssmNormData,
-                    dInner,
-                    dState,
-                    nHead,
-                    headDim,
-                    nGroup,
-                    dConv,
-                    eps);
-            }
-        }
-
-        /// <summary>
-        /// Native Nemotron Mamba2 single-token decode core. The native side keeps
-        /// a persistent recurrent state cache keyed by <paramref name="stateKey"/>;
-        /// pass <paramref name="initializeState"/> after reset/prefill to upload
-        /// the managed state arrays once.
-        /// </summary>
-        public static unsafe void NemotronMamba2Decode(
-            ulong stateKey,
-            Tensor projected,
-            Tensor hiddenOut,
-            float[] convState,
-            float[] ssmState,
-            bool initializeState,
-            bool downloadState,
-            IntPtr convWeightData,
-            IntPtr convBiasData,
-            IntPtr dtBiasData,
-            IntPtr aData,
-            IntPtr dData,
-            IntPtr ssmNormData,
-            int dInner,
-            int dState,
-            int nHead,
-            int headDim,
-            int nGroup,
-            int dConv,
-            float eps)
-        {
-            if (stateKey == 0)
-                throw new ArgumentException("stateKey must be non-zero.", nameof(stateKey));
-            if (projected == null || hiddenOut == null)
-                throw new ArgumentNullException(nameof(projected), "projected and hiddenOut must be non-null.");
-            if (convState == null || ssmState == null)
-                throw new ArgumentNullException(nameof(convState), "convState and ssmState must be non-null.");
-            if (convWeightData == IntPtr.Zero || dtBiasData == IntPtr.Zero || aData == IntPtr.Zero)
-                throw new ArgumentException("convWeightData, dtBiasData, and aData must be non-null pointers.");
-
-            if (!TryCreateStandardView(projected, out GgmlTensorView2D projectedView)
-                || !TryCreateStandardView(hiddenOut, out GgmlTensorView2D hiddenOutView))
-            {
-                throw new NotSupportedException("NemotronMamba2Decode requires Float32 tensors with row-contiguous 2D layouts.");
-            }
-
-            fixed (float* convStatePtr = convState)
-            fixed (float* ssmStatePtr = ssmState)
-            {
-                GgmlNative.NemotronMamba2Decode(
-                    stateKey,
-                    projectedView,
-                    hiddenOutView,
-                    (IntPtr)convStatePtr,
-                    convState.Length,
-                    (IntPtr)ssmStatePtr,
-                    ssmState.Length,
-                    initializeState,
-                    downloadState,
-                    convWeightData,
-                    convBiasData,
-                    dtBiasData,
-                    aData,
-                    dData,
-                    ssmNormData,
-                    dInner,
-                    dState,
-                    nHead,
-                    headDim,
-                    nGroup,
-                    dConv,
-                    eps);
-            }
-        }
-
-        public static void NemotronMamba2DecodeClear(ulong modelKey) =>
-            GgmlNative.NemotronMamba2DecodeClear(modelKey);
-
-        /// <summary>
-        /// Copy the device-resident recurrent state that <see cref="NemotronMamba2Decode"/>
-        /// keeps for <paramref name="stateKey"/> back into the host arrays. Returns false when
-        /// the native library has no entry for the key (the host arrays are authoritative).
-        /// </summary>
-        public static unsafe bool NemotronMamba2DecodeReadState(ulong stateKey, float[] convState, float[] ssmState)
-        {
-            if (stateKey == 0)
-                throw new ArgumentException("stateKey must be non-zero.", nameof(stateKey));
-            ArgumentNullException.ThrowIfNull(convState);
-            ArgumentNullException.ThrowIfNull(ssmState);
-            fixed (float* convPtr = convState)
-            fixed (float* ssmPtr = ssmState)
-            {
-                return GgmlNative.NemotronMamba2DecodeReadState(
-                    stateKey, (IntPtr)convPtr, convState.Length, (IntPtr)ssmPtr, ssmState.Length);
-            }
-        }
-
-        public static void Gemma4ModelDecode(
-            IntPtr hiddenData, int hiddenSize, int numLayers,
-            IntPtr[] attnNormArr, IntPtr[] qkvArr, IntPtr[] qNormArr, IntPtr[] kNormArr,
-            IntPtr[] oArr, IntPtr[] postAttnNormArr,
-            IntPtr[] ffnNormArr, IntPtr[] guArr, IntPtr[] downArr, IntPtr[] postFfnNormArr,
-            IntPtr[] kCacheArr, IntPtr[] vCacheArr,
-            int[] headDimArr, int[] kvHeadsArr, int[] cacheSizeArr, int[] isLocalArr,
-            int[] kvSourceArr,
-            float[] ropeBaseArr, float[] layerScalarArr,
-            int[] qkvTypeArr, long[] qkvNe0Arr, long[] qkvNe1Arr, long[] qkvBytesArr,
-            int[] oTypeArr, long[] oNe0Arr, long[] oNe1Arr, long[] oBytesArr,
-            int[] guTypeArr, long[] guNe0Arr, long[] guNe1Arr, long[] guBytesArr,
-            int[] downTypeArr, long[] downNe0Arr, long[] downNe1Arr, long[] downBytesArr,
-            int numHeads, int position,
-            float eps, int slidingWindow,
-            IntPtr ropeFreqFactors, int ropeFreqFactorsLen,
-            int[] ropeNDimsArr,
-            IntPtr pleData, int pleDim,
-            IntPtr[] pleGateArr, int[] pleGateTypeArr, long[] pleGateNe0Arr, long[] pleGateNe1Arr, long[] pleGateBytesArr,
-            IntPtr[] pleProjArr, int[] pleProjTypeArr, long[] pleProjNe0Arr, long[] pleProjNe1Arr, long[] pleProjBytesArr,
-            IntPtr[] plePostNormArr,
-            int kvCacheType = 0,
-            IntPtr[] kArr = null, int[] kTypeArr = null, long[] kNe0Arr = null, long[] kNe1Arr = null, long[] kBytesArr = null,
-            IntPtr[] vArr = null, int[] vTypeArr = null, long[] vNe0Arr = null, long[] vNe1Arr = null, long[] vBytesArr = null,
-            IntPtr logitsData = default, int vocabSize = 0,
-            IntPtr lmHeadData = default, int lmHeadType = 0, long lmHeadNe0 = 0, long lmHeadNe1 = 0, long lmHeadBytes = 0,
-            IntPtr finalNormData = default, float logitSoftcap = 0f,
-            IntPtr pleTokenEmbdData = default, int pleTokenEmbdType = 0,
-            long pleTokenEmbdNe0 = 0, long pleTokenEmbdNe1 = 0, long pleTokenEmbdBytes = 0,
-            int pleTokenId = -1,
-            IntPtr pleModelProjData = default, int pleModelProjType = 0,
-            long pleModelProjNe0 = 0, long pleModelProjNe1 = 0, long pleModelProjBytes = 0,
-            IntPtr pleModelProjNormData = default,
-            int tpDegree = 1, IntPtr[] tpPlanOut = null,
-            IntPtr[] gateArr = null, int[] gateTypeArr = null, long[] gateNe0Arr = null, long[] gateNe1Arr = null, long[] gateBytesArr = null,
-            IntPtr[] upArr = null, int[] upTypeArr = null, long[] upNe0Arr = null, long[] upNe1Arr = null, long[] upBytesArr = null)
-        {
-            GgmlNative.Gemma4ModelDecode(
-                hiddenData, hiddenSize, numLayers,
-                attnNormArr, qkvArr, qNormArr, kNormArr,
-                oArr, postAttnNormArr,
-                ffnNormArr, guArr, downArr, postFfnNormArr,
-                kCacheArr, vCacheArr,
-                headDimArr, kvHeadsArr, cacheSizeArr, isLocalArr,
-                kvSourceArr,
-                ropeBaseArr, layerScalarArr,
-                qkvTypeArr, qkvNe0Arr, qkvNe1Arr, qkvBytesArr,
-                oTypeArr, oNe0Arr, oNe1Arr, oBytesArr,
-                guTypeArr, guNe0Arr, guNe1Arr, guBytesArr,
-                downTypeArr, downNe0Arr, downNe1Arr, downBytesArr,
-                numHeads, position,
-                eps, slidingWindow,
-                ropeFreqFactors, ropeFreqFactorsLen,
-                ropeNDimsArr,
-                pleData, pleDim,
-                pleGateArr, pleGateTypeArr, pleGateNe0Arr, pleGateNe1Arr, pleGateBytesArr,
-                pleProjArr, pleProjTypeArr, pleProjNe0Arr, pleProjNe1Arr, pleProjBytesArr,
-                plePostNormArr, kvCacheType,
-                kArr, kTypeArr, kNe0Arr, kNe1Arr, kBytesArr,
-                vArr, vTypeArr, vNe0Arr, vNe1Arr, vBytesArr,
-                logitsData, vocabSize,
-                lmHeadData, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes,
-                finalNormData, logitSoftcap,
-                pleTokenEmbdData, pleTokenEmbdType,
-                pleTokenEmbdNe0, pleTokenEmbdNe1, pleTokenEmbdBytes,
-                pleTokenId,
-                pleModelProjData, pleModelProjType,
-                pleModelProjNe0, pleModelProjNe1, pleModelProjBytes,
-                pleModelProjNormData,
-                tpDegree, tpPlanOut,
-                gateArr, gateTypeArr, gateNe0Arr, gateNe1Arr, gateBytesArr,
-                upArr, upTypeArr, upNe0Arr, upNe1Arr, upBytesArr);
-        }
-
-        /// <summary>True token-batched dense decode: N concurrent sequences, one token
-        /// each, in one fused graph, with the KV-donor map (<paramref name="kvSourceArr"/>)
-        /// and per-row PLE, gathered in-kernel from the quantized table over
-        /// <paramref name="pleTokenIds"/> (preferred) or uploaded through
-        /// <paramref name="pleData"/> ([nSeqs][numLayers*pleDim] F32).
-        /// <paramref name="cacheSizeArr"/> is [numLayers*nSeqs] in layer-major order:
-        /// every sequence has its own capacities. Returns false when the kernel
-        /// declines (a global layer's cache is too small) so the caller falls back
-        /// to round-robin.</summary>
-        public static bool Gemma4ModelDecodeBatched(
-            IntPtr hiddenData, int hiddenSize, int numLayers, int nSeqs,
-            IntPtr[] attnNormArr, IntPtr[] qkvArr, IntPtr[] qNormArr, IntPtr[] kNormArr,
-            IntPtr[] oArr, IntPtr[] postAttnNormArr,
-            IntPtr[] ffnNormArr, IntPtr[] guArr, IntPtr[] downArr, IntPtr[] postFfnNormArr,
-            IntPtr[] kCacheArr, IntPtr[] vCacheArr,
-            int[] headDimArr, int[] kvHeadsArr, int[] cacheSizeArr, int[] isLocalArr,
-            float[] ropeBaseArr, float[] layerScalarArr,
-            int[] qkvTypeArr, long[] qkvNe0Arr, long[] qkvNe1Arr, long[] qkvBytesArr,
-            int[] oTypeArr, long[] oNe0Arr, long[] oNe1Arr, long[] oBytesArr,
-            int[] guTypeArr, long[] guNe0Arr, long[] guNe1Arr, long[] guBytesArr,
-            int[] downTypeArr, long[] downNe0Arr, long[] downNe1Arr, long[] downBytesArr,
-            int numHeads, int[] positions,
-            float eps, int slidingWindow,
-            IntPtr ropeFreqFactors, int ropeFreqFactorsLen,
-            int[] ropeNDimsArr,
-            int kvCacheType,
-            IntPtr[] kArr, int[] kTypeArr, long[] kNe0Arr, long[] kNe1Arr, long[] kBytesArr,
-            IntPtr[] vArr, int[] vTypeArr, long[] vNe0Arr, long[] vNe1Arr, long[] vBytesArr,
-            IntPtr logitsData, int vocabSize,
-            IntPtr lmHeadData, int lmHeadType, long lmHeadNe0, long lmHeadNe1, long lmHeadBytes,
-            IntPtr finalNormData, float logitSoftcap,
-            int[] kvSourceArr,
-            IntPtr pleData, int pleDim,
-            IntPtr[] pleGateArr, int[] pleGateTypeArr, long[] pleGateNe0Arr, long[] pleGateNe1Arr, long[] pleGateBytesArr,
-            IntPtr[] pleProjArr, int[] pleProjTypeArr, long[] pleProjNe0Arr, long[] pleProjNe1Arr, long[] pleProjBytesArr,
-            IntPtr[] plePostNormArr,
-            IntPtr pleTokenEmbdData, int pleTokenEmbdType,
-            long pleTokenEmbdNe0, long pleTokenEmbdNe1, long pleTokenEmbdBytes,
-            int[] pleTokenIds,
-            IntPtr pleModelProjData, int pleModelProjType,
-            long pleModelProjNe0, long pleModelProjNe1, long pleModelProjBytes,
-            IntPtr pleModelProjNormData)
-        {
-            return GgmlNative.Gemma4ModelDecodeBatched(
-                hiddenData, hiddenSize, numLayers, nSeqs,
-                attnNormArr, qkvArr, qNormArr, kNormArr,
-                oArr, postAttnNormArr,
-                ffnNormArr, guArr, downArr, postFfnNormArr,
-                kCacheArr, vCacheArr,
-                headDimArr, kvHeadsArr, cacheSizeArr, isLocalArr,
-                ropeBaseArr, layerScalarArr,
-                qkvTypeArr, qkvNe0Arr, qkvNe1Arr, qkvBytesArr,
-                oTypeArr, oNe0Arr, oNe1Arr, oBytesArr,
-                guTypeArr, guNe0Arr, guNe1Arr, guBytesArr,
-                downTypeArr, downNe0Arr, downNe1Arr, downBytesArr,
-                numHeads, positions,
-                eps, slidingWindow,
-                ropeFreqFactors, ropeFreqFactorsLen,
-                ropeNDimsArr,
-                kvCacheType,
-                kArr, kTypeArr, kNe0Arr, kNe1Arr, kBytesArr,
-                vArr, vTypeArr, vNe0Arr, vNe1Arr, vBytesArr,
-                logitsData, vocabSize,
-                lmHeadData, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes,
-                finalNormData, logitSoftcap,
-                kvSourceArr,
-                pleData, pleDim,
-                pleGateArr, pleGateTypeArr, pleGateNe0Arr, pleGateNe1Arr, pleGateBytesArr,
-                pleProjArr, pleProjTypeArr, pleProjNe0Arr, pleProjNe1Arr, pleProjBytesArr,
-                plePostNormArr,
-                pleTokenEmbdData, pleTokenEmbdType,
-                pleTokenEmbdNe0, pleTokenEmbdNe1, pleTokenEmbdBytes,
-                pleTokenIds,
-                pleModelProjData, pleModelProjType,
-                pleModelProjNe0, pleModelProjNe1, pleModelProjBytes,
-                pleModelProjNormData);
-        }
-
-        /// <summary>Fused multi-token speculative verify. Returns false when the
-        /// native kernel declines (total length past the SWA window) — caller falls
-        /// back to the per-op path.</summary>
-        public static bool Gemma4ModelVerify(
-            IntPtr hiddenData, int hiddenSize, int numLayers, int numTokens,
-            IntPtr[] attnNormArr, IntPtr[] qkvArr, IntPtr[] qNormArr, IntPtr[] kNormArr,
-            IntPtr[] oArr, IntPtr[] postAttnNormArr,
-            IntPtr[] ffnNormArr, IntPtr[] guArr, IntPtr[] downArr, IntPtr[] postFfnNormArr,
-            IntPtr[] kCacheArr, IntPtr[] vCacheArr,
-            int[] headDimArr, int[] kvHeadsArr, int[] cacheSizeArr, int[] isLocalArr,
-            float[] ropeBaseArr, float[] layerScalarArr,
-            int[] qkvTypeArr, long[] qkvNe0Arr, long[] qkvNe1Arr, long[] qkvBytesArr,
-            int[] oTypeArr, long[] oNe0Arr, long[] oNe1Arr, long[] oBytesArr,
-            int[] guTypeArr, long[] guNe0Arr, long[] guNe1Arr, long[] guBytesArr,
-            int[] downTypeArr, long[] downNe0Arr, long[] downNe1Arr, long[] downBytesArr,
-            int numHeads, int startPos, float eps,
-            IntPtr ropeFreqFactors, int ropeFreqFactorsLen, int[] ropeNDimsArr,
-            int kvCacheType,
-            IntPtr[] kArr, int[] kTypeArr, long[] kNe0Arr, long[] kNe1Arr, long[] kBytesArr,
-            IntPtr[] vArr, int[] vTypeArr, long[] vNe0Arr, long[] vNe1Arr, long[] vBytesArr,
-            int[] kvSourceArr,
-            IntPtr pleData, int pleDim,
-            IntPtr[] pleGateArr, int[] pleGateTypeArr, long[] pleGateNe0Arr, long[] pleGateNe1Arr, long[] pleGateBytesArr,
-            IntPtr[] pleProjArr, int[] pleProjTypeArr, long[] pleProjNe0Arr, long[] pleProjNe1Arr, long[] pleProjBytesArr,
-            IntPtr[] plePostNormArr,
-            byte[] isExceptArr = null,
-            IntPtr pleTokenEmbdData = default, int pleTokenEmbdType = 0,
-            long pleTokenEmbdNe0 = 0, long pleTokenEmbdNe1 = 0, long pleTokenEmbdBytes = 0,
-            int[] pleTokenIds = null,
-            IntPtr pleProjWData = default, int pleProjWType = 0,
-            long pleProjWNe0 = 0, long pleProjWNe1 = 0, long pleProjWBytes = 0,
-            IntPtr pleProjNormData = default,
-            int tpDegree = 1, IntPtr[] tpPlanOut = null,
-            IntPtr[] gateArr = null, int[] gateTypeArr = null, long[] gateNe0Arr = null, long[] gateNe1Arr = null, long[] gateBytesArr = null,
-            IntPtr[] upArr = null, int[] upTypeArr = null, long[] upNe0Arr = null, long[] upNe1Arr = null, long[] upBytesArr = null,
-            IntPtr logitsData = default, int vocabSize = 0,
-            IntPtr lmHeadData = default, int lmHeadType = 0, long lmHeadNe0 = 0, long lmHeadNe1 = 0, long lmHeadBytes = 0,
-            IntPtr finalNormData = default, float logitSoftcap = 0f)
-        {
-            return GgmlNative.Gemma4ModelVerify(
-                hiddenData, hiddenSize, numLayers, numTokens,
-                attnNormArr, qkvArr, qNormArr, kNormArr,
-                oArr, postAttnNormArr,
-                ffnNormArr, guArr, downArr, postFfnNormArr,
-                kCacheArr, vCacheArr,
-                headDimArr, kvHeadsArr, cacheSizeArr, isLocalArr,
-                ropeBaseArr, layerScalarArr,
-                qkvTypeArr, qkvNe0Arr, qkvNe1Arr, qkvBytesArr,
-                oTypeArr, oNe0Arr, oNe1Arr, oBytesArr,
-                guTypeArr, guNe0Arr, guNe1Arr, guBytesArr,
-                downTypeArr, downNe0Arr, downNe1Arr, downBytesArr,
-                numHeads, startPos, eps,
-                ropeFreqFactors, ropeFreqFactorsLen, ropeNDimsArr,
-                kvCacheType,
-                kArr, kTypeArr, kNe0Arr, kNe1Arr, kBytesArr,
-                vArr, vTypeArr, vNe0Arr, vNe1Arr, vBytesArr,
-                kvSourceArr,
-                pleData, pleDim,
-                pleGateArr, pleGateTypeArr, pleGateNe0Arr, pleGateNe1Arr, pleGateBytesArr,
-                pleProjArr, pleProjTypeArr, pleProjNe0Arr, pleProjNe1Arr, pleProjBytesArr,
-                plePostNormArr,
-                isExceptArr,
-                pleTokenEmbdData, pleTokenEmbdType,
-                pleTokenEmbdNe0, pleTokenEmbdNe1, pleTokenEmbdBytes,
-                pleTokenIds,
-                pleProjWData, pleProjWType,
-                pleProjWNe0, pleProjWNe1, pleProjWBytes,
-                pleProjNormData,
-                tpDegree, tpPlanOut,
-                gateArr, gateTypeArr, gateNe0Arr, gateNe1Arr, gateBytesArr,
-                upArr, upTypeArr, upNe0Arr, upNe1Arr, upBytesArr,
-                logitsData, vocabSize,
-                lmHeadData, lmHeadType, lmHeadNe0, lmHeadNe1, lmHeadBytes,
-                finalNormData, logitSoftcap);
-        }
-
-        /// <summary>
-        /// Release every rank's parked tensor-parallel verify graph (its ggml
-        /// context and per-call compute buffer). Call on teardown or KV reset.
-        /// </summary>
-        public static void Gemma4ReleaseVerifyTpGraphs() => GgmlNative.Gemma4ReleaseVerifyTpGraphs();
-
-        /// <summary>Fused Gemma 4 MTP draft step. Returns false when the native
-        /// kernel declines (fixed_pos past the donor SWA window).</summary>
-        public static bool Gemma4DraftStep(
-            int token, IntPtr hPrev, int fixedPos,
-            int backbone, int draftHidden, int numDLayers, int numHeads, int vocab,
-            float eps, int kvCacheType,
-            IntPtr ropeFreqFactors, int ropeFreqFactorsLen,
-            IntPtr tgtTokEmbd, int tteType, long tteNe0, long tteNe1, long tteBytes,
-            IntPtr nextnPre, int npreType, long npreNe0, long npreNe1, long npreBytes,
-            IntPtr nextnPost, int npostType, long npostNe0, long npostNe1, long npostBytes,
-            IntPtr draftTokEmbd, int dteType, long dteNe0, long dteNe1, long dteBytes,
-            IntPtr outputNormW,
-            IntPtr[] attnNormArr, IntPtr[] wqArr, int[] wqType, long[] wqNe0, long[] wqNe1, long[] wqBytes,
-            IntPtr[] qNormArr, IntPtr[] woArr, int[] woType, long[] woNe0, long[] woNe1, long[] woBytes,
-            IntPtr[] postAttnNormArr, IntPtr[] ffnNormArr,
-            IntPtr[] gateArr, int[] gateType, long[] gateNe0, long[] gateNe1, long[] gateBytes,
-            IntPtr[] upArr, int[] upType, long[] upNe0, long[] upNe1, long[] upBytes,
-            IntPtr[] downArr, int[] downType, long[] downNe0, long[] downNe1, long[] downBytes,
-            IntPtr[] postFfwNormArr, float[] outScaleArr,
-            int[] hdArr, int[] kvHeadsArr, int[] isLocalArr, float[] ropeBaseArr, int[] ropeDimsArr,
-            IntPtr[] donorKArr, IntPtr[] donorVArr, int[] donorCacheSizeArr,
-            IntPtr logitsOut, IntPtr hOut)
-        {
-            return GgmlNative.Gemma4DraftStep(
-                token, hPrev, fixedPos,
-                backbone, draftHidden, numDLayers, numHeads, vocab,
-                eps, kvCacheType,
-                ropeFreqFactors, ropeFreqFactorsLen,
-                tgtTokEmbd, tteType, tteNe0, tteNe1, tteBytes,
-                nextnPre, npreType, npreNe0, npreNe1, npreBytes,
-                nextnPost, npostType, npostNe0, npostNe1, npostBytes,
-                draftTokEmbd, dteType, dteNe0, dteNe1, dteBytes,
-                outputNormW,
-                attnNormArr, wqArr, wqType, wqNe0, wqNe1, wqBytes,
-                qNormArr, woArr, woType, woNe0, woNe1, woBytes,
-                postAttnNormArr, ffnNormArr,
-                gateArr, gateType, gateNe0, gateNe1, gateBytes,
-                upArr, upType, upNe0, upNe1, upBytes,
-                downArr, downType, downNe0, downNe1, downBytes,
-                postFfwNormArr, outScaleArr,
-                hdArr, kvHeadsArr, isLocalArr, ropeBaseArr, ropeDimsArr,
-                donorKArr, donorVArr, donorCacheSizeArr,
-                logitsOut, hOut);
         }
 
         [RegisterOpStorageType("addmmbatch", typeof(GgmlStorage))]
@@ -3597,13 +2695,11 @@ namespace TensorSharp.GGML
             SwiGLUOAI = 1,
             /// <summary>gelu(gate) * up tanh-approx GeGLU (Gemma 4 MoE).</summary>
             GEGLUSplit = 2,
-            /// <summary>relu(up)^2 single-projection FFN (Nemotron-H MoE).</summary>
-            ReluSquared = 3,
         }
 
         /// <summary>
         /// Fused MoE FFN forward: expert projection(s), activation
-        /// (SwiGLU split / SwiGLU OAI / GeGLU split / ReLU-squared), down projection,
+        /// (SwiGLU split / SwiGLU OAI / GeGLU split), down projection,
         /// per-token expert weighting, and cross-expert aggregation in a
         /// single GGML graph dispatch (one <c>ggml_mul_mat_id</c> per matmul,
         /// matching llama.cpp's <c>build_moe_ffn</c>).
@@ -3624,9 +2720,7 @@ namespace TensorSharp.GGML
         ///
         /// Set <paramref name="upData"/> to <see cref="IntPtr.Zero"/> when
         /// <paramref name="gateData"/> already contains a pre-fused gate+up
-        /// weight (gate_ne1 = 2*nFf), mirroring llama.cpp's gate_up_exps path,
-        /// or when <paramref name="activation"/> is <see cref="MoEActivation.ReluSquared"/>
-        /// and <paramref name="gateData"/> is the single up projection.
+        /// weight (gate_ne1 = 2*nFf), mirroring llama.cpp's gate_up_exps path.
         ///
         /// <paramref name="hiddenIn"/> and <paramref name="hiddenOut"/> must
         /// both be row-contiguous Float32 tensors of shape
@@ -3637,11 +2731,6 @@ namespace TensorSharp.GGML
         /// Per-expert post-down-projection scales (Gemma 4's
         /// <c>ffn_down_exps.scale</c>) should be folded into
         /// <paramref name="routingWeights"/> by the caller before the call.
-        /// A scale on the projection BEFORE the activation cannot be folded that way
-        /// (Nemotron's NVFP4 up scale2: ReLU-squared would square the unscaled value
-        /// and overflow). Pass it as <paramref name="routeUpScales"/>, one multiplier
-        /// per route laid out like <paramref name="routingWeights"/>; only the
-        /// single-projection <see cref="MoEActivation.ReluSquared"/> takes it.
         /// </summary>
         public static unsafe void MoEFFNPrefill(
             Tensor hiddenIn,
@@ -3664,8 +2753,7 @@ namespace TensorSharp.GGML
             float oaiLimit = 7.0f,
             bool runOnCpu = false,
             float[] postExpertNorm = null,
-            float postExpertNormEps = 1e-8f,
-            float[] routeUpScales = null)
+            float postExpertNormEps = 1e-8f)
         {
             if (hiddenIn == null) throw new ArgumentNullException(nameof(hiddenIn));
             if (hiddenOut == null) throw new ArgumentNullException(nameof(hiddenOut));
@@ -3699,29 +2787,19 @@ namespace TensorSharp.GGML
                 throw new ArgumentException($"selectedExperts length {selectedExperts.Length} < seqLen*nUsed = {seqLen * nUsed}.");
             if (routingWeights.Length < seqLen * nUsed)
                 throw new ArgumentException($"routingWeights length {routingWeights.Length} < seqLen*nUsed = {seqLen * nUsed}.");
-            if (routeUpScales != null)
-            {
-                if (activation != MoEActivation.ReluSquared)
-                    throw new ArgumentException("routeUpScales is only defined for the single-projection ReLU-squared activation.", nameof(routeUpScales));
-                if (routeUpScales.Length < seqLen * nUsed)
-                    throw new ArgumentException($"routeUpScales length {routeUpScales.Length} < seqLen*nUsed = {seqLen * nUsed}.", nameof(routeUpScales));
-                if (postExpertNorm != null)
-                    throw new ArgumentException("routeUpScales cannot be combined with postExpertNorm.", nameof(routeUpScales));
-            }
 
             if (gateData == IntPtr.Zero || downData == IntPtr.Zero)
                 throw new ArgumentException("gate and down weight pointers must be non-null.");
 
-            bool reluSquared = activation == MoEActivation.ReluSquared;
-            bool fusedGateUp = upData == IntPtr.Zero && !reluSquared;
-            if (reluSquared && upData != IntPtr.Zero)
-                throw new ArgumentException("ReluSquared MoE uses a single projection; pass it as gateData and leave upData as IntPtr.Zero.");
+            if (activation is < MoEActivation.SwiGLUSplit or > MoEActivation.GEGLUSplit)
+                throw new ArgumentOutOfRangeException(nameof(activation));
+            bool fusedGateUp = upData == IntPtr.Zero;
             int gateBiasDim = fusedGateUp ? 2 * nFf : nFf;
             if (gateBias != null && gateBias.Length != gateBiasDim * numExperts)
                 throw new ArgumentException($"gateBias length {gateBias.Length} != gateBiasDim * numExperts = {gateBiasDim * numExperts}.");
             if (upBias != null)
             {
-                if (fusedGateUp || reluSquared) throw new ArgumentException("upBias must be null when upData is null.");
+                if (fusedGateUp) throw new ArgumentException("upBias must be null when upData is null.");
                 if (upBias.Length != nFf * numExperts)
                     throw new ArgumentException($"upBias length {upBias.Length} != nFf * numExperts = {nFf * numExperts}.");
             }
@@ -3745,7 +2823,6 @@ namespace TensorSharp.GGML
             fixed (float* upBiasPtr = upBias)
             fixed (float* downBiasPtr = downBias)
             fixed (float* postExpertNormPtr = postExpertNorm)
-            fixed (float* routeUpScalesPtr = routeUpScales)
             {
                 GgmlNative.MoEFFNPrefillSwiGLUQuant(
                     hiddenInPtr, hiddenOutPtr, seqLen, hiddenDim, nFf,
@@ -3758,146 +2835,7 @@ namespace TensorSharp.GGML
                     upBias   != null ? (IntPtr)upBiasPtr   : IntPtr.Zero,
                     downBias != null ? (IntPtr)downBiasPtr : IntPtr.Zero,
                     activationType, oaiAlpha, oaiLimit, runOnCpu,
-                    (IntPtr)postExpertNormPtr, postExpertNormEps,
-                    (IntPtr)routeUpScalesPtr);
-            }
-        }
-
-        /// <summary>
-        /// Gemma 4 MoE GEGLU + post_ffw_norm_2 + residual-add fused kernel.
-        ///
-        /// Fuses the entire post-attention MoE FFN block of a Gemma 4 MoE
-        /// layer into a single GGML graph dispatch:
-        /// <code>
-        ///   moe_out      = MoE_FFN(hidden_in, gate, up, down, ids, weights)
-        ///   moe_normed   = rms_norm(moe_out, eps) * post_ffw_norm_2.weight
-        ///   residual    += moe_normed
-        /// </code>
-        /// versus the previous unfused sequence which issued three separate
-        /// dispatches (TryMoEFusedGEGLU + Ops.RMSNorm + Ops.Add). On Apple
-        /// Silicon Metal each per-op dispatch costs ~50 µs of submission
-        /// latency, so collapsing two of them per MoE layer saves on the
-        /// order of 100 µs × num_moe_layers per token. This is the Gemma 4
-        /// analogue of <see cref="MoEExpertsSwiGLUResidual"/> for Qwen 3.5.
-        ///
-        /// <paramref name="residual"/> must be a row-contiguous Float32
-        /// <c>[seqLen, hiddenDim]</c> tensor that already contains the value
-        /// to add the normed MoE output to (typically the dense FFN output
-        /// after Gemma 4's <c>post_ffw_norm_1</c>). The kernel writes the sum
-        /// back over the same backend buffer in place.
-        ///
-        /// Same weight-layout / activation-mode rules as
-        /// <see cref="MoEFFNPrefill"/>; the routed-expert per-down-projection
-        /// scales (Gemma 4's <c>ffn_down_exps.scale</c>) must be folded into
-        /// <paramref name="routingWeights"/> by the caller.
-        /// </summary>
-        public static unsafe void MoEFFNGEGLUResidualGemma4(
-            Tensor hiddenIn,
-            Tensor residual,
-            Tensor postNormW,
-            float postNormEps,
-            int seqLen,
-            int hiddenDim,
-            int nFf,
-            int numExperts,
-            int nUsed,
-            int[] selectedExperts,
-            float[] routingWeights,
-            IntPtr gateData, int gateGgmlType, long gateNe0, long gateNe1, long gateTotalBytes,
-            IntPtr upData,   int upGgmlType,   long upNe0,   long upNe1,   long upTotalBytes,
-            IntPtr downData, int downGgmlType, long downNe0, long downNe1, long downTotalBytes,
-            float[] gateBias,
-            float[] upBias,
-            float[] downBias,
-            MoEActivation activation = MoEActivation.GEGLUSplit,
-            float oaiAlpha = 1.702f,
-            float oaiLimit = 7.0f,
-            bool runOnCpu = false)
-        {
-            if (hiddenIn == null) throw new ArgumentNullException(nameof(hiddenIn));
-            if (residual == null) throw new ArgumentNullException(nameof(residual));
-            if (postNormW == null) throw new ArgumentNullException(nameof(postNormW));
-            if (selectedExperts == null) throw new ArgumentNullException(nameof(selectedExperts));
-            if (routingWeights == null) throw new ArgumentNullException(nameof(routingWeights));
-
-            if (!(hiddenIn.Storage is GgmlStorage))
-                throw new ArgumentException("hiddenIn must be a GGML tensor.", nameof(hiddenIn));
-            if (!(residual.Storage is GgmlStorage))
-                throw new ArgumentException("residual must be a GGML tensor.", nameof(residual));
-            if (!(postNormW.Storage is GgmlStorage))
-                throw new ArgumentException("postNormW must be a GGML tensor.", nameof(postNormW));
-
-            if (hiddenIn.ElementType != DType.Float32 || residual.ElementType != DType.Float32 ||
-                postNormW.ElementType != DType.Float32)
-                throw new ArgumentException("hiddenIn / residual / postNormW must be Float32.");
-            if (hiddenIn.DimensionCount != 2 || residual.DimensionCount != 2)
-                throw new ArgumentException("hiddenIn and residual must be 2D [seqLen, hiddenDim].");
-            if (hiddenIn.Sizes[0] != seqLen || hiddenIn.Sizes[1] != hiddenDim ||
-                residual.Sizes[0] != seqLen || residual.Sizes[1] != hiddenDim)
-                throw new ArgumentException("tensor shape doesn't match (seqLen, hiddenDim).");
-            if (postNormW.ElementCount() != hiddenDim)
-                throw new ArgumentException($"postNormW must have hiddenDim elements (got {postNormW.ElementCount()}).");
-            if (!hiddenIn.IsContiguous() || !residual.IsContiguous())
-                throw new ArgumentException("hiddenIn and residual must be contiguous.");
-
-            // Length check is >= rather than == so callers can pass pooled
-            // scratch buffers sized for the largest expected seqLen and reuse
-            // them across decode steps. The kernel only reads the first
-            // seqLen * nUsed entries.
-            if (selectedExperts.Length < seqLen * nUsed)
-                throw new ArgumentException($"selectedExperts length {selectedExperts.Length} < seqLen*nUsed = {seqLen * nUsed}.");
-            if (routingWeights.Length < seqLen * nUsed)
-                throw new ArgumentException($"routingWeights length {routingWeights.Length} < seqLen*nUsed = {seqLen * nUsed}.");
-
-            if (gateData == IntPtr.Zero || downData == IntPtr.Zero)
-                throw new ArgumentException("gate and down weight pointers must be non-null.");
-
-            bool reluSquared = activation == MoEActivation.ReluSquared;
-            bool fusedGateUp = upData == IntPtr.Zero && !reluSquared;
-            if (reluSquared && upData != IntPtr.Zero)
-                throw new ArgumentException("ReluSquared MoE uses a single projection; pass it as gateData and leave upData as IntPtr.Zero.");
-            int gateBiasDim = fusedGateUp ? 2 * nFf : nFf;
-            if (gateBias != null && gateBias.Length != gateBiasDim * numExperts)
-                throw new ArgumentException($"gateBias length {gateBias.Length} != gateBiasDim * numExperts = {gateBiasDim * numExperts}.");
-            if (upBias != null)
-            {
-                if (fusedGateUp || reluSquared) throw new ArgumentException("upBias must be null when upData is null.");
-                if (upBias.Length != nFf * numExperts)
-                    throw new ArgumentException($"upBias length {upBias.Length} != nFf * numExperts = {nFf * numExperts}.");
-            }
-            if (downBias != null && downBias.Length != hiddenDim * numExperts)
-                throw new ArgumentException($"downBias length {downBias.Length} != hiddenDim * numExperts = {hiddenDim * numExperts}.");
-
-            // Drain pending GPU writes targeting the residual / hidden / norm
-            // weight buffers so the kernel sees an up-to-date view.
-            hiddenIn.Storage.EnsureHostReadable();
-            residual.Storage.EnsureHostReadable();
-            postNormW.Storage.EnsureHostReadable();
-
-            IntPtr hiddenInPtr = TensorComputePrimitives.GetStoragePointer(hiddenIn);
-            IntPtr residualPtr = TensorComputePrimitives.GetStoragePointer(residual);
-            IntPtr postNormPtr = TensorComputePrimitives.GetStoragePointer(postNormW);
-
-            int activationType = (int)activation;
-
-            fixed (int* idsPtr = selectedExperts)
-            fixed (float* weightsPtr = routingWeights)
-            fixed (float* gateBiasPtr = gateBias)
-            fixed (float* upBiasPtr = upBias)
-            fixed (float* downBiasPtr = downBias)
-            {
-                GgmlNative.Gemma4MoEGEGLUResidual(
-                    hiddenInPtr, residualPtr, postNormPtr, postNormEps,
-                    seqLen, hiddenDim, nFf,
-                    numExperts, nUsed,
-                    (IntPtr)idsPtr, (IntPtr)weightsPtr,
-                    gateData, gateGgmlType, gateNe0, gateNe1, gateTotalBytes,
-                    upData,   upGgmlType,   upNe0,   upNe1,   upTotalBytes,
-                    downData, downGgmlType, downNe0, downNe1, downTotalBytes,
-                    gateBias != null ? (IntPtr)gateBiasPtr : IntPtr.Zero,
-                    upBias   != null ? (IntPtr)upBiasPtr   : IntPtr.Zero,
-                    downBias != null ? (IntPtr)downBiasPtr : IntPtr.Zero,
-                    activationType, oaiAlpha, oaiLimit, runOnCpu);
+                    (IntPtr)postExpertNormPtr, postExpertNormEps);
             }
         }
 
@@ -4535,7 +3473,13 @@ namespace TensorSharp.GGML
             return writeTarget;
         }
 
-        // GGML-only helper: same as RoPEEx but additionally applies a
+        [RegisterOpStorageType("rope_ex_ff", typeof(GgmlStorage))]
+        public static Tensor RoPEExFactors(Tensor result, Tensor src, Tensor positions, Tensor freqFactors, int ropeDim, int mode,
+            int originalContextLength, float freqBase, float freqScale, float extFactor, float attnFactor, float betaFast, float betaSlow)
+            => RoPEExWithFreqFactors(result, src, positions, freqFactors, ropeDim, mode, originalContextLength, freqBase, freqScale,
+                extFactor, attnFactor, betaFast, betaSlow);
+
+        // Same as RoPEEx but additionally applies a
         // per-dim freq_factors scaling (used by Gemma 4 global layers'
         // proportional RoPE). `freqFactors` must be a contiguous Float32
         // tensor of length ropeDim/2 (or null to skip scaling).

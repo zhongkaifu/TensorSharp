@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <thread>
 #include <map>
@@ -899,6 +900,42 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         std::atomic<long long> g_gdn_prompt_count{0};
     }
 
+    bool causal_mask_encode(ggml_backend* backend, ggml_tensor* mask, int start, int floor, int block_size)
+    {
+        try
+        {
+            ggml_metal_device_t dev = metal_device(backend);
+            if (dev == nullptr) return false;
+            State& s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            @autoreleasepool
+            {
+                id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
+                ensure_library(s, device);
+                const std::uint32_t width = static_cast<std::uint32_t>(mask->ne[0]);
+                const std::uint32_t args[] = { width, static_cast<std::uint32_t>(start),
+                    static_cast<std::uint32_t>(floor), static_cast<std::uint32_t>(block_size) };
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (enc == nil) throw std::runtime_error("cannot create the causal mask encoder");
+                [enc setComputePipelineState:pipeline(s, "tsm_causal_mask_f16")];
+                bind(enc, tensor_id(mask), 0, 0);
+                [enc setBytes:&args length:sizeof(args) atIndex:1];
+                [enc dispatchThreads:MTLSizeMake((width + 3) / 4, static_cast<NSUInteger>(mask->ne[1]), 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+            }
+            return true;
+        }
+        catch (const std::exception& ex)
+        {
+            tsg::set_last_error(ex.what());
+            return false;
+        }
+    }
+
     bool gdn_prompt_supported(ggml_backend* backend, int head_k_dim, int head_v_dim, int h_k, int h_v, int d_conv)
     {
         const char* e = std::getenv("TS_METAL_GDN_PROMPT");
@@ -1287,6 +1324,93 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
     namespace
     {
         struct TsmQsaCompactArgs { std::uint32_t n_tok, n_cells, width, pad; };
+        struct TsmQsaCompactPicksArgs
+        {
+            std::uint32_t n_cells, width, n_top, n_pick, n_block, n_extra, words;
+            std::uint32_t pick_stride, score_stride, block_stride, extra_stride;
+        };
+        static_assert(sizeof(TsmQsaCompactPicksArgs) == 44, "TsmQsaCompactPicksArgs must match tsm_qsa_prompt.metal");
+
+        bool compact_picks_layout(const ggml_tensor* tensor, ggml_type type)
+        {
+            const std::size_t element = ggml_type_size(type);
+            return tensor != nullptr && tensor->type == type && tensor->ne[0] > 0 && tensor->ne[0] <= INT_MAX
+                && tensor->ne[1] > 0 && tensor->ne[1] <= INT_MAX && tensor->ne[2] == 1 && tensor->ne[3] == 1
+                && tensor->nb[0] == element && tensor->nb[1] % element == 0
+                && tensor->nb[1] / element >= static_cast<std::size_t>(tensor->ne[0]) && tensor->nb[1] / element <= UINT32_MAX;
+        }
+    }
+
+    bool qsa_compact_picks_supported(const ggml_tensor* selection)
+    {
+        const char* option = std::getenv("TS_METAL_QSA_COMPACT_PICKS");
+        if ((option && option[0] == '0') || selection->op != GGML_OP_TOP_K_MASK) return false;
+        const ggml_tensor *mask = selection->src[0], *picks = selection->src[1], *scores = selection->src[2],
+            *blocks = selection->src[3], *extra = selection->src[4];
+        const bool compatible = compact_picks_layout(mask, GGML_TYPE_F16) && ggml_is_contiguous(mask) && mask->ne[1] == selection->ne[1]
+            && compact_picks_layout(picks, GGML_TYPE_I32) && (!scores || compact_picks_layout(scores, GGML_TYPE_F32))
+            && (!blocks || compact_picks_layout(blocks, GGML_TYPE_I32)) && (!extra || compact_picks_layout(extra, GGML_TYPE_I32));
+        if (!compatible) return false;
+        // Enumerating the candidates for each bitset tile pays for sparse selections.
+        const std::int64_t candidates = picks->ne[0] * (blocks ? blocks->ne[0] : 1) + (extra ? extra->ne[0] : 0);
+        return candidates <= mask->ne[0] / 2;
+    }
+
+    bool qsa_compact_picks_encode(ggml_backend* backend, const ggml_tensor* selection, ggml_tensor* idx,
+                                  ggml_tensor* cnt, int width)
+    {
+        try
+        {
+            ggml_metal_device_t dev = metal_device(backend);
+            if (dev == nullptr) throw std::runtime_error("tsm qsa compact picks: not a Metal backend");
+            const ggml_tensor *mask = selection->src[0], *picks = selection->src[1], *scores = selection->src[2],
+                *blocks = selection->src[3], *extra = selection->src[4];
+            const auto cells = static_cast<std::uint32_t>(mask->ne[0]);
+            const auto rows = static_cast<std::uint32_t>(picks->ne[1]);
+            // Leave room for the eight simdgroup counts within a 16 KiB threadgroup allocation.
+            constexpr std::uint32_t max_words = 4096 - 8;
+            const auto stride = [](const ggml_tensor* t) {
+                return t == nullptr ? 0u : static_cast<std::uint32_t>(t->nb[1] / t->nb[0]);
+            };
+            const TsmQsaCompactPicksArgs args{cells, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(picks->ne[0]),
+                static_cast<std::uint32_t>(blocks ? blocks->ne[1] : scores ? scores->ne[0] : mask->ne[0]),
+                static_cast<std::uint32_t>(blocks ? blocks->ne[0] : 0), static_cast<std::uint32_t>(extra ? extra->ne[0] : 0),
+                std::min(max_words, (cells + 31) / 32), stride(picks), stride(scores), stride(blocks), stride(extra)};
+
+            State& s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            @autoreleasepool
+            {
+                id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
+                ensure_library(s, device);
+                id<MTLCommandBuffer> cmd = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:pipeline(s, "tsm_qsa_compact_picks")];
+                bind(enc, tensor_id(mask), 0, 0);
+                bind(enc, tensor_id(picks), 0, 1);
+                bind(enc, tensor_id(scores ? scores : picks), 0, 2);
+                bind(enc, tensor_id(blocks ? blocks : picks), 0, 3);
+                bind(enc, tensor_id(extra ? extra : picks), 0, 4);
+                bind(enc, tensor_id(idx), 0, 5);
+                bind(enc, tensor_id(cnt), 0, 6);
+                [enc setBytes:&args length:sizeof(args) atIndex:7];
+                [enc setThreadgroupMemoryLength:((args.words + 3) & ~3u) * sizeof(std::uint32_t) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cmd commit];
+                s.last = cmd;
+            }
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true))
+                std::fprintf(stderr, "[tsm] prompt QSA compacts the picked cells directly (TS_METAL_QSA_COMPACT_PICKS=0 materializes the mask)\n");
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            tsg::set_last_error(e.what());
+            return false;
+        }
     }
 
     bool qsa_compact_encode(ggml_backend* backend, const ggml_tensor* mask, ggml_tensor* idx, ggml_tensor* cnt,

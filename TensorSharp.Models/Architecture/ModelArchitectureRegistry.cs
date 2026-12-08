@@ -6,7 +6,9 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text.Json;
 
 using TensorSharp.Runtime;
 
@@ -141,6 +143,44 @@ namespace TensorSharp.Models.Architecture
         public static bool IsSafetensorsPath(string path) =>
             path != null && path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase);
 
+        internal static SafetensorsSnapshot ResolveSafetensorsSnapshot(string path)
+        {
+            bool isDirectory = Directory.Exists(path);
+            bool isIndex = path?.EndsWith(".safetensors.index.json", StringComparison.OrdinalIgnoreCase) == true;
+            if (!isDirectory && !isIndex && !IsSafetensorsPath(path)) return null;
+
+            string source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            string directory = isDirectory ? source : Path.GetDirectoryName(source);
+            string configPath = Path.Combine(directory, "config.json");
+            if (!File.Exists(configPath))
+            {
+                if (!isDirectory) return null;
+                throw new InvalidDataException($"Hugging Face model directory '{directory}' is missing config.json.");
+            }
+
+            using var config = ReadSnapshotConfig(configPath);
+            var candidates = All.Where(d => d.SafetensorsSnapshot != null).ToArray();
+            foreach (var candidate in candidates)
+                if (candidate.SafetensorsSnapshot.RecognizesConfig(config.RootElement))
+                    return new SafetensorsSnapshot(candidate, directory, source);
+
+            if (!isDirectory && !isIndex) return null;
+            string type = config.RootElement.ValueKind == JsonValueKind.Object
+                && config.RootElement.TryGetProperty("model_type", out var field) && field.ValueKind == JsonValueKind.String
+                ? field.GetString() : "missing";
+            throw new NotSupportedException($"Unsupported Hugging Face model_type '{type}'. "
+                + "Registered snapshot architectures: " + string.Join(", ", candidates.Select(d => d.Id)) + ".");
+        }
+
+        private static JsonDocument ReadSnapshotConfig(string path)
+        {
+            try { return JsonDocument.Parse(File.ReadAllBytes(path)); }
+            catch (JsonException error)
+            {
+                throw new InvalidDataException($"Invalid Hugging Face JSON in '{path}': {error.Message}", error);
+            }
+        }
+
         /// <summary>
         /// The family that claims the safetensors model file <paramref name="path"/>, offered to every registered
         /// <see cref="ModelArchitectureDescriptor.DetectSafetensors"/> in registration order (the first claim wins), or
@@ -189,7 +229,8 @@ namespace TensorSharp.Models.Architecture
         /// families are multimodal.
         /// </summary>
         public static string FindCompanionProjector(string architecture, string modelPath)
-            => string.IsNullOrEmpty(modelPath) ? null : FindProjectorIn(architecture, System.IO.Path.GetDirectoryName(modelPath));
+            => string.IsNullOrEmpty(modelPath) ? null : FindProjectorIn(architecture,
+                System.IO.Directory.Exists(modelPath) ? modelPath : System.IO.Path.GetDirectoryName(modelPath));
 
         /// <summary>
         /// The projector an <c>--mmproj</c> argument names. A file is used as given. A directory is

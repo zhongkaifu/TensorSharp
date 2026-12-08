@@ -135,7 +135,7 @@ namespace TensorSharp.Models
             long size = 0;
             foreach (string f in modelFiles)
             {
-                try { size = checked(size + new FileInfo(f).Length); }
+                try { size = checked(size + TensorSharp.Runtime.ModelFileLength.Of(f)); }
                 catch (IOException) { return null; }
                 catch (UnauthorizedAccessException) { return null; }
             }

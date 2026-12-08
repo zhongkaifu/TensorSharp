@@ -24,7 +24,10 @@ using TensorSharp.Models.Lora;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Cuda;
 using TensorSharp.GGML;
+using TensorSharp.Graph;
 using TensorSharp.MLX;
+
+using TensorSharp.Models.Backends;
 
 namespace TensorSharp.Models
 {
@@ -47,6 +50,18 @@ namespace TensorSharp.Models
         // outlives this model; the owner releases the context's pool when it is disposed.
         private readonly bool _ownsGgmlContext;
         protected IAllocator _allocator;
+
+        /// <summary>The backend session this model runs on (D05): its allocator, device group and native context, shared with any
+        /// other model constructed on it and retired by its last owner.</summary>
+        private readonly BackendSession _backendSession;
+
+        /// <summary>The backend session this model runs on.</summary>
+        public BackendSession BackendSession => _backendSession;
+
+        /// <summary>The session <see cref="Create(string, BackendSession, ModelPlacementOptions, string)"/> is constructing a model
+        /// on (its constructor takes a reference instead of making one).</summary>
+        [ThreadStatic] private static BackendSession t_creatingSession;
+
         /// <summary>The allocator this model's tensors are on, for the GPU memory gauges
         /// (<see cref="Telemetry.GpuMemoryTelemetry"/>), which pick their device query by its
         /// type. Null on a model built without its constructor (a test fake).</summary>
@@ -92,7 +107,9 @@ namespace TensorSharp.Models
         protected ILayerSplitGroup LayerSplitGroup { get; }
         private ITensorParallelGroup DistributedControlGroup => (ITensorParallelGroup)LayerSplitGroup ?? _tpGroup;
         protected int TpDegree => _tpGroup?.Degree ?? 1;
-        /// <summary>False for a component model that runs on a group its parent model owns.</summary>
+        /// <summary>False for a component model that runs on a group its parent model owns. True: the group this model was
+        /// handed is given to its backend session (<see cref="Backends.BackendSession.OwnGroup"/>), which disposes it with its
+        /// last owner. Read by the constructor: an override returns a constant.</summary>
         protected virtual bool OwnsTensorParallelGroup => true;
         /// <summary>True when a component model created later shards the weights on this
         /// model's group, so nothing sharded at load does not mean the other GPUs idle.</summary>
@@ -170,6 +187,31 @@ namespace TensorSharp.Models
 
         protected int _cacheSeqLen;
         protected int _maxContextLength;
+
+        /// <summary>This model's placement (D04: model-instance scope, fixed at load): its degrees and the GPUs each rank and
+        /// stage uses. Taken from what <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>
+        /// resolved, never read from the environment after construction.</summary>
+        public ModelPlacementOptions Placement { get; }
+
+        /// <summary>What this diffusion model was loaded with besides its weights and placement (D04: model-instance scope, fixed
+        /// at load): its companions, LoRA plug-ins and request defaults, as the host resolved them
+        /// (<see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>)
+        /// or, for a model constructed without them, as the environment said when it was constructed. Null for a family that
+        /// takes none.</summary>
+        public DiffusionLoadOptions DiffusionOptions { get; protected init; }
+
+        /// <summary>The resolved load plan this model was made under (D07), or null for a model constructed without
+        /// <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>.</summary>
+        public ResolvedLoadPlan LoadPlan { get; private set; }
+
+        /// <summary>The placement <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>
+        /// is constructing a model with (its factory's constructor takes it as its snapshot).</summary>
+        [ThreadStatic] private static ModelPlacementOptions t_creatingPlacement;
+
+        /// <summary>This model's MoE CPU-offload policy, taken from the process default when the model is constructed (D04:
+        /// model-instance scope). Weight residency, expert placement and FFN dispatch read it; a later change of the default
+        /// (<see cref="MoeCpuOffloadConfig"/>) applies to the next load only.</summary>
+        public MoeCpuOffloadPolicy MoeOffload { get; } = MoeCpuOffloadConfig.Current;
         protected float[] _logitsBuffer;
 
         /// <summary>
@@ -182,6 +224,43 @@ namespace TensorSharp.Models
         /// field only, never the process-wide request.
         /// </summary>
         protected KvCacheDtype _kvCacheDtype = KvCacheDtypeConfig.Current;
+
+        /// <summary>How this model's NVFP4 products quantize their prompt rows' activations: captured at construction from
+        /// <see cref="Nvfp4PromptActivationsConfig.Current"/> (<c>--nvfp4-prompt-activations</c>).</summary>
+        public Nvfp4PromptActivations Nvfp4PromptActivations { get; } = Nvfp4PromptActivationsConfig.Current;
+
+        /// <summary>Whether this family's forward on a GGML backend applies <see cref="Nvfp4PromptActivations"/> to all of
+        /// its NVFP4 products: the shared decoder runtime's graphs and per-op products do (StandardDecoderModel); a family
+        /// with a native forward of its own keeps ggml's default activations there. Direct CUDA applies it to every family's
+        /// products (CudaAllocator).</summary>
+        protected virtual bool AppliesNvfp4PromptActivationsOnGgml => false;
+
+        /// <summary>The GGML per-op NVFP4 products ask for 8-bit activations (<see cref="Nvfp4PromptActivations"/>, where this
+        /// family applies it).</summary>
+        private protected bool Q8Nvfp4ActivationsOnGgml
+            => Nvfp4PromptActivations == Nvfp4PromptActivations.Q8 && AppliesNvfp4PromptActivationsOnGgml;
+
+        /// <summary>A CUDA allocator this model computes on runs its NVFP4 prompt products with the model's activations.</summary>
+        private protected void ApplyNvfp4PromptActivations(IAllocator allocator)
+        {
+            if (allocator is CudaAllocator cuda) cuda.Nvfp4PromptActivations = Nvfp4PromptActivations;
+        }
+
+        /// <summary>One line at load when <c>--nvfp4-prompt-activations q8</c> is set: where it takes effect for this model.</summary>
+        private void ReportNvfp4PromptActivations(BackendType backend)
+        {
+            if (Nvfp4PromptActivations != Nvfp4PromptActivations.Q8) return;
+            string effect = backend switch
+            {
+                BackendType.Cuda => "applied by the direct CUDA NVFP4 products on GPUs with FP4 tensor cores (CC 12.x); " +
+                    "elsewhere they use 8-bit activations already",
+                BackendType.GgmlCuda when AppliesNvfp4PromptActivationsOnGgml => "applied by ggml-cuda's NVFP4 products on GPUs " +
+                    "with FP4 tensor cores (CC 12.x); elsewhere they use 8-bit activations already",
+                BackendType.GgmlCuda => "no effect: this family's ggml_cuda forward keeps ggml's default NVFP4 activations",
+                _ => "no effect: this backend has no 4-bit activation route, its NVFP4 products use 8-bit activations already",
+            };
+            Console.WriteLine($"{Nvfp4PromptActivationsConfig.OptionName} q8: {effect}.");
+        }
 
         /// <summary>
         /// Pick a model-aligned default KV-cache dtype based on the dominant
@@ -272,6 +351,17 @@ namespace TensorSharp.Models
         protected virtual bool SupportsBlockQuantizedKvCache => true;
 
         /// <summary>
+        /// Why this model keeps an F16 cache where <paramref name="requested"/> (q8_0 or q4_0) was asked for, as the end of a
+        /// sentence that starts with the model's type name, or null where it takes that type. Default: every block type is
+        /// refused where <see cref="SupportsBlockQuantizedKvCache"/> is false. A family that reads one block type but not the
+        /// other, or one only on some backends, answers per type.
+        /// </summary>
+        protected virtual string BlockQuantizedKvCacheRefusal(KvCacheDtype requested)
+            => SupportsBlockQuantizedKvCache
+                ? null
+                : $"cannot read a {requested.ToShortString()} K/V cache on any of its attention paths";
+
+        /// <summary>
         /// Downgrade an explicitly requested block-quantized KV cache to F16 on
         /// architectures that cannot read one (see
         /// <see cref="SupportsBlockQuantizedKvCache"/>), with a message on stderr
@@ -284,13 +374,11 @@ namespace TensorSharp.Models
         /// </summary>
         private void RefuseUnsupportedBlockQuantizedKvCache()
         {
-            if (SupportsBlockQuantizedKvCache) return;
             KvCacheDtype requested = _kvCacheDtype;
             if (requested != KvCacheDtype.Q8_0 && requested != KvCacheDtype.Q4_0) return;
+            if (BlockQuantizedKvCacheRefusal(requested) is not { } reason) return;
 
-            Console.Error.WriteLine(
-                $"[kv-cache] {GetType().Name} cannot read a {requested.ToShortString()} K/V cache "
-                + "on any of its attention paths; using f16 instead.");
+            Console.Error.WriteLine($"[kv-cache] {GetType().Name} {reason}; using f16 instead.");
             _kvCacheDtype = KvCacheDtype.F16;
         }
 
@@ -373,6 +461,10 @@ namespace TensorSharp.Models
 
         protected ModelBase(string ggufPath, BackendType backend, int tpDegree = 1,
             ITensorParallelGroup tpGroup = null, int layerSplitDegree = 1, bool openGguf = true)
+            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, openGguf, null) { }
+
+        private protected ModelBase(string ggufPath, BackendType backend, int tpDegree,
+            ITensorParallelGroup tpGroup, int layerSplitDegree, bool openGguf, GgufFile mappedCheckpoint)
         {
             if (tpDegree < 1) throw new ArgumentOutOfRangeException(nameof(tpDegree));
             if (layerSplitDegree < 1) throw new ArgumentOutOfRangeException(nameof(layerSplitDegree));
@@ -392,6 +484,13 @@ namespace TensorSharp.Models
                 throw new ArgumentException("--layer-split and --tp select different execution modes and cannot be combined.");
             LayerSplitDegree = layerSplitDegree;
             _requestedTpDegree = tpDegree;
+            // The model's placement snapshot (D04): what ModelBase.Create resolved (the host's flags, else the environment),
+            // with the degrees this constructor was given. A model constructed directly reads the environment once, here.
+            Placement = (t_creatingPlacement ?? ModelPlacementOptions.EnvironmentDevices()) with
+            {
+                TpDegree = tpDegree,
+                LayerSplitDegree = layerSplitDegree,
+            };
             _backend = backend;
             UseFloatKvCacheOnMlx();
             // The pure-C# CPU backend and the direct-CUDA backend never touch GGML: every load-time
@@ -405,68 +504,34 @@ namespace TensorSharp.Models
 
             if (tpGroup != null && LayerSplitGroup == null)
                 _tpGroup = tpGroup;
-            else if (tpDegree > 1 && backend == BackendType.Cuda)
-                _tpGroup = new Cuda.TensorParallelGroup(tpDegree);
 
-            switch (backend)
+            // The backend resources come from the backend's provider as a session (D05: the model no longer builds
+            // allocators, GGML contexts or device groups): a fresh one, or a reference to the session the caller created this
+            // model on (a second model on the same devices), which its last owner retires.
+            BackendSession session = t_creatingSession?.Retain() ?? Backends.BackendSessions.Create(new BackendSessionRequest(
+                backend, tpDegree, LayerSplitDegree, _tpGroup, LayerSplitGroup, Placement, CpuRetainedBytes));
+            if (session.Backend != backend)
             {
-                case BackendType.GgmlCpu:
-                    _ggmlContext = new GgmlContext(new[] { 0 }, GgmlBackendType.Cpu);
-                    _ownsGgmlContext = true;
-                    _allocator = new GgmlAllocator(_ggmlContext, 0);
-                    break;
-                case BackendType.GgmlMetal:
-                    _ggmlContext = new GgmlContext(new[] { 0 }, GgmlBackendType.Metal);
-                    _ownsGgmlContext = true;
-                    _allocator = new GgmlAllocator(_ggmlContext, 0);
-                    break;
-                case BackendType.GgmlCuda:
-                case BackendType.GgmlVulkan:
-                {
-                    var ggmlType = backend == BackendType.GgmlCuda ? GgmlBackendType.Cuda : GgmlBackendType.Vulkan;
-                    // A caller-supplied group (multi-node) already owns the
-                    // multi-GPU context; reuse it rather than initializing the
-                    // devices a second time.
-                    if (LayerSplitDegree > 1 || LayerSplitGroup != null)
-                    {
-                        // LAYER SPLIT: one backend per GPU, NO tensor-parallel group.
-                        // _tpGroup must stay null - IsTensorParallel gates the weight
-                        // sharding and AllReduce machinery, none of which applies here,
-                        // and leaving it set would also make the startup banner claim a
-                        // transport that is never used.
-                        var shared = FindGgmlContext(LayerSplitGroup);
-                        _ggmlContext = shared ?? CreateGgmlContext(ggmlType, LayerSplitDegree, enableCollectives: false);
-                        _ownsGgmlContext = shared == null;
-                        _allocator = LayerSplitGroup?.GetAllocator(0) ?? new GgmlAllocator(_ggmlContext, 0);
-                    }
-                    else
-                    {
-                        // A caller-supplied group (multi-node) already owns the
-                        // multi-GPU context; reuse it rather than initializing the
-                        // devices a second time.
-                        GgmlContext shared = FindGgmlContext(_tpGroup);
-                        _ggmlContext = shared ?? CreateGgmlContext(ggmlType, tpDegree);
-                        _ownsGgmlContext = shared == null;
-                        _tpGroup ??= CreateGgmlTpGroup(_ggmlContext);
-                        _allocator = _tpGroup != null ? _tpGroup.GetAllocator(0) : new GgmlAllocator(_ggmlContext, 0);
-                    }
-                    break;
-                }
-                case BackendType.Cuda:
-                    _allocator = DistributedControlGroup?.GetAllocator(0) ?? new CudaAllocator(0);
-                    break;
-                case BackendType.Mlx:
-                    MlxBackend.Register();
-                    _allocator = new MlxAllocator(0);
-                    break;
-                case BackendType.Cpu:
-                    _allocator = new CpuAllocator(BlasEnum.DotNet);
-                    break;
-                default:
-                    throw new ArgumentException($"Unsupported backend: {backend}");
+                session.Release();
+                throw new ArgumentException($"A {backend} model cannot run on a {session.Backend} backend session.", nameof(backend));
             }
+            _backendSession = session;
+            // A group this model was handed (a host-built local group, a multi-node group) is retired with the session, by its
+            // last owner: two models on one session each disposed it when they were, so the first one tore the communicator,
+            // the rank allocators and the dispatch state down under the second. A group the provider made is already the
+            // session's.
+            if (tpGroup != null && OwnsTensorParallelGroup) session.OwnGroup(tpGroup);
+            _allocator = session.Allocator;
+            _ggmlContext = session.NativeContext as GgmlContext;
+            _ownsGgmlContext = session.OwnsNativeContext;
+            if (LayerSplitGroup == null) _tpGroup = session.TensorParallelGroup ?? _tpGroup;
             Console.WriteLine($"Backend: {backend}");
             if (IsGgmlBackend) EnterLiveGgmlModels();
+            ApplyNvfp4PromptActivations(_allocator);
+            if (backend == BackendType.Cuda && DistributedControlGroup is { } cudaGroup)
+                for (int r = 1; r < cudaGroup.Degree; r++)
+                    ApplyNvfp4PromptActivations(cudaGroup.GetAllocator(r));
+            ReportNvfp4PromptActivations(backend);
 
             // Tell the kernels about the whole cluster, not just this process.
             // Expert parallelism is sharded by the GLOBAL degree, so a kernel
@@ -486,7 +551,12 @@ namespace TensorSharp.Models
             }
 
             if (openGguf)
-                _gguf = new GgufFile(ggufPath);
+            {
+                _gguf = mappedCheckpoint ?? new GgufFile(ggufPath);
+                // llama.cpp's merged projections ([attn_qkv | attn_gate], [ssm_beta | ssm_alpha], [hc_*_down | hc_*_inject])
+                // load as their parts, views of the merged rows: the families read the separate tensors.
+                _gguf.SplitMergedProjections();
+            }
             else
                 _externalModelFilePaths = Array.AsReadOnly(new[] { System.IO.Path.GetFullPath(ggufPath) });
         }
@@ -497,14 +567,13 @@ namespace TensorSharp.Models
         /// TENSORSHARP_TP_DEVICES (e.g. "0,2") to pick specific GPUs, which is how
         /// you avoid a display-attached or otherwise busy card.
         /// </summary>
-        private static GgmlContext CreateGgmlContext(GgmlBackendType backendType, int tpDegree,
-            bool enableCollectives = true)
+        internal static GgmlContext CreateGgmlContext(GgmlBackendType backendType, int tpDegree,
+            bool enableCollectives = true, ModelPlacementOptions placement = null)
         {
             if (tpDegree <= 1)
                 return new GgmlContext(new[] { 0 }, backendType);
 
-            int[] devices = ParseDeviceIds(tpDegree, enableCollectives
-                ? "TENSORSHARP_TP_DEVICES" : "TENSORSHARP_LAYER_SPLIT_DEVICES");
+            int[] devices = (placement ?? ModelPlacementOptions.FromEnvironment()).DeviceIds(tpDegree, enableCollectives);
             int available = GgmlBasicOps.GetGpuDeviceCount(backendType);
             if (available < tpDegree)
             {
@@ -516,37 +585,16 @@ namespace TensorSharp.Models
             return new GgmlContext(devices, backendType, enableCollectives);
         }
 
+        /// <summary>The device ordinals of <paramref name="tpDegree"/> ranks from <paramref name="variable"/> in the
+        /// environment (a static entry point a host calls before any model exists); a model reads its own
+        /// <see cref="Placement"/>.</summary>
         internal static int[] ParseDeviceIds(int tpDegree, string variable)
-        {
-            string raw = Environment.GetEnvironmentVariable(variable);
-            if (string.IsNullOrWhiteSpace(raw))
-            {
-                var seq = new int[tpDegree];
-                for (int i = 0; i < tpDegree; i++) seq[i] = i;
-                return seq;
-            }
+            => ModelPlacementOptions.ParseDeviceIds(tpDegree, Environment.GetEnvironmentVariable(variable), variable);
 
-            string[] parts = raw.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length != tpDegree)
-            {
-                throw new ArgumentException(
-                    $"{variable} lists {parts.Length} device(s) but the requested degree is {tpDegree}.");
-            }
-            var devices = new int[tpDegree];
-            for (int i = 0; i < tpDegree; i++)
-            {
-                if (!int.TryParse(parts[i].Trim(), out devices[i]) || devices[i] < 0)
-                    throw new ArgumentException($"Invalid device index '{parts[i]}' in {variable}.");
-                if (Array.IndexOf(devices, devices[i], 0, i) >= 0)
-                    throw new ArgumentException($"{variable} contains duplicate device index {devices[i]}.");
-            }
-            return devices;
-        }
-
-        private static ITensorParallelGroup CreateGgmlTpGroup(GgmlContext context)
+        internal static ITensorParallelGroup CreateGgmlTpGroup(GgmlContext context)
             => context.Degree > 1 ? new GgmlTensorParallelGroup(context) : null;
 
-        private static GgmlContext FindGgmlContext(ITensorParallelGroup group)
+        internal static GgmlContext FindGgmlContext(ITensorParallelGroup group)
         {
             if (group is INestedTensorParallelGroup nested)
                 group = nested.LocalGroup;
@@ -1034,6 +1082,9 @@ namespace TensorSharp.Models
         // GgmlVulkan and GgmlMetal follow GgmlCuda here: the fused prefill/decode
         // paths mask or overwrite every cache position they read, so zero-filling
         // 100s of MB of host KV arrays on every request reset is pure waste.
+        /// <summary>The most free bytes the pure-C# backend's allocator keeps for the next step (released with the model).</summary>
+        internal const long CpuRetainedBytes = 2L << 30;
+
         protected bool ShouldZeroFillCacheTensors =>
             _backend != BackendType.GgmlCuda && _backend != BackendType.Mlx &&
             _backend != BackendType.GgmlVulkan && _backend != BackendType.GgmlMetal;
@@ -1068,12 +1119,14 @@ namespace TensorSharp.Models
         /// decoder runtime's K/V), so GgmlCuda keeps its device copy too, as GgmlVulkan and GgmlMetal always do: dropping it
         /// freed and re-allocated every cache's device memory and uploaded the host bytes again on the next step (LFM3-1.7B at
         /// 8K: 35 buffers and ~100 MB, 13 ms of the next 512-token prompt on an A40).</param>
-        protected void ResetCacheTensor(Tensor tensor, bool keepDeviceCopy = false)
+        /// <param name="zeroFill">False where the caller zeroed the rows it wrote itself (the shared decoder runtime's
+        /// caches, which keep their written rows' extent).</param>
+        protected void ResetCacheTensor(Tensor tensor, bool keepDeviceCopy = false, bool zeroFill = true)
         {
             if (tensor == null)
                 return;
 
-            if (ShouldZeroFillCacheTensors)
+            if (zeroFill && ShouldZeroFillCacheTensors)
                 Ops.Fill(tensor, 0f);
 
             // On GgmlVulkan/Metal keep the resident device copy VALID across
@@ -1689,8 +1742,8 @@ namespace TensorSharp.Models
             if (embWeight.IsContiguous())
             {
                 var result = new Tensor(_allocator, DType.Float32, tokens.Length, dim);
-                float* embPtr = GetFloatPtr(embWeight);
-                float* dstPtr = GetFloatPtr(result);
+                float* embPtr = GetFloatPtrForRead(embWeight);
+                float* dstPtr = GetFloatPtrForOverwrite(result);
                 long rowBytes = dim * sizeof(float);
                 for (int i = 0; i < tokens.Length; i++)
                     Buffer.MemoryCopy(embPtr + (long)tokens[i] * dim, dstPtr + (long)i * dim, rowBytes, rowBytes);
@@ -1774,7 +1827,7 @@ namespace TensorSharp.Models
                 return $"text LoRA is not supported on the {backend} backend (supported: cpu, ggml_cpu, ggml_cuda, cuda)";
             if (!supportsFamily)
                 return $"{arch} runs its projections in fused or native graphs that do not apply a LoRA delta " +
-                       "(text LoRA is supported on nemotron_h, mistral3 and hunyuan-dense)";
+                       "(text LoRA is supported on nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe)";
             if (adapterArchitecture != null && !SameArchitecture(adapterArchitecture, arch)
                 && (fileArchitecture == null || !SameArchitecture(adapterArchitecture, fileArchitecture)))
                 return $"it was converted for a '{adapterArchitecture}' model, and the loaded model is '{arch}'"
@@ -1927,6 +1980,7 @@ namespace TensorSharp.Models
                 if (!_loraBindings.Remove(lora, out binding))
                     return;
             }
+            OnStepLoraReleased(LoraKey(binding));
             binding.Dispose();
         }
 
@@ -1979,16 +2033,6 @@ namespace TensorSharp.Models
         protected bool IsLoraActiveForStep => _stepLora != null;
 
         /// <summary>
-        /// Whether the step's adapter carries a delta for <paramref name="weightName"/> (a weight
-        /// as loaded, after fusion). A fast path that runs one weight without the hook (a fused
-        /// matmul+add, say) declines exactly then, so the weights an adapter leaves alone keep it;
-        /// callers check <see cref="IsLoraActiveForStep"/> first, so base traffic pays one null
-        /// check. Virtual only so a test can break such a gate and watch the audit catch it.
-        /// </summary>
-        internal virtual bool HasLoraDelta(string weightName)
-            => _stepLora != null && _stepLora.TryGetFactors(weightName, out _);
-
-        /// <summary>
         /// Start auditing one forward that runs with an adapter selected, so a path that
         /// bypassed the hook (and left some planned weight without its delta) fails the forward
         /// instead of returning partly adapted output. Returns true when this call opened the
@@ -2035,19 +2079,64 @@ namespace TensorSharp.Models
         protected void CloseLoraForwardAudit() => _loraAuditOpen = false;
 
         /// <summary>
-        /// Add the selected adapter's <c>x @ AT @ BT</c> correction to <paramref name="result"/>
+        /// The step's adapter's factors of <paramref name="weightName"/> (A [rank, in], B [out, rank]), stamped for the forward
+        /// audit as applied, for a family whose graphs add the delta in their products (StandardDecoderModel's
+        /// AppliesTextLoraInGraphs); false without a selected adapter or when it leaves the weight alone.
+        /// </summary>
+        private protected bool TryTakeLoraFactors(string weightName, out (Tensor A, Tensor B) factors)
+        {
+            factors = default;
+            return _stepLora != null && _stepLora.TryApplyFactors(weightName, _loraForwardSerial, out factors);
+        }
+
+        /// <summary>
+        /// Whether the step's adapter adapts <paramref name="weightName"/>, without stamping it for the audit: a graph region
+        /// whose kernel reads the weight itself (and would leave the delta out) is then not opened.
+        /// </summary>
+        private protected bool StepLoraAdapts(string weightName)
+            => _stepLora != null && _stepLora.TryGetFactors(weightName, out _);
+
+        /// <summary>The step's adapter as a key suffix of the steps a model keeps and runs again without a trace (empty for
+        /// base): a kept step binds its adapter's factors, so another adapter's steps, or base ones, never run it.</summary>
+        private protected string StepLoraKey => _stepLora == null ? string.Empty : LoraKey(_stepLora);
+
+        private static string LoraKey(TextLoraBinding binding)
+            => "|lora" + binding.Serial.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        /// <summary>The weights the current forward's trace applied (null for base), for a step kept from it: each later run
+        /// of that step without a trace stamps them for the forward audit (<see cref="RestampStepLora"/>).</summary>
+        private protected int[] StepLoraStamps() => _stepLora?.StampedIn(_loraForwardSerial);
+
+        /// <summary>Stamp the weights a kept step applies (<see cref="StepLoraStamps"/>) as applied by the current forward,
+        /// which ran that step without a trace.</summary>
+        private protected void RestampStepLora(int[] stamps)
+        {
+            if (_stepLora != null && stamps != null)
+                _stepLora.Restamp(stamps, _loraForwardSerial);
+        }
+
+        /// <summary>A binding is about to be released (engine thread, between steps): drop what was kept for its steps, keyed
+        /// by <paramref name="key"/> (<see cref="StepLoraKey"/>).</summary>
+        private protected virtual void OnStepLoraReleased(string key)
+        {
+        }
+
+        /// <summary>
+        /// Add the selected adapter's <c>x @ A^T @ B^T</c> correction to <paramref name="result"/>
         /// (the base projection <c>x @ W^T</c> plus, when applicable, a sidecar scale).
         /// </summary>
-        private void ApplyLoraDelta(Tensor result, Tensor input, (Tensor AT, Tensor BT) lora)
+        private void ApplyLoraDelta(Tensor result, Tensor input, (Tensor A, Tensor B) lora)
         {
             long seqLen = input.Sizes[0];
-            int rank = (int)lora.AT.Sizes[1];
+            int rank = (int)lora.A.Sizes[0];
 
-            // h = x @ AT  -> [seq, rank]
+            // h = x @ A^T  -> [seq, rank]
             var h = new Tensor(_allocator, DType.Float32, seqLen, rank);
-            Ops.Addmm(h, 0f, h, 1f, input, lora.AT);
-            // result += 1.0 * (h @ BT)  -> [seq, out]
-            Ops.Addmm(result, 1f, result, 1f, h, lora.BT);
+            using (Tensor at = lora.A.Transpose())
+                Ops.Addmm(h, 0f, h, 1f, input, at);
+            // result += 1.0 * (h @ B^T)  -> [seq, out]
+            using (Tensor bt = lora.B.Transpose())
+                Ops.Addmm(result, 1f, result, 1f, h, bt);
             h.Dispose();
             InvalidateTensorDeviceCache(result);
         }
@@ -2080,7 +2169,7 @@ namespace TensorSharp.Models
                 int outDim = (int)qw.Ne1;
                 result = new Tensor(_allocator, DType.Float32, seqLen, outDim);
                 if (IsGgmlBackend)
-                    GgmlBasicOps.AddmmQuant(result, input, qw.CacheKey, qw.GgmlType, qw.Ne0, qw.Ne1, qw.RawBytes);
+                    GgmlBasicOps.AddmmQuant(result, input, qw.CacheKey, qw.GgmlType, qw.Ne0, qw.Ne1, qw.RawBytes, Q8Nvfp4ActivationsOnGgml);
                 else
                     AddmmQuantManaged(result, input, qw);
                 // NVFP4 scale2 sidecar ("<base>.scale"): the true weight is
@@ -2109,8 +2198,7 @@ namespace TensorSharp.Models
             // Apply the step's LoRA delta on top of the base projection (and stamp it for the
             // forward audit). The fused FFN paths skip LinearForward entirely, so they are gated
             // off while an adapter is selected (IsLoraActiveForStep: TryFusedDenseSwiGLUFFNInto,
-            // TryFusedDenseFFNProject); a fused path over one weight declines when that weight
-            // carries a delta (HasLoraDelta: Nemotron's matmul+add decode residuals).
+            // TryFusedDenseFFNProject).
             TryApplyLoraDelta(result, input, weightName);
 
             _linearTicks += Stopwatch.GetTimestamp() - t0;
@@ -2234,7 +2322,7 @@ namespace TensorSharp.Models
 
             long rowBytes = NativeDequant.RowSize(weight.GgmlType, weight.Ne0);
             var result = new Tensor(_allocator, DType.Float32, tokens.Length, dim);
-            float* dst = GetFloatPtr(result);
+            float* dst = GetFloatPtrForOverwrite(result);
             byte* basePtr = (byte*)weight.Data.ToPointer();
 
             for (int i = 0; i < tokens.Length; i++)
@@ -2319,7 +2407,8 @@ namespace TensorSharp.Models
                 // after a preload it is an opaque handle rather than the host
                 // pointer. Passing Data would miss the resident copy and re-upload
                 // the weight on every call.
-                GgmlBasicOps.AddmmQuant(result, input, weight.CacheKey, weight.GgmlType, weight.Ne0, weight.Ne1, weight.RawBytes);
+                GgmlBasicOps.AddmmQuant(result, input, weight.CacheKey, weight.GgmlType, weight.Ne0, weight.Ne1, weight.RawBytes,
+                    Q8Nvfp4ActivationsOnGgml);
                 return;
             }
 
@@ -3615,6 +3704,7 @@ namespace TensorSharp.Models
         private volatile bool _awaitingCrossModelRelease;
         // Dispose has begun: the model runs no step again (its disposer may hold its step lock).
         private volatile bool _disposeBegun;
+        private int _disposeState;
 
         /// <summary>GGML models constructed and not yet disposed in this process.</summary>
         internal static int LiveGgmlModels => Volatile.Read(ref s_liveGgmlModels);
@@ -3713,14 +3803,14 @@ namespace TensorSharp.Models
         void IGgmlHostMemoryOwner.CollectHostMemory(List<(IntPtr Base, long Length)> ranges, List<IntPtr> keys)
         {
             GgmlOwnerRelease.AddMappings(ranges, _gguf);
-            if (_ownsGgmlContext && _ggmlContext != null)
+            if (_ownsGgmlContext && _ggmlContext != null && _backendSession?.IsLastReference != false)
                 ranges.AddRange(_ggmlContext.PoolRanges());
             foreach (Tensor t in _weights.Values)
                 if (t != null) keys.Add(GetStoragePtr(t));
             foreach (QuantizedWeight qw in _quantWeights.Values)
                 if (qw != null) { keys.Add(qw.Data); keys.Add(qw.CacheKey); }
             foreach (StackedExpertWeights stacked in _stackedExpertWeights.Values)
-                if (stacked != null) { keys.Add(stacked.Data); keys.Add(stacked.OwnedBuffer); }
+                if (stacked != null) { keys.Add(stacked.Data); keys.Add(stacked.CacheKey); keys.Add(stacked.OwnedBuffer); }
             foreach (QuantizedWeight[] shards in _tpQuantWeights.Values)
                 foreach (QuantizedWeight qw in shards)
                     if (qw != null) { keys.Add(qw.Data); keys.Add(qw.CacheKey); }
@@ -3751,6 +3841,23 @@ namespace TensorSharp.Models
         }
 
         public virtual void Dispose()
+        {
+            // A shared session is one reference per model. In particular, a failed construction followed by its owner's
+            // cleanup, or a second Dispose, must not give another model's reference back and retire its allocator.
+            if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+                return;
+
+            try { DisposeModelResources(); }
+            catch
+            {
+                // In particular, a failed device release/synchronization leaves the host weights and session alive.
+                // Let the owner retry cleanup instead of permanently marking a partially retired model as disposed.
+                Volatile.Write(ref _disposeState, 0);
+                throw;
+            }
+        }
+
+        private void DisposeModelResources()
         {
             // No step runs on a model being disposed: a cross-model release of another model does not wait for its locks
             // (RunWhileOtherGgmlModelsAreIdle), which the thread disposing it may hold.
@@ -3794,9 +3901,8 @@ namespace TensorSharp.Models
                 // The persistent per-graph compute buffer and reuse gallocr are
                 // this model's graph scratch, sized to its widest prefill, and
                 // neither ClearOffloadableState nor ClearHostBufferCache touches
-                // them. The two diffusion pipelines release the scratch by hand
-                // between stages (QwenImage21Pipeline, WanVideoPipeline) precisely
-                // because nothing else does; a model that only ever loaded and
+                // them. The diffusion runtime's components release the scratch by
+                // hand between stages precisely because nothing else does; a model that only ever loaded and
                 // unloaded had no such call anywhere, and left them allocated.
                 // On Metal each carries an
                 // MTLResidencySet registered with the device: the ggml-metal
@@ -3818,21 +3924,7 @@ namespace TensorSharp.Models
             _weights.Clear();
             AfterDenseWeightsFreedForTests();
 
-            if (_backend == BackendType.Cuda && _allocator is CudaAllocator cudaAllocator)
-            {
-                foreach (var qw in _quantWeights.Values)
-                    CudaQuantizedOps.ReleaseQuantizedWeight(cudaAllocator, qw.CacheKey);
-                // Weights are suballocated from arena slabs; free the slabs now
-                // that every resident weight has been released (individual
-                // releases only drop cache entries — the slabs are freed here).
-                CudaQuantizedOps.ReleaseArena(cudaAllocator);
-            }
-
-            if (_backend == BackendType.Mlx && _allocator is MlxAllocator mlxAllocator)
-            {
-                foreach (var qw in _quantWeights.Values)
-                    MlxQuantizedOps.ReleaseQuantizedWeight(mlxAllocator, qw.CacheKey);
-            }
+            ReleaseOwnedResidentWeights();
 
             foreach (var qw in _quantWeights.Values)
                 qw.Dispose();
@@ -3842,9 +3934,10 @@ namespace TensorSharp.Models
             // populated by the non-mmap path in LoadWeights). External-view
             // entries that point into the GgufFile mmap have OwnedBuffer == 0
             // and are released when the GgufFile itself is disposed below.
+            var freedStackBuffers = new HashSet<IntPtr>();
             foreach (var stacked in _stackedExpertWeights.Values)
             {
-                if (stacked.OwnedBuffer != IntPtr.Zero)
+                if (stacked.OwnedBuffer != IntPtr.Zero && freedStackBuffers.Add(stacked.OwnedBuffer))
                     QuantizedWeight.FreeBuffer(stacked.OwnedBuffer);
             }
             _stackedExpertWeights.Clear();
@@ -3860,19 +3953,77 @@ namespace TensorSharp.Models
                 foreach (var w in shards) w?.Dispose();
             _tpWeights.Clear();
 
-            if (OwnsTensorParallelGroup)
-                DistributedControlGroup?.Dispose();
+            // Last, after every tensor of this model went back to its pool and the host buffer cache dropped the Metal
+            // wrappers around those blocks: give the session back. Its last owner disposes the device group, the allocator and
+            // returns the pool's blocks (see GgmlMemoryPool.Close); a session another model still runs on keeps them.
+            _backendSession?.Release();
+        }
 
-            if (_allocator is IDisposable allocatorDisposable)
-                allocatorDisposable.Dispose();
+        /// <summary>
+        /// Retire the primary device's copies owned by this model before any weight identity, stack buffer or GGUF mapping
+        /// goes away. Enumerate ownership, not successful preloads: lazy uploads, offloaded stacks and partially completed
+        /// loads all use the same keys. A missing resident copy is harmless. Never clear the allocator's whole cache here:
+        /// other models can share the session (CUDA arena slabs retire with their last live allocation; the allocator's
+        /// final Dispose releases the arena itself).
+        /// </summary>
+        private void ReleaseOwnedResidentWeights()
+        {
+            var keys = new HashSet<IntPtr>();
+            foreach (QuantizedWeight weight in _quantWeights.Values)
+                if (weight != null && weight.CacheKey != IntPtr.Zero) keys.Add(weight.CacheKey);
+            foreach (StackedExpertWeights stack in _stackedExpertWeights.Values)
+                if (stack != null && stack.CacheKey != IntPtr.Zero) keys.Add(stack.CacheKey);
+            // Tensor-parallel shards: each is resident on its own rank's device, and a replicated weight on every rank's.
+            foreach (QuantizedWeight[] shards in _tpQuantWeights.Values)
+                foreach (QuantizedWeight shard in shards)
+                    if (shard != null && shard.CacheKey != IntPtr.Zero) keys.Add(shard.CacheKey);
 
-            // Last, after every tensor of this model went back to its pool and the host
-            // buffer cache dropped the Metal wrappers around those blocks: give the pool's
-            // blocks back. Nothing else can reach this pool once the model is gone, so
-            // without this each unload kept whatever it held for the life of the process
-            // (see GgmlMemoryPool.Close).
-            if (_ownsGgmlContext)
-                _ggmlContext?.ReleasePoolForDisposal();
+            // Every device this model's weights were uploaded to, not only the primary one: a TP rank, a whole-layer stage. The
+            // copies a later rank kept used to go only when the model disposed the whole device group; the session keeps that
+            // group for the other models on it now, so a model that left its copies there would leak them until the last one.
+            // A key a device never held is a harmless miss. Only a backend that keeps copies per allocator (direct CUDA) is
+            // asked about its other devices; the others keep none there (GGML's copies go by host range, per owner).
+            var devices = new List<IAllocator> { _allocator };
+            if (DeviceResidency.KeepsWeightCopies(_allocator)) CollectWeightDevices(devices);
+            var seen = new HashSet<IAllocator>(ReferenceEqualityComparer.Instance);
+            foreach (IAllocator device in devices)
+            {
+                if (device == null || !seen.Add(device)) continue;
+                foreach (IntPtr key in keys)
+                    if (!DeviceResidency.ReleaseResidentWeight(device, key)) break;   // this device's backend keeps no copies
+            }
+            // Offload eligibility belongs to the model too. Remove it even if this key was never uploaded or the LRU already
+            // evicted it, and before a QuantizedWeight can free (and the runtime reuse) its identity handle.
+            if (_backend == BackendType.Mlx)
+                foreach (IntPtr key in keys) MoeExpertOffload.UnregisterOffloadable(key);
+
+            // MLX array releases are queued on its worker, and raw formats can borrow the host bytes without copying.
+            // Complete that queue AND the stream's submitted work before freeing any of those bytes. This does not clear
+            // another model's cache, and runs once at retirement rather than on the token path.
+            if (_backend == BackendType.Mlx) DeviceResidency.Synchronize(_allocator);
+        }
+
+        /// <summary>
+        /// The allocators this model's weights may be resident on (<see cref="ReleaseOwnedResidentWeights"/>): its primary
+        /// allocator, its whole-layer stages' and its local tensor-parallel group's ranks. A family that places weights on other
+        /// devices adds them. Only allocators that exist are listed: nothing is made to be asked.
+        /// </summary>
+        protected virtual void CollectWeightDevices(List<IAllocator> devices)
+        {
+            devices.Add(_allocator);
+            if (_layerAllocators != null)
+                foreach (IAllocator stage in _layerAllocators)
+                    if (stage != null) devices.Add(stage);
+            ITensorParallelGroup group = _tpGroup is INestedTensorParallelGroup nested ? nested.LocalGroup : _tpGroup;
+            if (group == null || LayerSplitGroup != null) return;
+            try
+            {
+                for (int rank = 0; rank < group.Degree; rank++) devices.Add(group.GetAllocator(rank));
+            }
+            catch (ObjectDisposedException)
+            {
+                // A failed multi-node group was disposed on the error path: its devices went with it.
+            }
         }
 
         /// <summary>
@@ -3925,53 +4076,168 @@ namespace TensorSharp.Models
         public static ModelBase Create(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             string draftModelPath = null, int layerSplitDegree = 1)
         {
-            if (tpGroup == null && tpDegree <= 1)
-                tpDegree = ReadParallelDegree("TENSORSHARP_TP_DEGREE", tpDegree);
-            if (layerSplitDegree <= 1)
-                layerSplitDegree = ReadParallelDegree("TENSORSHARP_LAYER_SPLIT_DEGREE", layerSplitDegree);
+            // The compatibility entry: the environment's placement, with a degree above one given here taking its place (a
+            // degree of one cannot say "not two": a host that resolved its flags passes them as a placement instead).
+            ModelPlacementOptions placement = ModelPlacementOptions.FromEnvironment();
+            if (tpGroup != null || tpDegree > 1) placement = placement with { TpDegree = tpDegree };
+            if (layerSplitDegree > 1) placement = placement with { LayerSplitDegree = layerSplitDegree };
+            return Create(ggufPath, backend, placement, tpGroup, draftModelPath);
+        }
+
+        /// <summary>
+        /// Loads a model with the placement its host resolved (D04): <paramref name="placement"/> is authoritative - its
+        /// degrees and device lists are the model's snapshot (<see cref="Placement"/>) and nothing of it is read from the
+        /// environment. <paramref name="tpGroup"/>, when given, is the group the placement's ranks run in (a multi-node
+        /// group, or a local one the host built). <paramref name="diffusion"/> is what a diffusion family is loaded with
+        /// (<see cref="DiffusionOptions"/>); null: the environment, read once by the model as it is constructed.
+        /// </summary>
+        public static ModelBase Create(string ggufPath, BackendType backend, ModelPlacementOptions placement, ITensorParallelGroup tpGroup = null,
+            string draftModelPath = null, DiffusionLoadOptions diffusion = null)
+        {
+            ArgumentNullException.ThrowIfNull(placement);
+            int tpDegree = placement.TpDegree, layerSplitDegree = placement.LayerSplitDegree;
+            // A process-scope native setting the placement implies, before any backend initializes (it used to be read back
+            // from the environment the host had written the flags into).
+            if (tpDegree > 1 && backend is BackendType.GgmlCuda)
+            {
+                try { GgmlBasicOps.ApplyTensorParallelProcessTunables(tpDegree); }
+                catch (DllNotFoundException) { }
+            }
+            ModelPlacementOptions previous = t_creatingPlacement;
+            t_creatingPlacement = placement;
+            try
+            {
+                return CreateCore(ggufPath, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion);
+            }
+            finally
+            {
+                t_creatingPlacement = previous;
+            }
+        }
+
+        /// <summary>
+        /// Loads a model on an existing backend session (D05): the model takes a reference to <paramref name="session"/>'s
+        /// allocator, device group and native context instead of making its own, so a draft model, a media companion or a second
+        /// model shares one device group; the session is retired when its last model is disposed and the caller gave its own
+        /// reference back. The placement defaults to the session's.
+        /// </summary>
+        public static ModelBase Create(string ggufPath, BackendSession session, ModelPlacementOptions placement = null, string draftModelPath = null,
+            DiffusionLoadOptions diffusion = null)
+        {
+            ArgumentNullException.ThrowIfNull(session);
+            if (session.IsRetired) throw new ObjectDisposedException(nameof(BackendSession), "The backend session was retired.");
+            BackendSession previous = t_creatingSession;
+            t_creatingSession = session;
+            try
+            {
+                return Create(ggufPath, session.Backend,
+                    (placement ?? session.Request.Placement) with
+                    {
+                        TpDegree = session.Request.TpDegree,
+                        LayerSplitDegree = session.Request.LayerSplitDegree,
+                    },
+                    session.Request.TensorParallelGroup ?? session.Request.LayerSplitGroup, draftModelPath, diffusion);
+            }
+            finally
+            {
+                t_creatingSession = previous;
+            }
+        }
+
+        /// <summary>Runs <paramref name="construct"/> (a model constructor) on <paramref name="session"/>, as
+        /// <see cref="Create(string, BackendSession, ModelPlacementOptions, string, DiffusionLoadOptions)"/> does for the
+        /// factory's families: a test seam for a model class built directly (a simulated device group on the managed CPU,
+        /// which the factory's placement check refuses).</summary>
+        internal static T ConstructOnSessionForTests<T>(BackendSession session, Func<T> construct) where T : ModelBase
+        {
+            ArgumentNullException.ThrowIfNull(session);
+            ArgumentNullException.ThrowIfNull(construct);
+            BackendSession previous = t_creatingSession;
+            t_creatingSession = session;
+            try { return construct(); }
+            finally { t_creatingSession = previous; }
+        }
+
+        private static ModelBase CreateCore(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
+            string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
+        {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+                return CreateSafetensorsSnapshot(snapshot, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion);
 
             // A safetensors model file (a diffusion family's denoiser in its original tensor names, such as
-            // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it, through the
-            // same multi-GPU gate as any GGUF family.
-            if (ModelArchitectureRegistry.ResolveSafetensors(ggufPath) is { } safetensorsArchitecture)
-            {
-                tpDegree = ResolveTensorParallelSupport(safetensorsArchitecture, backend, tpDegree, ref tpGroup,
-                    out int safetensorsLayerSplit, layerSplitDegree);
-                using var header = new SafetensorsFile(ggufPath);
-                var safetensorsContext = new ModelCreateContext(ggufPath, backend, null, tpDegree, tpGroup, draftModelPath,
-                    safetensorsLayerSplit) { SafetensorsProbe = header };
-                safetensorsArchitecture.ApplyNativeTunables?.Invoke(safetensorsContext);
-                return safetensorsArchitecture.Factory(safetensorsContext);
-            }
+            // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it from the header
+            // alone. Either file is loaded under the same one decision below.
+            ModelArchitectureDescriptor architecture = ModelArchitectureRegistry.ResolveSafetensors(ggufPath);
+            using SafetensorsFile header = architecture != null ? new SafetensorsFile(ggufPath) : null;
+            using GgufFile probe = architecture == null ? new GgufFile(ggufPath) : null;
+            architecture ??= ModelArchitectureRegistry.Resolve(probe.GetString("general.architecture"), probe);
 
-            using var probe = new GgufFile(ggufPath);
-            var architecture = ModelArchitectureRegistry.Resolve(probe.GetString("general.architecture"), probe);
-
-            tpDegree = ResolveTensorParallelSupport(architecture, backend, tpDegree, ref tpGroup,
-                out int layerSplit, layerSplitDegree);
-            ValidateExpertOffloadRequest(architecture, backend, tpGroup?.Degree ?? tpDegree, probe);
+            // One decision for the load (D07): placement and expert offload, refused here or printed and kept on the model.
+            ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree,
+                probe != null ? probe.Tensors.Keys : header.Tensors.Keys);
+            foreach (string note in plan.Notes) Console.WriteLine(note);
+            if (plan.ExpertOffloadNote != null) Console.Error.WriteLine(plan.ExpertOffloadNote);
             // Direct executors enumerate physical shards themselves and need the
             // canonical first path just as the metadata probe does.
-            var context = new ModelCreateContext(probe.FilePaths[0], backend, probe, tpDegree, tpGroup, draftModelPath, layerSplit);
+            var context = new ModelCreateContext(probe?.FilePaths[0] ?? ggufPath, backend, probe, plan.TpDegree, tpGroup, draftModelPath,
+                plan.LayerSplitDegree) { SafetensorsProbe = header, Diffusion = diffusion };
             architecture.ApplyNativeTunables?.Invoke(context);
             ModelBase model = architecture.Factory(context);
+            model.LoadPlan = plan.Placement == LoadPlacementMode.SingleDevice ? plan : plan.WithEvidence(model.DeviceEvidence(plan));
             model.VerifyTensorParallelShardedWeights(architecture.Id);
             return model;
         }
 
-        private static int ReadParallelDegree(string variable, int fallback)
+        private static ModelBase CreateSafetensorsSnapshot(SafetensorsSnapshot snapshot, BackendType backend, int tpDegree,
+            ITensorParallelGroup tpGroup, string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
         {
-            string raw = Environment.GetEnvironmentVariable(variable);
-            if (string.IsNullOrWhiteSpace(raw)) return fallback;
-            if (!int.TryParse(raw, out int degree) || degree < 1)
-                throw new ArgumentException($"{variable} must be a positive integer.");
-            return degree;
+            var adapter = snapshot.Adapter;
+            var architecture = snapshot.Architecture;
+            adapter.ValidateBackend?.Invoke(backend);
+            GgufFile checkpoint = adapter.OpenLayout(snapshot.Directory, snapshot.Source);
+            try
+            {
+                ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree, checkpoint.Tensors.Keys);
+                foreach (string note in plan.Notes) Console.WriteLine(note);
+                if (plan.ExpertOffloadNote != null) Console.Error.WriteLine(plan.ExpertOffloadNote);
+                var context = new ModelCreateContext(snapshot.Source, backend, checkpoint, plan.TpDegree, tpGroup,
+                    draftModelPath, plan.LayerSplitDegree) { Diffusion = diffusion };
+                architecture.ApplyNativeTunables?.Invoke(context);
+                ModelBase model = adapter.CreateModel(context, checkpoint);
+                checkpoint = null; // the runtime keeps the physical tensor mappings for its lifetime
+                try
+                {
+                    model.LoadPlan = plan.Placement == LoadPlacementMode.SingleDevice ? plan : plan.WithEvidence(model.DeviceEvidence(plan));
+                    model.VerifyTensorParallelShardedWeights(architecture.Id);
+                    return model;
+                }
+                catch { model.Dispose(); throw; }
+            }
+            finally { checkpoint?.Dispose(); }
+        }
+
+        /// <summary>Validate the model's physical headers without allocating a backend or materializing weights.</summary>
+        public static void ValidateCheckpointFiles(string path)
+        {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(path) is { } snapshot)
+            {
+                snapshot.Adapter.ValidateFiles(snapshot.Directory, snapshot.Source);
+                return;
+            }
+            if (ModelArchitectureRegistry.ResolveSafetensors(path) != null) return;
+            using var gguf = new GgufFile(path);
+            gguf.ThrowIfTruncated();
         }
 
         /// <summary>Read architecture metadata and reject unsupported distributed
         /// execution before callers allocate GPU ranks or connect to peer nodes.</summary>
         public static void ValidateDistributedTensorParallelism(string ggufPath, BackendType backend)
         {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+            {
+                ValidateDistributedTensorParallelism(snapshot.Architecture, backend);
+                return;
+            }
             if (ModelArchitectureRegistry.ResolveSafetensors(ggufPath) is { } claimed)
             {
                 ValidateDistributedTensorParallelism(claimed, backend);
@@ -4004,6 +4270,11 @@ namespace TensorSharp.Models
         /// <summary>Reject unavailable stage executors before allocating GPUs or connecting peers.</summary>
         public static void ValidateDistributedLayerSplit(string ggufPath, BackendType backend)
         {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+            {
+                ValidateDistributedLayerSplit(snapshot.Architecture, backend);
+                return;
+            }
             if (ModelArchitectureRegistry.ResolveSafetensors(ggufPath) is { } claimed)
             {
                 ValidateDistributedLayerSplit(claimed, backend);
@@ -4038,7 +4309,22 @@ namespace TensorSharp.Models
             BackendType backend, int tpDegree, ref ITensorParallelGroup tpGroup, out int layerSplitDegree,
             int requestedLayerSplitDegree = 1)
         {
+            ResolvedLoadPlan plan = ResolvePlacement(architecture, backend, tpDegree, tpGroup, requestedLayerSplitDegree,
+                new List<string>(), new List<LoadEvidence>());
+            foreach (string note in plan.Notes) Console.WriteLine(note);
+            layerSplitDegree = plan.LayerSplitDegree;
+            return plan.TpDegree;
+        }
+
+        /// <summary>The placement half of <see cref="ResolveLoadPlan"/>: the mode and degrees, with the notes the load prints
+        /// and the evidence each check rested on. Throws the refusal the first failing check gives.</summary>
+        private static ResolvedLoadPlan ResolvePlacement(ModelArchitectureDescriptor architecture,
+            BackendType backend, int tpDegree, ITensorParallelGroup tpGroup, int requestedLayerSplitDegree,
+            List<string> notes, List<LoadEvidence> evidence)
+        {
             ArgumentNullException.ThrowIfNull(architecture);
+            ResolvedLoadPlan Plan(LoadPlacementMode mode, int tp, int split) => new(architecture.Id, backend, mode, tp, split,
+                ExpertOffloadDecision.Off, null, notes, evidence);
 
             if (tpDegree < 1) throw new ArgumentOutOfRangeException(nameof(tpDegree));
             if (requestedLayerSplitDegree < 1) throw new ArgumentOutOfRangeException(nameof(requestedLayerSplitDegree));
@@ -4050,18 +4336,16 @@ namespace TensorSharp.Models
                 ValidateDistributedLayerSplit(architecture, backend);
                 if (stageTp > 1)
                     RequireMechanism(architecture, ServingMechanism.HybridParallel, backend, stageTp,
-                        flag: $"--tp {stageTp} with a multi-node --layer-split");
+                        flag: $"--tp {stageTp} with a multi-node --layer-split", evidence: evidence);
                 if (requestedLayerSplitDegree > 1 && requestedLayerSplitDegree != layers.LocalStages)
                     throw new ArgumentException("The layer-split degree must match the local device group.");
-                layerSplitDegree = layers.LocalStages;
-                Console.WriteLine(layers.Topology is { HasUniformShape: false } || stageTp > 1
+                notes.Add(layers.Topology is { HasUniformShape: false } || stageTp > 1
                     ? $"  Distributed layer split: {layers.NodeCount} nodes; this node runs {layers.LocalStages} stage(s) of {stageTp} GPU(s); whole-layer stage transfers."
                     : $"  Distributed layer split: {layers.NodeCount} nodes, {layers.Degree} GPUs per node, whole-layer stage transfers.");
-                return 1;
+                return Plan(LoadPlacementMode.DistributedLayerSplit, 1, layers.LocalStages);
             }
             if (tpGroup?.NodeCount > 1)
                 ValidateDistributedTensorParallelism(architecture, backend);
-            layerSplitDegree = requestedLayerSplitDegree;
             bool wantsTp = tpDegree > 1 || tpGroup != null;
             bool wantsLayerSplit = requestedLayerSplitDegree > 1;
             int localTp = tpGroup?.Degree ?? tpDegree;
@@ -4072,27 +4356,28 @@ namespace TensorSharp.Models
                     throw new NotSupportedException(
                         "--tp with --layer-split builds its own per-stage device groups in one process; it cannot use a supplied or distributed group.");
                 RequireMechanism(architecture, ServingMechanism.HybridParallel, backend, tpDegree,
-                    flag: $"--tp {tpDegree} with --layer-split {requestedLayerSplitDegree}");
-                Console.WriteLine($"  Hybrid placement: {requestedLayerSplitDegree} whole-layer stages x tensor parallel {tpDegree} " +
+                    flag: $"--tp {tpDegree} with --layer-split {requestedLayerSplitDegree}", evidence: evidence);
+                notes.Add($"  Hybrid placement: {requestedLayerSplitDegree} whole-layer stages x tensor parallel {tpDegree} " +
                     $"= {requestedLayerSplitDegree * tpDegree} GPUs; each stage reduces within its own {tpDegree} GPUs.");
-                return tpDegree;
+                return Plan(LoadPlacementMode.Hybrid, tpDegree, requestedLayerSplitDegree);
             }
             if (wantsLayerSplit)
             {
                 if (tpGroup != null)
                     throw new NotSupportedException("--layer-split requires a layer-split group; a tensor-parallel group cannot execute whole-layer stages.");
                 RequireMechanism(architecture, ServingMechanism.LayerSplit, backend, requestedLayerSplitDegree,
-                    flag: $"--layer-split {requestedLayerSplitDegree}");
-                Console.WriteLine(architecture.DescribeMultiGpuPlacement?.Invoke(requestedLayerSplitDegree) ??
+                    flag: $"--layer-split {requestedLayerSplitDegree}", evidence: evidence);
+                notes.Add(architecture.DescribeMultiGpuPlacement?.Invoke(requestedLayerSplitDegree) ??
                     $"  Layer split: {requestedLayerSplitDegree} GPUs hold contiguous runs of whole layers; no tensor-parallel collectives.");
-                return 1;
+                return Plan(LoadPlacementMode.LayerSplit, 1, requestedLayerSplitDegree);
             }
-            if (!wantsTp) return tpDegree;
+            if (!wantsTp) return Plan(LoadPlacementMode.SingleDevice, tpDegree, requestedLayerSplitDegree);
             // Preconditions see the devices THIS process drives (an executor's per-process
             // limit); the message names the degree the operator asked for.
             RequireMechanism(architecture, ServingMechanism.TensorParallel, backend, localTp,
-                distributed: tpGroup != null, flag: $"--tp {tpGroup?.GlobalDegree ?? tpDegree}");
-            return tpDegree;
+                distributed: tpGroup != null, flag: $"--tp {tpGroup?.GlobalDegree ?? tpDegree}", evidence: evidence);
+            return Plan(tpGroup?.NodeCount > 1 ? LoadPlacementMode.DistributedTensorParallel : LoadPlacementMode.TensorParallel,
+                tpDegree, requestedLayerSplitDegree);
         }
 
         /// <summary>The operator flag that requests <paramref name="mechanism"/>, for refusals.</summary>
@@ -4111,7 +4396,7 @@ namespace TensorSharp.Models
         /// is refused for every family alike (unless the family declares it as its fixture loopback).
         /// </summary>
         internal static void RequireMechanism(ModelArchitectureDescriptor architecture, ServingMechanism mechanism,
-            BackendType backend, int degree, bool distributed = false, string flag = null)
+            BackendType backend, int degree, bool distributed = false, string flag = null, List<LoadEvidence> evidence = null)
         {
             MechanismSupport support = architecture.Serving[mechanism];
             flag ??= FlagFor(mechanism);
@@ -4131,6 +4416,14 @@ namespace TensorSharp.Models
             string refusal = support.Precondition?.Invoke(degree, backend);
             if (refusal != null)
                 throw new NotSupportedException(refusal);
+            // What the decision rested on (D07): the contract's static declaration (or its fixture loopback, never evidence of
+            // multi-device execution), kept apart from device availability (recorded once the backend made the devices) and
+            // from validation (the conformance tests and the records of the combinations actually run).
+            evidence?.Add(support.Backends.Contains(backend)
+                ? new LoadEvidence(mechanism, backend, LoadEvidenceSource.StaticDeclaration,
+                    $"declared on {support}; {degree} device(s) pass the family's checks")
+                : new LoadEvidence(mechanism, backend, LoadEvidenceSource.FixtureLoopback,
+                    $"fixture loopback over {degree} virtual rank(s) on one device"));
         }
 
         /// <summary>
@@ -4142,20 +4435,47 @@ namespace TensorSharp.Models
         internal static void ValidateExpertOffloadRequest(ModelArchitectureDescriptor architecture, BackendType backend,
             int tpDegree, GgufFile checkpoint = null)
         {
-            if (!MoeCpuOffloadConfig.IsEnabled) return;
+            (ExpertOffloadDecision _, string note) = ResolveExpertOffload(architecture, backend, tpDegree, checkpoint?.Tensors.Keys, null);
+            if (note != null) Console.Error.WriteLine(note);
+        }
+
+        /// <summary>The expert-offload half of <see cref="ResolveLoadPlan"/>: off, active, or inert with the notice the load
+        /// prints; throws the refusal of a request the family cannot honour.</summary>
+        private static (ExpertOffloadDecision Decision, string Note) ResolveExpertOffload(ModelArchitectureDescriptor architecture,
+            BackendType backend, int tpDegree, IEnumerable<string> checkpointTensors, List<LoadEvidence> evidence)
+        {
+            if (!MoeCpuOffloadConfig.Current.IsEnabled) return (ExpertOffloadDecision.Off, null);
             string inert = architecture.Serving.ExpertOffload.Kind == SupportKind.NotApplicable
                 ? architecture.Serving.ExpertOffload.Reason
-                : checkpoint != null && !checkpoint.Tensors.Keys.Any(MoeCpuOffloadConfig.IsRoutedExpertWeightName)
+                : checkpointTensors != null && !checkpointTensors.Any(MoeCpuOffloadConfig.IsRoutedExpertWeightName)
                     ? "this checkpoint is dense (no routed-expert tensors)"
                     : ServingContract.HostBackends.Contains(backend) && !architecture.Serving.ExpertOffload.IsSupportedOn(backend)
                         ? $"--backend {BackendOptionName(backend)} already keeps every expert in host memory"
                         : null;
             if (inert != null)
-            {
-                Console.Error.WriteLine($"Note: {FlagFor(ServingMechanism.ExpertOffload)} has no effect on '{architecture.Id}': {inert}.");
-                return;
-            }
-            RequireMechanism(architecture, ServingMechanism.ExpertOffload, backend, tpDegree);
+                return (ExpertOffloadDecision.Inert, $"Note: {FlagFor(ServingMechanism.ExpertOffload)} has no effect on '{architecture.Id}': {inert}.");
+            RequireMechanism(architecture, ServingMechanism.ExpertOffload, backend, tpDegree, evidence: evidence);
+            return (ExpertOffloadDecision.Active, null);
+        }
+
+        /// <summary>
+        /// The resolved load plan (D07): the one decision a load is made under - its placement mode and degrees from the
+        /// architecture's serving contract, and whether expert offload is active, inert or off - with the notes the load
+        /// prints and the evidence each check rested on. A combination the contract cannot honour is refused here, with the
+        /// first failing check's reason, before any native setting is applied or any weight is read. GGUF and safetensors
+        /// model files are planned alike.
+        /// </summary>
+        /// <param name="checkpointTensors">The model file's tensor names (a dense checkpoint makes an expert-offload request
+        /// inert), or null where they are not known.</param>
+        internal static ResolvedLoadPlan ResolveLoadPlan(ModelArchitectureDescriptor architecture, BackendType backend, int tpDegree,
+            ITensorParallelGroup tpGroup, int requestedLayerSplitDegree, IEnumerable<string> checkpointTensors)
+        {
+            var notes = new List<string>();
+            var evidence = new List<LoadEvidence>();
+            ResolvedLoadPlan placement = ResolvePlacement(architecture, backend, tpDegree, tpGroup, requestedLayerSplitDegree, notes, evidence);
+            (ExpertOffloadDecision offload, string note) = ResolveExpertOffload(architecture, backend, tpGroup?.Degree ?? placement.TpDegree,
+                checkpointTensors, evidence);
+            return placement with { ExpertOffload = offload, ExpertOffloadNote = note };
         }
 
         /// <summary>

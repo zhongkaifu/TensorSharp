@@ -154,7 +154,7 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
         string(APPEND CMAKE_CUDA_FLAGS " -allow-unsupported-compiler")
         message(STATUS "MSVC ${MSVC_VERSION}: adding -allow-unsupported-compiler to CMAKE_CUDA_FLAGS so nvcc accepts this host toolset (no-op when it already does)")
     endif()
-    # GgmlOps itself compiles a CUDA source (the on-device diffusion sampler), so it needs the
+    # GgmlOps itself compiles CUDA sources (its masks, fused kernels and precision products), so it needs the
     # CUDA language enabled. CMAKE_CUDA_ARCHITECTURES is normally supplied by build-windows.ps1
     # (detected from the local GPU); fall back to a broad default if the caller did not set it.
     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -327,31 +327,19 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_norm_attn.cpp
     ggml_ops_training.cpp
     ggml_ops_fused.cpp
-    ggml_ops_transformer.cpp
     ggml_ops_graph_builder.cpp
     ggml_ops_cpu_graph.cpp
     ggml_ops_cpu_products.cpp
-    ggml_ops_transformer_prefill.cpp
-    ggml_ops_gptoss_decode.cpp
-    ggml_ops_gptoss_batched.cpp
-    ggml_ops_gptoss_prefill.cpp
-    ggml_ops_gemma4_decode.cpp
-    ggml_ops_gemma4_batched.cpp
-    ggml_ops_gemma4_verify.cpp
-    ggml_ops_gemma4_moe.cpp
     ggml_ops_muse_spark.cpp
     ggml_ops_minimax_m3_vision.cpp
     ggml_ops_dflash.cpp
     ggml_ops_dspine.cpp
-    ggml_ops_diffusion.cpp
     ggml_ops_qwen_image.cpp
-    ggml_ops_qwen_image21.cpp
     ggml_ops_wan.cpp
     ggml_ops_minimax_h3.cpp
     ggml_ops_dit_offload.cpp
     ggml_ops_gated_delta_net.cpp
     ggml_ops_qwen35_gdn_tp.cpp
-    ggml_ops_mamba2.cpp
     ggml_ops_moe.cpp
     ggml_ops_host_moe_decode.cpp
     ggml_ops_moe_hot_tier.cpp
@@ -400,6 +388,7 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_gdn_prompt.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_hc_prompt.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_qsa_prompt.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_causal_mask.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_df_tail.metal")
     set(TSM_GGML_COMMON "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src/ggml-common.h")
     set(TSM_SOURCE_INC "${CMAKE_CURRENT_BINARY_DIR}/tsm_moe_source.inc")
@@ -436,10 +425,32 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
     list(APPEND TSG_GGMLOPS_SOURCES tsm/tsm_moe.mm "${TSM_SOURCE_INC}" "${TSM_MPP_INC}" "${TSM_MOEMM_INC}")
     set_source_files_properties(tsm/tsm_moe.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
         OBJECT_DEPENDS "${TSM_SOURCE_INC};${TSM_MPP_INC};${TSM_MOEMM_INC}")
+    # --diffusion-products int8 on the tensor API (tsg_metal_w8a8.mm): a library of its own with ggml-common.h's blocks,
+    # compiled on first use where the tensor API runs.
+    set(TSG_W8A8_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_w8a8.metal")
+    set(TSG_W8A8_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_w8a8_source.inc")
+    add_custom_command(OUTPUT "${TSG_W8A8_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_W8A8_INC} -DVAR=kTsgW8a8Source -DMPP=1 -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_W8A8_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_W8A8_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal int8 product kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w8a8.mm "${TSG_W8A8_INC}")
+    set_source_files_properties(tsg_metal_w8a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W8A8_INC}")
+    # A diffusion transformer's per-segment modulation and gated residual (tsg_metal_dit_segments.mm): a small library of its
+    # own, compiled on first use in safe math.
+    set(TSG_DITSEG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_dit_segments.metal")
+    set(TSG_DITSEG_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_dit_segments_source.inc")
+    add_custom_command(OUTPUT "${TSG_DITSEG_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_DITSEG_INC} -DVAR=kTsgDitSegSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_DITSEG_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_DITSEG_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal DiT segment kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_dit_segments.mm "${TSG_DITSEG_INC}")
+    set_source_files_properties(tsg_metal_dit_segments.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_DITSEG_INC}")
 endif()
 if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
-    list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_diffusion_sample.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_mask.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_resident_copy.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_dsv4_fused.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_matmul_precision.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_attention_precision.cu)
@@ -447,6 +458,26 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_tp_probe.cu ggml_ops_deepseek41_tp_cuda.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_host_pin.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_minimax_msa.cu)
+    # Inkling 2's fused stages (tsg_cuda_inkling_fused.cu), launched by the fused-op backend.
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_inkling_fused.cu tsg_cuda_graph_keys.cu)
+    # A gated delta-net layer's decode step over several sequences (tsg_cuda_gdn_batch.cu), launched the same way.
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_gdn_batch.cu tsg_cuda_ple_uva.cu tsg_cuda_byte_lookup.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_gdn_prefill.cu tsg_cuda_gdn_shared_projection.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_shared_expert_overlap.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_hc_read.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q4_expert_down.cu)
+    # ggml-cuda's graph table as ggml-cuda sees it (its directory alone defines GGML_CUDA_USE_GRAPHS; GGML_CUDA_GRAPHS is on).
+    set_source_files_properties(tsg_cuda_graph_keys.cu PROPERTIES COMPILE_DEFINITIONS GGML_CUDA_USE_GRAPHS)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_decode_attention.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_qsa_keys.cu tsg_cuda_kv_store_batch.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_dflash_top16.cu)
+    if (MSVC)
+        # These sources include CUB, whose headers refuse cl.exe's traditional preprocessor.
+        set_source_files_properties(tsg_cuda_qsa_keys.cu tsg_cuda_dflash_top16.cu
+            PROPERTIES COMPILE_OPTIONS "-Xcompiler=/Zc:preprocessor")
+    endif()
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_greedy_head.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q6_greedy_screen.cu)
     # MiniMax-H3's wide Q4_K projections on cuBLAS BF16 (tsg_cuda_q4k_gemm.cu).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q4k_gemm.cu)
     # MiniMax-H3's fused DiT stages: attention prep, modulation, gated residual (tsg_cuda_h3_fused.cu).
@@ -602,8 +633,7 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
                 "TSG_CUDNN_RUNTIME_DIR=\"${TSG_CUDNN_RUNTIME_HINT}\"")
         endif()
     endif()
-    # Fast intrinsic transcendentals (tanhf/expf) for the diffusion sampler kernel — the accurate
-    # library tanhf is ~100x slower on-device and the sampler only needs FP-reduction-level accuracy.
+    # Fast intrinsic transcendentals (tanhf/expf) for the TensorSharp CUDA kernels.
     # Scope fast math to the existing kernels: precision attention needs the
     # normal expf implementation as well as F32 subnormals and IEEE division.
     foreach(TSG_CUDA_SOURCE IN LISTS TSG_GGMLOPS_SOURCES)
@@ -663,23 +693,24 @@ set_target_properties(GgmlOps PROPERTIES
     OUTPUT_NAME GgmlOps
 )
 
+# TensorSharp's own kernels take the architecture-specific ("a") targets where ggml-cuda's do, so the block-scaled FP4
+# MMA (tsg_cuda_inkling_fp4.cuh) is available to them.
+get_target_property(_tsg_ops_cuda_archs GgmlOps CUDA_ARCHITECTURES)
+if (_tsg_ops_cuda_archs)
+    set(_tsg_ops_cuda_archs_a "")
+    foreach (_tsg_arch IN LISTS _tsg_ops_cuda_archs)
+        string(REGEX REPLACE "^(12[01])(-real|-virtual)?$" "\\1a\\2" _tsg_arch "${_tsg_arch}")
+        list(APPEND _tsg_ops_cuda_archs_a "${_tsg_arch}")
+    endforeach()
+    set_target_properties(GgmlOps PROPERTIES CUDA_ARCHITECTURES "${_tsg_ops_cuda_archs_a}")
+endif()
+
 if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     # The CUDA 13 pre-check must probe the nvcc CMake itself would pick (PATH before
     # CUDA_PATH). Script-only: fake nvcc files, no toolkit and no GPU needed.
     add_test(NAME cuda-compiler-search-order
         COMMAND ${CMAKE_COMMAND} -DTSG_TEST_WORK_DIR=${CMAKE_BINARY_DIR}/artifacts/cuda-compiler-search
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda_compiler_search_test.cmake")
-
-    add_executable(GgmlOpsMiniMaxH3GraphInputsTest ../eng/validation/minimax-h3-graph-inputs.cpp)
-    target_include_directories(GgmlOpsMiniMaxH3GraphInputsTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(GgmlOpsMiniMaxH3GraphInputsTest PRIVATE ggml-cpu ggml-base)
-    add_test(NAME minimax-h3-graph-inputs-cpu COMMAND GgmlOpsMiniMaxH3GraphInputsTest cpu)
-    if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
-        target_compile_definitions(GgmlOpsMiniMaxH3GraphInputsTest PRIVATE TSG_GGML_USE_CUDA=1)
-        target_link_libraries(GgmlOpsMiniMaxH3GraphInputsTest PRIVATE ggml-cuda)
-        add_test(NAME minimax-h3-graph-inputs-cuda COMMAND GgmlOpsMiniMaxH3GraphInputsTest cuda)
-        set_tests_properties(minimax-h3-graph-inputs-cuda PROPERTIES SKIP_RETURN_CODE 77)
-    endif()
 
     add_executable(GgmlOpsMiniMaxH3TokenRowsTest ../eng/validation/minimax-h3-token-rows.cpp)
     target_include_directories(GgmlOpsMiniMaxH3TokenRowsTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -696,23 +727,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         target_link_libraries(GgmlOpsMiniMaxH3TokenRowsTest PRIVATE ggml-metal)
         add_test(NAME minimax-h3-token-rows-metal COMMAND GgmlOpsMiniMaxH3TokenRowsTest metal --test)
         set_tests_properties(minimax-h3-token-rows-metal PROPERTIES SKIP_RETURN_CODE 77)
-    endif()
-
-    add_executable(GgmlOpsMiniMaxH3LoraTest ../eng/validation/minimax-h3-lora.cpp)
-    target_include_directories(GgmlOpsMiniMaxH3LoraTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(GgmlOpsMiniMaxH3LoraTest PRIVATE ggml-cpu ggml-base)
-    add_test(NAME minimax-h3-lora-cpu COMMAND GgmlOpsMiniMaxH3LoraTest cpu --test)
-    if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
-        target_compile_definitions(GgmlOpsMiniMaxH3LoraTest PRIVATE TSG_GGML_USE_CUDA=1)
-        target_link_libraries(GgmlOpsMiniMaxH3LoraTest PRIVATE ggml-cuda)
-        add_test(NAME minimax-h3-lora-cuda COMMAND GgmlOpsMiniMaxH3LoraTest cuda --test)
-        set_tests_properties(minimax-h3-lora-cuda PROPERTIES SKIP_RETURN_CODE 77)
-    endif()
-    if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
-        target_compile_definitions(GgmlOpsMiniMaxH3LoraTest PRIVATE TSG_GGML_USE_METAL=1)
-        target_link_libraries(GgmlOpsMiniMaxH3LoraTest PRIVATE ggml-metal)
-        add_test(NAME minimax-h3-lora-metal COMMAND GgmlOpsMiniMaxH3LoraTest metal --test)
-        set_tests_properties(minimax-h3-lora-metal PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     add_executable(GgmlOpsMetalFlashKvPadTest ../eng/validation/metal-flash-kv-pad.cpp)
@@ -979,19 +993,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     add_executable(GgmlOpsDsv41RetentionTest tests/dsv41_retention_test.cpp)
     target_include_directories(GgmlOpsDsv41RetentionTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME deepseek41-retention-budget COMMAND GgmlOpsDsv41RetentionTest)
-    add_executable(GgmlOpsGemma4MmMaskTest tests/gemma4_mm_mask_test.cpp)
-    target_include_directories(GgmlOpsGemma4MmMaskTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME gemma4-multimodal-mask-after-reused-prefix COMMAND GgmlOpsGemma4MmMaskTest)
-    add_executable(GgmlOpsGemma4PleNormTest tests/gemma4_ple_norm_test.cpp)
-    target_include_directories(GgmlOpsGemma4PleNormTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(GgmlOpsGemma4PleNormTest PRIVATE ggml-cpu ggml-base)
-    add_test(NAME gemma4-ple-norm-cpu COMMAND GgmlOpsGemma4PleNormTest cpu)
-    if (TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN)
-        target_link_libraries(GgmlOpsGemma4PleNormTest PRIVATE ggml-vulkan)
-        target_compile_definitions(GgmlOpsGemma4PleNormTest PRIVATE TSG_GGML_USE_VULKAN=1)
-        add_test(NAME gemma4-ple-norm-vulkan COMMAND GgmlOpsGemma4PleNormTest vulkan)
-        set_tests_properties(gemma4-ple-norm-vulkan PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
-    endif()
 
     add_executable(GgmlOpsDsv41QuantTest
         tests/dsv41_quant_test.cpp ggml_ops_dsv4_fused_cpu.cpp)
@@ -1464,31 +1465,11 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     )
     target_link_libraries(GgmlOpsAddmmVectorTest PRIVATE GgmlOps)
 
-    add_executable(GgmlOpsWanDitResidentCacheTest tests/wan_dit_resident_cache_test.cpp)
-    target_include_directories(GgmlOpsWanDitResidentCacheTest PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include"
-    )
-    target_link_libraries(GgmlOpsWanDitResidentCacheTest PRIVATE GgmlOps)
-
-    # Backend choice is immutable in the DLL. Generate a CPU explicit-attention
-    # reference in a separate process, then compare GPU forwards against it.
-    add_executable(GgmlOpsQwenImage21Test tests/qwen_image21_test.cpp)
-    target_include_directories(GgmlOpsQwenImage21Test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(GgmlOpsQwenImage21Test PRIVATE GgmlOps)
-    set(TSG_QWEN21_REFERENCE "${CMAKE_BINARY_DIR}/artifacts/qwen-image21-cpu-reference.bin")
-    add_test(NAME qwen-image21-whole-graph-cpu
-        COMMAND GgmlOpsQwenImage21Test cpu --write-reference "${TSG_QWEN21_REFERENCE}")
-    set_tests_properties(qwen-image21-whole-graph-cpu PROPERTIES
-        FIXTURES_SETUP qwen_image21_cpu_reference SKIP_RETURN_CODE 77 TIMEOUT 300)
     add_executable(GgmlOpsQwenImage21VaeShortcutTest tests/qwen_image21_vae_shortcut_test.cpp)
     target_link_libraries(GgmlOpsQwenImage21VaeShortcutTest PRIVATE GgmlOps)
     add_test(NAME qwen-image21-vae-shortcuts-cpu COMMAND GgmlOpsQwenImage21VaeShortcutTest cpu)
     set_tests_properties(qwen-image21-vae-shortcuts-cpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
-        add_test(NAME qwen-image21-whole-graph-metal
-            COMMAND GgmlOpsQwenImage21Test metal --reference "${TSG_QWEN21_REFERENCE}")
-        set_tests_properties(qwen-image21-whole-graph-metal PROPERTIES
-            FIXTURES_REQUIRED qwen_image21_cpu_reference SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
         add_test(NAME qwen-image21-vae-f32-convolution-metal COMMAND GgmlOpsQwenImage21VaeShortcutTest metal)
         set_tests_properties(qwen-image21-vae-f32-convolution-metal PROPERTIES
             ENVIRONMENT "TS_VAE_MPS_CONV=1;TS_WAN_VAE_MPS_CONV=1"
@@ -1498,17 +1479,7 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
             ENVIRONMENT "TS_VAE_MPS_CONV=0"
             SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
     endif()
-    if (TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN)
-        add_test(NAME qwen-image21-whole-graph-vulkan
-            COMMAND GgmlOpsQwenImage21Test vulkan --reference "${TSG_QWEN21_REFERENCE}")
-        set_tests_properties(qwen-image21-whole-graph-vulkan PROPERTIES
-            FIXTURES_REQUIRED qwen_image21_cpu_reference SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
-    endif()
     if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
-        add_test(NAME qwen-image21-whole-graph-cuda
-            COMMAND GgmlOpsQwenImage21Test cuda --reference "${TSG_QWEN21_REFERENCE}")
-        set_tests_properties(qwen-image21-whole-graph-cuda PROPERTIES
-            FIXTURES_REQUIRED qwen_image21_cpu_reference SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
         add_test(NAME qwen-image21-vae-shortcuts-cuda COMMAND GgmlOpsQwenImage21VaeShortcutTest cuda)
         set_tests_properties(qwen-image21-vae-shortcuts-cuda PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
         if (WIN32 AND TSG_HAVE_CUDNN)

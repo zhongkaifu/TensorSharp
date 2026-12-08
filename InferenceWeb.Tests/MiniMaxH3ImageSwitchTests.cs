@@ -36,7 +36,7 @@ public sealed class MiniMaxH3ImageSwitchTests : IDisposable
 
     /// <summary>The companions the model resolves beside its denoiser: a text encoder file (only its name is read at load)
     /// and the tiny VAE.</summary>
-    private static void Companions(string dir, MiniMaxH3ImageVaeFixture vae)
+    internal static void Companions(string dir, MiniMaxH3ImageVaeFixture vae)
     {
         File.WriteAllBytes(Path.Combine(dir, "qwen3vl_32b_minimax_h3-Q4_K_M.gguf"), new byte[16]);
         File.Copy(vae.VaePath, Path.Combine(dir, "minimax_h3_image_vae_fp16.safetensors"));
@@ -47,7 +47,7 @@ public sealed class MiniMaxH3ImageSwitchTests : IDisposable
     {
         ModelArchitectureDescriptor d = ModelArchitectureRegistry.All.Single(a => a.Id == MiniMaxH3ImageFamily.ArchitectureId);
         Assert.Equal(ServingImplementation.SharedDiffusionRuntime, d.Serving.Implementation);
-        Assert.Equal(new[] { BackendType.GgmlCpu, BackendType.GgmlMetal, BackendType.GgmlCuda }, d.Serving.Backends);
+        Assert.Equal(new[] { BackendType.GgmlCpu, BackendType.GgmlMetal, BackendType.GgmlCuda, BackendType.Cuda }, d.Serving.Backends);
         Assert.False(d.Serving.Autoregressive);
         Assert.Equal(SupportKind.NotApplicable, d.Serving.ContinuousBatching.Kind);
         Assert.Equal(ServingContract.DiffusionJobsReason, d.Serving.ContinuousBatching.Reason);
@@ -67,22 +67,23 @@ public sealed class MiniMaxH3ImageSwitchTests : IDisposable
             "TensorSharp.Models.MiniMaxH3.MiniMaxH3ImageModel",
             "TensorSharp.Models.MiniMaxH3.MiniMaxH3ImageVae",
             "TensorSharp.Models.MiniMaxH3Image.MiniMaxH3ImageLegacyDenoiser",
+            // The audio-video DiT whose ForwardImage the image model had used is gone too (MiniMaxH3Denoiser replaced it).
+            "TensorSharp.Models.MiniMaxH3.MiniMaxH3DiT",
         })
             Assert.Null(models.GetType(gone));
-        Assert.Null(typeof(MiniMaxH3DiT).GetMethod("ForwardImage", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public));
         Assert.Null(typeof(MiniMaxH3Config).GetMethod("IsMiniMaxH3Image"));
         Assert.True(typeof(MiniMaxH3ImageDiffusionModel).IsPublic);
         Assert.True(typeof(IImageGenerationModel).IsAssignableFrom(typeof(MiniMaxH3ImageDiffusionModel)));
     }
 
-    /// <summary>The audio-video DiT refuses an image denoiser by name instead of reading its head bank as one head.</summary>
+    /// <summary>The audio-video denoiser refuses an image denoiser by name instead of reading its head bank as one head.</summary>
     [Fact]
-    public void TheVideoDitRefusesAnImageDenoiser()
+    public void TheVideoDenoiserRefusesAnImageDenoiser()
     {
         using var dit = new MiniMaxH3ImageFixture(MiniMaxH3ImageFixture.BF16);
-        var ex = Assert.Throws<NotSupportedException>(() => new MiniMaxH3DiT(dit.DitPath, TestGates.PinnedGgmlBackend, null));
+        var ex = Assert.Throws<NotSupportedException>(() => new MiniMaxH3Denoiser(dit.DitPath, TestGates.PinnedGgmlBackend));
         Assert.Contains("MiniMax-H3-Image", ex.Message);
-        Assert.Contains("diffusion runtime", ex.Message);
+        Assert.Contains("minimax-h3-image architecture", ex.Message);
     }
 
     /// <summary>The safetensors release goes through the registry's safetensors hook (no special case in ModelBase.Create)
@@ -143,22 +144,32 @@ public sealed class MiniMaxH3ImageSwitchTests : IDisposable
         using var vae = new MiniMaxH3ImageVaeFixture(2);
         Companions(dit.Dir, vae);
         var model = Assert.Throws<ModelLoadRefusedException>(() => ModelBase.Create(dit.DitPath, BackendType.GgmlVulkan));
-        Assert.Contains("runs on --backend ggml_cuda, ggml_metal or ggml_cpu, not ggml_vulkan", model.Message);
+        Assert.Contains("runs on --backend ggml_cuda, ggml_metal, ggml_cpu or cuda, not ggml_vulkan", model.Message);
         var denoiser = Assert.Throws<NotSupportedException>(() => new MiniMaxH3ImageDenoiser(dit.DitPath, BackendType.GgmlVulkan));
         Assert.EndsWith("not ggml_vulkan.", denoiser.Message);
         var codec = Assert.Throws<NotSupportedException>(() => new MiniMaxH3ImageVaeCodec(vae.VaePath, BackendType.GgmlVulkan));
         Assert.EndsWith("not ggml_vulkan.", codec.Message);
     }
 
-    /// <summary>Multi-GPU requests are refused by the contract's gaps, as for any family, before anything loads.</summary>
+    /// <summary>Tensor parallelism is the contract's on direct CUDA (DenoiserRanks: MiniMaxH3ImageTensorParallelTests) and a gap
+    /// on ggml_cuda, whose ranked runner refuses the step's offload nodes: there the gate refuses it with that reason before
+    /// anything loads. Layer split is the contract's on ggml_cuda and cuda (whole-block stages:
+    /// MiniMaxH3ImageLoraDenoiserTests.WholeBlockStages*, MiniMaxH3ImageTensorParallelTests), so the gate lets it through, and
+    /// on a backend of one device it is refused there; the hybrid is a gap on both.</summary>
     [Fact]
-    public void TensorParallelAndLayerSplitAreTheContractsGaps()
+    public void TensorParallelIsDirectCudasAndLayerSplitPassesItsGate()
     {
         using var dit = new MiniMaxH3ImageFixture(MiniMaxH3ImageFixture.BF16, safetensors: true);
+        ServingContract serving = MiniMaxH3ImageArchitecture.Descriptor.Serving;
+        Assert.Equal(new[] { BackendType.Cuda }, serving.TensorParallel.Backends);
+        Assert.Equal(MiniMaxH3ImageDenoiser.GgmlTensorParallelGap, serving.TensorParallel.GapReason);
         var tp = Assert.Throws<NotSupportedException>(() => ModelBase.Create(dit.DitPath, BackendType.GgmlCuda, tpDegree: 2));
-        Assert.Contains("tensor-parallel", tp.Message);
-        var split = Assert.Throws<NotSupportedException>(() => ModelBase.Create(dit.DitPath, BackendType.GgmlCuda, layerSplitDegree: 2));
-        Assert.Contains("layer-split", split.Message);
+        Assert.Contains("does not implement --tp 2 on --backend ggml_cuda", tp.Message);
+        Assert.Contains("ranked graph runner refuses programs with diffusion-transformer offload nodes", tp.Message);
+        Assert.Equal(new[] { BackendType.GgmlCuda, BackendType.Cuda }, serving.LayerSplit.Backends);
+        Assert.Empty(serving.HybridParallel.Backends);
+        var cpu = Assert.Throws<NotSupportedException>(() => ModelBase.Create(dit.DitPath, BackendType.GgmlCpu, layerSplitDegree: 2));
+        Assert.Contains("layer-split", cpu.Message);
     }
 
     /// <summary>The family's detector: the H3 DiT's video and text projections under one prefix, and no audio stream.</summary>

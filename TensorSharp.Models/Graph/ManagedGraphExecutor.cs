@@ -24,6 +24,8 @@ namespace TensorSharp.Models.Graph
         internal static unsafe void Register()
         {
             GraphExecutors.Register(typeof(CpuAllocator), allocator => new ManagedGraphExecutor(allocator));
+            // The managed executor's kept intermediates (a recycling allocator's buffers) go back through DeviceResidency (D02).
+            DeviceResidency.RegisterRecycledHostTrimmer(typeof(RecyclingCpuAllocator), allocator => ((RecyclingCpuAllocator)allocator).Trim());
             // Backends without a kernel for a weight's format run it on the host (their per-op paths do).
             HostQuantizedProduct = (weight, x, rows, y) =>
             {
@@ -61,7 +63,9 @@ namespace TensorSharp.Models.Graph
         {
             if (_stepWidthSet) return;
             _stepWidthSet = true;
-            CpuWorkerPool.SelectWidthForStep(rows);
+            // A program of whole-image products (a diffusion denoiser's step) is never decode-sized, though its first product
+            // may be (the timestep embedding's rows).
+            CpuWorkerPool.SelectWidthForStep(WideTokenProducts ? long.MaxValue : rows);
         }
 
         protected override void DenseProduct(Tensor result, Tensor rows, Tensor weight)
@@ -161,7 +165,247 @@ namespace TensorSharp.Models.Graph
             return result;
         }
 
-        protected override bool Fuses(GraphFusion kind) => kind is GraphFusion.DeltaNetPrep or GraphFusion.GatedRmsNorm;
+        /// <summary><see cref="GraphFusion.PairRotary"/> in one pass over the rows: the region's products and sums, each
+        /// rounded as its ops round them.</summary>
+        private unsafe bool PairRotary(Tensor x, Tensor cos, Tensor sin, Tensor[] results)
+        {
+            if (x.DimensionCount != 3 || !x.IsContiguous() || !cos.IsContiguous() || !sin.IsContiguous()) return false;
+            long rows = x.Sizes[0], heads = x.Sizes[1], d = x.Sizes[2], half = d / 2;
+            if (d % 2 != 0 || cos.ElementCount() != rows * half || sin.ElementCount() != rows * half) return false;
+            var result = new Tensor(Allocator, DType.Float32, rows, heads, d);
+            long xa = (long)TensorComputePrimitives.GetFloatPointer(x), ra = (long)TensorComputePrimitives.GetFloatPointer(result);
+            long ca = (long)TensorComputePrimitives.GetFloatPointer(cos), sa = (long)TensorComputePrimitives.GetFloatPointer(sin);
+            void Row(long r)
+            {
+                float* c = (float*)ca + r * half, s = (float*)sa + r * half;
+                for (long h = 0; h < heads; h++)
+                {
+                    float* xi = (float*)xa + (r * heads + h) * d, o = (float*)ra + (r * heads + h) * d;
+                    for (long j = 0; j < half; j++)
+                    {
+                        float even = xi[2 * j], odd = xi[2 * j + 1];
+                        float ec = even * c[j], os = odd * s[j], oc = odd * c[j], es = even * s[j];
+                        o[j] = ec - os;
+                        o[half + j] = oc + es;
+                    }
+                }
+            }
+            if (rows >= ParallelRegionRows) System.Threading.Tasks.Parallel.For(0L, rows, Row);
+            else for (long r = 0; r < rows; r++) Row(r);
+            results[0] = result;
+            return true;
+        }
+
+        protected override bool Fuses(GraphFusion kind) => kind is GraphFusion.DeltaNetPrep or GraphFusion.GatedRmsNorm or GraphFusion.PairRotary
+            or GraphFusion.FullAttention
+            || (kind == GraphFusion.LoraLinear && ServesLoraLinearInPlace) || (kind == GraphFusion.DitAttention && ServesDitAttention)
+            || (kind is GraphFusion.AdaLnModulate or GraphFusion.GatedResidual && ServesDitModulation)
+            || (kind == GraphFusion.PairRotaryAttention && ServesDitAttention);
+
+        /// <summary>
+        /// <see cref="GraphFusion.PairRotaryAttention"/> as the retired direct CPU Wan DiT attended: q and k rotated pair by pair
+        /// (DirectOps' host loop; in place where they are donated, else copies), then its attention (the blocked host attention,
+        /// DirectOps.HostAttention). False (the region's ops run) for a layout it does not take.
+        /// </summary>
+        private bool TryPairRotaryAttention(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
+        {
+            if (ip == null || ip.Length < 2 || fp == null || fp.Length < 1 || results.Length < 1) return false;
+            bool rotate = ip[0] == 1;
+            if (inputs.Length != (rotate ? 5 : 3) || Array.Exists(inputs, t => t == null || t.ElementType != DType.Float32 || !t.IsContiguous()))
+                return false;
+            int heads = checked((int)ip[1]);
+            long width = inputs[0].Sizes[^1];
+            if (heads <= 0 || width % heads != 0 || inputs[1].Sizes[^1] != width || inputs[2].Sizes[^1] != width) return false;
+            int d = (int)(width / heads);
+            using Tensor q = Rows2(inputs[0], width), k = Rows2(inputs[1], width), v = Rows2(inputs[2], width);
+            if (q == null || k == null || v == null || k.Sizes[0] != v.Sizes[0]) return false;
+            int sq = checked((int)q.Sizes[0]), sk = checked((int)k.Sizes[0]);
+            Tensor qr = null, kr = null, output = null;
+            try
+            {
+                if (rotate)
+                {
+                    using Tensor cos = Rows2(inputs[3], d), sin = Rows2(inputs[4], d);
+                    if (cos == null || sin == null || cos.Sizes[0] != sq || sk != sq) return false;
+                    // q and k themselves where the step reads them nowhere after (the norms' outputs, as the retired DiT
+                    // rotated them), else copies.
+                    bool inPlace = RegionInputDonated(0) && RegionInputDonated(1);
+                    qr = inPlace ? q.CopyRef() : Ops.NewContiguous(q);
+                    kr = inPlace ? k.CopyRef() : Ops.NewContiguous(k);
+                    TensorSharp.Models.Direct.DirectOps.RopeInterleavedOnHost(qr, cos, sin, heads, d);
+                    TensorSharp.Models.Direct.DirectOps.RopeInterleavedOnHost(kr, cos, sin, heads, d);
+                    if (inPlace) RotariesInPlaceForTests++;
+                }
+                output = new Tensor(Allocator, DType.Float32, sq, width);
+                TensorSharp.Models.Direct.DirectOps.HostAttention(Allocator, output, qr ?? q, kr ?? k, v, null, heads, sq, sk, d, fp[0]);
+                results[0] = output;
+                output = null;
+                return true;
+            }
+            finally
+            {
+                qr?.Dispose();
+                kr?.Dispose();
+                output?.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.AdaLnModulate"/> where the executor serves it (<see cref="TensorGraphExecutor.ServesDitModulation"/>)
+        /// as the retired direct CPU DiT ran it: the RMS norm with its weight in one pass, then each segment's rows
+        /// x (1 + scale) + shift in place (DirectOps' row loops). False (the region's ops run) for any other layout.
+        /// </summary>
+        private bool TryAdaLnModulate(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
+        {
+            if (ip is { Length: > 2 } && ip[2] == 1) return TryLayerNormModulate(inputs, ip, fp, results);
+            if (inputs.Length != 4 || ip == null || ip.Length < 2 || fp == null || fp.Length < 1 || results.Length < 1) return false;
+            Tensor w = inputs[1];
+            if (w == null || inputs[2] == null || w.ElementCount() == 0 || !w.IsContiguous()) return false;
+            long hidden = w.ElementCount();
+            using Tensor x = Rows2(inputs[0], hidden), mods = Rows2(inputs[2], hidden);
+            if (x == null || mods == null || x.ElementType != DType.Float32 || mods.ElementType != DType.Float32) return false;
+            long rows = x.Sizes[0];
+            if (!TryRegionSegments(3, rows, mods.Sizes[0], Math.Max(ip[0], ip[1]), out var segments)) return false;
+            var y = new Tensor(Allocator, DType.Float32, rows, hidden);
+            try
+            {
+                Ops.RMSNorm(y, x, w, null, fp[0]);
+                foreach (var (start, count, column) in segments)
+                {
+                    using Tensor shift = mods.Narrow(0, column + ip[0], 1), scale = mods.Narrow(0, column + ip[1], 1);
+                    TensorSharp.Models.Direct.DirectOps.ModulateRowsOnHost(y, y, shift, scale, start, count);
+                }
+            }
+            catch { y.Dispose(); throw; }
+            results[0] = y;
+            DitModulationsServedForTests++;
+            return true;
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.AdaLnModulate"/>'s layer-norm form (Ip[2] = 1: inputs x, mods and the segment table) as the
+        /// retired direct CPU Wan DiT ran it: the layer norm with a gain of ones (DirectOps.LayerNorm), then each segment's rows
+        /// x (1 + scale) + shift in place (DirectOps' row loop).
+        /// </summary>
+        private bool TryLayerNormModulate(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
+        {
+            if (inputs.Length != 3 || ip.Length < 3 || fp == null || fp.Length < 1 || results.Length < 1 || inputs[0] == null) return false;
+            long hidden = inputs[0].Sizes[^1];
+            using Tensor x = Rows2(inputs[0], hidden), mods = Rows2(inputs[1], hidden);
+            if (x == null || mods == null || x.ElementType != DType.Float32 || mods.ElementType != DType.Float32) return false;
+            long rows = x.Sizes[0];
+            if (!TryRegionSegments(2, rows, mods.Sizes[0], Math.Max(ip[0], ip[1]), out var segments)) return false;
+            var y = new Tensor(Allocator, DType.Float32, rows, hidden);
+            try
+            {
+                Ops.LayerNorm(y, x, OnesOf(hidden), null, fp[0]);
+                foreach (var (start, count, column) in segments)
+                {
+                    using Tensor shift = mods.Narrow(0, column + ip[0], 1), scale = mods.Narrow(0, column + ip[1], 1);
+                    TensorSharp.Models.Direct.DirectOps.ModulateRowsOnHost(y, y, shift, scale, start, count);
+                }
+            }
+            catch { y.Dispose(); throw; }
+            results[0] = y;
+            DitModulationsServedForTests++;
+            return true;
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.GatedResidual"/> without a bias or a delta where the executor serves it
+        /// (<see cref="TensorGraphExecutor.ServesDitModulation"/>) with the retired direct CPU DiT's arithmetic (residual + mm *
+        /// gate, its in-place gated add written to a new tensor): one pass over each segment's rows. False (the region's ops
+        /// run) for any other form.
+        /// </summary>
+        private bool TryGatedResidual(Tensor[] inputs, long[] ip, Tensor[] results)
+        {
+            if (inputs.Length != 4 || ip == null || ip.Length < 1 || (ip.Length > 1 && ip[1] != 0) || (ip.Length > 2 && ip[2] != 0)
+                || results.Length < 1 || inputs[0] == null)
+                return false;
+            long hidden = inputs[0].Sizes[^1];
+            using Tensor residual = Rows2(inputs[0], hidden), mm = Rows2(inputs[1], hidden), mods = Rows2(inputs[2], hidden);
+            if (residual == null || mm == null || mods == null || mm.Sizes[0] != residual.Sizes[0]
+                || residual.ElementType != DType.Float32 || mm.ElementType != DType.Float32 || mods.ElementType != DType.Float32)
+                return false;
+            long rows = residual.Sizes[0];
+            if (!TryRegionSegments(3, rows, mods.Sizes[0], ip[0], out var segments)) return false;
+            var y = new Tensor(Allocator, DType.Float32, rows, hidden);
+            try
+            {
+                foreach (var (start, count, column) in segments)
+                {
+                    using Tensor gate = mods.Narrow(0, column + ip[0], 1);
+                    TensorSharp.Models.Direct.DirectOps.GateAddRowsOnHost(y, residual, mm, gate, start, count);
+                }
+            }
+            catch { y.Dispose(); throw; }
+            results[0] = y;
+            DitModulationsServedForTests++;
+            return true;
+        }
+
+        /// <summary>
+        /// A diffusion transformer's full attention (<see cref="GraphFusion.DitAttention"/>, served where
+        /// <see cref="TensorGraphExecutor.ServesDitAttention"/>, and <see cref="GraphFusion.FullAttention"/> always: the direct CPU
+        /// engines' attention, F32 throughout) as the retired direct CPU DiT ran it: the blocked F32 attention
+        /// of DirectOps (each head's query blocks against all keys in an L2-sized scratch, the output written in place). The
+        /// region's ops (F16 K and V, then the generic attention) held every head's scores of the whole sequence at once.
+        /// </summary>
+        private bool TryDitAttention(Tensor[] inputs, float[] fp, Tensor[] results)
+        {
+            if (inputs.Length != 3 || fp == null || fp.Length < 1 || results.Length < 1) return false;
+            // [rows, heads, d] each, as a view (an operand may arrive with ggml's leading unit extent).
+            using Tensor q = Rows3(inputs[0]), k = Rows3(inputs[1]), v = Rows3(inputs[2]);
+            if (q == null || k == null || v == null || q.ElementType != DType.Float32 || k.ElementType != DType.Float32 || v.ElementType != DType.Float32)
+                return false;
+            long sq = q.Sizes[0], sk = k.Sizes[0], heads = q.Sizes[1], hd = q.Sizes[2];
+            if (k.Sizes[1] != heads || v.Sizes[1] != heads || k.Sizes[2] != hd || v.Sizes[2] != hd || v.Sizes[0] != sk
+                || sq > int.MaxValue || sk > int.MaxValue || heads > int.MaxValue || hd > int.MaxValue)
+                return false;
+            Tensor Flat(Tensor t, long rows)
+            {
+                Tensor c = t.IsContiguous() ? t.CopyRef() : Ops.NewContiguous(t);
+                try { return c.View(rows, heads * hd); }
+                finally { c.Dispose(); }
+            }
+            using Tensor qf = Flat(q, sq), kf = Flat(k, sk), vf = Flat(v, sk);
+            var output = new Tensor(Allocator, DType.Float32, sq, heads * hd);
+            if (!TensorSharp.Models.Direct.DirectOps.TryCpuBlockedAttention(output, qf, kf, vf, null, (int)heads, (int)sq, (int)sk, (int)hd, fp[0]))
+            {
+                output.Dispose();
+                return false;
+            }
+            results[0] = output;
+            DitAttentionsServedForTests++;
+            return true;
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.FullAttention"/> as the direct CPU engines attended (DirectOps' blocked F32 attention, through
+        /// <see cref="TryDitAttention"/>), then its head gates where the region has them, as those engines gated each head's rows
+        /// (sigmoid, the scale, a broadcast multiply in place).
+        /// </summary>
+        private bool TryFullAttention(Tensor[] inputs, float[] fp, Tensor[] results)
+        {
+            if (inputs.Length is not (3 or 4) || fp == null || fp.Length < (inputs.Length == 4 ? 2 : 1)) return false;
+            Tensor logits = inputs.Length == 4 ? inputs[3] : null;
+            if (!TryDitAttention(inputs[..3], fp, results)) return false;
+            if (logits != null)
+            {
+                Tensor output = results[0];
+                long rows = output.Sizes[0], heads = logits.ElementCount() / Math.Max(1, rows);
+                using Tensor l2 = Contiguous2(logits, rows, heads);
+                GateHeads(output, l2, (int)heads, fp[1], contiguousGates: false);
+            }
+            return true;
+        }
+
+        private static Tensor Contiguous2(Tensor t, long rows, long cols)
+        {
+            Tensor c = t.IsContiguous() ? t.CopyRef() : Ops.NewContiguous(t);
+            try { return c.View(rows, cols); }
+            finally { c.Dispose(); }
+        }
 
         /// <summary>Tokens of a fused region below which it runs on the calling thread.</summary>
         private const int ParallelRegionRows = 8;
@@ -170,13 +414,39 @@ namespace TensorSharp.Models.Graph
         /// The recurrent mixer's regions as single host passes (their semantics are MlxNative.GraphKernels'): a decode step's
         /// dozen small ops per Gated DeltaNet layer, each a few microseconds of dispatch on the host, become two loops.
         /// </summary>
+        /// <summary>A donated operand plus a bias row, in place in one host pass per row (DirectOps' bias rows, as the direct
+        /// engines added biases).</summary>
+        protected override bool TryAddRowsInPlace(Tensor a, Tensor row)
+        {
+            if (a.Storage is not CpuStorage || row.Storage is not CpuStorage || a.DimensionCount != 2 || row.ElementCount() != a.Sizes[1])
+                return false;
+            TensorSharp.Models.Direct.DirectOps.AddRowsOnHost(a, row);
+            return true;
+        }
+
+        /// <summary>The pair-rotary attention rotates donated q and k in place (the gated residual already writes its sum in
+        /// one pass to a new tensor).</summary>
+        protected override bool TakesDonatedInputs(GraphFusion kind) => kind == GraphFusion.PairRotaryAttention;
+
+        /// <summary><see cref="GraphFusion.PairRotaryAttention"/>s whose q and k were rotated in place (tests).</summary>
+        internal long RotariesInPlaceForTests { get; private set; }
+
         protected override unsafe bool TryFused(GraphFusion kind, Tensor[] inputs, IGraphWeight[] weights, long[] ip, float[] fp, Tensor[] results)
         {
+            // A diffusion transformer's unmerged LoRA (its weights are leaves of their own, not tensors).
+            if (kind == GraphFusion.LoraLinear) return TryLoraLinearInPlace(inputs, weights, ip, results);
+            if (kind == GraphFusion.DitAttention) return TryDitAttention(inputs, fp, results);
+            if (kind == GraphFusion.FullAttention) return TryFullAttention(inputs, fp, results);
+            if (kind == GraphFusion.AdaLnModulate) return TryAdaLnModulate(inputs, ip, fp, results);
+            if (kind == GraphFusion.GatedResidual) return TryGatedResidual(inputs, ip, results);
+            if (kind == GraphFusion.PairRotaryAttention) return TryPairRotaryAttention(inputs, ip, fp, results);
             foreach (Tensor t in inputs)
                 if (t == null || t.ElementType != DType.Float32) return false;
             float eps = fp != null && fp.Length > 0 ? fp[0] : 1e-6f;
             switch (kind)
             {
+                case GraphFusion.PairRotary:
+                    return PairRotary(inputs[0], inputs[1], inputs[2], results);
                 case GraphFusion.DeltaNetPrep:
                     return DeltaNetPrep(inputs, (int)ip[0], (int)ip[1], (int)ip[2], (int)ip[3], eps, results);
                 case GraphFusion.GatedRmsNorm:
@@ -367,8 +637,10 @@ namespace TensorSharp.Models.Graph
             }
         }
 
-        /// <summary>Rows of an attention node from which <see cref="HostFlashAttention"/> takes over from row-by-row decodes.</summary>
-        private const int HostWindowRows = 16;
+        /// <summary>Rows of an attention node from which <see cref="HostFlashAttention"/> takes over from row-by-row decodes
+        /// (ARM64). The two sum in other orders, so a row of a step of up to this many rows rounds apart from the same row of a
+        /// wider step (DEVELOPMENT.md, "Rounding by row count").</summary>
+        internal const int HostWindowRows = 16;
 
         /// <summary>
         /// Each row of a few-row node through the decode kernel over its own run of keys - [floor, its causal end) for a
@@ -550,6 +822,85 @@ namespace TensorSharp.Models.Graph
             return dq;
         }
 
+        /// <summary>
+        /// ggml_ssm_scan (<see cref="TensorGraphExecutor.SsmScan"/>) on host memory: each (sequence, head) state updated in
+        /// place in its newest slot, a SIMD pass over the state row per (head dim, token) that decays, adds B x dt and dots C
+        /// in one read, and the pairs in parallel once the step has enough work (as the removed legacy Nemotron-H model's managed Mamba-2 step ran).
+        /// </summary>
+        protected override unsafe Tensor SsmScan(Tensor state, Tensor x, Tensor dt, Tensor a, Tensor b, Tensor c, int[] ids, int keep)
+        {
+            if (!state.IsContiguous() || !x.IsContiguous() || !dt.IsContiguous() || !a.IsContiguous() || !b.IsContiguous() || !c.IsContiguous())
+                return base.SsmScan(state, x, dt, a, b, c, ids, keep);
+            int ns = (int)x.Sizes[0], nt = (int)x.Sizes[1], nh = (int)x.Sizes[2], hd = (int)x.Sizes[3];
+            int ng = (int)b.Sizes[2], dstate = (int)b.Sizes[3];
+            int slots = Math.Max(1, keep);
+            long yFloats = (long)ns * nt * nh * hd, perHead = (long)hd * dstate, perState = perHead * nh, perSlot = perState * ns;
+            var result = new Tensor(Allocator, DType.Float32, yFloats + perSlot * slots);
+            float* outp = TensorComputePrimitives.GetFloatPointer(result);
+            // A slot older than the step's tokens stays zero, as ggml leaves it.
+            if (slots > nt)
+                new Span<float>(outp + yFloats + perSlot * nt, checked((int)(perSlot * (slots - nt)))).Clear();
+            long xa = (long)TensorComputePrimitives.GetFloatPointer(x), da = (long)TensorComputePrimitives.GetFloatPointer(dt);
+            long aa = (long)TensorComputePrimitives.GetFloatPointer(a), ba = (long)TensorComputePrimitives.GetFloatPointer(b);
+            long ca = (long)TensorComputePrimitives.GetFloatPointer(c), sa = (long)TensorComputePrimitives.GetFloatPointer(state);
+            long oa = (long)outp;
+            int headsPerGroup = nh / ng;
+
+            void Pair(int pair)
+            {
+                int seq = pair / nh, h = pair % nh, g = h / headsPerGroup;
+                float* s = (float*)oa + yFloats + (long)seq * perState + h * perHead;
+                float* from = (float*)sa + (long)ids[seq] * perState + h * perHead;
+                if (from != s)
+                    Buffer.MemoryCopy(from, s, perHead * sizeof(float), perHead * sizeof(float));
+                float A = ((float*)aa)[h];
+                for (int t = 0; t < nt; t++)
+                {
+                    long row = (long)seq * nt + t;
+                    float dtSoft = TensorComputePrimitives.Softplus(((float*)da)[row * nh + h]);
+                    float dA = MathF.Exp(dtSoft * A);
+                    float* bg = (float*)ba + (row * ng + g) * dstate, cg = (float*)ca + (row * ng + g) * dstate;
+                    float* xh = (float*)xa + (row * nh + h) * hd, y = (float*)oa + (row * nh + h) * hd;
+                    for (int i = 0; i < hd; i++)
+                        y[i] = ScanRow(s + (long)i * dstate, bg, cg, dA, xh[i] * dtSoft, dstate);
+                    int slot = nt - 1 - t;
+                    if (slot >= 1 && slot < slots)
+                        Buffer.MemoryCopy(s, (float*)oa + yFloats + slot * perSlot + (long)seq * perState + h * perHead,
+                            perHead * sizeof(float), perHead * sizeof(float));
+                }
+            }
+
+            int pairs = ns * nh;
+            if (pairs > 1 && perHead * nt * pairs >= ParallelRecurrenceWork)
+                System.Threading.Tasks.Parallel.For(0, pairs, Pair);
+            else
+                for (int pair = 0; pair < pairs; pair++) Pair(pair);
+            return result;
+        }
+
+        /// <summary>One state row of the selective scan: row = row * dA + b * xdt, returning its dot with c.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static unsafe float ScanRow(float* row, float* b, float* c, float dA, float xdt, int n)
+        {
+            int w = System.Numerics.Vector<float>.Count, i = 0;
+            var acc = System.Numerics.Vector<float>.Zero;
+            var decay = new System.Numerics.Vector<float>(dA);
+            var input = new System.Numerics.Vector<float>(xdt);
+            for (; i <= n - w; i += w)
+            {
+                var r = TensorComputePrimitives.LoadVector(row + i) * decay + TensorComputePrimitives.LoadVector(b + i) * input;
+                TensorComputePrimitives.StoreVector(row + i, r);
+                acc += r * TensorComputePrimitives.LoadVector(c + i);
+            }
+            float sum = System.Numerics.Vector.Sum(acc);
+            for (; i < n; i++)
+            {
+                row[i] = row[i] * dA + b[i] * xdt;
+                sum += row[i] * c[i];
+            }
+            return sum;
+        }
+
         /// <summary>ggml_ssm_conv (<see cref="TensorGraphExecutor.SsmConv"/>) as one pass over host memory: each output is
         /// its taps summed in order, as the reference's per-tap multiply and add sum them.</summary>
         protected override unsafe Tensor SsmConv(Tensor x, Tensor kernel)
@@ -669,14 +1020,21 @@ namespace TensorSharp.Models.Graph
         {
             if (weight.Data == IntPtr.Zero)
                 throw new InvalidOperationException("a quantized weight's host bytes were released");
+            if (DirectProducts) BeforeDirectProduct?.Invoke(weight);
             int rows = (int)x.Sizes[0];
             SetStepWidth(rows);
             var result = new Tensor(Allocator, DType.Float32, rows, weight.Ne1);
+            // The direct engines' CPU linear (DirectProducts): the managed quantized product over the stored blocks, an F32
+            // weight (a LoRA factor) on the SIMD SGEMM over its values, as DirectLinear held them.
+            if (DirectProducts && (weight.ExactProducts || weight.Format == GraphFormat.F32) && weight.Ne2 <= 1)
+            {
+                TensorSharp.Models.Direct.DirectOps.CpuGemmABt(x, DirectF32(weight), result, 1f, 0f);
+                return result;
+            }
             if (FloatProducts && weight.Ne2 <= 1)
             {
                 using var values = new Tensor(Allocator, DType.Float32, weight.Ne1, weight.Ne0);
-                NativeDequant.DequantizeToFloat32Native(weight.Format, weight.Data, (IntPtr)TensorComputePrimitives.GetFloatPointer(values),
-                    weight.Ne0 * weight.Ne1);
+                DequantizeValues(weight, (IntPtr)TensorComputePrimitives.GetFloatPointer(values));
                 DenseProduct(result, x, values);
                 return result;
             }
@@ -684,6 +1042,103 @@ namespace TensorSharp.Models.Graph
                 TensorComputePrimitives.GetFloatPointer(x), (int)weight.Ne0, rows,
                 TensorComputePrimitives.GetFloatPointer(result), (int)weight.Ne1);
             return result;
+        }
+
+        /// <summary>
+        /// Every routed expert's product in one batched dispatch (<see cref="ManagedQuantizedOps.TryAddmmQuantizedBatch"/>: the
+        /// activations quantized once, the experts cut into column slices sized from the batch's work so a hot expert is not the
+        /// fork/join's straggler), where the per-expert loop had taken a pool fork/join per expert, most of them a few rows wide
+        /// (a 256-row DiffusionGemma canvas routes about 16 rows to each of 128 experts a layer). Row for row the dense call's
+        /// dot products; other formats and F32 products take the loop.
+        /// </summary>
+        protected override unsafe Tensor ExpertProducts(IGraphExpertWeights set, Tensor rows, int[] offsets, RunState run)
+        {
+            int experts = offsets.Length - 1, routes = (int)rows.Sizes[0];
+            IGraphWeight first = null;
+            int active = 0;
+            for (int e = 0; e < experts; e++)
+            {
+                if (offsets[e + 1] == offsets[e]) continue;
+                IGraphWeight w = set.Expert(e);
+                first ??= w;
+                if (w.Data == IntPtr.Zero || w.Format != first.Format || w.Ne0 != first.Ne0 || w.Ne1 != first.Ne1)
+                    return base.ExpertProducts(set, rows, offsets, run);
+                active++;
+            }
+            if (FloatProducts || first == null || active < 2 || !rows.IsContiguous() || rows.Sizes[1] != first.Ne0)
+                return base.ExpertProducts(set, rows, offsets, run);
+            int inDim = (int)first.Ne0, outDim = (int)first.Ne1;
+            SetStepWidth(routes);
+            var result = new Tensor(Allocator, DType.Float32, routes, outDim);
+            float* x = TensorComputePrimitives.GetFloatPointer(rows), y = TensorComputePrimitives.GetFloatPointer(result);
+            long rowBytes = ManagedQuantizedOps.RowSize(first.Format, inDim);
+            long perItem = Math.Max(1, (long)routes * outDim / Math.Max(1, CpuWorkerPool.Shared.ThreadCount * 4));
+            var jobs = new System.Collections.Generic.List<ManagedQuantizedOps.QuantMatMulJob>(active * 2);
+            for (int e = 0; e < experts; e++)
+            {
+                int count = offsets[e + 1] - offsets[e];
+                if (count == 0) continue;
+                long work = (long)count * outDim;
+                int pieces = (int)Math.Clamp((work + perItem - 1) / perItem, 1, Math.Max(1, outDim / 64));
+                int colsPer = (outDim + pieces - 1) / pieces;
+                IntPtr weights = set.Expert(e).Data;
+                for (int c0 = 0; c0 < outDim; c0 += colsPer)
+                    jobs.Add(new ManagedQuantizedOps.QuantMatMulJob(weights + (nint)(c0 * rowBytes), (IntPtr)(x + (long)offsets[e] * inDim),
+                        (IntPtr)(y + (long)offsets[e] * outDim + c0), Math.Min(colsPer, outDim - c0), count, outDim));
+            }
+            if (ManagedQuantizedOps.TryAddmmQuantizedBatch(first.Format, inDim, inDim, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(jobs)))
+                return result;
+            result.Dispose();
+            return base.ExpertProducts(set, rows, offsets, run);
+        }
+
+        // The F32 weights of direct products as tensors (DirectLinear's own copies), by host address; Invalidate drops one.
+        private readonly System.Collections.Generic.Dictionary<IntPtr, Tensor> _directF32 = new();
+
+        private unsafe Tensor DirectF32(IGraphWeight weight)
+        {
+            lock (_directF32)
+            {
+                if (_directF32.TryGetValue(weight.Data, out Tensor cached)) return cached;
+                if (weight.Format != GraphFormat.F32 || weight.Bytes != weight.Ne0 * weight.Ne1 * sizeof(float))
+                    throw new NotSupportedException($"an exact product reads an F32 weight, not format {weight.Format}");
+                var values = new Tensor(Allocator, DType.Float32, weight.Ne1, weight.Ne0);
+                Buffer.MemoryCopy((void*)weight.Data, TensorComputePrimitives.GetFloatPointer(values), weight.Bytes, weight.Bytes);
+                return _directF32[weight.Data] = values;
+            }
+        }
+
+        /// <summary>Drops the F32 copy a direct product made of the weight at <paramref name="data"/>.</summary>
+        public override void Invalidate(IntPtr data)
+        {
+            base.Invalidate(data);
+            lock (_directF32)
+                if (_directF32.Remove(data, out Tensor t)) t.Dispose();
+        }
+
+        /// <summary>Rows of a weight one parallel chunk of <see cref="DequantizeValues"/> takes at least.</summary>
+        private const long DequantizeChunkRows = 16;
+
+        /// <summary>
+        /// An exact product's weight values (<see cref="TensorGraphExecutor.FloatProducts"/>) as F32 rows, the rows in chunks on
+        /// the worker pool. A row's values are its blocks' dequantization whichever thread writes them, so they are the bits one
+        /// call over the whole weight writes. That call ran on one thread: about 90 s of every step of the Muse-Glimmer F32
+        /// reference on an M5 Pro (eng/validation/MuseGlimmerF32Reference, a dense 30B model's weights each step), with the 17
+        /// other pool threads busy 6% of it.
+        /// </summary>
+        internal static void DequantizeValues(IGraphWeight weight, IntPtr values)
+        {
+            long ne0 = weight.Ne0, rows = weight.Ne1, rowBytes = weight.Bytes / Math.Max(1, rows);
+            int format = weight.Format;
+            IntPtr data = weight.Data;
+            if (rowBytes * rows != weight.Bytes)
+            {
+                NativeDequant.DequantizeToFloat32Native(format, data, values, ne0 * rows);
+                return;
+            }
+            CpuParallel.ForRange(rows, DequantizeChunkRows, (from, to) =>
+                NativeDequant.DequantizeToFloat32Native(format, data + (nint)(from * rowBytes),
+                    values + (nint)(from * ne0 * sizeof(float)), (to - from) * ne0));
         }
     }
 }

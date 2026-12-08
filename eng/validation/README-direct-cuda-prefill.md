@@ -123,18 +123,11 @@ and loads it on `BackendType.Cuda` and, where it needs a reference, on `ggml_cpu
 | `PrefillRows_TrackGgmlCpu` | last prompt row at 17 / 97 / 160 / 257 / 513 / 1100 tokens vs ggml_cpu |
 | `DecodeRows_AfterPrefill_TrackGgmlCpu` | 96- and 97-token prefill + 10 decode rows through the default decode path |
 | `ChunkedPrefill_ContinuesLikeSinglePass` | five chunkings vs one pass, prompt row + 4 decode rows; bit-identical where the base is |
-| `ForwardRefill_TracksSinglePass` | the server's refill path (gpt-oss: 256-row chunks) vs one forward, 600 tokens + 4 decode rows; bit-identical except gpt-oss |
+| `ForwardRefill_TracksSinglePass` | the server's refill path (gpt-oss: its rings split it into steps of at most 512 rows) vs one forward, 600 tokens + 4 decode rows; bit-identical except gpt-oss |
 | `RepeatedPrefill_Reproduces` | the same trajectory 3 times on one model at 17 / 64 / 96 / 97 / 130 / 257 / 511 / 513 tokens (prefill-graph plan, capture, replay): runs 2 and 3 bit-identical, run 1's decode rows within 1e-4 (its first decode step runs per-op, later ones replay the decode graph; 7.2e-3 on the sliding-window Gemma file); on Qwen3.5 every GDN layer's conv-ring phase must equal the tokens fed mod 3 after each run (D5) |
 | `RepeatedChunkedPrefill_Reproduces` | the same [31, 2, 64] chunking 3 times (a server's repeated chunk shapes), with the same ring-phase check |
-| `DefaultDecode_Reproduces` | Gemma default (graph) decode three times, on the local/global and the all-global file (D3 cause 1) |
-| `SlidingWindowRing_AfterAPrefillPastTheWindow_HoldsItsLastRows` | two 97- / 257-token prompts sharing their last 32 tokens leave bit-identical layer-0 sliding-window rings, cuda and cpu (D3 cause 2) |
-| `SnapshotRestore_ReproducesTheStraightRun` | after a warm-up trajectory: extract the prefix block, reset, inject, continue: bit-identical (cpu rows are the control; D1) |
-| `SnapshotBlock_RoundTripsThroughInject` | inject + extract returns the same bytes |
-| `Qwen35PrefillGraph_AroundSnapshots_MatchesAFreshModel` | Qwen3.5's prefill graph replayed right after an inject, captured right after an inject or an extract, and a no-inject control: every row bit-identical to a fresh model's (D1's graph hazards) |
-| `Qwen35DecodeGraph_CapturedRightAfterInject_MatchesAFreshModel` | the decode-side twin: the first one-token forward after an inject is the decode graph's capture; the capture row within 1e-6 of a fresh model's per-op step (measured 1.3e-7 dense, 0 MoE), every replayed row bit-identical (D1's decode-capture upload) |
-| `HostReadsOfTheKvCache_DoNotQueueItForUpload` | Nemotron-H, Mistral 3, Hunyuan dense, Muse-Glimmer (host decode attention) and gpt-oss (host block extract): after every decode step and after a block extract no K/V cache storage is host-dirty, and the extract leaves the next rows bit-identical (the D1 append fix would otherwise re-upload the whole cache every step) |
-| `VerifyWindow16_MatchesSequentialDecode` | `SpecForward` 16 rows vs 16 default decode steps |
-| `GptOss_LastRowOf16TokenForward_MatchesSequentialDecode` | gpt-oss has no speculative path: the row a 16-token Forward returns vs decode, bit-identical |
+| `HostReadsOfTheKvCache_DoNotQueueItForUpload` | Nemotron-H, Mistral 3, Hunyuan dense, Muse-Glimmer (host decode attention) and gpt-oss (its block extract went with the legacy model; its decode steps are still checked): after every decode step and after a block extract, where the family offers one, no K/V cache storage is host-dirty, and the extract leaves the next rows bit-identical (the D1 append fix would otherwise re-upload the whole cache every step) |
+| `VerifyWindow16_MatchesSequentialDecode` | `SpecForward` 16 rows vs 16 default decode steps (gpt-oss: bit-identical) |
 | `ConcurrentEngineStreams_MatchSolo` | engine greedy streams, 3 prompts x 24 tokens, solo then together, on files whose argmax provably moves with the history (asserted; the dense Qwen and Gemma files use untied heads for that); a divergence must be a near-tie |
 | `ForwardBatch_SequencesKeepTheirOwnState` | Qwen3.5 `ForwardBatch` below the scheduler: 3 sequences together vs each alone (logits rows, within 4.8e-3 dense / 1.1e-2 MoE: route rounding), and each alone again after the batch without a reset: bit-identical (D2) |
 | `ForwardBatch_NeighbourContent_DoesNotReachTheMiddleSequence` | the middle sequence of a dense Qwen3.5 batch is bit-identical when only its neighbours' tokens change (D2) |
@@ -195,7 +188,17 @@ The original descriptions follow.
   replay run (Stage 0's qwen08 `chat512`).
 - **D6** Nemotron-H MoE on direct CUDA, single forwards of more than 512 rows: the last prompt row
   can land far from both references (Q8_0 experts: 0.33 at 1100 tokens; MXFP4/Q5_1 experts: 1.05 at
-  513) while the decode rows after it are normal; in 512-row chunks the rows are fine.
+  513) while the decode rows after it are normal; in 512-row chunks the rows are fine. It survived the
+  move to the shared runtime (NemotronRuntimeModel on CudaGraphExecutor, 2026-11, A40) with the same
+  distances, and is narrowed to the large-row F16 route of the quantized products (an F16 dequant of
+  the weight and the activations, then cuBLAS): with `TS_CUDA_QMM_F16GEMM_MIN_ROWS=100000`, or with
+  `TS_CUDA_Q80_MMQ_MAX_ROWS=1024` (Q8_0 products up to 1024 rows on the int8 MMQ kernel), both rows sit
+  1e-2 from managed cpu. On the Q8_0 file the row parts once expert products of 600-1024 rows take
+  that route; on the MXFP4 file, once its 513-row dense Q8_0 products do. Its dense products at the
+  same row counts, and the other files, are unaffected. A 1100-token forward of Nemotron 3.5 Lightning
+  Q4_0, whose every prompt product takes the F16 route, stays 1.6e-2 from ggml_cuda, so no real
+  checkpoint is known to hit it. The engine prefills in 256-row chunks; a direct `ForwardPrompt` takes
+  2048-row chunks.
 
 Run them with
 `dotnet test InferenceWeb.Tests -c Release --filter "FullyQualifiedName~DirectCudaPrefillModelTests|FullyQualifiedName~CudaPrefillModuleTests|FullyQualifiedName~CudaStorage_ReadOnlyHostCheckout"`,

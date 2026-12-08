@@ -25,7 +25,9 @@ family, its text encoder with the vision tower, denoiser and VAE encoder and dec
 phase by phase by one pipeline) on `ggml_cuda`, `ggml_metal` and `ggml_cpu`, end to end. It
 has been run with real weights on `ggml_cuda` (an H100 and an A40) and on `ggml_metal` (an
 M5 Pro); `ggml_cpu` runs the same programs (validated on small synthetic checkpoints; with
-real weights it takes tens of minutes a picture). An edit can be limited to a selection of `<Picture 1>` with a mask
+real weights it takes tens of minutes a picture). Text to image and editing also run on `cuda`
+(direct CUDA), on one GPU or several ([Several GPUs](#several-gpus)), measured on two RTX PRO
+4000s. An edit can be limited to a selection of `<Picture 1>` with a mask
 ([Masked edits](#masked-edits)), and the chat hosts edit across turns ([Multi-turn](#multi-turn)).
 
 | Component | File | Source |
@@ -190,8 +192,9 @@ diffusers implements it (main d5df05ed), which conditions on every picture twice
   area (the server's 2048x2048 default), or on the CLI its VAE copy's size. An edit below
   2048x2048 samples on a larger canvas of the same aspect (diffusers'
   `min_generation_area`) and is resized back with Lanczos; a speed plug-in's own floor
-  replaces it (pDMD's is 1024 pixels: its edits, masked ones included, sample at the asked
-  size, as its diffusers pipeline does). Text to image keeps its own size (no floor).
+  replaces it (pDMD's is 1024 pixels: its edits sample at the asked size, as its diffusers
+  pipeline does). Text to image keeps its own size (no floor); a masked edit's selection
+  has its own rule (below).
 - **Refusals.** `cfg` above 1, a negative prompt, more than 16 references, a side under
   32 pixels, and, before anything runs, an edit whose references make its text encoding
   or its denoising step need more than the device's free memory (the message names the
@@ -203,6 +206,89 @@ Each reference costs rows twice: about 1,024 text rows for its vision block and,
 DiT, (VAE copy / 32)² rows (1,024 for a 1024x1024 copy, 4,096 for 2048x2048). Sixteen
 1024x1024 references beside a 2048x2048 target are about 37,000 DiT rows, nine times a
 text-to-image step's; attention grows with the square.
+
+### Reference floor (opt-in)
+
+```bash
+TensorSharp.Cli --config config/minimax-h3-image-q4km.json --lora config/lora/minimax-h3-image-pdmd-2step.json \
+  --image kitchen.png --image teapot-448.png --width 1024 --height 1024 --reference-floor 512 \
+  --prompt "Put the blue teapot from <Picture 2> on the center of the wooden table in <Picture 1>." --output edit.png
+```
+
+MiniMax's pipeline scales every reference up to a 1024-pixel short side (both copies above), so a 384x384 photo costs
+the rows of a 1024x1024 one: about 1,024 text rows and 1,024 DiT rows. `--reference-floor N` (the request field
+`referenceFloor`, 256 to 1024) lowers that floor: a picture whose short side lies between N and 1024 keeps its own
+size (the vision copy rounded to the processor's 32-pixel grid), a smaller one is scaled up to N, and a larger one is
+treated as before. Unset, every copy is diffusers' own, byte for byte. Only MiniMax-H3-Image takes it (`/api/models`
+reports `image.referenceFloor: { "min": 256, "max": 1024 }`); other models refuse it, as does a request without
+pictures. In a cropped masked edit `<Picture 1>` is the crop, so a small crop keeps its size too. The TensorAgent app
+sends 512 with **Faster edits with small photos** on (Settings; off by default).
+
+Measured with Q4_K_M, the same seeds, against the default floor (`ggml_metal` on the M5 Pro, `ggml_cuda` on the A40):
+
+| Edit | Default (1024) | Floor 512 | Own size (256) |
+|---|---:|---:|---:|
+| pDMD, 1024x1024: kitchen 1024x1024 + teapot 448x448, M5 Pro | 64.8 s | 40.1 s | 38.6 s |
+| pDMD, 1024x1024: kitchen + cat 320x320 + teapot 448x448, M5 Pro | 96.7 s | | 41.7 s |
+| pDMD, crop of a 1254x1254 sticker + two 384x384 references, M5 Pro | 163.0 s | | 62.2 s |
+| the same, A40 | 33.1 s | | 19.2 s |
+| six steps, 2048x2048: kitchen + teapot 448, A40 | 39.8 s | | 31.2 s |
+| six steps, 2048x2048: kitchen + man 384x384, A40 | 40.1 s | | 30.7 s |
+
+The time goes where the rows go: in the sticker edit the conditioning fell from 3,259 rows to 533 and a step from 54.4 s
+to 20.9 s. The pictures kept their subjects, objects and light in 7 of 8 runs at the photos' own size (four edits, two
+seeds, the same on both backends). In the eighth (the kitchen and the 448-pixel teapot, seed 2) the model reframed
+the scene as a close-up of the teapot, on both backends; at a floor of 512 that seed kept the kitchen's framing, as did
+seed 1. The model was trained on 1024-pixel references, so a smaller one can change a result in ways the default does
+not; 512 is the tested value, and the floor stays opt-in.
+
+### Reference KV reuse (opt-in, approximate)
+
+```bash
+TensorSharp.Cli --config config/minimax-h3-image-q4km.json --lora config/lora/minimax-h3-image-pdmd-2step.json \
+  --image kitchen.png --image cat.png --image teapot.png --width 1024 --height 1024 --reuse-reference-kv \
+  --prompt "The orange cat from <Picture 2> sits on the wooden table in <Picture 1> next to the blue teapot from <Picture 3>." \
+  --output edit.png
+```
+
+The DiT attends over the whole `[text | references | target]` sequence with no mask, so the reference rows change
+every step with the target they attend, and every step computes every row. `--reuse-reference-kv` (the request field
+`reuseReferenceKv`) approximates that, as Sol-H3 and vLLM-Omni's reference KV cache do: the first step runs the whole
+sequence and keeps the reference rows' keys and values of every block (F16, as the attention reads them); every later
+step computes only the prompt's and the target's rows, which attend those kept keys and values beside their own. The
+first step is the default's bit for bit; the later ones are the approximation. The kept keys and values take about
+1.4 MB of device memory a reference row (50 blocks, K and V of 56 heads x 128): 2.7 GiB for two 1024x1024 pictures. The
+residency plan counts them, and an edit whose keys and values would take more than half of the device's free memory
+runs without the reuse and says so. It runs on `ggml_cuda`, `ggml_metal` and `ggml_cpu` on one device; the model
+refuses it elsewhere (`--backend cuda`, `--tp`, `--layer-split`), as do other models and a request without pictures
+(`/api/models` reports `image.reuseReferenceKv`). A masked edit's kept pixels stay the source's byte for byte.
+
+Measured with Q4_K_M, the same seeds, against the default (`ggml_metal` on the M5 Pro, `ggml_cuda` on the A40; one
+fresh process a picture, so the first step includes the process's warm-up). A later step costs about its share of
+the rows on the M5 Pro; on the A40 the default step's attention is cuDNN's and a later step's is ggml's, so it saves
+less:
+
+| Edit | Reference rows / all | Later step, M5 Pro | Later step, A40 | Denoise, M5 Pro | Denoise, A40 |
+|---|---:|---:|---:|---:|---:|
+| pDMD, 1024x1024: kitchen + teapot 448x448 | 2,048 / 5,160 | 19.0 → 12.0 s | 2.73 → 2.16 s | 38.3 → 31.9 s | 8.4 → 8.2 s |
+| pDMD, 1024x1024: kitchen + cat 320x320 + teapot | 3,072 / 7,216 | 28.8 → 17.1 s | 4.75 → 2.94 s | 58.0 → 47.4 s | 12.7 → 11.1 s |
+| pDMD, crop of a 1254x1254 sticker + two references | 3,104 / 10,458 | 45.7 → 32.6 s | 6.96 → 5.22 s | 92.1 → 80.0 s | 17.8 → 15.4 s |
+| six steps, 2048x2048: kitchen + man 384x384 | 2,048 / 8,231 | 30.5 → 23.2 s | 4.89 → 4.36 s | 183.7 → 147.9 s | 31.7 → 29.2 s |
+| six steps, 2048x2048: a 2016x2080 sticker restyled | 1,521 / 6,676 | 23.1 → 18.1 s | 3.87 → 3.52 s | 139.3 → 114.5 s | 25.6 → 24.0 s |
+
+A picture took 2 to 9% less time on the A40 and 9 to 18% less on the M5 Pro. The A40's device peak rose by about the
+kept keys and values (1.6 to 4.1 GiB). On the M5 Pro the plan released the text encoder before the denoise where the
+keys and values would not fit beside it, so the wired peak fell in three edits (36 to 37 GB to 22 to 28 GB); where
+they fit, it rose by 1 to 3 GB.
+
+Every run kept its subjects, objects, framing and light (five edits, two seeds, both backends; a masked edit's kept
+pixels unchanged). In the two-step edits a result differs from the default about as much as the M5 Pro's default
+differs from the A40's (22.6 to 25.4 dB PSNR against 20.1 to 27.6 dB). Six steps drift further (20 to 25 dB, where the
+two backends' defaults agree to 33 dB) while keeping the subject; computing the kept rows again every other step brings
+them to 24 to 31 dB but saves 3% of the A40's denoise and 10% of the M5 Pro's (7% and 19% without). Keeping the prompt's rows too (only the target computed) is
+faster still (a later step 0.14 of the default's in the three-picture edit on the M5 Pro), but the prompt is modulated
+at each step's own timestep, so its kept rows are the first step's: in the three-picture edit the cat lost the face of
+its photo on both backends. The reuse therefore keeps the references, computed once, and stays opt-in.
 
 ### Masked edits
 
@@ -226,11 +312,61 @@ Qwen-Image path uses, and the flags and fields are the same:
   server takes `maskPath` (an upload), `maskMode`, `maskInvert`, `maskFeather`, `maskCrop`
   and `maskCropPadding`, or a `mask` file on the multipart `/api/image-edit`; the OpenAI
   `/v1/images/edits` takes a `mask` part, read [OpenAI's way](../../TensorSharp.Server.Host/API_EXAMPLES.md#openai-image-routes-v1imagesgenerations-v1imagesedits).
-- **Size.** The result is always `<Picture 1>`'s own canvas, whatever it samples at. The
-  whole picture samples where the same edit without a mask would (the rules above); a
-  crop samples its box at that canvas's density; either way the 2048x2048 floor (a speed
-  plug-in's own instead, when one is loaded) applies to what is sampled, at its own aspect,
-  and the decode is resized back with Lanczos.
+- **Size.** The result is always `<Picture 1>`'s own canvas. The whole picture (or a
+  crop's box) samples at the density of the canvas the same edit without a mask would use
+  (the rules above), but never above its own resolution, and the edit's floor does not raise
+  it: a whole picture's latent mask, denoise and decode are at most the size of the pixels
+  they are composited into, snapped upward to the 32-pixel grid. A picture larger than that
+  canvas still samples below its own resolution, and the decode is resized back with
+  Lanczos. (Before, the 2048x2048 floor applied here too: a 512x512 picture's masked edit
+  sampled 2048x2048, 16 times its pixels.)
+- **A crop's floor.** A crop smaller than `<Picture 1>` samples at least 2048x2048 pixels
+  (the edit's own floor) at its own aspect, held to 4 times the whole picture's pixels; a
+  speed plug-in's floor does not change it. A crop above 4 MP samples at its own size, and a crop whose
+  padding reaches every edge is the whole picture, at its own size. The 448x512 crop of a
+  1024x1024 picture samples 1920x2176, as before masked edits were capped. Smaller floors
+  were tried first on the A40 (Q4_K_M, a red vase in that crop, seeds 7, 11 and 23):
+
+  | crop sampled at | total | a step | peak | the vases |
+  |---|---|---|---|---|
+  | its own size, 448x512 | 16.9-17.5 s | 1.71 s | 32.5 GB | plain; one seed drew stray white shapes |
+  | 1 MP, 960x1088 | 19.9-20.4 s | 2.1 s | 32.8 GB | clean, but plain |
+  | 4 MP, 1920x2176 (the floor) | 33.5-34.6 s | 3.9 s | 33.8 GB | relief or painted surfaces for two seeds |
+
+  At 4 MP the three PNGs are byte-identical to the ones from before the cap. The peak is
+  mostly the 32B text encoder's. A small picture's crop is held to 4 times the picture. A
+  crop of a 512x512 picture (a green bottle in place of a vase, seeds 7, 11 and 23) samples
+  736x1440, 1 MP, in 28.3-28.9 s (3.1 s a step, 34.1 GB). At 4 MP, 16 times the picture,
+  it took 42.9-43.4 s (5.1 s a step, 35.1 GB). At 4 MP two seeds kept most of the vase, and
+  the third drew an illustrated bottle and redrew the cat's edge as a drawing. At 1 MP two
+  seeds drew a clean bottle in the picture's light, and the third (seed 7) kept the vase
+  beside a thin bottle.
+- **A small selection samples its crop.** Each denoiser token is 32x32 sampled pixels, and
+  the whole picture samples at most at its own resolution, so a small selection on it gets
+  only a handful of tokens with every token around it held to `<Picture 1>`. When the
+  selection's box covers fewer than 128 tokens of the whole picture's canvas, the edit
+  samples its crop (the box and `--mask-crop-padding` of context) as `--mask-crop` would,
+  at the crop's floor above, and the log says so. The composite is the same. Measured
+  on the A40 (Q4_K_M, `ggml_cuda`) with a 1024x1024 shirt, a basket of apples as
+  `<Picture 2>` and "put the apples of picture 2 on the shirt's chest" (in Chinese; in
+  English too where noted), rectangles on the chest:
+
+  | selection (tokens on the whole picture) | before | with the crop |
+  |---|---|---|
+  | 82x61 px (5), seed 7 | unchanged with one reference and with two | a basket of apples (two references), apples (one) |
+  | 146x102 px (14), seeds 7, 1, 2, 3 | two references: unchanged for 7, 1 and 3; English: unchanged for 3, part of an apple for 1; one reference: edited | a basket for seeds 7, 1 and 3, in both languages |
+  | 246x184 px (44), 294x230 px (66), seeds 7, 1, 3 | seed 7 nearly unchanged, half an apple at the box's edge | a basket (seed 7) |
+  | 328x287 px (92), seeds 0-3, three prompts | edited in all 12 runs | edited (it crops too: 92 < 128) |
+
+  On the M5 Pro (`ggml_metal`) the 146x102 box came back unchanged too, and a 156x114
+  selection painted in the Web UI's selection editor now gets the basket.
+
+  "Unchanged" means the selection came back as the picture's own pixels through the VAE: a mean
+  absolute difference of 0.9-1.4 levels against 64-130 for an edit. Sampling the whole
+  picture at 2048x2048 instead drew a single apple clipped at the box's edge. Wider context
+  was worse: with 160 or 320 pixels of padding, the apples were sized to the larger crop and
+  clipped at the selection's edge. A crop costs the crop floor's denoise (on the A40 38 s
+  against 22 s for the 1024x1024 whole picture).
 - **The latent.** The mask goes to the latent grid by the largest weight in each 16x16
   cell, so a thin stroke stays editable. `<Picture 1>` (or its crop) at the sampling canvas
   is encoded to its posterior mean, normalized as the references are (its reference copy is
@@ -243,10 +379,27 @@ Qwen-Image path uses, and the flags and fields are the same:
   mask's weights: every pixel of weight 0 is the source's own bytes (alpha included), every
   pixel of weight 1 the edit's. An empty mask returns `<Picture 1>` without running the
   model; a full one is an unmasked edit on the source's canvas.
+- **Transparent pictures (opt-in).** The VAE decodes RGB without alpha, so a plain masked
+  edit makes the selection opaque. Two options keep a transparent picture transparent;
+  each requires a mask, and they exclude each other. `--mask-preserve-source-alpha`
+  (`maskPreserveSourceAlpha`) keeps `<Picture 1>`'s alpha exactly, for a recolor that keeps
+  the silhouette. `--mask-foreground-matte coverage.png` (`maskForegroundMattePath`, JSON
+  routes) takes the alpha inside the selection from an opaque grayscale PNG at the input's
+  exact size: black transparent, white opaque, gray partial. The model sees every
+  reference flattened over neutral gray, so the RGB a file stores under fully transparent
+  pixels reaches neither it nor the composite's visible pixels; soft selection edges
+  blend with premultiplied alpha, and every pixel outside the selection keeps its stored
+  RGBA. Keeping the source's alpha, an edit changes a pixel's color in proportion to that
+  alpha: the model paints a faint edge pixel mostly as the gray behind it, and taking that
+  color in full left a dark fringe over light backgrounds. The model does not make the
+  matte. For a new object, one way to get one is two passes: edit with an all-white
+  matte, cut the object's matte out of that result, and edit again with it and the same
+  seed (the color under the matte's opaque pixels is the first pass's). Plain masked edits
+  are unchanged.
 - **With pDMD.** Masks and the pDMD plug-in compose: its two steps reset the kept cells
   after each step like the six do, and the composite is the same, so the kept pixels are
-  still the source's own bytes; the selection samples at the plug-in's floor (the asked
-  size). Checked on the M5 Pro (Q8_0, the mug replaced by a
+  still the source's own bytes; the selection samples as above (at most its own
+  resolution, a crop at least the crop floor). Checked on the M5 Pro before that cap, at the plug-in's floor (Q8_0, the mug replaced by a
   glass teapot, a box mask): 2,960,883 kept pixels, none differing; 34.9 s a step against
   the six-step masked edit's 33.6 s, the edit in 99 s.
 
@@ -310,12 +463,16 @@ selection and words). In TensorAgent:
   k to k+1 predicts with head 0 plus head k (head 0 alone for the first step). The
   combined head is built once per interval and passed to the step as an input, so the
   six steps share one compiled step.
-- **DiT.** One graph program a step: the token refiner, the 50 blocks and the final
-  layer, with no audio stream. On `ggml_cuda` the modulations, gated residuals,
-  attention (cuDNN) and the BF16 SwiGLU-in-GEMM run as fused stages and the wide
-  products on cuBLAS (or int8); elsewhere the same program runs ggml's own kernels.
-  The program is the graph MiniMax-H3's native DiT builds, node for node, so the
-  velocities are the same bit for bit.
+- **DiT.** One graph program a step: the 50 blocks and the final layer, with no audio
+  stream. The token refiner reads the text alone (no modulation, no RoPE), so on GGML a
+  request refines its text once in a program of its own and the steps take the refined rows
+  as an input. On `ggml_cuda` the modulations, gated residuals, attention (cuDNN) and the
+  BF16 SwiGLU-in-GEMM run as fused stages and the wide products on cuBLAS (or int8); on
+  `ggml_metal`, and on `ggml_cuda` for an edit's packed sequence of more than eight segments,
+  each modulation and gated residual is one kernel a row over ggml's norm; elsewhere the same
+  program runs ggml's own kernels. The program is the graph MiniMax-H3's retired native DiT
+  built, node for node, and those kernels round as its ops do, so the velocities are the same
+  bit for bit ([Edits' modulations](#edits-modulations-and-the-token-refiner)).
 - **VAE.** The image decoder (24 blocks of 1024, 16 heads, RoPE over (h, w) on half of
   each head, 16x16 RGB patches) on 256-pixel tiles overlapping by at least 64 pixels,
   blended into the canvas exactly as ComfyUI's `MiniMaxH3ImageVAE` does. A row of tiles
@@ -336,11 +493,71 @@ selection and words). In TensorAgent:
   on the fixtures (Q4_K), a rounding difference.
 - **Products.** `--diffusion-products bf16|int8|int8-all` (the config key
   `diffusion-products`; the CLI and the server) chooses the wide products' arithmetic on
-  `ggml_cuda`: `bf16`, the default, runs them as stored (BF16 and Q4_K on cuBLAS BF16, other
-  quantizations on ggml's kernels); `int8` puts the DiT's on int8 tensor cores (below);
-  `int8-all` adds the VAE decoder's F16 projections. It replaces `TS_H3_INT8_MATMUL` (`1` is
-  `int8`, `all` is `int8-all`), which a host now refuses by name. Other backends run the
-  products as stored, as before, and the host says so once.
+  `ggml_cuda` and `ggml_metal`: `bf16`, the default, runs them as stored (BF16 and Q4_K on
+  cuBLAS BF16, other quantizations on ggml's kernels); `int8` puts the DiT's on int8 tensor
+  cores ([int8 on the A40](#int8-products-on-the-a40)), or on Metal on the GPU's tensor API
+  ([int8 on the M5 Pro](#int8-products-on-the-m5-pro));
+  `int8-all` adds the VAE decoder's F16 projections (`ggml_cuda` only; on Metal the VAE runs
+  as stored and the host says so). Both backends compute the same thing: each weight row and
+  each token rounded to int8 against its own peak, exact int32 sums, one F32 result per
+  element. It replaces `TS_H3_INT8_MATMUL` (`1` is `int8`, `all` is `int8-all`), which a host
+  now refuses by name. Other backends run the products as stored, as before, and the host
+  says so once.
+
+## Several GPUs
+
+- **`--backend cuda`.** The DiT runs the same step program on the CUDA graph executor, as
+  MiniMax-H3 video's denoiser runs its 50 blocks there: F32 activations in every product
+  (no q8_1 guard), the attention, rotary, modulations, gated residuals and LoRA updates on
+  the executor's own kernels. The text encoder and vision tower are MiniMax-H3's direct
+  implementations, the VAE decoder and encoder the same programs on the CUDA executor (its
+  `GraphOp.GroupNorm` is the layer norm of each group's contiguous run), so edits run there
+  too. Its products keep F32 activations, which makes a step about five times slower than
+  `ggml_cuda`'s int8 tensor-core products on the same GPU (below).
+- **`--layer-split N`** (`ggml_cuda`, `cuda`). The 50 blocks as whole-block stages, one a GPU
+  (balanced by weight bytes); each GPU holds its stage's weights and LoRA factors, the
+  residual stream goes from stage to stage, and the text encoder and VAE run on the first.
+  It is a capacity mode: a step is no faster than one GPU that holds it all.
+- **`--tp N`** (`cuda`). The DiT sharded Megatron-style: each GPU holds `56 / N` heads of
+  every attention (rows of the stacked q, k, v) and `14336 / N` MLP columns (rows of gate and
+  value), and the matching input columns of the attention output and of fc2, summed over the
+  GPUs after each (two all-reduces a block); the token refiner, modulations, norms, patch
+  projections, final layer and heads are whole on every GPU. A LoRA set's updates are cut the
+  same way. `N` must divide the heads, and the row-parallel splits must not cut a quant block
+  (Q4_K: `--tp 2` and `4`, not `8`); anything else is refused at load. On `ggml_cuda` `--tp`
+  is refused: its ranked graph runner does not run programs with the step's fused DiT nodes.
+  `--tp` with `--layer-split` is refused too.
+- **Validation.** On the synthetic checkpoint the sharded steps on the managed executor over
+  two simulated devices match one device within 4e-7 (relative L2; Q8_0 within 3e-5, where the
+  managed products round activations), with and without LoRA
+  (`MiniMaxH3ImageTensorParallelTests`); the CUDA tests (one GPU against the managed executor,
+  stages and `--tp 2` on two GPUs against one, the decoder against the frozen pixels, the
+  encoder against the NumPy oracle) pass on two RTX PRO 4000s.
+- **Measured** on 2026-11-28 on two NVIDIA RTX PRO 4000 Blackwell (24 GB each, PCIe, no NCCL;
+  ggml `bb877c0c` unchanged, CUDA 13.2): `config/minimax-h3-image-q4km.json` (the pruned Q4_K_M
+  DiT), "a red paper lantern in a snowy courtyard at dusk", 1024x1024, `--diffusion-seed 7`,
+  one run each; the edit is "Make the lantern in <Picture 1> deep blue, keep everything else
+  the same" on the one-GPU `ggml_cuda` picture (sampled at 2048x2048, returned at 1024x1024).
+  Time is the denoising loop (in parentheses the median step after the first, which also
+  compiles and uploads); peak is each GPU's used memory sampled every 0.5 s, the first GPU
+  also holding the text encoder and the VAE:
+
+  | Workload | 1 GPU | `--layer-split 2` | `--tp 2` | PSNR vs 1 GPU: split / TP |
+  |---|---:|---:|---:|---|
+  | `ggml_cuda` | 5.8 s (0.70 s), 15.3 GB | 5.8 s (0.68 s), 22.8 + 6.9 GB | refused | identical / - |
+  | `ggml_cuda`, pDMD 2-step | 3.3 s, 15.5 GB | 3.5 s, 15.2 + 7.6 GB | refused | identical / - |
+  | `ggml_cuda`, edit | 26.3 s (4.17 s), 17.7 GB | | refused | |
+  | `cuda` | 28.1 s (3.50 s), 13.3 GB | 22.4 s (3.47 s), 12.4 + 6.7 GB | 13.8 s (1.92 s), 12.1 + 7.3 GB | identical / 52.3 dB |
+  | `cuda`, pDMD 2-step | 9.0 s (3.66 s), 15.8 GB | | 8.1 s (1.97 s), 11.9 + 8.9 GB | - / 61.8 dB |
+  | `cuda`, edit | 144.3 s (23.9 s), 18.0 GB | 147.7 s (24.5 s), 16.3 + 9.0 GB | 84.5 s (12.6 s), 16.3 + 9.7 GB | identical / 57.9 dB |
+
+  The stages give one GPU's pixels; `--tp 2` halves a direct-CUDA step (1.8-1.9x) and differs
+  from one GPU only in the order its partials are summed. Every edit turned the lanterns blue
+  and kept the rest. The backends differ in their products (q8_1-guarded int8 on `ggml_cuda`,
+  F32 activations on `cuda`): the same courtyard, details apart (21.1 dB; the edits 42.0 dB).
+  `ggml_cuda` on one GPU stays the fastest placement where it fits; `--tp` there is a gap (its
+  ranked graph runner does not run the DiT offload nodes). Over two stages on `ggml_cuda` the
+  first GPU peaked at 22.8 of 24 GB, close to what residency budgets.
 
 ## Memory
 
@@ -369,6 +586,7 @@ system's wired memory):
 | A40 46 GB | bf16 | 4096x4096 | that, and the DiT's workspace released before the decode | 42.6 GiB |
 | M5 Pro 48 GB | Q8_0 | 2048x2048 | the text encoder released before the denoise; from the second picture on also the DiT before the text | 24.3 GiB allocated, 29.9 GB wired |
 | M5 Pro 48 GB | Q4_K_M | 512x512 | everything resident | 33.1 GB wired |
+| M5 Pro 48 GB | Q4_K_M, `--diffusion-products int8` | 2048x2048 | the text encoder released before the denoise (the 20.0 GB of int8 weight rows are the denoise's working memory) | 36 GB wired |
 | RTX A4500 20 GB | Q4_K_M | 2048x2048 | the text encoder released before the denoise | 15.2 GiB |
 | RTX A4500 20 GB | Q4_K_M | 4480x4480 | that, and the DiT's workspace released before the decode | 18.9 GiB |
 | RTX A4500 20 GB | Q6_K | 3328x3328 | the same | 19.2 GiB |
@@ -380,6 +598,9 @@ bf16 on the A40 each later picture uploads the text encoder and the DiT again (a
 and 15 s from disk on that VM, whose page cache cannot hold both). bf16 does not fit a
 48 GB Mac at all (40.2 GB of weights against a 40.2 GB working set): use Q8_0 there. An
 H100-class card keeps everything, bf16 at 16 MP included.
+
+A host that keeps the model loaded also keeps the text encoder's keys and values for its last edits' picture rows, in
+host memory (at most 2 GiB; 1.25 GiB for a three-picture edit): see [Repeated pictures](#the-text-encoders-picture-rows).
 
 A picture the device cannot hold is refused before any phase runs: when its most
 demanding phase needs more than the device has free even with every other component
@@ -587,6 +808,296 @@ two more F32 rows of the hidden width a packed row (calibrated to the A40 peaks 
 needs about 53.7 GB of the A40's 48.0 GB and Q8_0 with sixteen about 51.4 GB of the M5 Pro's 40.2 GB, so both are refused;
 bf16's composition of two 2048x2048 references needs about 45.5 GB, is no longer refused, and has not been run since.
 
+### Repeated pictures
+
+A server, the TensorAgent app or any host that keeps the model loaded keeps what an edit repeats: the conditioning
+by its prompt and pictures, each picture's VAE posterior and each picture's vision-tower output, all by the SHA-256
+of their bytes (a few entries and at most 768, 256 and 512 MB). Each is a pure function of those bytes and the
+weights, so a request that presents them again gets the same bits without the phase: another seed, mask or strength
+skips the text encoder, the vision tower and the VAE encoder, and a new prompt with the same pictures skips the last
+two (and, since, most of the text encoder: [its picture rows](#the-text-encoders-picture-rows)). Measured on a pDMD edit with three references (a crop of a 1254x1254 sticker and two 384x384 pictures, Q4_K_M),
+four requests to one server:
+
+| Request | M5 Pro, before | M5 Pro, now | A40, before | A40, now |
+|---|---:|---:|---:|---:|
+| first | 165.3 s | 148.4 s | 32.2 s | 32.1 s |
+| another seed | 160.4 s | 108.5 s | 24.8 s | 15.3 s |
+| another prompt | 159.1 s | 125.5 s | 25.1 s | 19.7 s |
+| the first again | 158.3 s | 109.3 s | 25.0 s | 15.4 s |
+
+Every picture is the one a fresh process makes (the reseeded edit's PNG sha256 equals a new process's at that seed on
+the M5 Pro; on the A40 all four equal the earlier build's). On `ggml_metal` the VAE encoder's convolutions now run on
+MPSGraph over ggml-metal's own buffers (no host staging), as the Wan and Qwen-Image VAEs' do: the sticker edit's 201
+tiles took 19.3 s instead of 31.2 s, a change of rounding only (53.4 dB PSNR inside the selection, the kept pixels
+byte for byte). On `ggml_cuda` cuDNN took 7.39 s against ggml's 5.05 s for the same tiles (each convolution runs
+between two synchronizations), so CUDA keeps ggml's convolutions unless `TS_VAE_CUDNN_CONV=1`.
+
+#### The text encoder's picture rows
+
+A new prompt with the same pictures still ran the whole text encoder. An edit's presentation is its pictures' rows
+("Picture i: ", the vision markers, a pad a merged patch) and then its prompt's: 3,125 and about 135 rows in the sticker
+edit, whose 50-layer trunk took 12 to 16 s of the M5 Pro's edit. The trunk is causal, so a picture row sees only the rows
+before it, and the picture rows' keys and values are the same function of the same pictures whatever the prompt. The
+host now keeps them: for its last edits (two, at most 2 GiB) every layer's keys and values of the picture rows (F32, as
+the trunk's attention holds them: 0.4 MB a row, 1.25 GiB for the sticker edit, so one entry at a time there) and their
+layer-50 rows. They are host memory, so they outlast the residency plan's release of the text encoder before the denoise,
+and they go with the model. An edit whose rows start the same (the same pictures in the same order, or only the same
+first pictures: a changed second picture reuses the first one's rows) computes only the rest against them, and keeps its
+own picture rows for the next edit. The text encoder takes no LoRA (the plug-ins update the denoiser's projections) and
+the cache belongs to the loaded encoder file on its backend, so nothing it keeps outlives the weights that made it.
+
+**Exact on `ggml_metal`, by default.** The trunk's attention runs in query blocks whose size and ends follow the whole
+sequence's length (at most 1 GiB of scores a block: 1,286 rows at 3,259 rows), so another prompt's encode gives a picture
+row another masked tail of keys. ggml-metal gives the row the same bits from either while both key spans are multiples
+of 4 or neither is (`kernel_soft_max`'s float4 variant sums a thread's share in four lanes, the scalar one in one), the
+row's block and the call are above 16 rows (`kernel_mul_mm`; the few-row kernels sum in another order), and the mask has
+the same type. The cache records each row's class, reuses rows only while the classes agree, and starts computing where
+the rest keeps at least 17 rows a block; the conditioning is then the fresh encode's byte for byte. Measured on one
+server (`TS_H3_TE_PREFIX_VERIFY=1` compares every reusing encode with a fresh one):
+
+| Prompt after the sticker edit's | Rows | Reused | Computed | Text (fresh 13.4-16.1 s) | Against a fresh encode |
+|---|---:|---:|---:|---:|---|
+| reworded (the gift and ribbon's colors) | 3,261 | 3,125 | 136 | 2.2-2.5 s | identical |
+| one word added (the last block's key span becomes a multiple of 4) | 3,260 | 2,572 | 688 | 4.7 s | identical |
+| three words added (the blocks become 1,285 rows) | 3,263 | 1,286 | 1,977 | 9.8 s | identical |
+
+The four requests above, again on the M5 Pro (the same server, Q4_K_M): the reworded prompt's edit took 99.7 s instead of
+111.0 s (text 2.47 s instead of 14.17 s), and every PNG's sha256 is the earlier build's, which a fresh process makes too
+(`cfd865b2`, `3b0d5fef`, `d197824d`, `cfd865b2`). The first request keeps the rows by marking each layer's keys and values
+as the graph's outputs and reading them back: the graph is otherwise the same, its output unchanged, and its cost within
+the run-to-run spread (text 14.3 and 14.7 s against 16.1 and 14.8 s in fresh CLI processes, 33 GB peak wired in both
+builds). The plan counts the kept keys and values (0.4 MB a row on the device until they are read) for an edit the
+cache does not already hold. A CLI run keeps them too, for nothing: it is one edit a process.
+
+**Opt-in elsewhere: `reuseTextEncoderKv`.** On `ggml_cuda` the products' kernels depend on how many rows a call has
+(MMQ's stream-k decomposition splits K by the tile count; a block's scores run on cuBLAS for many rows and on an F32
+vector kernel for a few), so a kept row is never a fresh encode's bits, and on `ggml_cpu` no rule is established. There
+the reuse is the request field `reuseTextEncoderKv` (approximate, off by default; `/api/models` reports
+`image.reuseTextEncoderKv`): an edit that sends it reuses every row it shares with a kept edit and keeps its own. On
+`ggml_metal` it also reuses the rows whose classes disagree. A conditioning it made is memoized apart from the exact one,
+so a request without the field never gets it. Direct CUDA's trunk (`--backend cuda`) keeps nothing and refuses the
+field, as do other models and a request without pictures. The CLI has no flag: an image model's CLI run is one edit.
+
+The four requests above, measured again (Q4_K_M, one server each; the A40 has no exact reuse, so its last column is
+the field's):
+
+| Request | M5 Pro, before | M5 Pro, now | A40, before and now | A40, `reuseTextEncoderKv` |
+|---|---:|---:|---:|---:|
+| first | 131.8 s | 135.3 s | 34.3 s | 34.6 s |
+| another seed | 96.5 s | 96.7 s | 15.1 s | 15.3 s |
+| another prompt (its text) | 111.0 s (14.2 s) | 99.7 s (2.5 s) | 19.3 s (4.0 s) | 16.2 s (0.7 s) |
+| the first again | 96.7 s | 96.9 s | 15.3 s | 15.4 s |
+
+Without the field the A40's four PNGs and its device peak (37,113 MiB) are the earlier build's; with it the peak was
+38,177 to 38,444 MiB (the kept keys and values on the device while they are read back or read). The first request's
+text phase varies by 1 to 3 s between runs of either build on the M5 Pro.
+
+What the field changes, against the default (`TS_H3_TE_PREFIX_VERIFY=1` for the conditioning; the PNGs' PSNR inside the
+masked selection, the kept pixels being the source's in both):
+
+| Backend, prompt | Rows reused (exact) | First row that differs | Conditioning rel. L2 | Selection PSNR |
+|---|---:|---:|---:|---:|
+| A40, reworded | 3,125 (0) | 2,572 | 9.9e-3 | 26.7 dB |
+| A40, one word added | 3,125 (0) | 2,572 | 1.1e-2 | 36.1 dB |
+| A40, three words added | 3,125 (0) | 7 | 3.3e-2 | 37.4 dB |
+| M5 Pro, one word added | 3,125 (2,572) | 2,572 | 5.0e-4 | 54.1 dB |
+| M5 Pro, three words added | 3,125 (1,286) | 1,286 | 9.4e-4 | 53.2 dB |
+
+On the M5 Pro the first row that differs is the first the classes exclude, as the rule says. On the A40 the reworded
+edit kept the gift, its colors, the glow and the hands, and moved the bow's folds and the box's angle a little (26.7 dB,
+where the M5 Pro's and the A40's defaults are 20.0 dB apart in the same selection). The field stays opt-in.
+
+### Edits' modulations and the token refiner
+
+An edit's packed sequence modulates each of its segments with its own AdaLN rows: the text runs between the pictures'
+vision blocks, the references at t = 0.999 and the target at the step's t, 11 segments in a three-picture edit. Each
+block's two modulations and two gated residuals were a view, a MUL and two ADDs a segment and a CONCAT that copied every
+row before it again; they now run as one kernel a row that reads its segment's modulation rows and writes the row once
+(on `ggml_metal` for every request, which had no fused stages; on `ggml_cuda` for tables longer than its fused stages'
+eight segments). The norm stays ggml's own nodes and the kernel rounds each multiply and add on its own in the ops'
+order. The token refiner reads the text alone (no modulation, no RoPE), so a request refines its text once and the steps
+take the refined rows as an input. On `ggml_metal` the VAE encoder's convolutions are queued on ggml-metal's command
+queue between the graph's stretches instead of each waiting for the GPU. Every picture below is the same bytes as
+before, the default and `--diffusion-products int8` alike.
+
+One process a picture, Q4_K_M, the HEAD build before these changes (before) and after them in alternating processes
+(before, after, after, before); a step is the median of the later steps, the picture the whole request, each the mean
+of its two processes. M5 Pro `ggml_metal` (load average 1-2); A40 `ggml_cuda` (a shared VM, load average 6-11, 20-46
+during the int8 pairs).
+
+| Request | Rows (references + target) | M5 Pro step | M5 Pro picture | A40 step | A40 picture | PNG sha256 (M5 Pro / A40) |
+|---|---:|---:|---:|---:|---:|---|
+| pDMD sticker edit (3 pictures, masked crop) | 3,259 + 4,095 | 46.28 → 43.91 s (-5.1%) | 131.7 → 124.9 s (-5.1%) | 6.95 → 6.04 s (-13.1%) | 33.2 → 31.9 s (-3.8%) | `cfd865b2` / `3fbe7ea2` |
+| the same, `--diffusion-products int8` | 3,259 + 4,095 | 29.42 → 27.38 s (-6.9%) | 98.4 → 93.6 s (-4.9%) | 5.33 → 4.38 s (-17.8%) | 30.6 → 29.1 s (-4.9%) | `8d0d953a` / `6e5bf4f4` |
+| pDMD, three references, 1024x1024 | 3,120 + 1,024 | 29.14 → 27.13 s (-6.9%) | 82.0 → 76.9 s (-6.2%) | 4.72 → 3.93 s (-16.7%) | 24.4 → 23.0 s (-5.7%) | `83003531` / `50b60257` |
+| one reference, 2048x2048, six steps | 1,059 + 4,096 | 23.35 → 22.48 s (-3.7%) | 152.8 → 147.0 s (-3.8%) | 3.82 → 3.80 s | 34.4 → 34.5 s | `a2338b55` / `7418cb91` |
+| text to image, 2048x2048, six steps | 4,096 | 13.46 → 13.06 s (-3.0%) | 84.4 → 82.1 s (-2.7%) | 2.21 → 2.21 s | 20.8 → 21.2 s | `0e61e753` / `0a65a6b6` |
+
+On the A40 a one-reference edit and text to image have at most eight segments, which the fused stages already took, so
+they are unchanged. In the sticker edit's A40 step the modulations' and residuals' nodes went from 1.66 s (CONCAT 0.70,
+ADD 0.52, MUL 0.36, RMS_NORM 0.09) to 0.59 s (the segment kernels 0.41, the norm and its weight 0.18); one block's two
+modulations and two residuals at its 5,376 x 10,458 took 24.7 ms as ops and 7.3 ms lowered (51.7 and 15.1 ms on the
+M5 Pro). The M5 Pro's VAE encode went from 18.0 to 15.4 s (201 tiles), 6.8 to 5.8 s and 4.5 to 3.8 s. Most of what remains of
+an encoder tile there (77 ms) is ggml-metal's GroupNorm, about 40 ms a tile in a node profile (one 32-thread simdgroup
+a group), which keeps its kernel. Larger or less overlapping encoder tiles would be faster (on the A40 384-pixel tiles encoded the
+sticker edit's references in 4.25 s instead of 5.03 s, 256-pixel tiles overlapping by 32 in 4.23 s) but change the
+picture (25.5 and 32.1 dB inside the selection; 23.2 dB for the whole three-reference picture at 384), so the tiles
+stay 256 pixels overlapping by at least 64.
+
+`GraphDitSegmentNodeTests` holds the kernels to the ops' bits on both backends, `MiniMaxH3ImageRefinerOnceTests` the
+steps to the every-step refiner's, and `VaeEncoderQueuedConvolutionsAreTheSynchronousOnesBitForBitOnGgmlMetal` the
+queued encoder to the synchronous one.
+
+### int8 products on the M5 Pro
+
+`--diffusion-products int8` on `ggml_metal` (an M5-class GPU, whose GPU cores carry neural accelerators that the Metal 4
+tensor API drives) runs the DiT's wide products as int8 GEMMs: a product of a Q4_K, Q5_K, Q6_K, Q8_0 or BF16 weight
+over at least 1,024 tokens, in every block and the token refiner (each block's qkv, out, fc1 and fc2). The arithmetic is
+the CUDA route's, bit for bit on the shared definition (`MetalWideInt8Tests`): each weight row and each token's
+activations rounded to int8 against its own peak, exact int32 sums, `float(sum) * (row peak * (token peak / 127^2))`.
+The products are encoded on ggml-metal's own command queue between the graph's stretches, into the nodes' own buffers.
+The q8_1 overflow guard around those products goes (a token's own scale makes it exact), a LoRA plug-in's update stays
+unmerged inside the int8 product's kernel as it does on CUDA (below), and every other op is unchanged. The default
+(`bf16`) is unchanged: the same PNG, byte for byte, in every case below. CUDA's route takes Q4_K, Q6_K and BF16 weights
+(its Q8_0 products stay on MMQ, which already rounds activations to 8-bit blocks); Metal takes Q5_K and Q8_0 too:
+ggml-metal multiplies them in F16.
+
+The product, at the DiT's shapes (K x N 5376 x 21504, 7168 x 5376, 5376 x 28672, 14336 x 5376) and 4,160 or 7,820 tokens:
+
+| M5 Pro, one product | TOPS / TFLOP/s |
+|---|---:|
+| int8 tensor-API GEMM (2 x 2 simdgroups of 64 x 32 tiles, K in steps of 128, bands of 16 row tiles) | 59-61 |
+| the tensor unit itself, on tiles that stay in the cache: int8 / F16 | 66 / 33 |
+| ggml-metal `MUL_MAT`, Q4_K and Q6_K weights over F32 activations | 19.8-21.4 |
+| ggml-metal `MUL_MAT`, Q8_0 / F16 weights | 21.8-23.7 / 20.5-23.7 |
+
+`eng/validation/MetalW8a8/run.sh` reproduces the table (tile variants, exact against a CPU sum, and ggml's own products).
+
+A weight's int8 rows (20.0 GB for the 202 projections) are made on its first product and kept on the device for the
+request, as many as the plan leaves room for; the rest are made again for each product (the same values). The plan
+counts them as the denoise's working memory, so on the 48 GB Mac the text encoder is released before the denoise, and
+they go when the denoise ends. One process a picture, `ggml_metal`, Q4_K_M unless named, the default and int8 in
+alternating processes (base, int8, int8, base); a step is the median of the later steps, the picture is the whole
+request; peak is the system's wired memory:
+
+| M5 Pro | Rows | Step, default | Step, int8 | Picture, default | Picture, int8 | Peak, default / int8 |
+|---|---:|---:|---:|---:|---:|---:|
+| text to image, 2048x2048, 6 steps | 4,123 | 13.52 s | 7.42 s (-45%) | 86.3 s | 49.8 s (-42%) | 33 / 36 GB |
+| the same, Q8_0 | 4,123 | 12.64 s | 7.50 s (-41%) | 83.5 s | 50.6 s (-39%) | 27 / 38 GB |
+| pDMD sticker edit (3 references, masked crop) | 7,354 | 46.40 s | 31.96 s (-31%) | 131.4 s | 103.0 s (-22%) | 25 / 38 GB |
+| pDMD edit, 3 references at 1024x1024, seed 1 | 4,144 | 29.13 s | 19.16 s (-34%) | 82.4 s | 63.3 s (-23%) | 38 / 37 GB |
+| the same, seed 2 | 4,144 | 29.15 s | 19.14 s (-34%) | 82.4 s | 63.2 s (-23%) | 38 / 37 GB |
+
+The pDMD rows above were measured with the update beside the int8 product (its expand written as an [N, rows] F32
+delta and added, the slots concatenated). It now runs as CUDA's does, in the product's own kernel: the factors and the
+activations as BF16 (the activations narrowed by the pass that rounds them to int8), the shrink `down x` rounded to BF16
+from F32 sums, and `sum_r s[t, r] up[n, r]` accumulated in F32 on the tensor unit onto the scaled int8 product, read back
+from the product's own tile; the update never meets the weight's int8 rounding. The same M5 Pro, fresh processes,
+`TS_METAL_INT8_LORA=beside` (the earlier way, for comparison) and the kernel alternating:
+
+| M5 Pro, pDMD | Step, beside | Step, in the kernel | Picture, beside | Picture, in the kernel |
+|---|---:|---:|---:|---:|
+| sticker edit (3 references, masked crop) | 32.49 / 32.52 s | 29.84 / 29.82 s (-8%) | 103.9 / 106.9 s | 101.5 / 101.3 s |
+| 3 references at 1024x1024, seed 1 | 19.47 / 19.47 s | 17.68 / 17.69 s (-9%) | 63.1 / 65.7 s | 62.1 / 62.1 s |
+
+The default's PNGs are the same bytes as before (`cfd865b2`, `83003531`), `beside` reproduces the earlier int8 PNGs byte
+for byte (`e370859b`, `b0d1baba`), and both int8 ways are deterministic. With the update in the kernel the
+three-reference picture is 26.4 dB from the default (22.0 dB beside), the sticker edit's selection 23.7 dB (23.5 dB).
+`GraphDitInt8LoraTests` holds both backends to the same algorithm: with zero up factors the product is the plain int8
+product bit for bit, with real ones it differs from it by the BF16 update.
+
+The first step takes about 0.6 s more (the rows are made) and the decode up to 0.5 s more (the page cache makes room
+for the rows); text, vision and VAE encode are the default's. With Q8_0 11.0 GB of the rows fit beside its 22 GB DiT;
+the rest are made for each product. The rows raise the wired peak to 36-38 GB, under the plan's 37.7 GB working-set
+budget plus the system's own (the runs' guard stops a process at 44 GB; this Mac panics near 49). A second round with
+the final memory margin, on the Mac while other applications ran (every time 10-16% longer), gave the same ratios:
+-41% a step for Q8_0, -31% for the sticker edit, -34% for both seeds of the three-reference edit.
+
+int8 changes the picture as much as CUDA's int8 route does (19.2-32.6 dB from its own default on the A40); for the
+three-reference edits that is about as much as Metal's and CUDA's defaults differ from each other:
+
+| PSNR | Metal int8 against Metal default | CUDA default against Metal default | CUDA int8 against CUDA default (A40) |
+|---|---:|---:|---:|
+| text to image | 21.1 dB | 27.1 dB | 19.2 dB |
+| text to image, Q8_0 | 19.3 dB (Q4_K_M's default is 16.0 dB from Q8_0's) | | |
+| sticker edit (inside the selection) | 23.7 dB | 36.3 dB | 29.6 dB |
+| 3 references, seed 1 / seed 2 | 26.4 / 20.2 dB | 21.4 / 20.1 dB | 21.4 dB / not rerun |
+
+(Seed 2's Metal figure is the update-beside run's; CUDA's int8 column is the route of [int8 on the A40](#int8-products-on-the-a40),
+which also takes the Q6_K products.) Every int8 picture keeps the composition, faces and objects; details move (in the
+lantern picture a hanging banner of pseudo-characters became a small plaque; the gift's box is taller), with no artifacts.
+
+The route serves the other diffusion programs that mark their products wide on `ggml_metal` too. Qwen-Image 2.1 Turbo
+(Q5_K_S, 1024x1024, 8 steps) went from 8.95 to 7.06 s a step (77.0 to 61.1 s a picture; 9 against 15 GB wired), its picture
+24.8 dB from the default; MiniMax-H3 video's DiT takes it as well and has not been run with it. Their residency plans do
+not count the rows: the route keeps them while 8 GB of the working set stays free (as CUDA's route keeps its own), until
+the model is released.
+
+### int8 products on the A40
+
+`--diffusion-products int8` on `ggml_cuda` (sm_80 or newer) runs the DiT's wide products of Q4_K, Q6_K and BF16 weights
+on int8 tensor cores in one TensorSharp kernel (`tsg_cuda_int8_mma.cuh`): 128 tokens by 256 weight rows a CTA, eight warps
+of 64 x 64 on `mma.sync` m16n8k32, three `cp.async` stages of 64-byte k tiles, and the two scales applied as the int32 sums
+leave the registers, so the F32 product is written once. The arithmetic is the definition Metal's route is held to, bit for
+bit (`CudaWideInt8Tests`: Q4_K, Q6_K and BF16 weights, partial tiles of tokens and of rows). Around the products:
+
+- **Q6_K.** A Q4_K_M DiT keeps half its qkv and fc2 weights at six bits. They took ggml's q8_1-guarded MMQ (0.47 s of a
+  1.84 s text-to-image step profiled node by node, plus 0.07 s of guard passes); now they take the route like Q4_K, without
+  the guard.
+- **Weight rows.** A weight's int8 rows are kept from one step to the next while 8 GB of the device stays free (as for the
+  merged rows before); past that they are made for each product, from the weight's blocks.
+- **SwiGLU.** A projection-only MLP (no LoRA on it) runs fc1 on the route and fc2 rounding SwiGLU(fc1's [gate | value]) to
+  int8 as it reads it, so the GLU node and its F32 result leave the graph (`h3_int8_swiglu_ffn_takes`).
+- **LoRA.** A LoRA'd projection is one node (`H3_FUSED_LORA_KCAT`, as on the BF16 route) whose update stays unmerged inside
+  the int8 kernel: the pass that rounds the activations to int8 also narrows them to BF16, the shrink `down x` runs on
+  cuBLAS BF16 (F32 sums, BF16 result), and after the int8 k loop the kernel accumulates `sum_r s[t, r] up[n, r]` in F32 on
+  BF16 tensor cores (m16n8k16) onto the scaled product. A CTA's rows lie in one part's slot (a stacked qkv's q, k or v), so
+  it multiplies that part's rank only. Before, the update ran beside the int8 product as the graph's own ops (its expand
+  written as an F32 [N, rows] delta, concatenated over the slots and added: 1.2 s of ADD and 1.0 s of CONCAT a sticker-edit
+  step against 0.5 and 0.7 s on the BF16 route). Metal's route does the same (above).
+
+`TS_H3_INT8_GEMM=lt` puts the products back on cuBLASLt's int8 GEMM with the scale pass and the update beside (the route
+as it was, for comparison). The default (`bf16`) is unchanged: the same PNG, byte for byte, as before in every case below.
+
+The products alone, at the DiT's shapes (K x N), measured with `eng/validation/CudaW8a8/run.sh` (the median of 15 runs;
+TOPS count the int8 product's own operations):
+
+| A40, ms (TOPS) at 7,354 / 16,540 tokens | cuBLAS BF16 | cuBLASLt int8, sums only | cuBLASLt int8 + scale pass (earlier route) | fused kernel | fused, with a rank-128 update |
+|---|---:|---:|---:|---:|---:|
+| qkv 5376 x 21504 | 14.7 / 33.3 (115) | 8.3 / 18.8 (205) | 10.3 / 23.3 (166) | 8.0 / 18.1 (212) | 8.4 / 19.0 (202) |
+| out 7168 x 5376 | 4.7 / 10.7 (120) | 2.6 / 6.0 (215) | 3.2 / 7.1 (177) | 2.4 / 5.8 (225) | 2.5 / 6.0 (218) |
+| fc1 5376 x 28672 | 20.0 / 45.0 (113) | 11.2 / 25.7 (200) | 13.9 / 31.5 (163) | 10.8 / 24.2 (211) | 11.3 / 25.3 (202) |
+| fc2 14336 x 5376 | 9.5 / 20.8 (121) | 5.1 / 11.4 (222) | 5.7 / 12.6 (202) | 5.1 / 11.6 (222) | 5.2 / 11.8 (216) |
+
+The fused kernel is 1.08-1.32x the earlier route's product and 1.80-1.96x the BF16 GEMM over 4,123 to 16,540 tokens. The
+A40 caps its power under these products: the SM clock fell to 1.29-1.59 GHz (reason: the power cap), so 210-235 TOPS is
+close to what the int8 tensor cores give at that clock (about 240 TOPS at 1.4 GHz, 299 at the 1.74 GHz boost). A 256 x 128
+CTA, four stages, 128 x 128 and other CTA orders measured the same or slower.
+
+One process a picture, `ggml_cuda`, Q4_K_M, the default and int8 in alternating processes (base, int8, int8, base), then the
+earlier route (the previous build's int8); a step is the median of the later steps, the picture the whole request; peak is
+the GPU's (nvidia-smi):
+
+| A40 (load 6-15; edit1's runs 13-43) | Tokens (conditioning + image) | Step: default / int8 / earlier int8 | Picture: default / int8 / earlier int8 | Peak: default / int8 |
+|---|---:|---:|---:|---:|
+| text to image, 2048x2048, 6 steps | 27 + 4,096 | 2.20 s / **1.31 s** (-41%) / 1.86 s | 20.7 s / **15.4 s** (-26%) / 18.3 s | 29.9 / 36.4 GiB |
+| watercolor edit, 1 reference, 2048x2048, 6 steps | 1,059 + 4,096 | 3.84 s / **2.34 s** (-39%) / 3.24 s | 34.8 s / **25.5 s** (-27%) / 30.8 s | 32.9 / 36.4-37.2 GiB |
+| pDMD sticker edit (3 references, masked crop) | 3,259 + 4,095 | 6.98 s / **5.32 s** (-24%) / 7.98 s | 34.0 s / **30.1 s** (-11%) / 35.8 s | 36.2 / 36.6 GiB |
+| pDMD, 3 references at 1024x1024, seed 1 | 3,120 + 1,024 | 4.76 s / **3.58-3.81 s** (-22%) / 5.37 s | 24.8 s / **22.5-24.0 s** (-7%) / 25.9 s | 35.5 / 36.6-37.6 GiB |
+
+Each int8 PNG is the same in both of its processes (`879597a8`, `7d55bc35`, `6e5bf4f4`, `8af41b0b`); the default's are those
+of the previous build. The kept rows raise the peak by up to 7 GB; they leave 8 GB free and go with the denoise's scratch.
+A step of the sticker edit, profiled node by node: the products 2.3 s (3.9 s on BF16), the attention 1.7 s, and 1.5 s of
+CONCAT, ADD and MUL: this edit's modulations and gated residuals run as the graph's own ops (the fused stages took none of
+them here, on either route; the next lever for edits, and not int8's). A text-to-image step, whose modulations are fused,
+profiles at 1.30 s: 0.88 s of products (1.64 s on BF16 and 1.30 s on the earlier int8 route, each with another 0.13 s of
+guards and GLU), 0.31 s of attention and 0.10 s of fused stages.
+
+PSNR against the default on the same GPU: 19.2 dB for the lantern, 32.6 dB for the watercolor edit, 29.6 dB inside the
+sticker edit's selection and 21.4 dB for the three references (the earlier route: 20.9, 28.1, 25.5 and 25.7 dB). Every
+picture keeps the composition, the faces and the objects, with no artifacts; details move as before (the lantern's banner
+became a small plaque, the cat's face is a little softer).
+
 ### H100
 
 The H100 numbers below were measured on the earlier native path; the runtime runs the
@@ -715,8 +1226,12 @@ an edit that names them `<Picture 1>`, `<Picture 2>`, ... in order, as for Qwen-
   and a per-module alpha or rank pattern in a PEFT config.
 - The chat planner's question for this model (which picture a follow-up changes): its
   text encoder has no output head, so a follow-up changes the newest picture.
+- cuDNN's attention for a reference KV reuse step on `ggml_cuda`: the default step's cuDNN SDPA takes one
+  sequence for queries and keys, so a later step (fewer queries than keys) runs ggml's flash attention, and on the A40
+  it costs 0.89 of a default step for 0.75 of its rows.
 - Mask-aware modulation of the kept rows (modulating them as clean, as ComfyUI's H3 video
   does): designed as an off-by-default experiment, not built or measured.
 - The prompt expander (MiniMaxAI/MiniMax-H3-Image-PE). ComfyUI's text-to-image
   template leaves it off by default.
-- The `mlx`, `cuda` and `cpu` (pure C#) backends.
+- The `mlx` and `cpu` (pure C#) backends, and `--tp` on `ggml_cuda` (its ranked graph runner
+  does not run the DiT offload nodes).

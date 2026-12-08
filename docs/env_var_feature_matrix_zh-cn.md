@@ -33,20 +33,29 @@ DiffusionGemma 当前不属于已注册的 TestMatrix 功能目录：还没有 d
 
 ## 连续批处理 / 批处理前向
 
+旧的 Nemotron-H 模型（`NemotronModel`）已于 2026-11 删除（Nemotron-H 在所有后端上都运行在共享解码运行时上）；它的开关
+`TS_NEMOTRON_MAMBA2_BATCHED_NATIVE`、`TS_NEMOTRON_MAMBA2_NATIVE_PREFILL_MIN_TOKENS`、`TS_MAMBA2_PREFILL_CACHE_MB`、
+`TS_NEMOTRON_ATTN_SCORE_BUDGET_MB`、`TS_NEMOTRON_MOE_PREFILL_BATCHED_MIN_TOKENS`、`TS_NEMOTRON_MULTIMODAL_WARMUP`、
+`TS_NEMOTRON_MULTIMODAL_WARMUP_TILES` 与 `TS_TP_SNAPSHOT_TRACE` 现在会让服务器或 CLI 在启动时停止，并给出说明变更的消息。
+`TS_NEMOTRON_IMAGE_MAX_TILES` 与 `TS_NEMOTRON_AUDIO_MMPROJ` 仍然有效。
+
+旧的 GPT-OSS 模型（`GptOssModel`）已于 2026-11 删除（GPT-OSS 在所有后端上都运行在共享解码运行时上）；它的开关
+`TS_GPTOSS_FUSED_DECODE_MAX_CTX`、`TS_GPTOSS_FUSED_ATTN_MAX_SEQ`、`TS_GPTOSS_PREFILL_F16` 与 `TS_GPTOSS_PREFILL_CHUNK`
+现在会让服务器或 CLI 在启动时停止，并给出说明变更的消息。GPT-OSS 的提示步遵循 `TS_PREFILL_CHUNK`，其滑动窗口环把一步
+限制在 512 行以内。
+
 | 环境变量 | 适用范围 | 功能影响 | 运行时 baseline | Sweep 值 | 默认 sweep |
 |---|---|---|---|---|---|
-| `TS_NEMOTRON_MAMBA2_BATCHED_NATIVE` | Nemotron-H | 原生批处理 Mamba2 step | 关闭 | `0`, `1` | 否 |
-| `TS_PER_SEQ_FUSED` | fused 能力模型（GGML 后端上的 Gemma 4 与 GPT OSS；共享解码运行时上的 Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next，凡可加载的后端均适用，多节点流水线除外；各自原生执行器上的 DeepSeek V4 / V4.1 与 GLM 5.x） | 并发（N>=2）序列走 per-request 融合 Forward，每个序列有自己的设备端 K/V holder；`0` 改走逐算子批处理分页路径，其 K/V 位于共享的主机块池（设备内存更少、decode 速率更低、没有保留的 holder） | 启用 | 未注册 | 否 |
-| `TS_BATCHED_FUSED_DECODE` | 具备 token 批量融合 decode 的模型（Gemma 4、Qwen 3.5/3.6/3.8、GPT OSS、GLM 5.x、DeepSeek V4 / V4.1） | per-seq fused 路径内的真正 token 批量融合 decode（一张图跑全部 N 个序列）。在 GLM 5.x 上 4 个并发请求可得合计 1.81× decode；在 DeepSeek V4.1 Flash 的 Q4_K_M 上为 2.0×（24.3 → 48.9 tok/s），上限来自路由——每个 token 各自从 384 个专家里挑 6 个。批处理会改变 GEMM 形状，2 bit MoE 可能把这点差别放大成不同的专家选择；设为 `0` 可做串行路径 A/B。 | 开启 | 未注册 | 否 |
-| `TS_BATCHED_FUSED_MOE` | Gemma 4 MoE | `1` 允许 Gemma 4 MoE 检查点走 token 批量融合 decode。默认关闭：它的可捕获计算图加上 KV holder 占满了 16 GB 显卡，在那里也不比轮询快 | 关闭 | 未注册 | 否 |
+| `TS_PER_SEQ_FUSED` | 走按序列执行器的 fused 能力模型（各自原生执行器上的 DeepSeek V4 / V4.1 与 GLM 5.x）。共享解码运行时上的模型（Qwen 3.5 / 3.6 / 3.8、Qwen 3.8 Flash Next、Gemma 4、GPT-OSS、Nemotron-H、Mistral 3、Hunyuan Dense、LFM3、Qwen3-VL、Muse-Glimmer 等）始终在按请求 slot 上运行统一步骤，不读取它 | 并发（N>=2）序列走 per-request 融合 Forward，每个序列有自己的设备端 K/V holder；`0` 改走逐算子批处理分页路径，其 K/V 位于共享的主机块池（设备内存更少、decode 速率更低、没有保留的 holder） | 启用 | 未注册 | 否 |
+| `TS_BATCHED_FUSED_DECODE` | 按序列执行器上具备 token 批量融合 decode 的模型（GLM 5.x、DeepSeek V4 / V4.1）；共享解码运行时的统一步骤始终批量处理各 slot，不读取它 | per-seq fused 路径内的真正 token 批量融合 decode（一张图跑全部 N 个序列）。在 GLM 5.x 上 4 个并发请求可得合计 1.81× decode；在 DeepSeek V4.1 Flash 的 Q4_K_M 上为 2.0×（24.3 → 48.9 tok/s），上限来自路由——每个 token 各自从 384 个专家里挑 6 个。批处理会改变 GEMM 形状，2 bit MoE 可能把这点差别放大成不同的专家选择；设为 `0` 可做串行路径 A/B。 | 开启 | 未注册 | 否 |
 | `TS_RETAINED_FUSED_CACHE_MAX` | 具有可保留 request-owned fused holder 的模型（Gemma 4；Qwen 3.5/3.6/3.8；Qwen 3.8 Flash Next；未加载 DSpark 草稿器时的 DeepSeek V4.1；原生执行器上的 GLM 5.x，每个会话交出一个原生 slot） | 为下一轮的精确前缀续接保留多少个已结束会话的终态（holder、原生 slot）；Qwen holder 同时包含 attention K/V 与匹配的 GatedDeltaNet 递归状态。未设置时跟随 `TS_SCHED_MAX_RUNNING_SEQS`（至少 4），使每个可以并行运行的请求都保有自己的终态；字节数由显存而不是这个数量约束。`0` 关闭保留 | 运行中请求上限（16），至少 `4` | 不适用 | 否 |
 | `TS_PREFIX_CHECKPOINTS_MAX` | GGML 后端上的 Gemma 4；共享解码运行时上的 Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next，只要其按请求 slot 在运行且递归状态可复制（多节点流水线除外）。需要开启 `TS_PER_SEQ_FUSED` | 在每个会话共享的提示前缀（系统提示、工具、技能）结束处对模型完整状态做检查点，新会话从其副本继续，只需重新预填自己的消息。取值是同时保留多少个不同共享前缀的检查点（每个占用一份前缀的 K/V，Qwen 还包含递归状态）；`0` 关闭检查点。它是 Radix 前缀缓存保留的公共检查点预算；一个提示在每个边界（系统指令、完整共享前缀）各发布一个检查点，因此 4 可覆盖同时预热两种思考模式的主机 | `4` | 不适用 | 否 |
-| `TS_KV_INITIAL_TOKENS` | 通过 `ModelBase.ResolveInitialCacheAllocationLength` 确定缓存大小的模型家族（Qwen 3.5/3.6、Gemma 4、GPT-OSS 等 ModelBase 家族；不含自行确定大小的 DeepSeek V4 / GLM 5.x） | 缓存创建时（加载时的主缓存、每个 per-request holder）在任何请求声明预算之前分配的 K/V token 数；`0` 沿用引擎策略（显式 `MAX_CONTEXT` 时为整个窗口，否则为后端默认值）。在共享解码运行时上（Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense）它只决定主缓存的大小：请求自己的 slot 按其预留量创建（提示、生成预算与验证窗口，取 256 单元的整数倍，至少 512 个单元，`--backend cuda` 上至少 1,024 个；在单 GPU 的 `--backend cuda` 上，设备有空间时取预留量所在的容量档，否则取放得下的最大 slot，并一次扩容一个缓存张量），超出后按需增长；在单个 `ggml_metal` 或 `ggml_cuda` 设备上，或在单 GPU 的 `--backend cuda` 上，设备放不下新 slot 时新的并发请求会等待（在 `--backend cuda` 上，独自运行而 slot 放不下的请求会在提示运行前被拒绝）。在 `--backend cuda` 上取 `0` 时，主缓存无论 `MAX_CONTEXT` 是多少都从一个新 slot 的大小（1,024 个单元）起步：每个请求都在自己的 slot 里运行，所以那里的 `MAX_CONTEXT` 只限定窗口上限。缓存仍按需增长。内存受限设备把它设小，因为每个保留的 holder 都按此大小付费，主机副本与设备镜像各一份 | `0` | 不适用 | 否 |
+| `TS_KV_INITIAL_TOKENS` | 通过 `ModelBase.ResolveInitialCacheAllocationLength` 确定缓存大小的模型家族（Qwen 3.5/3.6、Gemma 4、GPT-OSS 等 ModelBase 家族；不含自行确定大小的 DeepSeek V4 / GLM 5.x） | 缓存创建时（加载时的主缓存、每个 per-request holder）在任何请求声明预算之前分配的 K/V token 数；`0` 沿用引擎策略（显式 `MAX_CONTEXT` 时为整个窗口，否则为后端默认值）。在共享解码运行时上（Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense、GPT-OSS）它只决定主缓存的大小：请求自己的 slot 按其预留量创建（提示、生成预算与验证窗口，取 256 单元的整数倍，至少 512 个单元，`--backend cuda` 上至少 1,024 个；在单 GPU 的 `--backend cuda` 上，设备有空间时取预留量所在的容量档，否则取放得下的最大 slot，并一次扩容一个缓存张量），超出后按需增长；在单个 `ggml_metal` 或 `ggml_cuda` 设备上，或在单 GPU 的 `--backend cuda` 上，设备放不下新 slot 时新的并发请求会等待（在 `--backend cuda` 上，独自运行而 slot 放不下的请求会在提示运行前被拒绝）。在 `--backend cuda` 上取 `0` 时，主缓存无论 `MAX_CONTEXT` 是多少都从一个新 slot 的大小（1,024 个单元）起步：每个请求都在自己的 slot 里运行，所以那里的 `MAX_CONTEXT` 只限定窗口上限。缓存仍按需增长。内存受限设备把它设小，因为每个保留的 holder 都按此大小付费，主机副本与设备镜像各一份 | `0` | 不适用 | 否 |
 | `TS_KV_GENERATION_RESERVE_MAX` | 全部 | 请求预先保留的 K/V 中生成部分的上限（prompt + max_new_tokens）；回复上限不小于窗口时否则每个请求都会保留整个窗口。超过上限后缓存按需增长。`0` = 不限制 | `0` | 不适用 | 否 |
-| `TS_KV_HOLDER_POOL_MAX` | 具有 per-request fused holder 的模型（共享运行时上的 Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next、Gemma 4、GPT-OSS） | 已释放的 holder 最多可停放多少个以待复用而不是释放；每个停放的 holder 都占用其完整 K/V 分配。共享运行时无论取值如何最多停放 4 个 slot；`0` 不停放 | `64` | 不适用 | 否 |
-| `TS_SCHED_DISABLE_BATCHED` | 全部 | `1` 让所有模型都走按序列 KV-swap 路径，投机解码也一样（`--no-continuous-batching`） | 关闭 | `0`, `1` | 是 |
+| `TS_KV_HOLDER_POOL_MAX` | 具有 per-request fused holder 的模型（共享运行时上的 Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next 与 GPT-OSS，以及 Gemma 4） | 已释放的 holder 最多可停放多少个以待复用而不是释放；每个停放的 holder 都占用其完整 K/V 分配。共享运行时无论取值如何最多停放 4 个 slot；`0` 不停放 | `64` | 不适用 | 否 |
+| `TS_SCHED_DISABLE_BATCHED` | 走按序列执行器的模型（共享解码运行时除外：其请求始终在各自的 slot 上运行统一步骤） | `1` 强制走按序列 KV-swap 路径，投机解码也一样（`--no-continuous-batching`） | 关闭 | `0`, `1` | 是 |
 | `TS_SCHED_PREFIX_CACHE` | 全部自回归模型 | `0` 关闭准入时的全部提示复用（Radix 前缀缓存：页面、保留的终态与公共检查点在同一个索引里）。`--no-prefix-cache`（CLI 与服务端）会设置它，并同时跳过共享提示的启动预热，以及服务端的检查点文件 | 启用（`1`） | 未注册 | 否 |
-| `TS_SCHED_MAX_BATCHED_TOKENS` / `TS_SCHED_MAX_RUNNING_SEQS` / `TS_SCHED_PREFILL_CHUNK` / `TS_SCHED_SOLO_PREFILL_CHUNK` / `TS_SCHED_NUM_BLOCKS` / `TS_SCHED_BLOCK_SIZE` / `TS_SCHED_DECODE_QUANTUM` | 全部 | 调度器预算：每步 token 数、同时运行的序列数、有 decode 在跑时的 prefill 分块（服务端 `--prefill-chunk-size`）、solo prefill 分块、块池块数、每块 token 数（只靠页面做跨请求复用的家族为 16，其余为 256）、decode 时间片。有自己单请求步长的模型——启用流水化 prefill 的 Muse Spark：8192——在未设置 `TS_SCHED_SOLO_PREFILL_CHUNK` 时自行决定步长；设置了该变量则按文档生效并关闭模型自己的步长，只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。见[配置表](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#配置) | `4096` / `16` / `256` / `8192` / `256` / `16` 或 `256` / `256` | 未注册 | 否 |
+| `TS_SCHED_MAX_BATCHED_TOKENS` / `TS_SCHED_MAX_RUNNING_SEQS` / `TS_SCHED_PREFILL_CHUNK` / `TS_SCHED_SOLO_PREFILL_CHUNK` / `TS_SCHED_NUM_BLOCKS` / `TS_SCHED_BLOCK_SIZE` / `TS_SCHED_DECODE_QUANTUM` | 全部 | 调度器预算：每步 token 数、同时运行的序列数、有 decode 在跑时的 prefill 分块（服务端 `--prefill-chunk-size`）、solo prefill 分块、块池块数、每块 token 数（只靠页面做跨请求复用的家族为 16，其余为 256）、decode 时间片。有自己单请求步长的模型——启用流水化 prefill 的 Muse Spark、共享解码运行时流水化的 `--layer-split` 分段：8192——在未设置 `TS_SCHED_SOLO_PREFILL_CHUNK` 时自行决定步长；设置了该变量则按文档生效并关闭模型自己的步长，只设置 `TS_SCHED_MAX_BATCHED_TOKENS` 不会关闭它。见[配置表](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md#配置) | `4096` / `16` / `256` / `8192` / `256` / `16` 或 `256` / `256` | 未注册 | 否 |
 | `TS_SCHED_STOP_REPETITION` | 全部 | `0` 时陷入循环的生成会一直跑到 token 上限，而不是以 `repetition` 结束原因停止；重复模板行的思考也不再被闭合 | 启用（`1`） | 未注册 | 否 |
 
 本节的 executor 级开关（`TS_SCHED_DISABLE_BATCHED`、`TS_PER_SEQ_FUSED`、
@@ -71,6 +80,10 @@ Qwen 3.5 / 3.6 / 3.8 家族与 Qwen 3.8 Flash Next 的直连 CUDA 引擎以及 N
 `TensorSharp.Runtime/RemovedCliFlags.cs` 中的 `RemovedEnvironmentVariables`。`TS_PLE_EXPLICIT_READ` 也不再被读取：运行时
 对文件映射表中 1024 行及以上的 PLE 行 gather 总是显式读取（在原生 I/O 线程组上每行一次 `pread`，线程数由 `TS_PLE_IO_THREADS` 决定）。它不在该列表中，设置它不起任何作用。
 
+旧 Gemma 4 模型已于 2026-11 移除（Gemma 4 在所有后端上运行于共享解码器运行时）；它的开关 `TS_GGML_FUSED_PLE`、
+`TS_GEMMA4_TP_FUSED_MOE`、`TS_BATCHED_FUSED_MOE`、`TS_GMTP_PROFILE` 与 `TS_MLX_LOCAL_KV_MATERIALIZE_INTERVAL` 现在会在启动时
+让服务端或 CLI 报错退出。
+
 | 环境变量 | 适用范围 | 功能影响 | 运行时 baseline | Sweep 值 | 默认 sweep |
 |---|---|---|---|---|---|
 | `KV_CACHE_DTYPE` | 除 DeepSeek V4 / V4.1 执行器之外的全部：它们的 cache 固定为 F16，由自己的注意力、gather 与压缩器内核直接读取，`q8_0` / `q4_0` 会在**加载时被拒绝**并给出原因（打开检查点之前抛 `NotSupportedException`），`f32` 会被告知并按 `f16` 报告 | KV cache 元素类型 | 自动（随模型对齐：模型权重低于 F32 时为 `f16`，否则为 `f32`） | `f32`, `f16`, `q8_0`（运行时还接受 `q4_0`，不参与 sweep） | 是 |
@@ -90,7 +103,7 @@ Qwen 3.5 / 3.6 / 3.8 家族与 Qwen 3.8 Flash Next 的直连 CUDA 引擎以及 N
 | `TS_DSV4_GEMV_BLOCK` | 直接 CUDA 引擎中 256 个以上输出的 F32/BF16 GEMV（MoE router） | `0` 保持每个输出一个 warp。默认：每个输出一个 256 线程的 block，各 warp 的和按顺序相加（BF16 与 F32 形式结果逐位一致）。Flash Next 的 512 x 2560 BF16 router，4 行：RTX 5090 上 12.1 -> 4.4 us（在其已移除的直连 CUDA 引擎上测得） | 开启 | - | 否 |
 | `TS_DSV4_SELECT_KEYS` | 直接 CUDA 引擎中不超过 512 个专家的 MoE top-k 选择（DeepSeek V4/V4.1 与 GLM 的非 hash 层） | `0` 保持浮点 argmax 的 warp 选择。默认：每个排序分数变成一个 64 位键（保序的分数位在上，专家编号的补码在下），每次选取是每步两次 shuffle 的键最大值，胜出的 lane 用树形归约重取自己的最佳值，lane k 保存第 k 个选择。选择与权重逐位相同。RTX 5090，Flash Next（512 个专家，top 10）在其已移除的直连 CUDA 引擎上，graph 捕获：每层 4.83 -> 3.11 us；长生成 4 行验证窗口 10.10 -> 10.03 ms，237-238 -> 240 tok/s，输出完全一致 | 开启 | - | 否 |
 | `TS_MOE_GATEUP_HALF` | 直接 CUDA 引擎中 decode 大小的专家 gate/up 投影 | `0` 保持每个 gate/up 行一个 warp。默认：每行 16 个 lane、每个 warp 两行（Q2_0 行按 32 值单元）。Qwen3.8 Flash Next 一个 decode 步的十个 Q2_0 专家（在其已移除的直连 CUDA 引擎上）：RTX 5090 上 22.7 -> 4.4 us；4 行窗口的 40 个 slot 44 -> 23 us | 开启 | - | 否 |
-| `TS_MOE_ROUTE_TAIL_SKIP` | 带主机专家的 MoE 层：共享运行时上各模型的加速器专家分层（`ggml_metal`、`ggml_cuda`、`cuda`）；解码步与验证窗口（最多 8 行） | Strata 的 route-tail skip（`STRATA_ROUTE_TAIL_SKIP=7`，其默认值）：在 decode 步或验证窗口中，窗口每一行都以该 0 起始排名或更低排名（7：Flash Next 10 个中的第 8 到第 10 个）路由到的缺失专家（没有显存槽位）既不由 CPU 计算也不等待；它的路由不贡献任何值，权重不重新归一化，因此回答成为近似结果。所有专家都驻留、至少 `TS_MOE_TAIL_SKIP_MAX_CACHED` 百分比的专家有槽位、或处理 prompt 时不启用。`0` 计算每条路由。在已移除的 Qwen 3.8 Flash Next 直连 CUDA 引擎上（2026-11 之前的 `--backend cuda`），RTX 5090、ISTA `Q2_0`、MTP，开启对比 `0`（同一构建、同一客户端）：长生成 153-188 对 140-175 tok/s，4K 128-176 对 119-144，16K 163-183 对 150-170；4K prompt 之后每个验证窗口交给 CPU 的专家 128-140 个对 185-242 个。 在 GGML 分层上，被跳过的专家也不读入窗口槽位：Flash Next、ISTA `Q2_0`、M5 Pro、DFlash2，交替的关/开测量：每次解码的窗口读取 88-114 -> 33，短对话 22.4-24.6 -> 23.5-25.9 tok/s，长生成均值 42.1 -> 43.4 tok/s。依用户 2026-11-08 的决定默认开启。 | `7` | 未注册 | 否 |
+| `TS_MOE_ROUTE_TAIL_SKIP` | 带主机专家的 MoE 层：共享运行时上各模型的加速器专家分层（`ggml_metal`、`ggml_cuda`、`cuda`）；解码步与验证窗口（最多 8 行） | Strata 的 route-tail skip（`STRATA_ROUTE_TAIL_SKIP=7`，其默认值）：在 decode 步或验证窗口中，窗口每一行都以该 0 起始排名或更低排名（7：Flash Next 10 个中的第 8 到第 10 个）路由到的缺失专家（没有显存槽位）既不由 CPU 计算也不等待；它的路由不贡献任何值，权重不重新归一化，因此回答成为近似结果。所有专家都驻留、至少 `TS_MOE_TAIL_SKIP_MAX_CACHED` 百分比的专家有槽位、处理 prompt 时（张量执行器的专家主机也一样：只在最多 8 行的步上启用），或对 Nemotron-H 的单投影 ReLU^2 专家（GGML 不为它们保留分层）不启用（在张量执行器上它曾让 Super VL 每个 token 的 22 条路由中有 15 条被略去：NLL 2.210，精确计算为 2.116）。`0` 计算每条路由。在已移除的 Qwen 3.8 Flash Next 直连 CUDA 引擎上（2026-11 之前的 `--backend cuda`），RTX 5090、ISTA `Q2_0`、MTP，开启对比 `0`（同一构建、同一客户端）：长生成 153-188 对 140-175 tok/s，4K 128-176 对 119-144，16K 163-183 对 150-170；4K prompt 之后每个验证窗口交给 CPU 的专家 128-140 个对 185-242 个。 在 GGML 分层上，被跳过的专家也不读入窗口槽位：Flash Next、ISTA `Q2_0`、M5 Pro、DFlash2，交替的关/开测量：每次解码的窗口读取 88-114 -> 33，短对话 22.4-24.6 -> 23.5-25.9 tok/s，长生成均值 42.1 -> 43.4 tok/s。依用户 2026-11-08 的决定默认开启。 | `7` | 未注册 | 否 |
 | `TS_MOE_TAIL_SKIP_MAX_CACHED` | 同上 | 至少这个百分比的路由专家拥有显存或分层槽位时关闭 route-tail skip（Strata 的规则：缓存缺失多时跳过才划算）。32 GB RTX 5090 上的 Flash Next ISTA `Q2_0` 驻留 69% | `90` | 未注册 | 否 |
 | `TS_Q4E_HC_Q8` | GGML 后端和 `--backend cuda` 上的 Qwen 3.8 Flash Next | `1` 把超连接混合器的 BF16 down/up 矩阵按 Q8_0 读取，加载时转换一次（Strata 的默认读取方式，`STRATA_HC_Q8`）：每个 token 从 1.26 GB 降到 0.67 GB。会改变数值（Strata：相对 BF16 的平均 KL 为 0.0007）。M5 Pro、ISTA Q2_0、普通 decode：22.8/16.3/23.1 提升到 24.1/16.8/24.5 tok/s（code/prose/list），4 个 prompt 中 3 个文本完全相同；Metal 的专家规划会计入这些 Q8_0 副本，因为它们与文件页面同时驻留。RTX 5090、`--backend cuda`（已移除的直连 CUDA 引擎）：94.6/65.6/97.3 提升到 106.0/70.4/109.1 tok/s。已把这些矩阵存为 Q8_0 的文件（Unsloth 的 UD 包）不受影响 | 关闭 | - | 否 |
 | `TS_METAL_MOE` | `ggml_metal` 上的 Qwen 3.8 Flash Next，专家分层（1-8 行的 decode 步或验证窗口） | 默认开启；`0` 让一层加速器分层持有的路由仍用 ggml-metal 的 MUL_MAT_ID。开启时每个 MoE seam 用 TensorSharp 的分组专家内核（移植自 Strata 的 MIT Metal 内核，`TensorSharp.GGML.Native/tsm/`）计算这些路由：每个不同槽位的 gate/up/down 行对窗口里路由到它的所有行只读一次，在 ggml-metal 自己的命令队列上编码。与 MUL_MAT_ID 相差 1e-6（相对），与双精度参考相差 2e-7。M5 Pro、ISTA `Q2_0`：4 行验证窗口 69.9 -> 59.8 ms，文本不变 | 开启 | - | 否 |
@@ -138,7 +151,9 @@ Qwen 3.5 / 3.6 / 3.8 家族与 Qwen 3.8 Flash Next 的直连 CUDA 引擎以及 N
 
 | 环境变量 | 适用范围 | 功能影响 | 运行时 baseline | Sweep 值 | 默认 sweep |
 |---|---|---|---|---|---|
-| `TS_PREFILL_CHUNK` | 在 GPT OSS、Qwen 3.5 / 3.6 family 长上下文功能上 sweep；运行时 Gemma 4、Nemotron-H 以及所有共享解码运行时家族（Mistral 3、Hunyuan Dense）也会读取 | 分块 prefill 大小 | 架构默认值 | `256`, `512`, `1024` | 是 |
+| `TS_PREFILL_CHUNK` | 在 GPT OSS、Qwen 3.5 / 3.6 family 长上下文功能上 sweep；运行时 Gemma 4、Nemotron-H 以及所有共享解码运行时家族（Mistral 3、Hunyuan Dense、GPT OSS，其滑动窗口环把一步限制在 512 行以内）也会读取 | 分块 prefill 大小 | 架构默认值 | `256`, `512`, `1024` | 是 |
+| `TS_PIPELINED_PROMPT` | 在 `ggml_cuda`、`ggml_vulkan` 和 `cuda` 上以本机 `--layer-split` 分段运行的共享解码运行时家族（无 `--tp`、无主机专家、无 LoRA、无跟随 prompt 的草稿层或 DFlash 环、无多媒体） | `0` 让长 prompt 的各分块逐段依次运行。默认：分块流水化，第 s 段处理第 k - s 块的同时第 s + 1 段处理第 k - s - 1 块，适用于引擎的单请求 prompt 步和 refill；结果与同样的分块依次运行逐位一致 | 启用 | 未注册 | 否 |
+| `TS_PIPELINED_CHUNK` | 同上 | 流水化 prompt 每个分块的行数；一步至少有两个分块才会流水化，单请求 prompt 能流水化的模型会请求 8,192 token 的步长（除非设置了 `TS_SCHED_SOLO_PREFILL_CHUNK`）。在 `ggml_cuda` 上，两块 RTX 2000 Ada 测过的每个模型中 256 都是 128-1,024 里最快的；直接 CUDA 在未设置时以它自己的单请求 prompt 步（最多 2,048 行）为分块，因为它对几百行的乘法与 2,048 行的耗时相近 | `256`；直接 CUDA：其 prompt 步 | 未注册 | 否 |
 | `TS_GGML_ASYNC_COMPUTE` | GGML 后端 | 异步 compute 提交 | `ggml_metal` 上启用（`0` 关闭），其他 GGML 后端关闭 | `0`, `1` | 是 |
 
 ## 多模态
@@ -210,21 +225,6 @@ TestMatrix 配置中 sweep。
 |---|---|---|---|---|---|
 | `DIFFUSION_STEPS` | DiffusionGemma Web UI | 服务端路径每个 block 的去噪步数 | `48` | 未注册 | 否 |
 | `DIFFUSION_MAX_BATCH` | DiffusionGemma Web UI | `DiffusionBatchScheduler` 的最大活跃请求数 | `2` | 未注册 | 否 |
-| `DIFFUSION_BATCHED_FORWARD` | DiffusionGemma | 真正批处理 canvas decode vs 按时间片执行融合单 canvas decode | 关闭 | 未注册 | 否 |
-| `DIFFUSION_NO_PKV` | DiffusionGemma | 关闭 prompt-KV 缓存（device-glue 后端与 `cpu`）：之后每次读取、每个去噪步都走统一的 `[prompt\|canvas]` 前向 | 关闭 | 未注册 | 否 |
-| `DIFFUSION_CPU_ATTN_FAST` | `cpu` 上的 DiffusionGemma | `1` 选择 FMA 注意力分块（硬件加速时用 Vector512）与向量化 softmax。默认内核精确复现旧的算术，因为最后一个比特的变化就可能翻转 128 选 8 的专家路由；在 Jev 与聊天的提示长度下，注意力只占一次前向的不到百分之一 | 关闭 | 未注册 | 否 |
-| `DIFFUSION_CPU_MOE_CHUNK` | `cpu` 上的 DiffusionGemma | 每次批量 MoE 处理的 token 数；限制按路由收集的暂存区大小（否则 4k token 的 prefill 要占约 1 GB 的路由行） | `512` | 未注册 | 否 |
-| `DIFFUSION_NO_SC` / `DIFFUSION_SC_TOPK` | DiffusionGemma | self-conditioning 开关与实验 top-K 截断 | 启用 / `32` | 未注册 | 否 |
-| `DIFFUSION_NO_FUSED_DECODE` / `DIFFUSION_NO_FUSED_LMHEAD_TAIL` | GGML 后端上的 DiffusionGemma | 关闭融合整模型 diffusion decode 或融合 lm-head tail | 关闭 | 未注册 | 否 |
-| `DIFFUSION_LMHEAD_BATCH_CAP_MB` | DiffusionGemma | 回退到按序列 lm-head 前的临时 logits 内存上限 | `300` | 未注册 | 否 |
-| `DIFFUSION_VRAM_HEADROOM_MB` | ggml_cuda 上的 DiffusionGemma | 预加载权重之外保留的 VRAM 余量（计算缓冲、device copy） | `2048` | 未注册 | 否 |
-| `DIFFUSION_DEVICE_COPY_BUDGET_MB` | ggml_cuda 上的 DiffusionGemma | 模型放不进 VRAM 时 device-copy 缓存的上限（prompt K/V、mask、激活） | `768` | 未注册 | 否 |
-| `DIFFUSION_SEGMENTED_DECODE` | ggml_cuda 上的 DiffusionGemma | 强制开启（`1`）/关闭（`0`）逐层融合 decode；模型放不进 VRAM 时自动启用 | 自动 | 未注册 | 否 |
-| `DIFFUSION_PIN_STREAMED` | ggml_cuda 上的 DiffusionGemma | 把流式（非常驻）权重复制到页锁定内存以 DMA 速度上传（消耗 RAM） | 关闭 | 未注册 | 否 |
-| `DIFFUSION_IMAGE_BIDIRECTIONAL` | DiffusionGemma 图像输入 | `0` 让图像 soft token 区间内的注意力在滑动窗口层上改为普通因果，而不是双向 | 启用 | 未注册 | 否 |
-| `DIFFUSION_FUSED_PREFILL_ATTN` | GGML 后端上的 DiffusionGemma | 融合的提示 prefill 注意力内核。在 `ggml_cuda` 上默认开启（`0` 恢复逐算子参考路径）；在其他 GGML 后端上用 `1` 显式启用。带图像的提示始终走逐算子掩码路径 | `ggml_cuda` 上启用，其余关闭 | 未注册 | 否 |
-| `DIFFUSION_NO_DEVICE_SAMPLE` / `DIFFUSION_DEVICE_SAMPLE_FORCE` | ggml_cuda 上的 DiffusionGemma | `1` 关闭设备端采样（在设备 logits 上完成 argmax、熵、采样与 self-conditioning top-K）；`FORCE=1` 在分段 decode 下也保持开启，否则那里会因实测更慢而跳过 | 模型放得进 VRAM 时启用设备端采样 | 未注册 | 否 |
-| `DIFFUSION_ASYNC_COMPUTE` | `ggml_metal` 上的 DiffusionGemma | `1` 保持异步计算开启。该模型会关掉它，因为 Metal 的延迟同步对"主机写入后接设备内核"没有屏障，会破坏逐算子 prefill 并丢失提示内容；强行打开是不安全的，只用于 A/B 这次同步的代价 | 关闭 | 未注册 | 否 |
 
 ## 矩阵外的 Qwen-Image-2.1 开关
 
@@ -232,31 +232,55 @@ TestMatrix 配置中 sweep。
 注册进 `EnvVarMatrix.All`。在纯 C# 的 `cpu` 后端上，未指定尺寸的请求使用 1 百万像素的自动面积（1024x1024，
 编辑时沿用第一张参考图的宽高比），而不是原生的 2048x2048；`ggml_cpu` 与 GPU 后端保持 2048x2048。实测数据与其余诊断开关见 [Qwen-Image-2.1 卡片](models/qwenimage21_zh-cn.md)。
 
+Qwen-Image-2.1 已于 2026-11 迁移到共享的扩散运行时，它所取代的两个 Transformer（原生整图前向与纯 C#
+Transformer）的开关随之移除。设置其中任何一个，服务端或 CLI 都会在启动时报错退出，并提示
+`<NAME> was removed: <advice> Unset it.`（见 `TensorSharp.Runtime/RemovedCliFlags.cs` 中的
+`RemovedEnvironmentVariables`）：
+
+- `TS_QWEN21_FLASH`、`TS_QWEN21_PAD_MASK`、`TS_QWEN21_CUDNN_ATTENTION`、`TS_QWEN21_CUBLAS_MATMUL`、
+  `TS_QWEN21_CUBLAS_MIN_ROWS`、`TS_QWEN21_GRAPH_REUSE`、`TS_QWEN21_GRAPH_TRACE`：Transformer 以运行时的计算图
+  程序运行，这些程序按后端选择内核（在 `ggml_cuda` 上与已移除的原生计算图相同：256 行起走 cuBLAS，注意力走
+  cuDNN），并保留编译好的执行计划。
+- `TS_QWEN21_PREFIX_CACHE`：前缀 KV 缓存始终开启；超过设备空闲内存一半的缓存会被自动拒绝，该请求每一步都
+  重新计算前缀。
+- `TS_QWEN21_PREFIX_CACHE_TYPE`：缓存保存注意力实际读取的类型（Metal 与 CUDA 上为 F16，其他为 F32），因此
+  缓存步与不缓存时相同；8 位存储（`q8_0`、`q8_0_v`）已移除。
+- `TS_QWEN21_PREFIX_CACHE_MAX_MIB`：没有替代（"最多使用空闲内存一半"的规则仍然有效）。
+- `TS_QWEN21_CPU_MATMUL`、`TS_QWEN21_CPU_GATHER_V`、`TS_QWEN21_CPU_DEPTH`、`TS_QWEN21_CPU_MLP_ROWS`、
+  `TS_QWEN21_CPU_ROUND_ACTIVATIONS`、`TS_QWEN21_CPU_GELU_FP16`、`TS_QWEN21_CPU_PROFILE`：`cpu` 后端在托管张量
+  执行器上运行 Transformer 的计算图程序；这些开关调节的纯 C# Transformer 已移除。
+- `TS_QWEN21_MEMORY`：运行会记录每个阶段的秒数与驻留计划（`[diffusion]` 日志行）；按阶段的进程内存报告没有
+  替代。
+
+为 Qwen-Image-2.1 的伴随组件（VAE、Qwen3-VL-8B 文本编码器及其视觉编码器）选择执行路径、或对它们做跟踪与计时的
+开关也已移除。每个组件保留原来的默认路径；设置其中任何一个，服务端或 CLI 同样会在启动时报错退出：
+
+- `TS_QWEN_VAE_GPU`、`TS_QWEN_VAE_FUSED`、`TS_QWEN21_VAE_FUSED`、`TS_QWEN21_VAE_ATTN`：VAE 在 `ggml_cuda` 与
+  `ggml_metal` 上运行整 VAE 计算图，在 `ggml_cpu` 与 `ggml_vulkan` 上在设备上逐卷积运行（Vulkan 从不使用整图），
+  在 `cpu` 上以托管代码（packed GEMM）运行。在 GGML 后端上，它的注意力总是走设备内核；只有设备调用失败时才
+  改用托管实现。
+- `TS_QWEN_VAE_CONV_TILE_BYTES`：设备卷积的 im2col 估计超过固定的 1 GiB 时，按水平条带拆分。
+- `TS_QWEN_VAE_FUSED_IM2COL_BUDGET`：整 VAE 计算图在临时缓冲不超过固定的 2 GiB 时把卷积展开为 im2col，超过时
+  改用直接卷积。
+- `TS_QWEN_TE_FUSED`：文本编码器在所有 GGML 后端上把整个主干作为一张计算图运行（只有这张图无法构建时才逐算子
+  运行），在 `cpu` 上逐算子运行。
+- `TS_QWEN_TE_CPU_MATMUL`：在 `cpu` 上，文本编码器的投影把激活量化到 8 位，并在多行整数 GEMM 上计算（i7-11800H
+  上 37 token 的默认提示用时 0.76-0.88 s，`f32` 选择的 packed F32 GEMM 为 1.8-1.9 s，`ggml_cpu` 约 1.4 s）；
+  F32 GEMM 已移除。
+- `TS_QWEN21_TE_PRESCALE`：文本编码器的融合主干直接相乘，不再预先缩放激活；旧的缩放方式已移除。
+- `TS_QWEN21_VISION_FUSED`：Qwen-Image 模式下的视觉编码器在 `ggml_cuda` 上走融合路径，在其他所有后端上走逐块
+  （主机端 erf）路径。
+- `TS_QWEN21_VAE_TRACE`、`TS_QWEN_VAE_PROFILE`、`TS_QWEN_VAE_POOL_TRACE`、`TS_QWEN_TE_TRACE_DIR`、
+  `TS_QWEN_TE_TRACE_LAYER`、`TS_QWEN_TE_PROFILE`：没有替代；运行的 `[diffusion]` 日志行仍报告每个阶段的秒数。
+
 | 环境变量 | 适用范围 | 功能影响 | 运行时 baseline | Sweep 值 | 默认 sweep |
 |---|---|---|---|---|---|
 | `TS_QWEN21_EDIT_NOISE` | Qwen-Image-2.1 编辑 | `references`（或不设置）：编辑的初始噪声取自由参考图（8 位像素的 SHA-256）决定的 Philox 流，因此在相同种子与尺寸下也不会从画出源图的那份噪声重新开始。`seed`：编辑改用该种子的文生图噪声（与 stable-diffusion.cpp 相同），用于噪声对齐的对比，每次这样的编辑都会打印一行。其他取值会使请求失败。文生图噪声在两种设置下相同 | `references` | 未注册 | 否 |
-| `TS_QWEN21_PREFIX_CACHE` | Qwen-Image-2.1 DiT | `0`（或 `false` / `off` / `no`）关闭前缀 KV 缓存：它在第一个去噪步保存文本与参考图像的 key / value，之后每一步复用 | 启用 | 未注册 | 否 |
-| `TS_QWEN21_PREFIX_CACHE_TYPE` | 同上 | 缓存前缀的存储类型：`auto`（注意力实际读取的类型，输出与不缓存时一致）、`f16`、`f32`、`q8_0` 或 `q8_0_v`（8 bit 设置会对保存的前缀做舍入）。即使缓存关闭，拼错的值也会报错 | `auto` | 未注册 | 否 |
-| `TS_QWEN21_PREFIX_CACHE_MAX_MIB` | 同上 | 单个缓存的上限（MiB），叠加在"缓存最多使用设备空闲内存一半"的规则之上。放不下的缓存会带警告被拒绝，该请求每一步都重新计算前缀 | 未设置 | 未注册 | 否 |
-| `TS_QWEN21_GRAPH_REUSE` | `ggml_cuda` / `ggml_metal` 上的 Qwen-Image-2.1 DiT | 在去噪步之间保留计算图，ggml-cuda 因此可以把它们捕获为 CUDA graph；`0` 为每次预测重建计算图。CPU 与 Vulkan 总是构建临时计算图 | 启用 | 未注册 | 否 |
-| `TS_QWEN21_FLASH` / `TS_QWEN21_PAD_MASK` | Qwen-Image-2.1 DiT | 诊断开关：`TS_QWEN21_FLASH=0` 关闭 flash attention；在 `ggml_cuda` 上，`TS_QWEN21_PAD_MASK=1` 恢复填充掩码注意力路径（其他后端忽略它） | 启用 / 关闭 | 未注册 | 否 |
-| `TS_QWEN21_CUBLAS_MATMUL` / `TS_QWEN21_CUDNN_ATTENTION` | `ggml_cuda` 上的 Qwen-Image-2.1 DiT | `TS_QWEN21_CUBLAS_MATMUL=0` 让宽的 Q4_K / Q6_K 投影留在 ggml 的 MMQ 内核，而不用 cuBLAS BF16 GEMM（需要 sm_80 或更新；`TS_QWEN21_CUBLAS_MIN_ROWS` 为 token 阈值，默认 256）。`TS_QWEN21_CUDNN_ATTENTION=0` 让无掩码注意力留在 ggml 的 flash attention 内核，而不用 cuDNN 的融合 SDPA | 启用 / 启用 | 未注册 | 否 |
-| `TS_QWEN21_VAE_FUSED` | Qwen-Image-2.1 VAE | 整 VAE 计算图，CUDA 与 Metal 上默认使用。`0` 选择逐卷积路径；`1` 在其他 GGML 后端上强制使用，但 Vulkan 除外，那里会被忽略并给出警告 | CUDA / Metal 上启用 | 未注册 | 否 |
-| `TS_QWEN21_VISION_FUSED` | `ggml_cuda` 上的 Qwen-Image-2.1 视觉编码器 | `0` 恢复此前的逐块视觉路径，用于 A/B | 启用 | 未注册 | 否 |
-| `TS_QWEN21_CPU_MATMUL` | `cpu` 上的 Qwen-Image-2.1 DiT | 不设置（或为 `q8`）时，量化投影像 ggml-cpu 那样把激活量化成 Q8_K / Q8_0，并在 `ManagedQuantizedOps` 的多行整数 GEMM 上计算：有了这些内核它是更快的路径（带缓存的单步在 256x256 时 4.0 s 对 7.2-9.0 s，512x512 时 17.6-21.7 s 对 29-38 s），图像也更接近 ggml_cpu（512x512、Pruna 5 步 LoRA：PSNR 32.9 dB 对 31.4）。`f32`（之前的默认值）改用 F32 激活乘以反量化的权重分块：更慢，但数值更稳定——输入 latent 相对变化 1e-6 时，整数流水线的速度场变化约 2.5e-2（相对 L2，ggml-cpu 自己约 1e-2），F32 的只变化约 1e-5 | 整数（Q8）激活 | 未注册 | 否 |
-| `TS_QWEN21_CPU_PROFILE` | 同上 | `1` 每次前向打印一行各阶段耗时 | 关闭 | 未注册 | 否 |
-| `TS_QWEN21_CPU_GATHER_V` / `TS_QWEN21_CPU_MLP_ROWS` / `TS_QWEN21_CPU_DEPTH` | 同上（调优） | 注意力从按头排列的副本读取每个头的 value（`0` 直接读取按 token 排列的 V）；MLP 每块的行数，用来限制其 `[rows, 2 * ff]` 激活的大小；dot 分块一趟的深度（16 的倍数） | 启用 / `1024` / `1024` | 未注册 | 否 |
-| `TS_QWEN21_CPU_GELU_FP16` / `TS_QWEN21_CPU_ROUND_ACTIVATIONS` | 同上（对齐用） | 为 A/B 对比复现 ggml-cpu 的舍入：它的 F16 GELU 表，以及输入 F16/BF16 `img_in` / `txt_in` 权重前按 BF16 舍入。默认是 F32 的 tanh GELU（与 CUDA、Metal 的算法相同）和 F32 输入 | 关闭 / 关闭 | 未注册 | 否 |
-| `TS_QWEN_VAE_PROFILE` | `cpu` 上的 Qwen-Image-2.1 VAE | `1` 打印一次编码或解码中各类算子（conv、norm、add、attention、resample、权重打包）的耗时 | 关闭 | 未注册 | 否 |
 | `TS_QWEN_IMAGE_CPU_MEMORY_CHECK` | `cpu` 上的 Qwen-Image-2.1 | 在开始任何工作之前，估计峰值（VAE 解码：每个输出像素 2304 字节再加约 1.8 GiB；去噪：每个 token 128 KiB 再加 2.5 GiB 与映射的 Transformer）超过机器内存的尺寸会被拒绝，并给出能放下的最大方形尺寸；只超过当前空闲内存的尺寸会得到一条警告。`0` 跳过拒绝 | 启用 | 未注册 | 否 |
 | `TS_CPU_GEMM_THREADS` | `cpu` 上的 Qwen-Image-2.1 VAE | 托管 VAE 专用线程池的宽度。默认每个逻辑 CPU 一个线程：卷积受 FMA 限制，每核两个 SMT 线程能让唯一的 512 位 FMA 端口更忙（512x512 解码 7.9 -> 7.0 s）。文本编码器与视觉塔仍在共享池上，那里多出的自旋线程得不偿失。`TS_CPU_POOL=0` 时 VAE 改用宽度上限为此值的 `Parallel.For`，不再使用专用池 | 逻辑 CPU 数，最多 64（限制在 1-512） | 未注册 | 否 |
-| `TS_CPU_GEMM_KC` / `TS_CPU_GEMM_NT` | `cpu` 上的 Qwen-Image packed GEMM（VAE、文本编码器、视觉塔） | packed GEMM 的 K 分块与 N 分块，仅用于调优；结果与它们无关 | `256` / `256`（限制在 16-4096 / 32-2048） | 未注册 | 否 |
-| `TS_QWEN_TE_CPU_MATMUL` | `cpu` 上的 Qwen-Image-2.1 文本编码器（Qwen3-VL-8B） | 不设置时，投影像 ggml-cpu 那样把激活量化到 8 位，并在多行整数 GEMM 上计算：37 token 的默认提示用时 0.76-0.88 s，packed F32 GEMM 为 1.8-1.9 s（ggml_cpu 约 1.4 s）。`f32` 改用反量化权重分块上的 packed F32 GEMM（激活为精确的 F32：每个投影与双精度参照相差约 1e-6，8 位路径约 4e-3）。 | 整数（Q8）激活 | 未注册 | 否 |
-| `TS_QWEN_TE_PROFILE` | 同上 | `1` 每次前向打印逐算子路径的耗时拆分（linear / attention / norm） | 关闭 | 未注册 | 否 |
+| `TS_CPU_GEMM_KC` / `TS_CPU_GEMM_NT` | `cpu` 上的 Qwen-Image packed GEMM（VAE、视觉塔） | packed GEMM 的 K 分块与 N 分块，仅用于调优；结果与它们无关 | `256` / `256`（限制在 16-4096 / 32-2048） | 未注册 | 否 |
 
-在 `cpu` 上，上述前缀 KV 缓存设置作用于托管缓存，它位于主机内存中："空闲内存"指未被使用的物理内存。
-只对 GGML 有效的开关（`TS_QWEN21_GRAPH_REUSE`、`TS_QWEN21_FLASH`、`TS_QWEN21_PAD_MASK`、
-`TS_QWEN21_VAE_FUSED`、`TS_QWEN21_VISION_FUSED`）在那里不起作用。
+在 `cpu` 上，前缀 KV 缓存是位于主机内存中的托管缓存，它最多可占一半的"空闲内存"指未被使用的物理内存。
 
 ## 矩阵外的 MiniMax-H3-Image 开关
 
@@ -266,7 +290,7 @@ MiniMax-H3-Image 运行在共享扩散运行时上，其驻留计划、VAE 程�
 | 环境变量 | 适用范围 | 功能影响 | 运行时基线 | 扫描值 | 默认扫描 |
 |---|---|---|---|---|---|
 | `TS_VIDEO_TEXT_ENCODER` / `TS_VIDEO_VAE` / `TS_VIDEO_TOKENIZER` | MiniMax-H3-Image（以及 MiniMax-H3） | 文本编码器 GGUF、图像 VAE，以及存放 `vocab.json`、`merges.txt` 和 `tokenizer_config.json` 的文件夹，与 `--video-text-encoder`、`--video-vae` 的设置相同；TensorAgent 根据其目录条目发布这些变量 | 按文件名在去噪器旁（及其上一级文件夹）查找 | 未注册 | 否 |
-| `TS_DIFFUSION_PRODUCTS` | `ggml_cuda` 上走 cuBLAS 的扩散模型宽矩阵乘：MiniMax-H3-Image 与 MiniMax-H3 的 DiT（BF16 权重，以及走同一路径的 Q4_K 投影）、VAE 解码器的 F16 投影、Qwen-Image 2.1 的 Q4_K 乘法 | 由 `--diffusion-products`（配置键 `diffusion-products`）设置、原生乘法读取。`int8` 在每次调用时把 DiT 的每个权重行和每个 token 舍入为 int8，并在 int8 张量核上相乘：H100 上 16 MP 快 17%（bf16），A40 上 Q4_K_M 每步少 13-16%，与 bf16 图片相差 17.5-19.8 dB；`int8-all` 对 VAE 解码器的 F16 投影也这样做。未知取值在加载模型前即报配置错误。它取代 **`TS_H3_INT8_MATMUL`**，后者已移除（阶段 S10，决策 D4）：设置了它两个主机都会拒绝启动并给出该选项（`1` 即 `int8`，`all` 即 `int8-all`；单独的 `vae` 没有替代） | `bf16`（未设置：使用权重自身的乘法） | 未注册 | 否 |
+| `TS_DIFFUSION_PRODUCTS` | `ggml_cuda` 上走 cuBLAS 的扩散模型宽矩阵乘：MiniMax-H3-Image 与 MiniMax-H3 的 DiT（BF16 权重，以及走同一路径的 Q4_K 投影）、VAE 解码器的 F16 投影、Qwen-Image 2.1 的 Q4_K 乘法；`ggml_metal` 上同样这些 DiT 中 Q4_K、Q5_K、Q6_K、Q8_0 与 BF16 权重的乘法（M5 级 GPU） | 由 `--diffusion-products`（配置键 `diffusion-products`）设置、原生乘法读取。`int8` 把 DiT 的每个权重行和每个 token 舍入为 int8，并在 int8 张量核上相乘：H100 上 16 MP 快 17%（bf16），A40 上 Q4_K_M 每步少 13-16%，与 bf16 图片相差 17.5-19.8 dB；M5 Pro 上以 Metal 4 张量 API 做同样的算术（59-61 TOPS，ggml-metal 为 20-24 TFLOP/s），MiniMax-H3-Image 2048x2048 每步少 45%，pDMD 编辑每步少 31-34%，Qwen-Image 2.1 Turbo 每步少 21%（docs/models/minimax-h3-image_zh-cn.md）；`int8-all` 对 VAE 解码器的 F16 投影也这样做（仅 `ggml_cuda`）。未知取值在加载模型前即报配置错误。它取代 **`TS_H3_INT8_MATMUL`**，后者已移除（阶段 S10，决策 D4）：设置了它两个主机都会拒绝启动并给出该选项（`1` 即 `int8`，`all` 即 `int8-all`；单独的 `vae` 没有替代） | `bf16`（未设置：使用权重自身的乘法） | 未注册 | 否 |
 | `TS_H3_TE_GROUP` | MiniMax-H3 文本编码器主干（两个模型） | `N` 每次运行 N 层主干，并丢弃每组的设备副本（条件结果逐位一致）。MiniMax-H3-Image 在 20 GB 显卡上已不再需要它：流水线会在去噪前释放整个编码器 | 关闭（一次调用） | 未注册 | 否 |
 | `TS_H3_IMAGE_VAE_BATCH` | 已移除（阶段 S10） | 早先原生 MiniMax-H3-Image 解码器每次调用的图块数；解码器与该变量已随旧模型一起删除（运行时的 VAE 程序自行确定图的大小，每次一行、最多 64 个图块）。设置了它两个主机都会拒绝启动（`RemovedCliFlags`） | - | 未注册 | 否 |
 
@@ -275,11 +299,11 @@ MiniMax-H3-Image 运行在共享扩散运行时上，其驻留计划、VAE 程�
 这些变量控制 `TensorSharp.Cli` 与 `TensorSharp.Server` 中可选的投机解码路径
 （Qwen 3.6、Qwen 3.8 27B、GLM 5.2 与 GLM-5.3 内嵌的 NextN 块；Gemma 4 独立的 `gemma4-assistant`
 草稿 GGUF；Qwen 3.8 Flash Next 的共享 MTP 头 GGUF；DeepSeek V4 DSpark，以及用于 Muse-Glimmer 与
-Qwen 3.5 家族的 DFlash / DFlash2 块级草稿器；实验性的 DeepSeek V4.1 DSpark 路径，训练模型已在 `ggml_cuda` 双 GPU 按层切分下通过初步文本/图像 HTTP 检查；尚不构成通用质量或吞吐验证；
+Qwen 3.5 家族的 DFlash / DFlash2 块级草稿器；gpt-oss-20b DFlash 草稿器；实验性的 DeepSeek V4.1 DSpark 路径，训练模型已在 `ggml_cuda` 双 GPU 按层切分下通过初步文本/图像 HTTP 检查；尚不构成通用质量或吞吐验证；
 以及无需权重的 n-gram 投机器）。投机仅对单序列（无并发）请求生效，且只在模型声明有收益时启用，这由各
 模型自己决定：Qwen 3.5/3.6/3.8 与 GLM 5.2 / GLM-5.3 在所有后端上，GLM-5.3-Flash（仅 n-gram）在其 KDA
-回滚可用时，Gemma 4 在 ggml 后端与 `cuda` 上，Qwen 3.8 Flash Next 在其可加载的所有后端上，Muse-Glimmer 在所有后端上，DeepSeek V4 / V4.1 只在加载了各自草稿器时。Nemotron-H
-拒绝一切投机器，GPT OSS、Mistral 3 与 Hunyuan Dense 没有投机主干，连 n-gram 也不会运行。
+回滚可用时，Gemma 4 在 ggml 后端与 `cuda` 上，Qwen 3.8 Flash Next 在其可加载的所有后端上，Muse-Glimmer 在所有后端上，DeepSeek V4 / V4.1 只在加载了各自草稿器时，Nemotron-H
+在所有后端上（n-gram 与 Nemotron 3.5 MTP 头），GPT OSS 在所有后端上（n-gram 与 gpt-oss-20b DFlash 草稿器）。Mistral 3 与 Hunyuan Dense 没有投机主干，连 n-gram 也不会运行。
 它们未注册在 `EnvVarMatrix.All` 中，也不在默认 TestMatrix 配置里扫描——矩阵特性目录目前
 没有投机解码特性，请用显式运行来验证这些变量。
 
@@ -295,7 +319,7 @@ Qwen 3.5 家族的 DFlash / DFlash2 块级草稿器；实验性的 DeepSeek V4.1
 | `TS_SPEC_TYPE` | 同上全部 | 投机算法：`auto` \| `draft-head` \| `block` \| `ngram` | `auto` | 未注册 | 否 |
 | `TS_SPEC_DRAFT` | 同上全部 | 每个投机步最多起草的 token 数（1-64） | `8` | 未注册 | 否 |
 | `TS_SPEC_PMIN` | 同上全部 | 草稿置信度门限；含义随算法而定 | 按算法（`0.15` / `0.35` / `0`） | 未注册 | 否 |
-| `TS_SPEC_DRAFT_MODEL` | 草稿器以独立 GGUF 发布的模型（CLI + 服务端） | 独立草稿器的路径，按文件的架构识别：Gemma 4 的 `gemma4-assistant`、Qwen 3.8 Flash Next 的共享 MTP 头、DeepSeek V4 DSpark（或实验性的 V4.1 `deepseek41-dspark`）草稿器，DFlash / DFlash2 草稿器（Muse-Glimmer、Qwen 3.5 家族），或 MiniMax-M3.1 的 DSpark `dflash` 草稿器（只由其原生执行器在按层切分时加载）。由 `--draft-model` 设置，且除非给出 `--no-spec`，它本身就会启用投机 | 无 | 未注册 | 否 |
+| `TS_SPEC_DRAFT_MODEL` | 草稿器以独立 GGUF 发布的模型（CLI + 服务端） | 独立草稿器的路径，按文件的架构识别：Gemma 4 的 `gemma4-assistant`、Qwen 3.8 Flash Next 的共享 MTP 头、DeepSeek V4 DSpark（或实验性的 V4.1 `deepseek41-dspark`）草稿器，DFlash / DFlash2 草稿器（Muse-Glimmer、Qwen 3.5 家族、GPT-OSS），或 MiniMax-M3.1 的 DSpark `dflash` 草稿器（只由其原生执行器在按层切分时加载）。由 `--draft-model` 设置，且除非给出 `--no-spec`，它本身就会启用投机 | 无 | 未注册 | 否 |
 
 这些开关背后的设计——把模型架构、投机算法与投机器权重拆成三层——记录在
 [Speculative Decoding in TensorSharp](speculative_decoding.md)（英文）。
@@ -324,12 +348,12 @@ ggml_cuda 延迟注入读取它。批处理投机步在草稿模型以图程序�
 | `TS_BATCHED_SPEC_LOG` | 批量推测解码 | `1` 打印每个批量步骤保留的 token 数以及草稿 / 验证 / 提交 / 草稿模型提交的毫秒数（`[batched-spec]`） | 关 | 未注册 | 否 |
 | `TS_SCHED_STEP_LOG` | 连续批处理执行器 | `1` 每步打印一行：距上一步的空闲间隔、服务路径耗时毫秒数，以及每个序列的预填充/解码 token 数（`[step]`） | 关 | 未注册 | 否 |
 | `TS_SCHED_PARALLEL_SAMPLE` | 连续批处理执行器 | `0` 让批量解码步骤逐行依次采样。开启时，四行及以上的步骤并行采样各行，每个序列用自己的采样器（自己的随机数生成器和缓冲区），因此抽样结果不变；在 Qwen 248K 词表上做一次全词表 top-k，每行在主机上约 0.3 ms | 开 | 未注册 | 否 |
-| `TS_SCHED_PIPELINE_DECODE` | 连续批处理执行器，能同时保持两个解码组在途的模型（`IPipelinedBatchedDecode`；自 Qwen 3.8 Flash Next 直连 CUDA 引擎移除后，代码中没有模型实现它） | `0` 让每一步的序列作为一个批量步骤解码。开启时，只含两个或更多解码序列的步骤把它们分成两组，每组的步骤发出后不等待：其 logits 在该组下一步采样时才读取，因此第一块 GPU 运行一组的层时，最后一块 GPU 运行另一组的层。每个序列在解码期间保持所在的组；含 prompt 分块、推测解码或其他工作的步骤会先完成在途的组。两块 H100 NVL、Q8_0、贪心，在那个已移除的引擎上：4 / 8 / 16 路 327 / 457 / 582 tok/s，对比 236 / 309 / 377；生成的 token 相同 | 开 | 未注册 | 否 |
+| `TS_SCHED_PIPELINE_DECODE` | 已移除 | 原为 `0` 表示把层切分模型的两个在途解码组作为一个批次解码（`IPipelinedBatchedDecode`；自 Qwen 3.8 Flash Next 直连 CUDA 引擎移除后没有模型实现它）。现在设置它会使主机带着建议停止启动 | — | 未注册 | 否 |
 | `TS_GPU_LOCK_YIELD_MS` | 连续批处理执行器 | 当请求线程已在等待模型 GPU 锁（提示的媒体准备）时，执行步骤在自己获取该锁之前最多等待的毫秒数；`0` 表示步骤优先获取 | `100` | 未注册 | 否 |
 | `TS_PREFIX_ASYNC_SAVE` | 前缀检查点持久化 | `0` 在引擎工作线程上写共享前缀检查点文件（导出、写入并 fsync），而不是在后台写；后台保存需要 32 GB 主机内存 | 开 | 未注册 | 否 |
 | `TS_SCHED_PREFILL_FCFS` | 连续批处理调度器 | `1` 在没有解码进行时按先到先得把步骤预算分给提示，而不是平均分配 | 关 | 未注册 | 否 |
-| `TS_SCHED_MIXED_PREFILL_TOKENS` / `TS_SCHED_MIXED_PREFILL_FCFS` | 连续批处理调度器 | 同时有解码的步骤里所有预填充序列合计可携带的提示 token 数（`0`：只受每序列分块上限约束）；FCFS 把这份预算留给最早的提示。变量未设置时模型可自行给出上限（`IMixedStepPrefillTarget`；已移除的 Qwen 3.5 / 3.8 直连 CUDA 引擎给出 `1024`，现在代码中没有模型给出上限） | 模型给出的上限，否则无 / 关 | 未注册 | 否 |
-| `TS_SCHED_MIXED_STEP` | 连续批处理执行器，能把一步的提示分块并入批量投机验证的模型（`IMixedStepPrefillTarget`；自 Qwen 3.5 / 3.8 直连 CUDA 引擎移除后代码中没有） | `0` 把同一步的提示分块与批量投机验证分成两次前向，而不是一次混合前向 | 开 | 未注册 | 否 |
+| `TS_SCHED_MIXED_PREFILL_TOKENS` / `TS_SCHED_MIXED_PREFILL_FCFS` | 连续批处理调度器 | 同时有解码的步骤里所有预填充序列合计可携带的提示 token 数（`0`：只受每序列分块上限约束）；FCFS 把这份预算留给最早的提示。 | 无 / 关 | 未注册 | 否 |
+| `TS_SCHED_MIXED_STEP` | 已移除 | 原为 `0` 表示不把一步的提示分块并入批量投机验证（`IMixedStepPrefillTarget`；自 Qwen 3.5 / 3.8 直连 CUDA 引擎移除后没有模型实现它）。现在设置它会使主机带着建议停止启动；`TS_SCHED_MIXED_PREFILL_TOKENS` 仍然限制混合步骤的提示 token 数 | — | 未注册 | 否 |
 | `TS_QWEN_VISION_MERGED` | Qwen 3.5 / 3.8 视觉编码器 | `0` 在融合编码器图之后以独立算子运行 post-LN 空间合并器，而不是放在图内（两者结果逐位一致） | 开 | 未注册 | 否 |
 | `TS_QWEN_VISION_F16` | Qwen 3.5 / 3.8 视觉编码器（CUDA） | `1` 让合并编码器使用 F16 线性权重（F32 累加）：常驻权重内存减半，相对 F32 的相对 L2 约 0.002-0.003，未测得加速 | 关 | 未注册 | 否 |
 | `TS_QWEN_VISION_DUMP` | Qwen 3.5 / 3.8 视觉编码器 | 将每张图像的投影嵌入（int32 个数 + float32 值）写入该目录，供 `eng/validation/compare-vision-embeddings.py` 比较 | 未设置 | 未注册 | 否 |
@@ -486,7 +510,6 @@ V4.1 的服务路径是一套原生 `ggml_cuda` 计算图，另有 `ggml_cpu` �
 | `TS_GGML_TP_FUSED_MATMUL` | 已移除 | 原为 `1` 表示由单个线程提交两个 rank 的线性层（从不是默认值；在 Qwen 3.5 35B 上实测慢 2.3×）。现在设置它会使主机带着建议退出 | — | 已移除（硬错误） | 否 |
 | `TS_GGML_TP_DEVICE_AR_THRESHOLD` | 本地 TP，GGML 后端 | 超过该元素数量时 AllReduce 走设备集合通信，否则在主机内存中归约 | `262144` | 未注册 | 否 |
 | `TS_GGML_F32_RESIDENT` | GGML 后端 | `0` 表示每次调用重新绑定 F32 线性层权重，而不是常驻设备（诊断用） | 开启（常驻设备） | 未注册 | 否 |
-| `TS_GEMMA4_TP_FUSED_MOE` | GGML 上 TP 下的 Gemma 4 MoE | `0` 表示从融合的整模 MoE 主干（专家内部 Megatron 切分）回退到逐算子的整专家路径 | 开启（融合主干） | 未注册 | 否 |
 | `TS_GLM_TP_SHARD` | GGML 上 TP 下的 GLM 5.x | 切分哪一半：`1` 注意力头，`2` 路由专家，`3` 两者都切。路由专家是在每个专家内部按行切分，而不是按专家 id 分配，因为 `ggml_mul_mat_id` 要求同一 token 选中的专家 id 互不相同 | `3`（两者） | `1`, `2`, `3` | 否 |
 | `TS_GLM_TP_OVERSUBSCRIBE` | GGML 上 TP 下的 GLM 5.x | `1` 允许多个 rank 共享一张 GPU，用于在单卡机器上验证切分的正确性 | `0`（一 rank 一卡） | `0`, `1` | 否 |
 | `TS_Q80_PAIR_SWAP` | 直连 `cuda` 后端的 Q8_0 成对矩阵向量乘（`CudaKernels`），sm_80 及以上 | `0` 不做打包，成对矩阵向量乘保留基于 GGUF 布局的三个核。开启时，成对核处理的每个稠密 Q8_0 权重在加载时得到一份打包副本（再占一份权重大小），调优可以为其选用交换操作数的张量核，结果逐位相同：在 H100 NVL 上 8 行时比其他核快 1.1-2.0 倍。这些数字测于调用该成对核的、已移除的 Qwen 3.8 Flash Next 直连 CUDA 引擎（两块 H100 NVL 中最后一块上约 2.4 GB 打包副本）。 |
@@ -593,6 +616,7 @@ TestMatrix 配置中 sweep。
 | `TENSORSHARP_CUDA_DEVICE_BUDGET_MB` | 直连 `cuda` 后端 | 分配器与模型容量检查可使用的显存（MB）：其总量至多为该值，空闲量至多为该值减去整个设备的已用量（NVML 能识别该设备时取 NVML 的读数，否则取 cuMemGetInfo 的）。池的大块缓存预算、模型的预留余量（1/32，至少 1 GB）以及每次 slot、检查点和拷贝的容量检查都由它推出。会超出该值的分配会先交还缓存的大块、缓存的小块，再交还该设备上模型可释放的内存（与遇到显存不足错误时相同）；仍不够时照常分配。未设置时自动读取独占显存：NVML（nvml.dll / libnvidia-ml.so.1，存在时才加载）约束 cuMemGetInfo——在 Windows（WDDM）上后者的总量包含共享系统内存，空闲量只计调用进程自己；在 Windows 上，会超出独占显存的分配也会这样先交还内存，而不是溢出到共享内存（已无可交还时警告一次）。在 Linux 上，除非设置了该值，这一保护不启用：那里设备满时分配会直接失败，显存不足回收流程照旧运行。缺少 NVML（Windows 上会有警告）或设备与其他进程共用时，可设为略低于独占显存；这是唯一的写法（没有 CLI 或服务器参数） | 未设置（设备的独占显存） | 未注册 | 否 |
 | `TENSORSHARP_CUDA_NVML` | 直连 `cuda` 后端 | `0` 不加载 NVML：容量检查只读取 cuMemGetInfo（设置了 `TENSORSHARP_CUDA_DEVICE_BUDGET_MB` 时再受其约束） | 未设置（存在 NVML 时使用） | 未注册 | 否 |
 | `TS_CUDA_PROFILE` | 直连 `cuda` 后端 | 退出时打印 CPU 回退算子与主机↔设备同步计数（`1`），含调用点归因（`2`） | 关闭 | 未注册 | 否 |
+| 无：仅 `--nvfp4-prompt-activations fp4\|q8` | CC 12.x GPU 上的 NVFP4 模型：`--backend cuda`（每个模型族）与 `ggml_cuda`（共享解码运行时上的模型族），CLI 与服务器 | prompt 行 NVFP4 矩阵乘的激活：`fp4` 在 FP4 Tensor Core 上以 W4A4 运行，`q8` 以 8 位激活按 W4A8 运行（与 decode 行相同）。每个模型在加载时读取；其他情况下 `q8` 会记录它不起作用。若设置了 ggml 自己的 `GGML_CUDA_MMQ_PREC`（`q4` / `q8`），它会在 `ggml_cuda` 上对整个进程覆盖这一选择 | `fp4` | 未注册 | 否 |
 
 ## 矩阵外的知识库配置
 

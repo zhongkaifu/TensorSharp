@@ -46,6 +46,28 @@ namespace TensorSharp.Models
         private static readonly int MlxEvalEveryNLayers = ResolvePositiveEnv("TS_MLX_EVAL_EVERY_N_LAYERS", 4);
         private static readonly int PrefillChunkTokens = ResolvePositiveEnv("TS_PREFILL_CHUNK", 2048);
 
+        /// <summary>Rows of a pipelined prompt's chunks over whole-layer stages (StandardDecoderModel.PipelinedPrompt.cs): a
+        /// wavefront takes its longest stage's chunk, and the engine's lone prompt steps are at most 4,096 rows
+        /// (TS_SCHED_MAX_BATCHED_TOKENS), so the stages fill and drain once a step. A 5,131-token prompt over two ggml_cuda
+        /// stages on two RTX 2000 Ada: 1.86 s in 256-row chunks, 2.17 s in 384, 1.98 s in 512, 2.20 s in 768 and 2.25 s in
+        /// 1,024 (Qwen3.5-9B Q8_0; 3.07 s one after another); 256 rows were also the fastest for Nemotron-H-8B, Qwen3.8-27B
+        /// and Mistral-Small-3.1-24B.</summary>
+        private static readonly int PipelinedChunkTokensDefault = ResolvePositiveEnv("TS_PIPELINED_CHUNK", 256);
+
+        /// <summary>Tests: the rows of a long prompt's chunks, pipelined or not (<c>TS_PREFILL_CHUNK</c>, 2,048, and
+        /// <c>TS_PIPELINED_CHUNK</c>, 256, otherwise), so a short prompt spans several.</summary>
+        internal int? PromptChunkTokensForTests { get; set; }
+
+        private int PromptChunkTokens => PromptChunkTokensForTests ?? PrefillChunkTokens;
+
+        private static readonly bool PipelinedChunkChosen = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TS_PIPELINED_CHUNK"));
+
+        /// <summary>The rows of a pipelined prompt's chunks: on direct CUDA its lone prompt step (the activations the device's room
+        /// holds, at most 2,048 rows: its products of prompt rows cost about the same at any rows, so 256-row chunks were slower
+        /// than no pipeline, Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5 s), elsewhere <c>TS_PIPELINED_CHUNK</c> (256).</summary>
+        private int PipelinedChunkTokens => PromptChunkTokensForTests
+            ?? (_backend == BackendType.Cuda && !PipelinedChunkChosen ? CudaPipelinedChunkRows : PipelinedChunkTokensDefault);
+
         private readonly int _requestedTensorParallel;
         private readonly int _requestedStages;
 
@@ -61,16 +83,25 @@ namespace TensorSharp.Models
         private int _localKvHeads;
         private readonly ConcurrentDictionary<(Tensor Weight, int Device), Tensor> _replicas = new();
 
+        /// <summary>The whole-layer stage whose device is active (<see cref="EnterStage"/>): a stage's graphs read the model's
+        /// replicated weights from that device.</summary>
+        private int _activeStage;
+
         /// <param name="tpDegree">T, the tensor-parallel degree of every stage.</param>
         /// <param name="tpGroup">A caller-supplied device group: a distributed TP group, a
         /// multi-node layer-split group, or (tests) a simulated group of T x P devices.</param>
         /// <param name="layerSplitDegree">P, the number of whole-layer stages.</param>
         protected StandardDecoderModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
             int layerSplitDegree)
+            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, null) { }
+
+        private protected StandardDecoderModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
+            int layerSplitDegree, GgufFile mappedCheckpoint)
             : base(ggufPath, backend,
                 BaseTensorParallel(tpDegree, tpGroup, layerSplitDegree),
                 tpGroup,
-                tpGroup is ILayerSplitGroup ? 1 : IsHybrid(tpDegree, tpGroup, layerSplitDegree) ? 1 : layerSplitDegree)
+                tpGroup is ILayerSplitGroup ? 1 : IsHybrid(tpDegree, tpGroup, layerSplitDegree) ? 1 : layerSplitDegree,
+                openGguf: true, mappedCheckpoint: mappedCheckpoint)
         {
             _requestedStages = tpGroup is ILayerSplitGroup ? 1 : Math.Max(1, layerSplitDegree);
             _requestedTensorParallel = tpGroup is ILayerSplitGroup layers
@@ -83,6 +114,9 @@ namespace TensorSharp.Models
         /// <summary>A node of a multi-node pipeline may run its own number of stages, each a tensor-parallel group of
         /// its own size: the plan follows the nodes' agreed topology and each node runs its layers on its local mesh.</summary>
         protected override bool RunsMixedNodeShapes => true;
+
+        /// <summary>The runtime's graphs (GraphStep) and per-op products apply the model's NVFP4 prompt activations.</summary>
+        protected override bool AppliesNvfp4PromptActivationsOnGgml => true;
 
         private static bool IsHybrid(int tp, ITensorParallelGroup group, int stages)
             => group is not ILayerSplitGroup && stages > 1 && (tp > 1 || group != null);
@@ -131,6 +165,156 @@ namespace TensorSharp.Models
         /// <summary>Decoder layers plus draft layers: what weights, fusion, routing and caches cover.</summary>
         private int TotalLayers => Config.NumLayers + DraftLayerCount;
 
+        // ---------------------------------------------------------------- per-layer attention geometry
+
+        /// <summary>
+        /// The key head width of attention layer <paramref name="layer"/>: the width <see cref="InitializeDecoder"/> was given
+        /// (the default), or a layer's own where a family's layers differ (Gemma 4: 256-wide sliding-window heads, 512-wide
+        /// global ones). Read once, while the decoder initializes; draft layers keep the default. A family whose layers differ
+        /// runs only as graphs (<see cref="RequiresGraphs"/>): the per-op layers take one width.
+        /// </summary>
+        protected virtual int LayerKeyDim(int layer) => _keyDim;
+
+        /// <summary>The value head width of <paramref name="layer"/> (see <see cref="LayerKeyDim"/>).</summary>
+        protected virtual int LayerValueDim(int layer) => _valueDim;
+
+        /// <summary>The KV heads of <paramref name="layer"/> over the whole model, before any tensor-parallel split (Gemma 4's
+        /// global layers keep fewer than its sliding-window ones). Default <c>Config.NumKVHeads</c>.</summary>
+        protected virtual int LayerKvHeads(int layer) => Config.NumKVHeads;
+
+        /// <summary>The attention scale of <paramref name="layer"/>: 1/sqrt(key width) (the default), or the family's (Gemma 4
+        /// attends at 1, its Q/K norms carrying the factor).</summary>
+        protected virtual float AttentionScale(int layer) => 1.0f / MathF.Sqrt(KeyDimOf(layer));
+
+        /// <summary>
+        /// The layer whose K/V cache <paramref name="layer"/> attends: itself (the default), or an earlier layer of the same
+        /// kind it shares the cache of (Gemma 4's KV-shared tail layers, llama.cpp's <c>n_layer_kv_from_start</c>). A sharing
+        /// layer projects its queries only, writes no K/V and holds no cache of its own; it attends the source's keys and values
+        /// with the source's mask (the same window), so the source must be an earlier attention layer of the same geometry.
+        /// Read once, while the decoder initializes.
+        /// </summary>
+        protected virtual int KvSourceLayer(int layer) => layer;
+
+        /// <summary>
+        /// Whether <paramref name="layer"/> has a token mixer (attention or a recurrent block) before its feed-forward. Default:
+        /// every layer. Nemotron-H's FFN layers have none: such a layer keeps no cache and no state, and its block is its
+        /// feed-forward alone. Read once, while the decoder initializes; draft layers have both blocks. A family whose layers
+        /// lack a block runs only as graphs (<see cref="RequiresGraphs"/>).
+        /// </summary>
+        protected virtual bool LayerHasMixer(int layer) => true;
+
+        /// <summary>Whether <paramref name="layer"/> has a feed-forward after its mixer. Default: every layer. Nemotron-H's
+        /// Mamba-2 and attention layers have none (see <see cref="LayerHasMixer"/>).</summary>
+        protected virtual bool LayerHasFeedForward(int layer) => true;
+
+        private bool[] _hasMixer = Array.Empty<bool>();
+        private bool[] _hasFfn = Array.Empty<bool>();
+
+        /// <summary>Whether <paramref name="layer"/> has a token mixer (<see cref="LayerHasMixer"/>; draft layers do).</summary>
+        private protected bool HasMixer(int layer) => (uint)layer >= (uint)_hasMixer.Length || _hasMixer[layer];
+
+        /// <summary>Whether <paramref name="layer"/> has a feed-forward (<see cref="LayerHasFeedForward"/>; draft layers do).</summary>
+        private protected bool HasFeedForward(int layer) => (uint)layer >= (uint)_hasFfn.Length || _hasFfn[layer];
+
+        /// <summary>Whether <paramref name="layer"/>'s mixer is attention: it keeps a K/V cache (unless it shares another's).</summary>
+        private protected bool IsAttentionLayer(int layer) => HasMixer(layer) && !(_recurrentLayer != null && layer < _recurrentLayer.Length && _recurrentLayer[layer]);
+
+        /// <summary>Read the family's block layout once (<see cref="LayerHasMixer"/>, <see cref="LayerHasFeedForward"/>).</summary>
+        private void BuildBlockLayout()
+        {
+            _hasMixer = new bool[TotalLayers];
+            _hasFfn = new bool[TotalLayers];
+            bool partial = false;
+            for (int l = 0; l < TotalLayers; l++)
+            {
+                bool draft = l >= Config.NumLayers;
+                _hasMixer[l] = draft || LayerHasMixer(l);
+                _hasFfn[l] = draft || LayerHasFeedForward(l);
+                if (!_hasMixer[l] && !_hasFfn[l])
+                    throw new NotSupportedException($"{Config.Architecture} layer {l} has neither a token mixer nor a feed-forward.");
+                partial |= !_hasMixer[l] || !_hasFfn[l];
+            }
+            if (partial && !RequiresGraphs)
+                throw new NotSupportedException(
+                    $"{Config.Architecture}: layers with a mixer or a feed-forward alone run only as graphs; the family must declare RequiresGraphs.");
+        }
+
+        private int[] _layerKeyDim = Array.Empty<int>();
+        private int[] _layerValueDim = Array.Empty<int>();
+        private int[] _layerKvHeads = Array.Empty<int>();
+        private int[] _kvSource = Array.Empty<int>();
+        private bool _heterogeneousAttention;
+
+        /// <summary>The key head width of <paramref name="layer"/> (draft layers: the default).</summary>
+        private protected int KeyDimOf(int layer) => (uint)layer < (uint)_layerKeyDim.Length ? _layerKeyDim[layer] : _keyDim;
+
+        /// <summary>The value head width of <paramref name="layer"/>.</summary>
+        private protected int ValueDimOf(int layer) => (uint)layer < (uint)_layerValueDim.Length ? _layerValueDim[layer] : _valueDim;
+
+        /// <summary>The KV heads of <paramref name="layer"/> over the whole model.</summary>
+        private protected int KvHeadsOf(int layer) => (uint)layer < (uint)_layerKvHeads.Length ? _layerKvHeads[layer] : Config.NumKVHeads;
+
+        /// <summary>The KV heads of <paramref name="layer"/> one rank holds: the model's over the shard degree (all of them on
+        /// one device).</summary>
+        private protected int LocalKvHeadsOf(int layer)
+            => _shardDegree <= 1 ? KvHeadsOf(layer) : KvHeadsOf(layer) / _shardDegree;
+
+        /// <summary>The layer whose cache <paramref name="layer"/> attends (<see cref="KvSourceLayer"/>).</summary>
+        private protected int KvSourceOf(int layer) => (uint)layer < (uint)_kvSource.Length ? _kvSource[layer] : layer;
+
+        /// <summary>Whether <paramref name="layer"/> attends another layer's cache and keeps none of its own.</summary>
+        private protected bool SharesKv(int layer) => KvSourceOf(layer) != layer;
+
+        /// <summary>Whether some layer's attention geometry differs from the default or shares another layer's cache.</summary>
+        private protected bool HeterogeneousAttention => _heterogeneousAttention;
+
+        /// <summary>Read the family's per-layer geometry and KV sources once (decoder and draft layers).</summary>
+        private void BuildAttentionGeometry()
+        {
+            int layers = TotalLayers;
+            _layerKeyDim = new int[layers];
+            _layerValueDim = new int[layers];
+            _layerKvHeads = new int[layers];
+            _kvSource = new int[layers];
+            _heterogeneousAttention = false;
+            for (int l = 0; l < layers; l++)
+            {
+                bool draft = l >= Config.NumLayers;
+                _layerKeyDim[l] = draft ? _keyDim : LayerKeyDim(l);
+                _layerValueDim[l] = draft ? _valueDim : LayerValueDim(l);
+                _layerKvHeads[l] = draft ? Config.NumKVHeads : LayerKvHeads(l);
+                _kvSource[l] = draft ? l : KvSourceLayer(l);
+                if (_layerKeyDim[l] <= 0 || _layerValueDim[l] <= 0 || _layerKvHeads[l] <= 0 || Config.NumHeads % _layerKvHeads[l] != 0)
+                    throw new NotSupportedException(
+                        $"{Config.Architecture} layer {l}: {Config.NumHeads} query heads over {_layerKvHeads[l]} KV heads of " +
+                        $"{_layerKeyDim[l]}/{_layerValueDim[l]} is not an attention geometry the runtime runs.");
+                if (_layerKeyDim[l] != _keyDim || _layerValueDim[l] != _valueDim || _layerKvHeads[l] != Config.NumKVHeads)
+                    _heterogeneousAttention = true;
+            }
+            for (int l = 0; l < Config.NumLayers; l++)
+            {
+                int src = _kvSource[l];
+                if (src == l) continue;
+                if (src < 0 || src >= l || _kvSource[src] != src)
+                    throw new NotSupportedException(
+                        $"{Config.Architecture} layer {l} shares the K/V of layer {src}: a source must be an earlier layer with a cache of its own.");
+                if (_layerKeyDim[src] != _layerKeyDim[l] || _layerValueDim[src] != _layerValueDim[l] || _layerKvHeads[src] != _layerKvHeads[l]
+                    || SlidingWindow(src) != SlidingWindow(l))
+                    throw new NotSupportedException(
+                        $"{Config.Architecture} layer {l} shares the K/V of layer {src}, whose heads or window differ.");
+                _heterogeneousAttention = true;
+            }
+            MarkKvSharers();
+            for (int l = 0; l < Config.NumLayers; l++)
+                if ((AttentionSinksWeight(l) != null || AttentionProjectionsHaveBiases) && !RequiresGraphs)
+                    throw new NotSupportedException(
+                        $"{Config.Architecture}: attention sinks and biased attention projections run only as graphs; the family must declare RequiresGraphs.");
+            if (_heterogeneousAttention && !RequiresGraphs)
+                throw new NotSupportedException(
+                    $"{Config.Architecture}: layers of different attention geometry or shared K/V caches run only as graphs; " +
+                    "the family must declare RequiresGraphs.");
+        }
+
         // ---------------------------------------------------------------- extra key caches
 
         /// <summary>A family's extra per-cell key cache for <paramref name="layer"/>: one head of this many values per
@@ -143,8 +327,11 @@ namespace TensorSharp.Models
         /// <summary>Entries of a slot's K array: the layers' caches, then the extra key caches.</summary>
         private int CacheEntries => TotalLayers + _extraCacheLayer.Length;
 
+        /// <summary>The layer a cache entry belongs to, including the extra key caches.</summary>
+        private int CacheLayer(int entry) => entry < TotalLayers ? entry : _extraCacheLayer[entry - TotalLayers];
+
         /// <summary>The stage an entry of a slot's caches lives on.</summary>
-        private int CacheStage(int entry) => StageOfLayer(entry < TotalLayers ? entry : _extraCacheLayer[entry - TotalLayers]);
+        private int CacheStage(int entry) => StageOfLayer(CacheLayer(entry));
 
         /// <summary>Entry <paramref name="entry"/>'s cache tensor for one rank at <paramref name="capacity"/> cells (null where
         /// it has none: a recurrent layer, another node's layer, an extra cache's value side).</summary>
@@ -162,16 +349,17 @@ namespace TensorSharp.Models
             }
             else
             {
-                if (!OwnsLayer(entry) || _recurrentLayer[entry]) return null;
+                // A KV-shared layer attends its source's cache and keeps none (KvSourceLayer).
+                if (!OwnsLayer(entry) || !IsAttentionLayer(entry) || SharesKv(entry)) return null;
                 // A draft layer is not sharded: under tensor parallelism it runs whole on rank 0, with every KV head.
                 bool draft = entry >= Config.NumLayers && _mesh.TensorParallel > 1;
                 if (draft && rank > 0) return null;
                 IAllocator alloc = _mesh.Allocator(CacheStage(entry), rank);
-                int kvHeads = draft ? Config.NumKVHeads : _localKvHeads;
+                int kvHeads = draft ? Config.NumKVHeads : LocalKvHeadsOf(entry);
                 // A sliding-window layer's ring holds at most its cells (StandardDecoderModel.SlidingRings.cs).
                 int cells = CacheCells(entry, capacity);
-                t = value ? new Tensor(alloc, dtype, kvHeads, cells, _valueDim)
-                          : new Tensor(alloc, dtype, kvHeads, cells, _keyDim);
+                t = value ? new Tensor(alloc, dtype, kvHeads, cells, ValueDimOf(entry))
+                          : new Tensor(alloc, dtype, kvHeads, cells, KeyDimOf(entry));
             }
             ZeroCacheRows(t, zeroFrom);
             return t;
@@ -204,6 +392,28 @@ namespace TensorSharp.Models
             CacheZeroFillBytes += t.Storage.ByteLength / cells * (cells - from);
         }
 
+        /// <summary>A reset of one active cache tensor: zero (where the backend zeroes reset caches) the cells
+        /// <see cref="_cacheTouched"/> positions reach, a ring's whole once they pass its cells.</summary>
+        private void ResetCacheRows(Tensor t)
+        {
+            if (t == null) return;
+            long cells = t.Sizes[1];
+            // A block-quantized cache fills whole (its row ranges are not a fill the backends take).
+            if (!ShouldZeroFillCacheTensors || _cacheTouched >= cells || t.ElementType is not (DType.Float32 or DType.Float16))
+            {
+                ResetCacheTensor(t, keepDeviceCopy: true);
+                return;
+            }
+            if (_cacheTouched > 0)
+                for (long h = 0; h < t.Sizes[0]; h++)
+                {
+                    using Tensor head = t.Narrow(0, h, 1);
+                    using Tensor rows = head.Narrow(1, 0, _cacheTouched);
+                    Ops.Fill(rows, 0f);
+                }
+            ResetCacheTensor(t, keepDeviceCopy: true, zeroFill: false);
+        }
+
         /// <summary>The extra key cache of <paramref name="layer"/> in <paramref name="k"/> (a slot's K array), or null.</summary>
         private protected Tensor ExtraKeyCache(Tensor[][] k, int layer, int rank = 0)
         {
@@ -229,6 +439,11 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual bool GatedAttentionOutput => false;
 
+        /// <summary>A graph-only family (<see cref="RequiresGraphs"/>) whose attention keys and values differ in width (Raon's
+        /// absorbed MLA: 576-wide keys, 512-wide values). The per-op attention paths assume equal widths, so only a family that
+        /// never runs them opts in. Default: no.</summary>
+        protected virtual bool AllowsUnequalKeyValueDims => false;
+
         /// <summary>Called once after loading and fusing, before sharding and device residency:
         /// the place to repack or derive weights from their host copies. Default: nothing.</summary>
         protected virtual void PrepareLoadedWeights() { }
@@ -253,6 +468,22 @@ namespace TensorSharp.Models
         /// cells hold.
         /// </summary>
         protected virtual int SlidingWindow(int layer) => 0;
+
+        /// <summary>
+        /// The per-head attention sinks of attention layer <paramref name="layer"/> (GPT-OSS's <c>attn_sinks.weight</c>, F32
+        /// [heads]): one more logit in each query's softmax that weighs no value (ggml_flash_attn_ext_add_sinks:
+        /// w_k = exp(s_k) / (exp(sink_h) + sum_j exp(s_j))), or null (the default). Under tensor parallelism the sinks split by
+        /// heads with the queries. Graph-only (<see cref="RequiresGraphs"/>): the per-op attention has no sinks.
+        /// </summary>
+        protected virtual string AttentionSinksWeight(int layer) => null;
+
+        /// <summary>
+        /// Whether every attention layer's projections carry biases (GPT-OSS): <c>attn_q</c>, <c>attn_k</c> and <c>attn_v</c>
+        /// (fused at load into <c>attn_qkv.bias</c> where their weights fuse) add theirs to their products, and
+        /// <c>attn_output.bias</c> joins the output projection once (after a tensor-parallel reduce). Graph-only
+        /// (<see cref="RequiresGraphs"/>). Default: no.
+        /// </summary>
+        protected virtual bool AttentionProjectionsHaveBiases => false;
 
         /// <summary>
         /// The per-op counterpart of <see cref="EmitAttentionOutput"/>: what a family applies to the attention result
@@ -341,6 +572,7 @@ namespace TensorSharp.Models
 
         /// <summary>The K caches as [layer][rank], for tests that check placement.</summary>
         internal Tensor[][] KeyCachesForTests => _cacheK;
+        internal Tensor[][] ValueCachesForTests => _cacheV;
 
         /// <summary>The ggml type a loaded quantized weight is held in (-1: not a quantized weight).</summary>
         internal int QuantizedWeightTypeForTests(string name) => _quantWeights.TryGetValue(name, out QuantizedWeight w) ? w.GgmlType : -1;
@@ -438,7 +670,7 @@ namespace TensorSharp.Models
         /// multi-node layer split (hyperparameters, KV dtype); hashed by ModelBase.</param>
         protected void InitializeDecoder(int keyDim, int valueDim, string executionIdentity)
         {
-            if (keyDim != valueDim)
+            if (keyDim != valueDim && !AllowsUnequalKeyValueDims)
                 throw new NotSupportedException($"{Config.Architecture}: the shared decoder runtime needs equal key/value head dims, got {keyDim}/{valueDim}.");
             _keyDim = keyDim;
             _valueDim = valueDim;
@@ -455,6 +687,8 @@ namespace TensorSharp.Models
                 GgmlBasicOps.SetAsyncCompute(false);
             try
             {
+                BuildAttentionGeometry();
+                BuildBlockLayout();
                 DetectRecurrentLayers();
                 bool multiDevice = _requestedStages > 1 || _requestedTensorParallel > 1 || LayerSplitGroup != null;
                 // The model-aligned KV default must not depend on placement: a multi-device
@@ -463,6 +697,7 @@ namespace TensorSharp.Models
                 if (multiDevice)
                     ApplyModelAlignedKvCacheDefaultFromMetadata();
                 BuildMesh(executionIdentity);
+                ValidateSharedKvStages();
                 LoadWeights();
                 FuseProjections();
                 DetectMoeLayers();
@@ -486,9 +721,12 @@ namespace TensorSharp.Models
                 InitRecurrentStates();
                 if (IsGgmlBackend)
                     PlanExpertPlacement();
+                RefuseHostServedExpertScales();
                 StartHostWarm();
                 PreReplicateNormWeights();
                 Console.WriteLine($"  Placement: {_mesh.Describe()} (shared decoder runtime).");
+                if (_mesh.Stages > 1 && _mesh.TensorParallel > 1)
+                    Console.WriteLine($"  Stage collectives: {_mesh.DescribeCollectives()}.");
             }
             catch
             {
@@ -534,8 +772,15 @@ namespace TensorSharp.Models
 
         private Tensor EmbedStep(int[] tokens)
         {
-            StepTokens = tokens;
+            BeginEmbeddingStep(tokens);
             return Embedding(tokens);
+        }
+
+        private void BeginEmbeddingStep(int[] tokens)
+        {
+            StepTokens = tokens;
+            _mediaRows = null;   // the media rows a forward opens its masks for are its own (InjectMedia)
+            _injectedRows = null;
         }
 
         // A layer without ffn_gate_up runs ffn_gate and ffn_up as two products on every path (graph
@@ -555,6 +800,8 @@ namespace TensorSharp.Models
             }
             if (fusedQkv > 0)
                 Console.WriteLine($"  Fused projections: {fusedQkv} QKV");
+            if (AttentionProjectionsHaveBiases)
+                FuseProjectionBiases();
             FuseGateUpWeights();
 
             _qkvFused = new bool[TotalLayers];
@@ -563,6 +810,40 @@ namespace TensorSharp.Models
             {
                 _qkvFused[l] = HasWeight(LayerName(l, "attn_qkv.weight"));
                 _gateUpFused[l] = HasWeight(LayerName(l, "ffn_gate_up.weight"));
+            }
+        }
+
+        /// <summary>
+        /// A biased family's (<see cref="AttentionProjectionsHaveBiases"/>) Q, K and V biases as one [q | k | v] bias,
+        /// <c>attn_qkv.bias</c>, where their weights fused into <c>attn_qkv.weight</c>: the fused product adds it once. Every
+        /// attention layer this process owns must carry its biases, refused at load rather than at the first step.
+        /// </summary>
+        private void FuseProjectionBiases()
+        {
+            for (int l = 0; l < TotalLayers; l++)
+            {
+                if (!OwnsLayer(l) || !IsAttentionLayer(l) || PhysicalLayer(l) != l) continue;
+                string q = LayerName(l, "attn_q.bias"), k = LayerName(l, "attn_k.bias"), v = LayerName(l, "attn_v.bias");
+                string output = LayerName(l, "attn_output.bias");
+                if (!_weights.ContainsKey(output))
+                    throw new InvalidOperationException($"{Config.Architecture} layer {l} is missing '{output}'.");
+                foreach (string bias in SharesKv(l) ? new[] { q } : new[] { q, k, v })
+                    if (!_weights.ContainsKey(bias))
+                        throw new InvalidOperationException($"{Config.Architecture} layer {l} is missing '{bias}'.");
+                if (!HasWeight(LayerName(l, "attn_qkv.weight"))) continue;
+                Tensor qb = _weights[q], kb = _weights[k], vb = _weights[v];
+                long qn = qb.ElementCount(), kn = kb.ElementCount(), vn = vb.ElementCount();
+                string fused = LayerName(l, "attn_qkv.bias");
+                var t = new Tensor(AllocatorForWeight(fused), DType.Float32, qn + kn + vn);
+                using (Tensor flat = qb.View(qn)) using (Tensor to = t.Narrow(0, 0, qn)) Ops.Copy(to, flat);
+                using (Tensor flat = kb.View(kn)) using (Tensor to = t.Narrow(0, qn, kn)) Ops.Copy(to, flat);
+                using (Tensor flat = vb.View(vn)) using (Tensor to = t.Narrow(0, qn + kn, vn)) Ops.Copy(to, flat);
+                _weights[fused] = t;
+                foreach (string bias in new[] { q, k, v })
+                {
+                    _weights[bias].Dispose();
+                    _weights.Remove(bias);
+                }
             }
         }
 
@@ -613,10 +894,21 @@ namespace TensorSharp.Models
             InitRingCaches();
             (_cacheK, _cacheV) = AllocateCaches(initial);
             _cacheSeqLen = 0;
+            _cacheTouched = 0;
         }
+
+        /// <summary>
+        /// Positions [0, this) of the active cache may hold rows written since its last zero (every write past them grows the
+        /// cache's reach through <see cref="EnsureCacheCapacity"/> first); a reset zeroes only those. Zeroed whole, the pure-C#
+        /// backend's full-context cache (262,144 cells: DiffusionGemma's five global layers alone are gigabytes) cost every new
+        /// prompt over a second. A cache whose writes were not followed (a slot the active fields never held) is
+        /// <see cref="int.MaxValue"/>: all of it.
+        /// </summary>
+        private int _cacheTouched;
 
         private void EnsureCacheCapacity(int required)
         {
+            if (required > _cacheTouched) _cacheTouched = required;
             if (required <= _cacheCapacity)
                 return;
             if (required > _maxContextLength)
@@ -681,8 +973,10 @@ namespace TensorSharp.Models
             _forwardCount = 0;
             _forwardSw.Reset();
             // Rows past the length are masked out of every read: the device copies stay (no re-upload on the next step).
-            foreach (Tensor t in AllCacheTensors(_cacheK)) ResetCacheTensor(t, keepDeviceCopy: true);
-            foreach (Tensor t in AllCacheTensors(_cacheV)) ResetCacheTensor(t, keepDeviceCopy: true);
+            // Where the backend zeroes a reset cache, only the rows written since its last zero are (the rest still are).
+            foreach (Tensor t in AllCacheTensors(_cacheK)) ResetCacheRows(t);
+            foreach (Tensor t in AllCacheTensors(_cacheV)) ResetCacheRows(t);
+            _cacheTouched = 0;
             ResetRecurrentPrimary();
             // Rows past the length are dead and the states were rewritten on the host.
             _cacheDeviceDirty = false;
@@ -769,24 +1063,30 @@ namespace TensorSharp.Models
             _promptScope = true;
             try
             {
+                // Over local whole-layer stages the chunks pipeline: each stage works on its own chunk at once.
+                if (tokens is { Length: > 2 } && PipelinesPrompt(tokens.Length - 1))
+                {
+                    TryRunPipelinedPrompt(tokens, tokens.Length - 1);
+                    return ForwardCore(new[] { tokens[^1] });
+                }
                 // Long prompts run in chunks so the per-layer score tensor stays bounded
                 // (~heads x chunk x context). Media carry positions within one forward, and a
                 // multi-node pipeline follows the serialized protocol, so neither is chunked.
-                if (tokens == null || tokens.Length <= PrefillChunkTokens || HasPendingMedia || LayerSplitGroup?.NodeCount > 1)
+                if (tokens == null || tokens.Length <= PromptChunkTokens || HasPendingMedia || LayerSplitGroup?.NodeCount > 1)
                     return ForwardCore(tokens);
                 int last = tokens.Length - 1;
                 // The chunks' steps overlap on the device across chunk boundaries too (InRingSteps' scopes nest in this one).
                 IDisposable overlap = null;
-                if (OverlapPromptSteps && !_followPlainPrompt && GraphExecutor != null && _mesh.Stages == 1 && !_rankGraphs && _graphTpRanks == null)
+                if (OverlapPromptSteps && !_followPlainPrompt && GraphExecutor != null && _mesh.Stages == 1 && !_rankGraphs)
                 {
                     EnsureCacheCapacity(checked(_cacheSeqLen + tokens.Length));
                     overlap = GraphExecutor.OverlapSteps();
                 }
                 try
                 {
-                    for (int pos = 0; pos < last; pos += PrefillChunkTokens)
+                    for (int pos = 0; pos < last; pos += PromptChunkTokens)
                     {
-                        int len = Math.Min(PrefillChunkTokens, last - pos);
+                        int len = Math.Min(PromptChunkTokens, last - pos);
                         RunSequence(tokens.AsSpan(pos, len).ToArray(), wantLogits: false);
                     }
                 }
@@ -831,9 +1131,12 @@ namespace TensorSharp.Models
                 EnterStage(0);
                 long t0 = Stopwatch.GetTimestamp();
                 bool media = _pendingMedia.Count > 0;
-                Tensor hidden = EmbedStep(tokens);
+                bool prompt = ForwardIsPrompt || _promptScope;
+                PackedPromptEmbedding packed = prompt && !media && positions.Table == null
+                    ? PreparePackedPromptEmbedding(tokens) : null;
+                Tensor hidden = packed == null ? EmbedStep(tokens) : null;
                 _embTicks += Stopwatch.GetTimestamp() - t0;
-                InjectMedia(hidden, start);
+                if (hidden != null) InjectMedia(hidden, start);
                 // A speculating request's prompt chunk hands the draft layer, or the DFlash drafter's ring, its rows
                 // (FollowPlainPrompt).
                 Slot active = SnapshotActive();
@@ -849,9 +1152,9 @@ namespace TensorSharp.Models
                 // A driven request's media prompt also returns its last final hidden row (ForwardUnifiedMediaRows).
                 float[][] lastHidden = wantLogits && _promptHiddenOut != null ? new[] { _promptHiddenOut } : null;
                 if (RunFollowingDFlash(ref dflash, plan => TryRunGraph(hidden, new[] { active }, new[] { 0 }, new[] { seqLen }, new[] { start },
-                        wantLogits, out graphLogits, lastHidden, positions.Table, follow, draftRows, plan, prompt: ForwardIsPrompt || _promptScope)))
+                        wantLogits, out graphLogits, lastHidden, positions.Table, follow, draftRows, plan, prompt: prompt, packedEmbedding: packed)))
                 {
-                    hidden.Dispose();
+                    hidden?.Dispose();
                     _cacheDeviceDirty = true;
                     _cacheSeqLen += seqLen;
                     if (follow != DraftFollow.None)
@@ -865,6 +1168,7 @@ namespace TensorSharp.Models
                 SyncActiveToHost();
                 ClearGraphCache();
 
+                hidden ??= EmbedStep(tokens);
                 hidden = RunLayers(hidden, positions, batch: null);
                 float[] logits = null;
                 if (wantLogits)
@@ -903,21 +1207,16 @@ namespace TensorSharp.Models
             {
                 TokenPositions positions = BeginRotaryPositions(start, rows);
                 EnterStage(0);
+                PackedPromptEmbedding packed = positions.Table == null ? PreparePackedPromptEmbedding(tokens) : null;
                 var request = new GraphRequest
                 {
                     PositionTable = positions.Table, AllRowLogits = true, PromptChunks = MarksPromptChunks(true, new[] { rows }),
+                    PackedEmbedding = packed,
                 };
-                Tensor hidden = EmbedStep(tokens);
+                using Tensor hidden = packed == null ? EmbedStep(tokens) : null;
                 GraphResult result;
-                try
-                {
-                    if (!TryRunGraphStep(hidden, new[] { SnapshotActive() }, new[] { 0 }, new[] { rows }, new[] { start }, request, out result))
-                        throw new NotSupportedException($"{Config.Architecture}: this scored prompt chunk did not run as a graph.");
-                }
-                finally
-                {
-                    hidden.Dispose();
-                }
+                if (!TryRunGraphStep(hidden, new[] { SnapshotActive() }, new[] { 0 }, new[] { rows }, new[] { start }, request, out result))
+                    throw new NotSupportedException($"{Config.Architecture}: this scored prompt chunk did not run as a graph.");
                 _cacheDeviceDirty = true;
                 _cacheSeqLen += rows;
                 return result.Logits;
@@ -1613,6 +1912,7 @@ namespace TensorSharp.Models
         private void EnterStage(int stage)
         {
             if (_mesh == null || _mesh.IsSingleDevice) return;
+            _activeStage = stage;
             _allocator = _mesh.Allocator(stage, 0);
             if (IsGgmlBackend) GgmlBasicOps.SetActiveRank(_mesh.GlobalDevice(stage, 0));
         }
@@ -1710,6 +2010,9 @@ namespace TensorSharp.Models
             base.Dispose();
         }
 
+        /// <summary>Release family resources held by compiled graphs while model files are still mapped.</summary>
+        protected virtual void ReleaseFamilyGraphResources() { }
+
         private void ReleaseDecoderResources()
         {
             UnregisterDeviceRoomReclaimer();
@@ -1726,6 +2029,8 @@ namespace TensorSharp.Models
             _replicas.Clear();
             DisposeSlots();
             ClearGraphCache();
+            ReleaseDraftChainState();
+            ReleaseFamilyGraphResources();
             ReleaseGraphBlockDraft();
             DisposeRecurrentStates();
             DropPendingMedia();
@@ -1740,6 +2045,9 @@ namespace TensorSharp.Models
             ReleaseExpertTiers();
             // The host experts' packed copies once nothing reads them (the executors' tables and doorbells are gone).
             FreeHostExpertCopies();
+            // The stage subgroups' events and scratch buffers once no executor or recording can reduce through them, and
+            // before base.Dispose releases the device group whose contexts they live in. The device group stays the model's.
+            _mesh?.Dispose();
         }
     }
 }

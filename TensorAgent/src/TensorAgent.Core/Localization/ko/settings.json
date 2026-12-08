@@ -35,6 +35,8 @@
   "settings.generation.reasoning.detail": "각 채팅을 시작할 때부터 모델의 사고 과정을 표시합니다.",
   "settings.generation.speculative.title": "추측 디코딩",
   "settings.generation.speculative.detail": "몇 개의 다음 토큰을 미리 예측하고 한 번에 확인합니다. 답변은 같으며, 코드나 파일을 인용하는 답변을 더 빠르게 생성합니다. 효과가 없을 때는 엔진이 자동으로 끄며, 지원하지 않는 모델도 있습니다. 다음 답변부터 적용됩니다.",
+  "settings.generation.fastReferences.title": "작은 사진으로 빠른 편집",
+  "settings.generation.fastReferences.detail": "MiniMax-H3-Image: 1024픽셀보다 작은 참조 사진을 확대하지 않고 원래 크기에 가깝게(최소 512) 사용하므로 작은 사진을 쓰는 편집이 훨씬 빨라집니다. 모델은 1024픽셀 참조 이미지로 학습되었기 때문에 결과의 구도가 달라질 수 있습니다. 기본값은 꺼짐이며 다른 모델에는 영향이 없습니다.",
   "settings.downloads.section": "다운로드",
   "settings.downloads.cellular.title": "셀룰러로 다운로드",
   "settings.downloads.cellular.detail": "모델 파일은 수 GB 크기입니다. 기본적으로 꺼져 있어 다운로드는 Wi-Fi 연결을 기다립니다.",

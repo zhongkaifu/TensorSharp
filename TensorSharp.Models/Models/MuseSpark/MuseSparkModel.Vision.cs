@@ -67,12 +67,12 @@ namespace TensorSharp.Models
         }
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> inputTokens)
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
         {
             bool pinRank = IsGgmlBackend && (LayerSplitDegree > 1 || IsTensorParallel);
             int priorRank = pinRank ? GgmlBasicOps.GetActiveRank() : 0;
             bool priorPin = pinRank && GgmlBasicOps.PinRank(0);
-            try { return injector.ProcessMuseGlimmerHistory(_visionEncoder, history, inputTokens); }
+            try { return MuseGlimmerMultimodalPrompt.ProcessMuseGlimmerHistory(context, this, _visionEncoder, history, inputTokens); }
             finally
             {
                 if (pinRank) GgmlBasicOps.RestoreRankPin(priorPin, priorRank);

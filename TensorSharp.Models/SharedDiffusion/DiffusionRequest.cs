@@ -31,7 +31,8 @@ namespace TensorSharp.Models.SharedDiffusion
     public sealed class DiffusionRequest
     {
         public string Prompt { get; init; } = string.Empty;
-        public IReadOnlyList<DiffusionReference> References { get; init; } = Array.Empty<DiffusionReference>();
+        public IReadOnlyList<DiffusionReference> References { get => _references; init => _references = value; }
+        private IReadOnlyList<DiffusionReference> _references = Array.Empty<DiffusionReference>();
 
         /// <summary>The mask and its settings; null (or a null <see cref="EditMaskOptions.Mask"/>) for none.</summary>
         public EditMaskOptions Mask { get; init; }
@@ -45,6 +46,31 @@ namespace TensorSharp.Models.SharedDiffusion
 
         /// <summary>Return the first reference's exact pixel size.</summary>
         public bool KeepSourceSize { get; init; }
+
+        /// <summary>
+        /// The short side, in pixels, below which the references' copies are scaled up, in place of the family's own (null:
+        /// the family's; MiniMax-H3-Image's is 1024, diffusers' bound). An opt-in for speed: a smaller reference keeps
+        /// fewer rows in the text encoder and the denoiser. Only a family that declares
+        /// <see cref="IDiffusionFamily.ReferenceFloorRange"/> takes one; the others refuse it.
+        /// </summary>
+        public int? ReferenceFloor { get; init; }
+
+        /// <summary>
+        /// An APPROXIMATE opt-in for speed: the steps after the first reuse the reference pictures' attention keys and values
+        /// from the first step, and compute only the prompt's and the target's rows (MiniMax-H3-Image, whose bidirectional
+        /// attention otherwise recomputes every row every step). Only a family that declares
+        /// <see cref="IDiffusionFamily.ReusesReferenceKv"/> takes it, for an edit with references; the others refuse it.
+        /// </summary>
+        public bool ReuseReferenceKv { get; init; }
+
+        /// <summary>
+        /// An APPROXIMATE opt-in for speed: the text encoder may reuse an earlier edit's keys and values for the same leading
+        /// pictures where the result is not that of a fresh encode (MiniMax-H3-Image: on ggml_cuda and ggml_cpu every reuse,
+        /// on ggml_metal the reuse past the rows whose kernels give the fresh bits; there the exact reuse runs by default).
+        /// Only a family that declares <see cref="IDiffusionFamily.ReusesTextEncoderKv"/> takes it, for an edit with
+        /// references; the others refuse it.
+        /// </summary>
+        public bool ReuseTextEncoderKv { get; init; }
 
         public long Seed { get; init; }
         public int Steps { get; init; }
@@ -63,6 +89,14 @@ namespace TensorSharp.Models.SharedDiffusion
             if (ReferenceEquals(adapters ?? AdapterSet.Empty, _adapters)) return this;
             var copy = (DiffusionRequest)MemberwiseClone();
             copy._adapters = adapters ?? AdapterSet.Empty;
+            return copy;
+        }
+
+        /// <summary>This request with <paramref name="references"/> instead of its own (a shallow copy).</summary>
+        internal DiffusionRequest WithReferences(IReadOnlyList<DiffusionReference> references)
+        {
+            var copy = (DiffusionRequest)MemberwiseClone();
+            copy._references = references ?? throw new ArgumentNullException(nameof(references));
             return copy;
         }
 
@@ -124,6 +158,18 @@ namespace TensorSharp.Models.SharedDiffusion
         public double Decode { get; init; }
         public double Composite { get; init; }
         public double Total { get; init; }
+
+        /// <summary>Rows of the (positive) conditioning the denoiser read.</summary>
+        public int ConditioningRows { get; init; }
+
+        /// <summary>Whether the conditioning came from an earlier request's encode of the same prompt and pictures (the
+        /// conditioner did not run).</summary>
+        public bool ReusedConditioning { get; init; }
+
+        /// <summary>VAE encodes (reference posteriors and a mask's source) that an earlier request's encode of the same
+        /// picture answered, and those the VAE ran.</summary>
+        public int ReusedEncodes { get; init; }
+        public int RanEncodes { get; init; }
     }
 
     /// <summary>What a request actually ran: what every host prints and records.</summary>

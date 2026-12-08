@@ -54,8 +54,8 @@ namespace TensorSharp.Models
             /// (<see cref="KeepDFlashRing"/>); null when it keeps none. Only a ring no request holds keeps one.</summary>
             public string KeptFor;
             public long LastUsed;
-            /// <summary>A fused inject failed for the request on this ring: its context is incomplete, and the request
-            /// decodes without drafts (ModelBase.DFlash.cs, DFlashEncodeAndInject). Cleared when the ring changes hands.</summary>
+            /// <summary>A drafter allocation or inject failed for the request on this ring. The request decodes without
+            /// drafts, and the decline is cleared when the ring changes hands.</summary>
             public bool DraftingDeclined;
             /// <summary>The trunk's feature row of position <see cref="CarryEnd"/> - 1, which a followed prompt's last step
             /// wrote on the device (StandardDecoderModel.BlockDraft.cs), or null before any; <see cref="CarryEnd"/> is -1 once
@@ -73,10 +73,9 @@ namespace TensorSharp.Models
             public int PendingStart, PendingCount;
         }
 
-        /// <summary>Rings beyond the model's own (81 MB each on Qwen3.8-27B's DFlash2).
-        /// More concurrent speculating requests than this steal the least recently
-        /// used ring, which costs the loser its drafting context, never correctness.</summary>
-        private const int MaxDFlashRequestRings = 8;
+        /// <summary>Rings beyond the model's own. When all rings are owned, another request may take the least recently
+        /// used ring and start its own drafting context.</summary>
+        private protected virtual int MaxPooledDFlashRings => 8;
 
         private DFlashRing _dflashModelRing;
         private DFlashRing _dflashActiveRing;
@@ -160,17 +159,22 @@ namespace TensorSharp.Models
             if (requestId == null || !_hasDFlash || _dflashRingK == null)
             {
                 FlushBoundDFlashRows();
-                return (_dflashRingK, _dflashRingV, _dflashRingFilled, EnsureDFlashRingCarry());
+                return DFlashDraftingDeclined ? default : (_dflashRingK, _dflashRingV, _dflashRingFilled, EnsureDFlashRingCarry());
             }
             EnsureDFlashRingObjects();
             DFlashRing previous = _dflashActiveRing;
             if (!TryBindDFlashRing(requestId, mayTake))
                 return (null, null, 0, null);
-            // The trunk's step writes rows after the ones the ring holds queued.
-            FlushBoundDFlashRows();
-            (Tensor[] K, Tensor[] V, int Filled, Tensor Carry) ring = (_dflashRingK, _dflashRingV, _dflashRingFilled, EnsureDFlashRingCarry());
-            SelectDFlashRing(previous);
-            return ring;
+            try
+            {
+                // The trunk's step writes rows after the ones the ring holds queued.
+                FlushBoundDFlashRows();
+                return DFlashDraftingDeclined ? default : (_dflashRingK, _dflashRingV, _dflashRingFilled, EnsureDFlashRingCarry());
+            }
+            finally
+            {
+                SelectDFlashRing(previous);
+            }
         }
 
         /// <summary>The bound ring's feature row [<see cref="DFlashConfig.FeatureSize"/>] a followed prompt's last step writes
@@ -363,7 +367,7 @@ namespace TensorSharp.Models
             // conversation whose cached prefix is gone is never continued. On Qwen3.8-27B DFlash2 the long-turn reproducer of
             // issue #383 had grown the pool to nine 81 MiB rings, most of them for the server's warm-up chats and for
             // conversations the prefix cache had evicted, beside two retained conversations.
-            if (chosen == null && (_dflashRingPool?.Count ?? 0) < MaxDFlashRequestRings
+            if (chosen == null && (_dflashRingPool?.Count ?? 0) < MaxPooledDFlashRings
                 && (!AnyKeptDFlashRing() || (KeptDFlashRingCount() < KeptContextsWorthARing && RoomForDFlashRing(DFlashRingBytes))))
             {
                 chosen = AllocateDFlashRing();

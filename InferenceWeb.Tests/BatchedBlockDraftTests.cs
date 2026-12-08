@@ -19,8 +19,11 @@ namespace InferenceWeb.Tests;
 /// every draft and every commit. A request's drafts beside copies of itself are its drafts beside other requests (nothing of
 /// another lane reaches its rows): the same bits on every executor, the two runs' programs having the same shapes.
 /// <para>Against a lone draft a product's rounding follows its row count (the lanes' 4 x b rows against a lone block's b).
-/// ggml's CPU gives a row its bits whatever the rows beside it: the blocks and rings are the lone drafts' bits. The managed
-/// CPU rounds the two within ~1e-6: every id agrees, confidences and ring rows within 1e-5. A GPU's products round them apart
+/// ggml's CPU does not give a row its bits whatever the rows beside it: upstream ggml-cpu runs an F32 product of several rows
+/// through llamafile's tinyBLAS (2 or more rows on x86, 4 or more on ARM NEON; llamafile/sgemm.cpp) and a narrower one through
+/// ggml_vec_dot, whose sums run in another order, so a lane's rows beside three others round apart from its lone draft's
+/// (measured on the x64 and ARM CI runners and a 4-core Xeon: ring rows ~1e-7 apart, confidences ~1e-8). It and the managed
+/// CPU (within ~1e-6) are held to the same bound: every id agrees, confidences and ring rows within 1e-5. A GPU's products round them apart
 /// by up to ~1e-3 (ggml-metal's products of more than 8 rows take its half-precision tiles; MLX's ring rows are 3e-4 apart):
 /// ring rows within 1e-3, confidences within 1e-3 (ggml_cuda, whose F32 products of more rows than its matrix-vector kernel
 /// takes run on the TF32 tensor cores: 5e-3, ring rows 2e-3), and a block may part from its lone draft only at a slot the
@@ -98,6 +101,32 @@ public sealed class BatchedBlockDraftTests : IDisposable
     [InlineData("dflash2-k2b2")]
     public void LanesConvolveEachBlockOnItsOwn(string variant) => LanesDraftAsAlone(BackendType.Cpu, variant);
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void CausalLanesDraftOnlyTheRequestedPrefix(int width)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e.gguf"));
+        string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "causal.gguf"),
+            blockSize: 5, layers: 2, slidingWindow: 16, causal: true);
+        using var together = new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft);
+        using var alone = new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft);
+        Assert.True(together.BatchDraftTakesNarrowBlocks);
+        Assert.True(together.BatchDraftBlockWidth > width);
+        var lanes = new Lanes(together, alone, Prompts, uniformAccepts: false, seed: 391, proposalWidth: width);
+        lanes.Run(3, (_, ids, conf, fullIds, fullConf, _) =>
+        {
+            for (int lane = 0; lane < ids.Length; lane++)
+            {
+                Assert.Equal(fullIds[lane][..width], ids[lane]);
+                for (int row = 0; row < width; row++)
+                    Assert.InRange(Math.Abs(conf[lane][row] - fullConf[lane][row]), 0, CpuTolerance);
+            }
+        }, null);
+        Assert.Equal(lanes.Cycles, together.BatchedBlockDrafts);
+    }
+
     // ---------------------------------------------------------------- a lane's rows are its own
 
     [Theory]
@@ -137,6 +166,56 @@ public sealed class BatchedBlockDraftTests : IDisposable
     [InlineData("qwen35", "dflash2", BackendType.Cpu)]
     [InlineData("qwen4exp", "dflash2", BackendType.Cpu)]
     public Task EngineLanesDraftAsEachRequest(string family, string variant, BackendType backend) => EngineDraftsAsEachRequest(family, variant, backend);
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(8)]
+    public async Task Qwen4CausalDraftsVerifyEveryConcurrentLaneAndMatchPlain(int concurrency)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-wide.gguf"), indexerTopK: 16,
+            qsa: true, expertCount: 64, expertUsedCount: 4);
+        string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "causal.gguf"), blockSize: 5,
+            layers: 2, slidingWindow: 16, causal: true);
+        int[][] prompts = Enumerable.Range(0, concurrency)
+            .Select(lane => Enumerable.Range(0, 18 + lane).Select(i => 32 + (lane * 13 + i * 7) % 53).ToArray())
+            .ToArray();
+        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0 };
+        await SpeculativeRuntimeChecks.AssertBatchedBlockDraftsDraftAsEachRequest(
+            () => new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft), options, $"Qwen4 causal DFlash C{concurrency}",
+            prompts: prompts, requireFullBatch: true);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Qwen4CanonicalGreedyDraftsUseTheSameRowsAsPlain(bool dflash)
+        => CheckQwen4CanonicalGreedyDrafts(BackendType.Cpu, dflash);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Qwen4CanonicalGreedyDraftsUseTheSameRowsAsPlainOnGgmlCuda(bool dflash)
+        => CheckQwen4CanonicalGreedyDrafts(BackendType.GgmlCuda, dflash);
+
+    private async Task CheckQwen4CanonicalGreedyDrafts(BackendType backend, bool dflash)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "target.gguf"), indexerTopK: 16, qsa: true);
+        string draft = Path.Combine(_dir, "draft.gguf");
+        draft = dflash
+            ? Qwen4ExpSyntheticModelBuilder.WriteDFlash(draft, blockSize: 5, layers: 2, slidingWindow: 16)
+            : Qwen4ExpSyntheticModelBuilder.WriteMtp(draft, indexerTopK: 16);
+        var options = new SpeculationOptions
+        {
+            Enabled = true,
+            SpeculatorName = dflash ? SpeculatorRegistry.Block : SpeculatorRegistry.DraftHead,
+            MaxDraftTokens = 3,
+            MinDraftProb = 0,
+        };
+        await SpeculativeRuntimeChecks.AssertCanonicalGreedySpeculationMatchesPlain(
+            () => new Qwen4ExpRuntimeModel(target, backend, draft) { CanonicalGreedyPrefillChunkForTests = 16 }, options);
+    }
 
     /// <summary>The engine's step with the rings kept by the verify's commit from the features the verify returned to the
     /// model (where its program cannot follow), and by the contexts' catch-ups (as before the verify kept them): the same
@@ -181,7 +260,8 @@ public sealed class BatchedBlockDraftTests : IDisposable
         var (target, draft) = Fixtures(variant);
         if (family == "qwen4exp") target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e.gguf"), indexerTopK: 16, qsa: true);
         var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0 };
-        // The managed CPU and ggml's CPU give a decode-size row its bits whatever the rows beside it; ggml's GPU kernels and
+        // The managed CPU and ggml's CPU round a decode-size row within ~1e-7 of its lone bits, far inside this checkpoint's
+        // ties, so every token agrees; ggml's GPU kernels and
         // direct CUDA's products round by their row count, where a synthetic checkpoint's near-tied logits pick either token.
         double nearTie = backend is BackendType.Cpu or BackendType.GgmlCpu ? 0 : 1e-2;
         await SpeculativeRuntimeChecks.AssertBatchedBlockDraftsDraftAsEachRequest(() => Create(family, target, draft, backend),
@@ -198,8 +278,11 @@ public sealed class BatchedBlockDraftTests : IDisposable
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         var (target, draft) = Fixtures(variant);
         using StandardDecoderModel together = Create("qwen35", target, draft, backend), alone = Create("qwen35", target, draft, backend);
-        // ggml's CPU gives a row its bits whatever the rows beside it: there the blocks and rings are the lone drafts' bits.
-        bool bitwise = backend == BackendType.GgmlCpu, cpu = backend is BackendType.Cpu or BackendType.GgmlCpu;
+        // No executor gives a lane its lone draft's bits: ggml's CPU sums a product of several rows (llamafile's tinyBLAS) in
+        // another order than a narrower one (ggml_vec_dot), and the managed CPU's and the GPUs' products round by row count too.
+        // Bit-identity holds against copies of the lane, whose programs have the same shapes (ALaneDraftsTheSameBesideCopiesOfItself).
+        const bool bitwise = false;
+        bool cpu = backend is BackendType.Cpu or BackendType.GgmlCpu;
         double tolerance = cpu ? CpuTolerance : backend == BackendType.GgmlCuda ? Tf32Tolerance : GpuTolerance;
         double ringTolerance = backend == BackendType.GgmlCuda ? Tf32RingTolerance : tolerance;
         string label = $"{backend} {variant}";
@@ -313,16 +396,18 @@ public sealed class BatchedBlockDraftTests : IDisposable
         private readonly bool _uniform;
         private readonly string[] _ids;
         private readonly int _feat, _gamma, _vocab;
+        private readonly int _proposalWidth;
         private readonly Random[] _rngs;
         private readonly bool _copies;
 
         public Lanes(StandardDecoderModel together, StandardDecoderModel alone, int[] prompts, bool uniformAccepts, int seed,
-            bool copiesOfLane0 = false)
+            bool copiesOfLane0 = false, int? proposalWidth = null)
         {
             (_together, _alone, _prompts, _uniform, _copies) = (together, alone, prompts, uniformAccepts, copiesOfLane0);
             _ids = Enumerable.Range(0, prompts.Length).Select(r => $"lane{r}").ToArray();
             var spec = (ISpeculativeModel)together;
             (_feat, _gamma, _vocab) = (spec.SpecFeatureSize, spec.DraftBlockSize, together.Config.VocabSize);
+            _proposalWidth = proposalWidth ?? _gamma;
             // Each lane draws its rows from its own generator; a copy of lane 0 from lane 0's seed (the same rows, as its
             // draws come in the same counts).
             _rngs = Enumerable.Range(0, prompts.Length).Select(r => new Random(seed * 31 + (copiesOfLane0 ? 0 : r))).ToArray();
@@ -366,15 +451,15 @@ public sealed class BatchedBlockDraftTests : IDisposable
                 pending[r] = Features(r, _feat);
             }
             CompareRings("prompt", rings);
-            int cycles = passes * (_gamma + 1);
+            int cycles = passes * (_proposalWidth + 1);
             for (int cycle = 0; cycle < cycles; cycle++)
             {
                 var tIds = new int[lanes][];
                 var tConf = new float[lanes][];
                 for (int r = 0; r < lanes; r++)
                 {
-                    tIds[r] = new int[_gamma];
-                    tConf[r] = new float[_gamma];
+                    tIds[r] = new int[_proposalWidth];
+                    tConf[r] = new float[_proposalWidth];
                 }
                 Assert.True(_together.TryDraftBatch(_ids, last, pending, position, tIds, tConf),
                     $"the lanes program declined: {_together.BatchedBlockDraftDeclineReason}");
@@ -404,7 +489,7 @@ public sealed class BatchedBlockDraftTests : IDisposable
                 var accepted = new int[lanes];
                 for (int r = 0; r < lanes; r++)
                 {
-                    accepted[r] = (cycle + (_uniform ? 0 : r)) % (_gamma + 1);
+                    accepted[r] = (cycle + (_uniform ? 0 : r)) % (_proposalWidth + 1);
                     windows[r] = new[] { last[r] }.Concat(tIds[r].Take(accepted[r])).ToArray();
                     catchUps[r] = new float[(accepted[r] + 1) * _feat];
                     Array.Copy(pending[r], catchUps[r], _feat);
@@ -426,7 +511,7 @@ public sealed class BatchedBlockDraftTests : IDisposable
                 for (int r = 0; r < lanes; r++)
                 {
                     pending[r] = Features(r, _feat);
-                    last[r] = (tIds[r][Math.Min(accepted[r], _gamma - 1)] + cycle) % _vocab;
+                    last[r] = (tIds[r][Math.Min(accepted[r], _proposalWidth - 1)] + cycle) % _vocab;
                     position[r] += accepted[r] + 1;
                 }
                 Cycles++;

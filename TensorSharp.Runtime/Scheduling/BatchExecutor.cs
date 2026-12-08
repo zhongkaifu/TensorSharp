@@ -32,7 +32,7 @@ namespace TensorSharp.Runtime.Scheduling
     /// share the model's KV tensors via a slot mapping and block table tensor;
     /// see <see cref="IBatchedPagedModel"/> for the opt-in interface.
     /// </summary>
-    public sealed class BatchExecutor
+    public sealed partial class BatchExecutor
     {
         private readonly IModelArchitecture _model;
         private readonly BlockPool _pool;
@@ -207,6 +207,9 @@ namespace TensorSharp.Runtime.Scheduling
             // the sequence's next output token (re-sampling from LastLogits
             // would bias toward the drafts); -1 when no draw is pending.
             public int PendingNextToken = -1;
+            public NGramSpeculator? SuffixLookup;
+            public int IndexedSuffixTokens;
+            public int NextSuffixProbe;
         }
 
         public BatchExecutor(
@@ -222,6 +225,25 @@ namespace TensorSharp.Runtime.Scheduling
             _logger = logger ?? NullLogger.Instance;
         }
 
+        /// <summary>The engine's execution options and their effective time (D04): one snapshot a step, read by the
+        /// admission of the step's requests, its plan, this executor and the prefix cache alike. Follows the environment's
+        /// TS_* overrides at step boundaries unless the host gave explicit options (<see cref="ExecutionOptionsSource.Fixed"/>).
+        /// Set before the prefix cache is initialized.</summary>
+        internal ExecutionOptionsSource OptionsSource { get; set; } = ExecutionOptionsSource.FollowEnvironment();
+
+        private bool _stepBegun;
+
+        /// <summary>A step boundary (the engine's, before it schedules): the options snapshot every reader of the step
+        /// reads. <see cref="ExecuteStep"/> begins one itself when its caller did not.</summary>
+        internal ExecutionOptions BeginStep()
+        {
+            _stepBegun = true;
+            return OptionsSource.BeginStep();
+        }
+
+        /// <summary>The current step's options snapshot.</summary>
+        internal ExecutionOptions StepOptions => OptionsSource.Current;
+
         public IModelArchitecture Model => _model;
         public SequenceState? CurrentOwner => _currentOwner;
         internal PrefixCacheCoordinator? RadixCache { get; private set; }
@@ -232,7 +254,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (!configuration.EnablePrefixCaching || _model is not IPrefixCacheModel prefixModel) return;
             PrefixCacheCapabilities capabilities = prefixModel.GetPrefixCacheCapabilities();
             RadixCache = new PrefixCacheCoordinator(_model, _pool, _scheduler, capabilities, _logger,
-                configuration.PromptTailCheckpointMinTokens);
+                configuration.PromptTailCheckpointMinTokens, () => OptionsSource.Current);
             _scheduler.AttachRadixCacheContinuation(RadixCache, ComputeFusedContinuationLcp, TryAdoptFusedContinuation);
         }
 
@@ -244,8 +266,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// <see cref="ExecutionPlan"/> — an ordered candidate chain plus the
         /// reasons rejected paths were rejected. The executor then runs the
         /// first candidate that accepts the step; declinable candidates
-        /// (MTP arming/continuity, linear→paged migration, a model refusing a
-        /// specific batch) fall through to the next entry in the chain, whose
+        /// (MTP arming/continuity, a sequence whose K/V lives only in the linear
+        /// cache, a model refusing a specific batch) fall through to the next entry in the chain, whose
         /// last entry (<see cref="ExecutionPathKind.PerSequence"/>) never
         /// declines.
         ///
@@ -260,8 +282,14 @@ namespace TensorSharp.Runtime.Scheduling
             // thread). Without this lock a parallel image-bearing request
             // and the engine's worker race the Metal command queue and
             // ggml_metal_synchronize aborts the process. A request already
-            // waiting for the lock goes first (see GpuLockWaiters).
+            // waiting for the lock goes first (see GpuLockWaiters). The engine
+            // worker calls this holding the lock for its whole step, having
+            // yielded before it took it; the yield here then returns at once.
             GpuLockWaiters.YieldToWaiters(_model.GpuComputeLock, MaxYieldToPreparation);
+            // The step's options snapshot: the engine began it before scheduling (so admission read it too); a caller that
+            // drives the executor directly gets one here.
+            ExecutionOptions options = _stepBegun ? StepOptions : OptionsSource.BeginStep();
+            _stepBegun = false;
             lock (_model.GpuComputeLock)
             {
                 // A request adapter (text LoRA) is selected on the model for exactly this
@@ -290,15 +318,11 @@ namespace TensorSharp.Runtime.Scheduling
                     }
                     // The scheduler freed the previous owner's blocks during
                     // FinishSequence / PreemptSequence, but our _currentOwner
-                    // reference outlives that. Without this reset, the next
-                    // step's TryPrepareSequencesForPagedIfNeeded would call into
-                    // TryMigrateLinearKVToPaged with NumBlocks==0 (it returns
-                    // false and the executor logs a misleading "linear→paged
-                    // migration failed" warning), and EnsureOwnership on the
-                    // new sequence would try to extract state out of the dead
-                    // owner. Treat anything that's not Running as "no owner";
-                    // the model's linear cache will be reset cleanly when the
-                    // new sequence claims ownership.
+                    // reference outlives that. Without this reset,
+                    // EnsureOwnership on the new sequence would try to extract
+                    // state out of the dead owner. Treat anything that's not
+                    // Running as "no owner"; the model's linear cache will be
+                    // reset cleanly when the new sequence claims ownership.
                     if (_currentOwner != null && _currentOwner.Status != SequenceStatus.Running)
                     {
                         _currentOwner = null;
@@ -312,10 +336,10 @@ namespace TensorSharp.Runtime.Scheduling
                     // what this step's requests need (ExecutionStepFeatures), then
                     // ask the planner for the candidate chain. All the "which
                     // path?" logic lives in ExecutionPlanner.PlanStep; this method
-                    // only executes the plan. Options/capabilities are snapshotted
-                    // per step because several are env-var backed and tests toggle
-                    // them at runtime.
-                    var options = ExecutionOptions.FromEnvironment();
+                    // only executes the plan. The options are the step's snapshot
+                    // (OptionsSource: one version per step, changed only at step
+                    // boundaries); capabilities are read per step because a model's
+                    // can change between steps (pending media, a retiring load).
                     var caps = ExecutionCapabilities.FromModel(_model);
                     var features = ComputeStepFeatures(output, caps);
                     var plan = ExecutionPlanner.PlanStep(caps, options, PlanConfig, features);
@@ -325,6 +349,7 @@ namespace TensorSharp.Runtime.Scheduling
                     if (plan.SpeculationRefusal != null)
                         WarnSpeculationRefusedOnce(plan.SpeculationRefusal);
                     LogPlanTransition(plan);
+                    NoteSpeculationDeclined(plan, output);
 
                     for (int i = 0; i < plan.Candidates.Count; i++)
                     {
@@ -421,8 +446,13 @@ namespace TensorSharp.Runtime.Scheduling
 
         // Bound on how long a step waits for a request thread to take the GPU lock
         // (TS_GPU_LOCK_YIELD_MS; 0 lets the worker take it first, as before).
-        private static readonly TimeSpan MaxYieldToPreparation = TimeSpan.FromMilliseconds(
+        private static readonly TimeSpan DefaultMaxYieldToPreparation = TimeSpan.FromMilliseconds(
             int.TryParse(Environment.GetEnvironmentVariable("TS_GPU_LOCK_YIELD_MS"), out int yieldMs) && yieldMs >= 0 ? yieldMs : 100);
+
+        /// <summary>How long a step waits, at most, for a thread registered as waiting for the GPU compute lock to take
+        /// it (<see cref="GpuLockWaiters.YieldToWaiters"/>); the engine worker yields as long before its own step.
+        /// TS_GPU_LOCK_YIELD_MS, settable for tests.</summary>
+        internal TimeSpan MaxYieldToPreparation { get; set; } = DefaultMaxYieldToPreparation;
 
         /// <summary>TS_SCHED_PARALLEL_SAMPLE=0: a batched decode step samples its rows one after another
         /// (settable for tests).</summary>
@@ -595,19 +625,13 @@ namespace TensorSharp.Runtime.Scheduling
         private List<SequenceStepResult>? TryExecutePath(
             ExecutionPathKind path, SchedulerOutput output, ExecutionOptions options)
         {
-            // Groups' decode steps still in flight (IPipelinedBatchedDecode) leave their sequences' LastLogits unfilled:
-            // any step but another pipelined decode step finishes them first.
-            if (_model is IPipelinedBatchedDecode pipe && pipe.HasPendingPipelinedDecode
-                && (path != ExecutionPathKind.PerSequenceFused || !PipelinesStep(pipe, output, options)))
-                pipe.DrainPipelinedDecode();
+            // Another path's forwards may reuse the buffer a lone unified step lent its request.
+            if (path != ExecutionPathKind.Unified) ReclaimLentLogits();
             switch (path)
             {
                 case ExecutionPathKind.SpeculativePerSequence:
-                case ExecutionPathKind.SingleSequenceFused:
-                    // Both run the per-sequence executor; the plan kinds
-                    // differ only in WHY the route was chosen (linear-trunk
-                    // speculation, N=1 fused fast path, universal fallback),
-                    // which the plan log already records.
+                    // The per-sequence executor; linear-trunk speculation
+                    // runs on it.
                     return ExecuteStepPerSequence(output);
 
                 case ExecutionPathKind.PerSequence:
@@ -645,11 +669,9 @@ namespace TensorSharp.Runtime.Scheduling
             var textOutput = MakeSubOutput(textWork);
 
             // Run the declinable text batch before committing any multimodal
-            // per-sequence work. If the current linear owner participates in
-            // that text batch, copy it to paged storage but keep the linear
-            // owner authoritative until ForwardBatch accepts. A decline can
-            // then fall back on the complete linear tail; a failed migration
-            // likewise falls back before either subset advances.
+            // per-sequence work. A text sequence whose K/V lives only in the
+            // linear cache sends the subset to the linear/paged split before
+            // either subset advances.
             if (!TryPrepareSequencesForPagedIfNeeded(
                     batched,
                     textOutput,
@@ -670,7 +692,6 @@ namespace TensorSharp.Runtime.Scheduling
                 results.AddRange(ExecuteStepBatched(batched, textOutput));
                 foreach (var work in textWork)
                     work.Sequence.KvStateInPagedStorage = true;
-                CommitPreparedSequencesToPaged(linearFallbackSequences);
             }
             catch (NotSupportedException ex)
             {
@@ -689,36 +710,23 @@ namespace TensorSharp.Runtime.Scheduling
         }
 
         /// <summary>Batched paged dispatch (vLLM-style ForwardBatch). Returns
-        /// null (declining the step to the plan's next candidate) when the
-        /// owner's linear-to-paged migration fails or the model refuses this
-        /// specific batch with NotSupportedException.</summary>
+        /// null (declining the step to the plan's next candidate) when every
+        /// sequence can take the per-sequence route after a sequence's
+        /// linear-only K/V or the model's NotSupportedException kept the step
+        /// off ForwardBatch.</summary>
         private List<SequenceStepResult>? TryExecuteStepBatchedPaged(
             IBatchedPagedModel batched, SchedulerOutput output)
         {
-            // Before dispatching through ForwardBatch, make sure any sequence
-            // whose K/V history only lives in the linear cache (because it was
-            // being served by the N=1 fast path, or by a previous step that
-            // fell back to per-seq) is migrated into paged storage. Without
-            // this the batched paged-attention kernel would read zeros for the
-            // owner's prior positions and the sequence would emit a
-            // token-repeat loop.
+            // A sequence whose K/V history lives only in the linear cache (a
+            // previous step served it per sequence) cannot join ForwardBatch:
+            // the batched paged-attention kernel would read zeros for its
+            // prior positions and the sequence would emit a token-repeat loop.
+            // It is served where the linear cache is authoritative.
             if (!TryPrepareSequencesForPagedIfNeeded(
                     batched,
                     output,
                     out var linearFallbackSequences))
             {
-                // Migration was needed but couldn't proceed: either the model
-                // supports migration and it failed for this owner (worth
-                // flagging so we can diagnose), or the model never exposed
-                // migration and the owner accumulated linear-only state
-                // (expected, not a failure; serve via per-seq where the linear
-                // cache is still authoritative).
-                if (batched.SupportsLinearKVMigration)
-                {
-                    _logger.LogWarning(
-                        "BatchExecutor: linear-to-paged migration failed for {EngineRequestId}; falling back to per-seq path.",
-                        _currentOwner?.RequestId);
-                }
                 return ExecuteLinearAndPagedSplit(
                     batched, output, linearFallbackSequences);
             }
@@ -728,11 +736,9 @@ namespace TensorSharp.Runtime.Scheduling
                 var results = ExecuteStepBatched(batched, output);
                 // Any sequence that just ran through the batched path now has
                 // its K/V in paged storage; sticky-mark it so future steps
-                // don't try to send it back through the linear-cache-only N=1
-                // fast path.
+                // keep it off the linear-cache-only routes.
                 foreach (var work in output.ScheduledWork)
                     work.Sequence.KvStateInPagedStorage = true;
-                CommitPreparedSequencesToPaged(linearFallbackSequences);
                 return results;
             }
             catch (NotSupportedException ex)
@@ -769,19 +775,12 @@ namespace TensorSharp.Runtime.Scheduling
             _logger.LogInformation("BatchExecutor execution plan: {Plan}", desc);
         }
 
-        /// <summary>Prepare every scheduled sequence whose authoritative K/V is
-        /// linear-only for an upcoming paged batch. This includes the current
-        /// live owner even when its sticky paged flag is still true: a prior
-        /// per-sequence step may have appended a partial tail only to linear K/V.
-        ///
-        /// A non-current linear sequence is first restored from its pooled
-        /// snapshot and then migrated. Migrations are copy-only; no sticky flag
-        /// or ownership state is committed until ForwardBatch accepts, so a
-        /// decline can still restore/swap the complete linear histories.
-        /// <paramref name="linearFallbackSequences"/> records exactly those
-        /// sequences whose state is safe to serve through Forward after a
-        /// decline. Already-paged sequences are deliberately absent because
-        /// model-owned paged arrays are not the same storage as BlockPool.</summary>
+        /// <summary>Whether every scheduled sequence can join a paged batch: false where one's authoritative K/V is
+        /// linear-only, the current live owner included even when its sticky paged flag is still true (a prior
+        /// per-sequence step may have appended a partial tail only to linear K/V). The first such sequence, the live
+        /// owner only when no other is, is recorded in <paramref name="linearFallbackSequences"/>: its state is safe to
+        /// serve through Forward. Already-paged sequences are deliberately absent because model-owned paged arrays are
+        /// not the same storage as BlockPool.</summary>
         private bool TryPrepareSequencesForPagedIfNeeded(
             IBatchedPagedModel batched,
             SchedulerOutput output,
@@ -791,55 +790,19 @@ namespace TensorSharp.Runtime.Scheduling
             if (output == null || output.ScheduledWork.Count == 0)
                 return true;
 
-            SequenceState? initialOwner = _currentOwner;
-            var candidates = new List<SequenceState>();
+            SequenceState? owner = _currentOwner, linearOnly = null;
             foreach (var work in output.ScheduledWork)
             {
                 var seq = work.Sequence;
-                if (seq.NumComputedTokens <= 0)
+                if (seq.NumComputedTokens <= 0 || (seq.KvStateInPagedStorage && !ReferenceEquals(seq, owner)))
                     continue;
-                if (seq.KvStateInPagedStorage && !ReferenceEquals(seq, initialOwner))
-                    continue;
-                if (!candidates.Contains(seq))
-                    candidates.Add(seq);
+                if (linearOnly == null || ReferenceEquals(linearOnly, owner))
+                    linearOnly = seq;
             }
-
-            // Restore/migrate the original owner last. That leaves its live
-            // linear tail resident if the declinable batch refuses the step.
-            candidates.Sort((left, right) =>
-            {
-                bool leftIsOwner = ReferenceEquals(left, initialOwner);
-                bool rightIsOwner = ReferenceEquals(right, initialOwner);
-                return leftIsOwner == rightIsOwner ? 0 : leftIsOwner ? 1 : -1;
-            });
-
-            foreach (var seq in candidates)
-            {
-                linearFallbackSequences.Add(seq);
-                if (!batched.SupportsLinearKVMigration)
-                    return false;
-
-                if (!ReferenceEquals(_currentOwner, seq))
-                {
-                    // Without a portable snapshot there is no way to make a
-                    // non-current linear history resident for migration.
-                    if (!_model.SupportsKVStateSnapshot
-                        || !_model.SupportsCrossSequenceKvReuse)
-                    {
-                        return false;
-                    }
-                    EnsureOwnership(seq);
-                }
-
-                if (!ReferenceEquals(_currentOwner, seq)
-                    || _ownerTokensInModel < seq.NumComputedTokens
-                    || !batched.TryMigrateLinearKVToPaged(seq, _blockSize))
-                {
-                    return false;
-                }
-            }
-
-            return true;
+            if (linearOnly == null)
+                return true;
+            linearFallbackSequences.Add(linearOnly);
+            return false;
         }
 
         /// <summary>After a multi-sequence ForwardBatch decline, serve only
@@ -937,30 +900,12 @@ namespace TensorSharp.Runtime.Scheduling
             return ExecuteStepPerSequence(output);
         }
 
-        /// <summary>Commit a successful linear-to-paged handoff after the model
-        /// accepts the batched step. Before this point the live linear owner
-        /// remains authoritative for a runtime decline.</summary>
-        private void CommitPreparedSequencesToPaged(
-            HashSet<SequenceState> linearFallbackSequences)
-        {
-            if (_currentOwner != null && linearFallbackSequences.Contains(_currentOwner))
-                ClearLinearOwner();
-        }
-
         /// <summary>Give <paramref name="seq"/> its own copy of logits it may be
         /// borrowing from the model's reusable output buffer.</summary>
         private static void DetachBorrowedLogits(SequenceState? seq)
         {
             if (seq?.LastLogits != null)
                 seq.LastLogits = (float[])seq.LastLogits.Clone();
-        }
-
-        private void ClearLinearOwner()
-        {
-            _currentOwner = null;
-            _ownerTokensInModel = 0;
-            _ownerForwardedTokens = 0;
-            _liveCacheValid = false;
         }
 
         private bool _speculationRefusedWarned;
@@ -1223,6 +1168,7 @@ namespace TensorSharp.Runtime.Scheduling
             _specPrefixReuseDeclineWarned = false;
             _sharedGovernor = null;   // a new policy is measured afresh
             _sharedGovernorProfile = null;
+            _batchedSpecGovernors.Clear();
         }
 
         private static readonly bool _cbDebug =
@@ -1243,16 +1189,7 @@ namespace TensorSharp.Runtime.Scheduling
         /// the path does not itself CAPTURE blocks back into the shared pool
         /// (a concurrent request never writes the shared block storage), so it
         /// can't corrupt blocks shared via copy-on-write.</summary>
-        // TS_SCHED_PIPELINE_DECODE=0: a model that can keep two groups' decode steps in flight decodes every step as one
-        // batch instead (IPipelinedBatchedDecode; the same tokens either way).
-        private static readonly bool s_pipelineDecode =
-            !string.Equals(Environment.GetEnvironmentVariable("TS_SCHED_PIPELINE_DECODE"), "0", StringComparison.Ordinal);
-
-        /// <summary>Steps whose decoders ran as two groups in flight (tests, diagnostics).</summary>
-        internal static long PipelinedDecodeSteps;
-
         private KeyValuePair<string, object?> _phaseArchitectureTag;
-        private static readonly KeyValuePair<string, object?> s_phaseFinish = new(Telemetry.TelemetryAttributes.StepPhase, "finish");
         private static readonly KeyValuePair<string, object?> s_phaseSample = new(Telemetry.TelemetryAttributes.StepPhase, "sample");
         private static readonly KeyValuePair<string, object?> s_phaseIssue = new(Telemetry.TelemetryAttributes.StepPhase, "issue");
 
@@ -1273,152 +1210,6 @@ namespace TensorSharp.Runtime.Scheduling
             histogram.Record((double)(now - since) / Stopwatch.Frequency, _phaseArchitectureTag, phase,
                 new KeyValuePair<string, object?>(Telemetry.TelemetryAttributes.RowsBucket, Telemetry.TelemetryAttributes.RowsBucketOf(rows)));
             return now;
-        }
-
-        // Each decoding sequence's group while it pipelines, and its order of joining (a group's rows keep that order, so
-        // its captured steps are reused while its members stay).
-        private readonly Dictionary<string, (int Group, long Rank)> _pipeGroupOf = new Dictionary<string, (int, long)>(StringComparer.Ordinal);
-        private long _pipeRank;
-
-        /// <summary>Whether this step's decoders run as pipelined groups: a model that keeps two in flight, every scheduled
-        /// item a decode step (two or more), and no speculation (whose paths read the logits) unless the model's groups
-        /// outrun its batched verify (<see cref="IPipelinedBatchedDecode.PipelinedDecodeOutrunsSpeculation"/>).</summary>
-        private bool PipelinesStep(IPipelinedBatchedDecode pipe, SchedulerOutput output, ExecutionOptions options)
-        {
-            if (!s_pipelineDecode || !options.BatchedFusedDecodeEnabled
-                || (SpeculationEnabledThisStep && !pipe.PipelinedDecodeOutrunsSpeculation)
-                || output.ScheduledWork.Count < 2 || pipe.PipelinedDecodeGroups < 2)
-                return false;
-            foreach (var work in output.ScheduledWork)
-                if (work.IsPrefill)
-                    return false;
-            return true;
-        }
-
-        /// <summary>The step's decoders in two groups, each in the order it joined; null when there are fewer than two. A
-        /// sequence keeps its group; a new one joins the smaller; groups are dealt again (after the steps in flight finish,
-        /// as rows change groups) only when one is empty or holds two more than the other.</summary>
-        private List<ScheduledSequenceWork>[]? PipelineGroups(IPipelinedBatchedDecode pipe, List<ScheduledSequenceWork> decodeWork)
-        {
-            if (decodeWork.Count < 2)
-                return null;
-            var live = new HashSet<string>(decodeWork.Select(w => w.Sequence.RequestId), StringComparer.Ordinal);
-            foreach (var id in _pipeGroupOf.Keys.Where(k => !live.Contains(k)).ToList())
-                _pipeGroupOf.Remove(id);
-            var counts = new int[2];
-            foreach (var (group, _) in _pipeGroupOf.Values)
-                counts[group]++;
-            foreach (var work in decodeWork)
-            {
-                string id = work.Sequence.RequestId;
-                if (_pipeGroupOf.ContainsKey(id))
-                    continue;
-                int g = counts[1] < counts[0] ? 1 : 0;
-                _pipeGroupOf[id] = (g, _pipeRank++);
-                counts[g]++;
-            }
-            if (Math.Min(counts[0], counts[1]) < 1 || Math.Abs(counts[0] - counts[1]) > 2)
-            {
-                // Rows change groups: the steps in flight finish first, then the groups are dealt in turn.
-                pipe.DrainPipelinedDecode();
-                var ordered = _pipeGroupOf.OrderBy(kv => kv.Value.Rank).Select(kv => kv.Key).ToList();
-                for (int i = 0; i < ordered.Count; i++)
-                    _pipeGroupOf[ordered[i]] = (i % 2, _pipeGroupOf[ordered[i]].Rank);
-            }
-            var groups = new[] { new List<ScheduledSequenceWork>(), new List<ScheduledSequenceWork>() };
-            foreach (var work in decodeWork.OrderBy(w => _pipeGroupOf[w.Sequence.RequestId].Rank))
-                groups[_pipeGroupOf[work.Sequence.RequestId].Group].Add(work);
-            return groups[0].Count >= 1 && groups[1].Count >= 1 ? groups : null;
-        }
-
-        /// <summary>
-        /// The decode step as two groups in flight: for each group, finish its previous step (its rows' logits), sample its
-        /// rows from them, and issue its next step without waiting for it. The ids handled (their tokens appended), or null
-        /// when the step was not split (nothing changed). A group the model declines decodes as one synchronous batch, or,
-        /// declined too, keeps its drawn tokens for the round-robin loop.
-        /// </summary>
-        private HashSet<string>? TryPipelinedDecode(IBatchedPagedModel fused, IPipelinedBatchedDecode pipe,
-            List<ScheduledSequenceWork> decodeWork, List<SequenceStepResult> results)
-        {
-            var groups = PipelineGroups(pipe, decodeWork);
-            if (groups == null)
-                return null;
-            HashSet<string>? handled = null;
-            for (int g = 0; g < groups.Length; g++)
-            {
-                var work = groups[g];
-                int cnt = work.Count;
-                long phaseAt = Stopwatch.GetTimestamp();
-                pipe.FinishPipelinedDecode(g);
-                phaseAt = RecordStepPhase(s_phaseFinish, phaseAt, cnt);
-                var ids = new string[cnt];
-                var toks = new int[cnt];
-                var pos = new int[cnt];
-                if (ParallelSampling && cnt >= ParallelSamplingMinRows && !FirstTokenLogitsDump.IsArmed)
-                {
-                    try
-                    {
-                        Parallel.For(0, cnt, i => toks[i] = PeekPendingOrSample(work[i].Sequence));
-                    }
-                    catch (AggregateException ae) when (ae.InnerExceptions.Count > 0)
-                    {
-                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ae.InnerExceptions[0]).Throw();
-                    }
-                    Interlocked.Increment(ref ParallelSampledSteps);
-                }
-                else
-                    for (int i = 0; i < cnt; i++)
-                        toks[i] = PeekPendingOrSample(work[i].Sequence);
-                for (int i = 0; i < cnt; i++)
-                {
-                    pos[i] = work[i].Sequence.NumComputedTokens;
-                    ids[i] = work[i].Sequence.RequestId;
-                }
-                var outLogits = new float[cnt][];
-                phaseAt = RecordStepPhase(s_phaseSample, phaseAt, cnt);
-                long started = Stopwatch.GetTimestamp();
-                bool ok = pipe.TryIssuePipelinedDecode(g, ids, toks, pos, outLogits);
-                if (!ok)
-                {
-                    pipe.DrainPipelinedDecode();
-                    ok = fused.TryForwardBatchedFusedDecode(ids, toks, pos, outLogits);
-                }
-                RecordStepPhase(s_phaseIssue, phaseAt, cnt);
-                if (!ok)
-                {
-                    // Keep the draws (a stochastic sampler advanced) for the round-robin loop, as the batched path does.
-                    for (int i = 0; i < cnt; i++)
-                    {
-                        work[i].Sequence.PendingDeviceToken = toks[i];
-                        work[i].Sequence.PendingDevicePosition = pos[i];
-                    }
-                    continue;
-                }
-                long ticksPerSequence = (Stopwatch.GetTimestamp() - started) / cnt;
-                ReportBatchedFusedDecodeSuccess(cnt);
-                for (int i = 0; i < cnt; i++)
-                {
-                    var seq = work[i].Sequence;
-                    seq.AppendOutputToken(toks[i]);
-                    seq.PendingDeviceToken = null;
-                    seq.LastLogits = outLogits[i];
-                    seq.AdvanceComputedTokens(1);
-                    if (!seq.FirstTokenAt.HasValue) seq.FirstTokenAt = DateTime.UtcNow;
-                    results.Add(new SequenceStepResult
-                    {
-                        Sequence = seq,
-                        TokensForwarded = 1,
-                        SampledToken = toks[i],
-                        IsPrefill = false,
-                        FullBlocksCaptured = 0,
-                        ForwardElapsedTicks = ticksPerSequence,
-                    });
-                    (handled ??= new HashSet<string>(StringComparer.Ordinal)).Add(seq.RequestId);
-                }
-            }
-            if (handled != null)
-                Interlocked.Increment(ref PipelinedDecodeSteps);
-            return handled;
         }
 
         private List<SequenceStepResult> ExecuteStepPerSequenceFused(
@@ -1507,58 +1298,17 @@ namespace TensorSharp.Runtime.Scheduling
                         fused.CanBatchDecode(work.Sequence.RequestId, work.Sequence.NumComputedTokens))
                         decodeWork.Add(work);
                 int dn = decodeWork.Count;
-                // A layer split's GPUs each run one group's half at a time (IPipelinedBatchedDecode): the step's
-                // decoders in two groups, each group's step left in flight until the group samples again.
-                bool pipelined = false;
-                if (dn == n && _model is IPipelinedBatchedDecode pipe && PipelinesStep(pipe, output, options))
-                {
-                    try
-                    {
-                        var handled = TryPipelinedDecode(fused, pipe, decodeWork, results);
-                        if (handled != null)
-                        {
-                            if (handled.Count == n)
-                                return results;
-                            handledBatched = handled;
-                            pipelined = true;
-                        }
-                        else if (pipe.HasPendingPipelinedDecode)
-                            pipe.DrainPipelinedDecode();
-                    }
-                    catch (Exception ex)
-                    {
-                        // As the batched path below: a throwing kernel may have written some caches, so the whole
-                        // decode subset fails rather than retrying against partially advanced state.
-                        handledBatched = new HashSet<string>(decodeWork.Select(work => work.Sequence.RequestId));
-                        results.RemoveAll(result => handledBatched.Contains(result.Sequence.RequestId));
-                        _logger.LogError(ex, "Pipelined batched decode failed for {Count} sequences; failing the affected requests.", dn);
-                        foreach (var work in decodeWork)
-                        {
-                            var seq = work.Sequence;
-                            seq.Error = ex;
-                            results.Add(new SequenceStepResult { Sequence = seq, Error = ex });
-                        }
-                        return results;
-                    }
-                }
                 // A lone decode beside prefill chunks speculates too. Decoding it one
                 // token per step behind another request's 2048-token chunk (~300 ms a
                 // step) stretched a 41-token reply over seconds; the batched verify of a
                 // single sequence costs about what that plain decode does.
-                bool speculate = !pipelined && (dn >= 2 || (dn == 1
-                    && !_pendingRetainedFusedTruncations.ContainsKey(decodeWork[0].Sequence.RequestId)));
-                // The step's prompt chunk rides the batched verify when the model can carry it:
-                // one forward for both, so the verify reads no weights of its own.
-                HashSet<string>? mixedHandled = null;
-                ScheduledSequenceWork? mixedWork = speculate ? TryStageMixedPrefill(fused, output, results, ref mixedHandled) : null;
-                long specStarted = Stopwatch.GetTimestamp();
+                bool speculate = dn >= 2 || (dn == 1
+                    && !_pendingRetainedFusedTruncations.ContainsKey(decodeWork[0].Sequence.RequestId));
                 bool speculated = speculate && TryRunBatchedSpeculativeSubset(decodeWork, results, ref handledBatched);
-                if (mixedWork != null)
-                    CompleteMixedPrefill(mixedWork, Stopwatch.GetTimestamp() - specStarted, results, ref mixedHandled);
                 // No batched verify: on a trunk that prefers it, one sequence takes a solo speculative turn instead.
-                if (!pipelined && !speculated && dn >= 2 && dn == n && TrySpeculativeTurn(fused, decodeWork, results))
+                if (!speculated && dn >= 2 && dn == n && TrySpeculativeTurn(fused, decodeWork, results))
                     return results;
-                if (!pipelined && !speculated && dn >= 2)
+                if (!speculated && dn >= 2)
                 {
                     var reqIds = new string[dn];
                     var btokens = new int[dn];
@@ -1719,11 +1469,6 @@ namespace TensorSharp.Runtime.Scheduling
                             results.Add(new SequenceStepResult { Sequence = seq, Error = ex });
                         }
                     }
-                }
-                if (mixedHandled != null)
-                {
-                    handledBatched ??= new HashSet<string>(StringComparer.Ordinal);
-                    handledBatched.UnionWith(mixedHandled);
                 }
                 if (handledBatched != null && handledBatched.Count == n)
                     return results;
@@ -1940,100 +1685,6 @@ namespace TensorSharp.Runtime.Scheduling
                 }
             }
             return results;
-        }
-
-        // TS_SCHED_MIXED_STEP=0 keeps a step's prompt chunk out of its batched verify.
-        private static readonly bool s_mixedStep = Environment.GetEnvironmentVariable("TS_SCHED_MIXED_STEP") != "0";
-
-        /// <summary>
-        /// Stage the step's one prompt chunk to ride its batched verify (see
-        /// <see cref="IMixedStepPrefillTarget"/>), its holder bound and its media queued as the
-        /// per-sequence loop does. Null when the step has no such chunk or the model declines it;
-        /// a sequence whose step ended while binding goes to <paramref name="handled"/>.
-        /// </summary>
-        private ScheduledSequenceWork? TryStageMixedPrefill(IBatchedPagedModel fused, SchedulerOutput output,
-            List<SequenceStepResult> results, ref HashSet<string>? handled)
-        {
-            if (!s_mixedStep || _model is not IMixedStepPrefillTarget target)
-                return null;
-            ScheduledSequenceWork? pick = null;
-            foreach (var work in output.ScheduledWork)
-            {
-                if (!work.IsPrefill)
-                    continue;
-                // Several chunks share their weight reads in the batched prefill instead.
-                if (pick != null)
-                    return null;
-                pick = work;
-            }
-            if (pick == null)
-                return null;
-            var seq = pick.Sequence;
-            int prevComputed = seq.NumComputedTokens;
-            try
-            {
-                if (!BindFusedHolder(fused, seq, results))
-                {
-                    (handled ??= new HashSet<string>(StringComparer.Ordinal)).Add(seq.RequestId);
-                    return null;
-                }
-                int[] tokens = BuildPrefillChunk(seq, pick);
-                int position = seq.NumComputedTokens, end = position + tokens.Length;
-                _model.MultimodalInjector?.QueuePromptEmbeddingsForSlice(position, tokens.Length, seq.RequestId);
-                bool whole = end >= seq.PromptTokens.Count || seq.IsPublicCheckpointBoundary(end);
-                return target.StageMixedPrefill(seq.RequestId, tokens, position, whole) ? pick : null;
-            }
-            catch (SequenceSlotUnavailableException ex) when (seq.NumComputedTokens == prevComputed
-                                                               && !fused.HasFusedSequenceCache(seq.RequestId))
-            {
-                _logger.LogDebug("No sequence slot for {EngineRequestId} yet: {Reason}", seq.RequestId, ex.Message);
-                results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Fused per-seq step failed for sequence {EngineRequestId}", seq.RequestId);
-                results.Add(new SequenceStepResult { Sequence = seq, Error = ex });
-                seq.Error = ex;
-            }
-            (handled ??= new HashSet<string>(StringComparer.Ordinal)).Add(seq.RequestId);
-            return null;
-        }
-
-        /// <summary>Book the staged chunk the batched verify ran (a prefix of it when the model
-        /// trimmed it to its GEMM tiles); one no verify ran stays for the per-sequence loop.</summary>
-        private void CompleteMixedPrefill(ScheduledSequenceWork work, long elapsedTicks, List<SequenceStepResult> results,
-            ref HashSet<string>? handled)
-        {
-            var seq = work.Sequence;
-            try
-            {
-                bool carried = ((IMixedStepPrefillTarget)_model).TakeMixedPrefill(seq.RequestId, out int ran, out float[]? logits);
-                if (s_batchedSpecLog)
-                    Console.Error.WriteLine($"[mixed-step] {seq.RequestId} @{seq.NumComputedTokens} " +
-                        $"{(carried ? $"ran {ran}/{work.NumScheduledTokens}" : $"not carried ({work.NumScheduledTokens})")}");
-                if (!carried)
-                    return;
-                seq.LastLogits = logits;
-                seq.AdvanceComputedTokens(ran);
-                MaybeCheckpointSharedPrefix(seq);
-                results.Add(new SequenceStepResult
-                {
-                    Sequence = seq,
-                    TokensForwarded = ran,
-                    SampledToken = -1,
-                    IsPrefill = true,
-                    FullBlocksCaptured = 0,
-                    ForwardElapsedTicks = elapsedTicks,
-                });
-            }
-            catch (Exception ex)
-            {
-                // The forward that carried it may have written its cache: fail it rather than rerun it.
-                _logger.LogError(ex, "Mixed-step prefill failed for sequence {EngineRequestId}", seq.RequestId);
-                results.Add(new SequenceStepResult { Sequence = seq, Error = ex });
-                seq.Error = ex;
-            }
-            (handled ??= new HashSet<string>(StringComparer.Ordinal)).Add(seq.RequestId);
         }
 
         /// <summary>Bind <paramref name="seq"/>'s per-request holder for this step's forward: rewind a
@@ -2443,20 +2094,55 @@ namespace TensorSharp.Runtime.Scheduling
             return results;
         }
 
+        /// <summary>The request whose last logits a lone unified step left in the model's reusable buffer
+        /// (<see cref="IUnifiedBatchModel.LendsLoneLogits"/>), until a step forwards another request.</summary>
+        private SequenceState? _lentLogitsOwner;
+
+        /// <summary>Gives the request a lone unified step lent the model's logits buffer its own copy of them, unless it
+        /// is <paramref name="keep"/> (the next step forwards that request alone: it draws before its forward). Called
+        /// before anything else may run on the model: a step for another request, the model's idle work.</summary>
+        internal void ReclaimLentLogits(SequenceState? keep = null)
+        {
+            if (_lentLogitsOwner == null || ReferenceEquals(_lentLogitsOwner, keep)) return;
+            if (!_lentLogitsOwner.Status.IsFinished()) DetachBorrowedLogits(_lentLogitsOwner);
+            _lentLogitsOwner = null;
+        }
+
         /// <summary>
         /// The unified step (<see cref="ExecutionPathKind.Unified"/>): every scheduled request runs on its own slot, in
         /// batched forwards. Speculating requests' decode tokens are drafted per request (each over its own drafter
         /// state) and verified together in one forward (<see cref="TryBatchedSpeculativeDecode"/>); every other
         /// prompt chunk and decode token goes into one forward. A request with pending media embeddings runs its chunk
         /// through the model's media path on its slot. A failed forward fails the requests it carried.
+        /// A step that forwards one request alone lets it keep its logits in the model's own buffer
+        /// (<see cref="IUnifiedBatchModel.LendsLoneLogits"/>): nothing else runs before it draws from them, and the next
+        /// step that forwards another request copies them first. Any other step gives every request its own logits.
         /// </summary>
         private List<SequenceStepResult> ExecuteStepUnified(IUnifiedBatchModel model, SchedulerOutput output)
         {
+            SequenceState? lone = output.ScheduledWork.Count == 1 ? output.ScheduledWork[0].Sequence : null;
+            ReclaimLentLogits(keep: lone);
+            if (lone == null) return ExecuteStepUnifiedCore(model, output);
+            model.LendsLoneLogits = true;
+            try
+            {
+                return ExecuteStepUnifiedCore(model, output);
+            }
+            finally
+            {
+                model.LendsLoneLogits = false;
+                _lentLogitsOwner = lone;
+            }
+        }
+
+        private List<SequenceStepResult> ExecuteStepUnifiedCore(IUnifiedBatchModel model, SchedulerOutput output)
+        {
             var results = new List<SequenceStepResult>(output.ScheduledWork.Count);
             var prepared = new List<ScheduledSequenceWork>(output.ScheduledWork.Count);
-            int kvReserveMax = ExecutionOptions.FromEnvironment().KvGenerationReserveMax;
+            int kvReserveMax = StepOptions.KvGenerationReserveMax;
             // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream.
-            int verifySlack = SpeculationEnabledThisStep && _model is IBatchedSpeculativeTarget verifier ? verifier.BatchedSpecWindow(1) : 0;
+            int verifySlack = _model is IBatchedSpeculativeTarget verifier
+                && (SpeculationEnabledThisStep || verifier.CanonicalGreedyPrefillChunk > 0) ? verifier.BatchedSpecWindow(1) : 0;
             foreach (var work in output.ScheduledWork)
             {
                 var seq = work.Sequence;
@@ -2466,17 +2152,9 @@ namespace TensorSharp.Runtime.Scheduling
                     // continued the others) continues its conversation's drafter context before its slot asks the device for
                     // room, which gives back the kept contexts no request holds.
                     if (SpeculationEnabledThisStep) EnsureDraftContinuation(seq);
-                    // A slot adopted past this prompt rewinds, a revoked live-cache claim is dropped and a reused
-                    // prefix is injected the way a per-request holder binds (BindFusedHolder).
-                    if (_model is IBatchedPagedModel holders
-                        && (_pendingRetainedFusedTruncations.ContainsKey(seq.RequestId)
-                            || (!holders.HasFusedSequenceCache(seq.RequestId) && (seq.NumComputedTokens > 0 || seq.UsesLiveCacheContinuation))))
-                    {
-                        bool bound;
-                        try { bound = BindFusedHolder(holders, seq, results); }
-                        finally { holders.RestorePrimaryCache(); }
-                        if (!bound) continue;
-                    }
+                    // A state adopted past this prompt rewinds and a revoked live-cache claim is dropped, through the model's
+                    // state store (or, for a model on the legacy holder protocol, its adapter: UnifiedStateBinding).
+                    if (!UnifiedState.Prepare(model, seq, results)) continue;
                     int reserve = ResolvePrefillReservation(seq.PromptTokens.Count, seq.MaxNewTokens, _model.MaxContextLength, kvReserveMax);
                     reserve = (int)Math.Min(_model.MaxContextLength, (long)reserve + verifySlack);
                     // What this step needs: the prompt and its first token (a request too long for the device is refused before
@@ -2484,9 +2162,7 @@ namespace TensorSharp.Runtime.Scheduling
                     long needed = Math.Max((long)seq.PromptTokens.Count + 1, (long)seq.NumComputedTokens + work.NumScheduledTokens) + verifySlack;
                     int required = (int)Math.Min(reserve, Math.Min(_model.MaxContextLength, needed));
                     int held = model.EnsureSequenceSlot(seq.RequestId, reserve, required);
-                    if (held != seq.NumComputedTokens)
-                        throw new InvalidOperationException(
-                            $"{seq.RequestId}: its slot holds {held} tokens, the sequence {seq.NumComputedTokens}.");
+                    UnifiedState.Reconcile(model, seq, held);
                     prepared.Add(work);
                 }
                 catch (SequenceSlotUnavailableException ex) when (seq.NumComputedTokens == 0)
@@ -2513,7 +2189,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // prompt step took 58 ms (an RTX PRO 6000 slice). Every request's step is its own: the order changes none
                 // of their results, and the speculating requests' tokens are published with the step's results as before.
                 var speculatingIds = new HashSet<string>(speculating.ConvertAll(work => work.Sequence.RequestId), StringComparer.Ordinal);
-                ForwardUnifiedWork(model, prepared, speculatingIds, results);
+                ForwardUnifiedApart(model, prepared, speculatingIds, results);
                 foreach (var result in results)
                     if (result.IsPrefill && result.Error == null && result.Sequence != null) PromptFinished(result.Sequence);
                 TryRunBatchedSpeculativeSubset(speculating, results, ref handled);
@@ -2530,9 +2206,87 @@ namespace TensorSharp.Runtime.Scheduling
             }
             if (speculating != null)
                 TryRunBatchedSpeculativeSubset(speculating, results, ref handled);
-            ForwardUnifiedWork(model, prepared, handled, results);
+            ForwardUnifiedApart(model, prepared, handled, results);
             return results;
         }
+
+        /// <summary>Forwards of the prepared requests not in <paramref name="skip"/>: with
+        /// <see cref="ExecutionOptions.UnifiedSplitsMixedSteps"/>, prompt chunks and plain decode tokens in forwards of their
+        /// own, the prompts first (their first tokens published in between, as the speculating step publishes them), so a
+        /// decode row is computed as in a step without prompts; otherwise all in one forward. With
+        /// <see cref="ExecutionOptions.UnifiedPromptsApart"/>, each prompt chunk in a forward of its own.</summary>
+        private void ForwardUnifiedApart(IUnifiedBatchModel model, List<ScheduledSequenceWork> prepared, HashSet<string>? skip,
+            List<SequenceStepResult> results)
+        {
+            int prompts = 0;
+            bool decodes = false;
+            foreach (var work in prepared)
+            {
+                if (skip != null && skip.Contains(work.Sequence.RequestId)) continue;
+                if (work.IsPrefill) prompts++;
+                else decodes = true;
+            }
+            bool promptsApart = prompts > 1 && StepOptions.UnifiedPromptsApart;
+            if (!promptsApart && !(prompts > 0 && decodes && StepOptions.UnifiedSplitsMixedSteps))
+            {
+                ForwardUnifiedWork(model, prepared, skip, results);
+                return;
+            }
+            if (promptsApart)
+            {
+                // Each prompt alone, then the decode rows (in one forward with them only when the mixed split is off).
+                bool decodesWithLastPrompt = decodes && !StepOptions.UnifiedSplitsMixedSteps;
+                var promptIds = new List<string>(prompts);
+                foreach (var work in prepared)
+                    if (work.IsPrefill && (skip == null || !skip.Contains(work.Sequence.RequestId))) promptIds.Add(work.Sequence.RequestId);
+                for (int p = 0; p < promptIds.Count; p++)
+                {
+                    bool last = p == promptIds.Count - 1;
+                    var others = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var work in prepared)
+                    {
+                        string id = work.Sequence.RequestId;
+                        bool keep = id == promptIds[p] || (last && decodesWithLastPrompt && !work.IsPrefill);
+                        if (!keep || (skip != null && skip.Contains(id))) others.Add(id);
+                    }
+                    int first = results.Count;
+                    ForwardUnifiedWork(model, prepared, others, results);
+                    if (PromptFinished != null && (!last || decodes))
+                        for (int i = first; i < results.Count; i++)
+                            if (results[i].IsPrefill && results[i].Error == null && results[i].Sequence != null) PromptFinished(results[i].Sequence);
+                }
+                PromptsRunApartForTests++;
+                if (!decodes || decodesWithLastPrompt) return;
+                var promptsDone = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var work in prepared)
+                    if (work.IsPrefill || (skip != null && skip.Contains(work.Sequence.RequestId))) promptsDone.Add(work.Sequence.RequestId);
+                ForwardUnifiedWork(model, prepared, promptsDone, results);
+                MixedStepsSplitForTests++;
+                return;
+            }
+            var withoutDecodes = new HashSet<string>(StringComparer.Ordinal);
+            var withoutPrompts = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var work in prepared)
+            {
+                string id = work.Sequence.RequestId;
+                bool skipped = skip != null && skip.Contains(id);
+                if (skipped || !work.IsPrefill) withoutDecodes.Add(id);
+                if (skipped || work.IsPrefill) withoutPrompts.Add(id);
+            }
+            int before = results.Count;
+            ForwardUnifiedWork(model, prepared, withoutDecodes, results);
+            if (PromptFinished != null)
+                for (int i = before; i < results.Count; i++)
+                    if (results[i].IsPrefill && results[i].Error == null && results[i].Sequence != null) PromptFinished(results[i].Sequence);
+            ForwardUnifiedWork(model, prepared, withoutPrompts, results);
+            MixedStepsSplitForTests++;
+        }
+
+        /// <summary>Unified steps whose prompt chunks and decode tokens ran as forwards of their own (tests).</summary>
+        internal long MixedStepsSplitForTests { get; private set; }
+
+        /// <summary>Unified steps whose prompt chunks ran in a forward each (<see cref="ExecutionOptions.UnifiedPromptsApart"/>; tests).</summary>
+        internal long PromptsRunApartForTests { get; private set; }
 
         /// <summary>
         /// Invoked on the engine's thread, inside a step, for each request whose prompt a unified step has just finished while
@@ -2547,6 +2301,19 @@ namespace TensorSharp.Runtime.Scheduling
         private void ForwardUnifiedWork(IUnifiedBatchModel model, List<ScheduledSequenceWork> prepared, HashSet<string>? skip,
             List<SequenceStepResult> results)
         {
+            bool canonical = _model is IBatchedSpeculativeTarget { CanonicalGreedyPrefillChunk: > 0 };
+            if (canonical && prepared.Count > 1)
+            {
+                var single = new List<ScheduledSequenceWork>(1) { prepared[0] };
+                foreach (var work in prepared)
+                {
+                    if (skip?.Contains(work.Sequence.RequestId) == true) continue;
+                    single[0] = work;
+                    ForwardUnifiedWork(model, single, null, results);
+                }
+                return;
+            }
+
             HashSet<string>? handled = skip;
             var batch = new List<(ScheduledSequenceWork Work, int[] Tokens, int Start, int Sampled, SpecSeqContext? Drafter, float[]? Row)>(prepared.Count);
             var injector = _model.MultimodalInjector;
@@ -2582,6 +2349,8 @@ namespace TensorSharp.Runtime.Scheduling
                             CompleteUnified(seq, chunk.Length, -1, logits, Stopwatch.GetTimestamp() - started, results);
                             continue;
                         }
+                        // A request in its own slot gets the hint the primary cache's prompt does (BuildPrefillChunk).
+                        HintNextPrefillChunk(seq, chunk.Length);
                         batch.Add((work, chunk, start, -1, seq.StepDriver == null ? PromptConditionedDrafter(seq, start) : null, null));
                     }
                     else if (seq.StepDriver is { } driver)
@@ -2662,15 +2431,17 @@ namespace TensorSharp.Runtime.Scheduling
                         ids, tokens, starts, stepRows, started, results);
                     return;
                 }
-                // Every request decodes, draws greedily and nothing reads its logits: the model picks the next tokens where the
-                // logits are and the next step takes them from the stash (as the batched fused decode's device-sampled path
-                // does). A prompt's last chunk reads its logits: its draw is the first token, which a first-token constraint
-                // may narrow.
+                // The model picks the next token where the logits are, and the next step takes it from the
+                // stash. An unconstrained final prompt chunk can use the same head on models that support it.
                 // Requests whose samplers suppress tokens (a reply-token policy: LFM3-Omni's media placeholders) take the
                 // device's pick too where the model suppresses them there, when every request suppresses the same tokens.
                 IReadOnlyList<int>? suppressed = null;
-                if (features == null && model.SupportsUnifiedGreedyIds && !FirstTokenLogitsDump.IsArmed
-                    && batch.TrueForAll(item => item.Sampled >= 0 && GreedyOnDevice(item.Work.Sequence.GetOrCreateSampler(), model, ref suppressed)))
+                bool greedyPrefill = StepOptions.UnifiedGreedyPrefill && model.SupportsUnifiedGreedyPrefill &&
+                    RadixCache == null && !Speculation.Enabled && !_cbDebug;
+                if (!canonical && features == null && model.SupportsUnifiedGreedyIds && !FirstTokenLogitsDump.IsArmed
+                    && batch.TrueForAll(item =>
+                        (item.Sampled >= 0 || (greedyPrefill && CanPickFirstTokenOnDevice(item.Work.Sequence, item.Start, item.Tokens.Length)))
+                        && GreedyOnDevice(item.Work.Sequence.GetOrCreateSampler(), model, ref suppressed)))
                 {
                     var next = new int[batch.Count];
                     if (suppressed is { Count: > 0 } ? model.TryForwardUnifiedGreedy(ids, tokens, starts, next, suppressed)
@@ -2678,7 +2449,8 @@ namespace TensorSharp.Runtime.Scheduling
                     {
                         RecordStepPhase(s_phaseIssue, started, stepRows);
                         long ticks = (Stopwatch.GetTimestamp() - started) / batch.Count;
-                        if (batch.Count >= 2) ReportBatchedFusedDecodeSuccess(batch.Count);
+                        if (batch.Count >= 2 && batch.TrueForAll(item => item.Sampled >= 0))
+                            ReportBatchedFusedDecodeSuccess(batch.Count);
                         for (int i = 0; i < batch.Count; i++)
                         {
                             var seq = batch[i].Work.Sequence;
@@ -2689,7 +2461,41 @@ namespace TensorSharp.Runtime.Scheduling
                         return;
                     }
                 }
-                if (!model.TryForwardUnified(ids, tokens, starts, lastLogits, features))
+                // Some requests draw as above and others from their logits (a sampled request among greedy ones, or greedy
+                // requests whose suppressed tokens differ): the step's one forward picks the largest group's tokens on the
+                // device and reads back the logits of the others only, each of which draws from its own as before.
+                if (!canonical && features == null && StepOptions.UnifiedGreedyRows && model.SupportsUnifiedGreedyRows && !FirstTokenLogitsDump.IsArmed
+                    && GreedyRows(batch, model, out bool[] greedyRows, out IReadOnlyList<int>? rowSuppressed))
+                {
+                    var next = new int[batch.Count];
+                    if (model.TryForwardUnifiedGreedyRows(ids, tokens, starts, greedyRows, next, lastLogits, rowSuppressed))
+                    {
+                        RecordStepPhase(s_phaseIssue, started, stepRows);
+                        long ticks = (Stopwatch.GetTimestamp() - started) / batch.Count;
+                        ReportBatchedFusedDecodeSuccess(batch.Count);
+                        GreedyRowStepsForTests++;
+                        for (int i = 0; i < batch.Count; i++)
+                        {
+                            var seq = batch[i].Work.Sequence;
+                            CompleteUnified(seq, tokens[i].Length, batch[i].Sampled, greedyRows[i] ? null : lastLogits[i], ticks, results);
+                            if (!greedyRows[i]) continue;
+                            seq.PendingDeviceToken = next[i];
+                            seq.PendingDevicePosition = seq.NumComputedTokens;
+                        }
+                        return;
+                    }
+                }
+                // Intermediate text chunks advance their slots without making a token available to the sampler.
+                // Use row I/O only when the entire forward can omit the head. One final or public checkpoint chunk
+                // keeps the ordinary forward for all of its companions. Adapter forwards keep their audited head.
+                // Self-following drafters keep their registered prompt rows through row I/O as well.
+                bool forwardedWithoutLogits = !canonical && decoders == 0 && features == null && model.SupportsUnifiedPrefillWithoutLogits
+                    && !_stepAdapterActive && !_cbDebug && !FirstTokenLogitsDump.IsArmed
+                    && batch.TrueForAll(item => item.Work.IsPrefill && item.Row == null && item.Work.Sequence.MediaSpans.Count == 0
+                        && MorePromptFollows(item.Work.Sequence, item.Start + item.Tokens.Length))
+                    && model.TryForwardUnifiedRows(ids, tokens, starts, new float[batch.Count][], new bool[batch.Count],
+                        lastLogits, new float[batch.Count][]);
+                if (!forwardedWithoutLogits && !model.TryForwardUnified(ids, tokens, starts, lastLogits, features))
                     throw new InvalidOperationException("the model declined a unified step whose slots it had prepared");
                 RecordStepPhase(s_phaseIssue, started, stepRows);
                 long ticksPerSequence = (Stopwatch.GetTimestamp() - started) / batch.Count;
@@ -2697,7 +2503,8 @@ namespace TensorSharp.Runtime.Scheduling
                 if (features != null)
                     CommitPromptFeatures(batch.ConvertAll(item => (item.Work.Sequence, item.Tokens, item.Start, item.Drafter)), features);
                 for (int i = 0; i < batch.Count; i++)
-                    CompleteUnified(batch[i].Work.Sequence, tokens[i].Length, batch[i].Sampled, lastLogits[i], ticksPerSequence, results);
+                    CompleteUnified(batch[i].Work.Sequence, tokens[i].Length, batch[i].Sampled,
+                        forwardedWithoutLogits ? null : lastLogits[i], ticksPerSequence, results);
             }
             catch (Exception ex)
             {
@@ -2706,6 +2513,13 @@ namespace TensorSharp.Runtime.Scheduling
                     FailUnified(item.Work.Sequence, ex, results);
             }
         }
+
+        private static bool CanPickFirstTokenOnDevice(SequenceState sequence, int start, int rows)
+            // A single-row chunk shares the decode shape and has no explicit prompt marker in this forward.
+            => rows > 1 && start + rows == sequence.PromptTokens.Count && sequence.MaxNewTokens > 0
+                && sequence.OutputTokens.Count == 0 && sequence.MediaSpans.Count == 0
+                && sequence.SamplingConfig.FirstTokenAllowList is not { Count: > 0 }
+                && sequence.GetOrCreateSampler().IsPlainGreedyArgmax;
 
         /// <summary>Whether a request drawing with <paramref name="sampler"/> may take the device's greedy pick in a step whose
         /// requests so far suppress <paramref name="suppressed"/> (null: none seen yet; set to the first request's): a plain
@@ -2722,6 +2536,62 @@ namespace TensorSharp.Runtime.Scheduling
             }
             return ReferenceEquals(suppressed, own) || suppressed.SequenceEqual(own);
         }
+
+        /// <summary>
+        /// The requests of a step of decode tokens that take the device's greedy pick beside requests that read their logits
+        /// (<see cref="IUnifiedBatchModel.TryForwardUnifiedGreedyRows"/>): of the requests that draw a plain argmax, or one over
+        /// suppressed tokens the model suppresses on the device (<see cref="GreedyOnDevice"/>), those that suppress what the
+        /// most of them suppress (the first such set on a tie), whose set is <paramref name="suppressed"/> (null for none).
+        /// Every other request reads its logits and draws from them as before: its own sampler, its own suppressed tokens.
+        /// False where the step is not of that kind: a prompt chunk among its rows, no greedy request, or no other.
+        /// </summary>
+        private static bool GreedyRows(List<(ScheduledSequenceWork Work, int[] Tokens, int Start, int Sampled, SpecSeqContext? Drafter, float[]? Row)> batch,
+            IUnifiedBatchModel model, out bool[] greedy, out IReadOnlyList<int>? suppressed)
+        {
+            greedy = Array.Empty<bool>();
+            suppressed = null;
+            int n = batch.Count;
+            if (n < 2) return false;
+            // Each request's suppressed tokens where it may take the device's pick (empty for none); null where it may not.
+            var own = new IReadOnlyList<int>?[n];
+            for (int i = 0; i < n; i++)
+            {
+                if (batch[i].Sampled < 0) return false;   // a prompt chunk: its last row's logits give the first token
+                TokenSampler sampler = batch[i].Work.Sequence.GetOrCreateSampler();
+                if (!sampler.IsGreedyArgmaxOverSuppressed) continue;
+                IReadOnlyList<int> set = sampler.SuppressedTokens ?? Array.Empty<int>();
+                if (set.Count > 0 && !model.SupportsUnifiedGreedySuppression) continue;
+                own[i] = set;
+            }
+            static bool Same(IReadOnlyList<int> a, IReadOnlyList<int> b) => ReferenceEquals(a, b) || a.SequenceEqual(b);
+            int bestAt = -1, bestCount = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (own[i] == null) continue;
+                bool seen = false;
+                for (int j = 0; j < i && !seen; j++) seen = own[j] != null && Same(own[j]!, own[i]!);
+                if (seen) continue;
+                int count = 0;
+                for (int j = i; j < n; j++)
+                    if (own[j] != null && Same(own[j]!, own[i]!)) count++;
+                if (count > bestCount)
+                {
+                    bestAt = i;
+                    bestCount = count;
+                }
+            }
+            // No greedy request, or all of them alike (the all-greedy step above serves those).
+            if (bestCount == 0 || bestCount == n) return false;
+            IReadOnlyList<int> chosen = own[bestAt]!;
+            greedy = new bool[n];
+            for (int i = 0; i < n; i++) greedy[i] = own[i] != null && Same(own[i]!, chosen);
+            suppressed = chosen.Count > 0 ? chosen : null;
+            return true;
+        }
+
+        /// <summary>Unified steps whose requests' outputs were chosen per request: device greedy ids beside logits read back
+        /// (<see cref="IUnifiedBatchModel.TryForwardUnifiedGreedyRows"/>; tests).</summary>
+        internal long GreedyRowStepsForTests { get; private set; }
 
         /// <summary>
         /// The draws of a unified step's decode rows that <see cref="TakePendingOrSample"/> would take from their host logits
@@ -3006,6 +2876,7 @@ namespace TensorSharp.Runtime.Scheduling
                             "only on turns that prefill from position 0. Reported once.",
                             exec.Speculator.Describe(), prevComputed);
                     }
+                    seq.SpeculationDeclined = SpeculationDeclineReason.PrefixReuse;
                     exec.Dispose();
                     return null;
                 }
@@ -3020,6 +2891,7 @@ namespace TensorSharp.Runtime.Scheduling
                     // nothing, while the same turn on a holder drafted at 95%.
                     if (!exec.CanSeedCommitted)
                     {
+                        seq.SpeculationDeclined = SpeculationDeclineReason.CannotSeed;
                         exec.Dispose();
                         return null;
                     }
@@ -3056,6 +2928,7 @@ namespace TensorSharp.Runtime.Scheduling
                 }
                 if (!exec.CanSeedCommitted)
                 {
+                    seq.SpeculationDeclined = SpeculationDeclineReason.CannotSeed;
                     exec.Dispose();
                     _lateArmDeclinedFor = seq.RequestId;
                     return null;
@@ -3113,15 +2986,41 @@ namespace TensorSharp.Runtime.Scheduling
         /// least two tokens to decode, or every proposal would be wasted.</summary>
         private static bool CanSpeculate(SequenceState seq) => seq.MaxNewTokens >= 2;
 
+        /// <summary>A step the planner kept off the speculative path, while speculation is
+        /// on: each of its sequences notes why (<see cref="SequenceState.SpeculationDeclined"/>).
+        /// One that speculates on another path anyway has stats, and the note is not reported.</summary>
+        private void NoteSpeculationDeclined(ExecutionPlan plan, SchedulerOutput output)
+        {
+            if (!PlanConfig.Speculation.Enabled)
+                return;
+            string? code = null;
+            foreach (var rejection in plan.Rejections)
+            {
+                if (rejection.Path == ExecutionPathKind.SpeculativePerSequence && rejection.Code != null)
+                {
+                    code = rejection.Code;
+                    break;
+                }
+            }
+            if (code == null)
+                return;
+            foreach (var work in output.ScheduledWork)
+                work.Sequence.SpeculationDeclined = code;
+        }
+
         private SpeculativeExecution? TryArmSpeculation(
             ISpeculativeTarget spec, SequenceState seq, ISpecTrunk? trunk, string trunkLabel)
         {
             if (!CanSpeculate(seq))
+            {
+                seq.SpeculationDeclined = SpeculationDeclineReason.TooFewTokens;
                 return null;
+            }
             var speculator = SpeculatorRegistry.Create(
                 spec, Speculation, out string? declineReason);
             if (speculator == null)
             {
+                seq.SpeculationDeclined = SpeculationDeclineReason.Unavailable;
                 WarnSpeculationDeclinedOnce(declineReason);
                 return null;
             }
@@ -3649,6 +3548,81 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Tests: each batched verify as the trunk ran it (<see cref="BatchedVerifyRecord"/>).</summary>
         internal Action<BatchedVerifyRecord>? SpecVerifyObserverForTests { get; set; }
 
+        // Cost per emitted token depends on how many lanes share the trunk sweep and whether they read full logits.
+        private readonly Dictionary<(int Width, bool Sampled), BatchedSpecGovernor> _batchedSpecGovernors = new();
+
+        private sealed class BatchedSpecGovernor(int width)
+        {
+            // The same number of anchors supplies the baseline on every step, so a sustained small loss is measurable.
+            internal readonly SpeculationCostGovernor Cost = new(width, winMargin: 1.03);
+            internal string[] Requests = Array.Empty<string>();
+        }
+
+        private CanonicalVerifyRow? _canonicalVerifyRow;
+
+        private sealed class CanonicalVerifyRow(IBatchedSpeculativeTarget target, int featureSize)
+        {
+            private readonly string[] _id = new string[1];
+            private readonly int[] _position = new int[1];
+            private readonly int[] _token = new int[1];
+            private readonly int[] _kept = { 1 };
+            private readonly float[]? _features = featureSize == 0 ? null : new float[featureSize];
+            private float[]? _logits;
+
+            internal int FeatureSize => featureSize;
+            internal long ForwardTicks { get; set; }
+
+            internal int Draw(string id, int position, int token, float[]? features, long featureOffset,
+                int vocab, Func<long> timestamp, Action<BatchedVerifyRecord>? observer)
+            {
+                _id[0] = id;
+                _position[0] = position;
+                _token[0] = token;
+                long started = timestamp();
+                if (!target.TryBatchedSpecVerifyLogits(_id, _position, 1, _token, _features!, ref _logits, vocab, out float[] row))
+                    throw new InvalidOperationException("The target declined a canonical verify row.");
+                ForwardTicks += timestamp() - started;
+                int best = 0;
+                for (int v = 1; v < vocab; v++)
+                    if (row[v] > row[best]) best = v;
+
+                target.CommitBatchedSpecVerify(_id, _position, _kept);
+                if (_features != null)
+                    Array.Copy(_features, 0, features!, featureOffset, featureSize);
+                observer?.Invoke(new BatchedVerifyRecord(new[] { id }, new[] { position }, 1,
+                    new[] { token }, new[] { 1 }, new[] { best }, null, vocab));
+                return best;
+            }
+        }
+
+        private static bool TryProposeSuffix(SpecSeqContext ctx, int anchor, int position, int width, List<int> drafts)
+        {
+            const int match = 16;
+            if (position < match + width || position < ctx.NextSuffixProbe)
+                return false;
+
+            NGramSpeculator lookup = ctx.SuffixLookup ??= new NGramSpeculator(width, match, match);
+            // The request retains the committed prefix even when concurrent plain steps ran outside this verifier.
+            int start = ctx.IndexedSuffixTokens;
+            if (start > position)
+            {
+                lookup.Reset();
+                start = 0;
+            }
+            if (start < position)
+            {
+                var tokens = new int[position - start];
+                for (int i = 0; i < tokens.Length; i++) tokens[i] = ctx.Seq.TokenAt(start + i);
+                lookup.Commit(tokens, null, start);
+                ctx.IndexedSuffixTokens = position;
+            }
+
+            if (lookup.Propose(new DraftContext { Position = position, LastToken = anchor, MaxTokens = width }, drafts) == width)
+                return true;
+            drafts.Clear();
+            return false;
+        }
+
         /// <summary>
         /// One speculative step for SEVERAL decoding sequences on their per-request
         /// holders: each drafts a window with its own drafter state, the trunk
@@ -3667,6 +3641,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (_model is not ISpeculativeTarget spec || _model is not IBatchedSpeculativeTarget batched
                 || !spec.SpeculationProfitable || !spec.SpecTrunkFollowsBoundCache)
                 return false;
+            bool canonical = batched.CanonicalGreedyPrefillChunk > 0;
             int window = batched.BatchedSpecWindow(n);
             if (window < 2)
                 return false;
@@ -3681,7 +3656,7 @@ namespace TensorSharp.Runtime.Scheduling
                     return false;
                 if (!seq.GetOrCreateSampler().IsPlainGreedyArgmax)
                 {
-                    if (!batched.SupportsBatchedSpecLogits)
+                    if (!batched.SupportsBatchedSpecLogits || canonical)
                         return false;
                     sampledVerify = true;
                 }
@@ -3707,7 +3682,11 @@ namespace TensorSharp.Runtime.Scheduling
             int laneBudget = 0;
             foreach (var ctx in ctxs)
                 laneBudget = Math.Max(laneBudget, ctx.Exec.MaxDraftTokens);
-            window = Math.Min(window, 1 + laneBudget);
+            int suffixWidth = n == 1 ? batched.BatchedSpecSuffixDraftTokens : 0;
+            if (suffixWidth > 0 && (sampledVerify || ctxs[0].Seq.MediaSpans.Count > 0 || !batched.BatchedSpecExactWindow
+                || !batched.BatchedSpecVerifyKeepsDrafter || !ctxs[0].Exec.SupportsBatchDraft))
+                suffixWidth = 0;
+            window = Math.Min(window, 1 + Math.Max(laneBudget, suffixWidth));
             // Every sequence's window, padding included, must fit its cache without growth.
             for (int i = 0; i < n; i++)
                 window = Math.Min(window, batched.FusedCacheFreeRows(decodeWork[i].Sequence.RequestId));
@@ -3734,6 +3713,9 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 var seq = decodeWork[i].Sequence;
                 peeked[i] = ctxs[i].PendingNextToken >= 0 ? PendingVerifyDraw(seq, ctxs[i].PendingNextToken) : PeekPendingOrSample(seq);
+                // Peeking at host logits consumes a sampling draw. If verify declines, the ordinary
+                // path must forward this draw instead of advancing the request's RNG a second time.
+                PublishDrawnToken(seq, peeked[i]);
                 if (IsStop(seq, peeked[i]) || seq.OutputTokens.Count + 1 >= seq.MaxNewTokens)
                     (ending ??= new()).Add((seq, ctxs[i], peeked[i]));
             }
@@ -3769,6 +3751,19 @@ namespace TensorSharp.Runtime.Scheduling
             // A step serving one sequence is its solo decode step, which the cost governor judges (SpeculativeExecution.
             // BeginSoloBatchStep): a step it declines verifies the anchor alone, and the step's time is its sample.
             bool solo = n == 1;
+            BatchedSpecGovernor? batchGovernor = null;
+            // The original lane count chose the window. A step dropping ending lanes keeps that cap and
+            // should not inform the governor for the smaller, normally wider group.
+            if (!solo && ending == null && batched.BatchedSpecCostGovernor && batched.BatchedSpecExactWindow
+                && !Speculation.GovernorDisabledForTests && SpeculationCostGovernor.AdaptiveEnvironmentSnapshot != "0")
+            {
+                var key = (n, sampledVerify);
+                if (!_batchedSpecGovernors.TryGetValue(key, out batchGovernor))
+                    _batchedSpecGovernors.Add(key, batchGovernor = new BatchedSpecGovernor(n));
+                if (!decodeWork.Exists(work => Array.IndexOf(batchGovernor.Requests, work.Sequence.RequestId) >= 0))
+                    batchGovernor.Cost.NewSequence();
+            }
+            bool batchAllows = batchGovernor?.Cost.AllowsSpeculation() ?? true;
             for (int i = 0; i < n; i++)
             {
                 var seq = decodeWork[i].Sequence;
@@ -3777,7 +3772,8 @@ namespace TensorSharp.Runtime.Scheduling
                 requestIds[i] = seq.RequestId;
                 positions[i] = prev;
                 anchors[i] = peeked[i];
-                bool governorAllows = !solo || ctx.Exec.BeginSoloBatchStep();
+                if (batchGovernor != null) ctx.Exec.ResetBatchStepDrafted();
+                bool governorAllows = solo ? ctx.Exec.BeginSoloBatchStep() : batchAllows;
                 // Same window caps as the solo step: the token budget after the anchor,
                 // the blocks the scheduler reserved, no window from a stop token, and
                 // none from a token the repetition guard is about to stop at.
@@ -3798,6 +3794,16 @@ namespace TensorSharp.Runtime.Scheduling
                 kMaxes[i] = kMax;
             }
 
+            bool suffix = false;
+            if (suffixWidth > laneBudget && kMaxes[0] >= suffixWidth && spec.MaxContextLength - positions[0] - 2 >= suffixWidth)
+            {
+                long probe = Timestamp();
+                suffix = TryProposeSuffix(ctxs[0], anchors[0], positions[0], suffixWidth, drafts[0]);
+                ctxs[0].Exec.NoteBatchSuffixProbe(suffix, Timestamp() - probe);
+            }
+            if (!suffix)
+                window = Math.Min(window, 1 + laneBudget);
+
             // Draft every sequence's block in one pass when the drafter can; otherwise
             // (or if the batched pass declines) one draft per sequence. Per-token draft
             // heads chain in one pass the same way, and a sequence that cannot join that
@@ -3805,7 +3811,7 @@ namespace TensorSharp.Runtime.Scheduling
             bool draftedTogether = false;
             bool[]? chained = null;
             int blockWidth = batched.BatchDraftBlockWidth;
-            if (blockWidth > 0)
+            if (!suffix && blockWidth > 0)
             {
                 var lanes = new List<int>(n);
                 var carries = new List<float[]>(n);
@@ -3824,6 +3830,14 @@ namespace TensorSharp.Runtime.Scheduling
                 if (lanes.Count >= 2)
                 {
                     int m = lanes.Count;
+                    // A drafter that takes narrower blocks drafts only what the windows can verify.
+                    int width = blockWidth;
+                    if (batched.BatchDraftTakesNarrowBlocks)
+                    {
+                        int need = 1;
+                        foreach (int cap in caps) need = Math.Max(need, cap);
+                        width = Math.Min(blockWidth, need);
+                    }
                     var laneIds = new string[m];
                     var laneAnchors = new int[m];
                     var lanePositions = new int[m];
@@ -3834,8 +3848,8 @@ namespace TensorSharp.Runtime.Scheduling
                         laneIds[j] = requestIds[lanes[j]];
                         laneAnchors[j] = anchors[lanes[j]];
                         lanePositions[j] = positions[lanes[j]];
-                        blockTokens[j] = new int[blockWidth];
-                        blockConf[j] = new float[blockWidth];
+                        blockTokens[j] = new int[width];
+                        blockConf[j] = new float[width];
                     }
                     long tDraft0 = Timestamp();
                     draftedTogether = batched.TryDraftBatch(laneIds, laneAnchors, carries.ToArray(), lanePositions,
@@ -3850,7 +3864,7 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 chained = TryBatchedDraftChain(batched, ctxs, requestIds, anchors, positions, kMaxes, drafts, Timestamp);
             }
-            if (!draftedTogether)
+            if (!suffix && !draftedTogether)
             {
                 for (int i = 0; i < n; i++)
                 {
@@ -3863,8 +3877,18 @@ namespace TensorSharp.Runtime.Scheduling
             int longest = 0;
             for (int i = 0; i < n; i++)
                 longest = Math.Max(longest, drafts[i].Count);
+            // Size the draft-head buffers from the request's resolved limit. The actual verify uses the proposals below.
+            int reservedRows = n == 1 && ending == null && longest > 0 && ctxs[0].Exec.SupportsBatchChain
+                ? Math.Min(window, Math.Min(ctxs[0].Seq.MaxNewTokens - ctxs[0].Seq.OutputTokens.Count,
+                    spec.MaxContextLength - positions[0] - 1))
+                : 0;
             if (batched.BatchedSpecExactWindow)
-                window = 1 + longest;
+            {
+                int requiredRows = 1 + longest;
+                // Anchor-only probes still measure the ordinary one-row graph. Padded rows can be executed but never accepted.
+                window = requiredRows == 1 ? 1 : Math.Clamp(batched.SelectBatchedVerifyWindow(requiredRows, window, positions),
+                    requiredRows, window);
+            }
             else if (window > NarrowBatchedWindow && 1 + longest <= NarrowBatchedWindow)
                 window = NarrowBatchedWindow;
             var tokens = new int[n * window];
@@ -3892,14 +3916,17 @@ namespace TensorSharp.Runtime.Scheduling
             int vocab = _model.Config.VocabSize;
             // The rows' logits, where the model holds them when it can (each row is drawn once, in place).
             float[]? rowLogits = null;
-            if (sampledVerify)
+            if (!canonical && sampledVerify)
             {
                 if (!batched.TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, rowFeatures!,
-                        ref _batchedSpecLogits, (long)n * window * vocab, out rowLogits))
+                        ref _batchedSpecLogits, (long)n * window * vocab, out rowLogits, reservedRows))
                     return false;
             }
-            else if (!batched.TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, rowFeatures!))
+            else if (!canonical && !batched.TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, rowFeatures!, reservedRows))
+            {
+                if (suffix) ctxs[0].NextSuffixProbe = positions[0] + suffixWidth;
                 return false;
+            }
             long verified = Timestamp();
             // The verify forward alone: each sequence's draft is counted where it ran (ProposeForBatch, AcceptBatchDraft,
             // AcceptBatchChain). Measured from the step's start, it had counted the draft twice.
@@ -3921,20 +3948,23 @@ namespace TensorSharp.Runtime.Scheduling
             var kept = new int[n];
             var accepted = new List<int>[n];
             var nexts = new int[n];
+            // The canonical path verifies only rows already accepted by the ordinary target. It uses the
+            // same one-row geometry regardless of the number of proposals or concurrent requests.
+            CanonicalVerifyRow? canonicalRow = null;
+            if (canonical)
+            {
+                int width = rowFeatures == null ? 0 : feat;
+                if (_canonicalVerifyRow == null || _canonicalVerifyRow.FeatureSize != width)
+                    _canonicalVerifyRow = new CanonicalVerifyRow(batched, width);
+                canonicalRow = _canonicalVerifyRow;
+                canonicalRow.ForwardTicks = 0;
+            }
             // The anchors, in order: each sequence's pending draw, or a draw from its logits.
             for (int i = 0; i < n; i++)
             {
                 var seq = decodeWork[i].Sequence;
-                var ctx = ctxs[i];
-                if (ctx.PendingNextToken >= 0)
-                {
-                    ctx.PendingNextToken = -1;
-                    seq.PendingDeviceToken = null;
-                }
-                else
-                {
-                    TakePendingOrSample(seq);
-                }
+                ctxs[i].PendingNextToken = -1;
+                seq.PendingDeviceToken = null;
                 seq.AppendOutputToken(anchors[i]);
             }
             // Each sequence's drafts against its own rows. A sequence's acceptance touches only its own state (output,
@@ -3951,7 +3981,13 @@ namespace TensorSharp.Runtime.Scheduling
                 int Draw(int row)
                 {
                     if (!sampledVerify)
-                        return RowDraw(seq, drawn[i * window + row]);
+                    {
+                        int index = i * window + row;
+                        if (canonicalRow != null)
+                            drawn[index] = canonicalRow.Draw(requestIds[i], positions[i] + row, tokens[index],
+                                rowFeatures, (long)index * feat, vocab, Timestamp, SpecVerifyObserverForTests);
+                        return RowDraw(seq, drawn[index]);
+                    }
                     // The row in place: the draw may write it (a masked token), and nothing reads it after.
                     var buf = new Span<float>(rowLogits!, checked((int)(((long)i * window + row) * vocab)), vocab);
                     var sampler = seq.GetOrCreateSampler();
@@ -3997,12 +4033,22 @@ namespace TensorSharp.Runtime.Scheduling
                     Accept(i);
             }
 
-            batched.CommitBatchedSpecVerify(requestIds, positions, kept);
-            SpecVerifyObserverForTests?.Invoke(new BatchedVerifyRecord((string[])requestIds.Clone(), (int[])positions.Clone(), window,
-                (int[])tokens.Clone(), (int[])kept.Clone(), sampledVerify ? null : (int[])drawn.Clone(), sampledVerify ? rowLogits : null, vocab));
+            if (!canonical)
+            {
+                batched.CommitBatchedSpecVerify(requestIds, positions, kept);
+                SpecVerifyObserverForTests?.Invoke(new BatchedVerifyRecord((string[])requestIds.Clone(), (int[])positions.Clone(), window,
+                    (int[])tokens.Clone(), (int[])kept.Clone(), sampledVerify ? null : (int[])drawn.Clone(), sampledVerify ? rowLogits : null, vocab));
+            }
+            if (suffix && kept[0] - 1 < suffixWidth / 2)
+                ctxs[0].NextSuffixProbe = positions[0] + suffixWidth;
             long committed = Timestamp();
             // The anchors' and rows' draws, the acceptance and the trunk's commit of the kept rows.
             long commitTicks = committed - verified;
+            if (canonicalRow != null)
+            {
+                verifyTicks += canonicalRow.ForwardTicks;
+                commitTicks -= canonicalRow.ForwardTicks;
+            }
 
             long ticksPerSequence = (Timestamp() - started) / n;
             for (int i = 0; i < n; i++)
@@ -4042,6 +4088,11 @@ namespace TensorSharp.Runtime.Scheduling
             long flushShare = (Timestamp() - tFlush) / n;
             for (int i = 0; i < n; i++)
                 ctxs[i].Exec.AddBatchCatchUp(flushShare, drafts[i].Count > 0);
+            if (batchGovernor != null)
+            {
+                batchGovernor.Requests = requestIds;
+                batchGovernor.Cost.Record(Array.Exists(ctxs, ctx => ctx.Exec.BatchStepDrafted), kept.Sum(), Timestamp() - started);
+            }
             if (ending != null)
                 foreach (var (seq, ctx, anchor) in ending)
                     EmitEndingAnchor(seq, ctx, anchor, results);
@@ -4052,7 +4103,10 @@ namespace TensorSharp.Runtime.Scheduling
                 long done = Timestamp();
                 Console.Error.WriteLine(
                     $"[batched-spec] n={n} window={window} kept=[{string.Join(",", kept)}] draft={Ms(drafted - started):F1} " +
-                    $"verify={Ms(verified - drafted):F1} commit={Ms(committed - verified):F1} drafter={Ms(done - committed):F1} ms");
+                    $"verify={Ms(verifyTicks):F1} commit={Ms(commitTicks):F1} drafter={Ms(done - committed):F1} ms" +
+                    (canonical ? " canonical-row=1" : "") +
+                    (suffix ? " suffix=1" : "") +
+                    (batchGovernor == null ? "" : $" batch-governor={batchGovernor.Cost.Wins}/{batchGovernor.Cost.Losses} parked={batchGovernor.Cost.ParkedSteps}"));
             }
             return true;
         }
@@ -4122,15 +4176,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// sequence on it, with the cache one row short of the output.</summary>
         private void EmitEndingAnchor(SequenceState seq, SpecSeqContext ctx, int anchor, List<SequenceStepResult> results)
         {
-            if (ctx.PendingNextToken >= 0)
-            {
-                ctx.PendingNextToken = -1;
-                seq.PendingDeviceToken = null;
-            }
-            else
-            {
-                TakePendingOrSample(seq);
-            }
+            ctx.PendingNextToken = -1;
+            seq.PendingDeviceToken = null;
             seq.AppendOutputToken(anchor);
             seq.LastLogits = null;
             if (!seq.FirstTokenAt.HasValue)
@@ -4225,6 +4272,7 @@ namespace TensorSharp.Runtime.Scheduling
             var speculator = SpeculatorRegistry.Create(spec, Speculation, out string? declineReason);
             if (speculator == null)
             {
+                seq.SpeculationDeclined = SpeculationDeclineReason.Unavailable;
                 WarnSpeculationDeclinedOnce(declineReason);
                 _fusedSpecDeclined.Add(seq.RequestId);
                 return false;
@@ -4233,6 +4281,7 @@ namespace TensorSharp.Runtime.Scheduling
                 { Timestamp = Timestamp };
             if (!exec.CanSeedCommitted)
             {
+                seq.SpeculationDeclined = SpeculationDeclineReason.CannotSeed;
                 exec.Dispose();
                 _fusedSpecDeclined.Add(seq.RequestId);
                 return false;
@@ -4302,7 +4351,7 @@ namespace TensorSharp.Runtime.Scheduling
         /// byte snapshots are deliberately not cross-request reusable, but its full
         /// request-owned attention + recurrent-state holder is.</summary>
         private bool ModelUsesRetainableFusedCache()
-            => ExecutionOptions.FromEnvironment().RetainedFusedCacheBudget != 0
+            => StepOptions.RetainedFusedCacheBudget != 0
             && _model is IBatchedPagedModel f
             && f.SupportsPerSequenceFusedForward
             && f.SupportsRetainedFusedCache;
@@ -4609,22 +4658,26 @@ namespace TensorSharp.Runtime.Scheduling
                     seq.PromptTokens.Count,
                     seq.MaxNewTokens,
                     _model.MaxContextLength,
-                    ExecutionOptions.FromEnvironment().KvGenerationReserveMax));
+                    StepOptions.KvGenerationReserveMax));
             }
 
             int[] chunk = PrefillTokens(seq, work);
-            // The prompt's next chunk, of the same width, as a hint: a model can prepare its host work while
-            // this chunk computes (IModelArchitecture.PrepareNextPrefillChunk; it checks the chunk it is given).
-            int nextStart = seq.NumComputedTokens + chunk.Length;
-            int nextLen = Math.Min(chunk.Length, seq.PromptTokens.Count - nextStart);
-            if (nextLen > 0)
-            {
-                var next = new int[nextLen];
-                for (int i = 0; i < nextLen; i++)
-                    next[i] = seq.TokenAt(nextStart + i);
-                _model.PrepareNextPrefillChunk(next, nextStart);
-            }
+            HintNextPrefillChunk(seq, chunk.Length);
             return chunk;
+        }
+
+        /// <summary>The prompt's chunk after the one of <paramref name="width"/> tokens about to run, of the same width, as a
+        /// hint: a model can prepare its host work while this chunk computes
+        /// (<see cref="IModelArchitecture.PrepareNextPrefillChunk"/>; it checks the chunk it is given).</summary>
+        private void HintNextPrefillChunk(SequenceState seq, int width)
+        {
+            int nextStart = seq.NumComputedTokens + width;
+            int nextLen = Math.Min(width, seq.PromptTokens.Count - nextStart);
+            if (nextLen <= 0) return;
+            var next = new int[nextLen];
+            for (int i = 0; i < nextLen; i++)
+                next[i] = seq.TokenAt(nextStart + i);
+            _model.PrepareNextPrefillChunk(next, nextStart);
         }
 
         private static int[] PrefillTokens(SequenceState seq, ScheduledSequenceWork work)
@@ -5277,7 +5330,7 @@ namespace TensorSharp.Runtime.Scheduling
 
     /// <summary>Opt-in contract for true batched paged attention: models with
     /// a native paged forward kernel taking a batch metadata struct (Gemma 4,
-    /// Qwen 3.5, Nemotron-H, GptOss, Mistral 3). Path selection against this
+    /// Qwen 3.5, Nemotron-H, GPT-OSS, Mistral 3). Path selection against this
     /// contract is centralised in <see cref="ExecutionPlanner"/>, which reads
     /// the declared capability getters below (via
     /// <see cref="ExecutionCapabilities.FromModel"/>) instead of probing
@@ -5306,29 +5359,6 @@ namespace TensorSharp.Runtime.Scheduling
         /// the model's batched kernels never see them. Set true once the
         /// per-batch position-table + embedding-inject plumbing is in place.</summary>
         bool SupportsBatchedMultimodal => false;
-
-        /// <summary>True iff the model implements
-        /// <see cref="TryMigrateLinearKVToPaged"/> for transitioning a
-        /// sequence that has run through the N=1 fast path (which writes
-        /// only to the linear KV cache) over to the paged storage
-        /// that <see cref="ForwardBatch"/> reads from. When false, the
-        /// executor must not use the N=1 fast path for this model — a
-        /// later second-sequence arrival would corrupt the first
-        /// sequence's attention.</summary>
-        bool SupportsLinearKVMigration => false;
-
-        /// <summary>Copy the given sequence's K/V history out of the
-        /// linear KV cache (whatever per-model layout <c>Forward</c> writes)
-        /// and into paged storage at slots derived from
-        /// <c>owner.BlockTable</c> with the given block size. The model
-        /// must be the one holding the linear state right now (i.e. this
-        /// is called when the executor's <c>_currentOwner == owner</c>).
-        ///
-        /// Returns true on success. Returning false (or returning false
-        /// from <see cref="SupportsLinearKVMigration"/>) tells the
-        /// executor to keep the sequence on the per-seq path instead of
-        /// dispatching it through <see cref="ForwardBatch"/>.</summary>
-        bool TryMigrateLinearKVToPaged(SequenceState owner, int blockSize) => false;
 
         /// <summary>Notify the model that a sequence has been released by
         /// the scheduler (finished, aborted, errored, or preempted) so any

@@ -8,9 +8,9 @@
 // MiniMax-H3: joint video + 32 kHz stereo audio generation.
 //
 // Loaded from the denoiser GGUF; the Qwen3-VL text encoder, video VAE and audio VAE
-// are resolved beside it or through TS_VIDEO_TEXT_ENCODER / TS_VIDEO_VAE /
-// TS_VIDEO_AUDIO_VAE. Not an autoregressive text model — generation goes through
-// GenerateVideo().
+// are resolved beside it or named by the load's DiffusionLoadOptions (--video-text-encoder /
+// --video-vae / --audio-vae, or TS_VIDEO_TEXT_ENCODER / TS_VIDEO_VAE / TS_VIDEO_AUDIO_VAE).
+// Not an autoregressive text model — generation goes through GenerateVideo().
 //
 // Note the checkpoints carry NO GGUF metadata, so this model is identified by the
 // joint presence of video_patch_proj and audio_patch_proj rather than by an
@@ -19,16 +19,26 @@
 // LoRA plug-ins (--lora / TS_LORAS) are minimax-h3-lora configs: the LightX2V Turbo
 // step-distillation adapters for the FL2VA checkpoint, applied unmerged, which also
 // lock the sampling recipe they were distilled on (MiniMaxH3LoraConfig).
+//
+// A clip runs on the diffusion runtime's video pipeline (SharedDiffusion/DiffusionVideoPipeline)
+// with the MiniMax-H3 family's hooks (MiniMaxH3Family): the denoiser's steps are graph programs
+// (MiniMaxH3Denoiser) that the GGML graph executor runs on ggml_cuda / ggml_metal / ggml_cpu and
+// the tensor executors run on cpu / cuda / mlx. With --layer-split N (cuda, ggml_cuda) the denoiser's
+// blocks run as whole-block stages over N GPUs (SharedDiffusion/DenoiserStages); with --tp N (cuda)
+// they are sharded over N GPUs, heads and FFN columns a GPU (SharedDiffusion/DenoiserRanks); either
+// way the text encoder, vision tower and VAEs stay on the first.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using TensorSharp.Models.SharedDiffusion;
 using TensorSharp.Models.Video;
 using TensorSharp.Models.WanVideo;
 using TensorSharp.MLX;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling.Diffusion;
 
 namespace TensorSharp.Models.MiniMaxH3
 {
@@ -53,7 +63,12 @@ namespace TensorSharp.Models.MiniMaxH3
         private readonly string _tePath;
         private readonly string _vaePath;
         private readonly string _audioVaePath;
-        private MiniMaxH3Pipeline _pipeline;
+        // The devices the denoiser's whole-block stages run on (--layer-split N), or null for one device.
+        private readonly IReadOnlyList<IAllocator> _denoiserDevices;
+        private DiffusionVideoPipeline _pipeline;
+
+        /// <summary>The audio VAE's role among the diffusion load's files.</summary>
+        internal const string AudioVaeRole = "audio-vae";
 
         // One clip at a time, and never across a plug-in swap or an unload: GenerateVideo,
         // SetLoras and Dispose all hold it. Lock order is GpuComputeLock (the hosts'), then
@@ -71,18 +86,42 @@ namespace TensorSharp.Models.MiniMaxH3
         /// backend), for the GPU memory gauges (<see cref="Telemetry.GpuMemoryTelemetry"/>).</summary>
         internal IAllocator DirectAllocator => _allocator;
 
+        /// <summary>The graph scratch this device's backend shares between its models (GGML: the reuse allocator and the
+        /// persistent graphs' compute buffers) goes, while no other model runs a step (DeviceResidency).</summary>
+        internal void ReleaseSharedComputeScratch()
+        {
+            IAllocator device = _allocator;
+            RunWhileOtherGgmlModelsAreIdle(() => TensorSharp.Graph.DeviceResidency.ReleaseComputeScratch(device));
+        }
+
         public MiniMaxH3Config DitConfig { get; }
         public MiniMaxH3Partition Partition { get; }
 
-        public MiniMaxH3Model(string ggufPath, BackendType backend)
-            : base(ggufPath, backend)
+        /// <param name="layerSplitDegree">Devices the denoiser's blocks are split over as whole-block stages (<c>--layer-split
+        /// N</c>; cuda and ggml_cuda): each holds its share of the weights, the text encoder, vision tower and both VAEs run on
+        /// the first.</param>
+        /// <param name="tpDegree">GPUs the denoiser's blocks are sharded over (<c>--tp N</c>; cuda): each holds its heads and
+        /// FFN columns of every block, the text encoder, vision tower and both VAEs run on the first. A degree the checkpoint's
+        /// heads, FFN width or quant blocks do not divide is refused here, before anything is loaded.</param>
+        /// <param name="tpGroup">The group the loader made for the degree, or null (ModelBase makes the direct CUDA backend's).</param>
+        /// <param name="options">The companions, tokenizer and LoRA plug-ins the host resolved (the model's snapshot,
+        /// <see cref="ModelBase.DiffusionOptions"/>); null reads the environment once, now.</param>
+        public MiniMaxH3Model(string ggufPath, BackendType backend, int layerSplitDegree = 1, int tpDegree = 1,
+            ITensorParallelGroup tpGroup = null, DiffusionLoadOptions options = null)
+            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree: layerSplitDegree)
         {
+            DiffusionOptions = options ??= DiffusionLoadOptions.FromEnvironment();
             _ditPath = ggufPath;
             string dir = Path.GetDirectoryName(Path.GetFullPath(ggufPath));
 
             using (var probe = new GgufFile(ggufPath))
             {
                 DitConfig = MiniMaxH3Config.Detect(probe.Tensors);
+                if (IsTensorParallel && TensorParallelRefusal(probe, DitConfig) is string refusal)
+                {
+                    Dispose();
+                    throw new ModelLoadRefusedException(refusal);
+                }
             }
             Partition = MiniMaxH3Config.PartitionFromFileName(ggufPath);
             string alternatePath = ResolveAlternateDenoiser(ggufPath, Partition);
@@ -97,6 +136,12 @@ namespace TensorSharp.Models.MiniMaxH3
                         Console.WriteLine($"MiniMax-H3 alternate denoiser ignored (incompatible tensor shapes): {alternatePath}");
                         alternatePath = null;
                     }
+                    else if (IsTensorParallel && TensorParallelRefusal(alternate, alternateConfig) is string alternateRefusal)
+                    {
+                        // Its blocks would be refused at its mode's first clip: the mode is not offered instead.
+                        Console.WriteLine($"MiniMax-H3 alternate denoiser ignored ({alternateRefusal}): {alternatePath}");
+                        alternatePath = null;
+                    }
                 }
                 catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException)
                 {
@@ -108,13 +153,13 @@ namespace TensorSharp.Models.MiniMaxH3
             _referenceDitPath = Partition == MiniMaxH3Partition.Reference ? ggufPath : alternatePath;
             Config = new ModelConfig { Architecture = ArchitectureId, VocabSize = 0 };
 
-            _tePath = ResolveCompanion("TS_VIDEO_TEXT_ENCODER", dir,
+            _tePath = ResolveCompanion(options.VideoTextEncoder, dir,
                 new[] { "qwen3vl_32b_minimax_h3-Q4_K_M.gguf" },
                 n => n.Contains("qwen3vl") && n.EndsWith(".gguf"));
-            _vaePath = ResolveCompanion("TS_VIDEO_VAE", dir,
+            _vaePath = ResolveCompanion(options.VideoVae, dir,
                 new[] { "minimax_h3_video_vae_fp16.safetensors" },
                 n => n.Contains("video_vae") && n.EndsWith(".safetensors"));
-            _audioVaePath = ResolveCompanion("TS_VIDEO_AUDIO_VAE", dir,
+            _audioVaePath = ResolveCompanion(options.VideoAudioVae, dir,
                 new[] { "minimax_h3_audio_vae_fp32.safetensors" },
                 n => n.Contains("audio_vae") && n.EndsWith(".safetensors"));
 
@@ -134,7 +179,17 @@ namespace TensorSharp.Models.MiniMaxH3
                     "and tokenizer_config.json (MiniMaxAI/MiniMax-H3, processor/) beside it, since " +
                     "its GGUF carries no tokenizer; a photo or a reference needs the last of them.");
 
-            // LoRA plug-ins from the host (--lora / TS_LORAS). They are loaded and checked
+            // The stages' devices now, so a split past the devices this process sees is refused at load, not at the first clip.
+            _denoiserDevices = StageDeviceAllocators();
+            if (_denoiserDevices != null)
+                Console.WriteLine($"  placement    = denoiser blocks over {_denoiserDevices.Count} GPUs as whole-block stages " +
+                                  "(the text encoder, vision tower and VAEs on the first)");
+            if (IsTensorParallel)
+                Console.WriteLine($"  placement    = denoiser blocks sharded over {TpDegree} GPUs ({DitConfig.NumAttentionHeads / TpDegree} " +
+                                  $"heads and {DitConfig.FfnHiddenSize / TpDegree} FFN columns each; the text encoder, vision tower " +
+                                  "and VAEs on the first)");
+
+            // LoRA plug-ins from the host (--lora / TS_LORAS, in the load's options). They are loaded and checked
             // against the transformer now, so a bad adapter or a contradicted recipe fails
             // before any request, and their configuration mistakes are refusals (one line,
             // exit 2), not crashes. TS_LORAS can also carry another family's plug-ins (a
@@ -142,8 +197,7 @@ namespace TensorSharp.Models.MiniMaxH3
             // and this model applies only the ones it accepts.
             try
             {
-                var specs = LoraCliFlags.FromJson(Environment.GetEnvironmentVariable(LoraCliFlags.EnvironmentVariable))
-                    .Where(AcceptsLora).ToList();
+                var specs = options.ReadLoras().Where(AcceptsLora).ToList();
                 if (specs.Count > 0) SetLoras(specs);
             }
             catch (Exception e) when (e is ArgumentException or InvalidDataException or JsonException or FormatException or
@@ -157,6 +211,9 @@ namespace TensorSharp.Models.MiniMaxH3
                 Dispose();
                 throw;
             }
+            // The products choice is the process's (the native library latches it at its first product): claimed once the load
+            // stands, a conflict reported.
+            DiffusionProductsClaim.ForLoad(backend, "MiniMax-H3");
         }
 
         private static string ResolveAlternateDenoiser(string primaryPath, MiniMaxH3Partition primaryPartition)
@@ -191,6 +248,40 @@ namespace TensorSharp.Models.MiniMaxH3
             && a.TimeEmbedding == b.TimeEmbedding && a.TimeEmbedDim == b.TimeEmbedDim
             && a.AdaLnCurveGrid == b.AdaLnCurveGrid;
 
+        // ---- tensor parallelism ----
+
+        /// <summary>
+        /// Why this load cannot shard <paramref name="file"/>'s denoiser over the tensor-parallel group, or null: the shards run
+        /// on the direct CUDA backend's tensor executors over one machine's GPUs, and the degree must divide the heads, the FFN
+        /// width and every row-parallel projection's quant blocks (<see cref="MiniMaxH3Denoiser.TensorParallelRefusal"/>, read
+        /// from the tensor table alone, so a degree the checkpoint cannot take is refused before anything is loaded).
+        /// </summary>
+        private string TensorParallelRefusal(GgufFile file, MiniMaxH3Config config)
+        {
+            if (Backend != BackendType.Cuda)
+                return $"MiniMax-H3 shards its denoiser over the GPUs of --backend cuda (--tp {TpDegree}); --backend " +
+                       $"{Architecture.BackendNames.OptionName(Backend)} is not supported." +
+                       (IsGgmlBackend ? " " + MiniMaxH3Denoiser.GgmlTensorParallelGap : "");
+            if (TpNodeCount > 1 || GlobalTpDegree != TpDegree)
+                return "MiniMax-H3 shards its denoiser over the GPUs of one machine; a multi-node --tp group is not supported.";
+            var rowParallel = new List<(string, int, long)>();
+            for (int i = 0; i < config.NumLayers; i++)
+                foreach (string name in new[] { "attn.out_proj.weight", "mlp.fc2.weight" })
+                {
+                    string key = $"{config.Prefix}blocks.{i}.{name}";
+                    // A missing or malformed tensor is the denoiser loader's refusal, which names it.
+                    if (file.Tensors.TryGetValue(key, out GgufTensorInfo info) && info.Shape.Length == 2)
+                        rowParallel.Add((key, (int)info.Type, (long)info.Shape[0]));
+                }
+            return MiniMaxH3Denoiser.TensorParallelRefusal(config, TpDegree, rowParallel);
+        }
+
+        /// <summary>The group the denoiser shards its blocks over, or null on one device.</summary>
+        internal ITensorParallelGroup DenoiserTensorParallelGroup => IsTensorParallel ? _tpGroup : null;
+
+        // MiniMaxH3Denoiser shards its blocks on this group when the pipeline makes it (MiniMaxH3Family.CreateDenoiser).
+        protected override bool ShardsWeightsInComponents => true;
+
         // ---- LoRA plug-ins (ILoraPluginHost) ----
 
         /// <inheritdoc/>
@@ -204,8 +295,12 @@ namespace TensorSharp.Models.MiniMaxH3
         public bool AcceptsLora(LoraSpec spec) =>
             LoraCliFlags.DeclaredPluginType(spec) == LoraCliFlags.MiniMaxH3PluginType;
 
-        /// <summary>The loaded plug-in, or null; the pipeline applies it to every step.</summary>
+        /// <summary>The loaded plug-in, or null; the denoiser applies it to every step.</summary>
         internal MiniMaxH3LoraSet Loras { get; private set; }
+
+        /// <summary>The plug-in a clip on <paramref name="partition"/>'s checkpoint runs with: the loaded one when it was written
+        /// for that checkpoint, else none.</summary>
+        internal MiniMaxH3LoraSet LoraFor(MiniMaxH3Partition partition) => Loras?.Partition == partition ? Loras : null;
 
         /// <summary>The recipe the loaded plug-in locks (steps, linspace grid, shifts, Euler,
         /// CFG 1), or null when clips sample with the base checkpoint's own schedule.</summary>
@@ -244,7 +339,7 @@ namespace TensorSharp.Models.MiniMaxH3
                 if (resolved.Count > 0)
                 {
                     var timer = Stopwatch.StartNew();
-                    loaded = MiniMaxH3LoraSet.Load(resolved, DitConfig, Partition, Backend, UsesDirectBackend);
+                    loaded = MiniMaxH3LoraSet.Load(resolved, DitConfig, Partition, Backend, tensorExecutor: UsesDirectBackend);
                     try
                     {
                         LoraLoadedHookForTest?.Invoke(loaded);
@@ -269,7 +364,7 @@ namespace TensorSharp.Models.MiniMaxH3
                 LoraSpecs = resolved;
                 if (!ReferenceEquals(previous, loaded))
                 {
-                    _pipeline?.ReleaseLora();
+                    (_pipeline?.LoadedDenoiser as MiniMaxH3Denoiser)?.ReleaseLora();
                     previous?.Dispose();
                 }
             }
@@ -280,11 +375,13 @@ namespace TensorSharp.Models.MiniMaxH3
         public static bool LooksLikeMiniMaxH3(GgufFile gguf) =>
             gguf != null && MiniMaxH3Config.IsMiniMaxH3(gguf.Tensors);
 
-        internal static string ResolveCompanion(string envVar, string dir,
+        /// <summary>The companion <paramref name="configured"/> names when that file exists (the load's options), else the
+        /// first <paramref name="preferred"/> name beside the denoiser or in its parent, else the shortest path there that
+        /// <paramref name="match"/> accepts; null when there is none.</summary>
+        internal static string ResolveCompanion(string configured, string dir,
                                                string[] preferred, Func<string, bool> match)
         {
-            string env = Environment.GetEnvironmentVariable(envVar);
-            if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
+            if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured)) return configured;
             string parent = Path.GetDirectoryName(dir);
             foreach (var d in new[] { dir, parent })
             {
@@ -304,11 +401,6 @@ namespace TensorSharp.Models.MiniMaxH3
             }
             return null;
         }
-
-        internal MiniMaxH3TextEncoder CreateTextEncoder() => new(_tePath, null, Backend, _allocator);
-        internal MiniMaxH3DiT CreateDiT() => new(_ditPath, Backend, _allocator);
-        internal MiniMaxH3DiT CreateDiT(MiniMaxH3Partition partition) => new(DenoiserPathFor(partition), Backend, _allocator);
-        internal MiniMaxH3VideoVae CreateVideoVae() => new(_vaePath, Backend, _allocator);
 
         /// <summary>Whether this installation has the denoiser for a generation mode.</summary>
         public bool SupportsPartition(MiniMaxH3Partition partition) =>
@@ -354,9 +446,10 @@ namespace TensorSharp.Models.MiniMaxH3
             try
             {
                 if (string.IsNullOrEmpty(path)) return -1;
-                var fi = new FileInfo(path);
-                if (!fi.Exists || fi.Length <= 0) return -1;
-                if (availableBytes > 0 && fi.Length > availableBytes) return -1;
+                if (!File.Exists(path)) return -1;
+                long length = ModelFileLength.Of(path);
+                if (length <= 0) return -1;
+                if (availableBytes > 0 && length > availableBytes) return -1;
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 // One stream on macOS, which is the opposite of GgufReader.PrefaultFileCache
                 // and is deliberate: this read runs CONCURRENTLY with the encoder teardown and
@@ -366,12 +459,9 @@ namespace TensorSharp.Models.MiniMaxH3
                 // 66.6 s). Linux model storage is often a network volume that needs concurrency
                 // instead (an A40 pod's: 0.31 GiB/s for one 8 MiB reader, 2.3 GiB/s for sixteen),
                 // so there sixteen readers take consecutive chunks of ONE sweep, staying near the
-                // same position, and skip chunks that are already cached. TS_H3_PREFAULT_THREADS
-                // overrides the reader count.
-                string tenv = Environment.GetEnvironmentVariable("TS_H3_PREFAULT_THREADS");
-                int? threads = !string.IsNullOrEmpty(tenv) && int.TryParse(tenv, out int tset) && tset > 0 ? tset : null;
+                // same position, and skip chunks that are already cached.
                 using var read = Video.MappedFileReadAhead.TryStart(path, Video.MappedFileReadAhead.WholeFile(path),
-                    windowBytes: long.MaxValue, workers: threads, honorSwitch: false);
+                    windowBytes: long.MaxValue, workers: null, honorSwitch: false);
                 if (read == null) return -1;
                 read.Wait();
                 return sw.Elapsed.TotalSeconds;
@@ -380,65 +470,15 @@ namespace TensorSharp.Models.MiniMaxH3
             catch (UnauthorizedAccessException) { return -1; }
         }
 
-        /// <summary>The denoiser GGUF, for prefaulting.</summary>
-        internal string DiTPath => _ditPath;
-
-        /// <summary>The text-encoder GGUF, for reading ahead.</summary>
-        internal string TextEncoderPath => _tePath;
-
-        /// <summary>The video VAE file, for prefaulting.</summary>
-        internal string VideoVaePath => _vaePath;
-
-        /// <summary>Roughly what the video VAE will occupy on the device once resident, used
-        /// to decide whether it can share the card with the still-resident denoiser.
-        ///
-        /// <para>The safetensors file size is the weight footprint almost exactly - the VAE is
-        /// dense F16 with no quantized block overhead - and the extra eighth covers the decode's
-        /// own activations, which are bounded because the decoder already runs 5 latent frames
-        /// at a time and tiles at 256 px. Returns 0 when the size cannot be read, which the
-        /// caller treats as "do not intervene".</para></summary>
-        internal long VideoVaeResidentBytesEstimate()
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(_vaePath)) return 0;
-                var fi = new FileInfo(_vaePath);
-                if (!fi.Exists) return 0;
-                return fi.Length + fi.Length / 8;
-            }
-            catch (IOException) { return 0; }
-            catch (UnauthorizedAccessException) { return 0; }
-        }
-
-        /// <summary>Roughly what the text encoder occupies on the device while it runs, used
-        /// to decide whether the networks kept from the previous request can stay beside it.
-        ///
-        /// <para>The GGUF is uploaded as it is stored, and the encode's own activations are
-        /// small beside it, so the file size is the estimate. Returns 0 when the size cannot
-        /// be read, which the caller treats as "do not intervene".</para></summary>
-        internal long TextEncoderResidentBytesEstimate()
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(_tePath)) return 0;
-                var fi = new FileInfo(_tePath);
-                return fi.Exists ? fi.Length : 0;
-            }
-            catch (IOException) { return 0; }
-            catch (UnauthorizedAccessException) { return 0; }
-        }
-
-        internal MiniMaxH3AudioVae CreateAudioVae() =>
-            _audioVaePath != null
-                ? new MiniMaxH3AudioVae(_audioVaePath, Backend, UsesDirectBackend, _allocator)
-                : null;
-        /// <summary>True on the backends with no ggml graph to call, which run the
-        /// generator through the managed direct implementations instead.</summary>
+        /// <summary>True on the backends with no ggml graph to call: their denoiser steps run on a tensor executor, and
+        /// the encoders and VAEs on the managed direct implementations.</summary>
         internal bool UsesDirectBackend =>
             _allocator != null && Backend is not (BackendType.GgmlCuda or BackendType.GgmlCpu
                 or BackendType.GgmlMetal or BackendType.GgmlVulkan);
 
         internal string AudioVaePath => _audioVaePath;
+        internal string TextEncoderPath => _tePath;
+        internal string VaePath => _vaePath;
 
         /// <summary>Generate a clip with guidance 1.0. Base MiniMax-H3 defaults to
         /// 20 steps; reduced-step runs need their own quality validation. With a LoRA
@@ -451,9 +491,91 @@ namespace TensorSharp.Models.MiniMaxH3
             lock (_generationLock)
             {
                 if (_disposed) throw new ObjectDisposedException(nameof(MiniMaxH3Model));
-                _pipeline ??= new MiniMaxH3Pipeline(this);
-                return _pipeline.Generate(prompt, p ?? new VideoGenerationParams());
+                p ??= new VideoGenerationParams();
+                _pipeline ??= new DiffusionVideoPipeline(new MiniMaxH3Family(this), Load());
+                long seed = p.Seed >= 0 ? p.Seed : Random.Shared.NextInt64() & 0x7fffffff;
+                var clock = Stopwatch.StartNew();
+                MiniMaxH3Partition partition = PartitionFor(p);
+                DiffusionVideoResult result = _pipeline.Run(new DiffusionVideoRequest
+                {
+                    Prompt = prompt ?? string.Empty,
+                    Seed = seed,
+                    Adapters = LoraFor(partition)?.AdapterSet ?? AdapterSet.Empty,
+                    DecodeAudio = p.GenerateAudio,
+                    FamilyRequest = p,
+                    Progress = progress => Report(p, progress, clock),
+                }, p.CancellationToken);
+                // The decoders' reuse gallocr and scratch are of no use to the next request, which starts with the largest upload.
+                if (Backend == BackendType.GgmlCuda)
+                    ReleaseSharedComputeScratch();
+                Report(p, new DiffusionVideoProgress(DiffusionPhase.Composite, result.Job.Steps, result.Job.Steps), clock);
+                return new GeneratedVideo
+                {
+                    Frames = result.Frames,
+                    Fps = ((MiniMaxH3Job)result.Job).Shape.Fps,
+                    Seed = seed,
+                    Audio = result.Audio == null ? null : new GeneratedVideoAudio { Channels = result.Audio, SampleRate = result.AudioSampleRate },
+                };
             }
+        }
+
+        /// <summary>The runtime's load: the denoisers, the text encoder and the VAEs this model resolved, the devices of the
+        /// denoiser's whole-block stages under a split, and the group its blocks are sharded over under tensor parallelism.</summary>
+        private DiffusionLoad Load()
+        {
+            var files = new Dictionary<string, string>
+            {
+                [DiffusionLoad.Denoiser] = _ditPath,
+                [DiffusionLoad.TextEncoder] = _tePath,
+                [DiffusionLoad.Vae] = _vaePath,
+            };
+            if (_audioVaePath != null) files[AudioVaeRole] = _audioVaePath;
+            return new DiffusionLoad
+            {
+                Backend = Backend, Files = files, DenoiserDevices = _denoiserDevices, TensorParallelGroup = DenoiserTensorParallelGroup,
+            };
+        }
+
+        /// <summary>A runtime report as the hosts' progress: "text-encode" (with the encoder, the denoiser's load and the
+        /// keyframe or reference encodes as its stages), "denoise" per step, "vae-decode" (its stages and tiles),
+        /// "audio-decode" and "done", as the hosts and telemetry have always read them.</summary>
+        private static void Report(VideoGenerationParams p, DiffusionVideoProgress progress, Stopwatch clock)
+        {
+            if (progress.IsStep) p.OnStep?.Invoke(progress.Step, progress.Total);
+            if (p.OnProgress == null) return;
+            string phase = progress.Phase switch
+            {
+                DiffusionPhase.Prepare => null,
+                DiffusionPhase.Condition => "text-encode",
+                DiffusionPhase.EncodeReferences => "text-encode",
+                DiffusionPhase.EncodeAudio => "text-encode",
+                DiffusionPhase.Denoise => "denoise",
+                DiffusionPhase.Decode => "vae-decode",
+                DiffusionPhase.DecodeAudio => "audio-decode",
+                DiffusionPhase.Composite => "done",
+                _ => null,
+            };
+            if (phase == null) return;
+            // The steps a phase reports are the steps finished: none before the loop, all of them after it.
+            int step = progress.Phase switch
+            {
+                DiffusionPhase.Denoise => progress.Step,
+                DiffusionPhase.Decode or DiffusionPhase.DecodeAudio
+                    or DiffusionPhase.Composite => progress.Total,
+                _ => 0,
+            };
+            double elapsed = clock.Elapsed.TotalSeconds;
+            p.OnProgress(new VideoGenerationProgress
+            {
+                Phase = phase,
+                Step = step,
+                TotalSteps = progress.Total,
+                Detail = progress.Detail,
+                ElapsedSeconds = elapsed,
+                EtaSeconds = step > 0 && step < progress.Total ? elapsed / step * (progress.Total - step) : -1,
+                Stage = progress.Stage,
+                Attributes = progress.Attributes,
+            });
         }
 
         // ---- IVideoGenerationModel ----
@@ -482,7 +604,7 @@ namespace TensorSharp.Models.MiniMaxH3
         public override void WarmUpKernels() { }
 
         // The pipeline keeps the denoiser and both VAEs between requests, each holding
-        // pinned arrays, its own file mapping and the device wraps of its weights.
+        // pinned arrays, its own file mapping and the device copies of its weights.
         // Without this every unload leaked them, and the Metal wraps still registered
         // with the device are what ggml-metal asserts on at process exit. The LoRA set
         // goes after the pipeline, whose denoiser may still hold its device copies.

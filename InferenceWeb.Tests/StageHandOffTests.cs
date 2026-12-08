@@ -1,0 +1,179 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using TensorSharp;
+using TensorSharp.Cuda;
+using TensorSharp.Models;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// A layer split's stage boundary on the devices (StandardDecoderModel.HandOffStage: a stage's rows, and Gemma 4's per-layer
+/// carry beside them, kept on the stage's device and copied to the next stage's, IGraphStageHandoff) against the same
+/// placement passing them through the host as before: the same logits bit for bit, for a prompt one chunk after another and
+/// pipelined, the slot route, and decode steps after them (recorded and replayed on direct CUDA). The census says which path
+/// each boundary took.
+/// </summary>
+public sealed class StageHandOffTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-stage-handoff-" + Guid.NewGuid().ToString("N"));
+    private readonly ITestOutputHelper _output;
+    private readonly KvCacheDtype _restoreDtype = KvCacheDtypeConfig.Current;
+    private readonly bool _restoreExplicit = KvCacheDtypeConfig.IsExplicitlySet;
+
+    public StageHandOffTests(ITestOutputHelper output)
+    {
+        _output = output;
+        Directory.CreateDirectory(_dir);
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+    }
+
+    public void Dispose()
+    {
+        CudaStageLink.StagedForTests = false;
+        KvCacheDtypeConfig.RestoreForTests(_restoreDtype, _restoreExplicit);
+        try { Directory.Delete(_dir, recursive: true); } catch { }
+    }
+
+    private string Fixture(string family) => family switch
+    {
+        "mistral3" => new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3", LayerCount = 6 }.Write(Path.Combine(_dir, "mistral3.gguf")),
+        "qwen35" => new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "qwen35.gguf")),
+        "gemma4" => new Gemma4DenseSyntheticModelBuilder().Write(Path.Combine(_dir, "gemma4.gguf")),
+        _ => throw new ArgumentOutOfRangeException(nameof(family)),
+    };
+
+    private static ModelBase Open(string family, string path, BackendType backend, int stages) => family switch
+    {
+        "mistral3" => new Mistral3Model(path, backend, 1, null, stages),
+        "qwen35" => new Qwen35RuntimeModel(path, backend, 1, null, stages),
+        "gemma4" => new Gemma4RuntimeModel(path, backend, 1, null, stages),
+        _ => throw new ArgumentOutOfRangeException(nameof(family)),
+    };
+
+    public static TheoryData<string, int, bool> CpuCases => new()
+    {
+        { "mistral3", 2, false }, { "mistral3", 2, true }, { "mistral3", 3, false }, { "mistral3", 3, true },
+        { "qwen35", 2, false }, { "qwen35", 2, true }, { "gemma4", 2, false }, { "gemma4", 2, true },
+    };
+
+    /// <summary>On the CPU over simulated host devices (the managed executor hands rows between host memories with one copy):
+    /// each boundary on the devices, bit for bit the host's.</summary>
+    [Theory]
+    [MemberData(nameof(CpuCases))]
+    public void HandingStageRowsOverOnTheDevicesIsTheHostsHandOffBitForBit(string family, int stages, bool pipelined)
+        => Compare(family, stages, pipelined, BackendType.Cpu);
+
+    public static TheoryData<string, bool> CudaCases => new()
+    {
+        { "mistral3", false }, { "mistral3", true }, { "qwen35", false }, { "qwen35", true }, { "gemma4", false }, { "gemma4", true },
+    };
+
+    /// <summary>On two direct-CUDA GPUs: the rows go peer to peer where the pair passes the peer self-test, else through the
+    /// link's page-locked buffer, ordered on the devices; the decode steps after the prompt record and replay per stage.</summary>
+    [MultiCudaTheory(2)]
+    [MemberData(nameof(CudaCases))]
+    public void HandingStageRowsOverOnTwoCudaGpusIsTheHostsHandOffBitForBit(string family, bool pipelined)
+        => Compare(family, 2, pipelined, BackendType.Cuda);
+
+    /// <summary>The same through the page-locked buffer on a pair that copies peer to peer (forced; elsewhere it is the path).</summary>
+    [MultiCudaTheory(2)]
+    [InlineData("mistral3", true)]
+    [InlineData("gemma4", false)]
+    public void HandingStageRowsThroughTheStagingBufferIsTheHostsHandOffBitForBit(string family, bool pipelined)
+    {
+        CudaStageLink.StagedForTests = true;
+        Compare(family, 2, pipelined, BackendType.Cuda, staged: true);
+    }
+
+    private void Compare(string family, int stages, bool pipelined, BackendType backend, bool staged = false)
+    {
+        string path = Fixture(family);
+        var rng = new Random(31);
+        int[] prompt = Enumerable.Range(0, 70).Select(_ => rng.Next(10, 250)).ToArray();
+        Run host = RunSlot(family, path, stages, prompt, pipelined, backend, onHost: true);
+        Run device = RunSlot(family, path, stages, prompt, pipelined, backend, onHost: false);
+        Assert.Equal(host.Logits.Count, device.Logits.Count);
+        for (int i = 0; i < host.Logits.Count; i++)
+            Assert.True(host.Logits[i].AsSpan().SequenceEqual(device.Logits[i]),
+                $"{family} over {stages} stages on {backend}: logits {i} differ (max |d| " +
+                $"{host.Logits[i].Zip(device.Logits[i], (a, b) => Math.Abs(a - b)).Max():E2})");
+
+        StandardDecoderModel.StepCensus h = host.Census, d = device.Census;
+        // Every boundary of the host run went through managed arrays, every one of the device run stayed on the devices: the
+        // rows, and with a carry (Gemma 4) the carry beside them.
+        Assert.Equal(0, h.DeviceHandOffs);
+        Assert.True(h.HostHandOffs > 0, "the host run crossed no boundary");
+        Assert.Equal(0, d.HostHandOffs);
+        Assert.Equal(h.HostHandOffs, d.DeviceHandOffs);
+        Assert.Equal(h.HostHandOffBytes, d.SameDeviceHandOffBytes + d.PeerHandOffBytes + d.StagedHandOffBytes);
+        // The rows handed over on the devices are not read back.
+        Assert.True(d.OutputBytes < h.OutputBytes, $"device run read back {d.OutputBytes} bytes, host run {h.OutputBytes}");
+        if (backend == BackendType.Cpu)
+            Assert.Equal(h.HostHandOffBytes, d.SameDeviceHandOffBytes);
+        else
+        {
+            Assert.Equal(0, d.SameDeviceHandOffBytes);
+            if (staged) Assert.Equal(h.HostHandOffBytes, d.StagedHandOffBytes);
+            // Decode steps record per stage and replay as they did: the replays' rows went over on the devices too (the
+            // mistral3 fixture's 16-value heads take no recorded attention, so its steps run as their plans).
+            Assert.Equal(host.RecordedReplays, device.RecordedReplays);
+            if (family != "mistral3") Assert.True(device.RecordedReplays > 0, "no stage's decode step replayed a recording");
+        }
+        // Nothing ran on the host that the placement did not ask for.
+        Assert.False(d.Paths.AnyFallback, d.Paths.LastFallback);
+        _output.WriteLine($"{family} over {stages} stages on {backend}{(pipelined ? " (pipelined prompt)" : "")}: {host.Logits.Count} logit rows " +
+            $"bit for bit; host {h.HostHandOffs} boundaries {h.HostHandOffBytes} B; device {d.DeviceHandOffs} (same {d.SameDeviceHandOffBytes} B, " +
+            $"peer {d.PeerHandOffBytes} B, staged {d.StagedHandOffBytes} B); output reads {h.OutputBytes} -> {d.OutputBytes} B; " +
+            $"recorded replays {device.RecordedReplays}");
+    }
+
+    private sealed record Run(List<float[]> Logits, StandardDecoderModel.StepCensus Census, int RecordedReplays);
+
+    /// <summary>A request's slot: its prompt as one step (pipelined over the stages) or as 16-row steps and its last row,
+    /// then six greedy decode steps.</summary>
+    private static Run RunSlot(string family, string path, int stages, int[] prompt, bool pipelined, BackendType backend, bool onHost)
+    {
+        using ModelBase model = Open(family, path, backend, stages);
+        var sdm = Assert.IsAssignableFrom<StandardDecoderModel>(model);
+        Assert.Equal(stages, sdm.Mesh.Stages);
+        sdm.StageHandOffOnHostForTests = onHost;
+        sdm.PromptChunkTokensForTests = 16;
+        sdm.PipelinedPromptForTests = pipelined && backend == BackendType.Cpu;
+        sdm.PipelinedPromptDisabledForTests = !pipelined;
+        const string id = "r";
+        string[] ids = { id };
+        sdm.EnsureSequenceSlot(id, 128);
+        var logits = new float[1][];
+        if (pipelined)
+        {
+            Assert.True(sdm.TryForwardUnified(ids, new[] { prompt }, new[] { 0 }, logits));
+            Assert.Equal(1, sdm.PipelinedSlotPrompts);
+        }
+        else
+        {
+            int last = prompt.Length - 1;
+            for (int from = 0; from < last; from += 16)
+                Assert.True(sdm.TryForwardUnified(ids, new[] { prompt[from..Math.Min(last, from + 16)] }, new[] { from }, logits));
+            Assert.True(sdm.TryForwardUnified(ids, new[] { new[] { prompt[last] } }, new[] { last }, logits));
+        }
+        var rows = new List<float[]> { (float[])logits[0].Clone() };
+        for (int i = 0; i < 6; i++)
+        {
+            float[] row = rows[^1];
+            int next = Array.IndexOf(row, row.Max());
+            Assert.True(sdm.TryForwardUnified(ids, new[] { new[] { next } }, new[] { prompt.Length + i }, logits));
+            rows.Add((float[])logits[0].Clone());
+        }
+        return new Run(rows, sdm.Census.Clone(), sdm.RecordedDecodeReplays);
+    }
+}

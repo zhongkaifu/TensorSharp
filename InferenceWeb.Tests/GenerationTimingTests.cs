@@ -131,7 +131,7 @@ public sealed class GenerationTimingTests : IDisposable
         using var model = new TimingModel(_path);
         using var engine = new InferenceEngine(model, Config(), NullLogger.Instance);
         var seq = new SequenceState("timed-window", new List<int> { 2, 3 }, 8, 2, SamplingConfig.Greedy);
-        var handle = new InferenceRequestHandle(seq, engine, CancellationToken.None);
+        var handle = new InferenceRequestHandle(seq);
         handle.RecordForwardTime(new SequenceStepResult
         {
             Sequence = seq, IsPrefill = true, TokensForwarded = 2, ForwardElapsedTicks = 123,
@@ -188,8 +188,6 @@ public sealed class GenerationTimingTests : IDisposable
         public override bool TryExtractKVBlock(int start, int count, Span<byte> destination) => true;
         public override bool TryInjectKVBlock(int start, int count, ReadOnlySpan<byte> source) => true;
         public bool SupportsPerSequenceFusedForward => true;
-        public bool SupportsLinearKVMigration => true;
-        public bool TryMigrateLinearKVToPaged(SequenceState owner, int blockSize) => true;
         public bool BindSequenceCache(string id) => _bound.Add(id);
         public bool HasFusedSequenceCache(string id) => _bound.Contains(id);
         public bool CanBatchDecode(string id, int position) => true;

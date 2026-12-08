@@ -25,6 +25,15 @@ public enum LoraKind
     Edit,
 }
 
+/// <summary>
+/// One more adapter of a plug-in the engine takes as several: its weights (a file of <see cref="CatalogLora.Files"/>) and
+/// the engine config, embedded in this assembly, that it is handed with them. Wan 2.2 A14B's Lightning pair is one
+/// adapter per denoiser expert, each with the config that names its expert.
+/// </summary>
+/// <param name="WeightsFile">The file name in <see cref="CatalogLora.Files"/>.</param>
+/// <param name="RecipeConfig">The engine config's file name in <c>config/lora/</c>.</param>
+public sealed record LoraPart(string WeightsFile, string RecipeConfig);
+
 /// <summary>One file of a LoRA plug-in, pinned to the bytes its publisher uploaded.</summary>
 /// <param name="FileName">The name it is stored under, inside the plug-in's folder.</param>
 /// <param name="Url">A Hugging Face resolve URL at the commit the bytes were verified at.</param>
@@ -41,8 +50,8 @@ public sealed record CatalogLora
     private readonly string _purpose = string.Empty;
     private readonly string _license = string.Empty;
 
-    /// <summary>Stable id, also the plug-in's folder name and the stem of the engine's own
-    /// config for it in <c>config/lora/</c>.</summary>
+    /// <summary>Stable id, also the plug-in's folder name and, unless <see cref="RecipeConfig"/> names it, the stem
+    /// of the engine's own config for it in <c>config/lora/</c>.</summary>
     public required string Id { get; init; }
     public required string DisplayName { get; init; }
     /// <summary>The <see cref="ModelCatalog"/> entry it adapts.</summary>
@@ -66,8 +75,20 @@ public sealed record CatalogLora
     /// </summary>
     public CatalogLicenseTerms? LicenseTerms { get; init; }
     public required LoraKind Kind { get; init; }
-    /// <summary>The adapter weights (always first) and any file the engine reads beside them.</summary>
+    /// <summary>The adapter weights (always first), any other part's weights (<see cref="ExtraParts"/>) and any file
+    /// the engine reads beside them.</summary>
     public required IReadOnlyList<LoraFile> Files { get; init; }
+    /// <summary>
+    /// The other adapters of a plug-in the engine takes as several, after the first (<see cref="Weights"/> with
+    /// <see cref="RecipeConfig"/>): one choice, every part applied at its strength, in this order. Empty for a plug-in
+    /// of one adapter.
+    /// </summary>
+    public IReadOnlyList<LoraPart> ExtraParts { get; init; } = Array.Empty<LoraPart>();
+    /// <summary>
+    /// Catalog entries of the same model with this speed plug-in's step distillation merged in (Wan 2.2 TI2V 5B Turbo for
+    /// Turbo 4-Step): on one, the plug-in sits out as having nothing to add, rather than as made for another model.
+    /// </summary>
+    public IReadOnlyList<string> DistilledInto { get; init; } = Array.Empty<string>();
     /// <summary>The publisher's recommended strength, or a documented starting value when none
     /// is specified. A speed plug-in is always used at it.</summary>
     public float DefaultStrength { get; init; } = 1f;
@@ -122,9 +143,9 @@ public sealed record CatalogLora
 }
 
 /// <summary>
-/// The LoRA plug-ins the app offers: the fourteen for Qwen-Image 2.1 and the two MiniMax-H3
-/// Turbo plug-ins the engine ships configs for in <c>config/lora/</c>, at the same pinned files
-/// (<c>LoraCatalogTests</c> keeps the two equal). Sizes and hashes were read from the Hugging
+/// The LoRA plug-ins the app offers: the fourteen for Qwen-Image 2.1, the two MiniMax-H3 Turbo
+/// plug-ins, MiniMax-H3-Image's pDMD and the two Wan 2.2 speed plug-ins the engine ships configs for
+/// in <c>config/lora/</c>, at the same pinned files (<c>LoraCatalogTests</c> keeps the two equal). Sizes and hashes were read from the Hugging
 /// Face tree API at the pinned commits on 2026-10-01 (the two added Qwen adapters on 2026-10-10,
 /// the MiniMax-H3 ones on 2026-10-16) and checked against downloaded copies.
 ///
@@ -151,6 +172,12 @@ public static class LoraCatalog
     /// <summary>The MiniMax-H3-Image entry its plug-ins are based on, and the other quantization that takes them.</summary>
     public const string MiniMaxH3Image = "minimax-h3-image-q4km";
     public const string MiniMaxH3ImageQ8 = "minimax-h3-image-q8-0";
+
+    /// <summary>The Wan 2.2 base checkpoints the Wan speed plug-ins adapt: TI2V 5B, and I2V A14B (both experts). The
+    /// catalog's step-distilled entries (TI2V 5B Turbo, I2V A14B LightX2V) take none: they are distilled already
+    /// (<see cref="CatalogLora.DistilledInto"/>).</summary>
+    public const string WanTi2v = "wan2.2-ti2v-5b-q8";
+    public const string WanI2vA14b = "wan2.2-i2v-a14b-q4km";
 
     /// <summary>The commit of <c>lightx2v/Minimax-h3-Turbo</c> the MiniMax-H3 plug-ins are pinned to.</summary>
     private const string MiniMaxH3TurboCommit = "a29e57d195f80ead07c89f89e55ecf2911e893c5";
@@ -493,6 +520,55 @@ public static class LoraCatalog
             Purpose = "catalog.lora.minimaxH3ImagePdmd2Step.purpose",
             License = "catalog.license.minimaxH3Image",
         },
+        // Wan 2.2: step distillation as LoRAs on the base checkpoints (read from the tree API on 2026-11-30), applied
+        // unmerged. The config makes 4 steps with guidance off the default; the app's clips carry no steps or CFG for
+        // Wan, so that recipe applies. The catalog's merged entries (TI2V 5B Turbo, I2V A14B LightX2V) are the same idea
+        // at full rank and run without the adapters' products (6-13% a step on an A40, docs/models/wan.md).
+        new CatalogLora
+        {
+            Id = "wan-2.2-ti2v-5b-turbo",
+            DisplayName = "Turbo 4-Step",
+            BaseModelId = WanTi2v,
+            Kind = LoraKind.Speed,
+            Steps = 4,
+            RecipeConfig = "wan-2.2-ti2v-5b-turbo.json",
+            DistilledInto = new[] { "wan2.2-ti2v-5b-turbo-q8" },
+            Files = new[]
+            {
+                new LoraFile("Wan22_TI2V_5B_Turbo_lora_rank_64_fp16.safetensors",
+                    Hf("Kijai/WanVideo_comfy", "8260d429d19fd7a72304cad059160b95d843913f",
+                        "LoRAs/Wan22-Turbo/Wan22_TI2V_5B_Turbo_lora_rank_64_fp16.safetensors"),
+                    332_348_584, "0ace5244e3d1256f884662c261b017249796cf5b95f05d5ed93cc02a478967b8"),
+            },
+            Purpose = "catalog.lora.wanTi2vTurbo.purpose",
+            License = NoneStated,
+        },
+        // lightx2v's Lightning for I2V A14B is a pair, one adapter per denoiser expert: one choice here, two adapters
+        // for the engine (the high-noise half first, each with the config naming its expert).
+        new CatalogLora
+        {
+            Id = "wan-2.2-i2v-a14b-lightning",
+            DisplayName = "Lightning 4-Step",
+            BaseModelId = WanI2vA14b,
+            Kind = LoraKind.Speed,
+            Steps = 4,
+            RecipeConfig = "wan-2.2-i2v-a14b-lightning-high.json",
+            DistilledInto = new[] { "wan2.2-i2v-a14b-lightx2v-q4km" },
+            ExtraParts = new[] { new LoraPart("low_noise_model.safetensors", "wan-2.2-i2v-a14b-lightning-low.json") },
+            Files = new[]
+            {
+                new LoraFile("high_noise_model.safetensors",
+                    Hf("lightx2v/Wan2.2-Lightning", "18bccf8884ec0a078eed79785eb4ef13ea16ce1e",
+                        "Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1/high_noise_model.safetensors"),
+                    1_226_977_424, "d176c808d6fc461999b68e321efcb7501b20b8c3797523ed0df14f7d1deff11e"),
+                new LoraFile("low_noise_model.safetensors",
+                    Hf("lightx2v/Wan2.2-Lightning", "18bccf8884ec0a078eed79785eb4ef13ea16ce1e",
+                        "Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1/low_noise_model.safetensors"),
+                    1_226_977_424, "024f21de095bc8fad9809ded3e9e49a2e170dcf27075da8145ba7d60d8aab7f9"),
+            },
+            Purpose = "catalog.lora.wanA14bLightning.purpose",
+            License = "Apache-2.0",
+        },
     };
 
     /// <summary>The strengths a user may choose for a plug-in whose strength is adjustable.</summary>
@@ -508,9 +584,9 @@ public static class LoraCatalog
 
     /// <summary>
     /// The plug-ins the LoRA sheet lists: those that apply to the loaded image or video model, so
-    /// a Qwen-Image 2.1 Turbo entry is never offered a speed plug-in and MiniMax-H3 reference mode,
-    /// LTX 2.5 or Wan none; with no image or video model loaded, every plug-in of a model in
-    /// <paramref name="offered"/>.
+    /// a Qwen-Image 2.1 Turbo entry or a step-distilled Wan entry is never offered a speed plug-in and
+    /// MiniMax-H3 reference mode or LTX 2.5 none; with no image or video model loaded, every plug-in
+    /// of a model in <paramref name="offered"/>.
     /// </summary>
     public static IReadOnlyList<CatalogLora> Offered(CatalogModel? loaded, IEnumerable<CatalogModel> offered)
     {
@@ -527,6 +603,13 @@ public static class LoraCatalog
         ArgumentNullException.ThrowIfNull(lora);
         if (lora.RecipeConfig is not { } name)
             throw new InvalidOperationException($"{lora.Id} has no recipe config.");
+        return RecipeText(name);
+    }
+
+    /// <summary>The text of the embedded engine config <paramref name="name"/> (a part's <see cref="LoraPart.RecipeConfig"/>).</summary>
+    public static string RecipeText(string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
         using Stream stream = typeof(LoraCatalog).Assembly.GetManifestResourceStream("lora/" + name)
             ?? throw new InvalidOperationException($"The recipe config {name} is not embedded in this build.");
         using var reader = new StreamReader(stream);

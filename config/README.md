@@ -126,7 +126,7 @@ lets one shared config name each application's own deployed native assets.
 
 ### Where the models go (and why no config here has a drive letter)
 
-Every config in this folder resolves its model root the same way:
+Downloadable model presets generally resolve their model root this way:
 
 ```json
 "modelRoot": "${TENSORSHARP_MODELS:-../models}"
@@ -185,6 +185,49 @@ downloads succeed. The preview/preflight remains free of environment mutations.
 Names cannot be empty, contain `=` or control characters; values cannot contain
 NUL. A map does not download files and never becomes an `--environment` argument.
 Normal command-line option precedence is unchanged.
+
+### Qwen4 GGUF single-stream decode on CUDA
+
+For greedy text decoding on a single SM120 GPU, layer the [ordinary decode settings](local/qwen4-35b-a3b-cuda-plain-decode.json)
+and then the [C1 settings](local/qwen4-35b-a3b-cuda-plain-c1.json) over the
+[Qwen4 GGUF CUDA preset](qwen4-35b-a3b-cuda.json). The last layer enables the
+fused shared-expert gate, stable QSA selection and exact Q6_K output screening.
+Screening uses about 217 MiB of additional GPU weight memory.
+See the [launch command and measured cases](../docs/models/qwen4.md#single-stream-gguf-cuda-decode).
+
+### Qwen4 ModelOpt NVFP4 on Blackwell
+
+Use [qwen4-35b-a3b-blackwell-nvfp4.json](local/qwen4-35b-a3b-blackwell-nvfp4.json)
+with a local RadixArk Qwen4-35B-A3B-NVFP4 snapshot and one NVIDIA Blackwell GPU
+on Linux. The preset uses `ggml_cuda`, F16 KV and the short-concurrency CUDA
+settings. The KV cache starts at 2,048 tokens per sequence and grows on demand.
+The preset reads an existing snapshot. From the repository root:
+
+```bash
+TENSORSHARP_QWEN4_SNAPSHOT=/path/to/qwen4-nvfp4 \
+  TensorSharp.Server.Host --config config/local/qwen4-35b-a3b-blackwell-nvfp4.json
+````
+
+If the variable is unset, the host looks for `models/qwen4-nvfp4` relative
+to its working directory. Use `--model` to select a different local snapshot.
+The environment and command-line precedence above still applies. Q8_0 recurrent
+projections can change generated tokens. Set `TS_Q4E_CUDA_Q8_RECURRENT=0` to
+keep those projections at BF16. For the derived-weight cache and optional GGUF
+projector, see the [Qwen4 model card](../docs/models/qwen4.md#hugging-face-safetensors).
+
+When comparing engines with client-controlled sampling, add `--sampling-precedence request`.
+The serving preset otherwise pins its sampling values even when the request provides them.
+
+For a single stream with prompts up to 256K tokens, load the
+[long-context settings](local/qwen4-35b-a3b-blackwell-long-context.json) after
+the checkpoint preset by passing a second `--config`. This Blackwell preset
+targets GPUs with 32 GB or more and uses a 262,400-token context, 4,096-token
+prefill chunks, fused GDN prompt convolution and Q/K normalization, paired CUDA
+sparse prefill with exact fused TopK selection, and indexed decode. Wide
+projections can share their BF16 activation conversion. The F16 KV cache starts
+at 2,048 tokens and grows with the request.
+When BF16 QSA scoring is requested, this preset also enables asynchronous key
+tile staging on eligible RTX Blackwell devices.
 
 The map can also turn on [OpenTelemetry export](../USAGE.md#telemetry-opentelemetry) for
 either host. An `OTEL_EXPORTER_OTLP_ENDPOINT` already in the process environment still wins;
@@ -260,6 +303,7 @@ be reported separately from the ordinary text/image-to-video path.
 | [`lora/qwen-image-2.1-*.json`](lora/) | Fourteen Qwen-Image-2.1 LoRA plug-ins (each downloads its weights; Fun-Acc also its `pdd_config.json`) | `--lora` plug-ins for Qwen-Image-2.1; Film Stills, Grainscape, Casual Phone Photo and Voxel Style also work with the official 8-step Turbo checkpoint; see [below](#qwen-image-21-lora-plug-ins-lora) |
 | [`lora/minimax-h3-fl2v-turbo-*.json`](lora/) | Two MiniMax-H3 FL2VA LoRA plug-ins (each downloads its 1.38 GB of weights) | `--lora` step-distillation plug-ins for the FL2VA checkpoint: LightX2V Turbo, 8 or 4 steps on a locked recipe; see [below](#minimax-h3-turbo-plug-ins) |
 | [`lora/minimax-h3-image-*.json`](lora/) | Three MiniMax-H3-Image LoRA plug-ins: two pDMD 2-step speed adapters, one style adapter | `--lora` plug-ins for `minimax-h3-image.json`; see [below](#minimax-h3-image-lora-plug-ins) |
+| [`lora/wan-*.json`](lora/) | Three Wan LoRA plug-ins: the TI2V-5B Turbo distillation and the A14B Lightning pair (one per expert) | `--lora` step-distillation plug-ins for `wan-video-ti2v-5b.json` and the base Wan2.2-I2V-A14B experts (`wan-video-i2v-a14b.json` loads a distilled pair already); see [below](#wan-lora-plug-ins) |
 | [`minimax-h3-fl2va.json`](minimax-h3-fl2va.json) | MiniMax-H3 FL2VA + Ref2VA denoisers, shared Qwen3-VL-32B + video/audio VAEs and tokenizer (~46 GB) | **Video and 32 kHz stereo audio in one packed latent**; text-to-video, first/last frame and reference mode |
 | [`minimax-h3-image.json`](minimax-h3-image.json), [`-q8`](minimax-h3-image-q8.json), [`-q5km`](minimax-h3-image-q5km.json), [`-q4km`](minimax-h3-image-q4km.json) | MiniMax-H3-Image: the bf16 (40.2 GB), Q8_0 (22.0 GB), Q5_K_M (14.6 GB) or Q4_K_M (12.7 GB) DiT + MiniMax-H3's Qwen3-VL-32B and tokenizer + the image VAE (one copy for all four and for `minimax-h3-fl2va.json`'s encoder) | Text to image up to ~16 MP and editing with up to 16 pictures in 6 steps; bf16 for 46 GB and up, Q8_0 for 46-48 GB GPUs and 48 GB Macs, Q5_K_M for 20-24 GB GPUs, Q4_K_M for 20 GB at 16-20 MP and 32 GB Macs; see [below](#image-generation-minimax-h3-image) |
 | [`wan-video-ti2v-5b-turbo.json`](wan-video-ti2v-5b-turbo.json) | Wan 2.2 TI2V-5B Turbo: DiT + video VAE + UMT5 (~12.9 GB) | Video only, 4-step distilled, text- **and** image-to-video |
@@ -308,6 +352,8 @@ TensorSharp.Server.Host --config config/gemma-4-26b-a4b.json
 | [`qwen3.8-flash-next-ud-q2_k_xl.json`](qwen3.8-flash-next-ud-q2_k_xl.json) | Qwen3.8 Flash Next (UD-Q2_K_XL, three shards) + vision + shared MTP head | The previous `ggml_metal` preset, for the UD-Q2_K_XL files |
 | [`qwen3.8-27b-metal-dflash2.json`](qwen3.8-27b-metal-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on Apple Silicon (`ggml_metal`), speculative decoding: 34.5 tok/s long-generation decode (21 plain), 49.7 after a 4K-token prompt, 39-52 on code and lists on an M5 Pro |
 | [`qwen3.8-27b-cuda-dflash2.json`](qwen3.8-27b-cuda-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on NVIDIA (`ggml_cuda`), speculative decoding: 155-178 tok/s long-generation decode (89-96 plain), 168-192 for four requests at once on an RTX 5090 |
+| [`qwen4-35b-a3b.json`](qwen4-35b-a3b.json) | Qwen4-35B-A3B (UD-Q4_K_XL, two shards) + vision + DFlash2 Q8_0 | Multimodal MoE LLM on Apple Silicon (`ggml_metal`) for a 48 GB Mac. Plain decode measured 54-56 tok/s after a 512-token prompt, with 2.4-2.5 s TTFT at 4K on an M5 Pro. The 11.5 GB n-gram table (shard 2) is read from the SSD on demand |
+| [`qwen4-35b-a3b-cuda.json`](qwen4-35b-a3b-cuda.json) | Qwen4-35B-A3B (UD-IQ4_XS, two shards) + vision | Multimodal MoE LLM on NVIDIA (`ggml_cuda`). Plain decode on one RTX A5000 (24 GB) measured 104 tok/s after a 512-token prompt and 465 tok/s for 16 streams. Add [`local/qwen4-35b-a3b-cuda-dflash2.json`](local/qwen4-35b-a3b-cuda-dflash2.json) as a second config for concurrent DFlash2 text generation |
 | [`gemma-4-e4b.json`](gemma-4-e4b.json) | Gemma-4 E4B **uncensored** (TrevorJS's community build, Q8_0) + stock unsloth vision projector + AtomicChat MTP draft | Multimodal LLM |
 | [`gemma-4-12b.json`](gemma-4-12b.json) | Gemma-4 12B (QAT) + vision + MTP draft | Multimodal LLM |
 | [`gemma-4-26b-a4b.json`](gemma-4-26b-a4b.json) | Gemma-4 26B-A4B (MoE) + vision + MTP draft | Multimodal MoE LLM |
@@ -337,7 +383,7 @@ Notes:
   requests prefilling from position zero; retained-prefix and concurrent
   requests decode plainly. See the [model guide](../docs/models/qwen38-flash-next.md)
   for supported execution paths and measured limits.
-- **Speculative decoding** is lossless and works on **both** hosts — a key here
+- **Speculative decoding** verifies drafts with the target on **both** hosts. A key here
   becomes the matching flag, and `TensorSharp.Cli` honours every one of them.
   There is one spelling per option: `"spec"`, `"spec-type"`, `"spec-draft"`,
   `"spec-pmin"` and `"draft-model"` (the old `"mtp-*"` / `"spec-draft-model"`
@@ -347,13 +393,11 @@ Notes:
   needed beside it. Qwen3.6, Qwen3.8-27B, GLM 5.2 and GLM-5.3 embed theirs in the
   trunk, so `"spec": true` is all they need. `"spec-type"`, `"spec-draft"` and
   `"spec-pmin"` only tune speculation and never turn it on. `"spec-type": "ngram"` needs no drafter at
-  all, but it still needs a model that can act as a speculative target: it does
-  not run on `gpt-oss-20b.json` (GPT-OSS is not one), and the diffusion, image,
-  video and embedding configs do not decode token by token at all.
+  all, but it still needs a model that can act as a speculative target; the
+  diffusion, image, video and embedding configs do not decode token by token at all.
 - **The three `gemma-4-*.json` files speculate by default, on both hosts.**
   Naming their MTP `"draft-model"` turns speculation on, with no `"spec"` key
-  beside it. Pass `--no-spec` (or add `"no-spec": true`) to decode without it;
-  the draft file is still fetched.
+  beside it. Pass `--no-spec` or set `"no-spec": true` in a later config to skip the configured draft.
 - **Qwen-Image-2.1** ([`qwen-image-2.1.json`](qwen-image-2.1.json)): `--prompt "…"
   --output out.png` generates an image, and adding `--image in.png` edits it instead.
   Add `--mask selection.png` to edit the selected region of the first image while
@@ -461,7 +505,8 @@ The files in [`lora/`](lora/) are **not** host configs: they are LoRA plug-ins t
 you add to a run with `--lora`, on either host. The fourteen `qwen-image-2.1-*` files
 are for Qwen-Image-2.1, the two `minimax-h3-fl2v-turbo-*` files are for the
 MiniMax-H3 FL2VA checkpoint ([below](#minimax-h3-turbo-plug-ins)), and the three
-`minimax-h3-image-*` files for MiniMax-H3-Image ([below](#minimax-h3-image-lora-plug-ins)). A plug-in the
+`minimax-h3-image-*` files for MiniMax-H3-Image ([below](#minimax-h3-image-lora-plug-ins)), and the three
+`wan-*` files for Wan ([below](#wan-lora-plug-ins)). A plug-in the
 startup model does not take is refused at startup, before the plug-in downloads; a model
 a `--config` still has to download is checked for its family right after that download.
 
@@ -591,6 +636,26 @@ style adapter. See [the MiniMax-H3-Image card](../docs/models/minimax-h3-image.m
   object, `"lora": { "path": "lora/minimax-h3-fl2v-turbo-8step.json" }`, which resolves
   against the preset's folder. This holds for every plug-in in `lora/`.
 
+### Wan LoRA plug-ins
+
+The three `wan-*` files (`"type": "wan-lora"`) download their weights on first use,
+pinned and SHA-256-checked, to `$TENSORSHARP_MODELS/wan/loras`. Each one is applied
+unmerged on top of a base checkpoint and switches the defaults to 4 steps with
+guidance off (`--diffusion-steps` and `--cfg` still override):
+
+| File | Plug-in |
+|------|---------|
+| [`wan-2.2-ti2v-5b-turbo.json`](lora/wan-2.2-ti2v-5b-turbo.json) | TI2V-5B Turbo (Kijai/WanVideo_comfy @8260d429, ComfyUI names, rank 64, with bias and norm differences), for `wan-video-ti2v-5b.json` |
+| [`wan-2.2-i2v-a14b-lightning-high.json`](lora/wan-2.2-i2v-a14b-lightning-high.json) | I2V-A14B Lightning, high-noise expert (lightx2v/Wan2.2-Lightning @18bccf88, Seko-V1, rank 64), for the base Wan2.2-I2V-A14B experts (QuantStack Q4_K_M); `wan-video-i2v-a14b.json` loads jayn7's merged lightx2v pair, a different distillation that takes no plug-in |
+| [`wan-2.2-i2v-a14b-lightning-low.json`](lora/wan-2.2-i2v-a14b-lightning-low.json) | The same pair's low-noise expert; pass both, each with its own `--lora` |
+
+The keys are `type`, `name`, `variables`, `weights` (`path`, `urls`, `sha256`), `scale`,
+`sampling` (`steps`) and, for A14B, `expert` (`high` or `low`). A bare `.safetensors`
+works too: it adapts the expert its file or folder name says (`high_noise`,
+`low_noise`), or both experts. See [the Wan card](../docs/models/wan.md#lora-plug-ins).
+The TensorAgent app embeds these three files and offers them as two plug-ins, Turbo 4-Step
+and Lightning 4-Step (the pair under one switch), at the same pinned weights.
+
 ## Image generation (MiniMax-H3-Image)
 
 Four configs, one per DiT, with the same text encoder, tokenizer files and image VAE at the same
@@ -635,6 +700,7 @@ TensorSharp.Server.Host --config config/agent-qwen3.8-27b.json
 |------|-------|----------------------|
 | [`agent-qwen3.8-27b.json`](agent-qwen3.8-27b.json) | Qwen3.8-27B (UD-Q4_K_XL, 16.4 GB) | Off — the embedded NextN head measured only ~1.04× |
 | [`agent-qwen3.6-35b-a3b.json`](agent-qwen3.6-35b-a3b.json) | Qwen3.6-35B-A3B MoE (UD-IQ2_XXS, 11 GB) | Off — MTP measured **2× slower** on this MoE |
+| [`agent-qwen4-35b-a3b.json`](agent-qwen4-35b-a3b.json) | Qwen4-35B-A3B MoE (UD-Q4_K_XL, 36.2 GB in two shards, for a 48 GB Mac) | Optional DFlash2 Q8_0 download, shared with the service presets. The runtime uses up to four proposals with a 0.35 cumulative confidence gate. Pass `--no-spec` to skip the configured draft |
 | [`agent-gemma-4-12b.json`](agent-gemma-4-12b.json) | Gemma-4 12B (QAT UD-Q4_K_XL, 6.3 GB) | **On** — MTP draft head, auto window 7 |
 | [`agent-gemma-4-26b-a4b.json`](agent-gemma-4-26b-a4b.json) | Gemma-4 26B-A4B MoE (QAT UD-Q4_K_XL, 13.3 GB) | Off — no Metal MoE measurement exists yet |
 

@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -89,14 +90,6 @@ namespace TensorSharp.Runtime.Scheduling
             FirstTokenLogitsDump.ClearStaleOutputs();
             if (cfg.BlockSize <= 0) cfg = cfg.WithBlockSize(PreferredBlockSize(model));
             _logger = logger ?? NullLogger.Instance;
-            if (!cfg.MixedStepPrefillBudgetChosen
-                && model is Speculative.IMixedStepPrefillTarget { PreferredMixedStepPrefillTokens: > 0 } mixedTarget)
-            {
-                cfg = cfg.WithMixedStepPrefillBudget(mixedTarget.PreferredMixedStepPrefillTokens);
-                _logger.LogInformation(
-                    "Steps that also decode carry at most {Tokens} prompt tokens (the model's bound; " +
-                    "TS_SCHED_MIXED_PREFILL_TOKENS overrides it, 0 for none)", cfg.MixedStepPrefillBudget);
-            }
             _stopRepetition = cfg.StopRepetition;   // cfg is null-checked above
             _nativeSlotContextLimit = UsesNativeSequenceSlots(model) ? Math.Max(0, model.MaxContextLength) : 0;
             _contextLimit = Math.Max(0, model.MaxContextLength);
@@ -114,13 +107,22 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 TelemetryArchitecture = string.IsNullOrEmpty(architecture) ? "unknown" : architecture,
             };
-            AttachSoloPrefillPolicy(model, cfg, _scheduler, _logger);
+            int canonicalPrefill = (model as IBatchedSpeculativeTarget)?.CanonicalGreedyPrefillChunk ?? 0;
+            if (canonicalPrefill > 0)
+            {
+                _scheduler.SetCanonicalPrefillChunk(canonicalPrefill);
+                _logger.LogInformation("Canonical prefill uses isolated chunks of up to {Tokens} tokens beside one-row greedy verification", _scheduler.CanonicalPrefillChunk);
+            }
+            else
+                AttachSoloPrefillPolicy(model, cfg, _scheduler, _logger);
             _executor = new BatchExecutor(model, _pool, _scheduler, logger);
+            if (cfg.ExecutionOptions is { } explicitOptions)
+                _executor.OptionsSource = ExecutionOptionsSource.Fixed(explicitOptions);
             _executor.InitializeRadixCache(cfg);
             // A prompt a step finished before the step's verify windows ran streams its first token then.
             _executor.PromptFinished = seq =>
             {
-                if (_handles.TryGetValue(seq.RequestId, out var handle))
+                if (HandleOf(seq) is { } handle)
                     PublishEarlyFirstToken(seq, handle);
             };
             // So admission can say WHY a turn reused nothing.
@@ -151,7 +153,7 @@ namespace TensorSharp.Runtime.Scheduling
                 model.Config?.Architecture ?? "model",
                 ExecutionPlanner.BuildCapabilityReport(
                     ExecutionCapabilities.FromModel(model),
-                    ExecutionOptions.FromEnvironment(),
+                    _executor.StepOptions,
                     cfg));
 
             _worker = new Thread(WorkerLoop)
@@ -166,6 +168,17 @@ namespace TensorSharp.Runtime.Scheduling
         }
 
         public IModelArchitecture Model => _model;
+
+        /// <summary>The execution options of the engine's current step (D04: one snapshot a step).</summary>
+        public ExecutionOptions ExecutionOptions => _executor.StepOptions;
+
+        /// <summary>The version of <see cref="ExecutionOptions"/>: it changes at the step boundary where new options took
+        /// effect.</summary>
+        public long ExecutionOptionsVersion => _executor.OptionsSource.Version;
+
+        /// <summary>Replaces the engine's execution options from its next step boundary on (the step running now keeps the
+        /// snapshot it began with), and stops following the environment's TS_* overrides.</summary>
+        public void UpdateExecutionOptions(ExecutionOptions options) => _executor.OptionsSource.Update(options);
         public BlockPoolStats PoolStats => _pool.GetStats();
 
         /// <summary>The model's slot and graph counters, when it keeps sequence slots of its own
@@ -308,12 +321,32 @@ namespace TensorSharp.Runtime.Scheduling
                 if (left <= TimeSpan.Zero) break;
                 _preparationEnded.Wait(left);
             }
-            while (_commands.Reader.TryRead(out var cmd))
+            DrainCommands();
+        }
+
+        /// <summary>Apply every queued command, under one hold of the GPU compute lock: commands release model state
+        /// (an abort) and must not run beside a media encoder. One hold rather than one per command, so a burst of
+        /// commands does not re-take the lock again and again past a thread waiting for it.</summary>
+        private void DrainCommands()
+        {
+            if (!_commands.Reader.TryPeek(out _))
+                return;
+            lock (_model.GpuComputeLock)
             {
-                lock (_model.GpuComputeLock)
+                while (_commands.Reader.TryRead(out var cmd))
                     ApplyCommand(cmd);
             }
         }
+
+        /// <summary>
+        /// Before the worker takes the GPU compute lock for a step (or an idle slice): while another thread is registered as
+        /// waiting for it (<see cref="GpuLockWaiters"/>: a request preparing its media), let that thread take it first, for
+        /// at most the executor's <see cref="BatchExecutor.MaxYieldToPreparation"/>. It must happen here, with the lock not
+        /// held: the step holds the lock from admission to the state it commits, and the executor's own yield inside it
+        /// (taken re-entrantly) could only spin out the whole budget while the waiter stayed shut out.
+        /// </summary>
+        private void YieldToGpuLockWaiters()
+            => GpuLockWaiters.YieldToWaiters(_model.GpuComputeLock, _executor.MaxYieldToPreparation);
 
         /// <summary>Idle slices the model ran (tests).</summary>
         internal long IdleSlicesRun => Interlocked.Read(ref _idleSlicesRun);
@@ -331,6 +364,10 @@ namespace TensorSharp.Runtime.Scheduling
                    && Volatile.Read(ref _computeGate) is not { IsOpen: false })
             {
                 bool more;
+                // Idle work may run the model's steps: logits a lone step lent a request become its own first.
+                _executor.ReclaimLentLogits();
+                // Slice after slice re-takes the lock: a request preparing its media goes first.
+                YieldToGpuLockWaiters();
                 lock (_model.GpuComputeLock)
                     more = unified.RunIdleSlice();
                 Interlocked.Increment(ref _idleSlicesRun);
@@ -361,7 +398,20 @@ namespace TensorSharp.Runtime.Scheduling
                         $"Sequence {seq.RequestId} is already submitted.");
                 }
 
-                var handle = new InferenceRequestHandle(seq, this, ct);
+                var handle = new InferenceRequestHandle(seq, ct);
+                if (ct.IsCancellationRequested)
+                {
+                    // Cancelled before it was submitted: it is never published or queued, so no step
+                    // forwards it and nothing (a slot, pages, prefix-cache bookkeeping) is created
+                    // for it. Registering the token first used to queue its abort ahead of its
+                    // submission; the worker found nothing to abort, then scheduled the request.
+                    seq.Status = SequenceStatus.FinishedAborted;
+                    seq.FinishReason = "aborted";
+                    Interlocked.Increment(ref _totalSubmitted);
+                    handle.CompleteAborted();
+                    return handle;
+                }
+
                 if (!_handles.TryAdd(seq.RequestId, handle))
                 {
                     // All submitters take _submissionGate, so this is defensive
@@ -372,31 +422,81 @@ namespace TensorSharp.Runtime.Scheduling
                     throw ex;
                 }
 
+                SubmissionPublishedForTests?.Invoke(handle);
                 if (!_commands.Writer.TryWrite(new EngineCommand
                     {
                         Kind = EngineCommandKind.Submit,
-                        Sequence = seq,
+                        Handle = handle,
                     }))
                 {
-                    _handles.TryRemove(seq.RequestId, out _);
+                    TryRetire(handle);
                     var ex = new ObjectDisposedException(nameof(InferenceEngine));
                     handle.CompleteWithError(ex);
                     throw ex;
                 }
 
                 Interlocked.Increment(ref _totalSubmitted);
+                // Only now, behind the queued submission: a cancellation from here on aborts this
+                // handle. One that happened since the check above runs the callback right here;
+                // the worker also sees it at admission and never schedules the request.
+                handle.RegisterCancellation(this);
                 return handle;
             }
         }
 
-        /// <summary>Cancel a submitted request. Idempotent.</summary>
+        /// <summary>Tests: runs inside <see cref="SubmitRequest"/> once the handle is published and
+        /// before its submission is queued, so a test can cancel or abort it at exactly that point.</summary>
+        internal Action<InferenceRequestHandle>? SubmissionPublishedForTests { get; set; }
+
+        /// <summary>Cancel the request that currently carries <paramref name="requestId"/>, if any.
+        /// Idempotent. The submission is resolved now, so a request submitted later under the same
+        /// ID is not affected.</summary>
         public void Abort(string requestId)
         {
+            if (requestId != null && _handles.TryGetValue(requestId, out var handle))
+                Abort(handle);
+        }
+
+        /// <summary>Cancel the submission <paramref name="handle"/> stands for. Idempotent, and a
+        /// no-op once that submission has finished, even if another request now carries its ID.</summary>
+        public void Abort(InferenceRequestHandle handle)
+        {
+            ArgumentNullException.ThrowIfNull(handle);
+            if (handle.Completion.IsCompleted)
+                return;
             _commands.Writer.TryWrite(new EngineCommand
             {
                 Kind = EngineCommandKind.Abort,
-                RequestId = requestId,
+                Handle = handle,
             });
+        }
+
+        /// <summary>Whether <paramref name="handle"/> is the submission the engine currently serves
+        /// under its request ID: not finished, and not replaced by a later submission of that ID.</summary>
+        private bool IsLive(InferenceRequestHandle handle)
+            => _handles.TryGetValue(handle.RequestId, out var current) && ReferenceEquals(current, handle);
+
+        /// <summary>The live handle of a sequence the scheduler runs, or null. The handle must be the
+        /// one that submitted this very sequence, so state that outlived its request is never
+        /// attributed to a later submission of the same ID.</summary>
+        private InferenceRequestHandle? HandleOf(SequenceState seq)
+            => _handles.TryGetValue(seq.RequestId, out var handle) && ReferenceEquals(handle.Sequence, seq) ? handle : null;
+
+        /// <summary>Removes <paramref name="handle"/> from the registry; true when this call removed it,
+        /// which makes the caller the one to give it its terminal result. Removed before it is
+        /// completed, so a caller that resubmits the ID when the completion arrives never finds the
+        /// finished submission still registered.</summary>
+        private bool TryRetire([NotNullWhen(true)] InferenceRequestHandle? handle)
+            => handle != null && _handles.TryRemove(new KeyValuePair<string, InferenceRequestHandle>(handle.RequestId, handle));
+
+        /// <summary>Ends a published submission the scheduler never received: nothing ran or was
+        /// reserved for it, so there is no state to release.</summary>
+        private void AbortUnadmitted(InferenceRequestHandle handle)
+        {
+            handle.Sequence.Status = SequenceStatus.FinishedAborted;
+            handle.Sequence.FinishReason = "aborted";
+            if (TryRetire(handle))
+                handle.CompleteAborted();
         }
 
         /// <summary>
@@ -537,11 +637,7 @@ namespace TensorSharp.Runtime.Scheduling
             while (!_shutdownCts.IsCancellationRequested)
             {
                 // Drain queued commands (non-blocking).
-                while (_commands.Reader.TryRead(out var cmd))
-                {
-                    lock (_model.GpuComputeLock)
-                        ApplyCommand(cmd);
-                }
+                DrainCommands();
 
                 // A retired adapter's factors go once its last request has left (finished,
                 // failed or aborted); base-only traffic never sets the flag.
@@ -581,6 +677,11 @@ namespace TensorSharp.Runtime.Scheduling
 
                 AwaitPreparedSubmissions();
 
+                // A thread waiting for the GPU lock (media preparation) takes it now, between
+                // steps, before this step's admission and forward: the step below holds the lock
+                // throughout, so nobody gets in until it ends.
+                YieldToGpuLockWaiters();
+
                 // Admission materializes model payloads, and completion captures them.
                 // They share the same compute gate as forwarding and media encoders.
                 lock (_model.GpuComputeLock)
@@ -591,6 +692,9 @@ namespace TensorSharp.Runtime.Scheduling
                     List<SequenceStepResult> results;
                     try
                     {
+                        // The step boundary: the execution options this step's admission, plan, executor and prefix cache
+                        // read (one version for the whole step; an UpdateExecutionOptions takes effect here).
+                        _executor.BeginStep();
                         output = _scheduler.Schedule();
                         ScheduledForTests?.Invoke(output);
                     }
@@ -833,9 +937,10 @@ namespace TensorSharp.Runtime.Scheduling
                     released.Add(seq.RequestId);
                 }
 
-                if (_handles.TryRemove(seq.RequestId, out var handle))
+                var handle = HandleOf(seq);
+                if (TryRetire(handle))
                 {
-                    LogSpeculationStatsIfAny(seq);
+                    RecordSpeculationOutcome(seq);
                     handle.CompleteWithError(ex);
                     Interlocked.Increment(ref _totalCompleted);
                 }
@@ -889,7 +994,8 @@ namespace TensorSharp.Runtime.Scheduling
                     released.Add(seq.RequestId);
                 }
 
-                if (_handles.TryRemove(seq.RequestId, out var handle))
+                var handle = HandleOf(seq);
+                if (TryRetire(handle))
                 {
                     handle.CompleteWithError(ex);
                     Interlocked.Increment(ref _totalCompleted);
@@ -979,7 +1085,7 @@ namespace TensorSharp.Runtime.Scheduling
 
             try
             {
-                batched?.OnSequenceReleased(requestId);
+                ReleaseModelState(batched, requestId);
                 _executor.RadixCache?.Drain();
             }
             catch (Exception ex)
@@ -988,11 +1094,33 @@ namespace TensorSharp.Runtime.Scheduling
             }
         }
 
+        /// <summary>Frees the model's state of <paramref name="requestId"/>: through the unified contract's state store when the
+        /// model has one (D01: a model that implements only that contract is released without the legacy hook), else the legacy
+        /// batched model's release hook (<see cref="IBatchedPagedModel.OnSequenceReleased"/>).</summary>
+        private void ReleaseModelState(IBatchedPagedModel? batched, string requestId)
+        {
+            if (_model is ISequenceStateStore store) store.ReleaseSequenceState(requestId);
+            else batched?.OnSequenceReleased(requestId);
+        }
+
         private void ApplyCommand(EngineCommand cmd)
         {
             switch (cmd.Kind)
             {
                 case EngineCommandKind.Submit:
+                {
+                    var submitted = cmd.Handle;
+                    // An abort that overtook this command (or a shutdown) already finished the handle.
+                    if (!IsLive(submitted))
+                        break;
+                    // Cancelled while its submission was queued: it ends here, before the scheduler
+                    // holds it, so no step forwards it and nothing is reserved for it.
+                    if (submitted.CancellationRequested)
+                    {
+                        AbortUnadmitted(submitted);
+                        break;
+                    }
+                    var cmdSequence = submitted.Sequence;
                     try
                     {
                         // Every model: the prompt must leave room for one generated token.
@@ -1001,26 +1129,28 @@ namespace TensorSharp.Runtime.Scheduling
                         // MAX_CONTEXT=4096 used to be admitted and fail inside the model's
                         // prefill ("Requested sequence length ... exceeds configured max
                         // context"), after spending a forward on it.
-                        int promptTokens = cmd.Sequence.PromptTokens.Count;
+                        int promptTokens = cmdSequence.PromptTokens.Count;
                         if (_contextLimit > 0 && promptTokens >= _contextLimit)
-                            throw RefuseForContext(cmd.Sequence,
+                            throw RefuseForContext(cmdSequence,
                                 new ContextLengthExceededException(promptTokens, _contextLimit));
                         // A larger metadata pool accounts for independent native
                         // slots; it must not enlarge any individual slot's context.
-                        long requested = (long)promptTokens + cmd.Sequence.MaxNewTokens;
+                        long requested = (long)promptTokens + cmdSequence.MaxNewTokens;
                         if (_nativeSlotContextLimit > 0 && requested > _nativeSlotContextLimit)
-                            throw RefuseForContext(cmd.Sequence, new ContextLengthExceededException(
+                            throw RefuseForContext(cmdSequence, new ContextLengthExceededException(
                                 promptTokens, _nativeSlotContextLimit,
                                 $"The request requires {requested} tokens, but each native sequence slot " +
                                 $"has a context limit of {_nativeSlotContextLimit}. Shorten the prompt or output allowance."));
-                        _scheduler.Submit(cmd.Sequence);
+                        _scheduler.Submit(cmdSequence);
+                        submitted.Admitted = true;
                     }
                     catch (Exception ex)
                     {
-                        if (_handles.TryRemove(cmd.Sequence.RequestId, out var h))
-                            h.CompleteWithError(ex);
+                        if (TryRetire(submitted))
+                            submitted.CompleteWithError(ex);
                     }
                     break;
+                }
 
                 case EngineCommandKind.Trim:
                     try
@@ -1050,24 +1180,37 @@ namespace TensorSharp.Runtime.Scheduling
                     break;
 
                 case EngineCommandKind.Abort:
-                    _scheduler.Abort(cmd.RequestId);
+                {
+                    var aborted = cmd.Handle;
+                    // A late abort (the cancellation of a request that finished meanwhile) touches
+                    // nothing: not the scheduler, the model or a later submission of the same ID.
+                    if (!IsLive(aborted))
+                        break;
+                    // Overtook its own submission: the scheduler and the model hold nothing for it.
+                    if (!aborted.Admitted)
+                    {
+                        AbortUnadmitted(aborted);
+                        break;
+                    }
+                    _scheduler.Abort(aborted.RequestId);
                     // Every radix family owns request keys, including primary-only
                     // models which have no IBatchedPagedModel release hook.
                     NotifyReleasedSequence(
                         _model as IBatchedPagedModel,
-                        cmd.RequestId,
+                        aborted.RequestId,
                         seen: null,
                         retainFusedCache: true);
-                    if (_handles.TryRemove(cmd.RequestId, out var handle))
+                    if (TryRetire(aborted))
                     {
                         // Aborted requests (stop button, client disconnect,
                         // stop-sequence hit in the adapter) never reach the
                         // ApplyResults finish paths, so surface speculative
                         // stats here too.
-                        LogSpeculationStatsIfAny(handle.Sequence);
-                        handle.CompleteAborted();
+                        RecordSpeculationOutcome(aborted.Sequence);
+                        aborted.CompleteAborted();
                     }
                     break;
+                }
             }
         }
 
@@ -1131,7 +1274,7 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 var r = results[i];
                 var seq = r.Sequence;
-                var handle = _handles.TryGetValue(seq.RequestId, out var h) ? h : null;
+                var handle = HandleOf(seq);
                 handle?.RecordForwardTime(r);
 
                 if (r.SlotUnavailable)
@@ -1142,10 +1285,10 @@ namespace TensorSharp.Runtime.Scheduling
 
                 if (r.Error != null)
                 {
-                    LogSpeculationStatsIfAny(seq);
+                    RecordSpeculationOutcome(seq);
                     _scheduler.NotifyError(seq, r.Error, output);
-                    handle?.CompleteWithError(r.Error);
-                    _handles.TryRemove(seq.RequestId, out _);
+                    if (TryRetire(handle))
+                        handle.CompleteWithError(r.Error);
                     Interlocked.Increment(ref _totalCompleted);
                     continue;
                 }
@@ -1154,8 +1297,8 @@ namespace TensorSharp.Runtime.Scheduling
                 if (r.DriverStopReason != null)
                 {
                     _scheduler.NotifyStop(seq, SequenceStatus.FinishedStopped, r.DriverStopReason, output);
-                    handle?.CompleteFinished();
-                    _handles.TryRemove(seq.RequestId, out _);
+                    if (TryRetire(handle))
+                        handle.CompleteFinished();
                     Interlocked.Increment(ref _totalCompleted);
                     continue;
                 }
@@ -1181,6 +1324,7 @@ namespace TensorSharp.Runtime.Scheduling
                     if (stepSampler.StopsClosedInThinking > seq.LoggedStopClosures)
                     {
                         seq.LoggedStopClosures = stepSampler.StopsClosedInThinking;
+                        seq.Reasoning?.NoteCloseRequested(Telemetry.TelemetryAttributes.ReasoningClosedByStop);
                         _logger.LogWarning(
                             "Request {EngineRequestId} drew a stop token inside its reasoning after {Emitted} tokens; " +
                             "closing the reasoning so the model answers",
@@ -1197,6 +1341,10 @@ namespace TensorSharp.Runtime.Scheduling
                         reasoningLoops.Reset();
                         reasoningLoops = null;
                     }
+
+                    // The time this step committed its tokens, for where the reasoning starts and closes.
+                    var reasoning = seq.Reasoning;
+                    DateTime committedAt = reasoning != null ? DateTime.UtcNow : default;
 
                     bool finished = false;
                     for (int t = 0; t < totalNew && !finished; t++)
@@ -1215,14 +1363,17 @@ namespace TensorSharp.Runtime.Scheduling
                         if (BatchExecutor.EndsSequence(_model.Tokenizer, seq, token))
                         {
                             TruncateUnpublishedTail(seq, emittedCount);
-                            LogSpeculationStatsIfAny(seq);
+                            RecordSpeculationOutcome(seq);
                             _scheduler.NotifyStop(seq, SequenceStatus.FinishedStopped, "eos", output);
-                            handle?.CompleteFinished();
-                            _handles.TryRemove(seq.RequestId, out _);
+                            if (TryRetire(handle))
+                                handle.CompleteFinished();
                             Interlocked.Increment(ref _totalCompleted);
                             finished = true;
                             break;
                         }
+
+                        // Every token the reply keeps (a stop is not one) goes past the reasoning tracker.
+                        reasoning?.Observe(seq.OutputTokens, emittedCount - 1, token, committedAt, stepSampler);
 
                         if (t == 0 && baseCount == 0 && seq.EarlyFirstTokenPublished)
                         {
@@ -1253,10 +1404,10 @@ namespace TensorSharp.Runtime.Scheduling
                                     "{Emitted} of {Requested} requested tokens; finishing it as a length stop",
                                     seq.RequestId, _contextLimit, emittedCount, seq.MaxNewTokens);
                             TruncateUnpublishedTail(seq, emittedCount);
-                            LogSpeculationStatsIfAny(seq);
+                            RecordSpeculationOutcome(seq);
                             _scheduler.NotifyStop(seq, SequenceStatus.FinishedLengthCapped, "max_tokens", output);
-                            handle?.CompleteFinished();
-                            _handles.TryRemove(seq.RequestId, out _);
+                            if (TryRetire(handle))
+                                handle.CompleteFinished();
                             Interlocked.Increment(ref _totalCompleted);
                             finished = true;
                             break;
@@ -1282,13 +1433,14 @@ namespace TensorSharp.Runtime.Scheduling
                             if (emittedCount == seq.OutputTokens.Count &&
                                 seq.GetOrCreateSampler().TryRequestThinkingClosure(seq.OutputTokens))
                             {
+                                reasoning?.NoteCloseRequested(Telemetry.TelemetryAttributes.ReasoningClosedByRepetition);
                                 _logger.LogWarning(
                                     "Request {EngineRequestId} closing looping reasoning after {Emitted} tokens (period {Period})",
                                     seq.RequestId, emittedCount, period);
                                 continue;
                             }
                             TruncateUnpublishedTail(seq, emittedCount);
-                            LogSpeculationStatsIfAny(seq);
+                            RecordSpeculationOutcome(seq);
                             _logger.LogWarning(
                                 "Request {EngineRequestId} stopped after {Emitted} tokens: {What} (period {Period})",
                                 seq.RequestId, emittedCount,
@@ -1297,8 +1449,8 @@ namespace TensorSharp.Runtime.Scheduling
                                     ids => _model.Tokenizer?.Decode(ids))),
                                 period);
                             _scheduler.NotifyStop(seq, SequenceStatus.FinishedStopped, RepetitionGuard.FinishReason, output);
-                            handle?.CompleteFinished();
-                            _handles.TryRemove(seq.RequestId, out _);
+                            if (TryRetire(handle))
+                                handle.CompleteFinished();
                             Interlocked.Increment(ref _totalCompleted);
                             finished = true;
                             break;
@@ -1315,12 +1467,15 @@ namespace TensorSharp.Runtime.Scheduling
                             if (loops.Looping && emittedCount == seq.OutputTokens.Count)
                             {
                                 if (stepSampler.TryRequestThinkingClosure(seq.OutputTokens))
+                                {
+                                    reasoning?.NoteCloseRequested(Telemetry.TelemetryAttributes.ReasoningClosedByLoop);
                                     _logger.LogWarning(
                                         "Request {EngineRequestId} closing reasoning that repeated a templated line {Lines} times " +
                                         "after {Emitted} tokens: {Line}",
                                         seq.RequestId, loops.RunLines, emittedCount,
                                         // The repeated line, decoded: content, kept out of exported logs.
                                         LogContent.Of(loops.LastLine ?? string.Empty));
+                                }
                                 loops.Reset();
                             }
                         }
@@ -1355,7 +1510,7 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 var seq = work.Sequence;
                 if (work.IsPrefill || seq.EarlyFirstToken >= 0 || !seq.ResumedAtPromptEnd
-                    || !_handles.TryGetValue(seq.RequestId, out var handle))
+                    || HandleOf(seq) is not { } handle)
                     continue;
                 try
                 {
@@ -1387,20 +1542,66 @@ namespace TensorSharp.Runtime.Scheduling
         /// a request that ran speculatively finishes: the phases' totals and, per
         /// verify step, what drafting, the verify forward, the commit and the
         /// drafter's catch-up each took (<see cref="SpeculationStats"/> says what
-        /// each phase holds).</summary>
-        private void LogSpeculationStatsIfAny(SequenceState seq)
+        /// each phase holds), and which drafter it was. The same counters go on
+        /// the request's <c>inference.speculation</c> span, which is current while
+        /// the line is written so the line is in the request's trace. A request
+        /// that decoded at least two tokens without speculating while speculation
+        /// was on gets a declined span instead, with why
+        /// (<see cref="SequenceState.SpeculationDeclined"/>). Both are counted in
+        /// <c>tensorsharp.speculative.requests</c>.</summary>
+        private void RecordSpeculationOutcome(SequenceState seq)
         {
             var st = seq.SpecStats;
             if (st == null || (st.VerifySteps + st.PlainSteps) == 0)
+            {
+                RecordSpeculationDeclined(seq);
                 return;
-            _logger.LogInformation(
-                "Speculative decoding stats for {EngineRequestId}: drafted={Drafted} accepted={Accepted} acceptance={Acceptance:P0} verifySteps={VerifySteps} plainSteps={PlainSteps} rollbacks={Rollbacks} | phaseMs draft={DraftMs:F0} verify={VerifyMs:F0} commit={CommitMs:F0} snapshot={SnapshotMs:F0} rollback={RollbackMs:F0} catchUp={CatchUpMs:F0} plain={PlainMs:F0} | perVerifyMs draft={DraftPerVerify:F1} verify={VerifyPerVerify:F1} commit={CommitPerVerify:F1} catchUp={CatchUpPerVerify:F1} | governor plain={GovPlain:F1}ms/tok spec={GovSpec:F1}ms/tok wins={GovWins} losses={GovLosses} parked={GovParked}",
-                seq.RequestId, st.TokensDrafted, st.TokensAccepted, st.AcceptanceRate,
-                st.VerifySteps, st.PlainSteps, st.RollbackSteps,
-                st.DraftMs, st.VerifyMs, st.CommitMs, st.SnapshotMs, st.RollbackMs, st.CatchUpMs, st.PlainMs,
-                st.PerVerifyStep(st.DraftMs), st.PerVerifyStep(st.VerifyMs), st.PerVerifyStep(st.CommitMs),
-                st.PerVerifyStep(st.CatchUpMs),
-                st.PlainMsPerToken, st.SpecMsPerToken, st.GovernorWins, st.GovernorLosses, st.GovernorParkedSteps);
+            }
+            Telemetry.SpeculationTelemetry.CountRequest(_architectureTag.Value as string ?? "unknown", st.Speculator, declined: null);
+            System.Diagnostics.Activity? span = null;
+            try
+            {
+                span = Telemetry.SpeculationTelemetry.Start(seq.TelemetryContext, seq.FirstTokenAt, st);
+            }
+            catch (Exception ex)
+            {
+                // Telemetry must never fail the request it describes.
+                _logger.LogDebug(ex, "Starting the speculation span of {EngineRequestId} failed.", seq.RequestId);
+            }
+            using (span)
+            {
+                _logger.LogInformation(
+                    "Speculative decoding stats for {EngineRequestId}: drafted={Drafted} accepted={Accepted} acceptance={Acceptance:P0} verifySteps={VerifySteps} plainSteps={PlainSteps} rollbacks={Rollbacks} | phaseMs draft={DraftMs:F0} verify={VerifyMs:F0} commit={CommitMs:F0} snapshot={SnapshotMs:F0} rollback={RollbackMs:F0} catchUp={CatchUpMs:F0} plain={PlainMs:F0} | perVerifyMs draft={DraftPerVerify:F1} verify={VerifyPerVerify:F1} commit={CommitPerVerify:F1} catchUp={CatchUpPerVerify:F1} | governor plain={GovPlain:F1}ms/tok spec={GovSpec:F1}ms/tok wins={GovWins} losses={GovLosses} parked={GovParked} | speculator name={Speculator} window={DraftWindow}",
+                    seq.RequestId, st.TokensDrafted, st.TokensAccepted, st.AcceptanceRate,
+                    st.VerifySteps, st.PlainSteps, st.RollbackSteps,
+                    st.DraftMs, st.VerifyMs, st.CommitMs, st.SnapshotMs, st.RollbackMs, st.CatchUpMs, st.PlainMs,
+                    st.PerVerifyStep(st.DraftMs), st.PerVerifyStep(st.VerifyMs), st.PerVerifyStep(st.CommitMs),
+                    st.PerVerifyStep(st.CatchUpMs),
+                    st.PlainMsPerToken, st.SpecMsPerToken, st.GovernorWins, st.GovernorLosses, st.GovernorParkedSteps,
+                    st.Speculator ?? "unknown", st.DraftWindow);
+            }
+        }
+
+        /// <summary>The declined half of <see cref="RecordSpeculationOutcome"/>: nothing unless
+        /// speculation is on and the request decoded two tokens or more, the least a draft can
+        /// pay off on (one that finished on its first token had nothing to speculate).</summary>
+        private void RecordSpeculationDeclined(SequenceState seq)
+        {
+            if (!_executor.Speculation.Enabled || seq.OutputTokens.Count < 2)
+                return;
+            string reason = seq.SpeculationDeclined ?? SpeculationDeclineReason.Unknown;
+            Telemetry.SpeculationTelemetry.CountRequest(_architectureTag.Value as string ?? "unknown", speculator: null, reason);
+            try
+            {
+                using var span = Telemetry.SpeculationTelemetry.StartDeclined(seq.TelemetryContext, seq.FirstTokenAt, reason);
+                _logger.LogDebug("Speculative decoding declined for {EngineRequestId}: {SpeculationDeclined}",
+                    seq.RequestId, reason);
+            }
+            catch (Exception ex)
+            {
+                // Telemetry must never fail the request it describes.
+                _logger.LogDebug(ex, "Recording the declined speculation of {EngineRequestId} failed.", seq.RequestId);
+            }
         }
 
         internal static long ComputeBlockByteSize(IModelArchitecture model, int blockSize)
@@ -1474,6 +1675,7 @@ namespace TensorSharp.Runtime.Scheduling
                     Math.Min(cfg.SoloPrefillChunkSize, cfg.MaxNumBatchedTokens));
                 return null;
             }
+            solo.UseSchedulerSoloStep(Math.Min(cfg.SoloPrefillChunkSize, cfg.MaxNumBatchedTokens));
             int step = solo.PreferredSoloPrefillTokens(0, int.MaxValue / 2);
             if (step <= 0)
             {
@@ -1507,20 +1709,21 @@ namespace TensorSharp.Runtime.Scheduling
                 ? SchedulerConfig.PageFamilyBlockSize
                 : SchedulerConfig.DefaultBlockSize;
 
-        /// <summary>Whether the model keeps each sequence's whole state in a native slot
-        /// (<see cref="IBatchedPagedModel.UsesNativeSequenceSlots"/>, or DeepSeek V4.1's
-        /// holders), so the block pool only tracks reservations.</summary>
-        private static bool UsesNativeSequenceSlots(IModelArchitecture model)
+        /// <summary>Whether the model keeps each sequence's whole state in a native slot, so the block pool only tracks
+        /// reservations: its state store says so (<see cref="ISequenceStateStore.StateStorage"/> is
+        /// <see cref="SequenceStateStorage.NativeSlots"/>), or a legacy per-sequence model declares it
+        /// (<see cref="IBatchedPagedModel.UsesNativeSequenceSlots"/>: DeepSeek V4.1). The contract decides, not the
+        /// architecture's name.</summary>
+        internal static bool UsesNativeSequenceSlots(IModelArchitecture model)
             => !model.SupportsKVStateSnapshot
-                && model is IBatchedPagedModel { SupportsPerSequenceFusedForward: true } batched
-                && (batched.UsesNativeSequenceSlots
-                    || string.Equals(model.Config?.Architecture, "deepseek41", StringComparison.OrdinalIgnoreCase));
+                && (model is ISequenceStateStore { StateStorage: SequenceStateStorage.NativeSlots }
+                    || model is IBatchedPagedModel { SupportsPerSequenceFusedForward: true, UsesNativeSequenceSlots: true });
 
         private struct EngineCommand
         {
             public EngineCommandKind Kind;
-            public SequenceState Sequence;
-            public string RequestId;
+            // Submit and Abort: the submission they act on (its request ID may be reused later).
+            public InferenceRequestHandle Handle;
             public SpeculationOptions Speculation;
             public TaskCompletionSource? Settled;
         }

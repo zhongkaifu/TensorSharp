@@ -9,6 +9,7 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 using System;
 using System.Collections.Generic;
+using System.IO;
 using TensorSharp.GGML;
 using TensorSharp.Runtime;
 using static TensorSharp.Models.ExpertPlacementPlanner;
@@ -33,11 +34,8 @@ namespace TensorSharp.Models
         private protected long _pendingDraftBytes;
 
         private protected override bool IsExpertLayerOffloaded(int layer)
-            => _expertOnHost == null ? MoeCpuOffloadConfig.IsLayerOnCpu(layer)
+            => _expertOnHost == null ? MoeOffload.IsLayerOnCpu(layer)
                 : layer >= 0 && layer < _expertOnHost.Length && _expertOnHost[layer];
-
-        /// <summary>A weight the host reads and the accelerator never binds (Flash Next's PLE table).</summary>
-        protected virtual bool IsHostOnlyWeight(string name) => false;
 
         protected override bool CountsInLayerBalance(string tensorName) => !IsHostOnlyWeight(tensorName);
 
@@ -136,7 +134,7 @@ namespace TensorSharp.Models
                     foreach (QuantizedWeight table in copies)
                     {
                         if (cancel.IsCancellationRequested) break;
-                        CopyTableToProcessMemory(table, cancel);
+                        CopyTableToProcessMemory(table, cancel, gguf);
                     }
                     if (copies.Count > 0 && !cancel.IsCancellationRequested)
                         Console.Error.WriteLine($"[{arch}] copied {copyBytes / (double)(1L << 30):F1} GiB of host-only tables into process memory in {sw.Elapsed.TotalSeconds:F1}s");
@@ -171,25 +169,37 @@ namespace TensorSharp.Models
         /// <summary>Host memory a table copy leaves beside itself (the direct engines' rule).</summary>
         private const long HostTableCopyHeadroom = 6L << 30;
 
-        /// <summary>A file-backed table into process memory, in parallel 64 MB pieces (each read from the mapping, so a
-        /// cold page is read from disk on several threads), then served from there.</summary>
-        internal static unsafe void CopyTableToProcessMemory(QuantizedWeight table, System.Threading.CancellationToken cancel)
+        /// <summary>A file-backed table into process memory, then served from there: read from the model file with explicit
+        /// parallel reads on threads of their own (<see cref="GgufFile.TryCopyMapped"/>), or, where the table is in no view of
+        /// <paramref name="gguf"/> (or a read fails), copied from the mapping in parallel 64 MB pieces. Through the mapping a
+        /// table under random-access advice (the PLE table's, given at load) faults 4 KB a page: Flash Next's 28.8 GB table
+        /// had not been copied 15 s into a cold run on an A40 VM, and its pool threads left the steps' row reads to queue.</summary>
+        internal static unsafe void CopyTableToProcessMemory(QuantizedWeight table, System.Threading.CancellationToken cancel,
+            GgufFile gguf = null)
         {
             long bytes = table.RawBytes;
             IntPtr source = table.Data, copy = QuantizedWeight.AllocateBuffer(bytes);
-            const long Piece = 64L << 20;
-            long pieces = (bytes + Piece - 1) / Piece;
             try
             {
-                System.Threading.Tasks.Parallel.For(0, pieces,
-                    new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = GgufFile.DefaultWarmThreads(), CancellationToken = cancel },
-                    i =>
+                bool read;
+                try { read = gguf != null && gguf.TryCopyMapped(source, bytes, copy, GgufFile.DefaultWarmThreads(), cancel); }
+                catch (IOException) { read = false; }
+                if (!read)
+                {
+                    const long Piece = 64L << 20;
+                    long pieces = (bytes + Piece - 1) / Piece, next = -1;
+                    GgufFile.RunReaders((int)Math.Clamp(pieces, 1, GgufFile.DefaultWarmThreads()), _ =>
                     {
-                        long at = i * Piece, n = Math.Min(Piece, bytes - at);
-                        Buffer.MemoryCopy((void*)(source + (nint)at), (void*)(copy + (nint)at), n, n);
+                        for (long i; (i = System.Threading.Interlocked.Increment(ref next)) < pieces && !cancel.IsCancellationRequested;)
+                        {
+                            long at = i * Piece, n = Math.Min(Piece, bytes - at);
+                            Buffer.MemoryCopy((void*)(source + (nint)at), (void*)(copy + (nint)at), n, n);
+                        }
                     });
+                    cancel.ThrowIfCancellationRequested();
+                }
             }
-            catch (OperationCanceledException)
+            catch
             {
                 QuantizedWeight.FreeBuffer(copy);
                 throw;
@@ -297,13 +307,13 @@ namespace TensorSharp.Models
             if (_mesh.Stages > 1)
             {
                 // Explicit flags already name the layers; otherwise each stage plans against its own GPU.
-                if (!MoeCpuOffloadConfig.IsExplicitlySet && _backend == BackendType.GgmlCuda)
+                if (!MoeOffload.IsExplicitlySet && _backend == BackendType.GgmlCuda)
                     PlanCudaStages(n);
                 return;
             }
-            if (MoeCpuOffloadConfig.IsExplicitlySet)
+            if (MoeOffload.IsExplicitlySet)
             {
-                if (!MoeCpuOffloadConfig.IsEnabled || _backend == BackendType.GgmlCpu)
+                if (!MoeOffload.IsEnabled || _backend == BackendType.GgmlCpu)
                     return;
                 // An explicit offload still records routing: a --cpu-moe run is how a complete profile is collected.
                 AttachRoutingProfile(Config.Architecture, _numExperts);
@@ -311,7 +321,7 @@ namespace TensorSharp.Models
                 {
                     long resident = 0;
                     for (int l = 0; l < n; l++)
-                        if (_moeLayer[l] && !MoeCpuOffloadConfig.IsLayerOnCpu(l)) resident += LayerExpertBytes(l);
+                        if (_moeLayer[l] && !MoeOffload.IsLayerOnCpu(l)) resident += LayerExpertBytes(l);
                     ConfigureHostExpertIo(HostExpertIoBudget(resident));
                 }
                 return;
@@ -364,9 +374,9 @@ namespace TensorSharp.Models
             if (_mesh.Stages > 1 || _allocator is not IDeviceMemoryInfo memory || memory.SharesHostMemory)
                 return;
             int n = Config.NumLayers;
-            if (MoeCpuOffloadConfig.IsExplicitlySet)
+            if (MoeOffload.IsExplicitlySet)
             {
-                if (MoeCpuOffloadConfig.IsEnabled)
+                if (MoeOffload.IsEnabled)
                     AttachRoutingProfile(Config.Architecture, _numExperts);
                 return;
             }

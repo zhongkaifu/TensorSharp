@@ -6,7 +6,8 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
 // Direct-backend (BackendType.Cuda / BackendType.Cpu) execution primitives for
-// the Wan video networks (WanDirectT5 / WanDirectDiT / WanDirectVae). The same
+// the Wan video networks (WanDirectT5 / WanDirectVae, and the kernels the tensor
+// executors serve the Wan denoiser's regions with) and other direct models. The same
 // model code runs on both allocators:
 //   - Linear layers keep their GGUF quantization on CUDA (resident device
 //     weights through CudaQuantizedOps' MMQ/dp4a/cuBLAS routing) and run as
@@ -25,6 +26,7 @@ using System.Threading.Tasks;
 using TensorSharp;
 using TensorSharp.Cpu;
 using TensorSharp.Cuda;
+using TensorSharp.Graph;
 using TensorSharp.MLX;
 using TensorSharp.Runtime;
 
@@ -129,7 +131,6 @@ namespace TensorSharp.Models.Direct
         private readonly bool _h3MappedDense; // H3 keeps dense mapped weights and F32 activations
         private readonly bool _h3PreserveFloat32; // H3 quantized projections avoid q8_1/Half activation narrowing
         private readonly CudaLtx25ProjectionSession _ltxProjection;
-        private readonly bool _exactFloat32;
         private ResidentWeightLease _residentWeight;
         private bool _disposed;
 
@@ -157,13 +158,8 @@ namespace TensorSharp.Models.Direct
                     : new ResidentWeightLease(context, new Key(context.CudaAllocator,
                         context.IsMlx ? context.MlxAllocator.DeviceId : -1, host));
 
-            private void Evict()
-            {
-                if (_context.IsCuda)
-                    CudaQuantizedOps.ReleaseQuantizedWeight(_context.CudaAllocator, _key.Host);
-                else
-                    MlxQuantizedOps.ReleaseQuantizedWeight(_context.MlxAllocator, _key.Host);
-            }
+            // The backend's resident copy under the host pointer (CUDA's by allocator, MLX's by device: DeviceResidency).
+            private void Evict() => DeviceResidency.ReleaseResidentWeight(_context.Allocator, _key.Host);
 
             public void Release()
             {
@@ -211,15 +207,13 @@ namespace TensorSharp.Models.Direct
 
         private DirectLinear(DirectContext ctx, IntPtr host, IntPtr ownedHost, int type,
                                 long ne0, long ne1, long bytes, Tensor bias, bool prescale, bool h3MappedDense = false,
-                                bool h3PreserveFloat32 = false, CudaLtx25ProjectionSession ltxProjection = null,
-                                bool exactFloat32 = false)
+                                bool h3PreserveFloat32 = false, CudaLtx25ProjectionSession ltxProjection = null)
         {
             _ctx = ctx; _host = host; _ownedHost = ownedHost; _type = type;
             InDim = ne0; OutDim = ne1; _bytes = bytes; _bias = bias; _prescale = prescale;
             _h3MappedDense = h3MappedDense;
             _h3PreserveFloat32 = h3PreserveFloat32;
             _ltxProjection = ltxProjection;
-            _exactFloat32 = exactFloat32;
         }
 
         /// <summary>Load from a GGUF tensor (weights [ne1, ne0] in GGUF row-major).</summary>
@@ -279,7 +273,7 @@ namespace TensorSharp.Models.Direct
         }
 
         /// <summary>Load the 5D patch-embedding conv as the flattened
-        /// [ic*kh*kw, oc] matmul weight (same bytes; see WanDiT.PatchW5D).</summary>
+        /// [ic*kh*kw, oc] matmul weight (the same bytes, read in place).</summary>
         public static DirectLinear FromGgufPatch(DirectContext ctx, GgufFile gguf, string weightName, string biasName)
         {
             var info = gguf.Tensors[weightName];
@@ -307,7 +301,7 @@ namespace TensorSharp.Models.Direct
 
         /// <summary>Load from a managed F32 array (weight [ne1, ne0] row-major, e.g. VAE safetensors).</summary>
         public static DirectLinear FromFloats(DirectContext ctx, float[] weight, long ne0, long ne1, float[] bias,
-            bool exactFloat32 = false, bool mlxDeviceOnly = false)
+            bool mlxDeviceOnly = false)
         {
             Tensor biasT = bias != null ? ctx.Own(ctx.FromFloats(bias, bias.LongLength)) : null;
             if (ctx.IsCuda)
@@ -316,7 +310,7 @@ namespace TensorSharp.Models.Direct
                 long bytes = weight.LongLength * sizeof(float);
                 IntPtr host = Marshal.AllocHGlobal((IntPtr)bytes);
                 Marshal.Copy(weight, 0, host, weight.Length);
-                return ctx.Track(new DirectLinear(ctx, host, host, 0 /*F32*/, ne0, ne1, bytes, biasT, false, exactFloat32: exactFloat32));
+                return ctx.Track(new DirectLinear(ctx, host, host, 0 /*F32*/, ne0, ne1, bytes, biasT, false));
             }
             var lin = new DirectLinear(ctx, IntPtr.Zero, IntPtr.Zero, 0, ne0, ne1, 0, biasT, false);
             // H3's dense video decoder otherwise retains ~9.7 GB of duplicate
@@ -365,8 +359,7 @@ namespace TensorSharp.Models.Direct
                         Ops.Mul(scaled, x, 1.0f / MmScale);
                         xin = scaled;
                     }
-                    bool completed = _exactFloat32 ? CudaLtx25LoraOps.TryLinear(r, xin, _host, InDim, OutDim, _bytes) :
-                        _ltxProjection?.TryPrefillLinear(r, xin, _host, _type, InDim, OutDim, _bytes) == true ||
+                    bool completed = _ltxProjection?.TryPrefillLinear(r, xin, _host, _type, InDim, OutDim, _bytes) == true ||
                         _ltxProjection?.TryLinear(r, xin, _host, _type, InDim, OutDim, _bytes) == true || (_h3PreserveFloat32
                         ? CudaMiniMaxH3Ops.TryLinear(r, xin, _host, _type, InDim, OutDim, _bytes)
                         : _h3MappedDense
@@ -583,6 +576,9 @@ namespace TensorSharp.Models.Direct
             CpuAddBiasRows(t, bias);
         }
 
+        /// <summary>t[r, c] += bias[c] in place over a contiguous host F32 [rows, cols] (the managed graph executor's bias rows).</summary>
+        internal static void AddRowsOnHost(Tensor t, Tensor bias) => CpuAddBiasRows(t, bias);
+
         private static unsafe void CpuAddBiasRows(Tensor t, Tensor bias)
         {
             long rows = t.Sizes[0], cols = t.Sizes[1];
@@ -614,18 +610,22 @@ namespace TensorSharp.Models.Direct
                     throw new InvalidOperationException("CUDA ModulateRows kernel unavailable (stale PTX?).");
                 return;
             }
-            unsafe
+            ModulateRowsOnHost(y, x, shift, scale, rowFrom, rowCount);
+        }
+
+        /// <summary><see cref="ModulateRows"/> on host tensors (contiguous F32 rows; shift and scale [cols]).</summary>
+        internal static unsafe void ModulateRowsOnHost(Tensor y, Tensor x, Tensor shift, Tensor scale, long rowFrom, long rowCount)
+        {
+            long cols = x.Sizes[1];
+            float* px = (float*)CpuNativeHelpers.GetBufferStart(x);
+            float* py = (float*)CpuNativeHelpers.GetBufferStart(y);
+            float* ps = (float*)CpuNativeHelpers.GetBufferStart(shift);
+            float* pc = (float*)CpuNativeHelpers.GetBufferStart(scale);
+            RowsParallel(rowCount, rr =>
             {
-                float* px = (float*)CpuNativeHelpers.GetBufferStart(x);
-                float* py = (float*)CpuNativeHelpers.GetBufferStart(y);
-                float* ps = (float*)CpuNativeHelpers.GetBufferStart(shift);
-                float* pc = (float*)CpuNativeHelpers.GetBufferStart(scale);
-                RowsParallel(rowCount, rr =>
-                {
-                    long r = rowFrom + rr;
-                    ModulateRowSimd(py + r * cols, px + r * cols, pc, ps, cols);
-                });
-            }
+                long r = rowFrom + rr;
+                ModulateRowSimd(py + r * cols, px + r * cols, pc, ps, cols);
+            });
         }
 
         /// <summary>Gated residual x[r, c] += v[r, c] * gate[c] over rows [rowFrom, rowFrom+rowCount).</summary>
@@ -648,17 +648,27 @@ namespace TensorSharp.Models.Direct
                     throw new InvalidOperationException("CUDA GateAddRows kernel unavailable (stale PTX?).");
                 return;
             }
-            unsafe
+            GateAddRowsOnHost(x, v, gate, rowFrom, rowCount);
+        }
+
+        /// <summary><see cref="GateAddRows"/> on host tensors (contiguous F32 rows; gate [cols]).</summary>
+        internal static void GateAddRowsOnHost(Tensor x, Tensor v, Tensor gate, long rowFrom, long rowCount)
+            => GateAddRowsOnHost(x, x, v, gate, rowFrom, rowCount);
+
+        /// <summary>y[r, c] = x[r, c] + v[r, c] * gate[c] over rows [rowFrom, rowFrom + rowCount) on host tensors (contiguous F32
+        /// rows; gate [cols]): <see cref="GateAddRows"/>' arithmetic into another tensor (y and x may alias).</summary>
+        internal static unsafe void GateAddRowsOnHost(Tensor y, Tensor x, Tensor v, Tensor gate, long rowFrom, long rowCount)
+        {
+            long cols = x.Sizes[1];
+            float* py = (float*)CpuNativeHelpers.GetBufferStart(y);
+            float* px = (float*)CpuNativeHelpers.GetBufferStart(x);
+            float* pv = (float*)CpuNativeHelpers.GetBufferStart(v);
+            float* pg = (float*)CpuNativeHelpers.GetBufferStart(gate);
+            RowsParallel(rowCount, rr =>
             {
-                float* px = (float*)CpuNativeHelpers.GetBufferStart(x);
-                float* pv = (float*)CpuNativeHelpers.GetBufferStart(v);
-                float* pg = (float*)CpuNativeHelpers.GetBufferStart(gate);
-                RowsParallel(rowCount, rr =>
-                {
-                    long r = rowFrom + rr;
-                    GateAddRowSimd(px + r * cols, pv + r * cols, pg, cols);
-                });
-            }
+                long r = rowFrom + rr;
+                GateAddRowSimd(py + r * cols, px + r * cols, pv + r * cols, pg, cols);
+            });
         }
 
         /// <summary>Scale rows by a per-column vector: x[r, c] *= gain[c] (RMS/LayerNorm gains
@@ -730,7 +740,7 @@ namespace TensorSharp.Models.Direct
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static unsafe void GateAddRowSimd(float* x, float* v, float* gate, long cols)
+        private static unsafe void GateAddRowSimd(float* y, float* x, float* v, float* gate, long cols)
         {
             int w = System.Numerics.Vector<float>.Count;
             long c = 0;
@@ -739,9 +749,9 @@ namespace TensorSharp.Models.Direct
                 var vx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(x + c);
                 var vv = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(v + c);
                 var vg = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(gate + c);
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(x + c, vx + vv * vg);
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(y + c, vx + vv * vg);
             }
-            for (; c < cols; c++) x[c] += v[c] * gate[c];
+            for (; c < cols; c++) y[c] = x[c] + v[c] * gate[c];
         }
 
         // ---- norms -------------------------------------------------------------------
@@ -785,6 +795,14 @@ namespace TensorSharp.Models.Direct
                     throw new InvalidOperationException("CUDA RoPE kernel unavailable (stale PTX?).");
                 return;
             }
+            RopeInterleavedOnHost(x, cos, sin, heads, headDim);
+        }
+
+        /// <summary><see cref="RopeInterleaved"/> on host tensors: x [seq, heads * headDim] rotated in place by the pair-duplicated
+        /// tables [seq, headDim].</summary>
+        internal static void RopeInterleavedOnHost(Tensor x, Tensor cos, Tensor sin, int heads, int headDim)
+        {
+            int seq = checked((int)x.Sizes[0]);
             unsafe
             {
                 float* px = (float*)CpuNativeHelpers.GetBufferStart(x);
@@ -838,53 +856,34 @@ namespace TensorSharp.Models.Direct
                 catch { outT.Dispose(); throw; }
             }
 
-            bool trace = Environment.GetEnvironmentVariable("TS_WAN_DIRECT_TIMING") == "1";
-            bool fused = Environment.GetEnvironmentVariable("TS_WAN_DIRECT_FUSED_ATTN") != "0";
-            // The streaming F32 kernel is launch-lean but scalar (~1.3 TFLOPS); the
-            // chunked cuBLAS GEMM+softmax path reaches ~4.7 TFLOPS but pays copies
-            // and scratch. Route big unbiased attentions (long-sequence self-attn:
-            // 832x480x33f is 14k tokens) to the GEMM path — measured crossover is a
-            // total workload of roughly 100 GFLOP.
-            long attnFlop = 4L * sq * sk * heads * headDim;
-            bool preferGemm = ctx.IsCuda && bias == null && attnFlop > 100_000_000_000L;
-            if (!preferGemm && fused &&
-                ctx.IsCuda && CudaWanOps.TryAttention(outT, q, k, v, bias, heads, sq, sk, headDim, scale))
-                return outT;
-            if (!preferGemm && fused && ctx.IsCuda && bias == null && sq == sk &&
-                CudaFusedOps.TryVisionAttention(outT, q, k, v, heads, sq, headDim, scale))
+            if (ctx.IsCuda)
             {
-                if (trace) Console.WriteLine($"  [wan-attn] vision-kernel path sq={sq} sk={sk}");
+                try { CudaWanOps.Attention(outT, q, k, v, bias, heads, sq, sk, headDim, scale); }
+                catch { outT.Dispose(); throw; }
                 return outT;
             }
-
-            if (trace) Console.WriteLine($"  [wan-attn] GENERIC path sq={sq} sk={sk} cuda={ctx.IsCuda}");
-            GenericAttention(ctx, outT, q, k, v, bias, heads, sq, sk, headDim, scale, halfOperands: preferGemm);
+            HostAttention(ctx.Allocator, outT, q, k, v, bias, heads, sq, sk, headDim, scale);
             return outT;
         }
 
-        // Chunked per-head GEMM+softmax path (cuBLAS on CUDA, the parallel SIMD
-        // kernels on CPU). Bigger chunks on CUDA: fewer launches, and the pool
-        // absorbs the score scratch. halfOperands (the long-sequence route, chosen
-        // for speed over the exact streaming kernel) runs both GEMMs on IEEE-half
-        // operands by name (HalfOperandGemm), as they ran under the old cuBLAS
-        // handle; scores, softmax and output stay F32, like ggml's F16 flash
-        // attention. Exact F32 costs 1.8-2.0x on these GEMMs (Wan2.1-1.3B at
-        // 832x480x33f: +2.2 s per forward) and TF32 still 2x.
-        private static void GenericAttention(DirectContext ctx, Tensor outT, Tensor q, Tensor k, Tensor v,
-                                             Tensor bias, int heads, int sq, int sk, int headDim, float scale,
-                                             bool halfOperands = false)
+        /// <summary>
+        /// Attention on host tensors as the direct engines run it on the CPU: the blocked attention on the packed SGEMM
+        /// (<see cref="TryCpuBlockedAttention"/>), else the chunked per-head GEMM + softmax path. q [sq, heads * hd], k and v
+        /// [sk, heads * hd], bias [heads, sq, sk] or null; the result is written into <paramref name="outT"/> [sq, heads * hd].
+        /// </summary>
+        internal static void HostAttention(IAllocator allocator, Tensor outT, Tensor q, Tensor k, Tensor v, Tensor bias,
+                                           int heads, int sq, int sk, int headDim, float scale)
         {
-            if (!ctx.IsCuda && TryCpuBlockedAttention(outT, q, k, v, bias, heads, sq, sk, headDim, scale))
+            if (TryCpuBlockedAttention(outT, q, k, v, bias, heads, sq, sk, headDim, scale))
                 return;
 
-            long budget = ctx.IsCuda ? 64L << 20 : 16L << 20;   // score elements per chunk
+            long budget = 16L << 20;   // score elements per chunk
             int qChunk = (int)Math.Max(1, Math.Min(sq, budget / Math.Max(1, sk)));
 
             for (int h = 0; h < heads; h++)
             {
                 using var kNv = k.Narrow(1, (long)h * headDim, headDim);
                 using var kh = Ops.NewContiguous(kNv);                 // [sk, hd]
-                using var khT = kh.Transpose();                        // [hd, sk] column-major view (BLAS trans)
                 using var vNv = v.Narrow(1, (long)h * headDim, headDim);
                 using var vh = Ops.NewContiguous(vNv);                 // [sk, hd]
                 for (int q0 = 0; q0 < sq; q0 += qChunk)
@@ -893,10 +892,8 @@ namespace TensorSharp.Models.Direct
                     using var qRows = q.Narrow(0, q0, qn);
                     using var qNv = qRows.Narrow(1, (long)h * headDim, headDim);
                     using var qh = Ops.NewContiguous(qNv);             // [qn, hd]
-                    using var scores = ctx.NewF32(qn, sk);
-                    if (ctx.IsCuda && halfOperands) HalfOperandGemm.Addmm(scores, 0f, scores, scale, qh, khT);
-                    else if (ctx.IsCuda) Ops.Addmm(scores, 0f, scores, scale, qh, khT);
-                    else CpuGemmABt(qh, kh, scores, scale, 0f);
+                    using var scores = new Tensor(allocator, DType.Float32, qn, sk);
+                    CpuGemmABt(qh, kh, scores, scale, 0f);
                     if (bias != null)
                     {
                         using var bSel = bias.Select(0, h);            // [sq, sk] contiguous
@@ -904,10 +901,8 @@ namespace TensorSharp.Models.Direct
                         Ops.Add(scores, scores, bh);
                     }
                     Ops.Softmax(scores, scores);
-                    using var oh = ctx.NewF32(qn, headDim);
-                    if (ctx.IsCuda && halfOperands) HalfOperandGemm.Addmm(oh, 0f, oh, 1f, scores, vh);
-                    else if (ctx.IsCuda) Ops.Addmm(oh, 0f, oh, 1f, scores, vh);
-                    else CpuGemmAB(scores, vh, oh, 1f, 0f);
+                    using var oh = new Tensor(allocator, DType.Float32, qn, headDim);
+                    CpuGemmAB(scores, vh, oh, 1f, 0f);
                     using var oRows = outT.Narrow(0, q0, qn);
                     using var dst = oRows.Narrow(1, (long)h * headDim, headDim);
                     Ops.Copy(dst, oh);
@@ -928,7 +923,7 @@ namespace TensorSharp.Models.Direct
         /// GEMMs and the softmax); otherwise the blocks run in turn on the parallel GEMM. Same
         /// arithmetic as the chunked path, which still serves the layouts this one declines.
         /// </summary>
-        private static unsafe bool TryCpuBlockedAttention(Tensor outT, Tensor q, Tensor k, Tensor v, Tensor bias,
+        internal static unsafe bool TryCpuBlockedAttention(Tensor outT, Tensor q, Tensor k, Tensor v, Tensor bias,
                                                           int heads, int sq, int sk, int hd, float scale)
         {
             if (q.DimensionCount != 2 || k.DimensionCount != 2 || v.DimensionCount != 2 ||

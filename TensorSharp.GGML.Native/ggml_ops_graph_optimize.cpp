@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -14,7 +15,7 @@
 #endif
 
 namespace {
-    using Dependencies = std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>>;
+    using Dependencies = tsg_alloc_dependencies;
 
     void add_dependency(void * data, ggml_tensor * tensor, ggml_tensor * until) {
         if (!tensor || !until) throw std::runtime_error("Backend optimizer requested a null allocation dependency");
@@ -23,13 +24,38 @@ namespace {
     }
 
     void insert_dependencies(ggml_context * ctx, ggml_cgraph * graph, const Dependencies & dependencies);
+
+    // Upstream ggml added add_scratch to the optimize parameters (between add_alloc_dep and user_data): a backend may ask
+    // the scheduler's allocator for shared scratch. TensorSharp allocates its graphs itself and keeps no such reservations,
+    // so a backend that asks is refused by name rather than handed a null pointer. No backend asks yet.
+    ggml_tensor * refuse_scratch(void *, size_t nbytes, ggml_tensor *, ggml_tensor *) {
+        throw std::runtime_error("Backend optimizer requested " + std::to_string(nbytes) +
+                                 " bytes of scheduler scratch, which TensorSharp's graph allocation does not provide");
+    }
+
+    // Set add_scratch where the ggml revision has it; older revisions have no such field.
+    template <typename Params>
+    auto set_scratch(Params & params, int) -> decltype(params.add_scratch = refuse_scratch, void()) {
+        params.add_scratch = refuse_scratch;
+    }
+    template <typename Params>
+    void set_scratch(Params &, long) {}
+}
+
+void tsg_collect_graph_optimize_dependencies(ggml_backend_t backend, ggml_cgraph * graph, tsg_alloc_dependencies & dependencies) {
+    if (!backend || !graph || !backend->iface.graph_optimize) return;
+    // By field, not position: the struct's layout differs between ggml revisions.
+    ggml_backend_graph_optimize_params params{};
+    params.add_alloc_dep = add_dependency;
+    params.user_data = &dependencies;
+    set_scratch(params, 0);
+    backend->iface.graph_optimize(backend, graph, &params);
 }
 
 void tsg_optimize_graph_with_alloc_dependencies(ggml_backend_t backend, ggml_context * ctx, ggml_cgraph * graph) {
     if (!backend || !graph || !backend->iface.graph_optimize) return;
     Dependencies dependencies;
-    ggml_backend_graph_optimize_params params = { add_dependency, &dependencies };
-    backend->iface.graph_optimize(backend, graph, &params);
+    tsg_collect_graph_optimize_dependencies(backend, graph, dependencies);
     insert_dependencies(ctx, graph, dependencies);
 }
 
@@ -41,6 +67,44 @@ void tsg_add_metal_fusion_alloc_dependencies(ggml_context * ctx, ggml_cgraph * g
     insert_dependencies(ctx, graph, dependencies);
 #else
     (void)ctx; (void)graph;
+#endif
+}
+
+int tsg_refuse_metal_self_reading_fusions(ggml_cgraph * graph) {
+#if defined(TSG_GGML_USE_METAL)
+    if (!graph) return 0;
+    const auto is_norm = [](const ggml_tensor * t) { return t->op == GGML_OP_NORM || t->op == GGML_OP_RMS_NORM; };
+    int refused = 0;
+    const auto refuse = [&refused](ggml_tensor * t) {
+        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) return;
+        t->flags |= GGML_TENSOR_FLAG_OUTPUT;
+        ++refused;
+    };
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor * node = graph->nodes[i];
+        if (node->op != GGML_OP_MUL && node->op != GGML_OP_ADD) continue;
+        ggml_tensor * a = node->src[0];
+        ggml_tensor * b = node->src[1];
+        if (!a || !b) continue;
+        // One node read as both operands (n * n after a norm, a product added to itself): if the step fuses after it,
+        // the kernel reads the node it never wrote as the step's other operand.
+        if (a == b) {
+            if (is_norm(a) || a->op == GGML_OP_MUL || a->op == GGML_OP_ADD) refuse(a);
+            continue;
+        }
+        // NORM + MUL + ADD whose ADD reads the norm itself beside the product: n + n * s, n * s + n.
+        if (node->op != GGML_OP_ADD) continue;
+        for (int s = 0; s < 2; ++s) {
+            const ggml_tensor * product = node->src[s];
+            ggml_tensor * norm = node->src[1 - s];
+            if (product->op == GGML_OP_MUL && is_norm(norm) && (product->src[0] == norm || product->src[1] == norm))
+                refuse(norm);
+        }
+    }
+    return refused;
+#else
+    (void)graph;
+    return 0;
 #endif
 }
 

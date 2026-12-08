@@ -35,6 +35,8 @@
   "settings.generation.reasoning.detail": "每次開始聊天時顯示模型的思考過程。",
   "settings.generation.speculative.title": "推測解碼",
   "settings.generation.speculative.detail": "提前猜測幾個 token，並一次性驗證：答案相同，生成程式碼和引用檔案的回覆更快。無效能收益時，引擎會自行關閉此功能；部分模型完全不支援。從下一條回覆開始生效。",
+  "settings.generation.fastReferences.title": "小照片快速編輯",
+  "settings.generation.fastReferences.detail": "MiniMax-H3-Image：參考照片小於 1024 像素時，保持接近原尺寸（最小 512），不再放大到 1024，帶小照片的編輯會明顯更快。模型是以 1024 像素的參考圖訓練的，結果的取景可能有所不同。預設關閉；不影響其他模型。",
   "settings.downloads.section": "下載",
   "settings.downloads.cellular.title": "透過行動網路下載",
   "settings.downloads.cellular.detail": "模型檔案通常有數 GB。預設關閉，因此下載會等待 Wi-Fi 連線。",

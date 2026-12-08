@@ -25,14 +25,17 @@ namespace TensorSharp.Models
 
         /// <summary>The widest window a verify takes per sequence: the rows a step writes by index and replays
         /// (<see cref="SmallChunkRows"/>), which the executor narrows to the drafter's block; on a stack whose rows
-        /// read their own experts, the sequences' share of <see cref="ExpertVerifyRows"/>, and below two rows each
-        /// (0) the sequences decode plainly together.</summary>
+        /// read their own experts, the sequences' share of <see cref="ExpertVerifyRowBudget"/>, subject to the model's
+        /// per-sequence bounds. Below two rows each (0) the sequences decode plainly together.</summary>
         public int BatchedSpecWindow(int sequences)
         {
             if (sequences < 1 || !SupportsUnifiedBatching || SpeculationRefusal != null || GraphUnsupportedReason() != null)
                 return 0;
             if (sequences == 1 || !RowsReadTheirOwnExperts) return SmallChunkRows;
-            int perSequence = ExpertVerifyRows / sequences;
+            int budgetShare = ExpertVerifyRowsOverride > 0
+                ? ExpertVerifyRowsOverride / sequences
+                : Math.Max(ExpertVerifyRowBudget / sequences, ExpertVerifyMinimumSequenceRows);
+            int perSequence = Math.Min(budgetShare, ExpertVerifySequenceRowsOverride > 0 ? ExpertVerifySequenceRowsOverride : ExpertVerifySequenceRows);
             return perSequence < 2 ? 0 : perSequence;
         }
 
@@ -45,14 +48,37 @@ namespace TensorSharp.Models
         /// direct engine's budget). Given every sequence its whole window, four Qwen3.8 Flash Next MTP conversations on an
         /// A40 decoded 23.6 tok/s each against the engine's 37.0.
         /// </summary>
-        private const int ExpertVerifyRows = 8;
+        protected virtual int ExpertVerifyRowBudget => 8;
+
+        /// <summary>The minimum window per sequence under the model's default expert verify budget.</summary>
+        protected virtual int ExpertVerifyMinimumSequenceRows => 0;
+
+        /// <summary>The most rows of <see cref="ExpertVerifyRowBudget"/> one sequence of several takes.</summary>
+        protected virtual int ExpertVerifySequenceRows => int.MaxValue;
+
+        /// <summary>TS_SPEC_EXPERT_VERIFY_ROWS: the budget for every model (experiments).</summary>
+        private static readonly int ExpertVerifyRowsOverride = int.TryParse(Environment.GetEnvironmentVariable("TS_SPEC_EXPERT_VERIFY_ROWS"), out int rows) && rows > 0
+            ? rows : 0;
+
+        /// <summary>TS_SPEC_EXPERT_VERIFY_SEQ_ROWS: the most rows a sequence of several takes, for every model (experiments).</summary>
+        private static readonly int ExpertVerifySequenceRowsOverride = int.TryParse(Environment.GetEnvironmentVariable("TS_SPEC_EXPERT_VERIFY_SEQ_ROWS"), out int seqRows) && seqRows > 0
+            ? seqRows : 0;
 
         /// <summary>Routed experts at least 16 times those a row takes (Qwen3.8 Flash Next: 512 and 10): the widest window's
         /// rows read mostly different experts, where a small pool (8 and 2) is read whole by a few rows.</summary>
         private bool RowsReadTheirOwnExperts => _anyMoe && _numExperts >= 16 * _expertsUsed;
 
-        /// <summary>Verify graphs replay per width, so a window is never padded past the longest draft.</summary>
+        /// <summary>Verify graphs can replay at the actual window width.</summary>
         public bool BatchedSpecExactWindow => true;
+
+        public virtual int BatchedSpecSuffixDraftTokens => 0;
+
+        public virtual int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
+            => requiredRows;
+
+        public virtual bool BatchedSpecCostGovernor => false;
+
+        public virtual int CanonicalGreedyPrefillChunk => 0;
 
         public int FusedCacheSeqLen(string requestId)
         {
@@ -104,6 +130,7 @@ namespace TensorSharp.Models
         /// ring selected.</summary>
         public void BindDraftState(string requestId)
         {
+            FamilyDrafter?.Bind(requestId);
             BindDFlashRing(requestId);
             if (requestId != null && _slots != null && _slots.ContainsKey(requestId))
                 BindSequenceCache(requestId);
@@ -111,6 +138,7 @@ namespace TensorSharp.Models
 
         public void ReleaseDraftState(string requestId)
         {
+            FamilyDrafter?.Release(requestId);
             ReleaseDFlashRing(requestId);
             if (requestId != null) _followPromptRequests?.Remove(requestId);
         }
@@ -151,22 +179,33 @@ namespace TensorSharp.Models
         /// finds none: the step then decodes its sequences plainly. Failed, it failed every request it carried (four
         /// Qwen3.8-27B DFlash2 streams on a 24 GB GPU, where Qwen35Model serves them).
         /// </summary>
-        private bool TryVerifySlots(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
-            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut = null)
+        private protected bool TryVerifySlots(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
+            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut = null, int capacity = 0)
         {
             try
             {
-                if (!TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut)) return false;
+                if (!TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut, capacity)) return false;
                 ReplenishSpareSlot();
                 return true;
             }
-            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            catch (Exception ex) when (ex is VerifySnapshotReservationException
+                || (ex is InvalidOperationException && IsGraphAllocationFailure(ex)))
             {
                 FreeGraphMemory();
-                try { return TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut); }
+                // The failed plan ran no rows. Release the advisory buffers before retrying the same width.
+                int retryCapacity = 0;
+                if (capacity > window && _slots.TryGetValue(requestIds[0], out Slot slot) && slot.VerifyRows == 0)
+                {
+                    ReleaseWindowBuffers(slot);
+                    retryCapacity = window;
+                }
+                try { return TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut, retryCapacity); }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again)) { held = null; return false; }
             }
         }
+
+        private protected sealed class VerifySnapshotReservationException(OutOfMemoryException inner)
+            : Exception("Could not reserve initial verify snapshot buffers.", inner);
 
         /// <summary>Verifies that fail as a graph's compute allocation would, before running (tests).</summary>
         internal int InjectedVerifyAllocationFailures { get; set; }
@@ -176,7 +215,7 @@ namespace TensorSharp.Models
         /// state after each row (settled by the commit). Without <paramref name="logitsOut"/> or <paramref name="idsOut"/>,
         /// <paramref name="held"/> is the graph's own output array, rows first.</summary>
         private bool TryVerifySlotsOnce(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
-            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut = null)
+            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut, int capacity)
         {
             held = null;
             int n = requestIds.Count;
@@ -215,7 +254,7 @@ namespace TensorSharp.Models
             // A verify that keeps the rings in step itself (the caller takes no features): its windows' rows go into the
             // rings in its own program, else its features come back to the model for the commit (StandardDecoderModel.VerifyFollow.cs).
             _keptVerify = null;
-            bool keepsRings = dflash && featuresOut == null && BatchedSpecVerifyKeepsDrafter;
+            bool keepsRings = HasDFlash && featuresOut == null && BatchedSpecVerifyKeepsDrafter;
             DFlashFollowPlan ringFollow = keepsRings ? PlanDFlashVerifyFollow(requestIds, window) : null;
             float[] keptFeatures = keepsRings ? KeptVerifyFeatures(rows) : null;
             // A lone request's one-row step that captures its carry (no drafts yet) hands the draft layer its row when the
@@ -227,19 +266,15 @@ namespace TensorSharp.Models
                 LastRowLogits = false,
                 AllRowLogits = true,
                 GreedyIds = idsOut != null && GraphGreedyIds,
-                CaptureLayers = dflash && (featuresOut != null || keptFeatures != null) ? DFlashSettings.TargetLayerIds : Array.Empty<int>(),
-                CaptureFinal = !dflash && featuresOut != null,
+                CaptureLayers = HasBlockFeatures && (featuresOut != null || keptFeatures != null) ? BlockFeatureLayers : Array.Empty<int>(),
+                CaptureFinal = !HasBlockFeatures && featuresOut != null,
                 RecurrentSnapshots = _anyRecurrent && window > 1,
+                InitialVerifySnapshotCapacity = capacity,
                 FollowDraft = follow,
                 DraftRows = follow != DraftFollow.None ? PrepareDraftFollow(slots[0], flat, media: false) : null,
             };
             // The follow's program returns no features (the rings take them); where it does not run, the step captures them.
-            GraphRequest following = ringFollow == null ? null : new GraphRequest
-            {
-                LastRowLogits = request.LastRowLogits, AllRowLogits = request.AllRowLogits, GreedyIds = request.GreedyIds,
-                CaptureLayers = Array.Empty<int>(), CaptureFinal = request.CaptureFinal, RecurrentSnapshots = request.RecurrentSnapshots,
-                FollowDraft = request.FollowDraft, DraftRows = request.DraftRows,
-            };
+            GraphRequest following = ringFollow == null ? null : request with { CaptureLayers = Array.Empty<int>() };
             Tensor hidden = EmbedStep(flat);
             GraphResult result = null;
             _forwardSw.Start();
@@ -296,35 +331,45 @@ namespace TensorSharp.Models
         /// logits and, for each sequence that asked (<paramref name="features"/>[s] not null), its rows' drafter
         /// features, row-major [rows][feature width].</summary>
         private bool TryRunCapturingGraph(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
-            float[][] outLogits, float[][] features)
+            float[][] outLogits, float[][] features, PackedPromptEmbedding packed = null)
         {
-            bool dflash = HasDFlash;
+            bool dflash = HasBlockFeatures;
             int feat0 = SpecFeatureSize;
+            int[] taps = CaptureLayersForTests;
             // One sequence: the graph returns only the rows its drafter needs (features[0] holds that many).
-            int tail = slots.Length == 1 && dflash && features[0] != null ? (int)Math.Min(counts[0], features[0].LongLength / feat0) : 0;
+            int tail = taps == null && slots.Length == 1 && dflash && features?[0] != null ? (int)Math.Min(counts[0], features[0].LongLength / feat0) : 0;
             var request = new GraphRequest
             {
                 LastRowLogits = true,
-                CaptureLayers = dflash ? DFlashSettings.TargetLayerIds : Array.Empty<int>(),
-                CaptureFinal = !dflash,
+                CaptureLayers = taps ?? (dflash ? BlockFeatureLayers : Array.Empty<int>()),
+                CaptureFinal = taps == null && !dflash,
                 CaptureTail = tail,
                 // A unified step: prompt chunks and decode tokens, as the plain unified step marks them.
                 PromptChunks = MarksPromptChunks(true, counts),
+                PackedEmbedding = packed,
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, (int[])starts.Clone(), request, out GraphResult result))
                 return false;
             int n = slots.Length, vocab = Config.VocabSize, hiddenSize = Config.HiddenSize, feat = SpecFeatureSize;
+            if (taps != null) LayerCapturesForTests = result.Captures;
             for (int s = 0; s < n; s++)
             {
-                if (n == 1)
+                // Capturing forwards use persistent request slots too. A singleton must
+                // not lend another request the graph's joined-vocabulary output buffer,
+                // except in a lone request's engine step (LendsLoneLogits).
+                if (n == 1 && LendsLoneLogits)
                 {
                     outLogits[0] = result.Logits;
+                    LentLogitsForwards++;
                 }
                 else
                 {
-                    outLogits[s] = new float[vocab];
-                    Array.Copy(result.Logits, (long)s * vocab, outLogits[s], 0, vocab);
+                    float[] logits = slots[s].Logits is { Length: var length } kept && length == vocab
+                        ? kept : slots[s].Logits = new float[vocab];
+                    Array.Copy(result.Logits, (long)s * vocab, logits, 0, vocab);
+                    outLogits[s] = logits;
                 }
+                if (taps != null || features == null) continue;
                 float[] rows = features[s];
                 if (rows == null) continue;
                 // The sequence's last `wanted` rows (the rows the drafter's context needs).
@@ -344,6 +389,14 @@ namespace TensorSharp.Models
             return true;
         }
 
+        /// <summary>Tests: every unified slot step also returns these layers' rows (<see cref="LayerCapturesForTests"/>: one
+        /// [rows, hidden] capture a layer, the rows in the step's order), to find the layer where a sequence's row first
+        /// parts from the same row in another step.</summary>
+        internal int[] CaptureLayersForTests { get; set; }
+
+        /// <summary>The last unified slot step's captures of <see cref="CaptureLayersForTests"/>.</summary>
+        internal float[][] LayerCapturesForTests { get; private set; }
+
         /// <summary>Each sequence keeps <c>kept[i]</c> rows of its window: its slot's length, and on a hybrid stack the
         /// recurrent state after those rows.</summary>
         public void CommitBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int[] kept)
@@ -351,18 +404,31 @@ namespace TensorSharp.Models
             RestorePrimaryCache();
             try
             {
-                // The rings first: their kept rows (the verify wrote them, or the features it returned are written now).
-                CommitKeptVerify(requestIds, positions, kept);
-                for (int i = 0; i < requestIds.Count; i++)
+                var slots = new Slot[requestIds.Count];
+                for (int i = 0; i < slots.Length; i++)
                 {
                     if (!_slots.TryGetValue(requestIds[i], out Slot slot))
                         throw new InvalidOperationException($"{requestIds[i]} has no slot to commit.");
                     int rows = slot.VerifyRows;
                     if (kept[i] < 1 || (rows > 0 && kept[i] > rows) || slot.Length < positions[i] + kept[i])
                         throw new ArgumentOutOfRangeException(nameof(kept), $"{requestIds[i]} kept {kept[i]} rows of its window.");
+                    slots[i] = slot;
+                }
+                // The rings first: their kept rows (the verify wrote them, or the features it returned are written now).
+                CommitKeptVerify(requestIds, positions, kept);
+                bool committed = TryCommitRecurrentBatch(slots, kept);
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    Slot slot = slots[i];
                     slot.Length = positions[i] + kept[i];
+                    int rows = slot.VerifyRows;
                     if (rows <= 1) continue;
                     slot.VerifyRows = 0;
+                    if (committed)
+                    {
+                        slot.DeviceDirty = true;
+                        continue;
+                    }
                     BindSequenceCache(requestIds[i]);   // the commit sets the active request's states
                     CommitRecurrentPrefix(kept[i], rows);
                 }
@@ -372,5 +438,9 @@ namespace TensorSharp.Models
                 RestorePrimaryCache();
             }
         }
+
+        /// <summary>Settle the pending recurrent states in one executor call where the model can describe them as a batch.
+        /// A decline leaves every slot's recurrent state for the usual per-slot commit.</summary>
+        private protected virtual bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept) => false;
     }
 }

@@ -4,8 +4,11 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System.Runtime.InteropServices;
+
 using TensorSharp;
 using TensorSharp.Models;
+using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
 
 namespace InferenceWeb.Tests;
@@ -47,16 +50,100 @@ public sealed class GraphBlockDraftTests : IDisposable
     private const int Cycles = 24;
     private const double ConfidenceTolerance = 1e-3, RingTolerance = 1e-4;
 
+    [Fact]
+    public void VerifyFollowRetracesItsReassignedRingOnCpu() => VerifyFollowRetracesItsReassignedRing(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void VerifyFollowRetracesItsReassignedRingOnMetal() => VerifyFollowRetracesItsReassignedRing(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void VerifyFollowRetracesItsReassignedRingOnGgmlCuda() => VerifyFollowRetracesItsReassignedRing(BackendType.GgmlCuda);
+
+    [CudaFact]
+    public void VerifyFollowRetracesItsReassignedRingOnDirectCuda() => VerifyFollowRetracesItsReassignedRing(BackendType.Cuda);
+
+    private void VerifyFollowRetracesItsReassignedRing(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var files = Files("qwen35", "dflash2");
+        string[] ids = ["a", "b"];
+        int[][] prompts = [[40, 41, 42, 43, 44, 45, 46, 47], [49, 48, 47, 46, 45, 44, 43, 42]];
+        const int window = 3;
+        int[] committed = [2, 1];
+
+        List<(int First, float[] Values)> Run(bool trace)
+        {
+            using StandardDecoderModel model = Create(files, backend);
+            model.DecodeAdvanceDisabled = trace;
+            int[] positions = [prompts[0].Length, prompts[1].Length];
+            Assert.True(model.BatchedSpecVerifyKeepsDrafter);
+            var unified = (IUnifiedBatchModel)model;
+            foreach (string id in ids) unified.EnsureSequenceSlot(id, 64);
+            Assert.True(unified.TryForwardUnified(ids, prompts, [0, 0], new float[ids.Length][]));
+            var state = new List<(int First, float[] Values)>();
+            for (int step = 0; step < 4; step++)
+            {
+                // Another request takes A's old ring while the same A and B trunk slots continue.
+                if (step == 2)
+                {
+                    Assert.Equal(2, model.DFlashRingCountForTests);
+                    model.ReleaseDraftState(ids[0]);
+                    model.BindDFlashRing("other");
+                    model.BindDFlashRing(null);
+                    Assert.Null(model.DFlashRingRunForTests(ids[0]));
+                }
+
+                int[] tokens = Enumerable.Range(60 + step * 6, 6).ToArray();
+                int before = model.WindowAdvances;
+                var logits = new float[tokens.Length * model.Config.VocabSize];
+                Assert.True(model.TryBatchedSpecVerifyLogits(ids, positions, window, tokens, logits, features: null));
+                model.CommitBatchedSpecVerify(ids, positions, committed);
+                Assert.Equal(step + 1, model.VerifyFollows);
+                Assert.Equal(step < 2 ? 2 : 3, model.DFlashRingCountForTests);
+                int advances = model.WindowAdvances - before;
+                Assert.True(advances == (trace ? 0 : step % 2), $"{backend} step {step}: advanced {advances} times");
+                state.Add((0, logits));
+                foreach (string id in ids)
+                    for (int layer = 0; layer < model.DFlashSettings.NumLayers; layer++)
+                    {
+                        var (k, v) = model.DFlashRingContextForTests(id, layer, out int first);
+                        Assert.NotEmpty(k);
+                        state.Add((first, k));
+                        state.Add((first, v));
+                    }
+                for (int s = 0; s < ids.Length; s++) positions[s] += committed[s];
+            }
+            return state;
+        }
+
+        var expected = Run(trace: true);
+        var actual = Run(trace: false);
+        Assert.Equal(expected.Count, actual.Count);
+        for (int i = 0; i < actual.Count; i++)
+        {
+            Assert.Equal(expected[i].First, actual[i].First);
+            Assert.True(MemoryMarshal.Cast<float, int>(expected[i].Values.AsSpan())
+                .SequenceEqual(MemoryMarshal.Cast<float, int>(actual[i].Values.AsSpan())), $"{backend} tensor {i} differs");
+        }
+    }
+
+    /// <remarks>"dspark" is the Nemotron-3.5 DSpark module's layout (a Markov head chained on the device, per-head attention
+    /// sinks, a block-causal mask, a bonus anchor, a target past the trunk's stack); "dflash-yarn" the DFlash module's (no
+    /// sliding window, served with the trunk's context, a YaRN rotary, the drafter's own token embedding).</remarks>
     [Theory]
     [InlineData("dflash")]
     [InlineData("dflash2")]
     [InlineData("dflash2-q8")]
+    [InlineData("dspark")]
+    [InlineData("dflash-yarn")]
     public void GraphDraftsMatchThePerOpDrafterOnTheManagedCpu(string variant) => DraftsMatch(BackendType.Cpu, variant);
 
     [GgmlTheory(BackendType.GgmlCpu)]
     [InlineData("dflash")]
     [InlineData("dflash2")]
     [InlineData("dflash2-q8")]
+    [InlineData("dspark")]
+    [InlineData("dflash-yarn")]
     public void GraphDraftsMatchThePerOpDrafterOnGgmlCpu(string variant) => DraftsMatch(BackendType.GgmlCpu, variant);
 
     [GgmlTheory(BackendType.GgmlMetal)]
@@ -80,6 +167,8 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash")]
     [InlineData("dflash2")]
     [InlineData("dflash2-q8")]
+    [InlineData("dspark")]
+    [InlineData("dflash-yarn")]
     public void GraphDraftsMatchTheManagedPerOpDrafterOnDirectCuda(string variant)
         => DraftsMatch(BackendType.Cuda, variant, BackendType.Cpu, ringKernel: false);
 
@@ -337,12 +426,40 @@ public sealed class GraphBlockDraftTests : IDisposable
         return mismatches;
     }
 
+    /// <summary>Speculation with the DSpark and YaRN full-attention graph drafters emits plain greedy decoding's stream on the
+    /// GPU executors (ggml_cuda's graph builder: the sinks through ggml_flash_attn_ext_add_sinks; direct CUDA: the sink layers
+    /// on the executor's generic attention), and the graphs served every block.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("dspark")]
+    [InlineData("dflash-yarn")]
+    public void DSparkAndYarnSpeculationMatchesPlainGreedyOnGgmlCuda(string variant) => GpuSpeculationMatchesPlainGreedy(BackendType.GgmlCuda, variant);
+
+    [CudaTheory]
+    [InlineData("dspark")]
+    [InlineData("dflash-yarn")]
+    public void DSparkAndYarnSpeculationMatchesPlainGreedyOnDirectCuda(string variant) => GpuSpeculationMatchesPlainGreedy(BackendType.Cuda, variant);
+
+    private void GpuSpeculationMatchesPlainGreedy(BackendType backend, string variant)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var (target, draft) = Fixtures(variant);
+        StandardDecoderModel created = null;
+        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(() => created = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft),
+            $"qwen35 {backend} {variant} graph drafter");
+        Assert.Null(created.GraphBlockDraftDeclineReason);
+        Assert.True(created.GraphBlockDrafts > 0, $"{backend} {variant}: no block ran as a graph");
+    }
+
     /// <summary>The same on ggml_cuda, where the old path is the fused native drafter (where it takes the drafter's weights:
     /// these fixtures' F32 projections keep the per-op drafter).</summary>
+    /// <remarks>The fused graph takes no YaRN rotary and no causal block: "dspark" and "dflash-yarn" are checked against the
+    /// per-op drafter on ggml_cuda.</remarks>
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData("dflash")]
     [InlineData("dflash2")]
     [InlineData("dflash2-q8")]
+    [InlineData("dspark")]
+    [InlineData("dflash-yarn")]
     public void GraphDraftsMatchTheFusedDrafterOnGgmlCuda(string variant) => DraftsMatch(BackendType.GgmlCuda, variant);
 
     /// <summary>Speculation with the graph drafter emits plain greedy decoding's stream, on the Qwen 3.5 trunk and on Qwen 3.8
@@ -351,6 +468,8 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("qwen35", "dflash")]
     [InlineData("qwen35", "dflash2")]
     [InlineData("qwen4exp", "dflash2")]
+    [InlineData("qwen35", "dspark")]
+    [InlineData("qwen35", "dflash-yarn")]
     public void GraphDraftSpeculationMatchesPlainGreedyOnTheManagedCpu(string family, string variant)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
@@ -486,6 +605,57 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("qwen35", "dflash2")]
     [InlineData("qwen4exp", "dflash2")]
     public Task FirstDecodeStepAfterThePromptDrafts(string family, string variant) => FirstDecodeStepDrafts(family, variant, BackendType.Cpu);
+
+    [Fact]
+    public void Qwen4DFlash2FollowsALogitlessPromptChunk()
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e.gguf"));
+        string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "causal.gguf"),
+            blockSize: 5, layers: 2, slidingWindow: 16, causal: true);
+        using var scored = new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft);
+        using var logitless = new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft);
+        Assert.True(logitless.DFlashSettings.CausalBlock);
+        const string request = "prompt";
+        const int chunk = 16;
+        string[] ids = [request];
+        int[] prompt = Enumerable.Range(40, 24).ToArray();
+        foreach (StandardDecoderModel model in new[] { scored, logitless })
+        {
+            Assert.True(model.DraftSelfCatchUp);
+            model.EnsureSequenceSlot(request, 48);
+            model.FollowPlainPrompt(request, prompt.Length);
+        }
+
+        Assert.True(logitless.SupportsUnifiedPrefillWithoutLogits);
+        var scoredLogits = new float[1][];
+        var logitlessLogits = new float[1][];
+        Assert.True(scored.TryForwardUnified(ids, [prompt[..chunk]], [0], scoredLogits));
+        Assert.True(logitless.TryForwardUnifiedRows(ids, [prompt[..chunk]], [0], [null], [false], logitlessLogits, [null]));
+        Assert.NotNull(scoredLogits[0]);
+        Assert.Null(logitlessLogits[0]);
+        Assert.Equal(1, logitless.GraphDFlashFollows);
+        var run = logitless.DFlashRingRunForTests(request);
+        Assert.True(run.HasValue);
+        Assert.Equal(chunk, run.Value.Filled);
+        Assert.Equal(scored.DFlashRingRunForTests(request), run);
+        for (int layer = 0; layer < logitless.DFlashSettings.NumLayers; layer++)
+        {
+            var (expectedK, expectedV) = scored.DFlashRingContextForTests(request, layer, out int expectedFirst);
+            var (actualK, actualV) = logitless.DFlashRingContextForTests(request, layer, out int actualFirst);
+            Assert.Equal(expectedFirst, actualFirst);
+            Assert.Equal(expectedK, actualK);
+            Assert.Equal(expectedV, actualV);
+        }
+
+        foreach (StandardDecoderModel model in new[] { scored, logitless })
+            model.FollowPlainPrompt(request, prompt.Length);
+        Assert.True(scored.TryForwardUnified(ids, [prompt[chunk..]], [chunk], scoredLogits));
+        Assert.True(logitless.TryForwardUnified(ids, [prompt[chunk..]], [chunk], logitlessLogits));
+        Assert.Equal(scoredLogits[0], logitlessLogits[0]);
+        Assert.Equal(2, logitless.GraphDFlashFollows);
+        Assert.Null(logitless.GraphBlockDraftDeclineReason);
+    }
 
     /// <summary>The same on the direct CUDA backend (the CUDA graph executor), where the prompt's steps must stay exactly
     /// the plain ones for the speculating streams to be plain decoding's.</summary>
@@ -1026,6 +1196,11 @@ public sealed class GraphBlockDraftTests : IDisposable
                 codebookType: SyntheticGguf.GgmlType.Q8_0),
             "dflash2-kquant" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16,
                 dflash2: true, kQuantProjections: true),
+            // The Nemotron-3.5 modules' layouts; target 8 is the stream leaving the trunk's 8 layers.
+            "dspark" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16, dspark: true,
+                targetLayers: new[] { 2, 5, 8 }),
+            "dflash-yarn" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 0, yarnFactor: 8f,
+                yarnOriginalContext: 64, targetLayers: new[] { 2, 5, 8 }, ownEmbedding: true),
             // dflash2-k{taps}b{block}: DFlash2 with a convolution of that many taps over blocks of that width.
             _ when variant.StartsWith("dflash2-k", StringComparison.Ordinal) && variant.IndexOf('b', 9) is int at and > 9
                 => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: int.Parse(variant[(at + 1)..]), hidden: hidden, layers: 2,
@@ -1048,7 +1223,8 @@ public sealed class GraphBlockDraftTests : IDisposable
         graph.DFlashTraceForTests = perOp.DFlashTraceForTests = true;
         string label = $"{backend} {variant}";
         Assert.True(graph.HasDFlash && perOp.HasDFlash, $"{label}: the drafter did not attach");
-        Assert.Equal(32, graph.DFlashRingRowsForTests);
+        // A full-attention drafter's ring holds the trunk's context (no wrap in these cycles); the others' 32 rows wrap.
+        Assert.Equal(graph.DFlashSettings.FullAttention ? graph.DFlashSettings.RingRows : 32, graph.DFlashRingRowsForTests);
 
         var trunk = (ISpeculativeModel)graph;
         var drafters = new IDraftHead[] { graph, perOp };

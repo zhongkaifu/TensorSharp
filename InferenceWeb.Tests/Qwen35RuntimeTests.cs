@@ -10,6 +10,7 @@
 // mechanism - tensor parallelism, whole-layer stages, their hybrid, continuous batching -
 // holds for a recurrent stack as it does for attention-only ones. Devices are simulated
 // (SimulatedDeviceGroup), so this is functional evidence, not GPU evidence.
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging.Abstractions;
 
 using TensorSharp;
@@ -320,6 +321,19 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [MemberData(nameof(Placements))]
     public void PlacementMatchesOneDevice(int tp, int stages) => AssertPlacementMatchesOneDevice("dense", tp, stages);
 
+    /// <summary>D06: the tensor-parallel shards are the ones the load's weight descriptor states: the recurrent mixers'
+    /// family-owned layout, the attention layers' projections, and the MoE file's routed and shared experts.</summary>
+    [Theory]
+    [InlineData("dense", false)]
+    [InlineData("moe-tp", true)]
+    public void TensorParallelShardsFollowTheWeightDescriptor(string variant, bool experts)
+    {
+        using var placed = Create(Fixture(variant), tp: 2);
+        var roles = new List<WeightRole> { WeightRole.RecurrentMixer, WeightRole.AttentionOutput, WeightRole.FeedForwardDown };
+        if (experts) roles.AddRange(new[] { WeightRole.ExpertDown, WeightRole.SharedExpertDown });
+        WeightShardPlanAssertions.AssertApplied(placed, roles.ToArray());
+    }
+
     /// <summary>On per-rank graphs an untied head is split by vocabulary (each rank scores its rows, the host joins
     /// them), and the logits are one device's; a head tied to the embedding stays whole on rank 0.</summary>
     [Fact]
@@ -392,6 +406,62 @@ public sealed class Qwen35RuntimeTests : IDisposable
             // As DirectCudaRankGraphsMatchOneDevice: BF16 experts sharded by width round apart; stages are exact.
             Assert.True(rel <= (variant == "moe-tp" ? 2.5e-2 : 5e-3), $"{variant} tp={tp} stages={stages} row {i}: relL2 {rel:E2}");
         }
+    }
+
+    /// <summary>Direct-CUDA tensor parallelism records a kept decode step once over both GPUs (one CUDA graph holding each
+    /// rank's kernels and their all-reduces) and replays it a position on: the rows equal the ranks' plans run unrecorded,
+    /// and one GPU's within the placement bound. A second prompt in the same slot records again. Every decode step after a
+    /// prompt's first advances (a check of the slot objects had re-traced each one). The BF16 experts of "moe-tp" read their
+    /// routes back mid-step, so neither one GPU nor the ranks record them: the placement records where one GPU does.</summary>
+    [MultiCudaTheory(2)]
+    [InlineData("dense")]
+    [InlineData("moe-tp")]
+    public void DirectCudaTensorParallelDecodeReplaysItsRecording(string variant)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture(variant);
+        List<float[]> reference;
+        bool singleRecords;
+        using (var single = Create(path, backend: BackendType.Cuda))
+        {
+            reference = LongScript(single);
+            singleRecords = single.DecodeRecordings > 0;
+        }
+        List<float[]> unrecorded;
+        using (var group = new TensorSharp.Cuda.TensorParallelGroup(2))
+        using (var plain = new Qwen35RuntimeModel(path, BackendType.Cuda, 2, group, 1) { DecodeCaptureDisabled = true })
+            unrecorded = LongScript(plain);
+        using var recordedGroup = new TensorSharp.Cuda.TensorParallelGroup(2);
+        using var placed = new Qwen35RuntimeModel(path, BackendType.Cuda, 2, recordedGroup, 1);
+        List<float[]> recorded = LongScript(placed);
+        string counts = $"{variant}: {placed.DecodeRecordings} recordings, {placed.RecordedDecodeReplays} replays, {placed.DecodeAdvances} " +
+            $"advances (last unrecorded: {placed.RankedRecordingSkipped ?? "none"}; last not advanced: {placed.RankedAdvanceRefused ?? "none"})";
+        Assert.True(placed.DecodeAdvances >= 15, counts);
+        Assert.Equal(variant == "dense", singleRecords);
+        if (singleRecords)
+            Assert.True(placed.DecodeRecordings >= 2 && placed.RecordedDecodeReplays >= 12, counts);
+        for (int i = 0; i < reference.Count; i++)
+        {
+            double rel = RelL2(recorded[i], unrecorded[i]);
+            Assert.True(rel <= 1e-5, $"{variant} row {i}: recorded against unrecorded relL2 {rel:E2}");
+            double one = RelL2(recorded[i], reference[i]);
+            Assert.True(one <= (variant == "moe-tp" ? 2.5e-2 : 5e-3), $"{variant} row {i}: against one GPU relL2 {one:E2}");
+        }
+    }
+
+    /// <summary>A prompt and twelve decode steps, then another prompt in the reset slot and six more.</summary>
+    private static List<float[]> LongScript(ModelBase model)
+    {
+        var rows = new List<float[]>();
+        int[] prompt = Enumerable.Range(0, 17).Select(i => 40 + (i * 11) % 150).ToArray();
+        rows.Add((float[])model.ForwardRefill(prompt).Clone());
+        for (int t = 0; t < 12; t++)
+            rows.Add((float[])model.Forward(new[] { 71 + (t * 13) % 90 }).Clone());
+        model.ResetKVCache();
+        rows.Add((float[])model.ForwardRefill(new[] { 33, 34, 35, 36, 37, 38, 39 }).Clone());
+        for (int t = 0; t < 6; t++)
+            rows.Add((float[])model.Forward(new[] { 40 + t }).Clone());
+        return rows;
     }
 
     /// <summary>Speculation on per-rank graphs: each rank's verify keeps its recurrent states' window, and the commit runs
@@ -517,8 +587,10 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.Equal(tp, placed.Mesh.TensorParallel);
         Assert.Equal(stages, placed.Mesh.Stages);
         List<float[]> actual = Script(placed);
-        // One stage of tensor parallelism runs per-rank graphs: their partials meet in the graphs' all-reduces.
-        if (tp > 1 && stages == 1) Assert.True(group.AllReduceCount > 0 && placed.GraphRuns > 0, $"{variant} tp={tp}: no per-rank graph ran");
+        // Tensor parallelism runs per-rank graphs, a hybrid's on every stage's group: their partials meet in the graphs'
+        // all-reduces (one stage's through the group's own collective).
+        if (tp > 1) Assert.True(placed.RunsRankGraphs && placed.GraphRuns > 0, $"{variant} tp={tp} stages={stages}: no per-rank graph ran");
+        if (tp > 1 && stages == 1) Assert.True(group.AllReduceCount > 0, $"{variant} tp={tp}: no all-reduce ran on the group");
         double tolerance = tp == 1 ? 0 : 1e-4;
         for (int i = 0; i < reference.Count; i++)
         {
@@ -1474,6 +1546,66 @@ public sealed class Qwen35RuntimeTests : IDisposable
     public void AdvancedDecodeStepsMatchTracedOnesOnTheManagedExecutor(string variant)
         => AssertAdvancedDecodeMatchesTraced(variant, path => Create(path, backend: BackendType.Cpu));
 
+    [Fact]
+    public void InterleavedDecodePlansKeepBothSlotAffinitiesOnCpu()
+        => AssertInterleavedDecodePlanAffinities(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void InterleavedDecodePlansKeepBothSlotAffinitiesOnMetal()
+        => AssertInterleavedDecodePlanAffinities(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void InterleavedDecodePlansKeepBothSlotAffinitiesOnCuda()
+        => AssertInterleavedDecodePlanAffinities(BackendType.GgmlCuda);
+
+    private void AssertInterleavedDecodePlanAffinities(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string path = Fixture("dense");
+        const int rounds = 8;
+        string[] ids = ["b", "a"];
+        int[] prompt = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray();
+
+        (List<float[]> Logits, int Advances, int AfterRelease) Run(bool singleAffinity)
+        {
+            using var model = Create(path, backend: backend);
+            model.SingleDecodeAffinityForTests = singleAffinity;
+            var unified = (IUnifiedBatchModel)model;
+            var logits = new float[1][];
+            foreach (string id in ids)
+            {
+                unified.EnsureSequenceSlot(id, 128);
+                Assert.True(unified.TryForwardUnified([id], [prompt], [0], logits));
+            }
+
+            var trace = new List<float[]>();
+            int before = model.DecodeAdvances;
+            for (int t = 0; t < rounds; t++)
+                foreach (string id in ids)
+                {
+                    Assert.True(unified.TryForwardUnified([id], [[80 + t]], [prompt.Length + t], logits));
+                    trace.Add((float[])logits[0].Clone());
+                }
+            int advance = model.DecodeAdvances - before;
+            model.OnSequenceReleased("a");
+            before = model.DecodeAdvances;
+            Assert.True(unified.TryForwardUnified(["b"], [[92]], [prompt.Length + rounds], logits));
+            trace.Add((float[])logits[0].Clone());
+            return (trace, advance, model.DecodeAdvances - before);
+        }
+
+        var previous = Run(singleAffinity: true);
+        var retained = Run(singleAffinity: false);
+        Assert.Equal(0, previous.Advances);
+        Assert.Equal(2 * (rounds - 1), retained.Advances);
+        Assert.Equal(0, previous.AfterRelease);
+        Assert.Equal(1, retained.AfterRelease);
+        Assert.Equal(previous.Logits.Count, retained.Logits.Count);
+        for (int i = 0; i < retained.Logits.Count; i++)
+            Assert.True(MemoryMarshal.Cast<float, int>(previous.Logits[i].AsSpan())
+                .SequenceEqual(MemoryMarshal.Cast<float, int>(retained.Logits[i].AsSpan())), $"logits differ at step {i}");
+    }
+
     /// <summary>The same on direct CUDA, where a lone request's advanced steps are recorded as one CUDA graph and
     /// replayed (attention length and cache write row read on the device): every logit is still the traced step's.</summary>
     [CudaTheory]
@@ -1703,6 +1835,36 @@ public sealed class Qwen35RuntimeTests : IDisposable
         model.SlotDeviceMemoryForTests = d => (Need(d), total);
         Assert.True(model.RoomForSlotsForTests(capacity, 1));
         Assert.False(model.RoomForSlotsForTests(capacity, 2));
+    }
+
+    /// <summary>A new request's slot on a mesh (two whole-layer stages, or two tensor-parallel ranks) waits while any device
+    /// holding part of it is short of its share beside its headroom, and the prefix cache sees that device's deficit. Before,
+    /// a layer-split or tensor-parallel model gave every concurrent request a slot until a GPU filled and ggml aborted the
+    /// process; one device's own probe had been the only admission.</summary>
+    [Theory]
+    [InlineData(2, 1)]
+    [InlineData(1, 2)]
+    public void ANewSlotWaitsForRoomOnEveryDeviceOfAMesh(int stages, int tp)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        using var model = Create(Fixture("dense"), tp: tp, stages: stages);
+        var unified = (IUnifiedBatchModel)model;
+        unified.EnsureSequenceSlot("a", 64);
+        var shares = model.SlotSharesForTests;
+        Assert.Equal(2, shares.Length);
+        const long total = 1L << 34;
+        long plenty = long.MaxValue / 4;
+        // Devices without a report (host memory, simulated devices) measure nothing.
+        Assert.Equal(0, model.DeviceSlotDeficitBytes);
+        model.SlotDeviceMemoryForTests = _ => (plenty, total);
+        Assert.Equal(0, model.DeviceSlotDeficitBytes);
+        unified.EnsureSequenceSlot("b", 64);
+        // The second device has nothing free: its share does not fit, whatever the first device holds.
+        model.SlotDeviceMemoryForTests = d => (d == 1 ? 0 : plenty, total);
+        Assert.True(model.DeviceSlotDeficitBytes > 0);
+        Assert.Throws<SequenceSlotUnavailableException>(() => unified.EnsureSequenceSlot("c", 64));
+        model.SlotDeviceMemoryForTests = _ => (plenty, total);
+        unified.EnsureSequenceSlot("c", 64);
     }
 
     /// <summary>A conversation's next turn adopts its retained slot (exactly its rows) and reserves past it: the rows move into
@@ -2225,6 +2387,41 @@ public sealed class Qwen35RuntimeTests : IDisposable
         }, options, $"qwen35 dense, {failures} verify allocation failures");
     }
 
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void VerifyCommitAllocationFailureRetriesTheSameSnapshotsOnCuda()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        string path = Fixture("dense");
+        string[] ids = ["a", "b"];
+        int[][] prompts = [[40, 41, 42, 43, 44], [50, 51, 52, 53, 54, 55]];
+        int[] positions = prompts.Select(prompt => prompt.Length).ToArray();
+        int[] kept = [1, 3];
+
+        float[][] Run(int failures)
+        {
+            using var model = Create(path, backend: BackendType.GgmlCuda);
+            IUnifiedBatchModel unified = model;
+            IBatchedSpeculativeTarget verifier = model;
+            foreach (string id in ids) unified.EnsureSequenceSlot(id, 512);
+            var logits = new float[ids.Length][];
+            Assert.True(unified.TryForwardUnified(ids, prompts, [0, 0], logits));
+            Assert.True(verifier.TryBatchedSpecVerify(ids, positions, 4,
+                [60, 61, 62, 63, 70, 71, 72, 73], new int[8], features: null));
+
+            model.InjectedRecurrentCommitAllocationFailures = failures;
+            verifier.CommitBatchedSpecVerify(ids, positions, kept);
+            Assert.Equal(0, model.InjectedRecurrentCommitAllocationFailures);
+            int[] starts = [positions[0] + kept[0], positions[1] + kept[1]];
+            Assert.True(unified.TryForwardUnified(ids, [[80], [81]], starts, logits));
+            return logits;
+        }
+
+        var control = Run(0);
+        var recovered = Run(1);
+        for (int i = 0; i < ids.Length; i++)
+            Assert.Equal(control[i], recovered[i]);
+    }
+
     /// <summary>A unified step over several requests whose graph finds no device memory for its compute buffer is
     /// retried once after the cached graphs are freed, then run as two halves of its requests: the requests get the
     /// streams of an unhindered run, where the failure used to fail them all.</summary>
@@ -2243,6 +2440,66 @@ public sealed class Qwen35RuntimeTests : IDisposable
             return hindered;
         }, $"qwen35 dense, {failures} forward allocation failures");
         Assert.Equal(0, hindered.InjectedForwardAllocationFailures);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PrefillKeepsLearnedComputeBoundForOnlyTheLiveRequest(bool retain)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture("dense");
+        using var model = Create(path);
+        using var control = Create(path);
+        IUnifiedBatchModel unified = model, expected = control;
+        foreach (string id in new[] { "a", "b" })
+        {
+            unified.EnsureSequenceSlot(id, 2048);
+            expected.EnsureSequenceSlot(id, 2048);
+        }
+
+        var attempts = new List<string>();
+        int failures = 2;
+        model.ForwardAllocationFailureForTests = (ids, rows) =>
+        {
+            attempts.Add(string.Join(",", ids.Select((id, s) => $"{id}:{rows[s]}")));
+            if (failures == 0 || ids.Count != 1 || ids[0] != "a" || rows[0] != 512) return false;
+            failures--;
+            return true;
+        };
+        int[] a = Enumerable.Range(0, 512).Select(i => 8 + i % 31).ToArray();
+        int[] b = Enumerable.Range(0, 512).Select(i => 48 + i % 37).ToArray();
+        var actual = new float[1][];
+        var reference = new float[1][];
+        Assert.True(unified.TryForwardUnified(["a"], [a], [0], actual));
+        Assert.True(expected.TryForwardUnified(["a"], [a[..256]], [0], reference));
+        Assert.True(expected.TryForwardUnified(["a"], [a[256..]], [256], reference));
+        Assert.Equal(reference[0], actual[0]);
+        Assert.Equal(new[] { "a:512", "a:512", "a:256", "a:256" }, attempts);
+        attempts.Clear();
+
+        var mixed = new float[2][];
+        var mixedReference = new float[2][];
+        Assert.True(unified.TryForwardUnified(["a", "b"], [a, b], [512, 0], mixed));
+        Assert.True(expected.TryForwardUnified(["a", "b"], [a[..256], b], [512, 0], mixedReference));
+        Assert.True(expected.TryForwardUnified(["a"], [a[256..]], [768], reference));
+        Assert.Equal(reference[0], mixed[0]);
+        Assert.Equal(mixedReference[1], mixed[1]);
+        Assert.Equal(new[] { "a:256,b:512", "a:256" }, attempts);
+        attempts.Clear();
+
+        if (retain)
+        {
+            Assert.True(model.RetainSequenceCacheAs("a", "kept-a"));
+            Assert.True(model.TryRebindRetainedCache("kept-a", "a"));
+        }
+        else
+        {
+            unified.ReleaseSequenceState("a");
+            unified.EnsureSequenceSlot("a", 2048);
+        }
+        Assert.True(unified.TryForwardUnified(["a"], [a], [retain ? 1024 : 0], actual));
+        Assert.Equal(new[] { "a:512" }, attempts);
     }
 
     /// <summary>The NextN layer's draft chains of several requests run as one draft-layer forward a step over their slots
@@ -2747,18 +3004,75 @@ public sealed class Qwen35RuntimeTests : IDisposable
         using var model = Create(Fixture("dense"), backend: backend);
         const long gb = 1L << 30;
         const int device = 1 << 20;
-        model.DeviceMemoryProbe = () => (8 * gb, 64 * gb);   // 2 GB headroom
+        model.DeviceMemoryProbe = () => (8 * gb, 64 * gb);   // 2 GB headroom (1.33 GB on CUDA, SlotHeadroom)
         model.ReservationDeviceForTests = (backend, device);
         var unified = (IUnifiedBatchModel)model;
         Assert.Equal(0, unified.EnsureSequenceSlot("lone", 64));
         Assert.Equal(0, model.DeviceSlotDeficitBytes);
-        using (GpuMemoryBudget.Reserve(backend, device, "a vision tower", 7 * gb))
+        using (GpuMemoryBudget.Reserve(backend, device, "a vision tower", 7 * gb + 900 * (gb >> 10)))
         {
             Assert.True(model.DeviceSlotDeficitBytes >= gb, "the claim is what the device lacks of its headroom");
             Assert.Throws<TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException>(() => unified.EnsureSequenceSlot("second", 64));
         }
         Assert.Equal(0, model.DeviceSlotDeficitBytes);
         Assert.Equal(0, unified.EnsureSequenceSlot("second", 64));
+    }
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("dense")]
+    [InlineData("dense-nextn")]
+    public void AnEmptyPooledReservationPrimesItsNewKvBeforeTheFirstGraph(string variant)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        using var model = Create(Fixture(variant), backend: BackendType.GgmlCuda);
+        var unified = (IUnifiedBatchModel)model;
+        var rows = new float[1][];
+        Assert.Equal(0, unified.EnsureSequenceSlot("warm", 64));
+        Assert.True(unified.TryForwardUnified(["warm"], [new[] { 61, 62 }], [0], rows));
+        var recurrent = model.SlotStatesForTests("warm");
+        Assert.True(model.SlotCapacityForTests("warm") < 2048);
+        model.OnSequenceReleased("warm");
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+
+        Assert.Equal(0, unified.EnsureSequenceSlot("grown", 2048));
+        Assert.Equal(2048, model.SlotCapacityForTests("grown"));
+        Assert.Same(recurrent, model.SlotStatesForTests("grown"));
+        Tensor[][] caches = model.SlotCachesForTests("grown");
+        int layers = model.Config.NumLayers;
+        Tensor[] keys = caches.Take(layers).Where(entry => entry != null).SelectMany(entry => entry)
+            .Where(tensor => tensor != null).ToArray();
+        Assert.NotEmpty(keys);
+        foreach (Tensor key in keys)
+            Assert.Equal(key.Storage.ByteLength, MirrorBytes(key));
+        bool follows = variant == "dense-nextn";
+        Tensor draft = follows ? Assert.Single(caches[layers]) : null;
+        if (follows) Assert.Equal(0, MirrorBytes(draft));
+
+        int[][] prompt = [Enumerable.Range(71, 20).ToArray()];
+        (int[] logits, int[] draftLogits) grown = Forward("grown");
+        if (follows) Assert.Equal(draft.Storage.ByteLength, MirrorBytes(draft));
+        Assert.Equal(0, unified.EnsureSequenceSlot("fresh", 2048));
+        (int[] logits, int[] draftLogits) fresh = Forward("fresh");
+        Assert.Equal(grown.logits, fresh.logits);
+        Assert.Equal(grown.draftLogits, fresh.draftLogits);
+
+        (int[] logits, int[] draftLogits) Forward(string id)
+        {
+            if (follows) model.FollowPlainPrompt(id, prompt[0].Length);
+            Assert.True(unified.TryForwardUnified([id], prompt, [0], rows));
+            int[] logits = rows[0].Select(BitConverter.SingleToInt32Bits).ToArray();
+            if (!follows) return (logits, Array.Empty<int>());
+            using var scope = model.BeginBatchedSpeculation();
+            model.BindDraftState(id);
+            var carry = new float[model.SpecFeatureSize];
+            Assert.True(model.TryTakeHeldCarry(prompt[0].Length, carry));
+            var draftLogits = new float[model.Config.VocabSize];
+            model.DraftStep(ArgMax(rows[0]), carry, prompt[0].Length, draftLogits, new float[carry.Length]);
+            return (logits, draftLogits.Select(BitConverter.SingleToInt32Bits).ToArray());
+        }
+
+        static long MirrorBytes(Tensor cache)
+            => TensorSharp.GGML.GgmlBasicOps.CachedBufferBytes(TensorComputePrimitives.GetStoragePointer(cache));
     }
 
     /// <summary>A slot whose rows a graph left on the device grows there (new caches zero-filled on the device, the rows
@@ -2862,6 +3176,256 @@ public sealed class Qwen35RuntimeTests : IDisposable
             double rel = RelL2(rows[0], expected[i]);
             Assert.True(rel <= 1e-5, $"row {i} of the continuation: relL2 {rel:E2}");
         }
+    }
+
+    /// <summary>NVFP4 experts' per-expert outer scales ("&lt;stack&gt;.scale" vectors, llama.cpp's conversion of a ModelOpt
+    /// checkpoint's weight_scale_2) apply: the gate's to its product before the activation, the up's and the down's through
+    /// the route's weight. With power-of-two scales, a model carrying them as sidecars answers as the same model with them
+    /// folded into its stacks (exactly), and not as the model without them. Before, the shared runtime read the vectors and
+    /// left them unapplied: Qwen4-35B-A3B's NVFP4 checkpoint would have run with every expert at the wrong magnitude.</summary>
+    [Fact]
+    public void RoutedExpertScaleSidecarsApplyOnCpu() => AssertRoutedExpertScaleSidecarsApply(BackendType.Cpu);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData(BackendType.GgmlCpu)]
+    public void RoutedExpertScaleSidecarsApplyOnGgmlCpu(BackendType backend) => AssertRoutedExpertScaleSidecarsApply(backend);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(BackendType.GgmlMetal)]
+    public void RoutedExpertScaleSidecarsApplyOnMetal(BackendType backend) => AssertRoutedExpertScaleSidecarsApply(backend);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(BackendType.GgmlCuda)]
+    public void RoutedExpertScaleSidecarsApplyOnCuda(BackendType backend) => AssertRoutedExpertScaleSidecarsApply(backend);
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void HostExpertScaleSidecarsApplyToPrefillAndDecode(bool tiered, bool nvfp4)
+    {
+        BackendType backend = TestGates.PinnedGgmlBackend;
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using var q8Prompt = Nvfp4PromptActivationsConfig.ForCurrentFlowInTests(Nvfp4PromptActivations.Q8);
+        static float Scale(string stack, int e) => stack switch
+        {
+            "ffn_gate_exps" => e % 2 == 0 ? 0.125f : 2f,
+            "ffn_up_exps" => e % 2 == 0 ? 0.5f : 2f,
+            _ => e % 3 == 0 ? 0.25f : 2f,
+        };
+        string path = new Qwen35MoeSyntheticModelBuilder
+        {
+            Layers = 4, UniformWeightType = SyntheticGguf.GgmlType.BF16, ExpertScale = Scale,
+            ExpertWeightType = nvfp4 ? SyntheticGguf.GgmlType.NVFP4 : null,
+        }.Write(Path.Combine(_dir, "offload-nvfp4-sidecars.gguf"));
+        int[] prompt = Enumerable.Range(0, 160).Select(i => 3 + (i * 11) % 200).ToArray();
+        List<float[]> Run(Qwen35RuntimeModel model) => new()
+        {
+            (float[])model.ForwardRefill(prompt).Clone(),
+            (float[])model.Forward(new[] { 7 }).Clone(),
+            (float[])model.Forward(new[] { 19 }).Clone(),
+        };
+        List<float[]> resident;
+        using (var model = Create(path, backend: backend)) resident = Run(model);
+
+        MoeCpuOffloadConfig.SetAllLayers();
+        using var offloaded = Create(path, backend: backend);
+        if (tiered)
+            Assert.True(offloaded.RegisterExpertTiersForTests(8, 0) > 0);
+        long hotBefore = TensorSharp.GGML.GgmlBasicOps.MoeOffloadCounters()[0];
+        List<float[]> actual = Run(offloaded);
+        if (tiered)
+            Assert.True(TensorSharp.GGML.GgmlBasicOps.MoeOffloadCounters()[0] > hotBefore);
+        for (int i = 0; i < actual.Count; i++)
+        {
+            double error = RelL2(actual[i], resident[i]);
+            Assert.True(error < 2e-2, $"{backend}, tiered={tiered}, NVFP4={nvfp4}, row {i}: relL2 {error:E2}");
+        }
+    }
+
+    private void AssertRoutedExpertScaleSidecarsApply(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        static float Scale(string stack, int e) => stack switch
+        {
+            "ffn_gate_exps" => (e % 3) switch { 0 => 0.5f, 1 => 2f, _ => 4f },
+            "ffn_up_exps" => e % 2 == 0 ? 0.25f : 2f,
+            _ => (e % 4) switch { 0 => 1f, 1 => 0.5f, 2 => 2f, _ => 8f },
+        };
+        string scaled = new Qwen35MoeSyntheticModelBuilder { Layers = 4, UniformWeightType = SyntheticGguf.GgmlType.BF16, ExpertScale = Scale }
+            .Write(Path.Combine(_dir, "q35-moe-scaled.gguf"));
+        string folded = new Qwen35MoeSyntheticModelBuilder
+        {
+            Layers = 4, UniformWeightType = SyntheticGguf.GgmlType.BF16, ExpertScale = Scale, FoldExpertScales = true,
+        }.Write(Path.Combine(_dir, "q35-moe-folded.gguf"));
+        string plain = new Qwen35MoeSyntheticModelBuilder { Layers = 4, UniformWeightType = SyntheticGguf.GgmlType.BF16 }
+            .Write(Path.Combine(_dir, "q35-moe-unscaled.gguf"));
+        int[] prompt = Enumerable.Range(0, 23).Select(i => 3 + (i * 11) % 200).ToArray();
+        float[] Logits(string path)
+        {
+            using var model = Create(path, backend: backend);
+            var unified = (IUnifiedBatchModel)model;
+            unified.EnsureSequenceSlot("a", 64);
+            var rows = new float[1][];
+            Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { prompt }, new[] { 0 }, rows));
+            float[] last = (float[])rows[0].Clone();
+            Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { new[] { 7 } }, new[] { prompt.Length }, rows));
+            return last.Concat(rows[0]).ToArray();
+        }
+        float[] withSidecars = Logits(scaled), withFolded = Logits(folded), without = Logits(plain);
+        double sameModel = RelL2(withSidecars, withFolded), otherModel = RelL2(withSidecars, without);
+        // Powers of two: the folded stacks' products are the sidecar model's exact multiples, so a backend running both
+        // with the same kernels agrees to rounding. ggml-cuda does not: it runs the folded model's gate, up and GLU as one
+        // kernel, and the sidecar model's apart (its scale fusion takes NVFP4 and F8 stacks only), at BF16 activations.
+        double bound = backend == BackendType.GgmlCuda ? Math.Min(1e-2, otherModel / 20) : 1e-5;
+        Assert.True(sameModel <= bound, $"{backend}: sidecar scales against the folded stacks: relL2 {sameModel:E2} (bound {bound:E2})");
+        Assert.True(otherModel > 1e-2, $"{backend}: the scales must change the answer (relL2 {otherModel:E2} against no scales)");
+    }
+
+    /// <summary>A decode step of several sequences, a row each, as the batched regions (GraphFusion.DeltaNetDecodeConvs,
+    /// GraphFusion.DeltaNetDecodeScans): every row's logits are the per-sequence form's. On ggml_cuda the regions run as two
+    /// kernels a layer (tsg_cuda_gdn_batch.cu, the windows and states advanced in place); on ggml-cpu, forced, as their ops
+    /// (the managed CPU backend does not step sequences together this way). Each sequence is prefilled alone, then all of them decode together for a few steps (fixed tokens, so a near-tie
+    /// cannot steer the two runs apart). Packed: the in-projection one product; else its four blocks quantized apart, four
+    /// products (Qwen4-35B-A3B's GGUFs).</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(BackendType.GgmlCuda, true)]
+    [InlineData(BackendType.GgmlCuda, false)]
+    public void BatchedDecodeRegionsMatchPerSequenceOnCuda(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData(BackendType.GgmlCpu, true)]
+    [InlineData(BackendType.GgmlCpu, false)]
+    public void BatchedDecodeRegionOpsMatchPerSequenceOnGgmlCpu(BackendType backend, bool packed) => AssertBatchedDecodeRegions(backend, packed);
+
+    /// <summary>Hold the batch width and projections fixed while comparing the packed and ordinary batched CUDA
+    /// convolution and recurrence. Run with TS_GGML_CUDA_GDN_PACKED_DECODE=1 to exercise the packed kernels.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PackedDecodeRegionsMatchOrdinaryBatchedCuda(bool packed)
+        => AssertBatchedDecodeRegions(BackendType.GgmlCuda, packed, comparePackedKernels: true);
+
+    private void AssertBatchedDecodeRegions(BackendType backend, bool packed, bool comparePackedKernels = false)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        // Four value heads on two key heads (value head h reads key head h mod 2), as the 35B-A3B's 32 on 16.
+        string path = new Qwen35DenseSyntheticModelBuilder
+        {
+            Layers = 4, SsmVHeads = 4, UntiedOutput = true, GateProjectionType = packed ? null : SyntheticGguf.GgmlType.F32,
+            Transform = comparePackedKernels ? static (name, values) =>
+            {
+                if (!name.EndsWith(".ssm_conv1d.weight", StringComparison.Ordinal)) return null;
+                // Keep the projection types while making Q/K small enough for the L2 epsilon to affect the result.
+                const int qkTaps = 2 * Qwen35DenseSyntheticModelBuilder.SsmKHeads * Qwen35DenseSyntheticModelBuilder.SsmHeadDim
+                    * Qwen35DenseSyntheticModelBuilder.SsmConv;
+                for (int i = 0; i < qkTaps; i++) values[i] *= 0.001f;
+                return values;
+            } : null,
+        }.Write(Path.Combine(_dir, packed ? "q35-batched-decode.gguf" : "q35-batched-decode-mixed.gguf"));
+        const int sequences = 5, steps = 4;
+        List<float[]> Run(bool batched, bool packDecode, out long served, out long packedServed)
+        {
+            using var model = Create(path, backend: backend);
+            // The GGML executor is the backend's, shared by every model: the run's own count is the difference.
+            var ggml = model.GraphExecutorForTests as TensorSharp.GGML.GgmlGraphExecutor;
+            long before = ggml?.DeltaNetDecodeRegionsServed ?? 0;
+            long packedBefore = ggml?.PackedDeltaNetDecodeRegionsServed ?? 0;
+            model.BatchedDecodeRegionsDisabledForTests = !batched;
+            model.BatchedDecodeRegionsForcedForTests = batched && backend != BackendType.GgmlCuda;
+            model.PackedDecodeRegionsDisabledForTests = !packDecode;
+            var unified = (IUnifiedBatchModel)model;
+            var ids = Enumerable.Range(0, sequences).Select(i => $"s{i}").ToArray();
+            var length = new int[sequences];
+            var rows = new List<float[]>();
+            var one = new float[1][];
+            for (int i = 0; i < sequences; i++)
+            {
+                unified.EnsureSequenceSlot(ids[i], 64);
+                int[] prompt = Enumerable.Range(0, 5 + 3 * i).Select(t => 3 + (t * 31 + i * 17) % 240).ToArray();
+                Assert.True(unified.TryForwardUnified(new[] { ids[i] }, new[] { prompt }, new[] { 0 }, one));
+                rows.Add((float[])one[0].Clone());
+                length[i] = prompt.Length;
+            }
+            var all = new float[sequences][];
+            for (int t = 0; t < steps; t++)
+            {
+                int[][] tokens = Enumerable.Range(0, sequences).Select(i => new[] { 3 + (t * 13 + i * 7) % 240 }).ToArray();
+                Assert.True(unified.TryForwardUnified(ids, tokens, (int[])length.Clone(), all));
+                for (int i = 0; i < sequences; i++)
+                {
+                    rows.Add((float[])all[i].Clone());
+                    length[i]++;
+                }
+            }
+            served = (ggml?.DeltaNetDecodeRegionsServed ?? 0) - before;
+            packedServed = (ggml?.PackedDeltaNetDecodeRegionsServed ?? 0) - packedBefore;
+            Assert.Equal(batched, model.BatchedDecodeLayersForTests > 0);   // the batched form was emitted (or not), every backend
+            foreach (string id in ids) model.OnSequenceReleased(id);
+            return rows;
+        }
+        List<float[]> together = Run(true, true, out long served, out long packedServed);
+        List<float[]> control = Run(comparePackedKernels, false, out long servedControl, out long packedControl);
+        Assert.Equal(control.Count, together.Count);
+        double worst = 0;
+        for (int r = 0; r < control.Count; r++) worst = Math.Max(worst, RelL2(together[r], control[r]));
+        _output.WriteLine($"{backend}: {together.Count} rows, worst relL2 {worst:E2}, served {served} ({packedServed} packed), control {servedControl}");
+        Assert.True(worst <= 1e-5, $"{backend}: batched decode against {(comparePackedKernels ? "ordinary batched decode" : "each sequence's own")}: relL2 {worst:E2}");
+        Assert.Equal(0, packedControl);
+        if (comparePackedKernels)
+        {
+            Assert.Equal(served, servedControl);
+            Assert.Equal(Environment.GetEnvironmentVariable("TS_GGML_CUDA_GDN_PACKED_DECODE") == "1" ? served : 0, packedServed);
+        }
+        else Assert.Equal(0, servedControl);
+        // Each delta-net layer's convolutions and scans (three of the four layers), in every plan compiled.
+        if (backend == BackendType.GgmlCuda) Assert.True(served >= 2 * 3 && served % 2 == 0, $"batched delta-net regions served: {served}");
+        else Assert.Equal(0, served);
+    }
+
+    /// <summary>A pooled slot whose device copies stand costs the device nothing, so a new request takes it without asking; one
+    /// whose copies a shortage dropped uploads them again on its next graph, so a new request takes it only when the device
+    /// has a new slot's room, else it waits (<see cref="TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException"/>).
+    /// Taken unchecked, such slots filled a 24 GB GPU: eight new Qwen4-35B-A3B requests after a 16K-token prompt found no
+    /// memory for their first step (1.7 s to the first token), and a later wave aborted the process inside ggml-cuda.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(BackendType.GgmlCuda)]
+    public void PooledSlotsWithDroppedCopiesWaitForDeviceMemoryOnCuda(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using var model = Create(Fixture("dense"), backend: backend);
+        const long gb = 1L << 30;
+        (long Free, long Total)? memory = (64 * gb, 64 * gb);
+        model.DeviceMemoryProbe = () => memory;
+        var unified = (IUnifiedBatchModel)model;
+        var logits = new float[1][];
+        unified.EnsureSequenceSlot("a", 64);
+        Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { new[] { 5, 6, 7 } }, new[] { 0 }, logits));
+        unified.EnsureSequenceSlot("b", 64);
+        Assert.True(unified.TryForwardUnified(new[] { "b" }, new[] { new[] { 8, 9 } }, new[] { 0 }, logits));
+        model.OnSequenceReleased("b");
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+
+        memory = (1, 64 * gb);
+        Assert.Equal(0, unified.EnsureSequenceSlot("c", 64));   // its copies stand: taken without asking
+        Assert.Equal(0, model.SlotPoolForTests.Pooled);
+        memory = (64 * gb, 64 * gb);
+        Assert.True(unified.TryForwardUnified(new[] { "c" }, new[] { new[] { 10, 11 } }, new[] { 0 }, logits));
+        model.OnSequenceReleased("c");
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+
+        memory = (1, 64 * gb);
+        Assert.True(model.DeviceSlotDeficitBytes > 0, "the shortage drops the idle slots' device copies, the pooled one's too");
+        Assert.Throws<TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException>(() => unified.EnsureSequenceSlot("d", 64));
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+        Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { new[] { 12 } }, new[] { 3 }, logits),
+            "the running request is untouched by the refusal");
+
+        memory = (64 * gb, 64 * gb);
+        Assert.Equal(0, unified.EnsureSequenceSlot("d", 64));
+        Assert.Equal(0, model.SlotPoolForTests.Pooled);
+        Assert.True(unified.TryForwardUnified(new[] { "d" }, new[] { new[] { 13, 14 } }, new[] { 0 }, logits));
     }
 
     /// <summary>The unified step times its host parts as the batched decode does

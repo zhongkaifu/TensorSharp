@@ -19,6 +19,29 @@ current kernels for the local GPU. Verify that the loaded module includes the
 new entry point and supports the tested GPU; falling back to an older module
 does not validate fusion. The report hashes copied PTX files and assemblies.
 
+## Fixed verification replay
+
+Use `--verify-widths 1,3,5` for teacher-forced target verification on the
+unified runtime. The probe advances the same committed token in each window
+and keeps the measured greedy-ID forward separate from the continuation-logits
+check. `--verify-keep 0` cycles through keeping one row, half, and all rows. Pass
+`--draft-model` to include the target's usual DFlash ring writes. The probe
+does not generate drafts. Compare proposal, prediction and continuation hashes
+from two fresh processes before attributing timing gains to execution.
+
+```text
+--backend ggml_cuda --model target.gguf --verify-prompt-file prompt.txt
+--verify-widths 1,3,5 --prefill-tokens 65559 --max-context 65920
+--verify-warm-steps 8 --verify-steps 64 --output artifacts/verify.json
+```
+
+On single-device GGML CUDA, compare `TS_Q4E_CUDA_REPLAY_VERIFY_PREFIX=0` and
+`1` with `--verify-widths 16 --verify-keep 0` to measure Qwen4's compact
+recurrent-state policy. It holds scan inputs and recomputes the accepted
+prefix during commit. Compare `commit_ms` as well as `verify_ms`. When
+available, `cuda_used_bytes_after_windows` is one device-wide sample after
+the last window. Run on an idle GPU to compare this value.
+
 ## Optimization switches and coverage
 
 The switch is read once per process; start a new process for each arm.

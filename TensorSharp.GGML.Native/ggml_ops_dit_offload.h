@@ -71,11 +71,44 @@ namespace tsg
 //   H3_FUSED_SCALED_RESIDUAL base, mm, bias, scale -> base + (mm + bias) * scale
 //   H3_FUSED_MODULATE   x, norm weight, mods -> RMSNorm(x)*w modulated per segment
 //   H3_FUSED_RESIDUAL   base, mm, bias, delta, mods -> base + (delta+(mm+bias))*gate
-// TS_H3_FUSED=0 builds the unfused graph.
+//   H3_FUSED_SEG_MODULATE  n, mods -> (n + n*scale) + shift per segment, n being ggml's RMSNorm(x)*w (a = shift, b = scale)
+//   H3_FUSED_SEG_RESIDUAL  base, mods, u -> base + u*gate per segment, u being the update ggml's ops made (a = gate)
+// TS_H3_FUSED=0 builds the unfused graph. The two SEG kinds are the ops of GraphDitRegions' AdaLnModulate and GatedResidual
+// bit for bit, each multiply and add rounded on its own (ggml_ops_graph_builder.cpp try_lower_dit_segments); they run on
+// ggml_cuda (tsg_cuda_h3_fused.cu) and ggml_metal (tsg_metal_dit_segments.mm), for any number of segments up to
+// kH3SegmentNodeMax.
 // ---------------------------------------------------------------------------
 enum H3FusedKind : std::int32_t { H3_FUSED_NONE = 0, H3_FUSED_ATTENTION = 1, H3_FUSED_MODULATE = 2, H3_FUSED_RESIDUAL = 3,
                                    H3_FUSED_LORA_GEMM = 4, H3_FUSED_F16_GEMM = 5, H3_FUSED_SCALED_RESIDUAL = 6,
-                                   H3_FUSED_LORA_KCAT = 7 };
+                                   H3_FUSED_LORA_KCAT = 7, H3_FUSED_SEG_MODULATE = 8, H3_FUSED_SEG_RESIDUAL = 9 };
+
+// The segments a SEG node's table may hold (an edit's packed sequence: a text run a picture block and a run between them,
+// the references, the target). The kernels take them by value.
+constexpr int kH3SegmentNodeMax = 64;
+
+// A segment table's rows {start, end, column, 0} with each run of neighbours that share a column made one (the same column
+// for every row, so the same values): the rows the SEG kernels look a row's column up in. `out` holds 4 * n ints. Returns
+// the rows written.
+inline int h3_merge_segments(const std::int32_t* in, int n, std::int32_t* out)
+{
+    int m = 0;
+    for (int i = 0; i < n; i++)
+    {
+        const std::int32_t start = in[4 * i], end = in[4 * i + 1], col = in[4 * i + 2];
+        if (end <= start) continue;
+        if (m > 0 && out[4 * (m - 1) + 2] == col && out[4 * (m - 1) + 1] == start)
+        {
+            out[4 * (m - 1) + 1] = end;
+            continue;
+        }
+        out[4 * m] = start;
+        out[4 * m + 1] = end;
+        out[4 * m + 2] = col;
+        out[4 * m + 3] = 0;
+        m++;
+    }
+    return m;
+}
 
 struct H3FusedParams
 {
@@ -91,6 +124,11 @@ static_assert(kH3FusedParamsOffset + sizeof(H3FusedParams) <= GGML_MAX_OP_PARAMS
 
 // The parameters of a fused node (kind H3_FUSED_NONE for any other node).
 H3FusedParams h3_fused_params(const ggml_tensor* node);
+
+inline bool h3_segment_kind(std::int32_t kind) { return kind == H3_FUSED_SEG_MODULATE || kind == H3_FUSED_SEG_RESIDUAL; }
+
+// Whether the graph holds a SEG node.
+bool h3_has_segment_nodes(ggml_cgraph* graph);
 
 // A fused node of ne0 x ne1 F32 over `srcs` (null entries allowed); see above.
 ggml_tensor* h3_fused_node(ggml_context* ctx, std::int64_t ne0, std::int64_t ne1,
@@ -111,21 +149,40 @@ bool h3_f32_products_enabled();
 bool h3_cublas_matmul_enabled();
 std::int64_t h3_cublas_min_rows();
 
-// Whether a DiT projection being built will run on cuBLAS BF16 (it then needs no q8_1 overflow guard).
+// Whether a DiT projection being built will run on cuBLAS BF16 or, with --diffusion-products int8, on the int8 route
+// (it then needs no q8_1 overflow guard; int8 takes Q6_K weights too).
 bool h3_q4k_gemm_takes(const ggml_tensor* w, const ggml_tensor* x);
 
-// Whether a projection with LoRA parts runs them unmerged in its cuBLAS BF16 GEMM (H3_FUSED_LORA_KCAT): a Q4_K, Q6_K or
-// BF16 w on the BF16 route (sm_80+, TS_H3_CUBLAS_MATMUL not 0, at least h3_cublas_min_rows rows, not TS_H3_CUDA_F32_PRODUCTS)
-// while the int8 and FP8 DiT routes are off (a LoraLinear then runs its unmerged ops beside those routes' base products).
+// Whether a projection with LoRA parts runs them unmerged in its own GEMM (H3_FUSED_LORA_KCAT): a Q4_K, Q6_K or BF16 w on
+// the BF16 route or, with --diffusion-products int8, in the int8 kernel (sm_80+, TS_H3_CUBLAS_MATMUL not 0, at least
+// h3_cublas_min_rows rows, not TS_H3_CUDA_F32_PRODUCTS), while the FP8 DiT route and TS_H3_INT8_GEMM=lt are off (a LoraLinear
+// then runs its unmerged ops beside those routes' base products).
 bool h3_lora_kcat_takes(const ggml_tensor* w, const ggml_tensor* x);
+
+// Whether a SwiGLU MLP of Q4_K / Q6_K weights (fc1 `gu`, fc2 `down`) over x runs as fc1's int8 product and an fc2 that
+// applies the SwiGLU as it rounds its input (H3_FUSED_F16_GEMM over a quantized weight): --diffusion-products int8 on
+// ggml_cuda's wide route, x wide enough.
+bool h3_int8_swiglu_ffn_takes(const ggml_tensor* gu, const ggml_tensor* down, const ggml_tensor* x);
 
 // The products of `graph` an int8 GEMM may leave as int32 sums for their one fused reader.
 std::unordered_set<const ggml_tensor*> h3_deferrable(ggml_cgraph* graph);
 #endif
 
+// The wide routes a program's family measured (GgmlWideTokenRoutes, registered for its profile); a program without them
+// takes MiniMax-H3's: Q4_K and BF16 products of at least h3_cublas_min_rows() rows on cuBLAS BF16, cuDNN for contiguous
+// queries.
+struct DitWideRoutes
+{
+    std::int64_t min_rows = 0;      // products take cuBLAS BF16 from this many rows (0: h3_cublas_min_rows())
+    bool q6k = false;               // Q6_K weights take it as well as Q4_K (tsg_cuda_q6k_gemm_bf16)
+    bool strided_attention = false; // cuDNN also takes a query that is a strided view (cudnn_sdpa_node_wants)
+    bool float_weights_on_ggml = false;   // BF16 weights keep ggml's products
+};
+
 // Runs `graph` with the DiT offload: cuDNN attention wherever it takes a node, the fused nodes, and with
-// `wide_token_products` the cuBLAS/int8 weight products (and TS_H3_CUDA_F32_PRODUCTS' F32 ones); when nothing is
-// offloaded, the graph as it is (profiled under TS_GGML_NODE_PROFILE). Fails a run that left an int8 product
-// unscaled and never read. Synchronous.
-ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, const char* tag, bool wide_token_products);
+// `wide_token_products` the cuBLAS/int8 weight products (and TS_H3_CUDA_F32_PRODUCTS' F32 ones) on `routes` (null:
+// MiniMax-H3's); when nothing is offloaded, the graph as it is (profiled under TS_GGML_NODE_PROFILE). Fails a run that
+// left an int8 product unscaled and never read. Synchronous.
+ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, const char* tag, bool wide_token_products,
+                                const DitWideRoutes* routes = nullptr);
 } // namespace tsg

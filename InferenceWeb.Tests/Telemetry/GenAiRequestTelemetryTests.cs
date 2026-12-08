@@ -88,6 +88,30 @@ public sealed class GenAiRequestTelemetryTests : IDisposable
     private static string NewModel() => "test-model-" + Guid.NewGuid().ToString("N")[..8];
 
     [Fact]
+    public void FloatSamplingValuesGoOnTheSpanAsTheyWereWritten()
+    {
+        string model = NewModel();
+        using (var telemetry = GenAiRequestTelemetry.Start(TelemetryAttributes.OperationChat, model, "ggml_cuda"))
+            telemetry.SetSampling(512, 0.7f, 0.8f, 20, 1);
+
+        var chat = Assert.Single(_stopped, a => a.DisplayName == $"chat {model}");
+        // Widened, 0.7f is 0.699999988079071 and 0.8f 0.800000011920929.
+        Assert.Equal(0.7, chat.GetTagItem(TelemetryAttributes.GenAiRequestTemperature));
+        Assert.Equal(0.8, chat.GetTagItem(TelemetryAttributes.GenAiRequestTopP));
+        Assert.Equal(20, chat.GetTagItem(TelemetryAttributes.GenAiRequestTopK));
+        Assert.Equal(1L, chat.GetTagItem(TelemetryAttributes.GenAiRequestSeed));
+    }
+
+    [Theory]
+    [InlineData(0.7f, 0.7)]
+    [InlineData(1f, 1.0)]
+    [InlineData(0f, 0.0)]
+    [InlineData(0.95f, 0.95)]
+    [InlineData(0.123456789f, 0.12345679)]
+    public void AsWrittenIsTheFloatsShortestDecimal(float value, double expected) =>
+        Assert.Equal(expected, GenAiRequestTelemetry.AsWritten(value));
+
+    [Fact]
     public void ACompletedChatHasItsSpanPhasesUsageAndMetrics()
     {
         string model = NewModel();
@@ -141,6 +165,103 @@ public sealed class GenAiRequestTelemetryTests : IDisposable
         Assert.Equal(120, tokens.Single(t => Equals(t.Tags[TelemetryAttributes.TokenType], "input")).Value);
         Assert.Equal(10, tokens.Single(t => Equals(t.Tags[TelemetryAttributes.TokenType], "output")).Value);
         Assert.Equal(100, Assert.Single(Measurements(model, "tensorsharp.tokens.cache_read")).Value);
+    }
+
+    [Fact]
+    public void AReplyThatReasonedHasItsReasoningAndAnswerUnderDecode()
+    {
+        string model = NewModel();
+        DateTime first, closed, end;
+        using (var telemetry = GenAiRequestTelemetry.Start(TelemetryAttributes.OperationChat, model, "ggml_cuda"))
+        {
+            DateTime scheduled = telemetry.StartedAtUtc.AddMilliseconds(10);
+            first = scheduled.AddMilliseconds(100);
+            closed = first.AddMilliseconds(600);
+            end = closed.AddMilliseconds(200);
+            telemetry.RecordEnginePhases(scheduled, scheduled, first, end);
+            telemetry.RecordUsage(inputTokens: 50, outputTokens: 40, cachedTokens: 0, "stop", first, end);
+            telemetry.RecordReasoning(requested: true, reasoningTokens: 30, outputTokens: 40,
+                TelemetryAttributes.ReasoningClosedByBudget, tokenLimit: 28, first, closed, end);
+        }
+
+        var chat = Assert.Single(_stopped, a => a.DisplayName == $"chat {model}");
+        Assert.Equal(true, chat.GetTagItem(TelemetryAttributes.ReasoningRequested));
+        Assert.Equal(30, chat.GetTagItem(TelemetryAttributes.GenAiUsageReasoningOutputTokens));
+        Assert.Equal("budget", chat.GetTagItem(TelemetryAttributes.ReasoningClosedBy));
+        Assert.Equal(28, chat.GetTagItem(TelemetryAttributes.ReasoningTokenLimit));
+        Assert.Equal(600.0, (double)chat.GetTagItem(TelemetryAttributes.ReasoningDurationMs)!, 1);
+        Assert.Equal((closed - chat.StartTimeUtc).TotalMilliseconds,
+            (double)chat.GetTagItem(TelemetryAttributes.TimeToAnswerMs)!, 0);
+
+        var decode = Assert.Single(_stopped, a => a.ParentSpanId == chat.SpanId && a.DisplayName == "inference.decode");
+        var phases = _stopped.Where(a => a.ParentSpanId == decode.SpanId).ToDictionary(a => a.DisplayName);
+        Assert.Equal(new[] { "inference.answer", "inference.reasoning" }, phases.Keys.OrderBy(k => k));
+        Activity reasoning = phases["inference.reasoning"], answer = phases["inference.answer"];
+        Near(first, reasoning.StartTimeUtc);
+        Near(closed - first, reasoning.Duration);
+        Near(closed, answer.StartTimeUtc);
+        Near(end - closed, answer.Duration);
+        Assert.Equal(30, reasoning.GetTagItem(TelemetryAttributes.GenAiUsageReasoningOutputTokens));
+        Assert.Equal("budget", reasoning.GetTagItem(TelemetryAttributes.ReasoningClosedBy));
+        Assert.Equal(28, reasoning.GetTagItem(TelemetryAttributes.ReasoningTokenLimit));
+        Assert.Equal(10, answer.GetTagItem(TelemetryAttributes.AnswerOutputTokens));
+
+        Assert.Equal(30, Assert.Single(Measurements(model, "tensorsharp.tokens.reasoning")).Value);
+        var requests = Assert.Single(Measurements(model, "tensorsharp.reasoning.requests"));
+        Assert.Equal("budget", requests.Tags[TelemetryAttributes.ReasoningClosedBy]);
+        var duration = Assert.Single(Measurements(model, "tensorsharp.reasoning.duration"));
+        Assert.Equal(0.6, duration.Value, 3);
+        Assert.Equal("budget", duration.Tags[TelemetryAttributes.ReasoningClosedBy]);
+    }
+
+    [Fact]
+    public void ReasoningStillOpenAtTheEndRunsToTheEndWithNoAnswerPhase()
+    {
+        string model = NewModel();
+        DateTime first, end;
+        using (var telemetry = GenAiRequestTelemetry.Start(TelemetryAttributes.OperationChat, model, "ggml_cuda"))
+        {
+            DateTime scheduled = telemetry.StartedAtUtc.AddMilliseconds(10);
+            first = scheduled.AddMilliseconds(100);
+            end = first.AddMilliseconds(500);
+            telemetry.RecordEnginePhases(scheduled, scheduled, first, end);
+            telemetry.RecordReasoning(requested: true, reasoningTokens: 64, outputTokens: 64,
+                TelemetryAttributes.ReasoningClosedByUnclosed, tokenLimit: null, first, endUtc: null, end);
+        }
+
+        var chat = Assert.Single(_stopped, a => a.DisplayName == $"chat {model}");
+        Assert.Equal("unclosed", chat.GetTagItem(TelemetryAttributes.ReasoningClosedBy));
+        Assert.Null(chat.GetTagItem(TelemetryAttributes.TimeToAnswerMs));
+        Assert.Null(chat.GetTagItem(TelemetryAttributes.ReasoningDurationMs));
+        Assert.Null(chat.GetTagItem(TelemetryAttributes.ReasoningTokenLimit));
+        var decode = Assert.Single(_stopped, a => a.ParentSpanId == chat.SpanId && a.DisplayName == "inference.decode");
+        var reasoning = Assert.Single(_stopped, a => a.ParentSpanId == decode.SpanId);
+        Assert.Equal("inference.reasoning", reasoning.DisplayName);
+        Near(end - first, reasoning.Duration);
+        Assert.Equal("unclosed", Assert.Single(Measurements(model, "tensorsharp.reasoning.requests")).Tags[TelemetryAttributes.ReasoningClosedBy]);
+        Assert.Empty(Measurements(model, "tensorsharp.reasoning.duration"));
+    }
+
+    [Fact]
+    public void AReplyThatDidNotReasonRecordsOnlyWhetherReasoningWasAsked()
+    {
+        string model = NewModel();
+        using (var telemetry = GenAiRequestTelemetry.Start(TelemetryAttributes.OperationChat, model, "ggml_cuda"))
+        {
+            DateTime scheduled = telemetry.StartedAtUtc.AddMilliseconds(10);
+            DateTime first = scheduled.AddMilliseconds(100), end = first.AddMilliseconds(100);
+            telemetry.RecordEnginePhases(scheduled, scheduled, first, end);
+            telemetry.RecordReasoning(requested: false, reasoningTokens: 0, outputTokens: 12, null, null, null, null, end);
+        }
+
+        var chat = Assert.Single(_stopped, a => a.DisplayName == $"chat {model}");
+        Assert.Equal(false, chat.GetTagItem(TelemetryAttributes.ReasoningRequested));
+        Assert.Null(chat.GetTagItem(TelemetryAttributes.GenAiUsageReasoningOutputTokens));
+        Assert.Null(chat.GetTagItem(TelemetryAttributes.ReasoningClosedBy));
+        Assert.DoesNotContain(_stopped, a => a.DisplayName is "inference.reasoning" or "inference.answer"
+            && a.TraceId == chat.TraceId);
+        Assert.Empty(Measurements(model, "tensorsharp.tokens.reasoning"));
+        Assert.Empty(Measurements(model, "tensorsharp.reasoning.requests"));
     }
 
     [Fact]

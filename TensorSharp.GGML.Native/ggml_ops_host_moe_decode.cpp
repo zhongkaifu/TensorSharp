@@ -27,8 +27,8 @@
 // vec_dot_type, exactly as ggml's mul_mat does), on a team that is woken once
 // per layer and parks again as soon as the layer is done:
 //
-//   phase 1   gate and up rows of every selected expert, in 64-row chunks
-//   phase 2   per expert: h = silu(gate) * up, quantized for the down rows
+//   phase 1   gate and up rows of every selected expert, in 64-row chunks (up rows only for relu(up)^2)
+//   phase 2   per expert: h = silu(gate) * up (or gelu_tanh(gate) * up, or relu(s up)^2), quantized for the down rows
 //   phase 3   output rows: sum over experts of weight * dot(down row, h)
 //
 // Work is handed out by atomic counters, and the calling thread starts on it
@@ -37,8 +37,11 @@
 //
 // A bounded batch of independent decode rows shares one team dispatch. Each
 // row retains the solo dot products, activation quantization and expert sum
-// order. Unsupported widths, biases, a fused gate_up tensor, another activation
-// or a type without CPU dot traits return false without writing the output.
+// order. A fused [gate | up] stack (Gemma 4: up_data null, 2 n_ff rows an expert, gate
+// first) reads each half as its own matrix; activation 2 is GeGLU (gelu_tanh(gate) * up); activation 3 is
+// Nemotron-H's one projection, relu(s up)^2 (the up stack in the gate slot, no up stack; s each route's up scale).
+// Unsupported widths, biases, another activation or a type without CPU dot traits return
+// false without writing the output.
 // ============================================================================
 
 #include "ggml_ops_internal.h"
@@ -94,7 +97,19 @@ namespace tsg
         struct DecodeJob
         {
             int n_rows = 0, n_used = 0, n_embd = 0, n_ff = 0;
+            int activation = 0;          // 0: silu(gate) * up; 1: GPT-OSS's clamped SwiGLU; 2: gelu_tanh(gate) * up; 3: relu(s up)^2
+            int matrices = 2;            // matrices an expert's phase 1 reads: 1 for activation 3 (its up rows, in the gate slot)
+            float up_scale[kMaxRows * kMaxUsed] = {};   // activation 3: each route's s
+            float gate_scale[kMaxRows * kMaxUsed] = {};
+            float down_scale[kMaxRows * kMaxUsed] = {};
+            bool scaled_swiglu = false;
+            bool scaled_down = false;
             float swiglu_limit = 0.0f;   // HostMoeSegment::swiglu_limit
+            float oai_alpha = 1.702f, oai_limit = 7.0f;   // activation 1
+            // Activation 1 (GPT-OSS): each route's expert bias rows (null: none).
+            const float* gate_b[kMaxRows * kMaxUsed] = {};
+            const float* up_b[kMaxRows * kMaxUsed] = {};
+            const float* down_b[kMaxRows * kMaxUsed] = {};
             const std::uint8_t* gate[kMaxRows * kMaxUsed] = {};
             const std::uint8_t* up[kMaxRows * kMaxUsed] = {};
             const std::uint8_t* down[kMaxRows * kMaxUsed] = {};
@@ -142,9 +157,9 @@ namespace tsg
         {
             const int per = j.chunks_per_matrix;
             const int matrix = j.n_rows == 1 ? c / per : j.matrix_order[c / per];
-            const int e = matrix / 2;
+            const int e = matrix / j.matrices;
             if (j.skip[e]) return;
-            const bool is_up = (matrix & 1) != 0;
+            const bool is_up = j.matrices == 2 && (matrix & 1) != 0;
             const int r0 = (c % per) * kRowsPerChunk;
             const int r1 = std::min(j.n_ff, r0 + kRowsPerChunk);
             const std::uint8_t* base = is_up ? j.up[e] : j.gate[e];
@@ -164,7 +179,30 @@ namespace tsg
             const float* g = j.g + (std::size_t)e * j.n_ff;
             const float* u = j.u + (std::size_t)e * j.n_ff;
             float* h = j.h + (std::size_t)e * j.n_ff;
-            if (j.swiglu_limit > 0.0f)
+            if (j.activation == 1)
+            {
+                // GPT-OSS (ggml_swiglu_oai): the products plus the expert's biases, the gate clamped from above, the up both ways.
+                const float A = j.oai_alpha, L = j.oai_limit;
+                const float* gb = j.gate_b[e];
+                const float* ub = j.up_b[e];
+                for (int i = 0; i < j.n_ff; ++i)
+                {
+                    const float gi = std::min(g[i] + (gb != nullptr ? gb[i] : 0.0f), L);
+                    const float ui = std::min(std::max(u[i] + (ub != nullptr ? ub[i] : 0.0f), -L), L);
+                    h[i] = gi / (1.0f + std::exp(-A * gi)) * (ui + 1.0f);
+                }
+            }
+            else if (j.activation == 3)
+            {
+                // The up product (in the gate slot) times the route's up scale, before the square.
+                const float sc = j.up_scale[e];
+                for (int i = 0; i < j.n_ff; ++i)
+                {
+                    const float v = std::max(g[i] * sc, 0.0f);
+                    h[i] = v * v;
+                }
+            }
+            else if (j.swiglu_limit > 0.0f)
             {
                 const float L = j.swiglu_limit;
                 for (int i = 0; i < j.n_ff; ++i)
@@ -173,6 +211,18 @@ namespace tsg
                     h[i] = gi / (1.0f + std::exp(-gi)) * ui;
                 }
             }
+            else if (j.activation == 2)
+                for (int i = 0; i < j.n_ff; ++i)
+                {
+                    const float gi = g[i];
+                    h[i] = 0.5f * gi * (1.0f + std::tanh(0.7978845608028654f * (gi + 0.044715f * gi * gi * gi))) * u[i];
+                }
+            else if (j.scaled_swiglu)
+                for (int i = 0; i < j.n_ff; ++i)
+                {
+                    const float gi = g[i] * j.gate_scale[e];
+                    h[i] = gi / (1.0f + std::exp(-gi)) * (u[i] * j.up_scale[e]);
+                }
             else
                 for (int i = 0; i < j.n_ff; ++i)
                     h[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
@@ -197,10 +247,14 @@ namespace tsg
                 const std::uint8_t* base = j.down[expert_base + e];
                 const void* hq = j.hq + (std::size_t)(expert_base + e) * j.hq_row;
                 const float w = j.weight[expert_base + e];
+                const float scale = j.down_scale[expert_base + e];
+                const float* db = j.down_b[expert_base + e];
                 for (int r = r0; r < r1; ++r)
                 {
                     float s = 0.0f;
                     j.down_dot(j.n_ff, &s, 0, base + (std::size_t)r * j.down_row, 0, hq, 0, 1);
+                    if (j.scaled_down) s *= scale;
+                    if (db != nullptr) s += db[r];
                     acc[r - r0] += w * s;
                 }
             }
@@ -222,6 +276,10 @@ namespace tsg
             for (int r = r0; r < r1; ++r)
                 j.down_dot(j.n_ff, projected + r, 0,
                     base + (std::size_t)r * j.down_row, 0, hq, 0, 1);
+            if (j.scaled_down)
+                for (int r = r0; r < r1; ++r) projected[r] *= j.down_scale[e];
+            if (const float* db = j.down_b[e])
+                for (int r = r0; r < r1; ++r) projected[r] += db[r];
         }
 
         void phase4_sum_chunk(DecodeJob& j, int c)
@@ -452,8 +510,12 @@ namespace tsg
         constexpr int kMaxPrefetch = 3 * kMaxRows * kMaxUsed;
         const HostMoeSegment& hm = *a.hm;
         if (a.ids == nullptr || a.count <= 0 || hm.num_experts <= 0 || hm.hidden <= 0 || hm.n_ff <= 0) return;
-        const std::size_t gate_stride = ggml_row_size((ggml_type)hm.gate_type, hm.hidden) * (std::size_t)hm.n_ff;
-        const std::size_t up_stride = ggml_row_size((ggml_type)hm.up_type, hm.hidden) * (std::size_t)hm.n_ff;
+        // A fused [gate | up] stack (up_data null) holds both halves in the gate stack: one slice an expert. The one
+        // projection (activation 3) holds the up rows in the gate slot.
+        const bool one = hm.activation == 3;
+        const bool fused = !one && hm.up_data == nullptr;
+        const std::size_t gate_stride = ggml_row_size((ggml_type)hm.gate_type, hm.hidden) * (std::size_t)hm.n_ff * (fused ? 2 : 1);
+        const std::size_t up_stride = fused ? 0 : ggml_row_size((ggml_type)hm.up_type, hm.hidden) * (std::size_t)hm.n_ff;
         const std::size_t down_stride = ggml_row_size((ggml_type)hm.down_type, hm.n_ff) * (std::size_t)hm.hidden;
         const void* sources[kMaxPrefetch];
         std::size_t lengths[kMaxPrefetch];
@@ -462,7 +524,7 @@ namespace tsg
         {
             if (a.ids[k] < 0 || a.ids[k] >= hm.num_experts) continue;
             sources[n] = (const std::uint8_t*)hm.gate_data + (std::size_t)a.ids[k] * gate_stride; lengths[n++] = gate_stride;
-            sources[n] = (const std::uint8_t*)hm.up_data + (std::size_t)a.ids[k] * up_stride; lengths[n++] = up_stride;
+            if (!fused && !one) { sources[n] = (const std::uint8_t*)hm.up_data + (std::size_t)a.ids[k] * up_stride; lengths[n++] = up_stride; }
             sources[n] = (const std::uint8_t*)hm.down_data + (std::size_t)a.ids[k] * down_stride; lengths[n++] = down_stride;
         }
         host_expert_io_prefetch(sources, lengths, n);
@@ -470,35 +532,48 @@ namespace tsg
 
     bool host_moe_decode_experts_rows(const HostMoeSegment& hm, const float* x, const std::int32_t* ids,
                                      const float* weights, float* out, const std::uint8_t* skip,
-                                     const HostMoePrefetch* ahead)
+                                     const HostMoePrefetch* ahead, const float* up_scales)
     {
-        if (!decode_kernel_enabled() || hm.seq_len < 1 || hm.seq_len > kMaxRows || hm.activation != 0
-            || hm.up_data == nullptr || hm.gate_bias || hm.up_bias || hm.down_bias
+        // The one projection (activation 3, Nemotron-H): the up stack in the gate slot, no up stack.
+        const bool one = hm.activation == 3;
+        // A fused [gate | up] stack (Gemma 4): no up stack, the gate stack's experts 2 n_ff rows each, gate first.
+        const bool fused = !one && hm.up_data == nullptr;
+        // Activation 1 (GPT-OSS's clamped SwiGLU) over separate gate and up stacks, the experts' biases with it only.
+        const bool oai = hm.activation == 1;
+        if (!decode_kernel_enabled() || hm.seq_len < 1 || hm.seq_len > kMaxRows
+            || (hm.activation != 0 && hm.activation != 1 && hm.activation != 2 && hm.activation != 3) || (one && hm.up_data != nullptr)
+            || (up_scales != nullptr && !one) || (oai && hm.up_data == nullptr)
+            || (hm.activation != 0 && hm.swiglu_limit > 0.0f) || (!oai && (hm.gate_bias || hm.up_bias || hm.down_bias))
+            || (hm.has_expert_scales() && (hm.activation != 0 || fused || hm.swiglu_limit > 0.0f))
             || hm.n_used <= 0 || hm.n_used > kMaxUsed || hm.num_experts <= 0
             || hm.gate_data == nullptr || hm.down_data == nullptr
             || x == nullptr || ids == nullptr || weights == nullptr || out == nullptr)
             return false;
         const int n_rows = hm.seq_len, n_embd = hm.hidden, n_ff = hm.n_ff;
-        if (hm.gate_ne0 != n_embd || hm.up_ne0 != n_embd || hm.gate_ne1 != n_ff || hm.up_ne1 != n_ff
+        if (hm.gate_ne0 != n_embd || hm.gate_ne1 != (fused ? 2 * (std::int64_t)n_ff : n_ff)
+            || (!fused && !one && (hm.up_ne0 != n_embd || hm.up_ne1 != n_ff))
             || hm.down_ne0 != n_ff || hm.down_ne1 != n_embd)
             return false;
+        const int up_type = fused || one ? hm.gate_type : hm.up_type;
         const ggml_type_traits_cpu* tg = dot_traits(hm.gate_type);
-        const ggml_type_traits_cpu* tu = dot_traits(hm.up_type);
+        const ggml_type_traits_cpu* tu = dot_traits(up_type);
         const ggml_type_traits_cpu* td = dot_traits(hm.down_type);
         if (!tg || !tu || !td
-            || !row_fits(hm.gate_type, n_embd) || !row_fits(hm.up_type, n_embd) || !row_fits(hm.down_type, n_ff)
+            || !row_fits(hm.gate_type, n_embd) || !row_fits(up_type, n_embd) || !row_fits(hm.down_type, n_ff)
             || !row_fits(tg->vec_dot_type, n_embd) || !row_fits(tu->vec_dot_type, n_embd)
             || !row_fits(td->vec_dot_type, n_ff))
             return false;
 
         const std::size_t gate_row = ggml_row_size((ggml_type)hm.gate_type, n_embd);
-        const std::size_t up_row = ggml_row_size((ggml_type)hm.up_type, n_embd);
+        const std::size_t up_row = ggml_row_size((ggml_type)up_type, n_embd);
         const std::size_t down_row = ggml_row_size((ggml_type)hm.down_type, n_ff);
-        const std::size_t gate_stride = gate_row * (std::size_t)n_ff;
+        // One expert's gate (and, fused, its up rows right after) and its up rows: each half its own slice.
+        const std::size_t gate_stride = gate_row * (std::size_t)n_ff * (fused ? 2 : 1);
+        const std::size_t half = gate_row * (std::size_t)n_ff;
         const std::size_t up_stride = up_row * (std::size_t)n_ff;
         const std::size_t down_stride = down_row * (std::size_t)n_embd;
         if ((std::uint64_t)hm.gate_bytes != gate_stride * (std::uint64_t)hm.num_experts
-            || (std::uint64_t)hm.up_bytes != up_stride * (std::uint64_t)hm.num_experts
+            || (!fused && !one && (std::uint64_t)hm.up_bytes != up_stride * (std::uint64_t)hm.num_experts)
             || (std::uint64_t)hm.down_bytes != down_stride * (std::uint64_t)hm.num_experts)
             return false;
         const int selected = n_rows * hm.n_used;
@@ -513,23 +588,30 @@ namespace tsg
         for (int k = 0; k < selected; ++k)
             if (ids[k] < 0 || ids[k] >= hm.num_experts) return false;
 
-        // Every routed slice, all three parts, resolved in one call so the
+        // Every routed slice, all its parts (two for the one projection), resolved in one call so the
         // explicitly read cache fetches all misses together.
+        const int parts = one ? 2 : 3;
         const void* sources[3 * kMaxRows * kMaxUsed];
         std::size_t lengths[3 * kMaxRows * kMaxUsed];
         const std::uint8_t* resolved[3 * kMaxRows * kMaxUsed];
         for (int k = 0; k < selected; ++k)
         {
-            sources[3 * k] = (const std::uint8_t*)hm.gate_data + (std::size_t)ids[k] * gate_stride;
-            sources[3 * k + 1] = (const std::uint8_t*)hm.up_data + (std::size_t)ids[k] * up_stride;
-            sources[3 * k + 2] = (const std::uint8_t*)hm.down_data + (std::size_t)ids[k] * down_stride;
-            lengths[3 * k] = gate_stride; lengths[3 * k + 1] = up_stride; lengths[3 * k + 2] = down_stride;
+            const std::uint8_t* gate_at = (const std::uint8_t*)hm.gate_data + (std::size_t)ids[k] * gate_stride;
+            sources[parts * k] = gate_at;
+            lengths[parts * k] = half;
+            if (!one)
+            {
+                sources[parts * k + 1] = fused ? gate_at + half : (const std::uint8_t*)hm.up_data + (std::size_t)ids[k] * up_stride;
+                lengths[parts * k + 1] = up_stride;
+            }
+            sources[parts * k + parts - 1] = (const std::uint8_t*)hm.down_data + (std::size_t)ids[k] * down_stride;
+            lengths[parts * k + parts - 1] = down_stride;
         }
 
         std::lock_guard<std::mutex> guard(g_team_mutex);
         // Under the team lock: the slots must stay put until this call's compute
         // is done, and every caller of the resolver holds this lock.
-        host_expert_io_resolve(sources, lengths, 3 * selected, resolved);
+        host_expert_io_resolve(sources, lengths, parts * selected, resolved);
         if (ahead != nullptr && ahead->hm != nullptr) prefetch_slices_locked(*ahead);
         if (g_team == nullptr)
         {
@@ -579,20 +661,34 @@ namespace tsg
         DecodeJob& j = g_team->acquire();
         j.n_rows = n_rows; j.n_used = hm.n_used; j.n_embd = n_embd; j.n_ff = n_ff;
         j.swiglu_limit = hm.swiglu_limit;
+        j.activation = hm.activation;
+        j.oai_alpha = hm.oai_alpha;
+        j.oai_limit = hm.oai_limit;
+        j.matrices = one ? 1 : 2;
         for (int k = 0; k < selected; ++k)
         {
-            j.gate[k] = resolved[3 * k];
-            j.up[k] = resolved[3 * k + 1];
-            j.down[k] = resolved[3 * k + 2];
+            j.gate_b[k] = oai && hm.gate_bias != nullptr ? hm.gate_bias + (std::size_t)ids[k] * n_ff : nullptr;
+            j.up_b[k] = oai && hm.up_bias != nullptr ? hm.up_bias + (std::size_t)ids[k] * n_ff : nullptr;
+            j.down_b[k] = oai && hm.down_bias != nullptr ? hm.down_bias + (std::size_t)ids[k] * n_embd : nullptr;
+            j.gate[k] = resolved[parts * k];
+            j.up[k] = one ? nullptr : resolved[parts * k + 1];
+            j.down[k] = resolved[parts * k + parts - 1];
             j.weight[k] = weights[k];
+            j.gate_scale[k] = hm.expert_scales[0] != nullptr ? hm.expert_scales[0][ids[k]] : 1.0f;
+            j.up_scale[k] = up_scales != nullptr ? up_scales[k]
+                : hm.expert_scales[1] != nullptr ? hm.expert_scales[1][ids[k]] : 1.0f;
+            j.down_scale[k] = hm.expert_scales[2] != nullptr ? hm.expert_scales[2][ids[k]] : 1.0f;
             j.skip[k] = skip != nullptr && skip[k] != 0;
         }
+        j.scaled_swiglu = hm.expert_scales[0] != nullptr || hm.expert_scales[1] != nullptr;
+        j.scaled_down = hm.expert_scales[2] != nullptr;
         if (n_rows > 1)
         {
-            for (int k = 0; k < selected * 2; ++k) j.matrix_order[k] = k;
-            std::sort(j.matrix_order, j.matrix_order + selected * 2, [&](int a, int b) {
-                const auto* pa = (a & 1) ? j.up[a / 2] : j.gate[a / 2];
-                const auto* pb = (b & 1) ? j.up[b / 2] : j.gate[b / 2];
+            const int m = j.matrices;
+            for (int k = 0; k < selected * m; ++k) j.matrix_order[k] = k;
+            std::sort(j.matrix_order, j.matrix_order + selected * m, [&](int a, int b) {
+                const auto* pa = (m == 2 && (a & 1)) ? j.up[a / m] : j.gate[a / m];
+                const auto* pb = (m == 2 && (b & 1)) ? j.up[b / m] : j.gate[b / m];
                 const auto aa = reinterpret_cast<std::uintptr_t>(pa), bb = reinterpret_cast<std::uintptr_t>(pb);
                 return aa < bb || (aa == bb && a < b);
             });
@@ -612,7 +708,7 @@ namespace tsg
         j.g = s_g.data(); j.u = s_u.data(); j.h = s_h.data(); j.hq = s_hq.data();
         j.out = out; j.projected = n_rows > 1 ? s_projected.data() : nullptr;
         j.chunks_per_matrix = (n_ff + kRowsPerChunk - 1) / kRowsPerChunk;
-        j.chunks1 = selected * 2 * j.chunks_per_matrix;
+        j.chunks1 = selected * j.matrices * j.chunks_per_matrix;
         j.chunks3_per_row = (n_embd + kRowsPerChunk - 1) / kRowsPerChunk;
         j.chunks3 = n_rows == 1 ? j.chunks3_per_row : selected * j.chunks3_per_row;
         j.chunks4 = n_rows * j.chunks3_per_row;
@@ -660,9 +756,9 @@ namespace tsg
     }
 
     bool host_moe_decode_experts(const HostMoeSegment& hm, const float* x, const std::int32_t* ids,
-                                 const float* weights, float* out, const std::uint8_t* skip)
+                                 const float* weights, float* out, const std::uint8_t* skip, const float* up_scales)
     {
-        return hm.seq_len == 1 && host_moe_decode_experts_rows(hm, x, ids, weights, out, skip);
+        return hm.seq_len == 1 && host_moe_decode_experts_rows(hm, x, ids, weights, out, skip, nullptr, up_scales);
     }
 
     void host_moe_decode_counters(long long* ns, long long* calls, long long* slots)
@@ -682,32 +778,36 @@ namespace tsg
 }
 
 // Routed experts of up to 16 independent rows on the host, from raw expert stacks: the direct CUDA
-// engine's host experts (expert residency), where the stacks are pinned host copies of the experts
-// without a VRAM slot, packed in expert order (ids index the packed stacks; skip[k] != 0 leaves slot
-// k to the GPU). The same kernel, dot products and summation order as an offloaded ggml layer.
-// Returns 1 when out[rows, hidden] was written, 0 for a shape or type the kernel does not cover.
-TSG_EXPORT int TSGgml_HostExpertRows(const void* gate, const void* up, const void* down,
-                                     int gate_type, int up_type, int down_type,
-                                     int num_experts, int hidden, int n_ff, int n_used, int rows,
-                                     const float* x, const std::int32_t* ids, const float* weights,
-                                     const std::uint8_t* skip, float* out)
+// engine's host experts (expert residency) and the tensor executors' expert host, where the stacks are
+// pinned host copies of the experts without a VRAM slot or the model's mapping, in expert order (ids index
+// the stacks; skip[k] != 0 leaves slot k to the device). up == nullptr: gate is a fused [gate | up] stack
+// (2 n_ff rows an expert, gate first). activation 0: silu(gate) * up; 2: gelu_tanh(gate) * up. The same
+// kernel, dot products and summation order as an offloaded ggml layer. Returns 1 when out[rows, hidden]
+// was written, 0 for a shape or type the kernel does not cover.
+TSG_EXPORT int TSGgml_HostExpertRowsAct(const void* gate, const void* up, const void* down,
+                                        int gate_type, int up_type, int down_type,
+                                        int num_experts, int hidden, int n_ff, int n_used, int rows,
+                                        const float* x, const std::int32_t* ids, const float* weights,
+                                        const std::uint8_t* skip, float* out, int activation)
 {
-    if (gate == nullptr || up == nullptr || down == nullptr || num_experts <= 0 || hidden <= 0 || n_ff <= 0
+    const bool fused = up == nullptr;
+    if (gate == nullptr || down == nullptr || num_experts <= 0 || hidden <= 0 || n_ff <= 0
         || n_used <= 0 || rows <= 0 || gate_type < 0 || gate_type >= GGML_TYPE_COUNT
-        || up_type < 0 || up_type >= GGML_TYPE_COUNT || down_type < 0 || down_type >= GGML_TYPE_COUNT)
+        || (!fused && (up_type < 0 || up_type >= GGML_TYPE_COUNT)) || down_type < 0 || down_type >= GGML_TYPE_COUNT
+        || (activation != 0 && activation != 2))
         return 0;
     tsg::HostMoeSegment hm;
     hm.gate_data = const_cast<void*>(gate);
     hm.up_data = const_cast<void*>(up);
     hm.down_data = const_cast<void*>(down);
-    hm.gate_type = gate_type; hm.up_type = up_type; hm.down_type = down_type;
-    hm.gate_ne0 = hidden; hm.gate_ne1 = n_ff;
-    hm.up_ne0 = hidden; hm.up_ne1 = n_ff;
+    hm.gate_type = gate_type; hm.up_type = fused ? 0 : up_type; hm.down_type = down_type;
+    hm.gate_ne0 = hidden; hm.gate_ne1 = fused ? 2 * (std::int64_t)n_ff : n_ff;
+    hm.up_ne0 = fused ? 0 : hidden; hm.up_ne1 = fused ? 0 : n_ff;
     hm.down_ne0 = n_ff; hm.down_ne1 = hidden;
-    hm.gate_bytes = (std::int64_t)(ggml_row_size((ggml_type)gate_type, hidden) * (std::size_t)n_ff) * num_experts;
-    hm.up_bytes = (std::int64_t)(ggml_row_size((ggml_type)up_type, hidden) * (std::size_t)n_ff) * num_experts;
+    hm.gate_bytes = (std::int64_t)(ggml_row_size((ggml_type)gate_type, hidden) * (std::size_t)hm.gate_ne1) * num_experts;
+    hm.up_bytes = fused ? 0 : (std::int64_t)(ggml_row_size((ggml_type)up_type, hidden) * (std::size_t)n_ff) * num_experts;
     hm.down_bytes = (std::int64_t)(ggml_row_size((ggml_type)down_type, n_ff) * (std::size_t)hidden) * num_experts;
-    hm.activation = 0;
+    hm.activation = activation;
     hm.num_experts = num_experts;
     hm.n_used = n_used;
     hm.seq_len = rows;
@@ -715,4 +815,89 @@ TSG_EXPORT int TSGgml_HostExpertRows(const void* gate, const void* up, const voi
     hm.hidden = hidden;
     hm.n_ff = n_ff;
     return tsg::host_moe_decode_experts_rows(hm, x, ids, weights, out, skip, nullptr) ? 1 : 0;
+}
+
+// GPT-OSS's biased experts on the host, on the one-token decode kernel (independent rows, no ggml backend needed: the
+// tensor executors' expert host): gate and up products plus each expert's biases, ggml_swiglu_oai at alpha and limit, the
+// down product plus its bias (left out where down_bias is null), weighted. Biases F32 [n_ff, num_experts] (gate, up) and
+// [hidden, num_experts] (down). A skipped slot (skip[k] != 0, or a negative id) contributes nothing. Returns 1 when
+// out[rows, hidden] was written, 0 (nothing written) for a layout the decode kernel does not take.
+TSG_EXPORT int TSGgml_HostExpertRowsOai(const void* gate, const void* up, const void* down,
+                                        int gate_type, int up_type, int down_type,
+                                        int num_experts, int hidden, int n_ff, int n_used, int rows,
+                                        const float* x, const std::int32_t* ids, const float* weights,
+                                        const std::uint8_t* skip, float* out,
+                                        const float* gate_bias, const float* up_bias, const float* down_bias,
+                                        float alpha, float limit)
+{
+    if (gate == nullptr || up == nullptr || down == nullptr || num_experts <= 0 || hidden <= 0 || n_ff <= 0
+        || n_used <= 0 || rows <= 0 || gate_type < 0 || gate_type >= GGML_TYPE_COUNT || up_type < 0 || up_type >= GGML_TYPE_COUNT
+        || down_type < 0 || down_type >= GGML_TYPE_COUNT)
+        return 0;
+    const std::size_t routes = static_cast<std::size_t>(rows) * n_used;
+    std::vector<std::int32_t> slot_ids(ids, ids + routes);
+    std::vector<float> slot_weights(weights, weights + routes);
+    for (std::size_t i = 0; i < routes; i++)
+        if ((skip != nullptr && skip[i] != 0) || slot_ids[i] < 0 || slot_ids[i] >= num_experts)
+        {
+            slot_ids[i] = 0;
+            slot_weights[i] = 0.0f;
+        }
+    const std::int64_t gate_bytes = (std::int64_t)(ggml_row_size((ggml_type)gate_type, hidden) * (std::size_t)n_ff) * num_experts;
+    const std::int64_t up_bytes = (std::int64_t)(ggml_row_size((ggml_type)up_type, hidden) * (std::size_t)n_ff) * num_experts;
+    const std::int64_t down_bytes = (std::int64_t)(ggml_row_size((ggml_type)down_type, n_ff) * (std::size_t)hidden) * num_experts;
+    tsg::HostMoeSegment hm;
+    hm.gate_data = const_cast<void*>(gate); hm.up_data = const_cast<void*>(up); hm.down_data = const_cast<void*>(down);
+    hm.gate_type = gate_type; hm.up_type = up_type; hm.down_type = down_type;
+    hm.gate_ne0 = hidden; hm.gate_ne1 = n_ff; hm.up_ne0 = hidden; hm.up_ne1 = n_ff; hm.down_ne0 = n_ff; hm.down_ne1 = hidden;
+    hm.gate_bytes = gate_bytes; hm.up_bytes = up_bytes; hm.down_bytes = down_bytes;
+    hm.gate_bias = gate_bias; hm.up_bias = up_bias; hm.down_bias = down_bias;
+    hm.activation = 1; hm.oai_alpha = alpha; hm.oai_limit = limit;
+    hm.num_experts = num_experts; hm.n_used = n_used; hm.seq_len = rows; hm.independent_decode_rows = true;
+    hm.hidden = hidden; hm.n_ff = n_ff;
+    std::vector<std::uint8_t> skips(routes, 0);
+    for (std::size_t i = 0; i < routes; i++) skips[i] = slot_weights[i] == 0.0f && slot_ids[i] == 0 ? 1 : 0;
+    return tsg::host_moe_decode_experts_rows(hm, x, slot_ids.data(), slot_weights.data(), out, skips.data(), nullptr) ? 1 : 0;
+}
+
+// The same for Nemotron-H's one-projection experts: relu(s up)^2, then down; `up` is the up stack (n_ff rows an expert),
+// `up_scales` each route's s ([rows, n_used] as weights; null for 1).
+TSG_EXPORT int TSGgml_HostExpertRowsReluSquared(const void* up, const void* down, int up_type, int down_type,
+                                                int num_experts, int hidden, int n_ff, int n_used, int rows,
+                                                const float* x, const std::int32_t* ids, const float* weights,
+                                                const float* up_scales, const std::uint8_t* skip, float* out)
+{
+    if (up == nullptr || down == nullptr || num_experts <= 0 || hidden <= 0 || n_ff <= 0 || n_used <= 0 || rows <= 0
+        || up_type < 0 || up_type >= GGML_TYPE_COUNT || down_type < 0 || down_type >= GGML_TYPE_COUNT)
+        return 0;
+    tsg::HostMoeSegment hm;
+    hm.gate_data = const_cast<void*>(up);   // the one projection sits in the gate slot
+    hm.up_data = nullptr;
+    hm.down_data = const_cast<void*>(down);
+    hm.gate_type = up_type; hm.up_type = 0; hm.down_type = down_type;
+    hm.gate_ne0 = hidden; hm.gate_ne1 = n_ff;
+    hm.up_ne0 = 0; hm.up_ne1 = 0;
+    hm.down_ne0 = n_ff; hm.down_ne1 = hidden;
+    hm.gate_bytes = (std::int64_t)(ggml_row_size((ggml_type)up_type, hidden) * (std::size_t)n_ff) * num_experts;
+    hm.up_bytes = 0;
+    hm.down_bytes = (std::int64_t)(ggml_row_size((ggml_type)down_type, n_ff) * (std::size_t)hidden) * num_experts;
+    hm.activation = 3;
+    hm.num_experts = num_experts;
+    hm.n_used = n_used;
+    hm.seq_len = rows;
+    hm.independent_decode_rows = true;
+    hm.hidden = hidden;
+    hm.n_ff = n_ff;
+    return tsg::host_moe_decode_experts_rows(hm, x, ids, weights, out, skip, nullptr, up_scales) ? 1 : 0;
+}
+
+TSG_EXPORT int TSGgml_HostExpertRows(const void* gate, const void* up, const void* down,
+                                     int gate_type, int up_type, int down_type,
+                                     int num_experts, int hidden, int n_ff, int n_used, int rows,
+                                     const float* x, const std::int32_t* ids, const float* weights,
+                                     const std::uint8_t* skip, float* out)
+{
+    if (up == nullptr) return 0;
+    return TSGgml_HostExpertRowsAct(gate, up, down, gate_type, up_type, down_type, num_experts, hidden, n_ff, n_used, rows,
+                                    x, ids, weights, skip, out, 0);
 }

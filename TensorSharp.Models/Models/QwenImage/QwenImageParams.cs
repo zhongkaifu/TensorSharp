@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Threading;
 
 namespace TensorSharp.Models.QwenImage
 {
@@ -47,7 +48,7 @@ namespace TensorSharp.Models.QwenImage
         /// <summary>
         /// Target output area in pixels (aspect ratio follows the input image).
         /// 0 = the model's native 2048² area, except on the pure-C# cpu backend, where the
-        /// automatic area is 1024² (see QwenImage21Pipeline.HostCpuAutomaticArea).
+        /// automatic area is 1024² (see QwenImage21Canvas.HostCpuAutomaticArea).
         /// Dimensions are snapped to multiples of 32.
         /// An explicit positive area takes precedence over the model default; a request that
         /// passes exactly the native 2048² area cannot be told from an automatic one (the
@@ -75,6 +76,31 @@ namespace TensorSharp.Models.QwenImage
         public bool KeepSourceSize { get; set; } = false;
 
         /// <summary>
+        /// Edit only, MiniMax-H3-Image: the short side, in pixels, below which reference pictures are scaled up (null: the
+        /// model's own, 1024). An opt-in for speed: a reference smaller than the model's floor keeps fewer rows in the text
+        /// encoder and the denoiser (<see cref="TensorSharp.Models.SharedDiffusion.DiffusionRequest.ReferenceFloor"/>). A model
+        /// without one (<see cref="IImageGenerationModel.ReferenceFloorRange"/> null) refuses it.
+        /// </summary>
+        public int? ReferenceFloor { get; set; }
+
+        /// <summary>
+        /// Edit only, MiniMax-H3-Image: an APPROXIMATE opt-in for speed. The steps after the first reuse the reference
+        /// pictures' attention keys and values from the first step and compute only the prompt's and the picture's own rows
+        /// (<see cref="TensorSharp.Models.SharedDiffusion.DiffusionRequest.ReuseReferenceKv"/>). A model that does not take it
+        /// (<see cref="IImageGenerationModel.ReusesReferenceKv"/> false) refuses it.
+        /// </summary>
+        public bool ReuseReferenceKv { get; set; }
+
+        /// <summary>
+        /// Edit only, MiniMax-H3-Image: an APPROXIMATE opt-in for speed. The text encoder may reuse an earlier edit's keys and
+        /// values for the same leading pictures where the result is not that of a fresh encode
+        /// (<see cref="TensorSharp.Models.SharedDiffusion.DiffusionRequest.ReuseTextEncoderKv"/>; on ggml_metal the exact reuse
+        /// runs without it). A model that does not take it (<see cref="IImageGenerationModel.ReusesTextEncoderKv"/> false)
+        /// refuses it.
+        /// </summary>
+        public bool ReuseTextEncoderKv { get; set; }
+
+        /// <summary>
         /// Optional mask matching the first reference image's exact dimensions. Masked edits
         /// return that image's original dimensions and preserve unselected pixels exactly.
         /// Width/Height and TargetArea control sampling resolution, before restoring the canvas.
@@ -99,6 +125,8 @@ namespace TensorSharp.Models.QwenImage
 
         /// <summary>Context padding around a cropped selection, in source pixels (0..16384).</summary>
         public int MaskCropPadding { get; set; } = 64;
+        public bool PreserveSourceAlpha { get; set; }
+        public RgbImage ForegroundMatte { get; set; }
 
         /// <summary>
         /// Optional per-step progress callback for live UI feedback during the denoise loop.
@@ -115,5 +143,15 @@ namespace TensorSharp.Models.QwenImage
         /// Masked previews are composited back to the original canvas with exact protected pixels.
         /// </summary>
         public int PreviewCount { get; set; } = 0;
+
+        /// <summary>
+        /// Cooperative cancellation, as <c>VideoGenerationParams.CancellationToken</c> is for a clip. The diffusion runtime
+        /// checks it between phases, between denoising steps and between VAE tile rows: a cancelled picture stops at the
+        /// next of those (<see cref="OperationCanceledException"/>), releasing its activations and keeping its weights. A
+        /// host passes its request's token (the server: its image queue job's, which the request's own cancels). The
+        /// default never cancels.
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public CancellationToken CancellationToken { get; set; }
     }
 }

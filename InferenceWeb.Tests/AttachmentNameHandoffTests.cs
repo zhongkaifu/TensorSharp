@@ -198,7 +198,7 @@ public sealed class AttachmentNameHandoffTests : IDisposable
         public void SetVisionEmbeddings(Tensor embeddings, int position) => embeddings?.Dispose();
 
         List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(
-            ModelMultimodalInjector injector, List<ChatMessage> history, List<int> tokens)
+            IMultimodalPromptContext context, List<ChatMessage> history, List<int> tokens)
         {
             lock (_gate)
                 _lastPrepared = new List<ChatMessage>(history);

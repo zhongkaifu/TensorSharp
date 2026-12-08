@@ -37,6 +37,17 @@ internal sealed class Gemma4DenseSyntheticModelBuilder
     /// the K/V of layers 4 and 5.</summary>
     public static readonly bool[] Pattern = { true, true, false, true, true, false, true, false };
 
+    /// <summary>The per-layer token table's GGML format: Q8_0 (E2B's file) or Q5_K (13, E4B's unsloth IQ4_XS file): ggml's
+    /// get_rows reads Q8_0 in the graph, Q5_K is gathered on the host, and MLX repacks both formats.</summary>
+    public int PleTableType { get; init; } = (int)GgmlType.Q8_0;
+
+    private Tensor PleTable(Tensor x) => PleTableType switch
+    {
+        (int)GgmlType.Q8_0 => Q8(x),
+        13 => new Tensor { Name = x.Name, Dims = x.Dims, Type = (GgmlType)13, RawBlocks = Dsv41SyntheticModelBuilder.Encode(13, x.Data, (int)x.Dims[0]) },
+        _ => throw new System.ArgumentOutOfRangeException(nameof(PleTableType), $"no per-layer table encoder for ggml type {PleTableType}"),
+    };
+
     public string Write(string path)
     {
         const string a = "gemma4";
@@ -75,7 +86,7 @@ internal sealed class Gemma4DenseSyntheticModelBuilder
             Q8(Gen("token_embd.weight", 0.05f, Hidden, Vocab)),
             GenAround("output_norm.weight", 1f, 0.1f, Hidden),
             new Tensor { Name = "rope_freqs.weight", Dims = new[] { (ulong)ropeFreqs.Length }, Data = ropeFreqs },
-            Q8(Gen("per_layer_token_embd.weight", 0.05f, PleDim * layers, Vocab)),
+            PleTable(Gen("per_layer_token_embd.weight", 0.05f, PleDim * layers, Vocab)),
             Q8(Gen("per_layer_model_proj.weight", 0.06f, Hidden, PleDim * layers)),
             GenAround("per_layer_proj_norm.weight", 1f, 0.1f, PleDim),
         };

@@ -26,6 +26,17 @@ namespace TensorSharp.Models.SharedDiffusion
         string DisplayName { get; }
 
         DiffusionGeometry Geometry { get; }
+
+        /// <summary>The <see cref="DiffusionRequest.ReferenceFloor"/> values the family takes (the largest is its own
+        /// floor), or null when it scales its references by rules a request does not change (the default).</summary>
+        (int Min, int Max)? ReferenceFloorRange => null;
+
+        /// <summary>Whether the family's denoiser takes <see cref="DiffusionRequest.ReuseReferenceKv"/> (the default: no).</summary>
+        bool ReusesReferenceKv => false;
+
+        /// <summary>Whether the family's conditioner takes <see cref="DiffusionRequest.ReuseTextEncoderKv"/> (the default: no).</summary>
+        bool ReusesTextEncoderKv => false;
+
         DiffusionGuidance Guidance { get; }
         SamplingRecipe DefaultRecipe { get; }
         IReferencePolicy References { get; }
@@ -41,11 +52,22 @@ namespace TensorSharp.Models.SharedDiffusion
         /// <summary>The request's noise stream at <paramref name="seed"/> (the CPU torch generator, Philox, ...).</summary>
         INoiseSource Noise(long seed);
 
+        /// <summary>The noise stream <paramref name="request"/> draws from, made after its refusals: <see cref="Noise(long)"/>
+        /// at its seed, unless the family's stream also depends on what else the request holds (Qwen-Image-2.1's edits
+        /// draw on a stream keyed to their reference pictures as the caller passed them, or, for a transparent edit, as the
+        /// encoders see them: without the hidden RGB of fully transparent pixels, <see cref="EditMask.ForConditioning"/>).</summary>
+        INoiseSource Noise(DiffusionRequest request) => Noise(request.Seed);
+
         /// <summary>Where <paramref name="request"/> samples and the size it returns (text to image:
         /// <see cref="DiffusionCanvas.TextToImage"/>; an edit: the family's reference rules). A masked edit returns its
         /// source canvas (<paramref name="mask"/>, null when unmasked) and samples its selection
         /// (<see cref="EditMask.SamplingDimensions"/>).</summary>
         DiffusionCanvas ResolveCanvas(DiffusionRequest request, EditMask mask);
+
+        /// <summary>What a masked edit samples: <paramref name="mask"/> (neither empty nor full) as the request made it, or
+        /// its crop (<see cref="EditMask.CropToSelection"/>) when the family cannot edit a selection that small on the whole
+        /// picture. The default samples what the request asked for.</summary>
+        EditMask SampledSelection(DiffusionRequest request, EditMask mask) => mask;
 
         /// <summary>The packed sequence of one step: text, then references, then the target (segments, positions,
         /// row timesteps).</summary>
@@ -91,12 +113,23 @@ namespace TensorSharp.Models.SharedDiffusion
 
         /// <summary>Drop the activations and compute buffers (cached plans); the weights stay resident.</summary>
         void ReleaseWorkspace();
+
+        /// <summary>The component releases its device memory (weights and workspace) after every phase it runs, whatever the
+        /// residency plan would keep: a family whose components took turns on the device before it moved to the runtime
+        /// (Qwen-Image-2.1's), and whose working memory is not calibrated on every device yet.</summary>
+        bool ReleaseAfterPhase => false;
     }
 
     /// <summary>Text (and, for references, the vision tower) to hidden rows with modality tags.</summary>
     public interface IConditioner : IResidentComponent
     {
         ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, CancellationToken cancellationToken);
+
+        /// <summary>The encode with the request's <see cref="DiffusionRequest.ReuseTextEncoderKv"/>: a conditioner that keeps
+        /// an earlier encode's keys and values may reuse them where the result is not the fresh encode's bits (and says so in
+        /// <see cref="ConditioningSet.Approximate"/>). The default ignores it.</summary>
+        ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, bool reuseTextEncoderKv, CancellationToken cancellationToken) =>
+            Encode(prompt, pictures, cancellationToken);
     }
 
     /// <summary>One step's prediction from the packed sequence.</summary>
@@ -107,6 +140,10 @@ namespace TensorSharp.Models.SharedDiffusion
         /// <summary>The step's prediction. <see cref="DenoiseStepInputs.Latent"/> is the sampler's state, read only;
         /// the output's arrays may be the denoiser's own buffers, valid until its next step.</summary>
         StepOutput Step(DenoiseStepInputs inputs, AdapterSet adapters, CancellationToken cancellationToken);
+
+        /// <summary>A request's denoising ended (finished, failed or cancelled): drop what the denoiser kept for that request
+        /// alone (Qwen-Image-2.1's prefix keys and values), before the decode needs the room. Weights and cached plans stay.</summary>
+        void FinishRequest() { }
     }
 
     /// <summary>The VAE: tiled encode to a posterior, tiled and blended decode, and a cheap preview.</summary>
@@ -132,6 +169,25 @@ namespace TensorSharp.Models.SharedDiffusion
 
         /// <summary>The VAE's copy of reference <paramref name="index"/>.</summary>
         RgbImage ForVae(RgbImage image, int index);
+
+        /// <summary>The vision tower's copy of reference <paramref name="index"/> for a request that samples on
+        /// <paramref name="canvas"/> (a family whose references follow the output's size: Qwen-Image-2.1's are conditioned at
+        /// about 1 MP, or the output's area if smaller); the default is <see cref="ForVision(RgbImage, int)"/>.</summary>
+        PresentedImage ForVision(RgbImage image, int index, DiffusionCanvas canvas) => ForVision(image, index);
+
+        /// <summary>The VAE's copy of reference <paramref name="index"/> for a request that samples on <paramref name="canvas"/>;
+        /// the default is <see cref="ForVae(RgbImage, int)"/>.</summary>
+        RgbImage ForVae(RgbImage image, int index, DiffusionCanvas canvas) => ForVae(image, index);
+
+        /// <summary>The vision tower's copy for <paramref name="request"/>, which may lower the family's reference floor
+        /// (<see cref="DiffusionRequest.ReferenceFloor"/>, validated against <see cref="IDiffusionFamily.ReferenceFloorRange"/>);
+        /// the default ignores the request.</summary>
+        PresentedImage ForVision(RgbImage image, int index, DiffusionCanvas canvas, DiffusionRequest request) =>
+            ForVision(image, index, canvas);
+
+        /// <summary>The VAE's copy for <paramref name="request"/> (see <see cref="ForVision(RgbImage, int, DiffusionCanvas,
+        /// DiffusionRequest)"/>); the default ignores the request.</summary>
+        RgbImage ForVae(RgbImage image, int index, DiffusionCanvas canvas, DiffusionRequest request) => ForVae(image, index, canvas);
 
         /// <summary>The reference's token rows from its posterior, drawing the posterior sample from
         /// <paramref name="noise"/> (before the target noise).</summary>

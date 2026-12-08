@@ -106,7 +106,8 @@ public sealed class TextLoraModelParityTests : IDisposable
         // A selected adapter runs the shared runtime's per-op layers (it does not lower to graphs), so the twin does
         // too: the comparison is the adapter's arithmetic, not two execution paths (direct cuda's graph executor and
         // its per-op layers differ by ~5e-4 on these logits).
-        if (twin is StandardDecoderModel shared) shared.GraphLoweringEnabled = false;
+        // A family that applies the adapter in its graphs (Nemotron-H, graph-only) keeps them on both sides.
+        if (twin is StandardDecoderModel { TextLoraRunsInGraphs: false } shared) shared.GraphLoweringEnabled = false;
         twin.ResetKVCache();
         var expected = new List<float[]> { (float[])twin.ForwardRefill(prompt).Clone() };
         var tokens = new List<int>();
@@ -221,18 +222,23 @@ public sealed class TextLoraModelParityTests : IDisposable
 
         using var twin = ModelBase.Create(twinPath, backend);
         for (int i = 0; i < prompts.Count; i++)
+            AssertGreedyTokens(twin, prompts[i], outputs[i], nearTop, $"request {i}", "the merged twin");
+    }
+
+    /// <summary><paramref name="tokens"/> are <paramref name="reference"/>'s greedy continuation of <paramref name="prompt"/>
+    /// (each within <paramref name="nearTop"/> of its top logit, where given).</summary>
+    private static void AssertGreedyTokens(ModelBase reference, int[] prompt, int[] tokens, float? nearTop, string label, string referenceName)
+    {
+        Assert.True(tokens.Length > 0, $"{label} produced nothing");
+        reference.ResetKVCache();
+        float[] logits = reference.ForwardRefill(prompt);
+        for (int j = 0; j < tokens.Length; j++)
         {
-            Assert.True(outputs[i].Length > 0, $"request {i} produced nothing");
-            twin.ResetKVCache();
-            float[] logits = twin.ForwardRefill(prompts[i]);
-            for (int j = 0; j < outputs[i].Length; j++)
-            {
-                int token = outputs[i][j], top = ArgMax(logits);
-                Assert.True(nearTop is { } margin ? logits[token] >= logits[top] - margin : token == top,
-                    $"request {i}, token {j}: the engine picked {token} ({logits[token]}), the merged twin {top} ({logits[top]})");
-                if (j + 1 < outputs[i].Length)
-                    logits = twin.Forward(new[] { token });
-            }
+            int token = tokens[j], top = ArgMax(logits);
+            Assert.True(nearTop is { } margin ? logits[token] >= logits[top] - margin : token == top,
+                $"{label}, token {j}: the engine picked {token} ({logits[token]}), {referenceName} {top} ({logits[top]})");
+            if (j + 1 < tokens.Length)
+                logits = reference.Forward(new[] { token });
         }
     }
 
@@ -301,7 +307,7 @@ public sealed class TextLoraModelParityTests : IDisposable
         else
             applied.Add("blk.2.ffn_down_shexp.weight");
         if (kind == "moe-latent")
-            applied.Add("blk.2.ffn_latent_out.weight");
+            applied.Add("blk.2.ffn_latent_up.weight");   // the GGUF name the runtime keeps
         AssertMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, backend, tolerance, "nemotron " + kind,
             NemotronPromptLength, applied.ToArray());
     }
@@ -338,6 +344,218 @@ public sealed class TextLoraModelParityTests : IDisposable
         var fixture = NemotronFixture.Write(_dir, kind);
         await AssertEngineMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, backend,
             nearTop: backend == BackendType.Cpu ? null : 0.05f);
+    }
+
+    // ------------------------------------------------------------------ Qwen 3.5
+
+    // A dense Qwen 3.5 hybrid (three Gated DeltaNet layers, then a gated full-attention layer, an untied head), its adapter on
+    // every weight qwen35 adapts: the attention layer's attn_q (queries and their gates), attn_k, attn_v and attn_output, every
+    // layer's ffn_gate, ffn_up and ffn_down, and the head. The family applies it in its graphs, where the SwigluFfn region
+    // stays unopened for adapted FFN weights.
+    [Fact]
+    public void Qwen35_LoraEqualsMergedTwin_Cpu() => RunQwen35Parity(BackendType.Cpu, SyntheticGguf.GgmlType.F32, tolerance: 1e-4f);
+
+    // ggml_cuda's F32 products round (as Nemotron's dense row, 5.1e-3 against 1e-2): LoRA-vs-merged measured 5.6e-3 at the
+    // prompt and 2.0e-3..4.2e-3 at the decode tokens, where the adapter moves the logits by 3.4.
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("F32", 1e-2f)]
+    public void Qwen35_LoraEqualsMergedTwin_GgmlCuda(string weightType, float tolerance)
+        => RunQwen35Parity(BackendType.GgmlCuda, Enum.Parse<SyntheticGguf.GgmlType>(weightType), tolerance);
+
+    // Direct cuda: F32 projections compare the adapter's arithmetic alone. BF16 ones are stored as the checkpoint's own
+    // compressed weights, so a base step runs each dense FFN as one SwigluFfn kernel, which an adapted step must not open:
+    // with the region opened the FFN deltas were dropped (LoRA-vs-merged 3.4..5.0, the adapter's whole effect). With it
+    // unopened, LoRA-vs-merged measured 1.5e-5, where with no adapter the base and an F32 copy of its BF16 weights differ by
+    // 1.7e-5; the adapter moves the logits by 3.4.
+    [CudaTheory]
+    [InlineData("F32", 1e-4f)]
+    [InlineData("BF16", 1e-4f)]
+    public void Qwen35_LoraEqualsMergedTwin_Cuda(string weightType, float tolerance)
+        => RunQwen35Parity(BackendType.Cuda, Enum.Parse<SyntheticGguf.GgmlType>(weightType), tolerance);
+
+    private void RunQwen35Parity(BackendType backend, SyntheticGguf.GgmlType weightType, float tolerance)
+    {
+        var fixture = Qwen35Fixture.Write(_dir, weightType);
+        AssertMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, backend, tolerance, $"qwen35 {weightType}",
+            promptLength: 12, "blk.3.attn_output.weight", "blk.0.ffn_down.weight", "blk.3.ffn_down.weight", "output.weight");
+    }
+
+    /// <summary>Adapter requests batched through the engine produce the merged twin's greedy tokens.</summary>
+    [Fact]
+    public async Task Qwen35_EngineBatchedAdapterRequests_ProduceTheMergedTwinsTokens_Cpu()
+    {
+        var fixture = Qwen35Fixture.Write(_dir, SyntheticGguf.GgmlType.F32);
+        await AssertEngineMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, BackendType.Cpu);
+    }
+
+    /// <summary>On direct cuda F32 and BF16 projections: BF16 ones form the SwigluFfn region a base step runs as one kernel.</summary>
+    [CudaTheory]
+    [InlineData("F32", 0.01f)]
+    [InlineData("BF16", 0.01f)]
+    public async Task Qwen35_EngineBatchedAdapterRequests_ProduceTheMergedTwinsTokens_Cuda(string weightType, float nearTop)
+    {
+        var fixture = Qwen35Fixture.Write(_dir, Enum.Parse<SyntheticGguf.GgmlType>(weightType));
+        await AssertEngineMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, BackendType.Cuda, nearTop);
+    }
+
+    /// <summary>
+    /// Adapter and base requests at once in one engine on direct cuda, the scheduler alternating their steps: an adapter's
+    /// decode steps run its own kept step again without a trace (keyed by the adapter, its weights stamped for the forward
+    /// audit), base steps theirs, and each request's tokens are its own model's: the merged twin's for the adapter's, the base
+    /// model's for the others.
+    /// </summary>
+    [CudaTheory]
+    [InlineData("F32", 0.01f)]
+    [InlineData("BF16", 0.01f)]
+    public async Task Qwen35_AdapterAndBaseRequestsEachAdvanceTheirOwnKeptStep_Cuda(string weightType, float nearTop)
+    {
+        var fixture = Qwen35Fixture.Write(_dir, Enum.Parse<SyntheticGguf.GgmlType>(weightType));
+        int[] prompt = Enumerable.Range(0, 19).Select(i => 65 + (i * 7) % 50).ToArray();
+        var adapters = new TextLoraAdapter?[] { fixture.Adapter, null, fixture.Adapter, null };
+        int[][] outputs;
+        int adapterAdvances;
+        using (var model = ModelBase.Create(fixture.BasePath, BackendType.Cuda))
+        {
+            var cfg = new SchedulerConfig
+            {
+                MaxNumBatchedTokens = 256, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 8,
+                NumBlocks = 32, BlockSize = 16, EnablePrefixCaching = true,
+            };
+            using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
+            var handles = adapters.Select((a, i) => engine.SubmitRequest(new SequenceState(
+                $"mixed{i}", prompt, 12, cfg.BlockSize, SamplingConfig.Greedy, adapter: a))).ToList();
+            outputs = await Task.WhenAll(handles.Select(async h =>
+            {
+                var tokens = new List<int>();
+                await foreach (int t in h.Tokens.ReadAllAsync())
+                    tokens.Add(t);
+                await h.Completion;
+                return tokens.ToArray();
+            }));
+            adapterAdvances = ((StandardDecoderModel)model).AdapterAdvances;
+        }
+
+        Assert.True(adapterAdvances > 0, "the adapter's decode steps never ran a kept step");
+        // The adapter changes these tokens, so a base step's kept step run for it (or the reverse) would show.
+        Assert.NotEqual(outputs[1], outputs[0]);
+        using (var twin = ModelBase.Create(fixture.TwinPath, BackendType.Cuda))
+            foreach (int i in new[] { 0, 2 })
+                AssertGreedyTokens(twin, prompt, outputs[i], nearTop, $"adapter request {i}", "the merged twin");
+        using (var baseModel = ModelBase.Create(fixture.BasePath, BackendType.Cuda))
+            foreach (int i in new[] { 1, 3 })
+                AssertGreedyTokens(baseModel, prompt, outputs[i], nearTop, $"base request {i}", "the base model");
+    }
+
+    /// <summary>
+    /// One request after another on direct cuda (adapter, base, adapter), each prompt longer than where the last one stopped:
+    /// each request's tokens are its own model's, so no decode step ran a step kept or recorded for another adapter (or
+    /// none). Each kept step's key names its adapter; a recording parked when its request ends is adopted only by a step
+    /// with its signature, which counts the adapter's factors.
+    /// </summary>
+    [CudaTheory]
+    [InlineData("F32", 0.01f)]
+    [InlineData("BF16", 0.01f)]
+    public async Task Qwen35_ARequestNeverRunsTheKeptStepOfAnotherAdapter_Cuda(string weightType, float nearTop)
+    {
+        var fixture = Qwen35Fixture.Write(_dir, Enum.Parse<SyntheticGguf.GgmlType>(weightType));
+        var runs = new (TextLoraAdapter? Adapter, int[] Prompt)[]
+        {
+            (fixture.Adapter, Enumerable.Range(0, 9).Select(i => 65 + (i * 7) % 50).ToArray()),
+            (null, Enumerable.Range(0, 23).Select(i => 97 + (i * 5) % 26).ToArray()),
+            (fixture.Adapter, Enumerable.Range(0, 37).Select(i => 48 + (i * 3) % 40).ToArray()),
+        };
+        var outputs = new int[runs.Length][];
+        using (var model = ModelBase.Create(fixture.BasePath, BackendType.Cuda))
+        {
+            var cfg = new SchedulerConfig
+            {
+                MaxNumBatchedTokens = 256, MaxNumRunningSequences = 1, MaxPrefillChunkSize = 8,
+                NumBlocks = 32, BlockSize = 16, EnablePrefixCaching = true,
+            };
+            using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
+            for (int i = 0; i < runs.Length; i++)
+            {
+                var h = engine.SubmitRequest(new SequenceState(
+                    $"seq{i}", runs[i].Prompt, 8, cfg.BlockSize, SamplingConfig.Greedy, adapter: runs[i].Adapter));
+                var tokens = new List<int>();
+                await foreach (int t in h.Tokens.ReadAllAsync())
+                    tokens.Add(t);
+                await h.Completion;
+                outputs[i] = tokens.ToArray();
+            }
+        }
+
+        using (var twin = ModelBase.Create(fixture.TwinPath, BackendType.Cuda))
+            foreach (int i in new[] { 0, 2 })
+                AssertGreedyTokens(twin, runs[i].Prompt, outputs[i], nearTop, $"adapter request {i}", "the merged twin");
+        using (var baseModel = ModelBase.Create(fixture.BasePath, BackendType.Cuda))
+            AssertGreedyTokens(baseModel, runs[1].Prompt, outputs[1], nearTop, "base request 1", "the base model");
+    }
+
+    /// <summary>A Gated DeltaNet layer's projections run as row blocks of its packed in-projection (and ssm_out with them is
+    /// not listed): an adapter that names them is refused whole, naming them, and one on the attention layer and the FFNs
+    /// applies.</summary>
+    [Fact]
+    public void Qwen35_RefusesGatedDeltaNetProjections()
+    {
+        string basePath = new Qwen35DenseSyntheticModelBuilder { UntiedOutput = true, WeightType = SyntheticGguf.GgmlType.F32 }
+            .Write(Path.Combine(_dir, "qwen35-gdn-base.gguf"));
+        var targets = new List<(string Target, float[] A, float[] B, int Rank, int In, int Out)>();
+        using (var gguf = new GgufFile(basePath))
+            foreach (string name in new[] { "blk.0.attn_qkv.weight", "blk.1.ssm_out.weight", "blk.3.attn_q.weight" })
+            {
+                var shape = gguf.Tensors[name].Shape;
+                var (a, b) = TextLoraFactors.Random(3000 + targets.Count, 4, (int)shape[0], (int)shape[1], scale: 0.15f);
+                targets.Add((name, a, b, 4, (int)shape[0], (int)shape[1]));
+            }
+        var adapter = TextLoraLoader.Load("qwen35-gdn",
+            TextLoraFactors.WriteGguf(Path.Combine(_dir, "qwen35-gdn-adapter.gguf"), "qwen35", 16f, targets));
+
+        using var model = ModelBase.Create(basePath, BackendType.Cpu);
+        var plan = model.PlanTextLora(adapter);
+        Assert.False(plan.IsApplicable);
+        Assert.Equal(new[] { "blk.0.attn_qkv.weight", "blk.1.ssm_out.weight" }, plan.Rejected.Select(r => r.Target).ToArray());
+        Assert.Contains("Gated DeltaNet", plan.Rejected[0].Reason, StringComparison.Ordinal);
+        Assert.Contains("blk.3.attn_q.weight", plan.AppliedTargets);
+    }
+
+    /// <summary>
+    /// A dense Qwen 3.5 base GGUF (<see cref="Qwen35DenseSyntheticModelBuilder"/>, untied head), a llama.cpp GGUF adapter on
+    /// every weight qwen35 adapts, named and shaped as the GGUF stores them, and the merged twin.
+    /// </summary>
+    private sealed record Qwen35Fixture(string BasePath, string TwinPath, TextLoraAdapter Adapter)
+    {
+        private const float Alpha = 16f;
+        private static readonly Regex s_adapted = new(
+            @"^(output|blk\.\d+\.(attn_[qkv]|attn_output|ffn_(gate|up|down)))\.weight$", RegexOptions.CultureInvariant);
+
+        public static Qwen35Fixture Write(string dir, SyntheticGguf.GgmlType weightType)
+        {
+            Qwen35DenseSyntheticModelBuilder Builder(Func<string, float[], float[]> transform)
+                => new() { UntiedOutput = true, WeightType = weightType, Transform = transform };
+            string tag = weightType.ToString().ToLowerInvariant();
+            string basePath = Builder(null!).Write(Path.Combine(dir, $"qwen35-{tag}-base.gguf"));
+
+            var targets = new List<(string Target, float[] A, float[] B, int Rank, int In, int Out)>();
+            using (var gguf = new GgufFile(basePath))
+            {
+                foreach (string name in gguf.Tensors.Keys.Where(n => s_adapted.IsMatch(n)).OrderBy(n => n, StringComparer.Ordinal))
+                {
+                    var shape = gguf.Tensors[name].Shape;
+                    int inDim = (int)shape[0], outDim = (int)shape[1];
+                    int rank = targets.Count % 2 == 0 ? 4 : 8;      // modules of different ranks
+                    var (a, b) = TextLoraFactors.Random(4000 + targets.Count, rank, inDim, outDim, scale: 0.15f);
+                    targets.Add((name, a, b, rank, inDim, outDim));
+                }
+            }
+
+            var byName = targets.ToDictionary(t => t.Target);
+            string twinPath = Builder((name, stored) => byName.TryGetValue(name, out var t)
+                ? TextLoraFactors.Merge(stored, t.A, t.B, t.Rank, t.In, t.Out, Alpha / t.Rank)
+                : null!).Write(Path.Combine(dir, $"qwen35-{tag}-merged.gguf"));
+            string adapterPath = TextLoraFactors.WriteGguf(Path.Combine(dir, $"qwen35-{tag}-adapter.gguf"), "qwen35", Alpha, targets);
+            return new Qwen35Fixture(basePath, twinPath, TextLoraLoader.Load("qwen35-" + tag, adapterPath));
+        }
     }
 
     // ------------------------------------------------------------------ fixture

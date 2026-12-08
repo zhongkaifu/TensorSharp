@@ -66,8 +66,18 @@ namespace TensorSharp.Models.Architecture
         /// architectures that implement layer placement; 1 when not requested.</summary>
         public int LayerSplitDegree { get; }
 
+        /// <summary>What a diffusion family is loaded with besides its weights and placement (D04: model-instance scope): the
+        /// companions, LoRA plug-ins and request defaults its host resolved, which the model keeps as its snapshot. Null: the
+        /// model reads the process environment once, when it is constructed (<see cref="DiffusionLoadOptions.FromEnvironment"/>).
+        /// Other families ignore it.</summary>
+        public DiffusionLoadOptions Diffusion { get; init; }
+
         /// <summary>Rebuild with a different tensor-parallel / layer-split resolution.</summary>
         public ModelCreateContext With(int tpDegree, ITensorParallelGroup tpGroup, int layerSplitDegree)
-            => new(GgufPath, Backend, Probe, tpDegree, tpGroup, DraftModelPath, layerSplitDegree) { SafetensorsProbe = SafetensorsProbe };
+            => new(GgufPath, Backend, Probe, tpDegree, tpGroup, DraftModelPath, layerSplitDegree)
+            {
+                SafetensorsProbe = SafetensorsProbe,
+                Diffusion = Diffusion,
+            };
     }
 }

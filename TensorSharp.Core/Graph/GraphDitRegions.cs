@@ -102,6 +102,29 @@ namespace TensorSharp.Graph
             g.BeginFused(GraphFusion.AdaLnModulate, stackalloc[] { x, weight, mods, segmentTable },
                 stackalloc long[] { shift, scale }, stackalloc[] { eps });
             int normed = g.Op(GraphOp.Mul, RmsNorm(g, x, eps), weight);
+            return ModulateSegments(g, normed, mods, segments, hidden, shift, scale);
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.AdaLnModulate"/>'s layer-norm form (Ip[2] = 1; inputs x, mods and the segment table, no norm
+        /// weight): each row layer-normed without an affine (ggml_norm), then for each segment n + n * mods[col + scale] +
+        /// mods[col + shift], the segments concatenated in order (Wan's AdaLN).
+        /// </summary>
+        public static int LayerNormModulate(GraphProgramBuilder g, int x, int mods, int segmentTable, IReadOnlyList<GraphSegment> segments,
+            long hidden, int shift, int scale, float eps)
+        {
+            ArgumentNullException.ThrowIfNull(g);
+            ArgumentNullException.ThrowIfNull(segments);
+            if (segments.Count == 0) throw new ArgumentException("a packed sequence has at least one segment", nameof(segments));
+            g.BeginFused(GraphFusion.AdaLnModulate, stackalloc[] { x, mods, segmentTable }, stackalloc long[] { shift, scale, 1 },
+                stackalloc[] { eps });
+            int normed = g.Op(GraphOp.Norm, stackalloc[] { x }, default, stackalloc[] { eps });
+            return ModulateSegments(g, normed, mods, segments, hidden, shift, scale);
+        }
+
+        private static int ModulateSegments(GraphProgramBuilder g, int normed, int mods, IReadOnlyList<GraphSegment> segments, long hidden,
+            int shift, int scale)
+        {
             int y = -1;
             long row = hidden * F;
             foreach (GraphSegment s in segments)
@@ -277,6 +300,16 @@ namespace TensorSharp.Graph
             return (Rope(g, qn, cos, sinSigned, d, heads, rows, rot), Rope(g, kn, cos, sinSigned, d, heads, rows, rot));
         }
 
+        /// <summary>The rotation <see cref="GraphFusion.TableRopeQkNorm"/> applies, as plain ops outside a region: x [d, heads,
+        /// rows] (contiguous) rotated over its first <paramref name="rot"/> dims by the tables [rot, rows] (cos and the signed
+        /// sine, <see cref="SignedSine"/>; contiguous rows), the rest unchanged.</summary>
+        public static int TableRope(GraphProgramBuilder g, int x, int cos, int sinSigned, long d, long heads, long rows, int rot)
+        {
+            ArgumentNullException.ThrowIfNull(g);
+            if (rot <= 0 || rot % 2 != 0 || rot > d) throw new ArgumentOutOfRangeException(nameof(rot), "the rotated width is even, positive and at most d");
+            return Rope(g, x, cos, sinSigned, d, heads, rows, rot);
+        }
+
         /// <summary>h3_vit_rope over a contiguous x [d, heads, rows]: x * cos + [x2, x1] * sinSigned on the first rot dims (the
         /// half-swapped head read straight out of x), the rest concatenated after.</summary>
         private static int Rope(GraphProgramBuilder g, int x, int cos, int sinSigned, long d, long heads, long rows, int rot)
@@ -391,18 +424,21 @@ namespace TensorSharp.Graph
         /// <summary>
         /// <see cref="GraphFusion.LoraLinear"/>: w · x [out, rows] with up · (down · x) added to each part's slot (the
         /// unmerged products in F32). <paramref name="slotRows"/> 0 is one slot of all <paramref name="outRows"/>; parts are
-        /// in slot order, one a slot. <paramref name="product"/> makes w · x (null: a plain product).
+        /// in slot order, one a slot. <paramref name="product"/> makes w · x (null: a plain product). <paramref name="bias"/>
+        /// [out] (-1: none) makes the biased form (Ip[2] = 1, the bias the last input, one slot): (w · x + bias) + up · (down ·
+        /// x), the bias added before the update, as a direct linear layer with an adapter beside it computes it.
         /// </summary>
         public static int LoraLinear(GraphProgramBuilder g, int x, int weight, IReadOnlyList<LoraPart> parts, long outRows, long slotRows,
-            long rows, Product? product = null)
+            long rows, Product? product = null, int bias = -1)
         {
             ArgumentNullException.ThrowIfNull(g);
             ArgumentNullException.ThrowIfNull(parts);
             long slot = slotRows > 0 ? slotRows : outRows;
             if (outRows % slot != 0 || outRows / slot > 3) throw new ArgumentOutOfRangeException(nameof(slotRows), "one to three equal slots of the output rows");
+            if (bias >= 0 && slot != outRows) throw new ArgumentException("the biased form has one slot", nameof(bias));
             long mask = 0;
             int last = -1;
-            Span<int> inputs = stackalloc int[2 + 2 * 3];
+            Span<int> inputs = stackalloc int[2 + 2 * 3 + 1];
             int n = 0;
             inputs[n++] = x;
             inputs[n++] = weight;
@@ -414,14 +450,24 @@ namespace TensorSharp.Graph
                 inputs[n++] = p.Down;
                 inputs[n++] = p.Up;
             }
-            g.BeginFused(GraphFusion.LoraLinear, inputs[..n], stackalloc long[] { mask, slotRows });
+            if (bias >= 0)
+            {
+                inputs[n++] = bias;
+                g.BeginFused(GraphFusion.LoraLinear, inputs[..n], stackalloc long[] { mask, slotRows, 1 });
+            }
+            else g.BeginFused(GraphFusion.LoraLinear, inputs[..n], stackalloc long[] { mask, slotRows });
             int y = (product ?? MulMat)(g, weight, x);
             int Delta(LoraPart p)
             {
                 int shrunk = g.Op(GraphOp.MulMat, stackalloc[] { p.Down, x }, stackalloc long[] { PrecisionF32 });
                 return g.Op(GraphOp.MulMat, stackalloc[] { p.Up, shrunk }, stackalloc long[] { PrecisionF32 });
             }
-            if (slot == outRows)
+            if (bias >= 0)
+            {
+                y = g.Op(GraphOp.Add, y, bias);
+                if (parts.Count > 0) y = g.Op(GraphOp.Add, y, Delta(parts[0]));
+            }
+            else if (slot == outRows)
             {
                 if (parts.Count > 0) y = g.Op(GraphOp.Add, Delta(parts[0]), y);
             }
@@ -459,6 +505,148 @@ namespace TensorSharp.Graph
             if (biased) gv = g.Op(GraphOp.Add, gv, gateUpBias);
             int y = mm(g, down, g.Op(GraphOp.Swiglu, gv));
             if (biased) y = g.Op(GraphOp.Add, y, downBias);
+            g.EndFused(stackalloc[] { y });
+            return y;
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.HeadRotary"/>: x [d * heads, rows] (contiguous), RMS-normed over each whole row times
+        /// <paramref name="normWeight"/> [d * heads] first where one is given (-1: none), then rotated half against half by
+        /// tables cos and sin [d / 2, heads, rows] that differ per head: [x1 cos - x2 sin, x2 cos + x1 sin], each product its
+        /// own op (the two halves copied out first), the halves concatenated back. Returns [d, heads, rows].
+        /// </summary>
+        public static int HeadRotary(GraphProgramBuilder g, int x, int cos, int sin, long d, long heads, long rows, int normWeight = -1,
+            float eps = 0f)
+        {
+            ArgumentNullException.ThrowIfNull(g);
+            if (d <= 0 || d % 2 != 0) throw new ArgumentOutOfRangeException(nameof(d), "a rotated head has an even, positive width");
+            if (normWeight >= 0) g.BeginFused(GraphFusion.HeadRotary, stackalloc[] { x, cos, sin, normWeight }, stackalloc long[] { 1 }, stackalloc[] { eps });
+            else g.BeginFused(GraphFusion.HeadRotary, stackalloc[] { x, cos, sin }, stackalloc long[] { 0 });
+            int normed = normWeight >= 0 ? RowNorm(g, x, normWeight, layer: false, eps) : x;
+            long half = d / 2, nb1 = d * F, nb2 = d * heads * F;
+            int first = g.Op(GraphOp.Cont, View3(g, normed, half, heads, rows, nb1, nb2, 0));
+            int second = g.Op(GraphOp.Cont, View3(g, normed, half, heads, rows, nb1, nb2, half * F));
+            int r1 = g.Op(GraphOp.Sub, g.Op(GraphOp.Mul, first, cos), g.Op(GraphOp.Mul, second, sin));
+            int r2 = g.Op(GraphOp.Add, g.Op(GraphOp.Mul, second, cos), g.Op(GraphOp.Mul, first, sin));
+            int y = Concat(g, r1, r2, 0);
+            g.EndFused(stackalloc[] { y });
+            return y;
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.HeadGate"/>: attn [d * heads, rows] times <paramref name="scale"/> * sigmoid(logits) per head,
+        /// logits [heads, rows]: the sigmoid, the scale, then a multiply of attn viewed [d, heads, rows] by the gates viewed
+        /// [1, heads, rows]. Returns [d * heads, rows].
+        /// </summary>
+        public static int HeadGate(GraphProgramBuilder g, int attn, int logits, long d, long heads, long rows, float scale)
+        {
+            ArgumentNullException.ThrowIfNull(g);
+            g.BeginFused(GraphFusion.HeadGate, stackalloc[] { attn, logits }, default, stackalloc[] { scale });
+            int gates = Scale(g, g.Op(GraphOp.Sigmoid, logits), scale);
+            int g3 = g.Op(GraphOp.Reshape, stackalloc[] { gates }, stackalloc long[] { 1, heads, rows });
+            int a3 = g.Op(GraphOp.Reshape, stackalloc[] { attn }, stackalloc long[] { d, heads, rows });
+            int y = g.Op(GraphOp.Reshape, stackalloc[] { g.Op(GraphOp.Mul, a3, g3) }, stackalloc long[] { d * heads, rows });
+            g.EndFused(stackalloc[] { y });
+            return y;
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.RowNorm"/>: the RMS norm (<paramref name="layer"/> false) or the layer norm of x's rows [n, rows],
+        /// times <paramref name="weight"/> [n] (-1: none). Returns [n, rows].
+        /// </summary>
+        public static int RowNorm(GraphProgramBuilder g, int x, int weight, bool layer, float eps) => RowNorm(g, x, weight, layer, eps, -1);
+
+        /// <summary><see cref="GraphFusion.RowNorm"/> with a bias [n] added after the weight (Ip[2] = 1, the bias the third input;
+        /// it takes a weight): an affine layer norm, as a direct engine's one-pass norm with gamma and beta computes it.</summary>
+        public static int RowNorm(GraphProgramBuilder g, int x, int weight, bool layer, float eps, int bias)
+        {
+            ArgumentNullException.ThrowIfNull(g);
+            if (bias >= 0 && weight < 0) throw new ArgumentException("a row norm's bias comes with its weight", nameof(bias));
+            if (bias >= 0) g.BeginFused(GraphFusion.RowNorm, stackalloc[] { x, weight, bias }, stackalloc long[] { layer ? 1 : 0, 1, 1 }, stackalloc[] { eps });
+            else if (weight >= 0) g.BeginFused(GraphFusion.RowNorm, stackalloc[] { x, weight }, stackalloc long[] { layer ? 1 : 0, 1 }, stackalloc[] { eps });
+            else g.BeginFused(GraphFusion.RowNorm, stackalloc[] { x }, stackalloc long[] { layer ? 1 : 0, 0 }, stackalloc[] { eps });
+            int y = g.Op(layer ? GraphOp.Norm : GraphOp.RmsNorm, stackalloc[] { x }, default, stackalloc[] { eps });
+            if (weight >= 0) y = g.Op(GraphOp.Mul, y, weight);
+            if (bias >= 0) y = g.Op(GraphOp.Add, y, bias);
+            g.EndFused(stackalloc[] { y });
+            return y;
+        }
+
+        /// <summary>
+        /// <see cref="GraphFusion.PairRotaryAttention"/>: unmasked attention over q [d * heads, rows] and k, v [d * heads, keys], q and
+        /// k first rotated pair by pair by cos and sin [d, rows] where <paramref name="rotate"/> (Wan's interleaved RoPE, its
+        /// tables repeating each pair's angle). The ops are Wan's native graph: each rotated head written as its even results
+        /// then its odd ones, q permuted to [d, rows, heads] and copied, k and v permuted and cast to F16, the F32-accumulated
+        /// flash attention, the result [d * heads, rows].
+        /// </summary>
+        public static int PairRotaryAttention(GraphProgramBuilder g, int q, int k, int v, int cos, int sin, long d, long heads, long rows,
+            long keys, float scale, bool rotate)
+        {
+            ArgumentNullException.ThrowIfNull(g);
+            if (d <= 0 || d % 2 != 0) throw new ArgumentOutOfRangeException(nameof(d), "a rotated head has an even, positive width");
+            if (rotate) g.BeginFused(GraphFusion.PairRotaryAttention, stackalloc[] { q, k, v, cos, sin }, stackalloc long[] { 1, heads }, stackalloc[] { scale });
+            else g.BeginFused(GraphFusion.PairRotaryAttention, stackalloc[] { q, k, v }, stackalloc long[] { 0, heads }, stackalloc[] { scale });
+            int q3 = g.Op(GraphOp.Reshape, stackalloc[] { q }, stackalloc long[] { d, heads, rows });
+            int k3 = g.Op(GraphOp.Reshape, stackalloc[] { k }, stackalloc long[] { d, heads, keys });
+            int v3 = g.Op(GraphOp.Reshape, stackalloc[] { v }, stackalloc long[] { d, heads, keys });
+            if (rotate)
+            {
+                q3 = PairRope(g, q3, cos, sin, d, heads, rows);
+                k3 = PairRope(g, k3, cos, sin, d, heads, keys);
+            }
+            Span<long> permute = stackalloc long[] { 0, 2, 1, 3 };
+            int qa = g.Op(GraphOp.Cont, g.Op(GraphOp.Permute, stackalloc[] { q3 }, permute));
+            int ka = g.Op(GraphOp.Cast, stackalloc[] { g.Op(GraphOp.Permute, stackalloc[] { k3 }, permute) }, stackalloc long[] { GraphFormat.F16 });
+            int va = g.Op(GraphOp.Cast, stackalloc[] { g.Op(GraphOp.Permute, stackalloc[] { v3 }, permute) }, stackalloc long[] { GraphFormat.F16 });
+            int fa = g.Op(GraphOp.FlashAttnExt, stackalloc[] { qa, ka, va }, stackalloc long[] { PrecisionF32 }, stackalloc[] { scale, 0f, 0f });
+            int y = g.Op(GraphOp.Reshape, stackalloc[] { fa }, stackalloc long[] { d * heads, rows });
+            g.EndFused(stackalloc[] { y });
+            return y;
+        }
+
+        /// <summary>Wan's rotary over x [d, heads, rows] (contiguous) with pair-repeated tables [d, rows]: each pair (2j, 2j + 1) as
+        /// (e cos - o sin, o cos + e sin), the even results then the odd ones (wan_rope).</summary>
+        public static int PairRope(GraphProgramBuilder g, int x, int cos, int sin, long d, long heads, long rows)
+        {
+            ArgumentNullException.ThrowIfNull(g);
+            long half = d / 2;
+            int x4 = g.Op(GraphOp.Reshape, stackalloc[] { x }, stackalloc long[] { 2, half, heads, rows });
+            long nb1 = 2 * F, nb2 = d * F, nb3 = d * heads * F;
+            int even = View4(g, x4, 1, half, heads, rows, nb1, nb2, nb3, 0);
+            int odd = View4(g, x4, 1, half, heads, rows, nb1, nb2, nb3, F);
+            // Each pair's angle once: every other value of a table row.
+            int ch = View4(g, cos, 1, half, 1, rows, 2 * F, d * F, d * F, 0);
+            int sh = View4(g, sin, 1, half, 1, rows, 2 * F, d * F, d * F, 0);
+            int ep = g.Op(GraphOp.Sub, g.Op(GraphOp.Mul, even, ch), g.Op(GraphOp.Mul, odd, sh));
+            int op = g.Op(GraphOp.Add, g.Op(GraphOp.Mul, odd, ch), g.Op(GraphOp.Mul, even, sh));
+            int ep3 = g.Op(GraphOp.Reshape, stackalloc[] { ep }, stackalloc long[] { half, heads, rows });
+            int op3 = g.Op(GraphOp.Reshape, stackalloc[] { op }, stackalloc long[] { half, heads, rows });
+            return Concat(g, ep3, op3, 0);
+        }
+
+        private static int View4(GraphProgramBuilder g, int x, long ne0, long ne1, long ne2, long ne3, long nb1, long nb2, long nb3, long offset)
+            => g.Op(GraphOp.View, stackalloc[] { x }, stackalloc long[] { 4, ne0, ne1, ne2, ne3, nb1, nb2, nb3, offset });
+
+        /// <summary>
+        /// <see cref="GraphFusion.FullAttention"/>: softmax(scale q k^T) v per head in F32 over q [d, heads, rows] and k, v [d,
+        /// heads, keys] (contiguous): each permuted to [d, rows, heads] and copied, an F32 flash attention, the result [d * heads,
+        /// rows]; then, given <paramref name="gateLogits"/> [heads, rows] (-1: none), each head's rows times
+        /// <paramref name="gateScale"/> * sigmoid(logit) (a nested <see cref="GraphFusion.HeadGate"/>).
+        /// </summary>
+        public static int FullAttention(GraphProgramBuilder g, int q, int k, int v, long d, long heads, long rows, float scale,
+            int gateLogits = -1, float gateScale = 0f)
+        {
+            ArgumentNullException.ThrowIfNull(g);
+            if (gateLogits >= 0) g.BeginFused(GraphFusion.FullAttention, stackalloc[] { q, k, v, gateLogits }, default, stackalloc[] { scale, gateScale });
+            else g.BeginFused(GraphFusion.FullAttention, stackalloc[] { q, k, v }, default, stackalloc[] { scale });
+            Span<long> permute = stackalloc long[] { 0, 2, 1, 3 };
+            int qp = g.Op(GraphOp.Cont, g.Op(GraphOp.Permute, stackalloc[] { q }, permute));
+            int kp = g.Op(GraphOp.Cont, g.Op(GraphOp.Permute, stackalloc[] { k }, permute));
+            int vp = g.Op(GraphOp.Cont, g.Op(GraphOp.Permute, stackalloc[] { v }, permute));
+            int attention = g.Op(GraphOp.FlashAttnExt, stackalloc[] { qp, kp, vp }, stackalloc long[] { PrecisionF32 },
+                stackalloc[] { scale, 0f, 0f });
+            int y = g.Op(GraphOp.Reshape, stackalloc[] { g.Op(GraphOp.Cont, attention) }, stackalloc long[] { d * heads, rows });
+            if (gateLogits >= 0) y = HeadGate(g, y, gateLogits, d, heads, rows, gateScale);
             g.EndFused(stackalloc[] { y });
             return y;
         }

@@ -3,8 +3,11 @@
 Status: stages S1-S8 and S10 implemented. MiniMax-H3-Image (text to image, editing with up to 16 references, masked
 edits, multi-turn, LoRA plug-ins) runs only on the diffusion runtime; the legacy model was deleted in S10, after its
 outputs were frozen as golden fixtures (see "S10, as built" under section 1.6). S9 (tensor parallelism) and S11 (the
-conditioner on the shared decoder runtime) are design. Corrections made while implementing are marked "(S5)", "(S6)" and
-so on below. Written 2026-11-19 on `feature/h3-image-unified` (cut from `origin/main` ec702639) at ggml `cd6d2b75`; since
+conditioner on the shared decoder runtime) are design. Qwen-Image-2.1 (and Turbo) has since moved onto the runtime too,
+and its legacy pipeline was deleted the same way ([section 3.10](#310-qwen-image-21-on-the-runtime-as-built)), and so
+have MiniMax-H3 video ([section 3.11](#311-minimax-h3-video-on-the-runtime-as-built)) and LTX 2.5 with its Ingredients
+IC-LoRA ([section 3.12](#312-ltx-25-on-the-runtime-as-built)).
+Corrections made while implementing are marked "(S5)", "(S6)" and so on below. Written 2026-11-19 on `feature/h3-image-unified` (cut from `origin/main` ec702639) at ggml `cd6d2b75`; since
 the merge of `origin/main` 19bfb073 (S10) the series builds against main's and CI's pin, ggml `d9fe7bff`, unchanged
 (AGENTS.md). Every statement about upstream is from the sources listed in
 [Appendix A](#appendix-a-upstream-sources-read), at the revisions given there.
@@ -121,14 +124,14 @@ the unfused graph that the same builder emits.
 | Name | Where read | Image-only? |
 |---|---|---|
 | `TS_H3_IMAGE_VAE_BATCH` (tiles a decode call takes, default 64) | `MiniMaxH3ImageVae` | yes |
-| `TS_VIDEO_TEXT_ENCODER`, `TS_VIDEO_VAE` / `--video-text-encoder`, `--video-vae` | `MiniMaxH3Model.ResolveCompanion` | no (H3 video) |
+| `TS_VIDEO_TEXT_ENCODER`, `TS_VIDEO_VAE` / `--video-text-encoder`, `--video-vae` | `MiniMaxH3Model.ResolveCompanion`, from the load's `DiffusionLoadOptions` (§3.13) | no (H3 video) |
 | `TS_H3_INT8_MATMUL` (int8 tensor-core products; BF16 for the image DiT, Q4_K for video) | native offload | no |
 | `TS_H3_CUBLAS_MATMUL`, `TS_H3_CUBLAS_MIN_ROWS` | native offload | no |
 | `TS_H3_CUDNN_ATTENTION`, `TS_H3_CUDNN_ATTENTION_VERBOSE`, `TS_H3_NO_FLASH`, `TS_H3_FLASH_ATTENTION`, `TS_H3_CUDA_BATCHED_ATTENTION` | native attention | no |
 | `TS_H3_FUSED`, `TS_H3_INT8_DEFER`, `TS_H3_INT8_KEEP_WEIGHTS`, `TS_H3_INT8_ONE_PASS`, `TS_H3_FP8_MATMUL` | native fused stages and products | no |
 | `TS_H3_CUDA_F32_PRODUCTS`, `TS_H3_CUDA_F32_BANDS`, `TS_H3_CUDA_BF16_PEDANTIC` | precision oracles | no |
-| `TS_H3_DIT_LAYERS`, `TS_H3_DIT_TRACE_DIR`, `TS_H3_DUMP_*`, `TS_H3_TRACE`, `TS_H3_STAGE_PROFILE`, `TS_H3_UPLOAD_PROFILE`, `TS_H3_PHASE` | measurement and oracle switches (keep list) | no |
-| `TS_H3_UPLOAD_PREFAULT`, `TS_H3_UPLOAD_WORKERS`, `TS_H3_PREFAULT*`, `TS_H3_DIRECT_READ*`, `TS_H3_KEEP_RESIDENT` | weight upload and residency | no |
+| `TS_H3_DIT_LAYERS`, `TS_H3_DIT_TRACE_DIR`, `TS_H3_DUMP_*`, `TS_H3_TRACE`, `TS_H3_STAGE_PROFILE`, `TS_H3_UPLOAD_PROFILE`, `TS_H3_PHASE` | measurement and oracle switches (keep list; all but the two profiles were removed with the retired video pipeline, §3.11) | no |
+| `TS_H3_UPLOAD_PREFAULT`, `TS_H3_UPLOAD_WORKERS`, `TS_H3_PREFAULT*`, `TS_H3_DIRECT_READ*`, `TS_H3_KEEP_RESIDENT` | weight upload and residency (`TS_H3_PREFAULT*` and `TS_H3_KEEP_RESIDENT` were removed with the retired video pipeline, §3.11) | no |
 
 H3-Image itself has no CLI flags. It reuses the generic image flags and the H3 companion flags.
 `QwenImageParams` is the request type, even though the name belongs to another family.
@@ -408,8 +411,8 @@ H100: about 58 GB, so no regression). Otherwise it releases a phase's components
 phase through `IGraphExecutor.Invalidate` on their weight leaves. For example, on an A40 the
 bf16 DiT (40.2 GB) cannot sit beside the Q4_K_M text encoder (18.2 GB). The weights stay
 mapped on the host, so a re-upload is a device copy, not a disk read. `MiniMaxH3DiT.ReleaseDeviceResidency`
-and `QwenImage21Pipeline` (which disposes its conditioner before the DiT) are the two
-precedents that this generalizes. The planner logs its decision once per load and per geometry
+and the retired `QwenImage21Pipeline` (which disposed its conditioner before the DiT) are the two
+precedents that this generalizes; Qwen-Image-2.1's components now declare it (`IResidentComponent.ReleaseAfterPhase`, §3.10). The planner logs its decision once per load and per geometry
 class, and the decision is visible in telemetry.
 
 ### 3.5 Scheduling and batching
@@ -429,12 +432,25 @@ class, and the decision is visible in telemetry.
   (decision D15).
 * The server's `lock (_imageEditLock)` and the per-route `Task.Run` become `Submit` on the
   queue. Progress and previews (`OnStep`) and cancellation keep their observable behaviour.
+* (As built, D09.) The queue is the server's one image queue (process-wide, `_imageEditLock` as its
+  `ComputeLock`), not one per model; clips keep their own driver, one at a time under the video lock.
+  What a picture and a clip share is `TensorSharp.Chat/MediaJobs.cs`: `MediaJobs` counts a job from
+  acceptance until its worker leaves the model (`IsGeneratingMedia`, the media gauge), and each job's
+  model work runs in a `MediaJobTurn`, entered once its driver lets it run. The turn refuses a job whose
+  model was switched while it waited, or is being unloaded (`ModelBase.TryEnterUse`, `IsRetiring`), and
+  otherwise holds a use of the model and its `GpuComputeLock` until the job leaves it, so an unload
+  (`ModelLifecycleService`: retire, wait for uses, dispose under the GPU lock) waits for a running
+  picture exactly as for a clip, and a picture queued behind it is refused (503 on the image routes,
+  the video routes' `InvalidOperationException` messages for clips). Its cancellation is the job's (the
+  queue job's token for a picture, linked to the request's; the request's for a clip), handed to the
+  model through `QwenImageParams.CancellationToken` / `VideoGenerationParams.CancellationToken`, and
+  its `Checkpoint` (the queue job's for a picture) is what the step callbacks call.
 
 ### 3.6 Multi-GPU: tensor parallelism
 
-The precedent is Qwen-Image-2.1's DiT TP (`QwenImage21DiT(..., ITensorParallelGroup tpGroup)`:
+The precedent was Qwen-Image-2.1's DiT TP (the retired `QwenImage21DiT(..., ITensorParallelGroup tpGroup)`:
 whole heads and MLP columns per rank, two all-reduces a block, the native
-`QwenImage21ForwardTp`). On the runtime, a denoiser that declares `Shardable` is emitted per
+`QwenImage21ForwardTp`), which now runs as ranked programs (`QwenImage21Denoiser`, §3.10). On the runtime, a denoiser that declares `Shardable` is emitted per
 rank, as `EmitRankedStep` does for decoders. Each rank takes 56/T heads of the qkv projection
 (qkv is stacked `[q; k; v]` in the Comfy-Org file, so a rank takes rows of each third) and
 14336/T FFN columns. The adaLN projection, the token refiner, the final layer and the PDD head
@@ -468,12 +484,20 @@ product) where that moves fewer bytes than the ops beside the product: ggml-meta
 product that accumulates into its result, so beside it the expand writes an [out, rows] F32
 delta that the add reads again (16 bytes an element, plus the slots' concatenation of a stacked
 qkv). At 4 MP that is qkv, out and fc1; fc2 (its input 2.7 times its output) keeps its ops.
+The `cpu` and `cuda` tensor executors serve the region in a diffusion transformer's wide step (a
+program with F32 products, or on an executor its family marked `ServesWideDitRegions`:
+`TensorGraphExecutor.TryLoraLinearInPlace`, the product once, each part's update added into its
+slot's columns), with the ops' bytes and without their per-slot sums and concatenation.
 Elsewhere the region's ops run (shrink, expand and an add per slot).
 
 ### 3.8 Cancellation, progress and previews
 
 The `CancellationToken` is checked between phases, between steps and between VAE tile rows. A
-cancelled job releases its activations and leaves weights resident. Progress is
+cancelled job releases its activations and leaves weights resident. (As built, D09: Qwen-Image-2.1 and
+MiniMax-H3-Image take it from `QwenImageParams.CancellationToken` and MiniMax-H3 video from
+`VideoGenerationParams.CancellationToken`, as LTX 2.5 already did; before, they passed none, and a
+picture stopped only where a host's step callback threw. The CLI hands them a token its first Ctrl+C
+cancels, exit code 130.) Progress is
 `(phase, step, total, preview?)`. Previews decode the current x0 estimate (`x - sigma * v` for
 flow models) at a reduced size through `IVaeCodec.Preview`, with masked previews composited
 (Qwen's `PreviewCount` semantics). The server's SSE frames (`imageGenerate`/`imageEdit` with
@@ -484,9 +508,317 @@ flow models) at a reduced size through `IVaeCodec.Preview`, with masked previews
 | Family | Needs from the runtime | Fits by |
 |---|---|---|
 | MiniMax-H3 video (`MiniMaxH3Pipeline`) | two streams (video, audio) with different shifts and a velocity scale (`ShiftSlope`); keyframes and Ref2VA references; audio VAE; video preview | `StepOutput` with several named outputs; a recipe with per-stream sigmas; `IVaeCodec` per modality; the same layout and segment machinery (H3-Image's layout is a subset) |
-| Qwen-Image-2.1 (`QwenImage21Pipeline`) | CFG (two branches); a prefix K/V cache (text and reference rows are modulated at t = 0 and do not attend to the target, so their K/V are fixed across steps); Philox noise; DiT TP; PDD LoRA heads (Fun-Acc: per-step heads replacing `proj_out`) | `DiffusionGuidance.Cfg`, batched as two sequences; `DenoiserCaps.PrefixCacheable` (State leaves for the cached K/V); `INoiseSource`; §3.6; the "heads by step" policy (§5.4), the same idea as H3's PDD |
-| Wan 2.x (`WanVideoModel`) | T5 conditioner; UniPC multistep (sampler state); CFG; causal 3-D VAE in temporal chunks; A14B's two experts switched by sigma | stateful `ISampler`; a recipe with `DenoiserStage[]` selected by sigma range |
-| LTX 2.5 (`Ltx25Pipeline`) | Gemma prompt encoder plus connector; audio and video; two stages (base, then latent upsampler, then refine with a distilled LoRA); IC-LoRA references | `SamplingRecipe.Stages` with a latent transform between stages; per-stage adapter sets |
+| Qwen-Image-2.1 (migrated: §3.10) | CFG (two branches); a prefix K/V cache (text and reference rows are modulated at t = 0 and do not attend to the target, so their K/V are fixed across steps); Philox noise; DiT TP; PDD LoRA heads (Fun-Acc: per-step heads replacing `proj_out`) | `DiffusionGuidance.Cfg`, batched as two sequences; `DenoiserCaps.PrefixCacheable` (State leaves for the cached K/V); `INoiseSource`; §3.6; the "heads by step" policy (§5.4), the same idea as H3's PDD |
+| Wan 2.x (migrated: §3.14) | T5 conditioner; UniPC multistep (sampler state); CFG; causal 3-D VAE in temporal chunks; A14B's two experts switched by sigma | stateful `ISampler`; a recipe with `DenoiserStage[]` selected by sigma range |
+| LTX 2.5 (migrated: §3.12) | Gemma prompt encoder plus connector; audio and video; two passes (half size, then the x2 latent upsampler, then refinement at full size); ancestral Euler with per-token guide masks; the Ingredients IC-LoRA for identity references | `DiffusionVideoJob.Stages` with `IVideoDiffusionFamily.NextStage` between passes; `IConditionedSampler` (`SamplerInputs`: noise, denoise mask, clean latents); the Ingredients set as an `AdapterSet` |
+
+### 3.10 Qwen-Image-2.1 on the runtime (as built)
+
+Qwen-Image-2.1 and its Turbo checkpoint run only on the diffusion runtime (`TensorSharp.Models/Models/QwenImage21`); the
+bespoke `QwenImageModel` → `QwenImage21Pipeline` → `QwenImage21DiT` path, its native whole-graph forward
+(`ggml_ops_qwen_image21.cpp`, `TSGgml_QwenImage21Forward[Tp]`) and its pure-C# transformer (`QwenImage21ManagedDiT` and its
+CPU kernels) were deleted once their outputs were frozen.
+
+| Piece | On the runtime |
+|---|---|
+| Model and host wiring | `QwenImage21DiffusionModel` behind the `qwen_image` descriptor (`ServingContract.SharedDiffusionRuntime`, TP on the multi-GPU GGML backends); the CLI, server, Web UI and TensorAgent load it; `IImageGenerationModel`, `ILoraPluginHost` and the multiple-choice scorer keep their contracts |
+| Family | `QwenImage21Family`: 64 channels at 1/16, Philox noise with the edit stream keyed to the caller's pictures (`QwenImage21Noise`, `TS_QWEN21_EDIT_NOISE`), the canvas rules (`QwenImage21Canvas`: explicit size, the server's default size, 2048² or 1024² on cpu, kept source size, mask canvas), one resize a reference shared by the vision tower and the VAE, and the recipes: the base checkpoint's dynamic shift (`DiffusionSchedule.DynamicShift`, mu from the target's tokens), Turbo's eight published sigmas (`DiffusionSchedule.NodeSets`, any other count refused), a LoRA recipe's node sets |
+| Denoiser | `QwenImage21Denoiser`: the transformer emitted as `GraphProgram`s node for node as the native graph built it (`QwenImage21Denoiser.Emit.cs`), on the GGML graph executor (cpu, metal, cuda, vulkan) and the managed tensor executor (cpu); the prefix K/V cache as state leaves (an extract program at the first step, a cached one after; two caches for a CFG pair; declined above half the device's free memory); unmerged LoRA from `QwenImage21LoraSet`'s descriptors (stacked shrinks, DoRA row scales, per-step output heads, norm replacements); TP as ranked programs (`CompileForRank`, `RunRanked` with exact F32 sums) over Megatron shards (`ShardBlocks`) |
+| Conditioner, VAE | the existing Qwen3-VL-8B encoder and VAE wrapped as components that release their device memory after each phase (`ReleaseAfterPhase`), as the pipeline did |
+
+Runtime pieces added for it, all family-neutral: `SamplingRecipe` dynamic-shift and node-set schedules with token-dependent
+sigmas (`SigmasFor(steps, tokens)`), per-request noise (`IDiffusionFamily.Noise(request)`), `IDenoiser.FinishRequest`,
+canvas-aware reference policies, `IResidentComponent.ReleaseAfterPhase`, `SharedDiffusion/PhiloxNoise` (also LTX-2.5's and
+MiniMax-H3's draws), `GraphFusion.PairRotary` (served by the managed executor), `GraphOp.Gelu` and `GraphOp.Pad` on the
+tensor executors, a recycling CPU allocator for the managed executor's step buffers, and per-program wide-token tuning: the
+CUDA offload's choices that were the native graph's (Q4_K and Q6_K products on cuBLAS from 256 rows, strided-Q cuDNN
+attention, BF16 products on float weights) are neither a family check in native code nor part of the IR. A program names
+its family's measured tuning as a key only (`GraphWideTokenProfile`, part of its signature); the GGML backend owns what the
+key means (`GgmlWideTokenLowering`, which the family registers its `GgmlWideTokenRoutes` with when the profile is made,
+`QwenImage21Tuning`) and hands the routes to the native graph (`TSGgml_GraphWideTokenRoutes`) at compile. A profile lowers
+one way for the life of the process, so programs that share a signature lower alike. Programs without a profile (MiniMax-H3,
+MiniMax-H3-Image, LTX-2.5) are marked wide alone and take the offload's defaults. ggml stays unpatched.
+
+Evidence (Linux x64, 4-core Xeon, ggml `d9fe7bff` unchanged): on ggml_cpu the programs give the retired native forward's
+bytes on synthetic fixtures (with and without LoRA, through extract and cached steps) and on the real Q4_K_M transformer;
+whole requests through the public API (text to image, an edit, a masked edit, CFG with a negative prompt and previews, a
+LoRA) gave byte-identical PNGs; on a two-rank loopback group the sharded predictions (full, extract, cached) equal the
+retired TP forward's byte for byte. The managed executor is within 1e-4 relative L2 of the retired pure-C# transformer on
+the fixtures. Those outputs are frozen (`InferenceWeb.Tests/Fixtures/QwenImage21/LegacyGoldens`) and the runtime is held to
+them on every lane. On ggml_cuda (RTX 4000 Ada, CUDA 13.2) the programs give the retired graph's bytes on the same nine
+fixture cases. Two changes were needed for that: the emitter asks the backend whether it runs a segment's flash attention,
+as the retired graph did (`TSGgml_FlashAttnSupported`), and falls back to the retired explicit attention where it does not;
+ggml-cuda has no kernel for the fixtures' head size 32. The extract step's plan also owns and frees its compute memory. Whole
+requests gave byte-identical PNGs in the retired pipeline's time or less: text to image at 1024² and 2048², an edit, a
+masked edit, keep source size, CFG with previews, and a LoRA. Peak VRAM was the retired pipeline's, except an edit
+(+293 MiB) and the LoRA (+68 MiB). Not yet validated on Metal or Vulkan hardware, and multi-GPU TP only through loopback
+numerics: the commit before the deletion (f981cb6) keeps the live A/B tests and probes for a machine that has them.
+
+The legacy path's tuning switches went with it (`TS_QWEN21_FLASH`, `_PAD_MASK`, `_CUDNN_ATTENTION`, `_CUBLAS_MATMUL`,
+`_CUBLAS_MIN_ROWS`, `_GRAPH_REUSE`, `_GRAPH_TRACE`, `_PREFIX_CACHE`, `_PREFIX_CACHE_TYPE`, `_PREFIX_CACHE_MAX_MIB`, the seven
+`_CPU_*` and `_MEMORY`); `RemovedCliFlags` refuses each at startup with what to do instead.
+
+### 3.11 MiniMax-H3 video on the runtime (as built)
+
+MiniMax-H3 (FL2VA and Ref2VA, with and without its LightX2V Turbo plug-ins) runs only on the diffusion runtime's video
+pipeline. The bespoke `MiniMaxH3Pipeline`, the audio-video DiT that the native whole graph served (`MiniMaxH3DiT`,
+`TSGgml_MiniMaxH3DitForward`, `ggml_h3_lora.h`, `ggml_h3_graph_inputs.h`) and the direct DiT (`MiniMaxH3DirectDiT`) were
+deleted once their steps were frozen.
+
+| Piece | On the runtime |
+|---|---|
+| Pipeline | `SharedDiffusion/DiffusionVideoPipeline`: the image pipeline's sibling for a clip (phases Condition, EncodeReferences, EncodeAudio, Denoise, Decode, DecodeAudio), with the same residency plan (`ResidencyPlanner`, which now plans an audio VAE as a fourth component) and component contract; several streams a step (`DenoiseStepInputs.Streams`, `SamplingRecipe.StreamShifts`); progress and telemetry stages as the retired pipeline reported them |
+| Family | `MiniMaxH3Family` (`IVideoDiffusionFamily`): request rules (`MiniMaxH3Requests`), the packed layout, Philox noise for both streams, keyframe and reference encodes, the dual-shift audio carrier and its endpoint scale, the base schedule (shift 12 / 3) and a plug-in's recipe (Turbo: linspace, shift 6 / 3) |
+| Denoiser | `MiniMaxH3Denoiser`: the 50-block trunk emitted as one `GraphProgram` a step and the 2 token-refiner blocks (with the condition projection) as a program of their own, run once a prompt and LoRA set and read by the step as an input (the retired direct DiT cached its refined text the same way), node for node as the retired native graph built them (curve-table AdaLN, three-axis float RoPE, the refiner without it, the q8_1 guard around quantized products on the GGML executor); on the GGML graph executor (`ggml_cpu`, `ggml_cuda` with the shared DiT offload's fused regions, `ggml_metal`) and the tensor executors (`cpu`, `cuda`, `mlx`), each with the products the retired direct DiT took on its backend: F32 on direct CUDA (`FloatProducts`, the retired DiT's pedantic-F32 bands, `CudaGraphExecutor.FloatDitProduct`) and MLX, the managed executor's own on `cpu` (`ManagedQuantizedOps`, whose block-format kernels quantize a few rows' activations; its intermediates recycled from block to block, `RecyclingCpuAllocator`), none with the guard. The `cpu` and `cuda` executors serve the step's `DitAttention` regions in F32 with bounded scratch (the retired direct DiT's blocked attention on the host; on CUDA strided-batched GEMMs that read the heads where they lie, over groups of eight heads, or one past 100 GFLOP with half operands as the retired DiT took them, in chunks of query rows, each block's with its q/k norm and NeoX rotation on the retired DiT's kernels), its `LoraLinear` regions in place (`TryLoraLinearInPlace`) and its `AdaLnModulate` and `GatedResidual` regions with the retired direct DiT's row kernels (the RMS norm with its weight in one pass, then each segment's rows modulated or gated in place, the segments read from the table's host values); one plan per geometry; on direct CUDA the plans and the step's pooled intermediates go back before the decode; the audio prediction's shift slope applied on the host |
+| LoRA | `MiniMaxH3LoraSet` as an `AdapterSet`: unmerged `LoraLinear` regions (q, k, v as the three slots of the qkv product; fc1's [value; gate] halves swapped at load); F16 factors on the GGML GPU backends, F32 on `ggml_cpu` and the tensor executors |
+| Components | the existing text encoder and vision tower (released after their phase, as the retired pipeline disposed them per clip), the video VAE and the audio VAE; on `ggml_metal` the denoiser and both VAEs release after every phase (the retired pipeline released them before each text encoder) |
+| Placement | `--layer-split N` on `cuda` and `ggml_cuda` (contract `ServingContract.SharedDiffusionRuntime`): the 50 blocks as whole-block stages (`DenoiserStages`, balanced by weight bytes), one program a stage on its device, the first with the latents' inputs, the token refiner and the patch projections, the last with the final layer and both heads, the one packed sequence's residual stream handed on in F32; each stage's weights and LoRA factors on its device; the text encoder, vision tower and VAEs on the first GPU; residency budgets the largest stage's share. Two host devices give one device's steps bit for bit on every frozen case (`MiniMaxH3DenoiserTests.WholeBlockStagesMatchOneDeviceOnTheManagedExecutor`); the two-GPU tests (direct CUDA, ggml_cuda) pass on two RTX PRO 4000s, and the real checkpoint's frames over two stages are byte-identical to one GPU's on both backends (docs/models/minimax-h3.md, Multiple GPUs). `--tp N` on `cuda` (`DenoiserRanks`, Megatron): each rank's program holds its rows of each third of the stacked qkv (heads / N heads) and of each half of the stacked [gate | value] fc1, and its input columns of the attention output projection and fc2 (`DitShards`, host copies freed with the denoiser), with a `GraphOp.AllReduce` after each of those two partials before the gated residual; the AdaLN projections, norms, patch projections, final layer and heads whole on every rank (every rank emits the final layer, the result is rank 0's); the token refiner whole on rank 0, its rows every rank's input; the LoRA set's trunk factors sharded per rank when it is bound (up rows for qkv and fc1, down columns for out and fc2, whose updates join the partials before the sum); degrees that do not divide the heads, the FFN or a row-parallel projection's quant blocks refused at load; residency budgets the largest rank's share. Two and four simulated host ranks give one device's steps within relative L2 2.3e-7 on every splitting frozen case, with and without the LoRA plug-in (`MiniMaxH3DenoiserTests.TensorParallelRanksMatchOneDeviceOnTheManagedExecutor`; the Q4_K fixture's 256-column output projection does not split over two and is refused); the two-GPU direct CUDA test passes, and the real checkpoint's 17-frame clip took 62.5 s to denoise against 110.0 s on one GPU (PSNR 42.0 dB; with the Turbo plug-in, which one 24 GB GPU cannot hold on `cuda`, 17.3 s against 24.9 s over two stages). Tensor parallelism on ggml_cuda (its ranked runner takes no DiT regions) and the hybrid are gaps |
+
+Runtime pieces added for it, all family-neutral: `DiffusionVideoPipeline` and `IVideoDiffusionFamily`, the
+`EncodeAudio` and `DecodeAudio` phases, `DiffusionComponent.AudioVae`, step streams, `GraphEmitter`'s float-products
+mode, and the tensor executors' served `DitAttention`, in-place `LoraLinear` and row-kernel `AdaLnModulate` and
+`GatedResidual` for a diffusion transformer's wide steps (programs with F32 products, or an executor marked
+`ServesWideDitRegions`; the generic attention held every head's scores of the sequence at once: 0.7 GB at 1,768 tokens,
+274 GB at a 1280x768x107 clip's 35K). ggml stays unpatched.
+
+The retired path's switches went with it (`TS_H3_PHASE`, `TS_H3_TRACE`, `TS_H3_DIT_LAYERS`, `TS_H3_DIT_TRACE_DIR`,
+`TS_H3_DUMP_VEL_V`, `TS_H3_DUMP_VEL_A`, `TS_H3_PREFAULT`, `TS_H3_PREFAULT_THREADS`, `TS_H3_KEEP_RESIDENT`); `RemovedCliFlags`
+refuses each at startup with what to do instead.
+
+Evidence (NVIDIA A40, Intel Xeon Gold 6342, ggml `2ca32666` unchanged; the retired path built from `d23ee0be` with the same
+ggml): the retired DiT's steps on the synthetic fixture's eight cases (text with vision spans, keyframes, Ref2VA's picture
+and sound references, two sigmas, BF16/Q8_0/Q4_K, two with the LoRA) are frozen per lane in
+`InferenceWeb.Tests/Fixtures/MiniMaxH3/LegacyGoldens/` and `MiniMaxH3DenoiserTests` holds the runtime to them: `ggml_cuda`
+gives their bytes in all eight, `ggml_cpu` in the six without LoRA (the LoRA cases within 7.6e-4: the retired graph ran
+q, k and v's downs as one stacked product), direct `cuda` lands within 3.1e-7 of the retired direct DiT in every case and
+managed `cpu` within 5.3e-7 in seven (Q8_0 7.6e-4: its quantized activations flip one rounding). Whole clips on `ggml_cuda`
+(640x384x22: t2v at 20 steps, i2v, fl2v and Ref2VA at 8) gave the retired pipeline's decoded RGB and WAV byte for byte in
+every alternating round, at 0.989x to 1.015x its median wall time; the Turbo plug-ins take the unmerged route above and
+changed numerically, as close to two F32 references as the retired merged route was, at 1.02x. Direct `cuda` clips ran
+2-13% faster and managed `cpu` 2-6% faster. Each served region of the tensor executors replaced a measured regression
+against the retired direct DiT (the model card lists them). The model card has the timings. Not yet validated on Metal or
+MLX hardware.
+
+### 3.12 LTX 2.5 on the runtime (as built)
+
+LTX 2.5 Distilled (text, image guides at any frame, keyframes, and the Ingredients identity references) runs only on the
+diffusion runtime's video pipeline. The bespoke `Ltx25Pipeline`, its sampling loop (`Ltx25Sampling`), the direct denoiser
+that ran each op through `DirectContext`/`DirectOps` and the Ingredients adapter that added B (A x) beside each direct
+projection (`Ltx25LoraAdapter`) were deleted once their steps were frozen.
+
+| Piece | On the runtime |
+|---|---|
+| Pipeline | `DiffusionVideoPipeline` with passes: `DiffusionVideoJob.Stages` (named `first-pass` and `refinement`, or `single-pass`), each with its sigmas; between two passes the family's `NextStage` makes the next pass's state (the x2 latent upsampler, the guides encoded again at full size, fresh noise at the refinement's first sigma); progress reports the pass as its stage and numbers steps across passes |
+| Family | `Ltx25Family`: the request's settings (`Ltx25GenerationSettings`), image guides and Ingredients references, the publisher's .7 first-pass strength for a shorthand first image, Philox noise for both streams (initial and per step), the per-token timesteps of guided tokens (`StepInput`: denoise weight times sigma), the keyframe markers, companion prefetch, and the decodes |
+| Samplers | `EulerDenoisedSampler` and `EulerAncestralSampler` (`IConditionedSampler`): Euler through the x0 estimate and the distilled pipeline's euler_ancestral loop (eta 1, noise scale 1), each blending guided tokens toward their clean latents by the denoise mask before and after the step, in the reference's float32 order; the family hands each stream its noise, mask and clean latents (`SamplerInputs`) |
+| Denoiser | `Ltx25Denoiser`: the 48 AV blocks emitted as one `GraphProgram` a step in the direct denoiser's op order, on the backend's tensor executor (`cuda`, `mlx`, managed `cpu`) with direct products (`TensorGraphExecutor.DirectProducts`: each product on the kernel `DirectLinear` took on that backend; on CUDA the F16 prefill GEMM over K-quant weights, the tile kernels over 2-31 rows, pedantic F32 for exact adapter factors). New regions carry what the direct denoiser fused: `HeadRotary` (the q/k RMS norm, then per-head NeoX tables in place), `FullAttention` (the bounded pedantic F32 attention past 512 queries and keys, the streaming F32 kernel below, with the fused `2 * sigmoid` head gate) and `RowNorm`; the CUDA executor serves them with the direct engines' kernels (`CudaGraphExecutor.DirectDit`), MLX with its SDPA and fused rope, managed CPU with its blocked attention. A pass's later steps rerun the program its first step compiled, writing only the new timestep features (the sampler steps the same arrays in place); other geometries find their plan by signature. On CUDA each projection uploads at its first product, as the direct denoiser uploaded it, so a block's upload overlaps the device work queued before it (`TensorGraphExecutor.BeforeDirectProduct`: the weight's file pages warmed and the read-ahead moved to its block just before); after the phase the device copies go (`ReleaseAfterPhase`) |
+| LoRA | `Ltx25LoraSet` as an `AdapterSet` (the adapters' payload): the Ingredients pairs validated against the checkpoint at open, read and widened exactly to F32 on first use (preloaded in the background when a reference clip starts), applied unmerged as `y + B (A x)` products with exact F32 weights; bound to one plan generation, released before a set is replaced |
+| Components | `Ltx25Conditioner` (the Gemma 4 encoder and connectors, a four-entry prompt cache, device copies released after each new prompt), `Ltx25VideoCodec` (encoder, convolutional or diffusion decoder, upsampler) and `Ltx25AudioCodec`; the denoiser releases its device copies after its phase (`ReleaseAfterPhase`), as the direct denoiser did before the decode |
+
+Runtime pieces added for it, all family-neutral: passes (`Stages`, `NextStage`, `StepState.Stage`), conditioned samplers
+(`IConditionedSampler`, `SamplerInputs`, `DiffusionSamplerKind.EulerDenoised`/`EulerAncestral`), the `HeadRotary`,
+`FullAttention` and `RowNorm` regions with their reference ops, `IGraphWeight.ExactProducts`, the executors'
+`DirectProducts` mode and its `BeforeDirectProduct` hook, and large `PhiloxNoise` draws (and LTX's rotary tables) split
+across cores with the same bits. ggml stays unpatched.
+
+The direct denoiser's and pipeline's switches went with it (`TS_LTX25_CUDA_ATTN`, `TS_LTX25_CUDA_FUSED_HEAD_GATE`,
+`TS_LTX25_FUSED_ROPE`, `TS_LTX25_CUDA_TILE`, `TS_LTX25_CUDA_REQUIRE_TILE`, `TS_LTX25_CUDA_F16_DEQUANT`,
+`TS_LTX25_STAGE_TIMING`, `TS_LTX25_CUDA_SOURCE_UPLOAD` with its upload session), and so did the prompt encoder's
+candidate-kernel switches (`TS_LTX25_CUDA_PREFAULT`, `TS_LTX25_CUDA_PREFAULT_WORKERS`, `TS_LTX25_DEVICE_PROMPT_MATH`,
+`TS_LTX25_CUDA_BF16_GEMM`, `TS_LTX25_MLX_BF16_GEMM`), each keeping the default it had; `RemovedCliFlags` refuses each at
+startup with what to do instead. `TS_LTX25_INGREDIENTS_LORA` (the adapter's path) stays.
+
+Evidence (NVIDIA A40, Intel Xeon Gold 6342, ggml `bb877c0c` unchanged; the retired path built from `c178bfc` with the same
+ggml and checkpoint): the retired denoiser's steps on the synthetic checkpoint (the oracle's four cases, each with and
+without a synthetic rank-2 Ingredients adapter over every adapted projection) are frozen per lane in
+`InferenceWeb.Tests/Fixtures/Ltx25/LegacyGoldens/`, and the runtime gives their bits on `cpu` and `cuda`. Real-checkpoint
+steps at five generation geometries (a synthetic rank-128 adapter with the Ingredients layout standing in for the gated
+one) are bit-identical on `cuda`, two of them on `cpu` too. Whole clips (t2v, i2v, three keyframes, 121 frames, and an
+Ingredients reference clip) gave the retired pipeline's RGB and both PCM channels byte for byte in every alternating round,
+at 0.973x to 1.003x its wall time on the final code; a 256x256x9 clip on `cpu` was bit-identical too. A step's peak live
+device memory is 0.3-0.5 GB lower, while the pool caches 0.3-0.4 GB more freed blocks at that peak (returned before an
+allocation would fail). Three changes made that so: the first step's uploads at first product, parallel host draws, and
+the Ingredients update added in place (without them the runtime ran up to 1.8% slower and an Ingredients pass held 2.4 GB
+more). The model card has the tables. Not validated on Metal or MLX hardware, nor with the gated adapter itself.
+
+### 3.13 Load options and configuration scope (D04, as built)
+
+What a diffusion model is loaded with besides its weights and placement is one immutable snapshot,
+`DiffusionLoadOptions` (`TensorSharp.Models/DiffusionLoadOptions.cs`), with the scope and effective time D04 gives the
+LLM side's placement (`docs/design/runtime-architecture-round1.md` section 4):
+
+* **Created** by a host from its input channels, once: each flag, else its environment variable, else the default. The
+  CLI builds it from `DiffusionLoadOptions.FromEnvironment()` and its flags (`--qwen-image-*`, `--qwen-image-variant`,
+  `--video-*`, `--audio-vae`, `--lora*`); the server resolves it in `ServerOptionsBuilder.ResolveDiffusionLoadOptions`
+  (the same flags plus `--width`/`--height`, with the LoRA preflight) and sets `ModelService.Diffusion`.
+* **Carried** like the placement: `ModelBase.Create(path, backend, placement, tpGroup, draft, diffusion)` (and the
+  `BackendSession` overload) puts it on `ModelCreateContext.Diffusion`; each family's factory passes it to its constructor
+  (`options`), which keeps it as `ModelBase.DiffusionOptions`. `ModelLifecycleService` takes the host's options (or the
+  environment, once, as a load begins) and its post-load warnings about skipped plug-ins and a stray checkpoint
+  declaration read the same snapshot. The CLI's interactive reload passes the session's.
+* **Read** only from the snapshot afterwards. A direct constructor call or the compatibility `ModelBase.Create(path,
+  backend, int tp, ...)` overload passes none; the model then reads the environment once, as it is constructed. Changing a
+  variable after a load changes the next load only.
+
+| Setting (variable, flag) | Field | Read by | Effective |
+|---|---|---|---|
+| `TS_QWEN_IMAGE_VAE`, `TS_QWEN_IMAGE_TE`, `TS_QWEN_IMAGE_MMPROJ` (`--qwen-image-vae/-vl/-mmproj`) | `QwenImageVae`, `QwenImageTextEncoder`, `QwenImageMmproj` | Qwen-Image-2.1 constructor | load |
+| `TS_QWEN_IMAGE_VARIANT` (`--qwen-image-variant`) | `QwenImageVariant` | Qwen-Image-2.1 constructor (`QwenImage21Turbo.Resolve`); the server's stray-declaration warning | load |
+| `TS_QWEN_IMAGE_LORA` (retired, refused by name) | `RetiredQwenImageLora` | Qwen-Image-2.1 constructor | load |
+| `TS_LORAS` (`--lora`, `--lora-scale`, `--lora-config`) | `Loras` (an unreadable list is kept as its error and refused by a family that takes plug-ins, `ReadLoras`) | Qwen-Image-2.1, MiniMax-H3, MiniMax-H3-Image constructors; the server's skipped-plug-in warning | load (`SetLoras` still swaps at run time) |
+| `TS_VIDEO_TEXT_ENCODER`, `TS_VIDEO_VAE` (`--video-text-encoder`, `--video-vae`) | `VideoTextEncoder`, `VideoVae` | MiniMax-H3, MiniMax-H3-Image, LTX 2.5, Wan constructors | load |
+| `TS_VIDEO_AUDIO_VAE` (`--audio-vae`), `TS_VIDEO_UPSCALER` (`--video-upscaler`), `TS_VIDEO_DIFFUSION_VAE` (`--video-diffusion-vae`) | `VideoAudioVae`, `VideoUpscaler`, `VideoDiffusionVae` | MiniMax-H3 / LTX 2.5 constructors | load |
+| `TS_VIDEO_DIT2` (`--video-dit2`) | `VideoDit2` | Wan constructor | load |
+| `TS_VIDEO_TOKENIZER` | `VideoTokenizer` | MiniMax-H3(-Image) conditioners, each time they open the text encoder | load (was: each encoder open) |
+| `TS_LTX25_INGREDIENTS_LORA` | `Ltx25IngredientsLora` | LTX 2.5 constructor and `TryLoadIngredientsAdapterIfPresent` | load (was: also each reattach) |
+| `TS_QWEN_IMAGE_WIDTH`/`HEIGHT` (server `--width`/`--height`) | `DefaultImageWidth`/`Height`, parsed once into `QwenImage21Family.DefaultSize` | the family's canvas | load (was: every request) |
+| `TS_QWEN21_EDIT_NOISE` | `EditNoise` (checked per request, as before) | Qwen-Image-2.1 request | load (was: every request) |
+| `TS_QWEN_IMAGE_CPU_MEMORY_CHECK` | `CpuMemoryCheck` | Qwen-Image-2.1 request on `cpu` | load (was: every request) |
+
+`QwenImage21Canvas` takes the default size as an argument and reads no environment (`DefaultSize()` remains as the
+environment channel's parse, for tools and tests). The hosts no longer publish these values: the CLI publishes none of
+them, and the server's `ApplyQwenImageCompanionCliFlags` (which publishes exactly what the flags give) is kept only for
+integrations that still read the variables, as `ApplyTensorParallelCliFlags` is. TensorAgent still publishes the companion
+variables per catalog entry (`DiffusionCompanions.Publish`) and loads through a model service without explicit options,
+so its loads read them once each, as before.
+
+**Process scope.** `TS_DIFFUSION_PRODUCTS` is latched by the native products (`int8_use`, a function-local static read with
+`getenv` at the first wide product), so it is a `ProcessSettings` claim (`DiffusionProductsConfig.Claim/TryClaim`,
+setting `TS_DIFFUSION_PRODUCTS`): the CLI and the server claim their `--diffusion-products` value when they publish it
+(the variable is still published, through `NativeEnvironment`, because the native library reads it), and every Qwen-Image-2.1,
+MiniMax-H3 and MiniMax-H3-Image load on `ggml_cuda` claims the value the native library will run
+(`DiffusionProductsConfig.NativeChoice`: `int8`/`int8-all` spelled exactly in any case, else `bf16`) once the load has
+succeeded and before any of its products runs (`DiffusionProductsClaim.ForLoad`; a refused load claims nothing). The first value wins, as it always did; a later load that finds another value
+runs the first and prints the conflict with the first claimant's name instead of passing it off as its own choice.
+
+**Not a process setting.** `VaeReferenceMath.UseGpuConv` and `UseFusedGraph21` were process statics each Qwen-Image VAE
+overwrote from its backend when it was made, so a VAE on the pure-C# `cpu` backend and one on a GGML backend in one
+process (a second GGML backend type is refused, `cpu` is not) ran each other's choice. They are managed switches, not a
+native latch, so they became the VAE's own: `QwenImage21Vae` applies its `Switches` for the length of each encode and
+decode (`VaeReferenceMath.Use`, an async-local scope the work it starts inherits); outside one, the settable process
+defaults apply (the oracle tests and benchmarks set them).
+
+**Left as environment diagnostics** (read where they are used, not model-instance settings): `TS_H3_*` (dumps, stop
+layers, `TS_H3_TE_GROUP`, `TS_H3_TEXT_PREFAULT`, `TS_H3_CUDA_MAPPED_VAE_WEIGHTS`), `TS_VRAM_HEADROOM_MB`,
+`TS_VIDEO_READAHEAD`/`_WORKERS`, `TS_WAN_VAE_TILE`, `TS_WAN_VAE_GEMM_MAX_MB`, `TS_WAN_HEARTBEAT_S`,
+`TS_WAN_METAL_TENSOR_API` (`TS_WAN_DEBUG_DUMP` and `TS_WAN_DIRECT_TIMING` went with the bespoke Wan DiT, §3.14), `TS_ACESTEP_CODES`, `TS_ACESTEP_DUMP`, the managed CPU GEMM's
+`TS_CPU_GEMM_KC`/`_NT`/`_THREADS` (read once into statics) and `MLX_ENABLE_TF32` (a process claim already,
+`Ltx25Architecture`).
+
+**Behaviour.** A single load with the same inputs picks the same files, canvas and noise. What changed: a variable changed
+after a load (`TS_QWEN_IMAGE_WIDTH`, `TS_QWEN21_EDIT_NOISE`, `TS_QWEN_IMAGE_CPU_MEMORY_CHECK`, `TS_VIDEO_TOKENIZER`,
+`TS_LTX25_INGREDIENTS_LORA`) no longer reaches the loaded model; an off-grid or half-set default size is warned about when
+the model loads instead of at its first request; a conflicting products value is reported. On the server, whose options
+are resolved once at startup, a variable changed while it runs no longer reaches a later model switch (as for the
+placement); a host that loads without explicit options (TensorAgent) reads the environment at each load, as before.
+
+**Validation** (cloud container, 4 cores, ggml `v1.1.1` `bb877c0` unchanged, ggml-cpu only): `DiffusionConfigurationScopeTests`
+(12 tests: the snapshot read once and every variable a field, an unreadable plug-in list refused only by a family that
+takes plug-ins, MiniMax-H3's companions and plug-ins fixed at load with the next load taking the change, explicit options
+winning through `ModelBase.Create` and through the server's model service, the server's flags resolved first and not
+written back, Qwen-Image's declaration and named companion from its options, its canvas and edit noise from its
+snapshot, Wan's companions from its options, the LTX reattach not reading the environment, the products claim and its
+conflict, the VAE switch scope). The QwenImage, MiniMaxH3, Ltx25, Wan, Diffusion, ConfigurationScope, ServerOptions, Cli,
+ModelService, Lifecycle, Lora, Canvas and Products filter: 3702 tests at `817a02d` (3470 passed, 0 failed, 232 skipped),
+3714 after (3482 passed, 0 failed, 232 skipped: the 12 new). The whole `InferenceWeb.Tests` suite after: 15602 (14137
+passed, 0 failed, 1465 skipped; not run at the base). `TensorAgent.Tests`: 1840 before and after (1668 passed, 0 failed,
+172 skipped; its three source-text guards now read the variable names from `DiffusionLoadOptions`). Skipped tests (CUDA,
+Metal, MLX, real weights) are not counted as passing: the `ggml_cuda` products claim, the GGML-GPU VAE switches and every
+real-checkpoint load were compiled and covered by the synthetic fixtures only, not run on a GPU.
+
+### 3.14 Wan on the runtime (as built)
+
+Wan (2.1 T2V, 2.2 TI2V-5B, and A14B with its two experts; base and step-distilled checkpoints) runs only on the
+diffusion runtime's video pipeline. The bespoke `WanVideoPipeline`, its schedulers (`WanScheduler`,
+`WanUniPCScheduler`), the native whole-graph DiT (`WanDiT`, `TSGgml_WanDitForward` with its persistent graph cache and
+`TSGgml_WanResetForwardCache` in `ggml_ops_wan.cpp`) and the direct DiT (`WanDirectDiT`) were deleted once their steps
+were frozen. The text encoder and the VAE keep their networks, now as runtime components: the native whole graphs on the
+GGML backends, and `WanDirectT5` / `WanDirectVae` on `cuda` and `cpu`.
+
+| Piece | On the runtime |
+|---|---|
+| Pipeline | `DiffusionVideoPipeline` with the phases Condition, EncodeReferences (the first frame, image-to-video only), Denoise and Decode. Every component releases its device memory after its phase (`ReleaseAfterPhase`), as the retired pipeline released each network before the next one ran. The progress lines, the ETA and the heartbeat (`TS_WAN_HEARTBEAT_S`) print as before |
+| Family | `WanFamily` (`IVideoDiffusionFamily`) holds the retired pipeline's request resolution: size and frame snapping, each variant's recipe, a distilled checkpoint's or LoRA's step count with guidance off, and the cfg-cache stride. It also holds the schedules (`WanSchedule.UniPC` / `Euler`, the retired schedulers' sigmas and timesteps) and `WanNoise` (the retired seeded Box-Muller stream). TI2V image-to-video replaces the first latent frame before every step and runs its tokens at t = 0. A14B gets its 36-channel condition (mask plus the VAE-encoded clip) and picks the expert by `t < boundary` |
+| Samplers | `UniPCFlowSampler` (new: the retired UniPC multistep, order 2, `bh2`, lower order on the final step) and `EulerFlowSampler` |
+| Denoiser | `WanDenoiser` runs the conditional and unconditional passes per step, the CFG combine in the retired arithmetic, and the cfg-cache stride's cached direction. For A14B it holds both experts and releases the first at the switch. `WanTransformer` emits the DiT as one replayable `GraphProgram` per geometry. On the GGML executor the program is the retired native graph node for node, with no regions (`EmitGgml`): F16 K/V flash attention where ggml supports the shape (materialized attention otherwise), FFN token chunks of 256 MB, and TI2V's two modulation segments as views. On the tensor executors (`EmitDirect`) the program has wide-token regions, which the retired direct DiT's kernels serve: `LayerNormModulate` (the layer-norm form of `AdaLnModulate`: a plain layer norm, then each segment's `n + n * scale + shift` from the table), `RowNorm` (the q/k RMS norms and norm3's affine), `PairRotaryAttention` (new: Wan's pair-interleaved RoPE, then F32 attention with the retired routing; on CUDA the fused kernel, or chunked GEMMs with half operands past 100 GFLOP), `GatedResidual` and `LoraLinear`. Products go through `DirectProducts`, resident and quantized on CUDA (`CudaGraphExecutor.ResidentDirectProducts`). On the tensor executors a geometry's later predictions rerun the trace that ran its first one, writing only the new values (as LTX's denoiser does). That trace binds the tokens and conditioning as device tensors the transformer owns, uploaded from the caller's arrays each prediction, and the rotary tables once a request. The session's host copy of every F32 input, about 13 MB a pass at 2,730 tokens, had held the device idle between passes |
+| LoRA | new: `WanLoraSet` as an `AdapterSet`, applied unmerged as `y = W x + b + up(down x)` with strength x alpha / rank folded into `up`. It reads the ComfyUI, PEFT, kohya and diffusers key spellings, and adds `.diff_b` and vector `.diff` terms exactly into the F32 vectors. An A14B plug-in adapts one expert when its config or name says which. The step count comes from the config or the name. Factors are F16 on the GGML GPU backends and F32 elsewhere, bound once per expert and factor format, and released when the set is replaced. The `wan-lora` plug-in type ships with three configs (TI2V-5B Turbo, A14B Lightning high and low) |
+| Components | `WanConditioner` (UMT5-XXL) and `WanVideoCodec` (the VAE's first-frame encode and banded decode) |
+| Placement | one device (`ServingContract.SharedDiffusionRuntime` over `cpu`, `cuda`, `ggml_cpu`, `ggml_metal`, `ggml_cuda` and `ggml_vulkan`); layer split, tensor parallelism and the hybrid are declared gaps |
+
+Runtime pieces added for it, all family-neutral:
+- `UniPCFlowSampler` (`DiffusionSamplerKind.UniPCFlow`);
+- `GraphFusion.PairRotaryAttention` with its reference ops;
+- the layer-norm form of the `AdaLnModulate` region and the `RowNorm` bias form;
+- the direct engines' attention routing, shared with the executors (`CudaWanOps.Attention`, `DirectOps.HostAttention`,
+  `DirectOps.RopeInterleavedOnHost`);
+- operand donation in `TensorGraphExecutor`.
+
+Donation works like this. A session hands an op or a region the operand it reads last, the tensor it would release right
+after that reader. The operand must be an op's value, owned by its node, pinned by nothing, and with no other tensor
+sharing its storage. The executors then work in place where the retired direct DiT did:
+- the bias row after a product, on the direct engines' row kernels;
+- CUDA's gated residual on the residual stream;
+- both tensor executors' pair rotary on q and k.
+
+ggml stays unpatched.
+
+The retired DiT's switches went with it (`TS_WAN_DIT_CAPTURE`, `TS_WAN_DIT_FLASH`, `TS_WAN_DIT_KV_F16`,
+`TS_WAN_DIT_FFN_CHUNK_MB`, `TS_WAN_DIT_TRACE`, `TS_WAN_DIT_MAX_LAYERS`, `TS_WAN_NO_RESIDENT`, `TS_WAN_DIRECT_FUSED_ATTN`,
+`TS_WAN_DIRECT_TIMING`, `TS_WAN_DEBUG_DUMP`), each keeping its default. `RemovedCliFlags` refuses each at startup with what
+to do instead.
+
+Evidence (NVIDIA A40, Intel Xeon Gold 6342, ggml `bb877c0` unchanged; the retired path built from `db1c686` with the same
+ggml):
+
+- **Frozen steps.** The retired DiT's steps on four synthetic checkpoints (16, 36 and 48 input channels; F32, F16, Q8_0
+  and Q4_K matrices with F16 or F32 vectors) cover five cases, including TI2V's two-segment modulation. They are frozen per
+  lane in `InferenceWeb.Tests/Fixtures/Wan/LegacyGoldens/`, and `WanDenoiserTests` holds the runtime to them. The runtime
+  gives their bytes on every lane: `ggml_cuda`, `cuda` and `cpu` on the A40 host; `ggml_cpu` and `cpu` on a Xeon 2.10 GHz.
+  It also gives them after a rerun with another step's values in between. 94 of 94 Wan tests pass with the GGML backend
+  pinned to CUDA, none skipped.
+- **Whole clips.** Each clip ran in alternating order (legacy, runtime, runtime, legacy) with prebuilt binaries and a
+  20 s idle gap, sampling the decoded frames' SHA-256 over their F32 bits. Every clip gave the retired pipeline's frames
+  byte for byte, in every round, on both GPU backends:
+  - TI2V-5B Q8_0: t2v and i2v at 832x480x25 (UniPC 8 steps, CFG 5), and t2v at 640x384x17 (Euler 10 steps,
+    cfg-cache stride 2);
+  - Wan 2.1 1.3B F16: 832x480x17 (UniPC 10 steps, CFG 6) and 480x320x9 (Euler 6 steps);
+  - TI2V-5B Turbo Q8_0: t2v and i2v at 1280x704x49, 4 steps;
+  - A14B lightx2v Q4_K_M: i2v at 640x384x17, 4 steps;
+  - A14B base Q4_K_M: i2v at 480x480x9 (UniPC 6 steps, CFG 3.5; `ggml_cuda` only).
+- **Timing, `ggml_cuda`.** Steady-state steps (mean step time after the first) ran at 0.994x-1.004x the retired
+  pipeline's. Wall time was 0.983x-1.004x, and A14B was faster: warm 0.988x lightx2v, 0.972x base.
+- **Memory, `ggml_cuda`.** Peak GPU memory was the same on the single-checkpoint models. On A14B it was 4.1 GB lower
+  (15.0 to 10.9 GB) with lightx2v and 2.5 GB lower (13.2 to 10.7 GB) on the base experts. The retired persistent graph had
+  the DiT's weights as leaves of its own allocator; the GGML executor binds them to the resident device cache.
+- **Timing, direct `cuda`.** The first runtime build's steps ran 1.3-3.5% slower. Three causes, each confirmed with nsys:
+  - copies (q and k before the rotary, the residual in every gated residual);
+  - bias adds on a generic broadcast kernel;
+  - about 13 MB of host copies of the step's inputs a pass, with the device idle.
+
+  Donation, the rerun trace and the device inputs removed them. With those, steady steps run at 1.000x-1.005x across
+  TI2V, Wan 2.1 and A14B. A14B's remaining 0.5% is its second expert's program, emitted and compiled at the switch (about
+  0.05 s, once a request). Wall times sit within the VAE decode's run-to-run spread (its CPU-fallback copy makes it
+  host-bound; the same code in both trees). Peak GPU memory is equal or lower, except A14B, where nvidia-smi shows
+  0.57 GB more (12.6 against 12.0 GB). That is the pool's cached free blocks: the allocator's live bytes peak 59 MiB
+  lower (9,595 against 9,654 MiB; TI2V-5B 9,596 against 9,613), and the pool returns cached blocks before an
+  allocation would fail.
+- **CPU.** Wan 2.1 1.3B F16 at 480x320x9 (Euler 6 steps, CFG 6) ran three alternating rounds per backend on the
+  host's 7.65-core quota, the last two also recording each process's CPU seconds. Every run gave the retired frames
+  byte for byte. On `ggml_cpu` the last two rounds were 1.001x wall and 0.997x CPU time; the first read 1.02x, inside
+  the 193-204 s spread of single runs. On `cpu`, steady steps were 0.973x, wall 0.987x and CPU 0.987x.
+- **LoRA.**
+  - Unmerged against merged weights (synthetic, a rank-4 plug-in moving the velocity by 52%): relative L2 2.6e-7 on
+    `cuda`, 1.9e-7 on `cpu`, 8.3e-7 on `ggml_cpu`, 1.2e-4 on `ggml_cuda` (F16 factors).
+  - TI2V-5B Q8_0 with the Turbo plug-in at 1280x704x49 and 4 steps: 20.6 / 23.8 dB from the merged Turbo checkpoint's
+    frames, against 16.6 / 14.3 dB for the same 4 steps without it. The frames show the merged checkpoint's scene and
+    sharpness; the plug-in is a rank-64 extraction.
+  - The A14B Lightning pair, each half on its expert, and a bare Wan 2.1 DMD file (ComfyUI keys) ran on both GPU
+    backends.
+  - The unmerged products cost 13% a step on `ggml_cuda` and 6-9% on `cuda`.
+  - Binding a set at an expert's first prediction is parallel: about 1 s, or 2.5 s at A14B's switch, on `ggml_cuda`. Done one value at
+    a time it took 4-7 s, and both give the same bits.
+
+Not validated on Metal, Vulkan or MLX hardware (Wan does not run on MLX), nor with A14B T2V or Wan 2.1 14B checkpoints.
 
 ---
 
@@ -654,8 +986,13 @@ The method:
    `SharedDiffusion/EditMask`. Grayscale white edits and black keeps, or alpha transparent
    edits; `maskInvert`; inward feather (0-1024 px); optional `maskCrop` with padding. The mask
    must match `<Picture 1>`'s exact size, and `<Picture 1>` is the picture being edited.
-2. **Canvas:** the source's aspect (or the crop's) at the request's area, with the floor of
-   §4.4. The output is always the source canvas.
+2. **Canvas:** the source's aspect (or the crop's) at the request's area, but never above the
+   selection's own resolution and without the edit's floor (`EditMask.SamplingDimensions`): the
+   output is always the source canvas, so sampling more pixels than it holds only enlarges the
+   latent mask, the denoise and the decode. A family may keep a floor of its own for a crop
+   smaller than its picture: MiniMax-H3-Image samples one at least at its 4 MP edit floor, at
+   the crop's aspect and held to 4 times the picture's pixels, since at its own size or at
+   1 MP a small crop came out plain.
 3. **Source latent:** the posterior **mean** of `<Picture 1>` at the sampling canvas. It is the
    VAE copy already encoded for the reference when that copy has the same size; otherwise it is
    a separate tiled encode. The mean keeps the blend independent of the RNG stream. ComfyUI's
@@ -678,13 +1015,16 @@ modulated at `t = 1 - m*sigma`, as ComfyUI's H3 video does). It is off by defaul
 it is an experiment for stage S6 to measure.
 
 (S6, as built: the canvas is the unmasked edit's for the whole picture, the crop sampled at
-that canvas's density, then the 4 MP floor and the 20 MP ceiling applied to what is sampled at
-its own aspect; the output is the source canvas. The source latent is the posterior mean
+that canvas's density but never above its own resolution, a crop smaller than its picture raised
+to at least 4 MP (`MaskedCropFloor`, at most `MaskedCropPictureMultiple` = 4 times the picture's
+pixels), then the 20 MP ceiling applied to what is sampled at its own aspect; the output is the source canvas. The 4 MP floor applied to every masked edit until they
+were capped at their own resolution. The cap alone left a 448x512 crop plain, with stray shapes
+for one seed in three, and a 1 MP floor left it clean but plain, hence the crop floor. The source latent is the posterior mean
 through the references' own F16 rounding and latent normalization
 (`IReferencePolicy.SourceLatent`; the S2 pipeline had used the raw mean, which is not the
 space MiniMax-H3-Image's DiT works in), encoded once more at the sampling canvas when the
 reference copy differs. The decode is resized to the selection with the family's Pillow
-Lanczos before the composite. The mask-aware modulation was not built or measured.)
+Lanczos before the composite. The mask-aware modulation was not built or measured. 2026-11-30: a family may sample a selection's crop when it is too small for the whole picture (`IDiffusionFamily.SampledSelection`, default: as asked). MiniMax-H3-Image does so below 128 denoiser tokens of the whole picture's canvas: a 146x102 selection on a 1024x1024 picture, 14 tokens, came back unchanged for three seeds in four once a second reference was given (docs/models/minimax-h3-image.md, Masked edits).)
 
 ### 4.6 Multi-turn
 

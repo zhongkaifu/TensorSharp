@@ -41,6 +41,9 @@ namespace TensorSharp.Runtime.Telemetry
         // Video clips run from seconds (a distilled 9-frame test) to the better part of an hour.
         private static readonly double[] s_longBuckets =
             { 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200 };
+        // Reasoning runs from a few tokens to many minutes (a 6,144-token budget at 40 tokens/s is 2.5).
+        private static readonly double[] s_reasoningBuckets =
+            { 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200 };
 
         private static Meter M => TensorSharpTelemetry.Meter;
 
@@ -68,6 +71,19 @@ namespace TensorSharp.Runtime.Telemetry
         public static readonly Counter<long> TokensCacheRead = M.CreateCounter<long>(
             "tensorsharp.tokens.cache_read", "{token}",
             "Prompt tokens served from the prefix cache; a subset of input tokens.");
+
+        public static readonly Counter<long> TokensReasoning = M.CreateCounter<long>(
+            "tensorsharp.tokens.reasoning", "{token}",
+            "Output tokens the model spent reasoning; a subset of output tokens.");
+
+        public static readonly Counter<long> ReasoningRequests = M.CreateCounter<long>(
+            "tensorsharp.reasoning.requests", "{request}",
+            "Requests that reasoned, by what ended the reasoning (tensorsharp.reasoning.closed_by: model, budget, stop, repetition, loop, unclosed).");
+
+        public static readonly Histogram<double> ReasoningDuration = M.CreateHistogram(
+            "tensorsharp.reasoning.duration", "s",
+            "Wall time from the reasoning's first token to its close, by tensorsharp.reasoning.closed_by.",
+            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = s_reasoningBuckets });
 
         // Engine ------------------------------------------------------------------------
 
@@ -107,7 +123,7 @@ namespace TensorSharp.Runtime.Telemetry
 
         public static readonly Histogram<double> EngineStepPhaseDuration = M.CreateHistogram(
             "tensorsharp.engine.step.phase.duration", "s",
-            "Host time of one part of a batched decode step, by phase (finish: waiting for the previous step's logits and copying them; sample; issue: queueing the step's GPU work, or the whole forward where the step waits for itself; draft and verify on speculative steps) and rows.",
+            "Host time of one part of a batched decode step, by phase (sample; issue: queueing the step's GPU work, or the whole forward where the step waits for itself; draft and verify on speculative steps) and rows.",
             advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = s_stageBuckets });
 
         private static readonly int[] s_acceptedBuckets = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -122,6 +138,10 @@ namespace TensorSharp.Runtime.Telemetry
 
         public static readonly Counter<long> SpeculativeTokensAccepted = M.CreateCounter<long>(
             "tensorsharp.speculative.tokens.accepted", "{token}", "Proposed tokens the target model accepted.");
+
+        public static readonly Counter<long> SpeculativeRequests = M.CreateCounter<long>(
+            "tensorsharp.speculative.requests", "{request}",
+            "Requests that finished while speculation was on, by outcome (ran or declined), with the speculator that ran or why it was declined.");
 
         // Models ------------------------------------------------------------------------
 
@@ -259,22 +279,6 @@ namespace TensorSharp.Runtime.Telemetry
             M.CreateObservableCounter("tensorsharp.engine.forward.wait_time",
                 () => ServingMeasurements((s => s.ForwardWaitSeconds, null, null)), "s",
                 "Host time spent waiting for forwards' GPU work after issuing it.");
-            M.CreateObservableCounter("tensorsharp.engine.lane.steps",
-                () => ServingMeasurements(
-                    (s => s.DecodeLaneFinishesReady, TelemetryAttributes.LaneFinish, "ready"),
-                    (s => s.DecodeLaneFinishesWaited, TelemetryAttributes.LaneFinish, "waited")),
-                "{step}",
-                "Decode steps kept in flight on a decode lane, by how they ended for the host. ready: the GPUs had finished before the host came back for the logits, so the host (sampling, scheduling) bounds the rate; waited: the GPUs do.");
-            M.CreateObservableCounter("tensorsharp.engine.lane.rows",
-                () => ServingMeasurements((s => s.DecodeLaneRows, null, null)), "{row}",
-                "Rows (sequences) the decode lanes' steps carried.");
-            M.CreateObservableCounter("tensorsharp.engine.lane.time",
-                () => ServingMeasurements(
-                    (s => s.DecodeLaneIssueSeconds, TelemetryAttributes.LaneState, "issue"),
-                    (s => s.DecodeLaneWaitSeconds, TelemetryAttributes.LaneState, "wait"),
-                    (s => s.DecodeLaneIdleSeconds, TelemetryAttributes.LaneState, "idle")),
-                "s",
-                "Host time per decode lane state, summed over lanes: issue (queueing a lane's step), wait (blocked on a lane's step), idle (a lane with no step in flight between its finish and its next issue).");
         }
 
         private static readonly ObservableCounter<long> s_moeRoutes;

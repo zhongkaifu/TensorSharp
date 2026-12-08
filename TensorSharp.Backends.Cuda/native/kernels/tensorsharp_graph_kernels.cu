@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include <float.h>
 
-#define TS_GRAPH_KERNELS_VERSION 38
+#define TS_GRAPH_KERNELS_VERSION 39
 
 extern "C" __global__ void ts_graph_caps(int* out)
 {
@@ -711,6 +711,13 @@ extern "C" __global__ void ts_graph_topk_wide_f32(const float* __restrict__ x, i
 // ggml_get_rows by device int32 indices into F32 rows: src [batches, rowsPerBatch, rowLen] (F32 or F16) with rows
 // rowPitch elements apart (a strided view's; batches > 1 only for packed rows), ids [batches, n];
 // out [batches, n, rowLen] = src[b, ids[b, i], :]. Launch: grid batches * n, block 256.
+extern "C" __global__ void ts_graph_byte_lookup_f32(const unsigned char* __restrict__ packed,
+    const unsigned int* __restrict__ table, unsigned int* __restrict__ output, int count)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) output[i] = table[packed[i]];
+}
+
 extern "C" __global__ void ts_graph_get_rows_f32(const float* __restrict__ src, const int* __restrict__ ids,
     float* __restrict__ out, int rowLen, int n, int rowsPerBatch, long long rowPitch)
 {
@@ -878,15 +885,13 @@ extern "C" __global__ void ts_graph_f32_to_f16(const float* __restrict__ x, __ha
 // and advances the counter; ts_graph_moe_wait_add then waits for the host's flag and adds its sum. Both read the counter
 // from memory, so a replayed graph carries no stale value; an all-device layer rings nothing (missDev = 0).
 // hdr: [0] layer, [1] slots, [2] 1 (routes published). Launch route_split <<<1, 1024>>>.
-// The route-tail skip: host route i (rank i % perRow) at tailRank or lower is left out when no row routes its expert
-// higher (0: off).
-__device__ __forceinline__ bool ts_graph_tail_dropped(const int* __restrict__ sel, int slots, int perRow, int i, int tailRank)
+// The route-tail skip: route i (rank i % perRow) at tailRank or lower to an expert the device tier does not hold is left
+// out (0: off), staged or not. It is decided for each route alone, as the managed host experts and GGML's tiers decide it:
+// keeping a host expert's tail route when another row routes it higher, or a staged one's, made a row's sum depend on the
+// rows beside it.
+__device__ __forceinline__ bool ts_graph_tail_dropped(const unsigned char* __restrict__ onDevice, int e, int perRow, int i, int tailRank)
 {
-    if (tailRank <= 0 || i % perRow < tailRank) return false;
-    const int e = sel[i];
-    for (int j = 0; j < slots; j++)
-        if (sel[j] == e && j % perRow < tailRank) return false;
-    return true;
+    return tailRank > 0 && e >= 0 && i % perRow >= tailRank && onDevice[e] != 1;
 }
 
 // onDevice[e]: 1 the device tier holds expert e, 2 the host does but its bytes are mapped into the device's address space,
@@ -915,7 +920,7 @@ extern "C" __global__ void ts_graph_moe_route_split(
         for (int i = 0; i < slots && c < cap; i++)
         {
             const int e = sel[i];
-            if (e < 0 || onDevice[e] != 2 || ts_graph_tail_dropped(sel, slots, perRow, i, tailRank)) continue;
+            if (e < 0 || onDevice[e] != 2 || ts_graph_tail_dropped(onDevice, e, perRow, i, tailRank)) continue;
             bool seen = false;
             for (int j = 0; j < c; j++) seen |= taken[j] == e;
             if (!seen) taken[c++] = e;
@@ -938,11 +943,12 @@ extern "C" __global__ void ts_graph_moe_route_split(
     {
         const int e = sel[i];
         if (e >= 0 && counts != nullptr) atomicAdd(&counts[e], 1u);
+        const bool dropped = ts_graph_tail_dropped(onDevice, e, perRow, i, tailRank);
         bool device = e >= 0 && onDevice[e] == 1;
-        if (e >= 0 && !device && onDevice[e] == 2)
+        if (e >= 0 && !device && !dropped && onDevice[e] == 2)
             for (int j = 0; j < takenCount; j++) device |= taken[j] == e;
         devSel[i] = device ? e : -1;
-        if (e >= 0 && !device && !ts_graph_tail_dropped(sel, slots, perRow, i, tailRank))
+        if (e >= 0 && !device && !dropped)
             miss = 1;
     }
     miss = __syncthreads_or(miss);
@@ -955,7 +961,7 @@ extern "C" __global__ void ts_graph_moe_route_split(
     for (int i = threadIdx.x; i < slots; i += blockDim.x)
     {
         const int e = sel[i];
-        idsOut[i] = e >= 0 && (devSel[i] >= 0 || ts_graph_tail_dropped(sel, slots, perRow, i, tailRank)) ? -(e + 2) : e;
+        idsOut[i] = e >= 0 && (devSel[i] >= 0 || ts_graph_tail_dropped(onDevice, e, perRow, i, tailRank)) ? -(e + 2) : e;
         wOut[i] = selW[i];
     }
     for (int i = threadIdx.x; i < rows * n; i += blockDim.x)
@@ -1075,21 +1081,8 @@ __device__ __forceinline__ void ts_graph_quantize_q8_1(float x, ts_graph_block_q
     }
 }
 
-// yq (null, or n % 32 == 0 and a block a multiple of 32 threads): y's rows also as q8_1.
-// injW (null, or hc <= 8): the read's injection weights [hc, hc * n] as F32; injPart[s * hc + o] is then this stream's slice of
-// the normed row dotted with row o's slice, which ts_graph_hc_gate_mix_f32 sums over the row's streams in order (the injection
-// logits without a product of their own: the Qwen3.8 engines' HcPartials fold them into the norm's pass the same way).
-extern "C" __global__ void ts_graph_hc_norm_f32(const float* __restrict__ x, const float* __restrict__ gamma, float* __restrict__ y,
-    int n, int hc, float eps, ts_graph_block_q8_1* __restrict__ yq, const float* __restrict__ injW, float* __restrict__ injPart)
+__device__ __forceinline__ float ts_graph_hc_norm_scale(float ss, int n, float eps, float* part)
 {
-    __shared__ float part[32];
-    __shared__ float ipart[32][8];
-    const size_t s = blockIdx.x;               // row * hc + stream
-    const float* xs = x + s * n;
-    const float* g = gamma + (s % hc) * n;
-    float ss = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-        ss += xs[i] * xs[i];
     for (int off = 16; off > 0; off >>= 1)
         ss += __shfl_xor_sync(0xffffffffu, ss, off);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
@@ -1102,23 +1095,11 @@ extern "C" __global__ void ts_graph_hc_norm_f32(const float* __restrict__ x, con
         if (threadIdx.x == 0) part[0] = t;
     }
     __syncthreads();
-    const float scale = rsqrtf(part[0] / n + eps);
-    const size_t slice = (s % hc) * (size_t)n, rowWidth = (size_t)hc * n;
-    float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-    {
-        const float v = xs[i] * scale * g[i];
-        y[s * n + i] = v;
-        if (yq != nullptr)
-            ts_graph_quantize_q8_1(v, yq + (s * n + i) / 32, threadIdx.x & 31);
-        if (injW != nullptr)
-        {
-#pragma unroll
-            for (int o = 0; o < 8; o++)
-                if (o < hc) acc[o] += v * injW[o * rowWidth + slice + i];
-        }
-    }
-    if (injW == nullptr) return;
+    return rsqrtf(part[0] / n + eps);
+}
+
+__device__ __forceinline__ void ts_graph_hc_norm_injection(const float* acc, float* injPart, float (*ipart)[8], size_t s, int hc)
+{
 #pragma unroll
     for (int o = 0; o < 8; o++)
     {
@@ -1136,6 +1117,87 @@ extern "C" __global__ void ts_graph_hc_norm_f32(const float* __restrict__ x, con
                 t += __shfl_xor_sync(0xffffffffu, t, off);
             if (threadIdx.x == 0) injPart[s * hc + o] = t;
         }
+}
+
+// yq (null, or n % 32 == 0 and a block a multiple of 32 threads): y's rows also as q8_1.
+// injW (null, or hc <= 8): the read's injection weights [hc, hc * n] as F32; injPart[s * hc + o] is then this stream's slice of
+// the normed row dotted with row o's slice, which ts_graph_hc_gate_mix_f32 sums over the row's streams in order (the injection
+// logits without a product of their own: the Qwen3.8 engines' HcPartials fold them into the norm's pass the same way).
+extern "C" __global__ void ts_graph_hc_norm_f32(const float* __restrict__ x, const float* __restrict__ gamma, float* __restrict__ y,
+    int n, int hc, float eps, ts_graph_block_q8_1* __restrict__ yq, const float* __restrict__ injW, float* __restrict__ injPart)
+{
+    __shared__ float part[32];
+    __shared__ float ipart[32][8];
+    const size_t s = blockIdx.x;               // row * hc + stream
+    const float* xs = x + s * n;
+    const float* g = gamma + (s % hc) * n;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        ss += xs[i] * xs[i];
+    const float scale = ts_graph_hc_norm_scale(ss, n, eps, part);
+    const size_t slice = (s % hc) * (size_t)n, rowWidth = (size_t)hc * n;
+    float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+    {
+        const float v = xs[i] * scale * g[i];
+        y[s * n + i] = v;
+        if (yq != nullptr)
+            ts_graph_quantize_q8_1(v, yq + (s * n + i) / 32, threadIdx.x & 31);
+        if (injW != nullptr)
+        {
+#pragma unroll
+            for (int o = 0; o < 8; o++)
+                if (o < hc) acc[o] += v * injW[o * rowWidth + slice + i];
+        }
+    }
+    if (injW != nullptr) ts_graph_hc_norm_injection(acc, injPart, ipart, s, hc);
+}
+
+__device__ __forceinline__ float ts_graph_hc_scatter_weight(float inject, int hc)
+{
+    return 2.f * (1.f / (1.f + expf(-inject * (1.f / hc))));
+}
+
+// A prompt-width scatter followed by the grouped F32 norm, with the same per-thread sums and warp tree as the separate norm.
+// Keep the rounded residual values in registers across the reduction and also write them for the graph's other readers.
+extern "C" __global__ void ts_graph_hc_scatter_norm_f32(const float* __restrict__ stream, const float* __restrict__ block,
+    const float* __restrict__ inject, const float* __restrict__ gamma, float* __restrict__ out, float* __restrict__ y,
+    const float* __restrict__ injW, float* __restrict__ injPart, float eps)
+{
+    constexpr int n = 2048, hc = 4, threads = 256;
+    __shared__ float part[threads / 32];
+    __shared__ float ipart[threads / 32][8];
+    __shared__ float scatterWeight;
+    const size_t s = blockIdx.x, row = s / hc, slice = (s % hc) * n, at = s * n;
+    if (threadIdx.x == 0) scatterWeight = ts_graph_hc_scatter_weight(inject[s], hc);
+    __syncthreads();
+    const float w = scatterWeight;
+    float values[n / threads];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < n / threads; j++)
+    {
+        const int i = j * threads + threadIdx.x;
+        const float v = stream[at + i] + block[row * n + i] * w;
+        values[j] = v;
+        out[at + i] = v;
+        ss += v * v;
+    }
+    const float scale = ts_graph_hc_norm_scale(ss, n, eps, part);
+    float acc[8] = { 0.f };
+#pragma unroll
+    for (int j = 0; j < n / threads; j++)
+    {
+        const int i = j * threads + threadIdx.x;
+        const float v = values[j] * scale * gamma[slice + i];
+        y[at + i] = v;
+        if (injW != nullptr)
+        {
+#pragma unroll
+            for (int o = 0; o < hc; o++) acc[o] += v * injW[o * hc * n + slice + i];
+        }
+    }
+    if (injW != nullptr) ts_graph_hc_norm_injection(acc, injPart, ipart, s, hc);
 }
 
 // The read's grouped norm at decode size in two passes over slices of 256 values (the Qwen3.8 engines' HcPartials and
@@ -1194,7 +1256,7 @@ extern "C" __global__ void ts_graph_hc_post_partials_f32(const float* __restrict
     const int slice = blockIdx.x, r = blockIdx.y, width = hc * n;
     const int j = slice * TS_GRAPH_HC_SLICE + threadIdx.x;
     const int c = j / n, i = j - c * n;
-    const float w = 2.f * (1.f / (1.f + expf(-inject[r * hc + c] * (1.f / hc))));
+    const float w = ts_graph_hc_scatter_weight(inject[r * hc + c], hc);
     const float v = stream[(size_t)r * width + j] + block[(size_t)r * n + i] * w;
     out[(size_t)r * width + j] = v;
     ts_graph_hc_partials_of(v, gamma, injW, partials, j, width, hc, slice, r, sh);
@@ -1857,6 +1919,52 @@ extern "C" __global__ void ts_graph_binary_bcast_f32(const float* __restrict__ a
     out[i] = op == 0 ? x + y : op == 1 ? x - y : op == 2 ? x * y : x / y;
 }
 
+// A block covers adjacent output columns of a token. Each thread follows the graph's rounded products and ordered adds
+// without staging the scaled routes or repacking their views. The first product is the initial sum, including its sign of zero.
+template<bool INDEXED>
+__device__ __forceinline__ void ts_graph_moe_weighted_reduce(const float* __restrict__ down, const int* __restrict__ order,
+    const float* __restrict__ weights, const float* __restrict__ scales, float* __restrict__ out, int width, int routes, int rows)
+{
+    const unsigned int column = blockIdx.x * blockDim.x + threadIdx.x;
+    if (column >= (unsigned int)width)
+        return;
+    for (long long row = blockIdx.y; row < rows; row += gridDim.y)
+    {
+        const size_t base = (size_t)row * routes;
+        const float* projection = down + (INDEXED ? 0 : base * width) + column;
+        size_t source = INDEXED ? (size_t)order[base] : 0;
+        float value = projection[source * width];
+        if (scales != nullptr)
+            value = __fmul_rn(value, scales[base]);
+        float sum = __fmul_rn(value, weights[base]);
+        for (int route = 1; route < routes; ++route)
+        {
+            size_t slot = base + route;
+            source = INDEXED ? (size_t)order[slot] : (size_t)route;
+            value = projection[source * width];
+            if (scales != nullptr)
+                value = __fmul_rn(value, scales[slot]);
+            sum = __fadd_rn(sum, __fmul_rn(value, weights[slot]));
+        }
+        out[(size_t)row * width + column] = sum;
+    }
+}
+
+extern "C" __global__ void ts_graph_moe_weighted_reduce_f32(const float* __restrict__ down,
+    const float* __restrict__ weights, const float* __restrict__ scales, float* __restrict__ out, int width, int routes, int rows)
+{
+    ts_graph_moe_weighted_reduce<false>(down, nullptr, weights, scales, out, width, routes, rows);
+}
+
+// Read the expert-sorted projection through the same inverse permutation IndexSelect would use. The route weights and
+// scales are already in token order, so even though the loads are mapped the reduction still adds the original route order.
+extern "C" __global__ void ts_graph_moe_weighted_reduce_indexed_f32(const float* __restrict__ down,
+    const int* __restrict__ order, const float* __restrict__ weights, const float* __restrict__ scales, float* __restrict__ out,
+    int width, int routes, int rows)
+{
+    ts_graph_moe_weighted_reduce<true>(down, order, weights, scales, out, width, routes, rows);
+}
+
 // ggml_sqrt, elementwise over n contiguous floats.
 extern "C" __global__ void ts_graph_sqrt_f32(const float* __restrict__ x, float* __restrict__ y, long long n)
 {
@@ -1916,6 +2024,80 @@ extern "C" __global__ void ts_graph_ssm_conv_f32(const float* __restrict__ x, co
     for (int k = 0; k < width; k++)
         acc += xr[k] * wr[k];
     out[i] = acc;
+}
+
+// ggml_ssm_scan for Mamba-2 (a scalar decay per head; ggml-cpu's arithmetic). s [ns', nh, hd, dstate] (sequence i starts
+// from state row ids[i]), x [ns, nt, nh, hd], dt [ns, nt, nh] (before softplus), a [nh], b and c [ns, nt, ng, dstate] (head h
+// reads group h / (nh / ng); ids null: sequence i starts from row i); out = y [ns, nt, nh, hd], then keep state slots [ns, nh, hd, dstate] (slot 0 the state after
+// the last token, slot j the state j tokens before it; a slot older than the tokens is left as it was). Per token:
+// dt' = softplus(dt), st = st * exp(dt' a) + b (x dt'), y = st . c. One warp per (head, head-dim row), its state row in
+// registers across the tokens (dstate <= 256: up to 8 values a lane). Launch: grid (ceil(nh * hd / 4), ns), block 128.
+extern "C" __global__ void __launch_bounds__(128) ts_graph_ssm_scan_f32(const float* __restrict__ s, const float* __restrict__ x,
+    const float* __restrict__ dt, const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ c,
+    const int* __restrict__ ids, float* __restrict__ out, int nh, int hd, int ng, int dstate, int nt, int ns, int keep)
+{
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    const int seq = blockIdx.y;
+    if (row >= nh * hd)
+        return;
+    const int h = row / hd, i = row - h * hd, g = h / (nh / ng);
+    const long long per_state = (long long)nh * hd * dstate;
+    const long long y_floats = (long long)ns * nt * nh * hd;
+    const float* s0 = s + (long long)(ids != nullptr ? ids[seq] : seq) * per_state + (long long)row * dstate;
+    float st[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+    {
+        const int k = lane + 32 * j;
+        st[j] = k < dstate ? s0[k] : 0.0f;
+    }
+    const float av = a[h];
+    for (int t = 0; t < nt; t++)
+    {
+        const long long r = (long long)seq * nt + t;
+        const float d = dt[r * nh + h];
+        const float dt_soft = d > 20.0f ? d : (d < -20.0f ? expf(d) : logf(1.0f + expf(d)));
+        const float da = expf(dt_soft * av);
+        const float xdt = x[(r * nh + h) * hd + i] * dt_soft;
+        const float* bg = b + (r * ng + g) * dstate;
+        const float* cg = c + (r * ng + g) * dstate;
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+        {
+            const int k = lane + 32 * j;
+            if (k < dstate)
+            {
+                const float v = st[j] * da + bg[k] * xdt;
+                st[j] = v;
+                sum += v * cg[k];
+            }
+        }
+        sum = ts_graph_warp_sum(sum);
+        if (lane == 0)
+            out[(r * nh + h) * hd + i] = sum;
+        const int slot = nt - 1 - t;
+        if (slot >= 1 && slot < keep)
+        {
+            float* dst = out + y_floats + ((long long)slot * ns + seq) * per_state + (long long)row * dstate;
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+            {
+                const int k = lane + 32 * j;
+                if (k < dstate)
+                    dst[k] = st[j];
+            }
+        }
+    }
+    float* fin = out + y_floats + (long long)seq * per_state + (long long)row * dstate;
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+    {
+        const int k = lane + 32 * j;
+        if (k < dstate)
+            fin[k] = st[j];
+    }
 }
 
 // GraphFusion.DeltaNetPrep for one sequence (the gated delta rule's inputs). Launch: grid (2 * k_heads + v_heads,
@@ -2526,6 +2708,238 @@ extern "C" __global__ void ts_graph_qsa_scores_f32(const float* __restrict__ q, 
         out[r * pools + j] = sum + 0.f;
 }
 
+// D128 / four-head prefill. Stage a 4-row query tile once and let each warp
+// score four pooled keys from registers. Each dot and head reduction follows
+// ts_graph_qsa_scores_f32's FP32 order. Tiles outside all four causal ends
+// only write the visibility mask. Launch: grid (ceil(pools/32), ceil(rows/4)), block 256.
+extern "C" __global__ void __launch_bounds__(256) ts_graph_qsa_scores_tiled_f32(const float* __restrict__ q,
+    const __half* __restrict__ cache, long long cachePitch, const int* __restrict__ pos,
+    float* __restrict__ out, float w, int pools, int ratio, int rows)
+{
+    constexpr int dim = 128, heads = 4, row_tile = 4, key_tile = 32, warps = 8;
+    constexpr int values_per_lane = dim / 32, keys_per_warp = key_tile / warps;
+    constexpr int query_width = heads * dim;
+    __shared__ float queries[row_tile][query_width];
+    __shared__ float scores[row_tile][key_tile];
+
+    const int first_row = blockIdx.y * row_tile, first_key = blockIdx.x * key_tile;
+    const int live_rows = min(row_tile, rows - first_row);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int visible[row_tile];
+    int max_visible = 0;
+#pragma unroll
+    for (int row = 0; row < row_tile; ++row)
+    {
+        const int end = row < live_rows ? pos[first_row + row] + 1 : 0;
+        // Four-token pools dominate prefill. Keep other ratios' integer rule.
+        visible[row] = ratio == 4 ? end / 4 : end / ratio;
+        max_visible = max(max_visible, visible[row]);
+    }
+
+    if (first_key >= max_visible)
+    {
+        if (threadIdx.x < row_tile * key_tile)
+        {
+            const int row = threadIdx.x / key_tile, key = first_key + threadIdx.x % key_tile;
+            if (row < live_rows && key < pools)
+                out[(size_t)(first_row + row) * pools + key] = -INFINITY;
+        }
+        return;
+    }
+
+    for (int i = threadIdx.x; i < live_rows * query_width; i += blockDim.x)
+        queries[i / query_width][i % query_width] = q[(size_t)first_row * query_width + i];
+
+    float key_values[keys_per_warp][values_per_lane] = {};
+#pragma unroll
+    for (int k = 0; k < keys_per_warp; ++k)
+    {
+        const int key = first_key + k * warps + warp;
+        if (key < max_visible && key < pools)
+        {
+            const __half* stored = cache + ((size_t)key * ratio + ratio - 1) * cachePitch + dim;
+#pragma unroll
+            for (int d = 0; d < values_per_lane; ++d)
+                key_values[k][d] = __half2float(stored[lane + 32 * d]);
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int row = 0; row < row_tile; ++row)
+    {
+        float sum[keys_per_warp] = {};
+        if (row < live_rows && first_key < visible[row])
+        {
+#pragma unroll
+            for (int h = 0; h < heads; ++h)
+            {
+                float query_values[values_per_lane];
+#pragma unroll
+                for (int d = 0; d < values_per_lane; ++d)
+                    query_values[d] = queries[row][h * dim + lane + 32 * d];
+#pragma unroll
+                for (int k = 0; k < keys_per_warp; ++k)
+                {
+                    const int key = first_key + k * warps + warp;
+                    if (key < visible[row] && key < pools)
+                    {
+                        float dot = 0.f;
+#pragma unroll
+                        for (int d = 0; d < values_per_lane; ++d)
+                            dot += query_values[d] * key_values[k][d];
+#pragma unroll
+                        for (int off = 16; off > 0; off >>= 1)
+                            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                        if (dot > 0.f) sum[k] += w * dot;
+                    }
+                }
+            }
+        }
+        if (lane == 0)
+        {
+#pragma unroll
+            for (int k = 0; k < keys_per_warp; ++k)
+            {
+                const int column = k * warps + warp;
+                scores[row][column] = first_key + column < visible[row] ? sum[k] + 0.f : -INFINITY;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < row_tile * key_tile)
+    {
+        const int row = threadIdx.x / key_tile, column = threadIdx.x % key_tile;
+        const int key = first_key + column;
+        if (row < live_rows && key < pools)
+            out[(size_t)(first_row + row) * pools + key] = scores[row][column];
+    }
+}
+
+// Each eight-lane group scores two keys at a time. It computes the old warp's lanes i, i + 8, i + 16,
+// and i + 24 on lane i, finishing the same XOR-16 and XOR-8 reductions in registers before the remaining
+// three shuffles. Separate paths for fully visible and partial tiles keep the hot interior free of mask checks.
+template <bool fully_visible>
+__device__ __forceinline__ void ts_qsa_score_wide_tile(const float (&queries)[4][512],
+    const float (&key_values)[2][4][4], const int (&visible)[4], float (&scores)[4][64],
+    int first_key, int live_rows, int pools, int lane, int group, unsigned mask, float w)
+{
+#pragma unroll
+    for (int row = 0; row < 4; ++row)
+    {
+        float sum[2] = {};
+        if (fully_visible || (row < live_rows && first_key < visible[row]))
+        {
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+            {
+                float query_values[4][4];
+#pragma unroll
+                for (int d = 0; d < 4; ++d)
+                {
+#pragma unroll
+                    for (int part = 0; part < 4; ++part)
+                        query_values[d][part] = queries[row][h * 128 + lane + 8 * part + 32 * d];
+                }
+#pragma unroll
+                for (int k = 0; k < 2; ++k)
+                {
+                    const int key = first_key + k * 32 + group;
+                    if (fully_visible || (key < visible[row] && key < pools))
+                    {
+                        float partial[4] = {};
+#pragma unroll
+                        for (int d = 0; d < 4; ++d)
+                        {
+#pragma unroll
+                            for (int part = 0; part < 4; ++part)
+                                partial[part] += query_values[d][part] * key_values[k][d][part];
+                        }
+                        float dot = (partial[0] + partial[2]) + (partial[1] + partial[3]);
+#pragma unroll
+                        for (int off = 4; off > 0; off >>= 1)
+                            dot += __shfl_xor_sync(mask, dot, off, 8);
+                        if (dot > 0.f) sum[k] += w * dot;
+                    }
+                }
+            }
+        }
+        if (lane == 0)
+        {
+#pragma unroll
+            for (int k = 0; k < 2; ++k)
+            {
+                const int column = k * 32 + group;
+                scores[row][column] = fully_visible || first_key + column < visible[row] ? sum[k] + 0.f : -INFINITY;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) ts_graph_qsa_scores_wide_tiled_f32(const float* __restrict__ q,
+    const __half* __restrict__ cache, long long cachePitch, const int* __restrict__ pos,
+    float* __restrict__ out, float w, int pools, int ratio, int rows)
+{
+    __shared__ float queries[4][512];
+    __shared__ float scores[4][64];
+
+    const int first_row = blockIdx.y * 4, first_key = blockIdx.x * 64;
+    const int live_rows = min(4, rows - first_row);
+    const int lane = threadIdx.x & 7, group = threadIdx.x >> 3;
+    const unsigned mask = 0xffu << ((threadIdx.x & 31) & ~7u);
+    int visible[4];
+    int max_visible = 0, min_visible = pools;
+#pragma unroll
+    for (int row = 0; row < 4; ++row)
+    {
+        const int end = row < live_rows ? pos[first_row + row] + 1 : 0;
+        visible[row] = ratio == 4 ? end / 4 : end / ratio;
+        max_visible = max(max_visible, visible[row]);
+        min_visible = min(min_visible, visible[row]);
+    }
+
+    const int row = threadIdx.x >> 6, column = threadIdx.x & 63;
+    const int key = first_key + column;
+    if (first_key >= max_visible)
+    {
+        if (row < live_rows && key < pools)
+            out[(size_t)(first_row + row) * pools + key] = -INFINITY;
+        return;
+    }
+
+    for (int i = threadIdx.x; i < live_rows * 512; i += blockDim.x)
+        queries[i / 512][i % 512] = q[(size_t)first_row * 512 + i];
+
+    float key_values[2][4][4] = {};
+#pragma unroll
+    for (int k = 0; k < 2; ++k)
+    {
+        const int pool = first_key + k * 32 + group;
+        if (pool < max_visible && pool < pools)
+        {
+            const __half* stored = cache + ((size_t)pool * ratio + ratio - 1) * cachePitch + 128;
+#pragma unroll
+            for (int d = 0; d < 4; ++d)
+            {
+#pragma unroll
+                for (int part = 0; part < 4; ++part)
+                    key_values[k][d][part] = __half2float(stored[lane + 8 * part + 32 * d]);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (first_key + 64 <= min_visible)
+        ts_qsa_score_wide_tile<true>(queries, key_values, visible, scores, first_key, live_rows, pools, lane, group, mask, w);
+    else
+        ts_qsa_score_wide_tile<false>(queries, key_values, visible, scores, first_key, live_rows, pools, lane, group, mask, w);
+    __syncthreads();
+
+    if (row < live_rows && key < pools)
+        out[(size_t)(first_row + row) * pools + key] = scores[row][column];
+}
+
 // The region's selection: the cells each row attends, ascending - its `picks` best visible blocks whole (by score, a tie to
 // the lower block; every visible block when there are no more than picks), then its own incomplete tail block's cells up to
 // p. The cell list ts_graph_topk_wide_f32 (or ts_graph_topk_f32) over the scores, ts_graph_topk_mask_f32 over the step's plan
@@ -2659,6 +3073,14 @@ extern "C" __global__ void __launch_bounds__(256) ts_graph_qsa_select_i32(const 
         count[r] = kept + t0;
 }
 
+#include "tensorsharp_qsa_topk.cuh"
+
+extern "C" __global__ void __launch_bounds__(tsg_qsa_topk::threads) ts_graph_qsa_select_512_i32(
+    const float* scores, const int32_t* positions, int32_t* cells, int32_t* counts, int pools, int window, int cell_stride)
+{
+    tsg_qsa_topk::select512_impl<false>(scores, positions, cells, counts, pools, window, cell_stride);
+}
+
 // A prompt's rows over their selected cells on tensor cores: ts_q4e_attention_mma_f32 (the direct engine's prompt attention)
 // on the head-first cache and without the output gate (the model's SigmoidGate region follows). A block of four warps takes
 // one (KV head, row): the group's query heads are the rows of a 16-row mma tile (G <= 16, the rest zero), the row's cells come
@@ -2669,233 +3091,7 @@ extern "C" __global__ void __launch_bounds__(256) ts_graph_qsa_select_i32(const 
 //   q, out  [rows][heads][256] F32;  k, v  [kvHeads][cap][256] F16;  cells [rows][cellStride], count [rows]
 // sm_80 and newer (ldmatrix, mma.f16): the compute_75 image's body is empty; the host launches it only where
 // CudaPrefillModule.ArchGuardedKernelsUsable holds. Launch: grid (kvHeads, rows), block 128.
-#define TS_QSA_HD 256
-#define TS_QSA_WARPS 4
-#define TS_QSA_LDS (TS_QSA_HD + 8)   // halves a shared row holds: 528 B, so ldmatrix's eight rows hit distinct banks
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void ts_graph_qsa_ldsm_x4(uint32_t (&r)[4], const __half* p)
-{
-    const unsigned a = (unsigned)__cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
-}
-
-__device__ __forceinline__ void ts_graph_qsa_ldsm_x4_trans(uint32_t (&r)[4], const __half* p)
-{
-    const unsigned a = (unsigned)__cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
-}
-
-__device__ __forceinline__ void ts_graph_qsa_mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
-{
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ uint32_t ts_graph_qsa_pack(float lo, float hi)
-{
-    const half2 h = __floats2half2_rn(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
-
-// Listed cells base .. base + 15 of one KV head (head: its first row) into sm[16][LDS], zero past n: lane & 15 takes a cell,
-// lane >> 4 half of its dims.
-__device__ __forceinline__ void ts_graph_qsa_stage(__half (*sm)[TS_QSA_LDS], const __half* __restrict__ cache, size_t head,
-    const int* __restrict__ list, int base, int n, int lane)
-{
-    const int j = lane & 15, part = lane >> 4;
-    uint4* dst = reinterpret_cast<uint4*>(&sm[j][part * 128]);
-    const int i = base + j;
-    if (i >= n)
-    {
-#pragma unroll
-        for (int s = 0; s < 16; ++s)
-            dst[s] = make_uint4(0u, 0u, 0u, 0u);
-        return;
-    }
-    const int4* src = reinterpret_cast<const int4*>(cache + (head + (size_t)list[i]) * TS_QSA_HD + part * 128);
-    int4 w[16];
-#pragma unroll
-    for (int s = 0; s < 16; ++s)
-        w[s] = src[s];
-#pragma unroll
-    for (int s = 0; s < 16; ++s)
-        dst[s] = make_uint4((uint32_t)w[s].x, (uint32_t)w[s].y, (uint32_t)w[s].z, (uint32_t)w[s].w);
-}
-#endif
-
-extern "C" __global__ void __launch_bounds__(TS_QSA_WARPS * 32) ts_graph_qsa_attn_mma_f16_d256(
-    const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc, const int* __restrict__ cells,
-    const int* __restrict__ count, float* __restrict__ out, int cap, int heads, int kvHeads, float scale, int cellStride)
-{
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ __align__(16) __half smQ[16][TS_QSA_LDS];
-    __shared__ __align__(16) __half smKV[TS_QSA_WARPS][16][TS_QSA_LDS];
-    __shared__ float smM[TS_QSA_WARPS][16], smL[TS_QSA_WARPS][16], smInv[16];
-
-    const int kvh = blockIdx.x, t = blockIdx.y;
-    const int G = heads / kvHeads;
-    const int n = count[t];
-    const int* list = cells + (size_t)t * cellStride;
-    const size_t head = (size_t)kvh * cap;
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
-
-    // The group's query heads as F16 rows, rows G..15 zero.
-    for (int u = tid; u < 16 * (TS_QSA_HD / 4); u += blockDim.x)
-    {
-        const int r = u / (TS_QSA_HD / 4), c4 = (u % (TS_QSA_HD / 4)) * 4;
-        float4 f = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (r < G)
-            f = *reinterpret_cast<const float4*>(q + ((size_t)t * heads + kvh * G + r) * TS_QSA_HD + c4);
-        *reinterpret_cast<uint2*>(&smQ[r][c4]) = make_uint2(ts_graph_qsa_pack(f.x, f.y), ts_graph_qsa_pack(f.z, f.w));
-    }
-    __syncthreads();
-
-    float o[TS_QSA_HD / 8][4];
-#pragma unroll
-    for (int dt = 0; dt < TS_QSA_HD / 8; ++dt)
-        o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.0f;
-    float mRow[2] = { -INFINITY, -INFINITY }, lRow[2] = { 0.0f, 0.0f };
-    const float sl2 = scale * 1.4426950408889634f;
-    __half (*sm)[TS_QSA_LDS] = smKV[warp];
-    const int nChunks = (n + 15) >> 4;
-    for (int ch = warp; ch < nChunks; ch += TS_QSA_WARPS)
-    {
-        const int base = ch << 4;
-        ts_graph_qsa_stage(sm, kc, head, list, base, n, lane);
-        __syncwarp();
-        float s[2][4] = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
-#pragma unroll
-        for (int kk = 0; kk < TS_QSA_HD; kk += 16)
-        {
-            uint32_t a[4], b[4];
-            ts_graph_qsa_ldsm_x4(a, &smQ[(lane & 7) + ((lane >> 3) & 1) * 8][kk + (lane >> 4) * 8]);
-            ts_graph_qsa_ldsm_x4(b, &sm[(lane & 7) + (lane >> 4) * 8][kk + ((lane >> 3) & 1) * 8]);
-            ts_graph_qsa_mma(s[0], a, b[0], b[1]);
-            ts_graph_qsa_mma(s[1], a, b[2], b[3]);
-        }
-        // Column 2 tig + (e & 1) of tile h is cell base + 8 h + 2 tig + (e & 1); e < 2 is head g, else g + 8.
-#pragma unroll
-        for (int h = 0; h < 2; ++h)
-#pragma unroll
-            for (int e = 0; e < 4; ++e)
-                s[h][e] = base + 8 * h + 2 * tig + (e & 1) < n ? s[h][e] * sl2 : -INFINITY;
-        float mx0 = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(s[1][0], s[1][1]));
-        float mx1 = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(s[1][2], s[1][3]));
-        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
-        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
-        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
-        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-        const float mN0 = fmaxf(mRow[0], mx0), mN1 = fmaxf(mRow[1], mx1);
-        const float c0 = exp2f(mRow[0] - mN0), c1 = exp2f(mRow[1] - mN1);
-        mRow[0] = mN0;
-        mRow[1] = mN1;
-        float pr[2][4];
-#pragma unroll
-        for (int h = 0; h < 2; ++h)
-#pragma unroll
-            for (int e = 0; e < 4; ++e)
-                pr[h][e] = exp2f(s[h][e] - (e < 2 ? mN0 : mN1));
-        float sum0 = pr[0][0] + pr[0][1] + pr[1][0] + pr[1][1];
-        float sum1 = pr[0][2] + pr[0][3] + pr[1][2] + pr[1][3];
-        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
-        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
-        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
-        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
-        lRow[0] = lRow[0] * c0 + sum0;
-        lRow[1] = lRow[1] * c1 + sum1;
-#pragma unroll
-        for (int dt = 0; dt < TS_QSA_HD / 8; ++dt)
-        {
-            o[dt][0] *= c0; o[dt][1] *= c0;
-            o[dt][2] *= c1; o[dt][3] *= c1;
-        }
-        const uint32_t pa[4] = { ts_graph_qsa_pack(pr[0][0], pr[0][1]), ts_graph_qsa_pack(pr[0][2], pr[0][3]),
-                                 ts_graph_qsa_pack(pr[1][0], pr[1][1]), ts_graph_qsa_pack(pr[1][2], pr[1][3]) };
-        __syncwarp();
-        ts_graph_qsa_stage(sm, vc, head, list, base, n, lane);
-        __syncwarp();
-#pragma unroll
-        for (int dt = 0; dt < TS_QSA_HD / 8; dt += 2)
-        {
-            uint32_t b[4];
-            ts_graph_qsa_ldsm_x4_trans(b, &sm[(lane & 7) + ((lane >> 3) & 1) * 8][dt * 8 + (lane >> 4) * 8]);
-            ts_graph_qsa_mma(o[dt], pa, b[0], b[1]);
-            ts_graph_qsa_mma(o[dt + 1], pa, b[2], b[3]);
-        }
-        __syncwarp();
-    }
-
-    // Merge the warps: each scales its output to the block's maximum and adds it in turn.
-    __syncthreads();
-    if (tig == 0)
-    {
-        smM[warp][g] = mRow[0];
-        smM[warp][g + 8] = mRow[1];
-        smL[warp][g] = lRow[0];
-        smL[warp][g + 8] = lRow[1];
-    }
-    __syncthreads();
-    float M0 = -INFINITY, M1 = -INFINITY;
-#pragma unroll
-    for (int w = 0; w < TS_QSA_WARPS; ++w)
-    {
-        M0 = fmaxf(M0, smM[w][g]);
-        M1 = fmaxf(M1, smM[w][g + 8]);
-    }
-    const float f0 = mRow[0] == -INFINITY ? 0.0f : exp2f(mRow[0] - M0);
-    const float f1 = mRow[1] == -INFINITY ? 0.0f : exp2f(mRow[1] - M1);
-    float* smO = reinterpret_cast<float*>(&smKV[0][0][0]);   // [16][TS_QSA_LDS] floats over the staging tiles
-#pragma unroll
-    for (int w = 0; w < TS_QSA_WARPS; ++w)
-    {
-        if (warp == w)
-        {
-#pragma unroll
-            for (int dt = 0; dt < TS_QSA_HD / 8; ++dt)
-            {
-                const int d = dt * 8 + 2 * tig;
-                float2* r0 = reinterpret_cast<float2*>(&smO[g * TS_QSA_LDS + d]);
-                float2* r1 = reinterpret_cast<float2*>(&smO[(g + 8) * TS_QSA_LDS + d]);
-                float2 v0 = make_float2(o[dt][0] * f0, o[dt][1] * f0), v1 = make_float2(o[dt][2] * f1, o[dt][3] * f1);
-                if (w > 0)
-                {
-                    const float2 p0 = *r0, p1 = *r1;
-                    v0.x += p0.x; v0.y += p0.y;
-                    v1.x += p1.x; v1.y += p1.y;
-                }
-                *r0 = v0;
-                *r1 = v1;
-            }
-        }
-        __syncthreads();
-    }
-    if (tid < 16)
-    {
-        float M = -INFINITY;
-#pragma unroll
-        for (int w = 0; w < TS_QSA_WARPS; ++w)
-            M = fmaxf(M, smM[w][tid]);
-        float L = 0.0f;
-#pragma unroll
-        for (int w = 0; w < TS_QSA_WARPS; ++w)
-            L += smM[w][tid] == -INFINITY ? 0.0f : smL[w][tid] * exp2f(smM[w][tid] - M);
-        smInv[tid] = L > 0.0f ? 1.0f / L : 0.0f;
-    }
-    __syncthreads();
-    for (int u = tid; u < G * TS_QSA_HD; u += blockDim.x)
-    {
-        const int r = u / TS_QSA_HD, d = u % TS_QSA_HD;
-        out[((size_t)t * heads + kvh * G + r) * TS_QSA_HD + d] = smO[r * TS_QSA_LDS + d] * smInv[r];
-    }
-#else
-    (void)q; (void)kc; (void)vc; (void)cells; (void)count; (void)out; (void)cap; (void)heads; (void)kvHeads; (void)scale;
-    (void)cellStride;
-#endif
-}
+#include "tensorsharp_graph_qsa_attention.cuh"
 
 // ---------------------------------------------------------------------------
 // GraphFusion.QsaKeys: a QSA layer's indexer keys for one sequence's rows in one launch, where the region's ops are about a

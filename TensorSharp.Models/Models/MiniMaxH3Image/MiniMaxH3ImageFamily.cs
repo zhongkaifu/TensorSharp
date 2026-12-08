@@ -55,6 +55,27 @@ namespace TensorSharp.Models.MiniMaxH3Image
         /// <summary>The largest area an edit may ask for: the model's 4-20 MP range (4096 x 5120).</summary>
         public const long MaxEditArea = 4096L * 5120;
 
+        /// <summary>The least a masked crop smaller than its picture samples: the edit's own 2048 x 2048 pixels
+        /// (<see cref="MinGenerationArea"/>) at the crop's aspect, held to <see cref="MaskedCropPictureMultiple"/> times the
+        /// whole picture's pixels. At its own size a 448 x 512 crop came out plain, and at 1 MP it lost the surface detail
+        /// 4 MP draws (docs/models/minimax-h3-image.md, Masked edits). A speed plug-in's floor does not change this one.</summary>
+        public const long MaskedCropFloor = MinGenerationArea;
+
+        /// <summary>How many times its whole picture's pixels a crop's floor may sample: a 1024 x 1024 picture's crop gets
+        /// the full <see cref="MaskedCropFloor"/>, a 512 x 512 picture's 1 MP rather than 16 times the picture.</summary>
+        public const int MaskedCropPictureMultiple = 4;
+
+        /// <summary>
+        /// The fewest denoiser tokens (32 x 32 sampled pixels each) a selection's bounding box may cover on the whole picture's
+        /// canvas; a smaller selection samples its crop (<see cref="EditMask.CropToSelection"/>, the request's crop padding) at
+        /// <see cref="MaskedCropFloor"/>, as <c>maskCrop</c> asks. The whole picture samples at its own resolution, so on a
+        /// 1024 x 1024 picture a 143 x 102 selection is 14 of its 1,024 tokens: with a second reference to draw from, the
+        /// model gave the selection back unchanged for three seeds in four (A40 and M5 Pro, Q4_K_M), and up to 66 tokens it
+        /// still left it unchanged or clipped the new object at its edge for one seed in three; from 92 tokens every seed and
+        /// prompt edited it, and every crop did (docs/models/minimax-h3-image.md, Masked edits).
+        /// </summary>
+        public const int MinWholePictureSelectionTokens = 128;
+
         /// <summary>The family of the denoiser in <paramref name="path"/>: its grid from the safetensors metadata, or the
         /// release grid for a file without it (the legacy model's rule).</summary>
         public static MiniMaxH3ImageFamily ForDenoiser(string path)
@@ -90,16 +111,42 @@ namespace TensorSharp.Models.MiniMaxH3Image
 
         public IReferencePolicy References { get; }
 
+        /// <summary>A request may keep its references nearer their own size (<see cref="DiffusionRequest.ReferenceFloor"/>):
+        /// 256 to diffusers' 1024 (docs/models/minimax-h3-image.md, Reference floor).</summary>
+        public (int Min, int Max)? ReferenceFloorRange => (MiniMaxH3ImageReferences.MinReferenceFloor, MiniMaxH3ImageReferences.VaeMinShortEdge);
+
+        /// <summary>An edit may reuse its reference pictures' keys and values after the first step
+        /// (<see cref="DiffusionRequest.ReuseReferenceKv"/>, MiniMaxH3ImageDenoiser.ReferenceKv.cs; docs/models/minimax-h3-image.md,
+        /// Reference KV reuse).</summary>
+        public bool ReusesReferenceKv => true;
+
+        /// <summary>An edit may reuse an earlier edit's text-encoder keys and values for the same leading pictures where they
+        /// do not give the fresh encode's bits (<see cref="DiffusionRequest.ReuseTextEncoderKv"/>; MiniMaxH3ImageTextPrefix,
+        /// docs/models/minimax-h3-image.md, Repeated pictures). The exact reuse needs no opt-in.</summary>
+        public bool ReusesTextEncoderKv => true;
+
+        /// <summary>The device the components run on with a tensor executor (direct CUDA: the model's first GPU, the text
+        /// encoder's, the VAE's and a one-device denoiser's); null on the GGML backends, whose executors bind host pointers.</summary>
+        internal IAllocator DeviceAllocator { get; init; }
+
+        /// <summary>The text encoder's tokenizer folder from the model's load options (<see cref="DiffusionLoadOptions.VideoTokenizer"/>),
+        /// or null: beside the encoder GGUF.</summary>
+        internal string Tokenizer { get; init; }
+
         public IConditioner CreateConditioner(DiffusionLoad load)
         {
             ArgumentNullException.ThrowIfNull(load);
-            return Conditioner = new MiniMaxH3ImageConditioner(load.File(DiffusionLoad.TextEncoder), load.Backend);
+            return Conditioner = new MiniMaxH3ImageConditioner(load.File(DiffusionLoad.TextEncoder), load.Backend, DeviceAllocator,
+                Tokenizer);
         }
 
+        /// <summary>The denoiser on one device, split over the load's <see cref="DiffusionLoad.DenoiserDevices"/> as whole-block
+        /// stages, or sharded over its <see cref="DiffusionLoad.TensorParallelGroup"/>.</summary>
         public IDenoiser CreateDenoiser(DiffusionLoad load)
         {
             ArgumentNullException.ThrowIfNull(load);
-            return Denoiser = new MiniMaxH3ImageDenoiser(load.File(DiffusionLoad.Denoiser), load.Backend)
+            return Denoiser = new MiniMaxH3ImageDenoiser(load.File(DiffusionLoad.Denoiser), load.Backend, load.DenoiserDevices, DeviceAllocator,
+                load.TensorParallelGroup)
             {
                 AdapterBytes = () => Lora?.FactorBytes ?? 0,
             };
@@ -115,7 +162,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
         public IVaeCodec CreateVae(DiffusionLoad load)
         {
             ArgumentNullException.ThrowIfNull(load);
-            return Vae = new MiniMaxH3ImageVaeCodec(load.File(DiffusionLoad.Vae), load.Backend);
+            return Vae = new MiniMaxH3ImageVaeCodec(load.File(DiffusionLoad.Vae), load.Backend, DeviceAllocator);
         }
 
         /// <summary>The conditioner this family made last (its token count is the model's timing line's).</summary>
@@ -152,10 +199,12 @@ namespace TensorSharp.Models.MiniMaxH3Image
         /// without one its VAE copy's size (a 1024-2048 short edge). Below <see cref="MinGenerationArea"/> (or a speed adapter's
         /// own floor, <see cref="SamplingContract.MinGenerationArea"/>) the picture samples on diffusers' larger canvas
         /// (get_image_canvas_size) and is resized back.
-        /// <para>A masked edit (section 4.5) returns its source canvas: the same rules give the whole picture's canvas, the
-        /// selection's crop (or the whole picture) samples at that canvas's density (<see cref="EditMask.SamplingDimensions"/>),
-        /// and the floor (the family's or the speed adapter's) and the 20 MP ceiling then apply to what it samples, at the
-        /// crop's aspect.</para>
+        /// <para>A masked edit (section 4.5) returns its source canvas: the same rules give the whole picture's canvas, and the
+        /// selection's crop (or the whole picture) samples at that canvas's density but never above its own resolution
+        /// (<see cref="EditMask.SamplingDimensions"/>), so neither the edit's floor nor the latent mask raises it past the
+        /// picture it is composited into. A crop smaller than its picture is the exception: it samples at least
+        /// <see cref="MaskedCropFloor"/> at its own aspect, or <see cref="MaskedCropPictureMultiple"/> times the picture's
+        /// pixels when that is less. The 20 MP ceiling still applies to what it samples, at the crop's aspect.</para>
         /// </summary>
         public DiffusionCanvas ResolveCanvas(DiffusionRequest request, EditMask mask)
         {
@@ -192,13 +241,18 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 width = Math.Max(multiple, MiniMaxH3ImageReferences.RoundToMultiple(vw, multiple));
                 height = Math.Max(multiple, MiniMaxH3ImageReferences.RoundToMultiple(vh, multiple));
             }
-            // A speed adapter's contract may lower the floor (pDMD's 1024 px: an edit samples at the asked size, as the
-            // adapter's diffusers pipeline does); otherwise the family's 4 MP floor. Masked or not.
-            long floor = request.Adapters?.Contract is { MinGenerationArea: > 0 } contract ? contract.MinGenerationArea : MinGenerationArea;
             if (mask != null)
             {
-                var (cw, ch) = mask.SamplingDimensions(width, height, multiple);
-                var selection = EditCanvas(cw, ch, multiple, floor);
+                var selection = mask.SamplingDimensions(width, height, multiple);
+                long cropFloor = Math.Min(MaskedCropFloor, MaskedCropPictureMultiple * (long)mask.Source.Width * mask.Source.Height);
+                if ((mask.Width < mask.Source.Width || mask.Height < mask.Source.Height) &&
+                    (long)selection.Width * selection.Height < cropFloor)
+                {
+                    // The floor's area at the crop's aspect, also for a crop that only a smaller canvas took below it.
+                    double scale = Math.Sqrt(cropFloor / ((double)mask.Width * mask.Height));
+                    selection = (Math.Max(selection.Width, Math.Max(multiple, MiniMaxH3ImageReferences.RoundToMultiple(mask.Width * scale, multiple))),
+                                 Math.Max(selection.Height, Math.Max(multiple, MiniMaxH3ImageReferences.RoundToMultiple(mask.Height * scale, multiple))));
+                }
                 if ((long)selection.Width * selection.Height > MaxEditArea)
                 {
                     if (request.Width > 0)
@@ -210,6 +264,10 @@ namespace TensorSharp.Models.MiniMaxH3Image
                 }
                 return new DiffusionCanvas(selection, (mask.Source.Width, mask.Source.Height));
             }
+            // A speed adapter's contract may lower the floor (pDMD's 1024 px: an edit samples at the asked size, as the
+            // adapter's diffusers pipeline does); otherwise the family's 4 MP floor. A masked selection takes neither (above;
+            // a crop takes the masked crop floor instead).
+            long floor = request.Adapters?.Contract is { MinGenerationArea: > 0 } contract ? contract.MinGenerationArea : MinGenerationArea;
             var sampling = EditCanvas(width, height, multiple, floor);
             if ((long)sampling.Width * sampling.Height > MaxEditArea)
             {
@@ -222,6 +280,24 @@ namespace TensorSharp.Models.MiniMaxH3Image
                             Math.Max(multiple, (int)Math.Floor(height * f / multiple) * multiple));
             }
             return new DiffusionCanvas(sampling, (width, height));
+        }
+
+        /// <summary>
+        /// A whole-picture selection whose bounding box covers fewer than <see cref="MinWholePictureSelectionTokens"/> tokens
+        /// of the canvas <see cref="ResolveCanvas"/> gives it samples its crop instead, with the request's crop padding; a
+        /// crop the request asked for, and a selection large enough, sample as asked. The composite is the same either way:
+        /// the source canvas, its unselected pixels its own bytes.
+        /// </summary>
+        public EditMask SampledSelection(DiffusionRequest request, EditMask mask)
+        {
+            ArgumentNullException.ThrowIfNull(request);
+            if (mask is not { IsEmpty: false, IsFull: false, IsCropped: false }) return mask;
+            var (width, height) = ResolveCanvas(request, mask).Sampling;
+            const double token = Downsample * Patch;
+            var selection = mask.Selection;
+            double tokens = selection.Width * (width / (double)mask.Source.Width) / token
+                          * (selection.Height * (height / (double)mask.Source.Height) / token);
+            return tokens >= MinWholePictureSelectionTokens ? mask : mask.CropToSelection(request.Mask?.MaskCropPadding ?? 64);
         }
 
         /// <summary>diffusers' get_image_canvas_size: a picture below <paramref name="floor"/> (0: <see cref="MinGenerationArea"/>)
@@ -281,7 +357,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
             for (int c = 0; c < s.Channels; c++)
                 for (int i = 0; i < plane; i++)
                     hwc[(long)i * s.Channels + c] = latent.Data[(long)c * plane + i];
-            return MiniMaxH3DiT.PatchifyVideo(hwc, 1, s.Height, s.Width, s.Channels);
+            return MiniMaxH3Latents.PatchifyVideo(hwc, 1, s.Height, s.Width, s.Channels);
         }
 
         public LatentTensor FromRows(float[] rows, LatentShape shape)
@@ -289,7 +365,7 @@ namespace TensorSharp.Models.MiniMaxH3Image
             ArgumentNullException.ThrowIfNull(rows);
             LatentShape s = Check(shape);
             if (rows.LongLength != s.Count) throw new ArgumentException($"A {s} latent holds {s.Count} values, not {rows.LongLength}.", nameof(rows));
-            float[] hwc = MiniMaxH3DiT.UnpatchifyVideo(rows, 1, s.Height, s.Width, s.Channels);
+            float[] hwc = MiniMaxH3Latents.UnpatchifyVideo(rows, 1, s.Height, s.Width, s.Channels);
             int plane = s.Height * s.Width;
             var chw = new float[hwc.LongLength];
             for (int c = 0; c < s.Channels; c++)

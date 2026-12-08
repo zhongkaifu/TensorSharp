@@ -49,6 +49,8 @@ namespace TensorSharp.Models
         private string BatchedBlockDraftRefusal()
         {
             if (BatchedBlockDraftDisabledForTests) return "disabled for tests";
+            // A DSpark block (a Markov chain over its rows, attention sinks) is each request's own program.
+            if (DFlashSettings is { } cfg && (cfg.MarkovRank > 0 || cfg.HasAttentionSinks)) return "a DSpark drafter drafts each request's block alone";
             return BatchedBlockDraftDeclineReason ?? GraphBlockDraftRefusal();
         }
 
@@ -61,7 +63,12 @@ namespace TensorSharp.Models
 
         /// <summary>Drafts <see cref="TryDraftBatch"/> fills per request: the drafter's whole block but its anchor row, as a
         /// lone request's draft runs it (DFlashPropose).</summary>
-        public int BatchDraftBlockWidth => HasDFlash && BatchedBlockDraftRefusal() == null ? DFlashSettings.MaxDraftTokens : 0;
+        public int BatchDraftBlockWidth => HasDFlash ? (BatchedBlockDraftRefusal() == null ? DFlashSettings.MaxDraftTokens : 0)
+            : BatchedBlockDraftDisabledForTests ? 0 : FamilyDrafter?.BatchDraftWidth ?? 0;
+
+        /// <summary>A causal drafter can omit rows beyond the longest verify window. Neither its attention,
+        /// convolution nor candidate selector reads those rows to produce the prefix.</summary>
+        public bool BatchDraftTakesNarrowBlocks => HasDFlash ? DraftBlockIsCausal : FamilyDrafter?.DraftsNarrowBatches == true;
 
         /// <summary>The lanes of the block program being run: a kept step refills each lane's mask from its ring's map and
         /// the selector's anchors from here.</summary>
@@ -71,8 +78,8 @@ namespace TensorSharp.Models
         /// <summary>
         /// One block for each of <paramref name="requestIds"/> in one program, each over its own ring: lane i's anchor
         /// <paramref name="anchors"/>[i] at <paramref name="positions"/>[i], its carried feature row <paramref name="carries"/>[i]
-        /// (the features of the position before the anchor) written into its ring first. Fills each lane's whole block before
-        /// any gate. False, with nothing drafted, when the program does not run here, a lane has no ring of its own or the
+        /// (the features of the position before the anchor) written into its ring first. Fills each lane's supported block
+        /// width before any gate. False, with nothing drafted, when the program does not run here, a lane has no ring of its own or the
         /// step finds no device memory for its compute buffer: the caller then drafts each request on its own (which writes
         /// the carried rows again).
         /// </summary>
@@ -80,12 +87,22 @@ namespace TensorSharp.Models
             int[][] tokensOut, float[][] confOut)
         {
             int m = requestIds?.Count ?? 0;
+            if (!HasDFlash && FamilyDrafter is { } family)
+            {
+                if (m < 2 || BatchedBlockDraftDisabledForTests) return false;
+                bool drafted = family.DraftBatch(requestIds, anchors, carries, positions, tokensOut, confOut);
+                if (drafted) BatchedBlockDrafts++;
+                return drafted;
+            }
             if (m < 1 || BatchedBlockDraftRefusal() != null) return false;
             DFlashConfig cfg = DFlashSettings;
-            int gamma = cfg.MaxDraftTokens, b = gamma + 1, feat = cfg.FeatureSize;
+            int gamma = DraftBlockIsCausal ? Math.Min(cfg.MaxDraftTokens, tokensOut[0].Length) : cfg.MaxDraftTokens;
+            if (gamma < 1) throw new ArgumentException("A draft block must hold at least one proposal.", nameof(tokensOut));
+            bool narrowed = gamma < cfg.MaxDraftTokens;
             for (int j = 0; j < m; j++)
-                if (tokensOut[j].Length < gamma || confOut[j].Length < gamma)
+                if (tokensOut[j].Length < gamma || confOut[j].Length < gamma || (narrowed && tokensOut[j].Length != gamma))
                     throw new ArgumentException($"Lane {j} cannot take a {gamma}-token block.", nameof(tokensOut));
+            int b = gamma + 1, feat = cfg.FeatureSize;
             DFlashLaneRing[] lanes = PrepareDFlashLaneRings(requestIds, positions);
             if (lanes == null) return false;
             // The lanes whose rings do not hold their carried row yet (a batched verify writes its kept rows into the rings,
@@ -240,8 +257,8 @@ namespace TensorSharp.Models
             {
                 string[] names = _dflashLayerNames[il];
                 // PASS B on the carried rows: their K (head-normed, rotated at their positions) and V, [head_dim, kv_heads, mc].
-                int carryK = mc == 0 ? -1 : EmitDFlashHeads(step, names[DfAttnK], g, kvHeads, mc, names[DfAttnKNorm], carryAt);
-                int carryV = mc == 0 ? -1 : step.Reshape(step.MatMul(names[DfAttnV], g), hd, kvHeads, mc);
+                int carryK = mc == 0 ? -1 : EmitDFlashHeads(step, names[DfAttnK], names[DfAttnKBias], g, kvHeads, mc, names[DfAttnKNorm], carryAt);
+                int carryV = mc == 0 ? -1 : step.Reshape(DFlashProjection(step, names[DfAttnV], names[DfAttnVBias], g), hd, kvHeads, mc);
                 int h = step.RmsNorm(x, step.Weight(names[DfAttnNorm]), cfg.Eps);
                 int attnTaps = -1;
                 if (cfg.HasConv)
@@ -249,9 +266,9 @@ namespace TensorSharp.Models
                     attnTaps = step.MatMul(names[DfAttnConvProj], h);
                     h = EmitDFlashConv(step, h, attnTaps, names[DfAttnConvBase], side: 0, b, zeros, m);
                 }
-                int q = EmitDFlashHeads(step, names[DfAttnQ], h, heads, rows, names[DfAttnQNorm]);
-                int k = EmitDFlashHeads(step, names[DfAttnK], h, kvHeads, rows, names[DfAttnKNorm]);
-                int v = step.Reshape(step.MatMul(names[DfAttnV], h), hd, kvHeads, rows);
+                int q = EmitDFlashHeads(step, names[DfAttnQ], names[DfAttnQBias], h, heads, rows, names[DfAttnQNorm]);
+                int k = EmitDFlashHeads(step, names[DfAttnK], names[DfAttnKBias], h, kvHeads, rows, names[DfAttnKNorm]);
+                int v = step.Reshape(DFlashProjection(step, names[DfAttnV], names[DfAttnVBias], h), hd, kvHeads, rows);
                 var laneRings = new int[2 * m];
                 for (int j = 0; j < m; j++)
                 {
@@ -295,7 +312,7 @@ namespace TensorSharp.Models
                     fa = fa < 0 ? attended : step.Op(GraphOp.Concat, stackalloc[] { fa, attended }, stackalloc long[] { 2 });
                 }
                 if (attendRegion) step.EndFused(stackalloc[] { fa });
-                int attn = step.MatMul(names[DfAttnOutput], step.Reshape(fa, (long)heads * hd, rows));
+                int attn = DFlashProjection(step, names[DfAttnOutput], names[DfAttnOutputBias], step.Reshape(fa, (long)heads * hd, rows));
                 if (cfg.HasConv) attn = EmitDFlashConv(step, attn, attnTaps, names[DfAttnConvBase], side: 1, b, zeros, m);
                 x = step.Op(GraphOp.Add, attn, x);
 
@@ -464,8 +481,8 @@ namespace TensorSharp.Models
             for (int il = 0; il < cfg.NumLayers; il++)
             {
                 string[] names = _dflashLayerNames[il];
-                int k = EmitDFlashHeads(step, names[DfAttnK], g, kvHeads, rows, names[DfAttnKNorm], positionsAt);
-                int v = step.Reshape(step.MatMul(names[DfAttnV], g), hd, kvHeads, rows);
+                int k = EmitDFlashHeads(step, names[DfAttnK], names[DfAttnKBias], g, kvHeads, rows, names[DfAttnKNorm], positionsAt);
+                int v = step.Reshape(DFlashProjection(step, names[DfAttnV], names[DfAttnVBias], g), hd, kvHeads, rows);
                 long kRow = (long)hd * kvHeads * f;
                 for (int j = 0; j < m; j++)
                 {

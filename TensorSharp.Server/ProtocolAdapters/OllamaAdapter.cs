@@ -97,7 +97,7 @@ public sealed class OllamaAdapter
             {
                 ["name"] = Path.GetFileNameWithoutExtension(fileName),
                 ["model"] = fileName,
-                ["size"] = fi.Exists ? fi.Length : 0,
+                ["size"] = fi.Exists ? TensorSharp.Runtime.ModelFileLength.Of(path) : 0,
                 ["modified_at"] = fi.Exists ? fi.LastWriteTimeUtc.ToString("o") : "",
             };
         }).ToList();
@@ -136,7 +136,7 @@ public sealed class OllamaAdapter
             model_info = new
             {
                 file = Path.GetFileName(modelPath),
-                size = fi.Length,
+                size = TensorSharp.Runtime.ModelFileLength.Of(modelPath),
             },
         }).ConfigureAwait(false);
     }

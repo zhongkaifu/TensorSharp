@@ -38,6 +38,7 @@ namespace TensorSharp.Models.Architecture
             // Text / multimodal language models.
             Qwen35Architecture.Descriptor,
             Qwen4ExpArchitecture.Descriptor,
+            Qwen3VLArchitecture.Descriptor,
             Gemma4Architecture.Descriptor,
             GptOssArchitecture.Descriptor,
             NemotronArchitecture.Descriptor,
@@ -52,10 +53,11 @@ namespace TensorSharp.Models.Architecture
             GlmDsaArchitecture.Descriptor,
             GlmDsaArchitecture.FlashDescriptor,
             MiniMaxM3Architecture.Descriptor,
+            RaonArchitecture.Descriptor,
 
             // Generative media.
             DiffusionGemmaArchitecture.Descriptor,
-            QwenImage.QwenImageArchitecture.Descriptor,
+            QwenImage21.QwenImage21Architecture.Descriptor,
             WanVideo.WanVideoArchitecture.Descriptor,
 
             // Audio.

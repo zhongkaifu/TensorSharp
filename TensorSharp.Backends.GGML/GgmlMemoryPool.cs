@@ -251,6 +251,24 @@ namespace TensorSharp.GGML
             return fresh.Ptr;
         }
 
+        // Discard only pages owned by the outstanding private anonymous mapping. Returning
+        // a cached address alone does not prove provenance (Free also handles unknown pointers).
+        internal bool TryZeroAnonymousPages(IntPtr ptr, long byteLength)
+        {
+            if (!OperatingSystem.IsLinux() || _backendType != GgmlBackendType.Cuda || byteLength <= 0)
+                return false;
+
+            lock (_lock)
+            {
+                if (!_outstanding.TryGetValue(ptr, out PoolBlock block) || !block.OwnsMapping
+                    || (ulong)byteLength > (ulong)block.Size)
+                    return false;
+                try { return UnixMadvise(ptr, AlignSize((nuint)byteLength), UnixMadvDontNeed) == 0; }
+                catch (DllNotFoundException) { return false; }
+                catch (EntryPointNotFoundException) { return false; }
+            }
+        }
+
         public void Free(IntPtr ptr, long byteLength)
         {
             if (ptr == IntPtr.Zero) return;
@@ -377,7 +395,7 @@ namespace TensorSharp.GGML
                     // Heap fallbacks and borrowed pointers never reach this path.
                     if (_hostHugePageAdviceEnabled && alignedSize >= (nuint)HostHugePageMinimumBytes)
                         AdviseHostHugePages(ptr, alignedSize);
-                    return new PoolBlock(ptr, alignedSize, isVirtual: true);
+                    return new PoolBlock(ptr, alignedSize, isVirtual: true, ownsMapping: true);
                 }
             }
 
@@ -452,12 +470,14 @@ namespace TensorSharp.GGML
             public readonly IntPtr Ptr;
             public readonly nuint Size;
             public readonly bool IsVirtual;
+            public readonly bool OwnsMapping;
 
-            public PoolBlock(IntPtr ptr, nuint size, bool isVirtual)
+            public PoolBlock(IntPtr ptr, nuint size, bool isVirtual, bool ownsMapping = false)
             {
                 Ptr = ptr;
                 Size = size;
                 IsVirtual = isVirtual;
+                OwnsMapping = ownsMapping;
             }
         }
 
@@ -511,6 +531,7 @@ namespace TensorSharp.GGML
         private const int UnixMapPrivate = 0x02;
         private const int UnixMapAnonymous = 0x20;
         private const int UnixMapAnonMac = 0x1000;
+        private const int UnixMadvDontNeed = 4; // Linux private anonymous pages read as zero after discard.
         private const int UnixMadvHugePage = 14; // Linux MADV_HUGEPAGE; never called on Darwin.
 
         private const uint WindowsMemCommit = 0x1000;

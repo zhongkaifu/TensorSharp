@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using TensorSharp.Cuda.Interop;
 
 namespace TensorSharp.Cuda
@@ -6,15 +7,20 @@ namespace TensorSharp.Cuda
     /// <summary>
     /// Multi-GPU collective operations using CUDA peer-to-peer memory access.
     /// Works on any platform with CUDA (Windows, Linux) without requiring NCCL.
-    /// 
-    /// AllReduce algorithm (reduce-to-zero + broadcast):
+    ///
+    /// AllReduce where every pair of GPUs reads the other's memory from kernels (the self-test below verifies it): ordered
+    /// on the devices, without the host waiting for any of them. Each rank's stream records that its partial is ready and
+    /// waits for its peers'; every rank then sums all the partials, read in place over the peer mappings, in rank order
+    /// ((p0 + p1) + p2 ...: the same additions on every rank, so every rank holds the same bits, the ones the
+    /// reduce-to-zero below makes) into its own scratch; once every rank has read the others' partials (a second event a
+    /// rank), each copies its sum over its partial. The host only enqueues: a tensor-parallel step's ops keep flowing to the
+    /// devices across its reductions, where the reduce-to-zero waited for every device three times a reduction.
+    ///
+    /// Otherwise (a pair without verified peer access, no kernels) reduce-to-zero + broadcast:
     ///   1. Each non-zero GPU copies its partial to GPU 0's staging buffer
     ///   2. GPU 0 accumulates: buffer[0] += staging (via elementwise-add kernel)
     ///   3. GPU 0 broadcasts the reduced result to all other GPUs
-    /// 
-    /// For N=2 this is optimal (1 copy + 1 add + 1 broadcast). For N≤8 the
-    /// serial reduction on GPU 0 is bandwidth-bound on the P2P links, which
-    /// matches ring-allreduce throughput when NVLink is not available.
+    /// with the host waiting for every device before and after.
     /// </summary>
     internal sealed class CudaP2PCommunicator : IDisposable
     {
@@ -26,15 +32,82 @@ namespace TensorSharp.Cuda
         private IntPtr _stagingBuffer;
         private long _stagingBufferBytes;
 
-        public CudaP2PCommunicator(CudaAllocator[] allocators)
+        // The device-ordered AllReduce: each rank's "partial ready" and "peers read" events and its sum's scratch.
+        private readonly bool _deviceOrdered;
+        private readonly IntPtr[] _ready, _summed, _scratch;
+        private readonly long[] _scratchBytes;
+
+        /// <summary>Tests: reduce through the host-synchronized reduce-to-zero even where peers read each other.</summary>
+        internal bool HostSynchronizedForTests { get; set; }
+
+        /// <summary>Whether AllReduce runs ordered on the devices (every pair's kernels read the peer's memory).</summary>
+        internal bool DeviceOrdered => _deviceOrdered && !HostSynchronizedForTests;
+
+        // Where each AllReduce's path and traffic are counted (the owning group's counters; null counts nothing).
+        private readonly CollectiveCounters _counters;
+
+        public CudaP2PCommunicator(CudaAllocator[] allocators, CollectiveCounters counters = null)
+            : this(RequireGroup(allocators), EnablePeerAccess(allocators), counters, subset: false)
         {
-            _allocators = allocators ?? throw new ArgumentNullException(nameof(allocators));
-            _worldSize = allocators.Length;
+        }
 
-            if (_worldSize < 2)
+        private static CudaAllocator[] RequireGroup(CudaAllocator[] allocators)
+        {
+            ArgumentNullException.ThrowIfNull(allocators);
+            if (allocators.Length < 2)
                 throw new ArgumentException("P2P communicator requires at least 2 GPUs.", nameof(allocators));
+            return allocators;
+        }
 
-            _p2pEnabled = EnablePeerAccess(allocators);
+        /// <summary>
+        /// A communicator over <paramref name="allocators"/> whose peer table <paramref name="p2pEnabled"/> is already
+        /// known: freshly enabled and self-tested for a group, or a parent's entries for its subset. It derives the
+        /// device-ordered path from the table and creates the events that path needs.
+        /// </summary>
+        private CudaP2PCommunicator(CudaAllocator[] allocators, bool[] p2pEnabled, CollectiveCounters counters, bool subset)
+        {
+            _allocators = allocators;
+            _worldSize = allocators.Length;
+            _counters = counters;
+            _p2pEnabled = p2pEnabled;
+            _deviceOrdered = Array.TrueForAll(allocators, a => a.Kernels != null);
+            for (int i = 0; i < _worldSize; i++)
+                for (int j = 0; j < _worldSize; j++)
+                    _deviceOrdered &= i == j || _p2pEnabled[i * _worldSize + j];
+            _ready = new IntPtr[_worldSize];
+            _summed = new IntPtr[_worldSize];
+            _scratch = new IntPtr[_worldSize];
+            _scratchBytes = new long[_worldSize];
+            if (!_deviceOrdered) return;
+            const uint disableTiming = 0x2;   // CU_EVENT_DISABLE_TIMING
+            for (int r = 0; r < _worldSize; r++)
+            {
+                allocators[r].Context.MakeCurrent();
+                CudaDriverApi.cuEventCreate(out _ready[r], disableTiming).ThrowOnError();
+                CudaDriverApi.cuEventCreate(out _summed[r], disableTiming).ThrowOnError();
+            }
+            if (!subset)
+                Console.WriteLine($"  TP: AllReduce ordered on the {_worldSize} devices (peer reads, no host synchronization).");
+        }
+
+        /// <summary>
+        /// A communicator over this one's ranks [<paramref name="firstRank"/>, <paramref name="firstRank"/> +
+        /// <paramref name="degree"/>), for a pipeline stage's subgroup. It shares the allocators (it never disposes them)
+        /// and copies the stage's pairs out of this communicator's peer table. Peer access was enabled and self-tested for
+        /// every pair when this communicator was built, and a demoted pair stays demoted here. The subset then reduces in
+        /// device order when every pair inside it has verified peer reads, whether or not pairs that span stages do. It
+        /// owns its own events and scratch buffers, so two stages' reductions never share or wait for each other's.
+        /// </summary>
+        public CudaP2PCommunicator CreateSubset(int firstRank, int degree, CollectiveCounters counters)
+        {
+            if (degree < 2 || firstRank < 0 || firstRank > _worldSize - degree)
+                throw new ArgumentOutOfRangeException(nameof(firstRank),
+                    $"Ranks [{firstRank}, {firstRank + degree}) are not a run of at least 2 of the {_worldSize} ranks.");
+            var table = new bool[degree * degree];
+            for (int i = 0; i < degree; i++)
+                for (int j = 0; j < degree; j++)
+                    table[i * degree + j] = _p2pEnabled[(firstRank + i) * _worldSize + firstRank + j];
+            return new CudaP2PCommunicator(_allocators.AsSpan(firstRank, degree).ToArray(), table, counters, subset: true);
         }
 
         public int WorldSize => _worldSize;
@@ -135,7 +208,7 @@ namespace TensorSharp.Cuda
         /// PCIe topologies where the driver reports P2P as available but the
         /// platform silently breaks the DMA.
         /// </summary>
-        private static unsafe bool VerifyP2PRoundTrip(CudaAllocator[] allocators, int src, int dst)
+        internal static unsafe bool VerifyP2PRoundTrip(CudaAllocator[] allocators, int src, int dst)
         {
             const int testBytes = 4096;
             IntPtr srcBuf = IntPtr.Zero;
@@ -278,9 +351,22 @@ namespace TensorSharp.Cuda
             // GetFloatPtr/PtrAtElement checkout marks the storage host-dirty) still
             // has a STALE device buffer until this runs, and we would reduce the
             // stale contents. Mirrors CudaStorage.CopyDeviceFrom, which does the
-            // same before a cross-device copy.
+            // same before a cross-device copy. The upload is enqueued on the rank's
+            // stream, ahead of the reduction on either path.
             for (int i = 0; i < _worldSize; i++)
                 ((CudaStorage)tensors[i].Storage).EnsureDeviceCurrent();
+
+            if (DeviceOrdered)
+            {
+                AllReduceOnDevices(tensors, byteCount, elementCount);
+                // The upload of a partial written on the host (EnsureDeviceCurrent above) is not counted: it belongs to
+                // whatever wrote the partial, and the reduction itself moves nothing through the host.
+                _counters?.RecordOnDevices(byteCount, synchronizations: 0);
+                return;
+            }
+
+            // Bytes a pair without peer access stages through host memory (AllReduceViaHost / BroadcastViaHost).
+            long hostBytes = 0;
 
             // Synchronize all GPUs to ensure partial results are complete
             // (this also flushes the async HtoD uploads issued just above).
@@ -319,7 +405,7 @@ namespace TensorSharp.Cuda
                 else
                 {
                     // Fallback: stage through host memory.
-                    AllReduceViaHost(tensors[0], tensors[i], elementCount, byteCount);
+                    hostBytes += AllReduceViaHost(0, i, tensors[0], tensors[i], elementCount, byteCount);
                 }
             }
 
@@ -344,13 +430,20 @@ namespace TensorSharp.Cuda
                 }
                 else
                 {
-                    BroadcastViaHost(tensors[0], tensors[i], byteCount);
+                    hostBytes += BroadcastViaHost(0, i, tensors[0], tensors[i], byteCount);
                 }
             }
 
             // Final sync so all GPUs have the reduced result.
             for (int i = 0; i < _worldSize; i++)
                 _allocators[i].Synchronize();
+
+            // The host waited for every device before the reduce, for rank 0 after it and for every device at the end.
+            long waits = 2L * _worldSize + 1;
+            if (hostBytes == 0)
+                _counters?.RecordOnDevices(byteCount, waits);
+            else
+                _counters?.RecordThroughHost(byteCount, hostBytes, waits);
 
             // Every tensor's DEVICE buffer was just rewritten through raw pointers,
             // which bypasses the storage's dirty tracking. Without this the flags
@@ -362,53 +455,129 @@ namespace TensorSharp.Cuda
                 ((CudaStorage)tensors[i].Storage).MarkDeviceModified();
         }
 
-        private unsafe void AllReduceViaHost(Tensor dst, Tensor src, int elementCount, long byteCount)
+        /// <summary>The device-ordered AllReduce (see the class summary): event waits between the ranks' streams, every rank
+        /// summing every partial in rank order into its scratch, then over its partial once its peers have read it.</summary>
+        private void AllReduceOnDevices(Tensor[] tensors, long byteCount, int elementCount)
+        {
+            var pointers = new IntPtr[_worldSize];
+            for (int r = 0; r < _worldSize; r++)
+            {
+                if (tensors[r].Storage.ByteLength != byteCount)
+                    throw new ArgumentException($"AllReduce partials differ in size: rank {r} has {tensors[r].Storage.ByteLength} bytes, rank 0 {byteCount}.");
+                pointers[r] = DevicePtr(tensors[r]);
+            }
+            // Every partial is ready on its own stream.
+            for (int r = 0; r < _worldSize; r++)
+            {
+                _allocators[r].Context.MakeCurrent();
+                CudaDriverApi.cuEventRecord(_ready[r], _allocators[r].Stream.Handle).ThrowOnError();
+            }
+            // Each rank waits for its peers' partials and sums them all, in rank order, into its scratch.
+            for (int r = 0; r < _worldSize; r++)
+            {
+                CudaAllocator a = _allocators[r];
+                a.Context.MakeCurrent();
+                IntPtr stream = a.Stream.Handle;
+                for (int k = 0; k < _worldSize; k++)
+                    if (k != r) CudaDriverApi.cuStreamWaitEvent(stream, _ready[k], 0).ThrowOnError();
+                IntPtr scratch = Scratch(r, byteCount);
+                a.Kernels.LaunchBinaryF32(pointers[0], pointers[1], scratch, elementCount, 0, stream);   // op 0: add
+                for (int k = 2; k < _worldSize; k++)
+                    a.Kernels.LaunchBinaryF32(scratch, pointers[k], scratch, elementCount, 0, stream);
+                CudaDriverApi.cuEventRecord(_summed[r], stream).ThrowOnError();
+            }
+            // Once every rank has read the others' partials, each writes its sum over its own.
+            for (int r = 0; r < _worldSize; r++)
+            {
+                CudaAllocator a = _allocators[r];
+                a.Context.MakeCurrent();
+                IntPtr stream = a.Stream.Handle;
+                for (int k = 0; k < _worldSize; k++)
+                    if (k != r) CudaDriverApi.cuStreamWaitEvent(stream, _summed[k], 0).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync(pointers[r], _scratch[r], new UIntPtr((ulong)byteCount), stream).ThrowOnError();
+            }
+            // The device buffers were written through raw pointers (see the host-synchronized path's note).
+            for (int r = 0; r < _worldSize; r++)
+                ((CudaStorage)tensors[r].Storage).MarkDeviceModified();
+        }
+
+        /// <summary>Rank <paramref name="rank"/>'s scratch of at least <paramref name="bytes"/>. A smaller one is retired, not
+        /// freed: a recorded decode step (one graph over every rank, RankedDecodeCapture) keeps reading the scratch it was
+        /// recorded with, so a longer prompt's partials growing it must not free it under the recording. Each new one is at
+        /// least twice the last, so the retired ones hold less than the live one; all go at <see cref="Dispose"/>.</summary>
+        private IntPtr Scratch(int rank, long bytes)
+        {
+            if (_scratchBytes[rank] >= bytes) return _scratch[rank];
+            CudaAllocator a = _allocators[rank];
+            a.Context.MakeCurrent();
+            if (_scratch[rank] != IntPtr.Zero) _retiredScratch.Add((rank, _scratch[rank]));
+            // Rounded up to a MiB so a prompt chunk's growing partials do not reallocate every step.
+            long size = (Math.Max(bytes, 2 * _scratchBytes[rank]) + (1L << 20) - 1) & ~((1L << 20) - 1);
+            CudaDriverApi.cuMemAlloc(out _scratch[rank], new UIntPtr((ulong)size)).ThrowOnError();
+            _scratchBytes[rank] = size;
+            return _scratch[rank];
+        }
+
+        /// <summary>Scratch buffers a larger one replaced (<see cref="Scratch"/>), by rank.</summary>
+        private readonly List<(int Rank, IntPtr Buffer)> _retiredScratch = new();
+
+        /// <summary>
+        /// Add rank <paramref name="srcRank"/>'s partial into rank <paramref name="dstRank"/>'s through host memory, for a
+        /// pair without peer access. Returns the bytes moved: two downloads and one upload. The contexts are looked up by
+        /// rank, not by CUDA device ordinal. The two agree for a group that owns devices 0..n-1, but a stage's subset starts
+        /// at another device, and indexing by ordinal would select another stage's context or fall outside the array.
+        /// </summary>
+        private unsafe long AllReduceViaHost(int dstRank, int srcRank, Tensor dst, Tensor src, int elementCount, long byteCount)
         {
             // Copy src (GPU i) → host, copy dst (GPU 0) → host, add on host,
             // then upload result back to GPU 0.  When CUDA kernels are
             // unavailable we cannot use LaunchBinaryF32 on device, so the
             // entire reduce happens on the CPU.
-            int srcDevice = ((CudaStorage)src.Storage).DeviceId;
-            int dstDevice = ((CudaStorage)dst.Storage).DeviceId;
             var srcBuf = new float[elementCount];
             var dstBuf = new float[elementCount];
             fixed (float* srcPtr = srcBuf)
             fixed (float* dstPtr = dstBuf)
             {
-                _allocators[srcDevice].Context.MakeCurrent();
+                _allocators[srcRank].Context.MakeCurrent();
                 CudaDriverApi.cuMemcpyDtoH((IntPtr)srcPtr, DevicePtr(src),
                     new UIntPtr((ulong)byteCount)).ThrowOnError();
 
-                _allocators[dstDevice].Context.MakeCurrent();
+                _allocators[dstRank].Context.MakeCurrent();
                 CudaDriverApi.cuMemcpyDtoH((IntPtr)dstPtr, DevicePtr(dst),
                     new UIntPtr((ulong)byteCount)).ThrowOnError();
 
                 for (int j = 0; j < elementCount; j++)
                     dstBuf[j] += srcBuf[j];
 
-                _allocators[0].Context.MakeCurrent();
+                _allocators[dstRank].Context.MakeCurrent();
                 CudaDriverApi.cuMemcpyHtoD(DevicePtr(dst), (IntPtr)dstPtr,
                     new UIntPtr((ulong)byteCount)).ThrowOnError();
             }
+            return 3 * byteCount;
         }
 
-        private unsafe void BroadcastViaHost(Tensor src, Tensor dst, long byteCount)
+        /// <summary>Copy rank <paramref name="srcRank"/>'s sum over rank <paramref name="dstRank"/>'s tensor through host
+        /// memory (one download, one upload, which is the returned byte count), with contexts looked up by rank as in
+        /// <see cref="AllReduceViaHost"/>.</summary>
+        private unsafe long BroadcastViaHost(int srcRank, int dstRank, Tensor src, Tensor dst, long byteCount)
         {
             int elementCount = (int)src.Storage.ElementCount;
             var hostBuf = new float[elementCount];
             fixed (float* hostPtr = hostBuf)
             {
-                _allocators[0].Context.MakeCurrent();
+                _allocators[srcRank].Context.MakeCurrent();
                 CudaDriverApi.cuMemcpyDtoH((IntPtr)hostPtr, DevicePtr(src),
                     new UIntPtr((ulong)byteCount)).ThrowOnError();
 
-                int dstDevice = dst.Storage.Allocator.DeviceId;
-                _allocators[dstDevice].Context.MakeCurrent();
+                _allocators[dstRank].Context.MakeCurrent();
                 CudaDriverApi.cuMemcpyHtoD(DevicePtr(dst), (IntPtr)hostPtr,
                     new UIntPtr((ulong)byteCount)).ThrowOnError();
             }
+            return 2 * byteCount;
         }
 
+        /// <summary>Free this communicator's own staging buffer, scratch buffers and events. The allocators are never
+        /// released here: a group's are released by the group, and a subset's belong to the group it was split from.</summary>
         public void Dispose()
         {
             if (_stagingBuffer != IntPtr.Zero)
@@ -417,6 +586,24 @@ namespace TensorSharp.Cuda
                 CudaDriverApi.cuMemFree(_stagingBuffer);
                 _stagingBuffer = IntPtr.Zero;
                 _stagingBufferBytes = 0;
+            }
+            foreach ((int rank, IntPtr buffer) in _retiredScratch)
+            {
+                _allocators[rank].Context.MakeCurrent();
+                _allocators[rank].Stream.Synchronize();
+                CudaDriverApi.cuMemFree(buffer);
+            }
+            _retiredScratch.Clear();
+            for (int r = 0; r < _worldSize; r++)
+            {
+                if (_ready[r] == IntPtr.Zero && _scratch[r] == IntPtr.Zero) continue;
+                _allocators[r].Context.MakeCurrent();
+                _allocators[r].Stream.Synchronize();
+                if (_scratch[r] != IntPtr.Zero) CudaDriverApi.cuMemFree(_scratch[r]);
+                if (_ready[r] != IntPtr.Zero) CudaDriverApi.cuEventDestroy(_ready[r]);
+                if (_summed[r] != IntPtr.Zero) CudaDriverApi.cuEventDestroy(_summed[r]);
+                _scratch[r] = _ready[r] = _summed[r] = IntPtr.Zero;
+                _scratchBytes[r] = 0;
             }
         }
     }

@@ -54,6 +54,47 @@ public sealed class GgmlHostPoolBudgetTests
         pool.Free(smallAgain, 1 * MiB);
     }
 
+    [LinuxHostMappingFact]
+    public void RecycledCudaMappingsCanDiscardOwnedPagesBeforeReuse()
+    {
+        using var pool = new MuseSparkHostPoolTests.Pool(GgmlBackendType.Cuda, retainBudgetBytes: 64 * MiB);
+        int page = Environment.SystemPageSize;
+        foreach (long bytes in new[] { 3L * page, 12 * MiB })
+        {
+            IntPtr old = pool.Allocate(bytes);
+            Marshal.WriteByte(old, 0, 0x31);
+            Marshal.WriteByte(old, page + 7, 0x32);
+            Marshal.WriteByte(old, 2 * page, 0x33);
+            pool.Free(old, bytes);
+            Assert.False(pool.TryZeroAnonymousPages(old, page));
+
+            IntPtr recycled = pool.AllocateReportingZero(bytes, out bool zeroed);
+            Assert.Equal(old, recycled);
+            Assert.False(zeroed);
+            Assert.False(pool.TryZeroAnonymousPages(recycled + page, page));
+            Assert.False(pool.TryZeroAnonymousPages(recycled, bytes + 1));
+            Assert.Equal(0x31, Marshal.ReadByte(recycled, 0));
+            Assert.Equal(0x32, Marshal.ReadByte(recycled, page + 7));
+            Assert.True(pool.TryZeroAnonymousPages(recycled, page + 8));
+            Assert.Equal(0, Marshal.ReadByte(recycled, 0));
+            Assert.Equal(0, Marshal.ReadByte(recycled, page + 7));
+            Assert.Equal(0x33, Marshal.ReadByte(recycled, 2 * page));
+            pool.Free(recycled, bytes);
+        }
+    }
+
+    [LinuxHostMappingFact]
+    public void NonCudaPoolKeepsItsHostContents()
+    {
+        using var pool = new MuseSparkHostPoolTests.Pool(GgmlBackendType.Cpu);
+        int page = Environment.SystemPageSize;
+        IntPtr pointer = pool.Allocate(page);
+        Marshal.WriteByte(pointer, 0, 0x42);
+        Assert.False(pool.TryZeroAnonymousPages(pointer, page));
+        Assert.Equal(0x42, Marshal.ReadByte(pointer, 0));
+        pool.Free(pointer, page);
+    }
+
     [Fact]
     public void OverflowOfTheCountBoundedPoolIsRetainedByBytes()
     {

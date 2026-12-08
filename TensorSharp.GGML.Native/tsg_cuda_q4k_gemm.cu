@@ -27,11 +27,13 @@
 // significant bits, and on this model's projections the product came out 27 to 37 dB
 // (31 on average) above its own rounding error. See fp8_gemm.
 //
-// --diffusion-products int8 multiplies 8-bit integers through cuBLASLt instead, which a GPU
-// without FP8 kernels (sm_80: A100, RTX 30) has tensor cores for as well: each weight
-// row and each token's activations are rounded to int8 against their own peak, the
-// product accumulates exactly in int32, and one pass scales it back to F32. It is
-// opt-in for the same reason: the result changes. See int8_gemm.
+// --diffusion-products int8 multiplies 8-bit integers instead, which a GPU without FP8
+// kernels (sm_80: A100, RTX 30, A40) has tensor cores for as well: each weight row and
+// each token's activations are rounded to int8 against their own peak, the product
+// accumulates exactly in int32 and is scaled back to F32 in the same kernel
+// (tsg_cuda_int8_mma.cuh). Q4_K, Q6_K and BF16 weights take it; a LoRA'd projection's
+// update stays unmerged, in BF16, inside that kernel (int8_lora_gemm). It is opt-in for
+// the same reason: the result changes. See int8_gemm.
 #if defined(TSG_GGML_USE_CUDA)
 
 #include <cuda_runtime.h>
@@ -47,12 +49,14 @@
 
 #include "tsg_cuda_stage_profile.h"
 #include "tsg_cuda_int8_scale.h"
+#include "tsg_cuda_int8_mma.cuh"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -393,6 +397,13 @@ __device__ __forceinline__ int8_t i8_rn(float v)
     return (int8_t) (int) fminf(fmaxf(rintf(v), -127.0f), 127.0f);
 }
 
+// 127 / peak rounded as IEEE division rounds it (this file builds with --use_fast_math, whose `/` is approximate), or 0
+// for a row of zeros or one whose peak is not finite: the definition's inverse (MetalWideInt8Tests' reference).
+__device__ __forceinline__ float i8_inv(float peak)
+{
+    return peak > 0.0f && peak <= 3.0e38f ? __fdiv_rn(127.0f, peak) : 0.0f;
+}
+
 // Row n of the merged weight rounded to int8 against its largest magnitude, which
 // rowpeak[n] receives as F32 bits. One block per row: its threads find the peak over
 // the row's quant bytes (q4k_pair, as dequant_q4k_bf16 reads them), then round.
@@ -422,7 +433,7 @@ __global__ void dequant_q4k_rows_i8(const BlockQ4K* __restrict__ w, const float*
     }
     const float peak = top[0];
     if (threadIdx.x == 0) rowpeak[n] = __float_as_uint(peak);
-    const float inv = peak > 0.0f && peak <= 3.0e38f ? 127.0f / peak : 0.0f;
+    const float inv = i8_inv(peak);
     for (int i = threadIdx.x; i < pairs; i += blockDim.x)
     {
         q4k_pair(w, delta, first + (i >> 7), i & 127, at, lo, hi);
@@ -452,9 +463,67 @@ __global__ void bf16_rows_i8(const __nv_bfloat16* __restrict__ w, int8_t* __rest
     }
     const float peak = top[0];
     if (threadIdx.x == 0) rowpeak[n] = __float_as_uint(peak);
-    const float inv = peak > 0.0f && peak <= 3.0e38f ? 127.0f / peak : 0.0f;
+    const float inv = i8_inv(peak);
     int8_t* __restrict__ o = out + n * cols;
     for (long long c = threadIdx.x; c < cols; c += blockDim.x) o[c] = i8_rn(__bfloat162float(row[c]) * inv);
+}
+
+// dequant_q4k_rows_i8 for a Q6_K weight (the tensors a Q4_K_M file keeps at six bits): row n as ggml's
+// dequantize_row_q6_K computes it in F32 ((d * scale) * q, as dequant_q6k_bf16), rounded to int8 against its largest
+// magnitude, which rowpeak[n] receives as F32 bits. One block per row; each (block, half, l) position holds four weights.
+__device__ __forceinline__ void q6k_quad(const uint8_t* __restrict__ w, long long blk, int pos, long long& at, float (&v)[4])
+{
+    const uint8_t* __restrict__ b = w + blk * kQ6KBytes;
+    const int half = pos >> 5, l = pos & 31;
+    const uint8_t* ql = b + 64 * half;
+    const uint8_t* qh = b + kQ6KHigh + 32 * half;
+    const int8_t* sc = reinterpret_cast<const int8_t*>(b + kQ6KScales) + 8 * half;
+    const float d = __half2float(__ushort_as_half((unsigned short) (b[kQ6KD] | (b[kQ6KD + 1] << 8))));
+    const int is = l >> 4;
+    const int h = qh[l];
+    const int q1 = (int) ((ql[l] & 0xF) | ((h & 3) << 4)) - 32;
+    const int q2 = (int) ((ql[l + 32] & 0xF) | (((h >> 2) & 3) << 4)) - 32;
+    const int q3 = (int) ((ql[l] >> 4) | (((h >> 4) & 3) << 4)) - 32;
+    const int q4 = (int) ((ql[l + 32] >> 4) | (((h >> 6) & 3) << 4)) - 32;
+    v[0] = d * sc[is] * q1;
+    v[1] = d * sc[is + 2] * q2;
+    v[2] = d * sc[is + 4] * q3;
+    v[3] = d * sc[is + 6] * q4;
+    at = blk * 256 + 128 * half + l;     // v[i] belongs at at + 32 i
+}
+
+__global__ void dequant_q6k_rows_i8(const uint8_t* __restrict__ w, int8_t* __restrict__ out, uint32_t* __restrict__ rowpeak,
+                                    long long rows, int blocksPerRow)
+{
+    __shared__ float top[256];
+    const long long n = blockIdx.x;
+    if (n >= rows) return;
+    const long long first = n * blocksPerRow;
+    const int quads = blocksPerRow * 64;
+    long long at;
+    float v[4];
+    float m = 0.0f;
+    for (int i = threadIdx.x; i < quads; i += blockDim.x)
+    {
+        q6k_quad(w, first + (i >> 6), i & 63, at, v);
+        m = fmaxf(m, fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+    }
+    top[threadIdx.x] = m;
+    __syncthreads();
+    for (int half = blockDim.x / 2; half > 0; half >>= 1)
+    {
+        if (threadIdx.x < half) top[threadIdx.x] = fmaxf(top[threadIdx.x], top[threadIdx.x + half]);
+        __syncthreads();
+    }
+    const float peak = top[0];
+    if (threadIdx.x == 0) rowpeak[n] = __float_as_uint(peak);
+    const float inv = i8_inv(peak);
+    for (int i = threadIdx.x; i < quads; i += blockDim.x)
+    {
+        q6k_quad(w, first + (i >> 6), i & 63, at, v);
+#pragma unroll
+        for (int j = 0; j < 4; j++) out[at + 32 * j] = i8_rn(v[j] * inv);
+    }
 }
 
 // narrow_rows_bf16 or (swiglu) narrow_swiglu_bf16 with each token's activations rounded
@@ -466,10 +535,13 @@ __global__ void bf16_rows_i8(const __nv_bfloat16* __restrict__ w, int8_t* __rest
 // the two loops (the launch gives the block room for them), so the row is read and its
 // SwiGLU evaluated once; without it they are computed again. The values are the same
 // either way.
+//
+// `copy` (optional) receives the values themselves narrowed to BF16 (rows of cols): the LoRA shrink's operand on the
+// int8 route with an unmerged update (int8_lora_gemm), as narrow_rows_bf16_ld would have written it.
 __global__ void quant_rows_i8(const float* __restrict__ x, long long row_stride, const float* __restrict__ bias,
                               int swiglu, const uint32_t* __restrict__ srcRow, const uint32_t* __restrict__ srcTok,
                               int keep, int8_t* __restrict__ out, uint32_t* __restrict__ tokpeak, long long cols,
-                              long long rows)
+                              long long rows, __nv_bfloat16* __restrict__ copy)
 {
     extern __shared__ float smem[];
     float* top = smem;                      // blockDim.x slots
@@ -503,9 +575,15 @@ __global__ void quant_rows_i8(const float* __restrict__ x, long long row_stride,
     }
     const float peak = top[0];
     if (threadIdx.x == 0) tokpeak[r] = __float_as_uint(peak);
-    const float inv = peak > 0.0f && peak <= 3.0e38f ? 127.0f / peak : 0.0f;
+    const float inv = i8_inv(peak);
     int8_t* __restrict__ o = out + r * cols;
-    for (long long c = threadIdx.x; c < cols; c += blockDim.x) o[c] = i8_rn((keep ? kept[c] : value(c)) * inv);
+    __nv_bfloat16* __restrict__ b = copy != nullptr ? copy + r * cols : nullptr;
+    for (long long c = threadIdx.x; c < cols; c += blockDim.x)
+    {
+        const float v = keep ? kept[c] : value(c);
+        o[c] = i8_rn(v * inv);
+        if (b != nullptr) b[c] = __float2bfloat16_rn(v);
+    }
 }
 
 // Row n of an F16 weight (K halves at n * K) rounded to int8 against its largest
@@ -528,7 +606,7 @@ __global__ void encode_f16_rows_i8(const __half* __restrict__ w, int8_t* __restr
     }
     const float peak = top[0];
     if (threadIdx.x == 0) rowpeak[n] = __float_as_uint(peak);
-    const float inv = peak > 0.0f && peak <= 3.0e38f ? 127.0f / peak : 0.0f;
+    const float inv = i8_inv(peak);
     int8_t* __restrict__ o = out + n * cols;
     for (long long c = threadIdx.x; c < cols; c += blockDim.x) o[c] = i8_rn(__half2float(row[c]) * inv);
 }
@@ -611,6 +689,7 @@ struct Int8Pending
 struct GemmState
 {
     std::mutex mu;
+    bool touched = false;   // a call on this state's device used it (the releases visit only those)
     cublasHandle_t handle = nullptr;
     bool probed = false, usable = false;
     void* w = nullptr; std::size_t wBytes = 0;
@@ -631,10 +710,40 @@ struct GemmState
 #endif
 };
 
+// One state a device: the cuBLAS handle, the staging buffers and the int8/FP8 codes kept by device address are a device's
+// own. A layer split runs MiniMax-H3's blocks on several GPUs of one process, where one process-wide state had served the
+// second GPU's products with the first GPU's handle and buffers ("backend graph execution failed" on its stage).
+constexpr int kGemmDevices = 16;
+
+GemmState& state_of(int device)
+{
+    static GemmState s[kGemmDevices];
+    return s[device];
+}
+
 GemmState& state()
 {
-    static GemmState s;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kGemmDevices) device = 0;
+    GemmState& s = state_of(device);
+    s.touched = true;
     return s;
+}
+
+// Run `body` on every device whose state a call used, that device current; the caller's device is current again after.
+template <typename F>
+void for_each_state(F body)
+{
+    int previous = 0;
+    const bool restore = cudaGetDevice(&previous) == cudaSuccess;
+    for (int d = 0; d < kGemmDevices; d++)
+    {
+        GemmState& s = state_of(d);
+        if (!s.touched) continue;
+        if (cudaSetDevice(d) != cudaSuccess) continue;
+        body(s);
+    }
+    if (restore) cudaSetDevice(previous);
 }
 
 void* ensure(void*& p, std::size_t& have, std::size_t need)
@@ -920,8 +1029,12 @@ constexpr std::size_t kKeepReserve = (std::size_t) 8 << 30;
 // TS_DIFFUSION_PRODUCTS (the hosts' --diffusion-products, DiffusionProductsConfig): int8 for the DiT's
 // projections on int8 tensor cores, int8-all for those and the VAE decoders' F16 ones; bf16 (or
 // unset) for neither. The hosts refuse any other value before a model loads.
+// Tests: -1 reads TS_DIFFUSION_PRODUCTS (the default), 0 turns the DiT's int8 route off, 1 on (TSGgml_CudaInt8Override).
+std::atomic<int> g_int8_override{-1};
+
 int int8_use()
 {
+    if (const int o = g_int8_override.load(std::memory_order_acquire); o >= 0) return o > 0 ? (int) FP8_DIT : 0;
     static const int use = [] {
         const char* v = std::getenv("TS_DIFFUSION_PRODUCTS");
         if (v == nullptr) return 0;
@@ -937,7 +1050,7 @@ int int8_use()
 // fc2 takes 57 KB, which sm_80 and newer allow on request); otherwise they are computed
 // twice, as before.
 bool quant_rows(const float* x, int64_t x_row_stride, const float* bias, int swiglu, const Int8Pending* xin,
-                int8_t* out, uint32_t* tokpeak, int64_t K, int64_t T)
+                int8_t* out, uint32_t* tokpeak, int64_t K, int64_t T, __nv_bfloat16* copy = nullptr)
 {
     static const int roomy = [] {
         if (const char* e = std::getenv("TS_H3_INT8_ONE_PASS"); e != nullptr && e[0] == '0') return 0;
@@ -960,7 +1073,8 @@ bool quant_rows(const float* x, int64_t x_row_stride, const float* bias, int swi
     const std::size_t smem = ((std::size_t) threads + (keep ? (std::size_t) K : 0)) * sizeof(float);
     quant_rows_i8<<<(unsigned int) T, threads, smem>>>(x, x_row_stride, bias, swiglu,
                                                        xin != nullptr ? xin->rowpeak : nullptr,
-                                                       xin != nullptr ? xin->tokpeak : nullptr, keep, out, tokpeak, K, T);
+                                                       xin != nullptr ? xin->tokpeak : nullptr, keep, out, tokpeak, K, T,
+                                                       copy);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1052,6 +1166,48 @@ Int8Kept* int8_kept(GemmState& s, const void* w_q4k, int64_t K, int64_t N, int n
     return &(s.int8Kept[w_q4k] = made);
 }
 
+// TS_H3_INT8_GEMM=lt multiplies on cuBLASLt's int8 GEMM and scales its int32 sums in a pass of their own (or leaves
+// them to a reader, tsg_cuda_int8_scale.h), as before the fused kernel; by default tsg_cuda_int8_mma.cuh's kernel
+// multiplies and writes the F32 product itself (the same values, bit for bit).
+bool int8_mma_enabled()
+{
+    static const bool on = [] {
+        const char* e = std::getenv("TS_H3_INT8_GEMM");
+        return !(e != nullptr && std::strcmp(e, "lt") == 0);
+    }();
+    return on;
+}
+
+// The fused kernel's tile, measured on an A40 at the DiT's shapes (eng/validation/CudaW8a8): 128 tokens x 256 weight
+// rows a CTA, 8 warps of 64 x 64, three stages of 64-byte k tiles (72 KB of shared memory). 213-236 TOPS with the
+// scales applied, where cuBLASLt's int8 GEMM ran its int32 sums at 207-227 and its scale pass took another 6-28%.
+using I8Tile = tsg_i8mma::Cfg<128, 256, 2, 4, 3>;
+
+tsg_i8mma::Args int8_args(const int8_t* xc, const int8_t* wc, const uint32_t* rowpeak, const uint32_t* tokpeak, int64_t K,
+                          int64_t N, int64_t T, float* dst, int64_t dst_ld)
+{
+    tsg_i8mma::Args a;
+    a.x = xc; a.w = wc; a.dst = dst; a.rowpeak = rowpeak; a.tokpeak = tokpeak;
+    a.ldx = K; a.ldw = K; a.ldd = dst_ld;
+    a.T = (int) T; a.N = (int) N; a.K = (int) K;
+    return a;
+}
+
+// A weight's rows rounded to int8 against their own peaks: 12 Q4_K (with `delta`, an F32 [N, K] LoRA update merged
+// first, optional), 14 Q6_K, 30 BF16. K a multiple of 256 for the K-quants.
+bool round_weight_rows(int wtype, const void* w, const float* delta, int64_t K, int64_t N, int8_t* out, uint32_t* rowpeak)
+{
+    if (wtype == 12 && K % 256 == 0)
+        dequant_q4k_rows_i8<<<(unsigned int) N, 256>>>(static_cast<const BlockQ4K*>(w), delta, out, rowpeak, N, (int) (K / 256));
+    else if (wtype == 14 && K % 256 == 0 && delta == nullptr)
+        dequant_q6k_rows_i8<<<(unsigned int) N, 256>>>(static_cast<const uint8_t*>(w), out, rowpeak, N, (int) (K / 256));
+    else if (wtype == 30 && delta == nullptr)
+        bf16_rows_i8<<<(unsigned int) N, 256>>>(static_cast<const __nv_bfloat16*>(w), out, rowpeak, N, K);
+    else
+        return false;
+    return cudaGetLastError() == cudaSuccess;
+}
+
 // The product on int8 tensor cores: dst[n, t] = sw[n] sx[t] * sum_k Wq[n, k] xq[t, k],
 // where Wq is row n of the merged weight divided by sw[n] = peak / 127 and rounded to
 // int8, and xq token t's activations divided by sx[t] likewise. The sum is exact in
@@ -1064,33 +1220,41 @@ Int8Kept* int8_kept(GemmState& s, const void* w_q4k, int64_t K, int64_t N, int n
 // A scale per weight row and per token is what a GEMM lets through, and it is what
 // this model needs: its tokens' magnitudes differ by orders, and a weight's rows by
 // less but enough. Without `keep` the weight is rounded per call (each row read twice
-// from its Q4_K blocks, the LoRA update merged in) and nothing stays resident, as the
-// BF16 route keeps nothing.
+// from its blocks, a Q4_K weight's LoRA update merged in) and nothing stays resident,
+// as the BF16 route keeps nothing. `wtype` is the weight's (round_weight_rows); s.w
+// holds at least N x K bytes.
 //
 // `xin` says x holds the int32 sums of an earlier product (they are read through its
 // peaks); `defer` leaves this product's sums in dst the same way, for a reader that
-// asks for them (tsg_cuda_int8_scale.h); `keep` holds or receives the weight's int8
-// rows (int8_kept), in which case `delta` is not read once they are ready.
+// asks for them (tsg_cuda_int8_scale.h; only on cuBLASLt's GEMM, TS_H3_INT8_GEMM=lt:
+// the fused kernel writes F32, which costs what the sums would); `keep` holds or
+// receives the weight's int8 rows (int8_kept), in which case `delta` is not read once
+// they are ready.
 template <typename Lap>
-bool int8_gemm(GemmState& s, const void* w_q4k, const float* delta, int64_t K, int64_t N, const float* x,
+bool int8_gemm(GemmState& s, int wtype, const void* w, const float* delta, int64_t K, int64_t N, const float* x,
                int64_t x_row_stride, int x_swiglu, int64_t T, float* dst, int64_t dst_ld, const Int8Pending* xin,
                bool defer, Int8Kept* keep, Lap&& lap)
 {
     if (K > 131072 || T > 0x7fffffffLL || N > 0x7fffffffLL) return false;
-    Fp8Plan* plan = fp8_plan(s, K, N, T, dst_ld, true);
-    if (plan == nullptr)
-    {
-        static bool said = false;
-        if (!said)
+    bool mma = int8_mma_enabled() && K % 64 == 0;
+    Fp8Plan* plan = nullptr;
+    auto ltPlan = [&]() -> bool {
+        plan = fp8_plan(s, K, N, T, dst_ld, true);
+        if (plan == nullptr)
         {
-            said = true;
-            std::fprintf(stderr, "[h3-int8] cuBLASLt has no int8 kernel for %lld x %lld x %lld here; such products "
-                                 "run on BF16.\n", (long long) K, (long long) N, (long long) T);
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                std::fprintf(stderr, "[h3-int8] cuBLASLt has no int8 kernel for %lld x %lld x %lld here; such products "
+                                     "run on BF16.\n", (long long) K, (long long) N, (long long) T);
+            }
+            return false;
         }
-        return false;
-    }
-    if (plan->pick.workspaceSize > 0 && ensure(s.work, s.workBytes, plan->pick.workspaceSize) == nullptr)
-        return false;
+        return plan->pick.workspaceSize == 0 || ensure(s.work, s.workBytes, plan->pick.workspaceSize) != nullptr;
+    };
+    if (mma) defer = false;
+    else if (!ltPlan()) return false;
     const std::size_t peakNeed = (std::size_t) (N + T) * sizeof(uint32_t);
     void* peaks = nullptr;
     std::size_t peakBytes = 0;
@@ -1100,11 +1264,9 @@ bool int8_gemm(GemmState& s, const void* w_q4k, const float* delta, int64_t K, i
         if (defer) pool_give(s, peaks, peakBytes);
         return false;
     };
-    const auto* wq = static_cast<const BlockQ4K*>(w_q4k);
     auto* xc = static_cast<int8_t*>(s.x);
     auto* ownRowpeak = static_cast<uint32_t*>(peaks);
     uint32_t* tokpeak = ownRowpeak + N;
-    const int perRow = (int) (K / 256);
 
     const int8_t* wc;
     const uint32_t* rowpeak;
@@ -1115,11 +1277,9 @@ bool int8_gemm(GemmState& s, const void* w_q4k, const float* delta, int64_t K, i
     }
     else
     {
-        // s.w is sized for BF16: twice what int8 needs.
         auto* wout = static_cast<int8_t*>(keep != nullptr ? keep->codes.data : s.w);
         auto* peakOut = keep != nullptr ? static_cast<uint32_t*>(keep->codes.rowpeak) : ownRowpeak;
-        dequant_q4k_rows_i8<<<(unsigned int) N, 256>>>(wq, delta, wout, peakOut, N, perRow);
-        if (cudaGetLastError() != cudaSuccess) return fail();
+        if (!round_weight_rows(wtype, w, delta, K, N, wout, peakOut)) return fail();
         if (keep != nullptr) keep->ready = true;
         lap("dequant");
         wc = wout;
@@ -1128,6 +1288,17 @@ bool int8_gemm(GemmState& s, const void* w_q4k, const float* delta, int64_t K, i
     if (!quant_rows(x, x_row_stride, nullptr, x_swiglu, xin, xc, tokpeak, K, T)) return fail();
     lap("narrow");
 
+    if (mma)
+    {
+        if (tsg_i8mma::launch<I8Tile>(int8_args(xc, wc, rowpeak, tokpeak, K, N, T, dst, dst_ld), nullptr))
+        {
+            const bool ok = cudaStreamSynchronize(nullptr) == cudaSuccess;
+            lap("multiply");
+            return ok;
+        }
+        (void) cudaGetLastError();
+        if (!ltPlan()) return false;    // the kernel declined: cuBLASLt's GEMM and the scale pass
+    }
     const int32_t alpha = 1, beta = 0;
     if (cublasLtMatmul(s.lt, plan->op, &alpha, wc, plan->a, xc, plan->b, &beta, dst, plan->c, dst, plan->c,
                        &plan->pick.algo, s.work, plan->pick.workspaceSize, nullptr) != CUBLAS_STATUS_SUCCESS)
@@ -1148,46 +1319,6 @@ bool int8_gemm(GemmState& s, const void* w_q4k, const float* delta, int64_t K, i
         s.pending[dst] = p;
         return true;
     }
-    scale_i32_f32<<<(unsigned int) T, 256>>>(dst, dst_ld, rowpeak, tokpeak, N, T);
-    if (cudaGetLastError() != cudaSuccess) return false;
-    const bool ok = cudaStreamSynchronize(nullptr) == cudaSuccess;
-    lap("scale");
-    return ok;
-}
-
-// int8_gemm for a BF16 weight: the same per-row and per-token rounding and the same
-// cuBLASLt int8 multiply, with each weight row rounded from its BF16 values on every
-// call (a memory-bound pass of three bytes an element, small beside the multiply), so
-// nothing extra stays resident.
-template <typename Lap>
-bool int8_bf16_gemm(GemmState& s, const void* w_bf16, int64_t K, int64_t N, const float* x,
-                    int64_t x_row_stride, int x_swiglu, int64_t T, float* dst, int64_t dst_ld, Lap&& lap)
-{
-    if (K > 131072 || T > 0x7fffffffLL || N > 0x7fffffffLL) return false;
-    Fp8Plan* plan = fp8_plan(s, K, N, T, dst_ld, true);
-    if (plan == nullptr) return false;
-    if (ensure(s.w, s.wBytes, (std::size_t) N * K) == nullptr ||
-        ensure(s.peak, s.peakBytes, (std::size_t) (N + T) * sizeof(uint32_t)) == nullptr) return false;
-    if (plan->pick.workspaceSize > 0 && ensure(s.work, s.workBytes, plan->pick.workspaceSize) == nullptr)
-        return false;
-    auto* wc = static_cast<int8_t*>(s.w);
-    auto* xc = static_cast<int8_t*>(s.x);
-    auto* rowpeak = static_cast<uint32_t*>(s.peak);
-    uint32_t* tokpeak = rowpeak + N;
-
-    bf16_rows_i8<<<(unsigned int) N, 256>>>(static_cast<const __nv_bfloat16*>(w_bf16), wc, rowpeak, N, K);
-    lap("round");
-    if (!quant_rows(x, x_row_stride, nullptr, x_swiglu, nullptr, xc, tokpeak, K, T)) return false;
-    lap("narrow");
-
-    const int32_t alpha = 1, beta = 0;
-    if (cublasLtMatmul(s.lt, plan->op, &alpha, wc, plan->a, xc, plan->b, &beta, dst, plan->c, dst, plan->c,
-                       &plan->pick.algo, s.work, plan->pick.workspaceSize, nullptr) != CUBLAS_STATUS_SUCCESS)
-    {
-        plan->usable = false;
-        return false;
-    }
-    lap("multiply");
     scale_i32_f32<<<(unsigned int) T, 256>>>(dst, dst_ld, rowpeak, tokpeak, N, T);
     if (cudaGetLastError() != cudaSuccess) return false;
     const bool ok = cudaStreamSynchronize(nullptr) == cudaSuccess;
@@ -1361,10 +1492,15 @@ bool int8_f16_gemm(GemmState& s, const void* w_f16, int64_t K, int64_t N, const 
     // of their own.
     if ((long long) K * N < 65536) return false;
     if (K > 131072 || T > 0x7fffffffLL || N > 0x7fffffffLL) return false;
-    Fp8Plan* plan = fp8_plan(s, K, N, T, dst_ld, true);
-    if (plan == nullptr) return false;
-    if (plan->pick.workspaceSize > 0 && ensure(s.work, s.workBytes, plan->pick.workspaceSize) == nullptr)
-        return false;
+    const bool mma = int8_mma_enabled() && K % 64 == 0;
+    Fp8Plan* plan = nullptr;
+    auto ltPlan = [&]() -> bool {
+        plan = fp8_plan(s, K, N, T, dst_ld, true);
+        return plan != nullptr &&
+               (plan->pick.workspaceSize == 0 || ensure(s.work, s.workBytes, plan->pick.workspaceSize) != nullptr);
+    };
+    if (mma) defer = false;
+    else if (!ltPlan()) return false;
     const Int8Codes* w = int8_codes(s, w_f16, K, N);
     if (w == nullptr) return false;
     const std::size_t peakNeed = (std::size_t) T * sizeof(uint32_t);
@@ -1381,6 +1517,14 @@ bool int8_f16_gemm(GemmState& s, const void* w_f16, int64_t K, int64_t N, const 
     const auto* rowpeak = static_cast<const uint32_t*>(w->rowpeak);
 
     if (!quant_rows(x, x_row_stride, x_bias, swiglu, xin, xc, tokpeak, K, T)) return fail();
+    if (mma)
+    {
+        if (tsg_i8mma::launch<I8Tile>(int8_args(xc, static_cast<const int8_t*>(w->data), rowpeak, tokpeak, K, N, T, dst,
+                                                dst_ld), nullptr))
+            return cudaStreamSynchronize(nullptr) == cudaSuccess;
+        (void) cudaGetLastError();
+        if (!ltPlan()) return false;    // the kernel declined: cuBLASLt's GEMM and the scale pass
+    }
     const int32_t alpha = 1, beta = 0;
     if (cublasLtMatmul(s.lt, plan->op, &alpha, w->data, plan->a, xc, plan->b, &beta, dst, plan->c, dst, plan->c,
                        &plan->pick.algo, s.work, plan->pick.workspaceSize, nullptr) != CUBLAS_STATUS_SUCCESS)
@@ -1403,6 +1547,114 @@ bool int8_f16_gemm(GemmState& s, const void* w_f16, int64_t K, int64_t N, const 
     scale_i32_f32<<<(unsigned int) T, 256>>>(dst, dst_ld, rowpeak, tokpeak, N, T);
     if (cudaGetLastError() != cudaSuccess) return false;
     return cudaStreamSynchronize(nullptr) == cudaSuccess;
+}
+
+// The unmerged LoRA update on the int8 route (tsg_cuda_lora_gemm_bf16 with --diffusion-products int8): the base
+// product as int8_gemm computes it (weight rows and tokens rounded to int8 against their own peaks, exact int32 sums,
+// the two scales), and in the same kernel the update, unmerged and in BF16 as the BF16 route computes it there: the
+// activations narrowed to BF16 by the pass that rounds them to int8, the shrink s = down act on cuBLAS BF16 (F32
+// accumulation, a BF16 result), and sum_r s[t, r] up[n, r] accumulated in F32 onto the scaled product by the kernel's
+// BF16 MMA (tsg_cuda_int8_mma.cuh). The update never meets the weight's int8 rounding (merged into a row it would: a
+// distillation delta is far below the row's peak), and its [N, T] product is never written, read or added. `keep`
+// (flags 2 of the callers) holds the weight's own int8 rows between calls (int8_kept). False with nothing written
+// where the kernel does not take the shapes (a rank that is not whole 32-column tiles, a slot that is not whole
+// 256-row tiles): the caller's BF16 route computes the product.
+template <typename Lap>
+bool int8_lora_gemm(GemmState& s, int wtype, const void* w, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
+                    int64_t T, float* dst, int64_t dst_ld, int nparts, const void* const* downs, const void* const* ups,
+                    const int64_t* ranks, const int64_t* outs, const int64_t* offsets, int factor_f32, int x_swiglu,
+                    bool keepRows, Lap&& lap)
+{
+    if (!int8_mma_enabled() || K % 64 != 0 || K > 131072 || T > 0x7fffffffLL || N > 0x7fffffffLL) return false;
+    if ((wtype == 12 || wtype == 14) ? K % 256 != 0 : wtype != 30) return false;
+    if (nparts <= 0 || nparts > 3) return false;
+    int64_t R = 0, upElems = 0;
+    for (int p = 0; p < nparts; p++)
+    {
+        if (ranks[p] % 32 != 0) return false;
+        R += ranks[p];
+        upElems += outs[p] * ranks[p];
+    }
+    // Scratch: the activations [T, K] as BF16 then int8; the downs [R, K], the ups and the shrink [T, R], BF16; the
+    // weight's rows [N, K] unless kept; the peaks [N + T].
+    const std::size_t xNeed = (std::size_t) T * K * 3;
+    const std::size_t dNeed = ((std::size_t) R * K + (std::size_t) upElems + (std::size_t) R * T) * sizeof(__nv_bfloat16);
+    if (ensure(s.x, s.xBytes, xNeed) == nullptr || ensure(s.d, s.dBytes, dNeed) == nullptr ||
+        ensure(s.peak, s.peakBytes, (std::size_t) (N + T) * sizeof(uint32_t)) == nullptr)
+        return false;
+    auto* xb = static_cast<__nv_bfloat16*>(s.x);
+    auto* xc = reinterpret_cast<int8_t*>(xb + (std::size_t) T * K);
+    auto* db = static_cast<__nv_bfloat16*>(s.d);
+    __nv_bfloat16* ub = db + (std::size_t) R * K;
+    __nv_bfloat16* sb = ub + upElems;
+    auto* ownRowpeak = static_cast<uint32_t*>(s.peak);
+    uint32_t* tokpeak = ownRowpeak + N;
+
+    bool hit = false;
+    Int8Kept* keep = keepRows ? int8_kept(s, w, K, N, 0, nullptr, nullptr, nullptr, nullptr, nullptr, 0, hit) : nullptr;
+    if (keep == nullptr && ensure(s.w, s.wBytes, (std::size_t) N * K) == nullptr) return false;
+    const int8_t* wc = static_cast<const int8_t*>(keep != nullptr ? keep->codes.data : s.w);
+    const uint32_t* rowpeak = static_cast<const uint32_t*>(keep != nullptr ? keep->codes.rowpeak : ownRowpeak);
+
+    tsg_i8mma::Args a = int8_args(xc, wc, rowpeak, tokpeak, K, N, T, dst, dst_ld);
+    a.s = sb;
+    a.lds = R;
+    a.nparts = nparts;
+    int64_t col = 0, upAt = 0;
+    for (int p = 0; p < nparts; p++)
+    {
+        a.part[p].up = ub + upAt;
+        a.part[p].row0 = (int) offsets[p];
+        a.part[p].rows = (int) outs[p];
+        a.part[p].col = (int) col;
+        a.part[p].rank = (int) ranks[p];
+        col += ranks[p];
+        upAt += outs[p] * ranks[p];
+    }
+    auto drop = [&] {
+        if (keep != nullptr && !keep->ready)
+        {
+            int8_free_codes(keep->codes);
+            s.int8Kept.erase(w);
+        }
+        return false;
+    };
+    if (!tsg_i8mma::takes<I8Tile>(a)) return drop();
+
+    // The factors as BF16: the downs stacked [R, K], each up [out_p, rank_p].
+    col = 0; upAt = 0;
+    for (int p = 0; p < nparts; p++)
+    {
+        factor_bf16<<<grid_for(ranks[p] * K), 256>>>(downs[p], factor_f32, K, db + col * K, K, K, ranks[p]);
+        factor_bf16<<<grid_for(outs[p] * ranks[p]), 256>>>(ups[p], factor_f32, ranks[p], ub + upAt, ranks[p], ranks[p], outs[p]);
+        col += ranks[p];
+        upAt += outs[p] * ranks[p];
+    }
+    // The tokens to int8 and, beside, to BF16; then the shrink.
+    if (!quant_rows(x, x_row_stride, nullptr, x_swiglu, nullptr, xc, tokpeak, K, T, xb)) return drop();
+    lap("narrow");
+    const float one = 1.0f, zero = 0.0f;
+    // Column-major: s' (R x T, ld R) = down'^T (R x K) * act' (K x T, ld K).
+    if (cublasGemmEx(s.handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) R, (int) T, (int) K, &one, db, CUDA_R_16BF, (int) K, xb,
+                     CUDA_R_16BF, (int) K, &zero, sb, CUDA_R_16BF, (int) R, CUBLAS_COMPUTE_32F,
+                     CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+        return drop();
+    lap("shrink");
+    if (keep == nullptr || !keep->ready)
+    {
+        if (!round_weight_rows(wtype, w, nullptr, K, N, const_cast<int8_t*>(wc), const_cast<uint32_t*>(rowpeak)))
+            return drop();
+        if (keep != nullptr) keep->ready = true;
+        lap("dequant");
+    }
+    if (!tsg_i8mma::launch<I8Tile>(a, nullptr))
+    {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const bool ok = cudaStreamSynchronize(nullptr) == cudaSuccess;
+    lap("multiply");
+    return ok;
 }
 
 #endif // TSG_CUDA_FP8_GEMM
@@ -1434,11 +1686,12 @@ bool tsg_cuda_q4k_lora_gemm_bf16(const void* w_q4k, int64_t K, int64_t N, const 
                                  const void* const* ups, const int64_t* ranks, const int64_t* outs,
                                  const int64_t* offsets, int factor_f32, int x_swiglu, int flags);
 
+// `flags` as tsg_cuda_q4k_lora_gemm_bf16's (2: the int8 route may keep the weight's rows).
 bool tsg_cuda_q4k_gemm_bf16(const void* w_q4k, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
-                            int64_t T, float* dst, int64_t dst_ld)
+                            int64_t T, float* dst, int64_t dst_ld, int flags)
 {
     return tsg_cuda_q4k_lora_gemm_bf16(w_q4k, K, N, x, x_row_stride, T, dst, dst_ld, 0, nullptr, nullptr,
-                                       nullptr, nullptr, nullptr, 0, 0, 0);
+                                       nullptr, nullptr, nullptr, 0, 0, flags & 2);
 }
 
 // As tsg_cuda_q4k_gemm_bf16, with LoRA updates merged into the weight first:
@@ -1520,7 +1773,7 @@ bool tsg_cuda_q4k_lora_gemm_bf16(const void* w_q4k, int64_t K, int64_t N, const 
         Int8Kept* keep = (flags & 2) != 0
             ? int8_kept(s, w_q4k, K, N, nparts, downs, ups, ranks, outs, offsets, factor_f32, hit) : nullptr;
         if (!hit && !merge()) return false;
-        if (int8_gemm(s, w_q4k, delta, K, N, x, x_row_stride, x_swiglu, T, dst, dst_ld, xin, (flags & 1) != 0, keep, lap))
+        if (int8_gemm(s, 12, w_q4k, delta, K, N, x, x_row_stride, x_swiglu, T, dst, dst_ld, xin, (flags & 1) != 0, keep, lap))
         {
             if (xin != nullptr) int8_consumed(s, x);
             return true;
@@ -1569,7 +1822,7 @@ bool tsg_cuda_q4k_lora_gemm_bf16(const void* w_q4k, int64_t K, int64_t N, const 
 // DiT read from a BF16 release, MiniMax-H3-Image's): act is x or, with x_swiglu,
 // SwiGLU of x's [gate | value] rows. The weight goes to cuBLAS as it is, the
 // activations narrowed to BF16, F32 accumulation and result; --diffusion-products int8 takes
-// the int8 route instead (int8_bf16_gemm). Synchronizes the default stream.
+// the int8 route instead (int8_gemm). Synchronizes the default stream.
 bool tsg_cuda_bf16_gemm(const void* w_bf16, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
                         int x_swiglu, int64_t T, float* dst, int64_t dst_ld)
 {
@@ -1594,7 +1847,10 @@ bool tsg_cuda_bf16_gemm(const void* w_bf16, int64_t K, int64_t N, const float* x
         clock.lap(stage);
     };
 #if defined(TSG_CUDA_FP8_GEMM)
-    if ((int8_use() & FP8_DIT) != 0 && int8_bf16_gemm(s, w_bf16, K, N, x, x_row_stride, x_swiglu, T, dst, dst_ld, lap))
+    // The int8 route rounds each weight row from its BF16 values on every call (a memory-bound pass of three bytes an
+    // element, small beside the multiply), so nothing extra stays resident.
+    if ((int8_use() & FP8_DIT) != 0 && ensure(s.w, s.wBytes, (std::size_t) N * K) != nullptr &&
+        int8_gemm(s, 30, w_bf16, nullptr, K, N, x, x_row_stride, x_swiglu, T, dst, dst_ld, nullptr, false, nullptr, lap))
         return true;
 #endif
     if (x_swiglu)
@@ -1616,16 +1872,30 @@ bool tsg_cuda_bf16_gemm(const void* w_bf16, int64_t K, int64_t N, const float* x
     return ok;
 }
 
-// Whether tsg_cuda_lora_gemm_bf16 serves LoRA updates: the BF16 cuBLAS route, on sm_80 or newer, and not the int8 or FP8
-// DiT routes (--diffusion-products int8 / TS_H3_FP8_MATMUL), which merge the update into their own weight rows
-// (tsg_cuda_q4k_lora_gemm_bf16) and keep them between steps.
+// Whether tsg_cuda_lora_gemm_bf16 serves LoRA updates: the BF16 cuBLAS route, or with --diffusion-products int8 the
+// int8 route with the update unmerged in its kernel (int8_lora_gemm), on sm_80 or newer; not the FP8 DiT route
+// (TS_H3_FP8_MATMUL), which merges the update into its own weight rows (tsg_cuda_q4k_lora_gemm_bf16). TS_H3_INT8_GEMM=lt
+// (cuBLASLt's int8 GEMM, which has no room for the update) leaves int8's updates to the graph's own ops, as before.
 bool tsg_cuda_lora_gemm_supported(void)
 {
     if (!tsg_cuda_q4k_gemm_supported()) return false;
 #if defined(TSG_CUDA_FP8_GEMM)
-    if ((int8_use() & FP8_DIT) != 0 || (fp8_use() & FP8_DIT) != 0) return false;
+    if ((int8_use() & FP8_DIT) != 0 && !int8_mma_enabled()) return false;
+    if ((int8_use() & FP8_DIT) == 0 && (fp8_use() & FP8_DIT) != 0) return false;
 #endif
     return true;
+}
+
+// Whether --diffusion-products int8 runs the DiT's wide products on int8 tensor cores here (sm_80 or newer): then Q6_K
+// weights take the route as well as Q4_K and BF16 ones (their products leave ggml's q8_1-guarded MMQ, as Metal's route
+// takes them).
+bool tsg_cuda_int8_dit_products(void)
+{
+#if defined(TSG_CUDA_FP8_GEMM)
+    return tsg_cuda_q4k_gemm_supported() && (int8_use() & FP8_DIT) != 0;
+#else
+    return false;
+#endif
 }
 
 // The unmerged LoRA update on the BF16 cuBLAS route, in the base product's GEMM:
@@ -1646,7 +1916,8 @@ bool tsg_cuda_lora_gemm_supported(void)
 // the base product's own BF16 rounding of the activations. Synchronizes the default stream.
 bool tsg_cuda_lora_gemm_bf16(int wtype, const void* w, int64_t K, int64_t N, const float* x, int64_t x_row_stride, int64_t T,
                              float* dst, int64_t dst_ld, int nparts, const void* const* downs, const void* const* ups,
-                             const int64_t* ranks, const int64_t* outs, const int64_t* offsets, int factor_f32, int x_swiglu)
+                             const int64_t* ranks, const int64_t* outs, const int64_t* offsets, int factor_f32, int x_swiglu,
+                             int flags)
 {
     if (K <= 0 || N <= 0 || T <= 0 || nparts <= 0 || nparts > 3) return false;
     if ((wtype == 12 || wtype == 14) && K % 256 != 0) return false;
@@ -1663,6 +1934,31 @@ bool tsg_cuda_lora_gemm_bf16(int wtype, const void* w, int64_t K, int64_t N, con
     if (!ensure_handle(s)) return false;
 #if defined(TSG_CUDA_FP8_GEMM)
     if (auto it = s.pending.find(x); it != s.pending.end() && !int8_settle(s, x)) return false;
+    // --diffusion-products int8: the base product on int8 tensor cores with the update unmerged in the same kernel.
+    if ((int8_use() & FP8_DIT) != 0)
+    {
+        tsg_stage::Clock clock8;
+        auto lap8 = [&](const char* what) {
+            if (!tsg_stage::enabled()) return;
+            char stage[64];
+            std::snprintf(stage, sizeof(stage), "lora-int8 %s %lldx%lld%s %s",
+                          wtype == 30 ? "bf16" : wtype == 14 ? "q6k" : "q4k", (long long) K, (long long) N,
+                          x_swiglu ? " swiglu" : "", what);
+            clock8.lap(stage);
+        };
+        if (int8_lora_gemm(s, wtype, w, K, N, x, x_row_stride, T, dst, dst_ld, nparts, downs, ups, ranks, outs, offsets,
+                           factor_f32, x_swiglu, (flags & 2) != 0, lap8))
+            return true;
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::fprintf(stderr, "[h3-int8] a LoRA product (%lld x %lld, %d part(s)) is not whole int8 tiles; such "
+                                 "products run on BF16.\n", (long long) K, (long long) N, nparts);
+        }
+    }
+#else
+    (void) flags;
 #endif
     const int64_t ld = K + R;
     int64_t upElems = 0;
@@ -1766,10 +2062,33 @@ bool tsg_cuda_lora_gemm_bf16(int wtype, const void* w, int64_t K, int64_t N, con
     return ok;
 }
 
+bool tsg_cuda_q6k_swiglu_gemm(const void* w_q6k, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
+                              int x_swiglu, int64_t T, float* dst, int64_t dst_ld, int flags);
+
 // tsg_cuda_q4k_gemm_bf16 for a contiguous Q6_K W (the tensors a Q4_K_M file keeps at
-// six bits): dequantized to BF16 per call, one cuBLAS GEMM with F32 accumulation.
+// six bits): dequantized to BF16 per call, one cuBLAS GEMM with F32 accumulation; with
+// --diffusion-products int8 the int8 route (int8_gemm), whose rows `flags` 2 lets it keep.
 bool tsg_cuda_q6k_gemm_bf16(const void* w_q6k, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
-                            int64_t T, float* dst, int64_t dst_ld)
+                            int64_t T, float* dst, int64_t dst_ld, int flags)
+{
+    return tsg_cuda_q6k_swiglu_gemm(w_q6k, K, N, x, x_row_stride, 0, T, dst, dst_ld, flags);
+}
+
+// dst[n, t] = sum_k W[n, k] * act(x)[t, k] for a contiguous Q4_K (12) or Q6_K (14) W: act is x or, with x_swiglu,
+// SwiGLU of x's [gate | value] rows (2K floats each). The int8 route with --diffusion-products int8 (flags 2: the
+// weight's rows may be kept), else cuBLAS BF16 as tsg_cuda_q4k_gemm_bf16. Synchronizes the default stream.
+bool tsg_cuda_quant_gemm(int wtype, const void* w, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
+                         int x_swiglu, int64_t T, float* dst, int64_t dst_ld, int flags)
+{
+    if (wtype == 12)
+        return tsg_cuda_q4k_lora_gemm_bf16(w, K, N, x, x_row_stride, T, dst, dst_ld, 0, nullptr, nullptr, nullptr, nullptr,
+                                           nullptr, 0, x_swiglu, flags & 2);
+    if (wtype == 14) return tsg_cuda_q6k_swiglu_gemm(w, K, N, x, x_row_stride, x_swiglu, T, dst, dst_ld, flags);
+    return false;
+}
+
+bool tsg_cuda_q6k_swiglu_gemm(const void* w_q6k, int64_t K, int64_t N, const float* x, int64_t x_row_stride,
+                              int x_swiglu, int64_t T, float* dst, int64_t dst_ld, int flags)
 {
     if (K % 256 != 0 || K <= 0 || N <= 0 || T <= 0) return false;
     GemmState& s = state();
@@ -1778,11 +2097,39 @@ bool tsg_cuda_q6k_gemm_bf16(const void* w_q6k, int64_t K, int64_t N, const float
     const std::size_t wNeed = (std::size_t) N * K * sizeof(__nv_bfloat16);
     const std::size_t xNeed = (std::size_t) T * K * sizeof(__nv_bfloat16);
     if (ensure(s.w, s.wBytes, wNeed) == nullptr || ensure(s.x, s.xBytes, xNeed) == nullptr) return false;
+#if defined(TSG_CUDA_FP8_GEMM)
+    if (!int8_settle(s, x)) return false;
+    if ((int8_use() & FP8_DIT) != 0)
+    {
+        tsg_stage::Clock clock;
+        auto lap = [&](const char* what) {
+            if (!tsg_stage::enabled()) return;
+            char stage[64];
+            std::snprintf(stage, sizeof(stage), "gemm q6k %lldx%lld %s", (long long) K, (long long) N, what);
+            clock.lap(stage);
+        };
+        bool hit = false;
+        Int8Kept* keep = (flags & 2) != 0
+            ? int8_kept(s, w_q6k, K, N, 0, nullptr, nullptr, nullptr, nullptr, nullptr, 0, hit) : nullptr;
+        if (int8_gemm(s, 14, w_q6k, nullptr, K, N, x, x_row_stride, x_swiglu, T, dst, dst_ld, nullptr, false, keep, lap))
+            return true;
+        if (keep != nullptr && !keep->ready)
+        {
+            int8_free_codes(keep->codes);
+            s.int8Kept.erase(w_q6k);
+        }
+    }
+#else
+    (void) flags;
+#endif
     auto* wb = static_cast<__nv_bfloat16*>(s.w);
     auto* xb = static_cast<__nv_bfloat16*>(s.x);
     const long long blocks = (long long) N * (K / 256);
     dequant_q6k_bf16<<<(unsigned int) blocks, 64>>>(static_cast<const uint8_t*>(w_q6k), wb, blocks);
-    narrow_rows_bf16<<<grid_for((long long) T * K), 256>>>(x, x_row_stride, xb, K, T);
+    if (x_swiglu)
+        narrow_swiglu_bf16<<<grid_for((long long) T * K), 256>>>(x, x_row_stride, xb, K, T);
+    else
+        narrow_rows_bf16<<<grid_for((long long) T * K), 256>>>(x, x_row_stride, xb, K, T);
     if (cudaGetLastError() != cudaSuccess) return false;
     const float alpha = 1.0f, beta = 0.0f;
     const cublasStatus_t st = cublasGemmEx(s.handle, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -1891,9 +2238,13 @@ bool tsg_cuda_int8_materialize(const void* data)
 int tsg_cuda_int8_forget_pending(void)
 {
 #if defined(TSG_CUDA_FP8_GEMM)
-    GemmState& s = state();
-    std::lock_guard<std::mutex> lock(s.mu);
-    return int8_forget_pending(s);
+    int forgotten = 0;
+    for_each_state([&](GemmState& s)
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        forgotten += int8_forget_pending(s);
+    });
+    return forgotten;
 #else
     return 0;
 #endif
@@ -1904,9 +2255,11 @@ int tsg_cuda_int8_forget_pending(void)
 void tsg_cuda_f16_gemm_forget_weights(void)
 {
 #if defined(TSG_CUDA_FP8_GEMM)
-    GemmState& s = state();
-    std::lock_guard<std::mutex> lock(s.mu);
-    fp8_forget_codes(s);
+    for_each_state([](GemmState& s)
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        fp8_forget_codes(s);
+    });
 #endif
 }
 
@@ -1915,28 +2268,144 @@ void tsg_cuda_f16_gemm_forget_weights(void)
 void tsg_cuda_q4k_gemm_forget_weights(void)
 {
 #if defined(TSG_CUDA_FP8_GEMM)
-    GemmState& s = state();
-    std::lock_guard<std::mutex> lock(s.mu);
-    for (auto& kv : s.int8Kept) int8_free_codes(kv.second.codes);
-    s.int8Kept.clear();
+    for_each_state([](GemmState& s)
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        for (auto& kv : s.int8Kept) int8_free_codes(kv.second.codes);
+        s.int8Kept.clear();
+    });
 #endif
 }
 
 void tsg_cuda_q4k_gemm_release(void)
 {
     tsg_stage::dump("release");
-    GemmState& s = state();
-    std::lock_guard<std::mutex> lock(s.mu);
-    if (s.w != nullptr) { cudaFree(s.w); s.w = nullptr; s.wBytes = 0; }
-    if (s.x != nullptr) { cudaFree(s.x); s.x = nullptr; s.xBytes = 0; }
-    if (s.d != nullptr) { cudaFree(s.d); s.d = nullptr; s.dBytes = 0; }
+    for_each_state([](GemmState& s)
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        if (s.w != nullptr) { cudaFree(s.w); s.w = nullptr; s.wBytes = 0; }
+        if (s.x != nullptr) { cudaFree(s.x); s.x = nullptr; s.xBytes = 0; }
+        if (s.d != nullptr) { cudaFree(s.d); s.d = nullptr; s.dBytes = 0; }
 #if defined(TSG_CUDA_FP8_GEMM)
-    fp8_release(s);     // the exponent guesses are host memory and stay
+        fp8_release(s);     // the exponent guesses are host memory and stay
 #endif
-    if (s.handle != nullptr) cublasDestroy(s.handle);
-    s.handle = nullptr;
-    s.probed = false;
-    s.usable = false;
+        if (s.handle != nullptr) cublasDestroy(s.handle);
+        s.handle = nullptr;
+        s.probed = false;
+        s.usable = false;
+    });
+}
+
+// ---- test seams (InferenceWeb.Tests CudaWideInt8Tests, through GgmlCudaInt8)
+
+#if defined(_WIN32)
+#define TSG_CUDA_EXPORT __declspec(dllexport)
+#else
+#define TSG_CUDA_EXPORT __attribute__((visibility("default")))
+#endif
+
+// Tests: -1 reads TS_DIFFUSION_PRODUCTS (the default), 0 turns the DiT's int8 route off, 1 on (as int8). Returns the
+// previous value. The graph builder decides a LoRA product's node when it builds, so a test sets this first.
+TSG_CUDA_EXPORT int TSGgml_CudaInt8Override(int mode)
+{
+#if defined(TSG_CUDA_FP8_GEMM)
+    return g_int8_override.exchange(mode < 0 ? -1 : mode > 0 ? 1 : 0, std::memory_order_acq_rel);
+#else
+    (void) mode;
+    return -1;
+#endif
+}
+
+// Tests: the int8 route's steps on host data on the current CUDA device, with the production kernels: weight `w`
+// (`type` 12 Q4_K, 14 Q6_K or 30 BF16; K x N, its ggml bytes) to int8 rows (wcodes [N, K], wpeak [N]), tokens x (F32
+// [T, K]) to int8 rows (xcodes [T, K], xpeak [T]), and their product through tsg_cuda_int8_mma.cuh as int32 sums (sums
+// [T, N]) and as the route's F32 result (out [T, N]). Any output may be null. 1 on success; 0 when the probe cannot run
+// (no CUDA device of sm_80 or newer, a shape the kernel does not take: K % 256 for the K-quants, K % 64) or failed.
+TSG_CUDA_EXPORT int TSGgml_CudaInt8Probe(int type, int64_t K, int64_t N, int64_t T, const void* w, int64_t wbytes,
+                                         const float* x, int8_t* wcodes, float* wpeak, int8_t* xcodes, float* xpeak,
+                                         int32_t* sums, float* out)
+{
+#if defined(TSG_CUDA_FP8_GEMM)
+    if (!tsg_cuda_q4k_gemm_supported() || K <= 0 || N <= 0 || T <= 0 || K % 64 != 0 || w == nullptr || x == nullptr) return 0;
+    void *dw = nullptr, *dx = nullptr, *dwc = nullptr, *dxc = nullptr, *dp = nullptr, *ds = nullptr, *dy = nullptr;
+    auto release = [&] { for (void* p : { dw, dx, dwc, dxc, dp, ds, dy }) if (p != nullptr) cudaFree(p); };
+    bool ok = cudaMalloc(&dw, (std::size_t) wbytes) == cudaSuccess &&
+              cudaMalloc(&dx, (std::size_t) (T * K) * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&dwc, (std::size_t) (N * K)) == cudaSuccess &&
+              cudaMalloc(&dxc, (std::size_t) (T * K)) == cudaSuccess &&
+              cudaMalloc(&dp, (std::size_t) (N + T) * sizeof(uint32_t)) == cudaSuccess &&
+              cudaMalloc(&ds, (std::size_t) (T * N) * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&dy, (std::size_t) (T * N) * sizeof(float)) == cudaSuccess &&
+              cudaMemcpy(dw, w, (std::size_t) wbytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(dx, x, (std::size_t) (T * K) * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    auto* rowpeak = static_cast<uint32_t*>(dp);
+    uint32_t* tokpeak = rowpeak + N;
+    ok = ok && round_weight_rows(type, dw, nullptr, K, N, static_cast<int8_t*>(dwc), rowpeak) &&
+         quant_rows(static_cast<const float*>(dx), K, nullptr, 0, nullptr, static_cast<int8_t*>(dxc), tokpeak, K, T);
+    tsg_i8mma::Args a = int8_args(static_cast<const int8_t*>(dxc), static_cast<const int8_t*>(dwc), rowpeak, tokpeak, K, N,
+                                  T, static_cast<float*>(ds), N);
+    a.raw = 1;
+    ok = ok && tsg_i8mma::launch<I8Tile>(a, nullptr);
+    a.raw = 0;
+    a.dst = static_cast<float*>(dy);
+    ok = ok && tsg_i8mma::launch<I8Tile>(a, nullptr) && cudaDeviceSynchronize() == cudaSuccess;
+    if (ok && wcodes != nullptr) ok = cudaMemcpy(wcodes, dwc, (std::size_t) (N * K), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (ok && wpeak != nullptr) ok = cudaMemcpy(wpeak, rowpeak, (std::size_t) N * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (ok && xcodes != nullptr) ok = cudaMemcpy(xcodes, dxc, (std::size_t) (T * K), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (ok && xpeak != nullptr) ok = cudaMemcpy(xpeak, tokpeak, (std::size_t) T * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (ok && sums != nullptr) ok = cudaMemcpy(sums, ds, (std::size_t) (T * N) * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (ok && out != nullptr) ok = cudaMemcpy(out, dy, (std::size_t) (T * N) * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (!ok) (void) cudaGetLastError();
+    release();
+    return ok ? 1 : 0;
+#else
+    (void) type; (void) K; (void) N; (void) T; (void) w; (void) wbytes; (void) x; (void) wcodes; (void) wpeak;
+    (void) xcodes; (void) xpeak; (void) sums; (void) out;
+    return 0;
+#endif
+}
+
+// Tests: tsg_cuda_lora_gemm_bf16 (the product of a LoRA'd projection, the graph's H3_FUSED_LORA_KCAT node) on host data
+// on the current CUDA device, whichever route the process's products take (TSGgml_CudaInt8Override): weight `w` (`type`,
+// K x N) and nparts parts, part p's down [ranks[p], K] and up [outs[p], ranks[p]] (F16, or F32 with factor_f32) at
+// downs[p] and ups[p], updating rows [offsets[p], offsets[p] + outs[p]); x F32 [T, K] (with swiglu [T, 2K]). out
+// receives the F32 [T, N] product. 1 on success, 0 when the route declined or failed.
+TSG_CUDA_EXPORT int TSGgml_CudaLoraGemmProbe(int type, int64_t K, int64_t N, int64_t T, const void* w, int64_t wbytes,
+                                             const float* x, int swiglu, int nparts, const void* const* downs,
+                                             const void* const* ups, const int64_t* ranks, const int64_t* outs,
+                                             const int64_t* offsets, int factor_f32, float* out)
+{
+    if (nparts <= 0 || nparts > 3 || K <= 0 || N <= 0 || T <= 0 || w == nullptr || x == nullptr || out == nullptr) return 0;
+    const std::size_t fb = factor_f32 ? 4 : 2;
+    const int64_t xk = swiglu ? 2 * K : K;
+    std::vector<void*> blocks;
+    auto upload = [&](const void* host, std::size_t bytes) -> void* {
+        void* d = nullptr;
+        if (cudaMalloc(&d, bytes) != cudaSuccess) return nullptr;
+        blocks.push_back(d);
+        return cudaMemcpy(d, host, bytes, cudaMemcpyHostToDevice) == cudaSuccess ? d : nullptr;
+    };
+    bool ok = true;
+    void* dw = upload(w, (std::size_t) wbytes);
+    void* dx = upload(x, (std::size_t) (T * xk) * sizeof(float));
+    const void* dd[3] = {};
+    const void* du[3] = {};
+    for (int p = 0; p < nparts; p++)
+    {
+        dd[p] = upload(downs[p], (std::size_t) (ranks[p] * K) * fb);
+        du[p] = upload(ups[p], (std::size_t) (outs[p] * ranks[p]) * fb);
+        ok = ok && dd[p] != nullptr && du[p] != nullptr;
+    }
+    void* dy = nullptr;
+    ok = ok && dw != nullptr && dx != nullptr && cudaMalloc(&dy, (std::size_t) (T * N) * sizeof(float)) == cudaSuccess;
+    if (dy != nullptr) blocks.push_back(dy);
+    ok = ok && tsg_cuda_lora_gemm_bf16(type, dw, K, N, static_cast<const float*>(dx), xk, T, static_cast<float*>(dy), N, nparts,
+                                       dd, du, ranks, outs, offsets, factor_f32, swiglu, 0) &&
+         cudaMemcpy(out, dy, (std::size_t) (T * N) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (!ok) (void) cudaGetLastError();
+    for (void* p : blocks) cudaFree(p);
+    tsg_cuda_q4k_gemm_release();
+    return ok ? 1 : 0;
 }
 
 } // extern "C"

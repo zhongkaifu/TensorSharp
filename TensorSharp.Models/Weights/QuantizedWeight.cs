@@ -441,6 +441,15 @@ namespace TensorSharp.Models
     public sealed class StackedExpertWeights
     {
         public IntPtr Data { get; }
+
+        /// <summary>
+        /// The identity of this stack's resident device copy, independent of its host address. MLX may release the GGUF
+        /// mapping after repacking the stack while the model still uses its device copy; another model can then map new
+        /// bytes at the same address. This key stays unique for the stack's lifetime and is never a pointer to weight bytes.
+        /// Backends that bind host memory directly continue to use <see cref="Data"/>.
+        /// </summary>
+        public IntPtr CacheKey { get; }
+
         public int GgmlType { get; }
         public long PerExpertNe0 { get; }
         public long PerExpertNe1 { get; }
@@ -471,6 +480,7 @@ namespace TensorSharp.Models
             IntPtr ownedBuffer)
         {
             Data = data;
+            CacheKey = TensorSharp.Graph.GraphIdentity.Of(this);
             GgmlType = ggmlType;
             PerExpertNe0 = perExpertNe0;
             PerExpertNe1 = perExpertNe1;

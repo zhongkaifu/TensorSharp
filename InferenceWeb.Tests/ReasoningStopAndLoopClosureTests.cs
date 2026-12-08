@@ -255,6 +255,103 @@ public sealed class ReasoningStopAndLoopClosureTests
         Assert.Equal("max_tokens", (await handle.Completion).FinishReason);
     }
 
+    // ---- What ended the reasoning, for its telemetry ------------------------------------------------
+
+    [Fact]
+    public async Task TheModelsOwnClose_IsRecordedWithWhereAndWhenItCame()
+    {
+        using var model = new Reasoner { CloseAfterThoughts = 3 };
+        using var engine = Engine(model);
+        SequenceState seq = Sequence("own-close", Policy(), 32);
+        Assert.Equal(new[] { Thought, Thought, Thought, End, Answer }, await Collect(engine.SubmitRequest(seq)));
+        ReasoningPhase reasoning = seq.Reasoning!;
+        Assert.Equal("model", reasoning.ClosedBy);
+        Assert.Equal(3, reasoning.EndIndex);
+        Assert.True(reasoning.OpenAtStart);
+        Assert.NotNull(reasoning.StartedAt);
+        Assert.True(reasoning.EndedAt >= reasoning.StartedAt);
+        Assert.Null(reasoning.TokenLimit);
+    }
+
+    [Fact]
+    public async Task AStopTurnedIntoAClose_IsRecordedAsAStop()
+    {
+        using var model = new Reasoner { StopAfterThoughts = 5 };
+        using var engine = Engine(model);
+        SequenceState seq = Sequence("stop-close", Policy(), 32);
+        await Collect(engine.SubmitRequest(seq));
+        Assert.Equal("stop", seq.Reasoning!.ClosedBy);
+        Assert.Equal(7, seq.Reasoning.EndIndex);
+    }
+
+    [Fact]
+    public async Task TheBudgetsClose_IsRecordedAsTheBudget()
+    {
+        using var model = new Reasoner();
+        using var engine = Engine(model);
+        var config = SamplingConfig.Greedy;
+        config.ThinkingBudget = new ThinkingTokenBudget(4, End, closeOnRepetition: true,
+            closingTokenIds: new[] { CloseA, CloseB }, closeOnStop: t => t == Eos);
+        SequenceState seq = Sequence("budget-close", config, 32);
+        Assert.Equal(new[] { Thought, Thought, Thought, Thought, CloseA, CloseB, End, Answer },
+            await Collect(engine.SubmitRequest(seq)));
+        Assert.Equal("budget", seq.Reasoning!.ClosedBy);
+        Assert.Equal(4, seq.Reasoning.TokenLimit);
+        Assert.Equal(6, seq.Reasoning.EndIndex);
+    }
+
+    [Fact]
+    public async Task TheHandOverTextWrittenByTheModel_IsStillTheModelsClose()
+    {
+        // Qwen's thinking-budget recipe is in its training, so the model may write the same sentence itself.
+        using var model = new Reasoner { HandOverAfterThoughts = 2 };
+        using var engine = Engine(model);
+        SequenceState seq = Sequence("own-hand-over", Policy(), 32);
+        Assert.Equal(new[] { Thought, Thought, CloseA, CloseB, End, Answer }, await Collect(engine.SubmitRequest(seq)));
+        Assert.Equal("model", seq.Reasoning!.ClosedBy);
+    }
+
+    [Fact]
+    public async Task ATemplatedLoopsClose_IsRecordedAsALoop()
+    {
+        using var model = new Reasoner { LoopLines = true };
+        using var engine = Engine(model);
+        SequenceState seq = Sequence("loop-close", Policy(), 128);
+        await Collect(engine.SubmitRequest(seq));
+        Assert.Equal("loop", seq.Reasoning!.ClosedBy);
+        Assert.Equal(ReasoningLoopDetector.MinLines + 2, seq.Reasoning.EndIndex);
+    }
+
+    [Fact]
+    public async Task AnExactRepeatsClose_IsRecordedAsRepetition()
+    {
+        using var model = new Reasoner();
+        using var engine = Engine(model);
+        SequenceState seq = Sequence("repeat-close", Policy(), 400);
+        int[] output = await Collect(engine.SubmitRequest(seq));
+        Assert.Equal(new[] { CloseA, CloseB, End, Answer }, output[^4..]);
+        Assert.All(output[..^4], t => Assert.Equal(Thought, t));
+        Assert.Equal("repetition", seq.Reasoning!.ClosedBy);
+    }
+
+    [Fact]
+    public async Task ReasoningStillOpenAtALengthStop_IsUnclosed()
+    {
+        using var model = new Reasoner();
+        using var engine = Engine(model);
+        SequenceState seq = Sequence("unclosed", Policy(), 6);
+        var handle = engine.SubmitRequest(seq);
+        Assert.Equal(Enumerable.Repeat(Thought, 6).ToArray(), await Collect(handle));
+        Assert.Equal("max_tokens", (await handle.Completion).FinishReason);
+        Assert.Equal("unclosed", seq.Reasoning!.ClosedBy);
+        Assert.Null(seq.Reasoning.EndedAt);
+        Assert.Equal(-1, seq.Reasoning.EndIndex);
+    }
+
+    [Fact]
+    public void ARequestWithNoReasoningPolicy_HasNoTracker() =>
+        Assert.Null(Sequence("plain", SamplingConfig.Greedy, 8).Reasoning);
+
     // ---- A turn that still ends with reasoning and no answer ----------------------------------------
 
     [Theory]
@@ -365,6 +462,10 @@ public sealed class ReasoningStopAndLoopClosureTests
         private readonly List<int> _state = new();
         public List<int> Forwarded { get; } = new();
         public int StopAfterThoughts { get; init; } = int.MaxValue;
+        /// <summary>Closes the reasoning itself after this many thoughts.</summary>
+        public int CloseAfterThoughts { get; init; } = int.MaxValue;
+        /// <summary>Writes the hand-over text and the close itself after this many thoughts, as the budget would.</summary>
+        public int HandOverAfterThoughts { get; init; } = int.MaxValue;
         public bool LoopLines { get; init; }
         public bool CloseAtOnce { get; init; }
         public ModelConfig Config { get; } = new() { Architecture = "qwen35", VocabSize = FirstLine + Lines };
@@ -388,7 +489,13 @@ public sealed class ReasoningStopAndLoopClosureTests
             else if (LoopLines)
                 next = FirstLine + lines % Lines;
             else
-                next = _state.Count(t => t == Thought) >= StopAfterThoughts ? Eos : Thought;
+            {
+                int thoughts = _state.Count(t => t == Thought);
+                next = thoughts >= StopAfterThoughts ? Eos
+                    : thoughts >= CloseAfterThoughts ? End
+                    : thoughts >= HandOverAfterThoughts ? _state[^1] switch { CloseA => CloseB, CloseB => End, _ => CloseA }
+                    : Thought;
+            }
             var logits = new float[FirstLine + Lines];
             logits[next] = 20;
             return logits;

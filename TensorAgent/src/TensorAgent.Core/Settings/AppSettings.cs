@@ -80,7 +80,8 @@ public sealed class AppSettings
     /// A REQUEST, not a guarantee. Architectures whose attention cannot read a
     /// block-quantized cache refuse it at load and use f16 instead -- Gemma 4, whose
     /// sliding-window layers keep a circular cache with float-only helpers, and
-    /// GPT-OSS -- so on those this setting changes nothing and is not allowed to.
+    /// GPT-OSS, which keeps f16 for q4_0 (and takes q8_0 on the GGML backends only)
+    /// -- so on those this setting changes nothing and is not allowed to.
     /// Read at model construction, so a change applies to the next model that loads.
     /// </para>
     /// </summary>
@@ -154,6 +155,16 @@ public sealed class AppSettings
 
     /// <summary>Per-turn wall-clock limit for a single tool call, seconds.</summary>
     [JsonPropertyName("toolTimeoutSeconds")] public int ToolTimeoutSeconds { get; set; } = 120;
+
+    /// <summary>
+    /// Faster edits with small reference photos: an edit asks the image model to keep a reference photo near its own
+    /// size, down to <see cref="Hosting.ImageTurns.FastReferenceFloor"/> pixels on its short side, instead of scaling it
+    /// up to the model's own 1024. Only MiniMax-H3-Image takes it (IImageGenerationModel.ReferenceFloorRange); other
+    /// models are asked as before. Off by default: the model was trained on 1024-pixel references, and a smaller one
+    /// can change how a picture is framed (docs/models/minimax-h3-image.md, Reference floor). Written by the Settings
+    /// screen alone; the page's settings save keeps what is stored.
+    /// </summary>
+    [JsonPropertyName("fastImageReferences")] public bool FastImageReferences { get; set; }
 
     /// <summary>
     /// The LoRA plug-ins (<see cref="Catalog.LoraCatalog"/>) applied to every picture the

@@ -112,12 +112,87 @@ namespace TensorSharp.Runtime
             // Per-model switches for the per-sequence path: one switch covers every model.
             ("TS_QWEN35_BATCHED", PerModelBatchedRemoved),
             ("TS_GEMMA4_BATCHED", PerModelBatchedRemoved),
+            // The legacy Gemma 4 model's switches (the model now runs on the shared decoder runtime).
+            ("TS_GGML_FUSED_PLE", Gemma4LegacyRemoved),
+            ("TS_GEMMA4_TP_FUSED_MOE", Gemma4LegacyRemoved),
+            ("TS_BATCHED_FUSED_MOE", Gemma4LegacyRemoved),
+            ("TS_GMTP_PROFILE", Gemma4LegacyRemoved),
+            ("TS_MLX_LOCAL_KV_MATERIALIZE_INTERVAL", Gemma4LegacyRemoved),
             ("TS_GPTOSS_BATCHED", PerModelBatchedRemoved),
+            // The legacy GPT-OSS model's switches (the family now runs on the shared decoder runtime).
+            ("TS_GPTOSS_FUSED_DECODE_MAX_CTX", GptOssLegacyRemoved),
+            ("TS_GPTOSS_FUSED_ATTN_MAX_SEQ", GptOssLegacyRemoved),
+            ("TS_GPTOSS_PREFILL_F16", GptOssLegacyRemoved),
+            ("TS_GPTOSS_PREFILL_CHUNK",
+                "GPT-OSS runs on the shared decoder runtime, whose prompt steps every family sizes with TS_PREFILL_CHUNK "
+                + "(the sliding-window layers' rings cap a step at 512 rows); the legacy GPT-OSS model that read it was removed."),
             ("TS_NEMOTRON_BATCHED", PerModelBatchedRemoved),
+            // The legacy Nemotron-H model's switches (the family now runs on the shared decoder runtime).
+            ("TS_NEMOTRON_MAMBA2_BATCHED_NATIVE", NemotronLegacyRemoved),
+            ("TS_NEMOTRON_MAMBA2_NATIVE_PREFILL_MIN_TOKENS", NemotronLegacyRemoved),
+            ("TS_MAMBA2_PREFILL_CACHE_MB", NemotronLegacyRemoved),
+            ("TS_NEMOTRON_ATTN_SCORE_BUDGET_MB", NemotronLegacyRemoved),
+            ("TS_NEMOTRON_MOE_PREFILL_BATCHED_MIN_TOKENS", NemotronLegacyRemoved),
+            ("TS_NEMOTRON_MULTIMODAL_WARMUP", NemotronLegacyRemoved),
+            ("TS_NEMOTRON_MULTIMODAL_WARMUP_TILES", NemotronLegacyRemoved),
+            ("TS_TP_SNAPSHOT_TRACE", NemotronLegacyRemoved),
             ("TS_HUNYUAN_BATCHED", PerModelBatchedRemoved),
             ("TS_WAN_VAE", "every video model reads TS_VIDEO_VAE (--video-vae)."),
             ("TS_WAN_TE", "every video model reads TS_VIDEO_TEXT_ENCODER (--video-text-encoder)."),
             ("TS_WAN_DIT2", "every video model reads TS_VIDEO_DIT2 (--video-dit2)."),
+            // Qwen-Image-2.1's retired transformers (the native whole graph and the pure-C# one): it runs on the diffusion
+            // runtime's graph programs, which pick their kernels per backend.
+            ("TS_QWEN21_FLASH", Qwen21KernelSwitchRemoved),
+            ("TS_QWEN21_PAD_MASK", Qwen21KernelSwitchRemoved),
+            ("TS_QWEN21_CUDNN_ATTENTION", Qwen21KernelSwitchRemoved),
+            ("TS_QWEN21_CUBLAS_MATMUL", Qwen21KernelSwitchRemoved),
+            ("TS_QWEN21_CUBLAS_MIN_ROWS", Qwen21KernelSwitchRemoved),
+            ("TS_QWEN21_GRAPH_REUSE", Qwen21KernelSwitchRemoved),
+            ("TS_QWEN21_GRAPH_TRACE", Qwen21KernelSwitchRemoved),
+            ("TS_QWEN21_PREFIX_CACHE",
+                "Qwen-Image-2.1 always caches its text and reference prefix's keys and values after the first step; a cache "
+                + "larger than half the device's free memory is declined on its own and the request recomputes the prefix."),
+            ("TS_QWEN21_PREFIX_CACHE_TYPE",
+                "Qwen-Image-2.1's prefix cache stores what its attention reads (F16 on Metal and CUDA, F32 elsewhere), so cached "
+                + "steps equal uncached ones; the 8-bit storage was removed."),
+            ("TS_QWEN21_PREFIX_CACHE_MAX_MIB",
+                "a Qwen-Image-2.1 prefix cache larger than half the device's free memory is declined on its own; the cap has "
+                + "no replacement."),
+            ("TS_QWEN21_CPU_MATMUL", Qwen21CpuSwitchRemoved),
+            ("TS_QWEN21_CPU_GATHER_V", Qwen21CpuSwitchRemoved),
+            ("TS_QWEN21_CPU_DEPTH", Qwen21CpuSwitchRemoved),
+            ("TS_QWEN21_CPU_MLP_ROWS", Qwen21CpuSwitchRemoved),
+            ("TS_QWEN21_CPU_ROUND_ACTIVATIONS", Qwen21CpuSwitchRemoved),
+            ("TS_QWEN21_CPU_GELU_FP16", Qwen21CpuSwitchRemoved),
+            ("TS_QWEN21_CPU_PROFILE", Qwen21CpuSwitchRemoved),
+            ("TS_QWEN21_MEMORY",
+                "Qwen-Image-2.1's run logs each phase's seconds and the residency plan ([diffusion] lines); the per-phase "
+                + "process memory report has no replacement."),
+            // Qwen-Image-2.1's companions (VAE, Qwen3-VL text encoder, its vision mode) keep their default paths only.
+            ("TS_QWEN_VAE_GPU", Qwen21VaePathRemoved),
+            ("TS_QWEN_VAE_FUSED", Qwen21VaePathRemoved),
+            ("TS_QWEN21_VAE_FUSED", Qwen21VaePathRemoved),
+            ("TS_QWEN21_VAE_ATTN", Qwen21VaePathRemoved),
+            ("TS_QWEN_VAE_CONV_TILE_BYTES",
+                "Qwen-Image-2.1's VAE splits a device convolution into bands once its im2col passes 1 GiB; the budget is fixed."),
+            ("TS_QWEN_VAE_FUSED_IM2COL_BUDGET",
+                "Qwen-Image-2.1's whole-VAE graph lowers a convolution to im2col up to 2 GiB of scratch; the budget is fixed."),
+            ("TS_QWEN21_VAE_TRACE", Qwen21CompanionDiagnosticRemoved),
+            ("TS_QWEN_VAE_PROFILE", Qwen21CompanionDiagnosticRemoved),
+            ("TS_QWEN_VAE_POOL_TRACE", Qwen21CompanionDiagnosticRemoved),
+            ("TS_QWEN_TE_FUSED",
+                "Qwen-Image-2.1's text encoder runs its whole trunk as one graph on every GGML backend, and per operation on "
+                + "the cpu backend; the switch between them was removed."),
+            ("TS_QWEN_TE_CPU_MATMUL",
+                "Qwen-Image-2.1's text encoder on the cpu backend projects through the 8-bit integer GEMM; the F32 GEMM was removed."),
+            ("TS_QWEN21_TE_PRESCALE",
+                "Qwen-Image-2.1's text encoder trunk multiplies without pre-scaling its activations; the older scaling was removed."),
+            ("TS_QWEN_TE_TRACE_DIR", Qwen21CompanionDiagnosticRemoved),
+            ("TS_QWEN_TE_TRACE_LAYER", Qwen21CompanionDiagnosticRemoved),
+            ("TS_QWEN_TE_PROFILE", Qwen21CompanionDiagnosticRemoved),
+            ("TS_QWEN21_VISION_FUSED",
+                "Qwen-Image-2.1's vision encoder runs its fused path on ggml_cuda and the per-block one elsewhere; the switch "
+                + "between them was removed."),
             ("TS_H3_IMAGE_VAE_BATCH",
                 "MiniMax-H3-Image's VAE decoder sizes its own programs (a row of tiles, at most 64); the native decoder whose "
                 + "tiles a call it capped was removed with the legacy model."),
@@ -126,11 +201,100 @@ namespace TensorSharp.Runtime
                 "a diffusion model's int8 products on ggml_cuda are the option --diffusion-products (the config key "
                 + "diffusion-products): --diffusion-products int8 for the DiT's projections (the variable's 1), int8-all "
                 + "with the VAE decoders' too (its all); the VAE's alone (its vae) has no replacement."),
+            // MiniMax-H3 (video) runs on the diffusion runtime: its retired pipeline's and DiTs' switches.
+            ("TS_H3_DIT_LAYERS",
+                "MiniMax-H3's denoiser runs every block of its step program; the layer truncation of the retired native and "
+                + "direct DiTs was removed (a component oracle of a model slice passes its block count to the denoiser)."),
+            ("TS_H3_DIT_TRACE_DIR", H3LegacyDiagnosticRemoved),
+            ("TS_H3_TRACE", H3LegacyDiagnosticRemoved),
+            ("TS_H3_DUMP_VEL_V", H3LegacyDiagnosticRemoved),
+            ("TS_H3_DUMP_VEL_A", H3LegacyDiagnosticRemoved),
+            ("TS_H3_PHASE",
+                "MiniMax-H3 on the diffusion runtime logs every phase and step's time ([diffusion] lines) without a switch."),
+            ("TS_H3_PREFAULT",
+                "MiniMax-H3 reads its denoiser file ahead of the upload, beside it, after the text encoder runs; the other "
+                + "schedules of that read were removed with the retired pipeline."),
+            ("TS_H3_PREFAULT_THREADS",
+                "MiniMax-H3's denoiser read-ahead takes the readers every video model's does (TS_VIDEO_READAHEAD_WORKERS's default: "
+                + "16 on Linux, 1 elsewhere); its own count was removed."),
+            ("TS_H3_KEEP_RESIDENT",
+                "MiniMax-H3's components stay on the device or are released by the diffusion runtime's residency plan, which "
+                + "keeps everything that fits; the switch was removed with the retired pipeline."),
+            // LTX 2.5 runs on the diffusion runtime: its retired direct denoiser's and pipeline's switches, and the prompt
+            // encoder's candidate-kernel switches (each kept the default it had).
+            ("TS_LTX25_CUDA_ATTN", Ltx25KernelSwitchRemoved),
+            ("TS_LTX25_CUDA_FUSED_HEAD_GATE", Ltx25KernelSwitchRemoved),
+            ("TS_LTX25_FUSED_ROPE", Ltx25KernelSwitchRemoved),
+            ("TS_LTX25_CUDA_TILE", Ltx25KernelSwitchRemoved),
+            ("TS_LTX25_CUDA_REQUIRE_TILE", Ltx25KernelSwitchRemoved),
+            ("TS_LTX25_CUDA_F16_DEQUANT", Ltx25KernelSwitchRemoved),
+            ("TS_LTX25_STAGE_TIMING",
+                "LTX 2.5 on the diffusion runtime logs every phase's and step's time ([diffusion] and [ltx25-timing] lines) "
+                + "without a switch; the synchronized per-stage timing of the retired direct denoiser was removed."),
+            ("TS_LTX25_CUDA_PREFAULT",
+                "LTX 2.5 always reads its CUDA weights into the file cache ahead of their upload; the switch was removed."),
+            ("TS_LTX25_CUDA_PREFAULT_WORKERS",
+                "LTX 2.5's CUDA weight read-ahead uses 8 readers on Linux and 1 elsewhere; its own count was removed."),
+            ("TS_LTX25_CUDA_SOURCE_UPLOAD",
+                "LTX 2.5 uploads its CUDA weights from the mapped checkpoint after the file-cache read-ahead; the opt-in "
+                + "pinned source upload was removed."),
+            ("TS_LTX25_DEVICE_PROMPT_MATH",
+                "LTX 2.5's prompt encoder always rounds and rotates on the device where a kernel takes the tensor (bitwise "
+                + "equal to the host path); the switch was removed."),
+            ("TS_LTX25_CUDA_BF16_GEMM",
+                "LTX 2.5's prompt encoder multiplies its BF16 projections natively on CUDA devices of compute capability 8 "
+                + "or newer; the switch was removed."),
+            ("TS_LTX25_MLX_BF16_GEMM",
+                "LTX 2.5's prompt encoder accumulates every MLX projection in F32 through its bias; the BF16 candidate was "
+                + "removed."),
+            ("TS_WAN_DIT_CAPTURE",
+                "Wan's DiT runs as the diffusion runtime's step programs, which every step of a geometry replays (both guidance "
+                + "passes on one plan); the retired native graph's persistent-capture switch was removed."),
+            ("TS_WAN_DIT_FLASH", WanKernelSwitchRemoved),
+            ("TS_WAN_DIT_KV_F16", WanKernelSwitchRemoved),
+            ("TS_WAN_DIT_FFN_CHUNK_MB",
+                "Wan's DiT step program runs its feed-forward in token chunks of at most 256 MB of intermediate (the retired "
+                + "graph's default) on the GGML backends; the switch was removed."),
+            ("TS_WAN_DIT_TRACE", WanDebugSwitchRemoved),
+            ("TS_WAN_DIT_MAX_LAYERS", WanDebugSwitchRemoved),
+            ("TS_WAN_DEBUG_DUMP", WanDebugSwitchRemoved),
+            ("TS_WAN_NO_RESIDENT", WanDebugSwitchRemoved),
+            ("TS_WAN_DIRECT_TIMING",
+                "Wan on the diffusion runtime logs every phase's and step's time ([diffusion], [wan-timing] and step lines) "
+                + "without a switch; the synchronized per-phase timing of the retired direct DiT was removed."),
+            ("TS_WAN_DIRECT_FUSED_ATTN",
+                "Wan's direct cuda attention routes by work as it always did by default (the streaming kernel below 100 GFLOP, "
+                + "chunked half-operand GEMMs above); the switch that forced the GEMMs everywhere was removed."),
             ("DIFFUSION_CPU_LEGACY", DiffusionCpuLegacyRemoved),
             ("DIFFUSION_CPU_LEGACY_MOE", DiffusionCpuLegacyRemoved),
             ("DIFFUSION_CPU_LEGACY_PROJ", DiffusionCpuLegacyRemoved),
             ("DIFFUSION_CPU_LEGACY_ATTN", DiffusionCpuLegacyRemoved),
             ("DIFFUSION_CPU_LEGACY_ROUTER", DiffusionCpuLegacyRemoved),
+            ("DIFFUSION_NO_PKV", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_VRAM_HEADROOM_MB",
+                "DiffusionGemma runs on the shared decoder runtime, whose expert placement keeps TS_VRAM_HEADROOM_MB of the device free "
+                + "and runs the routed experts that do not fit from host memory; set TS_VRAM_HEADROOM_MB instead."),
+            ("DIFFUSION_FUSED_PREFILL_ATTN", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_NO_FUSED_DECODE", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_CPU_ATTN_FAST", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_CPU_MOE_CHUNK", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_DEVICE_SAMPLE_FORCE", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_DEVICE_COPY_BUDGET_MB", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_SEGMENTED_DECODE", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_PIN_STREAMED", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_NO_FUSED_LMHEAD_TAIL", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_NO_DEVICE_SAMPLE", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_LMHEAD_BATCH_CAP_MB", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_ASYNC_COMPUTE", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_BATCHED_FORWARD", DiffusionGemmaLegacyRemoved),
+            ("DIFFUSION_NO_SC",
+                "DiffusionGemma's self-conditioning is always on when the checkpoint has its weights; the switch was removed with "
+                + "the legacy model."),
+            ("DIFFUSION_SC_TOPK",
+                "DiffusionGemma's self-conditioning reads each position's top 32 tokens; the switch was removed with the legacy model."),
+            ("DIFFUSION_IMAGE_BIDIRECTIONAL",
+                "DiffusionGemma's image soft tokens always attend each other on the sliding-window layers (each image apart); "
+                + "the switch was removed with the legacy model."),
             // Switches that restored the pure-C# CPU backend's previous kernels.
             ("TS_CPU_QGEMM", CpuPreviousKernelsRemoved),
             ("TS_CPU_FGEMM", CpuPreviousKernelsRemoved),
@@ -198,7 +362,7 @@ namespace TensorSharp.Runtime
             ("FUSED_ATTN_LAYER_MIN_SEQ_LEN", MlxKernelSwitchRemoved),
             ("TS_MLX_GEMMA4_EVAL_EVERY_N_LAYERS", "every MLX model reads TS_MLX_EVAL_EVERY_N_LAYERS."),
             ("TS_MLX_MUSE_GLIMMER_EVAL_EVERY_N_LAYERS", "every MLX model reads TS_MLX_EVAL_EVERY_N_LAYERS."),
-            ("TS_MLX_GEMMA4_LOCAL_KV_MATERIALIZE_INTERVAL", "Gemma 4 reads TS_MLX_LOCAL_KV_MATERIALIZE_INTERVAL."),
+            ("TS_MLX_GEMMA4_LOCAL_KV_MATERIALIZE_INTERVAL", Gemma4LegacyRemoved),
             ("TS_MLX_MUSE_GLIMMER_KV_MATERIALIZE", MuseGlimmerLegacyRemoved),
             ("TS_MLX_PIPELINED_DECODE",
                 "the CLI benchmark always uses the pipelined greedy decode where the model supports it."),
@@ -269,9 +433,7 @@ namespace TensorSharp.Runtime
                 "Mistral 3 and Hunyuan Dense run the native paged attention on the GGML backends and the managed one elsewhere."),
             ("TS_STRUCTURED_STREAM_BUFFER",
                 "json_object streams incrementally and only json_schema buffers the whole response."),
-            ("TS_GEMMA4_BATCHED_CAPS",
-                "Gemma 4's token-batched decode always covers per-layer embeddings, shared-KV layers and a wrapped "
-                + "sliding window; TS_BATCHED_FUSED_DECODE=0 decodes concurrent requests round-robin instead."),
+            ("TS_GEMMA4_BATCHED_CAPS", Gemma4LegacyRemoved),
             ("TS_BATCHED_N1_FAST_PATH",
                 "a lone request always takes the model's fused single-sequence decode where the model supports it; "
                 + "the switch was removed."),
@@ -383,6 +545,15 @@ namespace TensorSharp.Runtime
             ("TS_GGML_TP_FUSED_MATMUL",
                 "the single-thread multi-rank linear it engaged (never the default) allocated a device buffer per rank "
                 + "per call and measured 2.3x slower on Qwen 3.5 35B (ggml_cuda --tp 2); local TP always runs the per-rank path."),
+            ("TS_GRAPH_TENSOR_PARALLEL",
+                "the shared decoder runtime's tensor parallelism on ggml's meta device (never the default) was removed: it no longer "
+                + "loaded a model, and --tp runs each rank's shard as its own graph, the ranks' graphs reducing together."),
+            ("TS_SCHED_PIPELINE_DECODE",
+                "no model keeps two decode groups in flight any more (the layer-split engine that did was removed); every "
+                + "decode step runs its sequences as one batch, and the switch was removed with the pipelined path."),
+            ("TS_SCHED_MIXED_STEP",
+                "no model carries a prompt chunk inside its batched verify any more (the direct-CUDA Qwen engine that did was "
+                + "removed); TS_SCHED_MIXED_PREFILL_TOKENS still bounds a step's prompt tokens beside its decodes."),
             ("TS_DSV41_TP",
                 "--tp N enables DeepSeek V4.1 routed-MoE tensor parallelism (2..8 GPUs); the environment entry "
                 + "point was removed."),
@@ -594,9 +765,41 @@ namespace TensorSharp.Runtime
         private const string CpuPreviousKernelsRemoved =
             "the pure-C# cpu backend always runs its current kernels; the switch back to the previous ones was removed.";
 
-        private const string DiffusionCpuLegacyRemoved =
-            "DiffusionGemma on the cpu backend always runs its batched CPU stages "
-            + "(DIFFUSION_NO_PKV=1 still turns the prompt-KV cache off).";
+        private const string WanKernelSwitchRemoved =
+            "Wan's DiT runs as the diffusion runtime's step programs, which take the kernels the retired native graph defaulted to "
+            + "(flash attention where the backend runs it, with F16 keys and values); the switch between kernels was removed.";
+
+        private const string WanDebugSwitchRemoved =
+            "Wan's DiT runs as the diffusion runtime's step programs; the retired native graph's debugging switches (traces, layer "
+            + "truncation, dumps, the resident-cache test seam) were removed with it.";
+
+        private const string Ltx25KernelSwitchRemoved =
+            "LTX 2.5's denoiser runs on the diffusion runtime's step programs, whose CUDA executor takes the kernels the retired "
+            + "direct denoiser defaulted to (F32 attention with fused head gates, per-head rotary tables, the K-quant tile and F16 "
+            + "prefill products); the switch between kernels was removed.";
+
+        private const string Qwen21KernelSwitchRemoved =
+            "Qwen-Image-2.1's transformer runs as the diffusion runtime's graph programs, which choose their kernels per backend "
+            + "(on CUDA cuBLAS from 256 rows and cuDNN attention, as the removed native graph did) and keep their compiled plans.";
+        private const string Qwen21VaePathRemoved =
+            "Qwen-Image-2.1's VAE runs its whole-VAE graph on ggml_cuda and ggml_metal, per convolution on the other GGML backends "
+            + "and in managed code on the cpu backend; the switches between those paths were removed.";
+        private const string H3LegacyDiagnosticRemoved =
+            "it was a diagnostic of MiniMax-H3's retired pipeline or DiT; the diffusion runtime's denoiser runs one step program "
+            + "(eng/validation/MiniMaxH3DitProbe compares a whole step with the independent F32 reference).";
+
+        private const string Qwen21CompanionDiagnosticRemoved =
+            "Qwen-Image-2.1's VAE and text encoder no longer trace or profile themselves; the run's [diffusion] line keeps "
+            + "each phase's seconds.";
+        private const string Qwen21CpuSwitchRemoved =
+            "Qwen-Image-2.1 on the cpu backend runs the transformer's graph programs on the managed tensor executor; the "
+            + "pure-C# transformer these tuned was removed.";
+        private const string DiffusionCpuLegacyRemoved = DiffusionGemmaLegacyRemoved;
+
+        private const string DiffusionGemmaLegacyRemoved =
+            "DiffusionGemma runs on the shared decoder runtime and its graph executors on every backend (its prompt cache, "
+            + "canvas steps and on-device sampling are the runtime's); the legacy model's fused kernels and paths this "
+            + "selected were removed.";
 
         private const string MlxKernelSwitchRemoved =
             "the MLX backend always runs its current kernels; the switch to an earlier or experimental one was removed.";
@@ -640,7 +843,23 @@ namespace TensorSharp.Runtime
             "the experimental path it selected (never the default) was removed.";
 
         private const string GptOssSwitchRemoved =
-            "GPT-OSS always takes its fused and batched paths where the backend supports them; the switch was removed.";
+            "GPT-OSS runs on the shared decoder runtime on every backend (whole-forward graphs: its batched steps, prefix "
+            + "cache, placements and speculation are the runtime's); the switch selected a path of the legacy GPT-OSS model, "
+            + "which was removed.";
+
+        private const string GptOssLegacyRemoved =
+            "GPT-OSS runs on the shared decoder runtime on every backend (its sliding-window rings, attention sinks, routed "
+            + "experts, batched steps, prefix cache, placements and speculation are the runtime's whole-forward graphs); the "
+            + "legacy GPT-OSS model that read it was removed.";
+
+        private const string Gemma4LegacyRemoved =
+            "Gemma 4 runs on the shared decoder runtime on every backend (its batched steps, prefix cache, placements "
+            + "and speculation are the runtime's); the legacy Gemma 4 model that read it was removed.";
+
+        private const string NemotronLegacyRemoved =
+            "Nemotron-H runs on the shared decoder runtime on every backend (its Mamba-2 scan, attention, routed experts, "
+            + "batched steps, prefix cache, placements and speculation are the runtime's whole-forward graphs); the legacy "
+            + "Nemotron-H model that read it was removed.";
 
         private const string MuseGlimmerLegacyRemoved =
             "Muse-Glimmer runs on the shared decoder runtime on every backend, MLX included; the legacy Muse-Glimmer model "

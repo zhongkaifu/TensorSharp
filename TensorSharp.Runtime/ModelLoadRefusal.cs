@@ -83,6 +83,12 @@ namespace TensorSharp.Runtime
         /// refused load, since the model cannot do that run on this machine; the reason is the last line on stderr.
         /// </summary>
         public const int RequestRefused = ModelLoadRefused;
+
+        /// <summary>
+        /// The CLI's one picture or clip was stopped by Ctrl+C at its next step (a second Ctrl+C ends the process at once):
+        /// 128 + SIGINT, what a shell reported when Ctrl+C killed the process.
+        /// </summary>
+        public const int Interrupted = 130;
     }
 
     /// <summary>

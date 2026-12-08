@@ -1,6 +1,8 @@
 # TensorSharp 项目状态
 
-本页描述截至 2026-10-21 的当前源码。本地最新发布标签为 `v2026.10.11`，已包含知识集合与生成中引导。LTX 2.5、EmbeddingGemma 2、Muse Spark 及其原生执行器、社区技能发现/安装与最新 MiniMax-H3 精度/性能改动晚于该标签，需要包含这些改动的构建。配置了打包流程不代表特定资源已发布或验证。
+本页描述截至 2026-10-21 的当前源码。最新发布标签为 `v2026.11.29`，已作为 2026.11.29 版本发布到 NuGet.org。`v2026.10.11` 是首个包含知识集合与生成中引导的标签。LTX 2.5、EmbeddingGemma 2、Muse Spark 及其原生执行器、社区技能发现/安装与最新 MiniMax-H3 精度/性能改动晚于 `v2026.10.11`，2026.11.29 版本的包已包含这些改动。配置了打包流程不代表特定资源已发布或验证。
+
+**Qwen4 支持更新（2026-12-04）：** [Qwen4-35B-A3B](models/qwen4_zh-cn.md) 通过 `qwen4exp` 共享解码运行时执行，包含 Qwen4 分词器/模板处理与合并投影加载。带 SHA-256 校验的 Metal UD-Q4_K_XL 和 CUDA UD-IQ4_XS 预设内嵌 NextN MTP（`--spec`），TensorAgent 提供 48 GB 目录条目。卡片区分已有 M5 Pro / RTX A5000 与 Mac 应用验证记录，以及尚未测量的后端、视频、多 GPU 和声明的 1M 上下文。本次文档更新没有重跑原生或完整模型验证；当前源码支持不代表特定发布资源已包含此功能。
 
 ## 当前方向
 
@@ -30,7 +32,7 @@ BM25 检索不需要嵌入模型。可选 GGUF 嵌入增加语义检索；聊天
 
 ### 当前媒体生成模型
 
-**LTX 2.5 Distilled** 使用发布方两阶段配方：半尺寸八步 ancestral Euler、必需的 x2 潜变量上采样，再在全尺寸执行三步细化，CFG 均为 1。支持文本、首尾/定时关键帧，以及可选 Ingredients IC-LoRA 身份参考板（独立单阶段参考配方），输出视频与 48 kHz 立体声音频。CUDA 与 MLX 使用自有执行器，包括 `ggml_cuda` / `ggml_metal` 别名；CPU 使用直接实现。Vulkan、多 GPU、参考视频/音频不支持。默认卷积视频 VAE，CPU/MLX 可另选扩散解码器。下载、质量限制、应用覆盖和修正配方见[模型卡片](models/ltx-2.5_zh-cn.md)；旧单阶段计时不代表当前默认配方。
+**LTX 2.5 Distilled** 使用发布方两阶段配方：半尺寸八步 ancestral Euler、必需的 x2 潜变量上采样，再在全尺寸执行三步细化，CFG 均为 1。支持文本、首尾/定时关键帧，以及可选 Ingredients IC-LoRA 身份参考板（独立单阶段参考配方），输出视频与 48 kHz 立体声音频。它运行在扩散运行时上：每步是后端 tensor executor 上的一个图程序（CUDA 与 MLX，包括 `ggml_cuda` / `ggml_metal` 别名，以及托管 CPU 执行器）。Vulkan、多 GPU、参考视频/音频不支持。默认卷积视频 VAE，CPU/MLX 可另选扩散解码器。下载、质量限制、应用覆盖和修正配方见[模型卡片](models/ltx-2.5_zh-cn.md)；旧单阶段计时不代表当前默认配方。
 
 **MiniMax-H3** 区分 FL2VA（文本/关键帧）和 Ref2VA（参考媒体）检查点，生成 32 kHz 立体声，CFG 1，默认 20 步。六条 CPU/MLX/CUDA 原生或直接路径均有组件覆盖，修正后的 CPU 完整配对生成仍待验证。最新四条 GPU 路径保真检查使用未修改 ggml `3612c0af93f2cfc8f048295300a61187723b12ae`。两轮完整进程 A/B 保持解码 RGB/音频精确相同，原生 Metal、MLX、同精度 Direct CUDA 延迟分别降低 5.0%、12.5%、19.0%；原生 CUDA 的 1.3% 不构成有意义提速。数据包含加载/编码且缓存未受控。CUDA BF16 权重投影现默认 pedantic F32；实验性批量注意力未通过完整生成质量门禁，模型入口已移除。独立数值门禁和基准限制见[模型卡片](models/minimax-h3_zh-cn.md)与[验证流程](../eng/validation/README-minimax-h3.md)。
 
@@ -115,6 +117,54 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
 
 以下变化跨越多个发布标签。上文的 LTX 2.5、EmbeddingGemma 2、Muse Spark、从任意分片加载分片 GGUF、原生技能发现和最新 MiniMax-H3 改动晚于 `v2026.10.11`；知识集合与生成中引导已包含于该标签。下面保留早期工作的兼容性说明和性能实测记录。
 
+- **GPT OSS 运行在共享解码运行时上，旧模型已移除。** `GptOssRuntimeModel` 在所有后端上以整前向计算图服务 `gptoss` 与
+  `gpt-oss`，支持连续批处理（每个请求有自己的 K/V，每个滑动窗口层一个 768 单元的环）、经运行时 holder 适配器的前缀缓存
+  （不提供 K/V 块快照）、`cuda`、`ggml_cuda` 与 `ggml_vulkan` 上保留批处理的 `--tp N` 与 `--layer-split N`（两者的混合是
+  已声明的缺口；gpt-oss-20b 只接受 `--tp 2`，因为它的 MXFP4 down 行为 90 个块）、所有后端上的专家卸载（`--n-cpu-moe` /
+  `--cpu-moe`，与 `--tp` 同用时拒绝），以及 n-gram 草稿与 gpt-oss-20b DFlash 块级草稿器（`--draft-model`）的推测解码。
+  `ggml_swiglu_oai`、`ggml_add_id` 与 `ggml_flash_attn_ext_add_sinks` 是上游算子（ggml `bb877c0c`，未修改）；旧的整模型
+  decode、批处理 decode 与 prefill 计算图（`ggml_ops_gptoss_*`）、融合注意力层 prefill（`ggml_ops_transformer_prefill.cpp`）
+  以及带 sinks 的主机分页注意力已删除。在一张 A40 上，decode 在 `ggml_cuda` 上从 141-150 提升到 155-162 tok/s，在 `cuda`
+  上从 51 提升到 118-120；`cuda` 上 512 token 的 prefill 从约 730 提升到约 1750 tok/s；服务端在 `ggml_cuda` 上 8 个并发请求的
+  合计 decode 从 151.0 提升到 230.4 tok/s。`TS_GPTOSS_FUSED_DECODE_MAX_CTX`、`TS_GPTOSS_FUSED_ATTN_MAX_SEQ`、
+  `TS_GPTOSS_PREFILL_F16` 与 `TS_GPTOSS_PREFILL_CHUNK` 现在会让服务器或 CLI 在启动时报错。未运行：`mlx`、`ggml_metal`、
+  `ggml_vulkan`、多 GPU 的 `--tp` / `--layer-split`（仅模拟设备），以及 gpt-oss-120b。详见[模型卡片](models/gptoss_zh-cn.md)。
+- **LTX 2.5 及其 Ingredients IC-LoRA 运行在扩散运行时上，旧管线与直接去噪器已移除。** 片段在共享视频管线上分两个阶段运行
+  （`Ltx25Family`），48 块去噪器每步是后端 tensor executor 上的一个图程序，Ingredients 适配器作为未合并的 adapter set
+  以精确 F32 原地相加。A40 上每个片段（t2v、i2v、关键帧、121 帧、Ingredients 参考片段）的 RGB 与两个 PCM 声道都与
+  退役管线逐字节相同，墙钟时间为其 0.973×–1.003×；`cpu` 片段同样逐字节相同。单步峰值活动设备内存低 0.3–0.5 GB。
+  已退役的 `TS_LTX25_CUDA_ATTN`、`TS_LTX25_CUDA_FUSED_HEAD_GATE`、`TS_LTX25_FUSED_ROPE`、`TS_LTX25_CUDA_TILE`、
+  `TS_LTX25_CUDA_REQUIRE_TILE`、`TS_LTX25_CUDA_F16_DEQUANT`、`TS_LTX25_STAGE_TIMING`、`TS_LTX25_CUDA_SOURCE_UPLOAD`、
+  `TS_LTX25_CUDA_PREFAULT`、`TS_LTX25_CUDA_PREFAULT_WORKERS`、`TS_LTX25_DEVICE_PROMPT_MATH`、`TS_LTX25_CUDA_BF16_GEMM`、
+  `TS_LTX25_MLX_BF16_GEMM` 会让服务端或 CLI 在启动时拒绝运行。`mlx`/`ggml_metal` 与受限适配器本身尚未在运行时上验证。
+  见[模型卡片](models/ltx-2.5_zh-cn.md#扩散运行时迁移2026-11-27)。
+- **MiniMax-H3 运行在扩散运行时上，旧管线与 DiT 已移除。** 片段运行在共享视频管线（`DiffusionVideoPipeline`）上，
+  去噪器在每个后端上每步是一个图程序，LightX2V Turbo 插件以未合并的 LoRA 区域应用。在 `ggml_cuda`（A40）上，不带插件的
+  片段与退役管线逐字节相同，中位墙钟时间为其 0.989×–1.015×（在运行间噪声之内，稳定步相同）；Turbo 插件改走运行时的未合并
+  路线，数值有变化，每步更快（墙钟 1.02×）。直接 `cuda` 上片段快 2–13%，托管 `cpu` 上快 2–6%，均在退役直接 DiT 算术的舍入
+  范围内；直接 `cuda` 上峰值显存低 0.9–1.9 GB。已退役的
+  `TS_H3_PHASE`、`TS_H3_TRACE`、`TS_H3_DIT_LAYERS`、`TS_H3_DIT_TRACE_DIR`、`TS_H3_DUMP_VEL_V`/`_A`、`TS_H3_PREFAULT`、
+  `TS_H3_PREFAULT_THREADS` 与 `TS_H3_KEEP_RESIDENT` 会让服务端或 CLI 在启动时拒绝运行。`ggml_metal` 与 `mlx` 在运行时上
+  尚未验证。见[模型卡片](models/minimax-h3_zh-cn.md#扩散运行时迁移2026-11-25)。
+- **Nemotron-H 运行在共享解码运行时上，旧模型已移除。** `NemotronRuntimeModel` 在所有后端上服务 `nemotron_h`、`nemotron_h_moe`
+  与 `nemotron_h_omni`，支持连续批处理、前缀缓存（Mamba-2 状态随检查点一起保存）、`cuda`、`ggml_cuda` 与 `ggml_vulkan`
+  上的 `--tp N` 与 `--layer-split N`（两者的混合是已声明的缺口）、单设备专家卸载（`--n-cpu-moe` / `--cpu-moe`，与 `--tp`
+  同用时拒绝），以及 n-gram 草稿、Nemotron 3.5 MTP 头与公开的 Nemotron 3.5 Lightning DFlash / DSpark 块级草稿器的推测解码（在每个执行器上以计算图程序运行；测量见[模型卡片](models/nemotron_zh-cn.md)）。
+  Mamba-2 扫描使用上游 `ggml_ssm_scan`（ggml `bb877c0c`，未修改）；原生 Mamba-2 内核（`ggml_ops_mamba2.cpp`）、
+  `ggml_ops_transformer.cpp` 以及旧的 MoE 与融合 matmul+add 入口已删除。在一张 A40（`ggml_cuda`）上，decode 在 Nemotron-H 8B 上
+  从 45 提升到 104 tok/s，在 Nemotron 3.5 Lightning 上从 39.6 提升到 143.5，在 Bolt 上从 17.7 提升到 70.8；服务端上 8 个并发的
+  Lightning 提示从 33.3 秒缩短到 2.4 秒完成。`TS_NEMOTRON_MAMBA2_BATCHED_NATIVE`、`TS_NEMOTRON_MAMBA2_NATIVE_PREFILL_MIN_TOKENS`、
+  `TS_MAMBA2_PREFILL_CACHE_MB`、`TS_NEMOTRON_ATTN_SCORE_BUDGET_MB`、`TS_NEMOTRON_MOE_PREFILL_BATCHED_MIN_TOKENS`、
+  `TS_NEMOTRON_MULTIMODAL_WARMUP(_TILES)` 与 `TS_TP_SNAPSHOT_TRACE` 现在会让服务器或 CLI 在启动时报错。
+  - **计算图程序视觉塔与音频塔。** RADIO 视觉塔（含 Super VL 的最终 `v.post_ln`）与 Parakeet 音频塔（F32 计算的配套文件）
+    在每个执行器上以计算图程序运行。
+  - **单张 48 GB A40 上的 Super VL NVFP4**（`--cpu-moe`）：`ggml_cuda` 上 NLL 2.117，`cuda` 上 2.116，贪心回答与图像回答都正确。
+    Nano Omni 在两个后端上都逐字转写了一段 LibriSpeech 音频，其音频塔在 `ggml_cuda` 上 24 ms 编码 10 秒音频。
+  - **route-tail skip。** 在张量执行器上，它不再略去 Nemotron 的 ReLU^2 专家（Super VL 22 条路由中的 15 条），也不再应用于
+    超过 8 行的步。
+
+  未运行：`mlx`、`ggml_metal`、`ggml_vulkan`、多 GPU 的 `--tp` / `--layer-split`（仅模拟设备），以及不带 `--cpu-moe` 的 Super VL。
+  详见[模型卡片](models/nemotron_zh-cn.md#11-迁移验证)。
 - **Muse-Glimmer 运行在共享解码运行时上，旧模型已移除。** 所有后端与放置方式都可服务它（包括 `--tp 2`、`--layer-split N`
   及二者的混合），并支持连续批处理、带检查点文件的前缀缓存、DFlash 与 n-gram 推测解码（n-gram 无需草稿模型）以及图形化
   视觉塔。旧的 `TS_MUSE_GLIMMER_*` 环、分块与追踪开关以及 `TS_MLX_KV_MATERIALIZE_INTERVAL` 现在会让服务器或 CLI 在启动时
@@ -165,8 +215,8 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
 - **Metal 上的 MiniMax-H3 在下一段视频的文本编码器运行前交还保留的网络。** 去噪器与两个 VAE 过去在两段视频之间
   一直驻留在设备上，因此从第二段起，文本编码器运行时旁边还 wire 着约 16 GB 已经用完的网络。在 M5 Pro 上的
   TensorAgent Mac 应用中实测（每组两段相同的文生视频），先释放它们使峰值 wired 内存从 33.3 GB 降到 19.1 GB，代价是
-  第二段的文本条件阶段多 1.3 秒（2.8 秒对 1.5 秒），两组总耗时相差约 1%。`TS_H3_KEEP_RESIDENT=1` 保留旧行为；
-  独立显卡不受影响。
+  第二段的文本条件阶段多 1.3 秒（2.8 秒对 1.5 秒），两组总耗时相差约 1%。独立显卡不受影响。
+  （保留旧行为的 `TS_H3_KEEP_RESIDENT=1` 已在片段迁到扩散运行时后删除；在那里，`ggml_metal` 上三者各在其阶段后释放。）
 - **MiniMax-H3 的音轨始终跟随 24 fps 的画面，无论请求的 fps 是多少。** 画面总以 24 fps 写出，但音频时间轴过去按
   请求的帧率计算（39 帧、fps 16 时请求了 98 个音频潜变量而不是 65 个），音轨因此按另一条时间轴铺排，与它最后
   裁剪对齐的画面并不同步。按默认的 24 fps 请求不受影响。
@@ -187,8 +237,8 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
 
 - **Metal 上的 Qwen-Image-2.1 编辑改用融合 VAE 图编码照片。** 上游 ggml-metal 不能在维度开头填充，
   编码器里唯一的前置填充让整张图被拒绝，因此 Metal 上的编辑一直逐个卷积地编码参考图片。融合编码约快一倍
-  （M5 Pro 上 1248x832 的参考图从 3.6 秒降到 1.9 秒），并会轻微改变编辑结果的像素（该次编辑的 PSNR 为 63 dB）；
-  `TS_QWEN21_VAE_FUSED=0` 保留逐卷积路径。文生图不受影响。
+  （M5 Pro 上 1248x832 的参考图从 3.6 秒降到 1.9 秒），并会轻微改变编辑结果的像素（该次编辑的 PSNR 为 63 dB）。
+  退回逐卷积路径的 `TS_QWEN21_VAE_FUSED=0` 开关后来已移除。文生图不受影响。
 
 - **Qwen-Image：只加载 Qwen-Image-2.1。** 更早的 Qwen-Image 与 Qwen-Image-Edit 检查点（例如
   Qwen-Image-Edit-2511）会在加载时被拒绝（退出码 2）。`--qwen-image-lora` 与 `--offload-cpu` 现在是
@@ -259,8 +309,8 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
     `TS_MLX_KQUANT_AFFINE`、`TS_MLX_Q5K_*`、`TS_MLX_Q6K_*` 与 `TS_MLX_IQ*` 内核开关（`*_MATVEC_MAX_ROWS` 阈值保留）、
     `TS_MLX_PIPELINED_DECODE`、`TS_MLX_DEVICE_*`、`TS_MLX_BASELINE_*`，以及启动报错中列出的其余开关。MLX 上的
     Q4_K / Q5_K 权重总是重新打包为 MLX affine（此前的默认行为）。Gemma 4 与 Muse-Glimmer 专用的 MLX eval /
-    materialize 间隔拼写已移除：所有模型都读取 `TS_MLX_EVAL_EVERY_N_LAYERS` 与 `TS_MLX_LOCAL_KV_MATERIALIZE_INTERVAL`
-    （`TS_MLX_KV_MATERIALIZE_INTERVAL` 已于 2026-11 随旧 Muse-Glimmer 模型一并移除）；
+    materialize 间隔拼写已移除：所有模型都读取 `TS_MLX_EVAL_EVERY_N_LAYERS`
+    （`TS_MLX_LOCAL_KV_MATERIALIZE_INTERVAL` 与 `TS_MLX_KV_MATERIALIZE_INTERVAL` 已于 2026-11 分别随旧 Gemma 4 与旧 Muse-Glimmer 模型一并移除）；
   - 关闭保留（重放）整模型计算图或其部件的开关（`TS_QWEN35_FD_PERSIST`、`TS_GEMMA4_FD_PERSIST`、
     `TS_GPTOSS_FD_PERSIST`、`TS_MUSE_GLIMMER_PERSIST`、`TS_DFLASH_PERSIST`、各 `*_BATCHED_ARENA` 开关、
     `TS_QWEN35_METAL_*` 等），GPT OSS 的 decode 与张量并行开关（`TS_GPTOSS_MODEL_DECODE`、
@@ -277,9 +327,8 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
     （`json_object` 流式输出，只有 `json_schema` 缓冲整个响应）；
   - `TS_RETAINED_FUSED_CACHE` 与 `TS_PREFIX_CHECKPOINTS`：它们是 `TS_RETAINED_FUSED_CACHE_MAX=0` 与
     `TS_PREFIX_CHECKPOINTS_MAX=0` 的第二种写法，后两者分别关闭结束状态保留与共享前缀检查点；
-  - `TS_GEMMA4_BATCHED_CAPS`：Gemma 4 的 token 批量 decode 始终覆盖 per-layer embedding、共享 KV 层与已回绕的
-    滑动窗口，并只通过一个原生入口（`TSGgml_Gemma4ModelDecodeBatched`）；`TS_BATCHED_FUSED_DECODE=0` 仍可让并发
-    请求改为轮询 decode；
+  - `TS_GEMMA4_BATCHED_CAPS`：Gemma 4 的批量 decode（现为共享解码运行时的批处理图步骤）始终覆盖
+    per-layer embedding、共享 KV 层与已回绕的滑动窗口；
   - 直连 `cuda` 后端切回旧内核或关闭 CUDA graph 的开关：`TS_CUDA_QMM_BATCHED` / `_VEC` / `_F16GEMM`、
     `TS_CUDA_*_DP4A` 系列、`TS_CUDA_Q80_VEC` / `_MMQ` / `_MMQ2` / `_F16_DEQUANT`、`TS_CUDA_Q81_WARP`、
     `TS_CUDA_IQ2_VEC`、`TS_CUDA_BF16_MATVEC`（及其 `TS_DSV4_BF16_MATVEC` 写法）、`TS_CUDA_GQA_*`、
@@ -315,7 +364,16 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
   - `TS_JSON_GRAMMAR` 与 `TS_JSON_FORCE_OPEN`：`json_object` / `json_schema` 始终在 JSON 语法约束下解码，语法无法表达的
     schema 仍退回到首 token 约束；
   - 按家族区分的草稿器路径 `TS_DSV4_DSPARK`、`TS_QWEN35_DFLASH`、`TS_MUSE_GLIMMER_DFLASH` 与 `TS_NEMOTRON_DFLASH`：
-    所有草稿器都由 `--draft-model`（或 `TS_SPEC_DRAFT_MODEL`）指定，服务端也不再把它复制到这些变量里。
+    所有草稿器都由 `--draft-model`（或 `TS_SPEC_DRAFT_MODEL`）指定，服务端也不再把它复制到这些变量里；
+  - 为 Qwen-Image-2.1 伴随组件选择执行路径的开关及其诊断开关：`TS_QWEN_VAE_GPU`、`TS_QWEN_VAE_FUSED`、
+    `TS_QWEN21_VAE_FUSED`、`TS_QWEN21_VAE_ATTN`、`TS_QWEN_VAE_CONV_TILE_BYTES`、`TS_QWEN_VAE_FUSED_IM2COL_BUDGET`、
+    `TS_QWEN21_VAE_TRACE`、`TS_QWEN_VAE_PROFILE`、`TS_QWEN_VAE_POOL_TRACE`、`TS_QWEN_TE_FUSED`、
+    `TS_QWEN_TE_CPU_MATMUL`、`TS_QWEN21_TE_PRESCALE`、`TS_QWEN_TE_TRACE_DIR`、`TS_QWEN_TE_TRACE_LAYER`、
+    `TS_QWEN_TE_PROFILE` 与 `TS_QWEN21_VISION_FUSED`。VAE 在 `ggml_cuda` 与 `ggml_metal` 上运行整 VAE 计算图，
+    在 `ggml_cpu` 与 `ggml_vulkan` 上逐卷积运行，在 `cpu` 上以托管代码运行，im2col 上限固定（设备卷积超过 1 GiB
+    时按条带拆分，整 VAE 计算图的临时缓冲为 2 GiB）；Qwen3-VL-8B 文本编码器在所有 GGML 后端上运行融合主干
+    计算图，在 `cpu` 上通过 8 位整数 GEMM 计算投影（packed F32 GEMM 与旧的激活预缩放均已删除）；它的视觉编码器
+    在 `ggml_cuda` 上走融合路径，在其他后端上走逐块路径。运行的 `[diffusion]` 日志行仍报告每个阶段的秒数。
 - **原生库须与托管代码一起重新构建。** 托管代码不再探测旧版 `GgmlOps` 缺少的导出，若干原生入口也已合并：
   `TSGgml_Dsv4LoadModel` 现在直接接收 DSpark 草稿器路径与 routed-MoE 张量并行度（`Dsv4LoadModelDspark` /
   `Dsv4LoadModelParallel` 两个变体已删除），`TSGgml_Qwen4ExpTokenSpan` 取代了它的 `Ex` / `Qsa` 变体。`TSGgml_Dsv4Reset` 已删除（`TSGgml_Dsv4ResetChecked` 会报告槽位拒绝的重置），owner-0 的
@@ -382,11 +440,11 @@ TensorAgent 是使用 .NET MAUI 构建的 iOS/iPadOS、macOS 与 Windows 应用�
 | 模型家族 | DeepSeek V4 Flash（`deepseek4`）、DeepSeek V4.1 Flash（`deepseek41`）、GLM 5.x（`glm-dsa`、`glm_dsa`、`glm5next`）、Gemma 4、DiffusionGemma、Qwen 3.5/3.6-family（`qwen35`、`qwen35moe`、`qwen3next`）、Qwen 3.8 Flash Next（`qwen4exp`）、Bonsai2 27B（带 PRISM `prism.hadamard.*` 元数据和 PQ2_0 / PTQ1_0 张量的 `qwen35` 文件）、GPT OSS、Nemotron-H（含 Nemotron 3 Nano Omni 与 Nemotron 3.5 Lightning；`nemotron_h`、`nemotron_h_moe`、`nemotron_h_omni`）、Mistral 3（`mistral3`，以及标为 `llama` 的 Mistral Small 3.x 文件）、Hunyuan Dense（`hunyuan-dense`）、Muse-Glimmer（`muse-glimmer`、`muse_glimmer`）、Muse Spark（`muse-spark`、`muse_spark`）、MiniMax-M3.1-Flash（`minimax-m3`、`minimax_m3`）。文生图与图像编辑通过 Qwen-Image-2.1（`qwen_image`、`qwen-image`）；音视频联合生成通过 MiniMax-H3（`minimax-h3`、`minimax_h3`）与实验性 LTX 2.5 Distilled（`ltx-2.5` 及别名），纯视频生成通过 Wan 2.1 / 2.2（`wan`、`wan2.1`、`wan2.2`）。 |
 | 推理宿主 | CLI、交互式 REPL、ASP.NET Core Web UI、Ollama 风格 API、OpenAI Chat Completions 风格 API、OpenAI Responses 风格 API，以及 Jev 类型化决策 API（`POST /v1/systemone`，由已加载的 DiffusionGemma 模型提供，状态支持文本、图像、上传文档、抽样视频帧和已配置 ASR 服务的语音转录；见 [Jev](models/jev_zh-cn.md)）。 |
 | TensorAgent 应用 | TensorAgent 支持 iOS/iPadOS，同一个项目还能构建 Mac 版（Mac Catalyst：桌面引擎库、Seatbelt 约束的进程，已实测）与 Windows 版（Windows x64 上有限的 Debug/Release 聊天、合成图像与工具检查；图像/音频/视频生成尚未验证）。在手机上它将 GGML 作为 iOS `.xcframework` 链接，并在真机上使用 `ggml_metal`。它共享与宿主无关的聊天流水线（`TensorSharp.Chat`），但通过进程内 loopback 宿主提供自己的手机版页面——iOS 既没有 ASP.NET Core 运行时包，也不能启动子进程。它支持 iPhone 与 iPad（arm64，iOS 17.0 或更高版本）。应用离开屏幕后这一轮不会丢失（应用不在前台时生成暂停，回到前台后继续）；投机解码与子智能体委派默认开启；共享提示词前缀的 checkpoint 会按模型持久化，使每次启动的第一条消息只需一次恢复而不必完整预填充（在 iPhone 17 Pro Max 上以 Qwen3.5 9B 实测：原本 54 秒的冷启动首条消息，变成 1.2 秒预热加约 0.6 秒的首条消息）；引擎的内存策略也按 iOS jetsam 实际计费的口径来设定。详见 [TensorAgent](../TensorAgent/README.md)。 |
-| 后端 | 纯 C# CPU、Direct CUDA/cuBLAS（`cuda`）、MLX Metal（`mlx`）、GGML CPU、GGML Metal、GGML CUDA、GGML Vulkan。DeepSeek V4 另有三套专属的整模型执行器——Direct CUDA、原生 ggml 与纯 C# CPU——在 GPU 执行器上通过 `--layer-split N` 按整层放置权重（`--layer-split N` 指定卡数）。DeepSeek V4.1 的服务路径是 `ggml_cuda`；`ggml_cpu` 用同一套原生计算图跑标量回退实现，`cpu` 则是纯 C# 的 V4.1 执行器，两者都是正确性与可移植性通道，而非服务通道。`cuda` 用 Direct CUDA 引擎自己的内核运行 V4.1（不经过 ggml），已有针对合成内核/槽位的测试，但没有完整检查点的数值门禁。`ggml_vulkan` / `ggml_metal` 需要 `TS_DSV41_ALLOW_NON_CUDA_GPU=1`；`mlx` 会直接拒绝该检查点，而不会把 V4.1 的权重塞进并未实现它的计算图。Wan 可运行于各 GGML 后端以及 Direct `cuda` / 纯 C# `cpu`，不支持 MLX。MiniMax-H3 有六条原生/直接 CPU、CUDA、MLX 路径。LTX 将 `ggml_cuda` / `cuda` 映射到自有 CUDA，`ggml_metal` / `mlx` 映射到 MLX，`ggml_cpu` / `cpu` 映射到 Direct CPU，拒绝 Vulkan 与多 GPU。Qwen-Image-2.1 支持 GGML 后端及完整的纯 C# `cpu` 流水线（单进程，不支持张量并行），Bonsai2 需要单设备 GGML 后端。Qwen 3.8 Flash Next 会直接拒绝 `mlx`，并指明改用 `ggml_metal`。Muse Spark 的原生整模型执行器是 `ggml_cuda` / `ggml_vulkan` 上的默认路径，完整模型测量仅在 CUDA 上完成；它的 `--tp N` 在 `ggml_cuda` 上走原生执行器，在 `ggml_vulkan` 上走逐算子路径，`TS_MUSE_SPARK_NATIVE=0` 选择逐算子路径，它的按层切分与 `--tp N` 需要 `ggml_cuda` / `ggml_vulkan`。 |
+| 后端 | 纯 C# CPU、Direct CUDA/cuBLAS（`cuda`）、MLX Metal（`mlx`）、GGML CPU、GGML Metal、GGML CUDA、GGML Vulkan。DeepSeek V4 另有三套专属的整模型执行器——Direct CUDA、原生 ggml 与纯 C# CPU——在 GPU 执行器上通过 `--layer-split N` 按整层放置权重（`--layer-split N` 指定卡数）。DeepSeek V4.1 的服务路径是 `ggml_cuda`；`ggml_cpu` 用同一套原生计算图跑标量回退实现，`cpu` 则是纯 C# 的 V4.1 执行器，两者都是正确性与可移植性通道，而非服务通道。`cuda` 用 Direct CUDA 引擎自己的内核运行 V4.1（不经过 ggml），已有针对合成内核/槽位的测试，但没有完整检查点的数值门禁。`ggml_vulkan` / `ggml_metal` 需要 `TS_DSV41_ALLOW_NON_CUDA_GPU=1`；`mlx` 会直接拒绝该检查点，而不会把 V4.1 的权重塞进并未实现它的计算图。Wan 可运行于各 GGML 后端以及 Direct `cuda` / 纯 C# `cpu`，不支持 MLX。MiniMax-H3 有六条原生/直接 CPU、CUDA、MLX 路径。LTX 将 `ggml_cuda` / `cuda` 映射到自有 CUDA，`ggml_metal` / `mlx` 映射到 MLX，`ggml_cpu` / `cpu` 映射到 Direct CPU，拒绝 Vulkan；多 GPU 仅为 `cuda` 上去噪器的 `--layer-split N` 整块阶段或 `--tp N` 张量并行切分。Qwen-Image-2.1 支持 GGML 后端及完整的纯 C# `cpu` 流水线（单进程，不支持张量并行），Bonsai2 需要单设备 GGML 后端。Qwen 3.8 Flash Next 会直接拒绝 `mlx`，并指明改用 `ggml_metal`。Muse Spark 的原生整模型执行器是 `ggml_cuda` / `ggml_vulkan` 上的默认路径，完整模型测量仅在 CUDA 上完成；它的 `--tp N` 在 `ggml_cuda` 上走原生执行器，在 `ggml_vulkan` 上走逐算子路径，`TS_MUSE_SPARK_NATIVE=0` 选择逐算子路径，它的按层切分与 `--tp N` 需要 `ggml_cuda` / `ggml_vulkan`。 |
 | 发布构建与 CI | 打标签的发布构建 Windows x64（CPU/CUDA）、Linux x64（CPU/CUDA）与 macOS arm64 的自包含 CLI/服务端归档，并打包 TensorAgent Mac（DMG/PKG/ZIP）和 Windows x64 CPU/CUDA（MSI/ZIP）。实验性 `linux-arm64-cuda13-GB10` 归档在无 GPU 的托管 ARM64 runner 中构建；历史 GB10 真机数据不验证当前代码（[构建说明](../DEVELOPMENT_zh-cn.md#gb10--dgx-spark-构建容器实验性)）。PR CI 运行 `InferenceWeb.Tests` CPU 测试、GB10 容器门禁及自托管 CUDA 的引擎对比冒烟；不运行 `TensorAgent.Tests` 或构建 MAUI 应用。独立的按需工作流检查 Windows/Linux 托管 PDF OCR。NuGet 包列表见 `eng/verify-packages.ps1`，当前打包源码包含 `TensorSharp.Knowledge`。配置了工作流不等于其已成功运行；资源和包取决于具体标签。 |
 | 多模态 | Gemma 4 图像/视频/音频；Qwen 3.5-family（含带配套投影器的 Bonsai2）、Qwen 3.8 Flash Next、GLM-5.3-Flash、Mistral 3、Nemotron-H Omni、Muse-Glimmer、Muse Spark、DiffusionGemma 图像输入；Qwen 3.8 Flash Next 的 `video_url` 视频；DeepSeek V4.1 通过视觉伴随文件支持图像与视频；Nemotron-H 只有加载了携带 Parakeet 音频塔的伴随 GGUF 时才支持音频（公开 GGUF 都不附带）；DiffusionGemma 拒绝音频与 `video_url` 视频（Web UI 上传的视频只会以逐帧普通图像的形式送入模型）；PDF（CLI `--pdf` + Web UI）。媒体*输出*：Qwen-Image-2.1（文生图、参考图编辑与遮罩局部编辑，可通过 `--lora` 加载 LoRA 插件，并对文本与参考图 token 默认启用前缀 KV 缓存）、MiniMax-H3（H.264 MP4 **外加一份 32 kHz 立体声 `.wav` 旁挂文件**，两者在同一份打包潜变量里一起生成；桌面 FFmpeg 或 Apple 应用 AVFoundation 混入音轨，`audioMuxed` 报告结果）、LTX 2.5 Distilled（文本/图像关键帧和可选 Ingredients 身份参考→视频与 48 kHz 立体声，实验性），以及 Wan 2.1 / 2.2（仅 H.264 MP4 视频，文本→视频与图像→视频）。 |
 | 连续批处理 | vLLM 风格分页 KV 缓存、默认启用的 Radix（基数树）前缀缓存（`--no-prefix-cache` / `TS_SCHED_PREFIX_CACHE=0` 关闭全部复用；`--spec` 不会关闭它），覆盖 Qwen 3.5-family、Gemma 4、GLM 5.x、Qwen 3.8 Flash Next、DeepSeek V4 / V4.1、GPT OSS、Mistral 3、Hunyuan Dense、Muse-Glimmer、Muse Spark 与 Nemotron-H，但不包括 DiffusionGemma 与媒体生成模型；共享前缀 checkpoint（所有会话共享的那段提示词末尾的状态会被克隆进每个新会话，因此新会话只需重新 prefill 自己的那条消息；适用于 GGML 上的 Gemma 4、Qwen 3.5/3.6、Qwen 3.8 Flash Next 与 Muse Spark，宿主还可通过 `IPrefixCheckpointStore` 让 Gemma 4 或 Qwen 3.5-family 的 checkpoint 跨进程重启存活）、迭代级调度器（默认启用，`--no-continuous-batching` 关闭）。分页池常驻主机内存，因此它买到的是内存效率与前缀复用，而不是随并发增长的吞吐。DeepSeek V4 / V4.1 与 GLM 5.x 在同一引擎上通过各自原生的 per-sequence slot 提供服务——压缩后的 MLA 每 token 只有一行缓存，没有可分页的布局——GLM 的批处理融合解码默认启用（设置 `TS_BATCHED_FUSED_DECODE=0` 可切回串行融合 decode；4 路并发下总吞吐 1.81 倍）。Qwen 3.8 Flash Next 出于同样的原因使用逐序列状态持有者——它的 GatedDeltaNet、PLE 与索引器状态同样没有可分页的布局。Muse Spark 的原生执行器同样基于按序列的 F16 KV slot 提供服务：decode 在这些 slot 之间批处理，同时到达的新文本提示在一张图中 prefill，完成的 slot 会移交给延续该会话的请求。 |
-| 投机解码 | Qwen 3.6、Qwen 3.8-27B、GLM 5.2 与 GLM-5.3（均内嵌于 checkpoint——GLM-5.3 的 `blk.78` NextN 块本身是完整的，但它没有自己的 LM head，因此投机在单设备或显式 `--layer-split N` 放置模式下生效，不启用张量并行）、Gemma 4（独立草稿 GGUF，通过 `--draft-model` 加载）以及 Qwen 3.8 Flash Next（独立的共享 MTP head GGUF，通过 `--draft-model` 加载，仅限 GGML 后端）的 MTP / NextN 草稿头；DeepSeek V4 的 DSpark 块级起草（仅 `cuda` / `ggml_cuda`）、DeepSeek V4.1 的实验性 `deepseek41-dspark` 草稿器（仅 `ggml_cuda` / `ggml_cpu`，训练模型已在 `ggml_cuda` 双 GPU 按层切分下通过初步文本/图像 HTTP 检查；尚不构成通用质量或吞吐验证）、Muse-Glimmer 与 Qwen 3.8-27B 的 DFlash / DFlash2 块级起草（Nemotron-H 拒绝投机解码：它的 verify 与 decode 内核结果不一致，投机输出会与普通解码不同）——这些都通过 `--draft-model` 加载独立的草稿 GGUF；此外还有一个不需要任何草稿权重的 n-gram（prompt-lookup）投机器，用 `--spec-type ngram` 选择，适用于 Qwen 3.5 家族、Gemma 4、GLM 5.x、Qwen 3.8 Flash Next 与 Muse Spark（它唯一的投机器；其原生 `--tp` 不使用投机解码）。GPT OSS、Mistral 3 与 Hunyuan Dense 没有投机路径，因此无法使用它；DeepSeek V4 / V4.1 在没有加载各自草稿器时也无法使用。每个输出 token 都取自主干的一行 logits，并由本次运行自身配置的采样器抽出，因此输出流与普通 decode 产生的完全相同。CLI 与服务端默认关闭（TensorAgent 默认开启）；内嵌草稿头在 CLI 与服务端两端均以 `--spec` 启用，而对以独立 GGUF 发布的草稿器，传入 `--draft-model` 本身即可启用投机。 |
+| 投机解码 | Qwen 3.6、Qwen 3.8-27B、GLM 5.2 与 GLM-5.3（均内嵌于 checkpoint——GLM-5.3 的 `blk.78` NextN 块本身是完整的，但它没有自己的 LM head，因此投机在单设备或显式 `--layer-split N` 放置模式下生效，不启用张量并行）、Gemma 4（独立草稿 GGUF，通过 `--draft-model` 加载）以及 Qwen 3.8 Flash Next（独立的共享 MTP head GGUF，通过 `--draft-model` 加载，仅限 GGML 后端）的 MTP / NextN 草稿头；DeepSeek V4 的 DSpark 块级起草（仅 `cuda` / `ggml_cuda`）、DeepSeek V4.1 的实验性 `deepseek41-dspark` 草稿器（仅 `ggml_cuda` / `ggml_cpu`，训练模型已在 `ggml_cuda` 双 GPU 按层切分下通过初步文本/图像 HTTP 检查；尚不构成通用质量或吞吐验证）、Muse-Glimmer 与 Qwen 3.8-27B 的 DFlash / DFlash2 块级起草——这些都通过 `--draft-model` 加载独立的草稿 GGUF；Nemotron-H 上的 Nemotron 3.5 MTP 头（主干内的 NextN 块，或通过 `--draft-model` 加载的 MTP GGUF）与公开的 Nemotron 3.5 Lightning DFlash / DSpark 块级草稿器（`--draft-model`）；GPT OSS 上公开的 gpt-oss-20b DFlash 块级草稿器（`--draft-model`）；此外还有一个不需要任何草稿权重的 n-gram（prompt-lookup）投机器，用 `--spec-type ngram` 选择，适用于 Qwen 3.5 家族、Gemma 4、GLM 5.x、Qwen 3.8 Flash Next、Nemotron-H、GPT OSS 与 Muse Spark（它唯一的投机器；其原生 `--tp` 不使用投机解码）。Mistral 3 与 Hunyuan Dense 没有投机路径，因此无法使用它；DeepSeek V4 / V4.1 在没有加载各自草稿器时也无法使用。每个输出 token 都取自主干的一行 logits，并由本次运行自身配置的采样器抽出，因此输出流与普通 decode 产生的完全相同。CLI 与服务端默认关闭（TensorAgent 默认开启）；内嵌草稿头在 CLI 与服务端两端均以 `--spec` 启用，而对以独立 GGUF 发布的草稿器，传入 `--draft-model` 本身即可启用投机。 |
 | 张量并行与按层切分 | **张量并行、按层切分与分布式推理** —— `--tp N` / `TENSORSHARP_TP_DEGREE=N` 仅选择张量并行：在每层内部把权重切分到 N 张本地 GPU。`--layer-split N` / `TENSORSHARP_LAYER_SPLIT_DEGREE=N` 为 Qwen 3.8 Flash Next、DeepSeek V4 / V4.1、GLM 5.x 与 Muse Spark 选择整层放置。两种模式互斥，不支持的请求会在启动时失败，不会改变模式或静默回到单卡。按层切分仅限本地单节点，主要增加容量。支持分布式的张量并行架构可用 `--tp-node-id` / `--tp-peers` 跨节点；GLM、Qwen 3.8 Flash Next、Muse Spark 与 Qwen-Image 的 TP 仍仅限本地。Qwen 3.8 Flash Next 在 `ggml_cuda` 上切分路由/共享 FFN，并复制注意力/GDN/PLE；UD-Q2_K_XL 量化仍需按层切分。TP 实测不构成提速结论，见[卡片](models/qwen38-flash-next_zh-cn.md#多-gpu)。Muse Spark 在 `ggml_cuda` 上的 `--tp N` 通过上游 ggml 的 meta 后端运行其原生执行器；在十块 A40 上，它的 decode 为 llama.cpp `-sm tensor` 的 1.40 倍（[报告](perf/muse-spark-vs-llama-cpp.md)，英文）。默认单设备。DeepSeek V4.1 的实验性 routed-MoE TP（`--tp N`）不实现注意力 TP 或跨节点执行。→ [多 GPU 模式](../USAGE_zh-cn.md#张量并行与分布式推理) |
 | Agent Skills | 17 个内置包，iOS 静态允许 15 个。原生 `find-skills` 搜索/检查/安装需要联网与同请求固定提交检查，安装还需可写注册目录；市场真实模型样本完整任务 3/4 通过，不是通用兼容证明。见[指南](agent_skills.md)。技能目录来自 `--skills-dir` / `TS_SKILLS_DIR`；两者都未设置时，来自从工作目录向上直到 Git 根目录之间所有已存在的 `.agents/skills` 目录（由近及远），然后是二进制旁的 `skills` 目录。服务端上该目录同时是 `POST /api/skills` 的运行期安装目录：它总是最先扫描（排在 `.agents/skills` 根目录之前，即使指定了 `--skills-dir` / `TS_SKILLS_DIR` 也会保留），同名技能以它为准；CLI 没有安装目录。在 `/v1/chat/completions`、`/v1/responses`、`/api/chat/ollama`（Ollama）与 `/api/chat`（Web UI）上用 `"skills": [...]` 按请求选中，CLI 上用 `--skill`。支持完整工具闭环的家族（包括 Qwen 3.8 Flash Next，`qwen4exp`）只接收元数据，并通过进程内应答的 `skills_list` / `skills_read` 激活说明；调用方自己的工具仍照常回传。脚本执行（`skills_run`）默认关闭，需传入 `--skills-allow-exec`；`.sh` 脚本用 `bash` 运行。Mistral 3 以及没有可解析工具协议的家族改为内联选中技能正文，且不提供技能 / 代码工具。Playwright 浏览器技能（`TensorAgent/skills/playwright`）通过 `skills_run` 驱动浏览器，而不是屏幕或鼠标工具；它需要 Node.js/npm（宿主已安装的，或在开启联网后由智能体装进会话的 `$HOME/.local/bin`），并显式打开脚本、联网与装包开关，macOS arm64 上有模型驱动的流程验证，另有 Windows 原生运行时的合成登录/会话和有窗口浏览器检查；Windows 检查不构成模型驱动任务完成的验证；TensorAgent 的 iOS 应用包不包含它，因为在 iOS 上无法运行（[指南](playwright_agent.md)）。 |
 | 智能体代码工作 | 可选的 `--code-exec` 在同一个有界“模型→工具”循环里提供 `read_file`、原子 `apply_patch`（修改已有文件一律用它）、用于新建文件的 `write_file`（遇到已存在的路径会拒绝，除非模型传入未声明的 `overwrite: true`）与 `shell`。Web UI / CLI 聊天保留会话工作区；每个 OpenAI / Ollama 请求只在内部修复轮次间保留一个私有工作区，响应后删除。生成文件可作为产物下载。“模型→工具”循环在进程内由同一个已加载模型驱动，而在 CLI 与服务端上，shell 命令与技能脚本以子进程运行（隔离方式见“沙箱与权限”一行）；子智能体（见下一行）是唯一的委派方式，也没有逐命令审批工作流。 |

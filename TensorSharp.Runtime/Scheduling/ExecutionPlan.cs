@@ -32,13 +32,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// text sequences on the batched paged path.</summary>
         MixedMultimodalSplit,
 
-        /// <summary>N=1 fast path: a solo sequence served through the model's
-        /// fused single-graph Forward against the linear KV cache.</summary>
-        SingleSequenceFused,
-
         /// <summary>vLLM-style batched paged attention (ForwardBatch).
-        /// Declinable: linear→paged migration failure or a model
-        /// NotSupportedException falls through to the next candidate.</summary>
+        /// Declinable: a sequence whose K/V lives only in the linear cache, or a
+        /// model NotSupportedException, falls through to the next candidate.</summary>
         BatchedPaged,
 
         /// <summary>Per-sequence forward with KV-state ownership swap — the
@@ -99,8 +95,9 @@ namespace TensorSharp.Runtime.Scheduling
 
     /// <summary>A path that was considered but not selected, with the reason —
     /// makes "why did the engine not take the fast path?" a logged fact
-    /// instead of archaeology.</summary>
-    public sealed record ExecutionPathRejection(ExecutionPathKind Path, string Reason)
+    /// instead of archaeology. <paramref name="Code"/> is a stable short form for
+    /// telemetry (for the speculative path, a <see cref="SpeculationDeclineReason"/>).</summary>
+    public sealed record ExecutionPathRejection(ExecutionPathKind Path, string Reason, string? Code = null)
     {
         public override string ToString() => $"{Path}: {Reason}";
     }
@@ -160,5 +157,35 @@ namespace TensorSharp.Runtime.Scheduling
             }
             return sb.ToString();
         }
+    }
+
+    /// <summary>The state route a request's state is stored and read on (<see cref="ExecutionPlanner.PlanAdmission"/>).</summary>
+    public enum AdmissionRoute
+    {
+        /// <summary>The model's single primary cache (the per-sequence path with ownership swaps).</summary>
+        Primary = 0,
+        /// <summary>The request's own slot or holder (the unified or per-sequence fused path).</summary>
+        Slots = 1,
+    }
+
+    /// <summary>
+    /// Where a request's state is stored and which reused states it can resume (<see cref="ExecutionPlanner.PlanAdmission"/>).
+    /// </summary>
+    /// <param name="Route">The route its state is stored on.</param>
+    /// <param name="BatchedPagedOnMiss">On a primary route, a request no reuse serves may plan its prefix on the batched paged
+    /// route instead (its pages are read where they are).</param>
+    /// <param name="BatchedPagedTakesMedia">That re-plan also takes a request with media.</param>
+    /// <param name="PagedEndStatesReadable">A paged end state (pages the batched forward reads) can be resumed.</param>
+    /// <param name="SlotEndStatesReadable">A slot or holder end state (a retained or materialized request state) can be
+    /// resumed.</param>
+    public sealed record AdmissionPlan(AdmissionRoute Route, bool BatchedPagedOnMiss, bool BatchedPagedTakesMedia,
+        bool PagedEndStatesReadable, bool SlotEndStatesReadable)
+    {
+        /// <summary>Whether a request with <paramref name="hasMedia"/> may re-plan on the batched paged route on a miss.</summary>
+        public bool ReplansOnBatchedPaged(bool hasMedia) => BatchedPagedOnMiss && (!hasMedia || BatchedPagedTakesMedia);
+
+        /// <summary>Whether end states of the kind the prefix cache keeps (<paramref name="pagedEndStates"/>: paged ones, else
+        /// slot or holder ones) can be resumed on this plan.</summary>
+        public bool EndStatesReadable(bool pagedEndStates) => pagedEndStates ? PagedEndStatesReadable : SlotEndStatesReadable;
     }
 }

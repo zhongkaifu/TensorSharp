@@ -83,7 +83,11 @@ namespace TensorSharp.Models.Lora
         // Per applied weight, the serial of the last forward that applied it (forward audit).
         private long[] _stamps = Array.Empty<long>();
 
-        private sealed record Factors(Tensor AT, Tensor BT, int Index);
+        // Stored as A [rank, in] and B [out, rank], the layout a graph's product reads as is (and PEFT's own): a graph adds
+        // B (A x) with no per-step transpose copies; the eager hook reads them through transposed views.
+        private sealed record Factors(Tensor A, Tensor B, int Index);
+
+        private static long s_serials;
 
         private TextLoraBinding(TextLoraAdapter adapter, string? modelRefusal,
             IReadOnlyList<string> applied, IReadOnlyList<TextLoraRejection> rejected,
@@ -98,6 +102,10 @@ namespace TensorSharp.Models.Lora
         }
 
         public TextLoraAdapter Adapter { get; }
+
+        /// <summary>Unique to this binding (an adapter loaded again under its name binds anew): a model keys the steps it
+        /// keeps to run again without a trace by it.</summary>
+        internal long Serial { get; } = System.Threading.Interlocked.Increment(ref s_serials);
 
         /// <summary>Why the model cannot apply this adapter at all (mode, backend, family or
         /// architecture), or null.</summary>
@@ -308,11 +316,11 @@ namespace TensorSharp.Models.Lora
                 foreach (string weight in AppliedWeights)
                 {
                     var (at, bt, inDim, rank, outDim) = Compose(_plan[weight]);
-                    Tensor atTensor = createFloat(at, inDim, rank);
-                    Tensor btTensor;
-                    try { btTensor = createFloat(bt, rank, outDim); }
-                    catch { atTensor.Dispose(); throw; }
-                    factors[weight] = new Factors(atTensor, btTensor, factors.Count);
+                    Tensor aTensor = createFloat(Transposed(at, inDim, rank), rank, inDim);
+                    Tensor bTensor;
+                    try { bTensor = createFloat(Transposed(bt, rank, outDim), outDim, rank); }
+                    catch { aTensor.Dispose(); throw; }
+                    factors[weight] = new Factors(aTensor, bTensor, factors.Count);
                 }
             }
             catch
@@ -354,12 +362,23 @@ namespace TensorSharp.Models.Lora
             return (at, bt, inDim, rank, outDim);
         }
 
-        /// <summary>The factors for <paramref name="weightName"/>, when the adapter applies to it.</summary>
-        internal bool TryGetFactors(string weightName, out (Tensor AT, Tensor BT) factors)
+        /// <summary>A row-major <paramref name="rows"/> x <paramref name="cols"/> matrix transposed.</summary>
+        private static float[] Transposed(float[] m, long rows, long cols)
+        {
+            var t = new float[m.Length];
+            for (long r = 0; r < rows; r++)
+                for (long c = 0; c < cols; c++)
+                    t[c * rows + r] = m[r * cols + c];
+            return t;
+        }
+
+        /// <summary>The factors for <paramref name="weightName"/> (A [rank, in], B [out, rank]), when the adapter applies to
+        /// it.</summary>
+        internal bool TryGetFactors(string weightName, out (Tensor A, Tensor B) factors)
         {
             if (_factors != null && _factors.TryGetValue(weightName, out var f))
             {
-                factors = (f.AT, f.BT);
+                factors = (f.A, f.B);
                 return true;
             }
             factors = default;
@@ -370,16 +389,35 @@ namespace TensorSharp.Models.Lora
         /// <see cref="TryGetFactors"/> for the forward, recording that forward
         /// <paramref name="forwardSerial"/> applied the weight (see <see cref="FindUnapplied"/>).
         /// </summary>
-        internal bool TryApplyFactors(string weightName, long forwardSerial, out (Tensor AT, Tensor BT) factors)
+        internal bool TryApplyFactors(string weightName, long forwardSerial, out (Tensor A, Tensor B) factors)
         {
             if (_factors != null && _factors.TryGetValue(weightName, out var f))
             {
                 _stamps[f.Index] = forwardSerial;
-                factors = (f.AT, f.BT);
+                factors = (f.A, f.B);
                 return true;
             }
             factors = default;
             return false;
+        }
+
+        /// <summary>The applied weights forward <paramref name="forwardSerial"/> stamped (their indices): what a step
+        /// kept from that forward's trace applies each time it runs again (<see cref="Restamp"/>).</summary>
+        internal int[] StampedIn(long forwardSerial)
+        {
+            var stamped = new List<int>();
+            for (int i = 0; i < _stamps.Length; i++)
+                if (_stamps[i] == forwardSerial)
+                    stamped.Add(i);
+            return stamped.ToArray();
+        }
+
+        /// <summary>Stamp the weights <paramref name="indices"/> (<see cref="StampedIn"/>) as applied by forward
+        /// <paramref name="forwardSerial"/>: a kept step that ran again without a trace applied them.</summary>
+        internal void Restamp(int[] indices, long forwardSerial)
+        {
+            foreach (int i in indices)
+                _stamps[i] = forwardSerial;
         }
 
         /// <summary>
@@ -428,8 +466,24 @@ namespace TensorSharp.Models.Lora
         {
             foreach (var f in factors.Values)
             {
-                f.AT.Dispose();
-                f.BT.Dispose();
+                ForgetDeviceCopy(f.A);
+                ForgetDeviceCopy(f.B);
+                f.A.Dispose();
+                f.B.Dispose();
+            }
+        }
+
+        /// <summary>A graph that applied the factors bound their host bytes (GGML keeps a device copy keyed by the address): drop
+        /// it, so a later tensor at the same address is not read through it. Nothing where the native library is absent.</summary>
+        private static void ForgetDeviceCopy(Tensor t)
+        {
+            if (t.Storage is not (TensorSharp.Cpu.CpuStorage or TensorSharp.GGML.GgmlStorage)) return;
+            try
+            {
+                TensorSharp.GGML.GgmlBasicOps.InvalidateTensorHostBuffer(t);
+            }
+            catch (DllNotFoundException)
+            {
             }
         }
     }

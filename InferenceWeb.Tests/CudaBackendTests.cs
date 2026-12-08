@@ -43,6 +43,48 @@ public class CudaBackendTests
         }, tensor.GetElementsAsFloat(16));
     }
 
+    [CudaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CudaTokenEmbeddingReadsCurrentRowsWithoutInvalidatingTheDeviceWeight(bool bf16)
+    {
+        using var model = new EmbeddingCheckoutProbe(bf16);
+        using Tensor rows = model.Lookup([2, 0, 2]);
+        if (model.Weight != null)
+            Assert.False(((CudaStorage)model.Weight.Storage).IsHostDirty);
+
+        // Consume the new host rows on-device, as the tensor executor does in prefill.
+        Ops.Mul(rows, rows, 3f);
+        Assert.Equal(new float[] { 60, 66, 72, 78, 0, 6, 12, 18, 60, 66, 72, 78 }, rows.GetElementsAsFloat(12));
+    }
+
+    private sealed class EmbeddingCheckoutProbe : ModelBase
+    {
+        public EmbeddingCheckoutProbe(bool bf16) : base(Path.Combine(Path.GetTempPath(), "tensor-embedding-probe.gguf"),
+            BackendType.Cuda, openGguf: false)
+        {
+            Config = new ModelConfig { Architecture = "embedding-probe", HiddenSize = 4, VocabSize = 3 };
+            if (bf16)
+            {
+                float[] values = [0, 2, 4, 6, 8, 10, 12, 14, 20, 22, 24, 26];
+                ushort[] bits = values.Select(value => (ushort)(BitConverter.SingleToUInt32Bits(value) >> 16)).ToArray();
+                _quantWeights["token_embd.weight"] = new QuantizedWeight(MemoryMarshal.AsBytes(bits.AsSpan()).ToArray(),
+                    (int)GgmlTensorType.BF16, Config.HiddenSize, Config.VocabSize);
+            }
+            else
+            {
+                Weight = Tensor.FromArray(_allocator, new float[,] { { 0, 1, 2, 3 }, { 4, 5, 6, 7 }, { 10, 11, 12, 13 } });
+                _weights["token_embd.weight"] = Weight;
+                Ops.Mul(Weight, Weight, 2f);
+            }
+        }
+
+        public Tensor Weight { get; }
+        public Tensor Lookup(int[] tokens) => Embedding(tokens);
+        protected override float[] ForwardCore(int[] tokens) => throw new NotSupportedException();
+        protected override void ResetKVCacheCore() { }
+    }
+
     /// <summary>
     /// A device copy into part of a storage whose host copy holds the newest writes (set from the host after the device's
     /// own -1s) keeps those writes outside the copied range: a contiguous row (the driver copy), a column of short rows (the
@@ -3813,80 +3855,6 @@ public class CudaBackendTests
     }
 
     [CudaFact]
-    public void CudaGqaPrefillAttentionWithSinks_ReadsStridedKvCache()
-    {
-        const int numQHeads = 4;
-        const int numKVHeads = 2;
-        const int seqLen = 3;
-        const int kvLen = 5;
-        const int cacheSize = 7;
-        const int headDim = 5;
-        const int maskStart = kvLen - seqLen;
-        const int windowSize = 4;
-        const float scale = 0.73f;
-
-        float[,,] q = new float[numQHeads, seqLen, headDim];
-        float[,,] k = new float[numKVHeads, kvLen, headDim];
-        float[,,] v = new float[numKVHeads, kvLen, headDim];
-
-        for (int h = 0; h < numQHeads; h++)
-            for (int t = 0; t < seqLen; t++)
-                for (int d = 0; d < headDim; d++)
-                    q[h, t, d] = MathF.Sin((h + 1) * (t + 2) * (d + 3) * 0.037f);
-
-        for (int h = 0; h < numKVHeads; h++)
-        {
-            for (int t = 0; t < kvLen; t++)
-            {
-                for (int d = 0; d < headDim; d++)
-                {
-                    k[h, t, d] = MathF.Cos((h + 2) * (t + 1) * (d + 1) * 0.041f);
-                    v[h, t, d] = MathF.Sin((h + 3) * (t + 2) * (d + 1) * 0.029f) * 0.5f;
-                }
-            }
-        }
-
-        float[] sinkValues = { 0.15f, -0.2f, 0.35f, -0.05f };
-
-        using var allocator = new CudaAllocator();
-        using var qTensor = Tensor.FromArray(allocator, q);
-        using var kActive = Tensor.FromArray(allocator, k);
-        using var vActive = Tensor.FromArray(allocator, v);
-        using var sinks = Tensor.FromArray(allocator, sinkValues);
-
-        using var kCacheF32 = new Tensor(allocator, DType.Float32, numKVHeads, cacheSize, headDim);
-        using var vCacheF32 = new Tensor(allocator, DType.Float32, numKVHeads, cacheSize, headDim);
-        Ops.Fill(kCacheF32, -9f);
-        Ops.Fill(vCacheF32, -9f);
-        Assert.True(CudaFusedOps.TryCopyHeadFirstToCache(kCacheF32, kActive, 0, kvLen, cacheSize, circular: false));
-        Assert.True(CudaFusedOps.TryCopyHeadFirstToCache(vCacheF32, vActive, 0, kvLen, cacheSize, circular: false));
-
-        float[] expected = GqaPrefillAttentionReference(
-            q, k, v, numQHeads, numKVHeads, seqLen, kvLen, headDim, maskStart, windowSize, scale, sinkValues);
-
-        using var actualF32 = new Tensor(allocator, DType.Float32, seqLen, numQHeads * headDim);
-        Assert.True(CudaFusedOps.TryGqaPrefillAttentionWithSinks(
-            actualF32, qTensor, kCacheF32, vCacheF32, sinks,
-            numQHeads, numKVHeads, headDim,
-            seqLen, kvLen, cacheSize,
-            maskStart, windowSize, scale));
-        AssertClose(expected, actualF32.GetElementsAsFloat(seqLen * numQHeads * headDim), 1e-5f);
-
-        using var kCacheF16 = new Tensor(allocator, DType.Float16, numKVHeads, cacheSize, headDim);
-        using var vCacheF16 = new Tensor(allocator, DType.Float16, numKVHeads, cacheSize, headDim);
-        Assert.True(CudaFusedOps.TryCopyHeadFirstToCache(kCacheF16, kActive, 0, kvLen, cacheSize, circular: false));
-        Assert.True(CudaFusedOps.TryCopyHeadFirstToCache(vCacheF16, vActive, 0, kvLen, cacheSize, circular: false));
-
-        using var actualF16 = new Tensor(allocator, DType.Float32, seqLen, numQHeads * headDim);
-        Assert.True(CudaFusedOps.TryGqaPrefillAttentionWithSinks(
-            actualF16, qTensor, kCacheF16, vCacheF16, sinks,
-            numQHeads, numKVHeads, headDim,
-            seqLen, kvLen, cacheSize,
-            maskStart, windowSize, scale));
-        AssertClose(expected, actualF16.GetElementsAsFloat(seqLen * numQHeads * headDim), 2e-3f);
-    }
-
-    [CudaFact]
     public void CudaFusedLayoutOps_MatchReference()
     {
         using var allocator = new CudaAllocator();
@@ -4051,92 +4019,6 @@ public class CudaBackendTests
     }
 
     [CudaFact]
-    public void CudaGqaDecodeAttentionWithSinks_ReadsFloat16KvCache()
-    {
-        const int numQHeads = 4;
-        const int numKVHeads = 2;
-        const int headDim = 3;
-        const int cacheSize = 6;
-        const int attendStart = 1;
-        const int attendLen = 5;
-        const float scale = 0.73f;
-
-        using var allocator = new CudaAllocator();
-        using var q = new Tensor(allocator, DType.Float32, 1, numQHeads * headDim);
-        using var kF32 = new Tensor(allocator, DType.Float32, numKVHeads, cacheSize, headDim);
-        using var vF32 = new Tensor(allocator, DType.Float32, numKVHeads, cacheSize, headDim);
-        FillSinusoidal(q, 0.07f);
-        FillSinusoidal(kF32, 0.11f);
-        FillSinusoidal(vF32, -0.13f);
-
-        using var kF16 = new Tensor(allocator, DType.Float16, numKVHeads, cacheSize, headDim);
-        using var vF16 = new Tensor(allocator, DType.Float16, numKVHeads, cacheSize, headDim);
-        Assert.True(CudaFusedOps.TryCopyHeadFirstToCache(kF16, kF32, 0, cacheSize, cacheSize, circular: false));
-        Assert.True(CudaFusedOps.TryCopyHeadFirstToCache(vF16, vF32, 0, cacheSize, cacheSize, circular: false));
-
-        float[] sinkValues = { 0.15f, -0.2f, 0.35f, -0.05f };
-        using var sinks = Tensor.FromArray(allocator, sinkValues);
-        using var actual = new Tensor(allocator, DType.Float32, 1, numQHeads * headDim);
-        Assert.True(CudaFusedOps.TryGqaDecodeAttentionWithSinks(
-            actual, q, kF16, vF16, sinks, numQHeads, numKVHeads, headDim,
-            attendStart, attendLen, cacheSize, circular: false, scale));
-
-        float[] expected = GqaDecodeAttentionReference(
-            q.GetElementsAsFloat(numQHeads * headDim),
-            kF32.GetElementsAsFloat(numKVHeads * cacheSize * headDim),
-            vF32.GetElementsAsFloat(numKVHeads * cacheSize * headDim),
-            numQHeads, numKVHeads, headDim, attendStart, attendLen, cacheSize,
-            circular: false, scale, sinkValues);
-        AssertClose(expected, actual.GetElementsAsFloat(numQHeads * headDim), 2e-3f);
-    }
-
-    [CudaFact]
-    public void CudaGqaDecodeAttentionWithSinks_PartitionedMatchesReference()
-    {
-        const int numQHeads = 4;
-        const int numKVHeads = 2;
-        const int headDim = 16;
-        const int cacheSize = 2350;
-        const int attendStart = 29;
-        const int attendLen = 2305;
-        const float scale = 0.21f;
-
-        using var allocator = new CudaAllocator();
-        using var q = new Tensor(allocator, DType.Float32, 1, numQHeads * headDim);
-        using var kF32 = new Tensor(allocator, DType.Float32, numKVHeads, cacheSize, headDim);
-        using var vF32 = new Tensor(allocator, DType.Float32, numKVHeads, cacheSize, headDim);
-        FillSinusoidal(q, 0.07f);
-        FillSinusoidal(kF32, 0.011f);
-        FillSinusoidal(vF32, -0.013f);
-
-        float[] sinkValues = { 0.08f, -0.17f, 0.29f, -0.04f };
-        using var sinks = Tensor.FromArray(allocator, sinkValues);
-        float[] expected = GqaDecodeAttentionReference(
-            q.GetElementsAsFloat(numQHeads * headDim),
-            kF32.GetElementsAsFloat(numKVHeads * cacheSize * headDim),
-            vF32.GetElementsAsFloat(numKVHeads * cacheSize * headDim),
-            numQHeads, numKVHeads, headDim, attendStart, attendLen, cacheSize,
-            circular: false, scale, sinkValues);
-
-        using var actualF32 = new Tensor(allocator, DType.Float32, 1, numQHeads * headDim);
-        Assert.True(CudaFusedOps.TryGqaDecodeAttentionWithSinks(
-            actualF32, q, kF32, vF32, sinks, numQHeads, numKVHeads, headDim,
-            attendStart, attendLen, cacheSize, circular: false, scale));
-        AssertClose(expected, actualF32.GetElementsAsFloat(numQHeads * headDim), 1e-5f);
-
-        using var kF16 = new Tensor(allocator, DType.Float16, numKVHeads, cacheSize, headDim);
-        using var vF16 = new Tensor(allocator, DType.Float16, numKVHeads, cacheSize, headDim);
-        Assert.True(CudaFusedOps.TryCopyHeadFirstToCache(kF16, kF32, 0, cacheSize, cacheSize, circular: false));
-        Assert.True(CudaFusedOps.TryCopyHeadFirstToCache(vF16, vF32, 0, cacheSize, cacheSize, circular: false));
-
-        using var actualF16 = new Tensor(allocator, DType.Float32, 1, numQHeads * headDim);
-        Assert.True(CudaFusedOps.TryGqaDecodeAttentionWithSinks(
-            actualF16, q, kF16, vF16, sinks, numQHeads, numKVHeads, headDim,
-            attendStart, attendLen, cacheSize, circular: false, scale));
-        AssertClose(expected, actualF16.GetElementsAsFloat(numQHeads * headDim), 2e-3f);
-    }
-
-    [CudaFact]
     public void CudaFusedCacheOps_MatchReference()
     {
         using var allocator = new CudaAllocator();
@@ -4278,58 +4160,6 @@ public class CudaBackendTests
             1.5f, -3f, 4.5f, 2f, -2.5f,
             0f, -0.25f, 0.25f, 0.5f, 6f,
         }, matrix.GetElementsAsFloat(10), 1e-6f);
-
-        const float alpha = 1.702f;
-        const float limit = 2.0f;
-        float[] gateUpValues = { -3f, 0.5f, 3f, 1f, -4f, 0.25f, 1.25f, -0.75f, 0.1f, 2f, 3f, -5f };
-        using var gateUp = Tensor.FromArray(allocator, new float[,]
-        {
-            { gateUpValues[0], gateUpValues[1], gateUpValues[2], gateUpValues[3], gateUpValues[4], gateUpValues[5] },
-            { gateUpValues[6], gateUpValues[7], gateUpValues[8], gateUpValues[9], gateUpValues[10], gateUpValues[11] },
-        });
-        using var activated = new Tensor(allocator, DType.Float32, 2, 3);
-        Assert.True(CudaFusedOps.TrySwiGluOaiSplit(activated, gateUp, 3, alpha, limit));
-
-        float[] expected = new float[6];
-        for (int row = 0; row < 2; row++)
-        {
-            for (int col = 0; col < 3; col++)
-            {
-                float x = MathF.Min(gateUpValues[row * 6 + col], limit);
-                float y = MathF.Min(MathF.Max(gateUpValues[row * 6 + 3 + col], -limit), limit);
-                float sig = 1.0f / (1.0f + MathF.Exp(-alpha * x));
-                expected[row * 3 + col] = x * sig * (y + 1.0f);
-            }
-        }
-
-        AssertClose(expected, activated.GetElementsAsFloat(6), 1e-5f);
-    }
-
-    [CudaFact]
-    public void CudaAttentionSoftmaxWithSinksAndWindow_MatchesReference()
-    {
-        const int heads = 2;
-        const int seqLen = 3;
-        const int kvLen = 6;
-        const int maskStart = 3;
-        const int windowSize = 3;
-        const float scale = 0.5f;
-
-        float[,,] scores = new float[heads, seqLen, kvLen];
-        for (int h = 0; h < heads; h++)
-            for (int q = 0; q < seqLen; q++)
-                for (int k = 0; k < kvLen; k++)
-                    scores[h, q, k] = MathF.Sin((h + 1) * (q + 2) * (k + 3) * 0.11f);
-
-        float[] sinksHost = { 0.25f, -0.35f };
-        using var allocator = new CudaAllocator();
-        using var scoreTensor = Tensor.FromArray(allocator, scores);
-        using var sinks = Tensor.FromArray(allocator, sinksHost);
-        Assert.True(CudaFusedOps.TryAttentionSoftmaxWithSinks(
-            scoreTensor, sinks, heads, seqLen, kvLen, maskStart, windowSize, scale));
-
-        float[] expected = AttentionSoftmaxWithSinksReference(scores, sinksHost, heads, seqLen, kvLen, maskStart, windowSize, scale);
-        AssertClose(expected, scoreTensor.GetElementsAsFloat(heads * seqLen * kvLen), 1e-6f);
     }
 
     private static float[] SoftmaxRow(params float[] values)
@@ -5037,55 +4867,6 @@ public class CudaBackendTests
 
         return result;
     }
-
-    private static float[] AttentionSoftmaxWithSinksReference(
-        float[,,] scores,
-        float[] sinks,
-        int heads,
-        int seqLen,
-        int kvLen,
-        int maskStart,
-        int windowSize,
-        float scale)
-    {
-        float[] result = new float[heads * seqLen * kvLen];
-        for (int h = 0; h < heads; h++)
-        {
-            for (int q = 0; q < seqLen; q++)
-            {
-                int visible = maskStart + q;
-                int minVisible = windowSize > 0 ? Math.Max(0, visible - windowSize + 1) : 0;
-                float max = sinks != null ? sinks[h] : float.NegativeInfinity;
-                for (int k = 0; k < kvLen; k++)
-                {
-                    if (k <= visible && k >= minVisible)
-                        max = MathF.Max(max, scores[h, q, k] * scale);
-                }
-
-                float sum = sinks != null ? MathF.Exp(sinks[h] - max) : 0;
-                for (int k = 0; k < kvLen; k++)
-                {
-                    int offset = (h * seqLen + q) * kvLen + k;
-                    if (k <= visible && k >= minVisible)
-                    {
-                        float p = MathF.Exp(scores[h, q, k] * scale - max);
-                        result[offset] = p;
-                        sum += p;
-                    }
-                    else
-                    {
-                        result[offset] = 0;
-                    }
-                }
-
-                for (int k = 0; k < kvLen; k++)
-                    result[(h * seqLen + q) * kvLen + k] /= sum;
-            }
-        }
-
-        return result;
-    }
-
     private static float[,] CreateQuantInput()
     {
         var input = new float[2, 32];

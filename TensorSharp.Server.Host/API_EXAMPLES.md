@@ -115,7 +115,7 @@ imports, collection rename, filters and safe previews.
 | Agentic code execution | `--code-exec` adds the in-process `shell`, `read_file`, `write_file`, and `apply_patch` tools on tool-capable model families. Web UI keeps one workspace per chat session; each OpenAI/Ollama HTTP request gets a private workspace across its internal rounds and the server deletes it after the response. Network and package installation are separate, off-by-default permissions. |
 | Sub-agents | On by default on `/v1/chat/completions`, `/v1/responses`, `/api/chat/ollama` and Web UI `/api/chat` for families that render tool declarations and have a tool parser (not Mistral 3, Hunyuan Dense or DiffusionGemma). The model may call `spawn_agent`, `wait_agent`, `send_input`, `close_agent` and `list_agents`; the server runs the children in process on the same loaded model; `explorer` and `reviewer` children are read-only, and a `worker` gets the parent's mutable tools only when the server starts with `--agents-allow-worker-tools`. `--no-multi-agent` disables delegation for the server and `"multi_agent": false` for one request. See [Sub-agents](#sub-agents-multi_agent). |
 | Agent clients with their own tools | A request that declares `tools`, or whose messages already hold tool calls and tool results, belongs to a client that runs its own tool loop (pi, Codex, opencode). It gets none of the server's tools (skills catalog, skill tools, code-execution tools, sub-agent tools) unless it asks: `"skills": [...]` or `"skills_discovery": true` for skills (and, with `--code-exec`, the code tools), `"multi_agent": true` for delegation. Knowledge collections the request names still apply. The Web UI is unchanged. See [Agent clients that run their own tools](#agent-clients-that-run-their-own-tools-pi-codex-opencode). |
-| Text-LoRA adapters | Loaded from `--loras-dir` only (every top-level adapter at startup, more through `POST /v1/loras`; 403 without the directory), at most 32 at once, and chosen per request with `"lora"` on `/v1/chat/completions` and `/v1/responses` (`nemotron_h`, `mistral3`, `hunyuan-dense` on one device; anything else is a 400). See [Text-model LoRA adapters](#text-model-lora-adapters-lora-v1loras). |
+| Text-LoRA adapters | Loaded from `--loras-dir` only (every top-level adapter at startup, more through `POST /v1/loras`; 403 without the directory), at most 32 at once, and chosen per request with `"lora"` on `/v1/chat/completions` and `/v1/responses` (`nemotron_h`, `mistral3`, `hunyuan-dense`, `qwen35` / `qwen35moe` on one device; anything else is a 400). See [Text-model LoRA adapters](#text-model-lora-adapters-lora-v1loras). |
 | Structured outputs | OpenAI `response_format` supports `text`, `json_object`, and `json_schema`, which `/v1/chat/completions` enforces with a JSON grammar during decoding; `response_format` (`json_object` / `json_schema`) cannot be combined with `tools`, and combines with `think` only on families that declare where reasoning ends (GPT-OSS, DeepSeek V4.1, Qwen 3.8 Flash Next, GLM-5.3-Flash, Gemma 4, Nemotron-H, Muse-Glimmer, Muse Spark) |
 
 > **Network safety:** the server listens on `0.0.0.0:5000` and has no API-key
@@ -1382,11 +1382,15 @@ input, `TS_JEV_MAX_CANVAS` chunking and validation.
 A loaded text-LoRA adapter is chosen per request with `"lora": "<name>"` on
 `/v1/chat/completions` or `/v1/responses`. It applies to that request only;
 omitted, `null` or `"none"` is the base model. Only the `nemotron_h`,
-`mistral3` and `hunyuan-dense` families on a single device apply adapters, with
+`mistral3`, `hunyuan-dense` and `qwen35` / `qwen35moe` (Qwen 3.5, 3.6 and 3.8)
+families on a single device apply adapters, with
 the `cpu`, `ggml_cpu`, `ggml_cuda` or `cuda` backend (Nemotron on every
 projection outside the routed experts: Mamba2 `ssm_in`/`ssm_out`, attention
 q/k/v/output, dense `ffn_up`/`ffn_down`, the shared experts, the latent
-`ffn_latent_down`/`ffn_latent_up`, the router and the LM head). Any other model,
+`ffn_latent_down`/`ffn_latent_up`, the router and the LM head; Qwen on the
+full-attention layers' q/k/v/output, the dense `ffn_gate`/`ffn_up`/`ffn_down`
+and an untied LM head, not on the Gated DeltaNet layers' projections or the
+experts). Any other model,
 backend or multi-GPU mode, an unknown name, or an adapter with a module the
 loaded model cannot apply (such as a routed expert, `*_exps`) gets a 400 before
 any streamed output; an adapter is never applied in part.
@@ -2013,6 +2017,34 @@ curl -X POST http://localhost:5000/api/image-edit \
   (`<Picture 1>`'s exact size), or `<Picture 1>`'s aspect ratio at `targetArea` (the
   default 2048×2048 area). A size under 2048×2048 is sampled on a 2048×2048-area canvas of
   the same aspect and resized back, as MiniMax's pipeline does.
+- `referenceFloor` (opt-in, 256–1024): the short side below which the pictures are scaled
+  up before the encoders read them (unset: 1024, MiniMax's own). A smaller picture keeps
+  its own size down to the floor, which makes an edit with small reference photos much
+  faster at some risk to the result; 512 is the tested value. `/api/models` reports the
+  values a model takes as `image.referenceFloor` (`{ "min": 256, "max": 1024 }`, or null for a
+  model that takes none, which refuses the field with 400). See
+  [docs/models/minimax-h3-image.md](../docs/models/minimax-h3-image.md#reference-floor-opt-in).
+- `reuseReferenceKv` (opt-in, approximate, `true`/`false`): the pictures' attention keys and
+  values are computed at the first step only, and every later step computes only the
+  prompt's and the new picture's rows against them; a later step costs about its share of
+  the rows, at some risk to the result. The kept keys and values take about 1 MB of device
+  memory a reference row; an edit they do not fit runs without the reuse and logs why.
+  `/api/models` reports `image.reuseReferenceKv` (true where the loaded model and its
+  backend take it: ggml_cuda, ggml_metal or ggml_cpu on one device); elsewhere the field is
+  refused with 400, as on `/api/image-generate`. See
+  [docs/models/minimax-h3-image.md](../docs/models/minimax-h3-image.md#reference-kv-reuse-opt-in-approximate).
+- `reuseTextEncoderKv` (opt-in, approximate, `true`/`false`): the server keeps the text
+  encoder's keys and values for the picture rows of its last edits, and an edit that
+  presents the same pictures (or the same first pictures) computes only its prompt's rows
+  against them. On `ggml_metal` that runs without the field wherever the kept rows give a
+  fresh encode's bits (the conditioning and the picture are byte for byte the same); the
+  field also reuses the rows that do not. On `ggml_cuda` and `ggml_cpu` no kept row is
+  exact, so only an edit that sends the field reuses them (and keeps its own). The kept
+  rows are host memory (0.4 MB a picture row: 1.25 GiB for three pictures; two edits, at
+  most 2 GiB). `/api/models` reports `image.reuseTextEncoderKv` (true where the loaded model
+  and its backend take it: the GGML backends, not `--backend cuda`); elsewhere the field is
+  refused with 400, as on `/api/image-generate`. See
+  [docs/models/minimax-h3-image.md](../docs/models/minimax-h3-image.md#the-text-encoders-picture-rows).
 - `seed` draws, from one CPU torch generator in MiniMax's order, each reference's VAE
   sample, then the picture's noise, then each reference's noise.
 - Refused before anything runs, with the reason: more than 16 references, a reference with
@@ -2033,6 +2065,15 @@ curl -N -X POST http://localhost:5000/api/image-edit/stream \
        "maskPath": "<selection.png from /api/upload>", "maskFeather": 8, "keepSourceSize": true,
        "prompt": "Hang the brass lamp from <Picture 2> above the door of <Picture 1>, inside the selected area.", "seed": 42}'
 ```
+
+For a picture with alpha, `"maskPreserveSourceAlpha": true` keeps its alpha exactly (a
+recolor that keeps the silhouette), and `"maskForegroundMattePath": "<coverage.png from
+/api/upload>"` takes the alpha inside the selection from an opaque grayscale PNG at the
+picture's size (black transparent, white opaque). Both need a mask and exclude each other;
+the matte is a JSON field only, and multipart takes `maskPreserveSourceAlpha`. The RGB a
+file stores under fully transparent pixels never reaches the model. Qwen-Image-2.1, whose
+VAE is RGBA, already edits alpha in a plain masked edit
+([transparent pictures](../docs/models/qwenimage21.md#transparent-pictures)).
 
 ### OpenAI image routes (`/v1/images/generations`, `/v1/images/edits`)
 

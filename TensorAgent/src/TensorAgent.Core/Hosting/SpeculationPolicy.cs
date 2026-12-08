@@ -17,10 +17,10 @@ namespace TensorAgent.Core.Hosting;
 /// <para>
 /// A draft head guesses a few tokens ahead and the trunk verifies them in ONE
 /// batched forward; an n-gram drafter does the same with no weights at all, from
-/// the tokens the conversation already holds. Both leave the output exactly what
-/// plain decoding would have produced - a wrong guess costs a rollback, never a
-/// token - and the engine's cost governor parks drafting while it measures as a
-/// loss. Measured on the Mac (ggml_metal, greedy, plain → speculative): Gemma 4
+/// the tokens the conversation already holds. The target verifies the draft and
+/// rolls back on a wrong guess. Batched verification can change arithmetic and
+/// token choices. The engine's cost governor parks drafting while it measures as
+/// a loss. Measured on the Mac (ggml_metal, greedy, plain → speculative): Gemma 4
 /// E4B with its draft head 46 → 92 tok/s; Qwen 3.5-9B with n-gram 31 → 86 tok/s
 /// on an answer that quotes a file, and break-even on prose (Gemma 4 E2B 81.5 →
 /// 80.9). Agent turns quote files, tool results and their own earlier answers,
@@ -98,8 +98,8 @@ public static class SpeculationPolicy
             // Provisionally the weight-free algorithm, because it is the one that
             // needs no draft head; ChooseAlgorithm upgrades it once a head has really
             // attached. It does not serve every model: n-gram still needs a target
-            // that can verify a draft window in one pass (not GPT-OSS or Mistral 3,
-            // and Nemotron-H refuses every speculator). On those
+            // that can verify a draft window in one pass (not Mistral 3).
+            // On those
             // the engine's capability report and execution plan log the reason and
             // every reply decodes plainly -- a no-op, not an error.
             if (string.IsNullOrWhiteSpace(LaunchType))

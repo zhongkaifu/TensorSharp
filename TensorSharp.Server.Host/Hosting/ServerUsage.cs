@@ -86,8 +86,8 @@ namespace TensorSharp.Server.Host.Hosting
             ("Model", new[]
             {
                 new OptionHelp("--model <path>",
-                    "GGUF model to host at startup. Required for inference. Other options can start a model-less " +
-                    "status process, but /api/models/load cannot select a GGUF that was not supplied at startup.",
+                    "GGUF model or local Qwen4 Hugging Face safetensors snapshot to host at startup. " +
+                    "Inference uses the model selected at startup.",
                     "--model C:\\models\\gemma-4-E4B-it-Q8_0.gguf"),
                 new OptionHelp("--mmproj <path|none>",
                     "Multimodal projector: an mmproj GGUF, or - for the Gemma 4 family - a HuggingFace " +
@@ -271,6 +271,15 @@ namespace TensorSharp.Server.Host.Hosting
                     "memory. Default: auto — the backend/model pick (KV_CACHE_DTYPE env var overrides).",
                     "--kv-cache-dtype q8_0"),
             }),
+            ("NVFP4 models", new[]
+            {
+                new OptionHelp(TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " <a>",
+                    "Activations of an NVFP4 model's prompt-row products: fp4 (the default, as llama.cpp: W4A4 on the FP4 " +
+                    "tensor cores of CC 12.x GPUs) or q8 (W4A8: 8-bit activations, the default decode precision, with lower perplexity and " +
+                    "slower prompts). Takes effect on CC 12.x GPUs with --backend cuda and ggml_cuda; elsewhere prompt rows " +
+                    "use 8-bit activations either way. Default: fp4.",
+                    TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " q8"),
+            }),
             ("Prompt attention (--backend cuda)", new[]
             {
                 new OptionHelp(TensorSharp.Graph.PromptAttentionConfig.Flag + " <p>",
@@ -282,13 +291,14 @@ namespace TensorSharp.Server.Host.Hosting
                     "(an already-set value is used when the flag is absent).",
                     TensorSharp.Graph.PromptAttentionConfig.Flag + " f16"),
             }),
-            ("Diffusion products (--backend ggml_cuda)", new[]
+            ("Diffusion products (--backend ggml_cuda, ggml_metal)", new[]
             {
                 new OptionHelp(TensorSharp.Graph.DiffusionProductsConfig.Flag + " <p>",
-                    "Arithmetic of a diffusion model's wide weight products on --backend ggml_cuda (MiniMax-H3-Image, " +
-                    "MiniMax-H3 video, Qwen-Image 2.1): bf16 (the default: the products as stored, BF16 and Q4_K on cuBLAS " +
-                    "BF16), int8 (the DiT's projections on int8 tensor cores, each weight row and token rounded to 8 bits: " +
-                    "faster, and it changes the picture) or int8-all (int8 plus the VAE decoders' F16 projections). Other " +
+                    "Arithmetic of a diffusion model's wide weight products on --backend ggml_cuda and ggml_metal (an " +
+                    "M5-class GPU) (MiniMax-H3-Image, MiniMax-H3 video, Qwen-Image 2.1): bf16 (the default: the " +
+                    "products as stored, BF16 and Q4_K on cuBLAS BF16), int8 (the DiT's projections on int8 tensor cores, " +
+                    "or on Metal the M5 GPU's tensor API, each weight row and token rounded to 8 bits: faster, and it " +
+                    "changes the picture) or int8-all (int8 plus the VAE decoders' F16 projections, ggml_cuda only). Other " +
                     "backends run the products as stored. Config key diffusion-products; sets TS_DIFFUSION_PRODUCTS (an " +
                     "already-set value is used when the flag is absent). Replaces TS_H3_INT8_MATMUL.",
                     TensorSharp.Graph.DiffusionProductsConfig.Flag + " int8"),
@@ -321,8 +331,7 @@ namespace TensorSharp.Server.Host.Hosting
                     "GLM-5.2 and GLM-5.3 non-Flash), which pages extra weights into VRAM, and for --spec-type ngram, " +
                     "which needs no draft-head weights. GLM-5.3 Flash supports ngram; its NextN head is not implemented. A " +
                     "drafter named on --draft-model engages by itself. Engages for solo (non-concurrent) " +
-                    "sequences. Nemotron-H refuses every speculator: under --spec it serves plain decoding and " +
-                    "says so once, and a --draft-model makes its startup load fail. Default: off.",
+                    "sequences. Default: off.",
                     "--spec"),
                 new OptionHelp("--spec-type <name>",
                     "Speculation algorithm. It only picks the algorithm and does not turn speculation on: pair " +
@@ -330,10 +339,10 @@ namespace TensorSharp.Server.Host.Hosting
                     "carries; 'draft-head' and 'block' pin one explicitly; 'ngram' needs no trained weights, " +
                     "drafting by suffix match over the context (strong when the answer quotes its input: " +
                     "summarizing, editing, structured output, agentic loops). N-gram still needs a trunk that " +
-                    "can verify a draft window: Qwen 3.5/3.6/3.8, Qwen 3.8 Flash Next, Gemma 4, GLM-5.x and Muse-Glimmer have " +
+                    "can verify a draft window: Qwen 3.5/3.6/3.8, Qwen 3.8 Flash Next, Gemma 4, GLM-5.x, Muse-Glimmer and Nemotron-H have " +
                     "one; DeepSeek V4/V4.1 only while their --draft-model drafter is loaded; " +
                     "GPT-OSS, Mistral 3 and Hunyuan Dense have no " +
-                    "speculative path at all; Nemotron-H refuses every speculator.",
+                    "speculative path at all.",
                     "--spec --spec-type ngram"),
                 new OptionHelp("--spec-draft <N>",
                     "Maximum draft tokens per step (1-64). Default: 8.",
@@ -423,7 +432,7 @@ namespace TensorSharp.Server.Host.Hosting
                     "its file name without the extension; one that does not load is logged and skipped. POST /v1/loras " +
                     "may load more, but only files inside this directory, named relative to it, and at most 32 adapters " +
                     "are held at once. Without it POST /v1/loras answers 403. A request selects an adapter with \"lora\"; " +
-                    "only nemotron_h, mistral3 and hunyuan-dense on a single device apply them. Keep the directory " +
+                    "only nemotron_h, mistral3, hunyuan-dense and qwen35 / qwen35moe (Qwen 3.5, 3.6 and 3.8) on a single device apply them. Keep the directory " +
                     "writable only by the operator. Env: TS_LORAS_DIR. Default: none.",
                     "--loras-dir /srv/loras"),
             }),
@@ -654,10 +663,12 @@ namespace TensorSharp.Server.Host.Hosting
                     "granted for an install can no longer be shared with whatever else was on the line. An " +
                     "option that would change where a package comes from (--index-url, -i, --find-links, " +
                     "--registry, a URL requirement) is refused by name; an installer the host cannot perform " +
-                    "(gem, cargo) is refused too; -r requirements.txt is read and each line validated. Only " +
-                    "prebuilt wheels are installed and install scripts never run (pip --only-binary=:all:, " +
-                    "npm --ignore-scripts), so a package shipping source only fails to install rather than " +
-                    "executing its setup.py as this account. Also what lets a skill script's missing " +
+                    "(gem, cargo) is refused too; -r requirements.txt is read and each line validated. npm " +
+                    "install scripts never run (--ignore-scripts). pip installs prebuilt wheels; only on macOS, " +
+                    "where the install's sandbox confines writes and holds the network to the package index, " +
+                    "does it also build a pure-Python package that publishes no wheel (--prefer-binary, with " +
+                    "every compiler variable pointed at `false`). Elsewhere a package shipping source only fails " +
+                    "to install rather than executing its setup.py (--only-binary=:all:). Also what lets a skill script's missing " +
                     "dependency be installed automatically instead of failing. Requires --code-exec. " +
                     "Default: off (TS_CODE_EXEC_ALLOW_INSTALL env var overrides).",
                     "--code-exec --code-exec-allow-install"),

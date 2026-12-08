@@ -9,7 +9,7 @@
 //
 // A prompt image whose merged grid is H x W occupies H*W KV rows but only
 // max(H, W) rotary positions: the text after it resumes at base + max(H, W)
-// (ModelMultimodalInjector.LayoutQwenVLPrompt, the HF / SGLang get_rope_index
+// (QwenVLMultimodalPrompt.LayoutQwenVLPrompt, the HF / SGLang get_rope_index
 // layout). Every token past the prompt's position table therefore sits at
 //
 //     rope position = KV index + delta,   delta = max(last table row) + 1 - prompt length

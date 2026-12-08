@@ -26,6 +26,10 @@ public sealed class QwenImageMaskRequestTests
         Assert.Equal(8, p.MaskFeather);
         Assert.True(p.MaskCrop);
         Assert.Equal(96, p.MaskCropPadding);
+        Assert.False(p.PreserveSourceAlpha);
+        Assert.True(WebUiChatService.ParseImageParameters(Json("""
+            {"maskPath":"mask.png","maskPreserveSourceAlpha":true}
+            """)).PreserveSourceAlpha);
     }
 
     [Theory]
@@ -39,6 +43,9 @@ public sealed class QwenImageMaskRequestTests
     [InlineData("{\"maskCropPadding\":16385}")]
     [InlineData("{\"maskCrop\":\"true\"}")]
     [InlineData("{\"maskInvert\":1}")]
+    [InlineData("{\"maskPreserveSourceAlpha\":1}")]
+    [InlineData("{\"maskForegroundMattePath\":null}")]
+    [InlineData("{\"maskForegroundMattePath\":\"alpha.png\",\"maskPreserveSourceAlpha\":true}")]
     public void InvalidMaskOptionsAreRejected(string json) =>
         Assert.Equal(400, Assert.Throws<WebUiRequestRejectedException>(() => WebUiChatService.ParseImageParameters(Json(json))).StatusCode);
 
@@ -49,6 +56,8 @@ public sealed class QwenImageMaskRequestTests
     [InlineData("maskInvert", "false")]
     [InlineData("maskCrop", "false")]
     [InlineData("maskCropPadding", "64")]
+    [InlineData("maskPreserveSourceAlpha", "true")]
+    [InlineData("maskForegroundMattePath", "\"alpha.png\"")]
     public void MaskFieldsRequireMaskAndAreRejectedForTextToImage(string name, string value)
     {
         var body = Json("{\"prompt\":\"cat\",\"" + name + "\":" + value + "}");

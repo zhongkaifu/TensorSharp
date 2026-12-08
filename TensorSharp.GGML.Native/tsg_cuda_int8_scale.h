@@ -18,6 +18,10 @@
 // (tsg_cuda_int8_consumed). A reader that cannot take int32 calls
 // tsg_cuda_int8_materialize, which runs the pass in place. ggml_ops_minimax_h3.cpp
 // decides per graph which products may be left this way (h3_deferrable).
+//
+// Only cuBLASLt's int8 GEMM (TS_H3_INT8_GEMM=lt) leaves sums: the default fused kernel
+// (tsg_cuda_int8_mma.cuh) applies the scales itself and writes F32, which costs what the
+// sums would.
 #pragma once
 
 #include <cuda_runtime.h>

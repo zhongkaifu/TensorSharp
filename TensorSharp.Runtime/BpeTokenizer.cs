@@ -189,7 +189,7 @@ namespace TensorSharp.Runtime
                 // Qwen3.5 keeps Unicode combining marks attached to letters and
                 // excludes them from the punctuation run. This matches llama.cpp's
                 // tokenizer.ggml.pre == "qwen35" pre-tokenizer exactly.
-                "qwen35" =>
+                "qwen35" or "qwen4" =>
                     @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
                 // DeepSeek V3/V4 family pre-tokenizer (llama.cpp DEEPSEEK3_LLM /
                 // JOYAI_LLM). Numbers and CJK are isolated in preceding passes.
@@ -210,6 +210,13 @@ namespace TensorSharp.Runtime
                 // tokenizer keeps: whole digit runs, one optional leading space per piece.
                 "whisper" =>
                     @"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+",
+                // KRAFTON Raon-1 (llama.cpp LLAMA_VOCAB_PRE_TYPE_RAON): tokenizer.json's Split regex as published. Runs of
+                // CJK and of other letters (with their marks) are separate pieces, a single space joins letter runs ("hello
+                // world" is one piece), and digits group in threes from the right ("12345" is "12" + "345").
+                "raon" =>
+                    @" ?[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+|" +
+                    @" ?(?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+(?: (?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+)*|" +
+                    @"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
                 _ =>
                     @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             };

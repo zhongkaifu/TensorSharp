@@ -69,8 +69,10 @@ namespace TensorSharp.Graph
 
         /// <summary>
         /// The route-tail skip of <paramref name="layer"/> (approximate, on by default: TS_MOE_ROUTE_TAIL_SKIP, Strata's
-        /// STRATA_ROUTE_TAIL_SKIP): in a step the host computes, an expert the device does not hold that every row routes at
-        /// this 0-based rank or lower (in the row's descending top-K) is left out, its weight dropped, not renormalized.
+        /// STRATA_ROUTE_TAIL_SKIP): in a step the host computes, a row's route to an expert the device does not hold at this
+        /// 0-based rank or lower (in the row's descending top-K) is left out, its weight dropped, not renormalized - decided
+        /// for each row alone, so a row's sum does not depend on its batchmates' routes (an expert no row routes higher is not
+        /// read).
         /// 0 computes every route (a layer whose tier holds most of its experts, or the switch at 0).
         /// </summary>
         int TailSkipRank(int layer);
@@ -88,6 +90,22 @@ namespace TensorSharp.Graph
         /// </summary>
         bool Compute(int layer, ReadOnlySpan<float> x, ReadOnlySpan<int> ids, ReadOnlySpan<float> weights,
             ReadOnlySpan<byte> skip, int rows, Span<float> output);
+
+        /// <summary>
+        /// <see cref="Compute"/> for one-projection experts (Nemotron-H): relu(s up x)^2, then down, s each route's up scale
+        /// (<paramref name="upScales"/> [rows, K] as the weights; empty for 1). False where the host does not run them.
+        /// </summary>
+        bool ComputeReluSquared(int layer, ReadOnlySpan<float> x, ReadOnlySpan<int> ids, ReadOnlySpan<float> weights,
+            ReadOnlySpan<float> upScales, ReadOnlySpan<byte> skip, int rows, Span<float> output) => false;
+
+        /// <summary>
+        /// <see cref="Compute"/> for GPT-OSS's experts: (gate x + gate bias) and (up x + up bias), the clamped SwiGLU at
+        /// <paramref name="alpha"/> and <paramref name="limit"/> (ggml_swiglu_oai), then down plus its bias, the layer's biases
+        /// the model's. Without <paramref name="downBias"/> the down bias is left out (an executor whose device adds it for
+        /// every route, the host's included). False where the host does not run them.
+        /// </summary>
+        bool ComputeOai(int layer, ReadOnlySpan<float> x, ReadOnlySpan<int> ids, ReadOnlySpan<float> weights,
+            ReadOnlySpan<byte> skip, int rows, Span<float> output, float alpha, float limit, bool downBias = true) => false;
 
         /// <summary>Where <paramref name="layer"/>'s host experts live when they are packed in page-locked host memory the
         /// device can address (<see cref="HostExpertCopies"/>), or null: each at its place in its stack's mapping.</summary>

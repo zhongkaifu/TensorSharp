@@ -213,6 +213,8 @@ string? configuredBackendInput = ServerOptionsBuilder.ReadConfiguredBackendInput
 bool redisFlagsApplied, continuousBatchingFlagApplied, specFlagsApplied, qwenImageFlagsApplied,
     kvCacheDtypeFlagApplied, moeCpuOffloadFlagsApplied, gpuDeviceFlagApplied, tensorParallelFlagsApplied,
     promptAttentionFlagApplied, diffusionProductsFlagApplied;
+TensorSharp.Distributed.ModelParallelismOptions parallelism;
+TensorSharp.Models.DiffusionLoadOptions diffusionOptions;
 try
 {
     ServerOptionsBuilder.ApplyPrefixCacheCliFlag(args);
@@ -226,15 +228,15 @@ try
     // Translate --spec / --spec-draft / --spec-pmin / --draft-model into the env vars
     // read by SchedulerConfig.FromEnvironment when the engine is constructed.
     specFlagsApplied = ServerOptionsBuilder.ApplySpeculativeCliFlags(args);
-    // Translate --qwen-image-vae / --qwen-image-vl / --qwen-image-mmproj into the
-    // TS_QWEN_IMAGE_* env vars QwenImageModel reads to locate the Qwen-Image-2.1 VAE,
-    // Qwen3-VL-8B text encoder and mmproj, --qwen-image-variant into TS_QWEN_IMAGE_VARIANT,
-    // and --lora / --lora-scale / --lora-config into TS_LORAS, after the LoRA preflight has
-    // checked them against the startup model and --video-steps. Must run before the startup
-    // model is loaded. The preflight's warnings about inherited plug-ins are dropped: the
-    // model lifecycle says them when it loads.
-    qwenImageFlagsApplied = ServerOptionsBuilder.ApplyQwenImageCompanionCliFlags(args,
-        hostingOptions.DefaultVideoSteps, hostingOptions.StartupModelPath, envWarnings: null);
+    // Resolve the diffusion load options once (D04: model-instance scope, like the placement below): the Qwen-Image-2.1
+    // companions (--qwen-image-vae / --qwen-image-vl / --qwen-image-mmproj), --qwen-image-variant, the video companions,
+    // the image default size (--width / --height) and --lora / --lora-scale / --lora-config, after the LoRA preflight has
+    // checked them against the startup model and --video-steps; each flag, else its variable, else the default. The model
+    // service hands them to every load; nothing is published into the environment for a model to read back. The
+    // preflight's warnings about inherited plug-ins are dropped: the model lifecycle says them when it loads.
+    diffusionOptions = ServerOptionsBuilder.ResolveDiffusionLoadOptions(args,
+        hostingOptions.DefaultVideoSteps, hostingOptions.StartupModelPath, envWarnings: null, out var diffusionFlags);
+    qwenImageFlagsApplied = diffusionFlags.Count > 0;
     // Translate --kv-cache-dtype into the process-wide KvCacheDtypeConfig (or honor
     // the KV_CACHE_DTYPE env var) so block-quantized / half-precision KV caches are
     // selectable on the server, mirroring the CLI. The fused native decode path used
@@ -242,6 +244,8 @@ try
     // Must run before the startup model is loaded so InitKVCache sees the choice.
     TensorSharp.Models.KvCacheDtypeConfig.ConfigureFromEnvironment();
     kvCacheDtypeFlagApplied = ServerOptionsBuilder.ApplyKvCacheDtypeCliFlag(args);
+    // --nvfp4-prompt-activations: captured by every model made from here on.
+    ServerOptionsBuilder.ApplyNvfp4PromptActivationsCliFlag(args);
     // Translate --n-cpu-moe / --cpu-moe into MoeCpuOffloadConfig (or honor the
     // TS_N_CPU_MOE / TS_CPU_MOE env vars). Must run before the startup model is
     // loaded: weight residency is decided while preparing the quantized weights.
@@ -254,13 +258,14 @@ try
     // Translate --prompt-attention into TS_PROMPT_ATTENTION, which the CUDA executor reads when the model loads
     // (and refuse an unknown inherited value now, before a model loads).
     promptAttentionFlagApplied = ServerOptionsBuilder.ApplyPromptAttentionCliFlag(args);
-    // Translate --diffusion-products into TS_DIFFUSION_PRODUCTS, which the native CUDA products read.
+    // Translate --diffusion-products into TS_DIFFUSION_PRODUCTS, which the native CUDA products read (still published: the
+    // native library reads the variable), and claim it for the process (D04: process scope).
     diffusionProductsFlagApplied = ServerOptionsBuilder.ApplyDiffusionProductsCliFlag(args);
-    // Translate --tp / --layer-split and distributed options into the model placement env vars
-    // the model loader reads (ModelBase.Create for the local degree,
-    // DistributedTpConfig for the multi-node pair). Must run before the startup
-    // model is loaded so the very first load is sharded across the GPUs.
-    tensorParallelFlagsApplied = ServerOptionsBuilder.ApplyTensorParallelCliFlags(args);
+    // Resolve --tp / --layer-split and the distributed options once (flags, then the environment, then the
+    // defaults: D04). The model service hands the placement to every load and the distributed group factory
+    // reads the same options; nothing is published into the environment for them to read back.
+    parallelism = ServerOptionsBuilder.ResolveModelParallelism(args);
+    tensorParallelFlagsApplied = parallelism.HasCliOverrides;
 }
 catch (Exception ex) when (ex is ArgumentException or IOException)
 {
@@ -274,12 +279,15 @@ catch (Exception ex) when (ex is ArgumentException or IOException)
 }
 
 // OpenTelemetry is off unless an OTLP endpoint, APPLICATIONINSIGHTS_CONNECTION_STRING or
-// TENSORSHARP_OTEL=1 asks for it (TelemetryOptions has every rule). Resolved after the flag
-// appliers above, which set the TENSORSHARP_TP_* variables the resource reports.
+// TENSORSHARP_OTEL=1 asks for it (TelemetryOptions has every rule). The resource reports the
+// placement resolved above.
 TelemetryOptions telemetryOptions;
 try
 {
     telemetryOptions = TelemetryOptions.FromEnvironment(TelemetryHost.Server);
+    telemetryOptions.TensorParallelNodeId = parallelism.Placement.DistributedNodeId;
+    if (parallelism.HasCliOverrides || parallelism.Placement.TpDegree > 1)
+        telemetryOptions.TensorParallelDegree = parallelism.Placement.TpDegree;
 }
 catch (ArgumentException ex)
 {
@@ -391,7 +399,10 @@ builder.Services.AddSingleton<ICodeRunner>(sp => codeExecOptions.Enabled
 // returns null for the ordinary single-node case.
 builder.Services.AddSingleton(sp => new ModelService(sp.GetRequiredService<ILogger<ModelService>>())
 {
-    TensorParallelGroupFactory = DistributedTensorParallel.CreateGroup,
+    Placement = parallelism.Placement,
+    // The diffusion load options resolved above, handed to every load (the model's snapshot).
+    Diffusion = diffusionOptions,
+    TensorParallelGroupFactory = backend => DistributedTensorParallel.CreateGroup(backend, parallelism),
     // Inline Jev image input lands in the same governed upload directory as chat
     // attachments, so --upload-max-mb, --upload-quota-mb and --upload-ttl-hours cover it.
     MediaStorage = uploadPolicy,
@@ -532,12 +543,13 @@ if (specFlagsApplied)
     string? blockDraft = SpeculativeDraftHeadLoader.ConfiguredDraftHeadPath();
     startupLogger.LogInformation(LogEventIds.HostConfiguration,
         "Speculative decoding configured via CLI: enabled={Enabled} algorithm={Algorithm} maxDraft={MaxDraft} " +
-        "pMin={PMin} draftModel={DraftModel} (engages for solo sequences)",
+        "pMin={PMin} draftModel={DraftModel} maxRunningSequences={MaxRunningSequences}",
         schedCfg.Speculation.Enabled, schedCfg.Speculation.SpeculatorName, schedCfg.Speculation.MaxDraftTokens,
         schedCfg.Speculation.MinDraftProb.HasValue
             ? schedCfg.Speculation.MinDraftProb.Value.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
             : "auto (per algorithm)",
-        string.IsNullOrEmpty(blockDraft) ? "(none)" : Path.GetFileName(blockDraft));
+        string.IsNullOrEmpty(blockDraft) ? "(none)" : Path.GetFileName(blockDraft),
+        schedCfg.MaxNumRunningSequences);
     // --spec-type / --spec-draft / --spec-pmin only TUNE speculation; they do not turn
     // it on. An operator who wrote `--spec-type ngram` alone asked for something that
     // will never run, and "enabled=False" in the line above is easy to read past. The
@@ -580,10 +592,10 @@ if (tensorParallelFlagsApplied)
 {
     startupLogger.LogInformation(LogEventIds.HostConfiguration,
         "Model placement configured via CLI: tensorParallelDegree={TpDegree} layerSplitDegree={LayerSplitDegree} nodeId={TpNodeId} peers={TpPeers}",
-        Environment.GetEnvironmentVariable("TENSORSHARP_TP_DEGREE") ?? "1",
-        Environment.GetEnvironmentVariable("TENSORSHARP_LAYER_SPLIT_DEGREE") ?? "1",
-        Environment.GetEnvironmentVariable("TENSORSHARP_TP_NODE_ID") ?? "(single-node)",
-        Environment.GetEnvironmentVariable("TENSORSHARP_TP_PEERS") ?? "(none)");
+        parallelism.Placement.TpDegree,
+        parallelism.Placement.LayerSplitDegree,
+        parallelism.Placement.DistributedNodeId ?? "(single-node)",
+        parallelism.Placement.DistributedPeers ?? "(none)");
 }
 
 if (moeCpuOffloadFlagsApplied || TensorSharp.Models.MoeCpuOffloadConfig.IsEnabled)
@@ -600,11 +612,11 @@ if (qwenImageFlagsApplied)
 {
     startupLogger.LogInformation(LogEventIds.HostConfiguration,
         "Qwen-Image companions configured via CLI: vae={Vae} vl={Vl} mmproj={Mmproj} variant={Variant}",
-        Environment.GetEnvironmentVariable("TS_QWEN_IMAGE_VAE") ?? "(scan)",
-        Environment.GetEnvironmentVariable("TS_QWEN_IMAGE_TE") ?? "(scan)",
-        Environment.GetEnvironmentVariable("TS_QWEN_IMAGE_MMPROJ") ?? "(scan)",
-        Environment.GetEnvironmentVariable(TensorSharp.Runtime.QwenImageVariantFlag.EnvironmentVariable) ?? "(file name)");
-    var loras = TensorSharp.Runtime.LoraCliFlags.FromJson(Environment.GetEnvironmentVariable(TensorSharp.Runtime.LoraCliFlags.EnvironmentVariable));
+        diffusionOptions.QwenImageVae ?? "(scan)",
+        diffusionOptions.QwenImageTextEncoder ?? "(scan)",
+        diffusionOptions.QwenImageMmproj ?? "(scan)",
+        diffusionOptions.QwenImageVariant ?? "(file name)");
+    var loras = diffusionOptions.ReadLoras();
     if (loras.Count > 0)
         startupLogger.LogInformation(LogEventIds.HostConfiguration,
             "LoRA plug-ins (Qwen-Image-2.1 / MiniMax-H3): {Loras}", TensorSharp.Runtime.LoraCliFlags.Describe(loras));
@@ -795,7 +807,7 @@ if (!hostingOptions.EmbeddingsEnabled)
 // leaving an operator to wonder why --width 1000 produced 2048x2048 images. Only a
 // Qwen-Image server: for a video model these warnings would describe a size nothing uses.
 if (!hostingOptions.EmbeddingsEnabled
-    && app.Services.GetRequiredService<ModelService>().Model is TensorSharp.Models.QwenImage.QwenImageModel)
+    && app.Services.GetRequiredService<ModelService>().Model is TensorSharp.Models.QwenImage21.QwenImage21DiffusionModel)
 {
     foreach (string sizeWarning in ServerOptionsBuilder.DescribeQwenImageSizeDefaultWarnings(args))
         startupLogger.LogWarning(LogEventIds.HostConfiguration, "{QwenImageSizeDefault}", sizeWarning);

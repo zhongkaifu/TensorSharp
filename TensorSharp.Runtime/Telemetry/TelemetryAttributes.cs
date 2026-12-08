@@ -70,6 +70,38 @@ namespace TensorSharp.Runtime.Telemetry
         /// <summary>Time to first token in milliseconds, on the chat span, for percentiles in Application Insights.</summary>
         public const string TimeToFirstTokenMs = "tensorsharp.ttft_ms";
 
+        // Reasoning ----------------------------------------------------------------------
+        /// <summary>Output tokens the model spent reasoning, a subset of <c>gen_ai.usage.output_tokens</c>
+        /// (GenAI semconv span attribute), on the chat span and <c>inference.reasoning</c>.</summary>
+        public const string GenAiUsageReasoningOutputTokens = "gen_ai.usage.reasoning.output_tokens";
+        /// <summary>Chat span: the request asked for reasoning (thinking on). A family that reasons with
+        /// thinking off still reports its reasoning tokens.</summary>
+        public const string ReasoningRequested = "tensorsharp.reasoning.requested";
+        /// <summary>What ended the reasoning (the <c>ReasoningClosedBy*</c> values), on the chat span,
+        /// <c>inference.reasoning</c> and the reasoning metrics.</summary>
+        public const string ReasoningClosedBy = "tensorsharp.reasoning.closed_by";
+        /// <summary>Reasoning tokens the thinking budget allowed, when it had a cap.</summary>
+        public const string ReasoningTokenLimit = "tensorsharp.reasoning.token_limit";
+        /// <summary>Chat span: wall time from the reasoning's first token to its close, in milliseconds.</summary>
+        public const string ReasoningDurationMs = "tensorsharp.reasoning.duration_ms";
+        /// <summary>Chat span: from the request's start to the reasoning's close (where the answer begins), in
+        /// milliseconds; time to first token counts reasoning tokens too.</summary>
+        public const string TimeToAnswerMs = "tensorsharp.time_to_answer_ms";
+        /// <summary><c>inference.answer</c>: output tokens after the reasoning closed.</summary>
+        public const string AnswerOutputTokens = "tensorsharp.answer.output_tokens";
+        /// <summary>The model closed its reasoning itself.</summary>
+        public const string ReasoningClosedByModel = "model";
+        /// <summary>The thinking budget forced the close.</summary>
+        public const string ReasoningClosedByBudget = "budget";
+        /// <summary>A stop token drawn inside the reasoning became a close.</summary>
+        public const string ReasoningClosedByStop = "stop";
+        /// <summary>The repetition guard saw the reasoning repeat itself exactly, and closed it.</summary>
+        public const string ReasoningClosedByRepetition = "repetition";
+        /// <summary>The reasoning settled into a templated loop, and was closed.</summary>
+        public const string ReasoningClosedByLoop = "loop";
+        /// <summary>The request ended with its reasoning open.</summary>
+        public const string ReasoningClosedByUnclosed = "unclosed";
+
         // TensorSharp ------------------------------------------------------------------
         public const string RequestId = "tensorsharp.request_id";
         /// <summary><c>openai</c>, <c>ollama</c> or <c>webui</c>, as the request logger classifies the path.</summary>
@@ -134,16 +166,22 @@ namespace TensorSharp.Runtime.Telemetry
         /// <summary>A captured CUDA graph's kind: <c>solo</c> (one sequence's decode step) or
         /// <c>batched</c>.</summary>
         public const string GraphKind = "tensorsharp.cuda_graph.kind";
-        /// <summary>The host's part of a decode step: <c>finish</c> (waiting for the step's logits and copying them),
-        /// <c>sample</c>, <c>issue</c> (queueing the next step's GPU work), <c>draft</c>, <c>verify</c>.</summary>
+        /// <summary>The host's part of a decode step: <c>sample</c>, <c>issue</c> (queueing the step's GPU work),
+        /// <c>draft</c>, <c>verify</c>.</summary>
         public const string StepPhase = "tensorsharp.engine.step.phase";
-        /// <summary>How a decode lane's step ended for the host: <c>ready</c> (done before the host came back) or
-        /// <c>waited</c>.</summary>
-        public const string LaneFinish = "tensorsharp.engine.lane.finish";
-        /// <summary>What the host was doing for a decode lane: <c>issue</c>, <c>wait</c> or <c>idle</c>.</summary>
-        public const string LaneState = "tensorsharp.engine.lane.state";
         /// <summary>Tokens a speculator drafted for one verify window.</summary>
         public const string SpeculativeDrafted = "tensorsharp.speculative.drafted";
+        /// <summary>The speculation algorithm that drafted (<c>draft-head</c> for a per-token head such as
+        /// MTP/NextN, <c>block</c> for a block drafter such as DFlash, <c>ngram</c>), on the speculation
+        /// metrics and on the <c>inference.speculation</c> span.</summary>
+        public const string Speculator = "tensorsharp.speculative.speculator";
+        /// <summary>Whether a request that finished while speculation was on speculated: <c>ran</c> or
+        /// <c>declined</c>, on <c>tensorsharp.speculative.requests</c> and <c>inference.speculation</c>.</summary>
+        public const string SpeculativeOutcome = "tensorsharp.speculative.outcome";
+        /// <summary>Why a request did not speculate (a <c>SpeculationDeclineReason</c>), with outcome <c>declined</c>.</summary>
+        public const string SpeculativeDeclined = "tensorsharp.speculative.declined";
+        public const string SpeculativeOutcomeRan = "ran";
+        public const string SpeculativeOutcomeDeclined = "declined";
         /// <summary>A step's rows, bucketed: <c>1</c>, <c>2-4</c>, <c>5-8</c>, <c>9-16</c>, <c>17+</c>.</summary>
         public const string RowsBucket = "tensorsharp.engine.rows";
         /// <summary>Request span: output tokens a second after the first token.</summary>
@@ -165,6 +203,22 @@ namespace TensorSharp.Runtime.Telemetry
 
         // Media -------------------------------------------------------------------------
         public const string MediaKind = "tensorsharp.media.kind";
+        /// <summary><c>prompt.media</c>: the request's still images, sampled video frames, video files
+        /// and audio clips, as its history carried them.</summary>
+        public const string MediaImages = "tensorsharp.media.images";
+        public const string MediaVideoFrames = "tensorsharp.media.video_frames";
+        public const string MediaVideos = "tensorsharp.media.videos";
+        public const string MediaAudio = "tensorsharp.media.audio";
+        /// <summary><c>prompt.media</c>: the media spans the prompt ended up with (an image, a frame pair,
+        /// an audio clip each) and the prompt tokens they took.</summary>
+        public const string MediaSpans = "tensorsharp.media.spans";
+        public const string MediaTokens = "tensorsharp.media.tokens";
+        /// <summary><c>prompt.media</c>: ms spent waiting for the media preparation lock (an engine step,
+        /// or another request's encode, held it).</summary>
+        public const string MediaLockWaitMs = "tensorsharp.media.lock_wait_ms";
+        /// <summary><c>prompt.media</c>: times the media were prepared, when more than once (the prompt
+        /// was over its budget and earlier media gave way; the encoder's cache serves the repeats).</summary>
+        public const string MediaPreparations = "tensorsharp.media.preparations";
         public const string VideoMode = "tensorsharp.video.mode";
         public const string VideoWidth = "tensorsharp.video.width";
         public const string VideoHeight = "tensorsharp.video.height";

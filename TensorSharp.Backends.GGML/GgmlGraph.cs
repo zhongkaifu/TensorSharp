@@ -7,6 +7,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using TensorSharp.Graph;
 
 namespace TensorSharp.GGML
 {
@@ -19,30 +20,8 @@ namespace TensorSharp.GGML
         State = 1,
         /// <summary>Per-run values supplied to <see cref="GgmlGraph.Run"/>.</summary>
         Input = 2,
-    }
-
-    /// <summary>Op codes of the generic graph (keep in sync with TsgGraphOp in ggml_ops_graph_builder.cpp).</summary>
-    public enum GgmlGraphOp
-    {
-        GetRows = 1, Add = 2, Sub = 3, Mul = 4, Div = 5, Scale = 6, ScaleBias = 7,
-        RmsNorm = 8, Norm = 9, L2Norm = 10, GroupNorm = 11, MulMat = 12, MulMatId = 13,
-        Silu = 14, Gelu = 15, GeluQuick = 16, Sigmoid = 17, Softplus = 18, Exp = 19, Neg = 20,
-        Tanh = 21, Relu = 22, Sqr = 23, Sqrt = 24, SwigluSplit = 25, GegluSplit = 26,
-        Reshape = 27, View = 28, Permute = 29, Transpose = 30, Cont = 31, Cast = 32, Cpy = 33,
-        SetRows = 34, RopeExt = 35, FlashAttnExt = 36, SoftMaxExt = 37, Argsort = 38, TopK = 39,
-        SumRows = 40, SsmConv = 41, GatedDeltaNet = 42, Concat = 43, Clamp = 44, Repeat = 45,
-        Pad = 46, Mean = 47, AddId = 48, Argmax = 49, KvWindow = 50, Swiglu = 51, Geglu = 52, RopeMulti = 53,
-        MoeHostExperts = 54, LightningIndexer = 55, TopKMask = 56,
-        /// <summary>A tensor-parallel partial, summed in place across the ranks of <see cref="GgmlGraph.RunRanked"/>.</summary>
-        AllReduce = 57,
-        /// <summary>ggml_conv_2d: kernel [KW, KH, IC, OC], x [W, H, IC, N]; ip s0, s1, p0, p1, d0, d1.</summary>
-        Conv2d = 58,
-        /// <summary>ggml_pad_reflect_1d: x; ip p0, p1.</summary>
-        PadReflect1d = 59,
-        /// <summary>A depthwise 2-D convolution of rows of channels (GraphOp.DepthwiseConv2d).</summary>
-        DepthwiseConv2d = 70,
-        /// <summary>The exact GELU, 0.5 x (1 + erf(x / sqrt 2)) (ggml_gelu_erf).</summary>
-        GeluErf = 71,
+        /// <summary>Read-write state whose used bytes are produced by this program before they are read.</summary>
+        OverwrittenState = 3,
     }
 
     /// <summary>ggml tensor types used by graph leaves (ggml.h's enum ggml_type).</summary>
@@ -60,39 +39,28 @@ namespace TensorSharp.GGML
     public sealed class GgmlGraph : IDisposable
     {
         private IntPtr _handle;
+        private bool _hasCausalMasks;
+        private static readonly Lazy<bool> s_overwrittenState = new(() =>
+        {
+            try { return GgmlNative.TSGgml_GraphSupportsOverwrittenState() != 0; }
+            catch (EntryPointNotFoundException) { return false; }
+        });
 
         /// <param name="replayable">True for a graph run more than once (it then keeps its own
         /// compute memory); false borrows the backend's shared compute memory for one run.</param>
         /// <param name="reorder">Let the backend reorder nodes for concurrency (ggml-metal's graph
         /// optimizer); a family opts in where it measures faster.</param>
         public GgmlGraph(int maxNodes, bool replayable = false, bool reorder = false)
+            : this(maxNodes, replayable, reorder, wholeCudaReplay: false) { }
+
+        internal GgmlGraph(int maxNodes, bool replayable, bool reorder, bool wholeCudaReplay)
         {
-            _handle = GgmlNative.TSGgml_GraphCreate(maxNodes, replayable ? 1 : 0, reorder ? 1 : 0);
+            GgmlNative.EnsureGraphSchema();
+            const int Replayable = 1, PreferWholeCudaReplay = 2;
+            int replayFlags = replayable ? Replayable | (wholeCudaReplay ? PreferWholeCudaReplay : 0) : 0;
+            _handle = GgmlNative.TSGgml_GraphCreate(maxNodes, replayFlags, reorder ? 1 : 0);
             if (_handle == IntPtr.Zero)
                 throw new InvalidOperationException("ggml graph creation failed: " + GgmlBasicOps.LastNativeError());
-        }
-
-        /// <summary>A graph over <paramref name="ranks"/> with tensor parallelism (ggml's meta device):
-        /// leaves given a split (<see cref="Split"/>) spread over the ranks, the rest are mirrored.</summary>
-        public unsafe GgmlGraph(int maxNodes, bool replayable, ReadOnlySpan<int> ranks)
-        {
-            fixed (int* pr = ranks)
-                _handle = GgmlNative.TSGgml_GraphCreateTp(maxNodes, replayable ? 1 : 0, pr, ranks.Length);
-            if (_handle == IntPtr.Zero)
-                throw new InvalidOperationException("ggml tensor-parallel graph creation failed: " + GgmlBasicOps.LastNativeError());
-            TensorParallelRanks = ranks.Length;
-        }
-
-        /// <summary>Ranks a tensor-parallel graph spans (0: one device).</summary>
-        public int TensorParallelRanks { get; }
-
-        /// <summary>Spread leaf <paramref name="node"/> along <paramref name="axis"/>: <paramref name="ne"/> holds
-        /// each (segment, rank)'s extent, segment s repeating <paramref name="nr"/>[s] times.</summary>
-        public unsafe void Split(int node, int axis, ReadOnlySpan<long> ne, ReadOnlySpan<uint> nr)
-        {
-            fixed (long* pne = ne)
-            fixed (uint* pnr = nr)
-                Check(GgmlNative.TSGgml_GraphLeafSplit(Handle, node, axis, pne, ne.Length, pnr, nr.Length), "split");
         }
 
         public bool IsBuilt { get; private set; }
@@ -104,6 +72,43 @@ namespace TensorSharp.GGML
         {
             if (GgmlNative.TSGgml_GraphWideTokenProducts(Handle, 1) == 0)
                 throw new InvalidOperationException("ggml graph WideTokenProducts failed: " + GgmlBasicOps.LastNativeError());
+            WideTokenProducts = true;
+        }
+
+        /// <summary>The wide routes of a wide-token program (its profile's, <see cref="GgmlWideTokenLowering"/>), marking it wide
+        /// as well. Before the first node.</summary>
+        public void MarkWideTokenRoutes(GgmlWideTokenRoutes routes)
+        {
+            ArgumentNullException.ThrowIfNull(routes);
+            if (GgmlNative.TSGgml_GraphWideTokenRoutes(Handle, routes.MinRows, routes.Flags) == 0)
+                throw new InvalidOperationException("ggml graph WideTokenRoutes failed: " + GgmlBasicOps.LastNativeError());
+            WideTokenProducts = true;
+            WideTokenRoutes = routes;
+        }
+
+        /// <summary>The native graph was marked wide (<see cref="MarkWideTokenProducts"/> or <see cref="MarkWideTokenRoutes"/>).</summary>
+        public bool WideTokenProducts { get; private set; }
+
+        /// <summary>The routes handed to the native graph (<c>TSGgml_GraphWideTokenRoutes</c> takes their
+        /// <see cref="GgmlWideTokenRoutes.MinRows"/> and <see cref="GgmlWideTokenRoutes.Flags"/>), or null where it was marked
+        /// wide alone or not at all.</summary>
+        public GgmlWideTokenRoutes WideTokenRoutes { get; private set; }
+
+        /// <summary>The program's NVFP4 products quantize their activation rows to 8 bits
+        /// (<see cref="TensorSharp.Graph.GraphProgram.Q8Nvfp4Activations"/>): every such product asks ggml for q8 activations.
+        /// Before the first node.</summary>
+        public void MarkQ8Nvfp4Activations()
+        {
+            if (GgmlNative.TSGgml_GraphQ8Nvfp4Activations(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph Q8Nvfp4Activations failed: " + GgmlBasicOps.LastNativeError());
+        }
+
+        /// <summary>The backend's fusions of this graph's chains get their allocation dependencies
+        /// (<see cref="TensorSharp.Graph.GraphProgram.BackendFusions"/>; ggml-cuda's graph optimizer hook). Before the first node.</summary>
+        public void MarkBackendFusions()
+        {
+            if (GgmlNative.TSGgml_GraphBackendFusions(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph BackendFusions failed: " + GgmlBasicOps.LastNativeError());
         }
 
         /// <summary>Nodes emitted so far.</summary>
@@ -111,6 +116,8 @@ namespace TensorSharp.GGML
 
         public unsafe int Leaf(GgmlLeafRole role, int type, ReadOnlySpan<long> ne, IntPtr data, long bytes)
         {
+            if (role == GgmlLeafRole.OverwrittenState && !s_overwrittenState.Value)
+                role = GgmlLeafRole.State;
             fixed (long* pne = ne)
                 return Check(GgmlNative.TSGgml_GraphLeaf(Handle, (int)role, type, ne.Length, pne, data, bytes), "leaf");
         }
@@ -204,6 +211,39 @@ namespace TensorSharp.GGML
                 ok = GgmlNative.TSGgml_GraphRun(Handle, pi, (void**)pd, pb, inputs.Length);
             IsBuilt = true;
             return ok != 0;
+        }
+
+        internal unsafe bool SetCausalMasks(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes,
+            ReadOnlySpan<object> handles)
+        {
+            if (!handles.IsEmpty && (handles.Length != inputs.Length || handles.Length != data.Length || handles.Length != bytes.Length))
+                throw new ArgumentException("one handle per input", nameof(handles));
+            int count = 0;
+            foreach (object handle in handles)
+                if (handle is CausalMaskInput) count++;
+            if (count == 0 && !_hasCausalMasks) return true;
+
+            const int fields = 6;
+            Span<int> descriptors = count <= 32 ? stackalloc int[fields * count] : new int[fields * count];
+            int at = 0;
+            for (int i = 0; i < handles.Length; i++)
+            {
+                if (handles[i] is not CausalMaskInput mask) continue;
+                if (data[i] != IntPtr.Zero || bytes[i] != mask.Values * sizeof(ushort))
+                    throw new ArgumentException("a structural causal mask supplies its shape and no host bytes", nameof(handles));
+                descriptors[at++] = inputs[i];
+                descriptors[at++] = mask.Width;
+                descriptors[at++] = mask.Count;
+                descriptors[at++] = mask.Start;
+                descriptors[at++] = mask.Floor;
+                descriptors[at++] = mask.BlockSize;
+            }
+            fixed (int* masks = descriptors)
+            {
+                if (GgmlNative.TSGgml_GraphCausalMasks(Handle, masks, count) == 0) return false;
+            }
+            _hasCausalMasks = count != 0;
+            return true;
         }
 
         /// <summary>
@@ -310,19 +350,15 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static unsafe partial IntPtr TSGgml_GraphCreateTp(int maxNodes, int replayable, int* ranks, int nranks);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static unsafe partial int TSGgml_GraphLeafSplit(IntPtr graph, int node, int axis, long* ne, int nne, uint* nr, int nsegments);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial void TSGgml_GraphFree(IntPtr graph);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphLeaf(IntPtr graph, int role, int type, int nd, long* ne, IntPtr data, long bytes);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphSupportsOverwrittenState();
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -343,6 +379,14 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphRun(IntPtr graph, int* inputs, void** data, long* bytes, int ninputs);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_GraphCausalMasks(IntPtr graph, int* masks, int count);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphMetalCausalMasksSupported();
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -380,6 +424,21 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphWideTokenProducts(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphWideTokenRoutes(IntPtr graph, long minRows, int flags);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_FlashAttnSupported(long headDim, long qRows, long kvRows, long heads, int kvType,
+            long maskCols, long maskRows, int prec);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphQ8Nvfp4Activations(IntPtr graph, int on);
+        [LibraryImport(DllName)]
+        internal static partial int TSGgml_GraphBackendFusions(IntPtr graph, int on);
 
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

@@ -16,11 +16,15 @@ namespace TensorAgent.Tests;
 /// The app's Apple targets (net10.0-ios, net10.0-maccatalyst) compile TensorSharp.Models against Apple's bindings,
 /// whose global <c>ImageIO</c> namespace wins over a <c>using TensorSharp.Models.QwenImage;</c>: a bare
 /// <c>ImageIO.Resize</c> outside that namespace compiles for the desktop and fails the Mac and iPhone app builds
-/// (CS0234). Five such calls in the diffusion runtime broke both apps; the rest of the code says
+/// (CS0234). Five such calls in the diffusion runtime broke both apps, and a sixth in Qwen-Image-2.1 broke the
+/// v2026.11.29 Mac Catalyst release build; the rest of the code says
 /// <c>QwenImage.ImageIO</c>. Held here because no desktop build or test sees it.
 /// </summary>
 public sealed class AppleTargetSourceTests
 {
+    private static readonly Regex OwnNamespace =
+        new(@"^\s*namespace\s+TensorSharp\.Models\.QwenImage(\.[\w.]+)?\s*(;|\{|$)", RegexOptions.Compiled);
+
     [Fact]
     public void TheModelsNameTheirImageIOByItsNamespace()
     {
@@ -39,9 +43,10 @@ public sealed class AppleTargetSourceTests
                 || relative.StartsWith("obj/", StringComparison.Ordinal) || relative.StartsWith("bin/", StringComparison.Ordinal))
                 continue;
             string[] lines = File.ReadAllLines(file);
-            // Inside the namespace the class itself is found first; the Apple provider means Apple's ImageIO.
-            if (lines.Any(l => l.TrimStart().StartsWith("namespace TensorSharp.Models.QwenImage", StringComparison.Ordinal)
-                    || l.Trim() == "using ImageIO;"))
+            // Inside the namespace (or one nested in it) the class itself is found first; the Apple provider means
+            // Apple's ImageIO. A sibling such as TensorSharp.Models.QwenImage21 is not inside it: there the bare name is
+            // Apple's again, which is how QwenImage21Family.cs broke both app builds past a prefix match.
+            if (lines.Any(l => OwnNamespace.IsMatch(l) || l.Trim() == "using ImageIO;"))
                 continue;
             for (int i = 0; i < lines.Length; i++)
             {

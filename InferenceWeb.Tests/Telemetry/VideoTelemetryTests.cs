@@ -593,7 +593,7 @@ public sealed class VideoTelemetryTests : IDisposable
             Attributes = attributes, Heartbeat = heartbeat,
         };
 
-    /// <summary>The reports MiniMaxH3Pipeline makes, stage for stage.</summary>
+    /// <summary>The reports a MiniMax-H3 clip makes on the diffusion runtime's video pipeline, stage for stage.</summary>
     private static List<ScriptItem> MiniMaxScript(int steps, bool ditCached)
     {
         var reports = new List<VideoGenerationProgress>
@@ -621,7 +621,7 @@ public sealed class VideoTelemetryTests : IDisposable
     }
 
     /// <summary>
-    /// The reports Ltx25Pipeline makes for a two-stage clip. With <paramref name="heartbeats"/>,
+    /// The reports LTX 2.5 makes for a two-stage clip (its family on the diffusion runtime). With <paramref name="heartbeats"/>,
     /// periodic ticks are interleaved, two of them from another thread; each names a phase, a
     /// stage or a step that would change the trace if it were taken for a report.
     /// </summary>

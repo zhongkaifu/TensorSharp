@@ -10,71 +10,44 @@ using System.Collections.Generic;
 namespace TensorSharp.Graph
 {
     /// <summary>
-    /// The operations of a backend-neutral graph program. Each backend's executor plugin lowers
-    /// them (see <see cref="IGraphExecutor"/>); the parameters follow ggml's semantics, which the
-    /// models were written against (extents innermost first, byte strides, NeoX / multi-axis
-    /// rotary modes).
+    /// The tuning a family measured for its <see cref="GraphProgram.WideTokenProducts"/> programs, by name and nothing else:
+    /// no row thresholds, weight formats, libraries or kernels (D07). The IR states what a program computes; how a backend
+    /// serves it at that width is the backend's lowering policy, which maps the profile to the backend's own routes where
+    /// the family registered them with it (the GGML backend's <c>GgmlWideTokenLowering</c>). A backend with no policy for
+    /// the profile, and a program without one, take the backend's defaults.
     /// </summary>
-    public enum GraphOp
+    public sealed record GraphWideTokenProfile
     {
-        GetRows = 1, Add = 2, Sub = 3, Mul = 4, Div = 5, Scale = 6, ScaleBias = 7,
-        RmsNorm = 8, Norm = 9, L2Norm = 10, GroupNorm = 11, MulMat = 12, MulMatId = 13,
-        Silu = 14, Gelu = 15, GeluQuick = 16, Sigmoid = 17, Softplus = 18, Exp = 19, Neg = 20,
-        Tanh = 21, Relu = 22, Sqr = 23, Sqrt = 24, SwigluSplit = 25, GegluSplit = 26,
-        Reshape = 27, View = 28, Permute = 29, Transpose = 30, Cont = 31, Cast = 32, Cpy = 33,
-        SetRows = 34, RopeExt = 35, FlashAttnExt = 36, SoftMaxExt = 37, Argsort = 38, TopK = 39,
-        SumRows = 40, SsmConv = 41, GatedDeltaNet = 42, Concat = 43, Clamp = 44, Repeat = 45,
-        Pad = 46, Mean = 47, AddId = 48, Argmax = 49, KvWindow = 50, Swiglu = 51, Geglu = 52, RopeMulti = 53,
-        /// <summary>Routed SwiGLU experts whose weights stay in host memory: srcs x [n, rows], ids (I32 [k, rows]),
-        /// route weights ([k, rows]), then the stacked gate, up and down experts, and optionally the next offloaded
-        /// layer's router and gate stack (a hint: an executor may read that layer's predicted experts ahead); Ip: the
-        /// layer, n_ff. Result
-        /// [n, rows] = sum over k of w * down(silu(gate x) * up x) for each row's experts. An executor with
-        /// <see cref="GraphCapabilities.HostExperts"/> pauses the program there (an accelerator tier registered
-        /// for the gate stack runs the routes it holds); the others do not take it.</summary>
-        MoeHostExperts = 54,
-        /// <summary>A lightning indexer's scores (ggml_lightning_indexer): srcs q [d, heads, rows], keys [d, 1, n],
-        /// the heads' weights [heads, rows] and a mask [n, rows] (F16). Result [n, rows] = sum over heads of
-        /// weight * relu(q_head . key) plus the mask.</summary>
-        LightningIndexer = 55,
-        /// <summary>A top-k selection's attention mask (ggml_top_k_mask): srcs mask [n_kv, rows], picks [n_top, rows]
-        /// (I32), then, where Ip[0..2] are set, each pick's score [n_pick, rows] (a pick lives while its score is
-        /// above -inf), the cells of each pick [n_cells, n_pick] (I32; else a pick is a cell) and cells every row keeps
-        /// [n_extra, rows] (I32). Result [n_kv, rows]: the mask's value at a kept cell, -inf elsewhere; cells out of
-        /// range are skipped.</summary>
-        TopKMask = 56,
-        /// <summary>This rank's partial [n, rows] summed over its tensor-parallel group (every rank gets the total): srcs the
-        /// partial, which no other node reads. The ranks' programs run in lockstep (see <see cref="IGraphCollective"/>), so
-        /// every rank reaches its reduce before any rank reads the total.</summary>
-        AllReduce = 57,
-        /// <summary>A 2-D convolution with zero padding (ggml_conv_2d): srcs the kernel [KW, KH, IC, OC] (F32 or F16) and x
-        /// [W, H, IC, N] (F32). Ip: stride0, stride1, padding0, padding1, dilation0, dilation1 (axis 0 is the width). Result
-        /// [OW, OH, OC, N] (F32), OW = (W + 2 p0 - d0 (KW - 1) - 1) / s0 + 1 (OH alike). With an F16 kernel x is read at F16
-        /// (ggml's im2col columns for it), with an F32 kernel at F32.</summary>
-        Conv2d = 58,
-        /// <summary>Reflect padding along ne0 (ggml_pad_reflect_1d): srcs x (F32, contiguous). Ip: p0 (before), p1 (after),
-        /// each less than ne0. Result [p0 + ne0 + p1, ne1, ne2, ne3]: column p0 + i is x's column i, column p0 - j (1 &lt;= j &lt;=
-        /// p0) is x's column j and column p0 + ne0 - 1 + j (1 &lt;= j &lt;= p1) is x's column ne0 - 1 - j (the edge not
-        /// repeated). Padding of two axes is two passes, the second over a transpose.</summary>
-        PadReflect1d = 59,
-        /// <summary>A depthwise 2-D convolution over rows of channels (ggml_conv_2d_dw_direct's arithmetic, in the layout the
-        /// IR's token rows already have): srcs x [C, W, H, N] (channels innermost) and the kernel [KW, KH, 1, C] (ggml's
-        /// depthwise kernel layout, F32). Ip: stride0, stride1, pad0, pad1, dilation0, dilation1 (index 0 along W, 1 along H;
-        /// zero padding on both sides). Result [C, OW, OH, N] with OW = (W + 2 pad0 - dilation0 (KW - 1) - 1) / stride0 + 1
-        /// (OH likewise): output (c, ow, oh, n) is the sum over the kernel taps, ky outer and kx inner, of
-        /// kernel[kx, ky, 0, c] * x[c, ow stride0 + kx dilation0 - pad0, oh stride1 + ky dilation1 - pad1, n], taps that fall
-        /// outside x contributing nothing.</summary>
-        DepthwiseConv2d = 70,
-        /// <summary>GELU in its exact form, 0.5 x (1 + erf(x / sqrt 2)) (ggml_gelu_erf; <see cref="Gelu"/> is ggml_gelu's tanh
-        /// approximation). Executors without an erf kernel evaluate erf with Abramowitz and Stegun's 7.1.26 (|error| below
-        /// 1.5e-7), as ggml-metal does.</summary>
-        GeluErf = 71,
+        public GraphWideTokenProfile(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("A wide-token profile has a name.", nameof(name));
+            Name = name;
+            Key = StableKey(name);
+        }
+
+        /// <summary>The profile's name, as the family and a backend's policy know it.</summary>
+        public string Name { get; }
+
+        /// <summary>The profile's part of a program's signature: FNV-1a over the name's UTF-16 code units, the same in every
+        /// process and run (unlike <see cref="string.GetHashCode()"/>), so a signature stays deterministic.</summary>
+        public long Key { get; }
+
+        private static long StableKey(string name)
+        {
+            ulong h = 14695981039346656037UL;
+            foreach (char c in name)
+            {
+                h ^= c;
+                h *= 1099511628211UL;
+            }
+            return unchecked((long)h);
+        }
     }
 
     /// <summary>
-    /// A tensor-parallel group's sum for executors whose ranks' programs are traced in lockstep on one thread: each
-    /// rank's <see cref="GraphOp.AllReduce"/> hands its partial in, and the last rank's arrival sums them in place (the
-    /// group's collective), before the trace emits any rank's next node.
+    /// A tensor-parallel group's sum for the tensor executors, whose ranks' plans run in lockstep on one thread
+    /// (TensorGraphExecutor.RunRanked): each rank's <see cref="GraphOp.AllReduce"/> hands its partial in, and the last rank's
+    /// arrival sums them in place (the group's collective) before any rank runs its next op.
     /// </summary>
     public interface IGraphCollective
     {
@@ -92,12 +65,14 @@ namespace TensorSharp.Graph
         State = 1,
         /// <summary>Per-run values (activations, positions, masks, write indices).</summary>
         Input = 2,
+        /// <summary>State scratch. This program writes every byte that its consumers will read, including reads by later programs.</summary>
+        OverwrittenState = 3,
     }
 
     /// <summary>Element formats of leaves: GGUF's tensor type ids (the formats weights arrive in).</summary>
     public static class GraphFormat
     {
-        public const int F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8, I32 = 26, I64 = 27, BF16 = 30;
+        public const int F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, I32 = 26, I64 = 27, BF16 = 30;
     }
 
     /// <summary>
@@ -134,6 +109,11 @@ namespace TensorSharp.Graph
         /// <summary>The key a backend's resident copy is registered under.</summary>
         IntPtr CacheKey { get; }
         long Bytes { get; }
+
+        /// <summary>An F32 weight whose products keep exact F32 arithmetic on every backend (no TF32, no half operands): a LoRA
+        /// factor, whose small updates the narrowed products would lose. An executor's direct products
+        /// (<c>TensorGraphExecutor.DirectProducts</c>) honor it.</summary>
+        bool ExactProducts => false;
     }
 
     /// <summary>Stacked experts (<see cref="IGraphWeight.Ne2"/> of them) whose members a backend can
@@ -142,10 +122,6 @@ namespace TensorSharp.Graph
     {
         IGraphWeight Expert(int index);
     }
-
-    /// <summary>How a leaf spreads over tensor-parallel ranks: along <see cref="Axis"/>, <see cref="Ne"/>
-    /// holding each (segment, rank)'s extent, segment s repeating <see cref="Nr"/>[s] times.</summary>
-    public sealed record GraphSplit(int Axis, long[] Ne, uint[] Nr);
 
     public enum GraphNodeKind : byte { Leaf, Op, Effect, Output, Alias, Boundary, Fused, FusedEnd }
 
@@ -188,12 +164,14 @@ namespace TensorSharp.Graph
         /// <summary>A hyper-connection read: each of the hc residual streams RMS-normed and the row scaled by the gammas
         /// (xn), the low-rank gate sigmoid(up · silu(down · xn / hc)), the streams' gated mean and the injection
         /// weights inject · xn. Inputs: the streams [hc * n, rows], the gammas [hc * n], then the down [hc * n, lr],
-        /// inject [hc * n, hc] and up [lr, hc * n] weights (no per-tensor scale). Ip: n, hc, lr. Fp: eps. Results: the
-        /// mix [n, rows] and the injection weights [hc, rows].</summary>
+        /// inject [hc * n, hc] and up [lr, hc * n] weights (no per-tensor scale). Ip: n, hc, lr, optionally 1 for
+        /// single-token decode lanes. Fp: eps. Results: the mix [n, rows] and injection weights [hc, rows].</summary>
         HcRead = 6,
         /// <summary>A prompt chunk's hyper-connection scatter: the residual streams plus the block output in every stream,
         /// weighted by 2 * sigmoid(inject / hc). Inputs: the residual streams [hc * n, rows], the block output [n, rows]
-        /// and the read's injection weights [hc, rows]. Ip: n, hc. Result: the residual streams [hc * n, rows].</summary>
+        /// and the read's injection weights [hc, rows]. Optional next-read inputs: gamma [hc * n] for a prepared
+        /// <see cref="HcNorm"/>, or gamma and projection [hc * n, hc] for a prepared decode read, with Fp eps.
+        /// Ip: n, hc. Result: the residual streams [hc * n, rows].</summary>
         HcScatter = 7,
         /// <summary>A prompt chunk's hyper-connection mix: the streams' mean of the normed rows gated by sigmoid of their
         /// gates. Inputs: the normed streams and the gates before their sigmoid, both [hc * n, rows]. Ip: n, hc. Result:
@@ -223,7 +201,14 @@ namespace TensorSharp.Graph
         /// [idxDim, idxHeads, rows] (rotated), the indexer cache [2 idxDim, capacity], the attention's queries [d, heads, rows],
         /// the K and V caches [d, capacity, kvHeads] and the rows' KV indices [rows] (the rows the step wrote). Ip: R, picks,
         /// the window (the keys the mask spans), idxDim, idxHeads, heads, kvHeads, d, the attention's key bound (its kvMax).
-        /// Fp: the attention's scale, the indexer's weight of every head. Result: the attention [d, heads, rows].</summary>
+        /// In optional Ip[9], bit value 1 requests sparse prefill and bit value 4 requests indexed attention for one canonical row,
+        /// whether it is a decode token or a prompt's final chunk and whether the graph replays.
+        /// Bit value 2 opts into scoring the mapped pooled keys directly during indexed decode.
+        /// Both use the canonical layout. Rows are absolute cache positions,
+        /// block b maps in order to cells [b * ratio, (b + 1) * ratio), and the tail consists of the current
+        /// incomplete block up to the query position. The mask is plain causal, K/V are cache prefixes, and
+        /// the enclosed attention reads the region's query through permutation [0, 2, 1, 3].
+        /// Fp: attention scale and indexer head weight. Result: attention [d, heads, rows].</summary>
         QsaAttention = 13,
         /// <summary>A sparse attention layer's indexer keys for one sequence's rows (Qwen 3.8's QSA): each row's raw key into
         /// its [raw | pooled] row of the indexer cache (the pooled half 0 times the raw key), and every block the rows complete
@@ -343,7 +328,8 @@ namespace TensorSharp.Graph
         RingAttentionLanes = 26,
         /// <summary>Several sequences' attentions of one layer (a batched verify's windows, each over its own caches): the
         /// sequences' cache writes and attention ops, which read the region's inputs and each sequence's own caches alone.
-        /// Inputs: the step's q, k and v. Results: each sequence's attention [heads * dv, its rows], in order. An executor may run
+        /// Inputs: the step's q, k and v, or just q when a preceding region wrote the caches. Results: each sequence's
+        /// attention [heads * dv, its rows], in order. An executor may run
         /// the region's ops at its end and launch the sequences' attention kernels together (each sequence's values its ops');
         /// any other computes the ops in place.</summary>
         SequenceAttentions = 27,
@@ -362,6 +348,194 @@ namespace TensorSharp.Graph
         /// eps. Result: the concatenation [heads * d, every sequence's rows]. An executor may run every sequence's norm in one
         /// dispatch into the concatenation; each value is its op's.</summary>
         GatedRmsNorms = 29,
+        /// <summary>Inkling 2's attention over one sequence's keys (Inkling2RuntimeModel): the keys a row sees found from the
+        /// positions, each score's relative bias gathered from the row's table. Inputs: q [d, rows, heads], K [d, keys, kv]
+        /// and V [dv, keys, kv] (F16 or F32), T [extent + 1, heads, rows] (B r - t by distance, the last entry - t) and the
+        /// step's positions (I32). Ip: the ring's cells (0: a linear window), the extent, the band (0: none), the first
+        /// key's position (a linear window), the attention floor, the rows' first index in the positions. Fp: the scale.
+        /// Result: [dv, heads, rows]. The region's ops are a placeholder: a family emits it only for an executor that serves
+        /// it (<see cref="GraphCapabilities.RelativeBiasAttention"/>), and one that cannot fails the build.</summary>
+        InklingAttention = 30,
+        /// <summary>Inkling 2's L2 clip: each [d] vector of x [d, heads, rows] (contiguous), after the optional per-channel
+        /// scale w [d, heads] (Ip[0] = 1), times min(1, threshold / (||v|| + 1e-6)). Inputs: x[, w]. Ip: has the scale. Fp:
+        /// threshold. Result: [d, heads, rows].</summary>
+        InklingClip = 31,
+        /// <summary>Inkling 2's causal short convolution of one sequence's rows with its residual: out = scale (x + conv), conv
+        /// the static taps over [window | x] (ggml_ssm_conv's order: tap i of output t reads input t + i, the last tap the row
+        /// itself) plus, with dynamic taps, each head's x[t - L] times the row's lag-L tap; the window then holds the last
+        /// taps - 1 inputs. Inputs: x [channels, rows] (contiguous), the window [taps - 1, channels] (a view of the state leaf,
+        /// written in place), the kernel [taps, channels][, the dynamic taps [taps * heads, rows]]. Ip: heads (0: none). Fp:
+        /// scale. Result: [channels, rows].</summary>
+        InklingConv = 32,
+        /// <summary>Inkling 2's attention over depth: the states [hidden, n, rows] (a strided view of the stream) RMS-normed
+        /// with no weight, scored against each query (the weight [hidden, queries]), softmax over the n states of the scores
+        /// times Fp[1], and the normed states' mix [hidden, queries, rows]. Fp: eps, scale.</summary>
+        InklingMix = 33,
+        /// <summary>Inkling 2's loop controller: x - tanh(forget g) x + tanh(gain g) m, g = down [rms(x); rms(m)] (no norm
+        /// weight). Inputs: x and m [hidden, rows] (contiguous), down [2 hidden, rank], gain and forget [rank, hidden] (F32).
+        /// Fp: eps. Result: [hidden, rows].</summary>
+        InklingControl = 34,
+        /// <summary>Inkling 2's router: probs = sigmoid(logits [E, rows]), the top K of probs + bias (a tie to the lower
+        /// expert) and their unbiased probs normalized (sum + 1e-20) and times Fp[0]. Inputs: logits, bias [E]. Ip: K. Results:
+        /// the ids [K, rows] (I32) and the weights [1, K, rows].</summary>
+        InklingRoute = 35,
+        /// <summary>Inkling 2's SITU over a fused gate|up product [2 ff, K, rows] (gate the first ff rows):
+        /// beta tanh(g / beta) sigmoid(g) * lb tanh(u / lb). Fp: beta, lb. Result: [ff, K, rows].</summary>
+        InklingSitu = 36,
+        /// <summary>Inkling 2's routed experts' weighted sum: sum_k down[:, k] * weights[k] for each row, the products rounded
+        /// and added in expert order. Inputs: down [hidden, K, rows] (contiguous), weights [1, K, rows]. Result: [hidden, rows].</summary>
+        InklingExpertSum = 37,
+        /// <summary>Inkling 2's routed experts' products for a few rows, as MulMatId: experts [K, M, E] (quantized), x
+        /// [K, 1 or used, rows] (F32), ids [used, rows] (I32) -> [M, used, rows]. Served where the kernel takes the weight
+        /// type and the rows (each expert the rows picked read once for all of its pairs); otherwise its MulMatId runs.</summary>
+        InklingExperts = 38,
+        /// <summary>Several sequences' short convolutions at once: x [channels, rows] (the step's rows), kernel [taps,
+        /// channels][, dynamic taps [taps * heads, rows]], then per sequence its window leaf [taps - 1, conv channels] (and,
+        /// in a verify, its history leaf). Ip: heads (0: none), verify (1), sequences, the channels' offset in the leaves,
+        /// taps - 1, each sequence's rows. Fp: scale. Result: [channels, rows].</summary>
+        InklingConvBatch = 39,
+        /// <summary>Inkling 2's DSpark pick: logits = base [padded, lanes] (any column stride) + fold [padded, lanes] + bias
+        /// [padded], their first Ip[0] (vocab) entries' argmax and the probability there of softmax(Fp[0] tanh(logits / Fp[0])).
+        /// Results: the pick [lanes] (I32), its probability [1, 1, lanes] and the pick as F32 [1, lanes].</summary>
+        InklingDraftPick = 40,
+        /// <summary>Inkling 2's relative-bias table in F16: W [rel, extent + 1] (F32) by r [rel, heads, rows] (F32, any row
+        /// strides) -> [extent + 1, heads, rows] (F16), each entry the dot of W's column and the head and row's r.</summary>
+        InklingRelTable = 41,
+        /// <summary>A rotary embedding of interleaved pairs from tables, its results half-split (Qwen-Image-2.1's): x [D, heads,
+        /// rows] (F32, contiguous), cos and sin [D/2, rows]. Result [D, heads, rows]: per head, out[j] = x[2j] cos[j] - x[2j+1]
+        /// sin[j] and out[D/2 + j] = x[2j+1] cos[j] + x[2j] sin[j], each product rounded before the sum (the region's ops:
+        /// stride-2 views of the pairs, the tables broadcast over the heads, and a concatenation of the two halves). Rotating
+        /// q and k by the same permutation leaves their products unchanged.</summary>
+        PairRotary = 42,
+        /// <summary>Gemma 4's routed experts (a MoE layer's routed branch): each row's top-K experts by the softmax of its router
+        /// logits (a tie to the lower expert), their probabilities renormalized over the K and times each picked expert's scale
+        /// where Ip[1] = 1, and the weighted sum of their GeGLU feed-forwards: down · (gelu(gate · x) * (up · x)) with gate and up
+        /// the halves of one fused stack (gate first; ggml_gelu's tanh form). Inputs: x [n, rows] (the experts' normed input),
+        /// the router logits [E, rows], the fused gate_up stack [n, 2 ff, E], the down stack [ff, n, E], then (Ip[1] = 1) the
+        /// per-expert scales [E] (F32). Ip: K, scales. Result: [n, rows].</summary>
+        GegluRoutedExperts = 43,
+        /// <summary>A rotary embedding with a table per head (LTX 2.5's split RoPE, every head at its own frequencies): NeoX's
+        /// half-split rotation over the whole head, of x RMS-normed over each whole row times its weight first where Ip[0] = 1.
+        /// Inputs: x [D * heads, rows] (F32, contiguous), cos and sin [D/2, heads, rows] (F32, contiguous), then the norm's weight
+        /// [D * heads]. Ip: normed. Fp: the norm's eps. Result [D, heads, rows]: out[j] = x[j] cos[j] - x[D/2 + j] sin[j] and
+        /// out[D/2 + j] = x[D/2 + j] cos[j] + x[j] sin[j], each product rounded before the sum (the region's ops: a nested
+        /// <see cref="RowNorm"/>, views of the two halves, products and a concatenation). An executor with a fused rotary kernel
+        /// serves it with that kernel, in place on the norm's result.</summary>
+        HeadRotary = 44,
+        /// <summary>Per-head output gates (LTX 2.5's to_gate_logits): attn [D * heads, rows] times scale * sigmoid(logit) of its
+        /// head and row. Inputs: attn and logits [heads, rows] (F32, contiguous). Fp: scale. Result [D * heads, rows]; the ops:
+        /// the sigmoid, the scale and a multiply broadcast over each head's D values.</summary>
+        HeadGate = 45,
+        /// <summary>A row normalization as the backend's norm kernel computes it: Ip[0] 0 is the RMS norm x / sqrt(mean(x^2) +
+        /// eps), 1 the layer norm (x - mean) / sqrt(var + eps), times a per-column weight [n] where Ip[1] = 1 (else a weight of
+        /// ones). Inputs: x [n, rows] (F32, contiguous), then the weight. Fp: eps. Result [n, rows]. The ops: ggml's rms_norm or
+        /// norm, then the weight's multiply; a tensor executor serves it with its norm kernel, the weight in the same pass.</summary>
+        RowNorm = 46,
+        /// <summary>Unmasked attention in F32 throughout (no F16 narrowing of K or V): softmax(scale q k^T) v per head over q [D,
+        /// heads, rows] and k and v [D, heads, keys] (F32, contiguous), then, with a fourth input, per-head output gates (a nested
+        /// <see cref="HeadGate"/>: the logits [heads, rows], Fp[1] its scale). Fp: scale, the gates' scale. Result [D * heads,
+        /// rows]. The ops: an F32 flash attention (and the gates' ops); a tensor executor serves it with its F32 attention over
+        /// bounded score scratch, gating the result in place.</summary>
+        FullAttention = 47,
+        /// <summary>GPT-OSS's routed experts (a MoE layer's feed-forward): each row's top-K experts by its router logits (a tie to
+        /// the lower expert), the softmax over those K as the route weights, and the weighted sum of their clamped SwiGLU
+        /// feed-forwards: down · swiglu_oai(gate · x + gate bias, up · x + up bias) + down bias, each expert's biases its own
+        /// (<see cref="GraphOp.SwigluOai"/> at Fp alpha and limit). Inputs: x [n, rows] (the experts' normed input), the router
+        /// logits [E, rows] (their bias added), the gate, up and down stacks [n, ff, E], [n, ff, E], [ff, n, E], then the biases
+        /// (F32) [ff, E], [ff, E], [n, E]. Ip: K, whether the down bias is added (0 on a tensor-parallel rank past the first, whose
+        /// partial the all-reduce sums). Fp: alpha, limit. Result: [n, rows].</summary>
+        OaiRoutedExperts = 48,
+        /// <summary>A diffusion transformer's unmasked attention over q, k and v [D * heads, rows] (contiguous projections; k and
+        /// v may have other rows than q: a cross-attention's text), with (Ip[0] = 1) q and k first rotated pair by pair: each
+        /// head's pairs (2j, 2j + 1) by the row's angle, from cos and sin [D, rows] that repeat each pair's value (cos[2j] =
+        /// cos[2j + 1]). Inputs: q, k, v, then with rotation cos and sin. Ip: rotate, heads. Fp: scale. Result: [D * heads, rows].
+        /// The ops (<see cref="GraphDitRegions.PairRotaryAttention"/>) are Wan's native graph: the rotated q and k written half
+        /// against half (the even results, then the odd: a permutation of each head's dims both share, so their products are
+        /// the same), K and V cast to F16, an F32-accumulated flash attention. A tensor executor serves it as the retired direct
+        /// Wan DiT ran it: q and k rotated in place, then its attention (a streaming kernel, or chunked GEMMs past 100 GFLOP).</summary>
+        PairRotaryAttention = 49,
+        /// <summary>Several sequences' one-row causal convolutions of one gated delta-net layer (a decode step of several
+        /// sequences, each on its own conv window): per sequence the concatenation of its window [taps - 1, channels] with its
+        /// row, the <see cref="GraphOp.SsmConv"/>, and the window advanced past the row (a copy of the concatenation's last
+        /// taps - 1 rows into the window, an effect); the sequences' results concatenated along the rows. Inputs: x
+        /// [channels, n] (each sequence's row, at any row stride), the kernel [taps, channels], then each sequence's window, in
+        /// order. Result: [channels, n] (no activation). An executor may run every sequence's in one dispatch, advancing the
+        /// windows in place.</summary>
+        DeltaNetDecodeConvs = 50,
+        /// <summary>Several sequences' one-row delta-rule steps of one gated delta-net layer (a decode step, each sequence on its
+        /// own state): per sequence its <see cref="GraphOp.GatedDeltaNet"/> over its row of q, k, v, g and beta and its state,
+        /// the new state copied back (an effect); the outputs side by side. Inputs: q, k [dk, kHeads, 1, n], v [dv, vHeads, 1,
+        /// n], g, beta [1, vHeads, 1, n] (each sequence's at any stride), then each sequence's state [dk, dv, vHeads], in
+        /// order. Result: [dv, vHeads, n]. An executor may run every sequence's in one dispatch, updating the states in place;
+        /// each sequence's values are its op's.</summary>
+        DeltaNetDecodeScans = 51,
+        /// <summary>DeltaNetDecodeConvs followed by SiLU over the packed QKV rows. The inner convolution region
+        /// remains available to executors that run the activation separately.</summary>
+        DeltaNetDecodeActivatedConvs = 52,
+        /// <summary>DeltaNetDecodeScans from packed, convolved QKV rows and untransformed gates. Inputs: QKV [dk * kHeads
+        /// * 2 + dv * vHeads, n], raw alpha and beta [vHeads, n], dt bias and decay coefficient [vHeads], then each
+        /// sequence's state [dk, dv, vHeads]. Ip: dk, kHeads, dv, vHeads. Fp: Q/K normalization epsilon. The fallback
+        /// prepares the Q/K norms and gates and runs DeltaNetDecodeScans.</summary>
+        DeltaNetDecodePackedScans = 53,
+        /// <summary>A batch of single-query dense attentions over independent F16 cache windows. Inputs: queries
+        /// [d, heads, sequences], then each sequence's K and V windows [d, keys, kvHeads] and F16 additive mask [keys].
+        /// Fp: dot-product scale. Result: F32 [d * heads, sequences]. The fallback is each sequence's masked
+        /// FlashAttnExt and the row join.</summary>
+        BatchedDenseDecodeAttention = 54,
+        /// <summary>One raw QSA indexer key and its last complete pooled block per sequence. Inputs: raw keys
+        /// [128, sequences], F32 norm weight, then each sequence's F16 [256, capacity] cache, scalar I64 write row
+        /// and I32 rotary position of its last complete block. Ip: NeoX rotary width. Fp: RMS epsilon, frequency base,
+        /// frequency scale and attention factor. A consumer schedules the region's sole result as an effect.</summary>
+        BatchedQsaKeys = 55,
+        /// <summary>Store one prepared K/V row into each sequence's own F16 caches. Inputs: F32 K and V rows
+        /// [d, kvHeads, sequences], followed by each sequence's F16 K and V caches and scalar I64 write row.
+        /// The caller schedules the region's sole result as an effect.</summary>
+        BatchedDecodeKvStores = 56,
+        /// <summary>Qwen4 PLE single-token short convolution, causal history update and residual addition.
+        /// Inputs: normalized and gated rows, stream, tap weights, then per-sequence F32 histories.
+        /// Ip: dilation. Result: updated stream rows.</summary>
+        BatchedPleConv = 57,
+        /// <summary>Starts an independent shared expert on a CUDA stream. Inputs: x [hidden, rows] and the
+        /// gate, up and down weights. Result: the expert's ungated F32 output [hidden, rows].</summary>
+        SharedExpertFork = 58,
+        /// <summary>Waits for a SharedExpertFork before reading its results. Inputs: shared expert output,
+        /// routed expert output, and the original x. Result aliases the shared expert output.</summary>
+        SharedExpertJoin = 59,
+        /// <summary>Qwen4 PLE CUDA lookup from a retained read-only FP8 table. The I32 input holds 16 row IDs per sequence.
+        /// Ip names the registered table. Result: F32 [2048, sequences]. Emitted only after table registration succeeds.</summary>
+        PleUvaLookup = 60,
+        /// <summary>Join contiguous F32 row groups of the same width in sequence order.</summary>
+        PrefillRowJoin = 61,
+        /// <summary>Short prompt GDN scans with separate F32 state per sequence. Inputs repeat Q, K, V, scalar gate,
+        /// beta and live state for each sequence. Outputs are each sequence's score rows and the live states advance in place.
+        /// A trailing 1 after the sequence lengths asks for one flat result in sequence order.</summary>
+        DeltaNetPrefillScans = 62,
+        /// <summary>Depthwise causal F32 convolution and SiLU over a prompt chunk. Inputs are activations
+        /// [channels, rows], preceding history [taps - 1, channels] and weights [taps, channels].
+        /// Outputs are [channels, rows] and the next history [taps - 1, channels]. No state is mutated.</summary>
+        PrefillCausalConvSilu = 63,
+        /// <summary>Normalize each of hc streams separately and multiply by its F32 gamma. Inputs: residual streams
+        /// [hc * n, rows], gamma [hc * n]. Ip: n, hc. Fp: eps. Result: F32 [hc * n, rows]. A preceding
+        /// <see cref="HcScatter"/> may prepare this result with the same gamma and epsilon.</summary>
+        HcNorm = 64,
+        /// <summary>Weighted sum of routed expert projections. Inputs: F32 projections [hidden, K, rows], router weights
+        /// [1, K, rows] and optional outer expert scales [1, K, rows]. Each route is multiplied by its outer scale first,
+        /// if present, then by its router weight. Products are rounded separately and added in route order, starting
+        /// with the first route. Result: F32 [hidden, rows]. GGML CUDA can fuse the product into its native reduction
+        /// for eligible resident experts, with Ip[0] = 1 for decode and 2 for speculative verification.</summary>
+        MoeWeightedReduce = 65,
+        /// <summary>Largest 16 DFlash2 selector logits per row in descending radix order, then ascending token ID.
+        /// Input: F32 logits [vocabulary, rows]. Result: I32 token IDs [16, rows].</summary>
+        DFlashSelectorTop16 = 66,
+        /// <summary>Hyper-connection up projection for one, two, or four rows. Inputs: F32 low-rank activation and Q6_K matrix.
+        /// Result: F32 projected gates.</summary>
+        HcThinQ6Up = 68,
+        /// <summary>The two packed gated-delta projections read the same input row. Inputs: F32 activation,
+        /// Q5_K [QKV | gate] weights, and Q8_0 [beta | alpha] weights. Results: the two F32 products.</summary>
+        SharedGdnDecodeProjections = 69,
+        /// <summary>Exact greedy selection over a Q6_K projection using a losslessly prepared screening plane.
+        /// Inputs: the ordinary logits node and the packed screening weights. Result: one I32 token ID.</summary>
+        Q6ScreenedGreedy = 70,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);
@@ -381,7 +555,6 @@ namespace TensorSharp.Graph
         public long Bytes { get; init; }
         /// <summary>The node an effect, output or alias refers to.</summary>
         public int Node { get; init; }
-        public GraphSplit? Split { get; init; }
         /// <summary>A leaf's object for backends that run on tensors: the <see cref="Tensor"/> of a weight
         /// or state, or the <see cref="IGraphWeight"/> of a quantized weight (null for inputs).</summary>
         public object? Handle { get; init; }
@@ -391,17 +564,19 @@ namespace TensorSharp.Graph
     public sealed class GraphProgram
     {
         internal GraphProgram(GraphNode[] entries, int nodeCount, long[] outputFloats, bool replayable, bool reorder,
-            int[]? tensorParallelRanks, (ulong, ulong) signature, bool floatProducts = false, bool wideTokenProducts = false)
+            (ulong, ulong) signature, bool floatProducts = false, bool wideTokenProducts = false,
+            bool q8Nvfp4Activations = false, bool backendFusions = false)
         {
+            BackendFusions = backendFusions;
             Entries = entries;
             NodeCount = nodeCount;
             OutputFloats = outputFloats;
             Replayable = replayable;
             Reorder = reorder;
-            TensorParallelRanks = tensorParallelRanks;
             Signature = signature;
             FloatProducts = floatProducts;
             WideTokenProducts = wideTokenProducts;
+            Q8Nvfp4Activations = q8Nvfp4Activations;
         }
 
         public IReadOnlyList<GraphNode> Entries { get; }
@@ -412,8 +587,6 @@ namespace TensorSharp.Graph
         public bool Replayable { get; }
         /// <summary>The backend may reorder independent work for concurrency.</summary>
         public bool Reorder { get; }
-        /// <summary>Ranks the program spreads over (tensor parallelism), or null.</summary>
-        public int[]? TensorParallelRanks { get; }
         /// <summary>A hash of everything that shapes the program (not its per-run input values).</summary>
         public (ulong, ulong) Signature { get; }
         /// <summary>
@@ -421,23 +594,43 @@ namespace TensorSharp.Graph
         /// an executor whose own kernels for them would round the activations first multiplies an F32 copy of the weight's
         /// values instead. The direct CUDA executor's int8 tensor-core products quantize them to q8_1, and its prompt-size F16
         /// GEMM rounds them to half. The managed executor's q8_0 product is an integer dot. A network's choice, for one held to
-        /// an F32 oracle; the decoder's steps leave it off. The GGML builders and MLX run as before.
+        /// an F32 oracle; the decoder's steps leave it off. MLX's compressed products round the activations to half from a few
+        /// rows on, and an F16 weight's GEMM computes in half: there such a program takes MLX's F32-activation routes. The GGML
+        /// builders run as before.
         /// </summary>
         public bool FloatProducts { get; }
         /// <summary>The program's products have thousands of rows (a diffusion denoiser's step over a whole image): an
         /// executor may run its weight products on wide-GEMM routes it keeps for that, serve regions it fuses only at that
         /// width, and drop a power-of-two scale pair around a product such a route takes, which keeps F32's exponent range
         /// (<see cref="GraphProgramBuilder.MarkWideTokenProducts"/>). The GGML executor's on ggml_cuda: cuBLAS BF16 or int8
-        /// products, cuDNN attention, and the diffusion-transformer regions as its fused nodes; elsewhere it changes
-        /// nothing.</summary>
+        /// products, cuDNN attention, and the diffusion-transformer regions as its fused nodes, on the routes its policy
+        /// gives the program's <see cref="WideTokenProfile"/> (or its defaults); elsewhere it changes nothing.</summary>
         public bool WideTokenProducts { get; }
+        /// <summary>The program's NVFP4 products quantize their activation rows to 8 bits, prompt rows included (the model's
+        /// <see cref="Nvfp4PromptActivations.Q8"/>; <see cref="GraphProgramBuilder.MarkQ8Nvfp4Activations"/>). The GGML
+        /// executor asks ggml for it per product (<c>ggml_prec_set_src(product, GGML_PREC_Q8, 1)</c>), which ggml-cuda's
+        /// product kernels honour on Blackwell instead of their native NVFP4 activations; on every other route the
+        /// activations are 8-bit already.</summary>
+        public bool Q8Nvfp4Activations { get; }
+
+        /// <summary>The backend's own fusions of this program's chains get the allocation dependencies they ask for
+        /// (<see cref="GraphProgramBuilder.MarkBackendFusions"/>): the GGML executor on ggml-cuda runs the backend's graph optimizer
+        /// hook before allocating (ggml_backend_cuda_graph_optimize: no reorder without GGML_CUDA_GRAPH_OPT), so a fusion whose
+        /// inputs the allocator would otherwise have handed to its output (the routed experts' weighted sum,
+        /// moe_weighted_reduction) runs as one kernel at every width. A family opts in where it measured it.</summary>
+        public bool BackendFusions { get; }
+
+        /// <summary>The tuning a <see cref="WideTokenProducts"/> program's family measured for it, as a backend-neutral key
+        /// (<see cref="GraphWideTokenProfile"/>; part of the signature), or null: each backend's defaults. What it means on a
+        /// backend is that backend's lowering policy, not the IR's.</summary>
+        public GraphWideTokenProfile? WideTokenProfile { get; init; }
     }
 
     /// <summary>
     /// Records a <see cref="GraphProgram"/>. In hash-only mode nothing is kept but the signature, so
     /// a caller can look up a compiled plan for a step before recording it.
     /// </summary>
-    public sealed class GraphProgramBuilder
+    public sealed class GraphProgramBuilder : IGraphOpEmitter
     {
         private readonly List<GraphNode>? _entries;
         private readonly List<long> _outputs = new();
@@ -445,6 +638,8 @@ namespace TensorSharp.Graph
         private ulong _s1 = 14695981039346656037UL, _s2 = 0x9E3779B97F4A7C15UL;
         private bool _signatureOnly;
         private bool _wideTokenProducts;
+        private bool _q8Nvfp4Activations;
+        private bool _backendFusions;
 
         public GraphProgramBuilder(bool record) => _entries = record ? new List<GraphNode>() : null;
 
@@ -460,8 +655,54 @@ namespace TensorSharp.Graph
             Mix(9);
         }
 
+        /// <summary><see cref="MarkWideTokenProducts"/> with the family's measured tuning (<see cref="GraphProgram.WideTokenProfile"/>):
+        /// its key is part of the signature (also of a hash-only trace), so programs whose profiles a backend lowers differently
+        /// never share a cached plan.</summary>
+        public void MarkWideTokenProducts(GraphWideTokenProfile profile)
+        {
+            ArgumentNullException.ThrowIfNull(profile);
+            MarkWideTokenProducts();
+            if (_profile != null) throw new InvalidOperationException("A program's wide-token profile is marked once.");
+            _profile = profile;
+            Mix(12);
+            Mix(profile.Key);
+        }
+
+        private GraphWideTokenProfile? _profile;
+
+        /// <summary>The profile <see cref="MarkWideTokenProducts(GraphWideTokenProfile)"/> marked, or null.</summary>
+        public GraphWideTokenProfile? WideTokenProfile => _profile;
+
         /// <summary>Whether <see cref="MarkWideTokenProducts"/> was called.</summary>
         public bool WideTokenProducts => _wideTokenProducts;
+
+        /// <summary>The program will carry <see cref="GraphProgram.Q8Nvfp4Activations"/>. Part of the signature; before any
+        /// entry, as <see cref="MarkWideTokenProducts"/>.</summary>
+        public void MarkQ8Nvfp4Activations()
+        {
+            if (NodeCount != 0 || _outputs.Count != 0)
+                throw new InvalidOperationException("Q8Nvfp4Activations is a program attribute: mark it before the first entry.");
+            if (_q8Nvfp4Activations) return;
+            _q8Nvfp4Activations = true;
+            Mix(10);
+        }
+
+        /// <summary>Whether <see cref="MarkQ8Nvfp4Activations"/> was called.</summary>
+        public bool Q8Nvfp4Activations => _q8Nvfp4Activations;
+
+        /// <summary>The program will carry <see cref="GraphProgram.BackendFusions"/>. Part of the signature; before any entry, as
+        /// <see cref="MarkWideTokenProducts"/>.</summary>
+        public void MarkBackendFusions()
+        {
+            if (NodeCount != 0 || _outputs.Count != 0)
+                throw new InvalidOperationException("BackendFusions is a program attribute: mark it before the first entry.");
+            if (_backendFusions) return;
+            _backendFusions = true;
+            Mix(11);
+        }
+
+        /// <summary>Whether <see cref="MarkBackendFusions"/> was called.</summary>
+        public bool BackendFusions => _backendFusions;
 
         public bool Recording => _entries != null;
 
@@ -499,18 +740,17 @@ namespace TensorSharp.Graph
 
         public void Mix(ReadOnlySpan<float> values) { Mix(values.Length); foreach (float v in values) Mix(BitConverter.SingleToInt32Bits(v)); }
 
-        public int Leaf(GraphLeafRole role, int format, ReadOnlySpan<long> ne, IntPtr data, long bytes, GraphSplit? split = null, object? handle = null)
+        public int Leaf(GraphLeafRole role, int format, ReadOnlySpan<long> ne, IntPtr data, long bytes, object? handle = null)
         {
             Mix(1); Mix((int)role); Mix(format); Mix(ne);
             if (role != GraphLeafRole.Input)
             {
-                _signatureOnly = role == GraphLeafRole.State;
+                _signatureOnly = role is GraphLeafRole.State or GraphLeafRole.OverwrittenState;
                 Mix(data.ToInt64());
                 _signatureOnly = false;
                 Mix(bytes);
             }
-            if (split != null) { Mix(100 + split.Axis); Mix(split.Ne); }
-            if (Keeping) Emit(NodeCount, new GraphNode { Kind = GraphNodeKind.Leaf, Role = role, Format = format, Ne = ne.ToArray(), Data = data, Bytes = bytes, Split = split, Handle = handle });
+            if (Keeping) Emit(NodeCount, new GraphNode { Kind = GraphNodeKind.Leaf, Role = role, Format = format, Ne = ne.ToArray(), Data = data, Bytes = bytes, Handle = handle });
             return NodeCount++;
         }
 
@@ -518,8 +758,12 @@ namespace TensorSharp.Graph
 
         public int Op(GraphOp op, int a, int b) => Op(op, stackalloc[] { a, b });
 
+        /// <summary>Records <paramref name="op"/>. Its operand and parameter counts are checked against the graph schema
+        /// (<see cref="GraphOpSchema"/>) here, in recording and hash-only mode alike, so a malformed op is refused while the
+        /// program is built rather than when an executor reads past its arrays.</summary>
         public int Op(GraphOp op, ReadOnlySpan<int> srcs, ReadOnlySpan<long> ip = default, ReadOnlySpan<float> fp = default)
         {
+            if (GraphOpSchema.Check(op, srcs.Length, ip.Length, fp.Length) is { } malformed) throw new ArgumentException(malformed);
             foreach (int src in srcs)
                 if (src < 0 || src >= NodeCount) throw new ArgumentOutOfRangeException(nameof(srcs), $"{op}: source node {src} does not exist");
             Mix(2); Mix((int)op); Mix(srcs); Mix(ip); Mix(fp);
@@ -598,11 +842,15 @@ namespace TensorSharp.Graph
 
         private bool _floatProducts;
 
-        public GraphProgram ToProgram(bool replayable, bool reorder, int[]? tensorParallelRanks = null)
+        public GraphProgram ToProgram(bool replayable, bool reorder)
         {
             if (_entries == null) throw new InvalidOperationException("A hash-only trace has no program.");
-            return new GraphProgram(_entries.ToArray(), NodeCount, _outputs.ToArray(), replayable, reorder, tensorParallelRanks, Signature,
-                floatProducts: _floatProducts, wideTokenProducts: _wideTokenProducts);
+            return new GraphProgram(_entries.ToArray(), NodeCount, _outputs.ToArray(), replayable, reorder, Signature,
+                floatProducts: _floatProducts, wideTokenProducts: _wideTokenProducts, q8Nvfp4Activations: _q8Nvfp4Activations,
+                backendFusions: _backendFusions)
+            {
+                WideTokenProfile = _profile,
+            };
         }
     }
 }

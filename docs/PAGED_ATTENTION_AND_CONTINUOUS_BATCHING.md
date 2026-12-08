@@ -22,7 +22,7 @@ Throughput therefore depends on the selected and accepted execution path. See
 | Prefix cache | The Radix tree (`PrefixTree`, driven by `PrefixCacheCoordinator`) is the default in the server, CLI generation and TensorAgent: one index for reusable pages, retained conversation states and shared-prefix checkpoints. `TS_SCHED_PREFIX_CACHE=0` or `--no-prefix-cache` turns reuse off. See [Radix prefix cache](#radix-prefix-cache). |
 | Batched execution | Models that implement `IBatchedPagedModel.ForwardBatch` pack all scheduled sequences into one model call with explicit `positions`, `slotMapping`, `queryStartLoc`, and per-sequence block tables. |
 | Fallback execution | Path selection is centralized in `ExecutionPlanner`: model+backend capabilities (`ExecutionCapabilities`), operator overrides (`ExecutionOptions`), and per-step request features produce an `ExecutionPlan` (selected path, fallback chain, rejection reasons). A model may still decline a specific batch with `NotSupportedException`; the step then falls to the plan's next candidate, ending in the per-sequence KV-swap path. |
-| Native attention | `TSGgml_PagedAttentionForward` gathers paged K/V in C++ and dispatches `ggml_flash_attn_ext`; GPT OSS uses `TSGgml_PagedAttentionForwardWithSinks`. |
+| Native attention | `TSGgml_PagedAttentionForward` gathers paged K/V in C++ and dispatches `ggml_flash_attn_ext`. |
 | Speculative decoding | Optional speculation for solo (non-concurrent) sequences, and for concurrent ones on the shared decoder runtime (Qwen 3.5 family, Qwen 3.8 Flash Next and the other families it serves): learned draft heads (embedded NextN / MTP, Gemma 4's separate `gemma4-assistant` GGUF, Qwen 3.8 Flash Next's shared MTP head), block drafters (DSpark, DFlash) and the weight-free n-gram speculator. `BatchExecutor` drives the shared `SpeculativeExecution` draft / verify / rollback core for models that implement `ISpeculativeTarget`. Off by default; `--spec` (CLI and server) or `--draft-model`. See [Speculative decoding (MTP / NextN)](#speculative-decoding-mtp--nextn). |
 | Throughput under concurrency | The generic host-resident `BatchedPaged` route does not itself scale aggregate decode; one Gemma 4 measurement saturated near **69 tok/s**. On a model that implements `TryForwardBatchedFusedDecode`, the per-sequence-fused route first attempts one device graph for the active decode subset and falls back per request only when that batch is ineligible or declined. See [Measured Concurrency Behavior](#measured-concurrency-behavior). |
 | Queue API | `/api/queue/status` reports the engine's live load: requests processing, requests waiting for a batch slot, and requests completed. Nothing serializes requests outside the engine. |
@@ -128,7 +128,24 @@ BlockPool + PagedKvStorage   (managed host memory)
    A waiting request is admitted only when the free pool can hold its whole prompt on top of the prompt blocks the running requests still have to allocate; otherwise it stays queued until one finishes (a lone request is always admitted).
 6. If the pool is under pressure (decode growth is not reserved), the scheduler can preempt a running sequence that ranks below the one needing blocks (lower priority, or submitted later), commit its full blocks, free the remainder, and requeue it. A sequence never preempts an older one: it waits a step instead, so a full pool drains oldest-first rather than livelocking long prefills against each other.
 7. `BatchExecutor` executes the scheduled step. It asks `ExecutionPlanner` for the step's `ExecutionPlan` and runs the first candidate path that accepts the step (see [Execution Planning](#execution-planning-capability-model)).
-8. The engine emits sampled tokens to the request handle, checks EOS / max-tokens / abort state, and releases blocks for completed sequences.
+8. The engine emits sampled tokens to the request handle, checks EOS / max-tokens / abort state and the repetition guard, and releases blocks for completed sequences.
+
+The repetition guard (`RepetitionGuard`) ends a generation that has locked into an exact loop, with finish
+reason `repetition`. It is asked after every emitted token, on the output tokens only, and it has two rules:
+
+- **A short unit:** up to 64 tokens, repeated at least 8 times over at least 128 tokens. Examples are
+  `","+` 43 times, or 128 copies of one token.
+- **A long block:** 65 to 4,096 tokens, with the last `max(4096, 4 × period)` tokens an exact copy of the
+  block over and over. That is 18 copies of a 222-token block, and at least four of any block. This
+  rule runs only once the output is 4,096 tokens long, and then every 64 tokens. Each check reads a fixed
+  window at the end of the output, so its cost does not grow with the reply.
+
+Both rules need copies that are identical token for token. Output that repeats its structure but changes
+something in each copy is never stopped: CSV rows, a table, getters, a list, or sections under the same
+headings. One looping round of a tool-call body (an `apply_patch` file, say) is stopped the same way, and
+the skills loop tells the model what repeated and lets it try once more. `TS_SCHED_STOP_REPETITION=0`
+turns the guard off for the host. A request that sets `ignore_eos` runs to its token limit with the guard
+off (`SamplingConfig.StopRepetition = false`).
 
 Prefix adoption is capped so at least one prompt token still runs through the
 model. That keeps logits fresh for sampling even when the entire visible prefix
@@ -182,8 +199,7 @@ Key points:
 
 - **Declared capabilities, not exception probing.** Models declare what they
   can run via `IBatchedPagedModel` getters (`BatchedForwardAvailable`,
-  `SupportsBatchedMultimodal`, `SupportsPerSequenceFusedForward`,
-  `SupportsLinearKVMigration`, …) and the speculative-decoding interfaces
+  `SupportsBatchedMultimodal`, `SupportsPerSequenceFusedForward`, …) and the speculative-decoding interfaces
   (`HasDraftHead`, `SpeculationProfitable`, `SupportsBatchedSpecTrunk`).
   `ExecutionCapabilities.FromModel` snapshots them per step. A model's static
   limitation (Gemma 4 with MoE layers or a block-quantized KV cache, tensor
@@ -193,7 +209,8 @@ Key points:
   mechanism. `--no-continuous-batching` (`TS_SCHED_DISABLE_BATCHED=1`) switches
   every batched route off.
 - **Plan candidates are ordered and safe.** Declinable candidates
-  (`BatchedPaged` migration/refusal)
+  (`BatchedPaged`, which hands a sequence whose K/V lives only in its linear
+  cache to the per-sequence route, and which the model may refuse for a batch)
   fall through to the next entry; every plan ends in a path that cannot
   decline. `ExecutionPlannerTests` sweeps the capability/feature space to
   assert this invariant.
@@ -203,8 +220,10 @@ Key points:
   reasons — whenever the decision changes (e.g. a concurrency transition),
   so "why did this request not take the fast path?" is a logged fact.
 - **Path kinds** (`ExecutionPathKind`): `SpeculativePerSequence`,
-  `PerSequenceFused`, `MixedMultimodalSplit`, `SingleSequenceFused` (the N=1
-  fast path), `BatchedPaged`, `PerSequence`.
+  `PerSequenceFused`, `MixedMultimodalSplit`, `BatchedPaged`, `PerSequence`.
+  There is no separate N=1 path: a solo sequence takes `BatchedPaged` (or
+  `PerSequenceFused` when it already lives in a per-request cache or must take
+  ownership from another live sequence), with `PerSequence` behind it.
 
 ## Execution Paths
 
@@ -224,11 +243,11 @@ for GGML backends:
 | Kernel | Scope | Notes |
 |---|---|---|
 | `TSGgml_PagedAttentionForward` | Standard causal / sliding-window attention | C++ K/V gather plus `ggml_flash_attn_ext`. Default for Mistral 3 and most paged attention layers on GGML backends. A head size the backend has no flash kernel for (ggml-cuda: anything outside 40/64/72/80/96/112/128/256 and the grouped-query 192/320/512/576) runs as explicit attention with a one-time warning instead of aborting in `fattn.cu`. |
-| `TSGgml_PagedAttentionForwardWithSinks` | GPT OSS attention sinks | Adds the learned per-head sink logits to the softmax denominator. |
 | `ManagedPagedAttention.Forward` | Pure C# fallback | Online-softmax implementation used for correctness and unsupported backend fallback. |
 
 Mistral 3 and Hunyuan Dense run the native kernel on GGML backends and the managed one elsewhere.
-GPT OSS runs the native sinks kernel on GGML backends and the managed one elsewhere.
+GPT OSS does not use these kernels: on the shared decoder runtime its sinks are an operand of each
+step graph's attention (see [the GPT OSS card](models/gptoss.md#41-attention)).
 
 ### Output identity under concurrency
 
@@ -237,7 +256,7 @@ Which requests share a step, and how many tokens each forwards, decides which
 kernels run: ggml-cuda serves a quantized MXFP4 `mul_mat_id` with MMVQ for up to 7
 tokens on Turing and Ampere (8 on Volta, Ada and Blackwell) and with MMQ above that,
 and a sequence that arrives
-alone takes the solo fused path first. Those kernels agree only up to floating-point
+alone runs its first steps in a batch of one. Those kernels agree only up to floating-point
 near-ties, and greedy decoding turns a near-tie into a different continuation. A
 concurrent round whose arrival order is not fixed can therefore produce different
 tokens from run to run without any defect. Two runs that schedule the same batches
@@ -264,8 +283,8 @@ one process; in those runs eight did not. The step trace showed the same batches
 at the first decode step, logits several units apart (41.28 against 38.84 for the
 same token) with every margin still wide. That was a defect, not a near-tie. The
 standalone MoE kernel (`TSGgml_MoEFFNPrefillSwiGLUQuantF32`, which the batched paged
-path uses for GPT OSS's experts) uploaded its per-expert biases as graph leafs in the
-reusable compute buffer. The allocator freed the gate bias after its `add_id` and
+path of the since-removed legacy GPT OSS model used for its experts) uploaded its
+per-expert biases as graph leafs in the reusable compute buffer. The allocator freed the gate bias after its `add_id` and
 placed the SwiGLU activation on top of it. ggml-cuda fuses `{mul_mat_id, add_id,
 mul_mat_id, add_id, swiglu_oai}` into one MMVQ kernel for 1-7 tokens. That kernel
 reads the biases while it writes the activation, and its overlap check skips leafs
@@ -283,8 +302,8 @@ chain and passed before the fix too.
 
 After the fix, with `--conc-gate`, three passes gave bit-identical logits at every
 step of the 1-, 4- and 8-request rounds. Without the gate, one pass in three still
-changed the 8-request round. Its first request had been scheduled alone on the solo
-fused path before the other seven arrived. The first logits already differed at
+changed the 8-request round. Its first request had been scheduled alone on the legacy
+model's N=1 fused path (since removed) before the other seven arrived. The first logits already differed at
 that step (42.94 against 42.86), and the argmax flips came later, at margins of
 0.011-0.11. That is the near-tie class, and `compare.py` reports it without failing.
 
@@ -352,8 +371,7 @@ Speculation engages only where the model declares it profitable
 GLM-5.3 on every backend; Gemma 4 on the ggml backends (`ggml_cpu` included) and
 the pure-C# `cuda` backend; Qwen 3.8 Flash Next on every backend it loads on;
 GLM-5.3-Flash where its KDA rollback is available; Muse Spark on the GGML
-backends (n-gram only), except under its native `--tp`; Muse-Glimmer on every backend; DeepSeek V4 / V4.1 only with their drafter loaded. Nemotron-H refuses it outright (`SpeculationRefusal`). GPT OSS,
-Mistral 3 and Hunyuan Dense implement no speculative trunk and
+backends (n-gram only), except under its native `--tp`; Muse-Glimmer on every backend; DeepSeek V4 / V4.1 only with their drafter loaded; Nemotron-H on every backend (n-gram drafts or the Nemotron 3.5 MTP head); GPT OSS on every backend (n-gram drafts or the gpt-oss-20b DFlash drafter). Mistral 3 and Hunyuan Dense implement no speculative trunk and
 serve standard decode for every algorithm, n-gram included. Outside the shared
 decoder runtime, concurrent batches never speculate — when more than one sequence
 is running, every sequence uses the normal batched/fallback step; the runtime's
@@ -372,17 +390,17 @@ the per-sequence path.
 | Model family | Batched / paged status | Sub-toggles |
 |---|---|---|
 | Mistral 3 | Default `ForwardBatch` path. Uses paged K/V, YaRN-aware positions, native paged attention, and vision embedding injection after prompt preparation. Validated on Ministral-3-14B; long-context native paged attention is about 21% faster than the per-sequence GGML path. | `TS_PAGED_ATTN_KERNEL` selects `native`, `tensor`, or `managed`. |
-| Gemma 4 | Default batched path for dense text workloads, including per-layer SWA/global attention, variable head dims, PLE, and KV-donor layer aliasing. Current fallback cases include pending multimodal embeddings, MoE layers, and block-quantized KV cache. Finished request-owned fused K/V holders can be retained for an exact-prefix continuation. Concurrent (N>=2) decode steps run the token-batched fused kernel (`TSGgml_Gemma4ModelDecodeBatched`: one graph, one token per sequence, weights read once), which covers per-layer embeddings, KV-donor layers, a wrapped SWA ring and a different cache capacity per sequence (a retained-prefix clone is smaller than a fresh cache), so the E2B/E4B checkpoints no longer fall back to round-robin. MoE checkpoints keep round-robin unless `TS_BATCHED_FUSED_MOE=1`. Optional MTP speculative decode via a separate `gemma4-assistant` draft GGUF. | `TS_RETAINED_FUSED_CACHE_MAX=0` disables retained-holder continuation. `--draft-model` enables speculation by itself (`--no-spec` vetoes). |
+| Gemma 4 | The shared decoder runtime's batched steps (`Gemma4RuntimeModel`): every checkpoint (E2B/E4B with per-layer embeddings and KV-shared layers, 12B/31B, the 26B-A4B MoE), media prompts, block-quantized caches and speculation (the `gemma4-assistant` head via `--draft-model`, n-gram, DFlash). | `--no-continuous-batching` and the runtime's own switches. |
 | Qwen 3.5 / 3.6 / 3.8 family | The shared decoder runtime (`Qwen35RuntimeModel`). Every request has its own slot: attention K/V plus the GatedDeltaNet recurrent states. The running requests' decode and verify steps run as one graph (the paged batched forward on GGML, per-slot programs elsewhere). Finished conversations and shared-prefix checkpoints are retained by the radix prefix cache, exact prefix only, because the recurrence cannot rewind. Speculation uses the embedded NextN/MTP block, DFlash / DFlash2 drafters or n-gram. Every backend, dense NVFP4 checkpoints on `--backend cuda` included, runs this runtime. | `TS_RETAINED_FUSED_CACHE_MAX=0` turns retention off; `--spec` enables speculation. |
-| GPT OSS | Default batched path. Handles Q/K/V/O bias, YaRN RoPE, sliding-window layers, attention sinks, MXFP4 MoE experts, and native sinks attention. Greedy correctness has been validated against the per-sequence path; performance remains limited by per-layer graph construction. On GGML backends (not under TP), concurrent decode instead takes the per-request fused holders and a token-batched fused decode, on a slot-stable arena on `ggml_cuda` / `ggml_vulkan`. Each finished request's holder is kept as its conversation's end state and donated to the next turn, so parallel conversations each continue their own (before, one that ran beside another reused nothing on its next turn). Off the arena (Metal), the token-batched decode's graph context was larger than the native context pool's buffers and every concurrent step fell back to one sequence at a time; eight parallel conversations now finish in 26.8 s instead of 45.2 s. | — |
-| Nemotron-H | Default batched path. Attention layers use paged K/V; Mamba2 layers use per-slot conv/SSM state pools; MoE layers use batched expert kernels; prepared image/audio embeddings can be injected into the batched hidden state. Pages cannot resume the recurrent state mid-conversation, so a finished batched sequence's Mamba2 slot is kept beside its pool blocks as its conversation's end state and donated at exact length to the next turn: eight parallel conversations went from reusing nothing to reusing every previous turn, and finished 12% sooner. | `TS_NEMOTRON_MAMBA2_BATCHED_NATIVE=1` enables the native batched Mamba2 step. |
+| GPT OSS | The shared decoder runtime (`GptOssRuntimeModel`). Every request has its own slot of device-resident K/V; each even layer's 128-token sliding window lives in a 768-cell ring. The running requests' prompt chunks and decode rows run as one graph on every backend, also under `--tp` and `--layer-split`. Finished conversations and checkpoints are retained through the runtime's holder adapter (captures, clones, donated holders, export/import); K/V block snapshots are not offered, because a ring is not position-addressed. Speculation uses n-gram drafts or the gpt-oss-20b DFlash drafter (`--draft-model`). On one A40 the server's aggregate decode for 8 concurrent requests on `ggml_cuda` is 230.4 tok/s, against 151.0 tok/s on the removed legacy model ([card](models/gptoss.md#11-validation-of-the-migration)). | `--no-continuous-batching` / `TS_SCHED_DISABLE_BATCHED` as for every runtime family. |
+| Nemotron-H | The shared decoder runtime (`NemotronRuntimeModel`). Every request has its own slot: its Mamba-2 conv window and SSM state, plus paged K/V for the attention layers. The running requests' steps run as one graph on every backend, also under `--tp` and `--layer-split`. Finished conversations and checkpoints are retained through the runtime's holder adapter; a cached prefix carries the Mamba-2 states at its checkpoints, so a continuation restores K/V rows and recurrent state together. Image and audio embeddings enter as queued media rows. Speculation uses n-gram drafts or the Nemotron 3.5 MTP head. On one A40 the server finished 8 concurrent Nemotron 3.5 Lightning prompts in 2.4 s, against 33.3 s on the removed legacy model ([card](models/nemotron.md#11-validation-of-the-migration)). | `--no-continuous-batching` / `TS_SCHED_DISABLE_BATCHED` as for every runtime family. |
 | GLM 5.x | No `ForwardBatch`: MLA keeps one compressed row per token and the DSA indexer scores against that same contiguous history, so there is no paged-KV layout to batch over. Concurrency runs on native **sequence slots** instead (`TSGgml_GlmSlotAlloc` / `SetActiveSlot` / `SlotFree`) — binding a request switches the active slot without moving KV bytes, and each slot's graphs are cached and captured independently. A default-on batched fused decode (one graph, one token per sequence, weights read once for the batch) is implemented on top: 1.81x aggregate decode at 4 concurrent requests. Batching changes GEMM shapes, and a 2-bit MoE can amplify that into different expert picks. | `TS_BATCHED_FUSED_DECODE=0` disables the batched decode. |
 | Hunyuan Dense | Default `ForwardBatch` path on F32 paged buffers. A block-quantized (`q8_0` / `q4_0`) KV cache keeps the KV-snapshot swap path, which serves those dtypes exactly. | — |
 | Muse-Glimmer | On the shared decoder runtime: the unified step batches concurrent requests in per-request slots (the 39 sliding-window layers keep 2560-cell rings), also under `--tp` and `--layer-split`. A Radix holder family (end states, checkpoints, checkpoint files). DFlash with `--draft-model`, n-gram without a drafter. | `--no-continuous-batching` / `TS_SCHED_DISABLE_BATCHED` as for every runtime family. |
 | Muse Spark | On `ggml_cuda` / `ggml_vulkan` the native whole-model executor serves concurrency on its own **sequence slots** (per-slot F16 K/V on each layer's GPU, or split by KV group across the GPUs under `--tp N` on `ggml_cuda`; a ring for the 46 sliding-window layers): decode steps of every running request share one graph with per-sequence masks, text prompts that arrive together are prefilled in one graph, and image embeddings replace their placeholder rows in the graph. A finished slot is retained and donated to the request that continues the conversation (it may be rewound first), and the template preamble and shared system prompt are checkpointed into a slot cloned into new conversations. When its layer split pipelines prefill across CUDA GPUs, a lone prompt prefills in steps the model chooses (8,192 tokens; see `TS_SCHED_SOLO_PREFILL_CHUNK` below). The per-op path (`TS_MUSE_SPARK_NATIVE=0`, and `--tp` on `ggml_vulkan`) is a Radix page family; its packed paged `ForwardBatch` needs F32 KV and text-only requests. | `TS_MUSE_SPARK_NATIVE=0` selects the per-op path; `TS_MUSE_SPARK_PLAN_SLOTS` reserves slots in the placement plan; `TS_MUSE_SPARK_PIPELINE=0` turns pipelined prefill off (see [the Muse Spark card](models/muse-spark.md#options)). |
 | DeepSeek V4 / V4.1 | No `ForwardBatch`: the compressed attention caches have no paged layout. Concurrency runs on the native executor's sequence slots (the pure-C# `cpu` and direct-CUDA `cuda` executors stay serial). A default-on token-batched fused decode reads the weights once per step for up to 16 sequences, in windows beyond that; it is declined while a DSpark drafter is loaded. V4.1 retains a finished conversation's slot for its next turn (not while a DSpark drafter is loaded). | `TS_BATCHED_FUSED_DECODE=0`; `TS_DSV41_RETAINED_CACHE_MB` (default 2048) budgets V4.1's retained slots. |
 | Qwen 3.8 Flash Next (`qwen4exp`) | The shared decoder runtime (`Qwen4ExpRuntimeModel`), with the same slots, batched steps and retention as Qwen 3.5, plus the family's hyper-connection streams, PLE n-gram rows and QSA. `--layer-split N` places whole layers, and `--tp N` runs per-rank graphs on GGML and on `cuda`. The shared MTP head or a DFlash2 drafter (`--draft-model`) speculates. `--backend cuda` runs this runtime too, its graphs on the CUDA graph executor. | `TS_RETAINED_FUSED_CACHE_MAX=0` turns retention off; `TS_MOE_HOT_TIER_GB` sizes the accelerator tier of host-served experts. |
-| DiffusionGemma | Separate text-diffusion path. `Forward(int[] tokens)` is intentionally unsupported; generation iteratively denoises fixed-length canvas blocks. Web UI requests share `DiffusionBatchScheduler`, which admits concurrent requests between blocks and can optionally batch active canvases. | `DIFFUSION_STEPS`, `DIFFUSION_MAX_BATCH`, `DIFFUSION_BATCHED_FORWARD`; `DIFFUSION_NO_FUSED_DECODE=1` disables the GGML whole-model diffusion decode. |
+| DiffusionGemma | Separate text-diffusion path on the shared decoder runtime. `Forward(int[] tokens)` is intentionally unsupported; generation iteratively denoises fixed-length canvas blocks, each step one graph over the prompt's cache. Web UI requests share `DiffusionBatchScheduler`, which admits concurrent requests between blocks. | `DIFFUSION_STEPS`, `DIFFUSION_MAX_BATCH`. |
 
 ### Radix prefix cache
 
@@ -393,16 +411,17 @@ each media span keyed by its content identity, and each node records what state 
 request can resume from there:
 
 - **Pages**: host-slab KV snapshots or the model's own paged blocks, for the
-  families without continuation holders (GPT OSS, Mistral 3,
-  Hunyuan Dense, Muse-Glimmer, Nemotron-H).
+  families without continuation holders (Mistral 3,
+  Hunyuan Dense, Muse-Glimmer).
 - **End states**: a model-owned continuation state. Gemma 4, the Qwen 3.5 / 3.6 / 3.8
-  family (`qwen35`, `qwen35moe`, `qwen3next`) and Qwen 3.8 Flash Next can copy
-  theirs, so a finished conversation is retained for its next turn and the state at
+  family (`qwen35`, `qwen35moe`, `qwen3next`), Qwen 3.8 Flash Next, Nemotron-H
+  (whose states include the Mamba-2 conv and SSM states) and GPT OSS can copy theirs, so a finished conversation is retained for its next turn and the state at
   the end of the shared public prefix is checkpointed and cloned into each new chat.
   They do so only where they run per-request state: Gemma 4 on the GGML backends
-  with its fused holders, and the Qwen 3.5 family and Flash Next on the shared
+  with its fused holders, and the Qwen 3.5 family, Flash Next and Nemotron-H on the shared
   decoder runtime's slots wherever their recurrent state can be copied (not a
-  multi-node pipeline); none of them with `TS_PER_SEQ_FUSED=0`. Elsewhere only the
+  multi-node pipeline); none of them with `TS_PER_SEQ_FUSED=0`. GPT OSS does so on the
+  runtime's slots on every backend. Elsewhere only the
   primary cache is continued.
   GLM 5.x (native executor) and DeepSeek V4.1 cannot copy a native slot: they can
   only hand one over whole to the turn that continues it (unless
@@ -604,10 +623,10 @@ request reused nothing, the first specific reason a source declined.
 | Batched executor primitives | `BatchedExecutorTests`, including managed paged-attention correctness and multi-sequence logits routing; `InjectShortfallAccountingTests` (a page inject that stops early is a miss, never a partial state) |
 | Cross-request isolation and media identity | `ModelServiceRawTokenHistoryTests` and `ToolTranscriptSpliceTests` (content-verified raw-token splice), `ContentAddressedMediaTests`; `Gemma4MediaAfterReusedPrefixExactnessTests` (model-gated: an image or audio turn after a reused prefix against a cold prefill) and `Gemma4SoftTokenMaskTests` |
 | Reuse past media (Qwen 3.5 M-RoPE) | `Qwen35MRopeReferencePositionTests` (positions against an SGLang `get_rope_index` fixture), opt-in `Qwen35ImageFollowUpExactnessTests` (reuse vs cold after an image with real weights, solo and concurrent, checkpoint file round trip) |
-| Per-model correctness | `Qwen35BatchedCorrectnessTests`, `Mistral3BatchedForwardTests`, `Gemma4BatchedForwardTests`, `GptOssBatchedCorrectnessTests`, `NemotronBatchedCorrectnessTests` |
+| Per-model correctness | `Qwen35BatchedCorrectnessTests`, `Mistral3BatchedForwardTests`, `Gemma4BatchedForwardTests`, `NemotronBatchedCorrectnessTests`, `NemotronRuntimeTests`, `GptOssRuntimeTests` |
 | Batched MoE kernel under backend fusion | Native CTest `moe-fused-bias-alias-cpu` / `moe-fused-bias-alias-cuda` / `moe-fused-bias-alias-metal` (`GgmlOpsMoeFusedBiasAliasTest`): the standalone MoE FFN kernel with per-expert biases against an exact host evaluation, 1, 4 and 7 tokens, repeated |
-| Speculative decoding | `SpeculativeExecutionTests` (draft/verify/rollback core), `SpeculatorRegistryTests`, `NGramSpeculatorTests`, `SpeculationCostGovernorTests`, `NemotronSpeculationRefusalTests`, opt-in end-to-end `Qwen36SpeculativeTests` (`TS_TEST_QWEN36_SPEC=1`) and `Gemma4SpeculativeTests` (`TS_GMTP_E2E=1`) with real GGUFs |
-| Per-model performance probes | `Gemma4BatchedPerfBench`, `Qwen35BatchedPerfBench`, `GptOssBatchedPerfBench`, `NemotronBatchedPerfBench` |
+| Speculative decoding | `SpeculativeExecutionTests` (draft/verify/rollback core), `SpeculatorRegistryTests`, `NGramSpeculatorTests`, `SpeculationCostGovernorTests`, `NemotronRuntimeTests` and `GptOssRuntimeTests` (`SpeculativeDecodingMatchesPlainGreedy`), opt-in end-to-end `Qwen36SpeculativeTests` (`TS_TEST_QWEN36_SPEC=1`) and `Gemma4SpeculativeTests` (`TS_GMTP_E2E=1`) with real GGUFs |
+| Per-model performance probes | `Gemma4BatchedPerfBench`, `Qwen35BatchedPerfBench`, `NemotronBatchedPerfBench` |
 | DiffusionGemma path | `DiffusionGemmaTests` for denoising, prompt-KV caching, and batched generation probes |
 | End-to-end engine behavior | `EngineParallelInferenceTests` with opt-in real GGUFs via `TS_TEST_MODEL_DIR` |
 | Server option translation | `ServerOptionsBuilderTests` for `--continuous-batching`, `--no-continuous-batching` and `--no-prefix-cache` (and `--spec` keeping Radix on) |
@@ -620,7 +639,7 @@ request reused nothing, the first specific reason a source declined.
 | `TS_SCHED_MAX_BATCHED_TOKENS` | `4096` | Per-step token budget. |
 | `TS_SCHED_MAX_RUNNING_SEQS` | `16` | Maximum in-flight sequences. |
 | `TS_SCHED_PREFILL_CHUNK` | `256` | Per-request prefill cap while a decode is active. Prefill-only steps divide the full token budget fairly. Server flag: `--prefill-chunk-size N`. |
-| `TS_SCHED_SOLO_PREFILL_CHUNK` | `8192` | Per-step prefill cap for a solo (uncontended) request — feeds the prompt through the fused whole-graph prefill path in big chunks. Bounded by `TS_SCHED_MAX_BATCHED_TOKENS`. A model with its own lone-prompt steps (`ISoloPrefillBudgetModel`) — Muse Spark with pipelined prefill: 8192 tokens, a remainder of at most 2048 joined to the step before it — sizes them unless this variable is set, and its steps may exceed `TS_SCHED_MAX_BATCHED_TOKENS`; a set value applies as described here and turns the model's steps off. `TS_SCHED_MAX_BATCHED_TOKENS` alone does not. The engine log names which rule is in force. |
+| `TS_SCHED_SOLO_PREFILL_CHUNK` | `8192` | Per-step prefill cap for a solo (uncontended) request — feeds the prompt through the fused whole-graph prefill path in big chunks. Bounded by `TS_SCHED_MAX_BATCHED_TOKENS`. A model with its own lone-prompt steps (`ISoloPrefillBudgetModel`) — Muse Spark with pipelined prefill, and the shared decoder runtime over local `--layer-split` stages on `ggml_cuda`, `ggml_vulkan` and `cuda` (until a prompt is followed by a drafter): 8192 tokens, a remainder of at most 2048 joined to the step before it — sizes them unless this variable is set, and its steps may exceed `TS_SCHED_MAX_BATCHED_TOKENS`; a set value applies as described here and turns the model's steps off. `TS_SCHED_MAX_BATCHED_TOKENS` alone does not. The engine log names which rule is in force. |
 | `TS_SCHED_NUM_BLOCKS` | `256` | Physical blocks in the engine pool. |
 | `TS_SCHED_BLOCK_SIZE` | `16` for a page-only family (Hunyuan Dense, Mistral 3), `256` otherwise | Tokens per block. A family whose only cross-request reuse is whole pages reuses at this granularity: at 256, a turn shorter than a block reused nothing. |
 | `TS_SCHED_PREFIX_CACHE` | `1` | Set `0` to disable all admission-time prompt reuse: Radix pages, end states and checkpoints. `--no-prefix-cache` (CLI and server) sets it. |
@@ -628,7 +647,6 @@ request reused nothing, the first specific reason a source declined.
 | `TS_SCHED_DECODE_QUANTUM` | `256` | Number of decode tokens before a sequence switch is allowed in fallback-heavy execution. |
 | `TS_PER_SEQ_FUSED` | `1` | Concurrent (N≥2) sequences on fused-capable models run per-request fused Forward, each on its own device K/V holder; `0` serves them on the op-by-op batched paged path instead, whose K/V lives in the shared host block pool (less device memory, a lower decode rate, and no retained holders). |
 | `TS_BATCHED_FUSED_DECODE` | `1` | `0` disables true token-batched fused decode inside the per-sequence fused path (one graph decodes all N sequences). |
-| `TS_BATCHED_FUSED_MOE` | `0` | `1` lets Gemma 4 MoE checkpoints take the token-batched fused decode; off by default because it was not faster than round-robin on the measured 16 GB card. |
 | `TS_RETAINED_FUSED_CACHE_MAX` | the running-request limit, at least `4` | How many finished conversations' end states stay retained for their next turn, on models that advertise retained holders: Gemma 4 K/V, Qwen 3.5/3.6/3.8 attention K/V plus GDN recurrent state, Qwen 3.8 Flash Next's per-sequence holder, DeepSeek V4.1's native slot, and GLM 5.x's donated native slot. Each pins the model's complete per-request continuation state. Unset, it follows `TS_SCHED_MAX_RUNNING_SEQS`, so every request that runs in parallel keeps its own; `0` turns retention off. |
 | `TS_PREFIX_CHECKPOINTS_MAX` | `4` | How many checkpoints of the model's complete state at the end of the shared prompt prefix (the boundaries the chat layer marks on the request) the Radix tree keeps; each new chat starts from a clone of one. Applies on models that can copy their state (Gemma 4 on the GGML backends; Qwen 3.5/3.6/3.8 and Qwen 3.8 Flash Next on the shared decoder runtime wherever their slots' recurrent state can be copied, not a multi-node pipeline). A prompt publishes one per declared boundary (the end of the system instructions and the end of the shared prefix), so 4 covers a host that warms both thinking modes; `0` turns checkpoints off. |
 | `TS_MM_EMBEDDING_CACHE_MB` | 1/64 of host memory, 512-4096 MB | Byte budget of the vision/audio embedding cache, which is keyed by media content (SHA-256); least-recently-used entries no prepared prompt references are evicted past it. |
@@ -642,7 +660,6 @@ request reused nothing, the first specific reason a source declined.
 | `TS_SPEC_DRAFT_MODEL` | none | Path to a drafter that ships as its own GGUF (`--draft-model`): Gemma 4's `gemma4-assistant`, Qwen 3.8 Flash Next's shared MTP head, a DSpark or DFlash drafter. The architecture is read from the file. |
 | `DIFFUSION_STEPS` | `48` | Web UI DiffusionGemma denoising steps per block. This is separate from autoregressive scheduler step budgets. |
 | `DIFFUSION_MAX_BATCH` | `2` | Maximum active DiffusionGemma Web UI requests in the diffusion scheduler. |
-| `DIFFUSION_BATCHED_FORWARD` | `0` | Enables true batched canvas decode for active DiffusionGemma canvases; the default favors the fused single-canvas path. |
 
 A host can make a shared-prefix checkpoint outlive the process by attaching an
 `IPrefixCheckpointStore` to the engine (`InferenceEngine.PrefixCheckpointStore`, or

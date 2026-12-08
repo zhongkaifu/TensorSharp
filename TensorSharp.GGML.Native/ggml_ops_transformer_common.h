@@ -18,6 +18,8 @@
 extern "C" bool tsg_cuda_fill_causal_mask_f16(
     void* mask_dev, int kvLen, int N, int nPast, int window, int validLen);
 extern "C" bool tsg_cuda_sync_stream0(void);
+// Fill a graph input on the stream that reads it.
+bool tsg_cuda_fill_graph_causal_mask_f16(ggml_backend_t backend, ggml_tensor* mask, int start, int floor, int block_size);
 // Highest visible NVIDIA compute capability, ggml's encoding (8.6 -> 860).
 // Used by kv_window_needs_cuda_flash_attn_copy to mirror ggml-cuda's
 // device-dependent flash-attention kernel choice.
@@ -312,6 +314,10 @@ namespace tsg
     {
         if (g_backend_type != BACKEND_TYPE_CUDA)
             return false;
+        // A ratio of -1: the window is read by a kernel of the family's own that takes strided views (Inkling 2's fused
+        // attention, StandardDecoderModel.AttendsStridedWindows), not by flash attention.
+        if (fattn_gqa_ratio < 0)
+            return false;
         // Diagnostic kill-switch (TS_KV_FATTN_COPY=0): hand flash attention the
         // raw strided views again. This is how the fault is REPRODUCED for an
         // A/B inside one binary - never set it in production.
@@ -481,168 +487,3 @@ namespace tsg
         return ggml_concat(ctx, tail, head, 1);
     }
 }
-
-// Per-layer descriptor for the GPT-OSS whole-model decode kernel
-// (TSGgml_GptOssModelDecode). Passed by pointer from C#; layout MUST match
-// GptOssLayerDecodeArgs in GgmlNative.cs — pointers first, then int64, then
-// int32, then float, so natural alignment is identical on both sides.
-struct TSGgmlGptOssLayerDesc
-{
-    // --- pointers (host memory) ---
-    void* attn_norm_w;       // [hidden] F32
-    void* qkv_w;             // fused QKV [hidden, qDim+2*kDim], or Q-only when separate_qkv
-    void* qkv_b;             // F32 [qDim+2*kDim] (or [qDim]); may be null
-    void* k_w;               // separate K weight (null unless separate_qkv)
-    void* k_b;               // F32 [kDim]; may be null
-    void* v_w;
-    void* v_b;
-    void* o_w;               // attn_output [qDim, hidden]
-    void* o_b;               // F32 [hidden]; may be null
-    void* k_cache;           // HOST cache [kv_heads, cache_size, head_dim] — identifies the device window
-    void* v_cache;
-    void* sinks;             // F32 [num_heads] attention sinks; may be null
-    void* post_attn_norm_w;  // [hidden] F32 (MoE input norm)
-    void* gate_inp_w;        // router [hidden, num_experts] F32
-    void* gate_inp_b;        // [num_experts] F32; may be null
-    void* gate_exps;         // stacked [hidden, expert_ff, num_experts]
-    void* gate_exps_b;       // [expert_ff, num_experts] F32; may be null
-    void* up_exps;           // stacked [hidden, expert_ff, num_experts]
-    void* up_exps_b;         // [expert_ff, num_experts] F32; may be null
-    void* down_exps;         // stacked [expert_ff, hidden, num_experts]
-    void* down_exps_b;       // [hidden, num_experts] F32; may be null
-
-    // --- int64 weight shapes (per-expert ne0/ne1 + TOTAL bytes for stacked) ---
-    std::int64_t qkv_ne0, qkv_ne1, qkv_bytes;
-    std::int64_t k_ne0, k_ne1, k_bytes;
-    std::int64_t v_ne0, v_ne1, v_bytes;
-    std::int64_t o_ne0, o_ne1, o_bytes;
-    std::int64_t ge_ne0, ge_ne1, ge_bytes;
-    std::int64_t ue_ne0, ue_ne1, ue_bytes;
-    std::int64_t de_ne0, de_ne1, de_bytes;
-
-    // --- int32 scalars ---
-    std::int32_t struct_bytes;       // sizeof sanity check
-    std::int32_t hidden_size;
-    std::int32_t num_heads;
-    std::int32_t num_kv_heads;
-    std::int32_t head_dim;
-    std::int32_t cache_size;         // rows in the HOST cache
-    std::int32_t is_swa;             // non-zero: sliding-window layer
-    std::int32_t sliding_window;
-    std::int32_t rope_n_dims;
-    std::int32_t orig_ctx_len;       // RoPE yarn original context length
-    std::int32_t kv_cache_type;      // GGML_TYPE_F32 / GGML_TYPE_F16
-    std::int32_t num_experts;
-    std::int32_t num_experts_used;
-    std::int32_t separate_qkv;
-    std::int32_t qkv_type, k_type, v_type, o_type;
-    std::int32_t ge_type, ue_type, de_type;
-    // MoE CPU offload (--n-cpu-moe): non-zero keeps this layer's routed experts
-    // in system RAM. The whole-model decode graph then omits their mul_mat_id
-    // chain, pauses after the router, and lets the host multiply them.
-    std::int32_t cpu_moe;
-
-    // --- float scalars ---
-    float eps;
-    float rope_base;
-    float rope_freq_scale;
-    float oai_alpha;
-    float oai_limit;
-
-    // --- optional F16 prefill-GEMM weight copies (host; may be null) ---
-    // Prefill is compute-bound: at 2048-token chunks the quantized MMQ path
-    // runs the big GEMMs at roughly half the tensor-core F16 rate, and forcing
-    // cuBLAS on the quantized weights loses even more to per-chunk dequant.
-    // When the model has VRAM headroom the C# side dequantizes these once
-    // (Q8_0 -> F16 is exact) and the PREFILL kernel binds them instead; the
-    // decode kernels ignore these fields (decode is bandwidth-bound and wants
-    // the small quantized reads). TS_GPTOSS_PREFILL_F16=1.
-    void* qkv_w_f16;
-    void* k_w_f16;
-    void* v_w_f16;
-    void* o_w_f16;
-    void* gate_exps_f16;
-    void* up_exps_f16;
-    void* down_exps_f16;
-};
-
-// MoE layer descriptor for the Gemma 4 MoE kernels (layer/model decode,
-// verify, batched decode).
-// Descriptor passed by pointer from C#. Layout MUST match
-// Gemma4MoELayerDecodeDesc in GgmlNative.cs. 8-byte fields (pointers + int64)
-// are grouped first, then 4-byte (int32 + float), so natural alignment is
-// identical on both sides with no implicit padding surprises.
-struct TSGgmlGemma4MoELayerDesc
-{
-    // --- pointers (host memory) ---
-    void* hidden;            // [hidden_size] F32, in/out (residual stream)
-    void* attn_norm_w;       // [hidden_size] F32
-    void* qkv_w;             // fused QKV, or Q-only when separate_qkv
-    void* k_w;               // separate K weight (null unless separate_qkv)
-    void* v_w;               // separate V weight (null unless separate_qkv)
-    void* q_norm_w;          // [head_dim] F32
-    void* k_norm_w;          // [head_dim] F32 (null for shared layers)
-    void* o_w;               // attn_output weight
-    void* post_attn_norm_w;  // [hidden_size] F32
-    void* k_cache;           // [kv_heads, cache_size, head_dim] (donor's for shared)
-    void* v_cache;
-    void* freq_factors;      // [freq_factors_len] F32 (null for local/no-scaling)
-    void* ffn_norm_w;        // [hidden_size] F32
-    void* gu_w;              // dense fused gate_up weight [hidden, 2*ff_dense]
-    void* down_w;            // dense down weight [ff_dense, hidden]
-    void* post_ffw_norm_1_w; // [hidden_size] F32
-    void* gate_inp_w;        // router [hidden, num_experts] F32
-    void* gate_inp_scale;    // [hidden] F32 (null if absent)
-    void* pre_ffw_norm_2_w;  // [hidden_size] F32 (expert input norm)
-    void* gate_up_exps;      // stacked experts [hidden, 2*ff_moe, num_experts]
-    void* down_exps;         // stacked experts [ff_moe, hidden, num_experts]
-    void* down_exps_scale;   // [num_experts] F32 (null if absent)
-    void* post_ffw_norm_2_w; // [hidden_size] F32
-    void* post_ffw_norm_w;   // [hidden_size] F32
-
-    // --- int64 weight shapes ---
-    std::int64_t qkv_ne0, qkv_ne1, qkv_bytes;
-    std::int64_t k_ne0, k_ne1, k_bytes;
-    std::int64_t v_ne0, v_ne1, v_bytes;
-    std::int64_t o_ne0, o_ne1, o_bytes;
-    std::int64_t gu_ne0, gu_ne1, gu_bytes;
-    std::int64_t down_ne0, down_ne1, down_bytes;
-    std::int64_t gue_ne0, gue_ne1, gue_bytes; // per-expert ne0/ne1 + TOTAL bytes
-    std::int64_t de_ne0, de_ne1, de_bytes;
-
-    // --- int32 scalars / shapes ---
-    std::int32_t struct_bytes;       // sizeof sanity check
-    std::int32_t hidden_size;
-    std::int32_t num_heads;
-    std::int32_t num_kv_heads;
-    std::int32_t head_dim;
-    std::int32_t cache_size;
-    std::int32_t is_local;
-    std::int32_t is_shared;
-    std::int32_t sliding_window;
-    std::int32_t position;
-    std::int32_t rope_n_dims;
-    std::int32_t kv_cache_type;
-    std::int32_t num_experts;
-    std::int32_t num_experts_used;
-    std::int32_t freq_factors_len;
-    std::int32_t qkv_type;
-    std::int32_t k_type;
-    std::int32_t v_type;
-    std::int32_t o_type;
-    std::int32_t gu_type;
-    std::int32_t down_type;
-    std::int32_t gue_type;
-    std::int32_t de_type;
-    std::int32_t separate_qkv;
-    // MoE CPU offload (--n-cpu-moe): non-zero keeps this layer's routed experts
-    // in system RAM. The whole-model decode graph then omits their mul_mat_id
-    // chain, pauses after the router, and lets the host multiply them.
-    std::int32_t cpu_moe;
-
-    // --- float scalars ---
-    float eps;
-    float rope_base;
-    float inv_sqrt_hidden;     // 1/sqrt(hidden_size) for the router
-    float layer_output_scale;
-};

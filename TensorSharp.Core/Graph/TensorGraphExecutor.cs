@@ -23,13 +23,16 @@ namespace TensorSharp.Graph
     /// overrides the kernels it has its own implementation of (quantized products, attention,
     /// the recurrences).
     /// </summary>
-    public abstract partial class TensorGraphExecutor : IStreamingGraphExecutor
+    public abstract partial class TensorGraphExecutor : IStreamingGraphExecutor, IGraphPathCensus, IGraphStageHandoff
     {
         /// <inheritdoc cref="IGraphExecutor.Drafting"/>
         public bool Drafting { get; set; }
 
         /// <inheritdoc cref="IGraphExecutor.StepSequences"/>
         public virtual int StepSequences { get; set; }
+
+        /// <inheritdoc cref="IGraphExecutor.TakesPrefillHyperConnectionNorm"/>
+        public virtual bool TakesPrefillHyperConnectionNorm(int rows, int hidden, int streams) => false;
 
         protected TensorGraphExecutor(IAllocator allocator)
             => Allocator = allocator ?? throw new ArgumentNullException(nameof(allocator));
@@ -90,7 +93,7 @@ namespace TensorSharp.Graph
 
         private static readonly HashSet<GraphOp> s_ops = new()
         {
-            GraphOp.GetRows, GraphOp.Add, GraphOp.Sub, GraphOp.Mul, GraphOp.Div, GraphOp.Scale, GraphOp.ScaleBias, GraphOp.RmsNorm,
+            GraphOp.GetRows, GraphOp.ByteLookup, GraphOp.Add, GraphOp.Sub, GraphOp.Mul, GraphOp.Div, GraphOp.Scale, GraphOp.ScaleBias, GraphOp.RmsNorm,
             GraphOp.L2Norm, GraphOp.MulMat, GraphOp.MulMatId, GraphOp.Silu, GraphOp.Sigmoid, GraphOp.Softplus,
             GraphOp.Exp, GraphOp.Neg, GraphOp.Tanh, GraphOp.Relu, GraphOp.SwigluSplit, GraphOp.Swiglu, GraphOp.Reshape,
             GraphOp.View, GraphOp.Permute, GraphOp.Transpose, GraphOp.Cont, GraphOp.Cast, GraphOp.Cpy, GraphOp.SetRows,
@@ -100,13 +103,23 @@ namespace TensorSharp.Graph
             GraphOp.PadReflect1d,
             // Non-decoder networks (TensorGraphExecutor.Network.cs).
             GraphOp.Norm, GraphOp.GeluErf, GraphOp.DepthwiseConv2d,
+            // MiniMax-H3-Image's VAE encoder (an edit's references).
+            GraphOp.GroupNorm,
+            // Qwen-Image-2.1's text conditioner (ggml_gelu's tanh form) and its keys padded to their masks.
+            GraphOp.Gelu, GraphOp.Pad,
+            // DiffusionGemma's on-device sampling (entropy and the multinomial draw).
+            GraphOp.Log, GraphOp.CumSum,
+            // Gemma 4's GeGLU feed-forwards (ggml_geglu / ggml_geglu_split: the tanh GELU of the gate times the up rows).
+            GraphOp.Geglu, GraphOp.GegluSplit,
+            // Nemotron-H's Mamba-2 layers (ggml_ssm_scan).
+            GraphOp.SsmScan,
+            // GPT-OSS's routed experts: their biases by route (ggml_add_id) and the clamped SwiGLU (ggml_swiglu_oai).
+            GraphOp.AddId, GraphOp.SwigluOai,
         };
 
         public IGraphPlan Compile(GraphProgram program)
         {
             ArgumentNullException.ThrowIfNull(program);
-            if (program.TensorParallelRanks != null)
-                throw new NotSupportedException($"{GetType().Name} runs a program on one device.");
             return new Plan(this, program);
         }
 
@@ -144,10 +157,14 @@ namespace TensorSharp.Graph
         /// <summary>x [n, Ne0] (contiguous F32) times the quantized weight's rows: [n, Ne1].</summary>
         protected abstract Tensor QuantizedMatMul(IGraphWeight weight, Tensor x);
 
-        /// <summary>While a compiled program runs: its block-format products keep their activations in F32
-        /// (<see cref="GraphProgram.FloatProducts"/>). An executor whose products would round them reads it in
-        /// <see cref="QuantizedMatMul"/>.</summary>
+        /// <summary>While a compiled program runs, or a stream of a program recorded with it: its block-format products keep
+        /// their activations in F32 (<see cref="GraphProgram.FloatProducts"/>). An executor whose products would round them
+        /// reads it in <see cref="QuantizedMatMul"/>.</summary>
         protected bool FloatProducts { get; private set; }
+
+        /// <summary>While a compiled program runs: its products have thousands of rows (<see cref="GraphProgram.WideTokenProducts"/>,
+        /// a diffusion denoiser's step over a whole image), whatever rows its first product has (a timestep's two).</summary>
+        protected bool WideTokenProducts { get; private set; }
 
         /// <summary>The managed product of a weight's host blocks with host rows (x [rows, Ne0] -> [rows, Ne1]),
         /// registered by the assembly that holds the managed kernels. A backend without a kernel for a weight's
@@ -183,12 +200,15 @@ namespace TensorSharp.Graph
             return result;
         }
 
-        /// <summary><see cref="HostQuantizedProduct"/> on <paramref name="x"/>'s rows (copied to the host and back).</summary>
-        protected Tensor HostProduct(IGraphWeight weight, Tensor x)
+        /// <summary><see cref="HostQuantizedProduct"/> on <paramref name="x"/>'s rows (copied to the host and back), counted in the
+        /// path census (<see cref="TakePathCounts"/>) with <paramref name="reason"/>: why the executor's own kernels did not take
+        /// it (null: no kernel for the weight's format at these rows).</summary>
+        protected Tensor HostProduct(IGraphWeight weight, Tensor x, string reason = null)
         {
             if (HostQuantizedProduct == null || weight.Data == IntPtr.Zero)
                 throw new NotSupportedException($"{GetType().Name} has no product for weight type {weight.Format}, and no host copy to run it on");
             int rows = (int)x.Sizes[0];
+            NoteHostProduct(weight, rows, reason);
             float[] input = x.GetElementsAsFloat((int)x.ElementCount());
             var output = new float[(long)rows * weight.Ne1];
             HostQuantizedProduct(weight, input, rows, output);
@@ -197,9 +217,105 @@ namespace TensorSharp.Graph
             return result;
         }
 
+        // ================================================================ path census
+
+        private GraphPathCounts _paths;
+        private long _opFallbacksTaken;
+        private int _opFallbackThread;
+
+        /// <summary>Count a host product of <paramref name="rows"/> rows of <paramref name="weight"/> (<see cref="HostProduct"/>).</summary>
+        private void NoteHostProduct(IGraphWeight weight, long rows, string reason)
+        {
+            ref GraphPathCounts p = ref _paths;
+            p.HostProductRowsMin = p.HostProducts == 0 ? rows : Math.Min(p.HostProductRowsMin, rows);
+            p.HostProductRowsMax = Math.Max(p.HostProductRowsMax, rows);
+            p.HostProducts++;
+            p.HostSyncs++;
+            p.HostProductBytes += rows * (weight.Ne0 + weight.Ne1) * sizeof(float);
+            p.LastFallback = reason ?? $"{GetType().Name}: no kernel for GGML type {weight.Format} products of {rows} rows ([{weight.Ne1} x {weight.Ne0}])";
+        }
+
+        /// <summary>Ops the backend has run element by element on the host on this thread so far (direct CUDA's CPU fallback):
+        /// the path census counts the ones since its last take on the same thread (the thread the runs run on). 0 where the
+        /// backend has none.</summary>
+        protected virtual long HostOpFallbacks => 0;
+
+        /// <summary>The op behind this thread's last of <see cref="HostOpFallbacks"/> (null: none).</summary>
+        protected virtual string HostOpFallbackReason => null;
+
+        /// <summary>A run starts on this thread: op fallbacks are counted from this thread's count (a run on another thread than
+        /// the last take's starts from its own baseline).</summary>
+        private void MarkRunThread()
+        {
+            int thread = Environment.CurrentManagedThreadId;
+            if (thread == _opFallbackThread) return;
+            _opFallbackThread = thread;
+            _opFallbacksTaken = HostOpFallbacks;
+        }
+
+        /// <inheritdoc cref="IGraphPathCensus.TakePathCounts"/>
+        public GraphPathCounts TakePathCounts()
+        {
+            long ops = HostOpFallbacks;
+            int thread = Environment.CurrentManagedThreadId;
+            // A count of another thread's is a baseline, not fallbacks of these runs.
+            if (thread == _opFallbackThread && ops > _opFallbacksTaken)
+            {
+                long more = ops - _opFallbacksTaken;
+                _paths.HostOpFallbacks += more;
+                _paths.HostSyncs += more;
+                _paths.LastFallback = $"{GetType().Name}: op '{HostOpFallbackReason}' has no device kernel for its operands";
+            }
+            _opFallbackThread = thread;
+            _opFallbacksTaken = ops;
+            GraphPathCounts taken = _paths;
+            _paths = default;
+            return taken;
+        }
+
+        // ================================================================ stage hand-off
+
+        /// <summary>Managed executors hand rows between host memories (a layer split over simulated host devices) with one copy:
+        /// the stage's kept output into a tensor of the next stage's allocator. A backend with devices overrides both.</summary>
+        public virtual bool HandsOffTo(IAllocator target)
+            => target is TensorSharp.Cpu.CpuAllocator && Allocator is TensorSharp.Cpu.CpuAllocator;
+
+        /// <inheritdoc cref="IGraphStageHandoff.HandOff"/>
+        public virtual Tensor HandOff(Tensor rows, IAllocator target, out GraphHandOffPath path)
+        {
+            path = GraphHandOffPath.None;
+            if (rows == null || !HandsOffTo(target) || rows.Storage.Allocator is not TensorSharp.Cpu.CpuAllocator) return null;
+            var moved = new Tensor(target, rows.ElementType, rows.Sizes);
+            Ops.Copy(moved, rows);
+            path = GraphHandOffPath.SameDevice;
+            return moved;
+        }
+
         /// <summary>x [n, Ne0] times expert <paramref name="expert"/> of stacked weights: [n, Ne1].</summary>
         protected virtual Tensor ExpertMatMul(IGraphExpertWeights weights, int expert, Tensor x)
             => QuantizedMatMul(weights.Expert(expert), x);
+
+        /// <summary>A weight product an op takes (<see cref="QuantizedMatMul"/>), counted in the path census.</summary>
+        private Tensor Product(IGraphWeight weight, Tensor x)
+        {
+            _paths.Products++;
+            return QuantizedMatMul(weight, x);
+        }
+
+        /// <summary>A row block's product (<see cref="QuantizedMatMulRows"/>), counted where the executor took it.</summary>
+        private Tensor ProductRows(IGraphWeight weight, Tensor x, long firstRow, long outRows)
+        {
+            Tensor own = QuantizedMatMulRows(weight, x, firstRow, outRows);
+            if (own != null) _paths.Products++;
+            return own;
+        }
+
+        /// <summary>A routed expert's product (<see cref="ExpertMatMul"/>), counted in the path census.</summary>
+        private Tensor ExpertProduct(IGraphExpertWeights weights, int expert, Tensor x)
+        {
+            _paths.Products++;
+            return ExpertMatMul(weights, expert, x);
+        }
 
         /// <summary>Drop the device copy an expert streamed in for one step left behind (its experts are not the
         /// layer's tier). Executors that keep device copies of weights release it; the default keeps nothing.</summary>
@@ -255,9 +371,81 @@ namespace TensorSharp.Graph
         protected virtual Tensor FlashAttention(Tensor q, Tensor k, Tensor v, AttentionMask mask, float scale,
             CacheWindow kWindow, CacheWindow vWindow, bool promptChunk)
         {
+            // The keys every query masks at the window's end (a padded window's unwritten cells) weigh exactly nothing: whole
+            // 256-key blocks of them are left out of the products (a ring's 1,536 cells hold a few hundred written ones early
+            // in a conversation). Whole blocks, so a row rounds as it did over the padded window: the softmax's vector tail and
+            // the GEMM's depth blocks (CpuSgemm's KC is 256) follow the key count, and a row of a prompt's first chunk, cut to
+            // its own keys, had rounded apart from the same row of the whole prompt (an MoE fixture's routing then flipped).
+            const int KeyBlock = 256;
+            long keep = mask.Keys > 0 ? Math.Min(k.Sizes[1], (mask.Keys + KeyBlock - 1L) / KeyBlock * KeyBlock) : k.Sizes[1];
+            if (mask.HasTensor && keep < k.Sizes[1] && mask.Tensor is { DimensionCount: 2 } full && full.Sizes[1] == k.Sizes[1])
+            {
+                using Tensor kt = k.Narrow(1, 0, keep), vt = v.Narrow(1, 0, keep), mt = full.Narrow(1, 0, keep);
+                using Tensor at = Attention(q, kt, vt, mt, scale);
+                using Tensor pt = at.Permute(1, 0, 2);
+                return Ops.NewContiguous(pt);
+            }
             using Tensor a = Attention(q, k, v, mask.Pattern == MaskPattern.None && mask.Floor == 0 ? null : mask.Tensor, scale);
             using Tensor p = a.Permute(1, 0, 2);
             return Ops.NewContiguous(p);
+        }
+
+        /// <summary>
+        /// ggml's flash attention with per-head sinks (ggml_flash_attn_ext_add_sinks): q [heads, nq, d], k/v [kvHeads, nkv, d]
+        /// (views), the mask [nq, nkv], <paramref name="sinks"/> one logit a query head that joins every row's softmax and weighs
+        /// no value, so w_c = exp(s_c) / (exp(sink) + sum_k exp(s_k)). Returns ggml's layout [nq, heads, dv]. Default:
+        /// <see cref="Attention"/>'s products with the sink as one more column of the scores; an executor with its own
+        /// attention kernels takes this path for a drafter's sink layers (the DSpark module's), whose few rows it does not time.
+        /// </summary>
+        protected virtual Tensor FlashAttentionWithSinks(Tensor q, Tensor k, Tensor v, AttentionMask mask, float scale, Tensor sinks)
+        {
+            var owned = new List<Tensor>();
+            try
+            {
+                q = Contig(F32(q, owned), owned);
+                k = Contig(F32(k, owned), owned);
+                v = Contig(F32(v, owned), owned);
+                int heads = (int)q.Sizes[0], kvHeads = (int)k.Sizes[0], group = heads / kvHeads;
+                long nq = q.Sizes[1], nkv = k.Sizes[1], dv = v.Sizes[2];
+                Tensor sink = Contig(F32(sinks, owned), owned);
+                if (sink.ElementCount() != heads)
+                    throw new NotSupportedException($"attention sinks of {sink.ElementCount()} values for {heads} heads");
+                if (heads % kvHeads != 0) throw new NotSupportedException($"{heads} query heads over {kvHeads} KV heads");
+                // The query heads of a group share their KV head: q [heads, nq, d] is [kvHeads, group * nq, d], so each product is
+                // one batch per KV head, with no copies of the keys and values per query head (8 of every cache window a step at
+                // GPT-OSS's group of 8).
+                using Tensor kt = k.Transpose(1, 2);
+                var scores = new Tensor(Allocator, DType.Float32, heads, nq, nkv);
+                owned.Add(scores);
+                using (Tensor qg = q.View(kvHeads, group * nq, q.Sizes[2]))
+                using (Tensor sg = scores.View(kvHeads, group * nq, nkv))
+                    Ops.AddmmBatch(sg, 0, sg, scale, qg, kt);
+                if (!(mask.Pattern == MaskPattern.None && mask.Floor == 0) && mask.Tensor is { } m)
+                    AddAttentionMask(scores, Contig(F32(m, owned), owned));
+                // [scores | sink] per row, its softmax, the scores' columns back.
+                var joined = new Tensor(Allocator, DType.Float32, heads, nq, nkv + 1);
+                owned.Add(joined);
+                using (Tensor head = joined.Narrow(2, 0, nkv))
+                    Ops.Copy(head, scores);
+                using (Tensor s3 = sink.View(heads, 1, 1))
+                using (Tensor spread = s3.Expand(heads, nq, 1))
+                using (Tensor tail = joined.Narrow(2, nkv, 1))
+                    Ops.Copy(tail, spread);
+                Ops.Softmax(joined, joined);
+                using (Tensor head = joined.Narrow(2, 0, nkv))
+                    Ops.Copy(scores, head);
+                var result = new Tensor(Allocator, DType.Float32, heads, nq, dv);
+                owned.Add(result);
+                using (Tensor pg = scores.View(kvHeads, group * nq, nkv))
+                using (Tensor rg = result.View(kvHeads, group * nq, dv))
+                    Ops.AddmmBatch(rg, 0, rg, 1.0f, pg, v);
+                using Tensor p = result.Permute(1, 0, 2);
+                return Ops.NewContiguous(p);
+            }
+            finally
+            {
+                foreach (Tensor t in owned) t.Dispose();
+            }
         }
 
         private Tensor RepeatHeads(Tensor t, int group, List<Tensor> owned)
@@ -312,6 +500,65 @@ namespace TensorSharp.Graph
                     CopyInto(dst, src);
                 at += inputRows * rowFloats;
             }
+            return result;
+        }
+
+        /// <summary>
+        /// ggml_ssm_scan for Mamba-2 (a scalar decay per head): states [ns', n_head, head_dim, d_state] (sequence i starts from
+        /// row <paramref name="ids"/>[i]), x [ns, n_t, n_head, head_dim], dt [1, ns, n_t, n_head] (before softplus), A
+        /// [n_head, 1], B and C [ns, n_t, n_group, d_state]. Returns ggml's result as one F32 vector: y [ns, n_t, n_head,
+        /// head_dim], then <paramref name="keep"/> state slots [ns, n_head, head_dim, d_state] (slot 0 the newest; a slot older
+        /// than the tokens is left zero). Default: on the host, as ggml-cpu computes it.
+        /// </summary>
+        protected virtual Tensor SsmScan(Tensor state, Tensor x, Tensor dt, Tensor a, Tensor b, Tensor c, int[] ids, int keep)
+            => SsmScanHost(state, x, dt, a, b, c, ids, keep);
+
+        /// <summary>The host selective scan (ggml-cpu's loop).</summary>
+        protected Tensor SsmScanHost(Tensor state, Tensor x, Tensor dt, Tensor a, Tensor b, Tensor c, int[] ids, int keep)
+        {
+            int ns = (int)x.Sizes[0], nt = (int)x.Sizes[1], nh = (int)x.Sizes[2], hd = (int)x.Sizes[3];
+            int ng = (int)b.Sizes[2], dstate = (int)b.Sizes[3];
+            float[] sv = state.GetElementsAsFloat((int)state.ElementCount()), xv = x.GetElementsAsFloat((int)x.ElementCount());
+            float[] dv = dt.GetElementsAsFloat((int)dt.ElementCount()), av = a.GetElementsAsFloat((int)a.ElementCount());
+            float[] bv = b.GetElementsAsFloat((int)b.ElementCount()), cv = c.GetElementsAsFloat((int)c.ElementCount());
+            int slots = Math.Max(1, keep);
+            long yFloats = (long)ns * nt * nh * hd, perState = (long)nh * hd * dstate, perSlot = perState * ns;
+            var outv = new float[yFloats + perSlot * slots];
+            var s = new float[perState];
+            int headsPerGroup = nh / ng;
+            for (int seq = 0; seq < ns; seq++)
+            {
+                Array.Copy(sv, (long)ids[seq] * perState, s, 0, perState);
+                for (int t = 0; t < nt; t++)
+                {
+                    long row = (long)seq * nt + t;
+                    for (int h = 0; h < nh; h++)
+                    {
+                        float dtSoft = TensorComputePrimitives.Softplus(dv[row * nh + h]);
+                        float dA = MathF.Exp(dtSoft * av[h]);
+                        int g = h / headsPerGroup;
+                        long bc = (row * ng + g) * dstate;
+                        for (int i = 0; i < hd; i++)
+                        {
+                            long xi = (row * nh + h) * hd + i;
+                            float xdt = xv[xi] * dtSoft, sum = 0;
+                            long si = ((long)h * hd + i) * dstate;
+                            for (int k = 0; k < dstate; k++)
+                            {
+                                float v = s[si + k] * dA + bv[bc + k] * xdt;
+                                sum += v * cv[bc + k];
+                                s[si + k] = v;
+                            }
+                            outv[xi] = sum;
+                        }
+                    }
+                    int slot = nt - 1 - t;
+                    if (slot < slots)
+                        Array.Copy(s, 0, outv, yFloats + slot * perSlot + seq * perState, perState);
+                }
+            }
+            var result = new Tensor(Allocator, DType.Float32, outv.LongLength);
+            result.SetElementsAsFloat(outv);
             return result;
         }
 
@@ -526,6 +773,8 @@ namespace TensorSharp.Graph
         protected sealed class RunState
         {
             public readonly List<Tensor> Owned = new();
+            /// <summary>The all-reduces this run has handed its partials to (a ranked run pauses after each, RunRanked).</summary>
+            public int AllReduces;
             /// <summary>Full products of a weight with a node's rows, shared by the row blocks a
             /// packed weight is split into.</summary>
             public readonly Dictionary<(IGraphWeight, int), Tensor> Products = new();
@@ -533,6 +782,15 @@ namespace TensorSharp.Graph
             public readonly Dictionary<(int, int), Tensor> RowPositions = new();
             /// <summary>A mask node's pattern, read once per step (every layer attends under it).</summary>
             public readonly Dictionary<(int, long), AttentionMask> Masks = new();
+
+            // Keep one route plan so a layer can share its permutation without retaining prompt buffers across layers.
+            internal ExpertRoutePlan ExpertRoutes;
+
+            internal void ClearExpertRoutes()
+            {
+                ExpertRoutes?.Dispose();
+                ExpertRoutes = null;
+            }
 
             /// <summary>Tensors that live until the step ends (caches several nodes read: uploaded inputs,
             /// rotary positions, masks); <see cref="Owned"/> is the current node's scratch.</summary>
@@ -551,6 +809,7 @@ namespace TensorSharp.Graph
             public readonly int Count;
             public readonly int[] Uses;
             private readonly GraphNode[] _nodes;
+            private readonly HashSet<int> _expertProductsBeforeReduce = new();
 
             /// <summary>Each aliased node's state leaf and byte offset (<see cref="GraphNodeKind.Alias"/>): the session hands
             /// them to the node's op, which may write its result there (<see cref="AliasDestination"/>).</summary>
@@ -591,6 +850,9 @@ namespace TensorSharp.Graph
                             // rows) had been released by then.
                             foreach (int src in e.Srcs ?? Array.Empty<int>())
                                 if (src >= 0 && src < Count) Uses[src]++;
+                            if ((GraphFusion)e.Node == GraphFusion.MoeWeightedReduce && e.Srcs is { Length: > 0 }
+                                && e.Srcs[0] >= 0 && e.Srcs[0] < n && _nodes[e.Srcs[0]].Op == GraphOp.MulMatId)
+                                _expertProductsBeforeReduce.Add(e.Srcs[0]);
                             break;
                     }
                 }
@@ -598,6 +860,9 @@ namespace TensorSharp.Graph
 
             /// <summary>The template keeps <paramref name="node"/> to the end (an output, effect or alias reads it).</summary>
             public bool Pins(int node) => node < Count && Uses[node] >= Forever;
+
+            /// <summary>The expert projection is read by its weighted reduction and the region's ordinary multiply.</summary>
+            public bool ExpertProductFeedsReduce(int node) => Uses[node] == 2 && _expertProductsBeforeReduce.Contains(node);
 
             /// <summary>The streamed entry is the template's node (so its counts apply).</summary>
             public bool Matches(int node, in GraphNode e)
@@ -648,6 +913,7 @@ namespace TensorSharp.Graph
 
             public Session(TensorGraphExecutor executor, bool[] dead = null, Liveness live = null)
             {
+                executor.MarkRunThread();
                 executor.BeginRun();
                 _x = executor;
                 _dead = dead;
@@ -716,9 +982,10 @@ namespace TensorSharp.Graph
                         else _boundaryPending[e.Node] = 0;
                         break;
                     case GraphNodeKind.Fused:
+                        Run.ClearExpertRoutes();
                         _regionInputs.Push(e.Srcs ?? Array.Empty<int>());
                         if (InRegion) _nested++;
-                        else if (_x.Fuses((GraphFusion)e.Node) || _x.RunsConcurrently((GraphFusion)e.Node) || _x.RunsTogether((GraphFusion)e.Node)) _region = e;
+                        else if (_x.ServesRegion((GraphFusion)e.Node) || _x.RunsConcurrently((GraphFusion)e.Node) || _x.RunsTogether((GraphFusion)e.Node)) _region = e;
                         break;
                     case GraphNodeKind.FusedEnd:
                         if (InRegion && _nested > 0) _nested--;
@@ -769,6 +1036,7 @@ namespace TensorSharp.Graph
                     Force(w.Node);
                     return;
                 }
+                Run.ClearExpertRoutes();
                 if (_x.TryAlias(Get(w.Node), Get(w.Srcs[0]), w.Bytes)) _x.AliasesInPlace++;
                 else
                 {
@@ -799,6 +1067,8 @@ namespace TensorSharp.Graph
                 }
                 var inputs = new Tensor[region.Srcs.Length];
                 var weights = new IGraphWeight[region.Srcs.Length];
+                var hostInts = new int[region.Srcs.Length][];
+                var hostFloats = new float[region.Srcs.Length][];
                 // A region whose kernel finishes writes left for later to its inputs itself takes them unread.
                 bool unread = _x.RegionFinishesDeferredInputs((GraphFusion)region.Node);
                 for (int i = 0; i < inputs.Length; i++)
@@ -809,7 +1079,9 @@ namespace TensorSharp.Graph
                         weights[i] = weight;
                         continue;
                     }
+                    hostInts[i] = _values[region.Srcs[i]].Ints;
                     inputs[i] = _x.Device(_values, region.Srcs[i], Run, read: !unread);
+                    hostFloats[i] = _values[region.Srcs[i]].Floats;
                     if (!_x.RegionReadsStridedInputs((GraphFusion)region.Node) && !inputs[i].IsContiguous())
                     {
                         if (unread && _x.PendingWrites) _x.BeforeRead(inputs[i]);
@@ -837,7 +1109,13 @@ namespace TensorSharp.Graph
                     return;
                 }
                 var outs = new Tensor[results.Length];
-                if (_x.TryFused((GraphFusion)region.Node, inputs, weights, region.Ip, region.Fp, outs))
+                bool fused;
+                // The inputs the region's kernel may overwrite: those the step reads nowhere after it.
+                bool[] donated = _freeing && _x.TakesDonatedInputs((GraphFusion)region.Node) ? RegionDonations(region, inputs) : null;
+                (_x._regionInputInts, _x._regionInputFloats, _x._regionDonated) = (hostInts, hostFloats, donated);
+                try { fused = _x.TryServeRegion((GraphFusion)region.Node, inputs, weights, region.Ip, region.Fp, outs); }
+                finally { (_x._regionInputInts, _x._regionInputFloats, _x._regionDonated) = (null, null, null); }
+                if (fused)
                 {
                     for (int i = 0; i < results.Length; i++)
                     {
@@ -861,17 +1139,19 @@ namespace TensorSharp.Graph
 
             public long[] OutputFloats => _outputFloats.ToArray();
 
-            /// <summary>Read the outputs into <paramref name="outputs"/>.</summary>
-            public void Finish(float[][] outputs, Tensor[] keep = null)
+            /// <summary>Read the outputs into <paramref name="outputs"/>, or keep them as tensors in <paramref name="keep"/>: every
+            /// one, or with <paramref name="kept"/> those it names (the rest read as usual).</summary>
+            public void Finish(float[][] outputs, Tensor[] keep = null, int[] kept = null)
             {
                 _x.FinishWrites();
                 for (int o = 0; o < _outputs.Count; o++)
                 {
                     Tensor src = _x.Contig(Get(_outputs[o]), Run.Owned);
+                    bool keepThis = keep != null && (kept == null || Array.IndexOf(kept, o) >= 0);
                     // An integer output (a top-k's ids) is read as its values: not every backend converts I32 to F32.
                     if (src.ElementType == DType.Int32)
                     {
-                        if (keep != null)
+                        if (keepThis)
                         {
                             keep[o] = src.CopyRef();
                             continue;
@@ -882,7 +1162,7 @@ namespace TensorSharp.Graph
                         continue;
                     }
                     Tensor c = _x.F32(src, Run.Owned);
-                    if (keep != null)
+                    if (keepThis)
                     {
                         keep[o] = c.CopyRef();
                         continue;
@@ -907,6 +1187,7 @@ namespace TensorSharp.Graph
                 foreach (Tensor t in Run.Owned) t.Dispose();
                 foreach (Tensor t in Run.Lasting) t.Dispose();
                 foreach (Tensor t in Run.Products.Values) t.Dispose();
+                Run.ClearExpertRoutes();
                 Array.Clear(_nodes, 0, _count);
                 Array.Clear(_values, 0, _count);
                 Array.Clear(_state, 0, _count);
@@ -1113,10 +1394,20 @@ namespace TensorSharp.Graph
                 bool aliased = _freeing && _x.TakesAliasDestinations && !_x.AliasDestinationsDisabledForTests
                     && _live.Aliases.TryGetValue(node, out target)
                     && target.Leaf < node && _state[target.Leaf] == Done && _values[target.Leaf].Tensor != null;
+                if (aliased || n.Op is GraphOp.Cpy or GraphOp.SetRows) Run.ClearExpertRoutes();
                 if (aliased) _x._aliasTarget = (Get(target.Leaf), target.Offset);
+                // An add's first operand may take the result in place where the step reads it nowhere else (a product's
+                // output and its bias row).
+                bool donates = !aliased && n.Op == GraphOp.Add && n.Srcs.Length == 2 && n.Srcs[0] != n.Srcs[1] && Donatable(n.Srcs[0], 1);
+                _x._donatesFirst = donates;
                 Value v;
-                try { v = _x.Eval(n, _values, Run); }
-                finally { if (aliased) _x._aliasTarget = default; }
+                bool mayReduceSorted = !aliased && _freeing && n.Op == GraphOp.MulMatId && _live.ExpertProductFeedsReduce(node);
+                try { v = _x.Eval(n, _values, Run, mayReduceSorted); }
+                finally
+                {
+                    if (aliased) _x._aliasTarget = default;
+                    _x._donatesFirst = false;
+                }
                 bool fresh = n.Op switch
                 {
                     GraphOp.View or GraphOp.Reshape or GraphOp.Permute or GraphOp.Transpose or GraphOp.KvWindow => _fresh[n.Srcs[0]],
@@ -1124,6 +1415,45 @@ namespace TensorSharp.Graph
                     _ => true,
                 };
                 Set(node, v, fresh);
+            }
+
+            /// <summary>
+            /// Whether the reader about to run may overwrite <paramref name="node"/>'s value in place: the step reads it nowhere
+            /// else (<paramref name="reads"/> are this reader's reads of it, all the template's liveness has left), it is an op's
+            /// value (not a leaf, an input or a weight) that its node owns, nothing pins it to the end, and no other tensor shares
+            /// its storage (a view of it, a product cache's block). It is the tensor the session would release right after this
+            /// reader.
+            /// </summary>
+            private bool Donatable(int node, int reads)
+            {
+                if (!_freeing || node < 0 || node >= _count || _nodes[node].Kind != GraphNodeKind.Op || _live.Pins(node)) return false;
+                if (_uses[node] != reads) return false;
+                Tensor t = _values[node].Tensor;
+                return t != null && _values[node].Weight == null && ReferenceEquals(_own[node], t) && t.IsOwnerExclusive();
+            }
+
+            /// <summary>The inputs of <paramref name="region"/> (served by its kernel) that it may overwrite in place: each read by
+            /// the region alone (its one input slot and its deferred ops, none of which ran) and otherwise <see cref="Donatable"/>.</summary>
+            private bool[] RegionDonations(in GraphNode region, Tensor[] inputs)
+            {
+                bool[] donated = null;
+                for (int i = 0; i < inputs.Length; i++)
+                {
+                    int src = region.Srcs[i];
+                    if (src < 0 || inputs[i] == null || !ReferenceEquals(inputs[i], _values[src].Tensor)) continue;
+                    int slots = 0, reads = 0;
+                    foreach (int s in region.Srcs) if (s == src) slots++;
+                    if (slots != 1) continue;
+                    foreach (int op in _regionOps)
+                    {
+                        if (_state[op] != Lazy) continue;
+                        foreach (int s in _nodes[op].Srcs) if (s == src) reads++;
+                    }
+                    if (!Donatable(src, slots + reads)) continue;
+                    (donated ??= new bool[inputs.Length])[i] = true;
+                    _x.RegionInputsDonated++;
+                }
+                return donated;
             }
 
             private bool IsWeightVector(int node)
@@ -1152,6 +1482,7 @@ namespace TensorSharp.Graph
         private sealed class Plan : IGraphPlan, IGraphTensorOutputs, IGraphPlanCensus
         {
             public bool KeepTensors { get; set; }
+            public int[] DeviceOutputs { get; set; }
             private Tensor[] _kept;
 
             public Tensor TakeOutput(int index)
@@ -1159,6 +1490,20 @@ namespace TensorSharp.Graph
                 Tensor t = _kept?[index] ?? throw new InvalidOperationException($"output {index} was not kept");
                 _kept[index] = null;
                 return t;
+            }
+
+            /// <summary>The array a run keeps its outputs in (<see cref="KeepTensors"/>, <see cref="DeviceOutputs"/>), or null;
+            /// an output the last run kept that nobody took is released first. A run that keeps only some reuses the array.</summary>
+            private Tensor[] KeepArray()
+            {
+                if (_kept != null)
+                    for (int i = 0; i < _kept.Length; i++)
+                    {
+                        _kept[i]?.Dispose();
+                        _kept[i] = null;
+                    }
+                if (!KeepTensors && DeviceOutputs == null) return _kept = null;
+                return KeepTensors || _kept == null ? _kept = new Tensor[Outputs.Length] : _kept;
             }
 
             private readonly TensorGraphExecutor _x;
@@ -1181,7 +1526,12 @@ namespace TensorSharp.Graph
                     switch (e.Kind)
                     {
                         case GraphNodeKind.Leaf:
-                        case GraphNodeKind.Op: nodes[n++] = e; break;
+                        case GraphNodeKind.Op:
+                            // Every rank runs every all-reduce: a rank whose copy of the sum nothing reads (the last layer's
+                            // on a rank that runs no head) still hands its partial to the others.
+                            if (e.Kind == GraphNodeKind.Op && e.Op == GraphOp.AllReduce) roots.Add(n);
+                            nodes[n++] = e;
+                            break;
                         case GraphNodeKind.Output:
                         case GraphNodeKind.Effect: roots.Add(e.Node); break;
                         case GraphNodeKind.Alias: roots.Add(e.Srcs[1]); break;
@@ -1252,8 +1602,9 @@ namespace TensorSharp.Graph
                 return _x.OnBackendThread(() =>
                 {
                     var session = new Session(_x, _dead, _x.LivenessOf(_program));
-                    bool floatProducts = _x.FloatProducts;
+                    bool floatProducts = _x.FloatProducts, wideTokenProducts = _x.WideTokenProducts;
                     _x.FloatProducts = _program.FloatProducts;
+                    _x.WideTokenProducts = _program.WideTokenProducts;
                     try
                     {
                         int node = 0;
@@ -1271,8 +1622,7 @@ namespace TensorSharp.Graph
                                 session.Entry(-1, e);
                             }
                         }
-                        _kept = KeepTensors ? new Tensor[Outputs.Length] : null;
-                        session.Finish(Outputs, _kept);
+                        session.Finish(Outputs, KeepArray(), KeepTensors ? null : DeviceOutputs);
                         return true;
                     }
                     catch (Exception ex) when (ex is NotSupportedException or ArgumentException or InvalidOperationException)
@@ -1283,18 +1633,112 @@ namespace TensorSharp.Graph
                     finally
                     {
                         _x.FloatProducts = floatProducts;
+                        _x.WideTokenProducts = wideTokenProducts;
                         session.Dispose();
                     }
                 });
             }
 
+            /// <summary>The run of <see cref="Run(ReadOnlySpan{int}, ReadOnlySpan{IntPtr}, ReadOnlySpan{long}, ReadOnlySpan{object})"/>
+            /// in segments: it pauses (yields) after each all-reduce it hands its partial to, for the other ranks of its
+            /// collective to reach theirs (<see cref="RunRanked"/>).</summary>
+            internal IEnumerable<bool> Segments(GraphRunInputs inputs)
+            {
+                var bound = new Dictionary<int, (IntPtr Data, long Bytes, object Handle)>(inputs.Nodes?.Length ?? 0);
+                for (int i = 0; i < (inputs.Nodes?.Length ?? 0); i++)
+                    bound[inputs.Nodes[i]] = (inputs.Data[i], inputs.Bytes[i], inputs.Handles != null && inputs.Handles.Length > i ? inputs.Handles[i] : null);
+                var session = new Session(_x, _dead, _x.LivenessOf(_program));
+                bool floatProducts = _x.FloatProducts, wideTokenProducts = _x.WideTokenProducts;
+                _x.FloatProducts = _program.FloatProducts;
+                _x.WideTokenProducts = _program.WideTokenProducts;
+                try
+                {
+                    int node = 0, reduced = 0;
+                    foreach (GraphNode e in _program.Entries)
+                    {
+                        if (e.Kind is GraphNodeKind.Leaf or GraphNodeKind.Op)
+                        {
+                            int index = node++;
+                            session.Entry(index, e);
+                            if (e.Kind == GraphNodeKind.Leaf && e.Role == GraphLeafRole.Input && bound.TryGetValue(index, out var input))
+                                session.InputData(index, input.Data, input.Bytes, input.Handle);
+                        }
+                        else
+                        {
+                            session.Entry(-1, e);
+                        }
+                        // An op a fused region deferred runs when the region closes: the pause follows the all-reduce's run.
+                        while (reduced < session.Run.AllReduces)
+                        {
+                            reduced++;
+                            yield return true;
+                        }
+                    }
+                    session.Finish(Outputs, KeepArray(), KeepTensors ? null : DeviceOutputs);
+                }
+                finally
+                {
+                    _x.FloatProducts = floatProducts;
+                    _x.WideTokenProducts = wideTokenProducts;
+                    session.Dispose();
+                }
+            }
+
             public void Dispose() { }
+        }
+
+        /// <summary>
+        /// One tensor-parallel step's compiled plans, plan r compiled by rank r's executor (each executor joined to the ranks'
+        /// collective, <see cref="JoinCollective"/>), run in lockstep: rank by rank, each plan's ops up to the next all-reduce
+        /// it hands its partial to, so the last rank's arrival sums every partial before any rank reads the sum; then the next
+        /// segment. A collective that orders the sum on the devices (direct CUDA's peer reduction) never waits for them, so the
+        /// ranks' devices run each segment together while the host enqueues the next. False with <paramref name="error"/> when
+        /// a rank failed or the ranks disagree on their all-reduces.
+        /// </summary>
+        public static bool RunRanked(IGraphPlan[] plans, GraphRunInputs[] inputs, out string error)
+        {
+            ArgumentNullException.ThrowIfNull(plans);
+            ArgumentNullException.ThrowIfNull(inputs);
+            if (plans.Length != inputs.Length) throw new ArgumentException("one input set a plan", nameof(inputs));
+            var runs = new IEnumerator<bool>[plans.Length];
+            try
+            {
+                for (int r = 0; r < plans.Length; r++)
+                    runs[r] = (plans[r] as Plan ?? throw new ArgumentException($"plan {r} is not a tensor executor's", nameof(plans)))
+                        .Segments(inputs[r]).GetEnumerator();
+                int segment = 0;
+                while (true)
+                {
+                    int paused = 0;
+                    for (int r = 0; r < runs.Length; r++)
+                        if (runs[r].MoveNext()) paused++;
+                    if (paused == 0) break;
+                    if (paused != runs.Length)
+                    {
+                        error = $"the ranks' plans disagree on their all-reduces: {paused} of {runs.Length} reached all-reduce {segment}";
+                        return false;
+                    }
+                    segment++;
+                }
+                error = null;
+                return true;
+            }
+            catch (Exception ex) when (ex is NotSupportedException or ArgumentException or InvalidOperationException)
+            {
+                error = ex.ToString();
+                return false;
+            }
+            finally
+            {
+                foreach (IEnumerator<bool> run in runs) run?.Dispose();
+            }
         }
 
         /// <summary>A program run as the runtime emits it (<see cref="IGraphStream"/>).</summary>
         private sealed class Stream : IGraphStream, IGraphTensorOutputs
         {
             public bool KeepTensors { get; set; }
+            public int[] DeviceOutputs { get; set; }
             private Tensor[] _kept;
 
             public Tensor TakeOutput(int index)
@@ -1306,18 +1750,29 @@ namespace TensorSharp.Graph
 
             private readonly TensorGraphExecutor _x;
             private readonly Session _session;
+            private readonly bool _floatProducts;
 
             public Stream(TensorGraphExecutor executor, GraphProgram template)
             {
                 _x = executor;
                 _session = new Session(executor, null, executor.LivenessOf(template));
+                // A stream runs a kind of step recorded before (its template): its products keep their activations in F32
+                // where the recorded program's did. Without it an F32 reference's second prompt chunk of a size took the
+                // managed kernels' quantized-activation products.
+                _floatProducts = template?.FloatProducts ?? false;
             }
 
             public void Entry(int node, in GraphNode entry) => _session.Entry(node, entry);
 
             public void InputData(int node, IntPtr data, long bytes, object handle) => _session.InputData(node, data, bytes, handle);
 
-            public bool Execute(Func<bool> body) => _x.OnBackendThread(body);
+            public bool Execute(Func<bool> body) => _x.OnBackendThread(() =>
+            {
+                bool before = _x.FloatProducts;
+                _x.FloatProducts = _floatProducts;
+                try { return body(); }
+                finally { _x.FloatProducts = before; }
+            });
 
             public float[][] Outputs { get; private set; }
 
@@ -1338,8 +1793,11 @@ namespace TensorSharp.Graph
                             _session.Finish(null, _kept);
                             return true;
                         }
-                        Outputs = floats.Select(f => new float[f]).ToArray();
-                        _session.Finish(Outputs);
+                        // Outputs kept on the device get no host array (nothing reads one).
+                        int[] device = DeviceOutputs;
+                        Outputs = floats.Select((f, o) => device != null && Array.IndexOf(device, o) >= 0 ? Array.Empty<float>() : new float[f]).ToArray();
+                        _kept = device != null ? new Tensor[floats.Length] : null;
+                        _session.Finish(Outputs, _kept, device);
                         return true;
                     }
                     catch (Exception ex) when (ex is NotSupportedException or ArgumentException or InvalidOperationException)
@@ -1366,11 +1824,39 @@ namespace TensorSharp.Graph
         /// without the alias's copy (the executor shares the result's memory); false runs the copy.</summary>
         protected virtual bool TryAlias(Tensor result, Tensor leaf, long offsetBytes) => false;
 
+        /// <summary>Notify the backend before a graph op may write into an existing tensor's storage.</summary>
+        protected virtual void BeforeTensorWrite(Tensor destination) { }
+
         private (Tensor Leaf, long Offset) _aliasTarget;
 
         /// <summary>Aliases whose op wrote its result in place, and those whose copy ran (tests).</summary>
         internal long AliasesInPlace { get; private set; }
         internal long AliasCopies { get; private set; }
+
+        // Donated operands: while an op or a region runs, the inputs it may overwrite in place. A session donates an input when
+        // the step has no other reader of it left (the template's liveness counts its reads: this op's, or this region's and its
+        // deferred ops'), it is an op's value the node owns, no output pins it and no other tensor shares its storage - the
+        // tensor the session would release right after this reader. The op's result may then hold that storage (by a reference
+        // of its own: the session's release of the input leaves it to the result). The arithmetic is the same either way.
+        private bool _donatesFirst;
+        private bool[] _regionDonated;
+
+        /// <summary>While <see cref="TryFused"/> serves a region <see cref="TakesDonatedInputs"/> names: whether it may overwrite its
+        /// input <paramref name="input"/> in place (and hand that storage on as a result, by a reference of its own).</summary>
+        protected bool RegionInputDonated(int input) => _regionDonated is { } d && (uint)input < (uint)d.Length && d[input];
+
+        /// <summary>The regions whose kernels can work in place on their inputs (<see cref="RegionInputDonated"/>); a session
+        /// works out donations for these only.</summary>
+        protected virtual bool TakesDonatedInputs(GraphFusion kind) => false;
+
+        /// <summary>a += row, the row repeated over a's rows, in place: a contiguous F32 [rows, cols] and a contiguous F32 row of
+        /// cols; false where the backend has no such kernel (the add then writes a new tensor). The add of a donated operand and
+        /// a bias row (a linear's bias after its product), as the direct engines added biases.</summary>
+        protected virtual bool TryAddRowsInPlace(Tensor a, Tensor row) => false;
+
+        /// <summary>Region inputs donated, and row adds that ran in place on a donated operand (tests).</summary>
+        internal long RegionInputsDonated { get; private set; }
+        internal long RowAddsInPlace { get; private set; }
 
         /// <summary>Attention ops run whose rows their program marks as a prompt chunk (<see cref="GraphAttentionRows.PromptChunk"/>),
         /// and the other attention ops of more than one query row (tests).</summary>
@@ -1393,6 +1879,7 @@ namespace TensorSharp.Graph
             if (leaf == null || leaf.ElementType != DType.Float32 || !leaf.IsContiguous() || offset % sizeof(float) != 0) return null;
             long first = offset / sizeof(float);
             if (first + elements > leaf.ElementCount()) return null;
+            BeforeTensorWrite(leaf);
             return new Tensor(new[] { elements }, new[] { 1L }, leaf.Storage, leaf.StorageOffset + first);
         }
 
@@ -1404,12 +1891,290 @@ namespace TensorSharp.Graph
         /// defer the region's ops).</summary>
         protected virtual bool Fuses(GraphFusion kind) => false;
 
+        /// <summary>Whether a run defers the ops of a region of <paramref name="kind"/> to a kernel: the regions every tensor
+        /// executor serves with its backend's ops (<see cref="GraphFusion.RowNorm"/>), then the executor's own
+        /// (<see cref="Fuses"/>).</summary>
+        private bool ServesRegion(GraphFusion kind) => kind == GraphFusion.RowNorm || Fuses(kind);
+
+        /// <summary>A deferred region's results: <see cref="GraphFusion.RowNorm"/> on the backend's norm kernel, every other kind
+        /// from the executor's own kernels (<see cref="TryFused"/>).</summary>
+        private bool TryServeRegion(GraphFusion kind, Tensor[] inputs, IGraphWeight[] weights, long[] ip, float[] fp, Tensor[] results)
+            => kind == GraphFusion.RowNorm ? TryRowNorm(inputs, ip, fp, results) : TryFused(kind, inputs, weights, ip, fp, results);
+
+        private readonly Dictionary<long, Tensor> _onesByWidth = new();
+
+        /// <summary>
+        /// <see cref="GraphFusion.RowNorm"/> as the direct engines' norms ran: the backend's RMS or layer norm kernel over the rows
+        /// (Ops.RMSNorm, Ops.LayerNorm) with the weight in the same pass, a weightless norm with a weight of ones (DirectOps'
+        /// norms pass one). The region's ops norm, then multiply by the weight as an op of its own, and ggml's layer norm is
+        /// the centred rows' RMS norm: a backend's layer-norm kernel rounds its mean and variance otherwise.
+        /// </summary>
+        private bool TryRowNorm(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
+        {
+            if (inputs.Length < 1 || ip == null || ip.Length < 2 || fp == null || fp.Length < 1 || results.Length < 1) return false;
+            Tensor x = inputs[0];
+            bool weighted = ip[1] == 1, biased = ip.Length > 2 && ip[2] == 1;
+            if (x == null || x.ElementType != DType.Float32 || !x.IsContiguous() || x.DimensionCount < 1 || (weighted && inputs.Length < 2)
+                || (biased && (!weighted || inputs.Length < 3 || ip[0] != 1)))
+                return false;
+            long n = x.Sizes[^1];
+            Tensor w = weighted ? inputs[1] : null, bias = biased ? inputs[2] : null;
+            if (n <= 0 || (w != null && (w.ElementType != DType.Float32 || !w.IsContiguous() || w.ElementCount() != n))
+                || (bias != null && (bias.ElementType != DType.Float32 || !bias.IsContiguous() || bias.ElementCount() != n))) return false;
+            using Tensor rows = x.View(x.ElementCount() / n, n);
+            using Tensor gain = w != null ? w.View(n) : OnesOf(n).CopyRef();
+            // The bias form is an affine layer norm in one pass (the direct engines' norm with gamma and beta).
+            using Tensor beta = bias?.View(n);
+            Tensor y = ip[0] == 1 ? Ops.LayerNorm(null, rows, gain, beta, fp[0]) : Ops.RMSNorm(null, rows, gain, null, fp[0]);
+            try
+            {
+                results[0] = y.View(x.Sizes);
+            }
+            finally
+            {
+                y.Dispose();
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// The per-head output gates of a served <see cref="GraphFusion.FullAttention"/> (its fourth input), in place on the
+        /// attention [rows, heads * d]: sigmoid of the logits [rows, heads], times <paramref name="scale"/>, times each head's d
+        /// values, as the direct engines gated them (the gates broadcast over the head, materialized first where the backend's
+        /// multiply takes only contiguous operands: <paramref name="contiguousGates"/>).
+        /// </summary>
+        protected static void GateHeads(Tensor attention, Tensor logits, int heads, float scale, bool contiguousGates)
+        {
+            long rows = attention.Sizes[0], d = attention.Sizes[1] / heads;
+            using Tensor gates = Ops.Sigmoid(null, logits);
+            Ops.Mul(gates, gates, scale);
+            using Tensor headGates = gates.View(rows, heads, 1);
+            using Tensor headOutput = attention.View(rows, heads, d);
+            using Tensor expanded = headGates.Expand(headOutput.Sizes);
+            if (contiguousGates)
+            {
+                using Tensor materialized = Ops.NewContiguous(expanded);
+                Ops.Mul(headOutput, headOutput, materialized);
+            }
+            else Ops.Mul(headOutput, headOutput, expanded);
+        }
+
+        /// <summary>A weight of ones of <paramref name="n"/> values on this executor's allocator, made once a width.</summary>
+        protected Tensor OnesOf(long n)
+        {
+            lock (_onesByWidth)
+            {
+                if (_onesByWidth.TryGetValue(n, out Tensor ones)) return ones;
+                ones = new Tensor(Allocator, DType.Float32, n);
+                Ops.Fill(ones, 1f);
+                return _onesByWidth[n] = ones;
+            }
+        }
+
+        /// <summary>
+        /// The executor's weight products (<see cref="QuantizedMatMul"/>) run as the direct engines' linear layers ran them on its
+        /// backend (TensorSharp.Models.Direct.DirectLinear: on CUDA the K-quant F16 and small-row F32 routes, then the resident
+        /// product; on MLX the compressed F32 product or the weight dequantized once; on the CPU the managed quantized product
+        /// or the weight dequantized once), and an F32 weight marked <see cref="IGraphWeight.ExactProducts"/> on exact F32
+        /// arithmetic. Set by a family that owns the executor and whose direct path it replaces (LTX 2.5's denoiser): the
+        /// products are then that path's bit for bit.
+        /// </summary>
+        public bool DirectProducts { get; init; }
+
+        /// <summary>
+        /// Called with each weight just before a direct product (<see cref="DirectProducts"/>) reads its host bytes, on the
+        /// executor's thread: a family whose weights upload at their first product (the direct engines' order) warms each
+        /// one's file pages and moves its file's read-ahead to the weight's block there, so the upload of a block overlaps the
+        /// device work queued for the blocks before it. Null: nothing runs.
+        /// </summary>
+        public Action<IGraphWeight> BeforeDirectProduct { get; set; }
+
         /// <summary>A fused region's results (<see cref="GraphFusion"/> documents each kind's inputs and results,
         /// in ggml's extents) from its inputs: a tensor in <paramref name="inputs"/>, or a quantized weight in
         /// <paramref name="weights"/> at the same index; false (nothing set) where the kernel does not apply,
         /// and the region's ops run instead.</summary>
         protected virtual bool TryFused(GraphFusion kind, Tensor[] inputs, IGraphWeight[] weights, long[] ip, float[] fp, Tensor[] results) => false;
 
+
+        // The host values of the inputs of the region TryFused is serving that were bound from the host (inputs fixed for a
+        // request: a packed sequence's segment table, a rotary table), by input index; null outside TryFused or for an input
+        // that has none.
+        private int[][] _regionInputInts;
+        private float[][] _regionInputFloats;
+
+        /// <summary>While <see cref="TryFused"/> runs: the host values of the region's input <paramref name="input"/> where it is
+        /// an integer input bound from the host (a segment table), else null.</summary>
+        protected int[] RegionInputInts(int input) => _regionInputInts is { } a && (uint)input < (uint)a.Length ? a[input] : null;
+
+        /// <summary>While <see cref="TryFused"/> runs: the host values of the region's input <paramref name="input"/> where it is
+        /// an F32 or F16 input bound from the host (a rotary table), else null. The same array for every region of a run that
+        /// reads the input.</summary>
+        protected float[] RegionInputFloats(int input) => _regionInputFloats is { } a && (uint)input < (uint)a.Length ? a[input] : null;
+
+        /// <summary>Runs <see cref="GraphFusion.AdaLnModulate"/> and <see cref="GraphFusion.GatedResidual"/> as their ops where an
+        /// executor would serve them (tests).</summary>
+        internal bool DitModulationServedDisabledForTests { get; set; }
+
+        /// <summary>Whether this program's <see cref="GraphFusion.AdaLnModulate"/> and <see cref="GraphFusion.GatedResidual"/>
+        /// regions run on the executor's own row kernels (a diffusion transformer's step, as <see cref="ServesDitAttention"/>
+        /// takes it): the RMS norm with its weight in one pass, then each segment's rows modulated (x (1 + scale) + shift) or
+        /// gated into the residual in place, as the retired direct DiTs ran them. The region's ops norm, multiply by the weight
+        /// and modulate each segment as tensors of their own and concatenate them: several more passes over the sequence a
+        /// region, four regions a block.</summary>
+        protected bool ServesDitModulation => ServesWideDitStep && !DitModulationServedDisabledForTests;
+
+        /// <summary>Modulation regions this executor served itself (tests).</summary>
+        protected internal long DitModulationsServedForTests;
+
+        /// <summary>
+        /// The segments of a served modulation region (<see cref="ServesDitModulation"/>): from the host values of its segment
+        /// table (input <paramref name="table"/>, [3, segments] I32: start, end, column base), each non-empty run's first row,
+        /// row count and column base; false where the table has no host values or is not sorted, contiguous and covering
+        /// [0, <paramref name="rows"/>) with every column base plus <paramref name="maxOffset"/> inside <paramref name="columns"/>.
+        /// </summary>
+        protected bool TryRegionSegments(int table, long rows, long columns, long maxOffset, out (long Start, long Count, long Column)[] segments)
+        {
+            segments = null;
+            int[] t = RegionInputInts(table);
+            if (t == null || t.Length == 0 || t.Length % 3 != 0 || maxOffset < 0) return false;
+            var list = new List<(long, long, long)>(t.Length / 3);
+            long at = 0;
+            for (int i = 0; i < t.Length; i += 3)
+            {
+                long start = t[i], end = t[i + 1], column = t[i + 2];
+                if (start != at || end < start || end > rows || column < 0 || column + maxOffset >= columns) return false;
+                if (end > start) list.Add((start, end - start, column));
+                at = end;
+            }
+            if (at != rows) return false;
+            segments = list.ToArray();
+            return true;
+        }
+
+        /// <summary>A region operand of ggml extents [hidden, rows] (any trailing ones) as a contiguous [rows, hidden] view; null
+        /// for any other shape.</summary>
+        protected static Tensor Rows2(Tensor t, long hidden)
+        {
+            if (t == null || !t.IsContiguous() || hidden <= 0 || t.Sizes[^1] != hidden) return null;
+            long n = t.ElementCount();
+            if (n % hidden != 0) return null;
+            return t.DimensionCount == 2 ? t.CopyRef() : t.View(n / hidden, hidden);
+        }
+
+        /// <summary>Runs <see cref="GraphFusion.DitAttention"/> as its ops where an executor would serve it (tests).</summary>
+        internal bool DitAttentionServedDisabledForTests { get; set; }
+
+        /// <summary>The executor serves a wide-token program's diffusion-transformer regions (<see cref="ServesDitAttention"/>,
+        /// <see cref="ServesLoraLinearInPlace"/>, <see cref="ServesDitModulation"/>) whether or not its products keep F32
+        /// activations: set by a family that owns this executor and whose step takes the executor's own products (MiniMax-H3
+        /// on the managed executor, as the retired direct CPU DiT took them).</summary>
+        public bool ServesWideDitRegions { get; init; }
+
+        /// <summary>Whether this program's <see cref="GraphFusion.DitAttention"/> regions run on the executor's own attention: a
+        /// diffusion transformer's step over thousands of rows (WideTokenProducts with FloatProducts, or on an executor that
+        /// <see cref="ServesWideDitRegions"/>), whose full attention the generic path would compute with every head's scores of
+        /// the whole sequence held at once.</summary>
+        protected bool ServesDitAttention => ServesWideDitStep && !DitAttentionServedDisabledForTests;
+
+        private bool ServesWideDitStep => WideTokenProducts && (FloatProducts || ServesWideDitRegions);
+
+        /// <summary>A region operand of ggml extents [d, heads, rows] (or [d, heads, rows, 1]) as a [rows, heads, d] view; null
+        /// for any other shape or a null operand.</summary>
+        protected static Tensor Rows3(Tensor t)
+        {
+            if (t == null) return null;
+            if (t.DimensionCount == 3) return t.CopyRef();
+            return t.DimensionCount == 4 && t.Sizes[0] == 1 ? t.Select(0, 0) : null;
+        }
+
+        /// <summary>DiT attentions and LoRA regions this executor served itself (tests).</summary>
+        protected internal long DitAttentionsServedForTests, LoraLinearsServedForTests;
+
+        /// <summary>Runs <see cref="GraphFusion.LoraLinear"/> as its ops where an executor would serve it in place (tests: the
+        /// served region gives their bytes).</summary>
+        internal bool LoraLinearInPlaceDisabledForTests { get; set; }
+
+        /// <summary>Whether this program's <see cref="GraphFusion.LoraLinear"/> regions run in place
+        /// (<see cref="TryLoraLinearInPlace"/>): products over thousands of rows (a diffusion transformer's step on a tensor
+        /// executor, as <see cref="ServesDitAttention"/> takes it).</summary>
+        protected bool ServesLoraLinearInPlace => ServesWideDitStep && !LoraLinearInPlaceDisabledForTests;
+
+        /// <summary>
+        /// <see cref="GraphFusion.LoraLinear"/> in place, for an executor that serves it (<see cref="ServesLoraLinearInPlace"/>):
+        /// w · x once, then each part's up · (down · x) added into its slot's columns of that product. The region's ops compute
+        /// the same products and the same adds, but build every slot's sum as a tensor of its own and concatenate them (and
+        /// fc1's whole update beside its product): for MiniMax-H3's Turbo plug-in on direct CUDA that took 1.5 GB more device
+        /// memory at 1,768 tokens and 2.2 GB at 2,250 than the retired direct DiT's in-place updates, and 8% more time a step
+        /// at 2,250. The base product is the executor's own (<see cref="QuantizedMatMul"/>), without any power-of-two scale pair
+        /// the region's product may carry. The bias form (Ip[2] = 1, one slot) adds the bias into the product before the update,
+        /// as its ops add them (LTX 2.5's Ingredients projections: the direct linear's bias, then the adapter's update added
+        /// into its output); any other layout runs the region's ops.
+        /// </summary>
+        protected bool TryLoraLinearInPlace(Tensor[] inputs, IGraphWeight[] weights, long[] ip, Tensor[] results)
+        {
+            bool biased = ip is { Length: > 2 } && ip[2] == 1;
+            if (ip == null || ip.Length < 2 || (ip.Length > 2 && ip[2] is not (0 or 1)) || inputs.Length < (biased ? 5 : 4)
+                || (inputs.Length - (biased ? 3 : 2)) % 2 != 0 || weights.Length != inputs.Length || weights[1] is not { } w || w.Ne2 > 1)
+                return false;
+            Tensor bias = biased ? inputs[^1] : null;
+            if (biased && (bias == null || weights[^1] != null || bias.ElementType != DType.Float32 || bias.ElementCount() != w.Ne1))
+                return false;
+            Tensor x = inputs[0];
+            if (x == null || x.ElementType != DType.Float32 || !x.IsContiguous() || x.ElementCount() % w.Ne0 != 0) return false;
+            long mask = ip[0], slotRows = ip[1] > 0 ? ip[1] : w.Ne1;
+            int parts = (inputs.Length - (biased ? 3 : 2)) / 2;
+            if (slotRows <= 0 || w.Ne1 % slotRows != 0 || parts > 3 || (biased && slotRows != w.Ne1)) return false;
+            var slots = new int[parts];
+            for (int i = 0, slot = 0; i < parts; i++, slot++)
+            {
+                while (slot < 3 && (mask & (1L << slot)) == 0) slot++;
+                if (slot >= 3 || weights[2 + 2 * i] is not { } down || weights[3 + 2 * i] is not { } up || down.Ne2 > 1 || up.Ne2 > 1
+                    || down.Ne0 != w.Ne0 || up.Ne0 != down.Ne1 || up.Ne1 != slotRows || (slot + 1) * slotRows > w.Ne1)
+                    return false;
+                slots[i] = slot;
+            }
+            long rows = x.ElementCount() / w.Ne0;
+            using Tensor x2 = x.View(rows, w.Ne0);
+            Tensor y = Product(w, x2);   // [rows, out]
+            try
+            {
+                if (bias != null)
+                {
+                    // The bias over every row into the product, on the kernel the region's Add runs (Binary) where the
+                    // backend has one, else over the bias's rows expanded.
+                    using Tensor b = bias.View(w.Ne1);
+                    if (!TryBinaryBroadcast(GraphOp.Add, y, y, b, Ne(y), Ne(b)))
+                    {
+                        using Tensor row = b.View(1, w.Ne1);
+                        using Tensor rowsOfBias = row.Expand(rows, w.Ne1);
+                        Ops.Add(y, y, rowsOfBias);
+                    }
+                }
+                for (int i = 0; i < parts; i++)
+                {
+                    using Tensor shrunk = Product(weights[2 + 2 * i], x2);   // [rows, rank]
+                    using Tensor delta = Product(weights[3 + 2 * i], shrunk);   // [rows, slot rows]
+                    if (slotRows == w.Ne1) Ops.Add(y, y, delta);
+                    else
+                    {
+                        // The slot's columns through a contiguous copy: an elementwise add over a strided view is not every
+                        // backend's kernel (direct CUDA's ran it on the host, 0.9 s a q/k/v slot at 1,768 tokens).
+                        using Tensor band = y.Narrow(1, slots[i] * slotRows, slotRows);
+                        using Tensor sum = Ops.NewContiguous(band);
+                        Ops.Add(sum, sum, delta);
+                        Ops.Copy(band, sum);
+                    }
+                }
+            }
+            catch
+            {
+                y.Dispose();
+                throw;
+            }
+            results[0] = y;
+            LoraLinearsServedForTests++;
+            return true;
+        }
 
         /// <summary>Whether a region of <paramref name="kind"/> (<see cref="GraphFusion.ConcurrentBranch"/>) runs its ops at its
         /// end, where <see cref="BeginConcurrent"/> may move them beside the step's later work.</summary>
@@ -1682,7 +2447,7 @@ namespace TensorSharp.Graph
 
         // ================================================================ ops
 
-        private Value Eval(GraphNode n, Value[] values, RunState run)
+        private Value Eval(GraphNode n, Value[] values, RunState run, bool mayReduceSorted)
         {
             // A weight product's rows go to the executor unread when it finishes writes left for later to them itself.
             int productRows = n.Op == GraphOp.MulMat && ProductsFinishDeferredRows && values[n.Srcs[0]].Weight != null ? n.Srcs[1] : -1;
@@ -1707,7 +2472,8 @@ namespace TensorSharp.Graph
                 case GraphOp.Scale: return V(Ops.Mul(null, In(T(0), run), Fp(0, 1f)));
                 case GraphOp.ScaleBias:
                 {
-                    // ggml_scale_bias: x * s + b.
+                    // ggml_scale_bias: x * s + b. A unit scale is exact (x * 1 is x, its sign and NaN kept): the add alone.
+                    if (Fp(0, 1f) == 1f) return V(Ops.Add(null, In(T(0), run), Fp(1, 0f)));
                     using Tensor scaled = Ops.Mul(null, In(T(0), run), Fp(0, 1f));
                     return V(Ops.Add(null, scaled, Fp(1, 0f)));
                 }
@@ -1715,6 +2481,8 @@ namespace TensorSharp.Graph
                 case GraphOp.Sigmoid: return V(Ops.Sigmoid(null, In(T(0), run)));
                 case GraphOp.Exp: return V(Ops.Exp(null, In(T(0), run)));
                 case GraphOp.Neg: return V(Ops.Neg(null, In(T(0), run)));
+                case GraphOp.Log: return V(Ops.Log(null, In(T(0), run)));
+                case GraphOp.CumSum: return V(Ops.CumSum(null, Contig(In(T(0), run), run)));
                 case GraphOp.Tanh: return V(Ops.Tanh(null, In(T(0), run)));
                 case GraphOp.Relu: return V(Ops.Relu(null, In(T(0), run)));
                 case GraphOp.Softplus: return V(Softplus(In(T(0), run)));
@@ -1728,27 +2496,46 @@ namespace TensorSharp.Graph
                     using Tensor up = x.Narrow(last, half, half);
                     return V(Ops.SiLUMul(null, In(gate, run), In(up, run)));
                 }
+                case GraphOp.SwigluOai: return V(SwigluOai(In(T(0), run), In(T(1), run), Fp(0, 1.702f), Fp(1, 7f), run));
+                case GraphOp.AddId: return V(AddId(T(0), T(1), values[n.Srcs[2]], run));
+                case GraphOp.GegluSplit: return V(Ops.GELUMul(null, In(T(0), run), In(T(1), run)));
+                case GraphOp.Geglu:
+                {
+                    Tensor x = T(0);
+                    int last = x.DimensionCount - 1;
+                    long half = x.Sizes[last] / 2;
+                    using Tensor gate = x.Narrow(last, 0, half);
+                    using Tensor up = x.Narrow(last, half, half);
+                    return V(Ops.GELUMul(null, In(gate, run), In(up, run)));
+                }
                 case GraphOp.RmsNorm: return V(RowNorm(T(0), Fp(0, 1e-6f), run));
                 case GraphOp.Norm: return V(LayerNormRows(T(0), Fp(0, 1e-6f), run));
+                case GraphOp.GroupNorm: return V(GroupNormRows(T(0), Ip(0, 32), Fp(0, 1e-6f), run));
                 case GraphOp.GeluErf: return V(GeluErf(In(T(0), run)));
+                // ggml_gelu: 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))), the backend's GELU kernel.
+                case GraphOp.Gelu: return V(Ops.GELU(null, In(T(0), run)));
+                case GraphOp.Pad: return V(PadNode(T(0), n, run));
                 case GraphOp.DepthwiseConv2d: return V(DepthwiseConv2dNode(T(0), T(1), n, run));
-                case GraphOp.L2Norm:
-                {
-                    // x / max(|x|, eps) as an unweighted RMS norm: 1 / sqrt(sum / n + eps^2 / n) / sqrt(n).
-                    Tensor x = T(0);
-                    long cols = x.Sizes[^1];
-                    Tensor r = run.Keep(RowNorm(x, Fp(0, 1e-6f) * Fp(0, 1e-6f) / cols, run));
-                    return V(Ops.Mul(null, r, 1f / MathF.Sqrt(cols)));
-                }
+                case GraphOp.L2Norm: return V(L2Norm(Contig(T(0), run), Fp(0, 1e-6f)));
                 case GraphOp.MulMat:
                 {
                     // ip [1] set: a row block of the weight read alone (GraphStep.MatMulRows), which need not be a shared product.
-                    Tensor y = MatMul(values[n.Srcs[0]], n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0);
+                    // A first operand that is neither a weight nor on the device is a large host input (past 65,536 floats, kept
+                    // on the host until read: MiniMax-H3-Image's [hidden, patch] PDD head, bound every step): the product reads it.
+                    Value a = values[n.Srcs[0]];
+                    if (a.Weight == null && a.Tensor == null) a = new Value { Tensor = T(0) };
+                    Tensor y = MatMul(a, n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0);
                     return new Value { Tensor = y, Relaid = !y.IsContiguous() };
                 }
-                case GraphOp.MulMatId: return V(MatMulId(values[n.Srcs[0]], T(1), values[n.Srcs[2]], run));
-                case GraphOp.MoeHostExperts: return V(HostExperts(T(0), values[n.Srcs[1]], values[n.Srcs[2]], values[n.Srcs[3]],
-                    values[n.Srcs[4]], values[n.Srcs[5]], (int)Ip(0, 0), run));
+                case GraphOp.MulMatId: return V(MatMulId(values[n.Srcs[0]], T(1), values[n.Srcs[2]], run, mayReduceSorted));
+                case GraphOp.MoeHostExperts:
+                    // The placement keeps these experts in host memory: counted apart from fallbacks (GraphPathCounts).
+                    _paths.HostExpertOps++;
+                    _paths.HostExpertRows += T(0).DimensionCount > 0 ? T(0).Sizes[0] : 0;
+                    return V(HostExperts(T(0), values[n.Srcs[1]], values[n.Srcs[2]], values[n.Srcs[3]],
+                    values[n.Srcs[4]], values[n.Srcs[5]], (int)Ip(0, 0), run, (int)Ip(1, 0), Ip(2, 0) != 0,
+                    Ip(3, 0) != 0 ? values[n.Srcs[6]] : default,
+                    Ip(4, 0) != 0 ? new ExpertBiases(T(6), T(7), T(8), Fp(0, 1.702f), Fp(1, 7f)) : null));
                 case GraphOp.Reshape:
                 {
                     // A relaid row block (a packed product's column block, rows a pitch apart) reshaped within its rows stays
@@ -1792,6 +2579,7 @@ namespace TensorSharp.Graph
                 case GraphOp.Cpy:
                 {
                     Tensor dst = T(1);
+                    BeforeTensorWrite(dst);
                     CopyInto(dst, Same(T(0), dst, run));
                     return new Value { Tensor = dst };
                 }
@@ -1800,17 +2588,30 @@ namespace TensorSharp.Graph
                     return values[n.Srcs[0]].Weight is { } table
                         ? V(QuantizedRows(table, values[n.Srcs[0]].FirstRow, values[n.Srcs[1]], run))
                         : V(GetRows(T(0), values[n.Srcs[1]], run));
+                case GraphOp.ByteLookup:
+                {
+                    Tensor packed = T(0), lookup = T(1);
+                    long width = Ip(0, 0), rows = Ip(1, 0);
+                    if (width <= 0 || rows <= 0 || width > int.MaxValue / rows
+                        || packed.ElementType != DType.Int32 || lookup.ElementType != DType.Float32
+                        || packed.ElementCount() != (width * rows + 3) / 4 || lookup.ElementCount() != 256)
+                        throw new ArgumentException("ByteLookup requires packed I32 bytes and 256 F32 values for its output shape.");
+                    return V(ByteLookup(Contig(packed, run), Contig(lookup, run), (int)width, (int)rows));
+                }
                 case GraphOp.Concat: return V(Concat(T(0), T(1), (int)Ip(0, 0), run));
                 case GraphOp.Conv2d:
                     return V(Conv2d(T(0), T(1), (int)Ip(0, 1), (int)Ip(1, 1), (int)Ip(2, 0), (int)Ip(3, 0), (int)Ip(4, 1), (int)Ip(5, 1), run));
                 case GraphOp.PadReflect1d: return V(PadReflect1d(Contig(T(0), run), (int)Ip(0, 0), (int)Ip(1, 0)));
                 case GraphOp.KvWindow:
-                    return new Value { Tensor = run.Keep(KvWindow(T(0), n.Ip)), Window = new CacheWindow(T(0), n.Ip[3] % n.Ip[1]) };
+                    return new Value { Tensor = run.Keep(KvWindow(T(0), n.Ip)), Window = new CacheWindow(T(0),
+                        n.Ip[GraphOpParams.KvWindow.Ip.Start] % n.Ip[GraphOpParams.KvWindow.Ip.CacheSize]) };
                 case GraphOp.RopeExt:
                 case GraphOp.RopeMulti:
                 {
-                    if (n.Srcs.Length > 2) throw new NotSupportedException("rotary frequency factors");
-                    return V(Rope(T(0), values[n.Srcs[1]], n, n.Op == GraphOp.RopeMulti, run, n.Srcs[1]));
+                    // ggml_rope_ext's frequency factors (src 2): the plain rotary only (Gemma 4's proportional global RoPE).
+                    Tensor factors = n.Srcs.Length > 2 ? T(2) : null;
+                    if (factors != null && n.Op == GraphOp.RopeMulti) throw new NotSupportedException("multi-axis rotary with frequency factors");
+                    return V(Rope(T(0), values[n.Srcs[1]], n, n.Op == GraphOp.RopeMulti, run, n.Srcs[1], factors));
                 }
                 case GraphOp.LightningIndexer: return V(LightningIndexer(T(0), T(1), T(2), T(3), run));
                 case GraphOp.AllReduce:
@@ -1823,6 +2624,7 @@ namespace TensorSharp.Graph
                     if (partial.StorageOffset != 0 || partial.Storage.ElementCount != partial.ElementCount())
                         partial = run.Keep(Ops.NewContiguous(partial));
                     Collective.Contribute(CollectiveRank, partial.CopyRef());
+                    run.AllReduces++;
                     return V(partial.CopyRef());
                 }
                 case GraphOp.TopKMask:
@@ -1835,7 +2637,7 @@ namespace TensorSharp.Graph
                 }
                 case GraphOp.FlashAttnExt:
                 {
-                    if (n.Srcs.Length > 4) throw new NotSupportedException("attention sinks");
+                    if (n.Srcs.Length > 5) throw new NotSupportedException("a flash attention operand past the sinks");
                     if (Fp(1, 0f) != 0f || Fp(2, 0f) != 0f) throw new NotSupportedException("ALiBi or a logit softcap in flash attention");
                     // ggml: q [d, nq, H], k [d, nkv, Hkv], v [dv, nkv, Hkv], mask [nkv, nq_pad]; the
                     // result [dv, H, nq] is sizes [nq, H, dv].
@@ -1867,6 +2669,9 @@ namespace TensorSharp.Graph
                     bool promptChunk = Ip(2, GraphAttentionRows.Unsaid) == GraphAttentionRows.PromptChunk;
                     if (promptChunk) PromptChunkAttentions++;
                     else if (nq > 1) OtherMultiRowAttentions++;
+                    // srcs[4]: per-head attention sinks (F32 [heads]), one more logit in each query's softmax.
+                    if (n.Srcs.Length > 4)
+                        return V(FlashAttentionWithSinks(q, k, v, mask, Fp(0, 1f), T(4)));
                     return V(FlashAttention(q, k, v, mask, Fp(0, 1f), values[n.Srcs[1]].Window, values[n.Srcs[2]].Window, promptChunk));
                 }
                 case GraphOp.SoftMaxExt:
@@ -1877,21 +2682,32 @@ namespace TensorSharp.Graph
                     Tensor s = scale == 1f ? Ops.NewContiguous(x) : Ops.Mul(null, x, scale);
                     if (n.Srcs.Length > 1)
                     {
-                        Tensor m = Mask(T(1), Ne(x)[1], run);
+                        Tensor m = Ne(T(1))[2] > 1 ? PlaneMask(T(1), Ne(x), run) : Mask(T(1), Ne(x)[1], run);
                         Tensor sum = Binary(s, m, run, (r, a, b) => Ops.Add(r, a, b), GraphOp.Add);
                         s.Dispose();
                         s = sum;
                     }
-                    Ops.Softmax(s, s);
+                    if (n.Srcs.Length > 2)
+                        SoftmaxWithSinks(s, T(2), run);
+                    else
+                        Ops.Softmax(s, s);
                     return V(s);
                 }
-                case GraphOp.TopK: return TopK(Contig(T(0), run), (int)Ip(0, 1), run);
+                case GraphOp.TopK: return TopK(Contig(T(0), run), (int)Ip(0, 1), Ip(1, 0) != 0, run);
                 case GraphOp.SumRows: return V(SumRows(Contig(T(0), run)));
                 case GraphOp.SsmConv:
                 {
                     Tensor x = Contig(T(0), run), kernel = Contig(T(1), run);
                     if (x.DimensionCount == 2) x = run.Keep(x.View(1, x.Sizes[0], x.Sizes[1]));
                     return V(SsmConv(x, kernel));
+                }
+                case GraphOp.SsmScan:
+                {
+                    // ip: [K states kept]; ids name each sequence's starting state.
+                    Tensor x = Contig(T(1), run), dt = Contig(T(2), run), a = Contig(T(3), run);
+                    Tensor b = Contig(T(4), run), c = Contig(T(5), run), st = Contig(T(0), run);
+                    int[] ids = Ints(values[n.Srcs[6]]);
+                    return V(SsmScan(As4(st, run), As4(x, run), As4(dt, run), a, As4(b, run), As4(c, run), ids, (int)Math.Max(1, Ip(0, 1))));
                 }
                 case GraphOp.GatedDeltaNet:
                 {
@@ -1914,6 +2730,19 @@ namespace TensorSharp.Graph
         private Tensor Binary(Tensor a, Tensor b, RunState run, Action<Tensor, Tensor, Tensor> op, GraphOp kind)
         {
             long[] na = Ne(a), nb = Ne(b);
+            // A donated first operand plus a row repeated over its rows (a linear's bias after its product): added in place, as
+            // the direct engines added biases. The same IEEE sums as the add into a new tensor.
+            if (kind == GraphOp.Add && _donatesFirst && nb[0] == na[0] && nb[1] == 1 && nb[2] == 1 && nb[3] == 1
+                && a.ElementType == DType.Float32 && b.ElementType == DType.Float32 && a.IsContiguous() && b.IsContiguous())
+            {
+                using Tensor rows = a.View(na[1] * na[2] * na[3], na[0]);
+                using Tensor row = b.View(na[0]);
+                if (TryAddRowsInPlace(rows, row))
+                {
+                    RowAddsInPlace++;
+                    return a.CopyRef();
+                }
+            }
             Tensor ac = In(a, run);
             var result = new Tensor(Allocator, DType.Float32, ac.Sizes);
             using Tensor r4 = result.View(Sizes4(na));
@@ -1941,6 +2770,24 @@ namespace TensorSharp.Graph
         /// <summary>ggml_sum_rows over a contiguous tensor: the sums of its innermost rows (executors with a kernel
         /// override it).</summary>
         protected virtual Tensor SumRows(Tensor x) => Ops.Sum(null, x, x.DimensionCount - 1);
+
+        /// <summary>
+        /// Each row of contiguous <paramref name="x"/> over max(|row|, eps), as ggml_l2_norm computes it. An unweighted RMS norm
+        /// with eps^2 / n gave x / sqrt(|x|^2 + eps^2), the same only where eps is negligible: Inkling 2's clip runs it with
+        /// eps = 22.6.
+        /// </summary>
+        protected virtual Tensor L2Norm(Tensor x, float eps)
+        {
+            long cols = x.Sizes[^1];
+            using Tensor rows = x.View(x.ElementCount() / cols, cols);
+            using Tensor squares = Ops.Mul(null, rows, rows);
+            using Tensor norm = Ops.Sum(null, squares, 1);                                                      // [rows, 1]
+            Ops.Pow(norm, norm, 0.5f);
+            Ops.Clamp(norm, norm, eps, float.MaxValue);
+            using Tensor spread = norm.Expand(rows.Sizes);
+            using Tensor y = Ops.Div(null, rows, spread);
+            return y.View(x.Sizes);
+        }
 
         /// <summary>
         /// <see cref="GraphOp.Conv2d"/> (ggml_conv_2d): <paramref name="kernel"/> ggml [KW, KH, IC, OC] (sizes [OC, IC, KH, KW], F32
@@ -2174,7 +3021,7 @@ namespace TensorSharp.Graph
                 {
                     Tensor rows = Contig(b, run);
                     using Tensor x2 = rows.View(rows.ElementCount() / w.Ne0, w.Ne0);
-                    if (QuantizedMatMulRows(w, x2, a.FirstRow, a.Rows) is { } own)
+                    if (ProductRows(w, x2, a.FirstRow, a.Rows) is { } own)
                     {
                         run.Keep(own);
                         return run.Keep(own.View(Sizes(stackalloc long[] { a.Rows, nb[1], nb[2], nb[3] })));
@@ -2184,7 +3031,7 @@ namespace TensorSharp.Graph
                 {
                     Tensor rows = Contig(b, run);
                     using Tensor x2 = rows.View(rows.ElementCount() / w.Ne0, w.Ne0);
-                    full = QuantizedMatMul(w, x2);
+                    full = Product(w, x2);
                     run.Products[(w, bNode)] = full;
                 }
                 Tensor y = full;
@@ -2245,41 +3092,132 @@ namespace TensorSharp.Graph
         protected virtual Tensor QuantizedMatMulRows(IGraphWeight weight, Tensor x, long firstRow, long rows) => null;
 
         /// <summary>ggml_mul_mat_id(as, b, ids): [as.ne1, K, rows], row (j, t) = expert ids[t, j] · b[t, j or 0].</summary>
-        private Tensor MatMulId(Value experts, Tensor b, Value ids, RunState run)
+        private Tensor MatMulId(Value experts, Tensor b, Value ids, RunState run, bool mayReduceSorted)
         {
             if (experts.Weight is not IGraphExpertWeights set) throw new NotSupportedException("mul_mat_id over weights that are not stacked experts");
             long[] nb = Ne(b);
-            int[] selected = Ints(ids);
             long[] nid = Ids(ids);
             int k = (int)nid[0], rows = (int)nid[1];
+            // An executor that reads the routes on the device runs them there (nothing read back: the ids may be a device top-K).
+            if (ids.Ints == null && TryDeviceMatMulId(set, b, ids.Tensor, k, rows, run, mayReduceSorted) is { } onDevice)
+                return onDevice;
             if (nb[2] != rows || (nb[1] != 1 && nb[1] != k)) throw new NotSupportedException("mul_mat_id input rows");
+            int stacked = (int)set.Ne2;
+            bool reuse = ReusesExpertRoutePlans && rows >= 32;
+            using ExpertRoutePlan temporary = reuse ? null : new ExpertRoutePlan(this, ids.Tensor, Ints(ids), stacked, rows * k);
+            ExpertRoutePlan plan = temporary;
+            if (reuse)
+            {
+                plan = run.ExpertRoutes;
+                if (plan == null || !plan.Matches(ids.Tensor, stacked))
+                {
+                    run.ClearExpertRoutes();
+                    run.ExpertRoutes = plan = new ExpertRoutePlan(this, ids.Tensor, Ints(ids), stacked, rows * k);
+                }
+            }
             Tensor bc = Contig(b, run);
             using Tensor b2 = bc.View(nb[1] * rows, nb[0]);
-
-            var byExpert = new List<int>[set.Ne2];
-            for (int t = 0; t < rows; t++)
-                for (int j = 0; j < k; j++)
-                    (byExpert[selected[t * k + j]] ??= new List<int>()).Add(t * k + j);
-            var pieces = new List<Tensor>();
-            var inverse = new int[rows * k];
-            int at = 0;
-            for (int e = 0; e < byExpert.Length; e++)
-            {
-                if (byExpert[e] == null) continue;
-                int[] slots = byExpert[e].ToArray();
-                int[] sourceRows = slots.Select(s => nb[1] == 1 ? s / k : s).ToArray();
-                Tensor idx = IntTensor(sourceRows, new long[] { sourceRows.Length }, run);
-                Tensor xs = run.Keep(Ops.IndexSelect(null, b2, idx));
-                pieces.Add(run.Keep(ExpertMatMul(set, e, xs)));
-                foreach (int s in slots) inverse[s] = at++;
-            }
-            Tensor sorted = pieces.Count == 1 ? pieces[0] : run.Keep(Ops.Concat(null, 0, pieces.ToArray()));
-            Tensor order = IntTensor(inverse, new long[] { inverse.Length }, run);
-            Tensor flat = run.Keep(Ops.IndexSelect(null, sorted, order));
+            Tensor sorted = run.Keep(ExpertProducts(set, plan.Gather(b, b2, nb[1] == 1 ? k : 1), plan.Offsets, run));
+            Tensor flat = RestoreExpertProductRows(sorted, plan.Order, mayReduceSorted);
+            if (!ReferenceEquals(flat, sorted)) run.Keep(flat);
             return flat.View(rows, k, set.Ne1);
         }
 
+        /// <summary>Restore an expert-sorted product to token and route order. A backend may defer the gather for a
+        /// following weighted reduction; every other reader must see the restored product.</summary>
+        protected virtual Tensor RestoreExpertProductRows(Tensor sorted, Tensor order, bool mayReduceSorted)
+            => Ops.IndexSelect(null, sorted, order);
+
+        /// <summary>A stable partition by expert. Gate and up can also share the gathered rows when their input is the same.</summary>
+        internal sealed class ExpertRoutePlan : IDisposable
+        {
+            private readonly TensorGraphExecutor _executor;
+            private readonly Tensor _ids;
+            private readonly int[] _sortedRoutes;
+            private Tensor _source, _gathered;
+
+            internal readonly int[] Offsets;
+            internal readonly Tensor Order;
+
+            internal ExpertRoutePlan(TensorGraphExecutor executor, Tensor ids, int[] selected, int experts, int routes)
+            {
+                _executor = executor;
+                _ids = ids;
+                Offsets = new int[experts + 1];
+                for (int route = 0; route < routes; route++) Offsets[selected[route] + 1]++;
+                for (int e = 0; e < experts; e++) Offsets[e + 1] += Offsets[e];
+                var next = (int[])Offsets.Clone();
+                var inverse = new int[routes];
+                _sortedRoutes = new int[routes];
+                for (int route = 0; route < routes; route++)
+                {
+                    int at = next[selected[route]]++;
+                    _sortedRoutes[at] = route;
+                    inverse[route] = at;
+                }
+                Order = _executor.NewIntTensor(inverse, new long[] { routes });
+            }
+
+            internal bool Matches(Tensor ids, int experts) => ReferenceEquals(_ids, ids) && Offsets.Length == experts + 1;
+
+            internal Tensor Gather(Tensor source, Tensor input, int routesPerInputRow)
+            {
+                if (ReferenceEquals(_source, source)) return _gathered;
+                _gathered?.Dispose();
+                _gathered = null;
+                _source = null;
+                int[] indices = _sortedRoutes;
+                if (routesPerInputRow != 1)
+                {
+                    indices = new int[_sortedRoutes.Length];
+                    for (int i = 0; i < indices.Length; i++) indices[i] = _sortedRoutes[i] / routesPerInputRow;
+                }
+                using Tensor index = _executor.NewIntTensor(indices, new long[] { indices.Length });
+                _gathered = Ops.IndexSelect(null, input, index);
+                _source = source;
+                return _gathered;
+            }
+
+            public void Dispose()
+            {
+                _gathered?.Dispose();
+                Order.Dispose();
+            }
+        }
+
+        protected virtual bool ReusesExpertRoutePlans => false;
+
         private static long[] Ids(Value v) => Ne(v.Tensor);
+
+        /// <summary>
+        /// A <see cref="GraphOp.MulMatId"/> with its routes read on the device: b [ne0, 1 or k, rows], ids [k, rows] (I32, the
+        /// routes' experts); returns [ne1, k, rows] (row r's route j: b's row r (column 0, or j) times expert ids[j, r]), or null
+        /// for the default, which reads the routes back, sorts them by expert and runs each expert's run of rows.
+        /// </summary>
+        protected virtual Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run) => null;
+
+        /// <summary>The device route can retain a private expert-ordered result for an immediately following weighted
+        /// reduction. Existing device implementations retain their public route-ordered result through the older hook.</summary>
+        protected virtual Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run,
+            bool mayReduceSorted) => TryDeviceMatMulId(set, b, ids, k, rows, run);
+
+        /// <summary>
+        /// The routed experts' products of a <see cref="GraphOp.MulMatId"/>: <paramref name="rows"/> [routes, Ne0] sorted by
+        /// expert, expert e's run being rows [offsets[e], offsets[e + 1]); returns [routes, Ne1] in the same order. Default: each
+        /// expert's run through <see cref="ExpertMatMul"/> on its own. An executor with a batched kernel runs them together.
+        /// </summary>
+        protected virtual Tensor ExpertProducts(IGraphExpertWeights set, Tensor rows, int[] offsets, RunState run)
+        {
+            var pieces = new List<Tensor>();
+            for (int e = 0; e + 1 < offsets.Length; e++)
+            {
+                int count = offsets[e + 1] - offsets[e];
+                if (count == 0) continue;
+                using Tensor slice = rows.Narrow(0, offsets[e], count);
+                pieces.Add(run.Keep(ExpertProduct(set, e, Contig(slice, run))));
+            }
+            return pieces.Count == 1 ? pieces[0] : run.Keep(Ops.Concat(null, 0, pieces.ToArray()));
+        }
 
         /// <summary>
         /// <see cref="GraphOp.MoeHostExperts"/> on any tensor executor: x [rows, hidden], the router's top-K ids and
@@ -2288,9 +3226,25 @@ namespace TensorSharp.Graph
         /// the host streams (a prompt chunk) runs every route here, the experts outside the tier read in for it and
         /// dropped after. Returns the weighted sum [rows, hidden].
         /// </summary>
+        /// <param name="activation">0: silu(gate) * up; 2: gelu_tanh(gate) * up; 3: relu(up)^2, one projection (Nemotron-H:
+        /// the gate source names the up stack, as the up source does) (the op's ip[1]).</param>
+        /// <param name="fusedGateUp">The gate stack is one fused [gate | up] stack, gate the first half of each expert's rows
+        /// (the op's ip[2]; its up source names the same stack).</param>
+        /// <param name="upScales">Activation 3 with the op's ip[3] set: each route's scale of its up product, applied before the
+        /// square ([1, K, rows], srcs[6]; one value an expert, the NVFP4 experts' outer scale).</param>
+        /// <summary>The widest step the route-tail skip applies to: a decode step or a verify window (GGML's tiers' bound).</summary>
+        protected const int TailSkipMaxRows = 8;
+
+        /// <summary>GPT-OSS's experts (<see cref="GraphOp.MoeHostExperts"/> at activation 1 with Ip[4] set): the gate, up and down
+        /// stacks' per-expert biases (F32 sizes [experts, n_ff], [experts, n_ff], [experts, hidden]) and the clamped SwiGLU's
+        /// alpha and limit (<see cref="GraphOp.SwigluOai"/>).</summary>
+        protected sealed record ExpertBiases(Tensor Gate, Tensor Up, Tensor Down, float Alpha, float Limit);
+
         protected virtual Tensor HostExperts(Tensor x, Value selected, Value weightValue, Value gateValue, Value upValue, Value downValue,
-            int layer, RunState run)
+            int layer, RunState run, int activation = 0, bool fusedGateUp = false, Value upScales = default, ExpertBiases biases = null)
         {
+            if ((activation == 1) != (biases != null))
+                throw new NotSupportedException("host experts take the clamped SwiGLU (activation 1) with the experts' biases only");
             if (gateValue.Weight is not IGraphHostedExperts gate || upValue.Weight is not IGraphExpertWeights up
                 || downValue.Weight is not IGraphExpertWeights down)
                 throw new NotSupportedException("host experts need the model's expert host on their stacks");
@@ -2302,6 +3256,9 @@ namespace TensorSharp.Graph
             int k = (int)nid[0], rows = (int)nid[1], routes = k * rows;
             Tensor xc = run.Keep(Contig(x, run).View(rows, hidden));
             float[] weights = weightValue.Floats ?? Contig(weightValue.Tensor, run).GetElementsAsFloat(routes);
+            float[] scales = upScales.Floats ?? (upScales.Tensor != null ? Contig(upScales.Tensor, run).GetElementsAsFloat(routes) : null);
+            if (scales != null && activation != 3)
+                throw new NotSupportedException("host experts take per-route up scales with the one-projection relu(up)^2 activation only");
             host.Record(layer, ids, GraphExpertAdapt.Weight(rows));
 
             bool stream = host.StreamsStep(layer, rows);
@@ -2312,22 +3269,22 @@ namespace TensorSharp.Graph
                 here[i] = stream || host.IsResident(layer, ids[i]) ? (byte)1 : (byte)0;
                 anyDevice |= here[i] != 0;
             }
-            // The host's routes, less those the route-tail skip leaves out (an expert every row routes at the rank or lower).
+            // The host's routes, less those the route-tail skip leaves out (a row's route at the rank or lower, decided for each
+            // row alone, so a row's sum never depends on what the other rows route; an expert no row routes higher is not read):
+            // decode steps and verify windows only (TailSkipMaxRows, as GGML's tiers apply it; never a prompt chunk), and
+            // not the one-projection relu(up)^2 experts (Nemotron-H's): GGML keeps no tier for them, so it computes every
+            // route, and Strata's rank 7 of 10 was measured on the gated models' top 8 to 10 (of Super VL's 22 routes a
+            // token it had left 15 out: NLL 2.210 on direct CUDA against 2.117 on ggml_cuda and 2.120 on the CPU).
             var skip = (byte[])here.Clone();
-            int tail = stream ? 0 : host.TailSkipRank(layer);
+            int tail = stream || rows > TailSkipMaxRows || activation == 3 ? 0 : host.TailSkipRank(layer);
             if (tail > 0)
                 for (int i = 0; i < routes; i++)
-                {
-                    if (skip[i] != 0 || ids[i] < 0) continue;
-                    bool high = false;
-                    for (int j = 0; j < routes && !high; j++) high = ids[j] == ids[i] && j % k < tail;
-                    if (!high) skip[i] = 1;
-                }
+                    if (skip[i] == 0 && ids[i] >= 0 && i % k >= tail) skip[i] = 1;
             bool anyHost = false;
             for (int i = 0; i < routes; i++) anyHost |= skip[i] == 0 && ids[i] >= 0;
 
             // The returned tensor is the caller's to keep (V keeps it); the pieces summed into it are this run's.
-            Tensor device = anyDevice ? DeviceExperts(xc, ids, weights, here, k, gate, up, down, host, layer, stream, run) : null;
+            Tensor device = anyDevice ? DeviceExperts(xc, ids, weights, here, k, gate, up, down, host, layer, stream, run, activation, fusedGateUp, scales, biases) : null;
             if (!anyHost)
             {
                 if (device != null) return device;
@@ -2337,7 +3294,9 @@ namespace TensorSharp.Graph
             }
             float[] xs = xc.GetElementsAsFloat(rows * hidden);
             var output = new float[(long)rows * hidden];
-            if (!host.Compute(layer, xs, ids, weights, skip, rows, output))
+            if (activation == 3 ? !host.ComputeReluSquared(layer, xs, ids, weights, scales, skip, rows, output)
+                : activation == 1 ? !host.ComputeOai(layer, xs, ids, weights, skip, rows, output, biases.Alpha, biases.Limit)
+                : !host.Compute(layer, xs, ids, weights, skip, rows, output))
                 throw new NotSupportedException($"layer {layer}: the host's expert kernels do not cover these experts");
             var fromHost = new Tensor(Allocator, DType.Float32, rows, hidden);
             fromHost.SetElementsAsFloat(output);
@@ -2349,8 +3308,16 @@ namespace TensorSharp.Graph
         /// <summary>The device's routes of <see cref="HostExperts"/>: each expert once over the rows routed to it,
         /// weighted, then every row's routes summed (a host route reads a zero row).</summary>
         private Tensor DeviceExperts(Tensor x, int[] ids, float[] weights, byte[] onDevice, int k, IGraphExpertWeights gate,
-            IGraphExpertWeights up, IGraphExpertWeights down, IGraphExpertHost host, int layer, bool stream, RunState run)
+            IGraphExpertWeights up, IGraphExpertWeights down, IGraphExpertHost host, int layer, bool stream, RunState run,
+            int activation = 0, bool fusedGateUp = false, float[] upScales = null, ExpertBiases biases = null)
         {
+            // Expert e's bias row of a stack's biases ([experts, width]) added to its rows' products [n, width].
+            Tensor Biased(Tensor product, Tensor table, int e)
+            {
+                if (table == null) return product;
+                Tensor row = run.Keep(table.Narrow(0, e, 1));
+                return run.Keep(Binary(product, row, run, (r, a, b) => Ops.Add(r, a, b), GraphOp.Add));
+            }
             int rows = (int)x.Sizes[0], hidden = (int)x.Sizes[1], routes = ids.Length;
             var byExpert = new List<int>[gate.Ne2];
             for (int i = 0; i < routes; i++)
@@ -2372,17 +3339,38 @@ namespace TensorSharp.Graph
                 }
                 at += list.Count;
                 Tensor xs = run.Keep(Ops.IndexSelect(null, x, IntTensor(sourceRows, new long[] { sourceRows.Length }, run)));
-                Tensor g = run.Keep(ExpertMatMul(gate, e, xs));
-                Tensor u = run.Keep(ExpertMatMul(up, e, xs));
-                Tensor act = run.Keep(Ops.SiLUMul(null, g, u));
-                Tensor d = run.Keep(ExpertMatMul(down, e, act));
+                Tensor g = null, u, act = null;
+                if (activation == 3)
+                {
+                    // relu(s u)^2 over the one projection (the gate source names the up stack), s the expert's up scale.
+                    u = run.Keep(ExpertProduct(gate, e, xs));
+                    if (upScales != null) u = run.Keep(Ops.Mul(null, u, upScales[list[0]]));
+                    Tensor r = run.Keep(Ops.Relu(null, u));
+                    act = run.Keep(Ops.Mul(null, r, r));
+                }
+                else if (fusedGateUp)
+                {
+                    // One product over the fused stack: [n, 2 ff], gate the first half.
+                    Tensor gu = run.Keep(ExpertProduct(gate, e, xs));
+                    long ff = gu.Sizes[1] / 2;
+                    g = run.Keep(Ops.NewContiguous(run.Keep(gu.Narrow(1, 0, ff))));
+                    u = run.Keep(Ops.NewContiguous(run.Keep(gu.Narrow(1, ff, ff))));
+                }
+                else
+                {
+                    g = Biased(run.Keep(ExpertProduct(gate, e, xs)), biases?.Gate, e);
+                    u = Biased(run.Keep(ExpertProduct(up, e, xs)), biases?.Up, e);
+                }
+                act ??= run.Keep(activation == 1 ? SwigluOai(g, u, biases.Alpha, biases.Limit, run)
+                    : activation == 2 ? Ops.GELUMul(null, g, u) : Ops.SiLUMul(null, g, u));
+                Tensor d = Biased(run.Keep(ExpertProduct(down, e, act)), biases?.Down, e);
                 var w = run.Keep(new Tensor(Allocator, DType.Float32, list.Count, 1));
                 w.SetElementsAsFloat(routeWeights);
                 pieces.Add(run.Keep(Binary(d, w, run, (r, a, b) => Ops.Mul(r, a, b), GraphOp.Mul)));
                 if (stream && !host.IsResident(layer, e))
                 {
                     ReleaseStreamedExpert(gate.Expert(e));
-                    ReleaseStreamedExpert(up.Expert(e));
+                    if (!fusedGateUp && activation != 3) ReleaseStreamedExpert(up.Expert(e));
                     ReleaseStreamedExpert(down.Expert(e));
                 }
             }
@@ -2487,6 +3475,7 @@ namespace TensorSharp.Graph
         /// higher index.</summary>
         private Tensor SetRows(Tensor dst, Tensor src, Value ids, RunState run)
         {
+            BeforeTensorWrite(dst);
             // Rows only on the device (a recorded step's varying input): written there.
             if (ids.Ints == null && ids.Tensor != null && TrySetRowsOnDevice(dst, src, ids.Tensor)) return dst;
             int[] rows = Ints(ids);
@@ -2526,6 +3515,19 @@ namespace TensorSharp.Graph
         /// where this executor has no kernel for it (the ids are then read on the host).</summary>
         protected virtual bool TrySetRowsOnDevice(Tensor dst, Tensor src, Tensor ids) => false;
 
+        protected virtual Tensor ByteLookup(Tensor packed, Tensor table, int width, int rows)
+        {
+            int count = width * rows;
+            int[] words = packed.GetElementsAsInt((int)packed.ElementCount());
+            float[] lut = table.GetElementsAsFloat(256);
+            var values = new float[count];
+            for (int i = 0; i < count; ++i)
+                values[i] = lut[(byte)((uint)words[i / 4] >> (8 * (i % 4)))];
+            var output = new Tensor(Allocator, DType.Float32, rows, width);
+            try { output.SetElementsAsFloat(values); return output; }
+            catch { output.Dispose(); throw; }
+        }
+
         /// <summary>ggml_get_rows(a, ids): a [ne0, ne1, ne2, ne3], ids [n, ne2, ne3]: [ne0, n, ne2, ne3]; the ids are read
         /// on the host (executors with a gather kernel override it).</summary>
         protected virtual Tensor GetRows(Tensor src, Value ids, RunState run)
@@ -2548,6 +3550,45 @@ namespace TensorSharp.Graph
             return r.View(Sizes(stackalloc long[] { na[0], n, ni[1], ni[2] }));
         }
 
+        /// <summary>
+        /// ggml_swiglu_oai (GPT-OSS's experts): with g = min(gate, limit) and u = clamp(up, -limit, limit), g * sigmoid(alpha g)
+        /// * (u + 1), elementwise over operands of one shape. Default: the backend's elementwise ops; an executor with a kernel
+        /// overrides it.
+        /// </summary>
+        protected virtual Tensor SwigluOai(Tensor gate, Tensor up, float alpha, float limit, RunState run)
+        {
+            if (!gate.Sizes.SequenceEqual(up.Sizes)) throw new NotSupportedException("swiglu_oai over operands of different shapes");
+            Tensor g = run.Keep(Ops.Clamp(null, gate, float.MinValue, limit));
+            Tensor u = run.Keep(Ops.Clamp(null, up, -limit, limit));
+            Ops.Add(u, u, 1f);
+            Tensor s = run.Keep(Ops.Mul(null, g, alpha));
+            Ops.Sigmoid(s, s);
+            Ops.Mul(s, s, g);
+            return Ops.Mul(null, s, u);
+        }
+
+        /// <summary>
+        /// ggml_add_id(a, b, ids): a [ne0, ne1, ne2] plus, at each (i1, i2), row ids[i1, i2] of b [ne0, rows] (an expert's bias
+        /// for each route of each row). Default: b's rows gathered by the ids (<see cref="GetRows"/>, on the device where the
+        /// executor gathers there), then the add.
+        /// </summary>
+        protected virtual Tensor AddId(Tensor a, Tensor b, Value ids, RunState run)
+        {
+            long[] na = Ne(a), nb = Ne(b);
+            long[] ni = ids.Tensor != null ? Ne(ids.Tensor) : null;
+            long routes = na[1] * na[2];
+            if (nb[0] != na[0] || nb[2] != 1 || nb[3] != 1 || na[3] != 1 || (ni != null && ni[0] * ni[1] * ni[2] * ni[3] != routes)
+                || (ids.Ints != null && ids.Ints.Length != routes))
+                throw new NotSupportedException($"add_id of [{string.Join(",", nb)}] rows over [{string.Join(",", na)}]");
+            // The ids as one batch of row indices (get_rows' batches must match the table's, which has one).
+            Value flat = ids.Ints != null
+                ? new Value { Ints = ids.Ints, Tensor = ids.Tensor != null ? run.Keep(Contig(ids.Tensor, run).View(routes)) : null }
+                : new Value { Tensor = run.Keep(Contig(ids.Tensor, run).View(routes)) };
+            Tensor rows = run.Keep(GetRows(b, flat, run));
+            Tensor gathered = run.Keep(rows.View(a.Sizes));
+            return Binary(a, gathered, run, (r, x, y) => Ops.Add(r, x, y), GraphOp.Add);
+        }
+
         /// <summary>Each source copied into its slice of the result as it is: a strided view (a fused projection's column block)
         /// takes no contiguous copy of its own first (28 concats of a Qwen3.8 Flash Next verify window took 94 kernels).</summary>
         private Tensor Concat(Tensor a, Tensor b, int ggmlDim, RunState run)
@@ -2556,11 +3597,13 @@ namespace TensorSharp.Graph
             return r.View(Sizes(Ne(r)));
         }
 
-        /// <summary>view_kv_cache_window: ip = head_dim, cache_size, kv_heads, start, length, ...: the cache
-        /// [kv_heads, cache_size, head_dim]'s rows start .. start + length (no wrap).</summary>
+        /// <summary>view_kv_cache_window (<see cref="GraphOpParams.KvWindow"/>): the cache [kv_heads, cache_size, head_dim]'s
+        /// rows start .. start + length (no wrap).</summary>
         private static Tensor KvWindow(Tensor cache, long[] ip)
         {
-            long d = ip[0], cap = ip[1], heads = ip[2], start = ip[3] % ip[1], length = ip[4];
+            long d = ip[GraphOpParams.KvWindow.Ip.HeadDim], cap = ip[GraphOpParams.KvWindow.Ip.CacheSize];
+            long heads = ip[GraphOpParams.KvWindow.Ip.KvHeads], length = ip[GraphOpParams.KvWindow.Ip.Length];
+            long start = ip[GraphOpParams.KvWindow.Ip.Start] % cap;
             if (start + length > cap) throw new NotSupportedException("a wrapped cache window");
             return Checked(new Tensor(new[] { heads, length, d }, new[] { cap * d, d, 1L }, cache.Storage, cache.StorageOffset + start * d), "cache window");
         }
@@ -2571,6 +3614,44 @@ namespace TensorSharp.Graph
             Tensor t4 = As4(t, run);
             if (t4.Sizes[0] != 1) throw new NotSupportedException("batched flash attention operands");
             return run.Keep(t4.Select(0, 0));
+        }
+
+        /// <summary>A softmax mask with one plane per x plane (ne2, x's planes a whole number of its), its rows cut to x's:
+        /// [ne2, rows, ne0], added to x [.., ne2, rows, ne0] as ggml_soft_max_ext reads it.</summary>
+        private static Tensor PlaneMask(Tensor mask, long[] xNe, RunState run)
+        {
+            long[] ne = Ne(mask);
+            if (ne[3] != 1 || xNe[2] % ne[2] != 0)
+                throw new NotSupportedException($"soft_max_ext mask planes [{ne[2]}, {ne[3]}] over x planes [{xNe[2]}, {xNe[3]}]");
+            using Tensor m4 = mask.View(Sizes4(ne));
+            using Tensor m3 = m4.Select(0, 0);
+            return run.KeepLasting(ne[1] == xNe[1] ? m3.View(m3.Sizes) : m3.Narrow(1, 0, xNe[1]));
+        }
+
+        /// <summary>
+        /// Softmax of each row of <paramref name="s"/> [planes, rows, n] (in place) with one more logit, its plane's sink
+        /// (ggml_soft_max_add_sinks: neither scaled nor masked): exp(s - m) / (sum exp(s - m) + exp(sink - m)).
+        /// </summary>
+        private void SoftmaxWithSinks(Tensor s, Tensor sinks, RunState run)
+        {
+            long[] ne = Ne(s);
+            long planes = ne[2] * ne[3], rows = ne[1], width = ne[0];
+            Tensor sink = Contig(F32(sinks, run.Owned), run);
+            if (sink.ElementCount() != ne[2] || ne[3] != 1)
+                throw new NotSupportedException($"soft_max_ext sinks of {sink.ElementCount()} values over [{ne[2]}, {ne[3]}] planes");
+            using var joined = new Tensor(Allocator, DType.Float32, planes, rows, width + 1);
+            using (Tensor view = s.View(planes, rows, width))
+            {
+                using (Tensor head = joined.Narrow(2, 0, width))
+                    Ops.Copy(head, view);
+                using (Tensor s3 = sink.View(planes, 1, 1))
+                using (Tensor spread = s3.Expand(planes, rows, 1))
+                using (Tensor tail = joined.Narrow(2, width, 1))
+                    Ops.Copy(tail, spread);
+                Ops.Softmax(joined, joined);
+                using (Tensor head = joined.Narrow(2, 0, width))
+                    Ops.Copy(view, head);
+            }
         }
 
         /// <summary>A mask [nkv, nq_pad(, 1, 1)] narrowed to <paramref name="rows"/> query rows: [rows, nkv].</summary>
@@ -2672,6 +3753,9 @@ namespace TensorSharp.Graph
             return new Value { Tensor = IntTensor(picked, Sizes(stackalloc long[] { k, rows }), run), Ints = picked };
         }
 
+        /// <summary>Top-k whose greedy-head marker permits the backend to implement the sampler's argmax.</summary>
+        protected virtual Value TopK(Tensor x, int k, bool greedyHead, RunState run) => TopK(x, k, run);
+
         /// <summary>Picks up to which a row is selected in one pass rather than sorted whole.</summary>
         internal const int TopKSelectionMax = 64;
 
@@ -2716,14 +3800,17 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>ggml's rotary over x [d, heads, tokens] at positions [tokens] (multi-axis: [4 * tokens],
-        /// axis-major); ip = dims, mode, n_ctx_orig[, sections]; fp = base, freq_scale, ext_factor,
-        /// attn_factor, beta_fast, beta_slow.</summary>
-        private Tensor Rope(Tensor x, Value positions, GraphNode n, bool multi, RunState run, int positionsNode = -1)
+        /// axis-major); the slots are the schema's (<see cref="GraphOpParams.RopeExt"/>, <see cref="GraphOpParams.RopeMulti"/>:
+        /// the same positions for dims, mode, n_ctx_orig and the frequency parameters, which the schema requires).</summary>
+        private Tensor Rope(Tensor x, Value positions, GraphNode n, bool multi, RunState run, int positionsNode = -1, Tensor factors = null)
         {
             long[] ne = Ne(x);
             int d = (int)ne[0], heads = (int)ne[1], tokens = (int)ne[2];
-            int dims = (int)n.Ip[0], mode = (int)n.Ip[1], ctx = (int)n.Ip[2];
-            float freqBase = n.Fp[0], freqScale = n.Fp[1], extFactor = n.Fp[2], attnFactor = n.Fp[3];
+            int dims = (int)n.Ip[GraphOpParams.RopeExt.Ip.NDims], mode = (int)n.Ip[GraphOpParams.RopeExt.Ip.Mode];
+            int ctx = (int)n.Ip[GraphOpParams.RopeExt.Ip.NCtxOrig];
+            float freqBase = n.Fp[GraphOpParams.RopeExt.Fp.FreqBase], freqScale = n.Fp[GraphOpParams.RopeExt.Fp.FreqScale];
+            float extFactor = n.Fp[GraphOpParams.RopeExt.Fp.ExtFactor], attnFactor = n.Fp[GraphOpParams.RopeExt.Fp.AttnFactor];
+            float betaFast = n.Fp[GraphOpParams.RopeExt.Fp.BetaFast], betaSlow = n.Fp[GraphOpParams.RopeExt.Fp.BetaSlow];
             // Read on the host only where the host needs them (multi-axis rows, or no device positions): a recorded step's
             // varying positions are never read back.
             int[] pos = multi || !BroadcastsPositionsOnDevice || positions.Tensor == null ? Ints(positions) : null;
@@ -2732,7 +3819,7 @@ namespace TensorSharp.Graph
             if (multi && mode == RopeTypeVision) return RopeVision(x, pos, n, run);
             // Multi-axis rotary whose axes all carry the same position (every text token) is NeoX rotary at
             // that position: the device kernel, not the host loop below (which reads and writes the rows).
-            if (multi && extFactor == 0f && pos.Length >= 3 * tokens && SameAxes(pos, tokens, n.Ip.Length > 6 && n.Ip[6] > 0 ? 4 : 3))
+            if (multi && extFactor == 0f && pos.Length >= 3 * tokens && SameAxes(pos, tokens, n.Ip.Length > GraphOpParams.RopeMulti.Ip.Section3 && n.Ip[GraphOpParams.RopeMulti.Ip.Section3] > 0 ? 4 : 3))
             {
                 multi = false;
                 mode = 2;   // GGML_ROPE_TYPE_NEOX
@@ -2764,9 +3851,17 @@ namespace TensorSharp.Graph
                     }
                     if (positionsNode >= 0) run.RowPositions[(positionsNode, heads)] = p;
                 }
+                if (factors != null)
+                {
+                    // Frequency factors: the backend's factored rotary over contiguous rows (no strided shortcut).
+                    Tensor factored = Ops.NewContiguous(x);
+                    using Tensor f4 = factored.View(1, tokens, heads, d);
+                    Ops.RoPEExFactors(f4, f4, p, Contig(factors, run), dims, mode, ctx, freqBase, freqScale, extFactor, attnFactor, betaFast, betaSlow);
+                    return factored;
+                }
                 if (KernelsReadStridedViews)
                 {
-                    using Tensor rotated = Ops.RoPEEx(null, As4(x, run), p, dims, mode, ctx, freqBase, freqScale, extFactor, attnFactor, n.Fp[4], n.Fp[5]);
+                    using Tensor rotated = Ops.RoPEEx(null, As4(x, run), p, dims, mode, ctx, freqBase, freqScale, extFactor, attnFactor, betaFast, betaSlow);
                     return rotated.View(Sizes(ne));
                 }
                 // Rotated where it lies into new rows (a fused projection's q or k block, or contiguous rows), where the backend
@@ -2777,14 +3872,19 @@ namespace TensorSharp.Graph
                 }
                 Tensor copy = Ops.NewContiguous(x);
                 using Tensor r4 = copy.View(1, tokens, heads, d);
-                Ops.RoPEEx(r4, r4, p, dims, mode, ctx, freqBase, freqScale, extFactor, attnFactor, n.Fp[4], n.Fp[5]);
+                Ops.RoPEEx(r4, r4, p, dims, mode, ctx, freqBase, freqScale, extFactor, attnFactor, betaFast, betaSlow);
                 return copy;
             }
             Tensor result = Ops.NewContiguous(x);
             if (extFactor != 0f) throw new NotSupportedException("YaRN multi-axis rotary");
             // Interleaved multi-axis rotary with NeoX pairs: pair i takes the H position when i mod 3 == 1
             // (i < 3 * sections[1]), W when 2 (< 3 * sections[2]), T when 0 (< 3 * sections[0]), else axis 3.
-            int[] sections = { (int)n.Ip[3], (int)n.Ip[4], (int)n.Ip[5], n.Ip.Length > 6 ? (int)n.Ip[6] : 0 };
+            int[] sections =
+            {
+                (int)n.Ip[GraphOpParams.RopeMulti.Ip.Section0], (int)n.Ip[GraphOpParams.RopeMulti.Ip.Section1],
+                (int)n.Ip[GraphOpParams.RopeMulti.Ip.Section2],
+                n.Ip.Length > GraphOpParams.RopeMulti.Ip.Section3 ? (int)n.Ip[GraphOpParams.RopeMulti.Ip.Section3] : 0,
+            };
             int sectDims = sections.Sum(), half = dims / 2;
             float[] v = result.GetElementsAsFloat((int)result.ElementCount());
             float thetaScale = MathF.Pow(freqBase, -2.0f / dims);

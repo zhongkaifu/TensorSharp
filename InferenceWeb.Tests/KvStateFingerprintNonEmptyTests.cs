@@ -32,8 +32,8 @@ public sealed class KvStateFingerprintNonEmptyTests
     /// silently find nothing.</summary>
     private static readonly Type[] KnownEngineServedFamilies =
     {
-        typeof(Qwen35RuntimeModel), typeof(Qwen4ExpRuntimeModel), typeof(Gemma4Model),
-        typeof(GptOssModel), typeof(Mistral3Model), typeof(NemotronModel), typeof(MuseGlimmerRuntimeModel),
+        typeof(Qwen35RuntimeModel), typeof(Qwen4ExpRuntimeModel), typeof(Gemma4RuntimeModel),
+        typeof(GptOssRuntimeModel), typeof(Mistral3Model), typeof(NemotronRuntimeModel), typeof(MuseGlimmerRuntimeModel),
         typeof(GlmDsaModel), typeof(DeepSeek4Model), typeof(DeepSeek41Model),
     };
 
@@ -79,10 +79,10 @@ public sealed class KvStateFingerprintNonEmptyTests
         new object[] { typeof(DeepSeek41Model) },
         new object[] { typeof(HunyuanDenseModel) },
         new object[] { typeof(Qwen35RuntimeModel) },
-        new object[] { typeof(Gemma4Model) },
-        new object[] { typeof(GptOssModel) },
+        new object[] { typeof(Gemma4RuntimeModel) },
+        new object[] { typeof(GptOssRuntimeModel) },
         new object[] { typeof(Mistral3Model) },
-        new object[] { typeof(NemotronModel) },
+        new object[] { typeof(NemotronRuntimeModel) },
     };
 
     [Theory]

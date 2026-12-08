@@ -76,6 +76,7 @@ namespace TensorSharp.Runtime.Scheduling
             OutputTokens = new List<int>(capacity: Math.Min(maxNewTokens, 256));
             MaxNewTokens = maxNewTokens;
             SamplingConfig = samplingConfig ?? SamplingConfig.Default;
+            Reasoning = ReasoningPhase.For(SamplingConfig);
             Status = SequenceStatus.Waiting;
             SubmittedAt = DateTime.UtcNow;
             // TS_DUMP_LOGITS: a request created inside FirstTokenLogitsDump.Suppress() (a warm-up)
@@ -193,6 +194,11 @@ namespace TensorSharp.Runtime.Scheduling
         public List<int> OutputTokens { get; }
         public int MaxNewTokens { get; }
         public SamplingConfig SamplingConfig { get; }
+
+        /// <summary>Where this request's reasoning began and ended in its output, and what ended it, for its
+        /// telemetry; null when its sampling follows no reasoning channel (<see cref="ReasoningPhase.For"/>).
+        /// The engine feeds it committed tokens only; read it once the request has finished.</summary>
+        public ReasoningPhase? Reasoning { get; }
 
         /// <summary>Cached sampler instance for this sequence. Avoids per-token
         /// <c>new TokenSampler()</c> allocations (~3 MB LOH at 262K vocab).
@@ -376,6 +382,12 @@ namespace TensorSharp.Runtime.Scheduling
         /// logs it when the request finishes.</summary>
         public SpeculationStats? SpecStats { get; internal set; }
 
+        /// <summary>Why the latest step that could have speculated for this request
+        /// did not (a <see cref="SpeculationDeclineReason"/>), while speculation is on.
+        /// Read when the request finishes: a request that never speculated reports it
+        /// on its <c>inference.speculation</c> span. Null when nothing declined.</summary>
+        public string? SpeculationDeclined { get; internal set; }
+
         // Successful cache-recovery forwards run outside the scheduled step's
         // timer, sometimes while preparing a batch that later declines. Keep
         // their phase times on the request so completion includes them once even
@@ -407,11 +419,10 @@ namespace TensorSharp.Runtime.Scheduling
         public bool UsesLiveCacheContinuation { get; internal set; }
 
         /// <summary>True once this sequence's K/V state has been written into
-        /// the model's paged storage (via <c>ForwardBatch</c> or an explicit
-        /// linear→paged migration). Prevents the executor from later routing
-        /// the same sequence back through the N=1 fast path's
-        /// <c>Forward()</c>, which would write into the disjoint linear KV
-        /// cache and corrupt the sequence's attention.</summary>
+        /// the model's paged storage (via <c>ForwardBatch</c>). Prevents the
+        /// executor from later routing the same sequence back through a
+        /// per-sequence <c>Forward()</c>, which would write into the disjoint
+        /// linear KV cache and corrupt the sequence's attention.</summary>
         public bool KvStateInPagedStorage { get; internal set; }
 
         /// <summary>Returns the token at logical position <paramref name="pos"/>

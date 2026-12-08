@@ -232,40 +232,156 @@ namespace TensorSharp.MLX
             EnsureWeight(allocator.DeviceId, cacheKey, hostData, ggmlType, ne0, ne1, rawBytes);
         }
 
-        // Returns true if a batched-MoE matmul kernel exists for this
-        // ggml type. Currently only IQ2_XXS — extend as more custom
-        // batched kernels are written.
-        //
-        // NOTE: An IQ4_NL batched-MoE kernel (`Iq4NlMoeMatmulBatched` /
-        // `Iq4NlMoeMatmulBatchedRowed` in MlxNative.cs) is written but
-        // currently SEGFAULTS Metal at runtime. The kernels assume a
-        // stacked weight layout of `[numExperts, outDim, blocksPerRow ×
-        // 18 bytes]` which matches what `_layerStackedUp[layer].Data`
-        // exposes for IQ2_XXS Qwen 3.5, but may not be how Nemotron-H
-        // stacks its `ffn_up_exps.weight` / `ffn_down_exps.weight` GGUF
-        // tensors. Left disabled here so the kernel code is preserved
-        // for future debugging — flip the IQ4_NL check on again once the
-        // stacked layout is verified and the kernel either passes the
-        // bounds check or is rewritten to match the actual GGUF layout.
+        // Whether a batched-MoE matmul kernel exists for this ggml type (the routes' products over the stack, the experts
+        // chosen on the device). IQ4_NL: Inkling 2 Mini's routed experts (MlxNative.Iq4NlMoeMatmulBatched, 32-value blocks, so a down projection
+        // 1,152 wide qualifies). The stack is a zero-copy wrap of the GGUF mapping, as its members' are, so it costs no memory.
         public static bool SupportsBatchedMoeMatmul(int ggmlType)
         {
-            return ggmlType == (int)GgmlTensorType.IQ2_XXS;
+            // IQ2_XXS, and IQ2_S / IQ3_S: the down experts of the UD IQ2_XXS quants (MlxNative.IQuantMoeMatmulBatched); IQ4_NL.
+            return MlxNative.SupportsIQuantMoeMatmulBatched(ggmlType) || ggmlType == (int)GgmlTensorType.IQ4_NL;
         }
 
-        // Returns true if EnsureStackedAffine can build a stacked [E, out, in]
-        // MLX quantized weight for this ggml type, i.e. the fused
-        // mlx_gather_qmm MoE path (TryGatherQmm) is available. Models whose
-        // routed experts are served exclusively through that path can consult
-        // this to skip giving each per-expert view its own device copy.
-        public static bool SupportsStackedAffine(int ggmlType)
+        /// <summary>
+        /// Routed-expert stacks in one of MLX's own quantized layouts (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K repacked to
+        /// affine groups, MXFP4): the stack is ONE device copy, which a decode row's routes read through gather_qmm with their
+        /// ids on the device (<see cref="TryGatherExpertMatmul"/>) and a prompt's per-expert products through slices of it
+        /// (<see cref="TryAddmmStackedExpert"/>), so the members never get copies of their own.
+        /// </summary>
+        public static bool IsStackedExpertFormat(int ggmlType)
+            => ggmlType is (int)GgmlTensorType.Q4_0 or (int)GgmlTensorType.Q4_1 or (int)GgmlTensorType.Q5_0 or (int)GgmlTensorType.Q5_1
+                or (int)GgmlTensorType.Q8_0 or (int)GgmlTensorType.Q4_K or (int)GgmlTensorType.Q5_K or (int)GgmlTensorType.MXFP4;
+
+        /// <summary>The stack's device copy where the loader made one (ModelBase preloads the shared runtime's stacks in
+        /// place of their members), else null: a stack is never copied on first use beside members that have copies.</summary>
+        private static DeviceWeight ExpertStack(int deviceId, IntPtr stackKey, IntPtr stackData, int ggmlType, long ne0, long ne1,
+            int experts, long totalRawBytes)
         {
-            return ggmlType == (int)GgmlTensorType.Q4_K
-                || ggmlType == (int)GgmlTensorType.Q8_0
-                || ggmlType == (int)GgmlTensorType.MXFP4;
+            if (!IsStackedExpertFormat(ggmlType) || experts <= 0 || stackKey == IntPtr.Zero) return null;
+            DeviceWeight w;
+            lock (Sync)
+            {
+                if (!Cache.TryGetValue(new CacheKey(deviceId, stackKey), out LinkedListNode<DeviceWeight> node)) return null;
+                w = node.Value;
+            }
+            return w.GgmlType == ggmlType && w.Ne0 == ne0 && w.Ne1 == (long)experts * ne1
+                   && w.Weight.IsValid && w.Scales.IsValid && w.GroupSize > 0 && w.Bits > 0 ? w : null;
         }
 
-        // Batched IQ2_XXS MoE matmul. Replaces K separate per-expert
-        // matmul dispatches with a single Metal kernel.
+        /// <summary>Whether a stacked-expert weight has its one device copy (<see cref="IsStackedExpertFormat"/>).</summary>
+        public static bool HasResidentExpertStack(MlxAllocator allocator, IntPtr stackKey, int ggmlType, long ne0, long ne1, int experts)
+            => allocator != null && ExpertStack(allocator.DeviceId, stackKey, IntPtr.Zero, ggmlType, ne0, ne1, experts, 0) != null;
+
+        /// <summary>
+        /// The routes' products over a stacked-expert weight (<see cref="IsStackedExpertFormat"/>): row r of
+        /// <paramref name="result"/> [routes, ne1] is x[lhs[r]] (x [xRows, ne0]; one shared row without
+        /// <paramref name="lhsIndices"/>) times expert rhs[r]'s matrix, every route in one gather_qmm with the ids on the device.
+        /// </summary>
+        public static bool TryGatherExpertMatmul(Tensor result, Tensor x, Tensor lhsIndices, Tensor rhsIndices, IntPtr stackKey,
+            IntPtr stackData, int ggmlType, long ne0, long ne1, int experts, long totalRawBytes)
+            => TryGatherExpertMatmul(result, x, lhsIndices, rhsIndices, stackKey, stackData, ggmlType,
+                ne0, ne1, experts, totalRawBytes, sortedIndices: false);
+
+        /// <summary>The sorted variant takes pre-gathered input rows in expert order, with no explicit LHS indices.
+        /// The executor validates the sorted routing and applies MLX's minimum route-density threshold.</summary>
+        internal static bool TryGatherExpertMatmul(Tensor result, Tensor x, Tensor lhsIndices, Tensor rhsIndices, IntPtr stackKey,
+            IntPtr stackData, int ggmlType, long ne0, long ne1, int experts, long totalRawBytes, bool sortedIndices)
+        {
+            if (result?.Storage is not MlxStorage resultStorage || x?.Storage is not MlxStorage xStorage
+                || rhsIndices?.Storage is not MlxStorage rhsStorage || (lhsIndices != null && lhsIndices.Storage is not MlxStorage))
+                return false;
+            if (result.ElementType != DType.Float32 || x.ElementType != DType.Float32 || rhsIndices.ElementType != DType.Int32
+                || (lhsIndices != null && lhsIndices.ElementType != DType.Int32)
+                || !result.IsContiguous() || !x.IsContiguous() || !rhsIndices.IsContiguous() || (lhsIndices != null && !lhsIndices.IsContiguous()))
+                return false;
+            long routes = rhsIndices.ElementCount();
+            if (result.ElementCount() != routes * ne1 || x.ElementCount() % ne0 != 0 || (lhsIndices != null && lhsIndices.ElementCount() != routes))
+                return false;
+            int xRows = checked((int)(x.ElementCount() / ne0));
+            if (sortedIndices ? lhsIndices != null || xRows != routes : lhsIndices == null && xRows != 1) return false;
+            DeviceWeight w = ExpertStack(resultStorage.DeviceId, stackKey, stackData, ggmlType, ne0, ne1, experts, totalRawBytes);
+            if (w == null) return false;
+
+            MlxNative.MlxArray xv = default, x3 = default, lhs = default, rhs = default, w3 = default, s3 = default, b3 = default,
+                product = default, flat = default, half = default, wide = default;
+            try
+            {
+                xv = xStorage.CreateArrayView(x);
+                // F16 activations where the stack's scales are F16: an F32 product promotes the scales and biases of EVERY expert
+                // in the stack to F32 on each call (MLX casts its operands to the result type), which made a 26B-A4B decode
+                // 1.5x slower than one product a chosen expert.
+                bool halfActivations = w.HalfAffine && string.Equals(w.Mode, MlxAffineMode, StringComparison.Ordinal);
+                if (halfActivations) half = MlxNative.Astype(xv, DType.Float16);
+                x3 = MlxNative.Reshape(halfActivations ? half : xv, new[] { xRows, 1, checked((int)ne0) });
+                rhs = rhsStorage.CreateArrayView(rhsIndices);
+                if (lhsIndices != null) lhs = ((MlxStorage)lhsIndices.Storage).CreateArrayView(lhsIndices);
+                w3 = ReshapeExperts(w.Weight, experts);
+                s3 = ReshapeExperts(w.Scales, experts);
+                if (w.Biases.IsValid) b3 = ReshapeExperts(w.Biases, experts);
+                product = MlxNative.GatherQuantizedMatmul(x3, w3, s3, b3, lhs, rhs, w.GroupSize, w.Bits, w.Mode, sortedIndices);
+                if (halfActivations) wide = MlxNative.Astype(product, DType.Float32);
+                flat = MlxNative.Reshape(halfActivations ? wide : product, new[] { checked((int)routes), checked((int)ne1) });
+                SetDeviceResult(result, flat);
+                flat = default;
+                return true;
+            }
+            finally
+            {
+                foreach (MlxNative.MlxArray a in new[] { xv, x3, lhs, rhs, w3, s3, b3, product, flat, half, wide }) MlxNative.FreeArray(a);
+            }
+        }
+
+        /// <summary>One expert's product over a stacked-expert weight (<see cref="IsStackedExpertFormat"/>): x [rows, ne0] times
+        /// rows [expert * ne1, (expert + 1) * ne1) of the stack's one device copy, [rows, ne1].</summary>
+        public static bool TryAddmmStackedExpert(Tensor result, Tensor input, IntPtr stackKey, IntPtr stackData, int ggmlType,
+            long ne0, long ne1, int experts, long totalRawBytes, int expert)
+        {
+            if ((uint)expert >= (uint)experts) return false;
+            if (!TryValidateMatmul(result, input, ne0, ne1, out MlxStorage resultStorage, out MlxStorage inputStorage, out int rows))
+                return false;
+            DeviceWeight w = ExpertStack(resultStorage.DeviceId, stackKey, stackData, ggmlType, ne0, ne1, experts, totalRawBytes);
+            if (w == null) return false;
+            var slice = new DeviceWeight
+            {
+                DeviceId = w.DeviceId, GgmlType = w.GgmlType, Ne0 = ne0, Ne1 = ne1, GroupSize = w.GroupSize, Bits = w.Bits, Mode = w.Mode,
+                HalfAffine = w.HalfAffine,
+            };
+            MlxNative.MlxArray inputView = default, output = default;
+            try
+            {
+                int first = checked((int)(expert * ne1)), last = checked((int)((expert + 1) * ne1));
+                slice.Weight = SliceRows(w.Weight, first, last);
+                slice.Scales = SliceRows(w.Scales, first, last);
+                if (w.Biases.IsValid) slice.Biases = SliceRows(w.Biases, first, last);
+                inputView = inputStorage.CreateArrayView(input);
+                output = AffineQuantizedMatmul(inputView, slice, rows);
+                SetDeviceResult(result, output);
+                output = default;
+                return true;
+            }
+            finally
+            {
+                MlxNative.FreeArray(inputView);
+                MlxNative.FreeArray(output);
+                slice.Dispose();
+            }
+        }
+
+        private static MlxNative.MlxArray ReshapeExperts(MlxNative.MlxArray stacked, int experts)
+        {
+            int[] shape = MlxNative.GetArrayShape(stacked);
+            if (shape.Length != 2 || shape[0] % experts != 0)
+                throw new InvalidOperationException($"A stacked-expert array of shape [{string.Join(", ", shape)}] does not split into {experts} experts.");
+            return MlxNative.Reshape(stacked, new[] { experts, shape[0] / experts, shape[1] });
+        }
+
+        private static MlxNative.MlxArray SliceRows(MlxNative.MlxArray stacked, int first, int last)
+        {
+            int[] shape = MlxNative.GetArrayShape(stacked);
+            return MlxNative.Slice(stacked, new[] { first, 0 }, new[] { last, shape[1] }, new[] { 1, 1 });
+        }
+
+        // Batched IQ2_XXS / IQ2_S / IQ3_S MoE matmul (MlxNative.IQuantMoeMatmulBatched).
+        // Replaces K separate per-expert matmul dispatches with a single Metal kernel.
         //
         // - For gate / up projections: pass sharedInput=true. `input` is
         //   the [1, inDim] decode token; the kernel applies each expert's
@@ -298,8 +414,7 @@ namespace TensorSharp.MLX
             long perExpertNe1,
             int numExperts)
         {
-            // Only IQ2_XXS implemented for now.
-            if (ggmlType != (int)GgmlTensorType.IQ2_XXS) return false;
+            if (!MlxNative.SupportsIQuantMoeMatmulBatched(ggmlType)) return false;
             if (result == null || input == null || expertIndices == null) return false;
             if (result.Storage is not MlxStorage resultStorage) return false;
             if (input.Storage is not MlxStorage inputStorage) return false;
@@ -340,8 +455,7 @@ namespace TensorSharp.MLX
             {
                 inputView = inputStorage.CreateArrayView(input);
                 indicesView = indicesStorage.CreateArrayView(expertIndices);
-                output = MlxNative.Iq2XxsMoeMatmulBatchedFusedGateUpSilu(
-                    inputView, gate.Weight, up.Weight, indicesView, K, inDim, outDim);
+                output = MlxNative.IQuantMoeGateUpSilu(inputView, gate.Weight, up.Weight, indicesView, ggmlType, K, inDim, outDim);
                 SetDeviceResult(result, output);
                 output = default;
                 return true;
@@ -422,9 +536,7 @@ namespace TensorSharp.MLX
                 }
                 else
                 {
-                    output = sharedInput
-                        ? MlxNative.Iq2XxsMoeMatmulBatched(inputView, weight.Weight, indicesView, K, inDim, outDim)
-                        : MlxNative.Iq2XxsMoeMatmulBatchedRowed(inputView, weight.Weight, indicesView, K, inDim, outDim);
+                    output = MlxNative.IQuantMoeMatmulBatched(inputView, weight.Weight, indicesView, ggmlType, K, inDim, outDim, rowed: !sharedInput);
                 }
                 SetDeviceResult(result, output);
                 output = default;
@@ -539,11 +651,12 @@ namespace TensorSharp.MLX
         /// <summary>
         /// x [rows, ne0] (F32) times an unquantized F32/F16/BF16 weight [ne1, ne0] kept on the device as its GGUF bytes:
         /// decode-sized row counts run a matrix-vector kernel that reads each weight element once and sums in F32, larger
-        /// ones MLX's GEMM (MlxNative.FloatWeightMatmul). False when the operands are not MLX F32 rows or the type is not one
-        /// of the three.
+        /// ones MLX's GEMM (MlxNative.FloatWeightMatmul; an F16 weight's in F16 unless <paramref name="floatActivations"/>).
+        /// False when the operands are not MLX F32 rows or the type is not one of the three.
         /// </summary>
         public static bool TryAddmmFloatWeight(
-            Tensor result, Tensor input, IntPtr cacheKey, IntPtr hostData, int ggmlType, long ne0, long ne1, long rawBytes)
+            Tensor result, Tensor input, IntPtr cacheKey, IntPtr hostData, int ggmlType, long ne0, long ne1, long rawBytes,
+            bool floatActivations = false)
         {
             if (!MlxNative.IsFloatWeightType(ggmlType))
                 return false;
@@ -558,7 +671,7 @@ namespace TensorSharp.MLX
                 try
                 {
                     inputView = inputStorage.CreateArrayView(input);
-                    output = MlxNative.FloatWeightMatmul(inputView, weight.Weight, ggmlType, rows, (int)ne0, (int)ne1);
+                    output = MlxNative.FloatWeightMatmul(inputView, weight.Weight, ggmlType, rows, (int)ne0, (int)ne1, floatActivations);
                     SetDeviceResult(result, output);
                     output = default;
                     return true;
@@ -1323,7 +1436,13 @@ namespace TensorSharp.MLX
             try
             {
                 indicesView = indicesStorage.CreateArrayView(indices);
-                if (ggmlType == (int)GgmlTensorType.IQ4_XS)
+                if (ggmlType == (int)GgmlTensorType.IQ4_NL)
+                {
+                    dequantized = MlxNative.Iq4NlGetRows(weight.Weight, indicesView, (int)indices.Sizes[0], (int)ne0);
+                    SetDeviceResult(result, dequantized);
+                    dequantized = default;
+                }
+                else if (ggmlType == (int)GgmlTensorType.IQ4_XS)
                 {
                     dequantized = MlxNative.Iq4XsGetRows(weight.Weight, indicesView, (int)indices.Sizes[0], (int)ne0);
                     SetDeviceResult(result, dequantized);
@@ -1817,7 +1936,7 @@ namespace TensorSharp.MLX
         }
 
         // Q4_K and Q5_K preload into MLX-native AFFINE form (driving the built-in
-        // mlx_quantized_matmul / gather_qmm) rather than raw GGUF blocks. The repack is a
+        // mlx_quantized_matmul) rather than raw GGUF blocks. The repack is a
         // reinterpretation of K-quant, as omlx and mlx-lm store 4/5-bit weights: each 32-element
         // group becomes scale = d*scaleByte, bias = -dmin*minByte, exactly ggml's dequant (w = scale*q
         // + bias) up to rounding the group's scale and bias to F16. Against raw K-quant Metal kernels
@@ -2635,451 +2754,6 @@ namespace TensorSharp.MLX
 
             scale = (byte)((packed[index + 4] & 0x0F) | ((packed[index - 4] >> 6) << 4));
             min = (byte)((packed[index + 4] >> 4) | ((packed[index] >> 6) << 4));
-        }
-
-        // ============================================================================
-        //  Fused MoE via mlx_gather_qmm: stack all experts of a layer into one MLX-affine
-        //  [E, out, in] quantized weight (built ONCE, directly from the GGUF stacked bytes —
-        //  no per-expert intermediates, so expert residency isn't duplicated) and let one
-        //  gather_qmm dispatch apply each token's selected experts. Replaces the 128 separate
-        //  per-expert matmuls of TryMoEMlx (tiny, occupancy-bound) with a single batched kernel,
-        //  the MLX analogue of GGML's ggml_mul_mat_id. The stacked affine packing is bit-identical
-        //  to the per-expert CreateQ4KWeight / CreateQ8Weight conversions, just written into the
-        //  e-th [out, in] slice — so it is numerically the same as the per-expert path (verified at
-        //  runtime by the caller's self-check).
-        // ============================================================================
-        internal sealed class StackedAffineWeight
-        {
-            public MlxNative.MlxArray Weight;   // [E, out, in_packed_u32]
-            public MlxNative.MlxArray Scales;   // [E, out, in/group] f16 (affine) / u8 e8m0 (mxfp4)
-            public MlxNative.MlxArray Biases;   // [E, out, in/group] f16 (affine); invalid for mxfp4
-            public int GroupSize;
-            public int Bits;
-            public string Mode = MlxAffineMode;
-        }
-
-        private static readonly Dictionary<CacheKey, StackedAffineWeight> StackedCache = new();
-
-        /// <summary>Build (once, cached) the stacked MLX quantized weight [E, out, in] for a layer's
-        /// experts, directly from the stacked GGUF tensor bytes. Q4_K -> affine 4-bit/group-32,
-        /// Q8_0 -> affine 8-bit/group-32, MXFP4 -> native "mxfp4" mode (u8 e8m0 scales, no bias
-        /// plane). Returns null for unsupported types.</summary>
-        internal static unsafe StackedAffineWeight EnsureStackedAffine(
-            int deviceId, IntPtr cacheKey, IntPtr data, int ggmlType, int inDim, int outDim, int numExperts, long totalBytes,
-            float[] perExpertScale = null)
-        {
-            var key = new CacheKey(deviceId, cacheKey);
-            lock (Sync)
-            {
-                if (StackedCache.TryGetValue(key, out var existing))
-                    return existing;
-            }
-            if (data == IntPtr.Zero) return null;
-
-            int groupSize = 32;
-            int bits;
-            int inPackedU32;
-            int groups = inDim / groupSize;
-            string mode = MlxAffineMode;
-            byte[] packed;
-            System.Half[] scales = null;   // affine modes (Q4_K / Q8_0)
-            System.Half[] biases = null;   // affine modes (Q4_K / Q8_0)
-            byte[] scalesU8 = null;        // mxfp4 mode (raw e8m0 scale bytes)
-
-            if (ggmlType == (int)GgmlTensorType.Q4_K)
-            {
-                if (inDim % QK_K != 0) return null;
-                bits = 4;
-                inPackedU32 = inDim / 8;
-                int superBlocksPerRow = inDim / QK_K;
-                long perExpertBytes = (long)outDim * superBlocksPerRow * Q4_KBlockBytes;
-                packed = new byte[(long)numExperts * outDim * (inDim / 2)];
-                scales = new System.Half[(long)numExperts * outDim * groups];
-                biases = new System.Half[scales.Length];
-                byte* src = (byte*)data;
-                byte[] values = new byte[32];
-                for (int e = 0; e < numExperts; e++)
-                {
-                    float scaleE = perExpertScale != null ? perExpertScale[e] : 1f;   // fold per-expert output scale
-                    byte* eSrc = src + (long)e * perExpertBytes;
-                    long wEBase = (long)e * outDim * (inDim / 2);
-                    long sEBase = (long)e * outDim * groups;
-                    for (int row = 0; row < outDim; row++)
-                    {
-                        for (int sb = 0; sb < superBlocksPerRow; sb++)
-                        {
-                            byte* block = eSrc + ((long)row * superBlocksPerRow + sb) * Q4_KBlockBytes;
-                            float d = (float)BitConverter.UInt16BitsToHalf((ushort)(block[0] | (block[1] << 8)));
-                            float min = (float)BitConverter.UInt16BitsToHalf((ushort)(block[2] | (block[3] << 8)));
-                            byte* packedScales = block + 4;
-                            byte* q = block + 4 + KScaleSize;
-                            for (int group = 0; group < 8; group++)
-                            {
-                                GetScaleMinK4(group, packedScales, out byte scaleByte, out byte minByte);
-                                int pairIndex = group / 2;
-                                bool highNibble = (group & 1) != 0;
-                                byte* qGroup = q + pairIndex * 32;
-                                for (int i = 0; i < 32; i++)
-                                    values[i] = highNibble ? (byte)(qGroup[i] >> 4) : (byte)(qGroup[i] & 0x0F);
-                                long scaleIndex = sEBase + (long)row * groups + sb * 8 + group;
-                                scales[scaleIndex] = (System.Half)(d * scaleByte * scaleE);
-                                biases[scaleIndex] = (System.Half)(-min * minByte * scaleE);
-                                long dstOffset = wEBase + (long)row * (inDim / 2) + sb * (QK_K / 2) + group * 16;
-                                PackUnsignedBits(values, 4, packed, dstOffset);
-                            }
-                        }
-                    }
-                }
-            }
-            else if (ggmlType == (int)GgmlTensorType.Q8_0)
-            {
-                if (inDim % Q8_0BlockElements != 0) return null;
-                bits = 8;
-                inPackedU32 = inDim / 4;
-                int blocksPerRow = inDim / Q8_0BlockElements;
-                long perExpertBytes = (long)outDim * blocksPerRow * Q8_0BlockBytes;
-                packed = new byte[(long)numExperts * outDim * inDim];
-                scales = new System.Half[(long)numExperts * outDim * blocksPerRow];
-                biases = new System.Half[scales.Length];
-                byte* src = (byte*)data;
-                for (int e = 0; e < numExperts; e++)
-                {
-                    float scaleE = perExpertScale != null ? perExpertScale[e] : 1f;   // fold per-expert output scale
-                    byte* eSrc = src + (long)e * perExpertBytes;
-                    long wEBase = (long)e * outDim * inDim;
-                    long sEBase = (long)e * outDim * blocksPerRow;
-                    for (int row = 0; row < outDim; row++)
-                    {
-                        for (int block = 0; block < blocksPerRow; block++)
-                        {
-                            byte* blockPtr = eSrc + ((long)row * blocksPerRow + block) * Q8_0BlockBytes;
-                            float scale = (float)BitConverter.UInt16BitsToHalf((ushort)(blockPtr[0] | (blockPtr[1] << 8)));
-                            long scaleIndex = sEBase + (long)row * blocksPerRow + block;
-                            scales[scaleIndex] = (System.Half)(scale * scaleE);
-                            biases[scaleIndex] = (System.Half)(-128.0f * scale * scaleE);
-                            long dstOffset = wEBase + (long)row * inDim + block * Q8_0BlockElements;
-                            for (int j = 0; j < Q8_0BlockElements; j++)
-                                packed[dstOffset + j] = (byte)(blockPtr[2 + j] ^ 0x80);
-                        }
-                    }
-                }
-            }
-            else if (ggmlType == (int)GgmlTensorType.MXFP4)
-            {
-                // MXFP4 (GPT-OSS routed experts): repack each expert slice
-                // exactly like CreateMxfp4Weight — ggml's low/high nibble split
-                // reordered into MLX's consecutive-pair layout (PackQ4Block),
-                // plus the raw e8m0 scale byte per 32-element group — into the
-                // e-th [out, in] slice of one stacked weight, dispatched through
-                // MLX's built-in gather_qmm with mode "mxfp4". That mode has no
-                // affine bias plane, and its u8 e8m0 scales cannot absorb a
-                // float per-expert output scale, so refuse the fold (callers
-                // that need it fall back to the per-expert path).
-                if (perExpertScale != null) return null;
-                if (inDim % Mxfp4BlockElements != 0) return null;
-                bits = MlxMxfp4Bits;
-                mode = MlxMxfp4Mode;
-                inPackedU32 = inDim / 8;
-                int blocksPerRow = inDim / Mxfp4BlockElements;   // == groups (group size 32)
-                long perExpertBytes = (long)outDim * blocksPerRow * Mxfp4BlockBytes;
-                if (perExpertBytes * numExperts > totalBytes) return null;
-                packed = new byte[(long)numExperts * outDim * (inDim / 2)];
-                scalesU8 = new byte[(long)numExperts * outDim * blocksPerRow];
-                long weightStride = (long)outDim * (inDim / 2);
-                long scaleStride = (long)outDim * blocksPerRow;
-                byte[] packedLocal = packed;
-                byte[] scalesLocal = scalesU8;
-                // Expert slices are disjoint, so parallelize the (multi-GB on
-                // gpt-oss-20b) one-time repack across experts to keep the
-                // first-token warmup short.
-                System.Threading.Tasks.Parallel.For(0, numExperts, e =>
-                {
-                    fixed (byte* pw = packedLocal)
-                    fixed (byte* ps = scalesLocal)
-                    {
-                        byte* eSrc = (byte*)data + (long)e * perExpertBytes;
-                        long wEBase = e * weightStride;
-                        long sEBase = e * scaleStride;
-                        for (int row = 0; row < outDim; row++)
-                        {
-                            for (int block = 0; block < blocksPerRow; block++)
-                            {
-                                long blockIndex = (long)row * blocksPerRow + block;
-                                byte* blockPtr = eSrc + blockIndex * Mxfp4BlockBytes;
-                                ps[sEBase + blockIndex] = blockPtr[0];
-                                PackQ4Block(
-                                    blockPtr + 1,
-                                    pw,
-                                    wEBase + (long)row * (inDim / 2) + block * (Mxfp4BlockElements / 2));
-                            }
-                        }
-                    }
-                });
-            }
-            else
-            {
-                return null;
-            }
-
-            StackedAffineWeight result = MlxWorker.Shared.Invoke(() =>
-            {
-                MlxNative.MlxArray w = default, s = default, b = default;
-                fixed (byte* pp = packed)
-                fixed (System.Half* sp = scales)
-                fixed (byte* su = scalesU8)
-                fixed (System.Half* bp = biases)
-                {
-                    w = MlxNative.NewArrayFromHostUInt32((IntPtr)pp, new[] { numExperts, outDim, inPackedU32 });
-                    s = scalesU8 != null
-                        ? MlxNative.NewArrayFromHost((IntPtr)su, new[] { numExperts, outDim, groups }, DType.UInt8)
-                        : MlxNative.NewArrayFromHost((IntPtr)sp, new[] { numExperts, outDim, groups }, DType.Float16);
-                    if (biases != null)
-                        b = MlxNative.NewArrayFromHost((IntPtr)bp, new[] { numExperts, outDim, groups }, DType.Float16);
-                }
-                MlxNative.Eval(w); MlxNative.Eval(s);
-                if (b.IsValid) MlxNative.Eval(b);
-                return new StackedAffineWeight { Weight = w, Scales = s, Biases = b, GroupSize = groupSize, Bits = bits, Mode = mode };
-            });
-
-            lock (Sync)
-            {
-                if (StackedCache.TryGetValue(key, out var raced))
-                {
-                    // Lost the race; free ours and return the cached one.
-                    MlxNative.FreeArray(result.Weight); MlxNative.FreeArray(result.Scales); MlxNative.FreeArray(result.Biases);
-                    return raced;
-                }
-                StackedCache[key] = result;
-                return result;
-            }
-        }
-
-        // ============================================================================
-        //  Sorted-rhs gather_qmm self-check. When gather_qmm is called with NO
-        //  lhs_indices and sortedIndices=true, MLX marks the weight side sorted
-        //  (right_sorted_) and, for pair batches B >= 16 with B/E >= 4, dispatches
-        //  a batched grouped-GEMM kernel (gather_qmm_rhs / gather_qmm_rhs_nax).
-        //  On M5-class devices the _nax (neural-accelerator) variant engages for
-        //  f32 activations whenever MLX_ENABLE_TF32 is on (the default), and in
-        //  the vendored MLX it produces garbage for at least the mxfp4 mode —
-        //  while the per-row gather_qmv path (always taken when lhs_indices are
-        //  provided, or when B < 16) is correct everywhere. Rather than pinning
-        //  behavior to a hardware/env matrix that upstream will change, run the
-        //  fast path ONCE against the always-correct reference path on this
-        //  device and cache the verdict; callers gate their B >= 16 usage on it.
-        //  A wildly-off kernel fails the loose 0.25-abs tolerance immediately,
-        //  while legitimate tf32 truncation (~1e-3 here) passes, so a future
-        //  fixed NAX kernel re-enables the fast path automatically.
-        // ============================================================================
-        private static readonly Dictionary<int, bool> SortedRhsProbeCache = new();
-        private static readonly List<System.Runtime.InteropServices.GCHandle> ProbePins = new();
-
-        /// <summary>True if the sorted-rhs (null lhs_indices) gather_qmm fast path is
-        /// numerically trustworthy on this device for the given ggml type. Memoized per type;
-        /// the first call runs a small on-device probe (a few ms).</summary>
-        public static bool GatherQmmSortedRhsUsable(IAllocator allocator, int ggmlType)
-        {
-            lock (Sync)
-            {
-                if (SortedRhsProbeCache.TryGetValue(ggmlType, out bool cached))
-                    return cached;
-            }
-
-            bool ok;
-            try
-            {
-                ok = RunSortedRhsProbe(allocator, ggmlType);
-            }
-            catch
-            {
-                ok = false;
-            }
-
-            bool report;
-            lock (Sync)
-            {
-                report = !SortedRhsProbeCache.ContainsKey(ggmlType);
-                SortedRhsProbeCache[ggmlType] = ok;
-            }
-            if (report && !ok)
-            {
-                Console.Error.WriteLine(
-                    $"[mlx] gather_qmm sorted-rhs fast path failed its numeric self-check for ggml type {ggmlType} " +
-                    "on this device (known issue: the MLX NAX grouped-GEMM kernel on M5-class GPUs); " +
-                    "batched-MoE prefill uses the fallback path — decode is unaffected.");
-            }
-            return ok;
-        }
-
-        private static bool RunSortedRhsProbe(IAllocator allocator, int ggmlType)
-        {
-            // Shapes chosen to satisfy MLX's fast-path gate (M == 1, B >= 16,
-            // B/E >= 4) AND the NAX kernel's 64-aligned tiles, so the probe
-            // exercises exactly the kernel the model's prefill would use.
-            const int E = 4;
-            const int B = 64;
-            const int outDim = 64;
-            int inDim = ggmlType == (int)GgmlTensorType.Q4_K ? QK_K : 64;
-
-            byte[] stacked = BuildProbeStackedBytes(ggmlType, E, outDim, inDim);
-            if (stacked == null)
-                return false;
-
-            // Pin forever: the pinned address doubles as the StackedCache key,
-            // so it must stay unique and valid for the process lifetime.
-            var pin = System.Runtime.InteropServices.GCHandle.Alloc(stacked, System.Runtime.InteropServices.GCHandleType.Pinned);
-            lock (Sync) ProbePins.Add(pin);
-            IntPtr key = pin.AddrOfPinnedObject();
-
-            int[] experts = new int[B];
-            for (int i = 0; i < B; i++) experts[i] = i / (B / E);   // sorted, 16 rows per expert
-            int[] arange = new int[B];
-            for (int i = 0; i < B; i++) arange[i] = i;
-            var rng = new Random(20250812);
-            float[] x = new float[B * inDim];
-            for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() - 0.5) * 0.2f;
-
-            using var xT = new Tensor(allocator, DType.Float32, B, inDim);
-            xT.SetElementsAsFloat(x);
-            using var x3 = xT.View(B, 1, inDim);
-            using var rhsT = new Tensor(allocator, DType.Int32, B);
-            rhsT.SetElementsAsInt(experts);
-            using var lhsT = new Tensor(allocator, DType.Int32, B);
-            lhsT.SetElementsAsInt(arange);
-            using var fast = new Tensor(allocator, DType.Float32, B, outDim);
-            using var reference = new Tensor(allocator, DType.Float32, B, outDim);
-
-            // Fast path under test: no lhs -> right_sorted -> grouped GEMM.
-            if (!TryGatherQmm(fast, x3, null, rhsT, key, key, ggmlType, inDim, outDim, E, stacked.Length, sortedIndices: true))
-                return false;
-            // Reference: explicit lhs -> per-row gather_qmv path.
-            if (!TryGatherQmm(reference, x3, lhsT, rhsT, key, key, ggmlType, inDim, outDim, E, stacked.Length, sortedIndices: false))
-                return false;
-
-            float[] a = fast.GetElementsAsFloat(B * outDim);
-            float[] b = reference.GetElementsAsFloat(B * outDim);
-            for (int i = 0; i < a.Length; i++)
-            {
-                if (float.IsNaN(a[i]) || float.IsInfinity(a[i]))
-                    return false;
-                if (Math.Abs(a[i] - b[i]) > 0.25f)
-                    return false;
-            }
-            return true;
-        }
-
-        /// <summary>Deterministic stacked GGUF-layout expert bytes for the probe: random
-        /// quantized values under fixed, sane scales (so both probe paths produce O(1)
-        /// finite outputs).</summary>
-        private static byte[] BuildProbeStackedBytes(int ggmlType, int numExperts, int outDim, int inDim)
-        {
-            var rng = new Random(987654321);
-            if (ggmlType == (int)GgmlTensorType.MXFP4)
-            {
-                int blocksPerRow = inDim / Mxfp4BlockElements;
-                byte[] bytes = new byte[(long)numExperts * outDim * blocksPerRow * Mxfp4BlockBytes];
-                rng.NextBytes(bytes);
-                for (long blk = 0; blk < bytes.Length / Mxfp4BlockBytes; blk++)
-                    bytes[blk * Mxfp4BlockBytes] = 127;   // e8m0 scale = 2^0
-                return bytes;
-            }
-            if (ggmlType == (int)GgmlTensorType.Q8_0)
-            {
-                int blocksPerRow = inDim / Q8_0BlockElements;
-                byte[] bytes = new byte[(long)numExperts * outDim * blocksPerRow * Q8_0BlockBytes];
-                rng.NextBytes(bytes);
-                for (long blk = 0; blk < bytes.Length / Q8_0BlockBytes; blk++)
-                {
-                    bytes[blk * Q8_0BlockBytes] = 0x00;    // f16 scale = 1.0 * 2^-6
-                    bytes[blk * Q8_0BlockBytes + 1] = 0x24;
-                }
-                return bytes;
-            }
-            if (ggmlType == (int)GgmlTensorType.Q4_K)
-            {
-                int superBlocksPerRow = inDim / QK_K;
-                byte[] bytes = new byte[(long)numExperts * outDim * superBlocksPerRow * Q4_KBlockBytes];
-                rng.NextBytes(bytes);
-                for (long blk = 0; blk < bytes.Length / Q4_KBlockBytes; blk++)
-                {
-                    long o = blk * Q4_KBlockBytes;
-                    bytes[o] = 0x00; bytes[o + 1] = 0x2C;      // d    = f16 0.0625
-                    bytes[o + 2] = 0x00; bytes[o + 3] = 0x28;  // dmin = f16 0.03125
-                }
-                return bytes;
-            }
-            return null;
-        }
-
-        /// <summary>Eagerly build (and cache) the stacked [E, out, in] MLX weight for a layer's
-        /// experts at model-load time, so the first forward pass doesn't pay the multi-GB repack.
-        /// Returns false when the type is unsupported or the build fails (callers fall back to
-        /// lazy build / the per-expert path).</summary>
-        public static bool PreloadStackedAffine(
-            int deviceId, IntPtr cacheKey, IntPtr data, int ggmlType, int inDim, int outDim, int numExperts, long totalBytes)
-        {
-            try
-            {
-                return EnsureStackedAffine(deviceId, cacheKey, data, ggmlType, inDim, outDim, numExperts, totalBytes) != null;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        /// <summary>One fused gather_qmm: result[..b.., M, out] = x[lhs] @ stacked_w[rhs].T, where the
-        /// stacked affine weight for this layer's experts is built/cached from the GGUF bytes. Returns
-        /// false (caller falls back to the per-expert path) if storages aren't MLX or the type is
-        /// unsupported.</summary>
-        public static bool TryGatherQmm(
-            Tensor result, Tensor input, Tensor lhsIndices, Tensor rhsIndices,
-            IntPtr cacheKey, IntPtr data, int ggmlType, long inDim, long outDim, int numExperts, long totalBytes,
-            bool sortedIndices = false, float[] perExpertScale = null)
-        {
-            if (result.Storage is not MlxStorage resultStorage) return false;
-            if (input.Storage is not MlxStorage inputStorage) return false;
-            // lhsIndices may be null: x's rows are then taken in order
-            // (arange). CRITICAL for performance with sortedIndices — MLX only
-            // marks the weight side as sorted (right_sorted_, the gate to the
-            // fast grouped-GEMM gather_qmm_rhs kernel) when NO lhs_indices are
-            // passed, so callers that want the grouped GEMM must pre-gather
-            // x's rows into pair order and pass lhsIndices == null.
-            MlxStorage lhsStorage = null;
-            if (lhsIndices != null)
-            {
-                if (lhsIndices.Storage is not MlxStorage ls) return false;
-                lhsStorage = ls;
-            }
-            if (rhsIndices.Storage is not MlxStorage rhsStorage) return false;
-
-            StackedAffineWeight sa = EnsureStackedAffine(
-                resultStorage.DeviceId, cacheKey, data, ggmlType, (int)inDim, (int)outDim, numExperts, totalBytes, perExpertScale);
-            if (sa == null) return false;
-
-            return MlxWorker.Shared.Invoke(() =>
-            {
-                MlxNative.MlxArray xv = default, lv = default, rv = default, outArr = default;
-                try
-                {
-                    xv = inputStorage.CreateArrayView(input);
-                    if (lhsStorage != null)
-                        lv = lhsStorage.CreateArrayView(lhsIndices);
-                    rv = rhsStorage.CreateArrayView(rhsIndices);
-                    outArr = MlxNative.GatherQMM(xv, sa.Weight, sa.Scales, sa.Biases, lv, rv,
-                        transpose: true, sa.GroupSize, sa.Bits, sa.Mode, sortedIndices);
-                    SetDeviceResult(result, outArr);
-                    outArr = default;
-                    return true;
-                }
-                finally
-                {
-                    MlxNative.FreeArray(xv);
-                    MlxNative.FreeArray(lv);
-                    MlxNative.FreeArray(rv);
-                    MlxNative.FreeArray(outArr);
-                }
-            });
         }
 
         /// <summary>

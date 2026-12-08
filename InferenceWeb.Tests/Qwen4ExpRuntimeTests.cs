@@ -33,6 +33,238 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     // (the managed CPU) has no QSA layers at all.
     private string Fixture(bool qsa = true) => Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, $"q4e-{qsa}.gguf"), indexerTopK: 64, qsa: qsa);
 
+    [Theory]
+    [InlineData(512)]
+    [InlineData(256)]
+    public void UnifiedPrefillAllocationFallbackLearnsTheLargestSuccessfulHalf(int fits)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture();
+        using var recovering = new Qwen4ExpRuntimeModel(path, BackendType.Cpu);
+        using var reference = new Qwen4ExpRuntimeModel(path, BackendType.Cpu);
+        string[] ids = ["prompt"];
+        const int firstRows = 1024, nextRows = 640;
+        int[] tokens = Enumerable.Range(0, firstRows + nextRows).Select(i => Prompt[i % Prompt.Length]).ToArray();
+        recovering.EnsureSequenceSlot(ids[0], tokens.Length);
+        reference.EnsureSequenceSlot(ids[0], tokens.Length);
+
+        var attempts = new List<int>();
+        recovering.ForwardAllocationFailureForTests = (_, rows) =>
+        {
+            int width = Assert.Single(rows);
+            attempts.Add(width);
+            return width > fits;
+        };
+
+        var actual = new float[1][];
+        var expected = new float[1][];
+        void CheckForward(int start, int end)
+        {
+            Assert.True(recovering.TryForwardUnified(ids, [tokens[start..end]], [start], actual));
+            for (int at = start; at < end; at += fits)
+                Assert.True(reference.TryForwardUnified(ids, [tokens[at..Math.Min(at + fits, end)]], [at], expected));
+            Assert.Equal(expected[0], actual[0]);
+        }
+
+        CheckForward(0, firstRows);
+        Assert.Equal(fits == 512 ? [1024, 1024, 512, 512] : new[] { 1024, 1024, 512, 512, 256, 256, 256, 256 }, attempts);
+        attempts.Clear();
+
+        CheckForward(firstRows, tokens.Length);
+        Assert.Equal(fits == 512 ? [512, 128] : new[] { 256, 256, 128 }, attempts);
+    }
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void CoalescedPlePrefillPreservesGgufPromptAndContinuation()
+    {
+        using var env = new EnvScope();
+        env.Set("MAX_CONTEXT", "320");
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "ple-rows.gguf"),
+            qsa: false, expertCount: 2, expertUsedCount: 1);
+        // Eight PLE heads per token. Include EOS resets and change the n-grams across the chunk boundary.
+        int[] first = Enumerable.Range(0, 128).Select(i => Prompt[i % Prompt.Length]).ToArray();
+        int[] next = Enumerable.Range(0, 130).Select(i => Decode[i % Decode.Length]).ToArray();
+
+        int[][] Run(bool coalesce)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCpu) { CoalescePlePrefillForTests = coalesce };
+            model.PrepareNextPrefillChunk(next, first.Length);
+            int[] firstLogits = Bits(model.ForwardRefill(first));
+            // A scheduler may hold the final token out of a prefetched chunk.
+            int[] secondLogits = Bits(model.Forward(next[..^1]));
+            Assert.Equal(1L, model.PlePrefetchHitsForTests);
+            long gathered = model.CoalescedPleReadsForTests;
+            if (coalesce) Assert.True(gathered >= 2, $"Expected reuse in the synchronous and prefetched gathers, got {gathered}.");
+            else Assert.Equal(0L, gathered);
+            int[] continuation = Bits(model.Forward([next[^1]]));
+            Assert.Equal(gathered, model.CoalescedPleReadsForTests);
+            return [firstLogits, secondLogits, continuation];
+        }
+
+        static int[] Bits(float[] logits)
+        {
+            Assert.All(logits, value => Assert.True(float.IsFinite(value)));
+            return logits.Select(BitConverter.SingleToInt32Bits).ToArray();
+        }
+
+        int[][] baseline = Run(false), candidate = Run(true);
+        for (int i = 0; i < baseline.Length; i++) Assert.Equal(baseline[i], candidate[i]);
+    }
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void SingleSlotGdnRegionsPreserveQwen4DecodeAndContinuation()
+    {
+        const string option = "TS_Q4E_CUDA_GDN_C1_BATCH";
+        using var env = new NativeEnvScope();
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture();
+
+        float[][] Run(bool fused)
+        {
+            env.Set(option, fused ? "1" : "0");
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda);
+            var executor = Assert.IsType<GgmlGraphExecutor>(model.GraphExecutorForTests);
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            string[] ids = ["c1"];
+            unified.EnsureSequenceSlot(ids[0], 64);
+            var logits = new float[1][];
+            var output = new List<float[]>();
+            int position = 0;
+            long before = executor.DeltaNetDecodeRegionsServed;
+            long packedBefore = executor.PackedDeltaNetDecodeRegionsServed;
+            foreach (int[] input in new[] { Prompt }.Concat(Decode.Select(token => new[] { token })))
+            {
+                Assert.True(unified.TryForwardUnified(ids, [input], [position], logits));
+                if (position == 0) Assert.Equal(before, executor.DeltaNetDecodeRegionsServed);
+                output.Add((float[])logits[0].Clone());
+                position += input.Length;
+            }
+            Assert.Equal(fused, executor.DeltaNetDecodeRegionsServed > before);
+            Assert.Equal(fused, executor.PackedDeltaNetDecodeRegionsServed > packedBefore);
+            return output.ToArray();
+        }
+
+        float[][] reference = Run(false), candidate = Run(true);
+        AssertClose(reference, candidate, 1e-5, "C1 Qwen4 CUDA GDN regions");
+        Assert.Equal(reference.Select(row => Array.IndexOf(row, row.Max())),
+            candidate.Select(row => Array.IndexOf(row, row.Max())));
+    }
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void RaggedShortGdnPrefillRetainsSequenceStatesOnCuda()
+        => AssertRaggedShortGdnPrefill(BackendType.GgmlCuda, expectServed: true);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void Qwen35UsesTheSharedRaggedShortGdnPrefillOnCuda()
+        => AssertRaggedShortGdnPrefill(BackendType.GgmlCuda, expectServed: true, qwen35: true);
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void RaggedShortGdnPrefillFallbackRetainsSequenceStatesOnCpu()
+        => AssertRaggedShortGdnPrefill(BackendType.GgmlCpu, expectServed: false);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void PackedRaggedGdnPrefillMatchesSplitProjectionAndContinuationOnCuda(bool q8Gates, bool flat)
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-packed-prefill.gguf"), indexerTopK: 64,
+            recurrentGateType: q8Gates ? SyntheticGguf.GgmlType.Q8_0 : SyntheticGguf.GgmlType.F32);
+        int[][] counts =
+        [
+            [26, 63, 29, 41, 57, 48, 38, 36, 52, 58, 40, 44, 49, 33, 50, 26],
+            [67, 30, 54, 33, 43, 27, 36, 64, 31, 58, 26, 53, 40, 39, 59, 30],
+            [1, 63, 29, 41, 57, 48, 38, 36, 52, 58, 40, 44, 49, 33, 50, 26],
+            Enumerable.Repeat(1, 16).ToArray(),
+        ];
+
+        float[][] Run(bool pack)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda)
+            {
+                CudaGdnPrefillForTests = true,
+                CudaGdnPrefillNormForTests = flat,
+                CudaGdnPackedRaggedPrefillForTests = pack,
+            };
+            var executor = Assert.IsType<GgmlGraphExecutor>(model.GraphExecutorForTests);
+            // Set both CUDA convolution flags to exercise packing on this model; without them the test checks fallback.
+            bool packedAvailable = pack && q8Gates && executor.Capabilities.PrefillCausalConvSilu
+                && executor.Capabilities.PrefillCausalConvL2Norm;
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            string[] ids = Enumerable.Range(0, 16).Select(s => $"slot-{s}").ToArray();
+            foreach (string id in ids) unified.EnsureSequenceSlot(id, 256);
+            var logits = new float[ids.Length][];
+            var starts = new int[ids.Length];
+            var output = new List<float[]>();
+            for (int step = 0; step < counts.Length; step++)
+            {
+                int[][] tokens = counts[step].Select((count, slot) => Enumerable.Range(0, count)
+                    .Select(i => 3 + (i * 19 + slot * 13 + starts[slot] * 29) % 240).ToArray()).ToArray();
+                long scanned = executor.DeltaNetPrefillRegionsServed;
+                int packed = model.PackedRaggedPrefillLayersForTests;
+                Assert.True(unified.TryForwardUnified(ids, tokens, starts, logits));
+                Assert.Equal(step is 0 or 2, executor.DeltaNetPrefillRegionsServed > scanned);
+                Assert.Equal(packedAvailable && step < 2, model.PackedRaggedPrefillLayersForTests > packed);
+                output.AddRange(logits.Select(row => (float[])row.Clone()));
+                for (int s = 0; s < starts.Length; s++) starts[s] += counts[step][s];
+            }
+            return output.ToArray();
+        }
+
+        float[][] reference = Run(pack: false), packed = Run(pack: true);
+        // A different product tile can change the FP32 sum and a later layer's activation quantization.
+        AssertClose(reference, packed, 3e-3, "C16 packed Qwen4 prefill and continuation");
+        Assert.Equal(reference.Select(row => Array.IndexOf(row, row.Max())), packed.Select(row => Array.IndexOf(row, row.Max())));
+    }
+
+    private void AssertRaggedShortGdnPrefill(BackendType backend, bool expectServed, bool qwen35 = false)
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = qwen35
+            ? new Qwen35DenseSyntheticModelBuilder { Layers = 4, UntiedOutput = true, SsmVHeads = 4 }
+                .Write(Path.Combine(_dir, "qwen35-prefill.gguf"))
+            : Fixture();
+        int[][] counts =
+        {
+            new[] { 9, 14, 7, 12, 19 },
+            new[] { 1, 12, 3, 5, 17 },
+            new[] { 1, 1, 1, 1, 1 },
+            new[] { 64, 4, 3, 1, 7 },
+            new[] { 1, 1, 1, 1, 1 },
+        };
+        float[][] Run(bool batched, bool flat = false)
+        {
+            using Qwen35RuntimeModel model = qwen35 ? new Qwen35RuntimeModel(path, backend) : new Qwen4ExpRuntimeModel(path, backend);
+            model.CudaGdnPrefillForTests = batched;
+            model.CudaGdnPrefillNormForTests = flat;
+            var executor = Assert.IsType<GgmlGraphExecutor>(model.GraphExecutorForTests);
+            var unified = (TensorSharp.Runtime.Scheduling.IUnifiedBatchModel)model;
+            string[] ids = Enumerable.Range(0, counts[0].Length).Select(i => $"slot-{i}").ToArray();
+            foreach (string id in ids) unified.EnsureSequenceSlot(id, 128);
+            var logits = new float[ids.Length][];
+            var starts = new int[ids.Length];
+            var rows = new List<float[]>();
+            for (int step = 0; step < counts.Length; step++)
+            {
+                int[][] tokens = counts[step].Select((count, slot) => Enumerable.Range(0, count)
+                    .Select(i => 3 + (i * 19 + slot * 13 + starts[slot] * 29) % 240).ToArray()).ToArray();
+                long before = executor.DeltaNetPrefillRegionsServed;
+                Assert.True(unified.TryForwardUnified(ids, tokens, starts, logits));
+                long served = executor.DeltaNetPrefillRegionsServed - before;
+                if (batched && expectServed && step < 2) Assert.True(served > 0, $"prompt step {step} bypassed the batched GDN region");
+                else Assert.Equal(0, served);
+                rows.AddRange(logits.Select(row => (float[])row.Clone()));
+                for (int s = 0; s < starts.Length; s++) starts[s] += counts[step][s];
+            }
+            return rows.ToArray();
+        }
+
+        float[][] reference = Run(batched: false);
+        AssertClose(reference, Run(batched: true), 1e-6, $"{backend} ragged GDN prefill and continuation");
+        AssertClose(reference, Run(batched: true, flat: true), 1e-6, $"{backend} flat GDN prefill and continuation");
+    }
+
     /// <summary>Rows the deleted Qwen4ExpModel produced on these fixtures (Fixtures/Qwen4ExpLegacy).</summary>
     private static float[][] LegacyGolden(string name)
     {
@@ -69,11 +301,10 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         AssertClose(expected, actual, 2e-2, "mlx");
     }
 
-    /// <summary>Where each row reads its own experts (64 routed, 4 a row), several sequences' verify windows share eight
-    /// rows (two sequences 4 each, three or four 2, five or more decode plainly: 0), as the direct engine's budget did; a
-    /// lone sequence, and a pool a few rows read whole (16 routed, 4 a row), keep the whole window.</summary>
+    /// <summary>Where each row reads its own experts (64 routed, 4 a row), each concurrent sequence keeps a window of
+    /// at least two rows. A lone sequence, and a pool a few rows read whole (16 routed, 4 a row), keep the whole window.</summary>
     [Fact]
-    public void BatchedVerifyWindowsShareEightRowsWhereRowsReadTheirOwnExperts()
+    public void BatchedVerifyWindowsKeepOneProposalPerSequenceAtHigherConcurrency()
     {
         string wide = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-64x4.gguf"), qsa: false, expertCount: 64, expertUsedCount: 4);
         string small = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-16x4.gguf"), qsa: false);
@@ -89,10 +320,11 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         {
             var batched = (TensorSharp.Runtime.Speculative.IBatchedSpeculativeTarget)model;
             Assert.Equal(whole, batched.BatchedSpecWindow(1));
-            Assert.Equal(4, batched.BatchedSpecWindow(2));
+            Assert.Equal(3, batched.BatchedSpecWindow(2));
             Assert.Equal(2, batched.BatchedSpecWindow(3));
             Assert.Equal(2, batched.BatchedSpecWindow(4));
-            Assert.Equal(0, batched.BatchedSpecWindow(5));
+            Assert.Equal(2, batched.BatchedSpecWindow(8));
+            Assert.Equal(2, batched.BatchedSpecWindow(16));
         }
     }
 
@@ -643,9 +875,11 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
 
     /// <summary>A host-only table copied into process memory (on Linux, where the process can hold it beside 6 GB more:
     /// Flash Next's PLE n-gram table) holds the mapping's bytes, owned and no longer file-backed, at the address readers
-    /// switch to.</summary>
-    [Fact]
-    public void HostOnlyTableCopiedIntoProcessMemoryKeepsItsBytes()
+    /// switch to: read from the model file (the load's path) or, given no file, copied through the mapping.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HostOnlyTableCopiedIntoProcessMemoryKeepsItsBytes(bool readFile)
     {
         using var file = new GgufFile(Fixture(false));
         var info = file.Tensors["per_layer_token_embd.weight"];
@@ -655,7 +889,7 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         Assert.True(table.IsFileBacked);
         var before = new byte[bytes];
         System.Runtime.InteropServices.Marshal.Copy(pointer, before, 0, (int)bytes);
-        StandardDecoderModel.CopyTableToProcessMemory(table, System.Threading.CancellationToken.None);
+        StandardDecoderModel.CopyTableToProcessMemory(table, System.Threading.CancellationToken.None, readFile ? file : null);
         Assert.False(table.IsFileBacked);
         Assert.NotEqual(pointer, table.Data);
         var after = new byte[bytes];
@@ -1081,6 +1315,28 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         Assert.True(group.AllReduceCount > 0, "the ranks never reduced");
     }
 
+    /// <summary>The hybrid (--tp 2 --layer-split 2) on four simulated devices: every whole-layer stage runs its layers as
+    /// per-rank graphs over its own pair, the stream (with the per-layer embeddings and hyper-connection streams) passing from
+    /// stage to stage, and every row answers as one device's.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void HybridRankGraphsMatchOneDeviceOnTheManagedCpu(bool qsa, bool chunkedPrompt)
+    {
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, $"q4e-hybrid-{qsa}.gguf"), indexerTopK: 64, qsa: qsa,
+            projectionType: SyntheticGguf.GgmlType.BF16, expertGateUpType: SyntheticGguf.GgmlType.BF16, expertDownType: SyntheticGguf.GgmlType.BF16);
+        ModelBase Placed()
+        {
+            var model = new Qwen4ExpRuntimeModel(path, BackendType.Cpu, layerSplitDegree: 2, tpDegree: 2, tpGroup: new SimulatedDeviceGroup(4));
+            Assert.Equal(2, model.Mesh.TensorParallel);
+            Assert.Equal(2, model.Mesh.Stages);
+            Assert.True(model.RunsRankGraphs, "the hybrid's stages do not run per-rank graphs");
+            return model;
+        }
+        AssertClose(Run(() => new Qwen4ExpRuntimeModel(path, BackendType.Cpu), chunkedPrompt), Run(Placed, chunkedPrompt), 1e-4,
+            $"tp2 x stages2 qsa={qsa} chunked={chunkedPrompt}");
+    }
+
     [Fact]
     public void RankGraphsSelectTheSameQsaBlocksAsOneDevice()
     {
@@ -1110,6 +1366,23 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         var (target, mtp) = SpecFixtures(qsa: false);
         SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => new Qwen4ExpRuntimeModel(target, BackendType.Cpu), "qwen4exp cpu");
         SpeculativeRuntimeChecks.AssertDraftHeadMatchesPlainGreedy(() => new Qwen4ExpRuntimeModel(target, BackendType.Cpu, mtp), "qwen4exp cpu mtp");
+    }
+
+    /// <summary>The MTP head under tensor parallelism and the hybrid: the trunk runs as per-rank graphs, the (unsharded) draft
+    /// layer as one device's graph on the last stage's rank 0, reading the hyper-connection streams it chains. It ran per op
+    /// there, which has no form of this family's draft input, and every drafting request failed (rmsnorm over the streams).</summary>
+    [Theory]
+    [InlineData(2, 1)]
+    [InlineData(2, 2)]
+    public void MtpUnderTensorParallelismMatchesPlainGreedy(int tp, int stages)
+    {
+        // BF16 projections and experts: the ranks' partial sums keep near-tied logits apart by less than Q8_0's activations.
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-mtp-tp.gguf"), indexerTopK: 64, qsa: false,
+            projectionType: SyntheticGguf.GgmlType.BF16, expertGateUpType: SyntheticGguf.GgmlType.BF16, expertDownType: SyntheticGguf.GgmlType.BF16);
+        string mtp = Qwen4ExpSyntheticModelBuilder.WriteMtp(Path.Combine(_dir, "q4e-mtp-tp-head.gguf"), indexerTopK: 64);
+        SpeculativeRuntimeChecks.AssertDraftHeadMatchesPlainGreedy(
+            () => new Qwen4ExpRuntimeModel(target, BackendType.Cpu, mtp, layerSplitDegree: stages, tpDegree: tp, tpGroup: new SimulatedDeviceGroup(tp * stages)),
+            $"qwen4exp mtp tp={tp} stages={stages}", tieTolerance: 1e-3);
     }
 
     [MlxFact]

@@ -10,6 +10,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using TensorSharp.Runtime;
 
 namespace TensorSharp.Models
 {
@@ -57,8 +58,7 @@ namespace TensorSharp.Models
                 // threw away the blocks the others had just read.
                 const int Readers = 16;
                 var handles = new Dictionary<string, Microsoft.Win32.SafeHandles.SafeFileHandle[]>();
-                using var buffers = new ThreadLocal<byte[]>(() => new byte[Block]);
-                int next = 0;
+                int next = -1;
                 try
                 {
                     foreach (var (path, _, _) in ranges)
@@ -69,11 +69,18 @@ namespace TensorSharp.Models
                             for (int i = 0; i < Readers; i++)
                                 pool[i] = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
                         }
-                    Parallel.ForEach(blocks, new ParallelOptions { MaxDegreeOfParallelism = Readers, CancellationToken = cancel }, block =>
+                    // On threads of their own (GgufFile.RunReaders): as pool work the blocked readers held the threads the
+                    // steps' parallel row reads need.
+                    GgufFile.RunReaders(Math.Min(Readers, blocks.Count), worker =>
                     {
-                        var handle = handles[block.Path][(Interlocked.Increment(ref next) & int.MaxValue) % Readers];
-                        RandomAccess.Read(handle, new Span<byte>(buffers.Value, 0, (int)block.Bytes), block.Offset);
+                        var buffer = new byte[Block];
+                        for (int i; (i = Interlocked.Increment(ref next)) < blocks.Count && !cancel.IsCancellationRequested;)
+                        {
+                            var block = blocks[i];
+                            RandomAccess.Read(handles[block.Path][worker % Readers], new Span<byte>(buffer, 0, (int)block.Bytes), block.Offset);
+                        }
                     });
+                    cancel.ThrowIfCancellationRequested();
                     Console.Error.WriteLine($"[{tag}] warmed {bytes / (double)(1L << 30):F1} GiB of {what} in {sw.Elapsed.TotalSeconds:F1}s");
                 }
                 catch (OperationCanceledException) { }

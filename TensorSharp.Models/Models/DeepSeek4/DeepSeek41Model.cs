@@ -29,6 +29,11 @@ namespace TensorSharp.Models
             : base(ggufPath, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree)
             => _requestedBackend = backend;
 
+        /// <summary>V4.1's executor keeps each request's complete state in its own native slot: the engine sizes its
+        /// zero-byte block pool for every running request's context and refuses a request longer than one slot
+        /// (InferenceEngine.UsesNativeSequenceSlots), declared here rather than recognised by the architecture's name.</summary>
+        public override bool UsesNativeSequenceSlots => true;
+
         /// <summary>
         /// ggml registry name the vision companion loads on. It must be the text
         /// executor's own backend: the encoder's output rows are handed straight
@@ -149,9 +154,9 @@ namespace TensorSharp.Models
             lock (NativeSync) { _visionQueue.Clear(); base.ResetKVCacheCore(); }
         }
 
-        List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(ModelMultimodalInjector injector,
+        List<int> IMultimodalPromptExpander.ExpandMultimodalPrompt(IMultimodalPromptContext context,
             List<ChatMessage> history, List<int> inputTokens)
-            => injector.ProcessDeepSeek41History(this, history, inputTokens);
+            => DeepSeek41MultimodalPrompt.ProcessDeepSeek41History(context, this, history, inputTokens);
 
         public override void Dispose()
         {
@@ -170,7 +175,7 @@ namespace TensorSharp.Models
 
     // Compact rows avoid an allocation proportional to text prompt length * hidden size.
     // The queue is consumed by exactly the next Forward call, including partial-image
-    // prefill chunks supplied by ModelMultimodalInjector.
+    // prefill chunks supplied by the multimodal injector.
     internal sealed class DeepSeek41VisionQueue
     {
         private readonly List<(float[] Values, int Rows, int Start)> _spans = new();

@@ -10,7 +10,7 @@
 | Vision encoder | [`Qwen35VisionEncoder`](../../TensorSharp.Models/Models/Qwen35/Qwen35VisionEncoder.cs) |
 | Image processor | [`Qwen35ImageProcessor`](../../TensorSharp.Models/Models/Qwen35/ImageProcessor.cs) |
 | Example models | Qwen3.5-9B (dense hybrid), Qwen3.5-35B-A3B / Qwen3.6-35B-A3B (MoE-family), Qwen3.6-27B / Qwen3.8-27B (dense); also [Bonsai2 27B](bonsai2.md) (PRISM PQ2_0 / PTQ1_0) |
-| Modalities | Text, image |
+| Modalities | Text, image, video (`video_url`, sampled into timed frame pairs; see § 4.6) |
 | Thinking mode | Yes (`<think> ... </think>`) |
 | Tool calling | Yes (`<tool_call>{...}</tool_call>`) |
 | Batched / paged forward | **Default ON** — `--no-continuous-batching` forces the per-sequence KV-swap path. Includes a per-slot GatedDeltaNet recurrent-state pool. See §11. |
@@ -131,6 +131,13 @@ most heavily optimized model in TensorSharp:
 
 All three GGUF arch keys (`qwen35`, `qwen35moe`, `qwen3next`) load through the
 same `Qwen35RuntimeModel` (§ 7); the MoE variants add routed experts to its FFN.
+
+`TS_QWEN35_CUDA_Q8_RECURRENT=1` enables load-time conversion of eligible
+BF16 GatedDeltaNet projections to Q8_0 on single-device `ggml_cuda` for
+`qwen35` and `qwen35moe`. The input projections convert together so the
+loader can pack their rows in one type. The setting is off by default and
+can change output tokens. PRISM checkpoints use their original projection
+formats.
 
 ## 2. Model architecture
 
@@ -324,7 +331,7 @@ multi-modal RoPE; when absent, plain NeoX RoPE is used.
 
 An image whose merged grid is H x W takes H*W rows of the KV cache but only
 max(H, W) rotary positions. The injector lays the prompt out the way HF and
-SGLang `get_rope_index` do (`ModelMultimodalInjector.LayoutQwenVLPrompt`):
+SGLang `get_rope_index` do (`QwenVLMultimodalPrompt.LayoutQwenVLPrompt`):
 the tokens of the span sit at `(base, base + h, base + w)`, and the text after
 it resumes at `base + max(H, W)`. Every token past that position table sits at
 
@@ -478,8 +485,67 @@ A SigLIP-style ViT with:
 - A multimodal projector (RMSNorm + Linear + GELU + Linear) to the LM hidden
   dim.
 
-On a GGML backend each block runs through two fused kernels
-(`FusedVisionAttention` and `FusedVisionMLP`); see § 8.
+On a GGML backend the whole tower, post-LN and merger run as one graph
+(`TSGgml_Qwen35VisionEncoderMergedBatchF32`): Q and K turn by ggml's vision rope straight from the QKV
+projection, bias adds broadcast, and several video pairs can share the graph (§ 4.6). `TS_QWEN_VISION_ROPE=tables`
+keeps the cos/sin-table rotation (`TSGgml_Qwen35VisionEncoderMergedF32`). The per-block fused kernels
+(`FusedVisionAttention` and `FusedVisionMLP`) are the fallback; see § 8.
+
+On CUDA, where the graph runs on TensorSharp's tensor-core vision attention, the tower keeps F16 copies of its linear
+weights and every linear is one cuBLASLt GEMM on F16 operands with F32 accumulation, with the bias, the tanh GELU and the
+residual add in the GEMM's epilogue (`tsg_linear_f16`); the up projection hands its GELU output to the down projection
+in F16. ggml's own `mul_mat` honours an F32-accumulation request for F16 weights only by widening them back to F32, so
+F16 weights alone were no faster. `TS_QWEN_VISION_F16=0` keeps F32 linears. A 2,880-patch Qwen3-VL frame pair took
+114 ms through the graph (167 ms with F32 linears, 231 ms with the table rotation and materialized bias rows), within
+1.8e-3 relative L2 of the managed CPU tower (1.7e-3 with F32 linears; the vision-embedding comparison gates at 3e-3).
+
+### 4.6 Video (`video_url`)
+
+The Qwen 3.5 / 3.6 / 3.8-27B projectors carry the tower's second temporal patch slice
+(`v.patch_embd.weight.1`), so the `qwen35` chat protocol samples OpenAI `video_url` parts into timed frames
+the way the Qwen3-VL processor does ([`QwenVideoFrames`](../../TensorSharp.Runtime/QwenVideoFrames.cs)):
+
+- frames at most 0.575 s apart share one temporal patch (a frame pair through the two conv slices), and an
+  odd last frame is paired with itself;
+- each pair is a `<t seconds><|vision_start|><|video_pad|>...<|vision_end|>` block whose M-RoPE positions
+  advance like an image's, so consecutive pairs carry increasing temporal coordinates;
+- the clip is resized as a whole against the processor's 25,165,824-pixel budget (`SmartResizeVideo`);
+- TensorSharp writes the sampled frame times as one line of text before the clip, which the Hugging Face
+  processor does not.
+
+`fps` / `max_frames` in the part (or `VIDEO_SAMPLE_FPS` / `VIDEO_MAX_FRAMES`) choose the frames; the
+processor's own rate is 2 frames per second. The pairs of a clip are encoded together
+(`Qwen35VisionEncoder.EncodeVideoPairs`): their frames are decoded in parallel and, on the GGML backends,
+the merged graph stacks up to `TS_QWEN_VISION_BATCH_PATCHES` (8,192) patches of pairs per call, with
+attention kept within each pair. Where OpenCvSharp's native library does not load (it is not shipped for every platform), frames
+are read through the `ffmpeg` / `ffprobe` executables
+([`FfmpegVideoDecoder`](../../TensorSharp.Models/Media/Desktop/FfmpegVideoDecoder.cs)).
+
+Loading the projector encodes one small blank frame pair on a GGML GPU backend (`WarmUp`, about 0.4 s), so
+the first clip does not pay the tower's one-time device setup (about 10 s on CUDA beside the language model).
+`TS_QWEN_VISION_WARMUP=0` skips it. Beside a language model that serves routed experts from the host (offloaded or
+tiered expert layers, such as Qwen 3.8 Flash Next on a 48 GB Mac) the tower does not warm up, and its device copies
+are dropped once a request's images and clips are encoded: kept resident, they took 1.4 GB from the memory the
+experts are read through, and after a long prompt four concurrent Flash Next requests decoded 49 tok/s in all
+instead of 67.
+
+A clip sent again (an OpenAI client resends the whole data URI with every follow-up question) reuses the frames the
+server already sampled from it: the last 16 clips are remembered by content, sampling and upload directory, and an
+entry whose files a cleanup removed is sampled anew. That saved about a second of frame extraction per follow-up on
+64-frame 1280 x 720 clips, and the tower's embedding cache then skips the encode as well.
+
+Measured on one CUDA GPU (`ggml_cuda`) against vLLM 0.32, with three security-camera clips of 20-37 s at 2 frames
+per second (64 frames, 11.9K-12.5K prompt tokens), one request at a time, temperature 0.7 / top_p 0.8 / top_k 20 and
+thinking off:
+
+| | Qwen3.6-35B-A3B UD-Q4_K_M | vLLM, NVIDIA NVFP4 | Qwen3.8-27B UD-IQ3_XXS | vLLM, NVFP4 + DFlash |
+|---|---|---|---|---|
+| First token, a clip not seen before | 7.2-8.4 s | 3.6-3.8 s | 17.5-20.4 s | 10.5-14.7 s |
+| First token, another question about the same clip | 3.7-4.2 s | 1.9-2.6 s | 14.1-15.3 s | 7.5-8.1 s |
+| Decode after the video prompt | 60-66 tok/s | 71-75 tok/s | 21 tok/s | 27-33 tok/s |
+
+On 15 short questions about the clips, checked against answers written from the frames beforehand, TensorSharp
+answered 12 right on Qwen3.6 and 13 on Qwen3.8, vLLM 13 on each.
 
 ## 5. Parameters and settings
 
@@ -628,6 +694,12 @@ Measured on an M5 Pro (48 GB), Qwen3.8-27B GGUF with the DFlash2 Q4_K_M drafter 
 a 2.3K-token prompt and 512-token answers; speculative numbers are the second request of one
 process (kernels compiled).
 
+- **Routed experts of the UD IQ2_XXS MoE quants.** Qwen3.6-35B-A3B UD-IQ2_XXS keeps its gate/up experts in IQ2_XXS and
+  its down experts in IQ2_S (37 layers) and IQ3_S (3), and MLX had a batched routed-expert kernel for IQ2_XXS only: every
+  decode layer read its router logits back to route on the host and ran its 8 down products one at a time. The batched
+  kernels now cover all three formats (`MlxNative.IQuantMoeMatmulBatched`, the per-weight kernel's dot at the chosen
+  expert's offset: each route's bits are its expert's own product), and the IQ2_XXS gate/up product fuses the SiLU on the
+  same layout: decode 38.1 -> 86.0 tok/s (ggml_metal 86.9, llama.cpp 85.5), the 6-prompt quality set unchanged.
 - **Low-bit types on the device.** Unsloth's UD-IQ3_XXS keeps 1.2 GB of its 10.9 GB in Q2_K, Q3_K,
   IQ2_XS, IQ1_S and IQ1_M, which had no MLX kernels and ran on the CPU managed-dequant path. They
   now have device kernels (`MlxLowBitQuantKernels.cs`, the dequant arithmetic of
@@ -736,6 +808,26 @@ prefix). Drafters:
 Speculation runs on one device, under `--tp` (per-rank graphs) and across a multi-node pipeline (the
 driver runs the last stage and drafts there). `--spec-draft` caps the drafts a step takes, and the
 engine's governor parks speculation while it does not pay.
+
+## 12a. Text LoRA adapters
+
+`qwen35` and `qwen35moe` checkpoints (Qwen 3.5, 3.6 and 3.8) take text LoRA adapters (`--loras-dir`, `/v1/loras`, a
+request's `lora`) on one device with the cpu, ggml_cpu, ggml_cuda or cuda backend, and refuse them under `--tp` or
+`--layer-split`. The adapted weights:
+- the full-attention layers' `attn_q` (the queries and their gates), `attn_k` and `attn_v` (fused into `attn_qkv` at
+  load) and `attn_output`
+- every dense FFN's `ffn_gate` and `ffn_up` (fused into `ffn_gate_up` at load) and `ffn_down`
+- an untied LM head (`output`)
+
+An adapter on a Gated DeltaNet layer's projections (its packed in-projection runs as row blocks), on the experts or on
+anything else is refused with a 400 that names the modules. The deltas are applied inside the step's graph
+(`AppliesTextLoraInGraphs`): a dense FFN that an adapter adapts runs as its products, not as the `SwigluFfn` region
+whose kernel reads the weights itself. An adapter's decode steps run its own kept step again without a trace, as base
+steps do, and the forward audit throws if a planned weight was skipped. Speculation is off for adapter steps, so an
+adapter request decodes a token a step. This is validated on synthetic models against a merged-weights twin
+(`TextLoraModelParityTests` on cpu, ggml_cuda and cuda, F32 and BF16 weights; `TextLoraPlanTests`), and Hugging Face's
+OpenCode harness adapter for Qwen3.8-27B (rank 32 on the attention layers' q/k/v/o and every layer's gate/up/down) loads
+on the NVFP4 checkpoint. Details: [design doc](../design/logprobs-lora-moe-runtime-features.md) §2.2.
 
 ## 13. Output parser and chat template
 

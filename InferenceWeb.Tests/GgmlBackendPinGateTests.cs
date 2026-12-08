@@ -58,7 +58,6 @@ public sealed class GgmlBackendPinGateTests
             (nameof(DeepSeekNativeRetentionFixtureTests), nameof(DeepSeekNativeRetentionFixtureTests.RetainedNativeHolderPreservesContinuation_AndOutlivesANewPrimaryWhileMemoryAllows), BackendType.GgmlCpu),
             (nameof(DeepSeek41DsparkIntegrationTests), nameof(DeepSeek41DsparkIntegrationTests.CpuAttachedBlockHead_EngagesAndPreservesSixteenGreedyTokens), BackendType.GgmlCpu),
             (nameof(DeepSeek41DsparkIntegrationTests), nameof(DeepSeek41DsparkIntegrationTests.VerifyRewindAndTwoSlots_PreserveAcceptedPrefixAndUnrelatedContinuation), BackendType.GgmlCpu),
-            (nameof(Gemma4CacheResidencyTests), nameof(Gemma4CacheResidencyTests.InitializeResidentCache_DoesNotRestorePreviousDeviceContents), BackendType.GgmlCuda),
             // Weight-free tests that build ggml-cpu themselves ([GgmlFact]/[GgmlTheory]).
             (nameof(GgmlCopyDtypeTests), nameof(GgmlCopyDtypeTests.Copy_Float16_ContiguousTensors_RoundTripsExactBits), BackendType.GgmlCpu),
             (nameof(GgmlCopyDtypeTests), nameof(GgmlCopyDtypeTests.Copy_Float16_NarrowedKvCacheLayout_PreservesEachHeadIndependently), BackendType.GgmlCpu),
@@ -85,8 +84,6 @@ public sealed class GgmlBackendPinGateTests
             (nameof(GlmTruncateRefusalTests), nameof(GlmTruncateRefusalTests.Glm5Next_NativeRefusesAMidSequenceRewind_AndTheTrunkIsUntouched), BackendType.GgmlCpu),
             (nameof(GlmTruncateRefusalTests), nameof(GlmTruncateRefusalTests.Glm5Next_RewindToTheHeadOrToZero_IsStillAccepted), BackendType.GgmlCpu),
             (nameof(GlmTruncateRefusalTests), nameof(GlmTruncateRefusalTests.Glm_VoidTruncate_ThrowsOnARefusal_InsteadOfReturningWithAStaleHead), BackendType.GgmlCpu),
-            (nameof(NemotronConvTests), nameof(NemotronConvTests.NativeMamba2Prefill_MatchesManagedReferenceOnCpu), BackendType.GgmlCpu),
-            (nameof(NemotronConvTests), nameof(NemotronConvTests.NativeMamba2Decode_PersistentStateMatchesManagedReferenceOnCpu), BackendType.GgmlCpu),
             (nameof(NemotronAudioEncoderTests), nameof(NemotronAudioEncoderTests.OfficialParakeetAndProjection_AllRowsMatch_GgmlCpu), BackendType.GgmlCpu),
             (nameof(KvStateFingerprintNonEmptyTests), nameof(KvStateFingerprintNonEmptyTests.Glm_SyntheticCheckpoints_ReportDistinctNonEmptyFingerprints), BackendType.GgmlCpu),
         };

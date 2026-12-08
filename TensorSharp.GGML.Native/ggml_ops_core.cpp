@@ -15,6 +15,10 @@
 #include "bonsai_quant.h"
 #include "ggml_ops_graph_optimize.h"
 #include "ggml_ops_cuda_launch_policy.h"
+#include "tsg_cuda_resident_copy.h"
+#if defined(TSG_GGML_USE_METAL)
+#include "tsg_metal_w8a8.h"
+#endif
 
 #if defined(TSG_GGML_USE_METAL)
 #include "ggml-backend-impl.h"
@@ -1304,7 +1308,6 @@ namespace tsg
         if (data == nullptr)
             return false;
 
-        qwen_image21_invalidate_weight(data);
         // ggml-cpu's repacked copy (graphs bound to it keep theirs; the next graph repacks the new bytes).
         cpu_repack_forget(data);
 
@@ -1313,6 +1316,7 @@ namespace tsg
             auto it = g_preloaded_buffer_cache.find(data);
             if (it != g_preloaded_buffer_cache.end())
             {
+                tsg::note_device_copy_freeing(it->second.buffer);
                 ggml_backend_buffer_free(it->second.buffer);
                 g_preloaded_buffer_cache.erase(it);
                 note_cached_buffer_released(data);
@@ -1398,28 +1402,6 @@ namespace tsg
         return true;
     }
 
-    // Probe-only lookup: an EXISTING DeviceCopy-mode cached buffer for `data`
-    // covering exactly `bytes`. Never allocates, uploads, or evicts — callers
-    // that only want to READ the current resident bytes (the qwen4exp arena join)
-    // use this so probing absent entries cannot create device copies.
-    bool try_peek_cached_device_copy(const void* data, std::size_t bytes,
-                                     ggml_backend_buffer_t& out_buffer, void*& out_addr)
-    {
-        out_buffer = nullptr;
-        out_addr = nullptr;
-        if (data == nullptr || bytes == 0)
-            return false;
-        std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
-        auto it = g_host_buffer_cache.find(const_cast<void*>(data));
-        if (it == g_host_buffer_cache.end() ||
-            it->second.mode != CachedBufferMode::DeviceCopy ||
-            it->second.bytes != bytes)
-            return false;
-        out_buffer = it->second.buffer;
-        out_addr = cached_buffer_addr(it->second);
-        return out_addr != nullptr;
-    }
-
     bool try_get_cacheable_tensor_buffer(
         ggml_backend_t backend, ggml_backend_dev_t dev,
         ggml_tensor* tensor, void* data, std::size_t bytes,
@@ -1475,6 +1457,7 @@ namespace tsg
                         it->second.bytes, it->second.buffer_size, bytes, required_size);
                     std::fflush(stderr);
                 }
+                tsg::note_device_copy_freeing(it->second.buffer);
                 ggml_backend_buffer_free(it->second.buffer);
                 g_preloaded_buffer_cache.erase(it);
                 note_cached_buffer_released(data);
@@ -1796,6 +1779,28 @@ namespace tsg
                 slot.last_logged_size = 0;
             }
         }
+    }
+
+    // Frees the MoE-offload streaming graphs' allocators (alloc_graph_moe_stream_gallocr) between steps, when a step or a
+    // new request's slot needs their memory; the next streamed prompt span grows one again. Their arena holds a whole
+    // layer's streamed expert stacks beside the span's intermediates (the stacks are graph outputs, never overlapped) and
+    // outlived the prompt: Qwen4-35B-A3B UD-Q4_K_XL with 9 host-served layers on a 24 GB A5000 had 17 MB free after a
+    // 16K-token prompt, and eight new requests' first decode step failed. Returns the bytes freed.
+    long long release_moe_stream_gallocr()
+    {
+        long long bytes = 0;
+        for (int r = 0; r < TSG_MAX_DEVICES; ++r)
+        {
+            auto& slot = g_moe_stream_gallocr_slots[r];
+            std::lock_guard<std::mutex> lock(slot.mutex);
+            if (slot.gallocr == nullptr) continue;
+            bytes += static_cast<long long>(ggml_gallocr_get_buffer_size(slot.gallocr, 0));
+            ggml_gallocr_free(slot.gallocr);
+            slot.gallocr = nullptr;
+            slot.backend = nullptr;
+            slot.last_logged_size = 0;
+        }
+        return bytes;
     }
 
     // Allocate `graph`'s intermediates into a persistent, reused gallocr (grown on
@@ -2814,6 +2819,11 @@ namespace tsg
                                    int stride, int pad,
                                    float* dst, int OW, int OH);
     extern "C" void tsg_mps_conv2d_release(void);
+    extern "C" bool tsg_mps_conv2d_tensors(ggml_backend_t backend, const ggml_tensor* kern, const ggml_tensor* act,
+                                           ggml_tensor* dst, int stride, int pad);
+    extern "C" bool tsg_mps_conv2d_tensors_queued(ggml_backend_t backend, const ggml_tensor* kern, const ggml_tensor* act,
+                                                  ggml_tensor* dst, int stride, int pad);
+    extern "C" bool tsg_mps_conv2d_queued_finish(void);
     #endif
 
     #if defined(TSG_HAVE_CUDNN)
@@ -2936,6 +2946,9 @@ namespace tsg
     #if defined(TSG_GGML_USE_METAL)
         if (backend_is_metal())
         {
+            // The operands where ggml-metal holds them (no host staging); TS_MPS_CONV_STAGED=1 stages them as before.
+            static const bool staged = []{ const char* e = std::getenv("TS_MPS_CONV_STAGED"); return e != nullptr && e[0] == '1'; }();
+            if (!staged && tsg_mps_conv2d_tensors(g_backend, kern, act, node, s0, p0)) return true;
             std::vector<std::uint8_t> kbuf((std::size_t) ggml_nbytes(kern));
             std::vector<float> ah((std::size_t) ggml_nelements(act));
             std::vector<float> oh((std::size_t) ggml_nelements(node));
@@ -2959,8 +2972,70 @@ namespace tsg
     // left to ggml. Running node ranges through ggml_graph_view is the same
     // mechanism graph_compute_profiled uses, so it is safe against gallocr's
     // buffer reuse.
-    ggml_status graph_compute_fast_conv(ggml_cgraph* graph, const char* tag)
+    // -1: TS_MPS_CONV_QUEUED decides (the default, queued unless it is 0); 0 / 1: TSGgml_FastConvQueuedOverride (tests).
+    std::atomic<int> g_fast_conv_queued_override{-1};
+
+    ggml_status graph_compute_fast_conv(ggml_cgraph* graph, const char* tag, bool queued)
     {
+    #if defined(TSG_GGML_USE_METAL)
+        // Queued on ggml_metal: the stretches submitted without a wait and each convolution encoded on ggml-metal's own
+        // queue behind them (tsg_mps_conv2d_tensors_queued), the graph waited for once at its end, so the device does not
+        // idle while the host encodes the next stretch or convolution: MiniMax-H3-Image's sticker edit, 201 encoder tiles of
+        // 34 convolutions each, 17.9 -> 15.4 s on an M5 Pro, the same bytes. Unprofiled runs only; TS_MPS_CONV_QUEUED=0
+        // keeps the synchronous loop.
+        static const bool queuedOff = [] {
+            const char* e = std::getenv("TS_MPS_CONV_QUEUED");
+            return e != nullptr && e[0] == '0';
+        }();
+        const int forced = g_fast_conv_queued_override.load(std::memory_order_acquire);
+        if (forced >= 0) queued = queued && forced == 1;
+        else queued = queued && !queuedOff;
+        if (queued && backend_is_metal() && !graph_node_profile_enabled())
+        {
+            const int n = ggml_graph_n_nodes(graph);
+            auto stretch = [&](int a, int b) {
+                ggml_cgraph view = ggml_graph_view(graph, a, b);
+                const std::uint64_t before = g_ggml_error_count.load(std::memory_order_acquire);
+                const ggml_status st = ggml_backend_graph_compute_async(g_backend, &view);
+                if (g_ggml_error_count.load(std::memory_order_acquire) != before)
+                    g_backend_compute_failed.store(true, std::memory_order_release);
+                return st;
+            };
+            int from = 0;
+            ggml_status status = GGML_STATUS_SUCCESS;
+            for (int i = 0; i < n && status == GGML_STATUS_SUCCESS; i++)
+            {
+                ggml_tensor* node = ggml_graph_node(graph, i);
+                if (node->op != GGML_OP_CONV_2D) continue;
+                if (i > from) status = stretch(from, i);
+                if (status != GGML_STATUS_SUCCESS) break;
+                const int32_t* op = (const int32_t*) node->op_params;
+                const ggml_tensor* kern = node->src[0];
+                const ggml_tensor* act = node->src[1];
+                // run_conv_fast's shapes: F16/F32 kernel, F32 activation and result, all contiguous, square stride and pad.
+                const bool takes = kern != nullptr && act != nullptr && (kern->type == GGML_TYPE_F16 || kern->type == GGML_TYPE_F32)
+                    && act->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && ggml_is_contiguous(kern)
+                    && ggml_is_contiguous(act) && ggml_is_contiguous(node) && op[0] == op[1] && op[2] == op[3] && op[4] == 1
+                    && op[5] == 1 && act->ne[2] == kern->ne[2] && node->ne[2] == kern->ne[3] && node->ne[3] == act->ne[3];
+                if (!takes || !tsg_mps_conv2d_tensors_queued(g_backend, node->src[0], node->src[1], node, op[0], op[2]))
+                {
+                    // Not one the queued path takes: synchronize and run it as the synchronous loop does.
+                    tsg::sync_backend(g_backend);
+                    if (!tsg_mps_conv2d_queued_finish()) { status = GGML_STATUS_FAILED; break; }
+                    if (!run_conv_fast(node))
+                    {
+                        ggml_cgraph one = ggml_graph_view(graph, i, i + 1);
+                        status = tsg::compute_graph(g_backend, &one);
+                    }
+                }
+                from = i + 1;
+            }
+            if (status == GGML_STATUS_SUCCESS && from < n) status = stretch(from, n);
+            tsg::sync_backend(g_backend);
+            if (!tsg_mps_conv2d_queued_finish() && status == GGML_STATUS_SUCCESS) status = GGML_STATUS_FAILED;
+            return status;
+        }
+    #endif
         const int n = ggml_graph_n_nodes(graph);
         // TS_GGML_NODE_PROFILE also covers this path: it does not go through
         // graph_compute_profiled (the convolutions are executed outside the graph),
@@ -3028,6 +3103,17 @@ namespace tsg
         ggml_status compute_split(ggml_backend_t backend, ggml_cgraph* graph, const NodeOffload& off)
         {
             const int n = ggml_graph_n_nodes(graph);
+            // A queued offload (NodeOffload::queued): every stretch is submitted without a wait and the node's own work is
+            // queued behind it; the caller synchronizes at the end.
+            auto stretch = [&](int a, int b) {
+                ggml_cgraph view = ggml_graph_view(graph, a, b);
+                if (!off.queued) return tsg::compute_graph(backend, &view);
+                const std::uint64_t before = g_ggml_error_count.load(std::memory_order_acquire);
+                const ggml_status st = ggml_backend_graph_compute_async(backend, &view);
+                if (g_ggml_error_count.load(std::memory_order_acquire) != before)
+                    g_backend_compute_failed.store(true, std::memory_order_release);
+                return st;
+            };
             int from = 0;
             for (int i = 0; i < n; i++)
             {
@@ -3035,26 +3121,23 @@ namespace tsg
                 if (!off.wants(node, off.ctx)) continue;
                 if (i > from)
                 {
-                    ggml_cgraph view = ggml_graph_view(graph, from, i);
-                    const ggml_status st = tsg::compute_graph(backend, &view);
+                    const ggml_status st = stretch(from, i);
                     if (st != GGML_STATUS_SUCCESS) return st;
                 }
-                tsg::sync_backend(backend);
+                if (!off.queued) tsg::sync_backend(backend);
                 if (!off.run(node, off.ctx))
                 {
                     // A declined node ggml has no kernel for (the caller's own fused
                     // GGML_OP_CUSTOM nodes) fails the graph rather than reaching ggml.
                     if (node->op == GGML_OP_CUSTOM) return GGML_STATUS_FAILED;
-                    ggml_cgraph one = ggml_graph_view(graph, i, i + 1);
-                    const ggml_status st = tsg::compute_graph(backend, &one);
+                    const ggml_status st = stretch(i, i + 1);
                     if (st != GGML_STATUS_SUCCESS) return st;
                 }
                 from = i + 1;
             }
             if (from < n)
             {
-                ggml_cgraph view = ggml_graph_view(graph, from, n);
-                const ggml_status st = tsg::compute_graph(backend, &view);
+                const ggml_status st = stretch(from, n);
                 if (st != GGML_STATUS_SUCCESS) return st;
             }
             return GGML_STATUS_SUCCESS;
@@ -3400,69 +3483,33 @@ TSG_EXPORT void TSGgml_AlignedFree(void* ptr)
 #endif
 }
 
-// Defined in ggml_ops_wan.cpp; drops the persistent Wan DiT graphs whose resident
-// weights live in the caches cleared below.
-extern "C" void TSGgml_WanResetForwardCache();
-
 // Tensor-parallel graphs held across calls, defined in their own kernels.
 // TSGgml_Shutdown releases them while the backends are still alive.
 extern "C" void TSGgml_GraphReleaseDeviceIo();
-extern "C" void TSGgml_Gemma4ReleaseVerifyTpGraphs();
 extern "C" void TSGgml_Qwen35GdnDropTpGraphs();
 extern "C" void TSGgml_ReleaseFusedFfnTpGraphs();
-extern "C" void TSGgml_ReleaseFusedMatmulAddTpGraphs();
-extern "C" void TSGgml_Gemma4MoEReleaseVerifyTpGraphs();
-extern "C" void TSGgml_Gemma4MoEResetDecodeCache();
-extern "C" void TSGgml_Gemma4ResetDecodeCache();
-extern "C" void TSGgml_Gemma4ResetBatchedDecodeCache();
-extern "C" void TSGgml_Gemma4ResetMoEBatchedDecodeCache();
-extern "C" void TSGgml_GptOssResetDecodeCache();
-extern "C" void TSGgml_GptOssResetBatchedDecodeCache();
-extern "C" void TSGgml_GptOssInvalidateKvCache(const void* kCacheData, const void* vCacheData);
 extern "C" void TSGgml_DFlashResetCaches();
-extern "C" void TSGgml_QwenImage21ResetForwardCache();
-extern "C" void TSGgml_QwenImage21ReleasePrefixCaches();
-extern "C" void TSGgml_WanResetForwardCache();
-extern "C" void TSGgml_NemotronMamba2PrefillClear();
-extern "C" void TSGgml_NemotronMamba2DecodeClear(std::uint64_t model_key);
 
 // The graph caches every family keeps by shape or by host address (persistent decode and draft graphs, prefill and
 // paged-attention sessions, per-rank graphs, vendor library workspaces, the Q4_K GEMM's derived weights): dropped when a
 // model releases its memory, so none replays over a device copy that went with it or that a later model's bytes now
-// occupy. None holds state a live model needs: each rebuilds on its next call (the Mamba2 decode graphs, which carry a
-// live model's recurrent state, are each model's own to clear).
+// occupy. None holds state a live model needs: each rebuilds on its next call.
 TSG_EXPORT void TSGgml_ResetSharedGraphCaches()
 {
     host_read_barrier();
-    TSGgml_QwenImage21ResetForwardCache();
-    // Stored Qwen-Image-2.1 prefix K/V are device memory too; a request that
-    // still wants them stores them again on its next step.
-    TSGgml_QwenImage21ReleasePrefixCaches();
-    // The slot-stable arena pools bind resident weight buffers this wipe is
-    // about to free; their captured graphs must not survive it.
-    TSGgml_GptOssResetBatchedDecodeCache();
-    // Drop any persistent whole-model graphs first: they bind weights resident by
-    // GGUF pointer (shared via these caches), so freeing the caches below would leave
-    // their captured graphs pointing at freed device memory.
-    TSGgml_WanResetForwardCache();
-    // The same holds for the persistent graphs TSGgml_InvalidateHostBuffer drops when
+    // Drop the persistent graphs first: they bind weights resident by host pointer (shared via
+    // these caches), so freeing the caches below would leave them pointing at freed device
+    // memory. The persistent graphs TSGgml_InvalidateHostBuffer drops when
     // it frees ONE device copy; this wipe frees all of them. They used to survive a
     // model unload until TSGgml_Shutdown. Their keys are raw host addresses (DFlash:
     // drafter weight + ring row, Gemma 4: norm weight + KV), so a model
     // loaded afterwards whose allocations landed on the old addresses replayed a graph
     // bound to freed MTLBuffers. Each rebuilds on its next call.
     TSGgml_DFlashResetCaches();
-    TSGgml_Gemma4ResetDecodeCache();
-    TSGgml_Gemma4ResetBatchedDecodeCache();
-    TSGgml_Gemma4ResetMoEBatchedDecodeCache();
-    TSGgml_Gemma4MoEResetDecodeCache();
-    TSGgml_GptOssResetDecodeCache();
     // Per-shape graphs that hold no state between calls, so another live model
     // simply rebuilds its own. Nothing else released them before thread or
     // process teardown, where freeing a CUDA buffer aborts on Windows (see
-    // ThreadCacheRegistry in ggml_ops_internal.h). The Mamba2 decode graphs
-    // carry a live model's recurrent state; each model clears its own on Dispose.
-    TSGgml_NemotronMamba2PrefillClear();
+    // ThreadCacheRegistry in ggml_ops_internal.h).
     tsg::free_prefill_attn_sessions();
     tsg::free_paged_attn_sessions();
     TSGgml_Qwen35GdnDropTpGraphs();
@@ -3506,7 +3553,10 @@ TSG_EXPORT void TSGgml_ClearHostBufferCache()
         {
             std::lock_guard<std::mutex> lock(g_preloaded_buffer_cache_mutex);
             for (auto& [ptr, cached] : g_preloaded_buffer_cache)
+            {
+                tsg::note_device_copy_freeing(cached.buffer);
                 ggml_backend_buffer_free(cached.buffer);
+            }
             g_preloaded_buffer_cache.clear();
         }
 
@@ -3553,9 +3603,6 @@ static std::recursive_mutex g_teardown_mutex;
 TSG_EXPORT void TSGgml_Shutdown()
 {
     std::lock_guard<std::recursive_mutex> teardown(g_teardown_mutex);
-    TSGgml_QwenImage21ResetForwardCache();
-    // Prefix K/V buffers belong to the backends about to be freed.
-    TSGgml_QwenImage21ReleasePrefixCaches();
     // Tear the TP communicator down first: it holds NCCL communicators and
     // pinned staging buffers that reference every rank's backend.
     tp_comm_free();
@@ -3568,7 +3615,10 @@ TSG_EXPORT void TSGgml_Shutdown()
         {
             std::lock_guard<std::mutex> lock(g_preloaded_buffer_cache_mutex);
             for (auto& [ptr, cached] : g_preloaded_buffer_cache)
+            {
+                tsg::note_device_copy_freeing(cached.buffer);
                 ggml_backend_buffer_free(cached.buffer);
+            }
             g_preloaded_buffer_cache.clear();
         }
 
@@ -3598,36 +3648,18 @@ TSG_EXPORT void TSGgml_Shutdown()
     // persistent per-rank decode graphs. They own backend buffers, and letting
     // static destructors free them after the CUDA driver has shut down aborts
     // the process ("CUDA error: driver shutting down").
-    TSGgml_Gemma4ReleaseVerifyTpGraphs();
     TSGgml_Qwen35GdnDropTpGraphs();
     TSGgml_ReleaseFusedFfnTpGraphs();
-    TSGgml_ReleaseFusedMatmulAddTpGraphs();
-    TSGgml_Gemma4MoEReleaseVerifyTpGraphs();
-    TSGgml_Gemma4MoEResetDecodeCache();
-    TSGgml_Gemma4ResetDecodeCache();
-    TSGgml_Gemma4ResetBatchedDecodeCache();
-    TSGgml_Gemma4ResetMoEBatchedDecodeCache();
-    // GPT-OSS keeps per-layer device-resident K/V windows (tsg_gptoss::kv_*)
-    // alive for the whole session; nothing else drops them, so on Metal their
-    // MTLBuffers were still registered in the device residency set when the
-    // ggml_metal_device static destructor ran, tripping
-    // GGML_ASSERT([rsets->data count] == 0) and aborting the process at exit
-    // (SIGABRT / exit code 134) after a perfectly good generation. Passing
-    // (null, null) drops every window.
-    TSGgml_GptOssResetDecodeCache();
-    TSGgml_GptOssResetBatchedDecodeCache();
-    TSGgml_GptOssInvalidateKvCache(nullptr, nullptr);
-    // Same contract for the other whole-model graph caches: each parks a ggml
-    // context + backend buffer that must be released before the backend is.
+    // The whole-model graph caches: each parks a ggml context + backend buffer that must be released before the
+    // backend is.
     TSGgml_DFlashResetCaches();
-    TSGgml_WanResetForwardCache();
-    TSGgml_NemotronMamba2PrefillClear();
-    TSGgml_NemotronMamba2DecodeClear(0);
 #if defined(TSG_GGML_USE_METAL)
     // MPS owns a separate command queue, staging buffers and compiled graphs.
     // Its release function waits for its mutex-protected synchronous invocation
     // before dropping them, independently of ggml's backend buffers.
     tsg_mps_conv2d_release();
+    // The int8 products' kept weight rows and scratch (--diffusion-products int8, tsg_metal_w8a8.h).
+    tsg::metal_wide_int8_release();
 #endif
 #if defined(TSG_HAVE_CUDNN)
     // cuDNN owns a device handle and scratch independently of ggml. Release
@@ -3758,7 +3790,6 @@ TSG_EXPORT void TSGgml_ReleaseReuseComputeBuffers()
     // it gets round to it - long after the free returned. The barrier is two
     // atomic loads and no write when nothing was deferred.
     host_read_barrier();
-    TSGgml_QwenImage21ResetForwardCache();
     free_reuse_compute_buffer();
     free_reuse_gallocr();
     // MiniMax-H3's CUDA attention and projection scratch (~3 GB at 20k tokens) is
@@ -3773,6 +3804,8 @@ TSG_EXPORT void TSGgml_ReleaseReuseComputeBuffers()
     // Explicit phase/model scratch release also returns the vendor convolution
     // staging allocations; preserve reuse within a VAE encode/decode phase.
     tsg_mps_conv2d_release();
+    // The int8 products' kept weight rows and scratch (--diffusion-products int8, tsg_metal_w8a8.h).
+    tsg::metal_wide_int8_release();
 #endif
 }
 
@@ -3950,7 +3983,15 @@ namespace
                 // ggml reports system memory for unified-memory devices and when
                 // GGML_CUDA_ENABLE_UNIFIED_MEMORY is set; a virtual device id
                 // ("<bus id>-vN") shares its GPU. Leave all of those to ggml.
-                if (props.type == GGML_BACKEND_DEVICE_TYPE_GPU && props.device_id != nullptr
+                // On Windows ggml has no such report: an integrated device gets the same
+                // cudaMemGetInfo reading a discrete one does, system memory counted in,
+                // so it is corrected by its adapter's own memory below as well.
+#if defined(_WIN32)
+                const bool measured = props.type == GGML_BACKEND_DEVICE_TYPE_GPU || props.type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+#else
+                const bool measured = props.type == GGML_BACKEND_DEVICE_TYPE_GPU;
+#endif
+                if (measured && props.device_id != nullptr
                     && std::strstr(props.device_id, "-v") == nullptr
                     && std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") == nullptr
                     && cudaDeviceGetByPCIBusId(&resolved, props.device_id) != cudaSuccess)
@@ -4021,62 +4062,19 @@ TSG_EXPORT int TSGgml_DeviceMemoryInfo(int64_t* free_bytes, int64_t* total_bytes
     return 1;
 }
 
-namespace tsg_graphtp
-{
-    void on_drop(void* ptr);
-    void on_drop_ranges(const tsg::HostRanges& ranges);
-    bool sync_to_host(void* ptr, std::size_t size);
-}
 
 TSG_EXPORT void TSGgml_InvalidateHostBuffer(void* ptr)
 {
     // The same host pointer can be resident on several ranks (a replicated
     // weight, or an activation the TP forward round-robins); drop all of them.
-    bool freedDeviceCopy = false;
     for (int r = 0; r < tsg::g_device_count.load(std::memory_order_acquire); ++r)
     {
         tsg::ScopedRank rank(r);
-        freedDeviceCopy |= invalidate_cached_buffer(ptr);
+        invalidate_cached_buffer(ptr);
     }
 
-    // The GPT-OSS attention kernel keeps its own device-resident copy of the KV
-    // cache keyed by the same host pointer. Every caller that invalidates a
-    // tensor's device copy (KV truncate, snapshot inject, cache reset) means
-    // "the host bytes changed underneath you", which is exactly when that copy
-    // has to go too — hooking it here keeps the two caches from disagreeing
-    // without every call site having to know about both.
-    TSGgml_GptOssInvalidateKvCache(ptr, nullptr);
-
-    tsg_graphtp::on_drop(ptr);
     tsg::moe_hot_tier_on_drop(ptr);
     tsg::host_expert_io_on_drop(ptr);
-
-    // Same argument, one level up: the persistent whole-model graphs bake the
-    // buffer we just freed into their nodes, so replaying one after this point is
-    // a use-after-free. ggml-vulkan catches it as
-    // "GGML_ASSERT(buffer != nullptr)" inside ggml_vk_tensor_subbuffer (the freed
-    // ggml_backend_vk_buffer_context reads back a null dev_buffer) and aborts;
-    // ggml-cuda reads the stale allocation instead and silently computes on
-    // freed memory. Reproduced by any multi-turn chat: turn 2 truncates the KV
-    // cache, which invalidates its host buffers, and the very next decode
-    // replays the turn-1 graph.
-    //
-    // Gated on freedDeviceCopy: hot paths call this for pointers that have no
-    // device copy at all (Qwen3.5's gated-delta-net invalidates its conv/delta
-    // state every decode step), and dropping every graph there would rebuild the
-    // whole model graph per token — measured -13% to -48% decode before this
-    // guard. When a buffer really was freed, invalidation happens at most once per
-    // turn (KV truncate / reset / snapshot inject) and each cache simply rebuilds
-    // on its next call.
-    if (!freedDeviceCopy)
-        return;
-
-    TSGgml_Gemma4ResetDecodeCache();
-    TSGgml_Gemma4ResetBatchedDecodeCache();
-    TSGgml_Gemma4ResetMoEBatchedDecodeCache();
-    TSGgml_Gemma4MoEResetDecodeCache();
-    TSGgml_GptOssResetDecodeCache();
-    TSGgml_GptOssResetBatchedDecodeCache();
 }
 
 
@@ -4140,10 +4138,8 @@ TSG_EXPORT int TSGgml_ReleaseHostRanges(const void* const* bases, const std::uin
         }
 
         tsg::cpu_repack_forget_ranges(ranges.spans);
-        tsg_graphtp::on_drop_ranges(ranges);
         tsg::moe_hot_tier_drop_ranges(ranges);
         for (const auto& span : ranges.spans) tsg::host_expert_io_on_drop(reinterpret_cast<const void*>(span.first));
-        tsg::qwen_image21_invalidate_ranges(ranges);
         tsg::host_pin_release_ranges(ranges.spans);
         clear_last_error();
         return dropped;
@@ -4159,7 +4155,7 @@ TSG_EXPORT int TSGgml_SyncHostBuffer(void* ptr, size_t size)
 {
     // Queued work (an overlapped graph step, Metal's lazy sync) may still write what this downloads.
     host_read_barrier();
-    bool any = tsg_graphtp::sync_to_host(ptr, size);
+    bool any = false;
     for (int r = 0; r < tsg::g_device_count.load(std::memory_order_acquire); ++r)
     {
         tsg::ScopedRank rank(r);
@@ -4428,6 +4424,188 @@ TSG_EXPORT int TSGgml_UploadHostBufferRanges(void* ptr, const std::int64_t* offs
     }
     set_last_error("Failed to upload a range of host memory into a cached GGML device buffer.");
     return 0;
+}
+
+// A recycled slot keeps its graph-bound addresses. Clear the existing mirrors, including
+// independently bound state views, without uploading their host zeros or replacing buffers.
+// The caller also resets the host bytes; a missing mirror will bind from those bytes later.
+TSG_EXPORT int TSGgml_ZeroCachedCudaCopies(void* const* keys, const std::int64_t* lengths, int count)
+{
+#if defined(TSG_GGML_USE_CUDA) && defined(GGML_USE_CUDA)
+    if (keys == nullptr || lengths == nullptr || count <= 0 || g_backend == nullptr
+        || tsg::g_device_count.load(std::memory_order_acquire) != 1 || !ggml_backend_is_cuda(g_backend))
+        return 0;
+    try
+    {
+        tsg::host_read_barrier();
+        ggml_backend_buffer_type_t type = ggml_backend_get_default_buffer_type(g_backend);
+        std::vector<std::pair<void*, std::size_t>> ranges;
+        ranges.reserve(static_cast<std::size_t>(count));
+        std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+        for (int i = 0; i < count; ++i)
+        {
+            if (keys[i] == nullptr || lengths[i] <= 0)
+                return 0;
+            auto it = g_host_buffer_cache.find(keys[i]);
+            if (it == g_host_buffer_cache.end())
+                continue;
+            const auto& entry = it->second;
+            const auto bytes = static_cast<std::uint64_t>(lengths[i]);
+            if (entry.mode != tsg::CachedBufferMode::DeviceCopy || entry.buffer == nullptr
+                || bytes > entry.bytes || ggml_backend_buffer_get_type(entry.buffer) != type)
+                return 0;
+            const std::size_t size = ggml_backend_buffer_get_size(entry.buffer);
+            auto* base = static_cast<char*>(ggml_backend_buffer_get_base(entry.buffer));
+            if (base == nullptr || entry.offset > size || bytes > size - entry.offset)
+                return 0;
+            ranges.emplace_back(base + entry.offset, static_cast<std::size_t>(bytes));
+        }
+        if (ranges.empty())
+            return 1;
+
+        // All cached entries were allocated by the same device buffer type. Resolve its CUDA
+        // ordinal from a resident address, independent of the calling thread's current device.
+        cudaPointerAttributes attributes{};
+        int previous = -1;
+        if (cudaPointerGetAttributes(&attributes, ranges.front().first) != cudaSuccess
+            || (attributes.type != cudaMemoryTypeDevice && attributes.type != cudaMemoryTypeManaged)
+            || attributes.device < 0 || cudaGetDevice(&previous) != cudaSuccess)
+            return 0;
+        if (attributes.device != previous && cudaSetDevice(attributes.device) != cudaSuccess)
+            return 0;
+
+        bool ok = true;
+        for (const auto& [address, bytes] : ranges)
+        {
+            if (cudaMemsetAsync(address, 0, bytes, cudaStreamPerThread) == cudaSuccess)
+                continue;
+            ok = false;
+            break;
+        }
+        // Drain any launched clears before handing control back to the regular reset on error.
+        ok &= cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess;
+        if (attributes.device != previous)
+            ok &= cudaSetDevice(previous) == cudaSuccess;
+        return ok ? 1 : 0;
+    }
+    catch (...) { return 0; }
+#else
+    (void)keys; (void)lengths; (void)count;
+    return 0;
+#endif
+}
+
+// Apply a list of state slices to mirrors already held by the CUDA cache. A decline (0)
+// leaves every destination alone, so the caller can run its original commit program.
+// Once any launch is attempted, a failure (-1) is fatal to that commit.
+TSG_EXPORT int TSGgml_CopyResidentF32State(const TsgResidentF32Copy* copies, int count)
+{
+#if defined(TSG_GGML_USE_CUDA) && defined(GGML_USE_CUDA)
+    constexpr int MaxCopies = 512;
+    ggml_backend_t backend = g_backend;
+    if (copies == nullptr || count <= 0 || count > MaxCopies || backend == nullptr
+        || tsg::g_device_count.load(std::memory_order_acquire) != 1 || !ggml_backend_is_cuda(backend))
+        return 0;
+    bool attempted = false;
+    try
+    {
+        const std::uint64_t errors = g_ggml_error_count.load(std::memory_order_acquire);
+        const bool drained = tsg::host_read_barrier();
+        const auto type = ggml_backend_get_default_buffer_type(backend);
+        std::array<TsgCudaResidentF32Copy, MaxCopies> resolved;
+        struct AddressRange { std::uintptr_t begin, end; };
+        std::array<AddressRange, MaxCopies> reads, writes;
+        std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+        auto resolve = [type](void* key, std::int64_t offset, std::uint64_t row_bytes, std::uint64_t rows,
+                             std::int64_t stride, AddressRange& range) {
+            if (key == nullptr || offset < 0 || stride < 0 || offset % 4 != 0 || stride % 4 != 0
+                || (rows > 1 && static_cast<std::uint64_t>(stride) < row_bytes))
+                return false;
+            const auto it = g_host_buffer_cache.find(key);
+            if (it == g_host_buffer_cache.end()) return false;
+            const auto& entry = it->second;
+            if (entry.mode != tsg::CachedBufferMode::DeviceCopy || entry.buffer == nullptr
+                || ggml_backend_buffer_get_type(entry.buffer) != type)
+                return false;
+
+            const std::size_t size = ggml_backend_buffer_get_size(entry.buffer);
+            if (entry.offset > size) return false;
+            const std::uint64_t bytes = std::min(entry.bytes, size - entry.offset);
+            const auto start = static_cast<std::uint64_t>(offset);
+            if (start > bytes || row_bytes > bytes - start
+                || (rows > 1 && rows - 1 > (bytes - start - row_bytes) / static_cast<std::uint64_t>(stride)))
+                return false;
+
+            const auto base = reinterpret_cast<std::uintptr_t>(tsg::cached_buffer_addr(entry));
+            const std::uint64_t extent = start + (rows - 1) * static_cast<std::uint64_t>(stride) + row_bytes;
+            if (base == 0 || base % 4 != 0 || extent > std::numeric_limits<std::uintptr_t>::max() - base)
+                return false;
+            range = { base + static_cast<std::uintptr_t>(start), base + static_cast<std::uintptr_t>(extent) };
+            return true;
+        };
+        auto overlaps = [](const AddressRange& a, const AddressRange& b) {
+            return a.begin < b.end && b.begin < a.end;
+        };
+        for (int i = 0; i < count; ++i)
+        {
+            const auto& copy = copies[i];
+            if (copy.row_bytes <= 0 || copy.row_bytes % 4 != 0 || copy.rows <= 0) return 0;
+            const auto width = static_cast<std::uint64_t>(copy.row_bytes);
+            const auto rows = static_cast<std::uint64_t>(copy.rows);
+            if (!resolve(copy.source, copy.source_offset, width, rows, copy.source_stride, reads[i])
+                || !resolve(copy.target, copy.target_offset, width, rows, copy.target_stride, writes[i])
+                || overlaps(reads[i], writes[i]))
+                return 0;
+            for (int j = 0; j < i; ++j)
+                if (overlaps(writes[j], reads[i]) || overlaps(reads[j], writes[i]) || overlaps(writes[j], writes[i]))
+                    return 0;
+
+            const auto* source = reinterpret_cast<const char*>(reads[i].begin);
+            auto* target = reinterpret_cast<char*>(writes[i].begin);
+            if (rows == 1 || (copy.source_stride == copy.row_bytes && copy.target_stride == copy.row_bytes))
+                resolved[i] = { source, target, width * rows, 1, 0, 0 };
+            else
+                resolved[i] = { source, target, width, rows, static_cast<std::uint64_t>(copy.source_stride),
+                    static_cast<std::uint64_t>(copy.target_stride) };
+        }
+
+        // All ranges belong to the active device's default CUDA buffer type. Use its
+        // ordinal from a resident pointer and order against any work on ggml's stream.
+        if (!drained) tsg::sync_backend(backend);
+        if (g_ggml_error_count.load(std::memory_order_acquire) != errors) return 0;
+        cudaPointerAttributes attributes{};
+        int previous = -1;
+        if (cudaPointerGetAttributes(&attributes, resolved[0].source) != cudaSuccess
+            || (attributes.type != cudaMemoryTypeDevice && attributes.type != cudaMemoryTypeManaged)
+            || attributes.device < 0 || cudaGetDevice(&previous) != cudaSuccess)
+            return 0;
+        const bool switched = attributes.device != previous;
+        if (switched && cudaSetDevice(attributes.device) != cudaSuccess) return 0;
+
+        attempted = true;
+        const cudaError_t status = tsg_cuda_copy_resident_f32(resolved.data(), count);
+        const cudaError_t restored = switched ? cudaSetDevice(previous) : cudaSuccess;
+        if (status != cudaSuccess || restored != cudaSuccess)
+        {
+            g_backend_compute_failed.store(true, std::memory_order_release);
+            set_last_error(std::string("CUDA resident state copy failed: ")
+                + cudaGetErrorString(status == cudaSuccess ? restored : status));
+            return -1;
+        }
+        clear_last_error();
+        return 1;
+    }
+    catch (...)
+    {
+        if (!attempted) return 0;
+        g_backend_compute_failed.store(true, std::memory_order_release);
+        set_last_error("CUDA resident state copy failed after launch.");
+        return -1;
+    }
+#else
+    (void)copies; (void)count;
+    return 0;
+#endif
 }
 
 // Copy row ranges into a host-keyed device copy, creating it WITHOUT uploading its
@@ -4895,6 +5073,19 @@ TSG_EXPORT int TSGgml_TestUndrainedCacheReleases()
     return g_test_undrained_cache_releases.load(std::memory_order_relaxed);
 }
 
+// Diagnostic only: marks GPU work pending for the barrier, as an op whose result
+// is still queued (a graph's on Metal with async compute) leaves it, so a test can
+// drive the releases that must wait for the barrier on a backend that queues
+// nothing itself. Returns 0 when no backend is available.
+TSG_EXPORT int TSGgml_TestMarkPendingGpuWork()
+{
+    clear_last_error();
+    if (!ensure_backend())
+        return 0;
+    mark_pending_gpu_work();
+    return 1;
+}
+
 // Diagnostic only: places a two-node graph of `elements` floats per tensor with
 // one of the shared allocators every op draws on, the retained compute buffer
 // (gallocr == 0) or the retained gallocr (gallocr != 0). A graph larger than any
@@ -4990,6 +5181,7 @@ TSG_EXPORT int TSGgml_PreloadQuantizedWeight(
                     clear_last_error();
                     return 1;
                 }
+                tsg::note_device_copy_freeing(it->second.buffer);
                 ggml_backend_buffer_free(it->second.buffer);
                 g_preloaded_buffer_cache.erase(it);
                 tsg::note_cached_buffer_released(cache_key);
@@ -5128,4 +5320,11 @@ TSG_EXPORT int TSGgml_DequantizeToF32(int ggml_type, const void* src, int64_t nu
 TSG_EXPORT int TSGgml_TranscodeBonsaiToQ2_0(int ggml_type, const void* src, int64_t num_elements, void* dst)
 {
     return tsg_bonsai_transcode_q2_0(ggml_type, src, num_elements, dst);
+}
+
+// Tests: whether the graph builder's convolutions run queued on ggml_metal (tsg::graph_compute_fast_conv's `queued`): -1
+// TS_MPS_CONV_QUEUED decides (the default), 0 synchronous, 1 queued. Returns the previous setting.
+TSG_EXPORT int TSGgml_FastConvQueuedOverride(int mode)
+{
+    return tsg::g_fast_conv_queued_override.exchange(mode < 0 ? -1 : mode > 0 ? 1 : 0, std::memory_order_acq_rel);
 }

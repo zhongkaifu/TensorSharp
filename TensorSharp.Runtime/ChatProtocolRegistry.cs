@@ -165,7 +165,7 @@ namespace TensorSharp.Runtime
             Register(new ChatProtocol
             {
                 Id = "qwen35",
-                Architectures = new[] { "qwen35", "qwen35moe", "qwen3next", "qwen3vl", "qwen3vlmoe" },
+                Architectures = new[] { "qwen35", "qwen35moe", "qwen3next" },
                 Render = r => ChatTemplate.RenderQwen35(r.Messages, r.AddGenerationPrompt, r.EnableThinking, r.Tools),
                 // The GGUF template is used as shipped in BOTH thinking modes. It used
                 // to be replaced by the purpose-built renderer with thinking off,
@@ -194,6 +194,12 @@ namespace TensorSharp.Runtime
                 // generated reasoning + call tokens so an agent round extends the live
                 // cache instead of re-prefilling the conversation.
                 ToolCallRawSplicing = ToolCallRawSplicing.Always,
+                // The thinking-on prompt ends inside the open block, so the answer starts
+                // after the model's `</think>` and a structured-output grammar arms there.
+                // Armed from the first token, it made the model write its JSON inside the
+                // thinking block (with no answer), and the server refused
+                // response_format + think=true for this family.
+                ThinkingGrammarActivationTrigger = "</think>",
                 // `</think>` is one trained token (248069 in the 3.5/3.6/3.8 vocabularies)
                 // and the thinking-on prompt opens the block, so the budget closes it and
                 // the answer follows inside max_tokens. Without it the host's hard stop
@@ -207,28 +213,42 @@ namespace TensorSharp.Runtime
                 // do not read it (Qwen 3.5 / 3.6, the Qwen3.8-9B distill) render the same
                 // either way.
                 RendersReasoningEffort = true,
+                // A `video_url` part is sampled into timed frames and rendered as the Qwen3-VL video layout, as for
+                // qwen4exp: the 3.5 / 3.6 tower is the same Qwen3-VL tower, temporal patch slices included.
+                CapsVideoFrames = true,
             });
 
-            // Qwen3.8 Flash Next uses ChatML reasoning and the Qwen XML-style
-            // function-call body, with Qwen-VL vision placeholders.
+            // Qwen3.8 Flash Next and Qwen4 (both GGUF qwen4exp) use ChatML reasoning and the Qwen XML-style
+            // function-call body, with Qwen-VL vision placeholders. Their templates frame the reasoning block
+            // differently (ChatTemplate.IsQwen4Template): Flash Next's as Qwen 3.5's (`<think>\n`, the closed
+            // `<think>\n\n</think>\n\n`), Qwen4's compactly (`<think>`, `<think></think>`, then the answer with no
+            // separator), with a `Reasoning effort is set to ...` system turn first and tool results as
+            // `<|im_start|>tool` turns.
             Register(new ChatProtocol
             {
                 Id = "qwen4exp",
                 Architectures = new[] { "qwen4exp" },
                 CreateOutputParser = () => new Qwen35OutputParser(),
-                // The published template emits the closed, empty block when
-                // enable_thinking=false. Cache replay must restore that exact suffix.
-                AssistantGenerationSuffix = thinking => thinking
-                    ? "<think>\n" : "<think>\n\n</think>\n\n",
+                // The published templates emit the closed, empty block when enable_thinking=false. Cache replay must
+                // restore that exact suffix.
+                AssistantGenerationSuffixForTemplate = (thinking, template) => ChatTemplate.IsQwen4Template(template)
+                    ? (thinking ? "<think>" : "<think></think>")
+                    : (thinking ? "<think>\n" : "<think>\n\n</think>\n\n"),
                 EmitsEmptyThinkBlockForPastTurns = _ => true,
                 // role=tool renders independently of the assistant tool_calls field.
                 ToolCallRawSplicing = ToolCallRawSplicing.Always,
+                // Both templates render a past turn's reasoning_content by default (preserve_thinking unset is true):
+                // the models were trained to see their earlier reasoning, so a client that sends it back gets it rendered.
+                RendersAssistantReasoning = true,
+                RendersReasoningOfEveryTurn = true,
                 ThinkingGrammarActivationTrigger = "</think>",
                 // As for qwen35: the budget closes the block instead of ending the turn empty.
                 ThinkingBudgetEndToken = "</think>",
                 ThinkingBudgetClosingText = HandOverToAnswer,
-                // The published template renders reasoning_effort as Qwen3.8-27B's does (see qwen35).
+                // Flash Next's template renders reasoning_effort as Qwen3.8-27B's does (see qwen35); Qwen4's as its own
+                // system line.
                 RendersReasoningEffort = true,
+                TemplateReasoningEffort = ChatTemplate.Qwen4ExpTemplateReasoningEffort,
                 AppendMediaPlaceholders = AppendQwenVisionPads,
                 // A `video_url` part is sampled into timed frames (fps / max_frames
                 // in the part, VIDEO_SAMPLE_FPS / VIDEO_MAX_FRAMES defaults), each a
@@ -236,6 +256,47 @@ namespace TensorSharp.Runtime
                 // and DeepSeek V4.1. The frames render as the Qwen3-VL video layout
                 // (see QwenVideoFrames) and the injector merges them in temporal pairs.
                 CapsVideoFrames = true,
+            });
+
+            // Qwen3-VL: ChatML, Hermes <tool_call> JSON and the Qwen-VL vision placeholders. Its templates
+            // differ from Qwen 3.5's in the reasoning block: an Instruct checkpoint's has none at all (the
+            // shipped template renders the generation prompt as a bare `<|im_start|>assistant\n`), and a
+            // Thinking checkpoint's opens `<think>\n` there and renders past turns without their
+            // reasoning. Qwen 3.5's protocol closes an empty `<think>` block on every thinking-off prompt,
+            // which an Instruct checkpoint never saw in training, so the family keeps its own entry.
+            Register(new ChatProtocol
+            {
+                Id = "qwen3vl",
+                Architectures = new[] { "qwen3vl", "qwen3vlmoe" },
+                Render = r => ChatTemplate.RenderChatMl(r.Messages, r.AddGenerationPrompt, r.Tools, r.EnableThinking),
+                AppendMediaPlaceholders = AppendQwenVisionPads,
+                CreateOutputParser = () => new Qwen35OutputParser(),
+                AssistantGenerationSuffixForTemplate = (_, template) =>
+                    template != null && template.Contains("<think>", StringComparison.Ordinal) ? "<think>\n" : null,
+                // `<|im_start|>assistant\n` (and a Thinking checkpoint's `<think>\n`) as the template ends it.
+                KeepsGenerationPromptWhitespace = true,
+                // role=tool renders independently of the assistant tool_calls field.
+                ToolCallRawSplicing = ToolCallRawSplicing.Always,
+                // A `video_url` part is sampled into timed frames and rendered as the Qwen3-VL video layout, as for qwen4exp.
+                CapsVideoFrames = true,
+            });
+
+            // KRAFTON Raon-1 nano: ChatML with a <think> block on every assistant turn and the Qwen3-Coder XML
+            // tool-call body. The GGUF template is used as shipped.
+            Register(new ChatProtocol
+            {
+                Id = "raon1nano",
+                Architectures = new[] { "raon1nano" },
+                CreateOutputParser = () => new Qwen35OutputParser(),
+                // The generation prompt opens `<think>\n` (thinking on) or writes the closed empty block
+                // `<think></think>\n\n` (off); cache replay restores that exact suffix.
+                AssistantGenerationSuffix = thinking => thinking ? "<think>\n" : "<think></think>\n\n",
+                EmitsEmptyThinkBlockForPastTurns = _ => true,
+                // role=tool renders independently of the assistant tool_calls field.
+                ToolCallRawSplicing = ToolCallRawSplicing.Always,
+                ThinkingGrammarActivationTrigger = "</think>",
+                ThinkingBudgetEndToken = "</think>",
+                ThinkingBudgetClosingText = HandOverToAnswer,
             });
 
             // ---- Liquid LFM3 / LFM3-Omni -----------------------------------
@@ -389,6 +450,8 @@ namespace TensorSharp.Runtime
             Register(new ChatProtocol
             {
                 Id = "inkling2",
+                // xhigh is a level of its own here (its effort_map has xhigh (0.99)).
+                RendersXHighEffort = true,
                 Architectures = new[] { "inkling2", "inkling2_loop" },
                 Render = r => ChatTemplate.RenderInkling2(r.Messages, r.Tools, r.ReasoningEffort),
                 PreferOwnRenderer = _ => true,
@@ -408,6 +471,8 @@ namespace TensorSharp.Runtime
             Register(new ChatProtocol
             {
                 Id = "muse-spark",
+                // xhigh is a level of its own here (reasoning strength 512).
+                RendersXHighEffort = true,
                 Architectures = new[] { "muse-spark", "muse_spark" },
                 Render = _ => throw new InvalidOperationException(
                     "Muse Spark requires a compatible embedded GGUF chat template; refusing a generic chat-format fallback."),
