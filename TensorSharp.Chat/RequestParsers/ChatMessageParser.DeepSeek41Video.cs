@@ -95,11 +95,10 @@ namespace TensorSharp.Server.RequestParsers
         private static void AppendSampledVideo(ChatMessage message, string url, JsonElement options,
             UploadStoragePolicy uploads, bool sampleFrames)
         {
-            int comma = url?.IndexOf(',') ?? -1;
-            if (comma <= 0 || !url.StartsWith("data:video/", StringComparison.Ordinal) ||
-                !url.AsSpan(0, comma).EndsWith(";base64", StringComparison.Ordinal))
+            if(!MediaSource.IsBase64DataURI(url, out var _, out var mime))
                 throw new JsonException("video_url supports base64 video data URIs; remote URLs are not fetched.");
-            string extension = url.Substring(5, comma - 5 - ";base64".Length) switch
+
+            string extension = mime switch
             {
                 "video/mp4" => ".mp4",
                 "video/webm" => ".webm",
@@ -119,7 +118,7 @@ namespace TensorSharp.Server.RequestParsers
                 throw new JsonException("video_url requires fps in (0, 60] and max_frames in [1, 64].");
 
             byte[] data;
-            try { data = Convert.FromBase64String(url.Substring(comma + 1)); }
+            try { data = MediaSource.DecodeBase64(url); }
             catch (FormatException ex) { throw new JsonException("video_url contains invalid base64.", ex); }
             if (data.Length == 0)
                 throw new JsonException("video_url contains an empty video.");

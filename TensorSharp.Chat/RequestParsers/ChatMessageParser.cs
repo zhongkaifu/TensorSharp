@@ -15,6 +15,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using TensorSharp.Models.Media;
 using TensorSharp.Server.Hosting;
 
 namespace TensorSharp.Server.RequestParsers
@@ -228,12 +229,14 @@ namespace TensorSharp.Server.RequestParsers
                     msg.ImagePaths = new List<string>();
                     foreach (var imgEl in imgs.EnumerateArray())
                     {
-                        string b64 = imgEl.GetString();
-                        if (string.IsNullOrEmpty(b64))
-                            continue;
+                        var mediaSource = new MediaSource(imgEl.GetString());
 
-                        string path = WriteBase64Image(b64, uploads);
-                        msg.ImagePaths.Add(path);
+                        if (mediaSource.PathType == MediaPathType.Base64 &&
+                            mediaSource.GetMediaType() == MediaType.Image)
+                        {
+                            string path = WriteImage(mediaSource, uploads);
+                            msg.ImagePaths.Add(path);
+                        }
                     }
                 }
 
@@ -342,17 +345,16 @@ namespace TensorSharp.Server.RequestParsers
                             else if (type == "image_url" && part.TryGetProperty("image_url", out var imgUrl))
                             {
                                 string url = imgUrl.TryGetProperty("url", out var u) ? u.GetString() : "";
-                                int commaIdx = !string.IsNullOrEmpty(url) && url.StartsWith("data:")
-                                    ? url.IndexOf(',')
-                                    : -1;
-                                if (commaIdx > 0)
+
+                                var mediaSource = new MediaSource(url);
+
+                                if (mediaSource.PathType == MediaPathType.Base64)
                                 {
-                                    string b64 = url.Substring(commaIdx + 1);
-                                    string path = WriteBase64Image(b64, uploads);
+                                    string path = WriteImage(mediaSource, uploads);
                                     msg.ImagePaths.Add(path);
                                     msg.ImageTimestamps?.Add(null);
                                 }
-                                else if (!string.IsNullOrEmpty(url))
+                                else
                                 {
                                     // http(s) or a malformed data: URI - never fetched or
                                     // decoded; counted so the drop is reported below.
@@ -448,15 +450,12 @@ namespace TensorSharp.Server.RequestParsers
 
         private static void ValidateDeepSeek41ImageDataUri(string url)
         {
-            int comma = !string.IsNullOrEmpty(url) && url.StartsWith("data:", StringComparison.Ordinal)
-                ? url.IndexOf(',') : -1;
-            if (comma <= 0)
+            if(!MediaSource.IsBase64DataURI(url, out var commaIndex, out var _))
                 throw new JsonException("DeepSeek V4.1 image_url supports base64 image data URIs; remote URLs are not fetched.");
 
-            // Preserve the existing data-URI header and base64 whitespace
-            // handling. This scan validates without allocating decoded bytes;
-            // WriteBase64Image performs the one decode after all parts pass.
-            if (!System.Buffers.Text.Base64.IsValid(url.AsSpan(comma + 1), out int decodedLength))
+            // This scan validates without allocating decoded bytes;
+            // WriteImage performs the one decode after all parts pass.
+            if (!MediaSource.ValidateBase64(url, commaIndex, out int decodedLength))
                 throw new JsonException("DeepSeek V4.1 image_url contains invalid base64.");
             if (decodedLength == 0)
                 throw new JsonException("DeepSeek V4.1 image_url contains an empty image.");
@@ -660,17 +659,16 @@ namespace TensorSharp.Server.RequestParsers
                             string url = part.TryGetProperty("image_url", out var u)
                                 ? (u.ValueKind == JsonValueKind.String ? u.GetString() : null)
                                 : null;
-                            int commaIdx = !string.IsNullOrEmpty(url) && url.StartsWith("data:")
-                                ? url.IndexOf(',')
-                                : -1;
-                            if (commaIdx > 0)
+
+                            var mediaSource = new MediaSource(url);
+
+                            if (mediaSource.PathType == MediaPathType.Base64)
                             {
-                                string b64 = url.Substring(commaIdx + 1);
-                                msg.ImagePaths.Add(WriteBase64Image(b64, uploads));
+                                msg.ImagePaths.Add(WriteImage(mediaSource, uploads));
                                 // A still beside an input_video's timed frames keeps no time.
                                 msg.ImageTimestamps?.Add(null);
                             }
-                            else if (!string.IsNullOrEmpty(url))
+                            else if (mediaSource.PathType != MediaPathType.Unknown)
                             {
                                 // http(s) or a malformed data: URI - never fetched or
                                 // decoded; counted so the drop is reported below.
@@ -753,19 +751,19 @@ namespace TensorSharp.Server.RequestParsers
             var paths = new List<string>();
             foreach (var imgEl in imgs.EnumerateArray())
             {
-                string b64 = imgEl.GetString();
-                if (string.IsNullOrEmpty(b64))
-                    continue;
+                var mediaSource = new MediaSource(imgEl.GetString());
 
-                paths.Add(WriteBase64Image(b64, uploads));
+                if (mediaSource.PathType == MediaPathType.Base64)
+                {
+                    paths.Add(WriteImage(mediaSource, uploads));
+                }
             }
             return paths.Count > 0 ? paths : null;
         }
 
-        private static string WriteBase64Image(string base64, UploadStoragePolicy uploads)
+        private static string WriteImage(MediaSource mediaSource, UploadStoragePolicy uploads)
         {
-            byte[] imgData = Convert.FromBase64String(base64);
-            return WriteContentAddressed(imgData, ".png", uploads);
+            return WriteContentAddressed(mediaSource.GetContent(), $".{mediaSource.GetMediaFormat().ToExtension()}", uploads);
         }
 
         /// <summary>
@@ -812,6 +810,36 @@ namespace TensorSharp.Server.RequestParsers
             return path;
         }
 
+        internal static string WriteContentAddressed(MediaSource source, string extension, UploadStoragePolicy uploads)
+        {
+            string path = Path.Combine(uploads.DirectoryPath, source.GetMediaContentId() + extension);
+            if (TryReuseStoredCopy(path, source.GetContent().Length))
+                return path;
+
+            uploads.ReserveClientWriteOrThrow(source.GetContent().Length);
+            // Written aside and moved into place, so a reader never sees a partial file
+            // under a content name and two concurrent writers of the same bytes agree.
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".partial";
+            try
+            {
+                File.WriteAllBytes(temp, source.GetContent());
+                File.Move(temp, path, overwrite: false);
+            }
+            catch (IOException) when (TryReuseStoredCopy(path, source.GetContent().Length))
+            {
+                // Another request stored the same bytes first.
+                TryDelete(temp);
+                uploads.Release(source.GetContent().Length);
+            }
+            catch
+            {
+                TryDelete(temp);
+                uploads.Release(source.GetContent().Length);
+                throw;
+            }
+            return path;
+        }
+
         private static bool TryReuseStoredCopy(string path, long length)
         {
             try
@@ -846,19 +874,16 @@ namespace TensorSharp.Server.RequestParsers
             if (string.IsNullOrWhiteSpace(base64))
                 return null;
 
-            // Tolerate a full data URI in the data field.
-            int commaIdx = base64.StartsWith("data:") ? base64.IndexOf(',') : -1;
-            if (commaIdx > 0)
+            // Tolerate a full data URI in the data field: extract the MIME type for the format.
+            if (!string.IsNullOrEmpty(format) && MediaSource.IsBase64DataURI(base64, out var _, out var mime))
             {
-                if (string.IsNullOrEmpty(format))
-                    format = MimeToAudioFormat(base64.Substring(5, commaIdx - 5));
-                base64 = base64.Substring(commaIdx + 1);
+                format = MimeToAudioFormat(mime);
             }
 
             byte[] data;
             try
             {
-                data = Convert.FromBase64String(base64);
+                data = MediaSource.DecodeBase64(base64);
             }
             catch (FormatException)
             {

@@ -3,8 +3,10 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using TensorSharp.Models.Media;
 using TensorSharp.Server.Hosting;
 using TensorSharp.Server.RequestParsers;
+using static System.Net.Mime.MediaTypeNames;
 
 namespace TensorSharp.Server.Jev;
 
@@ -34,44 +36,58 @@ internal static class JevImageInput
     {
         if (value.ValueKind != JsonValueKind.String)
             throw Error(index, "must be a base64 string or a data: URL");
+
         string text = (value.GetString() ?? string.Empty).Trim();
         if (text.Length == 0) throw Error(index, "must not be empty");
 
-        if (text.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-            text.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            throw Error(index, "remote image URLs are not fetched; send the image as base64 or a data: URL");
+        // file:// URLs are classified as URL by MediaSource, but the original contract
+        // names them as file paths so the client knows the distinction.
         if (text.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
             throw Error(index, "file paths are not read; send the image as base64 or a data: URL");
 
-        string payload = text;
-        if (text.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        MediaSource mediaSource;
+        try
         {
-            int comma = text.IndexOf(',');
-            if (comma < 0) throw Error(index, "malformed data: URL");
-            string header = text[5..comma];
-            if (!header.Contains(";base64", StringComparison.OrdinalIgnoreCase))
-                throw Error(index, "only base64 data: URLs are supported");
-            payload = text[(comma + 1)..];
+            mediaSource = new MediaSource(text);
+        }
+        catch (FormatException)
+        {
+            // Empty or unrecognised input: map back to the original contract messages.
+            if (text.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                throw Error(index, "malformed data: URL");
+            throw Error(index, "is not valid base64");
+        }
+
+        switch (mediaSource.PathType)
+        {
+            case MediaPathType.Base64:
+                break;
+            case MediaPathType.URL:
+                throw Error(index, "URLs are not read; send the image as base64 or a data: URL");
+            case MediaPathType.File:
+                throw Error(index, "file paths are not read; send the image as base64 or a data: URL");
+            default:
+                throw Error(index, "malformed data: URL");
         }
 
         byte[] bytes;
-        try { bytes = Convert.FromBase64String(payload); }
+        try
+        {
+            bytes = mediaSource.GetContent();
+        }
         catch (FormatException)
         {
-            // A path is the likely mistake here and base64's alphabet contains '/', so it
-            // cannot be ruled out before decoding (a JPEG data: URL starts "/9j/"). Say which
-            // of the two failures happened rather than reporting "invalid base64" for a path.
-            throw Error(index, LooksLikePath(text)
-                ? "file paths are not read; send the image as base64 or a data: URL"
-                : "is not valid base64");
+            throw Error(index, "is not valid base64");
         }
+
         if (bytes.Length == 0) throw Error(index, "decodes to an empty image");
         if (bytes.Length > MaxImageBytes)
             throw Error(index, $"decodes to {bytes.Length} bytes; the limit is {MaxImageBytes}");
 
-        string format = SniffFormat(bytes)
-            ?? throw Error(index, "is not a recognized image; PNG, JPEG, GIF, BMP, WebP, TIFF and HEIC are accepted");
-        return new JevImage(bytes, format);
+        if (!IsValidImageFormat(mediaSource.GetMediaFormat()))
+            throw Error(index, "is not a recognized image; PNG, JPEG, GIF, BMP, WebP, TIFF and HEIC are accepted");
+
+        return new JevImage(bytes, mediaSource.GetMediaFormat());
     }
 
     /// <summary>Write each decoded image into <paramref name="storage"/> and return the paths in
@@ -82,32 +98,34 @@ internal static class JevImageInput
         if (images.Count == 0) return Array.Empty<string>();
         var paths = new string[images.Count];
         for (int i = 0; i < images.Count; i++)
-            paths[i] = ChatMessageParser.WriteContentAddressed(images[i].Bytes, "." + images[i].Format, storage);
+            paths[i] = ChatMessageParser.WriteContentAddressed(images[i].Bytes, "." + images[i].Format.ToExtension(), storage);
         return paths;
     }
 
-    /// <summary>
-    /// The container formats the image processors decode, told apart by their leading bytes.
-    /// <c>TensorSharp.Models.Media.ImageFormatSniffer</c> is the authority that actually
-    /// dispatches decoding; this check only fails a non-image fast, with a 422 naming the
-    /// reason, instead of letting it reach the vision tower as a decode failure.
-    /// </summary>
-    internal static string SniffFormat(ReadOnlySpan<byte> d)
+    internal static string[] Materialize(IReadOnlyList<MediaSource> sources, UploadStoragePolicy storage)
     {
-        if (d.Length >= 8 && d[0] == 0x89 && d[1] == 0x50 && d[2] == 0x4E && d[3] == 0x47 &&
-            d[4] == 0x0D && d[5] == 0x0A && d[6] == 0x1A && d[7] == 0x0A) return "png";
-        if (d.Length >= 2 && d[0] == 0xFF && d[1] == 0xD8) return "jpeg";
-        if (IsHeif(d)) return "heic";
-        if (d.Length >= 6 && d[0] == (byte)'G' && d[1] == (byte)'I' && d[2] == (byte)'F' &&
-            d[3] == (byte)'8' && (d[4] == (byte)'7' || d[4] == (byte)'9') && d[5] == (byte)'a') return "gif";
-        if (d.Length >= 12 && d[0] == (byte)'R' && d[1] == (byte)'I' && d[2] == (byte)'F' && d[3] == (byte)'F' &&
-            d[8] == (byte)'W' && d[9] == (byte)'E' && d[10] == (byte)'B' && d[11] == (byte)'P') return "webp";
-        if (d.Length >= 4 && ((d[0] == (byte)'I' && d[1] == (byte)'I' && d[2] == 0x2A && d[3] == 0x00) ||
-                              (d[0] == (byte)'M' && d[1] == (byte)'M' && d[2] == 0x00 && d[3] == 0x2A))) return "tiff";
-        // "BM" is a weak two-byte magic, so every stronger signature gets first refusal.
-        if (d.Length >= 14 && d[0] == (byte)'B' && d[1] == (byte)'M') return "bmp";
-        return null;
+        ArgumentNullException.ThrowIfNull(storage);
+        if (sources.Count == 0) return Array.Empty<string>();
+        var paths = new string[sources.Count];
+        for (int i = 0; i < sources.Count; i++)
+            paths[i] = ChatMessageParser.WriteContentAddressed(sources[i], "." + sources[i].GetMediaFormat().ToExtension(), storage);
+        return paths;
     }
+
+    internal static bool IsValidImageFormat(MediaFormat format) => format switch
+    {
+        MediaFormat.Png or
+        MediaFormat.Jpeg or
+        MediaFormat.Heic or
+        MediaFormat.Gif or
+        MediaFormat.WebP or
+        MediaFormat.Tiff or
+        MediaFormat.Bmp 
+            => true,
+
+        _ => false
+    };
+    
 
     /// <summary>ISOBMFF container ("ftyp" box) whose major or compatible brand is a HEIF one,
     /// the same test <c>ImageFormatSniffer.IsHeic</c> applies before handing the bytes to the

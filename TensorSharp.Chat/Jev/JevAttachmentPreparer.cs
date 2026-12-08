@@ -185,12 +185,13 @@ internal static class JevAttachmentPreparer
         if (attachment.Kind == "image")
         {
             RequireImages(remainingImages);
-            if (new FileInfo(path).Length > JevImageInput.MaxImageBytes)
+            var mediaSource = new MediaSource(path);
+            if (mediaSource.GetContentLength() > JevImageInput.MaxImageBytes)
                 throw new InvalidDataException($"image exceeds {JevImageInput.MaxImageBytes} bytes");
-            byte[] bytes = File.ReadAllBytes(path);
-            string? format = JevImageInput.SniffFormat(bytes);
-            if (format == null) throw new InvalidDataException("unrecognized image contents");
-            return new("", JevImageInput.Materialize([new JevImage(bytes, format)], storage));
+            if (mediaSource.GetMediaFormat() == MediaFormat.Unknown) throw new InvalidDataException("unrecognized image contents");
+            if (!JevImageInput.IsValidImageFormat(mediaSource.GetMediaFormat())) throw new InvalidDataException($"unsupported image type \"{mediaSource.GetMediaFormat().ToString().ToLower()}\"");
+
+            return new("", JevImageInput.Materialize([mediaSource], storage));
         }
         if (attachment.Kind == "pdf")
         {

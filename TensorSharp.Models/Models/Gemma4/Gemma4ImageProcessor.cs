@@ -113,6 +113,11 @@ namespace TensorSharp.Models
         public (float[] pixels, int width, int height) ProcessImage(string imagePath)
         {
             byte[] fileBytes = File.ReadAllBytes(imagePath);
+            return ProcessImageBytes(fileBytes);
+        }
+
+        public (float[] pixels, int width, int height) ProcessImageBytes(byte[] fileBytes)
+        {
             int origWidth, origHeight;
             byte[] rgba = ImageProcessorUtils.DecodeImageToRGBA(fileBytes, out origWidth, out origHeight);
 

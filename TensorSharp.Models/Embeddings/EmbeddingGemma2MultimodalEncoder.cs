@@ -18,6 +18,7 @@ public sealed record EmbeddingGemma2InputPart(string Type, string Value)
 {
     public static EmbeddingGemma2InputPart Text(string text) => new("text", text);
     public static EmbeddingGemma2InputPart Image(string path) => new("image", path);
+    public static EmbeddingGemma2InputPart ImageFromBytes(byte[] content) => new("image", $"data:image/png;base64,{Convert.ToBase64String(content)}");
     public static EmbeddingGemma2InputPart Audio(string path) => new("audio", path);
     public static EmbeddingGemma2InputPart Video(string path) => new("video", path);
 }
@@ -173,7 +174,7 @@ public sealed class EmbeddingGemma2MultimodalEncoder : IEmbeddingModel
                 throw new ArgumentException($"Unsupported embedding input part '{part.Type}'.", nameof(parts));
             if (part.Type == "text" && ContainsMediaDelimiter(part.Value))
                 throw new ArgumentException("Supply image, audio, and video as media parts instead of unmatched placeholder tokens in text.", nameof(parts));
-            if (part.Type != "text" && !File.Exists(part.Value))
+            if (part.Type != "text" && !MediaSource.IsBase64DataURI(part.Value) && !File.Exists(part.Value))
                 throw new FileNotFoundException("Embedding media file was not found.", part.Value);
             if ((part.Type == "image" || part.Type == "video") && _vision == null)
                 throw new NotSupportedException("Load the vision encoder to embed images or video.");
@@ -235,7 +236,9 @@ public sealed class EmbeddingGemma2MultimodalEncoder : IEmbeddingModel
             FlushText();
             if (part.Type == "image")
             {
-                var (pixels, width, height) = DecodeMedia(() => _imageProcessor.ProcessImage(part.Value), "image");
+                var (pixels, width, height) = MediaSource.IsBase64DataURI(part.Value)
+                    ? DecodeMedia(() => _imageProcessor.ProcessImageBytes(MediaSource.DecodeBase64(part.Value)), "image")
+                    : DecodeMedia(() => _imageProcessor.ProcessImage(part.Value), "image");
                 CheckRoom(_imageProcessor.ComputeOutputTokens(width, height) + 2);
                 using var embeddings = _vision.Encode(pixels, width, height);
                 AddMedia(embeddings, _imageStart, _imageEnd);
