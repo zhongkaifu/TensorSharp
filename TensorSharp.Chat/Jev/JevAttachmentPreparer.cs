@@ -191,7 +191,7 @@ internal static class JevAttachmentPreparer
             if (mediaSource.GetMediaFormat() == MediaFormat.Unknown) throw new InvalidDataException("unrecognized image contents");
             if (!JevImageInput.IsValidImageFormat(mediaSource.GetMediaFormat())) throw new InvalidDataException($"unsupported image type \"{mediaSource.GetMediaFormat().ToString().ToLower()}\"");
 
-			return new("", JevImageInput.Materialize([mediaSource], storage));
+            return new("", JevImageInput.Materialize([mediaSource], storage));
         }
         if (attachment.Kind == "pdf")
         {

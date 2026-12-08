@@ -43,7 +43,7 @@ public sealed partial class EmbeddingAdapter
                             parts.Add(EmbeddingGemma2InputPart.Text(RequiredString(part, "text")));
                             break;
                         case "image_url":
-							// Images decode in-memory via MediaSource; no temp file is written.
+                            // Images decode in-memory via MediaSource; no temp file is written.
                             parts.Add(EmbeddingGemma2InputPart.Image(RequiredString(RequiredObject(part, "image_url"), "url")));
                             break;
                         case "input_audio":

@@ -96,7 +96,7 @@ namespace TensorSharp.Server.RequestParsers
             UploadStoragePolicy uploads, bool sampleFrames)
         {
             if(!MediaSource.IsBase64DataURI(url, out var _, out var mime))
-				throw new JsonException("video_url supports base64 video data URIs; remote URLs are not fetched.");
+                throw new JsonException("video_url supports base64 video data URIs; remote URLs are not fetched.");
 
             string extension = mime switch
             {

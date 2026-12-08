@@ -102,15 +102,15 @@ internal static class JevImageInput
         return paths;
     }
 
-	internal static string[] Materialize(IReadOnlyList<MediaSource> sources, UploadStoragePolicy storage)
-	{
-		ArgumentNullException.ThrowIfNull(storage);
-		if (sources.Count == 0) return Array.Empty<string>();
-		var paths = new string[sources.Count];
-		for (int i = 0; i < sources.Count; i++)
-			paths[i] = ChatMessageParser.WriteContentAddressed(sources[i], "." + sources[i].GetMediaFormat().ToExtension(), storage);
-		return paths;
-	}
+    internal static string[] Materialize(IReadOnlyList<MediaSource> sources, UploadStoragePolicy storage)
+    {
+        ArgumentNullException.ThrowIfNull(storage);
+        if (sources.Count == 0) return Array.Empty<string>();
+        var paths = new string[sources.Count];
+        for (int i = 0; i < sources.Count; i++)
+            paths[i] = ChatMessageParser.WriteContentAddressed(sources[i], "." + sources[i].GetMediaFormat().ToExtension(), storage);
+        return paths;
+    }
 
     internal static bool IsValidImageFormat(MediaFormat format) => format switch
     {
