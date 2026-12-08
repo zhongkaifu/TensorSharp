@@ -450,15 +450,12 @@ namespace TensorSharp.Server.RequestParsers
 
         private static void ValidateDeepSeek41ImageDataUri(string url)
         {
-            int comma = !string.IsNullOrEmpty(url) && url.StartsWith("data:", StringComparison.Ordinal)
-                ? url.IndexOf(',') : -1;
-            if (comma <= 0)
-                throw new JsonException("DeepSeek V4.1 image_url supports base64 image data URIs; remote URLs are not fetched.");
+            if(!MediaSource.IsBase64DataURI(url, out var commaIndex, out var _))
+				throw new JsonException("DeepSeek V4.1 image_url supports base64 image data URIs; remote URLs are not fetched.");
 
-            // Preserve the existing data-URI header and base64 whitespace
-            // handling. This scan validates without allocating decoded bytes;
-            // WriteBase64Image performs the one decode after all parts pass.
-            if (!System.Buffers.Text.Base64.IsValid(url.AsSpan(comma + 1), out int decodedLength))
+			// This scan validates without allocating decoded bytes;
+			// WriteImage performs the one decode after all parts pass.
+			if (!MediaSource.ValidateBase64(url, commaIndex, out int decodedLength))
                 throw new JsonException("DeepSeek V4.1 image_url contains invalid base64.");
             if (decodedLength == 0)
                 throw new JsonException("DeepSeek V4.1 image_url contains an empty image.");
@@ -764,12 +761,6 @@ namespace TensorSharp.Server.RequestParsers
             return paths.Count > 0 ? paths : null;
         }
 
-        private static string WriteBase64Image(string base64, UploadStoragePolicy uploads)
-        {
-            byte[] imgData = Convert.FromBase64String(base64);
-            return WriteContentAddressed(imgData, ".png", uploads);
-        }
-
 		private static string WriteImage(MediaSource mediaSource, UploadStoragePolicy uploads)
 		{
 			return WriteContentAddressed(mediaSource.GetContent(), $".{mediaSource.GetMediaFormat().ToExtension()}", uploads);
@@ -883,19 +874,16 @@ namespace TensorSharp.Server.RequestParsers
             if (string.IsNullOrWhiteSpace(base64))
                 return null;
 
-            // Tolerate a full data URI in the data field.
-            int commaIdx = base64.StartsWith("data:") ? base64.IndexOf(',') : -1;
-            if (commaIdx > 0)
+            // Tolerate a full data URI in the data field: extract the MIME type for the format.
+            if (!string.IsNullOrEmpty(format) && MediaSource.IsBase64DataURI(base64, out var _, out var mime))
             {
-                if (string.IsNullOrEmpty(format))
-                    format = MimeToAudioFormat(base64.Substring(5, commaIdx - 5));
-                base64 = base64.Substring(commaIdx + 1);
+                format = MimeToAudioFormat(mime);
             }
 
             byte[] data;
             try
             {
-                data = Convert.FromBase64String(base64);
+                data = MediaSource.DecodeBase64(base64);
             }
             catch (FormatException)
             {

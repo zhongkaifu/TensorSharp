@@ -1,7 +1,5 @@
 ﻿using System;
 using System.IO;
-using TensorSharp.Runtime;
-using static System.Net.Mime.MediaTypeNames;
 
 namespace TensorSharp.Models.Media
 {
@@ -62,7 +60,7 @@ namespace TensorSharp.Models.Media
 	
 	public class MediaSource
 	{
-		internal const int MaxBase64HeaderLength = 100;
+		internal const int Base64MaxHeaderLength = 100;
 		internal const int MaxAttachmentBytes = 32 * 1024 * 1024;
 
 		public MediaPathType PathType { get; protected set; }
@@ -80,7 +78,7 @@ namespace TensorSharp.Models.Media
 			if (string.IsNullOrEmpty(Path)) 
 				throw new ArgumentNullException("MediaSource path cannot be empty");
 
-			if (CheckBase64Path(Path))
+			if (IsBase64DataURI(Path))
 			{
 				PathType = MediaPathType.Base64;
 			}
@@ -88,13 +86,19 @@ namespace TensorSharp.Models.Media
 			{
 				PathType = MediaPathType.URL;
 			}
-			else if (LooksLikePath(Path))
+			else if (LooksLikeFilePath(Path))
 			{
 				PathType = MediaPathType.File;
 			}
+			// Check for bare Base64
+			else if (ValidateBase64(Path, -1, out var decodedLength) &&
+				decodedLength > 0)
+			{
+				PathType = MediaPathType.Base64;
+			}
 			else
 			{
-				throw new ArgumentNullException("MediaSource path is not a valid format");
+				throw new FormatException("MediaSource path is not a valid format");
 			}
 		}
 
@@ -106,13 +110,33 @@ namespace TensorSharp.Models.Media
 					_content ??= File.ReadAllBytes(Path);
 					break;
 				case MediaPathType.Base64:
-					_content ??= ConvertContentFromBase64(Path);
+					_content ??= DecodeBase64(Path);
 					break;
 				default:
-					throw new Exception($"MediaSource could not get content for input type \"{PathType}\"");
+					throw new FormatException($"MediaSource could not get content for input type \"{PathType}\"");
 			}
 
 			return _content;
+		}
+
+		/// <summary>
+		/// Returns the decoded byte length of a base64 payload without decoding it.
+		/// Base64 encodes 3 bytes per 4 characters; trailing '=' padding reduces the count.
+		/// </summary>
+		public static long GetBase64ContentLength(ReadOnlySpan<char> path)
+		{
+			int commaIndex = path.IndexOf(',');
+			ReadOnlySpan<char> payload = commaIndex >= 0
+				? path.Slice(commaIndex + 1).Trim()
+				: path.Trim();
+
+			if (payload.IsEmpty) return 0;
+
+			int padding = 0;
+			if (payload[^1] == '=') padding++;
+			if (payload.Length >= 2 && payload[^2] == '=') padding++;
+
+			return (payload.Length * 3) / 4 - padding;
 		}
 
 		public long GetContentLength()
@@ -122,7 +146,7 @@ namespace TensorSharp.Models.Media
 				case MediaPathType.File:
 					return new FileInfo(Path).Length;
 				case MediaPathType.Base64:
-					return GetContent().Length;
+					return GetBase64ContentLength(Path);
 				default:
 					throw new Exception($"MediaSource could not get content length for input type \"{PathType}\"");
 			}
@@ -138,7 +162,7 @@ namespace TensorSharp.Models.Media
 						_mediaContentId = MediaContentId.OfFile(Path);
 						break;
 					case MediaPathType.Base64:
-						_content ??= ConvertContentFromBase64(Path);
+						_content ??= DecodeBase64(Path);
 						_mediaContentId = MediaContentId.OfBytes(_content);
 						break;
 					default:
@@ -177,51 +201,103 @@ namespace TensorSharp.Models.Media
 			return _mediaType ?? MediaType.Unknown;
 		}
 
-		public static bool CheckBase64Path(ReadOnlySpan<char> path)
+		static int GetBase64DecodedLength(ReadOnlySpan<char> s)
 		{
-			var commaIndex = -1;
+			int pad = 0;
+			if (s.Length >= 1 && s[^1] == '=') pad++;
+			if (s.Length >= 2 && s[^2] == '=') pad++;
+			return pad > 0 ? (s.Length / 4) * 3 - pad : s.Length * 3 / 4;
+		}
 
-			if (path.IsEmpty)
+		/// <summary>True when the value is a base64 data URI that can be decoded in memory
+		/// instead of read from a file. </summary>
+		public static bool IsBase64DataURI(ReadOnlySpan<char> path)
+		{
+			return IsBase64DataURI(path, out var _, out var _);
+		}
+
+		public static bool IsBase64DataURI(ReadOnlySpan<char> path, out int commaIndex, out string mimeType)
+		{
+			mimeType = null;
+			commaIndex = 0;
+			if (path.IsEmpty || !path.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
 				return false;
 
-			int searchLimit = Math.Min(path.Length, MaxBase64HeaderLength);
+			int searchLimit = Math.Min(path.Length, Base64MaxHeaderLength);
 			commaIndex = path.Slice(0, searchLimit).IndexOf(',');
 			if (commaIndex == -1) return false;
 
 			ReadOnlySpan<char> header = path.Slice(0, commaIndex);
 
-			if (!header.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
-				!header.EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+			if (!header.EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+				return false;
+
+			mimeType = header[5..^7].ToString();
+
+			return true;
+		}
+
+		public static bool ValidateBase64(ReadOnlySpan<char> path, out int decodedLength)
+		{
+			decodedLength = 0;
+			var base64Payload = IsBase64DataURI(path, out var commaIndex, out var _)
+				? path.Slice(commaIndex + 1).Trim()
+				: path.Trim();
+
+			if (base64Payload.IsEmpty) return true;
+
+			if (!System.Buffers.Text.Base64.IsValid(base64Payload, out decodedLength))
 				return false;
 
 			return true;
 		}
 
-		public static byte[] ConvertContentFromBase64(ReadOnlySpan<char> path)
+		public static bool ValidateBase64(ReadOnlySpan<char> path, int commaIndex, out int decodedLength)
 		{
-			int searchLimit = Math.Min(path.Length, MaxBase64HeaderLength);
-			int commaIndex = path.Slice(0, searchLimit).IndexOf(',');
-			var base64Payload = path.Slice(commaIndex + 1).Trim();
+			decodedLength = 0;
+			var base64Payload = commaIndex >= 0
+				? path.Slice(commaIndex + 1).Trim()
+				: path.Trim();
+
+			if (base64Payload.IsEmpty) return true;
+
+			if (!System.Buffers.Text.Base64.IsValid(base64Payload, out decodedLength))
+				return false;
+
+			return true;
+		}
+
+		/// <summary>
+		/// Decode a base64 payload that may be either a bare base64 string or a
+		/// <c>data:</c> URL. When the input is a data URL the header is stripped and
+		/// the payload after the comma is decoded; otherwise the whole input is treated
+		/// as the base64 payload. Throws <see cref="FormatException"/> when the
+		/// payload is malformed or exceeds <see cref="MaxAttachmentBytes"/>.
+		/// </summary>
+		public static byte[] DecodeBase64(ReadOnlySpan<char> path)
+		{
+			var base64Payload = IsBase64DataURI(path, out var commaIndex, out var _)
+				? path.Slice(commaIndex + 1).Trim()
+				: path.Trim();
 
 			if (base64Payload.IsEmpty) return Array.Empty<byte>();
 
-			int maxByteCount = base64Payload.Length * 3 / 4;
+			var decodedLength = GetBase64DecodedLength(base64Payload);
 
-			if(maxByteCount > MaxAttachmentBytes)
-				throw new ArgumentException($"Base64 content length exceeds {MaxAttachmentBytes} bytes");
+			if (decodedLength > MaxAttachmentBytes)
+				throw new FormatException($"Base64 content length exceeds {MaxAttachmentBytes} bytes");
 
-			byte[] result = new byte[maxByteCount];
+			byte[] result = new byte[decodedLength];
 
 			if (Convert.TryFromBase64Chars(base64Payload, result, out int bytesWritten))
 			{
 				if (bytesWritten < result.Length)
-				{
 					Array.Resize(ref result, bytesWritten);
-				}
+
 				return result;
 			}
 
-			throw new ArgumentException("Invalid or malformed base64 content present");
+			throw new FormatException("Invalid or malformed base64 content present");
 		}
 
 		public static bool CheckUrlPath(ReadOnlySpan<char> path)
@@ -231,7 +307,7 @@ namespace TensorSharp.Models.Media
 				return false;
 			}
 
-			int searchLimit = Math.Min(path.Length, MaxBase64HeaderLength);
+			int searchLimit = Math.Min(path.Length, Base64MaxHeaderLength);
 			var urlSeparator = path.Slice(0, searchLimit).IndexOf("://");
 			if (urlSeparator == -1)
 			{
@@ -241,9 +317,9 @@ namespace TensorSharp.Models.Media
 			return true;
 		}
 
-		public static bool LooksLikePath(string text)
-		=> !text.StartsWith("data:", StringComparison.OrdinalIgnoreCase) &&
-		   text.Length <= 4096 && text.IndexOfAny([' ', '	', '\n']) < 0 &&
+		public static bool LooksLikeFilePath(string text)
+		=> !text.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && 
+		   text.Length <= 4096 && text.IndexOfAny([' ', '\t', '\n']) < 0 &&
 		   (text.Contains('/', StringComparison.Ordinal) || text.Contains('\\', StringComparison.Ordinal)) &&
 		   text.Contains('.', StringComparison.Ordinal);
 

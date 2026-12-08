@@ -43,7 +43,8 @@ public sealed partial class EmbeddingAdapter
                             parts.Add(EmbeddingGemma2InputPart.Text(RequiredString(part, "text")));
                             break;
                         case "image_url":
-							parts.Add(EmbeddingGemma2InputPart.Image(SaveDataUri(RequiredString(RequiredObject(part, "image_url"), "url"), directory, "image")));
+							// Images decode in-memory via MediaSource; no temp file is written.
+                            parts.Add(EmbeddingGemma2InputPart.Image(RequiredString(RequiredObject(part, "image_url"), "url")));
                             break;
                         case "input_audio":
                             var audio = RequiredObject(part, "input_audio");
@@ -111,11 +112,9 @@ public sealed partial class EmbeddingAdapter
 
     internal static string SaveDataUri(string uri, string directory, string modality)
     {
-        int comma = uri.IndexOf(',');
-        if (comma < 0 || !uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
-            !uri.AsSpan(0, comma).EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+        if (!MediaSource.IsBase64DataURI(uri, out var _, out var mime))
             throw Invalid("Media URLs must be base64 data URIs.", "input");
-        string mime = uri[5..(comma - 7)].ToLowerInvariant();
+
         string extension = (modality, mime) switch
         {
             ("image", "image/png") => ".png", ("image", "image/jpeg") => ".jpg",
@@ -125,7 +124,15 @@ public sealed partial class EmbeddingAdapter
             ("video", "video/mp4") => ".mp4", ("video", "video/webm") => ".webm",
             _ => throw Invalid($"Unsupported {modality} media type.", "input"),
         };
-        byte[] bytes = Convert.FromBase64String(uri[(comma + 1)..]);
+        byte[] bytes;
+        try
+        {
+            bytes = MediaSource.DecodeBase64(uri);
+        }
+        catch (FormatException)
+        {
+            throw Invalid("Media payload must contain valid base64 data.", "input");
+        }
         if (bytes.Length == 0) throw Invalid("Media payload must not be empty.", "input");
         string path = Path.Combine(directory, Guid.NewGuid().ToString("N") + extension);
         File.WriteAllBytes(path, bytes);

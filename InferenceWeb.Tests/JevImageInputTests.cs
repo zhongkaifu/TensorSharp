@@ -56,11 +56,11 @@ public sealed class JevImageInputTests : IDisposable
     [Theory]
     // Remote fetches and filesystem reads are the two ways an inference endpoint turns into a
     // request forger / file reader, so both are named refusals rather than decode failures.
-    [InlineData("[\"https://example.com/receipt.png\"]", "not fetched")]
+    [InlineData("[\"https://example.com/receipt.png\"]", "URLs are not read")]
     [InlineData("[\"file:///etc/passwd\"]", "file paths")]
     [InlineData("[\"/var/data/receipt.png\"]", "file paths")]
     [InlineData("[\"C:\\\\data\\\\receipt.png\"]", "file paths")]
-    [InlineData("[\"data:image/png,notbase64\"]", "base64 data: URL")]
+    [InlineData("[\"data:image/png,notbase64\"]", "malformed data: URL")]
     [InlineData("[\"data:image/png;base64\"]", "malformed data: URL")]
     [InlineData("[\"!!!not base64!!!\"]", "valid base64")]
     [InlineData("[\"\"]", "must not be empty")]

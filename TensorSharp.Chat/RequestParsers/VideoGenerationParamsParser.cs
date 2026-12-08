@@ -12,6 +12,7 @@ using System;
 using System.IO;
 using System.Text.Json;
 using System.Collections.Generic;
+using TensorSharp.Models.Media;
 using TensorSharp.Models.Video;
 using TensorSharp.Server.Hosting;
 
@@ -99,10 +100,7 @@ namespace TensorSharp.Server.RequestParsers
                      && !string.IsNullOrWhiteSpace(ib.GetString()))
             {
                 string b64 = ib.GetString();
-                int comma = b64.IndexOf(',');
-                if (b64.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && comma > 0)
-                    b64 = b64[(comma + 1)..];
-                try { p.ImageBytes = Convert.FromBase64String(b64); }
+                try { p.ImageBytes = MediaSource.DecodeBase64(b64); }
                 catch (FormatException) { error = "image must be base64-encoded (optionally a data: URL)."; }
             }
 
@@ -199,10 +197,7 @@ namespace TensorSharp.Server.RequestParsers
                 else if (item.TryGetProperty("image", out var encoded) && encoded.ValueKind == JsonValueKind.String)
                 {
                     string base64 = encoded.GetString();
-                    int comma = base64.IndexOf(',');
-                    if (base64.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && comma > 0)
-                        base64 = base64[(comma + 1)..];
-                    try { condition.ImageBytes = Convert.FromBase64String(base64); }
+                    try { condition.ImageBytes = MediaSource.DecodeBase64(base64); }
                     catch (FormatException)
                     {
                         error = "imageConditions image must be base64-encoded (optionally a data: URL).";

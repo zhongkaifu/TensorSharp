@@ -174,7 +174,7 @@ public sealed class EmbeddingGemma2MultimodalEncoder : IEmbeddingModel
                 throw new ArgumentException($"Unsupported embedding input part '{part.Type}'.", nameof(parts));
             if (part.Type == "text" && ContainsMediaDelimiter(part.Value))
                 throw new ArgumentException("Supply image, audio, and video as media parts instead of unmatched placeholder tokens in text.", nameof(parts));
-            if (part.Type != "text" && !File.Exists(part.Value))
+            if (part.Type != "text" && !MediaSource.IsBase64DataURI(part.Value) && !File.Exists(part.Value))
                 throw new FileNotFoundException("Embedding media file was not found.", part.Value);
             if ((part.Type == "image" || part.Type == "video") && _vision == null)
                 throw new NotSupportedException("Load the vision encoder to embed images or video.");
@@ -236,7 +236,9 @@ public sealed class EmbeddingGemma2MultimodalEncoder : IEmbeddingModel
             FlushText();
             if (part.Type == "image")
             {
-                var (pixels, width, height) = DecodeMedia(() => _imageProcessor.ProcessImage(part.Value), "image");
+                var (pixels, width, height) = MediaSource.IsBase64DataURI(part.Value)
+                    ? DecodeMedia(() => _imageProcessor.ProcessImageBytes(MediaSource.DecodeBase64(part.Value)), "image")
+                    : DecodeMedia(() => _imageProcessor.ProcessImage(part.Value), "image");
                 CheckRoom(_imageProcessor.ComputeOutputTokens(width, height) + 2);
                 using var embeddings = _vision.Encode(pixels, width, height);
                 AddMedia(embeddings, _imageStart, _imageEnd);

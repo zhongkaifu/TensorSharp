@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using TensorSharp.Models.Media;
 using TensorSharp.Server.Hosting;
 
 namespace TensorSharp.Server.Jev;
@@ -65,18 +66,10 @@ internal static class JevAttachmentInput
     private static byte[] Decode(string text, string label)
     {
         text = text.Trim();
-        if (text.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-        {
-            int comma = text.IndexOf(',');
-            if (comma < 0 || !text[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
-                throw Error(label, "data URLs must use base64 encoding");
-            text = text[(comma + 1)..];
-        }
-        // Check encoded length before allocating a potentially enormous decoded array.
-        if (text.Length > ((long)MaxAttachmentBytes + 2) / 3 * 4 + 1024)
-            throw Error(label, $"attachment exceeds {MaxAttachmentBytes} bytes");
+        if (text.Length == 0)
+            throw Error(label, "'data' must be base64 or a base64 data URL; paths and remote URLs are not read");
         byte[] bytes;
-        try { bytes = Convert.FromBase64String(text); }
+        try { bytes = MediaSource.DecodeBase64(text); }
         catch (FormatException) { throw Error(label, "'data' must be base64 or a base64 data URL; paths and remote URLs are not read"); }
         if (bytes.Length == 0 || bytes.Length > MaxAttachmentBytes)
             throw Error(label, $"decoded attachment must contain 1 to {MaxAttachmentBytes} bytes");
