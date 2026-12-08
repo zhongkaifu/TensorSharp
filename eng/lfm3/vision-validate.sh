@@ -26,7 +26,7 @@ cases=(synth:small:100:80:1 synth:wide:1000:250:2 synth:tall:360:1280:3 synth:sq
     synth:cap:3000:4000:6 synthvideo:svideo:320:256:75:30 "file:alpha:$repo/InferenceWeb.Tests/Fixtures/DeepSeek41Vision/alpha_ignored.png"
     "file:photo:$tree/tools/mtmd/test-1.jpeg" "video:mp4:$tree/tools/mtmd/test-3.mp4")
 TENSORSHARP_GGML_NO_UPDATE=1 dotnet build "$repo/eng/lfm3/Lfm3VisionProbe" -c Release -v q -nologo >/dev/null
-probe="$repo/eng/lfm3/Lfm3VisionProbe/bin/Release/net10.0/Lfm3VisionProbe"
+probe="$repo/eng/lfm3/Lfm3VisionProbe/bin/Release/net11.0/Lfm3VisionProbe"
 for type in ${MMPROJ_TYPES:-Q8_0 F16}; do
     mmproj="$models/mmproj-LFM3-Omni-2B-$type.gguf"
     "$probe" "$mmproj" "$out/ts-$type" --backend "$backend" --reps "$reps" "${cases[@]}" > "$out/ts-$type.log" 2>&1

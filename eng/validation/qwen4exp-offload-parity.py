@@ -109,7 +109,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     native_name = "GgmlOps.dll" if os.name == "nt" else "libGgmlOps.so"
-    native = root / "InferenceWeb.Tests/bin" / args.configuration / "net10.0" / native_name
+    native = root / "InferenceWeb.Tests/bin" / args.configuration / "net11.0" / native_name
     report = {"native_candidate_path": str(native),
               "native_candidate_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
               "ggml_revision": subprocess.check_output(

@@ -11,7 +11,7 @@ inputs; the independent audio frontend fixtures remain the numerical gate.
 ```bash
 dotnet build eng/validation/EmbeddingGemma2FrontendProbe -c Release \
   -p:TensorSharpSkipGgmlNative=true -p:TensorSharpSkipMlxNative=true
-dotnet eng/validation/EmbeddingGemma2FrontendProbe/bin/Release/net10.0/EmbeddingGemma2FrontendProbe.dll \
+dotnet eng/validation/EmbeddingGemma2FrontendProbe/bin/Release/net11.0/EmbeddingGemma2FrontendProbe.dll \
   --report docs/validation/embeddinggemma2/frontend.json --warmup 8 --repeats 50
 ```
 

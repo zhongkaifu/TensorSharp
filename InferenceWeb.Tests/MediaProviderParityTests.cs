@@ -21,7 +21,7 @@ namespace InferenceWeb.Tests;
 /// <para><b>Why an abstract class rather than more cases in
 /// <see cref="MediaProviderContractTests"/>:</b> the iOS provider cannot be executed by this
 /// test host — <c>TensorSharp.Models</c>'s <c>Media/Apple/</c> sources compile only for the
-/// <c>net10.0-ios</c> target framework, and a net10.0 xunit runner cannot load an iOS
+/// <c>net11.0-ios</c> target framework, and a net11.0 xunit runner cannot load an iOS
 /// assembly. What CAN be pinned here is the shape of the agreement: every assertion below is
 /// written against <see cref="IImageCodec"/> / <see cref="IVideoDecoder"/> /
 /// <see cref="IVideoEncoder"/> / <see cref="IAudioDecoder"/> and nothing else, so the Apple
@@ -676,7 +676,7 @@ public sealed class DesktopProviderParityTests : MediaProviderParityTests
 #if IOS || MACCATALYST
 /// <summary>
 /// The Apple stack. Compiled in only when this test project is built for an Apple target
-/// framework, which a net10.0 desktop test host is not — so on CI this class does not exist
+/// framework, which a net11.0 desktop test host is not — so on CI this class does not exist
 /// and the two subclasses above are what run. It is written out in full anyway because it is
 /// the contract the iOS provider is held to: nothing about the assertions above is
 /// desktop-specific, and the day this project grows an iOS head the provider is already

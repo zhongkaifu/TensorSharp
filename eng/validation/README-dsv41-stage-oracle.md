@@ -53,7 +53,7 @@ once per engine, with the same tokens, flags and environment. The recorded runs 
 setup, plus host-specific device selection and thread counts:
 
 ```sh
-probe=eng/validation/DeepSeek41DistributedProbe/bin/Release/net10.0/DeepSeek41DistributedProbe.dll
+probe=eng/validation/DeepSeek41DistributedProbe/bin/Release/net11.0/DeepSeek41DistributedProbe.dll
 run() {   # ENGINE_ENV OUTPUT BACKEND
   env MAX_CONTEXT=65536 KV_CACHE_DTYPE=f16 TS_PREFILL_WARMUP=0 TS_DSV4_UBATCH=256 \
       TS_DSV41_ENGRAM_DEVICE=0 TS_DSV41_YOCO_KEEP=0 TS_N_CPU_MOE=0 "$1" \

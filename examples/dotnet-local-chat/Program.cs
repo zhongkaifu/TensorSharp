@@ -172,7 +172,7 @@ sealed record Settings(Uri Endpoint, string? Model, string Prompt, string? Follo
     int TimeoutSeconds, bool ListModels, bool Help)
 {
     public const string Usage = """
-        Microsoft.Extensions.AI chat with a local TensorSharp server (.NET 10)
+        Microsoft.Extensions.AI chat with a local TensorSharp server (.NET 11)
         dotnet run -- [options]
           --list-models             Discover IDs using GET /v1/models
           --prompt TEXT             User message (default: a short introduction)

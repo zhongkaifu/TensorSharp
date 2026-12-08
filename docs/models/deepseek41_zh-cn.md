@@ -360,7 +360,7 @@ mkdir -p /workspace/models/deepseek41-dspark
 
 ## 运行已实现的路径
 
-需要安装 .NET 10 SDK、CMake、C++ 编译器，以及 `PATH` 上带 `nvcc` 的 CUDA 工具链。
+需要安装 .NET 11 SDK、CMake、C++ 编译器，以及 `PATH` 上带 `nvcc` 的 CUDA 工具链。
 从仓库根目录构建。此示例使用 A40 的 CUDA 架构 8.6；换其他 GPU 时，两处架构值都要改。
 命令指向修复后的下载；仍须在实际硬件上验证容量与推理行为：
 

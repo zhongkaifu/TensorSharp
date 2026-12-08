@@ -3,7 +3,7 @@ Build against an exact frozen host, without rebuilding production dependencies:
 ```sh
 dotnet build eng/validation/EmbeddingGemma2CompositeInputProbe -c Release \
   -p:TensorSharpCompositeProbeSnapshot=/absolute/frozen-host
-dotnet eng/validation/EmbeddingGemma2CompositeInputProbe/bin/Release/net10.0/EmbeddingGemma2CompositeInputProbe.dll \
+dotnet eng/validation/EmbeddingGemma2CompositeInputProbe/bin/Release/net11.0/EmbeddingGemma2CompositeInputProbe.dll \
   --model /absolute/embeddinggemma-2-Q8_0.gguf \
   --pair /absolute/completed-controlled-pair/results.json \
   --output /absolute/ignored/empty-proof-directory

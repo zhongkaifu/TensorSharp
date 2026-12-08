@@ -61,7 +61,7 @@ public class ChatLayeringTests
     [Fact]
     public void TheChatLibrary_DoesNotReferenceDistributedOrTheGpuBackends()
     {
-        // Distributed references Backends.Cuda; neither can be linked into a net10.0-ios
+        // Distributed references Backends.Cuda; neither can be linked into a net11.0-ios
         // app. Multi-node tensor parallelism reaches the pipeline through
         // ModelService.TensorParallelGroupFactory instead, and the backend availability
         // probes through BackendCatalogProbes in the Server.

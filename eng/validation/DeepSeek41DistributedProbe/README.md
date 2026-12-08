@@ -79,7 +79,7 @@ explicit SSH forwards may be used. Record the route and measure it with
 qualify an RDMA or low-latency fabric.
 
 ```bash
-probe=eng/validation/DeepSeek41DistributedProbe/bin/Release/net10.0/DeepSeek41DistributedProbe.dll
+probe=eng/validation/DeepSeek41DistributedProbe/bin/Release/net11.0/DeepSeek41DistributedProbe.dll
 model=artifacts/dsv41-managed-fixture/deepseek41-fixture.gguf
 tokens=artifacts/dsv41-managed-fixture/tokens.json
 weights_id=$(sha256sum "$model" | cut -d' ' -f1)

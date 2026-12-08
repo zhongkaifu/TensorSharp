@@ -46,7 +46,7 @@ public class HostOSTests
     [Fact]
     public void ADesktopHostIsNeverAPhone()
     {
-        // The test host is a desktop process (net10.0): a Mac is a Mac desktop, and
+        // The test host is a desktop process (net11.0): a Mac is a Mac desktop, and
         // nothing here is an iPhone, an iPad or an Apple TV.
         Assert.Equal(OperatingSystem.IsMacOS(), HostOS.IsMacDesktop);
         Assert.False(HostOS.IsAppleMobile);

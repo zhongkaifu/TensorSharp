@@ -68,7 +68,7 @@ def loadavg():
 # ---------------------------------------------------------------------------------------------- servers
 
 def ts_dll():
-    for p in [os.path.join(ROOT, "TensorSharp.Server.Host", "bin", "Release", "net10.0", "TensorSharp.Server.Host.dll"),
+    for p in [os.path.join(ROOT, "TensorSharp.Server.Host", "bin", "Release", "net11.0", "TensorSharp.Server.Host.dll"),
               os.path.join(ROOT, "TensorSharp.Server.Host", "bin", "TensorSharp.Server.Host.dll")]:
         if os.path.exists(p):
             return p

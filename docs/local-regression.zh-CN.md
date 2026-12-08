@@ -13,7 +13,7 @@
 | 配置审计 `--mode audit` | 仓库、Python 3.10+ | 检查配置和覆盖声明；不下载模型载荷、不运行模型 |
 | 离线计划 `--mode plan`，也是默认模式 | 同上；可提供已部署程序和本地模型目录 | 检查硬件、文件大小、运行时元数据、预算和场景前提；不执行推理 |
 | 使用已构建程序 `--mode run` | Python、完整 CLI/server/probe 发布目录及其运行依赖 | 校验模型身份并执行已选择场景 |
-| 从源码部署 | .NET 10 SDK、所选后端的原生工具链、独立构建目录 | 先构建原生库和宿主，再运行回归；构建和模型下载是不同阶段 |
+| 从源码部署 | .NET 11 SDK、所选后端的原生工具链、独立构建目录 | 先构建原生库和宿主，再运行回归；构建和模型下载是不同阶段 |
 
 框架依赖型 `.dll` 通过本地 `dotnet` 启动；自包含宿主可以直接传可执行文件。需要构建时安装完整 SDK，不能用只有 runtime 的安装代替。不要只复制一个 DLL：宿主依赖、原生库、CUDA 内核和运行时配置必须一起部署。
 
@@ -53,16 +53,16 @@ python eng/run-local-regression.py --mode plan --model-root D:\TensorSharp-model
 
 首次构建的 ggml 获取默认取上游最新 Release（最高的稳定版 `vX.Y.Z` 标签）。要求可复现时，通过 `TENSORSHARP_GGML_GIT_REF` 明确选择依赖 revision，并记录实际 checkout；已有依赖离线重建可用 `TENSORSHARP_GGML_NO_UPDATE=1`。不要修改上游 ggml 源码来绕过测试失败。
 
-现有默认输出位置如下；宿主并非都输出到 `bin/Release/net10.0`：
+现有默认输出位置如下；宿主并非都输出到 `bin/Release/net11.0`：
 
 | 程序/资产 | 默认路径 |
 |---|---|
 | CLI | `TensorSharp.Cli/bin/TensorSharp.Cli.dll` |
 | Server | `TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll` |
-| 固定历史 logit probe | `eng/ForcedLogitProbe/bin/Release/net10.0/ForcedLogitProbe.dll` |
-| HTTP SDK 客户端示例 | `examples/dotnet-local-chat/bin/Release/net10.0/TensorSharp.LocalChat.dll` |
-| 原生 IChatClient 示例 | `examples/tensorsharp-native-chat/bin/Release/net10.0/TensorSharp.NativeChat.dll` |
-| n-gram 对照基准宿主 | `benchmarks/AgentTurnBench/bin/Release/net10.0/AgentTurnBench.dll` |
+| 固定历史 logit probe | `eng/ForcedLogitProbe/bin/Release/net11.0/ForcedLogitProbe.dll` |
+| HTTP SDK 客户端示例 | `examples/dotnet-local-chat/bin/Release/net11.0/TensorSharp.LocalChat.dll` |
+| 原生 IChatClient 示例 | `examples/tensorsharp-native-chat/bin/Release/net11.0/TensorSharp.NativeChat.dll` |
+| n-gram 对照基准宿主 | `benchmarks/AgentTurnBench/bin/Release/net11.0/AgentTurnBench.dll` |
 | Windows GGML 构建树 | `TensorSharp.GGML.Native/build-windows` |
 | Linux/macOS GGML 构建树 | `TensorSharp.GGML.Native/build` |
 
@@ -70,7 +70,7 @@ python eng/run-local-regression.py --mode plan --model-root D:\TensorSharp-model
 
 ### Windows + CUDA
 
-准备 .NET 10 SDK、CMake 3.20+、Visual Studio 2022/2026 的 x64 C++ 构建工具、CUDA 13 和兼容驱动。脚本会定位 VS/CMake/Ninja；多工具包机器可通过 `CUDACXX` 指定真实的 `nvcc` 路径。构建可能联网获取上游 ggml、可选 cuDNN 或工具链，这些是构建依赖，不受运行器的模型下载额度控制。
+准备 .NET 11 SDK、CMake 3.20+、Visual Studio 2022/2026 的 x64 C++ 构建工具、CUDA 13 和兼容驱动。脚本会定位 VS/CMake/Ninja；多工具包机器可通过 `CUDACXX` 指定真实的 `nvcc` 路径。构建可能联网获取上游 ggml、可选 cuDNN 或工具链，这些是构建依赖，不受运行器的模型下载额度控制。
 
 下面在**独立 checkout 根目录**执行，先完成原生库，再构建托管宿主：
 
@@ -106,7 +106,7 @@ dotnet build eng/ForcedLogitProbe/ForcedLogitProbe.csproj -c Release -p:TensorSh
 
 ### macOS + Metal / 可选 MLX
 
-GGML Metal 构建需要 .NET 10 SDK、CMake 3.20+ 和 Xcode Command Line Tools。MLX 还需要完整 Xcode 与 Metal toolchain；详见 [MLX 构建说明](../DEVELOPMENT.md#build-the-native-mlx-library-macos-only)。以下只是供用户在获授权的本机执行的配方：
+GGML Metal 构建需要 .NET 11 SDK、CMake 3.20+ 和 Xcode Command Line Tools。MLX 还需要完整 Xcode 与 Metal toolchain；详见 [MLX 构建说明](../DEVELOPMENT.md#build-the-native-mlx-library-macos-only)。以下只是供用户在获授权的本机执行的配方：
 
 ```bash
 bash TensorSharp.GGML.Native/build-macos.sh

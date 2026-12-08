@@ -169,7 +169,7 @@ public class TensorAgentSolutionBuildTests
 
         // GgmlOps.xcframework's simulator slice is arm64 only, which is also the simulator
         // the iOS SDK picks on Apple silicon.
-        Assert.Contains("'$(_TensorAgentAppMachineArch)' == 'arm64'", ConditionOf(Head("net10.0-ios")), StringComparison.Ordinal);
+        Assert.Contains("'$(_TensorAgentAppMachineArch)' == 'arm64'", ConditionOf(Head("net11.0-ios")), StringComparison.Ordinal);
         Assert.Contains("OSArchitecture", PropertyValue("_TensorAgentAppMachineArch"), StringComparison.Ordinal);
     }
 
@@ -267,31 +267,31 @@ public class TensorAgentSolutionBuildTests
         // set, and the SDK signs with whatever team profile the Mac has installed.
         Assert.Contains("<CodesignKey Condition=\"$(RuntimeIdentifier.Contains('simulator'))\">-</CodesignKey>",
             File.ReadAllText(AppProjectPath), StringComparison.Ordinal);
-        Assert.Contains("-p:CodesignKey=-", Head("net10.0-ios").Attribute("Arguments")!.Value, StringComparison.Ordinal);
+        Assert.Contains("-p:CodesignKey=-", Head("net11.0-ios").Attribute("Arguments")!.Value, StringComparison.Ordinal);
         Assert.Contains("-p:RuntimeIdentifier=iossimulator-arm64", ScriptText("build-sim.sh"), StringComparison.Ordinal);
 
         // The app the build leaves is where the scripts look for it.
-        string mac = Normalize(Head("net10.0-maccatalyst").Attribute("App")!.Value);
-        Assert.EndsWith("net10.0-maccatalyst/maccatalyst-$(_TensorAgentAppProcessArch)/TensorAgent.app", mac, StringComparison.Ordinal);
-        Assert.Contains("net10.0-maccatalyst/\"*/TensorAgent.app", ScriptText("build-mac.sh"), StringComparison.Ordinal);
-        string ios = Normalize(Head("net10.0-ios").Attribute("App")!.Value);
-        Assert.EndsWith("net10.0-ios/iossimulator-arm64/TensorAgent.Maui.app", ios, StringComparison.Ordinal);
-        Assert.Contains("net10.0-ios/iossimulator-arm64/TensorAgent.Maui.app", ScriptText("build-sim.sh"), StringComparison.Ordinal);
+        string mac = Normalize(Head("net11.0-maccatalyst").Attribute("App")!.Value);
+        Assert.EndsWith("net11.0-maccatalyst/maccatalyst-$(_TensorAgentAppProcessArch)/TensorAgent.app", mac, StringComparison.Ordinal);
+        Assert.Contains("net11.0-maccatalyst/\"*/TensorAgent.app", ScriptText("build-mac.sh"), StringComparison.Ordinal);
+        string ios = Normalize(Head("net11.0-ios").Attribute("App")!.Value);
+        Assert.EndsWith("net11.0-ios/iossimulator-arm64/TensorAgent.Maui.app", ios, StringComparison.Ordinal);
+        Assert.Contains("net11.0-ios/iossimulator-arm64/TensorAgent.Maui.app", ScriptText("build-sim.sh"), StringComparison.Ordinal);
 
         // The Windows app is win-x64 only, as in build-windows.ps1, so it is built only where
         // the engine library is x64 too: on Windows on Arm that library is ARM64.
-        XElement windows = Head("net10.0-windows10.0.19041.0");
+        XElement windows = Head("net11.0-windows10.0.19041.0");
         Assert.Equal("-r win-x64", windows.Attribute("Arguments")!.Value);
         Assert.Contains("'-r', 'win-x64'", ScriptText("build-windows.ps1"), StringComparison.Ordinal);
-        Assert.EndsWith("net10.0-windows10.0.19041.0/win-x64/TensorAgent.Maui.exe", Normalize(windows.Attribute("App")!.Value), StringComparison.Ordinal);
+        Assert.EndsWith("net11.0-windows10.0.19041.0/win-x64/TensorAgent.Maui.exe", Normalize(windows.Attribute("App")!.Value), StringComparison.Ordinal);
         Assert.Contains("'$(_TensorAgentAppMachineArch)' != 'arm64'", ConditionOf(windows), StringComparison.Ordinal);
         Assert.Contains("'$(_TensorAgentAppMachineArch)' != 'arm64'",
             ConditionOf(Assert.Single(SolutionTargets.Descendants(Ns + "_TensorAgentAppTargetFramework"),
-                e => e.Attribute("Include")?.Value == "net10.0-windows10.0.19041.0")), StringComparison.Ordinal);
+                e => e.Attribute("Include")?.Value == "net11.0-windows10.0.19041.0")), StringComparison.Ordinal);
 
         // Each head names the script that builds it on its own, for its failure message.
-        Assert.Equal("TensorAgent/scripts/build-mac.sh", Head("net10.0-maccatalyst").Attribute("Script")?.Value);
-        Assert.Equal("TensorAgent/scripts/build-sim.sh", Head("net10.0-ios").Attribute("Script")?.Value);
+        Assert.Equal("TensorAgent/scripts/build-mac.sh", Head("net11.0-maccatalyst").Attribute("Script")?.Value);
+        Assert.Equal("TensorAgent/scripts/build-sim.sh", Head("net11.0-ios").Attribute("Script")?.Value);
         Assert.Equal("TensorAgent/scripts/build-windows.ps1", windows.Attribute("Script")?.Value);
     }
 
@@ -412,7 +412,7 @@ public class TensorAgentSolutionBuildTests
             .OrderBy(path => path, StringComparer.Ordinal)
             .ToArray();
         Assert.Equal(2, linked.Length);
-        Assert.Equal(linked, CheckedFor("net10.0-ios").Select(FromTargets).OrderBy(path => path, StringComparer.Ordinal).ToArray());
+        Assert.Equal(linked, CheckedFor("net11.0-ios").Select(FromTargets).OrderBy(path => path, StringComparer.Ordinal).ToArray());
 
         // A prerequisite is checked only where its head is built; otherwise an Intel Mac would
         // be told to stage files that can never make the iOS head build there.
@@ -426,10 +426,10 @@ public class TensorAgentSolutionBuildTests
         // the Mac head would otherwise fail inside the SDK on a missing NativeReference.
         Assert.Contains("<NativeReference Include=\"$(TensorAgentGgmlNativeDir)/libGgmlOps.dylib\" Kind=\"Dynamic\" />",
             File.ReadAllText(AppProjectPath), StringComparison.Ordinal);
-        XElement macEngine = Assert.Single(prerequisites, e => e.Attribute("Head")?.Value == "net10.0-maccatalyst");
+        XElement macEngine = Assert.Single(prerequisites, e => e.Attribute("Head")?.Value == "net11.0-maccatalyst");
         Assert.Equal("TensorSharp.GGML.Native/build/libGgmlOps.dylib", FromTargets(macEngine.Attribute("Include")!.Value));
         Assert.Equal("'$(_TensorAgentAppNativeSkipped)' == 'true'", macEngine.Attribute("Condition")?.Value);
-        XElement windowsEngine = Assert.Single(prerequisites, e => e.Attribute("Head")?.Value == "net10.0-windows10.0.19041.0");
+        XElement windowsEngine = Assert.Single(prerequisites, e => e.Attribute("Head")?.Value == "net11.0-windows10.0.19041.0");
         Assert.Equal("$(_TensorAgentWindowsEngine)", windowsEngine.Attribute("Include")?.Value);
         Assert.Equal("'$(_TensorAgentAppNativeSkipped)' == 'true'", windowsEngine.Attribute("Condition")?.Value);
         string[] windowsEngineCandidates = SolutionTargets.Descendants(Ns + "_TensorAgentWindowsEngine")

@@ -13,15 +13,15 @@
        live here, with NO project or package references at all, and both sides
        reference this.
 
-       net10.0 and not net10.0-ios, even though one consumer is an iOS app
-       extension: a net10.0-ios head consumes a net10.0 library without trouble,
-       whereas multi-targeting would make every net10.0 test project that reaches
+       net11.0 and not net11.0-ios, even though one consumer is an iOS app
+       extension: a net11.0-ios head consumes a net11.0 library without trouble,
+       whereas multi-targeting would make every net11.0 test project that reaches
        this through TensorAgent.Core resolve an iOS target framework at restore
        time and fail NETSDK1147 on an SDK with no iOS workload. That trap has
        already cost this repo a day once. -->
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>

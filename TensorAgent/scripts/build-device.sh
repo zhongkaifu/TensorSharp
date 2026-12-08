@@ -60,7 +60,7 @@ fi
 
 ARGS=(
   "${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/TensorAgent.Maui.csproj"
-  -f net10.0-ios
+  -f net11.0-ios
   -p:RuntimeIdentifier=ios-arm64
   -c "${CONFIGURATION}"
   -p:TensorSharpAppleTargets=true
@@ -118,7 +118,7 @@ fi
 echo "==> dotnet $(dotnet --version): TensorAgent.Maui (${CONFIGURATION}, ios-arm64; share extension ${TENSORAGENT_SHARE_EXTENSION})"
 dotnet build "${ARGS[@]}"
 
-APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net10.0-ios/ios-arm64/TensorAgent.Maui.app"
+APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net11.0-ios/ios-arm64/TensorAgent.Maui.app"
 [[ -d "${APP}" ]] || { echo "Build finished but the bundle is not at ${APP}" >&2; exit 1; }
 
 # The extension's two startup properties are a physical-device reliability contract,
@@ -126,7 +126,7 @@ APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net10.0-
 # condition/default change cannot silently put the crashing full-AOT managed-static
 # callback path back into an otherwise installable bundle.
 if [[ "${TENSORAGENT_SHARE_EXTENSION}" == "true" ]]; then
-    SHARE_LINKER_OPTIONS="${REPO_ROOT}/TensorAgent/src/TensorAgent.ShareExtension/obj/macos/${CONFIGURATION}/net10.0-ios/ios-arm64/custom-linker-options.txt"
+    SHARE_LINKER_OPTIONS="${REPO_ROOT}/TensorAgent/src/TensorAgent.ShareExtension/obj/macos/${CONFIGURATION}/net11.0-ios/ios-arm64/custom-linker-options.txt"
     [[ -f "${SHARE_LINKER_OPTIONS}" ]] \
         || { echo "Share extension linker options are missing at ${SHARE_LINKER_OPTIONS}" >&2; exit 1; }
     grep -Eq '^[[:space:]]*Interpreter=all[[:space:]]*$' "${SHARE_LINKER_OPTIONS}" \

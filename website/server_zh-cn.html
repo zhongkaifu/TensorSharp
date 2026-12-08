@@ -26,7 +26,7 @@
 
   <h2 id="start">1. 启动本地服务器</h2>
   <h3 id="e4b-fast-lane">快速开始（Gemma 4 E4B）</h3>
-  <p><a href="getting-started_zh-cn.html#install-dotnet">按平台安装 .NET 10 SDK</a>、Git、CMake 与 <code>curl</code>，然后在终端粘贴下面的命令。请为 7.48 GiB 模型下载与首次还原/构建预留时间，耗时取决于网络与机器性能。它会通过原生 GGML 桥接托管示例使用的 Gemma 4 E4B Q8_0，使用推荐的公开 <a href="https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF" target="_blank" rel="noopener"><code>ggml-org</code> 文件</a>。下面的代码块面向 Linux + NVIDIA（CUDA 构建还需要 CUDA Toolkit）：</p>
+  <p><a href="getting-started_zh-cn.html#install-dotnet">按平台安装 .NET 11 SDK</a>、Git、CMake 与 <code>curl</code>，然后在终端粘贴下面的命令。请为 7.48 GiB 模型下载与首次还原/构建预留时间，耗时取决于网络与机器性能。它会通过原生 GGML 桥接托管示例使用的 Gemma 4 E4B Q8_0，使用推荐的公开 <a href="https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF" target="_blank" rel="noopener"><code>ggml-org</code> 文件</a>。下面的代码块面向 Linux + NVIDIA（CUDA 构建还需要 CUDA Toolkit）：</p>
   <div class="callout warn"><div class="ic">🔐</div><p>独立服务器没有内置 API Key 身份验证。下面的命令使用 HTTP（没有 TLS），并显式绑定 <code>127.0.0.1</code> 供本机访问。省略 <code>--host</code> 时默认监听所有接口（<code>0.0.0.0</code>）。远程访问应经过主机防火墙与带身份验证的 HTTPS 反向代理；不要直接向不可信网络开放服务端口。</p></div>
   <pre data-lang="bash"><code>git clone https://github.com/zhongkaifu/TensorSharp.git
 cd TensorSharp

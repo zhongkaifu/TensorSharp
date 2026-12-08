@@ -130,7 +130,7 @@ content-capture variable itself. The SDK subscribes with `AddSource("TensorSharp
 
 ### 3.2 The `TensorSharp.Telemetry` project
 
-`net10.0`, packable, one project reference (`TensorSharp.Runtime`) and no ASP.NET Core dependency, because the CLI
+`net11.0`, packable, one project reference (`TensorSharp.Runtime`) and no ASP.NET Core dependency, because the CLI
 references it too. It contains:
 
 - `TelemetryOptions.FromEnvironment(TelemetryHost)`: every on/off and exporter rule in §4, in one tested place.
@@ -1439,7 +1439,7 @@ every item arrives twice.
 | `TensorSharp.Cli` | project `TensorSharp.Telemetry` | — |
 
 - Every other project takes no new package: the libraries use `System.Diagnostics` only.
-- `Azure.Monitor.OpenTelemetry.Exporter` 1.10.0 (`net10.0`) depends on `Azure.Core` 1.63.0,
+- `Azure.Monitor.OpenTelemetry.Exporter` 1.10.0 (`net11.0`) depends on `Azure.Core` 1.63.0,
   `OpenTelemetry.Extensions.Hosting` 1.18.0 (lifted to 1.20.1 by the direct reference, so one OpenTelemetry version
   resolves) and `OpenTelemetry.PersistentStorage.FileSystem` 1.1.1.
 - `TensorSharp.Telemetry` sets `IsPackable=true` (the repo default is false) and has `InternalsVisibleTo` for

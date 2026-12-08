@@ -15,7 +15,7 @@ import subprocess
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", type=Path, default=Path(__file__).resolve().parents[1] /
-                        "Ltx25LatentProbe/bin/Debug/net10.0/Ltx25LatentProbe.dll")
+                        "Ltx25LatentProbe/bin/Debug/net11.0/Ltx25LatentProbe.dll")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not args.probe.is_file():

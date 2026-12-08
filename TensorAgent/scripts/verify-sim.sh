@@ -351,8 +351,8 @@ for CHECK in ${SELFTESTS}; do
 done
 echo "ok  startup self-test: shell, python, node and both sandbox refusals"
 
-# 8. The media probe. TensorSharp.Models/Media/Apple compiles only for net10.0-ios, so
-#    the repo's net10.0 xunit suite cannot execute one line of it: this log line is the
+# 8. The media probe. TensorSharp.Models/Media/Apple compiles only for net11.0-ios, so
+#    the repo's net11.0 xunit suite cannot execute one line of it: this log line is the
 #    only place ImageIO and AVFoundation are actually run. The desktop suite pins the
 #    contract (InferenceWeb.Tests/MediaProviderParityTests runs the same assertions
 #    against the managed and Magick.NET providers), and MediaProbe runs it here.

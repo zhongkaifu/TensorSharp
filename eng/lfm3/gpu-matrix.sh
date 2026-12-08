@@ -25,8 +25,8 @@ steps="${STEPS:-64}"; ctx="${PPL_CTX:-1024}"; chunks="${PPL_CHUNKS:-32}"
 list=("$@")
 [ ${#list[@]} -eq 0 ] && list=(LFM3-1.7B-Q4_K_M.gguf LFM3-1.7B-Q8_0.gguf LFM3-1.7B-BF16.gguf LFM3-1.7B-QAD-Q4_0.gguf LFM3-1.7B-NVFP4.gguf)
 mkdir -p "$out"
-probe="$here/eng/ForcedLogitProbe/bin/Release/net10.0/ForcedLogitProbe.dll"
-lfm3probe="$here/eng/lfm3/Lfm3Probe/bin/Release/net10.0/Lfm3Probe.dll"
+probe="$here/eng/ForcedLogitProbe/bin/Release/net11.0/ForcedLogitProbe.dll"
+lfm3probe="$here/eng/lfm3/Lfm3Probe/bin/Release/net11.0/Lfm3Probe.dll"
 side_of() { case "$1" in ggml_vulkan) echo vk ;; *) echo cuda ;; esac; }
 has() { [[ " $phases " == *" $1 "* ]]; }
 

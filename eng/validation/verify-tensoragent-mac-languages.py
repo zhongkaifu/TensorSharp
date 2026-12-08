@@ -23,7 +23,7 @@ from urllib.request import Request, urlopen
 
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_APP = REPO / "TensorAgent/src/TensorAgent.Maui/bin/Debug/net10.0-maccatalyst/maccatalyst-arm64/TensorAgent.app"
+DEFAULT_APP = REPO / "TensorAgent/src/TensorAgent.Maui/bin/Debug/net11.0-maccatalyst/maccatalyst-arm64/TensorAgent.app"
 LANGUAGES = ["zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "en"]
 
 

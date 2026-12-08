@@ -35,17 +35,17 @@
 
 <span id="install-and-first-run"></span><span id="安装与首次运行"></span><h2 id="prerequisites">2 · 安装并匹配平台</h2>
 
-<h3 id="install-dotnet">源码构建需要 .NET 10 SDK</h3>
+<h3 id="install-dotnet">源码构建需要 .NET 11 SDK</h3>
 
 <div class="table-scroll"><table>
 <thead><tr><th scope="col">平台</th><th scope="col">安装与检查</th></tr></thead>
 <tbody>
-<tr><td>Windows</td><td>PowerShell：<code>winget install Microsoft.DotNet.SDK.10</code>。</td></tr>
-<tr><td>macOS</td><td>从 <a href="https://learn.microsoft.com/zh-cn/dotnet/core/install/macos">Microsoft</a> 安装 .NET 10 SDK；Apple 芯片选 Arm64，Intel 选 x64。</td></tr>
-<tr><td>Linux</td><td>按 <a href="https://learn.microsoft.com/zh-cn/dotnet/core/install/linux">发行版说明</a> 配置软件源并安装 .NET 10 SDK（通常为 <code>dotnet-sdk-10.0</code>）。</td></tr>
+<tr><td>Windows</td><td>PowerShell：<code>winget install Microsoft.DotNet.SDK.11</code>。</td></tr>
+<tr><td>macOS</td><td>从 <a href="https://learn.microsoft.com/zh-cn/dotnet/core/install/macos">Microsoft</a> 安装 .NET 11 SDK；Apple 芯片选 Arm64，Intel 选 x64。</td></tr>
+<tr><td>Linux</td><td>按 <a href="https://learn.microsoft.com/zh-cn/dotnet/core/install/linux">发行版说明</a> 配置软件源并安装 .NET 11 SDK（通常为 <code>dotnet-sdk-11.0</code>）。</td></tr>
 </tbody></table></div>
 
-<p>需要完整 SDK，只有 .NET Runtime 不足以构建。安装后打开新终端，确认列表中有 <code>10.0.x</code>：</p>
+<p>需要完整 SDK，只有 .NET Runtime 不足以构建。安装后打开新终端，确认列表中有 <code>11.0.x</code>：</p>
 
 <pre data-lang="bash"><code>dotnet --list-sdks</code></pre>
 
@@ -157,7 +157,7 @@ curl --fail http://127.0.0.1:8080/v1/models</code></pre>
 <div class="table-scroll"><table>
 <thead><tr><th scope="col">症状</th><th scope="col">下一步</th></tr></thead>
 <tbody>
-<tr><td>没有 <code>10.0.x</code> SDK</td><td>重新安装 SDK 后打开新终端，不要只安装 Runtime。</td></tr>
+<tr><td>没有 <code>11.0.x</code> SDK</td><td>重新安装 SDK 后打开新终端，不要只安装 Runtime。</td></tr>
 <tr><td>CMake、编译器或 GPU 库错误</td><td>核对<a href="backends_zh-cn.html#native-build">后端与原生构建指南</a>；不能构建原生代码时先使用下面的托管 CLI 路径。</td></tr>
 <tr><td>模型路径或内存错误</td><td>确认下载完成、文件名匹配、内存不止覆盖权重大小；使用模型卡支持的量化。</td></tr>
 <tr><td>服务端无法监听</td><td>保持 <code>--host 127.0.0.1</code>，换一个空闲 <code>--port</code>，并同时更新请求 URL。</td></tr>
@@ -205,7 +205,7 @@ curl --fail http://127.0.0.1:8080/v1/models</code></pre>
 
 <pre data-lang="bash"><code># Older Ubuntu releases needing the .NET backports package source:
 add-apt-repository ppa:dotnet/backports
-apt update &amp;&amp; apt install dotnet-sdk-10.0</code></pre>
+apt update &amp;&amp; apt install dotnet-sdk-11.0</code></pre>
 
 
 </details>

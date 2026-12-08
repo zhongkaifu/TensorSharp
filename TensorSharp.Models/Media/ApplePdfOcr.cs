@@ -12,7 +12,7 @@ namespace TensorSharp.Models.Media;
 
 /// <summary>Local whole-page PDF rasterization and text recognition using Apple's
 /// system CoreGraphics and Vision frameworks. No model, subprocess or network is used.
-/// This uses the C/Objective-C ABI so the same implementation runs in a net10.0 Mac
+/// This uses the C/Objective-C ABI so the same implementation runs in a net11.0 Mac
 /// host and in the iOS/Mac Catalyst app; it does not reference desktop-only packages.</summary>
 public static class ApplePdfOcr
 {

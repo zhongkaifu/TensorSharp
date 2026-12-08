@@ -12,7 +12,7 @@ otherwise idle CPU (no server/build/staging concurrently):
 
 ```sh
 dotnet build eng/validation/TokenSamplerArgmaxBench -c Release
-DOTNET_TieredCompilation=0 dotnet eng/validation/TokenSamplerArgmaxBench/bin/Release/net10.0/TokenSamplerArgmaxBench.dll \
+DOTNET_TieredCompilation=0 dotnet eng/validation/TokenSamplerArgmaxBench/bin/Release/net11.0/TokenSamplerArgmaxBench.dll \
   --sampler-source /ABS/REPO/TensorSharp.Runtime/TokenSampler.cs \
   --out /ABS/REPO/docs/validation/argmax/fresh.json --rounds 20 --iterations 100
 ```

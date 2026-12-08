@@ -268,7 +268,7 @@ TS_KVQ_MODEL=/models/Qwen3.5-9B-IQ4_XS.gguf TS_TEST_MODEL_DIR=/models \
   --filter 'FullyQualifiedName~QuantizedKvFusedGraphTests|FullyQualifiedName~Qwen35HolderSpeculationTests'
 
 dotnet build benchmarks/AgentTurnBench -c Release
-dotnet benchmarks/AgentTurnBench/bin/Release/net10.0/AgentTurnBench.dll \
+dotnet benchmarks/AgentTurnBench/bin/Release/net11.0/AgentTurnBench.dll \
   --model /models/gemma-4-E4B-it-IQ4_XS.gguf \
   --draft-model /models/gemma-4-E4B-it-assistant.Q8_0.gguf \
   --backend ggml_metal --chunk 1024 --scenarios short,long,spec \

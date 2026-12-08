@@ -75,7 +75,7 @@ for q8_0 K/V (the integration plan's session S5).
 ```
 dotnet build eng/LongContextQualityProbe -c Release
 python3 eng/validation/long-context-quality.py cases --preset full --out artifacts/prompt-attention/cases
-dotnet eng/LongContextQualityProbe/bin/Release/net10.0/LongContextQualityProbe.dll \
+dotnet eng/LongContextQualityProbe/bin/Release/net11.0/LongContextQualityProbe.dll \
     --model Qwen3.8-27B-NVFP4-MTP-N4_0.gguf --cases artifacts/prompt-attention/cases/cases.jsonl \
     --output artifacts/prompt-attention/attn8.jsonl --arms f16,8bit
 python3 eng/validation/long-context-quality.py report --ref artifacts/prompt-attention/attn8.jsonl:f16 \

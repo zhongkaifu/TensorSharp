@@ -57,7 +57,7 @@ def command_for(path):
 def find_binary(repo, explicit, project, name):
     if explicit:
         return command_for(explicit)
-    for folder in (repo / project / "bin", repo / project / "bin" / "Release" / "net10.0"):
+    for folder in (repo / project / "bin", repo / project / "bin" / "Release" / "net11.0"):
         for extension in ((".exe", ".dll") if os.name == "nt" else ("", ".dll")):
             found = command_for(folder / (name + extension))
             if found:

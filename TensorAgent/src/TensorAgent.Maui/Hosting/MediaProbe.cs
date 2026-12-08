@@ -35,8 +35,8 @@ public sealed record MediaProbeResult(string Providers, bool AllPassed, IReadOnl
 /// Runs the iOS media provider against real files, on the device, at startup.
 ///
 /// <para><b>Why this exists rather than a unit test:</b> <c>TensorSharp.Models</c>'s
-/// <c>Media/Apple/</c> sources compile only for the <c>net10.0-ios</c> target framework, and
-/// the repo's xunit suite is a net10.0 host that cannot load an iOS assembly. The desktop
+/// <c>Media/Apple/</c> sources compile only for the <c>net11.0-ios</c> target framework, and
+/// the repo's xunit suite is a net11.0 host that cannot load an iOS assembly. The desktop
 /// suite pins the CONTRACT — <c>InferenceWeb.Tests/MediaProviderParityTests</c> runs the same
 /// assertions against the managed and Magick.NET providers, and
 /// <c>AppleProviderMathTests</c> covers the alpha and display-matrix arithmetic that was

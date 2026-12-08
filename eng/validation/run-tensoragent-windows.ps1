@@ -21,7 +21,7 @@ if (-not $allowed) { throw 'Root must be inside repository docs/validation/ or a
 if (Test-Path -LiteralPath $evidenceRoot) { throw 'Use a fresh evidence directory for each run.' }
 $weightsPath = (Resolve-Path -LiteralPath $Weights).Path
 $projectorPath = if ($Projector) { (Resolve-Path -LiteralPath $Projector).Path } else { '' }
-$exe = Join-Path $repo "TensorAgent/src/TensorAgent.Maui/bin/$Configuration/net10.0-windows10.0.19041.0/win-x64/TensorAgent.Maui.exe"
+$exe = Join-Path $repo "TensorAgent/src/TensorAgent.Maui/bin/$Configuration/net11.0-windows10.0.19041.0/win-x64/TensorAgent.Maui.exe"
 if (-not (Test-Path -LiteralPath $exe)) { throw "Build the $Configuration Windows app first: $exe" }
 New-Item -ItemType Directory -Path (Join-Path $evidenceRoot 'Data') -Force | Out-Null
 @{ selectedModelId = $null; contextLength = $Context; maxTokens = 512; kvCacheDtype = 'q8_0';

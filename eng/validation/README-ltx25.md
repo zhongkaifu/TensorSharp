@@ -63,7 +63,7 @@ dotnet run -c Release --project eng/validation/Ltx25DenoiserAB -- fixture --back
   --fixtures InferenceWeb.Tests/Fixtures/Ltx25 --out artifacts/ltx25/ab/$LABEL-cuda.json
 dotnet run -c Release --project eng/validation/Ltx25DenoiserAB -- real --backend cuda \
   --checkpoint "$DENOISER" --lora "$SYNTHETIC_ADAPTER" --out artifacts/ltx25/ab/$LABEL-real.json
-dotnet eng/validation/Ltx25AbProbe/bin/Release/net10.0/Ltx25AbProbe.dll --model "$DENOISER" \
+dotnet eng/validation/Ltx25AbProbe/bin/Release/net11.0/Ltx25AbProbe.dll --model "$DENOISER" \
   --backend Cuda --cases cases.json --output artifacts/ltx25/ab --label $LABEL --repeats 1
 # Then, alternating the trees in ABBA order:
 python3 eng/validation/ltx25-ab-compare.py artifacts/ltx25/ab --a legacy --b runtime
@@ -414,7 +414,7 @@ dotnet test InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release \
   --filter 'FullyQualifiedName~MlxQ5KRepackTests|FullyQualifiedName~MlxBackendTests.MlxQuantizedMatmul|FullyQualifiedName~MlxBackendTests.MlxQuantizedRows|FullyQualifiedName~Ltx25PromptEncoderTests|FullyQualifiedName~Ltx25DenoiserTests'
 
 dotnet build eng/validation/MlxQ5KPackProbe -c Release
-dotnet eng/validation/MlxQ5KPackProbe/bin/Release/net10.0/MlxQ5KPackProbe.dll 7 \
+dotnet eng/validation/MlxQ5KPackProbe/bin/Release/net11.0/MlxQ5KPackProbe.dll 7 \
   > "$NEW_Q5_REPACK_REPORT"
 ```
 
@@ -1349,7 +1349,7 @@ For the recorded A40 modules:
 ```bash
 python3 eng/validation/ltx25-deploy-cuda-modules.py \
   --source artifacts/ltx25/end-to-end-parallel-final/cuda_kernels \
-  --destination InferenceWeb.Tests/bin/Release/net10.0/cuda_kernels \
+  --destination InferenceWeb.Tests/bin/Release/net11.0/cuda_kernels \
   --destination artifacts/ltx25/reference-cold-source-e2e-cuda-final/cuda_kernels \
   --module tensorsharp_kernels.ptx:b0178aab4c57a7f31109373afae4e324a4d25f2d0d5ee9fdd902ca10ef8b0f22:sm_86 \
   --module tensorsharp_ltx25.ptx:2e44927a4c6c59cb059d200c51d0990e1277ae1c716ed90a2bdb642ede9845d3:sm_61 \
@@ -1401,7 +1401,7 @@ excluded. Build without rebuilding upstream native dependencies:
 dotnet build eng/validation/Ltx25AttentionProbe -c Release \
   -p:TensorSharpSkipGgmlNative=true -p:TensorSharpSkipMlxNative=true
 # Deploy and verify device-compatible PTX as described above before execution.
-dotnet eng/validation/Ltx25AttentionProbe/bin/Release/net10.0/Ltx25AttentionProbe.dll \
+dotnet eng/validation/Ltx25AttentionProbe/bin/Release/net11.0/Ltx25AttentionProbe.dll \
   --warmup 2 --repeats 7 --output docs/validation/ltx25/attention-component.json
 ```
 

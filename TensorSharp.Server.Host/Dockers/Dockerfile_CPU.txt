@@ -12,10 +12,13 @@
 # 7860 (the Hugging Face Spaces default port), so the Space needs no `app_port`
 # override.
 
+ARG DOTNET_SDK_IMAGE=mcr.microsoft.com/dotnet/sdk:11.0.101
+ARG DOTNET_ASPNET_IMAGE=mcr.microsoft.com/dotnet/aspnet:11.0
+
 ############################################################
 # Stage 1 — build the server and the native GGML CPU bridge
 ############################################################
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM ${DOTNET_SDK_IMAGE} AS build
 
 # git    : clones TensorSharp and (during the build) ggml-org/ggml into ExternalProjects/ggml
 # cmake  : configures/builds the native GGML bridge (TensorSharp.GGML.Native/CMakeLists.txt)
@@ -49,7 +52,7 @@ RUN dotnet build TensorSharp.Server.Host/TensorSharp.Server.Host.csproj -c Relea
 ############################################################
 # Stage 2 — runtime image
 ############################################################
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+FROM ${DOTNET_ASPNET_IMAGE} AS runtime
 
 # libgomp1 : OpenMP runtime the native GGML CPU kernels link against.
 # wget     : downloads the GGUF model below.

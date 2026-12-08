@@ -4,8 +4,8 @@
        Visual Studio solution build, none of which runs the metaproj's Build target).
 
        TensorAgent's app, TensorAgent/src/TensorAgent.Maui, is built here instead of being
-       listed in TensorSharp.slnx. Its heads (net10.0-ios and net10.0-maccatalyst on a Mac,
-       net10.0-windows10.0.19041.0 on Windows) need the .NET MAUI workloads, which the SDKs
+       listed in TensorSharp.slnx. Its heads (net11.0-ios and net11.0-maccatalyst on a Mac,
+       net11.0-windows10.0.19041.0 on Windows) need the .NET MAUI workloads, which the SDKs
        on the Linux machines and containers that build this solution do not have; listed as
        a project, it would fail their restore with NETSDK1147. TensorAgent's
        platform-neutral projects (TensorAgent.Core, TensorAgent.Sharing, TensorAgent.Tests)
@@ -64,7 +64,7 @@
          TensorAgentDotnet overrides this choice; elsewhere use the solution's SDK. -->
     <_TensorAgentDotnet>$(TensorAgentDotnet)</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And '$(DOTNET_ROOT)' != '' And Exists('$(DOTNET_ROOT)/dotnet')">$(DOTNET_ROOT)/dotnet</_TensorAgentDotnet>
-    <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And Exists('$(HOME)/.dotnet/dotnet')">$(HOME)/.dotnet/dotnet</_TensorAgentDotnet>
+    <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And Exists('$(HOME)/.dotnet/dotnet') And Exists('$(HOME)/.dotnet/sdk/$(NETCoreSdkVersion)')">$(HOME)/.dotnet/dotnet</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == ''">$(DOTNET_HOST_PATH)</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And Exists('$(MSBuildBinPath)/../../dotnet')">$([MSBuild]::NormalizePath('$(MSBuildBinPath)/../../dotnet'))</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And Exists('$(MSBuildBinPath)/../../dotnet.exe')">$([MSBuild]::NormalizePath('$(MSBuildBinPath)/../../dotnet.exe'))</_TensorAgentDotnet>
@@ -97,33 +97,33 @@
 
   <ItemGroup Condition="'$(SolutionFileName)' == 'TensorSharp.slnx' And $([MSBuild]::IsOSPlatform('OSX'))">
     <!-- Every target framework the head restores here; each needs its workload. -->
-    <_TensorAgentAppTargetFramework Include="net10.0-maccatalyst;net10.0-ios" />
-    <_TensorAgentAppHead Include="net10.0-maccatalyst"
+    <_TensorAgentAppTargetFramework Include="net11.0-maccatalyst;net11.0-ios" />
+    <_TensorAgentAppHead Include="net11.0-maccatalyst"
                          DisplayName="Mac app"
                          Script="TensorAgent/scripts/build-mac.sh"
                          Arguments="-p:TensorSharpAppleTargets=true"
-                         App="$(_TensorAgentAppBin)net10.0-maccatalyst/maccatalyst-$(_TensorAgentAppProcessArch)/TensorAgent.app" />
+                         App="$(_TensorAgentAppBin)net11.0-maccatalyst/maccatalyst-$(_TensorAgentAppProcessArch)/TensorAgent.app" />
     <!-- GgmlOps.xcframework's simulator slice is arm64 only. -->
-    <_TensorAgentAppHead Include="net10.0-ios"
+    <_TensorAgentAppHead Include="net11.0-ios"
                          Condition="'$(_TensorAgentAppMachineArch)' == 'arm64'"
                          DisplayName="iOS simulator app"
                          Script="TensorAgent/scripts/build-sim.sh"
                          Arguments="-p:TensorSharpAppleTargets=true -p:CodesignKey=-"
-                         App="$(_TensorAgentAppBin)net10.0-ios/iossimulator-arm64/TensorAgent.Maui.app" />
+                         App="$(_TensorAgentAppBin)net11.0-ios/iossimulator-arm64/TensorAgent.Maui.app" />
     <!-- Not in git; TensorAgent/README.md, "Build and run". Checked only where the head is built. -->
     <_TensorAgentAppPrerequisite Include="$(MSBuildThisFileDirectory)TensorSharp.GGML.Native/build-ios/GgmlOps.xcframework"
                                  Condition="'$(_TensorAgentAppMachineArch)' == 'arm64'"
-                                 Head="net10.0-ios"
+                                 Head="net11.0-ios"
                                  HeadName="iOS simulator app"
                                  MadeBy="TensorSharp.GGML.Native/build-ios.sh" />
     <_TensorAgentAppPrerequisite Include="$(MSBuildThisFileDirectory)TensorAgent/python-runtime/simulator/Frameworks/Python.framework"
                                  Condition="'$(_TensorAgentAppMachineArch)' == 'arm64'"
-                                 Head="net10.0-ios"
+                                 Head="net11.0-ios"
                                  HeadName="iOS simulator app"
                                  MadeBy="eng/fetch-python-ios.sh, then TensorAgent/scripts/prepare-python.sh" />
     <_TensorAgentAppPrerequisite Include="$(MSBuildThisFileDirectory)TensorSharp.GGML.Native/build/libGgmlOps.dylib"
                                  Condition="'$(_TensorAgentAppNativeSkipped)' == 'true'"
-                                 Head="net10.0-maccatalyst"
+                                 Head="net11.0-maccatalyst"
                                  HeadName="Mac app"
                                  MadeBy="a build without TensorSharpSkipGgmlNative (or TensorSharp.GGML.Native/build-macos.sh)" />
   </ItemGroup>
@@ -135,15 +135,15 @@
   </PropertyGroup>
 
   <ItemGroup Condition="'$(SolutionFileName)' == 'TensorSharp.slnx' And $([MSBuild]::IsOSPlatform('Windows')) And '$(_TensorAgentAppMachineArch)' != 'arm64'">
-    <_TensorAgentAppTargetFramework Include="net10.0-windows10.0.19041.0" />
-    <_TensorAgentAppHead Include="net10.0-windows10.0.19041.0"
+    <_TensorAgentAppTargetFramework Include="net11.0-windows10.0.19041.0" />
+    <_TensorAgentAppHead Include="net11.0-windows10.0.19041.0"
                          DisplayName="Windows app"
                          Script="TensorAgent/scripts/build-windows.ps1"
                          Arguments="-r win-x64"
-                         App="$(_TensorAgentAppBin)net10.0-windows10.0.19041.0/win-x64/TensorAgent.Maui.exe" />
+                         App="$(_TensorAgentAppBin)net11.0-windows10.0.19041.0/win-x64/TensorAgent.Maui.exe" />
     <_TensorAgentAppPrerequisite Include="$(_TensorAgentWindowsEngine)"
                                  Condition="'$(_TensorAgentAppNativeSkipped)' == 'true'"
-                                 Head="net10.0-windows10.0.19041.0"
+                                 Head="net11.0-windows10.0.19041.0"
                                  HeadName="Windows app"
                                  MadeBy="a build without TensorSharpSkipGgmlNative (or TensorSharp.GGML.Native/build-windows.ps1)" />
   </ItemGroup>

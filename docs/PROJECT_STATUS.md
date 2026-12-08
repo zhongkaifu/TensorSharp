@@ -305,8 +305,8 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
   See [the Mac's own models](../TensorAgent/README.md#the-macs-own-models).
 
 - **TensorAgent builds for the Mac and Windows as well as the iPhone.** The app's
-  project now targets `net10.0-ios;net10.0-maccatalyst` (and
-  `net10.0-windows10.0.19041.0` on a Windows machine), so building the iOS app also
+  project now targets `net11.0-ios;net11.0-maccatalyst` (and
+  `net11.0-windows10.0.19041.0` on a Windows machine), so building the iOS app also
   needs the `maui-maccatalyst` workload, and the build switch `TensorSharpIosTargets`
   is renamed `TensorSharpAppleTargets` (it now also builds `TensorSharp.Models`'
   Mac Catalyst slice). The app's launcher icon and splash draw their "TA" as outlines

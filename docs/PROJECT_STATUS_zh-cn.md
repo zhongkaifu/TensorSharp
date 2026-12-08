@@ -228,8 +228,8 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
   [Mac 专属模型](../TensorAgent/README.md#the-macs-own-models)。
 
 - **TensorAgent 除 iPhone 外还可构建为 Mac 与 Windows 应用。** 应用项目现在以
-  `net10.0-ios;net10.0-maccatalyst` 为目标（在 Windows 机器上为
-  `net10.0-windows10.0.19041.0`），因此构建 iOS 应用也需要安装 `maui-maccatalyst`
+  `net11.0-ios;net11.0-maccatalyst` 为目标（在 Windows 机器上为
+  `net11.0-windows10.0.19041.0`），因此构建 iOS 应用也需要安装 `maui-maccatalyst`
   workload；构建开关 `TensorSharpIosTargets` 更名为 `TensorSharpAppleTargets`（它现在也会构建
   `TensorSharp.Models` 的 Mac Catalyst 切片）。应用图标与启动画面中的 “TA” 改为矢量轮廓而不是
   SVG 文本，因为 MAUI 10.0.110 的图像工具遇到任何 `<text>` 都会抛出异常。详见

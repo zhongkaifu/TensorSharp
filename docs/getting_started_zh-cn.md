@@ -28,15 +28,15 @@ CLI/服务端也有 [自包含发布归档](https://github.com/zhongkaifu/Tensor
 ## 2 · 安装并匹配平台
 
 <a id="install-dotnet"></a>
-### 源码构建需要 .NET 10 SDK
+### 源码构建需要 .NET 11 SDK
 
 | 平台 | 安装与检查 |
 | --- | --- |
-| Windows | PowerShell：`winget install Microsoft.DotNet.SDK.10`。 |
-| macOS | 从 [Microsoft](https://learn.microsoft.com/zh-cn/dotnet/core/install/macos) 安装 .NET 10 SDK；Apple 芯片选 Arm64，Intel 选 x64。 |
-| Linux | 按 [发行版说明](https://learn.microsoft.com/zh-cn/dotnet/core/install/linux) 配置软件源并安装 .NET 10 SDK（通常为 `dotnet-sdk-10.0`）。 |
+| Windows | PowerShell：`winget install Microsoft.DotNet.SDK.11`。 |
+| macOS | 从 [Microsoft](https://learn.microsoft.com/zh-cn/dotnet/core/install/macos) 安装 .NET 11 SDK；Apple 芯片选 Arm64，Intel 选 x64。 |
+| Linux | 按 [发行版说明](https://learn.microsoft.com/zh-cn/dotnet/core/install/linux) 配置软件源并安装 .NET 11 SDK（通常为 `dotnet-sdk-11.0`）。 |
 
-需要完整 SDK，只有 .NET Runtime 不足以构建。安装后打开新终端，确认列表中有 `10.0.x`：
+需要完整 SDK，只有 .NET Runtime 不足以构建。安装后打开新终端，确认列表中有 `11.0.x`：
 
 ```bash
 dotnet --list-sdks
@@ -171,7 +171,7 @@ curl --fail http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: applicat
 
 | 症状 | 下一步 |
 | --- | --- |
-| 没有 `10.0.x` SDK | 重新安装 SDK 后打开新终端，不要只安装 Runtime。 |
+| 没有 `11.0.x` SDK | 重新安装 SDK 后打开新终端，不要只安装 Runtime。 |
 | CMake、编译器或 GPU 库错误 | 核对[后端与原生构建指南](../USAGE_zh-cn.md#计算后端)；不能构建原生代码时先使用下面的托管 CLI 路径。 |
 | 模型路径或内存错误 | 确认下载完成、文件名匹配、内存不止覆盖权重大小；使用模型卡支持的量化。 |
 | 服务端无法监听 | 保持 `--host 127.0.0.1`，换一个空闲 `--port`，并同时更新请求 URL。 |
@@ -229,7 +229,7 @@ dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipGgmlNative=tru
 ```bash
 # Older Ubuntu releases needing the .NET backports package source:
 add-apt-repository ppa:dotnet/backports
-apt update && apt install dotnet-sdk-10.0
+apt update && apt install dotnet-sdk-11.0
 ```
 
 

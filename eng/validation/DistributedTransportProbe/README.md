@@ -25,7 +25,7 @@ route and one quiet period; measure your own.
 
 ```bash
 dotnet build eng/validation/DistributedTransportProbe/DistributedTransportProbe.csproj -c Release
-probe=eng/validation/DistributedTransportProbe/bin/Release/net10.0/DistributedTransportProbe.dll
+probe=eng/validation/DistributedTransportProbe/bin/Release/net11.0/DistributedTransportProbe.dll
 
 # Start on node 1 before starting node 0; use the same reachable peer list.
 dotnet "$probe" --node-id 1 --peers NODE0:9500,NODE1:9500 \

@@ -25,15 +25,15 @@ The CLI/server also have [self-contained release archives](https://github.com/zh
 ## 2 · Install and match your platform
 
 <a id="install-dotnet"></a>
-### Source builds need the .NET 10 SDK
+### Source builds need the .NET 11 SDK
 
 | Platform | Install and check |
 | --- | --- |
-| Windows | PowerShell: `winget install Microsoft.DotNet.SDK.10`. |
-| macOS | Install the .NET 10 SDK from [Microsoft](https://learn.microsoft.com/en-us/dotnet/core/install/macos): Arm64 for Apple Silicon, x64 for Intel. |
-| Linux | Follow the [distribution instructions](https://learn.microsoft.com/en-us/dotnet/core/install/linux), configure its package feed and install the .NET 10 SDK (commonly `dotnet-sdk-10.0`). |
+| Windows | PowerShell: `winget install Microsoft.DotNet.SDK.11`. |
+| macOS | Install the .NET 11 SDK from [Microsoft](https://learn.microsoft.com/en-us/dotnet/core/install/macos): Arm64 for Apple Silicon, x64 for Intel. |
+| Linux | Follow the [distribution instructions](https://learn.microsoft.com/en-us/dotnet/core/install/linux), configure its package feed and install the .NET 11 SDK (commonly `dotnet-sdk-11.0`). |
 
-Install the full SDK; the .NET Runtime alone cannot build this source. Open a new terminal and confirm a `10.0.x` SDK is listed:
+Install the full SDK; the .NET Runtime alone cannot build this source. Open a new terminal and confirm a `11.0.x` SDK is listed:
 
 ```bash
 dotnet --list-sdks
@@ -167,7 +167,7 @@ Check that `choices[0].message.content` contains text. With the Web UI available
 
 | Symptom | Next check |
 | --- | --- |
-| No `10.0.x` SDK | Install the SDK and open a new terminal; the runtime alone is insufficient. |
+| No `11.0.x` SDK | Install the SDK and open a new terminal; the runtime alone is insufficient. |
 | CMake, compiler or GPU library error | Check the [backend and native-build guide](../USAGE.md#compute-backends); when native builds are unavailable, try the managed CLI path below. |
 | Model path or memory error | Confirm a complete download, matching filename and room beyond weight size; choose a supported quantization. |
 | Server cannot listen | Keep `--host 127.0.0.1`, choose a free `--port`, and update request URLs together. |
@@ -220,7 +220,7 @@ For native ggml source builds, `TENSORSHARP_GGML_NO_UPDATE=1` skips subsequent n
 ```bash
 # Older Ubuntu releases needing the .NET backports package source:
 add-apt-repository ppa:dotnet/backports
-apt update && apt install dotnet-sdk-10.0
+apt update && apt install dotnet-sdk-11.0
 ```
 
 

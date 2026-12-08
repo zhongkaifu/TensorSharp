@@ -19,7 +19,7 @@ Serialize execution with other jobs on the device:
 ```sh
 python3 eng/validation/exclusive-resource.py --lock artifacts/gpu-compute.lock \
   --label cuda-nvfp4-prefill-probe -- \
-  dotnet eng/validation/CudaNvfp4PrefillProbe/bin/Release/net10.0/CudaNvfp4PrefillProbe.dll \
+  dotnet eng/validation/CudaNvfp4PrefillProbe/bin/Release/net11.0/CudaNvfp4PrefillProbe.dll \
   --rows 1024,4096 --warmup 5 --pairs 7 --device 0 \
   --output artifacts/cuda-nvfp4-prefill/results.json
 ```

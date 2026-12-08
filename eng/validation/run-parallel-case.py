@@ -318,7 +318,7 @@ def main():
     if a.media_projector and any(arg.split('=', 1)[0] == '--mmproj' for arg in extra):
         p.error("--media-projector supplies --mmproj; do not specify both")
     project = "AgentTurnBench" if a.agent_turn else "TensorSharp.Server.Host" if a.server else "TensorSharp.Cli"
-    binary = (a.repo / "benchmarks/AgentTurnBench/bin/Release/net10.0") if a.agent_turn else a.repo / project / "bin"
+    binary = (a.repo / "benchmarks/AgentTurnBench/bin/Release/net11.0") if a.agent_turn else a.repo / project / "bin"
     command = [a.dotnet, str(binary / (project + ".dll")),
                "--model", str(a.model), "--backend", "ggml_cuda"]
     command += ["--out", str(a.output / "rows.json")] if a.agent_turn else ["--host", "127.0.0.1", "--port", str(a.port)] if a.server else [] if a.worker else [

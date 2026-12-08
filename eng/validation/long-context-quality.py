@@ -11,7 +11,7 @@ Three steps, the middle one in eng/LongContextQualityProbe (one loaded model, ar
               greedy    256 greedy tokens after code prompts cut at method boundaries (identity between arms)
               chat      retrieval (five vault records at fixed depths: codes, document order, neighbours, 8K-128K),
                         GSM8K and HumanEval subsets behind a long shared reference (pinned upstream files)
-  (probe)   dotnet eng/LongContextQualityProbe/bin/Release/net10.0/LongContextQualityProbe.dll --model M --cases
+  (probe)   dotnet eng/LongContextQualityProbe/bin/Release/net11.0/LongContextQualityProbe.dll --model M --cases
             CASES/cases.jsonl --output RUN.jsonl --arms f16,8bit         (or one arm a process: --kv-cache-dtype q8_0)
   report    pair a reference arm with a candidate arm (any two RUN.jsonl:ARM), grade, and check pre-registered gates: a gate is
             PASS only over all its cases (a case the candidate failed and the reference ran is a FAIL; others not paired make

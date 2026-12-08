@@ -9,12 +9,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $projectPath = Join-Path $repoRoot 'TensorAgent/src/TensorAgent.Maui/TensorAgent.Maui.csproj'
-$outputPath = Join-Path $repoRoot "TensorAgent/src/TensorAgent.Maui/bin/$Configuration/net10.0-windows10.0.19041.0/win-x64"
+$outputPath = Join-Path $repoRoot "TensorAgent/src/TensorAgent.Maui/bin/$Configuration/net11.0-windows10.0.19041.0/win-x64"
 $binaryPath = Join-Path $outputPath 'TensorAgent.Maui.exe'
 $runningApp = Get-Process -Name TensorAgent.Maui -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $binaryPath }
 if ($runningApp) { throw 'Close this TensorAgent instance before rebuilding it.' }
 
-$buildArgs = @('build', $projectPath, '-f', 'net10.0-windows10.0.19041.0', '-r', 'win-x64', '-c', $Configuration, '-m:1', '--nologo')
+$buildArgs = @('build', $projectPath, '-f', 'net11.0-windows10.0.19041.0', '-r', 'win-x64', '-c', $Configuration, '-m:1', '--nologo')
 if ($PackageSource.Count) {
     $restoreArgs = @('restore', $projectPath, '-r', 'win-x64', '--nologo')
     foreach ($source in $PackageSource) { $restoreArgs += @('--source', $source) }

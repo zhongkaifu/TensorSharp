@@ -79,7 +79,7 @@ LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 NODE = re.compile(r"(?:([A-Za-z0-9._-]+)@)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(\d{1,5}))?")
 BINARIES = {"cli": "TensorSharp.Cli/bin/TensorSharp.Cli.dll",
             "server": "TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll",
-            "probe": "eng/validation/DeepSeek41DistributedProbe/bin/Release/net10.0/DeepSeek41DistributedProbe.dll"}
+            "probe": "eng/validation/DeepSeek41DistributedProbe/bin/Release/net11.0/DeepSeek41DistributedProbe.dll"}
 # Sources hashed into each node's source fingerprint. TensorSharp.Backends.Cuda holds the direct CUDA engine
 # that --backend cuda runs (Dsv4CudaEngine, its .cu kernels, and the committed PTX that a build without nvcc
 # loads); the rest of that engine is in TensorSharp.Models, TensorSharp.Distributed and TensorSharp.Core.

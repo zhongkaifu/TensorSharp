@@ -4,13 +4,13 @@
        WebView behind an in-process loopback HTTP server, with the TensorSharp engine in
        the same process. One project, three heads:
 
-         net10.0-ios                   iPhone and iPad. Statically links TensorSharp's
+         net11.0-ios                   iPhone and iPad. Statically links TensorSharp's
                                        GgmlOps.xcframework, embeds CPython and runs the
                                        model's code inside the app.
-         net10.0-maccatalyst           The Mac desktop app. Ships the desktop
+         net11.0-maccatalyst           The Mac desktop app. Ships the desktop
                                        libGgmlOps.dylib and runs the model's code as real
                                        processes confined by Seatbelt, as the desktop hosts do.
-         net10.0-windows10.0.19041.0   The Windows desktop app, built on Windows. Ships
+         net11.0-windows10.0.19041.0   The Windows desktop app, built on Windows. Ships
                                        GgmlOps.dll.
 
        Build the Apple heads only with the user-local SDK that carries the maui-ios and
@@ -18,8 +18,8 @@
        ../../README.md). -->
 
   <PropertyGroup>
-    <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('windows'))">net10.0-ios;net10.0-maccatalyst</TargetFrameworks>
-    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">net10.0-windows10.0.19041.0</TargetFrameworks>
+    <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('windows'))">net11.0-ios;net11.0-maccatalyst</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">net11.0-windows10.0.19041.0</TargetFrameworks>
     <!-- The inner build's platform (ios, maccatalyst, windows), for the conditions below.
          The SDK sets TargetPlatformIdentifier only after the project body is evaluated. -->
     <TensorAgentPlatform>$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)'))</TensorAgentPlatform>
@@ -79,11 +79,11 @@
          different sets of global properties. -->
     <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>
     <TensorSharpSkipMlxNative>true</TensorSharpSkipMlxNative>
-    <!-- TensorSharp.Models builds its net10.0-ios and net10.0-maccatalyst slices only
+    <!-- TensorSharp.Models builds its net11.0-ios and net11.0-maccatalyst slices only
          when asked, because the desktop hosts must not pay for Apple targets they cannot
          use. Those slices are where the AVFoundation/ImageIO media provider lives, which
          is what lets the app decode a HEIC photo straight off the camera. The Windows
-         head uses the net10.0 slice and its desktop media provider. -->
+         head uses the net11.0 slice and its desktop media provider. -->
     <TensorSharpAppleTargets Condition="'$(TensorAgentPlatform)' != 'windows'">true</TensorSharpAppleTargets>
     <TensorSharpNativeSkipProperties>TensorSharpSkipGgmlNative=true;TensorSharpSkipMlxNative=true</TensorSharpNativeSkipProperties>
     <TensorSharpNativeSkipProperties Condition="!$([MSBuild]::IsOSPlatform('windows'))">$(TensorSharpNativeSkipProperties);TensorSharpAppleTargets=true</TensorSharpNativeSkipProperties>

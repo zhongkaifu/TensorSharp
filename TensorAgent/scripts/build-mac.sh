@@ -29,15 +29,15 @@ echo "==> dotnet $(dotnet --version): building TensorAgent.Maui (${CONFIGURATION
 # build-sim.sh: restore resolves TensorSharp.Models' target frameworks before a
 # ProjectReference's AdditionalProperties apply. Single-node for the same reason too.
 dotnet build "${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/TensorAgent.Maui.csproj" \
-    -f net10.0-maccatalyst \
+    -f net11.0-maccatalyst \
     -c "${CONFIGURATION}" \
     -p:TensorSharpAppleTargets=true \
     -m:1 \
     -nologo
 
-APP="$(ls -d "${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net10.0-maccatalyst/"*/TensorAgent.app 2>/dev/null | head -1)"
+APP="$(ls -d "${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net11.0-maccatalyst/"*/TensorAgent.app 2>/dev/null | head -1)"
 if [[ -z "${APP}" || ! -d "${APP}" ]]; then
-    echo "Build finished but no TensorAgent.app is under bin/${CONFIGURATION}/net10.0-maccatalyst/" >&2
+    echo "Build finished but no TensorAgent.app is under bin/${CONFIGURATION}/net11.0-maccatalyst/" >&2
     exit 1
 fi
 echo "App: ${APP}"
@@ -87,7 +87,7 @@ changed_input() {
 for OTHER_CONFIGURATION in Debug Release; do
     [[ "${OTHER_CONFIGURATION}" == "${CONFIGURATION}" ]] && continue
     # Never built: ls fails, which must not fail a build that succeeded.
-    OTHER="$(ls -d "${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${OTHER_CONFIGURATION}/net10.0-maccatalyst/"*/TensorAgent.app 2>/dev/null | head -1)" || true
+    OTHER="$(ls -d "${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${OTHER_CONFIGURATION}/net11.0-maccatalyst/"*/TensorAgent.app 2>/dev/null | head -1)" || true
     [[ -n "${OTHER}" ]] || continue
     BUILT="${OTHER}/Contents/_CodeSignature/CodeResources"
     [[ -f "${BUILT}" ]] || BUILT="$(ls -t "${OTHER}"/Contents/MonoBundle/*.dll 2>/dev/null | head -1)" || true

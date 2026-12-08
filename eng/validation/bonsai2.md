@@ -92,7 +92,7 @@ compatible with the existing managed probe:
 
 ```sh
 MAX_CONTEXT=2048 KV_CACHE_DTYPE=f16 dotnet \
-  benchmarks/ParityHarness/bin/Release/net10.0/ParityHarness.dll \
+  benchmarks/ParityHarness/bin/Release/net11.0/ParityHarness.dll \
   /path/to/Ternary-Bonsai-2-27B-PQ2_0.gguf --ref \
   docs/validation/bonsai2/pq2-golden.json ggml_metal 32
 ```
@@ -147,7 +147,7 @@ sets context depth; for example:
 
 ```sh
 MAX_CONTEXT=2048 KV_CACHE_DTYPE=f16 TS_PREFILL_CHUNK=512 dotnet \
-  benchmarks/ParityHarness/bin/Release/net10.0/ParityHarness.dll \
+  benchmarks/ParityHarness/bin/Release/net11.0/ParityHarness.dll \
   /path/to/Ternary-Bonsai-2-27B-PQ2_0.gguf --bench ggml_metal 128,512 64 3 128
 ```
 

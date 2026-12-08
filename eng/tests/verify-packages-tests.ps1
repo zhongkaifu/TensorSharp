@@ -72,7 +72,7 @@ function New-FixturePackage {
 <package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
   <metadata>
     <id>$Id</id><version>$Version</version><authors>fixture</authors><description>fixture</description>
-    <dependencies><group targetFramework="net10.0">$dependencyXml</group></dependencies>
+    <dependencies><group targetFramework="net11.0">$dependencyXml</group></dependencies>
   </metadata>
 </package>
 "@
@@ -82,7 +82,7 @@ function New-FixturePackage {
         $writer = [System.IO.StreamWriter]::new($entry.Open())
         try { $writer.Write($xml) }
         finally { $writer.Dispose() }
-        $zip.CreateEntry("lib/net10.0/$Id.dll") | Out-Null
+        $zip.CreateEntry("lib/net11.0/$Id.dll") | Out-Null
     }
     finally { $zip.Dispose() }
 

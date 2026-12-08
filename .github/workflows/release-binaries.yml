@@ -104,7 +104,7 @@ jobs:
             rid: linux-x64
             cuda: true
           - name: osx-arm64
-            os: macos-26
+            os: xcode-27
             rid: osx-arm64
             cuda: false
     runs-on: ${{ matrix.os }}
@@ -133,7 +133,7 @@ jobs:
         if: ${{ runner.os == 'macOS' }}
         shell: bash
         env:
-          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+          DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
           TENSORAGENT_MACOS_APPLICATION_P12_BASE64: ${{ secrets.TENSORAGENT_MACOS_APPLICATION_P12_BASE64 }}
           TENSORAGENT_MACOS_APPLICATION_P12_PASSWORD: ${{ secrets.TENSORAGENT_MACOS_APPLICATION_P12_PASSWORD }}
           TENSORAGENT_MACOS_INSTALLER_P12_BASE64: ${{ secrets.TENSORAGENT_MACOS_INSTALLER_P12_BASE64 }}
@@ -282,16 +282,11 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         env:
-          # Install into a root of its own. The hosted images ship newer SDKs
-          # (11.0.100 since late November 2026) in the default root, and with no
-          # global.json the muxer picks the newest one: `dotnet workload install
-          # --version 10.0.303.1` then fails on an emscripten manifest conflict
-          # between the 11.0.100 and 10.0.100 bands, and the build would not use
-          # the pinned SDK anyway.
-          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet-10.0.302
+          # Isolate the SDK and its pinned workload set from the ones on the runner.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet-11.0.101
         with:
           # Pin the desktop SDK/workload/Xcode combination together.
-          dotnet-version: "10.0.302"
+          dotnet-version: "11.0.101"
 
       - name: Set up MSVC environment (Windows)
         if: ${{ runner.os == 'Windows' }}
@@ -334,15 +329,15 @@ jobs:
       - name: Check the pinned .NET SDK
         shell: bash
         # After the MSVC environment and the CUDA toolkit have edited PATH, the
-        # `dotnet` every later step runs must still be the isolated 10.0.302 root
+        # `dotnet` every later step runs must still be the isolated 11.0.101 root
         # and see no other SDK.
         run: |
           set -euo pipefail
           command -v dotnet
           sdks="$(dotnet --list-sdks | tr -d '\r')"
           printf '%s\n' "$sdks"
-          if [ "$(printf '%s\n' "$sdks" | grep -c .)" -ne 1 ] || ! printf '%s\n' "$sdks" | grep -q '^10\.0\.302 '; then
-            echo "::error::Expected only the pinned .NET SDK 10.0.302; got: $(printf '%s' "$sdks" | tr '\n' ';')" >&2
+          if [ "$(printf '%s\n' "$sdks" | grep -c .)" -ne 1 ] || ! printf '%s\n' "$sdks" | grep -q '^11\.0\.101 '; then
+            echo "::error::Expected only the pinned .NET SDK 11.0.101; got: $(printf '%s' "$sdks" | tr '\n' ';')" >&2
             exit 1
           fi
 
@@ -363,12 +358,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = Windows ]; then
-            dotnet workload install maui-windows --version 10.0.303.1
+            dotnet workload install maui-windows --version 11.0.101.1
           else
-            export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+            export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
             echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
             # Restore evaluates both Apple TFMs even for a Catalyst-only publish.
-            dotnet workload install maui-maccatalyst maui-ios --version 10.0.303.1
+            dotnet workload install maui-maccatalyst maui-ios --version 11.0.101.1
             xcodebuild -version
           fi
 
@@ -447,13 +442,13 @@ jobs:
           project="TensorAgent/src/TensorAgent.Maui/TensorAgent.Maui.csproj"
           if [ "$RUNNER_OS" = Windows ]; then
             export CMAKE_GENERATOR=Ninja
-            dotnet publish "$project" -c Release -f net10.0-windows10.0.19041.0 \
+            dotnet publish "$project" -c Release -f net11.0-windows10.0.19041.0 \
               -r win-x64 --self-contained true -m:1 -p:Version="$V" \
               -p:ApplicationDisplayVersion="$APP_VERSION" -p:ApplicationVersion="$APP_BUILD" \
               -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true \
               -p:PublishSingleFile=false -o publish/desktop
           else
-            dotnet publish "$project" -c Release -f net10.0-maccatalyst \
+            dotnet publish "$project" -c Release -f net11.0-maccatalyst \
               -r maccatalyst-arm64 --self-contained true -m:1 -p:Version="$V" \
               -p:ApplicationDisplayVersion="$APP_VERSION" -p:ApplicationVersion="$APP_BUILD" \
               -p:TensorSharpAppleTargets=true -p:CreatePackage=false -p:EnableCodeSigning=true \
@@ -623,7 +618,7 @@ jobs:
           : "${TENSORAGENT_NOTARY_PROFILE:?Notarization setup did not complete}"
           : "${TENSORAGENT_SIGNING_KEYCHAIN:?Developer ID setup did not complete}"
           bash eng/package-tensoragent-macos.sh \
-            TensorAgent/src/TensorAgent.Maui/bin/Release/net10.0-maccatalyst/maccatalyst-arm64/TensorAgent.app \
+            TensorAgent/src/TensorAgent.Maui/bin/Release/net11.0-maccatalyst/maccatalyst-arm64/TensorAgent.app \
             "$V" artifacts
 
       - name: Package TensorAgent Desktop (Windows)

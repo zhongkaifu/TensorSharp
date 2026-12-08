@@ -37,11 +37,14 @@
 # Drivers older than R580 cannot run CUDA 13 code at all.
 ARG CUDA_VERSION=13.4.3
 ARG UBUNTU_VERSION=22.04
+ARG DOTNET_SDK_VERSION=11.0.101
+ARG DOTNET_ASPNET_CHANNEL=11.0
 
 ############################################################
 # Stage 1 — build the server + the CUDA-enabled GGML bridge
 ############################################################
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build
+ARG DOTNET_SDK_VERSION
 
 # git    : clones TensorSharp and (during the build) ggml-org/ggml into ExternalProjects/ggml
 # cmake  : configures/builds the native GGML bridge (TensorSharp.GGML.Native/CMakeLists.txt; needs >= 3.20)
@@ -49,14 +52,14 @@ FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build
 # curl   : downloads the .NET install script
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        git cmake build-essential curl ca-certificates \
+        git cmake build-essential curl ca-certificates libicu70 libssl3 zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
-# The CUDA *devel* base ships nvcc + cuBLAS but no .NET. Install the .NET 10 SDK
+# The CUDA *devel* base ships nvcc + cuBLAS but no .NET. Install the .NET 11 SDK
 # via the official script (the Microsoft apt feed does not cover every distro),
 # then symlink it onto PATH so `dotnet` resolves for the build below.
 RUN curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
-    && bash /tmp/dotnet-install.sh --channel 10.0 --install-dir /usr/share/dotnet \
+    && bash /tmp/dotnet-install.sh --version "$DOTNET_SDK_VERSION" --install-dir /usr/share/dotnet \
     && ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet \
     && rm /tmp/dotnet-install.sh
 
@@ -117,6 +120,7 @@ RUN dotnet build TensorSharp.Server.Host/TensorSharp.Server.Host.csproj -c Relea
 # Stage 2 — runtime image (CUDA runtime + cuBLAS)
 ############################################################
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
+ARG DOTNET_ASPNET_CHANNEL
 
 # The CUDA *runtime* base provides libcudart + libcublas (what the ggml-cuda
 # bridge links at runtime). Add:
@@ -128,9 +132,9 @@ RUN apt-get update \
         libgomp1 libicu70 curl wget ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install the ASP.NET Core 10 runtime (framework-dependent app built in stage 1).
+# Install the ASP.NET Core 11 runtime (framework-dependent app built in stage 1).
 RUN curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
-    && bash /tmp/dotnet-install.sh --channel 10.0 --runtime aspnetcore --install-dir /usr/share/dotnet \
+    && bash /tmp/dotnet-install.sh --channel "$DOTNET_ASPNET_CHANNEL" --runtime aspnetcore --install-dir /usr/share/dotnet \
     && ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet \
     && rm /tmp/dotnet-install.sh
 

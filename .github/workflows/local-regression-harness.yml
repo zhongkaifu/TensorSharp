@@ -28,7 +28,7 @@ jobs:
           python-version: '3.10'
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
       - name: Synthetic harness regressions (no models, GPU or external downloads)
         run: python -m unittest discover -s eng/regression/tests -p "test_*.py" -v
       - name: Audit every config and coverage declaration
