@@ -437,14 +437,38 @@ internal static class ShareItemReader
                 }
             }
 
+            void CopyLegacyProviderUrl()
+            {
+                try
+                {
+                    // Files can expose a security-scoped RTFD package only through the
+                    // type-specific callback. In iOS 27 Files returns no usable file URL
+                    // for LoadObject(NSURL) for this provider. A serialized path would
+                    // lose access to the sandboxed file. Keep this only as a fallback.
+#pragma warning disable CA1422
+                    provider.LoadItem(FileUrl, null, (item, _) => CopyResolvedUrl(UrlOf(item)));
+#pragma warning restore CA1422
+                }
+                catch (Exception ex)
+                {
+                    payload.Notes.Add(NotShared(suggested, ex.Message));
+                    done.TrySetResult(null);
+                }
+            }
+
             if (OperatingSystem.IsIOSVersionAtLeast(27) || OperatingSystem.IsMacCatalystVersionAtLeast(27))
             {
-                provider.LoadObject(new ObjCRuntime.Class(typeof(NSUrl)),
-                    (item, _) => CopyResolvedUrl(item as NSUrl));
+                provider.LoadObject(new ObjCRuntime.Class(typeof(NSUrl)), (item, _) =>
+                {
+                    if (item is NSUrl url && url.IsFileUrl && url.Path is { Length: > 0 })
+                        CopyResolvedUrl(url);
+                    else
+                        CopyLegacyProviderUrl();
+                });
             }
             else
             {
-                provider.LoadItem(FileUrl, null, (item, _) => CopyResolvedUrl(UrlOf(item)));
+                CopyLegacyProviderUrl();
             }
         }
         catch (Exception ex)
