@@ -42,7 +42,7 @@ public class AppDelegate : MauiUIApplicationDelegate
         Console.WriteLine($"TensorAgent: iOS memory warning -- {DeviceState.DescribeMemory()}");
         try
         {
-            Services?.GetService<Hosting.LoopbackWebHost>()?.App.RelieveMemoryPressure();
+            Microsoft.Maui.IPlatformApplication.Current?.Services.GetService<Hosting.LoopbackWebHost>()?.App.RelieveMemoryPressure();
         }
         catch (Exception ex)
         {
