@@ -6,7 +6,7 @@
 
 [English](README.md) | [中文](README_zh-cn.md)
 
-**TensorSharp 是在本地运行 GGUF 模型及受支持的 Safetensors 检查点的 .NET 11 推理引擎。** 在 Windows、macOS 或 Linux 上，通过 CLI、浏览器聊天或兼容 Ollama/OpenAI 的 API 使用，也可直接集成到自己的 .NET 应用中。可选择纯托管 C# CPU 内核或原生 CUDA、Metal、Vulkan 后端，具体支持取决于模型。
+**TensorSharp 是在本地运行 GGUF 模型及受支持的 Safetensors 检查点的 .NET 11 推理引擎。** 在 Windows、macOS 或 Linux 上，通过 CLI、浏览器聊天或兼容 Ollama/OpenAI/Anthropic 的 API 使用，也可直接集成到自己的 .NET 应用中。可选择纯托管 C# CPU 内核或原生 CUDA、Metal、Vulkan 后端，具体支持取决于模型。
 
 当前源码涵盖文本与推理、多模态输入、嵌入、图像生成与编辑、带音频的视频、个人知识库，以及带代码工具的 Agent Skills。TensorSharp 也为 iPhone、iPad、Mac 和 Windows 上的本地应用 [TensorAgent](TensorAgent/README.md) 提供引擎。可直接从下文开始，或查看[项目状态](docs/PROJECT_STATUS_zh-cn.md)中的能力与验证限制。
 
@@ -17,7 +17,7 @@
 
 ## 亮点功能
 
-- **本地模型，多种入口。** 同一引擎用于 CLI、浏览器聊天及兼容 Ollama/OpenAI 的 API，支持纯托管 CPU 与原生加速后端。
+- **本地模型，多种入口。** 同一引擎用于 CLI、浏览器聊天及兼容 Ollama/OpenAI/Anthropic 的 API，支持纯托管 CPU 与原生加速后端。
 - **文本与多模态模型。** 支持稠密与 MoE GGUF 模型、推理、图像 / 音频输入和文档问答。各模型家族的能力见[支持的模型](docs/supported_models_zh-cn.md)。
 - **Qwen4 支持。** Qwen4-35B-A3B 支持 GGUF，也可直接加载本地 Hugging Face Safetensors 快照中的 BF16 或 ModelOpt NVFP4 文本权重。详见[模型下载、CLI / 服务端用法与验证范围](docs/models/qwen4_zh-cn.md)。
 - **嵌入与媒体生成。** [EmbeddingGemma 2](docs/embeddings_zh-cn.md) 提供文本 / 代码嵌入及可选的图像、音频和视频输入；[Qwen-Image-2.1 与 Turbo](docs/models/qwenimage21_zh-cn.md) 支持图像生成与蒙版编辑；[MiniMax-H3-Image](docs/models/minimax-h3-image_zh-cn.md)支持最高约 16 MP 的文生图；[LTX 2.5 Distilled](docs/models/ltx-2.5_zh-cn.md)（48 kHz）与 [MiniMax-H3](docs/models/minimax-h3_zh-cn.md)（32 kHz）支持视频与立体声音频联合生成。
@@ -65,7 +65,7 @@ dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true
 - **Linux + NVIDIA：** 在 `dotnet run` 前加 `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON`，使用 `--backend ggml_cuda`。
 - **AMD / Intel / NVIDIA Vulkan：** 设置 `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON`，使用 `--backend ggml_vulkan`。
 
-将同一模型作为服务托管：浏览器聊天在 <http://localhost:5000>，另有兼容 Ollama 与 OpenAI 的 API。
+将同一模型作为服务托管：浏览器聊天在 <http://localhost:5000>，另有兼容 Ollama、OpenAI 与 Anthropic 的 API。
 
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --backend ggml_cuda --max-tokens 512
@@ -116,7 +116,7 @@ TensorAgent 当前目录包含 44 个条目，按可搜索的模型家族分组�
 <table>
   <tr>
     <td align="center" width="50%"><img src="website/assets/screenshots/tensorsharp-cli.png" alt="终端中的 TensorSharp.Cli：Gemma 4 E4B 的交互式聊天，读取本 README 并回答相关问题" width="250"><br><b>TensorSharp.Cli</b><br>在终端里运行模型</td>
-    <td align="center" width="50%"><img src="website/assets/screenshots/tensorsharp-webui.png" alt="TensorSharp Web UI：Qwen3.8 27B 编写并运行 Python 脚本比较两种房贷" width="400"><br><b>TensorSharp.Server.Host</b><br>Web UI 聊天与兼容 Ollama/OpenAI 的 API</td>
+    <td align="center" width="50%"><img src="website/assets/screenshots/tensorsharp-webui.png" alt="TensorSharp Web UI：Qwen3.8 27B 编写并运行 Python 脚本比较两种房贷" width="400"><br><b>TensorSharp.Server.Host</b><br>Web UI 聊天与兼容 Ollama/OpenAI/Anthropic 的 API</td>
   </tr>
   <tr>
     <td align="center"><img src="website/assets/screenshots/tensoragent-iphone.png" alt="iPhone 17 Pro 模拟器中的 TensorAgent：Gemma 4 E2B 使用 ggml_cpu，并在应用内运行 Python 脚本换算食谱" width="140"><br><b>TensorAgent · iPhone 模拟器</b><br>CPU 推理与应用内 Python；此处为模拟器截图</td>
@@ -161,7 +161,7 @@ TensorAgent 当前目录包含 44 个条目，按可搜索的模型家族分组�
 | 范围 | 当前情况 |
 |---|---|
 | 模型 | 十余个自回归家族，另有文本扩散、图像生成与编辑，以及带音频的视频生成。见[支持的模型](docs/supported_models_zh-cn.md)。 |
-| 推理宿主 | CLI、Web UI、兼容 Ollama 与 OpenAI 的 API，以及 iPhone、iPad、Mac 和 Windows 上的 TensorAgent 应用。发布工作流打包 Mac / Windows 桌面版，历史发布可能没有对应资源；iPhone / iPad 使用源码构建。 |
+| 推理宿主 | CLI、Web UI、兼容 Ollama、OpenAI 与 Anthropic 的 API，以及 iPhone、iPad、Mac 和 Windows 上的 TensorAgent 应用。发布工作流打包 Mac / Windows 桌面版，历史发布可能没有对应资源；iPhone / iPad 使用源码构建。 |
 | 后端 | 纯 C# CPU、Direct CUDA/cuBLAS、MLX Metal，以及 GGML CPU/Metal/CUDA/Vulkan，各架构另有例外。 |
 | 服务能力 | 带共享前缀缓存的连续批处理、投机解码、张量并行、结构化输出与工具调用。 |
 | 智能体能力 | Agent Skills、沙箱化的文件与 shell 工具，以及有界的子智能体。见 [Agent Skills](docs/agent_skills.md)（英文）与[多智能体](docs/multi_agent.md)（英文）。 |

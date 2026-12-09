@@ -6,7 +6,7 @@
 
 [English](README.md) | [中文](README_zh-cn.md)
 
-**TensorSharp is a .NET 11 inference engine for local GGUF models and supported Safetensors checkpoints.** Run it on Windows, macOS or Linux through the CLI, browser chat, or Ollama/OpenAI-compatible APIs, or embed it in your own .NET application. Use managed C# CPU kernels or native CUDA, Metal and Vulkan backends, with support that varies by model.
+**TensorSharp is a .NET 11 inference engine for local GGUF models and supported Safetensors checkpoints.** Run it on Windows, macOS or Linux through the CLI, browser chat, or Ollama/OpenAI/Anthropic-compatible APIs, or embed it in your own .NET application. Use managed C# CPU kernels or native CUDA, Metal and Vulkan backends, with support that varies by model.
 
 Current source covers text and reasoning, multimodal input, embeddings, image generation/editing, video with audio, personal knowledge collections, and Agent Skills with code tools. TensorSharp also powers [TensorAgent](TensorAgent/README.md), the local app for iPhone, iPad, Mac and Windows. Start below, or check the [project status](docs/PROJECT_STATUS.md) for capabilities and validation limits.
 
@@ -17,7 +17,7 @@ Current source covers text and reasoning, multimodal input, embeddings, image ge
 
 ## Highlights
 
-- **Local models, several interfaces.** One engine for CLI use, browser chat and Ollama/OpenAI-compatible APIs, across managed CPU and native accelerator backends.
+- **Local models, several interfaces.** One engine for CLI use, browser chat and Ollama/OpenAI/Anthropic-compatible APIs, across managed CPU and native accelerator backends.
 - **Text and multimodal models.** Dense and MoE GGUF models, reasoning, image/audio input and document questions. See [Supported models](docs/supported_models.md) for each family's capabilities.
 - **Qwen4 support.** Qwen4-35B-A3B runs from GGUF or directly from a local Hugging Face Safetensors snapshot with BF16 or ModelOpt NVFP4 text weights. See the [model card for downloads, CLI/server setup and validation](docs/models/qwen4.md).
 - **Embeddings and media generation.** [EmbeddingGemma 2](docs/embeddings.md) provides text/code embeddings and optional image, audio and video inputs. Generate and edit images with [Qwen-Image-2.1 and Turbo](docs/models/qwenimage21.md), generate images up to ~16 MP with [MiniMax-H3-Image](docs/models/minimax-h3-image.md), or generate video with stereo audio using [LTX 2.5 Distilled](docs/models/ltx-2.5.md) (48 kHz) and [MiniMax-H3](docs/models/minimax-h3.md) (32 kHz).
@@ -66,7 +66,7 @@ On other machines, change the backend (see [Pick a backend](#pick-a-backend)):
 - **Linux + NVIDIA:** prefix the `dotnet run` with `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON` and use `--backend ggml_cuda`.
 - **AMD / Intel / NVIDIA Vulkan:** set `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON` and use `--backend ggml_vulkan`.
 
-Host the same model as a server: a browser chat at <http://localhost:5000> plus Ollama- and OpenAI-compatible APIs.
+Host the same model as a server: a browser chat at <http://localhost:5000> plus Ollama-, OpenAI- and Anthropic-compatible APIs.
 
 ```bash
 dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --backend ggml_cuda --max-tokens 512
@@ -117,7 +117,7 @@ One engine, four ways to use it, each an unedited capture of a real run.
 <table>
   <tr>
     <td align="center" width="50%"><img src="website/assets/screenshots/tensorsharp-cli.png" alt="TensorSharp.Cli in a terminal: an interactive chat with Gemma 4 E4B that reads this README and answers questions about it" width="250"><br><b>TensorSharp.Cli</b><br>Models in your terminal</td>
-    <td align="center" width="50%"><img src="website/assets/screenshots/tensorsharp-webui.png" alt="The TensorSharp Web UI: Qwen3.8 27B compared two mortgages by writing and running a Python script" width="400"><br><b>TensorSharp.Server.Host</b><br>Web UI chat and Ollama/OpenAI-compatible APIs</td>
+    <td align="center" width="50%"><img src="website/assets/screenshots/tensorsharp-webui.png" alt="The TensorSharp Web UI: Qwen3.8 27B compared two mortgages by writing and running a Python script" width="400"><br><b>TensorSharp.Server.Host</b><br>Web UI chat and Ollama/OpenAI/Anthropic-compatible APIs</td>
   </tr>
   <tr>
     <td align="center"><img src="website/assets/screenshots/tensoragent-iphone.png" alt="TensorAgent in the iPhone 17 Pro simulator: Gemma 4 E2B uses ggml_cpu and runs an in-app Python script to scale a recipe" width="140"><br><b>TensorAgent · iPhone simulator</b><br>CPU inference and in-app Python; this is a simulator capture</td>
@@ -162,7 +162,7 @@ Actively developed, and the source tree runs ahead of the published packages.
 | Area | Where it stands |
 |---|---|
 | Models | A dozen autoregressive families plus text diffusion, image generation and editing, and video with audio. See [Supported models](docs/supported_models.md). |
-| Inference hosts | CLI, Web UI, Ollama- and OpenAI-compatible APIs, and TensorAgent for iPhone, iPad, Mac and Windows. The release workflow packages Mac/Windows Desktop; historical releases may lack those assets. iPhone/iPad use source builds. |
+| Inference hosts | CLI, Web UI, Ollama-, OpenAI- and Anthropic-compatible APIs, and TensorAgent for iPhone, iPad, Mac and Windows. The release workflow packages Mac/Windows Desktop; historical releases may lack those assets. iPhone/iPad use source builds. |
 | Backends | Pure C# CPU, direct CUDA/cuBLAS, MLX Metal, and GGML CPU/Metal/CUDA/Vulkan, with per-architecture exceptions. |
 | Serving features | Continuous batching with a shared prefix cache, speculative decoding, tensor parallelism, structured output, and tool calling. |
 | Agentic work | Agent Skills, sandboxed file and shell tools, and bounded sub-agents. See [Agent Skills](docs/agent_skills.md) and [Multiple agents](docs/multi_agent.md). |

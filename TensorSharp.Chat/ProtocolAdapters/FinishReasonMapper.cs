@@ -156,6 +156,39 @@ namespace TensorSharp.Server.ProtocolAdapters
                 : (ResponsesCompleted, null);
         }
 
+        // ---- Anthropic /v1/messages -------------------------------------------
+
+        /// <summary>Anthropic's <c>stop_reason</c> for a message the model finished on its own.</summary>
+        public const string AnthropicEndTurn = "end_turn";
+
+        /// <summary>Anthropic's <c>stop_reason</c> for a message cut off by <c>max_tokens</c>.</summary>
+        public const string AnthropicMaxTokens = "max_tokens";
+
+        /// <summary>Anthropic's <c>stop_reason</c> for a message ended by one of the caller's <c>stop_sequences</c>.</summary>
+        public const string AnthropicStopSequence = "stop_sequence";
+
+        /// <summary>Anthropic's <c>stop_reason</c> for a message that ends in tool calls the caller must run.</summary>
+        public const string AnthropicToolUse = "tool_use";
+
+        /// <summary>
+        /// Map to the <c>stop_reason</c> of an Anthropic message (streaming and non-streaming
+        /// alike). Truncation outranks tool calls, as it does for OpenAI: a cut-off call must not
+        /// be dispatched. A matched stop string is <c>stop_sequence</c> (and the caller returns it
+        /// as <c>stop_sequence</c>); every other ending is <c>end_turn</c>.
+        /// </summary>
+        /// <param name="pipelineReason">A <see cref="ChatStreamUpdate.FinishReason"/> value.</param>
+        /// <param name="hasToolCalls">True when the message carries tool_use blocks.</param>
+        /// <param name="stopSequence">The caller's stop string that ended the turn
+        /// (<see cref="ChatStreamUpdate.StopSequence"/>), or null.</param>
+        public static string ToAnthropicStopReason(string? pipelineReason, bool hasToolCalls, string? stopSequence)
+        {
+            if (IsTruncated(pipelineReason))
+                return AnthropicMaxTokens;
+            if (hasToolCalls)
+                return AnthropicToolUse;
+            return stopSequence != null ? AnthropicStopSequence : AnthropicEndTurn;
+        }
+
         // ---- Shared ------------------------------------------------------------
 
         /// <summary>

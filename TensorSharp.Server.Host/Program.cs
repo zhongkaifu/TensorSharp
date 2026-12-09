@@ -454,6 +454,7 @@ builder.Services.AddVideoStudio(Environment.GetEnvironmentVariable("TS_STUDIO_DI
     ?? Path.Combine(baseDirectory, "studio-projects"));
 builder.Services.AddSingleton<OllamaAdapter>();
 builder.Services.AddSingleton<OpenAIChatAdapter>();
+builder.Services.AddSingleton<AnthropicMessagesAdapter>();
 builder.Services.AddSingleton<AudioAdapter>();
 // Responses API store: use Redis when TS_RESPONSES_STORE_REDIS_URL is set,
 // otherwise fall back to the bounded in-memory cache.
@@ -752,6 +753,7 @@ app.MapVideoStudio();
 _ = app.Services.GetRequiredService<TensorSharp.Studio.StudioService>();
 app.MapOllamaEndpoints();
 app.MapOpenAIEndpoints();
+app.MapAnthropicEndpoints();
 app.MapAudioEndpoints();
 app.MapLoraEndpoints();
 

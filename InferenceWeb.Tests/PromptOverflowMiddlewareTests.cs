@@ -45,6 +45,22 @@ public class PromptOverflowMiddlewareTests
     }
 
     [Fact]
+    public async Task Overflow_OnAnthropicRoute_Becomes400WithAnthropicErrorShape()
+    {
+        var ctx = ContextFor("/v1/messages");
+
+        await PromptOverflowMiddleware.InvokeAsync(ctx,
+            () => throw new PromptContextOverflowException("Prompt (9000 tokens) exceeds the model's context limit (4096 tokens)."));
+
+        Assert.Equal(400, ctx.Response.StatusCode);
+        using var doc = JsonDocument.Parse(await BodyOf(ctx));
+        Assert.Equal("error", doc.RootElement.GetProperty("type").GetString());
+        var error = doc.RootElement.GetProperty("error");
+        Assert.Equal("invalid_request_error", error.GetProperty("type").GetString());
+        Assert.Contains("context limit", error.GetProperty("message").GetString());
+    }
+
+    [Fact]
     public async Task Overflow_OnOllamaRoute_Becomes400WithFlatErrorShape()
     {
         var ctx = ContextFor("/api/generate");

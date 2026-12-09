@@ -34,6 +34,10 @@ internal sealed class StopSequenceStream
     /// <summary>True once a stop sequence matched: the turn ends, and nothing more is sent.</summary>
     public bool Matched { get; private set; }
 
+    /// <summary>The stop sequence that matched (the earliest in the text; the longest of those that start there),
+    /// or null while none has. Anthropic's Messages API returns it as <c>stop_sequence</c>.</summary>
+    public string? MatchedSequence { get; private set; }
+
     /// <summary>Everything sent so far: the reply as the client has it.</summary>
     public string SentText => _sent.ToString();
 
@@ -46,15 +50,20 @@ internal sealed class StopSequenceStream
         // Only the unsent tail can hold a match: what was sent could not begin a stop sequence.
         string pending = _pending.ToString();
         int at = -1;
+        string? matched = null;
         foreach (string stop in _stops)
         {
             int i = pending.IndexOf(stop, StringComparison.Ordinal);
-            if (i >= 0 && (at < 0 || i < at))
+            if (i >= 0 && (at < 0 || i < at || (i == at && stop.Length > matched!.Length)))
+            {
                 at = i;
+                matched = stop;
+            }
         }
         if (at >= 0)
         {
             Matched = true;
+            MatchedSequence = matched;
             _pending.Clear();
             return Send(pending.Substring(0, at));
         }

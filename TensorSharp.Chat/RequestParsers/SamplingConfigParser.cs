@@ -155,6 +155,42 @@ namespace TensorSharp.Server.RequestParsers
             return ApplyPinned(cfg, defaults);
         }
 
+        /// <summary>
+        /// Parse Anthropic's Messages API body: <c>temperature</c>, <c>top_p</c>, <c>top_k</c>
+        /// and <c>stop_sequences</c> (an array of strings). The samplers the OpenAI route accepts
+        /// beyond its spec (<c>min_p</c>, <c>repeat_penalty</c>, <c>seed</c>, <c>ignore_eos</c>, ...)
+        /// are read under the same names, so an Anthropic-shaped client can still reach them.
+        /// </summary>
+        public static SamplingConfig ParseAnthropic(JsonElement body, SamplingDefaults defaults = null)
+        {
+            var cfg = SeedFromDefaults(defaults?.Values);
+            if (TryGetSingle(body, "temperature", out float temp)) cfg.Temperature = temp;
+            if (TryGetSingle(body, "top_p", out float tp)) cfg.TopP = tp;
+            if (TryGetInt32(body, "top_k", out int tk)) cfg.TopK = tk;
+            if (TryGetSingle(body, "min_p", out float mp)) cfg.MinP = mp;
+            if (TryGetSingle(body, "repeat_penalty", out float rp) || TryGetSingle(body, "repetition_penalty", out rp))
+                cfg.RepetitionPenalty = rp;
+            if (TryGetSingle(body, "presence_penalty", out float pp)) cfg.PresencePenalty = pp;
+            if (TryGetSingle(body, "frequency_penalty", out float fp)) cfg.FrequencyPenalty = fp;
+            if (TryGetInt32(body, "repeat_last_n", out int rln)) cfg.PenaltyLastN = rln;
+            if (TryGetInt32(body, "seed", out int sd)) cfg.Seed = sd;
+            if (body.ValueKind == JsonValueKind.Object
+                && body.TryGetProperty(IgnoreEosField, out var ignoreEos) && ignoreEos.ValueKind == JsonValueKind.True)
+            {
+                cfg.IgnoreEos = true;
+                cfg.StopRepetition = false;
+            }
+            if (body.ValueKind == JsonValueKind.Object
+                && body.TryGetProperty("stop_sequences", out var stopEl) && stopEl.ValueKind == JsonValueKind.Array)
+            {
+                cfg.StopSequences = new List<string>();
+                foreach (var s in stopEl.EnumerateArray())
+                    if (s.ValueKind == JsonValueKind.String && s.GetString() is string stopVal)
+                        cfg.StopSequences.Add(stopVal);
+            }
+            return ApplyPinned(cfg, defaults);
+        }
+
         /// <summary>The OpenAI-compatible request field (vLLM, SGLang and llama.cpp spell it
         /// the same) that keeps generating past end-of-sequence tokens; see
         /// <see cref="SamplingConfig.IgnoreEos"/>.</summary>

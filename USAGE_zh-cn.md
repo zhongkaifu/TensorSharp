@@ -827,7 +827,7 @@ Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录�
 请求 JSON 中的字段（如 `temperature`、`top_p`、`top_k`、`min_p`、
 `repeat_penalty`、`repeat_last_n`、`presence_penalty`、`frequency_penalty`、`seed`、
 `stop`/`stop_sequences`）会填充所有你**没有**在上面配置过的参数。OpenAI 端点还接受 `ignore_eos`
-（定长基准测试：遇到结束 token 也继续生成直到 `max_tokens`；见 [API 参考](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#4-采样选项)）。对于你
+（定长基准测试：遇到结束 token 也继续生成直到 `max_tokens`；见 [API 参考](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#5-采样选项)）。对于你
 **已经**配置过的参数，默认的 `--sampling-precedence config` 保留你的取值
 并忽略请求中的值 —— 很多聊天客户端会把 `temperature`/`top_p` 硬编码进每一
 次调用，终端用户无从修改，因此只有服务端未配置的参数才应由请求决定。若需
@@ -2865,7 +2865,7 @@ curl http://localhost:5000/v1/chat/completions -H "content-type: application/jso
 
 ## HTTP API
 
-`TensorSharp.Server.Host` 暴露三种 API 风格——兼容 Ollama、兼容 OpenAI，以及 Web UI 自己的 SSE 路由——另有供 DiffusionGemma 使用的 Jev 类型化决策端点 `POST /v1/systemone`。完整文档及 curl/Python 示例见 [API_EXAMPLES_zh-cn.md](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md)。
+`TensorSharp.Server.Host` 暴露四种 API 风格——兼容 Ollama、兼容 OpenAI、兼容 Anthropic（Messages API），以及 Web UI 自己的 SSE 路由——另有供 DiffusionGemma 使用的 Jev 类型化决策端点 `POST /v1/systemone`。完整文档及 curl/Python 示例见 [API_EXAMPLES_zh-cn.md](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md)。
 
 在 TensorSharp.Server.Host 中，图像与视频模型使用专门的媒体路由。Qwen-Image-2.1 与 MiniMax-H3-Image 响应 `POST /api/image-generate`（文生图）与 `POST /api/image-edit`（提示词、参考图及可选掩码），两者都有一个用 SSE 报告去噪进度的 `/stream` 变体，并响应 OpenAI 形式的 `POST /v1/images/generations` 与 `POST /v1/images/edits`。视频模型使用[音视频生成（MiniMax-H3）](#音视频生成minimax-h3) 中介绍的路由。TensorAgent 自身的宿主则通过 `/api/chat` 回合管理器处理媒体请求，与文本回合共用输入框和已保存对话。
 
@@ -2920,6 +2920,10 @@ curl -X POST http://localhost:5000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 50}'
 
+# 托管的模型：GET /v1/models 列出它（OpenAI 形状；请求带 anthropic-version 头时为 Anthropic 形状）；
+# GET /v1/models/{id} 返回它，或 404。
+curl http://localhost:5000/v1/models/gemma-4-E4B-it-Q8_0
+
 # 让单个请求退出子智能体委派（对支持工具的模型默认开启）。
 # "multi_agent": false 只能关闭委派，不能打开它。
 curl -X POST http://localhost:5000/v1/chat/completions \
@@ -2930,7 +2934,8 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 # "max_output_tokens" 是长度上限；完成的响应会被存储（除非 "store": false），
 # GET /v1/responses/{id} 可取回它。每个请求相互独立：previous_response_id 会被以 400 拒绝。
 # "reasoning": {"effort": "high"} 开启思考（"none" 保持关闭），推理内容是消息之前的
-# "reasoning" 输出项。
+# "reasoning" 输出项。工具循环把响应的输出项放回 "input"，并为每个 function_call 附上一条
+# {"type": "function_call_output", "call_id", "output"}；其他非消息条目会被跳过并记录警告。
 curl -X POST http://localhost:5000/v1/responses \
   -H "Content-Type: application/json" \
   -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "input": "说出三个质数。", "max_output_tokens": 128}'
@@ -3022,6 +3027,61 @@ response = client.chat.completions.create(
 )
 print(response.choices[0].message.content)
 ```
+
+**兼容 Anthropic 的 API（Messages）：**
+
+`POST /v1/messages` 接受 Anthropic 的 Messages 请求，返回 `message` 对象；`"stream": true` 时返回 Anthropic 的事件流
+（`message_start`、`content_block_start` / `_delta` / `_stop`、`message_delta`、`message_stop`、`ping`）。
+`POST /v1/messages/count_tokens` 对同样的请求体返回 `{"input_tokens": n}`；请求带 `anthropic-version` 头时，
+`GET /v1/models`（以及 `GET /v1/models/{id}`）按 Anthropic 的形状回答。错误使用 Anthropic 的信封
+`{"type": "error", "error": {"type": "invalid_request_error" | "not_found_error" | ..., "message"}}`。
+服务端不校验 API key；SDK 需要一个值，传任意字符串即可。
+
+```bash
+curl http://localhost:5000/v1/messages \
+  -H "content-type: application/json" -H "anthropic-version: 2023-06-01" \
+  -d '{"model": "gemma-4-E4B-it-Q8_0", "max_tokens": 256,
+       "system": "回答尽量简短。",
+       "messages": [{"role": "user", "content": "17 * 23 等于多少？"}]}'
+```
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://localhost:5000", api_key="not-needed")
+message = client.messages.create(
+    model="gemma-4-E4B-it-Q8_0", max_tokens=1024,
+    thinking={"type": "enabled", "budget_tokens": 512},   # 与 Anthropic API 一样，默认不思考
+    tools=[{"name": "get_weather", "description": "Current weather",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}],
+    messages=[{"role": "user", "content": "巴黎天气怎么样？"}])
+for block in message.content:          # thinking、text 与 tool_use 块
+    print(block.type, block)
+print(message.stop_reason, message.usage)  # end_turn | tool_use | max_tokens | stop_sequence
+```
+
+字段对应关系：
+
+- `model` 必须指向托管的模型（文件名，带或不带 `.gguf`），与 OpenAI 路由一致；其他名称返回 404 `not_found_error`。
+  回复中的 `model` 回显请求的值。自带模型名的客户端（例如 Claude Code）需指向托管 id，例如在设置
+  `ANTHROPIC_BASE_URL=http://localhost:5000` 的同时，把 `ANTHROPIC_MODEL` 和 `ANTHROPIC_DEFAULT_HAIKU_MODEL` 设为它。
+- `system`（字符串或 text 块）；`messages` 中的 `text`、`image`（base64 来源）、`document`（纯文本，或抽取文本的
+  base64 PDF）、`search_result`、`tool_use`、`tool_result`（字符串或块；`is_error` 结果读作 "Error: ..."）与 `thinking`
+  块。`cache_control` 标记是提示缓存断点。`redacted_thinking`、Anthropic 服务端工具块，以及 `url` / `file` 来源会被跳过，
+  并在服务端日志中记录警告。
+- `tools`：自定义工具（`name`、`description`、`input_schema`）。Anthropic 定义的工具（`web_search_…`、`bash_…`、
+  `text_editor_…`、`computer_…` 等）无法在本地模型上运行，会被略去（记录日志）。`tool_choice` 的 `auto` / `any` /
+  `tool` / `none` 与 `disable_parallel_tool_use` 的处理方式与 OpenAI 路由处理 `tool_choice` 和 `parallel_tool_calls`
+  相同（在会编译工具语法的家族上由语法强制）。
+- `thinking`：`{"type": "enabled", "budget_tokens": n}` 或 `{"type": "adaptive"}` 开启推理；在流水线能限制推理预算的家族上，
+  `budget_tokens` 为其上限。推理以带 `signature` 的 `thinking` 块返回（签名是哈希，块被发回时服务端忽略它）。
+- `max_tokens`、`stop_sequences`（命中的字符串在 `stop_sequence` 中返回）、`temperature`、`top_p`、`top_k`；
+  TensorSharp 自己的采样字段（`min_p`、`repeat_penalty`、`seed` 等）以及 `skills`、`multi_agent`、`lora` 的读取方式与
+  OpenAI 路由相同。
+- `usage`：`input_tokens` 是提示中扣除前缀缓存命中部分后的 token 数，命中部分报告为 `cache_read_input_tokens`；
+  `cache_creation_input_tokens` 恒为 0。
+- 不支持：以最后一条 assistant 消息作预填充（返回 400，请以 user 轮结束）、Batches / Files / Admin API，以及结构化
+  `output_format`。
 
 **Jev 类型化决策（DiffusionGemma）：**
 
