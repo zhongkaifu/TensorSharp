@@ -15,8 +15,8 @@ GGUF 或本地 Hugging Face safetensors 快照。正式版 Qwen4 与早期的 [Q
 输出文本的多模态 MoE。发布方说明其主模型约 35B 参数、每 token 激活约 3.8B，
 另有约 20.5B 的 PLE n-gram 参数。声明上下文为 1,048,576 token；这是模型元数据，
 并非 TensorSharp 已测得的上下文长度。详见[官方配置](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json)。
-TensorAgent 将模型声明的 1,048,576 token 与设备默认加载的 32,768 token 分开显示；
-默认不会为 1M 窗口预留缓存。
+TensorAgent 默认按 **1,048,576 token 的逻辑窗口**加载，KV 缓存初始最多分配
+**2,048** 个位置，随后按需增长；这不等于已完成满 1M token 的推理验证。
 
 首选示例使用 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c)，
 revision 为 `85a51187d937d87d799be9a10fa30732ee31432c`。

@@ -475,7 +475,7 @@ public sealed class WebUiRoutesTests : IDisposable
     [Fact]
     public async Task TheCatalogReportsTheContextWindowOfThisDeviceClass()
     {
-        CatalogModel entry = ModelCatalog.BuiltIn.First(m => m.DesktopContextLength > m.ContextLength);
+        CatalogModel entry = ModelCatalog.Find("glm-5.3-flash-q2kxl")!;
         using var desktop = new LoopbackServer(NullLogger.Instance);
         desktop.MapAgent(ModelCatalog.BuiltIn, _models, _conversations, _settings, () => "test engine",
             device: DeviceClass.Desktop);
@@ -497,7 +497,7 @@ public sealed class WebUiRoutesTests : IDisposable
 
         JsonElement qwen = await BodyOf(await client.GetAsync("/api/agent/catalog/qwen4-35b-a3b-q4kxl"));
         Assert.Equal(1_048_576, qwen.GetProperty("modelContextLength").GetInt32());
-        Assert.Equal(32_768, qwen.GetProperty("defaultContextLength").GetInt32());
+        Assert.Equal(1_048_576, qwen.GetProperty("defaultContextLength").GetInt32());
 
     }
 

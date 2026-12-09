@@ -366,26 +366,23 @@ Embedding encoders are served through TensorSharp’s embedding API/configs, not
 as conversation models in TensorAgent. The catalog chooses representative quantizations
 for the supported model families, rather than listing every publisher’s quantization.
 
-Each chat entry separates the **model context** (the checkpoint's combined input and
-output limit) from the **device default** used when TensorAgent loads it. The Models
-page labels both; the catalog API exposes `modelContextLength` and `defaultContextLength`
-(the legacy `contextLength` still means device default). For example, Qwen4-35B-A3B
-declares **1,048,576** tokens and loads at **32,768** by default. The Qwen3.8 Flash Next
-entries share its GGUF architecture identifier but declare **262,144**. The default
-is a memory policy, not a capability limit or a benchmark at the larger window.
-After loading, generation uses the active runtime limit, which can differ from both.
-On macOS an advanced override is `contextLength` in
-`~/Library/Application Support/TensorAgent/settings.json` (0 = use the device
-default; reload the app after editing). The reply output limit only sets how many new
-tokens may be generated. Do not automatically raise a local window to the model's
-maximum; long windows can require substantially more memory and prefill time.
+Each chat entry separates the **model context** (combined input and output limit)
+from the **device default** used when TensorAgent loads it. The Models page labels
+both; the catalog API exposes `modelContextLength` and `defaultContextLength` (the
+legacy `contextLength` still means the load default). Decoders with growable caches
+default to the checkpoint's window: **1,048,576** tokens for Qwen4-35B-A3B,
+**262,144** for Qwen3.8 Flash Next, and **131,072** for Gemma 4 E2B/E4B. These
+limits are not eager allocations: a large-window load starts with at most **2,048**
+KV cells and grows on demand. GLM and DeepSeek native executors still size resident
+storage from the requested context; TensorAgent retains device limits for those
+executors instead of attempting to reserve their full window on a smaller system.
 
-The device default is 8,192 tokens for Gemma 4 E2B and E4B on a phone.
-On a Mac or PC an
-entry below 32,768 tokens gets the largest window up to 32,768 that its memory tier
-affords, from its stated K/V bytes per token (`CatalogModel.DesktopContextLength`):
-32,768 for E2B, 16,384 for E4B, and at least 16,384 for every chat entry, which leaves room
-beside the ~7.2k-token prompt the app shares across conversations. It also carries a K/V cache
+On macOS an advanced override is `contextLength` in
+`~/Library/Application Support/TensorAgent/settings.json` (0 = use the default;
+restart the app after editing). It cannot exceed the verified model window.
+**Reply output limit** only sets how many new tokens may be generated. Even with a
+full logical window, very long requests need enough runtime memory and longer
+prefill; the default is not a full-window benchmark. Each entry also carries a K/V cache
 precision that the "KV cache precision" setting overrides, and its model card's
 sampling values (for Bonsai 2 27B, the publisher's thinking-mode recommendation:
 temperature 1.0, top-k 20, top-p 0.95, min-p 0.05; for Qwen3.8 Flash Next, the
@@ -393,8 +390,9 @@ temperature 1.0, top-k 20, top-p 0.95, min-p 0.05; for Qwen3.8 Flash Next, the
 min-p 0). The Bonsai 2 card is marked Experimental: Bonsai2 has not been validated on
 iOS. Both Qwen3.8 Flash Next entries are Experimental and read most of their weights
 from SSD: how fast they answer depends on the available page cache and the SSD. Both
-support thinking, load a 32,768-token context with FP16 K/V, and use `LeanCaches` to
-limit the app's cache budget. Their license is
+support thinking, load a 262,144-token logical context by default, and use
+`LeanCaches` to limit the app's initial allocation. The catalog suggests FP16 K/V
+when the user has not chosen another precision. Their license is
 [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE).
 The `qwen3.8-flash-next-iq1m` entry was validated through TensorAgent's catalog load
 path (`AgentAppHost.UseModel`) and Web UI HTTP/SSE on Windows with an RTX 3080 Laptop

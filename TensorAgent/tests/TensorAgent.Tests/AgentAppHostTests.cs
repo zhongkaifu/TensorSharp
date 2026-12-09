@@ -1818,7 +1818,7 @@ public sealed class AgentAppHostTests : IDisposable
         Assert.Equal("UD-IQ1_M", iq1m.GetProperty("quantization").GetString());
         Assert.Equal("Image, Video", iq1m.GetProperty("modalities").GetString());
         Assert.True(iq1m.GetProperty("experimental").GetBoolean());
-        Assert.Equal(32768, iq1m.GetProperty("contextLength").GetInt32());
+        Assert.Equal(262_144, iq1m.GetProperty("contextLength").GetInt32());
         Assert.Equal(74_538_755_776, iq1m.GetProperty("totalBytes").GetInt64());
         Assert.Equal("Qwen Community License 1.0", iq1m.GetProperty("license").GetString());
         Assert.DoesNotContain(models, m => m.GetProperty("id").GetString() == "qwen3.8-flash-next-q2kxl");
