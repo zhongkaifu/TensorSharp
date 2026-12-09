@@ -202,6 +202,7 @@ public class TensorAgentSolutionBuildTests
             string condition = localSdk.Attribute("Condition")!.Value;
             Assert.Contains("IsOSPlatform('OSX')", condition, StringComparison.Ordinal);
             Assert.Contains($"Exists('{localSdk.Value}')", condition, StringComparison.Ordinal);
+            Assert.Contains("/sdk/$(_TensorAgentAppSdkVersion)/MSBuild.dll", condition, StringComparison.Ordinal);
         }
         Assert.Contains("'$(DOTNET_ROOT)' != ''", dotnet[1].Attribute("Condition")!.Value, StringComparison.Ordinal);
         foreach (string script in new[] { "build-mac.sh", "build-sim.sh" })
@@ -461,6 +462,86 @@ public class TensorAgentSolutionBuildTests
         Assert.Equal("$(BaseIntermediateOutputPath)", paths[0].Value.Trim());
         Assert.Equal("'$(TensorSharpAppleTargets)' == 'true'", paths[1].Attribute("Condition")?.Value);
         Assert.Equal("$(MSBuildProjectExtensionsPath)apple/", paths[1].Value.Trim());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SolutionBuild_MacOnlyPrefersLocalDotnetWithTheActiveSdk(bool useDotnetRoot)
+    {
+        if (!OperatingSystem.IsMacOS())
+            return;
+
+        // A plain MSBuild project, like the solution metaproject, does not import
+        // Microsoft.NET.Sdk and therefore cannot depend on NETCoreSdkVersion.
+        string sandbox = Path.Combine(RepoRoot, "artifacts", "tests", "TensorAgentSdk", Guid.NewGuid().ToString("N"));
+        string localHome = Path.Combine(sandbox, "home");
+        string localRoot = Path.Combine(sandbox, "alternate");
+        string selectedRoot = useDotnetRoot ? localRoot : Path.Combine(localHome, ".dotnet");
+        Directory.CreateDirectory(Path.Combine(selectedRoot, "sdk", "10.0.400"));
+        File.WriteAllText(Path.Combine(selectedRoot, "dotnet"), string.Empty);
+        string project = Path.Combine(sandbox, "probe.proj");
+        new XDocument(new XElement("Project",
+            new XElement("PropertyGroup", new XElement("SolutionFileName", "TensorSharp.slnx")),
+            new XElement("Import", new XAttribute("Project", Path.Combine(RepoRoot, "Directory.Solution.targets")))))
+            .Save(project);
+
+        async Task<(string Selected, string Host, string Sdk)> EvaluateAsync(string? explicitDotnet = null)
+        {
+            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            {
+                WorkingDirectory = RepoRoot,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            start.Environment["HOME"] = localHome;
+            start.Environment["DOTNET_CLI_HOME"] = localHome;
+            start.Environment.Remove("NETCoreSdkVersion");
+            start.Environment.Remove("TensorAgentDotnet");
+            if (useDotnetRoot)
+                start.Environment["DOTNET_ROOT"] = localRoot;
+            else
+                start.Environment.Remove("DOTNET_ROOT");
+            foreach (string arg in new[] { "msbuild", project, "-nologo", "-getProperty:_TensorAgentDotnet,DOTNET_HOST_PATH,_TensorAgentAppSdkVersion" })
+                start.ArgumentList.Add(arg);
+            if (explicitDotnet != null)
+                start.ArgumentList.Add($"-p:TensorAgentDotnet={explicitDotnet}");
+            using var process = Process.Start(start)!;
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+            Task<string> stderr = process.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                process.Kill(entireProcessTree: true);
+                throw;
+            }
+            Assert.True(process.ExitCode == 0, await stderr);
+            using JsonDocument json = JsonDocument.Parse(await stdout);
+            JsonElement props = json.RootElement.GetProperty("Properties");
+            return (props.GetProperty("_TensorAgentDotnet").GetString()!, props.GetProperty("DOTNET_HOST_PATH").GetString()!,
+                props.GetProperty("_TensorAgentAppSdkVersion").GetString()!);
+        }
+
+        try
+        {
+            var stale = await EvaluateAsync();
+            Assert.StartsWith("11.", stale.Sdk, StringComparison.Ordinal);
+            Assert.Equal(stale.Host, stale.Selected);
+            string sdkDir = Path.Combine(selectedRoot, "sdk", stale.Sdk);
+            Directory.CreateDirectory(sdkDir);
+            File.WriteAllText(Path.Combine(sdkDir, "MSBuild.dll"), string.Empty);
+            Assert.Equal(Path.Combine(selectedRoot, "dotnet"), (await EvaluateAsync()).Selected);
+            Assert.Equal(stale.Host, (await EvaluateAsync(stale.Host)).Selected);
+        }
+        finally
+        {
+            Directory.Delete(sandbox, recursive: true);
+        }
     }
 
     [Theory]

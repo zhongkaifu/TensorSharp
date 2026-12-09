@@ -58,13 +58,16 @@
          iOS SDK picks its default simulator from the machine's architecture. -->
     <_TensorAgentAppProcessArch>$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant())</_TensorAgentAppProcessArch>
     <_TensorAgentAppMachineArch>$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant())</_TensorAgentAppMachineArch>
-    <!-- Match the Apple build scripts: DOTNET_ROOT, then the user-local ~/.dotnet SDK.
-         The system SDK may have older Apple workloads than the installed Xcode. Both the
-         workload probe and the app build must run on the selected SDK. An explicit
-         TensorAgentDotnet overrides this choice; elsewhere use the solution's SDK. -->
+    <!-- Prefer the Apple scripts' SDK roots only if they have the active SDK.
+         NETCoreSdkVersion can be unset in a solution metaproject; the dotnet-hosted
+         MSBuildBinPath is the selected SDK directory. Otherwise an older local
+         dotnet host shadows the working solution SDK and exits before MSBuild.
+         TensorAgentDotnet explicitly selects a different installation if needed. -->
+    <_TensorAgentAppSdkVersion>$(NETCoreSdkVersion)</_TensorAgentAppSdkVersion>
+    <_TensorAgentAppSdkVersion Condition="'$(_TensorAgentAppSdkVersion)' == ''">$([System.IO.Path]::GetFileName('$(MSBuildBinPath)'))</_TensorAgentAppSdkVersion>
     <_TensorAgentDotnet>$(TensorAgentDotnet)</_TensorAgentDotnet>
-    <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And '$(DOTNET_ROOT)' != '' And Exists('$(DOTNET_ROOT)/dotnet')">$(DOTNET_ROOT)/dotnet</_TensorAgentDotnet>
-    <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And Exists('$(HOME)/.dotnet/dotnet') And Exists('$(HOME)/.dotnet/sdk/$(NETCoreSdkVersion)')">$(HOME)/.dotnet/dotnet</_TensorAgentDotnet>
+    <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And '$(DOTNET_ROOT)' != '' And Exists('$(DOTNET_ROOT)/dotnet') And Exists('$(DOTNET_ROOT)/sdk/$(_TensorAgentAppSdkVersion)/MSBuild.dll')">$(DOTNET_ROOT)/dotnet</_TensorAgentDotnet>
+    <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And Exists('$(HOME)/.dotnet/dotnet') And Exists('$(HOME)/.dotnet/sdk/$(_TensorAgentAppSdkVersion)/MSBuild.dll')">$(HOME)/.dotnet/dotnet</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == ''">$(DOTNET_HOST_PATH)</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And Exists('$(MSBuildBinPath)/../../dotnet')">$([MSBuild]::NormalizePath('$(MSBuildBinPath)/../../dotnet'))</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And Exists('$(MSBuildBinPath)/../../dotnet.exe')">$([MSBuild]::NormalizePath('$(MSBuildBinPath)/../../dotnet.exe'))</_TensorAgentDotnet>
