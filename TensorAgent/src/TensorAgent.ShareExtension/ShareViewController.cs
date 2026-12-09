@@ -128,7 +128,10 @@ public sealed class ShareViewController : UIViewController
 
         var title = new UINavigationItem(ShareStrings.T("share.sheet.title"));
         title.LeftBarButtonItem = new UIBarButtonItem(UIBarButtonSystemItem.Cancel, (_, _) => Cancel());
-        _ask = new UIBarButtonItem(ShareStrings.T("share.sheet.ask"), UIBarButtonItemStyle.Done, (_, _) => Send());
+        UIBarButtonItemStyle askStyle = OperatingSystem.IsIOSVersionAtLeast(26)
+            ? UIBarButtonItemStyle.Prominent
+            : UIBarButtonItemStyle.Done;
+        _ask = new UIBarButtonItem(ShareStrings.T("share.sheet.ask"), askStyle, (_, _) => Send());
         title.RightBarButtonItem = _ask;
         bar.SetItems(new[] { title }, false);
         View.AddSubview(bar);

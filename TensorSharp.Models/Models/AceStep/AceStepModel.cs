@@ -146,7 +146,7 @@ namespace TensorSharp.Models.AceStep
             // TS_ACESTEP_DUMP names a directory that receives the caption states, hints and final latent (F32).
             string codesFile = Environment.GetEnvironmentVariable("TS_ACESTEP_CODES");
             if (AudioCodesOverride == null && !string.IsNullOrEmpty(codesFile))
-                AudioCodesOverride = System.Text.Json.JsonSerializer.Deserialize<List<int>>(File.ReadAllText(codesFile));
+                AudioCodesOverride = System.Text.Json.JsonSerializer.Deserialize(File.ReadAllText(codesFile), ModelJsonContext.Default.ListInt32);
             if (AudioCodesOverride != null) codes = AudioCodesOverride.ToList();
             else if (r.GenerateAudioCodes) codes = SampleCodes(prompts.LmPrompt, prompts.LmNegative, duration * 5, r.Seed);
             else throw new NotSupportedException(

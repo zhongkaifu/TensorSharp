@@ -663,7 +663,7 @@ public sealed class ModelsPage : ContentPage
         AppSettings settings = _app.Settings.Load();
         if (!settings.AllowCellularDownloads && Services.DeviceState.IsOnCellularOnly())
         {
-            await DisplayAlert(
+            await DisplayAlertAsync(
                 Loc.T("models.alert.cellular.title"),
                 Loc.T("models.alert.cellular.model",
                     ("model", row.Model.DisplayName),
@@ -728,7 +728,7 @@ public sealed class ModelsPage : ContentPage
         catch (Exception ex)
         {
             row.Failed(_app.Models, ex.Message);
-            await DisplayAlert(Loc.T("models.alert.importFailed.title"), ex.Message, Loc.T("common.ok"));
+            await DisplayAlertAsync(Loc.T("models.alert.importFailed.title"), ex.Message, Loc.T("common.ok"));
         }
     }
 
@@ -745,7 +745,7 @@ public sealed class ModelsPage : ContentPage
         AppSettings settings = _app.Settings.Load();
         if (!settings.AllowCellularDownloads && Services.DeviceState.IsOnCellularOnly())
         {
-            await DisplayAlert(
+            await DisplayAlertAsync(
                 Loc.T("models.alert.cellular.title"),
                 Loc.T("models.alert.cellular.vision",
                     ("model", row.Model.DisplayName),
@@ -772,7 +772,7 @@ public sealed class ModelsPage : ContentPage
         AppSettings settings = _app.Settings.Load();
         if (!settings.AllowCellularDownloads && Services.DeviceState.IsOnCellularOnly())
         {
-            await DisplayAlert(
+            await DisplayAlertAsync(
                 Loc.T("models.alert.cellular.title"),
                 Loc.T("models.alert.cellular.draft",
                     ("model", row.Model.DisplayName),
@@ -797,7 +797,7 @@ public sealed class ModelsPage : ContentPage
         AppSettings settings = _app.Settings.Load();
         if (!settings.AllowCellularDownloads && Services.DeviceState.IsOnCellularOnly())
         {
-            await DisplayAlert(
+            await DisplayAlertAsync(
                 Loc.T("models.alert.cellular.title"),
                 Loc.T("models.alert.cellular.ingredients",
                     ("model", row.Model.DisplayName),
@@ -859,7 +859,7 @@ public sealed class ModelsPage : ContentPage
         {
             _loadingModelId = null;
             row.Failed(_app.Models, ex.Message);
-            await DisplayAlert(Loc.T("models.alert.useFailed.title"), ex.Message, Loc.T("common.ok"));
+            await DisplayAlertAsync(Loc.T("models.alert.useFailed.title"), ex.Message, Loc.T("common.ok"));
             Refresh();
         }
         finally
@@ -898,7 +898,7 @@ public sealed class ModelsPage : ContentPage
         string message = row.Model.SideloadOnly
             ? Loc.T("models.alert.delete.messageLocal", ("model", row.Model.DisplayName))
             : Loc.T("models.alert.delete.message", ("model", row.Model.DisplayName));
-        if (!await DisplayAlert(Loc.T("models.alert.delete.title"), message,
+        if (!await DisplayAlertAsync(Loc.T("models.alert.delete.title"), message,
                 Loc.T("models.alert.delete.confirm"), Loc.T("common.cancel")))
         {
             return;

@@ -45,5 +45,9 @@
     <None Update="Jev/NOTICE.md;Jev/Apache-2.0.txt"
           Pack="true" PackagePath="licenses/jev/"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- TensorAgent bundles these through its Apple BundleResource items. Avoid
+         also passing loose publish files to the iOS bundler. -->
+    <None Update="Jev/NOTICE.md;Jev/Apache-2.0.txt" Condition="'$(TensorSharpAppleTargets)' == 'true'"
+          CopyToOutputDirectory="Never" CopyToPublishDirectory="Never" />
   </ItemGroup>
 </Project>
