@@ -1,14 +1,14 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
-using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Numerics.Tensors;
+using System.Text.Json.Nodes;
 using System.Threading;
-using System.Text.Json;
+using System;
 using TensorSharp.Runtime;
 using Matrix = TensorSharp.Models.Embeddings.ManagedEmbeddingEncoder.Matrix;
 
@@ -543,52 +543,52 @@ internal sealed class ManagedEmbeddingGemma2Encoder : IDisposable
             foreach (var layer in _layers)
                 matrices.AddRange([layer.Qkv, layer.O, layer.GateUp, layer.Down, layer.InputGate, layer.Projection]);
             if ((_nativeAttentionRequested || _nativeProjectionRequested || _fusedGateGelu) && _layers.Length != 0)
-                Console.Error.WriteLine("EMBEDDING_CPU_MATH " + JsonSerializer.Serialize(new
+                Console.Error.WriteLine("EMBEDDING_CPU_MATH " + (new JsonObject
                 {
-                    backend = "CPU", graph = "managed", native_math = _nativeAttentionTiles > 0 || _nativeProjection?.SuccessfulCalls > 0,
-                    attention_math = _nativeAttentionTiles > 0 ? (_managedAttentionTiles > 0 ? "owned-native-avx512-f32-8query+managed-fallback" : "owned-native-avx512-f32-8query") : "managed-fallback",
-                    library = _nativeAttention?.LibraryPath, library_sha256 = _nativeAttention?.LibrarySha256,
-                    fallback_reason = _nativeAttentionFallback, successful_attention_tiles = _nativeAttentionTiles,
-                    managed_attention_tiles = _managedAttentionTiles,
-                    successful_attention_rows = _nativeAttentionRows,
-                    projection_math = _nativeProjection?.SuccessfulCalls > 0 ? "owned-native-q8-q16-vnni" : "managed",
-                    projection_library = _nativeProjection?.LibraryPath, projection_library_sha256 = _nativeProjection?.LibrarySha256,
-                    projection_fallback_reason = _nativeProjectionFallback,
-                    successful_projection_calls = _nativeProjection?.SuccessfulCalls ?? 0,
-                    successful_projection_pack_rows = _nativeProjection?.SuccessfulPackRows ?? 0,
-                    successful_projection_groups = _nativeProjection?.SuccessfulGroups ?? 0,
-                    successful_projection_rows = _nativeProjection?.SuccessfulRows ?? 0,
-                    managed_q16_projection_calls = matrices.Sum(matrix => matrix.ManagedQ16Calls),
-                    q16_float32_fallback_rows = matrices.Sum(matrix => matrix.Q16Float32FallbackRows),
-                    fused_gate_gelu_requested = _fusedGateGelu,
-                    successful_fused_gate_gelu_calls = _fusedGateGeluCalls,
-                    successful_fused_gate_gelu_rows = _fusedGateGeluRows,
-                    intentional_f32_projections = new[] { "per_layer_model_proj", "output", "*.inp_gate" },
-                }));
+                    ["backend"] = "CPU", ["graph"] = "managed", ["native_math"] = _nativeAttentionTiles > 0 || _nativeProjection?.SuccessfulCalls > 0,
+                    ["attention_math"] = _nativeAttentionTiles > 0 ? (_managedAttentionTiles > 0 ? "owned-native-avx512-f32-8query+managed-fallback" : "owned-native-avx512-f32-8query") : "managed-fallback",
+                    ["library"] = _nativeAttention?.LibraryPath, ["library_sha256"] = _nativeAttention?.LibrarySha256,
+                    ["fallback_reason"] = _nativeAttentionFallback, ["successful_attention_tiles"] = _nativeAttentionTiles,
+                    ["managed_attention_tiles"] = _managedAttentionTiles,
+                    ["successful_attention_rows"] = _nativeAttentionRows,
+                    ["projection_math"] = _nativeProjection?.SuccessfulCalls > 0 ? "owned-native-q8-q16-vnni" : "managed",
+                    ["projection_library"] = _nativeProjection?.LibraryPath, ["projection_library_sha256"] = _nativeProjection?.LibrarySha256,
+                    ["projection_fallback_reason"] = _nativeProjectionFallback,
+                    ["successful_projection_calls"] = _nativeProjection?.SuccessfulCalls ?? 0,
+                    ["successful_projection_pack_rows"] = _nativeProjection?.SuccessfulPackRows ?? 0,
+                    ["successful_projection_groups"] = _nativeProjection?.SuccessfulGroups ?? 0,
+                    ["successful_projection_rows"] = _nativeProjection?.SuccessfulRows ?? 0,
+                    ["managed_q16_projection_calls"] = matrices.Sum(matrix => matrix.ManagedQ16Calls),
+                    ["q16_float32_fallback_rows"] = matrices.Sum(matrix => matrix.Q16Float32FallbackRows),
+                    ["fused_gate_gelu_requested"] = _fusedGateGelu,
+                    ["successful_fused_gate_gelu_calls"] = _fusedGateGeluCalls,
+                    ["successful_fused_gate_gelu_rows"] = _fusedGateGeluRows,
+                    ["intentional_f32_projections"] = new JsonArray("per_layer_model_proj", "output", "*.inp_gate"),
+                }).ToJsonString());
             if (_profileEnabled && _layers.Length != 0)
             {
-                Console.Error.WriteLine("EMBEDDING_CPU_PROFILE " + JsonSerializer.Serialize(new
+                Console.Error.WriteLine("EMBEDDING_CPU_PROFILE " + (new JsonObject
                 {
-                    backend = "CPU", graph = "managed", native_math = _nativeAttentionTiles > 0 || _nativeProjection?.SuccessfulCalls > 0,
-                    threads = _pool.ThreadCount,
-                    geometry = new { hidden = _dim, output = _output, ple = _pleDim, heads = _heads, feed_forward = _ff, layers = _layers.Length, half_window = _window },
-                    attention_math = _nativeAttentionTiles > 0 ? (_managedAttentionTiles > 0 ? "owned-native-avx512-f32-8query+managed-fallback" : "owned-native-avx512-f32-8query") : ManagedEmbeddingAttentionAvx512.IsSupported ? "managed-avx512" : "managed-wide",
-                    rope_math = "managed-scalar", normalization_math = "TensorPrimitives", activation_math = "TensorPrimitives-Tanh-GELU",
-                    ffn_gate_math = _fusedGateGeluCalls > 0 ? "managed-joined-gelu-up-fused" : "managed-split-gelu-up",
-                    successful_compute_calls = _profileCalls, input_rows = _profileRows,
-                    compute_elapsed_ms = _profileTicks * 1000.0 / Stopwatch.Frequency,
-                    projection_elapsed_ms = matrices.Sum(matrix => matrix.ProfileElapsedMs),
-                    projections = matrices.Select(matrix => matrix.ProfileSnapshot()).ToArray(),
-                    phases = Enumerable.Range(0, (int)Phase.Count).Select(index => new
+                    ["backend"] = "CPU", ["graph"] = "managed", ["native_math"] = _nativeAttentionTiles > 0 || _nativeProjection?.SuccessfulCalls > 0,
+                    ["threads"] = _pool.ThreadCount,
+                    ["geometry"] = new JsonObject { ["hidden"] = _dim, ["output"] = _output, ["ple"] = _pleDim, ["heads"] = _heads, ["feed_forward"] = _ff, ["layers"] = _layers.Length, ["half_window"] = _window },
+                    ["attention_math"] = _nativeAttentionTiles > 0 ? (_managedAttentionTiles > 0 ? "owned-native-avx512-f32-8query+managed-fallback" : "owned-native-avx512-f32-8query") : ManagedEmbeddingAttentionAvx512.IsSupported ? "managed-avx512" : "managed-wide",
+                    ["rope_math"] = "managed-scalar", ["normalization_math"] = "TensorPrimitives", ["activation_math"] = "TensorPrimitives-Tanh-GELU",
+                    ["ffn_gate_math"] = _fusedGateGeluCalls > 0 ? "managed-joined-gelu-up-fused" : "managed-split-gelu-up",
+                    ["successful_compute_calls"] = _profileCalls, ["input_rows"] = _profileRows,
+                    ["compute_elapsed_ms"] = _profileTicks * 1000.0 / Stopwatch.Frequency,
+                    ["projection_elapsed_ms"] = matrices.Sum(matrix => matrix.ProfileElapsedMs),
+                    ["projections"] = new JsonArray(matrices.Select(matrix => matrix.ProfileSnapshot()).ToArray()),
+                    ["phases"] = new JsonArray(Enumerable.Range(0, (int)Phase.Count).Select(index => new JsonObject
                     {
-                        name = ((Phase)index).ToString(), parent = "compute", accounting = "exclusive-leaf",
-                        successful_calls = _phaseCalls[index], input_rows = _phaseRows[index],
-                        elapsed_ms = _phaseTicks[index] * 1000.0 / Stopwatch.Frequency,
-                    }).ToArray(),
-                    input_preparation = new { parent = "encode", accounting = "exclusive-outside-compute", successful_calls = _inputCalls, input_rows = _inputRows, elapsed_ms = _inputTicks * 1000.0 / Stopwatch.Frequency },
-                    token_row_export = new { parent = "TokenRows", accounting = "separate-outside-encode", successful_calls = _tokenRowCalls, input_rows = _tokenRowRows, elapsed_ms = _tokenRowTicks * 1000.0 / Stopwatch.Frequency },
-                    limitations = "Opt-in diagnostic timings include managed scheduling and warmup. Compute excludes model loading, tokenization and initial input preparation. Phases are disjoint successful-compute leaf wall times; derived parent totals overlap their children and must not be added. Projection records count successful Multiply calls. No formal performance claim.",
-                }));
+                        ["name"] = ((Phase)index).ToString(), ["parent"] = "compute", ["accounting"] = "exclusive-leaf",
+                        ["successful_calls"] = _phaseCalls[index], ["input_rows"] = _phaseRows[index],
+                        ["elapsed_ms"] = _phaseTicks[index] * 1000.0 / Stopwatch.Frequency,
+                    }).ToArray()),
+                    ["input_preparation"] = new JsonObject { ["parent"] = "encode", ["accounting"] = "exclusive-outside-compute", ["successful_calls"] = _inputCalls, ["input_rows"] = _inputRows, ["elapsed_ms"] = _inputTicks * 1000.0 / Stopwatch.Frequency },
+                    ["token_row_export"] = new JsonObject { ["parent"] = "TokenRows", ["accounting"] = "separate-outside-encode", ["successful_calls"] = _tokenRowCalls, ["input_rows"] = _tokenRowRows, ["elapsed_ms"] = _tokenRowTicks * 1000.0 / Stopwatch.Frequency },
+                    ["limitations"] = "Opt-in diagnostic timings include managed scheduling and warmup. Compute excludes model loading, tokenization and initial input preparation. Phases are disjoint successful-compute leaf wall times; derived parent totals overlap their children and must not be added. Projection records count successful Multiply calls. No formal performance claim.",
+                }).ToJsonString());
             }
         }
         finally

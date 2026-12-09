@@ -3,7 +3,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
-using System.Text.Json;
+using System.Text.Json.Nodes;
 using TensorSharp.Cpu;
 using TensorSharp.Models.Embeddings;
 using TensorSharp.Runtime;
@@ -83,26 +83,26 @@ public partial class Gemma4VisionEncoder
         _cpuVisionMathReleased = true;
         try
         {
-            Console.Error.WriteLine("VISION_CPU_MATH " + JsonSerializer.Serialize(new
+            Console.Error.WriteLine("VISION_CPU_MATH " + (new JsonObject
             {
-                backend = "CPU", graph = "managed-tensor", q16_requested = _cpuVisionQ16Requested,
-                supported_q8_geometry = _cpuVisionSupportedGeometry,
-                borrowed_pool_threads = _cpuVisionUsedPoolThreads,
-                packed_matrices = _cpuVisionMatrices.Count, eligible_q8_matrices = _cpuVisionQ8Keys.Count,
-                native_math = (_cpuVisionProjection?.SuccessfulCalls ?? 0) > 0,
-                math = "owned-native-Q8-Q16-VNNI-with-dense-F32-fallback",
-                library_path = _cpuVisionProjection?.LibraryPath, library_sha256 = _cpuVisionProjection?.LibrarySha256,
-                fallback_reason = _cpuVisionProjectionFallback,
-                last_projection_fallback = _cpuVisionLastProjectionFallback,
-                successful_projection_calls = _cpuVisionProjection?.SuccessfulCalls ?? 0,
-                successful_projection_rows = _cpuVisionProjection?.SuccessfulRows ?? 0,
-                successful_projection_groups = _cpuVisionProjection?.SuccessfulGroups ?? 0,
-                successful_projection_pack_rows = _cpuVisionProjection?.SuccessfulPackRows ?? 0,
-                q16_float32_correction_rows = _cpuVisionProjection?.Float32FallbackRows ?? 0,
-                eligible_fallback_calls = _cpuVisionFallbackCalls, eligible_fallback_rows = _cpuVisionFallbackRows,
-                deliberate_f32_projection_calls = _cpuVisionF32IntentCalls,
-                limitations = "Opt-in Q16 activation experiment. Patch F32 and other backend routes are retained; native counters alone are not model quality/performance proof. Encode retains its existing synchronous cancellation contract.",
-            }));
+                ["backend"] = "CPU", ["graph"] = "managed-tensor", ["q16_requested"] = _cpuVisionQ16Requested,
+                ["supported_q8_geometry"] = _cpuVisionSupportedGeometry,
+                ["borrowed_pool_threads"] = _cpuVisionUsedPoolThreads,
+                ["packed_matrices"] = _cpuVisionMatrices.Count, ["eligible_q8_matrices"] = _cpuVisionQ8Keys.Count,
+                ["native_math"] = (_cpuVisionProjection?.SuccessfulCalls ?? 0) > 0,
+                ["math"] = "owned-native-Q8-Q16-VNNI-with-dense-F32-fallback",
+                ["library_path"] = _cpuVisionProjection?.LibraryPath, ["library_sha256"] = _cpuVisionProjection?.LibrarySha256,
+                ["fallback_reason"] = _cpuVisionProjectionFallback,
+                ["last_projection_fallback"] = _cpuVisionLastProjectionFallback,
+                ["successful_projection_calls"] = _cpuVisionProjection?.SuccessfulCalls ?? 0,
+                ["successful_projection_rows"] = _cpuVisionProjection?.SuccessfulRows ?? 0,
+                ["successful_projection_groups"] = _cpuVisionProjection?.SuccessfulGroups ?? 0,
+                ["successful_projection_pack_rows"] = _cpuVisionProjection?.SuccessfulPackRows ?? 0,
+                ["q16_float32_correction_rows"] = _cpuVisionProjection?.Float32FallbackRows ?? 0,
+                ["eligible_fallback_calls"] = _cpuVisionFallbackCalls, ["eligible_fallback_rows"] = _cpuVisionFallbackRows,
+                ["deliberate_f32_projection_calls"] = _cpuVisionF32IntentCalls,
+                ["limitations"] = "Opt-in Q16 activation experiment. Patch F32 and other backend routes are retained; native counters alone are not model quality/performance proof. Encode retains its existing synchronous cancellation contract.",
+            }).ToJsonString());
         }
         finally
         {
