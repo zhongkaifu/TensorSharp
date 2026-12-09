@@ -245,7 +245,7 @@ public sealed class SettingsPage : ContentPage
         };
         clear.Clicked += async (_, _) =>
         {
-            if (!await DisplayAlert(Loc.T("settings.alert.deleteAll.title"), Loc.T("settings.alert.deleteAll.message"),
+            if (!await DisplayAlertAsync(Loc.T("settings.alert.deleteAll.title"), Loc.T("settings.alert.deleteAll.message"),
                     Loc.T("settings.alert.deleteAll.confirm"), Loc.T("common.cancel")))
                 return;
             // includeEmpty: "delete all chats" has to mean all of them, including the
@@ -305,7 +305,7 @@ public sealed class SettingsPage : ContentPage
             }
             catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException)
             {
-                await DisplayAlert(Loc.T("settings.storage.modelCache.error.title"),
+                await DisplayAlertAsync(Loc.T("settings.storage.modelCache.error.title"),
                     Loc.T("settings.storage.modelCache.error.message", ("error", ex.Message)), Loc.T("common.ok"));
                 folder.IsEnabled = true;
                 save.IsEnabled = !pathComparer.Equals(folder.Text?.Trim(), _app.Models.Root);
