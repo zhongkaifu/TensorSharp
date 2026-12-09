@@ -10,7 +10,7 @@
 #include "ggml-metal.h"
 #include "ggml-metal/ggml-metal-device.h"
 #import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#include "../tsg_metal_compile_options.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -147,7 +147,7 @@ namespace
         MTLCompileOptions* options = [MTLCompileOptions new];
         // Safe math, as Strata compiles them: no reassociation, so a row's sums do not depend on the window around it.
         if (@available(macOS 15.0, iOS 18.0, *)) options.mathMode = MTLMathModeSafe;
-        else options.fastMathEnabled = NO;
+        else tsg_disable_legacy_metal_fast_math(options);
         NSError* error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:kTsmMoeSource]
                                                       options:options error:&error];

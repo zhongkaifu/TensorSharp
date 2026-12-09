@@ -77,7 +77,7 @@ use the existing launcher with a fresh data root:
 ```sh
 dotnet build eng/validation/TensorAgentHost/TensorAgentHost.csproj -c Release \
   -p:TensorSharpSkipGgmlNative=true -p:TensorSharpSkipMlxNative=true
-dotnet eng/validation/TensorAgentHost/bin/Release/net10.0/TensorAgentHost.dll \
+dotnet eng/validation/TensorAgentHost/bin/Release/net11.0/TensorAgentHost.dll \
   --root artifacts/find-skills/tensoragent-live \
   --skills /absolute/repo/TensorAgent/skills/find-skills \
   --weights /absolute/path/model.gguf --backend ggml_metal \

@@ -36,7 +36,7 @@ namespace TensorSharp.Models
             {
                 int folded = parts[0];
                 for (int i = 1; i < parts.Length; i++)
-                    folded = step.Op(GraphOp.Concat, stackalloc[] { folded, parts[i] }, stackalloc long[] { 1 });
+                    folded = step.Op(GraphOp.Concat, [folded, parts[i]], [1]);
                 return folded;
             }
             bool fuse = parts.Length == step.Sequences && TakesPrefillRowJoin(step);

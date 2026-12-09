@@ -398,7 +398,7 @@ public sealed class DiffusionConfigurationScopeTests : IDisposable
     }
 
     [Fact]
-    public void EachVaeAppliesItsOwnSwitchesForTheLengthOfItsWork()
+    public async Task EachVaeAppliesItsOwnSwitchesForTheLengthOfItsWork()
     {
         bool gpu = VaeReferenceMath.UseGpuConv, fused = VaeReferenceMath.UseFusedGraph21;
         try
@@ -409,7 +409,7 @@ public sealed class DiffusionConfigurationScopeTests : IDisposable
             {
                 Assert.True(VaeReferenceMath.UseGpuConv);
                 Assert.True(VaeReferenceMath.UseFusedGraph21);
-                Assert.True(Task.Run(() => VaeReferenceMath.UseGpuConv).Result);   // the work it starts sees them too
+                Assert.True(await Task.Run(() => VaeReferenceMath.UseGpuConv));   // the work it starts sees them too
                 using (VaeReferenceMath.Use(new VaeReferenceMath.Switches(GpuConv: false, FusedGraph: false)))
                     Assert.False(VaeReferenceMath.UseGpuConv);
                 Assert.True(VaeReferenceMath.UseGpuConv);

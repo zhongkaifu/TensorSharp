@@ -52,7 +52,7 @@ benchmark's shared binaries unchanged.
 dotnet build eng/validation/EmbeddingGemma2AudioProbe -c Release \
   -p:BuildProjectReferences=false -p:TensorSharpSkipGgmlNative=true \
   -p:TensorSharpSkipMlxNative=true
-dotnet eng/validation/EmbeddingGemma2AudioProbe/bin/Release/net10.0/EmbeddingGemma2AudioProbe.dll \
+dotnet eng/validation/EmbeddingGemma2AudioProbe/bin/Release/net11.0/EmbeddingGemma2AudioProbe.dll \
   --projector /absolute/path/embeddinggemma-2-mmproj-Q8_0.gguf \
   --mel docs/validation/embeddinggemma2-reference/audio-numpy-mel.f32 \
   --frames 99 --backend GGML_METAL \

@@ -57,18 +57,18 @@ def list_suites(repo):
             operator = "!~" if item["match"] == "class" else "!="
             test_filter += "&FullyQualifiedName" + operator + item["fully_qualified_name"]
         suites.append({"id": identifier, "kind": "dotnet", "project": project + "/" + project + ".csproj",
-                       "built": repo / project / "bin/Release/net10.0" / (project + ".dll"),
+                       "built": repo / project / "bin/Release/net11.0" / (project + ".dll"),
                        "filter": test_filter, "excluded_fixtures": excluded,
                        "assertions": ["TRX contains executed passed tests", "zero failed tests", "skipped tests disclosed separately"],
                        "scope": "Environment-independent correctness only; not native GPU/model/performance coverage"})
     suites.append({"id": "client_native_contract", "kind": "client_native",
                    "project": "eng/tests/NativeChatCompletion/NativeChatCompletion.csproj",
-                   "built": repo / "eng/tests/NativeChatCompletion/bin/Release/net10.0/NativeChatCompletion.dll",
-                   "example": repo / "examples/tensorsharp-native-chat/bin/Release/net10.0/TensorSharp.NativeChat.dll",
+                   "built": repo / "eng/tests/NativeChatCompletion/bin/Release/net11.0/NativeChatCompletion.dll",
+                   "example": repo / "examples/tensorsharp-native-chat/bin/Release/net11.0/TensorSharp.NativeChat.dll",
                    "assertions": ["all seven completion-boundary checks", "adapter contracts execute"]})
     suites.append({"id": "client_http_contract", "kind": "client_http",
                    "project": "examples/dotnet-local-chat/TensorSharp.LocalChat.csproj",
-                   "built": repo / "examples/dotnet-local-chat/bin/Release/net10.0/TensorSharp.LocalChat.dll",
+                   "built": repo / "examples/dotnet-local-chat/bin/Release/net11.0/TensorSharp.LocalChat.dll",
                    "assertions": ["mock HTTP integration assertions execute", "zero FAIL records"]})
     return suites
 

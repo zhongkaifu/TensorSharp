@@ -184,7 +184,7 @@ namespace TensorSharp.Models
         /// <summary>The full layers' q/k head layout (tests): new dim j holds the checkpoint's dim [j], or null.</summary>
         internal int[] HeadPermutationForTests => _headPermutation;
 
-        private bool IsAttentionLayer(int layer) => !_isConv[layer];
+        private new bool IsAttentionLayer(int layer) => !_isConv[layer];
         private bool IsFullAttention(int layer) => !_isConv[layer] && !_isSliding[layer];
 
         /// <summary>The rotary of an attention layer.</summary>

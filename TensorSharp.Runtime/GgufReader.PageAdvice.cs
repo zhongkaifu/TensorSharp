@@ -1,6 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -38,7 +39,7 @@ public partial class GgufFile
     }
 
     internal unsafe bool TryGetMappedTensorSourcePages(GgufTensorInfo info, IntPtr data, long bytes,
-        out GgufFile owner, out long start, out long length)
+        [NotNullWhen(true)] out GgufFile? owner, out long start, out long length)
     {
         owner = null;
         start = length = 0;

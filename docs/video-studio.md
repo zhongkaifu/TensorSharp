@@ -593,7 +593,7 @@ python3 eng/studio/validate.py --url http://127.0.0.1:8187 \
 # generation, thumbnails/waveforms, timeline insertion and fully decoded export.
 python3 eng/studio/validate_maui.py \
   --connection artifacts/studio-mac-app/connection.json \
-  --app TensorAgent/src/TensorAgent.Maui/bin/Release/net10.0-maccatalyst/maccatalyst-arm64/TensorAgent.app \
+  --app TensorAgent/src/TensorAgent.Maui/bin/Release/net11.0-maccatalyst/maccatalyst-arm64/TensorAgent.app \
   --output artifacts/studio-mac-check
 ```
 

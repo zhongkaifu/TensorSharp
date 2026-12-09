@@ -15,7 +15,7 @@ namespace InferenceWeb.Tests;
 /// <summary>
 /// The arithmetic the iOS media provider depends on, run on a desktop.
 ///
-/// <para><c>TensorSharp.Models/Media/Apple/</c> compiles only for the <c>net10.0-ios</c>
+/// <para><c>TensorSharp.Models/Media/Apple/</c> compiles only for the <c>net11.0-ios</c>
 /// target, so nothing in it can be executed by this test host. Two pieces of it were
 /// deliberately kept out of that folder and platform-neutral — the premultiplied-alpha
 /// recovery (<see cref="StraightAlpha"/>) and the display-matrix reading

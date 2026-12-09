@@ -33,7 +33,7 @@ public sealed class GpuLockWaitersTests
     }
 
     [Fact]
-    public void WaitingThreadTakesTheLockBeforeTheWorkersNextStep()
+    public async Task WaitingThreadTakesTheLockBeforeTheWorkersNextStep()
     {
         object gpuLock = new();
         var order = new System.Collections.Concurrent.ConcurrentQueue<string>();
@@ -59,7 +59,7 @@ public sealed class GpuLockWaitersTests
         GpuLockWaiters.YieldToWaiters(gpuLock, TimeSpan.FromSeconds(5));
         lock (gpuLock)
             order.Enqueue("step 2");
-        Assert.True(waiter.Wait(TimeSpan.FromSeconds(5)));
+        await waiter.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(new[] { "step 1", "request", "step 2" }, order.ToArray());
     }
 

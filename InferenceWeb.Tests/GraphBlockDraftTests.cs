@@ -759,7 +759,7 @@ public sealed class GraphBlockDraftTests : IDisposable
         engine.ComputeGate = gate;
         var published = new List<(string Id, bool BeforeVerify, bool VerifiedInItsStep)>();
         int verifiesAtStepStart = 0, pending = -1;
-        var bothDecode = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bothDecode = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         engine.ScheduledForTests = output =>
         {
             // The previous step's published prompt: did that step verify after it?
@@ -771,8 +771,14 @@ public sealed class GraphBlockDraftTests : IDisposable
             }
             verifiesAtStepStart = model.BatchedSpecVerifySteps;
             // Once the first two requests both decode, the loop parks before its next step for the third to arrive.
-            if (output.ScheduledWork.Count == 2 && output.ScheduledWork.TrueForAll(work => !work.IsPrefill) && bothDecode.TrySetResult())
+            if (!bothDecode.Task.IsCompleted && output.ScheduledWork.Count == 2 &&
+                output.ScheduledWork.TrueForAll(work => !work.IsPrefill))
+            {
+                long priorGateWaits = engine.StepsHeldByGate;
                 gate.Close();
+                // The waiter must not submit and reopen the gate before this close.
+                bothDecode.SetResult(priorGateWaits);
+            }
         };
         var executor = engine.ExecutorForTests;
         Action<TensorSharp.Runtime.Scheduling.SequenceState> publish = executor.PromptFinished;
@@ -790,11 +796,11 @@ public sealed class GraphBlockDraftTests : IDisposable
             engine.SubmitRequest(sequences[1]),
         };
         gate.Open();
-        await bothDecode.Task.WaitAsync(TimeSpan.FromMinutes(1));
-        // Parked before the step after the first decode step: the third request joins the next one.
+        long priorGateWaits = await bothDecode.Task.WaitAsync(TimeSpan.FromMinutes(1));
+        // Wait for this pause, not a gate wait already counted during startup.
         var parked = System.Diagnostics.Stopwatch.StartNew();
-        while (engine.StepsHeldByGate == 0 && parked.Elapsed < TimeSpan.FromMinutes(1)) await Task.Delay(1);
-        Assert.True(engine.StepsHeldByGate > 0, "the engine did not park for the third request");
+        while (engine.StepsHeldByGate <= priorGateWaits && parked.Elapsed < TimeSpan.FromMinutes(1)) await Task.Delay(1);
+        Assert.True(engine.StepsHeldByGate > priorGateWaits, "the engine did not park for the third request");
         handles.Add(engine.SubmitRequest(sequences[2]));
         gate.Open();
         int[][] outputs = await Task.WhenAll(handles.Select(async h =>

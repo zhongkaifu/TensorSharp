@@ -3707,7 +3707,7 @@ struct graph_builder
                     beta_all->nb[1], (size_t) i * beta_all->nb[1])), 1, H, 1, 1);
 
             ggml_tensor * s4 = ggml_reshape_4d(ctx, ssm_state, hd, hd, H, 1);
-            ggml_tensor * gdn = ggml_gated_delta_net(ctx, qc, kc, vc, g4, b4, s4, 1);
+            ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, qc, kc, vc, g4, b4, s4, nullptr, nullptr, nullptr, nullptr, false);
 
             ggml_tensor * core = ggml_view_3d(ctx, gdn, hd, H, 1,
                     ggml_row_size(gdn->type, hd), ggml_row_size(gdn->type, hd * H), 0);
@@ -4804,7 +4804,7 @@ struct graph_builder
         ggml_tensor * state = slot.kda_ssm[rank][(size_t) il];                       // [hd, hd, H]
         ggml_tensor * s4 = ggml_reshape_4d(ctx, state, hd, hd, H, 1);
 
-        ggml_tensor * gdn = ggml_gated_delta_net(ctx, qc, kc, vc, g4, b4, s4, 1);
+        ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, qc, kc, vc, g4, b4, s4, nullptr, nullptr, nullptr, nullptr, false);
 
         const int64_t attn_elems = hd * H * nt;
         ggml_tensor * core = ggml_view_3d(ctx, gdn, hd, H, nt,

@@ -8,9 +8,9 @@ tar -xzf "$root/tensorsharp-baseline.tar.gz" -C "$root/TensorSharp"
 tar -xzf "$root/llama-source.tar.gz" -C "$root/llama.cpp"
 export PATH="$root/dotnet:/usr/local/cuda/bin:$PATH"
 export DOTNET_ROOT="$root/dotnet" DOTNET_CLI_TELEMETRY_OPTOUT=1
-if ! test -x "$root/dotnet/dotnet"; then
+if ! test -d "$root/dotnet/sdk/11.0.101"; then
     curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$root/dotnet-install.sh"
-    bash "$root/dotnet-install.sh" --channel 10.0 --install-dir "$root/dotnet"
+    bash "$root/dotnet-install.sh" --version 11.0.101 --install-dir "$root/dotnet"
 fi
 python3 -m venv "$root/venv"
 "$root/venv/bin/pip" install 'huggingface_hub>=0.34' numpy requests pillow

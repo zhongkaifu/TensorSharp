@@ -14,7 +14,7 @@ public sealed class MuseSparkVisionProjectorTests
     [InlineData("muse-glimmer", null, 6656, false)]
     [InlineData(null, null, 8192, false)]
     public void MixedModalityProjectorUsesVisionTypeAndExactTextWidth(
-        string visionType, string legacyType, int projectionWidth, bool valid)
+        string? visionType, string? legacyType, int projectionWidth, bool valid)
     {
         string path = Path.Combine(Path.GetTempPath(), "spark-projector-" + Guid.NewGuid() + ".gguf");
         try

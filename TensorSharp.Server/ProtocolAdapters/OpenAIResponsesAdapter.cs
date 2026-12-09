@@ -148,7 +148,7 @@ public sealed partial class OpenAIResponsesAdapter
         }
         var samplingConfig = SamplingConfigParser.ParseOpenAI(body, _options.SamplingDefaults);
         // A spoken response (modalities with "audio"), as /v1/chat/completions takes it.
-        SpeechReplyRequest speech = SpeechReplyRequest.Parse(body, stream, out string speechError);
+        SpeechReplyRequest? speech = SpeechReplyRequest.Parse(body, stream, out string? speechError);
         speechError ??= speech?.Refusal(_svc.SpeechOutputModel, _svc.Architecture);
         if (speechError != null)
         {
@@ -205,7 +205,7 @@ public sealed partial class OpenAIResponsesAdapter
         var requestedSkills = SkillSelectionParser.Parse(body);
         if (speech != null)
         {
-            string conflict = tools is { Count: > 0 } ? "tools"
+            string? conflict = tools is { Count: > 0 } ? "tools"
                 : body.TryGetProperty("text", out var textFormat) && textFormat.ValueKind == JsonValueKind.Object && textFormat.TryGetProperty("format", out _) ? "text.format"
                 : enableThinking ? "reasoning"
                 : requestedSkills is { Count: > 0 } ? "skills"

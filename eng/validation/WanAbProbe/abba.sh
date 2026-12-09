@@ -6,7 +6,7 @@
 #
 # Writes <out-dir>/<group>-<backend>/{a-1,b-1,b-2,a-2}.{json,log,mem} and the frames' F32 dumps, and prints one line per
 # run: its exit code, peak GPU memory (MiB) and wall times. Compare frames with
-#   dotnet <tree>/eng/validation/WanAbProbe/bin/Release/net10.0/WanAbProbe.dll compare --a <x.f32> --b <y.f32>
+#   dotnet <tree>/eng/validation/WanAbProbe/bin/Release/net11.0/WanAbProbe.dll compare --a <x.f32> --b <y.f32>
 # LoRA plug-ins: set TS_LORAS (a JSON array of {"path", "scale", "config"}) in the environment.
 set -u
 if [ $# -lt 9 ]; then sed -n 2,11p "$0"; exit 2; fi
@@ -20,7 +20,7 @@ run() { # tree label
     smi=$!
   fi
   TS_VIDEO_TEXT_ENCODER=$TE TS_VIDEO_VAE=$VAE TS_WAN_HEARTBEAT_S=0 \
-    dotnet "$tree/eng/validation/WanAbProbe/bin/Release/net10.0/WanAbProbe.dll" run --model "$MODEL" --backend "$BACKEND" \
+    dotnet "$tree/eng/validation/WanAbProbe/bin/Release/net11.0/WanAbProbe.dll" run --model "$MODEL" --backend "$BACKEND" \
     --cases "$CASES" --output "$DIR" --label "$label" --dump 1 > "$DIR/$label.log" 2>&1
   local rc=$?
   if [ -n "$smi" ]; then kill $smi; wait $smi 2> /dev/null; fi

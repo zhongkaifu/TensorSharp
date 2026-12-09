@@ -330,7 +330,7 @@ TSG_EXPORT int TSGgml_Qwen35GdnLayerTP(
             ggml_tensor* beta4 = ggml_reshape_4d(ctx, ggml_cont(ctx, beta_all), 1, num_v_heads, N, 1);
             ggml_tensor* state4 = ggml_reshape_4d(ctx, delta_state_t, head_k_dim, head_v_dim, num_v_heads, 1);
 
-            ggml_tensor* gdn = ggml_gated_delta_net(ctx, q4, k4, v4, g4, beta4, state4, 1);
+            ggml_tensor* gdn = ggml_gated_delta_net_ext(ctx, q4, k4, v4, g4, beta4, state4, nullptr, nullptr, nullptr, nullptr, false);
             if (gdn == nullptr)
             {
                 set_last_error("Qwen35GdnLayerTP: ggml_gated_delta_net node creation failed.");

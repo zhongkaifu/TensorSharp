@@ -304,12 +304,12 @@ namespace TensorSharp.Models
                     attendSrcs[4 * j + 3] = masks[j];
                 }
                 bool attendRegion = m > 1;
-                if (attendRegion) step.BeginFused(GraphFusion.RingAttentionLanes, attendSrcs, stackalloc long[] { m }, stackalloc[] { scale });
+                if (attendRegion) step.BeginFused(GraphFusion.RingAttentionLanes, attendSrcs, [m], [scale]);
                 fa = -1;
                 for (int j = 0; j < m; j++)
                 {
                     int attended = step.FlashAttention(attendSrcs[4 * j], attendSrcs[4 * j + 1], attendSrcs[4 * j + 2], attendSrcs[4 * j + 3], scale);   // [hd, heads, b]
-                    fa = fa < 0 ? attended : step.Op(GraphOp.Concat, stackalloc[] { fa, attended }, stackalloc long[] { 2 });
+                    fa = fa < 0 ? attended : step.Op(GraphOp.Concat, [fa, attended], [2]);
                 }
                 if (attendRegion) step.EndFused(stackalloc[] { fa });
                 int attn = DFlashProjection(step, names[DfAttnOutput], names[DfAttnOutputBias], step.Reshape(fa, (long)heads * hd, rows));

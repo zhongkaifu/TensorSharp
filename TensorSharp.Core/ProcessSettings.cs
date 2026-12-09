@@ -33,7 +33,7 @@ namespace TensorSharp
 
         /// <summary><see cref="Claim"/> that returns the conflict instead of throwing it (a caller that reports it as a
         /// warning, where refusing would break a workflow that ran before).</summary>
-        public static bool TryClaim(string setting, string value, string owner, out ProcessSettingConflictException? conflict)
+        public static bool TryClaim(string setting, string value, string owner, [System.Diagnostics.CodeAnalysis.NotNullWhen(false)] out ProcessSettingConflictException? conflict)
         {
             ArgumentException.ThrowIfNullOrEmpty(setting);
             ArgumentNullException.ThrowIfNull(value);

@@ -1,12 +1,12 @@
 # TensorSharp project status
 
-This page describes the current source as of 2026-10-21. The latest release tag is `v2026.11.29`, published to NuGet.org as version 2026.11.29. `v2026.10.11` was the first tag with knowledge collections and active-turn steering. LTX 2.5, EmbeddingGemma 2, Muse Spark and its native executor, community skill discovery/installation and the latest MiniMax-H3 precision/performance work were added after `v2026.10.11`; the 2026.11.29 packages contain them. Release packaging configuration alone does not prove an asset was published or tested.
+**Current release:** [v2026.12.07](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07) ships self-contained .NET 10 CLI/server and Desktop packages, including signed and notarized Mac assets, and separate NVIDIA DGX Spark (GB10) archives. ARM64 build and package checks are not a physical GB10 inference test. **Current source:** this branch builds with .NET 11; published packages reflect their specific tags. See the [documentation index](README.md).
 
 **Qwen4 support note (2026-12-04):** [Qwen4-35B-A3B](models/qwen4.md) runs on the `qwen4exp` shared decoder runtime with Qwen4 tokenizer/template handling and merged-projection loading. Checksum-pinned Metal UD-Q4_K_XL and CUDA UD-IQ4_XS presets include embedded NextN MTP (`--spec`), and TensorAgent offers a 48 GB catalog entry. The card separates recorded M5 Pro / RTX A5000 and Mac-app coverage from unmeasured backends, video, multi-GPU and the declared 1M context. This documentation update did not re-run native or full-model validation; current-source support does not establish which release assets contain it.
 
 ## Current direction
 
-TensorSharp is a native .NET 10 inference engine for GGUF models. The current source includes CLI, server/Web UI, compatible HTTP APIs, AgentHost, and the TensorAgent application for iOS/iPadOS, with Mac and Windows desktop builds from the same project. AgentHost ships inside the CLI and server archives and as the `TensorSharp.AgentHost` NuGet package. The Release Binaries workflow also packages TensorAgent Desktop for Apple Silicon Mac (DMG/PKG/ZIP) and Windows x64 CPU/CUDA (MSI/ZIP); historical releases may lack Desktop assets, and iPhone/iPad still require source builds. See the [Desktop download, installation and first-chat guide](tensoragent_desktop.md). Packages and archives reflect their own tags, rather than every feature on the current branch. The [release notes](#release-notes-compatibility-and-recent-changes) separate current additions from older compatibility changes; configured packaging jobs do not establish that a particular release asset was published or tested.
+TensorSharp is a native .NET inference engine and agent runtime for GGUF models and supported Safetensors checkpoints. The current source includes CLI, server/Web UI, compatible HTTP APIs, AgentHost, and the TensorAgent application for iOS/iPadOS, with Mac and Windows desktop builds from the same project. AgentHost ships inside the CLI and server archives and as the `TensorSharp.AgentHost` NuGet package. The Release Binaries workflow also packages TensorAgent Desktop for Apple Silicon Mac (DMG/PKG/ZIP) and Windows x64 CPU/CUDA (MSI/ZIP); historical releases may lack Desktop assets, and iPhone/iPad still require source builds. See the [Desktop download, installation and first-chat guide](tensoragent_desktop.md). Packages and archives reflect their own tags, rather than every feature on the current branch. The [release notes](#release-notes-compatibility-and-recent-changes) separate current additions from older compatibility changes; configured packaging jobs do not establish that a particular release asset was published or tested.
 
 ### TensorAgent: chat, agents and media in one app
 
@@ -305,8 +305,8 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
   See [the Mac's own models](../TensorAgent/README.md#the-macs-own-models).
 
 - **TensorAgent builds for the Mac and Windows as well as the iPhone.** The app's
-  project now targets `net10.0-ios;net10.0-maccatalyst` (and
-  `net10.0-windows10.0.19041.0` on a Windows machine), so building the iOS app also
+  project now targets `net11.0-ios;net11.0-maccatalyst` (and
+  `net11.0-windows10.0.19041.0` on a Windows machine), so building the iOS app also
   needs the `maui-maccatalyst` workload, and the build switch `TensorSharpIosTargets`
   is renamed `TensorSharpAppleTargets` (it now also builds `TensorSharp.Models`'
   Mac Catalyst slice). The app's launcher icon and splash draw their "TA" as outlines

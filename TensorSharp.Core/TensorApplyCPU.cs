@@ -2355,7 +2355,7 @@ namespace TensorSharp
         /// <param name="freqFactors">ggml_rope_ext's frequency factors (null: none): pair i's base frequency divided by
         /// freqFactors[i] before any YaRN mix, as ggml-cpu's rope_cache_init does.</param>
         unsafe static public void RoPEEx(Tensor tOut, Tensor tIn, Tensor positions, int rows, int cols, int ropeDim, int mode, float freqBase, float freqScale,
-            int nCtxOrig = 0, float extFactor = 0.0f, float attnFactor = 1.0f, float betaFast = 0.0f, float betaSlow = 0.0f, float[] freqFactors = null)
+            int nCtxOrig = 0, float extFactor = 0.0f, float attnFactor = 1.0f, float betaFast = 0.0f, float betaSlow = 0.0f, float[]? freqFactors = null)
         {
             const int GGML_ROPE_TYPE_NEOX = 2;
 

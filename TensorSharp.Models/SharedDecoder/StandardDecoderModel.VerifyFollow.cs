@@ -116,7 +116,7 @@ namespace TensorSharp.Models
             const long f = sizeof(float);
             int x = -1;
             foreach (int tap in taps)
-                x = x < 0 ? tap : step.Op(GraphOp.Concat, stackalloc[] { x, tap }, stackalloc long[] { 0 });   // [feature, rows]
+                x = x < 0 ? tap : step.Op(GraphOp.Concat, [x, tap], [0]);   // [feature, rows]
             int g = step.RmsNorm(step.MatMul(prefix + "fc.weight", x), step.Weight(prefix + "enc.output_norm.weight"), cfg.Eps);
             var positions = new int[rows];
             void Fill()

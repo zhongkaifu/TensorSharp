@@ -20,6 +20,7 @@ namespace TensorSharp.Models.Graph
     /// </summary>
     public sealed partial class ManagedGraphExecutor : TensorGraphExecutor
     {
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2255", Justification = "Registers the backend when its assembly loads.")]
         [ModuleInitializer]
         internal static unsafe void Register()
         {

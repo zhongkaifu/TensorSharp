@@ -723,7 +723,7 @@ public sealed class ShellGitTests : IDisposable
         Write("src/app.py", "print('hi')\n");
         Write("src/lib/util.py", "X = 1\n");
         Write("scripts/run.sh", "#!/bin/sh\necho hi\n");
-        File.SetUnixFileMode(
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(
             Path.Combine(_work, "scripts", "run.sh"),
             UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
         TestPlatforms.CreateFileSymlink(Path.Combine(_work, "latest.md"), "README.md");

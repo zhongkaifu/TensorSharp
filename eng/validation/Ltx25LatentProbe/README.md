@@ -22,7 +22,7 @@ launch. Generate and decode with both VAEs:
 
 ```sh
 MLX_ENABLE_TF32=0 TENSORSHARP_MLX_LIBRARY_DIR="$PWD/TensorSharp.Backends.MLX/bin" \
-dotnet eng/validation/Ltx25LatentProbe/bin/Debug/net10.0/Ltx25LatentProbe.dll \
+dotnet eng/validation/Ltx25LatentProbe/bin/Debug/net11.0/Ltx25LatentProbe.dll \
   --operation generate --backend ggml_metal \
   --model ../models/ltx25/LTX-2.5-Distilled-Q4_K_M.gguf \
   --prompt-file artifacts/prompt.txt --image imgs/banner_1.png \
@@ -85,7 +85,7 @@ capture. Decode an existing capture without loading or running the denoiser:
 
 ```sh
 MLX_ENABLE_TF32=0 TENSORSHARP_MLX_LIBRARY_DIR="$PWD/TensorSharp.Backends.MLX/bin" \
-dotnet eng/validation/Ltx25LatentProbe/bin/Debug/net10.0/Ltx25LatentProbe.dll \
+dotnet eng/validation/Ltx25LatentProbe/bin/Debug/net11.0/Ltx25LatentProbe.dll \
   --operation decode --backend mlx --capture artifacts/ltx-capture/capture.json \
   --decoders diffusion --output artifacts/ltx-diffusion-redecode
 ```

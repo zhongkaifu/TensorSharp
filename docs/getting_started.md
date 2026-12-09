@@ -18,22 +18,22 @@ Get one text reply first: choose an interface and platform → install → downl
 
 Desktop path: choose the Mac Apple Silicon DMG or Windows x64 MSI on the release page, install and open it, then **☰ → Models → Download → Use** and send a message. PKG/ZIP alternatives exist; Windows may need WebView2. The built-in catalog starts at 12 GB system RAM and downloads weights separately. Older releases may lack desktop assets; [Desktop install and first chat](tensoragent_desktop.md) covers package verification and limits.
 
-The CLI/server also have [self-contained release archives](https://github.com/zhongkaifu/TensorSharp/releases) for Windows/Linux x64 CPU/CUDA and macOS arm64. Packages reflect their own tag, not every current-source feature. The commands below build source; they do not validate downloaded release archives.
+[Stable self-contained archives](https://github.com/zhongkaifu/TensorSharp/releases/latest) cover Windows/Linux x64 (CPU/CUDA), macOS arm64 and NVIDIA DGX Spark (Linux arm64 CUDA/GB10). Extract one and run `TensorSharp.Cli` or `TensorSharp.Server.Host` (append `.exe` on Windows) with `--help`. For the commands below, use the packaged executable in place of `dotnet run … --` and keep the model and backend arguments. Stable v2026.12.07 embeds .NET 10 and does not require an SDK; to compile this branch, use the .NET 11 SDK pinned by [global.json](../global.json).
 
 <a id="prerequisites"></a>
 <a id="install-and-first-run"></a>
 ## 2 · Install and match your platform
 
 <a id="install-dotnet"></a>
-### Source builds need the .NET 10 SDK
+### Source builds need the .NET 11 SDK
 
 | Platform | Install and check |
 | --- | --- |
-| Windows | PowerShell: `winget install Microsoft.DotNet.SDK.10`. |
-| macOS | Install the .NET 10 SDK from [Microsoft](https://learn.microsoft.com/en-us/dotnet/core/install/macos): Arm64 for Apple Silicon, x64 for Intel. |
-| Linux | Follow the [distribution instructions](https://learn.microsoft.com/en-us/dotnet/core/install/linux), configure its package feed and install the .NET 10 SDK (commonly `dotnet-sdk-10.0`). |
+| Windows | PowerShell: `winget install Microsoft.DotNet.SDK.11`. |
+| macOS | Install the .NET 11 SDK from [Microsoft](https://learn.microsoft.com/en-us/dotnet/core/install/macos): Arm64 for Apple Silicon, x64 for Intel. |
+| Linux | Follow the [distribution instructions](https://learn.microsoft.com/en-us/dotnet/core/install/linux), configure its package feed and install the .NET 11 SDK (commonly `dotnet-sdk-11.0`). |
 
-Install the full SDK; the .NET Runtime alone cannot build this source. Open a new terminal and confirm a `10.0.x` SDK is listed:
+Install the full SDK; the .NET Runtime alone cannot build this source. Open a new terminal and confirm a `11.0.x` SDK is listed:
 
 ```bash
 dotnet --list-sdks
@@ -167,7 +167,7 @@ Check that `choices[0].message.content` contains text. With the Web UI available
 
 | Symptom | Next check |
 | --- | --- |
-| No `10.0.x` SDK | Install the SDK and open a new terminal; the runtime alone is insufficient. |
+| No `11.0.x` SDK | Install the SDK and open a new terminal; the runtime alone is insufficient. |
 | CMake, compiler or GPU library error | Check the [backend and native-build guide](../USAGE.md#compute-backends); when native builds are unavailable, try the managed CLI path below. |
 | Model path or memory error | Confirm a complete download, matching filename and room beyond weight size; choose a supported quantization. |
 | Server cannot listen | Keep `--host 127.0.0.1`, choose a free `--port`, and update request URLs together. |
@@ -220,7 +220,7 @@ For native ggml source builds, `TENSORSHARP_GGML_NO_UPDATE=1` skips subsequent n
 ```bash
 # Older Ubuntu releases needing the .NET backports package source:
 add-apt-repository ppa:dotnet/backports
-apt update && apt install dotnet-sdk-10.0
+apt update && apt install dotnet-sdk-11.0
 ```
 
 

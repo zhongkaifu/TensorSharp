@@ -11,7 +11,7 @@ library and its dependencies into a local scope.
 
 ```sh
 gcc -O2 -shared -fPIC -o artifacts/cudagraph_count.so eng/validation/CudaGraphCount/cudagraph_count.c -ldl
-LD_PRELOAD=$PWD/artifacts/cudagraph_count.so dotnet eng/validation/QwenImage21DenoiserAB/bin/Release/net10.0/QwenImage21DenoiserAB.dll \
+LD_PRELOAD=$PWD/artifacts/cudagraph_count.so dotnet eng/validation/QwenImage21DenoiserAB/bin/Release/net11.0/QwenImage21DenoiserAB.dll \
   --dit qwen-image-2.1-turbo-Q4_K_M.gguf --backend ggml_cuda --size 1024 --refs 1 --steps 8 --engines runtime
 ```
 

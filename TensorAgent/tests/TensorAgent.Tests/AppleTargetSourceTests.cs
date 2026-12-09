@@ -13,7 +13,7 @@ using System.Text.RegularExpressions;
 namespace TensorAgent.Tests;
 
 /// <summary>
-/// The app's Apple targets (net10.0-ios, net10.0-maccatalyst) compile TensorSharp.Models against Apple's bindings,
+/// The app's Apple targets (net11.0-ios, net11.0-maccatalyst) compile TensorSharp.Models against Apple's bindings,
 /// whose global <c>ImageIO</c> namespace wins over a <c>using TensorSharp.Models.QwenImage;</c>: a bare
 /// <c>ImageIO.Resize</c> outside that namespace compiles for the desktop and fails the Mac and iPhone app builds
 /// (CS0234). Five such calls in the diffusion runtime broke both apps, and a sixth in Qwen-Image-2.1 broke the

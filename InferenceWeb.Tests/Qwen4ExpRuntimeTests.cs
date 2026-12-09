@@ -589,7 +589,7 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     [InlineData("q8_0", true, "KV dtype Q8_0 with qwen4exp's attention routes on this backend's executor")]
     [InlineData("q8_0", false, null)]
     [InlineData("q4_0", false, "KV dtype Q4_0 on this backend's executor")]
-    public void ABlockCacheOnDirectCudaRunsOnlyAsQ8WithoutQsaLayers(string kvDtype, bool qsa, string refusal)
+    public void ABlockCacheOnDirectCudaRunsOnlyAsQ8WithoutQsaLayers(string kvDtype, bool qsa, string? refusal)
     {
         Assert.True(KvCacheDtypeConfig.TryParse(kvDtype, out KvCacheDtype kv));
         using IDisposable dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(kv);

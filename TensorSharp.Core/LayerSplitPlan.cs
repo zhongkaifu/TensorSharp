@@ -101,7 +101,7 @@ public sealed class LayerSplitPlan
     /// its global (node, stage) coordinates: between two nodes as between two stages of one node. A model whose layers read
     /// each other's state within a step (Gemma 4's KV-shared layers) keeps them on one stage of one node.</param>
     public static LayerSplitPlan Create(int layerCount, long[] layerBytes, LayerSplitTopology topology, int nodeId,
-        long embeddingBytes, long headBytes, bool driverRunsLastStage, Func<int, bool> cutAllowed)
+        long embeddingBytes, long headBytes, bool driverRunsLastStage, Func<int, bool>? cutAllowed)
     {
         ArgumentNullException.ThrowIfNull(topology);
         if (layerBytes != null && layerBytes.Length != layerCount)
@@ -145,7 +145,7 @@ public sealed class LayerSplitPlan
     /// most even legal split (every layer weighing one). A model without a cut rule gets exactly the even split.
     /// </summary>
     public static LayerSplitPlan CreateEven(int layerCount, int localDegree, int nodeId, int nodeCount, bool driverRunsLastStage,
-        Func<int, bool> cutAllowed)
+        Func<int, bool>? cutAllowed)
     {
         var even = new LayerSplitPlan(layerCount, localDegree, nodeId, nodeCount, driverRunsLastStage);
         if (cutAllowed == null) return even;
@@ -170,7 +170,7 @@ public sealed class LayerSplitPlan
     /// </summary>
     /// <param name="cutAllowed">Whether a part may start at a layer index (null: any).</param>
     public static int[] PartitionByCapacity(long[] layerBytes, long[] capacity, int[] minimumLayers,
-        long firstBytes = 0, long lastBytes = 0, Func<int, bool> cutAllowed = null)
+        long firstBytes = 0, long lastBytes = 0, Func<int, bool>? cutAllowed = null)
     {
         ArgumentNullException.ThrowIfNull(layerBytes);
         ArgumentNullException.ThrowIfNull(capacity);
@@ -196,7 +196,7 @@ public sealed class LayerSplitPlan
             prefix[layer + 1] = checked(prefix[layer] + layerBytes[layer]);
         }
         _ = checked(prefix[count] + firstBytes + lastBytes);
-        int[] legal = cutAllowed == null ? null : LegalCutPrefix(count, cutAllowed);
+        int[]? legal = cutAllowed == null ? null : LegalCutPrefix(count, cutAllowed);
         // best[p, end]: the smallest achievable maximum ratio, as (bytes, capacity), of parts 1..p ending at end.
         var bestBytes = new long[partitions + 1, count + 1];
         var bestCapacity = new long[partitions + 1, count + 1];
@@ -211,7 +211,7 @@ public sealed class LayerSplitPlan
             for (int begin = before[p - 1]; begin <= end - minimumLayers[p - 1]; begin++)
             {
                 if (!reachable[p - 1, begin]) continue;
-                if (legal != null && ((begin > 0 && !cutAllowed(begin)) || legal[end] - legal[begin + 1] < minimumLayers[p - 1] - 1))
+                if (legal != null && ((begin > 0 && !cutAllowed!(begin)) || legal[end] - legal[begin + 1] < minimumLayers[p - 1] - 1))
                     continue;
                 long bytes = prefix[end] - prefix[begin] + (p == 1 ? firstBytes : 0) + (p == partitions ? lastBytes : 0);
                 // max(previous, bytes / capacity[p-1]) as a fraction.
@@ -262,7 +262,7 @@ public sealed class LayerSplitPlan
     /// include the result in their startup configuration identity.</summary>
     public static bool DriverRunsLastStageFromEnvironment()
     {
-        string value = Environment.GetEnvironmentVariable(DriverStageVariable);
+        string? value = Environment.GetEnvironmentVariable(DriverStageVariable);
         if (string.IsNullOrWhiteSpace(value)) return true;
         return value.Trim().ToLowerInvariant() switch
         {
@@ -285,7 +285,7 @@ public sealed class LayerSplitPlan
     /// <param name="cutAllowed">Whether a stage may start at a layer (null: any): a model whose layers read each other's
     /// state within a step (Gemma 4's KV-shared layers) keeps them on one stage.</param>
     public static LayerSplitPlan CreateWeighted(long[] layerBytes, int localDegree,
-        int nodeId, int nodeCount, long embeddingBytes, long headBytes, bool driverRunsLastStage, Func<int, bool> cutAllowed)
+        int nodeId, int nodeCount, long embeddingBytes, long headBytes, bool driverRunsLastStage, Func<int, bool>? cutAllowed)
     {
         ArgumentNullException.ThrowIfNull(layerBytes);
         // Validate topology before indexing or allocating the dynamic program.
@@ -305,7 +305,7 @@ public sealed class LayerSplitPlan
     /// solutions choose the smallest preceding boundary, deterministically.</summary>
     /// <param name="cutAllowed">Whether a partition may start at a layer index (null: any).</param>
     public static int[] Partition(long[] layerBytes, int partitions, int minimumLayers,
-        long firstBytes = 0, long lastBytes = 0, Func<int, bool> cutAllowed = null)
+        long firstBytes = 0, long lastBytes = 0, Func<int, bool>? cutAllowed = null)
     {
         ArgumentNullException.ThrowIfNull(layerBytes);
         if (partitions < 1 || minimumLayers < 1 ||
@@ -320,7 +320,7 @@ public sealed class LayerSplitPlan
             prefix[layer + 1] = checked(prefix[layer] + layerBytes[layer]);
         }
         _ = checked(prefix[count] + firstBytes + lastBytes);
-        int[] legal = cutAllowed == null ? null : LegalCutPrefix(count, cutAllowed);
+        int[]? legal = cutAllowed == null ? null : LegalCutPrefix(count, cutAllowed);
         var best = new long[partitions + 1, count + 1];
         var cuts = new int[partitions + 1, count + 1];
         var reachable = new bool[partitions + 1, count + 1];
@@ -332,7 +332,7 @@ public sealed class LayerSplitPlan
             if (!reachable[stage - 1, begin]) continue;
             // The part starts at a legal cut, and (a node of minimumLayers stages) has a legal cut inside it for each of its
             // stages but the first.
-            if (legal != null && ((begin > 0 && !cutAllowed(begin)) || legal[end] - legal[begin + 1] < minimumLayers - 1)) continue;
+            if (legal != null && ((begin > 0 && !cutAllowed!(begin)) || legal[end] - legal[begin + 1] < minimumLayers - 1)) continue;
             long bytes = prefix[end] - prefix[begin] + (stage == 1 ? firstBytes : 0) +
                 (stage == partitions ? lastBytes : 0);
             long maximum = Math.Max(best[stage - 1, begin], bytes);
@@ -361,7 +361,7 @@ public sealed class LayerSplitPlan
     /// then owns at least one layer), so the node-level partition checks the stages' cuts too, in the pipeline's global
     /// (node, stage) coordinates, rather than leaving a node a span its stages cannot divide.
     /// </summary>
-    private static int[] LegalCutPrefix(int count, Func<int, bool> cutAllowed)
+    private static int[] LegalCutPrefix(int count, Func<int, bool>? cutAllowed)
     {
         var legal = new int[count + 1];
         for (int layer = 1; layer < count; layer++)
@@ -371,7 +371,7 @@ public sealed class LayerSplitPlan
 
     /// <summary>Why no split of <paramref name="count"/> layers into <paramref name="partitions"/> parts exists: the runs of
     /// layers no part may start inside (<paramref name="cutAllowed"/>), each of which one stage must hold whole.</summary>
-    private static string NoLegalSplit(int count, int partitions, Func<int, bool> cutAllowed)
+    private static string NoLegalSplit(int count, int partitions, Func<int, bool>? cutAllowed)
     {
         var message = new System.Text.StringBuilder(
             $"No split of {count} layers into {partitions} parts starts every part where a cut is allowed");

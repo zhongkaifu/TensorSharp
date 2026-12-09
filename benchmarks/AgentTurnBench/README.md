@@ -90,7 +90,7 @@ diffed step by step (see
 
 ```
 dotnet build benchmarks/AgentTurnBench -c Release
-dotnet benchmarks/AgentTurnBench/bin/Release/net10.0/AgentTurnBench.dll \
+dotnet benchmarks/AgentTurnBench/bin/Release/net11.0/AgentTurnBench.dll \
     --model ~/work/models/gemma-4-E4B/gemma-4-E4B-it-Q8_0.gguf \
     --draft-model ~/work/models/phone-stage/e4b/mtp-gemma-4-E4B-it-Q8_0.gguf \
     --backend ggml_metal --chunk 1024 --scenarios short,long,tool,newchat,spec,json,conc
@@ -176,7 +176,7 @@ The other switches pick the prompt and drafter:
 | `--spec-diagnostic-rowcheck` | after the prompt, the same next-token rows through a one-row spec forward, 2..window+1-row verifies, a kept-prefix re-forward, a decode after a committed verify and a plain two-token forward, each against the one-row decode; then exits. The prompt plus the window must stay under the model's sliding window (the checks rewind the cache, which cannot restore an evicted slot), so pair it with `--spec-diagnostic-prompt`; a longer prompt is refused |
 
 ```
-dotnet benchmarks/AgentTurnBench/bin/Release/net10.0/AgentTurnBench.dll \
+dotnet benchmarks/AgentTurnBench/bin/Release/net11.0/AgentTurnBench.dll \
     --model gemma-4-12B-it-qat-UD-Q4_K_XL.gguf --backend ggml_cuda --chunk 1024 \
     --spec-diagnostic --spec-diagnostic-teacher-force --spec-new 192 --out 12b-spec.json
 ```

@@ -8,7 +8,7 @@ Build first (Release, this checkout): `TENSORSHARP_GGML_NO_UPDATE=1 dotnet build
 `~/work/llama.cpp-lfm3`) and its build directory `LLAMA_BUILD` (default `build`, the Metal + BLAS build; for the CPU
 lanes a CPU-only tree: `build-cpu` with Accelerate BLAS, llama.cpp's default CPU configuration on a Mac, or
 `build-cpu-noblas`, ggml-cpu alone - configure with `-DGGML_METAL=OFF -DGGML_BLAS=ON|OFF`). MLX runs need
-`TENSORSHARP_MLX_LIBRARY_DIR` (a directory holding `libmlxc`, e.g. `InferenceWeb.Tests/bin/Release/net10.0`).
+`TENSORSHARP_MLX_LIBRARY_DIR` (a directory holding `libmlxc`, e.g. `InferenceWeb.Tests/bin/Release/net11.0`).
 
 - `run-matrix.sh [metal] [mlx] [cpu] [serve] [ttft] [cpu-serve] [cpu-omni]`: the whole matrix (environment knobs in
   its header): every GPU quant's pp512/pp4096/pp16384/pp32768 (`PP`) and tg128 at depths 0/4K/16K/32K on ggml_metal,

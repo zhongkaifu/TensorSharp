@@ -563,7 +563,7 @@ built example with `--http-client`, or let the runner discover its Release outpu
 ```powershell
 python eng/run-local-regression.py --mode run --models qwen3.5-0.8b `
   --scenarios client_http_live --backend auto --existing-root C:\work\model `
-  --http-client examples/dotnet-local-chat/bin/Release/net10.0/TensorSharp.LocalChat.dll
+  --http-client examples/dotnet-local-chat/bin/Release/net11.0/TensorSharp.LocalChat.dll
 ```
 
 `retrieval_vector_cpu` is restricted to `embedding-minilm` and the managed `cpu`

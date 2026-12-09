@@ -4,17 +4,14 @@
 
 TensorAgent 在你的电脑上运行 AI 模型。本指南介绍 Mac 和 Windows 应用的下载、安装、首次聊天、附件与可选代码工具。使用桌面安装包无需构建 TensorSharp，也无需安装 .NET SDK。模型权重需要在应用内另外下载。
 
-**[下载 TensorAgent 桌面版：最新发布](https://github.com/zhongkaifu/TensorSharp/releases/latest)**
-· [所有发布](https://github.com/zhongkaifu/TensorSharp/releases)
-· [源码构建与实际验证范围](../TensorAgent/README.md)
+**[下载已签名和公证的 Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/tensoragent-desktop-2026.12.07-osx-arm64.dmg)** · [SHA-256 校验文件](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/SHA256SUMS-tensoragent-desktop-2026.12.07-osx-arm64.txt)
+**[Windows x64 下载](https://github.com/zhongkaifu/TensorSharp/releases/latest)** · [完整发行文件](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07) · [源码构建与实际验证范围](../TensorAgent/README.md)
 
-在发布页面展开 **Assets**，选择以 `tensoragent-desktop-` 开头的文件。桌面安装包由更新后的 **Release Binaries** 工作流发布；更新之前的发布可能只有 CLI / Server 归档。如果最新发布没有 Desktop 资源，该版本暂时没有桌面下载：可按[源码构建说明](../TensorAgent/README.md#on-the-desktop-macos-and-windows)构建，或等待下次包含桌面安装包的发布。CLI 和 Server 归档是另外的应用。
-
-知识库、回答调整、LTX 2.5 和原生技能发现功能对应 `v2026.10.10` 标签之后的当前源码。在包含这些改动的发布出现前，需从源码构建；已有桌面安装包不代表其中已包含这些功能。
+请选择以 `tensoragent-desktop-` 开头的桌面包，而不是 CLI 或 Server 归档。`v2026.12.07` 的安装包自带 .NET 10 运行时。本指南也覆盖当前源码；部分功能因安装版本而异。
 
 ## 1. 选择下载文件
 
-下表中的 `<version>` 是去掉开头 `v` 的发布标签。例如，`v2026.10.03` 对应文件名中的 `2026.10.03`；此处仅举例，不表示该发布已经存在。
+下表中的 `<version>` 是去掉开头 `v` 的发布标签。例如，`v2026.12.07` 对应文件名中的 `2026.12.07`。
 
 | 你的电脑 | 首选文件 | 其他格式 |
 |---|---|---|
@@ -40,7 +37,7 @@ shasum -a 256 "tensoragent-desktop-VERSION-osx-arm64.dmg"
 Get-FileHash ".\tensoragent-desktop-VERSION-win-x64-cpu.msi" -Algorithm SHA256
 ```
 
-当前 Mac 包使用临时签名（ad hoc），Windows 安装程序未签名；它们不是经 Apple 公证或经 Windows 发布者认证的安装包。哈希匹配用于核对下载与发布校验值，不能代替可信发布者的签名。
+此 [v2026.12.07 Mac 发行包](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07)已使用 Developer ID 签名、通过 Apple 公证并附上公证票据。旧版可能不同，请核对相应发行说明及 `BUILD.txt`。Windows 安装程序仍未签名；校验和不能代替可信发布者签名。
 
 ## 2. 安装并打开
 
@@ -48,7 +45,7 @@ Get-FileHash ".\tensoragent-desktop-VERSION-win-x64-cpu.msi" -Algorithm SHA256
 
 1. 下载 **DMG** 并打开，将 **TensorAgent.app** 拖到 **Applications（应用程序）**。
 2. 推出磁盘映像，从“应用程序”或 Spotlight 打开 **TensorAgent**。
-3. 如果 macOS 因开发者无法验证而阻止打开，先确认文件来自项目的发布页面。尝试打开后，前往 **系统设置 → 隐私与安全性 → 仍要打开**，按 macOS 提示确认。详见 Apple 的[打开可信应用说明](https://support.apple.com/en-us/102445)。
+3. 如果系统显示普通的下载应用确认，请按提示打开。若系统称无法验证本正式版，请先从发行页重新下载并核对校验和。对于可信的旧版未公证构建，请参考 Apple 的[打开应用说明](https://support.apple.com/en-us/102445)；不要绕过应用已损坏或可能危害电脑的警告。
 
 也可选择 **PKG**：双击后按 Installer 指引安装到 `/Applications/TensorAgent.app`，可能需要管理员授权。选择 **ZIP** 时，先解压再把 **TensorAgent.app** 移到“应用程序”。三种格式包含同一应用，任选一种即可；安装完成后打开已安装的应用，不要一直从挂载的 DMG 运行。
 

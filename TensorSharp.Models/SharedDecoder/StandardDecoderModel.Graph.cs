@@ -3806,8 +3806,8 @@ namespace TensorSharp.Models
                     int kAttn = kFresh, vAttn = vFresh;
                     if (m1 > 0)
                     {
-                        kAttn = step.Op(GraphOp.Concat, stackalloc[] { ReadRuns(ck, d, kRow, p1, m1, p2, m2), kFresh }, stackalloc long[] { 1 });
-                        vAttn = step.Op(GraphOp.Concat, stackalloc[] { ReadRuns(cv, dv, vRow, p1, m1, p2, m2), vFresh }, stackalloc long[] { 1 });
+                        kAttn = step.Op(GraphOp.Concat, [ReadRuns(ck, d, kRow, p1, m1, p2, m2), kFresh], [1]);
+                        vAttn = step.Op(GraphOp.Concat, [ReadRuns(cv, dv, vRow, p1, m1, p2, m2), vFresh], [1]);
                     }
                     int mask = step.BandCausalMask(first, start, count, s, band);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kAttn, vAttn, mask, start + count - first,
@@ -3906,11 +3906,11 @@ namespace TensorSharp.Models
                         int vPrev = step.View3(cv, dv, start - first, kvHeads, vRow, vRow * cap, first * vRow);
                         if (kvType != GraphFormat.F32)
                         {
-                            kPrev = step.Op(GraphOp.Cast, stackalloc[] { kPrev }, stackalloc long[] { GraphFormat.F32 });
-                            vPrev = step.Op(GraphOp.Cast, stackalloc[] { vPrev }, stackalloc long[] { GraphFormat.F32 });
+                            kPrev = step.Op(GraphOp.Cast, [kPrev], [GraphFormat.F32]);
+                            vPrev = step.Op(GraphOp.Cast, [vPrev], [GraphFormat.F32]);
                         }
-                        kAttn = step.Op(GraphOp.Concat, stackalloc[] { kPrev, kFresh }, stackalloc long[] { 1 });
-                        vAttn = step.Op(GraphOp.Concat, stackalloc[] { vPrev, vFresh }, stackalloc long[] { 1 });
+                        kAttn = step.Op(GraphOp.Concat, [kPrev, kFresh], [1]);
+                        vAttn = step.Op(GraphOp.Concat, [vPrev, vFresh], [1]);
                     }
                     int mask = band > 0 ? step.BandCausalMask(first, start, count, s, band) : step.CausalMask(start, count, s);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kAttn, vAttn, mask, start + count - first,
@@ -3921,7 +3921,7 @@ namespace TensorSharp.Models
                 }
                 int part = step.Reshape(fa, heads * dv, count);
                 if (parts != null) parts.Add(part);
-                else attn = attn < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { attn, part }, stackalloc long[] { 1 });
+                else attn = attn < 0 ? part : step.Op(GraphOp.Concat, [attn, part], [1]);
             }
             if (batchDense)
             {
@@ -4060,7 +4060,7 @@ namespace TensorSharp.Models
                     fa = step.FlashAttention(qPerm, kv.K, kv.V, m, scale, AttentionKvMax(step, layer, s), promptChunk, kv.DeviceBand, sinks);
                 int part = step.Reshape(fa, heads * dv, count);
                 if (parts != null) parts.Add(part);
-                else attn = attn < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { attn, part }, stackalloc long[] { 1 });
+                else attn = attn < 0 ? part : step.Op(GraphOp.Concat, [attn, part], [1]);
             }
             if (parts != null) attn = JoinSequenceRows(step, parts);
             attn = EmitAttentionOutput(step, layer, x, attn);
@@ -4820,7 +4820,7 @@ namespace TensorSharp.Models
             /// <summary>The model's executor, read where a leaf's binding depends on it (a layer split's stage sets it).</summary>
             protected override IGraphExecutor Executor => _m.GraphExecutor;
 
-            private int Leaf(GraphLeafRole role, int type, ReadOnlySpan<long> ne, IntPtr data, long bytes, object handle = null)
+            private new int Leaf(GraphLeafRole role, int type, ReadOnlySpan<long> ne, IntPtr data, long bytes, object handle = null)
                 => _b.Leaf(role, type, ne, data, bytes, handle);
 
             /// <summary>Output <paramref name="output"/> holds layer <paramref name="layer"/>'s top-K expert ids (I32).</summary>
@@ -4945,7 +4945,7 @@ namespace TensorSharp.Models
             /// <summary>Sequence s's recurrent state of (layer, rank 0).</summary>
             internal RecurrentState SequenceState(int s, int layer) => Slots[s].Recurrent[layer][RankIndex];
 
-            private int TensorLeaf(GraphLeafRole role, Tensor t, int type, ReadOnlySpan<long> ne)
+            private new int TensorLeaf(GraphLeafRole role, Tensor t, int type, ReadOnlySpan<long> ne)
                 => Leaf(role, type, ne, LeafIdentity(t), t.Storage.ByteLength, t);
 
             // ---- per-run inputs

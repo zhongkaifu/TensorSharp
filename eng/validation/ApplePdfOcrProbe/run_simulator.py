@@ -50,7 +50,7 @@ def main():
         run([args.dotnet, "build", str(project), "-c", "Debug", "-p:TensorSharpAppleTargets=true",
              "-p:TensorSharpSkipGgmlNative=true", "-p:TensorSharpSkipMlxNative=true", "-m:1", "-nologo"],
             "build.log", timeout=300, env=env)
-    app = project.parent / "bin/Debug/net10.0-ios/iossimulator-arm64/ApplePdfOcrProbe.app"
+    app = project.parent / "bin/Debug/net11.0-ios/iossimulator-arm64/ApplePdfOcrProbe.app"
     if not app.is_dir():
         raise RuntimeError(f"Probe app missing: {app}")
     hashes = {name: hashlib.sha256((app / name).read_bytes()).hexdigest()

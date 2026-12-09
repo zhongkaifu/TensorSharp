@@ -13,7 +13,7 @@
 #   PROBE overrides the Lfm3Probe.dll (an A/B arm's copied bin directory).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
-probe=${PROBE:-$root/eng/lfm3/Lfm3Probe/bin/Release/net10.0/Lfm3Probe.dll}
+probe=${PROBE:-$root/eng/lfm3/Lfm3Probe/bin/Release/net11.0/Lfm3Probe.dll}
 [[ -f $probe ]] || { echo "build it first: TENSORSHARP_GGML_NO_UPDATE=1 dotnet build $root/eng/lfm3/Lfm3Probe -c Release" >&2; exit 2; }
 args=()
 while (( $# )); do

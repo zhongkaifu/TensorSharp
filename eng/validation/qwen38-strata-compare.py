@@ -330,7 +330,7 @@ def main():
     parser.add_argument("--strata-dependency", type=Path)
     parser.add_argument("--verified-download-report", type=Path,
                         help="verified downloader report for exactly these checkpoint paths, sizes and publisher SHA-256 values")
-    parser.add_argument("--probe", type=Path, default=HERE / "Qwen4ExpExpertCacheProbe/bin/Release/net10.0/Qwen4ExpExpertCacheProbe.dll")
+    parser.add_argument("--probe", type=Path, default=HERE / "Qwen4ExpExpertCacheProbe/bin/Release/net11.0/Qwen4ExpExpertCacheProbe.dll")
     parser.add_argument("--cache-mb", type=int, nargs="+", default=[4096, 8192])
     parser.add_argument("--context", type=int, default=512)
     parser.add_argument("--max-new", type=int, default=128)

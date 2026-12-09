@@ -23,7 +23,7 @@
   </figure>
 
   <h2 id="quickstart">快速开始</h2>
-  <p>请在 TensorSharp 仓库根目录执行，并先<a href="getting-started_zh-cn.html#install-dotnet"><strong>按平台安装 .NET 10 SDK</strong></a>。快速开始会构建原生 GGML 后端，并运行示例使用的 <a href="https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF" target="_blank" rel="noopener"><code>gemma-4-E4B-it-Q8_0.gguf</code></a>（7.48 GiB）。请为模型下载与首次 restore/构建预留时间，耗时取决于网络与机器性能。原生源码构建还需要 Git、网络访问、CMake 与可用的 C++ 工具链。</p>
+  <p>请在 TensorSharp 仓库根目录执行，并先<a href="getting-started_zh-cn.html#install-dotnet"><strong>按平台安装 .NET 11 SDK</strong></a>。快速开始会构建原生 GGML 后端，并运行示例使用的 <a href="https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF" target="_blank" rel="noopener"><code>gemma-4-E4B-it-Q8_0.gguf</code></a>（7.48 GiB）。请为模型下载与首次 restore/构建预留时间，耗时取决于网络与机器性能。原生源码构建还需要 Git、网络访问、CMake 与可用的 C++ 工具链。</p>
   <h3>Linux + NVIDIA</h3>
   <pre data-lang="bash"><code>TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON dotnet build TensorSharp.slnx -c Release -p:TensorSharpSkipMlxNative=true
 curl --create-dirs --fail -L "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q8_0.gguf?download=true" -o models/gemma-4-E4B-it-Q8_0.gguf

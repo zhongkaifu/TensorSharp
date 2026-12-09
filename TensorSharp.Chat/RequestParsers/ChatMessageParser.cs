@@ -271,7 +271,7 @@ namespace TensorSharp.Server.RequestParsers
         /// </summary>
         public static List<ChatMessage> ParseOpenAI(JsonElement messagesEl, UploadStoragePolicy uploads, ILogger logger,
             string architecture, bool audioEncoderLoaded, Func<string, string> assistantAudio,
-            Func<string, SpokenTurnRecord> assistantAudioTurn = null)
+            Func<string, SpokenTurnRecord?> assistantAudioTurn = null)
         {
             // Scan the complete request before writing any uploads: an image
             // preceding unsupported audio or an invalid image must not leave

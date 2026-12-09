@@ -130,6 +130,7 @@ internal static class ShellTest
 
     private static bool IsExecutable(string path)
     {
+        if (OperatingSystem.IsWindows()) return false;
         try { return (File.GetUnixFileMode(path) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0; }
         catch (Exception ex) when (ex is IOException or PlatformNotSupportedException or UnauthorizedAccessException) { return false; }
     }

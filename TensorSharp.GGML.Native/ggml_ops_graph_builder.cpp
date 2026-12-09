@@ -1543,7 +1543,26 @@ namespace
                                   byte_lookup_cpu, GGML_N_TASKS_MAX, userdata);
         }
         case OP_SSM_CONV: need(2); return ssm_conv_any(ctx, src(0), src(1));
-        case OP_GATED_DELTA_NET: need(6); return ggml_gated_delta_net(ctx, src(0), src(1), src(2), src(3), src(4), src(5), ipar(0, 1));
+        case OP_GATED_DELTA_NET:
+            need(6);
+            // The extended upstream API fixes the number of snapshots at one.
+            // Preserve the legacy entry point only for graphs requesting other counts.
+            if (ipar(0, 1) == 1)
+                return ggml_gated_delta_net_ext(ctx, src(0), src(1), src(2), src(3), src(4), src(5),
+                                               nullptr, nullptr, nullptr, nullptr, false);
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
+            return ggml_gated_delta_net(ctx, src(0), src(1), src(2), src(3), src(4), src(5), ipar(0, 1));
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
         case OP_CONCAT: need(2); return ggml_concat(ctx, src(0), src(1), static_cast<int>(ipar(0, 0)));
         case OP_CLAMP: need(1); return ggml_clamp(ctx, src(0), fpar(0, -INFINITY), fpar(1, INFINITY));
         case OP_REPEAT: need(2); return ggml_repeat(ctx, src(0), src(1));

@@ -11,7 +11,7 @@ rewind must not change a single logit.
 
 ```bash
 dotnet build eng/validation/MuseGlimmerKvGrowProbe -c Release
-P=eng/validation/MuseGlimmerKvGrowProbe/bin/Release/net10.0/MuseGlimmerKvGrowProbe
+P=eng/validation/MuseGlimmerKvGrowProbe/bin/Release/net11.0/MuseGlimmerKvGrowProbe
 M=Muse-Glimmer-30B-UD-IQ2_XXS.gguf
 
 # Reference: a cache big enough from the start (no grow before 8192).

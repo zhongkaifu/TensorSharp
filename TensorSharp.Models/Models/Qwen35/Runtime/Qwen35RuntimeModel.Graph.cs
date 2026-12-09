@@ -812,7 +812,7 @@ namespace TensorSharp.Models
                 bool mixer = !prefillScans && !keep && count > 1;
                 if (mixer)
                     step.BeginFused(GraphFusion.DeltaNetPrompt, stackalloc[] { qkv, z, alphaRaw, betaRaw, convW, dt, a, ssmNorm, window, s4 },
-                        stackalloc long[] { dk, kHeads, dv, vHeads, MixerSigmoidGate ? 1 : 0, _convKernel }, stackalloc[] { eps });
+                        [dk, kHeads, dv, vHeads, MixerSigmoidGate ? 1 : 0, _convKernel], [eps]);
 
                 bool separateWindow = separateConvWindow && count > 16;
                 var (convIn, q4, k4, v4, g, beta) = together ? prepared[s].Prep : Prep(count, window, qkv, alphaRaw, betaRaw, separateWindow);
@@ -870,9 +870,9 @@ namespace TensorSharp.Models
                 parts[s] = Rest(inPlaceWindow
                     ? step.Op(GraphOp.GatedDeltaNet,
                         stackalloc[] { q4, k4, v4, g, beta, s4, step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats) },
-                        stackalloc long[] { 0, state.BackingRows, 1 })
+                        [0, state.BackingRows, 1])
                     : step.Op(GraphOp.GatedDeltaNet, stackalloc[] { q4, k4, v4, g, beta, s4 },
-                        stackalloc long[] { replayPrefix ? 2 : keep ? count : 1 }));
+                        [replayPrefix ? 2 : keep ? count : 1]));
 
                 // The sequence's recurrence's result on: its window's history, its gated output (together, the norm's operands:
                 // the norms are emitted as one region after every sequence's).
@@ -935,18 +935,18 @@ namespace TensorSharp.Models
                     var pending = waiting[w];
                     if (prefillScans)
                     {
-                        int scan = step.Op(GraphOp.GatedDeltaNet, pending.Srcs, stackalloc long[] { 1 });
+                        int scan = step.Op(GraphOp.GatedDeltaNet, pending.Srcs, [1]);
                         step.Effect(step.Op(GraphOp.Cpy, ScanState(scan, pending.Rows), pending.Srcs[5]));
                         scanned[w] = step.View2(scan, v, pending.Rows, v * f, 0);
                     }
                     else
-                        scanned[w] = step.Op(GraphOp.GatedDeltaNet, pending.Srcs, stackalloc long[] { 0, pending.Rows, 1 });
+                        scanned[w] = step.Op(GraphOp.GatedDeltaNet, pending.Srcs, [0, pending.Rows, 1]);
                 }
                 if (flatPrefill)
                 {
                     int joined = scanned[0];
                     for (int w = 1; w < scanned.Length; w++)
-                        joined = step.Op(GraphOp.Concat, stackalloc[] { joined, scanned[w] }, stackalloc long[] { 1 });
+                        joined = step.Op(GraphOp.Concat, [joined, scanned[w]], [1]);
                     step.EndFused(stackalloc[] { joined });
                     int gate = packedPrefill ? step.View3(proj, dv, vHeads, flatRows, dv * f, nb1, channels * f)
                         : step.Reshape(zAll, dv, vHeads, flatRows);
@@ -970,7 +970,7 @@ namespace TensorSharp.Models
                 for (int s = 0; s < step.Sequences; s++)
                 {
                     int part = step.Reshape(GatedNorm(norms[s].Y, norms[s].Z), v, step.Counts[s]);
-                    joined = joined < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { joined, part }, stackalloc long[] { 1 });
+                    joined = joined < 0 ? part : step.Op(GraphOp.Concat, [joined, part], [1]);
                 }
                 step.EndFused(stackalloc[] { joined });
                 return step.MatMul(LayerName(layer, "ssm_out.weight"), joined);
@@ -1005,10 +1005,10 @@ namespace TensorSharp.Models
                 for (int s = 0; s < n; s++)
                 {
                     int row = step.Cont(step.View2(qkvRows, channels, 1, qkvPitch, s * qkvPitch));
-                    int convIn = step.Op(GraphOp.Concat, stackalloc[] { srcs[2 + s], step.Transpose(row) }, stackalloc long[] { 0 });
+                    int convIn = step.Op(GraphOp.Concat, [srcs[2 + s], step.Transpose(row)], [0]);
                     int one = step.Op(GraphOp.SsmConv, convIn, convW);                                           // [channels, 1]
                     step.Effect(step.Op(GraphOp.Cpy, step.View2(convIn, convRows, channels, (convRows + 1) * f, f), srcs[2 + s]));
-                    convs = convs < 0 ? one : step.Op(GraphOp.Concat, stackalloc[] { convs, one }, stackalloc long[] { 1 });
+                    convs = convs < 0 ? one : step.Op(GraphOp.Concat, [convs, one], [1]);
                 }
                 step.EndFused(stackalloc[] { convs });
 
@@ -1050,12 +1050,12 @@ namespace TensorSharp.Models
                     int gs = step.View4(g, 1, vHeads, 1, 1, f, vHeads * f, vHeads * f, s * vHeads * f);
                     int bs = step.View4(beta, 1, vHeads, 1, 1, f, vHeads * f, vHeads * f, s * vHeads * f);
                     int s4 = step.Reshape(srcs[5 + s], dk, dv, vHeads, 1);
-                    int gdn = step.Op(GraphOp.GatedDeltaNet, stackalloc[] { qs, ks, vs, gs, bs, s4 }, stackalloc long[] { 1 });
+                    int gdn = step.Op(GraphOp.GatedDeltaNet, [qs, ks, vs, gs, bs, s4], [1]);
                     int newState = step.Op(GraphOp.View, stackalloc[] { gdn },
-                        stackalloc long[] { 4, dk, dv, vHeads, 1, dk * f, dk * dv * f, dk * dv * vHeads * f, v * f });
+                        [4, dk, dv, vHeads, 1, dk * f, dk * dv * f, dk * dv * vHeads * f, v * f]);
                     step.Effect(step.Op(GraphOp.Cpy, newState, s4));
                     int one = step.Cont(step.View2(gdn, v, 1, v * f, 0));                                        // [v, 1]
-                    scores = scores < 0 ? one : step.Op(GraphOp.Concat, stackalloc[] { scores, one }, stackalloc long[] { 1 });
+                    scores = scores < 0 ? one : step.Op(GraphOp.Concat, [scores, one], [1]);
                 }
                 scores = step.Reshape(scores, dv, vHeads, n);
                 step.EndFused(stackalloc[] { scores });

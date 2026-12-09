@@ -5,17 +5,17 @@
 
 ## Prerequisites
 
-### Install the .NET 10 SDK
+### Install the .NET 11 SDK
 
-Every TensorSharp project targets `net10.0`. To build from source, install the full **.NET 10 SDK**; a runtime-only installation is not sufficient. Installing the SDK also installs the .NET and ASP.NET Core runtimes needed by the CLI and server.
+Every TensorSharp project targets `net11.0`. To build from source, install the full **.NET 11 SDK**; a runtime-only installation is not sufficient. Installing the SDK also installs the .NET and ASP.NET Core runtimes needed by the CLI and server.
 
 | Platform | Recommended installation |
 |---|---|
-| **Windows** | Open PowerShell and run `winget install Microsoft.DotNet.SDK.10`. Alternatively, choose the .NET 10 **SDK** installer for your architecture in Microsoft's [Windows installation guide](https://learn.microsoft.com/en-us/dotnet/core/install/windows). |
-| **macOS** | Download and run the [.NET 10 SDK installer](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). Choose **Arm64** for Apple silicon or **x64** for an Intel Mac; see Microsoft's [macOS installation guide](https://learn.microsoft.com/en-us/dotnet/core/install/macos). |
-| **Linux** | Use Microsoft's [Linux installation guide](https://learn.microsoft.com/en-us/dotnet/core/install/linux) to select your distribution and release, configure its package source, and install the .NET 10 SDK package (commonly `dotnet-sdk-10.0`). Package feeds and supported architectures vary by distribution, so follow the linked distro-specific steps. |
+| **Windows** | Open PowerShell and run `winget install Microsoft.DotNet.SDK.11`. Alternatively, choose the .NET 11 **SDK** installer for your architecture in Microsoft's [Windows installation guide](https://learn.microsoft.com/en-us/dotnet/core/install/windows). |
+| **macOS** | Download and run the [.NET 11 SDK installer](https://dotnet.microsoft.com/en-us/download/dotnet/11.0). Choose **Arm64** for Apple silicon or **x64** for an Intel Mac; see Microsoft's [macOS installation guide](https://learn.microsoft.com/en-us/dotnet/core/install/macos). |
+| **Linux** | Use Microsoft's [Linux installation guide](https://learn.microsoft.com/en-us/dotnet/core/install/linux) to select your distribution and release, configure its package source, and install the .NET 11 SDK package (commonly `dotnet-sdk-11.0`). Package feeds and supported architectures vary by distribution, so follow the linked distro-specific steps. |
 
-After installation, open a new terminal and verify that a `10.0.x` SDK appears:
+After installation, open a new terminal and verify that the SDK selected by `global.json` is available:
 
 ```bash
 dotnet --list-sdks
@@ -36,6 +36,8 @@ See Microsoft's [cross-platform .NET installation overview](https://learn.micros
 
 ## Building
 
+Install the .NET 11 SDK selected by [global.json](global.json) (11.0.101 or a later patch in its feature band). Source projects and NuGet packages now target `net11.0`. Framework-dependent apps require .NET 11; self-contained release archives carry the runtime.
+
 ### Build the entire solution
 
 ```bash
@@ -48,15 +50,23 @@ The solution also builds TensorAgent. Its platform-neutral projects (`TensorAgen
 
 | Host | App heads built | Needs |
 | --- | --- | --- |
-| macOS | the Mac app (`net10.0-maccatalyst`) and, on Apple silicon, the iOS simulator app (`net10.0-ios`) | `maui-maccatalyst` and `maui-ios` in the selected app SDK (the head restores both); for the simulator app also `GgmlOps.xcframework` and the staged CPython ([TensorAgent/README.md](TensorAgent/README.md#build-and-run)) |
-| Windows | the Windows app (`net10.0-windows10.0.19041.0`, `win-x64`); none on Windows on Arm, whose engine library is ARM64 | `maui-windows` |
+| macOS | the Mac app (`net11.0-maccatalyst`) and, on Apple silicon, the iOS simulator app (`net11.0-ios`) | `maui-maccatalyst` and `maui-ios` in the selected app SDK (the head restores both); for the simulator app also `GgmlOps.xcframework` and the staged CPython ([TensorAgent/README.md](TensorAgent/README.md#build-and-run)) |
+| Windows | the Windows app (`net11.0-windows10.0.19041.0`, `win-x64`); none on Windows on Arm, whose engine library is ARM64 | `maui-windows` |
 | Linux | none | |
 
-On macOS, the app workload check and build select `DOTNET_ROOT/dotnet`, then `~/.dotnet/dotnet`, then the solution SDK. `-p:TensorAgentDotnet=/path/to/dotnet` overrides that choice; its architecture must match the solution SDK and its Apple workloads must support the installed Xcode.
+On macOS, the app workload check and build select `DOTNET_ROOT/dotnet`, then `~/.dotnet/dotnet` if it carries the solution SDK version, then the solution SDK. `-p:TensorAgentDotnet=/path/to/dotnet` overrides that choice; its architecture must match the solution SDK and its Apple workloads must support the installed Xcode.
 
 A missing workload skips the app, and a missing simulator prerequisite skips that head, each with a warning that names it; with `-p:TensorSharpSkipGgmlNative=true`, a desktop head whose engine library was never built is skipped the same way. Anything else that stops a head (no Xcode, an Xcode the installed workload does not accept, a compile or link error) fails the solution build and names the script that builds that head on its own. `-p:TensorSharpSkipTensorAgentApp=true`, or `TensorSharpSkipTensorAgentApp=true` in the environment, leaves the app out. A rebuild (`--no-incremental`) and `dotnet clean` of the solution include the app, which lands under `TensorAgent/src/TensorAgent.Maui/bin/<Configuration>/`.
 
 The app's build takes only the configuration and `-p:TensorSharpSkipGgmlNative` from the solution build's command line, and it rebuilds the engine projects it references wherever its own properties differ, so a switch that changes how those compile (for example `-p:Version=...`) is undone in their outputs; leave the app out of such builds. Only the command-line solution build builds the app: a `-graph` build and Visual Studio's own solution build do not. Device builds, which need signing, stay with `build-device.sh` and `deploy-device.sh`.
+
+To check compiler and analyzer warnings in the platform-neutral solution and build the native backends available on this host, run:
+
+```bash
+dotnet build TensorSharp.slnx -c Release --no-incremental -warnaserror -p:TensorSharpSkipTensorAgentApp=true
+```
+
+This command does not validate the separate MAUI app build. Keep its workload, simulator prerequisites, and Apple SDK diagnostics visible when building that app.
 
 ### Build individual applications
 
@@ -270,7 +280,7 @@ The macOS 27 SDK compiles Metal shaders as Metal 4.1 by default, and its address
 
 `eng/Dockerfile.gb10` builds this checkout's main solution and native GGML/CUDA
 code on a **native Linux ARM64 Docker builder**. It pins CUDA 13.4.3 components, .NET SDK
-10.0.401 and unmodified GGML revision `bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`
+11.0.101 and unmodified GGML revision `bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`
 (ggml v1.1.1, the release the other release builds fetch by default). This revision
 provides the CUDA MMQ precision configuration API used by TensorSharp's Q8 activation
 kernels and the `ggml_top_k_mask` op; keep the fetched upstream checkout unchanged.
@@ -407,7 +417,7 @@ branch before selecting a different branch for a test run.
 
 Historical baseline, verified on **2026-09-17** before the upstream reintegration:
 NVIDIA GB10 (compute capability 12.1), Ubuntu 24.04.5
-ARM64, NVIDIA driver **580.178.04**, CUDA **13.0.2**, and .NET SDK **10.0.401**.
+ARM64, NVIDIA driver **580.178.04**, CUDA **13.0.2**, and .NET SDK **11.0.101**.
 The clean runtime contains no SDK or CUDA toolkit. Both extracted apphosts passed
 native dependency checks and produced text on `ggml_cuda`, including the server's
 OpenAI-compatible chat endpoint.
@@ -577,7 +587,7 @@ TensorSharp/
 │   │   ├── Python/              # CPython 3.13 embedded by P/Invoke, its audit-hook sandbox, and a pure-wheel installer
 │   │   ├── JavaScript/          # JavaScriptCore over its C API, with Node-shaped console/process/require/fs/timers
 │   │   └── WebUi/               # tensoragent.js, the script the loopback server appends to the app's own page
-│   ├── src/TensorAgent.Maui/    # .NET MAUI heads: net10.0-ios, net10.0-maccatalyst and net10.0-windows10.0.19041.0; shared WebView/composer, native models / chats / settings screens and platform services
+│   ├── src/TensorAgent.Maui/    # .NET MAUI heads: net11.0-ios, net11.0-maccatalyst and net11.0-windows10.0.19041.0; shared WebView/composer, native models / chats / settings screens and platform services
 │   ├── src/TensorAgent.Sharing/ # Share envelope contract and the eight UI languages shared by the app and iOS extension
 │   ├── src/TensorAgent.ShareExtension/ # The "Ask TensorAgent" iOS share extension
 │   ├── tests/TensorAgent.Tests/ # App-host tests (not part of PR CI)
@@ -658,7 +668,7 @@ git push origin vX.Y.Z.W
 
 ### Platform binary release status
 
-**Status verified 2026-09-25:** the latest release is [v2026.09.01](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.09.01) (2026-09-17), after [v3.4.0.0](https://github.com/zhongkaifu/TensorSharp/releases/tag/v3.4.0.0) (2026-09-12) and [v3.3.0.0](https://github.com/zhongkaifu/TensorSharp/releases/tag/v3.3.0.0) (2026-08-30). Each publishes ten self-contained application archives of the server and **TensorSharp.Cli**, including the .NET 10 runtime and native libraries: one Server archive and one CLI archive for each of the five platform/backend suffixes below. Check the [Releases page](https://github.com/zhongkaifu/TensorSharp/releases) for newer versions instead of assuming that this stamped version remains latest.
+**Status verified 2026-09-25:** the latest release is [v2026.09.01](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.09.01) (2026-09-17), after [v3.4.0.0](https://github.com/zhongkaifu/TensorSharp/releases/tag/v3.4.0.0) (2026-09-12) and [v3.3.0.0](https://github.com/zhongkaifu/TensorSharp/releases/tag/v3.3.0.0) (2026-08-30). Each publishes ten self-contained application archives of the server and **TensorSharp.Cli**, including the .NET 11 runtime and native libraries: one Server archive and one CLI archive for each of the five platform/backend suffixes below. Check the [Releases page](https://github.com/zhongkaifu/TensorSharp/releases) for newer versions instead of assuming that this stamped version remains latest.
 
 Tags v2026.10.03, v2026.10.11 and v2026.10.23 followed, still built with a CUDA 12.6 runtime.
 The published archive matrix (v3.3.0.0 through v2026.10.23) is:
@@ -915,7 +925,7 @@ Rules for these tests (`InferenceWeb.Tests/RowCountRounding.cs`):
 2. **A measured noise bound across a row-count switch.** Hold rows to the fixture's measured row-count noise (`RowCountRounding.GemmaFixtureNoise`, 1e-2, for the Gemma 4 family's fixtures), set well below what a real fault moves them (a cache row lost or written twice: 3.2e-2 to 6.9e-2), and hold a clear top token to the reference's.
 3. **Measure every bound under every profile before relying on it.** `eng/cpu-lane-isa.sh` runs the lane (or a part of it, with `--filter`) as the AVX-512 (`native`), AVX2 (`avx2`) and portable 128-bit (`portable`, ARM64's managed paths) hosts would, with logs under `artifacts/cpu-lane-isa/`. The ARM64-only kernels run only on an ARM64 host or in the ARM64 CI job. The same goes for a bound between two executors: GPT-OSS's mixed-type fixture parts ggml-cpu from the managed backend by 1.3e-2 at most on x64 but by 2.7e-2 on the ARM64 runner and under `portable`.
 
-The x64 CI job pins the AVX2 path on every run: `TS_CPU_DISABLE_AVX512=1` and `DOTNET_EnableAVX512=0` for the managed kernels and the JIT, and ggml configured with `-DGGML_NATIVE=OFF`, upstream's x86-64-v3 baseline, with no change to ggml's sources. Its result therefore no longer depends on which runner it gets. `eng/cpu-lane-isa.sh --ggml-baseline avx2` reproduces it on any x64 Linux host; the native library stays on the baseline until you run `TensorSharp.GGML.Native/build-linux.sh -DGGML_NATIVE=ON`. .NET 10 ignores `DOTNET_EnableAVX512F`; the switch is `DOTNET_EnableAVX512=0`.
+The x64 CI job pins the AVX2 path on every run: `TS_CPU_DISABLE_AVX512=1` and `DOTNET_EnableAVX512=0` for the managed kernels and the JIT, and ggml configured with `-DGGML_NATIVE=OFF`, upstream's x86-64-v3 baseline, with no change to ggml's sources. Its result therefore no longer depends on which runner it gets. `eng/cpu-lane-isa.sh --ggml-baseline avx2` reproduces it on any x64 Linux host; the native library stays on the baseline until you run `TensorSharp.GGML.Native/build-linux.sh -DGGML_NATIVE=ON`. .NET 11 ignores `DOTNET_EnableAVX512F`; the switch is `DOTNET_EnableAVX512=0`.
 
 The radix prefix-cache tree harness (`InferenceWeb.Tests/PrefixCache/TreeTraceHarnessTests.cs`, trait `Category=PrefixCacheProperty`) runs 1,000 seeded traces by default and is part of the portable lane. Three test-only variables control it: `PREFIX_CACHE_TREE_SEEDS=20000` runs the full 20,000-seed run, `PREFIX_CACHE_TREE_SEED_START=<n>` offsets the seed range, and `PREFIX_CACHE_SEED=<n>` replays one seed that failed. The tree's latency and allocation gates live in [`benchmarks/RadixTreeBench`](benchmarks/RadixTreeBench/README.md), which needs no model.
 

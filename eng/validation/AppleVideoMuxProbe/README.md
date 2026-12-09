@@ -5,7 +5,7 @@ model or running inference. Use the SDK with the Mac Catalyst workload installed
 
 ```sh
 ~/.dotnet/dotnet build eng/validation/AppleVideoMuxProbe/AppleVideoMuxProbe.csproj -c Debug -m:1
-'eng/validation/AppleVideoMuxProbe/bin/Debug/net10.0-maccatalyst/maccatalyst-arm64/TensorSharp Apple Video Mux Probe.app/Contents/MacOS/AppleVideoMuxProbe' \
+'eng/validation/AppleVideoMuxProbe/bin/Debug/net11.0-maccatalyst/maccatalyst-arm64/TensorSharp Apple Video Mux Probe.app/Contents/MacOS/AppleVideoMuxProbe' \
   "$PWD/artifacts/apple-video-mux"
 ```
 

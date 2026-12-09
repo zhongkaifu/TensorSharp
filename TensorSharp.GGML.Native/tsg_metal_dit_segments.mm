@@ -10,7 +10,7 @@
 #include "ggml-metal.h"
 #include "ggml-metal/ggml-metal-device.h"
 #import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#include "tsg_metal_compile_options.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -61,7 +61,7 @@ namespace
         s.library_state = -1;
         MTLCompileOptions* options = [MTLCompileOptions new];
         if (@available(macOS 15.0, iOS 18.0, *)) options.mathMode = MTLMathModeSafe;
-        else options.fastMathEnabled = NO;
+        else tsg_disable_legacy_metal_fast_math(options);
         NSError* error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:kTsgDitSegSource]
                                                       options:options error:&error];

@@ -25,7 +25,7 @@
        metadata; see TensorAgent.Maui.csproj. -->
 
   <PropertyGroup>
-    <TargetFramework>net10.0-ios</TargetFramework>
+    <TargetFramework>net11.0-ios</TargetFramework>
     <OutputType>Library</OutputType>
     <IsAppExtension>true</IsAppExtension>
     <RootNamespace>TensorAgent.ShareExtension</RootNamespace>

@@ -11,7 +11,7 @@
     <MSBuildProjectExtensionsPath Condition="'$(MSBuildProjectExtensionsPath)' == '' Or '$(MSBuildProjectExtensionsPath)' == 'obj\' Or '$(MSBuildProjectExtensionsPath)' == 'obj/'">$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
     <!-- A build with -p:TensorSharpAppleTargets=true (TensorAgent's Apple heads, from
          TensorAgent/scripts or Directory.Solution.targets) restores a different graph:
-         TensorSharp.Models gains net10.0-ios and net10.0-maccatalyst. In one restore
+         TensorSharp.Models gains net11.0-ios and net11.0-maccatalyst. In one restore
          directory with the desktop build, each rewrote the other's project.assets.json, so
          alternating them recompiled TensorSharp.Models every time. That restore gets its
          own directory; compile outputs stay shared. -->

@@ -5477,7 +5477,7 @@
     },
     {
       "id": "client_http_live",
-      "entry_point": "examples/dotnet-local-chat/bin/Release/net10.0/TensorSharp.LocalChat.dll",
+      "entry_point": "examples/dotnet-local-chat/bin/Release/net11.0/TensorSharp.LocalChat.dll",
       "status": "automated",
       "recipe": "Use --http-client or the prebuilt HTTP example against the owned verified server; run extensions/openai times stream/response, each with arithmetic4 then a previous-answer follow-up12.",
       "assertions": [
@@ -5528,7 +5528,7 @@
         "eng/regression/suites.py"
       ],
       "requirements": [
-        ".NET 10 SDK and restored packages; built native libraries only for relevant tests"
+        ".NET 11 SDK and restored packages; built native libraries only for relevant tests"
       ]
     },
     {
@@ -5547,7 +5547,7 @@
         "eng/regression/suites.py"
       ],
       "requirements": [
-        ".NET 10 SDK and restored packages; built native libraries only for relevant tests"
+        ".NET 11 SDK and restored packages; built native libraries only for relevant tests"
       ]
     },
     {
@@ -5564,7 +5564,7 @@
         "eng/regression/suites.py"
       ],
       "requirements": [
-        ".NET 10 SDK and restored packages; built native libraries only for relevant tests"
+        ".NET 11 SDK and restored packages; built native libraries only for relevant tests"
       ]
     },
     {
@@ -5581,7 +5581,7 @@
         "eng/regression/suites.py"
       ],
       "requirements": [
-        ".NET 10 SDK and restored packages; built native libraries only for relevant tests"
+        ".NET 11 SDK and restored packages; built native libraries only for relevant tests"
       ]
     },
     {
@@ -5625,7 +5625,7 @@
     {
       "id": "speculation_ngram",
       "status": "automated",
-      "entry_point": "benchmarks/AgentTurnBench/bin/Release/net10.0/AgentTurnBench.dll",
+      "entry_point": "benchmarks/AgentTurnBench/bin/Release/net11.0/AgentTurnBench.dll",
       "recipe": "Use --benchmark with a prebuilt AgentTurnBench; run only bounded plain-greedy versus ngram rows, 64 generated tokens and 128-token code fixture.",
       "assertions": [
         "Identical nonempty token IDs, Finish and prompt/cache shapes; plain counters contain no drafting.",

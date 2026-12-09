@@ -67,7 +67,7 @@ namespace TensorSharp.Models
             foreach (int v in values)
             {
                 int v3 = step.Reshape(step.Cont(v), h, 1, rows);
-                stream = stream < 0 ? v3 : step.Op(GraphOp.Concat, stackalloc[] { stream, v3 }, stackalloc long[] { 1 });
+                stream = stream < 0 ? v3 : step.Op(GraphOp.Concat, [stream, v3], [1]);
             }
             return step.Reshape(stream, (long)_streamSlots * h, rows);
         }
@@ -108,7 +108,7 @@ namespace TensorSharp.Models
                     piece = step.Cont(step.View2(stream, (long)run * h, rows, _streamSlots * h * f, k * h * f));
                     i += run;
                 }
-                result = result < 0 ? piece : step.Op(GraphOp.Concat, stackalloc[] { result, piece }, stackalloc long[] { 0 });
+                result = result < 0 ? piece : step.Op(GraphOp.Concat, [result, piece], [0]);
             }
             return result;
         }
@@ -134,7 +134,7 @@ namespace TensorSharp.Models
             {
                 if (from[i] < 0 && ~from[i] == i) continue;
                 int value = from[i] >= 0 ? step.Reshape(step.Cont(from[i]), h, rows) : StreamSlot(step, stream, ~from[i]);
-                source = source < 0 ? value : step.Op(GraphOp.Concat, stackalloc[] { source, value }, stackalloc long[] { 1 });
+                source = source < 0 ? value : step.Op(GraphOp.Concat, [source, value], [1]);
                 targets[changed++] = i;
             }
             if (changed == 0) return stream;
@@ -450,19 +450,19 @@ namespace TensorSharp.Models
                     int historyView = step.View2(historyLeaf, history + count, channels, pitch, offset * pitch);
                     if (batched) { }
                     else if (ds >= 0)
-                        step.BeginFused(GraphFusion.InklingConv, stackalloc[] { xsIn, window, kernel, dsIn, historyView }, stackalloc long[] { heads, 1 }, stackalloc[] { scale });
+                        step.BeginFused(GraphFusion.InklingConv, [xsIn, window, kernel, dsIn, historyView], [heads, 1], [scale]);
                     else
-                        step.BeginFused(GraphFusion.InklingConv, stackalloc[] { xsIn, window, kernel, historyView }, stackalloc long[] { 0, 1 }, stackalloc[] { scale });
+                        step.BeginFused(GraphFusion.InklingConv, [xsIn, window, kernel, historyView], [0, 1], [scale]);
                 }
                 else if (batched) { }
                 else if (ds >= 0)
-                    step.BeginFused(GraphFusion.InklingConv, stackalloc[] { xsIn, window, kernel, dsIn }, stackalloc long[] { heads }, stackalloc[] { scale });
+                    step.BeginFused(GraphFusion.InklingConv, [xsIn, window, kernel, dsIn], [heads], [scale]);
                 else
-                    step.BeginFused(GraphFusion.InklingConv, stackalloc[] { xsIn, window, kernel }, stackalloc long[] { 0 }, stackalloc[] { scale });
+                    step.BeginFused(GraphFusion.InklingConv, [xsIn, window, kernel], [0], [scale]);
                 // The region's ops read the rows contiguous.
                 xs = step.Cont(xsIn);
                 if (dsIn >= 0) ds = step.Cont(dsIn);
-                int convIn = step.Op(GraphOp.Concat, stackalloc[] { window, step.Transpose(xs) }, stackalloc long[] { 0 });   // [taps - 1 + count, channels]
+                int convIn = step.Op(GraphOp.Concat, [window, step.Transpose(xs)], [0]);   // [taps - 1 + count, channels]
                 int conv = step.Op(GraphOp.SsmConv, convIn, kernel);                                               // [channels, count]
                 if (ds >= 0)
                 {
@@ -482,7 +482,7 @@ namespace TensorSharp.Models
                     step.Effect(step.Op(GraphOp.Cpy, step.View2(convIn, history, channels, pitch, count * f), window));
                 int y = step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.Add, xs, conv) }, default, stackalloc[] { scale });
                 if (!batched) step.EndFused(stackalloc[] { y });
-                output = output < 0 ? y : step.Op(GraphOp.Concat, stackalloc[] { output, y }, stackalloc long[] { 1 });
+                output = output < 0 ? y : step.Op(GraphOp.Concat, [output, y], [1]);
             }
             if (batched) step.EndFused(stackalloc[] { output });
             return output;
@@ -816,7 +816,7 @@ namespace TensorSharp.Models
                 // the scale, the sum, a zero column joined to the scores and the probabilities copied back out were five.
                 int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { scores, biasMask, sinks }, default, stackalloc[] { scale });
                 int part = step.Op(GraphOp.MulMat, vT, probs);                                                         // [dv, len, heads]
-                output = output < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { output, part }, stackalloc long[] { 1 });
+                output = output < 0 ? part : step.Op(GraphOp.Concat, [output, part], [1]);
             }
             return step.Cont(step.Permute(output, 0, 2, 1, 3));                                                        // [dv, heads, count]
         }

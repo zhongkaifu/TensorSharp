@@ -11,7 +11,7 @@ in the ignored `artifacts/lfm3/`.
 
   ```
   llamacpp-forced MODEL REF_DIR 64 99 cases/*.txt          # 99: the build's GPU (Metal, CUDA, Vulkan); -1: ggml-cpu only
-  dotnet eng/ForcedLogitProbe/bin/Release/net10.0/ForcedLogitProbe.dll MODEL OUT_DIR ggml_metal --reference REF_DIR
+  dotnet eng/ForcedLogitProbe/bin/Release/net11.0/ForcedLogitProbe.dll MODEL OUT_DIR ggml_metal --reference REF_DIR
   ```
 
   ForcedLogitProbe's `metrics.json` holds every row's top-1 agreement, relative L2, KL and largest logit difference.

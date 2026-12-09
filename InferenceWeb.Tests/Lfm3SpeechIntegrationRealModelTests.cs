@@ -299,7 +299,7 @@ public sealed class Lfm3SpeechIntegrationRealModelTests
             Assert.Equal("expires_at", kinds[^1]);
             Assert.Contains("transcript", kinds);
             Assert.Contains("data", kinds);
-            Assert.True(stream.TrimEnd().EndsWith("data: [DONE]", StringComparison.Ordinal));
+            Assert.EndsWith("data: [DONE]", stream.TrimEnd(), StringComparison.Ordinal);
 
             // The reply sent back by its id is the assistant turn of the next request.
             string next = await Post("{\"model\":\"" + model + "\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello to Anna in one short sentence.\"}," +

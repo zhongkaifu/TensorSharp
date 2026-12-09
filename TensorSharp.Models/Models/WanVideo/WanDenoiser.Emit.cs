@@ -270,7 +270,7 @@ namespace TensorSharp.Models.WanVideo
             {
                 next.Clear();
                 int i = 0;
-                for (; i + 1 < parts.Count; i += 2) next.Add(b.Op(GraphOp.Concat, stackalloc[] { parts[i], parts[i + 1] }, stackalloc long[] { axis }));
+                for (; i + 1 < parts.Count; i += 2) next.Add(b.Op(GraphOp.Concat, [parts[i], parts[i + 1]], [axis]));
                 if (i < parts.Count) next.Add(parts[i]);
                 (parts, next) = (next, parts);
             }
@@ -366,7 +366,7 @@ namespace TensorSharp.Models.WanVideo
                 // The block's modulation: [dim, 6] a timestep, the second timestep's (if any) first, as the segment table reads.
                 int mod = Reshape(W(VectorOf(blk.Modulation, lora)), 6L * dim, 1);
                 int eb = Op2(GraphOp.Add, e0A, mod);
-                int mods = s0 > 0 ? b.Op(GraphOp.Concat, stackalloc[] { Op2(GraphOp.Add, e0B, mod), eb }, stackalloc long[] { 1 }) : eb;
+                int mods = s0 > 0 ? b.Op(GraphOp.Concat, [Op2(GraphOp.Add, e0B, mod), eb], [1]) : eb;
                 mods = Reshape(mods, dim, 6L * (s0 > 0 ? 2 : 1));
 
                 // --- self-attention

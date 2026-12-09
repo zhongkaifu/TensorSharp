@@ -12,7 +12,7 @@ export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 DOTNET=${DOTNET:-$(command -v dotnet || echo $R/dotnet/dotnet)}
 probe() { # tree out args...
   local t=$1 out=$2; shift 2
-  ( cd $R/$t/eng/StageHandOffProbe/bin/Release/net10.0 && timeout 1800 $DOTNET StageHandOffProbe.dll "$@" ) > $out 2>&1
+  ( cd $R/$t/eng/StageHandOffProbe/bin/Release/net11.0 && timeout 1800 $DOTNET StageHandOffProbe.dll "$@" ) > $out 2>&1
   echo "  $(basename $out) rc=$? $(grep -h '^RESULT ttft_ms\|^RESULT itl_median_ms' $out | tr '\n' ' ')"
 }
 quiet() { # wait (up to 3 h) until no process holds a GPU and this container's CPUs are idle, then print the state

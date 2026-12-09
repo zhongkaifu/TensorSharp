@@ -61,6 +61,7 @@ public sealed class MediaJobTurnTests : IDisposable
     // ---- the turn itself ---------------------------------------------------------------------------------------------
 
     [Fact]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "xUnit1031", Justification = "The turn holds a thread-affine Monitor and must be disposed on the owning thread.")]
     public void ATurnHoldsAUseAndTheComputeLockUntilItIsDisposed()
     {
         var model = Register("plain.gguf", path => new SteppingImageModel(path));
@@ -110,7 +111,7 @@ public sealed class MediaJobTurnTests : IDisposable
     }
 
     [Fact]
-    public void AModelThatBeginsUnloadingWhileTheTurnWaitsForTheComputeLockRefusesIt()
+    public async Task AModelThatBeginsUnloadingWhileTheTurnWaitsForTheComputeLockRefusesIt()
     {
         var model = Register("plain.gguf", path => new SteppingImageModel(path));
         var codes = new List<string>();
@@ -123,7 +124,7 @@ public sealed class MediaJobTurnTests : IDisposable
             Assert.True(SpinWait.SpinUntil(() => !model.WaitForUsesToDrain(TimeSpan.Zero), TestTimeout));
             model.BeginRetirement();
         }
-        var refused = Assert.IsType<MediaModelUnavailableException>(waiting.Result);
+        var refused = Assert.IsType<MediaModelUnavailableException>(await waiting.WaitAsync(TestTimeout));
         Assert.Equal("The selected video model is being unloaded.", refused.Message);
         Assert.Equal(new[] { MediaJobTurn.RefusedModelUnloading }, codes);
         Assert.True(model.WaitForUsesToDrain(TimeSpan.Zero));

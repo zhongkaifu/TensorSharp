@@ -23,7 +23,7 @@ affect — keep them in sync when you add a new flag.
 
 ## Building
 
-Building requires the [.NET 10 SDK](../DEVELOPMENT.md#install-the-net-10-sdk), not only the runtime. The linked guide covers installation on Windows, macOS, and Linux and SDK verification on a new machine.
+Building requires the [.NET 11 SDK](../DEVELOPMENT.md#install-the-net-10-sdk), not only the runtime. The linked guide covers installation on Windows, macOS, and Linux and SDK verification on a new machine.
 
 ```bash
 dotnet build TensorSharp.TestMatrix/TensorSharp.TestMatrix.csproj -c Release

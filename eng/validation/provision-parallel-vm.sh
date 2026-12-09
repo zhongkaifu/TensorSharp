@@ -8,9 +8,9 @@ mkdir -p "$repo/artifacts/parallel-validation" /workspace/dotnet
 tar -xzf "$archive" -C "$repo"
 export PATH="/workspace/dotnet:/usr/local/cuda/bin:$PATH"
 export DOTNET_ROOT=/workspace/dotnet DOTNET_CLI_TELEMETRY_OPTOUT=1
-if ! test -x /workspace/dotnet/dotnet; then
+if ! test -d /workspace/dotnet/sdk/11.0.101; then
     curl -fsSL https://dot.net/v1/dotnet-install.sh -o /workspace/dotnet-install.sh
-    bash /workspace/dotnet-install.sh --channel 10.0 --install-dir /workspace/dotnet
+    bash /workspace/dotnet-install.sh --version 11.0.101 --install-dir /workspace/dotnet
 fi
 if ! test -d "$repo/ExternalProjects/ggml/.git"; then
     mkdir -p "$repo/ExternalProjects/ggml"

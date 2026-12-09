@@ -27,8 +27,8 @@ namespace InferenceWeb.Tests;
 /// head, and the Mac Catalyst and Windows desktop heads built from the same project.
 ///
 /// <para>
-/// The heads cannot be referenced from a net10.0 test project (they target
-/// net10.0-ios, net10.0-maccatalyst and net10.0-windows and need the MAUI workloads),
+/// The heads cannot be referenced from a net11.0 test project (they target
+/// net11.0-ios, net11.0-maccatalyst and net11.0-windows and need the MAUI workloads),
 /// and the facts that make them work are all declarative: the static NativeReference
 /// to the GgmlOps xcframework with the exported_symbol linker flags, the desktop
 /// engine library shipped beside the Mac and Windows apps, the Web UI bundled from
@@ -98,14 +98,14 @@ public class TensorAgentMauiProjectTests
         string deploy = File.ReadAllText(Path.Combine(ScriptsDir, "deploy-device.sh"));
         string build = File.ReadAllText(Path.Combine(ScriptsDir, "build-device.sh"));
         const string appPath =
-            "APP=\"${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net10.0-ios/ios-arm64/TensorAgent.Maui.app\"";
+            "APP=\"${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net11.0-ios/ios-arm64/TensorAgent.Maui.app\"";
 
         Assert.Contains("CONFIGURATION=\"${CONFIGURATION:-Debug}\"", deploy, StringComparison.Ordinal);
         Assert.Contains("CONFIGURATION=\"${CONFIGURATION:-Debug}\"", build, StringComparison.Ordinal);
         Assert.Contains(appPath, deploy, StringComparison.Ordinal);
         Assert.Contains(appPath, build, StringComparison.Ordinal);
         Assert.DoesNotContain(
-            "TensorAgent.Maui/bin/Release/net10.0-ios/ios-arm64/TensorAgent.Maui.app",
+            "TensorAgent.Maui/bin/Release/net11.0-ios/ios-arm64/TensorAgent.Maui.app",
             deploy,
             StringComparison.Ordinal);
 
@@ -154,9 +154,9 @@ public class TensorAgentMauiProjectTests
         Assert.Equal(2, frameworks.Length);
         // Every non-Windows host builds the two Apple heads; a Windows host builds the
         // Windows head alone, so neither needs the other's workloads.
-        XElement apple = Assert.Single(frameworks, e => e.Value.Trim() == "net10.0-ios;net10.0-maccatalyst");
+        XElement apple = Assert.Single(frameworks, e => e.Value.Trim() == "net11.0-ios;net11.0-maccatalyst");
         Assert.Contains("!$([MSBuild]::IsOSPlatform('windows'))", apple.Attribute("Condition")?.Value ?? string.Empty);
-        XElement windows = Assert.Single(frameworks, e => e.Value.Trim() == "net10.0-windows10.0.19041.0");
+        XElement windows = Assert.Single(frameworks, e => e.Value.Trim() == "net11.0-windows10.0.19041.0");
         Assert.StartsWith("$([MSBuild]::IsOSPlatform('windows'))", windows.Attribute("Condition")?.Value ?? string.Empty);
         Assert.Empty(doc.Descendants(Ns + "TargetFramework"));
         Assert.Equal("$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)'))", Property(doc, "TensorAgentPlatform"));
@@ -413,7 +413,7 @@ public class TensorAgentMauiProjectTests
         XDocument head = Csproj;
         XDocument extension = ShareExtensionCsproj;
 
-        Assert.Equal("net10.0-ios", Property(extension, "TargetFramework"));
+        Assert.Equal("net11.0-ios", Property(extension, "TargetFramework"));
         Assert.Equal("Library", Property(extension, "OutputType"));
         Assert.Equal("true", Property(extension, "IsAppExtension"));
         Assert.Equal("partial", Property(extension, "TrimMode"));
@@ -450,7 +450,7 @@ public class TensorAgentMauiProjectTests
         // The shared wire-format assembly must stay usable by both processes without
         // pulling the inference engine (or any package) into the extension process.
         XDocument sharing = SharingCsproj;
-        Assert.Equal("net10.0", Property(sharing, "TargetFramework"));
+        Assert.Equal("net11.0", Property(sharing, "TargetFramework"));
         Assert.Empty(sharing.Descendants(Ns + "ProjectReference"));
         Assert.Empty(sharing.Descendants(Ns + "PackageReference"));
         Assert.Contains(head.Descendants(Ns + "ProjectReference"),

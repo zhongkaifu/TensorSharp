@@ -456,7 +456,7 @@ namespace TensorSharp.AgentHost.Skills
                 var run = new ToolCall
                 {
                     Name = RunToolName,
-                    Arguments = new Dictionary<string, object>
+                    Arguments = new Dictionary<string, object?>
                     {
                         ["skill"] = translated.Skill.Id,
                         ["path"] = translated.Path,

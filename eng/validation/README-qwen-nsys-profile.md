@@ -45,7 +45,7 @@ optional working directory:
 
 ```json
 {
-  "argv": ["/workspace/dotnet/dotnet", "/workspace/tensorsharp/TensorSharp.Server.Host/bin/Release/net10.0/TensorSharp.Server.Host.dll", "--model", "/workspace/models/model.gguf", "--backend", "ggml_cuda", "--port", "5089"],
+  "argv": ["/workspace/dotnet/dotnet", "/workspace/tensorsharp/TensorSharp.Server.Host/bin/Release/net11.0/TensorSharp.Server.Host.dll", "--model", "/workspace/models/model.gguf", "--backend", "ggml_cuda", "--port", "5089"],
   "env": {"TS_PREFIX_CACHE_ISOLATION": "shared", "MAX_CONTEXT": "32768"},
   "cwd": "/workspace/tensorsharp"
 }

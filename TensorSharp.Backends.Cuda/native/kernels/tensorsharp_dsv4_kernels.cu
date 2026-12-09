@@ -5763,45 +5763,42 @@ __device__ __forceinline__ void ts_dsv4_dense_fast(
             int hr;
             const float hv = ts_dsv4_rows_reduce_scatter<R>(s, lane, &hr);
             const bool first = lane == __ffs(__match_any_sync(0xffffffffu, hr)) - 1;
-            if (W == 1)
+            if constexpr (W == 1)
             {
                 if (first && hr < n && rr < outDim)
                     out[(size_t)(r0 + hr) * outDim + rr] = hv;
-                continue;
             }
-            if (first)
+            else if (first)
                 part[warp][hr] = hv;
         }
         else
         {
-            if (W == 1)
-            {
-#pragma unroll
-                for (int r = 0; r < R; ++r)
-                {
-                    const float v = ts_dsv4_warp_sum(s[r]);
-                    if (lane == 0 && r < n && rr < outDim)
-                        out[(size_t)(r0 + r) * outDim + rr] = v;
-                }
-                continue;
-            }
 #pragma unroll
             for (int r = 0; r < R; ++r)
             {
                 const float v = ts_dsv4_warp_sum(s[r]);
-                if (lane == 0)
+                if constexpr (W == 1)
+                {
+                    if (lane == 0 && r < n && rr < outDim)
+                        out[(size_t)(r0 + r) * outDim + rr] = v;
+                }
+                else if (lane == 0)
                     part[warp][r] = v;
             }
         }
-        __syncthreads();
-        if (sub == 0 && lane < n && rr < outDim)
+        // Single-warp specializations write directly and never join a block reduction.
+        if constexpr (W > 1)
         {
-            float t = 0.0f;
-            for (int k = 0; k < W; ++k)
-                t += part[warp + k][lane];
-            out[(size_t)(r0 + lane) * outDim + rr] = t;
+            __syncthreads();
+            if (sub == 0 && lane < n && rr < outDim)
+            {
+                float t = 0.0f;
+                for (int k = 0; k < W; ++k)
+                    t += part[warp + k][lane];
+                out[(size_t)(r0 + lane) * outDim + rr] = t;
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 

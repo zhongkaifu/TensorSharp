@@ -177,7 +177,7 @@ public sealed class LoraCliFlagsTests : IDisposable
     [InlineData("lora", false)]
     [InlineData("", false)]
     [InlineData(null, false)]
-    public void IsLoraFlag_RecognizesTheThreeFlagsInAnyCase(string arg, bool expected)
+    public void IsLoraFlag_RecognizesTheThreeFlagsInAnyCase(string? arg, bool expected)
     {
         Assert.Equal(expected, LoraCliFlags.IsLoraFlag(arg));
     }
@@ -230,7 +230,7 @@ public sealed class LoraCliFlagsTests : IDisposable
     [InlineData("")]
     [InlineData("   ")]
     [InlineData("[]")]
-    public void FromJson_EmptyOrUnset_IsNoLora(string json)
+    public void FromJson_EmptyOrUnset_IsNoLora(string? json)
     {
         Assert.Empty(LoraCliFlags.FromJson(json));
     }

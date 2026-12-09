@@ -458,7 +458,7 @@ namespace TensorSharp.Models
         {
             int stream = embedded;
             for (int c = 1; c < Ple.Hc; c++)
-                stream = step.Op(GraphOp.Concat, stackalloc[] { stream, embedded }, stackalloc long[] { 0 });
+                stream = step.Op(GraphOp.Concat, [stream, embedded], [0]);
             return stream;
         }
 
@@ -667,7 +667,7 @@ namespace TensorSharp.Models
         {
             int all = x;
             for (int c = 1; c < hc; c++)
-                all = step.Op(GraphOp.Concat, stackalloc[] { all, x }, stackalloc long[] { 1 });
+                all = step.Op(GraphOp.Concat, [all, x], [1]);
             return all;
         }
 
@@ -795,7 +795,7 @@ namespace TensorSharp.Models
                 if (history > 0)
                 {
                     past = batched ? batchedInputs[s + 4] : step.State(state.PleConv, GraphFormat.F32, width, history);
-                    padded = step.Op(GraphOp.Concat, stackalloc[] { past, rowsOf }, stackalloc long[] { 1 });   // [width, history + count]
+                    padded = step.Op(GraphOp.Concat, [past, rowsOf], [1]);   // [width, history + count]
                 }
                 int sum = -1;
                 for (int k = 0; k < p.ConvKernel; k++)
@@ -817,7 +817,7 @@ namespace TensorSharp.Models
                     step.Effect(step.Op(GraphOp.Cpy, padded, step.View2(all, width, history + count, width * f, 0)));
                 }
                 if (convParts != null) convParts[s] = part;
-                else conv = conv < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { conv, part }, stackalloc long[] { 1 });
+                else conv = conv < 0 ? part : step.Op(GraphOp.Concat, [conv, part], [1]);
             }
             if (convParts != null) conv = JoinSequenceRows(step, convParts);
             int result = step.Op(GraphOp.Add, stream, step.Op(GraphOp.Add, gated, conv));
@@ -1325,7 +1325,7 @@ namespace TensorSharp.Models
 
             /// <summary>A verify kept <paramref name="kept"/> rows: the n-gram history as of the window's start, advanced
             /// by those rows (0: the history before the window).</summary>
-            public void CommitVerify(int kept)
+            public new void CommitVerify(int kept)
             {
                 ReadTokens();
                 int start = _lastStart;

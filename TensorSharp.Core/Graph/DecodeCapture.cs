@@ -41,7 +41,7 @@ namespace TensorSharp.Graph
 
         /// <summary>A capture of one kept tensor-parallel decode step over <paramref name="ranks"/> (this executor rank 0, each
         /// rank's executor on its own device), recorded as one launch for every rank; null where the ranks cannot record so.</summary>
-        IRankedDecodeCapture OpenRankedDecodeCapture(IReadOnlyList<IDecodeCaptureExecutor> ranks) => null;
+        IRankedDecodeCapture? OpenRankedDecodeCapture(IReadOnlyList<IDecodeCaptureExecutor> ranks) => null;
     }
 
     /// <summary>
@@ -55,7 +55,7 @@ namespace TensorSharp.Graph
         bool Captured { get; }
 
         /// <summary>Why the last <see cref="CaptureAndLaunch"/> recorded nothing, or null.</summary>
-        string Refusal => null;
+        string? Refusal => null;
 
         /// <summary>Rank <paramref name="rank"/>'s stable inputs (<see cref="IDecodeCapture.Stable"/>) and the tensors a launch
         /// rewrote (<see cref="IDecodeCapture.MarkWritten"/>); the group records and launches.</summary>

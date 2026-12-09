@@ -14,7 +14,7 @@
 #include "ggml-metal.h"
 #include "ggml-metal/ggml-metal-device.h"
 #import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#include "tsg_metal_compile_options.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -157,7 +157,7 @@ namespace
             MTLCompileOptions* options = [MTLCompileOptions new];
             options.languageVersion = (MTLLanguageVersion)(4 << 16);   // MTLLanguageVersion4_0, absent in older SDKs
             if (@available(macOS 15.0, iOS 18.0, *)) options.mathMode = MTLMathModeSafe;
-            else options.fastMathEnabled = NO;
+            else tsg_disable_legacy_metal_fast_math(options);
             NSError* error = nil;
             id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:kTsgW8a8Source]
                                                           options:options error:&error];

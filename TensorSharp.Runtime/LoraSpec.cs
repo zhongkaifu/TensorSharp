@@ -257,7 +257,7 @@ namespace TensorSharp.Runtime
         /// <summary>A MiniMax-H3 or MiniMax-H3-Image plug-in is its own config; it never forwards a third-party one.</summary>
         private static void RefuseForwardingH3(JsonElement root, string manifest)
         {
-            string type = PluginTypeOf(root);
+            string? type = PluginTypeOf(root);
             if (type is MiniMaxH3PluginType or MiniMaxH3ImagePluginType && root.TryGetProperty("config", out _))
                 throw new ArgumentException(
                     $"{manifest}: a {type} plug-in cannot forward a \"config\"; its own file is the config.");

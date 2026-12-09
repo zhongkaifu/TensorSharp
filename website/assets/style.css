@@ -556,3 +556,37 @@ a.card:hover { border-color: var(--accent); text-decoration: none; transform: tr
   body[data-page="index"] .brand { gap: 6px; font-size: .95rem; }
   body[data-page="index"] .brand img { width: 20px; height: 20px; }
 }
+
+/* Product landing page: one real run, concise calls to action, and a doc index. */
+.home-landing {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: clamp(22px, 4vw, 38px);
+  align-items: center;
+  padding: clamp(20px, 4vw, 42px);
+  background:
+    radial-gradient(ellipse at 100% 0%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 55%),
+    linear-gradient(145deg, var(--accent-soft), var(--surface) 66%);
+}
+.home-landing h1 { font-size: clamp(2.35rem, 5.6vw, 4rem); margin: 14px 0 16px; }
+.home-landing h1 span { display: block; margin-top: 8px; font-size: clamp(1.23rem, 2.9vw, 2rem); line-height: 1.25; letter-spacing: -.02em; }
+.home-landing .lede { font-size: clamp(.96rem, 1.6vw, 1.08rem); }
+.home-landing .pill, .home-card-label { font-size: .73rem; font-weight: 750; letter-spacing: .08em; }
+.home-card-label { margin-bottom: 8px; color: var(--link); }
+.home-hero-shot { margin: 0; min-width: 0; }
+.home-hero-shot img { display: block; width: 100%; height: auto; border: 1px solid var(--border-strong); border-radius: 11px; box-shadow: var(--shadow-lg); }
+.home-hero-shot figcaption { margin-top: 10px; color: var(--text-soft); font-size: .83rem; line-height: 1.45; }
+.home-hero-shot figcaption a { display: inline-block; }
+.home-index-panel { border: 1px solid var(--border); padding: 20px 24px; border-radius: var(--radius); background: var(--bg-soft); }
+.home-index-panel h2 { border: 0; padding: 0; }
+.home-index-panel .btn-row { align-items: center; margin-bottom: 0; }
+body[data-page="index"] .home-index-panel #books { margin-top: 0; }
+body[data-page="docs"] .home-doc-grid .card h2 { margin: 0; padding: 0; border: 0; font-size: 1.12rem; }
+@media (min-width: 1200px) {
+  .home-landing { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
+@media (max-width: 660px) {
+  body[data-page="docs"] .home-doc-grid { grid-template-columns: minmax(0, 1fr); }
+  .home-landing .btn-row { gap: 8px; }
+  .home-index-panel .btn-row { flex-wrap: wrap; }
+}

@@ -43,7 +43,7 @@ import uuid
 REPO = Path(__file__).resolve().parents[2]
 EVIDENCE_ROOT = REPO / "docs/validation/tensoragent-localization"
 DEFAULT_APP = REPO / (
-    "TensorAgent/src/TensorAgent.Maui/bin/Debug/net10.0-ios/"
+    "TensorAgent/src/TensorAgent.Maui/bin/Debug/net11.0-ios/"
     "iossimulator-arm64/TensorAgent.Maui.app"
 )
 DEFAULT_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"

@@ -524,7 +524,7 @@ namespace TensorSharp.Models
                 for (int i = 0; i < gamma; i++)
                 {
                     int w1 = step.Op(GraphOp.GetRows, step.Weight(Prefix + "markov.w1"), prev);              // [r, 1]
-                    int sin = step.Op(GraphOp.Concat, stackalloc[] { state, w1 }, stackalloc long[] { 0 });     // [2 r, 1]
+                    int sin = step.Op(GraphOp.Concat, [state, w1], [0]);     // [2 r, 1]
                     int raw = step.Op(GraphOp.Add, step.MatMul(Prefix + "markov.rnn_state", sin),
                         step.View2(ctx, 3L * r, 1, 3L * r * f, i * 3L * r * f));                                // [3 r, 1]
                     int gate = step.Op(GraphOp.Sigmoid, step.Cont(step.View2(raw, r, 1, r * f, 0)));
@@ -537,7 +537,7 @@ namespace TensorSharp.Models
                     int foldY = step.MatMul(Prefix + "markov.fold", latent);                                     // [padded, 1]
                     int foldB = step.Weight(Prefix + "markov.fold_bias");
                     int baseV = step.View2(baseLogits, padded, 1, padded * f, i * padded * f);
-                    step.BeginFused(GraphFusion.InklingDraftPick, stackalloc[] { baseV, foldY, foldB }, stackalloc long[] { vocab },
+                    step.BeginFused(GraphFusion.InklingDraftPick, [baseV, foldY, foldB], [vocab],
                         stackalloc[] { _m._softcap });
                     int bias = step.Op(GraphOp.Add, foldY, foldB);
                     int logits = step.Op(GraphOp.Add, baseV, bias);
@@ -732,7 +732,7 @@ namespace TensorSharp.Models
                         int qj = step.View3(q, _headDim, _heads, b, _headDim * f, qw * f, j * b * qw * f);
                         int fa = step.FlashAttention(step.Permute(qj, 0, 2, 1, 3), kv, vv, mask, scale);
                         int laneAttn = step.Reshape(fa, qw, b);
-                        attnAll = attnAll < 0 ? laneAttn : step.Op(GraphOp.Concat, stackalloc[] { attnAll, laneAttn }, stackalloc long[] { 1 });
+                        attnAll = attnAll < 0 ? laneAttn : step.Op(GraphOp.Concat, [attnAll, laneAttn], [1]);
                     }
                     int attn = step.MatMul(pre + "attn_output", attnAll);
                     x = step.Op(GraphOp.Add, attn, x);
@@ -765,7 +765,7 @@ namespace TensorSharp.Models
                 for (int i = 0; i < gamma; i++)
                 {
                     int w1 = step.Op(GraphOp.GetRows, step.Weight(Prefix + "markov.w1"), prev);                       // [r, m]
-                    int sin = step.Op(GraphOp.Concat, stackalloc[] { state, w1 }, stackalloc long[] { 0 });             // [2 r, m]
+                    int sin = step.Op(GraphOp.Concat, [state, w1], [0]);             // [2 r, m]
                     int ctxI = step.Cont(step.View2(ctx, 3L * r, m, gamma * 3L * r * f, i * 3L * r * f));              // lane j's row j gamma + i
                     int raw = step.Op(GraphOp.Add, step.MatMul(Prefix + "markov.rnn_state", sin), ctxI);                // [3 r, m]
                     int gate = step.Op(GraphOp.Sigmoid, step.Cont(step.View2(raw, r, m, 3L * r * f, 0)));
@@ -777,7 +777,7 @@ namespace TensorSharp.Models
                     int foldY = step.MatMul(Prefix + "markov.fold", latent);                                           // [padded, m]
                     int foldB = step.Weight(Prefix + "markov.fold_bias");
                     int baseV = step.View2(baseLogits, padded, m, gamma * padded * f, i * padded * f);
-                    step.BeginFused(GraphFusion.InklingDraftPick, stackalloc[] { baseV, foldY, foldB }, stackalloc long[] { vocab },
+                    step.BeginFused(GraphFusion.InklingDraftPick, [baseV, foldY, foldB], [vocab],
                         stackalloc[] { _m._softcap });
                     int bias = step.Op(GraphOp.Add, foldY, foldB);
                     int baseI = step.Cont(baseV);

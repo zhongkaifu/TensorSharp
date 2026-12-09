@@ -164,6 +164,7 @@ public sealed class Ltx25ImagePreprocessingTests
     [Ltx25PosixCodecProbeFact]
     public void EncoderCapabilityRequiresLibx264AndCachesUntilExecutableChanges()
     {
+        if (OperatingSystem.IsWindows()) return; // The POSIX-only fact also skips on Windows.
         string directory = Path.Combine(Path.GetTempPath(), "ts-codec-capability-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         string executable = Path.Combine(directory, "ffmpeg");
@@ -172,7 +173,7 @@ public sealed class Ltx25ImagePreprocessingTests
             void WriteEncoderList(string encoders)
             {
                 File.WriteAllText(executable, "#!/bin/sh\nprintf x >> \"$0.count\"\nprintf '%s\\n' '" + encoders + "'\n");
-                File.SetUnixFileMode(executable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(executable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             }
             WriteEncoderList(" V....D h264_videotoolbox VideoToolbox H264; V....D libx264rgb H264 RGB");
             Assert.False(DesktopMediaProvider.HasH264ConditioningEncoder(executable));
@@ -191,6 +192,7 @@ public sealed class Ltx25ImagePreprocessingTests
     [Ltx25PosixCodecProbeFact]
     public void CapabilityDeadlineAlsoCoversPipesHeldByAChildAfterTheWrapperExits()
     {
+        if (OperatingSystem.IsWindows()) return; // The POSIX-only fact also skips on Windows.
         string directory = Path.Combine(Path.GetTempPath(), "ts-codec-deadline-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         string executable = Path.Combine(directory, "ffmpeg");

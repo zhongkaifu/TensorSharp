@@ -2746,7 +2746,7 @@ namespace TensorSharp.Runtime.Scheduling
             return speculating;
         }
 
-        private void CompleteUnified(SequenceState seq, int forwarded, int sampled, float[] logits, long ticks,
+        private void CompleteUnified(SequenceState seq, int forwarded, int sampled, float[]? logits, long ticks,
             List<SequenceStepResult> results)
         {
             bool prefill = sampled < 0;
@@ -3669,8 +3669,9 @@ namespace TensorSharp.Runtime.Scheduling
                 var seq = decodeWork[i].Sequence;
                 EnsureDraftContinuation(seq);
                 batched.BindDraftState(seq.RequestId);
-                if (!TryGetFusedSpecContext(spec, seq, seq.NumComputedTokens, out ctxs[i]))
+                if (!TryGetFusedSpecContext(spec, seq, seq.NumComputedTokens, out var ctx))
                     return false;
+                ctxs[i] = ctx;
             }
             // Drafts are proposed for the widest window; the verify then takes four rows
             // when every sequence's confidence-gated draft fits them, the whole window

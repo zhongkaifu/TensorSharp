@@ -8,7 +8,7 @@ Each step writes one JSONL file of {"id", "tokens"} for the same request file; `
     # the requests: GSM8K questions as eng/lfm3/e2e/gsm8k.py sends them (thinking off unless --think)
     prompt-parity.py requests --gsm8k test.jsonl --n 200 --out req.jsonl
     # TensorSharp: the server's renderer and tokenizer (KVCachePromptRenderer over the GGUF template)
-    dotnet eng/lfm3/Lfm3Probe/bin/Release/net10.0/Lfm3Probe.dll chat LFM3-1.7B-Q4_K_M.gguf req.jsonl ts.jsonl
+    dotnet eng/lfm3/Lfm3Probe/bin/Release/net11.0/Lfm3Probe.dll chat LFM3-1.7B-Q4_K_M.gguf req.jsonl ts.jsonl
     # llama.cpp: /apply-template (the code path /v1/chat/completions renders with) and /tokenize, special tokens parsed
     prompt-parity.py llama --url http://127.0.0.1:18431 --requests req.jsonl --out llama.jsonl
     # Hugging Face: tokenizer.apply_chat_template from the checkpoint directory (needs transformers; run it with

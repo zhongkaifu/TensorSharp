@@ -200,7 +200,7 @@ def start_server(args, concurrency, ctx, log):
             env["TS_GGML_CPU_THREADS"] = str(args.threads_batch)
             if args.threads:
                 env["TS_GGML_CPU_DECODE_THREADS"] = str(args.threads)
-        dll = os.environ.get("TS_SERVER_DLL") or os.path.join(ROOT, "TensorSharp.Server.Host", "bin", "Release", "net10.0",
+        dll = os.environ.get("TS_SERVER_DLL") or os.path.join(ROOT, "TensorSharp.Server.Host", "bin", "Release", "net11.0",
                                                               "TensorSharp.Server.Host.dll")
         if not os.path.exists(dll):
             dll = os.path.join(ROOT, "TensorSharp.Server.Host", "bin", "TensorSharp.Server.Host.dll")

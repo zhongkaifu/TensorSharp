@@ -249,7 +249,7 @@ public sealed class LayerSplitPipelineTests : IDisposable
         : Mistral3Model(path, BackendType.Cpu, tpGroup: group)
     {
         public DistributedLayerSplitGroup Group => group;
-        public LayerSplitPlan Placement => LayerPlacement;
+        public new LayerSplitPlan Placement => LayerPlacement;
         public IReadOnlyDictionary<string, IAllocator> LoadedWeights => _weights.ToDictionary(pair => pair.Key, pair => pair.Value.Allocator);
         public IEnumerable<string> QuantizedWeightNames => _quantWeights.Keys;
     }
@@ -263,8 +263,8 @@ public sealed class LayerSplitPipelineTests : IDisposable
         public List<string> Controls { get; } = [];
         public int Embeddings { get; private set; }
         public int Projections { get; private set; }
-        public LayerSplitPlan Placement => LayerPlacement;
-        public bool TensorParallelActive => IsTensorParallel;
+        public new LayerSplitPlan Placement => LayerPlacement;
+        public new bool TensorParallelActive => IsTensorParallel;
         public int FailureLayer { get; set; } = -1;
         public int CachedTokens(int layer) => _states[layer].Count;
 

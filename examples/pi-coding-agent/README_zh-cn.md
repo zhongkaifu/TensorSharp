@@ -29,7 +29,7 @@
 | | 版本或大小 |
 |---|---|
 | Mac | Apple Silicon，统一内存 32 GB 或以上。权重 10.9 GB，草稿模型 1.1 GB，其余是 KV 缓存和 Metal 缓冲区。验证机器为 M5 Pro 48 GB，macOS 27.2 |
-| .NET | .NET 10 SDK、CMake 3.20+、Xcode 命令行工具，用于从源码构建 TensorSharp（见[入门指南](../../docs/getting_started.md#install-and-first-run)） |
+| .NET | .NET 11 SDK、CMake 3.20+、Xcode 命令行工具，用于从源码构建 TensorSharp（见[入门指南](../../docs/getting_started.md#install-and-first-run)） |
 | Node.js | 22.19 或更高（Pi 的要求），验证版本 26.8.1 |
 | Pi | `@earendil-works/pi-coding-agent` 1.5.1（旧包 `@mariozechner/pi-coding-agent` 已弃用） |
 | 磁盘 | 两个模型文件共 12 GB，首次启动时自动下载 |

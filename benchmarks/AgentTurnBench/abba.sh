@@ -5,7 +5,7 @@
 #   benchmarks/AgentTurnBench/abba.sh OUT_DIR ROUNDS "BENCH ARGS" ARM [ARM...]
 #
 # ARM is name=MANAGED_REPO[:NATIVE_REPO]: the AgentTurnBench build under
-# MANAGED_REPO/benchmarks/AgentTurnBench/bin/Release/net10.0 is copied into an
+# MANAGED_REPO/benchmarks/AgentTurnBench/bin/Release/net11.0 is copied into an
 # isolated arm directory with the library from NATIVE_REPO/TensorSharp.GGML.Native/build
 # (NATIVE_REPO defaults to MANAGED_REPO). Give the baseline twice under two names
 # (b=... and c=...) to measure the noise floor. Rounds come in pairs: the arm list
@@ -79,7 +79,7 @@ esac
 for spec in "${ARMS[@]}"; do
   name=${spec%%=*}; repos=${spec#*=}
   managed=${repos%%:*}; native=${repos#*:}
-  source="$managed/benchmarks/AgentTurnBench/bin/Release/net10.0"
+  source="$managed/benchmarks/AgentTurnBench/bin/Release/net11.0"
   stage="$OUT/runtime/$name"
   [ -f "$source/AgentTurnBench.dll" ] || { echo "abba.sh: missing $source/AgentTurnBench.dll" >&2; exit 2; }
   [ -f "$native/TensorSharp.GGML.Native/build/$native_name" ] || { echo "abba.sh: missing native library for $name" >&2; exit 2; }

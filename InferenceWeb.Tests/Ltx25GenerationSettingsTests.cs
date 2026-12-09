@@ -24,7 +24,7 @@ public sealed class Ltx25GenerationSettingsTests
         Assert.Equal((512, 384, 16, 12, 97, 13), (first.Width, first.Height, first.LatentWidth, first.LatentHeight, first.Frames, first.LatentFrames));
         Assert.Equal((settings.Seed, settings.AudioTokens, settings.Fps, settings.Ancestral), (first.Seed, first.AudioTokens, first.Fps, first.Ancestral));
         Assert.Equal(new[] { .909375f, .725f, .421875f, 0f }, Ltx25Scheduler.RefinementSigmas());
-        Assert.Equal(Ltx25Scheduler.RefinementSigmas()[0], Ltx25GenerationSettings.RefinementNoiseScale);
+        Assert.Equal(Ltx25GenerationSettings.RefinementNoiseScale, Ltx25Scheduler.RefinementSigmas()[0]);
         // Stage two draws its own initial noise and step noise.
         Assert.NotEqual(settings.InitialNoise().Video, settings.InitialNoise(stream: 1).Video);
         Assert.NotEqual(settings.AncestralNoise(0, 128, 16).Video,

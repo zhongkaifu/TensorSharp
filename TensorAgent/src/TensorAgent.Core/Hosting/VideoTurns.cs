@@ -388,7 +388,7 @@ public static class VideoTurns
                 return VideoRequest.Refused(Loc.T("host.video.tooManyReferences", ("max", limit), ("count", photos.Length)));
             if (photos.Length > 2)
             {
-                int frames = payload.TryGetValue("frames", out object selectedFrames) ? (int)selectedFrames : model.DefaultPreviewFrames;
+                int frames = payload.TryGetValue("frames", out var selectedFrames) ? (int)selectedFrames : model.DefaultPreviewFrames;
                 if (frames < photos.Length)
                     return VideoRequest.Refused(Loc.T("host.video.tooManyReferences", ("max", frames), ("count", photos.Length)));
                 payload["imageConditions"] = photos.Select((path, index) => new

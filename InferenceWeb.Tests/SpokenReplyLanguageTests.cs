@@ -38,7 +38,7 @@ public sealed class SpokenReplyLanguageTests
     [InlineData("OK, let's go.", "zh", "en")]
     [InlineData("北京是中国的首都。", "fr", "zh")]
     [InlineData("北京是中国的首都。", "en", "zh")]
-    public void APieceIsSpokenInTheLanguageItIsWrittenIn(string text, string preferred, string expected)
+    public void APieceIsSpokenInTheLanguageItIsWrittenIn(string text, string? preferred, string? expected)
         => Assert.Equal(expected, Lfm3SpeechPrompt.SpeechLanguageOf(text, preferred));
 
     [Theory]
@@ -51,7 +51,7 @@ public sealed class SpokenReplyLanguageTests
     [InlineData("zh-cn", false)]
     [InlineData("ja", false)]
     [InlineData("fr", false)]
-    public void OnlyEnglishIsSpokenInTheReplyItself(string language, bool direct)
+    public void OnlyEnglishIsSpokenInTheReplyItself(string? language, bool direct)
         => Assert.Equal(direct, Lfm3SpeechPrompt.SpeaksRepliesIn(language));
 
     // ------------------------------------------------------------------------------------------------ segmenter

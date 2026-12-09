@@ -171,7 +171,7 @@ public sealed class GgmlHostPoolBudgetTests
     [InlineData(null, 32L << 30, 2L << 30)]
     [InlineData(null, 512L << 30, 8L << 30)]
     [InlineData("bogus", 16L << 30, 1L << 30)]
-    public void BudgetResolvesFromSettingOrAvailableMemory(string setting, long available, long expected)
+    public void BudgetResolvesFromSettingOrAvailableMemory(string? setting, long available, long expected)
     {
         var method = typeof(GgmlContext).Assembly.GetType("TensorSharp.GGML.GgmlMemoryPool", true)!
             .GetMethod("ResolveRetainBudgetBytes", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;

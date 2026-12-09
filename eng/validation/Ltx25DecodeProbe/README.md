@@ -10,7 +10,7 @@ From the repository root, with the normal MLX native libraries already built:
 dotnet build eng/validation/Ltx25DecodeProbe -c Release \
   -p:TensorSharpSkipGgmlNative=true -p:TensorSharpSkipMlxNative=true -m:1
 TENSORSHARP_MLX_LIBRARY_DIR="$PWD/TensorSharp.Backends.MLX/Native/dist" \
-  dotnet eng/validation/Ltx25DecodeProbe/bin/Release/net10.0/Ltx25DecodeProbe.dll \
+  dotnet eng/validation/Ltx25DecodeProbe/bin/Release/net11.0/Ltx25DecodeProbe.dll \
   /absolute/path/ltx-2.5-video-vae-conv-bf16.safetensors \
   257 1024 1024 docs/validation/ltx-decode/report.json
 ```

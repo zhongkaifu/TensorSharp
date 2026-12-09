@@ -8,27 +8,17 @@ tools, including a reusable personal knowledge library. You do not need to build
 TensorSharp or install the .NET SDK to use the desktop packages. Model weights
 are downloaded separately inside the app.
 
-The knowledge library, response steering, LTX 2.5 and native skill discovery below
-describe current source after the `v2026.10.10` tag. Use a source build until a release containing those changes
-is published; the existence of a Desktop package does not imply it includes them.
+**[Download the signed and notarized Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/tensoragent-desktop-2026.12.07-osx-arm64.dmg)** · [SHA-256 checksums](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/SHA256SUMS-tensoragent-desktop-2026.12.07-osx-arm64.txt)
+**[Windows x64 downloads](https://github.com/zhongkaifu/TensorSharp/releases/latest)** · [All release assets](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07) · [Source builds and measured coverage](../TensorAgent/README.md)
 
-**[Download TensorAgent Desktop — latest release](https://github.com/zhongkaifu/TensorSharp/releases/latest)**
-· [All releases](https://github.com/zhongkaifu/TensorSharp/releases)
-· [Source builds and measured coverage](../TensorAgent/README.md)
-
-Expand **Assets** on the release page and choose a file starting with
-`tensoragent-desktop-`. Desktop packages are published by the updated **Release
-Binaries** workflow; releases made before that workflow change may only contain
-CLI/server archives. If the latest release has no Desktop assets, there is no
-Desktop download for that release yet: use the [source-build instructions](../TensorAgent/README.md#on-the-desktop-macos-and-windows)
-or return after the next packaged release. A CLI or server archive is a different
-application.
+Choose an asset named `tensoragent-desktop-` (not the CLI or Server archive).
+The `v2026.12.07` desktop packages are self-contained .NET 10 builds. This
+guide also covers current source; some features are version-dependent.
 
 ## 1. Choose your download
 
 `<version>` below is the release tag without its leading `v`. For example, a tag
-`v2026.10.03` would use `2026.10.03` in the filenames; this example does not assert
-that such a release exists.
+`v2026.12.07` uses `2026.12.07` in the filenames.
 
 | Your computer | File to choose | Other formats |
 |---|---|---|
@@ -73,13 +63,10 @@ shasum -a 256 "tensoragent-desktop-VERSION-osx-arm64.dmg"
 Get-FileHash ".\tensoragent-desktop-VERSION-win-x64-cpu.msi" -Algorithm SHA256
 ```
 
-Earlier Mac packages used ad hoc signing without Apple notarization. The updated
-Mac release pipeline requires Developer ID signing and notarization, but publishing
-a corrected download requires a successful run with the maintainer's Apple
-credentials. Existing release assets are unchanged; check the release notes and
-`BUILD.txt` for the package you downloaded. Windows installers remain unsigned.
-A matching hash checks the download against the release's checksum; it does not
-replace a trusted publisher signature.
+The [v2026.12.07 Mac release](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07) is Developer ID signed,
+Apple-notarized and stapled. Older releases may differ: check the matching release
+notes and `BUILD.txt`. Windows installers remain unsigned. A matching hash checks
+the downloaded bytes but does not replace a trusted publisher signature.
 
 ## 2. Install and open
 
@@ -87,18 +74,11 @@ replace a trusted publisher signature.
 
 1. Download the **DMG**, open it and drag **TensorAgent.app** onto **Applications**.
 2. Eject the disk image. Open **TensorAgent** from Applications or Spotlight.
-3. If an older, unnotarized download shows **“Apple could not verify TensorAgent is
-   free of malware”**, verify its source and checksum. For a copy you trust, try
-   opening it once, then go to **System Settings → Privacy & Security**, scroll
-   down and choose **Open Anyway**. Choose **Open** in the confirmation. This is
-   Apple's [procedure for an app you trust](https://support.apple.com/en-us/102445)
-   and creates an exception for this app. A future signed and notarized release
-   should use the normal downloaded-app confirmation instead.
-
-This procedure lets you open an existing trusted copy; it does not notarize it or
-replace the download. If **Open Anyway** is unavailable on a managed Mac, ask your
-administrator. If the alert instead says the app **will damage your computer** or
-is **damaged**, use Apple's linked guidance and obtain a fresh trusted download.
+3. The signed release uses the normal macOS downloaded-app confirmation if shown.
+   If macOS reports that it cannot verify this release, first re-download it from
+   the release page and check the checksum. For a trusted, older unnotarized build,
+   see [Apple's app-opening guidance](https://support.apple.com/en-us/102445);
+   do not bypass a warning that the app is damaged or may harm the computer.
 
 The **PKG** is an alternative: open it and follow Installer to install
 `/Applications/TensorAgent.app`; macOS may request administrator authorization.

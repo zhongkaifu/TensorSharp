@@ -65,7 +65,7 @@ def main():
         if not dotnet:
             raise FileNotFoundError('dotnet executable missing')
         run('build', [dotnet, 'build', 'eng/validation/PortablePdfBench/PortablePdfBench.csproj', '-c', args.configuration, '--nologo'], environment)
-        dll = repo / 'eng/validation/PortablePdfBench/bin' / args.configuration / 'net10.0/PortablePdfBench.dll'
+        dll = repo / 'eng/validation/PortablePdfBench/bin' / args.configuration / 'net11.0/PortablePdfBench.dll'
 
         def command(folder, directory, samples):
             return [dotnet, str(dll), '--managed', 'true', '--cache', str(directory), '--output', str(folder),

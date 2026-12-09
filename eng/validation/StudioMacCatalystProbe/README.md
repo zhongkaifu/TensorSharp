@@ -9,7 +9,7 @@ From the repository root, using a .NET SDK with the Mac Catalyst workload:
 ```sh
 dotnet build eng/validation/StudioMacCatalystProbe/StudioMacCatalystProbe.csproj -c Debug -m:1
 PATH=/usr/bin:/bin \
-  'eng/validation/StudioMacCatalystProbe/bin/Debug/net10.0-maccatalyst/maccatalyst-arm64/TensorSharp Studio Mac Probe.app/Contents/MacOS/StudioMacCatalystProbe' \
+  'eng/validation/StudioMacCatalystProbe/bin/Debug/net11.0-maccatalyst/maccatalyst-arm64/TensorSharp Studio Mac Probe.app/Contents/MacOS/StudioMacCatalystProbe' \
   "$PWD/artifacts/studio-maccatalyst-probe.json"
 ```
 

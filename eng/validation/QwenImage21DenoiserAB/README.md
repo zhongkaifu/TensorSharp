@@ -8,14 +8,14 @@ dotnet build eng/validation/QwenImage21DenoiserAB -c Release
 # libGgmlOps (TensorSharp.GGML.Native) must sit next to the probe, as for the test project.
 
 # Denoiser steps on random conditioning and latents (seeded): time a step, write each step's velocities.
-dotnet eng/validation/QwenImage21DenoiserAB/bin/Release/net10.0/QwenImage21DenoiserAB.dll \
+dotnet eng/validation/QwenImage21DenoiserAB/bin/Release/net11.0/QwenImage21DenoiserAB.dll \
     --dit qwen-image-2.1-turbo-Q4_K_M.gguf --backend ggml_cuda --size 512 --steps 4 --refs 1 \
     --engines runtime,runtime2 --out velocities/
 # A later run (another backend, another build) against those velocities:
 #   ... --engines runtime --against velocities/
 
 # One request end to end (companions from TS_QWEN_IMAGE_VAE / _TE / _MMPROJ, variant from TS_QWEN_IMAGE_VARIANT):
-dotnet eng/validation/QwenImage21DenoiserAB/bin/Release/net10.0/QwenImage21DenoiserAB.dll \
+dotnet eng/validation/QwenImage21DenoiserAB/bin/Release/net11.0/QwenImage21DenoiserAB.dll \
     --dit qwen-image-2.1-turbo-Q4_K_M.gguf --e2e --model runtime --backend ggml_metal \
     --prompt "A small orange cat beside a blue ceramic vase" --width 512 --height 512 --seed 42 --out cat.png \
     [--image source.png] [--mask mask.png] [--cfg 2.5 --negative "blurry"] [--previews 2] [--lora voxel.safetensors:1.0]

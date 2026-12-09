@@ -123,7 +123,7 @@ sealed record Options(string Model, string Backend, string Prompt, string? Follo
     int MaxTokens, int ContextTokens, int TimeoutSeconds, string Mode, bool Help, bool RegressionJson)
 {
     public const string Usage = """
-        Microsoft.Extensions.AI over TensorSharp's direct .NET runtime (.NET 10)
+        Microsoft.Extensions.AI over TensorSharp's direct .NET runtime (.NET 11)
         dotnet run --project examples/tensorsharp-native-chat -- [options]
           --model PATH            Existing GGUF; or TENSORSHARP_MODEL_PATH
           --backend NAME          ggml_metal (default), ggml_cuda, ggml_vulkan, ggml_cpu

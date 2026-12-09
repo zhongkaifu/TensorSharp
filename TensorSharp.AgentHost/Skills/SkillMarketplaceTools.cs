@@ -639,7 +639,7 @@ public static class SkillMarketplaceTools
         SkillToolResult read = SkillTools.Execute(new ToolCall
         {
             Name = SkillTools.ReadToolName,
-            Arguments = new Dictionary<string, object> { ["skill"] = skill.Id, ["path"] = SkillManifestParser.SkillFileName },
+            Arguments = new Dictionary<string, object?> { ["skill"] = skill.Id, ["path"] = SkillManifestParser.SkillFileName },
         }, context);
         sb.Append(read.Content);
         // The instructions above end with the host's note for a skill that holds no data

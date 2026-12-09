@@ -89,9 +89,9 @@ arms in separate processes, alternating arm order across independent repetitions
 
 ```powershell
 $env:TENSORSHARP_CUDA_MOE_FUSION = '0'
-dotnet eng/validation/DirectCudaModelProbe/bin/Release/net10.0/DirectCudaModelProbe.dll --model C:/Works/models/mtp/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf --backend cuda --prefill-tokens 64 --decode-tokens 64 --warmup 2 --iterations 5 --max-new 128 --output artifacts/strata-perf/baseline-r1.json
+dotnet eng/validation/DirectCudaModelProbe/bin/Release/net11.0/DirectCudaModelProbe.dll --model C:/Works/models/mtp/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf --backend cuda --prefill-tokens 64 --decode-tokens 64 --warmup 2 --iterations 5 --max-new 128 --output artifacts/strata-perf/baseline-r1.json
 $env:TENSORSHARP_CUDA_MOE_FUSION = '1'
-dotnet eng/validation/DirectCudaModelProbe/bin/Release/net10.0/DirectCudaModelProbe.dll --model C:/Works/models/mtp/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf --backend cuda --prefill-tokens 64 --decode-tokens 64 --warmup 2 --iterations 5 --max-new 128 --output artifacts/strata-perf/fused-r1.json
+dotnet eng/validation/DirectCudaModelProbe/bin/Release/net11.0/DirectCudaModelProbe.dll --model C:/Works/models/mtp/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf --backend cuda --prefill-tokens 64 --decode-tokens 64 --warmup 2 --iterations 5 --max-new 128 --output artifacts/strata-perf/fused-r1.json
 ```
 
 The probe accepts `--backend ggml_cuda` and `--backend ggml_cpu`, and optional
