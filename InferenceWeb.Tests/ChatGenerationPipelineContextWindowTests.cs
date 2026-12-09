@@ -19,6 +19,118 @@ public sealed class ChatGenerationPipelineContextWindowTests
 
     public ChatGenerationPipelineContextWindowTests(ITestOutputHelper output) => _output = output;
 
+    [Theory]
+    [InlineData("Go ahead.", "Continue.", "Should I write the result now")]
+    [InlineData("可以，继续", "好的，请继续", "要现在写结果吗")]
+    [InlineData("Markdown", "Option B", "Which option should I use")]
+    public void FollowUpKeepsPendingTaskAndClarificationsEvenWhenToolTrafficFillsContext(
+        string answer, string previousAnswer, string question)
+    {
+        ChatMessage system = new() { Role = "system", Content = "POLICY" };
+        ChatMessage old = new() { Role = "user", Content = "unrelated " + new string('x', 2_600) };
+        ChatMessage task = new() { Role = "user", Content = "Write a migration checklist using the exact title ORCHID-917." };
+        ChatMessage oldCall = new()
+        {
+            Role = "assistant",
+            ToolCalls = [new() { Id = "lookup", Name = "lookup" }],
+        };
+        ChatMessage oldResult = new()
+        {
+            Role = "tool", ToolCallId = "lookup", Content = new string('y', 2_500),
+        };
+        ChatMessage clarification1 = new() { Role = "assistant", Content = question + "?" };
+        ChatMessage reply1 = new() { Role = "user", Content = previousAnswer };
+        ChatMessage clarification2 = new() { Role = "assistant", Content = question + "?" };
+        ChatMessage reply2 = new() { Role = "user", Content = answer };
+        ChatMessage activeCall = new()
+        {
+            Role = "assistant", ToolCalls = [new() { Id = "repair", Name = "repair" }],
+        };
+        ChatMessage activeResult = new()
+        {
+            Role = "tool", ToolCallId = "repair", Content = "Retry with a Markdown header.",
+        };
+        var history = new List<ChatMessage>
+        {
+            system, old, new() { Role = "assistant", Content = "Unrelated response." }, task,
+            oldCall, oldResult, clarification1, reply1, clarification2, reply2, activeCall, activeResult,
+        };
+        static int Cost(List<ChatMessage> messages) => messages.Sum(message =>
+            (message.Content?.Length ?? 0) + 12);
+
+        var result = ChatGenerationPipeline.CompactHistoryForContextBudget(
+            history, Cost(history), 2_048, 512, preserveAllInput: false, Cost);
+
+        Assert.Equal(new[] { system, task, clarification1, reply1, clarification2, reply2, activeCall, activeResult },
+            result.History);
+        Assert.Equal(4, result.RemovedMessages);
+        Assert.Equal(2, result.RemovedTurnMessages);
+        Assert.True(result.FinalPromptTokens <= result.PromptLimit);
+        Assert.Equal(12, history.Count);
+    }
+
+    [Fact]
+    public void ApprovalAfterPlanKeepsTaskButNotOversizedEarlierAssistantProgress()
+    {
+        var history = new List<ChatMessage>
+        {
+            new() { Role = "user", Content = "Update build.yml and keep the existing Linux job." },
+            new() { Role = "assistant", Content = "Inspection: " + new string('x', 2_500) },
+            new() { Role = "assistant", Content = "I can add a Mac build without changing the Linux job." },
+            new() { Role = "user", Content = "GO AHEAD!" },
+        };
+        static int Cost(List<ChatMessage> messages) => messages.Sum(message => (message.Content?.Length ?? 0) + 12);
+        var result = ChatGenerationPipeline.CompactHistoryForContextBudget(history, Cost(history), 2_048, 512, false, Cost);
+        Assert.Equal(new[] { history[0], history[2], history[3] }, result.History);
+        Assert.Equal(0, result.RemovedTurnMessages);
+    }
+
+    [Fact]
+    public void ApprovalDoesNotMakeThePendingTaskImageEligibleForElision()
+    {
+        var history = new List<ChatMessage>
+        {
+            new() { Role = "user", Content = "Older unrelated image.", ImagePaths = ["archive.png"] },
+            new() { Role = "assistant", Content = "Noted." },
+            new() { Role = "user", Content = "Convert this to a printable poster.", ImagePaths = ["poster.png"] },
+            new() { Role = "assistant", Content = "Should I create the poster now?" },
+            new() { Role = "user", Content = "Go ahead." },
+        };
+        ChatGenerationPipeline.EarlierMedia elidable =
+            Assert.Single(ChatGenerationPipeline.EarlierMediaItems(history));
+        Assert.Equal(0, elidable.Message);
+    }
+
+    [Fact]
+    public void PendingTaskThatCannotFitRefusesRatherThanGeneratingWithOnlyTheApproval()
+    {
+        var history = new List<ChatMessage>
+        {
+            new() { Role = "user", Content = "Write the ORCHID checklist: " + new string('x', 2_500) },
+            new() { Role = "assistant", Content = "Should I write it now?" },
+            new() { Role = "user", Content = "Go ahead." },
+        };
+        static int Cost(List<ChatMessage> messages) => messages.Sum(message => (message.Content?.Length ?? 0) + 12);
+        Assert.Throws<PromptContextOverflowException>(() =>
+            ChatGenerationPipeline.CompactHistoryForContextBudget(history, Cost(history), 2_048, 512, false, Cost));
+    }
+
+    [Theory]
+    [InlineData("Explain what a GPU is in simple terms?")]
+    [InlineData("Translate hello into French.")]
+    public void IndependentTaskDoesNotPinAnEarlierQuestion(string newTask)
+    {
+        var history = new List<ChatMessage>
+        {
+            new() { Role = "user", Content = new string('x', 2_500) },
+            new() { Role = "assistant", Content = "Should I write the report as drafted?" },
+            new() { Role = "user", Content = newTask },
+        };
+        static int Cost(List<ChatMessage> messages) => messages.Sum(message => (message.Content?.Length ?? 0) + 12);
+        var result = ChatGenerationPipeline.CompactHistoryForContextBudget(history, Cost(history), 2_048, 512, false, Cost);
+        Assert.Same(history[^1], Assert.Single(result.History));
+    }
+
     [Fact]
     public void EightKMultiSkillRepair_PreservesInstructionsTaskAndNewestFailure()
     {

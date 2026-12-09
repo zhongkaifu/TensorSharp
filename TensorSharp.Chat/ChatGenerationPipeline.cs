@@ -626,7 +626,7 @@ namespace TensorSharp.Server
                     out generationPromptTrailingWhitespace,
                     tools: tools, enableThinking: enableThinking, reasoningEffort: reasoningEffort);
                 _logger.LogWarning(LogEventIds.PromptTruncated,
-                    "prompt.history_compacted from {OriginalTokens} to {KeptTokens} tokens by removing {RemovedMessages} old messages (contextLimit={ContextLimit}, protectedTokens={ProtectedTokens}, historyReserve={HistoryReserve} of a preferred {PreferredReserve} for a requested reply of {RequestedTokens}, sessionId={SessionId}); leading instructions, latest user task, and newest repair round were preserved",
+                    "prompt.history_compacted from {OriginalTokens} to {KeptTokens} tokens by removing {RemovedMessages} old messages (contextLimit={ContextLimit}, protectedTokens={ProtectedTokens}, historyReserve={HistoryReserve} of a preferred {PreferredReserve} for a requested reply of {RequestedTokens}, sessionId={SessionId}); leading instructions, active task and its clarification exchange, and newest repair round were preserved",
                     window.OriginalPromptTokens, inputTokens.Count, window.RemovedMessages,
                     contextLimit, window.ProtectedTokens, contextLimit - window.PromptLimit, requestedReserve,
                     maxTokens, session?.Id ?? "(none)");
@@ -2671,8 +2671,8 @@ namespace TensorSharp.Server
 
         /// <summary>
         /// Remove complete old conversation/tool rounds until a rendered prompt fits,
-        /// without mutating the caller's list. Every system/developer message, the latest
-        /// real user task, and newest assistant/tool repair round are never candidates.
+        /// without mutating the caller's list. Every system/developer message, the active
+        /// task and its clarification exchange, and the newest repair round stay intact.
         /// Token counts come from the real renderer supplied by the caller, so chat-template
         /// framing, tool declarations and cached raw output are included.
         /// </summary>
@@ -2730,6 +2730,11 @@ namespace TensorSharp.Server
             // With no ordinary user message, retaining the newest message is the safest
             // analogue: it may be a one-shot prompt or a host-authored continuation.
             int anchor = latestUser >= 0 ? latestUser : history.Count - 1;
+            // An answer to the assistant is not necessarily a new task. In particular,
+            // rendering only "go ahead" after evicting the question and its task is
+            // worse than refusing an overflow: it appears to be a brand-new session.
+            anchor = FindActiveTaskStart(history, anchor, instructionCount);
+
             var removable = new List<(int Start, int End)>();
 
             // Completed turns before the latest request. A turn begins at a real user
@@ -2748,11 +2753,34 @@ namespace TensorSharp.Server
             }
             int completedRanges = removable.Count;
 
-            // Within the active request, each assistant generation plus the tool results
-            // it requested is one repair round. Retain the newest round (normally the
-            // failing command and its diagnostic), and discard older rounds first.
+            // The linked turns' user messages and final assistant questions/answers stay.
+            // Earlier assistant rounds before each final answer may still be removed as a
+            // unit (call plus results); a large search result must not evict the task.
+            for (int i = anchor + 1; i < latestUser;)
+            {
+                if (!IsAssistantRole(history[i]?.Role))
+                {
+                    i++;
+                    continue;
+                }
+                int end = i + 1;
+                while (end < latestUser &&
+                       !IsAssistantRole(history[end]?.Role) &&
+                       !IsGenuineUserMessage(history, end))
+                {
+                    end++;
+                }
+                // TryGetClarificationParent guarantees a final conversational assistant
+                // response for each linked turn. Do not remove an unfinished round.
+                if (end < latestUser && IsAssistantRole(history[end]?.Role))
+                    removable.Add((i, end));
+                i = end;
+            }
+
+            // After the latest user message, keep the newest assistant/tool repair
+            // round (normally the failing command and its diagnostic), as before.
             var activeRounds = new List<(int Start, int End)>();
-            start = anchor + 1;
+            start = Math.Max(anchor, latestUser) + 1;
             if (start < history.Count)
             {
                 int roundStart = start;
@@ -2968,6 +2996,86 @@ namespace TensorSharp.Server
             && IsUserRole(history[index]?.Role)
             && history[index] is not HostContinuationMessage
             && !IsSyntheticToolResult(history, index);
+
+        private static int FindActiveTaskStart(IReadOnlyList<ChatMessage> history, int anchor, int firstMessage)
+        {
+            while (TryGetClarificationParent(history, anchor, firstMessage, out int parent))
+                anchor = parent;
+            return anchor;
+        }
+
+        private static bool TryGetClarificationParent(
+            IReadOnlyList<ChatMessage> history, int replyIndex, int firstMessage, out int parent)
+        {
+            parent = -1;
+            if (!IsGenuineUserMessage(history, replyIndex))
+                return false;
+
+            ChatMessage reply = history[replyIndex];
+            ReadOnlySpan<char> answer = reply.Content.AsSpan().Trim();
+            // An attachment or a long/multi-line prompt can introduce a new task.
+            // This is a conservative continuity heuristic, not an authorization check.
+            if (answer.IsEmpty || answer.Length > 80 || answer.IndexOfAny('\r', '\n') >= 0 ||
+                reply.AttachmentPaths is { Count: > 0 } || reply.TextFilePaths is { Count: > 0 } ||
+                ChatHistoryPreparer.HasMultimodalContent(reply))
+                return false;
+
+            int assistantIndex = replyIndex - 1;
+            while (assistantIndex >= firstMessage && IsInstructionRole(history[assistantIndex]?.Role))
+                assistantIndex--;
+            if (assistantIndex < firstMessage)
+                return false;
+            ChatMessage assistant = history[assistantIndex];
+            if (!IsAssistantRole(assistant?.Role) || assistant.ToolCalls is { Count: > 0 } ||
+                string.IsNullOrWhiteSpace(assistant.Content))
+                return false;
+
+            // Explicit acknowledgements can also follow a stated plan (no question mark).
+            // Otherwise only a brief declarative answer to an explicit question is linked.
+            string normalized = answer.ToString().TrimEnd('.', '!', '。', '！', ' ').ToLowerInvariant();
+            bool acknowledgement = normalized is "yes" or "ok" or "okay" or "go ahead" or
+                "please go ahead" or "continue" or "please continue" or "proceed" or "please proceed" or
+                "do it" or "yes, go ahead" or "yes, please" or "sounds good" or
+                "是" or "对" or "好" or "好的" or "可以" or "同意" or "继续" or "请继续" or
+                "可以，继续" or "好的，请继续" or "好，请继续" or "可以，请继续";
+            ReadOnlySpan<char> previous = assistant.Content.AsSpan().TrimEnd();
+            bool answersQuestion = (previous[^1] is '?' or '？') &&
+                IsShortClarificationAnswer(answer);
+            if (!acknowledgement && !answersQuestion)
+                return false;
+
+            for (int i = assistantIndex - 1; i >= firstMessage; i--)
+            {
+                if (!IsGenuineUserMessage(history, i))
+                    continue;
+                parent = i;
+                return true;
+            }
+            return false;
+        }
+
+        // Option names and short values (e.g. "Thursday", "Option B", "the smaller one")
+        // need not use an approval phrase. Avoid pinning old work just because a new
+        // standalone sentence happens to come after a question.
+        private static bool IsShortClarificationAnswer(ReadOnlySpan<char> answer)
+        {
+            if (answer.Length > 32 || answer.IndexOfAny('?', '？') >= 0)
+                return false;
+            int words = 0;
+            bool inWord = false;
+            foreach (char c in answer)
+            {
+                if (char.IsWhiteSpace(c))
+                    inWord = false;
+                else if (!inWord)
+                {
+                    if (++words > 3)
+                        return false;
+                    inWord = true;
+                }
+            }
+            return true;
+        }
 
         private static bool IsSyntheticToolResult(IReadOnlyList<ChatMessage> history, int index)
         {
@@ -3464,8 +3572,8 @@ namespace TensorSharp.Server
         internal readonly record struct EarlierMedia(int Message, int Images, int Audio);
 
         /// <summary>
-        /// The images, videos and recordings of completed turns -- before the latest genuine
-        /// user request, instructions excluded -- oldest first: message by message, and in a
+        /// The images, videos and recordings of completed turns -- before the active task
+        /// and its clarification exchange, instructions excluded -- oldest first, and in a
         /// message its images in order, then its recordings. The latest request's media and
         /// any instruction's are not among them.
         /// </summary>
@@ -3483,7 +3591,8 @@ namespace TensorSharp.Server
                     break;
                 }
             }
-            for (int i = 0; i < latestUser; i++)
+            int taskStart = FindActiveTaskStart(history, latestUser, firstMessage: 0);
+            for (int i = 0; i < taskStart; i++)
             {
                 ChatMessage message = history[i];
                 if (IsInstructionRole(message?.Role) || !ChatHistoryPreparer.HasMultimodalContent(message))

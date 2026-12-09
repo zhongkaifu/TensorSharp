@@ -198,6 +198,8 @@ public abstract class LiveModelHarness : IDisposable
             // message about tensors; check the size the catalog expects instead.
             if (named is null && new FileInfo(path).Length != candidate.Weights.Bytes)
                 continue;
+            if (named is null && candidate.WeightFiles.Any(file => !File.Exists(Path.Combine(directory, file.FileName))))
+                continue;
             model = candidate;
             weights = path;
             return null;
@@ -346,17 +348,20 @@ public abstract class LiveModelHarness : IDisposable
     /// anything.
     /// </param>
     /// <param name="maxTokens">The budget stored in settings; a request may still name its own.</param>
+    /// <param name="loggerFactory">Optional diagnostics for the test host.</param>
+    /// <param name="contextLength">Optional context ceiling for testing prompt pressure.</param>
     protected AgentAppHost Start(
         CatalogModel model,
         string weights,
         bool skills = false,
         bool interpreter = false,
         int maxTokens = 64,
-        ILoggerFactory? loggerFactory = null)
+        ILoggerFactory? loggerFactory = null,
+        int? contextLength = null)
     {
         var paths = new AgentPaths(Path.Combine(_root, "data"), Path.Combine(_root, "cache"))
         {
-            DeviceMemoryGB = 16,
+            DeviceMemoryGB = Math.Max(16, model.MinDeviceMemoryGB),
             ExecutionMode = AgentExecutionMode.InProcess,
             BundledSkillsDirectory = skills ? RepoSkillsDirectory : string.Empty,
             PythonRuntimeDirectory = interpreter ? InterpreterRoot ?? string.Empty : string.Empty,
@@ -373,11 +378,19 @@ public abstract class LiveModelHarness : IDisposable
         _hostedModelFileName = Path.GetFileName(weights);
         string hostedModelPath = Path.Combine(target, _hostedModelFileName);
         File.CreateSymbolicLink(hostedModelPath, Path.GetFullPath(weights));
+        foreach (CatalogFile shard in model.WeightFiles.Where(file => file.Role == CatalogFileRole.WeightsShard))
+        {
+            string source = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(weights))!, shard.FileName);
+            if (File.Exists(source))
+                File.CreateSymbolicLink(Path.Combine(target, shard.FileName), source);
+        }
 
         var settings = new SettingsStore(paths.SettingsFile);
         AppSettings chosen = settings.Load();
         chosen.SelectedModelId = model.Id;
         chosen.MaxTokens = maxTokens;
+        if (contextLength is int limit)
+            chosen.ContextLength = limit;
         settings.Save(chosen);
 
         // UseModel normally applies these immediately before loading. This harness
