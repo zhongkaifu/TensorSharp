@@ -3,9 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>TensorSharp — 本地推理引擎与智能体运行时</title>
-  <meta name="description" content="TensorSharp 是开源的 .NET 本地推理引擎与智能体运行时，支持聊天、媒体编辑及 OpenAI 与 Ollama 兼容 API。">
-  <link rel="alternate" hreflang="en" href="index.html">
+  <title>TensorSharp — 面向 .NET 的本地 AI 推理引擎</title>
+  <meta name="description" content="使用 TensorSharp 在本地运行 GGUF 模型及受支持的 Safetensors 检查点：C#/.NET 推理、文本与多模态聊天、图像与视频生成、嵌入、智能体、CLI、Web UI 和兼容 API。">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
   <script>try{var t=localStorage.getItem('ts-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.classList.toggle('dark',t==='dark');}catch(e){}</script>
@@ -16,63 +15,229 @@
 <a class="skip" href="#content">跳到正文</a>
 <main class="content" id="content">
 
-  <section class="hero hero-home home-hero home-landing" aria-labelledby="home-title">
-    <div class="home-hero-copy">
-      <span class="pill">开源 · 本地 AI</span>
-      <h1 id="home-title">TensorSharp <span>让 AI 跑在自己的设备上，用 C# 构建应用。</span></h1>
-      <p class="lede">在自己的设备上运行 GGUF 及部分 Safetensors 模型。聊天、编辑图片，或为智能体配置工具。可使用桌面应用、命令行或兼容 HTTP API。</p>
+  <section class="hero hero-home home-hero" aria-labelledby="home-title">
+    <div>
+      <span class="pill">C# · .NET 11 · GGUF · Safetensors · 本地推理</span>
+      <h1 id="home-title">TensorSharp</h1>
+      <p class="home-tagline">本地 AI，原生 .NET。</p>
+      <p class="lede">用同一个 <strong>C# 推理引擎</strong>运行文本与多模态模型、生成图像和视频，并构建智能体工作流。通过 CLI、浏览器聊天、兼容 Ollama 与 OpenAI 的 API，或你自己的 .NET 应用使用它。</p>
       <div class="btn-row">
-        <a class="btn" href="getting-started_zh-cn.html">快速开始 →</a>
-        <a class="btn secondary" href="tensoragent_zh-cn.html">下载 TensorAgent</a>
+        <a class="btn" href="getting-started_zh-cn.html">开始使用 TensorSharp →</a>
+        <a class="btn secondary" href="tensoragent_zh-cn.html">下载 TensorAgent 桌面版 →</a>
       </div>
-      <p class="home-hero-links"><a href="https://github.com/zhongkaifu/TensorSharp">GitHub 源码 ↗</a> <a href="docs_zh-cn.html">文档索引 →</a></p>
+      <p class="home-hero-links"><a href="overview_zh-cn.html">了解引擎架构</a><a href="https://github.com/zhongkaifu/TensorSharp" target="_blank" rel="noopener">在 GitHub 查看源码 ↗</a></p>
+      <p class="home-local-note">你自己的模型与硬件，本地推理无需按量计费的 API。</p>
     </div>
-    <figure class="home-hero-shot" id="showcase">
-      <a href="showcase_zh-cn.html"><img src="assets/screenshots/tensoragent-mac-hero.webp" width="1420" height="894" alt="Mac 上的 TensorAgent 展示 Qwen-Image 2.1 图像编辑结果" fetchpriority="high"></a>
-      <figcaption>TensorAgent 实录：用 Qwen-Image 2.1 把横幅背景改成夜空。 <a href="showcase_zh-cn.html">查看更多实录 →</a></figcaption>
-    </figure>
-  </section>
-
-  <section class="home-section" aria-labelledby="recommended-models">
-    <h2 id="recommended-models">首推模型</h2>
-    <div class="home-path-grid">
-      <a class="home-feature" href="models-text_zh-cn.html#qwen4"><span class="home-card-label">文本对话与推理</span><h3>Qwen4</h3><p>查看 Qwen4-35B-A3B 的量化、内存要求和运行命令。</p><span class="home-card-link">Qwen4 指南 →</span></a>
-      <a class="home-feature" href="models-image_zh-cn.html#qwen-image-21"><span class="home-card-label">图像生成与编辑</span><h3>Qwen-Image</h3><p>用 Qwen-Image 2.1 从文字生图，或用参考图和蒙版编辑。</p><span class="home-card-link">Qwen-Image 指南 →</span></a>
-      <a class="home-feature" href="models-video_zh-cn.html#minimax-h3"><span class="home-card-label">视频生成</span><h3>MiniMax-H3</h3><p>从提示词或受支持的参考素材生成带声音的视频。</p><span class="home-card-link">MiniMax-H3 指南 →</span></a>
-    </div>
-    <p class="page-foot-note">请按模型指南核对设备和版本要求。使用 MiniMax-H3 前请查看<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/minimax-h3_zh-cn.md">模型许可与地区限制</a>。</p>
-  </section>
-
-  <section class="home-section" aria-labelledby="quickstart">
-    <h2 id="quickstart">选择你的起点</h2>
-    <div class="home-path-grid">
-      <article class="home-path" id="tensoragent"><p class="home-kicker">桌面</p><h3>安装 TensorAgent</h3><p>在 Apple Silicon Mac 或 Windows x64 上安装本地应用。</p><a class="home-card-link" href="tensoragent_zh-cn.html">桌面应用下载 →</a></article>
-      <article class="home-path" id="quickstart-e4b"><p class="home-kicker">终端</p><h3>运行第一个模型</h3><p>下载 CLI 正式版，查看如何加载模型并选择后端。</p><a class="home-card-link" href="getting-started_zh-cn.html">CLI 快速开始 →</a></article>
-      <article class="home-path" id="runtime"><p class="home-kicker">API</p><h3>部署或集成模型</h3><p>运行服务端和网页界面，或从 .NET 集成。</p><a class="home-card-link" href="server_zh-cn.html">服务端指南 →</a></article>
-    </div>
-    <p class="page-foot-note"><a href="https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07">正式版 v2026.12.07</a> · 正式版自带运行时，模型权重另行下载。iPhone 和 iPad 需要源码构建。</p>
   </section>
 
   <section class="home-section" aria-labelledby="why">
-    <h2 id="why">TensorSharp 能帮你做什么</h2>
+    <h2 id="why">TensorSharp 能做什么</h2>
+    <p class="home-section-intro">从第一次本地聊天，到提供模型服务、调用工具的应用。</p>
     <div class="home-feature-grid">
-      <a class="home-feature" href="models-text_zh-cn.html"><span class="home-card-label">01 · 运行</span><h3>在本地聊天和推理</h3><p>按模型和设备选择 Metal、CUDA、Vulkan 或 CPU。</p><span class="home-card-link">查看文本模型 →</span></a>
-      <a class="home-feature" href="agentic_zh-cn.html"><span class="home-card-label">02 · 构建</span><h3>让模型使用工具</h3><p>通过明确的执行权限使用 Agent Skills、工作区工具和受限委派。</p><span class="home-card-link">探索智能体工作流 →</span></a>
-      <a class="home-feature" href="models-image_zh-cn.html"><span class="home-card-label">03 · 创作</span><h3>编辑和生成媒体</h3><p>在支持的模型和硬件上使用蒙版编辑图像，或生成带音频的视频。</p><span class="home-card-link">查看图像模型 →</span></a>
-      <a class="home-feature" href="advanced_zh-cn.html"><span class="home-card-label">04 · 部署</span><h3>用 C# 推理引擎构建应用</h3><p>提供 OpenAI 与 Ollama 兼容端点，并在支持的路径上批处理请求、复用上下文。</p><span class="home-card-link">了解推理运行时 →</span></a>
+      <a class="home-feature" href="models-text_zh-cn.html">
+        <h3>文本与多模态推理</h3>
+        <p>使用 Gemma、Qwen、DeepSeek、GLM 等模型聊天、推理，处理图像、音频和文档。可用的输入类型取决于模型。</p>
+        <span class="home-card-link">浏览文本模型 →</span>
+      </a>
+      <a class="home-feature" href="models-image_zh-cn.html">
+        <h3>图像与视频生成</h3>
+        <p>用 Qwen-Image 2.1 与 8 步 Turbo 生成和编辑图像，支持蒙版编辑与兼容的 LoRA 插件。用 LTX 2.5 或 MiniMax-H3 联合生成视频与立体声音频，或用 Wan 生成视频。</p>
+        <span class="home-card-link">浏览媒体模型 →</span>
+      </a>
+      <a class="home-feature" href="knowledge_zh-cn.html"><h3>个人知识库</h3><p>把文件、文件夹与已保存聊天导入本地集合，检索文档、OCR 与媒体派生文本，并在回答中追溯引用来源。</p><span class="home-card-link">建立可复用资料库 →</span></a>
+      <a class="home-feature" href="embeddings_zh-cn.html">
+        <h3>用于搜索与检索的嵌入</h3>
+        <p>通过兼容 OpenAI/Ollama 的 API 运行 Arctic Embed、MiniLM，以及支持文本/图像/音频/视频的 EmbeddingGemma 2。</p>
+        <span class="home-card-link">使用嵌入模型 →</span>
+      </a>
+      <a class="home-feature" href="agentic_zh-cn.html">
+        <h3>工具、技能与多智能体</h3>
+        <p>通过 AgentHost 添加 Agent Skills、文件与代码工具，以及有界子智能体委派。按任务配置允许使用的工具权限。</p>
+        <span class="home-card-link">构建智能体工作流 →</span>
+      </a>
+      <a class="home-feature" href="backends_zh-cn.html">
+        <h3>CPU 与 GPU 加速</h3>
+        <p>选择纯 C# CPU，或原生 CPU、CUDA、Vulkan、Metal、MLX 后端。各路径的模型、量化与硬件支持范围均有文档说明。</p>
+        <span class="home-card-link">选择计算后端 →</span>
+      </a>
+      <a class="home-feature" href="code-api_zh-cn.html">
+        <h3>可直接集成的 .NET 引擎</h3>
+        <p>在 C# 中嵌入推理、运行 CLI，或托管浏览器聊天及兼容 Ollama、OpenAI 的 API。TensorAgent 将同一引擎带到本地应用中。</p>
+        <span class="home-card-link">通过 C# 集成 →</span>
+      </a>
     </div>
   </section>
 
-  <section class="home-section home-index-panel" aria-labelledby="explore">
-    <h2 id="explore">深入了解</h2>
-    <p id="audience">按目标查看安装、模型配置、智能体工作流、API、实测和配套书籍。</p>
-    <div class="btn-row">
-      <a class="btn secondary" href="docs_zh-cn.html">文档索引 →</a>
-      <a id="supported-models" href="models_zh-cn.html">支持的模型</a>
-      <a href="benchmarks_zh-cn.html">复现实测</a>
-      <span id="books"><a id="book-B0HJQ4VQ31-title" href="book_zh-cn.html">配套书籍</a></span>
+  <section class="home-section" aria-labelledby="quickstart">
+    <h2 id="quickstart">选择你的使用方式</h2>
+    <p class="home-section-intro">从适合当前任务的界面开始，三种方式都使用 TensorSharp。</p>
+    <div class="home-path-grid">
+      <article class="home-path">
+        <p class="home-kicker">终端</p>
+        <h3>在本地运行模型</h3>
+        <p>通过 CLI 聊天、处理多模态输入、批量任务与基准测试。首次运行指南涵盖 SDK 安装、模型下载与后端配置。</p>
+        <a class="home-card-link" href="getting-started_zh-cn.html">CLI 快速开始 →</a>
+      </article>
+      <article class="home-path">
+        <p class="home-kicker">浏览器与 API</p>
+        <h3>为应用提供模型服务</h3>
+        <p>启动服务器与 Web UI，再通过聊天、Responses 和嵌入端点连接客户端。</p>
+        <a class="home-card-link" href="server_zh-cn.html">服务器与 Web UI 指南 →</a>
+      </article>
+      <article class="home-path" id="tensoragent">
+        <p class="home-kicker">桌面应用</p>
+        <h3>使用 TensorAgent</h3>
+        <p>在 Apple Silicon Mac 或 Windows x64 上安装，在应用内下载模型，开始聊天或使用工具完成任务。</p>
+        <a class="home-card-link" href="tensoragent_zh-cn.html">下载与安装 →</a>
+      </article>
+    </div>
+    <h3 id="quickstart-e4b">选择模型与计算后端</h3>
+    <p>第一次从源码运行？可从 <a href="getting-started_zh-cn.html#e4b-fast-lane">Gemma 4 E4B 教程</a>开始。Apple Silicon、NVIDIA、Vulkan 与 CPU 的配置见<a href="backends_zh-cn.html">计算后端指南</a>。模型权重需要单独下载。</p>
+    <p class="page-foot-note">发行包对应各自的发布标签，当前源码可能包含较新功能。可用下载文件与平台要求见<a href="tensoragent_zh-cn.html#downloads">桌面版指南</a>。iPhone 与 iPad 通过<a href="agentic_zh-cn.html#ios">源码构建</a>。</p>
+  </section>
+
+  <section aria-labelledby="showcase">
+    <h2 id="showcase">实际运行效果</h2>
+    <p>同一个引擎，四种用法，每张都是真实运行的原样截图。点击可查看原图。</p>
+    <div class="shots-grid">
+      <figure class="shot">
+        <a class="shot-media" href="assets/screenshots/tensorsharp-cli.png"><img src="assets/screenshots/tensorsharp-cli.png" alt="终端中的 TensorSharp.Cli：Gemma 4 E4B 在 Metal 上的交互式聊天，读取项目 README 并回答两个问题" width="1400" height="1645" loading="lazy"></a>
+        <figcaption>
+          <h3>TensorSharp.Cli</h3>
+          <p>在终端里运行模型、聊天与基准测试。</p>
+          <a href="cli_zh-cn.html">命令行 →</a>
+        </figcaption>
+      </figure>
+      <figure class="shot">
+        <a class="shot-media" href="assets/screenshots/tensorsharp-webui.png"><img src="assets/screenshots/tensorsharp-webui.png" alt="TensorSharp Web UI：Qwen3.8 27B 编写并运行 Python 脚本比较两种房贷，用表格和一句建议作答，并提供脚本与 CSV 下载" width="1760" height="1129" loading="lazy"></a>
+        <figcaption>
+          <h3>Web UI 聊天 · TensorSharp.Server.Host</h3>
+          <p>浏览器聊天，外加兼容 Ollama 与 OpenAI 的 API。</p>
+          <a href="server_zh-cn.html">服务器与 Web UI →</a>
+        </figcaption>
+      </figure>
+      <figure class="shot">
+        <a class="shot-media" href="assets/screenshots/tensoragent-iphone.png"><img src="assets/screenshots/tensoragent-iphone.png" alt="iPhone 模拟器中的 TensorAgent：Gemma 4 E2B 在应用内置的 Python 中运行脚本，把食谱从 4 人份换算为 10 人份，并以表格作答" width="603" height="1311" loading="lazy"></a>
+        <figcaption>
+          <h3>面向 iPhone 的 TensorAgent</h3>
+          <p>本地聊天与代码工具，此处展示 iPhone 模拟器。</p>
+          <a href="agentic_zh-cn.html#ios">iOS 版 TensorAgent →</a>
+        </figcaption>
+      </figure>
+      <figure class="shot">
+        <a class="shot-media" href="assets/screenshots/tensoragent-mac.png"><img src="assets/screenshots/tensoragent-mac.png" alt="Mac 上的 TensorAgent：Qwen-Image 2.1 将 TensorSharp 横幅背景改为深蓝色星空并保留文字，结果下方提供比较原图和再次编辑按钮" width="3018" height="1900" loading="lazy"></a>
+        <figcaption>
+          <h3>桌面版 TensorAgent</h3>
+          <p>Qwen-Image 2.1 按指令编辑附加的图像；同一应用还支持文本聊天、文件、代码、浏览器技能与视频。</p>
+          <a href="agentic_zh-cn.html#desktop">Mac 与 Windows 上的 TensorAgent →</a>
+        </figcaption>
+      </figure>
     </div>
   </section>
+
+  <section class="model-overview" aria-labelledby="supported-models">
+    <h2 id="supported-models">支持的模型家族</h2>
+    <div class="model-group">
+      <h3>文本与多模态 LLM</h3>
+      <ul class="model-links">
+        <li><a href="models-text_zh-cn.html#gemma4-fast-lane">Gemma 4</a></li>
+        <li><a href="models-text_zh-cn.html#qwen35">Qwen 3.5 / 3.6 / 3.8 27B</a></li>
+        <li><a href="models-text_zh-cn.html#qwen4">Qwen4-35B-A3B</a></li>
+        <li><a href="models-text_zh-cn.html#qwen4exp">Qwen 3.8 Flash Next</a></li>
+        <li><a href="models-text_zh-cn.html#deepseek4">DeepSeek V4 Flash</a></li>
+        <li><a href="models-text_zh-cn.html#deepseek41">DeepSeek V4.1 Flash</a></li>
+        <li><a href="models-text_zh-cn.html#glm">GLM 5.x</a></li>
+        <li><a href="models-text_zh-cn.html#bonsai2">Bonsai2 (Qwen 3.5)</a></li>
+        <li><a href="models-text_zh-cn.html#gptoss">GPT OSS</a></li>
+        <li><a href="models-text_zh-cn.html#nemotron">Nemotron-H</a></li>
+        <li><a href="models-text_zh-cn.html#mistral3">Mistral 3</a></li>
+        <li><a href="models-text_zh-cn.html#hunyuan-dense">Hunyuan Dense</a></li>
+        <li><a href="models-text_zh-cn.html#lfm3">LFM3 / LFM3-Omni</a></li>
+        <li><a href="models-text_zh-cn.html#muse-glimmer">Muse-Glimmer</a></li>
+        <li><a href="models-text_zh-cn.html#muse-spark">Muse Spark</a></li>
+        <li><a href="models-text_zh-cn.html#minimax-m3">MiniMax-M3.1-Flash</a></li>
+      </ul>
+    </div>
+    <div class="model-group">
+      <h3>文本扩散</h3>
+      <ul class="model-links">
+        <li><a href="models-text_zh-cn.html#diffusiongemma">DiffusionGemma（文本 + 图像输入）</a></li>
+        <li><a href="http-api_zh-cn.html#jev">Jev 决策推理（由 DiffusionGemma 提供，<code>/v1/systemone</code>）</a></li>
+      </ul>
+    </div>
+    <div class="model-group">
+      <h3>图像与视频生成</h3>
+      <ul class="model-links">
+        <li><a href="models-image_zh-cn.html#qwen-image-21">Qwen-Image-2.1</a></li>
+        <li><a href="models-video_zh-cn.html#ltx-25">LTX 2.5 Distilled</a></li>
+        <li><a href="models-video_zh-cn.html#minimax-h3">MiniMax-H3</a></li>
+        <li><a href="models-video_zh-cn.html#wan">Wan 2.1 / 2.2</a></li>
+      </ul>
+    </div>
+    <div class="model-group">
+      <h3>嵌入模型 · 文本与多模态</h3>
+      <ul class="model-links">
+        <li><a href="embeddings_zh-cn.html">EmbeddingGemma 2</a></li>
+        <li><a href="embeddings_zh-cn.html">Snowflake Arctic Embed L v2.0</a></li>
+        <li><a href="embeddings_zh-cn.html">all-MiniLM-L6-v2</a></li>
+      </ul>
+    </div>
+    <p class="model-note">各家族的后端、多模态输入、工具调用与验证范围不同。<a href="models_zh-cn.html">查看完整能力矩阵 →</a></p>
+  </section>
+
+  <section class="home-section" aria-labelledby="runtime">
+    <h2 id="runtime">面向多轮对话与并发任务</h2>
+    <div class="home-runtime-grid">
+      <article class="home-runtime-card">
+        <h3>复用上下文，批量处理请求</h3><p>默认启用连续批处理、分页 KV 缓存和 Radix 前缀共享。支持的模型还可选择推测解码，以进一步降低延迟。</p>
+        <a class="home-card-link" href="advanced_zh-cn.html">了解服务端优化 →</a>
+      </article>
+      <article class="home-runtime-card">
+        <h3>发挥更多硬件的作用</h3><p>部分架构支持多 GPU 层分布、张量并行和多节点执行。基于 SSD 的专家卸载可让部分大型 MoE 模型在权重超过内存容量时运行。</p>
+        <a class="home-card-link" href="distributed_zh-cn.html">查看扩展支持范围 →</a>
+      </article>
+    </div>
+  </section>
+
+  <section class="home-section" aria-labelledby="explore">
+    <h2 id="explore">继续深入了解</h2>
+    <p id="audience">面向开发者、研究者，以及希望理解本地推理原理的读者：从架构、API、模型卡与实测结果继续探索。</p>
+    <div class="home-doc-grid">
+      <a class="home-doc" href="overview_zh-cn.html"><strong>架构概览</strong><span>引擎与各软件包如何协作</span><span aria-hidden="true">→</span></a>
+      <a class="home-doc" href="http-api_zh-cn.html"><strong>HTTP API</strong><span>聊天、Responses、工具与嵌入</span><span aria-hidden="true">→</span></a>
+      <a class="home-doc" href="models_zh-cn.html"><strong>模型能力</strong><span>下载、输入类型与验证范围</span><span aria-hidden="true">→</span></a>
+      <a class="home-doc" href="api-reference_zh-cn.html"><strong>API 参考</strong><span>参数、端点与配置</span><span aria-hidden="true">→</span></a>
+    </div>
+  </section>
+
+  <div class="content-footer">
+    <span>TensorSharp 文档</span>
+    <a href="overview_zh-cn.html">下一篇：概览与架构 →</a>
+  </div>
+
+  <section aria-labelledby="books">
+    <h2 id="books">配套图书</h2>
+    <p>通过 Zhongkai Fu 的配套图书，沿着 TensorSharp 与 TensorAgent 源码学习 Qwen 推理引擎和智能体运行时。</p>
+    <div class="books-grid">
+      <article class="book-card" aria-labelledby="book-B0HJQ4VQ31-title">
+        <a class="book-cover-link" href="https://www.amazon.com/dp/B0HJQ4VQ31" target="_blank" rel="noopener">
+          <img class="book-cover" src="assets/building-llm-inference-engines-cover.jpg" alt="Zhongkai Fu 所著《Building LLM Inference Engines and Agentic Runtimes from Scratch: Qwen Dense and MoE Models with TensorSharp and TensorAgent》封面" width="1000" height="1329" loading="lazy">
+        </a>
+        <div class="book-card-copy">
+          <p class="book-kicker">Qwen · 推理与智能体</p>
+          <h3 id="book-B0HJQ4VQ31-title">Building LLM Inference Engines and Agentic Runtimes from Scratch</h3>
+          <p class="book-subtitle">Qwen Dense and MoE Models with TensorSharp and TensorAgent</p>
+          <p>以 TensorSharp 和 TensorAgent 为工程参考，使用 C# 探索从张量、分词到 Qwen 稠密与 MoE 推理的实现，再延伸至工具、技能、代码执行与沙箱边界，串联 GPU 优化、多模态输入及桌面和移动端部署。</p>
+          <div class="btn-row">
+            <a class="btn" href="https://www.amazon.com/dp/B0HJQ4VQ31" target="_blank" rel="noopener">在 Amazon 购买 ↗</a>
+            <a class="btn secondary" href="book_zh-cn.html#building-inference-engines">了解本书 →</a>
+          </div>
+        </div>
+      </article>
+    </div>
+  </section>
+
+
 </main>
 </body>
 </html>
