@@ -372,6 +372,32 @@ shard against a NumPy transcription of the Hugging Face reference
 two builds on the real checkpoint (teacher-forced logits, generation, timing, batched canvases,
 structured reads); its reports belong under the ignored `artifacts/`.
 
+### Comparing CUDA server latency
+
+A long model load or a sequence of requests can heat the GPU enough to lower its
+clock. A warmup controls graph initialization, not GPU throttling. For a CUDA
+comparison, use the same checkpoint and arguments on an otherwise idle GPU;
+match starting temperatures, and reject a timing run if either thermal
+slowdown counter increases during a measured request. Do not attribute a
+latency difference to a runtime change until it survives those checks.
+
+The [temperature-aware server A/B runner](../../eng/validation/diffusiongemma-cuda-ab.py)
+launches each Server build in order and then in reverse, warms up the same
+prompts, and checks replies, finish reasons and token counts before reporting a
+median. Give each build its own matching native files. Example:
+
+```sh
+python3 eng/validation/diffusiongemma-cuda-ab.py \
+  --model /models/diffusiongemma.gguf --out artifacts/diffusion-cuda-ab \
+  --lane main /opt/dotnet10/dotnet /build/main/TensorSharp.Server.Host.dll \
+  --lane candidate /opt/dotnet11/dotnet /build/candidate/TensorSharp.Server.Host.dll
+```
+
+The runner uses `nvidia-smi` and measures end-to-end, non-streaming requests,
+excluding load and warmup. It changes no GPU settings. If the card cannot cool
+or reports thermal throttling, fix cooling or use a different GPU rather than
+comparing those timings.
+
 ## 8. Remaining work
 
 - Add dedicated API examples once Ollama/OpenAI adapters grow a diffusion-aware
