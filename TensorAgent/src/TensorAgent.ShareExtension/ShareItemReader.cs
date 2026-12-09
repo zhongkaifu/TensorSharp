@@ -97,6 +97,9 @@ internal static class ShareItemReader
     /// <summary>Markup must be decoded whole; beyond this it is refused, not spliced.</summary>
     private const long MaxRichTextSourceBytes = 4L * 1024 * 1024;
 
+    // Safari caps its preprocessing strings; leave room for plist encoding overhead.
+    private const long MaxSafariPropertyListBytes = 4L * 1024 * 1024;
+
     /// <summary>A file URL is a path reference, never a payload.</summary>
     private const ulong MaxFileUrlRepresentationBytes = 64UL * 1024;
 
@@ -277,7 +280,7 @@ internal static class ShareItemReader
         // A public.file-url is a REFERENCE to the shared file. Asking
         // LoadFileRepresentation for that UTI produces a tiny temporary file whose
         // contents are the literal "file:///…" address, not the target bytes. Resolve
-        // it with LoadItem and copy the target while the callback/security lease lives.
+        // it as an NSURL object and copy while the callback/security lease lives.
         if (provider.HasItemConformingTo(FileUrl))
         {
             string concrete = Concrete(provider, Data);
@@ -369,9 +372,8 @@ internal static class ShareItemReader
         string concrete = Concrete(provider, Data);
         try
         {
-            provider.LoadItem(FileUrl, null, (item, _) =>
+            void CopyResolvedUrl(NSUrl? url)
             {
-                NSUrl? url = UrlOf(item);
                 bool scoped = false;
                 try
                 {
@@ -433,7 +435,17 @@ internal static class ShareItemReader
                         catch (Exception) { }
                     }
                 }
-            });
+            }
+
+            if (OperatingSystem.IsIOSVersionAtLeast(27) || OperatingSystem.IsMacCatalystVersionAtLeast(27))
+            {
+                provider.LoadObject(new ObjCRuntime.Class(typeof(NSUrl)),
+                    (item, _) => CopyResolvedUrl(item as NSUrl));
+            }
+            else
+            {
+                provider.LoadItem(FileUrl, null, (item, _) => CopyResolvedUrl(UrlOf(item)));
+            }
         }
         catch (Exception ex)
         {
@@ -475,7 +487,71 @@ internal static class ShareItemReader
     /// </summary>
     private static async Task<ShareItem?> ReadWebPageAsync(NSItemProvider provider, SharePayload payload)
     {
-        NSObject? loaded = await LoadItemAsync(provider, PropertyList).ConfigureAwait(false);
+        if (OperatingSystem.IsIOSVersionAtLeast(27) || OperatingSystem.IsMacCatalystVersionAtLeast(27))
+            return await ReadWebPageFileAsync(provider, payload).ConfigureAwait(false);
+
+        using NSObject? loaded = await LoadLegacySafariItemAsync(provider).ConfigureAwait(false);
+        return ReadWebPage(loaded, payload);
+    }
+
+    private static Task<ShareItem?> ReadWebPageFileAsync(NSItemProvider provider, SharePayload payload)
+    {
+        var done = new TaskCompletionSource<ShareItem?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            // Safari's value is a property list, not an NSItemProviderReading object.
+            // Spool to disk so we can apply the cap before decoding, and finish reading
+            // in the completion handler while Foundation's temporary file is still valid.
+            provider.LoadFileRepresentation(PropertyList, (url, _) =>
+            {
+                try
+                {
+                    string? path = url?.Path;
+                    if (path is null || !File.Exists(path)
+                        || new FileInfo(path).Length > MaxSafariPropertyListBytes)
+                    {
+                        done.TrySetResult(null);
+                        return;
+                    }
+
+                    using NSData? data = NSData.FromFile(path);
+                    done.TrySetResult(data is null ? null : DecodeSafariPropertyList(data, payload));
+                }
+                catch (Exception)
+                {
+                    done.TrySetResult(null);
+                }
+            });
+        }
+        catch (Exception)
+        {
+            done.TrySetResult(null);
+        }
+        return done.Task;
+    }
+
+    private static ShareItem? DecodeSafariPropertyList(NSData data, SharePayload payload)
+    {
+        // Foundation's representation of Safari's NSDictionary can be a keyed
+        // archive rather than the dictionary itself. Never instantiate a class
+        // outside the dictionary, string and boolean/number payload shape.
+        using (NSObject? plist = ReadPropertyList(data))
+        {
+            if (plist is not NSDictionary dictionary)
+                return null;
+            if (dictionary["$archiver"] is not NSString archiver
+                || !string.Equals(archiver.ToString(), "NSKeyedArchiver", StringComparison.Ordinal))
+                return ReadWebPage(dictionary, payload);
+        }
+
+        using NSObject? decoded = NSKeyedUnarchiver.GetUnarchivedObject(
+            new[] { typeof(NSDictionary), typeof(NSString), typeof(NSNumber) },
+            data, out NSError? _);
+        return ReadWebPage(decoded, payload);
+    }
+
+    private static ShareItem? ReadWebPage(NSObject? loaded, SharePayload payload)
+    {
         if (loaded is not NSDictionary outer)
             return null;
 
@@ -809,12 +885,14 @@ internal static class ShareItemReader
         return registered.Any(type => string.Equals(type, PropertyList, StringComparison.Ordinal));
     }
 
-    private static Task<NSObject?> LoadItemAsync(NSItemProvider provider, string typeIdentifier)
+    [System.Runtime.Versioning.ObsoletedOSPlatform("ios27.0")]
+    [System.Runtime.Versioning.ObsoletedOSPlatform("maccatalyst27.0")]
+    private static Task<NSObject?> LoadLegacySafariItemAsync(NSItemProvider provider)
     {
         var done = new TaskCompletionSource<NSObject?>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
-            provider.LoadItem(typeIdentifier, null, (item, _) => done.TrySetResult(item));
+            provider.LoadItem(PropertyList, null, (item, _) => done.TrySetResult(item));
         }
         catch (Exception)
         {
