@@ -420,6 +420,8 @@ public class TensorAgentMauiProjectTests
         // A full-AOT managed-static registrar callback crashed before ViewDidLoad on
         // physical iOS 26. Keep the verified extension-only startup path explicit.
         Assert.Equal("true", Property(extension, "UseInterpreter"));
+        Assert.Contains("'$(UseMonoRuntime)' == 'true'", extension.Descendants("UseInterpreter").Single().Attribute("Condition")!.Value);
+        Assert.Contains("'$(UseMonoRuntime)' == 'true'", head.Descendants("MtouchUseLlvm").Single().Attribute("Condition")!.Value);
         Assert.Equal("static", Property(extension, "Registrar"));
         Assert.Equal(Property(head, "ApplicationDisplayVersion"), Property(extension, "ApplicationDisplayVersion"));
         Assert.Equal(Property(head, "ApplicationVersion"), Property(extension, "ApplicationVersion"));
