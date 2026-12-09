@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>TensorSharp — Local AI inference for .NET</title>
-  <meta name="description" content="Run GGUF models and supported Safetensors checkpoints locally with TensorSharp: C#/.NET inference, text and multimodal chat, image and video generation, embeddings, agents, CLI, Web UI and compatible APIs.">
+  <title>TensorSharp — Local AI inference and agent runtime</title>
+  <meta name="description" content="TensorSharp is an open-source .NET inference engine and agent runtime for local models. Chat, edit media or serve OpenAI- and Ollama-compatible APIs.">
+  <link rel="alternate" hreflang="zh-CN" href="index_zh-cn.html">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
   <script>try{var t=localStorage.getItem('ts-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.classList.toggle('dark',t==='dark');}catch(e){}</script>
@@ -15,229 +16,53 @@
 <a class="skip" href="#content">Skip to content</a>
 <main class="content" id="content">
 
-  <section class="hero hero-home home-hero" aria-labelledby="home-title">
-    <div>
-      <span class="pill">C# · .NET 11 · GGUF · Safetensors · Local inference</span>
-      <h1 id="home-title">TensorSharp</h1>
-      <p class="home-tagline">Local AI. Native .NET.</p>
-      <p class="lede">Run text and multimodal models, generate images and video, and build agent workflows with one <strong>C# inference engine</strong>. Use the CLI, browser chat, Ollama- and OpenAI-compatible APIs, or your own .NET application.</p>
+  <section class="hero hero-home home-hero home-landing" aria-labelledby="home-title">
+    <div class="home-hero-copy">
+      <span class="pill">OPEN SOURCE · LOCAL AI</span>
+      <h1 id="home-title">TensorSharp <span>Run AI on your hardware. Build with it in C#.</span></h1>
+      <p class="lede">Run GGUF and supported Safetensors models on your own hardware. Chat, edit an image, or give an agent tools. Use the desktop app, the CLI, or compatible HTTP APIs.</p>
       <div class="btn-row">
-        <a class="btn" href="getting-started.html">Get started with TensorSharp →</a>
-        <a class="btn secondary" href="tensoragent.html">Download TensorAgent Desktop →</a>
+        <a class="btn" href="getting-started.html">Get started →</a>
+        <a class="btn secondary" href="tensoragent.html">Get TensorAgent</a>
       </div>
-      <p class="home-hero-links"><a href="overview.html">How the engine works</a><a href="https://github.com/zhongkaifu/TensorSharp" target="_blank" rel="noopener">View source on GitHub ↗</a></p>
-      <p class="home-local-note">Your models. Your hardware. Local inference with no metered API required.</p>
+      <p class="home-hero-links"><a href="https://github.com/zhongkaifu/TensorSharp">View on GitHub ↗</a> <a href="docs.html">Documentation index →</a></p>
     </div>
-  </section>
-
-  <section class="home-section" aria-labelledby="why">
-    <h2 id="why">What you can do with TensorSharp</h2>
-    <p class="home-section-intro">From a first local chat to an application that serves models and uses tools.</p>
-    <div class="home-feature-grid">
-      <a class="home-feature" href="models-text.html">
-        <h3>Text and multimodal inference</h3>
-        <p>Chat, reason, and work with images, audio and documents using families such as Gemma, Qwen, DeepSeek and GLM. Input support depends on the model.</p>
-        <span class="home-card-link">Explore text models →</span>
-      </a>
-      <a class="home-feature" href="models-image.html">
-        <h3>Image and video generation</h3>
-        <p>Generate and edit images with Qwen-Image 2.1 and its 8-step Turbo checkpoint, including masked edits and compatible LoRA plug-ins. Generate joint video/stereo audio with LTX 2.5 or MiniMax-H3, or video with Wan.</p>
-        <span class="home-card-link">Explore media models →</span>
-      </a>
-      <a class="home-feature" href="knowledge.html"><h3>Personal knowledge bases</h3><p>Import files, folders and saved chats into local collections. Search documents, OCR and derived media text, and follow citations back to retained sources.</p><span class="home-card-link">Build a reusable library →</span></a>
-      <a class="home-feature" href="embeddings.html">
-        <h3>Embeddings for search and retrieval</h3>
-        <p>Run Arctic Embed, MiniLM and text/image/audio/video EmbeddingGemma 2 through OpenAI- and Ollama-compatible embedding APIs.</p>
-        <span class="home-card-link">Use embeddings →</span>
-      </a>
-      <a class="home-feature" href="agentic.html">
-        <h3>Tools, skills and multiple agents</h3>
-        <p>Use Agent Skills, file/code tools and bounded sub-agent delegation with AgentHost. Native find-skills discovers, inspects and installs community skills.</p>
-        <span class="home-card-link">Build agent workflows →</span>
-      </a>
-      <a class="home-feature" href="backends.html">
-        <h3>CPU and GPU acceleration</h3>
-        <p>Choose pure C# CPU or native CPU, CUDA, Vulkan, Metal and MLX backends. Model, quantization and hardware support are documented for each path.</p>
-        <span class="home-card-link">Choose a backend →</span>
-      </a>
-      <a class="home-feature" href="code-api.html">
-        <h3>A .NET engine you can build on</h3>
-        <p>Embed inference in C#, run the CLI, or host browser chat and Ollama- and OpenAI-compatible APIs. TensorAgent brings the engine to a local app.</p>
-        <span class="home-card-link">Integrate with C# →</span>
-      </a>
-    </div>
+    <figure class="home-hero-shot" id="showcase">
+      <a href="showcase.html"><img src="assets/screenshots/tensoragent-mac-hero.webp" width="1420" height="894" alt="TensorAgent on a Mac showing the result of a Qwen-Image 2.1 edit" fetchpriority="high"></a>
+      <figcaption>A real TensorAgent run: edit a banner into a night sky with Qwen-Image 2.1. <a href="showcase.html">See more real runs →</a></figcaption>
+    </figure>
   </section>
 
   <section class="home-section" aria-labelledby="quickstart">
-    <h2 id="quickstart">Choose how you want to run it</h2>
-    <p class="home-section-intro">Start with the interface that fits your task. All three use TensorSharp.</p>
+    <h2 id="quickstart">Pick your starting point</h2>
     <div class="home-path-grid">
-      <article class="home-path">
-        <p class="home-kicker">Terminal</p>
-        <h3>Run a model locally</h3>
-        <p>Use the CLI for chat, multimodal input, batches and benchmarks. The first-run guide covers SDK setup, model downloads and backends.</p>
-        <a class="home-card-link" href="getting-started.html">CLI quick start →</a>
-      </article>
-      <article class="home-path">
-        <p class="home-kicker">Browser &amp; APIs</p>
-        <h3>Serve your applications</h3>
-        <p>Run the server and Web UI, then connect clients through chat, Responses and embedding endpoints.</p>
-        <a class="home-card-link" href="server.html">Server and Web UI guide →</a>
-      </article>
-      <article class="home-path" id="tensoragent">
-        <p class="home-kicker">Desktop app</p>
-        <h3>Use TensorAgent</h3>
-        <p>Install on Apple Silicon Mac or Windows x64, download a model in the app, and start chatting or working with tools.</p>
-        <a class="home-card-link" href="tensoragent.html">Download and install →</a>
-      </article>
+      <article class="home-path" id="tensoragent"><p class="home-kicker">Desktop</p><h3>Get TensorAgent</h3><p>Install a local app for Apple Silicon Mac or Windows x64.</p><a class="home-card-link" href="tensoragent.html">Desktop downloads →</a></article>
+      <article class="home-path" id="quickstart-e4b"><p class="home-kicker">Terminal</p><h3>Run your first model</h3><p>Follow the Gemma 4 walkthrough or download a CLI release.</p><a class="home-card-link" href="getting-started.html">CLI quick start →</a></article>
+      <article class="home-path" id="runtime"><p class="home-kicker">APIs</p><h3>Serve or embed models</h3><p>Run the server and browser UI, or integrate from .NET.</p><a class="home-card-link" href="server.html">Server guide →</a></article>
     </div>
-    <h3 id="quickstart-e4b">Pick a model and backend</h3>
-    <p>New to source builds? Start with the <a href="getting-started.html#e4b-fast-lane">Gemma 4 E4B walkthrough</a>. See <a href="backends.html">compute backends</a> for Apple Silicon, NVIDIA, Vulkan and CPU setup. Model weights download separately.</p>
-    <p class="page-foot-note">Packages reflect their release tag; current source can include newer features. Check the <a href="tensoragent.html#downloads">desktop guide</a> for available assets and platform requirements. iPhone and iPad use <a href="agentic.html#ios">source builds</a>.</p>
+    <p class="page-foot-note"><a href="https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07">Stable release v2026.12.07</a> · Stable packages include their runtime. Models download separately. iPhone and iPad require a source build.</p>
   </section>
 
-  <section aria-labelledby="showcase">
-    <h2 id="showcase">See it running</h2>
-    <p>One engine, four ways to use it, each an unedited capture of a real run. Select one to see it full size.</p>
-    <div class="shots-grid">
-      <figure class="shot">
-        <a class="shot-media" href="assets/screenshots/tensorsharp-cli.png"><img src="assets/screenshots/tensorsharp-cli.png" alt="TensorSharp.Cli in a terminal: an interactive chat with Gemma 4 E4B on Metal that reads the project README and answers two questions about it" width="1400" height="1645" loading="lazy"></a>
-        <figcaption>
-          <h3>TensorSharp.Cli</h3>
-          <p>Run models, chats and benchmarks from a terminal.</p>
-          <a href="cli.html">Command Line →</a>
-        </figcaption>
-      </figure>
-      <figure class="shot">
-        <a class="shot-media" href="assets/screenshots/tensorsharp-webui.png"><img src="assets/screenshots/tensorsharp-webui.png" alt="The TensorSharp Web UI: Qwen3.8 27B compared two mortgages by writing and running a Python script, answered with a table and a recommendation, and offered the script and the CSV as downloads" width="1760" height="1129" loading="lazy"></a>
-        <figcaption>
-          <h3>Web UI chat · TensorSharp.Server.Host</h3>
-          <p>A browser chat plus Ollama- and OpenAI-compatible APIs.</p>
-          <a href="server.html">Server &amp; Web UI →</a>
-        </figcaption>
-      </figure>
-      <figure class="shot">
-        <a class="shot-media" href="assets/screenshots/tensoragent-iphone.png"><img src="assets/screenshots/tensoragent-iphone.png" alt="TensorAgent in the iPhone simulator: Gemma 4 E2B scaled a recipe from 4 to 10 people by running a Python script in the app's built-in Python, and answered with a table" width="603" height="1311" loading="lazy"></a>
-        <figcaption>
-          <h3>TensorAgent for iPhone</h3>
-          <p>Local chat and code tools, shown in the iPhone simulator.</p>
-          <a href="agentic.html#ios">TensorAgent for iOS →</a>
-        </figcaption>
-      </figure>
-      <figure class="shot">
-        <a class="shot-media" href="assets/screenshots/tensoragent-mac.png"><img src="assets/screenshots/tensoragent-mac.png" alt="TensorAgent on a Mac: Qwen-Image 2.1 edits a TensorSharp banner to a deep blue night sky with stars while preserving the text, with Compare original and Edit again controls below the result" width="3018" height="1900" loading="lazy"></a>
-        <figcaption>
-          <h3>TensorAgent on the desktop</h3>
-          <p>Qwen-Image 2.1 edits an attached image from an instruction. Text chat, files, code, browser skills and video share the same app.</p>
-          <a href="agentic.html#desktop">TensorAgent on the Mac and Windows →</a>
-        </figcaption>
-      </figure>
+  <section class="home-section" aria-labelledby="why">
+    <h2 id="why">What makes TensorSharp useful</h2>
+    <div class="home-feature-grid">
+      <a class="home-feature" href="models-text.html"><span class="home-card-label">01 · Run</span><h3>Chat and reason locally</h3><p>Try Gemma 4 or Qwen4, and choose Metal, CUDA, Vulkan, or CPU as supported.</p><span class="home-card-link">Explore text models →</span></a>
+      <a class="home-feature" href="agentic.html"><span class="home-card-label">02 · Build</span><h3>Give models useful tools</h3><p>Use Agent Skills, workspace tools, and bounded delegation with explicit execution permissions.</p><span class="home-card-link">Explore agent workflows →</span></a>
+      <a class="home-feature" href="models-image.html"><span class="home-card-label">03 · Create</span><h3>Edit and generate media</h3><p>Edit an image with a mask or make video with audio on supported models and hardware.</p><span class="home-card-link">Explore image models →</span></a>
+      <a class="home-feature" href="advanced.html"><span class="home-card-label">04 · Serve</span><h3>Build apps on a C# engine</h3><p>Serve OpenAI- and Ollama-compatible endpoints; batch requests and reuse context on supported paths.</p><span class="home-card-link">Explore the runtime →</span></a>
     </div>
   </section>
 
-  <section class="model-overview" aria-labelledby="supported-models">
-    <h2 id="supported-models">Supported model families</h2>
-    <div class="model-group">
-      <h3>Text &amp; multimodal LLMs</h3>
-      <ul class="model-links">
-        <li><a href="models-text.html#gemma4-fast-lane">Gemma 4</a></li>
-        <li><a href="models-text.html#qwen35">Qwen 3.5 / 3.6 / 3.8 27B</a></li>
-        <li><a href="models-text.html#qwen4">Qwen4-35B-A3B</a></li>
-        <li><a href="models-text.html#qwen4exp">Qwen 3.8 Flash Next</a></li>
-        <li><a href="models-text.html#deepseek4">DeepSeek V4 Flash</a></li>
-        <li><a href="models-text.html#deepseek41">DeepSeek V4.1 Flash</a></li>
-        <li><a href="models-text.html#glm">GLM 5.x</a></li>
-        <li><a href="models-text.html#bonsai2">Bonsai2 (Qwen 3.5)</a></li>
-        <li><a href="models-text.html#gptoss">GPT OSS</a></li>
-        <li><a href="models-text.html#nemotron">Nemotron-H</a></li>
-        <li><a href="models-text.html#mistral3">Mistral 3</a></li>
-        <li><a href="models-text.html#hunyuan-dense">Hunyuan Dense</a></li>
-        <li><a href="models-text.html#lfm3">LFM3 / LFM3-Omni</a></li>
-        <li><a href="models-text.html#muse-glimmer">Muse-Glimmer</a></li>
-        <li><a href="models-text.html#muse-spark">Muse Spark</a></li>
-        <li><a href="models-text.html#minimax-m3">MiniMax-M3.1-Flash</a></li>
-      </ul>
-    </div>
-    <div class="model-group">
-      <h3>Text diffusion</h3>
-      <ul class="model-links">
-        <li><a href="models-text.html#diffusiongemma">DiffusionGemma (text + image input)</a></li>
-        <li><a href="http-api.html#jev">Jev decisions via DiffusionGemma (<code>/v1/systemone</code>)</a></li>
-      </ul>
-    </div>
-    <div class="model-group">
-      <h3>Image &amp; video generation</h3>
-      <ul class="model-links">
-        <li><a href="models-image.html#qwen-image-21">Qwen-Image-2.1</a></li>
-        <li><a href="models-video.html#ltx-25">LTX 2.5 Distilled</a></li>
-        <li><a href="models-video.html#minimax-h3">MiniMax-H3</a></li>
-        <li><a href="models-video.html#wan">Wan 2.1 / 2.2</a></li>
-      </ul>
-    </div>
-    <div class="model-group">
-      <h3>Embeddings · text and multimodal</h3>
-      <ul class="model-links">
-        <li><a href="embeddings.html">EmbeddingGemma 2</a></li>
-        <li><a href="embeddings.html">Snowflake Arctic Embed L v2.0</a></li>
-        <li><a href="embeddings.html">all-MiniLM-L6-v2</a></li>
-      </ul>
-    </div>
-    <p class="model-note">Backend availability, input modalities, tool calling, and validation vary by family. <a href="models.html">Compare model capabilities →</a></p>
-  </section>
-
-  <section class="home-section" aria-labelledby="runtime">
-    <h2 id="runtime">Built for repeated and concurrent work</h2>
-    <div class="home-runtime-grid">
-      <article class="home-runtime-card">
-        <h3>Reuse context and batch requests</h3><p>Continuous batching and paged KV caching with Radix prefix sharing are enabled by default. Optional speculative decoding offers another path to lower latency on supported models.</p>
-        <a class="home-card-link" href="advanced.html">Explore serving features →</a>
-      </article>
-      <article class="home-runtime-card">
-        <h3>Use more of your hardware</h3><p>Selected architectures support multi-GPU layer placement, tensor parallelism and multi-node execution. SSD-backed expert offload can make selected large MoE models fit beyond RAM.</p>
-        <a class="home-card-link" href="distributed.html">Check scaling support →</a>
-      </article>
+  <section class="home-section home-index-panel" aria-labelledby="explore">
+    <h2 id="explore">Explore the documentation</h2>
+    <p id="audience">Find setup, model cards, agent workflows, API references, benchmarks, or the companion book.</p>
+    <div class="btn-row">
+      <a class="btn secondary" href="docs.html">Documentation index →</a>
+      <a id="supported-models" href="models.html">Model capabilities</a>
+      <a href="benchmarks.html">Reproduce benchmarks</a>
+      <span id="books"><a id="book-B0HJQ4VQ31-title" href="book.html">Companion book</a></span>
     </div>
   </section>
-
-  <section class="home-section" aria-labelledby="explore">
-    <h2 id="explore">Go deeper</h2>
-    <p id="audience">For developers, researchers and anyone learning how local inference works: follow the architecture, APIs, model cards and measured results.</p>
-    <div class="home-doc-grid">
-      <a class="home-doc" href="overview.html"><strong>Architecture</strong><span>How the engine and packages fit together</span><span aria-hidden="true">→</span></a>
-      <a class="home-doc" href="http-api.html"><strong>HTTP API</strong><span>Chat, Responses, tools and embeddings</span><span aria-hidden="true">→</span></a>
-      <a class="home-doc" href="models.html"><strong>Model capabilities</strong><span>Downloads, modalities and validation scope</span><span aria-hidden="true">→</span></a>
-      <a class="home-doc" href="api-reference.html"><strong>API reference</strong><span>Flags, endpoints and configuration</span><span aria-hidden="true">→</span></a>
-    </div>
-  </section>
-
-  <div class="content-footer">
-    <span>TensorSharp documentation</span>
-    <a href="overview.html">Next: Overview &amp; Architecture →</a>
-  </div>
-
-  <section aria-labelledby="books">
-    <h2 id="books">Learn with the book</h2>
-    <p>Follow Qwen inference and agentic runtimes through the TensorSharp and TensorAgent source with Zhongkai Fu’s companion book.</p>
-    <div class="books-grid">
-      <article class="book-card" aria-labelledby="book-B0HJQ4VQ31-title">
-        <a class="book-cover-link" href="https://www.amazon.com/dp/B0HJQ4VQ31" target="_blank" rel="noopener">
-          <img class="book-cover" src="assets/building-llm-inference-engines-cover.jpg" alt="Cover of Building LLM Inference Engines and Agentic Runtimes from Scratch: Qwen Dense and MoE Models with TensorSharp and TensorAgent by Zhongkai Fu" width="1000" height="1329" loading="lazy">
-        </a>
-        <div class="book-card-copy">
-          <p class="book-kicker">Qwen · Inference &amp; agents</p>
-          <h3 id="book-B0HJQ4VQ31-title">Building LLM Inference Engines and Agentic Runtimes from Scratch</h3>
-          <p class="book-subtitle">Qwen Dense and MoE Models with TensorSharp and TensorAgent</p>
-          <p>Follow a C# implementation from tensors and tokenization to Qwen dense and MoE inference, then to agent tools, skills, code execution, and sandbox boundaries. TensorSharp and TensorAgent connect the design to GPU optimization, multimodal input, and desktop and mobile deployment.</p>
-          <div class="btn-row">
-            <a class="btn" href="https://www.amazon.com/dp/B0HJQ4VQ31" target="_blank" rel="noopener">Buy on Amazon ↗</a>
-            <a class="btn secondary" href="book.html#building-inference-engines">Explore the book →</a>
-          </div>
-        </div>
-      </article>
-    </div>
-  </section>
-
-
 </main>
 </body>
 </html>

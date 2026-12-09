@@ -20,7 +20,7 @@
 
 桌面路径：从发布页选择 Mac Apple Silicon DMG 或 Windows x64 MSI，安装并打开，在 **☰ → 模型 → 下载 → 使用** 后发送消息。也有 PKG/ZIP；Windows 可能需要 WebView2。内置目录从 12 GB 系统内存起步，权重另下；较早发布可能没有桌面资产。具体包校验与限制见[桌面安装与首次聊天](tensoragent_desktop_zh-cn.md)。
 
-CLI/服务端也有 [自包含发布归档](https://github.com/zhongkaifu/TensorSharp/releases)，适用于 Windows/Linux x64 CPU/CUDA 和 macOS arm64。发布包对应自己的标签，不能据此假定包含当前源码的全部功能；下文命令是源码构建，不是对下载归档的验证。
+[正式版自包含归档](https://github.com/zhongkaifu/TensorSharp/releases/latest)支持 Windows/Linux x64（CPU/CUDA）、macOS arm64，以及专用于 NVIDIA DGX Spark（GB10）的 Linux arm64 CUDA。解压后运行 `TensorSharp.Cli` 或 `TensorSharp.Server.Host`（Windows 加 `.exe`）并附上 `--help`。下文的源码示例中，直接用上述可执行文件取代 `dotnet run … --`，保留后面的模型与后端参数。正式版 v2026.12.07 自带 .NET 10，不需要独立安装 SDK；构建本分支则使用 [global.json](../global.json) 指定的 .NET 11 SDK。
 
 <a id="prerequisites"></a>
 <a id="install-and-first-run"></a>

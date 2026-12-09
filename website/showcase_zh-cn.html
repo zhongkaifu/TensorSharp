@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-cn">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TensorSharp 运行实录 — TensorSharp</title>
+  <meta name="description" content="TensorSharp 是开源的 .NET 本地推理引擎与智能体运行时，支持聊天、媒体编辑及 OpenAI 与 Ollama 兼容 API。">
+  <link rel="alternate" hreflang="en" href="showcase.html">
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>try{var t=localStorage.getItem('ts-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.classList.toggle('dark',t==='dark');}catch(e){}</script>
+  <script defer src="assets/search-index-zh.js"></script>
+  <script defer src="assets/app.js"></script>
+</head>
+<body data-page="showcase">
+<a class="skip" href="#content">跳到正文</a>
+<main class="content" id="content">
+  <div class="breadcrumb"><a href="docs_zh-cn.html">文档索引</a> › TensorSharp 运行实录</div>
+  <section aria-labelledby="showcase">
+    <h1 id="showcase">TensorSharp 运行实录</h1>
+    <p>同一个引擎，四种用法，每张都是真实运行的原样截图。点击可查看原图。</p>
+    <div class="shots-grid">
+      <figure class="shot">
+        <a class="shot-media" href="assets/screenshots/tensorsharp-cli.png"><img src="assets/screenshots/tensorsharp-cli.png" alt="终端中的 TensorSharp.Cli：Gemma 4 E4B 在 Metal 上的交互式聊天，读取项目 README 并回答两个问题" width="1400" height="1645" loading="lazy"></a>
+        <figcaption>
+          <h3>TensorSharp.Cli</h3>
+          <p>在终端里运行模型、聊天与基准测试。</p>
+          <a href="cli_zh-cn.html">命令行 →</a>
+        </figcaption>
+      </figure>
+      <figure class="shot">
+        <a class="shot-media" href="assets/screenshots/tensorsharp-webui.png"><img src="assets/screenshots/tensorsharp-webui.png" alt="TensorSharp Web UI：Qwen3.8 27B 编写并运行 Python 脚本比较两种房贷，用表格和一句建议作答，并提供脚本与 CSV 下载" width="1760" height="1129" loading="lazy"></a>
+        <figcaption>
+          <h3>Web UI 聊天 · TensorSharp.Server.Host</h3>
+          <p>浏览器聊天，外加兼容 Ollama 与 OpenAI 的 API。</p>
+          <a href="server_zh-cn.html">服务器与 Web UI →</a>
+        </figcaption>
+      </figure>
+      <figure class="shot">
+        <a class="shot-media" href="assets/screenshots/tensoragent-iphone.png"><img src="assets/screenshots/tensoragent-iphone.png" alt="iPhone 模拟器中的 TensorAgent：Gemma 4 E2B 在应用内置的 Python 中运行脚本，把食谱从 4 人份换算为 10 人份，并以表格作答" width="603" height="1311" loading="lazy"></a>
+        <figcaption>
+          <h3>面向 iPhone 的 TensorAgent</h3>
+          <p>本地聊天与代码工具，此处展示 iPhone 模拟器。</p>
+          <a href="agentic_zh-cn.html#ios">iOS 版 TensorAgent →</a>
+        </figcaption>
+      </figure>
+      <figure class="shot">
+        <a class="shot-media" href="assets/screenshots/tensoragent-mac.png"><img src="assets/screenshots/tensoragent-mac.png" alt="Mac 上的 TensorAgent：Qwen-Image 2.1 将 TensorSharp 横幅背景改为深蓝色星空并保留文字，结果下方提供比较原图和再次编辑按钮" width="3018" height="1900" loading="lazy"></a>
+        <figcaption>
+          <h3>桌面版 TensorAgent</h3>
+          <p>Qwen-Image 2.1 按指令编辑附加的图像；同一应用还支持文本聊天、文件、代码、浏览器技能与视频。</p>
+          <a href="agentic_zh-cn.html#desktop">Mac 与 Windows 上的 TensorAgent →</a>
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+</main>
+</body>
+</html>

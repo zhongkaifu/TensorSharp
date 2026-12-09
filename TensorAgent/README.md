@@ -54,7 +54,7 @@ Knowledge, response steering, LTX 2.5 and native skill discovery describe curren
 source after the `v2026.10.10` tag; use a source build or a package that contains
 those changes.
 
-**Model and validation scope.** The 41 catalog entries start at the 12 GB system
+**Model and validation scope.** The catalog starts at the 12 GB system
 RAM tier, with larger models requiring higher tiers. Qwen3.8 Flash Next has an
 experimental UD-IQ1_M entry from 32 GB and a UD-Q2_K_XL entry from 48 GB,
 both with SSD-backed weights and optional vision and draft companions. LTX 2.5
@@ -91,14 +91,11 @@ followed by the release version and platform:
 
 Desktop packages carry their .NET runtime and native engine. Windows WebView2 is
 a separate prerequisite; Python/Node are optional system tools for skills, rather
-than bundled desktop interpreters. Earlier Mac packages used ad hoc signing without
-Apple notarization, which can produce the “Apple could not verify TensorAgent is free
-of malware” launch warning. The updated Mac release pipeline requires Developer ID
-signing and notarization; a corrected download still needs a successful release run
-with the maintainer's Apple credentials. Existing downloads remain unchanged.
-Windows installers are unsigned. See the [installation guide](../docs/tensoragent_desktop.md#2-install-and-open)
-for verification and the per-app macOS opening procedure. Old release pages may
-contain only CLI/server archives; workflow changes do not add Desktop files to past releases.
+than bundled desktop interpreters. The [v2026.12.07 Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/tensoragent-desktop-2026.12.07-osx-arm64.dmg) is Developer ID signed, Apple-notarized and
+stapled; older builds may be ad hoc signed and are covered in the [installation
+guide](../docs/tensoragent_desktop.md#2-install-and-open). Windows installers
+remain unsigned. Stable packages include the .NET 10 runtime; the .NET 11
+source migration is not in this release.
 
 After opening the app, choose **☰ → Models → Download → Use**, wait for loading,
 and type your first message. Model weights are separate downloads, and catalog
@@ -1306,9 +1303,13 @@ skipped, never as passed.
   `/usr/bin:/bin:/usr/sbin:/sbin`, where Homebrew's `node`, `npm` and `python3.13` are not.
   At startup the app asks the login shell for its PATH and puts it first
   (`DesktopEnvironment`).
-- **Mono, not CoreCLR.** .NET ships no CoreCLR for Mac Catalyst, so the app's managed code
-  runs on Mono, as the phone's does. Release builds therefore use LLVM, which Mac Catalyst
-  does not get by default (the csproj's `MtouchUseLlvm` explains the measurement).
+- **Runtime differs by release.** Stable v2026.12.07 and the Apple measurements
+  below were built on .NET 10 / Mono; the historical LLVM and CoreCLR
+  comparisons describe those builds. The .NET 11 source uses
+  [CoreCLR by default on Apple MAUI targets](https://learn.microsoft.com/en-us/dotnet/maui/deployment/runtimes-compilation?view=net-maui-11.0).
+  A Mac Catalyst debug build does not establish performance or validate a signed
+  iPhone Release build and its **Ask TensorAgent** share extension. The iOS
+  extension's earlier device workaround is not evidence of current Release behavior.
 
 ### On Windows
 

@@ -31,7 +31,7 @@
 
 <p>桌面路径：从发布页选择 Mac Apple Silicon DMG 或 Windows x64 MSI，安装并打开，在 <strong>☰ → 模型 → 下载 → 使用</strong> 后发送消息。也有 PKG/ZIP；Windows 可能需要 WebView2。内置目录从 12 GB 系统内存起步，权重另下；较早发布可能没有桌面资产。具体包校验与限制见<a href="tensoragent_zh-cn.html">桌面安装与首次聊天</a>。</p>
 
-<p>CLI/服务端也有 <a href="https://github.com/zhongkaifu/TensorSharp/releases">自包含发布归档</a>，适用于 Windows/Linux x64 CPU/CUDA 和 macOS arm64。发布包对应自己的标签，不能据此假定包含当前源码的全部功能；下文命令是源码构建，不是对下载归档的验证。</p>
+<p><a href="https://github.com/zhongkaifu/TensorSharp/releases/latest">正式版 CLI / 服务端归档</a>支持 Windows/Linux x64（CPU/CUDA）、macOS arm64 和 NVIDIA DGX Spark（Linux arm64 CUDA/GB10）。解压后用 <code>TensorSharp.Cli</code>、<code>TensorSharp.Server.Host</code>（Windows 加 <code>.exe</code>）和 <code>--help</code> 查看选项。用相应的可执行文件代替下文的 <code>dotnet run … --</code>；保留后面的模型和后端参数。正式版 v2026.12.07 自带 .NET 10；此分支的源码构建需要 .NET 11 SDK。</p>
 
 <span id="install-and-first-run"></span><span id="安装与首次运行"></span><h2 id="prerequisites">2 · 安装并匹配平台</h2>
 

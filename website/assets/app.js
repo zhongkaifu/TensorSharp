@@ -6,6 +6,8 @@
   var NAV = [
     { group: { en: "Start", zh: "开始" }, items: [
       { page: "index",    label: { en: "Home", zh: "首页" } },
+      { page: "docs", label: { en: "Documentation Index", zh: "文档索引" } },
+      { page: "showcase", label: { en: "Showcase", zh: "实录展示" } },
       { page: "getting-started", label: { en: "Getting Started", zh: "快速开始" } },
       { page: "features", label: { en: "Features", zh: "功能特性" } },
     ]},

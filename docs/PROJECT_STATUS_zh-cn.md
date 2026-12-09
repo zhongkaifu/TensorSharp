@@ -1,12 +1,12 @@
 # TensorSharp 项目状态
 
-本页描述截至 2026-10-21 的当前源码。最新发布标签为 `v2026.11.29`，已作为 2026.11.29 版本发布到 NuGet.org。`v2026.10.11` 是首个包含知识集合与生成中引导的标签。LTX 2.5、EmbeddingGemma 2、Muse Spark 及其原生执行器、社区技能发现/安装与最新 MiniMax-H3 精度/性能改动晚于 `v2026.10.11`，2026.11.29 版本的包已包含这些改动。配置了打包流程不代表特定资源已发布或验证。
+**当前发布：**[v2026.12.07](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07) 提供自带 .NET 10 运行时的 CLI / Server 和桌面包（Mac 包已签名并公证），也提供 NVIDIA DGX Spark 的 GB10 归档。该标签的 ARM64 构建和打包检查已完成；不能据此宣称实机 GB10 推理通过。**当前源码：**此分支用 .NET 11 构建；发布包只包含各自标签中的功能。见[文档索引](README_zh-cn.md)。
 
 **Qwen4 支持更新（2026-12-04）：** [Qwen4-35B-A3B](models/qwen4_zh-cn.md) 通过 `qwen4exp` 共享解码运行时执行，包含 Qwen4 分词器/模板处理与合并投影加载。带 SHA-256 校验的 Metal UD-Q4_K_XL 和 CUDA UD-IQ4_XS 预设内嵌 NextN MTP（`--spec`），TensorAgent 提供 48 GB 目录条目。卡片区分已有 M5 Pro / RTX A5000 与 Mac 应用验证记录，以及尚未测量的后端、视频、多 GPU 和声明的 1M 上下文。本次文档更新没有重跑原生或完整模型验证；当前源码支持不代表特定发布资源已包含此功能。
 
 ## 当前方向
 
-TensorSharp 是面向 GGUF 模型的原生 .NET 10 推理引擎。当前源码包含 CLI、服务端/Web UI、兼容 HTTP API、AgentHost，以及 TensorAgent 应用（iOS/iPadOS，同一个项目还能构建 Mac 与 Windows 桌面版）。AgentHost 随 CLI 与服务端归档一同发布，也作为 `TensorSharp.AgentHost` NuGet 包发布。Release Binaries 工作流还会打包 Apple Silicon Mac（DMG / PKG / ZIP）与 Windows x64 CPU / CUDA（MSI / ZIP）的 TensorAgent 桌面版；历史发布可能没有桌面资源，iPhone / iPad 仍需源码构建。请看[桌面版下载、安装与首次聊天指南](tensoragent_desktop_zh-cn.md)。包与归档反映各自标签中的实现，不代表当前分支的全部功能。[发布说明](#发布说明兼容性与近期变化)区分当前新增功能与历史兼容性变化；配置了打包任务不等于某个版本的资源已经发布或验证。
+TensorSharp 是面向 GGUF 和部分 Safetensors 模型的原生 .NET 推理引擎与智能体运行时。当前源码包含 CLI、服务端/Web UI、兼容 HTTP API、AgentHost，以及 TensorAgent 应用（iOS/iPadOS，同一个项目还能构建 Mac 与 Windows 桌面版）。AgentHost 随 CLI 与服务端归档一同发布，也作为 `TensorSharp.AgentHost` NuGet 包发布。Release Binaries 工作流还会打包 Apple Silicon Mac（DMG / PKG / ZIP）与 Windows x64 CPU / CUDA（MSI / ZIP）的 TensorAgent 桌面版；历史发布可能没有桌面资源，iPhone / iPad 仍需源码构建。请看[桌面版下载、安装与首次聊天指南](tensoragent_desktop_zh-cn.md)。包与归档反映各自标签中的实现，不代表当前分支的全部功能。[发布说明](#发布说明兼容性与近期变化)区分当前新增功能与历史兼容性变化；配置了打包任务不等于某个版本的资源已经发布或验证。
 
 ### TensorAgent：在同一应用中聊天、执行任务与生成媒体
 

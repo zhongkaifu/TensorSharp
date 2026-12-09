@@ -31,7 +31,7 @@
 
 <p>Desktop path: choose the Mac Apple Silicon DMG or Windows x64 MSI on the release page, install and open it, then <strong>☰ → Models → Download → Use</strong> and send a message. PKG/ZIP alternatives exist; Windows may need WebView2. The built-in catalog starts at 12 GB system RAM and downloads weights separately. Older releases may lack desktop assets; <a href="tensoragent.html">Desktop install and first chat</a> covers package verification and limits.</p>
 
-<p>The CLI/server also have <a href="https://github.com/zhongkaifu/TensorSharp/releases">self-contained release archives</a> for Windows/Linux x64 CPU/CUDA and macOS arm64. Packages reflect their own tag, not every current-source feature. The commands below build source; they do not validate downloaded release archives.</p>
+<p><a href="https://github.com/zhongkaifu/TensorSharp/releases/latest">Stable CLI/server archives</a> cover Windows/Linux x64 (CPU/CUDA), macOS arm64, and NVIDIA DGX Spark (Linux arm64 CUDA/GB10). Extract the archive and run <code>TensorSharp.Cli</code> or <code>TensorSharp.Server.Host</code> (append <code>.exe</code> on Windows) with <code>--help</code>. Use that executable in place of <code>dotnet run … --</code> in the examples below and keep the model and backend arguments. Stable v2026.12.07 embeds .NET 10; this branch requires the .NET 11 SDK for source builds.</p>
 
 <span id="install-and-first-run"></span><h2 id="prerequisites">2 · Install and match your platform</h2>
 
