@@ -22,6 +22,7 @@
   "models.browser.collapseAll": "すべて折りたたむ",
   "models.browser.current": "選択中：{model}",
   "models.browser.showSelected": "選択中のモデルを表示",
+  "models.row.contexts": "モデルのコンテキスト：{native} トークン · 端末の既定値：{configured}",
   "models.row.requiredMemory": "メモリ {memory} GB",
   "models.row.inUse": "{model}  ·  使用中",
   "models.row.downloadSize": "ダウンロード {size} GB",

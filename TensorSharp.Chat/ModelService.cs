@@ -592,8 +592,8 @@ namespace TensorSharp.Server
         public int ContextTokens => _lifecycle.Model?.MaxContextLength ?? 0;
 
         /// <summary>
-        /// Context window declared by the loaded model artifact, or 0 when nothing is
-        /// loaded. This can be larger than <see cref="ContextTokens"/> when a host
+        /// Verified context window of the loaded checkpoint, or 0 when unknown.
+        /// Usually read from the GGUF, with targeted corrections for known exports. This can be larger than <see cref="ContextTokens"/> when a host
         /// applies a smaller runtime limit for memory safety.
         /// </summary>
         public int ModelContextTokens => _lifecycle.Model?.Config?.DeclaredContextLength ?? 0;

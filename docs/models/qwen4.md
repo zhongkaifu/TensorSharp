@@ -18,6 +18,9 @@ and video and generates text. The publisher describes about 35B main parameters,
 3.8B active parameters per token and 20.5B PLE n-gram parameters. Its declared
 context window is 1,048,576 tokens; this is model metadata, not a tested
 TensorSharp context length. See the [official configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json).
+TensorAgent now defaults to a **1,048,576-token logical window**, with at most
+**2,048** KV cells initially and growth on demand. Loading with that limit is not
+a benchmark of a request at the full 1M window.
 
 The primary recipe uses [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c)
 at revision `85a51187d937d87d799be9a10fa30732ee31432c`. Download both

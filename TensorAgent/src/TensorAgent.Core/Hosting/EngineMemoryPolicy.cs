@@ -5,46 +5,9 @@ using TensorAgent.Core.Settings;
 namespace TensorAgent.Core.Hosting;
 
 /// <summary>
-/// Hands the engine the memory budget a phone actually has, before a model loads.
-///
-/// <para>
-/// The catalog has always carried a per-entry <see cref="CatalogModel.ContextLength"/>
-/// and <see cref="CatalogModel.KvCacheDtype"/>, and until this existed neither reached
-/// the engine. The context length's only reader was the JSON payload the page renders;
-/// <see cref="AppSettings.ContextLength"/>, documented as "override of the catalog
-/// entry's context length", was read by nothing at all; and
-/// <c>KvCacheDtypeConfig.ConfigureFromEnvironment()</c> was called by TensorSharp.Server
-/// and TensorSharp.Cli but never by the MAUI head. So the engine fell back to the GGUF's
-/// own number, and for Qwen3.5 9B that is 262,144.
-/// </para>
-///
-/// <para>
-/// That is not a theoretical ceiling. Qwen3.5 9B spends 2 (K+V) x 8 attention layers x 4
-/// KV heads x 256 head dim x F16 = 32 KiB of KV per token, and on Metal it is charged
-/// TWICE: once for the host tensor (an anonymous mmap from GgmlMemoryPool) and once for
-/// the Metal side, which refuses the zero-copy wrap for read-write tensors and allocates
-/// its own buffer -- posix_memalign on iOS. 64 KiB per token against a jetsam budget of
-/// roughly two thirds of the device's RAM. MEASURED on this model, backend ggml_metal,
-/// with a 24,696-token prompt (a pasted document -- the ordinary case this is for):
-///   no MAX_CONTEXT: cache expanded to 32768 tokens, peak footprint 5,679 MB
-///   MAX_CONTEXT=8192:                                peak footprint   943 MB
-/// The first number is what killed TensorAgent on a 12 GB iPhone.
-/// </para>
-///
-/// <para>
-/// Setting MAX_CONTEXT also switches the engine from growing the cache on demand to
-/// reserving the whole window at load (ModelBase.ResolveInitialCacheAllocationLength
-/// skips its GPU cap when the context is explicit). That is the behaviour to want here:
-/// the reservation is bounded and paid once, instead of arriving as a geometric growth
-/// mid-conversation whose superseded blocks GgmlMemoryPool then retains. A budget that
-/// is wrong is discovered at load, where it can be reported, rather than as a kill.
-/// </para>
-///
-/// <para>
-/// A prompt longer than the window is not an error: ChatGenerationPipeline's
-/// TruncatePromptToContext trims history to fit and reports it, which is what a chat
-/// should do regardless of the device.
-/// </para>
+/// Configures the logical context window separately from the initial KV allocation.
+/// Standard decoder models can grow their cache on demand; native executors that
+/// size buffers from the full window retain the device defaults.
 /// </summary>
 public static class EngineMemoryPolicy
 {
@@ -142,38 +105,36 @@ public static class EngineMemoryPolicy
         return model.KvCacheDtype;
     }
 
-    /// <summary>
-    /// The context window <paramref name="model"/>'s entry gives a load on
-    /// <paramref name="device"/> when the user has not chosen one: the phone's measured
-    /// <see cref="CatalogModel.ContextLength"/>, or on a desktop the window the entry's tier
-    /// affords (<see cref="CatalogModel.DesktopContextLength"/>). <see cref="Apply"/> loads
-    /// with it and the catalog route reports it, so the two cannot disagree.
-    /// </summary>
+    /// <summary>Default logical window for a new load, not the initial KV allocation.</summary>
     public static int DefaultContextLength(CatalogModel model, DeviceClass device)
     {
         ArgumentNullException.ThrowIfNull(model);
-        return device == DeviceClass.Desktop ? model.DesktopContextLength : model.ContextLength;
+        // GLM and DeepSeek native executors size long-lived storage from the
+        // configured window. They cannot assume the full checkpoint window fits
+        // merely because a standard decoder can grow its buffers lazily.
+        if (UsesGrowableContext(model) && model.DeclaredContextLength is int declared)
+            return declared;
+        return DeviceContextBudget(model, device);
     }
 
-    /// <summary>
-    /// Apply <paramref name="model"/>'s budget for the load that is about to happen.
-    /// Returns the context length handed to the engine, or 0 when the entry does not
-    /// state one (the diffusion entries, which hold no KV cache) and the GGUF's own
-    /// value is left alone.
-    /// </summary>
+    private static int DeviceContextBudget(CatalogModel model, DeviceClass device) =>
+        device == DeviceClass.Desktop ? model.DesktopContextLength : model.ContextLength;
+
+    private static bool UsesGrowableContext(CatalogModel model) =>
+        model.ContextLength > 0 && model.Family is
+            CatalogFamily.Qwen4 or CatalogFamily.Qwen35 or CatalogFamily.Qwen36 or CatalogFamily.Qwen38
+            or CatalogFamily.Qwen38FlashNext or CatalogFamily.Gemma4 or CatalogFamily.DiffusionGemma
+            or CatalogFamily.GptOss or CatalogFamily.Bonsai or CatalogFamily.MuseGlimmer
+            or CatalogFamily.Nemotron or CatalogFamily.Mistral3 or CatalogFamily.HunyuanDense
+            or CatalogFamily.Lfm3;
+
+    /// <summary>Apply the context and the independent KV memory policy before model construction.</summary>
     public static int Apply(CatalogModel model, AppSettings? settings, DeviceClass device = DeviceClass.Phone)
     {
         ArgumentNullException.ThrowIfNull(model);
 
-        // The user's override wins where they set one; otherwise the catalog entry,
-        // which is written per model against the device tier that is offered it: the
-        // phone's measured window, or on a desktop the window the entry's tier affords
-        // (CatalogModel.DesktopContextLength) -- the phone's 8,192 left a desktop chat
-        // ~1k tokens beside TensorAgent's ~7.2k-token shared prompt, and every follow-up
-        // compacted the conversation away. A LeanCaches entry's caches still start at
-        // 2,048 tokens and grow, so the larger ceiling costs nothing until it is used.
         int context = settings?.ContextLength is int chosen && chosen > 0
-            ? chosen
+            ? Math.Min(chosen, model.DeclaredContextLength ?? chosen)
             : DefaultContextLength(model, device);
 
         if (context > 0)
@@ -194,15 +155,16 @@ public static class EngineMemoryPolicy
         // What the engine may keep besides the cache in use, and how much it commits
         // ahead of a request. Read by the engine on every step and by the model at
         // construction, so setting them here -- before the load, on every load -- is
-        // enough. See the summary on the constants for the numbers. A desktop host
-        // clears them instead, so the engine's defaults apply and a phone budget set
-        // earlier in the same process cannot outlive it.
-        // The phone's budget, on a phone or for an entry too large to afford the desktop's.
-        bool phone = device == DeviceClass.Phone || model.LeanCaches;
-        Environment.SetEnvironmentVariable(KvInitialTokensVariable, phone ? KvInitialTokens.ToString() : null);
-        Environment.SetEnvironmentVariable(KvGenerationReserveMaxVariable, phone ? KvGenerationReserveMax.ToString() : null);
-        Environment.SetEnvironmentVariable(KvHolderPoolMaxVariable, phone ? KvHolderPoolMax.ToString() : null);
-        Environment.SetEnvironmentVariable(RetainedFusedCacheMaxVariable, phone ? RetainedFusedCacheMax.ToString() : null);
+        // enough. Clear them on loads that use the ordinary desktop memory budget so
+        // a previous model's lean policy cannot outlive it.
+        // Standard decoders would otherwise interpret explicit MAX_CONTEXT as an
+        // instruction to allocate the entire window at load, even on desktop.
+        bool lean = device == DeviceClass.Phone || model.LeanCaches
+            || (UsesGrowableContext(model) && context > DeviceContextBudget(model, device));
+        Environment.SetEnvironmentVariable(KvInitialTokensVariable, lean ? KvInitialTokens.ToString() : null);
+        Environment.SetEnvironmentVariable(KvGenerationReserveMaxVariable, lean ? KvGenerationReserveMax.ToString() : null);
+        Environment.SetEnvironmentVariable(KvHolderPoolMaxVariable, lean ? KvHolderPoolMax.ToString() : null);
+        Environment.SetEnvironmentVariable(RetainedFusedCacheMaxVariable, lean ? RetainedFusedCacheMax.ToString() : null);
 
         Console.WriteLine(
             $"TensorAgent: engine budget for {model.Id} -- context {(context > 0 ? context.ToString() : "from GGUF")}, " +
@@ -210,7 +172,7 @@ public static class EngineMemoryPolicy
             + (string.Equals(dtype, model.KvCacheDtype, StringComparison.OrdinalIgnoreCase)
                 ? string.Empty
                 : $" (setting; this entry asks for {model.KvCacheDtype})")
-            + (phone
+            + (lean
                 ? $"; caches start at {KvInitialTokens} tokens, pre-reserve at most {KvGenerationReserveMax} of reply, "
                   + $"{RetainedFusedCacheMax} finished conversation kept, {KvHolderPoolMax} parked"
                 : "; desktop budget: the engine's defaults size the caches and what is kept for reuse"));

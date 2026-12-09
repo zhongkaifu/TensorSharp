@@ -364,7 +364,7 @@ public sealed class ModelsPage : ContentPage
         {
             _rows.Add(new ModelRow(
                 model, _app.Models, selected, deviceGB, _app.Downloads.StatusOf(model.Id),
-                loadedModel, visionReady, _app.CatalogDraftHeadAttached));
+                loadedModel, visionReady, _app.CatalogDraftHeadAttached, _app.Paths.DeviceClass));
         }
         if (_loadingModelId is not null)
             _rows.FirstOrDefault(r => r.Model.Id == _loadingModelId)?.BeginLoading();
@@ -971,11 +971,12 @@ public sealed class ModelRow : BindableObject
     public ModelRow(
         CatalogModel model, ModelStore store, string? selectedId, int deviceMemoryGB,
         ModelDownloadStatus? download = null, string? loadedModelName = null,
-        bool loadedVisionReady = false, bool loadedDraftReady = false)
+        bool loadedVisionReady = false, bool loadedDraftReady = false, DeviceClass device = DeviceClass.Phone)
     {
         Model = model;
         Runnable = model.IsAvailable && model.MinDeviceMemoryGB <= deviceMemoryGB;
         DeviceMemoryGB = deviceMemoryGB;
+        DefaultContextLength = EngineMemoryPolicy.DefaultContextLength(model, device);
         RefreshInstallState(store);
         IsSelected = model.IsAvailable && string.Equals(model.Id, selectedId, StringComparison.Ordinal);
         VisionActivationRequired = IsSelected
@@ -1044,6 +1045,7 @@ public sealed class ModelRow : BindableObject
     public bool Runnable { get; }
 
     public int DeviceMemoryGB { get; }
+    private int DefaultContextLength { get; }
     public bool IsInstalled { get; private set; }
     public bool IsSelected { get; }
     /// <summary>Weights can answer text, but this advertised image model lacks its optional projector.</summary>
@@ -1075,6 +1077,10 @@ public sealed class ModelRow : BindableObject
         + (Model.Kind == CatalogArchitectureKind.MixtureOfExperts ? " · " + Loc.T("models.row.mixtureOfExperts") : string.Empty)
         + "\n" + Reads
         + (Model.SupportsThinking ? " · " + Loc.T("models.row.thinks") : string.Empty)
+        + (Model.DeclaredContextLength is int native && DefaultContextLength > 0
+            ? "\n" + Loc.T("models.row.contexts", ("native", native.ToString("N0")),
+                ("configured", DefaultContextLength.ToString("N0")))
+            : string.Empty)
         + (string.IsNullOrWhiteSpace(Model.Notes) ? string.Empty
             : "\n" + (Model.Experimental ? Loc.T("models.row.experimental", ("notes", Model.Notes)) : Model.Notes));
 

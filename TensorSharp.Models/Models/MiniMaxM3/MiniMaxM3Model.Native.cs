@@ -115,7 +115,7 @@ public partial class MiniMaxM3Model : IBatchedPagedModel, ISoloPrefillBudgetMode
         int nThreads = ParseEnvInt("TS_MINIMAX_M3_THREADS", 0);
         int cpuMoe = ResolveCpuMoeLayers(Config.NumLayers, _denseLead, Environment.GetEnvironmentVariable("TS_MINIMAX_M3_CPU_MOE"));
         int maxContext = ResolveConfiguredContextLength();
-        bool hardLimit = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MAX_CONTEXT"));
+        bool hardLimit = ReadConfiguredContextOverride().HasValue;
 
         IntPtr handle;
         try

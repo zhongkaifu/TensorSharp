@@ -8,6 +8,28 @@ namespace TensorAgent.Tests;
 public sealed class CatalogTests
 {
     [Fact]
+    public void KnownModelWindowsAreNotTheDeviceDefaults()
+    {
+        foreach (CatalogModel model in ModelCatalog.BuiltIn.Where(m => m.ContextLength > 0))
+        {
+            Assert.True(model.DeclaredContextLength >= model.DesktopContextLength,
+                $"{model.Id}: verified model context must cover the device window.");
+        }
+
+        Assert.Equal(1_048_576, ModelCatalog.Find("qwen4-35b-a3b-q4kxl")!.DeclaredContextLength);
+        Assert.Equal(262_144, ModelCatalog.Find("qwen3.8-flash-next-q2kxl")!.DeclaredContextLength);
+        Assert.Equal(131_072, ModelCatalog.Find("gemma-4-e4b-iq4xs")!.DeclaredContextLength);
+        Assert.Equal(262_144, ModelCatalog.Find("gemma-4-26b-a4b-qat-q4kxl")!.DeclaredContextLength);
+        Assert.Equal(131_072, ModelCatalog.Find("nemotron-h-8b-q4km")!.DeclaredContextLength);
+        Assert.Equal(131_072, ModelCatalog.Find("nemotron-h-47b-q4km")!.DeclaredContextLength);
+        Assert.Equal(262_144, ModelCatalog.Find("nemotron-3-nano-omni-30b-a3b-q4kxl")!.DeclaredContextLength);
+        Assert.Equal(1_048_576, ModelCatalog.Find("nemotron-3.5-lightning-30b-a3b-mxfp4")!.DeclaredContextLength);
+        Assert.Equal(1_048_576, ModelCatalog.Find("glm-5.3-flash-q2kxl")!.DeclaredContextLength);
+        Assert.Equal(128_000, ModelCatalog.Find("lfm3-omni-2b-q4km")!.DeclaredContextLength);
+        Assert.Null(ModelCatalog.Find("qwen-image-2.1-q4km")!.DeclaredContextLength);
+    }
+
+    [Fact]
     public void BuiltInContainsExactlyTheApprovedModelIds()
     {
         string[] expected =

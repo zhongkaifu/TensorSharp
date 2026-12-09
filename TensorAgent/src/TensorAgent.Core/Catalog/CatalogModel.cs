@@ -165,10 +165,14 @@ public sealed record CatalogModel
     /// The tier allows for resident weights, KV cache, optional companions and compute
     /// buffers; accelerator placement and disk paging depend on the backend and device.</summary>
     public required int MinDeviceMemoryGB { get; init; }
-    /// <summary>Context length the app configures (MAX_CONTEXT); bounds the KV cache. The
-    /// phone's window, measured against its jetsam budget; a desktop is given
-    /// <see cref="DesktopContextLength"/>.</summary>
+    /// <summary>Phone context budget for executors that reserve storage up front.
+    /// Also a reference for choosing a lean allocation policy. This is not the model's native limit
+    /// or the default for growable decoders; see <see cref="Hosting.EngineMemoryPolicy"/>.</summary>
     public required int ContextLength { get; init; }
+
+    /// <summary>Verified model window (input plus output), independent of device defaults.
+    /// Null for non-chat generation or entries without verified metadata.</summary>
+    public int? DeclaredContextLength { get; init; }
 
     /// <summary>
     /// Bytes of K/V cache one token of context costs at F16 -- the widest precision the
@@ -197,7 +201,7 @@ public sealed record CatalogModel
     private const double DesktopSystemReserveBytes = 5e9;
 
     /// <summary>
-    /// The context a desktop gives this entry: <see cref="DesktopChatContextTarget"/>, or
+    /// The context a desktop can budget for eager allocations: <see cref="DesktopChatContextTarget"/>, or
     /// the largest multiple of 4,096 below it that the entry's tier can afford, and never
     /// less than <see cref="ContextLength"/>.
     ///

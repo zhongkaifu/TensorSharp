@@ -22,6 +22,7 @@
   "models.browser.collapseAll": "Contraer todo",
   "models.browser.current": "Seleccionado: {model}",
   "models.browser.showSelected": "Mostrar modelo seleccionado",
+  "models.row.contexts": "Contexto del modelo: {native} tokens · predeterminado en este dispositivo: {configured}",
   "models.row.requiredMemory": "{memory} GB de RAM",
   "models.row.inUse": "{model}  ·  en uso",
   "models.row.downloadSize": "{size} GB de descarga",

@@ -1252,10 +1252,10 @@
     // model; with another model loaded they would send it to that one instead.
     if (state.model && !makesImages()) retireImageRedo();
     state.contextTokens = (d && d.contextTokens) || 0;
-    // New hosts report the GGUF's own window separately from the effective
-    // runtime/KV-cache limit. Fall back for compatibility with an older host.
+    // Older hosts did not report the artifact limit. Their active window is
+    // still usable, but must not be presented as a model capability.
     state.modelContextTokens = d && typeof d.modelContextTokens === 'number'
-      ? d.modelContextTokens : state.contextTokens;
+      ? d.modelContextTokens : 0;
     state.maxTokens = (d && d.defaultMaxTokens) || 2048;
     // What a video model can be given besides its description. The host reports it
     // for a video model and null for every other one.
@@ -1374,6 +1374,7 @@
     return String(file).replace(/\.gguf$/i, '').replace(/-(it|instruct)\b/i, '').replace(/[-_]/g, ' ');
   }
   function shortTokens(tokens) {
+    if (tokens >= 1048576 && tokens % 1048576 === 0) return (tokens / 1048576) + 'M';
     return tokens >= 1024 && tokens % 1024 === 0 ? (tokens / 1024) + 'K' : String(tokens);
   }
 

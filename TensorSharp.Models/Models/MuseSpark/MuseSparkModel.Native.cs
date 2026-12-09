@@ -171,7 +171,7 @@ public partial class MuseSparkModel : ISoloPrefillBudgetModel
             string.Equals(auto, "auto", StringComparison.OrdinalIgnoreCase))
             cpuMoe = -1;
         int maxContext = ResolveConfiguredContextLength();
-        bool hardLimit = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MAX_CONTEXT"));
+        bool hardLimit = ReadConfiguredContextOverride().HasValue;
         ForwardNativeOptions();
 
         IntPtr handle = GgmlMuseSparkNative.LoadModel(ggufPath, requested, maxContext, nUbatch, nThreads, cpuMoe,

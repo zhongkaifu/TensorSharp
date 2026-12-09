@@ -784,10 +784,7 @@ namespace TensorSharp.Models
 
         protected int ResolveConfiguredContextLength(int fallback = 4096)
         {
-            int? explicitOverride = null;
-            string ctxEnv = Environment.GetEnvironmentVariable("MAX_CONTEXT");
-            if (!string.IsNullOrWhiteSpace(ctxEnv) && int.TryParse(ctxEnv, out int envCtx) && envCtx > 0)
-                explicitOverride = envCtx;
+            int? explicitOverride = ReadConfiguredContextOverride();
 
             string architecture = MetadataArchitecture
                 ?? Config?.Architecture
@@ -800,19 +797,21 @@ namespace TensorSharp.Models
             // serves a smaller window. MaxContextLength is the effective runtime
             // bound; Config.DeclaredContextLength is reporting metadata and must not
             // be used for allocation or prompt budgeting.
+            bool declared = modelSource != "fallback"
+                && !modelSource.EndsWith(".rope.scaling.original_context_length", StringComparison.Ordinal);
             if (Config != null)
-                Config.DeclaredContextLength = modelSource == "fallback" ? 0 : modelContextLength;
+                Config.DeclaredContextLength = declared ? modelContextLength : 0;
 
             int resolved = explicitOverride ?? modelContextLength;
 
             if (explicitOverride.HasValue)
                 Console.WriteLine(
                     $"Context length: using MAX_CONTEXT={resolved}; model declares "
-                    + (modelSource == "fallback"
-                        ? "no context metadata."
-                        : $"{modelSource}={modelContextLength}."));
+                    + (declared ? $"{modelSource}={modelContextLength}." : "no full-context metadata."));
             else if (modelSource == "fallback")
                 Console.WriteLine($"Context length: metadata missing, falling back to {resolved} tokens.");
+            else if (!declared)
+                Console.WriteLine($"Context length: GGUF has no full-context metadata; using RoPE baseline {modelSource}={resolved}.");
             else
                 Console.WriteLine($"Context length: using GGUF metadata {modelSource}={resolved}.");
 
@@ -960,11 +959,7 @@ namespace TensorSharp.Models
                 backend == BackendType.GgmlCuda ||
                 backend == BackendType.GgmlVulkan ||
                 backend == BackendType.GgmlMetal;
-            string maxContextOverride = Environment.GetEnvironmentVariable("MAX_CONTEXT");
-            bool hasValidExplicitContext =
-                !string.IsNullOrWhiteSpace(maxContextOverride) &&
-                int.TryParse(maxContextOverride, out int explicitContext) &&
-                explicitContext > 0;
+            bool hasValidExplicitContext = ReadConfiguredContextOverride().HasValue;
 
             // An explicit initial size beats both policies below. It exists for the
             // device where memory, not latency, is the limit: the phone sets MAX_CONTEXT
@@ -1140,6 +1135,12 @@ namespace TensorSharp.Models
                 InvalidateTensorDeviceCache(tensor);
         }
 
+        // Native loaders use the same predicate as the resolver when deciding
+        // whether the operator explicitly opted out of a device-safe default.
+        internal static int? ReadConfiguredContextOverride() =>
+            int.TryParse(Environment.GetEnvironmentVariable("MAX_CONTEXT"), out int context) && context > 0
+                ? context : null;
+
         internal static int ResolveConfiguredContextLength(
             string architecture,
             IReadOnlyDictionary<string, object> metadata,
@@ -1171,13 +1172,39 @@ namespace TensorSharp.Models
             {
                 if (TryGetPositiveInt(metadata, key, out int contextLength))
                 {
-                    source = key;
-                    return contextLength;
+                    int verified = CorrectKnownCheckpointContextLength(architecture, metadata, contextLength);
+                    source = verified == contextLength ? key : key + " (corrected for this checkpoint)";
+                    return verified;
                 }
             }
 
             source = "fallback";
             return fallback;
+        }
+
+        // Some GGUF exports carry their architecture's 1M default instead of these
+        // specific NVIDIA checkpoints' published limits. Do not cap the architecture:
+        // e.g. Nemotron 3.5 Lightning legitimately declares and supports 1M.
+        private static int CorrectKnownCheckpointContextLength(string architecture,
+            IReadOnlyDictionary<string, object> metadata, int contextLength)
+        {
+            if (contextLength != 1_048_576 || architecture is not ("nemotron_h" or "nemotron_h_moe") ||
+                !metadata.TryGetValue("general.name", out object name) || name is not string modelName ||
+                !metadata.TryGetValue("general.basename", out object basename) || basename is not string modelBaseName ||
+                !TryGetPositiveInt(metadata, $"{architecture}.block_count", out int layers) ||
+                !TryGetPositiveInt(metadata, $"{architecture}.embedding_length", out int embedding))
+                return contextLength;
+
+            // Specs: nvidia/Nemotron-H-{8B,47B}-Reasoning-128K config.json and
+            // nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16 config.json (llm_config).
+            return (architecture, modelName, modelBaseName, layers, embedding) switch
+            {
+                ("nemotron_h", "Nemotron H 8B Reasoning 128K", "Nemotron-H", 52, 4096) => 131_072,
+                ("nemotron_h", "Nemotron H 47B Reasoning 128K", "Nemotron-H", 98, 8192) => 131_072,
+                ("nemotron_h_moe", "Nvidia-Nemotron-3-Nano-Omni-30B-A3B-Reasoning",
+                    "Nvidia-Nemotron-3-Nano-Omni-30B-A3B-Reasoning", 52, 2688) => 262_144,
+                _ => contextLength,
+            };
         }
 
         private static IEnumerable<string> GetContextLengthMetadataKeys(string architecture)
@@ -1191,7 +1218,6 @@ namespace TensorSharp.Models
                 yield return $"{architecture}.sequence_length";
                 yield return $"{architecture}.seq_length";
                 yield return $"{architecture}.n_ctx";
-                yield return $"{architecture}.rope.scaling.original_context_length";
             }
 
             yield return "context_length";
@@ -1200,6 +1226,11 @@ namespace TensorSharp.Models
             yield return "sequence_length";
             yield return "seq_length";
             yield return "n_ctx";
+
+            // The pre-scaling RoPE baseline is only a last-resort runtime fallback:
+            // it must never shadow an exporter's generic full context field.
+            if (!string.IsNullOrWhiteSpace(architecture))
+                yield return $"{architecture}.rope.scaling.original_context_length";
         }
 
         private static bool TryGetPositiveInt(IReadOnlyDictionary<string, object> metadata, string key, out int value)
@@ -1215,7 +1246,7 @@ namespace TensorSharp.Models
                     case int i when i > 0:
                         value = i;
                         return true;
-                    case uint ui when ui > 0:
+                    case uint ui when ui > 0 && ui <= int.MaxValue:
                         value = (int)ui;
                         return true;
                     case long l when l > 0 && l <= int.MaxValue:
