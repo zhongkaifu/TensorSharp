@@ -18,6 +18,23 @@ for name in ("package-gb10.sh", "verify-gb10-release.sh"):
 dockerfile = dockerfile_bytes.decode("utf-8")
 early, native_build, after = dockerfile.partition("RUN bash TensorSharp.GGML.Native/build-linux.sh")
 assert native_build and "COPY --from=source / ." in after
+# A clean Ubuntu builder must have a CA bundle before NVIDIA's APT source is
+# enabled. Fail at index refresh instead of masking a fetch problem as a missing
+# pinned package.
+bootstrap, keyring, cuda_install = early.partition("RUN dpkg -i /tmp/cuda-keyring.deb")
+assert keyring, "missing NVIDIA APT bootstrap"
+assert re.search(
+    r"(?m)^RUN apt-get update --error-on=any[^\n]*\n"
+    r"\s*&& apt-get install -y --no-install-recommends ca-certificates\b",
+    bootstrap,
+), "install the CA bundle from Ubuntu before enabling the NVIDIA HTTPS source"
+assert re.match(
+    r"[^\n]*\n\s*&& apt-get update --error-on=any[^\n]*\n"
+    r"\s*&& apt-get install",
+    cuda_install,
+), "refresh NVIDIA indexes strictly before resolving pinned CUDA packages"
+print("PASS: CA bootstrap precedes the strict NVIDIA APT refresh")
+
 qsa_source = (ROOT / "TensorSharp.GGML.Native/tsg_cuda_qsa_keys.cu").read_text(encoding="utf-8")
 shared_headers = sorted(set(re.findall(
     r'^\s*#\s*include\s*"\.\./(TensorSharp\.Backends\.Cuda/[^"]+)"',
