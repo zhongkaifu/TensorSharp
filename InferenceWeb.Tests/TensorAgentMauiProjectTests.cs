@@ -408,6 +408,20 @@ public class TensorAgentMauiProjectTests
     }
 
     [Fact]
+    public void SimulatorCoreClrSignsLooseLibrariesBeforeTheSdkSealsTheApp()
+    {
+        XElement target = Csproj.Descendants("Target")
+            .Single(e => (string?)e.Attribute("Name") == "TensorAgentSignSimulatorRuntimeLibraries");
+        Assert.Equal("BeforeCodesign", (string?)target.Attribute("BeforeTargets"));
+        string condition = target.Attribute("Condition")!.Value;
+        Assert.Contains("'$(SdkIsSimulator)' == 'true'", condition, StringComparison.Ordinal);
+        Assert.Contains("'$(UseMonoRuntime)' == 'false'", condition, StringComparison.Ordinal);
+        Assert.Contains("'$(EnableCodeSigning)' != 'false'", condition, StringComparison.Ordinal);
+        Assert.Contains("'$(CodesignKey)' == '-'", condition, StringComparison.Ordinal);
+        Assert.Contains("/usr/bin/codesign --verify --strict", target.Descendants("Exec").Single().Attribute("Command")!.Value, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ShareExtension_MatchesTheContainingAppAndKeepsAMinimalDependencyGraph()
     {
         XDocument head = Csproj;

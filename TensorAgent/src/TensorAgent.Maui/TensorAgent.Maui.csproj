@@ -128,6 +128,22 @@
     <CodesignEntitlements Condition="'$(RuntimeIdentifier)' == 'ios-arm64' AND '$(TensorAgentShareExtension)' != 'true'">Platforms/iOS/Entitlements.plist</CodesignEntitlements>
   </PropertyGroup>
 
+  <!-- The .NET 11 simulator SDK can copy CoreCLR dylibs carrying stale Mach-O
+       signatures even when it signs the outer app. Re-sign only invalid loose
+       dylibs before the SDK seals the local simulator bundle. Device and
+       Mac Catalyst signing use their normal SDK paths. -->
+  <Target Name="TensorAgentSignSimulatorRuntimeLibraries"
+          BeforeTargets="BeforeCodesign"
+          Condition="'$(TensorAgentPlatform)' == 'ios' And '$(SdkIsSimulator)' == 'true'
+                     And '$(UseMonoRuntime)' == 'false' And '$(EnableCodeSigning)' != 'false'
+                     And ('$(CodesignKey)' == '' Or '$(CodesignKey)' == '-')">
+    <ItemGroup>
+      <_TensorAgentSimulatorRuntimeLib Include="$(AppBundleDir)/*.dylib" />
+    </ItemGroup>
+    <Exec Condition="'@(_TensorAgentSimulatorRuntimeLib)' != ''"
+          Command="/usr/bin/codesign --verify --strict &quot;%(_TensorAgentSimulatorRuntimeLib.FullPath)&quot; 2&gt;/dev/null || /usr/bin/codesign --force --sign - --timestamp=none &quot;%(_TensorAgentSimulatorRuntimeLib.FullPath)&quot;" />
+  </Target>
+
   <ItemGroup Condition="'$(TensorAgentShareExtension)' == 'true' And '$(TensorAgentPlatform)' == 'ios'">
     <CustomEntitlements Include="com.apple.security.application-groups"
                         Type="StringArray"
