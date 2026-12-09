@@ -22,6 +22,7 @@
   "models.browser.collapseAll": "Alle zuklappen",
   "models.browser.current": "Ausgewählt: {model}",
   "models.browser.showSelected": "Ausgewähltes Modell anzeigen",
+  "models.row.contexts": "Modellkontext: {native} Token · Gerätestandard: {configured}",
   "models.row.requiredMemory": "{memory} GB RAM",
   "models.row.inUse": "{model}  ·  in Verwendung",
   "models.row.downloadSize": "{size} GB Download",

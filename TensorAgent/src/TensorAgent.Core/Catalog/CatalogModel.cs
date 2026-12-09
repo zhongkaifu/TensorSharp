@@ -170,6 +170,10 @@ public sealed record CatalogModel
     /// <see cref="DesktopContextLength"/>.</summary>
     public required int ContextLength { get; init; }
 
+    /// <summary>Verified model window (input plus output), independent of device defaults.
+    /// Null for non-chat generation or entries without verified metadata.</summary>
+    public int? DeclaredContextLength { get; init; }
+
     /// <summary>
     /// Bytes of K/V cache one token of context costs at F16 -- the widest precision the
     /// Settings screen offers, so a user's choice can only make it cheaper -- counted from

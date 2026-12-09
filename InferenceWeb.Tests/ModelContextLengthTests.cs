@@ -39,19 +39,22 @@ public class ModelContextLengthTests
         Assert.Equal(32768, activeContext);
     }
 
-    [Fact]
-    public void ModelRetainsItsDeclaredContextWhileServingASmallerHostWindow()
+    [Theory]
+    [InlineData("qwen35", 262144)]
+    [InlineData("qwen4exp", 1048576)]
+    [InlineData("qwen4exp", 262144)]
+    public void ModelRetainsItsDeclaredContextWhileServingASmallerHostWindow(string architecture, int declared)
     {
         string path = Path.Combine(Path.GetTempPath(), $"context-probe-{Guid.NewGuid():N}.gguf");
         string previous = Environment.GetEnvironmentVariable("MAX_CONTEXT");
         try
         {
-            WriteContextGguf(path, "qwen35", 262144);
+            WriteContextGguf(path, architecture, (uint)declared);
             Environment.SetEnvironmentVariable("MAX_CONTEXT", "32768");
 
             using var model = new ContextProbeModel(path);
 
-            Assert.Equal(262144, model.Config.DeclaredContextLength);
+            Assert.Equal(declared, model.Config.DeclaredContextLength);
             Assert.Equal(32768, model.EffectiveContextLength);
         }
         finally
@@ -107,6 +110,73 @@ public class ModelContextLengthTests
 
         Assert.Equal(131072, resolved);
         Assert.Equal("gptoss.context_length", source);
+    }
+
+    [Theory]
+    [InlineData("context_length")]
+    [InlineData("max_position_embeddings")]
+    public void FullContextFromGenericMetadataWinsOverTheRopeBaseline(string fullContextKey)
+    {
+        var metadata = new Dictionary<string, object>
+        {
+            ["gptoss.rope.scaling.original_context_length"] = 4_096u,
+            [fullContextKey] = 131_072u,
+        };
+
+        Assert.Equal(131_072, ModelBase.ResolveModelContextLength("gptoss", metadata, 4096, out string source));
+        Assert.Equal(fullContextKey, source);
+    }
+
+    [Fact]
+    public void OutOfRangeUnsignedMetadataCannotMaskAValidFallbackField()
+    {
+        var metadata = new Dictionary<string, object>
+        {
+            ["qwen4exp.context_length"] = uint.MaxValue,
+            ["context_length"] = 262_144u,
+        };
+
+        Assert.Equal(262_144, ModelBase.ResolveModelContextLength("qwen4exp", metadata, 4096, out string source));
+        Assert.Equal("context_length", source);
+    }
+
+    [Theory]
+    [InlineData("nemotron_h", "Nemotron H 8B Reasoning 128K", "Nemotron-H", 52, 4096, 131072)]
+    [InlineData("nemotron_h", "Nemotron H 47B Reasoning 128K", "Nemotron-H", 98, 8192, 131072)]
+    [InlineData("nemotron_h_moe", "Nvidia-Nemotron-3-Nano-Omni-30B-A3B-Reasoning",
+        "Nvidia-Nemotron-3-Nano-Omni-30B-A3B-Reasoning", 52, 2688, 262144)]
+    [InlineData("nemotron_h_moe", "Nvidia-Nemotron-3.5-Lightning-30B-A3B",
+        "Nvidia-Nemotron-3.5-Lightning-30B-A3B", 53, 2688, 1048576)]
+    [InlineData("nemotron_h", "Nemotron H 8B Reasoning 128K", "Nemotron-H", 53, 4096, 1048576)]
+    public void KnownBadExportsAreCorrectedByCheckpointNotArchitecture(
+        string architecture, string name, string baseName, int layers, int embedding, int expected)
+    {
+        var metadata = new Dictionary<string, object>
+        {
+            ["general.name"] = name,
+            ["general.basename"] = baseName,
+            [$"{architecture}.block_count"] = layers,
+            [$"{architecture}.embedding_length"] = embedding,
+            [$"{architecture}.context_length"] = 1_048_576u,
+        };
+
+        Assert.Equal(expected, ModelBase.ResolveModelContextLength(architecture, metadata, 4096, out _));
+        Assert.Equal(expected, ModelBase.ResolveConfiguredContextLength(architecture, metadata, 4096, null, out _));
+        Assert.Equal(32768, ModelBase.ResolveConfiguredContextLength(architecture, metadata, 4096, 32768, out _));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("oops", null)]
+    [InlineData("0", null)]
+    [InlineData("-1", null)]
+    [InlineData("2147483648", null)]
+    [InlineData("1048576", 1_048_576)]
+    public void OnlyAPositiveInRangeOverrideEnablesNativeHardLimit(string? value, int? expected)
+    {
+        using var scope = new EnvScope();
+        scope.Set("MAX_CONTEXT", value);
+        Assert.Equal(expected, ModelBase.ReadConfiguredContextOverride());
     }
 
     [Fact]

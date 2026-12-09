@@ -54,6 +54,7 @@ public static partial class ModelCatalog
         WeightsPagedFromDiskBytes = Qwen4NgramTableBytes,
         // Only the ten sparse-attention layers grow with the context: 10 x 2 x 256 x 2 x 2 bytes a token at f16.
         ContextLength = 32768,
+        DeclaredContextLength = 1_048_576,
         KvBytesPerToken = 10 * 2 * 256 * 2 * 2,
         // f16, the cache the server measurements used. The app's own setting wins over it (q4_0 by default, which the
         // app validation above ran on: the runtime reads block-quantized K/V in every qwen4exp layer, QSA included).

@@ -22,6 +22,7 @@
   "models.browser.collapseAll": "Collapse all",
   "models.browser.current": "Selected: {model}",
   "models.browser.showSelected": "Show selected model",
+  "models.row.contexts": "Model context {native} tokens · device default {configured}",
   "models.row.requiredMemory": "{memory} GB RAM",
   "models.row.inUse": "{model}  ·  in use",
   "models.row.downloadSize": "{size} GB download",

@@ -22,6 +22,7 @@
   "models.browser.collapseAll": "Tout réduire",
   "models.browser.current": "Sélectionné : {model}",
   "models.browser.showSelected": "Afficher le modèle sélectionné",
+  "models.row.contexts": "Contexte du modèle : {native} tokens · par défaut sur cet appareil : {configured}",
   "models.row.requiredMemory": "{memory} Go de RAM",
   "models.row.inUse": "{model}  ·  en cours d’utilisation",
   "models.row.downloadSize": "{size} Go à télécharger",

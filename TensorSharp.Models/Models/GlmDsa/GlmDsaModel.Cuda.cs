@@ -37,7 +37,7 @@ namespace TensorSharp.Models
         {
             // GLM-5.3-Flash advertises a 1M-token context; the MLA and indexer rows scale with it,
             // so keep a practical default unless MAX_CONTEXT names one.
-            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MAX_CONTEXT")))
+            if (!ReadConfiguredContextOverride().HasValue)
                 maxContext = Math.Min(maxContext, 65536);
             int nGpu = ResolveNativeGpuCount(1, layerSplitDegree);
             int nUbatch = ParseEnvInt("TS_GLM_UBATCH", 1024);

@@ -366,8 +366,22 @@ Embedding encoders are served through TensorSharp’s embedding API/configs, not
 as conversation models in TensorAgent. The catalog chooses representative quantizations
 for the supported model families, rather than listing every publisher’s quantization.
 
-Each chat entry also carries the context window the app loads it with (8,192 tokens for
-Gemma 4 E2B and E4B on a phone; other entries carry their own limits). On a Mac or PC an
+Each chat entry separates the **model context** (the checkpoint's combined input and
+output limit) from the **device default** used when TensorAgent loads it. The Models
+page labels both; the catalog API exposes `modelContextLength` and `defaultContextLength`
+(the legacy `contextLength` still means device default). For example, Qwen4-35B-A3B
+declares **1,048,576** tokens and loads at **32,768** by default. The Qwen3.8 Flash Next
+entries share its GGUF architecture identifier but declare **262,144**. The default
+is a memory policy, not a capability limit or a benchmark at the larger window.
+After loading, generation uses the active runtime limit, which can differ from both.
+On macOS an advanced override is `contextLength` in
+`~/Library/Application Support/TensorAgent/settings.json` (0 = use the device
+default; reload the app after editing). The reply output limit only sets how many new
+tokens may be generated. Do not automatically raise a local window to the model's
+maximum; long windows can require substantially more memory and prefill time.
+
+The device default is 8,192 tokens for Gemma 4 E2B and E4B on a phone.
+On a Mac or PC an
 entry below 32,768 tokens gets the largest window up to 32,768 that its memory tier
 affords, from its stated K/V bytes per token (`CatalogModel.DesktopContextLength`):
 32,768 for E2B, 16,384 for E4B, and at least 16,384 for every chat entry, which leaves room

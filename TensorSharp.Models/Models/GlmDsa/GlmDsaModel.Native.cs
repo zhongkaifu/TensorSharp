@@ -165,8 +165,7 @@ namespace TensorSharp.Models
             // the number, the loader treats it as a ceiling and caps it to what
             // the devices hold, rather than loading 200 GiB and only then failing
             // to allocate the first sequence slot.
-            bool ctxIsHardLimit = !string.IsNullOrWhiteSpace(
-                Environment.GetEnvironmentVariable("MAX_CONTEXT"));
+            bool ctxIsHardLimit = ReadConfiguredContextOverride().HasValue;
 
             IntPtr handle = IsDistributedGlm
                 ? LoadDistributedNative(ggufPath, backend, maxContext, nUbatch, nThreads)

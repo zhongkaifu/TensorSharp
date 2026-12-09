@@ -934,8 +934,9 @@ public static partial class WebUiRoutes
         // Null for an entry that asks nothing before it downloads; otherwise its terms and whether the user
         // has accepted their current revision.
         licenseTerms = DescribeTerms(model, store),
-        // The window a load on THIS device gets when the user has not chosen one: a
-        // desktop's is larger than the phone's (EngineMemoryPolicy.DefaultContextLength).
+        modelContextLength = model.DeclaredContextLength,
+        defaultContextLength = EngineMemoryPolicy.DefaultContextLength(model, device),
+        // Backward compatibility: the original field always meant the device default.
         contextLength = EngineMemoryPolicy.DefaultContextLength(model, device),
         modalities = model.Modalities.ToString(),
         kind = model.Kind.ToString(),

@@ -22,6 +22,7 @@
   "models.browser.collapseAll": "모두 접기",
   "models.browser.current": "선택됨: {model}",
   "models.browser.showSelected": "선택한 모델 보기",
+  "models.row.contexts": "모델 컨텍스트: {native} 토큰 · 기기 기본값: {configured}",
   "models.row.requiredMemory": "메모리 {memory} GB",
   "models.row.inUse": "{model}  ·  사용 중",
   "models.row.downloadSize": "다운로드 {size} GB",

@@ -135,8 +135,7 @@ namespace TensorSharp.Models
             int maxContext = ResolveConfiguredContextLength();
             // The GGUF advertises 1M context; cache rows scale with n_ctx, so keep a
             // practical default unless the operator asks for more via MAX_CONTEXT.
-            string ctxEnv = Environment.GetEnvironmentVariable("MAX_CONTEXT");
-            if (string.IsNullOrWhiteSpace(ctxEnv))
+            if (!ReadConfiguredContextOverride().HasValue)
                 maxContext = Math.Min(maxContext, 65536);
             _maxContextLength = maxContext;
 

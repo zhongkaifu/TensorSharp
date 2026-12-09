@@ -27,7 +27,7 @@
 
   // --max-tokens is the GENERATION cap, not the context window, and it also
   // sizes the up-front KV reservation (prompt + max_new_tokens). The context
-  // window cannot be set from a config file at all -- MAX_CONTEXT is env-only:
+  // window comes from MAX_CONTEXT (set in the environment or under "env" in a config):
   //   MAX_CONTEXT=131072 TensorSharp.Server.Host --config config/agent-qwen3.8-27b.json
   // Keep this in the 16k-32k range. Overshooting degrades before it fails: as
   // the ~40 GB Metal working set gets tight the OS purges wired buffers and
