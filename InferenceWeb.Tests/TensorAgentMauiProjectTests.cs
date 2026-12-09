@@ -508,6 +508,36 @@ public class TensorAgentMauiProjectTests
     }
 
     [Fact]
+    public void ShareExtension_BoundsSafariArchivesBeforeAllowListedDecoding()
+    {
+        string reader = File.ReadAllText(Path.Combine(ShareExtensionDir, "ShareItemReader.cs"));
+        string safari = reader[reader.IndexOf("private static Task<ShareItem?> ReadWebPageFileAsync",
+            StringComparison.Ordinal)..reader.IndexOf("private static ShareItem? ReadWebPage(NSObject?",
+            StringComparison.Ordinal)];
+        Assert.Contains("provider.LoadFileRepresentation(PropertyList,", safari, StringComparison.Ordinal);
+        int sizeCheck = safari.IndexOf("Length > MaxSafariPropertyListBytes", StringComparison.Ordinal);
+        int read = safari.IndexOf("NSData.FromFile(path)", StringComparison.Ordinal);
+        Assert.True(sizeCheck >= 0 && read > sizeCheck);
+        Assert.Contains("NSKeyedUnarchiver.GetUnarchivedObject(", safari, StringComparison.Ordinal);
+        Assert.Contains("typeof(NSDictionary), typeof(NSString), typeof(NSNumber)", safari, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ShareExtension_PreservesTheNativeFileUrlWhenTypedLoadingCannotResolveIt()
+    {
+        string reader = File.ReadAllText(Path.Combine(ShareExtensionDir, "ShareItemReader.cs"));
+        string files = reader[reader.IndexOf("private static Task<ShareItem?> CopyFileUrlOrRefuseAsync",
+            StringComparison.Ordinal)..reader.IndexOf("private static string Concrete", StringComparison.Ordinal)];
+        Assert.Contains("provider.LoadObject(new ObjCRuntime.Class(typeof(NSUrl))", files, StringComparison.Ordinal);
+        Assert.Contains("provider.LoadItem(FileUrl, null, (item, _) => CopyResolvedUrl(UrlOf(item)))", files,
+            StringComparison.Ordinal);
+        Assert.Contains("CopyResolvedUrl(url);\n                    else\n                        CopyLegacyProviderUrl();"
+            .ReplaceLineEndings(), files.ReplaceLineEndings(), StringComparison.Ordinal);
+        Assert.Contains("url.StartAccessingSecurityScopedResource()", files, StringComparison.Ordinal);
+        Assert.Contains("coordinator.CoordinateRead(", files, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ShareExtension_DecodesBinaryPropertyListUrlsBeforeRawUtf8()
     {
         // UIActivityViewController on a physical iOS 26 device can vend an NSURL's
