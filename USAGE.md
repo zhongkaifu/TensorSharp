@@ -919,7 +919,7 @@ Per-request fields in the chat / generate JSON payloads (e.g. `temperature`,
 `frequency_penalty`, `seed`, `stop`/`stop_sequences`) fill in every parameter
 you did **not** configure above. The OpenAI endpoints also take `ignore_eos`
 (fixed-length benchmarks: generate through end-of-sequence tokens until `max_tokens`;
-see the [API reference](TensorSharp.Server.Host/API_EXAMPLES.md#4-sampling-options)). For a parameter you *did* configure, the
+see the [API reference](TensorSharp.Server.Host/API_EXAMPLES.md#5-sampling-options)). For a parameter you *did* configure, the
 default `--sampling-precedence config` keeps your value and ignores the
 request's — many chat clients hardcode `temperature`/`top_p` into every call
 with no way for the end user to change them, so an unconfigured server-side
@@ -3299,7 +3299,7 @@ curl http://localhost:5000/v1/chat/completions -H "content-type: application/jso
 
 ## HTTP APIs
 
-`TensorSharp.Server.Host` exposes three API styles — Ollama-compatible, OpenAI-compatible, and the Web UI's own SSE routes — plus the Jev typed-decision endpoint `POST /v1/systemone` for DiffusionGemma. See [API_EXAMPLES.md](TensorSharp.Server.Host/API_EXAMPLES.md) for full documentation with curl and Python examples.
+`TensorSharp.Server.Host` exposes four API styles — Ollama-compatible, OpenAI-compatible, Anthropic-compatible (Messages API), and the Web UI's own SSE routes — plus the Jev typed-decision endpoint `POST /v1/systemone` for DiffusionGemma. See [API_EXAMPLES.md](TensorSharp.Server.Host/API_EXAMPLES.md) for full documentation with curl and Python examples.
 
 On TensorSharp.Server.Host, image and video models use dedicated media routes. Qwen-Image-2.1 and MiniMax-H3-Image answer `POST /api/image-generate` (text to image) and `POST /api/image-edit` (prompt, reference images and an optional mask), each with a `/stream` SSE variant that reports denoising progress, and the OpenAI-shaped `POST /v1/images/generations` and `POST /v1/images/edits`. Video models use the routes described in [Video generation with audio (MiniMax-H3)](#video-generation-with-audio-minimax-h3). TensorAgent's own host routes media requests through its `/api/chat` turn manager to share the composer and saved conversations with text turns.
 
@@ -3355,6 +3355,10 @@ curl -X POST http://localhost:5000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 50}'
 
+# The hosted model: GET /v1/models lists it (OpenAI shape, or Anthropic's when the
+# request carries an anthropic-version header); GET /v1/models/{id} returns it or a 404.
+curl http://localhost:5000/v1/models/gemma-4-E4B-it-Q8_0
+
 # Opt one request out of sub-agent delegation, which is on by default for
 # tool-capable models. "multi_agent": false can only turn it off, never on.
 curl -X POST http://localhost:5000/v1/chat/completions \
@@ -3366,7 +3370,9 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 # "store": false) and GET /v1/responses/{id} returns it. Each request stands alone:
 # previous_response_id is rejected with 400. "reasoning": {"effort": "high"} turns
 # thinking on ("none" keeps it off), and the reasoning is a "reasoning" output item
-# before the message.
+# before the message. A tool loop sends the response's output items back in "input"
+# followed by one {"type": "function_call_output", "call_id", "output"} per
+# function_call; other non-message item types are skipped with a warning.
 curl -X POST http://localhost:5000/v1/responses \
   -H "Content-Type: application/json" \
   -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "input": "Name three prime numbers.", "max_output_tokens": 128}'
@@ -3465,6 +3471,66 @@ response = client.chat.completions.create(
 )
 print(response.choices[0].message.content)
 ```
+
+**Anthropic-compatible API (Messages):**
+
+`POST /v1/messages` takes Anthropic's Messages request and answers with a `message` object, or with
+Anthropic's event stream (`message_start`, `content_block_start` / `_delta` / `_stop`, `message_delta`,
+`message_stop`, `ping`) when `"stream": true`. `POST /v1/messages/count_tokens` returns
+`{"input_tokens": n}` for the same body, and `GET /v1/models` answers in Anthropic's shape when the request
+carries an `anthropic-version` header (`GET /v1/models/{id}` likewise). Errors use Anthropic's envelope,
+`{"type": "error", "error": {"type": "invalid_request_error" | "not_found_error" | ..., "message"}}`.
+No API key is checked; the SDKs need some value, so pass any string.
+
+```bash
+curl http://localhost:5000/v1/messages \
+  -H "content-type: application/json" -H "anthropic-version: 2023-06-01" \
+  -d '{"model": "gemma-4-E4B-it-Q8_0", "max_tokens": 256,
+       "system": "Be terse.",
+       "messages": [{"role": "user", "content": "What is 17 * 23?"}]}'
+```
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://localhost:5000", api_key="not-needed")
+message = client.messages.create(
+    model="gemma-4-E4B-it-Q8_0", max_tokens=1024,
+    thinking={"type": "enabled", "budget_tokens": 512},   # off unless asked, as on Anthropic's API
+    tools=[{"name": "get_weather", "description": "Current weather",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}],
+    messages=[{"role": "user", "content": "What's the weather in Paris?"}])
+for block in message.content:          # thinking, text and tool_use blocks
+    print(block.type, block)
+print(message.stop_reason, message.usage)  # end_turn | tool_use | max_tokens | stop_sequence
+```
+
+What maps to what:
+
+- `model` must name the hosted model (its file name with or without `.gguf`), as on the OpenAI routes; any
+  other name is a 404 `not_found_error`. The reply's `model` echoes the request. Clients that send their own
+  model names (Claude Code, for one) must be pointed at the hosted id, e.g. `ANTHROPIC_MODEL` and
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL` set to it alongside `ANTHROPIC_BASE_URL=http://localhost:5000`.
+- `system` (a string or text blocks), `messages` with `text`, `image` (base64 sources), `document` (plain
+  text, or a base64 PDF whose text is extracted), `search_result`, `tool_use`, `tool_result` (string or
+  blocks; `is_error` results read "Error: ...") and `thinking` blocks. `cache_control` marks are prompt-cache
+  breakpoints. `redacted_thinking`, Anthropic server-tool blocks, and `url` / `file` sources are skipped
+  with a warning in the server log.
+- `tools`: custom tools (`name`, `description`, `input_schema`). Anthropic-defined tools (`web_search_…`,
+  `bash_…`, `text_editor_…`, `computer_…`, ...) cannot run on a local model and are left out (logged).
+  `tool_choice` `auto` / `any` / `tool` / `none` and `disable_parallel_tool_use` are honored the way the
+  OpenAI route honors `tool_choice` and `parallel_tool_calls` (grammar-enforced on the families that compile
+  a tool grammar).
+- `thinking`: `{"type": "enabled", "budget_tokens": n}` or `{"type": "adaptive"}` turns reasoning on and
+  `budget_tokens` caps it on the families whose reasoning the pipeline can budget; the reasoning comes back as a `thinking` block with a `signature` (a hash the
+  server ignores when the block is sent back).
+- `max_tokens`, `stop_sequences` (the matched string is returned in `stop_sequence`), `temperature`,
+  `top_p`, `top_k`; TensorSharp's own sampling fields (`min_p`, `repeat_penalty`, `seed`, ...), `skills`,
+  `multi_agent` and `lora` are read as on the OpenAI routes.
+- `usage`: `input_tokens` is the prompt minus what came from the prefix cache, which is reported as
+  `cache_read_input_tokens`; `cache_creation_input_tokens` is always 0.
+- Not supported: a final assistant message used as a prefill (a 400; end with a user turn), the Batches,
+  Files and Admin APIs, and structured `output_format`.
 
 **Jev typed decisions (DiffusionGemma):**
 

@@ -97,6 +97,37 @@ namespace TensorSharp.Server.RequestParsers
         }
 
         /// <summary>
+        /// Parse Anthropic's Messages API <c>tools</c>: each entry is
+        /// <c>{name, description, input_schema, cache_control?}</c>, flat like the Responses
+        /// API's, with the JSON Schema under <c>input_schema</c>. An entry with a <c>type</c> other
+        /// than <c>custom</c> is one of Anthropic's own tools (<c>web_search_20250305</c>,
+        /// <c>bash_20250124</c>, <c>text_editor_*</c>, ...), whose schema only Claude was trained on;
+        /// it is not a function a local model can be offered and is skipped, counted in
+        /// <paramref name="skipped"/> so the caller can say so.
+        /// </summary>
+        public static List<ToolFunction>? ParseAnthropic(JsonElement body, out List<string> skipped)
+        {
+            skipped = new List<string>();
+            if (!TryGetArray(body, "tools", out var toolsEl))
+                return null;
+
+            var tools = new List<ToolFunction>();
+            foreach (var toolEl in toolsEl.EnumerateArray())
+            {
+                if (toolEl.ValueKind != JsonValueKind.Object)
+                    continue;
+                if (toolEl.TryGetProperty("type", out var typeEl) && typeEl.ValueKind == JsonValueKind.String
+                    && typeEl.GetString() != "custom")
+                {
+                    skipped.Add(ReadString(toolEl, "name") ?? typeEl.GetString());
+                    continue;
+                }
+                tools.Add(ParseFunction(toolEl, default, "input_schema"));
+            }
+            return tools.Count > 0 ? tools : null;
+        }
+
+        /// <summary>
         /// An OpenAI tools entry names its kind in <c>type</c>; anything else —
         /// the Responses API also carries server-side built-ins such as
         /// <c>web_search</c> — is not a function we can offer the model. A
@@ -125,12 +156,15 @@ namespace TensorSharp.Server.RequestParsers
         /// <para>
         /// <paramref name="wrapperEl"/> is the enclosing <c>{type, function}</c>
         /// entry where the protocol nests one (Chat Completions and Ollama), and
-        /// default/undefined for the Responses API's flat shape. A cache
+        /// default/undefined for the Responses API's and Anthropic's flat shapes
+        /// (<paramref name="schemaField"/> names where the schema is: <c>parameters</c>, or
+        /// Anthropic's <c>input_schema</c>). A cache
         /// breakpoint is read from either level because clients place it on
         /// both; the inner declaration wins when they disagree.
         /// </para>
         /// </summary>
-        private static ToolFunction ParseFunction(JsonElement fnEl, JsonElement wrapperEl = default)
+        private static ToolFunction ParseFunction(JsonElement fnEl, JsonElement wrapperEl = default,
+            string schemaField = "parameters")
         {
             var tf = new ToolFunction
             {
@@ -146,7 +180,7 @@ namespace TensorSharp.Server.RequestParsers
 
             // "parameters": null on an argument-less tool is common, and so is
             // omitting it entirely; both leave the defaults from ToolFunction.
-            if (!TryGetObject(fnEl, "parameters", out var paramsEl))
+            if (!TryGetObject(fnEl, schemaField, out var paramsEl))
                 return tf;
             tf.ParametersSchemaJson = paramsEl.GetRawText();
 

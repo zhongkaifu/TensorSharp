@@ -36,7 +36,7 @@
     <div class="card"><div class="ic">🔀</div><h3>Continuous batching</h3><p>vLLM-style paged KV cache with cross-request prefix sharing.</p></div>
     <a class="card" href="advanced.html#dspark"><div class="ic">⏩</div><h3>Speculative decoding</h3><p>MTP / NextN draft heads, DeepSeek V4's DSpark and the DFlash block drafters (Muse-Glimmer, Qwen 3.5 family), and n-gram lookup on supported models accelerate solo decode.</p></a>
     <a class="card" href="distributed.html"><div class="ic">🔗</div><h3>Multi-GPU &amp; multi-node</h3><p>Tensor parallelism shards every layer across GPUs — CUDA and GGML alike — and across machines over a TCP mesh; the whole-model executors take a layer split instead.</p></a>
-    <div class="card"><div class="ic">🔌</div><h3>Ollama &amp; OpenAI APIs</h3><p>Drop-in endpoints for existing tooling, plus a browser chat UI.</p></div>
+    <div class="card"><div class="ic">🔌</div><h3>Ollama, OpenAI &amp; Anthropic APIs</h3><p>Drop-in endpoints for existing tooling, plus a browser chat UI.</p></div>
   </div>
 
   <p><strong>TensorAgent:</strong> local text, images, video, files, code, skills and desktop browser workflows in one app for iPhone, iPad, macOS and Windows. Eight interface languages; device memory and platform policy determine which workflows are available. <a href="tensoragent.html">Desktop downloads and user guide →</a> · <a href="agentic.html#tensoragent">Capabilities and validation limits →</a></p>
@@ -112,7 +112,7 @@
 
   <h2 id="interfaces">Interfaces &amp; integration</h2>
   <ul>
-    <li><strong>Ollama &amp; OpenAI API compatibility</strong> — drop-in replacement endpoints for existing tooling. → <a href="http-api.html">HTTP API</a></li>
+    <li><strong>Ollama, OpenAI &amp; Anthropic API compatibility</strong> — drop-in replacement endpoints for existing tooling. → <a href="http-api.html">HTTP API</a></li>
     <li><strong>Browser chat UI</strong> — multi-turn chat, file uploads up to 500 MB (images, video, audio, PDF, text/code), thinking toggle, tool calling, live sub-agent cards, message editing, and live streaming. → <a href="server.html#webui">Web UI</a></li>
     <li><strong>Interactive REPL</strong> — a turn-by-turn console chat with slash commands, hot-swappable model/backend/projector, and live sampling tuning. → <a href="cli.html#repl">REPL</a></li>
     <li><strong>Batch processing</strong> — JSONL input in the console application, plus a built-in prefill/decode benchmark.</li>

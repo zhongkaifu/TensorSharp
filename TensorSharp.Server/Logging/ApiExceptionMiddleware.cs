@@ -107,7 +107,14 @@ public static class ApiExceptionMiddleware
         string? frame = null;
         if (contentType.StartsWith("text/event-stream", StringComparison.OrdinalIgnoreCase))
         {
-            if (context.Request.Path.StartsWithSegments("/v1/responses"))
+            if (context.Request.Path.StartsWithSegments("/v1/messages"))
+                // Anthropic's mid-stream error event, which its SDKs raise on.
+                frame = "event: error\ndata: " + JsonSerializer.Serialize(new
+                {
+                    type = "error",
+                    error = new { type = "api_error", message = StreamFailureMessage },
+                }) + "\n\n";
+            else if (context.Request.Path.StartsWithSegments("/v1/responses"))
                 frame = "event: error\ndata: " + JsonSerializer.Serialize(new
                 {
                     type = "error",
@@ -203,10 +210,19 @@ public static class ApiExceptionMiddleware
             ? $"Could not read the request body: {ex.Message}"
             : "The server failed to handle the request.";
 
-        // OpenAI SDKs parse {error:{message,type}}; the Ollama and Web UI
-        // clients expect a flat {error:"..."}. Shape by route prefix, the
-        // same rule PromptOverflowMiddleware uses.
-        if (context.Request.Path.StartsWithSegments("/v1"))
+        // OpenAI SDKs parse {error:{message,type}}; Anthropic's parse
+        // {type:"error",error:{type,message}}; the Ollama and Web UI clients
+        // expect a flat {error:"..."}. Shape by route prefix, the same rule
+        // PromptOverflowMiddleware uses.
+        if (context.Request.Path.StartsWithSegments("/v1/messages"))
+        {
+            await context.Response.WriteAsJsonAsync(new
+            {
+                type = "error",
+                error = new { type = malformed ? "invalid_request_error" : "api_error", message },
+            }).ConfigureAwait(false);
+        }
+        else if (context.Request.Path.StartsWithSegments("/v1"))
         {
             await context.Response.WriteAsJsonAsync(new
             {

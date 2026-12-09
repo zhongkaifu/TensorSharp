@@ -188,6 +188,42 @@ public class ApiExceptionMiddlewareTests
     }
 
     [Fact]
+    public async Task OnAnthropicRoute_UsesAnthropicsErrorEnvelope()
+    {
+        var ctx = ContextFor("/v1/messages");
+
+        await ApiExceptionMiddleware.InvokeAsync(ctx, ThrowJsonKindMismatch);
+
+        Assert.Equal(400, ctx.Response.StatusCode);
+        using var doc = JsonDocument.Parse(await BodyOf(ctx));
+        Assert.Equal("error", doc.RootElement.GetProperty("type").GetString());
+        Assert.Equal("invalid_request_error", doc.RootElement.GetProperty("error").GetProperty("type").GetString());
+
+        var fault = ContextFor("/v1/messages");
+        await ApiExceptionMiddleware.InvokeAsync(fault, () => throw new NullReferenceException("secret"));
+        Assert.Equal(500, fault.Response.StatusCode);
+        string body = await BodyOf(fault);
+        Assert.Equal("api_error", JsonDocument.Parse(body).RootElement.GetProperty("error").GetProperty("type").GetString());
+        Assert.DoesNotContain("secret", body);
+    }
+
+    [Fact]
+    public async Task AnthropicStreamThatFails_EndsWithAnErrorEvent()
+    {
+        var ctx = StartedContextFor("/v1/messages", "text/event-stream");
+
+        await ApiExceptionMiddleware.InvokeAsync(ctx, ThrowMidStream);
+
+        string body = await BodyOf(ctx);
+        Assert.StartsWith("event: error\ndata: ", body);
+        using var doc = JsonDocument.Parse(body["event: error\ndata: ".Length..].TrimEnd('\n'));
+        Assert.Equal("error", doc.RootElement.GetProperty("type").GetString());
+        var error = doc.RootElement.GetProperty("error");
+        Assert.Equal("api_error", error.GetProperty("type").GetString());
+        Assert.Equal(ApiExceptionMiddleware.StreamFailureMessage, error.GetProperty("message").GetString());
+    }
+
+    [Fact]
     public async Task ResponsesStreamThatFails_EndsWithAnErrorEvent()
     {
         var ctx = StartedContextFor("/v1/responses", "text/event-stream");

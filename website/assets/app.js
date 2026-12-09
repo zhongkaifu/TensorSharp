@@ -25,7 +25,7 @@
       { page: "tensoragent", label: { en: "TensorAgent Desktop", zh: "TensorAgent 桌面版" } },
       { page: "cli",    label: { en: "Command Line (CLI)", zh: "命令行 (CLI)" } },
       { page: "server", label: { en: "Server & Web UI", zh: "服务器与 Web UI" } },
-      { page: "http-api", label: { en: "HTTP API (Ollama / OpenAI)", zh: "HTTP API (Ollama / OpenAI)" } },
+      { page: "http-api", label: { en: "HTTP API (Ollama / OpenAI / Anthropic)", zh: "HTTP API (Ollama / OpenAI / Anthropic)" } },
       { page: "code-api", label: { en: "C# Library / Code", zh: "C# 库 / 代码" } },
       { page: "knowledge", label: { en: "Personal Knowledge Bases", zh: "个人知识库" } },
       { page: "agentic", label: { en: "Agentic Work", zh: "智能体工作流" } },

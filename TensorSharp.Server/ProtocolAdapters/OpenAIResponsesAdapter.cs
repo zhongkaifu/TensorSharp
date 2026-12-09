@@ -672,7 +672,7 @@ public sealed partial class OpenAIResponsesAdapter
                 {
                     var parsed = parser.Add(update.Piece, false);
                     if (parsed.ToolCalls != null && parsed.ToolCalls.Count > 0)
-                        toolCalls = [.. parsed.ToolCalls];
+                        toolCalls.AddRange(parsed.ToolCalls);
                     await EmitReasoningAsync(parsed.Thinking).ConfigureAwait(false);
                     await EmitDeltaAsync(parsed.Content).ConfigureAwait(false);
                     continue;
@@ -721,7 +721,7 @@ public sealed partial class OpenAIResponsesAdapter
         {
             var finalParsed = parser.Add("", true);
             if (finalParsed.ToolCalls != null && finalParsed.ToolCalls.Count > 0)
-                toolCalls = [.. finalParsed.ToolCalls];
+                toolCalls.AddRange(finalParsed.ToolCalls);
             await EmitReasoningAsync(finalParsed.Thinking).ConfigureAwait(false);
             await EmitDeltaAsync(finalParsed.Content).ConfigureAwait(false);
         }
