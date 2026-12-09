@@ -67,6 +67,8 @@
     <_TensorAgentAppSdkVersion Condition="'$(_TensorAgentAppSdkVersion)' == ''">$([System.IO.Path]::GetFileName('$(MSBuildBinPath)'))</_TensorAgentAppSdkVersion>
     <_TensorAgentDotnet>$(TensorAgentDotnet)</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And '$(DOTNET_ROOT)' != '' And Exists('$(DOTNET_ROOT)/dotnet') And Exists('$(DOTNET_ROOT)/sdk/$(_TensorAgentAppSdkVersion)/MSBuild.dll')">$(DOTNET_ROOT)/dotnet</_TensorAgentDotnet>
+    <!-- A dedicated user-owned root keeps the workload setup out of the system SDK. -->
+    <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And Exists('$(HOME)/.dotnet/tensoragent/dotnet') And Exists('$(HOME)/.dotnet/tensoragent/sdk/$(_TensorAgentAppSdkVersion)/MSBuild.dll')">$(HOME)/.dotnet/tensoragent/dotnet</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And Exists('$(HOME)/.dotnet/dotnet') And Exists('$(HOME)/.dotnet/sdk/$(_TensorAgentAppSdkVersion)/MSBuild.dll')">$(HOME)/.dotnet/dotnet</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == ''">$(DOTNET_HOST_PATH)</_TensorAgentDotnet>
     <_TensorAgentDotnet Condition="'$(_TensorAgentDotnet)' == '' And Exists('$(MSBuildBinPath)/../../dotnet')">$([MSBuild]::NormalizePath('$(MSBuildBinPath)/../../dotnet'))</_TensorAgentDotnet>
@@ -210,6 +212,8 @@
     <PropertyGroup>
       <_TensorAgentAppMissingMaui Condition="'@(_TensorAgentAppMissingWorkloadId)' != '' And '@(_TensorAgentAppForeignWorkload)' == ''">true</_TensorAgentAppMissingMaui>
     </PropertyGroup>
+    <Message Condition="$([MSBuild]::IsOSPlatform('OSX')) And '@(_TensorAgentAppMissingWorkloadId)' != ''"
+             Importance="high" Text="TensorAgent: run bash TensorAgent/scripts/setup-macos-sdk.sh to provision the Apple workloads without changing the system SDK." />
     <Warning Condition="'@(_TensorAgentAppMissingWorkloadId)' != '' And '$(_TensorAgentAppMissingMaui)' == 'true'"
              Text="TensorAgent: app skipped. The app SDK ($(_TensorAgentDotnet)) does not have the @(_TensorAgentAppMissingWorkloadId, ', ') workload(s) that TensorAgent/src/TensorAgent.Maui needs on this OS. Set TensorAgentDotnet to an SDK that has them (TensorAgent/README.md, Build and run), or add them to this one with '&quot;$(_TensorAgentDotnet)&quot; workload install @(_TensorAgentAppMissingWorkloadId, ' ')'; -p:TensorSharpSkipTensorAgentApp=true skips the app without this warning." />
     <Warning Condition="'@(_TensorAgentAppMissingWorkloadId)' != '' And '$(_TensorAgentAppMissingMaui)' != 'true'"
