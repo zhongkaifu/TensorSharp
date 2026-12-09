@@ -8,11 +8,18 @@ TensorSharp 是开源的本地推理引擎和智能体运行时，支持 GGUF �
 
 [快速开始](docs/getting_started_zh-cn.md) · [下载 TensorAgent](docs/tensoragent_desktop_zh-cn.md) · [文档索引](docs/README_zh-cn.md) · [官网](https://tensorsharp.ai/index_zh-cn.html) · [English](README.md)
 
+## 首推模型
+
+| 用途 | 推荐模型 | 从这里开始 |
+| --- | --- | --- |
+| 文本对话与推理 | [Qwen4](docs/models/qwen4_zh-cn.md) | 查看 Qwen4-35B-A3B 的量化、内存要求和运行命令。 |
+| 图像生成与编辑 | [Qwen-Image](docs/models/qwenimage21_zh-cn.md) | 使用 Qwen-Image 2.1 文生图、参考图编辑或蒙版编辑。 |
+| 视频生成 | [MiniMax-H3](docs/models/minimax-h3_zh-cn.md) | 生成带声音的视频；使用前请查看模型许可与地区限制。 |
+
 ## 亮点功能
 
 - **用手头的设备跑模型。** 支持 Apple Silicon Metal、NVIDIA CUDA、Vulkan 和 CPU。初次体验可选 [Gemma 4](docs/models/gemma4_zh-cn.md)，更大的推理任务可以尝试 [Qwen4-35B-A3B](docs/models/qwen4_zh-cn.md)。
 - **让模型处理实际工作。** 围绕文件对话、建立可引用来源的[本地知识库](docs/knowledge-system_zh-cn.md)，或为模型配置[工具与 Agent Skills](docs/agent_skills.md)，并显式控制代码执行和联网权限。
-- **在本地创作。** 试试 [Qwen-Image 2.1 蒙版编辑](docs/models/qwenimage21_zh-cn.md)和[带音频的视频工作流](docs/video-studio.md)。输入、后端和内存要求因模型而异。
 - **部署服务、集成应用。** 在适用的路径上使用连续批处理与分页、前缀共享的 KV 缓存。[从 C# 集成](DEVELOPMENT_zh-cn.md)、[查看服务功能](FEATURES_zh-cn.md)或[复现评测](docs/benchmarks_zh-cn.md)。
 
 ## 快速开始

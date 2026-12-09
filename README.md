@@ -8,11 +8,18 @@ TensorSharp is an open-source local inference engine and agent runtime for GGUF 
 
 [Get started](docs/getting_started.md) · [Download TensorAgent](docs/tensoragent_desktop.md) · [Documentation](docs/README.md) · [Website](https://tensorsharp.ai/) · [中文](README_zh-cn.md)
 
+## Recommended models
+
+| Task | Pick | Start here |
+| --- | --- | --- |
+| Text chat and reasoning | [Qwen4](docs/models/qwen4.md) | See the Qwen4-35B-A3B quantizations, memory requirements, and run commands. |
+| Image generation and editing | [Qwen-Image](docs/models/qwenimage21.md) | Use Qwen-Image 2.1 for text-to-image, reference images, or masked edits. |
+| Video generation | [MiniMax-H3](docs/models/minimax-h3.md) | Generate video with audio; check the model license and territory restrictions before use. |
+
 ## Highlights
 
-- **Run local models on the hardware you have.** Apple Silicon Metal, NVIDIA CUDA, Vulkan and CPU paths. Try [Gemma 4](docs/models/gemma4.md) for a first run or [Qwen4-35B-A3B](docs/models/qwen4.md) for larger reasoning workloads.
+- **Run local models on the hardware you have.** Apple Silicon Metal, NVIDIA CUDA, Vulkan and CPU paths. See the model guides above for supported backends and memory requirements.
 - **Put models to work.** Chat over files, build a cited [local knowledge collection](docs/knowledge-system.md), or give your model [tools and Agent Skills](docs/agent_skills.md) with explicit controls for code and network access.
-- **Create and edit media.** Try [masked image editing with Qwen-Image 2.1](docs/models/qwenimage21.md) and [local video with audio](docs/video-studio.md). Supported inputs, backends and memory requirements vary by model.
 - **Serve and extend it.** Use a shared inference runtime with continuous batching and paged/prefix-shared KV caching on supported paths. [Integrate from C#](DEVELOPMENT.md), [inspect serving controls](FEATURES.md), or [reproduce benchmarks](docs/benchmarks.md).
 
 ## Quick Start

@@ -33,11 +33,21 @@
     </figure>
   </section>
 
+  <section class="home-section" aria-labelledby="recommended-models">
+    <h2 id="recommended-models">首推模型</h2>
+    <div class="home-path-grid">
+      <a class="home-feature" href="models-text_zh-cn.html#qwen4"><span class="home-card-label">文本对话与推理</span><h3>Qwen4</h3><p>查看 Qwen4-35B-A3B 的量化、内存要求和运行命令。</p><span class="home-card-link">Qwen4 指南 →</span></a>
+      <a class="home-feature" href="models-image_zh-cn.html#qwen-image-21"><span class="home-card-label">图像生成与编辑</span><h3>Qwen-Image</h3><p>用 Qwen-Image 2.1 从文字生图，或用参考图和蒙版编辑。</p><span class="home-card-link">Qwen-Image 指南 →</span></a>
+      <a class="home-feature" href="models-video_zh-cn.html#minimax-h3"><span class="home-card-label">视频生成</span><h3>MiniMax-H3</h3><p>从提示词或受支持的参考素材生成带声音的视频。</p><span class="home-card-link">MiniMax-H3 指南 →</span></a>
+    </div>
+    <p class="page-foot-note">请按模型指南核对设备和版本要求。使用 MiniMax-H3 前请查看<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/minimax-h3_zh-cn.md">模型许可与地区限制</a>。</p>
+  </section>
+
   <section class="home-section" aria-labelledby="quickstart">
     <h2 id="quickstart">选择你的起点</h2>
     <div class="home-path-grid">
       <article class="home-path" id="tensoragent"><p class="home-kicker">桌面</p><h3>安装 TensorAgent</h3><p>在 Apple Silicon Mac 或 Windows x64 上安装本地应用。</p><a class="home-card-link" href="tensoragent_zh-cn.html">桌面应用下载 →</a></article>
-      <article class="home-path" id="quickstart-e4b"><p class="home-kicker">终端</p><h3>运行第一个模型</h3><p>按 Gemma 4 指南体验，或直接下载 CLI 正式版。</p><a class="home-card-link" href="getting-started_zh-cn.html">CLI 快速开始 →</a></article>
+      <article class="home-path" id="quickstart-e4b"><p class="home-kicker">终端</p><h3>运行第一个模型</h3><p>下载 CLI 正式版，查看如何加载模型并选择后端。</p><a class="home-card-link" href="getting-started_zh-cn.html">CLI 快速开始 →</a></article>
       <article class="home-path" id="runtime"><p class="home-kicker">API</p><h3>部署或集成模型</h3><p>运行服务端和网页界面，或从 .NET 集成。</p><a class="home-card-link" href="server_zh-cn.html">服务端指南 →</a></article>
     </div>
     <p class="page-foot-note"><a href="https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07">正式版 v2026.12.07</a> · 正式版自带运行时，模型权重另行下载。iPhone 和 iPad 需要源码构建。</p>
@@ -46,7 +56,7 @@
   <section class="home-section" aria-labelledby="why">
     <h2 id="why">TensorSharp 能帮你做什么</h2>
     <div class="home-feature-grid">
-      <a class="home-feature" href="models-text_zh-cn.html"><span class="home-card-label">01 · 运行</span><h3>在本地聊天和推理</h3><p>从 Gemma 4 或 Qwen4 开始，按模型和设备选择 Metal、CUDA、Vulkan 或 CPU。</p><span class="home-card-link">查看文本模型 →</span></a>
+      <a class="home-feature" href="models-text_zh-cn.html"><span class="home-card-label">01 · 运行</span><h3>在本地聊天和推理</h3><p>按模型和设备选择 Metal、CUDA、Vulkan 或 CPU。</p><span class="home-card-link">查看文本模型 →</span></a>
       <a class="home-feature" href="agentic_zh-cn.html"><span class="home-card-label">02 · 构建</span><h3>让模型使用工具</h3><p>通过明确的执行权限使用 Agent Skills、工作区工具和受限委派。</p><span class="home-card-link">探索智能体工作流 →</span></a>
       <a class="home-feature" href="models-image_zh-cn.html"><span class="home-card-label">03 · 创作</span><h3>编辑和生成媒体</h3><p>在支持的模型和硬件上使用蒙版编辑图像，或生成带音频的视频。</p><span class="home-card-link">查看图像模型 →</span></a>
       <a class="home-feature" href="advanced_zh-cn.html"><span class="home-card-label">04 · 部署</span><h3>用 C# 推理引擎构建应用</h3><p>提供 OpenAI 与 Ollama 兼容端点，并在支持的路径上批处理请求、复用上下文。</p><span class="home-card-link">了解推理运行时 →</span></a>

@@ -33,11 +33,21 @@
     </figure>
   </section>
 
+  <section class="home-section" aria-labelledby="recommended-models">
+    <h2 id="recommended-models">Recommended models</h2>
+    <div class="home-path-grid">
+      <a class="home-feature" href="models-text.html#qwen4"><span class="home-card-label">Text chat and reasoning</span><h3>Qwen4</h3><p>Find Qwen4-35B-A3B quantizations, memory requirements, and run commands.</p><span class="home-card-link">Qwen4 guide →</span></a>
+      <a class="home-feature" href="models-image.html#qwen-image-21"><span class="home-card-label">Image generation and editing</span><h3>Qwen-Image</h3><p>Generate images with Qwen-Image 2.1 or edit them with references and a mask.</p><span class="home-card-link">Qwen-Image guide →</span></a>
+      <a class="home-feature" href="models-video.html#minimax-h3"><span class="home-card-label">Video generation</span><h3>MiniMax-H3</h3><p>Generate video with audio from a prompt or supported reference media.</p><span class="home-card-link">MiniMax-H3 guide →</span></a>
+    </div>
+    <p class="page-foot-note">Check each guide for hardware and version requirements. Review <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/minimax-h3.md">MiniMax-H3 license and territory restrictions</a> before use.</p>
+  </section>
+
   <section class="home-section" aria-labelledby="quickstart">
     <h2 id="quickstart">Pick your starting point</h2>
     <div class="home-path-grid">
       <article class="home-path" id="tensoragent"><p class="home-kicker">Desktop</p><h3>Get TensorAgent</h3><p>Install a local app for Apple Silicon Mac or Windows x64.</p><a class="home-card-link" href="tensoragent.html">Desktop downloads →</a></article>
-      <article class="home-path" id="quickstart-e4b"><p class="home-kicker">Terminal</p><h3>Run your first model</h3><p>Follow the Gemma 4 walkthrough or download a CLI release.</p><a class="home-card-link" href="getting-started.html">CLI quick start →</a></article>
+      <article class="home-path" id="quickstart-e4b"><p class="home-kicker">Terminal</p><h3>Run your first model</h3><p>Download a CLI release and learn how to load a model and choose a backend.</p><a class="home-card-link" href="getting-started.html">CLI quick start →</a></article>
       <article class="home-path" id="runtime"><p class="home-kicker">APIs</p><h3>Serve or embed models</h3><p>Run the server and browser UI, or integrate from .NET.</p><a class="home-card-link" href="server.html">Server guide →</a></article>
     </div>
     <p class="page-foot-note"><a href="https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07">Stable release v2026.12.07</a> · Stable packages include their runtime. Models download separately. iPhone and iPad require a source build.</p>
@@ -46,7 +56,7 @@
   <section class="home-section" aria-labelledby="why">
     <h2 id="why">What makes TensorSharp useful</h2>
     <div class="home-feature-grid">
-      <a class="home-feature" href="models-text.html"><span class="home-card-label">01 · Run</span><h3>Chat and reason locally</h3><p>Try Gemma 4 or Qwen4, and choose Metal, CUDA, Vulkan, or CPU as supported.</p><span class="home-card-link">Explore text models →</span></a>
+      <a class="home-feature" href="models-text.html"><span class="home-card-label">01 · Run</span><h3>Chat and reason locally</h3><p>Choose Metal, CUDA, Vulkan, or CPU as supported by your model and hardware.</p><span class="home-card-link">Explore text models →</span></a>
       <a class="home-feature" href="agentic.html"><span class="home-card-label">02 · Build</span><h3>Give models useful tools</h3><p>Use Agent Skills, workspace tools, and bounded delegation with explicit execution permissions.</p><span class="home-card-link">Explore agent workflows →</span></a>
       <a class="home-feature" href="models-image.html"><span class="home-card-label">03 · Create</span><h3>Edit and generate media</h3><p>Edit an image with a mask or make video with audio on supported models and hardware.</p><span class="home-card-link">Explore image models →</span></a>
       <a class="home-feature" href="advanced.html"><span class="home-card-label">04 · Serve</span><h3>Build apps on a C# engine</h3><p>Serve OpenAI- and Ollama-compatible endpoints; batch requests and reuse context on supported paths.</p><span class="home-card-link">Explore the runtime →</span></a>
