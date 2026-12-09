@@ -3,7 +3,7 @@
   <!-- "Ask TensorAgent": the iOS share extension.
 
        An app extension is a complete, independent app bundle — its own Mach-O, its own
-       Mono runtime, its own AOT'd BCL — that iOS launches inside whatever app the user
+       .NET runtime, its own BCL — that iOS launches inside whatever app the user
        is in. Nothing is shared with TensorAgent itself. That is why this project
        references only TensorAgent.Sharing, a dependency-free assembly holding the envelope
        format, and NOT TensorAgent.Core: Core carries the whole inference engine, and an
@@ -56,16 +56,10 @@
          so that this trimming cannot quietly break it at run time in the share sheet. -->
     <TrimMode>partial</TrimMode>
 
-    <!-- When explicitly using Mono, run this small UI/process through its interpreter. In full-AOT extension
-         builds from the .NET 10 / iOS 26.5 toolchain, UIKit can reach a managed-static
-         registrar callback before the root assembly's AOT GOT has been initialized;
-         its first runtime-helper branch then jumps to address zero on a physical
-         device. Interpreter mode removes that entry-assembly AOT callback, while the
-         classic static registrar enters a native trampoline and attaches/resolves the
-         managed method there. Keep both: together they avoid the failing path rather
-         than relying on the managed-static registrar's lazy callback resolver. This
-         affects only the small share process, never TensorAgent's inference runtime. -->
-    <UseInterpreter Condition="'$(UseMonoRuntime)' == 'true'">true</UseInterpreter>
+    <!-- .NET 11 iOS uses CoreCLR and rejects Mono (NETSDK1242). Do not request
+         the old .NET 10 Mono interpreter workaround: it is a no-op on CoreCLR.
+         Keep the native static registrar for the UIKit entry point, independent
+         of the containing app's inference runtime. -->
     <Registrar>static</Registrar>
 
     <!-- Required: this is the only private, durable filesystem shared by the extension

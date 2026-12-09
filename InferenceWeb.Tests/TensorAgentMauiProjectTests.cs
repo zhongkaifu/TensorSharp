@@ -130,7 +130,8 @@ public class TensorAgentMauiProjectTests
             build.IndexOf("dotnet clean \"${ARGS[@]}\"", StringComparison.Ordinal) <
             build.IndexOf("dotnet build \"${ARGS[@]}\"", StringComparison.Ordinal),
             "The targeted device clean must finish before the build starts.");
-        Assert.Contains("Interpreter=all", build, StringComparison.Ordinal);
+        Assert.Contains("XamarinRuntime=CoreCLR", build, StringComparison.Ordinal);
+        Assert.DoesNotContain("Interpreter=all", build, StringComparison.Ordinal);
         Assert.Contains("Registrar=static", build, StringComparison.Ordinal);
         Assert.Contains("xcrun devicectl --timeout \"${DEVICECTL_TIMEOUT}\" device install app", deploy,
             StringComparison.Ordinal);
@@ -431,10 +432,10 @@ public class TensorAgentMauiProjectTests
         Assert.Equal("Library", Property(extension, "OutputType"));
         Assert.Equal("true", Property(extension, "IsAppExtension"));
         Assert.Equal("partial", Property(extension, "TrimMode"));
-        // A full-AOT managed-static registrar callback crashed before ViewDidLoad on
-        // physical iOS 26. Keep the verified extension-only startup path explicit.
-        Assert.Equal("true", Property(extension, "UseInterpreter"));
-        Assert.Contains("'$(UseMonoRuntime)' == 'true'", extension.Descendants("UseInterpreter").Single().Attribute("Condition")!.Value);
+        // .NET 11 disallows the old Mono workaround. Keep the extension's
+        // native static registrar without requesting Mono or its interpreter.
+        Assert.Empty(extension.Descendants(Ns + "UseMonoRuntime"));
+        Assert.Empty(extension.Descendants(Ns + "UseInterpreter"));
         Assert.Contains("'$(UseMonoRuntime)' == 'true'", head.Descendants("MtouchUseLlvm").Single().Attribute("Condition")!.Value);
         Assert.Equal("static", Property(extension, "Registrar"));
         Assert.Equal(Property(head, "ApplicationDisplayVersion"), Property(extension, "ApplicationDisplayVersion"));
