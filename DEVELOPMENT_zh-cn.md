@@ -54,7 +54,7 @@ dotnet build TensorSharp.slnx
 | Windows | Windows 应用（`net11.0-windows10.0.19041.0`，`win-x64`）；Windows on Arm 上不构建，因为那里的引擎库是 ARM64 | `maui-windows` |
 | Linux | 无 | |
 
-macOS 上的应用工作负载检查与构建依次选择 `DOTNET_ROOT/dotnet`、包含同版 SDK 的 `~/.dotnet/dotnet`、解决方案 SDK。`-p:TensorAgentDotnet=/path/to/dotnet` 可覆盖此选择；其架构须与解决方案 SDK 一致，Apple 工作负载须支持当前 Xcode。
+macOS 上的应用工作负载检查与构建依次尝试 `DOTNET_ROOT/dotnet`、`~/.dotnet/tensoragent/dotnet` 和 `~/.dotnet/dotnet`，候选目录须包含同版 SDK；否则沿用解决方案 SDK。执行 `bash TensorAgent/scripts/setup-macos-sdk.sh` 可安装用户级 SDK 和两个 Apple MAUI 工作负载。`-p:TensorAgentDotnet=/path/to/dotnet` 可覆盖此选择；其架构须与解决方案 SDK 一致，Apple 工作负载须支持当前 Xcode。
 
 缺少工作负载时跳过整个应用，缺少模拟器前置文件时只跳过该应用头，并各自给出指明缺少什么的警告；使用 `-p:TensorSharpSkipGgmlNative=true` 且从未构建过引擎库时，桌面应用头同样被跳过。其他导致应用头无法构建的情况（没有 Xcode、已安装工作负载不接受当前 Xcode、编译或链接错误）会使解决方案构建失败，并给出单独构建该应用头的脚本。`-p:TensorSharpSkipTensorAgentApp=true`（或环境变量 `TensorSharpSkipTensorAgentApp=true`）可将应用排除在外。解决方案的重新构建（`--no-incremental`）与 `dotnet clean` 也涵盖该应用，产物位于 `TensorAgent/src/TensorAgent.Maui/bin/<Configuration>/`。
 

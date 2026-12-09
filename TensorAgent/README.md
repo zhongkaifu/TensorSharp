@@ -1095,9 +1095,22 @@ on Apple silicon, the simulator app in a separate `dotnet build`, as `build-mac.
 simulator app is built for the simulator the SDK picks rather than `build-sim.sh`'s
 explicit RuntimeIdentifier; it and its share extension are ad-hoc signed, where
 `build-sim.sh`'s extension takes the Mac's team profile if one is installed. On a Mac,
-the app build and its workload check use `DOTNET_ROOT/dotnet` when available, then
-`~/.dotnet/dotnet`, matching the scripts. Otherwise they use the solution's SDK. This
-lets the app use Xcode-compatible workloads even when the system SDK has older ones.
+the app build and its workload check try `DOTNET_ROOT/dotnet`,
+`~/.dotnet/tensoragent/dotnet`, then `~/.dotnet/dotnet` if the installation has the
+solution SDK version. Otherwise they use the solution SDK.
+
+If your solution SDK lacks the Apple workloads, run this once from the repo root
+and rerun the original solution build:
+
+```sh
+bash TensorAgent/scripts/setup-macos-sdk.sh
+dotnet build TensorSharp.slnx -c Release
+```
+
+The setup script installs the pinned SDK and both Apple MAUI workloads into
+`~/.dotnet/tensoragent` without sudo or replacing the system SDK. It does not install
+Xcode, the simulator engine, or CPython. When calling `build-mac.sh` or `build-sim.sh`
+directly, set `DOTNET_ROOT="$HOME/.dotnet/tensoragent"` to use this SDK.
 `-p:TensorAgentDotnet=/path/to/dotnet` selects another SDK explicitly; its architecture
 must match the SDK running the solution. The selected SDK needs the app workloads
 and must support the installed Xcode (for Xcode 27.0, workload set 11.0.101.1 supplies

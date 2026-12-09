@@ -188,6 +188,7 @@ public class TensorAgentSolutionBuildTests
         {
             "$(TensorAgentDotnet)",
             "$(DOTNET_ROOT)/dotnet",
+            "$(HOME)/.dotnet/tensoragent/dotnet",
             "$(HOME)/.dotnet/dotnet",
             "$(DOTNET_HOST_PATH)",
             "$([MSBuild]::NormalizePath('$(MSBuildBinPath)/../../dotnet'))",
@@ -197,7 +198,7 @@ public class TensorAgentSolutionBuildTests
         Assert.Null(dotnet[0].Attribute("Condition"));
         Assert.All(dotnet.Skip(1), e =>
             Assert.Contains("'$(_TensorAgentDotnet)' == ''", e.Attribute("Condition")?.Value ?? string.Empty, StringComparison.Ordinal));
-        foreach (XElement localSdk in dotnet.Skip(1).Take(2))
+        foreach (XElement localSdk in dotnet.Skip(1).Take(3))
         {
             string condition = localSdk.Attribute("Condition")!.Value;
             Assert.Contains("IsOSPlatform('OSX')", condition, StringComparison.Ordinal);
@@ -465,9 +466,10 @@ public class TensorAgentSolutionBuildTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SolutionBuild_MacOnlyPrefersLocalDotnetWithTheActiveSdk(bool useDotnetRoot)
+    [InlineData("local")]
+    [InlineData("environment")]
+    [InlineData("tensoragent")]
+    public async Task SolutionBuild_MacOnlyPrefersLocalDotnetWithTheActiveSdk(string candidate)
     {
         if (!OperatingSystem.IsMacOS())
             return;
@@ -477,7 +479,12 @@ public class TensorAgentSolutionBuildTests
         string sandbox = Path.Combine(RepoRoot, "artifacts", "tests", "TensorAgentSdk", Guid.NewGuid().ToString("N"));
         string localHome = Path.Combine(sandbox, "home");
         string localRoot = Path.Combine(sandbox, "alternate");
-        string selectedRoot = useDotnetRoot ? localRoot : Path.Combine(localHome, ".dotnet");
+        string selectedRoot = candidate switch
+        {
+            "environment" => localRoot,
+            "tensoragent" => Path.Combine(localHome, ".dotnet", "tensoragent"),
+            _ => Path.Combine(localHome, ".dotnet"),
+        };
         Directory.CreateDirectory(Path.Combine(selectedRoot, "sdk", "10.0.400"));
         File.WriteAllText(Path.Combine(selectedRoot, "dotnet"), string.Empty);
         string project = Path.Combine(sandbox, "probe.proj");
@@ -499,7 +506,7 @@ public class TensorAgentSolutionBuildTests
             start.Environment["DOTNET_CLI_HOME"] = localHome;
             start.Environment.Remove("NETCoreSdkVersion");
             start.Environment.Remove("TensorAgentDotnet");
-            if (useDotnetRoot)
+            if (candidate == "environment")
                 start.Environment["DOTNET_ROOT"] = localRoot;
             else
                 start.Environment.Remove("DOTNET_ROOT");
