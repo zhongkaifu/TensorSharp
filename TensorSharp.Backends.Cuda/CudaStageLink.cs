@@ -21,13 +21,16 @@ namespace TensorSharp.Cuda
     /// waiting for the stage), cloned, and uploaded from a fresh host mirror on the next device.
     /// </summary>
     /// <remarks>
-    /// The order of one hand-off: the source stream records "produced" after the work that wrote the rows; the destination
-    /// stream waits for it, copies (peer, or the staged buffer up), and records "consumed"; the source stream waits for that
-    /// before its later work. That last wait is what lets the caller release the source rows at once (their memory goes back
-    /// to the source device's pool, whose next user runs on the source stream, after the copy read it) and what keeps the
-    /// next hand-off's copy into the staging buffer from overwriting bytes the destination has not read yet. The waits are
-    /// recorded when the call is made (cuStreamWaitEvent takes the event's latest record), so one pair of events serves every
-    /// hand-off of the link.
+    /// The order of one hand-off: the source stream records "produced" after the work that wrote the rows (staged: after
+    /// copying them down into the buffer); the destination stream waits for it, copies (peer, or the staged buffer up), and
+    /// records "consumed". A peer copy reads the source rows on the destination's stream, so the source stream waits for
+    /// "consumed" before its later work: that lets the caller release the source rows at once (their memory goes back to the
+    /// source device's pool, whose next user runs on the source stream). A staged copy read them on the source stream
+    /// already, so its source stream waits for "consumed" only before the next copy down into the buffer, which must not
+    /// overwrite bytes the destination has not read yet: the source device runs its next chunk meanwhile (it had waited for
+    /// the next stage to finish the chunk before and take this one, the slower stage's pace). The waits are recorded when
+    /// the call is made (cuStreamWaitEvent takes the event's latest record), so one pair of events serves every hand-off of
+    /// the link.
     /// </remarks>
     internal sealed class CudaStageLink : IDisposable
     {
@@ -196,7 +199,8 @@ namespace TensorSharp.Cuda
             {
                 EnsureStaging(bytes);
                 _from.Context.MakeCurrent();
-                // The source stream already waits for the last copy out of the buffer (the wait at the end of the last hand-off).
+                // The last copy up out of the buffer comes first (see the remarks).
+                if (_consumedRecorded) CudaDriverApi.cuStreamWaitEvent(fromStream, _consumed, 0).ThrowOnError();
                 CudaDriverApi.cuMemcpyDtoHAsync(_staging, source, count, fromStream).ThrowOnError();
                 CudaDriverApi.cuEventRecord(_produced, fromStream).ThrowOnError();
                 _to.Context.MakeCurrent();
@@ -205,8 +209,11 @@ namespace TensorSharp.Cuda
             }
             CudaDriverApi.cuEventRecord(_consumed, toStream).ThrowOnError();
             _consumedRecorded = true;
-            _from.Context.MakeCurrent();
-            CudaDriverApi.cuStreamWaitEvent(fromStream, _consumed, 0).ThrowOnError();
+            if (peer)
+            {
+                _from.Context.MakeCurrent();
+                CudaDriverApi.cuStreamWaitEvent(fromStream, _consumed, 0).ThrowOnError();
+            }
             _to.Context.MakeCurrent();
             dst.MarkDeviceModified();
             return peer ? GraphHandOffPath.Peer : GraphHandOffPath.HostStaged;
