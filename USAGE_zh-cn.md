@@ -368,6 +368,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --backend cu
 | `--tp-node-id <N>` | 多节点分布式张量并行中本节点的 0 起始编号。必须与 `--tp-peers` 一起使用。 |
 | `--tp-peers <list>` | 集群中所有节点的 `host:port` 列表（逗号分隔，例如 `192.168.1.10:9500,192.168.1.11:9500`）。所有节点必须使用完全相同的列表。必须与 `--tp-node-id` 一起使用。 |
 | `--interactive` / `-i` / `--chat` | 进入交互式 REPL 聊天会话（逐轮输入/输出），支持 KV 缓存复用、斜杠命令、运行时热切换 模型/后端/投影器、文件附件（图像、音频、视频、文本）以及实时调整采样参数。完整命令列表见下文「**交互式 REPL 命令**」一节 |
+| `--context-compaction <summarize\|drop>` | 交互式聊天：对话超出上下文窗口时的处理方式。`summarize`（默认）让模型为最早的几轮写一份交接摘要，prompt 用它代替这些轮次（最新的若干条用户请求在摘要旁保持原文）；后续轮次会复用这份摘要，只写一次。`drop` 像以前一样删除最早的完整轮次。摘要写不出来时会打印提示并回退到 `drop`。两种方式都保留系统提示词和最新的请求，`/save` 仍会写出全部轮次。`/compact` 可随时手动压缩。环境变量：`TS_CONTEXT_COMPACTION`。 |
 | `--no-prefix-cache` | 关闭运行时的 Radix 前缀复用（等同于设置 `TS_SCHED_PREFIX_CACHE=0`），也不再在交互式会话启动时预热 system/工具提示词。Radix 缓存对普通的 CLI 生成默认开启，包括单次、交互式、JSONL 与技能/工具请求。CLI 的缓存只在内存里，每个新进程都从冷启动开始。它与用于预热计算内核的 `--warmup-runs` 无关。 |
 | `--system <text>` | 用于初始化交互式会话的系统提示词（在 REPL 中可用 `/system` 覆盖） |
 | `--system-file <path>` | 从 UTF-8 文本文件读取初始系统提示词（`--system` 的替代写法） |
@@ -564,6 +565,7 @@ CLI、TensorAgent 或服务端 Web UI 正在推理或回答时，可以输入并
 | `/cancel`、`/stop` | 中断当前回复，不发送新指令（`/stop <文本>` 仍用于添加停止序列） |
 | `/reset`、`/new` | 开启新对话：清空对话历史与附件；共享的系统/工具前缀仍保留在缓存中供复用 |
 | `/history` | 打印对话历史 |
+| `/compact` | 把目前的对话压缩成一份摘要并从摘要继续（最近一轮保持原文）。与窗口写满时 `--context-compaction summarize` 写的是同一种摘要 |
 | `/save <文件>` | 将当前对话追加写入 UTF-8 文件 |
 | `/system <文本>` | 设置系统提示词（参数为空表示清空），并重置 KV 缓存 |
 | `/skills` | 列出已注册的 Agent Skills，并标出本会话中哪些处于启用状态 |

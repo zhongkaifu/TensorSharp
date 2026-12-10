@@ -1,0 +1,222 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// Licensed under the BSD-3-Clause license in the repository root.
+using System.Text;
+using Microsoft.Extensions.Logging.Abstractions;
+using TensorSharp;
+using TensorSharp.Cli;
+using TensorSharp.Models;
+using TensorSharp.Server;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// The CLI's interactive chat with a conversation that outgrows the window. Before
+/// <c>--context-compaction</c> reached the CLI, every such turn failed with a context-length
+/// error until <c>/reset</c>; now it is summarized (or trimmed), as the server does.
+/// </summary>
+public sealed class InteractiveContextCompactionTests : IDisposable
+{
+    // A window of 4,096 with replies of 300 tokens: about 330 tokens an exchange, so the
+    // conversation outgrows the 3,584-token prompt budget (512 reserved for the reply) at
+    // its eleventh turn, and a summary request still fits the window directly.
+    private const int Window = 4096;
+    private const int ReplyLength = 300;
+    private const int MaxTokens = 512;
+    private readonly string _path = Path.Combine(Path.GetTempPath(), $"ts-cli-compact-{Guid.NewGuid():N}.gguf");
+
+    public InteractiveContextCompactionTests() => BackendFailureWarmupTests.WriteProbeGguf(_path);
+    public void Dispose() => File.Delete(_path);
+
+    private static string Turn(int n) => $"Turn {n}: remember the code word WORD{n} ?";
+
+    private static string[] Turns(int count) => Enumerable.Range(1, count).Select(Turn).ToArray();
+
+    [Fact]
+    public void Summarize_KeepsTheConversationGoingWithASummaryOfItsOldestTurns()
+    {
+        using var model = new ReplyModel(_path);
+        var renders = new List<List<ChatMessage>>();
+        List<int> before = Run(Session(model, renders, ContextCompactionMode.Summarize), model, Turns(14));
+
+        // Every turn got its reply, and at least one turn also had a summary written.
+        Assert.Equal(14, before.Count);
+        Assert.True(model.Replies > 14, $"replies {model.Replies}: no summary was generated");
+        // A summary request is the conversation with the compaction prompt as the last user turn.
+        Assert.Contains(renders, r => r[^1].Content == ContextCompactionText.CompactionPrompt);
+        // The last turn's prompt carries the summary in place of the oldest turns, the user's
+        // earlier words inside it, and the newest turns verbatim.
+        List<ChatMessage> last = TurnPrompt(renders, 14);
+        string summaryTurn = last.First(m => m.Role == "user").Content;
+        Assert.StartsWith(ContextCompactionText.SummaryPrefix, summaryTurn);
+        Assert.Contains(Turn(1), summaryTurn);
+        Assert.DoesNotContain(last, m => m.Content == Turn(1));
+        Assert.Contains(last, m => m.Content == Turn(13));
+        Assert.True(Tokens(last) <= Window - MaxTokens, $"the last prompt is {Tokens(last)} tokens");
+    }
+
+    [Fact]
+    public void Summarize_ReusesTheSummaryOnTheNextTurnRatherThanWritingItAgain()
+    {
+        using var model = new ReplyModel(_path);
+        var renders = new List<List<ChatMessage>>();
+        List<int> before = Run(Session(model, renders, ContextCompactionMode.Summarize), model, Turns(14));
+        before.Add(model.Replies);
+
+        // The first turn that generated more than its own reply wrote the summary; the turn
+        // after it reuses that summary and generates only its reply.
+        int first = Enumerable.Range(0, 14).First(t => before[t + 1] - before[t] > 1);
+        Assert.True(first + 1 < 14, "the conversation never outgrew the window");
+        Assert.Equal(1, before[first + 2] - before[first + 1]);
+        string Summary(int turn) => TurnPrompt(renders, turn).First(m => m.Role == "user").Content;
+        Assert.StartsWith(ContextCompactionText.SummaryPrefix, Summary(first + 1));
+        Assert.Equal(Summary(first + 1), Summary(first + 2));
+    }
+
+    [Fact]
+    public void Drop_RemovesTheOldestTurnsWithoutAskingForASummary()
+    {
+        using var model = new ReplyModel(_path);
+        var renders = new List<List<ChatMessage>>();
+        Run(Session(model, renders, ContextCompactionMode.Drop), model, Turns(14));
+
+        Assert.Equal(14, model.Replies);
+        Assert.DoesNotContain(renders, r => r.Any(m => m.Content?.Contains(ContextCompactionText.CompactionPrompt) == true));
+        List<ChatMessage> last = TurnPrompt(renders, 14);
+        Assert.DoesNotContain(last, m => m.Content == Turn(1));
+        Assert.DoesNotContain(last, m => m.Content?.StartsWith(ContextCompactionText.SummaryPrefix) == true);
+        Assert.Contains(last, m => m.Content == Turn(13));
+        Assert.True(Tokens(last) <= Window - MaxTokens, $"the last prompt is {Tokens(last)} tokens");
+    }
+
+    [Fact]
+    public void Compact_ReplacesTheHistoryWithASummaryAndKeepsTheLatestExchange()
+    {
+        using var model = new ReplyModel(_path);
+        var renders = new List<List<ChatMessage>>();
+        Run(Session(model, renders, ContextCompactionMode.Drop), model, Turn(1), Turn(2), "/compact", "/compact", Turn(3));
+
+        // Two turns, one summary (a second /compact has only that summary to summarize), one more turn.
+        Assert.Equal(4, model.Replies);
+        List<ChatMessage> third = TurnPrompt(renders, 3);
+        Assert.StartsWith(ContextCompactionText.SummaryPrefix, third[0].Content);
+        // The summary keeps the user's earlier words; the latest exchange stays a turn of its own.
+        Assert.Contains(Turn(1), third[0].Content);
+        Assert.Contains(third, m => m.Content == Turn(2));
+        Assert.DoesNotContain(third, m => m.Content == Turn(1));
+    }
+
+    [Fact]
+    public void Compact_WithNothingToCompact_LeavesTheConversationAlone()
+    {
+        using var model = new ReplyModel(_path);
+        var renders = new List<List<ChatMessage>>();
+        Run(Session(model, renders, ContextCompactionMode.Summarize), model, "/compact", Turn(1), "/compact", Turn(2));
+
+        // A conversation of one exchange has no older part to summarize.
+        Assert.Equal(2, model.Replies);
+        Assert.Equal(Turn(1), TurnPrompt(renders, 2)[0].Content);
+    }
+
+    private static InteractiveSession Session(ReplyModel model, List<List<ChatMessage>> renders, ContextCompactionMode mode)
+    {
+        SamplingConfig sampling = SamplingConfig.Greedy;
+        sampling.StopRepetition = false;   // the fake replies in one repeated token
+        return new(model, model.FilePath, BackendType.Cpu, null, new RecordingRenderer(renders), sampling,
+            null, enableThinking: false, maxTokens: MaxTokens, NullLogger.Instance)
+        {
+            PrefixCacheEnabled = false,
+            ContextCompaction = new ContextCompactionOptions { Mode = mode },
+        };
+    }
+
+    /// <summary>Runs <paramref name="lines"/> through the session, one complete turn at a time,
+    /// and returns the replies the model had generated before each line that was a turn.</summary>
+    private static List<int> Run(InteractiveSession session, ReplyModel model, params string[] lines)
+    {
+        var before = new List<int>();
+        var queue = new Queue<string>(lines.Append("/exit"));
+        session.RunWithInput(() =>
+        {
+            string line = queue.Dequeue();
+            if (!line.StartsWith('/'))
+                before.Add(model.Replies);
+            return Task.FromResult(line);
+        }, allowSteering: false);
+        return before;
+    }
+
+    /// <summary>The prompt the turn that asked <see cref="Turn"/>(<paramref name="n"/>) was generated from.</summary>
+    private static List<ChatMessage> TurnPrompt(List<List<ChatMessage>> renders, int n)
+    {
+        lock (renders)
+            return renders.Last(r => r.Count > 0 && r[^1].Content == Turn(n));
+    }
+
+    private static int Tokens(List<ChatMessage> messages) => RecordingRenderer.Text(messages).Length;
+
+    /// <summary>The conversation's text after a fixed header; every render is recorded.</summary>
+    private sealed class RecordingRenderer(List<List<ChatMessage>> renders) : IPromptRenderer
+    {
+        public static string Text(List<ChatMessage> messages) =>
+            "abcdefgh" + string.Join("\n", messages.Select(m => m.Content));
+
+        public string Render(string template, List<ChatMessage> messages, bool addGenerationPrompt = true,
+            string architecture = null, List<ToolFunction> tools = null, bool enableThinking = false)
+        {
+            lock (renders)
+                renders.Add(messages.Select(m => new ChatMessage { Role = m.Role, Content = m.Content }).ToList());
+            return Text(messages);
+        }
+    }
+
+    /// <summary>Answers every prompt with <see cref="ReplyLength"/> o's and an end of turn, and
+    /// counts the answers it finished.</summary>
+    private sealed class ReplyModel : ModelBase
+    {
+        private int _replies;
+        private int _run;
+
+        public ReplyModel(string path) : base(path, BackendType.Cpu)
+        {
+            FilePath = path;
+            Config = new ModelConfig { Architecture = "probe", VocabSize = 128, NumLayers = 1 };
+            Tokenizer = new CharacterTokenizer();
+            _maxContextLength = Window;
+        }
+
+        public string FilePath { get; }
+        public int Replies => Volatile.Read(ref _replies);
+
+        protected override float[] ForwardCore(int[] tokens)
+        {
+            // One token of 'o' is a step of the reply; anything else is a prompt.
+            _run = tokens.Length == 1 && tokens[0] == 'o' ? _run + 1 : 0;
+            var logits = new float[128];
+            if (_run >= ReplyLength - 1)
+            {
+                logits[1] = 10;
+                Interlocked.Increment(ref _replies);
+            }
+            else
+            {
+                logits['o'] = 10;
+            }
+            return logits;
+        }
+
+        protected override void ResetKVCacheCore() { }
+    }
+
+    private sealed class CharacterTokenizer : ITokenizer
+    {
+        public string[] Vocab => Enumerable.Range(0, 128).Select(i => ((char)i).ToString()).ToArray();
+        public int VocabSize => 128;
+        public int BosTokenId => -1;
+        public int[] EosTokenIds => new[] { 1 };
+        public bool IsEos(int id) => id == 1;
+        public int LookupToken(string token) => token.Length == 1 ? token[0] : -1;
+        public List<int> Encode(string text, bool addSpecial = true) => text.Select(c => c < 128 ? c : '?').Select(c => (int)c).ToList();
+        public string Decode(List<int> tokens) => new(tokens.Select(id => (char)id).ToArray());
+        public void AppendTokenBytes(int token, List<byte> bytes) => bytes.AddRange(Encoding.UTF8.GetBytes(((char)token).ToString()));
+    }
+}

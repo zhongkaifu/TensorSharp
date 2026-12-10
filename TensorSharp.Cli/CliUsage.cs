@@ -524,6 +524,13 @@ namespace TensorSharp.Cli
                     "lists them all. Honors " +
                     "--system, --think, --tools, and the sampling flags. Default: off (single-shot generation).",
                     "--model gemma-4-E4B-it-Q8_0.gguf --backend ggml_cuda --chat"),
+                new OptionHelp("--context-compaction <summarize|drop>",
+                    "What a chat does when the conversation no longer fits the context window. summarize: the " +
+                    "model writes a handoff summary of the oldest turns, which replaces them in the prompt (the " +
+                    "newest user requests stay verbatim); the summary is reused by later turns. drop: the oldest " +
+                    "complete turns are removed. Either way the system prompt and the latest request are kept. " +
+                    "/compact summarizes on demand. Env: TS_CONTEXT_COMPACTION. Default: summarize.",
+                    "--chat --context-compaction drop"),
             }),
             ("Batch and scripted runs", new[]
             {

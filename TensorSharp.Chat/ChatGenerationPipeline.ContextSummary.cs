@@ -339,6 +339,77 @@ namespace TensorSharp.Server
         }
 
         /// <summary>
+        /// Summarize everything before the active request's newest round, whatever the prompt's size: a
+        /// compaction the user asked for (the CLI's <c>/compact</c>, Codex's command of the same name). The
+        /// user's retained words get the budget <paramref name="promptLimit"/> gives them. Returns a null
+        /// history when that part holds nothing to summarize: only the request the kept round answers
+        /// (shown again anyway) or an earlier summary.
+        /// </summary>
+        internal static async Task<ContextSummaryOutcome> SummarizeHistoryNowAsync(
+            List<ChatMessage> history,
+            int contextLimit,
+            int promptLimit,
+            Func<List<ChatMessage>, int> countPromptTokens,
+            Func<List<ChatMessage>, int> countPlainTokens,
+            List<ToolFunction>? tools,
+            bool enableThinking,
+            bool reasonsRegardless,
+            ContextSummaryCache cache,
+            ContextSummaryWriter write,
+            CancellationToken cancellationToken)
+        {
+            ContextSummaryLayout? layout = AnalyzeForSummary(history);
+            if (layout == null)
+                return default;
+            int boundary = layout.Boundaries[^1];
+            if (!CoversConversation(history, layout, boundary))
+                return default;
+            int retainedChars = RetainedUserCharBudget(promptLimit);
+            int summaryTokens = SummaryTokenBudget(contextLimit);
+
+            int previous = FindSummarizedBoundary(layout, cache, out string previousSummary);
+            if (previous == boundary)
+            {
+                List<ChatMessage> reused = ApplySummary(history, layout, previous, previousSummary, retainedChars).History;
+                return new ContextSummaryOutcome(reused, previous, Written: false, previousSummary.Length);
+            }
+            string summary = await cache.GetOrWriteAsync(layout.KeyFor(boundary), () => WriteSummaryAsync(
+                history, layout, previous, previousSummary, boundary, contextLimit, summaryTokens, retainedChars,
+                countPromptTokens, countPlainTokens, tools, enableThinking, reasonsRegardless, write, cancellationToken)).ConfigureAwait(false);
+            List<ChatMessage> compacted = ApplySummary(history, layout, boundary, summary, retainedChars).History;
+            return new ContextSummaryOutcome(compacted, boundary, Written: true, summary.Length);
+        }
+
+        /// <summary>
+        /// Whether <c>history[InstructionCount .. boundary)</c> holds conversation a summary would replace:
+        /// a message that is not an instruction, not an earlier summary or its acknowledgement, and not the
+        /// request that <see cref="ApplySummary"/> shows again because the kept round answers it.
+        /// </summary>
+        private static bool CoversConversation(IReadOnlyList<ChatMessage> history, ContextSummaryLayout layout, int boundary)
+        {
+            int turnUser = -1;
+            if (!IsGenuineUserMessage(history, boundary))
+            {
+                for (int i = boundary - 1; i >= layout.InstructionCount; i--)
+                {
+                    if (IsGenuineUserMessage(history, i))
+                    {
+                        turnUser = i;
+                        break;
+                    }
+                }
+            }
+            for (int i = layout.InstructionCount; i < boundary; i++)
+            {
+                if (i == turnUser || IsInstructionRole(history[i]?.Role)
+                    || history[i] is ContextSummaryMessage or ContextSummaryAcknowledgement)
+                    continue;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Write the summary of <c>history[InstructionCount .. boundary)</c>. First as Codex does: the
         /// conversation as the model last saw it (with the earlier summary in place) up to the boundary,
         /// then the compaction prompt as the last user turn — with the conversation's tools and thinking
@@ -504,14 +575,7 @@ namespace TensorSharp.Server
             string architecture, List<ChatMessage> messages, List<ToolFunction>? tools, bool enableThinking, int maxTokens,
             string cacheScope, SamplingConfig? sampling, CancellationToken cancellationToken)
         {
-            SamplingConfig config = sampling?.Clone() ?? new SamplingConfig();
-            config.Grammar = null;
-            config.StopSequences = null;
-            config.FirstTokenAllowList = null;
-            config.IgnoreEos = false;
-            config.MaxTokens = 0;
-            config.ThinkingBudget = null;
-            config.MessageThinkingBudget = null;
+            SamplingConfig config = SummarySampling(sampling);
 
             using var session = new ChatSession("__context_compaction__", sharedAcrossConversations: true);
             var turn = new ChatTurnContext
@@ -543,6 +607,24 @@ namespace TensorSharp.Server
             }
             Append(parser.Add(string.Empty, true));
             return content.ToString();
+        }
+
+        /// <summary>
+        /// The conversation's sampling for a summary, without what constrains the conversation's own
+        /// replies: a grammar, stop sequences, a first-token allow list, an EOS override, a length and
+        /// thinking budgets.
+        /// </summary>
+        internal static SamplingConfig SummarySampling(SamplingConfig? sampling)
+        {
+            SamplingConfig config = sampling?.Clone() ?? new SamplingConfig();
+            config.Grammar = null;
+            config.StopSequences = null;
+            config.FirstTokenAllowList = null;
+            config.IgnoreEos = false;
+            config.MaxTokens = 0;
+            config.ThinkingBudget = null;
+            config.MessageThinkingBudget = null;
+            return config;
         }
 
         /// <summary>

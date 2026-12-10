@@ -491,6 +491,7 @@ namespace TensorSharp.Cli
             bool listGpus = false;
             var parallelismArgs = new List<string>();
             string systemPrompt = null;
+            string contextCompactionFlag = null;
             int warmupInferenceRuns = 0;
             // DiffusionGemma sampler knobs (used only for the diffusion-gemma architecture).
             int diffusionSteps = 48;
@@ -749,6 +750,7 @@ namespace TensorSharp.Cli
                         runInteractive = true;
                         break;
                     case "--system": systemPrompt = args[++i]; break;
+                    case TensorSharp.Server.ContextCompactionOptions.Flag: contextCompactionFlag = args[++i]; break;
                     case "--system-file":
                         {
                             string spPath = args[++i];
@@ -788,6 +790,16 @@ namespace TensorSharp.Cli
             if (listGpus)
             {
                 ListVulkanGpus();
+                return;
+            }
+
+            // What a chat that outgrows the window does (summarize or drop), refused by name before a model loads.
+            TensorSharp.Server.ContextCompactionOptions contextCompaction;
+            try { contextCompaction = TensorSharp.Server.ContextCompactionOptions.FromEnvironment(contextCompactionFlag); }
+            catch (ArgumentException ex)
+            {
+                Console.Error.WriteLine("Configuration error: " + ex.Message);
+                Environment.ExitCode = HostExitCodes.ConfigurationError;
                 return;
             }
 
@@ -1478,6 +1490,7 @@ namespace TensorSharp.Cli
                     codeWorkspace)
                 {
                     DiffusionOptions = diffusionOptions,
+                    ContextCompaction = contextCompaction,
                 };
                 if (!string.IsNullOrEmpty(systemPrompt))
                     session.SetInitialSystemPrompt(systemPrompt);
